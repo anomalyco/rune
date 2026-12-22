@@ -35,6 +35,10 @@ pub(super) const BM_FLOW_SHIFT: u32 = 30;
 
 const BM_INSET_ALL_AUTO: u32 = 0xAA << BM_INSET_SHIFT;
 const BM_BASIS_AUTO: u32 = 2 << BM_BASIS_SHIFT;
+/// Mask of `BoxModelStyle::tags` bits that must match defaults for `STYLE_SIMPLE_BOX`:
+/// all-length margin, all-auto inset, all-length border, no aspect ratio, border-box, LTR.
+const BM_SIMPLE_MASK: u32 =
+    0x000F_FFFF | BM_HAS_ASPECT_BIT | BM_BOX_SIZING_BIT | BM_DIR_RTL_BIT;
 
 pub(super) const MISC_TEXT_ALIGN_MASK: u8 = 0b11;
 pub(super) const MISC_IS_TABLE: u8 = 1 << 2;
@@ -384,6 +388,41 @@ impl BoxModelStyle {
             }
         }
         true
+    }
+
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
+    pub(super) const fn margin_length_rect(&self) -> Rect<f32> {
+        Rect {
+            left: f32::from_bits(self.margin_vals[0]),
+            right: f32::from_bits(self.margin_vals[1]),
+            top: f32::from_bits(self.margin_vals[2]),
+            bottom: f32::from_bits(self.margin_vals[3]),
+        }
+    }
+
+    /// Returns `true` when this cold tier has no overflow, no border/inset/aspect/contain,
+    /// `BorderBox` + `Ltr`, in-flow position, finite grow/shrink, and finite non-negative
+    /// length margins whose sides and axis sums stay within `EXTREME_LAYOUT_COORD`.
+    #[inline]
+    pub(super) fn is_simple_box(&self) -> bool {
+        if self.overflow.is_some()
+            || (self.tags & BM_SIMPLE_MASK) != BM_INSET_ALL_AUTO
+            || self.border_vals != [0; 4]
+            || self.contain != 0
+            || !self.flex_grow.is_finite()
+            || !self.flex_shrink.is_finite()
+            || self.position().is_out_of_flow()
+        {
+            return false;
+        }
+        let m = self.margin_length_rect();
+        let lim = super::EXTREME_LAYOUT_COORD;
+        m.left >= 0.0
+            && m.right >= 0.0
+            && m.top >= 0.0
+            && m.bottom >= 0.0
+            && (m.left + m.right) <= lim
+            && (m.top + m.bottom) <= lim
     }
 
     #[inline]

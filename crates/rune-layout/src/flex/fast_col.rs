@@ -6,10 +6,9 @@ use crate::scratch::{
 };
 use crate::solver::root::clear_hidden_subtree;
 use crate::solver::{FramePhase, LayoutSolver, StepOutcome};
-use crate::store::{LayoutStore, SlotId};
-use crate::style::LayoutStyle;
+use crate::store::{LayoutStore, SlotId, SlotMeta};
 use crate::types::{
-    AlignContentKeyword, AlignItems, AlignItemsKeyword, BoxGenerationMode, LayoutInput,
+    AlignContentKeyword, AlignItemsKeyword, BoxGenerationMode, LayoutInput,
     LayoutOutput, OofCandidates, RequestedAxis, RunMode, SizingMode,
 };
 
@@ -19,7 +18,7 @@ use super::fast_row::{FastChild, PendingFastChild, resolve_fast_child};
 use super::setup::{
     EXTREME_LAYOUT_COORD, FastContainerBox, NO_FAST_SLICE, cleanup_fast_slice, cross_pos_is_finite,
     fast_child_is_extreme, fast_child_margins_safe, fast_cross_offset, finalize_fast_grow,
-    finish_fast_output, is_finite_non_neg_rect, record_fast_child, resolve_fast_box,
+    finish_fast_output, record_fast_child, refresh_unmeasured_auto_cross, resolve_fast_box,
     resolved_fast_main, verify_fast_col_extreme,
 };
 
@@ -42,8 +41,7 @@ pub(crate) struct FastColResumeState {
     outer_h: f32,
     pub(super) eff_inner_w: f32,
     eff_inner_h: f32,
-    pub(super) inner_w: Option<f32>,
-    pub(super) main_pct: Option<f32>,
+    inner_w: Option<f32>,
     fixed_inner_h: Option<f32>,
     pub(super) free_main: f32,
     pub(super) grow_free: f32,
@@ -56,7 +54,6 @@ pub(crate) struct FastColResumeState {
     pub(super) inset: Rect<f32>,
     border: Rect<f32>,
     scrollbar_gutter: Point<f32>,
-    pub(super) align_items: AlignItems,
     pub(super) jmode: AlignContentKeyword,
     overflow_rect: Rect<f32>,
     first_baseline: Option<f32>,
@@ -114,16 +111,25 @@ fn auto_outer_h(total_h: f32, inset_sum_h: f32, min_h: Option<f32>, max_h: Optio
 }
 
 #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
-fn child_auto_eligible(cs: &LayoutStyle, fc: &FastChild, inner_w: Option<f32>, inset_left: f32) -> bool {
-    let (mh, mv) = (fc.margin.horizontal_axis_sum(), fc.margin.vertical_axis_sum());
-    fc.flex_grow == 0.0 && !fc.cross_clamped_to_pb && cs.ignores_parent_height()
-        && mv >= 0.0 && fc.scrollbar_width >= 0.0
-        && is_finite_non_neg_rect(fc.padding) && is_finite_non_neg_rect(fc.border)
+fn child_auto_eligible(
+    cmeta: SlotMeta, fc: &FastChild, mh: f32, mv: f32, margins_safe: bool,
+    inner_w: Option<f32>, inset_left: f32,
+) -> bool {
+    let box_ok = cmeta.is_simple_box()
+        || (mv >= 0.0 && fc.scrollbar_width >= 0.0 && fc.non_neg_pb() && margins_safe);
+    box_ok && fc.flex_grow == 0.0 && !fc.cross_clamped_to_pb() && cmeta.ignores_parent_height()
         && fc.aself.keyword != AlignItemsKeyword::Baseline
         && fc.cross.abs() <= EXTREME_LAYOUT_COORD && (fc.cross + mh).abs() <= EXTREME_LAYOUT_COORD
-        && fast_child_margins_safe(fc, mh, mv)
-        && (fc.is_auto_main || (fc.main.abs() <= EXTREME_LAYOUT_COORD && (fc.main + mv).abs() <= EXTREME_LAYOUT_COORD))
+        && (fc.is_auto_main() || (fc.main.abs() <= EXTREME_LAYOUT_COORD && (fc.main + mv).abs() <= EXTREME_LAYOUT_COORD))
         && cross_pos_is_finite(inset_left, inner_w.unwrap_or(0.0), fc.cross, fc.margin.left, fc.margin.right, fc.aself)
+}
+
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
+fn push_single_fc(solver: &mut LayoutSolver<'_, '_>, fc: FastChild) -> Option<u32> {
+    let base = solver.store.scratch.fast_children.len();
+    if base >= NO_FAST_SLICE as usize { return None; }
+    solver.store.scratch.fast_children.push(fc);
+    Some(base as u32)
 }
 
 #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
@@ -133,7 +139,7 @@ fn finish_single_col_child(
 ) -> StepOutcome {
     let mut oof = OofCandidates::NONE;
     let mut overflow_rect = Rect::ZERO;
-    let size = record_fast_child(store, cs_idx, 0, cx, cy, fc, &mut lo, bx.border, bx.is_scroll, &mut oof, &mut overflow_rect);
+    let size = record_fast_child(store, cs_idx, cx, cy, fc, &mut lo, bx.border, bx.is_scroll, &mut oof, &mut overflow_rect);
     let baseline = Some(cy + lo.baselines.first.unwrap_or(size.height));
     finish_fast_output(outer_w, outer_h, bx.is_scroll, bx.inset, bx.border, bx.scrollbar_gutter, overflow_rect, baseline, oof)
 }
@@ -150,11 +156,11 @@ fn auto_main_term(child_h: f32, mv: f32, avail_main_definite: bool) -> f32 {
 
 #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 fn commit_col_child(
-    store: &mut LayoutStore, s: &mut FastColResumeState, cs_idx: usize, dom_k: u32,
+    store: &mut LayoutStore, s: &mut FastColResumeState, cs_idx: usize,
     active_k: u32, cx: f32, cy: f32, fc: &FastChild, mut lo: LayoutOutput,
 ) -> Size<f32> {
     let size = record_fast_child(
-        store, cs_idx, dom_k, cx, cy, fc, &mut lo, s.border, s.is_scroll,
+        store, cs_idx, cx, cy, fc, &mut lo, s.border, s.is_scroll,
         &mut s.oof_candidates, &mut s.overflow_rect,
     );
     if active_k == 0 { s.first_baseline = Some(cy + lo.baselines.first.unwrap_or(size.height)); }
@@ -174,12 +180,12 @@ fn make_col_state(
         auto_main, compute_only: auto_main && inputs.run_mode == RunMode::ComputeSize,
         vertical_only: auto_main && inputs.axis == RequestedAxis::Vertical,
         avail_main_definite: auto_main && inputs.available_space.height.is_definite(),
-        outer_w, outer_h, eff_inner_w, eff_inner_h, inner_w: bx.inner_w, main_pct: bx.main_pct,
+        outer_w, outer_h, eff_inner_w, eff_inner_h, inner_w: bx.inner_w,
         fixed_inner_h, free_main, grow_free, total_grow, total_h: 0.0,
         min_h: if auto_main { bx.raw_min.height } else { None },
         max_h: if auto_main { bx.raw_max.height } else { None },
         gap: bx.gap, cursor_y: bx.inset.top, inset: bx.inset, border: bx.border,
-        scrollbar_gutter: bx.scrollbar_gutter, align_items: bx.align_items, jmode,
+        scrollbar_gutter: bx.scrollbar_gutter, jmode,
         overflow_rect: Rect::ZERO, first_baseline: None, oof_candidates: OofCandidates::NONE,
     }
 }
@@ -210,14 +216,15 @@ fn try_enter_fast_col_single(
     ) else {
         return SingleCol::Done(None);
     };
-    if bx.inner_h.is_none() && fc.main_clamped {
+    if bx.inner_h.is_none() && fc.main_clamped() {
         return SingleCol::Done(None);
     }
     let known = inputs.known_dimensions;
     let mh = fc.margin.horizontal_axis_sum();
     let mv = fc.margin.vertical_axis_sum();
-    if fc.is_auto_main {
-        if !auto_eligible || !child_auto_eligible(cs, &fc, bx.inner_w, bx.inset.left) {
+    if fc.is_auto_main() {
+        let margins_safe = cmeta.is_simple_box() || fast_child_margins_safe(&fc, mh, mv);
+        if !auto_eligible || !child_auto_eligible(cmeta, &fc, mh, mv, margins_safe, bx.inner_w, bx.inset.left) {
             return SingleCol::Done(None);
         }
         if inputs.run_mode == RunMode::PerformLayout
@@ -235,9 +242,10 @@ fn try_enter_fast_col_single(
         let avail_main_definite = inputs.available_space.height.is_definite();
         if inputs.run_mode == RunMode::ComputeSize {
             let inp = auto_compute_input(&fc, bx.inner_w);
-            let Some(out) = solver.try_eval_immediate(child, inp, false) else {
+            let Some(out) = solver.try_eval_immediate_visible(child, &inp, false) else {
+                let Some(fb) = push_single_fc(solver, fc) else { return SingleCol::Done(None); };
                 let st = make_col_state(
-                    bx, 1, NO_FAST_SLICE, Some(PendingFastChild { fc, off_m: 0.0, cx: 0.0, cy: 0.0, measuring_main: false }),
+                    bx, 1, fb, Some(PendingFastChild { off_m: 0.0, cx: 0.0, cy: 0.0, measuring_main: false }),
                     false, true, inputs, outer_w, fixed_outer_h, eff_inner_w, 0.0, bx.inner_h,
                     0.0, 0.0, 0.0, AlignContentKeyword::Start,
                 );
@@ -258,9 +266,10 @@ fn try_enter_fast_col_single(
             available_space: Size { width: AvailableSpace::Definite((outer_w - mh).max(0.0)), height: AvailableSpace::MaxContent },
             vertical_margins_are_collapsible: Line::FALSE,
         };
-        let Some(lo) = solver.try_eval_immediate(child, inp, false) else {
+        let Some(lo) = solver.try_eval_immediate_visible(child, &inp, false) else {
+            let Some(fb) = push_single_fc(solver, fc) else { return SingleCol::Done(None); };
             let st = make_col_state(
-                bx, 1, NO_FAST_SLICE, Some(PendingFastChild { fc, off_m: 0.0, cx, cy, measuring_main: false }), false,
+                bx, 1, fb, Some(PendingFastChild { off_m: 0.0, cx, cy, measuring_main: false }), false,
                 true, inputs, outer_w, fixed_outer_h, eff_inner_w, 0.0, bx.inner_h, 0.0, 0.0, 0.0,
                 AlignContentKeyword::Start,
             );
@@ -305,9 +314,10 @@ fn try_enter_fast_col_single(
         available_space: (Size { width: outer_w, height: outer_h } - fc.margin.sum_axes()).map(|v| v.max(0.0).into()),
         vertical_margins_are_collapsible: Line::FALSE,
     };
-    let Some(lo) = solver.try_eval_immediate(child, inp, whole_rows) else {
+    let Some(lo) = solver.try_eval_immediate_visible(child, &inp, whole_rows) else {
+        let Some(fb) = push_single_fc(solver, fc) else { return SingleCol::Done(None); };
         let st = make_col_state(
-            bx, 1, NO_FAST_SLICE, Some(PendingFastChild { fc, off_m, cx, cy, measuring_main: false }), whole_rows, false,
+            bx, 1, fb, Some(PendingFastChild { off_m, cx, cy, measuring_main: false }), whole_rows, false,
             inputs, outer_w, outer_h, eff_inner_w, eff_inner_h, None, free_main, 0.0, 0.0, jmode,
         );
         return SingleCol::Done(Some((Some(frames.push_fast_col(st)), StepOutcome::PushUncachedChild { slot: child, input: inp, round_for_parent: whole_rows })));
@@ -405,60 +415,45 @@ fn try_enter_fast_col_multi(
     let mut active_count = 0usize;
     let mut reserved = false;
     for k in 0..bx.count {
-        let fc = {
+        let (fc, mh, mv, margins_safe) = {
             let child_raw = solver.store.curr_children[bx.c_start + k];
             let cs_idx = child_raw as usize;
-            let (cmeta, mut fc) = {
+            let (cmeta, mut fc, mh, mv, margins_safe) = {
                 let cs = &solver.store.styles[cs_idx];
-                if cs.box_generation_mode() == BoxGenerationMode::None {
-                    continue;
-                }
+                if cs.box_generation_mode() == BoxGenerationMode::None { continue; }
                 let cmeta = solver.store.meta[cs_idx];
                 let fc = resolve_fast_child(
                     cs, cmeta, bx.inner_w, bx.main_pct, bx.inner_w, bx.inner_w, bx.align_items,
                     true, whole_rows, auto_eligible, allow_grow, false, false,
                 )?;
-                if bx.inner_h.is_none() && fc.main_clamped {
-                    return None;
-                }
+                if bx.inner_h.is_none() && fc.main_clamped() { return None; }
+                let (mh, mv) = (fc.margin.horizontal_axis_sum(), fc.margin.vertical_axis_sum());
+                let margins_safe = cmeta.is_simple_box() || fast_child_margins_safe(&fc, mh, mv);
                 if auto_eligible {
-                    auto_eligible = child_auto_eligible(cs, &fc, bx.inner_w, bx.inset.left);
+                    auto_eligible = child_auto_eligible(cmeta, &fc, mh, mv, margins_safe, bx.inner_w, bx.inset.left);
                 }
-                (cmeta, fc)
+                (cmeta, fc, mh, mv, margins_safe)
             };
-            if fc.is_auto_main {
-                if !auto_eligible {
-                    return None;
-                }
+            if fc.is_auto_main() {
+                if !auto_eligible { return None; }
                 let child = SlotId(child_raw);
                 if inputs.run_mode == RunMode::PerformLayout
                     && !auto_height_child_safe(solver.store, child, cmeta, &fc, has_known_h)
                 {
                     if cmeta.child_len() > 0 && two_pass_kdef_invariant_row(solver.store, child) {
-                        fc.needs_two_pass = true;
-                    } else {
-                        return None;
-                    }
+                        fc.set_needs_two_pass();
+                    } else { return None; }
                 }
             }
-            fc
+            (fc, mh, mv, margins_safe)
         };
-        if fc.is_auto_main {
-            has_auto_main = true;
-        } else if has_auto_main && !auto_eligible {
-            return None;
-        }
-        let mh = fc.margin.horizontal_axis_sum();
-        let mv = fc.margin.vertical_axis_sum();
+        if fc.is_auto_main() { has_auto_main = true; }
+        else if has_auto_main && !auto_eligible { return None; }
         total_h += fc.main + mv;
-        if fc.flex_grow > 0.0 {
-            total_grow += fc.flex_grow;
-        }
-        has_auto_cross_leaf |= fc.unmeasured_auto_cross;
-        if bx.inner_w.is_none() {
-            max_w = max_w.max(fc.cross + mh);
-        }
-        extreme |= fast_child_is_extreme(&fc, mh, mv, total_h);
+        if fc.flex_grow > 0.0 { total_grow += fc.flex_grow; }
+        has_auto_cross_leaf |= fc.unmeasured_auto_cross();
+        if bx.inner_w.is_none() { max_w = max_w.max(fc.cross + mh); }
+        extreme |= fast_child_is_extreme(&fc, margins_safe, total_h);
         if !reserved && bx.count - k > 1 {
             solver.store.scratch.fast_children.reserve(bx.count - k);
             reserved = true;
@@ -523,24 +518,24 @@ fn try_enter_fast_col_multi(
     }
     let (grow_free, free_main, extreme) = if total_grow > 0.0 {
         finalize_fast_grow(
-            solver.store, Some((fast_base, active_count)), bx.c_start, bx.count, bx.inner_w,
-            bx.main_pct, bx.inner_w, eff_inner_w, eff_inner_h, total_gap, total_h, total_grow,
-            bx.align_items, true, whole_rows, extreme,
+            solver.store, fast_base, active_count, eff_inner_h, total_gap, total_h, total_grow,
+            true, extreme,
         )?
     } else {
         let free_main = eff_inner_h - total_h;
         if !free_main.is_finite() { return None; }
         (0.0, free_main, extreme)
     };
-    let slice_base = if bx.inner_w.is_some() || !has_auto_cross_leaf {
-        fast_base as u32
-    } else {
-        solver.store.scratch.fast_children.truncate(fast_base);
-        NO_FAST_SLICE
-    };
+    if bx.inner_w.is_none()
+        && has_auto_cross_leaf
+        && !refresh_unmeasured_auto_cross(
+            solver.store, bx, fast_base, active_count, eff_inner_w, true, whole_rows,
+            total_grow > 0.0, false,
+        )
+    { return None; }
     let jmode = apply_alignment_fallback(free_main, active_count, bx.justify);
     let mut state = make_col_state(
-        bx, active_count, slice_base, None, whole_rows, false, inputs, outer_w, outer_h,
+        bx, active_count, fast_base as u32, None, whole_rows, false, inputs, outer_w, outer_h,
         eff_inner_w, eff_inner_h, None, free_main, grow_free, total_grow, jmode,
     );
     if (extreme
@@ -582,30 +577,25 @@ fn step_fast_col_auto(
         let dom_k = s.dom_cursor;
         let child = SlotId(solver.store.curr_children[(s.child_start + dom_k) as usize]);
         let cs_idx = child.0 as usize;
-        let mv = p.fc.margin.vertical_axis_sum();
+        let fc = solver.store.scratch.fast_children[(s.fast_base + s.active_cursor) as usize];
+        let mv = fc.margin.vertical_axis_sum();
         let out = child_out.take().expect("fast col child output");
         if s.compute_only {
-            s.total_h += auto_main_term(out.size.height.max(p.fc.cpb_main), mv, s.avail_main_definite);
+            s.total_h += auto_main_term(out.size.height.max(fc.cpb_main), mv, s.avail_main_definite);
         } else {
             let lo = if p.measuring_main {
-                let h_k = out.size.height.max(p.fc.cpb_main);
-                let inp = two_pass_layout_input(s, &p.fc, inner_w, h_k);
-                let Some(lo) = solver.try_eval_immediate(child, inp, false) else {
+                let h_k = out.size.height.max(fc.cpb_main);
+                let inp = two_pass_layout_input(s, &fc, inner_w, h_k);
+                let Some(lo) = solver.try_eval_immediate_visible(child, &inp, false) else {
                     s.pending = Some(PendingFastChild { measuring_main: false, ..p });
-                    return StepOutcome::PushUncachedChild {
-                        slot: child,
-                        input: inp,
-                        round_for_parent: false,
-                    };
+                    return StepOutcome::PushUncachedChild { slot: child, input: inp, round_for_parent: false };
                 };
                 lo
-            } else {
-                out
-            };
+            } else { out };
             let active_k = s.active_cursor;
-            let size = commit_col_child(solver.store, s, cs_idx, dom_k, active_k, p.cx, p.cy, &p.fc, lo);
+            let size = commit_col_child(solver.store, s, cs_idx, active_k, p.cx, p.cy, &fc, lo);
             if s.fixed_inner_h.is_none() {
-                let child_h = if p.fc.is_auto_main { size.height.max(p.fc.cpb_main) } else { p.fc.main };
+                let child_h = if fc.is_auto_main() { size.height.max(fc.cpb_main) } else { fc.main };
                 s.total_h += auto_main_term(child_h, mv, s.avail_main_definite);
             }
             s.cursor_y += p.off_m + mv + size.height;
@@ -617,10 +607,10 @@ fn step_fast_col_auto(
         let dom_k = s.dom_cursor;
         let child = SlotId(solver.store.curr_children[(s.child_start + dom_k) as usize]);
         let cs_idx = child.0 as usize;
-        if solver.store.styles[cs_idx].box_generation_mode() == BoxGenerationMode::None {
-            if !s.compute_only {
-                clear_hidden_subtree(solver.store, child);
-            }
+        if s.active_count != s.count
+            && solver.store.styles[cs_idx].box_generation_mode() == BoxGenerationMode::None
+        {
+            if !s.compute_only { clear_hidden_subtree(solver.store, child); }
             s.dom_cursor += 1;
             continue;
         }
@@ -628,14 +618,14 @@ fn step_fast_col_auto(
         let fc = solver.store.scratch.fast_children[(s.fast_base + s.active_cursor) as usize];
         let mv = fc.margin.vertical_axis_sum();
         if s.compute_only {
-            let child_h = if !fc.is_auto_main {
+            let child_h = if !fc.is_auto_main() {
                 fc.main
             } else {
                 let inp = auto_compute_input(&fc, inner_w);
-                if let Some(out) = solver.try_eval_immediate(child, inp, false) {
+                if let Some(out) = solver.try_eval_immediate_visible(child, &inp, false) {
                     out.size.height.max(fc.cpb_main)
                 } else {
-                    s.pending = Some(PendingFastChild { fc, off_m: 0.0, cx: 0.0, cy: 0.0, measuring_main: false });
+                    s.pending = Some(PendingFastChild { off_m: 0.0, cx: 0.0, cy: 0.0, measuring_main: false });
                     return StepOutcome::PushUncachedChild { slot: child, input: inp, round_for_parent: false };
                 }
             };
@@ -649,15 +639,15 @@ fn step_fast_col_auto(
         let mh = fc.margin.horizontal_axis_sum();
         let cx = s.inset.left + cross_offset(s.eff_inner_w, &fc) + fc.margin.left;
         let cy = s.cursor_y + off_m + fc.margin.top;
-        let inp = if fc.needs_two_pass {
+        let inp = if fc.needs_two_pass() {
             let meas_inp = auto_compute_input(&fc, inner_w);
-            let Some(out) = solver.try_eval_immediate(child, meas_inp, false) else {
-                s.pending = Some(PendingFastChild { fc, off_m, cx, cy, measuring_main: true });
+            let Some(out) = solver.try_eval_immediate_visible(child, &meas_inp, false) else {
+                s.pending = Some(PendingFastChild { off_m, cx, cy, measuring_main: true });
                 return StepOutcome::PushUncachedChild { slot: child, input: meas_inp, round_for_parent: false };
             };
             two_pass_layout_input(s, &fc, inner_w, out.size.height.max(fc.cpb_main))
         } else {
-            let avail_h = if !fc.is_auto_main && s.fixed_inner_h.is_some() {
+            let avail_h = if !fc.is_auto_main() && s.fixed_inner_h.is_some() {
                 AvailableSpace::Definite((s.outer_h - mv).max(0.0))
             } else {
                 AvailableSpace::MaxContent
@@ -667,9 +657,9 @@ fn step_fast_col_auto(
                 axis: RequestedAxis::Both,
                 known_dimensions: Size {
                     width: Some(fc.cross),
-                    height: if fc.is_auto_main { None } else { Some(fc.main) },
+                    height: if fc.is_auto_main() { None } else { Some(fc.main) },
                 },
-                known_dimensions_are_definite: Size { width: true, height: !fc.is_auto_main },
+                known_dimensions_are_definite: Size { width: true, height: !fc.is_auto_main() },
                 parent_size: Size { width: inner_w, height: s.fixed_inner_h },
                 available_space: Size {
                     width: AvailableSpace::Definite((s.outer_w - mh).max(0.0)),
@@ -678,13 +668,13 @@ fn step_fast_col_auto(
                 vertical_margins_are_collapsible: Line::FALSE,
             }
         };
-        let Some(lo) = solver.try_eval_immediate(child, inp, false) else {
-            s.pending = Some(PendingFastChild { fc, off_m, cx, cy, measuring_main: false });
+        let Some(lo) = solver.try_eval_immediate_visible(child, &inp, false) else {
+            s.pending = Some(PendingFastChild { off_m, cx, cy, measuring_main: false });
             return StepOutcome::PushUncachedChild { slot: child, input: inp, round_for_parent: false };
         };
-        let size = commit_col_child(solver.store, s, cs_idx, dom_k, active_k, cx, cy, &fc, lo);
+        let size = commit_col_child(solver.store, s, cs_idx, active_k, cx, cy, &fc, lo);
         if s.fixed_inner_h.is_none() {
-            let child_h = if fc.is_auto_main { size.height.max(fc.cpb_main) } else { fc.main };
+            let child_h = if fc.is_auto_main() { size.height.max(fc.cpb_main) } else { fc.main };
             s.total_h += auto_main_term(child_h, mv, s.avail_main_definite);
         }
         s.cursor_y += off_m + mv + size.height;
@@ -727,23 +717,17 @@ fn step_fast_col_fixed(
         let cs_idx = child.0 as usize;
         let active_k = s.active_cursor;
         let (fc, off_m, cx, cy, lo) = if let Some(p) = s.pending.take() {
-            (p.fc, p.off_m, p.cx, p.cy, child_out.take().expect("fast col child output"))
+            let fc = solver.store.scratch.fast_children[(s.fast_base + active_k) as usize];
+            (fc, p.off_m, p.cx, p.cy, child_out.take().expect("fast col child output"))
         } else {
-            if solver.store.styles[cs_idx].box_generation_mode() == BoxGenerationMode::None {
+            if s.active_count != s.count
+                && solver.store.styles[cs_idx].box_generation_mode() == BoxGenerationMode::None
+            {
                 clear_hidden_subtree(solver.store, child);
                 s.dom_cursor += 1;
                 continue;
             }
-            let fc = if s.fast_base != NO_FAST_SLICE {
-                solver.store.scratch.fast_children[(s.fast_base + active_k) as usize]
-            } else {
-                resolve_fast_child(
-                    &solver.store.styles[cs_idx], solver.store.meta[cs_idx], s.inner_w, s.main_pct,
-                    s.inner_w, Some(s.eff_inner_w), s.align_items, true, s.whole_rows, false,
-                    s.total_grow > 0.0, false, false,
-                )
-                .expect("validated fast col child")
-            };
+            let fc = solver.store.scratch.fast_children[(s.fast_base + active_k) as usize];
             let main = resolved_fast_main(fc.main, fc.flex_grow, s.grow_free, s.total_grow);
             let off_m = compute_alignment_offset(
                 s.free_main, active_total, s.gap, s.jmode, false, active_k == 0,
@@ -761,10 +745,10 @@ fn step_fast_col_fixed(
                     .map(|v| v.max(0.0).into()),
                 vertical_margins_are_collapsible: Line::FALSE,
             };
-            if let Some(out) = solver.try_eval_immediate(child, inp, s.whole_rows) {
+            if let Some(out) = solver.try_eval_immediate_visible(child, &inp, s.whole_rows) {
                 (fc, off_m, cx, cy, out)
             } else {
-                s.pending = Some(PendingFastChild { fc, off_m, cx, cy, measuring_main: false });
+                s.pending = Some(PendingFastChild { off_m, cx, cy, measuring_main: false });
                 return StepOutcome::PushUncachedChild {
                     slot: child,
                     input: inp,
@@ -772,7 +756,7 @@ fn step_fast_col_fixed(
                 };
             }
         };
-        let size = commit_col_child(solver.store, s, cs_idx, dom_k, active_k, cx, cy, &fc, lo);
+        let size = commit_col_child(solver.store, s, cs_idx, active_k, cx, cy, &fc, lo);
         s.cursor_y += off_m + fc.margin.vertical_axis_sum() + size.height;
         s.dom_cursor += 1;
         s.active_cursor += 1;

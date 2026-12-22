@@ -3,7 +3,7 @@
 use crate::style::LayoutStyle;
 
 use super::commit::ReconcileMode;
-use super::slot::{COMMIT_DIRTY_BIT, SlotId};
+use super::slot::{COMMIT_DIRTY_BIT, DEFAULT_STYLE_FLAGS, SlotId};
 use super::{
     CommitPhase, LayoutStore, ParkedSlotLayout, STATE_EXITING, STATE_MOUNTED, STATE_PARKED,
     STATE_PARKED_EXITING, STATE_PARKED_STAGED, STATE_PARKED_STAGED_EXITING, STATE_UNMOUNTED,
@@ -366,6 +366,7 @@ impl LayoutStore {
             let idx = slot.0 as usize;
             debug_assert!(idx < self.meta.len());
             debug_assert!(matches!(self.slot_state[idx], STATE_PARKED | STATE_PARKED_EXITING));
+            self.meta[idx].debug_assert_style_flags(&self.styles[idx]);
             self.set_slot_state(idx, STATE_MOUNTED);
             if !identity_only {
                 let next_idx = first_node_idx.map_or(slot.0, |base| base + k as u32);
@@ -484,6 +485,7 @@ impl LayoutStore {
                     self.exiting_count += 1;
                     self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
                     self.styles[idx] = Default::default();
+                    self.meta[idx].set_style_flags(DEFAULT_STYLE_FLAGS);
                     if !self.grid_infos.is_empty() {
                         self.grid_infos.remove(&(s as u64));
                     }
@@ -504,6 +506,7 @@ impl LayoutStore {
                     self.exiting_count += 1;
                     self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
                     self.styles[idx] = Default::default();
+                    self.meta[idx].set_style_flags(DEFAULT_STYLE_FLAGS);
                     if !self.grid_infos.is_empty() {
                         self.grid_infos.remove(&(s as u64));
                     }

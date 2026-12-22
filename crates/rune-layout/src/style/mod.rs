@@ -23,7 +23,9 @@ use crate::types::{
 };
 
 use cold::{
-    BoxModelStyle, ColdStyle, MISC_IS_COMP_REPLACED, MISC_IS_REPLACED, MISC_IS_TABLE};
+    BM_BASIS_SHIFT, BoxModelStyle, ColdStyle, MISC_IS_COMP_REPLACED, MISC_IS_REPLACED,
+    MISC_IS_TABLE,
+};
 use half::{ONE_F16, unpack_f16, unpack_f16_bits};
 
 #[cfg(test)]
@@ -42,12 +44,21 @@ use pack::*;
 /// Compatibility alias matching `rune_taffy::CompactStyle`.
 pub type CompactStyle = LayoutStyle;
 
-/// Bit flag in [`LayoutStyle::cache_mask_flags`]: output ignores `parent_size.width`.
+/// Threshold below which up to 7 additions/subtractions of coordinates cannot overflow `f32`.
+pub(crate) const EXTREME_LAYOUT_COORD: f32 = f32::MAX * 0.125;
+
+/// Bit flag in precomputed `SlotMeta` style flags: output ignores `parent_size.width`.
 pub(crate) const CACHE_IGNORE_PW: u8 = 1 << 0;
-/// Bit flag in [`LayoutStyle::cache_mask_flags`]: output ignores `parent_size.height`.
+/// Bit flag in precomputed `SlotMeta` style flags: output ignores `parent_size.height`.
 pub(crate) const CACHE_IGNORE_PH: u8 = 1 << 1;
-/// Bit flag in [`LayoutStyle::cache_mask_flags`]: `size.width` is `%` with a potential length `max_w`.
+/// Bit flag in precomputed `SlotMeta` style flags: `size.width` is `%` with a potential length `max_w`.
 pub(crate) const CACHE_MAY_CLAMP_PW: u8 = 1 << 2;
+/// Bit flag in precomputed `SlotMeta` style flags: visible, in-flow, simple box model
+/// (non-negative inline length padding, zero border, auto inset, border-box, LTR, no overflow/
+/// aspect/contain, finite grow/shrink, safe non-negative length margins).
+pub(crate) const STYLE_SIMPLE_BOX: u8 = 1 << 3;
+/// Precomputed style flags for `LayoutStyle::default()`.
+pub(crate) const DEFAULT_STYLE_FLAGS_U8: u8 = CACHE_IGNORE_PW | CACHE_IGNORE_PH | STYLE_SIMPLE_BOX;
 
 #[derive(Debug)]
 pub struct LayoutStyle {
@@ -494,10 +505,85 @@ impl LayoutStyle {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_inline_only(&self) -> bool { self.extra.is_none() }
 
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
+    pub(crate) const fn inline_padding_is_length(&self) -> bool { (self.len_tags & 0xF000) == 0 }
+
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
+    pub(crate) const fn inline_minmax_all_auto(&self) -> bool { (self.len_tags & 0x0FF0) == 0x0AA0 }
+
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
+    pub(crate) const fn inline_height_minmax_auto(&self) -> bool { (self.len_tags & 0x0CC0) == 0x0880 }
+
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
+    pub(crate) fn inline_length_padding(&self) -> Rect<f32> {
+        if self.f16_vals[4..8] == [0; 4] {
+            return Rect::ZERO;
+        }
+        Rect {
+            left: unpack_f16(self.f16_vals[F16_PAD_L]),
+            right: unpack_f16(self.f16_vals[F16_PAD_R]),
+            top: unpack_f16(self.f16_vals[F16_PAD_T]),
+            bottom: unpack_f16(self.f16_vals[F16_PAD_B]),
+        }
+    }
+
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
+    pub(crate) fn inline_padding(&self) -> Rect<LengthPercentage> {
+        Rect {
+            left: unpack_lp(unpack_f16_bits(self.f16_vals[F16_PAD_L]), (self.len_tags & (1 << 12)) != 0),
+            right: unpack_lp(unpack_f16_bits(self.f16_vals[F16_PAD_R]), (self.len_tags & (1 << 13)) != 0),
+            top: unpack_lp(unpack_f16_bits(self.f16_vals[F16_PAD_T]), (self.len_tags & (1 << 14)) != 0),
+            bottom: unpack_lp(unpack_f16_bits(self.f16_vals[F16_PAD_B]), (self.len_tags & (1 << 15)) != 0),
+        }
+    }
+
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
+    pub(crate) fn inline_size(&self) -> Size<Dimension> {
+        Size {
+            width: unpack_dim_2bit(self.size_vals[IDX_SIZE_W], self.len_tags),
+            height: unpack_dim_2bit(self.size_vals[IDX_SIZE_H], self.len_tags >> 2),
+        }
+    }
+
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
+    pub(crate) fn inline_min_size(&self) -> Size<LengthPercentageAuto> {
+        if (self.len_tags & 0x00F0) == 0x00A0 {
+            return Size::new(LengthPercentageAuto::AUTO, LengthPercentageAuto::AUTO);
+        }
+        Size {
+            width: unpack_lpa_2bit(unpack_f16_bits(self.f16_vals[F16_MIN_W]), self.len_tags >> 4),
+            height: unpack_lpa_2bit(unpack_f16_bits(self.f16_vals[F16_MIN_H]), self.len_tags >> 6),
+        }
+    }
+
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
+    pub(crate) fn inline_max_size(&self) -> Size<LengthPercentageAuto> {
+        if (self.len_tags & 0x0F00) == 0x0A00 {
+            return Size::new(LengthPercentageAuto::AUTO, LengthPercentageAuto::AUTO);
+        }
+        Size {
+            width: unpack_lpa_2bit(unpack_f16_bits(self.f16_vals[F16_MAX_W]), self.len_tags >> 8),
+            height: unpack_lpa_2bit(unpack_f16_bits(self.f16_vals[F16_MAX_H]), self.len_tags >> 10),
+        }
+    }
+
+    /// Reads `(flex_grow, flex_shrink, margin, flex_basis)` for a `STYLE_SIMPLE_BOX` node with at
+    /// most one cold `BoxModelStyle` dereference (and zero `overflow` checks).
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
+    pub(crate) fn simple_box_flex_fields(&self) -> (f32, f32, Rect<f32>, Dimension) {
+        if let Some(bm) = self.bm() {
+            let fb = unpack_dim_2bit(bm.flex_basis_val, ((bm.tags >> BM_BASIS_SHIFT) & 0b11) as u16);
+            (bm.flex_grow, bm.flex_shrink, bm.margin_length_rect(), fb)
+        } else {
+            let fb = if (self.mode_flags & MODE_BASIS_ZERO) != 0 { Dimension::ZERO } else { Dimension::AUTO };
+            (unpack_f16(self.flex_grow_f16), unpack_f16(self.flex_shrink_f16), Rect::ZERO, fb)
+        }
+    }
+
     /// Returns `(pct, max_w)` when `size.width` is a positive finite `Percent(pct)` (always stored
     /// inline in `size_vals[0]`), `max_size.width` is a finite non-negative `Length(max_w)`
     /// (inline `f16` or spilled in `OV_MAX_W`), and no other field on `self` resolves against
-    /// `parent_size.width` (matching [`Self::cache_mask_flags`]).
+    /// `parent_size.width` (matching [`Self::compute_style_flags`]).
     #[inline]
     fn clamped_percent_width_cap(&self) -> Option<(f32, f32)> {
         let t = self.len_tags;
@@ -531,37 +617,61 @@ impl LayoutStyle {
         Some((pct, if max_w == 0.0 { 0.0 } else { max_w }))
     }
 
-    /// Computes 3-bit cache-key flags ([`CACHE_IGNORE_PW`], [`CACHE_IGNORE_PH`],
-    /// [`CACHE_MAY_CLAMP_PW`]) with one `len_tags` load and at most one cold `BoxModelStyle` load.
-    /// [`CACHE_IGNORE_PW`] and [`CACHE_MAY_CLAMP_PW`] are mutually exclusive.
-    #[cfg_attr(not(feature = "size-lean"), inline(always))]
-    pub(crate) fn cache_mask_flags(&self, has_parent_w: bool) -> u8 {
+    /// Computes the 4-bit precomputed style flags stored in `SlotMeta` bits `22..26`
+    /// ([`CACHE_IGNORE_PW`], [`CACHE_IGNORE_PH`], [`CACHE_MAY_CLAMP_PW`], [`STYLE_SIMPLE_BOX`])
+    /// with one `len_tags` load and at most one cold `BoxModelStyle` load.
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
+    pub(crate) fn compute_style_flags(&self) -> u8 {
         let t = self.len_tags;
         let w_tag = t & 0b11;
         let max_w_tag = (t >> 8) & 0b11;
-        let no_other_w_pct = ((t >> 4) & 0b11) != 1 && max_w_tag != 1 && (t & 0xF000) == 0;
+        let pad_len = (t & 0xF000) == 0;
+        let no_other_w_pct = ((t >> 4) & 0b11) != 1 && max_w_tag != 1 && pad_len;
         let inline_w_ok = w_tag != 1 && no_other_w_pct;
         let inline_h_ok =
             ((t >> 2) & 0b11) != 1 && ((t >> 6) & 0b11) != 1 && ((t >> 10) & 0b11) != 1;
+        let pad_non_neg = pad_len
+            && ((self.f16_vals[F16_PAD_L]
+                | self.f16_vals[F16_PAD_R]
+                | self.f16_vals[F16_PAD_T]
+                | self.f16_vals[F16_PAD_B])
+                & 0x8000)
+                == 0;
+        let pos_code = (self.mode_flags & MODE_POS_MASK) >> MODE_POS_SHIFT;
+        let inline_simple = !self.is_hidden() && pad_non_neg && pos_code != 2;
         let Some(bm) = self.bm() else {
             let mut flags = 0u8;
             if inline_w_ok {
                 flags |= CACHE_IGNORE_PW;
-            } else if has_parent_w && w_tag == 1 && no_other_w_pct && max_w_tag == 0 {
+            } else if w_tag == 1 && no_other_w_pct && max_w_tag == 0 {
+                flags |= CACHE_MAY_CLAMP_PW;
+            }
+            if inline_h_ok {
+                flags |= CACHE_IGNORE_PH;
+            }
+            if inline_simple {
+                flags |= STYLE_SIMPLE_BOX;
+            }
+            return flags;
+        };
+        let mut flags = 0u8;
+        if inline_simple && bm.is_simple_box() {
+            flags |= STYLE_SIMPLE_BOX;
+            if inline_w_ok {
+                flags |= CACHE_IGNORE_PW;
+            } else if w_tag == 1 && no_other_w_pct && max_w_tag == 0 {
                 flags |= CACHE_MAY_CLAMP_PW;
             }
             if inline_h_ok {
                 flags |= CACHE_IGNORE_PH;
             }
             return flags;
-        };
-        let mut flags = 0u8;
+        }
         if inline_w_ok {
             if bm.ignores_parent_width() {
                 flags |= CACHE_IGNORE_PW;
             }
-        } else if has_parent_w
-            && w_tag == 1
+        } else if w_tag == 1
             && no_other_w_pct
             && (max_w_tag == 0
                 || bm.overflow.as_deref().is_some_and(|ov| (ov.present & OV_MAX_W) != 0))

@@ -34,7 +34,7 @@ pub use slot::{BoxLayout, SlotChildIter, SlotId};
 #[cfg(test)]
 pub(crate) use slot::SlotMeta as TestSlotMeta;
 pub(crate) use cull::{CullCacheKey, CulledColumnCache, UniformCulledRun};
-pub(crate) use slot::SlotMeta;
+pub(crate) use slot::{SlotMeta, finite_inset_side};
 pub(crate) use uniform::{
     UniformDirtyEvent, UniformGridCache, invalidate_uniform_grid_ancestor,
 };

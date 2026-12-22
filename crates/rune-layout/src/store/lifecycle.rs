@@ -5,7 +5,10 @@
 use crate::cache::{CompactCache, NO_OVERFLOW};
 use crate::style::LayoutStyle;
 
-use super::slot::{ANCESTORS_STALE_BIT, BoxLayout, MUTATED_BIT, SlotId, SlotMeta, reserve_quarter_octave};
+use super::slot::{
+    ANCESTORS_STALE_BIT, BoxLayout, DEFAULT_STYLE_FLAGS, MUTATED_BIT, SlotId, SlotMeta,
+    encode_style_flags, reserve_quarter_octave,
+};
 use super::{
     CommitPhase, LayoutStore, STATE_EXITING, STATE_MOUNTED, STATE_PARKED, STATE_PARKED_EXITING,
     STATE_PARKED_STAGED, STATE_PARKED_STAGED_EXITING, STATE_UNMOUNTED, UNMOUNTED, is_mounted,
@@ -55,7 +58,7 @@ impl LayoutStore {
             None => (self.meta.len() as u32, false),
         };
         debug_assert!(is_valid_node_idx(s));
-        let meta = SlotMeta { child_start: 0, len_and_flags: MUTATED_BIT };
+        let meta = SlotMeta { child_start: 0, len_and_flags: MUTATED_BIT | DEFAULT_STYLE_FLAGS };
         let idx = s as usize;
         if reused_free {
             self.invalidate_cull_column_slot(s);
@@ -180,6 +183,7 @@ impl LayoutStore {
                 self.evict_uniform_grid_unjournaled(s as u64);
             }
         }
+        self.meta[idx].set_style_flags(DEFAULT_STYLE_FLAGS);
         if self.phase == CommitPhase::Flattening && self.born_commit[idx] != self.commit_gen {
             self.full_undo.state_undo.push((s, prev));
         }
@@ -622,8 +626,9 @@ impl LayoutStore {
                 dirty_slots.push(u.slot);
             }
         }
-        for m in &mut self.meta {
+        for (m, st) in self.meta.iter_mut().zip(&self.styles) {
             m.clear_hidden_cleared();
+            m.set_style_flags(encode_style_flags(st.compute_style_flags()));
         }
         self.hidden_cleared_count = 0;
         for (child, prev_parent) in self.full_undo.parent_undo.drain(..).rev() {

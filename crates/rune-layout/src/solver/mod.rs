@@ -18,7 +18,7 @@ use crate::geom::{AvailableSpace, Size};
 use crate::grid::GridResumeState;
 use crate::length::ExpandedDimension;
 use crate::scratch::{FlexFitMinState, FrameStacks};
-use crate::store::{LayoutStore, SlotId};
+use crate::store::{LayoutStore, SlotId, SlotMeta};
 use crate::style::{CACHE_IGNORE_PH, CACHE_IGNORE_PW, CACHE_MAY_CLAMP_PW, LayoutStyle};
 use crate::types::{
     Baselines, Display, FlexDirection, LayoutInput, LayoutOutput, RequestedAxis, RunMode,
@@ -320,12 +320,13 @@ fn apply_clamped_width(style: &LayoutStyle, input: &LayoutInput) -> LayoutInput 
 
 impl LayoutSolver<'_, '_> {
     #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
-    fn cache_key_flags(&self, idx: usize, has_parent_w: bool) -> u8 {
-        if self.store.meta[idx].child_len() != 0 || self.leaf_parent_independent {
-            self.store.styles[idx].cache_mask_flags(has_parent_w)
-        } else {
-            0
-        }
+    fn cache_key_flags(&self, idx: usize, meta: SlotMeta, has_parent_w: bool) -> u8 {
+        meta.debug_assert_style_flags(&self.store.styles[idx]);
+        if meta.child_len() != 0 || self.leaf_parent_independent {
+            let mut flags = meta.cache_flags();
+            if !has_parent_w { flags &= !CACHE_MAY_CLAMP_PW; }
+            flags
+        } else { 0 }
     }
 
     #[cold]
@@ -345,39 +346,42 @@ impl LayoutSolver<'_, '_> {
         );
     }
 
-    #[inline]
-    pub(crate) fn cache_get(&mut self, slot: SlotId, input: &LayoutInput) -> Option<LayoutOutput> {
-        let idx = slot.0 as usize;
-        if !self.store.caches[idx].may_hit(input) {
-            return None;
-        }
-        let flags = self.cache_key_flags(idx, input.parent_size.width.is_some());
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
+    fn cache_get_meta(&mut self, idx: usize, meta: SlotMeta, input: &LayoutInput) -> Option<LayoutOutput> {
+        let flags = self.cache_key_flags(idx, meta, input.parent_size.width.is_some());
         let ih = (flags & CACHE_IGNORE_PH) != 0;
-        if (flags & CACHE_MAY_CLAMP_PW) != 0 {
-            return self.cache_get_clamped(idx, input, ih);
-        }
-        let iw = (flags & CACHE_IGNORE_PW) != 0;
+        if (flags & CACHE_MAY_CLAMP_PW) != 0 { return self.cache_get_clamped(idx, input, ih); }
         let ov = self.store.cache_overflow[idx];
-        self.store.caches[idx].get_masked(ov, &self.store.cache_overflows, input, iw, ih)
+        self.store.caches[idx].get_masked(ov, &self.store.cache_overflows, input, (flags & CACHE_IGNORE_PW) != 0, ih)
     }
 
     #[inline]
-    pub(crate) fn cache_store(&mut self, slot: SlotId, input: &LayoutInput, out: &LayoutOutput) {
-        if input.run_mode == RunMode::PerformHiddenLayout {
-            return;
-        }
+    pub(crate) fn cache_get(&mut self, slot: SlotId, input: &LayoutInput) -> Option<LayoutOutput> {
         let idx = slot.0 as usize;
-        let flags = self.cache_key_flags(idx, input.parent_size.width.is_some());
+        if !self.store.caches[idx].may_hit(input) { return None; }
+        self.cache_get_meta(idx, self.store.meta[idx], input)
+    }
+
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
+    fn cache_store_meta(&mut self, slot: SlotId, idx: usize, meta: SlotMeta, input: &LayoutInput, out: &LayoutOutput) {
+        let flags = self.cache_key_flags(idx, meta, input.parent_size.width.is_some());
         let ih = (flags & CACHE_IGNORE_PH) != 0;
         if (flags & CACHE_MAY_CLAMP_PW) != 0 {
             self.cache_store_clamped(idx, input, out, ih);
         } else {
-            let iw = (flags & CACHE_IGNORE_PW) != 0;
             self.store.caches[idx].store_masked(
-                &mut self.store.cache_overflow[idx], &mut self.store.cache_overflows, input, out, iw, ih,
+                &mut self.store.cache_overflow[idx], &mut self.store.cache_overflows, input, out,
+                (flags & CACHE_IGNORE_PW) != 0, ih,
             );
         }
         self.store.invalidate_cull_cleared_for_slot(slot.0);
+    }
+
+    #[inline]
+    pub(crate) fn cache_store(&mut self, slot: SlotId, input: &LayoutInput, out: &LayoutOutput) {
+        if input.run_mode == RunMode::PerformHiddenLayout { return; }
+        let idx = slot.0 as usize;
+        self.cache_store_meta(slot, idx, self.store.meta[idx], input, out);
     }
 
     #[cold]
@@ -395,18 +399,41 @@ impl LayoutSolver<'_, '_> {
         apply_whole_rows_round(out, input, round)
     }
 
+    /// Like [`Self::try_eval_immediate`], when the caller already verified `slot` is visible and
+    /// `input.run_mode != RunMode::PerformHiddenLayout`. Takes `&LayoutInput` to skip copying.
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
+    pub(crate) fn try_eval_immediate_visible(
+        &mut self, slot: SlotId, input: &LayoutInput, round_for_parent: bool,
+    ) -> Option<LayoutOutput> {
+        let idx = slot.0 as usize;
+        debug_assert_ne!(input.run_mode, RunMode::PerformHiddenLayout);
+        debug_assert_ne!(self.store.styles[idx].display(), Display::None);
+        let meta = self.store.meta[idx];
+        if self.store.caches[idx].may_hit(input)
+            && let Some(cached) = self.cache_get_meta(idx, meta, input)
+        {
+            return Some(apply_whole_rows_round(cached, input, round_for_parent));
+        }
+        (meta.child_len() == 0).then(|| self.eval_leaf(slot, idx, meta, input, round_for_parent))
+    }
+
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
+    fn eval_leaf(&mut self, slot: SlotId, idx: usize, meta: SlotMeta, input: &LayoutInput, round: bool) -> LayoutOutput {
+        self.computed_nodes += 1;
+        let ctx = meta.has_context().then(|| self.store.resolved_node_idx(slot.0) as usize);
+        let mut out = (self.measure)(*input, ctx, &self.store.styles[idx]);
+        out.baselines.first = out.baselines.first.filter(|b| !b.is_nan());
+        self.cache_store_meta(slot, idx, meta, input, &out);
+        apply_whole_rows_round(out, input, round)
+    }
+
     /// Evaluates `slot` synchronously when it is hidden, cached, or a leaf node.
     /// Returns `None` only for uncached non-leaf containers (which must be pushed onto `work_stack`).
     #[inline]
     pub(crate) fn try_eval_immediate(
-        &mut self,
-        slot: SlotId,
-        input: LayoutInput,
-        round_for_parent: bool,
+        &mut self, slot: SlotId, input: LayoutInput, round_for_parent: bool,
     ) -> Option<LayoutOutput> {
-        if input.run_mode == RunMode::PerformHiddenLayout {
-            return Some(self.eval_hidden(slot));
-        }
+        if input.run_mode == RunMode::PerformHiddenLayout { return Some(self.eval_hidden(slot)); }
         if let Some(cached) = self.cache_get(slot, &input) {
             return Some(apply_whole_rows_round(cached, &input, round_for_parent));
         }
@@ -414,15 +441,8 @@ impl LayoutSolver<'_, '_> {
         if self.store.styles[idx].display() == Display::None {
             return Some(self.eval_display_none(slot, &input, round_for_parent));
         }
-        if self.store.meta[idx].child_len() == 0 {
-            self.computed_nodes += 1;
-            let ctx = self.store.meta[idx].has_context().then(|| self.store.resolved_node_idx(slot.0) as usize);
-            let mut out = (self.measure)(input, ctx, &self.store.styles[idx]);
-            out.baselines.first = out.baselines.first.filter(|b| !b.is_nan());
-            self.cache_store(slot, &input, &out);
-            return Some(apply_whole_rows_round(out, &input, round_for_parent));
-        }
-        None
+        let meta = self.store.meta[idx];
+        (meta.child_len() == 0).then(|| self.eval_leaf(slot, idx, meta, &input, round_for_parent))
     }
 
     #[inline]

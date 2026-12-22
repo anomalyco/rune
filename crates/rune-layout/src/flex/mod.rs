@@ -27,6 +27,7 @@ use crate::scratch::{FlexItem, FrameStacks, RectAxisExt, RectAxisSumExt, SizeAxi
 use crate::solver::aspect::{ContainerCtx, resolve_container_size_and_ratio};
 use crate::solver::root::clear_hidden_subtree;
 use crate::solver::{FramePhase, LayoutSolver, StepOutcome};
+use crate::store::SlotMeta;
 use crate::style::LayoutStyle;
 use crate::types::{
     AlignContent, AlignItems, AlignItemsKeyword, Baselines, BoxGenerationMode, BoxSizing,
@@ -55,36 +56,47 @@ pub(super) struct FlexBoxMetrics {
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn resolve_flex_box_metrics(
     st: &LayoutStyle,
+    meta: SlotMeta,
     ctx: ContainerCtx,
     parent_size: Size<Option<f32>>,
 ) -> (FlexBoxMetrics, Size<Dimension>) {
-    let padding = st.padding().resolve_or_zero(parent_size.width);
+    meta.debug_assert_style_flags(st);
     let overflow = st.overflow();
-    if st.is_inline_only() {
+    if meta.is_simple_box() || st.is_inline_only() {
+        let padding = if st.inline_padding_is_length() {
+            st.inline_length_padding()
+        } else {
+            st.inline_padding().resolve_or_zero(parent_size.width)
+        };
         let eff_size = if ctx.sizing_mode == SizingMode::InherentSize {
-            st.size()
+            st.inline_size()
         } else {
             Size::new(Dimension::AUTO, Dimension::AUTO)
+        };
+        let (min_size, max_size) = if st.inline_minmax_all_auto() {
+            (Size::NONE, Size::NONE)
+        } else {
+            (
+                st.inline_min_size().maybe_resolve(parent_size).maybe_add(Size::ZERO),
+                st.inline_max_size().maybe_resolve(parent_size).maybe_add(Size::ZERO),
+            )
         };
         return (
             FlexBoxMetrics {
                 padding, border: Rect::ZERO, pb_sum: padding.sum_axes() + Size::ZERO,
-                adj: Size::ZERO,
-                min_size: st.min_size().maybe_resolve(parent_size).maybe_add(Size::ZERO),
-                max_size: st.max_size().maybe_resolve(parent_size).maybe_add(Size::ZERO),
+                adj: Size::ZERO, min_size, max_size,
                 overflow, scrollbar_width: 0.0, box_sizing: BoxSizing::BorderBox,
                 direction: Direction::Ltr, has_aspect_ratio: false, aspect_ratio: None,
             },
             eff_size,
         );
     }
+    let padding = st.padding().resolve_or_zero(parent_size.width);
+    let raw_aspect = st.aspect_ratio();
     let (eff_size, aspect_ratio) = if ctx.sizing_mode == SizingMode::InherentSize {
         resolve_container_size_and_ratio(st, ctx)
     } else {
-        (
-            Size::new(Dimension::AUTO, Dimension::AUTO),
-            st.aspect_ratio().filter(|&r| r.is_finite() && r > 0.0),
-        )
+        (Size::new(Dimension::AUTO, Dimension::AUTO), raw_aspect.filter(|&r| r.is_finite() && r > 0.0))
     };
     let border = st.border().resolve_or_zero(parent_size.width);
     let pb_sum = padding.sum_axes() + border.sum_axes();
@@ -96,7 +108,7 @@ fn resolve_flex_box_metrics(
             min_size: st.min_size().maybe_resolve(parent_size).maybe_apply_aspect_ratio(aspect_ratio).maybe_add(adj),
             max_size: st.max_size().maybe_resolve(parent_size).maybe_apply_aspect_ratio(aspect_ratio).maybe_add(adj),
             overflow, scrollbar_width: st.scrollbar_width(), box_sizing, direction: st.direction(),
-            has_aspect_ratio: st.aspect_ratio().is_some(), aspect_ratio,
+            has_aspect_ratio: raw_aspect.is_some(), aspect_ratio,
         },
         eff_size,
     )
@@ -252,7 +264,7 @@ pub(crate) fn enter_flex(
 ) -> (Option<FramePhase>, StepOutcome) {
     let idx = node.0 as usize;
     let st = &solver.store.styles[idx];
-    let (metrics, eff_size) = resolve_flex_box_metrics(st, ctx, inputs.parent_size);
+    let (metrics, eff_size) = resolve_flex_box_metrics(st, solver.store.meta[idx], ctx, inputs.parent_size);
     let whole_col = st.whole_rows_column();
     let clamped_style = if inputs.sizing_mode == SizingMode::InherentSize {
         eff_size

@@ -12,7 +12,7 @@ use crate::cache::{CompactCache, NO_OVERFLOW, OverflowSnapshot};
 use crate::style::LayoutStyle;
 use crate::types::DetailedLayoutInfo;
 
-use super::slot::{BoxLayout, SlotId, SlotMeta};
+use super::slot::{BoxLayout, SlotId, SlotMeta, encode_style_flags};
 use super::tables::{KeyMap, detailed_grid_info_bytes};
 use super::trim::shrink_vec;
 use super::uniform::UniformGridCache;
@@ -721,8 +721,9 @@ impl LayoutStore {
         // Clear the advisory `HIDDEN_CLEARED_BIT` on every slot after replaying `slot_undo` so
         // non-journaled operations during `PartialFlattening` (e.g. direct descendant solves or
         // `release_parked_slots`) cannot leave a stale bit or desync `hidden_cleared_count`.
-        for m in &mut self.meta {
+        for (m, st) in self.meta.iter_mut().zip(&self.styles) {
             m.clear_hidden_cleared();
+            m.set_style_flags(encode_style_flags(st.compute_style_flags()));
         }
         self.hidden_cleared_count = 0;
         for (child, prev_parent) in self.partial.parent_undo.drain(..).rev() {
