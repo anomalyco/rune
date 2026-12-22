@@ -887,6 +887,7 @@ const ui = require("@rune/ui");
 const events = [];
 const logScrollY = (e) => events.push(`scroll:${e.key}:${Math.round(e.y)}`);
 const tall = () => [ui.box({ w: 80, h: 200 })];
+const FROZEN_NUM = Object.freeze({ key: 7, w: 60, h: 20 });
 module.exports = {
     render() {
         return ui.col({ w: 200, h: 400 }, [
@@ -905,8 +906,11 @@ module.exports = {
                 onScroll: (e) => events.push(`scroll:${e.key}:${Math.round(e.x)}`),
             }, [ui.box({ w: 200, h: 40 })]),
             ui.surface({ key: "oy", w: 80, h: 40 }, { scrollY: true, onScroll: logScrollY }, tall()),
+            ui.surface({ key: "by-off", w: 80, h: 40, scrollY: true }, { scrollY: false, onScroll: logScrollY }, tall()),
             ui.surface({ key: "no-scroll", w: 80, h: 40, nativeScroll: true, onScroll: logScrollY }, tall()),
             ui.surface({ key: "scroll-off", w: 80, h: 40, nativeScroll: true, scrollY: false, onScroll: logScrollY }, tall()),
+            ui.surface(FROZEN_NUM, { onMiddlePress: (e) => events.push(`mid:${e.key}`) }),
+            ui.surface({ key: "old", w: 60, h: 20 }, { key: 42, onDrag: (e) => e.phase === "down" && events.push(`drag:${e.key}`) }),
             ui.surface({ key: "bare", w: 60, h: 20 }),
             ui.linkText({ key: "bare-lnk", w: 60, h: 20, text: "Plain" }),
         ]);
@@ -932,7 +936,7 @@ module.exports = {
     assert!(rt.state.log().is_empty(), "logs: {:?}", rt.state.log());
     assert!(rt.find("bare").is_some() && rt.find("bare-lnk").is_some());
 
-    for key in ["ptr", "bare"] {
+    for key in ["ptr", "bare", "7", "42"] {
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
         rt.button_down(x, y, PointerButton::Middle);
         rt.button_up(x, y, PointerButton::Middle);
@@ -954,6 +958,7 @@ module.exports = {
         tx.scroll_to_y("sy", 40.0);
         tx.scroll_to_x("sx", 30.0);
         tx.scroll_to_y("oy", 25.0);
+        tx.scroll_to_y("by-off", 15.0);
         tx.scroll_to_y("no-scroll", 40.0);
         tx.scroll_to_y("scroll-off", 40.0);
     });
@@ -966,14 +971,9 @@ module.exports = {
     };
     let events: Vec<&str> = items.iter().filter_map(crate::Data::as_str).collect();
     for want in [
-        "mid:middle-press:ptr",
-        "drag:down:ptr",
-        "drag:move:ptr",
-        "drag:up:ptr",
-        "link:link:lnk:https://example.com",
-        "scroll:sy:40",
-        "scroll:sx:30",
-        "scroll:oy:25",
+        "mid:middle-press:ptr", "mid:7", "drag:down:ptr", "drag:move:ptr", "drag:up:ptr",
+        "drag:42", "link:link:lnk:https://example.com",
+        "scroll:sy:40", "scroll:sx:30", "scroll:oy:25", "scroll:by-off:15",
     ] {
         assert!(events.contains(&want), "missing `{want}` in {events:?}");
     }

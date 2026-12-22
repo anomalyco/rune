@@ -11,7 +11,7 @@ use rune_core::fx::FxHashMap;
 
 use super::atoms::PropName;
 use super::nodes::{is_props_obj, take_children};
-use super::props::{Atom, Props, Value};
+use super::props::{Atom, Props, Value, format_num};
 use super::{Callback, Env, Frame, TEMPLATES_CAP, top, unwrap_handle, wrap_handle};
 use crate::Data;
 
@@ -173,17 +173,23 @@ impl HostEntries {
     }
 
     #[inline]
+    fn has_true(&self, name: &str) -> bool {
+        (0..self.len()).any(|i| matches!(self.get(i), (k, Some(Prop::Bool(true))) if k == name))
+    }
+
+    #[inline]
     fn find_key(&self) -> Option<Rc<str>> {
-        (0..self.len()).rev().find_map(|i| match self {
-            HostEntries::Cached(s) => match (&s[i].name, &s[i].prop) {
-                (PropName::Atom(Atom::Key), Some(Prop::String(v))) => Some(v.as_str().into()),
-                _ => None,
-            },
-            HostEntries::Owned(v) => match (&v[i].name, &v[i].prop) {
+        (0..self.len()).rev().find_map(|i| {
+            let (name, prop) = match self {
+                HostEntries::Cached(s) => (&s[i].name, s[i].prop.as_ref()),
+                HostEntries::Owned(v) => (&v[i].name, v[i].prop.as_ref()),
+                HostEntries::Empty => return None,
+            };
+            match (name, prop) {
                 (PropName::Atom(Atom::Key), Some(Prop::String(s))) => Some(s.as_str().into()),
+                (PropName::Atom(Atom::Key), Some(Prop::Number(n))) => Some(format_num(*n).into()),
                 _ => None,
-            },
-            HostEntries::Empty => None,
+            }
         })
     }
 
@@ -272,11 +278,8 @@ impl NodeArgs {
         Some(prop)
     }
 
-    fn peek(&self, name: &str) -> Option<&Prop> {
-        self.over
-            .rposition_some(name)
-            .or_else(|| self.base.rposition_some(name))
-            .map(|(_, prop)| prop)
+    fn has_true(&self, name: &str) -> bool {
+        self.over.has_true(name) || self.base.has_true(name)
     }
 
     #[inline]
@@ -406,9 +409,8 @@ impl NodeArgs {
         let Some(h) = self.handler(name) else {
             return el;
         };
-        let scrolls = matches!(self.peek("scrollY"), Some(Prop::Bool(true)))
-            || matches!(self.peek("scrollX"), Some(Prop::Bool(true)));
-        if scrolls {
+        // Matches `props/decode.rs`, enabling scroll axes additively without clearing on `false`.
+        if self.has_true("scrollY") || self.has_true("scrollX") {
             (self.attach.scroll)(el, h.0, self.key())
         } else {
             el
