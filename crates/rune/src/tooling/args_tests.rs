@@ -244,6 +244,8 @@ fn flags_and_parser_stay_synchronized() {
             assert_eq!(spec.value, FlagValue::None);
             assert_eq!(lookup_flag("--help"), Some(FlagId::Help));
             assert_eq!(lookup_flag("-h"), Some(FlagId::Help));
+            let err = Args::try_parse_from(vec_s(&["--help=foo"])).unwrap_err().message();
+            assert!(err.contains("does not take a value"), "--help=foo: {err}");
             continue;
         }
         #[cfg(feature = "hot")]
@@ -252,6 +254,8 @@ fn flags_and_parser_stay_synchronized() {
             assert_eq!(spec.value, FlagValue::None);
             assert_eq!(spec.feature, Some("hot"));
             assert_eq!(lookup_flag("--hot"), Some(FlagId::Hot));
+            let err = Args::try_parse_from(vec_s(&["--hot=1"])).unwrap_err().message();
+            assert!(err.contains("does not take a value"), "--hot=1: {err}");
             continue;
         }
 
@@ -263,6 +267,11 @@ fn flags_and_parser_stay_synchronized() {
                 argv.push(spec.name.to_owned());
                 let (_, extra) = Args::parse_process_argv(argv, true);
                 assert!(extra.is_empty(), "{} left unexpected extra args: {extra:?}", spec.name);
+
+                let mut eq_argv = vec_s(&companions);
+                eq_argv.push(format!("{}=1", spec.name));
+                let err = Args::try_parse_from(eq_argv).unwrap_err().message();
+                assert!(err.contains("does not take a value"), "{}=1: {err}", spec.name);
             }
             FlagValue::Required(_) => {
                 let value = sample.unwrap_or_else(|| panic!("add a sample value in args_tests.rs for {}", spec.name));
@@ -271,9 +280,14 @@ fn flags_and_parser_stay_synchronized() {
                 argv.push(value.to_owned());
                 let (_, extra) = Args::parse_process_argv(argv, true);
                 assert!(extra.is_empty(), "{} {value} left unexpected extra args: {extra:?}", spec.name);
+
+                let mut eq_argv = vec_s(&companions);
+                eq_argv.push(format!("{}={value}", spec.name));
+                let (_, eq_extra) = Args::parse_process_argv(eq_argv, true);
+                assert!(eq_extra.is_empty(), "{}={value} left unexpected extra args: {eq_extra:?}", spec.name);
                 if spec.repeatable {
                     let mut repeated = vec_s(&companions);
-                    repeated.extend([spec.name.to_owned(), value.to_owned(), spec.name.to_owned(), value.to_owned()]);
+                    repeated.extend([spec.name.to_owned(), value.to_owned(), format!("{}={value}", spec.name)]);
                     let (args, extra) = Args::parse_process_argv(repeated, true);
                     assert!(extra.is_empty(), "repeated {} left unexpected extra args: {extra:?}", spec.name);
                     assert_eq!(args.crops.len(), 2, "repeated {} should accumulate", spec.name);
@@ -295,6 +309,11 @@ fn flags_and_parser_stay_synchronized() {
                 with_val.extend([spec.name.to_owned(), value.to_owned()]);
                 let (_, extra_val) = Args::parse_process_argv(with_val, true);
                 assert!(extra_val.is_empty(), "{} {value} left unexpected extra args: {extra_val:?}", spec.name);
+
+                let mut eq_then_pos = vec_s(&companions);
+                eq_then_pos.extend([format!("{}={value}", spec.name), "keep-me".to_owned()]);
+                let (_, extra_eq) = Args::parse_process_argv(eq_then_pos, true);
+                assert_eq!(extra_eq, vec_s(&["keep-me"]), "{}={value} left unexpected extra args: {extra_eq:?}", spec.name);
             }
             other => panic!("unexpected FlagValue {other:?} on {}", spec.name),
         }
@@ -875,6 +894,57 @@ fn native_cli_parsing_remains_invariant_with_tooling() {
     assert!(Args::try_parse_from(vec_s(&["--snap"])).is_err());
     assert!(!flags_for(true).is_empty());
     assert!(HELP.contains("--snap"));
+}
+
+#[test]
+fn equals_form_flags_parse_values_and_reject_switches() {
+    use crate::input::keycaps::Corner;
+
+    let (parsed, extra) = Args::try_parse_from(vec_s(&[
+        "--snap=dir/a=b.png",
+        "--at=0.5",
+        "--size=640x480",
+        "--scale=2",
+        "--theme=light",
+        "--playground=Sheet/Pane",
+        "--keys=top-right",
+        "--crop=0,0,100,100",
+        "--app-flag=123",
+        "--=keep",
+        "-h=keep",
+    ]))
+    .expect("equals-form flags must parse");
+    assert!(parsed.headless());
+    assert_eq!(parsed.snap, Some(PathBuf::from("dir/a=b.png")));
+    assert_eq!(parsed.at, Some(0.5));
+    assert_eq!(parsed.size, Some((640.0, 480.0)));
+    assert_eq!(parsed.scale, Some(2.0));
+    assert_eq!(parsed.theme.as_deref(), Some("light"));
+    assert_eq!(parsed.playground, Some(Some("Sheet/Pane".into())));
+    assert_eq!(parsed.keys, Some(Corner::TopRight));
+    assert_eq!(parsed.crops, vec![[0.0, 0.0, 100.0, 100.0]]);
+    assert_eq!(extra, vec_s(&["--app-flag=123", "--=keep", "-h=keep"]));
+
+    let (stories, extra_stories) = Args::try_parse_from(vec_s(&["--list-stories=stories.json", "after"])).unwrap();
+    assert_eq!(stories.list_stories, Some(Some(PathBuf::from("stories.json"))));
+    assert_eq!(extra_stories, vec_s(&["after"]));
+
+    assert!(Args::try_parse_from(vec_s(&["--keys=bogus"])).is_err());
+    assert!(Args::try_parse_from(vec_s(&["--keys="])).is_err());
+    assert!(Args::try_parse_from(vec_s(&["--at=bad"])).is_err());
+    assert!(Args::try_parse_from(vec_s(&["--snap=out.png", "--settle=true"])).unwrap_err().message().contains("does not take a value"));
+    assert!(Args::try_parse_from(vec_s(&["--help=foo"])).unwrap_err().message().contains("does not take a value"));
+
+    #[cfg(not(feature = "hot"))]
+    for bad_hot in ["--hot=1", "--snap-on-patch=out.png", "--hot-control=ctrl.json"] {
+        let err = Args::try_parse_from(vec_s(&[bad_hot])).unwrap_err().message();
+        assert!(err.contains("rune/hot"), "{bad_hot}: {err}");
+    }
+
+    let raw = vec_s(&["--snap=out.png", "--at=0.5"]);
+    let (off, off_extra) = Args::parse_process_argv(raw.clone(), false);
+    assert!(!off.headless() && off.snap.is_none() && off.at.is_none());
+    assert_eq!(off_extra, raw);
 }
 
 #[test]
