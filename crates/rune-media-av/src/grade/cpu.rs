@@ -256,6 +256,210 @@ pub fn eval_grain_pixel(rgb: [f32; 3], px: u32, py: u32, params: &FilmGrain) -> 
     .map(sanitize_sample_f32)
 }
 
+const MAX_BLUR_TAPS: usize = (super::params::MAX_BLUR_RADIUS as usize) * 2 + 1;
+
+struct BlurKernel {
+    weights: [f32; MAX_BLUR_TAPS],
+    r: usize,
+    taps: usize,
+    inv: f32,
+}
+
+impl BlurKernel {
+    fn new(params: &PreviewBlur) -> Self {
+        let (sigma, k) = params.kernel_params();
+        let inv_two_sigma_sq = 0.5 / (sigma * sigma);
+        let r = k as usize;
+        let radius = k as i32;
+        let taps = 2 * r + 1;
+        let mut weights = [0.0f32; MAX_BLUR_TAPS];
+        let mut wsum = 0.0f32;
+        for (slot, i) in weights[..taps].iter_mut().zip(-radius..=radius) {
+            let fi = i as f32;
+            let weight = (-(fi * fi) * inv_two_sigma_sq).exp();
+            *slot = weight;
+            wsum += weight;
+        }
+        Self { weights, r, taps, inv: 1.0 / wsum.max(1e-6) }
+    }
+
+    #[inline]
+    fn weights(&self) -> &[f32] {
+        &self.weights[..self.taps]
+    }
+}
+
+/// Runs the horizontal Gaussian pass for one row into `dst_row`, preserving exact accumulation
+/// order and `+0.0` accumulator initialization when a ring slot is reused.
+fn blur_horiz_row(
+    src_row: &[[f32; 4]],
+    clean_row: &mut [[f32; 4]],
+    dst_row: &mut [[f32; 4]],
+    kernel: &BlurKernel,
+) {
+    let w = src_row.len();
+    let r = kernel.r;
+    for (dst, &p) in clean_row.iter_mut().zip(src_row) {
+        *dst = p.map(sanitize_sample_f32);
+    }
+    dst_row.fill([0.0f32; 4]);
+    let src_row = &*clean_row;
+    let first = src_row[0];
+    let last = src_row[w - 1];
+    for (tap_idx, &weight) in kernel.weights().iter().enumerate() {
+        if tap_idx < r {
+            let neg = r - tap_idx;
+            let clamp_n = neg.min(w);
+            let pw = [
+                first[0] * weight,
+                first[1] * weight,
+                first[2] * weight,
+                first[3] * weight,
+            ];
+            for acc in &mut dst_row[..clamp_n] {
+                acc[0] += pw[0];
+                acc[1] += pw[1];
+                acc[2] += pw[2];
+                acc[3] += pw[3];
+            }
+            if neg < w {
+                for (acc, &p) in dst_row[neg..].iter_mut().zip(&src_row[..w - neg]) {
+                    acc[0] += p[0] * weight;
+                    acc[1] += p[1] * weight;
+                    acc[2] += p[2] * weight;
+                    acc[3] += p[3] * weight;
+                }
+            }
+        } else if tap_idx == r {
+            for (acc, &p) in dst_row.iter_mut().zip(src_row) {
+                acc[0] += p[0] * weight;
+                acc[1] += p[1] * weight;
+                acc[2] += p[2] * weight;
+                acc[3] += p[3] * weight;
+            }
+        } else {
+            let pos = tap_idx - r;
+            let interior = w.saturating_sub(pos);
+            if interior > 0 {
+                for (acc, &p) in dst_row[..interior].iter_mut().zip(&src_row[pos..]) {
+                    acc[0] += p[0] * weight;
+                    acc[1] += p[1] * weight;
+                    acc[2] += p[2] * weight;
+                    acc[3] += p[3] * weight;
+                }
+            }
+            let pw = [
+                last[0] * weight,
+                last[1] * weight,
+                last[2] * weight,
+                last[3] * weight,
+            ];
+            for acc in &mut dst_row[interior..] {
+                acc[0] += pw[0];
+                acc[1] += pw[1];
+                acc[2] += pw[2];
+                acc[3] += pw[3];
+            }
+        }
+    }
+    for acc in dst_row.iter_mut() {
+        acc[0] *= kernel.inv;
+        acc[1] *= kernel.inv;
+        acc[2] *= kernel.inv;
+        acc[3] *= kernel.inv;
+    }
+}
+
+/// Accumulates the vertical Gaussian pass for row `y` from `ring` into zero-initialized `out_row`.
+fn blur_vert_row(
+    ring: &[[f32; 4]],
+    ring_rows: usize,
+    w: usize,
+    h: usize,
+    y: usize,
+    kernel: &BlurKernel,
+    out_row: &mut [[f32; 4]],
+) {
+    for (tap_idx, &weight) in kernel.weights().iter().enumerate() {
+        let sy = (y + tap_idx).saturating_sub(kernel.r).min(h - 1);
+        let slot = (sy % ring_rows) * w;
+        let h_row = &ring[slot..slot + w];
+        for (acc, &p) in out_row.iter_mut().zip(h_row) {
+            acc[0] += p[0] * weight;
+            acc[1] += p[1] * weight;
+            acc[2] += p[2] * weight;
+            acc[3] += p[3] * weight;
+        }
+    }
+    for acc in out_row.iter_mut() {
+        for ch in acc.iter_mut() {
+            let v = *ch * kernel.inv;
+            *ch = if v.is_finite() { v } else { sanitize_sample_f32(v) };
+        }
+    }
+}
+
+/// Allocates a `(2r + 1).min(h)`-row ring buffer and one sanitized-row scratch buffer, priming
+/// rows `0..r.min(h)`. Because `ring_rows <= h` and callers guarantee `w * h <= src.len()`,
+/// `ring_rows * w` cannot overflow `usize` or exceed the input allocation.
+fn prime_blur_ring(
+    src: &[[f32; 4]],
+    w: usize,
+    h: usize,
+    kernel: &BlurKernel,
+) -> (Vec<[f32; 4]>, Vec<[f32; 4]>, usize) {
+    let ring_rows = kernel.taps.min(h);
+    let mut ring = vec![[0.0f32; 4]; ring_rows * w];
+    let mut clean_row = vec![[0.0f32; 4]; w];
+    for sy in 0..kernel.r.min(h) {
+        let row = sy * w;
+        blur_horiz_row(&src[row..row + w], &mut clean_row, &mut ring[row..row + w], kernel);
+    }
+    (ring, clean_row, ring_rows)
+}
+
+/// Streams separable blur from `src` into freshly zeroed `dst` via a rolling `(2r + 1)`-row ring.
+fn blur_into(src: &[[f32; 4]], dst: &mut [[f32; 4]], w: usize, h: usize, kernel: &BlurKernel) {
+    let (mut ring, mut clean_row, ring_rows) = prime_blur_ring(src, w, h, kernel);
+    for (y, out_row) in dst.chunks_exact_mut(w).enumerate() {
+        let next_y = y + kernel.r;
+        if next_y < h {
+            let slot = (next_y % ring_rows) * w;
+            blur_horiz_row(
+                &src[next_y * w..(next_y + 1) * w],
+                &mut clean_row,
+                &mut ring[slot..slot + w],
+                kernel,
+            );
+        }
+        blur_vert_row(&ring, ring_rows, w, h, y, kernel, out_row);
+    }
+}
+
+/// Streams separable blur in place across `pixels` using a rolling `(2r + 1)`-row ring.
+///
+/// Each input row `sy` is blurred horizontally into `ring[sy % ring_rows]` before output row `y`
+/// overwrites `pixels[y]` (since `next_y = y + r >= y` and `ring` retains the full `[y - r, y + r]`
+/// window), so overwriting `pixels[y]` never clobbers an unread source row.
+fn blur_in_place(pixels: &mut [[f32; 4]], w: usize, h: usize, kernel: &BlurKernel) {
+    let (mut ring, mut clean_row, ring_rows) = prime_blur_ring(pixels, w, h, kernel);
+    for y in 0..h {
+        let next_y = y + kernel.r;
+        if next_y < h {
+            let slot = (next_y % ring_rows) * w;
+            blur_horiz_row(
+                &pixels[next_y * w..(next_y + 1) * w],
+                &mut clean_row,
+                &mut ring[slot..slot + w],
+                kernel,
+            );
+        }
+        let out_row = &mut pixels[y * w..(y + 1) * w];
+        out_row.fill([0.0f32; 4]);
+        blur_vert_row(&ring, ring_rows, w, h, y, kernel, out_row);
+    }
+}
+
 /// Evaluates separable 2-pass Gaussian [`PreviewBlur`], matching `pass_single.wgsl::fs_blur`.
 #[must_use]
 pub fn eval_blur_separable(src: &RgbaImageF32, params: &PreviewBlur) -> RgbaImageF32 {
@@ -270,121 +474,9 @@ pub fn eval_blur_separable(src: &RgbaImageF32, params: &PreviewBlur) -> RgbaImag
     else {
         return src.clone();
     };
-    let (sigma, k) = params.kernel_params();
-    let inv_two_sigma_sq = 0.5 / (sigma * sigma);
-    let r = k as usize;
-    let radius = k as i32;
-    let taps = 2 * r + 1;
-    let mut weights_buf = [0.0f32; (super::params::MAX_BLUR_RADIUS as usize) * 2 + 1];
-    let weights = &mut weights_buf[..taps];
-    let mut wsum = 0.0f32;
-    for (slot, i) in weights.iter_mut().zip(-radius..=radius) {
-        let fi = i as f32;
-        let weight = (-(fi * fi) * inv_two_sigma_sq).exp();
-        *slot = weight;
-        wsum += weight;
-    }
-    let weights = &*weights;
-    let inv = 1.0 / wsum.max(1e-6);
-
-    // Horizontal pass: accumulate taps `-radius..=radius` across contiguous row sub-slices.
-    let mut horiz = vec![[0.0f32; 4]; total];
-    let mut clean_row = vec![[0.0f32; 4]; w];
-    for (src_row, dst_row) in src.pixels[..total]
-        .chunks_exact(w)
-        .zip(horiz.chunks_exact_mut(w))
-    {
-        for (dst, &p) in clean_row.iter_mut().zip(src_row) {
-            *dst = p.map(sanitize_sample_f32);
-        }
-        let src_row = clean_row.as_slice();
-        let first = src_row[0];
-        let last = src_row[w - 1];
-        for (tap_idx, &weight) in weights.iter().enumerate() {
-            if tap_idx < r {
-                let neg = r - tap_idx;
-                let clamp_n = neg.min(w);
-                let pw = [
-                    first[0] * weight,
-                    first[1] * weight,
-                    first[2] * weight,
-                    first[3] * weight,
-                ];
-                for acc in &mut dst_row[..clamp_n] {
-                    acc[0] += pw[0];
-                    acc[1] += pw[1];
-                    acc[2] += pw[2];
-                    acc[3] += pw[3];
-                }
-                if neg < w {
-                    for (acc, &p) in dst_row[neg..].iter_mut().zip(&src_row[..w - neg]) {
-                        acc[0] += p[0] * weight;
-                        acc[1] += p[1] * weight;
-                        acc[2] += p[2] * weight;
-                        acc[3] += p[3] * weight;
-                    }
-                }
-            } else if tap_idx == r {
-                for (acc, &p) in dst_row.iter_mut().zip(src_row) {
-                    acc[0] += p[0] * weight;
-                    acc[1] += p[1] * weight;
-                    acc[2] += p[2] * weight;
-                    acc[3] += p[3] * weight;
-                }
-            } else {
-                let pos = tap_idx - r;
-                let interior = w.saturating_sub(pos);
-                if interior > 0 {
-                    for (acc, &p) in dst_row[..interior].iter_mut().zip(&src_row[pos..]) {
-                        acc[0] += p[0] * weight;
-                        acc[1] += p[1] * weight;
-                        acc[2] += p[2] * weight;
-                        acc[3] += p[3] * weight;
-                    }
-                }
-                let pw = [
-                    last[0] * weight,
-                    last[1] * weight,
-                    last[2] * weight,
-                    last[3] * weight,
-                ];
-                for acc in &mut dst_row[interior..] {
-                    acc[0] += pw[0];
-                    acc[1] += pw[1];
-                    acc[2] += pw[2];
-                    acc[3] += pw[3];
-                }
-            }
-        }
-        for acc in dst_row.iter_mut() {
-            acc[0] *= inv;
-            acc[1] *= inv;
-            acc[2] *= inv;
-            acc[3] *= inv;
-        }
-    }
-
-    // Vertical pass: stream whole horizontal rows sequentially into each output row.
+    let kernel = BlurKernel::new(params);
     let mut out = vec![[0.0f32; 4]; total];
-    for (y, out_row) in out.chunks_exact_mut(w).enumerate() {
-        for (tap_idx, &weight) in weights.iter().enumerate() {
-            let sy = (y + tap_idx).saturating_sub(r).min(h - 1);
-            let h_row = &horiz[sy * w..(sy + 1) * w];
-            for (acc, &p) in out_row.iter_mut().zip(h_row) {
-                acc[0] += p[0] * weight;
-                acc[1] += p[1] * weight;
-                acc[2] += p[2] * weight;
-                acc[3] += p[3] * weight;
-            }
-        }
-        for acc in out_row.iter_mut() {
-            for ch in acc.iter_mut() {
-                let v = *ch * inv;
-                *ch = if v.is_finite() { v } else { sanitize_sample_f32(v) };
-            }
-        }
-    }
-
+    blur_into(&src.pixels[..total], &mut out, w, h, &kernel);
     RgbaImageF32 { width: src.width, height: src.height, pixels: out }
 }
 
@@ -450,6 +542,69 @@ pub fn eval_wipe_pixel(
     .map(sanitize_sample_f32)
 }
 
+#[inline]
+fn map_rgb_alloc(pixels: &[[f32; 4]], f: impl Fn([f32; 3]) -> [f32; 3]) -> Vec<[f32; 4]> {
+    pixels
+        .iter()
+        .map(|&px| {
+            let rgb = f([px[0], px[1], px[2]]);
+            [rgb[0], rgb[1], rgb[2], sanitize_sample_f32(px[3])]
+        })
+        .collect()
+}
+
+/// Fuses allocation of the working frame with the first active stage, skipping `primary.clone()`.
+fn eval_first_stage(
+    primary: &RgbaImageF32,
+    secondary: Option<&RgbaImageF32>,
+    stage: &GradeStage,
+) -> Result<RgbaImageF32, GradeError> {
+    let w = primary.width;
+    let h = primary.height;
+    let pixels = match stage {
+        GradeStage::Primary(p) => map_rgb_alloc(&primary.pixels, |rgb| eval_primary(rgb, p)),
+        GradeStage::Cdl(cdl) => map_rgb_alloc(&primary.pixels, |rgb| eval_cdl(rgb, cdl)),
+        GradeStage::Lut3d(lut) => map_rgb_alloc(&primary.pixels, |rgb| eval_lut(rgb, lut)),
+        GradeStage::Grain(grain) => {
+            let (wu, hu) = (w as usize, h as usize);
+            let mut out = Vec::with_capacity(primary.pixels.len());
+            for (y, row) in primary.pixels.chunks_exact(wu).take(hu).enumerate() {
+                let y = y as u32;
+                for (x, &px) in row.iter().enumerate() {
+                    let rgb = eval_grain_pixel([px[0], px[1], px[2]], x as u32, y, grain);
+                    out.push([rgb[0], rgb[1], rgb[2], sanitize_sample_f32(px[3])]);
+                }
+            }
+            out
+        }
+        GradeStage::Blur(blur) => return Ok(eval_blur_separable(primary, blur)),
+        GradeStage::Wipe(wipe) => {
+            let sec = secondary.ok_or(GradeError::MissingSecondaryInput)?;
+            let (wu, hu) = (w as usize, h as usize);
+            let (fw, fh) = (w as f32, h as f32);
+            let mut out = Vec::with_capacity(primary.pixels.len());
+            for (y, (src_row, sec_row)) in primary
+                .pixels
+                .chunks_exact(wu)
+                .take(hu)
+                .zip(sec.pixels.chunks_exact(wu))
+                .enumerate()
+            {
+                let v = (y as f32 + 0.5) / fh;
+                for (x, (&px, &spx)) in src_row.iter().zip(sec_row).enumerate() {
+                    let u = (x as f32 + 0.5) / fw;
+                    out.push(eval_wipe_pixel(px, spx, [u, v], wipe));
+                }
+            }
+            out
+        }
+        GradeStage::Custom(_) => {
+            return Err(GradeError::UnsupportedOnCpu("custom WGSL stage"));
+        }
+    };
+    Ok(RgbaImageF32 { width: w, height: h, pixels })
+}
+
 /// Evaluates an ordered [`GradeChain`] on CPU in `f32` precision, bypassing all identity stages.
 pub fn evaluate_chain(
     primary: &RgbaImageF32,
@@ -469,12 +624,19 @@ pub fn evaluate_chain(
             });
         }
     }
+    if chain.active_stages().any(|s| matches!(s, GradeStage::Custom(_))) {
+        return Err(GradeError::UnsupportedOnCpu("custom WGSL stage"));
+    }
 
-    let mut cur = primary.clone();
+    let mut stages = chain.active_stages();
+    let Some(first) = stages.next() else {
+        return Ok(primary.clone());
+    };
+    let mut cur = eval_first_stage(primary, secondary, first)?;
     let w = cur.width;
     let h = cur.height;
 
-    for stage in chain.active_stages() {
+    for stage in stages {
         match stage {
             GradeStage::Primary(p) => {
                 for px in &mut cur.pixels {
@@ -507,7 +669,10 @@ pub fn evaluate_chain(
                 }
             }
             GradeStage::Blur(blur) => {
-                cur = eval_blur_separable(&cur, blur);
+                if !blur.is_identity() {
+                    let kernel = BlurKernel::new(blur);
+                    blur_in_place(&mut cur.pixels, w as usize, h as usize, &kernel);
+                }
             }
             GradeStage::Wipe(wipe) => {
                 let sec = secondary.ok_or(GradeError::MissingSecondaryInput)?;

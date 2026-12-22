@@ -4,7 +4,8 @@ use super::cpu::{
 };
 use super::lut::{Lut3d, LutInterpolation};
 use super::params::{
-    AscCdl, CustomPass, FilmGrain, GradeChain, LutStage, PreviewBlur, PrimaryGrade, WipeComposite,
+    AscCdl, CustomPass, FilmGrain, GradeChain, GradeStage, LutStage, PreviewBlur, PrimaryGrade,
+    WipeComposite,
 };
 use super::config::GradeError;
 use std::sync::Arc;
@@ -448,4 +449,339 @@ fn blur_primary_cdl_and_chain_sanitize_extreme_and_non_finite_values() {
     for p in &blur_out.pixels {
         assert!(p.iter().all(|v| v.is_finite() && v.abs() < 1.01e16), "p={p:?}");
     }
+}
+
+fn sanitize_sample_ref(v: f32) -> f32 {
+    if v.is_nan() { 0.0 } else { v.clamp(-1e16, 1e16) }
+}
+
+fn eval_blur_full_frame_ref(src: &RgbaImageF32, params: &PreviewBlur) -> RgbaImageF32 {
+    if params.is_identity() {
+        return src.clone();
+    }
+    let w = src.width as usize;
+    let h = src.height as usize;
+    let Some(total) = w
+        .checked_mul(h)
+        .filter(|&n| w > 0 && h > 0 && src.pixels.len() >= n)
+    else {
+        return src.clone();
+    };
+    let (sigma, k) = params.kernel_params();
+    let inv_two_sigma_sq = 0.5 / (sigma * sigma);
+    let r = k as usize;
+    let radius = k as i32;
+    let mut weights = Vec::with_capacity(2 * r + 1);
+    let mut wsum = 0.0f32;
+    for i in -radius..=radius {
+        let fi = i as f32;
+        let weight = (-(fi * fi) * inv_two_sigma_sq).exp();
+        weights.push(weight);
+        wsum += weight;
+    }
+    let inv = 1.0 / wsum.max(1e-6);
+    let mut horiz = vec![[0.0f32; 4]; total];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = [0.0f32; 4];
+            for (tap_idx, &weight) in weights.iter().enumerate() {
+                let sx = (x + tap_idx).saturating_sub(r).min(w - 1);
+                let p = src.pixels[row + sx].map(sanitize_sample_ref);
+                for c in 0..4 {
+                    acc[c] += p[c] * weight;
+                }
+            }
+            horiz[row + x] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+        }
+    }
+    let mut out = vec![[0.0f32; 4]; total];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = [0.0f32; 4];
+            for (tap_idx, &weight) in weights.iter().enumerate() {
+                let sy = (y + tap_idx).saturating_sub(r).min(h - 1);
+                let p = horiz[sy * w + x];
+                for c in 0..4 {
+                    acc[c] += p[c] * weight;
+                }
+            }
+            for c in 0..4 {
+                let v = acc[c] * inv;
+                out[row + x][c] = if v.is_finite() { v } else { sanitize_sample_ref(v) };
+            }
+        }
+    }
+    RgbaImageF32 { width: src.width, height: src.height, pixels: out }
+}
+
+fn evaluate_chain_ref(
+    primary: &RgbaImageF32,
+    secondary: Option<&RgbaImageF32>,
+    chain: &GradeChain,
+) -> Result<RgbaImageF32, GradeError> {
+    let mut cur = primary.clone();
+    let (w, h) = (cur.width, cur.height);
+    let (wu, hu) = (w as usize, h as usize);
+    for stage in chain.active_stages() {
+        match stage {
+            GradeStage::Primary(p) => {
+                for px in &mut cur.pixels {
+                    let rgb = eval_primary([px[0], px[1], px[2]], p);
+                    *px = [rgb[0], rgb[1], rgb[2], sanitize_sample_ref(px[3])];
+                }
+            }
+            GradeStage::Cdl(cdl) => {
+                for px in &mut cur.pixels {
+                    let rgb = eval_cdl([px[0], px[1], px[2]], cdl);
+                    *px = [rgb[0], rgb[1], rgb[2], sanitize_sample_ref(px[3])];
+                }
+            }
+            GradeStage::Lut3d(lut) => {
+                for px in &mut cur.pixels {
+                    let rgb = eval_lut([px[0], px[1], px[2]], lut);
+                    *px = [rgb[0], rgb[1], rgb[2], sanitize_sample_ref(px[3])];
+                }
+            }
+            GradeStage::Grain(grain) => {
+                for (y, row) in cur.pixels.chunks_exact_mut(wu).take(hu).enumerate() {
+                    let y = y as u32;
+                    for (x, px) in row.iter_mut().enumerate() {
+                        let rgb = eval_grain_pixel([px[0], px[1], px[2]], x as u32, y, grain);
+                        *px = [rgb[0], rgb[1], rgb[2], sanitize_sample_ref(px[3])];
+                    }
+                }
+            }
+            GradeStage::Blur(blur) => {
+                cur = eval_blur_full_frame_ref(&cur, blur);
+            }
+            GradeStage::Wipe(wipe) => {
+                let sec = secondary.ok_or(GradeError::MissingSecondaryInput)?;
+                let (fw, fh) = (w as f32, h as f32);
+                for (y, (cur_row, sec_row)) in cur
+                    .pixels
+                    .chunks_exact_mut(wu)
+                    .take(hu)
+                    .zip(sec.pixels.chunks_exact(wu))
+                    .enumerate()
+                {
+                    let v = (y as f32 + 0.5) / fh;
+                    for (x, (px, &spx)) in cur_row.iter_mut().zip(sec_row).enumerate() {
+                        let u = (x as f32 + 0.5) / fw;
+                        *px = eval_wipe_pixel(*px, spx, [u, v], wipe);
+                    }
+                }
+            }
+            GradeStage::Custom(_) => {
+                return Err(GradeError::UnsupportedOnCpu("custom WGSL stage"));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn assert_images_bit_exact(actual: &RgbaImageF32, expected: &RgbaImageF32, label: &str) {
+    assert_eq!(actual.width, expected.width, "{label}: width mismatch");
+    assert_eq!(actual.height, expected.height, "{label}: height mismatch");
+    assert_eq!(actual.pixels.len(), expected.pixels.len(), "{label}: len mismatch");
+    for (i, (a, e)) in actual.pixels.iter().zip(&expected.pixels).enumerate() {
+        for c in 0..4 {
+            assert_eq!(a[c].to_bits(), e[c].to_bits(), "{label}: px={i} ch={c}");
+        }
+    }
+}
+
+fn make_pattern_image(w: u32, h: u32, salt: u32) -> RgbaImageF32 {
+    let sub = f32::from_bits(1);
+    let extremes = [
+        0.0f32,
+        -0.0,
+        1.0,
+        -1.0,
+        sub,
+        -sub,
+        f32::MIN_POSITIVE,
+        42.5,
+        1000.0,
+        1e16,
+        -1e16,
+        f32::MAX,
+        f32::MIN,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    let pixels: Vec<[f32; 4]> = (0..(w * h) as usize)
+        .map(|i| {
+            let k = i.wrapping_add(salt as usize);
+            if k % 11 == 0 {
+                [
+                    extremes[k % extremes.len()],
+                    extremes[(k + 5) % extremes.len()],
+                    extremes[(k + 9) % extremes.len()],
+                    extremes[(k + 13) % extremes.len()],
+                ]
+            } else {
+                let f = k as f32;
+                [
+                    (f * 0.37).sin() * 2.5,
+                    (f * 0.71).cos() * 1.2 + 0.3,
+                    ((k % 9) as f32) * 0.25 - 0.5,
+                    ((k % 5) as f32) * 0.25,
+                ]
+            }
+        })
+        .collect();
+    RgbaImageF32::new(w, h, pixels).expect("pattern image")
+}
+
+#[test]
+fn blur_ring_buffer_matches_full_frame_reference_bit_exact() {
+    // Degenerate dimensions, short slices, overflow, and oversized trailing slices.
+    let degenerate = [
+        RgbaImageF32 { width: 0, height: 0, pixels: Vec::new() },
+        RgbaImageF32 { width: 0, height: 5, pixels: Vec::new() },
+        RgbaImageF32 { width: 5, height: 0, pixels: Vec::new() },
+        RgbaImageF32 { width: 4, height: 4, pixels: vec![[0.25; 4]; 3] },
+        RgbaImageF32 { width: u32::MAX, height: u32::MAX, pixels: Vec::new() },
+        RgbaImageF32 {
+            width: 3,
+            height: 2,
+            pixels: (0..9).map(|i| [i as f32 * 0.1, -0.0, f32::NAN, 1.0]).collect(),
+        },
+    ];
+    for (idx, img) in degenerate.iter().enumerate() {
+        for sigma in [0.0f32, 1e-5, -1.0, 0.1, 2.0, 100.0, f32::NAN, f32::INFINITY] {
+            let blur = PreviewBlur::new(sigma);
+            assert_images_bit_exact(
+                &eval_blur_separable(img, &blur),
+                &eval_blur_full_frame_ref(img, &blur),
+                &format!("degenerate[{idx}] sigma={sigma}"),
+            );
+        }
+    }
+
+    // Active shapes covering 2r + 1 < h (ring wrap), 2r + 1 == h, r < h < 2r + 1, r == h, r > h.
+    let sigmas = [0.0f32, 1e-5, 0.1, 0.5, 1.0, 2.0, 6.4, 12.8, 100.0];
+    for (w, h) in [(1u32, 1u32), (1, 7), (7, 1), (3, 5), (13, 11), (64, 48)] {
+        let img = make_pattern_image(w, h, w * 31 + h);
+        for sigma in sigmas {
+            let blur = PreviewBlur::new(sigma);
+            assert_images_bit_exact(
+                &eval_blur_separable(&img, &blur),
+                &eval_blur_full_frame_ref(&img, &blur),
+                &format!("shape={w}x{h} sigma={sigma}"),
+            );
+        }
+    }
+
+    // All `-0.0` input locks `+0.0 + (-0.0) == +0.0` sign-bit parity when ring slots are reused.
+    let neg_zero = RgbaImageF32::solid(4, 9, [-0.0; 4]).expect("neg_zero");
+    for sigma in [0.0f32, 0.1, 1.0, 12.8] {
+        let blur = PreviewBlur::new(sigma);
+        assert_images_bit_exact(
+            &eval_blur_separable(&neg_zero, &blur),
+            &eval_blur_full_frame_ref(&neg_zero, &blur),
+            &format!("neg_zero sigma={sigma}"),
+        );
+    }
+
+    // Identity blur preserves NaN payload bits verbatim.
+    let nan_payload = RgbaImageF32::solid(2, 2, [f32::from_bits(0x7fc0_1234), -0.0, 0.0, 1.0])
+        .expect("nan_payload");
+    assert_images_bit_exact(
+        &eval_blur_separable(&nan_payload, &PreviewBlur::identity()),
+        &nan_payload,
+        "identity nan payload",
+    );
+}
+
+#[test]
+fn evaluate_chain_fused_stage_zero_and_in_place_blur_match_reference_bit_exact() {
+    let primary_stage = PrimaryGrade::identity().with_exposure(0.5).with_saturation(1.25);
+    let cdl_stage = AscCdl::identity().with_slope([1.1, 0.9, 1.2]).with_offset([0.05, -0.02, 0.03]);
+    let lut_stage = LutStage::new(Arc::new(Lut3d::identity(4).expect("lut"))).with_intensity(0.75);
+    let grain_stage = FilmGrain::new(0.4, 17);
+    let blur_small = PreviewBlur::new(0.1); // r = 1
+    let blur_mid = PreviewBlur::new(1.0); // r = 3
+    let blur_large = PreviewBlur::new(12.8); // r = 32
+    let wipe_stage = WipeComposite::vertical(0.45).with_feather(0.1);
+
+    let chains = [
+        ("identity", GradeChain::new().with_primary(PrimaryGrade::identity())),
+        ("primary", GradeChain::new().with_primary(primary_stage)),
+        ("cdl", GradeChain::new().with_cdl(cdl_stage)),
+        ("lut", GradeChain::new().with_lut(lut_stage.clone())),
+        ("grain", GradeChain::new().with_grain(grain_stage)),
+        ("blur_small", GradeChain::new().with_blur(blur_small)),
+        ("blur_large", GradeChain::new().with_blur(blur_large)),
+        ("wipe", GradeChain::new().with_wipe(wipe_stage)),
+        ("primary_then_blur_small", GradeChain::new().with_primary(primary_stage).with_blur(blur_small)),
+        ("primary_then_blur_large", GradeChain::new().with_primary(primary_stage).with_blur(blur_large)),
+        ("cdl_then_blur_mid", GradeChain::new().with_cdl(cdl_stage).with_blur(blur_mid)),
+        ("lut_then_blur_mid", GradeChain::new().with_lut(lut_stage.clone()).with_blur(blur_mid)),
+        ("grain_then_blur_mid", GradeChain::new().with_grain(grain_stage).with_blur(blur_mid)),
+        ("wipe_then_blur_mid", GradeChain::new().with_wipe(wipe_stage).with_blur(blur_mid)),
+        ("blur_then_blur", GradeChain::new().with_blur(blur_small).with_blur(blur_mid)),
+        (
+            "full_pipeline",
+            GradeChain::new()
+                .with_primary(PrimaryGrade::identity())
+                .with_blur(blur_mid)
+                .with_primary(primary_stage)
+                .with_cdl(cdl_stage)
+                .with_blur(blur_small)
+                .with_lut(lut_stage)
+                .with_grain(grain_stage)
+                .with_wipe(wipe_stage)
+                .with_custom(CustomPass::new("fn grade_custom() {}").with_enabled(false)),
+        ),
+    ];
+
+    for (w, h) in [(1u32, 1u32), (1, 7), (7, 1), (3, 5), (13, 11)] {
+        let primary = make_pattern_image(w, h, 101 + w * 7 + h);
+        let secondary = make_pattern_image(w, h, 202 + w * 13 + h);
+        for (name, chain) in &chains {
+            let actual = evaluate_chain(&primary, Some(&secondary), chain).expect("chain eval");
+            let expected = evaluate_chain_ref(&primary, Some(&secondary), chain).expect("ref eval");
+            assert_images_bit_exact(&actual, &expected, &format!("{name} {w}x{h}"));
+        }
+        // Aliased primary and secondary references in a fused wipe stage.
+        let wipe_only = GradeChain::new().with_wipe(wipe_stage);
+        let actual = evaluate_chain(&primary, Some(&primary), &wipe_only).expect("alias eval");
+        let expected = evaluate_chain_ref(&primary, Some(&primary), &wipe_only).expect("alias ref");
+        assert_images_bit_exact(&actual, &expected, &format!("wipe_alias {w}x{h}"));
+    }
+
+    // All `-0.0` input locks sign-bit parity on in-place mid-chain blur row zero-fill.
+    let neg_zero = RgbaImageF32::solid(4, 9, [-0.0; 4]).expect("neg_zero");
+    for chain in [
+        GradeChain::new().with_blur(blur_small).with_blur(blur_mid),
+        GradeChain::new().with_primary(primary_stage).with_blur(blur_mid),
+    ] {
+        let actual = evaluate_chain(&neg_zero, None, &chain).expect("neg_zero chain");
+        let expected = evaluate_chain_ref(&neg_zero, None, &chain).expect("neg_zero ref");
+        assert_images_bit_exact(&actual, &expected, "neg_zero chain");
+    }
+
+    // Error precedence when `Custom` is combined with earlier stages or missing secondary input.
+    let tiny = RgbaImageF32::solid(2, 2, [0.5; 4]).expect("tiny");
+    let custom = CustomPass::new("fn grade_custom() {}");
+    assert_eq!(
+        evaluate_chain(&tiny, None, &GradeChain::new().with_primary(primary_stage).with_custom(custom.clone())),
+        Err(GradeError::UnsupportedOnCpu("custom WGSL stage"))
+    );
+    assert_eq!(
+        evaluate_chain(&tiny, None, &GradeChain::new().with_wipe(wipe_stage).with_custom(custom.clone())),
+        Err(GradeError::MissingSecondaryInput)
+    );
+    assert_eq!(
+        evaluate_chain(
+            &tiny,
+            None,
+            &GradeChain::new().with_primary(primary_stage).with_custom(custom.with_uses_secondary(true)),
+        ),
+        Err(GradeError::MissingSecondaryInput)
+    );
 }
