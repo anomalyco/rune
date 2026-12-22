@@ -625,24 +625,24 @@ fn rev_preorder_next(
     tree.parent_of(cur)
 }
 
-/// Stackless, lifetime-free reverse traversal over all slots: retained exiting tail in reverse,
-/// then the present subtree in reverse pre-order (strictly child-before-parent), falling back to
+/// Stackless reverse traversal over all slots: retained exiting tail in reverse, then the
+/// present subtree in reverse pre-order (strictly child-before-parent), falling back to
 /// `(0..nodes.len()).rev()` when `SlotTopo` is stale.
-pub(crate) enum RevAllSlots {
-    Topo { exit_next: usize, exit_start: usize, root: usize, cur: Option<usize> },
+pub(crate) enum RevAllSlots<'a> {
+    Topo { ex: crate::runtime::types::ExitingSlots<'a>, root: usize, cur: Option<usize> },
     Linear(usize),
 }
 
-impl RevAllSlots {
+impl<'a> RevAllSlots<'a> {
     #[inline]
-    pub(crate) fn new(tree: &crate::runtime::types::TreeState) -> Self {
+    pub(crate) fn new(tree: &'a crate::runtime::types::TreeState) -> Self {
         if tree.topo_is_synced() {
             let ex = tree.exiting_slots();
             let (root, cur) = match tree.root_slot().filter(|&r| tree.is_present(r)) {
                 Some(r) => (r, Some(rev_preorder_first(tree, r))),
                 None => (0, None),
             };
-            Self::Topo { exit_next: ex.end, exit_start: ex.start, root, cur }
+            Self::Topo { ex, root, cur }
         } else {
             Self::Linear(tree.live_len())
         }
@@ -651,10 +651,9 @@ impl RevAllSlots {
     #[inline]
     pub(crate) fn next(&mut self, tree: &crate::runtime::types::TreeState) -> Option<usize> {
         match self {
-            Self::Topo { exit_next, exit_start, root, cur } => {
-                if *exit_next > *exit_start {
-                    *exit_next -= 1;
-                    return Some(*exit_next);
+            Self::Topo { ex, root, cur } => {
+                if let Some(i) = ex.next_back() {
+                    return Some(i);
                 }
                 let i = (*cur)?;
                 *cur = rev_preorder_next(tree, *root, i);

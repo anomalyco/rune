@@ -202,7 +202,7 @@ impl RuntimeCore {
         // The last frame's rects describe these nodes only until a commit replaces them; when a
         // retained splice cleared `built`, restore deferred exterior anchor skips from `built_ids`
         // instead of dropping them before the follow-up commit measures.
-        if !self.tree.built || self.paint.drawn.len() != self.tree.live_len() {
+        if !self.tree.built || self.paint.drawn.len() != self.tree.slot_cap() {
             if !self.tree.built {
                 self.restore_scoped_anchor_keeps();
                 self.capture_explicit_keeps_from_built(tx);
@@ -232,10 +232,9 @@ impl RuntimeCore {
         if keys.is_empty() || drawn_len == 0 || self.tree.built_ids.len() != drawn_len {
             return;
         }
-        let present_len = self.commit.memo.present_len.min(self.tree.live_len());
         for key in keys {
-            let Some(i) = self.live_named(None, &key).filter(|&i| i < present_len) else { continue };
-            let Some(s) = self.viewport_of(i).filter(|&s| s < present_len) else { continue };
+            let Some(i) = self.live_named(None, &key).filter(|&i| self.tree.is_present(i)) else { continue };
+            let Some(s) = self.viewport_of(i).filter(|&s| self.tree.is_present(s)) else { continue };
             let vp_id = self.tree.node(s).id;
             let old_s = if self.tree.built_ids.get(s) == Some(&vp_id) {
                 Some(s)
@@ -243,7 +242,7 @@ impl RuntimeCore {
                 self.tree.built_ids.iter().position(|&id| id == vp_id)
             };
             let Some(old_s) = old_s else { continue };
-            let sub_end = super::super::anchor::present_subtree_end(&self.tree, s, present_len);
+            let sub_end = super::super::anchor::present_subtree_end(&self.tree, s);
             let Some(old_end) = sub_end.checked_sub(s).and_then(|d| old_s.checked_add(d)).filter(|&e| e <= drawn_len) else {
                 continue;
             };

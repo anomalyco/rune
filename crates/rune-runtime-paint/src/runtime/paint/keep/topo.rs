@@ -175,7 +175,7 @@ pub(super) fn sync_cur_topo(k: &mut PaintKeep, tree: &TreeState, nodes_gen: u64)
 /// Stackless, lifetime-free forward traversal over all slots: present subtree in pre-order,
 /// then the retained exiting tail, falling back to `0..tree.live_len()` when `SlotTopo` is stale.
 pub(super) enum AllSlots {
-    Topo { cur: Option<usize>, root: usize, limit: usize, exit_cur: usize, exit_end: usize },
+    Topo { cur: Option<usize>, root: usize, limit: usize, exit_idx: usize },
     Linear { cur: usize, end: usize },
 }
 
@@ -183,13 +183,12 @@ impl AllSlots {
     #[inline]
     pub(super) fn new(tree: &TreeState) -> Self {
         if tree.topo_is_synced() {
-            let ex = tree.exiting_slots();
             let limit = tree.present_count();
             let (root, cur) = match tree.root_slot().filter(|&r| r < limit) {
                 Some(r) => (r, Some(r)),
                 None => (0, None),
             };
-            Self::Topo { cur, root, limit, exit_cur: ex.start, exit_end: ex.end }
+            Self::Topo { cur, root, limit, exit_idx: 0 }
         } else {
             Self::Linear { cur: 0, end: tree.live_len() }
         }
@@ -198,7 +197,7 @@ impl AllSlots {
     #[inline]
     pub(super) fn next(&mut self, tree: &TreeState) -> Option<usize> {
         match self {
-            Self::Topo { cur, root, limit, exit_cur, exit_end } => {
+            Self::Topo { cur, root, limit, exit_idx } => {
                 if let Some(u) = *cur {
                     *cur = if let Some(fc) = tree.first_child(u).filter(|&c| c < *limit) {
                         Some(fc)
@@ -217,12 +216,9 @@ impl AllSlots {
                     };
                     return Some(u);
                 }
-                if *exit_cur < *exit_end {
-                    let u = *exit_cur;
-                    *exit_cur += 1;
-                    return Some(u);
-                }
-                None
+                let u = tree.exiting_slots().nth(*exit_idx)?;
+                *exit_idx += 1;
+                Some(u)
             }
             Self::Linear { cur, end } => {
                 if *cur >= *end {

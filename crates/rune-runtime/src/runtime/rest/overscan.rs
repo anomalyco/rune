@@ -12,7 +12,7 @@ impl RuntimeCore {
         if self.commit.eager_scroll_cull.is_empty()
             || !self.commit.layout.supports_subtree_layout()
             || !self.tree.built
-            || self.paint.seen().len() != self.tree.live_len()
+            || self.paint.seen().len() != self.tree.slot_cap()
         {
             return;
         }

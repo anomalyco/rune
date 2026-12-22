@@ -328,7 +328,7 @@ impl RuntimeCore {
             return None;
         }
         let r = self.drawn_box(j);
-        if !self.tree.built || self.paint.inh_scratch.len() != self.tree.live_len() {
+        if !self.tree.built || self.paint.inh_scratch.len() != self.tree.slot_cap() {
             return Some(r);
         }
         if self

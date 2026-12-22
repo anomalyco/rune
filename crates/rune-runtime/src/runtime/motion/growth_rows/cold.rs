@@ -181,7 +181,7 @@ impl RuntimeCore {
                         self.paint.row_after_phase_pt[ch] += cum_phase;
                     }
                     cum_dy -= crate::runtime::commit::apply::compute_nested_growth_deficit_tree(
-                        &self.tree, self.commit.memo.present_len,
+                        &self.tree, self.tree.present_count(),
                         self.tree.geom(&self.commit.layout), &self.commit.virtuals,
                         &self.motion, |nid| self.is_exiting(nid), ch,
                     ).0;
@@ -217,7 +217,7 @@ impl RuntimeCore {
     #[cold] #[inline(never)]
     pub(super) fn apply_ride_bottom_cold(&mut self, n_nodes: usize, any_row_unsettled: bool) {
         for i in 0..n_nodes {
-            let Some(ride) = self.tree.node(i).cold.get().and_then(|c| c.ride_bottom) else { continue };
+            let Some(ride) = self.tree.get_node(i).and_then(|n| n.cold.get()).and_then(|c| c.ride_bottom) else { continue };
             let id = self.tree.node(i).id;
             if self.subtree_exiting(i) {
                 if any_row_unsettled && let Some(&frozen) = self.motion.ride_dy.get(&id) {
@@ -313,7 +313,7 @@ impl RuntimeCore {
     /// vertical growth-row virtual lists) inside node `root`'s live in-flow subtree.
     fn nested_growth_height_delta(&self, root: usize) -> f32 {
         crate::runtime::commit::apply::compute_nested_growth_deficit_tree(
-            &self.tree, self.commit.memo.present_len, self.geom(),
+            &self.tree, self.tree.present_count(), self.geom(),
             &self.commit.virtuals, &self.motion, |nid| self.is_exiting(nid), root,
         ).0 as f32
     }
@@ -353,7 +353,7 @@ impl RuntimeCore {
             let combined = if vertical { sum } else { max_cur_h - max_prev_h };
             if combined.abs() <= 1e-9 { 0.0 } else { combined }
         }
-        if self.motion.stacks.is_empty() || root >= self.tree.live_len() { return 0.0; }
+        if self.motion.stacks.is_empty() || !self.tree.is_alive(root) { return 0.0; }
         visit(self, root)
     }
 }

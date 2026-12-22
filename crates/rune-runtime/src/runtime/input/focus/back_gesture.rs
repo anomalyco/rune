@@ -49,7 +49,7 @@ impl RuntimeCore {
         };
         match self.tree.fresh_input_indices() {
             Some(indices) => indices.escape_nodes.iter().copied().any(is_live),
-            None => (0..self.tree.live_len()).any(is_live),
+            None => self.tree.walk_nodes().any(|(i, _)| is_live(i)),
         }
     }
 

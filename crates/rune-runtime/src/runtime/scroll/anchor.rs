@@ -4,11 +4,11 @@
 //! layout springs too; a commit that changes nothing above the row moves nothing.
 use super::*;
 
-/// Exclusive end slot of `root`'s contiguous present subtree within `0..present_len`.
+/// Exclusive end slot of `root`'s contiguous present subtree.
 #[inline]
-pub(crate) fn present_subtree_end(tree: &types::TreeState, root: usize, present_len: usize) -> usize {
-    let limit = present_len.min(tree.live_len());
-    if root >= limit {
+pub(crate) fn present_subtree_end(tree: &types::TreeState, root: usize) -> usize {
+    let limit = tree.present_count();
+    if !tree.is_present(root) {
         return root.saturating_add(1);
     }
     if tree.topo_is_synced() && tree.fresh_input_indices().is_some_and(|idx| idx.preorder) {
@@ -16,7 +16,7 @@ pub(crate) fn present_subtree_end(tree: &types::TreeState, root: usize, present_
         while let Some(p) = tree.parent_of(cur) {
             if let Some(sib) = tree.next_sibling(cur)
                 && sib > root
-                && sib < limit
+                && tree.is_present(sib)
             {
                 return sib;
             }
@@ -148,7 +148,7 @@ impl RuntimeCore {
             return;
         }
         self.scroll.clear_scoped_anchor_skips();
-        if self.paint.drawn.len() != self.tree.live_len() || self.scroll.scrolls.is_empty() {
+        if self.paint.drawn.len() != self.tree.slot_cap() || self.scroll.scrolls.is_empty() {
             return;
         }
         let lists = self.node_lists();
@@ -158,7 +158,7 @@ impl RuntimeCore {
         let scope_retained = scope_retained
             && !self.commit.relayout
             && self.commit.retained.snapshot_live_order();
-        let limit = self.tree.live_len();
+        let limit = self.tree.slot_cap();
         let mut candidates = AnchorCandidates::new();
         for &s in &lists.scrolls {
             {
@@ -229,11 +229,10 @@ impl RuntimeCore {
             && self.tree.built_ids.len() == drawn_len
             && !self.scroll.scrolls.is_empty()
         {
-            let present_len = self.commit.memo.present_len.min(self.tree.live_len());
             let mut candidates = AnchorCandidates::new();
             for &old_s in &skips {
                 let Some(&id) = self.tree.built_ids.get(old_s) else { continue };
-                let Some(s) = self.tree.slot_of_id(id).filter(|&s| s < present_len) else {
+                let Some(s) = self.tree.slot_of_id(id).filter(|&s| self.tree.is_present(s)) else {
                     continue;
                 };
                 let n = self.tree.node(s);
@@ -244,7 +243,7 @@ impl RuntimeCore {
                 {
                     continue;
                 }
-                let sub_end = present_subtree_end(&self.tree, s, present_len);
+                let sub_end = present_subtree_end(&self.tree, s);
                 let Some(old_end) = sub_end.checked_sub(s).and_then(|d| old_s.checked_add(d)).filter(|&e| e <= drawn_len) else {
                     continue;
                 };

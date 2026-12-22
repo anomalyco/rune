@@ -663,9 +663,9 @@ impl RuntimeCore {
             Some(indices) => indices.any_press_nodes.iter().rev().copied().filter(|&i| {
                 self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
             }).collect(),
-            None => (0..self.tree.live_len()).rev().filter(|&i| {
-                self.tree.node(i).handlers.get().is_some_and(|h| h.on_any_press.is_some())
-                    && self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
+            None => self.tree.walk_nodes_rev().filter_map(|(i, n)| {
+                (n.handlers.get().is_some_and(|h| h.on_any_press.is_some())
+                    && self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i)).then_some(i)
             }).collect(),
         };
         for i in matched {

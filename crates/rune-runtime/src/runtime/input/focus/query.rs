@@ -79,14 +79,15 @@ fn close_modal_mask(tree: &types::TreeState, mask: &mut [bool], is_exiting: &imp
 pub(super) fn build_exempt_mask(tree: &types::TreeState, is_exiting: &impl Fn(usize) -> bool, is_unmounted: &impl Fn(usize) -> bool) -> Option<Vec<bool>> {
     let is_root = |i: usize, n: &Node| !n.hidden() && !is_exiting(i) && !is_unmounted(i) && (n.modal_exempt() || is_window_caption(tree, n));
     if !tree.walk_nodes().any(|(i, n)| is_root(i, n)) { return None; }
-    let mut exempt: Vec<bool> = tree.walk_nodes().map(|(i, n)| is_root(i, n)).collect();
+    let mut exempt = vec![false; tree.slot_cap()];
+    for (i, n) in tree.walk_nodes() { if is_root(i, n) { exempt[i] = true; } }
     close_modal_mask(tree, &mut exempt, is_exiting, is_unmounted, |_, n| n.handlers.get().is_some_and(|h| h.modal.is_some()));
     Some(exempt)
 }
 
 /// Builds the live-surface mask for modal `index` (excluding `El::modal_exempt` chrome and captions).
 pub(super) fn build_own_mask(tree: &types::TreeState, index: usize, exempt: Option<&[bool]>, is_exiting: &impl Fn(usize) -> bool, is_unmounted: &impl Fn(usize) -> bool) -> Vec<bool> {
-    let mut own = vec![false; tree.live_len()];
+    let mut own = vec![false; tree.slot_cap()];
     own[index] = true;
     close_modal_mask(tree, &mut own, is_exiting, is_unmounted, |_, _| false);
     if let Some(ex) = exempt {
@@ -98,7 +99,7 @@ pub(super) fn build_own_mask(tree: &types::TreeState, index: usize, exempt: Opti
 /// Builds the isolated host mask for `host` excluding `own` and `exempt`.
 pub(super) fn build_host_mask(tree: &types::TreeState, host: usize, own: &[bool], exempt: Option<&[bool]>, is_exiting: &impl Fn(usize) -> bool, is_unmounted: &impl Fn(usize) -> bool) -> Vec<bool> {
     let is_exempt = |i: usize| exempt.is_some_and(|e| e[i]);
-    let mut mask = vec![false; tree.live_len()];
+    let mut mask = vec![false; tree.slot_cap()];
     if !own[host] && !is_exempt(host) { mask[host] = true; }
     close_modal_mask(tree, &mut mask, is_exiting, is_unmounted, |i, _| own[i] || is_exempt(i));
     mask
@@ -129,7 +130,7 @@ pub(crate) fn is_modal_exempt_surface(n: &Node) -> bool {
         }
         m
     } else {
-        vec![true; tree.live_len()]
+        vec![true; tree.slot_cap()]
     };
     for (h, m) in resolve_modals_by_host(tree, &non_menu, paint_pos, is_exiting, is_unmounted) {
         if !nm_members[h] || !nm_members[m] { continue; }
@@ -234,11 +235,10 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn active_modal(&self) -> Option<usize> {
         self.kbd
             .active_modal()
-            .filter(|&i| i < self.tree.live_len())
+            .filter(|&i| self.tree.is_alive(i))
     }
 
     #[doc(hidden)] pub fn active_modals(&self) -> Vec<usize> {
-        let len = self.tree.live_len();
         self.kbd
             .modal_scope
             .as_ref()
@@ -246,7 +246,7 @@ impl RuntimeCore {
                 m.layers
                     .iter()
                     .map(|l| l.index)
-                    .filter(|&i| i < len)
+                    .filter(|&i| self.tree.is_alive(i))
                     .collect()
             })
             .unwrap_or_default()
@@ -271,7 +271,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn window_modal(&self) -> Option<usize> {
         self.kbd
             .window_modal()
-            .filter(|&i| i < self.tree.live_len())
+            .filter(|&i| self.tree.is_alive(i))
     }
 
     #[inline]
@@ -293,7 +293,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn modal_containing(&self, i: usize) -> Option<usize> {
         self.kbd
             .modal_containing(i)
-            .filter(|&m| m < self.tree.live_len())
+            .filter(|&m| self.tree.is_alive(m))
     }
 
     #[inline]
@@ -323,7 +323,7 @@ impl RuntimeCore {
         let (mut cur, mut hops) = (f, 0usize);
         for _ in 0..len.saturating_add(crate::runtime::anchor::MAX_ANCHOR_CHAIN) {
             if let Some(m) = scope.layers.iter().rev().find_map(|l| {
-                (l.index < len && l.host.is_some() && (l.index == cur || l.host == Some(cur))).then_some(l.index)
+                (tree.is_alive(l.index) && l.host.is_some() && (l.index == cur || l.host == Some(cur))).then_some(l.index)
             }) {
                 return Some(m);
             }
@@ -364,13 +364,12 @@ impl RuntimeCore {
         if self.focused_or_virtual_host_index().is_some() {
             self.focused_modal_layer().or_else(|| self.window_modal())
         } else {
-            let len = self.tree.live_len();
             self.kbd.modal_scope.as_ref().and_then(|scope| {
                 scope
                     .layers
                     .iter()
                     .enumerate()
-                    .filter(|&(_, layer)| layer.index < len)
+                    .filter(|&(_, layer)| self.tree.is_alive(layer.index))
                     .max_by_key(|&(pos, layer)| {
                         let rank = crate::runtime::commit::portal::effective_escape_band(
                             &self.tree,
@@ -387,7 +386,7 @@ impl RuntimeCore {
 
     /// Whether node `i` is blocked by modal(s), all of which are menu modals.
     #[doc(hidden)] pub fn blocked_only_by_menu_modal(&self, i: usize) -> bool {
-        if i >= self.tree.live_len() {
+        if !self.tree.is_alive(i) {
             return false;
         }
         let Some(scope) = self.kbd.modal_scope.as_ref() else {

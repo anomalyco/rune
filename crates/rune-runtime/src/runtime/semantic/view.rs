@@ -27,6 +27,11 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    #[doc(hidden)] pub fn slot_cap(self) -> usize {
+        self.core.tree.slot_cap()
+    }
+
+    #[inline(always)]
     #[doc(hidden)] pub fn root_slot(self) -> Option<usize> {
         self.core.tree.root_slot()
     }
@@ -42,7 +47,7 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn exiting_slots(self) -> std::ops::Range<usize> {
+    #[doc(hidden)] pub fn exiting_slots(self) -> crate::runtime::types::ExitingSlots<'a> {
         self.core.tree.exiting_slots()
     }
 
@@ -257,12 +262,12 @@ impl<'a> SemanticView<'a> {
 
     #[inline(always)]
     #[doc(hidden)] pub fn present_len(self) -> usize {
-        self.core.commit.memo.present_len.min(self.core.tree.live_len())
+        self.core.tree.present_count()
     }
 
     #[inline(always)]
     #[doc(hidden)] pub fn is_preorder(self) -> bool {
-        self.core.commit.memo.present_len == self.core.tree.live_len()
+        self.core.tree.present_count() == self.core.tree.live_len()
     }
 
     #[inline(always)]

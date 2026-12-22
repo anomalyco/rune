@@ -34,7 +34,7 @@ use crate::runtime::paint::spatial::SpatialTree;
 #[doc(hidden)] pub const HIT_UNIT_AXIS_ALIGNED: u16 = 1 << 10;
 /// `HitEntry::rect` reconstructs `paint.drawn[node_idx]` bit-for-bit as `[x0, y0, x1 - x0, y1 - y0]`.
 #[doc(hidden)] pub const HIT_RECT_IS_DRAWN: u16 = 1 << 11;
-/// Node lies in `0..present_len` and the tree is proven to hold no `El::data` payloads.
+/// Node is present and the tree is proven to hold no `El::data` payloads.
 #[doc(hidden)] pub const HIT_NO_EL_DATA: u16 = 1 << 12;
 #[doc(hidden)] pub const HIT_HAS_SPATIAL: u16 = 1 << 13;
 
@@ -552,7 +552,7 @@ impl RuntimeCore {
 
     #[inline]
     fn pick_grid_stamp(&self, order: &[u32]) -> Option<PickGridStamp> {
-        let n = self.tree.live_len();
+        let n = self.tree.slot_cap();
         let sp_nodes = self.paint.spatial.nodes();
         (self.tree.built
             && self.paint.drawn.len() == n

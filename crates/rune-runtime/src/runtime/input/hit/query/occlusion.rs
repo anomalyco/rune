@@ -22,15 +22,15 @@ fn rect_inside(inner: [f32; 4], outer: [f32; 4]) -> bool {
 impl RuntimeCore {
     #[inline]
     fn modal_geom_stamp(&self) -> Option<crate::runtime::focus::ModalGeomStamp> {
-        let n = self.tree.live_len();
+        let cap = self.tree.slot_cap();
         (self.tree.built
             && !self.paint.spatial.is_active()
-            && self.paint.drawn.len() == n
-            && self.paint.inh_scratch.len() == n
-            && (self.paint.drawn_scale.is_empty() || self.paint.drawn_scale.len() == n))
+            && self.paint.drawn.len() == cap
+            && self.paint.inh_scratch.len() == cap
+            && (self.paint.drawn_scale.is_empty() || self.paint.drawn_scale.len() == cap))
             .then_some(crate::runtime::focus::ModalGeomStamp {
                 nodes_gen: self.tree.nodes_gen(),
-                node_count: n,
+                node_count: self.tree.live_len(),
                 grid_seq: self.hit.grid_seq(),
                 live_layout_gen: self.frame.live_layout_gen,
                 scale_bits: self.env.scale.to_bits(),
@@ -94,14 +94,14 @@ impl RuntimeCore {
 
     #[cold] #[inline(never)]
     fn point_in_modal_layer_stale(&self, layer: &crate::runtime::focus::ActiveModal, x: f32, y: f32) -> bool {
-        (0..self.tree.live_len()).any(|j| {
+        self.tree.walk_nodes().any(|(j, n)| {
             layer.own.get(j).copied().unwrap_or(false)
                 && self.allowed(j)
                 && !self.subtree_exiting(j)
-                && (j == layer.index || self.tree.node(j).above.is_some()
-                    || self.tree.node(j).is_portal_surface()
-                    || self.tree.node(j).handlers.get().is_some_and(crate::el::Handlers::takes_hit)
-                    || self.tree.node(j).focus.get().is_some_and(|f| f.enabled))
+                && (j == layer.index || n.above.is_some()
+                    || n.is_portal_surface()
+                    || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit)
+                    || n.focus.get().is_some_and(|f| f.enabled))
                 && self.authored_opaque(j)
                 && self.node_contains(j, x, y)
         })
@@ -109,9 +109,9 @@ impl RuntimeCore {
 
     #[cold] #[inline(never)]
     fn point_in_host_stale(&self, host_nodes: &[bool], x: f32, y: f32) -> bool {
-        (0..self.tree.live_len()).any(|j| {
+        self.tree.walk_nodes().any(|(j, n)| {
             host_nodes.get(j).copied().unwrap_or(false)
-                && !self.subtree_exiting(j) && !self.tree.node(j).above.as_ref().is_some_and(|a| a.backdrop)
+                && !self.subtree_exiting(j) && !n.above.as_ref().is_some_and(|a| a.backdrop)
                 && self.authored_opaque(j)
                 && self.node_contains(j, x, y)
         })
@@ -130,7 +130,7 @@ impl RuntimeCore {
         let in_own = |j: usize| layer.own.get(j).copied().unwrap_or(false) && self.allowed(j);
         if self.top_hit_where(x, y, in_own).is_some() { return true; }
         if !fresh_scope { return self.point_in_modal_layer_stale(layer, x, y); }
-        let root_ok = layer.index < self.tree.live_len()
+        let root_ok = self.tree.is_alive(layer.index)
             && in_own(layer.index)
             && !self.subtree_exiting(layer.index)
             && self.authored_opaque(layer.index);
@@ -157,7 +157,7 @@ impl RuntimeCore {
     fn point_in_host(&self, layer: &crate::runtime::focus::ActiveModal, fresh_scope: bool, x: f32, y: f32) -> bool {
         let Some(host_nodes) = &layer.host_nodes else { return true; };
         let Some(h) = layer.host else { return true; };
-        let host_opaque = h < self.tree.live_len() && self.authored_opaque(h);
+        let host_opaque = self.tree.is_alive(h) && self.authored_opaque(h);
         if host_opaque && self.node_contains(h, x, y) { return true; }
         if !fresh_scope { return self.point_in_host_stale(host_nodes, x, y); }
         if layer.host_surface_nodes.is_empty() { return false; }
@@ -193,8 +193,8 @@ impl RuntimeCore {
         if fresh_scope {
             scope.exempt_surface_nodes.iter().copied().any(check)
         } else {
-            (0..self.tree.live_len()).any(|j| {
-                check(j) && crate::runtime::input::focus::is_modal_exempt_surface(self.tree.node(j))
+            self.tree.walk_nodes().any(|(j, n)| {
+                check(j) && crate::runtime::input::focus::is_modal_exempt_surface(n)
             })
         }
     }
@@ -204,14 +204,13 @@ impl RuntimeCore {
     #[cold] #[inline(never)]
     #[doc(hidden)] pub fn modal_blocking_point(&self, x: f32, y: f32) -> Option<usize> {
         let scope = self.kbd.modal_scope.as_ref()?;
-        let len = self.tree.live_len();
-        let fresh = scope.nodes_gen == self.tree.nodes_gen() && scope.members.len() == len;
+        let fresh = scope.nodes_gen == self.tree.nodes_gen() && scope.members.len() == self.tree.slot_cap();
         if scope.exempt.is_some() && self.point_in_modal_exempt(scope, fresh, x, y) {
             return None;
         }
         let mut top_allowed: Option<Option<usize>> = None;
         for layer in scope.layers.iter().rev() {
-            if layer.index >= len { continue; }
+            if !self.tree.is_alive(layer.index) { continue; }
             if let Some(Some(t)) = top_allowed
                 && layer.own.get(t).copied().unwrap_or(false)
             {
@@ -242,9 +241,8 @@ impl RuntimeCore {
     /// Innermost active modal layer whose own surface contains `(x, y)`, if any.
     #[doc(hidden)] pub fn modal_at_point(&self, x: f32, y: f32) -> Option<usize> {
         let scope = self.kbd.modal_scope.as_ref()?;
-        let len = self.tree.live_len();
-        let fresh = scope.nodes_gen == self.tree.nodes_gen() && scope.members.len() == len;
-        scope.layers.iter().rfind(|l| l.index < len && self.point_in_modal_layer(l, fresh, x, y)).map(|l| l.index)
+        let fresh = scope.nodes_gen == self.tree.nodes_gen() && scope.members.len() == self.tree.slot_cap();
+        scope.layers.iter().rfind(|l| self.tree.is_alive(l.index) && self.point_in_modal_layer(l, fresh, x, y)).map(|l| l.index)
     }
 
     /// Whether `(x, y)` lies inside any active modal's own live surface.
@@ -266,8 +264,8 @@ impl RuntimeCore {
             let start = indices.above_overlays.partition_point(|&j| j <= i);
             return indices.above_overlays[start..].iter().copied().any(covers);
         }
-        (i + 1..self.tree.live_len()).any(|j| {
-            self.tree.node(j).above.as_ref().is_some_and(|a| !a.backdrop) && covers(j)
+        (i + 1..self.tree.slot_cap()).any(|j| {
+            self.tree.get_node(j).is_some_and(|n| n.above.as_ref().is_some_and(|a| !a.backdrop)) && covers(j)
         })
     }
 

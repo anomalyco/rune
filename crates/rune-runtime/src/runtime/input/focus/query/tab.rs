@@ -141,7 +141,7 @@ impl RuntimeCore {
         }
         let Some(v) = view else { return target };
         let rect = |i: usize| {
-            if self.tree.built && self.paint.drawn.len() == self.tree.live_len() {
+            if self.tree.built && self.paint.drawn.len() == self.tree.slot_cap() {
                 return Some(self.paint.drawn[i])
                     .filter(|r| r[2] > 0.0 || r[3] > 0.0)
                     .map(|r| self.offset_xywh_for_presented(i, r));

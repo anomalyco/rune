@@ -54,7 +54,7 @@ impl RuntimeCore {
         }
         if !self.scroll.requests.glide_reveal_is_idle()
             || self.scroll.requests.reveals().next().is_some()
-            || self.paint.drawn.len() != self.tree.live_len()
+            || self.paint.drawn.len() != self.tree.slot_cap()
         {
             return false;
         }

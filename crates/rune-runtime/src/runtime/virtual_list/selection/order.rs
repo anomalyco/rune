@@ -369,7 +369,7 @@ impl RuntimeCore {
     /// Outermost-first virtual-row steps enclosing `node` (excluding `node` itself).
     #[doc(hidden)] pub fn list_ancestor_steps(&self, node: usize) -> Vec<OrderStep> {
         let mut steps = Vec::new();
-        if node >= self.tree.live_len() {
+        if !self.tree.is_alive(node) {
             return steps;
         }
         let mut cur = node;

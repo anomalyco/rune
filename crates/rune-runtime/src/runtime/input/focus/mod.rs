@@ -143,7 +143,7 @@ const _: () = assert!(is_sorted_roles(&LANDMARK_ROLES) && is_sorted_roles(&PRESS
 /// stepping through valid `parent()` links at most `tree.live_len()` times.
 #[inline] #[doc(hidden)] pub fn ancestor_indices(tree: &types::TreeState, start: Option<usize>) -> impl Iterator<Item = usize> + '_ {
     let len = tree.live_len();
-    std::iter::successors(start.filter(|&k| k < len), move |&p| tree.parent_of(p).filter(|&q| q < len)).take(len)
+    std::iter::successors(start.filter(|&k| tree.is_alive(k)), move |&p| tree.parent_of(p).filter(|&q| tree.is_alive(q))).take(len)
 }
 #[inline] pub(super) fn ancestor_indices_slice(nodes: &[Node], start: Option<usize>) -> impl Iterator<Item = usize> + '_ {
     let len = nodes.len();
@@ -370,7 +370,7 @@ pub(super) fn node_in_subtree_tree(tree: &types::TreeState, candidate: usize, ro
     if matches!(role, "dialog" | "alertdialog" | "listbox") { return false; }
     let menu_child = |j: usize| tree.node(j).role() == "menu" && !tree.node(j).handlers.get().is_some_and(|h| h.modal.is_some());
     if tree.fresh_input_indices().is_none() {
-        return (i.saturating_add(1)..tree.live_len()).take_while(|&j| node_in_subtree_tree(tree, j, i)).any(|j| tree.parent_of(j) == Some(i) && menu_child(j));
+        return (i.saturating_add(1)..tree.slot_cap()).take_while(|&j| node_in_subtree_tree(tree, j, i)).any(|j| tree.parent_of(j) == Some(i) && menu_child(j));
     }
     let i_present = tree.is_present(i);
     tree.children(i).any(|j| !(i_present && tree.is_exiting(j)) && menu_child(j))
@@ -510,7 +510,7 @@ impl ModalScope {
 
     #[inline]
     fn build(tree: &types::TreeState, nodes_gen: u64, paint_order: &[u32], is_exiting: impl Fn(usize) -> bool, is_unmounted: impl Fn(usize) -> bool) -> Option<Self> {
-        Self::build_from_dyn(tree, nodes_gen, &mut (0..tree.live_len()), paint_order, &is_exiting, &is_unmounted)
+        Self::build_from_dyn(tree, nodes_gen, &mut tree.walk_nodes().map(|(i, _)| i), paint_order, &is_exiting, &is_unmounted)
     }
 
     #[inline]
@@ -573,7 +573,7 @@ impl ModalScope {
             });
             (members, true)
         } else {
-            (vec![true; tree.live_len()], false)
+            (vec![true; tree.slot_cap()], false)
         };
         for (h, m) in by_host {
             if !members[h] || !members[m] { continue; }

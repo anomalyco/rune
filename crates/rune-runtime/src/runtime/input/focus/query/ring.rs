@@ -164,7 +164,7 @@ impl RuntimeCore {
         if cache.stamp != Some(stamp) {
             cache.stamp = Some(stamp);
             cache.owners.clear();
-            cache.owners.resize(self.tree.live_len(), false);
+            cache.owners.resize(self.tree.slot_cap(), false);
             #[cfg(any(test, feature = "test-helpers"))]
             super::note_ring_scan(self.tree.live_len());
             for (j, n) in self.tree.walk_nodes() {

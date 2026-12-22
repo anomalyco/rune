@@ -270,7 +270,7 @@ impl RuntimeCore {
 
     #[inline(never)]
     fn place_growth_rows_cold(&mut self) {
-        let n_nodes = self.tree.live_len();
+        let n_nodes = self.tree.slot_cap();
         if self.motion.stacks.is_empty() {
             self.prune_empty_stacks_cold(n_nodes);
             return;

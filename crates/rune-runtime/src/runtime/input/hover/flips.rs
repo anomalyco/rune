@@ -9,7 +9,7 @@ impl RuntimeCore {
     /// order, so offscreen nodes with active tracks or capture/focus paths are never skipped.
     #[doc(hidden)] pub fn fill_candidates(&self, top: Option<usize>, extra: Option<usize>, out: &mut Vec<u32>) {
         out.clear();
-        let n_nodes = self.tree.live_len();
+        let n_nodes = self.tree.slot_cap();
         if n_nodes == 0 { return; }
         let pointer_in_vp = self.pointer.pos.is_none_or(|(x, y)| self.in_viewport(x, y));
         let paint_seen = self.paint.seen();
@@ -18,7 +18,7 @@ impl RuntimeCore {
             if let Some(lists) = fresh_lists {
                 out.extend(lists.hover_or_press_nodes.iter().map(|&i| i as u32));
             } else {
-                out.extend(0..n_nodes as u32);
+                out.extend(self.tree.walk_nodes().map(|(i, _)| i as u32));
             }
             return;
         }
@@ -67,7 +67,7 @@ impl RuntimeCore {
                     }
                 }
             } else {
-                for i in 0..n_nodes {
+                for (i, _) in self.tree.walk_nodes() {
                     if !paint_seen[i] && self.include_offscreen_group_candidate(i, paint_seen) { add_chain(Some(i)); }
                 }
             }

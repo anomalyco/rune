@@ -68,7 +68,7 @@ impl RuntimeCore {
         let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
         let half = crate::runtime::paint::state::caret_center_offset_px(style, width_pt);
         let s = self.env.scale;
-        let applied = nodes.is_none() && self.tree.built && self.paint.drawn.len() == self.tree.live_len();
+        let applied = nodes.is_none() && self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
         let turn = applied.then(|| self.turn_of(i)).flatten();
         let z = if applied {
             self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4)
@@ -421,7 +421,7 @@ impl RuntimeCore {
         if !inp.edit.focused || inp.edit.is_secure() {
             return None;
         }
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.live_len();
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
         let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
         let z = if valid {
             self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4)
@@ -472,7 +472,7 @@ impl RuntimeCore {
     /// [`crate::el::TextGeometryLine`] coordinates.
     #[doc(hidden)] pub fn input_geometry_point(&self, i: usize, x: f32, y: f32) -> Option<[f32; 2]> {
         let _ = self.tree.get_node(i)?;
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.live_len();
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
         let (rect, ux, uy) = if valid { self.unturned_box_and_point(i, x, y) } else { (self.node_target(i), x, y) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         Some([(ux - rect[0]) / z, (uy - rect[1]) / z])
@@ -746,7 +746,7 @@ impl RuntimeCore {
         let laid = n.text_layout()?;
         let crate::text::TextLayout::Paragraphs(pl) = laid else { return None; };
         let layout_stamp = pl.unredacted_geometry_stamp()?;
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.live_len();
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
         let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         let (s, zoom, line_px) = (self.env.scale, self.host.zoom.k, spec.style.line_px());

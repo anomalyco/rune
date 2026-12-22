@@ -74,6 +74,81 @@ impl<'a> Iterator for SlotNodesIter<'a> {
 
 impl FusedIterator for SlotNodesIter<'_> {}
 
+/// Opaque iterator over exiting [`NodeSlot`] indices in a [`TreeState`].
+///
+/// Intentionally omits public `.start` / `.end` fields so callers cannot depend on contiguous
+/// tail indexing ahead of the sparse-slot flip.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct ExitingSlots<'a> {
+    inner: std::ops::Range<NodeSlot>,
+    _marker: std::marker::PhantomData<&'a [NodeSlot]>,
+}
+
+impl ExitingSlots<'_> {
+    #[inline(always)]
+    pub(crate) fn new(inner: std::ops::Range<NodeSlot>) -> Self {
+        Self { inner, _marker: std::marker::PhantomData }
+    }
+
+    /// Returns `true` when no exiting slots remain in this iterator.
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+}
+
+impl Iterator for ExitingSlots<'_> {
+    type Item = NodeSlot;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next()
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+
+    #[inline(always)]
+    fn count(self) -> usize {
+        self.inner.len()
+    }
+
+    #[inline(always)]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        self.inner.nth(n)
+    }
+
+    #[inline(always)]
+    fn last(mut self) -> Option<Self::Item> {
+        self.inner.next_back()
+    }
+}
+
+impl DoubleEndedIterator for ExitingSlots<'_> {
+    #[inline(always)]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.inner.next_back()
+    }
+
+    #[inline(always)]
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        self.inner.nth_back(n)
+    }
+}
+
+impl ExactSizeIterator for ExitingSlots<'_> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl FusedIterator for ExitingSlots<'_> {}
+
 impl TreeState {
     /// Upper-bound slot table length for sizing and bounds-checking `NodeSlot`-indexed side
     /// vectors (distinct from [`Self::live_len`] once dead tombstones can inhabit interior slots).

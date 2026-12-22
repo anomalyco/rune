@@ -4,7 +4,7 @@
 mod slots;
 mod topo;
 #[doc(hidden)] pub use gauges::sync_tracked_slab_gauge;
-#[doc(hidden)] pub use slots::{NodesIter, SlotNodesIter};
+#[doc(hidden)] pub use slots::{ExitingSlots, NodesIter, SlotNodesIter};
 
 use super::*;
 

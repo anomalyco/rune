@@ -109,11 +109,11 @@ impl RuntimeCore {
     /// Enables first-time `seen_rect` fallback against the committed present tree for a committing
     /// pass-0 measurement, then merges any resolved entries into `layout_seen.rects`.
     #[doc(hidden)] pub fn with_layout_fallback<R>(&mut self, committing: bool, passes: usize, f: impl FnOnce(&mut Self) -> R) -> R {
-        let present_len = self.commit.memo.present_len.min(self.tree.live_len());
+        let present_count = self.tree.present_count();
         let env = ColdLayoutEnv { viewport: self.viewport, scale: self.env.scale };
         let cfg = (committing && passes == 0 && self.commit.commits > 0 && self.tree.built
-            && present_len > 0 && self.commit.layout_seen.settled_env == Some(env))
-            .then_some(FallbackConfig { present_len, has_sticky: self.tree.has_sticky });
+            && present_count > 0 && self.commit.layout_seen.settled_env == Some(env))
+            .then_some(FallbackConfig { present_len: present_count, has_sticky: self.tree.has_sticky });
         let (out, seeded) = with_fallback_session(cfg, || f(self));
         if !seeded.is_empty() {
             let rects = &mut *self.commit.layout_seen.rects;

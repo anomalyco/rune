@@ -100,7 +100,7 @@ impl RuntimeCore {
     /// drawn bounds (reflecting active scroll offsets and transforms) when available, falling
     /// back to laid-out target bounds before the first paint.
     fn directional_box(&self, i: usize) -> Option<[f32; 4]> {
-        if self.tree.built && self.paint.drawn.len() == self.tree.live_len() {
+        if self.tree.built && self.paint.drawn.len() == self.tree.slot_cap() {
             let d = self.paint.drawn[i];
             if d[2] > 0.0 && d[3] > 0.0 {
                 return Some(self.offset_rect_for_presented(i, [d[0], d[1], d[0] + d[2], d[1] + d[3]]));
