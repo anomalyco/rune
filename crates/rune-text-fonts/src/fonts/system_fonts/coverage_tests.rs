@@ -72,6 +72,7 @@ fn active_covers_nnbsp_cached_hits_and_invalidates_on_collection_change() {
 
 #[test]
 fn load_fallbacks_early_needs_no_font_keeps_fe0f_and_math_routes() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     if !super::super::system_fonts_enabled() {
         return;
     }
