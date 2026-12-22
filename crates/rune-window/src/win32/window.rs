@@ -123,6 +123,8 @@ impl Win32Window {
         let menu = attributes.windows.menu.map_or(ptr::null_mut(), |m| ptr::with_exposed_provenance_mut::<c_void>(m as usize));
         let fullscreen = attributes.fullscreen.clone();
         let maximized = attributes.maximized;
+        let activate_fullscreen =
+            should_activate_initial_fullscreen(attributes.visible, attributes.active);
         // Fast launch & multi-DPI accuracy: spawn directly at physical `(x, y, w, h)` when provided.
         let (x, y, width, height) = match (attributes.position, attributes.inner_size) {
             (Some(Position::Physical(p)), Some(Size::Physical(s))) => (p.x, p.y, s.width as i32, s.height as i32),
@@ -149,8 +151,10 @@ impl Win32Window {
             .ok_or_else(|| OsError::new("CreateWindowExW completed without initializing window"))?;
         if fullscreen.is_some() {
             win.set_fullscreen(fullscreen);
-            // SAFETY: activates newly created fullscreen window cleanly without synthetic input.
-            unsafe { force_window_active(win.hwnd()) };
+            if activate_fullscreen {
+                // SAFETY: activates newly created visible, active fullscreen window cleanly without synthetic input.
+                unsafe { force_window_active(win.hwnd()) };
+            }
         } else if maximized {
             win.set_maximized(true);
         }
@@ -720,6 +724,12 @@ pub(crate) unsafe fn register_window_class(class_name: &[u16]) {
     };
     // SAFETY: `class_name` is NUL-terminated UTF-16; duplicate registrations are harmless.
     let _ = unsafe { RegisterClassExW(&wc) };
+}
+
+/// Whether creating a window with an initial `fullscreen` attribute should force-activate it.
+#[inline]
+pub(crate) const fn should_activate_initial_fullscreen(visible: bool, active: bool) -> bool {
+    visible && active
 }
 
 /// Brings `handle` to foreground via `AllowSetForegroundWindow` + `SetForegroundWindow`.

@@ -10,8 +10,8 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetParent, GetWindowLongW,
     HCBT_ACTIVATE, HCBT_SETFOCUS, HHOOK, IsIconic, IsWindow, IsWindowVisible, SHOW_WINDOW_CMD,
     SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, SetWindowLongW, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_CBT,
-    WS_CHILD, WS_EX_NOACTIVATE,
+    SW_SHOWNOACTIVATE, SetWindowLongW, SetWindowPlacement, SetWindowsHookExW, ShowWindow,
+    UnhookWindowsHookEx, WH_CBT, WINDOWPLACEMENT, WS_CHILD, WS_EX_NOACTIVATE,
 };
 
 use super::state::WindowFlags;
@@ -41,7 +41,8 @@ pub(crate) fn plan_apply_diff_show(
     new: WindowFlags,
     diff: WindowFlags,
 ) -> ApplyDiffShowPlan {
-    let activate = old.contains(WindowFlags::MARKER_ACTIVATE);
+    let activate = old.contains(WindowFlags::MARKER_ACTIVATE)
+        && !new.contains(WindowFlags::NO_ACTIVATE);
     let old_visible = old.contains(WindowFlags::VISIBLE);
     let new_visible = new.contains(WindowFlags::VISIBLE);
 
@@ -176,6 +177,24 @@ pub(crate) unsafe fn show_window_maximized_no_activate(window: HWND) {
     let _guard = unsafe { NoActivateShowGuard::enter(window) };
     // SAFETY: guarded by `NoActivateShowGuard` against focus stealing.
     crate::win32::ignore(unsafe { ShowWindow(window, SW_SHOWMAXIMIZED) });
+}
+
+/// Applies `SetWindowPlacement(window, placement)` without transferring foreground/active focus
+/// unless `window` is already the active foreground window.
+pub(crate) unsafe fn set_window_placement_no_activate(
+    window: HWND,
+    placement: &WINDOWPLACEMENT,
+) {
+    // SAFETY: queries current foreground and active windows.
+    if unsafe { GetForegroundWindow() == window && GetActiveWindow() == window } {
+        // SAFETY: `window` is already active; apply placement directly.
+        crate::win32::ignore(unsafe { SetWindowPlacement(window, placement) });
+        return;
+    }
+    // SAFETY: caller ensures `window` is owned by the current UI thread.
+    let _guard = unsafe { NoActivateShowGuard::enter(window) };
+    // SAFETY: guarded by `NoActivateShowGuard` against focus stealing.
+    crate::win32::ignore(unsafe { SetWindowPlacement(window, placement) });
 }
 
 /// Applies the maximize/restore portion of an [`ApplyDiffShowPlan`]. When `showing` is `true`
