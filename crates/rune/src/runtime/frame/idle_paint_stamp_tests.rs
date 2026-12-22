@@ -787,3 +787,160 @@ fn live_range_value_skips_idle_paint_while_delivering_a11y_updates() {
         .expect("delta for combined live_range_value + live_fill");
     assert_eq!(range_in(&tint_delta), Some(1.0));
 }
+
+#[test]
+fn static_element_shaders_with_sparse_dead_and_recycled_slots_idle_skip() {
+    use crate::runtime::paint::keep::PaintRec;
+    use rune_motion::NodeId;
+
+    let spec = ShaderSpec::new(PASS_WGSL);
+
+    // 1. Repro sequence from #11803: mount a shaded subtree with children, unmount it to leave
+    // dead slots, then remount 2 and 3 shader elements. Seed a dead slot in `keep.recs` with a
+    // stale frame T-2 range covering a shader's `layer_instance` (as non-`test-helpers` builds
+    // leave behind after `keep_swap`). Neither `<= 2` nor `> 2` draws may panic on a dead slot,
+    // and both must stay idle-skip eligible.
+    static SHADER: std::sync::LazyLock<ShaderSpec> =
+        std::sync::LazyLock::new(|| ShaderSpec::new(PASS_WGSL));
+
+    struct ChurnState {
+        shaded: usize,
+        children: usize,
+    }
+    fn churn_view(s: &ChurnState, _: &mut Cx<ChurnState>) -> El {
+        let bar = |i| {
+            el().key(format!("bar{i}"))
+                .size(40.0, 10.0)
+                .child(el().size(30.0, 5.0).fill(Color::srgb(0xff8800)))
+        };
+        let shaded = |i| {
+            el().key(format!("shaded{i}"))
+                .size(60.0, 60.0)
+                .shader(ElementShader::new(&*SHADER))
+                .child(el().key("face").children((0..s.children).map(bar)))
+        };
+        col()
+            .child(el().key("before"))
+            .children((0..s.shaded).map(shaded))
+            .child(el().key("after"))
+    }
+
+    for (init_children, target_shaded) in [(2usize, 2usize), (4usize, 3usize)] {
+        let mut rt = App::new(AppSpec::new(
+            "repro-11803",
+            (400.0, 400.0),
+            || ChurnState { shaded: 1, children: 2 },
+            churn_view,
+        ))
+        .headless_runtime((400.0, 400.0), Env::new(true, 1.0));
+        for (shaded, children) in [(1, init_children), (0, 0), (target_shaded, 0)] {
+            rt.state.shaded = shaded;
+            rt.state.children = children;
+            rt.invalidate();
+            for _ in 0..3 {
+                let _ = rt.frame(DT_60);
+            }
+        }
+        let draws = rt.core().element_shaders().to_vec();
+        assert_eq!(draws.len(), target_shaded, "target_shaded={target_shaded}");
+        let last_layer = draws.last().unwrap().layer_instance;
+        // Find a dead slot after the last live slot (or any dead slot) and seed a stale T-2 record.
+        let cap = rt.core().tree.slot_cap();
+        let live = rt.core().tree.live_len();
+        let dead = (0..cap)
+            .rev()
+            .find(|&s| !rt.core().tree.is_alive(s))
+            .unwrap_or_else(|| panic!("churn sequence must leave a dead slot (target_shaded={target_shaded}, cap={cap}, live={live})"));
+        {
+            let keep = rt.core_mut().paint.keep.or_insert();
+            keep.recs[dead] = PaintRec {
+                id: NodeId(999_999),
+                inst_start: last_layer,
+                inst_len: 2,
+                ..PaintRec::default()
+            };
+        }
+        assert!(
+            rt.core().idle_paint_eligible(),
+            "stale dead-slot PaintRec must not panic or block idle skip (target_shaded={target_shaded})",
+        );
+    }
+
+    // 2. Live shader child at a recycled slot lower than its enclosing parent (`child < parent`):
+    // `outer`'s instance span encloses `inner`'s shader layer, so reverse slot-index scanning
+    // would hit `outer` first and misclassify `inner` (including treating a dynamic `Live` child
+    // shader with the same `ShaderSpec` as static). Reverse live pre-order must pick `inner`.
+    struct RecycledState {
+        stage: u8,
+        dynamic_child: bool,
+        live_u: Live<f32>,
+        spec: ShaderSpec,
+    }
+    fn recycled_view(s: &RecycledState, _: &mut Cx<RecycledState>) -> El {
+        let mut root = col().key("root").size(200.0, 200.0);
+        if s.stage == 0 {
+            // Allocate low slots that will be freed in stage 1 (without triggering 3x compaction).
+            for i in 0..4 {
+                root = root.child(el().key(format!("pad{i}")).size(10.0, 10.0));
+            }
+        }
+        root = root
+            .child(el().key("keep0").size(10.0, 10.0))
+            .child(el().key("keep1").size(10.0, 10.0));
+        let mut outer = el()
+            .key("outer")
+            .size(80.0, 80.0)
+            .shader(ElementShader::new(&s.spec));
+        if s.stage >= 2 {
+            let inner_shader = if s.dynamic_child {
+                ElementShader::new(&s.spec).live_f32(&s.live_u)
+            } else {
+                ElementShader::new(&s.spec)
+            };
+            outer = outer.child(
+                el().key("inner")
+                    .size(60.0, 60.0)
+                    .fill(Color::WHITE)
+                    .shader(inner_shader),
+            );
+        }
+        root.child(outer)
+    }
+
+    for dynamic_child in [false, true] {
+        let mut rt = Runtime::new(
+            RecycledState { stage: 0, dynamic_child, live_u: Live::new(0.5), spec: spec.clone() },
+            recycled_view,
+            (200.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        for stage in [0u8, 1, 2] {
+            rt.update(|s, tx| {
+                s.stage = stage;
+                tx.instant();
+            });
+            let _ = rt.frame(DT_60);
+        }
+        let outer_slot = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("outer")).unwrap();
+        let inner_slot = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("inner")).unwrap();
+        assert!(
+            inner_slot < outer_slot,
+            "expected inner ({inner_slot}) to reuse a slot below outer ({outer_slot})",
+        );
+        let draws = rt.core().element_shaders();
+        assert_eq!(draws.len(), 2);
+        assert_eq!(
+            rt.core().idle_paint_eligible(),
+            !dynamic_child,
+            "dynamic_child={dynamic_child}: recycled child shader must control idle eligibility",
+        );
+        if !dynamic_child {
+            let build0 = rt.core().tree.build_gen;
+            assert!(!rt.frame(DT_60));
+            assert_eq!(
+                rt.core().tree.build_gen, build0,
+                "static shader at recycled lower slot must still take idle skip",
+            );
+        }
+    }
+}
