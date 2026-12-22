@@ -16,6 +16,7 @@ use crate::layers::plan::{Layer, bucket_of, rect_of};
 const REUSE_PENDING: u8 = 0;
 const REUSE_SKIP: u8 = 1;
 const REUSE_OTHER: u8 = 2;
+const REUSE_ANCESTOR_SKIP: u8 = 3;
 const REUSE_STACK: usize = 16;
 const MAX_FULL_SALVAGE_PENDING: usize = 64;
 const LARGE_SALVAGE_RADIUS: usize = 16;
@@ -24,7 +25,7 @@ const LARGE_SALVAGE_RADIUS: usize = 16;
 fn ancestor_marked_skip(plan: &[Layer], states: &[u8], index: usize) -> bool {
     let mut cur = plan[index].parent;
     while let Some(p) = cur {
-        if states[p] == REUSE_SKIP {
+        if matches!(states[p], REUSE_SKIP | REUSE_ANCESTOR_SKIP) {
             return true;
         }
         cur = plan[p].parent;
@@ -356,7 +357,8 @@ impl LayersScanReuseFxExt for crate::Renderer {
         // Pass 2: swap matching confirmed targets across unclaimed `Render { cache: None }` slots
         // (e.g. ordinal shifts when a header layer appears or disappears). Each slot is marked
         // `REUSE_SKIP` immediately after swapping so two siblings never alias one physical target.
-        let layers = self.layers.fx.layers_mut().unwrap();
+        let core = &mut self.layers;
+        let layers = core.fx.layers_mut().unwrap();
         if has_salvageable && pending_count >= 2 {
             let bounded = pending_count > MAX_FULL_SALVAGE_PENDING;
             for index in 0..plan_len {
@@ -364,10 +366,7 @@ impl LayersScanReuseFxExt for crate::Renderer {
                     continue;
                 }
                 if ancestor_marked_skip(&layers.plan, &states, index) {
-                    if let Some(t) = layers.targets[index].as_mut() {
-                        t.skip_render = true;
-                    }
-                    states[index] = REUSE_SKIP;
+                    states[index] = REUSE_ANCESTOR_SKIP;
                     continue;
                 }
                 let Some((sig, image_mask)) = sigs[index] else {
@@ -386,7 +385,7 @@ impl LayersScanReuseFxExt for crate::Renderer {
                 };
                 let donor = (lo..hi).find(|&src| {
                     src != index
-                        && states[src] == REUSE_PENDING
+                        && matches!(states[src], REUSE_PENDING | REUSE_ANCESTOR_SKIP)
                         && layers.targets[src].as_ref().is_some_and(|src_t| {
                             src_t.rendered_sig == Some(sig)
                                 && src_t.rendered_image_mask == image_mask
@@ -409,24 +408,44 @@ impl LayersScanReuseFxExt for crate::Renderer {
                 }
             }
         }
-        // Pass 3: arm remaining unresolved targets for fresh encoding.
+        // Pass 3: invalidate displaced ancestor-skipped targets (refreshing their projection so a
+        // later `sync_kept_layer_reuse` re-render never reuses a sibling's texture or rect) and
+        // arm remaining unresolved targets for fresh encoding.
         for index in 0..plan_len {
-            if states[index] != REUSE_PENDING {
-                continue;
-            }
-            if let Some(t) = layers.targets[index].as_mut() {
-                let (sig, image_mask) = match sigs[index] {
-                    Some((s, m)) => (Some(s), m),
-                    None => (None, 0),
-                };
-                t.skip_render = false;
-                t.rendered_sig = sig;
-                t.rendered_image_mask = image_mask;
-                t.encoded_lost_gen = ctx.lost_gen;
-                t.encoded_error_gen = ctx.error_gen;
-                *t.mips_valid.get_mut() = false;
-                *t.child_mip_degraded.get_mut() = false;
-                t.encode_sync.invalidate();
+            match states[index] {
+                REUSE_ANCESTOR_SKIP => {
+                    if let Some(t) = layers.targets[index].as_mut() {
+                        t.invalidate_render_reuse();
+                        t.skip_render = true;
+                        if let Some(Disposition::Render { rect, .. }) =
+                            layers.planner.dispositions.get(index).copied()
+                        {
+                            layers.slabs.write_projection_cached(
+                                t.slab_slot.index(),
+                                rect,
+                                ctx,
+                                &mut core.descriptor_commit,
+                            );
+                        }
+                    }
+                }
+                REUSE_PENDING => {
+                    if let Some(t) = layers.targets[index].as_mut() {
+                        let (sig, image_mask) = match sigs[index] {
+                            Some((s, m)) => (Some(s), m),
+                            None => (None, 0),
+                        };
+                        t.skip_render = false;
+                        t.rendered_sig = sig;
+                        t.rendered_image_mask = image_mask;
+                        t.encoded_lost_gen = ctx.lost_gen;
+                        t.encoded_error_gen = ctx.error_gen;
+                        *t.mips_valid.get_mut() = false;
+                        *t.child_mip_degraded.get_mut() = false;
+                        t.encode_sync.invalidate();
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -646,10 +665,16 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
             ];
             hash_bits::mix_words(&mut child_h1, &mut child_h2, &words);
         }
+        if instances[l.begin as usize].spatial_id() != 0 {
+            return None;
+        }
         let slice = &instances[start..end];
         let mut image_mask = 0u64;
         let mut has_glyph = false;
         for inst in slice {
+            if inst.spatial_id() != 0 {
+                return None;
+            }
             match inst.kind() {
                 Some(Kind::Image) => {
                     image_mask |= 1u64 << (inst.params[0] as usize).min(63);
