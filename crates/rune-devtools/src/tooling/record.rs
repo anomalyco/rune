@@ -102,6 +102,28 @@ impl InFlight<rune_gpu::SubmissionIndex> {
     #[doc(hidden)] pub ready: Arc<AtomicBool>,
 }
 
+/// Borrowed slice of a mapped GPU readback staging slot prior to unmapping.
+pub(crate) struct MappedReadback<'a> {
+    pub(crate) data: &'a [u8],
+    pub(crate) row_bytes: usize,
+    pub(crate) padded_row: u32,
+    pub(crate) height: u32,
+}
+
+/// Unmaps a mapped readback buffer on drop, even on early error return or unwind.
+///
+/// Declare before the `BufferView` so the view drops first and releases its active read lease
+/// before `Buffer::unmap` executes.
+struct UnmapGuard<'a>(&'a rune_gpu::Buffer, bool);
+
+impl Drop for UnmapGuard<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.unmap();
+        }
+    }
+}
+
 /// Staging buffers for an offscreen target, used in order. `T` tags each frame.
 #[doc(hidden)] pub struct Readback<T> {
     #[doc(hidden)] pub slots: Vec<Slot>,
@@ -246,12 +268,12 @@ impl<T> Readback<T> {
         Ok(Some((tag, pixels)))
     }
 
-    #[doc(hidden)] pub fn try_pop_raw(&mut self, device: &rune_gpu::Device, wait: bool) -> Result<Option<(T, Vec<u8>)>, String> {
-        let Some(&(slot, _, mapping)) = self.pending.front() else { return Ok(None) };
+    fn wait_ready_slot(&self, device: &rune_gpu::Device, wait: bool) -> Result<bool, String> {
+        let Some(&(slot, _, mapping)) = self.pending.front() else { return Ok(false) };
         assert!(mapping, "Readback::submitted after submitting the copy");
         let ready = &self.slots[slot].ready;
         if !ready.load(Ordering::Acquire) {
-            if !wait { return Ok(None); }
+            if !wait { return Ok(false); }
             while !ready.load(Ordering::Acquire) {
                 match rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()) {
                     Err(error) => return Err(readback_poll_err(&error)),
@@ -263,9 +285,60 @@ impl<T> Readback<T> {
                 }
             }
         }
+        Ok(true)
+    }
+
+    #[doc(hidden)] pub fn try_pop_raw(&mut self, device: &rune_gpu::Device, wait: bool) -> Result<Option<(T, Vec<u8>)>, String> {
+        if !self.wait_ready_slot(device, wait)? { return Ok(None); }
         let (slot, tag, _) = self.pending.pop_front().unwrap();
         let raw = self.slots[slot].readback.take_mapped();
         Ok(Some((tag, raw)))
+    }
+
+    /// Waits for the oldest in-flight frame (when `wait` is `true`), passes its mapped readback
+    /// slice to `f`, and unmaps the staging buffer before returning or unwinding.
+    ///
+    /// Returns `Ok(None)` without unmapping when no frame is pending or (with `wait == false`) the
+    /// oldest frame is not yet mapped.
+    pub(crate) fn try_pop_mapped_with<R>(
+        &mut self,
+        device: &rune_gpu::Device,
+        wait: bool,
+        f: impl FnOnce(T, MappedReadback<'_>) -> Result<R, String>,
+    ) -> Result<Option<R>, String> {
+        if !self.wait_ready_slot(device, wait)? { return Ok(None); }
+        let (slot_idx, tag, _) = self.pending.pop_front().unwrap();
+        let slot = &self.slots[slot_idx];
+        slot.ready.store(false, Ordering::Release);
+        let buffer = slot.readback.buffer();
+        let mut guard = UnmapGuard(buffer, false);
+        let out = {
+            let view = buffer
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|_| "a frame's readback failed; no image was written".to_owned())?;
+            guard.1 = true;
+            let mapped = MappedReadback {
+                data: &view,
+                row_bytes: slot.readback.row_bytes(),
+                padded_row: slot.readback.padded_row(),
+                height: slot.readback.height(),
+            };
+            f(tag, mapped)
+        };
+        drop(guard);
+        out.map(Some)
+    }
+
+    /// Waits for every frame in flight in submission order, passing each mapped readback slice to
+    /// `f` and unmapping its staging buffer before moving on (or on error / unwind).
+    pub(crate) fn try_finish_mapped_with(
+        &mut self,
+        device: &rune_gpu::Device,
+        mut f: impl FnMut(T, MappedReadback<'_>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        while self.try_pop_mapped_with(device, true, &mut f)?.is_some() {}
+        Ok(())
     }
 }
 

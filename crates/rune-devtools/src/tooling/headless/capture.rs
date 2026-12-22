@@ -159,6 +159,32 @@ impl OutputSink<'_> {
         Ok(())
     }
 
+    /// Fast path for standalone RGBA8 `--snap` frames with no `--cpu-boot` hook or traffic-light
+    /// overlay: encodes directly from the mapped staging slice (or a direct-stride crop) without
+    /// allocating a full-frame `Vec<u8>`. Returns `None` when the frame needs `deliver_frame`.
+    pub(super) fn try_deliver_mapped_snap(
+        &self,
+        shot: FrameShot,
+        format: rune_gpu::TextureFormat,
+        mapped: &crate::tooling::record::MappedReadback<'_>,
+    ) -> Option<Result<(), String>> {
+        let path = self.args.snap.as_deref()?;
+        if !shot.shot.snap
+            || shot.shot.dump
+            || shot.shot.video
+            || shot.shot.sink
+            || !is_passthrough_rgba8(format)
+            || mapped.height != shot.hp
+            || (shot.wp as usize).checked_mul(4) != Some(mapped.row_bytes)
+            || self.cpu_boot.borrow().is_some()
+            || shot.chrome.is_some_and(|c| c.traffic_light_rects_in(shot.size.0, crate::labels::rtl()).is_some())
+        {
+            return None;
+        }
+        let rect = self.snap_crop.get().unwrap_or([0, 0, shot.wp, shot.hp]);
+        Some(write_mapped_rgba8_snap(path, shot.wp, shot.hp, mapped, rect))
+    }
+
     #[doc(hidden)] pub fn rebind(&mut self, px: (u32, u32)) -> Result<bool, String> {
         if self.strip_size.is_none() {
             self.crops_px = crate::tooling::strip::crops_px(&self.args.crops, self.scale, px)?;
@@ -199,6 +225,77 @@ impl OutputSink<'_> {
     let max = max_dim.max(1);
     let (w, h) = dims_px(size, scale);
     (w.min(max), h.min(max))
+}
+
+/// Returns `true` when `format` holds RGBA8 bytes that
+/// [`crate::tooling::record::decode_readback_to_srgb_rgba8`] returns unchanged.
+#[inline]
+pub(super) const fn is_passthrough_rgba8(format: rune_gpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        rune_gpu::TextureFormat::Rgba8Unorm | rune_gpu::TextureFormat::Rgba8UnormSrgb
+    )
+}
+
+/// Copies the clamped `[x, y, w, h]` rectangle from a row-padded RGBA8 buffer
+/// (`width × height`, `padded_row` bytes per row) into a tightly packed `Vec<u8>`.
+///
+/// Returns `None` if allocation fails, the byte count overflows `usize`, or `data` does not hold
+/// the full clamped rectangle.
+#[doc(hidden)] pub fn crop_strided_rgba8(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    padded_row: u32,
+    [x, y, cw, ch]: [u32; 4],
+) -> Option<Vec<u8>> {
+    let x0 = x.min(width);
+    let y0 = y.min(height);
+    let rw = cw.min(width - x0) as usize;
+    let rh = ch.min(height - y0) as usize;
+    if rw == 0 || rh == 0 {
+        return Some(Vec::new());
+    }
+    let copy_bytes = rw.checked_mul(4)?;
+    let x_off = (x0 as usize).checked_mul(4)?;
+    let stride = padded_row as usize;
+    let cap = rh.checked_mul(copy_bytes)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(cap).ok()?;
+    for r in 0..rh {
+        let start = (y0 as usize).checked_add(r)?.checked_mul(stride)?.checked_add(x_off)?;
+        let end = start.checked_add(copy_bytes)?;
+        out.extend_from_slice(data.get(start..end)?);
+    }
+    Some(out)
+}
+
+/// Writes `rect` from a mapped passthrough RGBA8 readback directly to `path`, skipping any
+/// heap copy when `rect` spans an unpadded frame and copying only the cropped/unpadded rectangle
+/// otherwise.
+pub(super) fn write_mapped_rgba8_snap(
+    path: &std::path::Path,
+    wp: u32,
+    hp: u32,
+    mapped: &crate::tooling::record::MappedReadback<'_>,
+    rect: [u32; 4],
+) -> Result<(), String> {
+    if rect == [0, 0, wp, hp]
+        && (wp as usize).checked_mul(4) == Some(mapped.row_bytes)
+        && mapped.padded_row as usize == mapped.row_bytes
+        && mapped.height == hp
+        && let Some(total) = mapped.row_bytes.checked_mul(hp as usize)
+        && let Some(slice) = mapped.data.get(..total)
+    {
+        return crate::render::write_png(path, wp, hp, slice)
+            .map_err(|e| crate::tooling::path_error(path, &e));
+    }
+    let out_w = rect[2].min(wp.saturating_sub(rect[0]));
+    let out_h = rect[3].min(hp.saturating_sub(rect[1]));
+    let pixels = crop_strided_rgba8(mapped.data, wp, hp, mapped.padded_row, rect)
+        .ok_or_else(|| "failed to extract GPU readback snapshot rectangle".to_owned())?;
+    crate::render::write_png(path, out_w, out_h, &pixels)
+        .map_err(|e| crate::tooling::path_error(path, &e))
 }
 
 /// Keeps fixed-dimension sinks (`--strip` tiles and `--video` frames) aligned after a mid-run
@@ -247,19 +344,47 @@ impl HeadlessLoop<'_> {
     }
 
     #[doc(hidden)] pub fn finish_readbacks(&mut self, sink: &mut OutputSink<'_>) -> Result<(), String> {
-        let Some((done, fmt, premul)) = ({
-            let Some(g) = self.gpu.as_mut() else { return Ok(()) };
+        let encode = self.gpu_encode();
+        let has_out = self.args.out.is_some();
+        let has_strip = self.args.strip.is_some();
+        let single_shot = !self.has_video && !self.has_sink && !has_out && !has_strip;
+        let Some(g) = self.gpu.as_deref_mut() else { return Ok(()) };
+        let (high_depth, srgb_blend) = (
+            crate::tooling::record::is_high_depth_format(g.target_format),
+            g.renderer.srgb_blend(),
+        );
+        let mut first_err: Option<String> = None;
+        let poll_res = {
             let Some(rb) = g.readback.as_mut() else { return Ok(()) };
             let (fmt, premul) = (rb.format(), rb.premultiplied());
-            Some((rb.try_finish_raw(&g.gpu.device)?, fmt, premul))
-        }) else {
-            return Ok(());
+            rb.try_finish_mapped_with(&g.gpu.device, |shot, mapped| {
+                if first_err.is_some() { return Ok(()); }
+                let res = if let Some(fast) = sink.try_deliver_mapped_snap(shot, fmt, &mapped) {
+                    fast
+                } else {
+                    let Some(raw) = rune_staging::try_unpad_rows(
+                        mapped.data,
+                        mapped.row_bytes,
+                        mapped.height,
+                        mapped.padded_row,
+                    ) else {
+                        first_err = Some("failed to allocate GPU readback pixel buffer".to_owned());
+                        return Ok(());
+                    };
+                    let need_rgba16 = high_depth && (shot.shot.video || (shot.shot.dump && has_out));
+                    let need_rgba8 = !need_rgba16 || shot.shot.snap || shot.shot.sink || (shot.shot.dump && has_strip);
+                    let frame = DecodedFrame::decode_raw(raw, fmt, premul, srgb_blend, encode, need_rgba8, need_rgba16);
+                    sink.deliver_frame(shot, frame)
+                };
+                if let Err(err) = res { first_err = Some(err); }
+                Ok(())
+            })
         };
-        for (shot, raw) in done {
-            let frame = self.decode_readback_frame(shot, raw, fmt, premul);
-            sink.deliver_frame(shot, frame)?;
+        if single_shot && g.readback.as_ref().is_some_and(|rb| rb.pending.is_empty()) {
+            g.readback = None;
         }
-        Ok(())
+        if let Some(err) = first_err { return Err(err); }
+        poll_res
     }
 
     #[doc(hidden)] pub fn make_readback_room(
