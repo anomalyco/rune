@@ -858,3 +858,120 @@ fn span_box_decorations_linear_visits_and_bit_exact_parity_across_ltr_rtl_and_bi
     assert!(split_cl <= src.len() * 3, "split GlyphRuns must not duplicate cluster indexing, got {split_cl}");
     assert!(split_runs <= zero_pad_runs.len() * 12 + 64, "split GlyphRuns must stay linear, got {split_runs}");
 }
+
+fn pair_bits(v: Option<(f32, f32)>) -> Option<(u32, u32)> { v.map(|(x, w)| (x.to_bits(), w.to_bits())) }
+
+fn empty_span_box_line(scan_gen: u32) -> SpanBoxLine {
+    SpanBoxLine {
+        inline_boxes: SpanBoxInlineBoxes::from_entries(SmallVec::new()), shaped_runs: Vec::new(), clusters: Vec::new(),
+        scan_gen, zero_adv_runs: Vec::new(), glyph_runs: IntervalIndex::new(Vec::new(), true, |a: &SpanBoxGlyphRun, b: &SpanBoxGlyphRun| a.x0.total_cmp(&b.x0), f32::NEG_INFINITY, f32::max),
+    }
+}
+
+#[test]
+fn span_box_inline_boxes_smallvec_threshold_and_last_write_wins() {
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<SpanBoxShapedRun>(), 40);
+    #[cfg(target_pointer_width = "32")]
+    assert_eq!(std::mem::size_of::<SpanBoxShapedRun>(), 32);
+    for count in [0usize, 1, 4, 5, 16, 17, 20, 40] {
+        let (mut entries, mut expected): (SmallVec<(u64, f32, f32), 4>, FxHashMap<u64, (f32, f32)>) = (SmallVec::new(), FxHashMap::default());
+        for i in 0..count {
+            let key = if i + 1 == count && count > 1 { 0 } else if i == 2 { u64::MAX } else { ((count - i) as u64) * 3 };
+            let (x, w) = (i as f32 + 0.25, i as f32 * 2.0 + 1.0);
+            entries.push((key, x, w)); expected.insert(key, (x, w));
+        }
+        let boxes = SpanBoxInlineBoxes::from_entries(entries);
+        assert_eq!(boxes.0.spilled(), count > 4, "count={count}");
+        for (&k, &v) in &expected { assert_eq!(pair_bits(boxes.get(k)), pair_bits(Some(v)), "count={count} key={k}"); }
+        assert!(boxes.get(1).is_none() && boxes.get(u64::MAX - 1).is_none(), "count={count}");
+    }
+    // Duplicate-key last-write-wins across inline (4), unsorted spill (5), and sorted spill (17, 20, 40).
+    for extra in [0u64, 1, 13, 16, 36] {
+        let mut entries: SmallVec<(u64, f32, f32), 4> = SmallVec::new();
+        entries.extend_from_slice(&[(90, 1.0, 2.0), (10, 3.0, 4.0)]);
+        for k in 0..extra { entries.push((200 + (extra - k), k as f32, 5.0)); }
+        entries.extend_from_slice(&[(90, 7.5, 8.5), (10, 11.25, 12.75)]);
+        let boxes = SpanBoxInlineBoxes::from_entries(entries);
+        assert_eq!((pair_bits(boxes.get(90)), pair_bits(boxes.get(10))), (pair_bits(Some((7.5, 8.5))), pair_bits(Some((11.25, 12.75)))));
+        assert!(boxes.get(0).is_none() && boxes.get(50).is_none() && boxes.get(u64::MAX).is_none());
+    }
+}
+
+#[test]
+fn span_box_flat_clusters_bidi_ranges_and_seen_gen_wraparound() {
+    let (mut ts, style, chip) = (TextSystem::default(), TextStyle::new(14.0, 400.0).lh(20.0), SpanBox::new().bg(KEY_BG).border(RING, 1.0).pad_x(4.0, 4.0));
+    let src = "alpha مرحبا beta שלום gamma";
+    let runs: Vec<_> = ["alpha", "مرحبا", "beta", "שלום", "gamma"].into_iter().map(|t| {
+        let a = src.find(t).unwrap() as u32;
+        SpanBoxRun { start: a, end: a + t.len() as u32, style: chip }
+    }).collect();
+    for dir in [TextDir::Fixed(Flow::Ltr), TextDir::Fixed(Flow::Rtl)] {
+        let layout = layout_with_boxes(&mut ts, src, &runs, style, 2.0, None, dir);
+        let line = layout.get(0).unwrap();
+        let ib_cnt = line.items().filter(|it| matches!(it, PositionedItem::InlineBox(ib) if ib.id & SPAN_BOX != 0)).count();
+        let (sbl, mut cur) = (SpanBoxLine::new(&line), 0u32);
+        assert_eq!((sbl.inline_boxes.0.len(), sbl.inline_boxes.0.spilled()), (ib_cnt, ib_cnt > 4));
+        assert!(sbl.shaped_runs.len() >= 2, "{dir:?} expected multiple shaped runs");
+        for sr in &sbl.shaped_runs {
+            assert!(sr.seen_gen == 0 && sr.cluster_range.start == cur && cur <= sr.cluster_range.end);
+            cur = sr.cluster_range.end;
+            let (mut prev_s, mut pmax) = (0usize, 0usize);
+            for cl in &sbl.clusters[sr.cluster_range.start as usize..sr.cluster_range.end as usize] {
+                assert!(cl.start >= prev_s && cl.max_end == pmax.max(cl.end));
+                (prev_s, pmax) = (cl.start, pmax.max(cl.end));
+            }
+        }
+        assert_eq!(cur as usize, sbl.clusters.len());
+    }
+    let mut ibs: SmallVec<(u64, f32, f32), 4> = SmallVec::new();
+    ibs.extend_from_slice(&[(SPAN_BOX, 0.0, 4.0), (SPAN_BOX | 1, 46.0, 4.0)]);
+    let gr = |x0, x1, start, end, run_slot| (SpanBoxGlyphRun { start, end, x0, x1, ry0: 0.0, ry1: 10.0, run_slot }, x1);
+    let cl = |start, end, cx, adv, order| SpanBoxCluster { start, end, max_end: end, cx, adv, order, is_ws: false };
+    let sr = |start, end, cluster_range, rtl| SpanBoxShapedRun { start, end, any_ry0: 0.0, any_ry1: 10.0, cluster_range, seen_gen: 1, rtl };
+    let mut sbl = SpanBoxLine {
+        inline_boxes: SpanBoxInlineBoxes::from_entries(ibs), scan_gen: u32::MAX, zero_adv_runs: Vec::new(),
+        shaped_runs: vec![sr(0, 5, 0..2, false), sr(6, 9, 2..3, true)],
+        clusters: vec![cl(0, 3, 4.0, 20.0, 0), cl(3, 5, 24.0, 22.0, 1), cl(6, 9, 60.0, 18.0, 2)],
+        glyph_runs: IntervalIndex::new(vec![gr(4.0, 24.0, 0, 5, 0), gr(24.0, 46.0, 0, 5, 0), gr(60.0, 78.0, 6, 9, 1)], true, |a: &SpanBoxGlyphRun, b: &SpanBoxGlyphRun| a.x0.total_cmp(&b.x0), f32::NEG_INFINITY, f32::max),
+    };
+    let _ = take_span_box_cluster_visits();
+    let s1 = sbl.scan((SPAN_BOX, SPAN_BOX | 1), 0..5, (4.0, 46.0));
+    assert_eq!((sbl.scan_gen, sbl.shaped_runs[0].seen_gen, sbl.shaped_runs[1].seen_gen, take_span_box_cluster_visits()), (1, 1, 0, 2));
+    assert_eq!((s1.frag_start, s1.frag_end, pair_bits(s1.lead_box), pair_bits(s1.trail_box)), (0, 5, pair_bits(Some((0.0, 4.0))), pair_bits(Some((46.0, 4.0)))));
+    let s2 = sbl.scan((SPAN_BOX, SPAN_BOX | 1), 6..9, (60.0, 78.0));
+    assert_eq!((sbl.scan_gen, sbl.shaped_runs[1].seen_gen, s2.frag_start, s2.frag_end), (2, 2, 6, 9));
+}
+
+#[test]
+fn span_box_line_cache_dense_sparse_and_window_parity() {
+    let (mut dense, mut builds, empty_at, rev_hi) = (SpanBoxLineCache::new(1000..1020), 0usize, 5usize, 10usize);
+    assert!(matches!(&dense, SpanBoxLineCache::Dense { min_line: 1000, span: 20, slots } if slots.is_empty()));
+    assert_eq!(dense.get_or_insert_with(1005, || { builds += 1; empty_span_box_line(77) }).scan_gen, 77);
+    assert_eq!(dense.get_or_insert_with(1005, || { builds += 1; empty_span_box_line(99) }).scan_gen, 77);
+    assert!(builds == 1 && matches!(&dense, SpanBoxLineCache::Dense { slots, .. } if slots.len() == 20));
+    assert_eq!(dense.get_or_insert_with(1020, || empty_span_box_line(11)).scan_gen, 11);
+    assert!(matches!(&dense, SpanBoxLineCache::Sparse(_)));
+    assert_eq!(dense.get_or_insert_with(1005, || empty_span_box_line(0)).scan_gen, 77);
+    assert!(matches!(SpanBoxLineCache::new(1000..1064), SpanBoxLineCache::Dense { min_line: 1000, span: 64, .. }));
+    assert!(matches!(SpanBoxLineCache::new(1000..1065), SpanBoxLineCache::Sparse(_)) && matches!(SpanBoxLineCache::new(empty_at..5), SpanBoxLineCache::Sparse(_)) && matches!(SpanBoxLineCache::new(rev_hi..5), SpanBoxLineCache::Sparse(_)));
+    let (mut ts, style, chip, mut src, mut runs) = (TextSystem::default(), TextStyle::new(14.0, 400.0).lh(20.0), SpanBox::new().bg(KEY_BG).border(RING, 1.0).pad_x(4.0, 4.0), String::new(), Vec::new());
+    for li in 0..70 {
+        if li > 0 { src.push('\n'); }
+        let a = src.len() as u32;
+        src.push_str("chip");
+        if [0, 10, 60, 68, 69].contains(&li) { runs.push(SpanBoxRun { start: a, end: src.len() as u32, style: chip }); }
+    }
+    let (layout, mut full, mut single) = (layout_with_boxes(&mut ts, &src, &runs, style, 2.0, None, TextDir::Fixed(Flow::Ltr)), Vec::new(), Vec::new());
+    span_box_decorations(&layout, &runs, style.size, 2.0, [0.0, 0.0], &mut full);
+    assert_eq!((layout.len(), full.len()), (70, 5));
+    let key = |d: &PaintedDeco| (d.line_index, d.start_byte, d.end_byte, d.rect.map(f32::to_bits));
+    for win in [0..64, 10..70, 5..70, 68..70] {
+        let mut got = Vec::new();
+        span_box_decorations_in_lines(&layout, win.clone(), &runs, style.size, 2.0, [0.0, 0.0], &mut got);
+        let want: Vec<_> = full.iter().filter(|d| win.contains(&(d.line_index as usize))).map(key).collect();
+        assert_eq!(got.iter().map(key).collect::<Vec<_>>(), want, "win={win:?}");
+    }
+    span_box_decorations_in_lines(&layout, 0..1, &runs[..1], style.size, 2.0, [0.0, 0.0], &mut single);
+    assert_eq!(single.iter().map(key).collect::<Vec<_>>(), vec![key(&full[0])]);
+}
