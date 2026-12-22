@@ -119,3 +119,27 @@ fn cached_and_store_helpers_preserve_first_resolution_and_none() {
     assert_eq!(state.store_cascade(Some("zh-Hans"), vec![10, 20]), vec![10, 20]);
     assert_eq!(state.cached_cascade(Some("zh-Hans")), Some(vec![10, 20]));
 }
+
+#[test]
+fn mem_take_clears_chinese_fallbacks_and_repopulates_cleanly() {
+    let system = System::new(MAC);
+    let mut state = ChineseFallbacks::<u32>::new();
+    assert!(state.is_empty());
+
+    let simplified = cjk_candidates(".PingFang UI SC", None);
+    let first = system.family(&mut state, ".PingFang UI SC", None);
+    assert_eq!(system.lookups.get(), 1);
+    assert_eq!(state.cascade(Some("zh-Hans"), || vec![1, 2]), vec![1, 2]);
+    assert!(!state.is_empty());
+
+    let taken = std::mem::take(&mut state);
+    assert!(!taken.is_empty());
+    assert!(state.is_empty());
+    assert_eq!(state.cached_family(simplified), None);
+    assert_eq!(state.cached_cascade(Some("zh-Hans")), None);
+    drop(taken);
+
+    assert_eq!(system.family(&mut state, ".PingFang UI SC", None), first);
+    assert_eq!(system.lookups.get(), 2);
+    assert_eq!(state.cascade(Some("zh-Hans"), || vec![3]), vec![3]);
+}

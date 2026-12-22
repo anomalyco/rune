@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, TryLockError};
 
 use crate::fonts::blob::FontBlob;
 
@@ -20,6 +20,9 @@ const MAX_BLOB_BYTES: usize = 512 * 1024 * 1024;
 const IDLE_BLOB_ENTRIES: usize = 8;
 #[cfg(not(target_arch = "wasm32"))]
 const IDLE_BLOB_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+type RetiredBlobTables = (HashMap<PathBuf, Option<FontBlob>>, VecDeque<PathBuf>);
 
 #[cfg(not(target_arch = "wasm32"))]
 struct BlobCache {
@@ -118,8 +121,8 @@ impl BlobCache {
         self.insert_into(path, blob, &mut evicted);
     }
 
-    fn shrink_tables(&mut self) {
-        let cap = self.map.len().saturating_mul(2).max(IDLE_BLOB_ENTRIES);
+    fn shrink_tables(&mut self, min_cap: usize) {
+        let cap = self.map.len().saturating_mul(2).max(min_cap);
         if self.map.capacity() > rune_core::hash_usable_cap(cap) {
             self.map.shrink_to(cap);
         }
@@ -127,9 +130,8 @@ impl BlobCache {
         self.sync_gauge();
     }
 
-    fn trim_idle_into(&mut self, max_entries: usize, max_bytes: usize, evicted: &mut Vec<FontBlob>) {
+    fn evict_idle_into(&mut self, max_entries: usize, max_bytes: usize, evicted: &mut Vec<FontBlob>) {
         if self.map.len() <= max_entries && self.bytes <= max_bytes {
-            self.shrink_tables();
             return;
         }
         let map = &mut self.map;
@@ -157,7 +159,23 @@ impl BlobCache {
                 true
             }
         });
-        self.shrink_tables();
+    }
+
+    fn trim_idle_into(&mut self, max_entries: usize, max_bytes: usize, evicted: &mut Vec<FontBlob>) {
+        self.evict_idle_into(max_entries, max_bytes, evicted);
+        self.shrink_tables(IDLE_BLOB_ENTRIES);
+    }
+
+    fn rest_into(&mut self, evicted: &mut Vec<FontBlob>) -> RetiredBlobTables {
+        self.evict_idle_into(0, 0, evicted);
+        if self.map.is_empty() {
+            let map = std::mem::take(&mut self.map);
+            let order = std::mem::take(&mut self.order);
+            self.sync_gauge();
+            return (map, order);
+        }
+        self.shrink_tables(0);
+        (HashMap::new(), VecDeque::new())
     }
 
     #[cfg(test)]
@@ -199,6 +217,32 @@ pub fn trim_idle() {
 
 #[cfg(target_arch = "wasm32")]
 pub fn trim_idle() {}
+
+/// Evicts all unreferenced (`strong_count() == 1`) and negative (`None`) system-font blob cache
+/// entries on idle rest, dropping evicted blobs and empty backing tables outside the mutex.
+/// Externally held blobs stay resident so live `FontCollection`s keep sharing them and Apple HVGL
+/// rasterization can still resolve [`path_for_blob`]. Skips without blocking if a background load
+/// currently holds the lock.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn rest() {
+    let Some(cache) = CACHE.get() else {
+        return;
+    };
+    let mut evicted = Vec::new();
+    let retired = {
+        let mut guard = match cache.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        guard.rest_into(&mut evicted)
+    };
+    drop(retired);
+    drop(evicted);
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn rest() {}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(test), allow(dead_code))]

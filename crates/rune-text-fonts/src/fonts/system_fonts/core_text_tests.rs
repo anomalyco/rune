@@ -722,3 +722,104 @@ fn pingfang_named_glyf_font_is_accepted_by_core_text_helpers() {
         "stand_in must accept a PingFang-named font carrying glyf outlines"
     );
 }
+
+#[test]
+fn rest_clears_chinese_and_public_family_caches_and_skips_when_locked() {
+    use std::sync::{Arc, mpsc};
+
+    const REST_CANDIDATES: &[&str] = &["RuneCoreTextRestFixture"];
+    const REST_LOCALE: &str = "zh-x-runerest";
+    const REST_PATH: &str = "/System/Library/Fonts/RuneCoreTextRestFixture.ttc";
+
+    rest();
+
+    // Isolated helper check: exact capacity/byte reset and non-blocking skip while contended.
+    let local = Arc::new(Mutex::new(PublicFamilyCache::new()));
+    assert!(local.lock().unwrap().is_empty());
+    assert!(take_if_nonempty(local.as_ref(), PublicFamilyCache::is_empty).is_none());
+    local.lock().unwrap().insert("/local/a.ttc".into(), Some("A".into()));
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let local_bg = Arc::clone(&local);
+    let handle = std::thread::spawn(move || {
+        let _guard = local_bg.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    locked_rx.recv().unwrap();
+    assert!(take_if_nonempty(local.as_ref(), PublicFamilyCache::is_empty).is_none());
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+    let taken = take_if_nonempty(local.as_ref(), PublicFamilyCache::is_empty).expect("must take when unlocked");
+    assert_eq!(taken.entries.len(), 1);
+    assert!(local.lock().unwrap().is_empty());
+    assert_eq!(local.lock().unwrap().bytes, 0);
+    assert!(take_if_nonempty(local.as_ref(), PublicFamilyCache::is_empty).is_none());
+    drop(taken);
+
+    // Populate both global caches with unique fixture keys (and a retained CTFont cascade when available).
+    {
+        let mut chinese = CHINESE.lock().unwrap_or_else(|e| e.into_inner());
+        chinese.store_family(REST_CANDIDATES, Some(vec![PathBuf::from("Fixture.ttc")]));
+        if let Some(font) = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None) {
+            drop(chinese.store_cascade(Some(REST_LOCALE), vec![CascadeFont { font, via: None }]));
+        }
+    }
+    PUBLIC_FAMILIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(REST_PATH.into(), Some("Fixture".into()));
+
+    // Holding CHINESE on another thread skips it while still clearing PUBLIC_FAMILIES.
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _guard = CHINESE.lock().unwrap_or_else(|e| e.into_inner());
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    locked_rx.recv().unwrap();
+    rest();
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+    assert!(CHINESE.lock().unwrap_or_else(|e| e.into_inner()).cached_family(REST_CANDIDATES).is_some());
+    assert!(PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner()).get(REST_PATH).is_none());
+
+    // Holding PUBLIC_FAMILIES on another thread skips it while still clearing CHINESE.
+    PUBLIC_FAMILIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(REST_PATH.into(), Some("Fixture".into()));
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _guard = PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    locked_rx.recv().unwrap();
+    crate::fonts::system_fonts::rest_platform();
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+    {
+        let chinese = CHINESE.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(chinese.cached_family(REST_CANDIDATES).is_none());
+        assert!(chinese.cached_cascade(Some(REST_LOCALE)).is_none());
+    }
+    assert!(PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner()).get(REST_PATH).is_some());
+
+    // Uncontended rest_platform clears PUBLIC_FAMILIES; both caches repopulate cleanly afterward.
+    crate::fonts::system_fonts::rest_platform();
+    assert!(PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner()).get(REST_PATH).is_none());
+    CHINESE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .store_family(REST_CANDIDATES, Some(vec![PathBuf::from("Fixture.ttc")]));
+    PUBLIC_FAMILIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(REST_PATH.into(), Some("Fixture".into()));
+    assert!(CHINESE.lock().unwrap_or_else(|e| e.into_inner()).cached_family(REST_CANDIDATES).is_some());
+    assert!(PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner()).get(REST_PATH).is_some());
+    rest();
+}

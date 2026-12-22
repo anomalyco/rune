@@ -4,7 +4,7 @@ use crate::fonts::blob::FontBlob as Blob;
 
 use super::{
     BlobCache, IDLE_BLOB_BYTES, IDLE_BLOB_ENTRIES, load_blob, mapped_file_bytes, path_for_blob,
-    preload_paths, trim_idle, try_cached_blob, try_cached_paths,
+    preload_paths, rest, shared_cache, trim_idle, try_cached_blob, try_cached_paths,
 };
 
 fn bundled_font(name: &str) -> PathBuf {
@@ -205,4 +205,89 @@ fn blob_cache_insert_into_collects_evicted_and_overwrites_negative_with_positive
     assert_eq!(evicted[0].id(), a_blob.id());
     assert_eq!(cache.len(), 2);
     assert_eq!(cache.mapped_file_bytes(), 500);
+}
+
+#[test]
+fn blob_cache_rest_evicts_all_unheld_and_shrinks_tables_keeping_held() {
+    let mut cache = BlobCache::new(64, 64 * 1024 * 1024);
+    let mut evicted = Vec::new();
+    let (empty_map, empty_order) = cache.rest_into(&mut evicted);
+    assert!(evicted.is_empty());
+    assert_eq!(empty_map.capacity(), 0);
+    assert_eq!(empty_order.capacity(), 0);
+
+    let held_path = PathBuf::from("rest-held.ttf");
+    let held_blob = Blob::from_vec(vec![7u8; 4096]);
+    cache.insert(held_path.clone(), Some(held_blob.clone()));
+    for i in 0..32 {
+        cache.insert(PathBuf::from(format!("rest-unheld-{i}.ttf")), Some(Blob::from_vec(vec![9u8; 4096])));
+    }
+    let miss_path = PathBuf::from("rest-miss.ttf");
+    cache.insert(miss_path.clone(), None);
+    let map_cap_before = cache.map.capacity();
+    let order_cap_before = cache.order.capacity();
+    assert!(map_cap_before >= 34 && order_cap_before >= 34);
+
+    // Rest evicts all unheld and negative entries even below the 4 MiB / 8-entry active idle cap,
+    // keeps the externally held blob resident, shrinks oversized tables, and defers drop to caller.
+    let (kept_map, kept_order) = cache.rest_into(&mut evicted);
+    assert_eq!(kept_map.capacity(), 0);
+    assert_eq!(kept_order.capacity(), 0);
+    assert_eq!(evicted.len(), 32);
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.mapped_file_bytes(), 4096);
+    assert_eq!(cache.get(&held_path).flatten().map(|b| b.id()), Some(held_blob.id()));
+    assert!(cache.get(&miss_path).is_none());
+    assert_eq!(held_blob.strong_count(), 2);
+    assert!(cache.map.capacity() <= rune_core::hash_usable_cap(2));
+    assert!(cache.order.capacity() < order_cap_before);
+    drop(evicted);
+
+    // Dropping the external handle lets the next rest empty and release the backing tables.
+    drop(held_blob);
+    let mut evicted = Vec::new();
+    let (retired_map, retired_order) = cache.rest_into(&mut evicted);
+    assert_eq!(evicted.len(), 1);
+    assert_eq!(cache.len(), 0);
+    assert_eq!(cache.bytes(), 0);
+    assert_eq!(cache.mapped_file_bytes(), 0);
+    assert_eq!(cache.map.capacity(), 0);
+    assert_eq!(cache.order.capacity(), 0);
+    assert!(retired_map.is_empty() && retired_order.is_empty());
+    assert!(retired_map.capacity() > 0 && retired_order.capacity() > 0);
+    drop((retired_map, retired_order, evicted));
+
+    // A second rest on an already-empty cache is a zero-capacity no-op.
+    let mut evicted = Vec::new();
+    let (noop_map, noop_order) = cache.rest_into(&mut evicted);
+    assert!(evicted.is_empty());
+    assert_eq!(noop_map.capacity(), 0);
+    assert_eq!(noop_order.capacity(), 0);
+
+    // Process-wide rest() skips without blocking while locked, evicts unique misses, keeps held
+    // blobs reachable via path_for_blob, and allows clean reload afterward.
+    let bundled = bundled_font("Inter-Regular.ttf");
+    let held = load_blob(&bundled).expect("bundled Inter-Regular.ttf must map");
+    let missing = PathBuf::from("definitely-nonexistent-rune-rest-test.ttf");
+    assert!(load_blob(&missing).is_none());
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _guard = shared_cache().lock().unwrap_or_else(|e| e.into_inner());
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    locked_rx.recv().unwrap();
+    rest();
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+    assert_eq!(try_cached_blob(&missing).map(|o| o.is_some()), Some(false), "contended rest must skip");
+    super::super::rest_platform();
+    assert!(try_cached_blob(&missing).is_none(), "uncontended rest must evict negative entry");
+    assert_eq!(path_for_blob(held.id()), Some(bundled.clone()), "held blob path must survive rest");
+    assert_eq!(try_cached_blob(&bundled).flatten().map(|b| b.id()), Some(held.id()));
+    assert!(!held.as_ref().is_empty());
+    drop(held);
+    rest();
+    assert!(load_blob(&bundled).is_some(), "bundled Inter-Regular.ttf must reload after rest");
 }

@@ -113,10 +113,20 @@ pub fn prewarm_system_fonts() {
     platform::prewarm();
 }
 
-/// Releases process-wide idle platform font discovery state (e.g. Linux fontconfig `SYSTEM`).
+/// Releases idle process-wide and thread-local platform font caches: unreferenced system font
+/// blobs, memoized optical-scale face lookups, Linux fontconfig `SYSTEM`, Windows DirectWrite
+/// system font collections and fallback table, and Apple CoreText Chinese fallback cascades and
+/// hidden-family public-name lookups. Cleared caches repopulate lazily on next demand; held
+/// `FontBlob` handles and recorded per-family optical scales stay intact.
 pub fn rest_platform() {
+    blobs::rest();
+    super::optical_scale::rest();
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     fontconfig::rest();
+    #[cfg(windows)]
+    direct_write::rest();
+    #[cfg(target_vendor = "apple")]
+    core_text::rest();
 }
 
 // Common-script symbols can inherit the script of adjacent letters. Put these families at
