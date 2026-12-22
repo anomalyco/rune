@@ -56,6 +56,7 @@ pub struct Target {
     /// current frame may reuse it without re-rendering.
     pub rendered_sig: Option<scan::LayerRenderSig>,
     pub rendered_image_mask: u64,
+    pub(crate) rendered_spatial_mask: [u64; 4],
     pub encoded_lost_gen: u64,
     pub encoded_error_gen: u64,
     pub encode_sync: std::sync::Arc<encode::TargetEncodeSync>,
@@ -257,7 +258,7 @@ impl LayersPrivFxExt for crate::Renderer {
             bound_images: Vec::new(), bound_glyphs: Vec::new(), needed_images: Vec::new(), needed_glyphs: Vec::new(), cached_images: Vec::new(), cached_image_mask: 0,
             blur: None, shader: None,
             cache: None, last_used: 0, content_size: [0.0; 2], binding: self.layers.bindings,
-            rendered_sig: None, rendered_image_mask: 0, encoded_lost_gen: 0, encoded_error_gen: 0,
+            rendered_sig: None, rendered_image_mask: 0, rendered_spatial_mask: [0; 4], encoded_lost_gen: 0, encoded_error_gen: 0,
             encode_sync: std::sync::Arc::new(encode::TargetEncodeSync::default()), skip_render: false, mips_valid: std::sync::atomic::AtomicBool::new(false), child_mip_degraded: std::sync::atomic::AtomicBool::new(false), composite_mip0, mip_chain: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-hooks"))]
             outline_rows: self.uber.outlines().map_or(0, rune_gpu::Texture::height) }

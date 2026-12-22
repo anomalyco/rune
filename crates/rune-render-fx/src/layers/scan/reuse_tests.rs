@@ -572,7 +572,64 @@ fn salvaged_parent_invalidates_displaced_target_in_ancestor_skipped_child() {
 }
 
 #[test]
-fn spatial_id_layer_fails_closed_when_spatial_nodes_update() {
+fn spatial_chain_mask_and_slot_gen_hash_contract() {
+    use super::spatial;
+    use crate::{MAX_SPATIAL_NODES, SpatialNode};
+
+    let with_parent = |p: u32| SpatialNode { meta: p << 8, ..SpatialNode::IDENTITY };
+    let nodes = [
+        SpatialNode::IDENTITY,
+        with_parent(2),
+        with_parent(3),
+        with_parent(4),
+        with_parent(5),
+        SpatialNode::IDENTITY,
+    ];
+    let mut mask = spatial::EMPTY_MASK;
+    assert!(spatial::record_chain(0, &nodes, &mut mask));
+    assert!(spatial::is_empty(&mask));
+    // 4-hop cutoff records 1, 2, 3, 4 (excludes 5).
+    assert!(spatial::record_chain(1, &nodes, &mut mask));
+    assert_eq!(mask, [(1 << 1) | (1 << 2) | (1 << 3) | (1 << 4), 0, 0, 0]);
+    // Starting from already-set slot 2 still walks 4 hops and reaches 5.
+    assert!(spatial::record_chain(2, &nodes, &mut mask));
+    assert_eq!(mask, [(1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5), 0, 0, 0]);
+    // Out-of-range sid and out-of-range fade_parent fail closed.
+    assert!(!spatial::record_chain(6, &nodes, &mut [0; 4]));
+    assert!(!spatial::record_chain(MAX_SPATIAL_NODES as u16, &nodes, &mut [0; 4]));
+    let dangling = [SpatialNode::IDENTITY, with_parent(2)];
+    assert!(!spatial::record_chain(1, &dangling, &mut [0; 4]));
+    // Cycles terminate within 4 hops.
+    let cyclic = [SpatialNode::IDENTITY, with_parent(2), with_parent(1)];
+    let mut cyc_mask = spatial::EMPTY_MASK;
+    assert!(spatial::record_chain(1, &cyclic, &mut cyc_mask));
+    assert_eq!(cyc_mask, [(1 << 1) | (1 << 2), 0, 0, 0]);
+    // Slot 255 lands in word 3 bit 63.
+    let full = [SpatialNode::IDENTITY; MAX_SPATIAL_NODES];
+    let mut hi_mask = spatial::EMPTY_MASK;
+    assert!(spatial::record_chain(255, &full, &mut hi_mask));
+    assert_eq!(hi_mask, [0, 0, 0, 1u64 << 63]);
+
+    let mut gens = [1u32; MAX_SPATIAL_NODES];
+    assert_eq!(spatial::hash_slot_gens(&spatial::EMPTY_MASK, &gens), 0);
+    let h0 = spatial::hash_slot_gens(&hi_mask, &gens);
+    assert_ne!(h0, 0);
+    gens[10] = 9;
+    assert_eq!(spatial::hash_slot_gens(&hi_mask, &gens), h0);
+    gens[255] = 2;
+    assert_ne!(spatial::hash_slot_gens(&hi_mask, &gens), h0);
+
+    let (mut a1, mut a2, mut b1, mut b2) = (1u64, 2u64, 1u64, 2u64);
+    spatial::mix_and_hash(0, &hi_mask, &full, &gens, &mut a1, &mut a2);
+    spatial::mix_and_hash(255, &hi_mask, &full, &gens, &mut b1, &mut b2);
+    assert_ne!((a1, a2), (b1, b2));
+}
+
+#[test]
+fn spatial_id_layer_reuses_unchanged_and_invalidates_on_slot_chain_or_shrink() {
+    use std::sync::atomic::Ordering;
+    use crate::SpatialNode;
+
     crate::install_fx_bootstrap();
     let Some((device, queue)) = test_device_and_queue() else {
         return;
@@ -583,62 +640,125 @@ fn spatial_id_layer_fails_closed_when_spatial_nodes_update() {
     renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
     let target = Offscreen::new(&device, size.0, size.1);
     let mut atlas = rune_text::Atlas::new();
-
+    let draw_submit = |r: &mut Renderer| {
+        let mut enc = device.create_command_encoder(&Default::default());
+        r.draw(&mut enc, &target.view, [0.0; 4]);
+        r.submit(&queue, enc);
+    };
+    let spatial_iso = |x: f32, sid: u16| [
+        Instance::begin_layer([x, 10.0, 40.0, 40.0], [x, 10.0, x + 40.0, 50.0], LayerSpec { opacity: 0.6, ..Default::default() }),
+        rect_inst([x + 4.0, 14.0, 20.0, 20.0], [0.9, 0.3, 0.2, 1.0]).with_spatial_id(sid),
+        Instance::end_layer(),
+    ];
     let mut scene = vec![
         Instance::begin_layer([0.0, 0.0, 256.0, 128.0], [0.0, 0.0, 256.0, 128.0], LayerSpec::default()),
         rect_inst([4.0, 4.0, 16.0, 16.0], [0.2, 0.2, 0.2, 1.0]),
-        Instance::begin_layer(
-            [40.0, 10.0, 40.0, 40.0],
-            [40.0, 10.0, 80.0, 50.0],
-            LayerSpec { opacity: 0.6, ..Default::default() },
-        ),
-        rect_inst([44.0, 14.0, 20.0, 20.0], [0.9, 0.3, 0.2, 1.0]).with_spatial_id(1),
-        Instance::end_layer(),
-        Instance::end_layer(),
     ];
-    let node = |dx: f32| [
-        crate::SpatialNode::IDENTITY,
-        crate::SpatialNode { offset: [dx, 0.0], ..crate::SpatialNode::IDENTITY },
+    scene.extend_from_slice(&spatial_iso(40.0, 1));
+    scene.extend_from_slice(&spatial_iso(90.0, 2));
+    scene.extend_from_slice(&spatial_iso(140.0, 3));
+    scene.push(Instance::end_layer());
+    let mut nodes = [
+        SpatialNode::IDENTITY,
+        SpatialNode { offset: [10.0, 0.0], ..SpatialNode::IDENTITY },
+        SpatialNode { offset: [5.0, 0.0], ..SpatialNode::IDENTITY },
+        SpatialNode { offset: [10.0, 0.0], meta: 1u32 << 8, ..SpatialNode::IDENTITY },
     ];
 
-    // Frame 1: seed with `spatial_id == 1` descendant; `rendered_sig` stays `None`.
-    renderer.set_spatial_nodes(&node(0.0));
+    // Frame 1: seed targets 1 (sid 1), 2 (sid 2), and 3 (sid 3 -> fade_parent 1).
+    renderer.set_spatial_nodes(&nodes);
     renderer.next_instances(1, None, &scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
-    let mut enc1 = device.create_command_encoder(&Default::default());
-    renderer.draw(&mut enc1, &target.view, [0.0; 4]);
-    renderer.submit(&queue, enc1);
-    assert!(renderer.layers_fx().targets[1].as_ref().unwrap().rendered_sig.is_none());
-    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 1);
+    draw_submit(&mut renderer);
+    {
+        let ts = &renderer.layers_fx().targets;
+        assert_ne!(ts[1].as_ref().unwrap().rendered_sig.unwrap().spatial_hash, 0);
+        assert_eq!(ts[1].as_ref().unwrap().rendered_spatial_mask, [1 << 1, 0, 0, 0]);
+        assert_eq!(ts[2].as_ref().unwrap().rendered_spatial_mask, [1 << 2, 0, 0, 0]);
+        assert_eq!(ts[3].as_ref().unwrap().rendered_spatial_mask, [(1 << 3) | (1 << 1), 0, 0, 0]);
+    }
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 0);
     let prepares1 = renderer.layers_fx().prepares;
 
-    // Frame 2: update spatial table and touch sibling; `try_keep_touched_layers` fails closed.
-    renderer.set_spatial_nodes(&node(12.0));
+    // Frame 2: stationary spatial table + touched sibling keeps plan and skips all 3 layers.
     scene[1].fill = [0.2, 0.8, 0.2, 1.0];
     renderer.next_instances(2, None, &scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
-    assert_eq!(renderer.layers_fx().prepares, prepares1 + 1);
-    assert!(!renderer.layers_fx().targets[1].as_ref().unwrap().skip_render);
-    assert!(renderer.layers_fx().targets[1].as_ref().unwrap().rendered_sig.is_none());
-    assert_eq!(renderer.layer_stats().extra_passes, 1);
-    let mut enc2 = device.create_command_encoder(&Default::default());
-    renderer.draw(&mut enc2, &target.view, [0.0; 4]);
-    renderer.submit(&queue, enc2);
+    assert_eq!(renderer.layers_fx().prepares, prepares1);
+    assert_eq!(renderer.layer_stats().extra_passes, 0);
+    for idx in 1..=3 {
+        assert!(renderer.layers_fx().targets[idx].as_ref().unwrap().skip_render);
+    }
+    let before = renderer.layer_encode_passes.load(Ordering::Relaxed);
+    draw_submit(&mut renderer);
+    assert_eq!(renderer.layer_encode_passes.load(Ordering::Relaxed), before);
 
-    // Frame 3: update spatial table with identical instance bytes; kept-layer sync still re-renders.
-    renderer.set_spatial_nodes(&node(24.0));
+    // Frame 3: mutating unrelated sid 2 invalidates only target 2 on kept-layer sync.
+    nodes[2].offset = [20.0, 0.0];
+    renderer.set_spatial_nodes(&nodes);
     renderer.next_instances(3, None, &scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
-    assert!(!renderer.layers_fx().targets[1].as_ref().unwrap().skip_render);
+    assert_eq!(renderer.layers_fx().prepares, prepares1);
+    assert!(renderer.layers_fx().targets[1].as_ref().unwrap().skip_render);
+    assert!(!renderer.layers_fx().targets[2].as_ref().unwrap().skip_render);
+    assert!(renderer.layers_fx().targets[3].as_ref().unwrap().skip_render);
     assert_eq!(renderer.layer_stats().extra_passes, 1);
+    draw_submit(&mut renderer);
 
-    // Opening `Kind::Layer` marker with `spatial_id != 0` also leaves `rendered_sig == None`.
+    // Frame 4: touch sibling to re-seed target 2 (targets 1 & 3 stay skipped), then verify
+    // `unconfirmed_extra_passes` reacts to sid 2 mutation.
+    scene[1].fill = [0.3, 0.3, 0.9, 1.0];
+    renderer.next_instances(4, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
+    assert_eq!(renderer.layers_fx().prepares, prepares1 + 1);
+    draw_submit(&mut renderer);
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 0);
+    nodes[2].offset = [24.0, 0.0];
+    renderer.set_spatial_nodes(&nodes);
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 1);
+
+    // Frame 5: mutating sid 1 invalidates both target 1 and child target 3 (fade_parent = 1).
+    nodes[1].offset = [14.0, 0.0];
+    renderer.set_spatial_nodes(&nodes);
+    renderer.next_instances(5, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
+    assert_eq!(renderer.layers_fx().prepares, prepares1 + 1);
+    for idx in 1..=3 {
+        assert!(!renderer.layers_fx().targets[idx].as_ref().unwrap().skip_render);
+    }
+    assert_eq!(renderer.layer_stats().extra_passes, 3);
+    draw_submit(&mut renderer);
+
+    // Frame 6: re-seed all 3, then shrink via `set_spatial_nodes(&[])` -> immediate invalidation.
+    scene[1].fill = [0.4, 0.4, 0.4, 1.0];
+    renderer.next_instances(6, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
+    draw_submit(&mut renderer);
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 0);
+    renderer.set_spatial_nodes(&[]);
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 3);
+    renderer.next_instances(7, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
+    for idx in 1..=3 {
+        assert!(!renderer.layers_fx().targets[idx].as_ref().unwrap().skip_render);
+        assert!(renderer.layers_fx().targets[idx].as_ref().unwrap().rendered_sig.is_none());
+    }
+
+    // Opening `Kind::Layer` marker with `spatial_id != 0` tracks slot 1 and invalidates on shrink
+    // even when slot 1 held `IDENTITY` bytes.
+    renderer.set_spatial_nodes(&[SpatialNode::IDENTITY, SpatialNode::IDENTITY]);
     let tagged_marker = vec![
         Instance::begin_layer([40.0, 10.0, 40.0, 40.0], NO_CLIP, LayerSpec { opacity: 0.6, ..Default::default() })
             .with_spatial_id(1),
         rect_inst([44.0, 14.0, 20.0, 20.0], [0.5, 0.5, 0.9, 1.0]),
         Instance::end_layer(),
     ];
+    renderer.prepare(&device, &queue, &mut atlas, &tagged_marker, size);
+    draw_submit(&mut renderer);
+    assert_eq!(renderer.layers_fx().targets[0].as_ref().unwrap().rendered_spatial_mask, [1 << 1, 0, 0, 0]);
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 0);
+    renderer.set_spatial_nodes(&[]);
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 1);
     renderer.prepare(&device, &queue, &mut atlas, &tagged_marker, size);
     assert!(renderer.layers_fx().targets[0].as_ref().unwrap().rendered_sig.is_none());
 }

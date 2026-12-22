@@ -41,13 +41,15 @@ pub struct LayerRenderSig {
     atlas_gen: u64,
     image_gen: u64,
     len: u32,
+    /// Fold of `(sid, slot_gen[sid])` for referenced spatial slots (`0` when none; fills padding).
+    pub(crate) spatial_hash: u32,
     hash: (u64, u64),
 }
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(std::mem::size_of::<LayerRenderSig>() <= 80);
-    assert!(std::mem::size_of::<Option<LayerRenderSig>>() <= 80);
+    assert!(std::mem::size_of::<LayerRenderSig>() == 80);
+    assert!(std::mem::size_of::<Option<LayerRenderSig>>() == 80);
 };
 
 impl LayerRenderSig {

@@ -13,6 +13,10 @@ use crate::hash_bits;
 use crate::layers::cutout::InlineCutout;
 use crate::layers::plan::{Layer, bucket_of, rect_of};
 
+mod spatial;
+
+type ComputedSig = (LayerRenderSig, u64, spatial::SpatialMask);
+
 const REUSE_PENDING: u8 = 0;
 const REUSE_SKIP: u8 = 1;
 const REUSE_OTHER: u8 = 2;
@@ -79,9 +83,8 @@ pub(crate) fn render_target_confirmed_unchanged(
         hash_bits::f32_bits(renderer.fade_stops[1]),
     ];
     let core = &renderer.layers;
-    let expected_img = core
-        .page_bindings
-        .image_content_hash(t.rendered_image_mask, core.image_content_gen);
+    let expected_img = core.page_bindings.image_content_hash(t.rendered_image_mask, core.image_content_gen);
+    let expected_spatial = spatial::hash_slot_gens(&t.rendered_spatial_mask, renderer.spatial_slot_gens());
     let rect_bits = hash_bits::f32x4_bits(rect);
     let valid = t.rendered_sig.is_some_and(|sig| {
         sig.rect_bits == rect_bits
@@ -91,6 +94,7 @@ pub(crate) fn render_target_confirmed_unchanged(
             && sig.bindings == core.bindings
             && (sig.atlas_gen == 0 || sig.atlas_gen == core.atlas_content_gen)
             && sig.image_gen == expected_img
+            && sig.spatial_hash == expected_spatial
     });
     if !valid {
         return false;
@@ -209,10 +213,10 @@ pub(super) fn can_keep_unchanged_render_layer(
     {
         return false;
     }
-    let Some((sig, image_mask)) = renderer.compute_layer_render_sig(index, rect, instances) else {
+    let Some((sig, image_mask, spatial_mask)) = renderer.compute_layer_render_sig(index, rect, instances) else {
         return false;
     };
-    if t.rendered_sig != Some(sig) || t.rendered_image_mask != image_mask {
+    if t.rendered_sig != Some(sig) || t.rendered_image_mask != image_mask || t.rendered_spatial_mask != spatial_mask {
         return false;
     }
     let ctx = descriptor::DescriptorCtx::from_renderer(renderer, staging);
@@ -233,6 +237,7 @@ impl Target {
     pub fn clear_uncached_render_reuse(&mut self) {
         self.rendered_sig = None;
         self.rendered_image_mask = 0;
+        self.rendered_spatial_mask = spatial::EMPTY_MASK;
         self.skip_render = false;
     }
 
@@ -286,8 +291,7 @@ impl LayersScanReuseFxExt for crate::Renderer {
             return;
         };
         let mut states: SmallVec<u8, REUSE_STACK> = SmallVec::with_capacity(plan_len);
-        let mut sigs: SmallVec<Option<(LayerRenderSig, u64)>, REUSE_STACK> =
-            SmallVec::with_capacity(plan_len);
+        let mut sigs: SmallVec<Option<ComputedSig>, REUSE_STACK> = SmallVec::with_capacity(plan_len);
         let mut pending_count = 0usize;
         let mut has_salvageable = false;
         // Pass 1: claim in-place confirmed hits and ancestor-skipped slots without overwriting
@@ -330,9 +334,10 @@ impl LayersScanReuseFxExt for crate::Renderer {
             let sig_and_mask = self.compute_layer_render_sig(index, rect, instances);
             let layers = self.layers.fx.layers_mut().unwrap();
             if let Some(t) = layers.targets[index].as_mut() {
-                let sig = sig_and_mask.map(|(s, _)| s);
-                if sig.is_some()
-                    && t.rendered_sig == sig
+                if let Some((sig, image_mask, spatial_mask)) = sig_and_mask
+                    && t.rendered_sig == Some(sig)
+                    && t.rendered_image_mask == image_mask
+                    && t.rendered_spatial_mask == spatial_mask
                     && Self::target_render_confirmed(t, t.slab_slot.index(), ctx, &layers.slabs, unsubmitted_flush)
                 {
                     t.skip_render = true;
@@ -369,7 +374,7 @@ impl LayersScanReuseFxExt for crate::Renderer {
                     states[index] = REUSE_ANCESTOR_SKIP;
                     continue;
                 }
-                let Some((sig, image_mask)) = sigs[index] else {
+                let Some((sig, image_mask, spatial_mask)) = sigs[index] else {
                     continue;
                 };
                 let Some(dst_t) = layers.targets[index].as_ref() else {
@@ -389,6 +394,7 @@ impl LayersScanReuseFxExt for crate::Renderer {
                         && layers.targets[src].as_ref().is_some_and(|src_t| {
                             src_t.rendered_sig == Some(sig)
                                 && src_t.rendered_image_mask == image_mask
+                                && src_t.rendered_spatial_mask == spatial_mask
                                 && targets_swappable_for_reuse(dst_t, src_t)
                                 && Self::target_render_confirmed(
                                     src_t,
@@ -431,13 +437,14 @@ impl LayersScanReuseFxExt for crate::Renderer {
                 }
                 REUSE_PENDING => {
                     if let Some(t) = layers.targets[index].as_mut() {
-                        let (sig, image_mask) = match sigs[index] {
-                            Some((s, m)) => (Some(s), m),
-                            None => (None, 0),
+                        let (sig, image_mask, spatial_mask) = match sigs[index] {
+                            Some((s, m, sm)) => (Some(s), m, sm),
+                            None => (None, 0, spatial::EMPTY_MASK),
                         };
                         t.skip_render = false;
                         t.rendered_sig = sig;
                         t.rendered_image_mask = image_mask;
+                        t.rendered_spatial_mask = spatial_mask;
                         t.encoded_lost_gen = ctx.lost_gen;
                         t.encoded_error_gen = ctx.error_gen;
                         *t.mips_valid.get_mut() = false;
@@ -490,12 +497,14 @@ impl LayersScanReuseFxExt for crate::Renderer {
                         t.skip_render = true;
                     } else {
                         let expected_img = core.page_bindings.image_content_hash(t.rendered_image_mask, image_gen);
+                        let expected_spatial = spatial::hash_slot_gens(&t.rendered_spatial_mask, self.uploads.spatial_slot_gens());
                         let valid = t.rendered_sig.is_some_and(|sig| {
                             sig.matches_format_and_srgb(format, srgb_blend)
                                 && sig.fade_stops == fade_stops
                                 && sig.bindings == bindings
                                 && (sig.atlas_gen == 0 || sig.atlas_gen == atlas_gen)
                                 && sig.image_gen == expected_img
+                                && sig.spatial_hash == expected_spatial
                         });
                         if valid && confirmed {
                             t.skip_render = true;
@@ -586,7 +595,7 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
         index: usize,
         rect: [f32; 4],
         instances: &[Instance],
-    ) -> Option<(LayerRenderSig, u64)> {
+    ) -> Option<ComputedSig> {
         let fx = self.layers.fx.layers_ref()?;
         let l = fx.plan[index];
         if l.cache.is_some()
@@ -665,14 +674,18 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
             ];
             hash_bits::mix_words(&mut child_h1, &mut child_h2, &words);
         }
-        if instances[l.begin as usize].spatial_id() != 0 {
+        let active_spatial = self.active_spatial_nodes();
+        let mut spatial_mask = spatial::EMPTY_MASK;
+        let opening_sid = instances[l.begin as usize].spatial_id();
+        if opening_sid != 0 && !spatial::record_chain(opening_sid, active_spatial, &mut spatial_mask) {
             return None;
         }
         let slice = &instances[start..end];
         let mut image_mask = 0u64;
         let mut has_glyph = false;
         for inst in slice {
-            if inst.spatial_id() != 0 {
+            let sid = inst.spatial_id();
+            if sid != 0 && !spatial::record_chain(sid, active_spatial, &mut spatial_mask) {
                 return None;
             }
             match inst.kind() {
@@ -686,16 +699,12 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
             }
         }
         let (mut h1, mut h2) = hash_bits::hash_instances(slice);
-        hash_bits::mix_words(
-            &mut h1,
-            &mut h2,
-            &[
-                child_h1 as u32,
-                (child_h1 >> 32) as u32,
-                child_h2 as u32,
-                (child_h2 >> 32) as u32,
-            ],
-        );
+        hash_bits::mix_words(&mut h1, &mut h2, &[child_h1 as u32, (child_h1 >> 32) as u32, child_h2 as u32, (child_h2 >> 32) as u32]);
+        let spatial_hash = if spatial::is_empty(&spatial_mask) {
+            0
+        } else {
+            spatial::mix_and_hash(opening_sid, &spatial_mask, active_spatial, self.spatial_slot_gens(), &mut h1, &mut h2)
+        };
         let flags = NonZeroU8::new(
             0x80 | u8::from(l.blend == Blend::PlusLighter)
                 | LayerRenderSig::format_and_srgb_bits(self.layer_format(), self.srgb_blend)
@@ -718,9 +727,11 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
                     .page_bindings
                     .image_content_hash(image_mask, self.layers.image_content_gen),
                 len: slice.len() as u32,
+                spatial_hash,
                 hash: (h1, h2),
             },
             image_mask,
+            spatial_mask,
         ))
     }
 
@@ -764,7 +775,7 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 trait LayersScanReusePrivFxExt {
-    fn compute_layer_render_sig(&self, p0: usize, p1: [f32; 4], p2: &[Instance]) -> Option<(LayerRenderSig, u64)>;
+    fn compute_layer_render_sig(&self, p0: usize, p1: [f32; 4], p2: &[Instance]) -> Option<ComputedSig>;
     fn ancestor_skip_render(&self, p0: usize) -> bool;
     fn target_render_confirmed(p0: &Target, p1: u32, p2: descriptor::DescriptorCtx, p3: &slab::LayerSlabs, p4: bool) -> bool;
 }
