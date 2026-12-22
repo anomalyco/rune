@@ -838,8 +838,9 @@ fn global_sourced_call_indirect_tracks_const_chain_extended_imported_and_main_le
         // Funcs (all defined): 0 main_entry, 1 main_cb (ty 1, slot 1), 2 shared_cb (ty 1, slot 2),
         // 3 main_dispatch (ty 1), 4 alpha, 5 beta, 6 gamma_const, 7 gamma_chain, 8 gamma_ext,
         // 9 gamma_mut, 10 gamma_via_main, 11 delta_safe, 12 eps_other_ty, 13 delta_dup_ty,
-        // [14 gamma_imp if has_imp].
-        let n_fn = 14usize + usize::from(has_imp);
+        // 14 m_read_call, 15 m_outer (-> 14), 16 m_safe, 17 s_m1 (-> 14), 18 s_m2 (-> 15),
+        // 19 s_msafe (-> 16), [20 gamma_imp if has_imp].
+        let n_fn = 20usize + usize::from(has_imp);
         let (mut wasm, mut ord) = (vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00], 0u32);
         write_section(1, &[4, 0x60, 0, 0, 0x60, 1, 0x7F, 0, 0x60, 2, 0x7F, 0x7F, 0, 0x60, 1, 0x7F, 0], &mut wasm);
         ord += 1;
@@ -851,7 +852,7 @@ fn global_sourced_call_indirect_tracks_const_chain_extended_imported_and_main_le
             write_section(2, &imp, &mut wasm);
             ord += 1;
         }
-        let mut fsec = vec![n_fn as u8, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut fsec = vec![n_fn as u8, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         if has_imp { fsec.push(0); }
         write_section(3, &fsec, &mut wasm); ord += 1;
         write_section(4, &[0x01, 0x70, 0x00, 0x10], &mut wasm); ord += 1; // Table(0), min 16
@@ -875,10 +876,9 @@ fn global_sourced_call_indirect_tracks_const_chain_extended_imported_and_main_le
         // 0: main_entry (keeps main_cb via TableIndexSleb and calls main_dispatch + all split points)
         let (mut mb, mut mlr) = (vec![0x00, 0x41], Vec::new());
         mlr.push((1, mb.len(), 1, None)); mb.extend_from_slice(&encode_sleb128_i32_padded5(1)); mb.push(0x1A);
-        if leak == Leak::MainReadG1 { mb.extend_from_slice(&[0x23, g1, 0x1A]); }
         if leak == Leak::MainReadImport { mb.extend_from_slice(&[0x23, 0, 0x1A]); }
         mb.extend_from_slice(&[0x41, 0x01, 0x10]); mlr.push((0, mb.len(), 3, None)); mb.extend_from_slice(&encode_uleb128_u32_padded5(3));
-        for f in 4..n_fn as u32 { mb.push(0x10); mlr.push((0, mb.len(), f, None)); mb.extend_from_slice(&encode_uleb128_u32_padded5(f)); }
+        for f in 4..n_fn as u32 { if f != 14 { mb.push(0x10); mlr.push((0, mb.len(), f, None)); mb.extend_from_slice(&encode_uleb128_u32_padded5(f)); } }
         mb.push(0x0B); push_typed_body(&mut code, &mut relocs, &mb, &mlr);
         push_typed_body(&mut code, &mut relocs, &[0x00, 0x41, 1, 0x1A, 0x0B], &[]); // 1 main_cb
         push_typed_body(&mut code, &mut relocs, &[0x00, 0x41, 2, 0x1A, 0x0B], &[]); // 2 shared_cb
@@ -900,18 +900,32 @@ fn global_sourced_call_indirect_tracks_const_chain_extended_imported_and_main_le
         let (db, doff) = safe(1); push_typed_body(&mut code, &mut relocs, &db, &[(1, doff, 1, None)]); // 11 delta_safe
         push_typed_body(&mut code, &mut relocs, &[0x00, 0x41, 0, 0x41, 0, 0x41, 3, 0x11, 2, 0, 0x0B], &[]); // 12 eps_other_ty
         let (d2b, d2o) = safe(3); push_typed_body(&mut code, &mut relocs, &d2b, &[(1, d2o, 1, None)]); // 13 delta_dup_ty
-        if has_imp { push_typed_body(&mut code, &mut relocs, &call_ind_g(0, 1), &[]); } // 14 gamma_imp
+        let call_one = |code: &mut Vec<u8>, relocs: &mut Vec<(u8, u32, u32, Option<i32>)>, tgt: u32| {
+            let mut b = vec![0x00, 0x10];
+            let o = b.len(); b.extend_from_slice(&encode_uleb128_u32_padded5(tgt)); b.push(0x0B);
+            push_typed_body(code, relocs, &b, &[(0, o, tgt, None)]);
+        };
+        let mrc = if leak == Leak::MainReadG1 { call_ind_g(g1, 1) } else { vec![0x00, 0x41, 51, 0x1A, 0x0B] };
+        push_typed_body(&mut code, &mut relocs, &mrc, &[]); // 14 m_read_call
+        call_one(&mut code, &mut relocs, 14); // 15 m_outer (-> m_read_call)
+        push_typed_body(&mut code, &mut relocs, &[0x00, 0x41, 52, 0x1A, 0x0B], &[]); // 16 m_safe
+        for tgt in [14u32, 15, 16] { call_one(&mut code, &mut relocs, tgt); } // 17 s_m1, 18 s_m2, 19 s_msafe
+        if has_imp { push_typed_body(&mut code, &mut relocs, &call_ind_g(0, 1), &[]); } // 20 gamma_imp
         write_section(10, &code, &mut wasm);
 
         let mut names = vec![
             (0, "main_entry"), (1, "main_cb"), (2, "shared_cb"), (3, "main_dispatch"),
             (4, "s_alpha"), (5, "s_beta"), (6, "s_gconst"), (7, "s_gchain"), (8, "s_gext"),
             (9, "s_gmut"), (10, "s_gmain"), (11, "s_delta"), (12, "s_eps"), (13, "s_ddup"),
+            (14, "m_read_call"), (15, "m_outer"), (16, "m_safe"),
+            (17, "s_m1"), (18, "s_m2"), (19, "s_msafe"),
         ];
-        let mut splits = String::from(
-            "s_alpha\talpha\ns_beta\tbeta\ns_gconst\tgconst\ns_gchain\tgchain\ns_gext\tgext\n             s_gmut\tgmut\ns_gmain\tgmain\ns_delta\tdelta\ns_eps\teps\ns_ddup\tddup\n",
-        );
-        if has_imp { names.push((14, "s_gimp")); splits.push_str("s_gimp\tgimp\n"); }
+        let mut splits = concat!(
+            "s_alpha\talpha\ns_beta\tbeta\ns_gconst\tgconst\ns_gchain\tgchain\ns_gext\tgext\n",
+            "s_gmut\tgmut\ns_gmain\tgmain\ns_delta\tdelta\ns_eps\teps\ns_ddup\tddup\n",
+            "s_m1\tm1\ns_m2\tm2\ns_msafe\tmsafe\n",
+        ).to_string();
+        if has_imp { names.push((20, "s_gimp")); splits.push_str("s_gimp\tgimp\n"); }
         push_reloc_linking(&mut wasm, &names, &[], code_ord, &relocs, &splits);
         Validator::new().validate_all(&wasm).expect("valid global-indirect fixture");
         split_wasm_bytes(&wasm, true).expect("split global-indirect fixture")
@@ -922,15 +936,17 @@ fn global_sourced_call_indirect_tracks_const_chain_extended_imported_and_main_le
     };
     let none = run(Leak::None);
     for c in ["alpha", "beta", "gconst", "gchain", "gext", "gmut", "gmain"] { assert!(has(&none, c), "none: {c}"); }
-    for c in ["delta", "ddup", "eps"] { assert!(!has(&none, c), "none: {c}"); }
+    for c in ["delta", "ddup", "eps", "m1", "m2", "msafe"] { assert!(!has(&none, c), "none: {c}"); }
 
     let imp = run(Leak::Import);
-    assert!(has(&imp, "gimp") && !has(&imp, "delta") && !has(&imp, "eps"));
+    assert!(has(&imp, "gimp"));
+    for c in ["delta", "eps", "m1", "m2", "msafe"] { assert!(!has(&imp, c), "imp: {c}"); }
 
     for (label, leak) in [("export", Leak::ExportG1), ("main_read", Leak::MainReadG1), ("main_imp", Leak::MainReadImport)] {
         let out = run(leak);
-        assert!(has(&out, "delta"), "{label}: delta");
-        assert!(has(&out, "ddup"), "{label}: dup type alias ddup");
-        assert!(!has(&out, "eps"), "{label}: unrelated ty eps");
+        assert!(has(&out, "delta") && has(&out, "ddup"), "{label}: delta/ddup");
+        assert!(!has(&out, "eps") && !has(&out, "msafe"), "{label}: eps/msafe");
+        let expect_m = leak == Leak::MainReadG1;
+        assert_eq!((has(&out, "m1"), has(&out, "m2")), (expect_m, expect_m), "{label}: m1/m2");
     }
 }

@@ -6,7 +6,7 @@
 //! callers, and `1..=3` distinct calling chunks) directly into those chunks drops that bridge
 //! overhead and lets leaf-only chunks load without fetching `shared.wasm`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 
 use wasmparser::{BinaryReader, ExternalKind, Operator, OperatorsReader, RelocationType, ValType};
@@ -284,12 +284,23 @@ pub(super) struct SharedIndirectGuard {
     /// Globals whose initial value matches a `Shared` active `Table(0)` slot or has unknown index
     /// provenance (imported or unresolvable const initializer) while `shared` owns a table slot.
     shared_or_unknown_globals: DenseBitSet,
+    /// `main`-owned functions that touch a global in `shared_or_unknown_globals`, execute a
+    /// `call_indirect` matching `main_leaked_types`, or transitively reference another such func.
+    main_tainted_funcs: DenseBitSet,
 }
 
 impl SharedIndirectGuard {
     #[inline]
+    pub(super) fn is_tainted_main_func(&self, func_idx: u32) -> bool {
+        self.main_tainted_funcs.contains(func_idx)
+    }
+
+    #[inline]
     pub(super) fn body_matches(&self, module: &ParsedModule, body: &ParsedFuncBody) -> bool {
-        if self.main_leaked_types.is_empty() && self.shared_or_unknown_globals.is_empty() {
+        if self.main_leaked_types.is_empty()
+            && self.shared_or_unknown_globals.is_empty()
+            && self.main_tainted_funcs.is_empty()
+        {
             return false;
         }
         if !self.main_leaked_types.is_empty()
@@ -301,18 +312,29 @@ impl SharedIndirectGuard {
         {
             return true;
         }
-        if self.shared_or_unknown_globals.is_empty() {
-            return false;
+        if !self.shared_or_unknown_globals.is_empty()
+            && (module
+                .edges
+                .used_globals(&body.used_globals)
+                .iter()
+                .any(|&g| self.shared_or_unknown_globals.contains(g))
+                || body.relocs.iter().any(|r| {
+                    reloc_global_target(module, r.entry.ty, r.entry.index)
+                        .is_some_and(|g| self.shared_or_unknown_globals.contains(g))
+                }))
+        {
+            return true;
         }
-        module
-            .edges
-            .used_globals(&body.used_globals)
-            .iter()
-            .any(|&g| self.shared_or_unknown_globals.contains(g))
-            || body.relocs.iter().any(|r| {
-                reloc_global_target(module, r.entry.ty, r.entry.index)
-                    .is_some_and(|g| self.shared_or_unknown_globals.contains(g))
-            })
+        !self.main_tainted_funcs.is_empty()
+            && (module
+                .edges
+                .direct_funcs(&body.direct_funcs)
+                .iter()
+                .any(|&f| self.main_tainted_funcs.contains(f))
+                || body.relocs.iter().any(|r| {
+                    reloc_func_target(module, r.entry.ty, r.entry.index)
+                        .is_some_and(|f| self.main_tainted_funcs.contains(f))
+                }))
     }
 }
 
@@ -425,6 +447,7 @@ pub(super) fn collect_shared_indirect_guard(
     let mut guard = SharedIndirectGuard {
         main_leaked_types: DenseBitSet::with_capacity_bits(module.types.len()),
         shared_or_unknown_globals: DenseBitSet::with_capacity_bits(total_globals),
+        main_tainted_funcs: DenseBitSet::new(),
     };
     for (idx, &val) in values.iter().enumerate() {
         let g = idx as u32;
@@ -449,7 +472,75 @@ pub(super) fn collect_shared_indirect_guard(
             }
         }
     }
+    // `main_leaked_types` is non-empty whenever any `main` function references a
+    // `shared_or_unknown` global (or such a global is exported), so skip the scan when empty.
+    if !guard.main_leaked_types.is_empty() {
+        propagate_main_taint(module, main_funcs, func_slots, &mut guard);
+    }
     Ok(guard)
+}
+
+fn propagate_main_taint(
+    module: &ParsedModule,
+    main_funcs: &[u32],
+    func_slots: &[OwnerSlot],
+    guard: &mut SharedIndirectGuard,
+) {
+    let (imported, num_defs) = (module.num_imported_funcs, module.bodies.len());
+    if main_funcs.is_empty() || num_defs == 0 { return; }
+    let mut tainted = DenseBitSet::with_capacity_bits(module.total_funcs() as usize);
+    let mut queue = VecDeque::new();
+    let mut rev_off = vec![0usize; num_defs + 1];
+    for &f in main_funcs {
+        let Some(off) = module.defined_func_offset(f) else { continue };
+        let body = &module.bodies[off];
+        if guard.body_matches(module, body) {
+            if tainted.insert(f) { queue.push_back(f); }
+            continue;
+        }
+        for_each_main_ref(module, body, imported, func_slots, |co| rev_off[co + 1] += 1);
+    }
+    if queue.is_empty() { return; }
+    for i in 0..num_defs { rev_off[i + 1] += rev_off[i]; }
+    if rev_off[num_defs] > 0 {
+        let mut rev_callers = vec![0u32; rev_off[num_defs]];
+        let mut cursor = rev_off[..num_defs].to_vec();
+        for &f in main_funcs {
+            if tainted.contains(f) { continue; }
+            let Some(off) = module.defined_func_offset(f) else { continue };
+            for_each_main_ref(module, &module.bodies[off], imported, func_slots, |co| {
+                rev_callers[cursor[co]] = f;
+                cursor[co] += 1;
+            });
+        }
+        while let Some(callee) = queue.pop_front() {
+            let Some(off) = module.defined_func_offset(callee) else { continue };
+            for &caller in &rev_callers[rev_off[off]..rev_off[off + 1]] {
+                if tainted.insert(caller) { queue.push_back(caller); }
+            }
+        }
+    }
+    guard.main_tainted_funcs = tainted;
+}
+
+fn for_each_main_ref(
+    module: &ParsedModule,
+    body: &ParsedFuncBody,
+    imported: u32,
+    func_slots: &[OwnerSlot],
+    mut visit: impl FnMut(usize),
+) {
+    let mut emit = |callee: u32| {
+        if func_slot(imported, func_slots, callee) == OwnerSlot::Main
+            && let Some(off) = module.defined_func_offset(callee)
+        {
+            visit(off);
+        }
+    };
+    for &callee in module.edges.direct_funcs(&body.direct_funcs) { emit(callee); }
+    for r in &body.relocs {
+        if let Some(callee) = reloc_func_target(module, r.entry.ty, r.entry.index) { emit(callee); }
+    }
 }
 
 #[inline]

@@ -628,7 +628,8 @@ pub(super) fn build_chunk_plan(
                     Some(LinkingSymbol::Data { symbol: Some(def), .. })
                         if ctx.data_slots.get(def.index as usize) == Some(&OwnerSlot::Shared) => refs_shared_symbol = true,
                     Some(LinkingSymbol::Func { index, .. })
-                        if func_slot(imported, ctx.func_slots, *index) == OwnerSlot::Shared => refs_shared_symbol = true,
+                        if func_slot(imported, ctx.func_slots, *index) == OwnerSlot::Shared
+                            || ctx.shared_indirect.is_tainted_main_func(*index) => refs_shared_symbol = true,
                     _ => {}
                 }
             }
