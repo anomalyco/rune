@@ -67,7 +67,7 @@ impl CoveredDraw {
                 CoveredDrawEvent::Resume(_),
             )
             | (
-                CoveredDraw::Current | CoveredDraw::Deferred | CoveredDrawEvent::Drawing,
+                CoveredDraw::Current | CoveredDraw::Deferred | CoveredDraw::Drawing,
                 CoveredDrawEvent::Due,
             ) => self,
             (_, CoveredDrawEvent::Drawn) => CoveredDraw::Current,
