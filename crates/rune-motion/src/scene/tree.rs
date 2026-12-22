@@ -14,10 +14,24 @@ impl Scene {
     pub fn contains(&self, id: NodeId) -> bool {
         self.index.contains_key(&id.0)
     }
+    /// Direct-index [`Self::contains`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    pub fn contains_by_slot(&self, slot: ExternalSlot) -> bool {
+        self.slot_raw(slot) != SCENE_NONE
+    }
     pub fn phase(&self, id: NodeId) -> Option<Phase> {
-        match self.slot_ref(id)? {
-            SlotRef::Active(i) => Some(self.presence_public(i)),
-            SlotRef::Resting(_) => Some(Phase::Present),
+        Some(self.phase_slot(self.slot_ref(id)?))
+    }
+    /// Direct-index [`Self::phase`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    pub fn phase_by_slot(&self, slot: ExternalSlot) -> Option<Phase> {
+        Some(self.phase_slot(self.slot_ref_by_ext(slot)?))
+    }
+    #[inline]
+    fn phase_slot(&self, slot: SlotRef) -> Phase {
+        match slot {
+            SlotRef::Active(i) => self.presence_public(i),
+            SlotRef::Resting(_) => Phase::Present,
         }
     }
     /// Whether `id`'s active presence looks scale the node (false under Reduce Motion, where
@@ -55,7 +69,16 @@ impl Scene {
     }
     /// The last presented snapshot (hit-test against what the user sees). Not tracked.
     pub fn presented(&self, id: NodeId) -> Option<Presented> {
-        match self.slot_ref(id)? {
+        self.presented_slot_ref(self.slot_ref(id)?)
+    }
+    /// Direct-index [`Self::presented`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    pub fn presented_by_slot(&self, slot: ExternalSlot) -> Option<Presented> {
+        self.presented_slot_ref(self.slot_ref_by_ext(slot)?)
+    }
+    #[inline]
+    fn presented_slot_ref(&self, slot: SlotRef) -> Option<Presented> {
+        match slot {
             SlotRef::Active(i) => self.presented_slot(i),
             SlotRef::Resting(r) => self.presented_resting(r),
         }
@@ -65,16 +88,34 @@ impl Scene {
     #[inline]
     #[doc(hidden)]
     pub fn is_presented(&self, id: NodeId) -> bool {
-        match self.slot_ref(id) {
-            Some(SlotRef::Active(i)) => self.nodes[i].last.is_presented(),
-            Some(SlotRef::Resting(r)) => self.resting_is_presented(r),
-            None => false,
+        self.slot_ref(id).is_some_and(|slot| self.is_presented_slot(slot))
+    }
+    /// Direct-index [`Self::is_presented`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn is_presented_by_slot(&self, slot: ExternalSlot) -> bool {
+        self.slot_ref_by_ext(slot).is_some_and(|s| self.is_presented_slot(s))
+    }
+    #[inline]
+    fn is_presented_slot(&self, slot: SlotRef) -> bool {
+        match slot {
+            SlotRef::Active(i) => self.nodes[i].last.is_presented(),
+            SlotRef::Resting(r) => self.resting_is_presented(r),
         }
     }
     /// The last presented rect in root-space points before 1/64 device-px snapping
     /// (for subtrees opting out of pixel snapping). Returns `None` before the first present.
     pub fn exact_rect(&self, id: NodeId) -> Option<Rect> {
-        match self.slot_ref(id)? {
+        self.exact_rect_slot(self.slot_ref(id)?)
+    }
+    /// Direct-index [`Self::exact_rect`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    pub fn exact_rect_by_slot(&self, slot: ExternalSlot) -> Option<Rect> {
+        self.exact_rect_slot(self.slot_ref_by_ext(slot)?)
+    }
+    #[inline]
+    fn exact_rect_slot(&self, slot: SlotRef) -> Option<Rect> {
+        match slot {
             SlotRef::Active(i) => {
                 let n = &self.nodes[i];
                 n.last.is_presented().then(|| Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h))
@@ -87,7 +128,16 @@ impl Scene {
     /// difference from [`presented`](Self::presented) is the motion still in flight. Only a
     /// node whose [`Presented::flags`] has `ANIMATED` or `ANCESTOR_ANIMATED` can be moving.
     pub fn rest(&self, id: NodeId) -> Option<Rect> {
-        match self.slot_ref(id)? {
+        self.rest_slot(self.slot_ref(id)?)
+    }
+    /// Direct-index [`Self::rest`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    pub fn rest_by_slot(&self, slot: ExternalSlot) -> Option<Rect> {
+        self.rest_slot(self.slot_ref_by_ext(slot)?)
+    }
+    #[inline]
+    fn rest_slot(&self, slot: SlotRef) -> Option<Rect> {
+        match slot {
             SlotRef::Active(i) => {
                 let r = &self.rests[i];
                 if !r.moving {
@@ -103,14 +153,32 @@ impl Scene {
     }
     /// Unquantized root-space presented horizontal origin (points) accumulated in `f64`.
     pub fn exact_x_f64(&self, id: NodeId) -> Option<f64> {
-        match self.slot_ref(id)? {
+        self.exact_x_f64_slot(self.slot_ref(id)?)
+    }
+    /// Direct-index [`Self::exact_x_f64`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    pub fn exact_x_f64_by_slot(&self, slot: ExternalSlot) -> Option<f64> {
+        self.exact_x_f64_slot(self.slot_ref_by_ext(slot)?)
+    }
+    #[inline]
+    fn exact_x_f64_slot(&self, slot: SlotRef) -> Option<f64> {
+        match slot {
             SlotRef::Active(i) => self.nodes[i].last.is_presented().then(|| self.rests[i].origin_x),
             SlotRef::Resting(r) => self.resting_exact_origin_f64(r).map(|(x, _)| x),
         }
     }
     /// Unquantized root-space presented vertical origin (points) accumulated in `f64`.
     pub fn exact_y_f64(&self, id: NodeId) -> Option<f64> {
-        match self.slot_ref(id)? {
+        self.exact_y_f64_slot(self.slot_ref(id)?)
+    }
+    /// Direct-index [`Self::exact_y_f64`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    pub fn exact_y_f64_by_slot(&self, slot: ExternalSlot) -> Option<f64> {
+        self.exact_y_f64_slot(self.slot_ref_by_ext(slot)?)
+    }
+    #[inline]
+    fn exact_y_f64_slot(&self, slot: SlotRef) -> Option<f64> {
+        match slot {
             SlotRef::Active(i) => self.nodes[i].last.is_presented().then(|| self.rests[i].origin_y),
             SlotRef::Resting(r) => self.resting_exact_origin_f64(r).map(|(_, y)| y),
         }
@@ -373,14 +441,7 @@ impl Scene {
         }
     }
 
-    fn remove_now_node(&mut self, i: usize) {
-        self.bump_mutation_gen();
-        self.bump_presence_gen();
-        if self.nodes[i].has_resting_children() {
-            self.remove_resting_children_of_active(i);
-        }
-        let id = self.nodes[i].id;
-        // Unlink from the parent's (or root) child list.
+    pub(super) fn unlink_active_node(&mut self, i: usize) {
         let parent = self.nodes[i].parent;
         let next = self.nodes[i].next_sibling;
         let prev = self.nodes[i].prev_sibling;
@@ -394,14 +455,71 @@ impl Scene {
             self.nodes[prev as usize].next_sibling = next;
         }
         if next == NONE {
-            if parent == NONE { self.root_tail = prev; } else { self.nodes[parent as usize].last_child = prev; }
+            if parent == NONE {
+                self.root_tail = prev;
+            } else {
+                self.nodes[parent as usize].last_child = prev;
+            }
         } else {
             self.nodes[next as usize].prev_sibling = prev;
         }
-        if self.presence_exiting(i)
-            && let Some(k) = self.exiting.iter().position(|&x| x == id)
-        {
-            self.exiting.swap_remove(k);
+        let n = &mut self.nodes[i];
+        n.parent = NONE;
+        n.prev_sibling = NONE;
+        n.next_sibling = NONE;
+    }
+
+    pub(super) fn link_active_child(&mut self, i: u32, parent: u32) {
+        let tail = if parent == NONE {
+            self.root_tail
+        } else {
+            self.nodes[parent as usize].last_child
+        };
+        let n = &mut self.nodes[i as usize];
+        n.parent = parent;
+        n.prev_sibling = tail;
+        n.next_sibling = NONE;
+        if tail == NONE {
+            if parent == NONE {
+                self.root_head = i;
+            } else {
+                self.nodes[parent as usize].first_child = i;
+            }
+        } else {
+            self.nodes[tail as usize].next_sibling = i;
+        }
+        if parent == NONE {
+            self.root_tail = i;
+        } else {
+            self.nodes[parent as usize].last_child = i;
+        }
+    }
+
+    fn remove_now_node(&mut self, i: usize) {
+        self.bump_mutation_gen();
+        self.bump_presence_gen();
+        if self.nodes[i].has_resting_children() {
+            self.remove_resting_children_of_active(i);
+        }
+        let id = self.nodes[i].id;
+        // Unlink from the parent's (or root) child list; parked roots are already detached and
+        // must not overwrite `root_head` / `root_tail`.
+        if self.nodes[i].is_parked() {
+            debug_assert_eq!(self.nodes[i].parent, NONE);
+            debug_assert_eq!(self.nodes[i].prev_sibling, NONE);
+            debug_assert_eq!(self.nodes[i].next_sibling, NONE);
+            self.parked_active_count -= 1;
+        } else {
+            self.unlink_active_node(i);
+        }
+        if self.presence_exiting(i) {
+            if let Some(k) = self.exiting.iter().position(|&x| x == id) {
+                self.exiting.swap_remove(k);
+            } else if !self.parked_exiting.is_empty()
+                && let Some(k) = self.parked_exiting.iter().position(|&x| x == id)
+            {
+                self.parked_exiting.swap_remove(k);
+            }
         }
         if self.nodes[i].has_path() {
             self.travelling.retain(|&x| x as usize != i);
@@ -433,6 +551,10 @@ impl Scene {
         if !self.presence_opacity_tracks.is_empty() {
             self.presence_opacity_tracks.remove(&id.0);
         }
+        if !self.parked_clocks.is_empty() {
+            self.parked_clocks.remove(&id.0);
+        }
+        self.unlink_active_external_slot(i);
         self.index.remove(&id.0);
         let n = &mut self.nodes[i];
         n.presence = PresenceSlot::LandedIdentity;

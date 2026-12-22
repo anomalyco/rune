@@ -169,6 +169,7 @@ impl Scene {
             self.node_births = new_births;
             self.index = new_index;
             self.free = Vec::new();
+            self.remap_active_external_slots(&remap);
             self.remap_resting_active_parents(&remap);
             let dense_floor = active_live.max(16);
             if self.order_dirty {
@@ -247,6 +248,7 @@ impl Scene {
         //     node index (demoting any surviving high dense keys above dense_cap into sparse).
         self.compact_resting();
         self.index.shrink_to_live();
+        self.shrink_external_slots();
 
         // 3. Compact interned transitions, base visuals, and dense active presence slab.
         self.transitions.compact_with_resting(&mut self.nodes, &mut self.resting.nodes);
@@ -514,6 +516,11 @@ impl Scene {
             self.transition_opacity_motion.capacity().saturating_mul(size_of::<(u64, (Anim, Anim))>() + 1),
             self.presence_opacity_tracks.capacity().saturating_mul(size_of::<(u64, TrackId)>() + 1),
             self.resting.estimated_bytes(),
+            self.slot_to_scene.capacity().saturating_mul(size_of::<u32>()),
+            self.active_ext.capacity().saturating_mul(size_of::<u32>()),
+            self.resting_ext.capacity().saturating_mul(size_of::<u32>()),
+            self.parked_exiting.capacity().saturating_mul(size_of::<NodeId>()),
+            self.parked_clocks.capacity().saturating_mul(size_of::<(u64, f32)>() + 1),
         ]
         .into_iter()
         .fold(0usize, usize::saturating_add)

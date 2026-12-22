@@ -13,6 +13,7 @@ use crate::value::{Animatable, Color, Corners, MAX_LANES, Rect, Sides, Transform
 
 mod compact;
 mod control;
+mod external;
 mod frame;
 mod intern;
 mod layout;
@@ -26,6 +27,7 @@ mod trailing;
 mod travel;
 mod tree;
 
+pub use external::{ExternalSlot, SCENE_NONE};
 use intern::{TransitionId, TransitionTable, VisualId, VisualTable};
 use layout::D;
 use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
@@ -713,6 +715,20 @@ pub struct Scene {
     keep: bool,
     /// Compact lazy resting-node tier for plain static `Mount::Initial` nodes.
     resting: RestingStore,
+    /// Lazy `ExternalSlot -> raw tagged slot handle` table (`0 B` heap when unused).
+    slot_to_scene: Vec<u32>,
+    /// Lazy reverse map `active slot -> ExternalSlot` (or `SCENE_NONE`, `0 B` heap when unused).
+    active_ext: Vec<u32>,
+    /// Lazy reverse map `resting slot -> ExternalSlot` (or `SCENE_NONE`, `0 B` heap when unused).
+    resting_ext: Vec<u32>,
+    /// Exiting node IDs temporarily hidden from `exiting` while inside a parked active subtree.
+    parked_exiting: Vec<NodeId>,
+    /// Saved pre-park `AnimationStore` time scales for parked active nodes with live tracks.
+    parked_clocks: FxMap<u64, f32>,
+    /// Count of live active subtree roots carrying `FLAG_PARKED`.
+    parked_active_count: u32,
+    /// Count of live resting subtree roots carrying `REST_PARKED`.
+    parked_resting_count: u32,
     /// Monotonic counter bumped on presence-mutating operations (`insert`, `remove`, `unmount`,
     /// `reenter`, finished exit removal) so callers can detect external mutations.
     mutation_gen: u64,
@@ -783,6 +799,13 @@ impl Scene {
             presence_opacity_tracks: FxMap::default(),
             keep: false,
             resting: RestingStore::new(),
+            slot_to_scene: Vec::new(),
+            active_ext: Vec::new(),
+            resting_ext: Vec::new(),
+            parked_exiting: Vec::new(),
+            parked_clocks: FxMap::default(),
+            parked_active_count: 0,
+            parked_resting_count: 0,
             mutation_gen: 0,
             presence_gen: 0,
             store_mut_gen: 0,
@@ -794,3 +817,7 @@ impl Scene {
 #[cfg(test)]
 #[path = "scene/index_tests.rs"]
 mod index_tests;
+
+#[cfg(test)]
+#[path = "scene/external_tests.rs"]
+mod external_tests;

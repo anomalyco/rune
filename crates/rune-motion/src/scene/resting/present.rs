@@ -87,14 +87,34 @@ impl Scene {
             return;
         }
         let mut changed = false;
-        for (r, frame) in self.resting.pending_frames.drain() {
-            let rn = &mut self.resting.nodes[r as usize];
-            if rn.is_alive() {
+        if self.parked_active_count == 0 && self.parked_resting_count == 0 {
+            for (r, frame) in self.resting.pending_frames.drain() {
+                let rn = &mut self.resting.nodes[r as usize];
+                if rn.is_alive() {
+                    changed |= rn.frame != frame;
+                    rn.frame = frame;
+                    rn.set_pending_frame(false);
+                    rn.set_edge_frame(!rect_edges_roundtrip_exact(frame));
+                }
+            }
+        } else {
+            let mut pending = core::mem::take(&mut self.resting.pending_frames);
+            pending.retain(|&r, &mut frame| {
+                let ri = r as usize;
+                if !self.resting.nodes[ri].is_alive() {
+                    return false;
+                }
+                if self.is_resting_in_parked_subtree(ri) {
+                    return true;
+                }
+                let rn = &mut self.resting.nodes[ri];
                 changed |= rn.frame != frame;
                 rn.frame = frame;
                 rn.set_pending_frame(false);
                 rn.set_edge_frame(!rect_edges_roundtrip_exact(frame));
-            }
+                false
+            });
+            self.resting.pending_frames = pending;
         }
         if changed {
             self.bump_frame_land_gen();
@@ -185,8 +205,7 @@ impl Scene {
         }
         roots.clear();
         self.resting.pending_roots = roots;
-        consumed.assert_eq(self.resting.pending_frames.len());
-        self.resting.pending_frames.clear();
+        self.finish_pending_resting_frames(consumed);
     }
 
     /// Unified BFS presentation of sparse dirty active nodes (`self.dirty_slots`, sorted by
@@ -353,8 +372,28 @@ impl Scene {
         debug_assert_eq!(non_cascading, 0);
         resting_queue.clear();
         self.resting.bfs_queue = resting_queue;
-        consumed.assert_eq(self.resting.pending_frames.len());
-        self.resting.pending_frames.clear();
+        self.finish_pending_resting_frames(consumed);
+    }
+
+    fn finish_pending_resting_frames(&mut self, consumed: PendingCounter) {
+        if self.parked_resting_count == 0 && self.parked_active_count == 0 {
+            consumed.assert_eq(self.resting.pending_frames.len());
+            self.resting.pending_frames.clear();
+            return;
+        }
+        let before = self.resting.pending_frames.len();
+        let nodes = &self.resting.nodes;
+        self.resting.pending_frames.retain(|&r, _| {
+            let rn = &nodes[r as usize];
+            rn.is_alive() && rn.has_pending_frame()
+        });
+        consumed.assert_eq(before - self.resting.pending_frames.len());
+        debug_assert!(
+            self.resting
+                .pending_frames
+                .keys()
+                .all(|&r| self.is_resting_in_parked_subtree(r as usize))
+        );
     }
 
     #[inline]
@@ -482,10 +521,11 @@ impl Scene {
         if self.resting.pending_frames.is_empty() {
             return;
         }
+        let has_parked = self.parked_resting_count > 0 || self.parked_active_count > 0;
         // O(1) short-circuit when a single resting root owns the entire resting forest (no
-        // detached sibling roots and no active-parented resting subtrees) and that root is pending:
-        // every other live pending resting node descends from it.
-        if self.resting.active_children.is_empty() {
+        // detached sibling roots, no active-parented resting subtrees, and no parked subtrees)
+        // and that root is pending: every other live pending resting node descends from it.
+        if !has_parked && self.resting.active_children.is_empty() {
             let r0 = self.resting.root_head;
             if r0 != NONE
                 && r0 == self.resting.root_tail
@@ -499,25 +539,39 @@ impl Scene {
         if self.resting.pending_frames.len() == 1 {
             if let Some(&r) = self.resting.pending_frames.keys().next()
                 && self.resting.nodes[r as usize].is_alive()
+                && (!has_parked || !self.is_resting_in_parked_subtree(r as usize))
             {
                 roots.push(r);
             }
             return;
         }
         for &r in self.resting.pending_frames.keys() {
-            if !self.resting.nodes[r as usize].is_alive() {
+            let rn = &self.resting.nodes[r as usize];
+            if !rn.is_alive() || (has_parked && rn.is_parked()) {
                 continue;
             }
-            let mut has_pending_anc = false;
-            let mut cur = self.resting.nodes[r as usize].parent;
-            while let Some(SlotRef::Resting(pr)) = decode_slot(cur) {
-                if self.resting.nodes[pr].has_pending_frame() {
-                    has_pending_anc = true;
-                    break;
+            let mut skip = false;
+            let mut cur = rn.parent;
+            loop {
+                match decode_slot(cur) {
+                    None => break,
+                    Some(SlotRef::Active(ap)) => {
+                        if self.parked_active_count > 0 && self.is_active_in_parked_subtree(ap) {
+                            skip = true;
+                        }
+                        break;
+                    }
+                    Some(SlotRef::Resting(pr)) => {
+                        let prn = &self.resting.nodes[pr];
+                        if prn.has_pending_frame() || (has_parked && prn.is_parked()) {
+                            skip = true;
+                            break;
+                        }
+                        cur = prn.parent;
+                    }
                 }
-                cur = self.resting.nodes[pr].parent;
             }
-            if !has_pending_anc {
+            if !skip {
                 roots.push(r);
             }
         }

@@ -6,7 +6,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use rune_motion::prelude::*;
-use rune_motion::{NodeSpec, Prop, PropClass};
+use rune_motion::{ExternalSlot, NodeSpec, Prop, PropClass, SCENE_NONE};
 
 struct Counting;
 // Per thread: tests run in parallel and must not count each other's allocations.
@@ -101,5 +101,34 @@ fn scene_frame_allocates_nothing_while_animating() {
         let out = scene.frame_at(t);
         assert!(out.animating && out.changed.len() == 500);
     }
+    assert_eq!(allocs() - before, 0);
+}
+
+#[test]
+fn external_slot_absent_and_sentinel_ops_allocate_nothing() {
+    let mut scene = Scene::new();
+    scene.insert(NodeId(1), NodeSpec::new(Rect::new(0.0, 0.0, 10.0, 10.0)), Mount::Initial);
+    scene.frame_at(0.0);
+
+    let none: ExternalSlot = SCENE_NONE;
+    let before = allocs();
+    for s in [0u32, 1, 64, none] {
+        assert_eq!(scene.slot_raw(s), SCENE_NONE);
+        assert!(!scene.contains_by_slot(s));
+        assert!(!scene.is_resting_by_slot(s));
+        assert!(!scene.is_presented_by_slot(s));
+        assert!(!scene.is_parked_slot(s));
+        assert!(!scene.park_subtree(s));
+        assert!(!scene.unpark_subtree(s, None));
+        assert!(scene.presented_by_slot(s).is_none());
+        assert!(scene.exact_rect_by_slot(s).is_none());
+        scene.clear_external_slot(s);
+        scene.set_frame_by_slot(s, Rect::new(1.0, 2.0, 3.0, 4.0), LayoutAnim::INSTANT);
+        scene.land_frame_by_slot(s, Rect::new(1.0, 2.0, 3.0, 4.0));
+        scene.set_transition_by_slot(s, Transition::opacity());
+    }
+    scene.set_external_slot(NodeId(999), 0);
+    scene.remap_external_slots(&[], 0);
+    scene.remap_external_slots(&[0, 1, 2], 3);
     assert_eq!(allocs() - before, 0);
 }

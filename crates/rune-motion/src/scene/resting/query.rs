@@ -305,6 +305,12 @@ impl Scene {
         matches!(self.slot_ref(id), Some(SlotRef::Resting(_)))
     }
 
+    /// Direct-index [`Self::is_resting`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    pub fn is_resting_by_slot(&self, slot: ExternalSlot) -> bool {
+        matches!(self.slot_ref_by_ext(slot), Some(SlotRef::Resting(_)))
+    }
+
     /// Top-down `O(1)` resting [`Presented`] lookup given the parent node's exact unquantized
     /// root-space `f64` origin `[origin_x64, origin_y64]`.
     ///
@@ -363,7 +369,36 @@ impl Scene {
         parent_origin_f64: [f64; 2],
         parent_anc_intent: u32,
     ) -> Option<(Presented, [f64; 2], u32)> {
-        match self.slot_ref(id)? {
+        self.presented_with_parent_origin_slot(self.slot_ref(id)?, parent_id, parent_origin_f64, parent_anc_intent)
+    }
+
+    /// Direct-index [`Self::presented_with_parent_origin`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn presented_with_parent_origin_by_slot(
+        &self,
+        slot: ExternalSlot,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+        parent_anc_intent: u32,
+    ) -> Option<(Presented, [f64; 2], u32)> {
+        self.presented_with_parent_origin_slot(
+            self.slot_ref_by_ext(slot)?,
+            parent_id,
+            parent_origin_f64,
+            parent_anc_intent,
+        )
+    }
+
+    #[inline]
+    fn presented_with_parent_origin_slot(
+        &self,
+        slot: SlotRef,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+        parent_anc_intent: u32,
+    ) -> Option<(Presented, [f64; 2], u32)> {
+        match slot {
             SlotRef::Active(a) => self.presented_active_with_origin(a),
             SlotRef::Resting(r) => {
                 let rn = &self.resting.nodes[r];
@@ -449,7 +484,36 @@ impl Scene {
         parent_origin_f64: [f64; 2],
         parent_anc_intent: u32,
     ) -> Option<([f32; 4], [f64; 2], u32)> {
-        match self.slot_ref(id)? {
+        self.offscreen_rect_with_parent_origin_slot(self.slot_ref(id)?, parent_id, parent_origin_f64, parent_anc_intent)
+    }
+
+    /// Direct-index [`Self::offscreen_rect_with_parent_origin`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn offscreen_rect_with_parent_origin_by_slot(
+        &self,
+        slot: ExternalSlot,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+        parent_anc_intent: u32,
+    ) -> Option<([f32; 4], [f64; 2], u32)> {
+        self.offscreen_rect_with_parent_origin_slot(
+            self.slot_ref_by_ext(slot)?,
+            parent_id,
+            parent_origin_f64,
+            parent_anc_intent,
+        )
+    }
+
+    #[inline]
+    fn offscreen_rect_with_parent_origin_slot(
+        &self,
+        slot: SlotRef,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+        parent_anc_intent: u32,
+    ) -> Option<([f32; 4], [f64; 2], u32)> {
+        match slot {
             SlotRef::Active(a) => self.offscreen_rect_active(a),
             SlotRef::Resting(r) => {
                 let rn = &self.resting.nodes[r];
@@ -523,7 +587,45 @@ impl Scene {
         parent_anc_intent: u32,
         parent_anc_moving: bool,
     ) -> Option<(RigidChildPose, [f64; 2], u32, bool)> {
-        match self.slot_ref(id)? {
+        self.rigid_child_pose_with_parent_origin_slot(
+            self.slot_ref(id)?,
+            parent_id,
+            parent_origin_f64,
+            parent_anc_intent,
+            parent_anc_moving,
+        )
+    }
+
+    /// Direct-index [`Self::rigid_child_pose_with_parent_origin`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn rigid_child_pose_with_parent_origin_by_slot(
+        &self,
+        slot: ExternalSlot,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+        parent_anc_intent: u32,
+        parent_anc_moving: bool,
+    ) -> Option<(RigidChildPose, [f64; 2], u32, bool)> {
+        self.rigid_child_pose_with_parent_origin_slot(
+            self.slot_ref_by_ext(slot)?,
+            parent_id,
+            parent_origin_f64,
+            parent_anc_intent,
+            parent_anc_moving,
+        )
+    }
+
+    #[inline]
+    fn rigid_child_pose_with_parent_origin_slot(
+        &self,
+        slot: SlotRef,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+        parent_anc_intent: u32,
+        parent_anc_moving: bool,
+    ) -> Option<(RigidChildPose, [f64; 2], u32, bool)> {
+        match slot {
             SlotRef::Active(a) => self.rigid_child_pose_active(a),
             SlotRef::Resting(r) => {
                 let rn = &self.resting.nodes[r];
@@ -595,7 +697,29 @@ impl Scene {
         parent_id: Option<NodeId>,
         parent_origin_f64: [f64; 2],
     ) -> Option<(Presented, [f64; 2], [f32; 2])> {
-        match self.slot_ref(id)? {
+        self.presented_stationary_top_down_slot(self.slot_ref(id)?, parent_id, parent_origin_f64)
+    }
+
+    /// Direct-index [`Self::presented_stationary_top_down`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn presented_stationary_top_down_by_slot(
+        &self,
+        slot: ExternalSlot,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+    ) -> Option<(Presented, [f64; 2], [f32; 2])> {
+        self.presented_stationary_top_down_slot(self.slot_ref_by_ext(slot)?, parent_id, parent_origin_f64)
+    }
+
+    #[inline]
+    fn presented_stationary_top_down_slot(
+        &self,
+        slot: SlotRef,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+    ) -> Option<(Presented, [f64; 2], [f32; 2])> {
+        match slot {
             SlotRef::Resting(r) => {
                 let rn = &self.resting.nodes[r];
                 if !self.resting.is_presented(rn) {
@@ -635,7 +759,7 @@ impl Scene {
                 Some((presented, [ox64, oy64], [disp.w, disp.h]))
             }
             SlotRef::Active(a) => {
-                if !self.is_active_pose_settled(a, id) {
+                if !self.is_active_pose_settled(a, self.nodes[a].id) {
                     return None;
                 }
                 let an = &self.nodes[a];

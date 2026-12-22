@@ -18,6 +18,7 @@ const FLAG_HAS_ANCHOR: u16 = 1 << 8;
 const FLAG_HAS_RIDE_VERTICAL: u16 = 1 << 9;
 const FLAG_HAS_RESTING_CHILDREN: u16 = 1 << 10;
 const FLAG_EDGE_FRAME: u16 = 1 << 11;
+pub(super) const FLAG_PARKED: u16 = 1 << 12;
 
 /// Default normalized transform anchor `(0.5, 0.5)` matching [`Effect::IDENTITY`].
 const DEFAULT_ANCHOR: Vec2 = Vec2::new(0.5, 0.5);
@@ -172,6 +173,16 @@ impl Node {
     #[inline]
     pub(super) fn set_edge_frame(&mut self, on: bool) {
         self.set_flag(FLAG_EDGE_FRAME, on);
+    }
+
+    #[inline]
+    pub(super) const fn is_parked(&self) -> bool {
+        self.flag(FLAG_PARKED)
+    }
+
+    #[inline]
+    pub(super) fn set_parked(&mut self, on: bool) {
+        self.set_flag(FLAG_PARKED, on);
     }
 
     /// Presented local frame when no `prop::FRAME` track is allocated, matching edge-lane

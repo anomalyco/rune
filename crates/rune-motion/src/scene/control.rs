@@ -33,7 +33,7 @@ impl Scene {
     pub fn has_pending_present(&self) -> bool {
         self.dirty_all
             || !self.dirty_slots.is_empty()
-            || self.resting.has_pending_frames()
+            || self.has_unparked_pending_resting_frames()
             || self.store.has_pending_sets()
             || self.store.has_pending_starts()
     }
