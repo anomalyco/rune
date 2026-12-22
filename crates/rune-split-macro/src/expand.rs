@@ -486,12 +486,19 @@ fn is_disallowed_bang(tokens: &[Tok], idx: usize) -> bool {
     let prev = idx.checked_sub(1).map(|i| &tokens[i]);
     let next = tokens.get(idx + 1);
     if matches!(
+        (&tokens[idx], next),
+        (Tok::Punct('!', true, _), Some(Tok::Punct('=', _, _)))
+    ) {
+        return false;
+    }
+    if matches!(
         (prev, next),
         (
             Some(Tok::Punct('#', _, _)),
             Some(Tok::Group(Delim::Bracket, _, _)),
         )
-    ) {
+    ) || matches!(prev, Some(Tok::Group(Delim::None, _, _)))
+    {
         return true;
     }
     if let Some(Tok::Ident(name, _)) = prev {
