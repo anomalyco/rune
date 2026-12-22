@@ -483,11 +483,11 @@ impl TextEdit {
 
     fn commit_mark_change(&mut self, mutate: impl FnOnce(&mut Self)) {
         self.break_history_group();
-        let before = self.snapshot();
+        let before = self.snapshot_meta();
         mutate(self);
         self.typing = Typing::Inherited;
         self.normalize_marks();
-        self.record_change(before, EditKind::Other);
+        self.record_meta_change(before);
     }
 
     /// Toggle `mark` on the selection, or in the pending typing style when the selection is empty.

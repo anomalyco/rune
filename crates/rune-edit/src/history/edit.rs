@@ -4,6 +4,21 @@
 use super::*;
 use crate::display_map::{TransformShift, normalize_transform_shifts, push_transform_shift};
 
+#[cfg(test)]
+std::thread_local! {
+    static SNAPSHOT_NOW_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_snapshot_calls() {
+    SNAPSHOT_NOW_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn snapshot_calls() -> usize {
+    SNAPSHOT_NOW_CALLS.with(std::cell::Cell::get)
+}
+
 impl TextEdit {
     /// Maximum number of undo steps retained in the edit history.
     pub const MAX_HISTORY_STEPS: usize = HISTORY_STEPS;
@@ -41,6 +56,8 @@ impl TextEdit {
     }
 
     pub(crate) fn snapshot_now(&self) -> Snapshot {
+        #[cfg(test)]
+        SNAPSHOT_NOW_CALLS.with(|c| c.set(c.get() + 1));
         Snapshot {
             text: Arc::new(Wiped(self.text.clone())),
             anchor: self.anchor,
@@ -52,8 +69,14 @@ impl TextEdit {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Option<Snapshot> {
         self.recording().then(|| self.snapshot_now())
+    }
+
+    #[inline]
+    fn all_carets_collapsed(&self) -> bool {
+        self.anchor == self.focus && self.secondary.iter().all(|c| c.anchor == c.focus)
     }
 
     /// Apply `change` (in reverse for undo, forward for redo) and restore its metadata.
@@ -108,10 +131,6 @@ impl TextEdit {
         self.sync_invariants();
     }
 
-    pub(crate) fn record_change(&mut self, before: Option<Snapshot>, kind: EditKind) {
-        self.record_change_with_shifts(before, kind, &[]);
-    }
-
     pub(crate) fn record_change_with_shifts(&mut self, before: Option<Snapshot>, kind: EditKind, shifts: &[TransformShift]) {
         let Some(before) = before.filter(|_| self.recording()) else {
             return;
@@ -124,10 +143,119 @@ impl TextEdit {
             return;
         }
         let after = self.meta_now();
-        let change = Change::to_text(&before, &self.text, after, shifts);
+        let change = Change::from_diff(&before.text, &self.text, Meta::of(&before), after, shifts);
         let all_collapsed = before.anchor == before.focus && before.secondary.iter().all(|&(a, f)| a == f);
         let prior = self.prior(&before.text, all_collapsed);
-        push_change(&mut self.history, self.rich, change, prior, kind, |s, e| before.text[s..e].to_owned());
+        push_change(&mut self.history, self.rich, change, prior, kind, &self.text);
+    }
+
+    /// Capture only non-text document metadata for an edit that leaves `self.text` untouched (or
+    /// moves the old `String` buffer out instead of cloning it).
+    pub(crate) fn snapshot_meta(&self) -> Option<MetaSnapshot> {
+        self.recording().then(|| MetaSnapshot {
+            meta: self.meta_now(),
+            len: self.text.len(),
+            prior: self.prior(&self.text, self.all_carets_collapsed()),
+        })
+    }
+
+    /// Record a discrete metadata-only undo step (`marks`, `blocks`, or `soft_breaks`) without
+    /// cloning, comparing, diffing, or wiping `self.text`.
+    pub(crate) fn record_meta_change(&mut self, before: Option<MetaSnapshot>) {
+        let Some(b) = before.filter(|_| self.recording()) else {
+            return;
+        };
+        debug_assert_eq!(self.text.len(), b.len, "record_meta_change requires untouched text");
+        if b.meta.same_attrs(self) {
+            return;
+        }
+        let change = Change {
+            at: 0,
+            removed: empty_wiped(),
+            inserted: empty_wiped(),
+            extra: Vec::new(),
+            lens: [b.len, self.text.len()],
+            before: b.meta,
+            after: self.meta_now(),
+            shifts: Vec::new(),
+        };
+        push_change(&mut self.history, self.rich, change, b.prior, EditKind::Other, &self.text);
+    }
+
+    /// Record an undo step by diffing an already-owned `old` text buffer against `self.text`
+    /// without cloning `old` into a [`Snapshot`].
+    pub(crate) fn record_diff_change(
+        &mut self,
+        before: Option<MetaSnapshot>,
+        old: &str,
+        kind: EditKind,
+        shifts: &[TransformShift],
+    ) {
+        let Some(b) = before.filter(|_| self.recording()) else {
+            return;
+        };
+        if old == self.text && b.meta.same_attrs(self) {
+            return;
+        }
+        let change = Change::from_diff(old, &self.text, b.meta, self.meta_now(), shifts);
+        push_change(&mut self.history, self.rich, change, b.prior, kind, &self.text);
+    }
+
+    /// Capture sorted, non-overlapping replacements `(a, b, ins)` in before-document byte
+    /// coordinates as strictly disjoint, UTF-8-trimmed hunks without copying untouched gaps.
+    pub(crate) fn ranged_multi<'a>(
+        &self,
+        ops: impl IntoIterator<Item = (usize, usize, &'a str)>,
+    ) -> Option<RangedMulti> {
+        if !self.recording() {
+            return None;
+        }
+        let iter = ops.into_iter();
+        let mut hunks = Vec::with_capacity(iter.size_hint().0);
+        for (a, b, ins) in iter {
+            hunks::push_trimmed_hunk(&mut hunks, a, &self.text[a..b], ins);
+        }
+        Some(RangedMulti {
+            meta: self.meta_now(),
+            hunks,
+            len: self.text.len(),
+            prior: self.prior(&self.text, self.all_carets_collapsed()),
+        })
+    }
+
+    /// Record the disjoint-hunk undo step captured by [`Self::ranged_multi`].
+    pub(crate) fn record_ranged_multi(
+        &mut self,
+        before: Option<RangedMulti>,
+        kind: EditKind,
+        raw_shifts: &[TransformShift],
+    ) {
+        let Some(r) = before.filter(|_| self.recording()) else {
+            return;
+        };
+        if r.hunks.is_empty() && r.meta.same_attrs(self) {
+            return;
+        }
+        let mut change = Change::from_hunks(
+            r.hunks,
+            [r.len, self.text.len()],
+            r.meta,
+            Meta::default(),
+            Vec::new(),
+        );
+        if !change.extra.is_empty() && change.is_identity_against_after(&self.text) {
+            change.clear_hunks();
+        }
+        let text_unchanged =
+            change.extra.is_empty() && change.removed.is_empty() && change.inserted.is_empty();
+        if text_unchanged && change.before.same_attrs(self) {
+            return;
+        }
+        if !raw_shifts.is_empty() && !change.shifts_match_hunks(raw_shifts) {
+            change.shifts = raw_shifts.to_vec();
+        }
+        change.after = self.meta_now();
+        push_change(&mut self.history, self.rich, change, r.prior, kind, &self.text);
     }
 
     /// What an edit replacing text bytes `a..b` starts from, for its undo step: those bytes and
@@ -172,16 +300,6 @@ impl TextEdit {
         let (p, removed_len, inserted_len) = diff(r.removed.as_str(), inserted);
         let (next_at, rem, ins) = (r.at + p, &r.removed[p..p + removed_len], &inserted[p..p + inserted_len]);
         let shifts = normalize_transform_shifts(raw_shifts, next_at, removed_len, inserted_len);
-        let text = &self.text;
-        let (at, removed, gone) = (r.at, r.removed.as_str(), inserted.len());
-        let mid = |s: usize, e: usize| {
-            let mut out = String::with_capacity(e - s);
-            out.push_str(&text[s.min(at)..e.min(at)]);
-            out.push_str(&removed[s.clamp(at, at + removed.len()) - at..e.clamp(at, at + removed.len()) - at]);
-            let (s, e) = (s.max(at + removed.len()), e.max(at + removed.len()));
-            out.push_str(&text[s - removed.len() + gone..e - removed.len() + gone]);
-            out
-        };
         let Some(before_meta) = r.meta else {
             // Fast coalescing path: `history.undo.back()` already holds `before` as its `after`.
             if r.removed.as_str() == inserted
@@ -209,6 +327,16 @@ impl TextEdit {
                 last.lens[1] = self.text.len();
                 Some(rem.len())
             } else {
+                let text = &self.text;
+                let (at, removed, gone) = (r.at, r.removed.as_str(), inserted.len());
+                let mid = |s: usize, e: usize| {
+                    let mut out = String::with_capacity(e - s);
+                    out.push_str(&text[s.min(at)..e.min(at)]);
+                    out.push_str(&removed[s.clamp(at, at + removed.len()) - at..e.clamp(at, at + removed.len()) - at]);
+                    let (s, e) = (s.max(at + removed.len()), e.max(at + removed.len()));
+                    out.push_str(&text[s - removed.len() + gone..e - removed.len() + gone]);
+                    out
+                };
                 last.join_parts(next_at, rem, ins, self.text.len(), &shifts, mid);
                 None
             };
@@ -235,7 +363,7 @@ impl TextEdit {
             after: self.meta_now(),
             shifts,
         };
-        push_change(&mut self.history, self.rich, change, r.prior, kind, mid);
+        push_change(&mut self.history, self.rich, change, r.prior, kind, &self.text);
     }
 
     pub(crate) fn meta_now(&self) -> Meta {

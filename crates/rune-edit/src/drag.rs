@@ -317,7 +317,7 @@ impl TextEdit {
         }
 
         self.break_history_group();
-        let before = self.snapshot();
+        let before = self.ranged(at, at, EditKind::Other);
 
         if let Some((clean, runs)) = flat {
             let runs = if runs == 0 || slice.marks.is_empty() {
@@ -340,8 +340,9 @@ impl TextEdit {
             let end = at + clean.len();
             self.anchor = at;
             self.focus = end;
-            self.record_change_with_shifts(
+            self.record_ranged_with_shifts(
                 before,
+                &clean,
                 EditKind::Other,
                 &[TransformShift { at, del: 0, ins: clean.len() }],
             );
@@ -404,7 +405,7 @@ impl TextEdit {
         let end = at + slice.plain.len();
         self.anchor = at;
         self.focus = end;
-        self.record_change_with_shifts(before, EditKind::Other, &shifts);
+        self.record_ranged_with_shifts(before, &slice.plain, EditKind::Other, &shifts);
         Some((at, end))
     }
 

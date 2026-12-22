@@ -378,7 +378,6 @@ impl TextEdit {
         if kind == EditKind::Other {
             self.break_history_group();
         }
-        let before = self.snapshot();
         self.typing = Typing::Inherited;
 
         // Precompute new caret positions/selections and active splice spans in ascending order.
@@ -405,6 +404,7 @@ impl TextEdit {
             }
         }
 
+        let before = self.ranged_multi(ops.iter().map(|op| (op.a, op.b, op.s)));
         let (mut shifts, mut batch_result) = (Vec::with_capacity(ops.len()), None);
         if ops.len() == 1 {
             let op = &ops[0];
@@ -434,7 +434,7 @@ impl TextEdit {
             self.normalize_carets();
         }
         self.mark_edited();
-        self.record_change_with_shifts(before, kind, &shifts);
+        self.record_ranged_multi(before, kind, &shifts);
     }
 
     fn finish_batch_invariants(&mut self, new_lines: Option<usize>, new_line_block: Option<Block>, marks_changed: bool) {

@@ -112,8 +112,8 @@ impl TextEdit {
         // pointing at text it never went into.
         self.clear_extra_carets();
         self.break_history_group();
-        let before = self.snapshot();
         let (a, b) = self.range();
+        let before = self.ranged(a, b, EditKind::Other);
 
         if self.is_single_line() {
             // Single-line field: strip line breaks from `frag.text` while keeping inline marks.
@@ -135,7 +135,7 @@ impl TextEdit {
             }));
             self.typing = Typing::Inherited;
             self.normalize_marks();
-            self.record_change_with_shifts(before, EditKind::Other, &[TransformShift { at: a, del: b - a, ins: clean.len() }]);
+            self.record_ranged_with_shifts(before, &clean, EditKind::Other, &[TransformShift { at: a, del: b - a, ins: clean.len() }]);
             return EditOutcome::default();
         }
 
@@ -154,6 +154,7 @@ impl TextEdit {
         push_transform_shift(&mut shifts, TransformShift { at: ins_at, del: 0, ins: frag.text.len() });
 
         // Apply `frag.blocks` and `frag.soft_breaks`.
+        let mut inserted = std::borrow::Cow::Borrowed(frag.text.as_str());
         let frag_lines = 1 + count_newlines(frag.text.as_bytes());
         let first_frag_blk = frag.blocks.get(0);
         if frag_lines == 1 {
@@ -166,6 +167,14 @@ impl TextEdit {
                 self.apply_text_and_attr_replace((ins_at, ins_at), nl, &[], Some(next_blk), false);
                 push_transform_shift(&mut shifts, TransformShift { at: ins_at, del: 0, ins: nl.len() });
                 self.blocks.set(rule_line, Block::Rule);
+                inserted = if frag.text.is_empty() {
+                    std::borrow::Cow::Borrowed(nl)
+                } else {
+                    let mut combined = String::with_capacity(nl.len() + frag.text.len());
+                    combined.push_str(nl);
+                    combined.push_str(&frag.text);
+                    std::borrow::Cow::Owned(combined)
+                };
             } else if line_was_empty && orig_block == Block::Paragraph && first_frag_blk != Block::Paragraph {
                 self.blocks.set(line_idx, first_frag_blk);
             }
@@ -188,7 +197,7 @@ impl TextEdit {
         }));
         self.typing = Typing::Inherited;
         self.sync_invariants();
-        self.record_change_with_shifts(before, EditKind::Other, &shifts);
+        self.record_ranged_with_shifts(before, &inserted, EditKind::Other, &shifts);
         EditOutcome::default()
     }
 }

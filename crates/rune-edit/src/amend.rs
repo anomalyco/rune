@@ -479,7 +479,7 @@ impl TextEdit {
                     amend,
                     prior,
                     EditKind::Other,
-                    |s, e| old[s..e].to_owned(),
+                    &self.text,
                 );
             }
         }
@@ -711,11 +711,10 @@ impl TextEdit {
             self.cancel_composition();
             return;
         }
-        let before = self.snapshot();
+        let before = self.snapshot_meta();
         let old_len = self.text.len();
         let new_len = next.len();
-        wipe(&mut self.text);
-        self.text = next;
+        let old = Wiped(std::mem::replace(&mut self.text, next));
         self.content_rev.bump();
         self.anchor = new_len;
         self.focus = new_len;
@@ -733,7 +732,7 @@ impl TextEdit {
         self.mark_edited();
         let shift = [TransformShift { at: 0, del: old_len, ins: new_len }];
         let shifts = if old_len == 0 && new_len == 0 { &[][..] } else { &shift[..] };
-        self.record_change_with_shifts(before, EditKind::Other, shifts);
+        self.record_diff_change(before, old.as_str(), EditKind::Other, shifts);
     }
 }
 

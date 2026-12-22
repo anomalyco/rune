@@ -61,17 +61,18 @@ impl TextEdit {
         // The pill replaces one range: extra carets would be left pointing into it.
         self.clear_extra_carets();
         self.break_history_group();
-        let before = self.snapshot();
         let a = Self::clamp_char_boundary(&self.text, range.start.min(range.end));
         let b = Self::clamp_char_boundary(&self.text, range.end.max(range.start));
         let (a, b) = self.cover_pills(a, b);
+        let before = self.ranged(a, b, EditKind::Other);
         self.typing = Typing::Inherited;
         self.apply_text_and_attr_replace((a, b), &label, &[], None, false);
         // Code blocks keep no inline marks: there the label stays plain text.
         self.marks.push(MarkRange { start: a, end: a + label.len(), mark: Mark::Pill(id) });
         self.normalize_marks();
-        self.record_change_with_shifts(
+        self.record_ranged_with_shifts(
             before,
+            &label,
             EditKind::Other,
             &[crate::display_map::TransformShift { at: a, del: b - a, ins: label.len() }],
         );
