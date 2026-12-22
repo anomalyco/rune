@@ -7,6 +7,11 @@ use crate::CodecError;
 const MAX_CODES: usize = 4096;
 const MAX_CODE_BITS: u8 = 12;
 const NO_PREFIX: u16 = u16::MAX;
+/// Palette indices buffered on the stack in `LzwState::decode_into` before flushing to the sink.
+const PIXEL_BATCH_CAP: usize = 256;
+/// Pixels expanded per stack-staged `Vec::extend_from_slice` write on linear frames (`256` B).
+const RGBA_BATCH_PIXELS: usize = 64;
+const RGBA_BATCH_BYTES: usize = RGBA_BATCH_PIXELS * 4;
 
 /// Reusable fixed-capacity LZW dictionary and reversal stack (28 KiB, boxed by [`super::GifDecoder`]).
 #[derive(Debug)]
@@ -38,27 +43,39 @@ impl LzwState {
         }
     }
 
-    /// Walks the dictionary chain for `code` (`< next_code`) into `self.stack` (reversed) and
-    /// returns the start index of the expanded slice `self.stack[start..]`.
-    fn expand(&mut self, code: u16) -> Result<usize, CodecError> {
+    /// Expands `code` (`clear_code < code < next_code`) directly into `batch`, flushing through
+    /// `sink` when the stack buffer lacks room or when the string exceeds `PIXEL_BATCH_CAP`.
+    #[inline]
+    fn push_code(
+        &mut self,
+        code: u16,
+        batch: &mut PixelBatch,
+        sink: &mut FramePixelSink<'_>,
+    ) -> Result<(), CodecError> {
         let len = usize::from(self.length[usize::from(code)]);
         if len == 0 || len > MAX_CODES {
             return Err(CodecError::InvalidLzwCode);
         }
-        let start = MAX_CODES - len;
-        let mut cur = code;
-        for slot in self.stack[start..].iter_mut().rev() {
-            let idx = usize::from(cur);
-            if idx >= MAX_CODES {
-                return Err(CodecError::InvalidLzwCode);
+        if len > batch.remaining {
+            return Err(CodecError::TrailingData);
+        }
+        if len <= PIXEL_BATCH_CAP {
+            if len > PIXEL_BATCH_CAP - batch.len {
+                batch.flush(sink)?;
             }
-            *slot = self.suffix[idx];
-            cur = self.prefix[idx];
+            let start = batch.len;
+            let end = start + len;
+            expand_chain(&self.prefix, &self.suffix, code, &mut batch.buf[start..end])?;
+            batch.len = end;
+            batch.remaining -= len;
+            return Ok(());
         }
-        if cur != NO_PREFIX {
-            return Err(CodecError::InvalidLzwCode);
-        }
-        Ok(start)
+        batch.flush(sink)?;
+        let sp = MAX_CODES - len;
+        expand_chain(&self.prefix, &self.suffix, code, &mut self.stack[sp..])?;
+        sink.push_slice(&self.stack[sp..])?;
+        batch.remaining -= len;
+        Ok(())
     }
 
     #[inline]
@@ -114,12 +131,13 @@ impl LzwState {
         let mut next_code = eoi_code + 1;
         let mut prev_code: Option<u16> = None;
         let mut reader = BitReader::new(bytes, start_pos);
+        let mut batch = PixelBatch::new(sink.remaining_pixels());
 
         loop {
             let Some(code) = reader.read_bits(code_size)? else {
                 // Real-world compatibility: accept an omitted trailing EOI code only when the
                 // frame buffer already holds the exact `width * height` pixels; otherwise error.
-                if sink.is_full() {
+                if batch.remaining == 0 {
                     break;
                 }
                 return Err(CodecError::UnexpectedEof);
@@ -136,10 +154,9 @@ impl LzwState {
             if code < next_code {
                 let first = self.first[usize::from(code)];
                 if code < clear_code {
-                    sink.push(first)?;
+                    batch.push(first, sink)?;
                 } else {
-                    let sp = self.expand(code)?;
-                    sink.push_slice(&self.stack[sp..])?;
+                    self.push_code(code, &mut batch, sink)?;
                 }
                 if let Some(prev) = prev_code {
                     if usize::from(next_code) < MAX_CODES {
@@ -154,12 +171,11 @@ impl LzwState {
                 };
                 let first = self.first[usize::from(prev)];
                 if prev < clear_code {
-                    sink.push(first)?;
+                    batch.push(first, sink)?;
                 } else {
-                    let sp = self.expand(prev)?;
-                    sink.push_slice(&self.stack[sp..])?;
+                    self.push_code(prev, &mut batch, sink)?;
                 }
-                sink.push(first)?;
+                batch.push(first, sink)?;
                 self.insert(prev, first, &mut next_code, &mut code_size)?;
                 prev_code = Some(code);
             } else {
@@ -167,10 +183,75 @@ impl LzwState {
             }
         }
 
-        if !sink.is_full() {
+        if batch.remaining != 0 {
             return Err(CodecError::UnexpectedEof);
         }
+        batch.flush(sink)?;
+        debug_assert_eq!(sink.remaining_pixels(), 0);
         reader.drain()
+    }
+}
+
+/// Walks the dictionary chain for `code` into `dst` in decoded order (`dst.len() == length[code]`).
+#[inline]
+fn expand_chain(
+    prefix: &[u16; MAX_CODES],
+    suffix: &[u8; MAX_CODES],
+    code: u16,
+    dst: &mut [u8],
+) -> Result<(), CodecError> {
+    let mut cur = code;
+    for slot in dst.iter_mut().rev() {
+        let idx = usize::from(cur);
+        if idx >= MAX_CODES {
+            return Err(CodecError::InvalidLzwCode);
+        }
+        *slot = suffix[idx];
+        cur = prefix[idx];
+    }
+    if cur != NO_PREFIX {
+        return Err(CodecError::InvalidLzwCode);
+    }
+    Ok(())
+}
+
+/// Stack-resident batch of decoded palette indices, tracking `remaining` frame capacity so
+/// `CodecError::TrailingData` is still raised immediately on the overflowing code.
+struct PixelBatch {
+    buf: [u8; PIXEL_BATCH_CAP],
+    len: usize,
+    remaining: usize,
+}
+
+impl PixelBatch {
+    #[inline]
+    const fn new(remaining: usize) -> Self {
+        Self { buf: [0u8; PIXEL_BATCH_CAP], len: 0, remaining }
+    }
+
+    #[inline]
+    fn push(&mut self, idx: u8, sink: &mut FramePixelSink<'_>) -> Result<(), CodecError> {
+        if self.remaining == 0 {
+            return Err(CodecError::TrailingData);
+        }
+        if self.len == PIXEL_BATCH_CAP {
+            sink.push_slice(&self.buf)?;
+            self.len = 0;
+        }
+        self.buf[self.len] = idx;
+        self.len += 1;
+        self.remaining -= 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn flush(&mut self, sink: &mut FramePixelSink<'_>) -> Result<(), CodecError> {
+        if self.len > 0 {
+            let len = self.len;
+            self.len = 0;
+            sink.push_slice(&self.buf[..len])?;
+        }
+        Ok(())
     }
 }
 
@@ -195,7 +276,7 @@ struct InterlacedSink<'a> {
     x: usize,
     y: usize,
     pass: usize,
-    done: bool,
+    remaining: usize,
 }
 
 const INTERLACE_START: [usize; 4] = [0, 4, 2, 1];
@@ -230,72 +311,67 @@ impl<'a> FramePixelSink<'a> {
                 x: 0,
                 y: 0,
                 pass: 0,
-                done: false,
+                remaining: width * height,
             }),
         }
     }
 
     #[inline]
-    pub(crate) fn is_full(&self) -> bool {
+    pub(crate) fn remaining_pixels(&self) -> usize {
         match &self.mode {
-            SinkMode::Linear { out, rgba_len } => out.len() == *rgba_len,
-            SinkMode::Interlaced(s) => s.done,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn push(&mut self, idx: u8) -> Result<(), CodecError> {
-        match &mut self.mode {
-            SinkMode::Linear { out, rgba_len } => {
-                if out.len() == *rgba_len {
-                    return Err(CodecError::TrailingData);
-                }
-                out.extend_from_slice(&self.lut[usize::from(idx)]);
-                Ok(())
-            }
-            SinkMode::Interlaced(s) => s.push(self.lut, idx),
+            SinkMode::Linear { out, rgba_len } => (*rgba_len - out.len()) >> 2,
+            SinkMode::Interlaced(s) => s.remaining,
         }
     }
 
     #[inline]
     pub(crate) fn push_slice(&mut self, indices: &[u8]) -> Result<(), CodecError> {
         match &mut self.mode {
-            SinkMode::Linear { out, rgba_len } => {
-                if indices.len() > (*rgba_len - out.len()) >> 2 {
-                    return Err(CodecError::TrailingData);
-                }
-                for &idx in indices {
-                    out.extend_from_slice(&self.lut[usize::from(idx)]);
-                }
-                Ok(())
-            }
+            SinkMode::Linear { out, rgba_len } => push_linear(out, *rgba_len, self.lut, indices),
             SinkMode::Interlaced(s) => s.push_slice(self.lut, indices),
         }
     }
 }
 
+/// Expands palette `indices` into `out` in `RGBA_BATCH_PIXELS`-pixel stack chunks so each chunk
+/// performs a single `Vec::extend_from_slice` instead of one 4-byte append per pixel.
+#[inline]
+fn push_linear(
+    out: &mut Vec<u8>,
+    rgba_len: usize,
+    lut: &[[u8; 4]; 256],
+    indices: &[u8],
+) -> Result<(), CodecError> {
+    if indices.len() > (rgba_len - out.len()) >> 2 {
+        return Err(CodecError::TrailingData);
+    }
+    let mut rgba = [0u8; RGBA_BATCH_BYTES];
+    let mut chunks = indices.chunks_exact(RGBA_BATCH_PIXELS);
+    for chunk in chunks.by_ref() {
+        for (dst, &idx) in rgba.chunks_exact_mut(4).zip(chunk) {
+            dst.copy_from_slice(&lut[usize::from(idx)]);
+        }
+        out.extend_from_slice(&rgba);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let byte_len = rem.len() * 4;
+        for (dst, &idx) in rgba[..byte_len].chunks_exact_mut(4).zip(rem) {
+            dst.copy_from_slice(&lut[usize::from(idx)]);
+        }
+        out.extend_from_slice(&rgba[..byte_len]);
+    }
+    Ok(())
+}
+
 impl InterlacedSink<'_> {
     #[inline]
-    fn push(&mut self, lut: &[[u8; 4]; 256], idx: u8) -> Result<(), CodecError> {
-        if self.done {
+    fn push_slice(&mut self, lut: &[[u8; 4]; 256], mut rem: &[u8]) -> Result<(), CodecError> {
+        if rem.len() > self.remaining {
             return Err(CodecError::TrailingData);
         }
-        let d = (self.y * self.width + self.x) * 4;
-        self.out[d..d + 4].copy_from_slice(&lut[usize::from(idx)]);
-        self.x += 1;
-        if self.x == self.width {
-            self.x = 0;
-            self.advance_row();
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn push_slice(&mut self, lut: &[[u8; 4]; 256], mut rem: &[u8]) -> Result<(), CodecError> {
+        self.remaining -= rem.len();
         while !rem.is_empty() {
-            if self.done {
-                return Err(CodecError::TrailingData);
-            }
             let take = (self.width - self.x).min(rem.len());
             let start = (self.y * self.width + self.x) * 4;
             let dst = &mut self.out[start..start + take * 4];
@@ -317,7 +393,6 @@ impl InterlacedSink<'_> {
         while self.y >= self.height {
             self.pass += 1;
             if self.pass >= 4 {
-                self.done = true;
                 return;
             }
             self.y = INTERLACE_START[self.pass];
@@ -423,3 +498,7 @@ impl<'a> BitReader<'a> {
         Ok(self.pos)
     }
 }
+
+#[cfg(test)]
+#[path = "lzw_fast_tests.rs"]
+mod lzw_fast_tests;
