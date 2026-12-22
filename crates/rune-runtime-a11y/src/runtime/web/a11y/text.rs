@@ -437,19 +437,18 @@ fn line_rect_css(ox: f32, oy: f32, m: crate::text::LineMetrics, min_h: f32, to_p
 }
 
 fn rel_box_pts(core: &RuntimeCore, root_idx: usize, j: usize) -> Option<[f32; 4]> {
-    let geom = core.geom();
-    let nodes = &core.tree.nodes;
-    let nj = nodes.get(j)?;
+    let nj = core.tree.get_node(j)?;
     if nj.geom_flags.is_zero_target() { return None; }
-    let lr = geom.local_of(nodes, nj);
+    let lr = core.node_local_of(nj);
     if lr.w <= 0.0 || lr.h <= 0.0 { return None; }
+    let limit = core.tree.live_len();
     let (mut x, mut y, mut cur, mut steps) = (0.0f64, 0.0f64, j, 0usize);
     while cur != root_idx {
         steps += 1;
-        if steps > nodes.len() { return None; }
-        let nc = nodes.get(cur)?;
+        if steps > limit { return None; }
+        let nc = core.tree.get_node(cur)?;
         if nc.scroll.is_some() || nc.above.is_some() { return None; }
-        let r = geom.local_of(nodes, nc);
+        let r = core.node_local_of(nc);
         x += f64::from(r.x);
         y += f64::from(r.y);
         cur = nc.parent()?;

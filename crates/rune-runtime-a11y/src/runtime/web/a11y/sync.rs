@@ -327,7 +327,7 @@ impl WebA11ySyncHelpers for RuntimeCore {
     fn refresh_mirror_caches(&self, mirror: &mut A11yMirror) {
         let stamp = self.tree_cache_stamp();
         if mirror.positioned_nodes_stamp != Some(stamp) {
-            let n_nodes = self.tree.nodes.len();
+            let n_nodes = self.tree.live_len();
             let has_loops = !self.motion.loops_is_empty();
             let prev_gen = mirror.positioned_nodes_stamp.map(|(_, g, _)| g);
             let spans = mirror.tree_cache.scratch_node_spans_mut();
@@ -637,7 +637,7 @@ fn collect_modal_masked_paths<'a>(
     core: &'a RuntimeCore,
     mask: &crate::runtime::semantic::hooks::A11yModalMask,
 ) -> crate::runtime::HashSet<&'a str> {
-    let n_len = core.tree.nodes.len();
+    let n_len = core.tree.live_len();
     let mut status = vec![0u8; n_len];
     let mut chain = Vec::new();
     let mut out = crate::runtime::HashSet::default();

@@ -103,7 +103,7 @@ impl WebExportCoreExt for RuntimeCore {
             }
         } else {
             let mut i = 0usize;
-            while i < self.tree.nodes.len() { i = if step(i) { i + 1 } else { self.subtree_end(i) }; }
+            while i < self.tree.live_len() { i = if step(i) { i + 1 } else { self.subtree_end(i) }; }
         }
         (inputs, secure)
     }
@@ -361,7 +361,7 @@ impl WebExportHelpers for RuntimeCore {
                 if (rp && self.tree.is_exiting(i)) || !step(i)? { cur.skip_subtree(i); }
             }
         } else {
-            let limit = if self.tree.root_slot() == Some(root) { self.tree.nodes.len() } else { self.subtree_end(root) };
+            let limit = if self.tree.root_slot() == Some(root) { self.tree.live_len() } else { self.subtree_end(root) };
             let mut i = root;
             while i < limit { i = if step(i)? { i + 1 } else { self.subtree_end(i) }; }
         }

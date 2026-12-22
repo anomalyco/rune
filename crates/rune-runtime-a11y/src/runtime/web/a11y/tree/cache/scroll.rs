@@ -104,7 +104,7 @@ fn collect_ancestor_scrollers(
     root_pose: MirrorPose,
     #[cfg(any(test, feature = "test-helpers"))] stats: &mut MirrorWalkStats,
 ) -> bool {
-    let nodes = &core.tree.nodes;
+    let n_nodes = core.tree.live_len();
     let cur = &cache.cur;
     let mut next_rev = cache.next_rev;
     let mut dirty_items: Vec<(usize, CachedItem)> = Vec::new();
@@ -170,10 +170,10 @@ fn collect_ancestor_scrollers(
             continue;
         }
         if p0.force_drawn != cur.poses[sub].force_drawn { return false; }
-        if cache.ends.len() < end { cache.ends.resize(nodes.len(), 0); }
+        if cache.ends.len() < end { cache.ends.resize(n_nodes, 0); }
         for k in sub..end { cache.ends[k] = cur.nodes[k].end as usize; }
         if is_page {
-            if cache.selects.len() < end { cache.selects.resize(nodes.len(), false); }
+            if cache.selects.len() < end { cache.selects.resize(n_nodes, false); }
             for k in sub..end {
                 let nk = core.tree.node(k);
                 let inh = if k == sub { (prev_r.inh.bits & INH_PAGE_SELECT) != 0 }
@@ -239,7 +239,7 @@ fn collect_ancestor_scrollers(
         if inline_gen == 0 {
             if prev_inl_bits != 0 { return false; }
         } else if let Some(inl) = inline && inl.item >= old_is {
-            let next_ci = CachedInline::from_inline(nodes, sub, end, old_is, inl);
+            let next_ci = CachedInline::from_inline_with_parent(core.tree.parent_of(sub), sub, end, old_is, inl);
             if prev_inl_bits != F_END_INLINE_SOME
                 || !cur.inlines.get(&prev_r.id).is_some_and(|old_ci| old_ci.same_as(&next_ci))
             {

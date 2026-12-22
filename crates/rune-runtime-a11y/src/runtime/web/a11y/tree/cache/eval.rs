@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 
 use rune_core::fx::FxHasher;
 
-use super::super::super::helpers::takes_pointer;
+use super::super::super::helpers::{core_is_elided_inline_child, takes_pointer};
 use super::super::{IdKeyCounts, app_scroll_value};
 use super::super::pose::MirrorPose;
 #[cfg(any(test, feature = "test-helpers"))]
@@ -220,7 +220,7 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
         {
             pr.geom_hash
         } else {
-            let elided = crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, self.geom(), i);
+            let elided = core_is_elided_inline_child(self, i);
             #[cfg(any(test, feature = "test-helpers"))] { stats.geom_hashes += 1; }
             self.web_node_geom_hash(i, n, env.is_page, page_select, is_exiting, in_scene, elided)
         };
