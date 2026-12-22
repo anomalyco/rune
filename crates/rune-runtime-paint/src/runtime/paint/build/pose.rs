@@ -81,6 +81,7 @@ impl OffscreenFail {
 #[doc(hidden)]
 pub struct PresentedOriginStack {
     entries: [(usize, NodeId, [f64; 2], u32); 64],
+    rest: [[f64; 2]; 64],
     len: usize,
 }
 
@@ -95,12 +96,13 @@ impl PresentedOriginStack {
     /// Creates an empty ancestor pose stack.
     #[inline]
     pub const fn new() -> Self {
-        Self { entries: [(0, NodeId(0), [0.0; 2], 0); 64], len: 0 }
+        Self { entries: [(0, NodeId(0), [0.0; 2], 0); 64], rest: [[0.0; 2]; 64], len: 0 }
     }
 
     const INTENT_MASK: u32 = 0xff;
     const RIGID_STATE_KNOWN: u32 = 1 << 8;
     const RIGID_ANC_MOVING: u32 = 1 << 9;
+    const REST_KNOWN: u32 = 1 << 10;
 
     /// Current number of cached ancestor entries on the stack.
     #[inline]
@@ -197,6 +199,65 @@ impl PresentedOriginStack {
             self.len += 1;
         }
         Some(p)
+    }
+
+    #[inline(always)]
+    fn parent_rest_at_top(&self, parent_origin: [f64; 2], raw_intent: u32) -> Option<([f64; 2], bool)> {
+        if (raw_intent & Self::REST_KNOWN) != 0 {
+            let moving = (raw_intent & Self::RIGID_ANC_MOVING) != 0;
+            Some((if moving { self.rest[self.len - 1] } else { parent_origin }, moving))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn backfill_parent_rest(&mut self, parent_id: Option<NodeId>, backfill: Option<([f64; 2], bool)>) {
+        if let Some((pr_rest, pr_moving)) = backfill && parent_id.is_some() {
+            let top = self.len - 1;
+            self.entries[top].3 = (self.entries[top].3 & !Self::RIGID_ANC_MOVING)
+                | Self::RIGID_STATE_KNOWN
+                | Self::REST_KNOWN
+                | if pr_moving { Self::RIGID_ANC_MOVING } else { 0 };
+            if pr_moving {
+                self.rest[top] = pr_rest;
+            }
+        }
+    }
+
+    /// Frame-build variant of [`Self::get`] that also caches `f64` rest origins for implicit-static
+    /// descendants (backfilling materialized parents lazily from `AncestorPose`) and returns the
+    /// resolved [`scene_access::ImplicitPresentedPose`] for `O(1)` rest and `exact_scroll_pose`.
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
+    pub(super) fn get_for_build(
+        &mut self,
+        ctx: scene_access::SceneReadCtx<'_>,
+        i: usize,
+        node_id: NodeId,
+        node_parent: Option<usize>,
+        push_for_children: bool,
+    ) -> Option<(rune_motion::Presented, Option<scene_access::ImplicitPresentedPose>)> {
+        let (parent_id, parent_origin, raw_intent) = self.unwind_parent(node_parent, 0);
+        let parent_rest = self.parent_rest_at_top(parent_origin, raw_intent);
+        let (p, origin, child_intent, implicit, backfill) = scene_access::presented_with_parent_origin_rest(
+            ctx, i, node_id, parent_id, parent_origin, raw_intent & Self::INTENT_MASK, parent_rest,
+        )?;
+        self.backfill_parent_rest(parent_id, backfill);
+        debug_assert!(child_intent <= Self::INTENT_MASK);
+        if push_for_children && self.len < self.entries.len() {
+            let packed = match implicit {
+                Some(ip) => {
+                    if ip.anc_moving { self.rest[self.len] = ip.rest; }
+                    child_intent | Self::RIGID_STATE_KNOWN | Self::REST_KNOWN | if ip.anc_moving { Self::RIGID_ANC_MOVING } else { 0 }
+                }
+                None if ctx.scene.is_all_resting() => child_intent | Self::RIGID_STATE_KNOWN | Self::REST_KNOWN,
+                None => child_intent,
+            };
+            self.entries[self.len] = (i, node_id, origin, packed);
+            self.len += 1;
+        }
+        Some((p, implicit))
     }
 
     /// Compact pose lookup for rigid layout-shift planning without constructing `Presented`
@@ -307,19 +368,20 @@ impl PresentedOriginStack {
         let (parent_id, parent_origin, raw_intent) = self.unwind_parent(node_parent, 0);
         let parent_anc_moving =
             (raw_intent & Self::RIGID_STATE_KNOWN) == 0 || (raw_intent & Self::RIGID_ANC_MOVING) != 0;
-        let (pose, origin, child_intent, anc_moving) = scene_access::rigid_child_pose_with_parent_origin(ctx,
-            i,
-            node_id,
-            parent_id,
-            parent_origin,
-            raw_intent & Self::INTENT_MASK,
-            parent_anc_moving,
+        let parent_rest = self.parent_rest_at_top(parent_origin, raw_intent);
+        let (pose, origin, child_intent, anc_moving, rest_opt, backfill) = scene_access::rigid_child_pose_with_parent_rest(
+            ctx, i, node_id, parent_id, parent_origin, raw_intent & Self::INTENT_MASK, parent_anc_moving, parent_rest,
         )?;
+        self.backfill_parent_rest(parent_id, backfill);
         debug_assert!(child_intent <= Self::INTENT_MASK);
         if push_for_children && self.len < self.entries.len() {
-            let packed = (child_intent & Self::INTENT_MASK)
+            let mut packed = (child_intent & Self::INTENT_MASK)
                 | Self::RIGID_STATE_KNOWN
                 | if anc_moving { Self::RIGID_ANC_MOVING } else { 0 };
+            if let Some(r) = rest_opt {
+                packed |= Self::REST_KNOWN;
+                if anc_moving { self.rest[self.len] = r; }
+            }
             self.entries[self.len] = (i, node_id, origin, packed);
             self.len += 1;
         }
@@ -331,6 +393,35 @@ impl PresentedOriginStack {
     pub fn warm(&mut self, ctx: scene_access::SceneReadCtx<'_>, i: usize, node_id: NodeId, node_parent: Option<usize>) {
         let _p = self.get(ctx, i, node_id, node_parent, true);
     }
+}
+
+/// Bit-exact `O(1)` equivalent of `cold::resolve_animating_rest_cold` for an implicit-static node
+/// whose `anc_moving` is `true`, reusing the `f64` origin and rest origin cached on
+/// [`PresentedOriginStack`] without walking `resolve_implicit_pose_chain`.
+#[cold]
+#[inline(never)]
+pub(super) fn implicit_animating_rest_cold(
+    ip: scene_access::ImplicitPresentedPose,
+    snap: rune_motion::snap::SnapScale,
+    in_scroll: bool,
+    s: f32,
+) -> Option<MRect> {
+    let (ox, oy) = (ip.origin[0] as f32, ip.origin[1] as f32);
+    let (rx, ry) = (ip.rest[0] as f32, ip.rest[1] as f32);
+    if !(rx != ox || ry != oy) {
+        return None;
+    }
+    let rest_r = MRect::new(rx, ry, ip.size[0], ip.size[1]);
+    let target = snap.snap_rect(rest_r);
+    if target != snap.snap_rect(MRect::new(ox, oy, ip.size[0], ip.size[1])) {
+        return Some(target);
+    }
+    if !in_scroll || !s.is_finite() || s <= 0.0 {
+        return None;
+    }
+    let dy_px = (ip.origin[1] - ip.rest[1]) * f64::from(s);
+    (dy_px.is_finite() && crate::runtime::paint::inh::quantize_px_f64(dy_px) != 0.0)
+        .then(|| rune_motion::snap::snap_rect(rest_r, s))
 }
 
 #[doc(hidden)] pub use super::cold::{rebase_screen_box, update_sticky_frame};
@@ -370,7 +461,7 @@ impl PresentedOriginStack {
     {
         return None;
     }
-    let rest_edges = apply_size_frac(base_edges, n.vis.origin, rest_size_frac(scene, n, cur));
+    let rest_edges = apply_size_frac(base_edges, n.vis.cold.rare_get().and_then(|r| r.origin), rest_size_frac(scene, n, cur));
     (rest_edges != cur_edges).then_some(rest_edges)
 }
 
@@ -443,7 +534,7 @@ impl PresentedOriginStack {
     }
     let (pw, ph) = (rect_pt[2] - rect_pt[0], rect_pt[3] - rect_pt[1]);
     use crate::el::motion::FlightFit;
-    let fit = n.vis.flight_fit;
+    let fit = n.vis.cold.rare_extra_get().map_or(FlightFit::Cover, |e| e.flight_fit);
     let k = match fit {
         FlightFit::Cover => (pw / local_size.0).max(ph / local_size.1),
         FlightFit::CropLeading | FlightFit::CropCentered => sc,
@@ -489,8 +580,8 @@ impl PaintBuildPoseCoreExt for RuntimeCore {
 #[inline]
 #[doc(hidden)] pub fn interaction_scales(scene: &Scene, n: &Node, target: [f32; 4]) -> (f32, f32, bool) {
     let has_press = has_uniform_press_scale(scene, n, target);
-    let (has_hover, has_group) = n.vis.cold.get().map_or((false, false), |c| {
-        (c.hover_scale.is_some(), c.group_scale.is_some())
+    let (has_hover, has_group) = n.vis.cold.rare_extra_get().map_or((false, false), |e| {
+        (e.hover_scale.is_some(), e.group_scale.is_some())
     });
     if !has_press && !has_hover && !has_group {
         return (1.0, 1.0, false);
@@ -620,7 +711,7 @@ fn loop_visible_inner(
             ([r[0] - o.x * s, r[1] - o.y * s, r[2] - o.x * s, r[3] - o.y * s], None)
         }
         Some(rune_motion::LoopKind::Rotation | rune_motion::LoopKind::RotationPaced { .. }) => {
-            let (b, d) = Turn::swept_rotation(r, n.vis.origin);
+            let (b, d) = Turn::swept_rotation(r, n.vis.cold.rare_get().and_then(|r| r.origin));
             (b, Some(d))
         }
         _ => (r, None),

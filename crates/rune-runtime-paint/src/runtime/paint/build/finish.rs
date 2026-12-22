@@ -233,7 +233,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
             let child_round = border_paint::apply_border_child_clip(r, own_round, border_inset, &mut clip, &mut rounded);
             let outer_fade = (fade, fade_origin);
             let n = self.tree.node(i);
-            let own_child_fade = if n.vis.clip.is_some()
+            let own_child_fade = if n.vis.cold.get().is_some_and(|c| c.clip.is_some())
                 || n.scroll.is_some()
                 || n.collapsing()
                 || self.paint.row_mask_at(i) >= 0.0
@@ -250,7 +250,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
             let (mut scale, mut anchor, mut anchor_to, mut dx, mut dy) = (sc, anchor, anchor_to, pinh.dx, pinh.dy);
             let snap_off = snap_disabled || (turn_index != 0 && !node_turn.is_some_and(|t| t.axis_aligned_scale));
             let mut next_rigid = pinh.rigid;
-            let origin_contain = match n.vis.cold.get().and_then(|c| c.paint_contain) {
+            let origin_contain = match n.vis.cold.rare_extra_get().and_then(|e| e.paint_contain) {
                 Some(crate::el::PaintContain::Origin(o)) => Some(o),
                 _ => None,
             };
@@ -544,7 +544,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
     ) -> (f32, bool, Option<crate::color_matrix::ColorMatrix>) {
         let eff_brightness = self.node_eff_brightness(i, pcold.brightness);
         let smart_invert_exempt = if self.host.system_invert_colors {
-            self.tree.node(i).vis.cold.get().and_then(|c| c.ignores_invert_colors).unwrap_or(pcold.smart_invert_exempt)
+            self.tree.node(i).vis.cold.rare_extra_get().and_then(|e| e.ignores_invert_colors).unwrap_or(pcold.smart_invert_exempt)
         } else {
             false
         };
@@ -571,21 +571,23 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
     #[inline]
     fn node_eff_brightness(&self, i: usize, inherited: f32) -> f32 {
         let n = self.tree.node(i);
+        let vre = n.vis.cold.rare_extra_get();
+        let base_b = vre.map_or(1.0, |e| e.brightness);
         let has_tracks = self.scene.store().track_len() > 0;
         let mut own_b = if has_tracks {
-            self.scene_get(n.id, P_BRIGHTNESS).unwrap_or(n.vis.brightness)
+            self.scene_get(n.id, P_BRIGHTNESS).unwrap_or(base_b)
         } else {
-            n.vis.brightness
+            base_b
         };
-        if has_tracks && let Some(vc) = n.vis.cold.get() {
+        if has_tracks && let Some(ve) = vre {
             let focus_flat = n.focus.flat_within && self.focus_within(i);
-            if !focus_flat && let Some(hb) = vc.hover_brightness {
+            if !focus_flat && let Some(hb) = ve.hover_brightness {
                 let hov_v = self.scene_get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0);
                 if hov_v > 0.0 {
                     own_b += (hb - own_b) * hov_v;
                 }
             }
-            if let Some(pb) = vc.press_brightness {
+            if let Some(pb) = ve.press_brightness {
                 let prs_v = self.scene_get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0);
                 if prs_v > 0.0 {
                     own_b += (pb - own_b) * prs_v;

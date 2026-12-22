@@ -29,9 +29,11 @@ pub use materialize::{
 };
 #[doc(hidden)]
 pub use pose::{
-    ShiftPose, offscreen_rect_with_parent_origin, presented_resting_with_parent_origin,
-    presented_stationary_top_down, presented_with_parent_origin, resting_child_world_pose,
-    rigid_child_pose_with_parent_origin, shift_pose_with_parent_origin,
+    ImplicitPresentedPose, ShiftPose, offscreen_rect_with_parent_origin,
+    presented_resting_with_parent_origin, presented_stationary_top_down,
+    presented_with_parent_origin, presented_with_parent_origin_rest, resting_child_world_pose,
+    rigid_child_pose_with_parent_origin, rigid_child_pose_with_parent_rest,
+    shift_pose_with_parent_origin,
 };
 use pose::{
     implicit_base, implicit_exact_rest, implicit_is_presented, implicit_presented, implicit_rest,

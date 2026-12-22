@@ -220,6 +220,61 @@ fn offscreen_materialized_with_parent_origin(scene: &Scene, slot: usize, id: Nod
     else { scene.offscreen_rect_with_parent_origin(id, parent_id, parent_origin_f64, parent_anc_intent) }
 }
 
+/// Cached exact `f64` origin and rest origin returned alongside `Presented` for an
+/// implicit-static node so paint can resolve rest rects and `exact_scroll_pose` in `O(1)`
+/// without re-walking `resolve_implicit_pose_chain`.
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub struct ImplicitPresentedPose {
+    #[doc(hidden)] pub origin: [f64; 2],
+    #[doc(hidden)] pub rest: [f64; 2],
+    #[doc(hidden)] pub size: [f32; 2],
+    #[doc(hidden)] pub anc_moving: bool,
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn resolve_implicit_with_parent_rest(
+    ctx: SceneReadCtx<'_>, slot: usize, n: &Node, f: MRect,
+    parent_id: Option<NodeId>, parent_origin_f64: [f64; 2], parent_anc_intent: u32,
+    parent_rest: Option<([f64; 2], bool)>,
+) -> Option<(Option<NodeId>, ImplicitPresentedPose, u32, Option<([f64; 2], bool)>)> {
+    let (fx, fy) = (f64::from(f.x), f64::from(f.y));
+    match n.parent() {
+        None => {
+            let origin = [0.0 + fx, 0.0 + fy];
+            Some((None, ImplicitPresentedPose { origin, rest: origin, size: [f.w, f.h], anc_moving: false }, 0, None))
+        }
+        Some(p) if !ctx.tree.is_alive(p) => None,
+        Some(p) => {
+            if let Some((pr_rest, pr_moving)) = parent_rest && parent_id == Some(ctx.tree.node(p).id) {
+                let origin = [parent_origin_f64[0] + fx, parent_origin_f64[1] + fy];
+                let rest = if pr_moving { [pr_rest[0] + fx, pr_rest[1] + fy] } else { origin };
+                return Some((parent_id, ImplicitPresentedPose { origin, rest, size: [f.w, f.h], anc_moving: pr_moving }, parent_anc_intent, None));
+            }
+            if !ctx.tree.is_implicit_static(p) {
+                let ap = ancestor_pose_at(ctx.tree, ctx.scene, p)?;
+                let origin = [ap.origin[0] + fx, ap.origin[1] + fy];
+                let rest = if ap.anc_moving { [ap.rest[0] + fx, ap.rest[1] + fy] } else { origin };
+                let backfill = (parent_id == Some(ap.parent_id)).then_some((ap.rest, ap.anc_moving));
+                return Some((Some(ap.parent_id), ImplicitPresentedPose { origin, rest, size: [f.w, f.h], anc_moving: ap.anc_moving }, ap.anc_intent, backfill));
+            }
+            let pose = resolve_implicit_pose_cold(ctx.tree, ctx.geom, ctx.scene, slot)?;
+            Some((
+                pose.parent_id,
+                ImplicitPresentedPose {
+                    origin: [pose.origin_x64, pose.origin_y64],
+                    rest: [pose.rest_x64, pose.rest_y64],
+                    size: [f.w, f.h],
+                    anc_moving: pose.anc_moving,
+                },
+                pose.anc_intent,
+                None,
+            ))
+        }
+    }
+}
+
 #[inline(always)]
 #[doc(hidden)]
 pub fn presented_with_parent_origin(ctx: SceneReadCtx<'_>, slot: usize, id: NodeId, parent_id: Option<NodeId>, parent_origin_f64: [f64; 2], parent_anc_intent: u32) -> Option<(Presented, [f64; 2], u32)> {
@@ -231,6 +286,26 @@ pub fn presented_with_parent_origin(ctx: SceneReadCtx<'_>, slot: usize, id: Node
         return Some((build_presented_implicit(ctx.scene, n, parent, f, ox64, oy64, anc_intent), [ox64, oy64], anc_intent));
     }
     presented_materialized_with_parent_origin(ctx.scene, slot, id, parent_id, parent_origin_f64, parent_anc_intent)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[doc(hidden)]
+pub fn presented_with_parent_origin_rest(
+    ctx: SceneReadCtx<'_>, slot: usize, id: NodeId, parent_id: Option<NodeId>,
+    parent_origin_f64: [f64; 2], parent_anc_intent: u32, parent_rest: Option<([f64; 2], bool)>,
+) -> Option<(Presented, [f64; 2], u32, Option<ImplicitPresentedPose>, Option<([f64; 2], bool)>)> {
+    if is_implicit_slot(ctx.tree, slot, id) {
+        if ctx.tree.is_implicit_unpresented(slot, ctx.scene.present_gen()) { return None; }
+        let n = ctx.tree.node(slot);
+        let f = implicit_local_rect(ctx.geom, ctx.tree, slot);
+        let (parent, ip, anc_intent, backfill) = resolve_implicit_with_parent_rest(
+            ctx, slot, n, f, parent_id, parent_origin_f64, parent_anc_intent, parent_rest,
+        )?;
+        return Some((build_presented_implicit(ctx.scene, n, parent, f, ip.origin[0], ip.origin[1], anc_intent), ip.origin, anc_intent, Some(ip), backfill));
+    }
+    let (p, origin, anc_intent) = presented_materialized_with_parent_origin(ctx.scene, slot, id, parent_id, parent_origin_f64, parent_anc_intent)?;
+    Some((p, origin, anc_intent, None, None))
 }
 
 #[inline(always)]
@@ -268,32 +343,56 @@ pub fn offscreen_rect_with_parent_origin(ctx: SceneReadCtx<'_>, slot: usize, id:
 #[inline(always)]
 #[doc(hidden)]
 pub fn rigid_child_pose_with_parent_origin(ctx: SceneReadCtx<'_>, slot: usize, id: NodeId, parent_id: Option<NodeId>, parent_origin_f64: [f64; 2], parent_anc_intent: u32, parent_anc_moving: bool) -> Option<(RigidChildPose, [f64; 2], u32, bool)> {
+    let (pose, origin, anc_intent, anc_moving, _, _) = rigid_child_pose_with_parent_rest(ctx, slot, id, parent_id, parent_origin_f64, parent_anc_intent, parent_anc_moving, None)?;
+    Some((pose, origin, anc_intent, anc_moving))
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[doc(hidden)]
+pub fn rigid_child_pose_with_parent_rest(
+    ctx: SceneReadCtx<'_>, slot: usize, id: NodeId, parent_id: Option<NodeId>,
+    parent_origin_f64: [f64; 2], parent_anc_intent: u32, parent_anc_moving: bool,
+    parent_rest: Option<([f64; 2], bool)>,
+) -> Option<(RigidChildPose, [f64; 2], u32, bool, Option<[f64; 2]>, Option<([f64; 2], bool)>)> {
     if is_implicit_slot(ctx.tree, slot, id) {
         if ctx.tree.is_implicit_unpresented(slot, ctx.scene.present_gen()) { return None; }
         let n = ctx.tree.node(slot);
         let f = implicit_local_rect(ctx.geom, ctx.tree, slot);
-        let (ox64, oy64, anc_intent, anc_moving, rest_xy) = match n.parent() {
-            None => (0.0 + f64::from(f.x), 0.0 + f64::from(f.y), 0, false, None),
-            Some(p) if !ctx.tree.is_alive(p) => return None,
-            Some(p) if !ctx.tree.is_implicit_static(p) => {
-                let ap = ancestor_pose_at(ctx.tree, ctx.scene, p)?;
-                let (fx, fy) = (f64::from(f.x), f64::from(f.y));
-                (ap.origin[0] + fx, ap.origin[1] + fy, ap.anc_intent, ap.anc_moving, ap.anc_moving.then_some((ap.rest[0] + fx, ap.rest[1] + fy)))
-            }
-            Some(p) if parent_id == Some(ctx.tree.node(p).id) => (parent_origin_f64[0] + f64::from(f.x), parent_origin_f64[1] + f64::from(f.y), parent_anc_intent, parent_anc_moving, None),
-            Some(_) => { let pose = resolve_implicit_pose(ctx.tree, ctx.geom, ctx.scene, slot)?; (pose.origin_x64, pose.origin_y64, pose.anc_intent, pose.anc_moving, Some((pose.rest_x64, pose.rest_y64))) }
-        };
-        let shown = MRect::new(ox64 as f32, oy64 as f32, f.w, f.h);
+        let (_, ip, anc_intent, backfill) = resolve_implicit_with_parent_rest(
+            ctx, slot, n, f, parent_id, parent_origin_f64, parent_anc_intent, parent_rest,
+        )?;
+        let shown = MRect::new(ip.origin[0] as f32, ip.origin[1] as f32, f.w, f.h);
         let snap = ctx.scene.presented_snap();
         let rect = snap.snap_rect(shown);
-        let has_rest = if !anc_moving { false }
-            else if let Some((rx, ry)) = rest_xy { ((rx as f32) != shown.x || (ry as f32) != shown.y) && snap.snap_rect(MRect::new(rx as f32, ry as f32, f.w, f.h)) != rect }
-            else { implicit_rest(ctx.tree, ctx.geom, ctx.scene, slot).is_some() };
-        return Some((RigidChildPose { rect, anchor: Vec2::new(shown.x + 0.5 * shown.w, shown.y + 0.5 * shown.h), opacity: n.vis.opacity.clamp(0.0, 1.0), radius: Corners(n.vis.radii()), fill: Color::TRANSPARENT, flags: implicit_flags(anc_intent), has_rest, is_resting: true }, [ox64, oy64], anc_intent, anc_moving));
+        let has_rest = ip.anc_moving
+            && ((ip.rest[0] as f32) != shown.x || (ip.rest[1] as f32) != shown.y)
+            && snap.snap_rect(MRect::new(ip.rest[0] as f32, ip.rest[1] as f32, f.w, f.h)) != rect;
+        return Some((
+            RigidChildPose {
+                rect,
+                anchor: Vec2::new(shown.x + 0.5 * shown.w, shown.y + 0.5 * shown.h),
+                opacity: n.vis.opacity.clamp(0.0, 1.0),
+                radius: Corners(n.vis.radii()),
+                fill: Color::TRANSPARENT,
+                flags: implicit_flags(anc_intent),
+                has_rest,
+                is_resting: true,
+            },
+            ip.origin,
+            anc_intent,
+            ip.anc_moving,
+            Some(ip.rest),
+            backfill,
+        ));
     }
     let ext = slot as u32;
-    if ctx.scene.slot_raw(ext) != SCENE_NONE { ctx.scene.rigid_child_pose_with_parent_origin_by_slot(ext, parent_id, parent_origin_f64, parent_anc_intent, parent_anc_moving) }
-    else { ctx.scene.rigid_child_pose_with_parent_origin(id, parent_id, parent_origin_f64, parent_anc_intent, parent_anc_moving) }
+    let (pose, origin, anc_intent, anc_moving) = if ctx.scene.slot_raw(ext) != SCENE_NONE {
+        ctx.scene.rigid_child_pose_with_parent_origin_by_slot(ext, parent_id, parent_origin_f64, parent_anc_intent, parent_anc_moving)?
+    } else {
+        ctx.scene.rigid_child_pose_with_parent_origin(id, parent_id, parent_origin_f64, parent_anc_intent, parent_anc_moving)?
+    };
+    Some((pose, origin, anc_intent, anc_moving, (!anc_moving).then_some(origin), None))
 }
 
 #[inline(always)]

@@ -103,10 +103,13 @@ impl PaintNodeBoxInner for RuntimeCore {
         } = node;
         let turned = turn_index != 0;
         let n = self.tree.node(i);
+        let vc = n.vis.cold.get();
+        let vr = vc.and_then(|c| c.rare.get());
+        let vre = vr.and_then(|r| r.extra.get());
         let mut faded_slot = None;
         // Disabled styling is distributed to each authored paint leaf at build time.
         // Keep this local to emission: it neither propagates to children nor opens scopes.
-        let o = o * n.vis.paint_alpha;
+        let o = o * vre.map_or(1.0, |e| e.paint_alpha);
         let srgb = self.paint.srgb_blend;
         // Subtree blur runs once after rasterization, never on each primitive as well.
         let (blur, k_px, target_s) = (0.0, sc * s, s * scale_ratio);
@@ -130,7 +133,7 @@ impl PaintNodeBoxInner for RuntimeCore {
             0.0
         };
         let (group_fill, group_border, group_radius, hover_radius) =
-            n.vis.cold.get().map_or((None, None, None, None), |c| (c.group_fill, c.group_border, c.group_radius, c.hover_radius));
+            vre.map_or((None, None, None, None), |e| (e.group_fill, e.group_border, e.group_radius, e.hover_radius));
         let pmod = *self.paint.inh_mod_of(pinh);
         let grp_v = if group_fill.is_some() || group_border.is_some() || group_radius.is_some() {
             group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, pmod.group)
@@ -154,8 +157,8 @@ impl PaintNodeBoxInner for RuntimeCore {
         };
         let fill_tracks = (
             (group_fill, grp_v),
-            (if focus_flat { None } else { n.vis.hover_fill }, hov_v),
-            (n.vis.press_fill, prs_v),
+            (if focus_flat { None } else { vc.and_then(|c| c.hover_fill) }, hov_v),
+            (vc.and_then(|c| c.press_fill), prs_v),
         );
         let ((resolved_fill, fill_replace_w), wayland_blur_hole, windows_blur_hole) =
             if let Some(cand) = material_cand {
@@ -166,9 +169,9 @@ impl PaintNodeBoxInner for RuntimeCore {
             } else {
                 (paint_tracks::replace_color(self.color(n.id, P_FILL, n.vis.fill), fill_tracks.0, fill_tracks.1, fill_tracks.2), None, None)
             };
-        let slant = n.vis.slant;
+        let slant = vre.map_or(0.0, |e| e.slant);
         let slant_uv = if slant != 0.0 { [slant, 0.0, 0.0, -1.0] } else { [0.0; 4] };
-        let has_any_shadow = !n.vis.shadows.is_empty() || !stuck_shadows.1.is_empty() || self.motion.has_retreating_shadows(n.id);
+        let has_any_shadow = vr.is_some_and(|r| !r.shadows.is_empty()) || !stuck_shadows.1.is_empty() || self.motion.has_retreating_shadows(n.id);
         if has_any_shadow {
             self.paint_node_outer_shadows_cold(
                 i, r, w, h, radii, o, srgb, k_px, slant, clip, fade, rounded, pinh, pcold_buf,
@@ -196,13 +199,18 @@ impl PaintNodeBoxInner for RuntimeCore {
         } else {
             [0.0; 4]
         };
-        let layered = n.vis.gradient.is_some() || n.vis.radial.is_some() || n.vis.has_surface();
+        let vc = n.vis.cold.get();
+        let vr = vc.and_then(|c| c.rare.get());
+        let vre = vr.and_then(|r| r.extra.get());
+        let has_gradient = vr.is_some_and(|r| r.gradient.is_some());
+        let layered = has_gradient || vr.is_some_and(|r| r.radial.is_some()) || vc.is_some_and(|c| c.has_surface());
         let base_color = |c: Color| blend::flat_base(c, srgb, !layered && n.vis.border_width() == 0.0 && c.a * o < 1.0);
         let base = if native_material.is_some() || under_punched { [0.0; 4] } else { base_color(resolved_fill) };
         let fill = if layered { base } else { over(overlay, base) }.map(|c| c * o);
         let bw = pixel_snap::line_width(n.vis.border_width() * target_s) * stroke_user_sc;
         let focus_border = n.focus.border.filter(|_| self.focus_ring_visible(i));
-        let resolve_border = |rest| paint_tracks::replace_color(rest, (group_border, grp_v), (if focus_flat { None } else { n.vis.hover_border }, hov_v), (n.vis.press_border, prs_v));
+        let (hover_border, press_border) = vre.map_or((None, None), |e| (e.hover_border, e.press_border));
+        let resolve_border = |rest| paint_tracks::replace_color(rest, (group_border, grp_v), (if focus_flat { None } else { hover_border }, hov_v), (press_border, prs_v));
         let (resolved_border, border_replace_w) = if let Some(fb) = focus_border {
             (fb, 1.0)
         } else if bw > 0.0 {
@@ -213,8 +221,8 @@ impl PaintNodeBoxInner for RuntimeCore {
         let border = if bw > 0.0 { premul(resolved_border, o, srgb) } else { [0.0; 4] };
         // A gradient border draws as KIND_GRADIENT with a width: `border` top, `uv` bottom.
         // After a switch back to `border`, it stays a gradient until both stops meet.
-        let border_bottom = if bw > 0.0 && focus_border.is_none() && (n.vis.border_bottom.is_some() || self.scene.store().has(n.id, P_BORDER_BOTTOM)) {
-            resolve_border_bottom_cold(self, i, (o, srgb, border_replace_w), border, ((group_border, grp_v), (if focus_flat { None } else { n.vis.hover_border }, hov_v), (n.vis.press_border, prs_v)))
+        let border_bottom = if bw > 0.0 && focus_border.is_none() && (vre.is_some_and(|e| e.border_bottom.is_some()) || self.scene.store().has(n.id, P_BORDER_BOTTOM)) {
+            resolve_border_bottom_cold(self, i, (o, srgb, border_replace_w), border, ((group_border, grp_v), (if focus_flat { None } else { hover_border }, hov_v), (press_border, prs_v)))
         } else {
             None
         };
@@ -226,16 +234,17 @@ impl PaintNodeBoxInner for RuntimeCore {
         // `sd_rounded` shade a one-pixel line at up to half strength on fractional device pixels.
         let has_area = w > 0.0 && h > 0.0;
         // A dashed ring is its own instance over the fill, which then draws without a ring.
-        let dashed = n.vis.border_dash.filter(|_| has_area && bw > 0.0 && border_a > 0.0005).map(|dg| {
+        let border_dash = vre.and_then(|e| e.border_dash);
+        let dashed = border_dash.filter(|_| has_area && bw > 0.0 && border_a > 0.0005).map(|dg| {
             self.build_dashed_border_cold(i, dg, r, w, h, radii, border, border_bottom, bw, blur, s, stroke_sc, loop_value, clip, fade)
         });
         // Per-side widths (`El::border_sides`), each snapped as `bw` is; the widest is `bw`.
-        let sides = n.vis.border_sides.filter(|_| bw > 0.0).map(|ws| ws.map(|v| pixel_snap::line_width(v * target_s) * stroke_user_sc));
+        let sides = vr.and_then(|r| r.border_sides).filter(|_| bw > 0.0).map(|ws| ws.map(|v| pixel_snap::line_width(v * target_s) * stroke_user_sc));
         let padding = sides.unwrap_or([bw; 4]);
-        let has_border_linear = bw > 0.0 && focus_border.is_none() && border_replace_w < 1.0 && n.vis.border_dash.is_none() && n.vis.border_linear.is_some();
+        let has_border_linear = bw > 0.0 && focus_border.is_none() && border_replace_w < 1.0 && border_dash.is_none() && vre.is_some_and(|e| e.border_linear.is_some());
         let emit_border_linear = has_area && has_border_linear && has_visible_border_linear_cold(n, o);
         let (bw, border, border_kind, border_uv, border_a) =
-            if n.vis.border_dash.is_some() || has_border_linear { (0.0, [0.0; 4], KIND_RECT, [0.0; 4], 0.0) } else { (bw, border, border_kind, border_uv, border_a) };
+            if border_dash.is_some() || has_border_linear { (0.0, [0.0; 4], KIND_RECT, [0.0; 4], 0.0) } else { (bw, border, border_kind, border_uv, border_a) };
         // The border's own instance, `o` in `params.w` so the shader knows how much it
         // hides the fill under it (shader.wgsl `border_over`). With inset shadows it draws
         // apart, over them, as CSS layers an inset box-shadow between background and border.
@@ -253,7 +262,7 @@ impl PaintNodeBoxInner for RuntimeCore {
         let apart = has_area && bw > 0.0 && border_a > 0.0005 && has_any_shadow && has_inset_shadow_cold(self, n, stuck_k);
         // Dimmed, an opaque fill and its gradient draw as one opaque gradient, so they fade
         // together as a layer at that opacity would (CSS `opacity`), not one through the other.
-        let flat = layered && o < 1.0 && base[3] >= 1.0 && n.vis.gradient.is_some();
+        let flat = layered && o < 1.0 && base[3] >= 1.0 && has_gradient;
         if layered {
             self.paint_layered_fill_and_surface_cold(cold::LayeredFillArgs {
                 i, r, w, h, radii, base, fill, fill_replace_w, overlay, ring, apart, has_area,
@@ -300,17 +309,17 @@ impl PaintNodeBoxInner for RuntimeCore {
         if emit_border_linear {
             self.paint_border_linear_gradient_cold(i, r, w, h, radii, inner, inner_radii, o, srgb, clip, fade);
         }
-        if !effect_emitted && let Some(effect) = self.tree.node(i).vis.effect {
+        if !effect_emitted && let Some(effect) = self.tree.node(i).vis.cold.rare_extra_get().and_then(|e| e.effect) {
             faded_slot = emit_effect_slot_cold(self, (effect, mark), [r[0], r[1], w, h], radii, (clip, fade), (s, sc), (o, slant));
         }
         let focus_ring = self.node_focus_ring(i, default_ring);
-        if let Some(ol) = focus_ring.or(self.tree.node(i).vis.outline) {
+        if let Some(ol) = focus_ring.or_else(|| self.tree.node(i).vis.cold.rare_extra_get().and_then(|e| e.outline)) {
             self.paint_focus_ring_or_outline_cold(
                 i, focus_ring.is_some(), ol, r, w, h, radii, s, sc, target_s, stroke_user_sc, o, srgb, slant, clip, fade,
             );
         }
         let n = self.tree.node(i);
-        let has_web_image = n.vis.cold.get().is_some_and(|c| c.web_image.is_some());
+        let has_web_image = n.vis.cold.rare_extra_get().is_some_and(|e| e.web_image.is_some());
         let border_inset = if has_area && (border_a > 0.0005 || dashed.is_some() || emit_border_linear) { padding } else { [0.0; 4] };
         let rot_has_children = next.is_some_and(|j| self.tree.node(j).parent() == Some(i));
         let rot_in_layer = !rot_has_children && (isolate || in_cache || skip_paint || turned);
@@ -437,14 +446,14 @@ impl PaintNodeBoxInner for RuntimeCore {
                 eligible: leaf_cycle_eligible,
             });
         }
-        if self.tree.node(i).vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) {
+        if self.tree.node(i).vis.cold.rare_extra_get().is_some_and(|e| e.dot_cycle.is_some()) {
             paint_dot_cycle_cold(self, DotCycleArgs { i, r, w, h, sc, o, hairline_alpha, effective_opacity, base_opacity, pinh, pcold_buf, content_clip, fade, vp, mark, isolate, in_cache, skip_paint, in_open_layer, loop_vis, turn_index, direct_shape_turn, cover });
         }
         if has_web_image {
             self.record_web_image(i, r, radii, border_inset, effective_opacity, pinh_clip, content_clip, turn_index);
         }
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-        if self.paint.paint_rank.is_some() && !in_cache && !skip_paint && unscaled && (scale_motion == ScaleMotion::Still || moving_to_one) && !turned && cover.is_none() && self.tree.node(i).vis.cold.get().is_none_or(|c| c.growth_card.is_none()) { self.record_pixel_probe(i, raw_edges.map(|v| v * s), r, content_start); }
+        if self.paint.paint_rank.is_some() && !in_cache && !skip_paint && unscaled && (scale_motion == ScaleMotion::Still || moving_to_one) && !turned && cover.is_none() && self.tree.node(i).vis.cold.rare_extra_get().is_none_or(|e| e.growth_card.is_none()) { self.record_pixel_probe(i, raw_edges.map(|v| v * s), r, content_start); }
         (faded_slot, text_start, border_inset)
     }
 }
@@ -511,23 +520,25 @@ fn resolve_border_bottom_cold(rt: &RuntimeCore, i: usize, (o, srgb, border_repla
     let n = rt.tree.node(i);
     let store = rt.scene.store();
     let springing = store.has(n.id, P_BORDER_BOTTOM) && (store.is_animating(n.id, P_BORDER_BOTTOM) || store.is_animating(n.id, P_BORDER));
-    if n.vis.border_bottom.is_none() && !springing { return None; }
-    let rest_bot = rt.color(n.id, P_BORDER_BOTTOM, n.vis.border_bottom.unwrap_or(n.vis.border()));
+    let vis_bb = n.vis.cold.rare_extra_get().and_then(|e| e.border_bottom);
+    if vis_bb.is_none() && !springing { return None; }
+    let rest_bot = rt.color(n.id, P_BORDER_BOTTOM, vis_bb.unwrap_or_else(|| n.vis.border()));
     let b = premul(paint_tracks::replace_color(rest_bot, tracks.0, tracks.1, tracks.2).0, o, srgb);
-    ((n.vis.border_bottom.is_some() && border_replace_w < 1.0) || b != border).then_some(b)
+    ((vis_bb.is_some() && border_replace_w < 1.0) || b != border).then_some(b)
 }
 
 #[cold]
 #[inline(never)]
 fn has_visible_border_linear_cold(n: &Node, o: f32) -> bool {
-    n.vis.border_linear.as_deref().is_some_and(|rg| rg.stops.iter().fold(0.0f32, |m, &(_, c)| m.max(c.a)) * o > 0.0005)
+    n.vis.cold.rare_extra_get().and_then(|e| e.border_linear.as_deref()).is_some_and(|rg| rg.stops.iter().fold(0.0f32, |m, &(_, c)| m.max(c.a)) * o > 0.0005)
 }
 
 #[cold]
 #[inline(never)]
 fn has_inset_shadow_cold(rt: &RuntimeCore, n: &Node, stuck_k: f32) -> bool {
     let stuck: &[crate::el::Shadow] = match &n.sticky { Some(s) if stuck_k > 0.0 => &s.shadows, _ => &[] };
-    n.vis.shadows.iter().chain(stuck).any(|sh| sh.inset)
+    let shadows: &[crate::el::Shadow] = n.vis.cold.rare_get().map_or(&[][..], |r| &r.shadows[..]);
+    shadows.iter().chain(stuck).any(|sh| sh.inset)
         || rt.motion.retreating_shadows_of(n.id).iter().any(|rs| rs.shadow.inset && !rs.alpha_cast)
 }
 
@@ -565,12 +576,16 @@ fn maybe_record_direct_fill_cold(rt: &mut RuntimeCore, a: &DirectFillCheck) {
     let n = rt.tree.node(a.i);
     let node_id = n.id;
     let eligible = a.plain_flags && a.fill_alpha > 0.0005 && a.fill_replace_w == 0.0
-        && n.vis.border_width() == 0.0 && n.vis.border_dash.is_none() && n.vis.outline.is_none()
-        && n.vis.effect.is_none() && n.vis.backdrop_blur == 0.0 && n.vis.blend_mode.is_normal()
-        && n.vis.cutouts.is_empty() && n.vis.cold.get().is_none_or(|vc| vc.shader.is_none() && vc.mask.is_none())
+        && n.vis.border_width() == 0.0
+        && n.vis.cold.get().is_none_or(|c| c.hover_fill.is_none() && c.press_fill.is_none()
+            && c.rare.get().and_then(|r| r.extra.get()).is_none_or(|e| {
+                e.border_dash.is_none() && e.outline.is_none() && e.effect.is_none()
+                    && e.backdrop_blur == 0.0 && e.blend_mode.is_normal()
+                    && e.cutouts.is_empty() && e.shader.is_none() && e.mask.is_none()
+            }))
         && n.material.is_none() && n.looping.is_none() && !n.vis_flags.raise()
-        && n.above.is_none() && n.matched.is_none() && n.vis.hover_fill.is_none()
-        && n.vis.press_fill.is_none() && n.vis.hover().a == 0.0 && n.vis.press().a == 0.0
+        && n.above.is_none() && n.matched.is_none()
+        && n.vis.hover().a == 0.0 && n.vis.press().a == 0.0
         && n.focus.highlight.is_none() && n.focus.fill.is_none()
         && !rt.scene.store().is_animating(node_id, P_HOVER_C)
         && !rt.scene.store().is_animating(node_id, P_PRESS_C)
@@ -623,15 +638,20 @@ fn is_ca_caret_eligible_cold(rt: &RuntimeCore, a: &CaCaretCheck<'_>) -> bool {
     { return false; }
     let nc = rt.tree.node(a.i);
     let pc = a.pcold_buf.unwrap_or_else(|| rt.paint.inh_cold_of(a.pinh));
+    let vc = nc.vis.cold.get();
+    let vre = vc.and_then(|c| c.rare.get()).and_then(|r| r.extra.get());
     (rt.scene.store().node_time_scale(nc.id) - 1.0).abs() <= 1e-5
-        && !nc.vis_flags.cache() && pc.brightness == 1.0 && nc.vis.brightness == 1.0
-        && nc.vis.hover_brightness.is_none() && nc.vis.press_brightness.is_none()
+        && !nc.vis_flags.cache() && pc.brightness == 1.0
         && !rt.scene.store().is_animating(nc.id, P_BRIGHTNESS) && pc.blur == 0.0
-        && nc.vis.blur == 0.0 && nc.vis.backdrop_blur == 0.0 && pc.rounded.is_none()
-        && nc.vis.clip_radius.is_none() && nc.vis.clip_corners.is_none() && nc.vis.slant == 0.0
-        && !nc.vis.has_layer_affine() && nc.vis.rotate == 0.0 && !nc.vis.has_3d_static()
-        && nc.vis.blend_mode.is_normal() && nc.vis.cutouts.is_empty() && nc.vis.mask.is_none()
-        && nc.vis.motion_blur.is_none() && nc.vis.shader.is_none() && nc.vis.effect.is_none()
+        && pc.rounded.is_none() && vc.is_none_or(|c| c.clip_radius.is_none())
+        && vre.is_none_or(|e| {
+            e.brightness == 1.0 && e.hover_brightness.is_none() && e.press_brightness.is_none()
+                && e.blur == 0.0 && e.backdrop_blur == 0.0 && e.clip_corners.is_none()
+                && e.slant == 0.0 && e.rotate == 0.0 && e.blend_mode.is_normal()
+                && e.cutouts.is_empty() && e.mask.is_none() && e.motion_blur.is_none()
+                && e.shader.is_none() && e.effect.is_none()
+        })
+        && !nc.vis.has_layer_affine() && !nc.vis.has_3d_static()
         && nc.vis.resolve_color_matrix(pc.color_matrix).is_none() && rt.paint.row_mask_at(a.i) < 0.0
         && rt.scene_presented_at(a.i, nc.id).is_none_or(|pr| pr.mask.is_none())
 }

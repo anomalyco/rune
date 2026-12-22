@@ -452,28 +452,28 @@ fn snap_if_grid_f64(v: f64) -> f64 {
 #[inline]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn resolve_scroll_pose_y(
-    sctx: scene_access::SceneReadCtx<'_>,
-    id: rune_motion::NodeId,
-    exact_override: Option<rune_motion::Rect>,
-    r_exact: [f32; 4],
-    raw_edges_px: [f32; 4],
-    dxy: [f32; 2],
-    row_h: f32,
-    origin: Option<[f32; 2]>,
-    size_frac: [Option<f32>; 2],
-    local_size: [f32; 2],
-    off_d_rest: [f32; 2],
-    pinh: &Inh,
-    pinh_scale: f32,
-    pcold: &InhCold,
-    rigid_px_y: f32,
-    layer_rigid_y: Option<f32>,
-    own_sc: f32,
-    sc: f32,
-    unscaled: bool,
-    snap_disabled: bool,
-    is_flight: bool,
-    scale: f32,
+    sctx: scene_access::SceneReadCtx<'_>, id: rune_motion::NodeId, exact_override: Option<rune_motion::Rect>,
+    r_exact: [f32; 4], raw_edges_px: [f32; 4], dxy: [f32; 2], row_h: f32, origin: Option<[f32; 2]>,
+    size_frac: [Option<f32>; 2], local_size: [f32; 2], off_d_rest: [f32; 2], pinh: &Inh, pinh_scale: f32,
+    pcold: &InhCold, rigid_px_y: f32, layer_rigid_y: Option<f32>, own_sc: f32, sc: f32,
+    unscaled: bool, snap_disabled: bool, is_flight: bool, scale: f32,
+) -> ScrollPoseY {
+    let exact_hint = exact_override.map(|r| (r, f64::from(r.y), None));
+    resolve_scroll_pose_y_hint(
+        sctx, id, exact_hint, r_exact, raw_edges_px, dxy, row_h, origin, size_frac,
+        local_size, off_d_rest, pinh, pinh_scale, pcold, rigid_px_y, layer_rigid_y,
+        own_sc, sc, unscaled, snap_disabled, is_flight, scale,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_scroll_pose_y_hint(
+    sctx: scene_access::SceneReadCtx<'_>, id: rune_motion::NodeId, exact_hint: Option<(rune_motion::Rect, f64, Option<f32>)>,
+    r_exact: [f32; 4], raw_edges_px: [f32; 4], dxy: [f32; 2], row_h: f32, origin: Option<[f32; 2]>,
+    size_frac: [Option<f32>; 2], local_size: [f32; 2], off_d_rest: [f32; 2], pinh: &Inh, pinh_scale: f32,
+    pcold: &InhCold, rigid_px_y: f32, layer_rigid_y: Option<f32>, own_sc: f32, sc: f32,
+    unscaled: bool, snap_disabled: bool, is_flight: bool, scale: f32,
 ) -> ScrollPoseY {
     let want_scroll = pcold.in_scroll;
     let want_off = !snap_disabled && off_d_rest != [0.0; 2];
@@ -481,7 +481,7 @@ fn snap_if_grid_f64(v: f64) -> f64 {
         return scroll_pose_y_fallback(r_exact, raw_edges_px, off_d_rest, pcold, snap_disabled);
     }
     resolve_scroll_pose_y_active(
-        sctx, id, exact_override, r_exact, raw_edges_px, dxy, row_h, origin, size_frac,
+        sctx, id, exact_hint, r_exact, raw_edges_px, dxy, row_h, origin, size_frac,
         local_size, off_d_rest, pinh, pinh_scale, pcold, rigid_px_y, layer_rigid_y,
         own_sc, sc, unscaled, snap_disabled, want_scroll, scale,
     )
@@ -500,15 +500,15 @@ fn scroll_pose_y_fallback(r_exact: [f32; 4], raw_edges_px: [f32; 4], off_d_rest:
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn resolve_scroll_pose_y_active(
-    sctx: scene_access::SceneReadCtx<'_>, id: rune_motion::NodeId, exact_override: Option<rune_motion::Rect>,
+    sctx: scene_access::SceneReadCtx<'_>, id: rune_motion::NodeId, exact_hint: Option<(rune_motion::Rect, f64, Option<f32>)>,
     r_exact: [f32; 4], raw_edges_px: [f32; 4], dxy: [f32; 2], row_h: f32, origin: Option<[f32; 2]>,
     size_frac: [Option<f32>; 2], local_size: [f32; 2], off_d_rest: [f32; 2], pinh: &Inh, pinh_scale: f32,
     pcold: &InhCold, rigid_px_y: f32, layer_rigid_y: Option<f32>, own_sc: f32, sc: f32,
     unscaled: bool, snap_disabled: bool, want_scroll: bool, scale: f32,
 ) -> ScrollPoseY {
     let fallback = || scroll_pose_y_fallback(r_exact, raw_edges_px, off_d_rest, pcold, snap_disabled);
-    let (exact, y0_raw, scene_anchor_y) = match exact_override {
-        Some(r) => (r, f64::from(r.y), None),
+    let (exact, y0_raw, scene_anchor_y) = match exact_hint {
+        Some(h) => h,
         None => {
             let Some((exact, y0_raw, anchor_y)) = scene_access::exact_scroll_pose(sctx, id) else {
                 return fallback();
