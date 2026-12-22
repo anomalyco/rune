@@ -39,8 +39,7 @@ fn node_local_size<S: 'static>(rt: &Runtime<S>, key: &str) -> (f32, f32) {
     let n = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"));
     rt.node_size(n)

@@ -206,7 +206,6 @@ impl std::ops::DerefMut for LayoutRects {
 /// Committed-tree geometry metadata captured for one pass-0 measurement fallback session.
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct FallbackConfig {
-    pub present_len: usize,
     pub has_sticky: bool,
 }
 

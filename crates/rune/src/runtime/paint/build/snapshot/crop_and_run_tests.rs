@@ -456,8 +456,7 @@ fn span_boundary_inside_ligature_keeps_atom_color_and_single_run() {
         let layout = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .expect("ligature node by key")
             .text_layout()

@@ -685,7 +685,7 @@ fn far_side_anchor_overflow_suppresses_while_exact_max_and_start_clamp_stay_plac
     );
 
     let (zt_i, zp_i) = (node_idx(&rt, "zoom-target"), node_idx(&rt, "pop-zoomed-over"));
-    let mut nodes = c.tree.nodes.clone();
+    let mut nodes = c.tree.slots_slice().to_vec();
     let mut ov = c.tree.local_overrides.clone();
     let mut origins = c.tree.root_origins.clone();
     origins[zt_i] = [0.0, 0.0];

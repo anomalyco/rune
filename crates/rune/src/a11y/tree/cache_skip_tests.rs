@@ -543,7 +543,7 @@ fn part_b2_side_panel_toggle_skips_memo_and_retained_region_and_invalidates_on_r
     let stats_comp = rt.core().a11y_last_walk_stats();
     assert!(
         stats_comp.geom_hashed <= 35,
-        "multi-commit + prune_exited must preserve composed A11yReusedSpan skip: {stats_comp:?}"
+        "multi-commit + prune_exited must preserve composed A11yDeltaTracker skip: {stats_comp:?}"
     );
 }
 

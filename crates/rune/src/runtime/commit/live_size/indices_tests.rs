@@ -51,13 +51,18 @@ fn assert_live_size_parity<S: 'static>(rt_idx: &Runtime<S>, rt_full: &Runtime<S>
     assert_eq!(rt_idx.stats.relayouts, rt_full.stats.relayouts, "{label}: relayouts");
     let idx_present = rt_idx.core().tree.present_count();
     let full_present = rt_full.core().tree.present_count();
-    assert_eq!(idx_present, full_present, "{label}: present_len");
+    assert_eq!(idx_present, full_present, "{label}: present_count");
     assert_eq!(rt_idx.core().tree.live_len(), rt_full.core().tree.live_len(), "{label}: total nodes");
-    for i in 0..idx_present {
-        let (a, b) = (rt_idx.core().tree.node(i), rt_full.core().tree.node(i));
+    for (i, ((ia, a), (ib, b))) in rt_idx
+        .core()
+        .tree
+        .walk_present_nodes()
+        .zip(rt_full.core().tree.walk_present_nodes())
+        .enumerate()
+    {
         assert_eq!(
-            (&a.key, rt_idx.core().node_local_of(a), rt_idx.core().node_target(i), rt_idx.core().node_inset(a), a.text_epoch()),
-            (&b.key, rt_full.core().node_local_of(b), rt_full.core().node_target(i), rt_full.core().node_inset(b), b.text_epoch()),
+            (&a.key, rt_idx.core().node_local_of(a), rt_idx.core().node_target(ia), rt_idx.core().node_inset(a), a.text_epoch()),
+            (&b.key, rt_full.core().node_local_of(b), rt_full.core().node_target(ib), rt_full.core().node_inset(b), b.text_epoch()),
             "{label}: node {i} ({:?})",
             a.key
         );
@@ -244,31 +249,38 @@ fn live_size_indexed_matches_full_scan_with_exiting_nodes_and_membership_changes
     }
 
     let commit_gen = rt_idx.core().commit.commit_gen();
-    let present = &rt_idx.core().tree.nodes[..rt_idx.core().tree.present_count()];
-    assert!(present.len() >= 3);
     let mut scratch = super::LiveSizeScratch::default();
-    scratch.snapshot(present, rt_idx.core().geom(), commit_gen);
-    assert!(scratch.can_use_indices(present, commit_gen));
-    assert!(!scratch.can_use_indices(&present[..present.len() - 1], commit_gen));
-    assert!(!scratch.can_use_indices(present, commit_gen.wrapping_add(1)));
+    {
+        let tree = &rt_idx.core().tree;
+        let geom = rt_idx.core().geom();
+        assert!(tree.present_count() >= 3);
+        scratch.snapshot(tree, geom, commit_gen);
+        assert!(scratch.can_use_indices(tree, commit_gen));
+        assert!(!scratch.can_use_indices(tree, commit_gen.wrapping_add(1)));
+        assert!(!scratch.can_use_indices(&rt_full.core().tree, commit_gen));
 
-    // Same-length replacement with different boundary node IDs must also reject cached indices.
-    let head = &present[..present.len() - 1];
-    let tail = &present[1..];
-    assert_eq!(head.len(), tail.len());
-    scratch.snapshot(head, rt_idx.core().geom(), commit_gen);
-    assert!(scratch.can_use_indices(head, commit_gen));
-    assert!(!scratch.can_use_indices(tail, commit_gen));
+        // Subtree stamp must reject shifted subroot, commit_gen bumps, and distinct backing trees.
+        let sub = tree.walk_present().nth(1).unwrap();
+        let alt = tree.walk_present().nth(2).unwrap();
+        scratch.snapshot_subtree(tree, geom, sub, commit_gen);
+        assert!(scratch.can_use_subtree_indices(tree, sub, commit_gen));
+        assert!(!scratch.can_use_subtree_indices(tree, alt, commit_gen));
+        assert!(!scratch.can_use_subtree_indices(tree, sub, commit_gen.wrapping_add(1)));
+        assert!(!scratch.can_use_subtree_indices(&rt_full.core().tree, sub, commit_gen));
+    }
 
-    // Subtree stamp must reject shifted subroot, commit_gen bumps, and same-length replacements.
-    let sub = &present[1..present.len() - 1];
-    let alt = &present[2..];
-    assert_eq!(sub.len(), alt.len());
-    scratch.snapshot_subtree(present, sub, rt_idx.core().geom(), 1, commit_gen);
-    assert!(scratch.can_use_subtree_indices(sub, 1, commit_gen));
-    assert!(!scratch.can_use_subtree_indices(sub, 2, commit_gen));
-    assert!(!scratch.can_use_subtree_indices(sub, 1, commit_gen.wrapping_add(1)));
-    assert!(!scratch.can_use_subtree_indices(alt, 1, commit_gen));
+    // Same-buffer boundary node ID mutations and slot_cap changes must also reject cached indices.
+    scratch.snapshot(&rt_idx.core().tree, rt_idx.core().geom(), commit_gen);
+    let root = rt_idx.core().tree.root_slot().unwrap();
+    let orig_root_id = rt_idx.core().tree.node(root).id;
+    rt_idx.core_mut().tree.node_mut(root).id =
+        rune_motion::NodeId(orig_root_id.0.wrapping_add(1));
+    assert!(!scratch.can_use_indices(&rt_idx.core().tree, commit_gen));
+    rt_idx.core_mut().tree.node_mut(root).id = orig_root_id;
+    assert!(scratch.can_use_indices(&rt_idx.core().tree, commit_gen));
+    let new_cap = rt_idx.core().tree.slot_cap() - 1;
+    rt_idx.core_mut().tree.truncate_slots_for_test(new_cap);
+    assert!(!scratch.can_use_indices(&rt_idx.core().tree, commit_gen));
 }
 
 #[test]
@@ -308,16 +320,15 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
         assert_eq!(rt_idx.stats.commits, commits0, "stale-epoch drag w={w}: 0 commits");
         assert_live_size_parity(&rt_idx, &rt_full, &format!("stale-epoch drag w={w}"));
     }
-    let idx_present = rt_idx.core().tree.present_count();
-    let present = &rt_idx.core().tree.nodes[..idx_present];
-    for n in present {
+    let tree = &rt_idx.core().tree;
+    for n in tree.iter_present_nodes() {
         if n.has_text() {
             assert_eq!(n.text_epoch(), rt_idx.text.text_epoch(), "text node refreshed to current epoch");
         }
     }
     let mut sc = super::LiveSizeScratch::default();
-    sc.snapshot(present, rt_idx.core().geom(), rt_idx.core().commit.commit_gen());
-    let both_idx = present.iter().position(|n| n.key.as_deref() == Some("text_and_fit")).unwrap();
+    sc.snapshot(tree, rt_idx.core().geom(), rt_idx.core().commit.commit_gen());
+    let both_idx = tree.find_present_slot(|n| n.key.as_deref() == Some("text_and_fit")).unwrap();
     assert!(sc.aspect_fit_nodes.contains(&both_idx) && sc.text_nodes.contains(&both_idx));
 
     // Phase B: mid-pass font-epoch bump DURING `live_size` must execute the retry merge
@@ -400,18 +411,17 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
 
     // Directly verify the indexed merge resets fitted `aspect_fit` style on the shared
     // `text_and_fit` node identically to the full-tree fallback.
-    let present = rt_idx.core().tree.present_count();
     let both_taffy_idx = node_by_key(&rt_idx, "text_and_fit").taffy;
     let both_taffy_full = node_by_key(&rt_full, "text_and_fit").taffy;
     assert_eq!(rt_idx.core().commit.layout.style(both_taffy_idx).flex_grow(), 0.0);
     assert_eq!(rt_full.core().commit.layout.style(both_taffy_full).flex_grow(), 0.0);
     let mut sc_merge = super::LiveSizeScratch::default();
-    sc_merge.snapshot(&rt_idx.core().tree.nodes[..present], rt_idx.core().geom(), rt_idx.core().commit.commit_gen());
+    sc_merge.snapshot(&rt_idx.core().tree, rt_idx.core().geom(), rt_idx.core().commit.commit_gen());
     {
         let core = rt_idx.core_mut();
         super::reset_aspect_fit_and_mark_text_dirty(
             &mut core.commit.layout,
-            &core.tree.nodes[..present],
+            &core.tree,
             Some((sc_merge.aspect_fit_nodes.as_slice(), sc_merge.text_nodes.as_slice())),
         );
     }
@@ -419,7 +429,7 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
         let core = rt_full.core_mut();
         super::reset_aspect_fit_and_mark_text_dirty(
             &mut core.commit.layout,
-            &core.tree.nodes[..present],
+            &core.tree,
             None,
         );
     }
@@ -548,10 +558,14 @@ fn assert_bitwise_geometry_and_index<S: 'static>(
     let (ca, cb) = (rt_a.core(), rt_b.core());
     let pa = ca.tree.present_count();
     let pb = cb.tree.present_count();
-    assert_eq!(pa, pb, "{label}: present_len");
+    assert_eq!(pa, pb, "{label}: present_count");
     assert_eq!(ca.tree.live_len(), cb.tree.live_len(), "{label}: total nodes");
-    for i in 0..pa {
-        let (na, nb) = (ca.tree.node(i), cb.tree.node(i));
+    for (i, ((ia, na), (ib, nb))) in ca
+        .tree
+        .walk_present_nodes()
+        .zip(cb.tree.walk_present_nodes())
+        .enumerate()
+    {
         let (la, lb) = (ca.node_local_of(na), cb.node_local_of(nb));
         assert_eq!(
             [la.x.to_bits(), la.y.to_bits(), la.w.to_bits(), la.h.to_bits()],
@@ -560,8 +574,8 @@ fn assert_bitwise_geometry_and_index<S: 'static>(
             na.key
         );
         assert_eq!(
-            ca.node_target(i).map(f32::to_bits),
-            cb.node_target(i).map(f32::to_bits),
+            ca.node_target(ia).map(f32::to_bits),
+            cb.node_target(ib).map(f32::to_bits),
             "{label}: target bits at node {i} ({:?})",
             na.key
         );
@@ -855,11 +869,10 @@ fn live_width_cached_ticks_match_fresh_runtime_and_truncated_inline_chip() {
 
     // Verify `can_use_indices_for_gen` rejects bumped `nodes_gen` and `end_pass(false, ..)` clears.
     let core = rt_idx.core();
-    let present = &core.tree.nodes[..core.tree.present_count()];
     let cg = core.commit.commit_gen();
     let ng = core.tree.nodes_gen();
-    assert!(core.frame.live_size_scratch.can_use_indices_for_gen(present, cg, ng));
-    assert!(!core.frame.live_size_scratch.can_use_indices_for_gen(present, cg, ng.wrapping_add(1)));
+    assert!(core.frame.live_size_scratch.can_use_indices_for_gen(&core.tree, cg, ng));
+    assert!(!core.frame.live_size_scratch.can_use_indices_for_gen(&core.tree, cg, ng.wrapping_add(1)));
     rt_idx.core_mut().frame.live_size_scratch.end_pass(false, false, 0, false, false, 0);
     assert!(rt_idx.core().frame.live_size_scratch.text_nodes.is_empty());
 }
@@ -921,12 +934,12 @@ fn eager_scroll_cull_mutation_gen_gates_live_size_prev_reuse() {
     assert_eq!(cull.mutation_gen(), 1);
     {
         let core = rt_idx.core();
-        let present = core.tree.present_count();
-        cull.prune_for_nodes(&core.tree.node_index, &core.tree.nodes, present);
+        cull.prune_for_tree(&core.tree);
         assert_eq!(cull.mutation_gen(), 1);
-        cull.prune_for_nodes(&core.tree.node_index, &core.tree.nodes, 0);
+        let empty = crate::runtime::types::TreeState::new();
+        cull.prune_for_tree(&empty);
         assert_eq!(cull.mutation_gen(), 2);
-        cull.prune_for_nodes(&core.tree.node_index, &core.tree.nodes, 0);
+        cull.prune_for_tree(&empty);
         assert_eq!(cull.mutation_gen(), 2);
     }
     cull.set(rt_idx.core().commit.eager_scroll_cull.viewports().to_vec());

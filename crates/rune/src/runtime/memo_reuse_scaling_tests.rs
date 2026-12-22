@@ -26,7 +26,6 @@ fn test_inherited() -> InheritedFlatten {
 fn stub_node(id: u64) -> Node {
     let mut flags = types::NodeFlags::default();
     flags.set(types::NodeFlags::IN_FLOW, true);
-    flags.set(types::NodeFlags::MOVED_STUB, true);
     Node {
         id: NodeId(id),
         path: types::NodePath::empty(),
@@ -46,98 +45,114 @@ fn stub_node(id: u64) -> Node {
     }
 }
 
-fn flat_entry(start: usize, len: usize, nodes: &[Node]) -> FlattenedMemo {
+fn flat_entry(root_slot: usize, node_count: usize, tree: &types::TreeState) -> FlattenedMemo {
     FlattenedMemo {
-        start,
-        len,
-        root_id: nodes[start].id,
-        last_id: nodes[start + len - 1].id,
+        root_slot,
+        node_count,
+        root_id: tree.node(root_slot).id,
         inherited: test_inherited(),
         hover_within: None,
-        flags: FlattenedMemo::slice_flags(&nodes[start..start + len]),
+        flags: FlattenedMemo::subtree_flags(tree, root_slot),
     }
 }
 
+fn single_node_flags(node: Node) -> u8 {
+    let mut tree = types::TreeState::new();
+    let slot = tree.push_node_for_test(node);
+    tree.sync_topo();
+    FlattenedMemo::subtree_flags(&tree, slot)
+}
+
 #[test]
-fn commit_flattened_rebases_reordered_shifted_path_rebased_nested_and_drops_uncovered() {
-    // Old nodes: 0..20 (ids 100..120).
-    let old_nodes: Vec<Node> = (0..20).map(|i| stub_node(100 + i as u64)).collect();
-    // New nodes: 0..24 (ids 200..224) so path-rebased spans get distinct root/last ids.
-    let new_nodes: Vec<Node> = (0..24).map(|i| stub_node(200 + i as u64)).collect();
+fn commit_flattened_retains_present_matching_roots_refreshes_lists_and_drops_stale() {
+    let mut tree = types::TreeState::new();
+    for i in 0..24usize {
+        let mut n = stub_node(100 + i as u64);
+        n.taffy = SlotId(i as u32);
+        let parent = match i {
+            0 => None,
+            2 | 3 => Some(1),
+            5 | 6 => Some(4),
+            19 => Some(18),
+            21 | 22 => Some(20),
+            _ => Some(0),
+        };
+        n.set_parent(parent);
+        if i == 4 || i == 20 {
+            n.flags.set(types::NodeFlags::VIRTUAL_LIST, true);
+        }
+        tree.push_node_for_test(n);
+    }
+    tree.sync_topo();
 
     let mut cache = MemoReuseCache::default();
-    // 1: unmoved same_path span [1..4) -> [1..4)
-    cache.flattened.insert(1, flat_entry(1, 3, &old_nodes));
-    // 2: nested memo inside span [1..4): [2..4) -> [2..4)
-    cache.flattened.insert(2, flat_entry(2, 2, &old_nodes));
-    // 3: shifted same_path span [10..14) -> [6..10) (reordered before [4..8) in reused vec!)
-    cache.flattened.insert(3, flat_entry(10, 4, &old_nodes));
-    // 4: nested virtual list inside [10..14): [11..13) -> [7..9)
-    cache.flattened_lists.insert(4, flat_entry(11, 2, &old_nodes));
-    // 5: path-rebased span [4..8) -> [12..16), same_path = false (must refresh root_id & last_id)
-    cache.flattened.insert(5, flat_entry(4, 4, &old_nodes));
-    // 6: nested virtual list inside path-rebased span [4..8): [5..7) -> [13..15)
-    cache.flattened_lists.insert(6, flat_entry(5, 2, &old_nodes));
-    // 7: uncovered memo in gap [8..10) -> must be dropped
-    cache.flattened.insert(7, flat_entry(8, 2, &old_nodes));
-    // 8: memo spanning across two adjacent reused spans [1..4) and [4..8) -> must NOT match!
-    cache.flattened.insert(8, flat_entry(1, 7, &old_nodes));
-    // 9: list outside all spans [15..18) -> must be dropped
-    cache.flattened_lists.insert(9, flat_entry(15, 3, &old_nodes));
+    // 1: present memo at slot 1 (3 nodes: 1, 2, 3) -> survives.
+    cache.flattened.insert(1, flat_entry(1, 3, &tree));
+    // 2: nested memo at slot 2 (1 node) -> survives.
+    cache.flattened.insert(2, flat_entry(2, 1, &tree));
+    // 4: virtual list at slot 4 seeded with stale node_count = 1 -> refreshed to 3 (4, 5, 6).
+    let mut list4 = flat_entry(4, 1, &tree);
+    list4.node_count = 1;
+    cache.flattened_lists.insert(4, list4);
+    // 7: memo whose root NodeId changes before commit -> dropped.
+    cache.flattened.insert(7, flat_entry(7, 1, &tree));
+    // 8: memo whose root slot is marked exiting -> dropped.
+    cache.flattened.insert(8, flat_entry(8, 1, &tree));
+    // 9: list entry whose root lacks VIRTUAL_LIST flag -> dropped.
+    cache.flattened_lists.insert(9, flat_entry(9, 1, &tree));
+    // 10: memo marked REBUILT and present in delta.updated -> dropped by evict_rebuilt_roots.
+    cache.flattened.insert(10, flat_entry(10, 1, &tree));
+    // 11: out-of-bounds root_slot -> dropped.
+    cache.flattened.insert(11, FlattenedMemo { root_slot: 999, ..flat_entry(1, 1, &tree) });
 
-    // Deliberately pass reused spans out of old_start order, plus a defensive zero-len span.
-    let reused = vec![
-        ReusedSpan { new_start: 6, old_start: 10, len: 4, same_path: true, moved: true },
-        ReusedSpan { new_start: 0, old_start: 4, len: 0, same_path: true, moved: false },
-        ReusedSpan { new_start: 12, old_start: 4, len: 4, same_path: false, moved: false },
-        ReusedSpan { new_start: 1, old_start: 1, len: 3, same_path: true, moved: true },
-    ];
+    tree.node_mut(7).id = NodeId(999);
+    tree.set_slot_exiting_for_test(8, true);
+    tree.sync_topo();
+    tree.node_mut(10).flags.set(types::NodeFlags::REBUILT, true);
+    let mut delta = types::CommitDelta::default();
+    delta.updated.push(10);
+
     let pending = vec![
-        PendingFlat { target: FlatTarget::Memo(20), start: 18, len: 2, inherited: test_inherited(), hover_within: None },
-        PendingFlat { target: FlatTarget::List(21), start: 20, len: 3, inherited: test_inherited(), hover_within: None },
+        PendingFlat {
+            target: FlatTarget::Memo(20),
+            root_slot: 18,
+            sibling_roots: rune_core::SmallVec::new(),
+            node_count: 2,
+            inherited: test_inherited(),
+            hover_within: None,
+        },
+        PendingFlat {
+            target: FlatTarget::List(21),
+            root_slot: 20,
+            sibling_roots: rune_core::SmallVec::new(),
+            node_count: 3,
+            inherited: test_inherited(),
+            hover_within: None,
+        },
     ];
 
-    cache.commit_flattened(&new_nodes, new_nodes.len(), Some(pending), reused);
+    cache.evict_rebuilt_roots(&tree, &delta);
+    cache.commit_flattened(&tree, Some(pending));
 
-    // Unmoved same_path retains original ids and start.
-    assert_eq!(cache.flattened[&1].start, 1);
-    assert_eq!(cache.flattened[&1].root_id, NodeId(101));
-    assert_eq!(cache.flattened[&1].last_id, NodeId(103));
-    assert_eq!(cache.flattened[&2].start, 2);
-    assert_eq!(cache.flattened[&2].root_id, NodeId(102));
-
-    // Shifted same_path updates start only, preserving original ids.
-    assert_eq!(cache.flattened[&3].start, 6);
-    assert_eq!(cache.flattened[&3].root_id, NodeId(110));
-    assert_eq!(cache.flattened[&3].last_id, NodeId(113));
-    assert_eq!(cache.flattened_lists[&4].start, 7);
-    assert_eq!(cache.flattened_lists[&4].root_id, NodeId(111));
-    assert_eq!(cache.flattened_lists[&4].last_id, NodeId(112));
-
-    // Path-rebased (!same_path) updates start AND refreshes root_id/last_id from new_nodes.
-    assert_eq!(cache.flattened[&5].start, 12);
-    assert_eq!(cache.flattened[&5].root_id, NodeId(212));
-    assert_eq!(cache.flattened[&5].last_id, NodeId(215));
-    assert_eq!(cache.flattened_lists[&6].start, 13);
-    assert_eq!(cache.flattened_lists[&6].root_id, NodeId(213));
-    assert_eq!(cache.flattened_lists[&6].last_id, NodeId(214));
-
-    // Uncovered and cross-span entries are dropped.
+    assert_eq!((cache.flattened[&1].root_slot, cache.flattened[&1].node_count, cache.flattened[&1].root_id), (1, 3, NodeId(101)));
+    assert_eq!((cache.flattened[&2].root_slot, cache.flattened[&2].node_count, cache.flattened[&2].root_id), (2, 1, NodeId(102)));
+    assert_eq!((cache.flattened_lists[&4].root_slot, cache.flattened_lists[&4].node_count, cache.flattened_lists[&4].root_id), (4, 3, NodeId(104)));
     assert!(!cache.flattened.contains_key(&7));
     assert!(!cache.flattened.contains_key(&8));
     assert!(!cache.flattened_lists.contains_key(&9));
+    assert!(!cache.flattened.contains_key(&10));
+    assert!(!cache.flattened.contains_key(&11));
+    assert_eq!((cache.flattened[&20].root_slot, cache.flattened[&20].node_count, cache.flattened[&20].root_id), (18, 2, NodeId(118)));
+    assert_eq!((cache.flattened_lists[&21].root_slot, cache.flattened_lists[&21].node_count, cache.flattened_lists[&21].root_id), (20, 3, NodeId(120)));
 
-    // Newly pending entries are installed.
-    assert_eq!(cache.flattened[&20].start, 18);
-    assert_eq!(cache.flattened[&20].root_id, NodeId(218));
-    assert_eq!(cache.flattened_lists[&21].start, 20);
-    assert_eq!(cache.flattened_lists[&21].last_id, NodeId(222));
+    // `None` pending (relayout in place) preserves all cached entries untouched.
+    cache.commit_flattened(&tree, None);
+    assert_eq!(cache.flattened.len(), 3);
+    assert_eq!(cache.flattened_lists.len(), 2);
 
-    // Empty reused clears all existing flattened entries while keeping pending.
-    let pending2 = vec![PendingFlat { target: FlatTarget::Memo(30), start: 0, len: 1, inherited: test_inherited(), hover_within: None }];
-    cache.commit_flattened(&new_nodes, new_nodes.len(), Some(pending2), Vec::new());
-    assert_eq!(cache.flattened.len(), 1);
-    assert!(cache.flattened.contains_key(&30));
+    // Committing against an empty tree drops all stale entries.
+    cache.commit_flattened(&types::TreeState::new(), Some(Vec::new()));
+    assert!(cache.flattened.is_empty());
     assert!(cache.flattened_lists.is_empty());
 }
 
@@ -145,31 +160,42 @@ fn commit_flattened_rebases_reordered_shifted_path_rebased_nested_and_drops_unco
 fn commit_flattened_scales_near_linearly_for_large_span_counts() {
     fn bench_once(n: usize) -> std::time::Duration {
         let total = 1 + n * 2;
-        let nodes: Vec<Node> = (0..total).map(|i| stub_node(i as u64 + 1)).collect();
+        let mut tree = types::TreeState::new();
+        tree.reserve_slots_exact_for_test(total);
+        for i in 0..total {
+            let mut node = stub_node(i as u64 + 1);
+            node.taffy = SlotId(i as u32);
+            let parent = if i == 0 { None } else if i % 2 == 1 { Some(0) } else { Some(i - 1) };
+            node.set_parent(parent);
+            tree.push_node_for_test(node);
+        }
+        tree.sync_topo();
         let mut cache = MemoReuseCache::default();
         for i in 0..n {
-            let start = 1 + i * 2;
-            cache.flattened.insert(i as u64 + 1, flat_entry(start, 2, &nodes));
+            let root_slot = 1 + i * 2;
+            cache.flattened.insert(i as u64 + 1, FlattenedMemo {
+                root_slot,
+                node_count: 2,
+                root_id: tree.node(root_slot).id,
+                inherited: test_inherited(),
+                hover_within: None,
+                flags: 0,
+            });
         }
-        // Simulate 1 rebuilt row in the middle; all other n - 1 rows reused.
+        // Simulate 1 rebuilt row in the middle; all other n - 1 rows stay untouched.
         let changed = n / 2;
-        let mut reused = Vec::with_capacity(n - 1);
-        for i in 0..n {
-            if i == changed {
-                continue;
-            }
-            let start = 1 + i * 2;
-            reused.push(ReusedSpan { new_start: start, old_start: start, len: 2, same_path: true, moved: true });
-        }
+        let changed_slot = 1 + changed * 2;
+        tree.node_mut(changed_slot).id = NodeId((total + 100) as u64);
         let pending = vec![PendingFlat {
             target: FlatTarget::Memo((n + 10) as u64),
-            start: 1 + changed * 2,
-            len: 2,
+            root_slot: changed_slot,
+            sibling_roots: rune_core::SmallVec::new(),
+            node_count: 2,
             inherited: test_inherited(),
             hover_within: None,
         }];
         let t0 = crate::time::now();
-        cache.commit_flattened(&nodes, nodes.len(), Some(pending), reused);
+        cache.commit_flattened(&tree, Some(pending));
         let elapsed = t0.elapsed();
         assert_eq!(cache.flattened.len(), n);
         assert!(!cache.flattened.contains_key(&(changed as u64 + 1)));
@@ -284,160 +310,6 @@ fn many_memo_rows_keep_flattened_entries_across_single_row_updates() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.commit.memo_builds() - builds_before, 1);
     assert_eq!(rt.core().commit.memo_reuse.flattened.len(), N);
-}
-
-#[test]
-fn clean_apply_spans_emits_maximal_subruns_around_group_fade_matched_and_looping() {
-    fn view(_: &(), _: &mut Cx<()>) -> El {
-        col().w_full().h_full().child(memo("sidebar", 0u32, || {
-            col().w_full().children([
-                el().key("c0").size(20.0, 10.0),
-                el().key("c1").size(20.0, 10.0),
-                el().key("fade").size(20.0, 10.0).group_opacity(0.0, 1.0),
-                el().key("c3").size(20.0, 10.0),
-                el().key("match").size(20.0, 10.0).matched("pill"),
-                el().key("c5").size(20.0, 10.0),
-                el().key("c6").size(20.0, 10.0),
-                el().key("spin").size(20.0, 10.0).looping(crate::LoopSpec::rotation(1.0)),
-                el().key("c8").size(20.0, 10.0),
-            ])
-        }))
-    }
-
-    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
-    rt.frame(0.0);
-    let idx_of = |key: &str| rt.core().tree.find_slot(|n| n.key.as_deref() == Some(key)).expect(key);
-    let sb = idx_of("sidebar");
-    let fade = idx_of("fade");
-    let matched = idx_of("match");
-    let spin = idx_of("spin");
-    let span_len = rt.core().tree.live_len() - sb;
-    assert_eq!(span_len, 10);
-
-    // Ensure `old.group_fade` is active on `fade` regardless of hover state.
-    rt.core_mut().tree.node_mut(fade).set_group_fade(true);
-    let nodes = rt.core().tree.nodes.clone();
-    let reused = [ReusedSpan { new_start: sb, old_start: sb, len: span_len, same_path: true, moved: false }];
-    let empty_live = HashMap::default();
-    let mut out = Vec::new();
-    {
-        let core = rt.core();
-        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &nodes, core.geom(), &reused, true, |_| 0.0, &mut out);
-    }
-    let ranges: Vec<(usize, usize)> = out.iter().map(|s| (s.new_start, s.new_start + s.len)).collect();
-    assert_eq!(
-        ranges,
-        vec![
-            (sb, fade),
-            (fade + 1, matched),
-            (matched + 1, spin),
-            (spin + 1, sb + span_len),
-        ],
-        "clean_apply_spans must split around group_fade, matched, and looping instead of dropping the whole span",
-    );
-    for s in &out {
-        assert_eq!(s.new_start, s.old_start);
-    }
-    assert!(!is_in_clean_spans(&out, fade));
-    assert!(!is_in_clean_spans(&out, matched));
-    assert!(!is_in_clean_spans(&out, spin));
-    assert!(is_in_clean_spans(&out, sb));
-    assert!(is_in_clean_spans(&out, sb + 1));
-    assert!(is_in_clean_spans(&out, sb + span_len - 1));
-
-    // When the span root itself is unclean, interior clean sub-runs still survive.
-    let mut dirty_root_nodes = nodes.clone();
-    let sb_r = rt.core().node_local(sb);
-    let mut dirty_ov = HashMap::default();
-    types::set_local_override(&mut dirty_ov, &mut dirty_root_nodes[sb], MRect::new(sb_r.x + 5.0, sb_r.y, sb_r.w, sb_r.h));
-    {
-        let core = rt.core();
-        let dg = types::NodeGeom::with_overrides(&core.commit.layout, &dirty_ov);
-        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &dirty_root_nodes, dg, &reused, true, |_| 0.0, &mut out);
-    }
-    let ranges: Vec<(usize, usize)> = out.iter().map(|s| (s.new_start, s.new_start + s.len)).collect();
-    assert_eq!(
-        ranges,
-        vec![
-            (sb + 1, fade),
-            (fade + 1, matched),
-            (matched + 1, spin),
-            (spin + 1, sb + span_len),
-        ],
-    );
-}
-
-#[test]
-fn clean_apply_spans_respects_snaps_first_child_flights_and_live_rows() {
-    fn view(_: &(), _: &mut Cx<()>) -> El {
-        col().w_full().h_full().child(memo("panel", 0u32, || {
-            col().w_full().children([
-                el().key("first").size(20.0, 10.0),
-                el().key("second").size(20.0, 10.0),
-                el().key("third").size(20.0, 10.0),
-            ])
-        }))
-    }
-
-    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
-    rt.frame(0.0);
-    let p = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("panel")).unwrap();
-    let len = rt.core().tree.live_len() - p;
-    assert_eq!(len, 4);
-    let reused = [ReusedSpan { new_start: p, old_start: p, len, same_path: true, moved: false }];
-    let empty_live = HashMap::default();
-    let mut out = Vec::new();
-
-    // 1. Live row entry must stay unskipped so `apply` sets `live_row` for unclean descendants.
-    let mut live_rows = HashMap::default();
-    live_rows.insert(rt.core().tree.node(p).id, row_reorder::LiveRow { ink: true, shift: Some(0.0), joins: false });
-    let nodes = rt.core().tree.nodes.clone();
-    {
-        let core = rt.core();
-        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &live_rows, &nodes, core.geom(), &reused, true, |_| 0.0, &mut out);
-    }
-    assert_eq!(out.iter().map(|s| (s.new_start, s.len)).collect::<Vec<_>>(), vec![(p + 1, 3)]);
-
-    // 2. Resting first `RowLayout::Snaps` child with `group_fade` still allows skipping later siblings.
-    rt.core_mut().tree.node_mut(p + 1).set_group_fade(true);
-    let mut snaps_nodes = rt.core().tree.nodes.clone();
-    for k in 1..len {
-        snaps_nodes[p + k].set_in_row(RowLayout::Snaps);
-    }
-    {
-        let core = rt.core();
-        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &snaps_nodes, core.geom(), &reused, true, |_| 0.0, &mut out);
-    }
-    assert_eq!(
-        out.iter().map(|s| (s.new_start, s.len)).collect::<Vec<_>>(),
-        vec![(p, 1), (p + 2, 2)],
-    );
-
-    // 3. Un-resting first `RowLayout::Snaps` child stops skipping remaining siblings in the span
-    //    so `top_moved[p]` -> `slide_with_row` runs on them.
-    rt.core_mut().tree.node_mut(p + 1).set_group_fade(false);
-    let sn_r = rt.core().node_local(p + 1);
-    let mut sn_ov = HashMap::default();
-    types::set_local_override(&mut sn_ov, &mut snaps_nodes[p + 1], MRect::new(sn_r.x, sn_r.y + 12.0, sn_r.w, sn_r.h));
-    {
-        let core = rt.core();
-        let sg = types::NodeGeom::with_overrides(&core.commit.layout, &sn_ov);
-        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &snaps_nodes, sg, &reused, true, |_| 0.0, &mut out);
-    }
-    assert_eq!(
-        out.iter().map(|s| (s.new_start, s.len)).collect::<Vec<_>>(),
-        vec![(p, 1)],
-    );
-
-    // 4. Active matched flight inside the span prevents skipping its ancestors (`slid` propagation).
-    let flying_id = rt.core().tree.node(p + 2).id;
-    let flying_rect = rt.core().node_local(p + 2);
-    rt.core_mut().motion.flying.push((flying_id, flying_rect));
-    {
-        let core = rt.core();
-        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &nodes, core.geom(), &reused, true, |_| 0.0, &mut out);
-    }
-    assert!(out.is_empty(), "span holding a flying node must not skip ancestors");
 }
 
 #[test]
@@ -605,18 +477,17 @@ fn memo_with_input_moves_non_input_siblings_clones_input_and_restores_on_discard
     rt.update(|s, _| s.badge += 1);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.commit.memo_builds(), builds0, "composer memo must be reused");
-    assert_eq!(rt.core().commit.memo_reuse.flattened.len(), 1, "single ReusedSpan keeps memo cached");
+    assert_eq!(rt.core().commit.memo_reuse.flattened.len(), 1, "memo stays cached");
     assert_eq!(path_ptr(&rt, "composer"), ptr_wrap, "memo root moved without cloning path");
     assert_eq!(path_ptr(&rt, "sib-before"), ptr_before, "leading non-input sibling moved");
     assert_eq!(path_ptr(&rt, "chip-5"), ptr_chip, "interior non-input sibling moved");
     assert_eq!(path_ptr(&rt, "sib-after"), ptr_after, "trailing non-input sibling moved");
     assert_eq!(epoch_of(&rt, "sib-before"), ep_before);
     assert_eq!(epoch_of(&rt, "sib-after"), ep_after);
-    assert_ne!(epoch_of(&rt, "field"), ep_field0, "cloned input node bumps paint epoch");
-    assert!(rt.tree.iter_nodes().all(|n| !n.is_moved_stub()));
+    assert_ne!(epoch_of(&rt, "field"), ep_field0, "rebuilt input node bumps paint epoch");
 
     // 2. Direct layout-read change forces `settle_layout_reads` -> `discard_measured` ->
-    //    `restore_moved_nodes` -> re-measure on the mixed span (moved siblings + cloned input).
+    //    `rollback_undo` -> re-measure on the mixed subtree (reused siblings + input).
     let ep_field1 = epoch_of(&rt, "field");
     rt.update(|s, _| s.header_h = 48.0);
     rt.frame(1.0 / 60.0);
@@ -627,69 +498,41 @@ fn memo_with_input_moves_non_input_siblings_clones_input_and_restores_on_discard
     assert_eq!(path_ptr(&rt, "chip-5"), ptr_chip, "interior sibling restored and re-moved");
     assert_eq!(path_ptr(&rt, "sib-after"), ptr_after, "trailing sibling restored and re-moved");
     assert_ne!(epoch_of(&rt, "field"), ep_field1);
-    assert!(rt.tree.iter_nodes().all(|n| !n.is_moved_stub()));
     let field = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("field")).unwrap();
     assert!(field.input.as_ref().is_some_and(|i| i.edit.focused && i.edit.text == "hello"));
 
-    // 3. Explicit `restore_moved_nodes` rollback check on a raw mixed span leaves `old_nodes` intact.
-    let mut old_nodes = rt.tree.nodes.clone();
-    let span_start = old_nodes.iter().position(|n| n.key.as_deref() == Some("composer")).unwrap();
-    let span_end = old_nodes.iter().position(|n| n.key.as_deref() == Some("sib-after")).unwrap() + 1;
-    let span_len = span_end - span_start;
-    let input_rel = old_nodes[span_start..span_start + span_len]
-        .iter()
-        .position(|n| n.input.is_some())
-        .unwrap();
-    let old_input_epoch = old_nodes[span_start + input_rel].epoch;
-    let old_sib_ptr = old_nodes[span_start + 1].path.as_ptr() as usize;
-    let mut new_nodes = Vec::with_capacity(span_len);
-    for k in 0..span_len {
-        let slot = &mut old_nodes[span_start + k];
-        if slot.input.is_some() {
-            let mut copy = slot.clone();
-            copy.epoch = copy.epoch.wrapping_add(99);
-            new_nodes.push(copy);
-        } else {
-            new_nodes.push(Node::take_moved(slot));
-        }
-    }
-    assert!(old_nodes[span_start + 1].is_moved_stub());
-    assert!(!old_nodes[span_start + input_rel].is_moved_stub());
-    let span = [ReusedSpan { new_start: 0, old_start: span_start, len: span_len, same_path: true, moved: false }];
-    restore_moved_nodes(&mut old_nodes, &mut new_nodes, rt.geom(), rt.geom(), &span, &mut Default::default());
-    assert!(old_nodes[span_start..span_start + span_len].iter().all(|n| !n.is_moved_stub()));
-    assert_eq!(old_nodes[span_start + 1].path.as_ptr() as usize, old_sib_ptr);
-    assert_eq!(old_nodes[span_start + input_rel].epoch, old_input_epoch, "cloned input kept intact in old_nodes");
+    // 3. Explicit `rollback_undo` check restores the mutated input epoch while leaving sibling intact.
+    let field_slot = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("field")).unwrap();
+    let old_input_epoch = rt.core().tree.node(field_slot).epoch;
+    let mut undo = types::CommitUndo::default();
+    let tree = &mut rt.core_mut().tree;
+    tree.save_commit_scalars(&mut undo);
+    tree.record_node_mutation(field_slot, &mut undo, None);
+    tree.node_mut(field_slot).epoch = old_input_epoch.wrapping_add(99);
+    tree.rollback_undo(&mut undo);
+    assert_eq!(tree.node(field_slot).epoch, old_input_epoch, "rollback_undo restores input epoch");
+    assert_eq!(path_ptr(&rt, "sib-before"), ptr_before, "untouched sibling path stays intact");
 }
 
 #[test]
 fn flattened_memo_capability_flags_match_slice_contents_and_pixel_aspect_invalidation() {
     use crate::{Pixels, TextEdit, TextStyle, text_input};
 
-    // 1. Unit-level check on synthetic slices for all four flag bits.
+    // 1. Unit-level check on synthetic single-node subtrees for all four flag bits.
     let plain = stub_node(1);
-    assert_eq!(FlattenedMemo::slice_flags(std::slice::from_ref(&plain)), 0);
+    assert_eq!(single_node_flags(plain), 0);
 
     let mut overflow = stub_node(2);
     overflow.motion_idx = types::NodeTables::OVERFLOW;
-    assert_eq!(
-        FlattenedMemo::slice_flags(std::slice::from_ref(&overflow)),
-        FlattenedMemo::HAS_OVERFLOW
-    );
+    assert_eq!(single_node_flags(overflow), FlattenedMemo::HAS_OVERFLOW);
 
     let mut sec = stub_node(3);
     sec.cold_mut().a11y.secure = true;
-    assert_eq!(
-        FlattenedMemo::slice_flags(std::slice::from_ref(&sec)),
-        FlattenedMemo::HAS_SECURE
-    );
+    assert_eq!(single_node_flags(sec), FlattenedMemo::HAS_SECURE);
 
     let mut pa = stub_node(4);
     pa.cold_mut().rare_mut().pixel_aspect = Some(16.0 / 9.0);
-    assert_eq!(
-        FlattenedMemo::slice_flags(std::slice::from_ref(&pa)),
-        FlattenedMemo::HAS_PIXEL_ASPECT
-    );
+    assert_eq!(single_node_flags(pa), FlattenedMemo::HAS_PIXEL_ASPECT);
 
     // 2. Live Runtime memos: plain (0), input (HAS_INPUT), and pixel-aspect (HAS_PIXEL_ASPECT).
     struct State {
@@ -729,8 +572,8 @@ fn flattened_memo_capability_flags_match_slice_contents_and_pixel_aspect_invalid
     let mut saw_input = false;
     let mut saw_pic = false;
     for flat in rt.core().commit.memo_reuse.flattened.values() {
-        let slice = &rt.tree.nodes[flat.start..flat.start + flat.len];
-        assert_eq!(flat.flags, FlattenedMemo::slice_flags(slice));
+        assert_eq!(rt.tree.walk_present_from(flat.root_slot).count(), flat.node_count);
+        assert_eq!(flat.flags, FlattenedMemo::subtree_flags(&rt.tree, flat.root_slot));
         if flat.flags == 0 {
             saw_plain = true;
         }
@@ -773,7 +616,7 @@ fn flattened_memo_capability_flags_match_slice_contents_and_pixel_aspect_invalid
 }
 
 #[test]
-fn place_with_reused_stops_before_detached_inline_box_children_in_unchanged_memo() {
+fn place_for_solve_stops_before_detached_inline_box_children_in_unchanged_memo() {
     use crate::InlineBox;
 
     struct State {
@@ -808,7 +651,7 @@ fn place_with_reused_stops_before_detached_inline_box_children_in_unchanged_memo
     assert!(local0.x > 0.0 && local0.w == 28.0 && local0.h == 14.0, "inline badge placed: {local0:?}");
 
     // Mutate only the sibling below `inline-card`: the memo root keeps bit-identical geometry so
-    // `place_with_reused` enters its fast-copy path and must stop cleanly before `inline-txt` /
+    // `place_for_solve` skips unchanged placement and must stop cleanly before `inline-txt` /
     // `badge` (whose detached geometry is produced by `place_inline_children`, not Taffy).
     let builds0 = rt.commit.memo_builds();
     rt.update(|s, _| s.tick = 1);
@@ -869,7 +712,7 @@ fn direct_root_text_input_memo_parity_editing_and_discard_measured_rollback() {
     assert!(rt_m.core().commit.memo_reuse.last_reused_nodes >= 1);
     both(&mut rt_m, &mut rt_f, |rt| rt.update(|s, _| *s.header_h = 48.0));
     assert_eq!((rt_m.commit.memo_builds(), rt_m.core().commit.memo_reuse.flattened.len()), (builds_after_edit, 1));
-    assert!(rt_m.core().commit.memo_reuse.last_reused_nodes >= 1 && rt_m.tree.iter_nodes().all(|n| !n.is_moved_stub()));
+    assert!(rt_m.core().commit.memo_reuse.last_reused_nodes >= 1);
 }
 
 #[test]

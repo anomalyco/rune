@@ -103,6 +103,78 @@ impl KeyIndex {
         self.seen = Some(id);
     }
 
+    /// Disjoint-borrow counterpart of [`Self::prepare_tree`] called from [`types::TreeState::prepare_key_index`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_slots(
+        &mut self,
+        slots: &[Node],
+        alive: &[u64],
+        topo: &[types::SlotTopo],
+        topo_synced: bool,
+        root_slot: Option<usize>,
+        exiting_slots: &[usize],
+        live_count: usize,
+        commit: u64,
+        lookups: usize,
+    ) {
+        let id = NodesId {
+            commit,
+            len: live_count,
+            at: std::num::NonZeroUsize::new(slots.as_ptr().addr())
+                .unwrap_or(std::num::NonZeroUsize::MIN),
+        };
+        if self.built != Some(id) && (lookups > SCAN_READS || self.seen == Some(id)) {
+            self.built = None;
+            self.keys.clear();
+            self.next_key.clear();
+            self.next_key.resize(slots.len(), NONE);
+            self.marks.clear();
+            self.mark_chain.clear();
+            let mut push = |i: usize| {
+                let n = &slots[i];
+                if let Some(key) = n.key.as_deref() {
+                    self.next_key[i] = self.keys.insert(hash(key), i as u32).unwrap_or(NONE);
+                }
+                let Some(text) = n.text() else { return };
+                for key in text.cold.highlights.iter().filter_map(|h| h.key.as_deref()) {
+                    let first = self.marks.entry(hash(key)).or_insert(NONE);
+                    if *first != NONE && self.mark_chain[*first as usize].0 == i as u32 {
+                        continue;
+                    }
+                    self.mark_chain.push((i as u32, *first));
+                    *first = (self.mark_chain.len() - 1) as u32;
+                }
+            };
+            if topo_synced {
+                for &s in exiting_slots.iter().rev() {
+                    push(s);
+                }
+                if let Some(root) = root_slot {
+                    let mut cur = Some(types::topo::rightmost_present_pub(slots, topo, root));
+                    while let Some(s) = cur {
+                        push(s);
+                        cur = types::topo::prev_present_within_pub(slots, topo, root, s);
+                    }
+                }
+            } else {
+                let words = slots.len().div_ceil(64).min(alive.len());
+                for wi in (0..words).rev() {
+                    let mut w = alive[wi];
+                    if wi + 1 == words && (slots.len() & 63) != 0 {
+                        w &= (1u64 << (slots.len() & 63)) - 1;
+                    }
+                    while w != 0 {
+                        let bit = 63 - (w.leading_zeros() as usize);
+                        w &= !(1u64 << bit);
+                        push((wi << 6) | bit);
+                    }
+                }
+            }
+            self.built = Some(id);
+        }
+        self.seen = Some(id);
+    }
+
     /// The index, when it describes `nodes` as of `commit`.
     #[doc(hidden)] pub fn get(&self, nodes: &[Node], commit: u64) -> Option<&Self> {
         (self.built == Some(NodesId::of(nodes, commit))).then_some(self)
@@ -307,6 +379,16 @@ impl KeyIndex {
 /// `TreeState` counterpart of [`scan_first_in`].
 #[doc(hidden)] pub fn scan_first_in_tree(tree: &types::TreeState, scope: Option<&str>, selector: &str) -> Option<usize> {
     tree.walk_nodes().find_map(|(i, n)| {
+        (n.key.as_deref().is_some_and(|key| tails(selector).any(|t| t == key))
+            && crate::flight::selects(selector, &n.path, n.key.as_deref())
+            && node_in_scope_tree(tree, i, scope))
+            .then_some(i)
+    })
+}
+
+/// Like [`scan_first_in_tree`], skipping exiting slots (for tentative commit layout passes).
+#[doc(hidden)] pub fn scan_first_present_in_tree(tree: &types::TreeState, scope: Option<&str>, selector: &str) -> Option<usize> {
+    tree.walk_present_nodes().find_map(|(i, n)| {
         (n.key.as_deref().is_some_and(|key| tails(selector).any(|t| t == key))
             && crate::flight::selects(selector, &n.path, n.key.as_deref())
             && node_in_scope_tree(tree, i, scope))

@@ -160,10 +160,9 @@ fn assert_full_tree_parity<S: 'static>(a: &Runtime<S>, b: &Runtime<S>, label: &s
     assert_eq!(a.stats.commits, b.stats.commits, "{label}: commits");
     let a_present = a.core().tree.present_count();
     let b_present = b.core().tree.present_count();
-    assert_eq!(a_present, b_present, "{label}: present_len");
+    assert_eq!(a_present, b_present, "{label}: present_count");
     assert_eq!(a.core().tree.live_len(), b.core().tree.live_len(), "{label}: total nodes");
-    for i in 0..a_present {
-        let (na, nb) = (a.core().tree.node(i), b.core().tree.node(i));
+    for (i, ((_, na), (_, nb))) in a.core().tree.walk_present_nodes().zip(b.core().tree.walk_present_nodes()).enumerate() {
         assert_eq!(na.key, nb.key, "{label}: key at {i}");
         assert_eq!(na.text_epoch(), nb.text_epoch(), "{label}: text_epoch at {i} ({:?})", na.key);
         assert_eq!(snapshot_text_parity(&a.core().tree, na, a.core().geom()), snapshot_text_parity(&b.core().tree, nb, b.core().geom()), "{label}: node {i} ({:?})", na.key);

@@ -1,9 +1,9 @@
 //! Outlined cold branches for [`super`] tree scanning and layer-order dependency snapshotting.
 //!
-//! Keeps rare-flag recording, trim/rest accounting, scale-track spans, hidden/concealed scroll
-//! resets, non-preorder growth lookup, virtual-cull retirement, secure concealing detection,
-//! fitted-window vertical riding, versioned-shape carry, and `above`/portal dependency snapshots
-//! out of line so steady-state `scan_new_tree` and `sync_scroll_viewports` paths stay compact.
+//! Keeps trim/rest accounting, virtual-mount subtree propagation, hidden/concealed scroll resets,
+//! multi-growth-child lookup, virtual-cull retirement, secure concealing detection, fitted-window
+//! vertical riding, versioned-shape carry, and `above`/portal dependency snapshots out of line so
+//! steady-state `TreeScanSummary::apply_delta` and `sync_scroll_viewports` paths stay compact.
 
 use super::*;
 
@@ -11,11 +11,6 @@ use super::*;
 pub(super) struct FitRide {
     pub(super) ride: f32, pub(super) shift: f32,
     pub(super) anchor_unchanged: bool, pub(super) first: bool,
-}
-
-pub(super) struct ShapeCarryCtx<'a> {
-    pub(super) nodes: &'a [Node], pub(super) node_index: &'a NodeIndex,
-    pub(super) scene: &'a mut Scene, pub(super) paint: &'a mut crate::runtime::paint_state::PaintState,
 }
 
 impl TreeScanSummary {
@@ -47,49 +42,19 @@ impl TreeScanSummary {
             + self.flags.estimated_bytes()
             + self.node_lists.estimated_bytes()
     }
-
-    #[cold] #[inline(never)]
-    pub(super) fn record_node_rare_cold(&mut self, i: usize, r: &types::NodeRare) -> bool {
-        if r.matched.is_some() || r.looping.is_some() { self.matched_or_loop.push(i); }
-        if r.mount_whole { self.mount_whole.push(i); }
-        if r.sticky.is_some() { self.sticky.push(i); }
-        r.enter_in_instant
-    }
-
-    #[cold] #[inline(never)]
-    pub(super) fn record_vis_rare_cold(&mut self, i: usize, vr: &crate::el::VisualRare) -> bool {
-        if vr.hold_landing { self.hold_landing.push(i); }
-        vr.reflow_motion
-    }
 }
 
 #[cold] #[inline(never)]
-pub(super) fn propagate_virtual_mount_range_cold(nodes: &mut [Node], scene: &Scene, start: usize, end: usize) {
-    for i in start..end { propagate_virtual_mount_at(nodes, scene, i); }
-}
-
-#[cold] #[inline(never)]
-pub(super) fn sync_scale_tracks_sparse_cold(
-    scale_track: &[usize], nodes: &mut [Node], span: &memo_reuse::CleanApplySpan, out: &mut Vec<usize>,
+fn propagate_virtual_mount_subtree_cold(
+    nodes: &mut [Node],
+    topo: &[types::SlotTopo],
+    scene: &Scene,
+    root: usize,
 ) {
-    let old_end = span.old_start + span.len;
-    let lo = scale_track.partition_point(|&i| i < span.old_start);
-    for &oi in &scale_track[lo..] {
-        if oi >= old_end { break; }
-        let ni = span.new_start + (oi - span.old_start);
-        nodes[ni].set_scale_track(true);
-        out.push(ni);
-    }
-}
-
-#[cold] #[inline(never)]
-pub(super) fn sync_scale_tracks_fallback_cold(
-    old_nodes: &[Node], nodes: &mut [Node], span: &memo_reuse::CleanApplySpan, out: &mut Vec<usize>,
-) {
-    for k in 0..span.len {
-        let on = old_nodes[span.old_start + k].scale_track();
-        nodes[span.new_start + k].set_scale_track(on);
-        if on { out.push(span.new_start + k); }
+    let mut cur = next_present_within(nodes, topo, root, root);
+    while let Some(i) = cur {
+        propagate_virtual_mount_at(nodes, scene, i);
+        cur = next_present_within(nodes, topo, root, i);
     }
 }
 
@@ -124,18 +89,19 @@ pub(super) fn reset_concealed_scroll_cold(e: &mut ScrollState, viewport: (f32, f
 }
 
 #[cold] #[inline(never)]
-pub(super) fn growth_child_instant_non_preorder_cold(nodes: &[Node], scroll_idx: usize) -> bool {
-    nodes[scroll_idx + 1..]
-        .iter()
-        .take_while(|m| m.parent() >= Some(scroll_idx))
-        .find(|m| m.parent() == Some(scroll_idx) && m.cold.get().is_some_and(|c| c.growth.is_some()))
-        .is_some_and(|m| m.instant_changes())
+pub(super) fn growth_child_instant_first_cold(tree: &types::TreeState, scroll_idx: usize) -> bool {
+    if !tree.topo_is_synced() {
+        return false;
+    }
+    tree.children(scroll_idx)
+        .find(|&c| tree.is_present(c) && tree.node(c).cold.get().is_some_and(|cold| cold.growth.is_some()))
+        .is_some_and(|g| tree.node(g).instant_changes())
 }
 
 #[cold] #[inline(never)]
 pub(super) fn retire_virtual_culled_cold(
     virtual_culled: &HashSet<String>,
-    old_nodes: &[Node],
+    old: &types::OldTreeView<'_>,
     path_ids: &HashMap<types::NodePath, NodeId>,
     scene: &mut Scene,
     grows: &mut HashMap<NodeId, GrowTrack>,
@@ -149,12 +115,35 @@ pub(super) fn retire_virtual_culled_cold(
         scene.unmount(id);
         grows.remove(&id);
     };
+    let cap = old.saved_slot_len();
     culled_scratch.clear();
-    culled_scratch.resize(old_nodes.len(), false);
-    for (i, n) in old_nodes.iter().enumerate() {
-        if virtual_culled.contains(n.path.as_str()) || n.parent().is_some_and(|p| culled_scratch[p]) {
-            culled_scratch[i] = true;
-            retire_one(n.path.as_str(), n.id);
+    culled_scratch.resize(cap, false);
+    if let Some(root) = old.old_root_slot() {
+        let mut cur = Some(root);
+        let mut steps = 0usize;
+        while let Some(i) = cur {
+            if steps >= cap { break; }
+            steps += 1;
+            if let Some(n) = old.old_node(i)
+                && (virtual_culled.contains(n.path.as_str())
+                    || n.parent().is_some_and(|p| culled_scratch.get(p).copied().unwrap_or(false)))
+            {
+                culled_scratch[i] = true;
+                retire_one(n.path.as_str(), n.id);
+            }
+            let fc = old.old_topo(i).first_child;
+            if fc != types::TOPO_NONE {
+                cur = Some(fc as usize);
+            } else {
+                let mut walk = i;
+                cur = loop {
+                    if walk == root { break None; }
+                    let ns = old.old_topo(walk).next_sibling;
+                    if ns != types::TOPO_NONE { break Some(ns as usize); }
+                    let Some(p) = old.old_parent_of(walk) else { break None };
+                    walk = p;
+                };
+            }
         }
     }
     for path in virtual_culled {
@@ -165,44 +154,59 @@ pub(super) fn retire_virtual_culled_cold(
 }
 
 #[cold] #[inline(never)]
-pub(super) fn detect_concealing_cold(old_nodes: &[Node], nodes: &[Node], concealed: &mut Vec<bool>) -> bool {
-    let revealed: HashSet<_> = old_nodes.iter().filter(|n| is_revealed_node(n)).map(|n| n.id).collect();
+pub(super) fn detect_concealing_cold(
+    old: &types::OldTreeView<'_>,
+    tree: &types::TreeState,
+    concealed: &mut Vec<bool>,
+) -> bool {
+    let mut revealed: HashSet<NodeId> = HashSet::default();
+    for s in 0..old.saved_slot_len() {
+        if let Some(n) = old.old_node(s)
+            && is_revealed_node(n)
+        {
+            revealed.insert(n.id);
+        }
+    }
     if revealed.is_empty() { return false; }
-    concealed.resize(nodes.len(), false);
-    for (i, n) in nodes.iter().enumerate() {
+    concealed.resize(tree.slot_cap(), false);
+    for (i, n) in tree.iter_present_slot_nodes() {
         let hidden_now = n.input.as_ref().is_some_and(|input| input.edit.is_hidden_multiline())
             || (n.input.is_none() && n.text().is_some_and(|t| t.redacted && !t.cold.secure_revealed));
         if hidden_now && revealed.contains(&n.id) { concealed[i] = true; }
     }
-    mark_ancestors(nodes, concealed);
+    crate::runtime::motion::tracks::mark_ancestors_tree(tree, concealed);
     concealed.iter().any(|&hidden| hidden)
 }
 
 #[cold] #[inline(never)]
 pub(super) fn sync_fit_ride_cold(
-    nodes: &[Node],
+    tree: &types::TreeState,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     scene: &mut Scene,
     fit: FitRide,
     rides_y: &mut Vec<bool>,
 ) {
+    let Some(root_slot) = tree.root_slot().filter(|&r| tree.is_present(r)) else { return };
     let has_virtuals = !virtuals.is_empty();
-    if fit.ride != 0.0 && nodes.len() > 1 {
-        rides_y.resize(nodes.len(), false);
-        for idx in 1..nodes.len() {
-            let Some(p) = nodes[idx].parent() else { continue };
-            if (p == 0 || rides_y[p])
-                && nodes[p].growth.is_none()
-                && (!has_virtuals || !virtuals.contains_key(nodes[p].path.as_str()))
-                && nodes[idx].in_row() != RowLayout::Snaps
-                && nodes[idx].above.is_none()
+    if fit.ride != 0.0 && tree.present_count() > 1 {
+        rides_y.resize(tree.slot_cap(), false);
+        for (idx, n) in tree.walk_present_nodes() {
+            if idx == root_slot { continue; }
+            let Some(p) = n.parent() else { continue };
+            let Some(pn) = tree.get_node(p) else { continue };
+            if (p == root_slot || rides_y[p])
+                && pn.growth.is_none()
+                && (!has_virtuals || !virtuals.contains_key(pn.path.as_str()))
+                && n.in_row() != RowLayout::Snaps
+                && n.above.is_none()
             {
                 rides_y[idx] = true;
             }
         }
     }
     if fit.ride != 0.0 || !fit.anchor_unchanged {
-        for (idx, node) in nodes.iter().enumerate().skip(1) {
+        for (idx, node) in tree.walk_present_nodes() {
+            if idx == root_slot { continue; }
             let id = node.id;
             if scene.contains(id) {
                 let factor = if rides_y.get(idx).copied().unwrap_or(false) { fit.ride } else { 0.0 };
@@ -210,38 +214,38 @@ pub(super) fn sync_fit_ride_cold(
             }
         }
     }
-    if !fit.first
-        && fit.shift != 0.0
-        && let Some(root) = nodes.first()
-        && scene.contains(root.id)
-        && !matches!(scene.phase(root.id), Some(PresencePhase::Exiting { .. }))
-    {
-        scene.translate_root_y(root.id, fit.shift);
+    if !fit.first && fit.shift != 0.0 {
+        let root = tree.node(root_slot);
+        if scene.contains(root.id)
+            && !matches!(scene.phase(root.id), Some(PresencePhase::Exiting { .. }))
+        {
+            scene.translate_root_y(root.id, fit.shift);
+        }
     }
 }
 
 #[cold] #[inline(never)]
 pub(super) fn carry_versioned_shapes_cold(
-    versioned_shape_nodes: &[usize], old_nodes: &[Node], range: Option<(usize, usize)>, ctx: ShapeCarryCtx<'_>,
+    versioned_shape_nodes: &[usize],
+    old: &types::OldTreeView<'_>,
+    tree: &types::TreeState,
+    scene: &mut Scene,
+    paint: &mut crate::runtime::paint_state::PaintState,
 ) {
     for &old_i in versioned_shape_nodes {
-        let local = if let Some((start, end)) = range {
-            if old_i < start || old_i >= end { continue; }
-            old_i - start
-        } else {
-            old_i
-        };
-        let Some(old) = old_nodes.get(local) else { continue };
-        let Some(old_sb) = old.vis.shape_builder.as_ref() else { continue };
-        // Exiting nodes still paint their link. Only a surviving node can drop it here.
-        let Some(&new_i) = ctx.node_index.get(&old.id) else { continue };
-        let new_sb = ctx.nodes[new_i].vis.shape_builder.as_ref();
+        let Some(old_n) = old.old_node(old_i) else { continue };
+        let Some(old_sb) = old_n.vis.shape_builder.as_ref() else { continue };
+        // Exiting nodes still paint their link. Only a surviving present node can drop it here.
+        let Some(new_i) = tree.index_of_id(old_n.id).filter(|&i| tree.is_present(i)) else { continue };
+        let new_n = tree.node(new_i);
+        if std::ptr::eq(old_n, new_n) { continue; }
+        let new_sb = new_n.vis.shape_builder.as_ref();
         if old_sb.link().is_some() && new_sb.is_none_or(|b| b.link().is_none()) {
-            ctx.scene.store_mut().remove(old.id, P_SHAPE_MIX);
+            scene.store_mut().remove(old_n.id, P_SHAPE_MIX);
         }
         if let Some(new_sb) = new_sb && new_sb.carry_last_painted_from(old_sb) {
             let local_rev = crate::runtime::hooks::paint::carry_painted_rev_epoch(
-                ctx.paint, old.id, old.epoch, ctx.nodes[new_i].epoch,
+                paint, old_n.id, old_n.epoch, new_n.epoch,
             );
             if std::rc::Rc::strong_count(new_sb) == 1 { new_sb.sync_carried_painted_rev(local_rev); }
         }
@@ -254,16 +258,20 @@ fn pack_dep(idx: usize) -> Option<u32> {
 }
 
 impl RuntimeCore {
-    /// Snapshots the sorted `(node_idx, anchor_dep, boundary_dep, owner_dep)` tuples read by
+    /// Snapshots the sorted `(node_slot, anchor_dep, boundary_dep, owner_dep)` tuples read by
     /// `PaintState::update_layer_paint_order` for `above` and portal nodes when `prev_summary`
     /// matches and at most `LAYER_ORDER_DEP_CAP` such nodes exist (with no exiting nodes).
     #[cold] #[inline(never)]
-    pub(super) fn snapshot_layer_order_deps_cold(&mut self, present_len: usize) -> Option<(LayerOrderDeps, u8)> {
+    pub(super) fn snapshot_layer_order_deps_cold(&mut self) -> Option<(LayerOrderDeps, u8)> {
         const NONE: u32 = u32::MAX;
         let (overlays_len, backdrops_len, portals_len) = {
             let summary = &self.commit.apply_scratch.prev_summary;
             if !summary.matches(
-                self.tree.nodes_gen(), present_len, self.tree.nodes.len(), self.tree.nodes.as_ptr() as usize,
+                self.tree.nodes_gen(),
+                self.tree.present_count(),
+                self.tree.live_len(),
+                self.tree.slot_cap(),
+                self.tree.storage_ptr(),
             ) {
                 return None;
             }
@@ -282,7 +290,7 @@ impl RuntimeCore {
                 if c.get(ic) == Some(&next) { ic += 1; }
                 if len >= LAYER_ORDER_DEP_CAP { return None; }
                 indices[len] = next;
-                if self.tree.nodes[next].above.as_ref().is_some_and(|anc| anc.scope_key().is_some() || anc.rect.is_some()) {
+                if self.tree.node(next).above.as_ref().is_some_and(|anc| anc.scope_key().is_some() || anc.rect.is_some()) {
                     key_lookups += 1;
                 }
                 len += 1;
@@ -291,15 +299,15 @@ impl RuntimeCore {
         if key_lookups > crate::runtime::key_index::SCAN_READS {
             self.tree.prepare_key_index(self.commit.commit_gen(), key_lookups);
         }
-        let key_index = self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen());
+        let key_index = self.tree.key_index_at(self.commit.commit_gen());
         let mut deps = [[0u32; 4]; LAYER_ORDER_DEP_CAP];
         for (slot, &i) in indices[..len].iter().enumerate() {
-            let node = &self.tree.nodes[i];
+            let node = self.tree.node(i);
             let anchor_dep = node.above.as_ref()
-                .and_then(|anc| crate::runtime::anchor::scope_index_live_in(&self.tree.nodes, key_index, i, anc, |_| false))
+                .and_then(|anc| crate::runtime::anchor::scope_index_live_in_tree(&self.tree, key_index, i, anc, |_| false))
                 .and_then(pack_dep);
             let boundary_dep = node.above.as_ref().filter(|anc| anc.rect.is_some())
-                .and_then(|_| crate::runtime::anchor::boundary_index_live(&self.tree.nodes, key_index, i, |_| false))
+                .and_then(|_| crate::runtime::anchor::boundary_index_live_tree(&self.tree, key_index, i, |_| false))
                 .and_then(pack_dep);
             let owner_dep = node.portal_owner_path()
                 .and_then(|owner| self.tree.index_of_path(owner).filter(|&j| j != i && !self.tree.is_descendant(j, i)))
@@ -308,7 +316,7 @@ impl RuntimeCore {
         }
         #[cfg(debug_assertions)]
         {
-            let expected = self.tree.nodes[..present_len].iter().enumerate()
+            let expected = self.tree.iter_present_slot_nodes()
                 .filter(|(_, n)| n.above.is_some() || n.portal_meta().is_some())
                 .map(|(i, _)| i);
             debug_assert!(
@@ -317,5 +325,398 @@ impl RuntimeCore {
             );
         }
         Some((deps, len as u8))
+    }
+}
+
+/// Bitmask mirroring `NodeLists::sort_node` in `crates/rune-runtime/src/runtime/node_lists.rs`.
+#[inline]
+pub(super) fn node_lists_mask(n: &Node) -> u16 {
+    let mut mask = 0u16;
+    let mut has_live = false;
+    let mut has_scroll_chrome = false;
+    let mut has_hover_or_press =
+        n.vis_flags.hover_group() || n.vis.hover().a > 0.0 || n.vis.press().a > 0.0;
+    if let Some(c) = n.cold.get() {
+        if c.scroll.is_some() {
+            mask |= 1 << 0;
+            if c.rare
+                .get()
+                .and_then(|r| r.scroll_snap.as_deref())
+                .is_some_and(|s| s.snap_type.is_active())
+                || n.handlers.get().is_some_and(|h| h.on_scroll_snap.is_some())
+            {
+                mask |= 1 << 9;
+            }
+        }
+        if let Some(r) = c.rare.get() {
+            has_live = !r.live.is_empty();
+            has_scroll_chrome = r.scroll_chrome.is_some();
+        }
+        if !has_hover_or_press
+            && n.press_visual_extra()
+                .is_some_and(|p| p.press_inset_bits.is_some())
+        {
+            has_hover_or_press = true;
+        }
+    }
+    if let Some(h) = n.handlers.get() {
+        if h.on_layout.is_some() { mask |= 1 << 1; }
+        if h.on_screen_layout.is_some() { mask |= 1 << 2; }
+        if h.on_drawn_layout.is_some() { mask |= 1 << 3; }
+        if h.drawn_rect.is_some() { mask |= 1 << 10; }
+        if h.reveal_caret.is_some() { mask |= 1 << 11; }
+        if h.on_visible.is_some() || h.on_intersection.is_some() { mask |= 1 << 4; }
+        if h.on_visible_rows.is_some()
+            || h.on_fully_visible_rows.is_some()
+            || h.on_visible_rows_detail.is_some()
+        {
+            mask |= 1 << 5;
+        }
+        if h.on_scroll_offset.is_some() { mask |= 1 << 6; }
+        if h.on_scroll_offset_tx.is_some() { mask |= 1 << 14; }
+        if h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some() || h.on_near_top.is_some() {
+            mask |= 1 << 7;
+        }
+        if h.has_press_scale() || h.press_offset.is_some() {
+            has_hover_or_press = true;
+        }
+    }
+    if has_scroll_chrome { mask |= 1 << 6; }
+    let mut has_live_source = has_live;
+    if let Some(v) = n.vis.cold.get() {
+        let shader_live = v.shader.as_ref().is_some_and(|s| s.has_live());
+        let shape_live = v.shape_builder.as_ref().is_some_and(|sb| sb.live_source().is_some());
+        if shader_live || shape_live {
+            has_live = true;
+            has_live_source = true;
+        }
+        if v.pixels.is_some() || v.shader.as_ref().is_some_and(|s| s.has_textures()) {
+            has_live_source = true;
+        }
+        if v.group_motion.is_some() || v.hover_share.is_some() || v.group_scale.is_some() {
+            mask |= 1 << 12;
+            has_hover_or_press = true;
+        } else if v.hover_alone
+            || v.hover_scale.is_some()
+            || v.hover_fill.is_some()
+            || v.hover_border.is_some()
+            || v.hover_radius.is_some()
+            || v.hover_brightness.is_some()
+            || v.press_color.is_some()
+            || v.press_fill.is_some()
+            || v.press_border.is_some()
+            || v.press_brightness.is_some()
+        {
+            has_hover_or_press = true;
+        }
+    }
+    if has_hover_or_press { mask |= 1 << 15; }
+    let tc = n.text_spec().and_then(|t| t.cold.get());
+    if has_live || tc.is_some_and(|c| c.live.is_some()) {
+        mask |= 1 << 8;
+        has_live_source = true;
+    }
+    if has_live_source
+        || tc.is_some_and(|c| c.pills.iter().any(crate::text::PillChip::has_image))
+    {
+        mask |= 1 << 13;
+    }
+    mask
+}
+
+#[inline(always)]
+pub(super) fn node_list_mut(nl: &mut crate::runtime::node_lists::NodeLists, k: usize) -> &mut Vec<usize> {
+    match k {
+        0 => &mut nl.scrolls,
+        1 => &mut nl.on_layout,
+        2 => &mut nl.on_screen_layout,
+        3 => &mut nl.on_drawn_layout,
+        4 => &mut nl.on_visible,
+        5 => &mut nl.on_visible_rows,
+        6 => &mut nl.on_scroll_offset,
+        7 => &mut nl.at_bottom,
+        8 => &mut nl.live,
+        9 => &mut nl.scroll_snaps,
+        10 => &mut nl.drawn_rect,
+        11 => &mut nl.reveal_caret,
+        12 => &mut nl.hover_group_members,
+        13 => &mut nl.live_sources,
+        14 => &mut nl.on_scroll_offset_tx,
+        _ => &mut nl.hover_or_press_nodes,
+    }
+}
+
+fn cmp_slot_preorder(tree: &types::TreeState, a: usize, b: usize) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    let mut pa: rune_core::SmallVec<usize, 32> = rune_core::SmallVec::new();
+    let mut pb: rune_core::SmallVec<usize, 32> = rune_core::SmallVec::new();
+    let mut cur = Some(a);
+    while let Some(s) = cur {
+        pa.push(s);
+        cur = tree.parent_of(s);
+    }
+    let mut cur = Some(b);
+    while let Some(s) = cur {
+        pb.push(s);
+        cur = tree.parent_of(s);
+    }
+    let (mut ia, mut ib) = (pa.len(), pb.len());
+    while ia > 0 && ib > 0 && pa[ia - 1] == pb[ib - 1] {
+        ia -= 1;
+        ib -= 1;
+    }
+    if ia == 0 {
+        return Ordering::Less;
+    }
+    if ib == 0 {
+        return Ordering::Greater;
+    }
+    let (ca, cb) = (pa[ia - 1], pb[ib - 1]);
+    let (mut fwd, mut bwd) = (tree.next_sibling(ca), tree.prev_sibling(ca));
+    loop {
+        if fwd == Some(cb) {
+            return Ordering::Less;
+        }
+        if bwd == Some(cb) {
+            return Ordering::Greater;
+        }
+        fwd = fwd.and_then(|s| tree.next_sibling(s));
+        bwd = bwd.and_then(|s| tree.prev_sibling(s));
+        if fwd.is_none() && bwd.is_none() {
+            return ca.cmp(&cb);
+        }
+    }
+}
+
+/// Returns `true` when `delta.topo_changed` may have altered the relative preorder of two
+/// surviving present nodes (reparenting or sibling reordering).
+pub(super) fn topo_may_have_reordered(
+    old: &types::OldTreeView<'_>,
+    tree: &types::TreeState,
+    delta: &types::CommitDelta,
+) -> bool {
+    if old.old_root_slot() != tree.root_slot()
+        && old.old_root_slot().is_some_and(|r| tree.is_present(r))
+    {
+        return true;
+    }
+    for &s in &delta.topo_changed {
+        if !(old.old_is_present(s) && tree.is_present(s)) {
+            continue;
+        }
+        let parent = tree.parent_of(s);
+        if old.old_parent_of(s) != parent {
+            return true;
+        }
+        let mut hops = 0u8;
+        let mut cur_old = old.old_topo(s).prev_sibling;
+        let old_prev = loop {
+            if cur_old == types::TOPO_NONE {
+                break None;
+            }
+            let p = cur_old as usize;
+            if old.old_is_present(p)
+                && tree.is_present(p)
+                && old.old_parent_of(p) == parent
+                && tree.parent_of(p) == parent
+            {
+                break Some(p);
+            }
+            hops += 1;
+            if hops >= 16 {
+                return true;
+            }
+            cur_old = old.old_topo(p).prev_sibling;
+        };
+        hops = 0;
+        let mut cur_new = tree.prev_sibling(s);
+        let new_prev = loop {
+            let Some(p) = cur_new else { break None };
+            if old.old_is_present(p)
+                && tree.is_present(p)
+                && old.old_parent_of(p) == parent
+                && tree.parent_of(p) == parent
+            {
+                break Some(p);
+            }
+            hops += 1;
+            if hops >= 16 {
+                return true;
+            }
+            cur_new = tree.prev_sibling(p);
+        };
+        if old_prev != new_prev {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+pub(super) fn remove_preorder(v: &mut Vec<usize>, idx: usize) {
+    if v.last() == Some(&idx) {
+        v.pop();
+    } else if let Some(pos) = v.iter().rposition(|&x| x == idx) {
+        v.remove(pos);
+    }
+}
+
+#[inline]
+fn insert_preorder(v: &mut Vec<usize>, idx: usize, tree: &types::TreeState) {
+    if v.is_empty() || cmp_slot_preorder(tree, v[v.len() - 1], idx) == Ordering::Less {
+        v.push(idx);
+    } else if v[v.len() - 1] == idx {
+    } else if let Err(pos) = v.binary_search_by(|&x| cmp_slot_preorder(tree, x, idx)) {
+        v.insert(pos, idx);
+    }
+}
+
+impl TreeScanSummary {
+    #[cold] #[inline(never)]
+    pub(super) fn apply_delta_full_cold(&mut self, tree: &types::TreeState) {
+        self.clear_lists();
+        for (s, n) in tree.walk_present_nodes() {
+            self.record_node(s, n);
+        }
+        for v in self.sparse_lists_mut() {
+            if v.len() > 1 && !v.windows(2).all(|w| w[0] < w[1]) {
+                v.sort_unstable();
+            }
+        }
+        self.flags.sort_lists();
+    }
+}
+
+pub(super) fn finish_node_lists_delta(
+    node_lists: &mut crate::runtime::node_lists::NodeLists,
+    tree: &types::TreeState,
+    nl_adds: &[(usize, u16)],
+    rebuild_nl: bool,
+    reordered: bool,
+) {
+    if rebuild_nl {
+        node_lists.clear();
+        for (s, n) in tree.walk_present_nodes() {
+            node_lists.push_node(s, n);
+        }
+    } else if reordered {
+        for &(s, mut add_nl) in nl_adds {
+            while add_nl != 0 {
+                let k = add_nl.trailing_zeros() as usize;
+                add_nl &= add_nl - 1;
+                let v = node_list_mut(node_lists, k);
+                if !v.contains(&s) {
+                    v.push(s);
+                }
+            }
+        }
+        for k in 0..16 {
+            let v = node_list_mut(node_lists, k);
+            if v.len() > 1 {
+                v.sort_by(|&a, &b| cmp_slot_preorder(tree, a, b));
+            }
+        }
+    } else {
+        for &(s, mut add_nl) in nl_adds {
+            while add_nl != 0 {
+                let k = add_nl.trailing_zeros() as usize;
+                add_nl &= add_nl - 1;
+                insert_preorder(node_list_mut(node_lists, k), s, tree);
+            }
+        }
+    }
+}
+
+#[inline]
+fn propagate_virtual_mount_at(nodes: &mut [Node], scene: &Scene, i: usize) {
+    if let Some(p) = nodes[i].parent()
+        && nodes[p].virtual_mount()
+        && !scene.contains(nodes[p].id)
+    {
+        nodes[i].set_virtual_mount(true);
+    }
+}
+
+#[inline]
+fn next_present_within(nodes: &[Node], topo: &[types::SlotTopo], root: usize, mut cur: usize) -> Option<usize> {
+    let mut c = topo[cur].first_child;
+    while c != types::TOPO_NONE {
+        let ci = c as usize;
+        if !nodes[ci].geom_flags.is_exiting() {
+            return Some(ci);
+        }
+        c = topo[ci].next_sibling;
+    }
+    while cur != root {
+        let mut s = topo[cur].next_sibling;
+        while s != types::TOPO_NONE {
+            let si = s as usize;
+            if !nodes[si].geom_flags.is_exiting() {
+                return Some(si);
+            }
+            s = topo[si].next_sibling;
+        }
+        cur = nodes[cur].parent()?;
+    }
+    None
+}
+
+#[inline]
+fn slot_alive(alive: &[u64], len: usize, s: usize) -> bool {
+    s < len && alive.get(s >> 6).is_some_and(|&w| (w >> (s & 63)) & 1 != 0)
+}
+
+pub(super) fn propagate_virtual_mount_inner(
+    tree: &mut types::TreeState,
+    scene: &Scene,
+    delta: &types::CommitDelta,
+    virtual_list: &[usize],
+    has_virtuals: bool,
+    full_scan: bool,
+) {
+    if !tree.topo_is_synced() {
+        return;
+    }
+    let root = tree.root_slot();
+    let types::TreeLayoutMut { nodes, topo, alive, .. } = tree.split_layout_mut();
+    let len = nodes.len();
+    if full_scan {
+        let Some(r) = root.filter(|&r| slot_alive(alive, len, r) && !nodes[r].geom_flags.is_exiting()) else {
+            return;
+        };
+        let mut cur = Some(r);
+        while let Some(i) = cur {
+            propagate_virtual_mount_at(nodes, scene, i);
+            cur = next_present_within(nodes, topo, r, i);
+        }
+        return;
+    }
+    for &s in delta
+        .inserted
+        .iter()
+        .chain(&delta.updated)
+        .chain(&delta.unparked)
+        .chain(&delta.topo_changed)
+    {
+        if !slot_alive(alive, len, s) || nodes[s].geom_flags.is_exiting() {
+            continue;
+        }
+        propagate_virtual_mount_at(nodes, scene, s);
+        if nodes[s].virtual_mount() && !scene.contains(nodes[s].id) {
+            propagate_virtual_mount_subtree_cold(nodes, topo, scene, s);
+        }
+    }
+    if has_virtuals && !virtual_list.is_empty() {
+        for &vl in virtual_list {
+            if slot_alive(alive, len, vl)
+                && !nodes[vl].geom_flags.is_exiting()
+                && nodes[vl].virtual_mount()
+                && !scene.contains(nodes[vl].id)
+            {
+                propagate_virtual_mount_subtree_cold(nodes, topo, scene, vl);
+            }
+        }
     }
 }

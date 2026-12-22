@@ -1,7 +1,6 @@
 //! Flat node positions by id. Sequential ids go straight to a slot without hashing. Size the
 //! table from the tree being placed, not the largest id ever issued: a virtual list can mint
 //! millions of ids with only a few dozen mounted. Old live ids sharing a slot go in `overflow`.
-use super::memo_reuse::ReusedSpan;
 use super::{HashMap, Node, NodeId};
 
 #[doc(hidden)]
@@ -9,24 +8,6 @@ pub use crate::runtime::types::solve_meta::{
     SCAN_ASPECT_FIT, SCAN_AUTO_LINE_WIDGETS, SCAN_SECURE, SCAN_TRAILING, SCAN_VALID, ScanFlags,
     SolveMeta,
 };
-
-#[inline(always)]
-fn resolve_slot_id(
-    old: &Node,
-    new_n: &mut Node,
-    resolve_id: &mut impl FnMut(&str) -> NodeId,
-) -> NodeId {
-    let id = if new_n.id != NodeId(0) {
-        new_n.id
-    } else if !old.is_moved_stub() && old.id != NodeId(0) && new_n.path == old.path {
-        debug_assert_eq!(resolve_id(new_n.path.as_str()), old.id);
-        old.id
-    } else {
-        resolve_id(new_n.path.as_str())
-    };
-    new_n.id = id;
-    id
-}
 
 #[derive(Default)]
 #[doc(hidden)] pub struct NodeIndex {
@@ -59,6 +40,11 @@ impl NodeIndex {
     }
 
     #[doc(hidden)] pub fn insert(&mut self, id: NodeId, i: usize) {
+        let _ = self.insert_prev(id, i);
+    }
+
+    /// Inserts `(id, i)` and returns the previous slot bound to `id`, if any.
+    #[doc(hidden)] pub fn insert_prev(&mut self, id: NodeId, i: usize) -> Option<usize> {
         self.synced_len = None;
         if self.slots.is_empty() {
             self.slots.resize(1, (NodeId(0), usize::MAX));
@@ -69,13 +55,21 @@ impl NodeIndex {
             *slot = (id, i);
             // A prior `remove` may have vacated `slots[at]` while `id` was still in `overflow`;
             // drop the stale overflow copy so `slots` and `overflow` remain strictly disjoint.
-            if self.overflow.is_empty() || self.overflow.remove(&id).is_none() {
+            let prev = if self.overflow.is_empty() { None } else { self.overflow.remove(&id) };
+            if prev.is_none() {
                 self.len += 1;
             }
+            prev
         } else if slot.0 == id {
+            let prev = slot.1;
             slot.1 = i;
-        } else if self.overflow.insert(id, i).is_none() {
-            self.len += 1;
+            Some(prev)
+        } else {
+            let prev = self.overflow.insert(id, i);
+            if prev.is_none() {
+                self.len += 1;
+            }
+            prev
         }
     }
 
@@ -237,64 +231,6 @@ impl NodeIndex {
         }
     }
 
-    /// Returns `true` when this index is already synchronized with `old_nodes` and every node in
-    /// `nodes` maps to the exact same `(id, index)` pair, avoiding `rebuild` + `N` inserts.
-    /// Skips interior slots of in-place `same_path` [`ReusedSpan`]s whose ids were carried intact
-    /// from `old_nodes` at identical indices.
-    #[doc(hidden)] pub fn reuse_if_same_ids(
-        &self,
-        old_nodes: &[Node],
-        nodes: &mut [Node],
-        reused: &[ReusedSpan],
-        mut resolve_id: impl FnMut(&str) -> NodeId,
-    ) -> bool {
-        let n = nodes.len();
-        if reused.is_empty() || !self.is_synced_len(n) || old_nodes.len() != n {
-            return false;
-        }
-        let mut cur = 0usize;
-        for span in reused {
-            if !span.same_path
-                || span.len == 0
-                || span.new_start != span.old_start
-                || span.new_start < cur
-                || span.new_start.checked_add(span.len).is_none_or(|e| e > n)
-            {
-                continue;
-            }
-            for j in cur..span.new_start {
-                let id = resolve_slot_id(&old_nodes[j], &mut nodes[j], &mut resolve_id);
-                if id == NodeId(0) || id != old_nodes[j].id {
-                    return false;
-                }
-                debug_assert_eq!(self.get(&id).copied(), Some(j));
-            }
-            let r = span.new_start;
-            let rid = nodes[r].id;
-            if rid == NodeId(0) || rid != old_nodes[r].id {
-                return false;
-            }
-            debug_assert_eq!(self.get(&rid).copied(), Some(r));
-            cur = r + span.len;
-        }
-        for j in cur..n {
-            let id = resolve_slot_id(&old_nodes[j], &mut nodes[j], &mut resolve_id);
-            if id == NodeId(0) || id != old_nodes[j].id {
-                return false;
-            }
-            debug_assert_eq!(self.get(&id).copied(), Some(j));
-        }
-        #[cfg(debug_assertions)]
-        for (j, (new_n, old_n)) in nodes.iter().zip(old_nodes).enumerate() {
-            debug_assert!(
-                new_n.id != NodeId(0)
-                    && new_n.id == old_n.id
-                    && self.get(&new_n.id).copied() == Some(j),
-                "reuse_if_same_ids mismatch at node {j}"
-            );
-        }
-        true
-    }
 
     #[inline]
     #[doc(hidden)] pub fn get(&self, id: &NodeId) -> Option<&usize> {
@@ -316,19 +252,28 @@ impl NodeIndex {
             + self.overflow.capacity() * size_of::<(NodeId, usize)>()
     }
 
-    #[doc(hidden)] pub fn rest(&mut self, nodes: &[Node]) {
-        let target_slots = nodes.len().max(1).next_power_of_two();
+    #[doc(hidden)] pub fn rest_alive(&mut self, slots: &[Node], alive: &[u64], live_count: usize) {
+        let target_slots = live_count.max(1).next_power_of_two();
         let slot_floor = (target_slots.saturating_mul(2)).max(64);
         let overflow_floor = (self.overflow.len().saturating_mul(2)).max(32);
         if self.slots.capacity() > slot_floor || self.overflow.capacity() > overflow_floor {
-            let was_synced = self.is_synced_len(nodes.len());
+            let was_synced = self.is_synced_len(live_count);
             let saved_flags = self.scan.committed_raw();
-            self.rebuild(nodes.len());
-            for (i, n) in nodes.iter().enumerate() {
-                self.insert(n.id, i);
+            self.rebuild(live_count);
+            let len = slots.len();
+            for (wi, &raw) in alive.iter().enumerate() {
+                let base = wi << 6;
+                if base >= len { break; }
+                let mut w = raw;
+                while w != 0 {
+                    let s = base | (w.trailing_zeros() as usize);
+                    w &= w - 1;
+                    if s >= len { break; }
+                    self.insert(slots[s].id, s);
+                }
             }
-            if was_synced && self.len == nodes.len() {
-                self.synced_len = Some(nodes.len());
+            if was_synced && self.len == live_count {
+                self.synced_len = Some(live_count);
                 self.scan.restore_committed(saved_flags);
             }
             self.slots.shrink_to(target_slots.max(64));
@@ -440,124 +385,6 @@ mod tests {
         idx.mark_synced_unscanned(3);
         assert!(!idx.is_synced_len(3));
         assert!(!idx.is_synced_len(2));
-    }
-
-    fn bare_node(id: u64, path: &str) -> Node {
-        use super::super::{Visual, types};
-        Node {
-            id: NodeId(id),
-            path: types::NodePath::from(path),
-            key: types::NodeKey::NONE,
-            handlers: Default::default(),
-            cold: types::NodeColdSlot::NONE,
-            vis: Visual::default(),
-            taffy: rune_layout::SlotId::default(),
-            epoch: 1,
-            flags: types::NodeFlags::default(),
-            parent_idx: types::ParentIdx::from_option(None),
-            role_tag: crate::el::RoleTag::GROUP,
-            vis_flags: crate::el::VisualFlags::default(),
-            hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
-            motion_idx: types::NodeTables::DEFAULT_MOTION,
-            geom_flags: types::NodeGeomFlags::ZERO,
-            layout_flags: types::NodeLayoutFlags::default(),
-            lang_idx: types::NodeTables::NO_LANG,
-        }
-    }
-
-    #[test]
-    fn reuse_if_same_ids_fast_path_matches_paths_and_rejects_mismatches() {
-        let lookup = |p: &str| match p {
-            "root" => NodeId(10),
-            "root/card" => NodeId(11),
-            "root/card/t" => NodeId(12),
-            "root/tail" => NodeId(13),
-            "root/other" => NodeId(99),
-            "" => NodeId(77),
-            _ => NodeId(88),
-        };
-        let old_base = [
-            bare_node(10, "root"),
-            Node::moved_stub(&bare_node(11, "root/card")),
-            Node::moved_stub(&bare_node(12, "root/card/t")),
-            bare_node(13, "root/tail"),
-        ];
-        let mut idx = NodeIndex::default();
-        idx.rebuild(4);
-        for (i, n) in old_base.iter().enumerate() {
-            idx.insert(n.id, i);
-        }
-        idx.mark_synced(4);
-        let spans = [ReusedSpan { new_start: 1, old_start: 1, len: 2, same_path: true, moved: true }];
-
-        // Matching paths on unmemoized slots reuse `old.id` without calling `resolve_id` in release.
-        let mut nodes = vec![
-            bare_node(0, "root"),
-            bare_node(11, "root/card"),
-            bare_node(12, "root/card/t"),
-            bare_node(0, "root/tail"),
-        ];
-        let mut calls = 0usize;
-        assert!(idx.reuse_if_same_ids(&old_base, &mut nodes, &spans, |p| {
-            calls += 1;
-            lookup(p)
-        }));
-        assert_eq!((nodes[0].id, nodes[3].id), (NodeId(10), NodeId(13)));
-        #[cfg(not(debug_assertions))]
-        assert_eq!(calls, 0);
-        #[cfg(debug_assertions)]
-        assert_eq!(calls, 2);
-
-        // A moved stub at an unmemoized slot must never take the path fast path.
-        let mut stub_old = old_base.clone();
-        stub_old[0] = Node::moved_stub(&old_base[0]);
-        let mut stub_new = vec![
-            bare_node(0, ""),
-            bare_node(11, "root/card"),
-            bare_node(12, "root/card/t"),
-            bare_node(0, "root/tail"),
-        ];
-        calls = 0;
-        assert!(!idx.reuse_if_same_ids(&stub_old, &mut stub_new, &spans, |p| {
-            calls += 1;
-            lookup(p)
-        }));
-        assert_eq!(calls, 1);
-
-        // A zero `old.id` also bypasses the fast path and rejects the slot.
-        let mut zero_old = old_base.clone();
-        zero_old[0].id = NodeId(0);
-        let mut zero_new = vec![
-            bare_node(0, "root"),
-            bare_node(11, "root/card"),
-            bare_node(12, "root/card/t"),
-            bare_node(0, "root/tail"),
-        ];
-        calls = 0;
-        assert!(!idx.reuse_if_same_ids(&zero_old, &mut zero_new, &spans, |p| {
-            calls += 1;
-            lookup(p)
-        }));
-        assert_eq!(calls, 1);
-
-        // Trailing path mismatch and span-root id mismatch both reject.
-        let mut diff_tail = vec![
-            bare_node(0, "root"),
-            bare_node(11, "root/card"),
-            bare_node(12, "root/card/t"),
-            bare_node(0, "root/other"),
-        ];
-        assert!(!idx.reuse_if_same_ids(&old_base, &mut diff_tail, &spans, lookup));
-        assert_eq!(diff_tail[3].id, NodeId(99));
-
-        let mut diff_root = vec![
-            bare_node(10, "root"),
-            bare_node(99, "root/card"),
-            bare_node(12, "root/card/t"),
-            bare_node(13, "root/tail"),
-        ];
-        assert!(!idx.reuse_if_same_ids(&old_base, &mut diff_root, &spans, lookup));
-        assert!(!idx.reuse_if_same_ids(&old_base, &mut diff_root, &[], lookup));
     }
 
     #[test]

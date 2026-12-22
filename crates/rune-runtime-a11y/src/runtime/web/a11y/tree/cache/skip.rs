@@ -15,7 +15,6 @@ use super::buf::{
     OpenRec, WebInh,
 };
 use crate::dirty::{A11yDirtyTracker, DfsMap};
-use crate::runtime::memo_reuse::A11yReusedSpan;
 use crate::runtime::{HashMap, Node, RuntimeCore};
 use crate::text::Language;
 
@@ -78,20 +77,6 @@ fn find_preorder_end_with(n: usize, i: usize, hint_len: Option<usize>, is_desc: 
 #[inline]
 #[doc(hidden)] pub fn find_preorder_end(nodes: &[Node], i: usize, hint_len: Option<usize>) -> usize {
     find_preorder_end_with(nodes.len(), i, hint_len, |k, anc| is_descendant_of(nodes, k, anc))
-}
-
-#[inline]
-#[doc(hidden)] pub fn can_scan_unclaimed_gaps(spans: &[A11yReusedSpan], prev_len: usize) -> bool {
-    if spans.is_empty() { return false; }
-    let (mut covered, mut prev_end) = (0usize, 0u32);
-    for s in spans {
-        if s.old_start < prev_end { return false; }
-        let Some(end) = s.old_start.checked_add(s.len) else { return false; };
-        if end as usize > prev_len { return false; }
-        prev_end = end;
-        covered += s.len as usize;
-    }
-    prev_len.saturating_sub(covered) <= UNCLAIMED_SCAN_LIMIT
 }
 
 /// Matches current slot `cur_slot` (`id`) against `prev_nodes` via `dirty` in `O(1)`, monotonic

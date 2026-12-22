@@ -1,14 +1,84 @@
-//! Subtree splicing and node/Taffy emission for virtual remount passes.
+//! In-place subtree splicing and node/Taffy reconciliation for virtual remount passes.
 
+use std::cmp::Ordering;
 use std::ops::Range;
 use std::rc::Rc;
 
 use super::*;
 
+/// Compares two present slots in `tree`'s pre-order traversal (`SlotTopo` sibling order) without
+/// assuming slot indices increase in pre-order.
+pub(crate) fn cmp_preorder(tree: &types::TreeState, a: usize, b: usize) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    let limit = tree.slot_cap();
+    let depth = |mut s: usize| {
+        let mut d = 0usize;
+        while let Some(p) = tree.parent_of(s) {
+            d += 1;
+            if d > limit || p == s {
+                break;
+            }
+            s = p;
+        }
+        d
+    };
+    let mut da = depth(a);
+    let mut db = depth(b);
+    let mut ca = a;
+    let mut cb = b;
+    while da > db {
+        let Some(p) = tree.parent_of(ca) else { break };
+        if p == cb {
+            return Ordering::Greater;
+        }
+        ca = p;
+        da -= 1;
+    }
+    while db > da {
+        let Some(p) = tree.parent_of(cb) else { break };
+        if p == ca {
+            return Ordering::Less;
+        }
+        cb = p;
+        db -= 1;
+    }
+    let mut up_steps = 0usize;
+    while let (Some(pa), Some(pb)) = (tree.parent_of(ca), tree.parent_of(cb)) {
+        if pa == pb {
+            let mut fa = tree.next_sibling(ca);
+            let mut fb = tree.next_sibling(cb);
+            let mut sib_steps = 0usize;
+            while fa.is_some() || fb.is_some() {
+                if fa == Some(cb) {
+                    return Ordering::Less;
+                }
+                if fb == Some(ca) {
+                    return Ordering::Greater;
+                }
+                sib_steps += 1;
+                if sib_steps > limit {
+                    break;
+                }
+                fa = fa.and_then(|s| tree.next_sibling(s));
+                fb = fb.and_then(|s| tree.next_sibling(s));
+            }
+            break;
+        }
+        up_steps += 1;
+        if up_steps > limit || pa == ca || pb == cb {
+            break;
+        }
+        ca = pa;
+        cb = pb;
+    }
+    ca.cmp(&cb)
+}
+
 #[doc(hidden)] pub struct ListPlan {
     #[doc(hidden)] pub path: String,
     #[doc(hidden)] pub old_list_idx: usize,
-    #[doc(hidden)] pub list_subtree_end: usize,
     #[doc(hidden)] pub range: Range<usize>,
     #[doc(hidden)] pub grid_cols: usize,
     #[doc(hidden)] pub col_range: Range<usize>,
@@ -18,7 +88,7 @@ use super::*;
     #[doc(hidden)] pub pad_start: f32,
     #[doc(hidden)] pub pad_end: f32,
     #[doc(hidden)] pub horizontal: bool,
-    #[doc(hidden)] pub mounted_rows: HashMap<String, (usize, usize)>,
+    #[doc(hidden)] pub mounted_rows: HashMap<String, usize>,
     #[doc(hidden)] pub focused: Option<usize>,
     #[doc(hidden)] pub pinned: Vec<usize>,
     #[doc(hidden)] pub rows: Rc<crate::el::virtual_rows::RowSource>,
@@ -57,23 +127,31 @@ pub(super) fn build_indexed_row(
     row
 }
 
-/// Whether every node in `range` still owns a live slot in `taffy`, preventing reuse of
-/// Taffy slots freed by an earlier aborted remount pass's `finish_flatten()`.
+/// Whether every present node in `root`'s subtree still owns a live slot in `taffy`, preventing
+/// reuse of Taffy slots freed by an earlier aborted pass.
 #[inline]
-#[doc(hidden)] pub fn subtree_taffy_live(nodes: &[Node], taffy: &LayoutEngine, range: Range<usize>) -> bool {
-    nodes[range].iter().all(|n| taffy.mounted_style(n.id.0, n.taffy).is_some())
+#[doc(hidden)] pub fn subtree_taffy_live(
+    tree: &types::TreeState,
+    taffy: &LayoutEngine,
+    root: usize,
+) -> bool {
+    tree.is_present(root)
+        && tree.walk_present_from(root).all(|s| {
+            let n = tree.node(s);
+            taffy.mounted_style(n.id.0, n.taffy).is_some()
+        })
 }
 
 #[inline]
 #[doc(hidden)] pub fn can_reuse_item(
-    nodes: &[Node],
+    tree: &types::TreeState,
     taffy: &LayoutEngine,
     plan: &virtual_items::ItemsPlan,
     key: &str,
 ) -> bool {
     plan.mounted_items
         .get(key)
-        .is_some_and(|&(rs, re)| subtree_taffy_live(nodes, taffy, rs..re))
+        .is_some_and(|&root| subtree_taffy_live(tree, taffy, root))
 }
 
 impl ListPlan {
@@ -86,18 +164,25 @@ impl ListPlan {
         )
     }
 
-    #[doc(hidden)] pub fn can_reuse_row(&self, nodes: &[Node], taffy: &LayoutEngine, key: &str, row_i: usize) -> bool {
-        let Some(&(rs, re)) = self.mounted_rows.get(key) else { return false };
-        if !subtree_taffy_live(nodes, taffy, rs..re) {
+    #[doc(hidden)] pub fn can_reuse_row(
+        &self,
+        tree: &types::TreeState,
+        taffy: &LayoutEngine,
+        key: &str,
+        row_i: usize,
+    ) -> bool {
+        let Some(&rs) = self.mounted_rows.get(key) else { return false };
+        if !subtree_taffy_live(tree, taffy, rs) {
             return false;
         }
+        let node = tree.node(rs);
         if let Some(ppos) = self.pinned_headers.position(row_i) {
             let pinned_top = self.pinned_tops.as_slice()[ppos];
-            !nodes[rs].in_flow()
-                && taffy.style(nodes[rs].taffy).inset().top
+            !node.in_flow()
+                && taffy.style(node.taffy).inset().top
                     == LengthPercentageAuto::length(pinned_top)
         } else {
-            nodes[rs].in_flow()
+            node.in_flow()
         }
     }
 }
@@ -125,236 +210,43 @@ impl Plan {
     }
 }
 
-impl Node {
-    #[inline]
-    #[doc(hidden)] pub fn take_moved(slot: &mut Self) -> Self {
-        Self::take_moved_inner(slot, true)
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn take_moved_inner(slot: &mut Self, check_secure: bool) -> Self {
-        debug_assert!(
-            !slot.has_table_overflow(),
-            "Node::take_moved must not replace a table-overflow slot with moved_stub"
-        );
-        debug_assert!(
-            check_secure || !slot.is_secure(),
-            "Node::take_moved_inner(slot, false) called on a secure node"
-        );
-        let stub = Self::moved_stub(slot);
-        let mut n = std::mem::replace(slot, stub);
-        if check_secure && n.is_secure() {
-            n.set_text_layout(None);
-            n.set_elided(None);
-            n.clear_tabular_layout();
-            n.clear_run_layout();
-        } else if let Some(rare) = n.cold.get().and_then(|c| c.rare.get()) {
-            let clear_tab =
-                rare.tabular_layout.is_some() && !n.text().is_some_and(|t| t.cold.live.is_some());
-            let clear_run = rare.run_layout.is_some();
-            if clear_tab || clear_run {
-                let rare_mut = n.cold_mut().rare_mut();
-                if clear_tab {
-                    rare_mut.tabular_layout = None;
-                }
-                if clear_run {
-                    rare_mut.run_layout = None;
-                }
-            }
-        }
-        n.clear_commit_marks();
-        n
-    }
-
-    /// Clones a reusable slot carrying a rare table-overflow payload without replacing it with
-    /// `moved_stub`, preserving non-secure `text_layout`, `elided`, and `epoch` for `PaintKeep`.
-    #[doc(hidden)] pub fn clone_moved(slot: &Self) -> Self {
-        let mut n = slot.clone();
-        if n.is_secure() {
-            n.set_text_layout(None);
-            n.set_elided(None);
-            n.clear_tabular_layout();
-        } else if !n.text().is_some_and(|t| t.cold.live.is_some()) {
-            n.clear_tabular_layout();
-        }
-        n.clear_commit_marks();
-        n.clear_run_layout();
-        n
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn move_slice(
-    old_nodes: &mut [Node],
-    range: Range<usize>,
-    nodes: &mut Vec<Node>,
-    old_to_new: &mut [u32],
-    taffy: &mut LayoutEngine,
-    reused: &mut Vec<memo_reuse::ReusedSpan>,
-    root_virtual_mount: Option<bool>,
-    mut boundary: Option<&mut boundary::EmitBoundary>,
-) {
-    if range.is_empty() {
-        return;
-    }
-    let start = range.start;
-    let len = range.len();
-    let new_start = nodes.len();
-    let mut has_input = false;
-    for (k, old_idx) in range.enumerate() {
-        let new_idx = new_start + k;
-        old_to_new[old_idx] = new_idx as u32;
-        let slot = &mut old_nodes[old_idx];
-        taffy.reuse_slot(slot.taffy, new_idx as u32);
-        let old_parent = slot.parent();
-        let virtual_mount = if k == 0 { root_virtual_mount.unwrap_or(false) } else { false };
-        let n = if slot.input.is_some() {
-            has_input = true;
-            let keep_paragraphs = matches!(slot.text_layout(), Some(TextLayout::Paragraphs(_)));
-            let mut copy = slot.clone();
-            if !keep_paragraphs {
-                copy.set_text_layout(None);
-            }
-            copy.set_elided(None);
-            copy.clear_tabular_layout();
-            copy.epoch = crate::runtime::paint::state::next_epoch();
-            copy.clear_commit_marks();
-            copy.set_scale_track(false);
-            copy.set_group_fade(false);
-            copy.set_virtual_mount(virtual_mount);
-            copy.set_parent(old_parent.map(|p| old_to_new[p] as usize));
-            copy.geom_flags = types::NodeGeomFlags::ZERO;
-            copy.clear_run_layout();
-            copy
-        } else {
-            let mut n = if slot.has_table_overflow() {
-                has_input = true;
-                Node::clone_moved(slot)
-            } else {
-                Node::take_moved(slot)
-            };
-            n.set_scale_track(false);
-            n.set_group_fade(false);
-            n.set_virtual_mount(virtual_mount);
-            n.set_parent(old_parent.map(|p| old_to_new[p] as usize));
-            n.geom_flags = types::NodeGeomFlags::ZERO;
-            n
-        };
-        if let Some(b) = boundary.as_deref_mut() {
-            b.on_moved_node(old_idx, new_idx, &n);
-        }
-        nodes.push(n);
-    }
-    reused.push(memo_reuse::ReusedSpan {
-        new_start,
-        old_start: start,
-        len,
-        same_path: true,
-        moved: !has_input,
-    });
-}
-
 #[doc(hidden)] pub struct EmitCtx<'a> {
-    #[doc(hidden)] pub old_nodes: &'a mut [Node],
-    #[doc(hidden)] pub node_index: &'a NodeIndex,
+    #[doc(hidden)] pub tree: &'a mut types::TreeState,
+    #[doc(hidden)] pub delta: &'a mut types::CommitDelta,
+    #[doc(hidden)] pub undo: &'a mut types::CommitUndo,
     #[doc(hidden)] pub committing: bool,
     #[doc(hidden)] pub empty_committed: &'a HashMap<u64, memo_reuse::FlattenedMemo>,
-    #[doc(hidden)] pub path_ids: &'a mut HashMap<types::NodePath, NodeId>,
-    #[doc(hidden)] pub next_id: &'a mut u64,
-    #[doc(hidden)] pub tables: &'a mut types::NodeTables,
-    #[doc(hidden)] pub prev_overrides: Option<&'a HashMap<NodeId, MRect>>,
-    #[doc(hidden)] pub hidden_boxes: &'a [(NodeId, rune_layout::BoxLayout)],
     #[doc(hidden)] pub foreground: Option<Color>,
     #[doc(hidden)] pub frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
     #[doc(hidden)] pub scale: f32,
     #[doc(hidden)] pub virtuals: &'a HashMap<String, crate::el::virtual_list::VirtualList>,
-    #[doc(hidden)] pub on_spine: &'a [bool],
-    #[doc(hidden)] pub plans: Vec<(usize, Option<Plan>)>,
-    #[doc(hidden)] pub plan_cursor: usize,
     #[doc(hidden)] pub taffy: LayoutEngine,
-    #[doc(hidden)] pub nodes: Vec<Node>,
     #[doc(hidden)] pub pending: Vec<memo_reuse::PendingFlat>,
-    #[doc(hidden)] pub reused: Vec<memo_reuse::ReusedSpan>,
     #[doc(hidden)] pub path_buf: String,
-    #[doc(hidden)] pub old_to_new: Vec<u32>,
     #[doc(hidden)] pub boundary: Option<boundary::EmitBoundary>,
 }
 
 impl EmitCtx<'_> {
-    #[doc(hidden)] pub fn take_plan(&mut self, old_idx: usize) -> Option<Plan> {
-        while self.plan_cursor < self.plans.len() && self.plans[self.plan_cursor].1.is_none() {
-            self.plan_cursor += 1;
+    #[inline]
+    fn update_virtual_mount(&mut self, row_slot: usize, quiet: bool) {
+        if self.tree.node(row_slot).virtual_mount() != quiet {
+            self.tree.record_node_mutation(row_slot, self.undo, Some(self.delta));
+            self.tree.node_mut(row_slot).set_virtual_mount(quiet);
         }
-        let &(cur_idx, _) = self.plans.get(self.plan_cursor)?;
-        if old_idx < cur_idx {
-            return None;
-        }
-        if old_idx == cur_idx {
-            let plan = self.plans[self.plan_cursor].1.take();
-            self.plan_cursor += 1;
-            return plan;
-        }
-        let rel = self.plans[self.plan_cursor + 1..].partition_point(|&(idx, _)| idx < old_idx);
-        let slot = self.plans.get_mut(self.plan_cursor + 1 + rel)?;
-        (slot.0 == old_idx).then(|| slot.1.take()).flatten()
-    }
-
-    #[doc(hidden)] pub fn has_plan_in(&self, range: Range<usize>) -> bool {
-        let slice = &self.plans[self.plan_cursor..];
-        let Some(&(first_idx, _)) = slice.first() else { return false };
-        if range.end <= first_idx {
-            return false;
-        }
-        let start = slice.partition_point(|&(idx, _)| idx < range.start);
-        slice[start..]
-            .iter()
-            .take_while(|&&(idx, _)| idx < range.end)
-            .any(|(_, p)| p.is_some())
-    }
-
-    fn move_container(&mut self, old_idx: usize, virtual_mount: bool) -> (usize, NodeId, SlotId, Spring, RowLayout) {
-        let new_idx = self.nodes.len();
-        if let Some(b) = self.boundary.as_mut() {
-            b.on_moved_container(old_idx, new_idx);
-        }
-        self.old_to_new[old_idx] = new_idx as u32;
-        let slot = &mut self.old_nodes[old_idx];
-        let old_parent = slot.parent();
-        let moved = !slot.has_table_overflow();
-        let mut n = if moved { Node::take_moved(slot) } else { Node::clone_moved(slot) };
-        n.set_scale_track(false);
-        n.set_group_fade(false);
-        n.set_virtual_mount(virtual_mount);
-        n.set_parent(old_parent.map(|p| self.old_to_new[p] as usize));
-        n.geom_flags = types::NodeGeomFlags::ZERO;
-        let info = (new_idx, n.id, n.taffy, self.tables.node_motion(&n), n.in_row());
-        self.nodes.push(n);
-        self.reused.push(memo_reuse::ReusedSpan {
-            new_start: new_idx,
-            old_start: old_idx,
-            len: 1,
-            same_path: true,
-            moved,
-        });
-        info
     }
 
     fn flatten_child(
         &mut self,
         el: El,
-        parent_idx: usize,
+        parent_slot: usize,
         pos: usize,
         motion: Spring,
         in_row: RowLayout,
         parent_row: bool,
     ) -> (SlotId, bool) {
         self.path_buf.clear();
-        self.path_buf.push_str(&self.nodes[parent_idx].path);
+        self.path_buf.push_str(&self.tree.node(parent_slot).path);
         let mut memo_ctx = memo_reuse::MemoFlattenCtx {
-            old_nodes: &mut *self.old_nodes,
-            old_present_len: 0,
-            old_node_index: self.node_index,
-            old_cursor: 0,
             committing: self.committing,
             committed: self.empty_committed,
             committed_lists: self.empty_committed,
@@ -362,195 +254,229 @@ impl EmitCtx<'_> {
             parked: None,
             retained: None,
             pending: std::mem::take(&mut self.pending),
-            reused: std::mem::take(&mut self.reused),
-            path_ids: &mut *self.path_ids,
-            next_id: &mut *self.next_id,
-            tables: &mut *self.tables,
-            prev_overrides: self.prev_overrides,
-            hidden_boxes: self.hidden_boxes,
             foreground: self.foreground,
             live_clock: None,
             lands: false,
             missed_virtual_memo: false,
             frozen_texts: self.frozen_texts,
             frozen_applied: 0,
+            reused_count: 0,
+            scope_parent: Some(parent_slot),
         };
         let res = flatten::flatten_with_buf(
             el,
-            flatten::Place::child(parent_idx, pos, motion, in_row, parent_row),
-            &mut flatten::FlattenTarget { path_buf: &mut self.path_buf, taffy: &mut self.taffy, nodes: &mut self.nodes, scale: self.scale, memo_ctx: &mut memo_ctx },
+            flatten::Place::child(parent_slot, pos, motion, in_row, parent_row),
+            &mut flatten::FlattenTarget {
+                path_buf: &mut self.path_buf,
+                taffy: &mut self.taffy,
+                tree: self.tree,
+                delta: self.delta,
+                undo: self.undo,
+                scale: self.scale,
+                memo_ctx: &mut memo_ctx,
+            },
         );
         self.pending = memo_ctx.pending;
-        self.reused = memo_ctx.reused;
         res
     }
 
     fn sync_container(
         &mut self,
-        new_idx: usize,
+        container_slot: usize,
         id: NodeId,
         expected_taffy: SlotId,
         style: CompactStyle,
-        child_slots: Vec<SlotId>,
+        child_slots: &[SlotId],
         children_dirty: bool,
     ) -> bool {
+        debug_assert_eq!(expected_taffy.0 as usize, container_slot);
         let child_mark = self.taffy.begin_children();
-        for s in child_slots {
+        for &s in child_slots {
             self.taffy.push_child(s);
         }
-        let (slot, dirty) = self.taffy.sync_node(id.0, new_idx as u32, style, None, false, child_mark, children_dirty);
+        let (slot, dirty) = self.taffy.sync_node_hinted(
+            id.0,
+            Some(expected_taffy),
+            container_slot as u32,
+            style,
+            None,
+            false,
+            child_mark,
+            children_dirty,
+        );
         debug_assert_eq!(slot, expected_taffy);
         if dirty {
             let stop_at = self
                 .boundary
                 .as_ref()
                 .filter(|b| b.blocker.is_none())
-                .and_then(|b| b.new_scroll_idx);
+                .map(|b| b.scroll_idx);
+            let tree = &*self.tree;
             if let Some(boundary_idx) = stop_at {
-                let mut cur = self.nodes[new_idx].parent();
+                let mut cur = tree.parent_of(container_slot);
+                let mut steps = 0usize;
+                let limit = tree.slot_cap();
                 self.taffy.mark_dirty_and_ancestors(
                     expected_taffy,
                     std::iter::from_fn(|| {
                         let p = cur?;
-                        if p < boundary_idx {
+                        steps += 1;
+                        if steps > limit {
                             cur = None;
                             return None;
                         }
-                        cur = self.nodes[p].parent();
-                        Some(self.nodes[p].taffy)
+                        if p == boundary_idx {
+                            cur = None;
+                        } else {
+                            cur = tree.parent_of(p);
+                        }
+                        Some(tree.node(p).taffy)
                     }),
                 );
             } else {
                 self.taffy.mark_dirty_and_ancestors(
                     expected_taffy,
-                    std::iter::successors(self.nodes[new_idx].parent(), |&p| self.nodes[p].parent())
-                        .map(|p| self.nodes[p].taffy),
+                    std::iter::successors(tree.parent_of(container_slot), |&p| tree.parent_of(p))
+                        .map(|p| tree.node(p).taffy),
                 );
             }
         }
         dirty
     }
 
-    /// Emits old nodes in `range`, splicing any `Plan`s at their old indices (including nested
-    /// `virtual_rows` inside staying rows of an outer `virtual_rows`). Returns whether any plan
-    /// inside `range` dirtied layout.
-    #[doc(hidden)] pub fn emit_range(&mut self, range: Range<usize>, root_virtual_mount: Option<bool>) -> bool {
-        let mut any_dirty = false;
-        let mut old_idx = range.start;
-        while old_idx < range.end {
-            let root_vm = (old_idx == range.start).then_some(root_virtual_mount).flatten();
-            if let Some(plan) = self.take_plan(old_idx) {
-                match plan {
-                    Plan::List(plan) => {
-                        let (new_list_idx, list_id, list_taffy, list_motion, list_in_row) =
-                            self.move_container(old_idx, root_vm.unwrap_or(false));
-                        let mut list_style = self.taffy.style(list_taffy).clone();
-                        if plan.horizontal {
-                            list_style.set_pad_left(plan.pad_start);
-                            list_style.set_pad_right(plan.pad_end);
-                        } else {
-                            list_style.set_pad_top(plan.pad_start);
-                            list_style.set_pad_bottom(plan.pad_end);
-                            if let Some((cols, cell_w, pad_l, pad_r, update_tracks)) = plan.grid_col_style {
-                                if update_tracks
-                                    && (cfg!(feature = "hot") || crate::el::used::virtual_grid_used())
-                                    && cell_w > 0.0
-                                {
-                                    let tracks = vec![(cell_w, 0.0); cols.max(1)];
-                                    list_style.set_grid_columns(&tracks);
-                                }
-                                list_style.set_pad_left(pad_l);
-                                list_style.set_pad_right(pad_r);
-                            }
-                        }
-                        let parent_row = matches!(list_style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
-
-                        let mounted_iter = plan.mounted_indices();
-                        let mut row_slots = Vec::with_capacity(mounted_iter.size_hint().0);
-                        let mut any_row_dirty = false;
-                        let no_built_rows = plan.built_rows.is_empty();
-                        let mut built_iter = plan.built_rows.into_iter().peekable();
-                        let keys = &self.virtuals[&plan.path].keys;
-                        for (pos, row_i) in mounted_iter.enumerate() {
-                            if built_iter.peek().is_some_and(|(p, _, _)| *p == pos) {
-                                let (_, _, row_el) = built_iter.next().unwrap();
-                                let (kid_slot, kid_dirty) =
-                                    self.flatten_child(row_el, new_list_idx, pos, list_motion, list_in_row, parent_row);
-                                row_slots.push(kid_slot);
-                                any_row_dirty |= kid_dirty;
-                            } else {
-                                let &(rs, re) = &plan.mounted_rows[keys[row_i].as_str()];
-                                let row_taffy = self.old_nodes[rs].taffy;
-                                if self.has_plan_in(rs..re) {
-                                    any_row_dirty |= self.emit_range(rs..re, Some(plan.quiet[pos]));
-                                } else {
-                                    move_slice(self.old_nodes, rs..re, &mut self.nodes, &mut self.old_to_new, &mut self.taffy, &mut self.reused, Some(plan.quiet[pos]), self.boundary.as_mut());
-                                }
-                                row_slots.push(row_taffy);
-                            }
-                        }
-                        any_dirty |= self.sync_container(new_list_idx, list_id, list_taffy, list_style, row_slots, any_row_dirty);
-                        if no_built_rows
-                            && !any_row_dirty
-                            && let Some((flat_id, inherited, hover_within)) = plan.keep_flat
-                        {
-                            self.pending.push(memo_reuse::PendingFlat {
-                                target: memo_reuse::FlatTarget::List(flat_id),
-                                start: new_list_idx,
-                                len: self.nodes.len() - new_list_idx,
-                                inherited,
-                                hover_within,
-                            });
-                        }
-                        old_idx = plan.list_subtree_end;
-                    }
-                    Plan::Items(plan) => {
-                        let (new_container_idx, container_id, container_taffy, container_motion, container_in_row) =
-                            self.move_container(old_idx, root_vm.unwrap_or(false));
-                        let container_style = self.taffy.style(container_taffy).clone();
-                        let parent_row = matches!(container_style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
-
-                        let mut item_slots = Vec::with_capacity(plan.next_mounted.len());
-                        let mut any_item_dirty = false;
-                        let mut built_iter = plan.built_items.into_iter().peekable();
-                        for (pos, key) in plan.next_mounted.iter().enumerate() {
-                            if built_iter.peek().is_some_and(|(p, _)| *p == pos) {
-                                let (_, item_el) = built_iter.next().unwrap();
-                                let (kid_slot, kid_dirty) =
-                                    self.flatten_child(item_el, new_container_idx, pos, container_motion, container_in_row, parent_row);
-                                item_slots.push(kid_slot);
-                                any_item_dirty |= kid_dirty;
-                            } else {
-                                let &(rs, re) = &plan.mounted_items[key];
-                                let item_taffy = self.old_nodes[rs].taffy;
-                                move_slice(self.old_nodes, rs..re, &mut self.nodes, &mut self.old_to_new, &mut self.taffy, &mut self.reused, Some(false), self.boundary.as_mut());
-                                item_slots.push(item_taffy);
-                            }
-                        }
-                        any_dirty |= self.sync_container(new_container_idx, container_id, container_taffy, container_style, item_slots, any_item_dirty);
-                        old_idx = plan.subtree_end;
-                    }
+    fn apply_list_plan(&mut self, plan: ListPlan, dirty_plans: &[usize]) -> bool {
+        let list_slot = plan.old_list_idx;
+        let (list_id, list_taffy, list_motion, list_in_row) = {
+            let n = self.tree.node(list_slot);
+            (n.id, n.taffy, self.tree.tables.node_motion(n), n.in_row())
+        };
+        let mut list_style = self.taffy.style(list_taffy).clone();
+        if plan.horizontal {
+            list_style.set_pad_left(plan.pad_start);
+            list_style.set_pad_right(plan.pad_end);
+        } else {
+            list_style.set_pad_top(plan.pad_start);
+            list_style.set_pad_bottom(plan.pad_end);
+            if let Some((cols, cell_w, pad_l, pad_r, update_tracks)) = plan.grid_col_style {
+                if update_tracks
+                    && (cfg!(feature = "hot") || crate::el::used::virtual_grid_used())
+                    && cell_w > 0.0
+                {
+                    let tracks = vec![(cell_w, 0.0); cols.max(1)];
+                    list_style.set_grid_columns(&tracks);
                 }
-            } else if self.on_spine[old_idx] {
-                move_slice(self.old_nodes, old_idx..old_idx + 1, &mut self.nodes, &mut self.old_to_new, &mut self.taffy, &mut self.reused, root_vm, self.boundary.as_mut());
-                old_idx += 1;
-            } else {
-                let mut sub_end = old_idx + 1;
-                while sub_end < range.end && self.old_nodes[sub_end].parent().is_some_and(|p| p >= old_idx) {
-                    sub_end += 1;
-                }
-                move_slice(self.old_nodes, old_idx..sub_end, &mut self.nodes, &mut self.old_to_new, &mut self.taffy, &mut self.reused, root_vm, self.boundary.as_mut());
-                old_idx = sub_end;
+                list_style.set_pad_left(pad_l);
+                list_style.set_pad_right(pad_r);
             }
         }
-        any_dirty
+        let parent_row = matches!(list_style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
+
+        let mounted_iter = plan.mounted_indices();
+        let cap = mounted_iter.size_hint().0;
+        let mut row_taffy_slots = Vec::with_capacity(cap);
+        let mut new_row_slots = Vec::with_capacity(cap);
+        let mut any_row_dirty = false;
+        let no_built_rows = plan.built_rows.is_empty();
+        let mut built_iter = plan.built_rows.into_iter().peekable();
+        let keys = &self.virtuals[&plan.path].keys;
+        for (pos, row_i) in mounted_iter.enumerate() {
+            if built_iter.peek().is_some_and(|(p, _, _)| *p == pos) {
+                let (_, _, row_el) = built_iter.next().unwrap();
+                let (kid_slot, kid_dirty) =
+                    self.flatten_child(row_el, list_slot, pos, list_motion, list_in_row, parent_row);
+                row_taffy_slots.push(kid_slot);
+                new_row_slots.push(kid_slot.0 as usize);
+                any_row_dirty |= kid_dirty;
+            } else {
+                let rs = plan.mounted_rows[keys[row_i].as_str()];
+                self.update_virtual_mount(rs, plan.quiet[pos]);
+                if !dirty_plans.is_empty()
+                    && dirty_plans.iter().any(|&ps| self.tree.contains_descendant(rs, ps))
+                {
+                    any_row_dirty = true;
+                }
+                row_taffy_slots.push(self.tree.node(rs).taffy);
+                new_row_slots.push(rs);
+            }
+        }
+        self.tree.replace_children(list_slot, &new_row_slots, self.undo, self.delta);
+        let dirty = self.sync_container(list_slot, list_id, list_taffy, list_style, &row_taffy_slots, any_row_dirty);
+        if no_built_rows
+            && !any_row_dirty
+            && let Some((flat_id, inherited, hover_within)) = plan.keep_flat
+        {
+            self.pending.push(memo_reuse::PendingFlat {
+                target: memo_reuse::FlatTarget::List(flat_id),
+                root_slot: list_slot,
+                sibling_roots: rune_core::SmallVec::new(),
+                node_count: self.tree.walk_present_from(list_slot).count(),
+                inherited,
+                hover_within,
+            });
+        }
+        dirty
+    }
+
+    fn apply_items_plan(&mut self, plan: virtual_items::ItemsPlan, dirty_plans: &[usize]) -> bool {
+        let container_slot = plan.old_idx;
+        let (container_id, container_taffy, container_motion, container_in_row) = {
+            let n = self.tree.node(container_slot);
+            (n.id, n.taffy, self.tree.tables.node_motion(n), n.in_row())
+        };
+        let container_style = self.taffy.style(container_taffy).clone();
+        let parent_row = matches!(container_style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
+
+        let mut item_taffy_slots = Vec::with_capacity(plan.next_mounted.len());
+        let mut new_item_slots = Vec::with_capacity(plan.next_mounted.len());
+        let mut any_item_dirty = false;
+        let mut built_iter = plan.built_items.into_iter().peekable();
+        for (pos, key) in plan.next_mounted.iter().enumerate() {
+            if built_iter.peek().is_some_and(|(p, _)| *p == pos) {
+                let (_, item_el) = built_iter.next().unwrap();
+                let (kid_slot, kid_dirty) =
+                    self.flatten_child(item_el, container_slot, pos, container_motion, container_in_row, parent_row);
+                item_taffy_slots.push(kid_slot);
+                new_item_slots.push(kid_slot.0 as usize);
+                any_item_dirty |= kid_dirty;
+            } else {
+                let rs = plan.mounted_items[key];
+                self.update_virtual_mount(rs, false);
+                if !dirty_plans.is_empty()
+                    && dirty_plans.iter().any(|&ps| self.tree.contains_descendant(rs, ps))
+                {
+                    any_item_dirty = true;
+                }
+                item_taffy_slots.push(self.tree.node(rs).taffy);
+                new_item_slots.push(rs);
+            }
+        }
+        self.tree.replace_children(container_slot, &new_item_slots, self.undo, self.delta);
+        self.sync_container(container_slot, container_id, container_taffy, container_style, &item_taffy_slots, any_item_dirty)
+    }
+
+    /// Applies pre-order-sorted `plans` bottom-up (innermost nested lists first) directly in place
+    /// on `self.tree` inside an active `LayoutStore::begin_partial_commit`. Staying rows remain
+    /// mounted untouched except for `virtual_mount(quiet)` updates; outgoing slots are removed by
+    /// the caller after all plans complete.
+    #[doc(hidden)] pub fn apply_plans(&mut self, plans: Vec<Plan>) {
+        let mut dirty_plans: rune_core::SmallVec<usize, 4> = rune_core::SmallVec::new();
+        for plan in plans.into_iter().rev() {
+            let slot = plan.old_idx();
+            let dirty = match plan {
+                Plan::List(p) => self.apply_list_plan(p, &dirty_plans),
+                Plan::Items(p) => self.apply_items_plan(p, &dirty_plans),
+            };
+            if dirty {
+                dirty_plans.push(slot);
+            }
+        }
     }
 }
 
 /// Verifies every staying uniform `virtual_grid` cell has height `hb`, zero definite vertical
 /// margins, and row-to-row `local.y` track spacing matching `f32::from_bits(hb) + v.gap`.
 #[doc(hidden)] pub fn staying_grid_rows_match_uniform(
-    nodes: &[Node],
+    tree: &types::TreeState,
     layout: &LayoutEngine,
     geom: types::NodeGeom<'_>,
     v: &crate::el::virtual_list::VirtualList,
@@ -564,9 +490,9 @@ impl EmitCtx<'_> {
     };
     let mut prev_row_y: Option<(usize, f32)> = None;
     for row_i in plan.mounted_indices() {
-        let Some(&(rs, _)) = plan.mounted_rows.get(v.keys[row_i].as_str()) else { continue };
-        let m = layout.style(nodes[rs].taffy).margin();
-        let rl = geom.local(nodes, rs);
+        let Some(&rs) = plan.mounted_rows.get(v.keys[row_i].as_str()) else { continue };
+        let m = layout.style(tree.node(rs).taffy).margin();
+        let rl = geom.local_tree(tree, rs);
         if rl.h.to_bits() != hb || !zero_len(m.top.into_raw()) || !zero_len(m.bottom.into_raw()) {
             return false;
         }

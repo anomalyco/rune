@@ -477,8 +477,7 @@ fn elem_info<S: 'static>(rt: &Runtime<S>, key: &str) -> crate::ElementInfo {
 
 fn key_node_id<S: 'static>(rt: &Runtime<S>, key: &str) -> rune_motion::NodeId {
     rt.tree
-        .nodes
-        .iter()
+        .iter_present_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key}"))
         .id

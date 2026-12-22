@@ -146,13 +146,9 @@ fn packed_node_flags_and_moved_stub_preserve_hidden_inert_selection_off_and_flow
 
     let hidden = find(&rt, "hidden-child");
     assert!(hidden.hidden() && hidden.inert() && hidden.selection_off() && hidden.flow() == crate::el::Flow::Rtl);
-    let stub = Node::moved_stub(hidden);
-    assert!(stub.is_moved_stub());
-    assert!(stub.cold.is_empty() && stub.key.is_none());
-    assert_eq!(stub.hidden(), hidden.hidden());
-    assert!(!stub.inert());
-    assert_eq!(stub.selection_off(), hidden.selection_off());
-    assert_eq!(stub.flow(), hidden.flow());
+    let stub = Node::tombstone();
+    assert!(!stub.is_moved_stub());
+    assert!(stub.id.0 == 0 && stub.cold.is_empty() && stub.key.is_none());
 
     let inert = find(&rt, "inert-child");
     assert!(!inert.hidden() && inert.inert() && inert.selection_off() && inert.flow() == crate::el::Flow::Rtl);
@@ -689,10 +685,10 @@ fn shared_slot_diff_and_release_hidden_preserve_geometry() {
     fn view(s: &S, _: &mut crate::Cx<S>) -> El {
         col().size(300.0, 100.0).child(el().key("box").size(s.w, 30.0).padding(4.0))
     }
-    let find = |nodes: &[Node], k: &str| nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap();
-
     let mut rt = Runtime::new(S { w: 80.0 }, view, (300.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
+    let oi = rt.tree.find_slot(|n| n.key.as_deref() == Some("box")).unwrap();
+    let old_taffy = rt.tree.node(oi).taffy;
 
     rt.update(|s, tx| {
         s.w = 140.0;
@@ -700,12 +696,11 @@ fn shared_slot_diff_and_release_hidden_preserve_geometry() {
     });
     let tx = rt.transaction();
     let measured = rt.measure(&tx);
-    let oi = rt.tree.find_slot(|n| n.key.as_deref() == Some("box")).unwrap();
-    let ni = find(&measured.nodes, "box");
-    assert_eq!(rt.tree.node(oi).taffy, measured.nodes[ni].taffy, "resized node keeps its SlotId");
+    let ni = rt.tree.find_slot(|n| n.key.as_deref() == Some("box")).unwrap();
+    assert_eq!(old_taffy, rt.tree.node(ni).taffy, "resized node keeps its SlotId");
     let lay = if measured.owns_layout { &measured.layout } else { &rt.commit.layout };
-    assert_eq!(rt.tree.prev_geom(lay).w(rt.tree.node(oi)), 80.0);
-    assert_eq!(measured.geom().w(&measured.nodes[ni]), 140.0);
+    assert_eq!(rt.tree.prev_geom(lay).w(rt.tree.node(ni)), 80.0);
+    assert_eq!(measured.geom(&rt.tree).w(rt.tree.node(ni)), 140.0);
     rt.core_mut().discard_measured(measured);
 
     rt.invalidate();
@@ -783,7 +778,7 @@ fn root_origins_track_cleared_anchor_prune_and_rest_trim() {
     }
     let mut rt = Runtime::new(200usize, view, (400.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    assert_eq!(rt.tree.root_origins.len(), rt.tree.live_len());
+    assert_eq!(rt.tree.root_origins.len(), rt.tree.slot_cap());
     let pop_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("missing-pop")).unwrap();
     let pop_l = rt.node_local(pop_i);
     assert_eq!((pop_l.w, pop_l.h), (24.0, 12.0));
@@ -791,15 +786,15 @@ fn root_origins_track_cleared_anchor_prune_and_rest_trim() {
     let big_cap = rt.tree.root_origins.capacity();
     rt.update(|n, _| *n = 2);
     rt.frame(0.016);
-    assert_eq!(rt.tree.root_origins.len(), rt.tree.live_len());
+    assert_eq!(rt.tree.root_origins.len(), rt.tree.slot_cap());
     for _ in 0..180 {
         rt.frame(1.0 / 60.0);
         if rt.tree.live_len() == 4 { break; }
     }
     rt.prune_exited();
-    assert_eq!(rt.tree.root_origins.len(), rt.tree.live_len());
+    assert_eq!(rt.tree.root_origins.len(), rt.tree.slot_cap());
     let r1_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("r-1")).unwrap();
     assert_eq!(rt.node_target(r1_i), [0.0, 10.0, 40.0, 20.0]);
-    rt.core_mut().tree.rest(true, None);
+    rt.rest();
     assert!(big_cap >= 200 && rt.tree.root_origins.capacity() <= 64);
 }

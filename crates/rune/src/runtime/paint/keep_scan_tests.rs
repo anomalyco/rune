@@ -932,21 +932,13 @@ fn same_topo_structural_detection_and_end_reuse_across_commits() {
         col().key("root").size(240.0, 240.0).child(group_a).child(group_b)
     }
 
-    let oracle_ends = |tree: &types::TreeState| -> Vec<u32> {
-        let n = tree.live_len();
-        let mut end = vec![n as u32; n];
-        let mut open: Vec<usize> = Vec::new();
-        for (i, node) in tree.iter_slot_nodes() {
-            let parent = node.parent();
-            while let Some(&r) = open.last()
-                && parent.is_none_or(|p| r > p)
-            {
-                end[r] = i as u32;
-                open.pop();
-            }
-            open.push(i);
+    let oracle_lens = |tree: &types::TreeState| -> Vec<u32> {
+        let mut lens = vec![0u32; tree.slot_cap()];
+        for (i, _) in tree.iter_slot_nodes() {
+            let band = tree.is_present(i);
+            lens[i] = tree.walk_preorder(i).filter(|&d| tree.is_present(d) == band).count() as u32;
         }
-        end
+        lens
     };
 
     let dt = 1.0 / 60.0;
@@ -991,7 +983,7 @@ fn same_topo_structural_detection_and_end_reuse_across_commits() {
             let k = copy.core().paint.keep.or_init();
             assert!(k.on, "{label}: PaintKeep must be active");
             assert_eq!(k.last_same_topo, expect_same_topo, "{label}: last_same_topo mismatch");
-            assert_eq!(k.subtree_len, oracle_ends(&copy.core().tree).into_iter().enumerate().map(|(i, e)| e - i as u32).collect::<Vec<_>>(), "{label}: k.subtree_len diverged from stack oracle");
+            assert_eq!(k.subtree_len, oracle_lens(&copy.core().tree), "{label}: k.subtree_len diverged from oracle");
             assert_eq!(k.end_nodes_gen, Some(copy.core().tree.nodes_gen()), "{label}: end_nodes_gen not synced");
         }
         assert_eq!(copy.paint_keep_mismatches(), 0, "{label}: strict mismatch");

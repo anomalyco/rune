@@ -257,17 +257,21 @@ pub(super) fn ride_nested_deficit_tree(
     geom: types::NodeGeom<'_>,
     motion: &tracks::MotionState,
     ride_idx: usize,
+    virtuals: Option<&HashMap<String, crate::el::virtual_list::VirtualList>>,
 ) -> f32 {
-    let len = tree.live_len();
     if motion.stacks.len() <= 1 || !tree.is_alive(ride_idx) {
         return 0.0;
     }
     compute_nested_growth_deficit_with_tree(
         tree,
-        len,
+        tree.slot_cap(),
         geom,
         motion,
-        |n| n.virtual_list() && !motion.stacks.contains_key(&n.id),
+        |n| match virtuals {
+            Some(vs) => n.virtual_list()
+                && !vs.get(n.path.as_str()).is_some_and(crate::el::virtual_list::VirtualList::uses_growth_rows),
+            None => n.virtual_list() && !motion.stacks.contains_key(&n.id),
+        },
         |n| n.geom_flags.is_exiting(),
         |idx, stack| {
             let t = geom.target_of(tree.node(idx), geom.origin(idx));
@@ -362,7 +366,7 @@ pub(super) fn project_applied_tree(
                     |ride_idx, min_top_bits| {
                         let row_h = (f64::from(g.h) - r_nested_d).max(0.0) as f32;
                         let local_y = geom.target_of(tree.node(ride_idx), geom.origin(ride_idx))[1] - rt[1];
-                        let deficit = ride_nested_deficit_tree(tree, geom, motion, ride_idx);
+                        let deficit = ride_nested_deficit_tree(tree, geom, motion, ride_idx, None);
                         shift_for_row(row_h, layout_h, deficit, local_y, min_top_bits)
                     },
                 );
@@ -522,7 +526,7 @@ pub(super) fn pre_apply_ride_nested_deficit(
         .0 as f32,
         GrowthNodes::Tree(tr) => compute_nested_growth_deficit_with_tree(
             tr,
-            tr.live_len(),
+            tr.slot_cap(),
             geom,
             motion,
             |n| n.virtual_list() && !motion.stacks.contains_key(&n.id),
@@ -612,13 +616,16 @@ pub(super) fn shift_for_row(row_h: f32, layout_h: f32, deficit: f32, local_y: f3
 
 #[inline]
 pub(super) fn prelayout_local_y(
-    nodes: &[Node],
+    tree: &types::TreeState,
     geom: types::NodeGeom<'_>,
     ride_node: Option<usize>,
     row_node: Option<usize>,
 ) -> f32 {
     match (ride_node, row_node) {
-        (Some(ri), Some(ai)) => geom.target(nodes, ri)[1] - geom.target(nodes, ai)[1],
+        (Some(ri), Some(ai)) => {
+            geom.target_of(tree.node(ri), geom.origin(ri))[1]
+                - geom.target_of(tree.node(ai), geom.origin(ai))[1]
+        }
         _ => 0.0,
     }
 }

@@ -502,7 +502,6 @@ fn retained_splice_fallback_restores_moved_nested_memo_cleanly() {
     assert_eq!(tree.node_index.len(), tree.live_len());
     let mut seen = StdHashSet::new();
     for (i, n) in tree.walk_nodes() {
-        assert!(!n.is_moved_stub(), "restored tree must contain no moved_stub at {i}");
         assert!(seen.insert(n.id), "duplicate NodeId {:?} after fallback rollback", n.id);
         assert_eq!(tree.slot_of_id(n.id), Some(i));
     }
@@ -729,8 +728,8 @@ fn exterior_above_and_span_y_targeting_exterior_anchor_keep_subtree_layout() {
     let iso_tree = &rt_iso.core().tree;
     let full_tree = &rt_full.core().tree;
     assert_eq!(iso_tree.live_len(), full_tree.live_len());
-    for (i, _) in iso_tree.iter_slot_nodes() {
-        assert_eq!(rt_iso.node_target(i).map(f32::to_bits), rt_full.node_target(i).map(f32::to_bits));
+    for ((sa, _), (sb, _)) in iso_tree.walk_nodes().zip(full_tree.walk_nodes()) {
+        assert_eq!(rt_iso.node_target(sa).map(f32::to_bits), rt_full.node_target(sb).map(f32::to_bits));
     }
 }
 

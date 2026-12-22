@@ -244,8 +244,7 @@ fn rest_release_preserves_selection_copy_find_and_a11y_parity() {
         rested
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .all(|n| !n.layout_released()),
         "a11y_activate must rematerialize released text layouts",
     );
@@ -274,8 +273,7 @@ fn rest_release_preserves_selection_copy_find_and_a11y_parity() {
         rested
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .all(|n| !n.layout_released())
     );
 }

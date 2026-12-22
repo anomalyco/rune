@@ -443,8 +443,7 @@ fn cached_layer_invalidates_when_live_conic_angle_or_dash_phase_changes() {
 
     let cache_id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("cached"))
         .expect("missing cached node")
         .id;

@@ -279,25 +279,7 @@ impl NodeTables {
             || self.languages.len() >= Self::COMPACT_THRESHOLD
     }
 
-    /// Re-interns every live node's `motion`, `hover_within`, and `inset` into fresh compact
-    /// tables, reclaiming stale entries and pulling recovered overflow nodes back into `u8` slots.
-    ///
-    /// Caller must ensure `nodes` holds every live `Node` referencing `self` (i.e. `spare_nodes`
-    /// is empty).
-    #[doc(hidden)] pub fn compact(&mut self, nodes: &mut [Node]) {
-        let mut next = Self::default();
-        for n in nodes.iter_mut() {
-            let spring = self.node_motion(n);
-            let hw = self.node_hover_within(n);
-            let lang = self.node_lang(n);
-            next.set_node_motion(n, spring);
-            next.set_node_hover_within(n, hw);
-            next.set_node_lang(n, lang);
-        }
-        *self = next;
-    }
-
-    /// Sparse-slot counterpart of [`Self::compact`]: re-interns only slots whose bit is set in
+    /// Re-interns only slots whose bit is set in
     /// `alive` (iterated via trailing-zero scan), skipping dead tombstones.
     ///
     /// Caller must ensure no live [`Node`] outside `slots` (for example in `CommitUndo` or

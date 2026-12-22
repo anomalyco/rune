@@ -26,6 +26,14 @@ pub struct MeasureScratch {
     pub prev_widths: Vec<(usize, f32)>,
     #[doc(hidden)]
     pub dropped_in_measure: HashSet<usize>,
+    pub(super) dirty_words: Vec<u64>,
+    pub(super) dirty_touched: Vec<u32>,
+}
+
+/// Whether bit `i` is set in a packed `u64` bitset slice.
+#[inline(always)]
+pub(super) fn is_dirty_slot(words: &[u64], i: usize) -> bool {
+    words.get(i >> 6).is_some_and(|&w| (w >> (i & 63)) & 1 != 0)
 }
 
 impl MeasureScratch {
@@ -38,22 +46,62 @@ impl MeasureScratch {
         self.wrapped_size.clear();
         self.prev_widths.clear();
         self.dropped_in_measure.clear();
+        for w in self.dirty_touched.drain(..) {
+            if let Some(word) = self.dirty_words.get_mut(w as usize) {
+                *word = 0;
+            }
+        }
     }
 
-    /// Snapshots previous content widths for wrapped `Single` / `Columns` text leaves inside
-    /// `range`, iterating pre-indexed ascending `text_nodes` when available.
+    /// Marks every slot in `delta.inserted ∪ delta.updated ∪ delta.unparked` (`< slot_cap`) so
+    /// `compute_layout_with_trailing_for_solve` treats a slot as reused iff its bit is clear.
+    /// Touches `O(|dirty|)` words; [`Self::clear`] zeroes only the modified words.
+    #[inline]
+    pub(super) fn fill_dirty_slots(&mut self, delta: &types::CommitDelta, slot_cap: usize) {
+        if slot_cap == 0
+            || (delta.inserted.is_empty() && delta.updated.is_empty() && delta.unparked.is_empty())
+        {
+            return;
+        }
+        for &s in delta.inserted.iter().chain(&delta.updated).chain(&delta.unparked) {
+            if s >= slot_cap {
+                continue;
+            }
+            let w = s >> 6;
+            if w >= self.dirty_words.len() {
+                self.dirty_words.resize(w + 1, 0);
+            }
+            if self.dirty_words[w] == 0 {
+                self.dirty_touched.push(w as u32);
+            }
+            self.dirty_words[w] |= 1u64 << (s & 63);
+        }
+    }
+
+    /// Snapshots previous content widths for wrapped `Single` / `Columns` text leaves, sorted
+    /// ascending by slot index for binary search in [`super::leaf_measure`].
+    ///
+    /// - When `text_nodes` is `Some`, iterates those pre-indexed present slots.
+    /// - Else when `root_slot` is `Some(r)`, walks `topo`'s subtree rooted at `r` (stackless DFS
+    ///   via `first_child`/`next_sibling`/`parent`), skipping exiting nodes. Because `SlotTopo` only
+    ///   links live slots, callers walking from a live `root_slot` may pass `alive = &[]`; when
+    ///   `alive` is non-empty, `r` is also checked against it.
+    /// - Else when `!alive.is_empty()`, CTZ-scans `alive` for live present slots.
+    /// - Else scans `0..nodes.len()` skipping tombstones (`NodeId(0)`) and exiting slots; callers
+    ///   should prefer passing `root_slot` or a non-empty `alive` slice.
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(super) fn fill_prev_widths(
         &mut self,
         taffy: &LayoutEngine,
         nodes: &[Node],
+        topo: &[types::SlotTopo],
+        alive: &[u64],
+        root_slot: Option<usize>,
         overrides: &HashMap<NodeId, MRect>,
-        range: &std::ops::Range<usize>,
         text_nodes: Option<&[usize]>,
     ) {
-        let start = range.start.min(nodes.len());
-        let end = range.end.min(nodes.len());
-        if start >= end {
+        if nodes.is_empty() {
             return;
         }
         let g = types::NodeGeom {
@@ -74,17 +122,56 @@ impl MeasureScratch {
             }
         };
         if let Some(indices) = text_nodes {
-            let lo = indices.partition_point(|&i| i < start);
-            for &i in &indices[lo..] {
-                if i >= end {
+            for &i in indices {
+                if i < nodes.len()
+                    && (alive.is_empty() || is_dirty_slot(alive, i))
+                    && !nodes[i].geom_flags.is_exiting()
+                {
+                    push_if_wrapped(i);
+                }
+            }
+        } else if let Some(r) = root_slot {
+            if r < nodes.len()
+                && r < topo.len()
+                && (alive.is_empty() || is_dirty_slot(alive, r))
+                && !nodes[r].geom_flags.is_exiting()
+            {
+                let mut cur = Some(r);
+                while let Some(i) = cur {
+                    push_if_wrapped(i);
+                    cur = inline::next_present_in_subtree(nodes, topo, r, i, true);
+                }
+            }
+        } else if !alive.is_empty() {
+            let len = nodes.len();
+            for (wi, &word) in alive.iter().enumerate() {
+                let base = wi << 6;
+                if base >= len {
                     break;
                 }
-                push_if_wrapped(i);
+                let mut w = word;
+                while w != 0 {
+                    let i = base | (w.trailing_zeros() as usize);
+                    w &= w - 1;
+                    if i >= len {
+                        break;
+                    }
+                    if !nodes[i].geom_flags.is_exiting() {
+                        push_if_wrapped(i);
+                    }
+                }
             }
         } else {
-            for i in start..end {
-                push_if_wrapped(i);
+            for (i, n) in nodes.iter().enumerate() {
+                if n.id != NodeId(0) && !n.geom_flags.is_exiting() {
+                    push_if_wrapped(i);
+                }
             }
+        }
+        if self.prev_widths.len() > 1
+            && !self.prev_widths.windows(2).all(|w| w[0].0 < w[1].0)
+        {
+            rune_core::sort::small_sort_unstable_by(&mut self.prev_widths, |a, b| a.0 < b.0);
         }
     }
 
@@ -116,6 +203,8 @@ impl MeasureScratch {
                     .capacity()
                     .saturating_mul(size_of::<usize>().saturating_add(1)),
             )
+            .saturating_add(vec_cap_bytes(&self.dirty_words))
+            .saturating_add(vec_cap_bytes(&self.dirty_touched))
     }
 
     /// Clears and shrinks scratch buffers to bounded floors during rest and periodic trim.
@@ -131,6 +220,8 @@ impl MeasureScratch {
         shrink_clear(&mut self.prev_widths, 64);
         self.dropped_in_measure.clear();
         shrink_set(&mut self.dropped_in_measure, 16);
+        shrink_clear(&mut self.dirty_words, 8);
+        shrink_clear(&mut self.dirty_touched, 8);
     }
 }
 
@@ -145,6 +236,8 @@ impl ScratchBuf for MeasureScratch {
         clear_shrink_map(&mut self.wrapped_size, 256);
         shrink_clear(&mut self.prev_widths, 512);
         clear_shrink_set(&mut self.dropped_in_measure, 256);
+        shrink_clear(&mut self.dirty_words, 64);
+        shrink_clear(&mut self.dirty_touched, 32);
     }
     fn trim(&mut self) {
         MeasureScratch::rest(self);
@@ -244,6 +337,60 @@ fn trim_sorted_spans() {
 #[inline]
 pub(crate) fn take_sorted_spans() -> ScratchGuard<Vec<(usize, usize, bool)>> {
     take_slot(&SORTED_SPANS, rest_sorted_spans, trim_sorted_spans)
+}
+
+/// Reusable per-call scratch sets for [`super::release_kept_layouts`].
+#[derive(Default)]
+pub(super) struct ReleaseScratch {
+    pub(super) touched: HashSet<usize>,
+    pub(super) inserted: HashSet<usize>,
+    pub(super) seen: HashSet<usize>,
+}
+
+impl ScratchBuf for ReleaseScratch {
+    #[inline]
+    fn clear(&mut self) {
+        self.touched.clear();
+        self.inserted.clear();
+        self.seen.clear();
+    }
+    fn cap(&mut self) {
+        clear_shrink_set(&mut self.touched, 256);
+        clear_shrink_set(&mut self.inserted, 256);
+        clear_shrink_set(&mut self.seen, 256);
+    }
+    fn trim(&mut self) {
+        clear_shrink_set(&mut self.touched, 16);
+        clear_shrink_set(&mut self.inserted, 16);
+        clear_shrink_set(&mut self.seen, 16);
+    }
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        self.touched
+            .capacity()
+            .saturating_add(self.inserted.capacity())
+            .saturating_add(self.seen.capacity())
+            .saturating_mul(size_of::<usize>().saturating_add(1))
+    }
+}
+
+rune_core::tls::thread_local! {
+    static RELEASE_SCRATCH: RefCell<ScratchSlot<ReleaseScratch>> =
+        const { RefCell::new(ScratchSlot::new()) };
+}
+
+fn rest_release_scratch() {
+    rest_slot(&RELEASE_SCRATCH);
+}
+
+fn trim_release_scratch() {
+    trim_slot(&RELEASE_SCRATCH);
+}
+
+/// Checks out a cleared [`ReleaseScratch`] from TLS for [`super::release_kept_layouts`].
+#[inline]
+pub(super) fn take_release_scratch() -> ScratchGuard<ReleaseScratch> {
+    take_slot(&RELEASE_SCRATCH, rest_release_scratch, trim_release_scratch)
 }
 
 /// Whether `spec` carries a non-plain `TextExtra` mode (`live`, `positioned`, `text_path`, or

@@ -39,6 +39,9 @@ impl LayoutStore {
                 m.len_and_flags &= !(MUTATED_BIT | ANCESTORS_STALE_BIT);
             }
         }
+        if self.free.len() > self.committed_free_len && self.free.len() > 1 {
+            self.free.sort_unstable_by(|a, b| b.cmp(a));
+        }
         self.committed_free_len = self.free.len();
         self.reclaim_floor = None;
     }

@@ -470,8 +470,7 @@ fn input_spec_preserves_handler_clamps_secure_and_resets_for_pool() {
     let rt = new_runtime();
     let find_input = |key: &str| {
         rt.tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .unwrap()
             .input

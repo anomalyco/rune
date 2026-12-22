@@ -98,11 +98,8 @@ fn has_nested_any(
 /// `remount_virtuals` clones `taffy.style(list_taffy)` (preserving that style) and updates only
 /// vertical padding, `list.scroll.is_none()` ensures rows never receive `ScrollXChild`, and
 /// `mark_dirty_and_ancestors` + `solve` recomputes `max_content` width and horizontal scroll range.
-#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn virtual_list_blocker(
-    nodes: &[Node],
-    path_ids: &HashMap<types::NodePath, NodeId>,
-    node_index: &NodeIndex,
+    tree: &types::TreeState,
     _virtual_items: &virtual_items::VirtualItemsState,
     retained: &crate::memo::retained::RetainedRegistry,
     path: &str,
@@ -114,9 +111,12 @@ fn has_nested_any(
     if !v.indexed || !v.selection.pins.source().and_then(|s| s.rebuild()).is_some_and(|s| s.count == v.logical_item_count()) {
         return Some(RemountBlocker::EagerVirtualize);
     }
-    let Some(&list_id) = path_ids.get(path) else { return Some(RemountBlocker::ListNode) };
-    let Some(&list_idx) = node_index.get(&list_id) else { return Some(RemountBlocker::ListNode) };
-    let Some(list_node) = nodes.get(list_idx) else { return Some(RemountBlocker::ListNode) };
+    let Some(list_id) = tree.id_of_path(path) else { return Some(RemountBlocker::ListNode) };
+    let Some(list_idx) = tree.index_of_id(list_id) else { return Some(RemountBlocker::ListNode) };
+    if !tree.is_present(list_idx) {
+        return Some(RemountBlocker::ListNode);
+    }
+    let list_node = tree.node(list_idx);
     if !(list_node.id == list_id
         && list_node.path == path
         && !list_node.hidden()
@@ -128,30 +128,32 @@ fn has_nested_any(
     }
     // A list that is itself a direct child of a growth stack computes `child_in_row` from its own
     // `animate_layout` flag in `flatten`, which `Node` does not retain.
-    if list_node.in_row() == RowLayout::Free && list_node.parent().is_some_and(|p| nodes[p].growth.is_some()) {
+    if list_node.in_row() == RowLayout::Free
+        && list_node.parent().is_some_and(|p| tree.is_present(p) && tree.node(p).growth.is_some())
+    {
         return Some(RemountBlocker::DirectInGrowth);
     }
-    let Some(&scroll_id) = path_ids.get(v.scroll_path.as_str()) else { return Some(RemountBlocker::ScrollViewport) };
-    let Some(&scroll_idx) = node_index.get(&scroll_id) else { return Some(RemountBlocker::ScrollViewport) };
-    if !nodes.get(scroll_idx).is_some_and(|n| {
-        n.id == scroll_id
-            && n.path == v.scroll_path
-            && !n.hidden()
-            && n.scroll.is_some()
-            && if v.horizontal { n.scroll_axes.x() } else { n.scroll_axes.y() }
-            && n.growth.is_none()
-    }) {
+    let Some(scroll_id) = tree.id_of_path(v.scroll_path.as_str()) else { return Some(RemountBlocker::ScrollViewport) };
+    let Some(scroll_idx) = tree.index_of_id(scroll_id) else { return Some(RemountBlocker::ScrollViewport) };
+    if !tree.is_present(scroll_idx) {
+        return Some(RemountBlocker::ScrollViewport);
+    }
+    let sn = tree.node(scroll_idx);
+    if !(sn.id == scroll_id
+        && sn.path == v.scroll_path
+        && !sn.hidden()
+        && sn.scroll.is_some()
+        && if v.horizontal { sn.scroll_axes.x() } else { sn.scroll_axes.y() }
+        && sn.growth.is_none())
+    {
         return Some(RemountBlocker::ScrollViewport);
     }
     None
 }
 
 /// Whether `virtual_items` container at `path` can remount in place, or the reason it cannot.
-#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn virtual_items_blocker(
-    nodes: &[Node],
-    path_ids: &HashMap<types::NodePath, NodeId>,
-    node_index: &NodeIndex,
+    tree: &types::TreeState,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     virtual_items: &virtual_items::VirtualItemsState,
     retained: &crate::memo::retained::RetainedRegistry,
@@ -160,16 +162,21 @@ fn has_nested_any(
     if retained.has_at(path) {
         return Some(RemountBlocker::ContainsRetained);
     }
-    let Some(&container_id) = path_ids.get(path) else { return Some(RemountBlocker::ListNode) };
-    let Some(&container_idx) = node_index.get(&container_id) else { return Some(RemountBlocker::ListNode) };
-    let Some(n) = nodes.get(container_idx) else { return Some(RemountBlocker::ListNode) };
+    let Some(container_id) = tree.id_of_path(path) else { return Some(RemountBlocker::ListNode) };
+    let Some(container_idx) = tree.index_of_id(container_id) else { return Some(RemountBlocker::ListNode) };
+    if !tree.is_present(container_idx) {
+        return Some(RemountBlocker::ListNode);
+    }
+    let n = tree.node(container_idx);
     if !(n.id == container_id && n.path == path && !n.hidden() && n.virtual_items() && !n.virtual_list() && n.growth.is_none()) {
         return Some(RemountBlocker::ListNode);
     }
     if n.scroll.is_some() && n.scroll_axes.x() {
         return Some(RemountBlocker::VirtualItemsScrollX);
     }
-    if n.in_row() == RowLayout::Free && n.parent().is_some_and(|p| nodes[p].growth.is_some()) {
+    if n.in_row() == RowLayout::Free
+        && n.parent().is_some_and(|p| tree.is_present(p) && tree.node(p).growth.is_some())
+    {
         return Some(RemountBlocker::DirectInGrowth);
     }
     if has_nested_any(virtuals, virtual_items, path) {
@@ -186,17 +193,17 @@ impl CommitState {
         hot: bool,
         checking_live_only: bool,
     ) -> bool {
-        if hot || checking_live_only || (self.virtuals.is_empty() && self.virtual_items.is_empty()) || tree.nodes.is_empty() {
+        if hot || checking_live_only || (self.virtuals.is_empty() && self.virtual_items.is_empty()) || tree.present_count() == 0 {
             return false;
         }
         if !tree.aspect_snap.is_empty() {
             return false;
         }
         let check_aspect = tree.has_pixel_aspect;
-        tree.nodes.iter().all(|n| {
+        tree.iter_present_nodes().all(|n| {
             // Fitted anchored overlays (`anchored_fit`) are validated per-scrollport by
-            // `remount/boundary.rs` and preserved/reindexed in `apply_plan.rs`; only `aspect_fit`
-            // blocks remounting window-wide here.
+            // `remount/boundary.rs` and preserved across sparse slots in `apply_plan.rs`; only
+            // `aspect_fit` blocks remounting window-wide here.
             n.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.aspect_fit.is_none())
                 && n.text().is_none_or(|t| !t.redacted)
                 && (!check_aspect
@@ -213,12 +220,12 @@ impl CommitState {
             return false;
         }
         for (path, v) in &self.virtuals {
-            if virtual_list_blocker(&tree.nodes, &tree.path_ids, &tree.node_index, &self.virtual_items, &self.retained, path, v).is_some() {
+            if virtual_list_blocker(tree, &self.virtual_items, &self.retained, path, v).is_some() {
                 return false;
             }
         }
         for path in self.virtual_items.keys() {
-            if virtual_items_blocker(&tree.nodes, &tree.path_ids, &tree.node_index, &self.virtuals, &self.virtual_items, &self.retained, path).is_some() {
+            if virtual_items_blocker(tree, &self.virtuals, &self.virtual_items, &self.retained, path).is_some() {
                 return false;
             }
         }
@@ -230,7 +237,7 @@ impl RuntimeCore {
     /// Checks whether a scroll-only commit can take `CommitKind::Remount`.
     ///
     /// When one or more lists actually want a window shift, only those lists need to be remountable:
-    /// an untouched ineligible list in another pane stays moved intact and does not force a full
+    /// an untouched ineligible list in another pane stays intact in place and does not force a full
     /// view rebuild. When no list currently wants a shift (e.g. a direct `commit_kind` query before
     /// scrolling), every list is checked.
     #[doc(hidden)] pub fn remount_check(&self) -> RemountCheck {
@@ -246,9 +253,7 @@ impl RuntimeCore {
             let wants = self.wants_window(path, v) || v.anchor_delta() != 0.0;
             any_wanted |= wants;
             if let Some(b) = virtual_list_blocker(
-                &self.tree.nodes,
-                &self.tree.path_ids,
-                &self.tree.node_index,
+                &self.tree,
                 &self.commit.virtual_items,
                 &self.commit.retained,
                 path,
@@ -270,9 +275,7 @@ impl RuntimeCore {
                 .is_some_and(|i| !self.subtree_exiting(i) && c.wants_window(path, focused));
             any_wanted |= wants;
             if let Some(b) = virtual_items_blocker(
-                &self.tree.nodes,
-                &self.tree.path_ids,
-                &self.tree.node_index,
+                &self.tree,
                 &self.commit.virtuals,
                 &self.commit.virtual_items,
                 &self.commit.retained,

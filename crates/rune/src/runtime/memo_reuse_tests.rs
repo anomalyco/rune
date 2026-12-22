@@ -26,15 +26,19 @@ fn maybe_memo(use_memo: bool, id: impl Into<String>, ver: impl std::hash::Hash, 
 fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
     let scale = fresh_rt.env().scale;
     assert_eq!(memo_rt.tree.live_len(), fresh_rt.tree.live_len(), "{step}: node count");
-    for (idx, (a, b)) in memo_rt.tree.iter_nodes().zip(fresh_rt.tree.iter_nodes()).enumerate() {
+    for (idx, ((sa, a), (sb, b))) in memo_rt.tree.walk_nodes().zip(fresh_rt.tree.walk_nodes()).enumerate() {
         assert_eq!(a.id, b.id, "{step}: node[{idx}] ({}) id", a.path);
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.key, b.key, "{step}: node[{idx}] key");
         assert_eq!(a.role(), b.role(), "{step}: node[{idx}] role");
         assert_eq!(a.label, b.label, "{step}: node[{idx}] label");
-        assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
-        assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local ({})", a.path);
-        assert_eq!(memo_rt.node_target(idx), fresh_rt.node_target(idx), "{step}: node[{idx}] target ({})", a.path);
+        assert_eq!(
+            a.parent().and_then(|p| memo_rt.tree.get_node(p)).map(|n| n.path.as_str()),
+            b.parent().and_then(|p| fresh_rt.tree.get_node(p)).map(|n| n.path.as_str()),
+            "{step}: node[{idx}] parent",
+        );
+        assert_eq!(memo_rt.node_local(sa), fresh_rt.node_local(sb), "{step}: node[{idx}] local ({})", a.path);
+        assert_eq!(memo_rt.node_target(sa), fresh_rt.node_target(sb), "{step}: node[{idx}] target ({})", a.path);
         assert_eq!(memo_rt.node_inset(a), fresh_rt.node_inset(b), "{step}: node[{idx}] inset ({})", a.path);
         assert_eq!(a.inert(), b.inert(), "{step}: node[{idx}] inert ({})", a.path);
         assert_eq!(a.scale_track(), b.scale_track(), "{step}: node[{idx}] scale_track ({})", a.path);
@@ -260,7 +264,7 @@ fn steady_commits_moving_ancestors_rebase_exits_and_modifiers_match_fresh_build(
             }
         });
     }
-    // Commits after `prune_exited` compacted `self.nodes`.
+    // Commits after `prune_exited` compacted `TreeState`.
     for k in 0..3 {
         step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, &format!("after-prune-{k}"), |rt| {
             rt.update(|s, _| s.tick += 1);
@@ -721,26 +725,38 @@ fn move_path_preserves_allocations_and_matches_fresh_across_exits_focus_selectio
         step_both(&mut rt_m, &mut rt_f, 1.0 / 120.0, &format!("init-fill-{f}"), |_| {});
     }
 
-    // Proof that `same_path` memo reuse moves `Node`s rather than cloning their owned heap strings.
+    // Proof that in-place memo reuse keeps stable `SlotId`s and owned heap strings.
+    let slot_of = |rt: &Runtime<MoveHarness>, path: &str| {
+        rt.tree.find_slot(|n| n.path == path).unwrap()
+    };
     let path_ptr = |rt: &Runtime<MoveHarness>, path: &str| {
         rt.tree.iter_nodes().find(|n| n.path == path).unwrap().path.as_ptr() as usize
     };
+    let s_styled = slot_of(&rt_m, "#0/styled-0/p");
+    let s_long = slot_of(&rt_m, "#0/long-list-memo/items/li-95/t");
     let p_styled = path_ptr(&rt_m, "#0/styled-0/p");
     let p_long = path_ptr(&rt_m, "#0/long-list-memo/items/li-95/t");
 
-    // Non-committing `content_height()` must leave `rt_m.tree.nodes` intact AND recycle `spare_nodes`.
+    // Non-committing `content_height()` must leave `rt_m.tree` intact AND recycle `spare_tree`.
     assert_eq!(rt_m.content_height(), rt_f.content_height(), "content_height matches");
-    assert!(rt_m.tree.spare_nodes.capacity() >= rt_m.tree.live_len(), "content_height recycled spare_nodes");
-    let (buf_a, buf_b) = (rt_m.tree.storage_ptr(), rt_m.tree.spare_nodes.as_ptr() as usize);
+    assert!(
+        rt_m.commit
+            .spare_tree
+            .as_ref()
+            .is_some_and(|t| t.slots_capacity_for_test() >= rt_m.tree.live_len()),
+        "content_height recycled spare_tree",
+    );
+    let storage_ptr = rt_m.tree.storage_ptr();
 
     for k in 0..4 {
         step_both(&mut rt_m, &mut rt_f, 1.0 / 120.0, &format!("steady-move-{k}"), |rt| {
             rt.update(|s, _| s.tick += 1);
         });
-        assert_eq!(path_ptr(&rt_m, "#0/styled-0/p"), p_styled, "styled memo path moved without reallocation");
-        assert_eq!(path_ptr(&rt_m, "#0/long-list-memo/items/li-95/t"), p_long, "long-list node moved without reallocation");
-        let pair = (rt_m.tree.storage_ptr(), rt_m.tree.spare_nodes.as_ptr() as usize);
-        assert!(pair == (buf_a, buf_b) || pair == (buf_b, buf_a), "nodes and spare_nodes ping-pong without reallocating");
+        assert_eq!(slot_of(&rt_m, "#0/styled-0/p"), s_styled, "styled memo keeps stable SlotId");
+        assert_eq!(slot_of(&rt_m, "#0/long-list-memo/items/li-95/t"), s_long, "long-list node keeps stable SlotId");
+        assert_eq!(path_ptr(&rt_m, "#0/styled-0/p"), p_styled, "styled memo path reused without reallocation");
+        assert_eq!(path_ptr(&rt_m, "#0/long-list-memo/items/li-95/t"), p_long, "long-list node reused without reallocation");
+        assert_eq!(rt_m.tree.storage_ptr(), storage_ptr, "in-place commit keeps tree backing buffer without reallocating");
     }
 
     // Typing moves `cx.caret("editor")`, triggering `caret_moved` -> `discard_measured` -> re-measure

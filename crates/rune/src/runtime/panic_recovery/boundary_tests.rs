@@ -3,8 +3,7 @@ use crate::{App, AppSpec, Env, PanicReport, Runtime, Tx, col, el, panic_boundary
 fn has_key<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .any(|n| n.key.as_deref() == Some(key) && !rt.core().is_exiting(n.id))
 }
 
@@ -81,8 +80,7 @@ mod unwind {
     fn text_of<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<String> {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .and_then(|n| n.text().map(|t| t.content.to_string()))
     }

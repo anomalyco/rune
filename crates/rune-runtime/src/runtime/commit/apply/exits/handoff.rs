@@ -2,6 +2,9 @@
 
 use super::*;
 
+const REMOVED_TAG: u32 = 1u32 << 31;
+const INDEX_MASK: u32 = !REMOVED_TAG;
+
 /// Changing transform origin mid-flight invalidates any running offset/scale spring computed
 /// for the previous pivot: land those tracks at their targets before new animations start.
 #[doc(hidden)] pub fn cancel_origin_springs(scene: &mut rune_motion::Scene, id: NodeId) {
@@ -111,42 +114,47 @@ fn carry_declarative_live(
     }
 }
 
-// Kept inlined into `RuntimeCore::apply` so the common path with no live bindings stays a
-// tight scan without an extra call frame.
+#[inline]
+fn clear_node_seen(n: &mut Node) {
+    if n.cold
+        .get()
+        .and_then(|c| c.rare.get())
+        .is_some_and(|r| r.live.iter().any(|b| b.seen.is_some()))
+        && let Some(rare) = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
+    {
+        rare.live.iter_mut().for_each(|b| b.seen = None);
+    }
+}
+
+/// Carries live-binding latches, colors, and range values from mutated/removed pre-commit nodes in
+/// `undo` to their surviving present counterparts in `tree`, and clears stale latches across
+/// `next_live` on landing commits.
+///
+/// Untouched slots remain in place in `tree` with their latches intact, so only slots recorded in
+/// `undo.updated_nodes` and `undo.removed` (first entry per slot) are inspected.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn carry_live_bindings(
-    node_index: &NodeIndex,
+    tree: &mut types::TreeState,
+    old_scratch: &types::OldTreeScratch,
+    undo: &types::CommitUndo,
+    taffy: &LayoutEngine,
     scene: &mut Scene,
-    nodes: &mut [Node],
-    old_nodes: &[Node],
-    old_geom: types::NodeGeom<'_>,
-    new_geom: types::NodeGeom<'_>,
-    reused: &[memo_reuse::ReusedSpan],
-    spans_scratch: &mut Vec<(usize, usize)>,
     tx: &Tx,
-    prev_live: Option<(&[usize], usize)>,
     next_live: Option<&[usize]>,
 ) {
     // A node reused from the last commit keeps its bindings' latches, which a commit that
     // lands drops as a rebuilt node's are (below).
     if tx.commit.lands() {
-        let clear_seen = |n: &mut Node| {
-            if n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| !r.live.is_empty())
-                && let Some(rare) = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
-            {
-                rare.live.iter_mut().for_each(|b| b.seen = None);
-            }
-        };
         if let Some(live) = next_live {
             for &i in live {
-                if let Some(n) = nodes.get_mut(i) {
-                    clear_seen(n);
+                if let Some(n) = tree.get_node_mut(i) {
+                    clear_node_seen(n);
                 }
             }
             #[cfg(debug_assertions)]
             debug_assert!(
-                nodes.iter().all(|n| n
+                tree.iter_present_nodes().all(|n| n
                     .cold
                     .get()
                     .and_then(|c| c.rare.get())
@@ -154,25 +162,90 @@ fn carry_declarative_live(
                 "carry_live_bindings: next_live missed a node with live bindings on landing commit",
             );
         } else {
-            for n in nodes.iter_mut() {
-                clear_seen(n);
-            }
+            tree.for_each_node_mut(|n| {
+                if !n.geom_flags.is_exiting() {
+                    clear_node_seen(n);
+                }
+            });
         }
     }
-    let old_len = old_nodes.len();
-    let new_len = nodes.len();
-    let mut handle_old = |oi: usize| {
-        let old = &old_nodes[oi];
-        let Some(old_rare) = old.cold.get().and_then(|c| c.rare.get()) else { return };
-        if old_rare.live.is_empty() && old_rare.retired_size_frac == 0 { return; }
-        let Some(&i) = node_index.get(&old.id) else { return };
+    if undo.updated_nodes.is_empty() && undo.removed.is_empty() {
+        return;
+    }
+
+    // Collect `(tagged_undo_idx, dst_slot, [old_w, old_h])` while `OldTreeView` borrows `tree`,
+    // then drop `OldTreeView` so `tree.node_mut(dst_slot)` and `&undo.*` stay disjoint.
+    let mut work: rune_core::SmallVec<(u32, usize, [f32; 2]), 8> = rune_core::SmallVec::new();
+    {
+        let old_view = tree.old_tree_view(old_scratch, undo);
+        let old_geom = tree.prev_geom(taffy);
+        let total = undo.updated_nodes.len().saturating_add(undo.removed.len());
+        let mut seen_small: rune_core::SmallVec<usize, 32> = rune_core::SmallVec::new();
+        let mut seen_set: Option<HashSet<usize>> = (total > 32).then(|| {
+            HashSet::with_capacity_and_hasher(total, Default::default())
+        });
+        let mut mark_seen = |oi: usize| -> bool {
+            if let Some(set) = seen_set.as_mut() {
+                set.insert(oi)
+            } else if seen_small.contains(&oi) {
+                false
+            } else {
+                seen_small.push(oi);
+                true
+            }
+        };
+        let mut inspect = |oi: usize, old_n: &Node, tag: u32| {
+            if !old_view.was_alive(oi) || !mark_seen(oi) {
+                return;
+            }
+            let Some(old_rare) = old_n.cold.get().and_then(|c| c.rare.get()) else { return };
+            if old_rare.live.is_empty() && old_rare.retired_size_frac == 0 {
+                return;
+            }
+            let Some(i) = tree.index_of_id(old_n.id).filter(|&i| tree.is_present(i)) else { return };
+            if !tx.commit.lands()
+                && oi == i
+                && types::NodeColdSlot::cold_ptr_eq(&old_n.cold, &tree.node(i).cold)
+                && old_rare.retired_size_frac == 0
+            {
+                return;
+            }
+            let (ow, oh) = old_geom.size_old(&old_view, old_n);
+            work.push((tag, i, [ow, oh]));
+        };
+        for (idx, (oi, old_n)) in undo.updated_nodes.iter().enumerate() {
+            debug_assert!(idx < INDEX_MASK as usize);
+            inspect(*oi, old_n, idx as u32);
+        }
+        for (idx, (oi, old_n, _, _, _)) in undo.removed.iter().enumerate() {
+            debug_assert!(idx < INDEX_MASK as usize);
+            inspect(*oi, old_n, (idx as u32) | REMOVED_TAG);
+        }
+    }
+
+    for &(tag, i, [ow, oh]) in work.as_slice() {
+        let idx = (tag & INDEX_MASK) as usize;
+        let old = if (tag & REMOVED_TAG) != 0 {
+            &undo.removed[idx].1
+        } else {
+            &undo.updated_nodes[idx].1
+        };
+        let Some(old_rare) = old.cold.get().and_then(|c| c.rare.get()) else { continue };
+        let local_h = types::NodeGeom::curr(
+            taffy,
+            &tree.local_overrides,
+            &tree.exiting_boxes,
+            &[],
+            &tree.root_origins,
+        )
+        .h(tree.node(i));
+        let new_n = tree.node_mut(i);
         let mut kept = paint_tracks::LiveColors::default();
         let mut kept_range = false;
-        let local_h = new_geom.h(&nodes[i]);
-        let old_size = old_geom.size(old);
+        let old_size = (ow, oh);
         let mut collapse: Option<bool> = None;
         if !old_rare.live.is_empty()
-            && let Some(rare) = nodes[i].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
+            && let Some(rare) = new_n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
         {
             for bound in &mut rare.live {
                 if let Some(previous) = old_rare.live.iter().find(|b| b.same_identity(bound)) {
@@ -190,33 +263,33 @@ fn carry_declarative_live(
                 }
             }
         }
-        if let Some(c) = collapse { nodes[i].set_collapsing(c); }
+        if let Some(c) = collapse { new_n.set_collapsing(c); }
         // A kept colour binding keeps the colour it last latched until it publishes again.
-        kept.carry(old, &mut nodes[i]);
+        kept.carry(old, new_n);
         // So does a kept live range value, over the number the view built with.
         if kept_range
             && let Some(v) = old.a11y.more.as_deref().and_then(|m| m.range).map(|r| r.value)
-            && nodes[i]
+            && new_n
                 .cold
                 .get()
                 .and_then(|c| c.a11y.more.as_ref())
                 .is_some_and(|m| m.range.is_some_and(|r| r.value != v))
-            && let Some(r) = nodes[i].cold.get_mut_if_some().and_then(|c| c.a11y.more.as_deref_mut()).and_then(|m| m.range.as_mut())
+            && let Some(r) = new_n.cold.get_mut_if_some().and_then(|c| c.a11y.more.as_deref_mut()).and_then(|m| m.range.as_mut())
         {
             r.value = v;
         }
         // Removing a binding restores the normal property immediately, cancelling any in-flight
         // spring even if it was already moving toward that value.
         for previous in &old_rare.live {
-            if !nodes[i].live.iter().any(|b| b.property == previous.property) {
+            if !new_n.live.iter().any(|b| b.property == previous.property) {
                 match previous.property {
-                    crate::live::Property::Offset => scene.snap(old.id, prop::OFFSET, rune_motion::Vec2::new(nodes[i].vis.offset[0], nodes[i].vis.offset[1])),
+                    crate::live::Property::Offset => scene.snap(old.id, prop::OFFSET, rune_motion::Vec2::new(new_n.vis.offset[0], new_n.vis.offset[1])),
                     crate::live::Property::Scale => scene.snap(old.id, prop::SCALE, 1.0),
-                    crate::live::Property::Opacity => scene.snap(old.id, prop::OPACITY, nodes[i].vis.opacity),
-                    crate::live::Property::Rotation => scene.snap(old.id, prop::ROTATION, nodes[i].vis.rotate),
-                    crate::live::Property::RotateY => scene.snap(old.id, P_ROTATE_Y, nodes[i].vis.rotate_y),
-                    crate::live::Property::RotateX => scene.snap(old.id, P_ROTATE_X, nodes[i].vis.rotate_x),
-                    crate::live::Property::Blur => scene.snap(old.id, prop::BLUR, nodes[i].vis.blur),
+                    crate::live::Property::Opacity => scene.snap(old.id, prop::OPACITY, new_n.vis.opacity),
+                    crate::live::Property::Rotation => scene.snap(old.id, prop::ROTATION, new_n.vis.rotate),
+                    crate::live::Property::RotateY => scene.snap(old.id, P_ROTATE_Y, new_n.vis.rotate_y),
+                    crate::live::Property::RotateX => scene.snap(old.id, P_ROTATE_X, new_n.vis.rotate_x),
+                    crate::live::Property::Blur => scene.snap(old.id, prop::BLUR, new_n.vis.blur),
                     crate::live::Property::Trim => { scene.store_mut().remove(old.id, P_TRIM); }
                     crate::live::Property::MotionBlur => { scene.store_mut().remove(old.id, P_MOTION_BLUR); }
                     crate::live::Property::MotionBlurAffine => { scene.store_mut().remove(old.id, P_MOTION_BLUR_AFFINE); }
@@ -234,110 +307,14 @@ fn carry_declarative_live(
         // Resurrecting an exiting node without its prior size-fraction binding must drop the
         // retained track so it returns to its laid-out size immediately.
         if (old_rare.retired_size_frac & types::NodeRare::RETIRED_W_FRAC) != 0
-            && !nodes[i].live.iter().any(|b| b.property == crate::live::Property::WidthFrac)
+            && !new_n.live.iter().any(|b| b.property == crate::live::Property::WidthFrac)
         {
             scene.store_mut().remove(old.id, P_W_FRAC);
         }
         if (old_rare.retired_size_frac & types::NodeRare::RETIRED_H_FRAC) != 0
-            && !nodes[i].live.iter().any(|b| b.property == crate::live::Property::HeightFrac)
+            && !new_n.live.iter().any(|b| b.property == crate::live::Property::HeightFrac)
         {
             scene.store_mut().remove(old.id, P_H_FRAC);
         }
-    };
-    if let Some((live, old_present_len)) = prev_live {
-        let present_end = old_present_len.min(old_len);
-        #[cfg(debug_assertions)]
-        {
-            debug_assert!(live.windows(2).all(|w| w[0] < w[1]), "prev_live must be strictly sorted");
-            let mut cur = 0usize;
-            for (oi, old) in old_nodes[..present_end].iter().enumerate() {
-                if live.get(cur) == Some(&oi) {
-                    cur += 1;
-                    continue;
-                }
-                debug_assert!(
-                    old.cold
-                        .get()
-                        .and_then(|c| c.rare.get())
-                        .is_none_or(|r| r.live.is_empty() && r.retired_size_frac == 0),
-                    "carry_live_bindings: prev_live missed old present node {oi}",
-                );
-            }
-        }
-        if live.is_empty() && present_end == old_len {
-            return;
-        }
-        let is_moved = |s: &memo_reuse::ReusedSpan| -> bool {
-            s.moved
-                && s.len > 0
-                && s.old_start.checked_add(s.len).is_some_and(|e| e <= old_len)
-                && s.new_start.checked_add(s.len).is_some_and(|e| e <= new_len)
-        };
-        let mut prev_end = 0usize;
-        let mut ordered = true;
-        let mut any_moved = false;
-        for s in reused {
-            if !is_moved(s) {
-                continue;
-            }
-            any_moved = true;
-            if s.old_start < prev_end {
-                ordered = false;
-                break;
-            }
-            prev_end = s.old_start + s.len;
-        }
-        // Exiting nodes at `present_end..old_len` are not indexed in `prev_summary.node_lists.live`
-        // and may carry `retired_size_frac`, so scan that tail after the sparse present list.
-        let candidates = live
-            .iter()
-            .copied()
-            .take_while(|&oi| oi < present_end)
-            .chain(present_end..old_len);
-        if !any_moved {
-            for oi in candidates {
-                handle_old(oi);
-            }
-        } else if ordered {
-            let mut span_cur = 0usize;
-            for oi in candidates {
-                while span_cur < reused.len() {
-                    let s = &reused[span_cur];
-                    if !is_moved(s) || s.old_start + s.len <= oi {
-                        span_cur += 1;
-                        continue;
-                    }
-                    break;
-                }
-                if reused
-                    .get(span_cur)
-                    .is_some_and(|s| oi >= s.old_start && oi < s.old_start + s.len)
-                {
-                    continue;
-                }
-                handle_old(oi);
-            }
-        } else {
-            spans_scratch.clear();
-            spans_scratch.extend(
-                reused
-                    .iter()
-                    .filter(|s| is_moved(s))
-                    .map(|s| (s.old_start, s.old_start + s.len)),
-            );
-            rune_core::sort::small_sort_unstable_by(spans_scratch, |a, b| a.0 < b.0);
-            let mut span_cur = 0usize;
-            for oi in candidates {
-                while span_cur < spans_scratch.len() && spans_scratch[span_cur].1 <= oi {
-                    span_cur += 1;
-                }
-                if spans_scratch.get(span_cur).is_some_and(|&(lo, hi)| oi >= lo && oi < hi) {
-                    continue;
-                }
-                handle_old(oi);
-            }
-        }
-    } else {
-        memo_reuse::for_each_outside_old_spans(old_len, new_len, reused, true, spans_scratch, handle_old);
     }
 }

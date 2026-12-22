@@ -22,8 +22,7 @@ fn press<S: 'static>(rt: &mut Runtime<S>, key: Key) {
 fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
     let id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named(key))
         .unwrap_or_else(|| panic!("missing scroll viewport {key:?}"))
         .id;

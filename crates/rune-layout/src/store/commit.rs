@@ -10,7 +10,8 @@ use super::slot::{
     HIDDEN_CLEARED_BIT, MUTATED_BIT, OOF_ONLY_DIRTY_BIT, SlotId, SlotMeta, reserve_quarter_octave,
 };
 use super::{
-    CommitPhase, EXITING, LayoutStore, PARKED, PARKED_STAGED, ParkedSlotLayout, UNMOUNTED,
+    CommitPhase, EXITING, LayoutStore, PARKED, PARKED_EXITING, PARKED_STAGED,
+    PARKED_STAGED_EXITING, ParkedSlotLayout, UNMOUNTED,
     UniformDirtyEvent, attach_children, attach_children_logged, child_span_cap, detach_children,
     detach_children_logged, is_mounted,
 };
@@ -65,7 +66,13 @@ impl LayoutStore {
             self.born_commit.fill(0);
         }
         self.partial.clear();
-        self.full_undo.begin(self.meta.len(), self.adopted_parked);
+        self.full_undo.begin(
+            self.meta.len(),
+            self.curr_children.len(),
+            self.dead_children,
+            self.mutated_slots.len(),
+            self.adopted_parked,
+        );
         core::mem::swap(&mut self.prev_live_slots, &mut self.curr_live_slots);
         self.curr_live_slots.clear();
         self.child_scratch.clear();
@@ -120,7 +127,7 @@ impl LayoutStore {
         debug_assert!(idx < self.meta.len());
         debug_assert!(is_mounted(node_idx));
         let prev = self.node_idx[idx];
-        debug_assert!(!matches!(prev, PARKED | PARKED_STAGED | EXITING));
+        debug_assert!(is_mounted(prev) || prev == UNMOUNTED);
         if self.phase == CommitPhase::PartialFlattening {
             if prev == UNMOUNTED {
                 self.visited_existing += 1;
@@ -175,7 +182,7 @@ impl LayoutStore {
                 let idx = slot.0 as usize;
                 debug_assert!(idx < self.meta.len());
                 let prev = self.node_idx[idx];
-                debug_assert!(!matches!(prev, PARKED | PARKED_STAGED | EXITING));
+                debug_assert!(is_mounted(prev) || prev == UNMOUNTED);
                 if prev == UNMOUNTED {
                     self.visited_existing += 1;
                 } else if idx < saved_meta && self.born_commit[idx] != self.commit_gen {
@@ -190,7 +197,7 @@ impl LayoutStore {
             let idx = slot.0 as usize;
             debug_assert!(idx < self.meta.len());
             let prev = self.node_idx[idx];
-            debug_assert!(!matches!(prev, PARKED | PARKED_STAGED | EXITING));
+            debug_assert!(is_mounted(prev) || prev == UNMOUNTED);
             if prev == UNMOUNTED {
                 self.visited_existing += 1;
                 self.curr_live_slots.push(slot.0);
@@ -281,12 +288,17 @@ impl LayoutStore {
         let child_len = (self.child_scratch.len() - child_mark) as u32;
         let idx = s as usize;
         let is_partial = self.phase == CommitPhase::PartialFlattening;
+        let is_full = self.phase == CommitPhase::Flattening;
         let is_preexisting_partial = is_partial
             && idx < self.partial.saved_meta_len
             && self.born_commit[idx] != self.commit_gen;
+        let is_preexisting_full = is_full
+            && idx < self.full_undo.saved_meta_len
+            && self.born_commit[idx] != self.commit_gen;
+        let mut full_slot_recorded = false;
         let prev_node_idx = self.node_idx[idx];
-        let was_parked = prev_node_idx == PARKED;
-        let was_staged = prev_node_idx == PARKED_STAGED;
+        let was_parked = matches!(prev_node_idx, PARKED | PARKED_EXITING);
+        let was_staged = matches!(prev_node_idx, PARKED_STAGED | PARKED_STAGED_EXITING);
         let was_exiting = prev_node_idx == EXITING;
         let first_visit = !is_mounted(prev_node_idx);
         if prev_node_idx == UNMOUNTED {
@@ -298,9 +310,9 @@ impl LayoutStore {
         } else if was_parked || was_staged || was_exiting {
             if is_preexisting_partial {
                 self.record_partial_slot_undo(s);
-            } else if self.phase == CommitPhase::Flattening
-                && self.born_commit[idx] != self.commit_gen
-            {
+            } else if is_preexisting_full {
+                self.record_full_slot_undo(s);
+                full_slot_recorded = true;
                 self.full_undo.state_undo.push((s, prev_node_idx));
             }
             if was_parked {
@@ -334,6 +346,10 @@ impl LayoutStore {
                 != &self.child_scratch[child_mark..]
         };
         if kids_changed {
+            if is_preexisting_full && !full_slot_recorded {
+                self.record_full_slot_undo(s);
+                full_slot_recorded = true;
+            }
             let old_arena = self.curr_children.as_slice();
             if is_partial {
                 detach_children_logged(
@@ -346,6 +362,18 @@ impl LayoutStore {
                     &self.born_commit,
                     self.commit_gen,
                     &mut self.partial.parent_undo,
+                );
+            } else if is_full {
+                detach_children_logged(
+                    &mut self.parents,
+                    old_arena,
+                    s,
+                    old_start,
+                    old_len as usize,
+                    self.full_undo.saved_meta_len,
+                    &self.born_commit,
+                    self.commit_gen,
+                    &mut self.full_undo.parent_undo,
                 );
             } else {
                 detach_children(&mut self.parents, old_arena, s, old_start, old_len as usize);
@@ -364,6 +392,16 @@ impl LayoutStore {
                     self.commit_gen,
                     &mut self.partial.parent_undo,
                 );
+            } else if is_full && kids_changed {
+                attach_children_logged(
+                    &mut self.parents,
+                    s,
+                    new_kids,
+                    self.full_undo.saved_meta_len,
+                    &self.born_commit,
+                    self.commit_gen,
+                    &mut self.full_undo.parent_undo,
+                );
             } else {
                 attach_children(&mut self.parents, s, new_kids);
             }
@@ -376,12 +414,16 @@ impl LayoutStore {
         } else if child_span_cap(old_len) == child_span_cap(child_len) {
             let cap = child_span_cap(child_len);
             let len_usize = child_len as usize;
-            if is_partial {
-                let saved_len = self.partial.saved_curr_children_len;
+            if is_partial || is_full {
+                let (saved_len, child_undo) = if is_partial {
+                    (self.partial.saved_curr_children_len, &mut self.partial.child_undo)
+                } else {
+                    (self.full_undo.saved_curr_children_len, &mut self.full_undo.child_undo)
+                };
                 for k in 0..len_usize {
                     let pos = old_start + k;
                     if pos < saved_len {
-                        self.partial.child_undo.push((pos as u32, self.curr_children[pos]));
+                        child_undo.push((pos as u32, self.curr_children[pos]));
                     }
                     self.curr_children[pos] = self.child_scratch[child_mark + k];
                 }
@@ -389,7 +431,7 @@ impl LayoutStore {
                     let pos = old_start + k;
                     if self.curr_children[pos] != UNMOUNTED {
                         if pos < saved_len {
-                            self.partial.child_undo.push((pos as u32, self.curr_children[pos]));
+                            child_undo.push((pos as u32, self.curr_children[pos]));
                         }
                         self.curr_children[pos] = UNMOUNTED;
                     }
@@ -413,6 +455,13 @@ impl LayoutStore {
             if is_preexisting_partial {
                 let prev = core::mem::replace(&mut self.styles[idx], style);
                 self.partial.style_undo.push((s, prev));
+            } else if is_preexisting_full {
+                if !full_slot_recorded {
+                    self.record_full_slot_undo(s);
+                    full_slot_recorded = true;
+                }
+                let prev = core::mem::replace(&mut self.styles[idx], style);
+                self.full_undo.style_undo.push((s, prev));
             } else {
                 self.styles[idx] = style;
             }
@@ -422,24 +471,36 @@ impl LayoutStore {
         if !self.grid_infos.is_empty()
             && (slot_display != Display::Grid || child_len == 0)
             && let Some(prev) = self.grid_infos.remove(&(s as u64))
-            && is_preexisting_partial
         {
-            self.partial.grid_info_undo.push((s as u64, prev));
+            if is_preexisting_partial {
+                self.partial.grid_info_undo.push((s as u64, prev));
+            } else if is_preexisting_full {
+                self.full_undo.grid_info_undo.push((s as u64, prev));
+            }
         }
 
         let force_measure_dirty = matches!(mode, ReconcileMode::Live { force_measure_dirty: true });
         let had_measure = self.meta[idx].has_context();
         let has_measure = measure.is_some();
+        let measure_will_change = match (had_measure, measure) {
+            (false, None) => false,
+            (false, Some(_)) | (true, None) => true,
+            (true, Some(new_m)) => force_measure_dirty || self.leaf_hashes[idx] != new_m,
+        };
+        if measure_will_change && is_preexisting_full && !full_slot_recorded {
+            self.record_full_slot_undo(s);
+            full_slot_recorded = true;
+        }
         let measure_changed = match (had_measure, measure) {
             (false, None) => false,
             (false, Some(new_m)) => { self.leaf_hashes[idx] = new_m; true }
             (true, None) => { self.leaf_hashes[idx] = 0; true }
             (true, Some(new_m)) => {
-                let changed = force_measure_dirty || self.leaf_hashes[idx] != new_m;
                 self.leaf_hashes[idx] = new_m;
-                changed
+                measure_will_change
             }
         };
+        let _ = full_slot_recorded;
         let was_mutated = self.meta[idx].has_mutated();
         let ancestors_stale = self.meta[idx].has_ancestors_stale();
         let was_commit_dirty = self.meta[idx].is_commit_dirty();
@@ -510,9 +571,12 @@ impl LayoutStore {
             ReconcileMode::Parked(warm) => {
                 if track_grids
                     && let Some(prev) = self.uniform_grids.remove(&(s as u64))
-                    && is_preexisting_partial
                 {
-                    self.partial.uniform_grid_undo.push((s as u64, prev));
+                    if is_preexisting_partial {
+                        self.partial.uniform_grid_undo.push((s as u64, prev));
+                    } else if is_preexisting_full {
+                        self.full_undo.uniform_grid_undo.push((s as u64, prev));
+                    }
                 }
                 if is_preexisting_partial {
                     self.partial_save_cache_for_parked(idx);
@@ -524,9 +588,12 @@ impl LayoutStore {
                     }
                     if !self.grid_infos.is_empty()
                         && let Some(prev) = self.grid_infos.remove(&(s as u64))
-                        && is_preexisting_partial
                     {
-                        self.partial.grid_info_undo.push((s as u64, prev));
+                        if is_preexisting_partial {
+                            self.partial.grid_info_undo.push((s as u64, prev));
+                        } else if is_preexisting_full {
+                            self.full_undo.grid_info_undo.push((s as u64, prev));
+                        }
                     }
                     self.caches[idx] = w.cache;
                     self.invalidate_cull_cleared_for_slot(s);
@@ -591,6 +658,10 @@ impl LayoutStore {
                     && let Some(ug) = self.uniform_grids.get(&(s as u64))
                 {
                     self.partial.uniform_grid_undo.push((s as u64, ug.clone()));
+                } else if is_preexisting_full
+                    && let Some(ug) = self.uniform_grids.get(&(s as u64))
+                {
+                    self.full_undo.uniform_grid_undo.push((s as u64, ug.clone()));
                 }
                 if !first_visit
                     || style_changed

@@ -17,7 +17,7 @@ impl types::TreeState {
         let area = (viewport.0 * viewport.1 * PAGE_AREA).max(1.0);
         loop {
             let n = self.node(i);
-            let [x0, y0, x1, y1] = geom.target(&self.nodes, i);
+            let [x0, y0, x1, y1] = geom.target_tree(self, i);
             if n.key.is_some() && (x1 - x0) * (y1 - y0) >= area { return Some(i); }
             i = n.parent()?;
         }
@@ -146,10 +146,10 @@ impl RuntimeCore {
 
     /// A commit in a timed frame reused `spans` of nodes from `memo`s.
     #[cfg_attr(not(any(feature = "tooling", feature = "devtools", any(test, feature = "test-helpers"))), allow(unused_variables))]
-    #[doc(hidden)] pub fn interaction_reused(&mut self, spans: &[super::memo_reuse::ReusedSpan]) {
+    #[doc(hidden)] pub fn interaction_reused(&mut self, reused_count: usize) {
         #[cfg(any(feature = "tooling", feature = "devtools", any(test, feature = "test-helpers")))]
         {
-            let mut iter = spans.iter().map(|s| (s.new_start, s.len));
+            let mut iter = (reused_count > 0).then_some((0usize, reused_count)).into_iter();
             self.commit.watch.interaction.set_reused(&mut iter);
         }
     }

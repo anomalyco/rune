@@ -310,8 +310,7 @@ fn reduced_motion_essential_fps_pacing_offscreen_sleep_and_icon_fast_path() {
     let icon_id = ic
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("spin-icon"))
         .expect("spin-icon node")
         .id;

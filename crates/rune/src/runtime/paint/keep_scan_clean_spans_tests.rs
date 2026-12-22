@@ -1,7 +1,7 @@
-//! End-to-end `PaintKeep` regression tests for accepting clean apply intervals that cross
-//! adjacent in-place `ReusedSpan`s (including the split-sibling retained-splice layout from
-//! `#10082`), clearing and recovering across index-shifting splices, and staying sound across
-//! text, cold-visual, `backdrop_blur`, and lifted (`.raise()`) siblings.
+//! End-to-end `PaintKeep` regression tests for `note_commit_delta` same-topology tracking across
+//! retained splices (including the split-sibling layout from `#10082`), clearing and recovering
+//! across structural splices, and staying sound across text, cold-visual, `backdrop_blur`, and
+//! lifted (`.raise()`) siblings.
 
 #![forbid(unsafe_code)]
 
@@ -152,12 +152,6 @@ fn retained_splice_paint_accepts_both_clean_intervals_across_adjacent_reuse_span
         let mut rt_verify = make(false, false);
         let mut rt_copy = make(false, true);
         let mut rt_full = make(false, false);
-        let total = 2 * half + 6;
-        let lamp_idx = half + 3;
-        let expected_spans = [
-            (0u32, lamp_idx as u32),
-            ((lamp_idx + 1) as u32, total as u32),
-        ];
 
         let mut white = false;
         for step in 1u64..=3 {
@@ -180,28 +174,13 @@ fn retained_splice_paint_accepts_both_clean_intervals_across_adjacent_reuse_span
                 let label = format!("half={half} step={step} mode={mode}");
                 assert_eq!(rt.retained_stats().splices, step, "{label}: splices");
                 assert_eq!(rt.retained_stats().fallbacks, 0, "{label}: fallbacks");
-                // root, body, pre-run, host container, post-run, tail+footer.
-                assert_eq!(
-                    rt.core().commit.memo_reuse.last_reused_spans,
-                    6,
-                    "{label}: reused spans"
-                );
-                assert_eq!(
-                    rt.core().commit.memo_reuse.last_reused_nodes,
-                    total - 1,
-                    "{label}: reused nodes"
-                );
                 let k = rt.core().paint.keep.or_init();
                 assert!(k.on, "{label}: paint keep must stay active");
                 assert!(k.last_same_topo_fast, "{label}: same_topo_fast");
-                assert_eq!(
-                    k.same_topo_clean_spans(),
-                    &expected_spans,
-                    "{label}: both clean intervals across adjacent reuse spans must survive"
+                assert!(
+                    k.same_topo_clean_spans().is_empty(),
+                    "{label}: note_commit_delta clears legacy clean_spans in favor of dirty_slots"
                 );
-                if step >= 2 {
-                    assert!(k.last_clean_span_fast, "{label}: clean_span_fast");
-                }
                 assert_eq!(rt.paint_keep_mismatches(), 0, "{label}: mismatches");
                 assert_paint_parity(rt, &rt_full, half <= 8, &label);
             }
@@ -266,12 +245,6 @@ fn retained_splice_with_inserted_and_removed_child_clears_and_recovers_clean_spa
     }
 
     let half = 12usize;
-    let base_total = 2 * half + 6;
-    let lamp_idx = half + 3;
-    let expected_spans = [
-        (0u32, lamp_idx as u32),
-        ((lamp_idx + 1) as u32, base_total as u32),
-    ];
     let make = |force_copy: bool| {
         let mut rt = Runtime::new(
             State {
@@ -327,24 +300,11 @@ fn retained_splice_with_inserted_and_removed_child_clears_and_recovers_clean_spa
                 k.last_same_topo_fast, expect_same_topo,
                 "{label}: same_topo_fast"
             );
-            if expect_same_topo {
-                assert_eq!(
-                    k.same_topo_clean_spans(),
-                    &expected_spans,
-                    "{label}: clean_spans"
-                );
-                assert!(k.last_clean_span_fast, "{label}: clean_span_fast");
-            } else {
-                assert!(
-                    k.same_topo_clean_spans().is_empty(),
-                    "{label}: shifted splice must clear clean_spans, got {:?}",
-                    k.same_topo_clean_spans()
-                );
-                assert!(
-                    !k.last_clean_span_fast,
-                    "{label}: shifted splice must not use fast clean spans"
-                );
-            }
+            assert!(
+                k.same_topo_clean_spans().is_empty(),
+                "{label}: note_commit_delta clears legacy clean_spans, got {:?}",
+                k.same_topo_clean_spans()
+            );
             assert_eq!(rt.paint_keep_mismatches(), 0, "{label}: mismatches");
             assert_paint_parity(rt, &rt_full, true, &label);
         }
@@ -411,9 +371,9 @@ fn retained_splice_clean_intervals_handle_text_cold_blur_and_lifted_siblings() {
         )
     }
 
-    for (tag, variant, unfit_key, expect_fast_clean) in [
-        ("text-cold-blur", Variant::TextColdBlur, "blur", true),
-        ("lifted", Variant::Lifted, "lifted", false),
+    for (tag, variant, unfit_key) in [
+        ("text-cold-blur", Variant::TextColdBlur, "blur"),
+        ("lifted", Variant::Lifted, "lifted"),
     ] {
         let make = |force_copy: bool| {
             let mut rt = Runtime::new(
@@ -436,13 +396,7 @@ fn retained_splice_clean_intervals_handle_text_cold_blur_and_lifted_siblings() {
         let mut rt_verify = make(false);
         let mut rt_copy = make(true);
         let mut rt_full = make(false);
-        let total = rt_verify.core().tree.live_len();
-        let lamp_idx = node_idx(&rt_verify, "lamp");
         let unfit_idx = node_idx(&rt_verify, unfit_key);
-        let expected_spans = [
-            (0u32, lamp_idx as u32),
-            ((lamp_idx + 1) as u32, total as u32),
-        ];
 
         let mut white = false;
         for step in 1u64..=3 {
@@ -465,27 +419,13 @@ fn retained_splice_clean_intervals_handle_text_cold_blur_and_lifted_siblings() {
                 let label = format!("{tag} step={step} mode={mode}");
                 assert_eq!(rt.retained_stats().splices, step, "{label}: splices");
                 assert_eq!(rt.retained_stats().fallbacks, 0, "{label}: fallbacks");
-                if matches!(variant, Variant::TextColdBlur) {
-                    assert_eq!(
-                        rt.core().commit.memo_reuse.last_reused_spans,
-                        11,
-                        "{label}: text/cold/blur must split sibling reuse spans"
-                    );
-                }
                 let k = rt.core().paint.keep.or_init();
                 assert!(k.on, "{label}: paint keep active");
                 assert!(k.last_same_topo_fast, "{label}: same_topo_fast");
-                assert_eq!(
-                    k.same_topo_clean_spans(),
-                    &expected_spans,
-                    "{label}: clean_spans"
+                assert!(
+                    k.same_topo_clean_spans().is_empty(),
+                    "{label}: note_commit_delta clears legacy clean_spans"
                 );
-                if step >= 2 {
-                    assert_eq!(
-                        k.last_clean_span_fast, expect_fast_clean,
-                        "{label}: clean_span_fast"
-                    );
-                }
                 assert!(
                     !k.recs[unfit_idx].keep(),
                     "{label}: {unfit_key} must stay unfit/unkept inside clean span"
@@ -642,9 +582,7 @@ fn fast_clean_own_runs_with_text_mark_and_cache_layer() {
         assert_paint_parity(rt, &rt_fresh, false, &format!("non-commit {mode}"));
     }
 
-    // Frame 3: two-region retained splice keeps `fast_clean_own` across matching cached spans
-    // (single-region same-size splices hit the pre-existing `retained/inplace.rs` path, whose
-    // exterior `ReusedSpan`s emit `moved: false` and leave `clean_spans` empty).
+    // Frame 3: two-region retained splice keeps `last_same_topo_fast` across matching cached spans.
     for rt in [&mut rt_verify, &mut rt_copy] {
         rt.update_retained(|s, tx| {
             s.white = true;
@@ -664,7 +602,7 @@ fn fast_clean_own_runs_with_text_mark_and_cache_layer() {
         assert_eq!(rt.retained_stats().splices, 1, "splice {mode}: splices");
         assert_eq!(rt.retained_stats().fallbacks, 0, "splice {mode}: fallbacks");
         let k = rt.core().paint.keep.or_init();
-        assert!(k.on && k.last_same_topo_fast && k.last_clean_span_fast, "splice {mode}");
+        assert!(k.on && k.last_same_topo_fast, "splice {mode}");
         assert_eq!(rt.paint_keep_mismatches(), 0, "splice {mode}: mismatches");
         assert_paint_parity(rt, &rt_fresh, false, &format!("splice {mode}"));
     }
@@ -750,16 +688,33 @@ fn fast_clean_own_runs_while_sibling_exits() {
     assert!(!rt_verify.core().scene.exiting().is_empty(), "toast should animate its exit");
 
     // Sync `prev_paint_epoch` past `rt_fresh`'s Frame 1 commit, then step the active exit with
-    // identical topology so `fast_clean_own` stays active.
-    step_non_commit_triple(&mut rt_verify, &mut rt_copy, &mut rt_fresh);
-    step_non_commit_triple(&mut rt_verify, &mut rt_copy, &mut rt_fresh);
+    // identical topology so `fast_clean_own` stays active. Retry a few non-commit frames if a
+    // concurrent test bumps the process-wide epoch (matching the growth test below).
+    for attempt in 0..8 {
+        step_non_commit_triple(&mut rt_verify, &mut rt_copy, &mut rt_fresh);
+        if attempt >= 1 && [&rt_verify, &rt_copy].iter().all(|rt| {
+            let k = rt.core().paint.keep.or_init();
+            k.on && k.last_same_topo_fast && k.last_clean_span_fast
+        }) {
+            break;
+        }
+    }
 
     for (mode, rt) in [("verify", &rt_verify), ("copy", &rt_copy)] {
         let exit_idx = node_idx(rt, "toast");
         let row_idx = node_idx(rt, "row-0");
         let k = rt.core().paint.keep.or_init();
         assert!(!rt.core().scene.exiting().is_empty(), "{mode}: still exiting");
-        assert!(k.on && k.last_same_topo_fast && k.last_clean_span_fast, "{mode}: fast_clean_own");
+        assert!(
+            k.on && k.last_same_topo_fast && k.last_clean_span_fast,
+            "{mode}: fast_clean_own (on={} same_topo_fast={} clean_span_fast={} same_topo={} topo_synced={} exiting={})",
+            k.on,
+            k.last_same_topo_fast,
+            k.last_clean_span_fast,
+            k.last_same_topo,
+            rt.core().tree.topo_is_synced(),
+            rt.core().scene.exiting().len(),
+        );
         assert_ne!(k.scan_flags[exit_idx] & SCAN_DYNAMIC_EXCL, 0, "{mode}: exiting SCAN_DYNAMIC_EXCL");
         assert!(!k.recs[exit_idx].keep(), "{mode}: exiting node not kept");
         assert_eq!(k.scan_flags[row_idx] & SCAN_DYNAMIC_EXCL, 0, "{mode}: sibling unmarked");

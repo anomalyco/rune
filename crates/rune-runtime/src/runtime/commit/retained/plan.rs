@@ -7,12 +7,12 @@
 //! non-secure input or non-input control without virtual lists, interior scroll viewports, sticky
 //! headers, growth stacks, scrolled virtual lists, and `virtual_items` are spliceable), and
 //! overlaps no other plan.
+use std::cell::RefCell;
+
 use super::eligibility::{
     has_interior_scrollport, node_base_spliceable, node_has_external_layout_dep,
     node_input_eligible, node_subtree_spliceable, path_eq_or_under,
 };
-use std::cell::RefCell;
-
 use super::*;
 use crate::runtime::commit::measure::scratch::{
     ScratchBuf, ScratchGuard, ScratchSlot, clear_shrink_set, rest_slot, set_cap_bytes, take_slot,
@@ -25,9 +25,12 @@ pub(super) struct RetainedSpliceScratch {
     pub(super) dirty_ids: HashSet<u64>,
     pub(super) extra_shader_reads: Vec<u64>,
     pub(super) extra_layout_reads: layout_read::LayoutReads,
-    pub(super) parked_prev: Vec<(usize, Node)>,
-    pub(super) spine_nodes: Vec<(usize, usize)>,
-    pub(super) spine_siblings: Vec<(usize, usize)>,
+    pub(super) dirty_slots: Vec<usize>,
+    pub(super) interior_slots: Vec<usize>,
+    pub(super) inline_undo_ids: Vec<(usize, NodeId, Option<MRect>)>,
+    pub(super) spine_nodes: Vec<(usize, MRect, [f32; 4])>,
+    pub(super) spine_siblings: Vec<(usize, MRect, [f32; 4])>,
+    pub(super) old_scratch: types::OldTreeScratch,
 }
 
 impl ScratchBuf for RetainedSpliceScratch {
@@ -36,7 +39,9 @@ impl ScratchBuf for RetainedSpliceScratch {
         self.dirty_ids.clear();
         self.extra_shader_reads.clear();
         self.extra_layout_reads.clear();
-        self.parked_prev.clear();
+        self.dirty_slots.clear();
+        self.interior_slots.clear();
+        self.inline_undo_ids.clear();
         self.spine_nodes.clear();
         self.spine_siblings.clear();
     }
@@ -44,26 +49,35 @@ impl ScratchBuf for RetainedSpliceScratch {
         clear_shrink_set(&mut self.dirty_ids, 64);
         shrink_clear(&mut self.extra_shader_reads, 64);
         shrink_clear(&mut self.extra_layout_reads, 64);
-        shrink_clear(&mut self.parked_prev, 32);
+        shrink_clear(&mut self.dirty_slots, 128);
+        shrink_clear(&mut self.interior_slots, 128);
+        shrink_clear(&mut self.inline_undo_ids, 16);
         shrink_clear(&mut self.spine_nodes, 128);
         shrink_clear(&mut self.spine_siblings, super::MAX_CHECKED_SIBLINGS);
+        self.old_scratch.trim();
     }
     fn trim(&mut self) {
         clear_shrink_set(&mut self.dirty_ids, 16);
         shrink_clear(&mut self.extra_shader_reads, 16);
         shrink_clear(&mut self.extra_layout_reads, 16);
-        shrink_clear(&mut self.parked_prev, 8);
+        shrink_clear(&mut self.dirty_slots, 32);
+        shrink_clear(&mut self.interior_slots, 32);
+        shrink_clear(&mut self.inline_undo_ids, 8);
         shrink_clear(&mut self.spine_nodes, 32);
         shrink_clear(&mut self.spine_siblings, 32);
+        self.old_scratch.trim();
     }
     #[inline]
     fn retained_bytes(&self) -> usize {
         set_cap_bytes(&self.dirty_ids)
             .saturating_add(vec_cap_bytes(&self.extra_shader_reads))
             .saturating_add(vec_cap_bytes(&self.extra_layout_reads))
-            .saturating_add(vec_cap_bytes(&self.parked_prev))
+            .saturating_add(vec_cap_bytes(&self.dirty_slots))
+            .saturating_add(vec_cap_bytes(&self.interior_slots))
+            .saturating_add(vec_cap_bytes(&self.inline_undo_ids))
             .saturating_add(vec_cap_bytes(&self.spine_nodes))
             .saturating_add(vec_cap_bytes(&self.spine_siblings))
+            .saturating_add(self.old_scratch.heap_bytes())
     }
 }
 
@@ -100,16 +114,20 @@ fn has_return_to(n: &Node) -> bool {
         .is_some_and(|f| f.return_to.is_some())
 }
 
-/// Whether `nodes[idx]` and every ancestor strictly inside `container_idx` carry a non-empty
-/// explicit key so unkeyed positional segments (`#<index>`) cannot alias a replacement.
+/// Whether `slot` and every ancestor strictly inside `container_slot` carry a non-empty explicit
+/// key so unkeyed positional segments (`#<index>`) cannot alias a replacement.
 #[inline]
-fn has_explicit_key_chain(nodes: &[Node], container_idx: usize, idx: usize) -> bool {
-    if idx <= container_idx || idx >= nodes.len() {
+fn has_explicit_key_chain(tree: &types::TreeState, container_slot: usize, slot: usize) -> bool {
+    if slot == container_slot || !tree.is_alive(slot) {
         return false;
     }
-    let mut cur = idx;
-    while cur > container_idx {
-        let Some(n) = nodes.get(cur) else {
+    let mut cur = slot;
+    let mut limit = tree.live_len();
+    while cur != container_slot {
+        if limit == 0 {
+            return false;
+        }
+        let Some(n) = tree.get_node(cur) else {
             return false;
         };
         if n.key.as_deref().is_none_or(str::is_empty) {
@@ -118,20 +136,21 @@ fn has_explicit_key_chain(nodes: &[Node], container_idx: usize, idx: usize) -> b
         let Some(parent) = n.parent() else {
             return false;
         };
-        if parent >= cur {
+        if parent == cur {
             return false;
         }
         cur = parent;
+        limit -= 1;
     }
-    cur == container_idx
+    true
 }
 
-/// Whether `nodes[idx]` is an item of a `focus_follows()` group whose post-commit `sync_follows`
-/// pass can redirect focus to a selected sibling.
+/// Whether `slot` is an item of a `focus_follows()` group whose post-commit `sync_follows` pass
+/// can redirect focus to a selected sibling.
 #[inline]
-fn in_focus_follows_group(nodes: &[Node], idx: usize, web_focus: bool) -> bool {
-    input::focus::query::node_focus_group(nodes, idx, web_focus)
-        .is_some_and(|g| nodes[g].focus.follows == crate::el::FocusFollows::Always)
+fn in_focus_follows_group(tree: &types::TreeState, slot: usize, web_focus: bool) -> bool {
+    input::focus::query::node_focus_group_tree(tree, slot, web_focus)
+        .is_some_and(|g| tree.node(g).focus.follows == crate::el::FocusFollows::Always)
 }
 
 #[inline]
@@ -159,7 +178,7 @@ pub(super) struct ExpectedFocusedControl {
     selected: bool,
     follows: crate::el::FocusFollows,
     group_opt_out: bool,
-    new_idx: Option<usize>,
+    new_slot: Option<usize>,
 }
 
 impl ExpectedFocusedControl {
@@ -172,45 +191,44 @@ impl ExpectedFocusedControl {
             selected: n.focus.selected,
             follows: n.focus.follows,
             group_opt_out: n.focus.group_opt_out,
-            new_idx: None,
+            new_slot: None,
         }
     }
 
     fn match_flattened(
         &mut self,
-        nodes: &[Node],
-        container_idx: usize,
-        subtree_end: usize,
+        tree: &types::TreeState,
+        container_slot: usize,
         web_focus: bool,
     ) -> bool {
-        self.new_idx = None;
-        if nodes.get(container_idx).is_some_and(has_return_to) {
+        self.new_slot = None;
+        if tree.get_node(container_slot).is_some_and(has_return_to) {
             return false;
         }
         let mut matched: Option<usize> = None;
-        for (offset, n) in nodes[(container_idx + 1)..subtree_end].iter().enumerate() {
+        for slot in tree.walk_present_from(container_slot).skip(1) {
+            let n = tree.node(slot);
             if n.virtual_list() || n.virtual_items() || has_return_to(n) {
                 return false;
             }
             if n.path.as_str() != self.path.as_str() {
                 continue;
             }
-            let idx = container_idx + 1 + offset;
             if matched.is_some()
-                || !has_explicit_key_chain(nodes, container_idx, idx)
+                || !has_explicit_key_chain(tree, container_slot, slot)
                 || n.key.as_deref() != self.key.as_deref()
                 || n.role() != self.role
                 || n.focus.selected != self.selected
                 || n.focus.follows != self.follows
                 || n.focus.group_opt_out != self.group_opt_out
                 || !focused_control_node_eligible(n, web_focus)
-                || in_focus_follows_group(nodes, idx, web_focus)
+                || in_focus_follows_group(tree, slot, web_focus)
             {
                 return false;
             }
-            matched = Some(idx);
+            matched = Some(slot);
         }
-        self.new_idx = matched;
+        self.new_slot = matched;
         matched.is_some()
     }
 }
@@ -227,21 +245,21 @@ impl SplicePlan {
     /// expected focused non-input control survived at its original path, key, and role.
     pub(super) fn verify_flattened(
         &mut self,
-        nodes: &[Node],
+        tree: &types::TreeState,
         retained: &crate::memo::retained::RetainedRegistry,
         web_focus: bool,
         can_subtree: &mut bool,
     ) -> Option<RetainedFallbackReason> {
-        let container_idx = self.new_idx;
+        let container_slot = self.container_slot;
         let has_focus =
             self.expected_focused_input.is_some() || self.expected_focused_control.is_some();
         let mut unsupported = false;
-        for i in (container_idx + 1)..self.new_subtree_end {
-            let n = &nodes[i];
+        for slot in tree.walk_present_from(container_slot).skip(1) {
+            let n = tree.node(slot);
             let unwindowed_virtual = (n.virtual_list() || n.virtual_items())
                 && !self.windowed_virtuals.iter().any(|p| p == n.path.as_str());
             let missing_scrollport =
-                n.virtual_list() && !has_interior_scrollport(nodes, container_idx, i);
+                n.virtual_list() && !has_interior_scrollport(tree, container_slot, slot);
             if !node_subtree_spliceable(n, self.expected_focused_input.as_deref())
                 || unwindowed_virtual
                 || missing_scrollport
@@ -276,7 +294,7 @@ impl SplicePlan {
             }
         }
         if let Some(expected) = self.expected_focused_control.as_mut()
-            && !expected.match_flattened(nodes, container_idx, self.new_subtree_end, web_focus)
+            && !expected.match_flattened(tree, container_slot, web_focus)
         {
             return Some(RetainedFallbackReason::FocusOrIme);
         }
@@ -285,35 +303,45 @@ impl SplicePlan {
 }
 
 impl Measurement<'_> {
-    pub(super) fn focused_controls_survived(&self, plans: &[SplicePlan], nodes: &[Node], geom: types::NodeGeom<'_>) -> bool {
+    pub(super) fn focused_controls_survived(
+        &self,
+        plans: &[SplicePlan],
+        geom: types::NodeGeom<'_>,
+    ) -> bool {
+        let tree: &types::TreeState = &self.tree;
         plans.iter().all(|plan| {
             let Some(expected) = plan.expected_focused_control.as_ref() else {
                 return true;
             };
-            let Some(idx) = expected.new_idx else {
+            let Some(slot) = expected.new_slot else {
                 return false;
             };
-            let Some(n) = nodes.get(idx) else {
+            if !tree.is_present(slot) {
                 return false;
-            };
+            }
+            let n = tree.node(slot);
             n.id == expected.id
                 && n.path.as_str() == expected.path.as_str()
                 && input::focus::node_takes_focus(n, self.defaults.web_focus)
-                && input::focus::node_sized(nodes, geom, idx)
-                && input::focus::node_visible(nodes, idx)
-                && !input::focus::ancestor_disabled(nodes, idx)
-                && !in_focus_follows_group(nodes, idx, self.defaults.web_focus)
+                && input::focus::node_sized_tree(tree, geom, slot)
+                && input::focus::node_visible_tree(tree, slot)
+                && !input::focus::ancestor_disabled_tree(tree, slot)
+                && !in_focus_follows_group(tree, slot, self.defaults.web_focus)
         })
     }
 
-    /// The splice plan for mounted region `region_id` against the last commit's `old_len` nodes
-    /// and the `plans` already made, or why the whole commit falls back to a full rebuild.
-    #[doc(hidden)] pub fn plan_splice(
+    /// The splice plan for mounted region `region_id` against the last commit's tree and the
+    /// `plans` already made, or why the whole commit falls back to a full rebuild.
+    #[doc(hidden)]
+    pub fn plan_splice(
         &self,
         region_id: u64,
-        old_len: usize,
         plans: &[SplicePlan],
     ) -> Result<SplicePlan, RetainedFallbackReason> {
+        let tree: &types::TreeState = &self.tree;
+        let Some(root_slot) = tree.root_slot() else {
+            return Err(RetainedFallbackReason::ParentMissing);
+        };
         let Some(entry) = self.retained.mounted.get(&region_id) else {
             return Err(RetainedFallbackReason::ParentMissing);
         };
@@ -323,43 +351,42 @@ impl Measurement<'_> {
         if entry.had_static_children || entry.had_on_path {
             return Err(RetainedFallbackReason::UnsupportedSubtree);
         }
-        let Some(&node_id) = self.path_ids.get(entry.path.as_str()) else {
+        let Some(&node_id) = tree.path_ids.get(entry.path.as_str()) else {
             return Err(RetainedFallbackReason::ParentMissing);
         };
-        let Some(&old_idx) = self.node_index.get(&node_id) else {
+        let Some(&container_slot) = tree.node_index.get(&node_id) else {
             return Err(RetainedFallbackReason::ParentMissing);
         };
-        let Some(container) = self.nodes.get(old_idx) else {
-            return Err(RetainedFallbackReason::ParentMissing);
-        };
-        if old_idx == 0
-            || container.id != node_id
-            || container.path != entry.path
-            || container.is_moved_stub()
-        {
+        if container_slot == root_slot || !tree.is_present(container_slot) {
             return Err(RetainedFallbackReason::ParentMissing);
         }
-        // Verify unbroken parent chain up to root 0 and whether any ancestor blocks input focus.
+        let container = tree.node(container_slot);
+        if container.id != node_id || container.path != entry.path {
+            return Err(RetainedFallbackReason::ParentMissing);
+        }
+        // Verify unbroken parent chain up to `root_slot` and whether any ancestor blocks focus.
         let mut container_input_blocked = container.is_secure()
             || container.in_secure()
             || container.inert()
             || container.focus.disabled
             || container.hidden();
-        let mut cur = old_idx;
-        while cur > 0 {
-            let Some(p) = self.nodes[cur].parent() else {
+        let mut cur = container_slot;
+        let mut limit = tree.live_len();
+        while cur != root_slot {
+            let Some(p) = (limit > 0).then(|| tree.node(cur).parent()).flatten() else {
                 return Err(RetainedFallbackReason::ParentMissing);
             };
-            if p >= cur || self.nodes[p].is_moved_stub() {
+            if p == cur || !tree.is_present(p) {
                 return Err(RetainedFallbackReason::ParentMissing);
             }
-            let pn = &self.nodes[p];
+            let pn = tree.node(p);
             container_input_blocked |=
                 pn.is_secure() || pn.in_secure() || pn.inert() || pn.focus.disabled || pn.hidden();
             cur = p;
+            limit -= 1;
         }
         let direct_in_growth = container.in_row() == RowLayout::Free
-            && container.parent().is_some_and(|p| self.nodes[p].growth.is_some());
+            && container.parent().is_some_and(|p| tree.node(p).growth.is_some());
         if direct_in_growth
             || container.hidden()
             || container.scroll.is_some()
@@ -392,17 +419,14 @@ impl Measurement<'_> {
         if focused_in_region == Some(entry.path.as_str()) {
             return Err(RetainedFallbackReason::FocusOrIme);
         }
-        let mut subtree_end = old_idx + 1;
-        while subtree_end < old_len
-            && self.nodes[subtree_end].parent().is_some_and(|p| p >= old_idx)
-        {
-            subtree_end += 1;
-        }
+        let old_interior: Vec<usize> = tree.walk_present_from(container_slot).skip(1).collect();
+        let prev_g = self.prev_geom(self.layout);
         let mut old_focused_input: Option<String> = None;
         let mut old_focused_control: Option<ExpectedFocusedControl> = None;
         let mut region_has_virtual = false;
         let mut region_has_return_to = has_return_to(container);
-        for (offset, n) in self.nodes[old_idx + 1..subtree_end].iter().enumerate() {
+        for &slot in &old_interior {
+            let n = tree.node(slot);
             if self.retained.path_to_id.contains_key(n.path.as_str()) {
                 return Err(RetainedFallbackReason::NestedRetained);
             }
@@ -418,7 +442,6 @@ impl Measurement<'_> {
                 };
                 return Err(reason);
             }
-            let idx = old_idx + 1 + offset;
             if has_return_to(n) {
                 region_has_return_to = true;
             }
@@ -433,10 +456,10 @@ impl Measurement<'_> {
                 }
                 let mut anc = n.parent();
                 while let Some(p) = anc {
-                    if p <= old_idx {
+                    if p == container_slot {
                         break;
                     }
-                    let pn = &self.nodes[p];
+                    let pn = tree.node(p);
                     if pn.is_secure()
                         || pn.in_secure()
                         || pn.inert()
@@ -453,12 +476,12 @@ impl Measurement<'_> {
                     || old_focused_input.is_some()
                     || old_focused_control.is_some()
                     || n.id == NodeId(0)
-                    || !has_explicit_key_chain(self.nodes, old_idx, idx)
+                    || !has_explicit_key_chain(tree, container_slot, slot)
                     || !focused_control_node_eligible(n, self.defaults.web_focus)
-                    || !input::focus::node_sized(self.nodes, self.prev_geom(self.layout), idx)
-                    || !input::focus::node_visible(self.nodes, idx)
-                    || input::focus::ancestor_disabled(self.nodes, idx)
-                    || in_focus_follows_group(self.nodes, idx, self.defaults.web_focus)
+                    || !input::focus::node_sized_tree(tree, prev_g, slot)
+                    || !input::focus::node_visible_tree(tree, slot)
+                    || input::focus::ancestor_disabled_tree(tree, slot)
+                    || in_focus_follows_group(tree, slot, self.defaults.web_focus)
                 {
                     return Err(RetainedFallbackReason::FocusOrIme);
                 }
@@ -469,7 +492,7 @@ impl Measurement<'_> {
             }
             if n.virtual_list() {
                 region_has_virtual = true;
-                let interior_scroll = has_interior_scrollport(self.nodes, old_idx, idx)
+                let interior_scroll = has_interior_scrollport(tree, container_slot, slot)
                     && self.virtuals.get(n.path.as_str()).is_some_and(|v| {
                         v.scroll_path != entry.path
                             && path_eq_or_under(&v.scroll_path, &entry.path)
@@ -491,19 +514,25 @@ impl Measurement<'_> {
         {
             return Err(RetainedFallbackReason::FocusOrIme);
         }
-        if plans
-            .iter()
-            .any(|p| old_idx < p.subtree_end && p.old_idx < subtree_end)
-        {
+        if plans.iter().any(|p| {
+            tree.contains_descendant(p.container_slot, container_slot)
+                || tree.contains_descendant(container_slot, p.container_slot)
+        }) {
             return Err(RetainedFallbackReason::NestedRetained);
         }
+        let old_local = prev_g.local_tree(tree, container_slot);
+        let old_target = prev_g.target_tree(tree, container_slot);
+        #[cfg(debug_assertions)]
+        let old_inset = prev_g.inset(container);
         Ok(SplicePlan {
             id: region_id,
             path: entry.path.clone(),
-            old_idx,
-            subtree_end,
-            new_idx: 0,
-            new_subtree_end: 0,
+            container_slot,
+            old_interior,
+            old_local,
+            old_target,
+            #[cfg(debug_assertions)]
+            old_inset,
             dirty: false,
             provided: entry.provided.clone(),
             builder: entry.builder.clone(),

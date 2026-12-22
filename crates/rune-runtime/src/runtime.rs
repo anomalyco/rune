@@ -281,7 +281,7 @@ pub use web::export::{
 };
 
 #[doc(hidden)] pub use anchor::anchor_position;
-use anchor::{anchor_ancestors, anchor_index, anchor_index_live, anchor_index_live_in, step_up};
+use anchor::{anchor_index, anchor_index_live, anchor_index_live_in};
 pub use cx::{Cx, Env, Waker, commit_generation};
 pub use cx::display_features::{DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState};
 pub use cx::edr_headroom::EdrHeadroom;
@@ -302,7 +302,7 @@ pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
 #[doc(hidden)] pub use rect::intersect;
-use turn::{Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, has_presented_3d, has_uniform_press_scale, is_3d_culled_or_singular, open_turned_layer, presented_press_scale_xy, presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
+use turn::{Turn, compose_turn, compose_turn_scaled, has_presented_3d, has_uniform_press_scale, is_3d_culled_or_singular, open_turned_layer, presented_press_scale_xy, presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
 #[doc(hidden)] pub use types::{AnimSource, Node, NodeSlot};
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use types::NodeKey;

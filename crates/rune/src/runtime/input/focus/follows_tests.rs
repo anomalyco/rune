@@ -532,8 +532,7 @@ fn focus_follows_override_order_and_size_invariants() {
     let epoch_of = |rt: &Runtime<bool>| -> u32 {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("tabs"))
             .map(|n| n.epoch)
             .expect("tabs node")

@@ -17,24 +17,6 @@ use super::super::*;
 }
 
 impl StickyIndex {
-    #[inline]
-    #[doc(hidden)] pub fn update(
-        &mut self,
-        nodes_gen: u64,
-        nodes: &[Node],
-        present_sticky: &[usize],
-        present_len: usize,
-    ) {
-        self.indices.clear();
-        self.indices.extend_from_slice(present_sticky);
-        for (offset, n) in nodes[present_len..].iter().enumerate() {
-            if n.sticky.is_some() {
-                self.indices.push(present_len + offset);
-            }
-        }
-        self.stamp = Some((nodes_gen, nodes.len(), nodes.as_ptr() as usize));
-    }
-
     /// Sparse-slot counterpart of [`Self::update`] scanning exiting slots via `tree`.
     #[inline]
     #[doc(hidden)] pub fn update_tree(

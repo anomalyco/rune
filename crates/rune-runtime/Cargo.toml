@@ -54,6 +54,7 @@ test-helpers = [
     "text-selection",
     "virtual-list",
     "rune-el/test-helpers",
+    "rune-layout/test-helpers",
 ]
 test-support = ["rune-el/test-support"]
 text-edit = ["text-selection", "dep:rune-edit", "rune-el/text-edit"]
@@ -92,7 +93,7 @@ rune-json = { workspace = true }
 rune-a11y = { workspace = true }
 rune-el = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
 rune-json = { workspace = true }
-rune-layout = { workspace = true, features = ["css-grid"] }
+rune-layout = { workspace = true, features = ["css-grid", "test-helpers"] }
 rune-render-core = { workspace = true, features = ["test-hooks"] }
 rune-text = { workspace = true, features = ["embedded-fonts", "text-full"] }
 

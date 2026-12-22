@@ -90,22 +90,6 @@ fn pick_keyed(nodes: &[Node], index: Option<&KeyIndex>, overlay: usize, key: &st
     pick_keyed(nodes, index, overlay, key, exiting)
 }
 
-/// Where a walk from node `i` goes next: the node it is anchored above (excluding full-window
-/// `El::anchored_backdrop` layers that do not track their anchor's rect), else its parent.
-#[doc(hidden)] pub fn step_up(nodes: &[Node], i: usize) -> Option<usize> {
-    nodes[i].above.as_ref().filter(|a| !a.backdrop).and_then(|a| anchor_index(nodes, i, a)).or(nodes[i].parent())
-}
-
-/// Walks upward from `start` via [`step_up`], stopping before any cycle.
-#[doc(hidden)] pub fn anchor_ancestors(nodes: &[Node], start: usize) -> impl Iterator<Item = usize> + '_ {
-    let limit = nodes.len();
-    let mut count = 0usize;
-    std::iter::successors(Some(start), move |&p| {
-        count += 1;
-        (count < limit).then(|| step_up(nodes, p)).flatten()
-    })
-}
-
 /// The boundary node `El::anchored_in` names for `overlay`, preferring an earlier node and
 /// falling back to a later one, never matching `overlay` itself or any of its descendants.
 #[doc(hidden)] pub fn boundary_index(nodes: &[Node], overlay: usize) -> Option<usize> {

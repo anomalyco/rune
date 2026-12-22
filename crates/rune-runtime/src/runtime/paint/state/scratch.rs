@@ -245,20 +245,28 @@ impl PaintState {
     }
 
 }
-// Shared monotonic commit epoch counter re-exported by both `paint::keep` and `paint::keep/stub`.
-static EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+// Per-thread monotonic commit epoch counter re-exported by both `paint::keep` and
+// `paint::keep/stub`. `Runtime`, `Node`, and `PaintKeep` are strictly `!Send`, so keeping
+// `EPOCH` thread-local avoids cross-thread contention and spurious invalidation in parallel runs.
+rune_core::tls::thread_local! {
+    static EPOCH: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+}
 
 /// A new commit epoch for a node built from its element.
 #[inline]
 #[doc(hidden)]
 pub fn next_epoch() -> u32 {
-    EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    EPOCH.with(|e| {
+        let cur = e.get();
+        e.set(cur.wrapping_add(1));
+        cur
+    })
 }
 
 #[inline]
 #[doc(hidden)]
 pub fn current_epoch() -> u32 {
-    EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+    EPOCH.with(std::cell::Cell::get)
 }
 
 const LARGE_ALLOC_BYTES: usize = 128 * 1024;

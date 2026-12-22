@@ -218,11 +218,11 @@ fn axis_edges(r: MRect, horizontal: bool) -> (f32, f32) {
 
 fn collapse_container(
     parent_idx: usize,
-    nodes: &[Node],
+    tree: &types::TreeState,
     taffy: &LayoutEngine,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
 ) -> Option<FlexCollapse> {
-    let parent = &nodes[parent_idx];
+    let parent = tree.node(parent_idx);
     if parent.growth.is_some() || parent.virtual_list() || parent.text().is_some() {
         return None;
     }
@@ -250,67 +250,66 @@ fn collapse_container(
 
 #[allow(clippy::too_many_arguments)]
 fn plan_hold_layout_collapses(
-    node_index: &NodeIndex,
-    tables: &types::NodeTables,
+    old: &types::OldTreeView<'_>,
+    tree: &types::TreeState,
+    candidates: &[usize],
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
     scene: &Scene,
     taffy: &LayoutEngine,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     flying: &super::flying::FlyingIndex,
     reduced_motion: bool,
-    nodes: &[Node],
-    old_nodes: &[Node],
-    old_geom: types::NodeGeom<'_>,
-    new_geom: types::NodeGeom<'_>,
-    old_ids: &[NodeId],
-    old_present_len: usize,
-    present_len: usize,
     tx: &Tx,
     instant: bool,
     drew_nothing: &[bool],
     exit_parents: &HashSet<NodeId>,
     exits: &mut ExitsScratch,
 ) {
-    let ExitsScratch { plans, siblings_by_parent, tail_by_parent, sibling_bufs, .. } = exits;
+    let ExitsScratch { plans, siblings_by_parent, sibling_ords, sibling_bufs, .. } = exits;
     plans.clear();
     siblings_by_parent.clear();
-    tail_by_parent.clear();
+    sibling_ords.clear();
     if tx.commit.lands() || reduced_motion {
         return;
     }
-    let live_end = old_present_len.min(old_nodes.len());
-    let mut tail_built = false;
-    for (oi, old) in old_nodes.iter().enumerate() {
-        if old.is_moved_stub() || !old.in_flow() || node_index.contains_key(&old.id) || !scene.contains(old.id) {
+    for &oi in candidates {
+        let Some(old_n) = old.old_node(oi) else { continue };
+        if !old_n.in_flow()
+            || !scene.contains(old_n.id)
+            || tree.index_of_id(old_n.id).is_some_and(|i| tree.is_present(i))
+        {
             continue;
         }
-        if flying.contains(old.id) {
+        if flying.contains(old_n.id) {
             continue;
         }
-        let Some(old_parent_idx) = old.parent() else { continue };
-        let Some(&old_parent_id) = old_ids.get(old_parent_idx) else { continue };
-        let Some(&parent_idx) = node_index.get(&old_parent_id).filter(|&&p| p < present_len) else { continue };
-        let Some(flex) = collapse_container(parent_idx, nodes, taffy, virtuals) else { continue };
-        let parent_now_instant = nodes[parent_idx].instant_changes();
-        let kept_its_exit = old.animated_changes() && !old.instant_changes();
+        let Some(old_parent_idx) = old_n.parent() else { continue };
+        let Some(old_parent_id) = old.old_node(old_parent_idx).map(|n| n.id) else { continue };
+        let Some(parent_idx) = tree.index_of_id(old_parent_id).filter(|&p| tree.is_present(p)) else { continue };
+        let Some(flex) = collapse_container(parent_idx, tree, taffy, virtuals) else { continue };
+        let parent_node = tree.node(parent_idx);
+        let parent_now_instant = parent_node.instant_changes();
+        let kept_its_exit = old_n.animated_changes() && !old_n.instant_changes();
         let node_instant = instant || (parent_now_instant && !kept_its_exit);
         let rides_parent = exit_parents.contains(&old_parent_id);
-        let is_exiting = matches!(scene.phase(old.id), Some(PresencePhase::Exiting { .. }));
+        let is_exiting = matches!(scene.phase(old_n.id), Some(PresencePhase::Exiting { .. }));
         if ((node_instant || tx.unprompted) && !rides_parent && !is_exiting)
             || drew_nothing.get(oi).copied().unwrap_or(false)
         {
             continue;
         }
         let holds = if is_exiting {
-            old.collapsing()
-        } else if node_instant || tx.unprompted || old.vis.exit_delay > 0.0 {
+            old_n.collapsing()
+        } else if node_instant || tx.unprompted || old_n.vis.exit_delay > 0.0 {
             false
         } else {
-            let tr = nodes[parent_idx]
+            let tr = parent_node
                 .vis
                 .child_exit
                 .as_deref()
                 .copied()
-                .or_else(|| old.transition())
+                .or_else(|| old_n.transition())
                 .unwrap_or_else(Transition::opacity);
             !tr.pop_layout
         };
@@ -321,18 +320,21 @@ fn plan_hold_layout_collapses(
         let siblings = siblings_by_parent.entry(old_parent_idx).or_insert_with(|| {
             let mut out = sibling_bufs.pop().unwrap_or_default();
             out.clear();
-            let mut push_sib = |k: usize, s: &Node| {
+            for (ord, k) in old.old_children(old_parent_idx).enumerate() {
+                sibling_ords.insert(k, ord);
+                let Some(s) = old.old_node(k) else { continue };
                 if s.parent() != Some(old_parent_idx) || !s.in_flow() {
-                    return;
+                    continue;
                 }
-                let Some(&new_idx) = node_index.get(&s.id).filter(|&&idx| idx < present_len) else { return };
-                if !nodes[new_idx].in_flow() || nodes[new_idx].parent() != Some(parent_idx) {
-                    return;
+                let Some(new_idx) = tree.index_of_id(s.id).filter(|&idx| tree.is_present(idx)) else { continue };
+                let nn = tree.node(new_idx);
+                if !nn.in_flow() || nn.parent() != Some(parent_idx) {
+                    continue;
                 }
-                let (old_start, old_end) = axis_edges(old_geom.local(old_nodes, k), flex.horizontal);
-                let (new_start, new_end) = axis_edges(new_geom.local(nodes, new_idx), flex.horizontal);
+                let (old_start, old_end) = axis_edges(old_geom.local_of_old(old, s), flex.horizontal);
+                let (new_start, new_end) = axis_edges(new_geom.local_tree(tree, new_idx), flex.horizontal);
                 out.push(SurvivingSibling {
-                    old_idx: k,
+                    old_idx: ord,
                     new_idx,
                     old_start,
                     old_end,
@@ -340,42 +342,15 @@ fn plan_hold_layout_collapses(
                     new_end,
                     mid: 0.5 * (old_start + old_end),
                 });
-            };
-            if old_parent_idx < live_end {
-                for (offset, s) in old_nodes[old_parent_idx + 1..live_end].iter().enumerate() {
-                    if s.parent().is_none_or(|p| p < old_parent_idx) {
-                        break;
-                    }
-                    push_sib(old_parent_idx + 1 + offset, s);
-                }
-            }
-            // Retained exiting nodes are appended past `old_present_len` and are not contiguous
-            // under their parent; group that tail once by `old_parent_idx` only when non-empty.
-            if live_end < old_nodes.len() {
-                if !tail_built {
-                    tail_built = true;
-                    for (offset, s) in old_nodes[live_end..].iter().enumerate() {
-                        if let Some(p) = s.parent()
-                            && s.in_flow()
-                            && node_index.get(&s.id).is_some_and(|&idx| idx < present_len)
-                        {
-                            tail_by_parent.entry(p).or_default().push(live_end + offset);
-                        }
-                    }
-                }
-                if let Some(indices) = tail_by_parent.get(&old_parent_idx) {
-                    for &k in indices {
-                        push_sib(k, &old_nodes[k]);
-                    }
-                }
             }
             SiblingIndex::new(out)
         });
 
-        let old_local = old_geom.local(old_nodes, oi);
+        let old_local = old_geom.local_of_old(old, old_n);
         let (o_start, o_end) = axis_edges(old_local, flex.horizontal);
         let o_mid = 0.5 * (o_start + o_end);
-        let (lo, hi) = siblings.neighbors(oi, o_start, o_mid, is_exiting, flex.reverse);
+        let oi_ord = sibling_ords.get(&oi).copied().unwrap_or(oi);
+        let (lo, hi) = siblings.neighbors(oi_ord, o_start, o_mid, is_exiting, flex.reverse);
 
         let seam = match (lo, hi) {
             (Some(l), Some(h)) => 0.5 * (l.new_end + h.new_start),
@@ -392,24 +367,24 @@ fn plan_hold_layout_collapses(
         if flex.virtual_before != 0.0 {
             scene_rect.y = (f64::from(scene_rect.y) - flex.virtual_before) as f32;
         }
-        let prev_target = scene.store().target(old.id, prop::FRAME).or_else(|| scene.get(old.id, prop::FRAME));
+        let prev_target = scene.store().target(old_n.id, prop::FRAME).or_else(|| scene.get(old_n.id, prop::FRAME));
         let retarget = !is_exiting || prev_target != Some(scene_rect);
         let anim = if is_exiting && (node_instant || tx.relayout || tx.window_step) {
             LayoutAnim::INSTANT
         } else {
-            let sib = hi.or(lo).map(|s| &nodes[s.new_idx]);
+            let sib = hi.or(lo).map(|s| tree.node(s.new_idx));
             if let Some(anim) = sib.and_then(Node::frame_motion) {
                 LayoutAnim::new(anim)
             } else {
                 let anim_l = tx.motion.map_or_else(
-                    || tables.node_motion(sib.unwrap_or(old)).into(),
+                    || tree.tables.node_motion(sib.unwrap_or(old_n)).into(),
                     MotionSource::anim,
                 );
                 let mut la = LayoutAnim::new(anim_l);
                 if tx.motion.is_none() {
-                    if let Some((lead, trail)) = sib.and_then(|s| s.lead).or(old.lead) {
+                    if let Some((lead, trail)) = sib.and_then(|s| s.lead).or(old_n.lead) {
                         la = la.lead(lead, trail);
-                    } else if sib.map_or(old.width_leads(), |s| s.width_leads()) {
+                    } else if sib.map_or(old_n.width_leads(), |s| s.width_leads()) {
                         la = la.width_leads();
                     }
                 }
@@ -424,7 +399,7 @@ fn plan_hold_layout_collapses(
 struct ExitsScratch {
     plans: HashMap<usize, CollapsePlan>,
     siblings_by_parent: HashMap<usize, SiblingIndex>,
-    tail_by_parent: HashMap<usize, Vec<usize>>,
+    sibling_ords: HashMap<usize, usize>,
     sibling_bufs: Vec<Vec<SurvivingSibling>>,
     retiring_boxes: HashMap<NodeId, rune_layout::BoxLayout>,
     cut_unmounted: HashSet<NodeId>,
@@ -444,14 +419,14 @@ impl ScratchBuf for ExitsScratch {
                 }
             }
         }
-        self.tail_by_parent.clear();
+        self.sibling_ords.clear();
         self.retiring_boxes.clear();
         self.cut_unmounted.clear();
     }
     fn cap(&mut self) {
         clear_shrink_map(&mut self.plans, 128);
         clear_shrink_map(&mut self.siblings_by_parent, 64);
-        clear_shrink_map(&mut self.tail_by_parent, 32);
+        clear_shrink_map(&mut self.sibling_ords, 64);
         self.sibling_bufs.truncate(8);
         for v in &mut self.sibling_bufs {
             shrink_clear(v, 128);
@@ -465,7 +440,7 @@ impl ScratchBuf for ExitsScratch {
     fn trim(&mut self) {
         clear_shrink_map(&mut self.plans, 16);
         clear_shrink_map(&mut self.siblings_by_parent, 16);
-        clear_shrink_map(&mut self.tail_by_parent, 16);
+        clear_shrink_map(&mut self.sibling_ords, 16);
         self.sibling_bufs.truncate(4);
         for v in &mut self.sibling_bufs {
             shrink_clear(v, 32);
@@ -480,7 +455,7 @@ impl ScratchBuf for ExitsScratch {
         let sib_inner: usize = self.sibling_bufs.iter().map(vec_cap_bytes).sum();
         map_cap_bytes(&self.plans)
             .saturating_add(map_cap_bytes(&self.siblings_by_parent))
-            .saturating_add(map_cap_bytes(&self.tail_by_parent))
+            .saturating_add(map_cap_bytes(&self.sibling_ords))
             .saturating_add(vec_cap_bytes(&self.sibling_bufs))
             .saturating_add(sib_inner)
             .saturating_add(map_cap_bytes(&self.retiring_boxes))

@@ -46,8 +46,7 @@ fn byte_at_paragraph(text: &str, target: usize) -> usize {
 fn scroll_state<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a crate::runtime::ScrollState {
     let id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing scroll viewport {key:?}"))
         .id;

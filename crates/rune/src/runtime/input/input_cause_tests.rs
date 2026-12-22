@@ -107,8 +107,7 @@ fn make_rt(initial: &str) -> Runtime<Harness> {
 
 fn node_path<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("node by key")
         .path

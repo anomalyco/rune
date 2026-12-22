@@ -600,8 +600,7 @@ fn ios_keyboard_target_app_and_touch_press_into_field_preserve_live_only_isolati
     drag_rt.frame(0.0);
     let field_path = drag_rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("field"))
         .expect("field node")
         .path

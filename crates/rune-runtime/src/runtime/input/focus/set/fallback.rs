@@ -120,12 +120,11 @@ impl RuntimeCore {
     /// started over at its top. Windows that want focus to end with the control that held it can
     /// opt out with [`Cx::no_focus_rescue`](crate::Cx::no_focus_rescue). A modal's own focus is
     /// left to the modal machine, which returns it where it was.
-    // EG2-PR7A: pre-finalize_apply (called from `sync_requested_focus`; old tree may hold moved stubs).
     #[doc(hidden)] pub fn focus_fallback(
         &self,
-        nodes: &[Node],
+        old_view: &types::OldTreeView<'_>,
         new_geom: types::NodeGeom<'_>,
-        old_geom: types::NodeGeom<'_>,
+        _old_geom: types::NodeGeom<'_>,
     ) -> Option<String> {
         // A field that Escape blurred and that then closed (a comment box cancelled, gone once
         // its exit ends) counts as focused: the keyboard was on it, and nothing took focus since.
@@ -140,106 +139,97 @@ impl RuntimeCore {
         if self.kbd.focus.path().is_none() && !self.kbd.focus.handoff() {
             return None;
         }
-        let Some(at) = self.tree.find_path(gone, |_| true) else {
-            // An offscreen field had no layout node. Only a moved node lost its path, or one whose
-            // rebuilt replacement took it over: a control rebuilt disabled (Send as its prompt
-            // sends) still has to hand focus on, which `fallback_in_new` does from the new tree.
-            let disabled_here = nodes
-                .iter()
-                .enumerate()
-                .any(|(j, n)| n.path == gone && !self.can_take_focus_in(nodes, j));
-            if disabled_here {
-                return self.fallback_in_new(gone, nodes, new_geom);
-            }
-            let old = self
-                .tree
-                .get_node(self.tree.slot_of_id(*self.tree.path_ids.get(gone)?)?)?;
-            if !old.is_moved_stub() {
-                return None;
-            }
-            return self.fallback_in_new(gone, nodes, new_geom);
+        let slots = self.tree.slots_slice();
+        if self.tree.walk_present_nodes().any(|(j, n)| n.path == gone && self.can_take_focus_in(slots, j)) {
+            return None;
+        }
+        let disabled_here = self.tree.walk_present_nodes().any(|(j, n)| n.path == gone && !self.can_take_focus_in(slots, j));
+        let old_at = old_view.old_slot_in_undo_by_path(gone).or_else(|| {
+            self.tree.path_ids.get(gone).and_then(|&id| {
+                old_view.old_slot_by_id(id, self.tree.slot_of_id(id))
+                    .filter(|&s| old_view.old_node(s).is_some_and(|n| n.path == gone))
+            })
+        }).or_else(|| {
+            self.tree.find_slot(|n| n.path == gone)
+                .filter(|&s| old_view.old_node(s).is_some_and(|n| n.path == gone))
+        });
+        let Some(at) = old_at else {
+            return if disabled_here {
+                self.fallback_in_new_tree(gone, &self.tree, new_geom)
+            } else {
+                None
+            };
         };
-        // The control that held it is still in the tree, even when a model cleared its flag or a
-        // commit hid it: nothing takes its keyboard. One that can't hold focus any more (disabled
-        // while focused, as a Send button is while its prompt sends) hands it on as if it had left,
-        // as a desktop agent app's focus rescue does; focus never falls to the window.
-        if nodes
-            .iter()
-            .enumerate()
-            .any(|(j, n)| n.path == gone && self.can_take_focus_in(nodes, j))
-        {
+        let Some(old_node) = old_view.old_node(at) else { return None };
+        if self.kbd.focus.path().is_none() && old_node.input.is_none() {
             return None;
         }
-        if self.kbd.focus.path().is_none() && self.tree.node(at).input.is_none() {
+        if self.kbd.modal_containing(at).is_some() {
             return None;
         }
-        if self.modal_containing(at).is_some() {
-            return None;
-        }
-        let new: rune_core::fx::FxHashMap<&str, usize> = nodes
-            .iter()
-            .enumerate()
-            .map(|(j, n)| (n.path.as_str(), j))
-            .collect();
-        // Building the new tree hands an old node's path and id to the node that replaces it and
-        // leaves it without a path, so a control still here can look absent. Resolve those by id.
-        let at_new = |i: usize| -> Option<usize> {
-            let n = self.tree.node(i);
-            if !n.path.is_empty() {
-                return new.get(n.path.as_str()).copied();
+        // Build ordered pre-commit subtree walk for `rescue` so sparse SlotIds preserve exact
+        // sibling/ancestor focus-rescue priority (next sibling -> previous sibling -> container).
+        let mut old_order: Vec<usize> = Vec::new();
+        let mut stack: Vec<usize> = Vec::new();
+        if let Some(root) = old_view.old_root_slot() {
+            stack.push(root);
+            while let Some(s) = stack.pop() {
+                if !old_view.was_alive(s) { continue; }
+                old_order.push(s);
+                for c in old_view.old_children_rev(s) {
+                    if old_view.was_alive(c) {
+                        stack.push(c);
+                    }
+                }
             }
-            self.tree
-                .slot_of_id(n.id)
-                .filter(|&j| nodes.get(j).is_some_and(|m| m.id == n.id))
+        }
+        let Some(at_pos) = old_order.iter().position(|&s| s == at) else {
+            return self.fallback_in_new_tree(gone, &self.tree, new_geom);
         };
-        // A node built this commit may have no box yet, and is judged by the size its old node
-        // had; one laid out keeps its own box, so a collapsed or hidden control takes no focus.
-        let unlaid = |j: usize| { let (w, h) = new_geom.size(&nodes[j]); w <= 0.0 && h <= 0.0 };
-        let survivor = |i: usize| {
-            at_new(i).filter(|&j| {
-                self.locally_focusable(&nodes[j])
-                    && (node_sized(nodes, new_geom, j) || (unlaid(j) && node_sized_tree(&self.tree, old_geom, i)))
-                    && node_visible(nodes, j)
-                    && !ancestor_disabled(nodes, j)
+        let at_new = |pos: usize| -> Option<usize> {
+            let s = old_order[pos];
+            let on = old_view.old_node(s)?;
+            if self.tree.is_present(s) && self.tree.node(s).id == on.id {
+                return Some(s);
+            }
+            self.tree.slot_of_id(on.id).filter(|&j| self.tree.is_present(j) && self.tree.node(j).id == on.id)
+        };
+        let survivor = |pos: usize| {
+            let s = old_order[pos];
+            at_new(pos).filter(|&j| {
+                let unlaid = { let (w, h) = new_geom.size(self.tree.node(j)); w <= 0.0 && h <= 0.0 };
+                let old_sized = old_view.old_node(s).is_some_and(|on| {
+                    let (w, h) = _old_geom.size_old(old_view, on);
+                    w > 0.0 && h > 0.0
+                });
+                self.locally_focusable(self.tree.node(j))
+                    && (node_sized_tree(&self.tree, new_geom, j) || (unlaid && old_sized))
+                    && node_visible_tree(&self.tree, j)
+                    && !ancestor_disabled_tree(&self.tree, j)
             })
         };
-        let within = |j: usize, s: usize| {
-            // Compare in the new tree where both ends are in it; a node that left keeps its old
-            // path, so the scan still reaches the siblings after it.
-            let (p, root) = match (at_new(j), at_new(s)) {
-                (Some(p), Some(r)) => (nodes[p].path.as_str(), nodes[r].path.as_str()),
-                _ => (
-                    self.tree.node(j).path.as_str(),
-                    self.tree.node(s).path.as_str(),
-                ),
-            };
-            root.is_empty()
-                || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
-        };
-        // Each surviving container, nearest first, with its descendants' span in the old tree.
         let mut scopes = Vec::new();
-        for s in ancestor_indices(&self.tree, self.tree.node(at).parent()) {
-            if at_new(s).is_some() {
-                scopes.push((
-                    s,
-                    (s + 1..self.tree.live_len())
-                        .find(|&j| !within(j, s))
-                        .unwrap_or(self.tree.live_len()),
-                ));
+        for anc in std::iter::successors(old_node.parent(), |&p| old_view.old_parent_of(p)) {
+            if let Some(s_pos) = old_order.iter().position(|&s| s == anc)
+                && at_new(s_pos).is_some()
+            {
+                let end = (s_pos + 1..old_order.len())
+                    .find(|&k| !old_view.old_contains_descendant(anc, old_order[k]))
+                    .unwrap_or(old_order.len());
+                scopes.push((s_pos, end));
             }
         }
-        // The container itself counts after its children, when it takes focus (a list row whose
-        // comment box closed under it).
-        // Focus that was in a roving group (on an item, or on a control inside one: a tab's Close
-        // button) goes first to another item of that group, where the keys move inside it (the
-        // next tab, not the next tab's Close button).
-        let home = ancestor_indices(&self.tree, self.tree.parent_of(at)).find(|&i| self.tree.node(i).focus.group).and_then(at_new);
-        let item =
-            |i: usize| survivor(i).filter(|&j| home.is_some() && self.group_in(nodes, j) == home);
-        let tab = |i: usize| survivor(i).filter(|&j| self.tab_stop_in(nodes, j));
-        let lost_tab_stop = self.tree.node(at).focus.order >= 0 && self.focus_group(at).is_none();
-        rescue(lost_tab_stop, at, &scopes, &item, &tab, &survivor)
-            .map(|j| nodes[j].path.to_string())
+        let home = std::iter::successors(old_node.parent(), |&p| old_view.old_parent_of(p))
+            .find(|&i| old_view.old_node(i).is_some_and(|n| n.focus.group))
+            .and_then(|g| old_order.iter().position(|&s| s == g))
+            .and_then(at_new);
+        let old_in_group = std::iter::successors(old_node.parent(), |&p| old_view.old_parent_of(p))
+            .any(|p| old_view.old_node(p).is_some_and(|n| n.focus.group));
+        let item = |pos: usize| survivor(pos).filter(|&j| home.is_some() && self.group_in(slots, j) == home);
+        let tab = |pos: usize| survivor(pos).filter(|&j| self.tab_stop_in(slots, j));
+        let lost_tab_stop = old_node.focus.order >= 0 && !old_in_group;
+        rescue(lost_tab_stop, at_pos, &scopes, &item, &tab, &survivor)
+            .map(|j| self.tree.node(j).path.to_string())
     }
 
     /// [`Self::focus_fallback`] when the old tree holds the part that had focus only as a moved

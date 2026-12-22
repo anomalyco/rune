@@ -375,8 +375,7 @@ fn memo_reuse_and_keep_epoch_diff_parity_for_large_content() {
     let node_epoch = |rt: &Runtime<S>| -> u32 {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("lc-memo"))
             .expect("lc-memo node")
             .epoch()

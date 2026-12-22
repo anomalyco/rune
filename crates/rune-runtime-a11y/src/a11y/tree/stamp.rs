@@ -173,7 +173,7 @@ rune_core::tls::thread_local! {
 }
 
 /// Computes `(urgent_props, semantic_content)` in one pass, reusing `A11yTree::urgent_cache`,
-/// `A11yTree::stamp_key`, and cached `WalkCache::cached_own_content` across `A11yReusedSpan`s so
+/// `A11yTree::stamp_key`, and cached `WalkCache::cached_own_content` across clean `A11yDeltaTracker` slots so
 /// `dirty_state_for_turn` and `stamp::compute` never scan or hash the tree twice on the same turn.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[doc(hidden)] pub fn urgent_and_semantic_hashes(view: SemanticView<'_>) -> (u64, u64) {
@@ -197,17 +197,19 @@ rune_core::tls::thread_local! {
             tree.urgent_cache.set(Some((key, sk.urgent_props, sk.urgent_range, sk.urgent_range_delta, sk.semantic_content)));
             return (resolve_urgent(sk.urgent_props, sk.urgent_range, sk.urgent_range_delta, range_delta), sk.semantic_content);
         }
-        let reused = view.a11y_reused_spans(tree.prev_walk_nodes_gen());
-        let (mut span_idx, mut urgent_h, mut range_h, mut semantic_h) = (0usize, 0u64, 0u64, 0u64);
+        let dirty_guard = tree.cache.prepare_stamp_dirty(view);
+        let dirty = dirty_guard.as_deref();
+        let (mut urgent_h, mut range_h, mut semantic_h) = (0u64, 0u64, 0u64);
         crate::a11y::for_each_preorder_all(view, |idx| {
             let n = view.node(idx);
-            let own = tree.cache.cached_own_content(idx, n, reused, &mut span_idx)
+            let own = dirty
+                .and_then(|d| tree.cache.cached_own_content(idx, n, d))
                 .unwrap_or_else(|| super::own_content_print(n));
-            let mut live_span = span_idx;
             fold_urgent_a11y_prop(view, idx, n, &mut urgent_h, &mut range_h, &mut |j| {
                 if j == idx { own } else {
                     let nj = view.node(j);
-                    tree.cache.cached_own_content(j, nj, reused, &mut live_span)
+                    dirty
+                        .and_then(|d| tree.cache.cached_own_content(j, nj, d))
                         .unwrap_or_else(|| super::own_content_print(nj))
                 }
             });
@@ -554,7 +556,6 @@ fn fold_clip_node(view: SemanticView<'_>, drawn_scale: &[f32], root: usize, i: u
                     let view = host.view();
                     let tree = view.a11y().expect("A11yTree slot just borrowed");
                     let (drawn, drawn_scale) = (view.drawn(), view.drawn_scale());
-                    let reused = view.a11y_reused_spans(tree.prev_walk_nodes_gen());
                     #[cfg(any(test, feature = "test-helpers"))]
                     { stats.stamp_scan_nodes = key_id.len; }
                     stamp_nodes.clear();
@@ -572,40 +573,50 @@ fn fold_clip_node(view: SemanticView<'_>, drawn_scale: &[f32], root: usize, i: u
                         .then(|| tree.urgent_cache.get().filter(|&(k, ..)| k == urgent_key))
                         .flatten();
                     let fold_urgent = recompute_urgent && cached_turn.is_none();
-                    let mut clip_root: Option<usize> = None;
+                    let dirty_guard = fold_urgent.then(|| tree.cache.prepare_stamp_dirty(view)).flatten();
+                    let dirty = dirty_guard.as_deref();
+                    let mut clip_root: Option<(usize, usize)> = None;
+                    let topo_synced = view.topo_is_synced();
                     let (mut fills, mut settled) = (0u64, 0u64);
-                    let (mut span_idx, mut urgent_h, mut range_h, mut semantic_h) = (0usize, 0u64, 0u64, 0u64);
+                    let (mut urgent_h, mut range_h, mut semantic_h) = (0u64, 0u64, 0u64);
                     crate::a11y::for_each_preorder_all(view, |idx| {
                         let n = view.node(idx);
-                        if let Some(root) = clip_root {
+                        if let Some((root, count)) = clip_root {
                             let crossed = view.is_present(root) && view.is_slot_exiting(idx);
                             if crossed || !view.contains_descendant(root, idx) {
-                                cached.clip_ranges.push(root..idx.max(root + 1));
+                                let end = if topo_synced { root + count } else { idx.max(root + 1) };
+                                cached.clip_ranges.push(root..end);
                                 clip_root = None;
+                            } else {
+                                clip_root = Some((root, count + 1));
                             }
                         }
                         if clip_root.is_none() && n.a11y.more.as_deref().is_some_and(|m| m.proxy.clip) {
-                            clip_root = Some(idx);
+                            clip_root = Some((idx, 1));
                         }
                         if is_stamp_watched(n) {
                             stamp_nodes.push(idx);
                             fold_stamp_node(n, drawn, drawn_scale, idx, &mut fills, &mut settled);
                         }
                         if fold_urgent {
-                            let own = tree.cache.cached_own_content(idx, n, reused, &mut span_idx)
+                            let own = dirty
+                                .and_then(|d| tree.cache.cached_own_content(idx, n, d))
                                 .unwrap_or_else(|| super::own_content_print(n));
-                            let mut live_span = span_idx;
                             fold_urgent_a11y_prop(view, idx, n, &mut urgent_h, &mut range_h, &mut |j| {
                                 if j == idx { own } else {
                                     let nj = view.node(j);
-                                    tree.cache.cached_own_content(j, nj, reused, &mut live_span)
+                                    dirty
+                                        .and_then(|d| tree.cache.cached_own_content(j, nj, d))
                                         .unwrap_or_else(|| super::own_content_print(nj))
                                 }
                             });
                             fold_semantic_content(n, own, &mut semantic_h);
                         }
                     });
-                    if let Some(root) = clip_root { cached.clip_ranges.push(root..view.slot_cap().max(root + 1)); }
+                    if let Some((root, count)) = clip_root {
+                        let end = if topo_synced { root + count } else { view.slot_cap().max(root + 1) };
+                        cached.clip_ranges.push(root..end);
+                    }
                     let cap = (cached.clip_ranges.len().saturating_mul(2)).max(16);
                     if cached.clip_ranges.capacity() > cap { cached.clip_ranges.shrink_to(cap); }
                     let (urgent_props, semantic_content) = if let Some((_, u, r, rd, s)) = cached_turn {

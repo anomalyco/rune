@@ -289,7 +289,6 @@ impl RuntimeCore {
     /// sized, visible, and enabled in `nodes`, and `path` itself is not mounted in `nodes`.
     pub(super) fn virtual_focus_can_keep_in(
         &self,
-        nodes: &[Node],
         new_geom: types::NodeGeom<'_>,
         path: &str,
     ) -> bool {
@@ -299,27 +298,16 @@ impl RuntimeCore {
         if vf.path != path || !vf.takes_focus(self.commit.defaults.web_focus) {
             return false;
         }
-        if super::sync::any_node_at_path(
-            &self.tree.path_ids,
-            &self.tree.node_index,
-            nodes,
-            path,
-            |_, _| true,
-        ) {
+        if self.tree.find_present_slot(|n| n.path == path).is_some() {
             return false;
         }
-        super::sync::any_node_at_path(
-            &self.tree.path_ids,
-            &self.tree.node_index,
-            nodes,
-            &vf.list_path,
-            |j, n| {
-                node_sized(nodes, new_geom, j)
-                    && node_visible(nodes, j)
-                    && !n.focus.disabled
-                    && !ancestor_disabled(nodes, j)
-            },
-        )
+        self.tree.find_present_slot(|n| n.path == vf.list_path).is_some_and(|j| {
+            let n = self.tree.node(j);
+            node_sized_tree(&self.tree, new_geom, j)
+                && node_visible_tree(&self.tree, j)
+                && !n.focus.disabled
+                && !ancestor_disabled_tree(&self.tree, j)
+        })
     }
 
     /// Clears `commit.virtual_focus` when focus has moved away from its recorded path.
@@ -362,7 +350,7 @@ impl RuntimeCore {
         path: &str,
         within: bool,
         allow_old: bool,
-        old_nodes: Option<&[Node]>,
+        old_nodes: Option<&types::OldTreeView<'_>>,
     ) -> Option<(WindowFocusFn, bool)> {
         let lookup = |vf: &VirtualFocus| -> Option<(WindowFocusFn, bool)> {
             let resolve_local = |local: Option<bool>| {
@@ -374,12 +362,8 @@ impl RuntimeCore {
                             allow_old
                                 .then(|| {
                                     let old = old_nodes?;
-                                    old.iter()
-                                        .enumerate()
-                                        .find(|(_, n)| !n.is_moved_stub() && n.path == vf.list_path)
-                                        .map(|(i, _)| {
-                                            super::super::action::nodes_local_only(old, i)
-                                        })
+                                    let i = old.old_slot_in_undo_by_path(&vf.list_path)?;
+                                    Some(super::super::action::nodes_local_only_old(old, i))
                                 })
                                 .flatten()
                         })
@@ -742,7 +726,7 @@ impl RuntimeCore {
         &self,
         order: &[usize],
         clamp_scope: Option<usize>,
-    ) -> Result<usize, Option<(i32, usize)>> {
+    ) -> Result<usize, Option<super::VirtualTabKey>> {
         let Some(vf) = self.active_virtual_focus() else {
             return Err(None);
         };
@@ -764,24 +748,24 @@ impl RuntimeCore {
             return Err(None);
         };
         let row_idx = v.index_of(vf.row_key.as_str()).unwrap_or(vf.row_index);
-        let mut split = vl + 1;
+        let mut after_subtree = vl;
+        let mut include_descendants = false;
+        let mut best_ci = 0usize;
         for c in self.tree.children(vl) {
             if self.tree.is_exiting(c) {
                 continue;
             }
             if let Some(key) = self.tree.node(c).key.as_deref()
-                && v.index_of(key).is_some_and(|ci| ci < row_idx)
+                && let Some(ci) = v.index_of(key)
+                && ci < row_idx
+                && (!include_descendants || ci > best_ci)
             {
-                let end = self
-                    .tree
-                    .walk_preorder(c)
-                    .filter(|&k| self.tree.is_present(k))
-                    .max()
-                    .map_or(c + 1, |last| last + 1);
-                split = split.max(end);
+                best_ci = ci;
+                after_subtree = c;
+                include_descendants = true;
             }
         }
         let order_rank = if vf.order > 0 { vf.order } else { i32::MAX };
-        Err(Some((order_rank, split)))
+        Err(Some(super::VirtualTabKey { order_rank, after_subtree, include_descendants }))
     }
 }

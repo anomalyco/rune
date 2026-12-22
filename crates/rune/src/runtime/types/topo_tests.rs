@@ -1,6 +1,6 @@
 use super::{
-    Node, NodeFlags, NodeGeomFlags, NodeKey, NodePath, NodeSlot, NodeTables, ParentIdx, SlotTopo,
-    TOPO_NONE, TreeState, rebuild_topo,
+    CommitDelta, CommitUndo, Node, NodeFlags, NodeGeomFlags, NodeKey, NodePath, NodeSlot,
+    NodeTables, ParentIdx, SlotTopo, TOPO_NONE, TreeState, rebuild_topo,
 };
 use crate::{Color, Cx, El, Env, OverlayTarget, Runtime, Transition, col, el};
 use rune_layout::SlotId;
@@ -28,15 +28,14 @@ fn node_with_parent(id: u64, parent: Option<usize>) -> Node {
     }
 }
 
-fn tree_from_parents(parents: &[Option<usize>], present_len: usize) -> TreeState {
+fn tree_from_parents(parents: &[Option<usize>], present_count: usize) -> TreeState {
     let mut tree = TreeState::new();
-    tree.nodes = parents
-        .iter()
-        .enumerate()
-        .map(|(i, &p)| node_with_parent((i + 1) as u64, p))
-        .collect();
-    tree.present_len = present_len;
-    tree.nodes_changed();
+    for (i, &p) in parents.iter().enumerate() {
+        let slot = tree.push_node_for_test(node_with_parent((i + 1) as u64, p));
+        if i >= present_count {
+            tree.set_slot_exiting_for_test(slot, true);
+        }
+    }
     tree.sync_topo();
     tree
 }
@@ -250,11 +249,9 @@ fn preorder_walk_skip_cursor_descendants_and_subtree_skip() {
 
     // `contains_descendant` terminates cleanly on a 2-node parent cycle (`0 -> 1 -> 0`).
     let mut cyclic = TreeState::new();
-    cyclic.nodes = vec![
-        node_with_parent(1, Some(1)),
-        node_with_parent(2, Some(0)),
-        node_with_parent(3, None),
-    ];
+    cyclic.push_node_for_test(node_with_parent(1, Some(1)));
+    cyclic.push_node_for_test(node_with_parent(2, Some(0)));
+    cyclic.push_node_for_test(node_with_parent(3, None));
     assert!(cyclic.contains_descendant(0, 1));
     assert!(cyclic.contains_descendant(1, 0));
     assert!(!cyclic.contains_descendant(2, 0));
@@ -346,12 +343,12 @@ fn runtime_commit_portal_exit_prune_rest_and_release_hidden_sync() {
     rt.frame(0.0);
     assert!(rt.tree.has_portal);
     let n0 = rt.tree.live_len();
-    assert_eq!(rt.tree.present_len, n0);
-    assert_eq!(rt.tree.topo().len(), n0);
-    assert_eq!(
-        rt.tree.walk_present().collect::<Vec<_>>(),
-        (0..n0).collect::<Vec<_>>()
-    );
+    assert_eq!(rt.tree.present_count(), n0);
+    assert_eq!(rt.tree.topo().len(), rt.tree.slot_cap());
+    let mut present0: Vec<_> = rt.tree.walk_present().collect();
+    assert_eq!(present0.len(), n0);
+    present0.sort_unstable();
+    assert_eq!(present0, (0..n0).collect::<Vec<_>>());
     assert!(rt.tree.retained_bytes(false) >= rt.tree.topo.capacity() * size_of::<SlotTopo>());
 
     // Steady-state non-commit frame preserves `nodes_gen` and `topo` allocation untouched.
@@ -368,7 +365,7 @@ fn runtime_commit_portal_exit_prune_rest_and_release_hidden_sync() {
     });
     rt.frame(1.0 / 60.0);
     assert_ne!(rt.tree.nodes_gen(), gen0);
-    assert_eq!(rt.tree.topo().len(), n0);
+    assert_eq!(rt.tree.topo().len(), rt.tree.slot_cap());
     assert_eq!(rt.tree.topo.as_ptr(), ptr0);
 
     // Trigger exiting child under non-last branch `left` + exiting portal host.
@@ -385,19 +382,19 @@ fn runtime_commit_portal_exit_prune_rest_and_release_hidden_sync() {
     });
     rt.frame(1.0 / 60.0);
     assert!(!rt.tree.exiting_slots().is_empty());
-    let pl = rt.tree.present_len;
-    assert_eq!(pl, rt.commit.memo.present_len);
-    assert_eq!(
-        rt.tree.walk_present().collect::<Vec<_>>(),
-        (0..pl).collect::<Vec<_>>()
-    );
+    let pl = rt.tree.present_count();
+    assert_eq!(pl + rt.tree.exiting_count(), rt.tree.live_len());
+    let present: Vec<_> = rt.tree.walk_present().collect();
+    assert_eq!(present.len(), pl);
+    assert!(present.iter().all(|&s| rt.tree.is_present(s)));
     let bye_slot = rt
         .tree
         .slot_of_id(bye_id)
         .expect("bye should be exiting");
     assert!(rt.tree.is_exiting(bye_slot) && !rt.tree.is_present(bye_slot));
+    assert!(!present.contains(&bye_slot));
 
-    // Advance until `bye` finishes exiting and `prune_exited` compacts `nodes` and `topo`.
+    // Advance until `bye` finishes exiting and `prune_exited` frees the exiting slots.
     for _ in 0..300 {
         rt.frame(1.0 / 60.0);
         if rt.tree.exiting_slots().is_empty() {
@@ -405,12 +402,12 @@ fn runtime_commit_portal_exit_prune_rest_and_release_hidden_sync() {
         }
     }
     rt.prune_exited();
-    assert_eq!(rt.tree.present_len, rt.commit.memo.present_len);
+    assert_eq!(rt.tree.present_count(), rt.tree.live_len());
     assert!(rt.tree.exiting_slots().is_empty());
-    assert_eq!(rt.tree.topo().len(), rt.tree.live_len());
+    assert_eq!(rt.tree.topo().len(), rt.tree.slot_cap());
 
-    // External unmount of an interior container triggers full `prune_exited` compaction and
-    // orphans its remaining child into a second root; `topo` must stay synchronized.
+    // External unmount of an interior container orphans its remaining child into a second root;
+    // `topo` must stay synchronized.
     let left_id = rt
         .tree
         .walk_nodes()
@@ -420,8 +417,8 @@ fn runtime_commit_portal_exit_prune_rest_and_release_hidden_sync() {
         .id;
     rt.scene.unmount(left_id);
     rt.prune_exited();
-    assert_eq!(rt.tree.present_len, rt.commit.memo.present_len);
-    assert_eq!(rt.tree.topo().len(), rt.tree.live_len());
+    assert_eq!(rt.tree.present_count(), rt.tree.live_len());
+    assert_eq!(rt.tree.topo().len(), rt.tree.slot_cap());
 
     // `rest()` shrinks oversized `topo` capacity back down toward the `64` floor.
     rt.core_mut().tree.topo.reserve_exact(4096);
@@ -433,7 +430,7 @@ fn runtime_commit_portal_exit_prune_rest_and_release_hidden_sync() {
 
     // `release_hidden()` keeps `topo` synchronized across its `nodes_gen` bump.
     rt.core_mut().release_hidden();
-    assert_eq!(rt.tree.topo().len(), rt.tree.live_len());
+    assert_eq!(rt.tree.topo().len(), rt.tree.slot_cap());
 
     // Rebuilding into an empty slice clears `topo` without panicking.
     let mut scratch = vec![SlotTopo::EMPTY; 4];
@@ -447,7 +444,15 @@ fn runtime_commit_portal_exit_prune_rest_and_release_hidden_sync() {
 fn debug_verify_topo_catches_corrupted_sibling_link() {
     let mut tree = tree_from_parents(&[None, Some(0), Some(0)], 3);
     tree.topo[2].prev_sibling = TOPO_NONE;
-    super::debug_verify_topo(&tree.nodes, tree.present_len, &tree.topo);
+    super::debug_verify_topo(
+        tree.slots_slice(),
+        tree.alive_bits(),
+        tree.exiting_slots_slice(),
+        tree.root_slot(),
+        tree.present_count(),
+        tree.live_len(),
+        &tree.topo,
+    );
 }
 
 #[cfg(debug_assertions)]
@@ -471,7 +476,7 @@ fn subtree_end_preorder_fast_path_matches_is_descendant() {
         (&[], 0, true),
         (&[None], 1, true),
         (&[None, Some(0), Some(1), Some(2), Some(1), Some(0), Some(5)], 7, true),
-        // Exiting nodes trailing after `present_len` with parents inside and outside a subtree.
+        // Exiting nodes trailing after present slots with parents inside and outside a subtree.
         (&[None, Some(0), Some(1), Some(1), Some(0)], 3, true),
         // Non-contiguous preorder slices (multiple roots and BFS order).
         (&[None, None, Some(0)], 3, true),
@@ -479,15 +484,17 @@ fn subtree_end_preorder_fast_path_matches_is_descendant() {
         // Non-preorder (`F_NON_PREORDER`) falls back to `is_descendant`.
         (&[None, Some(2), Some(0)], 3, false),
     ];
-    for &(parents, present_len, preorder) in cases {
-        let mut tree = tree_from_parents(parents, present_len);
+    for &(parents, present_count, preorder) in cases {
+        let mut tree = tree_from_parents(parents, present_count);
         tree.input_indices.forget();
         for root in 0..=parents.len() {
             assert_eq!(tree.subtree_end(root), reference(&tree, root));
         }
         tree.input_indices.preorder = preorder;
         let nodes_gen = tree.nodes_gen();
-        tree.input_indices.mark_fresh(nodes_gen, &tree.nodes);
+        let slot_cap = tree.slot_cap();
+        let ptr = tree.slots_slice().as_ptr();
+        tree.input_indices.mark_fresh(nodes_gen, slot_cap, ptr);
         for root in 0..=parents.len() {
             assert_eq!(
                 tree.subtree_end(root),
@@ -496,4 +503,40 @@ fn subtree_end_preorder_fast_path_matches_is_descendant() {
             );
         }
     }
+}
+
+#[test]
+fn sparse_out_of_order_siblings_preserve_authoritative_topo_order() {
+    let mut tree = TreeState::new();
+    let mut undo = CommitUndo::default();
+    let mut delta = CommitDelta::default();
+    tree.insert_slot(0, node_with_parent(1, None), None, &mut undo, &mut delta);
+    tree.set_root_slot(Some(0));
+    tree.insert_slot(5, node_with_parent(2, None), None, &mut undo, &mut delta);
+    tree.insert_slot(2, node_with_parent(3, None), None, &mut undo, &mut delta);
+    tree.insert_slot(7, node_with_parent(4, None), None, &mut undo, &mut delta);
+    tree.insert_slot(4, node_with_parent(5, None), None, &mut undo, &mut delta);
+    tree.insert_slot(3, node_with_parent(6, None), None, &mut undo, &mut delta);
+    tree.attach_child_tail(0, 5, &mut undo, &mut delta);
+    tree.attach_child_tail(0, 2, &mut undo, &mut delta);
+    tree.attach_child_tail(0, 7, &mut undo, &mut delta);
+    tree.attach_child_tail(5, 4, &mut undo, &mut delta);
+    tree.attach_child_tail(0, 3, &mut undo, &mut delta);
+    tree.set_slot_exiting_for_test(3, true);
+    tree.mark_topo_synced();
+
+    assert_eq!(tree.slot_cap(), 8);
+    assert_eq!(tree.live_len(), 6);
+    assert_eq!(tree.present_count(), 5);
+    assert_eq!(tree.exiting_count(), 1);
+    assert!(!tree.is_alive(1) && !tree.is_alive(6));
+    assert_eq!(tree.children(0).collect::<Vec<_>>(), vec![5, 2, 7, 3]);
+    assert_eq!(tree.children_rev(0).collect::<Vec<_>>(), vec![3, 7, 2, 5]);
+    assert_eq!(tree.walk_preorder(0).collect::<Vec<_>>(), vec![0, 5, 4, 2, 7, 3]);
+    assert_eq!(tree.walk_present().collect::<Vec<_>>(), vec![0, 5, 4, 2, 7]);
+    assert_eq!(tree.subtree_skip_next(5), Some(2));
+    assert_eq!(tree.subtree_skip_next(4), Some(2));
+    assert_eq!(tree.subtree_skip_next(2), Some(7));
+    assert_eq!(tree.subtree_skip_next(7), Some(3));
+    assert_eq!(tree.subtree_skip_next(3), None);
 }

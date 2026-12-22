@@ -28,8 +28,7 @@ const ELIDE_SENTINEL: usize = 987_654;
 
 fn node_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
         .id
@@ -37,8 +36,7 @@ fn node_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
 
 fn node_path<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
         .path
@@ -47,9 +45,7 @@ fn node_path<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
 
 fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
 }
 

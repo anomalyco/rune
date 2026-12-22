@@ -99,7 +99,7 @@ pub(super) fn apply_size_op(scene: &mut Scene, id: NodeId, p: Prop<f32>, anim: B
 /// Returns `(can_reflow, is_fixed_box)` for `nodes[i]` on a dirty `live_reflow` text node.
 #[cold] #[inline(never)]
 pub(super) fn check_live_reflow(
-    taffy: &LayoutEngine, nodes: &[Node], i: usize, scene: &Scene, exiting_any: bool,
+    taffy: &LayoutEngine, nodes: &[Node], alive: &[u64], i: usize, scene: &Scene, exiting_any: bool,
 ) -> (bool, bool) {
     let id = nodes[i].id;
     let can = scene.contains(id)
@@ -111,7 +111,7 @@ pub(super) fn check_live_reflow(
         crate::runtime::commit::live_size::is_fixed_length(sz.width)
             && crate::runtime::commit::live_size::is_fixed_length(sz.height)
             && st.aspect_ratio().is_none()
-            && crate::runtime::commit::live_size::outside_baseline_alignment(taffy, nodes, i, st, false)
+            && crate::runtime::commit::live_size::outside_baseline_alignment(taffy, nodes, alive, i, st, false)
     });
     (true, fixed)
 }
@@ -145,7 +145,7 @@ pub(super) fn finish_plain_reflow(
     }
 }
 
-/// Updates live text on a retired exiting node (`i >= present_len`) without touching `taffy`.
+/// Updates live text on a retired exiting node (`!is_present`) without touching `taffy`.
 #[cold] #[inline(never)]
 pub(super) fn latch_retired_text(node: &mut Node, env: RetiredTextEnv<'_>, text: &mut TextSystem) -> (bool, bool) {
     if crate::runtime::selectable::freeze::suppress_frozen_live_node(env.frozen, node) { return (false, false); }

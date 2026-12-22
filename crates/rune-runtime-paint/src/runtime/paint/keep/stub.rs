@@ -328,21 +328,6 @@ impl PaintKeep {
         None
     }
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn note_same_id_topo(
-        &mut self,
-        _prev_gen: u64,
-        _cur_gen: u64,
-        _len: usize,
-        _clean_epochs_proven: bool,
-        _skip_spans: &[crate::runtime::memo_reuse::CleanApplySpan],
-        _reused: &[crate::runtime::memo_reuse::ReusedSpan],
-        _virtual_lists: &[usize],
-        _live_nodes: &[usize],
-        _text_fill_gen: u64,
-    ) {
-    }
-    #[inline(always)]
     #[doc(hidden)] pub fn is_recording(&self) -> bool {
         false
     }

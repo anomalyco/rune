@@ -9,8 +9,7 @@ use crate::{Align, Env, LiveText, Span, TextEdit, TextStyle};
 
 fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("node by key")
 }

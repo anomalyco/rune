@@ -80,6 +80,10 @@ use super::*;
     /// A paint-only setting (such as resolved `BlurPolicy`) flipped without dirtying the view;
     /// keeps `stale()` true and blocks `PoseOnly` until the next paint pass begins.
     #[doc(hidden)] pub repaint_pending: bool,
+    /// True while every same-topology commit since the last paint kept all non-dirty slots'
+    /// epochs/flags untouched (enabling `PaintKeep` `fast_clean_own` via `dirty_slots`).
+    #[doc(hidden)] pub dirty_epochs_clean: bool,
+    #[doc(hidden)] pub dirty_epochs_clean_gen: Option<u64>,
     /// Custom `El::shader` passes emitted for this frame's `instances`.
     #[doc(hidden)] pub element_shaders: Vec<crate::render::ElementShaderDraw>,
     /// Linear-gradient alpha masks emitted for this frame's `instances`.
@@ -356,6 +360,8 @@ impl PaintState {
             video_decode_ms: 0.0,
             shader_clocks_active: false,
             repaint_pending: false,
+            dirty_epochs_clean: false,
+            dirty_epochs_clean_gen: None,
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),

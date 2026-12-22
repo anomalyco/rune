@@ -919,9 +919,7 @@ fn hidpi_large_x_and_no_pixel_snap_slides_match_full_rewind_bit_for_bit() {
         let hidden_idx = fast
             .core()
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some("hidden-item"))
+            .find_slot(|n| n.key.as_deref() == Some("hidden-item"))
             .unwrap();
         assert_eq!(
             fast.core().paint.drawn[hidden_idx],

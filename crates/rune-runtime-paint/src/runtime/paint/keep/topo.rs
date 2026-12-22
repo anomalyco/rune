@@ -18,6 +18,225 @@ const _: () = assert!(TOPO_NONE == NONE);
 
 pub(super) const FIT_MASK: u8 = SCAN_FITS | SCAN_RANGED | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_EXCL;
 
+/// Cap on accumulated dirty topology slots per paint epoch before falling back to a full
+/// `cur_topo` slice copy in [`sync_cur_topo`].
+const MAX_PENDING_TOPO_SLOTS: usize = 4096;
+
+/// One contiguous chain of commit generations `from_gen -> to_gen` whose topology-mutating slots
+/// were accumulated into `slots` (zero-capacity until a topology-changing commit runs).
+#[derive(Default)]
+struct TopoDeltaEpoch {
+    from_gen: u64,
+    to_gen: u64,
+    cap: usize,
+    valid: bool,
+    slots: Vec<u32>,
+}
+
+impl TopoDeltaEpoch {
+    #[inline]
+    fn clear(&mut self) {
+        self.valid = false;
+        self.slots.clear();
+        if self.slots.capacity() > 256 {
+            self.slots.shrink_to(64);
+        }
+    }
+
+    #[inline]
+    fn extend_from_delta(&mut self, delta: &CommitDelta, added: usize) -> bool {
+        let Some(next_len) = self.slots.len().checked_add(added) else {
+            return false;
+        };
+        if next_len > MAX_PENDING_TOPO_SLOTS {
+            return false;
+        }
+        self.slots.reserve(added);
+        for &slot in delta
+            .inserted
+            .iter()
+            .chain(&delta.removed)
+            .chain(&delta.topo_changed)
+            .chain(&delta.parked)
+            .chain(&delta.unparked)
+        {
+            let Ok(su) = u32::try_from(slot) else {
+                return false;
+            };
+            self.slots.push(su);
+        }
+        true
+    }
+}
+
+/// Two-epoch ring (`prev`, `cur`) of accumulated topology-mutating slots covering the
+/// `N-2 -> N-1 -> N` `cur_topo` / `prev_topo` swap in `keep_swap`.
+#[derive(Default)]
+pub(super) struct PendingTopo {
+    prev: TopoDeltaEpoch,
+    cur: TopoDeltaEpoch,
+    #[cfg(test)]
+    pub(super) last_patched: bool,
+}
+
+impl PendingTopo {
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.prev.clear();
+        self.cur.clear();
+    }
+
+    #[inline]
+    pub(super) fn on_identity_gen(&mut self, before_gen: u64, after_gen: u64) {
+        for epoch in [&mut self.prev, &mut self.cur] {
+            if epoch.valid {
+                if epoch.from_gen == before_gen {
+                    epoch.from_gen = after_gen;
+                }
+                if epoch.to_gen == before_gen {
+                    epoch.to_gen = after_gen;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn record(
+        &mut self,
+        prev_gen: u64,
+        cur_gen: u64,
+        slot_cap: usize,
+        delta: &CommitDelta,
+        topo_unchanged: bool,
+    ) {
+        if prev_gen == cur_gen {
+            if !topo_unchanged {
+                self.clear();
+            }
+            return;
+        }
+        let added = if topo_unchanged {
+            0
+        } else {
+            delta.inserted.len()
+                + delta.removed.len()
+                + delta.topo_changed.len()
+                + delta.parked.len()
+                + delta.unparked.len()
+        };
+        if self.cur.valid && self.cur.to_gen == prev_gen {
+            if added > 0 && !self.cur.extend_from_delta(delta, added) {
+                self.clear();
+                return;
+            }
+            self.cur.to_gen = cur_gen;
+            self.cur.cap = slot_cap;
+            return;
+        }
+        if !(self.prev.valid && !self.cur.valid && self.prev.to_gen == prev_gen) {
+            self.prev.clear();
+        }
+        self.cur.clear();
+        if added > 0 && !self.cur.extend_from_delta(delta, added) {
+            self.clear();
+            return;
+        }
+        self.cur.from_gen = prev_gen;
+        self.cur.to_gen = cur_gen;
+        self.cur.cap = slot_cap;
+        self.cur.valid = true;
+    }
+
+    #[inline]
+    fn try_patch(
+        &self,
+        cur_topo: &mut Vec<SlotTopo>,
+        src: &[SlotTopo],
+        cap: usize,
+        base_gen: u64,
+        nodes_gen: u64,
+    ) -> bool {
+        let (a, b): (&[u32], &[u32]) = if self.cur.valid
+            && self.cur.from_gen == base_gen
+            && self.cur.to_gen == nodes_gen
+            && self.cur.cap == cap
+        {
+            (&self.cur.slots, &[])
+        } else if self.prev.valid
+            && self.prev.from_gen == base_gen
+            && self.prev.to_gen == nodes_gen
+            && self.prev.cap == cap
+        {
+            (&self.prev.slots, &[])
+        } else if self.prev.valid
+            && self.cur.valid
+            && self.prev.from_gen == base_gen
+            && self.prev.to_gen == self.cur.from_gen
+            && self.cur.to_gen == nodes_gen
+            && self.cur.cap == cap
+        {
+            (&self.prev.slots, &self.cur.slots)
+        } else {
+            return false;
+        };
+        let total = a.len().saturating_add(b.len());
+        if total == 0 {
+            if cur_topo.len() != cap {
+                return false;
+            }
+            debug_assert_eq!(
+                cur_topo.as_slice(),
+                src,
+                "paint keep: unchanged cur_topo diverged from tree.topo()",
+            );
+            return true;
+        }
+        if total > MAX_PENDING_TOPO_SLOTS || (cap > 64 && total > cap / 4) {
+            return false;
+        }
+        resize_topo_buf(cur_topo, cap);
+        for &slot in a.iter().chain(b) {
+            let idx = slot as usize;
+            if idx < cap {
+                cur_topo[idx] = src[idx];
+            }
+        }
+        debug_assert_eq!(
+            cur_topo.as_slice(),
+            src,
+            "paint keep: patched cur_topo diverged from tree.topo()",
+        );
+        true
+    }
+
+    #[inline]
+    fn advance_after_paint(&mut self, prev_topo_gen: Option<u64>, nodes_gen: u64) {
+        if self.cur.valid {
+            if prev_topo_gen == Some(self.cur.from_gen) && self.cur.to_gen == nodes_gen {
+                std::mem::swap(&mut self.prev, &mut self.cur);
+                self.cur.clear();
+            } else {
+                self.clear();
+            }
+        } else if !(self.prev.valid
+            && prev_topo_gen == Some(self.prev.from_gen)
+            && self.prev.to_gen == nodes_gen)
+        {
+            self.prev.clear();
+        }
+    }
+}
+
+#[inline]
+fn resize_topo_buf(cur_topo: &mut Vec<SlotTopo>, cap: usize) {
+    if cur_topo.len() < cap {
+        reserve_twin_headroom(cur_topo, cap, 64);
+        cur_topo.resize(cap, SlotTopo::EMPTY);
+    } else if cur_topo.len() > cap {
+        cur_topo.truncate(cap);
+    }
+}
+
 impl PaintKeep {
     /// Records slots modified since the last recorded paint (`0`-cap until called).
     #[inline]
@@ -39,6 +258,10 @@ impl PaintKeep {
     }
 
     /// Records an incremental in-place commit delta ahead of the next paint (`EG2-PR8b`).
+    ///
+    /// Callers must invoke this after `retire_removed_nodes_cold` (and any exiting re-insertion or
+    /// compaction) so `delta`, `cur_gen`, and `slot_cap` match the final `TreeState` observed in
+    /// `keep_end`'s `sync_cur_topo`.
     #[inline]
     #[doc(hidden)] pub fn note_commit_delta(
         &mut self,
@@ -46,7 +269,7 @@ impl PaintKeep {
         cur_gen: u64,
         slot_cap: usize,
         delta: &CommitDelta,
-        _text_fill_gen: u64,
+        text_fill_gen: u64,
     ) {
         let topo_unchanged = delta.inserted.is_empty()
             && delta.removed.is_empty()
@@ -62,9 +285,12 @@ impl PaintKeep {
                 (st.base_gen, st.to_gen, st.len, st.valid) = (prev_gen, cur_gen, slot_cap, true);
             }
             st.clean_spans.clear();
+            st.epoch_after_apply = super::super::state::current_epoch();
+            st.text_fill_gen_after_apply = text_fill_gen;
         } else {
             self.clear_same_id_topo();
         }
+        self.pending_topo.record(prev_gen, cur_gen, slot_cap, delta, topo_unchanged);
         let merge = self.dirty_slots_valid
             && self.dirty_slots.len() == slot_cap
             && self.cur_nodes_gen != Some(prev_gen);
@@ -93,10 +319,29 @@ impl PaintKeep {
         self.cur_dense_preorder && self.prev_dense_preorder
     }
 
-    /// True when a `len`-node subtree is guaranteed contiguous in both current and previous frames.
+    /// True when `i`'s `len`-node subtree occupies contiguous dense pre-order slots `i..i + len`
+    /// in the current frame.
     #[inline(always)]
-    pub(super) const fn subtrees_dense_preorder(&self, len: usize) -> bool {
-        len <= 1 || self.both_dense_preorder()
+    pub(super) fn cur_subtree_dense(&self, i: usize, len: usize) -> bool {
+        len <= 1 || self.cur_dense_preorder || self.cur_dense_sub.get(i).copied().unwrap_or(false)
+    }
+
+    /// True when `o`'s `len`-node subtree occupied contiguous dense pre-order slots `o..o + len`
+    /// in the previous frame.
+    #[inline(always)]
+    pub(super) fn prev_subtree_dense(&self, o: usize, len: usize) -> bool {
+        len <= 1 || self.prev_dense_preorder || self.prev_dense_sub.get(o).copied().unwrap_or(false)
+    }
+
+    /// True when a `len`-node subtree is guaranteed contiguous in both current (`i..i + len`) and
+    /// previous (`o..o + len`) frames.
+    #[inline(always)]
+    pub(super) fn subtrees_dense_preorder(&self, i: usize, o: usize, len: usize) -> bool {
+        len <= 1
+            || (self.cur_subtree_dense(i, len)
+                && self.prev_subtree_dense(o, len)
+                && i.checked_add(len).is_some_and(|e| e <= self.subtree_len.len())
+                && o.checked_add(len).is_some_and(|e| e <= self.prev.len()))
     }
 
     /// Whether any previously recorded `DotCycle` sits at or inside `o`'s recorded subtree.
@@ -143,30 +388,73 @@ fn prev_contains_descendant(
 /// walking strictly child-before-parent via [`helpers::RevAllSlots`] with zero allocation.
 /// Returns `true` iff all slots `0..slot_cap` were visited in strict reverse dense pre-order.
 #[inline]
-pub(super) fn compute_subtree_lens(tree: &TreeState, out: &mut Vec<u32>) -> bool {
+pub(super) fn compute_subtree_lens(
+    tree: &TreeState,
+    out: &mut Vec<u32>,
+    dense_sub: &mut super::super::state::BitVec,
+) -> bool {
     let cap = tree.slot_cap();
     out.clear();
     reserve_twin_headroom(out, cap, 64);
     out.resize(cap, 0);
+    dense_sub.clear();
+    let topo_synced = tree.topo_is_synced();
     let (mut dense, mut expected) = (true, cap);
+    let (mut prev_visited, mut prev_present, mut run_len) = (usize::MAX, false, 0usize);
     let mut rev = helpers::RevAllSlots::new(tree);
+    let backfill_tail = |expected: usize, out: &[u32], dense_sub: &mut super::super::state::BitVec| {
+        dense_sub.clear_and_resize(cap);
+        let (mut bp, mut b_present, mut br) = (usize::MAX, false, 0usize);
+        for s in (expected..cap).rev() {
+            if out[s] > 0 {
+                let sp = tree.is_present(s);
+                br = if bp == s + 1 && b_present == sp { br + 1 } else { 1 };
+                bp = s;
+                b_present = sp;
+                if out[s] > 1 && br >= out[s] as usize {
+                    dense_sub.set(s, true);
+                }
+            } else {
+                bp = usize::MAX;
+                br = 0;
+            }
+        }
+    };
     while let Some(i) = rev.next(tree) {
         if expected == 0 || i != expected - 1 {
-            dense = false;
+            if dense {
+                dense = false;
+                if topo_synced {
+                    backfill_tail(expected, out, dense_sub);
+                }
+            }
         } else {
             expected -= 1;
         }
+        let is_present = tree.is_present(i);
+        run_len = if prev_visited == i + 1 && prev_present == is_present { run_len + 1 } else { 1 };
+        prev_visited = i;
+        prev_present = is_present;
         let len = out[i].saturating_add(1);
         out[i] = len;
+        if !dense && topo_synced && len > 1 && run_len >= len as usize {
+            dense_sub.set(i, true);
+        }
         if let Some(p) = tree.parent_of(i)
             && p < cap
             && p != i
-            && tree.is_present(i) == tree.is_present(p)
+            && is_present == tree.is_present(p)
         {
             out[p] = out[p].saturating_add(len);
         }
     }
-    dense && expected == 0
+    let all_dense = dense && expected == 0;
+    if all_dense {
+        dense_sub.clear();
+    } else if dense && topo_synced {
+        backfill_tail(expected, out, dense_sub);
+    }
+    all_dense
 }
 
 /// Returns `slot`'s previous direct sibling in the same presence band (skipping retained
@@ -264,27 +552,49 @@ pub(super) fn finish_clean_slots(
     }
 }
 
-/// Refreshes `k.cur_topo` from `tree.topo()` only when synchronized and out of date, or clears
-/// `cur_topo` when `tree`'s topology sidecar is stale.
+/// Refreshes `k.cur_topo` from `tree.topo()` only when synchronized and out of date, patching in
+/// `O(|delta|)` when `k.cur_topo_gen` matches the exact base generation of accumulated
+/// `note_commit_delta` topology epochs, or falling back to a full copy / clearing when stale.
 #[inline]
 pub(super) fn sync_cur_topo(k: &mut PaintKeep, tree: &TreeState, nodes_gen: u64) {
+    #[cfg(test)]
+    {
+        k.pending_topo.last_patched = false;
+    }
     if !tree.topo_is_synced() {
         k.cur_topo.clear();
         k.cur_topo_gen = None;
+        k.pending_topo.clear();
         return;
     }
     let src = tree.topo();
     if k.cur_topo_gen == Some(nodes_gen) && k.cur_topo.len() == src.len() {
+        k.pending_topo.advance_after_paint(k.prev_topo_gen, nodes_gen);
+        return;
+    }
+    let cap = tree.slot_cap();
+    if src.len() == cap
+        && let Some(base_gen) = k.cur_topo_gen
+        && k.pending_topo.try_patch(&mut k.cur_topo, src, cap, base_gen, nodes_gen)
+    {
+        k.cur_topo_gen = Some(nodes_gen);
+        #[cfg(test)]
+        {
+            k.pending_topo.last_patched = true;
+        }
+        k.pending_topo.advance_after_paint(k.prev_topo_gen, nodes_gen);
         return;
     }
     k.cur_topo.clear();
     reserve_twin_headroom(&mut k.cur_topo, src.len(), 64);
     k.cur_topo.extend_from_slice(src);
     k.cur_topo_gen = Some(nodes_gen);
+    k.pending_topo.advance_after_paint(k.prev_topo_gen, nodes_gen);
 }
 
-/// Patches `cur_topo` in `O(|delta|)` for `delta.topo_changed ∪ delta.inserted ∪ delta.removed`,
-/// resizing to `tree.slot_cap()` when needed so sparse commits avoid copying `16 B × slot_cap`.
+/// Patches `cur_topo` in `O(|delta|)` for `delta.topo_changed ∪ delta.inserted ∪ delta.unparked`
+/// and `delta.removed ∪ delta.parked`, resizing to `tree.slot_cap()` when needed so sparse commits
+/// avoid copying `16 B × slot_cap`.
 /// Returns `true` when updated in place, or `false` to fall back to [`sync_cur_topo`].
 #[allow(dead_code)]
 #[inline]
@@ -301,18 +611,18 @@ pub(super) fn sync_cur_topo(k: &mut PaintKeep, tree: &TreeState, nodes_gen: u64)
     if src.len() != cap {
         return false;
     }
-    if cur_topo.len() < cap {
-        reserve_twin_headroom(cur_topo, cap, 64);
-        cur_topo.resize(cap, SlotTopo::EMPTY);
-    } else if cur_topo.len() > cap {
-        cur_topo.truncate(cap);
-    }
-    for &slot in &delta.removed {
+    resize_topo_buf(cur_topo, cap);
+    for &slot in delta.removed.iter().chain(&delta.parked) {
         if slot < cap {
             cur_topo[slot] = SlotTopo::EMPTY;
         }
     }
-    for &slot in delta.topo_changed.iter().chain(&delta.inserted) {
+    for &slot in delta
+        .topo_changed
+        .iter()
+        .chain(&delta.inserted)
+        .chain(&delta.unparked)
+    {
         if slot < cap {
             cur_topo[slot] = src[slot];
         }

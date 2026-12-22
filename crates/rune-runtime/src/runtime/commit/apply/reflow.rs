@@ -11,15 +11,18 @@ fn same_span(nodes: &[Node], geom: types::NodeGeom<'_>, a: &Node, b: &Node) -> b
     (la.x - lb.x).abs() <= 1e-3 && (la.w - lb.w).abs() <= 1e-3
 }
 
-fn above(nodes: &[Node], geom: types::NodeGeom<'_>, i: usize) -> Option<usize> {
-    let parent = nodes[i].parent()?;
-    if i == parent + 1 { return None; }
-    // Preorder: the previous node is the preceding sibling's last descendant.
-    let mut j = i - 1;
-    while let Some(p) = nodes[j].parent().filter(|&p| p > parent) {
-        j = p;
+fn prev_present_sibling(tree: &types::TreeState, mut s: usize) -> Option<usize> {
+    while let Some(ps) = tree.prev_sibling(s) {
+        if tree.is_present(ps) { return Some(ps); }
+        s = ps;
     }
-    (compatible(&nodes[i], &nodes[j]) && (geom.local(nodes, j).bottom() - geom.local(nodes, i).y).abs() <= 1e-3).then_some(j)
+    None
+}
+
+fn above(tree: &types::TreeState, geom: types::NodeGeom<'_>, i: usize) -> Option<usize> {
+    let j = prev_present_sibling(tree, i)?;
+    let (ni, nj) = (tree.node(i), tree.node(j));
+    (compatible(ni, nj) && (geom.local_tree(tree, j).bottom() - geom.local_tree(tree, i).y).abs() <= 1e-3).then_some(j)
 }
 
 // A shared edge may itself have joined earlier in this commit, before the
@@ -30,43 +33,56 @@ fn sample(scene: &Scene, peer: &Node) -> Option<(MRect, MRect)> {
     Some((store.sample(peer.id, prop::FRAME)?, store.sample_velocity(peer.id, prop::FRAME)?))
 }
 
-impl RuntimeCore {
-    /// Look up the matching child in the row above, including gaps. Using the
-    /// commit's path index makes nested rows and missing keys independent.
-    fn column_peer(&mut self, nodes: &[Node], geom: types::NodeGeom<'_>, node: &Node, mut row: usize) -> Option<usize> {
-        let key = node.key.as_deref()?;
-        if !compatible(node, &nodes[row]) { return None; }
-        // The first row may be inside one or more flush body wrappers.
-        while let Some(p) = nodes[row].parent() && row == p + 1 {
-            let r = geom.local(nodes, row);
-            if !compatible(node, &nodes[p]) || r.x.abs() > 1e-3 || r.y.abs() > 1e-3
-                || (r.w - geom.w(&nodes[p])).abs() > 1e-3
-            {
-                return None;
-            }
-            row = p;
+/// Look up the matching child in the row above, including gaps. Using the
+/// commit's path index makes nested rows and missing keys independent.
+fn column_peer(
+    tree: &types::TreeState,
+    path: &mut String,
+    geom: types::NodeGeom<'_>,
+    node: &Node,
+    mut row: usize,
+) -> Option<usize> {
+    let key = node.key.as_deref()?;
+    let slots = tree.slots_slice();
+    if !compatible(node, tree.node(row)) { return None; }
+    // The first row may be inside one or more flush body wrappers.
+    while let Some(p) = tree.parent_of(row) && tree.first_present_child(p) == Some(row) {
+        let pn = tree.node(p);
+        let r = geom.local_tree(tree, row);
+        if !compatible(node, pn) || r.x.abs() > 1e-3 || r.y.abs() > 1e-3
+            || (r.w - geom.w(pn)).abs() > 1e-3
+        {
+            return None;
         }
-        let aligned = |i| above(nodes, geom, i).filter(|&j| same_span(nodes, geom, &nodes[j], &nodes[i]));
-        let mut source = aligned(row)?;
-        // A full-width rule can sit between adjacent rows.
-        if source + 1 == row && !nodes[source].has_text() { source = aligned(source)?; }
-
-        let path = &mut self.commit.memo_reuse.path_scratch;
-        path.clear();
-        path.push_str(nodes[source].path.as_str());
-        element_path::push_segment(path, Some(key), 0);
-        let id = self.tree.id_of_path(path);
-        path.clear();
-        let j = self.tree.index_of_id(id?)?;
-        let peer = nodes.get(j)?;
-        (peer.parent() == Some(source) && peer.key == node.key && compatible(node, peer) && same_span(nodes, geom, peer, node)).then_some(j)
+        row = p;
+    }
+    let aligned = |i| above(tree, geom, i).filter(|&j| same_span(slots, geom, tree.node(j), tree.node(i)));
+    let mut source = aligned(row)?;
+    // A full-width rule can sit between adjacent rows.
+    if tree.first_present_child(source).is_none() && !tree.node(source).has_text() {
+        source = aligned(source)?;
     }
 
-    #[doc(hidden)] pub fn join_reflow_edge(&mut self, nodes: &[Node], geom: types::NodeGeom<'_>, i: usize) {
-        let node = &nodes[i];
+    path.clear();
+    path.push_str(tree.node(source).path.as_str());
+    element_path::push_segment(path, Some(key), 0);
+    let id = tree.id_of_path(path);
+    path.clear();
+    let j = tree.index_of_id(id?)?;
+    if !tree.is_present(j) { return None; }
+    let peer = tree.node(j);
+    (peer.parent() == Some(source) && peer.key == node.key && compatible(node, peer) && same_span(slots, geom, peer, node)).then_some(j)
+}
+
+impl RuntimeCore {
+    #[doc(hidden)] pub fn join_reflow_edge(&mut self, taffy: &LayoutEngine, i: usize) {
+        let Self { tree, scene, commit, .. } = self;
+        let node = tree.node(i);
         let Some(anim) = node.frame_motion() else { return };
         let Some(parent) = node.parent() else { return };
-        let node_local = geom.local(nodes, i);
+        let geom = apply_geom(tree, taffy);
+        let slots = tree.slots_slice();
+        let node_local = geom.local_tree(tree, i);
         let mut start = node_local;
         let mut velocity = MRect::ZERO;
 
@@ -76,29 +92,35 @@ impl RuntimeCore {
             // its horizontal edges with the viewport directly in front of
             // it. That sibling has yet to be retargeted in this commit.
             if !node.cold.get().is_some_and(|c| c.span_y_of.is_some()) { return; }
-            let Some(front) = nodes.get(i + 1) else { return };
+            let Some(front_slot) = tree
+                .first_present_child(i)
+                .is_none()
+                .then(|| next_present_sibling(tree, i))
+                .flatten()
+            else { return };
+            let front = tree.node(front_slot);
             if front.parent() != Some(parent) || !front.in_flow() || front.frame_motion() != node.frame_motion()
-                || !same_span(nodes, geom, node, front) { return; }
-            span = sample(&self.scene, front)
-                .or_else(|| self.scene.get(front.id, prop::FRAME).map(|f| (f, MRect::ZERO)));
+                || !same_span(slots, geom, node, front) { return; }
+            span = sample(scene, front)
+                .or_else(|| scene.get(front.id, prop::FRAME).map(|f| (f, MRect::ZERO)));
             if span.is_none() { return; }
-        } else if let Some(j) = above(nodes, geom, i) && let Some((f, v)) = sample(&self.scene, &nodes[j]) {
-            start.y += f.bottom() - geom.local(nodes, j).bottom();
+        } else if let Some(j) = above(tree, geom, i) && let Some((f, v)) = sample(scene, tree.node(j)) {
+            start.y += f.bottom() - geom.local_tree(tree, j).bottom();
             velocity.y = v.bottom();
-            if same_span(nodes, geom, &nodes[j], node) { span = Some((f, v)); }
+            if same_span(slots, geom, tree.node(j), node) { span = Some((f, v)); }
         }
 
-        if span.is_none() && let Some(j) = self.column_peer(nodes, geom, node, parent) {
+        if span.is_none() && let Some(j) = column_peer(tree, &mut commit.memo_reuse.path_scratch, geom, node, parent) {
             // A matching column at rest also wins over a resizing parent.
-            span = sample(&self.scene, &nodes[j]);
-        } else if span.is_none() && compatible(node, &nodes[parent]) {
+            span = sample(scene, tree.node(j));
+        } else if span.is_none() && compatible(node, tree.node(parent)) {
             // A full-width child keeps its own insets. The parent's leading
             // edge already moves it; only the change of width is local.
-            let p = &nodes[parent];
+            let p = tree.node(parent);
             let [l, _, r, _] = geom.inset(p);
             let pw = geom.w(p);
             if (node_local.x - l).abs() <= 1e-3 && (node_local.right() + r - pw).abs() <= 1e-3
-                && let Some((f, v)) = sample(&self.scene, p)
+                && let Some((f, v)) = sample(scene, p)
             {
                 start.w = (node_local.w + (f.w - pw)).max(0.0);
                 velocity.w = v.w;
@@ -110,39 +132,54 @@ impl RuntimeCore {
         }
 
         if start == node_local && velocity == MRect::ZERO { return; }
-        self.scene.set(node.id, prop::FRAME, start);
-        self.scene.animate_with_velocity(node.id, prop::FRAME, node_local, velocity, anim);
-        self.scene.store_mut().mark_reflow(node.id, prop::FRAME);
+        scene.set(node.id, prop::FRAME, start);
+        scene.animate_with_velocity(node.id, prop::FRAME, node_local, velocity, anim);
+        scene.store_mut().mark_reflow(node.id, prop::FRAME);
     }
 
-    #[doc(hidden)] pub fn track_reflow_text(&mut self, nodes: &[Node], new_geom: types::NodeGeom<'_>, old_h: f32, i: usize, old: Option<usize>, reflowing: bool, was: Option<MRect>, departing_glides: &tracks::DepartingGlides) {
-        let n = &nodes[i];
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn track_reflow_text(
+        &mut self,
+        taffy: &LayoutEngine,
+        old_scratch: &types::OldTreeScratch,
+        undo: &types::CommitUndo,
+        i: usize,
+        old: Option<usize>,
+        reflowing: bool,
+        was: Option<MRect>,
+        departing_glides: &tracks::DepartingGlides,
+    ) {
+        let Self { tree, scene, motion, env, .. } = self;
+        let n = tree.node(i);
         let Some(spec) = n.text_spec().filter(|s| s.wrap) else { return };
-        if !self.scene.store().is_animating(n.id, prop::FRAME) { return; }
-        let old = old.map(|j| &self.tree.nodes[j]);
+        if !scene.store().is_animating(n.id, prop::FRAME) { return; }
+        let old_view = tree.old_tree_view(old_scratch, undo);
+        let old_node = old.and_then(|j| old_view.old_node(j));
+        let old_h = old_node.map_or(0.0, |o| tree.prev_geom(taffy).h_old(&old_view, o));
+        let new_geom = apply_geom(tree, taffy);
         let new_size = new_geom.size(n);
         let label = n.in_flow() && n.input.is_none() && new_geom.has_zero_inset(n);
-        let joined = label && reflowing && !self.motion.reflow_widths.contains_key(&n.id);
-        let prefix = joined && self.motion.wrap_glides.contains_key(&n.id);
-        let Some(frame) = self.scene.get(n.id, prop::FRAME) else { return };
+        let joined = label && reflowing && !motion.reflow_widths.contains_key(&n.id);
+        let prefix = joined && motion.wrap_glides.contains_key(&n.id);
+        let Some(frame) = scene.get(n.id, prop::FRAME) else { return };
         // A token arriving with the width change has no departing line.
         // Keep its measured break even when the prefix is already gliding.
         let incoming = prefix || (label && frame.w < new_size.0 && spec.reveal >= 0.0
-            && n.parent().is_some_and(|p| nodes[p].vis.clip.is_some() && compatible(n, &nodes[p]))
+            && n.parent().is_some_and(|p| { let pn = tree.node(p); pn.vis.clip.is_some() && compatible(n, pn) })
             && spec.cold.live.is_none() && spec.cold.links.is_empty() && !text_layout::needs_inline_placement(spec)
-            && old.filter(|o| o.input.is_none()).and_then(Node::text_spec).is_some_and(|s| !s.content_eq(spec)));
+            && old_node.filter(|o| o.input.is_none()).and_then(Node::text_spec).is_some_and(|s| !s.content_eq(spec)));
         if joined && !incoming && (!n.vis.glide_wrap || was.is_some_and(|r| r.w == new_size.0)) { return; }
         let live = spec.cold.live.is_some() && n.cold.get().is_some_and(|c| c.live_text_seen.is_some());
         let state = tracks::ReflowState { width: new_size.0, live };
         if incoming {
-            self.motion.reflow_widths.remove(&n.id);
+            motion.reflow_widths.remove(&n.id);
         } else if !joined {
-            self.motion.reflow_widths.insert(n.id, state);
+            motion.reflow_widths.insert(n.id, state);
         }
         if n.vis.glide_wrap || incoming {
-            self.motion.track_wrap(n, new_size, old, old_h, frame, self.env.scale, incoming, departing_glides);
-            if joined && !incoming && self.motion.wrap_glides.contains_key(&n.id) {
-                self.motion.reflow_widths.insert(n.id, state);
+            motion.track_wrap(n, new_size, old_node, old_h, frame, env.scale, incoming, departing_glides);
+            if joined && !incoming && motion.wrap_glides.contains_key(&n.id) {
+                motion.reflow_widths.insert(n.id, state);
             }
         }
     }

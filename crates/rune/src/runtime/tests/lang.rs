@@ -9,8 +9,7 @@ use crate::{OverlayTarget, TextEdit, TextStyle, text, text_input};
 
 fn node_by_key<'a, S>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
 }

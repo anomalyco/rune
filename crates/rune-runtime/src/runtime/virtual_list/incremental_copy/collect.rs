@@ -77,6 +77,7 @@ impl RuntimeCore {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         };
         let anc = self.list_ancestor_steps(list_node);
+        let list_rank = self.tree_order_rank(list_node);
         let (first_ord, last_ord) = (self.tree_order(first_end), self.tree_order(last_end));
         let mut prev_mounted = st.prev_mounted_path.as_deref().and_then(|p| self.selection_live(p));
 
@@ -163,7 +164,7 @@ impl RuntimeCore {
                     push_offscreen_texts(
                         row_texts,
                         &st.group_path,
-                        |t| TreeOrder::with_row_leaf(&anc, list_node, r, t.order_in_row),
+                        |t| TreeOrder::with_row_leaf(&anc, list_rank, r, t.order_in_row),
                         &first_ord, first_byte, &last_ord, last_byte, true, max_bytes,
                         &mut st.out, &mut st.texts,
                     )
@@ -187,7 +188,7 @@ impl RuntimeCore {
                     let byte_cap = push_offscreen_texts(
                         built.iter(),
                         &st.group_path,
-                        |t| TreeOrder::with_row_leaf(&anc, list_node, r, t.order_in_row),
+                        |t| TreeOrder::with_row_leaf(&anc, list_rank, r, t.order_in_row),
                         &first_ord, first_byte, &last_ord, last_byte, true, max_bytes,
                         &mut st.out, &mut st.texts,
                     );
@@ -301,6 +302,7 @@ impl RuntimeCore {
                     && let Some((ir0, ir1)) = self.list_row_span_in_range(j, inner_v, first_ord, last_ord)
                 {
                     let anc = self.list_ancestor_steps(j);
+                    let inner_rank = self.tree_order_rank(j);
                     let span_rows = ir1.checked_sub(ir0).map_or(0, |d| d.saturating_add(1));
                     let mut mounted_rows =
                         MountedRowIndex::for_span(span_rows, inner_v, ir0, ir1.saturating_add(1));
@@ -328,7 +330,7 @@ impl RuntimeCore {
                                 if push_offscreen_texts(
                                     row_texts,
                                     &st.group_path,
-                                    |t| TreeOrder::with_row_leaf(&anc, j, ir, t.order_in_row),
+                                    |t| TreeOrder::with_row_leaf(&anc, inner_rank, ir, t.order_in_row),
                                     first_ord, first_byte, last_ord, last_byte, true, max_bytes,
                                     &mut st.out, &mut st.texts,
                                 ) {
@@ -353,7 +355,7 @@ impl RuntimeCore {
                                 let byte_cap = push_offscreen_texts(
                                     built.iter(),
                                     &st.group_path,
-                                    |t| TreeOrder::with_row_leaf(&anc, j, ir, t.order_in_row),
+                                    |t| TreeOrder::with_row_leaf(&anc, inner_rank, ir, t.order_in_row),
                                     first_ord, first_byte, last_ord, last_byte, true, max_bytes,
                                     &mut st.out, &mut st.texts,
                                 );
@@ -473,6 +475,7 @@ impl RuntimeCore {
                         return Err(SelectionCopyInvalidated::VirtualKeysChanged);
                     };
                     let anc = self.list_ancestor_steps(list_node);
+                    let list_rank = self.tree_order_rank(list_node);
                     let remaining_rows = seg_total.saturating_sub(st.next_rel_row).min(
                         budget
                             .max_rows
@@ -511,7 +514,7 @@ impl RuntimeCore {
                                 if push_offscreen_texts(
                                     row_texts,
                                     &st.group_path,
-                                    |t| TreeOrder::with_row_leaf(&anc, list_node, r, t.order_in_row),
+                                    |t| TreeOrder::with_row_leaf(&anc, list_rank, r, t.order_in_row),
                                     &first_ord, first_byte, &last_ord, last_byte, true, max_bytes,
                                     &mut st.out, &mut st.texts,
                                 ) {
@@ -536,7 +539,7 @@ impl RuntimeCore {
                                 let byte_cap = push_offscreen_texts(
                                     built.iter(),
                                     &st.group_path,
-                                    |t| TreeOrder::with_row_leaf(&anc, list_node, r, t.order_in_row),
+                                    |t| TreeOrder::with_row_leaf(&anc, list_rank, r, t.order_in_row),
                                     &first_ord, first_byte, &last_ord, last_byte, true, max_bytes,
                                     &mut st.out, &mut st.texts,
                                 );

@@ -84,12 +84,6 @@ fn exiting_live_text_and_reflow_nodes_survive_layout_store_compaction() {
     rt.frame(DT);
 
     assert_eq!(rt.core().tree.present_count(), 1, "only root remains mounted after removing all children");
-    if rt.core().commit.layout.supports_subtree_layout() {
-        assert!(
-            rt.core().commit.layout.storage_stats().slot_capacity < 400,
-            "LayoutStore must compact below the retired nodes' old SlotIds"
-        );
-    }
     for key in ["plain", "reflow", "wrapped"] {
         let idx = rt
             .core()
@@ -100,6 +94,9 @@ fn exiting_live_text_and_reflow_nodes_survive_layout_store_compaction() {
         let n = rt.core().tree.node(idx);
         assert!(rt.core().is_exiting(n.id));
         assert!(rt.core().commit.layout.mounted_style(n.id.0, n.taffy).is_none());
+        if rt.core().commit.layout.supports_subtree_layout() {
+            assert!(rt.core().commit.layout.storage_stats().slot_capacity > idx, "exiting {key} stays pinned until pruned");
+        }
     }
 
     // Mutate all three exiting LiveText sources (including live_only check) without panicking.
@@ -127,8 +124,15 @@ fn exiting_live_text_and_reflow_nodes_survive_layout_store_compaction() {
     settle(&mut rt, 240);
     for key in ["plain", "reflow", "wrapped"] {
         assert!(
-            !rt.core().tree.find_slot(|n| n.key.as_deref() == Some(key)).is_some(),
+            rt.core().tree.find_slot(|n| n.key.as_deref() == Some(key)).is_none(),
             "exiting {key} must prune once its fade finishes"
+        );
+    }
+    rt.rest();
+    if rt.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt.core().commit.layout.storage_stats().slot_capacity < 400,
+            "LayoutStore must compact after exiting nodes finish and prune"
         );
     }
 }
@@ -539,7 +543,7 @@ fn percentage_box_model_subroot_rules_match_full_layout() {
         let mut rt = Runtime::new(S { status: status.clone(), mode }, view, (500.0, 200.0), Env::new(true, 1.0));
         rt.frame(0.0);
         let slot_idx = node_index_of(&rt, "slot");
-        let subroot = probe_reflow_subroot(&rt, "lbl").map(|(s, _)| s);
+        let subroot = probe_reflow_subroot(&rt, "lbl");
         if supports_subtree && matches!(mode, 8 | 9) {
             assert_eq!(subroot, Some(slot_idx), "mode {mode} definite container must remain independent");
         } else {
@@ -617,7 +621,7 @@ fn multilevel_flex_and_grid_baseline_alignment_matches_full_layout() {
         let mut rt = Runtime::new(S { status: status.clone(), mode }, view, (400.0, 140.0), Env::new(true, 1.0));
         rt.frame(0.0);
         let slot_idx = node_index_of(&rt, "slot");
-        let subroot = probe_reflow_subroot(&rt, "lbl").map(|(s, _)| s);
+        let subroot = probe_reflow_subroot(&rt, "lbl");
         if mode == 4 && rt.core().commit.layout.supports_subtree_layout() {
             assert_eq!(subroot, Some(slot_idx), "contain:layout must keep slot independent");
         } else {
@@ -714,7 +718,7 @@ fn position_and_display_block_subroot_boundaries_match_full_layout() {
         let mut rt = Runtime::new(S { status: status.clone(), mode }, view, (500.0, 200.0), Env::new(true, 1.0));
         rt.frame(0.0);
         let slot_idx = node_index_of(&rt, "slot");
-        let subroot = probe_reflow_subroot(&rt, "lbl").map(|(s, _)| s);
+        let subroot = probe_reflow_subroot(&rt, "lbl");
         if matches!(mode, 4 | 6) && rt.core().commit.layout.supports_subtree_layout() {
             assert_eq!(subroot, Some(slot_idx), "pos/display mode {mode} must remain independent");
         } else {
@@ -772,7 +776,7 @@ fn mid_pass_fallback_invalidates_layout_cache_and_text_epoch() {
     auto_rt.frame(0.0);
     if auto_rt.core().commit.layout.supports_subtree_layout() {
         assert_eq!(
-            probe_reflow_subroot(&auto_rt, "lbl").map(|(s, _)| s),
+            probe_reflow_subroot(&auto_rt, "lbl"),
             Some(node_index_of(&auto_rt, "slot")),
             "auto-widget case must enter try_run_reflow_subtree via slot"
         );
@@ -835,10 +839,9 @@ fn mid_pass_fallback_invalidates_layout_cache_and_text_epoch() {
     let epoch_b0 = rt_b.core().text.text_epoch();
     rt_b.core_mut().text.invalidate_measurements();
     let lbl_b_id = find_node(&rt_b, "lbl").id;
-    let present_b = rt_b.core().tree.present_count();
     assert!(
         rt_b.core_mut()
-            .try_reflow_subtree(present_b, &[LiveTextReflow { id: lbl_b_id, instant: true, snap_only: false }])
+            .try_reflow_subtree(&[LiveTextReflow { id: lbl_b_id, instant: true, snap_only: false }])
             .is_none(),
         "stale commit.text_epoch must bypass subtree-only reflow"
     );
@@ -862,7 +865,8 @@ fn mid_pass_fallback_invalidates_layout_cache_and_text_epoch() {
             continue;
         }
         let epoch0 = rt.core().text.text_epoch();
-        let root_taffy = rt.core().tree.node(0).taffy;
+        let root_slot = rt.core().tree.root_slot().unwrap();
+        let root_taffy = rt.core().tree.node(root_slot).taffy;
         let slot_taffy = find_node(&rt, "slot").taffy;
         let lbl_idx = node_index_of(&rt, "lbl");
         let lbl_id = find_node(&rt, "lbl").id;
@@ -874,12 +878,12 @@ fn mid_pass_fallback_invalidates_layout_cache_and_text_epoch() {
         assert!(rt.core().commit.layout.has_cached_layout(slot_taffy));
 
         rt.core_mut().tree.node_mut(lbl_idx).set_text_layout(None);
-        let present = rt.core().tree.present_count();
         let _ = arm_subtree_epoch_bump(stage);
-        let res = rt.core_mut().try_reflow_subtree(
-            present,
-            &[LiveTextReflow { id: lbl_id, instant: true, snap_only: false }],
-        );
+        let res = rt.core_mut().try_reflow_subtree(&[LiveTextReflow {
+            id: lbl_id,
+            instant: true,
+            snap_only: false,
+        }]);
         assert_eq!(arm_subtree_epoch_bump(0), 0, "stage {stage} hook must be consumed");
         assert!(res.is_none(), "stage {stage} must abort subtree reflow");
         let epoch1 = rt.core().text.text_epoch();

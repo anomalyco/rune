@@ -25,8 +25,7 @@ fn approx(a: f32, b: f32) -> bool {
 fn node_epoch<S: 'static>(rt: &Runtime<S>, key: &str) -> u32 {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("expected keyed node")
         .epoch()

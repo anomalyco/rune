@@ -47,8 +47,7 @@ fn glyph_pages<S>(rt: &Runtime<S>) -> Vec<(u16, usize)> {
 
 fn node_id_by_key<S>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node `{key}`"))
         .id
@@ -959,8 +958,7 @@ fn plain_text_input_paints_without_input_plain_content_panic() {
     for key in ["plain", "revealed_input"] {
         let node = rt
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing node `{key}`"));
         assert!(node.text().expect("TextSpec").is_input_plain_content());

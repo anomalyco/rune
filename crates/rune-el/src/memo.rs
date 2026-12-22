@@ -171,7 +171,6 @@ pub use verify::{
     #[doc(hidden)] pub cold_evict_scratch: Vec<ColdEvictItem>,
     #[doc(hidden)] pub ghost: retention::GhostRing,
     #[doc(hidden)] pub virtual_row_cold_budget: retention::VirtualRowColdBudget,
-    #[doc(hidden)] pub present_len: usize,
     #[doc(hidden)] pub pass: u64,
     #[doc(hidden)] pub last_since: u64,
     #[doc(hidden)] pub keep_epoch: u64,
@@ -205,7 +204,6 @@ impl MemoCache {
         self.dropped_virtual_rows = retention::DroppedVirtualRows::default();
         self.cold_evict_scratch = Vec::new();
         self.ghost.clear();
-        self.present_len = 0;
         self.last_since = 0;
         self.retention.clear();
         self.gauges.clear();

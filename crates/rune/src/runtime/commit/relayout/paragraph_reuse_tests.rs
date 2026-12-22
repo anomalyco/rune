@@ -3,7 +3,6 @@ use rune_runtime_paint::paint_ext::*;
 use std::ops::Range;
 use std::rc::Rc;
 
-use super::super::memo_reuse::{ReusedSpan, restore_moved_nodes};
 use super::super::text_layout::FIT_SLACK;
 use crate::runtime::types::Node;
 use crate::text::{Alignment, ParagraphLayout, TextHighlight, TextLayout, TextSystem};
@@ -147,45 +146,6 @@ fn height_only_and_fixed_width_relayout_preserves_by_line_epoch_and_paint_keep()
         assert!(copy_rt.paint_keep_last_kept() > 0, "width={w}: fixed pane must keep-copy");
     }
 
-    // 3. restore_moved_nodes preserves ParagraphLayout on !same_box for non-secure nodes,
-    //    while clearing Single layouts and secure nodes.
-    fn rollback_view(_: &(), _: &mut Cx<()>) -> El {
-        col().w(240.0).children([
-            text("line one\nline two").key("para").font(mono_style()).w_full().wrap().by_line(),
-            text("plain single").key("plain").w_full(),
-            text("secret token").key("sec").secure(),
-        ])
-    }
-    let mut rb = Runtime::with_text((), rollback_view, (240.0, 200.0), env, test_text_system());
-    rb.frame(0.0);
-    let saved_pl = paragraphs_of(&rb, "para").clone();
-    let mut old_nodes = rb.core().tree.nodes.clone();
-    let idx_of = |key: &str| old_nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
-    let (pi, si, xi) = (idx_of("para"), idx_of("plain"), idx_of("sec"));
-    let mut moved_p = Node::take_moved(&mut old_nodes[pi]);
-    let mut moved_s = Node::take_moved(&mut old_nodes[si]);
-    let mut moved_x = Node::take_moved(&mut old_nodes[xi]);
-    let old_geom = rb.core().geom();
-    let mut new_ov = crate::runtime::HashMap::default();
-    for (m, orig_i) in [(&mut moved_p, pi), (&mut moved_s, si), (&mut moved_x, xi)] {
-        let r = rb.core().node_local(orig_i);
-        crate::runtime::types::set_local_override(&mut new_ov, m, crate::runtime::MRect::new(r.x, r.y, r.w + 40.0, r.h));
-    }
-    moved_x.set_text_layout(Some(TextLayout::Paragraphs(saved_pl.clone())));
-    let mut new_nodes = vec![moved_p, moved_s, moved_x];
-    let spans = [
-        ReusedSpan { new_start: 0, old_start: pi, len: 1, same_path: true, moved: true },
-        ReusedSpan { new_start: 1, old_start: si, len: 1, same_path: true, moved: true },
-        ReusedSpan { new_start: 2, old_start: xi, len: 1, same_path: true, moved: true },
-    ];
-    let new_geom = crate::runtime::types::NodeGeom::with_overrides(&rb.core().commit.layout, &new_ov);
-    restore_moved_nodes(&mut old_nodes, &mut new_nodes, old_geom, new_geom, &spans, &mut Default::default());
-    assert!(matches!(
-        old_nodes[pi].text_layout(),
-        Some(TextLayout::Paragraphs(p)) if p.id() == saved_pl.id()
-    ));
-    assert!(old_nodes[si].text_layout().is_none());
-    assert!(old_nodes[xi].text_layout().is_none());
 }
 
 #[test]
@@ -428,52 +388,24 @@ fn relayout_has_inputs_guard_and_all_moved_spans_parity() {
         unculled.frame(DT);
         assert_eq!(culled.stats.layout_commit_kind, Some("relayout"));
         assert_eq!(culled.paint_keep_mismatches(), 0);
-        let r50 = culled.core().tree.find_slot(|n| n.key.as_deref() == Some("r50")).unwrap();
-        assert_eq!(culled.node_local(r50), unculled.node_local(r50));
-        assert_eq!(culled.node_target(r50), unculled.node_target(r50));
+        let r50_c = culled.core().tree.find_slot(|n| n.key.as_deref() == Some("r50")).unwrap();
+        let r50_u = unculled.core().tree.find_slot(|n| n.key.as_deref() == Some("r50")).unwrap();
+        assert_eq!(culled.node_local(r50_c), unculled.node_local(r50_u));
+        assert_eq!(culled.node_target(r50_c), unculled.node_target(r50_u));
     }
-
-    let check_spans = |rt: &Runtime<S>| {
-        let core = rt.core();
-        let nodes = &core.tree.nodes;
-        let stubs: Vec<Node> = nodes.iter().map(Node::moved_stub).collect();
-        let (mut fast, mut slow, mut split_fast, mut split_slow) = (Vec::new(), Vec::new(), vec![true; 3], Vec::new());
-        super::spans::build_relayout_spans(&stubs, nodes, &core.commit.virtuals, &core.tree.path_ids, &core.tree.node_index, core.commit.eager_scroll_cull.viewports(), true, &mut split_fast, &mut fast);
-        super::spans::build_relayout_spans(&stubs, nodes, &core.commit.virtuals, &core.tree.path_ids, &core.tree.node_index, core.commit.eager_scroll_cull.viewports(), false, &mut split_slow, &mut slow);
-        assert_eq!(split_fast, vec![true; 3], "all_moved must skip touching split buffer");
-        let map = |v: &[ReusedSpan]| -> Vec<_> { v.iter().map(|s| (s.new_start, s.old_start, s.len, s.same_path, s.moved)).collect() };
-        assert_eq!(map(&fast), map(&slow));
-    };
-    check_spans(&culled);
-
-    // Shallow list (`list_idx == 1`, parent == root) with an empty leaf row before a childed row
-    // exercises the `!list_deep` split scan in `build_relayout_spans`.
-    fn shallow_view(_: &S, _: &mut Cx<S>) -> El {
-        col().key("root").w_full().h_full().child(
-            col().key("list").w_full().h_full().scroll(ScrollSpec::default()).children((0..48).map(|i| {
-                if i == 30 {
-                    row().key("r30").w_full().h(32.0)
-                } else {
-                    row().key(format!("r{i}")).w_full().h(32.0).child(text("x"))
-                }
-            })),
-        )
-    }
-    let mut shallow = Runtime::new(S { with_input: false, edit: TextEdit::new("") }, shallow_view, (400.0, 160.0), Env::new(true, 1.0));
-    shallow.frame(0.0);
-    check_spans(&shallow);
 
     // Adding a text input sets `has_inputs == true` (and fails closed when `prev_summary` is invalid).
     // Use `tx.instant()` so row 6's replaced text nodes unmount immediately instead of lingering as
-    // exiting nodes (`live_count != nodes.len()`), which forces `Rebuild` on the next resize.
+    // exiting nodes (`live_count != present_count()`), which forces `Rebuild` on the next resize.
     culled.update(|s, tx| { s.with_input = true; tx.instant(); });
     unculled.update(|s, tx| { s.with_input = true; tx.instant(); });
     culled.frame(DT);
     unculled.frame(DT);
     assert!(!culled.core().commit.apply_scratch.prev_summary.flags.inputs.is_empty());
     assert_eq!(culled.core().commit.layout.live_count(), culled.core().tree.live_len());
-    let field_i = culled.core().tree.find_slot(|n| n.key.as_deref() == Some("field")).unwrap();
-    let w0 = culled.node_local(field_i).w;
+    let field_c = culled.core().tree.find_slot(|n| n.key.as_deref() == Some("field")).unwrap();
+    let field_u = unculled.core().tree.find_slot(|n| n.key.as_deref() == Some("field")).unwrap();
+    let w0 = culled.node_local(field_c).w;
     for (w, invalidate) in [(780.0f32, false), (620.0, true)] {
         if invalidate {
             culled.core_mut().commit.apply_scratch.prev_summary.invalidate();
@@ -487,8 +419,8 @@ fn relayout_has_inputs_guard_and_all_moved_spans_parity() {
         let f = node_of(&culled, "field");
         assert!(f.input.is_some() && f.text_layout().is_some());
         if !invalidate {
-            assert!(culled.node_local(field_i).w > w0);
+            assert!(culled.node_local(field_c).w > w0);
         }
-        assert_eq!(culled.node_local(field_i), unculled.node_local(field_i));
+        assert_eq!(culled.node_local(field_c), unculled.node_local(field_u));
     }
 }

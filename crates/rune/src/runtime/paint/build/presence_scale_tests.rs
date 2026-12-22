@@ -411,7 +411,7 @@ fn exiting_screen_text_descendant_past_present_len_blocks_gpu_presence_scale() {
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
     // Remove the `screen_text` child while `panel` is still mid-presence-scale so `pinned`
-    // moves into the non-contiguous exiting tail (`nodes[present_len..]`).
+    // stays alive as an exiting slot attached to `panel`.
     rt.update(|mode, _| *mode = 2);
     rt.frame(1.0 / 60.0);
     let panel = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("panel")).expect("panel");
@@ -423,10 +423,10 @@ fn exiting_screen_text_descendant_past_present_len_blocks_gpu_presence_scale() {
     );
     assert!(
         rt.core().tree.has_exiting(),
-        "exiting screen_text child must sit in nodes[present_len..]",
+        "exiting screen_text child must remain in exiting slots",
     );
     assert!(
         rt.instances.iter().all(|q| !q.is_affine_layer()),
-        "exiting screen_text descendant past present_len must block GPU presence-scale hoisting",
+        "exiting screen_text descendant must block GPU presence-scale hoisting",
     );
 }

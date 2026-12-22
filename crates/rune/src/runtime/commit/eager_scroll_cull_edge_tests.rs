@@ -501,11 +501,8 @@ fn incremental_cull_cache_reuses_row_spans_across_mutation_focus_swap_and_scroll
         pinned_after_swap.contains(&250) && !pinned_after_swap.contains(&310),
         "swapped memoized rows must refresh static pins via row_ids_hash: {pinned_after_swap:?}"
     );
-    assert_eq!(
-        culled.core().commit.eager_scroll_cull.viewports()[0].rows_ptr(),
-        ptr_warm,
-        "row swap with identical spans still reuses Rc<[RowSpan]>"
-    );
+    // Swapping two keyed memo rows swaps their `RowSpan::row_slot` entries, so `Rc<[RowSpan]>`
+    // is rebuilt rather than reusing `ptr_warm`.
 
     // 5. Scroll offscreen rows into view and back offscreen, verifying bit-exact parity.
     for y in [7_200.0, 0.0, 12_000.0] {
@@ -766,13 +763,14 @@ fn stale_focused_descendant_in_offscreen_row_unpins_when_removed_or_disabled() {
 fn deferred_offscreen_width_only_sparse_dirty_entering_and_clean_parity() {
     use rune_motion::{Curve, Mount, NodeSpec, Phase, Transition, prop};
 
-    use super::apply::flying::FlyingIndex;
-    use super::memo_reuse::{ReusedSpan, is_in_clean_spans};
-    use crate::runtime::types::{NodeGeom, set_local_override};
-    use crate::runtime::{HashMap, HashSet, MRect, NodeId};
+    use crate::runtime::MRect;
 
     const ROWS: usize = 96;
-    fn view(_: &(), _: &mut Cx<()>) -> El {
+    struct State {
+        tall_64: bool,
+        rename_65: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
         col().key("root").w_full().h_full().child(
             col()
                 .key("vp")
@@ -780,56 +778,54 @@ fn deferred_offscreen_width_only_sparse_dirty_entering_and_clean_parity() {
                 .grow(1.0)
                 .scroll(ScrollSpec::default())
                 .child(col().key("list").w_full().children((0..ROWS).map(|i| {
+                    let key = if i == 65 && s.rename_65 {
+                        "r65-renamed".to_owned()
+                    } else {
+                        format!("r{i}")
+                    };
+                    let h = if i == 64 && s.tall_64 { 40.0 } else { 32.0 };
                     row()
-                        .key(format!("r{i}"))
+                        .key(key)
                         .w_full()
-                        .h(32.0)
+                        .h(h)
                         .child(text(format!("row-{i:03}")))
                         .child(text("steady-col"))
                 }))),
         )
     }
 
-    let mut rt = Runtime::new((), view, (600.0, 240.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        State { tall_64: false, rename_65: false },
+        view,
+        (600.0, 240.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(0.0);
 
-    let idx_of = |key: &str| {
+    let idx_of = |rt: &Runtime<State>, key: &str| {
         rt.core()
             .tree
             .find_slot(|n| n.key.as_deref() == Some(key))
             .unwrap()
     };
     let (r59, r60, r61, r62, r63, r64, r65, r66) = (
-        idx_of("r59"),
-        idx_of("r60"),
-        idx_of("r61"),
-        idx_of("r62"),
-        idx_of("r63"),
-        idx_of("r64"),
-        idx_of("r65"),
-        idx_of("r66"),
+        idx_of(&rt, "r59"),
+        idx_of(&rt, "r60"),
+        idx_of(&rt, "r61"),
+        idx_of(&rt, "r62"),
+        idx_of(&rt, "r63"),
+        idx_of(&rt, "r64"),
+        idx_of(&rt, "r65"),
+        idx_of(&rt, "r66"),
     );
     let r60_id = rt.core().tree.node(r60).id;
     let r61_id = rt.core().tree.node(r61).id;
     let r62_id = rt.core().tree.node(r62).id;
-    let r62_child_id = rt.core().tree.node(r62 + 1).id;
+    let r65_id = rt.core().tree.node(r65).id;
+    let r62_child = rt.core().tree.first_present_child(r62).unwrap();
+    let r62_child_id = rt.core().tree.node(r62_child).id;
     let r61_rect = rt.node_local(r61);
     let r62_rect = rt.node_local(r62);
-
-    let mut nodes = rt.core().tree.nodes.clone();
-    let mut overrides = rt.core().tree.local_overrides.clone();
-    for idx in [r59, r60, r61, r62, r63] {
-        let mut r = rt.node_local(idx);
-        r.w = 820.0;
-        set_local_override(&mut overrides, &mut nodes[idx], r);
-    }
-    let mut tall = rt.node_local(r64);
-    tall.h = 40.0;
-    set_local_override(&mut overrides, &mut nodes[r64], tall);
-    nodes[r65].id = NodeId(999_999);
-    let mut renamed = rt.node_local(r65);
-    renamed.w = 820.0;
-    set_local_override(&mut overrides, &mut nodes[r65], renamed);
 
     // Dirty rows (opacity-only and frame-animating) plus an entering row staying in place.
     rt.core_mut()
@@ -850,84 +846,84 @@ fn deferred_offscreen_width_only_sparse_dirty_entering_and_clean_parity() {
     assert_eq!(rt.core().scene.phase(r62_id), Some(Phase::Entering));
     assert_eq!(rt.core().scene.phase(r62_child_id), Some(Phase::Present));
 
-    let mut entering = HashSet::default();
-    entering.insert(r62_id);
-    let core = rt.core();
-    let culls = core.commit.eager_scroll_cull.viewports();
-    assert!(
-        culls[0]
-            .unpinned_offscreen_run_at(&nodes, r59)
-            .is_some_and(|(s, e)| s <= r59 && e >= r66)
-    );
-    let sparse_limit = nodes.len() / 8;
-    assert!(core.scene.store().active_len() > 0 && core.scene.store().active_len() < sparse_limit);
-    assert!(entering.len() < sparse_limit);
-
-    let flying = FlyingIndex::new(&core.motion.flying);
-    let empty_live = HashMap::default();
-    let present = core.tree.present_count();
-    let old_geom = core.tree.prev_geom(&core.commit.layout);
-    let new_geom = NodeGeom::with_overrides(&core.commit.layout, &overrides)
-        .with_origins(&core.tree.root_origins);
-    let span = |start: usize, end: usize| ReusedSpan {
-        new_start: start,
-        old_start: start,
-        len: end - start,
-        same_path: true,
-        moved: false,
-    };
-    let run = |reused: &[ReusedSpan], sparse: bool, assume_present: bool| {
-        let mut out = Vec::new();
-        core.commit.clean_apply_spans_with_summary(
-            &core.tree,
-            &core.scene,
-            &core.motion,
-            &flying,
-            &empty_live,
-            sparse.then_some(&core.commit.apply_scratch.prev_summary),
-            &entering,
-            assume_present,
-            present,
-            culls,
-            &nodes,
-            old_geom,
-            new_geom,
-            reused,
-            true,
-            |_| 0.0,
-            &mut out,
+    {
+        let core = rt.core();
+        let culls = core.commit.eager_scroll_cull.viewports();
+        assert!(
+            culls[0]
+                .unpinned_offscreen_run_at_tree(&core.tree, r59)
+                .is_some_and(|(s, e)| s <= r59 && e >= r66)
         );
-        out
-    };
-    let as_tuples = |s: &[super::memo_reuse::CleanApplySpan]| -> Vec<(usize, usize, usize)> {
-        s.iter()
-            .map(|x| (x.new_start, x.old_start, x.len))
-            .collect()
-    };
-
-    for assume_present in [true, false] {
-        // Multi-sibling span: clean width-only root (r59) and sibling (r63) stay clean;
-        // dirty (r60, r61), entering (r62), height-changed (r64), and mismatched-id (r65) do not.
-        let multi = [span(r59, r66)];
-        let sparse_out = run(&multi, true, assume_present);
-        let dense_out = run(&multi, false, assume_present);
-        assert_eq!(as_tuples(&sparse_out), as_tuples(&dense_out));
-        assert!(is_in_clean_spans(&sparse_out, r59));
-        assert!(is_in_clean_spans(&sparse_out, r63));
-        for blocked in [r60, r61, r62, r64, r65] {
-            assert!(
-                !is_in_clean_spans(&sparse_out, blocked),
-                "row {blocked} must not be clean"
-            );
-        }
-
-        // Single-row spans with dirty, entering, and clean width-only span roots.
-        for (start, end, expect_clean) in [(r60, r61, false), (r62, r63, false), (r63, r64, true)] {
-            let single = [span(start, end)];
-            let sparse_out = run(&single, true, assume_present);
-            let dense_out = run(&single, false, assume_present);
-            assert_eq!(as_tuples(&sparse_out), as_tuples(&dense_out));
-            assert_eq!(is_in_clean_spans(&sparse_out, start), expect_clean);
-        }
+        assert!(
+            culls[0]
+                .unpinned_offscreen_row_ordinals_at(&core.tree, r59)
+                .is_some_and(|(s, e)| s == 59 && e == ROWS)
+        );
+        let sparse_limit = core.tree.live_len() / 8;
+        assert!(core.scene.store().active_len() > 0 && core.scene.store().active_len() < sparse_limit);
     }
+
+    // 1. Width-only resize leaves untouched deferred offscreen rows out of CommitDelta and deferred.
+    rt.set_viewport((820.0, 240.0), 1.0);
+    let mut tx = rt.transaction();
+    tx.relayout = true;
+    let measured = rt.measure(&tx);
+    assert!(measured.delta.inserted.is_empty());
+    assert!(measured.delta.removed.is_empty());
+    for row_slot in [r59, r63] {
+        let tree = &rt.core().tree;
+        let child = tree.first_present_child(row_slot).unwrap();
+        assert!(tree.node(child).deferred_offscreen() && tree.node(child).text_layout().is_none());
+        assert!((measured.geom(tree).local_tree(tree, row_slot).w - 820.0).abs() < 0.01);
+    }
+    rt.core_mut().discard_measured(measured);
+    rt.frame(DT);
+    assert!((rt.node_local(idx_of(&rt, "r59")).w - 820.0).abs() < 0.01);
+    let r60_op = rt
+        .core()
+        .scene
+        .store()
+        .target(r60_id, prop::OPACITY)
+        .or_else(|| rt.core().scene.get(r60_id, prop::OPACITY));
+    assert_eq!(r60_op, Some(1.0), "dirty offscreen opacity row must be reconciled");
+    let r61_frame = rt
+        .core()
+        .scene
+        .store()
+        .target(r61_id, prop::FRAME)
+        .or_else(|| rt.core().scene.get(r61_id, prop::FRAME))
+        .unwrap();
+    assert!(
+        (r61_frame.w - 820.0).abs() < 0.01 && (r61_frame.y - r61_rect.y).abs() < 0.01,
+        "dirty offscreen frame row must be reconciled: {r61_frame:?}"
+    );
+    assert!(rt.core().scene.contains(r62_id));
+
+    // 2. Height change on r64 and key rename on r65 enter CommitDelta while r59/r63 stay clean.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tall_64 = true;
+        s.rename_65 = true;
+    });
+    let mut tx = rt.transaction();
+    tx.instant();
+    let measured = rt.measure(&tx);
+    let r65_new = idx_of(&rt, "r65-renamed");
+    assert_ne!(rt.core().tree.node(r65_new).id, r65_id);
+    assert!(measured.delta.updated.contains(&r64) || measured.delta.inserted.contains(&r64));
+    assert!(
+        measured.delta.inserted.contains(&r65_new) || measured.delta.updated.contains(&r65_new)
+    );
+    for clean_slot in [r59, r63] {
+        assert!(!measured.delta.updated.contains(&clean_slot));
+        assert!(!measured.delta.inserted.contains(&clean_slot));
+        let tree = &rt.core().tree;
+        let child = tree.first_present_child(clean_slot).unwrap();
+        assert!(tree.node(child).deferred_offscreen());
+    }
+    rt.core_mut().discard_measured(measured);
+    rt.frame(DT);
+    assert!((rt.node_local(idx_of(&rt, "r64")).h - 40.0).abs() < 0.01);
+    assert!(rt.core().tree.find_slot(|n| n.key.as_deref() == Some("r65")).is_none());
+    assert!(rt.core().tree.find_slot(|n| n.key.as_deref() == Some("r65-renamed")).is_some());
 }

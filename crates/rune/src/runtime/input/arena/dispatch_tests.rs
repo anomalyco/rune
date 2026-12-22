@@ -21,8 +21,7 @@ fn approx(a: f32, b: f32) -> bool {
 fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
     let id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("scroll node exists")
         .id;

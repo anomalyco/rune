@@ -558,14 +558,14 @@ impl KeptLists {
 }
 
 impl types::TreeState {
-    /// Returns the cached `NodeLists` in O(1) when they already match `self.nodes` as of `commit`.
+    /// Returns the cached `NodeLists` in O(1) when they already match this tree as of `commit`.
     #[inline]
     #[doc(hidden)] pub fn fresh_node_lists(&self, commit: u64) -> Option<&NodeLists> {
         let made = MadeFrom {
             commit,
             nodes_gen: self.nodes_gen(),
-            len: self.nodes.len(),
-            at: self.nodes.as_ptr(),
+            len: self.live_len(),
+            at: self.slots_slice().as_ptr(),
         };
         (self.lists.made == Some(made))
             .then_some(self.lists.lists.as_deref())
@@ -575,97 +575,66 @@ impl types::TreeState {
     /// Returns the cached `NodeLists` and its `nodes_gen` in O(1) when they match the current tree.
     #[inline]
     #[doc(hidden)] pub fn fresh_node_lists_with_gen(&self) -> Option<(Rc<NodeLists>, u64)> {
-        if self.nodes.is_empty() {
+        if self.is_empty() {
             return None;
         }
         let made = self.lists.made?;
         (made.nodes_gen == self.nodes_gen()
-            && made.len == self.nodes.len()
-            && made.at == self.nodes.as_ptr())
+            && made.len == self.live_len()
+            && made.at == self.slots_slice().as_ptr())
         .then(|| self.lists.lists.as_ref().map(|rc| (Rc::clone(rc), made.nodes_gen)))
         .flatten()
     }
 
-    /// The lists of `self.nodes` as of `commit`, made again when the nodes changed.
+    /// The lists of this tree as of `commit`, made again when the nodes changed.
     #[doc(hidden)] pub fn node_lists(&mut self, commit: u64) -> Rc<NodeLists> {
         let made = MadeFrom {
             commit,
             nodes_gen: self.nodes_gen(),
-            len: self.nodes.len(),
-            at: self.nodes.as_ptr(),
+            len: self.live_len(),
+            at: self.slots_slice().as_ptr(),
         };
-        let kept = &mut self.lists;
-        let fresh = kept.made == Some(made);
+        let fresh = self.lists.made == Some(made);
         if !fresh {
             // Drop any Weak handle before `Rc::get_mut` so unique lists reuse capacity in place.
-            unregister_fresh(kept.made.take());
-            let lists = kept.lists.get_or_insert_with(Rc::default);
-            match Rc::get_mut(lists) {
-                Some(lists) => lists.fill(&self.nodes),
-                None => *lists = Rc::new(NodeLists::of(&self.nodes)),
+            unregister_fresh(self.lists.made.take());
+            let mut out_rc = self.lists.lists.take().unwrap_or_default();
+            match Rc::get_mut(&mut out_rc) {
+                Some(lists) => lists.fill_tree(self),
+                None => out_rc = Rc::new(NodeLists::of_tree(self)),
             }
-            kept.made = Some(made);
-            register_fresh(made, lists);
+            register_fresh(made, &out_rc);
+            #[cfg(any(test, feature = "test-helpers"))]
+            assert!(
+                out_rc.describe_tree(self),
+                "the kept node lists are out of step with the nodes"
+            );
+            self.lists.made = Some(made);
+            self.lists.lists = Some(out_rc);
         }
-        let lists = kept.lists.get_or_insert_with(Rc::default);
+        let lists = self.lists.lists.get_or_insert_with(Rc::default);
         #[cfg(any(test, feature = "test-helpers"))]
-        assert!(
-            lists.describe(&self.nodes),
-            "the kept node lists are out of step with the nodes"
-        );
+        let cloned = Rc::clone(lists);
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            assert!(
+                cloned.describe_tree(self),
+                "the kept node lists are out of step with the nodes"
+            );
+            return cloned;
+        }
+        #[cfg(not(any(test, feature = "test-helpers")))]
         Rc::clone(lists)
     }
 
-    /// Installs `NodeLists` for `self.nodes` as of `commit` from a pre-scanned `present` summary
-    /// covering `0..present_len`, scanning only any exiting tail nodes in `present_len..nodes.len()`
-    /// and stamping the cache so `node_lists(commit)` hits in O(1).
-    #[doc(hidden)] pub fn install_node_lists(
-        &mut self,
-        commit: u64,
-        present: &NodeLists,
-        present_len: usize,
-    ) {
-        let made = MadeFrom {
-            commit,
-            nodes_gen: self.nodes_gen(),
-            len: self.nodes.len(),
-            at: self.nodes.as_ptr(),
-        };
-        // Drop any Weak handle before `Rc::get_mut` so unique lists reuse capacity in place.
-        unregister_fresh(self.lists.made.take());
-        let lists = self.lists.lists.get_or_insert_with(Rc::default);
-        let tail = &self.nodes[present_len..];
-        let populate = |out: &mut NodeLists| {
-            out.copy_from(present);
-            for (offset, n) in tail.iter().enumerate() {
-                out.push_node(present_len + offset, n);
-            }
-        };
-        match Rc::get_mut(lists) {
-            Some(out) => populate(out),
-            None => {
-                let mut out = NodeLists::default();
-                populate(&mut out);
-                *lists = Rc::new(out);
-            }
-        }
-        self.lists.made = Some(made);
-        register_fresh(made, lists);
-        #[cfg(any(test, feature = "test-helpers"))]
-        assert!(
-            lists.describe(&self.nodes),
-            "the incrementally installed node lists are out of step with the nodes"
-        );
-    }
-
-    /// Sparse-slot counterpart of [`Self::install_node_lists`] appending live exiting slots from
-    /// [`Self::exiting_slots`] onto a pre-scanned `present` summary.
+    /// Installs `NodeLists` for this tree as of `commit` from a pre-scanned `present` summary,
+    /// appending live exiting slots from [`Self::exiting_slots`].
     #[doc(hidden)] pub fn install_node_lists_tree(&mut self, commit: u64, present: &NodeLists) {
         let made = MadeFrom {
             commit,
             nodes_gen: self.nodes_gen(),
             len: self.live_len(),
-            at: self.nodes.as_ptr(),
+            at: self.slots_slice().as_ptr(),
         };
         unregister_fresh(self.lists.made.take());
         let mut out_rc = self.lists.lists.take().unwrap_or_default();

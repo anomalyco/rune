@@ -650,8 +650,7 @@ fn trailing_on_last_line_works_under_custom_text_measurer() {
         let node = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing node {key}"));
         assert!(
@@ -769,8 +768,7 @@ fn clamped_and_truncated_rtl_last_line_places_trailing_below_under_custom_measur
         let node = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing node {key}"));
         assert!(

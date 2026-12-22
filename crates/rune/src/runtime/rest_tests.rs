@@ -46,7 +46,7 @@ fn runtime_rest_shrinks_retained_tables_prunes_exited_paths_and_preserves_paint_
     rt.rest();
     assert!(rt.tree.path_ids.len() <= 16, "exited paths pruned: {}", rt.tree.path_ids.len());
     assert!(rt.tree.slots_capacity_for_test() <= 128, "nodes capacity shrank: {}", rt.tree.slots_capacity_for_test());
-    assert!(rt.tree.spare_nodes.capacity() <= 128, "spare_nodes shrank: {}", rt.tree.spare_nodes.capacity());
+    assert!(rt.commit.spare_tree.is_none(), "spare_tree freed on rest");
     assert!(rt.paint.inh_scratch.capacity() <= 128, "inh_scratch shrank: {}", rt.paint.inh_scratch.capacity());
     assert!(rt.text.cached_layout_count() <= 2, "only start-page layout kept: {}", rt.text.cached_layout_count());
 
@@ -400,7 +400,7 @@ fn hidden_rest_drops_pill_inline_image_closures_across_tree_spare_memo_and_virtu
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    // Unmount `spare_px` in a second commit so its old `Node` lands in `spare_nodes`, then drop all on hide+rest.
+    // Unmount `spare_px` in a second commit so its old `Node` is replaced and retired, then drop all on hide+rest.
     rt.update(|s, tx| {
         s.spare_px = None;
         s.tick += 1;
@@ -899,7 +899,7 @@ fn release_hidden_frees_atlas_text_layout_and_paint_caches_and_rebuilds_cleanly(
     assert_ne!(rt.text.text_epoch(), prev_epoch, "shaped epoch bumped for clean rebuild");
     assert!(rt.tree.iter_nodes().all(|n| n.text_layout().is_none()), "node-held Rc<TextLayout> dropped");
     assert_eq!(rt.tree.iter_nodes().map(|n| n.id).collect::<Vec<_>>(), prev_node_ids, "node IDs preserved");
-    assert_eq!(rt.tree.spare_nodes.capacity(), 0, "spare_nodes freed");
+    assert!(rt.commit.spare_tree.is_none(), "spare_tree freed");
     assert_eq!(rt.commit.layout.live_count(), 0, "layout store cleared");
     assert_eq!(rt.commit.layout.storage_stats().slot_capacity, 0, "layout store capacity freed");
     assert_eq!(rt.instances.capacity(), 0, "instances buffer freed");

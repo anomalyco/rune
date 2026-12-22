@@ -39,17 +39,17 @@ fn assert_retained_input_parity<S: 'static>(
     let iso_tree = &rt_iso.core().tree;
     let full_tree = &rt_full.core().tree;
     assert_eq!(iso_tree.live_len(), full_tree.live_len(), "{label}: node count mismatch");
-    for (i, (a, b)) in iso_tree.iter_nodes().zip(full_tree.iter_nodes()).enumerate() {
+    for (i, ((ia, a), (ib, b))) in iso_tree.walk_nodes().zip(full_tree.walk_nodes()).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "{label}: path at {i}");
         assert_eq!(
-            { let l = rt_iso.node_local(i); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
-            { let l = rt_full.node_local(i); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
+            { let l = rt_iso.node_local(ia); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
+            { let l = rt_full.node_local(ib); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
             "{label}: local rect at {i} ({:?})",
             a.path.as_str(),
         );
         assert_eq!(
-            rt_iso.node_target(i).map(f32::to_bits),
-            rt_full.node_target(i).map(f32::to_bits),
+            rt_iso.node_target(ia).map(f32::to_bits),
+            rt_full.node_target(ib).map(f32::to_bits),
             "{label}: target rect at {i} ({:?})",
             a.path.as_str(),
         );

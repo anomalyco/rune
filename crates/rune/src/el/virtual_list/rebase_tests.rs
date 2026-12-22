@@ -559,8 +559,7 @@ fn rebased_unseen_presence_marks_entering_visible_row_as_seen() {
     let fresh_node = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("fresh"))
         .expect("fresh row mounted");
     assert_eq!(

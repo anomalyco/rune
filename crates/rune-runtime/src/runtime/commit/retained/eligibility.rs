@@ -1,12 +1,9 @@
-//! Subtree eligibility checks, bounds comparisons, and input-preserving node moves for
-//! isolated [`RetainedRegion`](crate::RetainedRegion) splices.
-
-use std::ops::Range;
+//! Subtree eligibility checks and bounds comparisons for isolated
+//! [`RetainedRegion`](crate::RetainedRegion) splices.
 
 use crate::el::ElFlags;
 use crate::memo::retained::{EnvStamp, RetainedFallbackReason};
 
-use super::solve::UntouchedScan;
 use super::*;
 
 /// Tolerance (in logical view points) for fixed-footprint layout equality checks.
@@ -43,17 +40,22 @@ const BOUNDS_EPS: f32 = 1e-4;
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Whether `nodes[idx]` has an enclosing `.scroll()` viewport strictly inside `container_idx`.
-#[doc(hidden)] pub fn has_interior_scrollport(nodes: &[Node], container_idx: usize, idx: usize) -> bool {
-    let mut cur = nodes[idx].parent();
+/// Whether `slot` has an enclosing `.scroll()` viewport strictly inside `container_slot`.
+#[doc(hidden)] pub fn has_interior_scrollport(tree: &types::TreeState, container_slot: usize, slot: usize) -> bool {
+    let mut cur = tree.parent_of(slot);
+    let mut limit = tree.live_len();
     while let Some(p) = cur {
-        if p <= container_idx {
+        if p == container_slot || limit == 0 {
             return false;
         }
-        if nodes[p].scroll.is_some() {
+        let Some(pn) = tree.get_node(p) else {
+            return false;
+        };
+        if pn.scroll.is_some() {
             return true;
         }
-        cur = nodes[p].parent();
+        cur = pn.parent();
+        limit -= 1;
     }
     false
 }
@@ -302,178 +304,6 @@ fn el_splice_blocker_inner(
     key_diagnostics.record_duplicates(duplicates);
 }
 
-/// Whether `n` is a plain, in-flow, keyed leaf candidate whose adjacent siblings may be moved
-/// together as one `same_path`, `moved` [`memo_reuse::ReusedSpan`] during an isolated retained
-/// splice (matching `plain_reuse`'s grouping invariants).
-#[inline]
-fn is_coalesceable_keyed_leaf(n: &Node) -> bool {
-    n.in_flow()
-        && !n.is_moved_stub()
-        && !n.has_table_overflow()
-        && n.id != NodeId(0)
-        && n.key.is_some()
-        && n.cold.get().is_none()
-        && n.text().is_none()
-        && n.handlers.is_empty()
-        && n.vis.cold.is_empty()
-        && n.flow() == crate::el::Flow::Ltr
-        && n.in_row() == RowLayout::Free
-        && !n.virtual_list()
-        && !n.virtual_items()
-        && !n.virtual_mount()
-        && !n.hidden()
-        && !n.in_secure()
-        && !n.deferred_offscreen()
-        && !n.ime_cursor()
-        && !n.directed()
-        && !n.streaming()
-        && !n.whole()
-        && n.pin() == crate::el::Pin::Flowing
-        && !n.collapsing()
-        && !n.width_leads()
-        && !n.animated_changes()
-        && !n.selection_group()
-        && n.vis_flags == crate::el::VisualFlags::default()
-}
-
-/// Extends a single-node leaf at `old_idx` (whose parent is `old_parent`) into a maximal
-/// contiguous run of plain, in-flow, keyed leaf siblings strictly before `limit` that share
-/// `old_parent`, stopping at spine ancestors, unkeyed or out-of-flow nodes, handlers, text, cold
-/// metadata, cold visuals, nested subtrees, and unsupported parents via `plain_reuse`'s parent
-/// predicates.
-///
-/// Callers should check `old_nodes[old_idx].in_flow()` before calling so out-of-flow sibling runs
-/// skip the helper. Caller guarantees `old_idx < limit <= old_nodes.len()`, `!on_spine[old_idx]`,
-/// `old_nodes[old_idx]` is a leaf with `parent() == Some(old_parent)`, and no dirty `SplicePlan`
-/// lies in `old_idx..limit`.
-#[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn extend_coalesceable_keyed_leaf_run(
-    old_nodes: &[Node],
-    nodes: &[Node],
-    old_to_new: &[u32],
-    on_spine: &[bool],
-    taffy: &LayoutEngine,
-    old_idx: usize,
-    old_parent: usize,
-    limit: usize,
-) -> usize {
-    let mut end = old_idx + 1;
-    if end >= limit || old_parent >= old_idx {
-        return end;
-    }
-    let Some(&new_parent) = old_to_new.get(old_parent) else {
-        return end;
-    };
-    if new_parent == u32::MAX {
-        return end;
-    }
-    let Some(parent_node) = nodes.get(new_parent as usize) else {
-        return end;
-    };
-    if !flatten::plain_reuse::is_plain_reuse_parent(parent_node)
-        || !flatten::plain_reuse::can_coalesce_keyed_parent(parent_node, taffy)
-        || !is_coalesceable_keyed_leaf(&old_nodes[old_idx])
-    {
-        return end;
-    }
-    let old_len = old_nodes.len();
-    while end < limit {
-        if on_spine[end] {
-            break;
-        }
-        let cand = &old_nodes[end];
-        if cand.parent() != Some(old_parent) || !is_coalesceable_keyed_leaf(cand) {
-            break;
-        }
-        if end + 1 < old_len && old_nodes[end + 1].parent().is_some_and(|p| p >= end) {
-            break;
-        }
-        end += 1;
-    }
-    end
-}
-
-/// Moves `range` out of `old_nodes` into `nodes`, cloning only `input.is_some()` slots so
-/// `sync_requested_focus`, IME composition, and `apply` keep access to the prior commit's
-/// `old.input` (matching `memo_reuse::reuse_flattened_slice`). Preserves `local`, `target`, and
-/// inset so the subtree-layout splice path avoids zeroing and re-copying untouched nodes (the cold
-/// `Measurement::solve` fallback clears them before re-placement).
-#[doc(hidden)] pub fn move_slice_preserving_inputs(
-    old_nodes: &mut [Node],
-    range: Range<usize>,
-    nodes: &mut Vec<Node>,
-    old_to_new: &mut [u32],
-    taffy: &mut LayoutEngine,
-    reused: &mut Vec<memo_reuse::ReusedSpan>,
-    mut scan: Option<&mut UntouchedScan>,
-) {
-    if range.is_empty() {
-        return;
-    }
-    let start = range.start;
-    let len = range.len();
-    let new_start = nodes.len();
-    taffy.reuse_slots_iter(
-        old_nodes[start..start + len].iter().map(|n| n.taffy),
-        new_start as u32,
-    );
-    let mut has_input = false;
-    for (k, old_idx) in range.enumerate() {
-        let new_idx = new_start + k;
-        old_to_new[old_idx] = new_idx as u32;
-        let slot = &mut old_nodes[old_idx];
-        let old_parent = slot.parent();
-        let n = if slot.input.is_some() {
-            has_input = true;
-            let keep_paragraphs =
-                matches!(slot.text_layout(), Some(crate::text::TextLayout::Paragraphs(_)));
-            let mut copy = slot.clone();
-            if !keep_paragraphs {
-                copy.set_text_layout(None);
-            }
-            copy.set_elided(None);
-            copy.clear_tabular_layout();
-            copy.epoch = crate::runtime::paint::state::next_epoch();
-            copy.clear_commit_marks();
-            copy.set_scale_track(false);
-            copy.set_group_fade(false);
-            copy.set_virtual_mount(false);
-            copy.set_parent(old_parent.map(|p| old_to_new[p] as usize));
-            copy.clear_run_layout();
-            copy
-        } else {
-            let mut moved = if slot.has_table_overflow() {
-                has_input = true;
-                Node::clone_moved(slot)
-            } else {
-                Node::take_moved(slot)
-            };
-            moved.set_scale_track(false);
-            moved.set_group_fade(false);
-            moved.set_virtual_mount(false);
-            moved.set_parent(old_parent.map(|p| old_to_new[p] as usize));
-            moved
-        };
-        let drop_scan = if let Some(active_scan) = scan.as_deref_mut() {
-            active_scan.record(&n, new_idx);
-            active_scan.has_external_dep
-        } else {
-            false
-        };
-        if drop_scan {
-            scan = None;
-        }
-        nodes.push(n);
-    }
-    reused.push(memo_reuse::ReusedSpan {
-        new_start,
-        old_start: start,
-        len,
-        same_path: true,
-        moved: !has_input,
-    });
-}
-
 impl RuntimeCore {
     #[doc(hidden)] pub fn retained_env_stamp(&self) -> EnvStamp {
         let [leading, trailing, height, top] =
@@ -528,7 +358,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     fn retained_global_blocker_cold(&self, tx: &Tx) -> Option<RetainedFallbackReason> {
-        if self.commit.commits == 0 || self.tree.nodes.is_empty() {
+        if self.commit.commits == 0 || self.tree.is_empty() || self.tree.root_slot().is_none() {
             return Some(RetainedFallbackReason::GlobalBlocked);
         }
         if tx.commit.lands()
@@ -555,7 +385,7 @@ impl RuntimeCore {
         {
             return Some(RetainedFallbackReason::FocusOrIme);
         }
-        if self.commit.layout.live_count() != self.tree.nodes.len() {
+        if self.tree.has_exiting() || self.commit.layout.live_count() != self.tree.live_len() {
             return Some(RetainedFallbackReason::ExitingNodesActive);
         }
         if self.commit.reuse.read_moved {

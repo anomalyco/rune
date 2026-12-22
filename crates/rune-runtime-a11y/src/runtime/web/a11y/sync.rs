@@ -319,82 +319,93 @@ impl WebA11ySyncHelpers for RuntimeCore {
         events::tree_cache_stamp(self)
     }
 
-    /// Refreshes `mirror.positioned_nodes`, `mirror.loop_nodes`, and `mirror.live_spatial_nodes`
-    /// when the committed node slice changes, skipping `box_clean` reused spans from
-    /// `compose_web_spans_into` so incremental commits stay `O(dirty)`. Also observes direct
-    /// zero-spring spatial scene mutations by advancing `mirror.spatial_rev` whenever any touched
-    /// track is spatial.
+    /// Refreshes `mirror.positioned_nodes`, `mirror.loop_nodes`, `mirror.live_spatial_nodes`, and
+    /// `mirror.live_region_nodes` when the committed tree stamp changes, updating only dirty slots
+    /// recorded in `self.commit.a11y_reused` (`A11yDeltaTracker`) so incremental commits stay
+    /// `O(|dirty|)`. Also observes direct zero-spring spatial scene mutations by advancing
+    /// `mirror.spatial_rev` whenever any touched track is spatial.
     fn refresh_mirror_caches(&self, mirror: &mut A11yMirror) {
         let stamp = self.tree_cache_stamp();
         if mirror.positioned_nodes_stamp != Some(stamp) {
             let slot_cap = self.tree.slot_cap();
             let has_loops = !self.motion.loops_is_empty();
-            let prev_gen = mirror.positioned_nodes_stamp.map(|(_, g, _)| g);
-            let spans = mirror.tree_cache.scratch_node_spans_mut();
-            let has_spans = prev_gen.is_some_and(|pg| {
-                self.commit.a11y_reused.compose_web_spans_into(pg, stamp.1, spans)
-            });
+            let dirty_ok = if let Some((_, pg, prev_live)) = mirror.positioned_nodes_stamp {
+                if pg == stamp.1 && prev_live != stamp.2 {
+                    mirror.tree_cache.dirty.invalidate();
+                    false
+                } else {
+                    mirror.tree_cache.dirty.populate_from_tracker(
+                        &self.commit.a11y_reused,
+                        pg,
+                        stamp.1,
+                        mirror.tree_cache.refresh_slot_cap,
+                        slot_cap,
+                    );
+                    mirror.tree_cache.dirty.is_valid() && mirror.tree_cache.dirty.is_identity()
+                }
+            } else {
+                false
+            };
             #[cfg(any(test, feature = "test-helpers"))]
             let mut scanned = 0usize;
-            if has_spans {
-                let old_pos = std::mem::take(&mut mirror.positioned_nodes);
-                let old_loop = std::mem::take(&mut mirror.loop_nodes);
-                let old_live = std::mem::take(&mut mirror.live_spatial_nodes);
-                let old_lr = std::mem::take(&mut mirror.live_region_nodes);
-                let (mut new_pos, mut new_loop, mut new_live, mut new_lr) =
-                    (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-                let scan_one = |i: usize, np: &mut Vec<usize>, nl: &mut Vec<usize>, nls: &mut Vec<usize>, nlr: &mut Vec<usize>| {
-                    let n = self.tree.node(i);
-                    if !n.is_secure() && n.text_spec().and_then(crate::el::TextSpec::positioned).is_some() {
-                        np.push(i);
-                    }
-                    if has_loops && self.motion.has_loop(n.id) {
-                        nl.push(i);
-                    }
-                    if n.has_live_geometry() {
-                        nls.push(i);
-                    }
-                    if events::is_active_live_region(n) {
-                        nlr.push(i);
-                    }
-                };
-                let mut cur = 0usize;
-                for sp in spans.iter() {
-                    if !sp.box_clean || sp.len == 0 { continue; }
-                    let (ns, os, len) = (sp.new_start as usize, sp.old_start as usize, sp.len as usize);
-                    if ns < cur || ns + len > slot_cap { continue; }
-                    for i in cur..ns {
-                        if !self.tree.is_alive(i) { continue; }
-                        scan_one(i, &mut new_pos, &mut new_loop, &mut new_live, &mut new_lr);
+            if dirty_ok {
+                let (dirty, pos_nodes, loop_nodes, live_nodes, lr_nodes) = (
+                    &mirror.tree_cache.dirty,
+                    &mut mirror.positioned_nodes,
+                    &mut mirror.loop_nodes,
+                    &mut mirror.live_spatial_nodes,
+                    &mut mirror.live_region_nodes,
+                );
+                let all_clean = dirty.is_all_clean();
+                if !all_clean {
+                    pos_nodes.retain(|&i| dirty.is_clean(i) && self.tree.is_alive(i));
+                    live_nodes.retain(|&i| dirty.is_clean(i) && self.tree.is_alive(i));
+                    lr_nodes.retain(|&i| dirty.is_clean(i) && self.tree.is_alive(i));
+                }
+                if has_loops {
+                    loop_nodes.retain(|&i| {
+                        dirty.is_clean(i)
+                            && self.tree.get_node(i).is_some_and(|n| self.motion.has_loop(n.id))
+                    });
+                } else {
+                    loop_nodes.clear();
+                }
+                if !all_clean {
+                    let (pos_base, loop_base, live_base, lr_base) =
+                        (pos_nodes.len(), loop_nodes.len(), live_nodes.len(), lr_nodes.len());
+                    dirty.for_each_dirty_slot(false, false, |i| {
+                        if !self.tree.is_alive(i) { return; }
+                        let n = self.tree.node(i);
+                        if !n.is_secure()
+                            && n.text_spec().and_then(crate::el::TextSpec::positioned).is_some()
+                        {
+                            pos_nodes.push(i);
+                        }
+                        if has_loops && self.motion.has_loop(n.id) {
+                            loop_nodes.push(i);
+                        }
+                        if n.has_live_geometry() {
+                            live_nodes.push(i);
+                        }
+                        if events::is_active_live_region(n) {
+                            lr_nodes.push(i);
+                        }
                         #[cfg(any(test, feature = "test-helpers"))] { scanned += 1; }
-                    }
-                    copy_reused_indices(&old_pos, os, os + len, ns, &mut new_pos, |ni| self.tree.is_alive(ni));
-                    if has_loops {
-                        copy_reused_indices(&old_loop, os, os + len, ns, &mut new_loop, |ni| {
-                            self.tree.get_node(ni).is_some_and(|n| self.motion.has_loop(n.id))
-                        });
-                    }
-                    copy_reused_indices(&old_live, os, os + len, ns, &mut new_live, |ni| self.tree.is_alive(ni));
-                    copy_reused_indices(&old_lr, os, os + len, ns, &mut new_lr, |ni| self.tree.is_alive(ni));
-                    cur = ns + len;
+                    });
+                    merge_sorted_tail(pos_nodes, pos_base);
+                    merge_sorted_tail(loop_nodes, loop_base);
+                    merge_sorted_tail(live_nodes, live_base);
+                    merge_sorted_tail(lr_nodes, lr_base);
                 }
-                for i in cur..slot_cap {
-                    if !self.tree.is_alive(i) { continue; }
-                    scan_one(i, &mut new_pos, &mut new_loop, &mut new_live, &mut new_lr);
-                    #[cfg(any(test, feature = "test-helpers"))] { scanned += 1; }
-                }
-                mirror.positioned_nodes = new_pos;
-                mirror.loop_nodes = new_loop;
-                mirror.live_spatial_nodes = new_live;
-                mirror.live_region_nodes = new_lr;
             } else {
                 mirror.positioned_nodes.clear();
                 mirror.loop_nodes.clear();
                 mirror.live_spatial_nodes.clear();
                 mirror.live_region_nodes.clear();
-                super::helpers::core_for_each_preorder_all(self, |i| {
-                    let n = self.tree.node(i);
-                    if !n.is_secure() && n.text_spec().and_then(crate::el::TextSpec::positioned).is_some() {
+                for (i, n) in self.tree.walk_nodes() {
+                    if !n.is_secure()
+                        && n.text_spec().and_then(crate::el::TextSpec::positioned).is_some()
+                    {
                         mirror.positioned_nodes.push(i);
                     }
                     if has_loops && self.motion.has_loop(n.id) {
@@ -406,9 +417,20 @@ impl WebA11ySyncHelpers for RuntimeCore {
                     if events::is_active_live_region(n) {
                         mirror.live_region_nodes.push(i);
                     }
-                });
+                }
+                for list in [
+                    &mut mirror.positioned_nodes,
+                    &mut mirror.loop_nodes,
+                    &mut mirror.live_spatial_nodes,
+                    &mut mirror.live_region_nodes,
+                ] {
+                    if !list.windows(2).all(|w| w[0] < w[1]) {
+                        rune_core::sort::sort_usize(list);
+                    }
+                }
                 #[cfg(any(test, feature = "test-helpers"))] { scanned = self.tree.live_len(); }
             }
+            mirror.tree_cache.refresh_slot_cap = slot_cap;
             mirror.positioned_nodes_stamp = Some(stamp);
             #[cfg(any(test, feature = "test-helpers"))] { mirror.last_refresh_scanned = scanned; }
         } else {
@@ -619,20 +641,15 @@ impl WebA11ySyncHelpers for RuntimeCore {
 }
 
 #[inline]
-fn copy_reused_indices(
-    old: &[usize],
-    old_start: usize,
-    old_end: usize,
-    new_start: usize,
-    out: &mut Vec<usize>,
-    mut keep: impl FnMut(usize) -> bool,
-) {
-    if old.is_empty() { return; }
-    let mut k = old.partition_point(|&oi| oi < old_start);
-    while let Some(&oi) = old.get(k) && oi < old_end {
-        let ni = new_start + (oi - old_start);
-        if keep(ni) { out.push(ni); }
-        k += 1;
+fn merge_sorted_tail(v: &mut Vec<usize>, tail_start: usize) {
+    if tail_start > 0 && tail_start < v.len() && v[tail_start - 1] > v[tail_start] {
+        if tail_start + 1 == v.len() {
+            let val = v[tail_start];
+            let pos = v[..tail_start].partition_point(|&x| x < val);
+            v[pos..=tail_start].rotate_right(1);
+        } else {
+            rune_core::sort::sort_usize(v);
+        }
     }
 }
 

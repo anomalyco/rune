@@ -10,6 +10,15 @@ use crate::runtime::rest::shrink_vec;
 
 const DELTA_TRIM_FLOOR: usize = 64;
 const UNDO_TRIM_FLOOR: usize = 32;
+const OVERSIZED_CAP: usize = 4096;
+
+#[inline(always)]
+fn clear_shrink_oversized<T>(v: &mut Vec<T>, floor: usize) {
+    v.clear();
+    if v.capacity() > OVERSIZED_CAP {
+        v.shrink_to(floor);
+    }
+}
 
 /// Slots touched during a single in-place commit pass (`O(|dirty|)`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -28,12 +37,12 @@ impl CommitDelta {
     #[inline]
     #[doc(hidden)]
     pub fn clear(&mut self) {
-        self.inserted.clear();
-        self.updated.clear();
-        self.removed.clear();
-        self.topo_changed.clear();
-        self.parked.clear();
-        self.unparked.clear();
+        clear_shrink_oversized(&mut self.inserted, DELTA_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.updated, DELTA_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.removed, DELTA_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.topo_changed, DELTA_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.parked, DELTA_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.unparked, DELTA_TRIM_FLOOR);
     }
 
     /// Returns `true` when no slot was recorded in any delta list.
@@ -85,6 +94,9 @@ impl CommitDelta {
 pub struct CommitUndo {
     #[doc(hidden)] pub inserted: Vec<NodeSlot>,
     #[doc(hidden)] pub updated_nodes: Vec<(NodeSlot, Node)>,
+    /// Prior `NodeFlags::EPOCH_IGNORE` (`REBUILT | REPAINTED | VIRTUAL_MOUNT`) bits for
+    /// flag-only reused-slot updates, avoiding full `Node` clones.
+    #[doc(hidden)] pub commit_flags: Vec<(NodeSlot, u32)>,
     #[doc(hidden)] pub removed: Vec<(NodeSlot, Node, SlotTopo, [f32; 2], bool)>,
     #[doc(hidden)] pub topo: Vec<(NodeSlot, SlotTopo)>,
     #[doc(hidden)] pub origins: Vec<(NodeSlot, [f32; 2])>,
@@ -149,6 +161,13 @@ impl CommitUndo {
         self.updated_nodes.push((slot, prev));
     }
 
+    /// Records a slot's prior `NodeFlags::EPOCH_IGNORE` bits without cloning `Node`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn record_commit_flags(&mut self, slot: NodeSlot, prev_bits: u32) {
+        self.commit_flags.push((slot, prev_bits));
+    }
+
     /// Records a removed slot's prior payload, topology links, origin, and exiting flag.
     #[inline]
     #[doc(hidden)]
@@ -203,15 +222,16 @@ impl CommitUndo {
     #[inline]
     #[doc(hidden)]
     pub fn clear(&mut self) {
-        self.inserted.clear();
-        self.updated_nodes.clear();
-        self.removed.clear();
-        self.topo.clear();
-        self.origins.clear();
-        self.overrides.clear();
-        self.exiting_changed.clear();
-        self.index_ops.clear();
-        self.exiting_slots_snapshot.clear();
+        clear_shrink_oversized(&mut self.inserted, UNDO_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.updated_nodes, UNDO_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.commit_flags, UNDO_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.removed, UNDO_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.topo, UNDO_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.origins, UNDO_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.overrides, UNDO_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.exiting_changed, UNDO_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.index_ops, UNDO_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.exiting_slots_snapshot, UNDO_TRIM_FLOOR);
         self.saved_slot_len = 0;
         self.saved_root_slot = None;
         self.saved_app_root = 0;
@@ -229,6 +249,7 @@ impl CommitUndo {
             && !self.saved_exiting_slots
             && self.inserted.is_empty()
             && self.updated_nodes.is_empty()
+            && self.commit_flags.is_empty()
             && self.removed.is_empty()
             && self.topo.is_empty()
             && self.origins.is_empty()
@@ -244,6 +265,7 @@ impl CommitUndo {
     pub fn len(&self) -> usize {
         self.inserted.len()
             + self.updated_nodes.len()
+            + self.commit_flags.len()
             + self.removed.len()
             + self.topo.len()
             + self.origins.len()
@@ -252,12 +274,13 @@ impl CommitUndo {
             + self.index_ops.len()
     }
 
-    /// Inline backing `Vec` capacity in bytes across all eight typed undo lists.
+    /// Inline backing `Vec` capacity in bytes across all typed undo lists.
     #[inline]
     #[doc(hidden)]
     pub fn heap_bytes(&self) -> usize {
         self.inserted.capacity().saturating_mul(size_of::<NodeSlot>())
             .saturating_add(self.updated_nodes.capacity().saturating_mul(size_of::<(NodeSlot, Node)>()))
+            .saturating_add(self.commit_flags.capacity().saturating_mul(size_of::<(NodeSlot, u32)>()))
             .saturating_add(self.removed.capacity().saturating_mul(size_of::<(NodeSlot, Node, SlotTopo, [f32; 2], bool)>()))
             .saturating_add(self.topo.capacity().saturating_mul(size_of::<(NodeSlot, SlotTopo)>()))
             .saturating_add(self.origins.capacity().saturating_mul(size_of::<(NodeSlot, [f32; 2])>()))
@@ -273,6 +296,7 @@ impl CommitUndo {
     pub fn trim(&mut self) {
         shrink_vec(&mut self.inserted, UNDO_TRIM_FLOOR);
         shrink_vec(&mut self.updated_nodes, UNDO_TRIM_FLOOR);
+        shrink_vec(&mut self.commit_flags, UNDO_TRIM_FLOOR);
         shrink_vec(&mut self.removed, UNDO_TRIM_FLOOR);
         shrink_vec(&mut self.topo, UNDO_TRIM_FLOOR);
         shrink_vec(&mut self.origins, UNDO_TRIM_FLOOR);

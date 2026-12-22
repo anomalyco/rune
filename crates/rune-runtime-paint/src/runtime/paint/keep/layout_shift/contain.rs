@@ -346,24 +346,29 @@ pub(super) fn inh_allows_offscreen_opacity(
         })
 }
 
-/// True when every exiting root (capped at 64) sits in `present_len..n_nodes` with no parent
-/// inside `i..end`, proving skipping `i..end` cannot overlap or drop an exiting subtree.
+/// True when every exiting root and tracked exiting slot (capped at 64) is marked exiting,
+/// sits outside `i..end`, and has no parent inside `i`'s subtree, proving skipping `i..end`
+/// cannot overlap or drop an exiting subtree. Fails closed when `tree.exiting_count() > 0`
+/// with an empty `scene.exiting` slice (or vice versa).
 #[inline]
 pub(super) fn exiting_disjoint_from_subtree(
     tree: &types::TreeState,
     exiting: &[NodeId],
-    present_len: usize,
     n_nodes: usize,
     i: usize,
     end: usize,
 ) -> bool {
+    let exiting_count = tree.exiting_count();
     if !tree.is_present(i)
-        || end > present_len
+        || end <= i
+        || end > tree.slot_cap()
         || exiting.is_empty()
+        || exiting_count == 0
         || exiting.len() > MAX_OFFSCREEN_EXITING_ROOTS
+        || exiting_count > MAX_OFFSCREEN_EXITING_ROOTS
         || !tree.topo_is_synced()
         || !tree.node_index.is_synced_len(n_nodes)
-        || tree.present_count() != present_len
+        || tree.present_count().saturating_add(exiting_count) != n_nodes
     {
         return false;
     }
@@ -372,8 +377,17 @@ pub(super) fn exiting_disjoint_from_subtree(
             return false;
         };
         if !tree.is_exiting(ei)
+            || (ei >= i && ei < end)
             || tree.node(ei).id != eid
             || tree.parent_of(ei).is_some_and(|p| tree.contains_descendant(i, p))
+        {
+            return false;
+        }
+    }
+    for es in tree.exiting_slots() {
+        if !tree.is_exiting(es)
+            || (es >= i && es < end)
+            || tree.parent_of(es).is_some_and(|p| tree.contains_descendant(i, p))
         {
             return false;
         }

@@ -42,33 +42,98 @@ pub(super) struct PartialCacheUndo {
 #[derive(Debug, Clone, Default)]
 pub(super) struct FullCommitUndo {
     pub(super) saved_meta_len: usize,
+    pub(super) saved_curr_children_len: usize,
+    pub(super) saved_dead_children: usize,
+    pub(super) saved_mutated_slots_len: usize,
     pub(super) saved_adopted_parked: bool,
     pub(super) state_undo: Vec<(u32, u32)>,
+    pub(super) slot_undo: Vec<PartialSlotUndo>,
+    pub(super) parent_undo: Vec<(u32, u32)>,
+    pub(super) style_undo: Vec<(u32, LayoutStyle)>,
+    pub(super) child_undo: Vec<(u32, u32)>,
+    pub(super) grid_info_undo: Vec<(u64, DetailedLayoutInfo)>,
+    pub(super) uniform_grid_undo: Vec<(u64, UniformGridCache)>,
+    pub(super) deferred_child_frees: Vec<(u32, u32)>,
+    pub(super) popped_child_frees: Vec<(u8, u32)>,
 }
 
 impl FullCommitUndo {
     #[inline]
-    pub(super) fn begin(&mut self, meta_len: usize, adopted_parked: bool) {
+    pub(super) fn begin(
+        &mut self,
+        meta_len: usize,
+        curr_children_len: usize,
+        dead_children: usize,
+        mutated_slots_len: usize,
+        adopted_parked: bool,
+    ) {
         self.saved_meta_len = meta_len;
+        self.saved_curr_children_len = curr_children_len;
+        self.saved_dead_children = dead_children;
+        self.saved_mutated_slots_len = mutated_slots_len;
         self.saved_adopted_parked = adopted_parked;
         self.state_undo.clear();
+        self.slot_undo.clear();
+        self.parent_undo.clear();
+        self.style_undo.clear();
+        self.child_undo.clear();
+        self.grid_info_undo.clear();
+        self.uniform_grid_undo.clear();
+        self.deferred_child_frees.clear();
+        self.popped_child_frees.clear();
     }
 
     #[inline]
     pub(super) fn clear(&mut self) {
+        const OVERSIZED: usize = 4096;
+        #[inline(always)]
+        fn clr<T>(v: &mut Vec<T>, floor: usize) {
+            v.clear();
+            if v.capacity() > OVERSIZED {
+                v.shrink_to(floor);
+            }
+        }
         self.saved_meta_len = 0;
+        self.saved_curr_children_len = 0;
+        self.saved_dead_children = 0;
+        self.saved_mutated_slots_len = 0;
         self.saved_adopted_parked = false;
-        self.state_undo.clear();
+        clr(&mut self.state_undo, 32);
+        clr(&mut self.slot_undo, 64);
+        clr(&mut self.parent_undo, 64);
+        clr(&mut self.style_undo, 32);
+        clr(&mut self.child_undo, 32);
+        clr(&mut self.grid_info_undo, 8);
+        clr(&mut self.uniform_grid_undo, 8);
+        clr(&mut self.deferred_child_frees, 32);
+        clr(&mut self.popped_child_frees, 32);
     }
 
     #[inline]
     pub(super) fn trim(&mut self, idle_rest: bool) {
         shrink_vec(&mut self.state_undo, idle_rest, 32);
+        shrink_vec(&mut self.slot_undo, idle_rest, 64);
+        shrink_vec(&mut self.parent_undo, idle_rest, 64);
+        shrink_vec(&mut self.style_undo, idle_rest, 32);
+        shrink_vec(&mut self.child_undo, idle_rest, 32);
+        shrink_vec(&mut self.grid_info_undo, idle_rest, 8);
+        shrink_vec(&mut self.uniform_grid_undo, idle_rest, 8);
+        shrink_vec(&mut self.deferred_child_frees, idle_rest, 32);
+        shrink_vec(&mut self.popped_child_frees, idle_rest, 32);
     }
 
     #[inline]
     pub(super) fn heap_bytes(&self) -> usize {
-        self.state_undo.capacity() * size_of::<(u32, u32)>()
+        (self.state_undo.capacity()
+            + self.parent_undo.capacity()
+            + self.child_undo.capacity()
+            + self.deferred_child_frees.capacity())
+            * size_of::<(u32, u32)>()
+            + self.slot_undo.capacity() * size_of::<PartialSlotUndo>()
+            + self.style_undo.capacity() * size_of::<(u32, LayoutStyle)>()
+            + self.grid_info_undo.capacity() * size_of::<(u64, DetailedLayoutInfo)>()
+            + self.uniform_grid_undo.capacity() * size_of::<(u64, UniformGridCache)>()
+            + self.popped_child_frees.capacity() * size_of::<(u8, u32)>()
     }
 }
 
@@ -282,6 +347,18 @@ impl LayoutStore {
         }
     }
 
+    #[inline]
+    pub(super) fn record_full_slot_undo(&mut self, s: u32) {
+        let idx = s as usize;
+        self.full_undo.slot_undo.push(PartialSlotUndo {
+            slot: s,
+            node_idx: self.node_idx[idx],
+            meta: self.meta[idx],
+            leaf_hash: self.leaf_hashes[idx],
+            born_commit: self.born_commit[idx],
+        });
+    }
+
     /// Number of abandoned child-slot entries in `curr_children` left behind by partial commits
     /// that changed a slot's child count or unmounted a parent slot.
     #[inline]
@@ -375,6 +452,13 @@ impl LayoutStore {
         }
     }
 
+    /// Returns the raw slot indices scoped into the active partial commit.
+    #[inline]
+    #[doc(hidden)]
+    pub fn partial_scope_slots(&self) -> &[u32] {
+        &self.partial.scope
+    }
+
     /// Commits a partial commit started by [`Self::begin_partial_commit`], freeing any scoped slot
     /// that remained `UNMOUNTED` in `O(|dirty|)` and discarding the undo journal.
     pub fn finish_partial_commit(&mut self) {
@@ -410,6 +494,7 @@ impl LayoutStore {
             }
             self.free.push(s);
         }
+        self.sort_uncommitted_free_desc();
         if !self.partial.deferred_live_slots.is_empty() {
             reserve_quarter_octave(
                 &mut self.curr_live_slots,
@@ -538,7 +623,18 @@ impl LayoutStore {
             self.box_written_slots[word] = prev_bits;
         }
         self.boxes_clean_since_apply = self.partial.saved_boxes_clean;
-        self.prev_boxes.get_mut().truncate(self.partial.saved_prev_boxes_len);
+        {
+            let prev = self.prev_boxes.get_mut();
+            let saved_prev = self.partial.saved_prev_boxes_len.min(prev.len());
+            let saved_meta = self.partial.saved_meta_len.min(self.boxes.len());
+            for &(s, b) in prev[saved_prev..].iter().rev() {
+                let idx = s as usize;
+                if idx < saved_meta {
+                    self.boxes[idx] = b;
+                }
+            }
+            prev.truncate(saved_prev);
+        }
         *self.prev_boxes_sorted_len.get_mut() = self.partial.saved_prev_boxes_sorted_len;
         self.retired_boxes.get_mut().truncate(self.partial.saved_retired_boxes_len);
         *self.retired_boxes_sorted.get_mut() = self.partial.saved_retired_boxes_sorted;

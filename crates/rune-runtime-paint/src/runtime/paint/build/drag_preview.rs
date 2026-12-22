@@ -227,36 +227,42 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
         let scale = self.env.scale;
         let mut taffy = LayoutEngine::new();
         taffy.begin_commit();
-        let (mut nodes, mut tables, mut path_buf, mut path_ids, mut next_id) = (Vec::new(), types::NodeTables::default(), String::new(), HashMap::default(), 1u64);
-        let (empty_index, empty_committed, empty_lists) = (NodeIndex::default(), HashMap::default(), HashMap::default());
+        let mut preview_tree = types::TreeState::new();
+        let (mut delta, mut undo) = Default::default();
+        let (mut path_buf, empty_committed, empty_lists) = (String::new(), HashMap::default(), HashMap::default());
         let mut memo_ctx = memo_reuse::MemoFlattenCtx {
-            old_nodes: &mut [], old_present_len: 0, old_node_index: &empty_index, old_cursor: 0,
             committing: false, committed: &empty_committed, committed_lists: &empty_lists, committed_siblings: None, parked: None, retained: None,
-            pending: Vec::new(), reused: Vec::new(),
-            path_ids: &mut path_ids, next_id: &mut next_id, tables: &mut tables, prev_overrides: None, hidden_boxes: &[],
+            pending: Vec::new(),
             foreground: self.commit.defaults.foreground, live_clock: Some((&self.frame.live_clock, self.clock)), lands: false, missed_virtual_memo: false, frozen_texts: None, frozen_applied: 0,
+            reused_count: 0, scope_parent: None,
         };
         let (root_id, _) = flatten::flatten_with_buf(
             el,
             flatten::Place::root(),
-            &mut flatten::FlattenTarget { path_buf: &mut path_buf, taffy: &mut taffy, nodes: &mut nodes, scale, memo_ctx: &mut memo_ctx },
+            &mut flatten::FlattenTarget { path_buf: &mut path_buf, taffy: &mut taffy, tree: &mut preview_tree, delta: &mut delta, undo: &mut undo, scale, memo_ctx: &mut memo_ctx },
         );
         taffy.finish_flatten();
+        let tables = std::mem::take(&mut preview_tree.tables);
+        let mut topo = std::mem::take(&mut preview_tree.topo);
+        let mut root_origins = std::mem::take(&mut preview_tree.root_origins);
+        let mut local_overrides = std::mem::take(&mut preview_tree.local_overrides);
+        let mut nodes = preview_tree.into_dense_nodes();
+        if topo.len() != nodes.len() { types::rebuild_topo(&nodes, &mut topo); }
 
         let mut solve_room = Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent };
-        let trailing = inline::measure_trailing_children(&mut taffy, &nodes, &tables, &mut self.text, scale);
+        let preview_root = (!nodes.is_empty()).then_some(0);
+        let trailing = inline::measure_trailing_children(&mut taffy, &nodes, &topo, preview_root, &tables, &mut self.text, scale);
         text_layout::compute_layout_with_trailing(&mut taffy, root_id, solve_room, &nodes, &tables, &mut self.text, scale, &trailing);
         if w_auto && self.viewport.0 > 0.0 && taffy.box_layout(root_id).size().width > self.viewport.0 {
             solve_room.width = AvailableSpace::Definite(self.viewport.0);
             text_layout::compute_layout_with_trailing(&mut taffy, root_id, solve_room, &nodes, &tables, &mut self.text, scale, &trailing);
         }
         for _ in 0..3 {
-            if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, &tables, &mut self.text, scale, &trailing, None) { break; }
+            if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, &topo, preview_root, &tables, &mut self.text, scale, &trailing, None) { break; }
             text_layout::compute_layout_with_trailing(&mut taffy, root_id, solve_room, &nodes, &tables, &mut self.text, scale, &trailing);
         }
 
-        let mut root_origins = vec![[0.0; 2]; nodes.len()];
-        let mut local_overrides = HashMap::default();
+        root_origins.resize(nodes.len(), [0.0; 2]);
         let mut node_index = NodeIndex::default();
         node_index.rebuild(nodes.len());
         for i in 0..nodes.len() {
@@ -288,7 +294,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             if nodes[i].text().is_some_and(|t| {
                 !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || !t.cold.line_widgets.is_empty()
             }) {
-                inline::place_inline_children(&mut taffy, &mut self.text, &mut nodes, &tables, &mut local_overrides, &mut root_origins, i, scale);
+                inline::place_inline_children(&mut taffy, &mut self.text, &mut nodes, &topo, &tables, &mut local_overrides, &mut root_origins, i, scale);
             }
         }
 
@@ -485,9 +491,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
     fn paint_prepared_drag_preview(&mut self, prepared: &mut PreparedDragPreview, origin: [f32; 2], s: f32) {
         let n_nodes = prepared.nodes.len();
         let root_inh = self.root_inh();
-        let saved_topo = self.tree.take_topo_for_swap();
-        let saved_nodes = std::mem::replace(&mut self.tree.nodes, std::mem::take(&mut prepared.nodes));
-        self.tree.sync_topo_with_present(n_nodes);
+        let saved = self.tree.swap_in_dense_preview(&mut prepared.nodes);
         let saved_tables = std::mem::replace(&mut self.tree.tables, std::mem::take(&mut prepared.tables));
         let saved_layout = std::mem::replace(&mut self.commit.layout, std::mem::replace(&mut prepared.layout, LayoutEngine::with_capacity(0)));
         let saved_origins = std::mem::replace(&mut self.tree.root_origins, std::mem::take(&mut prepared.root_origins));
@@ -563,8 +567,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
         prepared.root_origins = std::mem::replace(&mut self.tree.root_origins, saved_origins);
         prepared.layout = std::mem::replace(&mut self.commit.layout, saved_layout);
         prepared.tables = std::mem::replace(&mut self.tree.tables, saved_tables);
-        prepared.nodes = std::mem::replace(&mut self.tree.nodes, saved_nodes);
-        self.tree.restore_topo_after_swap(saved_topo);
+        self.tree.restore_after_dense_preview(&mut prepared.nodes, saved);
         self.pointer.app_drag.preview.set_drawn_occluders(drawn_occluders);
     }
 
@@ -575,7 +578,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
         let video_clock = crate::native_surface::Clock::Virtual(self.clock);
         #[cfg(not(feature = "media"))]
         let video_clock = super::finish::VideoClock;
-        let (n_nodes, now, blur_allowed) = (self.tree.nodes.len(), self.t, self.host.blur_allowed());
+        let (n_nodes, now, blur_allowed) = (self.tree.slot_cap(), self.t, self.host.blur_allowed());
         let (mut video_signature, mut glyph_count) = (0u64, 0usize);
         let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
         let (mut layers, mut active_cache): (Vec<(usize, usize, usize)>, Option<ActiveCache>) = (Vec::new(), None);
@@ -594,7 +597,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             };
             let parent_cold = pinh.cold;
             let parent_clip_id = pinh.clip_id;
-            if pinh.anchor_hidden() || super::super::super::commit::inline::is_elided_inline_child(&self.tree.nodes, self.tree.geom(&self.commit.layout), i) {
+            if pinh.anchor_hidden() || super::super::super::commit::inline::is_elided_inline_child_tree(&self.tree, self.tree.geom(&self.commit.layout), i) {
                 pinh.set_anchor_hidden(true);
                 self.paint.inh_scratch[i] = pinh;
                 continue;
@@ -686,7 +689,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
                 pinh_clips.0 = NO_CLIP;
             }
             self.paint.drawn[i] = [screen_r[0] / s, screen_r[1] / s, (screen_r[2] - screen_r[0]) / s, (screen_r[3] - screen_r[1]) / s];
-            self.paint.set_drawn_scale(i, sc, self.tree.nodes.len());
+            self.paint.set_drawn_scale(i, sc, self.tree.slot_cap());
             let radii = p.radius.0.map(|v| v * sc * s);
             let m = filter_margin + 2.0;
             let visible = !node_turn.is_some_and(Turn::is_singular) && clip[2] > clip[0] && clip[3] > clip[1]

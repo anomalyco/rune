@@ -260,10 +260,9 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         }
         let (sub_len, cap) = (k.subtree_len.get(i).copied().unwrap_or(0) as usize, self.tree.slot_cap());
         let end = i.saturating_add(sub_len);
-        if end <= i || end > cap || (sub_len > 1 && !k.cur_dense_preorder) || (tree_order && k.cur_paint_index.saturating_add(sub_len) > n_nodes) { return None; }
-        // Deferred to EG2-PR8b-5: `spatial_offscreen_rounded_tests` mutates `commit.memo.present_len` directly.
-        let (exiting, present_len, order_pos) = (self.scene.exiting(), self.commit.memo.present_len.min(n_nodes), k.cur_paint_index);
-        if (!exiting.is_empty() || present_len < n_nodes) && !super::contain::exiting_disjoint_from_subtree(&self.tree, exiting, present_len, n_nodes, i, end) { return None; }
+        if end <= i || end > cap || (sub_len > 1 && !k.cur_subtree_dense(i, sub_len)) || (tree_order && k.cur_paint_index.saturating_add(sub_len) > n_nodes) { return None; }
+        let (exiting, order_pos) = (self.scene.exiting(), k.cur_paint_index);
+        if (!exiting.is_empty() || self.tree.has_exiting()) && !super::contain::exiting_disjoint_from_subtree(&self.tree, exiting, self.tree.live_len(), i, end) { return None; }
         let (vis_clip, active_vp) = (pinh_clips.1, vp);
         let (store, tree, scan_flags, len, geom) = (self.scene.store(), &self.tree, &k.scan_flags, end - i, self.tree.geom(&self.commit.layout));
         let (has_row_dy_exact, has_row_phase_pt) = (!self.paint.row_dy_exact.is_empty(), !self.paint.row_phase_pt.is_empty());

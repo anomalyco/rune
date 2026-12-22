@@ -220,64 +220,55 @@ impl Node {
     }
 }
 
-/// Drops the text layouts of the last commit's nodes this pass flattened again (`nodes`, laid
-/// out in `taffy`), before measuring, so the layout cache holds the only reference to each and a
-/// width change re-breaks it in place rather than copying it. Nodes that leave keep theirs to
-/// draw their exit. A text that was edited (typed into, streamed onto) tells the cache its old
-/// version's layouts are done; one replaced by unrelated text may be shown again.
+/// Records prior text layout identities, carries eligible paragraph/single-line layouts onto
+/// rebuilt live slots in `delta.inserted ∪ delta.updated`, and marks edited shapes superseded in
+/// `text` before measuring — in `O(|dirty| + |undo|)` time without scanning untouched slots.
+///
+/// Pre-commit nodes are read from the earliest matching entry in `undo.updated_nodes` (then
+/// `undo.removed`), skipping slots that were not alive before the commit. Because `undo` is
+/// borrowed immutably (and retained intact for `rollback_undo` on discard), its saved `Rc` layout
+/// handles are cloned rather than taken until `undo.clear()`. Emits `released_layouts` strictly
+/// sorted by pre-commit slot index.
 #[doc(hidden)] pub fn release_kept_layouts(
-    old: &mut [Node],
-    nodes: &mut [Node],
+    tree: &mut types::TreeState,
+    undo: &mut types::CommitUndo,
+    delta: &types::CommitDelta,
     taffy: &LayoutEngine,
     text: &mut TextSystem,
-    reused: &[memo_reuse::ReusedSpan],
     released_layouts: &mut Vec<(usize, NodeId, apply_scratch::ReleasedLayoutId)>,
 ) {
     released_layouts.clear();
-    let mut sorted_buf = scratch::take_sorted_spans();
-    let ordered = reused.windows(2).all(|w| w[0].old_start <= w[1].old_start);
-    if !ordered {
-        sorted_buf.extend(reused.iter().map(|s| (s.old_start, s.len, s.moved)));
-        rune_core::sort::small_sort_unstable_by(&mut *sorted_buf, |a, b| a.0 < b.0);
+    if (delta.inserted.is_empty() && delta.updated.is_empty())
+        || (undo.updated_nodes.is_empty() && undo.removed.is_empty())
+    {
+        return;
     }
-    let span_len = if ordered { reused.len() } else { sorted_buf.len() };
-    let span_at = |k: usize| if ordered { (reused[k].old_start, reused[k].len, reused[k].moved) } else { sorted_buf[k] };
-    let mut ri = 0usize;
-    let mut oi = 0usize;
-    while oi < old.len() {
-        while ri < span_len && { let (s, l, _) = span_at(ri); s + l <= oi } {
-            ri += 1;
+    let mut scratch = scratch::take_release_scratch();
+    let scratch::ReleaseScratch { touched, inserted, seen } = &mut *scratch;
+    for &s in delta.inserted.iter().chain(&delta.updated) {
+        if tree.is_alive(s) {
+            touched.insert(s);
         }
-        if ri < span_len && { let (s, l, _) = span_at(ri); oi >= s && oi < s + l } {
-            let (start, len, moved) = span_at(ri);
-            let end = (start + len).min(old.len());
-            // Every slot in a `moved` span is already a `Node::moved_stub` with no text layout.
-            if moved {
-                debug_assert!(
-                    old[oi..end].iter().all(|o| o.text_layout().is_none()),
-                    "moved span in release_kept_layouts still held a text_layout"
-                );
-            } else {
-                for o in &mut old[oi..end] {
-                    if o.glide_layout().is_none() { o.set_text_layout(None); }
-                }
-            }
-            oi = end;
-            continue;
+    }
+    if touched.is_empty() {
+        return;
+    }
+    let saved_len = undo.saved_valid.then_some(undo.saved_slot_len);
+    for &s in &undo.inserted {
+        if saved_len.is_none_or(|len| s < len) {
+            inserted.insert(s);
         }
-        let idx = oi;
-        let o = &mut old[idx];
-        oi += 1;
-        if !o.has_text() { continue; }
-        let Some(now_idx) = taffy.mounted_node_index(o.id.0) else { continue };
-        // A wrapped-label transition needs the actual previous break through
-        // apply, even when the cache could otherwise re-break it in place.
-        let laid = if o.glide_layout().is_some() {
-            None
-        } else {
-            o.take_text_layout()
-        };
-        let Some(was) = o.text_spec() else { continue };
+    }
+    let mut visit = |idx: usize, o: &mut Node, from_updated: bool| {
+        if saved_len.is_some_and(|len| idx >= len) || inserted.contains(&idx) || !seen.insert(idx) {
+            return;
+        }
+        if !o.has_text() { return; }
+        let Some(now_idx) = taffy.mounted_node_index(o.id.0) else { return };
+        if !touched.contains(&now_idx) { return; }
+        // A wrapped-label transition needs the actual previous break through apply.
+        let laid = if o.glide_layout().is_some() { None } else { o.text_layout().cloned() };
+        let Some(was) = o.text_spec() else { return };
         match laid {
             Some(TextLayout::Single(ref l)) => {
                 let id = text.layout_id(l).and_then(std::num::NonZeroU64::new);
@@ -289,8 +280,9 @@ impl Node {
             }
             _ => {}
         }
-        let Some(next) = nodes.get_mut(now_idx).filter(|n| n.id == o.id) else { continue };
+        let Some(next) = tree.get_node_mut(now_idx).filter(|n| n.id == o.id) else { return };
         let was_paragraphs = matches!(laid, Some(TextLayout::Paragraphs(_)));
+        let mut drop_undo_para = false;
         // A by-paragraph field lays its next text out from this one, keeping the paragraphs
         // they share; measuring reads it there, and laying the text out replaces it.
         if next.text_layout().is_none()
@@ -298,6 +290,9 @@ impl Node {
             && let Some(l @ TextLayout::Paragraphs(_)) = laid
         {
             next.set_text_layout(Some(l));
+            // Drop the duplicate `Rc<ParagraphLayout>` held in `undo.updated_nodes` so
+            // `leaf_measure` can transfer/trim rows in place; `rollback_undo` carries it back.
+            drop_undo_para = from_updated && now_idx == idx && !o.is_secure();
         } else if can_carry_single_line_across_rebuild(o, was, next, text.text_epoch())
             && let Some(l @ (TextLayout::Single(_) | TextLayout::Custom(_))) = laid
         {
@@ -314,6 +309,18 @@ impl Node {
         {
             text.supersede(shape);
         }
+        if drop_undo_para {
+            drop(o.take_text_layout());
+        }
+    };
+    for (idx, o) in &mut undo.updated_nodes {
+        visit(*idx, o, true);
+    }
+    for (idx, o, _, _, _) in &mut undo.removed {
+        visit(*idx, o, false);
+    }
+    if released_layouts.len() > 1 && !released_layouts.windows(2).all(|w| w[0].0 < w[1].0) {
+        rune_core::sort::small_sort_unstable_by(released_layouts, |a, b| a.0 < b.0);
     }
 }
 
@@ -329,11 +336,13 @@ impl Node {
 
 /// Whether a text node has detached inline, trailing, or line-widget children that
 /// [`inline::place_inline_children`] must position after `place()`.
-#[inline]
+#[inline(always)]
 #[doc(hidden)] pub fn needs_inline_placement(spec: &TextSpec) -> bool {
-    !spec.cold.inline_boxes.is_empty()
-        || spec.cold.trailing_last_line.is_some()
-        || !spec.cold.line_widgets.is_empty()
+    spec.cold.get().is_some_and(|c| {
+        !c.inline_boxes.is_empty()
+            || c.trailing_last_line.is_some()
+            || !c.line_widgets.is_empty()
+    })
 }
 
 /// Whether a text node's layout depends on its box's content width.
@@ -645,7 +654,7 @@ fn can_carry_single_line_across_rebuild(
 #[doc(hidden)] pub type ReleasedTextMap = HashMap<usize, ReleasedText>;
 
 /// Pre-measure settled `ParagraphLayout` ids (`None` when initially waiting) recorded for
-/// `ReusedSpan` nodes whose layout changed during Taffy leaf measurement.
+/// reused nodes (not marked in `CommitDelta`) whose layout changed during Taffy leaf measurement.
 #[doc(hidden)] pub type ChangedParagraphs = Vec<(usize, Option<std::num::NonZeroU64>)>;
 
 /// Whether an input field currently shows a multi-line placeholder whose wrapped height

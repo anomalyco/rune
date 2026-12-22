@@ -12,7 +12,7 @@ use super::super::data::ParkedNestedMeta;
 use super::*;
 
 pub(super) struct NestedMetaCtx<'a> {
-    pub(super) old_nodes: &'a [Node],
+    pub(super) old: types::OldTreeView<'a>,
     pub(super) taffy: &'a LayoutEngine,
     pub(super) virtuals: &'a HashMap<String, VirtualList>,
     pub(super) outer_scroll_path: &'a str,
@@ -20,7 +20,7 @@ pub(super) struct NestedMetaCtx<'a> {
 }
 
 pub(super) struct BuildCtx<'a> {
-    pub(super) old_nodes: &'a [Node],
+    pub(super) old: types::OldTreeView<'a>,
     pub(super) tables: &'a types::NodeTables,
     pub(super) virtuals: &'a HashMap<String, VirtualList>,
     pub(super) outgoing_epoch: u64,
@@ -28,98 +28,239 @@ pub(super) struct BuildCtx<'a> {
 
 #[inline]
 pub(super) fn virtual_deps_gen(v: &VirtualList) -> Option<u64> {
-    v.selection.pins.source()
+    v.selection
+        .pins
+        .source()
         .and_then(|s| s.rebuild())
         .and_then(|r| r.deps.as_ref())
         .map(crate::memo::deferred::Deferred::generation)
 }
 
-#[cold] #[inline(never)]
-fn insert_span_built_ids(
-    all_spans: &[SortedSpan], key: ParkedKey, start: usize, end: usize, out: &mut HashSet<u64>,
-) {
-    if let Some(id) = key.built_id() { out.insert(id); }
-    let first = all_spans.partition_point(|s| s.start < start);
-    for s in &all_spans[first..] {
-        if s.start >= end { break; }
-        if s.len > 0 && s.start + s.len <= end
-            && let Some(id) = ParkedKey::from_flat_target(s.target).built_id()
-        {
-            out.insert(id);
+fn check_nested_entry(
+    old: &types::OldTreeView<'_>,
+    flattened_siblings: &HashMap<SiblingSpanKey, FlattenedSiblingSpan>,
+    entry: &SpanEntry,
+    outer_target: FlatTarget,
+    slots: &[types::NodeSlot],
+    slot_to_k: &HashMap<types::NodeSlot, u32>,
+) -> Option<NestedFlat> {
+    if entry.target == outer_target || entry.node_count == 0 {
+        return None;
+    }
+    let k0 = *slot_to_k.get(&entry.first_root)? as usize;
+    let end = k0.checked_add(entry.node_count)?;
+    if end > slots.len() {
+        return None;
+    }
+    let in_range = |slot: types::NodeSlot, lo: usize, hi: usize| -> bool {
+        slot_to_k
+            .get(&slot)
+            .is_some_and(|&pk| (pk as usize) >= lo && (pk as usize) < hi)
+    };
+    match entry.target {
+        FlatTarget::Memo(_) | FlatTarget::List(_) => {
+            for &s in &slots[k0 + 1..end] {
+                if !in_range(old.old_parent_of(s)?, k0, end) {
+                    return None;
+                }
+            }
+        }
+        FlatTarget::Sibling(sk) => {
+            let sib = flattened_siblings.get(&sk)?;
+            if sib.roots.is_empty() || sib.roots.len() != sib.root_ids.len() {
+                return None;
+            }
+            let sib_parent = old.old_parent_of(slots[k0])?;
+            let mut root_idx = 0usize;
+            for (offset, &s) in slots[k0..end].iter().enumerate() {
+                let p = old.old_parent_of(s)?;
+                if p == sib_parent {
+                    if sib.roots.get(root_idx).copied() != Some(s) {
+                        return None;
+                    }
+                    root_idx += 1;
+                } else if !in_range(p, k0, k0 + offset) {
+                    return None;
+                }
+            }
+            if root_idx != sib.roots.len() {
+                return None;
+            }
         }
     }
+    if end < slots.len()
+        && old.old_parent_of(slots[end]).is_some_and(|p| in_range(p, k0, end))
+    {
+        return None;
+    }
+    Some(NestedFlat {
+        target: entry.target,
+        offset: k0 as u32,
+        len: entry.node_count as u32,
+        inherited: entry.inherited,
+        hover_within: entry.hover_within,
+    })
+}
+
+#[cold] #[inline(never)]
+pub(super) fn collect_nested_spans(
+    old: &types::OldTreeView<'_>,
+    flattened_siblings: &HashMap<SiblingSpanKey, FlattenedSiblingSpan>,
+    all_spans: &[SpanEntry],
+    spans_by_root: &[(types::NodeSlot, u32)],
+    outer_key: ParkedKey,
+    slots: &[types::NodeSlot],
+    slot_to_k: &HashMap<types::NodeSlot, u32>,
+) -> Box<[NestedFlat]> {
+    let outer_target = outer_key.flat_target();
+    let mut nested = Vec::new();
+    if all_spans.len() <= slots.len() {
+        for entry in all_spans {
+            if let Some(nf) =
+                check_nested_entry(old, flattened_siblings, entry, outer_target, slots, slot_to_k)
+            {
+                nested.push(nf);
+            }
+        }
+    } else {
+        for &s in slots {
+            let mut pos = spans_by_root.partition_point(|&(r, _)| r < s);
+            while let Some(&(r, idx)) = spans_by_root.get(pos) {
+                if r != s {
+                    break;
+                }
+                if let Some(nf) = check_nested_entry(
+                    old, flattened_siblings, &all_spans[idx as usize], outer_target, slots, slot_to_k,
+                ) {
+                    nested.push(nf);
+                }
+                pos += 1;
+            }
+        }
+    }
+    nested.into_boxed_slice()
 }
 
 #[cold] #[inline(never)]
 pub(super) fn seed_memo_candidates(
-    memo: &crate::memo::MemoCache, parked: &ParkedSubtrees,
-    scratch: &mut ParkStageScratch, ci: usize, mut scan_end: usize,
+    memo: &crate::memo::MemoCache,
+    parked: &ParkedSubtrees,
+    bufs: &mut ParkStageBufs,
+    taffy: &LayoutEngine,
+    ci: usize,
 ) {
-    for (offset, &(ck, cs, cl)) in scratch.candidates[ci..].iter().enumerate() {
-        let ce = cs + cl;
-        if ce <= scan_end || (offset > 0 && parked.live_core(ck).is_some()) { continue; }
-        insert_span_built_ids(&scratch.all_spans, ck, cs, ce, &mut scratch.wanted_ids);
-        scan_end = ce;
+    let first_key = bufs.candidates.get(ci).map(|&(k, _, _)| k);
+    for (offset, &(ck, first_root, _)) in bufs.candidates[ci..].iter().enumerate() {
+        if bufs.covered_slots.contains(&first_root)
+            || (offset > 0 && parked.live_core(ck).is_some())
+        {
+            continue;
+        }
+        if let Some(id) = ck.built_id() {
+            bufs.wanted_ids.insert(id);
+        }
     }
-    memo.seed_built_rc_addrs(&scratch.wanted_ids, &mut scratch.memo_owned);
+    for s in &bufs.all_spans {
+        if bufs.covered_slots.contains(&s.first_root)
+            || taffy.is_slot_mounted(SlotId(s.first_root as u32))
+        {
+            continue;
+        }
+        let pk = ParkedKey::from_flat_target(s.target);
+        if (Some(pk) == first_key || parked.live_core(pk).is_none())
+            && let Some(id) = pk.built_id()
+        {
+            bufs.wanted_ids.insert(id);
+        }
+    }
+    memo.seed_built_rc_addrs(&bufs.wanted_ids, &mut bufs.memo_owned);
 }
 
 #[cold] #[inline(never)]
 pub(super) fn seed_memo_single(
-    memo: &crate::memo::MemoCache, scratch: &mut ParkStageScratch,
-    key: ParkedKey, nested: &[NestedFlat],
+    memo: &crate::memo::MemoCache,
+    bufs: &mut ParkStageBufs,
+    key: ParkedKey,
+    nested: &[NestedFlat],
 ) {
-    if !scratch.wanted_ids.is_empty() { scratch.wanted_ids.clear(); }
-    if let Some(id) = key.built_id() { scratch.wanted_ids.insert(id); }
+    if !bufs.wanted_ids.is_empty() {
+        bufs.wanted_ids.clear();
+    }
+    if let Some(id) = key.built_id() {
+        bufs.wanted_ids.insert(id);
+    }
     for nf in nested {
         if let Some(id) = ParkedKey::from_flat_target(nf.target).built_id() {
-            scratch.wanted_ids.insert(id);
+            bufs.wanted_ids.insert(id);
         }
     }
-    memo.seed_built_rc_addrs(&scratch.wanted_ids, &mut scratch.memo_owned);
+    memo.seed_built_rc_addrs(&bufs.wanted_ids, &mut bufs.memo_owned);
 }
 
 #[cold] #[inline(never)]
 pub(super) fn capture_nested_meta(
-    flat_start: usize, k: usize, outer_k: usize, v: &VirtualList, ctx: &NestedMetaCtx<'_>,
+    list_slot: types::NodeSlot,
+    outer_slot: types::NodeSlot,
+    v: &VirtualList,
+    ctx: &NestedMetaCtx<'_>,
 ) -> Option<ParkedNestedMeta> {
-    if !v.nested || v.horizontal != ctx.outer_horizontal || v.is_grid()
-        || v.reveal_selected_enabled || v.sticky_headers.is_some() || v.set_pos.is_some()
-        || v.row_labels.is_some() || v.eager_set_items.is_some()
-        || !v.viewport.is_finite() || v.viewport <= 0.0
-        || !v.top.is_finite() || !v.tail.is_finite() || !v.viewport_end_inset.is_finite()
+    if !v.nested
+        || v.horizontal != ctx.outer_horizontal
+        || v.is_grid()
+        || v.reveal_selected_enabled
+        || v.sticky_headers.is_some()
+        || v.set_pos.is_some()
+        || v.row_labels.is_some()
+        || v.eager_set_items.is_some()
+        || !v.viewport.is_finite()
+        || v.viewport <= 0.0
+        || !v.top.is_finite()
+        || !v.tail.is_finite()
+        || !v.viewport_end_inset.is_finite()
         || v.scroll_path.as_str() != ctx.outer_scroll_path
     {
         return None;
     }
-    let layout = ctx.taffy.layout(ctx.old_nodes[flat_start + k].taffy);
+    let layout = ctx.taffy.layout(SlotId(list_slot as u32));
     let cross = if v.horizontal { layout.h } else { layout.w };
-    if !(cross.is_finite() && cross > 0.0) { return None; }
+    if !(cross.is_finite() && cross > 0.0) {
+        return None;
+    }
     let rows = v.selection.pins.source().and_then(|s| s.rebuild()).cloned()?;
-    if rows.count != v.keys.len() || rows.deps.is_none() || !rows.is_tracked() { return None; }
-    let outer_abs = flat_start + outer_k;
-    let (mut child, mut steps, mut passed_outer) = (flat_start + k, 0usize, false);
+    if rows.count != v.keys.len() || rows.deps.is_none() || !rows.is_tracked() {
+        return None;
+    }
+    let limit = ctx.old.saved_slot_len();
+    let (mut child, mut steps, mut passed_outer) = (list_slot, 0usize, false);
     let (scroll_spec, scroll_axes, scroll_edges) = loop {
         steps += 1;
-        if steps > ctx.old_nodes.len() { return None; }
-        let p = ctx.old_nodes[child].parent()?;
-        let pn = ctx.old_nodes.get(p)?;
-        if pn.is_moved_stub() { return None; }
+        if steps > limit {
+            return None;
+        }
+        let p = ctx.old.old_parent_of(child)?;
+        let pn = ctx.old.old_node(p)?;
         let matches_axis = if v.horizontal { pn.scroll_axes.x() } else { pn.scroll_axes.y() };
         if !passed_outer {
             if pn.virtual_list() {
-                let row_key = ctx.old_nodes[child].key.as_deref()?;
+                let row_key = ctx.old.old_node(child)?.key.as_deref()?;
                 let pv = ctx.virtuals.get(pn.path.as_str())?;
                 if !pv.shown.contains(row_key)
                     || !pv.index_of(row_key).is_some_and(|i| pv.is_mounted(i))
-                    || !pv.selection.pins.source().and_then(|s| s.rebuild()).is_some_and(|r| r.is_tracked())
+                    || !pv
+                        .selection
+                        .pins
+                        .source()
+                        .and_then(|s| s.rebuild())
+                        .is_some_and(|r| r.is_tracked())
                 {
                     return None;
                 }
             }
-            if p == outer_abs {
+            if p == outer_slot {
                 passed_outer = true;
-                if let Some(spec) = pn.scroll && matches_axis {
+                if let Some(spec) = pn.scroll
+                    && matches_axis
+                {
                     if pn.path.as_str() == ctx.outer_scroll_path && !pn.hidden() {
                         break (spec, pn.scroll_axes, pn.scroll_edges);
                     }
@@ -130,7 +271,9 @@ pub(super) fn capture_nested_meta(
             }
         } else if pn.path.as_str() == ctx.outer_scroll_path {
             let spec = pn.scroll?;
-            if !matches_axis || pn.hidden() { return None; }
+            if !matches_axis || pn.hidden() {
+                return None;
+            }
             break (spec, pn.scroll_axes, pn.scroll_edges);
         } else if pn.scroll.is_some() && matches_axis {
             return None;
@@ -138,54 +281,60 @@ pub(super) fn capture_nested_meta(
         child = p;
     };
     Some(ParkedNestedMeta {
-        rows, viewport_bits: norm_f32_bits(v.viewport),
+        rows,
+        viewport_bits: norm_f32_bits(v.viewport),
         viewport_end_inset_bits: norm_f32_bits(v.viewport_end_inset),
-        tail: v.tail, passed: v.passed(), committed_cross_bits: norm_f32_bits(cross),
-        visible_inset: v.visible_inset, skip_eager_selection: v.selection.skip_eager_selection,
-        sole_scroll_child: v.sole_scroll_child, scroll_sticky: scroll_spec.stick_bottom,
-        scroll_axes, scroll_no_anchor: scroll_edges.no_anchor,
+        tail: v.tail,
+        passed: v.passed(),
+        committed_cross_bits: norm_f32_bits(cross),
+        visible_inset: v.visible_inset,
+        skip_eager_selection: v.selection.skip_eager_selection,
+        sole_scroll_child: v.sole_scroll_child,
+        scroll_sticky: scroll_spec.stick_bottom,
+        scroll_axes,
+        scroll_no_anchor: scroll_edges.no_anchor,
         scroll_anchor_off_top: scroll_edges.anchor_off_top(),
         scroll_resize_proportion: scroll_edges.resize_proportion,
     })
 }
 
-/// Collects the direct child row keys mounted under `slice[list_rel]` in preorder and verifies
-/// exact 1-to-1 identity with `v.mounted_indices()`.
+/// Collects the direct present child row keys mounted under `list_slot` and verifies exact 1-to-1
+/// identity with `v.mounted_indices()`.
 #[cold] #[inline(never)]
 fn collect_mounted_row_keys(
-    slice: &[Node], flat_start: usize, list_rel: usize, v: &VirtualList,
+    old: &types::OldTreeView<'_>,
+    list_slot: types::NodeSlot,
+    v: &VirtualList,
 ) -> Option<Box<[Box<str>]>> {
-    let list_abs = flat_start + list_rel;
     let mut expected = v.mounted_indices();
     let mut keys = Vec::new();
-    let mut cur = list_rel + 1;
-    while cur < slice.len() && slice[cur].parent().is_some_and(|p| p >= list_abs) {
-        if slice[cur].parent() != Some(list_abs) { return None; }
-        let row_i = expected.next()?;
-        let row_key = slice[cur].key.as_deref()?;
-        if row_key != v.keys[row_i].as_str() { return None; }
-        keys.push(row_key.into());
-        let cur_abs = flat_start + cur;
-        let mut row_end = cur + 1;
-        while row_end < slice.len() && slice[row_end].parent().is_some_and(|p| p >= cur_abs) {
-            row_end += 1;
+    for c in old.old_children(list_slot) {
+        if !old.old_is_present(c) {
+            continue;
         }
-        cur = row_end;
+        let row_i = expected.next()?;
+        let row_key = old.old_node(c)?.key.as_deref()?;
+        if row_key != v.keys[row_i].as_str() {
+            return None;
+        }
+        keys.push(row_key.into());
     }
     expected.next().is_none().then(|| keys.into_boxed_slice())
 }
 
 #[cold] #[inline(never)]
 fn capture_virtual_meta(
-    ctx: &BuildCtx<'_>, flat: &FlattenedMemo, k: usize, taffy: &LayoutEngine,
-    parked_virtuals: &[ParkedVirtualMeta], parked_virtual_ks: &[usize],
+    ctx: &BuildCtx<'_>,
+    list_slot: types::NodeSlot,
+    taffy: &LayoutEngine,
+    parked_virtuals: &[ParkedVirtualMeta],
+    parked_virtual_slots: &[types::NodeSlot],
 ) -> Option<ParkedVirtualMeta> {
-    let slice = &ctx.old_nodes[flat.start..flat.start + flat.len];
-    let old = &slice[k];
+    let old = ctx.old.old_node(list_slot)?;
     let v = ctx.virtuals.get(old.path.as_str())?;
     let mounted = v.mounted.clone()?;
     let deferred_row_range = v.has_deferred_overscan_fill().then(|| v.mounted_row_range());
-    let mounted_keys = collect_mounted_row_keys(slice, flat.start, k, v)?;
+    let mounted_keys = collect_mounted_row_keys(&ctx.old, list_slot, v)?;
     let measured_env = v.measured_env()?;
     let nested = parked_virtuals
         .iter()
@@ -193,44 +342,73 @@ fn capture_virtual_meta(
         .and_then(|oi| {
             let outer = &parked_virtuals[oi];
             let nested_ctx = NestedMetaCtx {
-                old_nodes: ctx.old_nodes, taffy, virtuals: ctx.virtuals,
-                outer_scroll_path: outer.scroll_path.as_ref(), outer_horizontal: outer.horizontal,
+                old: ctx.old,
+                taffy,
+                virtuals: ctx.virtuals,
+                outer_scroll_path: outer.scroll_path.as_ref(),
+                outer_horizontal: outer.horizontal,
             };
-            capture_nested_meta(flat.start, k, parked_virtual_ks[oi], v, &nested_ctx).map(Box::new)
+            capture_nested_meta(list_slot, parked_virtual_slots[oi], v, &nested_ctx).map(Box::new)
         });
     Some(ParkedVirtualMeta {
-        path: old.path.as_str().into(), mounted, deferred_row_range, mounted_keys,
-        row_reads: v.row_reads.clone(), deps_gen: virtual_deps_gen(v),
+        path: old.path.as_str().into(),
+        mounted,
+        deferred_row_range,
+        mounted_keys,
+        row_reads: v.row_reads.clone(),
+        deps_gen: virtual_deps_gen(v),
         group_path: v.selection.scope.group_path.as_deref().map(Into::into),
-        scroll_path: v.scroll_path.as_str().into(), top: v.top, horizontal: v.horizontal,
-        grid_cols: v.grid_cols, measured_env, selection_scope: v.selection.scope.clone(), nested,
+        scroll_path: v.scroll_path.as_str().into(),
+        top: v.top,
+        horizontal: v.horizontal,
+        grid_cols: v.grid_cols,
+        measured_env,
+        selection_scope: v.selection.scope.clone(),
+        nested,
     })
 }
 
 #[cold] #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_parked_subtree(
-    ctx: &BuildCtx<'_>, key: ParkedKey, flat: &FlattenedMemo, taffy: &mut LayoutEngine,
-    nested_flats: Box<[NestedFlat]>, scratch: &mut ParkStageScratch, max_bytes: usize,
+    ctx: &BuildCtx<'_>,
+    key: ParkedKey,
+    root_id: NodeId,
+    inherited: InheritedFlatten,
+    hover_within: Option<(Anim, Anim)>,
+    slot_list: &[types::NodeSlot],
+    slot_to_k: &HashMap<types::NodeSlot, u32>,
+    taffy: &mut LayoutEngine,
+    nested_flats: Box<[NestedFlat]>,
+    memo_owned: &HashSet<usize>,
+    local_seen: &mut HashSet<usize>,
+    probe_seen: &mut HashSet<usize>,
+    max_bytes: usize,
 ) -> Option<ParkedFlatSubtree> {
-    let slice = &ctx.old_nodes[flat.start..flat.start + flat.len];
-    let len = flat.len;
+    let len = slot_list.len();
     let (mut nodes, mut slots) = (Vec::with_capacity(len), Vec::with_capacity(len));
     let (mut motions, mut hover_withins, mut langs) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut parked_virtuals, mut parked_virtual_ks): (Vec<ParkedVirtualMeta>, Vec<usize>) =
+    let (mut parked_virtuals, mut parked_virtual_slots): (Vec<ParkedVirtualMeta>, Vec<types::NodeSlot>) =
         (Vec::new(), Vec::new());
     let (mut has_pixel_aspect, mut has_pixels) = (false, false);
 
-    for (k, old) in slice.iter().enumerate() {
-        let rel_parent = match old.parent() {
-            Some(p) if p >= flat.start => Some(p - flat.start),
-            _ => None,
-        };
-        slots.push(old.taffy);
-        if old.cold.get().and_then(|c| c.pixel_aspect).is_some() { has_pixel_aspect = true; }
-        if old.vis.pixels.is_some() { has_pixels = true; }
+    for (k, &s) in slot_list.iter().enumerate() {
+        let old = ctx.old.old_node(s)?;
+        let rel_parent = old
+            .parent()
+            .and_then(|p| slot_to_k.get(&p).copied().map(|pk| pk as usize))
+            .filter(|&pk| pk < k);
+        slots.push(SlotId(s as u32));
+        if old.cold.get().and_then(|c| c.pixel_aspect).is_some() {
+            has_pixel_aspect = true;
+        }
+        if old.vis.pixels.is_some() {
+            has_pixels = true;
+        }
         if old.virtual_list() {
-            let meta = capture_virtual_meta(ctx, flat, k, taffy, &parked_virtuals, &parked_virtual_ks)?;
-            parked_virtual_ks.push(k);
+            let meta =
+                capture_virtual_meta(ctx, s, taffy, &parked_virtuals, &parked_virtual_slots)?;
+            parked_virtual_slots.push(s);
             parked_virtuals.push(meta);
         }
 
@@ -251,7 +429,9 @@ pub(super) fn build_parked_subtree(
         if n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| !r.live.is_empty())
             && let Some(rare) = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
         {
-            for b in &mut rare.live { b.seen = None; }
+            for b in &mut rare.live {
+                b.seen = None;
+            }
         }
         // Drop `TextLayout` handles on park while keeping Taffy `CompactCache` + `TextSpec`'s
         // cached `shape_key`; `stage_unmounted_for_park` promotes staged entries into SLRU once
@@ -265,28 +445,37 @@ pub(super) fn build_parked_subtree(
                     Some(crate::text::TextLayout::Columns(_) | crate::text::TextLayout::Custom(_))
                 );
             n.set_text_layout(None);
-            if invalidate_epoch { n.epoch = 0; }
+            if invalidate_epoch {
+                n.epoch = 0;
+            }
         }
         if n.motion_idx >= 2 && n.motion_idx != types::NodeTables::OVERFLOW {
             motions.push((k as u32, ctx.tables.node_motion(&n)));
             n.motion_idx = types::NodeTables::DEFAULT_MOTION;
         }
         if n.hover_within_idx >= 1 && n.hover_within_idx != types::NodeTables::OVERFLOW {
-            if let Some(hw) = ctx.tables.node_hover_within(&n) { hover_withins.push((k as u32, hw)); }
+            if let Some(hw) = ctx.tables.node_hover_within(&n) {
+                hover_withins.push((k as u32, hw));
+            }
             n.hover_within_idx = types::NodeTables::NO_HOVER_WITHIN;
         }
         if n.lang_idx >= 1 && n.lang_idx != types::NodeTables::OVERFLOW {
-            if let Some(lang) = ctx.tables.node_lang(&n) { langs.push((k as u32, lang)); }
+            if let Some(lang) = ctx.tables.node_lang(&n) {
+                langs.push((k as u32, lang));
+            }
             n.lang_idx = types::NodeTables::NO_LANG;
         }
         nodes.push(n);
     }
 
-    let virtuals_bytes: usize = parked_virtuals.iter().map(ParkedVirtualMeta::estimated_bytes).sum();
+    let virtuals_bytes: usize = parked_virtuals
+        .iter()
+        .map(ParkedVirtualMeta::estimated_bytes)
+        .sum();
     let slots_bytes = len.saturating_mul(size_of::<SlotId>());
     let estimated_bytes = size_of::<ParkedFlatCore>()
         .saturating_add(estimate_nodes_backing_bytes(
-            &nodes, &scratch.memo_owned, &mut scratch.local_seen, &mut scratch.probe_seen,
+            &nodes, memo_owned, local_seen, probe_seen,
         ))
         .saturating_add(nodes.len().saturating_mul(size_of::<Node>()))
         .saturating_add(motions.len().saturating_mul(size_of::<(u32, Spring)>()))
@@ -294,22 +483,33 @@ pub(super) fn build_parked_subtree(
         .saturating_add(langs.len().saturating_mul(size_of::<(u32, crate::text::Language)>()))
         .saturating_add(nested_flats.len().saturating_mul(size_of::<NestedFlat>()))
         .saturating_add(virtuals_bytes);
-    if estimated_bytes.saturating_add(slots_bytes) > max_bytes { return None; }
+    if estimated_bytes.saturating_add(slots_bytes) > max_bytes {
+        return None;
+    }
 
     let slots = slots.into_boxed_slice();
     taffy.stage_park_slots(
         &slots,
         |k| nodes[k].parent().is_none(),
-        |k| super::should_clear_parked_cache(&slice[k]),
+        |k| super::should_clear_parked_cache(ctx.old.old_node(slot_list[k]).expect("validated slot")),
     );
     #[allow(clippy::arc_with_non_send_sync)]
     let core = Arc::new(ParkedFlatCore {
-        key, root_id: flat.root_id, inherited: flat.inherited, hover_within: flat.hover_within,
-        text_epoch: ctx.outgoing_epoch, scale_bits: flat.inherited.scale_bits,
-        has_pixel_aspect, has_pixels,
-        nodes: nodes.into_boxed_slice(), motions: motions.into_boxed_slice(),
-        hover_withins: hover_withins.into_boxed_slice(), langs: langs.into_boxed_slice(),
-        nested_flats, virtuals: Arc::from(parked_virtuals), estimated_bytes,
+        key,
+        root_id,
+        inherited,
+        hover_within,
+        text_epoch: ctx.outgoing_epoch,
+        scale_bits: inherited.scale_bits,
+        has_pixel_aspect,
+        has_pixels,
+        nodes: nodes.into_boxed_slice(),
+        motions: motions.into_boxed_slice(),
+        hover_withins: hover_withins.into_boxed_slice(),
+        langs: langs.into_boxed_slice(),
+        nested_flats,
+        virtuals: Arc::from(parked_virtuals),
+        estimated_bytes,
     });
     Some(ParkedFlatSubtree::new_pending(core, slots))
 }

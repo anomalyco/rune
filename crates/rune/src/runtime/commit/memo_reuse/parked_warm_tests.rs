@@ -43,24 +43,28 @@ fn assert_parity<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: 
     assert_eq!(
         memo_rt.commit.layout.live_count(),
         memo_rt.tree.present_count(),
-        "{step}: live_count must equal present_len"
+        "{step}: live_count must equal present_count"
     );
     assert_eq!(
         memo_rt.tree.live_len(),
         fresh_rt.tree.live_len(),
         "{step}: node count"
     );
-    for (idx, (a, b)) in memo_rt
+    for (idx, ((sa, a), (sb, b))) in memo_rt
         .tree
-        .iter_nodes()
-        .zip(fresh_rt.tree.iter_nodes())
+        .walk_nodes()
+        .zip(fresh_rt.tree.walk_nodes())
         .enumerate()
     {
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.key, b.key, "{step}: node[{idx}] key");
-        assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
-        assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local ({})", a.path);
-        assert_eq!(memo_rt.node_target(idx), fresh_rt.node_target(idx), "{step}: node[{idx}] target ({})", a.path);
+        assert_eq!(
+            a.parent().and_then(|p| memo_rt.tree.get_node(p)).map(|n| n.path.as_str()),
+            b.parent().and_then(|p| fresh_rt.tree.get_node(p)).map(|n| n.path.as_str()),
+            "{step}: node[{idx}] parent",
+        );
+        assert_eq!(memo_rt.node_local(sa), fresh_rt.node_local(sb), "{step}: node[{idx}] local ({})", a.path);
+        assert_eq!(memo_rt.node_target(sa), fresh_rt.node_target(sb), "{step}: node[{idx}] target ({})", a.path);
         assert_eq!(
             memo_rt.node_inset(a),
             fresh_rt.node_inset(b),

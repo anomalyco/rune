@@ -295,6 +295,7 @@ fn scoped_anchor_capture_restores_exterior_keeps_on_focus_followup_rebuild() {
     assert_eq!(rt.core().kbd.focus.path(), Some("root/grp/item-a"));
     let ext_id = rt.core().tree.id_of_path("root/vp-ext").unwrap();
     let ext_idx0 = rt.core().tree.index_of_path("root/vp-ext").unwrap();
+    let ext_dfs0 = rt.core().tree.walk_present().position(|s| s == ext_idx0).unwrap();
     assert!((rt.core().scroll.scrolls[&ext_id].offset - 60.0).abs() < 0.5);
 
     // Splicing `dirty-inner` shifts `vp-ext` by +2 indices and lets `sync_follows` move focus to
@@ -317,7 +318,8 @@ fn scoped_anchor_capture_restores_exterior_keeps_on_focus_followup_rebuild() {
     assert_eq!(rt.core().stats.rebuilds, rebuilds0 + 1);
     assert!(rt.state.grow_ext);
     assert_eq!(rt.core().kbd.focus.path(), Some("root/grp/dirty-inner/di-wrap/item-b"));
-    assert_eq!(rt.core().tree.index_of_path("root/vp-ext"), Some(ext_idx0 + 2));
+    assert_eq!(rt.core().tree.index_of_path("root/vp-ext"), Some(ext_idx0), "stable SlotId keeps vp-ext at its slot");
+    assert_eq!(rt.core().tree.walk_present().position(|s| s == ext_idx0), Some(ext_dfs0 + 2), "splicing dirty-inner shifts vp-ext by +2 in DFS order");
     assert!(!rt.core().scroll.scoped_anchors_skipped);
     assert!(rt.core().scroll.scoped_anchor_skips.is_empty());
     let ext_off = rt.core().scroll.scrolls[&ext_id].offset;
@@ -388,6 +390,7 @@ fn scoped_anchor_capture_restores_exterior_keeps_on_mount_followup_rebuild() {
     rt.core_mut().scroll.requests.step(Event::Cancel);
     let ext_id = rt.core().tree.id_of_path("root/vp-ext").unwrap();
     let ext_idx0 = rt.core().tree.index_of_path("root/vp-ext").unwrap();
+    let ext_dfs0 = rt.core().tree.walk_present().position(|s| s == ext_idx0).unwrap();
     assert!((rt.core().scroll.scrolls[&ext_id].offset - 60.0).abs() < 0.5);
 
     // Splicing `dirty-inner` shifts `vp-ext` by +2 indices and fires `on_mount`, whose follow-up
@@ -408,7 +411,8 @@ fn scoped_anchor_capture_restores_exterior_keeps_on_mount_followup_rebuild() {
     assert_eq!(rt.retained_stats().fallbacks, 0);
     assert_eq!(rt.core().stats.rebuilds, rebuilds0 + 1);
     assert!(rt.state.grow_ext);
-    assert_eq!(rt.core().tree.index_of_path("root/vp-ext"), Some(ext_idx0 + 2));
+    assert_eq!(rt.core().tree.index_of_path("root/vp-ext"), Some(ext_idx0), "stable SlotId keeps vp-ext at its slot");
+    assert_eq!(rt.core().tree.walk_present().position(|s| s == ext_idx0), Some(ext_dfs0 + 2), "splicing dirty-inner shifts vp-ext by +2 in DFS order");
     assert!(!rt.core().scroll.scoped_anchors_skipped);
     assert!(rt.core().scroll.scoped_anchor_skips.is_empty());
     let ext_off = rt.core().scroll.scrolls[&ext_id].offset;

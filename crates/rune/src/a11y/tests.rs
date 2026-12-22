@@ -611,7 +611,7 @@ fn a11y_active_descendant_and_labelled_by_skip_exiting_shadow() {
     rt.update(|s, _| *s = false);
     rt.frame(1.0 / 60.0);
     let list_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("list")).unwrap();
-    let live_item = rt.tree.walk_nodes().position(|(i, n)| n.key.as_deref() == Some("item") && !rt.core().subtree_exiting(i)).unwrap();
+    let live_item = rt.tree.walk_nodes().find_map(|(i, n)| (n.key.as_deref() == Some("item") && !rt.core().subtree_exiting(i)).then_some(i)).unwrap();
     assert_eq!(rt.core().a11y_active_descendant(list_idx), Some(live_item), "exiting child must not shadow live active_descendant");
 
     // 2. a11y_keyed (labelled_by): exiting local key must not shadow live outer key.
@@ -630,7 +630,7 @@ fn a11y_active_descendant_and_labelled_by_skip_exiting_shadow() {
     rt.update(|s, _| *s = false);
     rt.frame(1.0 / 60.0);
     let btn_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("btn")).unwrap();
-    let outer_title = rt.tree.walk_nodes().position(|(i, n)| n.key.as_deref() == Some("title") && !rt.core().subtree_exiting(i)).unwrap();
+    let outer_title = rt.tree.walk_nodes().find_map(|(i, n)| (n.key.as_deref() == Some("title") && !rt.core().subtree_exiting(i)).then_some(i)).unwrap();
     assert_eq!(rt.core().a11y_keyed(btn_idx, "title"), Some(outer_title), "exiting inner key must not shadow live outer key");
 }
 

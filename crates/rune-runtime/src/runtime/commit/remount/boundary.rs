@@ -2,11 +2,13 @@
 //! scrollport-scoped vertical `CommitKind::Remount` passes.
 //!
 //! Admits `1..=K` vertical `virtual_rows` / `virtual_items` remount plans (including nested
-//! virtual lists and untouched nested virtuals moving intact inside staying rows) that all lie
+//! virtual lists and untouched nested virtuals staying intact inside staying rows) that all lie
 //! strictly inside one shared interior scroll viewport whose border-box dimensions, insets,
 //! baselines, and scrollable-overflow contribution to its parent and ancestors are invariant by
 //! construction. Any unknown or cross-boundary dependency fails closed to a full-root solve with
 //! ancestor layout caches dirtied before publish.
+
+use std::cmp::Ordering;
 
 use super::emit::{ListPlan, Plan};
 use super::*;
@@ -100,9 +102,8 @@ impl RemountBoundaryBlocker {
 
 #[derive(Clone, Debug)]
 #[doc(hidden)] pub struct BoundaryCandidate {
-    #[doc(hidden)] pub old_scroll_idx: usize,
-    #[doc(hidden)] pub old_scroll_end: usize,
-    #[doc(hidden)] pub old_plan_indices: Vec<usize>,
+    #[doc(hidden)] pub scroll_idx: usize,
+    #[doc(hidden)] pub plan_indices: Vec<usize>,
     #[doc(hidden)] pub projected_plan_positions: Vec<usize>,
     #[doc(hidden)] pub start_text_epoch: u64,
     #[doc(hidden)] pub scale_bits: u32,
@@ -114,13 +115,10 @@ impl RemountBoundaryBlocker {
     layout_reads: reads::BoundaryReads,
 }
 
-/// Linear exterior scanner and ancestor-dirtying stopper active during `EmitCtx::emit_range`.
+/// Exterior scanner and ancestor-dirtying stopper active during `EmitCtx::apply_plans`.
 #[doc(hidden)] pub struct EmitBoundary {
-    #[doc(hidden)] pub old_scroll_idx: usize,
-    #[doc(hidden)] pub old_scroll_end: usize,
-    #[doc(hidden)] pub old_plan_indices: Vec<usize>,
-    #[doc(hidden)] pub new_scroll_idx: Option<usize>,
-    #[doc(hidden)] pub new_plan_indices: Vec<Option<usize>>,
+    #[doc(hidden)] pub scroll_idx: usize,
+    #[doc(hidden)] pub plan_indices: Vec<usize>,
     #[doc(hidden)] pub projected_plan_positions: Vec<usize>,
     #[doc(hidden)] pub start_text_epoch: u64,
     #[doc(hidden)] pub scale_bits: u32,
@@ -137,13 +135,9 @@ impl RemountBoundaryBlocker {
 
 impl EmitBoundary {
     #[doc(hidden)] pub fn new(c: BoundaryCandidate) -> Self {
-        let plan_count = c.old_plan_indices.len();
         Self {
-            old_scroll_idx: c.old_scroll_idx,
-            old_scroll_end: c.old_scroll_end,
-            old_plan_indices: c.old_plan_indices,
-            new_scroll_idx: None,
-            new_plan_indices: vec![None; plan_count],
+            scroll_idx: c.scroll_idx,
+            plan_indices: c.plan_indices,
             projected_plan_positions: c.projected_plan_positions,
             start_text_epoch: c.start_text_epoch,
             scale_bits: c.scale_bits,
@@ -159,23 +153,37 @@ impl EmitBoundary {
         }
     }
 
+    /// Scans all present nodes outside `self.scroll_idx`'s subtree, recording exterior text that
+    /// needs relayout and setting `self.blocker` on the first cross-boundary hazard.
+    #[doc(hidden)] pub fn scan_exterior(&mut self, tree: &types::TreeState) {
+        let mut cursor = tree.walk_present_skip();
+        while let Some(slot) = cursor.next() {
+            if slot == self.scroll_idx {
+                cursor.skip_subtree(slot);
+                continue;
+            }
+            self.record_exterior_node(slot, tree.node(slot));
+            if self.blocker.is_some() {
+                break;
+            }
+        }
+    }
+
     #[doc(hidden)] pub fn interior_shadows_exterior_above(
         &self,
-        nodes: &[Node],
-        new_scroll_idx: usize,
-        new_scroll_end: usize,
+        tree: &types::TreeState,
+        scroll_idx: usize,
     ) -> bool {
         if self.deferred_above_keys.is_empty() {
             return false;
         }
-        nodes[(new_scroll_idx + 1)..new_scroll_end]
-            .iter()
-            .any(|n| {
-                !n.hidden()
-                    && n.key
-                        .as_deref()
-                        .is_some_and(|k| self.deferred_above_keys.iter().any(|dk| dk == k))
-            })
+        tree.walk_present_from(scroll_idx).skip(1).any(|s| {
+            let n = tree.node(s);
+            !n.hidden()
+                && n.key
+                    .as_deref()
+                    .is_some_and(|k| self.deferred_above_keys.iter().any(|dk| dk == k))
+        })
     }
 
     #[inline]
@@ -185,34 +193,11 @@ impl EmitBoundary {
         }
     }
 
-    #[inline]
-    #[doc(hidden)] pub fn on_moved_container(&mut self, old_idx: usize, new_idx: usize) {
-        if let Ok(pos) = self.old_plan_indices.binary_search(&old_idx) {
-            self.new_plan_indices[pos] = Some(new_idx);
-        }
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn on_moved_node(&mut self, old_idx: usize, new_idx: usize, n: &Node) {
-        if old_idx == self.old_scroll_idx {
-            self.new_scroll_idx = Some(new_idx);
-            return;
-        }
-        if old_idx > self.old_scroll_idx && old_idx < self.old_scroll_end {
-            return;
-        }
-        if self.blocker.is_some() {
-            return;
-        }
-        self.record_exterior_node(old_idx, new_idx, n);
-    }
-
-    fn record_exterior_node(&mut self, old_idx: usize, new_idx: usize, n: &Node) {
+    fn record_exterior_node(&mut self, slot: usize, n: &Node) {
         if n.has_portal_state()
-            && !overlay::match_moved_exterior_overlay_target(
+            && !overlay::match_exterior_overlay_target(
                 &mut self.exterior_overlay_targets,
-                old_idx,
-                new_idx,
+                slot,
                 n,
             )
         {
@@ -259,7 +244,7 @@ impl EmitBoundary {
                         CrossBoundarySubreason::ExteriorHazard,
                     ));
                 } else {
-                    self.exterior_relayout_text.push(new_idx);
+                    self.exterior_relayout_text.push(slot);
                 }
                 return;
             }
@@ -324,11 +309,11 @@ fn has_active_or_dirty_live_size(
     })
 }
 
-/// Exterior moved nodes tolerate resting `live_width` / `live_height` bindings because full-root
-/// `Measurement::solve` never reads or mutates `r.live` and `move_slice` preserves every exterior
-/// node's Taffy `SlotId`, `CompactStyle`, cached `BoxLayout`, and `Bound::seen` state verbatim.
-/// `block_above` is `false` once `validate_exterior_above_nodes` has proven exterior `above`
-/// overlays invariant, and `true` in `finish_empty_remount`.
+/// Exterior nodes tolerate resting `live_width` / `live_height` bindings because full-root
+/// `Measurement::solve` never reads or mutates `r.live` and partial-commit remounting leaves every
+/// exterior node's Taffy `SlotId`, `CompactStyle`, cached `BoxLayout`, and `Bound::seen` state
+/// untouched in place. `block_above` is `false` once `validate_exterior_above_nodes` has proven
+/// exterior `above` overlays invariant, and `true` in `finish_empty_remount`.
 #[inline]
 #[doc(hidden)] pub fn node_has_exterior_hazard(
     n: &Node,
@@ -344,7 +329,6 @@ fn has_active_or_dirty_live_size(
             || has_active_or_dirty_live_size(&r.live, has_active_live_sizes, live_clock, clock)
     })
 }
-
 
 impl Measurement<'_> {
     #[doc(hidden)] pub fn admit_pre_emit(
@@ -374,18 +358,20 @@ impl Measurement<'_> {
             return Err(Some(RemountBoundaryBlocker::SizingOrEpoch));
         }
 
-        let old_len = self.nodes.len();
-        let mut shared_scroll: Option<(usize, usize)> = None;
-        let mut old_plan_indices = Vec::with_capacity(plans.len());
+        let tree = &*self.tree;
+        let Some(root_slot) = tree.root_slot().filter(|&r| tree.is_present(r)) else {
+            return Err(Some(RemountBoundaryBlocker::Scrollport));
+        };
+        let mut shared_scroll: Option<usize> = None;
+        let mut plan_indices = Vec::with_capacity(plans.len());
         let mut projected_plan_positions = Vec::new();
         let mut projected_old_lists = Vec::new();
 
         for (plan_pos, plan) in plans.iter().enumerate() {
-            let (plan_idx, plan_end, plan_scroll_idx, expected_scroll_path) = match plan {
+            let (plan_idx, plan_scroll_idx, expected_scroll_path) = match plan {
                 Plan::List(ListPlan {
                     path,
                     old_list_idx,
-                    list_subtree_end,
                     pinned_headers,
                     horizontal,
                     focused,
@@ -397,7 +383,7 @@ impl Measurement<'_> {
                     };
                     if v.is_grid()
                         && !validation::grid_width_invariant_for_boundary(
-                            self.nodes,
+                            tree,
                             self.prev_geom(self.layout),
                             v,
                             *old_list_idx,
@@ -419,34 +405,40 @@ impl Measurement<'_> {
                             CrossBoundarySubreason::ScrollportState,
                         )));
                     }
-                    let Some(&scroll_id) = self.path_ids.get(v.scroll_path.as_str()) else {
+                    let Some(scroll_id) = tree.id_of_path(v.scroll_path.as_str()) else {
                         return Err(Some(RemountBoundaryBlocker::Scrollport));
                     };
-                    let Some(&scroll_idx) = self.node_index.get(&scroll_id) else {
+                    let Some(scroll_idx) = tree.index_of_id(scroll_id) else {
                         return Err(Some(RemountBoundaryBlocker::Scrollport));
                     };
-                    if self.nodes.get(scroll_idx).is_none_or(|sn| {
-                        sn.id != scroll_id || sn.path != v.scroll_path
-                    }) {
+                    if !tree.is_present(scroll_idx) {
+                        return Err(Some(RemountBoundaryBlocker::Scrollport));
+                    }
+                    let sn = tree.node(scroll_idx);
+                    if sn.id != scroll_id || sn.path != v.scroll_path {
                         return Err(Some(RemountBoundaryBlocker::Scrollport));
                     }
                     if !v.nested {
                         projected_plan_positions.push(plan_pos);
                         projected_old_lists.push(*old_list_idx);
                     }
-                    (*old_list_idx, *list_subtree_end, scroll_idx, Some(v.scroll_path.as_str()))
+                    (*old_list_idx, scroll_idx, Some(v.scroll_path.as_str()))
                 }
                 Plan::Items(ip) => {
-                    let Some(container) = self.nodes.get(ip.old_idx) else {
+                    if !tree.is_present(ip.old_idx) {
                         return Err(Some(RemountBoundaryBlocker::Scrollport));
-                    };
+                    }
+                    let container = tree.node(ip.old_idx);
                     if container.scroll.is_some() {
                         return Err(Some(RemountBoundaryBlocker::Scrollport));
                     }
                     let mut cur = container.parent();
                     let mut found_scroll = None;
                     while let Some(p) = cur {
-                        let inter = &self.nodes[p];
+                        if !tree.is_present(p) {
+                            return Err(Some(RemountBoundaryBlocker::Scrollport));
+                        }
+                        let inter = tree.node(p);
                         if inter.scroll.is_some() {
                             found_scroll = Some(p);
                             break;
@@ -464,54 +456,46 @@ impl Measurement<'_> {
                     let Some(scroll_idx) = found_scroll else {
                         return Err(Some(RemountBoundaryBlocker::Scrollport));
                     };
-                    (ip.old_idx, ip.subtree_end, scroll_idx, None)
+                    (ip.old_idx, scroll_idx, None)
                 }
             };
 
-            let (old_scroll_idx, old_scroll_end) = match shared_scroll {
-                Some((existing_idx, existing_end)) => {
+            let scroll_idx = match shared_scroll {
+                Some(existing_idx) => {
                     if plan_scroll_idx != existing_idx {
                         return Err(Some(RemountBoundaryBlocker::MultiOrItems));
                     }
-                    (existing_idx, existing_end)
+                    existing_idx
                 }
                 None => {
-                    if plan_scroll_idx == 0 || plan_scroll_idx >= old_len {
+                    if plan_scroll_idx == root_slot || !tree.is_present(plan_scroll_idx) {
                         return Err(Some(RemountBoundaryBlocker::Scrollport));
                     }
-                    let mut end = plan_scroll_idx + 1;
-                    while end < old_len
-                        && self.nodes[end]
-                            .parent()
-                            .is_some_and(|p| p >= plan_scroll_idx)
-                    {
-                        end += 1;
-                    }
-                    shared_scroll = Some((plan_scroll_idx, end));
-                    (plan_scroll_idx, end)
+                    shared_scroll = Some(plan_scroll_idx);
+                    plan_scroll_idx
                 }
             };
 
-            if plan_idx <= old_scroll_idx || plan_end > old_scroll_end {
+            if plan_idx == scroll_idx || !tree.contains_descendant(scroll_idx, plan_idx) {
                 return Err(Some(RemountBoundaryBlocker::Scrollport));
             }
             if let Some(expected_path) = expected_scroll_path
-                && self.nodes[old_scroll_idx].path != expected_path
+                && tree.node(scroll_idx).path != expected_path
             {
                 return Err(Some(RemountBoundaryBlocker::Scrollport));
             }
 
-            let mut cur_anc = self.nodes[plan_idx].parent();
+            let mut cur_anc = tree.parent_of(plan_idx);
             let mut reached_scroll = false;
             while let Some(p) = cur_anc {
-                if p == old_scroll_idx {
+                if p == scroll_idx {
                     reached_scroll = true;
                     break;
                 }
-                if p < old_scroll_idx {
+                if !tree.is_present(p) {
                     break;
                 }
-                let inter = &self.nodes[p];
+                let inter = tree.node(p);
                 if inter.hidden()
                     || inter.inert()
                     || inter.collapsing()
@@ -526,16 +510,15 @@ impl Measurement<'_> {
             if !reached_scroll {
                 return Err(Some(RemountBoundaryBlocker::Scrollport));
             }
-            old_plan_indices.push(plan_idx);
+            plan_indices.push(plan_idx);
         }
 
-        let Some((old_scroll_idx, old_scroll_end)) = shared_scroll else {
+        let Some(scroll_idx) = shared_scroll else {
             return Err(Some(RemountBoundaryBlocker::MultiOrItems));
         };
-        let scroll_node = &self.nodes[old_scroll_idx];
+        let scroll_node = tree.node(scroll_idx);
         let scroll_id = scroll_node.id;
         if scroll_id == NodeId(0)
-            || scroll_node.is_moved_stub()
             || scroll_node.hidden()
             || scroll_node.inert()
             || scroll_node.collapsing()
@@ -560,14 +543,9 @@ impl Measurement<'_> {
                 .caret
                 .as_ref()
                 .is_some_and(|(p, _)| path_eq_or_under(p, scroll_path));
-        let frozen_touches_scroll =
-            self.frozen_texts_touch_scroll(scroll_path, old_scroll_idx, old_scroll_end);
-        let selection_touches_scroll = self.selection_touches_scroll(
-            &env.selection_paths,
-            scroll_path,
-            old_scroll_idx,
-            old_scroll_end,
-        );
+        let frozen_touches_scroll = self.frozen_texts_touch_scroll(scroll_path, scroll_idx);
+        let selection_touches_scroll =
+            self.selection_touches_scroll(&env.selection_paths, scroll_path, scroll_idx);
         if caret_touches_scroll
             || frozen_touches_scroll
             || !self.resize_proportions.is_empty()
@@ -585,23 +563,17 @@ impl Measurement<'_> {
             )));
         }
         let deferred_above_keys = self
-            .validate_exterior_above_nodes(
-                on_spine,
-                old_scroll_idx,
-                old_scroll_end,
-                &env.above_fit_styles,
-            )
+            .validate_exterior_above_nodes(on_spine, root_slot, scroll_idx, &env.above_fit_styles)
             .map_err(Some)?;
         let layout_reads = reads::validate_layout_reads(
-            self.nodes,
+            tree,
             &self.layout_reads,
             &self.layout_seen,
-            old_scroll_idx,
-            old_scroll_end,
+            scroll_idx,
             &projected_old_lists,
         )
         .map_err(Some)?;
-        validation::validate_boundary_style_and_spine(self.layout, self.nodes, old_scroll_idx)
+        validation::validate_boundary_style_and_spine(self.layout, tree, scroll_idx)
             .map_err(Some)?;
         let has_portal_warnings = self
             .portal_warnings
@@ -609,19 +581,17 @@ impl Measurement<'_> {
             .is_some_and(|w| !w.warnings().is_empty());
         let exterior_overlay_targets = overlay::validate_exterior_overlay_targets(
             self.layout,
-            self.nodes,
+            tree,
             self.prev_geom(self.layout),
             on_spine,
-            old_scroll_idx,
-            old_scroll_end,
+            scroll_idx,
             has_portal_warnings,
         )
         .map_err(Some)?;
 
         Ok(BoundaryCandidate {
-            old_scroll_idx,
-            old_scroll_end,
-            old_plan_indices,
+            scroll_idx,
+            plan_indices,
             projected_plan_positions,
             start_text_epoch,
             scale_bits: self.env.scale.to_bits(),
@@ -634,31 +604,24 @@ impl Measurement<'_> {
         })
     }
 
-    /// Whether any active `frozen_texts` entry belongs to `old_scroll_idx..old_scroll_end`
-    /// (matched by full canonical path prefix including unkeyed `#N` segments or by live node
-    /// index inside `old_scroll_idx..old_scroll_end`).
-    fn frozen_texts_touch_scroll(
-        &self,
-        scroll_path: &str,
-        old_scroll_idx: usize,
-        old_scroll_end: usize,
-    ) -> bool {
+    /// Whether any active `frozen_texts` entry belongs to `scroll_idx`'s subtree (matched by full
+    /// canonical path prefix including unkeyed `#N` segments or by live slot inside `scroll_idx`).
+    fn frozen_texts_touch_scroll(&self, scroll_path: &str, scroll_idx: usize) -> bool {
         let Some(fm) = self.frozen_texts else {
             return false;
         };
         if fm.is_empty() {
             return false;
         }
+        let tree = &*self.tree;
         fm.keys().any(|key| {
             if path_eq_or_under(key, scroll_path) {
                 return true;
             }
-            self.path_ids
-                .get(key.as_str())
-                .and_then(|id| self.node_index.get(id))
-                .copied()
-                .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == key.as_str()))
-                .is_some_and(|idx| (old_scroll_idx..old_scroll_end).contains(&idx))
+            tree.id_of_path(key.as_str())
+                .and_then(|id| tree.index_of_id(id))
+                .filter(|&i| tree.is_present(i) && tree.node(i).path == key.as_str())
+                .is_some_and(|idx| tree.contains_descendant(scroll_idx, idx))
         })
     }
 
@@ -666,32 +629,30 @@ impl Measurement<'_> {
         &self,
         selection_paths: &[String],
         scroll_path: &str,
-        old_scroll_idx: usize,
-        old_scroll_end: usize,
+        scroll_idx: usize,
     ) -> bool {
         if selection_paths.is_empty() {
             return false;
         }
+        let tree = &*self.tree;
         let mut seen_before = false;
         let mut seen_after = false;
         for p in selection_paths {
             if path_eq_or_under(p, scroll_path) {
                 return true;
             }
-            if let Some(idx) = self
-                .path_ids
-                .get(p.as_str())
-                .and_then(|id| self.node_index.get(id))
-                .copied()
-                .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == p.as_str()))
+            if let Some(idx) = tree
+                .id_of_path(p.as_str())
+                .and_then(|id| tree.index_of_id(id))
+                .filter(|&i| tree.is_present(i) && tree.node(i).path == p.as_str())
             {
-                if (old_scroll_idx..old_scroll_end).contains(&idx) {
+                if tree.contains_descendant(scroll_idx, idx) {
                     return true;
                 }
-                if idx < old_scroll_idx {
-                    seen_before = true;
-                } else {
-                    seen_after = true;
+                match super::cmp_preorder(tree, idx, scroll_idx) {
+                    Ordering::Less => seen_before = true,
+                    Ordering::Equal => return true,
+                    Ordering::Greater => seen_after = true,
                 }
             }
         }
@@ -699,33 +660,36 @@ impl Measurement<'_> {
     }
 
     /// Proves every exterior `El::above` / `El::anchored` / `El::anchored_fit` overlay stays
-    /// independent of `old_scroll_idx..old_scroll_end` and keeps bit-exact placement without
-    /// refitting, returning anchor/boundary keys whose target resolved at/after `old_scroll_end`
-    /// (or was unresolved) so post-emit shadow checks verify no entering interior node steals them.
+    /// independent of `scroll_idx`'s subtree and keeps bit-exact placement without refitting,
+    /// returning anchor/boundary keys whose target resolved after `scroll_idx`'s subtree in
+    /// pre-order (or was unresolved) so post-emit shadow checks verify no entering interior node
+    /// steals them.
     fn validate_exterior_above_nodes(
         &self,
         on_spine: &[bool],
-        old_scroll_idx: usize,
-        old_scroll_end: usize,
+        root_slot: usize,
+        scroll_idx: usize,
         above_fit_styles: &[(usize, CompactStyle)],
     ) -> Result<Vec<String>, RemountBoundaryBlocker> {
+        let tree = &*self.tree;
         if above_fit_styles
             .iter()
-            .any(|&(i, _)| (old_scroll_idx..old_scroll_end).contains(&i))
+            .any(|&(i, _)| tree.contains_descendant(scroll_idx, i))
         {
             return Err(RemountBoundaryBlocker::CrossBoundary(
                 CrossBoundarySubreason::ScrollportState,
             ));
         }
+        let prev_geom = self.prev_geom(self.layout);
         let mut deferred_keys: Vec<String> = Vec::new();
-        for (idx, n) in self.nodes.iter().enumerate() {
-            if (old_scroll_idx..old_scroll_end).contains(&idx) {
+        for (idx, n) in tree.iter_present_slot_nodes() {
+            if tree.contains_descendant(scroll_idx, idx) {
                 continue;
             }
             let Some(a) = n.above.as_ref() else {
                 continue;
             };
-            if idx == 0 || on_spine.get(idx).copied().unwrap_or(true) {
+            if idx == root_slot || on_spine.get(idx).copied().unwrap_or(true) {
                 return Err(RemountBoundaryBlocker::CrossBoundary(
                     CrossBoundarySubreason::AncestorHazard,
                 ));
@@ -735,22 +699,24 @@ impl Measurement<'_> {
             } else {
                 CrossBoundarySubreason::ExteriorHazard
             };
-            let j = anchor::anchor_index(self.nodes, idx, a);
-            let b = anchor::boundary_index(self.nodes, idx);
-            if j.is_some_and(|j| (old_scroll_idx..old_scroll_end).contains(&j))
-                || b.is_some_and(|b| (old_scroll_idx..old_scroll_end).contains(&b))
-                || !self.above_placement_and_fit_unchanged(self.nodes, self.prev_geom(self.layout), idx, a, j, b)
+            let j = anchor::anchor_index_live_tree(tree, idx, a, |s| !tree.is_present(s))
+                .filter(|&s| tree.is_present(s));
+            let b = anchor::boundary_index_live_tree(tree, None, idx, |s| !tree.is_present(s))
+                .filter(|&s| tree.is_present(s));
+            if j.is_some_and(|j| tree.contains_descendant(scroll_idx, j))
+                || b.is_some_and(|b| tree.contains_descendant(scroll_idx, b))
+                || !self.above_placement_and_fit_unchanged(prev_geom, idx, a, j, b)
             {
                 return Err(RemountBoundaryBlocker::CrossBoundary(subreason));
             }
             if !a.key.is_empty()
-                && (j.is_none() || j.is_some_and(|j| j >= old_scroll_end))
+                && j.is_none_or(|j| super::cmp_preorder(tree, j, scroll_idx) == Ordering::Greater)
                 && !deferred_keys.iter().any(|k| k == &a.key)
             {
                 deferred_keys.push(a.key.clone());
             }
             if let Some(bkey) = n.above_boundary.as_deref()
-                && (b.is_none() || b.is_some_and(|b| b >= old_scroll_end))
+                && b.is_none_or(|b| super::cmp_preorder(tree, b, scroll_idx) == Ordering::Greater)
                 && !deferred_keys.iter().any(|k| k == bkey)
             {
                 deferred_keys.push(bkey.to_owned());

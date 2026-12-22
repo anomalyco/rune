@@ -17,8 +17,7 @@ use super::boundary_parity_tests::{DT, assert_bit_exact_parity};
 fn node_id<S: 'static>(rt: &Runtime<S>, key: &str) -> rune_motion::NodeId {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
         .id
@@ -406,8 +405,7 @@ fn remount_admits_when_scrollport_container_itself_holds_focus() {
     let vp_path = rt_cand
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("vp"))
         .expect("vp node")
         .path
@@ -675,7 +673,11 @@ fn exterior_anchored_fit_popover_preserves_and_reindexes_style_on_resize_after_b
 
     rt_cand.stats.bounded_remounts = 0;
     rt_cand.stats.remount_cross_boundary_reasons = Default::default();
-    let mut index_shifted = false;
+    let dfs_pos = |rt: &Runtime<()>, slot: usize| {
+        rt.core().tree.walk_present().position(|s| s == slot).expect("sib-pop present")
+    };
+    let old_dfs = dfs_pos(&rt_cand, old_pop_idx);
+    let mut dfs_shifted = false;
 
     for step in 0..12 {
         rt_cand.wheel(200.0, 140.0, -140.0);
@@ -690,8 +692,9 @@ fn exterior_anchored_fit_popover_preserves_and_reindexes_style_on_resize_after_b
             &format!("reindex-popover step {step}"),
         );
         let cur_pop_idx = pop_idx(&rt_cand);
-        if cur_pop_idx != old_pop_idx {
-            index_shifted = true;
+        assert_eq!(cur_pop_idx, old_pop_idx, "step {step}: stable SlotId keeps sib-pop at its slot");
+        if dfs_pos(&rt_cand, cur_pop_idx) != old_dfs {
+            dfs_shifted = true;
         }
         if rt_cand.core().commit.layout.supports_subtree_layout() {
             assert!(
@@ -702,12 +705,12 @@ fn exterior_anchored_fit_popover_preserves_and_reindexes_style_on_resize_after_b
                     .above_fit_styles
                     .iter()
                     .any(|&(i, _)| i == cur_pop_idx),
-                "step {step}: above_fit_styles must preserve and reindex sib-pop ({old_pop_idx} -> {cur_pop_idx})"
+                "step {step}: above_fit_styles must preserve sib-pop ({cur_pop_idx})"
             );
         }
     }
 
-    assert!(index_shifted, "scrolling vp must shift trailing sib-pop node index");
+    assert!(dfs_shifted, "scrolling vp must shift trailing sib-pop DFS position");
     if rt_cand.core().commit.layout.supports_subtree_layout() {
         assert!(rt_cand.stats.bounded_remounts > 0);
         assert_eq!(rt_cand.stats.remount_boundary_blocked_total(), 0);
@@ -793,8 +796,7 @@ fn unkeyed_scrollport_admits_bounded_remount_with_unrelated_frozen_text_sibling(
     let scroll_node = rt_cand
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.scroll.is_some())
         .expect("unkeyed scrollport node");
     assert!(scroll_node.key.is_none(), "scrollport must be unkeyed");
@@ -918,19 +920,24 @@ fn fallback_remount_restores_and_reindexes_clamped_anchored_fit_popover_on_resiz
 
     // 1. Scroll through full-remount fallback solve() (`apply_remount_plan` fallback path).
     let (remounts0, rebuilds0) = (rt.stats.remounts, rt.stats.rebuilds);
-    let mut index_shifted = false;
+    let dfs_pos = |rt: &Runtime<App>, slot: usize| {
+        rt.core().tree.walk_present().position(|s| s == slot).expect("sib-pop present")
+    };
+    let old_dfs = dfs_pos(&rt, old_pop_idx);
+    let mut dfs_shifted = false;
     for _ in 0..10 {
         rt.wheel(200.0, 120.0, -140.0);
         rt.frame(DT);
         let cur = pop_idx(&rt);
-        index_shifted |= cur != old_pop_idx;
+        assert_eq!(cur, old_pop_idx, "stable SlotId keeps sib-pop at its slot during remount");
+        dfs_shifted |= dfs_pos(&rt, cur) != old_dfs;
         assert!(
             rt.core().commit.reuse.above_fit_styles.iter().any(|&(i, _)| i == cur),
-            "fallback remount solve() must preserve and reindex sib-pop ({old_pop_idx} -> {cur})",
+            "fallback remount solve() must preserve sib-pop ({cur})",
         );
     }
     while rt.frame(DT) {}
-    assert!(index_shifted && rt.stats.remounts > remounts0 && rt.stats.rebuilds == rebuilds0);
+    assert!(dfs_shifted && rt.stats.remounts > remounts0 && rt.stats.rebuilds == rebuilds0);
     assert_eq!(rt.stats.layout_commit_kind, Some("remount_full"));
 
     // 2. Empty-plan remount (`finish_empty_remount` fallback solve()) with clamped popover.

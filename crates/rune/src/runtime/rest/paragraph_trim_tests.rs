@@ -38,8 +38,7 @@ fn field_layout<S: 'static>(rt: &Runtime<S>, key: &str) -> (Rc<ParagraphLayout>,
     let node = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named(key))
         .unwrap_or_else(|| panic!("missing field node `{key}`"));
     let Some(TextLayout::Paragraphs(p)) = node.text_layout() else {

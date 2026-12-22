@@ -307,7 +307,7 @@ impl RuntimeCore {
         let prefix_present = !self.tree.has_portal
             && (scratch.prefix_present_scene_gen == Some((nodes_gen, gen_before))
                 || (scratch.last_apply_scene_gen == Some(gen_before)
-                    && scratch.prev_summary.matches(nodes_gen, present_count, nodes_len, self.tree.storage_ptr())));
+                    && scratch.prev_summary.matches(nodes_gen, present_count, nodes_len, self.tree.slot_cap(), self.tree.storage_ptr())));
         self.end_unseen_exits();
         let out = self.scene.frame();
         let (out_animating, exited) = (out.animating, !out.exited.is_empty());

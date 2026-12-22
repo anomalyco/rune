@@ -242,10 +242,14 @@ fn axis_def_in_flex_parent(
     }
 }
 
-pub(super) fn subtree_solve_mode(taffy: &LayoutEngine, nodes: &[Node], idx: usize) -> SubtreeMode {
-    let Some(n) = nodes.get(idx) else {
+pub(super) fn subtree_solve_mode(taffy: &LayoutEngine, tree: &types::TreeState, idx: usize) -> SubtreeMode {
+    if !tree.is_present(idx) {
+        return SubtreeMode::None;
+    }
+    let Some(root_slot) = tree.root_slot() else {
         return SubtreeMode::None;
     };
+    let n = tree.node(idx);
     if n.virtual_list()
         || n.virtual_items()
         || n.scroll.is_some()
@@ -280,11 +284,12 @@ pub(super) fn subtree_solve_mode(taffy: &LayoutEngine, nodes: &[Node], idx: usiz
     let mut spine = [0usize; 64];
     let mut depth = 0usize;
     let mut cur = idx;
-    while let Some(p) = nodes[cur].parent() {
-        if p >= cur {
+    let max_depth = tree.live_len();
+    while let Some(p) = tree.node(cur).parent() {
+        if p == cur || depth >= max_depth {
             return SubtreeMode::None;
         }
-        let Some(pn) = nodes.get(p) else {
+        let Some(pn) = tree.get_node(p) else {
             return SubtreeMode::None;
         };
         let Some(pst) = taffy.mounted_style(pn.id.0, pn.taffy) else {
@@ -316,7 +321,7 @@ pub(super) fn subtree_solve_mode(taffy: &LayoutEngine, nodes: &[Node], idx: usiz
     }
     if depth == 0
         || depth > spine.len()
-        || cur != 0
+        || cur != root_slot
         || !plain_border_flex(st)
         || !matches!(st.position(), Position::Relative | Position::Absolute)
         || !bl.x.is_finite()
@@ -350,7 +355,7 @@ pub(super) fn subtree_solve_mode(taffy: &LayoutEngine, nodes: &[Node], idx: usiz
     if bl.w < edge_w || bl.h < edge_h {
         return SubtreeMode::None;
     }
-    let root = &nodes[0];
+    let root = tree.node(root_slot);
     let rst = taffy.style(root.taffy);
     let rbl = taffy.box_layout(root.taffy);
     if root.hidden()
@@ -362,8 +367,8 @@ pub(super) fn subtree_solve_mode(taffy: &LayoutEngine, nodes: &[Node], idx: usiz
     }
     let (mut w_def, mut h_def, mut open_h_ok) = (true, true, true);
     for j in (0..depth - 1).rev() {
-        let an = &nodes[spine[j]];
-        let pn = &nodes[spine[j + 1]];
+        let an = tree.node(spine[j]);
+        let pn = tree.node(spine[j + 1]);
         let (ast, pst) = (taffy.style(an.taffy), taffy.style(pn.taffy));
         if an.hidden() || !plain_border_flex(ast) {
             return SubtreeMode::None;
@@ -390,7 +395,7 @@ pub(super) fn subtree_solve_mode(taffy: &LayoutEngine, nodes: &[Node], idx: usiz
         w_def = nw;
         h_def = nh;
     }
-    let parent = &nodes[spine[0]];
+    let parent = tree.node(spine[0]);
     let (pst, pbl) = (taffy.style(parent.taffy), taffy.box_layout(parent.taffy));
     let (hw_def, hh_def) = axis_def_in_flex_parent(st, bl, pst, pbl, w_def, h_def);
     if hw_def && hh_def {

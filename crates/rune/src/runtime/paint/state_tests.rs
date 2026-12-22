@@ -308,7 +308,7 @@ fn paint_state_lazy_growth_and_scale_vecs_stay_zero_cap_until_needed() {
     // Trigger an active growth transition: growth vecs materialize, `drawn_scale` stays empty.
     rt.update(|s, _| s.grow_tall = true);
     rt.frame(1.0 / 60.0);
-    let n_growth = rt.core().tree.live_len();
+    let n_growth = rt.core().tree.slot_cap();
     let list_idx = rt
         .core()
         .tree

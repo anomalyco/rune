@@ -183,7 +183,7 @@ impl RuntimeCore {
     /// height.
     #[doc(hidden)] pub fn content_height(&mut self, app: &dyn ViewDriver) -> f32 {
         let measured = self.measure_pass(app, &Tx::default(), false);
-        let height = measured.nodes.first().map_or(self.viewport.1, |root| measured.geom().h(root));
+        let height = measured.probe_tree.as_deref().and_then(|t| t.root_slot().map(|r| measured.geom(t).h(t.node(r)))).unwrap_or(self.viewport.1);
         self.discard_measured(measured);
         self.host.content_height_from(height)
     }
@@ -194,7 +194,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn measure_content(&mut self, app: &dyn ViewDriver) -> (f32, f32) {
         let measured = self.measure_pass(app, &Tx::default(), false);
         let zoom = measured.zoom;
-        let size = measured.nodes.first().map_or(self.viewport, |root| measured.geom().size(root));
+        let size = measured.probe_tree.as_deref().and_then(|t| t.root_slot().map(|r| measured.geom(t).size(t.node(r)))).unwrap_or(self.viewport);
         self.discard_measured(measured);
         (size.0 * zoom, size.1 * zoom)
     }

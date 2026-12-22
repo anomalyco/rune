@@ -7,8 +7,7 @@ const DT: f64 = 1.0 / 60.0;
 
 fn scroll_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("missing scroll node")
         .id

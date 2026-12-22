@@ -50,23 +50,112 @@ pub(super) const fn decode(raw: u32) -> Option<NodeSlot> {
     }
 }
 
-#[inline]
+#[inline(always)]
+fn slot_visible(nodes: &[Node], slot: NodeSlot, present_only: bool) -> bool {
+    !present_only || !nodes[slot].geom_flags.is_exiting()
+}
+
+#[inline(always)]
+fn first_visible_child(
+    nodes: &[Node],
+    topo: &[SlotTopo],
+    cur: NodeSlot,
+    present_only: bool,
+) -> Option<NodeSlot> {
+    let mut raw = topo[cur].first_child;
+    while raw != TOPO_NONE {
+        let s = raw as NodeSlot;
+        if slot_visible(nodes, s, present_only) {
+            return Some(s);
+        }
+        raw = topo[s].next_sibling;
+    }
+    None
+}
+
+#[inline(always)]
 fn next_skip_within(
     nodes: &[Node],
     topo: &[SlotTopo],
     root: NodeSlot,
     mut cur: NodeSlot,
-    limit: usize,
+    present_only: bool,
 ) -> Option<NodeSlot> {
+    #[cfg(debug_assertions)]
+    let limit = nodes.len().min(topo.len());
+    #[cfg(debug_assertions)]
+    let mut steps = 0usize;
     while cur != root {
-        if let Some(sib) = decode(topo[cur].next_sibling)
-            && sib < limit
+        #[cfg(debug_assertions)]
         {
-            return Some(sib);
+            if cur >= limit || steps >= limit { break; }
+            steps += 1;
+        }
+        let mut raw = topo[cur].next_sibling;
+        #[cfg(debug_assertions)]
+        let mut sib_steps = 0usize;
+        while raw != TOPO_NONE {
+            let s = raw as NodeSlot;
+            #[cfg(debug_assertions)]
+            {
+                if s >= limit || sib_steps >= limit { break; }
+                sib_steps += 1;
+            }
+            if slot_visible(nodes, s, present_only) {
+                return Some(s);
+            }
+            raw = topo[s].next_sibling;
         }
         cur = nodes[cur].parent()?;
     }
     None
+}
+
+/// Descends to the rightmost deepest visible child starting at `cur`.
+#[inline]
+pub(crate) fn rightmost_present_pub(nodes: &[Node], topo: &[SlotTopo], cur: NodeSlot) -> NodeSlot { rightmost_present(nodes, topo, cur) }
+
+#[inline]
+pub(crate) fn prev_present_within_pub(nodes: &[Node], topo: &[SlotTopo], root: NodeSlot, cur: NodeSlot) -> Option<NodeSlot> { prev_present_within(nodes, topo, root, cur) }
+
+#[inline]
+pub(super) fn rightmost_present(nodes: &[Node], topo: &[SlotTopo], mut cur: NodeSlot) -> NodeSlot {
+    loop {
+        let mut c = decode(topo[cur].last_child);
+        let mut found = None;
+        while let Some(s) = c {
+            if !nodes[s].geom_flags.is_exiting() {
+                found = Some(s);
+                break;
+            }
+            c = decode(topo[s].prev_sibling);
+        }
+        match found {
+            Some(next) => cur = next,
+            None => return cur,
+        }
+    }
+}
+
+/// Steps one slot backward in reverse pre-order among present (non-exiting) nodes within `root`.
+#[inline]
+pub(super) fn prev_present_within(
+    nodes: &[Node],
+    topo: &[SlotTopo],
+    root: NodeSlot,
+    cur: NodeSlot,
+) -> Option<NodeSlot> {
+    if cur == root {
+        return None;
+    }
+    let mut sib = decode(topo[cur].prev_sibling);
+    while let Some(s) = sib {
+        if !nodes[s].geom_flags.is_exiting() {
+            return Some(rightmost_present(nodes, topo, s));
+        }
+        sib = decode(topo[s].prev_sibling);
+    }
+    nodes[cur].parent()
 }
 
 #[inline]
@@ -180,7 +269,7 @@ pub struct PreorderIter<'a> {
     pub(super) topo: &'a [SlotTopo],
     pub(super) root: NodeSlot,
     pub(super) next: Option<NodeSlot>,
-    pub(super) limit: usize,
+    pub(super) present_only: bool,
 }
 
 impl fmt::Debug for PreorderIter<'_> {
@@ -188,23 +277,18 @@ impl fmt::Debug for PreorderIter<'_> {
         f.debug_struct("PreorderIter")
             .field("root", &self.root)
             .field("next", &self.next)
-            .field("limit", &self.limit)
+            .field("present_only", &self.present_only)
             .finish()
     }
 }
 
 impl Iterator for PreorderIter<'_> {
     type Item = NodeSlot;
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<NodeSlot> {
         let cur = self.next?;
-        self.next = if let Some(c) = decode(self.topo[cur].first_child)
-            && c < self.limit
-        {
-            Some(c)
-        } else {
-            next_skip_within(self.nodes, self.topo, self.root, cur, self.limit)
-        };
+        self.next = first_visible_child(self.nodes, self.topo, cur, self.present_only)
+            .or_else(|| next_skip_within(self.nodes, self.topo, self.root, cur, self.present_only));
         Some(cur)
     }
 }
@@ -220,6 +304,7 @@ pub struct PreorderCursor<'a> {
     pub(super) root: NodeSlot,
     pub(super) next: Option<NodeSlot>,
     pub(super) last: Option<NodeSlot>,
+    pub(super) present_only: bool,
 }
 
 impl PreorderCursor<'_> {
@@ -243,7 +328,7 @@ impl PreorderCursor<'_> {
             return;
         }
         self.last = Some(slot);
-        self.next = next_skip_within(self.nodes, self.topo, self.root, slot, usize::MAX);
+        self.next = next_skip_within(self.nodes, self.topo, self.root, slot, self.present_only);
     }
 
     /// Skips any unvisited descendants of the last yielded slot and returns the next slot.
@@ -262,6 +347,7 @@ impl fmt::Debug for PreorderCursor<'_> {
             .field("root", &self.root)
             .field("next", &self.next)
             .field("last", &self.last)
+            .field("present_only", &self.present_only)
             .finish()
     }
 }
@@ -272,41 +358,123 @@ impl Iterator for PreorderCursor<'_> {
     fn next(&mut self) -> Option<NodeSlot> {
         let cur = self.next?;
         self.last = Some(cur);
-        self.next = decode(self.topo[cur].first_child)
-            .or_else(|| next_skip_within(self.nodes, self.topo, self.root, cur, usize::MAX));
+        self.next = first_visible_child(self.nodes, self.topo, cur, self.present_only)
+            .or_else(|| next_skip_within(self.nodes, self.topo, self.root, cur, self.present_only));
         Some(cur)
     }
 }
 
 impl std::iter::FusedIterator for PreorderCursor<'_> {}
 
-/// Verifies that `topo` is an exact, acyclic, doubly-linked forest mirror of `nodes[..].parent()`
-/// with strictly ascending sibling order, and that root `PreorderIter` walks visit every slot in
-/// `0..nodes.len()` (and `0..present_len`) exactly once after its parent.
+/// Rebuilds `topo` in ascending slot order over live slots only (`alive` bit set).
+/// Used strictly by test mutators when dense/synthetic trees are rebuilt; never call on a sparse
+/// production tree whose `SlotTopo` carries authoritative sibling order.
+#[doc(hidden)]
+pub fn rebuild_topo_alive(nodes: &[Node], alive: &[u64], topo: &mut Vec<SlotTopo>) {
+    topo.clear();
+    let n = nodes.len();
+    if n == 0 {
+        return;
+    }
+    assert!(n - 1 < TOPO_NONE as usize, "node count exceeds u32::MAX");
+    reserve_quarter_octave(topo, n);
+    topo.resize(n, SlotTopo::EMPTY);
+    let is_alive = |i: usize| alive.get(i >> 6).is_some_and(|&w| (w >> (i & 63)) & 1 != 0);
+    let links = &mut topo[..n];
+    for (i, node) in nodes.iter().enumerate() {
+        if !is_alive(i) {
+            continue;
+        }
+        let Some(p) = node.parent() else { continue };
+        if p >= n || p == i || !is_alive(p) {
+            debug_assert!(false, "node {i} has invalid/dead parent {p} (len {n})");
+            continue;
+        }
+        let slot = i as u32;
+        let prev = links[p].last_child;
+        if prev == TOPO_NONE {
+            links[p].first_child = slot;
+        } else {
+            links[prev as usize].next_sibling = slot;
+            links[i].prev_sibling = prev;
+        }
+        links[p].last_child = slot;
+    }
+}
+
+/// Verifies that `topo` is an exact, acyclic, doubly-linked forest mirror of live `slots`'
+/// `parent()` pointers (with arbitrary sparse sibling order), that dead slots hold empty links,
+/// that `exiting_slots` matches the exact set of live exiting slots without duplicates, and that
+/// root walks visit every live (and present) slot exactly once after its parent.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
-pub fn debug_verify_topo(nodes: &[Node], present_len: usize, topo: &[SlotTopo]) {
-    let n = nodes.len();
-    assert_eq!(topo.len(), n, "topo/nodes len mismatch");
-    assert!(present_len <= n, "present_len ({present_len}) > len ({n})");
+pub fn debug_verify_topo(
+    slots: &[Node],
+    alive: &[u64],
+    exiting_slots: &[NodeSlot],
+    root_slot: Option<NodeSlot>,
+    present_count: usize,
+    live_count: usize,
+    topo: &[SlotTopo],
+) {
+    let n = slots.len();
+    assert_eq!(topo.len(), n, "topo/slots len mismatch");
+    assert_eq!(alive.len(), n.div_ceil(64), "alive/slots len mismatch");
+    let rem = n & 63;
+    if rem != 0
+        && let Some(&last) = alive.last()
+    {
+        assert_eq!(last >> rem, 0, "alive tail padding bits non-zero");
+    }
+    let is_alive = |i: usize| i < n && ((alive[i >> 6] >> (i & 63)) & 1 != 0);
+    let pop: usize = alive.iter().map(|w| w.count_ones() as usize).sum();
+    assert_eq!(pop, live_count, "live_count != alive popcount");
+    assert_eq!(
+        present_count + exiting_slots.len(),
+        live_count,
+        "present_count + exiting_slots.len() != live_count",
+    );
     const CHILD: u8 = 1;
     const SEEN: u8 = 2;
-    let mut marks = vec![0u8; n];
-    for (i, (node, link)) in nodes.iter().zip(topo).enumerate() {
+    const EXIT_SEEN: u8 = 4;
+    rune_core::tls::thread_local! {
+        static VERIFY_MARKS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    VERIFY_MARKS.with(|cell| {
+    let mut marks = cell.borrow_mut();
+    marks.clear();
+    marks.resize(n, 0);
+    for &es in exiting_slots {
+        assert!(is_alive(es), "exiting slot {es} is dead");
+        assert!(slots[es].geom_flags.is_exiting(), "exiting slot {es} missing EXITING flag");
+        assert_eq!(marks[es] & EXIT_SEEN, 0, "duplicate exiting slot {es}");
+        marks[es] |= EXIT_SEEN;
+    }
+    let mut present_roots = 0usize;
+    for (i, (node, link)) in slots.iter().zip(topo).enumerate() {
+        if !is_alive(i) {
+            assert_eq!(*link, SlotTopo::EMPTY, "dead slot {i} has non-empty topo");
+            continue;
+        }
+        if node.geom_flags.is_exiting() {
+            assert_ne!(marks[i] & EXIT_SEEN, 0, "exiting node {i} missing from exiting_slots");
+        }
         if let Some(p) = node.parent() {
-            assert!(p < n && p != i, "node {i} invalid parent {p}");
+            assert!(p < n && p != i && is_alive(p), "node {i} invalid/dead parent {p}");
         } else {
             assert_eq!(link.prev_sibling, TOPO_NONE, "root {i} prev_sibling");
             assert_eq!(link.next_sibling, TOPO_NONE, "root {i} next_sibling");
+            if !node.geom_flags.is_exiting() {
+                present_roots += 1;
+            }
         }
         let empty_ends = (link.first_child == TOPO_NONE) == (link.last_child == TOPO_NONE);
         assert!(empty_ends, "slot {i} first_child/last_child mismatch");
         let (mut prev, mut cur) = (TOPO_NONE, decode(link.first_child));
         while let Some(c) = cur {
-            assert!(c < n, "slot {i} OOB child {c}");
-            assert_eq!(nodes[c].parent(), Some(i), "child {c} parent mismatch");
+            assert!(c < n && is_alive(c), "slot {i} OOB/dead child {c}");
+            assert_eq!(slots[c].parent(), Some(i), "child {c} parent mismatch");
             assert_eq!(topo[c].prev_sibling, prev, "child {c} prev_sibling");
-            assert!(prev == TOPO_NONE || c > prev as usize, "slot {i} order");
             assert_eq!(marks[c] & CHILD, 0, "slot {c} duplicate child");
             marks[c] |= CHILD;
             prev = c as u32;
@@ -314,49 +482,55 @@ pub fn debug_verify_topo(nodes: &[Node], present_len: usize, topo: &[SlotTopo]) 
         }
         assert_eq!(prev, link.last_child, "slot {i} last_child mismatch");
     }
-    for (i, node) in nodes.iter().enumerate() {
-        if node.parent().is_some() {
+    for (i, node) in slots.iter().enumerate() {
+        if is_alive(i) && node.parent().is_some() {
             assert_ne!(marks[i] & CHILD, 0, "non-root {i} unlinked");
         }
     }
-    let closed = nodes[..present_len]
-        .iter()
-        .all(|x| x.parent().is_none_or(|p| p < present_len));
-    let mk = |r, limit| PreorderIter {
-        nodes,
+    if present_count > 0
+        && let Some(r) = root_slot
+    {
+        assert!(is_alive(r) && !slots[r].geom_flags.is_exiting(), "root_slot {r} not present");
+        assert_eq!(slots[r].parent(), None, "root_slot {r} has parent");
+    }
+    let mk = |r, present_only| PreorderIter {
+        nodes: slots,
         topo,
         root: r,
         next: Some(r),
-        limit,
+        present_only,
     };
     let (mut visited, mut visited_present) = (0usize, 0usize);
-    for (r, _) in nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, x)| x.parent().is_none())
-    {
-        let mut pi = (r == 0 && present_len > 0 && closed).then_some(mk(0, present_len));
-        for s in mk(r, usize::MAX) {
+    for (r, node) in slots.iter().enumerate() {
+        if !is_alive(r) || node.parent().is_some() {
+            continue;
+        }
+        for s in mk(r, false) {
             assert_eq!(marks[s] & SEEN, 0, "slot {s} visited twice");
             if s != r {
-                let p = nodes[s].parent().expect("non-root parent");
+                let p = slots[s].parent().expect("non-root parent");
                 assert_ne!(marks[p] & SEEN, 0, "slot {s} before parent {p}");
             }
             marks[s] |= SEEN;
             visited += 1;
-            if s < present_len {
+            if !slots[s].geom_flags.is_exiting() {
                 visited_present += 1;
-                if let Some(it) = pi.as_mut() {
-                    assert_eq!(it.next(), Some(s), "walk_present mismatch at {s}");
-                }
             }
         }
-        if let Some(mut it) = pi {
-            assert_eq!(it.next(), None, "walk_present trailing slot");
-        }
     }
-    assert_eq!(visited_present, present_len, "missing present slots");
-    assert_eq!(visited, n, "visited {visited}/{n} (cycle/unreachable)");
+    assert_eq!(visited_present, present_count, "missing present slots");
+    assert_eq!(visited, live_count, "visited {visited}/{live_count} (cycle/unreachable)");
+    if present_roots == 1
+        && let Some(r) = root_slot
+        && slots
+            .iter()
+            .enumerate()
+            .all(|(i, x)| !is_alive(i) || x.geom_flags.is_exiting() || x.parent().is_none_or(|p| !slots[p].geom_flags.is_exiting()))
+    {
+        let walked = mk(r, true).count();
+        assert_eq!(walked, present_count, "walk_present count mismatch");
+    }
+    });
 }
 
 /// Appends detached `child` to the tail of `parent`'s intrusive child list and sets its parent.
@@ -456,6 +630,48 @@ pub fn unlink_slot(topo: &mut [SlotTopo], nodes: &mut [Node], slot: NodeSlot) ->
     topo[slot].prev_sibling = TOPO_NONE;
     topo[slot].next_sibling = TOPO_NONE;
     nodes[slot].set_parent(None);
+    Some(parent)
+}
+
+/// Unlinks `slot` from its parent's intrusive child list when currently linked (safe when a prior
+/// `replace_children` already cleared sibling links while leaving `parent_idx` intact).
+#[inline]
+pub(super) fn unlink_slot_if_linked(
+    topo: &mut [SlotTopo],
+    nodes: &mut [Node],
+    slot: NodeSlot,
+    clear_parent: bool,
+) -> Option<NodeSlot> {
+    let parent = nodes[slot].parent()?;
+    if parent < topo.len() {
+        let prev = topo[slot].prev_sibling;
+        let next = topo[slot].next_sibling;
+        let linked = prev != TOPO_NONE
+            || next != TOPO_NONE
+            || topo[parent].first_child == slot as u32
+            || topo[parent].last_child == slot as u32;
+        if linked {
+            if prev == TOPO_NONE {
+                if topo[parent].first_child == slot as u32 {
+                    topo[parent].first_child = next;
+                }
+            } else {
+                topo[prev as usize].next_sibling = next;
+            }
+            if next == TOPO_NONE {
+                if topo[parent].last_child == slot as u32 {
+                    topo[parent].last_child = prev;
+                }
+            } else {
+                topo[next as usize].prev_sibling = prev;
+            }
+            topo[slot].prev_sibling = TOPO_NONE;
+            topo[slot].next_sibling = TOPO_NONE;
+        }
+    }
+    if clear_parent {
+        nodes[slot].set_parent(None);
+    }
     Some(parent)
 }
 

@@ -307,15 +307,13 @@ fn shared_text_spec_and_handlers_are_never_mutated_or_recycled_while_shared() {
     }
     let memo_text = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find_map(|n| n.text().filter(|spec| spec.content == "memo-intact"))
         .expect("memoized TextSpec must stay intact");
     assert_eq!(memo_text.color, Color { r: 0.9, g: 0.1, b: 0.2, a: 1.0 });
     let memo_btn = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("cached-row"))
         .expect("memoized row must stay intact");
     assert!(memo_btn.handlers.on_press.is_some());

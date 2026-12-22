@@ -92,46 +92,39 @@ impl Landed {
     }
 }
 
-/// Collects ids from `old_nodes` that carry `MotionIntent::CUT` (own or inherited from an
-/// ancestor in `old_nodes` or a surviving parent in `nodes[..present_len]`).
+/// Collects removed ids from `removed` that carry `MotionIntent::CUT` (own or inherited from
+/// a pre-commit ancestor in `old` or a surviving present ancestor in `tree`).
 #[doc(hidden)] pub fn collect_cut_declared(
-    old_nodes: &[Node],
-    old_ids: &[NodeId],
-    nodes: &[Node],
-    present_len: usize,
-    node_index: &NodeIndex,
+    old: &types::OldTreeView<'_>,
+    removed: &[usize],
+    tree: &types::TreeState,
 ) -> HashSet<NodeId> {
     let mut out = HashSet::default();
-    let any = old_nodes.iter().any(|n| {
-        !n.is_moved_stub() && n.vis.cold.get().is_some_and(|c| c.motion_intent.contains(MotionIntent::CUT))
-    }) || nodes[..present_len]
-        .iter()
-        .any(|n| n.vis.cold.get().is_some_and(|c| c.motion_intent.contains(MotionIntent::CUT)));
+    if removed.is_empty() {
+        return out;
+    }
+    let has_cut = |n: &Node| {
+        n.vis.cold.get().is_some_and(|c| c.motion_intent.contains(MotionIntent::CUT))
+    };
+    let any = removed.iter().any(|&s| old.old_node(s).is_some_and(has_cut))
+        || tree.iter_present_nodes().any(has_cut);
     if !any {
         return out;
     }
-    for o in old_nodes {
-        if o.is_moved_stub() {
-            continue;
-        }
-        let own = o.vis.motion_intent.contains(MotionIntent::CUT);
-        let parent_id = o.parent().and_then(|p| old_ids.get(p).copied());
-        if own || parent_id.is_some_and(|pid| out.contains(&pid)) {
-            out.insert(o.id);
-        } else if let Some(&pi) = parent_id.and_then(|pid| node_index.get(&pid)).filter(|&&i| i < present_len) {
-            let mut cur = Some(pi);
-            let mut steps = 0usize;
-            while let Some(k) = cur {
-                if nodes[k].vis.motion_intent.contains(MotionIntent::CUT) {
-                    out.insert(o.id);
-                    break;
-                }
-                steps += 1;
-                if steps >= present_len {
-                    break;
-                }
-                cur = nodes[k].parent();
+    for &s in removed {
+        let Some(o) = old.old_node(s) else { continue };
+        let mut cur = Some(s);
+        let mut steps = 0usize;
+        let limit = old.saved_slot_len().saturating_add(1);
+        while let Some(k) = cur {
+            if steps >= limit { break; }
+            steps += 1;
+            let Some(on) = old.old_node(k) else { break };
+            if has_cut(on) || (tree.is_present(k) && tree.node(k).id == on.id && has_cut(tree.node(k))) {
+                out.insert(o.id);
+                break;
             }
+            cur = on.parent();
         }
     }
     out

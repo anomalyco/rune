@@ -2,7 +2,7 @@
 //!
 //! Stage 1 runs a scroll-only `O(1)` fast path updating only mirrored scrollers and self-contained
 //! sticky, anchored, or `screen_box` subtrees in place. Stage 2 runs a single top-down `O(dirty)`
-//! walk using [`crate::runtime::memo_reuse::A11yReusedTracker::compose_web_spans_into`], skipping
+//! walk driven by [`crate::runtime::memo_reuse::A11yDeltaTracker`], skipping
 //! clean subtrees without cloning or scanning their interior, staging deltas into
 //! [`stage::StageBuf`], and applying them in place onto the persistent [`CachedBuf`].
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -162,12 +162,6 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
         cache.open_stack.clear();
         cache.scrollers.clear();
         cache.rec_stack.clear();
-        let has_spans = if can_use_prev && tree_changed {
-            self.commit.a11y_reused.compose_web_spans_into(cache.cur.nodes_gen, nodes_gen, &mut cache.node_spans)
-        } else {
-            cache.node_spans.clear();
-            false
-        };
         if !same_topology {
             let mut b = DfsMapBuilder::start(
                 &mut cache.next_dfs_to_slot, &mut cache.next_slot_to_dfs, slot_cap, n_nodes,
@@ -175,16 +169,22 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             super::super::helpers::core_for_each_preorder_all(self, |slot| b.push(slot));
             cache.next_identity_dfs = b.finish();
         }
+        let prev_slot_cap = cache.cur.slot_to_dfs.len();
         if !can_use_prev {
             cache.dirty.invalidate();
         } else if same_topology {
             cache.dirty.populate_identity(slot_cap, !layout_changed && !text_fill_changed, !layout_changed);
-        } else if has_spans {
-            cache.dirty.populate_from_reused_spans(slot_cap, &cache.node_spans);
+        } else if tree_changed {
+            cache.dirty.populate_from_tracker(
+                &self.commit.a11y_reused,
+                cache.cur.nodes_gen,
+                nodes_gen,
+                prev_slot_cap,
+                slot_cap,
+            );
         } else {
             cache.dirty.invalidate();
         }
-        let prev_slot_cap = cache.cur.slot_to_dfs.len();
         let unclaimed_small = can_use_prev && !same_topology
             && cache.dirty.can_scan_unclaimed_gaps(prev_slot_cap, UNCLAIMED_SCAN_LIMIT);
         let strict_preorder = is_preorder && !has_exiting
@@ -208,14 +208,14 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
         let cur_identity_dfs = if same_topology { cache.cur.identity_dfs } else { cache.next_identity_dfs };
         let (prev_commits, prev_nodes_gen) = (cache.cur.commits, cache.cur.nodes_gen);
         {
-            let (id_counts, prev_nodes_ref, prev_s2d, prev_d2s, node_spans_ref, spatial_dirty_mut) = (
-                &mut cache.id_counts, &cache.cur.nodes, &cache.cur.slot_to_dfs,
-                &cache.cur.dfs_to_slot, &cache.node_spans, &mut cache.spatial_dirty,
-            );
             let can_apply_gaps = strict_preorder && cache.cur.identity_dfs && cur_identity_dfs;
+            let (id_counts, prev_nodes_ref, prev_s2d, prev_d2s, dirty_ref, spatial_dirty_mut) = (
+                &mut cache.id_counts, &cache.cur.nodes, &cache.cur.slot_to_dfs,
+                &cache.cur.dfs_to_slot, &cache.dirty, &mut cache.spatial_dirty,
+            );
             id_counts.sync_for_cache(
                 self, commits, nodes_gen, live_layout_gen, can_use_prev, tree_changed, prev_commits,
-                prev_nodes_gen, can_apply_gaps, has_spans, prev_slot_cap,
+                prev_nodes_gen, can_apply_gaps, prev_slot_cap,
                 |old_slot| {
                     let Some(&raw) = prev_s2d.get(old_slot).filter(|&&d| d != NONE) else {
                         return (rune_motion::NodeId(u64::MAX), None);
@@ -228,7 +228,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
                     };
                     (r.id, ps)
                 },
-                node_spans_ref, spatial_dirty_mut,
+                dirty_ref, spatial_dirty_mut,
             );
         }
         {
