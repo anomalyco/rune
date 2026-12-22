@@ -749,3 +749,172 @@ fn cjk_punctuation_allows_closing_emphasis_without_breaking_ascii_flanking() {
     assert!(!has_strong("__这是重点。__后面"));
     assert!(!has_strong("a**。**b"));
 }
+
+#[test]
+fn swar_inline_triggers_and_utf8_at_offsets_0_to_15() {
+    for off in 0..16 {
+        let raw_pad = "a".repeat(off);
+        let sp_pad = if off == 0 {
+            String::new()
+        } else {
+            format!("{} ", "a".repeat(off - 1))
+        };
+
+        let utf8 = format!("{raw_pad}caf\u{00e9}\u{00a0}日🦀tail");
+        for opts in [Options::empty(), Options::all()] {
+            let evs: Vec<_> = Parser::new_inline(&utf8, opts).into_offset_iter().collect();
+            assert_eq!(evs.len(), 1);
+            assert!(matches!(&evs[0].0, Event::Text(Cow::Borrowed(t)) if *t == utf8.as_str()));
+            assert_eq!(evs[0].1, 0..utf8.len());
+        }
+
+        let punct = format!("{raw_pad},'():#%\"^");
+        let p_evs: Vec<_> = Parser::new_inline(&punct, Options::all()).into_offset_iter().collect();
+        assert_eq!(p_evs.len(), 1);
+        assert!(matches!(&p_evs[0].0, Event::Text(Cow::Borrowed(t)) if *t == punct.as_str()));
+        assert!(
+            Parser::new_inline(&format!("{punct} *x*"), Options::empty())
+                .any(|e| matches!(e, Event::Start(Tag::Emphasis)))
+        );
+
+        for sep in ["\n", "\r", "\r\n"] {
+            let s = format!("{raw_pad}{sep}z");
+            let evs: Vec<_> = Parser::new_inline(&s, Options::empty()).into_offset_iter().collect();
+            assert!(evs.iter().any(|(e, r)| *e == Event::SoftBreak && *r == (off..off + sep.len())));
+        }
+
+        for disabled in ["~~x~~", "$x$", "...", "--"] {
+            let s = format!("{raw_pad}{disabled}");
+            let evs: Vec<_> = Parser::new_inline(&s, Options::empty()).collect();
+            assert!(evs.len() == 1 && matches!(&evs[0], Event::Text(Cow::Borrowed(t)) if *t == s.as_str()));
+        }
+
+        for lead in ["", "\\! "] {
+            let raw = format!("{lead}{raw_pad}");
+            let sp = format!("{lead}{sp_pad}");
+
+            let nul: String = Parser::new_inline(&format!("{raw}\0z"), Options::empty())
+                .filter_map(|e| match e {
+                    Event::Text(t) => Some(t.into_owned()),
+                    _ => None,
+                })
+                .collect();
+            assert!(nul.contains('\u{FFFD}') && !nul.contains('\0'));
+
+            assert!(
+                Parser::new_inline(&format!("{raw}\nz"), Options::empty())
+                    .any(|e| e == Event::SoftBreak)
+            );
+            assert!(
+                Parser::new_inline(&format!("{raw}![a](https://a.b)"), Options::empty())
+                    .any(|e| matches!(e, Event::Start(Tag::Image { .. })))
+            );
+            assert!(
+                Parser::new_inline(&format!("{raw}[t](https://a.b)"), Options::empty()).any(|e| {
+                    matches!(e, Event::Start(Tag::Link { link_type: LinkType::Inline, .. }))
+                })
+            );
+            assert!(
+                Parser::new_inline(&format!("{lead}[{raw_pad}]()"), Options::empty()).any(|e| {
+                    matches!(e, Event::Start(Tag::Link { link_type: LinkType::Inline, .. }))
+                })
+            );
+            assert!(
+                Parser::new_inline(&format!("{raw}<https://a.b>"), Options::empty()).any(|e| {
+                    matches!(e, Event::Start(Tag::Link { link_type: LinkType::Autolink, .. }))
+                })
+            );
+            assert!(
+                Parser::new_inline(&format!("{raw}&amp;z"), Options::empty())
+                    .any(|e| matches!(e, Event::Text(t) if t.as_ref() == "&"))
+            );
+            assert!(
+                Parser::new_inline(&format!("{raw}`x`"), Options::empty())
+                    .any(|e| matches!(e, Event::Code(t) if t.as_ref() == "x"))
+            );
+            assert!(
+                Parser::new_inline(&format!("{sp}*x*"), Options::empty())
+                    .any(|e| matches!(e, Event::Start(Tag::Emphasis)))
+            );
+            assert!(
+                Parser::new_inline(&format!("{sp}_x_"), Options::empty())
+                    .any(|e| matches!(e, Event::Start(Tag::Emphasis)))
+            );
+            assert!(
+                Parser::new_inline(&format!("{sp}~~x~~"), Options::ENABLE_STRIKETHROUGH)
+                    .any(|e| matches!(e, Event::Start(Tag::Strikethrough)))
+            );
+            assert!(
+                Parser::new_inline(&format!("{sp}$x$"), Options::ENABLE_MATH)
+                    .any(|e| matches!(e, Event::InlineMath(_)))
+            );
+            let escaped = format!("{raw}\\*z");
+            let esc_evs: Vec<_> = Parser::new_inline(&escaped, Options::empty()).collect();
+            assert!(!esc_evs.iter().any(|e| matches!(e, Event::Start(Tag::Emphasis))));
+            assert!(esc_evs.iter().any(|e| matches!(e, Event::Text(t) if t.as_ref() == "*")));
+            assert!(
+                Parser::new_inline(&format!("{raw}..."), Options::ENABLE_SMART_PUNCTUATION)
+                    .any(|e| matches!(e, Event::Text(t) if t.as_ref() == "\u{2026}"))
+            );
+            assert!(
+                Parser::new_inline(&format!("{raw}--"), Options::ENABLE_SMART_PUNCTUATION)
+                    .any(|e| matches!(e, Event::Text(t) if t.as_ref() == "\u{2013}"))
+            );
+        }
+    }
+}
+
+#[test]
+fn swar_bare_url_leads_at_offsets_0_to_15() {
+    let cases = [
+        ("http://a.b", "http://a.b"),
+        ("HTTP://a.b", "HTTP://a.b"),
+        ("https://a.b", "https://a.b"),
+        ("HTTPS://a.b", "HTTPS://a.b"),
+        ("www.a.b", "http://www.a.b"),
+        ("WWW.a.b", "http://WWW.a.b"),
+    ];
+    for off in 0..16 {
+        let pfx = if off == 0 {
+            String::new()
+        } else {
+            format!("{} ", "a".repeat(off - 1))
+        };
+        for (url, dest) in cases {
+            let s = format!("{pfx}{url}");
+            let evs: Vec<_> =
+                Parser::new_inline(&s, Options::ENABLE_AUTOLINKS).into_offset_iter().collect();
+            assert!(evs.iter().any(|(e, r)| {
+                matches!(
+                    e,
+                    Event::Start(Tag::Link {
+                        link_type: LinkType::Autolink,
+                        dest_url,
+                        ..
+                    }) if dest_url.as_ref() == dest
+                ) && *r == (off..off + url.len())
+            }));
+        }
+
+        let mixed = format!("{}hello World \u{00a0}日🦀 WWW.ok.example", "a".repeat(off));
+        let start = mixed.len() - "WWW.ok.example".len();
+        let m_evs: Vec<_> =
+            Parser::new_inline(&mixed, Options::ENABLE_AUTOLINKS).into_offset_iter().collect();
+        assert!(m_evs.iter().any(|(e, r)| {
+            matches!(
+                e,
+                Event::Start(Tag::Link {
+                    link_type: LinkType::Autolink,
+                    dest_url,
+                    ..
+                }) if dest_url.as_ref() == "http://WWW.ok.example"
+            ) && *r == (start..mixed.len())
+        }));
+
+        let no_lead = format!("{}v1.2.3", "a".repeat(off));
+        assert!(
+            !Parser::new_inline(&no_lead, Options::ENABLE_AUTOLINKS)
+                .any(|e| matches!(e, Event::Start(Tag::Link { .. })))
+        );
+    }
+}

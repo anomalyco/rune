@@ -8,7 +8,131 @@ use alloc::vec::Vec;
 
 use crate::blocks::html::{TagScan, find_bytes, scan_close_tag, scan_open_tag_cached};
 use crate::event::LinkType;
-use crate::util::is_ascii_ws;
+use crate::options::Options;
+use crate::util::{SWAR_HI, SWAR_LO, SWAR_LO7, SWAR_SPACE, eq_byte, is_ascii_ws};
+
+const TRIG_ALWAYS: u8 = 1 << 0;
+const TRIG_STRIKE: u8 = 1 << 1;
+const TRIG_MATH: u8 = 1 << 2;
+const TRIG_AUTOLINK: u8 = 1 << 3;
+const TRIG_SMART: u8 = 1 << 4;
+const SEGMAP_TRIG_MASK: u8 = TRIG_ALWAYS | TRIG_STRIKE | TRIG_MATH;
+
+/// Conservative per-byte mask of bytes that can alter a contiguous inline slice in
+/// `parse_segmap`, `emit::emit_plain`, `emit::emit_text_segment`, or `util::replace_nul`.
+///
+/// Non-ASCII UTF-8 bytes (`0x80..=0xFF`) never trigger inline parsing, bare-URL detection,
+/// smart punctuation, or NUL replacement, so they stay `0`.
+pub(super) const PLAIN_TRIGGERS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let always = b"\0\n!&*<[\\]_`";
+    let mut i = 0;
+    while i < always.len() {
+        t[always[i] as usize] |= TRIG_ALWAYS;
+        i += 1;
+    }
+    t[b'~' as usize] |= TRIG_STRIKE;
+    t[b'$' as usize] |= TRIG_MATH;
+    // Every `scan::scan_bare_url` match (`http://`, `https://`, `www.`) requires at least one
+    // `.` (both `www.` itself and `scan_gfm_domain`'s `seg_count >= 2` check). Keep this in
+    // sync with `emit::emit_plain` and `scan::scan_bare_url` if email or other scheme
+    // autolinks are added.
+    t[b'.' as usize] |= TRIG_AUTOLINK;
+    // `emit::emit_text_segment` rewrites only `...` and `--` runs when smart punctuation is on.
+    t[b'.' as usize] |= TRIG_SMART;
+    t[b'-' as usize] |= TRIG_SMART;
+    t
+};
+
+/// Returns the active [`PLAIN_TRIGGERS`] bitmask for `options`.
+#[inline]
+pub(super) const fn plain_trigger_mask(options: Options) -> u8 {
+    let mut mask = TRIG_ALWAYS;
+    if options.contains(Options::ENABLE_STRIKETHROUGH) {
+        mask |= TRIG_STRIKE;
+    }
+    if options.contains(Options::ENABLE_MATH) {
+        mask |= TRIG_MATH;
+    }
+    if options.bare_autolinks() {
+        mask |= TRIG_AUTOLINK;
+    }
+    if options.contains(Options::ENABLE_SMART_PUNCTUATION) {
+        mask |= TRIG_SMART;
+    }
+    mask
+}
+
+/// Returns `true` only when every byte in `chunk` is guaranteed to have `PLAIN_TRIGGERS[b] == 0`.
+///
+/// Accepts ASCII space (`0x20`), `0x2F..=0x5A` excluding `<` (`0x3C`), `0x61..=0x7D`, and all
+/// non-ASCII UTF-8 bytes (`0x80..=0xFF`). Every add operates on `lo7` (`<= 0x7F` per lane) so
+/// no lane can carry into its neighbor; `high` sets bit 7 for non-ASCII lanes.
+#[inline]
+const fn chunk_is_plain_safe(chunk: [u8; 8]) -> bool {
+    let w = u64::from_ne_bytes(chunk);
+    let high = w & SWAR_HI;
+    let lo7 = w & SWAR_LO7;
+    let is_space = !(lo7 ^ SWAR_SPACE).wrapping_add(SWAR_LO7);
+    let not_lt = (lo7 ^ (SWAR_LO * (b'<' as u64))).wrapping_add(SWAR_LO7);
+    let ge_2f = lo7.wrapping_add(SWAR_LO * (0x80 - 0x2f));
+    let lt_5b = !lo7.wrapping_add(SWAR_LO * (0x80 - 0x5b));
+    let ge_61 = lo7.wrapping_add(SWAR_LO * (0x80 - 0x61));
+    let lt_7e = !lo7.wrapping_add(SWAR_LO * (0x80 - 0x7e));
+    let safe = high | is_space | (ge_2f & lt_5b & not_lt) | (ge_61 & lt_7e);
+    (safe & SWAR_HI) == SWAR_HI
+}
+
+/// Returns the offset of the first byte in `bytes` matching `PLAIN_TRIGGERS[b] & mask != 0`.
+#[inline]
+pub(super) fn find_plain_trigger(bytes: &[u8], mask: u8) -> Option<usize> {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        if !chunk_is_plain_safe(*chunk) {
+            let base = idx * 8;
+            for (lane, &b) in chunk.iter().enumerate() {
+                if PLAIN_TRIGGERS[b as usize] & mask != 0 {
+                    return Some(base + lane);
+                }
+            }
+        }
+    }
+    let base = chunks.len() * 8;
+    for (lane, &b) in tail.iter().enumerate() {
+        if PLAIN_TRIGGERS[b as usize] & mask != 0 {
+            return Some(base + lane);
+        }
+    }
+    None
+}
+
+#[inline]
+const fn is_segmap_special(b: u8) -> bool {
+    b != 0 && PLAIN_TRIGGERS[b as usize] & SEGMAP_TRIG_MASK != 0
+}
+
+/// Returns the number of leading bytes in `bytes` with no dispatch arm in `parse_segmap`.
+#[inline]
+pub(super) fn skip_non_segmap_special(bytes: &[u8]) -> usize {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        if !chunk_is_plain_safe(*chunk) {
+            let base = idx * 8;
+            for (lane, &b) in chunk.iter().enumerate() {
+                if is_segmap_special(b) {
+                    return base + lane;
+                }
+            }
+        }
+    }
+    let base = chunks.len() * 8;
+    for (lane, &b) in tail.iter().enumerate() {
+        if is_segmap_special(b) {
+            return base + lane;
+        }
+    }
+    bytes.len()
+}
 
 /// Monotonic failure watermarks preventing repeated scans to EOF when a closer is absent.
 #[derive(Default, PartialEq, Eq)]
@@ -366,6 +490,26 @@ pub(super) struct BareUrlCache {
 enum DomainScan {
     Valid,
     Invalid(usize),
+}
+
+/// Returns the offset of the first `h`, `H`, `w`, or `W` byte in `bytes`, if any.
+#[inline]
+pub(super) fn find_bare_url_lead(bytes: &[u8]) -> Option<usize> {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let lower = u64::from_le_bytes(*chunk) | SWAR_SPACE;
+        let mask = eq_byte(lower, b'h') | eq_byte(lower, b'w');
+        if mask != 0 {
+            return Some(idx * 8 + (mask.trailing_zeros() >> 3) as usize);
+        }
+    }
+    let base = chunks.len() * 8;
+    for (lane, &b) in tail.iter().enumerate() {
+        if matches!(b, b'h' | b'H' | b'w' | b'W') {
+            return Some(base + lane);
+        }
+    }
+    None
 }
 
 /// Scans a GFM §6.9 bare URL (`http://`, `https://`, or `www.`) at `start` within

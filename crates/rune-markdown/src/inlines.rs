@@ -23,7 +23,12 @@ use delim::{DelimList, DelimStack, DelimTagNode, flanking_flags};
 use emit::emit_tokens;
 pub(crate) use links::is_valid_raw_label;
 use links::{extract_footnote_label, parse_inline_link, parse_link_label};
-use scan::{BacktickIndex, FailCache, scan_autolink, scan_inline_html, scan_math};
+#[cfg(test)]
+use scan::PLAIN_TRIGGERS;
+use scan::{
+    BacktickIndex, FailCache, find_plain_trigger, plain_trigger_mask, scan_autolink,
+    scan_inline_html, scan_math, skip_non_segmap_special,
+};
 use segmap::{SegMap, SegScratch};
 
 /// Document context shared across every inline parse call.
@@ -151,56 +156,6 @@ impl ParseScratch<'_> {
     }
 }
 
-const TRIG_ALWAYS: u8 = 1 << 0;
-const TRIG_STRIKE: u8 = 1 << 1;
-const TRIG_MATH: u8 = 1 << 2;
-const TRIG_AUTOLINK: u8 = 1 << 3;
-const TRIG_SMART: u8 = 1 << 4;
-
-/// Conservative per-byte mask of bytes that can alter a contiguous inline slice in
-/// `parse_segmap`, `emit::emit_plain`, `emit::emit_text_segment`, or `util::replace_nul`.
-///
-/// Non-ASCII UTF-8 bytes (`0x80..=0xFF`) never trigger inline parsing, bare-URL detection,
-/// smart punctuation, or NUL replacement, so they stay `0`.
-const PLAIN_TRIGGERS: [u8; 256] = {
-    let mut t = [0u8; 256];
-    let always = b"\0\n!&*<[\\]_`";
-    let mut i = 0;
-    while i < always.len() {
-        t[always[i] as usize] |= TRIG_ALWAYS;
-        i += 1;
-    }
-    t[b'~' as usize] |= TRIG_STRIKE;
-    t[b'$' as usize] |= TRIG_MATH;
-    // Every `scan::scan_bare_url` match (`http://`, `https://`, `www.`) requires at least one
-    // `.` (both `www.` itself and `scan_gfm_domain`'s `seg_count >= 2` check). Keep this in
-    // sync with `emit::emit_plain` and `scan::scan_bare_url` if email or other scheme
-    // autolinks are added.
-    t[b'.' as usize] |= TRIG_AUTOLINK;
-    // `emit::emit_text_segment` rewrites only `...` and `--` runs when smart punctuation is on.
-    t[b'.' as usize] |= TRIG_SMART;
-    t[b'-' as usize] |= TRIG_SMART;
-    t
-};
-
-#[inline]
-const fn plain_trigger_mask(options: Options) -> u8 {
-    let mut mask = TRIG_ALWAYS;
-    if options.contains(Options::ENABLE_STRIKETHROUGH) {
-        mask |= TRIG_STRIKE;
-    }
-    if options.contains(Options::ENABLE_MATH) {
-        mask |= TRIG_MATH;
-    }
-    if options.bare_autolinks() {
-        mask |= TRIG_AUTOLINK;
-    }
-    if options.contains(Options::ENABLE_SMART_PUNCTUATION) {
-        mask |= TRIG_SMART;
-    }
-    mask
-}
-
 /// Fast path for a single contiguous source slice `src[start..end]`.
 ///
 /// Strips trailing ASCII spaces/tabs to match `parse_segmap`. Returns `None` once handled
@@ -223,10 +178,7 @@ fn try_emit_plain_slice<'a>(
         return None;
     }
     let mask = plain_trigger_mask(options);
-    if let Some(rel) = bytes[start..end]
-        .iter()
-        .position(|&b| PLAIN_TRIGGERS[b as usize] & mask != 0)
-    {
+    if let Some(rel) = find_plain_trigger(&bytes[start..end], mask) {
         return Some((end, rel));
     }
     out.push((Event::Text(Cow::Borrowed(&src[start..end])), start..end));
@@ -570,7 +522,7 @@ fn parse_segmap<'a>(
                     i += 1;
                 }
             }
-            _ => i += 1,
+            _ => i += 1 + skip_non_segmap_special(&bytes[i + 1..end]),
         }
     }
     flush_text(&mut scratch.toks, text_start, end);

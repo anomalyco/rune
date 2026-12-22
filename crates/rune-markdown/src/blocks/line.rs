@@ -3,7 +3,9 @@
 use core::iter::FusedIterator;
 
 use crate::event::HeadingLevel;
-use crate::util::{MAX_LABEL_CHARS, is_blank_slice, is_space_or_tab, tab_stop, trim_span};
+use crate::util::{
+    MAX_LABEL_CHARS, find_line_ending, is_blank_slice, is_space_or_tab, tab_stop, trim_span,
+};
 
 use super::SpanLine;
 
@@ -33,10 +35,7 @@ impl Iterator for SplitLines<'_> {
             return None;
         }
         let start = self.pos;
-        let mut j = start;
-        while j < len && self.bytes[j] != b'\n' && self.bytes[j] != b'\r' {
-            j += 1;
-        }
+        let j = start + find_line_ending(&self.bytes[start..]);
         let content_end = j;
         let end = if j < len {
             if self.bytes[j] == b'\r' && self.bytes.get(j + 1) == Some(&b'\n') {
