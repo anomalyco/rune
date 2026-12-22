@@ -720,11 +720,10 @@ fn take_portal_scratch() -> ScratchGuard<PortalScratch> {
     tree: &types::TreeState,
     mut i: usize,
 ) -> Option<EscapeBand> {
-    let nodes = &tree.nodes;
-    let mut limit = nodes.len();
+    let mut limit = tree.slot_cap();
     while limit > 0 {
         limit -= 1;
-        let n = nodes.get(i)?;
+        let n = tree.get_node(i)?;
         if let Some(p) = n.cold.get().and_then(|c| c.portal.as_deref()) {
             if let Some(band) = p.escape_band {
                 return Some(band);
@@ -751,7 +750,7 @@ fn take_portal_scratch() -> ScratchGuard<PortalScratch> {
 /// owner is still mounted in `tree`.
 #[inline]
 #[doc(hidden)] pub fn portal_owner_index(tree: &types::TreeState, i: usize) -> Option<usize> {
-    let owner = tree.nodes.get(i)?.portal_owner_path()?;
+    let owner = tree.get_node(i)?.portal_owner_path()?;
     tree.index_of_path(owner).filter(|&oi| oi != i)
 }
 
@@ -760,7 +759,7 @@ impl RuntimeCore {
     /// owner for node `i` (including `i` itself), if mounted outside `i`'s subtree.
     #[doc(hidden)] pub fn enclosing_portal_owner_index(&self, i: usize) -> Option<usize> {
         let mut cur = Some(i);
-        let mut limit = self.tree.nodes.len();
+        let mut limit = self.tree.slot_cap();
         while let Some(a) = cur
             && limit > 0
         {
@@ -770,7 +769,7 @@ impl RuntimeCore {
             {
                 return Some(oi);
             }
-            cur = self.tree.nodes[a].parent();
+            cur = self.tree.node(a).parent();
         }
         None
     }

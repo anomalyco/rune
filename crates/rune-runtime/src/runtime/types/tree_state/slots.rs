@@ -8,7 +8,21 @@
 use std::fmt;
 use std::iter::FusedIterator;
 
-use super::{Node, NodeSlot, TreeState};
+#[cfg(any(test, feature = "test-helpers"))]
+use super::NodeGeomFlags;
+use super::{HashMap, MRect, Node, NodeId, NodeSlot, NodeTables, SlotTopo, TreeState};
+
+/// Disjoint mutable borrow of the fields needed by in-place layout and live-latch passes.
+#[doc(hidden)]
+pub struct TreeLayoutMut<'a> {
+    pub nodes: &'a mut [Node],
+    pub topo: &'a [SlotTopo],
+    pub tables: &'a NodeTables,
+    pub local_overrides: &'a mut HashMap<NodeId, MRect>,
+    pub root_origins: &'a mut Vec<[f32; 2]>,
+    pub exiting_boxes: &'a HashMap<NodeId, rune_layout::BoxLayout>,
+    pub hidden_boxes: &'a [(NodeId, rune_layout::BoxLayout)],
+}
 
 /// Opaque iterator over live `&Node` references in a [`TreeState`].
 ///
@@ -246,5 +260,80 @@ impl TreeState {
         }
         self.nodes_replaced();
         slot
+    }
+
+    /// Test-only helper returning the backing slot buffer's allocated capacity.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn slots_capacity_for_test(&self) -> usize {
+        self.nodes.capacity()
+    }
+
+    /// Test-only helper reserving exact capacity for at least `additional` additional slots.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn reserve_slots_exact_for_test(&mut self, additional: usize) {
+        self.nodes.reserve_exact(additional);
+    }
+
+    /// Test-only helper toggling `NodeGeomFlags::EXITING` on `slot` and keeping the dense
+    /// `present_len` boundary consistent while `TreeState::nodes` stays densely backed.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn set_slot_exiting_for_test(&mut self, slot: NodeSlot, exiting: bool) {
+        self.nodes[slot].geom_flags.set(NodeGeomFlags::EXITING, exiting);
+        if exiting {
+            self.present_len = self.present_len.min(slot);
+        } else if slot == self.present_len {
+            while self.present_len < self.nodes.len()
+                && !self.nodes[self.present_len].geom_flags.is_exiting()
+            {
+                self.present_len += 1;
+            }
+        }
+        self.nodes_replaced();
+    }
+
+    /// Disjoint mutable borrow of a single node slot alongside read-only geometry/table state.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    #[doc(hidden)]
+    pub fn split_node_mut(
+        &mut self,
+        slot: NodeSlot,
+    ) -> (
+        &mut Node,
+        &NodeTables,
+        &HashMap<NodeId, MRect>,
+        &HashMap<NodeId, rune_layout::BoxLayout>,
+        &[(NodeId, rune_layout::BoxLayout)],
+        &[[f32; 2]],
+    ) {
+        (
+            &mut self.nodes[slot],
+            &self.tables,
+            &self.local_overrides,
+            &self.exiting_boxes,
+            &self.hidden_boxes,
+            &self.root_origins,
+        )
+    }
+
+    /// Disjoint mutable borrow of the fields needed by in-place layout and live-latch passes.
+    #[inline]
+    #[doc(hidden)]
+    pub fn split_layout_mut(&mut self) -> TreeLayoutMut<'_> {
+        TreeLayoutMut {
+            nodes: &mut self.nodes,
+            topo: &self.topo,
+            tables: &self.tables,
+            local_overrides: &mut self.local_overrides,
+            root_origins: &mut self.root_origins,
+            exiting_boxes: &self.exiting_boxes,
+            hidden_boxes: &self.hidden_boxes,
+        }
     }
 }

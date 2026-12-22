@@ -91,10 +91,13 @@ pub struct CommitUndo {
     #[doc(hidden)] pub overrides: Vec<(NodeId, Option<MRect>)>,
     #[doc(hidden)] pub exiting_changed: Vec<(NodeSlot, bool)>,
     #[doc(hidden)] pub index_ops: Vec<(NodeId, Option<NodeSlot>)>,
+    #[doc(hidden)] pub exiting_slots_snapshot: Vec<NodeSlot>,
     #[doc(hidden)] pub saved_slot_len: usize,
     #[doc(hidden)] pub saved_root_slot: Option<NodeSlot>,
+    #[doc(hidden)] pub saved_app_root: usize,
     #[doc(hidden)] pub saved_present_count: usize,
     #[doc(hidden)] pub saved_live_count: usize,
+    #[doc(hidden)] pub saved_exiting_slots: bool,
     #[doc(hidden)] pub saved_valid: bool,
 }
 
@@ -106,14 +109,30 @@ impl CommitUndo {
         &mut self,
         slot_len: usize,
         root_slot: Option<NodeSlot>,
+        app_root: usize,
         present_count: usize,
         live_count: usize,
     ) {
         self.saved_slot_len = slot_len;
         self.saved_root_slot = root_slot;
+        self.saved_app_root = app_root;
         self.saved_present_count = present_count;
         self.saved_live_count = live_count;
         self.saved_valid = true;
+    }
+
+    /// Lazily snapshots the pre-commit exiting slots once per tentative commit pass.
+    ///
+    /// Guarded by `saved_exiting_slots` (not `!exiting_slots_snapshot.is_empty()`) so an
+    /// initially empty snapshot is preserved and restored on rollback.
+    #[inline]
+    #[doc(hidden)]
+    pub fn save_exiting_slots(&mut self, iter: impl Iterator<Item = NodeSlot>) {
+        if !self.saved_exiting_slots {
+            self.exiting_slots_snapshot.clear();
+            self.exiting_slots_snapshot.extend(iter);
+            self.saved_exiting_slots = true;
+        }
     }
 
     /// Records a slot newly inserted during the tentative commit pass.
@@ -192,10 +211,13 @@ impl CommitUndo {
         self.overrides.clear();
         self.exiting_changed.clear();
         self.index_ops.clear();
+        self.exiting_slots_snapshot.clear();
         self.saved_slot_len = 0;
         self.saved_root_slot = None;
+        self.saved_app_root = 0;
         self.saved_present_count = 0;
         self.saved_live_count = 0;
+        self.saved_exiting_slots = false;
         self.saved_valid = false;
     }
 
@@ -204,6 +226,7 @@ impl CommitUndo {
     #[doc(hidden)]
     pub fn is_empty(&self) -> bool {
         !self.saved_valid
+            && !self.saved_exiting_slots
             && self.inserted.is_empty()
             && self.updated_nodes.is_empty()
             && self.removed.is_empty()
@@ -212,6 +235,7 @@ impl CommitUndo {
             && self.overrides.is_empty()
             && self.exiting_changed.is_empty()
             && self.index_ops.is_empty()
+            && self.exiting_slots_snapshot.is_empty()
     }
 
     /// Total number of recorded undo entries across all typed lists.
@@ -240,6 +264,7 @@ impl CommitUndo {
             .saturating_add(self.overrides.capacity().saturating_mul(size_of::<(NodeId, Option<MRect>)>()))
             .saturating_add(self.exiting_changed.capacity().saturating_mul(size_of::<(NodeSlot, bool)>()))
             .saturating_add(self.index_ops.capacity().saturating_mul(size_of::<(NodeId, Option<NodeSlot>)>()))
+            .saturating_add(self.exiting_slots_snapshot.capacity().saturating_mul(size_of::<NodeSlot>()))
     }
 
     /// Shrinks excess capacity above `max(len * 2, 32)` on every list while preserving entries.
@@ -254,6 +279,7 @@ impl CommitUndo {
         shrink_vec(&mut self.overrides, UNDO_TRIM_FLOOR);
         shrink_vec(&mut self.exiting_changed, UNDO_TRIM_FLOOR);
         shrink_vec(&mut self.index_ops, UNDO_TRIM_FLOOR);
+        shrink_vec(&mut self.exiting_slots_snapshot, UNDO_TRIM_FLOOR);
     }
 }
 
@@ -325,14 +351,19 @@ mod tests {
         assert_eq!(undo.len(), 0);
         assert_eq!(undo.heap_bytes(), 0);
 
-        undo.save_scalars(10, Some(0), 8, 9);
+        undo.save_scalars(10, Some(0), 1, 8, 9);
         assert!(!undo.is_empty());
         assert_eq!(undo.len(), 0);
         assert!(undo.saved_valid);
         assert_eq!(
-            (undo.saved_slot_len, undo.saved_root_slot, undo.saved_present_count, undo.saved_live_count),
-            (10, Some(0), 8, 9),
+            (undo.saved_slot_len, undo.saved_root_slot, undo.saved_app_root, undo.saved_present_count, undo.saved_live_count),
+            (10, Some(0), 1, 8, 9),
         );
+        undo.save_exiting_slots(std::iter::empty());
+        assert!(undo.saved_exiting_slots && undo.exiting_slots_snapshot.is_empty());
+        // Second snapshot call in the same pass keeps the initial empty snapshot.
+        undo.save_exiting_slots([7, 8].into_iter());
+        assert!(undo.exiting_slots_snapshot.is_empty());
 
         for i in 0..256 {
             undo.record_inserted(i);
@@ -366,8 +397,10 @@ mod tests {
         assert!(undo.is_empty());
         assert_eq!(undo.len(), 0);
         assert!(!undo.saved_valid);
+        assert!(!undo.saved_exiting_slots);
         assert_eq!(undo.saved_slot_len, 0);
         assert_eq!(undo.saved_root_slot, None);
+        assert_eq!(undo.saved_app_root, 0);
         assert_eq!(undo.saved_present_count, 0);
         assert_eq!(undo.saved_live_count, 0);
         assert_eq!(undo.inserted.capacity(), peak_inserted_cap);

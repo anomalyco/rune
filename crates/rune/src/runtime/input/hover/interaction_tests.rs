@@ -251,7 +251,7 @@ fn node_lists_hover_or_press_nodes_is_sparse_and_covers_all_predicates() {
     expected.sort_unstable();
 
     let lists = rt.core_mut().node_lists();
-    assert_eq!(*lists, NodeLists::of(&rt.tree.nodes));
+    assert_eq!(*lists, NodeLists::of_tree(&rt.tree));
     assert!(
         lists.hover_or_press_nodes.windows(2).all(|w| w[0] < w[1]),
         "hover_or_press_nodes must stay strictly ascending"

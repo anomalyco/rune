@@ -1158,39 +1158,39 @@ fn lazy_unseen_matches_eager_and_skips_resting_and_pure_relayout_commits() {
     // 2. Direct Lazy vs Eager bit-identical parity at offset 0 and after scrolling.
     let assert_parity = |rt: &Runtime<State>| {
         let core = rt.core();
-        let nodes = &core.tree.nodes;
-        let geom = core.tree.geom(&core.commit.layout);
+        let tree = &core.tree;
+        let geom = tree.geom(&core.commit.layout);
         let mut eager_sc = UnseenScratch::default();
         let mut eager_f = paint_tracks::Finder::default();
-        let eager = core.unseen_before_and_after(
-            nodes, geom, geom, &[], true, false, false, true, &mut eager_sc, &mut eager_f,
+        let eager = core.unseen_before_and_after_tree(
+            tree, geom, geom, &[], true, false, false, true, &mut eager_sc, &mut eager_f,
         );
-        assert_eq!(eager.len(), nodes.len());
+        assert_eq!(eager.len(), tree.slot_cap());
         let mut zf = paint_tracks::Finder::default();
-        let zero = core.unseen_state(
-            nodes, geom, geom, &[], true, false, false, true, false, true, false,
+        let zero = core.unseen_state_tree(
+            tree, geom, geom, &[], true, false, false, true, false, true, false,
             UnseenScratch::default(), &mut zf,
         );
         assert!(zero.is_lazy());
         let zsc = zero.into_scratch();
         assert_eq!((zsc.sweep_runs, zsc.visited_nodes), (0, 0));
-        for i in 0..nodes.len() {
+        for (i, node) in tree.iter_slot_nodes() {
             let mut f = paint_tracks::Finder::default();
-            let mut st = core.unseen_state(
-                nodes, geom, geom, &[], true, false, false, true, false, true, false,
+            let mut st = core.unseen_state_tree(
+                tree, geom, geom, &[], true, false, false, true, false, true, false,
                 UnseenScratch::default(), &mut f,
             );
-            let got = core.is_unseen_at(&mut st, nodes, geom, geom, &[], &mut f, i, Some(i));
+            let got = core.is_unseen_at_tree(&mut st, tree, geom, geom, &[], &mut f, i, Some(i));
             assert!(st.is_lazy(), "single query at {i} must stay lazy");
-            assert_eq!(got, eager[i], "lazy/eager mismatch at {i} ({:?})", nodes[i].key);
+            assert_eq!(got, eager[i], "lazy/eager mismatch at {i} ({:?})", node.key);
         }
         let mut sf = paint_tracks::Finder::default();
-        let mut shared = core.unseen_state(
-            nodes, geom, geom, &[], true, false, false, true, false, true, false,
+        let mut shared = core.unseen_state_tree(
+            tree, geom, geom, &[], true, false, false, true, false, true, false,
             UnseenScratch::default(), &mut sf,
         );
-        for i in 0..nodes.len() {
-            let got = core.is_unseen_at(&mut shared, nodes, geom, geom, &[], &mut sf, i, Some(i));
+        for (i, _) in tree.iter_slot_nodes() {
+            let got = core.is_unseen_at_tree(&mut shared, tree, geom, geom, &[], &mut sf, i, Some(i));
             assert_eq!(got, eager[i], "shared lazy/eager mismatch at {i}");
         }
         assert!(!shared.is_lazy(), "full-tree lazy queries must promote to Eager");
@@ -1253,23 +1253,23 @@ fn lazy_unseen_matches_eager_and_skips_resting_and_pure_relayout_commits() {
     coal.frame(0.0);
     coal.frame(1.0 / 60.0);
     let ccore = coal.core();
-    let cnodes = &ccore.tree.nodes;
-    let cgeom = ccore.tree.geom(&ccore.commit.layout);
-    let s1_idx = cnodes.iter().position(|n| n.key.as_deref() == Some("s1")).unwrap();
-    let dirty_idx = cnodes.iter().position(|n| n.key.as_deref() == Some("dirty")).unwrap();
-    let off_idx = cnodes.iter().position(|n| n.key.as_deref() == Some("off")).unwrap();
+    let ctree = &ccore.tree;
+    let cgeom = ctree.geom(&ccore.commit.layout);
+    let s1_idx = ctree.find_slot(|n| n.key.as_deref() == Some("s1")).unwrap();
+    let dirty_idx = ctree.find_slot(|n| n.key.as_deref() == Some("dirty")).unwrap();
+    let off_idx = ctree.find_slot(|n| n.key.as_deref() == Some("off")).unwrap();
     let coalesced = [crate::runtime::commit::memo_reuse::CleanApplySpan {
         new_start: s1_idx,
         old_start: s1_idx,
         len: dirty_idx - s1_idx,
     }];
     let (mut csc, mut cf) = (UnseenScratch::default(), paint_tracks::Finder::default());
-    let jumped = ccore.unseen_before_and_after(
-        cnodes, cgeom, cgeom, &coalesced, true, false, false, true, &mut csc, &mut cf,
+    let jumped = ccore.unseen_before_and_after_tree(
+        ctree, cgeom, cgeom, &coalesced, true, false, false, true, &mut csc, &mut cf,
     );
     let (mut esc, mut ef) = (UnseenScratch::default(), paint_tracks::Finder::default());
-    let full = ccore.unseen_before_and_after(
-        cnodes, cgeom, cgeom, &[], true, false, false, true, &mut esc, &mut ef,
+    let full = ccore.unseen_before_and_after_tree(
+        ctree, cgeom, cgeom, &[], true, false, false, true, &mut esc, &mut ef,
     );
     assert_eq!(csc.sweep_runs, 1);
     assert_eq!(jumped[dirty_idx], full[dirty_idx]);
@@ -1282,13 +1282,13 @@ fn lazy_unseen_matches_eager_and_skips_resting_and_pure_relayout_commits() {
     );
     // Lazy mode also activates when `skip` is non-empty, stays lazy on sparse queries, and matches Eager.
     let mut lf = paint_tracks::Finder::default();
-    let mut lst = ccore.unseen_state(
-        cnodes, cgeom, cgeom, &coalesced, true, false, false, true, false, true, false,
+    let mut lst = ccore.unseen_state_tree(
+        ctree, cgeom, cgeom, &coalesced, true, false, false, true, false, true, false,
         UnseenScratch::default(), &mut lf,
     );
     assert!(lst.is_lazy());
-    assert_eq!(ccore.is_unseen_at(&mut lst, cnodes, cgeom, cgeom, &coalesced, &mut lf, dirty_idx, Some(dirty_idx)), full[dirty_idx]);
-    assert_eq!(ccore.is_unseen_at(&mut lst, cnodes, cgeom, cgeom, &coalesced, &mut lf, off_idx, Some(off_idx)), full[off_idx]);
+    assert_eq!(ccore.is_unseen_at_tree(&mut lst, ctree, cgeom, cgeom, &coalesced, &mut lf, dirty_idx, Some(dirty_idx)), full[dirty_idx]);
+    assert_eq!(ccore.is_unseen_at_tree(&mut lst, ctree, cgeom, cgeom, &coalesced, &mut lf, off_idx, Some(off_idx)), full[off_idx]);
     assert!(lst.is_lazy());
     let lsc = lst.into_scratch();
     assert_eq!(lsc.sweep_runs, 1);

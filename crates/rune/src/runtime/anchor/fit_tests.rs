@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use super::{cross_fit_bound, fit_bound, is_suppressed, unzoom_fit_bound};
+use super::{cross_fit_bound, fit_bound, is_suppressed_tree, unzoom_fit_bound};
 use crate::el::{Align, Anchor, GrowthSpec, Side, col, el, row};
 use crate::runtime::{MRect, Runtime};
 use crate::{Color, Cx, El, Env, ScrollSpec};
@@ -376,7 +376,7 @@ fn zoomed_and_overflow_suppressed_sibling_fit_popovers_admit_bounded_remounts() 
     let got_h = rt_cand.core().node_local(zoomed_idx).h;
     assert_eq!(got_h.to_bits(), want_h.to_bits(), "zoomed popover must use unzoomed ceiling");
     assert!(got_h * 1.4_f32 <= 464.0_f32, "re-zoomed height must stay <= window bound");
-    assert!(!is_suppressed(zoomed_idx, &rt_cand.core().tree.nodes, rt_cand.core().geom()));
+    assert!(!is_suppressed_tree(zoomed_idx, &rt_cand.core().tree, rt_cand.core().geom()));
     assert!(
         rt_cand
             .core()
@@ -388,7 +388,7 @@ fn zoomed_and_overflow_suppressed_sibling_fit_popovers_admit_bounded_remounts() 
         "zoomed popover must be recorded in above_fit_styles"
     );
     assert!(
-        is_suppressed(overflow_idx, &rt_cand.core().tree.nodes, rt_cand.core().geom()),
+        is_suppressed_tree(overflow_idx, &rt_cand.core().tree, rt_cand.core().geom()),
         "overflowing anchored_rect_fit popover must be suppressed"
     );
     assert_eq!(

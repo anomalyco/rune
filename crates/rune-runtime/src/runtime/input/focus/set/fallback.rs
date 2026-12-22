@@ -51,6 +51,38 @@ pub(in crate::runtime) fn find_node_at_path(
     find_node_at_path_inner(tree, nodes, path, unique)
 }
 
+/// `TreeState` counterpart of [`find_node_at_path`] probing `tree.path_ids` + `tree.node_index`
+/// in O(1) when `node_index` is synced over all live nodes, falling back to `tree.find_slot`
+/// otherwise so duplicate-path first-match order is preserved.
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::runtime) fn find_node_at_path_tree(
+    tree: &types::TreeState,
+    path: &str,
+) -> Option<usize> {
+    let len = tree.live_len();
+    if len == 0 {
+        return None;
+    }
+    let scan = || tree.find_slot(|n| n.path == path);
+    let found = if tree.node_index.is_synced_len(len) {
+        match tree.path_ids.get(path).and_then(|&id| tree.slot_of_id(id).map(|j| (id, j))) {
+            Some((id, j)) if tree.get_node(j).is_some_and(|n| n.path == path && n.id == id) => Some(j),
+            Some(_) => scan(),
+            None => None,
+        }
+    } else {
+        scan()
+    };
+    #[cfg(any(test, feature = "test-helpers"))]
+    debug_assert_eq!(
+        found,
+        scan(),
+        "find_node_at_path_tree({path:?}) differed from a linear scan",
+    );
+    found
+}
+
 /// Like [`find_node_at_path`], for `commit::apply` callers (`RuntimeCore::ride_from_end` and
 /// `RuntimeCore::fold_limit_for`, invoked exclusively from `commit::apply::growth`) whose `nodes`
 /// slice is guaranteed to be the incoming tree `tree.node_index` was just built for while
@@ -452,7 +484,9 @@ mod tests {
 
     fn synced_tree(specs: &[(u64, &str)]) -> types::TreeState {
         let mut tree = types::TreeState::new();
-        tree.nodes = specs.iter().map(|&(id, p)| bare_node(id, p)).collect();
+        for &(id, p) in specs {
+            tree.push_node_for_test(bare_node(id, p));
+        }
         tree.node_index.rebuild(specs.len());
         for (i, &(id, p)) in specs.iter().enumerate() {
             tree.path_ids.insert(types::NodePath::from(p), rune_motion::NodeId(id));
@@ -465,8 +499,8 @@ mod tests {
     #[test]
     fn find_node_at_path_rejects_separate_slice_with_matching_endpoints() {
         let mut tree = synced_tree(&[(1, "a"), (2, "b"), (3, "c"), (4, "d")]);
-        assert_eq!(find_node_at_path(&tree, &tree.nodes, "c"), Some(2));
-        assert_eq!(find_node_at_path(&tree, &tree.nodes, "x"), None);
+        assert_eq!(find_node_at_path_tree(&tree, "c"), Some(2));
+        assert_eq!(find_node_at_path_tree(&tree, "x"), None);
         assert_eq!(find_node_at_path(&tree, &[], "a"), None);
 
         // Independent slice `[A, X, C, D]`: matching len/endpoints must still find `X` at 1,
@@ -482,8 +516,8 @@ mod tests {
 
         // Duplicate-path tree keeps `node_index.len() < nodes.len()`, so both helpers scan first match.
         let dup_tree = synced_tree(&[(1, "a"), (3, "c"), (3, "c"), (4, "d")]);
-        assert_eq!(find_node_at_path(&dup_tree, &dup_tree.nodes, "c"), Some(1));
-        assert_eq!(find_node_at_path_indexed(&dup_tree, &dup_tree.nodes, "c"), Some(1));
+        assert_eq!(find_node_at_path_tree(&dup_tree, "c"), Some(1));
+        assert_eq!(find_node_at_path_indexed(&dup_tree, &duplicated, "c"), Some(1));
 
         // Incoming slice whose `node_index` was rebuilt (while `tree.nodes` holds the prior commit).
         tree.node_index.rebuild(replaced.len());
@@ -492,7 +526,7 @@ mod tests {
         }
         assert_eq!(find_node_at_path_indexed(&tree, &replaced, "x"), Some(1));
         assert_eq!(find_node_at_path_indexed(&tree, &replaced, "b"), None);
-        // Prior committed slice is no longer synced, so `find_node_at_path` falls back to scanning.
-        assert_eq!(find_node_at_path(&tree, &tree.nodes, "b"), Some(1));
+        // Prior committed tree is no longer synced, so `find_node_at_path_tree` falls back to scanning.
+        assert_eq!(find_node_at_path_tree(&tree, "b"), Some(1));
     }
 }

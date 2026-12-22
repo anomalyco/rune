@@ -689,7 +689,7 @@ fn fallback_in_new_skips_collapsed_zero_size_controls() {
     let line = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("line")).unwrap().path.clone();
     let visible = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("visible")).unwrap().path.clone();
     let gone = format!("{line}/comment");
-    let picked = rt.core().fallback_in_new(&gone, &rt.tree.nodes, rt.geom());
+    let picked = rt.core().fallback_in_new_tree(&gone, &rt.tree, rt.geom());
     assert_eq!(picked.as_deref(), Some(visible.as_str()), "fallback_in_new must skip collapsed zero-size controls");
 }
 

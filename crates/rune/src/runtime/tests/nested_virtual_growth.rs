@@ -681,7 +681,7 @@ fn non_ride_bottom_and_clamped_or_stretch_growing_parent_and_steady_state_unchan
 #[test]
 fn enclosing_growth_does_not_clamp_negative_eff_top_for_ride_bottom() {
     use crate::runtime::virtual_list::enclosing_growth::{
-        TreeGrowthMode, at_in_tree, locate_in_tree, project_in_tree,
+        TreeGrowthMode, at_in_tree_state, locate_in_tree_state, project_in_tree_state,
     };
 
     struct State {
@@ -727,15 +727,15 @@ fn enclosing_growth_does_not_clamp_negative_eff_top_for_ride_bottom() {
     let list_idx = rt.tree.index_of_path(diff_path).expect("diff node");
     let scroll_idx = rt.tree.index_of_path(&diff_ref.scroll_path).expect("scroll node");
     let geom = rt.tree.geom(&rt.commit.layout);
-    let proj = project_in_tree(&rt.tree.nodes, geom, list_idx, scroll_idx, &rt.motion, TreeGrowthMode::Applied);
+    let proj = project_in_tree_state(&rt.tree, geom, list_idx, scroll_idx, &rt.motion, TreeGrowthMode::Applied);
     assert!(proj.unsettled, "expected unsettled enclosing growth projection");
     assert!(proj.dy < -2000.0, "expected deeply negative ride_bottom dy, got {}", proj.dy);
     assert!(diff_ref.top + proj.dy < 0.0, "expected top + dy < 0, got top={} dy={}", diff_ref.top, proj.dy);
 
     for raw_scroll in [0.0, 500.0] {
         let expected = (raw_scroll - (diff_ref.top + proj.dy)).max(0.0);
-        let (off, pinned) = at_in_tree(
-            &rt.tree.nodes, geom, list_idx, scroll_idx, Some(&rt.motion), diff_ref,
+        let (off, pinned) = at_in_tree_state(
+            &rt.tree, geom, list_idx, scroll_idx, Some(&rt.motion), diff_ref,
             raw_scroll, true, TreeGrowthMode::Applied,
         );
         assert!(!pinned);
@@ -745,8 +745,8 @@ fn enclosing_growth_does_not_clamp_negative_eff_top_for_ride_bottom() {
             diff_ref.top, proj.dy
         );
         let mut cloned = diff_ref.clone();
-        let (loc_off, loc_pinned) = locate_in_tree(
-            &rt.tree.nodes, geom, list_idx, scroll_idx, Some(&rt.motion), &mut cloned,
+        let (loc_off, loc_pinned) = locate_in_tree_state(
+            &rt.tree, geom, list_idx, scroll_idx, Some(&rt.motion), &mut cloned,
             raw_scroll, true, TreeGrowthMode::Applied,
         );
         assert!(!loc_pinned);
@@ -762,7 +762,7 @@ fn nested_move_riders_on_growth_row_stop_apply_both_shifts() {
     use crate::growth::GrowTrack;
     use crate::runtime::virtual_list::enclosing_growth::{
         EnclosingGrowth, GrowthLink, GrowthRowLink, PrelayoutInput, RideBottomLink,
-        TreeGrowthMode, project_in_tree, project_prelayout,
+        TreeGrowthMode, project_in_tree_state, project_prelayout,
     };
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
@@ -806,14 +806,14 @@ fn nested_move_riders_on_growth_row_stop_apply_both_shifts() {
     let geom = rt.tree.geom(&rt.commit.layout);
     let expected_dy = -3428.0f64;
 
-    let applied = project_in_tree(&rt.tree.nodes, geom, list_idx, scroll_idx, &rt.motion, TreeGrowthMode::Applied);
+    let applied = project_in_tree_state(&rt.tree, geom, list_idx, scroll_idx, &rt.motion, TreeGrowthMode::Applied);
     assert!(applied.unsettled);
     assert!((applied.dy - expected_dy).abs() <= 1e-3, "Applied dy={} != {expected_dy}", applied.dy);
 
     let mut tx = Tx::default();
     tx.animated();
-    let pre = project_in_tree(
-        &rt.tree.nodes, geom, list_idx, scroll_idx, &rt.motion,
+    let pre = project_in_tree_state(
+        &rt.tree, geom, list_idx, scroll_idx, &rt.motion,
         TreeGrowthMode::PreApply { tx: Some(&tx), first: false, reduced_motion: false, viewport: (600.0, 400.0), geom },
     );
     assert!(pre.unsettled);
@@ -850,7 +850,7 @@ fn nested_move_riders_on_growth_row_stop_apply_both_shifts() {
 #[test]
 fn pre_apply_ride_bottom_counts_newly_closing_nested_row() {
     use crate::growth::GrowTrack;
-    use crate::runtime::virtual_list::enclosing_growth::{TreeGrowthMode, project_in_tree};
+    use crate::runtime::virtual_list::enclosing_growth::{TreeGrowthMode, project_in_tree_state};
 
     struct State {
         show_keep: bool,
@@ -885,8 +885,8 @@ fn pre_apply_ride_bottom_counts_newly_closing_nested_row() {
     let scroll_idx = rt.tree.index_of_path(&list_ref.scroll_path).expect("scroll node");
     {
         let geom = rt.tree.geom(&rt.commit.layout);
-        let proj = project_in_tree(
-            &rt.tree.nodes, geom, list_idx, scroll_idx, &rt.motion,
+        let proj = project_in_tree_state(
+            &rt.tree, geom, list_idx, scroll_idx, &rt.motion,
             TreeGrowthMode::PreApply { tx: Some(&anim_tx), first: false, reduced_motion: false, viewport: (400.0, 300.0), geom },
         );
         assert!(proj.dy.abs() <= 1e-3, "newly closing 2000 pt row must not inject spurious shift: dy={}", proj.dy);
@@ -895,8 +895,8 @@ fn pre_apply_ride_bottom_counts_newly_closing_nested_row() {
     // While outer_row is also actively growing (`500` vs `2936`), deficit still offsets layout.
     rt.motion.grows.get_mut(&outer_row_id).unwrap().h = 500.0;
     let geom = rt.tree.geom(&rt.commit.layout);
-    let proj_grow = project_in_tree(
-        &rt.tree.nodes, geom, list_idx, scroll_idx, &rt.motion,
+    let proj_grow = project_in_tree_state(
+        &rt.tree, geom, list_idx, scroll_idx, &rt.motion,
         TreeGrowthMode::PreApply { tx: Some(&anim_tx), first: false, reduced_motion: false, viewport: (400.0, 300.0), geom },
     );
     assert!(
@@ -920,8 +920,8 @@ fn pre_apply_ride_bottom_counts_newly_closing_nested_row() {
     let list_idx = rt_empty.tree.index_of_path(list_path).expect("list node");
     let scroll_idx = rt_empty.tree.index_of_path(&list_ref.scroll_path).expect("scroll node");
     let geom = rt_empty.tree.geom(&rt_empty.commit.layout);
-    let proj_empty = project_in_tree(
-        &rt_empty.tree.nodes, geom, list_idx, scroll_idx, &rt_empty.motion,
+    let proj_empty = project_in_tree_state(
+        &rt_empty.tree, geom, list_idx, scroll_idx, &rt_empty.motion,
         TreeGrowthMode::PreApply { tx: Some(&anim_tx), first: false, reduced_motion: false, viewport: (400.0, 300.0), geom },
     );
     assert!(proj_empty.dy.abs() <= 1e-3, "sole newly closing row dy={} != 0.0", proj_empty.dy);

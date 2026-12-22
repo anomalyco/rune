@@ -493,7 +493,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn on_memory_pressure(&mut self, critical: bool, unseen: bool) {
         if critical || unseen {
             self.text.flush_retired_paragraphs();
-            if self.commit.spare_layout.take().is_some() {
+            if self.commit.spare_layout.take().is_some() | self.commit.spare_tree.take().is_some() {
                 self.commit.sync_layout_gauge();
             }
         }
@@ -522,21 +522,7 @@ impl RuntimeCore {
     }
 
     fn compact_layout_at_rest(&mut self) {
-        if self.commit.layout.needs_compact_at_rest() {
-            let (nodes, memo_reuse) = (&mut self.tree.nodes, &mut self.commit.memo_reuse);
-            self.commit.layout.trim_with_parked(
-                true,
-                None,
-                |me, slot| {
-                    debug_assert!((me as usize) < nodes.len());
-                    if let Some(n) = nodes.get_mut(me as usize) {
-                        n.taffy = slot;
-                    }
-                },
-                |table| memo_reuse.remap_parked_slots(table),
-            );
-            self.commit.sync_layout_gauge();
-        }
+        self.compact_layout_and_tree(crate::runtime::commit::compact::CompactMode::TrimAtRest);
     }
 
     fn rest_inner(&mut self, unseen_budgeted: bool) {

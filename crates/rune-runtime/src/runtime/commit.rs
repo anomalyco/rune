@@ -75,6 +75,7 @@ macro_rules! measurement {
 #[doc(hidden)] pub mod prepare;
 #[doc(hidden)] pub mod apply;
 #[doc(hidden)] pub mod apply_scratch;
+#[doc(hidden)] pub mod compact;
 #[doc(hidden)] pub mod device;
 #[doc(hidden)] pub mod eager_scroll_cull;
 #[doc(hidden)] pub mod fired;
@@ -201,6 +202,12 @@ macro_rules! measurement {
     /// Reusable scratch layout engine for non-committing `Measurement` passes (`content_height`,
     /// `measure_content`), cleared when returned and dropped on trim, rest, hide, or pressure.
     #[doc(hidden)] pub spare_layout: Option<LayoutEngine>,
+    /// Reusable scratch `TreeState` for non-committing `Measurement` passes; dropped on trim, rest, or pressure.
+    #[doc(hidden)] pub spare_tree: Option<Box<types::TreeState>>,
+    /// Reusable per-commit slot delta lists for in-place commit passes.
+    #[doc(hidden)] pub delta_scratch: types::CommitDelta,
+    /// Reusable per-commit rollback undo journal for in-place commit passes.
+    #[doc(hidden)] pub undo_scratch: types::CommitUndo,
 }
 
 impl CommitState {
@@ -261,6 +268,9 @@ impl CommitState {
             record_view_reads: false,
             view_reads: None,
             spare_layout: None,
+            spare_tree: None,
+            delta_scratch: types::CommitDelta::default(),
+            undo_scratch: types::CommitUndo::default(),
             #[cfg(debug_assertions)]
             last_commit_clock: f64::NEG_INFINITY,
         }
@@ -388,6 +398,9 @@ impl CommitState {
             .storage_stats()
             .total_retained_bytes
             .saturating_add(self.spare_layout.as_ref().map_or(0, |s| s.storage_stats().total_retained_bytes))
+            .saturating_add(self.spare_tree.as_deref().map_or(0, |t| size_of::<types::TreeState>().saturating_add(t.retained_bytes_with_memo(None))))
+            .saturating_add(self.delta_scratch.heap_bytes())
+            .saturating_add(self.undo_scratch.heap_bytes())
             .saturating_add(self.apply_scratch.estimated_bytes())
             .saturating_add(self.layout_seen.estimated_bytes())
             .saturating_add(self.a11y_reused.heap_bytes())
@@ -440,6 +453,9 @@ impl CommitState {
     fn shrink_tables(&mut self) {
         use crate::runtime::rest::{shrink_map, shrink_set, shrink_vec};
         self.spare_layout = None;
+        self.spare_tree = None;
+        self.delta_scratch.trim();
+        self.undo_scratch.trim();
         self.apply_scratch.rest();
         self.eager_scroll_cull.shrink();
         self.layout_seen.shrink_tables();
@@ -669,13 +685,7 @@ impl RuntimeCore {
         self.commit.keep_memo_since(self.commit.memo_since, cold_now_s);
         self.commit.recent_virtuals.stamp_pending(cold_now_s);
         self.commit.layout_seen.stamp_pending_cold(cold_now_s);
-        if self.commit.layout.needs_compact() {
-            let (nodes, memo_reuse) = (&mut self.tree.nodes, &mut self.commit.memo_reuse);
-            self.commit.layout.trim_with_parked(false, None, |me, slot| {
-                debug_assert!((me as usize) < nodes.len());
-                if let Some(n) = nodes.get_mut(me as usize) { n.taffy = slot; }
-            }, |table| memo_reuse.remap_parked_slots(table));
-        }
+        self.compact_layout_and_tree(compact::CompactMode::TrimAfterCommit);
         self.track_focused_rows();
         if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) {
             self.sync_arena_gauges();

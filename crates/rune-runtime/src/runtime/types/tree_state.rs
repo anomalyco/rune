@@ -4,7 +4,7 @@
 mod slots;
 mod topo;
 #[doc(hidden)] pub use gauges::sync_tracked_slab_gauge;
-#[doc(hidden)] pub use slots::{ExitingSlots, NodesIter, SlotNodesIter};
+#[doc(hidden)] pub use slots::{ExitingSlots, NodesIter, SlotNodesIter, TreeLayoutMut};
 
 use super::*;
 
@@ -463,9 +463,8 @@ impl TreeState {
     #[inline]
     fn view_root(&self) -> usize {
         usize::from(
-            self.nodes
-                .first()
-                .is_some_and(|n| n.key.as_deref() == Some(crate::titlebar::FRAME_KEY)),
+            self.root_slot()
+                .is_some_and(|r| self.node(r).key.as_deref() == Some(crate::titlebar::FRAME_KEY)),
         )
     }
 
@@ -479,13 +478,15 @@ impl TreeState {
         let margin = |k: Option<&str>| k == Some("playground-margin");
         let wraps =
             |k: &str| k == "playground-closed" || margin(Some(k)) || crate::runtime::tooling_hooks::is_playground_stage(k);
-        let nodes = &self.nodes;
-        self.app_root = nodes
-            .iter()
-            .position(|n| {
-                !margin(n.key.as_deref())
+        self.app_root = self
+            .walk_nodes()
+            .find_map(|(i, n)| {
+                (!margin(n.key.as_deref())
                     && n.parent()
-                        .is_some_and(|p| nodes[p].key.as_deref().is_some_and(wraps))
+                        .and_then(|p| self.get_node(p))
+                        .and_then(|pn| pn.key.as_deref())
+                        .is_some_and(wraps))
+                .then_some(i)
             })
             .unwrap_or(view_root);
     }
@@ -531,7 +532,7 @@ impl TreeState {
     }
     #[inline]
     #[doc(hidden)] pub fn node_by_id(&self, id: NodeId) -> Option<&Node> {
-        self.nodes.get(*self.node_index.get(&id)?)
+        self.get_node(*self.node_index.get(&id)?)
     }
     #[inline]
     #[doc(hidden)] pub fn id_of_path(&self, path: &str) -> Option<NodeId> {
@@ -545,7 +546,7 @@ impl TreeState {
             .get(path)
             .and_then(|id| self.node_index.get(id))
             .copied()
-            .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == path))
+            .filter(|&i| self.get_node(i).is_some_and(|n| n.path == path))
     }
 
     /// Pre-collected relocated [`El::portal`](crate::El::portal) root indices when fresh.

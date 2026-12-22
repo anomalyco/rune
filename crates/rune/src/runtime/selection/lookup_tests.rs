@@ -456,11 +456,11 @@ fn positioned_text_lookup_trims_uncopied_and_secure_ancestors_suppress_highlight
         let sec_target = core.node_target(sec_idx);
         // Clear `sec_child`'s own `IN_SECURE` and `redacted` bits on a cloned prefix so the
         // `*_in` slice helpers also exercise ancestor-only `node_is_secure_in` walking.
-        let mut prefix = core.tree.nodes[..=sec_idx].to_vec();
+        let mut prefix: Vec<_> = core.tree.iter_nodes().take(sec_idx + 1).cloned().collect();
         prefix[sec_idx].flags.set(crate::runtime::types::NodeFlags::IN_SECURE, false);
         prefix[sec_idx].text_mut().expect("sec_child text").redacted = false;
         assert!(!prefix[sec_idx].in_secure() && !prefix[sec_idx].is_secure());
-        assert!(!std::ptr::eq(prefix.as_slice(), core.tree.nodes.as_slice()));
+        assert_ne!(prefix.as_ptr().addr(), core.tree.storage_ptr());
 
         assert!(core.highlight_boxes(sec_idx, sec_target).is_empty());
         assert!(core.highlight_boxes_in(&prefix, sec_idx, sec_target, 1.0).is_empty());

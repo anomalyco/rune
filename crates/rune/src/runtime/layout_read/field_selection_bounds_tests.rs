@@ -48,7 +48,7 @@ fn assert_bounds_parity<S: 'static>(
     label: &str,
 ) {
     let core = rt.core();
-    let expected_uncached = core.field_selection_bounds_uncached(&core.tree.nodes);
+    let expected_uncached = core.field_selection_bounds_uncached_tree();
     let actual_cached = core.field_selection_bounds_in_tree();
     assert_eq!(
         actual_cached
@@ -59,7 +59,7 @@ fn assert_bounds_parity<S: 'static>(
             .map(|(p, b)| (&**p, b.map(f32::to_bits))),
         "{label}: cached bounds differ from uncached bounds (0-ULP)",
     );
-    let expected_from_boxes = core.field_selection_bounds_from_boxes(&core.tree.nodes);
+    let expected_from_boxes = core.field_selection_bounds_from_boxes_tree();
     let actual_for_key = field_selection_bounds_of(&actual_cached, key);
     let expected_for_key = field_selection_bounds_of(&expected_from_boxes, key);
     assert_eq!(
@@ -67,7 +67,7 @@ fn assert_bounds_parity<S: 'static>(
         expected_for_key.map(|b| b.map(f32::to_bits)),
         "{label}: window-space bounds differ from range_boxes union (0-ULP: {actual_for_key:?} vs {expected_for_key:?})",
     );
-    let boxes = core.field_selection_boxes_uncached(&core.tree.nodes);
+    let boxes = core.field_selection_boxes_uncached_tree();
     let expected_union = fold_rect_boxes(field_selection_of(&boxes, key));
     assert_eq!(
         actual_for_key.map(|b| b.map(f32::to_bits)),

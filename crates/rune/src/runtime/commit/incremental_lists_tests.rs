@@ -126,7 +126,7 @@ fn assert_incremental_matches_fresh<S: 'static>(rt: &mut Runtime<S>, label: &str
     let lists_a = rt.core_mut().node_lists();
     let lists_b = rt.core_mut().node_lists();
     assert!(Rc::ptr_eq(&lists_a, &lists_b), "{label}: expected node_lists() to return cached Rc");
-    let fresh_lists = crate::runtime::node_lists::NodeLists::of(&rt.core().tree.nodes);
+    let fresh_lists = crate::runtime::node_lists::NodeLists::of_tree(&rt.core().tree);
     assert_eq!(*lists_a, fresh_lists, "{label}: incremental NodeLists diverged from full fill");
     drop((lists_a, lists_b));
 

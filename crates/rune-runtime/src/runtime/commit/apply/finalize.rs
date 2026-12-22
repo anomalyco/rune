@@ -309,11 +309,8 @@ impl RuntimeCore {
         }
         // Reinstall `self.commit.layout` before `scroll_layout_overflow` and `sync_modals`/`sync_follows`
         // so geometry reads see the committed store and callbacks release evicted `PARKED` slots.
-        taffy.compact_if_sparse_with_parked(
-            |me, slot| self.tree.nodes[me as usize].taffy = slot,
-            |table| self.commit.memo_reuse.remap_parked_slots(table),
-        );
         self.commit.layout = taffy;
+        self.compact_layout_and_tree(crate::runtime::commit::compact::CompactMode::IfSparseAtCommitEnd);
         self.sync_virtual_scroll_owners(present_len);
         let live_layout_gen = self.frame.live_layout_gen;
         if !self.commit.apply_scratch.prev_summary.scroll.is_empty() {

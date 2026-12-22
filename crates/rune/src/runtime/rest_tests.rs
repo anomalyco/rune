@@ -45,7 +45,7 @@ fn runtime_rest_shrinks_retained_tables_prunes_exited_paths_and_preserves_paint_
 
     rt.rest();
     assert!(rt.tree.path_ids.len() <= 16, "exited paths pruned: {}", rt.tree.path_ids.len());
-    assert!(rt.tree.nodes.capacity() <= 128, "nodes capacity shrank: {}", rt.tree.nodes.capacity());
+    assert!(rt.tree.slots_capacity_for_test() <= 128, "nodes capacity shrank: {}", rt.tree.slots_capacity_for_test());
     assert!(rt.tree.spare_nodes.capacity() <= 128, "spare_nodes shrank: {}", rt.tree.spare_nodes.capacity());
     assert!(rt.paint.inh_scratch.capacity() <= 128, "inh_scratch shrank: {}", rt.paint.inh_scratch.capacity());
     assert!(rt.text.cached_layout_count() <= 2, "only start-page layout kept: {}", rt.text.cached_layout_count());

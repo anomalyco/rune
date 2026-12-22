@@ -39,7 +39,7 @@ fn keyed<T: 'static>(rt: &Runtime<T>, key: &str) -> Vec<usize> {
 /// elements sit.
 fn in_step(rt: &mut Runtime<S>, card: bool) -> Rc<NodeLists> {
     let lists = rt.core_mut().node_lists();
-    assert_eq!(*lists, NodeLists::of(&rt.tree.nodes));
+    assert_eq!(*lists, NodeLists::of_tree(&rt.tree));
     let card_at = keyed(rt, "card");
     assert_eq!(card_at.len(), usize::from(card), "{:?}", card_at);
     let mut layout = keyed(rt, "kept");
@@ -112,7 +112,7 @@ fn a_tree_with_no_observers_lists_none_and_reports_nothing() {
         rt.frame(1.0 / 60.0);
     }
     let lists = rt.core_mut().node_lists();
-    assert_eq!(*lists, NodeLists::of(&rt.tree.nodes));
+    assert_eq!(*lists, NodeLists::of_tree(&rt.tree));
     assert_eq!(lists.rewind_targets_tree(&rt.tree), keyed(&rt, "a").as_slice());
     assert!(lists.scrolls.is_empty() && lists.on_layout.is_empty() && lists.on_screen_layout.is_empty());
     assert!(lists.on_drawn_layout.is_empty() && lists.on_visible.is_empty() && lists.live.is_empty());
@@ -194,7 +194,7 @@ fn live_sources_tracks_pixels_live_text_and_bindings_across_memo_reuse_and_wakes
 
     let check = |rt: &mut Runtime<LiveApp>| {
         let lists = rt.core_mut().node_lists();
-        assert_eq!(*lists, NodeLists::of(&rt.tree.nodes));
+        assert_eq!(*lists, NodeLists::of_tree(&rt.tree));
         let px_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("memo-px")).unwrap();
         let txt_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("memo-live-txt")).unwrap();
         let op_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("dyn-op")).unwrap();
@@ -240,7 +240,7 @@ fn rewind_targets_is_lazy_matches_predicate_invalidates_and_ignores_cache_in_eq(
     rt.frame(0.0);
 
     let lists = rt.core_mut().node_lists();
-    let unqueried = NodeLists::of(&rt.tree.nodes);
+    let unqueried = NodeLists::of_tree(&rt.tree);
     assert_eq!(lists.estimated_bytes(), 0, "rewind_targets must stay unallocated until queried");
     assert_eq!(unqueried.estimated_bytes(), 0);
     assert_eq!(*lists, unqueried);
@@ -264,7 +264,7 @@ fn rewind_targets_is_lazy_matches_predicate_invalidates_and_ignores_cache_in_eq(
     assert_eq!(unqueried.estimated_bytes(), 0);
 
     // Every mutating method resets the cached buffer back to 0 B.
-    let mut scratch = NodeLists::of(&rt.tree.nodes);
+    let mut scratch = NodeLists::of_tree(&rt.tree);
     for reset in [
         NodeLists::clear as fn(&mut NodeLists),
         NodeLists::rest,
@@ -298,7 +298,7 @@ fn rewind_targets_is_lazy_matches_predicate_invalidates_and_ignores_cache_in_eq(
         Env::default(),
     );
     plain.frame(0.0);
-    scratch.copy_from(&NodeLists::of(&plain.tree.nodes));
+    scratch.copy_from(&NodeLists::of_tree(&plain.tree));
     assert!(scratch.rewind_targets_tree(&plain.tree).is_empty());
     assert_eq!(scratch.estimated_bytes(), 0);
 }

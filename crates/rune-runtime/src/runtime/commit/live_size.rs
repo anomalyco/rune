@@ -129,14 +129,14 @@ impl RuntimeCore {
             return LiveSizeResult::default();
         }
         let lists = self.node_lists();
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let mut any_running = false;
         for &i in &lists.live {
-            let Some(id) = (i < present_len).then(|| self.tree.nodes[i].id) else {
+            if !self.tree.is_present(i) {
                 continue;
-            };
+            }
+            let id = self.tree.node(i).id;
             let mut collapse: Option<bool> = None;
-            if let Some(cold) = self.tree.nodes[i].cold.get() {
+            if let Some(cold) = self.tree.node(i).cold.get() {
                 for b in &cold.live {
                     if b.enter.is_none() {
                         continue;
@@ -166,7 +166,7 @@ impl RuntimeCore {
                 }
             }
             if let Some(c) = collapse {
-                self.tree.nodes[i].set_collapsing(c);
+                self.tree.node_mut(i).set_collapsing(c);
             }
         }
         self.frame.live_size_springs = any_running;
@@ -181,17 +181,16 @@ impl RuntimeCore {
     #[cfg(debug_assertions)]
     #[doc(hidden)] pub fn sync_live_sizes_for_check(&mut self, app: &dyn ViewDriver) -> bool {
         let lists = self.node_lists();
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let clock = self.clock;
         for &i in &lists.live {
-            if i >= present_len {
+            if !self.tree.is_present(i) {
                 continue;
             }
-            let Some(id) = self.tree.nodes.get(i).map(|n| n.id) else { continue };
+            let id = self.tree.node(i).id;
             if !self.scene.contains(id) || self.is_exiting(id) {
                 continue;
             }
-            let n = &mut self.tree.nodes[i];
+            let n = self.tree.node_mut(i);
             if !crate::runtime::selectable::freeze::has_frozen_live_node(&self.edit.selectable.frozen_texts, n)
                 && let Some(ex) = n.cold.extra_mut()
                 && let Some(tn) = ex.text.as_mut()
@@ -236,7 +235,10 @@ impl RuntimeCore {
         patches: &[LiveSizePatch],
         reflows: &[LiveTextReflow],
     ) -> LiveSizeResult {
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        let present_len = self.tree.present_count();
+        let Some(root_slot) = self.tree.root_slot() else {
+            return LiveSizeResult::default();
+        };
         if present_len == 0 || self.commit.commits == 0 {
             return LiveSizeResult::default();
         }
@@ -247,8 +249,8 @@ impl RuntimeCore {
         // touching `prev_above_fit` or running layout.
         let mut would_dirty = false;
         for &patch in patches {
-            let Some(idx) = self.mounted_live_patch_node(patch, present_len, fits_w, fits_h) else { continue };
-            let n = &self.tree.nodes[idx];
+            let Some(idx) = self.mounted_live_patch_node(patch, fits_w, fits_h) else { continue };
+            let n = self.tree.node(idx);
             let dim = patch.dim();
             let cur = self
                 .commit
@@ -263,7 +265,7 @@ impl RuntimeCore {
                 break;
             }
         }
-        let has_live_reflow = reflows.iter().any(|r| !r.snap_only && self.mounted_live_node(r.id, present_len).is_some());
+        let has_live_reflow = reflows.iter().any(|r| !r.snap_only && self.mounted_live_node(r.id).is_some());
         if !would_dirty && !has_live_reflow {
             for r in reflows.iter().filter(|r| r.snap_only) {
                 reflow::snap_reflow_chain(
@@ -333,9 +335,9 @@ impl RuntimeCore {
 
         // Apply the live dimension patches onto the restored Taffy styles.
         for &patch in patches {
-            let Some(idx) = self.mounted_live_patch_node(patch, present_len, fits_w, fits_h) else { continue };
+            let Some(idx) = self.mounted_live_patch_node(patch, fits_w, fits_h) else { continue };
             let dim = patch.dim();
-            let cur = self.commit.layout.style(self.tree.nodes[idx].taffy);
+            let cur = self.commit.layout.style(self.tree.node(idx).taffy);
             if if patch.is_height { cur.size().height == dim } else { cur.size().width == dim } {
                 continue;
             }
@@ -344,16 +346,16 @@ impl RuntimeCore {
             set_node_style(&mut self.commit.layout, &self.tree.nodes[..present_len], idx, style);
         }
         for r in reflows {
-            if !r.snap_only && let Some(idx) = self.mounted_live_node(r.id, present_len) {
-                reflow::mark_dirty_up_to(&mut self.commit.layout, &self.tree.nodes[..present_len], idx, 0);
+            if !r.snap_only && let Some(idx) = self.mounted_live_node(r.id) {
+                reflow::mark_dirty_up_to(&mut self.commit.layout, &self.tree.nodes[..present_len], idx, root_slot);
             }
         }
 
-        let mut preserve_node_index = scratch.collect_indices() && self.tree.node_index.is_synced_len(self.tree.nodes.len());
+        let mut preserve_node_index = scratch.collect_indices() && self.tree.node_index.is_synced_len(self.tree.live_len());
         let mut taffy = std::mem::replace(&mut self.commit.layout, LayoutEngine::with_capacity(0));
         let mut all_nodes = std::mem::take(&mut self.tree.nodes);
 
-        let (scale, viewport, root_id) = (self.env.scale, self.viewport, all_nodes[0].taffy);
+        let (scale, viewport, root_id) = (self.env.scale, self.viewport, all_nodes[root_slot].taffy);
         let orig_root_style = fits_w.then(|| taffy.style(root_id).clone());
 
         let mut text_epoch = self.text.text_epoch();
@@ -558,10 +560,10 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn mounted_live_node(&self, id: NodeId, present_len: usize) -> Option<usize> {
+    fn mounted_live_node(&self, id: NodeId) -> Option<usize> {
         let &idx = self.tree.node_index.get(&id)?;
-        (idx < present_len
-            && self.tree.nodes[idx].id == id
+        (self.tree.is_present(idx)
+            && self.tree.node(idx).id == id
             && self.scene.contains(id)
             && !self.is_exiting(id)
             && self.commit.layout.mounted_node_index(id.0) == Some(idx))
@@ -569,9 +571,9 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn mounted_live_patch_node(&self, patch: LiveSizePatch, present_len: usize, fits_w: bool, fits_h: bool) -> Option<usize> {
-        let idx = self.mounted_live_node(patch.id, present_len)?;
-        (idx != 0 || if patch.is_height { fits_h } else { fits_w }).then_some(idx)
+    fn mounted_live_patch_node(&self, patch: LiveSizePatch, fits_w: bool, fits_h: bool) -> Option<usize> {
+        let idx = self.mounted_live_node(patch.id)?;
+        (Some(idx) != self.tree.root_slot() || if patch.is_height { fits_h } else { fits_w }).then_some(idx)
     }
 
     #[inline(never)]
