@@ -247,7 +247,7 @@ fn layer_scope_culling_nesting_empty_elision_and_blend_modes() {
         Instance::end_layer(),
         // Nested unclipped layers with only off-tile children: cascaded empty-layer elision.
         plain_layer([0.0, 0.0, 50.0, 50.0], NO_CLIP),
-        plain_layer([0.0, 0.0, 50.0, 50.0], NO_CLIP).with_blend_mode(BlendMode::Multiply),
+        plain_layer([0.0, 0.0, 50.0, 50.0], NO_CLIP),
         rect_inst([300.0, 300.0, 20.0, 20.0], 3.0),
         Instance::end_layer(),
         Instance::end_layer(),
@@ -381,11 +381,11 @@ fn layer_filter_outsets_expand_cull_rect() {
         Instance::begin_layer([0.0, 0.0, 50.0, 50.0], [500.0, 500.0, 600.0, 600.0], blur_spec),
         rect_inst([505.0, 505.0, 10.0, 10.0], 1.0),
         Instance::end_layer(),
-        // 3..9: Nested blur layers (`5 + 5` -> `30 px` outset around tile `[100, 100, 200, 200]`).
+        // 3..9: Visible nested Gaussian blur layers retain all children so tight bbox stays exact.
         Instance::begin_layer([0.0, 0.0, 10.0, 10.0], NO_CLIP, half_blur),
         Instance::begin_layer([0.0, 0.0, 10.0, 10.0], NO_CLIP, half_blur),
-        rect_inst([75.0, 120.0, 10.0, 10.0], 2.0), // within 30 px left of 100 -> kept
-        rect_inst([10.0, 120.0, 10.0, 10.0], 3.0), // far outside -> dropped
+        rect_inst([75.0, 120.0, 10.0, 10.0], 2.0),
+        rect_inst([10.0, 120.0, 10.0, 10.0], 3.0),
         Instance::end_layer(),
         Instance::end_layer(),
         // 9: padding rect (off-tile) so drop shadow sits at 10
@@ -419,7 +419,7 @@ fn layer_filter_outsets_expand_cull_rect() {
 
     let out = cap.shifted_tile(100, 100, 100, 100);
     assert_layers_balanced(&out.instances);
-    assert_eq!(tags_of(&out.instances), vec![2.0, 4.0, 7.0, 9.0, 11.0]);
+    assert_eq!(tags_of(&out.instances), vec![2.0, 3.0, 4.0, 7.0, 9.0, 11.0]);
     assert_eq!(out.layer_drop_shadows.len(), 1);
     assert_eq!(out.layer_drop_shadows[0].box_rect[0], -100.0);
     assert_eq!(out.layer_motion_blurs.len(), 1);
@@ -667,4 +667,115 @@ fn tiled_capture_matches_unculled_and_avoids_over_allocation() {
     for k in 0..per_tile as usize {
         assert_eq!(bytes_of(&out.instances[k]), bytes_of(&reference[start + k]));
     }
+}
+
+#[test]
+fn visible_gaussian_blur_and_blurred_drop_shadow_retain_distant_children() {
+    let mut cap = empty_capture((400, 200));
+    let blur = LayerSpec { blur: 15.0, ..LayerSpec::default() };
+    let ds_vis = LayerDropShadowDraw::new(
+        7,
+        [0.0, 0.0, 40.0, 40.0],
+        &[DropShadowEntry { offset_px: [2.0, 2.0], sigma_px: 15.0, color: [0.0, 0.0, 0.0, 1.0] }],
+    )
+    .expect("visible blurred drop shadow");
+    let ds_off = LayerDropShadowDraw::new(
+        11,
+        [250.0, 0.0, 40.0, 40.0],
+        &[DropShadowEntry { offset_px: [2.0, 2.0], sigma_px: 15.0, color: [0.0, 0.0, 0.0, 1.0] }],
+    )
+    .expect("disjoint blurred drop shadow");
+    cap.layer_drop_shadows = vec![ds_vis.clone(), ds_off.clone()];
+    cap.instances = vec![
+        // 0..4: 100-px tile, Gaussian blur sigma=15, visible rect + distant overflow at x=200.
+        Instance::begin_layer([0.0, 0.0, 40.0, 40.0], NO_CLIP, blur),
+        rect_inst([10.0, 10.0, 20.0, 20.0], 1.0),
+        rect_inst([200.0, 10.0, 20.0, 20.0], 2.0),
+        Instance::end_layer(),
+        // 4..7: disjoint clipped Gaussian blur scope is still skipped.
+        Instance::begin_layer([250.0, 0.0, 40.0, 40.0], [250.0, 0.0, 300.0, 40.0], blur),
+        rect_inst([260.0, 10.0, 10.0, 10.0], 99.0),
+        Instance::end_layer(),
+        // 7..11: visible blurred drop shadow retains distant overflow child.
+        tagged_layer([0.0, 0.0, 40.0, 40.0], NO_CLIP, LAYER_DROP_SHADOW_PARAM, ds_vis.state_hash),
+        rect_inst([10.0, 10.0, 20.0, 20.0], 3.0),
+        rect_inst([200.0, 10.0, 20.0, 20.0], 4.0),
+        Instance::end_layer(),
+        // 11..14: disjoint clipped blurred drop shadow is still skipped.
+        tagged_layer(
+            [250.0, 0.0, 40.0, 40.0],
+            [250.0, 0.0, 300.0, 40.0],
+            LAYER_DROP_SHADOW_PARAM,
+            ds_off.state_hash,
+        ),
+        rect_inst([260.0, 10.0, 10.0, 10.0], 98.0),
+        Instance::end_layer(),
+    ];
+    let out = cap.shifted_tile(0, 0, 100, 100);
+    assert_layers_balanced(&out.instances);
+    assert_eq!(tags_of(&out.instances), vec![1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(out.layer_drop_shadows.len(), 1);
+    assert_eq!(out.layer_drop_shadows[0].layer_instance, 4);
+}
+
+#[test]
+fn non_normal_blend_child_preserved_for_parent_isolation() {
+    let mut cap = empty_capture((400, 200));
+    let blur = LayerSpec { blur: 10.0, ..LayerSpec::default() };
+    cap.instances = vec![
+        // Parent { Empty Multiply, Multiply(off-tile child), disjoint Multiply, blurred Multiply, BackdropBlur }.
+        plain_layer([0.0, 0.0, 100.0, 100.0], NO_CLIP),
+        plain_layer([10.0, 10.0, 20.0, 20.0], NO_CLIP).with_blend_mode(BlendMode::Multiply),
+        Instance::end_layer(),
+        plain_layer([10.0, 10.0, 20.0, 20.0], NO_CLIP).with_blend_mode(BlendMode::Multiply),
+        rect_inst([300.0, 10.0, 10.0, 10.0], 1.0),
+        Instance::end_layer(),
+        plain_layer([300.0, 0.0, 40.0, 40.0], [300.0, 0.0, 340.0, 40.0])
+            .with_blend_mode(BlendMode::Multiply),
+        rect_inst([310.0, 10.0, 10.0, 10.0], 99.0),
+        Instance::end_layer(),
+        Instance::begin_layer([105.0, 0.0, 40.0, 40.0], [105.0, 0.0, 150.0, 40.0], blur)
+            .with_blend_mode(BlendMode::Multiply),
+        rect_inst([110.0, 10.0, 10.0, 10.0], 2.0),
+        Instance::end_layer(),
+        kind_inst(KIND_BACKDROP_BLUR, [0.0, 0.0, 50.0, 50.0], 3.0),
+        Instance::end_layer(),
+    ];
+    let out = cap.shifted_tile(0, 0, 100, 100);
+    assert_layers_balanced(&out.instances);
+    assert_eq!(tags_of(&out.instances), vec![1.0, 2.0, 3.0]);
+    // 14 input instances minus the 3-instance unblurred disjoint Multiply child = 11.
+    assert_eq!(out.instances.len(), 11);
+    assert_eq!(out.instances[1].layer_blend_mode(), BlendMode::Multiply);
+    assert_eq!(out.instances[2].kind(), Some(Kind::LayerEnd));
+}
+
+#[test]
+fn missing_mask_sidecar_and_unclosed_disjoint_scope_fail_closed() {
+    let mut cap = empty_capture((400, 200));
+    cap.instances = vec![
+        tagged_layer([0.0, 0.0, 20.0, 20.0], NO_CLIP, LAYER_MASK_PARAM, 0),
+        rect_inst([300.0, 10.0, 10.0, 10.0], 1.0),
+        Instance::end_layer(),
+        // Empty missing-mask layer is also never elided.
+        tagged_layer([0.0, 0.0, 20.0, 20.0], NO_CLIP, LAYER_MASK_PARAM, 0),
+        Instance::end_layer(),
+    ];
+    let out = cap.shifted_tile(0, 0, 100, 100);
+    assert_layers_balanced(&out.instances);
+    assert_eq!(tags_of(&out.instances), vec![1.0]);
+    assert_eq!(out.instances.len(), 5);
+
+    // Unclosed disjoint scope falls back to the unculled shifted clone.
+    let mut unclosed = empty_capture((400, 200));
+    unclosed.instances = vec![
+        rect_inst([300.0, 10.0, 10.0, 10.0], 1.0),
+        plain_layer([250.0, 0.0, 20.0, 20.0], [250.0, 0.0, 280.0, 20.0]),
+        rect_inst([10.0, 10.0, 10.0, 10.0], 2.0),
+    ];
+    let fb = unclosed.shifted_tile(10, 20, 100, 100);
+    assert_eq!(fb.instances.len(), 3);
+    assert_eq!(fb.instances[0].rect[0], 290.0);
+    assert_eq!(fb.instances[2].rect[0], 0.0);
+    assert_eq!(fb.instances[2].rect[1], -10.0);
 }

@@ -58,6 +58,7 @@ enum LayerDecision {
 
 #[derive(Clone, Copy)]
 struct SidecarOrder {
+    masks_sorted: bool,
     motion_blurs_sorted: bool,
     scroll_fade_blurs_sorted: bool,
     drop_shadows_sorted: bool,
@@ -225,8 +226,8 @@ fn shifted_tile_unculled<S: Clone>(
 }
 
 /// Returns conservative `[left, top, right, bottom]` input-sampling expansion pads (device pixels)
-/// for a non-cached, non-shader, untransformed `Kind::Layer`, or `None` when the layer must fail
-/// closed (`ScopeMode::KeepAll`).
+/// for a non-cached, non-shader, unblurred, untransformed, normal-blend `Kind::Layer`, or `None`
+/// when the layer must fail closed (`ScopeMode::KeepAll`).
 fn layer_filter_pads<S>(
     capture: &SubtreeCapture<S>,
     order: SidecarOrder,
@@ -234,16 +235,17 @@ fn layer_filter_pads<S>(
     inst: &Instance,
     p3: f32,
 ) -> Option<[f32; 4]> {
-    let blur_pad = (3.0 * layer_blur_sigma(inst.params[2])).ceil();
-    let filter_pad = if inst.layer_filter().is_linear() {
-        0.0
-    } else {
-        1.0
-    };
-    let base = blur_pad + filter_pad;
+    let base = if inst.layer_filter().is_linear() { 0.0 } else { 1.0 };
     let [mut pl, mut pt, mut pr, mut pb] = [base; 4];
-    if p3 == 0.0 || p3 == LAYER_MASK_PARAM || p3 == LAYER_FADE_STOPS_PARAM {
+    if p3 == 0.0 || p3 == LAYER_FADE_STOPS_PARAM {
         return Some([pl, pt, pr, pb]);
+    }
+    if p3 == LAYER_MASK_PARAM {
+        let draw = find_layer_draw(&capture.layer_masks, order.masks_sorted, layer_idx, |d| {
+            d.layer_instance
+        })?;
+        return (all_finite_4(draw.box_rect) && draw.angle.is_finite())
+            .then_some([pl, pt, pr, pb]);
     }
     if p3 == LAYER_MOTION_BLUR_PARAM {
         let draw = find_layer_draw(
@@ -310,7 +312,16 @@ fn layer_filter_pads<S>(
             layer_idx,
             |d| d.layer_instance,
         )?;
-        if !all_finite_4(draw.reach_px) || draw.reach_px.iter().any(|&v| v < 0.0) {
+        // Blurred drop shadows build a reduced-resolution grid (`blur_dimensions(content_size,
+        // sigma)`) from tight child bounds (`drop_shadow/gpu.rs`), so retain all children intact.
+        // Sharp-only entries (`sigma_px == 0.0`) sample full-resolution texels directly.
+        if !all_finite_4(draw.reach_px)
+            || draw.reach_px.iter().any(|&v| v < 0.0)
+            || draw
+                .entries()
+                .iter()
+                .any(|e| !e.sigma_px.is_finite() || e.sigma_px > 0.0)
+        {
             return None;
         }
         // An output shadow shifted by `+offset` samples source pixels at `x - offset`, so left/top
@@ -332,6 +343,7 @@ fn enter_layer<S>(
     inst: &Instance,
     spatial_id: u16,
     parent_mode: ScopeMode,
+    has_parent: bool,
 ) -> LayerDecision {
     let keep_all = LayerDecision::Enter {
         mode: ScopeMode::KeepAll,
@@ -349,19 +361,33 @@ fn enter_layer<S>(
     {
         return keep_all;
     }
+    let p3 = inst.params[3];
+    let blend_mode = inst.layer_blend_mode();
+    let blur_sigma = layer_blur_sigma(inst.params[2]);
+    // In `layers/scan.rs`, own filter support expands `raw_vis` before clamping to
+    // `[-support, viewport + support]`; inside a parent, a non-normal `BlendMode` child whose
+    // `raw_vis` stays non-empty forces parent isolation (`scopes_blend` in `plan/decide.rs`).
+    if has_parent
+        && !blend_mode.is_normal()
+        && (!inst.params[2].is_finite()
+            || blur_sigma > 0.0
+            || p3 == LAYER_MOTION_BLUR_PARAM
+            || p3 == LAYER_DROP_SHADOW_PARAM)
+    {
+        return keep_all;
+    }
     // `Instance::clip` applies after layer filtering and transforms, so a disjoint clip guarantees
     // zero output contribution into `parent_rect`. Plain layers do not cull on `inst.rect` because
     // children may overflow their content-bound hint (`Instance::begin_layer`).
     let Some(eff) = intersect_clip_padded(parent_rect, inst.clip) else {
         return LayerDecision::Skip;
     };
-    let p3 = inst.params[3];
     let turn = inst.layer_transform();
     if p3 == LAYER_CACHE_PARAM {
         // Cached layers fix `edges` to `inst.rect` (`layers/scan.rs`). Skip when disjoint, but once
         // retained keep every child so no tile can populate a half-drawn retained cache target.
         if turn.is_none() && inst.params[2].is_finite() {
-            let blur_pad = (3.0 * layer_blur_sigma(inst.params[2])).ceil();
+            let blur_pad = (3.0 * blur_sigma).ceil();
             let pad = shader_consts::GROW_FLAT + TILE_CULL_PAD + blur_pad;
             let bounds = [r[0] - pad, r[1] - pad, r[0] + r[2] + pad, r[1] + r[3] + pad];
             if all_finite_4(bounds) && !rects_overlap(bounds, eff) {
@@ -370,11 +396,15 @@ fn enter_layer<S>(
         }
         return keep_all;
     }
+    // Gaussian blur derives a reduced-resolution grid (`scale = size / reduced`) from tight child
+    // bounds (`layer_blur.rs`, `blur_atlas/pipelines.rs`), and any non-normal `BlendMode` layer
+    // forces parent isolation (`plan/decide.rs`), so retain both scope and children once visible.
     if p3 == LAYER_SHADER_PARAM
         || turn.is_some()
         || inst.layer_mips()
-        || !inst.layer_blend_mode().preserves_transparent_source()
+        || !blend_mode.is_normal()
         || !inst.params[2].is_finite()
+        || blur_sigma > 0.0
     {
         return keep_all;
     }
@@ -571,6 +601,7 @@ pub(super) fn shifted_tile<S: Clone>(
         && capture.backdrop_filters.is_empty()
         && capture.effect_backdrops.is_empty());
     let order = SidecarOrder {
+        masks_sorted: capture.layer_masks.is_sorted_by_key(|d| d.layer_instance),
         motion_blurs_sorted: capture
             .layer_motion_blurs
             .is_sorted_by_key(|d| d.layer_instance),
@@ -614,7 +645,15 @@ pub(super) fn shifted_tile<S: Clone>(
         match kind {
             Some(Kind::Layer) => {
                 let parent_mode = stack.last().map_or(root_mode, |frame| frame.mode);
-                match enter_layer(capture, order, old_idx, inst, spatial_id, parent_mode) {
+                match enter_layer(
+                    capture,
+                    order,
+                    old_idx,
+                    inst,
+                    spatial_id,
+                    parent_mode,
+                    !stack.is_empty(),
+                ) {
                     LayerDecision::Skip => {
                         skip_depth = 1;
                     }
@@ -657,6 +696,10 @@ pub(super) fn shifted_tile<S: Clone>(
                 }
             }
         }
+    }
+
+    if skip_depth > 0 {
+        return shifted_tile_unculled(capture, x, y, width, height);
     }
 
     let (
