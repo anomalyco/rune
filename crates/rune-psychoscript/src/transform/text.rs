@@ -10,6 +10,158 @@ use std::cmp::Reverse;
 
 use oxc_ast::ast::{BindingPattern, ModuleExportName, StringLiteral};
 
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_SPACE: u64 = 0x2020_2020_2020_2020;
+const UTF8_LINE_SEP_LEAD: u8 = 0xE2;
+
+/// Sets bit 7 of each byte lane matching `needle` with zero carries (valid for all `u8`).
+#[inline]
+const fn eq_byte_mask(word: u64, needle: u8) -> u64 {
+    let x = word ^ ((needle as u64) * SWAR_LO);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+/// Sets bit 7 of each ASCII byte lane in `lo..=hi` with zero carries (`1 <= lo <= hi <= 0x7f`).
+#[inline]
+const fn in_ascii_range(word: u64, lo: u8, hi: u8) -> u64 {
+    let lo7 = word & SWAR_LO7;
+    !word
+        & lo7.wrapping_add(((0x80 - lo) as u64) * SWAR_LO)
+        & !lo7.wrapping_add(((0x7f - hi) as u64) * SWAR_LO)
+        & SWAR_HI
+}
+
+#[inline]
+const fn ident_continue_mask(word: u64) -> u64 {
+    in_ascii_range(word | (0x20 * SWAR_LO), b'a', b'z')
+        | in_ascii_range(word, b'0', b'9')
+        | eq_byte_mask(word, b'_')
+        | eq_byte_mask(word, b'$')
+}
+
+#[inline]
+const fn ascii_ws_mask(word: u64) -> u64 {
+    eq_byte_mask(word, b' ')
+        | eq_byte_mask(word, b'\t')
+        | eq_byte_mask(word, b'\n')
+        | eq_byte_mask(word, b'\r')
+        | eq_byte_mask(word, b'\x0C')
+}
+
+#[inline]
+const fn line_break_candidate_mask(word: u64) -> u64 {
+    eq_byte_mask(word, b'\n')
+        | eq_byte_mask(word, b'\r')
+        | eq_byte_mask(word, UTF8_LINE_SEP_LEAD)
+}
+
+#[inline]
+const fn is_line_break_candidate(b: u8) -> bool {
+    matches!(b, b'\n' | b'\r' | UTF8_LINE_SEP_LEAD)
+}
+
+#[inline]
+const fn js_string_escape_mask(word: u64) -> u64 {
+    eq_byte_mask(word, b'\\')
+        | eq_byte_mask(word, b'"')
+        | eq_byte_mask(word, b'\t')
+        | line_break_candidate_mask(word)
+}
+
+#[inline]
+const fn is_js_string_escape_candidate(b: u8) -> bool {
+    matches!(b, b'\\' | b'"' | b'\t') || is_line_break_candidate(b)
+}
+
+#[inline]
+fn swar_find(
+    bytes: &[u8],
+    word_mask: impl Fn(u64) -> u64,
+    byte_pred: impl Fn(u8) -> bool,
+) -> Option<usize> {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, &chunk) in chunks.iter().enumerate() {
+        let mask = word_mask(u64::from_le_bytes(chunk));
+        if mask != 0 {
+            return Some(idx * 8 + (mask.trailing_zeros() >> 3) as usize);
+        }
+    }
+    tail.iter()
+        .position(|&b| byte_pred(b))
+        .map(|lane| chunks.len() * 8 + lane)
+}
+
+#[inline]
+fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    swar_find(bytes, |w| eq_byte_mask(w, needle), |b| b == needle)
+}
+
+#[inline]
+fn find_line_break_candidate(bytes: &[u8]) -> Option<usize> {
+    swar_find(bytes, line_break_candidate_mask, is_line_break_candidate)
+}
+
+/// Advances `i` past ASCII whitespace (`u8::is_ascii_whitespace`) within `b[..limit]`.
+#[inline]
+fn skip_ascii_ws(b: &[u8], mut i: usize, limit: usize) -> usize {
+    let slice = &b[..limit.min(b.len())];
+    if i >= slice.len() || !slice[i].is_ascii_whitespace() {
+        return i;
+    }
+    i += 1;
+    if i >= slice.len() || !slice[i].is_ascii_whitespace() {
+        return i;
+    }
+    let (chunks, tail) = slice[i..].as_chunks::<8>();
+    for (idx, &chunk) in chunks.iter().enumerate() {
+        let word = u64::from_le_bytes(chunk);
+        if word != SWAR_SPACE {
+            let non_ws = !ascii_ws_mask(word) & SWAR_HI;
+            if non_ws != 0 {
+                return i + idx * 8 + (non_ws.trailing_zeros() >> 3) as usize;
+            }
+        }
+    }
+    i += chunks.len() * 8;
+    i + tail
+        .iter()
+        .take_while(|&&c| c.is_ascii_whitespace())
+        .count()
+}
+
+/// Advances `i` past ASCII identifier-continue bytes (`[A-Za-z0-9_$]`) in `b`.
+#[inline]
+fn skip_ascii_ident_continue(b: &[u8], mut i: usize) -> usize {
+    let (chunks, tail) = b[i..].as_chunks::<8>();
+    for (idx, &chunk) in chunks.iter().enumerate() {
+        let non_ident = !ident_continue_mask(u64::from_le_bytes(chunk)) & SWAR_HI;
+        if non_ident != 0 {
+            return i + idx * 8 + (non_ident.trailing_zeros() >> 3) as usize;
+        }
+    }
+    i += chunks.len() * 8;
+    i + tail.iter().take_while(|&&c| is_ident_continue(c)).count()
+}
+
+/// Advances `i` (just after `/*`) past the closing `*/` within `b[..limit]`, or to `limit`.
+#[inline]
+fn skip_block_comment(b: &[u8], mut i: usize, limit: usize) -> usize {
+    let end = limit.min(b.len());
+    while i + 1 < end {
+        let Some(rel) = find_byte(&b[i..end - 1], b'*') else {
+            return end;
+        };
+        let star = i + rel;
+        if b[star + 1] == b'/' {
+            return star + 2;
+        }
+        i = star + 1;
+    }
+    end
+}
+
 /// Replacement payload for a source [`Edit`], keeping erasures and semicolons inline and indexing
 /// arbitrary replacement text into `Collector::arena`.
 #[derive(Clone, Copy)]
@@ -151,21 +303,23 @@ pub(super) fn needs_asi_semicolon(source: &str, end: usize) -> bool {
     }
     let next = skip_ws_and_comments(bytes, end, bytes.len());
     next < bytes.len()
-        && bytes[end..next].contains(&b'\n')
+        && find_byte(&bytes[end..next], b'\n').is_some()
         && matches!(bytes[next], b'(' | b'[' | b'`' | b'/' | b'+' | b'-')
 }
 
+#[inline]
 pub(super) fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b == b'$'
 }
 
+#[inline]
 pub(super) fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
 pub(super) fn prop_access(name: &str) -> String {
     let b = name.as_bytes();
-    if !b.is_empty() && is_ident_start(b[0]) && b[1..].iter().all(|&c| is_ident_continue(c)) {
+    if !b.is_empty() && is_ident_start(b[0]) && skip_ascii_ident_continue(b, 1) == b.len() {
         [".", name].concat()
     } else {
         let mut out = String::with_capacity(name.len() + 4);
@@ -182,18 +336,24 @@ pub(super) fn write_js_string_literal(s: &str, out: &mut String) {
     let bytes = s.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
-    while i < bytes.len() {
+    while let Some(rel) = swar_find(
+        &bytes[i..],
+        js_string_escape_mask,
+        is_js_string_escape_candidate,
+    ) {
+        i += rel;
         let (esc, width) = match bytes[i] {
             b'\\' => ("\\\\", 1),
             b'"' => ("\\\"", 1),
             b'\n' => ("\\n", 1),
             b'\r' => ("\\r", 1),
             b'\t' => ("\\t", 1),
-            0xE2 if i + 2 < bytes.len() && bytes[i + 1] == 0x80 => match bytes[i + 2] {
-                0xA8 => ("\\u2028", 3),
-                0xA9 => ("\\u2029", 3),
+            UTF8_LINE_SEP_LEAD => match bytes.get(i + 1..i + 3) {
+                Some([0x80, 0xA8]) => ("\\u2028", 3),
+                Some([0x80, 0xA9]) => ("\\u2029", 3),
                 _ => {
-                    i += 1;
+                    // `0xE2` starts a 3-byte UTF-8 scalar whose two continuations cannot escape.
+                    i = (i + 3).min(bytes.len());
                     continue;
                 }
             },
@@ -216,20 +376,14 @@ pub(super) fn write_js_string_literal(s: &str, out: &mut String) {
 }
 
 pub(super) fn skip_ws_and_comments(b: &[u8], mut i: usize, limit: usize) -> usize {
-    while i < limit {
+    let end = limit.min(b.len());
+    while i < end {
         if b[i].is_ascii_whitespace() {
-            i += 1;
-        } else if i + 1 < limit && b[i] == b'/' && b[i + 1] == b'/' {
-            i += 2;
-            while i < limit && b[i] != b'\n' {
-                i += 1;
-            }
-        } else if i + 1 < limit && b[i] == b'/' && b[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < limit && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(limit);
+            i = skip_ascii_ws(b, i, end);
+        } else if i + 1 < end && b[i] == b'/' && b[i + 1] == b'/' {
+            i = find_byte(&b[i + 2..end], b'\n').map_or(end, |rel| i + 2 + rel);
+        } else if i + 1 < end && b[i] == b'/' && b[i + 1] == b'*' {
+            i = skip_block_comment(b, i + 2, end);
         } else {
             break;
         }
@@ -267,9 +421,7 @@ pub(super) fn find_last_keyword(
         }
         if is_ident_start(b[i]) {
             let s = i;
-            while i < limit && is_ident_continue(b[i]) {
-                i += 1;
-            }
+            i = skip_ascii_ident_continue(&b[..limit], i + 1);
             if &source[s..i] == kw {
                 found = Some(s);
             }
@@ -296,3 +448,7 @@ pub(super) fn byte_to_line_col(source: &str, offset: usize) -> (usize, usize) {
     }
     (line, col)
 }
+
+#[cfg(test)]
+#[path = "text_fast_tests.rs"]
+mod text_fast_tests;
