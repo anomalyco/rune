@@ -665,9 +665,10 @@ fn scan_primitives_match_scalar_across_alignments_and_adjacent_bytes() {
         }
         for b in [b' ', b'\t', b'\r', b'\n', b'>', b'|', b':', b'-', b'`'] {
             let mut buf = vec![b; pad];
+            assert_eq!(scan::run_len(&buf, 0), pad);
             if pad > 0 {
                 buf[pad - 1] = b'z';
-                assert_eq!(scan::run_len(&buf, 0), pad - 1);
+                assert_eq!(scan::run_len(&buf, 0), ref_run_len(&buf, 0));
             }
             assert_eq!(scan::is_cm_blank(&buf), buf.iter().all(|&c| matches!(c, b' ' | b'\t' | b'\r')));
             assert_eq!(scan::is_blank_or_quote(&buf), buf.iter().all(|&c| matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b'>')));
