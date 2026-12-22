@@ -148,7 +148,7 @@ impl RuntimeCore {
     /// modal scope exist, or before `inh_scratch` matches `nodes`).
     fn group_band_stamp(&self, g: usize, group_id: crate::NodeId) -> Option<GroupBandStamp> {
         if !self.tree.built
-            || self.paint.inh_scratch.len() != self.tree.nodes.len()
+            || self.paint.inh_scratch.len() != self.tree.live_len()
             || self.kbd.modal_scope.is_some()
             || self.scene.store().active_len() != 0
             || self.scene.has_pending_present()
@@ -257,7 +257,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn shown_box(&self, j: usize) -> Option<[f32; 4]> {
         if self.is_text_hidden(j) { return None; }
         let r = self.drawn_box(j);
-        if !self.tree.built || self.paint.inh_scratch.len() != self.tree.nodes.len() {
+        if !self.tree.built || self.paint.inh_scratch.len() != self.tree.live_len() {
             return Some(r);
         }
         if self.paint.drawn.get(j).is_none_or(|d| d[2] <= 0.0 || d[3] <= 0.0) {

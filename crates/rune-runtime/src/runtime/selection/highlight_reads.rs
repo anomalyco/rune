@@ -17,16 +17,16 @@ fn authored_highlight_range(h: &crate::text::TextHighlight) -> std::ops::Range<u
 
 /// Whether node `i` is inside scroll viewport `viewport` without crossing an `El::above` overlay
 /// boundary.
-fn in_viewport(nodes: &[Node], i: usize, viewport: usize) -> bool {
+fn in_viewport(tree: &crate::runtime::types::TreeState, i: usize, viewport: usize) -> bool {
     let mut cur = Some(i);
     while let Some(p) = cur {
         if p == viewport {
             return true;
         }
-        if nodes[p].above.is_some() {
+        if tree.node(p).above.is_some() {
             return false;
         }
-        cur = nodes[p].parent();
+        cur = tree.node(p).parent();
     }
     false
 }
@@ -100,19 +100,18 @@ impl RuntimeCore {
         if key.is_empty() {
             return None;
         }
-        let nodes = &self.tree.nodes;
-        let vp_win = self.placed(nodes, viewport, true);
+        let vp_win = self.placed(&self.tree.nodes, viewport, true);
         let mut first_match: Option<(NodeId, std::ops::Range<usize>)> = None;
         let mut win_union: Option<[f32; 4]> = None;
 
         let mut visit = |i: usize| {
-            let n = &nodes[i];
+            let n = self.tree.node(i);
             let Some(spec) = n.text_spec() else { return };
             if spec.cold.highlights.is_empty()
                 || n.is_secure()
                 || self.subtree_exiting(i)
                 || self.subtree_unmounted(i)
-                || !in_viewport(nodes, i, viewport)
+                || !in_viewport(&self.tree, i, viewport)
             {
                 return;
             }
@@ -152,8 +151,8 @@ impl RuntimeCore {
             if ranges.is_empty() && carets.is_empty() {
                 return;
             }
-            let nt = self.geom().target(nodes, i);
-            let node_win = self.placed(nodes, i, true);
+            let nt = self.node_target(i);
+            let node_win = self.placed(&self.tree.nodes, i, true);
             let dx = node_win[0] - nt[0];
             let dy = node_win[1] - nt[1];
             let field_scroll_x = self.single_line_field_scroll(n, spec);
@@ -180,7 +179,7 @@ impl RuntimeCore {
 
         match index {
             Some(ix) => ix.marked(key).into_iter().for_each(&mut visit),
-            None => (0..nodes.len()).for_each(&mut visit),
+            None => self.tree.walk_nodes().for_each(|(i, _)| visit(i)),
         }
 
         let (node, range) = first_match?;
@@ -214,7 +213,7 @@ impl RuntimeCore {
         if uncaptured == 0 {
             return;
         }
-        if anchor_lookups > 0 && !self.tree.nodes.is_empty() {
+        if anchor_lookups > 0 && !self.tree.is_empty() {
             self.tree.prepare_key_index(self.commit.commit_gen(), anchor_lookups * 2);
         }
         let Some(cold) = tx.cold.as_deref_mut() else { return };
@@ -247,9 +246,8 @@ impl RuntimeCore {
         let Some(v) = self.live_vertical_scroll_viewport(index, &query.viewport) else {
             return HighlightLayoutBatch::from_parts(None, [0.0, 0.0], [0.0, 0.0], previous_anchor, None, vec![None; query.keys.len()]);
         };
-        let nodes = &self.tree.nodes;
-        let vp_win = self.placed(nodes, v, true);
-        let st = self.scroll.scrolls.get(&nodes[v].id);
+        let vp_win = self.placed(&self.tree.nodes, v, true);
+        let st = self.scroll.scrolls.get(&self.tree.node(v).id);
         let scroll_offset = st.map_or([0.0, 0.0], |s| [s.x.shift() as f32, s.offset as f32]);
         let scroll_max = st.map_or([0.0, 0.0], |s| [s.x.max as f32, s.max as f32]);
         if query.keys.is_empty() {
@@ -283,13 +281,13 @@ impl RuntimeCore {
 
         let mut accum: Vec<Option<Accum>> = (0..query.keys.len()).map(|_| None).collect();
         let mut visit = |i: usize| {
-            let n = &nodes[i];
+            let n = self.tree.node(i);
             let Some(spec) = n.text_spec() else { return };
             if spec.cold.highlights.is_empty()
                 || n.is_secure()
                 || self.subtree_exiting(i)
                 || self.subtree_unmounted(i)
-                || !in_viewport(nodes, i, v)
+                || !in_viewport(&self.tree, i, v)
             {
                 return;
             }
@@ -310,8 +308,8 @@ impl RuntimeCore {
             if hits.is_empty() {
                 return;
             }
-            let nt = self.geom().target(nodes, i);
-            let node_win = self.placed(nodes, i, true);
+            let nt = self.node_target(i);
+            let node_win = self.placed(&self.tree.nodes, i, true);
             let dx = node_win[0] - nt[0];
             let dy = node_win[1] - nt[1];
             let field_scroll_x = self.single_line_field_scroll(n, spec);
@@ -388,7 +386,7 @@ impl RuntimeCore {
                 }
             }
             None => {
-                for i in 0..nodes.len() {
+                for (i, _) in self.tree.walk_nodes() {
                     visit(i);
                 }
             }
@@ -441,7 +439,7 @@ impl RuntimeCore {
             return;
         }
         let lookups: usize = active.iter().map(|(q, _, _)| q.keys.len() + 1).sum();
-        if !self.tree.nodes.is_empty() {
+        if !self.tree.is_empty() {
             self.tree.prepare_key_index(self.commit.commit_gen(), lookups);
         }
         let resolved: Vec<(HighlightReadFn, HighlightLayoutBatch)> = {

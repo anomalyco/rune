@@ -516,6 +516,21 @@ pub struct FlightDest {
     off
 }
 
+#[inline]
+pub(super) fn ancestor_scene_offset_tree(tree: &types::TreeState, scene: &Scene, parent: Option<usize>) -> [f32; 2] {
+    let mut off = [0.0f32; 2];
+    let mut cur = parent;
+    while let Some(pi) = cur {
+        let n = tree.node(pi);
+        if let Some(o) = scene.get(n.id, prop::OFFSET) {
+            off[0] += o.x;
+            off[1] += o.y;
+        }
+        cur = n.parent();
+    }
+    off
+}
+
 /// Edge delta `rest - end` between where a matched flight lands on screen (under `held` zoom,
 /// ancestor scene offsets `anc_off` and scroll/growth `dxy`) and where its scene path ends.
 #[inline]

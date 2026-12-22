@@ -307,24 +307,24 @@ impl Launches {
     }
 
     /// Whether any active placeholder guard belongs to an airborne launch whose bubble is still
-    /// mounted in `node_index`, so a mid-flight card re-match can carry its receiver along.
-    #[doc(hidden)] pub fn has_live_airborne_source(&self, node_index: &NodeIndex) -> bool {
+    /// mounted in `tree`, so a mid-flight card re-match can carry its receiver along.
+    #[doc(hidden)] pub fn has_live_airborne_source(&self, tree: &types::TreeState) -> bool {
         !self.recent_sources.is_empty()
-            && self.recent_sources.iter().any(|e| self.has_live_airborne_from(e.source, node_index))
+            && self.recent_sources.iter().any(|e| self.has_live_airborne_from(e.source, tree))
     }
 
-    fn has_live_airborne_from(&self, source: NodeId, node_index: &NodeIndex) -> bool {
+    fn has_live_airborne_from(&self, source: NodeId, tree: &types::TreeState) -> bool {
         self.launches.iter().any(|l| {
-            matches!(&l.phase, LaunchPhase::Airborne(Airborne::Launched(f)) if f.source == source && node_index.contains_key(&f.id))
+            matches!(&l.phase, LaunchPhase::Airborne(Airborne::Launched(f)) if f.source == source && tree.slot_of_id(f.id).is_some())
         })
     }
 
     /// Re-binds active placeholder guards when a paired card re-matches mid-flight while its
-    /// launched bubble is still live in `node_index`.
-    #[doc(hidden)] pub fn rebind_recent_receivers(&mut self, node_index: &NodeIndex, mut map: impl FnMut(NodeId) -> NodeId) {
+    /// launched bubble is still live in `tree`.
+    #[doc(hidden)] pub fn rebind_recent_receivers(&mut self, tree: &types::TreeState, mut map: impl FnMut(NodeId) -> NodeId) {
         for idx in 0..self.recent_sources.len() {
             let source = self.recent_sources[idx].source;
-            if self.has_live_airborne_from(source, node_index) {
+            if self.has_live_airborne_from(source, tree) {
                 self.recent_sources[idx].receiver = map(self.recent_sources[idx].receiver);
             }
         }

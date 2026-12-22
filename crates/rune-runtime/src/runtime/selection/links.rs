@@ -326,11 +326,11 @@ impl RuntimeCore {
 
     /// Node `i`'s link line boxes in window points (x0, y0, x1, y1) for border box `rect`.
     #[doc(hidden)] pub fn link_boxes(&self, i: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
-        self.link_boxes_in(&self.tree.nodes, i, rect, self.paint.drawn_scale.get(i).copied().unwrap_or(1.0))
+        self.link_boxes_in(i, rect, self.paint.drawn_scale.get(i).copied().unwrap_or(1.0))
     }
 
-    fn link_boxes_in(&self, nodes: &[Node], i: usize, rect: [f32; 4], z: f32) -> Vec<(usize, [f32; 4])> {
-        let n = &nodes[i];
+    fn link_boxes_in(&self, i: usize, rect: [f32; 4], z: f32) -> Vec<(usize, [f32; 4])> {
+        let n = self.tree.node(i);
         let Some(spec) = n.text_spec() else { return Vec::new() };
         if spec.cold.links.is_empty() { return Vec::new(); }
         self.link_boxes_indexed(n, rect, z, &mut spec.cold.links.iter().enumerate().map(|(k, l)| (k, l.start, l.end)))
@@ -569,7 +569,7 @@ impl RuntimeCore {
     /// drawn line box); when `at` is `None`, the first drawn line box. Returns `None` when node
     /// `i` was not drawn this frame or the link has no drawn line box.
     #[doc(hidden)] pub fn link_drawn_rect(&self, i: usize, k: usize, at: Option<(f32, f32)>) -> Option<[f32; 4]> {
-        if self.paint.drawn.len() != self.tree.nodes.len() { return None; }
+        if self.paint.drawn.len() != self.tree.live_len() { return None; }
         let d = self.paint.drawn.get(i).copied().filter(|d| d[2] > 0.0 || d[3] > 0.0)?;
         let scroll_x = self.tree.node(i).input.as_deref().filter(|inp| inp.single_line).map_or(0.0, |_| {
             let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);

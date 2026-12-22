@@ -582,7 +582,7 @@ impl LiveColors {
                 })
             })
     };
-    new_geom.local(nodes, i) == old_geom.local(&tree.nodes, o_idx)
+    new_geom.local(nodes, i) == old_geom.local_with_parent(o, o.parent().and_then(|p| tree.get_node(p)))
         && n.hidden() == o.hidden()
         && !n.vis_flags.ride_trailing()
         && !o.vis_flags.ride_trailing()

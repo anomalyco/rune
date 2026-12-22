@@ -189,7 +189,7 @@ impl crate::runtime::RuntimeCore {
         let released = self.edit.sel_heard.from.as_ref().is_some_and(|f| f.5 && !self.edit.selectable.phase.dragging());
         self.edit.sel_heard.from = Some(self.edit.selection_basis(self.commit.commits));
         if self.edit.sel_heard.by_path.is_empty()
-            && !self.tree.nodes.iter().any(|n| n.handlers.get().is_some_and(|h| h.on_selection_change.is_some()))
+            && !self.tree.walk_nodes().any(|(_, n)| n.handlers.get().is_some_and(|h| h.on_selection_change.is_some()))
         {
             return Vec::new();
         }

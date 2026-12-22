@@ -24,6 +24,17 @@ impl LazyIdIndex {
     fn get_or_build_ids(&mut self, ids: &[NodeId]) -> &HashMap<NodeId, usize> {
         self.map.get_or_insert_with(|| build_id_map(ids))
     }
+    #[inline] fn get_tree_node(&mut self, tree: &types::TreeState, hint: usize, id: NodeId) -> Option<usize> {
+        if tree.get_node(hint).is_some_and(|n| n.id == id) { return Some(hint); }
+        if tree.is_empty() { return None; }
+        if let Some(map) = &self.map { return map.get(&id).copied(); }
+        if tree.live_len() < LAZY_INDEX_MIN_LEN || self.misses < NODE_SCAN_MISS_LIMIT {
+            self.misses = self.misses.saturating_add(1);
+            return tree.walk_nodes().filter(|(_, n)| n.id == id).map(|(k, _)| k).last();
+        }
+        self.map.get_or_insert_with(|| build_tree_node_map(tree)).get(&id).copied()
+    }
+    #[cfg(test)]
     #[inline] fn get_node(&mut self, nodes: &[Node], hint: usize, id: NodeId) -> Option<usize> {
         if nodes.get(hint).is_some_and(|n| n.id == id) { return Some(hint); }
         if nodes.is_empty() { return None; }
@@ -46,6 +57,14 @@ impl LazyIdIndex {
     }
 }
 
+#[cold] #[inline(never)]
+fn build_tree_node_map(tree: &types::TreeState) -> HashMap<NodeId, usize> {
+    let mut map = HashMap::with_capacity_and_hasher(tree.live_len(), Default::default());
+    for (k, n) in tree.walk_nodes() { map.insert(n.id, k); }
+    map
+}
+
+#[cfg(test)]
 #[cold] #[inline(never)]
 fn build_node_map(nodes: &[Node]) -> HashMap<NodeId, usize> {
     let mut map = HashMap::with_capacity_and_hasher(nodes.len(), Default::default());
@@ -197,7 +216,7 @@ impl tracks::MotionState {
         // While both trees are available, a pending input launch whose source left with a paired
         // element moves its placeholder receiver to the arriving input (committing at takeoff), and
         // an already-airborne launch whose bubble stays live carries its guard across card re-matches.
-        if self.launches.pending() || self.launches.has_live_airborne_source(&tree.node_index) {
+        if self.launches.pending() || self.launches.has_live_airborne_source(tree) {
             cold::rebind_placeholder_receivers(&mut self.launches, &by_id, &old, &env, scene);
         }
         self.apply_matched_pairs(&by_id, old, &env, scene, new_geom);
@@ -219,7 +238,7 @@ impl tracks::MotionState {
         for (key, from) in old.into_iter().rev() {
             let Some(i) = matched_arrival_index(by_id, &key, from, nodes, tree, scene) else { continue };
             let to = nodes[i].id;
-            let Some(from_i) = old_index.get_node(&tree.nodes, i, from) else { continue };
+            let Some(from_i) = old_index.get_tree_node(tree, i, from) else { continue };
             // Scroll offsets and ancestor zoom live outside the scene: start where `from` was seen
             // on screen. They come from the last build, which a commit earlier in the same frame
             // (a glide's poll before the key that closes it) leaves in place, so look nodes up by id.
@@ -342,8 +361,7 @@ impl tracks::MotionState {
         source: String,
         target: String,
     ) {
-        let nodes = &tree.nodes;
-        let Some((i, n)) = nodes.iter().enumerate().find(|(_, n)| crate::flight::selects(&source, &n.path, n.key.as_deref())) else { return };
+        let Some((i, n)) = tree.walk_nodes().find(|(_, n)| crate::flight::selects(&source, &n.path, n.key.as_deref())) else { return };
         let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
         let Some((r, clip)) = painted_source(tree, paint, i, scale) else { return };
         if spec.redacted || spec.display_str(n.input.as_deref()).is_empty() { return; }
@@ -389,8 +407,7 @@ impl tracks::MotionState {
         tracing: bool,
     ) {
         let crate::flight::LaunchRequest { source, target, gate, clearance } = request;
-        let nodes = &tree.nodes;
-        let Some((i, n)) = nodes.iter().enumerate().find(|(_, n)| crate::flight::selects(&source, &n.path, n.key.as_deref())) else {
+        let Some((i, n)) = tree.walk_nodes().find(|(_, n)| crate::flight::selects(&source, &n.path, n.key.as_deref())) else {
             cold::capture_launch_miss(&mut self.launches, tracing, target, gate, "source_not_found");
             return;
         };
@@ -399,7 +416,7 @@ impl tracks::MotionState {
             return;
         };
         // The keyed source owns the fill even when its text lives in a child.
-        let from_fill = n.vis.launch_fill.or_else(|| cold::composite_launch_fill(nodes, i, clearance));
+        let from_fill = n.vis.launch_fill.or_else(|| cold::composite_launch_fill(tree, i, clearance));
         self.launches.wait(if n.text().is_some() { n.id } else { src_id }, target, origin, from_clip, source_rect, from_fill, gate, clearance, tracing);
     }
 
@@ -439,17 +456,20 @@ impl tracks::MotionState {
             };
             let to = nodes[i].id;
             if !matches!(scene.phase(to), Some(PresencePhase::Exiting { .. }))
-                && old_index.get_node(&tree.nodes, i, to).is_some()
+                && old_index.get_tree_node(tree, i, to).is_some()
             {
                 self.launches.miss(attempt, "target_already_mounted", tracing);
                 continue;
             }
-            let within = |mut j: usize| loop {
-                match nodes[j].parent() {
-                    Some(p) if p == i => break true,
-                    Some(p) if p > i => j = p,
-                    _ => break false,
+            let within = |mut j: usize| {
+                for _ in 0..nodes.len() {
+                    match nodes[j].parent() {
+                        Some(p) if p == i => return true,
+                        Some(p) if p != j => j = p,
+                        _ => return false,
+                    }
                 }
+                false
             };
             // Its first text, or its own top-left.
             let t = new_geom.target(nodes, i);
@@ -549,7 +569,7 @@ impl RuntimeCore {
         let n = self.tree.node(i);
         let s = self.env.scale;
         if self.motion.launches().flying(n.id) {
-            let target_y = self.commit.flight_target_y(&self.tree.nodes, self.tree.geom(&self.commit.layout), i);
+            let target_y = self.commit.flight_target_y_tree(&self.tree, self.tree.geom(&self.commit.layout), i);
             let dest_top = n
                 .parent()
                 .and_then(|p| self.paint.inh_scratch.get(p))
@@ -571,7 +591,7 @@ impl RuntimeCore {
                 .map_or(parent_clip, |h| self.paint.inh_paint_clip_of(h));
             let parent_paint_top = parent_paint[1].max(parent_clip[1]);
             if let Some(spill) = self.motion.launches().rise_spill(n.id) {
-                let bottom = self.motion.launches().rise_bottom(n.id, n.parent(), &self.tree.nodes, &self.paint, s)
+                let bottom = self.motion.launches().rise_bottom_tree(n.id, n.parent(), &self.tree, &self.paint, s)
                     .unwrap_or_else(|| parent_paint[3].min(parent_clip[3]));
                 clip[3] = clip[3].min(bottom + spill * s);
             }
@@ -595,10 +615,10 @@ impl RuntimeCore {
     /// Visible screen rect `[l, t, r, b]` (logical points) of live node `id` after a paint pass,
     /// distinguishing missing/unpainted geometry from a painted box clipped to zero visible area.
     #[doc(hidden)] pub fn visible_node_rect(&self, id: NodeId) -> VisibleRect {
-        if !self.tree.built || self.paint.drawn.len() != self.tree.nodes.len() {
+        if !self.tree.built || self.paint.drawn.len() != self.tree.live_len() {
             return VisibleRect::Missing;
         }
-        let Some(&i) = self.tree.node_index.get(&id) else { return VisibleRect::Missing };
+        let Some(i) = self.tree.slot_of_id(id) else { return VisibleRect::Missing };
         if !self.motion.launches().flying(id) && self.subtree_exiting(i) {
             return VisibleRect::Missing;
         }
@@ -615,7 +635,7 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn receiver_mounted(&self, id: NodeId) -> bool {
-        self.tree.node_index.get(&id).is_some_and(|&i| !self.subtree_exiting(i))
+        self.tree.slot_of_id(id).is_some_and(|i| !self.subtree_exiting(i))
     }
 
     #[inline]
@@ -651,7 +671,7 @@ fn matched_arrival_index(
 ) -> Option<usize> {
     let Some(&(i, true, _)) = by_id.get(key) else { return None };
     let is_exiting = matches!(scene.phase(from), Some(PresencePhase::Exiting { .. }));
-    (from != nodes[i].id && !tree.node_index.contains_key(&from) && scene.contains(from) && !is_exiting)
+    (from != nodes[i].id && tree.slot_of_id(from).is_none() && scene.contains(from) && !is_exiting)
         .then_some(i)
 }
 

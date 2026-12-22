@@ -109,7 +109,7 @@ impl RuntimeCore {
                 let (Some(ay), Some(by)) = (top(a, i, &self.paint.row_dy), top(b, j, &self.paint.row_dy)) else { continue };
                 let end = ay + geom.h(self.tree.node(i));
                 let raw = by - end;
-                let goal = geom.target(&self.tree.nodes, j)[1] - geom.target(&self.tree.nodes, i)[3];
+                let goal = geom.target_of(self.tree.node(j), geom.origin(j))[1] - geom.target_of(self.tree.node(i), geom.origin(i))[3];
                 let want = match seam.boundary {
                     Boundary::Joined { raw_from } => {
                         let left = if (raw_from - goal).abs() < 0.01 { 0.0 } else { ((raw - goal) / (raw_from - goal)).clamp(0.0, 1.0) };
@@ -118,7 +118,7 @@ impl RuntimeCore {
                     Boundary::Opening { between } => {
                         let Some(k) = self.tree.index_of_id(between) else { continue };
                         let Some(y) = top(k, k, &self.paint.row_dy) else { continue };
-                        let depth = geom.target(&self.tree.nodes, k)[3] - geom.target(&self.tree.nodes, i)[3];
+                        let depth = geom.target_of(self.tree.node(k), geom.origin(k))[3] - geom.target_of(self.tree.node(i), geom.origin(i))[3];
                         let t = ((y + self.paint.row_h_at(k) - end) / depth.max(1.0)).clamp(0.0, 1.0);
                         seam.from + (raw - seam.from) * t * t * (3.0 - 2.0 * t)
                     }
@@ -126,7 +126,7 @@ impl RuntimeCore {
                 seam.raw = raw;
                 let delta = raw - want;
                 if delta != 0.0 || !self.paint.row_dy.is_empty() {
-                    self.paint.ensure_growth_rows(self.tree.nodes.len());
+                    self.paint.ensure_growth_rows(self.tree.live_len());
                     self.paint.row_dy[a] += delta;
                     if !self.paint.row_dy_exact.is_empty() {
                         self.paint.row_dy_exact[a] += f64::from(delta);

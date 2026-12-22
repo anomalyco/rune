@@ -178,7 +178,7 @@ impl RuntimeCore {
             }
             motion.completions.record_event(ev);
             let has_tx = motion.completions.has_callback(token);
-            let el_path = tree.node_index.get(&node).and_then(|&i| {
+            let el_path = tree.slot_of_id(node).and_then(|i| {
                 let n = tree.node(i);
                 n.handlers
                     .get()

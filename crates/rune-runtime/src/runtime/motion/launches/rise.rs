@@ -162,6 +162,17 @@ impl Rise {
     }
 }
 
+fn rise_bottom_at(index: usize, paint: &crate::runtime::paint_state::PaintState, scale: f32) -> Option<f32> {
+    let h = paint.inh_scratch.get(index)?;
+    let (clip, painted) = paint.inh_clips_of(h);
+    let clip = crate::runtime::elements::spatial_clip_px_from(paint, index, clip);
+    let painted = crate::runtime::elements::spatial_clip_px_from(paint, index, painted);
+    // A retained scrollport opens its inherited clip for capture. Its
+    // own drawn rectangle still gives the visible edge in screen points.
+    let [_, y, _, h] = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, index, *paint.drawn.get(index)?);
+    Some(clip[3].min(painted[3]).min((y + h) * scale))
+}
+
 impl Launches {
     // While a new row grows, its local clip can be much shorter than the
     // viewport. The airborne copy passes over the rows, so the scrollport
@@ -171,14 +182,15 @@ impl Launches {
     ) -> Option<f32> {
         let viewport = self.flight(id)?.rise.as_ref()?.viewport?;
         let index = std::iter::successors(parent, |&p| nodes[p].parent()).find(|&i| nodes[i].id == viewport)?;
-        let h = paint.inh_scratch.get(index)?;
-        let (clip, painted) = paint.inh_clips_of(h);
-        let clip = crate::runtime::elements::spatial_clip_px_from(paint, index, clip);
-        let painted = crate::runtime::elements::spatial_clip_px_from(paint, index, painted);
-        // A retained scrollport opens its inherited clip for capture. Its
-        // own drawn rectangle still gives the visible edge in screen points.
-        let [_, y, _, h] = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, index, *paint.drawn.get(index)?);
-        Some(clip[3].min(painted[3]).min((y + h) * scale))
+        rise_bottom_at(index, paint, scale)
+    }
+
+    pub(in crate::runtime::motion) fn rise_bottom_tree(
+        &self, id: NodeId, parent: Option<usize>, tree: &types::TreeState, paint: &crate::runtime::paint_state::PaintState, scale: f32,
+    ) -> Option<f32> {
+        let viewport = self.flight(id)?.rise.as_ref()?.viewport?;
+        let index = std::iter::successors(parent, |&p| tree.parent_of(p)).find(|&i| tree.node(i).id == viewport)?;
+        rise_bottom_at(index, paint, scale)
     }
 
     /// Probes, occlusion and the source placeholder use the same edge as paint.

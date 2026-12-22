@@ -99,7 +99,11 @@ impl MotionState {
     /// Presented content extent of node `c` if it is a growth stack (points).
     #[inline]
     #[doc(hidden)] pub fn stack_extent(&self, nodes: &[Node], c: usize) -> Option<f64> {
-        let n = &nodes[c];
+        self.stack_extent_node(&nodes[c])
+    }
+
+    #[inline]
+    pub(super) fn stack_extent_node(&self, n: &Node) -> Option<f64> {
         n.growth.as_ref()?;
         let stack = self.stacks.get(&n.id)?;
         Some(Self::stack_presented_h(stack, &stack.order, &self.grows))
@@ -136,7 +140,7 @@ impl RuntimeCore {
             self.motion
                 .stacks
                 .keys()
-                .filter_map(|&cid| self.tree.node_index.get(&cid).copied().map(|ci| (ci, cid))),
+                .filter_map(|&cid| self.tree.slot_of_id(cid).map(|ci| (ci, cid))),
         );
         if stack_order.len() > 1 {
             rune_core::sort::small_sort_unstable_by(&mut stack_order, |a, b| b.0 < a.0);
@@ -340,11 +344,7 @@ impl RuntimeCore {
                 if g.mask > 0.0
                     && !started_zero
                     && self.tree.built
-                    && self
-                        .tree
-                        .node_index
-                        .get(id)
-                        .is_some_and(|&i| !self.paint.was_seen(i, true))
+                    && self.tree.slot_of_id(*id).is_some_and(|i| !self.paint.was_seen(i, true))
                 {
                     g.mask = 0.0;
                 }
@@ -364,7 +364,7 @@ impl RuntimeCore {
                     if g.shut() {
                         landed_shut.push(*id);
                     }
-                    if let Some(&ri) = self.tree.node_index.get(id)
+                    if let Some(ri) = self.tree.slot_of_id(*id)
                         && self.tree.node(ri).handlers.on_growth_settled.is_some()
                     {
                         self.frame
@@ -505,7 +505,7 @@ impl RuntimeCore {
                         stack.nested_deficits.get(id).copied().unwrap_or(0.0)
                     };
                     let (cur_d, nested_moving, nested_growing) = if has_other_stacks
-                        && let Some(&ri) = self.tree.node_index.get(id)
+                        && let Some(ri) = self.tree.slot_of_id(*id)
                     {
                         crate::runtime::commit::apply::compute_nested_growth_deficit(
                             &self.tree.nodes,
@@ -541,9 +541,8 @@ impl RuntimeCore {
             if stack.handoff.place(
                 &mut self.motion.grows,
                 &mut self.scene,
-                &self.tree.nodes,
+                &self.tree,
                 self.tree.geom(&self.commit.layout),
-                &self.tree.node_index,
                 &mut self.scroll.scrolls,
             ) {
                 placed = true;

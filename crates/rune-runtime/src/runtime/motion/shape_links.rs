@@ -56,7 +56,7 @@ impl RuntimeCore {
                 path.push_str(self.tree.node(parent).path.as_str());
                 commit::path::push_segment(&mut path, Some(key), 0);
                 let &id = self.tree.path_ids.get(path.as_str())?;
-                let node = self.tree.node(*self.tree.node_index.get(&id)?);
+                let node = self.tree.node(self.tree.slot_of_id(id)?);
                 let p = self.scene.presented(id)?;
                 let k = self.scene.get(id, P_SCALE).unwrap_or(node.static_scale) * p.transform.scale.x;
                 let [ox, oy] = node.vis.origin.unwrap_or([0.5, 0.5]);

@@ -83,7 +83,7 @@ impl RuntimeCore {
         const VISITED: u16 = 1 << 15;
         out.clear();
         down.clear();
-        down.resize(self.tree.nodes.len(), (u32::MAX, 0, false));
+        down.resize(self.tree.live_len(), (u32::MAX, 0, false));
         // Per node: its index in `out` (or its nearest listed ancestor's), the flags it passes
         // to what's under it (plus `VISITED` in bit 15), and whether it or an ancestor is leaving.
         let s = self.env.scale;
@@ -183,6 +183,6 @@ impl RuntimeCore {
     /// [`ElementInfo::key`]. An id names one path for the runtime's life, so a watcher can cache
     /// them.
     pub fn element_path(&self, id: NodeId) -> Option<(&str, Option<&str>)> {
-        self.tree.node_index.get(&id).map(|&i| (self.tree.node(i).path.as_str(), self.tree.node(i).key.as_deref()))
+        self.tree.slot_of_id(id).map(|i| (self.tree.node(i).path.as_str(), self.tree.node(i).key.as_deref()))
     }
 }

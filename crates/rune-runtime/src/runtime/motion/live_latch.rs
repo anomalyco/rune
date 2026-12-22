@@ -291,14 +291,14 @@ impl PartialEq for SourceKey {
 impl timer_wake::FrameState {
     #[doc(hidden)] pub fn subscribe_live(
         &mut self,
-        nodes: &mut [Node],
+        tree: &mut types::TreeState,
         live: &[usize],
         live_sources: &[usize],
         scene: &Scene,
         clock: f64,
     ) {
         for &i in live {
-            if let Some(node) = nodes.get_mut(i) {
+            if let Some(node) = tree.get_node_mut(i) {
                 let node_id = node.id;
                 let mut collapse = false;
                 if let Some(rare) = node
@@ -364,7 +364,7 @@ impl timer_wake::FrameState {
             }
         };
         for &i in live_sources {
-            if let Some(node) = nodes.get(i) { visit(node); }
+            if let Some(node) = tree.get_node(i) { visit(node); }
         }
         self.live_subscriptions.retain(|_, s| s.active.load(Ordering::Acquire));
         self.live.subscribed(sampled);
@@ -435,7 +435,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn subscribe_live(&mut self) {
         let lists = self.tree.node_lists(self.commit.commit_gen());
-        self.frame.subscribe_live(&mut self.tree.nodes, &lists.live, &lists.live_sources, &self.scene, self.clock);
+        self.frame.subscribe_live(&mut self.tree, &lists.live, &lists.live_sources, &self.scene, self.clock);
     }
 
     /// Clear before this frame reads anything a source publishes (a picture's size for layout,
@@ -452,7 +452,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn latch_live_with_lead(&mut self, pending: bool, delay_lead: f64) -> bool {
         let lists = self.node_lists();
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        let present_len = self.commit.memo.present_len.min(self.tree.live_len());
         let a11y_active = self.host.a11y_slot().is_some();
         self.frame.latch_live(&mut self.tree.nodes, &mut self.tree.tables, &mut self.tree.local_overrides, &mut self.tree.root_origins, &self.tree.exiting_boxes, &self.tree.hidden_boxes, present_len, &lists.live, &self.edit.selectable.frozen_texts, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending, delay_lead.max(0.0), a11y_active)
     }
