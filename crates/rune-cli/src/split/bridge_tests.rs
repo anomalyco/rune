@@ -226,9 +226,9 @@ fn build_multi_chunk_fixture() -> Vec<u8> {
     emit(&[0x41, 11, 0x1A], &[]); // cold_a (distinct body avoids ICF)
     emit(&[0x41, 22, 0x1A], &[]); // warm_b
     emit(&[0x41, 33, 0x1A], &[]); // hot_c
-    let pad_sh = |v: u8| { let mut p = vec![0x01; 28]; p.extend_from_slice(&[0x41, v, 0x1A]); p };
-    emit(&pad_sh(44), &[warm_b]); // sh_cold (> 32 B; stays in shared and imports warm_b)
-    emit(&pad_sh(55), &[warm_b]); // sh_hot (> 32 B; same shared module -> warm_b counted once)
+    let pad_sh = |v: u8| { let mut p = vec![0x01; 60]; p.extend_from_slice(&[0x41, v, 0x1A]); p };
+    emit(&pad_sh(44), &[warm_b]); // sh_cold (> 64 B; stays in shared and imports warm_b)
+    emit(&pad_sh(55), &[warm_b]); // sh_hot (> 64 B; same shared module -> warm_b counted once)
     // alpha calls cold_a 5x (1 module!), h_cold 3x (1 module!), reads g0 3x & g1 1x.
     emit(&[0x23, 0, 0x1A, 0x23, 0, 0x1A, 0x23, 0, 0x1A, 0x23, 1, 0x1A], &[cold_a, cold_a, cold_a, cold_a, cold_a, warm_b, hot_c, sh_cold, sh_hot, h_cold, h_cold, h_cold, h_hot]);
     // beta reads g1 1x (2 modules for g1 vs 1 for g0) and calls h_hot 1x (2 vs 1).
@@ -586,7 +586,7 @@ fn call_indirect_type_match_without_shared_reloc_omits_shared_import() {
     // 0 main_entry (keeps main_cb in Main), 1 alpha (all 3 shared refs), 2 beta (TableIndexSleb
     // only), 3 gamma (call_indirect ty 1 -> main_cb only), 4 shared_cb (ty 1, slot 2),
     // 5 main_cb (ty 1, slot 1), 6 delta (MemoryAddrSleb only), 7 eps (direct call -> shared_big),
-    // 8 shared_big (ty 0, > 32 B).
+    // 8 shared_big (ty 0, > 64 B).
     let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
     write_section(1, &[0x02, 0x60, 0x00, 0x00, 0x60, 0x01, 0x7F, 0x00], &mut wasm); // ord 0
     write_section(3, &[0x09, 0, 0, 0, 0, 1, 1, 0, 0, 0], &mut wasm); // ord 1
@@ -636,9 +636,9 @@ fn call_indirect_type_match_without_shared_reloc_omits_shared_import() {
     push_typed_body(&mut code, &mut relocs, &[0x00, 0x41, 22, 0x1A, 0x0B], &[]); // 5 main_cb
     push_ops(&mut code, &mut relocs, None, Some(9), &[]); // 6 delta (MemoryAddrSleb -> shared_data only)
     push_ops(&mut code, &mut relocs, None, None, &[8]); // 7 eps (direct call -> shared_big only)
-    let mut big = [0x01u8; 36];
+    let mut big = [0x01u8; 68];
     big[0] = 0x00;
-    big[32..].copy_from_slice(&[0x41, 33, 0x1A, 0x0B]);
+    big[64..].copy_from_slice(&[0x41, 33, 0x1A, 0x0B]);
     push_typed_body(&mut code, &mut relocs, &big, &[]); // 8 shared_big
     write_section(10, &code, &mut wasm); // ord 6
     let mut data = vec![0x01, 0x00, 0x41];
@@ -679,13 +679,13 @@ fn demotes_tiny_shared_leaves_and_keeps_pinned_or_large_or_wide_functions() {
     //  9 tiny_calls_main (k=2: alpha, beta; calls main_helper) -> demoted
     // 10 tiny_table (k=2: beta, gamma; active Table(0) slot 1) -> kept
     // 11 tiny_ref (k=2: beta, gamma; ref.func + declared elem) -> kept
-    // 12 big_leaf (k=2: beta, gamma; > 32 B; calls shared_inner) -> kept
+    // 12 big_leaf (k=2: beta, gamma; > 64 B; calls shared_inner) -> kept
     // 13 fanout_4 (k=4: beta, gamma, delta, eps) -> kept
-    // 14 uses_global (k=2: beta, gamma; global.get 0) -> kept
+    // 14 uses_global (k=2: beta, gamma; global.get 0 = Shared slot 1) -> kept
     // 15 uses_data (k=2: beta, gamma; MemoryAddrSleb -> shared_data) -> kept
     // 16 shared_inner (k=2: beta, gamma; also called by big_leaf in Shared) -> kept
     // 17 exact_32 (k=2: alpha, beta; 32 B pure leaf) -> demoted
-    // 18 over_33 (k=2: beta, gamma; 33 B pure leaf) -> kept
+    // 18 over_65 (k=2: beta, gamma; 65 B pure leaf) -> kept
     let n = 19usize;
     let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
     write_section(1, &[0x01, 0x60, 0x00, 0x00], &mut wasm); // ord 0
@@ -694,7 +694,7 @@ fn demotes_tiny_shared_leaves_and_keeps_pinned_or_large_or_wide_functions() {
     write_section(3, &fsec, &mut wasm); // ord 1
     write_section(4, &[0x01, 0x70, 0x00, 0x04], &mut wasm); // ord 2
     write_section(5, &[0x01, 0x00, 0x01], &mut wasm); // ord 3
-    write_section(6, &[0x01, 0x7F, 0x00, 0x41, 0x00, 0x0B], &mut wasm); // ord 4
+    write_section(6, &[0x01, 0x7F, 0x00, 0x41, 0x01, 0x0B], &mut wasm); // ord 4
     let mut exp = vec![0x01];
     write_str("main_entry", &mut exp);
     exp.extend_from_slice(&[0x00, 0x00]);
@@ -727,9 +727,9 @@ fn demotes_tiny_shared_leaves_and_keeps_pinned_or_large_or_wide_functions() {
     emit(&[0x41, 9, 0x1A], &[1], &[]); // 9 tiny_calls_main
     emit(&[0x41, 10, 0x1A], &[], &[]); // 10 tiny_table
     emit(&[0x41, 11, 0x1A], &[], &[]); // 11 tiny_ref
-    let mut big_pre = vec![0x01u8; 28];
+    let mut big_pre = vec![0x01u8; 60];
     big_pre.extend_from_slice(&[0x41, 12, 0x1A]);
-    emit(&big_pre, &[16], &[]); // 12 big_leaf (> 32 B)
+    emit(&big_pre, &[16], &[]); // 12 big_leaf (> 64 B)
     emit(&[0x41, 13, 0x1A], &[], &[]); // 13 fanout_4
     emit(&[0x23, 0x00, 0x1A], &[], &[]); // 14 uses_global
     let mut dp = vec![0x41];
@@ -741,9 +741,9 @@ fn demotes_tiny_shared_leaves_and_keeps_pinned_or_large_or_wide_functions() {
     let mut p32 = vec![0x01u8; 27];
     p32.extend_from_slice(&[0x41, 17, 0x1A]); // 1 + 27 + 3 + 1 = 32 B
     emit(&p32, &[], &[]); // 17 exact_32
-    let mut p33 = vec![0x01u8; 28];
-    p33.extend_from_slice(&[0x41, 18, 0x1A]); // 1 + 28 + 3 + 1 = 33 B
-    emit(&p33, &[], &[]); // 18 over_33
+    let mut p65 = vec![0x01u8; 60];
+    p65.extend_from_slice(&[0x41, 18, 0x1A]); // 1 + 60 + 3 + 1 = 65 B
+    emit(&p65, &[], &[]); // 18 over_65
     write_section(10, &code, &mut wasm); // ord 7
     let mut data = vec![0x01, 0x00, 0x41];
     write_sleb128_i64(1024, &mut data);
@@ -755,7 +755,7 @@ fn demotes_tiny_shared_leaves_and_keeps_pinned_or_large_or_wide_functions() {
         (4, "split_gamma"), (5, "split_delta"), (6, "split_eps"), (7, "tiny_leaf"),
         (8, "tiny_k3"), (9, "tiny_calls_main"), (10, "tiny_table"), (11, "tiny_ref"),
         (12, "big_leaf"), (13, "fanout_4"), (14, "uses_global"), (15, "uses_data"),
-        (16, "shared_inner"), (17, "exact_32"), (18, "over_33"),
+        (16, "shared_inner"), (17, "exact_32"), (18, "over_65"),
     ];
     push_reloc_linking(
         &mut wasm, &names, &[("shared_data", 0, 4)], 7, &relocs,
@@ -775,7 +775,7 @@ fn demotes_tiny_shared_leaves_and_keeps_pinned_or_large_or_wide_functions() {
         assert!(has(&alpha_m, moved), "alpha missing demoted {moved}");
         assert!(!has(&shared_m, moved), "shared still contains demoted {moved}");
     }
-    for kept in ["tiny_table", "tiny_ref", "big_leaf", "fanout_4", "uses_global", "uses_data", "shared_inner", "over_33"] {
+    for kept in ["tiny_table", "tiny_ref", "big_leaf", "fanout_4", "uses_global", "uses_data", "shared_inner", "over_65"] {
         assert!(has(&shared_m, kept), "shared dropped ineligible {kept}");
     }
 }
