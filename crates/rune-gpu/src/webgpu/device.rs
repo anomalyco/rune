@@ -482,7 +482,7 @@ impl WebGpuDevice {
     pub fn destroy(&self) {
         self.inner.lost.set(true);
         self.inner.queue.clear_retained_scratch_pool();
-        self.mipmap_cache.clear();
+        self.mipmap_cache.destroy();
         self.inner.raw.destroy();
     }
 

@@ -340,12 +340,16 @@ impl ExportsScratchPool {
         drop(overflow);
     }
 
+    /// Called only from `Device::destroy()`; marks `mipmap_cache` destroyed.
     pub(super) fn clear(&self) {
         let drained = core::mem::take(&mut *self.items.lock().unwrap_or_else(|e| e.into_inner()));
         drop(drained);
-        self.mipmap_cache.clear();
+        self.mipmap_cache.destroy();
     }
 }
+
+#[cfg(not(feature = "test-gpu-noop"))]
+#[inline] pub(crate) fn sampler_is_valid(sampler: &resources::Sampler) -> bool { sampler.raw.raw.raw.is_some() }
 
 /// Zero-vtable concrete Apple Metal logical device.
 #[derive(Clone)]

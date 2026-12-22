@@ -281,8 +281,6 @@ impl core::hash::Hash for Device {
 
 impl Device {
     #[inline] #[must_use] pub fn key(&self) -> DeviceKey { self.0.key() }
-    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
-    #[inline] pub(crate) fn mipmap_cache(&self) -> &crate::mipmap::DeviceMipmapCache { &self.1.mipmap_cache }
     #[inline] #[must_use] pub fn is_lost(&self) -> bool { self.0.is_lost() }
     #[inline] #[must_use] pub fn error_gen(&self) -> u64 { self.0.error_gen() }
     #[must_use] pub fn features(&self) -> Features { self.0.features() }

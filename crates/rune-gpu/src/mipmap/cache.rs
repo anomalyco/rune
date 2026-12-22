@@ -4,8 +4,9 @@
 //! state owned back by `RenderPipeline`, `ShaderModule`, or `Sampler`), so there is no reference
 //! cycle: cloned `Device` handles, distinct [`super::MipmapGenerator`] instances, and
 //! [`super::generate_mipmaps`] calls share one [`DownsampleCore`] and one `RenderPipeline` per
-//! target [`TextureFormat`], while `Device::destroy` and dropping the last `Device` handle release
-//! all cached GPU objects immediately.
+//! target [`TextureFormat`], while `Device::destroy` (terminally, even before `Device::poll`
+//! flips `is_lost`) and dropping the last handle retaining the cache (`Device`, native
+//! `CommandEncoder`, or Metal `CommandBuffer` on DX12/Vulkan/Metal) release all cached GPU objects.
 //!
 //! GPU resource creation, `Device::is_lost` queries, and drops of replaced or cleared entries all
 //! run strictly outside `self.inner` so the mutex remains a pure leaf lock.
@@ -141,8 +142,12 @@ impl DownsampleCache {
 
 #[derive(Debug, Default)]
 struct CacheState {
-    /// Incremented on every explicit clear so an in-flight cold init racing `Device::destroy` or
-    /// error recovery cannot re-insert a superseded entry.
+    /// Set permanently by [`DeviceMipmapCache::destroy`] (from `Device::destroy`) so calls made
+    /// after `destroy()` — including before a deferred `Device::poll()` flips `is_lost()` — never
+    /// repopulate the cache.
+    destroyed: bool,
+    /// Incremented on every clear or destroy so an in-flight cold init racing `clear_if_id` or
+    /// `destroy` cannot insert a superseded entry.
     epoch: u64,
     entry: Option<DownsampleCache>,
 }
@@ -167,31 +172,57 @@ impl DeviceMipmapCache {
     }
 
     /// Returns the shared core and cached pipeline for `format`, compiling missing entries outside
-    /// the mutex and dropping any superseded candidate outside the mutex.
+    /// the mutex, refusing to retain invalid handles or populate a destroyed/lost device, and
+    /// dropping any superseded candidate outside the mutex.
     pub(super) fn acquire(
         &self,
         device: &Device,
         format: TextureFormat,
     ) -> (Shared<DownsampleCore>, RenderPipeline) {
-        let (start_epoch, existing) = {
+        self.acquire_with(
+            device,
+            format,
+            DownsampleCore::create_pipeline,
+            core_is_valid,
+            pipeline_is_valid,
+        )
+    }
+
+    fn acquire_with(
+        &self,
+        device: &Device,
+        format: TextureFormat,
+        create_pipeline: impl FnOnce(&DownsampleCore, &Device, TextureFormat) -> RenderPipeline,
+        is_core_valid: impl FnOnce(&DownsampleCore) -> bool,
+        is_pipeline_valid: impl FnOnce(&RenderPipeline) -> bool,
+    ) -> (Shared<DownsampleCore>, RenderPipeline) {
+        let (destroyed, start_epoch, existing) = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let hit = guard
                 .entry
                 .as_ref()
                 .map(|cache| (Shared::clone(&cache.core), cache.find_pipeline(format)));
-            (guard.epoch, hit)
+            (guard.destroyed, guard.epoch, hit)
         };
+        if destroyed {
+            let core = Shared::new(DownsampleCore::new(device));
+            let pipeline = create_pipeline(&core, device, format);
+            return (core, pipeline);
+        }
         let core = match existing {
             Some((core, Some(pipeline))) => return (core, pipeline),
             Some((core, None)) => core,
             None => {
                 let candidate = Shared::new(DownsampleCore::new(device));
+                let core_valid = is_core_valid(&candidate);
                 let lost = device.is_lost();
                 let (chosen, hit, dropped) = {
                     let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(cache) = guard.entry.as_ref() {
+                    if guard.destroyed {
+                        (candidate, None, None)
+                    } else if let Some(cache) = guard.entry.as_ref() {
                         (Shared::clone(&cache.core), cache.find_pipeline(format), Some(candidate))
-                    } else if lost || guard.epoch != start_epoch {
+                    } else if lost || guard.epoch != start_epoch || !core_valid {
                         (candidate, None, None)
                     } else {
                         guard.entry = Some(DownsampleCache {
@@ -208,12 +239,32 @@ impl DeviceMipmapCache {
                 chosen
             }
         };
-        let candidate = core.create_pipeline(device, format);
+        let candidate = create_pipeline(&core, device, format);
+        if !is_pipeline_valid(&candidate) {
+            // Never cache an invalid pipeline; also drop an unvalidated core that has not yet
+            // produced any valid pipeline so a lazily-failed shader module can retry fresh.
+            let dropped = {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .entry
+                    .as_ref()
+                    .is_some_and(|cache| cache.core.id == core.id && cache.pipelines.is_empty())
+                {
+                    guard.epoch = guard.epoch.wrapping_add(1);
+                    guard.entry.take()
+                } else {
+                    None
+                }
+            };
+            drop(dropped);
+            return (core, candidate);
+        }
         let lost = device.is_lost();
         let (pipeline, dropped) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let destroyed = guard.destroyed;
             match guard.entry.as_mut() {
-                Some(cache) if cache.core.id == core.id && !lost => {
+                Some(cache) if !destroyed && cache.core.id == core.id && !lost => {
                     if let Some(existing) = cache.find_pipeline(format) {
                         (existing, Some(candidate))
                     } else {
@@ -228,8 +279,21 @@ impl DeviceMipmapCache {
         (core, pipeline)
     }
 
-    /// Drops the cached shader state and pipelines strictly outside `self.inner`.
-    pub(crate) fn clear(&self) {
+    /// Terminally marks this cache destroyed (called from `Device::destroy`) and drops any cached
+    /// shader state and pipelines strictly outside `self.inner`.
+    pub(crate) fn destroy(&self) {
+        let dropped = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.destroyed = true;
+            guard.epoch = guard.epoch.wrapping_add(1);
+            guard.entry.take()
+        };
+        drop(dropped);
+    }
+
+    /// Non-terminally drops the cached shader state and pipelines strictly outside `self.inner`.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn clear(&self) {
         let dropped = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.epoch = guard.epoch.wrapping_add(1);
@@ -238,7 +302,8 @@ impl DeviceMipmapCache {
         drop(dropped);
     }
 
-    /// Drops the cached entry only if its generation matches `id`, strictly outside `self.inner`.
+    /// Non-terminally drops the cached entry only if its generation matches `id`, strictly outside
+    /// `self.inner`.
     pub(super) fn clear_if_id(&self, id: u64) {
         let dropped = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -287,6 +352,65 @@ impl DeviceMipmapCache {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.entry.as_ref().and_then(|cache| cache.find_pipeline(format))
     }
+}
+
+#[cfg(all(
+    any(
+        all(target_vendor = "apple", feature = "metal-backend"),
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android",
+    ),
+    not(feature = "test-gpu-noop"),
+))]
+fn pipeline_is_valid(pipeline: &RenderPipeline) -> bool {
+    pipeline.raw().is_some()
+}
+
+#[cfg(not(all(
+    any(
+        all(target_vendor = "apple", feature = "metal-backend"),
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android",
+    ),
+    not(feature = "test-gpu-noop"),
+)))]
+fn pipeline_is_valid(_pipeline: &RenderPipeline) -> bool {
+    true
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
+fn core_is_valid(core: &DownsampleCore) -> bool {
+    core.shader.is_valid()
+        && core.sampler.raw.is_some()
+        && core.bind_group_layout.raw.is_some()
+        && core.pipeline_layout.raw.is_some()
+}
+
+#[cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
+fn core_is_valid(core: &DownsampleCore) -> bool {
+    core.shader.raw.is_some() && core.sampler.raw.is_some() && core.pipeline_layout.raw.is_some()
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")))]
+fn core_is_valid(core: &DownsampleCore) -> bool {
+    // Metal WGSL shaders parse lazily at pipeline creation, so shader failures surface via
+    // `!pipeline_is_valid` and drop the empty-pipeline core in `acquire_with`.
+    core.pipeline_layout.raw.is_some() && crate::metal::exports::sampler_is_valid(&core.sampler)
+}
+
+#[cfg(not(all(
+    any(
+        all(target_vendor = "apple", feature = "metal-backend"),
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android",
+    ),
+    not(feature = "test-gpu-noop"),
+)))]
+fn core_is_valid(_core: &DownsampleCore) -> bool {
+    true
 }
 
 #[cfg(test)]

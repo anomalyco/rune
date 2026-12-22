@@ -67,13 +67,14 @@ impl ExportsScratchPool {
         drop(overflow);
     }
 
+    /// Called only from `Device::destroy()` (and unit tests); marks `mipmap_cache` destroyed.
     pub(super) fn clear(&self) {
         let drained = {
             let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
             core::mem::take(&mut *items)
         };
         drop(drained);
-        self.mipmap_cache.clear();
+        self.mipmap_cache.destroy();
     }
 
     #[cfg(test)]

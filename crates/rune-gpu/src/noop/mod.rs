@@ -357,7 +357,7 @@ impl NoopDevice {
     /// [`Self::poll`] (matching `window/gpu_surface_tests.rs`).
     pub fn destroy(&self) {
         self.inner.hub.destroy();
-        self.mipmap_cache.clear();
+        self.mipmap_cache.destroy();
     }
 
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
