@@ -528,3 +528,167 @@ fn active_shadow_hysteresis_tracks_window_peak_resets_on_boundary_and_respects_f
     uploads.forget_instances();
     assert_eq!((uploads.shadow_small_frames, uploads.shadow_small_peak), (0, 0));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "."]
+mod flat_shadows_tests {
+    use bytemuck::Zeroable;
+    use rune_staging::Staging;
+
+    use crate::draw::glyph_pack::GlyphPackStats;
+    use crate::draw::runs::RunKind;
+    use crate::{Instance, KIND_SHADOW, NO_CLIP};
+
+    #[allow(dead_code)]
+    fn set_pipeline_preserving_style_block(
+        _state: &mut crate::pass::PassRenderState,
+        _renderer_id: u64,
+        _pipeline_addr: usize,
+    ) -> bool {
+        false
+    }
+
+    #[allow(dead_code, clippy::duplicate_mod)]
+    #[path = "../draw/flat_shadows.rs"]
+    mod flat_shadows;
+
+    fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+        let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+        if let Ok(adapter) =
+            rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
+            && let Ok(pair) =
+                rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
+        {
+            return Some(pair);
+        }
+        #[cfg(feature = "test-gpu-noop")]
+        {
+            let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+            descriptor.backends = rune_gpu::Backends::NOOP;
+            descriptor.backend_options.noop.enable = true;
+            let instance = rune_gpu::Instance::new(descriptor);
+            let adapter =
+                rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
+                    .ok()?;
+            rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
+        }
+        #[cfg(not(feature = "test-gpu-noop"))]
+        {
+            None
+        }
+    }
+
+    fn shadow_inst(x: f32) -> Instance {
+        Instance {
+            rect: [x, 0.0, 8.0, 8.0],
+            fill: [0.0, 0.0, 0.0, 0.5],
+            params: [0.0, KIND_SHADOW, 4.0, 1.0],
+            clip: NO_CLIP,
+            ..Zeroable::zeroed()
+        }
+    }
+
+    #[test]
+    fn shrink_vec_2x_enforces_floor_and_hysteresis_without_thrash() {
+        assert_eq!(flat_shadows::MIN_SLOTS, 16);
+        assert_eq!(flat_shadows::MIN_BUFFER_BYTES, 16 * std::mem::size_of::<Instance>() as u64);
+
+        let mut small: Vec<u32> = Vec::with_capacity(32);
+        let small_cap = small.capacity();
+        flat_shadows::shrink_vec_2x(&mut small, 16);
+        assert_eq!(small.capacity(), small_cap, "capacity at exact 2x floor must stay warm");
+
+        let mut over: Vec<u32> = Vec::with_capacity(64);
+        flat_shadows::shrink_vec_2x(&mut over, 16);
+        assert!((16..64).contains(&over.capacity()), "capacity above 2x floor must shrink: {}", over.capacity());
+        let settled = over.capacity();
+        flat_shadows::shrink_vec_2x(&mut over, 16);
+        assert_eq!(over.capacity(), settled, "repeat shrink at floor must not thrash");
+
+        let mut active: Vec<u32> = Vec::with_capacity(128);
+        active.resize(64, 1);
+        let active_cap = active.capacity();
+        flat_shadows::shrink_vec_2x(&mut active, 16);
+        assert_eq!(active.capacity(), active_cap, "capacity at exact 2x live len must stay warm");
+        active.truncate(32);
+        flat_shadows::shrink_vec_2x(&mut active, 16);
+        assert!((32..active_cap).contains(&active.capacity()), "capacity above 2x live len must shrink");
+    }
+
+    #[test]
+    fn flat_shadows_shrink_reclaims_burst_and_forces_reupload() {
+        let Some((device, queue)) = test_device_and_queue() else {
+            return;
+        };
+        let staging = Staging::new(&device, &queue);
+        let inst_bytes = std::mem::size_of::<Instance>();
+        let mut slot = None;
+
+        flat_shadows::sync_slot(&mut slot, &device, &staging, &[]);
+        assert!(slot.is_none(), "empty frame must not allocate FlatShadows");
+
+        // Burst to 256 shadows (32 KiB GPU buffer).
+        let burst: Vec<Instance> = (0..256).map(|i| shadow_inst(i as f32 * 4.0)).collect();
+        flat_shadows::sync_slot(&mut slot, &device, &staging, &burst);
+        assert_eq!(slot.as_ref().and_then(|fs| fs.allocated_gpu_bytes()), Some(256 * inst_bytes as u64));
+        assert!(!slot.as_mut().unwrap().shrink_if_oversized(&device));
+
+        // 129 shadows sit inside both GPU 4x and CPU 2x hysteresis: nothing shrinks or dirties.
+        flat_shadows::sync_slot(&mut slot, &device, &staging, &burst[..129]);
+        let (slots_mid, lowered_mid, prev_mid) = {
+            let fs = slot.as_ref().unwrap();
+            (fs.slots.capacity(), fs.lowered.capacity(), fs.prev.capacity())
+        };
+        assert!(!slot.as_mut().unwrap().shrink_if_oversized(&device));
+        {
+            let fs = slot.as_ref().unwrap();
+            assert_eq!(fs.allocated_gpu_bytes(), Some(256 * inst_bytes as u64));
+            assert_eq!((fs.slots.capacity(), fs.lowered.capacity(), fs.prev.capacity()), (slots_mid, lowered_mid, prev_mid));
+            assert!(!fs.dirty);
+        }
+
+        // 65 shadows stay below GPU immediate 4x shrink (65 * 4 = 260 > 256).
+        flat_shadows::sync_slot(&mut slot, &device, &staging, &burst[..65]);
+        assert!(!slot.as_mut().unwrap().shrink_if_oversized(&device));
+        assert_eq!(slot.as_ref().and_then(|fs| fs.allocated_gpu_bytes()), Some(256 * inst_bytes as u64));
+        assert!(!slot.as_ref().unwrap().dirty);
+
+        // 8 shadows trigger immediate 4x GPU shrink to the 16-shadow (2 KiB) floor, trim CPU vecs,
+        // and invalidate `prev` + `dirty` so the next identical frame re-uploads cleanly.
+        flat_shadows::sync_slot(&mut slot, &device, &staging, &burst[..8]);
+        let prev_buf = slot.as_ref().unwrap().buffer.as_ref().unwrap().buffer().clone();
+        assert!(slot.as_mut().unwrap().shrink_if_oversized(&device));
+        {
+            let fs = slot.as_ref().unwrap();
+            assert_eq!(fs.allocated_gpu_bytes(), Some(flat_shadows::MIN_BUFFER_BYTES));
+            assert!(fs.buffer.as_ref().unwrap().buffer() != &prev_buf);
+            assert!(fs.dirty);
+            assert!(fs.prev.is_empty());
+            assert!((16..=32).contains(&fs.slots.capacity()));
+            assert!((16..=32).contains(&fs.lowered.capacity()));
+            assert!((16 * inst_bytes..=32 * inst_bytes).contains(&fs.prev.capacity()));
+        }
+        assert!(!slot.as_mut().unwrap().shrink_if_oversized(&device), "already at 2 KiB floor");
+
+        let writes_before = staging.stats().writes;
+        flat_shadows::sync_slot(&mut slot, &device, &staging, &burst[..8]);
+        assert_eq!(staging.stats().writes, writes_before + 1, "shrink must force re-upload into new buffer");
+        assert!(!slot.as_ref().unwrap().dirty);
+        assert_eq!(slot.as_ref().unwrap().prev.len(), 8 * inst_bytes);
+
+        let writes_steady = staging.stats().writes;
+        flat_shadows::sync_slot(&mut slot, &device, &staging, &burst[..8]);
+        assert_eq!(staging.stats().writes, writes_steady, "steady frame after re-upload skips writes");
+
+        // Re-burst then drop to 0 shadows: shrink reclaims back to the 2 KiB floor.
+        flat_shadows::sync_slot(&mut slot, &device, &staging, &burst);
+        assert_eq!(slot.as_ref().and_then(|fs| fs.allocated_gpu_bytes()), Some(256 * inst_bytes as u64));
+        flat_shadows::sync_slot(&mut slot, &device, &staging, &[]);
+        assert!(slot.as_mut().unwrap().shrink_if_oversized(&device));
+        assert_eq!(slot.as_ref().and_then(|fs| fs.allocated_gpu_bytes()), Some(flat_shadows::MIN_BUFFER_BYTES));
+        assert!(slot.as_ref().unwrap().dirty);
+
+        staging.submit();
+        device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
+    }
+}

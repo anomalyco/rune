@@ -23,11 +23,23 @@ impl LightRenderer {
         let any_emit = scene.prims.iter().any(|p| p.flags() & FLAG_EMISSIVE != 0) || scene.emission.is_some();
         if scene.lights.is_empty() && !(any_emit && scene.settings.gi.is_some()) {
             self.release_gi_targets();
+            if self.prims.shrink_if_oversized(device, 0, PRIM_MIN_BYTES) {
+                self.rebind_prims(device);
+                self.scene_bg.clear();
+                self.comp_bg.clear();
+                self.t.uploads.a = None;
+            }
             return false;
         }
         let s = &scene.settings;
-        if self.prims.ensure(device, scene.prims.len()) {
+        let used_bytes = (scene.prims.len() as u64).saturating_mul(std::mem::size_of::<Prim>() as u64);
+        let mut prims_replaced = self.prims.shrink_if_oversized(device, used_bytes, PRIM_MIN_BYTES);
+        prims_replaced |= self.prims.ensure(device, scene.prims.len());
+        if prims_replaced {
             self.rebind_prims(device);
+            self.scene_bg.clear();
+            self.comp_bg.clear();
+            self.t.uploads.a = None;
         }
         self.t.uploads.sync_lost(self.staging.lost());
         targets::upload_slice_if_changed(

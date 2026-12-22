@@ -49,27 +49,59 @@ fn max_storage_items_respects_buffer_binding_and_f32_exact_count() {
 #[test]
 fn next_storage_capacity_grows_past_initial_bounds_and_clamps_to_max() {
     // Steady path never reallocates.
-    assert_eq!(next_storage_capacity(INITIAL_GLASS, 0, 1024), Some(8));
-    assert_eq!(next_storage_capacity(INITIAL_GLASS, 8, 1024), Some(8));
-    assert_eq!(next_storage_capacity(INITIAL_GLIGHTS, 32, 1024), Some(32));
+    assert_eq!(next_storage_capacity(INITIAL_GLASS, 0, INITIAL_GLASS, 1024), Some(8));
+    assert_eq!(next_storage_capacity(INITIAL_GLASS, 8, INITIAL_GLASS, 1024), Some(8));
+    assert_eq!(next_storage_capacity(INITIAL_GLIGHTS, 32, INITIAL_GLIGHTS, 1024), Some(32));
 
     // Power-of-two growth past the old 8-slab and 32-light fixed limits.
-    assert_eq!(next_storage_capacity(INITIAL_GLASS, 9, 1024), Some(16));
-    assert_eq!(next_storage_capacity(16, 16, 1024), Some(16));
-    assert_eq!(next_storage_capacity(16, 17, 1024), Some(32));
-    assert_eq!(next_storage_capacity(INITIAL_GLIGHTS, 33, 1024), Some(64));
-    assert_eq!(next_storage_capacity(64, 65, 1024), Some(128));
+    assert_eq!(next_storage_capacity(INITIAL_GLASS, 9, INITIAL_GLASS, 1024), Some(16));
+    assert_eq!(next_storage_capacity(16, 16, INITIAL_GLASS, 1024), Some(16));
+    assert_eq!(next_storage_capacity(16, 17, INITIAL_GLASS, 1024), Some(32));
+    assert_eq!(next_storage_capacity(INITIAL_GLIGHTS, 33, INITIAL_GLIGHTS, 1024), Some(64));
+    assert_eq!(next_storage_capacity(64, 65, INITIAL_GLIGHTS, 1024), Some(128));
 
     // Power-of-two overshoot is clamped to max_cap rather than failing when needed <= max_cap.
-    assert_eq!(next_storage_capacity(8, 9, 10), Some(10));
-    assert_eq!(next_storage_capacity(10, 10, 10), Some(10));
-    assert_eq!(next_storage_capacity(10, 11, 10), None);
-    assert_eq!(next_storage_capacity(8, MAX_SHADER_COUNT, MAX_SHADER_COUNT), Some(MAX_SHADER_COUNT));
-    assert_eq!(next_storage_capacity(8, usize::MAX, MAX_SHADER_COUNT), None);
+    assert_eq!(next_storage_capacity(8, 9, INITIAL_GLASS, 10), Some(10));
+    assert_eq!(next_storage_capacity(10, 10, INITIAL_GLASS, 10), Some(10));
+    assert_eq!(next_storage_capacity(10, 11, INITIAL_GLASS, 10), None);
+    assert_eq!(next_storage_capacity(8, MAX_SHADER_COUNT, INITIAL_GLASS, MAX_SHADER_COUNT), Some(MAX_SHADER_COUNT));
+    assert_eq!(next_storage_capacity(8, usize::MAX, INITIAL_GLASS, MAX_SHADER_COUNT), None);
 
     // Zero ceiling still permits empty slices and rejects non-empty ones.
-    assert_eq!(next_storage_capacity(0, 0, 0), Some(0));
-    assert_eq!(next_storage_capacity(0, 1, 0), None);
+    assert_eq!(next_storage_capacity(0, 0, 0, 0), Some(0));
+    assert_eq!(next_storage_capacity(0, 1, 0, 0), None);
+    assert_eq!(next_storage_capacity(0, 0, INITIAL_GLASS, 0), Some(0));
+    assert_eq!(next_storage_capacity(0, 1, INITIAL_GLASS, 0), None);
+}
+
+#[test]
+fn next_storage_capacity_shrinks_at_4x_hysteresis_and_respects_floor() {
+    // Below 4x hysteresis: keep current allocation warm without thrashing.
+    assert_eq!(next_storage_capacity(16, 0, INITIAL_GLASS, 1024), Some(16));
+    assert_eq!(next_storage_capacity(16, 8, INITIAL_GLASS, 1024), Some(16));
+    assert_eq!(next_storage_capacity(31, 0, INITIAL_GLASS, 1024), Some(31));
+    assert_eq!(next_storage_capacity(32, 9, INITIAL_GLASS, 1024), Some(32));
+    assert_eq!(next_storage_capacity(64, 0, INITIAL_GLIGHTS, 1024), Some(64));
+    assert_eq!(next_storage_capacity(127, 32, INITIAL_GLIGHTS, 1024), Some(127));
+    assert_eq!(next_storage_capacity(128, 33, INITIAL_GLIGHTS, 1024), Some(128));
+
+    // At or above 4x hysteresis: shrink down to `base` (floored at `initial.min(max_cap)`).
+    assert_eq!(next_storage_capacity(32, 0, INITIAL_GLASS, 1024), Some(8));
+    assert_eq!(next_storage_capacity(32, 8, INITIAL_GLASS, 1024), Some(8));
+    assert_eq!(next_storage_capacity(64, 16, INITIAL_GLASS, 1024), Some(16));
+    assert_eq!(next_storage_capacity(128, 0, INITIAL_GLIGHTS, 1024), Some(32));
+    assert_eq!(next_storage_capacity(128, 32, INITIAL_GLIGHTS, 1024), Some(32));
+    assert_eq!(next_storage_capacity(512, 65, INITIAL_GLIGHTS, 1024), Some(128));
+
+    // Tight ceiling clamps the floor; overflow in `base * 4` does not spuriously shrink.
+    assert_eq!(next_storage_capacity(16, 0, INITIAL_GLASS, 4), Some(4));
+    assert_eq!(next_storage_capacity(4, 0, INITIAL_GLASS, 4), Some(4));
+    assert_eq!(next_storage_capacity(64, 11, INITIAL_GLASS, 10), None);
+    assert_eq!(next_storage_capacity(usize::MAX, usize::MAX / 2, INITIAL_GLASS, usize::MAX), Some(usize::MAX));
+
+    // `plan_capacities` shrinks either or both buffers independently once >= 4x slack.
+    assert_eq!(plan_capacities(64, 4, 1024, 256, 10, 1024), Ok((8, 32)));
+    assert_eq!(plan_capacities(64, 17, 1024, 256, 10, 1024), Ok((64, 32)));
 }
 
 #[test]
@@ -176,4 +208,151 @@ fn glass_light_from_emitter_clamps_negative_area_and_rejects_non_finite() {
     assert!(GlassLight::from_emitter(&Prim::rect(0.0, 0.0, 4.0, 4.0).emissive([1.0, f32::NAN, 0.0]), 0.0, 1.0).is_none());
     assert!(GlassLight::from_emitter(&Prim::rect(f32::MAX, 0.0, f32::MAX, 1.0).emissive([1.0; 3]), 0.0, 1.0).is_none());
     assert!(GlassLight::from_emitter(&Prim::rect(0.0, 0.0, 4.0, 4.0).emissive([f32::MAX, 0.0, 0.0]), 0.0, 2.0).is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn target_view(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> rune_gpu::TextureView {
+    device
+        .create_texture(&rune_gpu::TextureDescriptor {
+            label: None,
+            size: rune_gpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: rune_gpu::TextureDimension::D2,
+            format,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn glass_renderer_shrinks_oversized_buffers_and_invalidates_uploads() {
+    use super::{GlassRenderer, GlassSettings};
+
+    let Some(gpu) = rune::render::Gpu::test_headless() else {
+        return;
+    };
+    let backdrop = target_view(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
+    let fluence = target_view(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
+    let target = target_view(&gpu.device, rune_gpu::TextureFormat::Rgba8Unorm);
+    let mut renderer = GlassRenderer::new(&gpu.device, 32, 32, rune_gpu::TextureFormat::Rgba8Unorm);
+    if renderer.max_glass() < 64 || renderer.max_lights() < 256 {
+        return;
+    }
+    assert_eq!((renderer.glass_capacity(), renderer.light_capacity()), (8, 32));
+
+    let slabs = vec![Glass::rounded(2.0, 2.0, 8.0, 8.0, 2.0); 40];
+    let lights = vec![GlassLight { pos: [16.0, 16.0, 20.0, 4.0], color: [1.0, 1.0, 1.0, 0.0] }; 150];
+    let render_once = |r: &mut GlassRenderer, gs: &[Glass], ls: &[GlassLight]| {
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        r.try_render(&gpu.device, &gpu.queue, &mut enc, gs, ls, GlassSettings::default(), &backdrop, &fluence, &target)
+            .expect("try_render failed");
+        gpu.queue.submit([enc.finish()]);
+    };
+
+    render_once(&mut renderer, &slabs, &lights);
+    assert_eq!((renderer.glass_capacity(), renderer.light_capacity()), (64, 256));
+    assert!(renderer.uploads.a.is_some() && renderer.uploads.b.is_some());
+    let glass_burst = renderer.glass.clone();
+    let lights_burst = renderer.lights.clone();
+
+    // Hysteresis band (17 -> base 32, 65 -> base 128): stays allocated at (64, 256).
+    render_once(&mut renderer, &slabs[..17], &lights[..65]);
+    assert_eq!((renderer.glass_capacity(), renderer.light_capacity()), (64, 256));
+    assert!(renderer.glass == glass_burst && renderer.lights == lights_burst);
+
+    // Dropping to empty hits >= 4x slack: reallocates back to (8, 32) and clears upload digests.
+    render_once(&mut renderer, &[], &[]);
+    assert_eq!((renderer.glass_capacity(), renderer.light_capacity()), (8, 32));
+    assert!(renderer.glass != glass_burst && renderer.lights != lights_burst);
+    assert!(renderer.uploads.a.is_none() && renderer.uploads.b.is_none());
+    let glass_floor = renderer.glass.clone();
+    let lights_floor = renderer.lights.clone();
+
+    // Steady frame at floor repopulates uploads without thrashing buffers.
+    render_once(&mut renderer, &slabs[..2], &lights[..4]);
+    assert_eq!((renderer.glass_capacity(), renderer.light_capacity()), (8, 32));
+    assert!(renderer.glass == glass_floor && renderer.lights == lights_floor);
+    assert!(renderer.uploads.a.is_some() && renderer.uploads.b.is_some());
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn light_renderer_shrinks_prims_on_lit_and_unlit_frames_and_rebinds() {
+    use crate::{INITIAL_PRIMS, Light, LightRenderer, PRIM_MIN_BYTES, Scene, Settings};
+
+    assert_eq!(INITIAL_PRIMS, 256);
+    assert_eq!(PRIM_MIN_BYTES, (256 * std::mem::size_of::<Prim>()) as u64);
+    let floor_cap =
+        usize::try_from(PRIM_MIN_BYTES.next_power_of_two().div_ceil(std::mem::size_of::<Prim>() as u64)).unwrap();
+
+    let Some(gpu) = rune::render::Gpu::test_headless() else {
+        return;
+    };
+    let base = target_view(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
+    let text = target_view(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
+    let target = target_view(&gpu.device, rune_gpu::TextureFormat::Rgba8Unorm);
+    let mut light = LightRenderer::new(&gpu.device, &gpu.queue, 32, 32, rune_gpu::TextureFormat::Rgba8Unorm);
+    let burst: Vec<Prim> = (0..1024).map(|i| Prim::rect((i % 8) as f32 * 2.0, 2.0, 4.0, 4.0)).collect();
+    let one_light = [Light::point(16.0, 16.0, 40.0)];
+
+    let run = |l: &mut LightRenderer, ps: &[Prim], lit: bool| -> bool {
+        let lights: &[Light] = if lit { &one_light } else { &[] };
+        let scene = Scene { prims: ps, lights, settings: Settings::default(), emission: None };
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        let drawn = l.render(&gpu.device, &gpu.queue, &mut enc, &scene, &base, &text, &target);
+        if drawn {
+            gpu.queue.submit([enc.finish()]);
+        }
+        drawn
+    };
+
+    assert!(run(&mut light, &burst[..8], true));
+    assert_eq!(light.prims.capacity(), INITIAL_PRIMS);
+
+    // Burst to 1024 prims (96 KiB = 4x the 24 KiB floor).
+    assert!(run(&mut light, &burst, true));
+    assert_eq!(light.prims.capacity(), 1024);
+    let buf_burst = light.prims.buffer().clone();
+    let gbuf_burst = light.gbuf_bg.clone();
+    let field_burst = light.t.field_bg.clone();
+
+    // 300 prims stay above the 256-prim immediate 4x shrink threshold on the first quiet frame.
+    assert!(run(&mut light, &burst[..300], true));
+    assert!(light.prims.buffer() == &buf_burst);
+    assert!(light.gbuf_bg == gbuf_burst && light.t.field_bg == field_burst);
+
+    // Lit empty frame triggers immediate shrink, rebinds `gbuf_bg`/`field_bg`, and clears `uploads.a`.
+    assert!(run(&mut light, &[], true));
+    assert_eq!(light.prims.capacity(), floor_cap);
+    assert!(light.prims.buffer() != &buf_burst);
+    assert!(light.gbuf_bg != gbuf_burst && light.t.field_bg != field_burst);
+    assert!(light.t.uploads.a.is_none());
+    let buf_floor = light.prims.buffer().clone();
+    let gbuf_floor = light.gbuf_bg.clone();
+
+    // Repeat at floor does not thrash; non-empty frame repopulates `uploads.a`.
+    assert!(run(&mut light, &[], true));
+    assert!(light.prims.buffer() == &buf_floor && light.gbuf_bg == gbuf_floor);
+    assert!(run(&mut light, &burst[..8], true));
+    assert!(light.t.uploads.a.is_some() && light.prims.buffer() == &buf_floor);
+
+    // Re-burst then drop to unlit early return: still shrinks, rebinds, and clears `uploads.a`.
+    assert!(run(&mut light, &burst, true));
+    assert_eq!(light.prims.capacity(), 1024);
+    let buf_burst2 = light.prims.buffer().clone();
+    let gbuf_burst2 = light.gbuf_bg.clone();
+    let field_burst2 = light.t.field_bg.clone();
+    assert!(!run(&mut light, &burst[..8], false));
+    assert_eq!(light.prims.capacity(), floor_cap);
+    assert!(light.prims.buffer() != &buf_burst2);
+    assert!(light.gbuf_bg != gbuf_burst2 && light.t.field_bg != field_burst2);
+    assert!(light.t.uploads.a.is_none());
+    let buf_unlit = light.prims.buffer().clone();
+    assert!(!run(&mut light, &burst[..8], false));
+    assert!(light.prims.buffer() == &buf_unlit);
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
 }
