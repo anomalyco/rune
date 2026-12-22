@@ -155,9 +155,15 @@ fn map_premul_in_place(
 
 /// Extracts the `SourceAlpha` premultiplied pixmap (`[0, 0, 0, a]`).
 pub(crate) fn source_alpha(src: &Pixmap) -> Result<Pixmap, SvgError> {
-    let mut data = try_alloc_zeroed(src.data().len())?;
-    for (dst, s) in data.chunks_exact_mut(4).zip(src.data().chunks_exact(4)) {
-        dst[3] = s[3];
+    let src_bytes = src.data();
+    let mut data = try_alloc_capacity(src_bytes.len())?;
+    let mut tile = [0u8; 1024];
+    for chunk in src_bytes.chunks(tile.len()) {
+        let out = &mut tile[..chunk.len()];
+        for (dst, s) in out.chunks_exact_mut(4).zip(chunk.chunks_exact(4)) {
+            dst[3] = s[3];
+        }
+        data.extend_from_slice(out);
     }
     premul_pixmap(src.width(), src.height(), data)
 }
@@ -213,14 +219,132 @@ fn clamp01(v: f32) -> f32 {
     if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
 }
 
+/// Zeroes RGB bytes on every transparent (`alpha == 0`) premultiplied RGBA8 pixel in `bytes`.
+#[inline]
+pub(super) fn clear_transparent_rgb(bytes: &mut [u8]) {
+    for px in bytes.chunks_exact_mut(4) {
+        if px[3] == 0 && (px[0] | px[1] | px[2]) != 0 {
+            px.copy_from_slice(&[0, 0, 0, 0]);
+        }
+    }
+}
+
+struct OffsetOverlap {
+    sx0: usize,
+    sy0: usize,
+    dx0: usize,
+    dy0: usize,
+    copy_w: usize,
+    copy_h: usize,
+}
+
+#[inline]
+fn offset_overlap(w: u32, h: u32, ox: i32, oy: i32) -> Option<OffsetOverlap> {
+    let (wi, hi) = (i64::from(w), i64::from(h));
+    let (ox64, oy64) = (i64::from(ox), i64::from(oy));
+    let x0 = ox64.max(0);
+    let y0 = oy64.max(0);
+    let x1 = (ox64 + wi).min(wi);
+    let y1 = (oy64 + hi).min(hi);
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    Some(OffsetOverlap {
+        sx0: (x0 - ox64) as usize,
+        sy0: (y0 - oy64) as usize,
+        dx0: x0 as usize,
+        dy0: y0 as usize,
+        copy_w: (x1 - x0) as usize,
+        copy_h: (y1 - y0) as usize,
+    })
+}
+
+/// `feOffset` in place: translates `pm` by `(dx, dy)` rounded integer pixels, zeroing
+/// uncovered strips and transparent-alpha RGB bytes to match compositing over transparent black.
+pub(super) fn fe_offset_in_place(pm: &mut Pixmap, dx: f32, dy: f32) {
+    if !dx.is_finite() || !dy.is_finite() {
+        return;
+    }
+    let (ox, oy) = (dx.round() as i32, dy.round() as i32);
+    let (w, h) = (pm.width(), pm.height());
+    let data = pm.data_mut();
+    if ox == 0 && oy == 0 {
+        clear_transparent_rgb(data);
+        return;
+    }
+    let Some(ov) = offset_overlap(w, h, ox, oy) else {
+        data.fill(0);
+        return;
+    };
+    let row_bytes = (w as usize) * 4;
+    if ox == 0 {
+        let (s_off, d_off, total) = (ov.sy0 * row_bytes, ov.dy0 * row_bytes, ov.copy_h * row_bytes);
+        data.copy_within(s_off..s_off + total, d_off);
+        clear_transparent_rgb(&mut data[d_off..d_off + total]);
+    } else {
+        let (sx_b, dx_b, cw_b) = (ov.sx0 * 4, ov.dx0 * 4, ov.copy_w * 4);
+        let shift_row = |buf: &mut [u8], i: usize| {
+            let s_off = (ov.sy0 + i) * row_bytes + sx_b;
+            let d_row = (ov.dy0 + i) * row_bytes;
+            let d_off = d_row + dx_b;
+            buf.copy_within(s_off..s_off + cw_b, d_off);
+            clear_transparent_rgb(&mut buf[d_off..d_off + cw_b]);
+            if dx_b > 0 {
+                buf[d_row..d_off].fill(0);
+            }
+            if dx_b + cw_b < row_bytes {
+                buf[d_off + cw_b..d_row + row_bytes].fill(0);
+            }
+        };
+        if oy > 0 {
+            for i in (0..ov.copy_h).rev() {
+                shift_row(data, i);
+            }
+        } else {
+            for i in 0..ov.copy_h {
+                shift_row(data, i);
+            }
+        }
+    }
+    if ov.dy0 > 0 {
+        data[..ov.dy0 * row_bytes].fill(0);
+    }
+    let end_y = ov.dy0 + ov.copy_h;
+    if end_y < h as usize {
+        data[end_y * row_bytes..].fill(0);
+    }
+}
+
 /// `feOffset`: translates `src` by `(dx, dy)` integer pixels.
 pub(crate) fn fe_offset(src: &Pixmap, dx: f32, dy: f32) -> Result<Pixmap, SvgError> {
+    let (w, h, src_bytes) = (src.width(), src.height(), src.data());
     if !dx.is_finite() || !dy.is_finite() {
-        return premul_pixmap(src.width(), src.height(), try_clone_slice(src.data())?);
+        return premul_pixmap(w, h, try_clone_slice(src_bytes)?);
     }
-    let mut out = premul_pixmap(src.width(), src.height(), try_alloc_zeroed(src.data().len())?)?;
-    out.composite_pixmap(src, dx.round() as i32, dy.round() as i32, 1.0, BlendMode::Normal);
-    Ok(out)
+    let (ox, oy) = (dx.round() as i32, dy.round() as i32);
+    if ox == 0 && oy == 0 {
+        let mut data = try_clone_slice(src_bytes)?;
+        clear_transparent_rgb(&mut data);
+        return premul_pixmap(w, h, data);
+    }
+    let mut data = try_alloc_zeroed(src_bytes.len())?;
+    if let Some(ov) = offset_overlap(w, h, ox, oy) {
+        let row_bytes = (w as usize) * 4;
+        if ox == 0 {
+            let (s_off, d_off, total) = (ov.sy0 * row_bytes, ov.dy0 * row_bytes, ov.copy_h * row_bytes);
+            data[d_off..d_off + total].copy_from_slice(&src_bytes[s_off..s_off + total]);
+            clear_transparent_rgb(&mut data[d_off..d_off + total]);
+        } else {
+            let (sx_b, dx_b, cw_b) = (ov.sx0 * 4, ov.dx0 * 4, ov.copy_w * 4);
+            for i in 0..ov.copy_h {
+                let s_off = (ov.sy0 + i) * row_bytes + sx_b;
+                let d_off = (ov.dy0 + i) * row_bytes + dx_b;
+                data[d_off..d_off + cw_b].copy_from_slice(&src_bytes[s_off..s_off + cw_b]);
+                clear_transparent_rgb(&mut data[d_off..d_off + cw_b]);
+            }
+        }
+    }
+    premul_pixmap(w, h, data)
 }
 
 /// `feFlood`: fills a `w x h` pixmap with `color` (straight sRGB RGBA8).
@@ -297,9 +421,42 @@ fn resolve_color_matrix(op: &ColorMatrixOp) -> [f32; 20] {
     }
 }
 
+/// Matches `INV_255_A[255]` (`1.0 / (255.0 * (255.0 / 255.0))`) bit-for-bit in IEEE-754 `f32`.
+const INV_255: f32 = 1.0 / 255.0;
+
 #[inline]
-fn has_zero_offset(m: &[f32; 20]) -> bool {
-    m[4] == 0.0 && m[9] == 0.0 && m[14] == 0.0 && m[19] == 0.0
+fn preserves_alpha(m: &[f32; 20]) -> bool {
+    m[15] == 0.0 && m[16] == 0.0 && m[17] == 0.0 && m[18] == 1.0 && m[19] == 0.0
+}
+
+#[inline]
+fn luminance_to_alpha_pixel(s: [u8; 4]) -> [u8; 4] {
+    let a_u8 = s[3];
+    if a_u8 == 0 {
+        return [0, 0, 0, 0];
+    }
+    let inv = INV_255_A[usize::from(a_u8)];
+    let (r, g, b) = (f32::from(s[0]) * inv, f32::from(s[1]) * inv, f32::from(s[2]) * inv);
+    let na = clamp01(0.2126 * r + 0.7152 * g + 0.0722 * b);
+    [0, 0, 0, (na * 255.0).round() as u8]
+}
+
+#[inline]
+fn color_matrix_opaque_pixel(s: [u8; 4], m: &[f32; 20]) -> [u8; 4] {
+    let (r, g, b) = (
+        f32::from(s[0]) * INV_255,
+        f32::from(s[1]) * INV_255,
+        f32::from(s[2]) * INV_255,
+    );
+    let nr = clamp01(m[0] * r + m[1] * g + m[2] * b + m[3] + m[4]);
+    let ng = clamp01(m[5] * r + m[6] * g + m[7] * b + m[8] + m[9]);
+    let nb = clamp01(m[10] * r + m[11] * g + m[12] * b + m[13] + m[14]);
+    [
+        (nr * 255.0).round() as u8,
+        (ng * 255.0).round() as u8,
+        (nb * 255.0).round() as u8,
+        255,
+    ]
 }
 
 #[inline]
@@ -324,37 +481,72 @@ fn color_matrix_pixel(s: [u8; 4], m: &[f32; 20]) -> [u8; 4] {
     ]
 }
 
-/// `feColorMatrix` in place: transforms unpremultiplied RGBA channels by a 4x5 matrix and
-/// re-premultiplies, skipping already-zeroed transparent pixels when the offset column is zero.
-pub(super) fn fe_color_matrix_in_place(pm: &mut Pixmap, op: &ColorMatrixOp) {
-    let m = resolve_color_matrix(op);
-    let zero_offset = has_zero_offset(&m);
-    for s in pm.data_mut().chunks_exact_mut(4) {
+#[inline]
+fn map_color_matrix_in_place(
+    data: &mut [u8],
+    zero_px: [u8; 4],
+    mut f: impl FnMut([u8; 4]) -> [u8; 4],
+) {
+    for s in data.chunks_exact_mut(4) {
         let px = [s[0], s[1], s[2], s[3]];
-        if px[3] == 0 && zero_offset {
-            if px != [0, 0, 0, 0] {
-                s.copy_from_slice(&[0, 0, 0, 0]);
+        if px[3] == 0 {
+            if px != zero_px {
+                s.copy_from_slice(&zero_px);
             }
             continue;
         }
-        s.copy_from_slice(&color_matrix_pixel(px, &m));
+        s.copy_from_slice(&f(px));
+    }
+}
+
+#[inline]
+fn map_color_matrix_alloc(
+    src: &Pixmap,
+    zero_px: [u8; 4],
+    mut f: impl FnMut([u8; 4]) -> [u8; 4],
+) -> Result<Pixmap, SvgError> {
+    let mut data = try_alloc_capacity(src.data().len())?;
+    for s in src.data().chunks_exact(4) {
+        let px = [s[0], s[1], s[2], s[3]];
+        let out = if px[3] == 0 { zero_px } else { f(px) };
+        data.extend_from_slice(&out);
+    }
+    premul_pixmap(src.width(), src.height(), data)
+}
+
+/// `feColorMatrix` in place: transforms unpremultiplied RGBA channels by a 4x5 matrix and
+/// re-premultiplies, reusing a hoisted transparent output pixel and fast paths for
+/// `LuminanceToAlpha` and opaque alpha-preserving matrices.
+pub(super) fn fe_color_matrix_in_place(pm: &mut Pixmap, op: &ColorMatrixOp) {
+    if matches!(op, ColorMatrixOp::LuminanceToAlpha) {
+        map_color_matrix_in_place(pm.data_mut(), [0, 0, 0, 0], luminance_to_alpha_pixel);
+        return;
+    }
+    let m = resolve_color_matrix(op);
+    let zero_px = color_matrix_pixel([0, 0, 0, 0], &m);
+    if preserves_alpha(&m) {
+        map_color_matrix_in_place(pm.data_mut(), zero_px, |px| {
+            if px[3] == 255 { color_matrix_opaque_pixel(px, &m) } else { color_matrix_pixel(px, &m) }
+        });
+    } else {
+        map_color_matrix_in_place(pm.data_mut(), zero_px, |px| color_matrix_pixel(px, &m));
     }
 }
 
 /// `feColorMatrix`: transforms unpremultiplied RGBA channels by a 4x5 matrix and re-premultiplies.
 pub(crate) fn fe_color_matrix(src: &Pixmap, op: &ColorMatrixOp) -> Result<Pixmap, SvgError> {
-    let m = resolve_color_matrix(op);
-    let zero_offset = has_zero_offset(&m);
-    let mut data = try_alloc_capacity(src.data().len())?;
-    for s in src.data().chunks_exact(4) {
-        let px = [s[0], s[1], s[2], s[3]];
-        if px[3] == 0 && zero_offset {
-            data.extend_from_slice(&[0, 0, 0, 0]);
-        } else {
-            data.extend_from_slice(&color_matrix_pixel(px, &m));
-        }
+    if matches!(op, ColorMatrixOp::LuminanceToAlpha) {
+        return map_color_matrix_alloc(src, [0, 0, 0, 0], luminance_to_alpha_pixel);
     }
-    premul_pixmap(src.width(), src.height(), data)
+    let m = resolve_color_matrix(op);
+    let zero_px = color_matrix_pixel([0, 0, 0, 0], &m);
+    if preserves_alpha(&m) {
+        map_color_matrix_alloc(src, zero_px, |px| {
+            if px[3] == 255 { color_matrix_opaque_pixel(px, &m) } else { color_matrix_pixel(px, &m) }
+        })
+    } else {
+        map_color_matrix_alloc(src, zero_px, |px| color_matrix_pixel(px, &m))
+    }
 }
 
 /// `feBlend` in place: blends `src` (`in1`) over `dst` (`in2`) with `mode`.
@@ -390,6 +582,12 @@ fn sanitize_composite_op(op: CompositeOp) -> CompositeOp {
 }
 
 #[inline]
+fn clamp_premul(px: [u8; 4]) -> [u8; 4] {
+    let a = px[3];
+    [px[0].min(a), px[1].min(a), px[2].min(a), a]
+}
+
+#[inline]
 fn composite_pixel(s1: [u8; 4], s2: [u8; 4], op: CompositeOp) -> [u8; 4] {
     let a1 = f32::from(s1[3]) / 255.0;
     let a2 = f32::from(s2[3]) / 255.0;
@@ -409,11 +607,116 @@ fn composite_pixel(s1: [u8; 4], s2: [u8; 4], op: CompositeOp) -> [u8; 4] {
         px[c] = (clamp01(v) * 255.0).round() as u8;
     }
     // Keep premultiplied invariant `rgb <= a`.
-    let a = px[3];
-    px[0] = px[0].min(a);
-    px[1] = px[1].min(a);
-    px[2] = px[2].min(a);
-    px
+    clamp_premul(px)
+}
+
+#[inline]
+fn composite_pixel_fast(
+    s1: [u8; 4],
+    s2: [u8; 4],
+    op: CompositeOp,
+    zero_arith: [u8; 4],
+) -> [u8; 4] {
+    match op {
+        CompositeOp::Over => {
+            if s1[3] == 255 {
+                return s1;
+            }
+            if s2 == [0; 4] {
+                return clamp_premul(s1);
+            }
+            if s1 == [0; 4] {
+                return clamp_premul(s2);
+            }
+        }
+        CompositeOp::In => {
+            if s1[3] == 0 || s2[3] == 0 {
+                return [0; 4];
+            }
+            if s2[3] == 255 {
+                return clamp_premul(s1);
+            }
+        }
+        CompositeOp::Out => {
+            if s1[3] == 0 || s2[3] == 255 {
+                return [0; 4];
+            }
+            if s2[3] == 0 {
+                return clamp_premul(s1);
+            }
+        }
+        CompositeOp::Atop => {
+            if s2[3] == 0 {
+                return [0; 4];
+            }
+            if s1[3] == 255 && s2[3] == 255 {
+                return s1;
+            }
+            if s1 == [0; 4] {
+                return clamp_premul(s2);
+            }
+        }
+        CompositeOp::Xor => {
+            if (s1[3] == 0 && s2[3] == 0) || (s1[3] == 255 && s2[3] == 255) {
+                return [0; 4];
+            }
+            if s1 == [0; 4] {
+                return clamp_premul(s2);
+            }
+            if s2 == [0; 4] {
+                return clamp_premul(s1);
+            }
+        }
+        CompositeOp::Lighter => {
+            return clamp_premul([
+                s1[0].saturating_add(s2[0]),
+                s1[1].saturating_add(s2[1]),
+                s1[2].saturating_add(s2[2]),
+                s1[3].saturating_add(s2[3]),
+            ]);
+        }
+        CompositeOp::Arithmetic { .. } => {
+            if s1 == [0; 4] && s2 == [0; 4] {
+                return zero_arith;
+            }
+        }
+    }
+    composite_pixel(s1, s2, op)
+}
+
+#[inline]
+fn composite_in_place_loop(
+    s1_data: &mut [u8],
+    s2_data: &[u8],
+    op: CompositeOp,
+    zero_arith: [u8; 4],
+) {
+    for (s1, s2) in s1_data.chunks_exact_mut(4).zip(s2_data.chunks_exact(4)) {
+        let cur = [s1[0], s1[1], s1[2], s1[3]];
+        let px = composite_pixel_fast(cur, [s2[0], s2[1], s2[2], s2[3]], op, zero_arith);
+        if px != cur {
+            s1.copy_from_slice(&px);
+        }
+    }
+}
+
+#[inline]
+fn composite_alloc_loop(
+    s1_data: &[u8],
+    s2_data: &[u8],
+    data: &mut Vec<u8>,
+    op: CompositeOp,
+    zero_arith: [u8; 4],
+) {
+    for (s1, s2) in s1_data.chunks_exact(4).zip(s2_data.chunks_exact(4)) {
+        let px = composite_pixel_fast(
+            [s1[0], s1[1], s1[2], s1[3]],
+            [s2[0], s2[1], s2[2], s2[3]],
+            op,
+            zero_arith,
+        );
+        data.extend_from_slice(&px);
+    }
 }
 
 /// `feComposite` in place: writes Porter-Duff or arithmetic compositing of `in1` over `in2`
@@ -423,12 +726,18 @@ pub(super) fn fe_composite_in_place(in1: &mut Pixmap, in2: &Pixmap, op: Composit
     let s1_data = in1.data_mut();
     let s2_data = in2.data();
     let common_bytes = (s1_data.len() / 4).min(s2_data.len() / 4) * 4;
-    for (s1, s2) in s1_data[..common_bytes]
-        .chunks_exact_mut(4)
-        .zip(s2_data[..common_bytes].chunks_exact(4))
-    {
-        let px = composite_pixel([s1[0], s1[1], s1[2], s1[3]], [s2[0], s2[1], s2[2], s2[3]], op);
-        s1.copy_from_slice(&px);
+    let (dst, src) = (&mut s1_data[..common_bytes], &s2_data[..common_bytes]);
+    match op {
+        CompositeOp::Over => composite_in_place_loop(dst, src, CompositeOp::Over, [0; 4]),
+        CompositeOp::In => composite_in_place_loop(dst, src, CompositeOp::In, [0; 4]),
+        CompositeOp::Out => composite_in_place_loop(dst, src, CompositeOp::Out, [0; 4]),
+        CompositeOp::Atop => composite_in_place_loop(dst, src, CompositeOp::Atop, [0; 4]),
+        CompositeOp::Xor => composite_in_place_loop(dst, src, CompositeOp::Xor, [0; 4]),
+        CompositeOp::Lighter => composite_in_place_loop(dst, src, CompositeOp::Lighter, [0; 4]),
+        CompositeOp::Arithmetic { k4, .. } => {
+            let zero_arith = [(clamp01(k4) * 255.0).round() as u8; 4];
+            composite_in_place_loop(dst, src, op, zero_arith);
+        }
     }
     if common_bytes < s1_data.len() {
         s1_data[common_bytes..].fill(0);
@@ -438,11 +747,21 @@ pub(super) fn fe_composite_in_place(in1: &mut Pixmap, in2: &Pixmap, op: Composit
 /// `feComposite`: Porter-Duff or arithmetic compositing of `in1` over `in2`.
 pub(crate) fn fe_composite(in1: &Pixmap, in2: &Pixmap, op: CompositeOp) -> Result<Pixmap, SvgError> {
     let op = sanitize_composite_op(op);
-    let len = in1.data().len();
+    let s1_data = in1.data();
+    let s2_data = in2.data();
+    let len = s1_data.len();
     let mut data = try_alloc_capacity(len)?;
-    for (s1, s2) in in1.data().chunks_exact(4).zip(in2.data().chunks_exact(4)) {
-        let px = composite_pixel([s1[0], s1[1], s1[2], s1[3]], [s2[0], s2[1], s2[2], s2[3]], op);
-        data.extend_from_slice(&px);
+    match op {
+        CompositeOp::Over => composite_alloc_loop(s1_data, s2_data, &mut data, CompositeOp::Over, [0; 4]),
+        CompositeOp::In => composite_alloc_loop(s1_data, s2_data, &mut data, CompositeOp::In, [0; 4]),
+        CompositeOp::Out => composite_alloc_loop(s1_data, s2_data, &mut data, CompositeOp::Out, [0; 4]),
+        CompositeOp::Atop => composite_alloc_loop(s1_data, s2_data, &mut data, CompositeOp::Atop, [0; 4]),
+        CompositeOp::Xor => composite_alloc_loop(s1_data, s2_data, &mut data, CompositeOp::Xor, [0; 4]),
+        CompositeOp::Lighter => composite_alloc_loop(s1_data, s2_data, &mut data, CompositeOp::Lighter, [0; 4]),
+        CompositeOp::Arithmetic { k4, .. } => {
+            let zero_arith = [(clamp01(k4) * 255.0).round() as u8; 4];
+            composite_alloc_loop(s1_data, s2_data, &mut data, op, zero_arith);
+        }
     }
     data.resize(len, 0);
     premul_pixmap(in1.width(), in1.height(), data)

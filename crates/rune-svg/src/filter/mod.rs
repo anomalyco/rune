@@ -5,6 +5,8 @@ pub(crate) mod blur;
 pub(crate) mod ops;
 pub(crate) mod parse;
 #[cfg(test)]
+mod ops_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
@@ -53,13 +55,6 @@ fn release_rc(rc: Rc<Pixmap>, extra: &mut u64, plane: u64, budget: &mut CompileB
 #[inline]
 fn blur_owned(pm: Pixmap, sx: f32, sy: f32, acc: bool, b: &mut CompileBudget) -> Result<Pixmap, SvgError> {
     if acc { blur::gaussian_blur_owned(pm, sx, sy, b) } else { blur::gaussian_blur_owned_no_acc(pm, sx, sy, b) }
-}
-
-#[inline]
-fn clear_transparent_rgb(pm: &mut Pixmap) {
-    for px in pm.data_mut().chunks_exact_mut(4) {
-        if px[3] == 0 { px.copy_from_slice(&[0, 0, 0, 0]); }
-    }
 }
 
 fn for_each_prim_input(prim: &FilterPrim, mut visit: impl FnMut(&FilterInput)) {
@@ -455,14 +450,14 @@ impl<'a> FilterExecState<'a> {
                         return Err(SvgError::new("SVG offset parameter is non-finite"));
                     }
                     let (odx, ody) = (scale_offset(*dx, self.unit_sx), scale_offset(*dy, self.unit_sy));
-                    let resolved = self.prepare_single_input(input, budget)?;
-                    let res = charge_and_make(budget, plane, || {
-                        ops::fe_offset(resolved.as_deref().unwrap_or(&self.source_graphic), odx, ody)
-                    });
-                    self.drop_input(resolved, budget);
-                    let out = res?;
-                    self.add_live_plane();
-                    (out, 1, 0)
+                    (
+                        self.run_single_input_op(
+                            input, ColorInterp::SRgb, budget,
+                            |p| ops::fe_offset(p, odx, ody),
+                            |p| ops::fe_offset_in_place(p, odx, ody),
+                        )?,
+                        1, 0,
+                    )
                 }
                 FilterPrimKind::Flood { color } => {
                     let col = *color;
@@ -510,7 +505,7 @@ impl<'a> FilterExecState<'a> {
             Some(first) => match self.try_take_owned(first) {
                 Ok(mut pm) => {
                     if interp == ColorInterp::LinearRgb { ops::srgb_to_linear_in_place(&mut pm); }
-                    else { clear_transparent_rgb(&mut pm); }
+                    else { ops::clear_transparent_rgb(pm.data_mut()); }
                     (pm, None)
                 }
                 Err(shared) => match charge_and_make(budget, plane, || blur::try_new_pixmap(w, h)) {
