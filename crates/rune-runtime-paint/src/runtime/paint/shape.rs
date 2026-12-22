@@ -3,6 +3,7 @@
 #[doc(hidden)] pub mod gradient;
 #[doc(hidden)] pub mod rotate_box;
 #[doc(hidden)] pub mod stroke;
+mod tris;
 
 #[doc(hidden)] pub use rotate_box::push_rotated_box;
 
@@ -382,12 +383,7 @@ fn push_cold_op(
         }
         Op::Tris(tris) => {
             let crate::shape::TrisOp { points, colors } = tris.as_ref();
-            if colors.is_empty() || points.len() < 3 { return false; }
-            let palette: Vec<[f32; 4]> = colors.iter().map(|&c| premul(c, ctx.opacity, ctx.srgb)).collect();
-            if palette.iter().all(|f| f[3] <= 0.0005) { return false; }
-            *unshiftable |= !pts_local_on_grid(points, ctx.k, ctx.quantize);
-            let (tris, fills) = ready_triangles(points, &palette);
-            push_triangles(out, points, &tris, true, |p| ctx.at(p), |i| fills[i], ctx.clip, ctx.fade);
+            tris::push_ready_tris(out, points, colors, ctx, unshiftable);
             false
         }
         Op::FillGradient { points, gradient } => {
@@ -480,54 +476,6 @@ fn resolve_rect_edges(rect: &[f32; 4], origin: [f32; 2], k: [f32; 2], rect_snap:
             ro[1] + (ry + rh) * k[1],
         ],
     }
-}
-
-/// Builds `(indices, aa_mask)` and aligned premultiplied fills for ready-made triangles
-/// (`3 * k` vertices). Undirected edges are counted by endpoints quantized to 1/64 pt across all
-/// visible finite triangles; edges seen once get AA fringe, while shared interior edges stay hard.
-#[allow(clippy::type_complexity)]
-fn ready_triangles(
-    points: &[[f32; 2]],
-    palette: &[[f32; 4]],
-) -> (Vec<([usize; 3], u32)>, Vec<[f32; 4]>) {
-    let count = points.len() / 3;
-    let finite = |p: [f32; 2]| p[0].is_finite() && p[1].is_finite();
-    let quant = |p: [f32; 2]| [(p[0] * 64.0).round() as i64, (p[1] * 64.0).round() as i64];
-    let edge = |u: [i64; 2], v: [i64; 2]| if u <= v { (u, v) } else { (v, u) };
-
-    let mut edges: rune_core::fx::FxHashMap<([i64; 2], [i64; 2]), u32> =
-        rune_core::fx::FxHashMap::with_capacity_and_hasher(count * 3, Default::default());
-    let mut kept = Vec::with_capacity(count);
-    let mut fills = Vec::with_capacity(count);
-
-    for ti in 0..count {
-        let fill = palette[ti.min(palette.len() - 1)];
-        if fill[3] <= 0.0005 {
-            continue;
-        }
-        let base = ti * 3;
-        let (a, b, c) = (points[base], points[base + 1], points[base + 2]);
-        if !finite(a) || !finite(b) || !finite(c) {
-            continue;
-        }
-        let (qa, qb, qc) = (quant(a), quant(b), quant(c));
-        *edges.entry(edge(qa, qb)).or_insert(0) += 1;
-        *edges.entry(edge(qb, qc)).or_insert(0) += 1;
-        *edges.entry(edge(qc, qa)).or_insert(0) += 1;
-        kept.push(([base, base + 1, base + 2], (qa, qb, qc)));
-        fills.push(fill);
-    }
-
-    let tris = kept
-        .into_iter()
-        .map(|(idx, (qa, qb, qc))| {
-            let aa = ((edges[&edge(qa, qb)] == 1) as u32)
-                | (((edges[&edge(qb, qc)] == 1) as u32) << 1)
-                | (((edges[&edge(qc, qa)] == 1) as u32) << 2);
-            (idx, aa)
-        })
-        .collect();
-    (tris, fills)
 }
 
 #[doc(hidden)] pub const MAX_RETAINED_SOLID_VERTS: usize = 8192;
