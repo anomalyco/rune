@@ -15,11 +15,11 @@ use super::{
 };
 
 impl LayoutStore {
-    /// Number of currently mounted slots (excludes detached `PARKED` / `PARKED_STAGED` slots).
+    /// Number of currently mounted slots (excludes detached `PARKED`, `PARKED_STAGED`, and `EXITING` slots).
     #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
     pub fn live_count(&self) -> usize {
         let resident = self.resident_count();
-        let detached = self.parked_count + self.staged_parked_count;
+        let detached = self.parked_count + self.staged_parked_count + self.exiting_count;
         debug_assert!(resident >= detached);
         resident.saturating_sub(detached)
     }
@@ -34,7 +34,7 @@ impl LayoutStore {
         self.staged_parked_count
     }
 
-    /// Total resident slots (mounted plus `PARKED` and `PARKED_STAGED`).
+    /// Total resident slots (mounted plus `PARKED`, `PARKED_STAGED`, and `EXITING`).
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn resident_count(&self) -> usize {
         self.dense_live + self.sparse_by_key.len()

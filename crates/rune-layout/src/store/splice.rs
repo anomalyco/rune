@@ -4,7 +4,7 @@ use crate::style::LayoutStyle;
 
 use super::commit::ReconcileMode;
 use super::slot::{COMMIT_DIRTY_BIT, SlotId, reserve_quarter_octave};
-use super::{CommitPhase, LayoutStore, PARKED, PARKED_STAGED, ParkedSlotLayout, UNMOUNTED, is_mounted};
+use super::{CommitPhase, EXITING, LayoutStore, PARKED, PARKED_STAGED, ParkedSlotLayout, UNMOUNTED, is_mounted};
 
 type RekeyItem = (u64, u64, SlotId, u32);
 
@@ -86,7 +86,7 @@ impl LayoutStore {
                 let si = stale as usize;
                 let stale_node_idx = self.node_idx[si];
                 let was_prev_live = self.born_commit[si] != self.commit_gen;
-                if was_prev_live || stale_node_idx == PARKED_STAGED {
+                if was_prev_live || matches!(stale_node_idx, PARKED_STAGED | EXITING) {
                     self.record_retired_slot(new_key, stale);
                 }
                 self.clear_slot(stale);
@@ -95,6 +95,8 @@ impl LayoutStore {
                     self.adopted_parked = true;
                 } else if stale_node_idx == PARKED_STAGED {
                     self.staged_parked_count -= 1;
+                } else if stale_node_idx == EXITING {
+                    self.exiting_count -= 1;
                 } else if was_prev_live {
                     if is_mounted(stale_node_idx) {
                         self.visited_existing = self.visited_existing.saturating_sub(1);
