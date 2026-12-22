@@ -683,7 +683,7 @@ impl PlatformRange {
             }
             if range.is_degenerate()
                 && start.is_document_end()
-                && let Some(st) = super::embedded_unit::expand_runs_trailing_embedded(tree, *range.node(), start)?
+                && let Some(st) = super::doc_unit::expand_runs_trailing_embedded(tree, *range.node(), start)?
             {
                 *state = st;
                 return Ok(());

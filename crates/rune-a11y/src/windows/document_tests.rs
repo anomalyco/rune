@@ -869,9 +869,12 @@ fn empty_document_exposes_text_pattern_and_single_selection() {
             kind: UpdateKind::Incremental,
         },
     );
-    // Owning Document is still alive: stale empty_runs range recovers cleanly instead of returning
+    // Owning Document is still alive: stale empty_runs ranges recover cleanly instead of returning
     // UIA_E_ELEMENTNOTAVAILABLE (NVDA UIAWebTreeInterceptor.makeTextInfo only catches RuntimeError).
-    assert_eq!(range_text(&r), "hi");
+    // `r` expanded onto `btn` above while `cloned` stayed on the full document span.
+    assert_eq!(range_text(&cloned), "hi");
+    assert_eq!(range_text(&r), "\u{FFFC}");
+    assert_eq!(enclosing_id(&r), "btn");
     // SAFETY: in-process COM provider call in unit test.
     unsafe { test_client::range_expand_to_enclosing_unit(&r, TextUnit_Document) }.unwrap();
     assert_eq!(range_text(&r), "hi");

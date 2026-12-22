@@ -865,7 +865,9 @@ fn get_children_includes_paragraph_when_range_covers_its_trailing_embedded_butto
         (NodeId(6), run_n("World")),
     ]);
     let tp = tp_of(&ctx, 1);
-    let r_a = rfc(&ctx, &tp, 2);
+    // `p1` itself spans through its trailing `btn`; start at `TextRun("Hello")`'s end so `span`
+    // covers `p1`'s trailing `btn` plus `p2`.
+    let r_a = rfc(&ctx, &tp, 3);
     let r_b = rfc(&ctx, &tp, 5);
     let span = clone_r(&r_b);
     // SAFETY: in-process COM call in unit test.

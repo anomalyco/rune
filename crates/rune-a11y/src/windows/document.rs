@@ -75,7 +75,7 @@ fn range_state_from_child(
     }
     let text_span = child_text_run_span(root.id(), child);
     if let Some((first, last)) = text_span {
-        if let Some(st) = super::embedded_unit::container_range_state(tree, root, child, Some((first, last)))? {
+        if let Some(st) = super::doc_unit::container_range_state(tree, root, child, Some((first, last)))? {
             return Ok(st);
         }
         Ok(State::Runs(span_range(root, first, last).downgrade()))
@@ -87,7 +87,7 @@ fn range_state_from_child(
             empty_runs: false,
         })
     } else if !is_text_boundary(child)
-        && let Some(st) = super::embedded_unit::container_range_state(tree, root, child, None)?
+        && let Some(st) = super::doc_unit::container_range_state(tree, root, child, None)?
     {
         Ok(st)
     } else {

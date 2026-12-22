@@ -21,7 +21,7 @@ mod document;
 mod document_search;
 mod embedded;
 mod embedded_move;
-mod embedded_unit;
+mod doc_unit;
 mod text_move;
 mod util;
 mod wrapper;

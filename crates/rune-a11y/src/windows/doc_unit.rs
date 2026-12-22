@@ -345,7 +345,7 @@ pub(super) fn embedded_immediately_after(
     }
 }
 
-/// Resolves `State::Runs` -> `embedded_unit` fallback when a degenerate range sits at the end of a
+/// Resolves `State::Runs` -> `doc_unit` fallback when a degenerate range sits at the end of a
 /// document's last `TextRun` and has a trailing embedded control.
 pub(super) fn expand_runs_trailing_embedded(
     tree: &A11yTree,

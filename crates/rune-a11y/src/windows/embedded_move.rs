@@ -282,7 +282,7 @@ pub(super) fn move_runs_unit<'a>(
             let (next, moved) = step_char(tree, root, cur, count, degenerate);
             return Ok((next.map(|c| cursor_to_state(root, c, degenerate)), moved));
         }
-        if let Some(res) = super::embedded_unit::move_runs_non_char(tree, root, range.start(), unit, count, degenerate)? {
+        if let Some(res) = super::doc_unit::move_runs_non_char(tree, root, range.start(), unit, count, degenerate)? {
             return Ok(res);
         }
     }
@@ -415,10 +415,10 @@ fn move_from_embedded<'a>(
         let (next, moved) = step_char(tree, root_node, Cursor::Emb(child_node, s), count, degenerate);
         return Ok((next.map(|c| cursor_to_state(root_node, c, degenerate)), moved));
     }
-    super::embedded_unit::step_doc_unit(
+    super::doc_unit::step_doc_unit(
         tree,
         root_node,
-        super::embedded_unit::UnitPos::Emb(child_node, s),
+        super::doc_unit::UnitPos::Emb(child_node, s),
         unit,
         count,
         degenerate,
@@ -618,8 +618,8 @@ impl PlatformRange {
                 return Ok(moved);
             }
             if unit != TextUnit_Document && matches!(root_node.role(), Role::Document | Role::RootWebArea) {
-                let pos = super::embedded_unit::UnitPos::Text(resolved_pos(&rs));
-                let (next, moved) = super::embedded_unit::step_doc_unit(tree, root_node, pos, unit, count, degenerate, empty_runs)?;
+                let pos = super::doc_unit::UnitPos::Text(resolved_pos(&rs));
+                let (next, moved) = super::doc_unit::step_doc_unit(tree, root_node, pos, unit, count, degenerate, empty_runs)?;
                 if let Some(st) = next { *state = st; }
                 return Ok(moved);
             }
