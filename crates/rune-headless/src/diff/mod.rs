@@ -13,6 +13,7 @@ mod myers;
 mod pairs;
 mod parse;
 mod rows;
+mod scratch;
 mod state;
 mod words;
 

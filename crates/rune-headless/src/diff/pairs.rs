@@ -3,6 +3,7 @@
 //! (`realignChangeContentBySimilarity`, which `parsePatchFiles` runs on every file).
 
 use super::model::{Hunk, Line, LineKind};
+use super::scratch::with_diff_scratch;
 use super::words::{WordDiffScratch, js_space, word_diff_with_scratch};
 
 /// Pierre's `MAX_ALIGNMENT_COMPARISONS`: a run needing more line comparisons than this pairs
@@ -46,26 +47,28 @@ impl Hunk {
 /// the unpaired lines after them, each laid out removed first. Lines never cross an unchanged
 /// line.
 pub fn pair_lines(hunks: &mut [Hunk]) {
-    let mut scratch = WordDiffScratch::default();
-    let mut run_old = Vec::new();
-    let mut run_new = Vec::new();
-    for h in hunks {
-        let mut lines = Vec::with_capacity(h.lines.len());
-        for mut l in std::mem::take(&mut h.lines) {
-            l.pair = None;
-            l.changes.clear();
-            match l.kind {
-                LineKind::Removed => run_old.push(l),
-                LineKind::Added => run_new.push(l),
-                LineKind::Context => {
-                    push_run(&mut lines, &mut run_old, &mut run_new, &mut scratch);
-                    lines.push(l);
+    if hunks.is_empty() {
+        return;
+    }
+    with_diff_scratch(|scratch| {
+        for h in hunks {
+            let mut lines = Vec::with_capacity(h.lines.len());
+            for mut l in std::mem::take(&mut h.lines) {
+                l.pair = None;
+                l.changes.clear();
+                match l.kind {
+                    LineKind::Removed => scratch.run_old.push(l),
+                    LineKind::Added => scratch.run_new.push(l),
+                    LineKind::Context => {
+                        push_run(&mut lines, &mut scratch.run_old, &mut scratch.run_new, &mut scratch.word);
+                        lines.push(l);
+                    }
                 }
             }
+            push_run(&mut lines, &mut scratch.run_old, &mut scratch.run_new, &mut scratch.word);
+            h.lines = lines;
         }
-        push_run(&mut lines, &mut run_old, &mut run_new, &mut scratch);
-        h.lines = lines;
-    }
+    });
 }
 
 /// Appends a run of removed and added lines to `lines`, block by block, pairing each block's
@@ -200,24 +203,62 @@ pub(super) fn push_stripped(l: &Line, out: &mut Vec<u16>) {
     }
 }
 
+/// Longest common prefix of `a` and `b`, comparing 4 `u16` code units (64 bits) per step before
+/// draining the at-most-3-element mismatched chunk or tail.
+#[inline]
+fn common_u16_prefix(a: &[u16], b: &[u16]) -> usize {
+    let limit = a.len().min(b.len());
+    let chunk_elems = limit & !3;
+    let a_chunks = a[..chunk_elems].as_chunks::<4>().0;
+    let b_chunks = b[..chunk_elems].as_chunks::<4>().0;
+    let shared = a_chunks.len().min(b_chunks.len());
+    let mut i = 0usize;
+    while i < shared && a_chunks[i] == b_chunks[i] {
+        i += 1;
+    }
+    let mut matched = i * 4;
+    while matched < limit && a[matched] == b[matched] {
+        matched += 1;
+    }
+    matched
+}
+
+/// Longest common suffix of `a` and `b`, comparing 4 `u16` code units (64 bits) per step from
+/// the end before draining the at-most-3-element mismatched chunk or tail.
+#[inline]
+fn common_u16_suffix(a: &[u16], b: &[u16]) -> usize {
+    let limit = a.len().min(b.len());
+    let chunk_elems = limit & !3;
+    let a_chunks = a[a.len() - chunk_elems..].as_chunks::<4>().0;
+    let b_chunks = b[b.len() - chunk_elems..].as_chunks::<4>().0;
+    let shared = a_chunks.len().min(b_chunks.len());
+    let mut i = 0usize;
+    while i < shared && a_chunks[shared - 1 - i] == b_chunks[shared - 1 - i] {
+        i += 1;
+    }
+    let mut matched = i * 4;
+    while matched < limit && a[a.len() - 1 - matched] == b[b.len() - 1 - matched] {
+        matched += 1;
+    }
+    matched
+}
+
 /// How alike two lines are, 0 to 1: the share of the longer one their common start and end
 /// cover (`lineSimilarity`).
-fn similarity(a: &[u16], b: &[u16]) -> f64 {
-    if a == b {
-        return 1.0;
-    }
+///
+/// Fuses the full-equality check into the single 4-`u16` chunked prefix scan so equal-length
+/// lines sharing a long prefix are scanned once instead of twice.
+pub(super) fn similarity(a: &[u16], b: &[u16]) -> f64 {
     let (max, min) = (a.len().max(b.len()), a.len().min(b.len()));
     if min == 0 {
-        return 0.0;
+        return if max == 0 { 1.0 } else { 0.0 };
     }
-    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    let suffix = a
-        .iter()
-        .rev()
-        .zip(b.iter().rev())
-        .take(min - prefix)
-        .take_while(|(x, y)| x == y)
-        .count();
+    let prefix = common_u16_prefix(a, b);
+    if prefix == min {
+        return if max == min { 1.0 } else { prefix as f64 / max as f64 };
+    }
+    let rem = min - prefix;
+    let suffix = common_u16_suffix(&a[a.len() - rem..], &b[b.len() - rem..]);
     (prefix + suffix) as f64 / max as f64
 }
 
