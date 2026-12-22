@@ -2,44 +2,26 @@
 
 mod bit;
 mod huffman;
+mod stream;
 mod transform;
 
 use alloc::vec::Vec;
 use core::mem::size_of;
 
-use crate::error::{
-    ByteBudget, DecodeLimits, WebpError, try_alloc_filled, try_alloc_vec, try_reserve_typed,
-};
+use crate::error::{ByteBudget, DecodeLimits, WebpError, try_alloc_vec, try_reserve_typed};
 use crate::vp8l::bit::BitReader;
 use crate::vp8l::huffman::HuffmanGroup;
+use crate::vp8l::stream::decode_image_stream;
+#[cfg(test)]
+use crate::vp8l::stream::{PixelSink, hash_rgba, mask_and_sync, refill_if_needed};
 use crate::vp8l::transform::{Transform, add_pixels, subsample_size};
 
 const VP8L_SIGNATURE: u8 = 0x2f;
 const NUM_LITERAL_CODES: u32 = 256;
 const NUM_LENGTH_CODES: u32 = 24;
-const COLOR_CACHE_HASH_MUL: u32 = 0x1e35_a7bd;
 const MAX_COLOR_CACHE_BITS: u32 = 11;
 /// Minimum encoded size of one 5-tree prefix-code group (five 1-symbol 1-bit simple codes).
 const MIN_HUFFMAN_GROUP_BITS: u64 = 20;
-
-/// RFC 9649 Section 3.4.1 2D backward-reference distance map (`(dx, dy)` offsets).
-static DISTANCE_MAP: [(i8, i8); 120] = [
-    (0, 1), (1, 0), (1, 1), (-1, 1), (0, 2), (2, 0), (1, 2), (-1, 2),
-    (2, 1), (-2, 1), (2, 2), (-2, 2), (0, 3), (3, 0), (1, 3), (-1, 3),
-    (3, 1), (-3, 1), (2, 3), (-2, 3), (3, 2), (-3, 2), (0, 4), (4, 0),
-    (1, 4), (-1, 4), (4, 1), (-4, 1), (3, 3), (-3, 3), (2, 4), (-2, 4),
-    (4, 2), (-4, 2), (0, 5), (3, 4), (-3, 4), (4, 3), (-4, 3), (5, 0),
-    (1, 5), (-1, 5), (5, 1), (-5, 1), (2, 5), (-2, 5), (5, 2), (-5, 2),
-    (4, 4), (-4, 4), (3, 5), (-3, 5), (5, 3), (-5, 3), (0, 6), (6, 0),
-    (1, 6), (-1, 6), (6, 1), (-6, 1), (2, 6), (-2, 6), (6, 2), (-6, 2),
-    (4, 5), (-4, 5), (5, 4), (-5, 4), (3, 6), (-3, 6), (6, 3), (-6, 3),
-    (0, 7), (7, 0), (1, 7), (-1, 7), (5, 5), (-5, 5), (7, 1), (-7, 1),
-    (4, 6), (-4, 6), (6, 4), (-6, 4), (2, 7), (-2, 7), (7, 2), (-7, 2),
-    (3, 7), (-3, 7), (7, 3), (-7, 3), (5, 6), (-5, 6), (6, 5), (-6, 5),
-    (8, 0), (4, 7), (-4, 7), (7, 4), (-7, 4), (8, 1), (8, 2), (6, 6),
-    (-6, 6), (8, 3), (5, 7), (-5, 7), (7, 5), (-7, 5), (8, 4), (6, 7),
-    (-6, 7), (7, 6), (-7, 6), (8, 5), (7, 7), (-7, 7), (8, 6), (8, 7),
-];
 
 /// Parsed 5-byte `VP8L` bitstream header.
 #[derive(Clone, Copy, Debug)]
@@ -395,373 +377,15 @@ fn read_stream_header(
     Ok(StreamHeader { cache_bits, cache_size, huffman_bits, meta_w, meta_img, groups })
 }
 
-/// Sequential `RGBA8` pixel sink allowing `decode_image_stream` to append straight into a
-/// pre-reserved `Vec<[u8; 4]>` without pre-zeroing or write into a caller-supplied slice.
-trait PixelSink {
-    fn write_px(&mut self, pos: usize, px: [u8; 4]);
-    fn copy_cached(
-        &mut self,
-        pos: usize,
-        dist: usize,
-        length: usize,
-        cache: &mut [[u8; 4]],
-        cache_bits: u32,
-    );
-    fn fill_prev(&mut self, pos: usize, length: usize);
-    fn copy_nonoverlapping(&mut self, pos: usize, dist: usize, length: usize);
-    fn copy_overlapping(&mut self, pos: usize, dist: usize, length: usize);
-}
-
-impl PixelSink for Vec<[u8; 4]> {
-    #[inline]
-    fn write_px(&mut self, _pos: usize, px: [u8; 4]) {
-        self.push(px);
-    }
-
-    #[inline]
-    fn copy_cached(
-        &mut self,
-        pos: usize,
-        dist: usize,
-        length: usize,
-        cache: &mut [[u8; 4]],
-        cache_bits: u32,
-    ) {
-        let mut src = pos - dist;
-        for _ in 0..length {
-            let px = self[src];
-            self.push(px);
-            cache[hash_rgba(px, cache_bits)] = px;
-            src += 1;
-        }
-    }
-
-    #[inline]
-    fn fill_prev(&mut self, pos: usize, length: usize) {
-        let px = self[pos - 1];
-        self.resize(pos + length, px);
-    }
-
-    #[inline]
-    fn copy_nonoverlapping(&mut self, pos: usize, dist: usize, length: usize) {
-        let src = pos - dist;
-        self.extend_from_within(src..src + length);
-    }
-
-    #[inline]
-    fn copy_overlapping(&mut self, pos: usize, dist: usize, length: usize) {
-        let src_start = pos - dist;
-        let mut rem = length;
-        while rem > 0 {
-            let avail = self.len() - src_start;
-            let take = rem.min(avail);
-            self.extend_from_within(src_start..src_start + take);
-            rem -= take;
-        }
-    }
-}
-
-impl PixelSink for [[u8; 4]] {
-    #[inline]
-    fn write_px(&mut self, pos: usize, px: [u8; 4]) {
-        self[pos] = px;
-    }
-
-    #[inline]
-    fn copy_cached(
-        &mut self,
-        pos: usize,
-        dist: usize,
-        length: usize,
-        cache: &mut [[u8; 4]],
-        cache_bits: u32,
-    ) {
-        let mut src = pos - dist;
-        for i in 0..length {
-            let px = self[src];
-            self[pos + i] = px;
-            cache[hash_rgba(px, cache_bits)] = px;
-            src += 1;
-        }
-    }
-
-    #[inline]
-    fn fill_prev(&mut self, pos: usize, length: usize) {
-        let px = self[pos - 1];
-        self[pos..pos + length].fill(px);
-    }
-
-    #[inline]
-    fn copy_nonoverlapping(&mut self, pos: usize, dist: usize, length: usize) {
-        let src = pos - dist;
-        self.copy_within(src..src + length, pos);
-    }
-
-    #[inline]
-    fn copy_overlapping(&mut self, pos: usize, dist: usize, length: usize) {
-        let src_start = pos - dist;
-        let mut cur_pos = pos;
-        let mut rem = length;
-        while rem > 0 {
-            let take = rem.min(cur_pos - src_start);
-            self.copy_within(src_start..src_start + take, cur_pos);
-            cur_pos += take;
-            rem -= take;
-        }
-    }
-}
-
-/// Top-up helper requiring `byte_pos + 8 <= data.len()`; keeps `bits` in `56..=63` (or leaves
-/// `bits == 64` untouched on entry) without shifting by 64. Uncounted high bits in `[bits, 64)`
-/// remain a prefix of `data[byte_pos..]`, so a subsequent OR reproduces identical bits until
-/// [`mask_and_sync`] clears them.
-#[inline]
-fn refill_if_needed(data: &[u8], byte_pos: &mut usize, buf: &mut u64, bits: &mut u32) {
-    if *bits < 56 {
-        let p = *byte_pos;
-        let word = u64::from_le_bytes([
-            data[p],
-            data[p + 1],
-            data[p + 2],
-            data[p + 3],
-            data[p + 4],
-            data[p + 5],
-            data[p + 6],
-            data[p + 7],
-        ]);
-        *buf |= word << *bits;
-        *byte_pos = p + (((63 - *bits) >> 3) as usize);
-        *bits |= 56;
-    }
-}
-
-#[inline]
-fn mask_and_sync(br: &mut BitReader<'_>, byte_pos: usize, buf: u64, bits: u32) {
-    let masked = if bits < 64 { buf & ((1u64 << bits) - 1) } else { buf };
-    br.set_raw_parts(byte_pos, masked, bits);
-}
-
-#[inline]
-fn copy_backref<S: PixelSink + ?Sized>(
-    br: &mut BitReader<'_>,
-    g: &HuffmanGroup,
-    code: u32,
-    width: usize,
-    num_pixels: usize,
-    pos: usize,
-    out: &mut S,
-    cache: &mut [[u8; 4]],
-    cache_bits: u32,
-) -> Result<usize, WebpError> {
-    let length = read_copy_value(code - NUM_LITERAL_CODES, br)? as usize;
-    let dist_sym = u32::from(g.decode(g.dist, br)?);
-    let plane_code = read_copy_value(dist_sym, br)?;
-    let dist = plane_code_to_distance(width, plane_code);
-    if dist == 0 || dist > pos || length > num_pixels - pos {
-        return Err(WebpError::InvalidBitstream);
-    }
-    if cache_bits > 0 {
-        out.copy_cached(pos, dist, length, cache, cache_bits);
-    } else if dist == 1 {
-        out.fill_prev(pos, length);
-    } else if dist >= length {
-        out.copy_nonoverlapping(pos, dist, length);
-    } else {
-        out.copy_overlapping(pos, dist, length);
-    }
-    Ok(length)
-}
-
-fn decode_single_group<S: PixelSink + ?Sized>(
-    br: &mut BitReader<'_>,
-    width: usize,
-    num_pixels: usize,
-    g: &HuffmanGroup,
-    out: &mut S,
-    cache: &mut [[u8; 4]],
-    cache_bits: u32,
-) -> Result<(), WebpError> {
-    let mut pos = 0usize;
-    let entries = g.entries.as_slice();
-    let (green, red, blue, alpha) = (g.green, g.red, g.blue, g.alpha);
-    let needs_alpha_refill = g.literal_max_bits > 56;
-    // Reserve 7 extra bytes when literal_max_bits > 56 so an optional mid-literal refill before
-    // alpha stays in bounds after the initial refill advances byte_pos by at most 7 bytes.
-    let min_tail = if needs_alpha_refill { 15 } else { 8 };
-
-    let (data, mut byte_pos, mut buf, mut bits) = br.as_raw_parts();
-    if let Some(limit) = data.len().checked_sub(min_tail) {
-        while pos < num_pixels && byte_pos <= limit {
-            refill_if_needed(data, &mut byte_pos, &mut buf, &mut bits);
-            let code = u32::from(HuffmanGroup::decode_fast(entries, green, &mut buf, &mut bits));
-            if code < NUM_LITERAL_CODES {
-                let r = HuffmanGroup::decode_fast(entries, red, &mut buf, &mut bits) as u8;
-                let b = HuffmanGroup::decode_fast(entries, blue, &mut buf, &mut bits) as u8;
-                if needs_alpha_refill && bits < 15 {
-                    refill_if_needed(data, &mut byte_pos, &mut buf, &mut bits);
-                }
-                let a = HuffmanGroup::decode_fast(entries, alpha, &mut buf, &mut bits) as u8;
-                let px = [r, code as u8, b, a];
-                out.write_px(pos, px);
-                if cache_bits > 0 {
-                    cache[hash_rgba(px, cache_bits)] = px;
-                }
-                pos += 1;
-            } else if code < NUM_LITERAL_CODES + NUM_LENGTH_CODES {
-                mask_and_sync(br, byte_pos, buf, bits);
-                pos += copy_backref(br, g, code, width, num_pixels, pos, out, cache, cache_bits)?;
-                let parts = br.as_raw_parts();
-                byte_pos = parts.1;
-                buf = parts.2;
-                bits = parts.3;
-            } else {
-                let key = (code - NUM_LITERAL_CODES - NUM_LENGTH_CODES) as usize;
-                let Some(&px) = cache.get(key) else {
-                    return Err(WebpError::InvalidBitstream);
-                };
-                // RFC 9649 Section 3.4.1: cache lookups are not re-inserted into the cache.
-                out.write_px(pos, px);
-                pos += 1;
-            }
-        }
-        mask_and_sync(br, byte_pos, buf, bits);
-    }
-
-    while pos < num_pixels {
-        let code = u32::from(g.decode(green, br)?);
-        if code < NUM_LITERAL_CODES {
-            let r = g.decode(red, br)? as u8;
-            let b = g.decode(blue, br)? as u8;
-            let a = g.decode(alpha, br)? as u8;
-            let px = [r, code as u8, b, a];
-            out.write_px(pos, px);
-            if cache_bits > 0 {
-                cache[hash_rgba(px, cache_bits)] = px;
-            }
-            pos += 1;
-        } else if code < NUM_LITERAL_CODES + NUM_LENGTH_CODES {
-            pos += copy_backref(br, g, code, width, num_pixels, pos, out, cache, cache_bits)?;
-        } else {
-            let key = (code - NUM_LITERAL_CODES - NUM_LENGTH_CODES) as usize;
-            let Some(&px) = cache.get(key) else {
-                return Err(WebpError::InvalidBitstream);
-            };
-            // RFC 9649 Section 3.4.1: cache lookups are not re-inserted into the cache.
-            out.write_px(pos, px);
-            pos += 1;
-        }
-    }
-    Ok(())
-}
-
-fn decode_image_stream<S: PixelSink + ?Sized>(
-    br: &mut BitReader<'_>,
-    width: u32,
-    num_pixels: usize,
-    header: StreamHeader,
-    out: &mut S,
-    limits: DecodeLimits,
-) -> Result<(), WebpError> {
-    let StreamHeader { cache_bits, cache_size, huffman_bits, meta_w, meta_img, groups } = header;
-    let mut cache = try_alloc_filled(cache_size, [0u8; 4], limits.max_bytes)?;
-    let w = width as usize;
-    if huffman_bits == 0 {
-        return decode_single_group(br, w, num_pixels, &groups[0], out, &mut cache, cache_bits);
-    }
-
-    let tile_mask = (1usize << huffman_bits) - 1;
-    let mut pos = 0usize;
-    let mut x = 0usize;
-    let mut y = 0usize;
-    let mut group_idx = meta_group(meta_img[0]);
-
-    while pos < num_pixels {
-        if (x & tile_mask) == 0 {
-            group_idx = meta_group(meta_img[(y >> huffman_bits) * meta_w + (x >> huffman_bits)]);
-        }
-        let g = &groups[group_idx];
-        let code = u32::from(g.decode(g.green, br)?);
-
-        if code < NUM_LITERAL_CODES {
-            let red = g.decode(g.red, br)? as u8;
-            let blue = g.decode(g.blue, br)? as u8;
-            let alpha = g.decode(g.alpha, br)? as u8;
-            let px = [red, code as u8, blue, alpha];
-            out.write_px(pos, px);
-            if cache_bits > 0 {
-                cache[hash_rgba(px, cache_bits)] = px;
-            }
-            pos += 1;
-            x += 1;
-            if x == w {
-                x = 0;
-                y += 1;
-            }
-        } else if code < NUM_LITERAL_CODES + NUM_LENGTH_CODES {
-            let length =
-                copy_backref(br, g, code, w, num_pixels, pos, out, &mut cache, cache_bits)?;
-            pos += length;
-            x += length;
-            if x >= w {
-                y += x / w;
-                x %= w;
-            }
-            if pos < num_pixels {
-                group_idx =
-                    meta_group(meta_img[(y >> huffman_bits) * meta_w + (x >> huffman_bits)]);
-            }
-        } else {
-            let key = (code - NUM_LITERAL_CODES - NUM_LENGTH_CODES) as usize;
-            let Some(&px) = cache.get(key) else {
-                return Err(WebpError::InvalidBitstream);
-            };
-            // RFC 9649 Section 3.4.1: cache lookups are not re-inserted into the cache.
-            out.write_px(pos, px);
-            pos += 1;
-            x += 1;
-            if x == w {
-                x = 0;
-                y += 1;
-            }
-        }
-    }
-    Ok(())
-}
-
-#[inline]
-const fn hash_rgba(px: [u8; 4], cache_bits: u32) -> usize {
-    // RFC 9649 Section 3.4.1 hashes the packed `0xAARRGGBB` word.
-    let argb = u32::from_be_bytes([px[3], px[0], px[1], px[2]]);
-    (argb.wrapping_mul(COLOR_CACHE_HASH_MUL) >> (32 - cache_bits)) as usize
-}
-
 #[inline]
 const fn meta_group(px: [u8; 4]) -> usize {
     ((px[0] as usize) << 8) | (px[1] as usize)
 }
 
-#[inline]
-fn read_copy_value(prefix_code: u32, br: &mut BitReader<'_>) -> Result<u32, WebpError> {
-    if prefix_code < 4 {
-        Ok(prefix_code + 1)
-    } else {
-        let extra_bits = (prefix_code - 2) >> 1;
-        let offset = (2 + (prefix_code & 1)) << extra_bits;
-        Ok(offset + br.read_bits(extra_bits)? + 1)
-    }
-}
-
-#[inline]
-fn plane_code_to_distance(width: usize, plane_code: u32) -> usize {
-    if plane_code > 120 {
-        (plane_code - 120) as usize
-    } else {
-        let (dx, dy) = DISTANCE_MAP[(plane_code - 1) as usize];
-        let dist = (isize::from(dy)) * (width as isize) + isize::from(dx);
-        if dist < 1 { 1 } else { dist as usize }
-    }
-}
-
 #[cfg(test)]
 #[path = "huffman_fast_tests.rs"]
 mod huffman_fast_tests;
+
+#[cfg(test)]
+#[path = "stream_fast_tests.rs"]
+mod stream_fast_tests;
