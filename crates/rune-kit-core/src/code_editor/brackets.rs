@@ -2,6 +2,7 @@
 
 use rune::TextEdit;
 
+use crate::search::{eq_byte, read_u64_le};
 use super::edit::{
     CaretEdit, apply_caret_edits, replacements_fit_budget, set_snapped_carets, snap_mid_crlf, snap_range_mid_crlf,
     sorted_snapped_carets_checked,
@@ -51,14 +52,82 @@ fn closer_to_opener(b: u8) -> Option<u8> {
     }
 }
 
+#[inline]
+const fn quote_mask(w: u64, quote: u8) -> u64 {
+    eq_byte(w, quote) | eq_byte(w, b'\\')
+}
+
+#[inline]
+const fn code_mask(w: u64, open: u8, close: u8) -> u64 {
+    eq_byte(w, open) | eq_byte(w, close) | eq_byte(w, b'"') | eq_byte(w, b'\'') | eq_byte(w, b'`')
+}
+
+/// Advances `i` toward `limit` in 8-byte steps until a lane holds `quote` or `\\`.
+#[inline]
+fn skip_quote_forward(bytes: &[u8], mut i: usize, limit: usize, quote: u8) -> usize {
+    let (chunks, _) = bytes[i..limit].as_chunks::<8>();
+    for chunk in chunks {
+        let mask = quote_mask(u64::from_le_bytes(*chunk), quote);
+        if mask != 0 {
+            return i + (mask.trailing_zeros() >> 3) as usize;
+        }
+        i += 8;
+    }
+    i
+}
+
+/// Advances `i` toward `limit` in 8-byte steps until a lane holds a bracket or quote byte.
+#[inline]
+fn skip_code_forward(bytes: &[u8], mut i: usize, limit: usize, open: u8, close: u8) -> usize {
+    let (chunks, _) = bytes[i..limit].as_chunks::<8>();
+    for chunk in chunks {
+        let mask = code_mask(u64::from_le_bytes(*chunk), open, close);
+        if mask != 0 {
+            return i + (mask.trailing_zeros() >> 3) as usize;
+        }
+        i += 8;
+    }
+    i
+}
+
+/// Retreats `i` toward `floor` in 8-byte steps until `bytes[i - 1]` is `quote` or `\\`.
+#[inline]
+fn skip_quote_backward(bytes: &[u8], floor: usize, mut i: usize, quote: u8) -> usize {
+    while i - floor >= 8 {
+        let mask = quote_mask(read_u64_le(&bytes[i - 8..i]), quote);
+        if mask != 0 {
+            return i - (mask.leading_zeros() >> 3) as usize;
+        }
+        i -= 8;
+    }
+    i
+}
+
+/// Retreats `i` toward `floor` in 8-byte steps until `bytes[i - 1]` is a bracket or quote byte.
+#[inline]
+fn skip_code_backward(bytes: &[u8], floor: usize, mut i: usize, open: u8, close: u8) -> usize {
+    while i - floor >= 8 {
+        let mask = code_mask(read_u64_le(&bytes[i - 8..i]), open, close);
+        if mask != 0 {
+            return i - (mask.leading_zeros() >> 3) as usize;
+        }
+        i -= 8;
+    }
+    i
+}
+
 fn scan_forward(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
     let limit = (start + MAX_SCAN).min(bytes.len());
     let mut depth = 1usize;
     let mut i = start + 1;
     let mut in_quote: Option<u8> = None;
     while i < limit {
-        let b = bytes[i];
         if let Some(q) = in_quote {
+            i = skip_quote_forward(bytes, i, limit, q);
+            if i >= limit {
+                return None;
+            }
+            let b = bytes[i];
             if b == b'\\' {
                 i += 2;
                 continue;
@@ -69,6 +138,11 @@ fn scan_forward(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize
             i += 1;
             continue;
         }
+        i = skip_code_forward(bytes, i, limit, open, close);
+        if i >= limit {
+            return None;
+        }
+        let b = bytes[i];
         match b {
             b'"' | b'`' => {
                 in_quote = Some(b);
@@ -100,14 +174,23 @@ fn scan_backward(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usiz
     let mut i = start;
     let mut in_quote: Option<u8> = None;
     while i > floor {
-        i -= 1;
-        let b = bytes[i];
         if let Some(q) = in_quote {
-            if b == q && !is_escaped(bytes, i) {
+            i = skip_quote_backward(bytes, floor, i, q);
+            if i <= floor {
+                return None;
+            }
+            i -= 1;
+            if bytes[i] == q && !is_escaped(bytes, i) {
                 in_quote = None;
             }
             continue;
         }
+        i = skip_code_backward(bytes, floor, i, open, close);
+        if i <= floor {
+            return None;
+        }
+        i -= 1;
+        let b = bytes[i];
         match b {
             b'"' | b'`' if !is_escaped(bytes, i) => {
                 in_quote = Some(b);
