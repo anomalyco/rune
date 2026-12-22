@@ -370,3 +370,107 @@ fn promoted_directory_with_only_subdirs_restores_all_names() {
         assert!(!m.has_children(&id));
     }
 }
+
+#[test]
+fn indexed_file_tree_build_preserves_nesting_empty_dirs_dups_order_and_is_branch() {
+    let mut m = FileTree::new()
+        .dir("empty_root")
+        .dir("a/empty_child")
+        .build_entries([
+            ("z.rs", Some(1u32)),
+            ("a/b/c/deep.rs", Some(2)),
+            ("a/file10.rs", Some(10)),
+            ("a/file2.rs", Some(20)),
+            ("a/file2.rs", Some(99)),
+            ("a/sub", None),
+            ("a/b", Some(77)),
+            ("", Some(0)),
+            ("///", Some(0)),
+        ]);
+    assert!(m.data.capacity() >= m.len());
+    assert_eq!(m.len(), 9);
+    assert_eq!(m.children(None).collect::<Vec<_>>(), ["a", "empty_root", "z.rs"]);
+    assert_eq!(
+        m.children(Some("a")).collect::<Vec<_>>(),
+        ["a/b/c", "a/empty_child", "a/sub", "a/file2.rs", "a/file10.rs"]
+    );
+    assert_eq!(m.children(Some("a/b/c")).collect::<Vec<_>>(), ["a/b/c/deep.rs"]);
+    assert_eq!(m.parent("a"), None);
+    assert_eq!(m.parent("a/b/c"), Some("a"));
+    assert_eq!(m.parent("a/b/c/deep.rs"), Some("a/b/c"));
+    assert_eq!(m.parent("a/empty_child"), Some("a"));
+    assert_eq!(m.parent("a/file2.rs"), Some("a"));
+    assert_eq!(m.parent("empty_root"), None);
+    assert_eq!(m.parent("z.rs"), None);
+    assert_eq!(m.get("a/file2.rs").unwrap().data, Some(20));
+
+    m.expand_all();
+    assert_eq!(
+        visible_rows(&m),
+        vec![
+            ("a".into(), 0, Some(true)),
+            ("a/b/c".into(), 1, Some(true)),
+            ("a/b/c/deep.rs".into(), 2, None),
+            ("a/empty_child".into(), 1, Some(true)),
+            ("a/sub".into(), 1, Some(true)),
+            ("a/file2.rs".into(), 1, None),
+            ("a/file10.rs".into(), 1, None),
+            ("empty_root".into(), 0, Some(true)),
+            ("z.rs".into(), 0, None),
+        ]
+    );
+    for i in 0..m.visible_len() {
+        let (node, row) = m.row(i).unwrap();
+        assert_eq!(row.is_branch(), node.dir);
+        assert_eq!(row.is_branch(), m.is_branch(&node.path));
+    }
+
+    m.filter(|n| n.path == "a/b/c" || n.path == "z.rs");
+    assert_eq!(visible_ids(&m), ["a", "a/b/c", "z.rs"]);
+    assert_eq!(m.row(1).unwrap().1.expanded, None);
+    assert!(m.row(1).unwrap().1.is_branch());
+    assert!(!m.row(2).unwrap().1.is_branch());
+
+    let mut mixed = FileTree::new()
+        .compact_folders(false)
+        .dirs_first(false)
+        .build([("d1/d2/f.rs", 1u8), ("d1/a.rs", 2), ("b.rs", 3), ("d1/d2/f.rs", 4)]);
+    mixed.expand_all();
+    assert_eq!(visible_ids(&mixed), ["b.rs", "d1", "d1/a.rs", "d1/d2", "d1/d2/f.rs"]);
+    assert_eq!(mixed.parent("d1/d2"), Some("d1"));
+    assert_eq!(mixed.parent("d1/d2/f.rs"), Some("d1/d2"));
+    assert_eq!(mixed.get("d1/d2/f.rs").unwrap().data, Some(1));
+}
+
+#[test]
+fn deeply_compacted_path_and_huge_payload_duplicates_bound_preallocation() {
+    let segments = 20_000usize;
+    let mut deep = String::with_capacity(segments * 2);
+    for i in 0..segments {
+        if i > 0 {
+            deep.push('/');
+        }
+        deep.push('d');
+    }
+    let dir_only = FileTree::new().build_entries([(deep.as_str(), None::<[u8; 4096]>)]);
+    assert_eq!(dir_only.len(), 1);
+    assert_eq!(dir_only.visible_len(), 1);
+    assert_eq!(dir_only.get(&deep).map(|n| (n.dir, n.name.as_str())), Some((true, deep.as_str())));
+    assert!(dir_only.data.capacity() <= 8, "unexpected capacity {}", dir_only.data.capacity());
+
+    let deep_file = format!("{deep}/f.rs");
+    let with_leaf = FileTree::new().build([(deep_file.as_str(), [7u8; 4096])]);
+    assert_eq!(with_leaf.len(), 2);
+    assert_eq!(with_leaf.parent(&deep_file), Some(deep.as_str()));
+    assert!(with_leaf.data.capacity() <= 8, "unexpected capacity {}", with_leaf.data.capacity());
+
+    // Duplicate files are deduplicated during emission, so byte-bounded `speculative_reserve` caps `nodes`.
+    let dup_count = 2_048usize;
+    let max_huge = speculative_cap(524_288, std::mem::size_of::<FileNode<[u8; 4096]>>());
+    assert!(max_huge < dup_count);
+    let dups = FileTree::new().build_entries((0..dup_count).map(|_| ("dup.rs", Some([0u8; 4096]))));
+    assert_eq!(dups.len(), 1);
+    assert!(dups.data.capacity() < dup_count, "capacity {} was not bounded below {dup_count}", dups.data.capacity());
+    assert_eq!(speculative_cap(524_288, TREE_STATE_NODE_BYTES), MAX_PREALLOC_BYTES / TREE_STATE_NODE_BYTES);
+    assert!(speculative_cap(50_000, std::mem::size_of::<FileNode<bool>>()) >= 50_000);
+}
