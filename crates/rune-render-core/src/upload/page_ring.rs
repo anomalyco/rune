@@ -426,6 +426,7 @@ impl Renderer {
         deferred_uploaded_any: &mut bool,
         deferred_budgeted: &mut bool,
         dropped_or_replaced: &mut bool,
+        rects: &mut super::images::UploadedRects,
     ) -> bool {
         if !recreated && !force_full && !images.page_needs_upload(index) {
             return false;
@@ -465,6 +466,7 @@ impl Renderer {
                     deferred_uploaded_any,
                     |x, y, w, h, bytes| {
                         uploaded = true;
+                        rects.record([x, y, w, h]);
                         #[cfg(any(test, feature = "test-hooks"))]
                         crate::upload::worker::note_texture_write();
                         write_shared_rgba_rect(staging, texture, x, y, w, h, bytes);
@@ -501,6 +503,7 @@ impl Renderer {
                     deferred_uploaded_any,
                     |x, y, w, h, bytes| {
                         uploaded = true;
+                        rects.record([x, y, w, h]);
                         #[cfg(any(test, feature = "test-hooks"))]
                         crate::upload::worker::note_texture_write();
                         write_shared_rgba_rect(staging, texture, x, y, w, h, bytes);
@@ -629,6 +632,7 @@ impl Renderer {
         } else {
             effective_force_full = true;
         }
+        if effective_force_full { rects.mark_full(); }
 
         // Swap the idle slot into `self.images[index]` and park the in-flight slot in `ring.spares`.
         let (prev_tex, prev_bind) = self.images[index]
@@ -666,6 +670,7 @@ impl Renderer {
             deferred_uploaded_any,
             |x, y, w, h, bytes| {
                 uploaded = true;
+                rects.record([x, y, w, h]);
                 #[cfg(any(test, feature = "test-hooks"))]
                 crate::upload::worker::note_texture_write();
                 write_shared_rgba_rect(staging, texture, x, y, w, h, bytes);

@@ -77,6 +77,7 @@ pub struct Layers {
     /// Set by `prepare_layers` when any isolated layer has `Disposition::Render { cache: Some(_), .. }`
     /// and cleared once `encode_layers_timed` populates it.
     pub cache_render_pending: std::sync::atomic::AtomicBool,
+    pub has_invalidated_image_cache: bool,
     /// Snapshot of renderer/stream inputs `plan` was built against (`None` if empty or unclosed).
     pub plan_guard: Option<PlanGuard>,
     /// Per-renderer `rune.render.layers_cpu` heap-breakdown lease (auto-released on `Drop`).
@@ -440,6 +441,9 @@ impl crate::layers_core::LayersFxBackend for Layers {
     fn invalidate_caches_for_image_page(&mut self, page: usize) {
         Layers::invalidate_caches_for_image_page(self, page);
     }
+    fn invalidate_caches_for_image_rect(&mut self, page: usize, rect: [u32; 4]) {
+        Layers::invalidate_caches_for_image_rect(self, page, rect);
+    }
     fn prune_stale_image_bindings(&mut self, pb: &mut PageBindings) {
         Layers::prune_stale_image_bindings(self, pb);
     }
@@ -504,6 +508,7 @@ impl Default for Layers {
             allocations: 0,
             frame_stamp: 0,
             cache_render_pending: std::sync::atomic::AtomicBool::new(false),
+            has_invalidated_image_cache: false,
             plan_guard: None,
             layers_cpu_gauge: procwatch::Lease::empty(&rest::LAYERS_CPU_GAUGE),
             #[cfg(any(test, feature = "test-hooks"))]

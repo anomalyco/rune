@@ -328,7 +328,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         // `scan_flags` (`can_reuse_keep_node` fails closed on spilled and renumbered scopes).
         #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
         if let Some(k) = self.paint.keep.get_mut() && k.on && !k.off_once { k.recording = true; }
-        *active_cache = None;
+        *active_cache = None; self.paint.cache_pixels.reset();
         layers.clear();
         self.paint.layer_scratch = std::mem::take(layers);
         true

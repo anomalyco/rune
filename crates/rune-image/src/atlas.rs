@@ -159,6 +159,9 @@ pub struct ImageAtlas {
     pub(super) touched_pages: Vec<usize>,
     /// Pages marked `shown = true` in the last completed frame.
     pub(super) shown_pages: Vec<usize>,
+    pub(super) touched_cached: Vec<(u64, u64, std::sync::Weak<crate::pixels::FrameInner>)>,
+    pub(super) touched_cached_index: FxHashMap<u64, usize>,
+    pub(super) shown_cached: Vec<(u64, u64, std::sync::Weak<crate::pixels::FrameInner>)>,
     /// O(1) index from `source_id` -> mip levels of standalone/block head slots in this atlas.
     pub(super) head_slots_by_source: FxHashMap<u64, Vec<usize>>,
     /// O(1) index from `source_id` -> mip levels of tail slots in this atlas.

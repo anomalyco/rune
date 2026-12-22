@@ -37,6 +37,7 @@ fn plain_lifecycle_stays_unregistered_until_effect_entrypoints_register_hooks() 
     layers.prune_stale_glyph_bindings();
     layers.prune_stale_image_bindings();
     layers.invalidate_caches_for_image_page(0);
+    layers.invalidate_caches_for_image_rect(0, [0, 0, 16, 16]);
     layers.bump_image_page_content(0);
     layers.clear_images();
     layers.sync_cpu_gauge();

@@ -12,7 +12,7 @@ use super::*;
 
 #[doc(hidden)] pub use bitvec::BitVec;
 #[doc(hidden)] pub use pods::{
-    AnotherFrame, AppDragPreviewState, CaCaretCandidate, CaDotCandidate, Caster, HostCaretDraw, HostDotCycleDraw, LeafBox,
+    ActiveCachePixels, AnotherFrame, AppDragPreviewState, CaCaretCandidate, CaDotCandidate, Caster, HostCaretDraw, HostDotCycleDraw, LeafBox,
     NodeImage, PreparedDragPreview, REST_EVICT_VIEWPORTS, TRIM_EVICT_VIEWPORTS, TextFillScope,
     TextLeaf, own_paints,
 };
@@ -204,6 +204,7 @@ use super::*;
     #[doc(hidden)] pub cache_check_scratch: BitVec,
     #[doc(hidden)] pub cache_paint_scratch: Vec<u64>,
     #[doc(hidden)] pub cache_inside_scratch: BitVec,
+    #[doc(hidden)] pub cache_pixels: ActiveCachePixels,
     #[doc(hidden)] pub node_caches: NodeCachesSlot,
     /// The device rows of each field with waiting paragraphs its last paint showed (`text_fill`).
     #[doc(hidden)] pub text_rows: HashMap<NodeId, (f32, f32)>,
@@ -429,6 +430,7 @@ impl PaintState {
             cache_check_scratch: BitVec::new(),
             cache_paint_scratch: Vec::new(),
             cache_inside_scratch: BitVec::new(),
+            cache_pixels: ActiveCachePixels::default(),
             node_caches: NodeCachesSlot::new(),
             text_rows: HashMap::default(),
             text_fill_cursor: 0,

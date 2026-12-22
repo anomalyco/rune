@@ -145,6 +145,7 @@ impl ScaledGuard<'_> {
             fast.pending_shape_slot = None;
         }
         self.core.paint.node_image = self.node_image;
+        self.core.paint.cache_pixels = std::mem::take(&mut self.cache_pixels);
         self.core.paint.caret_blink_seen = self.caret_blink_seen;
         self.core.paint.in_paint_build.set(self.in_paint_build);
         self.core.paint.gpu_caret_blink = self.gpu_caret_blink;

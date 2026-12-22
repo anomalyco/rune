@@ -559,14 +559,14 @@ fn upload_images_minimal(
         let texture = &renderer.images[index].as_ref().unwrap().0;
         let can_disjoint =
             shared_textures && (recreated || rune_gpu::is_shared_texture_idle(texture));
-        let mut uploaded = false;
+        let mut rects = super::images::UploadedRects::new(recreated || force_full);
         deferred_budgeted |= images.drain_page_uploads_budgeted(
             index,
             force_full,
             &mut shelf_budget,
             &mut shelf_deferred_any,
             |x, y, w, h, bytes| {
-                uploaded = true;
+                rects.record([x, y, w, h]);
                 if can_disjoint
                     && rune_gpu::write_shared_texture_disjoint(
                         texture,
@@ -593,9 +593,9 @@ fn upload_images_minimal(
         if images.page_needs_upload_retry(index) {
             next_retry.push(index);
         }
-        if recreated || uploaded {
+        if recreated || rects.any() {
             renderer.layers.sync_uploaded_image_slots(index, images);
-            renderer.layers.invalidate_caches_for_image_page(index);
+            rects.invalidate_caches(&mut renderer.layers, index);
             renderer.layers.bump_image_page_content(index);
             if let Some(blur) = &mut renderer.backdrop_blur {
                 blur.invalidate_prefix_sig();

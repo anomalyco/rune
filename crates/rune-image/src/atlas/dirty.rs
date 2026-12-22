@@ -183,7 +183,10 @@ impl ImageAtlas {
 
     #[inline(never)]
     fn try_refresh_shown_in_place_impl(&mut self) -> Option<Vec<(u64, u64)>> {
-        if !self.deferred_this_frame.is_empty() || !self.deferred_prev_frame.is_empty() {
+        if !self.deferred_this_frame.is_empty()
+            || !self.deferred_prev_frame.is_empty()
+            || !self.cached_pixels_current()
+        {
             return None;
         }
         let limit = super::max_side();

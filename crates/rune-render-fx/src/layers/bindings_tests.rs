@@ -209,3 +209,12 @@ fn layer_and_blur_atlas_base_bind_groups_bind_stand_in_not_glyph_atlas() {
         "rebind_stale_slab_targets (target + capture + tile)",
     );
 }
+#[test]
+fn instance_image_texel_rect_fails_closed_on_negative_or_non_finite_spans() {
+    assert_eq!(super::instance_image_texel_rect([0.0, 0.0, 16.0, 16.0]), Some([0, 0, 16, 16]));
+    assert_eq!(super::instance_image_texel_rect([10.0, 2.0, 0.0, 0.25]), Some([10, 2, 11, 3]));
+    assert_eq!(super::instance_image_texel_rect([10.0, 0.0, -4.0, 4.0]), None);
+    assert_eq!(super::instance_image_texel_rect([0.0, 10.0, 4.0, -0.5]), None);
+    assert_eq!(super::instance_image_texel_rect([f32::NAN, 0.0, 4.0, 4.0]), None);
+    assert_eq!(super::instance_image_texel_rect([0.0, 0.0, f32::INFINITY, 4.0]), None);
+}

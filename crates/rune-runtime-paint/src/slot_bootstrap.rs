@@ -190,12 +190,20 @@ fn has_node_caches(ps: &PaintState) -> bool {
 }
 
 fn invalidate_resident_cache_idle(ps: &mut PaintState, resident_caches: &HashMap<u64, u64>) {
-    if ps.node_caches.get().is_some_and(|m| {
-        m.iter()
-            .any(|(id, c)| c.awaiting_elision && resident_caches.get(&id.0) == Some(&c.signature))
-    }) && let Some(fast) = ps.fast.get_mut()
-    {
-        fast.clear_idle_stamp();
+    if let Some(m) = ps.node_caches.get_mut() {
+        let mut clear = false;
+        for (id, c) in m.iter_mut() {
+            let is_res = resident_caches.get(&id.0) == Some(&c.signature);
+            if c.awaiting_elision && is_res {
+                clear = true;
+            } else if c.elided && !c.pixels.is_empty() && !is_res {
+                c.elided = false;
+                clear = true;
+            }
+        }
+        if clear && let Some(fast) = ps.fast.get_mut() {
+            fast.clear_idle_stamp();
+        }
     }
 }
 

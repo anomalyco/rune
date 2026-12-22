@@ -452,6 +452,7 @@ impl PaintBuildLayersScrollFadeBlurCoreExt for RuntimeCore {
             marks: &mut self.marks,
             track_marks: self.track_marks,
             text: &mut self.text,
+            images: &mut self.images,
             commit_gen: self.commit.commit_gen(),
             layers,
             active_cache,

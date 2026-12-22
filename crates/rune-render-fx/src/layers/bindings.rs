@@ -22,6 +22,9 @@ const LINEAR_SCAN_LIMIT: usize = 8;
 /// Upper bound on page indices tracked in the compact bitset (8 KiB max); larger indices (e.g.
 /// synthetic out-of-range test values) fall back to linear deduplication without growing the heap.
 const MAX_BITSET_PAGE: usize = 65_536;
+/// Maximum distinct `(page, [x0, y0, x1, y1])` texel rects retained per cached target before
+/// falling back to whole-page invalidation.
+const MAX_CACHED_IMAGE_RECTS: usize = 64;
 impl Target {
     /// Drops all per-page image and glyph bind groups while preserving `Vec` capacities and the
     /// current frame's `needed_*` page lists (used on `rebind_target` so `refresh_layer_bindings`
@@ -43,10 +46,53 @@ impl Target {
         // `Target::recycle` clears `cached_images` right before calling this.
         if self.cached_images.is_empty() {
             self.cached_image_mask = 0;
+            self.cached_image_rects.clear();
         }
     }
 
     /// Drops only image page bind groups while preserving capacity.
+    #[inline]
+    pub(crate) fn clear_cached_images(&mut self) {
+        self.cached_images.clear();
+        self.cached_image_mask = 0;
+        self.cached_image_rects.clear();
+        self.image_invalidated = false;
+    }
+
+    #[inline]
+    pub(crate) fn has_cached_image_page(&self, page: usize) -> bool {
+        if page < 64 {
+            (self.cached_image_mask & (1u64 << page)) != 0
+        } else {
+            self.cached_images.contains(&page)
+        }
+    }
+
+    /// Whether this target's baked image texels overlap half-open `rect = [x, y, w, h]` on `page`.
+    /// Shelf bands pack slots with zero gutter and both image shaders clamp bilinear taps to
+    /// `[lo + 0.5, hi + 0.5]`, so exact half-open overlap prevents sibling-slot invalidation
+    /// without missing border texels.
+    #[inline]
+    pub(crate) fn overlaps_cached_image_rect(&self, page: usize, rect: [u32; 4]) -> bool {
+        if !self.has_cached_image_page(page) {
+            return false;
+        }
+        if self.cached_image_rects.is_empty() {
+            return true;
+        }
+        let Ok(page_u32) = u32::try_from(page) else {
+            return true;
+        };
+        let [rx0, ry0, rw, rh] = rect;
+        if rw == 0 || rh == 0 {
+            return false;
+        }
+        let (rx1, ry1) = (rx0.saturating_add(rw), ry0.saturating_add(rh));
+        self.cached_image_rects.iter().any(|&(p, [x0, y0, x1, y1])| {
+            p == page_u32 && x0 < rx1 && x1 > rx0 && y0 < ry1 && y1 > ry0
+        })
+    }
+
     pub fn clear_bound_images(&mut self) {
         self.images.clear();
         self.bound_images.clear();
@@ -76,23 +122,87 @@ impl Layers {
     }
 
     pub(crate) fn invalidate_caches_for_image_page_impl(&mut self, page: usize) {
-        let mask_bit = if page < 64 { 1u64 << page } else { 0 };
+        self.mark_caches_image_invalidated(|t| t.has_cached_image_page(page));
+    }
+
+    /// Marks every cached `El::cache` target whose baked image texels overlap `rect` on `page`
+    /// for invalidation (resolved on prepare so elided frames do not flash blank for one frame).
+    #[inline]
+    pub fn invalidate_caches_for_image_rect(&mut self, page: usize, rect: [u32; 4]) {
+        if let Some(h) = super::hooks::get() {
+            (h.invalidate_caches_for_image_rect)(self, page, rect);
+        }
+    }
+
+    pub(crate) fn invalidate_caches_for_image_rect_impl(&mut self, page: usize, rect: [u32; 4]) {
+        if rect[2] == 0 || rect[3] == 0 {
+            return;
+        }
+        self.mark_caches_image_invalidated(|t| t.overlaps_cached_image_rect(page, rect));
+    }
+
+    fn mark_caches_image_invalidated(&mut self, mut matches: impl FnMut(&Target) -> bool) {
+        let mut any = false;
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained) {
-            if t.cache.is_none() {
-                continue;
-            }
-            let hit = if mask_bit != 0 {
-                (t.cached_image_mask & mask_bit) != 0
-            } else {
-                t.cached_images.contains(&page)
-            };
-            if hit {
-                t.cache = None;
-                t.cached_images.clear();
-                t.cached_image_mask = 0;
+            if t.cache.is_some() && matches(t) {
+                t.image_invalidated = true;
+                any = true;
             }
         }
-        self.tiled.invalidate_for_image_page(page, &mut self.spare);
+        any |= self.tiled.mark_image_invalidated(&mut matches);
+        if any {
+            self.has_invalidated_image_cache = true;
+        }
+    }
+
+    /// Drops `image_invalidated` cached targets/tiles unless referenced by an elided marker-only
+    /// layer (`[Layer, LayerEnd]`) in `instances`, so elided frames keep displaying their prior
+    /// baked texture for one frame instead of flashing blank.
+    pub(crate) fn resolve_invalidated_image_caches(&mut self, instances: &[Instance], spare_cap: u64, max_targets: usize) -> bool {
+        if !self.has_invalidated_image_cache {
+            return false;
+        }
+        let mut elided: Vec<(u64, u64)> = Vec::new();
+        for (i, inst) in instances.iter().enumerate() {
+            if inst.kind() == Some(Kind::Layer)
+                && inst.params[3] == 1.0
+                && instances.get(i + 1).is_some_and(|next| next.kind() == Some(Kind::LayerEnd))
+            {
+                elided.push((unpack_u64_f32(inst.radii), unpack_u64_f32(inst.uv)));
+            }
+        }
+        let sorted = elided.len() > 16;
+        if sorted {
+            elided.sort_unstable();
+            elided.dedup();
+        }
+        let is_elided = |key: (u64, u64)| {
+            if sorted { elided.binary_search(&key).is_ok() } else { elided.contains(&key) }
+        };
+        let mut kept_stale = false;
+        let mut evicted: Vec<Target> = Vec::new();
+        let mut i = 0;
+        while i < self.retained.len() {
+            if !self.retained[i].image_invalidated {
+                i += 1;
+                continue;
+            }
+            if self.retained[i].cache.is_some_and(&is_elided) {
+                kept_stale = true;
+                i += 1;
+            } else {
+                let t = self.retained.swap_remove(i);
+                if !t.encode_sync.has_unsubmitted() && !t.encode_sync.has_unsubmitted_readers() {
+                    evicted.push(t);
+                }
+            }
+        }
+        kept_stale |= self.tiled.purge_invalidated(&is_elided, &mut evicted);
+        for t in evicted {
+            self.park(t, spare_cap, max_targets);
+        }
+        self.has_invalidated_image_cache = kept_stale;
+        true
     }
 
     /// Releases stale image bind groups across live, retained, and spare targets without touching
@@ -138,14 +248,14 @@ impl Layers {
     }
 
     pub(crate) fn clear_images_targets_impl(&mut self) {
+        self.has_invalidated_image_cache = false;
         let _ = self.tiled.evict_image_backed_active(None);
         self.tiled.retained.retain(|rt| rt.target.cached_images.is_empty());
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()).chain(self.scroll_fade_blur.all_targets_mut()) {
             t.clear_bound_images();
             if !t.cached_images.is_empty() {
                 t.cache = None;
-                t.cached_images.clear();
-                t.cached_image_mask = 0;
+                t.clear_cached_images();
             }
         }
         for page in &mut self.blur_atlas.pages {
@@ -221,11 +331,11 @@ impl Layers {
                 t.cached_image_mask = record_cached_images(
                     &instances[start..range_end],
                     &mut t.cached_images,
+                    &mut t.cached_image_rects,
                     &mut pb.image_bits,
                 );
             } else {
-                t.cached_images.clear();
-                t.cached_image_mask = 0;
+                t.clear_cached_images();
             }
         }
         for al in &mut self.tiled.active {
@@ -264,6 +374,7 @@ impl Layers {
             first.cached_image_mask = record_cached_images(
                 &instances[scope_start..range_end],
                 &mut first.cached_images,
+                &mut first.cached_image_rects,
                 &mut pb.image_bits,
             );
             for tile in rest {
@@ -272,6 +383,7 @@ impl Layers {
                     tile.target.needed_glyphs.extend_from_slice(&first.needed_glyphs);
                     tile.target.cached_images.clone_from(&first.cached_images);
                     tile.target.cached_image_mask = first.cached_image_mask;
+                    tile.target.cached_image_rects.clone_from(&first.cached_image_rects);
                 }
             }
         }
@@ -512,18 +624,63 @@ fn record_page(page: usize, out: &mut Vec<usize>, bits: &mut PageBits) {
     }
 }
 
-/// Records deduplicated `Kind::Image` pages across `slice` into `out` using `bits` (leaving `bits`
-/// cleared), and returns the exact bitmask for pages `< 64`.
 #[inline]
-fn record_cached_images(slice: &[Instance], out: &mut Vec<usize>, bits: &mut PageBits) -> u64 {
+fn instance_image_texel_rect(uv: [f32; 4]) -> Option<[u32; 4]> {
+    let [u0, v0, uw, vh] = uv;
+    if !u0.is_finite() || !v0.is_finite() || !uw.is_finite() || !vh.is_finite() || uw < 0.0 || vh < 0.0 {
+        return None;
+    }
+    let (u1, v1) = (u0 + uw, v0 + vh);
+    if !u1.is_finite() || !v1.is_finite() {
+        return None;
+    }
+    let (x0, y0) = (u0.floor().max(0.0), v0.floor().max(0.0));
+    let (x1, y1) = (u1.ceil().max(0.0), v1.ceil().max(0.0));
+    if x1 >= u32::MAX as f32 || y1 >= u32::MAX as f32 {
+        return None;
+    }
+    let (x0, y0) = (x0 as u32, y0 as u32);
+    Some([x0, y0, (x1 as u32).max(x0.saturating_add(1)), (y1 as u32).max(y0.saturating_add(1))])
+}
+
+/// Records deduplicated `Kind::Image` pages across `slice` into `out` and their half-open texel
+/// bounds into `out_rects` using `bits` (leaving `bits` cleared), returning the bitmask for pages `< 64`.
+#[inline]
+fn record_cached_images(
+    slice: &[Instance],
+    out: &mut Vec<usize>,
+    out_rects: &mut Vec<(u32, [u32; 4])>,
+    bits: &mut PageBits,
+) -> u64 {
     out.clear();
+    out_rects.clear();
     let mut mask = 0u64;
+    let mut overflow = false;
     for inst in slice {
         if inst.kind() == Some(Kind::Image) {
             let page = inst.params[0] as usize;
             record_page(page, out, bits);
             if page < 64 {
                 mask |= 1u64 << page;
+            }
+            if !overflow {
+                match (u32::try_from(page).ok(), instance_image_texel_rect(inst.uv)) {
+                    (Some(page_u32), Some(rect)) => {
+                        let entry = (page_u32, rect);
+                        if !out_rects.contains(&entry) {
+                            if out_rects.len() < MAX_CACHED_IMAGE_RECTS {
+                                out_rects.push(entry);
+                            } else {
+                                out_rects.clear();
+                                overflow = true;
+                            }
+                        }
+                    }
+                    _ => {
+                        out_rects.clear();
+                        overflow = true;
+                    }
+                }
             }
         }
     }

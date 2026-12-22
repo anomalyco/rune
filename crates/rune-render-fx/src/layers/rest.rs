@@ -63,6 +63,7 @@ impl Layers {
         self.slabs.clear();
         self.plan_guard = None;
         self.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.has_invalidated_image_cache = false;
     }
 
     /// Makes every blurred or shaded layer write its uniforms again on its next prepare.
@@ -537,19 +538,19 @@ impl LayersRestFxExt for crate::Renderer {
         let Some(fx) = self.layers.fx.layers_ref() else { return };
         for t in fx.targets.iter().flatten().chain(fx.retained.iter()) {
             if let Some((node, sig)) = t.cache
-                && super::filter::target_cache_ready(t)
+                && !t.image_invalidated && super::filter::target_cache_ready(t)
             {
                 out.insert(node, sig);
             }
         }
         for al in &fx.tiled.active {
-            if al.has_confirmed_tiles() {
+            if al.has_confirmed_tiles() && !al.has_stale_image() {
                 out.insert(al.node, al.sig);
             }
         }
         for rt in &fx.tiled.retained {
             let incomplete = fx.tiled.active.iter().any(|al| al.node == rt.key.node && !al.complete);
-            if rt.is_confirmed() && !incomplete {
+            if rt.is_confirmed() && !rt.target.image_invalidated && !incomplete {
                 out.entry(rt.key.node).or_insert(rt.key.sig);
             }
         }

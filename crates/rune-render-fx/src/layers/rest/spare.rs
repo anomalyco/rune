@@ -115,6 +115,7 @@ fn target_cpu_heap_bytes(t: &Target) -> usize {
         .saturating_add(vec_cap_bytes(&t.needed_images))
         .saturating_add(vec_cap_bytes(&t.needed_glyphs))
         .saturating_add(vec_cap_bytes(&t.cached_images))
+        .saturating_add(vec_cap_bytes(&t.cached_image_rects))
 }
 
 impl Layers {
@@ -478,6 +479,7 @@ impl LayersRestSpare2FxExt for crate::Renderer {
             fx.cutout = None;
             fx.motion_blur = None;
             fx.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+            fx.has_invalidated_image_cache = false;
         }
     }
 
@@ -526,6 +528,7 @@ impl LayersRestSpare2FxExt for crate::Renderer {
                 fx.planner.dispositions.clear();
                 fx.plan_guard = None;
                 fx.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+                fx.has_invalidated_image_cache = false;
             } else {
                 for slot in &mut fx.targets {
                     if slot.as_ref().is_some_and(|t| t.cache.is_none()) {

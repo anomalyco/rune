@@ -754,9 +754,8 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
             if frame.is_some() {
                 self.paint.scale_frame = frame;
             }
-            if matches!(pass, RasterPass::Elide { .. }) {
-                *skip_paint = true;
-            }
+            if matches!(pass, RasterPass::Elide { .. }) { *skip_paint = true; }
+            else { self.paint.cache_pixels.begin(); }
             *active_cache = Some(ActiveCache {
                 node_index: a.i,
                 node_id,

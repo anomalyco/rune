@@ -666,3 +666,139 @@ fn end_overlay_frame_untouched_syncs_unmanaged_pages_after_budget_reactivation()
     atlas.end_overlay_frame();
     assert_eq!(ImageCache::gpu_stats().unmanaged_bytes, expected_bytes);
 }
+#[test]
+fn cached_pixels_lifecycle_grace_overlay_merge_and_invalidation() {
+    use crate::atlas::UNSHOWN_GRACE_FRAMES;
+
+    let mut atlas = ImageAtlas::default();
+    let px_a = make_px(16, 16, [255, 0, 0, 255]);
+    let px_b = make_px(16, 16, [0, 255, 0, 255]);
+    let px_drop = make_px(8, 8, [0, 0, 255, 255]);
+
+    let sig_a = px_a.cache_signature().expect("still pixels a");
+    let sig_b = px_b.cache_signature().expect("still pixels b");
+    let sig_drop = px_drop.cache_signature().expect("still pixels drop");
+    assert_eq!(sig_a.0, px_a.id());
+
+    let placed_a = atlas.place(&px_a, [16.0, 16.0]).expect("place a");
+    atlas.note_cached_pixels(&[(px_a.clone(), sig_a.1), (px_drop.clone(), sig_drop.1)]);
+    atlas.end_frame();
+    assert!(atlas.all_shown_current());
+    assert!(atlas.try_refresh_shown_in_place().is_some());
+
+    // Elided frames only call `note_cached_pixels`; refreshing `last_frame` keeps `px_a`'s slot
+    // resident past `UNSHOWN_GRACE_FRAMES` without re-touching `shown_slots`.
+    for _ in 0..=UNSHOWN_GRACE_FRAMES + 5 {
+        atlas.note_cached_pixels(&[(px_a.clone(), sig_a.1)]);
+        atlas.end_frame();
+    }
+    assert!(atlas.has_slot(&px_a, 0), "note_cached_pixels must keep slot resident past grace");
+    assert_eq!(atlas.slots.get(&(px_a.id, 0)).expect("slot a").page, placed_a.page);
+    assert!(atlas.shown_slots.is_empty(), "elided frame must not add to shown_slots");
+    assert!(atlas.all_shown_current());
+
+    // Overlay frame with empty `touched_cached` leaves `shown_cached` intact; overlay frame noting
+    // `px_b` merges `px_b` (deduplicated by id) without dropping `px_a`.
+    atlas.end_overlay_frame();
+    assert_eq!(atlas.shown_cached.len(), 1);
+    atlas.note_cached_pixels(&[(px_b.clone(), sig_b.1), (px_b.clone(), sig_b.1)]);
+    atlas.end_overlay_frame();
+    assert!(atlas.touched_cached.is_empty());
+    assert_eq!(atlas.shown_cached.len(), 2);
+    assert!(atlas.all_shown_current());
+
+    // Mutating `px_a` invalidates both `all_shown_current` and `try_refresh_shown_in_place`.
+    px_a.set(16, 16, [0, 0, 255, 255].repeat(16 * 16));
+    assert!(!atlas.all_shown_current());
+    assert_eq!(atlas.try_refresh_shown_in_place(), None);
+
+    // Resync with updated generation, add `px_drop`, drop `px_drop`, and verify `rest()` prunes
+    // the dead weak entry while retaining live `px_a` so subsequent mutations still invalidate.
+    let sig_a2 = px_a.cache_signature().expect("still a2");
+    assert_ne!(sig_a2.1, sig_a.1);
+    atlas.note_cached_pixels(&[(px_a.clone(), sig_a2.1), (px_drop.clone(), sig_drop.1)]);
+    atlas.end_frame();
+    drop(px_drop);
+    assert!(atlas.all_shown_current());
+    atlas.rest();
+    assert_eq!(atlas.shown_cached.len(), 1, "rest() drops dead weak cached_pixels entries");
+    assert!(atlas.all_shown_current());
+    px_a.set(16, 16, [255, 255, 0, 255].repeat(16 * 16));
+    assert!(!atlas.all_shown_current(), "rest() preserves live shown_cached change detection");
+
+    // `clear()` resets both `shown_cached` and `touched_cached`.
+    atlas.note_cached_pixels(&[(px_b.clone(), sig_b.1)]);
+    atlas.clear();
+    assert!(atlas.shown_cached.is_empty());
+    assert!(atlas.touched_cached.is_empty());
+    assert!(atlas.all_shown_current());
+
+    // Animated image reports `cache_signature() == None`; replacing it with still RGBA resets it.
+    #[cfg(all(feature = "gif", feature = "animated", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    {
+        let cache = crate::ImageCache::new(Arc::new(|| {}));
+        let gif = crate::test_fixtures::encode_gif_solid_frames(
+            4,
+            4,
+            &[([255, 0, 0, 255], 100), ([0, 0, 255, 255], 100)],
+            true,
+        );
+        let anim = cache.load(gif);
+        assert_eq!(anim.wait(), Ok([4, 4]));
+        let anim_px = anim.pixels().clone();
+        assert_eq!(anim_px.cache_signature(), None);
+        atlas.note_cached_pixels(&[(anim_px.clone(), 1)]);
+        atlas.end_frame();
+        assert!(!atlas.all_shown_current(), "animated pixel in shown_cached must force rebuild");
+        assert_eq!(atlas.try_refresh_shown_in_place(), None);
+        anim_px.set(2, 2, [255, 255, 255, 255].repeat(4));
+        assert!(anim_px.cache_signature().is_some(), "still set() clears animated flag");
+    }
+}
+#[test]
+fn cached_pixels_unbudgeted_rest_unseen_preserves_live_and_indexes_over_16() {
+    let mut atlas = ImageAtlas::default();
+    let live_px = make_px(8, 8, [255, 0, 0, 255]);
+    let drop_px = make_px(8, 8, [0, 255, 0, 255]);
+    let untouched_px = make_px(8, 8, [0, 0, 255, 255]);
+
+    let sig_live = live_px.cache_signature().expect("live");
+    let sig_drop = drop_px.cache_signature().expect("drop");
+    let sig_untouched = untouched_px.cache_signature().expect("untouched");
+
+    let _ = atlas.place(&live_px, [8.0, 8.0]).expect("place live");
+    atlas.note_cached_pixels(&[(live_px.clone(), sig_live.1), (drop_px.clone(), sig_drop.1)]);
+    atlas.end_frame();
+    // Queue an uncommitted `touched_cached` entry and drop `drop_px` before unbudgeted `rest_unseen`.
+    atlas.note_cached_pixels(&[(untouched_px.clone(), sig_untouched.1)]);
+    drop(drop_px);
+    atlas.rest_unseen();
+
+    assert!(atlas.touched_cached.is_empty(), "rest_unseen clears touched_cached");
+    assert!(atlas.touched_cached_index.is_empty(), "rest_unseen clears touched_cached_index");
+    assert_eq!(atlas.shown_cached.len(), 1, "rest_unseen drops dead weak entry and keeps live entry");
+    assert!(atlas.all_shown_current());
+
+    // Mutating `live_px` while hidden must still wake `all_shown_current() == false`.
+    live_px.set(8, 8, [0, 0, 0, 255].repeat(64));
+    assert!(!atlas.all_shown_current(), "live cached pixel mutation after rest_unseen must invalidate");
+
+    // Verify lazy hash index (> 16 distinct cached pixels) deduplicates and keeps min generation.
+    let many: Vec<Pixels> = (0..40).map(|i| make_px(4, 4, [i as u8, 10, 20, 255])).collect();
+    let entries: Vec<(Pixels, u64)> = many.iter().map(|p| (p.clone(), p.cache_signature().unwrap().1)).collect();
+    atlas.note_cached_pixels(&entries);
+    // Re-note a few with higher generation and one with lower generation (0).
+    let mut dupes = vec![(many[0].clone(), 99), (many[20].clone(), 99), (many[35].clone(), 0)];
+    dupes.push((many[39].clone(), 5));
+    atlas.note_cached_pixels(&dupes);
+    assert_eq!(atlas.touched_cached.len(), 40);
+    assert_eq!(atlas.touched_cached_index.len(), 40);
+    assert_eq!(atlas.touched_cached[0].1, entries[0].1);
+    assert_eq!(atlas.touched_cached[20].1, entries[20].1);
+    assert_eq!(atlas.touched_cached[35].1, 0);
+    atlas.end_frame();
+    assert!(atlas.touched_cached.is_empty());
+    assert!(atlas.touched_cached_index.is_empty());
+    assert_eq!(atlas.shown_cached.len(), 40);
+    assert!(!atlas.all_shown_current(), "min generation 0 on entry 35 forces rebuild");
+}
