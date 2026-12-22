@@ -477,8 +477,9 @@ impl Deref for QueueWriteBufferView<'_> {
     #[inline]
     fn deref(&self) -> &[u8] {
         match &self.staging {
-            // SAFETY: `staging` holds the sole `Arc<BufferRaw>` until `Drop`, and `at..at + len`
-            // is an in-bounds range (`len <= isize::MAX`) of shared Metal buffer storage.
+            // SAFETY: `_raw` keeps the backing `BufferRaw` alive until `Drop`, and `at..at + len`
+            // (`len <= isize::MAX`) is an in-bounds, disjoint, initialized byte range (standalone
+            // buffer or upload-ring slice pinned until `ViewLease` drops and `active_leases == 0`).
             Some(MappedRange::Live { at, len, .. }) => unsafe {
                 core::slice::from_raw_parts(at.as_ptr(), *len)
             },
@@ -491,8 +492,9 @@ impl DerefMut for QueueWriteBufferView<'_> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [u8] {
         match &mut self.staging {
-            // SAFETY: `staging` holds the sole `Arc<BufferRaw>` until `Drop`, and `&mut self`
-            // grants exclusive access to the in-bounds shared Metal buffer range.
+            // SAFETY: `_raw` keeps the backing `BufferRaw` alive until `Drop`, and `&mut self`
+            // grants exclusive access to the in-bounds, disjoint, initialized range `at..at + len`
+            // (standalone or upload-ring slice pinned until `ViewLease` drops and `active_leases == 0`).
             Some(MappedRange::Live { at, len, .. }) => unsafe {
                 core::slice::from_raw_parts_mut(at.as_ptr(), *len)
             },

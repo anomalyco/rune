@@ -89,6 +89,12 @@ impl Span {
     /// The same bytes once copied out of the data on their own, so they start at zero.
     pub(super) fn rebased(self) -> Span { Span { offset: 0, end: self.end - self.offset, ..self } }
 
+    /// The same bytes once copied into a staging buffer slice starting at `offset`.
+    pub(super) fn rebased_to(self, offset: usize) -> Option<Span> {
+        let end = offset.checked_add(self.end - self.offset)?;
+        Some(Span { offset, end, ..self })
+    }
+
     /// A zero-based span for tightly packed or adjusted-stride staging bytes.
     pub(super) fn packed(len: usize, row: usize, image: usize) -> Span { Span { offset: 0, end: len, row, image } }
 }

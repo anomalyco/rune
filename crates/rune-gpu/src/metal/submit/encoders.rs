@@ -261,6 +261,7 @@ impl Shared {
         };
         blit.end_encoding();
         self.commit_standalone(st, cb, keep);
+        self.trim.seal_upload_submit(st.last);
     }
 
     /// Commits any held frame buffer, queued lazy clears, and staged uploads in submission order.

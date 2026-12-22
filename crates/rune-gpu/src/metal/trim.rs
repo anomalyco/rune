@@ -20,6 +20,7 @@ use rune_core::sync::Mutex;
 use rune_objc::autoreleasepool;
 
 use super::Shared;
+use super::upload_ring::MetalUploadRing;
 
 pub(super) const TRIM_PENDING_NONE: u8 = 0;
 pub(super) const TRIM_PENDING_SOFT: u8 = 1;
@@ -133,11 +134,12 @@ pub(super) struct TrimState {
     reap_in_flight: AtomicUsize,
     registered: AtomicBool,
     owner: OnceLock<Weak<Shared>>,
+    pub(super) upload_ring: MetalUploadRing,
 }
 
 impl TrimState {
     pub(super) const fn new() -> Self {
-        Self { pending: PendingTrim::new(), scan_lock: Mutex::new(()), scan_flags: AtomicU8::new(0), last_submitted: AtomicU64::new(0), reap_in_flight: AtomicUsize::new(0), registered: AtomicBool::new(false), owner: OnceLock::new() }
+        Self { pending: PendingTrim::new(), scan_lock: Mutex::new(()), scan_flags: AtomicU8::new(0), last_submitted: AtomicU64::new(0), reap_in_flight: AtomicUsize::new(0), registered: AtomicBool::new(false), owner: OnceLock::new(), upload_ring: MetalUploadRing::new() }
     }
 
     #[inline] pub(super) fn last_submitted(&self) -> u64 { self.last_submitted.load(Ordering::Acquire) }
@@ -155,6 +157,12 @@ impl TrimState {
         debug_assert!(self.last_submitted.load(Ordering::Relaxed) <= serial);
         self.last_submitted.store(serial, Ordering::Release);
         self.pending.cancel(serial);
+    }
+
+    /// Seals dirty upload-ring slabs with `serial`, the shared-event value assigned to the
+    /// committed `State::uploads` command buffer. Callers must hold `Shared::state`.
+    #[inline] pub(super) fn seal_upload_submit(&self, serial: u64) {
+        self.upload_ring.seal_pending(serial);
     }
 
     /// Re-arms `(mode, expected_serial)` under `lock` only while `current_serial(&state)` equals
@@ -245,9 +253,10 @@ fn try_drop_builtin(shared: &Shared) -> bool {
 /// Caller must hold `shared.trim.scan_lock`.
 fn trim_idle_pools(shared: &Shared, rest: bool) -> bool {
     shared.trim_spares(rest);
+    let ring_retry = shared.trim.upload_ring.trim(rest, false);
     let pool_ok = shared.try_trim_submit_pool(rest);
     let builtin_ok = !rest || try_drop_builtin(shared);
-    !pool_ok || !builtin_ok || (rest && shared.has_spares.load(Ordering::Acquire))
+    ring_retry || !pool_ok || !builtin_ok || (rest && shared.has_spares.load(Ordering::Acquire))
 }
 
 impl Shared {
@@ -276,25 +285,33 @@ impl Shared {
         );
     }
 
-    /// Serializes `Shared::trim_spares(force_idle)` under `scan_lock` (strictly outermost device
-    /// lock) so a cooldown scan cannot overlap a full-rest scan across `store.rs`'s `mem::take`.
-    #[inline] pub(super) fn trim_spares_guarded(&self, force_idle: bool, blocking: bool) {
-        if !force_idle && !self.has_spares.load(Ordering::Acquire) { return; }
-        self.trim_spares_guarded_slow(force_idle, blocking);
+    /// Serializes `Shared::trim_spares(force_idle)` and upload-ring trimming under `scan_lock`
+    /// (strictly outermost device lock). Returns `true` when the upload ring contended or (on
+    /// `force_idle`) still holds pinned slabs, re-arming deferred `TRIM_PENDING_REST` so the next
+    /// idle poll releases them once unpinned.
+    #[inline] pub(super) fn trim_spares_guarded(&self, force_idle: bool, blocking: bool) -> bool {
+        if !force_idle && !self.has_spares.load(Ordering::Acquire) && !self.trim.upload_ring.needs_soft_trim() { return false; }
+        self.trim_spares_guarded_slow(force_idle, blocking)
     }
 
-    #[cold] #[inline(never)] fn trim_spares_guarded_slow(&self, force_idle: bool, blocking: bool) {
+    #[cold] #[inline(never)] fn trim_spares_guarded_slow(&self, force_idle: bool, blocking: bool) -> bool {
         let scan = if blocking {
             self.trim.scan_lock.lock()
         } else if let Some(scan) = self.trim.scan_lock.try_lock() {
             scan
         } else {
-            return;
+            return force_idle || self.trim.upload_ring.needs_soft_trim();
         };
+        let published = self.trim.last_submitted();
         self.trim_spares(force_idle);
+        let retry = self.trim.upload_ring.trim(force_idle, blocking);
         drop(scan);
+        if force_idle && retry && !self.is_lost() {
+            self.trim.rearm_if_unchanged(&self.state, |st| st.last, TRIM_PENDING_REST, published);
+        }
         fence(Ordering::SeqCst);
         if self.trim.has_pending_scan() { self.drain_scans(); }
+        retry
     }
 
     /// Releases `guard` once popped `Keep`s have dropped and hands off any armed deferred trim when

@@ -12,6 +12,7 @@ use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, copy_ran
 use super::resource::{BufferRaw, MetalBuffer};
 use super::submit::{FrameEntry, Held, Keep, Pending};
 use super::surface::MetalOutput;
+use super::upload_ring::RING_MAX_SLICE;
 use super::write_check::{BufferSide, Span, check_write, check_write_buffer};
 use super::Shared;
 
@@ -37,18 +38,36 @@ impl MetalQueue {
             let idle = || self.0.recording.load(Ordering::Acquire) == 0;
             if store.write_ahead(&self.0, offset, data, idle) { return }
         }
-        let Some(staging) = BufferRaw::with_bytes(&self.0, data, Some("rune metal write_buffer")) else {
-            self.0.report(
-                crate::types::ErrorFilter::OutOfMemory,
-                format!("Queue::write_buffer: Metal could not allocate {}-byte staging buffer", data.len()),
-            );
-            return;
+        let len = data.len() as u64;
+        let (staging, mut lease, src_offset) = if len <= RING_MAX_SLICE {
+            let Some(mut lease) = self.0.trim.upload_ring.lease(&self.0, len, crate::types::COPY_BUFFER_ALIGNMENT) else {
+                self.0.report(
+                    crate::types::ErrorFilter::OutOfMemory,
+                    format!("Queue::write_buffer: Metal could not allocate {}-byte staging buffer", data.len()),
+                );
+                return;
+            };
+            lease.write(data);
+            let src_offset = lease.offset() as usize;
+            (lease.buffer_arc(), Some(lease), src_offset)
+        } else {
+            let Some(staging) = BufferRaw::with_bytes(&self.0, data, Some("rune metal write_buffer")) else {
+                self.0.report(
+                    crate::types::ErrorFilter::OutOfMemory,
+                    format!("Queue::write_buffer: Metal could not allocate {}-byte staging buffer", data.len()),
+                );
+                return;
+            };
+            (Arc::new(staging), None, 0)
         };
         let Some(target) = store.gpu_write() else { return };
-        let staging = Arc::new(staging);
         self.0.upload("write_buffer", |blit| {
-            // SAFETY: both ranges are in bounds, checked by `check_write_buffer` above.
-            unsafe { blit.copy_from_buffer_to_buffer(&staging.raw, 0, &target.raw, offset as usize, data.len()) }
+            // SAFETY: both ranges are in bounds, checked by `check_write_buffer` above and `MetalUploadRing::lease`.
+            unsafe { blit.copy_from_buffer_to_buffer(&staging.raw, src_offset, &target.raw, offset as usize, data.len()) }
+            if let Some(lease) = lease.as_mut() {
+                self.0.trim.upload_ring.mark_encoded(lease.slab_id());
+                lease.mark_committed();
+            }
         }, [staging.clone() as _, target.clone() as _], None);
     }
 
@@ -124,12 +143,30 @@ impl MetalQueue {
         } else {
             data
         };
-        let Some(staging) = BufferRaw::with_bytes(&self.0, data, Some("rune metal write_texture")) else {
-            self.0.report(
-                crate::types::ErrorFilter::OutOfMemory,
-                format!("Queue::write_texture: Metal could not allocate {}-byte staging buffer", data.len()),
-            );
-            return;
+        if data.is_empty() { return }
+        let len = data.len() as u64;
+        let (staging, mut lease) = if len <= RING_MAX_SLICE {
+            let align = u64::from(p.target.block_copy_size(aspect).unwrap_or(16)).max(16);
+            let Some(mut lease) = self.0.trim.upload_ring.lease(&self.0, len, align) else {
+                self.0.report(
+                    crate::types::ErrorFilter::OutOfMemory,
+                    format!("Queue::write_texture: Metal could not allocate {}-byte staging buffer", data.len()),
+                );
+                return;
+            };
+            let Some(rebased) = span.rebased_to(lease.offset() as usize) else { return };
+            span = rebased;
+            lease.write(data);
+            (lease.buffer_arc(), Some(lease))
+        } else {
+            let Some(staging) = BufferRaw::with_bytes(&self.0, data, Some("rune metal write_texture")) else {
+                self.0.report(
+                    crate::types::ErrorFilter::OutOfMemory,
+                    format!("Queue::write_texture: Metal could not allocate {}-byte staging buffer", data.len()),
+                );
+                return;
+            };
+            (Arc::new(staging), None)
         };
         if let Some(lazy) = &texture.lazy_init && lazy.has_uninit() {
             let range = copy_range(&texture, mip_level, origin, size);
@@ -143,11 +180,16 @@ impl MetalQueue {
                 }
             }
         }
-        let staging = Arc::new(staging);
         let uses = texture.uses.clone();
         self.0.upload(
             "write_texture",
-            |blit| buffer_to_texture(blit, &staging.raw, span, TextureCopy { texture: &texture, aspect, mip: mip_level, origin }, size),
+            |blit| {
+                buffer_to_texture(blit, &staging.raw, span, TextureCopy { texture: &texture, aspect, mip: mip_level, origin }, size);
+                if let Some(lease) = lease.as_mut() {
+                    self.0.trim.upload_ring.mark_encoded(lease.slab_id());
+                    lease.mark_committed();
+                }
+            },
             [staging.clone() as _, texture.clone() as _],
             uses.as_ref(),
         );
