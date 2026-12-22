@@ -23,7 +23,7 @@ pub use raw_window_handle as rwh;
 
 pub use crate::error_hub::{ErrorScopeGuard, UncapturedErrorHandler};
 use crate::types::{
-    AdapterInfo, AllocatorReport, Backends, BufferDescriptor, BufferSize,
+    AdapterInfo, AllocatorReport, Backend, Backends, BufferDescriptor, BufferSize,
     CreateSurfaceError, DeviceDescriptor, DeviceKey,
     ErrorFilter, Features, InstanceDescriptor,
     InternalCounters, Label, Limits, PipelineCacheDescriptor, PollError, PollStatus, PollType,
@@ -73,6 +73,7 @@ static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
 pub struct Instance {
     id: DeviceKey,
     raw: Option<VulkanInstance>,
+    init_error: Option<Arc<str>>,
 }
 impl PartialEq for Instance {
     fn eq(&self, other: &Self) -> bool { self.id == other.id }
@@ -94,12 +95,16 @@ impl Default for Instance {
 impl Instance {
     #[must_use]
     pub fn new(desc: InstanceDescriptor) -> Self {
-        let raw = if desc.backends.contains(Backends::VULKAN) {
-            VulkanInstance::new(desc.flags).ok()
+        let (raw, init_error) = if desc.backends.contains(Backends::VULKAN) {
+            match VulkanInstance::new(desc.flags) {
+                Ok(inst) => (Some(inst), None),
+                Err(err) if err.is_permanent_absence() => (None, None),
+                Err(err) => (None, Some(Arc::from(err.to_string()))),
+            }
         } else {
-            None
+            (None, None)
         };
-        Self { id: DeviceKey::next(), raw }
+        Self { id: DeviceKey::next(), raw, init_error }
     }
 
     #[must_use]
@@ -134,7 +139,13 @@ impl Instance {
         options: &RequestAdapterOptions<&Surface<'_>>,
     ) -> Ready<Result<Adapter, RequestAdapterError>> {
         let Some(inst) = &self.raw else {
-            return ready(Err(not_found_error(Backends::empty(), Backends::empty())));
+            return ready(Err(match &self.init_error {
+                Some(err) => RequestAdapterError::ProbeFailed {
+                    backend: Backend::Vulkan,
+                    message: err.to_string(),
+                },
+                None => not_found_error(Backends::empty(), Backends::empty()),
+            }));
         };
         let res = match options.compatible_surface {
             Some(s) => s
@@ -142,10 +153,7 @@ impl Instance {
                 .unwrap_or(Ok(None)),
             None => inst.request_adapter(options.power_preference, None),
         };
-        match res {
-            Ok(Some(adapter)) => ready(Ok(Adapter(adapter))),
-            Ok(None) | Err(_) => ready(Err(not_found_error(Backends::VULKAN, Backends::VULKAN))),
-        }
+        ready(classify_vulkan_request_adapter(res).map(Adapter))
     }
 
     pub fn create_surface<'window>(
@@ -208,6 +216,22 @@ impl Instance {
     #[must_use]
     pub fn poll_all(&self, _force_wait: bool) -> bool {
         true
+    }
+}
+
+pub(crate) fn classify_vulkan_request_adapter<A>(
+    res: Result<Option<A>, VulkanError>,
+) -> Result<A, RequestAdapterError> {
+    match res {
+        Ok(Some(adapter)) => Ok(adapter),
+        Ok(None) => Err(not_found_error(Backends::VULKAN, Backends::VULKAN)),
+        Err(err) if err.is_permanent_absence() => {
+            Err(not_found_error(Backends::empty(), Backends::empty()))
+        }
+        Err(err) => Err(RequestAdapterError::ProbeFailed {
+            backend: Backend::Vulkan,
+            message: err.to_string(),
+        }),
     }
 }
 

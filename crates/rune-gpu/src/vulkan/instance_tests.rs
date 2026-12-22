@@ -242,3 +242,36 @@ fn vulkan_supports_timestamp_query_requires_valid_bits_and_positive_finite_perio
     assert!(!vulkan_supports_timestamp_query(64, f32::INFINITY), "infinite period disables timestamps");
     assert!(!vulkan_supports_timestamp_query(64, f32::NEG_INFINITY), "neg-inf period disables timestamps");
 }
+
+#[test]
+fn vulkan_adapter_probe_errors_stay_distinct_from_permanent_absence() {
+    use crate::vulkan::exports::classify_vulkan_request_adapter;
+    use crate::{Backend, RequestAdapterError};
+
+    // Confirmed absence: missing loader, incompatible driver, or zero adapters -> NotFound.
+    assert!(VulkanError::Loader("missing libvulkan".into()).is_permanent_absence());
+    assert!(VulkanError::from_vk("vkCreateInstance", vk::Result::ERROR_INCOMPATIBLE_DRIVER).is_permanent_absence());
+    assert!(matches!(classify_vulkan_request_adapter::<u32>(Ok(None)), Err(RequestAdapterError::NotFound { .. })));
+    assert!(matches!(
+        classify_vulkan_request_adapter::<u32>(Err(VulkanError::Loader("none".into()))),
+        Err(RequestAdapterError::NotFound { .. })
+    ));
+
+    // Transient / enumeration errors -> ProbeFailed so callers keep retrying.
+    for code in [
+        vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+        vk::Result::ERROR_DEVICE_LOST,
+        vk::Result::ERROR_INITIALIZATION_FAILED,
+        vk::Result::ERROR_UNKNOWN,
+        vk::Result(-10), // VK_ERROR_TOO_MANY_OBJECTS
+    ] {
+        let err = VulkanError::from_vk("vkEnumeratePhysicalDevices", code);
+        assert!(!err.is_permanent_absence(), "expected transient for {code:?}");
+        assert!(matches!(
+            classify_vulkan_request_adapter::<u32>(Err(err)),
+            Err(RequestAdapterError::ProbeFailed { backend: Backend::Vulkan, .. })
+        ), "expected ProbeFailed for {code:?}");
+    }
+    assert_eq!(classify_vulkan_request_adapter(Ok(Some(42u32))), Ok(42));
+}

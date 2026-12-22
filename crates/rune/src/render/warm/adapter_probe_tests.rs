@@ -635,3 +635,113 @@ fn no_adapter_is_distinguished_from_transient_failure_and_never_poisons_slot() {
     assert_eq!(slot.take(), Some(7));
     assert_eq!(slot.shutdown(Duration::from_secs(10)), ShutdownOutcome::Drained);
 }
+
+#[test]
+fn probe_failed_stays_transient_and_concurrent_prewarm_preserves_no_adapter() {
+    use crate::gpu::{Backend, Backends, RequestAdapterError};
+    use crate::render::Gpu;
+
+    // Transient backend probe failure maps to Failed (keeps retry path), NOT NoAdapter.
+    let probe_pick = PickError::from_request(RequestAdapterError::ProbeFailed {
+        backend: Backend::Vulkan,
+        message: "Vulkan out of memory".into(),
+    });
+    assert!(matches!(probe_pick, PickError::ProbeFailed(_)));
+    assert_eq!(PickError::ProbeFailed("oom".into()).into_message(), "oom");
+    assert!(matches!(Gpu::classify_pick_error(probe_pick.clone(), false), DisplayDeviceError::Failed(_)));
+    assert!(matches!(
+        classify_display_device::<u32>(Err(Gpu::classify_pick_error(probe_pick, false)), true, false),
+        DisplayDeviceDecision::Failed(_)
+    ));
+
+    // Confirmed absence maps to NoAdapter off Windows, and stays Failed on Windows (where DXGI
+    // shares Unavailable with transient E_OUTOFMEMORY / DXGI_ERROR_DEVICE_REMOVED probe errors).
+    let not_found = PickError::from_request(RequestAdapterError::NotFound {
+        active_backends: Backends::empty(),
+        requested_backends: Backends::VULKAN,
+        supported_backends: Backends::VULKAN,
+        no_fallback_backends: Backends::empty(),
+        no_adapter_backends: Backends::VULKAN,
+        incompatible_surface_backends: Backends::empty(),
+    });
+    assert!(matches!(Gpu::classify_pick_error(not_found.clone(), false), DisplayDeviceError::NoAdapter(_)));
+    assert!(matches!(Gpu::classify_pick_error(not_found, true), DisplayDeviceError::Failed(_)));
+    assert_eq!(
+        Gpu::classify_pick_error(PickError::NoHardwareAdapter("sw".into()), false),
+        DisplayDeviceError::NoHardwareAdapter("sw".into()),
+    );
+
+    // Concurrent handover joining an in-flight start_warm_checked_outcome receives NoAdapter
+    // rather than Failed (synchronized deterministically via the Running linger extension).
+    let slot = Arc::new(WarmSlot::<u32, _>::new(Arc::new(FakeClock::new(crate::time::now()))));
+    let prewarm_linger = Duration::from_secs(30);
+    let join_linger = Duration::from_secs(31);
+    let gate = Gate::new();
+    let g = Arc::clone(&gate);
+    WarmSlot::start_warm_checked_outcome(
+        Arc::clone(&slot),
+        prewarm_linger,
+        move || {
+            g.enter_and_wait();
+            BuildOutcome::NoAdapter
+        },
+        None,
+    );
+    gate.wait_entered();
+
+    let joiner_ran = Arc::new(AtomicUsize::new(0));
+    let jr = Arc::clone(&joiner_ran);
+    let sig = Signal::new();
+    let s = Arc::clone(&sig);
+    WarmSlot::warm_then_checked(
+        Arc::clone(&slot),
+        join_linger,
+        true,
+        move || {
+            jr.fetch_add(1, Ordering::SeqCst);
+            BuildOutcome::Failed
+        },
+        Some,
+        move |outcome| s.fire(outcome),
+    )
+    .unwrap();
+    while !matches!(slot.state(), State::Running { linger, .. } if linger == join_linger) {
+        std::thread::yield_now();
+    }
+    gate.release();
+    assert_eq!(sig.wait(), WarmOutcome::NoAdapter);
+    assert_eq!(joiner_ran.load(Ordering::SeqCst), 0);
+    assert_eq!(slot.wait_until_zero_workers(Duration::from_secs(10)), 0);
+
+    // Discarding an in-flight start_warm_checked_outcome downgrades NoAdapter to Failed.
+    let gate2 = Gate::new();
+    let g2 = Arc::clone(&gate2);
+    WarmSlot::start_warm_checked_outcome(
+        Arc::clone(&slot),
+        prewarm_linger,
+        move || {
+            g2.enter_and_wait();
+            BuildOutcome::NoAdapter
+        },
+        None,
+    );
+    gate2.wait_entered();
+    let sig2 = Signal::new();
+    let s2 = Arc::clone(&sig2);
+    WarmSlot::warm_then_checked(
+        Arc::clone(&slot),
+        join_linger,
+        true,
+        || BuildOutcome::Failed,
+        Some,
+        move |outcome| s2.fire(outcome),
+    )
+    .unwrap();
+    while !matches!(slot.state(), State::Running { linger, .. } if linger == join_linger) {
+        std::thread::yield_now();
+    }
+    slot.discard();
+    gate2.release();
+    assert_eq!(sig2.wait(), WarmOutcome::Failed);
+    assert_eq!(slot.shutdown(Duration::from_secs(10)), ShutdownOutcome::Drained);
+}

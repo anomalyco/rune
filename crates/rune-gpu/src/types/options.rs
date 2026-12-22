@@ -283,6 +283,13 @@ pub enum RequestAdapterError {
         incompatible_surface_backends: Backends,
     },
     EnvNotSet,
+    /// A backend failed while initializing or probing adapters (for example out-of-memory or
+    /// device-lost errors) rather than confirming that no adapter exists; callers may retry.
+    #[doc(hidden)]
+    ProbeFailed {
+        backend: Backend,
+        message: String,
+    },
 }
 
 impl core::error::Error for RequestAdapterError {}
@@ -325,6 +332,9 @@ impl fmt::Display for RequestAdapterError {
                 }
             }
             Self::EnvNotSet => f.write_str("WGPU_ADAPTER_NAME not set")?,
+            Self::ProbeFailed { backend, message } => {
+                write!(f, "Failed to probe {backend} graphics adapters: {message}")?;
+            }
         }
         Ok(())
     }

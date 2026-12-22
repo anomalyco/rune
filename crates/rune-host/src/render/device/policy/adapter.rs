@@ -106,9 +106,11 @@ impl Gpu {
                 app_choice,
             );
             let primary_no_hw = matches!(primary_raw, Err(crate::gpu::pick::PickError::NoHardwareAdapter(_)));
+            let primary_probe_failed = matches!(primary_raw, Err(crate::gpu::pick::PickError::ProbeFailed(_)));
             let primary = primary_raw.map_err(crate::gpu::pick::PickError::into_message);
             let allow_gl = surface.is_none() && Self::allow_linux_gl_for_pick(instance, presented);
             let mut gl_inst = None;
+            let mut gl_probe_failed = false;
             let choice = crate::gpu::fallback::pick_with_lazy_gl(
                 primary,
                 allow_gl,
@@ -126,7 +128,10 @@ impl Gpu {
                         false,
                         Some(None),
                     )
-                    .map_err(crate::gpu::pick::PickError::into_message)?;
+                    .map_err(|err| {
+                        gl_probe_failed = matches!(err, crate::gpu::pick::PickError::ProbeFailed(_));
+                        err.into_message()
+                    })?;
                     gl_inst = Some(gl);
                     Ok(picked)
                 },
@@ -134,6 +139,8 @@ impl Gpu {
             .map_err(|msg| {
                 if primary_no_hw {
                     crate::gpu::pick::PickError::NoHardwareAdapter(msg)
+                } else if primary_probe_failed || gl_probe_failed {
+                    crate::gpu::pick::PickError::ProbeFailed(msg)
                 } else {
                     crate::gpu::pick::PickError::Unavailable(msg)
                 }

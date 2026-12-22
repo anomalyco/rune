@@ -326,16 +326,14 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
     /// worker for it to finish and retries with `make` and `prepare` intact (leaving discarded
     /// builds untouched so speculative warm-up never revives an explicit `discard()`).
     #[allow(clippy::type_complexity)]
-    #[doc(hidden)] pub fn start_warm_checked<H: SlotHandle<T, C>>(
-        handle: H,
-        linger: Duration,
-        make: impl FnOnce() -> Option<T> + Send + 'static,
-        prepare: Option<Box<dyn FnOnce(&T) -> bool + Send>>,
-    ) {
-        let make = move || match make() {
-            Some(value) => BuildOutcome::Ready(value),
-            None => BuildOutcome::Failed,
-        };
+    #[doc(hidden)] pub fn start_warm_checked<H: SlotHandle<T, C>>(handle: H, linger: Duration, make: impl FnOnce() -> Option<T> + Send + 'static, prepare: Option<Box<dyn FnOnce(&T) -> bool + Send>>) {
+        Self::start_warm_checked_outcome(handle, linger, move || make().map_or(BuildOutcome::Failed, BuildOutcome::Ready), prepare);
+    }
+
+    /// Outcome-preserving variant of [`Self::start_warm_checked`] so concurrent `warm_then_checked`
+    /// callers joining a running prewarm observe [`BuildOutcome::NoAdapter`] instead of `Failed`.
+    #[allow(clippy::type_complexity)]
+    #[doc(hidden)] pub fn start_warm_checked_outcome<H: SlotHandle<T, C>>(handle: H, linger: Duration, make: impl FnOnce() -> BuildOutcome<T> + Send + 'static, prepare: Option<Box<dyn FnOnce(&T) -> bool + Send>>) {
         if let StartWarm::WaitAndRetry {
             reason: WaitReason::HardwareOnly,
             discard_seq,

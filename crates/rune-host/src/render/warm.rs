@@ -147,14 +147,11 @@ type CheckWarmedFn = Box<dyn FnOnce(&Warmed) -> bool + Send>;
             return;
         }
     }
-    warm_on_slot(
+    warm_on_slot_outcome(
         &SLOT,
         LINGER,
         owner,
-        move |owner| match make_owned(features, owner, false) {
-            BuildOutcome::Ready(warmed) => Some(warmed),
-            BuildOutcome::NoHardwareAdapter | BuildOutcome::NoAdapter | BuildOutcome::Failed => None,
-        },
+        move |owner| make_owned(features, owner, false),
         prepare,
     );
 }
@@ -215,6 +212,22 @@ type CheckWarmedFn = Box<dyn FnOnce(&Warmed) -> bool + Send>;
     make: impl FnOnce(Option<Arc<GpuLossLatch>>) -> Option<Warmed> + Send + 'static,
     prepare: Option<PrepareFn>,
 ) {
+    warm_on_slot_outcome(
+        handle,
+        linger,
+        owner,
+        move |owner| make(owner).map_or(BuildOutcome::Failed, BuildOutcome::Ready),
+        prepare,
+    );
+}
+
+fn warm_on_slot_outcome<H: SlotHandle<Warmed, C>, C: Clock + 'static>(
+    handle: H,
+    linger: Duration,
+    owner: Option<Arc<GpuLossLatch>>,
+    make: impl FnOnce(Option<Arc<GpuLossLatch>>) -> BuildOutcome<Warmed> + Send + 'static,
+    prepare: Option<PrepareFn>,
+) {
     if owner.as_ref().is_some_and(|l| l.is_failed()) {
         return;
     }
@@ -253,7 +266,7 @@ type CheckWarmedFn = Box<dyn FnOnce(&Warmed) -> bool + Send>;
         } else {
             None
         };
-    WarmSlot::start_warm_checked(
+    WarmSlot::start_warm_checked_outcome(
         handle,
         linger,
         move || make(owner),

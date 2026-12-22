@@ -185,13 +185,18 @@ pub enum PickError {
     NoHardwareAdapter(String),
     /// No qualifying adapter existed or the backend returned an error.
     Unavailable(String),
+    /// Backend failed while initializing or probing adapters rather than confirming absence.
+    #[doc(hidden)] ProbeFailed(String),
 }
 
 impl PickError {
     pub fn into_message(self) -> String {
-        match self {
-            Self::NoHardwareAdapter(msg) | Self::Unavailable(msg) => msg,
-        }
+        match self { Self::NoHardwareAdapter(m) | Self::Unavailable(m) | Self::ProbeFailed(m) => m }
+    }
+
+    #[doc(hidden)] pub fn from_request(error: crate::RequestAdapterError) -> Self {
+        let msg = format!("no GPU adapter: {error}");
+        match error { crate::RequestAdapterError::ProbeFailed { .. } => Self::ProbeFailed(msg), crate::RequestAdapterError::NotFound { .. } | crate::RequestAdapterError::EnvNotSet => Self::Unavailable(msg) }
     }
 }
 
@@ -418,6 +423,7 @@ pub fn pick_quiet_with_requirement_and_choice(
     };
     #[cfg(target_os = "windows")]
     if env_name.is_none() && let Some((p, n)) = dxgi::pick_with_selector(instance, surface, presented, hardware_only, &app_selector, compositor.as_deref())? { return Ok(log(p, n)); }
+    let mut request_probe_failed = false;
     let (adapter, reason, enumerated) = pick_with_selector_and_requirement(
         env_name.as_deref(),
         app_selector,
@@ -433,14 +439,14 @@ pub fn pick_quiet_with_requirement_and_choice(
             let infos: Vec<_> = adapters.iter().map(|a| (a.get_info(), usable(a))).collect();
             (adapters, infos)
         },
-        |power| request(instance, surface, power),
+        |power| request(instance, surface, power).map_err(|e| { request_probe_failed = matches!(e, PickError::ProbeFailed(_)); e.into_message() }),
         |adapter| {
             let info = adapter.get_info();
             is_auto_deferred_info(&info).then(|| {
                 if info.name.is_empty() { format!("{:?}", info.device_type) } else { info.name }
             })
         },
-    )?;
+    ).map_err(|e| match e { PickError::Unavailable(m) if request_probe_failed => PickError::ProbeFailed(m), o => o })?;
     Ok(log(Pick { adapter, reason, compositor }, enumerated))
 }
 
@@ -493,7 +499,7 @@ fn check_software_device_type(device_type: crate::DeviceType) -> Result<(), Stri
     Ok(())
 }
 
-fn request(instance: &crate::Instance, surface: Option<&crate::Surface<'_>>, power_preference: crate::PowerPreference) -> Result<crate::Adapter, String> {
+fn request(instance: &crate::Instance, surface: Option<&crate::Surface<'_>>, power_preference: crate::PowerPreference) -> Result<crate::Adapter, PickError> {
     #[cfg(target_os = "linux")]
     if let Some(adapter) = crate::fallback::pick_linux_ranked(instance, surface, power_preference) {
         return Ok(adapter);
@@ -501,7 +507,7 @@ fn request(instance: &crate::Instance, surface: Option<&crate::Surface<'_>>, pow
     rune_core::task::block_on(instance.request_adapter(&crate::RequestAdapterOptions {
         power_preference, force_fallback_adapter: false, compatible_surface: surface, apply_limit_buckets: false,
     }))
-    .map_err(|error| format!("no GPU adapter: {error}"))
+    .map_err(PickError::from_request)
 }
 
 /// Whether `haystack` contains `needle` ignoring case, without allocating on ASCII inputs.

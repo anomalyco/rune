@@ -972,3 +972,17 @@ fn hybrid_kepler_nvk_prefers_healthy_igpu_and_honors_pin_and_forced_gpu() {
     ).unwrap();
     assert_eq!((picked.name.as_str(), reason), ("Intel Iris Xe", Reason::EnvPower));
 }
+
+#[test]
+fn pick_error_from_request_separates_probe_failure_from_not_found() {
+    use super::PickError;
+    let probe = crate::RequestAdapterError::ProbeFailed { backend: crate::Backend::Vulkan, message: "oom".into() };
+    assert!(matches!(PickError::from_request(probe), PickError::ProbeFailed(ref m) if m.contains("oom")));
+    let nf = crate::RequestAdapterError::NotFound {
+        active_backends: crate::Backends::empty(), requested_backends: crate::Backends::VULKAN,
+        supported_backends: crate::Backends::VULKAN, no_fallback_backends: crate::Backends::empty(),
+        no_adapter_backends: crate::Backends::VULKAN, incompatible_surface_backends: crate::Backends::empty(),
+    };
+    assert!(matches!(PickError::from_request(nf), PickError::Unavailable(_)));
+    assert!(matches!(PickError::from_request(crate::RequestAdapterError::EnvNotSet), PickError::Unavailable(_)));
+}
