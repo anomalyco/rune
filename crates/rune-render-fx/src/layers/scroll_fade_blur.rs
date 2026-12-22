@@ -8,16 +8,17 @@
 //! the orthogonal 1D progressive Gaussian with `clip_alpha_stops` in the main composite pass so
 //! zero-alpha stop zones stay clear and translucent viewport backgrounds are never smeared.
 
-use std::hash::Hasher;
 use std::mem::{offset_of, size_of};
 use std::sync::Arc;
 
 pub mod encode;
 pub mod gpu;
 pub mod pipelines;
+mod sig;
 mod wgsl;
 
 pub use gpu::ScrollFadeBlurState;
+pub(super) use sig::{StripRenderSig, compute_strip_render_sig};
 pub use pipelines::{ScrollFadeBlurPipelines, pass1_bind_entries, pass2_bind_entries};
 #[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
 pub use pipelines::{scroll_fade_blur_composite_abi_hash, scroll_fade_blur_pass1_abi_hash};
@@ -594,25 +595,6 @@ impl QuadSlotPool {
 
 }
 
-/// Content fingerprint of one active blurred strip's captured source + Pass 1 blur output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct StripRenderSig {
-    pub cap_rect: [u32; 4],
-    pub tmp_rect: [u32; 4],
-    pub edge_dir: [u32; 4],
-    pub valid_bounds: [u32; 4],
-    pub curve: [u32; 2],
-    pub format: rune_gpu::TextureFormat,
-    pub srgb_blend: bool,
-    pub fade_stops: [u32; 2],
-    pub bindings: u64,
-    pub atlas_gen: u64,
-    pub image_gen: u64,
-    pub exempt_hash: u64,
-    pub len: u32,
-    pub hash: (u64, u64),
-}
-
 /// Builds the 128-byte composite quad instance for one active blurred strip.
 #[inline]
 pub(super) fn strip_composite_quad(vis_rect: [f32; 4], layer: &super::plan::Layer) -> crate::Instance {
@@ -665,110 +647,6 @@ pub(super) fn strip_bucket_fits(
         && h >= want[1]
         && u64::from(w) * u64::from(h)
             <= u64::from(want[0]).saturating_mul(u64::from(want[1])).saturating_mul(2)
-}
-
-pub(super) fn compute_strip_render_sig(
-    renderer: &crate::Renderer,
-    layer_index: usize,
-    geom: &StripGeometry,
-    valid_bounds: [f32; 4],
-    exempt: &[ScrollFadeExemptRange],
-    instances: &[crate::Instance],
-) -> Option<StripRenderSig> {
-    use super::LayersFxSlotExt as _;
-    use super::plan::Disposition;
-
-    let fx = renderer.layers.fx.layers_ref()?;
-    let l = fx.plan[layer_index];
-    let start = (l.begin as usize).checked_add(1)?;
-    let end = l.end as usize;
-    if start > end || end > instances.len() {
-        return None;
-    }
-    let ef = renderer.effects.partition_point(|(at, _)| *at <= l.begin);
-    if renderer.effects.get(ef).is_some_and(|(at, _)| *at < l.end) {
-        return None;
-    }
-    #[cfg(feature = "media")]
-    if let Some(s) = &renderer.surfaces
-        && (0..s.len()).any(|k| {
-            let before = s.before_instance(k);
-            before > l.begin && before <= l.end
-        })
-    {
-        return None;
-    }
-    let (mut child_h1, mut child_h2) = (0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15u64);
-    for (child_idx, child) in fx.plan.iter().enumerate().skip(layer_index + 1) {
-        if child.begin >= l.end {
-            break;
-        }
-        if child.cache.is_some()
-            || child.shader.is_some()
-            || child.mask.is_some()
-            || child.motion_blur.is_some()
-            || child.drop_shadow.is_some()
-            || child.scroll_fade_blur.is_some()
-            || child.fade_stops.is_some()
-        {
-            return None;
-        }
-        let disp = fx.planner.dispositions.get(child_idx).copied()?;
-        let (tag, dr) = match disp {
-            Disposition::Skip => (0u32, [0.0; 4]),
-            Disposition::Inline => (1u32, [0.0; 4]),
-            Disposition::InlineCutout(_) => (5u32, [0.0; 4]),
-            Disposition::Render { rect, cache: None } => (2u32, rect),
-            _ => return None,
-        };
-        let r = crate::hash_bits::f32x4_bits(dr);
-        crate::hash_bits::mix_words(
-            &mut child_h1,
-            &mut child_h2,
-            &[tag, r[0], r[1], r[2], r[3], crate::hash_bits::f32_bits(child.blur)],
-        );
-    }
-    let slice = &instances[start..end];
-    let has_images = slice.iter().any(|i| i.kind() == Some(crate::Kind::Image));
-    let (mut h1, mut h2) = crate::hash_bits::hash_instances(slice);
-    crate::hash_bits::mix_words(
-        &mut h1,
-        &mut h2,
-        &[child_h1 as u32, (child_h1 >> 32) as u32, child_h2 as u32, (child_h2 >> 32) as u32],
-    );
-    Some(StripRenderSig {
-        cap_rect: crate::hash_bits::f32x4_bits(geom.cap_rect),
-        tmp_rect: crate::hash_bits::f32x4_bits(geom.tmp_rect),
-        edge_dir: crate::hash_bits::f32x4_bits(geom.edge_dir),
-        valid_bounds: crate::hash_bits::f32x4_bits(valid_bounds),
-        curve: [
-            crate::hash_bits::f32_bits(geom.strip_width_px),
-            crate::hash_bits::f32_bits(geom.sigma_edge_px),
-        ],
-        format: renderer.layer_format(),
-        srgb_blend: renderer.srgb_blend,
-        fade_stops: [
-            crate::hash_bits::f32_bits(renderer.fade_stops[0]),
-            crate::hash_bits::f32_bits(renderer.fade_stops[1]),
-        ],
-        bindings: renderer.layers.bindings,
-        atlas_gen: renderer.layers.atlas_content_gen,
-        image_gen: if has_images { renderer.layers.image_content_gen } else { 0 },
-        exempt_hash: hash_exempt(exempt),
-        len: slice.len() as u32,
-        hash: (h1, h2),
-    })
-}
-
-pub(super) fn hash_exempt(exempt: &[ScrollFadeExemptRange]) -> u64 {
-    let mut h = rune_motion::Fx::default();
-    h.write_usize(exempt.len());
-    for ex in exempt {
-        h.write_u32(ex.start);
-        h.write_u32(ex.end);
-        h.write_u8(ex.edge_mask);
-    }
-    h.finish()
 }
 
 #[cfg(test)]

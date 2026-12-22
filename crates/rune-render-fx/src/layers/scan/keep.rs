@@ -295,6 +295,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
         let mut moved_stack = [(0usize, (0u64, 0u64), [0.0; 4], [0.0; 4], [0.0; 4]); MOVED_STACK];
         let mut moved_len = 0usize;
         let mut moved_overflow: Vec<MovedCached> = Vec::new();
+        let mut sfb_updates = stationary::SfbHazardUpdates::new();
         let mut any_kept = false;
         let mut verified_end = 0u32;
         for (i, l) in layers.plan.iter().enumerate() {
@@ -450,12 +451,13 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                     any_kept = true;
                 }
                 Disposition::ScrollFadeBlur { rect } => {
-                    if !stationary::can_keep_stationary_scroll_fade_blur(
+                    match stationary::can_keep_stationary_scroll_fade_blur(
                         self, layers, i, rect, instances, vp_clip, first_changed,
                     ) {
-                        return false;
+                        Some(stationary::ScrollFadeKeep::Unchanged) => verified_end = l.end,
+                        Some(stationary::ScrollFadeKeep::InteriorChanged(u)) => sfb_updates.push(u),
+                        None => return false,
                     }
-                    verified_end = l.end;
                     any_kept = true;
                 }
                 Disposition::Tiled { rect } => {
@@ -472,6 +474,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
         if !any_kept {
             return false;
         }
+        sfb_updates.apply(&mut self.layers.hazards);
         let ctx = self.descriptor_ctx(staging);
         let stamp = self.layers.fx.layers_ref().unwrap().frame_stamp;
         for &(i, key, new_rect, new_edges, new_vis) in
