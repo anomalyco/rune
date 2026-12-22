@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use rune_core::rest_hooks::{run_thread_rest_hooks, run_thread_trim_hooks};
 
@@ -309,8 +308,9 @@ fn randomized_ranges_match_reference_and_stream_prefix_only() {
     run_thread_rest_hooks();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn tls_pool_hooks_reentrancy_and_unwind_safety() {
+fn tls_pool_fresh_thread_bypass() {
     std::thread::spawn(|| {
         let plain = TextEdit::new("hello");
         assert_eq!(serialize_html_with(&plain, 2..2, None), "");
@@ -323,8 +323,13 @@ fn tls_pool_hooks_reentrancy_and_unwind_safety() {
     })
     .join()
     .expect("fresh thread");
+}
 
+#[test]
+fn tls_pool_hooks_and_reentrancy() {
     run_thread_rest_hooks();
+    assert!(scratch_stats().is_none());
+    assert_eq!(TextEdit::new("a\nb").selected_html_range(1..2), "");
     assert!(scratch_stats().is_none());
 
     let n = MAX_RETAINED_CAP + 40;
@@ -336,6 +341,7 @@ fn tls_pool_hooks_reentrancy_and_unwind_safety() {
     let mut big = TextEdit::from_parts(text, Vec::new(), vec![Block::Paragraph; n]);
     big.marks = crate::SharedSlice::from_vec((0..n).map(|_| MarkRange::new(0..4, Mark::Bold)).collect());
     assert!(serialize_html_with(&big, 0..big.text.len(), None).contains("dir=\"rtl\""));
+    assert!(hooks_registered());
     let parked = scratch_stats().expect("parked after big RTL");
     assert_clean_and_capped(parked, MAX_RETAINED_CAP);
     assert!(parked.vecs[0].1 > ACTIVE_TRIM_CAP && parked.vecs[1].1 > ACTIVE_TRIM_CAP);
@@ -369,8 +375,16 @@ fn tls_pool_hooks_reentrancy_and_unwind_safety() {
     let single = TextEdit::from_parts("@x", vec![MarkRange::new(0..2, Mark::Pill("x".into()))], vec![Block::Paragraph]);
     assert_eq!(single.to_html_with_images(|_, _| { run_thread_rest_hooks(); None }), "<p><span data-pill=\"x\">@x</span></p>");
     assert!(scratch_stats().is_none());
+    run_thread_rest_hooks();
+}
 
-    // Panic inside `export_image` still clears scratch before parking.
+#[cfg(panic = "unwind")]
+#[test]
+fn tls_pool_panic_clears_and_returns_slot() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    run_thread_rest_hooks();
+    let single = TextEdit::from_parts("@x", vec![MarkRange::new(0..2, Mark::Pill("x".into()))], vec![Block::Paragraph]);
     let unwound = catch_unwind(AssertUnwindSafe(|| {
         single.to_html_with_images(|_, _| -> Option<HtmlImage> { panic!("boom") })
     }))
