@@ -8,20 +8,20 @@
 //! on native Metal, so averaging runs in hardware-decoded linear space — [`MipmapGenerator`]
 //! encodes cached bilinear fullscreen-triangle render passes across every array layer and mip.
 
+mod cache;
+
+pub(crate) use cache::DeviceMipmapCache;
+
 use std::error::Error;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use cache::DownsampleCore;
 
 use crate::{
-    AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
-    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, Color,
-    ColorTargetState, ColorWrites, CommandEncoder, Device, DeviceKey, Features, FilterMode,
-    FragmentState, LoadOp, MipmapFilterMode, Operations, PipelineLayout, PipelineLayoutDescriptor,
-    RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor,
-    Sampler, SamplerBindingType, SamplerDescriptor, ShaderModule, ShaderModuleDescriptor,
-    ShaderSource, ShaderStages, StoreOp, Texture, TextureDimension, TextureFormat,
-    TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension,
-    VertexState,
+    BindGroup, BindGroupDescriptor, BindGroupEntry, BindingResource, Color, CommandEncoder, Device,
+    DeviceKey, Features, LoadOp, Operations, RenderPassColorAttachment, RenderPassDescriptor,
+    RenderPipeline, StoreOp, Texture, TextureDimension, TextureFormat, TextureUsages, TextureView,
+    TextureViewDescriptor, TextureViewDimension,
 };
 
 /// Minimum usages required by the render-pass bilinear downsample path.
@@ -327,107 +327,6 @@ pub(crate) fn select_strategy(
     Ok(Some(Strategy::RenderPass))
 }
 
-static NEXT_DOWNSAMPLE_CACHE_ID: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Debug)]
-struct DownsampleCache {
-    id: u64,
-    shader: ShaderModule,
-    sampler: Sampler,
-    bind_group_layout: BindGroupLayout,
-    pipeline_layout: PipelineLayout,
-    /// One pipeline per target format; a generator sees one or two formats, so a linear scan of
-    /// a small `Vec` beats SipHash-hashing `TextureFormat` on every lookup.
-    pipelines: Vec<(TextureFormat, RenderPipeline)>,
-}
-
-impl DownsampleCache {
-    fn new(device: &Device) -> Self {
-        let shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("rune_gpu mipmap downsample shader"),
-            source: ShaderSource::Wgsl(DOWNSAMPLE_WGSL.into()),
-        });
-        let sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("rune_gpu mipmap linear sampler"),
-            address_mode_u: AddressMode::ClampToEdge,
-            address_mode_v: AddressMode::ClampToEdge,
-            address_mode_w: AddressMode::ClampToEdge,
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            mipmap_filter: MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-        let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("rune_gpu mipmap bgl"),
-            entries: &[
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: true },
-                        view_dimension: TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("rune_gpu mipmap pipeline layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-        Self {
-            id: NEXT_DOWNSAMPLE_CACHE_ID.fetch_add(1, Ordering::Relaxed),
-            shader,
-            sampler,
-            bind_group_layout,
-            pipeline_layout,
-            pipelines: Vec::new(),
-        }
-    }
-
-    fn ensure_pipeline(&mut self, device: &Device, format: TextureFormat) {
-        if self.pipelines.iter().any(|(f, _)| *f == format) {
-            return;
-        }
-        let shader = &self.shader;
-        let layout = &self.pipeline_layout;
-        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("rune_gpu mipmap downsample pipeline"),
-            layout: Some(layout),
-            vertex: VertexState {
-                module: shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(FragmentState {
-                module: shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: ColorWrites::ALL,
-                })],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        self.pipelines.push((format, pipeline));
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MipmapChainKey {
     device: DeviceKey,
@@ -491,13 +390,14 @@ impl MipmapChain {
 /// Reusable, lazily initialized mip-chain generator covering both Rune's native Apple Metal
 /// backend and `wgpu` backends.
 ///
-/// Constructing a `MipmapGenerator` allocates no GPU resources. When every generated texture uses
-/// a linear format on Rune's native Metal backend, zero shaders or render pipelines are ever
-/// compiled.
+/// Constructing a `MipmapGenerator` allocates no GPU resources. Render-pass shader state and
+/// per-format pipelines are cached lazily on `device`, shared across generators and
+/// [`generate_mipmaps`] calls on the same logical device, and released on `Device::destroy` or when
+/// the last `Device` handle drops. When every generated texture uses a linear format on Rune's
+/// native Metal backend, zero shaders or render pipelines are ever compiled.
 #[derive(Debug)]
 pub struct MipmapGenerator {
     device: Device,
-    cache: Option<DownsampleCache>,
 }
 
 impl MipmapGenerator {
@@ -505,17 +405,14 @@ impl MipmapGenerator {
     #[must_use]
     pub fn new(device: &Device) -> Self {
         crate::register_effects_metallib();
-        Self {
-            device: device.clone(),
-            cache: None,
-        }
+        Self { device: device.clone() }
     }
 
-    /// Number of per-format render-pass downsample pipelines compiled so far (`0` when only the
-    /// native Metal blit fast path has been used).
+    /// Number of per-format render-pass downsample pipelines currently cached on this generator's
+    /// device (`0` when none have been compiled or only the native Metal blit fast path ran).
     #[must_use]
     pub fn cached_pipeline_count(&self) -> usize {
-        self.cache.as_ref().map_or(0, |c| c.pipelines.len())
+        self.device.mipmap_cache().pipeline_count()
     }
 
     /// Generates mip levels `1..texture.mip_level_count()` from mip 0 across every array layer or
@@ -594,53 +491,85 @@ impl MipmapGenerator {
                     if let Some(chain) = chain { chain.clear(); }
                     return Ok(());
                 }
-                // Reserve storage before initializing `DownsampleCache` so overflow/OOM fails cleanly.
-                let cached_storage = match (&chain, &self.cache) {
-                    (Some(chain), Some(cache)) if chain.matches(self.device.key(), cache.id, texture) => None,
+                // Reserve storage before initializing `DeviceMipmapCache` so overflow/OOM fails cleanly.
+                let cache_id = self.device.mipmap_cache().cache_id();
+                let cached_storage = match (&chain, cache_id) {
+                    (Some(chain), Some(id)) if chain.matches(self.device.key(), id, texture) => None,
                     (Some(_), _) => Some(reserve_chain_storage(layers, mips)?),
                     (None, _) => None,
                 };
-                let res = self.encode_render_pass(encoder, texture, chain, cached_storage);
-                if res.is_err() {
-                    // Drop `DownsampleCache` so a failed sampler or layout rebuilds on retry.
-                    self.cache = None;
-                }
-                res
+                self.encode_render_pass(encoder, texture, chain, cached_storage)
             }
         }
     }
 
-    fn encode_render_pass(&mut self, encoder: &mut CommandEncoder, texture: &Texture, chain: Option<&mut MipmapChain>, cached_storage: Option<ChainStorage>) -> Result<(), MipmapError> {
-        let format = texture.format();
-        let cache = self.cache.get_or_insert_with(|| DownsampleCache::new(&self.device));
-        cache.ensure_pipeline(&self.device, format);
-        let cache: &DownsampleCache = cache;
-        let Some((_, pipeline)) = cache.pipelines.iter().find(|(f, _)| *f == format) else {
-            return Err(MipmapError::UnsupportedFormat(format));
+    fn encode_render_pass(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        texture: &Texture,
+        chain: Option<&mut MipmapChain>,
+        cached_storage: Option<ChainStorage>,
+    ) -> Result<(), MipmapError> {
+        let (core, pipeline) = self.device.mipmap_cache().acquire(&self.device, texture.format());
+        // Re-check `chain` against the acquired generation in case the cache rotated concurrently.
+        let storage = match (&chain, cached_storage) {
+            (Some(chain), _) if chain.matches(self.device.key(), core.id, texture) => None,
+            (Some(_), Some(storage)) => Some(storage),
+            (Some(_), None) => Some(reserve_chain_storage(
+                texture.depth_or_array_layers(),
+                texture.mip_level_count(),
+            )?),
+            (None, _) => None,
         };
-        if let Some(chain) = chain {
-            if let Some(storage) = cached_storage {
-                // Drop stale handles first so peak live views/bind groups do not double.
-                chain.clear();
-                let key = MipmapChainKey::for_texture(self.device.key(), cache.id, texture);
-                chain.entry = Some(Box::new(build_chain(&self.device, cache, texture, key, storage)?));
-            }
-            if let Some(entry) = chain.entry.as_deref() {
-                encode_cached_chain(encoder, pipeline, entry);
-            }
-            return Ok(());
+        let res = encode_render_pass_with_core(
+            &self.device,
+            &core,
+            &pipeline,
+            encoder,
+            texture,
+            chain,
+            storage,
+        );
+        if res.is_err() {
+            // Clear only this generation so a failed sampler or layout rebuilds on retry without
+            // clobbering a newer healthy cache already installed by another thread.
+            self.device.mipmap_cache().clear_if_id(core.id);
         }
-        for layer in 0..texture.depth_or_array_layers() {
-            let mut prev_view = create_mip_view(texture, layer, 0)?;
-            for mip in 1..texture.mip_level_count() {
-                let dst_view = create_mip_view(texture, layer, mip)?;
-                let bind_group = create_downsample_bind_group(&self.device, cache, &prev_view)?;
-                encode_downsample_pass(encoder, pipeline, &bind_group, &dst_view);
-                prev_view = dst_view;
-            }
-        }
-        Ok(())
+        res
     }
+}
+
+fn encode_render_pass_with_core(
+    device: &Device,
+    core: &DownsampleCore,
+    pipeline: &RenderPipeline,
+    encoder: &mut CommandEncoder,
+    texture: &Texture,
+    chain: Option<&mut MipmapChain>,
+    storage: Option<ChainStorage>,
+) -> Result<(), MipmapError> {
+    if let Some(chain) = chain {
+        if let Some(storage) = storage {
+            // Drop stale handles first so peak live views/bind groups do not double.
+            chain.clear();
+            let key = MipmapChainKey::for_texture(device.key(), core.id, texture);
+            chain.entry = Some(Box::new(build_chain(device, core, texture, key, storage)?));
+        }
+        if let Some(entry) = chain.entry.as_deref() {
+            encode_cached_chain(encoder, pipeline, entry);
+        }
+        return Ok(());
+    }
+    for layer in 0..texture.depth_or_array_layers() {
+        let mut prev_view = create_mip_view(texture, layer, 0)?;
+        for mip in 1..texture.mip_level_count() {
+            let dst_view = create_mip_view(texture, layer, mip)?;
+            let bind_group = create_downsample_bind_group(device, core, &prev_view)?;
+            encode_downsample_pass(encoder, pipeline, &bind_group, &dst_view);
+            prev_view = dst_view;
+        }
+    }
+    Ok(())
 }
 
 type ChainStorage = (Vec<TextureView>, Vec<BindGroup>);
@@ -657,7 +586,7 @@ fn reserve_chain_storage(array_layers: u32, mip_level_count: u32) -> Result<Chai
     Ok((views, bind_groups))
 }
 
-fn build_chain(device: &Device, cache: &DownsampleCache, texture: &Texture, key: MipmapChainKey, (mut views, mut bind_groups): ChainStorage) -> Result<CachedMipmapChain, MipmapError> {
+fn build_chain(device: &Device, cache: &DownsampleCore, texture: &Texture, key: MipmapChainKey, (mut views, mut bind_groups): ChainStorage) -> Result<CachedMipmapChain, MipmapError> {
     for layer in 0..key.array_layers {
         let base = views.len();
         views.push(create_mip_view(texture, layer, 0)?);
@@ -699,7 +628,7 @@ fn create_mip_view(texture: &Texture, layer: u32, mip: u32) -> Result<TextureVie
     if view_is_valid(&view) { Ok(view) } else { Err(MipmapError::InvalidTexture) }
 }
 
-fn create_downsample_bind_group(device: &Device, cache: &DownsampleCache, src_view: &TextureView) -> Result<BindGroup, MipmapError> {
+fn create_downsample_bind_group(device: &Device, cache: &DownsampleCore, src_view: &TextureView) -> Result<BindGroup, MipmapError> {
     let group = device.create_bind_group(&BindGroupDescriptor {
         label: Some("rune_gpu mipmap bg"),
         layout: &cache.bind_group_layout,
@@ -736,9 +665,10 @@ fn encode_downsample_pass(
 /// array layer or cube face (and depth slice for 3D textures on native Metal).
 ///
 /// On Rune's native Metal backend with linear filterable color-renderable formats, this encodes a
-/// single `generateMipmapsForTexture:` blit with zero pipeline allocation. For repeated per-frame
-/// generation on `wgpu` backends (or sRGB textures), reuse a [`MipmapGenerator`] to cache
-/// per-format downsample pipelines.
+/// single `generateMipmapsForTexture:` blit with zero pipeline allocation. On the render-pass path,
+/// compiled shader state and per-format pipelines are cached on `device` across calls; use
+/// [`MipmapGenerator::generate_cached`] with a [`MipmapChain`] to also reuse per-texture views and
+/// bind groups.
 pub fn generate_mipmaps(
     device: &Device,
     encoder: &mut CommandEncoder,
@@ -880,12 +810,13 @@ mod chain_tests {
     #[test]
     fn generate_cached_rejects_invalid_handles_and_recovers() {
         use super::{
-            BindGroup, MipmapError, MipmapGenerator, RENDER_DOWNSAMPLE_USAGES, Sampler,
+            BindGroup, MipmapError, MipmapGenerator, RENDER_DOWNSAMPLE_USAGES,
             bind_group_is_valid, texture_is_valid, view_is_valid,
         };
         use crate::{
             CommandEncoderDescriptor, DeviceDescriptor, ErrorFilter, Extent3d, Instance,
-            InstanceDescriptor, RequestAdapterOptions, TextureDescriptor, TextureViewDescriptor,
+            InstanceDescriptor, RequestAdapterOptions, Sampler, TextureDescriptor,
+            TextureViewDescriptor,
         };
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -930,7 +861,7 @@ mod chain_tests {
         let mut chain = MipmapChain::default();
         let mut fresh = MipmapGenerator::new(&device);
         assert_eq!(fresh.generate_cached(&mut enc, &inv_tex, &mut chain), Err(MipmapError::InvalidTexture));
-        assert!(fresh.cache.is_none() && chain.is_empty());
+        assert!(device.mipmap_cache().cache_id().is_none() && chain.is_empty());
         assert_eq!(fresh.generate(&mut enc, &inv_tex), Err(MipmapError::InvalidTexture));
 
         // Invalid single-mip textures also fail with `InvalidTexture` instead of returning `Ok(())`.
@@ -948,28 +879,23 @@ mod chain_tests {
         assert_eq!(fresh.generate_cached(&mut enc, &good_tex, &mut chain), Ok(()));
         assert!(!chain.is_empty());
         assert_eq!(fresh.generate_cached(&mut enc, &inv_tex, &mut chain), Err(MipmapError::InvalidTexture));
-        assert!(chain.is_empty() && fresh.cache.is_some());
+        assert!(chain.is_empty() && device.mipmap_cache().cache_id().is_some());
         assert_eq!(fresh.generate_cached(&mut enc, &good_tex, &mut chain), Ok(()));
         assert_eq!(fresh.generate_cached(&mut enc, &inv_single, &mut chain), Err(MipmapError::InvalidTexture));
-        assert!(chain.is_empty() && fresh.cache.is_some());
+        assert!(chain.is_empty() && device.mipmap_cache().cache_id().is_some());
         assert_eq!(fresh.generate_cached(&mut enc, &good_tex, &mut chain), Ok(()));
         assert!(!chain.is_empty());
 
         // Simulate mid-build bind-group failure via an invalid sampler: both `chain` and
-        // `DownsampleCache` clear so the next retry recovers without manual repair.
-        let bad_cache_id = super::NEXT_DOWNSAMPLE_CACHE_ID.fetch_add(1, super::Ordering::Relaxed);
-        {
-            let cache = fresh.cache.as_mut().expect("cache");
-            cache.id = bad_cache_id;
-            cache.sampler = inv_sampler;
-        }
+        // `DeviceMipmapCache` clear so the next retry recovers without manual repair.
+        let bad_cache_id = device.mipmap_cache().replace_sampler_for_test(inv_sampler);
         assert_eq!(fresh.generate_cached(&mut enc, &good_tex, &mut chain), Err(MipmapError::InvalidTexture));
-        assert!(chain.is_empty() && fresh.cache.is_none());
+        assert!(chain.is_empty() && device.mipmap_cache().cache_id().is_none());
         assert_eq!(fresh.generate_cached(&mut enc, &good_tex, &mut chain), Ok(()));
-        assert!(!chain.is_empty() && fresh.cache.as_ref().is_some_and(|c| c.id != bad_cache_id));
+        assert!(!chain.is_empty() && device.mipmap_cache().cache_id().is_some_and(|id| id != bad_cache_id));
 
         // Poisoned view or bind group inside an existing entry is rejected and rebuilt.
-        let cache_id = fresh.cache.as_ref().expect("cache").id;
+        let cache_id = device.mipmap_cache().cache_id().expect("cache");
         chain.entry.as_deref_mut().expect("cached").views[1] = inv_view;
         assert!(!chain.matches(device.key(), cache_id, &good_tex));
         assert_eq!(fresh.generate_cached(&mut enc, &good_tex, &mut chain), Ok(()));
@@ -1064,15 +990,25 @@ mod chain_tests {
         assert_ne!(second_view, first_view);
         assert_eq!(second_view.texture(), &tex_b);
 
-        // New generator on the same device has a distinct downsample cache id and rebuilds.
+        // New generator on the same device shares the device cache id and reuses the chain.
         let mut gen_b = MipmapGenerator::new(&d1);
         {
             let mut enc = d1.create_command_encoder(&CommandEncoderDescriptor::default());
             assert_eq!(gen_b.generate_cached(&mut enc, &tex_b, &mut chain), Ok(()));
         }
-        let entry_b = chain.entry.as_deref().expect("rebuilt for new cache");
-        assert_ne!(entry_b.key.cache_id, cache_id_a);
-        assert_ne!(entry_b.views[0], second_view);
+        let entry_b = chain.entry.as_deref().expect("reused for shared device cache");
+        assert_eq!(entry_b.key.cache_id, cache_id_a);
+        assert_eq!(entry_b.views[0], second_view);
+
+        // Clearing the device cache assigns a new cache id on rebuild and invalidates the chain.
+        d1.mipmap_cache().clear();
+        {
+            let mut enc = d1.create_command_encoder(&CommandEncoderDescriptor::default());
+            assert_eq!(gen_b.generate_cached(&mut enc, &tex_b, &mut chain), Ok(()));
+        }
+        let entry_c = chain.entry.as_deref().expect("rebuilt after cache clear");
+        assert_ne!(entry_c.key.cache_id, cache_id_a);
+        assert_ne!(entry_c.views[0], second_view);
 
         // Distinct device invalidates and rebuilds.
         let d2 = open_noop();
@@ -1102,14 +1038,23 @@ mod chain_tests {
             assert_eq!(gen_a.generate(&mut enc, &tex_a), Ok(()));
         }
         assert!(chain.is_empty());
-        // Reservation failure leaves `DownsampleCache` uninitialized and chain empty.
-        let huge = make_tex(&d1, u32::MAX, u32::MAX, TextureFormat::Rgba8Unorm, RENDER_DOWNSAMPLE_USAGES);
-        let mut fresh = MipmapGenerator::new(&d1);
+        // Reservation failure leaves a fresh device cache empty and a warm device cache intact.
+        let d3 = open_noop();
+        let huge_d3 = make_tex(&d3, u32::MAX, u32::MAX, TextureFormat::Rgba8Unorm, RENDER_DOWNSAMPLE_USAGES);
+        let mut fresh = MipmapGenerator::new(&d3);
+        {
+            let mut enc = d3.create_command_encoder(&CommandEncoderDescriptor::default());
+            assert_eq!(fresh.generate_cached(&mut enc, &huge_d3, &mut chain), Err(MipmapError::InvalidTexture));
+        }
+        assert!(d3.mipmap_cache().cache_id().is_none() && fresh.cached_pipeline_count() == 0 && chain.is_empty());
+        let huge_d1 = make_tex(&d1, u32::MAX, u32::MAX, TextureFormat::Rgba8Unorm, RENDER_DOWNSAMPLE_USAGES);
+        let mut on_warm = MipmapGenerator::new(&d1);
         {
             let mut enc = d1.create_command_encoder(&CommandEncoderDescriptor::default());
-            assert_eq!(fresh.generate_cached(&mut enc, &huge, &mut chain), Err(MipmapError::InvalidTexture));
+            assert_eq!(on_warm.generate_cached(&mut enc, &huge_d1, &mut chain), Err(MipmapError::InvalidTexture));
         }
-        assert!(fresh.cache.is_none() && fresh.cached_pipeline_count() == 0 && chain.is_empty());
+        assert_eq!(on_warm.cached_pipeline_count(), 1);
+        assert!(chain.is_empty());
         drop((first_view, second_view));
         #[cfg(feature = "test-gpu-counters")]
         {

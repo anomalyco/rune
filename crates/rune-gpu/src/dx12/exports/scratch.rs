@@ -29,6 +29,7 @@ impl ExportsEncoderSlot {
 #[derive(Default)]
 pub(super) struct ExportsScratchPool {
     items: Mutex<Vec<Arc<ExportsEncoderSlot>>>,
+    pub(super) mipmap_cache: crate::mipmap::DeviceMipmapCache,
 }
 
 impl ExportsScratchPool {
@@ -72,6 +73,7 @@ impl ExportsScratchPool {
             core::mem::take(&mut *items)
         };
         drop(drained);
+        self.mipmap_cache.clear();
     }
 
     #[cfg(test)]
