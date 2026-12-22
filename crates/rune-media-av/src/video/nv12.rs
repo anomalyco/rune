@@ -263,6 +263,71 @@ impl Nv12Luts {
         }
         Self { y, r_cr: r_cr_lut, g_cb: g_cb_lut, g_cr: g_cr_lut, b_cb: b_cb_lut }
     }
+
+    #[inline]
+    fn decode_chroma(&self, cb: u8, cr: u8) -> [f32; 3] {
+        [self.r_cr[usize::from(cr)], self.g_cb[usize::from(cb)] + self.g_cr[usize::from(cr)], self.b_cb[usize::from(cb)]]
+    }
+
+    #[inline]
+    fn encode_ycbcr(&self, plan: TransferPlan, y: u8, [r, g, b]: [f32; 3]) -> [u8; 4] {
+        let yv = self.y[usize::from(y)];
+        let [er, eg, eb] = plan.encode_rgb([yv + r, yv + g, yv + b]);
+        [er, eg, eb, 255]
+    }
+}
+
+/// Reusable NV12 -> upright (`Orient::UP`) sRGB RGBA8 row-strip decoder that builds
+/// `TransferPlan` and `Nv12Luts` once across repeated strips.
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
+pub(crate) struct Nv12RowDecoder {
+    plan: TransferPlan,
+    luts: Nv12Luts,
+}
+
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
+impl Nv12RowDecoder {
+    pub(crate) fn new(color: crate::native_surface::ColorInfo, limited: bool) -> Self {
+        let (kr, kb) = matrix_kr_kb(color.matrix);
+        Self { plan: TransferPlan::new(color.transfer, color.gamut), luts: Nv12Luts::new(kr, kb, limited) }
+    }
+
+    /// Decodes `rows` strided NV12 rows into `out` (reusing its capacity) as opaque sRGB RGBA8.
+    /// Row `r` pairs with chroma row `r / 2`, so multi-row strips must start on an even source
+    /// row; single-row strips (`rows == 1`) may start on any row with its matching chroma row.
+    pub(crate) fn decode_strided_rows_up(
+        &self, luma: &[u8], luma_stride: usize, chroma: &[u8], chroma_stride: usize,
+        width: usize, rows: usize, out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        out.clear();
+        if width == 0 || rows == 0 {
+            return Ok(());
+        }
+        let uv_row = width.div_ceil(2).checked_mul(2).ok_or("NV12 chroma row size overflow")?;
+        let y_need = (rows - 1).checked_mul(luma_stride).and_then(|o| o.checked_add(width))
+            .ok_or("NV12 luma buffer size overflow")?;
+        let uv_need = (rows.div_ceil(2) - 1).checked_mul(chroma_stride).and_then(|o| o.checked_add(uv_row))
+            .ok_or("NV12 chroma buffer size overflow")?;
+        if luma_stride < width || chroma_stride < uv_row || luma.len() < y_need || chroma.len() < uv_need {
+            return Err("decoded NV12 buffer is truncated".into());
+        }
+        let out_len = width.checked_mul(rows).and_then(|px| px.checked_mul(4))
+            .ok_or("decoded RGBA frame dimensions overflow")?;
+        out.try_reserve_exact(out_len).map_err(|_| "decoded RGBA frame allocation failed")?;
+        let mut batch = PixelBatch::new();
+        for r in 0..rows {
+            let (y_off, uv_off) = (r * luma_stride, (r / 2) * chroma_stride);
+            let chroma_pairs = chroma[uv_off..uv_off + uv_row].as_chunks::<2>().0;
+            for (y_pair, &[cb_u8, cr_u8]) in luma[y_off..y_off + width].chunks(2).zip(chroma_pairs) {
+                let offsets = self.luts.decode_chroma(cb_u8, cr_u8);
+                for &y_u8 in y_pair {
+                    batch.push(out, self.luts.encode_ycbcr(self.plan, y_u8, offsets));
+                }
+            }
+        }
+        batch.flush(out);
+        Ok(())
+    }
 }
 
 fn alloc_rgba_out(uw: usize, uh: usize) -> Result<Vec<u8>, String> {
@@ -372,16 +437,6 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
             let limited = frame.format == Format::Nv12Video;
             let (kr, kb) = matrix_kr_kb(frame.color.matrix);
             let luts = Nv12Luts::new(kr, kb, limited);
-            let decode_chroma = |cb_u8: u8, cr_u8: u8| -> [f32; 3] {
-                let (cb, cr) = (usize::from(cb_u8), usize::from(cr_u8));
-                [luts.r_cr[cr], luts.g_cb[cb] + luts.g_cr[cr], luts.b_cb[cb]]
-            };
-            let encode_ycbcr = |y_u8: u8, [r_off, g_off, b_off]: [f32; 3]| -> [u8; 4] {
-                let yv = luts.y[usize::from(y_u8)];
-                let [er, eg, eb] = plan.encode_rgb([yv + r_off, yv + g_off, yv + b_off]);
-                [er, eg, eb, 255]
-            };
-
             let chroma_pairs = chroma.as_chunks::<2>().0;
             let mut out = alloc_rgba_out(uw, uh)?;
             if orient == Orient::UP {
@@ -389,9 +444,9 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
                 for (y, luma_row) in luma.chunks_exact(bw).enumerate() {
                     let chroma_row = &chroma_pairs[(y / 2) * chroma_w..(y / 2 + 1) * chroma_w];
                     for (y_pair, &[cb_u8, cr_u8]) in luma_row.chunks(2).zip(chroma_row) {
-                        let offsets = decode_chroma(cb_u8, cr_u8);
+                        let offsets = luts.decode_chroma(cb_u8, cr_u8);
                         for &y_u8 in y_pair {
-                            batch.push(&mut out, encode_ycbcr(y_u8, offsets));
+                            batch.push(&mut out, luts.encode_ycbcr(plan, y_u8, offsets));
                         }
                     }
                 }
@@ -399,7 +454,7 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
             } else {
                 write_oriented(&mut out, orient, bw, bh, |sx, sy| {
                     let [cb_u8, cr_u8] = chroma_pairs[(sy / 2) * chroma_w + (sx / 2)];
-                    encode_ycbcr(luma[sy * bw + sx], decode_chroma(cb_u8, cr_u8))
+                    luts.encode_ycbcr(plan, luma[sy * bw + sx], luts.decode_chroma(cb_u8, cr_u8))
                 })?;
             }
             debug_assert_eq!(out.len(), uw * uh * 4);

@@ -151,6 +151,23 @@ struct Slot {
     value: u64,
 }
 
+/// Minimum `upload_scratch` capacity kept before hysteresis shrinking kicks in.
+const UPLOAD_SCRATCH_MIN_CAP: usize = 256 * 1024;
+
+/// Packs separate NV12 luma (`y`) and interleaved chroma (`uv`) planes into `scratch` as one
+/// contiguous `[Y | UV]` block, reusing capacity and shrinking only when capacity exceeds
+/// `max(need * 2, 256 KiB)`.
+fn pack_nv12_into(scratch: &mut Vec<u8>, y: &[u8], uv: &[u8]) {
+    let need = y.len().saturating_add(uv.len());
+    scratch.clear();
+    if scratch.capacity() > need.saturating_mul(2).max(UPLOAD_SCRATCH_MIN_CAP) {
+        scratch.shrink_to(need);
+    }
+    scratch.reserve(need);
+    scratch.extend_from_slice(y);
+    scratch.extend_from_slice(uv);
+}
+
 /// A player's shared NV12 textures, the size of its pictures.
 pub(super) struct Ring {
     device: Arc<Device>,
@@ -159,6 +176,8 @@ pub(super) struct Ring {
     ready: ID3D11Fence,
     value: u64,
     crop: (u32, u32, u32, u32),
+    /// Reusable `[Y | UV]` staging buffer for synchronous software-decoded `UpdateSubresource` uploads.
+    upload_scratch: Vec<u8>,
 }
 
 impl Ring {
@@ -188,7 +207,15 @@ impl Ring {
         let release: ID3D12Fence = unsafe { device.d3d12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
             .map_err(|e| hr_err_cold("fence", &e))?;
         let fences = Arc::new(VideoFences { ready: shared.d3d12, release });
-        Ok(Self { device, slots: Vec::with_capacity(RING), fences, ready: shared.d3d11, value: 0, crop: picture.crop })
+        Ok(Self {
+            device,
+            slots: Vec::with_capacity(RING),
+            fences,
+            ready: shared.d3d11,
+            value: 0,
+            crop: picture.crop,
+            upload_scratch: Vec::new(),
+        })
     }
 
     /// Whether a picture could be written now: a slot is free, or there's room for another.
@@ -248,14 +275,13 @@ impl Ring {
     pub(super) fn upload(&mut self, i: usize, frame: &crate::native_surface::ByteFrame) -> Result<(Arc<DecodedPlanes>, u64), String> {
         let w = frame.width as usize;
         // D3D11 takes an NV12 subresource as one block: the chroma rows follow the luma rows.
-        let mut packed = Vec::with_capacity(frame.planes[0].len() + frame.planes[1].len());
-        packed.extend_from_slice(&frame.planes[0]);
-        packed.extend_from_slice(&frame.planes[1]);
+        pack_nv12_into(&mut self.upload_scratch, &frame.planes[0], &frame.planes[1]);
         let next = self.value + 1;
         let slot = &mut self.slots[i];
         let ctx = lock(&self.device.context);
-        // SAFETY: `packed` holds `height * 1.5` rows of `w` bytes, the texture's layout.
-        unsafe { ctx.UpdateSubresource(&slot.texture, 0, None, packed.as_ptr().cast(), w as u32, 0) };
+        // SAFETY: `self.upload_scratch` holds `height * 1.5` rows of `w` bytes (the texture's
+        // layout), and `UpdateSubresource` consumes it synchronously before returning.
+        unsafe { ctx.UpdateSubresource(&slot.texture, 0, None, self.upload_scratch.as_ptr().cast(), w as u32, 0) };
         // SAFETY: a signal after the upload on the immediate context; only advance and flush once
         // queued so D3D12 never waits on an unsignaled fence value.
         let signaled = unsafe { ctx.Signal(&self.ready, next) };

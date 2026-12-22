@@ -397,8 +397,8 @@ fn resample_row_linear(
     }
 }
 
-/// Streams NV12 luma (`R8`) and interleaved chroma (`RG8`) 1–2 source rows at a time through
-/// `nv12::byte_frame_to_rgba`, decodes sRGB to linear light via a 256-entry LUT, area-averages
+/// Streams NV12 luma (`R8`) and interleaved chroma (`RG8`) 1–2 source rows at a time through a
+/// reused `nv12::Nv12RowDecoder`, decodes sRGB to linear light via a 256-entry LUT, area-averages
 /// into a single-row `f64` accumulator, and encodes each finished thumbnail row directly into its
 /// oriented upright sRGB RGBA8 position.
 ///
@@ -459,14 +459,11 @@ fn downsample_nv12_to_rgba(
     // 1 row for wider frames such as 8K or odd trailing rows).
     let max_strip_rows = if sw <= 4096 { 2 } else { 1 };
     let rgba_row_bytes = sw.checked_mul(4).ok_or("NV12 row RGBA size overflow")?;
-    let mut strip_frame = ByteFrame {
-        width: src_w,
-        height: 1,
-        format,
-        color,
-        planes: [Vec::with_capacity(sw * max_strip_rows), Vec::with_capacity(uv_row_bytes)],
-    };
+    let decoder = nv12::Nv12RowDecoder::new(color, format == Format::Nv12Video);
     let mut strip_rgba: Vec<u8> = Vec::new();
+    strip_rgba
+        .try_reserve_exact(rgba_row_bytes * max_strip_rows.min(sh))
+        .map_err(|_| "NV12 strip RGBA allocation failed")?;
     let mut strip_start = usize::MAX;
     let mut strip_len = 0usize;
 
@@ -491,17 +488,16 @@ fn downsample_nv12_to_rgba(
                     } else {
                         1
                     };
-                    strip_frame.height = rows as u32;
-                    strip_frame.planes[0].clear();
-                    for r in 0..rows {
-                        let y_off = (sy + r) * luma_stride;
-                        strip_frame.planes[0].extend_from_slice(&luma[y_off..y_off + sw]);
-                    }
-                    let uv_off = (sy / 2) * chroma_stride;
-                    strip_frame.planes[1].clear();
-                    strip_frame.planes[1].extend_from_slice(&chroma[uv_off..uv_off + uv_row_bytes]);
-                    let (_, _, decoded) = nv12::byte_frame_to_rgba(&strip_frame, Orient::UP)?;
-                    strip_rgba = decoded;
+                    // `rows == 2` only occurs on even `sy`, so both rows share chroma row `sy / 2`.
+                    decoder.decode_strided_rows_up(
+                        &luma[sy * luma_stride..],
+                        luma_stride,
+                        &chroma[(sy / 2) * chroma_stride..],
+                        chroma_stride,
+                        sw,
+                        rows,
+                        &mut strip_rgba,
+                    )?;
                     strip_start = sy;
                     strip_len = rows;
                 }
