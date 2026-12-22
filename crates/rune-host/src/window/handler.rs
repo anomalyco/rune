@@ -362,11 +362,32 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 #[cfg(target_os = "windows")]
                 WakeEvent::SessionRevalidate => {
                     if crate::platform::win32::session_lock::take_revalidate_pending() {
+                        let inactive = crate::platform::win32::session_lock::is_session_inactive();
                         for host in this.hosts.iter_mut().flatten() {
-                            if let Some(window_host) = host.as_inspect_host() {
-                                window_host.revalidate_surface();
+                            if let Some(window_host) = host.as_inspect_host()
+                                && !window_host.life.finished()
+                            {
+                                window_host.in_turn(|h| {
+                                    if !inactive {
+                                        h.revalidate_surface();
+                                        h.look_stale();
+                                    }
+                                    h.look_and_flush_rest(event_loop);
+                                    if !inactive && let Some(w) = h.win.as_mut() {
+                                        let event = if h.life.shown() && h.life.covered() && !w.minimized() {
+                                            crate::window::win32::covered_draw::CoveredDrawEvent::Resume(crate::time::now())
+                                        } else {
+                                            crate::window::win32::covered_draw::CoveredDrawEvent::Drawn
+                                        };
+                                        w.covered_draw = w.covered_draw.step(event);
+                                    }
+                                });
+                            }
+                            if event_loop.exiting() {
+                                break;
                             }
                         }
+                        this.cleanup(event_loop);
                     }
                     return;
                 }

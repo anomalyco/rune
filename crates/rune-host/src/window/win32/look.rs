@@ -87,6 +87,11 @@ impl crate::window::host::Host {
         let Some(w) = self.win.as_mut() else { return };
         if w.minimized() { return; }
         let now = crate::time::now();
+        if crate::platform::win32::session_lock::is_session_inactive() {
+            w.covered_draw = w.covered_draw.step(super::covered_draw::CoveredDrawEvent::Defer);
+            self.look_found(false, false, now);
+            return;
+        }
         let (look, effect) = w.native.look.step(LookEvent::Frame { now });
         w.native.look = look;
         if effect == LookEffect::None { return; }
@@ -109,6 +114,9 @@ impl crate::window::host::Host {
     fn look_found(&mut self, seen: bool, moving: bool, now: Instant) {
         let Some(w) = self.win.as_mut() else { return };
         w.native.look = w.native.look.step(LookEvent::Found { seen, moving, now }).0;
+        if seen && !self.life.covered() {
+            w.covered_draw = w.covered_draw.step(super::covered_draw::CoveredDrawEvent::Drawn);
+        }
         if self.life.covered_by(crate::window::state::Cover::Windows) != seen { return; }
         // Covered mid-move: land, so the window comes back at its new place.
         if !seen { self.land_frame(); self.land_opacity_if_occluded(); }

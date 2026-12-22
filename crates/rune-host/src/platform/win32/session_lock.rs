@@ -31,6 +31,7 @@ const THIS_SESSION: u32 = 0;
 #[doc(hidden)] pub type Unregister = unsafe extern "system" fn(HWND) -> i32;
 
 static EXPORTS: OnceLock<Option<(Register, Unregister)>> = OnceLock::new();
+static SESSION_INACTIVE: AtomicBool = AtomicBool::new(false);
 static REVALIDATE_PENDING: AtomicBool = AtomicBool::new(false);
 static REVALIDATE_WAKER: Mutex<Option<crate::Waker>> = Mutex::new(None);
 
@@ -70,9 +71,16 @@ impl SessionChange {
 }
 
 /// Registers the event-loop waker that delivers `WakeEvent::SessionRevalidate` when
-/// `WM_WTSSESSION_CHANGE` signals a console/RDP attach or desktop unlock. Performs zero OS calls.
+/// `WM_WTSSESSION_CHANGE` changes session activity (lock/unlock or console/RDP detach/attach).
+/// Performs zero OS calls.
 #[doc(hidden)] pub fn set_revalidate_waker(waker: crate::Waker) {
     *REVALIDATE_WAKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(waker);
+}
+
+/// Whether the Windows session is currently locked or detached
+/// (`WTS_SESSION_LOCK`, `WTS_CONSOLE_DISCONNECT`, or `WTS_REMOTE_DISCONNECT`).
+pub(crate) fn is_session_inactive() -> bool {
+    SESSION_INACTIVE.load(Ordering::Acquire)
 }
 
 /// Consumes a coalesced pending session-revalidation wake.
@@ -175,7 +183,9 @@ fn on_session_change(_hwnd: isize, wparam: usize) {
             if matches!(change, SessionChange::Attached | SessionChange::Detached) {
                 crate::window::shell_hooks::system_material_windows_notify_wm_setting_change();
             }
-            if change.should_revalidate_surface() {
+            let inactive = matches!(change, SessionChange::Locked | SessionChange::Detached);
+            let changed = SESSION_INACTIVE.swap(inactive, Ordering::AcqRel) != inactive;
+            if changed || change.should_revalidate_surface() {
                 notify_session_revalidate();
             }
         }

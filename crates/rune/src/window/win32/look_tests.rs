@@ -77,3 +77,56 @@ fn covered_look_backs_off_and_stale_resets_wait() {
     assert_eq!(seen.step(LookEvent::Frame { now: t3 + FRESH / 2 }).1, LookEffect::None);
     assert_eq!(seen.step(LookEvent::Frame { now: t3 + FRESH }).1, LookEffect::Look);
 }
+
+#[test]
+fn covered_draw_defers_while_session_inactive_and_resumes_on_unlock() {
+    use std::time::Duration;
+    use crate::window::win32::covered_draw::{CoveredDraw, CoveredDrawEvent};
+
+    let t0 = crate::time::now();
+    let t1 = t0 + Duration::from_secs(1);
+    let t2 = t1 + Duration::from_secs(10);
+
+    // Owed -> lock -> Deferred (no deadline) -> unlock while still covered -> Owed.
+    let owed = CoveredDraw::Current.step(CoveredDrawEvent::Asked(t0));
+    assert!(owed.deadline().is_some());
+    let deferred = owed.step(CoveredDrawEvent::Defer);
+    assert_eq!(deferred, CoveredDraw::Deferred);
+    assert_eq!(deferred.deadline(), None);
+    assert!(!deferred.drawing());
+    assert_eq!(deferred.step(CoveredDrawEvent::Due), CoveredDraw::Deferred);
+    let resumed = deferred.step(CoveredDrawEvent::Resume(t2));
+    assert_eq!(resumed, CoveredDraw::Current.step(CoveredDrawEvent::Asked(t2)));
+    assert!(resumed.deadline().is_some());
+
+    // Drawing -> lock -> Deferred (no deadline, not drawing) -> unlock uncovered -> Current.
+    let drawing = owed.step(CoveredDrawEvent::Due);
+    assert!(drawing.drawing());
+    let deferred_drawing = drawing.step(CoveredDrawEvent::Defer);
+    assert_eq!(deferred_drawing, CoveredDraw::Deferred);
+    assert_eq!(deferred_drawing.deadline(), None);
+    assert!(!deferred_drawing.drawing());
+    assert_eq!(deferred_drawing.step(CoveredDrawEvent::Drawn), CoveredDraw::Current);
+
+    // Current -> Asked while locked (Asked + Defer) -> Deferred -> unlock still covered -> Owed.
+    let asked_locked = CoveredDraw::Current
+        .step(CoveredDrawEvent::Asked(t1))
+        .step(CoveredDrawEvent::Defer);
+    assert_eq!(asked_locked, CoveredDraw::Deferred);
+    assert_eq!(asked_locked.deadline(), None);
+    let resumed_locked = asked_locked.step(CoveredDrawEvent::Resume(t2));
+    assert_eq!(resumed_locked, CoveredDraw::Current.step(CoveredDrawEvent::Asked(t2)));
+    assert!(resumed_locked.deadline().is_some());
+
+    // Current with no owed frame stays Current across lock/unlock (no spurious draw).
+    assert_eq!(CoveredDraw::Current.step(CoveredDrawEvent::Defer), CoveredDraw::Current);
+    assert_eq!(CoveredDraw::Current.step(CoveredDrawEvent::Resume(t2)), CoveredDraw::Current);
+
+    // Existing Owed deadline is preserved if Resume arrives without deferral (e.g. rapid lock/unlock).
+    assert_eq!(owed.step(CoveredDrawEvent::Resume(t2)), owed);
+    // An active-session Asked while Deferred promotes directly to Owed.
+    assert_eq!(
+        CoveredDraw::Deferred.step(CoveredDrawEvent::Asked(t2)),
+        CoveredDraw::Current.step(CoveredDrawEvent::Asked(t2)),
+    );
+}

@@ -239,11 +239,18 @@ impl Host {
         let shown = self.life.shown();
         l.first_frame.skipped(crate::time::now());
         // Covered by other windows, it still draws what changed, later (`CoveredDraw`).
+        // While the Windows session is locked or detached, retain repaint intent as `Deferred`
+        // without arming a wake timer until the session returns.
         #[cfg(target_os = "windows")]
         if shown && self.life.covered() && !l.minimized() {
-            l.covered_draw = l
+            let asked = l
                 .covered_draw
                 .step(CoveredDrawEvent::Asked(crate::time::now()));
+            l.covered_draw = if crate::platform::win32::session_lock::is_session_inactive() {
+                asked.step(CoveredDrawEvent::Defer)
+            } else {
+                asked
+            };
         }
         self.land_frame();
         self.land_opacity_if_occluded();
