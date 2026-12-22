@@ -101,7 +101,7 @@ impl NodePath {
         header
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[allow(unsafe_code)]
     #[doc(hidden)] pub fn as_str(&self) -> &str {
         let Some(ptr) = self.0 else {
@@ -255,7 +255,7 @@ impl Borrow<str> for NodePath {
 }
 
 impl PartialEq for NodePath {
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[allow(unsafe_code)]
     fn eq(&self, other: &Self) -> bool {
         if self.0 == other.0 {

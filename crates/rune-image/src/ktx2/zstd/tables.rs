@@ -578,7 +578,7 @@ impl<'a> RevBitReader<'a> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn refill_8(&mut self) {
         let chunk = &self.data[self.byte_pos - 8..self.byte_pos];
         let raw = u64::from_le_bytes([
@@ -611,7 +611,7 @@ impl<'a> RevBitReader<'a> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn read_bits(&mut self, n: u8) -> Result<u32, ImageError> {
         if n == 0 {
             return Ok(0);
@@ -653,7 +653,7 @@ impl<'a> RevBitReader<'a> {
         self.bits -= n_u32;
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn consume(&mut self, n: u8) -> Result<(), ImageError> {
         if n == 0 {
             return Ok(());

@@ -109,7 +109,7 @@ const fn axis_den(n: usize) -> usize {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn accum_px<const STRAIGHT: bool>(
     sum: &mut [f32; 3],
     sum_a: &mut u64,
@@ -139,7 +139,7 @@ fn accum_px<const STRAIGHT: bool>(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn sample_x<const STRAIGHT: bool, const X_TAPS: usize>(
     row: &[[u8; 4]],
     x: usize,
@@ -198,7 +198,7 @@ fn sample_x<const STRAIGHT: bool, const X_TAPS: usize>(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn emit_odd_row<const STRAIGHT: bool, const X_TAPS: usize, const Y_TAPS: usize>(
     layers: [(&[[u8; 4]], f32, u64); Y_TAPS],
     nw: usize,

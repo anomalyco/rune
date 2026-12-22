@@ -60,7 +60,7 @@ pub const fn unpack_spatial_id(v: f32) -> u16 {
 /// Decodes `(kind, spatial_id)` from `Instance::params[1]` in a single pass.
 ///
 /// Equivalent to `(Kind::from_f32(v), unpack_spatial_id(v))`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub const fn unpack_kind_spatial(v: f32) -> (Option<Kind>, u16) {
     let bits = v.to_bits();
     if (bits << 1) == 0 {

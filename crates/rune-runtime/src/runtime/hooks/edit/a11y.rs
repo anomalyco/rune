@@ -179,7 +179,7 @@ fn edit_a11y_cold() -> Option<&'static EditA11yHooks> {
     EDIT_A11Y_HOOK.get()
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn edit_a11y() -> Option<&'static EditA11yHooks> {
     #[cfg(feature = "text-edit")]
     {

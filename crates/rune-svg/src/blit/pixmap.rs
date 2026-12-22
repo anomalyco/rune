@@ -386,7 +386,7 @@ impl Pixmap {
 
 /// Visits each RGBA pixel pair in `dst_span`/`src_span`, skipping 4-pixel (16-byte) blocks whose
 /// source bytes are all zero (leaving `dst_span` unchanged for every `SrcOver`/blend mode).
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn for_each_nonzero_pair(
     dst_span: &mut [u8],
     src_span: &[u8],
