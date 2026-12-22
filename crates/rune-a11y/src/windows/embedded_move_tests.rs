@@ -249,7 +249,10 @@ fn seg_run(s: &str, starts_word_at_zero: bool) -> Node {
     let vis = s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s);
     let vis_len = lens.len() - usize::from(vis.len() != s.len());
     let mut ws = rune_text_types::segmenter::word_starts_for_lengths(vis, &lens[..vis_len]);
-    if starts_word_at_zero && vis.chars().next().is_some_and(|c| !c.is_whitespace()) {
+    if starts_word_at_zero
+        && rune_text_types::segmenter::first_segment_is_word(vis)
+        && ws.first() != Some(&0)
+    {
         ws.insert(0, 0);
     }
     let mut n = Node::new(Role::TextRun);
@@ -353,12 +356,33 @@ fn uia_word_navigation_skips_whitespace_with_real_word_starts() {
         ("  ab  ", &["  ab  ", "ab  ", ""]),
         ("ab\tcd", &["ab\tcd", "cd", ""]),
         ("ab\u{00A0}cd", &["ab\u{00A0}cd", "cd", ""]),
-        ("hello, world!", &["hello, world!", ", world!", "world!", "!", ""]),
+        ("Привет, мир", &["Привет, мир", "мир", ""]),
+        ("hello, world!", &["hello, world!", "world!", ""]),
+        ("a; b: c? d!", &["a; b: c? d!", "b: c? d!", "c? d!", "d!", ""]),
+        ("a - b – c — d", &["a - b – c — d", "b – c — d", "c — d", "d", ""]),
         ("foo.bar", &["foo.bar", ""]),
-        ("a(b)", &["a(b)", "(b)", "b)", ")", ""]),
+        ("1,000.50", &["1,000.50", ""]),
+        ("3.14", &["3.14", ""]),
+        ("can't", &["can't", ""]),
+        ("l'homme", &["l'homme", ""]),
+        ("well-known", &["well-known", "known", ""]),
+        ("src/main.rs", &["src/main.rs", "main.rs", ""]),
+        ("a(b)", &["a(b)", "b)", ""]),
+        ("(a) [b] {c}", &["(a) [b] {c}", "a) [b] {c}", "b] {c}", "c}", ""]),
+        ("\"hi\" 'yo' …", &["\"hi\" 'yo' …", "hi\" 'yo' …", "yo' …", ""]),
+        ("a/b\\c|d", &["a/b\\c|d", "b\\c|d", "c|d", "d", ""]),
         ("hi 👋 bye", &["hi 👋 bye", "👋 bye", "bye", ""]),
+        ("a 🇺🇸 b", &["a 🇺🇸 b", "🇺🇸 b", "b", ""]),
+        ("a 👨‍👩‍👧 b", &["a 👨‍👩‍👧 b", "👨‍👩‍👧 b", "b", ""]),
         ("你好世界", &["你好世界", "好世界", "世界", "界", ""]),
+        ("你好，世界。", &["你好，世界。", "好，世界。", "世界。", "界。", ""]),
+        ("「東京」、大阪！？『日本』", &["「東京」、大阪！？『日本』", "東京」、大阪！？『日本』", "京」、大阪！？『日本』", "大阪！？『日本』", "阪！？『日本』", "日本』", "本』", ""]),
+        ("カタカナ、テスト", &["カタカナ、テスト", "テスト", ""]),
+        ("مرحبا، عالم؛ كيف؟", &["مرحبا، عالم؛ كيف؟", "عالم؛ كيف؟", "كيف؟", ""]),
+        ("cafe\u{0301}, resume\u{0301}!", &["cafe\u{0301}, resume\u{0301}!", "resume\u{0301}!", ""]),
+        ("Hello, мир! 你好 123", &["Hello, мир! 你好 123", "мир! 你好 123", "你好 123", "好 123", "123", ""]),
         ("привет мир", &["привет мир", "мир", ""]),
+        ("---", &["---", ""]),
         ("   ", &["   ", ""]),
         ("\n", &["\n", ""]),
     ];
@@ -410,6 +434,46 @@ fn uia_word_navigation_skips_whitespace_with_real_word_starts() {
     let (fwd, bwd, _, _ctx) = word_tails(Role::Document, &lri_blank_runs);
     assert_eq!(fwd, ["ab\n\u{2066} \nef", "ef", ""]);
     assert_eq!(bwd, ["ef", "ab\n\u{2066} \nef"]);
+
+    // Paragraphs starting with punctuation (ASCII or Unicode) and punctuation-only paragraphs are skipped.
+    let punct_doc_runs = [
+        ("ab\n", false, false),
+        ("(hello)\n", false, false),
+        ("---\n", false, false),
+        (", мир\n", false, false),
+        ("\"quoted\"", false, false),
+    ];
+    let (fwd, bwd, _, _ctx) = word_tails(Role::Document, &punct_doc_runs);
+    assert_eq!(
+        fwd,
+        [
+            "ab\n(hello)\n---\n, мир\n\"quoted\"",
+            "hello)\n---\n, мир\n\"quoted\"",
+            "мир\n\"quoted\"",
+            "quoted\"",
+            "",
+        ]
+    );
+    assert_eq!(
+        bwd,
+        [
+            "quoted\"",
+            "мир\n\"quoted\"",
+            "hello)\n---\n, мир\n\"quoted\"",
+            "ab\n(hello)\n---\n, мир\n\"quoted\"",
+        ]
+    );
+
+    // Expanding words in "Привет, мир" groups the comma with "Привет" rather than announcing "," alone.
+    let (_, _, ru_doc, _ctx) = word_tails(Role::MultilineTextInput, &[("Привет, мир", false, false)]);
+    let ru = clone_r(&ru_doc);
+    set_ep(&ru, TextPatternRangeEndpoint_End, &ru_doc, TextPatternRangeEndpoint_Start);
+    expand_word(&ru);
+    assert_eq!(text_of(&ru), "Привет, ");
+    assert_eq!(move_unit(&ru, TextUnit_Word, 1), 1);
+    assert_eq!(text_of(&ru), "мир");
+    assert_eq!(move_unit(&ru, TextUnit_Word, -1), -1);
+    assert_eq!(text_of(&ru), "Привет, ");
 
     // ExpandToEnclosingUnit includes trailing space (matching Notepad / long_text), both at start
     // and when starting on the space itself, and Move on a non-degenerate range steps by words.
