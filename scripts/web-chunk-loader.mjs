@@ -29,12 +29,47 @@ export class SplitLoadError extends Error {
     }
 }
 
-function cloneOptionsWithoutMainBuffers(options) {
-    const receiver = Object.create(Object.getPrototypeOf(options));
-    for (const key of Reflect.ownKeys(options)) {
+function hasOwnBufferKey(obj) {
+    return Object.prototype.hasOwnProperty.call(obj, 'mainBytes')
+        || Object.prototype.hasOwnProperty.call(obj, 'mainModule');
+}
+
+function hasBufferKey(obj) {
+    let cur = obj;
+    while (cur !== null && cur !== Object.prototype && typeof cur === 'object') {
+        if (hasOwnBufferKey(cur)) return true;
+        cur = Object.getPrototypeOf(cur);
+    }
+    return false;
+}
+
+function copyDescriptorsWithoutMainBuffers(target, source) {
+    for (const key of Reflect.ownKeys(source)) {
         if (key === 'mainBytes' || key === 'mainModule') continue;
-        const desc = Object.getOwnPropertyDescriptor(options, key);
-        if (desc) Object.defineProperty(receiver, key, desc);
+        if (Object.prototype.hasOwnProperty.call(target, key)) continue;
+        const desc = Object.getOwnPropertyDescriptor(source, key);
+        if (desc) Object.defineProperty(target, key, desc);
+    }
+}
+
+function cloneOptionsWithoutMainBuffers(options) {
+    const chain = [];
+    let cur = Object.getPrototypeOf(options);
+    let inheritedBuffer = false;
+    while (cur !== null && cur !== Object.prototype) {
+        if (hasOwnBufferKey(cur)) inheritedBuffer = true;
+        chain.push(cur);
+        cur = Object.getPrototypeOf(cur);
+    }
+    if (!inheritedBuffer) {
+        const receiver = Object.create(Object.getPrototypeOf(options));
+        copyDescriptorsWithoutMainBuffers(receiver, options);
+        return receiver;
+    }
+    const receiver = Object.create(cur === null ? null : Object.prototype);
+    copyDescriptorsWithoutMainBuffers(receiver, options);
+    for (const proto of chain) {
+        copyDescriptorsWithoutMainBuffers(receiver, proto);
     }
     return receiver;
 }
@@ -454,13 +489,14 @@ export function createSplitLoader(options = {}) {
     const mainWasmUrlOpt = options.mainWasmUrl;
     const defaultExtraMainImports = options.extraMainImports;
     const defaultExtraImports = options.extraImports;
+    const initialMainBuildId = options.mainBuildId !== undefined ? (options.mainBuildId || null) : undefined;
     const initialMainModule = options.mainModule ?? null;
-    const initialMainBytes = options.mainBytes ?? null;
+    const initialMainBytes = (initialMainBuildId === undefined && initialMainModule === null)
+        ? (options.mainBytes ?? null)
+        : null;
     const verifyChunkOpt = typeof options.verifyChunk === 'function' ? options.verifyChunk : null;
     const verifyChunkReceiver = verifyChunkOpt
-        ? ((initialMainBytes !== null || initialMainModule !== null)
-            ? cloneOptionsWithoutMainBuffers(options)
-            : options)
+        ? (hasBufferKey(options) ? cloneOptionsWithoutMainBuffers(options) : options)
         : null;
     const initialPrefetchChunks = Array.isArray(options.prefetchChunks) ? options.prefetchChunks : null;
     const target = resolveGlobal(options);
@@ -477,10 +513,8 @@ export function createSplitLoader(options = {}) {
     let manifestIndexedFor = null;
     let mainImportObj = null;
     let mainModuleRef = initialMainModule;
-    let mainBytesRef = (options.mainBuildId !== undefined || initialMainModule !== null)
-        ? null
-        : initialMainBytes;
-    let mainBuildIdKnown = options.mainBuildId !== undefined ? (options.mainBuildId || null) : undefined;
+    let mainBytesRef = initialMainBytes;
+    let mainBuildIdKnown = initialMainBuildId;
     let mainBuildIdVerified = false;
     let mainWasmFetchPromise = null;
     let publishedBuildId = null;
@@ -543,15 +577,23 @@ export function createSplitLoader(options = {}) {
             if (typeof WebAssembly.Module?.customSections === 'function') {
                 mainBuildIdKnown = readBuildIdFromModule(mainModuleRef);
                 mainBuildIdVerified = false;
+            } else if (bindOptions?.mainBytes) {
+                mainBuildIdKnown = readBuildIdFromBytes(bindOptions.mainBytes);
+                mainBuildIdVerified = false;
+            } else if ('mainBuildId' in bindOptions) {
+                mainBuildIdKnown = bindOptions.mainBuildId || null;
+                mainBuildIdVerified = false;
             } else if (!sameModule || mainBuildIdKnown === undefined) {
-                mainBuildIdKnown = bindOptions?.mainBytes ? readBuildIdFromBytes(bindOptions.mainBytes) : null;
+                mainBuildIdKnown = null;
                 mainBuildIdVerified = false;
             }
         } else if (bindOptions?.mainBytes) {
-            mainBuildIdKnown = readBuildIdFromBytes(bindOptions.mainBytes);
+            mainModuleRef = null;
             mainBytesRef = null;
+            mainBuildIdKnown = readBuildIdFromBytes(bindOptions.mainBytes);
             mainBuildIdVerified = false;
         } else if (bindOptions && 'mainBuildId' in bindOptions) {
+            mainModuleRef = null;
             mainBytesRef = null;
             mainBuildIdKnown = bindOptions.mainBuildId || null;
             mainBuildIdVerified = false;

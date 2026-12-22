@@ -1826,3 +1826,168 @@ test('bindMain preserves compiled build_id without customSections on same module
         swapLoader.destroy();
     }
 });
+
+test('bindMain with mainBuildId or mainBytes clears mainModuleRef so rebinding old module without customSections rejects STALE', async () => {
+    const mainWasm = makeMainWasm(MAIN_BUILD_ID);
+    const chartsWasm = makeChartsChunkWasm();
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: { file: 'app_bg.wasm' },
+        shared: null,
+        chunks: [{ name: 'charts', file: 'charts.wasm', imports: ['main'], split_points: [] }],
+    };
+    const chartFetch = async () => ({
+        ok: true,
+        status: 200,
+        async arrayBuffer() {
+            return chartsWasm.buffer.slice(chartsWasm.byteOffset, chartsWasm.byteOffset + chartsWasm.byteLength);
+        },
+    });
+    const m1 = await WebAssembly.compile(mainWasm);
+    const e1 = { memory: new WebAssembly.Memory({ initial: 1 }) };
+    const e2 = { memory: new WebAssembly.Memory({ initial: 1 }) };
+
+    const origCustomSections = WebAssembly.Module.customSections;
+    Object.defineProperty(WebAssembly.Module, 'customSections', {
+        value: undefined,
+        configurable: true,
+        writable: true,
+    });
+    const loader = createSplitLoader({ global: {}, manifest, baseUrl: 'https://example.test/app', fetch: chartFetch });
+    try {
+        // 1. mainModule -> mainBuildId -> rebind same mainModule must NOT inherit newer mainBuildId.
+        loader.bindMain(e1, { mainModule: m1 });
+        loader.bindMain(e2, { mainBuildId: manifest.build_id });
+        loader.bindMain(e1, { mainModule: m1 });
+        await assert.rejects(
+            () => loader.load('charts'),
+            (err) => err instanceof SplitLoadError && err.code === 'STALE',
+        );
+
+        // 2. mainModule -> mainBytes -> rebind same mainModule must NOT inherit newer mainBytes build_id.
+        loader.reset();
+        loader.bindMain(e1, { mainModule: m1 });
+        loader.bindMain(e2, { mainBytes: mainWasm });
+        loader.bindMain(e1, { mainModule: m1 });
+        await assert.rejects(
+            () => loader.load('charts'),
+            (err) => err instanceof SplitLoadError && err.code === 'STALE',
+        );
+
+        // 3. Explicit mainBuildId or mainBytes alongside same mainModule still updates mainBuildIdKnown.
+        loader.reset();
+        loader.bindMain(e1, { mainModule: m1, mainBuildId: manifest.build_id });
+        const ok1 = await loader.load('charts');
+        assert.equal(ok1.buildId, MAIN_BUILD_ID);
+
+        loader.reset();
+        loader.bindMain(e1, { mainModule: m1, mainBytes: mainWasm });
+        const ok2 = await loader.load('charts');
+        assert.equal(ok2.buildId, MAIN_BUILD_ID);
+    } finally {
+        Object.defineProperty(WebAssembly.Module, 'customSections', {
+            value: origCustomSections,
+            configurable: true,
+            writable: true,
+        });
+        loader.destroy();
+    }
+});
+
+test('inherited mainBytes on options prototype is stripped for verifyChunk and mainBytes getter is read lazily', async () => {
+    const mainWasm = makeMainWasm(MAIN_BUILD_ID);
+    const chartsWasm = makeChartsChunkWasm();
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: { file: 'app_bg.wasm' },
+        shared: null,
+        chunks: [{ name: 'charts', file: 'charts.wasm', imports: ['main'], split_points: [] }],
+    };
+    const chartFetch = async () => ({
+        ok: true,
+        status: 200,
+        async arrayBuffer() {
+            return chartsWasm.buffer.slice(chartsWasm.byteOffset, chartsWasm.byteOffset + chartsWasm.byteLength);
+        },
+    });
+
+    // 1. Inherited mainBytes on prototype is omitted when cloning receiver, keeping tag and allowing GC.
+    let sawTagOk = false;
+    let sawBufferKey = true;
+    const makeInherited = () => {
+        const buf = new Uint8Array(mainWasm.byteLength + 1024 * 1024);
+        buf.set(mainWasm);
+        const proto = { mainBytes: buf, tag: 'ok' };
+        const opts = Object.assign(Object.create(proto), {
+            global: {},
+            manifest,
+            baseUrl: 'https://example.test/app',
+            fetch: chartFetch,
+            verifyChunk() {
+                sawTagOk = this.tag === 'ok';
+                sawBufferKey = 'mainBytes' in this || 'mainModule' in this;
+                return sawTagOk;
+            },
+        });
+        return { loader: createSplitLoader(opts), weakProto: new WeakRef(proto), weakBuf: new WeakRef(buf) };
+    };
+    const { loader, weakProto, weakBuf } = makeInherited();
+    try {
+        loader.bindMain({ memory: new WebAssembly.Memory({ initial: 1 }) });
+        await loader.load('charts');
+        assert.equal(sawTagOk, true);
+        assert.equal(sawBufferKey, false);
+
+        await collectGarbage();
+        assert.equal(weakBuf.deref() === undefined, true, 'inherited prototype mainBytes must be GC-eligible');
+        assert.equal(weakProto.deref() === undefined, true, 'prototype holding mainBytes must be GC-eligible');
+    } finally {
+        loader.destroy();
+    }
+
+    // 2. Throwing mainBytes getter is NOT invoked when mainBuildId (or mainModule) is already supplied.
+    let throwingVerifyCalled = false;
+    const skipGetterLoader = createSplitLoader({
+        global: {},
+        manifest,
+        baseUrl: 'https://example.test/app',
+        mainBuildId: MAIN_BUILD_ID,
+        get mainBytes() {
+            throw new Error('mainBytes getter must not be invoked when mainBuildId is supplied');
+        },
+        fetch: chartFetch,
+        verifyChunk() {
+            throwingVerifyCalled = true;
+            assert.equal('mainBytes' in this, false);
+        },
+    });
+    try {
+        skipGetterLoader.bindMain({ memory: new WebAssembly.Memory({ initial: 1 }) });
+        await skipGetterLoader.load('charts');
+        assert.equal(throwingVerifyCalled, true);
+    } finally {
+        skipGetterLoader.destroy();
+    }
+
+    // 3. mainBytes getter is invoked at most once when actually needed (even with verifyChunk set).
+    let getterCalls = 0;
+    const onceLoader = createSplitLoader({
+        global: {},
+        manifest,
+        baseUrl: 'https://example.test/app',
+        get mainBytes() {
+            getterCalls += 1;
+            return mainWasm;
+        },
+        fetch: chartFetch,
+        verifyChunk() {},
+    });
+    try {
+        assert.equal(getterCalls, 1, 'mainBytes getter must be invoked exactly once when needed');
+        onceLoader.bindMain({ memory: new WebAssembly.Memory({ initial: 1 }) });
+        await onceLoader.load('charts');
+        assert.equal(getterCalls, 1);
+    } finally {
+        onceLoader.destroy();
+    }
+});
