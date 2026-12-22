@@ -644,3 +644,83 @@ fn poll_wait_waits_for_concurrent_map_async_callback() {
     t_a.join().expect("join poll a");
     t_b.join().expect("join poll b");
 }
+
+#[test]
+fn device_probe_cache_deduplicates_keys_runs_unlocked_and_bounds_entries() {
+    use crate::features::MetalCapabilities;
+    use crate::metal::device;
+
+    let caps_a = MetalCapabilities { apple1: true, msl_version: (3, 1), ..MetalCapabilities::default() };
+    let caps_b = MetalCapabilities { metal3: true, msl_version: (2, 4), ..MetalCapabilities::default() };
+    let cache = Mutex::new(Vec::new());
+    let mut calls = 0usize;
+
+    let first = device::device_probe_cached(&cache, 101, || {
+        assert!(cache.try_lock().is_some(), "probe must run outside the cache mutex");
+        calls += 1;
+        (caps_a, true)
+    });
+    assert_eq!(first, (caps_a, true));
+    assert_eq!(calls, 1);
+
+    // Repeated lookup for the same registry_id hits the cache without re-running the probe.
+    let repeat = device::device_probe_cached(&cache, 101, || {
+        calls += 1;
+        (caps_b, false)
+    });
+    assert_eq!(repeat, (caps_a, true));
+    assert_eq!(calls, 1);
+
+    // Distinct registry_id probes independently and leaves existing entries intact.
+    let other = device::device_probe_cached(&cache, 202, || {
+        calls += 1;
+        (caps_b, false)
+    });
+    assert_eq!(other, (caps_b, false));
+    assert_eq!(calls, 2);
+    assert_eq!(
+        device::device_probe_cached(&cache, 101, || panic!("101 must stay cached")),
+        (caps_a, true)
+    );
+
+    // If a concurrent caller inserts the same registry_id while probing, keep the winner without duplicating.
+    let raced = device::device_probe_cached(&cache, 303, || {
+        cache.lock().push((303, (caps_a, true)));
+        (caps_b, false)
+    });
+    assert_eq!(raced, (caps_a, true));
+    assert_eq!(cache.lock().iter().filter(|&&(id, _)| id == 303).count(), 1);
+
+    // FIFO eviction caps the cache at MAX_DEVICE_PROBES entries.
+    let bounded = Mutex::new(Vec::new());
+    for i in 0..=device::MAX_DEVICE_PROBES {
+        let id = i as u64;
+        device::device_probe_cached(&bounded, id, || (caps_a, id % 2 == 0));
+    }
+    assert_eq!(bounded.lock().len(), device::MAX_DEVICE_PROBES);
+    assert!(!bounded.lock().iter().any(|&(id, _)| id == 0));
+    assert!(bounded.lock().iter().any(|&(id, _)| id == device::MAX_DEVICE_PROBES as u64));
+}
+
+#[test]
+fn device_probe_is_consistent_across_repeated_calls_on_default_device() {
+    use crate::metal::{self, device};
+
+    let Some(raw) = metal::devices()
+        .into_iter()
+        .next()
+        .or_else(rune_objc::metal::create_system_default_device)
+    else {
+        return;
+    };
+    let first = device::probe(&raw);
+    let second = device::probe(&raw);
+    assert_eq!(first, second);
+    assert_eq!(device::capabilities(&raw), first.0);
+    if first.1 {
+        assert!(metal::has_shared_event_device());
+    }
+    for info in metal::adapter_infos() {
+        assert_eq!(info.driver, "rune metal");
+    }
+}

@@ -6,6 +6,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use rune_alloc::SmallBuf;
+use rune_objc::autoreleasepool;
 use rune_objc::metal::MTLSharedEvent;
 use rune_core::sync::{Condvar, Mutex};
 
@@ -320,25 +321,30 @@ fn pace_waiter_loop(weak: Weak<Shared>, event: SendEvent, waiter: Arc<PaceWaiter
                 return;
             }
         };
-        let signaled = event.signaled_value() >= target
-            || event.wait_until_signaled_value(target, PACE_WAIT_SLICE_MS);
-        let Some(shared) = weak.upgrade() else {
+        // Drain Objective-C autoreleases after each active wait/retire turn without holding a pool
+        // open while parked in `PACE_IDLE_EXIT`.
+        let Some((retired, oldest_pending, now_signaled, lost_now)) = autoreleasepool(|| {
+            let signaled = event.signaled_value() >= target
+                || event.wait_until_signaled_value(target, PACE_WAIT_SLICE_MS);
+            let shared = weak.upgrade()?;
+            if signaled {
+                shared.wait_cbs_through(target);
+                shared.retire_inner(true, false);
+            } else if shared.lost.lock().message.is_none() {
+                shared.reap_if_any_completed_through(target);
+            }
+            let now_signaled = event.signaled_value();
+            let (retired, oldest_pending, lost_now) = {
+                let mut st = shared.lock();
+                st.prune_retired_frames(now_signaled);
+                let lost = shared.lost.lock().message.is_some();
+                (st.retired, st.retire.front().map(|p| p.value), lost)
+            };
+            drop(shared);
+            Some((retired, oldest_pending, now_signaled, lost_now))
+        }) else {
             return;
         };
-        if signaled {
-            shared.wait_cbs_through(target);
-            shared.retire_inner(true, false);
-        } else if shared.lost.lock().message.is_none() {
-            shared.reap_if_any_completed_through(target);
-        }
-        let now_signaled = event.signaled_value();
-        let (retired, oldest_pending, lost_now) = {
-            let mut st = shared.lock();
-            st.prune_retired_frames(now_signaled);
-            let lost = shared.lost.lock().message.is_some();
-            (st.retired, st.retire.front().map(|p| p.value), lost)
-        };
-        drop(shared);
         let cleared =
             |val: u64| lost_now || value_retired(val, retired, now_signaled, oldest_pending);
         if !cleared(target) {

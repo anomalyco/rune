@@ -562,9 +562,65 @@ pub(super) fn probe_raytracing(raw: &MTLDevice) -> bool {
 }
 
 
-/// Probes the hardware and MSL capabilities of `device`.
+/// Maximum number of `MTLDevice` probe entries retained in `DEVICE_PROBES` (~512 B total) so
+/// repeated eGPU hotplugs cannot grow the process-lifetime cache without bound.
+pub(super) const MAX_DEVICE_PROBES: usize = 16;
+
+/// Cached `(capabilities, has_shared_event)` result probed once per `MTLDevice::registryID`.
+pub(super) type DeviceProbe = (crate::features::MetalCapabilities, bool);
+
+static DEVICE_PROBES: Mutex<Vec<(u64, DeviceProbe)>> = Mutex::new(Vec::new());
+
+/// Looks up `registry_id` in `cache`, running `probe` strictly outside the mutex on a miss and
+/// re-checking before inserting so concurrent first probes never store duplicate entries.
+pub(super) fn device_probe_cached(
+    cache: &Mutex<Vec<(u64, DeviceProbe)>>,
+    registry_id: u64,
+    probe: impl FnOnce() -> DeviceProbe,
+) -> DeviceProbe {
+    let cached = cache
+        .lock()
+        .iter()
+        .find_map(|&(id, entry)| (id == registry_id).then_some(entry));
+    if let Some(entry) = cached {
+        return entry;
+    }
+    let entry = probe();
+    let mut guard = cache.lock();
+    if let Some(existing) = guard
+        .iter()
+        .find_map(|&(id, existing)| (id == registry_id).then_some(existing))
+    {
+        return existing;
+    }
+    if guard.len() >= MAX_DEVICE_PROBES {
+        guard.remove(0);
+    }
+    guard.push((registry_id, entry));
+    entry
+}
+
+/// Returns the cached `(capabilities, has_shared_event)` probe for `raw`, keyed by
+/// `MTLDevice::registryID`.
+///
+/// Uncached probes run outside `DEVICE_PROBES` inside an `autoreleasepool` so temporary
+/// `counterSets`, `NSString`, and `MTLSharedEvent` probe objects drain immediately.
+pub(super) fn probe(raw: &MTLDevice) -> DeviceProbe {
+    device_probe_cached(&DEVICE_PROBES, raw.registry_id(), || {
+        autoreleasepool(|| {
+            let caps = capabilities_uncached(raw);
+            let has_shared_event = raw.new_shared_event().is_some();
+            (caps, has_shared_event)
+        })
+    })
+}
+
+/// Returns the cached hardware and MSL capabilities of `device`.
 pub(super) fn capabilities(device: &Obj<MTLDevice>) -> crate::features::MetalCapabilities {
-    let raw = &**device;
+    probe(device).0
+}
+
+fn capabilities_uncached(raw: &MTLDevice) -> crate::features::MetalCapabilities {
     let float32_filtering = probe_float32_filtering(raw);
     let bc_texture_compression = probe_bc_texture_compression(raw);
     let binary_archive = probe_binary_archive(raw);

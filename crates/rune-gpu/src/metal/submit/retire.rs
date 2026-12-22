@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use rune_core::sync::{Condvar, Mutex};
 use rune_core::time::Instant;
+use rune_objc::autoreleasepool;
 use rune_objc::metal::MTLCommandBuffer;
 
 use crate::retire::{CallbackRetireGuard, CallbackRetireTracker};
@@ -509,10 +510,13 @@ impl Shared {
                 drawable,
                 ..
             } = pending;
-            // Drop the completed command buffer before any object it referenced without retaining.
-            drop(cb);
-            drop(drawable);
-            keep.clear_for_reuse_with_pool(Some(&self.pool));
+            // Drop the completed command buffer before any object it referenced without retaining,
+            // draining Objective-C autoreleases promptly on headless and worker threads.
+            autoreleasepool(|| {
+                drop(cb);
+                drop(drawable);
+                keep.clear_for_reuse_with_pool(Some(&self.pool));
+            });
             if keep.capacity() > 0 {
                 emptied = Some(keep);
             }
