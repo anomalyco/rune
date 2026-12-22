@@ -66,7 +66,7 @@ fn register_edit_host_cold() {
     });
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn edit_host() -> Option<&'static EditHostHooks> {
     #[cfg(feature = "text-edit")]
     {

@@ -297,7 +297,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
 
     /// Runs `f` inside `turn_scope` when configured and not already entered, matching desktop
     /// `SharedRuntime::in_turn_scope`.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn in_turn_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         if self.hooks.as_ref().is_none_or(|h| h.turn_scope.is_none() || h.turn_scope_open) {
             return f(self);
