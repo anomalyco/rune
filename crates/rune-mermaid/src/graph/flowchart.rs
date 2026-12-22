@@ -18,7 +18,7 @@ use crate::{
 mod lex;
 
 pub(crate) use lex::{ident, link, shape};
-use lex::{NodeRef, group};
+use lex::{NodeRef, group_into};
 
 const FX_MUL: u64 = 0xf135_7aea_2e62_a9c5;
 
@@ -76,7 +76,7 @@ pub(crate) struct Flowchart {
 }
 
 /// `header` is what follows `graph`/`flowchart` on its line; `body` the remaining lines.
-pub(crate) fn parse(header: SourceLine<'_>, body: &[SourceLine<'_>], max_items: usize) -> Result<Flowchart, ParseFail> {
+pub(crate) fn parse<'a>(header: SourceLine<'a>, body: &[SourceLine<'a>], max_items: usize) -> Result<Flowchart, ParseFail> {
     let (dir, rest) = header.text.trim_start().split_once(|c: char| c.is_whitespace() || c == ';').unwrap_or((header.text.trim(), ""));
     // A direction it doesn't know reads top-down.
     let dir = Dir::parse(dir).unwrap_or(Dir::Down);
@@ -255,14 +255,14 @@ fn in_cluster(node_idx: usize, target: usize, nodes: &[Node], subgraphs: &[Subgr
     false
 }
 
-struct Parser {
+struct Parser<'a> {
     f: Flowchart,
     ids: HashMap<String, usize>,
     stack: Vec<usize>,
-    ref_items: Vec<NodeRef>,
+    ref_items: Vec<NodeRef<'a>>,
     group_nodes: Vec<usize>,
     group_offs: Vec<usize>,
-    chain_links: Vec<Link>,
+    chain_links: Vec<Link<'a>>,
     styles: StyleSheet,
     default_edge_style: EdgeStyle,
     edge_styles: IndexMap<EdgeStyle>,
@@ -272,8 +272,8 @@ struct Parser {
     limit: Option<ParseFail>,
 }
 
-pub(crate) struct Link {
-    pub id: Option<String>,
+pub(crate) struct Link<'a> {
+    pub id: Option<&'a str>,
     pub line: Line,
     pub start: Head,
     pub end: Head,
@@ -281,7 +281,7 @@ pub(crate) struct Link {
     pub label: Option<String>,
 }
 
-impl Parser {
+impl<'a> Parser<'a> {
     fn budget(&mut self) -> Option<()> {
         if self.limit.is_none() && self.f.nodes.len() + self.f.edges.len() + self.f.subgraphs.len() >= self.max_items {
             self.limit = Some(ParseFail::ItemLimit { limit: self.max_items, kind: "items" });
@@ -289,7 +289,7 @@ impl Parser {
         self.limit.is_none().then_some(())
     }
 
-    fn statement(&mut self, s: &str) -> Option<()> {
+    fn statement(&mut self, s: &'a str) -> Option<()> {
         let word = keyword(s);
         match word {
             "subgraph" => {
@@ -364,7 +364,7 @@ impl Parser {
 
     /// `A --> B & C -.-> D`, read whole before anything is added, so a chain that doesn't read
     /// leaves no stray nodes behind.
-    fn chain(&mut self, s: &str) -> Option<()> {
+    fn chain(&mut self, s: &'a str) -> Option<()> {
         let mut c = Cur::new(s);
         // `e1@{ animate: true }` sets how a named edge moves, which a still drawing leaves out.
         if let Some((id, _)) = s.split_once("@{")
@@ -372,26 +372,27 @@ impl Parser {
         {
             return Some(());
         }
-        let first = group(&mut c)?;
+        self.ref_items.clear();
+        group_into(&mut c, &mut self.ref_items)?;
         c.skip_ws();
         if c.done() {
-            for n in first {
+            let mut ref_items = std::mem::take(&mut self.ref_items);
+            for n in ref_items.drain(..) {
                 self.node(n)?;
             }
+            self.ref_items = ref_items;
             return Some(());
         }
         let first_link = link(&mut c)?;
-        self.ref_items.clear();
         self.group_nodes.clear();
         self.group_offs.clear();
         self.chain_links.clear();
         self.group_offs.push(0);
-        self.ref_items.extend(first);
         self.group_offs.push(self.ref_items.len());
         self.chain_links.push(first_link);
         loop {
             c.skip_ws();
-            self.ref_items.extend(group(&mut c)?);
+            group_into(&mut c, &mut self.ref_items)?;
             self.group_offs.push(self.ref_items.len());
             c.skip_ws();
             if c.done() {
@@ -405,7 +406,11 @@ impl Parser {
             self.group_nodes.push(id);
         }
         self.ref_items = ref_items;
-        self.edge_ids.extend(self.chain_links.iter_mut().filter_map(|l| l.id.take()));
+        for id in self.chain_links.iter().filter_map(|l| l.id) {
+            if !self.edge_ids.contains(id) {
+                self.edge_ids.insert(id.to_owned());
+            }
+        }
         for i in 0..self.chain_links.len() {
             let (from_start, mid, to_end) = (self.group_offs[i], self.group_offs[i + 1], self.group_offs[i + 2]);
             for fi in from_start..mid {
@@ -429,25 +434,25 @@ impl Parser {
         Some(())
     }
 
-    fn node(&mut self, r: NodeRef) -> Option<usize> {
+    fn node(&mut self, r: NodeRef<'_>) -> Option<usize> {
         let NodeRef { id, shape, class } = r;
         if let Some(cls) = class {
-            self.styles.add_class(&id, &cls);
+            self.styles.add_class(id, cls);
         }
         let cluster = self.stack.last().copied();
-        let i = match self.ids.get(&id) {
+        let i = match self.ids.get(id) {
             Some(&i) => i,
             None => {
                 self.budget()?;
                 self.f.nodes.push(Node {
-                    label: id.clone(),
-                    id: id.clone(),
+                    label: id.to_owned(),
+                    id: id.to_owned(),
                     shape: NodeShape::Rect,
                     cluster,
                     style: NodeStyle::default(),
                     explicit_shape: false,
                 });
-                self.ids.insert(id, self.f.nodes.len() - 1);
+                self.ids.insert(id.to_owned(), self.f.nodes.len() - 1);
                 self.f.nodes.len() - 1
             }
         };
