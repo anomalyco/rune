@@ -661,9 +661,19 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                     *held = None;
                 }
             }
-            if rect[2] > 0.0 && rect[3] > 0.0 && span[0] > 0.0 && span[1] > 0.0
+            let non_empty_draw = rect[2] > 0.0 && rect[3] > 0.0 && span[0] > 0.0 && span[1] > 0.0;
+            if non_empty_draw
                 && let Some((image, next, held)) = placed
             {
+                if self.paint.cache_pixels.active {
+                    match (next, &held) {
+                        (None, Some(h)) => {
+                            let (pid, pgen) = h.signature();
+                            self.paint.cache_pixels.record(pixels, pid, pgen);
+                        }
+                        _ => self.paint.cache_pixels.unready = true,
+                    }
+                }
                 self.paint.node_image = held.map_or(paint_keep::NodeImage::Unkeepable, paint_keep::NodeImage::Held);
                 let pixels_tint = n.vis.pixels_tint;
                 let ignores_invert = n.ignores_invert_colors();
@@ -701,6 +711,17 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                     fade: crate::render::pack_fade(fade, clip, clip),
                 });
             } else {
+                if self.paint.cache_pixels.active {
+                    if let Some((pid, pgen)) = pixels.cache_signature() {
+                        if non_empty_draw && pgen != 0 && pixels.size() != (0, 0) {
+                            self.paint.cache_pixels.unready = true;
+                        } else if !is_wrap || non_empty_draw {
+                            self.paint.cache_pixels.record(pixels, pid, pgen);
+                        }
+                    } else {
+                        self.paint.cache_pixels.unready = true;
+                    }
+                }
                 self.paint.node_image = paint_keep::NodeImage::Unkeepable;
             }
         }

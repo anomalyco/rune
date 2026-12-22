@@ -126,6 +126,8 @@ pub trait LayersFxBackend: Any + FxSend {
 
     fn invalidate_caches_for_image_page(&mut self, page: usize);
 
+    fn invalidate_caches_for_image_rect(&mut self, page: usize, rect: [u32; 4]);
+
     fn prune_stale_image_bindings(&mut self, pb: &mut super::page_bindings::PageBindings);
 
     fn prune_stale_glyph_bindings(&mut self, pb: &mut super::page_bindings::PageBindings);

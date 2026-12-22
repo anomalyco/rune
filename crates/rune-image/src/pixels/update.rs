@@ -47,6 +47,7 @@ fn store_mips_if_current_inner(
         }
         frame.clear_reload();
         inner.gpu_only_released.store(false, Ordering::Release);
+        inner.animated.store(mips.motion.is_some(), Ordering::Release);
         frame.width = width;
         frame.height = height;
         frame.bump_full(&inner.generation);
@@ -59,6 +60,24 @@ fn store_mips_if_current_inner(
 }
 
 impl Pixels {
+    /// Process-unique stable identifier for this handle (lock-free).
+    #[doc(hidden)]
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Lock-free `(id, generation)` cache key for still images, or `None` while animated.
+    #[doc(hidden)]
+    #[inline]
+    pub fn cache_signature(&self) -> Option<(u64, u64)> {
+        let generation = self.inner.generation.load(Ordering::Acquire);
+        if self.inner.animated.load(Ordering::Acquire) {
+            return None;
+        }
+        Some((self.id, generation))
+    }
+
     /// Replaces the image: `rgba` is `width * height` straight-alpha sRGB pixels, rows top
     /// first. Call it from any thread: it wakes only the windows and overlays showing the
     /// image, and their next frame uploads it. Sets between two frames coalesce into one wake
@@ -108,6 +127,7 @@ impl Pixels {
             self.advance_ticket();
             frame.clear_reload();
             self.inner.gpu_only_released.store(false, Ordering::Release);
+            self.inner.animated.store(false, Ordering::Release);
             frame.width = width;
             frame.height = height;
             frame.bump_full(&self.inner.generation);
@@ -185,11 +205,13 @@ impl Pixels {
                 *bytes = Some(next);
                 frame.clear_reload();
                 self.inner.gpu_only_released.store(false, Ordering::Release);
+                self.inner.animated.store(false, Ordering::Release);
                 FrameData::Empty
             } else {
                 self.advance_ticket();
                 frame.clear_reload();
                 self.inner.gpu_only_released.store(false, Ordering::Release);
+                self.inner.animated.store(false, Ordering::Release);
                 frame.width = width;
                 frame.height = height;
                 frame.bump_full(&self.inner.generation);
@@ -240,6 +262,7 @@ impl Pixels {
                 *bytes = Some(next);
                 frame.clear_reload();
                 self.inner.gpu_only_released.store(false, Ordering::Release);
+                self.inner.animated.store(false, Ordering::Release);
                 None
             } else {
                 Some(next)
@@ -294,6 +317,7 @@ impl Pixels {
             self.advance_ticket();
             frame.clear_reload();
             self.inner.gpu_only_released.store(false, Ordering::Release);
+            self.inner.animated.store(false, Ordering::Release);
             frame.width = width;
             frame.height = height;
             frame.bump_full(&self.inner.generation);
@@ -346,6 +370,7 @@ impl Pixels {
                 self.advance_ticket();
                 frame.clear_reload();
                 self.inner.gpu_only_released.store(false, Ordering::Release);
+                self.inner.animated.store(false, Ordering::Release);
                 frame.width = width;
                 frame.height = height;
                 frame.bump_full(&self.inner.generation);
@@ -367,6 +392,7 @@ impl Pixels {
                 *stored_gamut = gamut;
                 frame.clear_reload();
                 self.inner.gpu_only_released.store(false, Ordering::Release);
+                self.inner.animated.store(false, Ordering::Release);
                 frame.width = width;
                 frame.height = height;
                 frame.bump_full(&self.inner.generation);
@@ -388,6 +414,7 @@ impl Pixels {
             self.advance_ticket();
             frame.clear_reload();
             self.inner.gpu_only_released.store(false, Ordering::Release);
+            self.inner.animated.store(false, Ordering::Release);
             frame.width = width;
             frame.height = height;
             frame.bump_full(&self.inner.generation);
@@ -447,6 +474,7 @@ impl Pixels {
                     frame.generation += 1;
                     let generation = frame.generation;
                     frame.dirty.record(generation, &clipped, width, height);
+                    self.inner.animated.store(false, Ordering::Release);
                     self.inner.generation.store(generation, Ordering::Release);
                     drop(frame);
                     self.source.notify();
@@ -472,6 +500,7 @@ impl Pixels {
                 frame.generation += 1;
                 let generation = frame.generation;
                 frame.dirty.record(generation, &clipped, width, height);
+                self.inner.animated.store(false, Ordering::Release);
                 self.inner.generation.store(generation, Ordering::Release);
                 std::mem::replace(&mut frame.data, next_data)
             };
@@ -510,6 +539,7 @@ impl Pixels {
             self.advance_ticket();
             frame.clear_reload();
             self.inner.gpu_only_released.store(false, Ordering::Release);
+            self.inner.animated.store(mips.motion.is_some(), Ordering::Release);
             frame.width = width;
             frame.height = height;
             frame.bump_full(&self.inner.generation);
@@ -541,6 +571,7 @@ impl Pixels {
         self.advance_ticket();
         frame.clear_reload();
         self.inner.gpu_only_released.store(false, Ordering::Release);
+        self.inner.animated.store(false, Ordering::Release);
         frame.width = width;
         frame.height = height;
         frame.bump_full(&self.inner.generation);
@@ -556,6 +587,7 @@ impl Pixels {
             if !matches!(frame.data, FrameData::GpuOnly { .. }) {
                 return;
             }
+            self.inner.animated.store(false, Ordering::Release);
             if frame.width != width || frame.height != height {
                 frame.width = width;
                 frame.height = height;

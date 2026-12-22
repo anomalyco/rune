@@ -356,6 +356,13 @@ impl LayersCore {
     }
 
     #[inline]
+    pub fn invalidate_caches_for_image_rect(&mut self, page: usize, rect: [u32; 4]) {
+        if let Some(fx) = &mut self.fx {
+            fx.invalidate_caches_for_image_rect(page, rect);
+        }
+    }
+
+    #[inline]
     pub fn prune_stale_image_bindings(&mut self) {
         if let Some(fx) = &mut self.fx {
             fx.prune_stale_image_bindings(&mut self.page_bindings);

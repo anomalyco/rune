@@ -154,6 +154,7 @@ pub(crate) struct FrameInner {
     /// Mirror of `frame.on_reload.is_some()`, updated under `frame` so atlas lifecycle passes
     /// identify reloadable GPU-only slots without taking the frame lock.
     pub(crate) has_on_reload: AtomicBool,
+    pub(crate) animated: AtomicBool,
     /// Dedicated wake sources belonging to derived `Pixels::with_animation_control` handles.
     pub(crate) derived: crate::animated::control::DerivedSources,
     /// Off-UI-thread GPU residency slot shared with `Image`'s `State` (unset for raw `Pixels`).
@@ -344,6 +345,7 @@ impl Pixels {
                 ticket: AtomicU64::new(0),
                 gpu_only_released: AtomicBool::new(false),
                 has_on_reload: AtomicBool::new(false),
+                animated: AtomicBool::new(false),
                 derived: crate::animated::control::DerivedSources::default(),
                 gpu: std::sync::OnceLock::new(),
                 image_state: std::sync::OnceLock::new(),
@@ -407,6 +409,7 @@ impl Pixels {
             ticket: AtomicU64::new(0),
             gpu_only_released: AtomicBool::new(false),
             has_on_reload: AtomicBool::new(false),
+            animated: AtomicBool::new(false),
             derived: crate::animated::control::DerivedSources::default(),
             gpu: std::sync::OnceLock::new(),
             image_state: std::sync::OnceLock::new(),

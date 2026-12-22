@@ -9,6 +9,13 @@ use crate::slots::Slot;
 use crate::{Decoded, GpuOnlyImage};
 
 impl Held {
+    /// Returns the exact `(pixels_id, generation)` pinned when this token was placed.
+    #[doc(hidden)]
+    #[inline]
+    pub fn signature(&self) -> (u64, u64) {
+        (self.id, self.generation)
+    }
+
     /// Advances this token's recorded generation after an in-place same-slot level-0 refresh so
     /// subsequent `PaintKeep` passes continue to hit cleanly.
     #[doc(hidden)]

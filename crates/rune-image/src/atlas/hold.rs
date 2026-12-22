@@ -161,6 +161,43 @@ impl ImageAtlas {
         self.layout_gen
     }
 
+    /// Records still `Pixels` referenced by a painted or elided `El::cache` for the current frame
+    /// and refreshes `last_frame` on any resident slots so shelf grace eviction keeps them warm.
+    #[doc(hidden)]
+    #[inline]
+    pub fn note_cached_pixels(&mut self, pixels: &[(Pixels, u64)]) {
+        if pixels.is_empty() || !rune_core::render_used::image_used() {
+            return;
+        }
+        self.note_cached_pixels_impl(pixels);
+    }
+
+    #[inline(never)]
+    fn note_cached_pixels_impl(&mut self, pixels: &[(Pixels, u64)]) {
+        let frame = self.frame;
+        for (px, generation) in pixels {
+            for level in 0..16 {
+                if let Some(slot) = self.slots.get_mut(&(px.id, level)) {
+                    slot.last_frame = frame;
+                }
+            }
+            if let Some(entry) = self.touched_cached.iter_mut().find(|e| e.0 == px.id) {
+                entry.1 = entry.1.min(*generation);
+            } else {
+                self.touched_cached.push((px.id, *generation, std::sync::Arc::downgrade(&px.inner)));
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn cached_pixels_current(&self) -> bool {
+        self.shown_cached.iter().all(|&(_, generation, ref live)| {
+            live.upgrade().is_none_or(|i| {
+                !i.animated.load(Ordering::Acquire) && i.generation.load(Ordering::Acquire) == generation
+            })
+        })
+    }
+
     /// Whether every image slot drawn in the last frame still matches its live backing storage's
     /// generation AND budgeted GPU allocation identity, remains on frame 0 (static), and needs no
     /// overflow relocation.
@@ -186,7 +223,7 @@ impl ImageAtlas {
                         i.generation.load(Ordering::Acquire) == s.generation
                             && !self.replacement_ready_for_inner(id, &i, s.generation)
                     }))
-        })
+        }) && self.cached_pixels_current()
     }
 
     /// Drops every page, slot and animation start, freeing all CPU image buffers. Returns whether
@@ -229,6 +266,8 @@ impl ImageAtlas {
         self.shown_slots = Vec::new();
         self.touched_pages = Vec::new();
         self.shown_pages = Vec::new();
+        self.touched_cached = Vec::new();
+        self.shown_cached = Vec::new();
         self.head_slots_by_source.clear();
         self.tail_slots_by_source.clear();
         self.shared_tail_pages.clear();
@@ -462,6 +501,7 @@ impl ImageAtlas {
         }
         let had_local = !self.touched_slots.is_empty()
             || !self.touched_pages.is_empty()
+            || !self.touched_cached.is_empty()
             || self.gpu_pins.has_drawn()
             || !self.deferred_this_frame.is_empty();
         if had_local {
@@ -511,6 +551,26 @@ impl ImageAtlas {
             for rect in self.deferred_this_frame.drain(..) {
                 if !self.deferred_prev_frame.contains(&rect) {
                     self.deferred_prev_frame.push(rect);
+                }
+            }
+            if !self.touched_cached.is_empty() {
+                let Self { touched_cached, shown_cached, .. } = self;
+                let mut index = (touched_cached.len() > 16).then(|| {
+                    shown_cached.iter().enumerate().map(|(i, e)| (e.0, i)).collect::<rune_core::FxHashMap<_, _>>()
+                });
+                for (id, generation, live) in touched_cached.drain(..) {
+                    if let Some(map) = index.as_mut() {
+                        if let Some(&pos) = map.get(&id) {
+                            shown_cached[pos] = (id, generation, live);
+                        } else {
+                            map.insert(id, shown_cached.len());
+                            shown_cached.push((id, generation, live));
+                        }
+                    } else if let Some(entry) = shown_cached.iter_mut().find(|e| e.0 == id) {
+                        *entry = (id, generation, live);
+                    } else {
+                        shown_cached.push((id, generation, live));
+                    }
                 }
             }
             self.gpu_pins.merge_drawn_into_shown();

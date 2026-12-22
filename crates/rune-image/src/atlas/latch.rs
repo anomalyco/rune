@@ -94,6 +94,7 @@ impl ImageAtlas {
         if !rune_core::render_used::image_used()
             || (self.touched_slots.is_empty()
                 && self.touched_pages.is_empty()
+                && self.touched_cached.is_empty()
                 && !self.gpu_pins.has_drawn()
                 && self.deferred_this_frame.is_empty()
                 && !self.gpu_budget_active())

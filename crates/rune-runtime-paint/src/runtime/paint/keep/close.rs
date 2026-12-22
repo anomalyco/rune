@@ -90,7 +90,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 let layer_opacity = self.instances[start].fill[3];
                 let folded = if active_cache.is_some_and(|ac| ac.instance_start == start) {
                     let ac = active_cache.take().unwrap();
-                    self.paint.close_cached_layer(&self.tree, &mut self.instances, &mut self.surfaces, &mut self.marks, self.track_marks, &mut self.text, self.commit.commit_gen(), ac, start, surface_start, glyph_count);
+                    self.paint.close_cached_layer(&self.tree, &mut self.instances, &mut self.surfaces, &mut self.marks, self.track_marks, &mut self.text, &mut self.images, self.commit.commit_gen(), ac, start, surface_start, glyph_count);
                     self.instances.len() < before
                 } else {
                     self.paint.end_paint_layer(&self.tree, &mut self.instances, &mut self.surfaces, &mut self.marks, start, surface_start)

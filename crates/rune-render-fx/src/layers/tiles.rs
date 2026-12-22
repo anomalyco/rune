@@ -548,19 +548,21 @@ impl TiledLayers {
     /// Evicts any active or retained tile whose cached raster sampled image atlas `page`,
     /// recycling its GPU texture into `spare`.
     pub fn invalidate_for_image_page(&mut self, page: usize, spare: &mut Vec<Target>) {
-        let mask_bit = if page < 64 { 1u64 << page } else { 0 };
-        let contains_page = |t: &Target| {
-            if mask_bit != 0 { (t.cached_image_mask & mask_bit) != 0 } else { t.cached_images.contains(&page) }
-        };
+        self.invalidate_for_image(spare, |t| t.has_cached_image_page(page));
+    }
+
+    pub fn invalidate_for_image_rect(&mut self, page: usize, rect: [u32; 4], spare: &mut Vec<Target>) {
+        self.invalidate_for_image(spare, |t| t.overlaps_cached_image_rect(page, rect));
+    }
+
+    fn invalidate_for_image(&mut self, spare: &mut Vec<Target>, mut matches: impl FnMut(&Target) -> bool) {
         let mut i = 0;
         while i < self.retained.len() {
-            if contains_page(&self.retained[i].target) {
+            if matches(&self.retained[i].target) {
                 let mut rt = self.retained.swap_remove(i);
                 let reusable = target_is_reusable(&rt.target);
                 rt.target.recycle();
-                if reusable {
-                    spare.push(rt.target);
-                }
+                if reusable { spare.push(rt.target); }
             } else {
                 i += 1;
             }
@@ -568,13 +570,11 @@ impl TiledLayers {
         for al in &mut self.active {
             let mut j = 0;
             while j < al.tiles.len() {
-                if contains_page(&al.tiles[j].target) {
+                if matches(&al.tiles[j].target) {
                     let mut tile = al.tiles.swap_remove(j);
                     let reusable = target_is_reusable(&tile.target);
                     tile.target.recycle();
-                    if reusable {
-                        spare.push(tile.target);
-                    }
+                    if reusable { spare.push(tile.target); }
                 } else {
                     j += 1;
                 }

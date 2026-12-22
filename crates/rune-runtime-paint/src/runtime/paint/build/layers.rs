@@ -39,6 +39,7 @@ pub(super) use presence_blur::record_presence_blur_cohort_tree;
     #[doc(hidden)] pub marks: &'a mut Vec<u32>,
     #[doc(hidden)] pub track_marks: bool,
     #[doc(hidden)] pub text: &'a mut TextSystem,
+    #[doc(hidden)] pub images: &'a mut crate::pixels::ImageAtlas,
     #[doc(hidden)] pub commit_gen: u64,
     #[doc(hidden)] pub layers: &'a mut Vec<(usize, usize, usize)>,
     #[doc(hidden)] pub active_cache: &'a mut Option<ActiveCache>,
@@ -144,7 +145,7 @@ impl PaintStateBuildLayersExt for paint_state::PaintState {
             let ac = sink.active_cache.take().unwrap();
             self.close_cached_layer(
                 sink.tree, sink.instances, sink.surfaces, sink.marks, sink.track_marks, sink.text,
-                sink.commit_gen, ac, start, surface_start, sink.glyph_count,
+                sink.images, sink.commit_gen, ac, start, surface_start, sink.glyph_count,
             );
             if sink.instances.len() != before + 1 {
                 if let Some(k) = self.keep.get_mut() { k.invalidate_clean_inst_spans_from(start); }

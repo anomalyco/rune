@@ -358,7 +358,7 @@ impl PaintStateReclipRestExt for PaintState {
             + vb(&self.quad_inst_scratch) + vb(&self.extra_carets_scratch) + vb(&self.selection_rect_indices) + vb(&self.layer_scratch)
             + vb(&self.isolated_node_scratch) + vb(&self.isolated_inh_scratch) + vb(&self.isolated_layers_scratch)
             + self.cache_live_scratch.heap_bytes() + self.cache_check_scratch.heap_bytes()
-            + vb(&self.cache_paint_scratch) + self.cache_inside_scratch.heap_bytes()
+            + vb(&self.cache_paint_scratch) + self.cache_inside_scratch.heap_bytes() + vb(&self.cache_pixels.pixels)
             + vb(&self.materials) + vb(&self.web_images) + vb(&self.native_views)
             + vb(&self.ca_dot_candidates) + vb(&self.host_dot_cycles) + vb(&self.ca_caret_candidates) + vb(&self.host_carets)
             + vb(&self.wayland_material_blurs) + vb(&self.material_fallbacks)
@@ -471,6 +471,7 @@ impl PaintStateReclipRestExt for PaintState {
         self.cache_check_scratch = BitVec::new();
         self.cache_paint_scratch = Vec::new();
         self.cache_inside_scratch = BitVec::new();
+        self.cache_pixels = Default::default();
         self.icon_anim_clocks = Default::default();
         self.edge_top = Default::default();
         self.static_scales = Default::default();

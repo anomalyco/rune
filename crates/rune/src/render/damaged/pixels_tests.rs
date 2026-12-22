@@ -263,3 +263,72 @@ fn empty_atlas_after_invalidate_and_clear_stays_none_after_upload_images() {
         "empty-atlas upload_images fast path must clear dirty_whole so views are never trapped on Plan::All",
     );
 }
+#[test]
+fn upload_images_disjoint_shelf_rect_preserves_sibling_cached_layer() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render_fx::layers::register_layer_effects();
+    let size = (96u32, 64u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let px_a = Pixels::from_rgba(16, 16, solid_rgba(16, 16, [255, 0, 0, 255]));
+    let px_b = Pixels::from_rgba(16, 16, solid_rgba(16, 16, [0, 0, 255, 255]));
+    let mut images = ImageAtlas::default();
+    let placed_a = images.place(&px_a, [32.0, 32.0]).expect("place a");
+    let placed_b = images.place(&px_b, [32.0, 32.0]).expect("place b");
+    assert_eq!(placed_a.page, placed_b.page, "both 16x16 images share one shelf page");
+    images.end_frame();
+
+    let mut open = Instance::begin_layer([16.0, 16.0, 32.0, 32.0], NO_CLIP, LayerSpec::default());
+    open.params[3] = 1.0;
+    open.radii = pack_u64_f32(11);
+    open.uv = pack_u64_f32(42);
+    let img_a = Instance {
+        rect: [16.0, 16.0, 32.0, 32.0],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [placed_a.page as f32, KIND_IMAGE, 0.0, 1.0],
+        uv: placed_a.rect.map(|v| v as f32),
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let elided = vec![open, Instance::end_layer()];
+    let full = vec![open, img_a, Instance::end_layer()];
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::Atlas::new();
+    let (tex, view) = render_target(&gpu, size);
+    let readback = rune_staging::Readback::new(&gpu.device, "cache-disjoint-rb", size.0, size.1, 4);
+
+    // Frame 1: upload both (switches atlas to Backing::Gpu) and populate cached layer for `px_a`.
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &full, size);
+    assert!(renderer.layers_fx().has_pending_cache_renders());
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &view, clear);
+    readback.copy_from(&mut enc, &tex);
+    renderer.submit(&gpu.queue, enc);
+    let c1 = pixel_at(&readback.read(&gpu.device), size.0, 32, 32);
+    assert!(c1[0] > 200 && c1[1] < 20 && c1[2] < 20, "frame 1 red, got {c1:?}");
+
+    // Frame 2: update only sibling `px_b` on the same shelf page -> elided cache for `px_a` stays valid.
+    px_b.set(16, 16, solid_rgba(16, 16, [0, 255, 255, 255]));
+    assert!(images.try_refresh_shown_in_place().is_some());
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &elided, size);
+    assert!(
+        !renderer.layers_fx().has_pending_cache_renders(),
+        "disjoint sibling shelf upload must not invalidate elided cached layer for px_a",
+    );
+
+    // Frame 3: direct disjoint rect invalidation keeps cache; overlapping rect invalidates it.
+    renderer.layers.invalidate_caches_for_image_rect(placed_a.page, placed_b.rect);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &elided, size);
+    assert!(!renderer.layers_fx().has_pending_cache_renders());
+    renderer.layers.invalidate_caches_for_image_rect(
+        placed_a.page,
+        [placed_a.rect[0] + 15, placed_a.rect[1] + 15, 2, 2],
+    );
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &full, size);
+    assert!(
+        renderer.layers_fx().has_pending_cache_renders(),
+        "overlapping shelf rect must invalidate cached layer for px_a",
+    );
+}

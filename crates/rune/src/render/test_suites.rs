@@ -186,6 +186,8 @@ mod layers_suite {
 
     #[path = "../runtime/layer_cache_tests.rs"]
     mod cache_tests;
+    #[path = "../runtime/layer_cache_pixels_tests.rs"]
+    mod layer_cache_pixels_tests;
     #[path = "continuous_corner_tests.rs"]
     mod continuous_corner_tests;
     #[path = "layer_filter_tests.rs"]

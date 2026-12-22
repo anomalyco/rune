@@ -12,16 +12,20 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
     fn close_cached_layer(
         &mut self, tree: &crate::runtime::types::TreeState, instances: &mut Vec<Instance>,
         surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>,
-        track_marks: bool, text: &mut TextSystem, commit_gen: u64, ac: ActiveCache,
+        track_marks: bool, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, commit_gen: u64, ac: ActiveCache,
         start: usize, surface_start: usize, glyph_count: &mut usize,
     ) {
         let layer_grow = (3.0 * crate::render::layer_blur::sigma(instances[start].params[2])).ceil();
         let glyph_start = match ac.pass {
             RasterPass::Paint { glyph_start } => glyph_start,
             RasterPass::Elide { glyphs } => {
+                self.cache_pixels.reset();
                 let entry = self.node_caches.get_mut().and_then(|m| m.get_mut(&ac.node_id)).expect("elided cache entry");
                 entry.scale = ac.scale;
                 entry.awaiting_elision = false;
+                if !entry.pixels.is_empty() {
+                    images.note_cached_pixels(&entry.pixels);
+                }
                 let k = if (ac.cur_scale - entry.raster_scale).abs() <= 1e-4 { 1.0 } else { ac.cur_scale / entry.raster_scale.max(1e-4) };
                 let b0 = (ac.origin[0] + entry.rel_bounds[0] * k).floor();
                 let b1 = (ac.origin[1] + entry.rel_bounds[1] * k).floor();
@@ -44,6 +48,7 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
         };
 
         let mut cached_materials = self.capture_and_filter_cached_materials(ac);
+        let (cached_pixels, image_unready) = self.cache_pixels.take();
 
         if instances.len() == start + 1 && surfaces.len() == surface_start {
             instances.pop();
@@ -71,6 +76,13 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
         } else {
             h.write_u8(0);
         }
+        if !cached_pixels.is_empty() {
+            h.write_usize(cached_pixels.len());
+            for (px, pgen) in &cached_pixels {
+                h.write_u64(px.id());
+                h.write_u64(*pgen);
+            }
+        }
         // Relative to the layer's origin, every point an instance places included, so a scrolled
         // subtree signs as it did and keeps its raster.
         for inst in &instances[start + 1..] {
@@ -90,7 +102,7 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
             && !instances[start].layer_mips()
             && ac.outer_turn.is_none() && crate::render::can_tile_cache_bounds([b0, b1, b2, b3]);
         let fits_tiled = !fits_mono && tileable;
-        if (!fits_mono && !fits_tiled) || text.atlas.missed() != ac.atlas_missed {
+        if (!fits_mono && !fits_tiled) || text.atlas.missed() != ac.atlas_missed || image_unready {
             self.evict_cache(text, ac.node_id);
             let before = instances.len();
             let primitives = before - start - 1;
@@ -124,11 +136,14 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
             cached_materials.clear();
         }
         let awaiting_elision = !is_resident && surfaces.len() == surface_start && !is_tiled;
+        if !cached_pixels.is_empty() {
+            images.note_cached_pixels(&cached_pixels);
+        }
         self.node_caches.or_insert().insert(ac.node_id, NodeCache {
             signature: sig, raster_scale: ac.cur_scale, scale: ac.scale, env_scale: ac.env_scale,
             phase: RasterPhase::Raster { paint_hash: ac.paint_hash }, rel_bounds, glyphs,
             commit_gen, has_screen_units: ac.has_screen_units, awaiting_elision,
-            materials: cached_materials,
+            materials: cached_materials, pixels: cached_pixels,
         });
         if is_resident && surfaces.len() == surface_start {
             instances.truncate(start + 1);
@@ -255,7 +270,7 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 #[doc(hidden)] pub trait PaintStateCacheLayerCloseExt {
-    fn close_cached_layer(&mut self, tree: &crate::runtime::types::TreeState, instances: &mut Vec<Instance>, surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>, track_marks: bool, text: &mut TextSystem, commit_gen: u64, ac: ActiveCache, start: usize, surface_start: usize, glyph_count: &mut usize);
+    fn close_cached_layer(&mut self, tree: &crate::runtime::types::TreeState, instances: &mut Vec<Instance>, surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>, track_marks: bool, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, commit_gen: u64, ac: ActiveCache, start: usize, surface_start: usize, glyph_count: &mut usize);
     fn truncate_effect_draws_from(&mut self, from: usize);
     fn seal_cache_marker(instances: &mut Vec<Instance>, marks: &mut Vec<u32>, track_marks: bool, start: usize, rect: [f32; 4], id: NodeId, sig: u64);
     fn capture_and_filter_cached_materials(&mut self, ac: ActiveCache) -> Vec<CachedMaterial>;

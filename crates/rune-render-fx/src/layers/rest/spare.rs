@@ -115,6 +115,7 @@ fn target_cpu_heap_bytes(t: &Target) -> usize {
         .saturating_add(vec_cap_bytes(&t.needed_images))
         .saturating_add(vec_cap_bytes(&t.needed_glyphs))
         .saturating_add(vec_cap_bytes(&t.cached_images))
+        .saturating_add(vec_cap_bytes(&t.cached_image_rects))
 }
 
 impl Layers {

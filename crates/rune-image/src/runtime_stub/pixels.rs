@@ -327,6 +327,18 @@ impl Pixels {
     }
 
     #[doc(hidden)]
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn cache_signature(&self) -> Option<(u64, u64)> {
+        Some(self.signature())
+    }
+
+    #[doc(hidden)]
     pub fn signature(&self) -> (u64, u64) {
         let frame = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (self.id, frame.generation)

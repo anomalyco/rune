@@ -440,6 +440,9 @@ impl crate::layers_core::LayersFxBackend for Layers {
     fn invalidate_caches_for_image_page(&mut self, page: usize) {
         Layers::invalidate_caches_for_image_page(self, page);
     }
+    fn invalidate_caches_for_image_rect(&mut self, page: usize, rect: [u32; 4]) {
+        Layers::invalidate_caches_for_image_rect(self, page, rect);
+    }
     fn prune_stale_image_bindings(&mut self, pb: &mut PageBindings) {
         Layers::prune_stale_image_bindings(self, pb);
     }

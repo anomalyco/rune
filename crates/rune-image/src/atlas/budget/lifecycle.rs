@@ -510,6 +510,7 @@ impl ImageAtlas {
         &mut self,
         pinned: &dyn Fn(usize, [u32; 4]) -> bool,
     ) -> Vec<RelocatedSlot> {
+        self.touched_cached.clear();
         for (page, x, y, w) in self
             .deferred_prev_frame
             .drain(..)
@@ -547,6 +548,7 @@ impl ImageAtlas {
             let _cleared = self.clear();
             return;
         }
+        self.touched_cached.clear();
         for (page, x, y, w) in self
             .deferred_prev_frame
             .drain(..)

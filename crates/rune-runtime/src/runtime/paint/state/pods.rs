@@ -22,6 +22,50 @@ pub enum NodeImage {
     Unkeepable,
 }
 
+/// Still `Pixels` captured while painting the currently open `El::cache` layer.
+#[derive(Clone, Default)]
+#[doc(hidden)]
+pub struct ActiveCachePixels {
+    pub active: bool,
+    pub unready: bool,
+    pub pixels: Vec<(crate::pixels::Pixels, u64)>,
+}
+
+impl ActiveCachePixels {
+    #[inline]
+    pub fn begin(&mut self) {
+        self.active = true;
+        self.unready = false;
+        self.pixels.clear();
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.active = false;
+        self.unready = false;
+        self.pixels.clear();
+    }
+
+    #[inline]
+    pub fn record(&mut self, pixels: &crate::pixels::Pixels, id: u64, generation: u64) {
+        if let Some(&(_, prev)) = self.pixels.iter().find(|(p, _)| p.id() == id) {
+            if prev != generation {
+                self.unready = true;
+            }
+            return;
+        }
+        self.pixels.push((pixels.clone(), generation));
+    }
+
+    #[inline]
+    pub fn take(&mut self) -> (Vec<(crate::pixels::Pixels, u64)>, bool) {
+        self.active = false;
+        let unready = std::mem::take(&mut self.unready);
+        let pixels = if self.pixels.is_empty() { Vec::new() } else { std::mem::take(&mut self.pixels) };
+        (pixels, unready)
+    }
+}
+
 /// Frame-continuation marker returned when scale settling or pixel snapping needs another paint.
 #[derive(Clone, Copy)]
 #[doc(hidden)]
