@@ -525,27 +525,26 @@ impl Pixels {
 
     /// Stores initial `with_gpu_only(true)` decoded pixels without notifying subscribers.
     pub(crate) fn store_gpu_only(&self, handle: Arc<crate::GpuOnlyImage>, decoded: Arc<crate::Decoded>) {
-        self.store_gpu_only_opt(handle, Some(decoded));
+        drop(self.store_gpu_only_opt(handle, Some(decoded)));
     }
 
-    /// Stores a `with_gpu_only(true)` handle whose CPU pixels may already have been released.
+    /// Stores a `with_gpu_only(true)` handle whose CPU pixels may already have been released,
+    /// returning the displaced [`FrameData`] so callers holding an outer lock can drop it outside
+    /// both `FrameInner::frame` and their own lock.
     pub(crate) fn store_gpu_only_opt(
         &self,
         handle: Arc<crate::GpuOnlyImage>,
         decoded: Option<Arc<crate::Decoded>>,
-    ) {
+    ) -> FrameData {
         let [width, height] = handle.meta.size;
-        let replaced = {
-            let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
-            self.advance_ticket();
-            frame.clear_reload();
-            self.inner.gpu_only_released.store(false, Ordering::Release);
-            frame.width = width;
-            frame.height = height;
-            frame.bump_full(&self.inner.generation);
-            std::mem::replace(&mut frame.data, FrameData::GpuOnly { handle, decoded })
-        };
-        drop(replaced);
+        let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+        self.advance_ticket();
+        frame.clear_reload();
+        self.inner.gpu_only_released.store(false, Ordering::Release);
+        frame.width = width;
+        frame.height = height;
+        frame.bump_full(&self.inner.generation);
+        std::mem::replace(&mut frame.data, FrameData::GpuOnly { handle, decoded })
     }
 
     /// Installs re-decoded `with_gpu_only(true)` CPU pixels without bumping `frame.generation`
