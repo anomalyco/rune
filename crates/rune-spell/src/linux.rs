@@ -60,13 +60,14 @@ struct LoadedDict {
 
 struct LoadedState {
     generation: u64,
+    rest_epoch: u64,
     dicts: Vec<LoadedDict>,
     learned: Vec<String>,
 }
 
 impl Default for LoadedState {
     fn default() -> Self {
-        Self { generation: u64::MAX, dicts: Vec::new(), learned: Vec::new() }
+        Self { generation: u64::MAX, rest_epoch: 0, dicts: Vec::new(), learned: Vec::new() }
     }
 }
 
@@ -119,17 +120,30 @@ impl LinuxBackend {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).dicts.iter().map(|d| d.tag.clone()).collect()
     }
 
+    /// Drops cached Hunspell dictionaries outside the state lock while preserving `learned` words,
+    /// resetting `generation` to the unloaded `u64::MAX` sentinel and bumping `rest_epoch` so any
+    /// concurrent in-flight load finishes without re-pinning dictionaries during rest.
+    pub(crate) fn rest_clear(&self) {
+        let dropped = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.generation = u64::MAX;
+            state.rest_epoch = state.rest_epoch.wrapping_add(1);
+            std::mem::take(&mut state.dicts)
+        };
+        drop(dropped);
+    }
+
     /// Returns the loaded dictionaries for `generation` and `active`, reading and parsing any
     /// newly active `.aff`/`.dic` pairs outside the state lock and dropping deselected ones.
     fn ensure_loaded(&self, generation: u64, active: &[String], current_generation: impl Fn() -> u64) -> Vec<Arc<RwLock<rune_hunspell::Dictionary>>> {
-        let (existing, learned) = {
+        let (existing, learned, rest_epoch) = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.generation == generation {
                 return state.dicts.iter().map(|d| Arc::clone(&d.dict)).collect();
             }
             let existing: Vec<(String, usize, Arc<RwLock<rune_hunspell::Dictionary>>)> =
                 state.dicts.iter().map(|d| (d.tag.clone(), d.bytes, Arc::clone(&d.dict))).collect();
-            (existing, state.learned.clone())
+            (existing, state.learned.clone(), state.rest_epoch)
         };
 
         let catalog = self.catalog();
@@ -178,7 +192,7 @@ impl LinuxBackend {
             let extra = |state: &LoadedState| state.learned.get(learned.len()..).map_or_else(Vec::new, <[String]>::to_vec);
             if state.generation == generation {
                 (state.dicts.iter().map(|d| Arc::clone(&d.dict)).collect(), Vec::new())
-            } else if current_generation() == generation {
+            } else if state.rest_epoch == rest_epoch && current_generation() == generation {
                 let handles: Vec<Arc<RwLock<rune_hunspell::Dictionary>>> = next.iter().map(|d| Arc::clone(&d.dict)).collect();
                 let extra = extra(&state);
                 state.generation = generation;
@@ -243,9 +257,22 @@ impl LinuxBackend {
 }
 
 #[cfg_attr(not(all(target_os = "linux", feature = "hunspell")), allow(dead_code))]
+static BACKEND: OnceLock<LinuxBackend> = OnceLock::new();
+
+#[cfg_attr(not(all(target_os = "linux", feature = "hunspell")), allow(dead_code))]
 fn backend() -> &'static LinuxBackend {
-    static BACKEND: OnceLock<LinuxBackend> = OnceLock::new();
-    BACKEND.get_or_init(LinuxBackend::system)
+    BACKEND.get_or_init(|| {
+        rune_core::rest_hooks::register_global_rest_hook(clear_dicts_on_rest);
+        LinuxBackend::system()
+    })
+}
+
+/// Drops cached system Hunspell dictionaries on idle rest without initializing the backend.
+#[cfg_attr(not(all(target_os = "linux", feature = "hunspell")), allow(dead_code))]
+pub(crate) fn clear_dicts_on_rest() {
+    if let Some(backend) = BACKEND.get() {
+        backend.rest_clear();
+    }
 }
 
 #[cfg_attr(not(all(target_os = "linux", feature = "hunspell")), allow(dead_code))]

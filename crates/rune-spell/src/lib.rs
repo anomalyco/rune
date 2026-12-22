@@ -128,6 +128,8 @@ impl Default for CheckedCache {
 }
 
 impl CheckedCache {
+    fn init_thread() -> Self { CHECKED_INIT.try_with(|c| c.set(true)).ok(); register_rest_hook_once(); Self::default() }
+
     fn backing_bytes(&self) -> usize {
         table_bytes::<(u64, Ranges)>(self.entries.capacity()).saturating_add(self.payload_bytes)
     }
@@ -165,18 +167,36 @@ impl CheckedCache {
 }
 
 rune_core::tls::thread_local! {
+    static CHECKED_INIT: Cell<bool> = const { Cell::new(false) };
     /// Each checked text's misspelled words, by the text's hash, for one generation. The keys are
     /// already `FxHasher` digests, so re-hashing them with SipHash buys nothing.
-    static CHECKED: RefCell<CheckedCache> = RefCell::new(CheckedCache::default());
+    static CHECKED: RefCell<CheckedCache> = RefCell::new(CheckedCache::init_thread());
     /// Whether this thread has initialized [`WORDS`], so [`arrivals`] never allocates an inbox on
     /// threads that have never run word-based spellchecking.
     static WORDS_INIT: Cell<bool> = const { Cell::new(false) };
+    static REST_HOOK_REGISTERED: Cell<bool> = const { Cell::new(false) };
     /// Monotonic count of marked worker batches observed on this thread, kept non-destructive so
     /// [`pause::tick`] and [`revision`] never consume each other's notifications.
     static THREAD_ARRIVALS: Cell<u64> = const { Cell::new(0) };
     /// Each checked word's misspelled parts, for one generation (`Words`): a key typed into a
     /// long draft checks the one word it changed, not the draft.
     static WORDS: RefCell<Words> = RefCell::new(Words::init_thread());
+}
+
+fn register_rest_hook_once() {
+    if REST_HOOK_REGISTERED.try_with(|f| !f.replace(true)).unwrap_or(false) {
+        rune_core::rest_hooks::register_thread_rest_hook(clear_thread_caches);
+    }
+}
+
+fn clear_thread_caches() {
+    let current = generation();
+    if CHECKED_INIT.try_with(Cell::get).unwrap_or(false) {
+        CHECKED.try_with(|c| { if let Ok(mut c) = c.try_borrow_mut() { c.reset(current); } }).ok();
+    }
+    if WORDS_INIT.try_with(Cell::get).unwrap_or(false) {
+        WORDS.try_with(|w| { if let Ok(mut w) = w.try_borrow_mut() { w.reset(current); } }).ok();
+    }
 }
 
 /// The dictionaries a field's Spellcheck Languages menu offers, as language tags (`en-US`).
@@ -581,6 +601,7 @@ impl Default for Words {
 impl Words {
     fn init_thread() -> Self {
         WORDS_INIT.try_with(|c| c.set(true)).ok();
+        register_rest_hook_once();
         Self::default()
     }
 
@@ -776,5 +797,7 @@ pub(crate) static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 mod android_tests;
 #[cfg(test)]
 mod linux_tests;
+#[cfg(test)]
+mod rest_tests;
 #[cfg(test)]
 mod tests;
