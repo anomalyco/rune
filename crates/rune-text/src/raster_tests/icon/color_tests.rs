@@ -2,7 +2,8 @@ use rune_core::color::Color;
 
 use crate::icon::color::*;
 use crate::icon::{Icon, IconCacheKey, IconSource, OwnedIcon};
-use rune_image::pixels::Pixels;
+#[cfg(feature = "svg")]
+use rune_image::pixels::{Backing, ImageAtlas, Pixels};
 use crate::TextSystem;
 
 #[cfg(feature = "svg")]
@@ -116,7 +117,8 @@ fn color_icons_rest_evicts_unused_rasters_and_accounts_map_capacity() {
             .saturating_add(hashbrown_map_bytes(
                 ts.raster.color_icons.dynamic_kinds.capacity(),
                 std::mem::size_of::<(u64, (Kind, bool))>(),
-            ));
+            ))
+            .saturating_add(ts.raster.color_icons.docs_estimated_bytes());
         assert_eq!(ts.raster.color_icons.estimated_bytes(), expected);
         if procwatch::gauges_enabled() {
             assert_eq!(ts.raster.color_icons.gauge_bytes(), expected);
@@ -198,4 +200,108 @@ fn color_icons_rest_evicts_unused_rasters_and_accounts_map_capacity() {
     let expected_kinds = if cfg!(feature = "svg") { 2 } else { 1 };
     assert_eq!(text.raster.color_icons.kinds.len(), expected_kinds);
     check_gauge(&text);
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn tint_sensitive_color_icons_do_not_share_compiled_docs_across_tints() {
+    static FLOOD: Icon = Icon::svg(
+        "flood-current",
+        r##"<svg viewBox="0 0 16 16"><defs><filter id="f" x="0" y="0" width="16" height="16" filterUnits="userSpaceOnUse"><feFlood flood-color="currentColor"/></filter></defs><g filter="url(#f)"><rect width="16" height="16" fill="#000000"/></g></svg>"##,
+    );
+    static FALLBACK: Icon = Icon::svg(
+        "url-fallback-current",
+        r##"<svg viewBox="0 0 16 16"><rect width="8" height="16" fill="url(#missing) currentColor"/><rect x="8" width="8" height="16" fill="#00ff00"/></svg>"##,
+    );
+    static ESCAPED_FALLBACK: Icon = Icon::svg(
+        "url-escaped-fallback-current",
+        r##"<svg viewBox="0 0 16 16"><rect width="8" height="16" fill="url&#40;#missing) currentColor"/><rect x="8" width="8" height="16" fill="#00ff00"/></svg>"##,
+    );
+    static ESCAPED_CURRENT: Icon = Icon::svg(
+        "escaped-current-color",
+        r##"<svg viewBox="0 0 16 16"><rect width="8" height="16" fill="current&#67;olor"/><rect x="8" width="8" height="16" fill="#00ff00"/></svg>"##,
+    );
+    let mut text = TextSystem::default();
+    let red = srgb(0xff, 0x00, 0x00);
+    let blue = srgb(0x00, 0x00, 0xff);
+
+    let f_red = text.color_icon(&FLOOD, 16, red, false).expect("flood red").clone();
+    assert_eq!(rgb_at(&f_red, 8, 8), [0xff, 0x00, 0x00, 0xff]);
+    let f_blue = text.color_icon(&FLOOD, 16, blue, false).expect("flood blue");
+    assert_eq!(rgb_at(f_blue, 8, 8), [0x00, 0x00, 0xff, 0xff]);
+
+    let u_red = text.color_icon(&FALLBACK, 16, red, false).expect("fallback red");
+    assert_eq!(rgb_at(u_red, 2, 8), [0xff, 0x00, 0x00, 0xff]);
+    let u_blue = text.color_icon(&FALLBACK, 16, blue, false).expect("fallback blue");
+    assert_eq!(rgb_at(u_blue, 2, 8), [0x00, 0x00, 0xff, 0xff]);
+
+    let e_red = text.color_icon(&ESCAPED_FALLBACK, 16, red, false).expect("escaped fallback red");
+    assert_eq!(rgb_at(e_red, 2, 8), [0xff, 0x00, 0x00, 0xff]);
+    let e_blue = text.color_icon(&ESCAPED_FALLBACK, 16, blue, false).expect("escaped fallback blue");
+    assert_eq!(rgb_at(e_blue, 2, 8), [0x00, 0x00, 0xff, 0xff]);
+
+    let c_red = text.color_icon(&ESCAPED_CURRENT, 16, red, false).expect("escaped current red");
+    assert_eq!(rgb_at(c_red, 2, 8), [0xff, 0x00, 0x00, 0xff]);
+    assert_eq!(rgb_at(c_red, 12, 8), [0x00, 0xff, 0x00, 0xff]);
+    let c_blue = text.color_icon(&ESCAPED_CURRENT, 16, blue, false).expect("escaped current blue");
+    assert_eq!(rgb_at(c_blue, 2, 8), [0x00, 0x00, 0xff, 0xff]);
+    assert_eq!(rgb_at(c_blue, 12, 8), [0x00, 0xff, 0x00, 0xff]);
+
+    // Reloading `f_red` after GPU release and doc eviction must recompile with red, not black/blue.
+    let mut a1 = ImageAtlas::default();
+    a1.set_backing(Backing::Gpu);
+    let p1 = a1.place(&f_red, [16.0, 16.0]).expect("place flood red");
+    a1.drain_page_uploads(p1.page, false, |_, _, _, _, _| {});
+    text.begin_frame();
+    let _ = text.rest();
+    let mut a2 = ImageAtlas::default();
+    a2.set_backing(Backing::Gpu);
+    let p2 = a2.place(&f_red, [16.0, 16.0]).expect("reload flood red");
+    let mut got = None;
+    a2.drain_page_uploads(p2.page, false, |_, _, _, _, b| got = Some([b[0], b[1], b[2], b[3]]));
+    assert_eq!(got, Some([0xff, 0x00, 0x00, 0xff]));
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn gpu_only_color_icon_reloads_synchronously_on_second_atlas_and_after_doc_eviction() {
+    let mut text = TextSystem::default();
+    let px = text.color_icon(&OWN, 16, Color::WHITE, false).expect("own icon").clone();
+
+    let mut atlas1 = ImageAtlas::default();
+    atlas1.set_backing(Backing::Gpu);
+    let p1 = atlas1.place(&px, [16.0, 16.0]).expect("place on first atlas");
+    atlas1.drain_page_uploads(p1.page, false, |_, _, _, _, _| {});
+    assert!(px.rgba().is_empty(), "GPU upload releases static color-icon CPU bytes");
+
+    let mut atlas2 = ImageAtlas::default();
+    atlas2.set_backing(Backing::Gpu);
+    let p2 = atlas2.place(&px, [16.0, 16.0]).expect("second atlas places synchronously via on_reload");
+    let mut got2 = None;
+    atlas2.drain_page_uploads(p2.page, false, |_, _, _, _, b| got2 = Some([b[0], b[1], b[2], b[3]]));
+    assert_eq!(got2, Some([0, 0xff, 0, 255]));
+    assert!(px.rgba().is_empty());
+
+    // Evict cached compiled docs so `Weak<SvgDocument>::upgrade()` fails and `on_reload` recompiles.
+    text.begin_frame();
+    let _ = text.rest();
+    assert_eq!(text.raster.color_icons.docs_estimated_bytes(), 0);
+    let mut atlas3 = ImageAtlas::default();
+    atlas3.set_backing(Backing::Gpu);
+    let p3 = atlas3.place(&px, [16.0, 16.0]).expect("third atlas reloads after doc eviction");
+    let mut got3 = None;
+    atlas3.drain_page_uploads(p3.page, false, |_, _, _, _, b| got3 = Some([b[0], b[1], b[2], b[3]]));
+    assert_eq!(got3, Some([0, 0xff, 0, 255]));
+
+    // Dynamic SVG larger than its 16x16 RGBA raster (1024 B) stays on `Pixels::set` without `on_reload`.
+    let padded = format!(
+        r##"<svg viewBox="0 0 16 16"><rect width="16" height="16" fill="#00ff00"/>{}</svg>"##,
+        " ".repeat(1100)
+    );
+    let large_owned = OwnedIcon::svg("large-dyn", padded);
+    let large_src = IconSource::from(&large_owned);
+    let large_px = text.color_icon_source(&large_src, 16, Color::WHITE, false).expect("large dyn").clone();
+    let pl = atlas1.place(&large_px, [16.0, 16.0]).expect("place large dyn");
+    atlas1.drain_page_uploads(pl.page, false, |_, _, _, _, _| {});
+    assert!(!large_px.rgba().is_empty(), "oversized dynamic SVG keeps CPU bytes via Pixels::set");
 }

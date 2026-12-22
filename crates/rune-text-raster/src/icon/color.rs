@@ -10,6 +10,8 @@
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
+#[cfg(feature = "svg")]
+use std::sync::{Arc, LazyLock};
 
 use rune_core::color::Color;
 use rune_image::pixels::Pixels;
@@ -25,6 +27,17 @@ const BUDGET: usize = 2 * 1024 * 1024;
 pub const MAX_IMAGES: usize = 512;
 /// Maximum dynamic icon classifications retained before unused entries are pruned.
 const MAX_DYNAMIC_KINDS: usize = 1024;
+/// Maximum compiled colour SVG documents retained before unused entries are pruned.
+#[cfg(feature = "svg")]
+const MAX_DOCS: usize = 256;
+/// Maximum estimated Rust-heap bytes of compiled colour SVG documents before pruning.
+#[cfg(feature = "svg")]
+const MAX_DOC_BYTES: usize = 2 * 1024 * 1024;
+/// Shared sandboxed SVG compile options reused across colour icon compilations so header-check
+/// and embedded-raster-decode closures are boxed once per process instead of per cache miss.
+#[cfg(feature = "svg")]
+static SVG_ICON_COMPILE_OPTIONS: LazyLock<rune_svg::CompileOptions> =
+    LazyLock::new(|| rune_image::svg_icon_compile_options([0, 0, 0, 255]));
 
 pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<rune_motion::Fx>>;
 
@@ -37,6 +50,14 @@ pub struct ColorIcons {
     /// Each colour icon's image by cache key, device-pixel side, paint, and quantized stroke-width
     /// scale; None when it can't rasterize.
     pub images: FxMap<(IconCacheKey, u32, Paint, u16), Entry>,
+    /// Bounded cache of compiled SVG documents keyed by `(IconCacheKey, Option<[u8; 4]>)` (`None`
+    /// for docs whose `currentColor` resolves symbolically at render time; `Some(rgba)` for docs
+    /// containing compile-time `currentColor` sinks such as `feFlood`, `feDropShadow`,
+    /// `drop-shadow(...)`, `url(...)` fallbacks, or `color:`).
+    #[cfg(feature = "svg")]
+    docs: FxMap<DocKey, DocEntry>,
+    #[cfg(feature = "svg")]
+    doc_bytes: usize,
     pub bytes: usize,
     gauge: crate::atlas::cache_gauge::CacheLease,
 }
@@ -95,11 +116,67 @@ pub struct Entry {
     used: bool,
 }
 
+#[cfg(feature = "svg")]
+type DocKey = (IconCacheKey, Option<[u8; 4]>);
+
+#[cfg(feature = "svg")]
+struct DocEntry {
+    doc: Arc<rune_svg::SvgDocument>,
+    bytes: usize,
+    used: bool,
+}
+
+#[cfg(feature = "svg")]
+#[derive(Clone, Copy)]
+enum ReloadSource<'a> {
+    Static(&'static str),
+    Dynamic(&'a OwnedIcon),
+}
+
+#[cfg(feature = "svg")]
+enum ReloadBody {
+    Static(&'static str),
+    Dynamic(Arc<str>),
+}
+
+#[cfg(feature = "svg")]
+impl ReloadBody {
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Static(s) => s,
+            Self::Dynamic(s) => s,
+        }
+    }
+}
+
 impl ColorIcons {
+    #[cfg(feature = "svg")]
+    #[inline]
+    fn docs_bytes(&self) -> usize {
+        self.doc_bytes.saturating_add(crate::atlas::cache_gauge::hashbrown_map_bytes(
+            self.docs.capacity(),
+            std::mem::size_of::<(DocKey, DocEntry)>(),
+        ))
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn docs_estimated_bytes(&self) -> usize {
+        #[cfg(feature = "svg")]
+        {
+            self.docs_bytes()
+        }
+        #[cfg(not(feature = "svg"))]
+        {
+            0
+        }
+    }
+
     #[inline]
     pub fn estimated_bytes(&self) -> usize {
         use crate::atlas::cache_gauge::hashbrown_map_bytes;
-        self.bytes
+        let total = self
+            .bytes
             .saturating_add(hashbrown_map_bytes(
                 self.images.capacity(),
                 std::mem::size_of::<((IconCacheKey, u32, Paint, u16), Entry)>(),
@@ -111,7 +188,10 @@ impl ColorIcons {
             .saturating_add(hashbrown_map_bytes(
                 self.dynamic_kinds.capacity(),
                 std::mem::size_of::<(u64, (Kind, bool))>(),
-            ))
+            ));
+        #[cfg(feature = "svg")]
+        let total = total.saturating_add(self.docs_bytes());
+        total
     }
 
     #[inline]
@@ -149,9 +229,58 @@ impl ColorIcons {
                 true
             }
         });
-        if removed_kind || removed_img {
+        #[cfg(feature = "svg")]
+        let removed_doc = {
+            let mut removed = false;
+            self.docs.retain(|k, e| {
+                if k.0 == key {
+                    self.doc_bytes = self.doc_bytes.saturating_sub(e.bytes);
+                    removed = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            removed
+        };
+        #[cfg(not(feature = "svg"))]
+        let removed_doc = false;
+        if removed_kind || removed_img || removed_doc {
             self.sync_gauge();
         }
+    }
+
+    #[cfg(feature = "svg")]
+    fn prune_unused_docs(&mut self) {
+        self.docs.retain(|_, e| e.used);
+        self.doc_bytes = self.docs.values().map(|e| e.bytes).fold(0usize, usize::saturating_add);
+    }
+
+    #[cfg(feature = "svg")]
+    fn get_or_compile_doc(
+        &mut self,
+        key: DocKey,
+        body: &str,
+        vb: [f32; 4],
+    ) -> Option<(Arc<rune_svg::SvgDocument>, bool)> {
+        if let Some(entry) = self.docs.get_mut(&key) {
+            entry.used = true;
+            return Some((Arc::clone(&entry.doc), true));
+        }
+        let doc = Arc::new(compile_doc(body, vb, key.1)?);
+        let bytes = doc.estimated_bytes();
+        let mut cached = false;
+        if bytes <= MAX_DOC_BYTES {
+            if self.docs.len() >= MAX_DOCS || self.doc_bytes.saturating_add(bytes) > MAX_DOC_BYTES {
+                self.prune_unused_docs();
+            }
+            if self.docs.len() < MAX_DOCS && self.doc_bytes.saturating_add(bytes) <= MAX_DOC_BYTES {
+                self.doc_bytes = self.doc_bytes.saturating_add(bytes);
+                self.docs.insert(key, DocEntry { doc: Arc::clone(&doc), bytes, used: true });
+                cached = true;
+            }
+        }
+        Some((doc, cached))
     }
 
     pub fn trim(&mut self) {
@@ -180,10 +309,14 @@ impl ColorIcons {
                 .map(bytes_of)
                 .fold(0usize, usize::saturating_add);
             self.dynamic_kinds.retain(|_, (_, used)| *used);
+            #[cfg(feature = "svg")]
+            self.prune_unused_docs();
         }
         shrink_or_reset(&mut self.images);
         shrink_or_reset(&mut self.dynamic_kinds);
         shrink_or_reset(&mut self.kinds);
+        #[cfg(feature = "svg")]
+        shrink_or_reset(&mut self.docs);
         self.sync_gauge();
     }
 
@@ -197,10 +330,16 @@ impl ColorIcons {
         !self.images.is_empty()
     }
 
-    /// Frees rasterized colour icon images while keeping icon classifications (`kinds`).
+    /// Frees rasterized colour icon images and cached SVG documents while keeping icon
+    /// classifications (`kinds`).
     pub fn release_images(&mut self) {
         self.images = FxMap::default();
         self.bytes = 0;
+        #[cfg(feature = "svg")]
+        {
+            self.docs = FxMap::default();
+            self.doc_bytes = 0;
+        }
         self.sync_gauge();
     }
 
@@ -218,6 +357,16 @@ impl ColorIcons {
         }
         for (_, used) in self.dynamic_kinds.values_mut() {
             *used = false;
+        }
+        #[cfg(feature = "svg")]
+        {
+            if self.doc_bytes > MAX_DOC_BYTES || self.docs.len() > MAX_DOCS {
+                self.prune_unused_docs();
+                dirty = true;
+            }
+            for entry in self.docs.values_mut() {
+                entry.used = false;
+            }
         }
         if dirty {
             self.sync_gauge();
@@ -323,7 +472,17 @@ impl RasterState {
         stroke_scale: f32,
     ) -> Option<&Pixels> {
         let (icon, key, k) = self.kind_cached(icon);
-        self.color_icon_inner(IconData::from_icon(icon), key, k, px, color, one, stroke_scale)
+        self.color_icon_inner(
+            IconData::from_icon(icon),
+            #[cfg(feature = "svg")]
+            ReloadSource::Static(icon.body),
+            key,
+            k,
+            px,
+            color,
+            one,
+            stroke_scale,
+        )
     }
 
     /// Like [`Self::color_icon_scaled`], accepting either a static or dynamic [`IconSource`].
@@ -339,7 +498,17 @@ impl RasterState {
             IconSource::Static(ic) => self.color_icon_scaled(ic, px, color, one, stroke_scale),
             IconSource::Dynamic(owned) => {
                 let (key, k) = self.kind_cached_dynamic(owned);
-                self.color_icon_inner(IconData::from_owned(owned), key, k, px, color, one, stroke_scale)
+                self.color_icon_inner(
+                    IconData::from_owned(owned),
+                    #[cfg(feature = "svg")]
+                    ReloadSource::Dynamic(owned),
+                    key,
+                    k,
+                    px,
+                    color,
+                    one,
+                    stroke_scale,
+                )
             }
         }
     }
@@ -348,6 +517,7 @@ impl RasterState {
     fn color_icon_inner(
         &mut self,
         icon: IconData<'_>,
+        #[cfg(feature = "svg")] reload_src: ReloadSource<'_>,
         key: IconCacheKey,
         k: Kind,
         px: u32,
@@ -365,9 +535,33 @@ impl RasterState {
         let cache_key = (key, px, paint, scale_q);
         if let Some(entry) = self.color_icons.images.get_mut(&cache_key) {
             entry.used = true;
+            #[cfg(feature = "svg")]
+            {
+                let docs = &mut self.color_icons.docs;
+                if let Some(doc) = docs.get_mut(&(key, None)) {
+                    doc.used = true;
+                } else if let Some(doc) = docs.get_mut(&(key, Some(paint.current_rgba()))) {
+                    doc.used = true;
+                }
+            }
         } else {
-            let one_c = matches!(paint, Paint::One(_)).then_some(color);
-            let pixels = rasterize(icon, px, paint.current_rgba(), one_c, scale);
+            let one_rgb = match paint {
+                Paint::One(rgb) => Some(rgb),
+                Paint::Own | Paint::Current(_) => None,
+            };
+            let pixels = rasterize(
+                #[cfg(feature = "svg")]
+                &mut self.color_icons,
+                #[cfg(feature = "svg")]
+                key,
+                #[cfg(feature = "svg")]
+                reload_src,
+                icon,
+                px,
+                paint.current_rgba(),
+                one_rgb,
+                scale,
+            );
             self.color_icons.bytes = self
                 .color_icons
                 .bytes
@@ -389,7 +583,7 @@ fn classify(icon: IconData<'_>, key: IconCacheKey, animated: &mut anim::Animated
                 icon.name
             );
         }
-        return if b.contains("currentColor") { Kind::ColorAndCurrent } else { Kind::Color };
+        return if contains_ascii_ci(b, b"currentcolor") || has_markup_escape(b) { Kind::ColorAndCurrent } else { Kind::Color };
     }
     if anim::may_be_animated(b)
         && let anim::CompileOutcome::Animated(plan) = anim::compile(b, icon.view)
@@ -406,13 +600,13 @@ fn bytes_of(p: &Pixels) -> usize {
 }
 
 #[cfg(feature = "svg")]
-fn rasterize(icon: IconData<'_>, px: u32, current_rgba: [u8; 4], one: Option<Color>, stroke_scale: f32) -> Option<Pixels> {
-    if px == 0 {
-        return None;
-    }
-    let vb = icon.view_box()?;
-    let opts = rune_image::svg_icon_compile_options(current_rgba);
-    let doc = rune_svg::SvgDocument::from_fragment(icon.body, vb, &opts).ok()?;
+fn render_doc(
+    doc: &rune_svg::SvgDocument,
+    px: u32,
+    current_rgba: [u8; 4],
+    one_rgb: Option<[u8; 3]>,
+    stroke_scale: f32,
+) -> Option<(u32, u32, Vec<u8>)> {
     let (w, h, mut rgba) = doc
         .render_rgba(&rune_svg::RenderOptions {
             target_px: [px, px],
@@ -422,21 +616,122 @@ fn rasterize(icon: IconData<'_>, px: u32, current_rgba: [u8; 4], one: Option<Col
         })
         .ok()?;
     // One colour: the drawing's coverage in it; its alpha comes from the instance.
-    if let Some(c) = one {
-        let rgb = [c.r, c.g, c.b].map(|v| (rune_core::color::srgb_encode(v) * 255.0).round() as u8);
+    if let Some(rgb) = one_rgb {
         rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[..3].copy_from_slice(&rgb));
     }
+    Some((w, h, rgba))
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn has_markup_escape(s: &str) -> bool {
+    s.as_bytes().iter().any(|&b| b == b'&' || b == b'\\')
+}
+
+/// Returns `true` when `rune-svg` may resolve `currentColor` eagerly during compilation rather
+/// than symbolically at render time (`feFlood`, `feDropShadow`, CSS `drop-shadow(...)`, `url(...)`
+/// fallback paints, standalone `color=`/`color:`, or XML/CSS escapes `&`/`\`).
+#[cfg(feature = "svg")]
+fn is_tint_sensitive(body: &str) -> bool {
+    if has_markup_escape(body) || contains_ascii_ci(body, b"drop-shadow") {
+        return true;
+    }
+    if !contains_ascii_ci(body, b"currentcolor") {
+        return false;
+    }
+    if contains_ascii_ci(body, b"feflood")
+        || contains_ascii_ci(body, b"fedropshadow")
+        || contains_ascii_ci(body, b"url(")
+    {
+        return true;
+    }
+    let bytes = body.as_bytes();
+    bytes.windows(5).enumerate().any(|(i, w)| {
+        w.eq_ignore_ascii_case(b"color")
+            && i.checked_sub(1).is_none_or(|p| !bytes[p].is_ascii_alphanumeric() && bytes[p] != b'-')
+            && bytes[i + 5..].iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|&b| b == b'=' || b == b':')
+    })
+}
+
+#[cfg(feature = "svg")]
+fn compile_doc(body: &str, vb: [f32; 4], tint: Option<[u8; 4]>) -> Option<rune_svg::SvgDocument> {
+    let base = &*SVG_ICON_COMPILE_OPTIONS;
+    if let Some(cc) = tint {
+        let mut opts = base.clone();
+        opts.current_color = cc;
+        rune_svg::SvgDocument::from_fragment(body, vb, &opts).ok()
+    } else {
+        rune_svg::SvgDocument::from_fragment(body, vb, base).ok()
+    }
+}
+
+#[cfg(feature = "svg")]
+fn rasterize(
+    cache: &mut ColorIcons,
+    key: IconCacheKey,
+    reload_src: ReloadSource<'_>,
+    icon: IconData<'_>,
+    px: u32,
+    current_rgba: [u8; 4],
+    one_rgb: Option<[u8; 3]>,
+    stroke_scale: f32,
+) -> Option<Pixels> {
+    if px == 0 {
+        return None;
+    }
+    let vb = icon.view_box()?;
+    let tint = is_tint_sensitive(icon.body).then_some(current_rgba);
+    let (doc, cached) = cache.get_or_compile_doc((key, tint), icon.body, vb)?;
+    let (w, h, rgba) = render_doc(&doc, px, current_rgba, one_rgb, stroke_scale)?;
+    // Keep `on_reload` strictly weak against `SvgDocument` so pruned or rejected docs are never
+    // retained outside `docs`; skip `set_gpu_only` when the doc was rejected or when a dynamic
+    // icon's retained markup is at least as large as the RGBA raster itself.
+    let reload_body = if cached {
+        match reload_src {
+            ReloadSource::Static(s) => Some(ReloadBody::Static(s)),
+            ReloadSource::Dynamic(owned) if owned.body().len() < rgba.len() => {
+                Some(ReloadBody::Dynamic(Arc::clone(owned.body_arc())))
+            }
+            ReloadSource::Dynamic(_) => None,
+        }
+    } else {
+        None
+    };
     let pixels = Pixels::new();
-    pixels.set(w, h, rgba);
+    if let Some(source) = reload_body {
+        let weak = Arc::downgrade(&doc);
+        pixels.set_gpu_only(w, h, rgba);
+        pixels.on_reload(move |target| {
+            let rendered = if let Some(d) = weak.upgrade() {
+                render_doc(&d, px, current_rgba, one_rgb, stroke_scale)
+            } else {
+                compile_doc(source.as_str(), vb, tint)
+                    .and_then(|d| render_doc(&d, px, current_rgba, one_rgb, stroke_scale))
+            };
+            if let Some((rw, rh, bytes)) = rendered {
+                target.set_gpu_only(rw, rh, bytes);
+            }
+            // On failure, `reload_episode` stays latched so a failing reload never loops per frame.
+        });
+    } else {
+        pixels.set(w, h, rgba);
+    }
     Some(pixels)
 }
 
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-color-icons", not(feature = "svg")))]
-fn rasterize(icon: IconData<'_>, px: u32, current_rgba: [u8; 4], one: Option<Color>, stroke_scale: f32) -> Option<Pixels> {
+fn rasterize(
+    icon: IconData<'_>,
+    px: u32,
+    current_rgba: [u8; 4],
+    one_rgb: Option<[u8; 3]>,
+    stroke_scale: f32,
+) -> Option<Pixels> {
     let mut rgba = super::color_canvas::rasterize_web(icon, px, current_rgba, stroke_scale)?;
     // One colour: the drawing's coverage in it; its alpha comes from the instance.
-    if let Some(c) = one {
-        let rgb = [c.r, c.g, c.b].map(|v| (rune_core::color::srgb_encode(v) * 255.0).round() as u8);
+    if let Some(rgb) = one_rgb {
         rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[..3].copy_from_slice(&rgb));
     }
     let pixels = Pixels::new();
@@ -445,6 +740,12 @@ fn rasterize(icon: IconData<'_>, px: u32, current_rgba: [u8; 4], one: Option<Col
 }
 
 #[cfg(all(not(feature = "svg"), not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-color-icons"))))]
-fn rasterize(_: IconData<'_>, _: u32, _: [u8; 4], _: Option<Color>, _: f32) -> Option<Pixels> {
+fn rasterize(
+    _: IconData<'_>,
+    _: u32,
+    _: [u8; 4],
+    _: Option<[u8; 3]>,
+    _: f32,
+) -> Option<Pixels> {
     None
 }
