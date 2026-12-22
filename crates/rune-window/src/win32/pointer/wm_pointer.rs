@@ -24,7 +24,8 @@ use crate::platform::windows::{Win32PenInfo, Win32PointerSample, Win32TouchInfo}
 use crate::window::WindowId;
 
 use super::{
-    has_active_or_pending_os_drag, is_rune_pointer_active, set_rune_pointer_active,
+    has_active_or_pending_os_drag, is_forwarded_drag_pointer, is_rune_pointer_active,
+    set_forwarded_drag_pointer, set_rune_pointer_active,
 };
 use super::super::dll;
 use super::super::wndproc::WindowData;
@@ -282,12 +283,20 @@ where
         let is_originating = idx < current_frame_len && info.pointerId == frame.pointer_id;
         let skip_record = {
             let mut state = userdata.window_state_lock();
-            if state.promoted_drag_pointer == Some(info.pointerId) {
+            if state.promoted_drag_pointer == Some(info.pointerId)
+                || is_forwarded_drag_pointer(&state, info.pointerId)
+            {
                 set_rune_pointer_active(&mut state, info.pointerId, false);
                 true
+            } else if has_active_or_pending_os_drag(&state)
+                && !is_rune_pointer_active(&state, info.pointerId)
+            {
+                if phase == TouchPhase::Started {
+                    set_forwarded_drag_pointer(&mut state, info.pointerId, true);
+                }
+                true
             } else {
-                let drag_active = has_active_or_pending_os_drag(&state);
-                drag_active && !is_rune_pointer_active(&state, info.pointerId)
+                false
             }
         };
         if skip_record {

@@ -659,6 +659,7 @@ fn mid_drag_second_finger_and_preexisting_finger_stay_balanced() {
         assert_eq!(*events.borrow(), [(61, TouchPhase::Ended)]);
         assert!(!win.window_state_lock().active_rune_pointers.contains(&61));
         assert!(!win.window_state_lock().active_rune_pointers.contains(&62));
+        assert!(win.window_state_lock().forwarded_drag_pointers.contains(&62));
         assert_eq!(take_cached_pointer_source(62), None);
         events.borrow_mut().clear();
 
@@ -685,6 +686,7 @@ fn mid_drag_second_finger_and_preexisting_finger_stay_balanced() {
         assert_eq!(take_nc_down(hwnd), Some(HTRIGHT as usize));
         assert_eq!(*events.borrow(), [(63, TouchPhase::Started)]);
         assert!(!win.window_state_lock().active_rune_pointers.contains(&64));
+        assert!(win.window_state_lock().forwarded_drag_pointers.contains(&64));
         assert_eq!(take_cached_pointer_source(64), None);
     }
 
@@ -789,4 +791,160 @@ fn buffered_event_does_not_inherit_outer_active_pointer_down() {
     let _ = take_nc_down(hwnd);
     let _ = take_cached_pointer_source(80);
     let _ = take_cached_pointer_source(81);
+}
+
+#[test]
+fn forwarded_mid_drag_finger_outliving_drag_stays_forwarded_until_release() {
+    let mut lp = WndProcTestLoop::new();
+    let win = lp.create_window(WindowAttributes::default().with_inner_size(LogicalSize::new(200.0, 80.0)));
+    let hwnd = win.hwnd();
+    let window_id = hwnd_to_window_id(hwnd);
+
+    let touch_info = |id: u32, flags: u32| POINTER_INFO {
+        pointerType: PT_TOUCH,
+        pointerId: id,
+        pointerFlags: flags,
+        ..Default::default()
+    };
+    let resolve = |info: &POINTER_INFO| {
+        let sample = if info.pointerType == PT_PEN {
+            Win32PointerSample::Pen(None)
+        } else {
+            Win32PointerSample::Touch(None)
+        };
+        Some((PhysicalPosition::new(40.0, 20.0), None, Some(sample)))
+    };
+
+    let events = RefCell::new(Vec::<(u64, TouchPhase)>::new());
+    let skipped = Cell::new(0u32);
+    {
+        let _guard = HandlerGuard(&lp.active.runner_shared);
+        // SAFETY: `_guard` clears the handler before `events` drops.
+        unsafe {
+            lp.active.runner_shared.set_event_handler(|ev| {
+                if let InternalEvent::WindowEvent { event: WindowEvent::Touch(t), .. } = ev {
+                    events.borrow_mut().push((t.id, t.phase));
+                    if t.id == 90 && t.phase == TouchPhase::Started {
+                        win.drag_resize_window(ResizeDirection::East).unwrap();
+                    }
+                }
+            });
+        }
+
+        // 1. Pen 90 starts an active drag; finger 91 touches down mid-drag.
+        let pen = [pen_down_info(90)];
+        with_live_window(hwnd as isize, |wd| {
+            assert!(!dispatch_pointer_sample_batch(
+                window_id,
+                PointerFrame { infos: &pen, pointers_per_frame: 1, pointer_id: 90, is_pointer_down: true },
+                wd,
+                resolve,
+                |_| {},
+            ));
+        })
+        .expect("live window");
+        assert_eq!(take_nc_down(hwnd), Some(HTRIGHT as usize));
+        events.borrow_mut().clear();
+
+        with_live_window(hwnd as isize, |wd| {
+            // SAFETY: live test HWND on this UI thread.
+            let res = unsafe { handle_pointer_message(hwnd, WM_POINTERDOWN, 91, 0, wd) };
+            assert!(matches!(res, Some(ProcResult::DefWindowProc(91))));
+        })
+        .expect("live window");
+        assert!(events.borrow().is_empty());
+        assert_eq!(win.window_state_lock().forwarded_drag_pointers, [91]);
+        assert!(!win.window_state_lock().active_rune_pointers.contains(&91));
+
+        // 2. Pen 90 lifts and `WM_EXITSIZEMOVE` ends the drag while finger 91 stays down.
+        with_live_window(hwnd as isize, |wd| {
+            // SAFETY: live test HWND on this UI thread.
+            let res = unsafe { handle_pointer_message(hwnd, WM_POINTERUP, 90, 0, wd) };
+            assert!(matches!(res, Some(ProcResult::DefWindowProc(90))));
+        })
+        .expect("live window");
+        // SAFETY: synthetic size-move exit notification on live test HWND.
+        super::super::ignore(unsafe { SendMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0) });
+        assert!(!win.window_state_lock().dragging);
+        assert_eq!(win.window_state_lock().promoted_drag_pointer, None);
+
+        // 3. Finger 91 moving after drag ends still forwards and never enters Rune.
+        with_live_window(hwnd as isize, |wd| {
+            // SAFETY: live test HWND on this UI thread.
+            let res = unsafe { handle_pointer_message(hwnd, WM_POINTERUPDATE, 91, 0, wd) };
+            assert!(matches!(res, Some(ProcResult::DefWindowProc(91))));
+        })
+        .expect("live window");
+        assert!(events.borrow().is_empty());
+        assert!(!win.window_state_lock().active_rune_pointers.contains(&91));
+        assert_eq!(win.window_state_lock().forwarded_drag_pointers, [91]);
+
+        // 4. Shared frame after drag ends skips finger 91 (without `skip_frame`) and keeps 91 queued.
+        let shared = [
+            touch_info(91, POINTER_FLAG_UPDATE | POINTER_FLAG_INCONTACT),
+            touch_info(92, POINTER_FLAG_DOWN | POINTER_FLAG_INCONTACT),
+        ];
+        with_live_window(hwnd as isize, |wd| {
+            assert!(dispatch_pointer_sample_batch(
+                window_id,
+                PointerFrame { infos: &shared, pointers_per_frame: 2, pointer_id: 92, is_pointer_down: true },
+                wd,
+                resolve,
+                |id| skipped.set(id),
+            ));
+        })
+        .expect("live window");
+        assert_eq!(skipped.get(), 0);
+        assert_eq!(*events.borrow(), [(92, TouchPhase::Started)]);
+        assert!(!win.window_state_lock().active_rune_pointers.contains(&91));
+        assert_eq!(win.window_state_lock().forwarded_drag_pointers, [91]);
+        events.borrow_mut().clear();
+
+        // 5. Finger 91 lifting after drag ends forwards and clears `forwarded_drag_pointers`.
+        with_live_window(hwnd as isize, |wd| {
+            // SAFETY: live test HWND on this UI thread.
+            let res = unsafe { handle_pointer_message(hwnd, WM_POINTERUP, 91, 0, wd) };
+            assert!(matches!(res, Some(ProcResult::DefWindowProc(91))));
+        })
+        .expect("live window");
+        assert!(events.borrow().is_empty());
+        assert!(!win.window_state_lock().active_rune_pointers.contains(&91));
+        assert!(win.window_state_lock().forwarded_drag_pointers.is_empty());
+
+        // 6. Fresh `WM_POINTERDOWN` reusing finger 91's ID works normally and enters Rune.
+        assert!(!should_forward_pointer_to_def_proc(&mut win.window_state_lock(), WM_POINTERDOWN, 91));
+        let down91 = [touch_info(91, POINTER_FLAG_DOWN | POINTER_FLAG_INCONTACT)];
+        with_live_window(hwnd as isize, |wd| {
+            assert!(dispatch_pointer_sample_batch(
+                window_id,
+                PointerFrame { infos: &down91, pointers_per_frame: 1, pointer_id: 91, is_pointer_down: true },
+                wd,
+                resolve,
+                |id| skipped.set(id),
+            ));
+        })
+        .expect("live window");
+        assert_eq!(skipped.get(), 91);
+        assert_eq!(*events.borrow(), [(91, TouchPhase::Started)]);
+        assert!(win.window_state_lock().active_rune_pointers.contains(&91));
+
+        // 7. `WM_POINTERCAPTURECHANGED` clears forwarded contact after drag ends, and reused-ID
+        //    `WM_POINTERDOWN` clears any stale forwarded entry.
+        win.window_state_lock().forwarded_drag_pointers.push(93);
+        with_live_window(hwnd as isize, |wd| {
+            // SAFETY: live test HWND on this UI thread.
+            let res = unsafe { handle_pointer_message(hwnd, WM_POINTERCAPTURECHANGED, 93, 0, wd) };
+            assert!(matches!(res, Some(ProcResult::DefWindowProc(93))));
+        })
+        .expect("live window");
+        assert!(win.window_state_lock().forwarded_drag_pointers.is_empty());
+        win.window_state_lock().forwarded_drag_pointers.push(94);
+        assert!(!should_forward_pointer_to_def_proc(&mut win.window_state_lock(), WM_POINTERDOWN, 94));
+        assert!(win.window_state_lock().forwarded_drag_pointers.is_empty());
+    }
+
+    // `WM_DESTROY` clears `forwarded_drag_pointers`.
+    win.window_state_lock().forwarded_drag_pointers.push(95);
+    drop(lp);
+    assert!(win.window_state_lock().forwarded_drag_pointers.is_empty());
 }

@@ -319,10 +319,12 @@ pub(crate) unsafe fn handle_pointer_message(
                 msg,
                 pointer_id,
             );
+            if msg == WM_POINTERDOWN
+                || (forward && matches!(msg, WM_POINTERUP | WM_POINTERCAPTURECHANGED))
+            {
+                let _ = take_cached_pointer_source(pointer_id);
+            }
             if forward {
-                if matches!(msg, WM_POINTERUP | WM_POINTERCAPTURECHANGED) {
-                    let _ = take_cached_pointer_source(pointer_id);
-                }
                 return Some(ProcResult::DefWindowProc(wparam));
             }
             if msg == WM_POINTERCAPTURECHANGED {
@@ -341,7 +343,20 @@ pub(crate) unsafe fn handle_pointer_message(
     }
 }
 
-const MAX_ACTIVE_RUNE_POINTERS: usize = 32;
+const MAX_TRACKED_POINTERS: usize = 32;
+
+fn set_bounded_pointer_id(list: &mut Vec<u32>, pointer_id: u32, present: bool) {
+    if present {
+        if !list.contains(&pointer_id) {
+            if list.len() >= MAX_TRACKED_POINTERS {
+                list.remove(0);
+            }
+            list.push(pointer_id);
+        }
+    } else {
+        list.retain(|&id| id != pointer_id);
+    }
+}
 
 /// Returns whether an OS move/size drag is currently deferred or active on `state`.
 #[inline]
@@ -358,17 +373,21 @@ pub(super) fn is_rune_pointer_active(state: &WindowState, pointer_id: u32) -> bo
 }
 
 /// Records or clears whether `pointer_id` has an active in-contact `Touch` lifecycle in Rune.
+#[inline]
 pub(super) fn set_rune_pointer_active(state: &mut WindowState, pointer_id: u32, active: bool) {
-    if active {
-        if !state.active_rune_pointers.contains(&pointer_id) {
-            if state.active_rune_pointers.len() >= MAX_ACTIVE_RUNE_POINTERS {
-                state.active_rune_pointers.remove(0);
-            }
-            state.active_rune_pointers.push(pointer_id);
-        }
-    } else {
-        state.active_rune_pointers.retain(|&id| id != pointer_id);
-    }
+    set_bounded_pointer_id(&mut state.active_rune_pointers, pointer_id, active);
+}
+
+/// Returns whether `pointer_id` started mid-drag and is being forwarded to `DefWindowProcW`.
+#[inline]
+pub(super) fn is_forwarded_drag_pointer(state: &WindowState, pointer_id: u32) -> bool {
+    state.forwarded_drag_pointers.contains(&pointer_id)
+}
+
+/// Records or clears a mid-drag contact forwarded to `DefWindowProcW` without entering Rune.
+#[inline]
+pub(super) fn set_forwarded_drag_pointer(state: &mut WindowState, pointer_id: u32, active: bool) {
+    set_bounded_pointer_id(&mut state.forwarded_drag_pointers, pointer_id, active);
 }
 
 fn should_forward_pointer_to_def_proc(
@@ -385,12 +404,25 @@ fn should_forward_pointer_to_def_proc(
             state.pending_drag = None;
         }
         set_rune_pointer_active(state, pointer_id, false);
-        return has_active_or_pending_os_drag(state);
+        set_forwarded_drag_pointer(state, pointer_id, false);
+        if has_active_or_pending_os_drag(state) {
+            set_forwarded_drag_pointer(state, pointer_id, true);
+            return true;
+        }
+        return false;
     }
     if matches_promoted {
         if matches!(msg, WM_POINTERUP | WM_POINTERCAPTURECHANGED) {
             state.promoted_drag_pointer = None;
             state.pending_drag = None;
+        }
+        set_rune_pointer_active(state, pointer_id, false);
+        set_forwarded_drag_pointer(state, pointer_id, false);
+        return true;
+    }
+    if is_forwarded_drag_pointer(state, pointer_id) {
+        if matches!(msg, WM_POINTERUP | WM_POINTERCAPTURECHANGED) {
+            set_forwarded_drag_pointer(state, pointer_id, false);
         }
         set_rune_pointer_active(state, pointer_id, false);
         return true;
