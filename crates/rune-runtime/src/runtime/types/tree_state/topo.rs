@@ -6,7 +6,7 @@ use std::ops::Range;
 use super::super::topo::debug_verify_topo;
 use super::super::topo::{decode, is_ancestor_or_eq, next_skip_unbounded};
 use super::{
-    ChildrenIter, ChildrenRevIter, Node, NodeSlot, PreorderCursor, PreorderIter, SlotTopo,
+    ChildrenIter, ChildrenRevIter, Node, NodeId, NodeSlot, PreorderCursor, PreorderIter, SlotTopo,
     TreeState, rebuild_topo, reserve_quarter_octave,
 };
 
@@ -344,5 +344,76 @@ impl TreeState {
             return None;
         }
         next_skip_unbounded(&self.nodes, &self.topo, root)
+    }
+
+    /// Resolves a stable [`NodeId`] to its current [`NodeSlot`] (backed by `node_index` until
+    /// `EG2-PR8c` delegates directly to `LayoutStore::slot_of_id`).
+    #[inline]
+    #[doc(hidden)]
+    pub fn slot_of_id(&self, id: NodeId) -> Option<NodeSlot> {
+        self.node_index.get(&id).copied()
+    }
+
+    /// Number of currently live nodes (present plus exiting).
+    #[inline]
+    #[doc(hidden)]
+    pub fn live_len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether no live nodes (present or exiting) exist in the tree.
+    #[inline]
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Number of live present (non-exiting) nodes.
+    #[inline]
+    #[doc(hidden)]
+    pub fn present_count(&self) -> usize {
+        self.present_len.min(self.nodes.len())
+    }
+
+    /// Number of live exiting nodes.
+    #[inline]
+    #[doc(hidden)]
+    pub fn exiting_count(&self) -> usize {
+        self.nodes.len().saturating_sub(self.present_len)
+    }
+
+    /// Mutable reference to the node at `s`, or `None` if out of bounds.
+    #[inline]
+    #[doc(hidden)]
+    pub fn get_node_mut(&mut self, s: NodeSlot) -> Option<&mut Node> {
+        self.nodes.get_mut(s)
+    }
+
+    /// Iterates every live `(NodeSlot, &Node)` (present plus exiting).
+    #[inline]
+    #[doc(hidden)]
+    pub fn walk_nodes(&self) -> impl Iterator<Item = (NodeSlot, &Node)> + '_ {
+        self.nodes.iter().enumerate()
+    }
+
+    /// Iterates every live present `(NodeSlot, &Node)` in slot order.
+    #[inline]
+    #[doc(hidden)]
+    pub fn walk_present_nodes(&self) -> impl Iterator<Item = (NodeSlot, &Node)> + '_ {
+        self.nodes[..self.present_count()].iter().enumerate()
+    }
+
+    /// Finds the first live `NodeSlot` (present or exiting) whose node satisfies `pred`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn find_slot(&self, mut pred: impl FnMut(&Node) -> bool) -> Option<NodeSlot> {
+        self.nodes.iter().position(|n| pred(n))
+    }
+
+    /// Finds the first present `NodeSlot` whose node satisfies `pred`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn find_present_slot(&self, mut pred: impl FnMut(&Node) -> bool) -> Option<NodeSlot> {
+        self.nodes[..self.present_count()].iter().position(|n| pred(n))
     }
 }
