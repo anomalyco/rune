@@ -17,8 +17,8 @@ impl Rng {
     fn below(&mut self, n: usize) -> usize { (self.f64() * n as f64) as usize }
 }
 
-fn line_bits(l: &Line) -> (usize, usize, u64, u64, u64, u64, u64, u64, u64, bool, u64, bool, u8) {
-    (l.start, l.end, l.width.to_bits(), l.natural.to_bits(), l.word_spacing.to_bits(), l.tracking.to_bits(), l.hanging.to_bits(), l.opening.to_bits(), l.residual.to_bits(), l.relaxed, l.cost.to_bits(), l.last, l.fitness)
+fn line_bits(l: &Line) -> (usize, usize, [u64; 8], bool, bool, u8) {
+    (l.start, l.end, [l.width.to_bits(), l.natural.to_bits(), l.word_spacing.to_bits(), l.tracking.to_bits(), l.hanging.to_bits(), l.opening.to_bits(), l.residual.to_bits(), l.cost.to_bits()], l.relaxed, l.last, l.fitness)
 }
 
 fn assert_layout_bits_eq(a: &Layout, b: &Layout, ctx: &str) {
