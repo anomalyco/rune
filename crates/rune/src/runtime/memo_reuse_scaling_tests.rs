@@ -306,13 +306,11 @@ fn clean_apply_spans_emits_maximal_subruns_around_group_fade_matched_and_looping
 
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let idx_of = |nodes: &[Node], key: &str| {
-        nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect(key)
-    };
-    let sb = idx_of(&rt.core().tree.nodes, "sidebar");
-    let fade = idx_of(&rt.core().tree.nodes, "fade");
-    let matched = idx_of(&rt.core().tree.nodes, "match");
-    let spin = idx_of(&rt.core().tree.nodes, "spin");
+    let idx_of = |key: &str| rt.core().tree.find_slot(|n| n.key.as_deref() == Some(key)).expect(key);
+    let sb = idx_of("sidebar");
+    let fade = idx_of("fade");
+    let matched = idx_of("match");
+    let spin = idx_of("spin");
     let span_len = rt.core().tree.live_len() - sb;
     assert_eq!(span_len, 10);
 
@@ -581,10 +579,10 @@ fn memo_with_input_moves_non_input_siblings_clones_input_and_restores_on_discard
             }))
     }
     let path_ptr = |rt: &Runtime<App>, key: &str| -> usize {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect(key).path.as_ptr() as usize
+        rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).expect(key).path.as_ptr() as usize
     };
     let epoch_of = |rt: &Runtime<App>, key: &str| -> u32 {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect(key).epoch
+        rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).expect(key).epoch
     };
 
     let mut draft = TextEdit::new("hello");
@@ -615,7 +613,7 @@ fn memo_with_input_moves_non_input_siblings_clones_input_and_restores_on_discard
     assert_eq!(epoch_of(&rt, "sib-before"), ep_before);
     assert_eq!(epoch_of(&rt, "sib-after"), ep_after);
     assert_ne!(epoch_of(&rt, "field"), ep_field0, "cloned input node bumps paint epoch");
-    assert!(rt.tree.nodes.iter().all(|n| !n.is_moved_stub()));
+    assert!(rt.tree.iter_nodes().all(|n| !n.is_moved_stub()));
 
     // 2. Direct layout-read change forces `settle_layout_reads` -> `discard_measured` ->
     //    `restore_moved_nodes` -> re-measure on the mixed span (moved siblings + cloned input).
@@ -629,8 +627,8 @@ fn memo_with_input_moves_non_input_siblings_clones_input_and_restores_on_discard
     assert_eq!(path_ptr(&rt, "chip-5"), ptr_chip, "interior sibling restored and re-moved");
     assert_eq!(path_ptr(&rt, "sib-after"), ptr_after, "trailing sibling restored and re-moved");
     assert_ne!(epoch_of(&rt, "field"), ep_field1);
-    assert!(rt.tree.nodes.iter().all(|n| !n.is_moved_stub()));
-    let field = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap();
+    assert!(rt.tree.iter_nodes().all(|n| !n.is_moved_stub()));
+    let field = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("field")).unwrap();
     assert!(field.input.as_ref().is_some_and(|i| i.edit.focused && i.edit.text == "hello"));
 
     // 3. Explicit `restore_moved_nodes` rollback check on a raw mixed span leaves `old_nodes` intact.
@@ -746,10 +744,10 @@ fn flattened_memo_capability_flags_match_slice_contents_and_pixel_aspect_invalid
     assert!(saw_plain && saw_input && saw_pic, "expected plain, input, and pixel_aspect flags");
 
     // Triggering `s.tick == 1` changes `px` from 4x2 to 4x4 during commit, rejecting `pic-m` reuse.
-    let pic_h_before = rt.geom().h(rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pic")).unwrap());
+    let pic_h_before = rt.geom().h(rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("pic")).unwrap());
     rt.update(|s, _| s.tick = 1);
     rt.frame(1.0 / 60.0);
-    let pic_h_after = rt.geom().h(rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pic")).unwrap());
+    let pic_h_after = rt.geom().h(rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("pic")).unwrap());
     assert!(
         (pic_h_after - pic_h_before * 2.0).abs() < 1.0,
         "pixel aspect change must invalidate reused memo: {pic_h_before} -> {pic_h_after}"
@@ -763,14 +761,8 @@ fn flattened_memo_capability_flags_match_slice_contents_and_pixel_aspect_invalid
 
     // Dynamically promoting an already-mounted input inside `input-m` to secure (as `sync_focus`
     // does in `input/focus/set.rs`) must reject reuse even though `FlattenedMemo::HAS_SECURE` was 0.
-    let fld_node = rt
-        .core_mut()
-        .tree
-        .nodes
-        .iter_mut()
-        .find(|n| n.key.as_deref() == Some("fld"))
-        .unwrap();
-    fld_node.cold_mut().a11y.secure = true;
+    let fld_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("fld")).unwrap();
+    rt.core_mut().tree.node_mut(fld_idx).cold_mut().a11y.secure = true;
     rt.update(|s, _| s.tick = 3);
     rt.frame(1.0 / 60.0);
     let reused_after_secure = rt.core().commit.memo_reuse.last_reused_nodes;
@@ -877,7 +869,7 @@ fn direct_root_text_input_memo_parity_editing_and_discard_measured_rollback() {
     assert!(rt_m.core().commit.memo_reuse.last_reused_nodes >= 1);
     both(&mut rt_m, &mut rt_f, |rt| rt.update(|s, _| *s.header_h = 48.0));
     assert_eq!((rt_m.commit.memo_builds(), rt_m.core().commit.memo_reuse.flattened.len()), (builds_after_edit, 1));
-    assert!(rt_m.core().commit.memo_reuse.last_reused_nodes >= 1 && rt_m.tree.nodes.iter().all(|n| !n.is_moved_stub()));
+    assert!(rt_m.core().commit.memo_reuse.last_reused_nodes >= 1 && rt_m.tree.iter_nodes().all(|n| !n.is_moved_stub()));
 }
 
 #[test]

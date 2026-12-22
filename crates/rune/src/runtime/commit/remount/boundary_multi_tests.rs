@@ -253,13 +253,13 @@ fn wrapped_horizontal_grow_scroll_x_preserves_intrinsic_height_in_non_stretching
 
     let mut rt = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let nodes = &rt.core().tree.nodes;
-    let outer = nodes
-        .iter()
+    let tree = &rt.core().tree;
+    let outer = tree
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("hstrip-outer"))
         .expect("outer wrapper");
-    let inner = nodes
-        .iter()
+    let inner = tree
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("hstrip"))
         .expect("inner horizontal scrollport");
     let (outer_h, (inner_w, inner_h)) = (rt.geom().h(outer), rt.node_size(inner));

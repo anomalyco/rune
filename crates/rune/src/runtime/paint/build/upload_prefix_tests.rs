@@ -855,10 +855,10 @@ fn subtree_rejects_has_outline_glyph_landing_to_still_and_non_zero_capture_slot(
     rt.state.tail.set("v1");
     rt.frame(1.0 / 60.0);
 
-    let nodes = &rt.core().tree.nodes;
-    let list_idx = nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("lead_list"))
+    let list_idx = rt
+        .core()
+        .tree
+        .find_slot(|n| n.key.as_deref() == Some("lead_list"))
         .unwrap();
     let max_inst = rt.instances.len();
 

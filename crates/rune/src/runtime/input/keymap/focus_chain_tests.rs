@@ -188,9 +188,7 @@ fn keymap_focus_chain_handles_stale_oob_modal_and_layer_scope_after_tree_shrinks
 
     // Shrink `tree.nodes` without refreshing `modal_scope` so `keymap_focus_chain` and key
     // dispatch must ignore the stale out-of-bounds modal and layer indices without panicking.
-    rt.core_mut().tree.nodes.truncate(2);
-    rt.core_mut().tree.root_origins.truncate(2);
-    rt.core_mut().tree.nodes_replaced();
+    rt.core_mut().tree.truncate_slots_for_test(2);
 
     assert_eq!(rt.core().active_modal(), None);
     assert!(!rt.core().allowed(stale_modal));

@@ -92,30 +92,33 @@ fn update_layer_paint_order_matches_full_sort_across_ranks_and_sticky() {
     check_case(&mut rt, "paint-order-only");
 
     // All-zero ranks even when `has_paint_order = true`.
-    for n in &mut rt.core_mut().tree.nodes {
+    rt.core_mut().tree.for_each_node_mut(|n| {
         if n.vis.paint_order != 0 {
             n.vis.cold_mut().paint_order = 0;
         }
-    }
+    });
     rt.core_mut().tree.has_paint_order = true;
     check_case(&mut rt, "all-zero");
     assert!(rt.core().paint.order_ranks.is_empty());
 
     // All-negative ranks.
-    for (i, n) in rt.core_mut().tree.nodes.iter_mut().enumerate() {
+    let mut i = 0usize;
+    rt.core_mut().tree.for_each_node_mut(|n| {
         n.vis.cold_mut().paint_order = -((i % 5) as i16 + 1);
-    }
+        i += 1;
+    });
     check_case(&mut rt, "all-negative");
 
     // All-positive ranks.
-    for (i, n) in rt.core_mut().tree.nodes.iter_mut().enumerate() {
+    let mut i = 0usize;
+    rt.core_mut().tree.for_each_node_mut(|n| {
         n.vis.cold_mut().paint_order = (i % 5) as i16 + 1;
-    }
+        i += 1;
+    });
     check_case(&mut rt, "all-positive");
 
     // Empty tree with both flags enabled.
-    rt.core_mut().tree.nodes.clear();
-    rt.core_mut().tree.root_origins.clear();
+    rt.core_mut().tree.clear_slots_for_test();
     rt.core_mut().tree.has_paint_order = true;
     rt.core_mut().tree.has_sticky = true;
     rt.core_mut().tree.has_above = false;
@@ -825,8 +828,7 @@ fn mark_ranges_into_and_painted_selection_ranges_into_reuse_capacity_in_node_ord
     let first_path = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("first"))
         .unwrap()
         .path
@@ -834,8 +836,7 @@ fn mark_ranges_into_and_painted_selection_ranges_into_reuse_capacity_in_node_ord
     let second_path = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("second"))
         .unwrap()
         .path

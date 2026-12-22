@@ -35,7 +35,7 @@ fn find_elem<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<ElementInfo> {
 
 fn caret_target_key_and_byte<S: 'static>(rt: &Runtime<S>) -> Option<(String, usize)> {
     let core = rt.core();
-    let (fi, byte, _) = core.caret_browse_focus_in(&core.tree.nodes)?;
+    let (fi, byte, _) = core.caret_browse_focus_in_tree()?;
     let key = core.tree.node(fi).key.as_deref().unwrap_or(core.tree.node(fi).path.as_str()).to_owned();
     Some((key, byte))
 }

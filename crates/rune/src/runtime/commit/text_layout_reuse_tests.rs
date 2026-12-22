@@ -12,8 +12,7 @@ use crate::runtime::types::Node;
 fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
@@ -30,7 +29,7 @@ struct TextSnapshot {
     height_bits: u32,
 }
 
-fn snapshot_node(nodes: &[Node], n: &Node, geom: crate::runtime::types::NodeGeom<'_>) -> TextSnapshot {
+fn snapshot_node(tree: &crate::runtime::types::TreeState, n: &Node, geom: crate::runtime::types::NodeGeom<'_>) -> TextSnapshot {
     let (lines, width_bits, full_width_bits, height_bits) = match n.text_layout() {
         Some(l) => {
             let v = l.view();
@@ -44,10 +43,10 @@ fn snapshot_node(nodes: &[Node], n: &Node, geom: crate::runtime::types::NodeGeom
         }
         None => (0, 0, 0, 0),
     };
-    let idx = nodes.iter().position(|x| std::ptr::eq(x, n)).unwrap();
+    let idx = tree.find_slot(|x| std::ptr::eq(x, n)).unwrap();
     TextSnapshot {
-        local: { let l = geom.local_of(nodes, n); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
-        target: geom.target(nodes, idx).map(f32::to_bits),
+        local: { let l = geom.local_with_parent(n, n.parent().and_then(|p| tree.get_node(p))); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
+        target: geom.target_of(n, geom.origin(idx)).map(f32::to_bits),
         inset: geom.inset(n).map(f32::to_bits),
         elided: n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)),
         lines,
@@ -68,8 +67,8 @@ fn assert_matches_fresh<S: Clone + 'static>(
     let mut fresh = Runtime::new(state, view, viewport, env);
     fresh.frame(0.0);
     for key in keys {
-        let a = snapshot_node(&actual.tree.nodes, node_by_key(actual, key), actual.geom());
-        let b = snapshot_node(&fresh.tree.nodes, node_by_key(&fresh, key), fresh.geom());
+        let a = snapshot_node(&actual.tree, node_by_key(actual, key), actual.geom());
+        let b = snapshot_node(&fresh.tree, node_by_key(&fresh, key), fresh.geom());
         assert_eq!(a, b, "node {key:?} diverged from fresh uncached layout");
     }
 }
@@ -163,7 +162,7 @@ fn streaming_sibling_update_preserves_reused_text_layouts_and_skips_lay_out_text
             let n = node_by_key(&rt, k);
             let addr = n.text_layout().expect("initial layout").address();
             let elided = n.elided.map(|e| (e.head, e.tail, e.ellipsis_len));
-            (addr, elided, n.epoch, n.text_epoch(), snapshot_node(&rt.tree.nodes, n, rt.geom()))
+            (addr, elided, n.epoch, n.text_epoch(), snapshot_node(&rt.tree, n, rt.geom()))
         })
         .collect();
     assert!(node_by_key(&rt, "trunc_0").elided.is_some());
@@ -185,7 +184,7 @@ fn streaming_sibling_update_preserves_reused_text_layouts_and_skips_lay_out_text
         assert_eq!(n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)), *elided, "{k} must preserve elided");
         assert_eq!(n.epoch, *epoch, "{k} must preserve PaintKeep epoch");
         assert_eq!(n.text_epoch(), *text_epoch, "{k} must preserve text_epoch");
-        assert_eq!(snapshot_node(&rt.tree.nodes, n, rt.geom()), *snap, "{k} geometry must stay identical");
+        assert_eq!(snapshot_node(&rt.tree, n, rt.geom()), *snap, "{k} geometry must stay identical");
     }
 
     let mut all_keys = memo_keys;
@@ -552,14 +551,14 @@ fn inline_and_trailing_children_reposition_when_preserved_text_shifts_vertically
     rt.frame(2.0 / 60.0);
     assert_eq!(rt.paint_keep_mismatches(), 0);
     let badge_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("elided_badge")).unwrap();
-    assert!(super::inline::is_elided_inline_child(&rt.core().tree.nodes, rt.core().geom(), badge_idx));
+    assert!(super::inline::is_elided_inline_child_tree(&rt.core().tree, rt.core().geom(), badge_idx));
     assert_matches_fresh(&rt, State { header_h: 60.0 }, view, (120.0, 400.0), env, &keys);
 
     rt.set_viewport((440.0, 400.0), 2.0);
     rt.frame(3.0 / 60.0);
     assert_eq!(rt.paint_keep_mismatches(), 0);
     let badge_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("elided_badge")).unwrap();
-    assert!(!super::inline::is_elided_inline_child(&rt.core().tree.nodes, rt.core().geom(), badge_idx));
+    assert!(!super::inline::is_elided_inline_child_tree(&rt.core().tree, rt.core().geom(), badge_idx));
     assert_matches_fresh(&rt, State { header_h: 60.0 }, view, (440.0, 400.0), env, &keys);
 }
 
@@ -700,7 +699,7 @@ fn virtual_list_remount_reuses_staying_row_text_layouts() {
         }
     }
     assert_eq!(rt.paint_keep_mismatches(), 0);
-    if let Some(n) = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("vtext-5")) {
+    if let Some(n) = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("vtext-5")) {
         assert!(
             Rc::ptr_eq(n.text_layout().unwrap().single().unwrap(), &staying_before),
             "staying virtual row text must keep exact Rc::ptr_eq across Remount"

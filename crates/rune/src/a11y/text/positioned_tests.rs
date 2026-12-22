@@ -642,7 +642,7 @@ fn shaped_waiting_indented_pill_and_uncopied_skip_whitespace_word_starts() {
     );
     rt_w.frame(0.0);
     let pl = {
-        let n = rt_w.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("log")).unwrap();
+        let n = rt_w.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("log")).unwrap();
         let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().unwrap() else { panic!() };
         pl.clone()
     };

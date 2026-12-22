@@ -198,13 +198,13 @@ fn tabular_live_text_handles_fallback_transitions_selectable_a11y_and_font_switc
         rt.state.prop.set(pv);
         rt.frame((step + 1) as f64 / 60.0);
 
-        let val_has_tab = rt.core().tree.nodes.iter()
+        let val_has_tab = rt.core().tree.iter_nodes()
             .find(|n| n.key.as_deref() == Some("val"))
             .unwrap()
             .cold
             .get()
             .is_some_and(|c| c.tabular_layout.is_some());
-        let prop_has_tab = rt.core().tree.nodes.iter()
+        let prop_has_tab = rt.core().tree.iter_nodes()
             .find(|n| n.key.as_deref() == Some("prop"))
             .unwrap()
             .cold

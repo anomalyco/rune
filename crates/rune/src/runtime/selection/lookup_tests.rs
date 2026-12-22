@@ -464,9 +464,9 @@ fn positioned_text_lookup_trims_uncopied_and_secure_ancestors_suppress_highlight
 
         assert!(core.highlight_boxes(sec_idx, sec_target).is_empty());
         assert!(core.highlight_boxes_in(&prefix, sec_idx, sec_target, 1.0).is_empty());
-        assert_eq!(core.highlight_inline_target_in(&core.tree.nodes, None, "sec-mark"), None);
+        assert_eq!(core.highlight_inline_target_in_tree(None, "sec-mark"), None);
         assert_eq!(core.highlight_inline_target_in(&prefix, None, "sec-mark"), None);
-        assert_eq!(core.highlight_target_in(&core.tree.nodes, None, "sec-mark"), None);
+        assert_eq!(core.highlight_target_in_tree(None, "sec-mark"), None);
         assert_eq!(core.highlight_target_in(&prefix, None, "sec-mark"), None);
         assert_eq!(core.highlight_target_in_subtree(sec_wrap_idx, "sec-mark"), None);
         assert_eq!(core.find_highlight_box("sec-mark"), None);

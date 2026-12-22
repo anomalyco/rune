@@ -351,7 +351,7 @@ fn stick_bottom_scroll_into_view_and_caret_respect_growth_child_margins() {
     settle(&mut caret_rt, 60);
     let field_idx = node_idx(&caret_rt, "field");
     assert!(
-        caret_rt.core().stack_row_dy(&caret_rt.tree.nodes, field_idx).abs() < 1e-4,
+        caret_rt.core().stack_row_dy_in_tree(field_idx).abs() < 1e-4,
         "stack_row_dy must be 0 at rest"
     );
     let field_el = el_by_key(&caret_rt, "field");
@@ -683,7 +683,7 @@ fn negative_margin_slack_and_out_of_flow_child_dy() {
     // never inherit preceding growth deltas in `stack_row_dy`.
     let overlay_idx = node_idx(&rt, "overlay");
     assert_eq!(
-        rt.core().stack_row_dy(&rt.tree.nodes, overlay_idx),
+        rt.core().stack_row_dy_in_tree(overlay_idx),
         0.0,
         "out-of-flow child must report zero stack_row_dy"
     );

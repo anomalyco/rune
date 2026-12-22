@@ -81,7 +81,7 @@ fn keyed_highlight_target_lays_out_only_matching_highlights() {
 
     let core = rt.core();
     let i = text_node_index(&rt);
-    let all_boxes = core.highlight_boxes_in(&core.tree.nodes, i, core.node_target(i), 1.0);
+    let all_boxes = core.highlight_boxes_in_tree(i, core.node_target(i), 1.0);
     let expected_for = |key: &str| {
         let spec = core.tree.node(i).text().unwrap();
         let wanted: Vec<usize> = spec.cold.highlights.iter().enumerate()
@@ -90,20 +90,20 @@ fn keyed_highlight_target_lays_out_only_matching_highlights() {
         union_rects(all_boxes.iter().filter(|(k, _)| wanted.contains(k)).map(|&(_, r)| r)).unwrap()
     };
 
-    let (single, single_queries) = count_span_box_queries(|| core.highlight_target_in(&core.tree.nodes, None, "w10"));
+    let (single, single_queries) = count_span_box_queries(|| core.highlight_target_in_tree(None, "w10"));
     let (node_single, rect_single) = single.expect("w10 target");
     assert_eq!(node_single, i);
     assert!(close(rect_single, expected_for("w10")), "got {rect_single:?}");
     assert_eq!(single_queries, 1, "single-key highlight read should query only its 1 span");
 
-    let (shared, shared_queries) = count_span_box_queries(|| core.highlight_target_in(&core.tree.nodes, None, "shared"));
+    let (shared, shared_queries) = count_span_box_queries(|| core.highlight_target_in_tree(None, "shared"));
     let (node_shared, rect_shared) = shared.expect("shared target");
     assert_eq!(node_shared, i);
     assert!(close(rect_shared, expected_for("shared")), "got {rect_shared:?}");
     assert!(rect_shared[3] - rect_shared[1] > 25.0, "shared highlights should span multiple lines: {rect_shared:?}");
     assert_eq!(shared_queries, 2, "two-highlight shared key should query only its 2 spans");
 
-    let (missing, missing_queries) = count_span_box_queries(|| core.highlight_target_in(&core.tree.nodes, None, "missing"));
+    let (missing, missing_queries) = count_span_box_queries(|| core.highlight_target_in_tree(None, "missing"));
     assert!(missing.is_none());
     assert_eq!(missing_queries, 0, "missing key should query 0 spans");
 }
@@ -126,19 +126,19 @@ fn keyed_highlight_inline_target_lays_out_only_matching_highlights() {
         union_rects(all_inline.iter().filter(|(k, _)| wanted.contains(k)).map(|&(_, r)| r)).unwrap()
     };
 
-    let (single, single_queries) = count_span_box_queries(|| core.highlight_inline_target_in(&core.tree.nodes, None, "w10"));
+    let (single, single_queries) = count_span_box_queries(|| core.highlight_inline_target_in_tree(None, "w10"));
     let (node_single, rect_single) = single.expect("w10 inline target");
     assert_eq!(node_single, i);
     assert!(close(rect_single, expected_for("w10")), "got {rect_single:?}");
     assert_eq!(single_queries, 1, "single-key inline read should query only its 1 span");
 
-    let (shared, shared_queries) = count_span_box_queries(|| core.highlight_inline_target_in(&core.tree.nodes, None, "shared"));
+    let (shared, shared_queries) = count_span_box_queries(|| core.highlight_inline_target_in_tree(None, "shared"));
     let (node_shared, rect_shared) = shared.expect("shared inline target");
     assert_eq!(node_shared, i);
     assert!(close(rect_shared, expected_for("shared")), "got {rect_shared:?}");
     assert_eq!(shared_queries, 2, "two-highlight shared inline key should query only its 2 spans");
 
-    let (missing, missing_queries) = count_span_box_queries(|| core.highlight_inline_target_in(&core.tree.nodes, None, "missing"));
+    let (missing, missing_queries) = count_span_box_queries(|| core.highlight_inline_target_in_tree(None, "missing"));
     assert!(missing.is_none());
     assert_eq!(missing_queries, 0, "missing inline key should query 0 spans");
 }

@@ -43,10 +43,10 @@ fn rect_bits(r: MRect) -> [u32; 4] {
 fn assert_nodes_bit_exact<S: 'static>(rt_cand: &Runtime<S>, rt_ref: &Runtime<S>, label: &str) {
     let cand_core = rt_cand.core();
     let ref_core = rt_ref.core();
-    let cand_nodes = &cand_core.tree.nodes;
-    let ref_nodes = &ref_core.tree.nodes;
-    assert_eq!(cand_nodes.len(), ref_nodes.len(), "{label}: node count mismatch");
-    for (i, (a, b)) in cand_nodes.iter().zip(ref_nodes.iter()).enumerate() {
+    let cand_tree = &cand_core.tree;
+    let ref_tree = &ref_core.tree;
+    assert_eq!(cand_tree.live_len(), ref_tree.live_len(), "{label}: node count mismatch");
+    for (i, (a, b)) in cand_tree.iter_nodes().zip(ref_tree.iter_nodes()).enumerate() {
         let p = a.path.as_str();
         assert_eq!(p, b.path.as_str(), "{label}: path mismatch at {i}");
         assert_eq!(a.key, b.key, "{label}: key mismatch at {i} ({p:?})");

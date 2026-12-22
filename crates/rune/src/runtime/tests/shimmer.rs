@@ -599,7 +599,7 @@ fn counter_sliding_shimmer_keeps_loop_vis_consistent_across_sweep_bounds() {
         let find = |key: &str| rt.tree.find_slot(|n| n.path.ends_with(key)).unwrap();
         let (label, sheen, lit) = (find("/label"), find("/sheen"), find("/lit"));
         assert_eq!(
-            paint::state::PaintState::slide_counter_parent(&rt.tree.nodes, &rt.motion, lit),
+            paint::state::PaintState::slide_counter_parent_in(&rt.tree, &rt.motion, lit),
             Some(sheen),
             "step {step}: lit must resolve sheen as its counter-slide parent",
         );

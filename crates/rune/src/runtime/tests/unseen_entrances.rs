@@ -105,7 +105,7 @@ fn typing_beside_mounted_scroll_list_avoids_per_offscreen_built_matches_scans() 
             assert!(core.tree.built, "tree must be built before typing");
             assert!(core.paint.spatial.is_active(), "scroll viewport must open a spatial scope");
             let mut count = 0usize;
-            for i in 0..core.tree.live_len() {
+            for (i, _) in core.tree.iter_slot_nodes() {
                 if !core.paint.seen()[i] {
                     if let Some(slot) = core.paint.spatial.cur_node_sid.get_mut(i) {
                         *slot = 0;
@@ -211,8 +211,7 @@ fn fallback_spatial_offset_tracks_built_matches_invalidation_across_reorders() {
         let swap_rows = |rt: &mut Runtime<()>| {
             let core = rt.core_mut();
             let hi = row_1.max(row_2);
-            core.tree.nodes.swap(row_1, row_2);
-            core.tree.root_origins.swap(row_1, row_2);
+            core.tree.swap_slots_for_test(row_1, row_2);
             core.paint.drawn.swap(row_1, row_2);
             core.paint.inh_scratch.swap(row_1, row_2);
             if core.paint.drawn_scale.len() > hi {
@@ -225,7 +224,6 @@ fn fallback_spatial_offset_tracks_built_matches_invalidation_across_reorders() {
             let seen_2 = core.paint.seen[row_2];
             core.paint.seen.set(row_1, seen_2);
             core.paint.seen.set(row_2, seen_1);
-            core.tree.nodes_replaced();
         };
 
         swap_rows(&mut rt);

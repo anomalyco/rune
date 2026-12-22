@@ -385,7 +385,7 @@ fn waiting_paragraphs_skip_contextual_shaping_in_fast_mode_and_preserve_exact_mo
     rt.frame(0.0);
 
     let pl = {
-        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("log")).unwrap();
+        let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("log")).unwrap();
         let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().expect("log layout") else {
             panic!("expected ParagraphLayout");
         };
@@ -426,6 +426,6 @@ fn waiting_paragraphs_skip_contextual_shaping_in_fast_mode_and_preserve_exact_mo
     // Non-input by_line activation populates the tree without draining waiting paragraphs.
     rt.a11y_activate("Log");
     let _ = rt.a11y_update().expect("initial log tree");
-    let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("log")).unwrap();
+    let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("log")).unwrap();
     assert!(matches!(n.text_layout(), Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting()));
 }

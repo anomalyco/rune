@@ -26,7 +26,7 @@ fn maybe_memo(use_memo: bool, id: impl Into<String>, ver: impl std::hash::Hash, 
 fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
     let scale = fresh_rt.env().scale;
     assert_eq!(memo_rt.tree.live_len(), fresh_rt.tree.live_len(), "{step}: node count");
-    for (idx, (a, b)) in memo_rt.tree.nodes.iter().zip(&fresh_rt.tree.nodes).enumerate() {
+    for (idx, (a, b)) in memo_rt.tree.iter_nodes().zip(fresh_rt.tree.iter_nodes()).enumerate() {
         assert_eq!(a.id, b.id, "{step}: node[{idx}] ({}) id", a.path);
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.key, b.key, "{step}: node[{idx}] key");
@@ -723,7 +723,7 @@ fn move_path_preserves_allocations_and_matches_fresh_across_exits_focus_selectio
 
     // Proof that `same_path` memo reuse moves `Node`s rather than cloning their owned heap strings.
     let path_ptr = |rt: &Runtime<MoveHarness>, path: &str| {
-        rt.tree.nodes.iter().find(|n| n.path == path).unwrap().path.as_ptr() as usize
+        rt.tree.iter_nodes().find(|n| n.path == path).unwrap().path.as_ptr() as usize
     };
     let p_styled = path_ptr(&rt_m, "#0/styled-0/p");
     let p_long = path_ptr(&rt_m, "#0/long-list-memo/items/li-95/t");
@@ -731,7 +731,7 @@ fn move_path_preserves_allocations_and_matches_fresh_across_exits_focus_selectio
     // Non-committing `content_height()` must leave `rt_m.tree.nodes` intact AND recycle `spare_nodes`.
     assert_eq!(rt_m.content_height(), rt_f.content_height(), "content_height matches");
     assert!(rt_m.tree.spare_nodes.capacity() >= rt_m.tree.live_len(), "content_height recycled spare_nodes");
-    let (buf_a, buf_b) = (rt_m.tree.nodes.as_ptr() as usize, rt_m.tree.spare_nodes.as_ptr() as usize);
+    let (buf_a, buf_b) = (rt_m.tree.storage_ptr(), rt_m.tree.spare_nodes.as_ptr() as usize);
 
     for k in 0..4 {
         step_both(&mut rt_m, &mut rt_f, 1.0 / 120.0, &format!("steady-move-{k}"), |rt| {
@@ -739,7 +739,7 @@ fn move_path_preserves_allocations_and_matches_fresh_across_exits_focus_selectio
         });
         assert_eq!(path_ptr(&rt_m, "#0/styled-0/p"), p_styled, "styled memo path moved without reallocation");
         assert_eq!(path_ptr(&rt_m, "#0/long-list-memo/items/li-95/t"), p_long, "long-list node moved without reallocation");
-        let pair = (rt_m.tree.nodes.as_ptr() as usize, rt_m.tree.spare_nodes.as_ptr() as usize);
+        let pair = (rt_m.tree.storage_ptr(), rt_m.tree.spare_nodes.as_ptr() as usize);
         assert!(pair == (buf_a, buf_b) || pair == (buf_b, buf_a), "nodes and spare_nodes ping-pong without reallocating");
     }
 

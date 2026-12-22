@@ -90,8 +90,22 @@ pub(super) fn assert_nodes_match(
     taffy_owned: Option<&LayoutEngine>,
     taffy_borrowed: Option<&LayoutEngine>,
 ) {
-    assert_eq!(owned.len(), borrowed.len(), "node count");
-    for (i, (a, b)) in owned.iter().zip(borrowed.iter()).enumerate() {
+    assert_nodes_match_iter(owned.len(), owned.iter(), tables_owned, borrowed.len(), borrowed.iter(), tables_borrowed, taffy_owned, taffy_borrowed);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_nodes_match_iter<'a>(
+    owned_len: usize,
+    owned: impl Iterator<Item = &'a Node>,
+    tables_owned: &types::NodeTables,
+    borrowed_len: usize,
+    borrowed: impl Iterator<Item = &'a Node>,
+    tables_borrowed: &types::NodeTables,
+    taffy_owned: Option<&LayoutEngine>,
+    taffy_borrowed: Option<&LayoutEngine>,
+) {
+    assert_eq!(owned_len, borrowed_len, "node count");
+    for (i, (a, b)) in owned.zip(borrowed).enumerate() {
         assert_eq!(a.id, b.id, "node {i} id");
         assert_eq!(a.path, b.path, "node {i} path");
         assert_eq!(a.key, b.key, "node {i} key");
@@ -176,9 +190,9 @@ fn memo_children_and_plain_children_flatten_to_matching_node_tables() {
     let mut memoed = Runtime::new(S { edit: TextEdit::new("hello"), px: sample_pixels(), use_memo: true }, view, (320.0, 240.0), env);
     plain.frame(0.0);
     memoed.frame(0.0);
-    assert_nodes_match(&plain.tree.nodes, &plain.tree.tables, &memoed.tree.nodes, &memoed.tree.tables, None, None);
-    for i in 0..plain.tree.live_len() { assert_eq!(plain.node_target(i), memoed.node_target(i), "node {i} target"); }
-    for i in 0..plain.tree.live_len() {
+    assert_nodes_match_iter(plain.tree.live_len(), plain.tree.iter_nodes(), &plain.tree.tables, memoed.tree.live_len(), memoed.tree.iter_nodes(), &memoed.tree.tables, None, None);
+    for (i, _) in plain.tree.iter_slot_nodes() { assert_eq!(plain.node_target(i), memoed.node_target(i), "node {i} target"); }
+    for (i, _) in plain.tree.iter_slot_nodes() {
         assert_eq!(plain.node_local(i), memoed.node_local(i), "node {i} local");
     }
 }
@@ -509,11 +523,11 @@ fn prepare_text_sanitizes_secure_decorations_and_rejects_live_text_with_span_sty
     }
     let mut rt = Runtime::new(Card { open: true, hi_c }, card_view, (200.0, 80.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let open_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("sec")).unwrap();
+    let open_node = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("sec")).unwrap();
     assert_eq!(open_node.text().unwrap().cold.highlights.len(), 1);
     rt.update(|s, _| s.open = false);
     assert!(rt.frame(1.0 / 60.0));
-    let exit_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("sec")).unwrap();
+    let exit_node = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("sec")).unwrap();
     assert!(rt.is_exiting(exit_node.id));
     assert!(
         exit_node.text().unwrap().cold.highlights.is_empty(),
@@ -569,8 +583,7 @@ fn node_extra_pool_recycles_across_rebuilds_and_releases_on_rest() {
     // steady rebuilds must allocate 0 new `Box<NodeExtra>`s and reuse pooled addresses.
     let ptrs_c1: HashSet<usize> = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .filter_map(|n| n.cold.extra().map(|p| std::ptr::from_ref(p).addr()))
         .collect();
     assert_eq!(ptrs_c1.len(), 1000);
@@ -597,8 +610,7 @@ fn node_extra_pool_recycles_across_rebuilds_and_releases_on_rest() {
     assert!(hits3 >= 1000);
     let reused_from_c1 = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .filter_map(|n| n.cold.extra().map(|p| std::ptr::from_ref(p).addr()))
         .filter(|addr| ptrs_c1.contains(addr))
         .count();
@@ -682,8 +694,7 @@ fn prepare_text_carries_shape_key_from_old_node_and_rekeys_on_any_change() {
     rt.frame(0.0);
     let shape0 = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("lbl"))
         .unwrap()
         .text_spec()
@@ -694,14 +705,14 @@ fn prepare_text_carries_shape_key_from_old_node_and_rekeys_on_any_change() {
     // Sibling changes while `"lbl"` is rebuilt identically: carries `shape0` directly.
     rt.update(|s, _| s.tick = 1);
     rt.frame(1.0 / 60.0);
-    let lbl1 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("lbl")).unwrap().text_spec().unwrap();
+    let lbl1 = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("lbl")).unwrap().text_spec().unwrap();
     assert_eq!(lbl1.shape(), Some(shape0));
     assert_eq!(lbl1.shape_key(1.0), Some(shape0.1));
 
     // Content change recomputes shape key.
     rt.update(|s, _| s.label = "updated label");
     rt.frame(2.0 / 60.0);
-    let lbl2 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("lbl")).unwrap().text_spec().unwrap();
+    let lbl2 = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("lbl")).unwrap().text_spec().unwrap();
     assert_ne!(lbl2.shape().unwrap().1, shape0.1);
     assert_eq!(lbl2.shape_key(1.0), Some(lbl2.shape().unwrap().1));
 
@@ -709,7 +720,7 @@ fn prepare_text_carries_shape_key_from_old_node_and_rekeys_on_any_change() {
     let shape2 = lbl2.shape().unwrap().1;
     rt.update(|s, _| s.size = 18.0);
     rt.frame(3.0 / 60.0);
-    let lbl3 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("lbl")).unwrap().text_spec().unwrap();
+    let lbl3 = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("lbl")).unwrap().text_spec().unwrap();
     assert_ne!(lbl3.shape().unwrap().1, shape2);
     assert_eq!(lbl3.shape_key(1.0), Some(lbl3.shape().unwrap().1));
 
@@ -717,7 +728,7 @@ fn prepare_text_carries_shape_key_from_old_node_and_rekeys_on_any_change() {
     let shape3 = lbl3.shape().unwrap().1;
     rt.update(|s, _| s.rtl = true);
     rt.frame(4.0 / 60.0);
-    let lbl4 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("lbl")).unwrap().text_spec().unwrap();
+    let lbl4 = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("lbl")).unwrap().text_spec().unwrap();
     assert_ne!(lbl4.shape().unwrap().1, shape3);
     assert_eq!(lbl4.shape_key(1.0), Some(lbl4.shape().unwrap().1));
 }
@@ -831,7 +842,7 @@ fn plain_same_slot_reuse_matches_fresh_commit_and_rejects_mutations() {
 
     // Switch active pair [0, 1] -> [2, 3]: 196 untouched cells + 4 unchanged unkeyed text children
     // + 19 untouched 10-child rows reuse (219 total), while mutated wrappers bump epoch.
-    let epoch_of = |rt: &crate::Runtime<GridS>, k: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().epoch();
+    let epoch_of = |rt: &crate::Runtime<GridS>, k: &str| rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap().epoch();
     let epochs_before = [0, 1, 2, 3, 4].map(|i| epoch_of(&rt, &format!("c-{i}")));
     plain_reuse::reset_plain_slot_reuse_hits();
     rt.update(|s, tx| { tx.instant(); s.active = [2, 3]; });
@@ -845,7 +856,7 @@ fn plain_same_slot_reuse_matches_fresh_commit_and_rejects_mutations() {
     assert_instances_bit_identical(rt.instances(), fresh.instances(), "toggle-2-of-200");
     assert_eq!(rt.a11y_json(), fresh.a11y_json(), "toggle-2-of-200 a11y");
     assert_eq!(rt.tree.live_len(), fresh.tree.live_len());
-    for (i, (a, b)) in rt.tree.nodes.iter().zip(&fresh.tree.nodes).enumerate() {
+    for (i, (a, b)) in rt.tree.iter_nodes().zip(fresh.tree.iter_nodes()).enumerate() {
         assert_eq!(a.path, b.path);
         assert_eq!(rt.node_local_of(a), fresh.node_local_of(b), "local rect mismatch at {}", a.path);
         assert_eq!(rt.node_target(i).map(f32::to_bits), fresh.node_target(i).map(f32::to_bits), "target mismatch at {}", a.path);
@@ -861,7 +872,7 @@ fn plain_same_slot_reuse_matches_fresh_commit_and_rejects_mutations() {
         ("mutate-key", "c-15-renamed", 218, |s| s.renamed_key = Some((15, "c-15-renamed"))),
     ];
     for (step, (label, target_key, expected_hits, mutate)) in mutations.into_iter().enumerate() {
-        let prev_epoch = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(target_key)).map(Node::epoch);
+        let prev_epoch = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(target_key)).map(Node::epoch);
         plain_reuse::reset_plain_slot_reuse_hits();
         rt.update(|s, tx| {
             tx.instant();
@@ -881,7 +892,7 @@ fn plain_same_slot_reuse_matches_fresh_commit_and_rejects_mutations() {
 
     // Adding an on_click handler must fail closed on the wrapper (unchanged unkeyed text child
     // still reuses) and deliver real click hits.
-    let c16_epoch_before = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c-16")).unwrap().epoch();
+    let c16_epoch_before = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("c-16")).unwrap().epoch();
     plain_reuse::reset_plain_slot_reuse_hits();
     rt.update(|s, tx| {
         tx.instant();
@@ -889,7 +900,7 @@ fn plain_same_slot_reuse_matches_fresh_commit_and_rejects_mutations() {
     });
     rt.frame(7.0 / 60.0);
     assert_eq!(plain_reuse::plain_slot_reuse_hits(), 219);
-    let c16_epoch_after = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c-16")).unwrap().epoch();
+    let c16_epoch_after = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("c-16")).unwrap().epoch();
     assert_ne!(c16_epoch_after, c16_epoch_before, "clickable c-16 must miss wrapper reuse");
     rt.click("c-16");
     rt.frame(8.0 / 60.0);
@@ -1141,7 +1152,7 @@ fn inline_transition_presets_skip_node_cold_and_preserve_semantics() {
     }
     let mut rt = crate::Runtime::new(S { mode: 1, show_animated: false }, view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let item_epoch = |rt: &crate::Runtime<S>| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("item")).unwrap().epoch;
+    let item_epoch = |rt: &crate::Runtime<S>| rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("item")).unwrap().epoch;
     let e_none = item_epoch(&rt);
 
     plain_reuse::reset_plain_slot_reuse_hits();
@@ -1157,7 +1168,7 @@ fn inline_transition_presets_skip_node_cold_and_preserve_semantics() {
 
     rt.update(|s, tx| { tx.animated(); s.show_animated = true; });
     rt.frame(3.0 / 60.0);
-    let id_of = |k: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id;
+    let id_of = |k: &str| rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap().id;
     assert_eq!(rt.scene.phase(id_of("row-unset")), Some(PresencePhase::Present));
     assert!(matches!(rt.scene.phase(id_of("row-opac")), Some(PresencePhase::Entering)));
 }

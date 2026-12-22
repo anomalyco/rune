@@ -178,7 +178,7 @@ fn first_deferred_run<S: 'static>(rt: &crate::Runtime<S>) -> (usize, usize, usiz
     let list_idx = vp.list_idx();
     for idx in (list_idx + 1)..rt.tree.live_len() {
         if rt.tree.node(idx).parent() == Some(list_idx)
-            && let Some((start, end)) = vp.unpinned_offscreen_run_at(&rt.tree.nodes, idx)
+            && let Some((start, end)) = vp.unpinned_offscreen_run_at_tree(&rt.tree, idx)
             && end > start + 1
         {
             return (list_idx, start, end);

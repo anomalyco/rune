@@ -114,7 +114,7 @@ fn keyed_plain_reuse_resyncs_cursor_after_head_churn_and_swap() {
     let mut fresh = Runtime::new(S { items: fresh_items }, view, (400.0, 800.0), Env::new(true, 1.0));
     fresh.frame(0.0);
     assert_eq!(rt.core().tree.live_len(), fresh.core().tree.live_len());
-    for (idx, (a, b)) in rt.core().tree.nodes.iter().zip(fresh.core().tree.nodes.iter()).enumerate() {
+    for (idx, (a, b)) in rt.core().tree.iter_nodes().zip(fresh.core().tree.iter_nodes()).enumerate() {
         assert_eq!(a.path, b.path);
         assert_eq!(rt.core().node_local_of(a), fresh.core().node_local_of(b), "local mismatch at {}", a.path);
         assert_eq!(rt.core().node_target(idx), fresh.core().node_target(idx), "target mismatch at {}", a.path);
@@ -223,7 +223,7 @@ fn assert_plain_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &
     assert_eq!(rt.a11y_json(), fresh.a11y_json(), "{label}: a11y_json mismatch");
     let (a, b) = (rt.core(), fresh.core());
     assert_eq!(a.tree.live_len(), b.tree.live_len(), "{label}: node count mismatch");
-    for (idx, (na, nb)) in a.tree.nodes.iter().zip(&b.tree.nodes).enumerate() {
+    for (idx, (na, nb)) in a.tree.iter_nodes().zip(b.tree.iter_nodes()).enumerate() {
         assert_eq!(na.path, nb.path, "{label}: path mismatch at {idx}");
         let (la, lb) = (a.node_local(idx), b.node_local(idx));
         assert_eq!(la.x.to_bits(), lb.x.to_bits(), "{label}: local.x at {}", na.path);
@@ -352,7 +352,7 @@ fn shared_handlers_reuse_coalesce_and_reject_capturing_closures() {
 
     // 2. Roll back via discard_measured and confirm handlers return intact without stubs.
     rt.core_mut().discard_measured(measured);
-    assert!(rt.core().tree.nodes.iter().all(|n| !n.is_moved_stub()));
+    assert!(rt.core().tree.iter_nodes().all(|n| !n.is_moved_stub()));
     assert!(
         rt.core().tree.node(b0_idx)
             .handlers
@@ -561,7 +561,7 @@ fn small_container_with_nested_and_memo_child_coalesces_and_rolls_back() {
         measured.memo_reused.iter().map(|s| (s.new_start, s.old_start, s.len, s.same_path, s.moved)).collect::<Vec<_>>()
     );
     rt.core_mut().discard_measured(measured);
-    assert!(rt.core().tree.nodes.iter().all(|n| !n.is_moved_stub()));
+    assert!(rt.core().tree.iter_nodes().all(|n| !n.is_moved_stub()));
 
     // 2. Commit steady rebuild and verify handlers + memo reuse count.
     reset_plain_slot_reuse_hits();
@@ -631,8 +631,7 @@ fn find_node_by_key<'a, S: 'static>(
 ) -> &'a crate::runtime::types::Node {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key}"))
 }
@@ -981,7 +980,7 @@ fn deferred_offscreen_text_patch_child_memo_gate_and_discard_rollback() {
             assert!(!ms.deferred_offscreen() && ms.text_layout().is_some());
         }
         rt.core_mut().discard_measured(measured);
-        assert!(rt.core().tree.nodes.iter().all(|n| !n.is_moved_stub()));
+        assert!(rt.core().tree.iter_nodes().all(|n| !n.is_moved_stub()));
         let (rl, rs) = (find_node_by_key(&rt, "leaf-80"), find_node_by_key(&rt, "sib-80"));
         assert_eq!((rl.text_spec().unwrap().content_str(), rl.text_epoch(), rl.epoch()), ("old", old_te, old_ne));
         assert!(rl.deferred_offscreen() && rl.text_layout().is_none() && rs.deferred_offscreen() && rs.text_layout().is_none());

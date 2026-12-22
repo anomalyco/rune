@@ -52,7 +52,9 @@ fn abandon_build_staging_clears_kept_lists_culled_rows_inputs_and_windows() {
     let mut rt = crate::Runtime::new(Form::default(), view, (80.0, 60.0), Env::default());
     rt.frame(0.0);
     let (core, app) = rt.split_mut();
-    let input = core.tree.nodes.iter_mut().find_map(|n| n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()).and_then(|r| r.input.take())).expect("the view has a field");
+    let mut input = None;
+    core.tree.for_each_node_mut(|n| { if input.is_none() { input = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()).and_then(|r| r.input.take()); } });
+    let input = input.expect("the view has a field");
     let (mut m, _text) = core.measurement(&app, true);
     m.kept_lists.push(("list".to_owned(), Vec::new()));
     m.virtual_culled.insert("list/row".to_owned());
@@ -189,10 +191,10 @@ fn non_committing_measure_reuses_spare_layout_accounts_bytes_and_drops_on_trim_a
 }
 
 fn assert_node_index_matches_tree(core: &RuntimeCore) {
-    let nodes = &core.tree.nodes;
-    assert_eq!(core.tree.node_index.len(), nodes.len(), "node_index len drifted from tree.nodes");
-    assert!(core.tree.node_index.is_synced_len(nodes.len()), "node_index must remain synced after probe discard");
-    for (i, n) in nodes.iter().enumerate() {
+    let tree = &core.tree;
+    assert_eq!(tree.node_index.len(), tree.live_len(), "node_index len drifted from tree.nodes");
+    assert!(tree.node_index.is_synced_len(tree.live_len()), "node_index must remain synced after probe discard");
+    for (i, n) in tree.iter_slot_nodes() {
         assert_eq!(
             core.tree.slot_of_id(n.id),
             Some(i),
@@ -547,13 +549,13 @@ fn unrecovered_non_committing_probe_panic_rolls_back_all_probe_state() {
     // deterministically populated before the probe's `abandon_build_staging` clears it.
     let mut form_rt = crate::Runtime::new(Form::default(), view, (80.0, 60.0), Env::default());
     form_rt.frame(0.0);
-    let input = form_rt
-        .core_mut()
-        .tree
-        .nodes
-        .iter_mut()
-        .find_map(|n| n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()).and_then(|r| r.input.take()))
-        .expect("form fixture has an input");
+    let mut input = None;
+    form_rt.core_mut().tree.for_each_node_mut(|n| {
+        if input.is_none() {
+            input = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()).and_then(|r| r.input.take());
+        }
+    });
+    let input = input.expect("form fixture has an input");
 
     let mut rt = crate::Runtime::new(State { skip: 0, boom: false }, boom_view, (160.0, 120.0), Env::new(true, 1.0));
     rt.enable_key_warnings();

@@ -1,12 +1,9 @@
 use super::*;
 use crate::el::{GrowthSpec, ScrollSpec, col, el};
 
-fn fold_span(nodes: &[Node], key: &str) -> (usize, usize) {
-    let j = nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect("fold row");
-    let mut end = j + 1;
-    while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= j) {
-        end += 1;
-    }
+fn fold_span(tree: &types::TreeState, key: &str) -> (usize, usize) {
+    let j = tree.find_slot(|n| n.key.as_deref() == Some(key)).expect("fold row");
+    let end = tree.subtree_skip_next(j).unwrap_or(tree.live_len());
     (j, end)
 }
 
@@ -50,7 +47,7 @@ fn fold_leading_top_header_rejects_clipped_intermediate_ancestors() {
 
     let mut plain = Runtime::new((true, ClipKind::None), view, (300.0, 600.0), Env::new(true, 1.0));
     plain.frame(0.0);
-    let (j, end) = fold_span(&plain.tree.nodes, "turn");
+    let (j, end) = fold_span(&plain.tree, "turn");
     assert!(fold_leading_top_header(&plain.tree.nodes, plain.geom(), j, end).is_some(), "unclipped group qualifies");
 
     for kind in [ClipKind::Soft, ClipKind::Rounded, ClipKind::Corners] {
@@ -58,7 +55,7 @@ fn fold_leading_top_header_rejects_clipped_intermediate_ancestors() {
         rt.frame(0.0);
         rt.update(|s, _| s.0 = true);
         rt.frame(1.0 / 120.0);
-        let (j, end) = fold_span(&rt.tree.nodes, "turn");
+        let (j, end) = fold_span(&rt.tree, "turn");
         assert_eq!(
             fold_leading_top_header(&rt.tree.nodes, rt.geom(), j, end),
             None,
@@ -135,14 +132,14 @@ fn fold_leading_top_header_rejects_partial_height_intermediate_ancestor() {
     rt.frame(0.0);
     rt.update(|open, _| *open = true);
     rt.frame(1.0 / 120.0);
-    let (j, end) = fold_span(&rt.tree.nodes, "turn");
+    let (j, end) = fold_span(&rt.tree, "turn");
     assert_eq!(fold_leading_top_header(&rt.tree.nodes, rt.geom(), j, end), None);
     assert!(!rt.motion.fold_headers.contains_key(&rt.tree.node(j).id));
 
     // Full-height wrapper inside a bottom-padded fold (`turn.pb(16.0)`) reaches `target[3] - inset[3]` and qualifies.
     let mut full = Runtime::new(true, full_padded_view, (300.0, 600.0), Env::new(true, 1.0));
     full.frame(0.0);
-    let (fj, fend) = fold_span(&full.tree.nodes, "turn");
+    let (fj, fend) = fold_span(&full.tree, "turn");
     let hdr_idx = full.tree.find_slot(|n| n.key.as_deref() == Some("hdr")).unwrap();
     assert_eq!(fold_leading_top_header(&full.tree.nodes, full.geom(), fj, fend), Some((hdr_idx, 0.0)));
 }
@@ -177,7 +174,7 @@ fn fold_leading_top_header_computes_sticky_top_showing_tail_inset_and_glides_cle
     );
     run.idle(0.1);
     run.step();
-    let (j, end) = fold_span(&run.rt.tree.nodes, "turn");
+    let (j, end) = fold_span(&run.rt.tree, "turn");
     let hdr_idx = run.rt.tree.find_slot(|n| n.key.as_deref() == Some("hdr")).unwrap();
     assert_eq!(
         fold_leading_top_header(&run.rt.tree.nodes, run.rt.geom(), j, end),
@@ -226,7 +223,7 @@ fn restore_above_shifts_active_glide_destination_with_offset() {
     let scroll_idx = rt.core().scroll_viewport("scroll").unwrap();
     let scroll_id = rt.tree.node(scroll_idx).id;
     let stack_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("stack")).unwrap();
-    let fold_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("fold")).unwrap().id;
+    let fold_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("fold")).unwrap().id;
 
     {
         let st = rt.scroll.scrolls.get_mut(&scroll_id).unwrap();

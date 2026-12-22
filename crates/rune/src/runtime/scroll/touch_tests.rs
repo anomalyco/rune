@@ -615,7 +615,7 @@ fn touch_hold_bounds_changes_rebase_partial_grow_shrink_trim_horizontal_and_redu
     use std::borrow::Cow;
 
     const FRAME: f64 = 1.0 / 60.0;
-    let id_of = |nodes: &[Node], key: &str| nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+    let id_of = |tree: &crate::runtime::types::TreeState, key: &str| tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
 
     // 1. Partial growth (still in bottom overscroll) + shrink from in-bounds and overscroll.
     fn box_view(h: &f32, _: &mut Cx<f32>) -> El {
@@ -625,7 +625,7 @@ fn touch_hold_bounds_changes_rebase_partial_grow_shrink_trim_horizontal_and_redu
     }
     let mut rt = Runtime::new(800.0f32, box_view, (300.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let list = id_of(&rt.tree.nodes, "list");
+    let list = id_of(&rt.tree, "list");
     rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, 600.0));
     rt.frame(FRAME);
 
@@ -718,7 +718,7 @@ fn touch_hold_bounds_changes_rebase_partial_grow_shrink_trim_horizontal_and_redu
         }
         let mut rt_x = Runtime::new((10usize, rtl), strip_view, (300.0, 100.0), Env::new(true, 1.0));
         rt_x.frame(0.0);
-        let strip = id_of(&rt_x.tree.nodes, "strip");
+        let strip = id_of(&rt_x.tree, "strip");
         rt_x.scroll.scrolls.get_mut(&strip).unwrap().x.offset = 700.0;
         let v = rt_x.touch_scroll_start(150.0, 50.0);
         assert_eq!(rt_x.touch_scroll_pan(150.0, 50.0, true, v), (Some(strip), true));
@@ -748,7 +748,7 @@ fn touch_hold_bounds_changes_rebase_partial_grow_shrink_trim_horizontal_and_redu
     let mut rt_rm = Runtime::new(800.0f32, box_view, (300.0, 200.0), Env::new(true, 1.0));
     rt_rm.set_system_reduced_motion(true);
     rt_rm.frame(0.0);
-    let rm_list = id_of(&rt_rm.tree.nodes, "list");
+    let rm_list = id_of(&rt_rm.tree, "list");
     rt_rm.update(|_, tx| tx.scroll_to_instant("list", 0.0, 600.0));
     rt_rm.frame(FRAME);
     rt_rm.touch(1, TouchPhase::Started, 150.0, 130.0, 0.0);

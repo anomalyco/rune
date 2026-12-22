@@ -20,9 +20,8 @@ fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 }
 
 fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a super::Node {
-    let present = rt.core().commit.memo.present_len.min(rt.core().tree.live_len());
-    rt.core().tree.nodes[..present]
-        .iter()
+    rt.core().tree
+        .iter_present_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing present node {key:?}"))
 }
@@ -50,8 +49,8 @@ fn paired_runtimes<S: 'static>(
 fn assert_live_size_parity<S: 'static>(rt_idx: &Runtime<S>, rt_full: &Runtime<S>, label: &str) {
     assert_eq!(rt_idx.stats.commits, rt_full.stats.commits, "{label}: commits");
     assert_eq!(rt_idx.stats.relayouts, rt_full.stats.relayouts, "{label}: relayouts");
-    let idx_present = rt_idx.core().commit.memo.present_len.min(rt_idx.core().tree.live_len());
-    let full_present = rt_full.core().commit.memo.present_len.min(rt_full.core().tree.live_len());
+    let idx_present = rt_idx.core().tree.present_count();
+    let full_present = rt_full.core().tree.present_count();
     assert_eq!(idx_present, full_present, "{label}: present_len");
     assert_eq!(rt_idx.core().tree.live_len(), rt_full.core().tree.live_len(), "{label}: total nodes");
     for i in 0..idx_present {
@@ -202,7 +201,7 @@ fn live_size_indexed_matches_full_scan_with_exiting_nodes_and_membership_changes
     rt_full.update(|s, _| s.show_exiting = false);
     rt_idx.frame(1.0 / 60.0);
     rt_full.frame(1.0 / 60.0);
-    assert!(rt_idx.core().tree.live_len() > rt_idx.core().commit.memo.present_len, "expected exiting tail");
+    assert!(rt_idx.core().tree.has_exiting(), "expected exiting tail");
     let commits_exit = rt_idx.stats.commits;
 
     for w in [170.0_f32, 220.0, 270.0, 310.0] {
@@ -211,9 +210,9 @@ fn live_size_indexed_matches_full_scan_with_exiting_nodes_and_membership_changes
         rt_idx.frame(1.0 / 165.0);
         rt_full.frame(1.0 / 165.0);
         assert_eq!(rt_idx.stats.commits, commits_exit, "exit drag w={w}: 0 commits");
-        let present_len = rt_idx.core().commit.memo.present_len;
-        assert!(rt_idx.core().tree.live_len() > present_len, "exit tail stays active");
-        for (i, n) in rt_idx.core().tree.walk_nodes().skip(present_len) {
+        assert!(rt_idx.core().tree.has_exiting(), "exit tail stays active");
+        for i in rt_idx.core().tree.exiting_slots() {
+            let n = rt_idx.core().tree.node(i);
             assert_eq!(rt_idx.core().tree.slot_of_id(n.id), Some(i), "exit tail node indexed");
         }
         assert_live_size_parity(&rt_idx, &rt_full, &format!("during exit drag w={w}"));
@@ -222,13 +221,13 @@ fn live_size_indexed_matches_full_scan_with_exiting_nodes_and_membership_changes
     for _ in 0..180 {
         rt_idx.frame(1.0 / 60.0);
         rt_full.frame(1.0 / 60.0);
-        if rt_idx.core().tree.live_len() == rt_idx.core().commit.memo.present_len
-            && rt_full.core().tree.live_len() == rt_full.core().commit.memo.present_len
+        if rt_idx.core().tree.live_len() == rt_idx.core().tree.present_count()
+            && rt_full.core().tree.live_len() == rt_full.core().tree.present_count()
         {
             break;
         }
     }
-    assert_eq!(rt_idx.core().tree.live_len(), rt_idx.core().commit.memo.present_len);
+    assert_eq!(rt_idx.core().tree.live_len(), rt_idx.core().tree.present_count());
 
     rt_idx.update(|s, _| s.add_new = true);
     rt_full.update(|s, _| s.add_new = true);
@@ -245,7 +244,7 @@ fn live_size_indexed_matches_full_scan_with_exiting_nodes_and_membership_changes
     }
 
     let commit_gen = rt_idx.core().commit.commit_gen();
-    let present = &rt_idx.core().tree.nodes[..rt_idx.core().commit.memo.present_len];
+    let present = &rt_idx.core().tree.nodes[..rt_idx.core().tree.present_count()];
     assert!(present.len() >= 3);
     let mut scratch = super::LiveSizeScratch::default();
     scratch.snapshot(present, rt_idx.core().geom(), commit_gen);
@@ -309,7 +308,7 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
         assert_eq!(rt_idx.stats.commits, commits0, "stale-epoch drag w={w}: 0 commits");
         assert_live_size_parity(&rt_idx, &rt_full, &format!("stale-epoch drag w={w}"));
     }
-    let idx_present = rt_idx.core().commit.memo.present_len;
+    let idx_present = rt_idx.core().tree.present_count();
     let present = &rt_idx.core().tree.nodes[..idx_present];
     for n in present {
         if n.has_text() {
@@ -382,7 +381,7 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
         inline_after.epoch, inline_paint_before,
         "fixed-width inline text node must bump paint epoch during retry"
     );
-    for n in &rt_idx.core().tree.nodes[..rt_idx.core().commit.memo.present_len] {
+    for n in rt_idx.core().tree.iter_present_nodes() {
         if n.has_text() {
             assert_eq!(n.text_epoch(), rt_idx.text.text_epoch(), "all present text nodes refreshed after retry");
         }
@@ -401,18 +400,18 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
 
     // Directly verify the indexed merge resets fitted `aspect_fit` style on the shared
     // `text_and_fit` node identically to the full-tree fallback.
-    let present_len = rt_idx.core().commit.memo.present_len;
+    let present = rt_idx.core().tree.present_count();
     let both_taffy_idx = node_by_key(&rt_idx, "text_and_fit").taffy;
     let both_taffy_full = node_by_key(&rt_full, "text_and_fit").taffy;
     assert_eq!(rt_idx.core().commit.layout.style(both_taffy_idx).flex_grow(), 0.0);
     assert_eq!(rt_full.core().commit.layout.style(both_taffy_full).flex_grow(), 0.0);
     let mut sc_merge = super::LiveSizeScratch::default();
-    sc_merge.snapshot(&rt_idx.core().tree.nodes[..present_len], rt_idx.core().geom(), rt_idx.core().commit.commit_gen());
+    sc_merge.snapshot(&rt_idx.core().tree.nodes[..present], rt_idx.core().geom(), rt_idx.core().commit.commit_gen());
     {
         let core = rt_idx.core_mut();
         super::reset_aspect_fit_and_mark_text_dirty(
             &mut core.commit.layout,
-            &core.tree.nodes[..present_len],
+            &core.tree.nodes[..present],
             Some((sc_merge.aspect_fit_nodes.as_slice(), sc_merge.text_nodes.as_slice())),
         );
     }
@@ -420,7 +419,7 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
         let core = rt_full.core_mut();
         super::reset_aspect_fit_and_mark_text_dirty(
             &mut core.commit.layout,
-            &core.tree.nodes[..present_len],
+            &core.tree.nodes[..present],
             None,
         );
     }
@@ -547,8 +546,8 @@ fn assert_bitwise_geometry_and_index<S: 'static>(
     label: &str,
 ) {
     let (ca, cb) = (rt_a.core(), rt_b.core());
-    let pa = ca.commit.memo.present_len.min(ca.tree.live_len());
-    let pb = cb.commit.memo.present_len.min(cb.tree.live_len());
+    let pa = ca.tree.present_count();
+    let pb = cb.tree.present_count();
     assert_eq!(pa, pb, "{label}: present_len");
     assert_eq!(ca.tree.live_len(), cb.tree.live_len(), "{label}: total nodes");
     for i in 0..pa {
@@ -856,7 +855,7 @@ fn live_width_cached_ticks_match_fresh_runtime_and_truncated_inline_chip() {
 
     // Verify `can_use_indices_for_gen` rejects bumped `nodes_gen` and `end_pass(false, ..)` clears.
     let core = rt_idx.core();
-    let present = &core.tree.nodes[..core.commit.memo.present_len];
+    let present = &core.tree.nodes[..core.tree.present_count()];
     let cg = core.commit.commit_gen();
     let ng = core.tree.nodes_gen();
     assert!(core.frame.live_size_scratch.can_use_indices_for_gen(present, cg, ng));
@@ -922,7 +921,7 @@ fn eager_scroll_cull_mutation_gen_gates_live_size_prev_reuse() {
     assert_eq!(cull.mutation_gen(), 1);
     {
         let core = rt_idx.core();
-        let present = core.commit.memo.present_len.min(core.tree.live_len());
+        let present = core.tree.present_count();
         cull.prune_for_nodes(&core.tree.node_index, &core.tree.nodes, present);
         assert_eq!(cull.mutation_gen(), 1);
         cull.prune_for_nodes(&core.tree.node_index, &core.tree.nodes, 0);

@@ -47,8 +47,8 @@ fn changed_width_falls_back_and_updates_the_subscriber() {
     while candidate.frame(DT) | reference.frame(DT) {}
 
     let width = |rt: &Runtime<()>, key: &str| {
-        let nodes = &rt.core().tree.nodes;
-        rt.core().node_local(key_index::scan_first(nodes, key).unwrap()).w
+        let tree = &rt.core().tree;
+        rt.core().node_local(key_index::scan_first_tree(tree, key).unwrap()).w
     };
     let initial = width(&candidate, "rows");
     let before = candidate.stats.remount_cross_boundary_reasons.layout_read;

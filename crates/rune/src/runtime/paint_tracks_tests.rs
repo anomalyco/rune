@@ -24,12 +24,12 @@ fn settled(dark: bool) -> Runtime<State> {
 }
 
 fn row(rt: &Runtime<State>) -> &Node {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("row-3")).unwrap()
+    rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("row-3")).unwrap()
 }
 
 fn label(rt: &Runtime<State>) -> &Node {
     let row = rt.tree.find_slot(|n| n.key.as_deref() == Some("row-3")).unwrap();
-    rt.tree.nodes.iter().find(|n| n.parent() == Some(row) && n.text().is_some()).unwrap()
+    rt.tree.iter_nodes().find(|n| n.parent() == Some(row) && n.text().is_some()).unwrap()
 }
 
 #[test]
@@ -101,19 +101,19 @@ fn rebuilding_reuses_node_paths_and_restores_on_layout_retry() {
     }
     let mut rt = Runtime::new(RetryState { open: true, tick: 0 }, retry_view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let ptr0 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("anchor")).unwrap().path.as_ptr();
+    let ptr0 = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("anchor")).unwrap().path.as_ptr();
     rt.invalidate();
     rt.frame(1.0 / 120.0);
-    let ptr1 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("anchor")).unwrap().path.as_ptr();
+    let ptr1 = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("anchor")).unwrap().path.as_ptr();
     assert_eq!(ptr0, ptr1, "steady-state rebuild moves the previous commit's path String in place");
 
     // Trigger both a layout-read settle retry (`tick = 1` changes `box` width) and `return_focus_to`
     // under `sheet` (whose own path was moved on the previous commit).
-    let btn_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.clone();
+    let btn_path = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.clone();
     rt.kbd.focus.focus = crate::runtime::focus_machine::Focus::On { path: btn_path.to_string(), hovered: false, from: None };
     rt.update(|s, _| { s.open = false; s.tick = 1; });
     rt.frame(1.0 / 120.0);
-    let anchor_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("anchor")).unwrap().path.clone();
+    let anchor_path = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("anchor")).unwrap().path.clone();
     assert_eq!(rt.kbd.focus.path(), Some(anchor_path.as_str()));
 }
 
@@ -136,8 +136,8 @@ fn changing_one_sibling_skips_resting_siblings_without_drift() {
 
     rt.update(|s, _| s.active = 5);
     rt.frame(1.0 / 120.0);
-    let r5 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("r-5")).unwrap().id;
-    let r2 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("r-2")).unwrap().id;
+    let r5 = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("r-5")).unwrap().id;
+    let r2 = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("r-2")).unwrap().id;
     assert!(rt.scene.store().is_node_animating(r5), "changed sibling animates its colour");
     assert!(!rt.scene.store().is_node_animating(r2), "unchanged sibling stays at rest with no track");
     while rt.frame(1.0 / 120.0) {}
@@ -147,8 +147,8 @@ fn changing_one_sibling_skips_resting_siblings_without_drift() {
     while fresh.frame(1.0 / 120.0) {}
     for k in 0..8 {
         let key = format!("r-{k}");
-        let na = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
-        let nb = fresh.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        let na = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        let nb = fresh.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
         assert_eq!(rt.color(na.id, P_FILL, na.vis.fill), fresh.color(nb.id, P_FILL, nb.vis.fill));
     }
 }
@@ -168,12 +168,12 @@ fn finder_reuses_map_across_rewinds_and_resets_across_commits() {
     // Commit 1: an out-of-step lookup builds the map once; rewinding reuses it without rebuilding.
     let old1_first = rt.tree.node(1).id;
     let old1_last = rt.tree.node(200).id;
-    assert_eq!(finder.find(&rt.tree.nodes, old1_last), Some(200));
+    assert_eq!(finder.find_in_tree(&rt.tree, old1_last), Some(200));
     assert_eq!(finder.map_builds(), 1);
     finder.rewind();
-    assert_eq!(finder.find(&rt.tree.nodes, old1_last), Some(200));
-    assert_eq!(finder.find(&rt.tree.nodes, old1_first), Some(1));
-    assert_eq!(finder.find(&rt.tree.nodes, NodeId(u64::MAX)), None);
+    assert_eq!(finder.find_in_tree(&rt.tree, old1_last), Some(200));
+    assert_eq!(finder.find_in_tree(&rt.tree, old1_first), Some(1));
+    assert_eq!(finder.find_in_tree(&rt.tree, NodeId(u64::MAX)), None);
     assert_eq!(finder.map_builds(), 1, "rewind reuses the same map within one commit");
     let cap_large = finder.map_capacity();
     assert!(cap_large >= rt.tree.live_len());
@@ -186,11 +186,11 @@ fn finder_reuses_map_across_rewinds_and_resets_across_commits() {
     });
     rt.frame(1.0 / 120.0);
     finder.reset();
-    assert_eq!(finder.find(&rt.tree.nodes, removed_id), None, "stale id from commit 1 is gone");
+    assert_eq!(finder.find_in_tree(&rt.tree, removed_id), None, "stale id from commit 1 is gone");
     assert_eq!(finder.map_builds(), 2);
     assert_eq!(finder.map_capacity(), cap_large, "bucket capacity reused across same-sized commits");
     for (idx, n) in rt.tree.walk_nodes() {
-        assert_eq!(finder.find(&rt.tree.nodes, n.id), Some(idx));
+        assert_eq!(finder.find_in_tree(&rt.tree, n.id), Some(idx));
     }
 
     // Commit 3 (much smaller tree): rebuilding shrinks sparse >4x capacity automatically.
@@ -200,8 +200,8 @@ fn finder_reuses_map_across_rewinds_and_resets_across_commits() {
     });
     rt.frame(1.0 / 120.0);
     finder.reset();
-    let tail = rt.tree.nodes.last().unwrap().id;
-    assert_eq!(finder.find(&rt.tree.nodes, tail), Some(rt.tree.live_len() - 1));
+    let tail = rt.tree.iter_nodes().last().unwrap().id;
+    assert_eq!(finder.find_in_tree(&rt.tree, tail), Some(rt.tree.live_len() - 1));
     assert!(finder.map_capacity() < cap_large, "sparse capacity shrank from {cap_large} to {}", finder.map_capacity());
 }
 

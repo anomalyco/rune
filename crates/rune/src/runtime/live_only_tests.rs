@@ -169,7 +169,7 @@ fn live_only_does_not_cancel_poll_update_or_later_event_commits() {
         rt.frame(0.0);
         assert_eq!(rt.state.count, 1);
         assert!(rt.stats.commits > before);
-        assert_eq!(rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("count")).unwrap().text().unwrap().content, "1");
+        assert_eq!(rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("count")).unwrap().text().unwrap().content, "1");
     }
 }
 
@@ -222,7 +222,7 @@ fn debug_check_does_not_blame_live_only_for_layout_feedback_before_a_key() {
 fn retained_exit_pruning_does_not_change_the_view_print() {
     let mut rt = app(false);
     let before = rt.view_print();
-    let id = rt.tree.nodes.last().unwrap().id;
+    let id = rt.tree.iter_nodes().last().unwrap().id;
     rt.scene.remove(id);
     let exiting = rt.view_print();
     assert!(before.first_difference(&exiting).is_some());
@@ -247,7 +247,7 @@ fn live_only_keeps_clipboard_scroll_and_wake_requests() {
     rt.key(KeyEvent { key: Key::Right, mods: Mods::default() }); rt.frame(0.0);
     assert_eq!(rt.stats.commits, before);
     assert_eq!(rt.copy_request.as_ref().unwrap().content().text(), "copied");
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("scroll")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("scroll")).unwrap().id;
     assert_eq!(rt.scroll.scrolls[&id].offset, 300.0);
     // The scroll armed a 33 ms hover hold whose wake comes first; the 1 s request stands after it.
     rt.frame(1.0 / 20.0);
@@ -282,7 +282,7 @@ fn live_transform_refreshes_hover_paint_without_a_handler() {
     rt.frame(0.0); rt.pointer_move(20.0, 20.0); rt.frame(0.0);
     rt.state.set([0.0, 0.0]);
     assert!(rt.frame(0.0), "changed hover paint must schedule its sample frame");
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("moving")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("moving")).unwrap().id;
     rt.frame(1.0 / 120.0);
     assert_eq!(rt.scene.get(id, P_HOVER), Some(1.0));
 }

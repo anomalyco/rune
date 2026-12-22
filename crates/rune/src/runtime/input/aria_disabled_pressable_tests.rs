@@ -470,7 +470,7 @@ fn preserved_disabled_presentation_blocks_drag_secondary_double_middle_and_hover
     assert_eq!(rt.cursor(), Cursor::Pointer, "enabled pressable button uses press_cursor");
 
     let (x, y) = rt.find("btn").unwrap();
-    let btn_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().id;
+    let btn_id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("btn")).unwrap().id;
 
     // Hover keeps Cursor::Default and suppresses both P_HOVER paint and hover_scale.
     rt.pointer_move(x, y);

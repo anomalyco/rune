@@ -66,9 +66,9 @@ fn assert_instances_byte_eq<S: 'static>(a: &Runtime<S>, b: &Runtime<S>, label: &
 fn assert_own_inh_flag_invariant<S: 'static>(rt: &Runtime<S>, label: &str) {
     let core = rt.core();
     let k = core.paint.keep.or_init();
-    let nodes = &core.tree.nodes;
+    let tree = &core.tree;
     let inh_scratch = &core.paint.inh_scratch;
-    for (idx, n) in nodes.iter().enumerate() {
+    for (idx, n) in tree.iter_slot_nodes() {
         let h = inh_scratch[idx];
         let differs = match n.parent() {
             Some(p) => {
@@ -87,7 +87,7 @@ fn assert_own_inh_flag_invariant<S: 'static>(rt: &Runtime<S>, label: &str) {
                         "{label}: node {idx} differs from parent inh but ancestor {c} lacks HAS_OWN_INH_HANDLE",
                     );
                 }
-                cur = nodes[c].parent();
+                cur = tree.node(c).parent();
             }
         }
     }

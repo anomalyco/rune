@@ -27,14 +27,11 @@ fn has_live_key<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
 }
 
 fn physical_child_count<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
-    let nodes = &rt.core().tree.nodes;
-    let Some(host_idx) = nodes.iter().position(|n| n.key.as_deref() == Some(key)) else {
+    let tree = &rt.core().tree;
+    let Some(host_idx) = tree.find_slot(|n| n.key.as_deref() == Some(key)) else {
         return 0;
     };
-    nodes
-        .iter()
-        .filter(|n| n.parent() == Some(host_idx))
-        .count()
+    tree.children(host_idx).count()
 }
 
 fn assert_empty_overlay_host_matches<S: 'static>(
@@ -43,18 +40,16 @@ fn assert_empty_overlay_host_matches<S: 'static>(
     key: &str,
     label: &str,
 ) {
-    let cand_nodes = &rt_cand.core().tree.nodes;
-    let ref_nodes = &rt_ref.core().tree.nodes;
-    let cand_idx = cand_nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+    let cand_tree = &rt_cand.core().tree;
+    let ref_tree = &rt_ref.core().tree;
+    let cand_idx = cand_tree
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("{label}: missing overlay host {key:?} in candidate"));
-    let ref_idx = ref_nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+    let ref_idx = ref_tree
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("{label}: missing overlay host {key:?} in reference"));
-    let ca = &cand_nodes[cand_idx];
-    let cb = &ref_nodes[ref_idx];
+    let ca = cand_tree.node(cand_idx);
+    let cb = ref_tree.node(ref_idx);
     assert_eq!(cand_idx, ref_idx, "{label}: host index mismatch");
     assert_eq!(ca.id, cb.id, "{label}: host id mismatch");
     assert_eq!(ca.path, cb.path, "{label}: host path mismatch");

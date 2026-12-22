@@ -288,7 +288,7 @@ fn multi_depth_thousand_node_resting_pose_and_inh_cold_fast_paths_match_fresh_pa
     let a_core = rt.core();
     let b_core = fresh.core();
     assert_eq!(a_core.tree.live_len(), b_core.tree.live_len());
-    for i in 0..a_core.tree.live_len() {
+    for (i, _) in a_core.tree.iter_slot_nodes() {
         assert_eq!(
             a_core.paint.drawn[i].map(f32::to_bits),
             b_core.paint.drawn[i].map(f32::to_bits),

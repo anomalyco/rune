@@ -10,10 +10,10 @@ use crate::{
 const DT: f64 = 1.0 / 60.0;
 
 fn assert_node_index_exact<S: 'static>(rt: &Runtime<S>, label: &str) {
-    let nodes = &rt.core().tree.nodes;
-    let index = &rt.core().tree.node_index;
-    assert_eq!(index.len(), nodes.len(), "{label}: node_index len mismatch");
-    for (i, n) in nodes.iter().enumerate() {
+    let tree = &rt.core().tree;
+    let index = &tree.node_index;
+    assert_eq!(index.len(), tree.live_len(), "{label}: node_index len mismatch");
+    for (i, n) in tree.iter_slot_nodes() {
         assert_eq!(
             index.get(&n.id).copied(),
             Some(i),
@@ -25,14 +25,14 @@ fn assert_node_index_exact<S: 'static>(rt: &Runtime<S>, label: &str) {
 
 fn assert_same_tree<S: 'static>(rt_iso: &Runtime<S>, rt_ref: &Runtime<S>, label: &str) {
     assert_node_index_exact(rt_iso, label);
-    let iso_nodes = &rt_iso.core().tree.nodes;
-    let ref_nodes = &rt_ref.core().tree.nodes;
+    let iso_tree = &rt_iso.core().tree;
+    let ref_tree = &rt_ref.core().tree;
     assert_eq!(
-        iso_nodes.len(),
-        ref_nodes.len(),
+        iso_tree.live_len(),
+        ref_tree.live_len(),
         "{label}: node count mismatch"
     );
-    for (i, (a, b)) in iso_nodes.iter().zip(ref_nodes.iter()).enumerate() {
+    for (i, (a, b)) in iso_tree.iter_nodes().zip(ref_tree.iter_nodes()).enumerate() {
         assert_eq!(
             a.path.as_str(),
             b.path.as_str(),
@@ -160,7 +160,7 @@ fn same_size_retained_update_uses_in_place_fast_path_with_full_parity() {
     };
 
     let (mut rt_iso, views_iso) = make(0);
-    let ptr_before = rt_iso.core().tree.nodes.as_ptr();
+    let ptr_before = rt_iso.core().tree.storage_ptr();
     let spare_cap_before = rt_iso.core().tree.spare_nodes.capacity();
     assert!(rt_iso.core().tree.live_len() > 1200);
 
@@ -179,7 +179,7 @@ fn same_size_retained_update_uses_in_place_fast_path_with_full_parity() {
             "step {step}: root view must not re-run"
         );
         assert_eq!(
-            rt_iso.core().tree.nodes.as_ptr(),
+            rt_iso.core().tree.storage_ptr(),
             ptr_before,
             "step {step}: nodes buffer moved"
         );
@@ -288,7 +288,7 @@ fn retained_size_change_falls_back_cleanly_then_resumes_in_place() {
     assert_same_tree(&rt_iso, &rt_shrink, "shrink -1");
 
     // Next same-size update resumes the in-place fast path.
-    let ptr_before = rt_iso.core().tree.nodes.as_ptr();
+    let ptr_before = rt_iso.core().tree.storage_ptr();
     rt_iso.update_retained(|s, tx| {
         s.tick = 3;
         tx.instant();
@@ -296,7 +296,7 @@ fn retained_size_change_falls_back_cleanly_then_resumes_in_place() {
     });
     rt_iso.frame(DT);
     assert_eq!(views_iso.load(Ordering::Relaxed), 1);
-    assert_eq!(rt_iso.core().tree.nodes.as_ptr(), ptr_before);
+    assert_eq!(rt_iso.core().tree.storage_ptr(), ptr_before);
     assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 1);
     let (rt_after, _) = make(false, 3);
     assert_same_tree(&rt_iso, &rt_after, "resumed same-size");
@@ -352,7 +352,7 @@ fn retained_typing_hits_in_place_and_auto_height_wrap_rolls_back_cleanly() {
     let (mut rt_iso, views_iso) = make();
     let (mut rt_full, _) = make();
     let base_views = views_iso.load(Ordering::Relaxed);
-    let ptr_before = rt_iso.core().tree.nodes.as_ptr();
+    let ptr_before = rt_iso.core().tree.storage_ptr();
 
     // Same-line typing keeps height unchanged and hits the in-place fast path.
     rt_iso.update_retained(|s, tx| {
@@ -367,7 +367,7 @@ fn retained_typing_hits_in_place_and_auto_height_wrap_rolls_back_cleanly() {
     rt_iso.frame(DT);
     rt_full.frame(DT);
     assert_eq!(views_iso.load(Ordering::Relaxed), base_views);
-    assert_eq!(rt_iso.core().tree.nodes.as_ptr(), ptr_before);
+    assert_eq!(rt_iso.core().tree.storage_ptr(), ptr_before);
     assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 1);
     assert_eq!(rt_iso.core().commit.memo_reuse.last_skip_spans_len, 2);
     assert_eq!(rt_iso.retained_stats().fallbacks, 0);
@@ -489,7 +489,7 @@ fn in_place_retained_supports_interior_and_exterior_memos_and_scroll_overflow() 
     let (mut rt_iso, views_iso) = make();
     let (mut rt_full, _) = make();
     let base_views = views_iso.load(Ordering::Relaxed);
-    let ptr_before = rt_iso.core().tree.nodes.as_ptr();
+    let ptr_before = rt_iso.core().tree.storage_ptr();
     let spare_cap_before = rt_iso.core().tree.spare_nodes.capacity();
     let ext_memo_count = rt_iso.core().commit.memo_reuse.flattened.len();
     assert!(ext_memo_count >= 80);
@@ -507,7 +507,7 @@ fn in_place_retained_supports_interior_and_exterior_memos_and_scroll_overflow() 
     rt_iso.frame(DT);
     rt_full.frame(DT);
     assert_eq!(views_iso.load(Ordering::Relaxed), base_views);
-    assert_eq!(rt_iso.core().tree.nodes.as_ptr(), ptr_before);
+    assert_eq!(rt_iso.core().tree.storage_ptr(), ptr_before);
     assert_eq!(rt_iso.core().tree.spare_nodes.capacity(), spare_cap_before);
     assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 1);
     assert_eq!(rt_iso.core().commit.memo_reuse.in_place_memo_index_hits, 0);

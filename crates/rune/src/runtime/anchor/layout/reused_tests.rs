@@ -1,4 +1,4 @@
-use super::{Node, NodeId, ReusedSpan, deferred, types};
+use super::{NodeId, ReusedSpan, deferred, types};
 use crate::el::{Align, Side};
 use crate::runtime::MRect;
 use crate::{Cx, El, Env, Runtime, ScrollSpec, col, el, memo, row, text};
@@ -163,10 +163,10 @@ fn deferred_coalesced_rows_overlay_span_y_and_zero_geom_parity() {
 
     let bits = |v: &[[f32; 2]]| -> Vec<[u32; 2]> { v.iter().map(|p| p.map(f32::to_bits)).collect() };
     let assert_parity = |culled: &Runtime<bool>, unculled: &Runtime<bool>| {
-        let cn_all = &culled.core().tree.nodes;
-        let un_all = &unculled.core().tree.nodes;
-        assert_eq!(cn_all.len(), un_all.len());
-        for (i, (cn, un)) in cn_all.iter().zip(un_all).enumerate() {
+        let cn_all = &culled.core().tree;
+        let un_all = &unculled.core().tree;
+        assert_eq!(cn_all.live_len(), un_all.live_len());
+        for (i, (cn, un)) in cn_all.iter_nodes().zip(un_all.iter_nodes()).enumerate() {
             if cn.deferred_offscreen() {
                 assert_eq!(cn.geom_flags, types::NodeGeomFlags::ZERO);
                 assert_eq!(culled.node_local_of(cn), MRect::ZERO);
@@ -276,19 +276,11 @@ fn deferred_coalesced_rows_overlay_span_y_and_zero_geom_parity() {
     }
 }
 
-fn find_key(nodes: &[Node], key: &str) -> usize {
-    match nodes.iter().position(|n| n.key.as_deref() == Some(key)) {
+fn find_key(tree: &types::TreeState, key: &str) -> usize {
+    match tree.find_slot(|n| n.key.as_deref() == Some(key)) {
         Some(idx) => idx,
         None => panic!("missing node keyed {key:?}"),
     }
-}
-
-fn subtree_end(nodes: &[Node], root: usize) -> usize {
-    let mut end = root + 1;
-    while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= root) {
-        end += 1;
-    }
-    end
 }
 
 #[test]
@@ -328,8 +320,8 @@ fn preceding_deferred_anchor_keeps_downstream_deferred_span_fast_copies_active()
     unculled.core_mut().commit.eager_scroll_cull.disable_for_test = true;
     culled.frame(0.0);
     unculled.frame(0.0);
-    let early_i = find_key(&culled.core().tree.nodes, "early-pop");
-    let late_i = find_key(&culled.core().tree.nodes, "late-trig");
+    let early_i = find_key(&culled.core().tree, "early-pop");
+    let late_i = find_key(&culled.core().tree, "late-trig");
     assert!(early_i < late_i, "early-pop ({early_i}) must precede late-trig ({late_i})");
 
     for (step, size) in [(1u32, (780.0, 240.0)), (2, (520.0, 240.0))] {
@@ -343,10 +335,10 @@ fn preceding_deferred_anchor_keeps_downstream_deferred_span_fast_copies_active()
             deferred::deferred_span_fast_copies() > 20,
             "step {step}: preceding deferred anchor must not disable downstream fast copies",
         );
-        let cn_all = &culled.core().tree.nodes;
-        let un_all = &unculled.core().tree.nodes;
-        assert_eq!(cn_all.len(), un_all.len());
-        for (i, (cn, un)) in cn_all.iter().zip(un_all).enumerate() {
+        let cn_all = &culled.core().tree;
+        let un_all = &unculled.core().tree;
+        assert_eq!(cn_all.live_len(), un_all.live_len());
+        for (i, (cn, un)) in cn_all.iter_nodes().zip(un_all.iter_nodes()).enumerate() {
             if cn.deferred_offscreen() {
                 assert_eq!(cn.geom_flags, types::NodeGeomFlags::ZERO);
                 assert_eq!(culled.node_local_of(cn), MRect::ZERO);
@@ -440,24 +432,24 @@ fn deferred_anchor_isolation_reused_span_chain_and_live_check_parity() {
 
     let mut rt = Runtime::new(0u32, view, (800.0, 600.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let base = rt.core().tree.nodes.clone();
-    let early_i = find_key(&base, "early-pop");
-    let inner_i = find_key(&base, "inner-card");
-    let inner_end = subtree_end(&base, inner_i);
-    let card_i = find_key(&base, "card");
-    let card_end = subtree_end(&base, card_i);
+    let tree = &rt.core().tree;
+    let early_i = find_key(tree, "early-pop");
+    let inner_i = find_key(tree, "inner-card");
+    let inner_end = tree.subtree_skip_next(inner_i).unwrap_or(tree.live_len());
+    let card_i = find_key(tree, "card");
+    let card_end = tree.subtree_skip_next(card_i).unwrap_or(tree.live_len());
     assert!(early_i < inner_i && inner_end <= card_i && card_end - card_i >= 3);
 
     assert_eq!(rt.node_target(early_i), [200.0, 124.0, 280.0, 164.0]);
-    assert_eq!(rt.node_target(find_key(&base, "early-child")), [210.0, 134.0, 230.0, 144.0]);
-    assert_eq!(rt.node_target(find_key(&base, "nested-pop")), [84.0, 20.0, 124.0, 40.0]);
-    assert_eq!(rt.node_target(find_key(&base, "dep-on-early")), [210.0, 148.0, 250.0, 164.0]);
-    assert_eq!(rt.node_target(find_key(&base, "sib-pop")), [20.0, 44.0, 70.0, 60.0]);
-    assert_eq!(rt.node_target(find_key(&base, "chain-c")), [264.0, 100.0, 304.0, 116.0]);
-    assert_eq!(rt.node_target(find_key(&base, "chain-b")), [264.0, 120.0, 304.0, 136.0]);
-    assert_eq!(rt.node_target(find_key(&base, "chain-a")), [264.0, 140.0, 304.0, 156.0]);
-    assert_eq!(rt.node_target(find_key(&base, "cyc-a")), [0.0; 4]);
-    assert_eq!(rt.node_target(find_key(&base, "cyc-b")), [0.0; 4]);
+    assert_eq!(rt.node_target(find_key(tree, "early-child")), [210.0, 134.0, 230.0, 144.0]);
+    assert_eq!(rt.node_target(find_key(tree, "nested-pop")), [84.0, 20.0, 124.0, 40.0]);
+    assert_eq!(rt.node_target(find_key(tree, "dep-on-early")), [210.0, 148.0, 250.0, 164.0]);
+    assert_eq!(rt.node_target(find_key(tree, "sib-pop")), [20.0, 44.0, 70.0, 60.0]);
+    assert_eq!(rt.node_target(find_key(tree, "chain-c")), [264.0, 100.0, 304.0, 116.0]);
+    assert_eq!(rt.node_target(find_key(tree, "chain-b")), [264.0, 120.0, 304.0, 136.0]);
+    assert_eq!(rt.node_target(find_key(tree, "chain-a")), [264.0, 140.0, 304.0, 156.0]);
+    assert_eq!(rt.node_target(find_key(tree, "cyc-a")), [0.0; 4]);
+    assert_eq!(rt.node_target(find_key(tree, "cyc-b")), [0.0; 4]);
 
     #[cfg(debug_assertions)]
     {

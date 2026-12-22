@@ -503,9 +503,7 @@ fn stale_oob_modal_scope_indices_do_not_panic_in_modal_or_selection_queries() {
 
     // Shrink `tree.nodes` without refreshing `modal_scope` to exercise stale out-of-bounds
     // layer indices across every modal, hit, and selection query.
-    rt.core_mut().tree.nodes.truncate(2);
-    rt.core_mut().tree.root_origins.truncate(2);
-    rt.core_mut().tree.nodes_replaced();
+    rt.core_mut().tree.truncate_slots_for_test(2);
 
     assert!(!rt.core().is_menu_modal(stale_modal));
     assert!(!rt.core().is_menu_modal(usize::MAX));

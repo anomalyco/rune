@@ -26,7 +26,7 @@ fn maybe_memo(
 pub(super) fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
     assert_eq!(
         memo_rt.commit.layout.live_count(),
-        memo_rt.commit.memo.present_len,
+        memo_rt.tree.present_count(),
         "{step}: live_count must equal present_len (tree.nodes.len() - exiting_count)"
     );
     assert_eq!(
@@ -36,9 +36,8 @@ pub(super) fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runt
     );
     for (idx, (a, b)) in memo_rt
         .tree
-        .nodes
-        .iter()
-        .zip(&fresh_rt.tree.nodes)
+        .iter_nodes()
+        .zip(fresh_rt.tree.iter_nodes())
         .enumerate()
     {
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
@@ -616,7 +615,7 @@ fn animated_exit_and_rapid_remount_keep_parity_and_live_count() {
         },
     );
     assert!(
-        rt_m.tree.live_len() > rt_m.commit.memo.present_len,
+        rt_m.tree.has_exiting(),
         "animated unmount must retain exiting nodes in tree.nodes"
     );
     assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1);

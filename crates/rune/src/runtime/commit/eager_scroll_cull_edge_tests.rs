@@ -57,8 +57,7 @@ fn assert_instances_bit_identical(culled: &[Instance], reference: &[Instance], l
 fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a crate::runtime::types::Node {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
@@ -302,8 +301,7 @@ fn scoped_key_path_scroll_into_view_materializes_only_target_row() {
     let read_title = culled
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named("row-180/title"))
         .expect("row-180/title");
     assert!(
@@ -332,8 +330,7 @@ fn scoped_key_path_scroll_into_view_materializes_only_target_row() {
     let far_title = culled
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named("row-250/title"))
         .expect("row-250/title");
     assert!(
@@ -868,7 +865,7 @@ fn deferred_offscreen_width_only_sparse_dirty_entering_and_clean_parity() {
 
     let flying = FlyingIndex::new(&core.motion.flying);
     let empty_live = HashMap::default();
-    let present_len = core.commit.memo.present_len.min(core.tree.live_len());
+    let present = core.tree.present_count();
     let old_geom = core.tree.prev_geom(&core.commit.layout);
     let new_geom = NodeGeom::with_overrides(&core.commit.layout, &overrides)
         .with_origins(&core.tree.root_origins);
@@ -890,7 +887,7 @@ fn deferred_offscreen_width_only_sparse_dirty_entering_and_clean_parity() {
             sparse.then_some(&core.commit.apply_scratch.prev_summary),
             &entering,
             assume_present,
-            present_len,
+            present,
             culls,
             &nodes,
             old_geom,

@@ -90,7 +90,7 @@ fn assert_fade_parity<S: 'static>(
 ) {
     super::tests::assert_matches_fresh(copy, fresh, label);
     assert_eq!(copy.tree.live_len(), fresh.tree.live_len(), "{label}: node count");
-    for idx in 0..copy.tree.live_len() {
+    for (idx, _) in copy.tree.iter_slot_nodes() {
         let ch = copy.paint.inh_scratch[idx];
         let fh = fresh.paint.inh_scratch[idx];
         assert_eq!(
@@ -820,7 +820,7 @@ fn large_exiting_subtree_reuses_descendants_across_fade_and_restores_hits_on_ree
     step_triple(&mut strict, &mut copy, &mut fresh, DT);
 
     let (v_start, v_end) = subtree_range(&copy, "viewer");
-    let viewer_ids: Vec<_> = copy.tree.nodes[v_start..v_end].iter().map(|n| n.id).collect();
+    let viewer_ids: Vec<_> = (v_start..v_end).map(|i| copy.tree.node(i).id).collect();
     let p0_present = node_idx_by_key(&copy, "p-0");
     let p0_id = copy.tree.node(p0_present).id;
     let p0_own_present = super::super::scan::own_key(copy.core(), p0_present);

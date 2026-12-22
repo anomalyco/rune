@@ -9,16 +9,16 @@ use crate::{
 const DT: f64 = 1.0 / 60.0;
 
 fn assert_layout_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, label: &str) {
-    let iso_nodes = &rt_iso.core().tree.nodes;
-    let full_nodes = &rt_full.core().tree.nodes;
+    let iso_tree = &rt_iso.core().tree;
+    let full_tree = &rt_full.core().tree;
     assert_eq!(
-        iso_nodes.len(),
-        full_nodes.len(),
+        iso_tree.live_len(),
+        full_tree.live_len(),
         "{label}: node count mismatch ({} vs {})",
-        iso_nodes.len(),
-        full_nodes.len()
+        iso_tree.live_len(),
+        full_tree.live_len()
     );
-    for (i, (a, b)) in iso_nodes.iter().zip(full_nodes.iter()).enumerate() {
+    for (i, (a, b)) in iso_tree.iter_nodes().zip(full_tree.iter_nodes()).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "{label}: path mismatch at node {i}");
         let (la, lb) = (rt_iso.node_local(i), rt_full.node_local(i));
         assert_eq!(
@@ -912,7 +912,7 @@ fn retained_splice_keeps_node_index_exact_across_same_size_grow_shrink_and_fallb
     let (mut rt_iso, views_iso) = make();
     let (mut rt_full, _) = make();
     let id_of = |rt: &Runtime<State>, k: &str| {
-        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+        rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap().id
     };
     let (a1_id, a2_id, b1_id, b2_id, b3_id, f2_id) = (
         id_of(&rt_iso, "a1"),

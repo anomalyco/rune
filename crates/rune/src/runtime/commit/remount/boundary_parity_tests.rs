@@ -55,15 +55,15 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
 ) {
     let cand_core = rt_cand.core();
     let ref_core = rt_ref.core();
-    let cand_nodes = &cand_core.tree.nodes;
-    let ref_nodes = &ref_core.tree.nodes;
+    let cand_tree = &cand_core.tree;
+    let ref_tree = &ref_core.tree;
     assert_eq!(
-        cand_nodes.len(),
-        ref_nodes.len(),
+        cand_tree.live_len(),
+        ref_tree.live_len(),
         "{label}: node count mismatch"
     );
 
-    for (i, (a, b)) in cand_nodes.iter().zip(ref_nodes.iter()).enumerate() {
+    for (i, (a, b)) in cand_tree.iter_nodes().zip(ref_tree.iter_nodes()).enumerate() {
         let p = a.path.as_str();
         assert_eq!(p, b.path.as_str(), "{label}: path mismatch at node {i}");
         assert_eq!(a.key, b.key, "{label}: key mismatch at node {i} ({p:?})");
@@ -608,21 +608,14 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
             // while `VirtualList` retains their measured heights keyed by row index.
             let scrollport_text_paths =
                 |rt: &Runtime<WorkspaceApp>| -> std::collections::HashSet<String> {
-                    let nodes = &rt.core().tree.nodes;
-                    let Some(vp_idx) = nodes
-                        .iter()
-                        .position(|n| n.key.as_deref() == Some("timeline-vp"))
+                    let tree = &rt.core().tree;
+                    let Some(vp_idx) = tree.find_slot(|n| n.key.as_deref() == Some("timeline-vp"))
                     else {
                         return std::collections::HashSet::new();
                     };
-                    let mut vp_end = vp_idx + 1;
-                    while vp_end < nodes.len()
-                        && nodes[vp_end].parent().is_some_and(|p| p >= vp_idx)
-                    {
-                        vp_end += 1;
-                    }
-                    nodes[(vp_idx + 1)..vp_end]
-                        .iter()
+                    tree.walk_preorder(vp_idx)
+                        .skip(1)
+                        .map(|i| tree.node(i))
                         .filter(|n| n.text().is_some())
                         .map(|n| n.path.to_string())
                         .collect()

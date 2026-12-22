@@ -888,7 +888,7 @@ fn release_hidden_frees_atlas_text_layout_and_paint_caches_and_rebuilds_cleanly(
     assert!(!rt.instances.is_empty(), "initial frame emits paint instances");
     assert!(rt.tree.built);
     let prev_epoch = rt.text.text_epoch();
-    let prev_node_ids: Vec<_> = rt.tree.nodes.iter().map(|n| n.id).collect();
+    let prev_node_ids: Vec<_> = rt.tree.iter_nodes().map(|n| n.id).collect();
 
     rt.core_mut().release_hidden();
 
@@ -897,8 +897,8 @@ fn release_hidden_frees_atlas_text_layout_and_paint_caches_and_rebuilds_cleanly(
     assert_eq!(rt.text.cached_layout_count(), 0, "shaped layouts cleared");
     assert_eq!(rt.text.cached_elision_count(), 0, "elision cache cleared");
     assert_ne!(rt.text.text_epoch(), prev_epoch, "shaped epoch bumped for clean rebuild");
-    assert!(rt.tree.nodes.iter().all(|n| n.text_layout().is_none()), "node-held Rc<TextLayout> dropped");
-    assert_eq!(rt.tree.nodes.iter().map(|n| n.id).collect::<Vec<_>>(), prev_node_ids, "node IDs preserved");
+    assert!(rt.tree.iter_nodes().all(|n| n.text_layout().is_none()), "node-held Rc<TextLayout> dropped");
+    assert_eq!(rt.tree.iter_nodes().map(|n| n.id).collect::<Vec<_>>(), prev_node_ids, "node IDs preserved");
     assert_eq!(rt.tree.spare_nodes.capacity(), 0, "spare_nodes freed");
     assert_eq!(rt.commit.layout.live_count(), 0, "layout store cleared");
     assert_eq!(rt.commit.layout.storage_stats().slot_capacity, 0, "layout store capacity freed");

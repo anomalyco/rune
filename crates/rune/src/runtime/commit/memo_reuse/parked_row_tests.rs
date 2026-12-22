@@ -23,11 +23,11 @@ fn maybe_memo(
 fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
     assert_eq!(
         memo_rt.commit.layout.live_count(),
-        memo_rt.commit.memo.present_len,
+        memo_rt.tree.present_count(),
         "{step}: live_count must equal present_len",
     );
     assert_eq!(memo_rt.tree.live_len(), fresh_rt.tree.live_len(), "{step}: node count");
-    for (idx, (a, b)) in memo_rt.tree.nodes.iter().zip(&fresh_rt.tree.nodes).enumerate() {
+    for (idx, (a, b)) in memo_rt.tree.iter_nodes().zip(fresh_rt.tree.iter_nodes()).enumerate() {
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
         assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local");
@@ -510,9 +510,16 @@ fn build_parked_subtree_preserves_cold_and_rare_rc_when_live_empty_and_detaches_
             .unwrap_or_else(|| panic!("missing node {key}"))
             .clone()
     };
-    let old_cold = find(&rt.tree.nodes, "cold-only");
-    let old_rare_empty = find(&rt.tree.nodes, "rare-empty");
-    let old_rare_live = find(&rt.tree.nodes, "rare-live");
+    let find_tree = |key: &str| {
+        rt.tree
+            .iter_nodes()
+            .find(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing node {key}"))
+            .clone()
+    };
+    let old_cold = find_tree("cold-only");
+    let old_rare_empty = find_tree("rare-empty");
+    let old_rare_live = find_tree("rare-live");
     assert!(old_cold.cold.get().is_some_and(|c| c.rare.get().is_none()));
     assert!(old_rare_empty.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.live.is_empty()));
     assert!(
