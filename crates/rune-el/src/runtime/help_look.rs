@@ -89,7 +89,10 @@ impl HelpLook {
     /// edge, 12 pt text, under its element 6 pt clear (over it 4 pt clear), after the
     /// runtime's `help_delay`.
     pub fn system(dark: bool) -> HelpLook {
-        let grey = |v: f32| Color { r: v, g: v, b: v, a: 1.0 };
+        let grey = |v: f32| {
+            let c = crate::color::srgb_decode(v);
+            Color { r: c, g: c, b: c, a: 1.0 }
+        };
         let (fill, ink, edge) = if dark {
             (grey(0.17), grey(0.93), Color::WHITE.alpha(0.14))
         } else {
@@ -279,5 +282,45 @@ impl HelpLook {
     pub fn arrow(mut self, size: f32) -> Self {
         self.arrow = if size.is_finite() { size.max(0.0) } else { 0.0 };
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::srgb_decode;
+
+    fn assert_linear_grey(color: Color, srgb: f32, expected: f32) {
+        let decoded = srgb_decode(srgb);
+        assert_eq!(color, Color { r: decoded, g: decoded, b: decoded, a: 1.0 });
+        assert!(
+            (color.r - expected).abs() < 1e-4,
+            "sRGB {srgb} decoded to {}, expected ~{expected}",
+            color.r
+        );
+    }
+
+    fn contrast(a: Color, b: Color) -> f32 {
+        let (la, lb) = (a.luminance(), b.luminance());
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn system_decodes_srgb_greys_to_linear_with_wcag_contrast() {
+        let dark = HelpLook::system(true);
+        assert_linear_grey(dark.fill, 0.17, 0.0245);
+        assert_linear_grey(dark.ink, 0.93, 0.8481);
+        assert_eq!(dark.key.fill, dark.ink.alpha(0.08));
+        assert_eq!(dark.key.ink, dark.ink.alpha(0.7));
+        let dark_ratio = contrast(dark.ink, dark.fill);
+        assert!(dark_ratio > 12.0, "expected dark contrast > 12.0, got {dark_ratio:.2}");
+
+        let light = HelpLook::system(false);
+        assert_linear_grey(light.fill, 0.98, 0.9551);
+        assert_linear_grey(light.ink, 0.11, 0.0116);
+        assert_eq!(light.key.fill, light.ink.alpha(0.08));
+        assert_eq!(light.key.ink, light.ink.alpha(0.7));
+        let light_ratio = contrast(light.ink, light.fill);
+        assert!(light_ratio > 16.0, "expected light contrast > 16.0, got {light_ratio:.2}");
     }
 }
