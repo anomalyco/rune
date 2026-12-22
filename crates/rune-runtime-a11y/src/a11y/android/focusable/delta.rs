@@ -173,7 +173,12 @@ impl BridgeChangeHandler for AndroidDelta {
             }
         }
 
-        if flags.contains(ChangeFlags::SELECTION_OR_STATE) {
+        // `UpdateKind::ScrolledOnly` omits diffing `NodeMore` and reports only
+        // `BOUNDS_OR_TRANSFORM | NUMERIC_OR_SCROLL`; inspect `NodeMore` fields we read.
+        let scrolled_only_flags = flags
+            .contains(ChangeFlags::BOUNDS_OR_TRANSFORM.union(ChangeFlags::NUMERIC_OR_SCROLL));
+
+        if flags.contains(ChangeFlags::SELECTION_OR_STATE) || scrolled_only_flags {
             if old.toggled().is_some() != new.toggled().is_some()
                 || old.is_selected() != new.is_selected()
                 || old.custom_actions() != new.custom_actions()
@@ -193,7 +198,7 @@ impl BridgeChangeHandler for AndroidDelta {
             }
         }
 
-        if flags.contains(ChangeFlags::RELATIONS_OR_META) {
+        if flags.contains(ChangeFlags::RELATIONS_OR_META) || scrolled_only_flags {
             if old.labelled_by() != new.labelled_by() {
                 bits |= UPD_SPOKEN;
             }
@@ -245,11 +250,13 @@ impl BridgeChangeHandler for AndroidDelta {
 
 /// Forwards every [`BridgeChangeHandler`] callback to both `rune_a11y::android::Adapter`'s
 /// handler and [`AndroidDelta`] without cloning nodes.
+#[cfg(any(all(feature = "accessibility", target_os = "android"), test))]
 pub(crate) struct TeeChangeHandler<'a, 'b, H: ?Sized> {
     inner: &'a mut H,
     collector: &'b mut AndroidDelta,
 }
 
+#[cfg(any(all(feature = "accessibility", target_os = "android"), test))]
 impl<'a, 'b, H: BridgeChangeHandler + ?Sized> TeeChangeHandler<'a, 'b, H> {
     #[inline]
     pub(crate) fn new(inner: &'a mut H, collector: &'b mut AndroidDelta) -> Self {
@@ -257,6 +264,7 @@ impl<'a, 'b, H: BridgeChangeHandler + ?Sized> TeeChangeHandler<'a, 'b, H> {
     }
 }
 
+#[cfg(any(all(feature = "accessibility", target_os = "android"), test))]
 impl<H: BridgeChangeHandler + ?Sized> BridgeChangeHandler for TeeChangeHandler<'_, '_, H> {
     #[inline]
     fn node_added(&mut self, node: &NodeRef<'_>) {

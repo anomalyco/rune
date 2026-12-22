@@ -630,5 +630,3 @@ pub(super) fn cmp_preorder(
     }
     path_a.len().cmp(&path_b.len()).then_with(|| a.0.cmp(&b.0))
 }
-
-#[inline]

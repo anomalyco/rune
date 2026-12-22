@@ -2,7 +2,7 @@
 //! [`super::IosTreeState`].
 
 use rune_a11y::{A11yTree, Action, Affine, BridgeChangeHandler, ChangeFlags, Live, NodeId, NodeRef, Role};
-use rune_core::fx::FxHashMap;
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 use super::{IosTreeState, IosWalker, sanitize_zoom};
 use crate::a11y::ios::{
@@ -164,10 +164,17 @@ impl BridgeChangeHandler for IosDelta {
             }
         }
 
+        // `UpdateKind::ScrolledOnly` omits diffing `NodeMore` and reports only
+        // `BOUNDS_OR_TRANSFORM | NUMERIC_OR_SCROLL`; inspect `NodeMore` fields we read.
+        let scrolled_only_flags = flags
+            .contains(ChangeFlags::BOUNDS_OR_TRANSFORM.union(ChangeFlags::NUMERIC_OR_SCROLL));
+
         if flags.contains(ChangeFlags::TEXT_OR_VALUE) {
             if old.label() != new.label() || old.value() != new.value() {
                 bits |= IOS_UPD_SELF | IOS_UPD_TEXT;
             }
+        }
+        if flags.contains(ChangeFlags::TEXT_OR_VALUE) || scrolled_only_flags {
             if old.description() != new.description()
                 || old.role_description() != new.role_description()
             {
@@ -203,7 +210,7 @@ impl BridgeChangeHandler for IosDelta {
             bits |= IOS_UPD_SELF;
         }
 
-        if flags.contains(ChangeFlags::SELECTION_OR_STATE) {
+        if flags.contains(ChangeFlags::SELECTION_OR_STATE) || scrolled_only_flags {
             if old.live() != new.live() {
                 self.full_rebuild = true;
                 return;
@@ -218,7 +225,7 @@ impl BridgeChangeHandler for IosDelta {
             }
         }
 
-        if flags.contains(ChangeFlags::RELATIONS_OR_META) {
+        if flags.contains(ChangeFlags::RELATIONS_OR_META) || scrolled_only_flags {
             if old.class_name() != new.class_name() || old_ref.parent_id() != new_ref.parent_id() {
                 self.full_rebuild = true;
                 return;
@@ -333,22 +340,46 @@ impl IosTreeState {
             }
             let entry = tree.entry(id)?;
             let node = &entry.node;
+            // `text_runs_text` reads direct `TextRun` values regardless of `is_hidden()`, so check
+            // a `TextRun`'s parent before skipping hidden/unreachable nodes.
+            if node.role() == Role::TextRun {
+                let Some((pid, _)) = entry.parent() else {
+                    continue;
+                };
+                if pid == ANNOUNCER || ((bits & IOS_UPD_TEXT) == 0 && node.is_hidden() && id != focus) {
+                    continue;
+                }
+                if pid != root
+                    && pid != focus
+                    && tree.entry(pid).is_some_and(|e| e.node.is_hidden())
+                {
+                    continue;
+                }
+                if !self.last_reachable.contains(&pid.0) {
+                    if has_reachable_unhidden_ancestor(&tree, root, focus, pid, &self.last_reachable) {
+                        return None;
+                    }
+                    continue;
+                }
+                if node.children().is_empty()
+                    && (bits & !(IOS_UPD_SELF | IOS_UPD_TEXT)) == 0
+                    && self.index_by_node.contains_key(&pid.0)
+                {
+                    merged
+                        .entry(pid.0)
+                        .and_modify(|b| *b |= IOS_UPD_SELF | IOS_UPD_TEXT)
+                        .or_insert(IOS_UPD_SELF | IOS_UPD_TEXT);
+                    continue;
+                }
+                return None;
+            }
             if node.is_hidden() && id != focus {
                 continue;
             }
             if !self.last_reachable.contains(&id.0) {
-                continue;
-            }
-            if node.role() == Role::TextRun
-                && node.children().is_empty()
-                && (bits & !(IOS_UPD_SELF | IOS_UPD_TEXT)) == 0
-                && let Some((pid, _)) = entry.parent()
-                && self.index_by_node.contains_key(&pid.0)
-            {
-                merged
-                    .entry(pid.0)
-                    .and_modify(|b| *b |= IOS_UPD_SELF | IOS_UPD_TEXT)
-                    .or_insert(IOS_UPD_SELF | IOS_UPD_TEXT);
+                if has_reachable_unhidden_ancestor(&tree, root, focus, id, &self.last_reachable) {
+                    return None;
+                }
                 continue;
             }
             return None;
@@ -455,6 +486,9 @@ impl IosTreeState {
             }
         }
 
+        if patches.len() > 1 {
+            patches.sort_unstable_by_key(|p| p.id.0);
+        }
         let mut changed = false;
         for patch in &mut patches {
             if self.elements[patch.idx] != patch.element {
@@ -520,6 +554,35 @@ impl IosTreeState {
             notifications,
         })
     }
+}
+
+fn has_reachable_unhidden_ancestor(
+    tree: &A11yTree,
+    root: NodeId,
+    focus: NodeId,
+    mut cur: NodeId,
+    last_reachable: &FxHashSet<u64>,
+) -> bool {
+    let cap = tree.node_count();
+    for _ in 0..=cap {
+        if cur == ANNOUNCER {
+            return false;
+        }
+        let Some(entry) = tree.entry(cur) else {
+            return false;
+        };
+        if cur != root && cur != focus && entry.node.is_hidden() {
+            return false;
+        }
+        if last_reachable.contains(&cur.0) {
+            return true;
+        }
+        let Some((pid, _)) = entry.parent() else {
+            return false;
+        };
+        cur = pid;
+    }
+    true
 }
 
 #[inline]

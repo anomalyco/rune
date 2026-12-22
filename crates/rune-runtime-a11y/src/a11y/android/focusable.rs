@@ -22,8 +22,6 @@
 
 mod delta;
 #[doc(hidden)] pub mod index;
-#[cfg(test)]
-mod index_tests;
 mod ordinal;
 mod patch;
 mod scan;
@@ -32,7 +30,9 @@ use rune_a11y::{ActionRequest, Node, NodeId, Role, SharedA11yTree};
 #[cfg(any(test, feature = "test-helpers"))]
 use rune_a11y::{A11yTree, TreeUpdate};
 
-pub(crate) use delta::{AndroidDelta, TeeChangeHandler};
+pub(crate) use delta::AndroidDelta;
+#[cfg(any(all(feature = "accessibility", target_os = "android"), test))]
+pub(crate) use delta::TeeChangeHandler;
 use index::{CachedNode, IndexScratch, IndexStats};
 
 use super::semantics::{
@@ -692,3 +692,6 @@ fn bounds_match(entry: Option<[i32; 4]>, query: Option<[i32; 4]>) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod index_tests;

@@ -726,7 +726,7 @@ fn scan_list_items(
         let row_span = node.row_span().map(clamp_span).unwrap_or(1);
         let col_span = node.column_span().map(clamp_span).unwrap_or(1);
         let column_index = node.column_index().map(clamp_i32).unwrap_or(*ordinal);
-        *ordinal = column_index.saturating_add(col_span).max(*ordinal + col_span);
+        *ordinal = column_index.saturating_add(col_span).max((*ordinal).saturating_add(col_span));
         let item = AndroidCollectionItemInfo {
             row_index,
             row_span,
@@ -745,7 +745,7 @@ fn scan_list_items(
             .map(clamp_i32)
             .unwrap_or(*ordinal);
         let row_span = node.row_span().map(clamp_span).unwrap_or(1);
-        *ordinal = resolved_row.saturating_add(row_span).max(*ordinal + 1);
+        *ordinal = resolved_row.saturating_add(row_span).max((*ordinal).saturating_add(1));
         if has_cell_children(filtered_children, tree) {
             let row_ctx = CollectionContext {
                 container_role: parent_ctx.map_or(Role::Table, |c| c.container_role),
@@ -778,7 +778,7 @@ fn scan_list_items(
     let explicit_pos = node.position_in_set();
     if in_set || explicit_pos.is_some() {
         let index = explicit_pos.map(clamp_i32).unwrap_or(*ordinal);
-        *ordinal = index.saturating_add(1).max(*ordinal + 1);
+        *ordinal = index.saturating_add(1).max((*ordinal).saturating_add(1));
         let horizontal = parent_ctx.is_some_and(|c| c.horizontal);
         let (row_index, column_index) = if horizontal { (0, index) } else { (index, 0) };
         let item = AndroidCollectionItemInfo {

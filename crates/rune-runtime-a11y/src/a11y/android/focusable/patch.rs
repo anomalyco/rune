@@ -142,6 +142,9 @@ impl AndroidTreeIndex {
             }
             if (u.bits & UPD_CHILDREN) != 0 {
                 merge_dirty_child(&mut scratch.dirty_children, u.id, u.child_diff_start, u.child_diff_end);
+                if self.panes_by_id.len() > 1 {
+                    self.panes_dirty = true;
+                }
             }
             if (u.bits & UPD_HIDDEN_FALSE) != 0 && u.id != root {
                 if let Some((pid, idx)) = tree.entry(u.id).and_then(|e| e.parent()) {
@@ -167,15 +170,16 @@ impl AndroidTreeIndex {
                 if (u.bits & UPD_SPOKEN) != 0 {
                     self.propagate_spoken_from(tree, new_pid, scratch);
                 }
-            } else if (u.bits & UPD_TRANSFORM) != 0 {
-                if self.cached.contains_key(&u.id.0) {
+            } else {
+                if (u.bits & UPD_TRANSFORM) != 0 && self.cached.contains_key(&u.id.0) {
                     let Some(depth) = depth_of(tree, root, u.id) else {
                         return false;
                     };
                     scratch.dirty_transform.push((depth, u.id));
                 }
-            } else if (u.bits & UPD_BOUNDS) != 0 && self.entries_by_id.contains_key(&u.id.0) {
-                scratch.dirty_bounds.push(u.id);
+                if (u.bits & UPD_BOUNDS) != 0 && self.entries_by_id.contains_key(&u.id.0) {
+                    scratch.dirty_bounds.push(u.id);
+                }
             }
         }
 
@@ -225,7 +229,7 @@ impl AndroidTreeIndex {
         // Step 7: O(1) bounds-only updates.
         for i in 0..scratch.dirty_bounds.len() {
             let id = scratch.dirty_bounds[i];
-            if scratch.processed.contains(&id.0) || scratch.visited.contains(&id.0) {
+            if scratch.processed.contains(&id.0) {
                 continue;
             }
             if let Some(c) = self.cached.get(&id.0)

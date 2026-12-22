@@ -7,6 +7,7 @@ use rune_a11y::{A11yTree, Action, Affine, Node, NodeId, Rect, Role};
 use super::{is_grouping_role, is_text_input, resets_grouping_scope};
 use crate::a11y::roles;
 
+#[inline]
 pub(super) fn is_collection_or_row(role: Role) -> bool {
     roles::table_container(role)
         || matches!(

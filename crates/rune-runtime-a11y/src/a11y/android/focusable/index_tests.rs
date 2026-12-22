@@ -487,7 +487,8 @@ fn randomized_mutations_match_full_rebuild_parity() {
             } else {
                 let pos = rng.range(cur_kids[4].len() + 1);
                 cur_kids[4].insert(pos, lid);
-                let n = make_node(&mut rng, ROLES[rng.range(ROLES.len())], Vec::new());
+                let role = ROLES[rng.range(ROLES.len())];
+                let n = make_node(&mut rng, role, Vec::new());
                 cur_nodes[leaf] = Some(n.clone());
                 batch.push((lid, n));
             }
@@ -526,4 +527,139 @@ fn randomized_mutations_match_full_rebuild_parity() {
         inc.stats.incremental_updates,
         inc.stats.full_rebuilds
     );
+}
+
+#[test]
+fn cancelling_transforms_still_refresh_child_bounds() {
+    let root = NodeId(1);
+    let parent = NodeId(2);
+    let child = NodeId(3);
+    let mut r = Node::new(Role::Window);
+    r.set_children(vec![parent]);
+    let mut p = Node::new(Role::Group);
+    p.set_children(vec![child]);
+    let mut c = Node::new(Role::Label);
+    c.set_value("Item");
+    c.set_bounds(Rect::new(0.0, 0.0, 10.0, 20.0));
+
+    let shared = SharedA11yTree::new(A11yTree::new(
+        full_tree(root, root, vec![(root, r), (parent, p.clone()), (child, c.clone())]),
+        true,
+    ));
+    let mut idx = AndroidTreeIndex::default();
+    assert!(idx.sync_shared_and_pane_events(shared.clone()).is_empty());
+    assert_eq!(idx.indexed_bounds(child), Some([0, 0, 10, 20]));
+
+    p.set_transform(Affine::translate((10.0, 0.0)));
+    c.set_transform(Affine::translate((-10.0, 0.0)));
+    c.set_bounds(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let mut delta = idx.begin_delta(&shared);
+    {
+        let mut tree = shared.write();
+        tree.apply_update(
+            delta_update(root, vec![(parent, p), (child, c)], UpdateKind::Incremental),
+            &mut delta,
+        );
+    }
+    assert!(idx.sync_shared_delta_and_pane_events(shared.clone(), delta).is_empty());
+    assert_eq!(idx.stats.full_rebuilds, 1);
+    assert_eq!(idx.indexed_bounds(child), Some([0, 0, 20, 20]));
+    assert_parity(&mut idx, &shared, &[root, parent, child], "cancelling_transforms");
+}
+
+#[test]
+fn reordered_sibling_panes_disappear_in_updated_preorder() {
+    let root = NodeId(1);
+    let a = NodeId(2);
+    let b = NodeId(3);
+    let mut r = Node::new(Role::Window);
+    r.set_children(vec![a, b]);
+    let mut da = Node::new(Role::Dialog);
+    da.set_label("Alpha");
+    let mut db = Node::new(Role::Dialog);
+    db.set_label("Beta");
+
+    let shared = SharedA11yTree::new(A11yTree::new(
+        full_tree(root, root, vec![(root, r.clone()), (a, da), (b, db)]),
+        true,
+    ));
+    let mut idx = AndroidTreeIndex::default();
+    let mut ref_idx = AndroidTreeIndex::default();
+    assert!(idx.sync_shared_and_pane_events(shared.clone()).is_empty());
+    assert!(ref_idx.sync_shared_and_pane_events(shared.clone()).is_empty());
+    idx.bind_virtual_view(10, a);
+    idx.bind_virtual_view(20, b);
+    ref_idx.bind_virtual_view(10, a);
+    ref_idx.bind_virtual_view(20, b);
+
+    r.set_children(vec![b, a]);
+    let mut d1 = idx.begin_delta(&shared);
+    {
+        let mut tree = shared.write();
+        tree.apply_update(delta_update(root, vec![(root, r.clone())], UpdateKind::Incremental), &mut d1);
+    }
+    assert_eq!(
+        idx.sync_shared_delta_and_pane_events(shared.clone(), d1),
+        ref_idx.sync_shared_and_pane_events(shared.clone())
+    );
+
+    r.set_children(Vec::new());
+    let mut d2 = idx.begin_delta(&shared);
+    {
+        let mut tree = shared.write();
+        tree.apply_update(delta_update(root, vec![(root, r)], UpdateKind::Incremental), &mut d2);
+    }
+    let inc_ev = idx.sync_shared_delta_and_pane_events(shared.clone(), d2);
+    let ref_ev = ref_idx.sync_shared_and_pane_events(shared);
+    assert_eq!(inc_ev, ref_ev);
+    assert_eq!(inc_ev.len(), 2);
+    assert_eq!(inc_ev[0].virtual_view_id, 20);
+    assert_eq!(inc_ev[1].virtual_view_id, 10);
+    assert_eq!(inc_ev[0].change_type, CONTENT_CHANGE_TYPE_PANE_DISAPPEARED);
+    assert_eq!(inc_ev[1].change_type, CONTENT_CHANGE_TYPE_PANE_DISAPPEARED);
+}
+
+#[test]
+fn scrolled_only_labelled_by_change_and_max_ordinal_saturate() {
+    let root = NodeId(1);
+    let lbl = NodeId(2);
+    let dlg = NodeId(3);
+    let list = NodeId(4);
+    let i1 = NodeId(5);
+    let i2 = NodeId(6);
+
+    let mut r = Node::new(Role::Window);
+    r.set_children(vec![lbl, dlg, list]);
+    let mut l = Node::new(Role::Label);
+    l.set_value("Sheet");
+    let mut d = Node::new(Role::Dialog);
+    let mut lst = Node::new(Role::List);
+    lst.set_children(vec![i1, i2]);
+    let mut n1 = Node::new(Role::ListItem);
+    n1.set_position_in_set(usize::MAX);
+    let n2 = Node::new(Role::ListItem);
+
+    let shared = SharedA11yTree::new(A11yTree::new(
+        full_tree(
+            root,
+            root,
+            vec![(root, r), (lbl, l), (dlg, d.clone()), (list, lst), (i1, n1), (i2, n2)],
+        ),
+        true,
+    ));
+    let mut idx = AndroidTreeIndex::default();
+    assert!(idx.sync_shared_and_pane_events(shared.clone()).is_empty());
+    assert_eq!(idx.semantics_for_node(i2).collection_item.unwrap().row_index, i32::MAX);
+
+    d.set_labelled_by(vec![lbl]);
+    let mut delta = idx.begin_delta(&shared);
+    {
+        let mut tree = shared.write();
+        tree.apply_update(delta_update(root, vec![(dlg, d)], UpdateKind::ScrolledOnly), &mut delta);
+    }
+    let ev = idx.sync_shared_delta_and_pane_events(shared.clone(), delta);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].change_type, CONTENT_CHANGE_TYPE_PANE_APPEARED);
+    assert_eq!(ev[0].title, "Sheet");
+    assert_parity(&mut idx, &shared, &[root, lbl, dlg, list, i1, i2], "scrolled_only_labelled_by");
 }

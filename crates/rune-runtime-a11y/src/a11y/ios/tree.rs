@@ -2,8 +2,6 @@
 //! for [`super::IosAdapter`].
 
 mod delta;
-#[cfg(test)]
-mod delta_tests;
 #[doc(hidden)] pub mod walk;
 
 use rune_a11y::{
@@ -533,10 +531,17 @@ impl IosTreeState {
         }
 
         if self.initialized {
+            let mut changed_live: Vec<(u64, &str)> = Vec::new();
             for (&id, text) in live_now.iter() {
                 if !text.is_empty() && self.last_live.get(&id).map(String::as_str) != Some(text) {
-                    out.push(IosNotification::Announcement(text.clone()));
+                    changed_live.push((id, text.as_str()));
                 }
+            }
+            if changed_live.len() > 1 {
+                changed_live.sort_unstable_by_key(|&(id, _)| id);
+            }
+            for (_, text) in changed_live {
+                out.push(IosNotification::Announcement(text.to_owned()));
             }
         }
         std::mem::swap(&mut self.last_live, live_now);
@@ -677,3 +682,6 @@ impl IosTreeState {
         })
     }
 }
+
+#[cfg(test)]
+mod delta_tests;

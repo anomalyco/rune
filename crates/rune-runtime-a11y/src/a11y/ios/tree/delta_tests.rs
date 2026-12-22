@@ -151,7 +151,7 @@ fn announce_focus_noop_and_leaf_edits_avoid_full_rebuild() {
 fn labelled_by_clipped_empty_focus_and_live_region_fall_back_or_match_fresh() {
     let root = NodeId(1);
     let clip = NodeId(2);
-    let off = NodeId(3);
+    let off = NodeId(10);
     let src = NodeId(4);
     let dst = NodeId(5);
     let live = NodeId(6);
@@ -329,4 +329,116 @@ fn randomized_ios_deltas_match_full_rebuild_parity() {
         assert_eq!(o_inc.notifications, o_ref.notifications, "step {step} op {op}: notifications");
     }
     assert!(inc.stats.incremental_updates > 40, "got {} incremental vs {} full", inc.stats.incremental_updates, inc.stats.full_rebuilds);
+}
+
+#[test]
+fn empty_live_status_hidden_text_run_scrolled_only_live_and_deterministic_order() {
+    let root = NodeId(1);
+    let status = NodeId(2);
+    let inner_lbl = NodeId(4);
+    let host_lbl = NodeId(5);
+    let hid_tr = NodeId(6);
+    let live_a = NodeId(12);
+    let live_b = NodeId(24);
+    let desc_btn = NodeId(30);
+
+    let mut r = Node::new(Role::Window);
+    r.set_children(vec![status, host_lbl, live_b, live_a, desc_btn]);
+    let mut st = Node::new(Role::Status);
+    st.set_live(Live::Polite);
+    st.set_children(vec![inner_lbl]);
+    let mut il = Node::new(Role::Label);
+    il.set_value("");
+    let mut hl = Node::new(Role::Label);
+    hl.set_children(vec![hid_tr]);
+    let mut tr = Node::new(Role::TextRun);
+    tr.set_hidden();
+    tr.set_value("Old");
+    let mut la = Node::new(Role::Label);
+    la.set_value("A0");
+    la.set_live(Live::Polite);
+    let mut lb = Node::new(Role::Label);
+    lb.set_value("B0");
+    lb.set_live(Live::Polite);
+    let mut db = button("Go", Rect::new(0.0, 0.0, 40.0, 20.0));
+    db.set_description("Old hint");
+
+    let shared = SharedA11yTree::new(A11yTree::new(
+        full_tree(
+            root,
+            root,
+            vec![
+                (root, r),
+                (status, st),
+                (inner_lbl, il.clone()),
+                (host_lbl, hl),
+                (hid_tr, tr.clone()),
+                (live_a, la.clone()),
+                (live_b, lb.clone()),
+                (desc_btn, db.clone()),
+            ],
+        ),
+        true,
+    ));
+    let mut inc = IosTreeState::default();
+    let mut ref_state = IosTreeState::default();
+    let _ = inc.sync_shared(shared.clone(), 1.0);
+    let _ = ref_state.sync_shared(shared.clone(), 1.0);
+    assert_eq!(inc.element_by_node(host_lbl).unwrap().label.as_deref(), Some("Old"));
+
+    // 1. Empty Live::Polite status whose non-interactive Label becomes "Saved" announces it.
+    il.set_value("Saved");
+    let mut sh = shared.clone();
+    let o1 = inc.apply_shared_delta(&mut sh, 1.0, &mut |tree, h| {
+        tree.apply_update(delta_update(root, vec![(inner_lbl, il.clone())], UpdateKind::Incremental), h);
+    });
+    let r1 = ref_state.sync_shared(shared.clone(), 1.0);
+    assert_eq!(o1, r1);
+    assert!(o1.notifications.contains(&IosNotification::Announcement("Saved".to_owned())));
+
+    // 2. Hidden TextRun update refreshes parent Label.
+    tr.set_value("New");
+    let before_tr = inc.stats.full_rebuilds;
+    let o2 = inc.apply_shared_delta(&mut sh, 1.0, &mut |tree, h| {
+        tree.apply_update(delta_update(root, vec![(hid_tr, tr.clone())], UpdateKind::Incremental), h);
+    });
+    let r2 = ref_state.sync_shared(shared.clone(), 1.0);
+    assert_eq!(inc.stats.full_rebuilds, before_tr);
+    assert_eq!(o2, r2);
+    assert_eq!(inc.element_by_node(host_lbl).unwrap().label.as_deref(), Some("New"));
+
+    // 3. Two live regions updated together emit announcements in deterministic NodeId order.
+    la.set_value("A1");
+    lb.set_value("B1");
+    let o3 = inc.apply_shared_delta(&mut sh, 1.0, &mut |tree, h| {
+        tree.apply_update(
+            delta_update(root, vec![(live_b, lb.clone()), (live_a, la.clone())], UpdateKind::Incremental),
+            h,
+        );
+    });
+    let r3 = ref_state.sync_shared(shared.clone(), 1.0);
+    assert_eq!(o3, r3);
+    assert_eq!(
+        &o3.notifications[..2],
+        &[
+            IosNotification::Announcement("A1".to_owned()),
+            IosNotification::Announcement("B1".to_owned()),
+        ]
+    );
+
+    // 4. ScrolledOnly changing live (Polite -> Off) and description triggers exact parity.
+    la.set_live(Live::Off);
+    db.set_description("New hint");
+    let before_sc = inc.stats.full_rebuilds;
+    let o4 = inc.apply_shared_delta(&mut sh, 1.0, &mut |tree, h| {
+        tree.apply_update(
+            delta_update(root, vec![(live_a, la.clone()), (desc_btn, db.clone())], UpdateKind::ScrolledOnly),
+            h,
+        );
+    });
+    let r4 = ref_state.sync_shared(shared.clone(), 1.0);
+    assert_eq!(inc.stats.full_rebuilds, before_sc + 1);
+    assert_eq!(o4, r4);
+    assert_eq!(inc.element_by_node(desc_btn).unwrap().hint.as_deref(), Some("New hint"));
+    assert_eq!(inc.elements(), ref_state.elements());
 }
