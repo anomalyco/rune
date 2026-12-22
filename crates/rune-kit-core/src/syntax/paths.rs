@@ -47,19 +47,35 @@ pub fn lang_for_path(path: &str) -> Option<&'static str> {
 }
 
 fn lookup_name(name: &str) -> Option<&'static str> {
-    binary_search_range(0, PATH_COUNT, |i| path_key(i).cmp(name))
-        .or_else(|| {
-            (PATH_UPPER_START..PATH_UPPER_END).find(|&i| {
-                let k = path_key(i);
-                k.len() > 1 && k.eq_ignore_ascii_case(name)
-            })
-        })
+    let bytes = name.as_bytes();
+    path_keys()
+        .find(bytes)
+        .or_else(|| find_upper_ignore_ascii_case(bytes))
         .map(path_val)
 }
 
 fn lookup_lower(key: &str) -> Option<&'static str> {
-    let lower = || key.bytes().map(|b| b.to_ascii_lowercase());
-    binary_search_range(0, PATH_COUNT, |i| path_key(i).bytes().cmp(lower())).map(path_val)
+    path_keys().find_ascii_lower(key.as_bytes()).map(path_val)
+}
+
+fn find_upper_ignore_ascii_case(name: &[u8]) -> Option<usize> {
+    if name.len() <= 1 || name.len() > MAX_KEY_LEN {
+        return None;
+    }
+    let table = path_keys();
+    let mut pos = usize::from(table.block_offs[0]);
+    let mut buf = [0u8; MAX_KEY_LEN];
+    for idx in 0..PATH_UPPER_END {
+        let (shared, suffix_len, suffix_start) = table.decode_span(idx, pos);
+        let suffix_end = suffix_start + suffix_len;
+        let len = shared + suffix_len;
+        buf[shared..len].copy_from_slice(&table.suffixes[suffix_start..suffix_end]);
+        pos = suffix_end;
+        if idx >= PATH_UPPER_START && len > 1 && buf[..len].eq_ignore_ascii_case(name) {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 fn dedicated_lang_for_ext(ext: &str) -> Option<&'static str> {
@@ -84,47 +100,156 @@ fn is_code_extension(ext: &str) -> bool {
     if ext.is_empty() || ext.ends_with('~') || ext.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
-    let lower = || ext.bytes().map(|b| b.to_ascii_lowercase());
-    binary_search_range(0, NON_CODE_COUNT, |i| non_code_ext(i).bytes().cmp(lower())).is_none()
-}
-
-#[inline]
-fn path_key(idx: usize) -> &'static str {
-    let start = usize::from(PATH_KEY_OFFS[idx]);
-    let end = usize::from(PATH_KEY_OFFS[idx + 1]);
-    &PATH_KEYS_POOL[start..end]
+    non_code_keys().find_ascii_lower(ext.as_bytes()).is_none()
 }
 
 #[inline]
 fn path_val(idx: usize) -> &'static str {
-    let val_id = usize::from(PATH_VAL_IDS[idx]);
-    let start = usize::from(PATH_VAL_OFFS[val_id]);
-    let end = usize::from(PATH_VAL_OFFS[val_id + 1]);
-    &PATH_VALS_POOL[start..end]
+    val_by_id(usize::from(PATH_VAL_IDS[idx]))
 }
 
 #[inline]
-fn non_code_ext(idx: usize) -> &'static str {
-    let start = usize::from(NON_CODE_OFFS[idx]);
-    let end = usize::from(NON_CODE_OFFS[idx + 1]);
-    &NON_CODE_POOL[start..end]
+fn val_by_id(val_id: usize) -> &'static str {
+    if val_id == 0 {
+        return "";
+    }
+    let slot = val_id - 1;
+    let block = slot / VAL_BLOCK_SIZE;
+    let mut start = usize::from(PATH_VAL_BLOCK_OFFS[block]);
+    let mut i = block * VAL_BLOCK_SIZE;
+    while i < slot {
+        start += usize::from(PATH_VAL_LENS[i]);
+        i += 1;
+    }
+    let len = usize::from(PATH_VAL_LENS[slot]);
+    &PATH_VALS_POOL[start..start + len]
 }
 
-fn binary_search_range(
-    mut lo: usize,
-    mut hi: usize,
-    mut cmp: impl FnMut(usize) -> Ordering,
-) -> Option<usize> {
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        match cmp(mid) {
-            Ordering::Less => lo = mid + 1,
-            Ordering::Greater => hi = mid,
-            Ordering::Equal => return Some(mid),
+/// Borrowed view over a 32-entry restart-block front-coded byte-string table.
+///
+/// Each header byte stores `(shared_prefix << 4) | (suffix_len - 1)` with `shared_prefix <= 15`.
+/// A low nibble of `0x0F` escapes `suffix_len >= 16`, storing `suffix_len as u8` as the leading
+/// byte before that entry's suffix payload.
+#[derive(Clone, Copy)]
+struct FrontCodedRef<'a> {
+    headers: &'a [u8],
+    suffixes: &'a [u8],
+    block_offs: &'a [u16],
+}
+
+impl<'a> FrontCodedRef<'a> {
+    #[inline]
+    fn decode_span(&self, idx: usize, pos: usize) -> (usize, usize, usize) {
+        let hdr = usize::from(self.headers[idx]);
+        let shared = hdr >> 4;
+        let low = hdr & KEY_SUFFIX_ESCAPE;
+        if low == KEY_SUFFIX_ESCAPE {
+            (shared, usize::from(self.suffixes[pos]), pos + 1)
+        } else {
+            (shared, low + 1, pos)
         }
     }
-    None
+
+    #[inline]
+    fn block_first(&self, block: usize) -> &'a [u8] {
+        let idx = block * KEY_BLOCK_SIZE;
+        let pos = usize::from(self.block_offs[block]);
+        let (_shared, len, start) = self.decode_span(idx, pos);
+        &self.suffixes[start..start + len]
+    }
+
+    fn find(&self, needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() || needle.len() > MAX_KEY_LEN {
+            return None;
+        }
+        let mut lo = 0usize;
+        let mut hi = self.block_offs.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.block_first(mid).cmp(needle) {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => return Some(mid * KEY_BLOCK_SIZE),
+            }
+        }
+        if lo == 0 {
+            return None;
+        }
+        let block = lo - 1;
+        let start_idx = block * KEY_BLOCK_SIZE;
+        let end_idx = (start_idx + KEY_BLOCK_SIZE).min(self.headers.len());
+        let mut pos = usize::from(self.block_offs[block]);
+        let mut buf = [0u8; MAX_KEY_LEN];
+        let (_shared, first_len, first_start) = self.decode_span(start_idx, pos);
+        let first_end = first_start + first_len;
+        buf[..first_len].copy_from_slice(&self.suffixes[first_start..first_end]);
+        pos = first_end;
+        for idx in start_idx + 1..end_idx {
+            let (shared, suffix_len, suffix_start) = self.decode_span(idx, pos);
+            let suffix_end = suffix_start + suffix_len;
+            let len = shared + suffix_len;
+            buf[shared..len].copy_from_slice(&self.suffixes[suffix_start..suffix_end]);
+            pos = suffix_end;
+            match buf[..len].cmp(needle) {
+                Ordering::Less => {}
+                Ordering::Greater => return None,
+                Ordering::Equal => return Some(idx),
+            }
+        }
+        None
+    }
+
+    fn find_ascii_lower(&self, raw: &[u8]) -> Option<usize> {
+        let len = raw.len();
+        if len == 0 || len > MAX_KEY_LEN {
+            return None;
+        }
+        let mut lower = [0u8; MAX_KEY_LEN];
+        for (dst, &src) in lower.iter_mut().zip(raw) {
+            *dst = src.to_ascii_lowercase();
+        }
+        self.find(&lower[..len])
+    }
+
+    #[cfg(test)]
+    fn decode_at(&self, target: usize, buf: &mut [u8; MAX_KEY_LEN]) -> usize {
+        let block = target / KEY_BLOCK_SIZE;
+        let start_idx = block * KEY_BLOCK_SIZE;
+        let mut pos = usize::from(self.block_offs[block]);
+        let mut len = 0usize;
+        for idx in start_idx..=target {
+            let (shared, suffix_len, suffix_start) = self.decode_span(idx, pos);
+            let suffix_end = suffix_start + suffix_len;
+            len = shared + suffix_len;
+            buf[shared..len].copy_from_slice(&self.suffixes[suffix_start..suffix_end]);
+            pos = suffix_end;
+        }
+        len
+    }
 }
+
+#[inline]
+fn path_keys() -> FrontCodedRef<'static> {
+    FrontCodedRef {
+        headers: &PATH_KEY_HEADERS,
+        suffixes: &PATH_KEY_SUFFIXES,
+        block_offs: &PATH_KEY_BLOCK_OFFS,
+    }
+}
+
+#[inline]
+fn non_code_keys() -> FrontCodedRef<'static> {
+    FrontCodedRef {
+        headers: &NON_CODE_HEADERS,
+        suffixes: &NON_CODE_SUFFIXES,
+        block_offs: &NON_CODE_BLOCK_OFFS,
+    }
+}
+
+const KEY_BLOCK_SIZE: usize = 32;
+const KEY_SUFFIX_ESCAPE: usize = 0x0F;
+const MAX_KEY_LEN: usize = 32;
+const VAL_BLOCK_SIZE: usize = 16;
 
 const PATH_COUNT: usize = 357;
 const PATH_UPPER_START: usize = 1;
@@ -132,16 +257,227 @@ const PATH_UPPER_END: usize = 23;
 const PATH_VAL_COUNT: usize = 166;
 const NON_CODE_COUNT: usize = 187;
 
+struct PackedFrontCoded<const N: usize, const S: usize, const B: usize> {
+    headers: [u8; N],
+    suffixes: [u8; S],
+    block_offs: [u16; B],
+}
+
+struct PackedValIndex<const M: usize, const B: usize> {
+    block_offs: [u16; B],
+    lens: [u8; M],
+}
+
+const fn bytes_lt(
+    pool: &[u8],
+    a_start: usize,
+    a_end: usize,
+    b_start: usize,
+    b_end: usize,
+) -> bool {
+    let a_len = a_end - a_start;
+    let b_len = b_end - b_start;
+    let min_len = if a_len < b_len { a_len } else { b_len };
+    let mut i = 0usize;
+    while i < min_len {
+        let a = pool[a_start + i];
+        let b = pool[b_start + i];
+        if a != b {
+            return a < b;
+        }
+        i += 1;
+    }
+    a_len < b_len
+}
+
+const fn shared_prefix_len(
+    pool: &[u8],
+    prev_start: usize,
+    prev_end: usize,
+    start: usize,
+    end: usize,
+) -> usize {
+    let prev_len = prev_end - prev_start;
+    let len = end - start;
+    let lim = if prev_len < len { prev_len } else { len };
+    let mut shared = 0usize;
+    while shared < lim && pool[prev_start + shared] == pool[start + shared] {
+        shared += 1;
+    }
+    if shared > 15 {
+        shared = 15;
+    }
+    shared
+}
+
+const fn front_coded_suffix_len(pool: &[u8], offs: &[u16], count: usize) -> usize {
+    assert!(offs.len() == count + 1, "offset table length mismatch");
+    assert!(offs[0] == 0, "pool offsets must start at 0");
+    assert!(offs[count] as usize == pool.len(), "pool offsets must end at pool length");
+    let mut total = 0usize;
+    let mut prev_start = 0usize;
+    let mut prev_end = 0usize;
+    let mut i = 0usize;
+    while i < count {
+        let start = offs[i] as usize;
+        let end = offs[i + 1] as usize;
+        assert!(start < end, "empty or decreasing pool entry");
+        let len = end - start;
+        assert!(len <= MAX_KEY_LEN, "key exceeds MAX_KEY_LEN");
+        if i > 0 {
+            assert!(
+                bytes_lt(pool, prev_start, prev_end, start, end),
+                "pool keys must be strictly sorted",
+            );
+        }
+        let shared = if i % KEY_BLOCK_SIZE == 0 {
+            0
+        } else {
+            shared_prefix_len(pool, prev_start, prev_end, start, end)
+        };
+        let suffix_len = len - shared;
+        assert!(suffix_len > 0, "suffix length must be positive");
+        assert!(suffix_len <= u8::MAX as usize, "suffix length exceeds u8::MAX");
+        if suffix_len >= 16 {
+            total += 1;
+        }
+        total += suffix_len;
+        prev_start = start;
+        prev_end = end;
+        i += 1;
+    }
+    total
+}
+
+const fn pack_front_coded<const N: usize, const S: usize, const B: usize>(
+    pool: &[u8],
+    offs: &[u16],
+) -> PackedFrontCoded<N, S, B> {
+    assert!(offs.len() == N + 1, "offset table length mismatch");
+    assert!(B == N.div_ceil(KEY_BLOCK_SIZE), "block count mismatch");
+    assert!(S <= u16::MAX as usize, "suffix pool exceeds u16::MAX");
+    let mut headers = [0u8; N];
+    let mut suffixes = [0u8; S];
+    let mut block_offs = [0u16; B];
+    let mut pos = 0usize;
+    let mut prev_start = 0usize;
+    let mut prev_end = 0usize;
+    let mut i = 0usize;
+    while i < N {
+        let start = offs[i] as usize;
+        let end = offs[i + 1] as usize;
+        assert!(start < end, "empty or decreasing pool entry");
+        let len = end - start;
+        assert!(len <= MAX_KEY_LEN, "key exceeds MAX_KEY_LEN");
+        if i > 0 {
+            assert!(
+                bytes_lt(pool, prev_start, prev_end, start, end),
+                "pool keys must be strictly sorted",
+            );
+        }
+        let shared = if i % KEY_BLOCK_SIZE == 0 {
+            block_offs[i / KEY_BLOCK_SIZE] = pos as u16;
+            0
+        } else {
+            shared_prefix_len(pool, prev_start, prev_end, start, end)
+        };
+        let suffix_len = len - shared;
+        assert!(suffix_len > 0, "suffix length must be positive");
+        assert!(suffix_len <= u8::MAX as usize, "suffix length exceeds u8::MAX");
+        let low = if suffix_len >= 16 {
+            suffixes[pos] = suffix_len as u8;
+            pos += 1;
+            KEY_SUFFIX_ESCAPE
+        } else {
+            suffix_len - 1
+        };
+        headers[i] = ((shared << 4) | low) as u8;
+        let mut k = 0usize;
+        while k < suffix_len {
+            suffixes[pos + k] = pool[start + shared + k];
+            k += 1;
+        }
+        pos += suffix_len;
+        prev_start = start;
+        prev_end = end;
+        i += 1;
+    }
+    assert!(pos == S, "packed suffix length mismatch");
+    PackedFrontCoded { headers, suffixes, block_offs }
+}
+
+const fn pack_val_index<const M: usize, const B: usize>(
+    pool: &[u8],
+    offs: &[u16],
+) -> PackedValIndex<M, B> {
+    assert!(offs.len() == M + 2, "value offset table length mismatch");
+    assert!(B == M.div_ceil(VAL_BLOCK_SIZE), "value block count mismatch");
+    assert!(offs[0] == 0 && offs[1] == 0, "value id 0 must be empty");
+    assert!(offs[M + 1] as usize == pool.len(), "value offsets must end at pool length");
+    let mut block_offs = [0u16; B];
+    let mut lens = [0u8; M];
+    let mut i = 0usize;
+    while i < M {
+        let start = offs[i + 1] as usize;
+        let end = offs[i + 2] as usize;
+        assert!(start < end, "non-zero value entry must be non-empty");
+        if i > 0 {
+            assert!(
+                bytes_lt(pool, offs[i] as usize, start, start, end),
+                "value pool must be strictly sorted",
+            );
+        }
+        let len = end - start;
+        assert!(len <= u8::MAX as usize, "value length exceeds u8::MAX");
+        if i % VAL_BLOCK_SIZE == 0 {
+            block_offs[i / VAL_BLOCK_SIZE] = offs[i + 1];
+        }
+        lens[i] = len as u8;
+        i += 1;
+    }
+    PackedValIndex { block_offs, lens }
+}
+
+const PATH_KEY_BLOCK_COUNT: usize = PATH_COUNT.div_ceil(KEY_BLOCK_SIZE);
+const PATH_KEY_SUFFIX_LEN: usize =
+    front_coded_suffix_len(PATH_KEYS_POOL.as_bytes(), &PATH_KEY_OFFS, PATH_COUNT);
+const PATH_KEY_PACKED: PackedFrontCoded<PATH_COUNT, PATH_KEY_SUFFIX_LEN, PATH_KEY_BLOCK_COUNT> =
+    pack_front_coded(PATH_KEYS_POOL.as_bytes(), &PATH_KEY_OFFS);
+static PATH_KEY_HEADERS: [u8; PATH_COUNT] = PATH_KEY_PACKED.headers;
+static PATH_KEY_SUFFIXES: [u8; PATH_KEY_SUFFIX_LEN] = PATH_KEY_PACKED.suffixes;
+static PATH_KEY_BLOCK_OFFS: [u16; PATH_KEY_BLOCK_COUNT] = PATH_KEY_PACKED.block_offs;
+
+const PATH_VAL_NONZERO: usize = PATH_VAL_COUNT - 1;
+const PATH_VAL_BLOCK_COUNT: usize = PATH_VAL_NONZERO.div_ceil(VAL_BLOCK_SIZE);
+const PATH_VAL_PACKED: PackedValIndex<PATH_VAL_NONZERO, PATH_VAL_BLOCK_COUNT> =
+    pack_val_index(PATH_VALS_POOL.as_bytes(), &PATH_VAL_OFFS);
+static PATH_VAL_BLOCK_OFFS: [u16; PATH_VAL_BLOCK_COUNT] = PATH_VAL_PACKED.block_offs;
+static PATH_VAL_LENS: [u8; PATH_VAL_NONZERO] = PATH_VAL_PACKED.lens;
+
+const NON_CODE_BLOCK_COUNT: usize = NON_CODE_COUNT.div_ceil(KEY_BLOCK_SIZE);
+const NON_CODE_SUFFIX_LEN: usize =
+    front_coded_suffix_len(NON_CODE_POOL.as_bytes(), &NON_CODE_OFFS, NON_CODE_COUNT);
+const NON_CODE_PACKED: PackedFrontCoded<
+    NON_CODE_COUNT,
+    NON_CODE_SUFFIX_LEN,
+    NON_CODE_BLOCK_COUNT,
+> = pack_front_coded(NON_CODE_POOL.as_bytes(), &NON_CODE_OFFS);
+static NON_CODE_HEADERS: [u8; NON_CODE_COUNT] = NON_CODE_PACKED.headers;
+static NON_CODE_SUFFIXES: [u8; NON_CODE_SUFFIX_LEN] = NON_CODE_PACKED.suffixes;
+static NON_CODE_BLOCK_OFFS: [u16; NON_CODE_BLOCK_COUNT] = NON_CODE_PACKED.block_offs;
+
 const _: () = {
     assert!(PATH_KEYS_POOL.len() <= u16::MAX as usize);
     assert!(PATH_VALS_POOL.len() <= u16::MAX as usize);
     assert!(NON_CODE_POOL.len() <= u16::MAX as usize);
     assert!(PATH_VAL_COUNT <= u8::MAX as usize + 1);
+    assert!(PATH_UPPER_START <= PATH_UPPER_END && PATH_UPPER_END <= KEY_BLOCK_SIZE);
 };
 
-/// File names and extensions Desktop's diffs and file views name a language by (Pierre's
-/// `getFiletypeFromFileName`, `@pierre/diffs` 1.6.1), strictly sorted and packed into a flat UTF-8
-/// pool; value ID `0` is `""` where Highlights has no lexer, so the file draws plain.
+/// Compile-time source keys for Desktop's diff and file-view language lookup (Pierre's
+/// `getFiletypeFromFileName`, `@pierre/diffs` 1.6.1), strictly sorted and packed at compile time
+/// into [`PATH_KEY_HEADERS`], [`PATH_KEY_SUFFIXES`], and [`PATH_KEY_BLOCK_OFFS`] (never referenced
+/// at runtime); value ID `0` is `""` where Highlights has no lexer, so the file draws plain.
 const PATH_KEYS_POOL: &str = concat!(
     "1cAppraisalsBUCKBUILDBerksfileBrewfileCMakeLists.txtCODEOWNERSCOMMIT_EDITMSGCapfileDanger",
     "fileDockerfileGemfileGuardfileMakefilePPACKAGERRakefileThorfileTiltfileVagrantfileWORKSPA",
@@ -162,7 +498,7 @@ const PATH_KEYS_POOL: &str = concat!(
     "yamlymlzigzszsh\u{1F525}",
 );
 
-static PATH_KEY_OFFS: [u16; PATH_COUNT + 1] = [
+const PATH_KEY_OFFS: [u16; PATH_COUNT + 1] = [
     0, 2, 12, 16, 21, 30, 38, 52, 62, 76, 83, 93, 103, 110, 119, 127, 128, 135, 136, 144, 152,
     160, 171, 180, 184, 187, 190, 193, 197, 200, 203, 214, 217, 220, 222, 230, 233, 238, 241, 244,
     247, 251, 254, 259, 261, 270, 273, 278, 287, 290, 297, 300, 303, 309, 310, 315, 318, 320, 323,
@@ -186,7 +522,8 @@ static PATH_KEY_OFFS: [u16; PATH_COUNT + 1] = [
     1424, 1428, 1431, 1434, 1436, 1439, 1443,
 ];
 
-/// Deduplicated sorted language names referenced by `PATH_VAL_IDS`; ID `0` is `""`.
+/// Deduplicated sorted language names referenced by `PATH_VAL_IDS` via [`PATH_VAL_BLOCK_OFFS`] and
+/// [`PATH_VAL_LENS`]; ID `0` is `""`. Kept contiguous so [`lang_for_path`] returns `&'static str`.
 const PATH_VALS_POOL: &str = concat!(
     "abapadaangular-htmlangular-tsaplapplescriptasmastroawkballerinabeancountberrybicepbladebs",
     "lccadencecairoclojurecmakecmdcobolcodeqlcoffeecommon-lispcppcsharpcsscuecypherddartdaxdif",
@@ -201,7 +538,7 @@ const PATH_VALS_POOL: &str = concat!(
     "mlymlzenscriptzigzsh",
 );
 
-static PATH_VAL_OFFS: [u16; PATH_VAL_COUNT + 1] = [
+const PATH_VAL_OFFS: [u16; PATH_VAL_COUNT + 1] = [
     0, 0, 4, 7, 19, 29, 32, 43, 46, 51, 54, 63, 72, 77, 82, 87, 90, 91, 98, 103, 110, 115, 118,
     123, 129, 135, 146, 149, 155, 158, 161, 167, 168, 172, 175, 179, 189, 200, 206, 209, 219, 222,
     228, 231, 234, 237, 241, 247, 265, 282, 288, 298, 306, 314, 324, 334, 339, 349, 359, 363, 370,
@@ -235,9 +572,27 @@ static PATH_VAL_IDS: [u8; PATH_COUNT] = [
 #[cfg(all(test, feature = "syntax"))]
 pub(super) fn non_code_extensions() -> &'static [&'static str] {
     static CACHE: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| (0..NON_CODE_COUNT).map(non_code_ext).collect()).as_slice()
+    CACHE
+        .get_or_init(|| {
+            let table = non_code_keys();
+            let mut buf = [0u8; MAX_KEY_LEN];
+            (0..NON_CODE_COUNT)
+                .map(|idx| -> &'static str {
+                    let len = table.decode_at(idx, &mut buf);
+                    let s = String::from(
+                        core::str::from_utf8(&buf[..len])
+                            .expect("non-code extension is valid UTF-8"),
+                    );
+                    Box::leak(s.into_boxed_str())
+                })
+                .collect()
+        })
+        .as_slice()
 }
 
+/// Compile-time source list of non-code extensions, strictly sorted and packed at compile time
+/// into [`NON_CODE_HEADERS`], [`NON_CODE_SUFFIXES`], and [`NON_CODE_BLOCK_OFFS`] (never referenced
+/// at runtime).
 const NON_CODE_POOL: &str = concat!(
     "7zaaacadocaiapkarrowascasciidocaviavifavrobakbibbinbmpbz2cercfgchangelogcitationclassconf",
     "configcopyingcrtcsvdatdbdebderdesktopdevicedistdlldmgdocdockerignoredocxds_storedtadylibe",
@@ -250,7 +605,7 @@ const NON_CODE_POOL: &str = concat!(
     "ttgztiftifftimertmptodotsvttftxtvttwarwavwebmwebpwhlwikiwoffwoff2xlsxlsxxzzipzst",
 );
 
-static NON_CODE_OFFS: [u16; NON_CODE_COUNT + 1] = [
+const NON_CODE_OFFS: [u16; NON_CODE_COUNT + 1] = [
     0, 2, 3, 6, 10, 12, 15, 20, 23, 31, 34, 38, 42, 45, 48, 51, 54, 57, 60, 63, 72, 80, 85, 89,
     95, 102, 105, 108, 111, 113, 116, 119, 126, 132, 136, 139, 142, 145, 157, 161, 169, 172, 177,
     189, 192, 195, 198, 201, 205, 208, 220, 227, 230, 237, 244, 248, 251, 264, 273, 280, 290, 293,
@@ -266,10 +621,11 @@ static NON_CODE_OFFS: [u16; NON_CODE_COUNT + 1] = [
 #[cfg(test)]
 mod tests {
     use super::{
-        NON_CODE_COUNT, NON_CODE_OFFS, NON_CODE_POOL, PATH_COUNT, PATH_KEY_OFFS, PATH_KEYS_POOL,
-        PATH_UPPER_END, PATH_UPPER_START, PATH_VAL_COUNT, PATH_VAL_IDS, PATH_VAL_OFFS,
-        PATH_VALS_POOL, is_code_extension, lang_for_path, lookup_lower, lookup_name, non_code_ext,
-        path_key, path_val,
+        KEY_BLOCK_SIZE, MAX_KEY_LEN, NON_CODE_COUNT, NON_CODE_OFFS, NON_CODE_POOL, PATH_COUNT,
+        PATH_KEY_OFFS, PATH_KEYS_POOL, PATH_UPPER_END, PATH_UPPER_START, PATH_VAL_BLOCK_COUNT,
+        PATH_VAL_BLOCK_OFFS, PATH_VAL_COUNT, PATH_VAL_IDS, PATH_VAL_LENS, PATH_VAL_NONZERO,
+        PATH_VAL_OFFS, PATH_VALS_POOL, is_code_extension, lang_for_path, lookup_lower, lookup_name,
+        non_code_keys, path_keys, path_val, val_by_id,
     };
 
     fn assert_pool_offsets(name: &str, pool: &str, offs: &[u16], strict: bool) {
@@ -287,52 +643,73 @@ mod tests {
         }
     }
 
+    fn path_key_string(idx: usize) -> String {
+        let mut buf = [0u8; MAX_KEY_LEN];
+        let len = path_keys().decode_at(idx, &mut buf);
+        String::from(core::str::from_utf8(&buf[..len]).expect("path key is valid UTF-8"))
+    }
+
+    fn non_code_string(idx: usize) -> String {
+        let mut buf = [0u8; MAX_KEY_LEN];
+        let len = non_code_keys().decode_at(idx, &mut buf);
+        String::from(core::str::from_utf8(&buf[..len]).expect("non-code ext is valid UTF-8"))
+    }
+
     #[test]
     fn packed_path_tables_invariants_and_round_trip() {
         assert_eq!(PATH_KEY_OFFS.len(), PATH_COUNT + 1);
         assert_eq!(PATH_VAL_OFFS.len(), PATH_VAL_COUNT + 1);
+        assert_eq!(PATH_VAL_BLOCK_OFFS.len(), PATH_VAL_BLOCK_COUNT);
+        assert_eq!(PATH_VAL_LENS.len(), PATH_VAL_NONZERO);
         assert_eq!(PATH_VAL_IDS.len(), PATH_COUNT);
         assert_eq!(NON_CODE_OFFS.len(), NON_CODE_COUNT + 1);
+        assert!(PATH_UPPER_END <= KEY_BLOCK_SIZE);
 
         assert_pool_offsets("PATH_KEYS_POOL", PATH_KEYS_POOL, &PATH_KEY_OFFS, true);
         assert_pool_offsets("PATH_VALS_POOL", PATH_VALS_POOL, &PATH_VAL_OFFS, false);
         assert_pool_offsets("NON_CODE_POOL", NON_CODE_POOL, &NON_CODE_OFFS, true);
 
         // Value ID 0 is the empty plain-text sentinel; all remaining unique values are non-empty.
-        assert_eq!(PATH_VAL_OFFS[1], 0);
+        assert_eq!(val_by_id(0), "");
         for i in 1..PATH_VAL_COUNT {
-            let prev =
-                &PATH_VALS_POOL[usize::from(PATH_VAL_OFFS[i - 1])..usize::from(PATH_VAL_OFFS[i])];
-            let curr =
+            let prev = val_by_id(i - 1);
+            let curr = val_by_id(i);
+            let expected =
                 &PATH_VALS_POOL[usize::from(PATH_VAL_OFFS[i])..usize::from(PATH_VAL_OFFS[i + 1])];
+            assert_eq!(curr, expected, "val_by_id mismatch at {i}");
             assert!(!curr.is_empty(), "empty value at non-zero id {i}");
             assert!(prev < curr, "PATH_VALS_POOL out of order at {i}: {prev:?} >= {curr:?}");
         }
 
+        let mut prev_key = String::new();
         for i in 0..PATH_COUNT {
             assert!(usize::from(PATH_VAL_IDS[i]) < PATH_VAL_COUNT, "val id out of range at {i}");
-            let k = path_key(i);
+            let k = path_key_string(i);
+            let expected =
+                &PATH_KEYS_POOL[usize::from(PATH_KEY_OFFS[i])..usize::from(PATH_KEY_OFFS[i + 1])];
+            assert_eq!(k, expected, "front-coded path key mismatch at {i}");
             let v = path_val(i);
             if i > 0 {
-                assert!(path_key(i - 1) < k, "PATH_KEYS_POOL out of order at {i}");
+                assert!(prev_key < k, "PATH_KEYS_POOL out of order at {i}");
             }
             let has_upper = k.bytes().any(|b| b.is_ascii_uppercase());
             let in_upper_range = (PATH_UPPER_START..PATH_UPPER_END).contains(&i);
             assert_eq!(has_upper, in_upper_range, "uppercase range mismatch at {i}: {k:?}");
-            assert_eq!(lookup_name(k), Some(v), "lookup_name mismatch for {k:?}");
+            assert_eq!(lookup_name(&k), Some(v), "lookup_name mismatch for {k:?}");
             if !has_upper {
-                assert_eq!(lookup_lower(k), Some(v), "lookup_lower mismatch for {k:?}");
+                assert_eq!(lookup_lower(&k), Some(v), "lookup_lower mismatch for {k:?}");
                 assert_eq!(
                     lookup_lower(&k.to_ascii_uppercase()),
                     Some(v),
                     "lookup_lower upper mismatch for {k:?}"
                 );
             }
+            prev_key = k;
         }
 
         // Capitalized filenames match case-insensitively when len > 1; single-letter P/R do not.
-        assert_eq!(path_key(PATH_UPPER_START), "Appraisals");
-        assert_eq!(path_key(PATH_UPPER_END - 1), "WORKSPACE");
+        assert_eq!(path_key_string(PATH_UPPER_START), "Appraisals");
+        assert_eq!(path_key_string(PATH_UPPER_END - 1), "WORKSPACE");
         assert_eq!(lookup_name("MAKEFILE"), Some("makefile"));
         assert_eq!(lookup_name("cmakelists.txt"), Some("cmake"));
         assert_eq!(lookup_name("codeowners"), Some(""));
@@ -346,16 +723,21 @@ mod tests {
         assert_eq!(lookup_name(""), None);
         assert_eq!(lookup_name("zzzzzz"), None);
 
+        let mut prev_ext = String::new();
         for i in 0..NON_CODE_COUNT {
-            let ext = non_code_ext(i);
+            let ext = non_code_string(i);
+            let expected =
+                &NON_CODE_POOL[usize::from(NON_CODE_OFFS[i])..usize::from(NON_CODE_OFFS[i + 1])];
+            assert_eq!(ext, expected, "front-coded non-code mismatch at {i}");
             if i > 0 {
-                assert!(non_code_ext(i - 1) < ext, "NON_CODE_POOL out of order at {i}");
+                assert!(prev_ext < ext, "NON_CODE_POOL out of order at {i}");
             }
-            assert!(!is_code_extension(ext), "expected non-code ext {ext:?}");
+            assert!(!is_code_extension(&ext), "expected non-code ext {ext:?}");
             assert!(
                 !is_code_extension(&ext.to_ascii_uppercase()),
                 "expected non-code upper {ext:?}"
             );
+            prev_ext = ext;
         }
         assert!(is_code_extension("rs"));
         assert!(!is_code_extension(""));
@@ -367,8 +749,12 @@ mod tests {
             let list = super::non_code_extensions();
             assert_eq!(list.len(), NON_CODE_COUNT);
             for (i, &ext) in list.iter().enumerate() {
-                assert_eq!(ext, non_code_ext(i));
+                assert_eq!(ext, non_code_string(i).as_str());
             }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "paths_fast_tests.rs"]
+mod paths_fast_tests;
