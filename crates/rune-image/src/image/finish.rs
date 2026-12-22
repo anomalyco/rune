@@ -645,10 +645,7 @@ impl Image {
                 (Ok(DecodedSlot::Swappable(Arc::clone(swappable))), true)
             }
             Some(Ok(DecodedSlot::GpuOnly(handle))) => {
-                handle.attach_follower_state(Arc::downgrade(&self.0));
-                self.0
-                    .pixels
-                    .store_gpu_only_opt(Arc::clone(handle), handle.snapshot());
+                handle.attach_follower_and_sync(&self.0);
                 (Ok(DecodedSlot::GpuOnly(Arc::clone(handle))), true)
             }
             Some(Err(f)) => (

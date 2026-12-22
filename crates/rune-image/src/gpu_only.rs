@@ -224,7 +224,7 @@ struct GpuOnlyState {
 ///
 /// Lock order: `current` -> `extra_states` (dropped before locking any `FrameInner::frame`)
 /// -> `FrameInner::frame`. No caller acquires `current` while holding `extra_states` or a frame
-/// lock, so holding `current` across `Pixels` restore/release keeps `current.decoded` and
+/// lock, so holding `current` across `Pixels` attach/restore/release keeps `current.decoded` and
 /// `FrameData::GpuOnly::decoded` consistent for concurrent readers without lock-order cycles.
 pub(crate) struct GpuOnlyImage {
     pub(crate) meta: GpuOnlyMeta,
@@ -248,13 +248,35 @@ impl GpuOnlyImage {
         })
     }
 
+    /// Registers `state` as a follower and seeds its initial `FrameData::GpuOnly` entry from
+    /// `current.decoded` under `self.current`, releasing `extra_states` before locking
+    /// `FrameInner::frame` (`current -> extra_states -> FrameInner::frame`) and dropping any
+    /// displaced `FrameData` outside both locks.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn attach_follower_state(&self, state: Weak<State>) {
-        let mut extras = self.extra_states.lock().unwrap_or_else(|e| e.into_inner());
-        extras.retain(|w| w.strong_count() > 0);
-        if !extras.iter().any(|w| Weak::ptr_eq(w, &state)) {
-            extras.push(state);
-        }
+    pub(crate) fn attach_follower_and_sync(self: &Arc<Self>, state: &Arc<State>) {
+        let replaced = {
+            let st = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            let weak = Arc::downgrade(state);
+            {
+                let mut extras = self.extra_states.lock().unwrap_or_else(|e| e.into_inner());
+                extras.retain(|w| w.strong_count() > 0);
+                if !extras.iter().any(|w| Weak::ptr_eq(w, &weak)) {
+                    extras.push(weak);
+                }
+            }
+            state.pixels.store_gpu_only_opt(Arc::clone(self), st.decoded.clone())
+        };
+        drop(replaced);
+    }
+
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "gif"))]
+    pub(crate) fn is_current_locked(&self) -> bool {
+        matches!(self.current.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+    }
+
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "gif"))]
+    pub(crate) fn try_extra_states_len(&self) -> Option<usize> {
+        self.extra_states.try_lock().ok().map(|extras| extras.len())
     }
 
     /// Returns a snapshot of the currently resident CPU pixels, or `None` once released.
