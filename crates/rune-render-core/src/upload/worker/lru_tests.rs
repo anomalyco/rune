@@ -416,9 +416,11 @@ fn eviction_vs_pin_race_restores_lru_accounting_and_evicts_next_victim() {
         st.resident_bytes = 150;
         st.max_bytes = 100;
     }
+    let mut skip = SkipSet::default();
+    skip.push(Arc::clone(&fx.slots[0]));
     let (rec2, arc2) = {
         let mut st = fx.worker.state.lock().unwrap_or_else(|e| e.into_inner());
-        pop_next_over_budget_locked(&mut st, None, &SkipSet::default()).expect("candidate 2")
+        pop_next_over_budget_locked(&mut st, None, &skip).expect("candidate 2")
     };
     assert!(Arc::ptr_eq(&arc2, &fx.slots[1]));
     fx.slots[1].pin_for_device(fx.device_key);
