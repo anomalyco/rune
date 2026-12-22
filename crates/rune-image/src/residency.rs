@@ -317,6 +317,9 @@ impl BudgetCoordinator {
                 self.scopes_by_source.remove(&key.source_id);
             }
         }
+        for &aid in rec.shown_last_frame.as_slice() {
+            if let Some(list) = self.atlas_shown.get_mut(&aid) { list.retain(|k| *k != key); }
+        }
         if emit_evicted {
             self.push_event(ResidencyEvent::HeadEvicted {
                 scope: key.scope,
@@ -417,13 +420,15 @@ impl BudgetCoordinator {
             if let Some(rec) = heads.get_mut(&key)
                 && rec.drawn_this_frame.remove(atlas_id)
             {
-                if rec.shown_last_frame.insert(atlas_id) || clear_shown {
+                let added_shown = rec.shown_last_frame.insert(atlas_id);
+                if clear_shown || (added_shown && !shown.contains(&key)) {
                     shown.push(key);
                 }
-                if let Some(list) = pinned.as_mut()
-                    && (rec.pinned_for_submit.insert(atlas_id) || clear_shown)
-                {
-                    list.push(key);
+                if let Some(list) = pinned.as_mut() {
+                    let added_pinned = rec.pinned_for_submit.insert(atlas_id);
+                    if clear_shown || (added_pinned && !list.contains(&key)) {
+                        list.push(key);
+                    }
                 }
             }
         }
@@ -476,6 +481,7 @@ impl BudgetCoordinator {
     fn enforce_locked(
         &mut self,
         protect: Option<HeadKey>,
+        protect_shown: Option<u64>,
         actions: &mut Vec<DeferredAction>,
     ) -> u64 {
         self.reap_dead_heads(actions);
@@ -493,7 +499,7 @@ impl BudgetCoordinator {
                 };
                 let (key, is_dead, can_volatile) = {
                     let (key, rec) = self.heads.slot_entry(slot);
-                    if Some(*key) == protect || rec.is_drawn_now() {
+                    if Some(*key) == protect || rec.is_drawn_now() || protect_shown.is_some_and(|aid| rec.shown_last_frame.contains(aid)) {
                         skipped.push((lk, slot));
                         continue;
                     }
@@ -589,7 +595,7 @@ pub fn set_gpu_budget(budget: Option<GpuBudget>) {
         c.budget = budget;
         BUDGET_ACTIVE.store(budget.is_some(), Ordering::Release);
         if budget.is_some() {
-            let _excess = c.enforce_locked(None, &mut actions);
+            let _excess = c.enforce_locked(None, None, &mut actions);
         } else {
             c.heads.clear();
             c.resident_lru.clear();
@@ -713,7 +719,7 @@ pub fn register_head(reg: HeadRegistration) -> u64 {
             new_alloc_id
         };
         let protect = reg.atlas_id.map(|_| key);
-        let _excess = c.enforce_locked(protect, &mut actions);
+        let _excess = c.enforce_locked(protect, reg.atlas_id, &mut actions);
         alloc_id
     };
     run_actions(actions);
@@ -778,6 +784,13 @@ pub fn is_head_tracked(scope: u64, source_id: u64, generation: u64) -> bool {
     c.heads
         .get(&HeadKey { scope, source_id })
         .is_some_and(|r| r.generation == generation)
+}
+
+#[cfg(test)]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+pub(crate) fn atlas_shown_len_for_test(atlas_id: u64) -> usize {
+    let c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+    c.atlas_shown.get(&atlas_id).map_or(0, Vec::len)
 }
 
 #[cfg(test)]

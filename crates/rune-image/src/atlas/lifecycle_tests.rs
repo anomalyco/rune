@@ -436,3 +436,214 @@ fn end_overlay_frame_preserves_and_merges_budgeted_residency_heads() {
     assert!(atlas.has_slot(img_main.pixels(), 0));
     assert!(atlas.has_slot(img_overlay.pixels(), 0));
 }
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[test]
+fn end_overlay_frame_one_head_budget_protects_shown_until_full_frame() {
+    use crate::{GpuBudget, HeadState, ImageCache, ImageLimits};
+
+    struct ResetGuard {
+        _scope: crate::gpu_upload::test_scope::ScopeGuard,
+    }
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            crate::reset_residency_for_test();
+        }
+    }
+
+    let _guard = ResetGuard { _scope: crate::gpu_upload::test_scope::enter() };
+    crate::reset_residency_for_test();
+    const DEV_KEY: u64 = 0x11536_b2;
+    const HEAD_BYTES: u64 = 192 * 192 * 4;
+    ImageCache::set_gpu_budget(Some(GpuBudget { resident: HEAD_BYTES, volatile: 0 }));
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let load = |rgba: [u8; 4]| {
+        let png = crate::test_fixtures::encode_png_solid(192, 192, rgba);
+        let img = cache.load_with_limits(png, ImageLimits::new().with_gpu_only(true).with_mips(false));
+        assert_eq!(img.wait(), Ok([192, 192]));
+        img
+    };
+    let img_main = load([10, 120, 200, 255]);
+    let img_overlay = load([200, 80, 30, 255]);
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    atlas.set_gpu_device_key(Some(DEV_KEY));
+
+    assert!(atlas.place(img_main.pixels(), [192.0; 2]).is_some());
+    atlas.end_frame();
+    // Release previous frame's submit pin so only `shown_last_frame` tracks `img_main`.
+    crate::unpin_atlas_after_submit(atlas.atlas_id());
+    assert_eq!(crate::head_state_for_test(img_main.pixels().id), Some(HeadState::Resident));
+
+    // Overlay frame registers `img_overlay` under a 1-head budget: `img_main` must NOT be evicted.
+    assert!(atlas.place(img_overlay.pixels(), [192.0; 2]).is_some());
+    atlas.end_overlay_frame();
+    assert_eq!(crate::head_state_for_test(img_main.pixels().id), Some(HeadState::Resident));
+    assert_eq!(crate::head_state_for_test(img_overlay.pixels().id), Some(HeadState::Resident));
+    assert!(atlas.all_shown_current());
+
+    // Normal full frame without `img_main` MUST still evict `img_main` to honor the 1-head budget.
+    crate::unpin_atlas_after_submit(atlas.atlas_id());
+    assert!(atlas.place(img_overlay.pixels(), [192.0; 2]).is_some());
+    atlas.end_frame();
+    assert_eq!(crate::head_state_for_test(img_main.pixels().id), None);
+    assert_eq!(crate::head_state_for_test(img_overlay.pixels().id), Some(HeadState::Resident));
+    crate::unpin_atlas_after_submit(atlas.atlas_id());
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[test]
+fn end_overlay_frame_deduplicates_reused_budgeted_page_index_in_shown_pages() {
+    use crate::{ColorGamut, Decoded, GpuBudget, ImageCache, ImageLimits, Mip, MipChain};
+
+    struct ResetGuard {
+        _scope: crate::gpu_upload::test_scope::ScopeGuard,
+    }
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            crate::reset_residency_for_test();
+        }
+    }
+
+    let _guard = ResetGuard { _scope: crate::gpu_upload::test_scope::enter() };
+    crate::reset_residency_for_test();
+    ImageCache::set_gpu_budget(Some(GpuBudget { resident: 8 * 1024 * 1024, volatile: 0 }));
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let png = crate::test_fixtures::encode_png_solid(192, 192, [50, 150, 210, 255]);
+    let img = cache.load_with_limits(png, ImageLimits::new().with_mips(false));
+    assert_eq!(img.wait(), Ok([192, 192]));
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let p_old = atlas.place(img.pixels(), [192.0; 2]).expect("place initial standalone");
+    atlas.end_frame();
+    assert_eq!(atlas.shown_pages, vec![p_old.page]);
+
+    // Resize the standalone image during an overlay frame so `empty_page_at` resets `shown = false`
+    // and `allocate_standalone_page` reuses `p_old.page` while `shown_pages` still holds it.
+    let mip0 = Mip {
+        width: 256,
+        height: 256,
+        pixels: vec![90u8; 256 * 256 * 4].into_boxed_slice(),
+    };
+    img.pixels().store_mips(Arc::new(Decoded {
+        mips: MipChain::from_mip0(mip0),
+        blocks: None,
+        motion: None,
+        intrinsic: None,
+        gamut: ColorGamut::Srgb,
+        opaque: true,
+    }));
+    let p_new = atlas.place(img.pixels(), [256.0; 2]).expect("place resized standalone");
+    assert_eq!(p_new.page, p_old.page, "expected freed page index to be reused");
+    assert!(!atlas.pages[p_new.page].shown);
+    assert!(atlas.shown_pages.contains(&p_new.page));
+
+    atlas.end_overlay_frame();
+    assert_eq!(
+        atlas.shown_pages.iter().filter(|&&p| p == p_new.page).count(),
+        1,
+        "reused page index must not be duplicated in shown_pages",
+    );
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[test]
+fn end_overlay_frame_evict_and_reregister_does_not_grow_atlas_shown() {
+    use crate::{GpuBudget, ImageCache, ImageLimits};
+
+    struct ResetGuard {
+        _scope: crate::gpu_upload::test_scope::ScopeGuard,
+    }
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            crate::reset_residency_for_test();
+        }
+    }
+
+    let _guard = ResetGuard { _scope: crate::gpu_upload::test_scope::enter() };
+    crate::reset_residency_for_test();
+    const DEV_KEY: u64 = 0x11536_b3;
+    const HEAD_BYTES: u64 = 192 * 192 * 4;
+    ImageCache::set_gpu_budget(Some(GpuBudget { resident: HEAD_BYTES, volatile: 0 }));
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let load = |rgba: [u8; 4]| {
+        let png = crate::test_fixtures::encode_png_solid(192, 192, rgba);
+        let img = cache.load_with_limits(png, ImageLimits::new().with_mips(false));
+        assert_eq!(img.wait(), Ok([192, 192]));
+        img
+    };
+    let img_a = load([30, 160, 90, 255]);
+    let img_b = load([190, 50, 140, 255]);
+
+    let mut win_a = ImageAtlas::default();
+    let mut win_b = ImageAtlas::default();
+    for win in [&mut win_a, &mut win_b] {
+        win.set_backing(Backing::Gpu);
+        win.set_gpu_device_key(Some(DEV_KEY));
+    }
+
+    assert!(win_b.place(img_a.pixels(), [192.0; 2]).is_some());
+    win_b.end_frame();
+    crate::unpin_atlas_after_submit(win_b.atlas_id());
+    assert_eq!(crate::residency::atlas_shown_len_for_test(win_b.atlas_id()), 1);
+
+    for _ in 0..10 {
+        // `win_a` evicts `img_a` under the shared 1-head budget.
+        assert!(win_a.place(img_b.pixels(), [192.0; 2]).is_some());
+        win_a.end_frame();
+        crate::unpin_atlas_after_submit(win_a.atlas_id());
+        assert_eq!(crate::head_state_for_test(img_a.pixels().id), None);
+
+        // `win_b` re-registers `img_a` during an overlay frame without a full build.
+        assert!(win_b.place(img_a.pixels(), [192.0; 2]).is_some());
+        win_b.end_overlay_frame();
+        crate::unpin_atlas_after_submit(win_b.atlas_id());
+        assert_eq!(
+            crate::residency::atlas_shown_len_for_test(win_b.atlas_id()),
+            1,
+            "atlas_shown must not accumulate duplicate keys across evict/re-register cycles",
+        );
+    }
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[test]
+fn end_overlay_frame_untouched_syncs_unmanaged_pages_after_budget_reactivation() {
+    use crate::{GpuBudget, ImageCache};
+
+    struct ResetGuard {
+        _scope: crate::gpu_upload::test_scope::ScopeGuard,
+    }
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            crate::reset_residency_for_test();
+        }
+    }
+
+    let _guard = ResetGuard { _scope: crate::gpu_upload::test_scope::enter() };
+    crate::reset_residency_for_test();
+
+    let px = make_px(32, 32, [120, 40, 200, 255]);
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let placed = atlas.place(&px, [32.0; 2]).expect("place unmanaged shelf");
+    atlas.end_frame();
+    assert!(atlas.budget_indices_dirty);
+    let expected_bytes = atlas.pages[placed.page].pixel_bytes() as u64;
+    assert!(expected_bytes > 0);
+
+    ImageCache::set_gpu_budget(Some(GpuBudget { resident: 4 * 1024 * 1024, volatile: 0 }));
+    assert_eq!(ImageCache::gpu_stats().unmanaged_bytes, 0);
+
+    atlas.end_overlay_frame();
+    assert!(!atlas.budget_indices_dirty);
+    assert!(!atlas.budget_pages_dirty);
+    assert_eq!(ImageCache::gpu_stats().unmanaged_bytes, expected_bytes);
+
+    atlas.end_overlay_frame();
+    assert_eq!(ImageCache::gpu_stats().unmanaged_bytes, expected_bytes);
+}

@@ -69,7 +69,7 @@ pub fn touch_or_promote_head(
             });
             if let Some((slot, alloc_id)) = matched {
                 c.touch_and_note_drawn_slot(slot, key, atlas_id);
-                let _excess = c.enforce_locked(Some(key), &mut actions);
+                let _excess = c.enforce_locked(Some(key), Some(atlas_id), &mut actions);
                 HeadLookup::Resident(alloc_id)
             } else {
                 HeadLookup::Missing
@@ -134,7 +134,7 @@ pub(crate) fn touch_warm_source(source_id: u64) {
                 // Do not protect an undrawn head promoted by `warm()`: `last_touch` already gives
                 // it newest-LRU priority when `budget.resident` can fit it, while `resident == 0`
                 // stays strictly bounded.
-                let _excess = c.enforce_locked(None, &mut actions);
+                let _excess = c.enforce_locked(None, None, &mut actions);
             }
         } else if let Some(rec) = c.remove_head_rec(&key, true)
             && let Some(old_ctrl) = rec.control
@@ -282,7 +282,7 @@ pub fn finish_atlas_frame(atlas_id: u64, defer_unpin_until_submit: bool) -> EndF
         c.clear_pinned_for_atlas(atlas_id, defer_unpin_until_submit);
         // Enforce BEFORE clearing `drawn_this_frame` so anything drawn in this frame is strictly
         // protected from eviction on this frame's `end_frame`.
-        let excess = c.enforce_locked(None, &mut actions);
+        let excess = c.enforce_locked(None, None, &mut actions);
         c.finish_frame_lists(atlas_id, defer_unpin_until_submit, true);
         excess
     };
@@ -398,7 +398,7 @@ fn demote_heads_for_atlas_inner(atlas_id: u64, scope: u64, include_shown: bool) 
                 actions.push(DeferredAction::Release(ctrl));
             }
         }
-        let _excess = c.enforce_locked(None, &mut actions);
+        let _excess = c.enforce_locked(None, None, &mut actions);
     }
     run_actions(actions);
 }
@@ -554,7 +554,7 @@ pub(crate) fn migrate_scope(old_scope: u64, new_scope: u64) {
             }
         }
         if to_promote.is_empty() {
-            let _excess = c.enforce_locked(None, &mut actions);
+            let _excess = c.enforce_locked(None, None, &mut actions);
         }
     }
     if !to_promote.is_empty() {
@@ -591,7 +591,7 @@ pub(crate) fn migrate_scope(old_scope: u64, new_scope: u64) {
             }
         }
         for &k in &protected { if let Some(r) = c.heads.get_mut(&k) { r.drawn_this_frame.insert(u64::MAX); } }
-        let _excess = c.enforce_locked(None, &mut actions);
+        let _excess = c.enforce_locked(None, None, &mut actions);
         for &k in &protected { if let Some(r) = c.heads.get_mut(&k) { r.drawn_this_frame.remove(u64::MAX); } }
     }
     run_actions(actions);

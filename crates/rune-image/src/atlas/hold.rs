@@ -483,12 +483,20 @@ impl ImageAtlas {
                 }
             }
             if budgeted {
+                let mut shown_page_set = (self.touched_pages.len() > 16)
+                    .then(|| self.shown_pages.iter().copied().collect::<rune_core::FxHashSet<_>>());
                 for idx in self.touched_pages.drain(..) {
                     if let Some(page) = self.pages.get_mut(idx)
                         && std::mem::take(&mut page.touched)
                         && !std::mem::replace(&mut page.shown, true)
                     {
-                        self.shown_pages.push(idx);
+                        let add = match shown_page_set.as_mut() {
+                            Some(set) => set.insert(idx),
+                            None => !self.shown_pages.contains(&idx),
+                        };
+                        if add {
+                            self.shown_pages.push(idx);
+                        }
                     }
                 }
             } else {
@@ -507,15 +515,15 @@ impl ImageAtlas {
             }
             self.gpu_pins.merge_drawn_into_shown();
             self.sync_gauge();
-            if budgeted {
-                self.sync_budget_pages();
-            }
             #[cfg(test)]
             if self.slots.len() <= 512 {
                 self.slots.check_live_slots(&self.pages);
             }
         }
         if budgeted {
+            if self.budget_pages_dirty {
+                self.sync_budget_pages();
+            }
             crate::residency::merge_atlas_frame(self.atlas_id, self.gpu_device_key.is_some());
         }
     }
