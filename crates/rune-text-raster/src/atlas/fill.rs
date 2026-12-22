@@ -404,27 +404,36 @@ impl Atlas {
     }
 
     fn take_fills_as(&mut self, ran: ResidencyEvent) -> Vec<(usize, Vec<QueuedFill>)> {
-        if self.fills.is_empty() {
+        let (mut non_empty, mut page_count) = (0usize, 0usize);
+        for (page, q) in self.fills.iter().enumerate() {
+            if !q.is_empty() {
+                non_empty += 1;
+                page_count = page + 1;
+            }
+        }
+        if non_empty == 0 {
             return Vec::new();
         }
-        let pending = std::mem::take(&mut self.fills);
-        let page_count = pending.len();
         let cpu_only = matches!(ran, ResidencyEvent::FilledOnCpu);
         let mut deferred = Vec::new();
         let mut evicted = Vec::new();
         let mut cpu_filled = [0u32; MAX_OVERFLOW_PAGES];
-        let mut out = Vec::with_capacity(page_count);
-        for (page, keys) in pending.into_iter().enumerate() {
+        let mut out = Vec::with_capacity(non_empty);
+        let (pending, map, outlines) = (&mut self.fills, &mut self.map, &self.outlines);
+        for (page, keys) in pending.iter_mut().enumerate() {
+            if keys.is_empty() {
+                continue;
+            }
             let mut fills = Vec::with_capacity(keys.len());
-            for key in keys {
+            for key in keys.drain(..) {
                 // A key whose page went since may live on another page now, queued there.
-                let Some(entry) = self.map.get_mut(&key) else {
+                let Some(entry) = map.get_mut(&key) else {
                     continue;
                 };
                 if let Residency::Pending(g, fill) = *entry
                     && usize::from(g.page) == page
                 {
-                    if cpu_only && !self.outlines.has_cpu_record(fill.record, fill.hint) {
+                    if cpu_only && !outlines.has_cpu_record(fill.record, fill.hint) {
                         // Never fabricate an all-zero CPU mask when the outline record was already
                         // dropped from CPU texels: keep GPU-fillable entries pending for
                         // `FillPass`, and evict CPU-only BGR entries so they re-extract cleanly.

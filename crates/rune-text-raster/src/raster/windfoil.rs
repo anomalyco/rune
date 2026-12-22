@@ -120,6 +120,25 @@ impl RasterState {
         if self.draws_outlines(atlas, smoothing) { outline::Emit::Outline } else { outline::Emit::Atlas }
     }
 
+    /// Resolves `outline::Hinting` for `(face_key, smoothing, ppem)`, parsing `FontRef` lazily into
+    /// `font_ref` only on metadata cache misses (`face_kinds` or non-macOS `gasp`). Returns `None`
+    /// for invalid fonts or [`FaceKind::Color`] / [`FaceKind::Platform`] faces.
+    fn resolve_outline_hint<'a>(&mut self, font_ref: &mut Option<FontRef<'a>>, smoothing: FontSmoothing, data: &'a [u8], face_key: (u64, u32), ppem: f32) -> Option<outline::Hinting> {
+        let kind = match self.face_kinds.entry(face_key) {
+            std::collections::hash_map::Entry::Occupied(occ) => *occ.get(),
+            std::collections::hash_map::Entry::Vacant(vac) => *vac.insert(face_kind(&resolve_font_ref(font_ref, data, face_key.1)?)),
+        };
+        if matches!(kind, FaceKind::Color | FaceKind::Platform) {
+            return None;
+        }
+        outline_hinting_with(smoothing, kind, ppem, || {
+            #[cfg(not(target_os = "macos"))]
+            { gasp_cache::grid_fits(face_key, ppem, || resolve_font_ref(font_ref, data, face_key.1)) }
+            #[cfg(target_os = "macos")]
+            { Some(false) }
+        })
+    }
+
     /// `glyph`'s outline record at `ppem`, building it the first time. A CJK face at small sizes
     /// takes its TrueType-hinted outline (`SmoothLcd` in subpixel modes or above
     /// `CJK_MONO_HINT_MAX`, `Mono` at smaller grayscale sizes): dense ideographs blur without it.
@@ -127,14 +146,11 @@ impl RasterState {
     fn find_outline(&mut self, atlas: &mut Atlas, smoothing: FontSmoothing, face: &Face, coords: &[i16], glyph: u32, ppem: f32) -> (Found, outline::Hinting) {
         let (font, skew) = (&face.font, face.skew);
         let face_key = (font.data.id(), font.index);
-        let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else {
+        let data = font.data.as_ref();
+        let mut font_ref = None;
+        let Some(hint) = self.resolve_outline_hint(&mut font_ref, smoothing, data, face_key, ppem) else {
             return (Found::Elsewhere, outline::Hinting::None);
         };
-        let kind = *self.face_kinds.entry(face_key).or_insert_with(|| face_kind(&font_ref));
-        if matches!(kind, FaceKind::Color | FaceKind::Platform) {
-            return (Found::Elsewhere, outline::Hinting::None);
-        }
-        let hint = outline_hinting(smoothing, kind, &font_ref, ppem);
         self.note_mask_font(face);
         if !coords.is_empty() {
             self.outline_coords
@@ -142,10 +158,19 @@ impl RasterState {
                 .or_insert_with(|| coords.into());
         }
         let key = outline::Key { font: face_key.0, index: face_key.1, glyph, coords: face.coords_key, skew, hinted: hint.key() };
-        let found = match outline::extract_into_store(
-            &mut atlas.outlines, key, &font_ref, face_key.0, face_key.1, coords, glyph as u16, skew, hint,
-            || rune_core::marks::Timed::start("text.outline_ns", true),
-        ) {
+        let raw = match atlas.outlines.cached_glyph(&key) {
+            Some(found) => found,
+            None => {
+                let Some(fr) = resolve_font_ref(&mut font_ref, data, face_key.1) else {
+                    return (Found::Elsewhere, outline::Hinting::None);
+                };
+                outline::extract_into_store(
+                    &mut atlas.outlines, key, &fr, face_key.0, face_key.1, coords, glyph as u16, skew, hint,
+                    || rune_core::marks::Timed::start("text.outline_ns", true),
+                )
+            }
+        };
+        let found = match raw {
             outline::Found::Outline(g) => Found::Draws(g, is_tt_hinted(hint)),
             outline::Found::Empty => Found::Blank,
             outline::Found::Full => Found::Elsewhere,
@@ -206,29 +231,9 @@ impl RasterState {
     pub fn prepare_outline_run(&mut self, smoothing: FontSmoothing, face: &Face, coords: &[i16], k: f32, ink: u32) -> Option<ResolvedOutlineRun> {
         let (font, skew) = (&face.font, face.skew);
         let face_key = (font.data.id(), font.index);
-        let (data, index) = (font.data.as_ref(), font.index);
-        let mut font_ref = None;
-        let kind = match self.face_kinds.entry(face_key) {
-            std::collections::hash_map::Entry::Occupied(occ) => *occ.get(),
-            std::collections::hash_map::Entry::Vacant(vac) => {
-                let fr = resolve_font_ref(&mut font_ref, data, index)?;
-                *vac.insert(face_kind(&fr))
-            }
-        };
-        if matches!(kind, FaceKind::Color | FaceKind::Platform) {
-            return None;
-        }
         let ppem = face.size * k;
-        let hinting = outline_hinting_with(smoothing, kind, ppem, || {
-            #[cfg(not(target_os = "macos"))]
-            {
-                gasp_cache::grid_fits(face_key, ppem, || resolve_font_ref(&mut font_ref, data, index))
-            }
-            #[cfg(target_os = "macos")]
-            {
-                Some(false)
-            }
-        })?;
+        let mut font_ref = None;
+        let hinting = self.resolve_outline_hint(&mut font_ref, smoothing, font.data.as_ref(), face_key, ppem)?;
         self.note_mask_font(face);
         if !coords.is_empty() {
             self.outline_coords
@@ -496,7 +501,7 @@ fn mask_box(o: &Outline, bbox: [f32; 4]) -> [f32; 4] {
 }
 
 /// Whether `font` draws colour glyphs or claims CJK scripts.
-fn face_kind(font: &FontRef<'_>) -> FaceKind {
+pub(crate) fn face_kind(font: &FontRef<'_>) -> FaceKind {
     if [tags::COLR, tags::CBDT, tags::SBIX, tags::SVG].iter().any(|&tag| font.table_data(tag).is_some()) {
         return FaceKind::Color;
     }
@@ -509,6 +514,7 @@ fn face_kind(font: &FontRef<'_>) -> FaceKind {
 
 /// Whether `font`'s `gasp` table asks for grid fitting at `ppem` (`GASP_GRIDFIT` or
 /// `GASP_SYMMETRIC_GRIDFIT`), as DirectWrite reads it; a face without one is grid fitted.
+#[cfg(any(test, not(target_os = "macos")))]
 fn gasp_grid_fits(font: &FontRef<'_>, ppem: f32) -> bool {
     let Some(gasp) = font.table_data(tags::GASP) else { return true };
     let u16_at = |i: usize| gasp.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
@@ -518,7 +524,7 @@ fn gasp_grid_fits(font: &FontRef<'_>, ppem: f32) -> bool {
 }
 
 #[inline]
-fn resolve_font_ref<'a>(slot: &mut Option<FontRef<'a>>, data: &'a [u8], index: u32) -> Option<FontRef<'a>> {
+pub(crate) fn resolve_font_ref<'a>(slot: &mut Option<FontRef<'a>>, data: &'a [u8], index: u32) -> Option<FontRef<'a>> {
     match *slot {
         Some(fr) => Some(fr),
         None => {
@@ -610,6 +616,7 @@ mod gasp_cache {
     }
 }
 
+#[cfg(test)]
 /// Selects the outline hinting policy for a non-colour face under `smoothing` at `ppem`.
 /// Small CJK faces (`ppem <= CJK_HINT_MAX`) use `SmoothLcd` ([`outline::Hinting::TrueType`]) in
 /// LCD modes or above `CJK_MONO_HINT_MAX`, and full X+Y [`outline::Hinting::Mono`] otherwise.
