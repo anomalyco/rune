@@ -6,13 +6,13 @@
 //! providers on `send`, fires `ClipboardOffer::on_lost` immediately on `cancelled`, enumerates
 //! advertised MIME types, and reads any MIME type with bounded non-blocking pipe I/O.
 
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use rune_core::fx::FxHashMap;
 use rune_wayland::globals::{GlobalList, registry_queue_init};
 use rune_wayland::protocol::wl_seat::WlSeat;
 use rune_wayland::{Connection, EventQueue, Proxy, QueueHandle};
@@ -60,17 +60,17 @@ impl ActiveWriter {
 /// Tracks clipboard and primary-selection offers per seat, returning offers to destroy only
 /// once no seat references them in either slot.
 pub(super) struct OfferTable<O> {
-    seats: FxHashMap<u32, (Option<u32>, Option<u32>)>,
+    seats: HashMap<u32, (Option<u32>, Option<u32>)>,
     seat_order: Vec<u32>,
-    offers: FxHashMap<u32, (O, Vec<String>)>,
+    offers: HashMap<u32, (O, Vec<String>)>,
 }
 
 impl<O> OfferTable<O> {
     pub(super) fn new() -> Self {
         Self {
-            seats: FxHashMap::default(),
+            seats: HashMap::new(),
             seat_order: Vec::new(),
-            offers: FxHashMap::default(),
+            offers: HashMap::new(),
         }
     }
 
@@ -161,7 +161,9 @@ impl<O> OfferTable<O> {
     pub(super) fn drain_offers(&mut self) -> Vec<O> {
         self.seats.clear();
         self.seat_order.clear();
-        self.offers.drain().map(|(_, (o, _))| o).collect()
+        let mut drained: Vec<_> = self.offers.drain().collect();
+        drained.sort_unstable_by_key(|(pid, _)| *pid);
+        drained.into_iter().map(|(_, (o, _))| o).collect()
     }
 }
 
@@ -174,12 +176,12 @@ struct SeatEntry {
 struct OwnedSelection {
     offer: ClipboardOffer,
     secret: bool,
-    sources: FxHashMap<u64, DataControlSource>,
+    sources: HashMap<u64, DataControlSource>,
 }
 
 pub(super) struct WlState {
     manager: DataControlManager,
-    seats: FxHashMap<u32, SeatEntry>,
+    seats: HashMap<u32, SeatEntry>,
     table: OfferTable<DataControlOffer>,
     owned: Option<OwnedSelection>,
     owned_primary: Option<OwnedSelection>,
@@ -197,7 +199,7 @@ impl WlState {
     ) -> Self {
         Self {
             manager,
-            seats: FxHashMap::default(),
+            seats: HashMap::new(),
             table: OfferTable::new(),
             owned: None,
             owned_primary: None,
@@ -249,7 +251,9 @@ impl WlState {
 
     fn drop_owned(&mut self, kind: SelectionKind, fire_lost: bool) {
         if let Some(owned) = self.owned_slot_mut(kind).take() {
-            for (_, src) in owned.sources {
+            let mut sources: Vec<_> = owned.sources.into_iter().collect();
+            sources.sort_unstable_by_key(|(sid, _)| *sid);
+            for (_, src) in sources {
                 src.destroy();
             }
             if fire_lost {
@@ -272,8 +276,7 @@ impl WlState {
             offer.fire_lost();
             return Err("no Wayland seats available".into());
         }
-        let mut sources =
-            FxHashMap::with_capacity_and_hasher(self.table.seat_order.len(), Default::default());
+        let mut sources = HashMap::with_capacity(self.table.seat_order.len());
         let mimes = offer.format_names();
         // Loop-invariant: scan the formats for the password hint once, not once per seat.
         let add_hint = secret && !mimes.iter().any(|m| m == MIME_PASSWORD_HINT);
@@ -344,7 +347,9 @@ impl WlState {
         for offer in self.table.drain_offers() {
             offer.destroy();
         }
-        for (_, entry) in self.seats.drain() {
+        let mut seats: Vec<_> = self.seats.drain().collect();
+        seats.sort_unstable_by_key(|(seat_id, _)| *seat_id);
+        for (_, entry) in seats {
             entry.device.destroy();
             if entry.seat.version() >= 5 {
                 entry.seat.release();

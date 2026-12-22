@@ -6,11 +6,11 @@
 //! 3. X11 `XFixesSelectSelectionInput` on `CLIPBOARD` (`#[cfg(x11)]`) on a private `poll(2)`
 //!    thread (zero idle polling).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use rune_core::fx::FxHashMap;
 use rune_wayland::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
 use rune_wayland::protocol::wl_registry::{self, WlRegistry};
 use rune_wayland::protocol::wl_seat::WlSeat;
@@ -153,8 +153,8 @@ struct WlWatchState {
     ext_manager: Option<(u32, u32)>,
     zwlr_manager: Option<(u32, u32)>,
     pending_seats: Vec<(u32, u32)>,
-    seats: FxHashMap<u32, (WlSeat, DataControlDevice)>,
-    pending_offers: FxHashMap<u32, DataControlOffer>,
+    seats: HashMap<u32, (WlSeat, DataControlDevice)>,
+    pending_offers: HashMap<u32, DataControlOffer>,
     tracker: SelectionTracker,
     ready: bool,
     emit: EmitFn,
@@ -168,8 +168,8 @@ impl WlWatchState {
             ext_manager: None,
             zwlr_manager: None,
             pending_seats: Vec::new(),
-            seats: FxHashMap::default(),
-            pending_offers: FxHashMap::default(),
+            seats: HashMap::new(),
+            pending_offers: HashMap::new(),
             tracker: SelectionTracker::default(),
             ready: false,
             emit,
@@ -229,10 +229,14 @@ impl WlWatchState {
 
     fn teardown(&mut self) {
         self.tracker.clear();
-        for (_, offer) in self.pending_offers.drain() {
+        let mut pending: Vec<_> = self.pending_offers.drain().collect();
+        pending.sort_unstable_by_key(|(pid, _)| *pid);
+        for (_, offer) in pending {
             offer.destroy();
         }
-        for (_, (seat, dev)) in self.seats.drain() {
+        let mut seats: Vec<_> = self.seats.drain().collect();
+        seats.sort_unstable_by_key(|(seat_id, _)| *seat_id);
+        for (_, (seat, dev)) in seats {
             dev.destroy();
             if seat.version() >= 5 {
                 seat.release();
