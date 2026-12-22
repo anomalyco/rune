@@ -189,6 +189,19 @@ impl EventLoopRunner {
         touch: Touch,
         sample: Option<(Option<u32>, Win32PointerSample)>,
     ) {
+        self.send_touch_event_scoped(window_id, touch, sample, || ());
+    }
+
+    /// Like [`Self::send_touch_event`], but runs `enter_guard` strictly around the immediate
+    /// callback invocation for `touch` — skipped when `touch` is buffered and dropped before
+    /// `dispatch_buffered_events` drains queued re-entrant events.
+    pub(crate) fn send_touch_event_scoped<G>(
+        &self,
+        window_id: WindowId,
+        touch: Touch,
+        sample: Option<(Option<u32>, Win32PointerSample)>,
+        enter_guard: impl FnOnce() -> G,
+    ) {
         if self.should_buffer() {
             self.event_buffer.borrow_mut().push_back(BufferedEvent::Touch {
                 window_id,
@@ -198,6 +211,7 @@ impl EventLoopRunner {
         } else {
             {
                 let _scope = PointerSampleScope::enter(sample);
+                let _guard = enter_guard();
                 self.call_event_handler(InternalEvent::WindowEvent {
                     window_id,
                     event: WindowEvent::Touch(touch),

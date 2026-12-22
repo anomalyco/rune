@@ -177,15 +177,13 @@ fn win32_capture_loss_emits_capture_lost_and_guards_release_capture() {
     assert!(pointer_src.contains("GetCapture()"));
 
     let window_src = include_str!("window.rs");
-    let drag_start = window_src.find("fn start_os_drag(").expect("find start_os_drag");
-    let drag_end = drag_start
-        + window_src[drag_start..].find("#[cfg(test)]").expect("find end of start_os_drag");
-    let drag_body = &window_src[drag_start..drag_end];
-    let begin_pos = drag_body.find("begin_os_drag_tracking()").expect("find begin_os_drag_tracking");
-    let guard_pos = drag_body.find("should_release_capture(").expect("find should_release_capture");
-    let release_pos = drag_body.find("ReleaseCapture()").expect("find ReleaseCapture");
-    assert!(begin_pos < guard_pos && guard_pos < release_pos);
+    assert!(window_src.contains("super::os_drag::start_os_drag("));
     assert!(window_src.contains("set_window_cursor_visible("));
+    let drag_src = include_str!("os_drag.rs");
+    let begin_pos = drag_src.find("begin_os_drag_tracking()").expect("find begin_os_drag_tracking");
+    let guard_pos = drag_src.find("should_release_capture(").expect("find should_release_capture");
+    let release_pos = drag_src.find("ReleaseCapture()").expect("find ReleaseCapture");
+    assert!(begin_pos < guard_pos && guard_pos < release_pos);
 
     let cursor_src = include_str!("cursor.rs");
     let vis_start = cursor_src
