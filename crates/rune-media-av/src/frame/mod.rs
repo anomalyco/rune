@@ -24,6 +24,7 @@
 mod budget;
 #[cfg(any(
     target_os = "linux",
+    target_os = "android",
     all(target_os = "windows", feature = "windows-media"),
     test
 ))]

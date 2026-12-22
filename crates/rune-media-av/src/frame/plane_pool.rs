@@ -8,10 +8,10 @@
 //! [`PooledByteFrame`] and `Frame`'s [`PlaneRecycler`] hook once the last consumer drops.
 
 use crate::lock::lock;
-#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+#[cfg(any(target_os = "android", all(target_os = "windows", feature = "windows-media"), test))]
 use crate::native_surface::Orient;
 use crate::native_surface::{ByteFrame, Format, NativeSurface, PlaneRecycler};
-#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+#[cfg(any(target_os = "android", all(target_os = "windows", feature = "windows-media"), test))]
 use std::collections::TryReserveError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -132,12 +132,13 @@ fn pop_best_fit(inner: &mut PoolInner, needed: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+#[cfg(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"), test))]
 #[inline]
 fn alloc_plane(size: usize) -> Vec<u8> {
     if size == 0 { Vec::new() } else { Vec::with_capacity(size) }
 }
 
-#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+#[cfg(any(target_os = "android", all(target_os = "windows", feature = "windows-media"), test))]
 #[inline]
 fn try_alloc_plane(size: usize) -> Result<Vec<u8>, TryReserveError> {
     let mut buf = Vec::new();
@@ -232,6 +233,7 @@ impl PlaneBufferPool {
     /// When `key` or `max_plane_bytes` changes, all currently idle buffers are cleared (dropped
     /// outside the pool lock) and the generation advances so late-dropping buffers from the prior
     /// layout are discarded instead of retained.
+    #[cfg(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"), test))]
     pub(crate) fn acquire_frame(
         &self,
         key: FramePoolKey,
@@ -245,7 +247,7 @@ impl PlaneBufferPool {
 
     /// Fallible variant of [`Self::acquire_frame`] that reserves missing plane buffers with
     /// [`Vec::try_reserve_exact`] instead of aborting on allocation failure.
-    #[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+    #[cfg(any(target_os = "android", all(target_os = "windows", feature = "windows-media"), test))]
     pub(crate) fn try_acquire(
         &self,
         key: FramePoolKey,
@@ -270,6 +272,7 @@ impl PlaneBufferPool {
     ///
     /// Returns immediately via a single atomic load without locking or bumping the generation
     /// once the pool is already inactive (steady-state dmabuf playback).
+    #[cfg(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"), test))]
     pub(crate) fn on_external_frame(&self) {
         if !self.active.load(Ordering::Acquire) {
             return;
@@ -366,7 +369,7 @@ impl PooledByteFrame {
     /// stride so plane buffers still recycle on drop. Rotated biplanar frames fall back to
     /// [`NativeSurface::push_bytes_oriented`] because `NativeSurface` has no oriented biplanar
     /// recycler entrypoint.
-    #[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+    #[cfg(any(target_os = "android", all(target_os = "windows", feature = "windows-media"), test))]
     pub(crate) fn push_oriented_to(
         mut self,
         surface: &NativeSurface,
