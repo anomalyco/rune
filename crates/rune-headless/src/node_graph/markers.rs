@@ -410,14 +410,17 @@ pub(super) fn trim_open_polyline(
     pts: &[[f32; 2]],
     trim_start: f32,
     trim_end: f32,
-) -> Vec<[f32; 2]> {
+    out: &mut Vec<[f32; 2]>,
+) {
+    out.clear();
     if pts.len() < 2 {
-        return Vec::new();
+        return;
     }
     let ts = if trim_start.is_finite() && trim_start > 0.0 { trim_start } else { 0.0 };
     let te = if trim_end.is_finite() && trim_end > 0.0 { trim_end } else { 0.0 };
     if ts <= 0.0 && te <= 0.0 {
-        return pts.to_vec();
+        out.extend_from_slice(pts);
+        return;
     }
     let mut total = 0.0f64;
     for w in pts.windows(2) {
@@ -430,9 +433,9 @@ pub(super) fn trim_open_polyline(
     let start_d = f64::from(ts);
     let end_d = total - f64::from(te);
     if !total.is_finite() || end_d <= start_d + 1e-4 {
-        return Vec::new();
+        return;
     }
-    let mut out = Vec::with_capacity(pts.len());
+    out.reserve(pts.len());
     let mut acc = 0.0f64;
     for w in pts.windows(2) {
         let (a, b) = (w[0], w[1]);
@@ -470,7 +473,6 @@ pub(super) fn trim_open_polyline(
     if out.len() < 2 {
         out.clear();
     }
-    out
 }
 
 fn project_marker(

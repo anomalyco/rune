@@ -9,11 +9,12 @@ use super::geometry::{
     has_ancestor_in_indexed, point_in_rect, rects_intersect, snap_point_xy,
 };
 use super::groups::{
-    apply_reparent_in_place, compute_effective_rects_with_index, refit_groups_in_place,
+    apply_reparent_in_place, compute_effective_rects_into, refit_groups_in_place,
     should_reparent_on_drop,
 };
 use super::machine::{NodeGraphEffect, NodeGraphEvent, NodeGraphPhase, step_phase};
-use super::routing::compute_edge_slots;
+use super::routing::compute_edge_slots_into;
+use super::scratch::{EMPTY_SLOT, resolve_edge_endpoints_into, with_node_graph_scratch};
 use super::state::NodeGraphState;
 use super::types::{
     ChangePhase, ConnectionRequest, GraphEdgeId, GraphNode, GraphNodeId, GraphPortId,
@@ -264,60 +265,86 @@ impl NodeGraphState {
         }
         let tolerance = self.effective_edge_hit_tolerance();
         let point_finite = world_point[0].is_finite() && world_point[1].is_finite();
-        let (rects, index) =
-            compute_effective_rects_with_index(&self.nodes, &self.group_layouts, &self.phase);
-        let slots = self.edge_routing.is_multigraph().then(|| compute_edge_slots(&self.edges));
-        let mut best: Option<(GraphEdgeId, f32)> = None;
-        for (i, edge) in self.edges.iter().enumerate() {
-            if !edge.selectable {
-                continue;
+        with_node_graph_scratch(|scratch| {
+            compute_effective_rects_into(&self.nodes, &self.group_layouts, &self.phase, scratch);
+            let rects = scratch.layout.rects.as_slice();
+            let index = &scratch.index;
+            let edge_scratch = &mut scratch.edge;
+            let is_multigraph = self.edge_routing.is_multigraph();
+            if is_multigraph {
+                resolve_edge_endpoints_into(
+                    &self.edges,
+                    &self.nodes,
+                    index,
+                    &mut edge_scratch.endpoints,
+                );
+                compute_edge_slots_into(
+                    &edge_scratch.endpoints,
+                    &mut edge_scratch.slot_keys,
+                    &mut edge_scratch.slots,
+                );
             }
-            let Some(&from_idx) = index.get(&edge.from.node) else {
-                continue;
-            };
-            let Some(&to_idx) = index.get(&edge.to.node) else {
-                continue;
-            };
-            let Some((from_w, from_side)) =
-                self.port_world_pos_with_rects(&index, &rects, &edge.from)
-            else {
-                continue;
-            };
-            let Some((to_w, to_side)) = self.port_world_pos_with_rects(&index, &rects, &edge.to)
-            else {
-                continue;
-            };
-            let slot = slots.as_ref().map(|s| s[i]);
-            let d = if let Some(routed) = self.routed_edge_path_with_slot(
-                edge,
-                from_w,
-                from_side,
-                rects[from_idx],
-                to_w,
-                to_side,
-                rects[to_idx],
-                slot,
-            ) {
-                distance_to_path(world_point, &routed)
-            } else {
-                let best_tol = best.as_ref().map_or(tolerance, |(_, bd)| *bd);
-                if point_finite && let Some(pad) = edge_cull_pad(from_w, to_w, best_tol) {
-                    let bounds = edge_bounds(edge.style, from_w, from_side, to_w, to_side, pad);
-                    if bounds.iter().all(|v| v.is_finite())
-                        && (bounds[0] + bounds[2]).is_finite()
-                        && (bounds[1] + bounds[3]).is_finite()
-                        && !point_in_rect(world_point, bounds)
-                    {
+            let mut best: Option<(usize, f32)> = None;
+            for (i, edge) in self.edges.iter().enumerate() {
+                if !edge.selectable {
+                    continue;
+                }
+                let (from_idx, to_idx, slot) = if is_multigraph {
+                    let (u, v) = edge_scratch.endpoints[i];
+                    if u == EMPTY_SLOT || v == EMPTY_SLOT {
                         continue;
                     }
+                    (u, v, Some(edge_scratch.slots[i]))
+                } else {
+                    let Some(u) = index.get(&self.nodes, &edge.from.node) else {
+                        continue;
+                    };
+                    let Some(v) = index.get(&self.nodes, &edge.to.node) else {
+                        continue;
+                    };
+                    (u, v, None)
+                };
+                let Some((from_w, from_side)) =
+                    self.port_world_pos_at_idx(rects, from_idx, &edge.from.port)
+                else {
+                    continue;
+                };
+                let Some((to_w, to_side)) =
+                    self.port_world_pos_at_idx(rects, to_idx, &edge.to.port)
+                else {
+                    continue;
+                };
+                let d = if let Some(routed) = self.routed_edge_path_with_slot(
+                    edge,
+                    from_w,
+                    from_side,
+                    rects[from_idx],
+                    to_w,
+                    to_side,
+                    rects[to_idx],
+                    slot,
+                ) {
+                    distance_to_path(world_point, &routed)
+                } else {
+                    let best_tol = best.map_or(tolerance, |(_, bd)| bd);
+                    if point_finite && let Some(pad) = edge_cull_pad(from_w, to_w, best_tol) {
+                        let bounds = edge_bounds(edge.style, from_w, from_side, to_w, to_side, pad);
+                        if bounds.into_iter().all(f32::is_finite)
+                            && (bounds[0] + bounds[2]).is_finite()
+                            && (bounds[1] + bounds[3]).is_finite()
+                            && !point_in_rect(world_point, bounds)
+                        {
+                            continue;
+                        }
+                    }
+                    distance_to_edge(world_point, edge.style, from_w, from_side, to_w, to_side)
+                };
+                if d <= tolerance && best.is_none_or(|(_, bd)| d <= bd) {
+                    best = Some((i, d));
                 }
-                distance_to_edge(world_point, edge.style, from_w, from_side, to_w, to_side)
-            };
-            if d <= tolerance && best.as_ref().is_none_or(|(_, bd)| d <= *bd) {
-                best = Some((edge.id.clone(), d));
             }
-        }
-        best.map(|(id, _)| id)
+            best.map(|(idx, _)| self.edges[idx].id.clone())
+        })
     }
 
     /// Finds the nearest port within [`Self::effective_port_snap_radius`] world points of
