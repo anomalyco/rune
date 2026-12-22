@@ -277,6 +277,7 @@ pub(crate) struct WindowState {
     pub(crate) pending_drag: Option<PendingOsDrag>,
     pub(crate) active_pointer_down: Option<(u32, (i32, i32))>,
     pub(crate) promoted_drag_pointer: Option<u32>,
+    pub(crate) active_rune_pointers: Vec<u32>,
     pub(crate) skip_taskbar: bool,
 }
 
@@ -380,6 +381,7 @@ impl WindowState {
             pending_drag: None,
             active_pointer_down: None,
             promoted_drag_pointer: None,
+            active_rune_pointers: Vec::new(),
             skip_taskbar: false,
         }
     }

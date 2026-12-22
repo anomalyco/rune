@@ -359,6 +359,7 @@ pub(crate) unsafe fn public_window_callback_inner(
                     state.pending_drag = None;
                     state.active_pointer_down = None;
                     state.promoted_drag_pointer = None;
+                    state.active_rune_pointers.clear();
                 }
                 MouseProperties::release_os_cursor_for_destroy(&userdata.window_state);
                 userdata.send_window_event(window_id, WindowEvent::Destroyed);

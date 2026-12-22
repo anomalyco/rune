@@ -4,9 +4,11 @@ use std::cell::{Cell, RefCell};
 
 use rune_win32::Win32::Foundation::{HWND, LPARAM, POINTS};
 use rune_win32::Win32::System::SystemServices::MK_LBUTTON;
-use rune_win32::Win32::UI::Input::Pointer::{POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_INFO};
+use rune_win32::Win32::UI::Input::Pointer::{
+    POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_INFO,
+};
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    HTCAPTION, HTRIGHT, MSG, PM_REMOVE, PT_PEN, PeekMessageW, SendMessageW, WM_ENTERSIZEMOVE,
+    HTCAPTION, HTRIGHT, MSG, PM_REMOVE, PT_PEN, PT_TOUCH, PeekMessageW, SendMessageW, WM_ENTERSIZEMOVE,
     WM_EXITSIZEMOVE, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN,
     WM_POINTERUP, WM_POINTERUPDATE,
 };
@@ -28,7 +30,7 @@ use crate::window::{ResizeDirection, Theme, WindowAttributes};
 use super::{
     MI_WP_SIGNATURE, PointerFrame, cache_pointer_source, dispatch_pointer_sample_batch,
     emit_button_down_with_extra, handle_pointer_message, is_promoted_pointer_extra_info,
-    take_cached_pointer_source,
+    should_forward_pointer_to_def_proc, take_cached_pointer_source,
 };
 
 fn take_nc_down(hwnd: HWND) -> Option<usize> {
@@ -400,4 +402,391 @@ fn resize_drag_skips_promoted_lbuttondown_and_pointer_messages_forward_cleanly()
     drop(lp);
     assert_eq!(win.window_state_lock().promoted_drag_pointer, None);
     assert_eq!(win.window_state_lock().active_pointer_down, None);
+}
+
+#[test]
+fn deferred_touch_drag_on_pointer_update_does_not_misclaim_and_balances_end() {
+    let mut lp = WndProcTestLoop::new();
+    let win = lp.create_window(WindowAttributes::default().with_inner_size(LogicalSize::new(200.0, 80.0)));
+    let hwnd = win.hwnd();
+    let window_id = hwnd_to_window_id(hwnd);
+
+    let touch_info = |id: u32, flags: u32| POINTER_INFO {
+        pointerType: PT_TOUCH,
+        pointerId: id,
+        pointerFlags: flags,
+        ..Default::default()
+    };
+    let resolve = |_: &POINTER_INFO| {
+        Some((PhysicalPosition::new(50.0, 20.0), None, Some(Win32PointerSample::Touch(None))))
+    };
+
+    let phases = RefCell::new(Vec::<(u64, TouchPhase)>::new());
+    let skipped = Cell::new(0u32);
+    let _guard = HandlerGuard(&lp.active.runner_shared);
+    // SAFETY: `_guard` clears the handler before `phases` drops.
+    unsafe {
+        lp.active.runner_shared.set_event_handler(|ev| {
+            if let InternalEvent::WindowEvent { event: WindowEvent::Touch(t), .. } = ev {
+                phases.borrow_mut().push((t.id, t.phase));
+                if t.id == 41 && t.phase == TouchPhase::Moved {
+                    win.drag_window().unwrap();
+                }
+            }
+        });
+    }
+
+    // 1. `WM_POINTERDOWN` defers behind `TOUCH_SLOP` without calling `drag_window()`.
+    let down = [touch_info(41, POINTER_FLAG_DOWN | POINTER_FLAG_INCONTACT)];
+    let handled = with_live_window(hwnd as isize, |wd| {
+        dispatch_pointer_sample_batch(
+            window_id,
+            PointerFrame { infos: &down, pointers_per_frame: 1, pointer_id: 41, is_pointer_down: true },
+            wd,
+            resolve,
+            |id| skipped.set(id),
+        )
+    })
+    .expect("live window");
+    assert!(handled);
+    assert_eq!(skipped.get(), 41);
+    assert_eq!(win.window_state_lock().promoted_drag_pointer, None);
+    assert!(win.window_state_lock().active_rune_pointers.contains(&41));
+
+    // 2. Later `WM_POINTERUPDATE` calls `drag_window()` — must NOT misclaim `promoted_drag_pointer`.
+    skipped.set(0);
+    let upd = [touch_info(41, POINTER_FLAG_UPDATE | POINTER_FLAG_INCONTACT)];
+    let handled = with_live_window(hwnd as isize, |wd| {
+        dispatch_pointer_sample_batch(
+            window_id,
+            PointerFrame { infos: &upd, pointers_per_frame: 1, pointer_id: 41, is_pointer_down: false },
+            wd,
+            resolve,
+            |id| skipped.set(id),
+        )
+    })
+    .expect("live window");
+    assert!(handled);
+    assert_eq!(skipped.get(), 41);
+    assert_eq!(win.window_state_lock().promoted_drag_pointer, None);
+    assert!(win.window_state_lock().dragging);
+    assert_eq!(take_nc_down(hwnd), Some(HTCAPTION as usize));
+
+    // 3. Subsequent `WM_POINTERUP` still routes to Rune (`Ended`) instead of forwarding blindly.
+    assert!(!should_forward_pointer_to_def_proc(&mut win.window_state_lock(), WM_POINTERUP, 41));
+    skipped.set(0);
+    let up = [touch_info(41, POINTER_FLAG_UP)];
+    let handled = with_live_window(hwnd as isize, |wd| {
+        dispatch_pointer_sample_batch(
+            window_id,
+            PointerFrame { infos: &up, pointers_per_frame: 1, pointer_id: 41, is_pointer_down: false },
+            wd,
+            resolve,
+            |id| skipped.set(id),
+        )
+    })
+    .expect("live window");
+    assert!(handled);
+    assert_eq!(skipped.get(), 41);
+    assert!(!win.window_state_lock().active_rune_pointers.contains(&41));
+    assert_eq!(
+        *phases.borrow(),
+        [(41, TouchPhase::Started), (41, TouchPhase::Moved), (41, TouchPhase::Ended)]
+    );
+}
+
+#[test]
+fn mid_drag_second_finger_and_preexisting_finger_stay_balanced() {
+    let mut lp = WndProcTestLoop::new();
+    let win = lp.create_window(WindowAttributes::default().with_inner_size(LogicalSize::new(200.0, 80.0)));
+    let hwnd = win.hwnd();
+    let window_id = hwnd_to_window_id(hwnd);
+
+    let touch_info = |id: u32, flags: u32| POINTER_INFO {
+        pointerType: PT_TOUCH,
+        pointerId: id,
+        pointerFlags: flags,
+        ..Default::default()
+    };
+    let resolve = |info: &POINTER_INFO| {
+        let sample = if info.pointerType == PT_PEN {
+            Win32PointerSample::Pen(None)
+        } else {
+            Win32PointerSample::Touch(None)
+        };
+        Some((PhysicalPosition::new(40.0, 20.0), None, Some(sample)))
+    };
+
+    let events = RefCell::new(Vec::<(u64, TouchPhase)>::new());
+    let skipped = Cell::new(0u32);
+    {
+        let _guard = HandlerGuard(&lp.active.runner_shared);
+        // SAFETY: `_guard` clears the handler before `events` drops.
+        unsafe {
+            lp.active.runner_shared.set_event_handler(|ev| {
+                if let InternalEvent::WindowEvent { event: WindowEvent::Touch(t), .. } = ev {
+                    events.borrow_mut().push((t.id, t.phase));
+                    if matches!(t.id, 52 | 63) && t.phase == TouchPhase::Started {
+                        win.drag_resize_window(ResizeDirection::East).unwrap();
+                    }
+                }
+            });
+        }
+
+        // Pre-existing fingers 51 and 55 start before the drag.
+        for id in [51u32, 55] {
+            let down = [touch_info(id, POINTER_FLAG_DOWN | POINTER_FLAG_INCONTACT)];
+            with_live_window(hwnd as isize, |wd| {
+                assert!(dispatch_pointer_sample_batch(
+                    window_id,
+                    PointerFrame { infos: &down, pointers_per_frame: 1, pointer_id: id, is_pointer_down: true },
+                    wd,
+                    resolve,
+                    |_| {},
+                ));
+            })
+            .expect("live window");
+        }
+
+        // Pen 52 claims the OS drag.
+        let pen = [pen_down_info(52)];
+        with_live_window(hwnd as isize, |wd| {
+            assert!(!dispatch_pointer_sample_batch(
+                window_id,
+                PointerFrame { infos: &pen, pointers_per_frame: 1, pointer_id: 52, is_pointer_down: true },
+                wd,
+                resolve,
+                |id| skipped.set(id),
+            ));
+        })
+        .expect("live window");
+        assert_eq!(skipped.get(), 0);
+        assert_eq!(take_nc_down(hwnd), Some(HTRIGHT as usize));
+        assert_eq!(win.window_state_lock().promoted_drag_pointer, Some(52));
+        assert!(!win.window_state_lock().active_rune_pointers.contains(&52));
+        events.borrow_mut().clear();
+
+        // Brand-new finger 53 touching down/moving/lifting mid-drag forwards directly to DefWindowProcW.
+        for msg in [WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP] {
+            with_live_window(hwnd as isize, |wd| {
+                // SAFETY: live test HWND on this UI thread.
+                let res = unsafe { handle_pointer_message(hwnd, msg, 53, 0, wd) };
+                assert!(matches!(res, Some(ProcResult::DefWindowProc(53))), "msg={msg}");
+            })
+            .expect("live window");
+        }
+        assert!(events.borrow().is_empty());
+        assert!(!win.window_state_lock().active_rune_pointers.contains(&53));
+
+        // Pre-existing finger 51's `WM_POINTERUP` still delivers `Ended` to Rune.
+        assert!(!should_forward_pointer_to_def_proc(&mut win.window_state_lock(), WM_POINTERUP, 51));
+        let up51 = [touch_info(51, POINTER_FLAG_UP)];
+        with_live_window(hwnd as isize, |wd| {
+            assert!(dispatch_pointer_sample_batch(
+                window_id,
+                PointerFrame { infos: &up51, pointers_per_frame: 1, pointer_id: 51, is_pointer_down: false },
+                wd,
+                resolve,
+                |id| skipped.set(id),
+            ));
+        })
+        .expect("live window");
+        assert_eq!(skipped.get(), 51);
+        assert_eq!(*events.borrow(), [(51, TouchPhase::Ended)]);
+        assert!(!win.window_state_lock().active_rune_pointers.contains(&51));
+        events.borrow_mut().clear();
+
+        // Pre-existing finger 55's `WM_POINTERCAPTURECHANGED` delivers `Cancelled` to Rune.
+        with_live_window(hwnd as isize, |wd| {
+            // SAFETY: live test HWND on this UI thread.
+            let res = unsafe { handle_pointer_message(hwnd, WM_POINTERCAPTURECHANGED, 55, 0, wd) };
+            assert!(matches!(res, Some(ProcResult::Value(0))));
+        })
+        .expect("live window");
+        assert_eq!(*events.borrow(), [(55, TouchPhase::Cancelled)]);
+        assert!(!win.window_state_lock().active_rune_pointers.contains(&55));
+        events.borrow_mut().clear();
+
+        // Pen 52's `WM_POINTERUP` forwards to DefWindowProcW and clears `promoted_drag_pointer`.
+        with_live_window(hwnd as isize, |wd| {
+            // SAFETY: live test HWND on this UI thread.
+            let res = unsafe { handle_pointer_message(hwnd, WM_POINTERUP, 52, 0, wd) };
+            assert!(matches!(res, Some(ProcResult::DefWindowProc(52))));
+        })
+        .expect("live window");
+        assert_eq!(win.window_state_lock().promoted_drag_pointer, None);
+        assert!(events.borrow().is_empty());
+
+        // New finger 54 during a *pending* (pre-threshold) drag also forwards to DefWindowProcW.
+        {
+            let mut st = win.window_state_lock();
+            st.dragging = false;
+            st.promoted_drag_pointer = Some(60);
+            st.pending_drag = Some(PendingOsDrag { origin: (10, 10), threshold: (4, 4) });
+            st.active_rune_pointers.push(61);
+        }
+        with_live_window(hwnd as isize, |wd| {
+            // SAFETY: live test HWND on this UI thread.
+            let res = unsafe { handle_pointer_message(hwnd, WM_POINTERDOWN, 54, 0, wd) };
+            assert!(matches!(res, Some(ProcResult::DefWindowProc(54))));
+        })
+        .expect("live window");
+        assert!(events.borrow().is_empty());
+
+        // Shared multi-contact frame: promoted pen 60 and new finger 62 are skipped; active 61 ends.
+        skipped.set(0);
+        let shared = [
+            POINTER_INFO {
+                pointerType: PT_PEN,
+                pointerId: 60,
+                pointerFlags: POINTER_FLAG_UPDATE | POINTER_FLAG_INCONTACT,
+                ..Default::default()
+            },
+            touch_info(62, POINTER_FLAG_DOWN | POINTER_FLAG_INCONTACT),
+            touch_info(61, POINTER_FLAG_UP),
+        ];
+        with_live_window(hwnd as isize, |wd| {
+            assert!(dispatch_pointer_sample_batch(
+                window_id,
+                PointerFrame { infos: &shared, pointers_per_frame: 3, pointer_id: 61, is_pointer_down: false },
+                wd,
+                resolve,
+                |id| skipped.set(id),
+            ));
+        })
+        .expect("live window");
+        assert_eq!(skipped.get(), 0, "skip_frame must not suppress skipped peer records in shared frame");
+        assert_eq!(*events.borrow(), [(61, TouchPhase::Ended)]);
+        assert!(!win.window_state_lock().active_rune_pointers.contains(&61));
+        assert!(!win.window_state_lock().active_rune_pointers.contains(&62));
+        assert_eq!(take_cached_pointer_source(62), None);
+        events.borrow_mut().clear();
+
+        // Same-frame promotion: pen 63 (visited first via `.rev()`) claims drag, so finger 64 is skipped.
+        {
+            let mut st = win.window_state_lock();
+            st.promoted_drag_pointer = None;
+            st.pending_drag = None;
+            st.dragging = false;
+        }
+        skipped.set(0);
+        let same_frame = [touch_info(64, POINTER_FLAG_DOWN | POINTER_FLAG_INCONTACT), pen_down_info(63)];
+        with_live_window(hwnd as isize, |wd| {
+            assert!(!dispatch_pointer_sample_batch(
+                window_id,
+                PointerFrame { infos: &same_frame, pointers_per_frame: 2, pointer_id: 63, is_pointer_down: true },
+                wd,
+                resolve,
+                |id| skipped.set(id),
+            ));
+        })
+        .expect("live window");
+        assert_eq!(skipped.get(), 0);
+        assert_eq!(take_nc_down(hwnd), Some(HTRIGHT as usize));
+        assert_eq!(*events.borrow(), [(63, TouchPhase::Started)]);
+        assert!(!win.window_state_lock().active_rune_pointers.contains(&64));
+        assert_eq!(take_cached_pointer_source(64), None);
+    }
+
+    // `WM_DESTROY` clears `active_rune_pointers`.
+    win.window_state_lock().active_rune_pointers.push(65);
+    drop(lp);
+    assert!(win.window_state_lock().active_rune_pointers.is_empty());
+}
+
+#[test]
+fn pending_drag_preserves_original_owner_before_threshold() {
+    let mut state = WindowState::new(&WindowAttributes::default(), 1.0, Theme::Light, None);
+    state.active_pointer_down = Some((70, (100, 20)));
+    assert!(!begin_os_drag(&mut state, true, false, (4, 4)));
+    assert_eq!(state.promoted_drag_pointer, Some(70));
+    assert_eq!(state.pending_drag, Some(PendingOsDrag { origin: (100, 20), threshold: (4, 4) }));
+
+    // Competing pointer (caption or resize) before threshold crossing must not overwrite owner/origin.
+    state.active_pointer_down = Some((71, (10, 5)));
+    assert!(!begin_os_drag(&mut state, true, false, (4, 4)));
+    assert!(!begin_os_drag(&mut state, false, false, (0, 0)));
+    assert_eq!(state.promoted_drag_pointer, Some(70));
+    assert_eq!(state.pending_drag, Some(PendingOsDrag { origin: (100, 20), threshold: (4, 4) }));
+    assert!(!state.dragging);
+
+    // Non-pointer request while promoted drag is pending must not hijack it either.
+    state.active_pointer_down = None;
+    assert!(!begin_os_drag(&mut state, true, false, (4, 4)));
+    assert_eq!(state.promoted_drag_pointer, Some(70));
+    assert_eq!(state.pending_drag, Some(PendingOsDrag { origin: (100, 20), threshold: (4, 4) }));
+
+    // Promoted pointer awaiting `WM_POINTERUP` (`pending_drag == None`) is also preserved.
+    state.pending_drag = None;
+    state.active_pointer_down = Some((72, (30, 30)));
+    assert!(!begin_os_drag(&mut state, true, false, (4, 4)));
+    assert_eq!(state.promoted_drag_pointer, Some(70));
+
+    // Existing mouse `pending_drag` is not overwritten by a competing pointer press.
+    state.promoted_drag_pointer = None;
+    state.pending_drag = Some(PendingOsDrag { origin: (15, 15), threshold: (4, 4) });
+    state.active_pointer_down = Some((73, (80, 80)));
+    assert!(!begin_os_drag(&mut state, true, false, (4, 4)));
+    assert_eq!(state.promoted_drag_pointer, None);
+    assert_eq!(state.pending_drag, Some(PendingOsDrag { origin: (15, 15), threshold: (4, 4) }));
+}
+
+#[test]
+fn buffered_event_does_not_inherit_outer_active_pointer_down() {
+    let mut lp = WndProcTestLoop::new();
+    let win = lp.create_window(WindowAttributes::default().with_inner_size(LogicalSize::new(200.0, 80.0)));
+    let hwnd = win.hwnd();
+    let window_id = hwnd_to_window_id(hwnd);
+    let resolve = |_: &POINTER_INFO| {
+        Some((PhysicalPosition::new(30.0, 15.0), None, Some(Win32PointerSample::Pen(None))))
+    };
+
+    let buffered_saw_active = Cell::new(Some((999u32, (0, 0))));
+    let skipped = Cell::new(0u32);
+    {
+        let _guard = HandlerGuard(&lp.active.runner_shared);
+        // SAFETY: `_guard` clears the handler before locals drop.
+        unsafe {
+            lp.active.runner_shared.set_event_handler(|ev| match ev {
+                InternalEvent::WindowEvent { event: WindowEvent::Touch(t), .. } if t.id == 80 => {
+                    assert_eq!(win.window_state_lock().active_pointer_down, Some((80, (30, 15))));
+                    // Re-entrant `WM_POINTERDOWN(81)` buffers while outer callback holds the handler.
+                    let inner = [pen_down_info(81)];
+                    with_live_window(hwnd as isize, |wd| {
+                        let _ = dispatch_pointer_sample_batch(
+                            window_id,
+                            PointerFrame { infos: &inner, pointers_per_frame: 1, pointer_id: 81, is_pointer_down: true },
+                            wd,
+                            resolve,
+                            |_| {},
+                        );
+                    });
+                }
+                InternalEvent::WindowEvent { event: WindowEvent::Touch(t), .. } if t.id == 81 => {
+                    buffered_saw_active.set(win.window_state_lock().active_pointer_down);
+                    win.drag_window().unwrap();
+                }
+                _ => {}
+            });
+        }
+        let outer = [pen_down_info(80)];
+        let handled = with_live_window(hwnd as isize, |wd| {
+            dispatch_pointer_sample_batch(
+                window_id,
+                PointerFrame { infos: &outer, pointers_per_frame: 1, pointer_id: 80, is_pointer_down: true },
+                wd,
+                resolve,
+                |id| skipped.set(id),
+            )
+        })
+        .expect("live window");
+        assert!(handled, "outer WM_POINTERDOWN(80) must not be promoted by buffered inner event");
+    }
+    assert_eq!(skipped.get(), 80);
+    assert_eq!(buffered_saw_active.get(), None);
+    assert_eq!(win.window_state_lock().active_pointer_down, None);
+    assert_eq!(win.window_state_lock().promoted_drag_pointer, None);
+    let _ = take_nc_down(hwnd);
+    let _ = take_cached_pointer_source(80);
+    let _ = take_cached_pointer_source(81);
 }

@@ -341,6 +341,36 @@ pub(crate) unsafe fn handle_pointer_message(
     }
 }
 
+const MAX_ACTIVE_RUNE_POINTERS: usize = 32;
+
+/// Returns whether an OS move/size drag is currently deferred or active on `state`.
+#[inline]
+pub(super) fn has_active_or_pending_os_drag(state: &WindowState) -> bool {
+    state.dragging
+        || state.pending_drag.is_some()
+        || state.window_flags().contains(WindowFlags::MARKER_IN_SIZE_MOVE)
+}
+
+/// Returns whether `pointer_id` currently has an unended in-contact `Touch` lifecycle in Rune.
+#[inline]
+pub(super) fn is_rune_pointer_active(state: &WindowState, pointer_id: u32) -> bool {
+    state.active_rune_pointers.contains(&pointer_id)
+}
+
+/// Records or clears whether `pointer_id` has an active in-contact `Touch` lifecycle in Rune.
+pub(super) fn set_rune_pointer_active(state: &mut WindowState, pointer_id: u32, active: bool) {
+    if active {
+        if !state.active_rune_pointers.contains(&pointer_id) {
+            if state.active_rune_pointers.len() >= MAX_ACTIVE_RUNE_POINTERS {
+                state.active_rune_pointers.remove(0);
+            }
+            state.active_rune_pointers.push(pointer_id);
+        }
+    } else {
+        state.active_rune_pointers.retain(|&id| id != pointer_id);
+    }
+}
+
 fn should_forward_pointer_to_def_proc(
     state: &mut WindowState,
     msg: u32,
@@ -348,21 +378,29 @@ fn should_forward_pointer_to_def_proc(
 ) -> bool {
     let matches_promoted = state.promoted_drag_pointer == Some(pointer_id);
     if msg == WM_POINTERDOWN {
-        // A fresh `WM_POINTERDOWN` with a reused `pointerId` means the earlier promoted contact
-        // already ended without reaching our release handler.
+        // A fresh `WM_POINTERDOWN` with a reused `pointerId` means any earlier contact with the
+        // same ID already ended without reaching our release handler.
         if matches_promoted {
             state.promoted_drag_pointer = None;
             state.pending_drag = None;
         }
+        set_rune_pointer_active(state, pointer_id, false);
+        return has_active_or_pending_os_drag(state);
+    }
+    if matches_promoted {
+        if matches!(msg, WM_POINTERUP | WM_POINTERCAPTURECHANGED) {
+            state.promoted_drag_pointer = None;
+            state.pending_drag = None;
+        }
+        set_rune_pointer_active(state, pointer_id, false);
+        return true;
+    }
+    if !has_active_or_pending_os_drag(state) {
         return false;
     }
-    let in_os_drag =
-        state.dragging || state.window_flags().contains(WindowFlags::MARKER_IN_SIZE_MOVE);
-    if matches!(msg, WM_POINTERUP | WM_POINTERCAPTURECHANGED) && matches_promoted {
-        state.promoted_drag_pointer = None;
-        state.pending_drag = None;
-    }
-    matches_promoted || in_os_drag
+    // Contacts that already delivered `TouchPhase::Started` before the OS drag began must still
+    // reach Rune for `Moved`/`Ended`/`Cancelled` so touch mode cannot get stuck active.
+    !is_rune_pointer_active(state, pointer_id)
 }
 
 const PRESSED_BUTTON_MAP: [(u8, u32); 5] = [

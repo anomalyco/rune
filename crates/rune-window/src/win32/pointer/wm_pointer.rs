@@ -23,6 +23,9 @@ use crate::event::{Force, Touch, TouchPhase};
 use crate::platform::windows::{Win32PenInfo, Win32PointerSample, Win32TouchInfo};
 use crate::window::WindowId;
 
+use super::{
+    has_active_or_pending_os_drag, is_rune_pointer_active, set_rune_pointer_active,
+};
 use super::super::dll;
 use super::super::wndproc::WindowData;
 use super::super::{DEVICE_ID, hwnd_to_window_id, loword};
@@ -271,26 +274,44 @@ where
 
     let current_frame_len = frame.pointers_per_frame.min(frame.infos.len());
     let mut originating_handled = false;
+    let mut skipped_for_drag = false;
     for (idx, info) in frame.infos.iter().enumerate().rev() {
         let Some(phase) = classify_pointer_phase(info.pointerFlags) else {
             continue;
         };
+        let is_originating = idx < current_frame_len && info.pointerId == frame.pointer_id;
+        let skip_record = {
+            let mut state = userdata.window_state_lock();
+            if state.promoted_drag_pointer == Some(info.pointerId) {
+                set_rune_pointer_active(&mut state, info.pointerId, false);
+                true
+            } else {
+                let drag_active = has_active_or_pending_os_drag(&state);
+                drag_active && !is_rune_pointer_active(&state, info.pointerId)
+            }
+        };
+        if skip_record {
+            skipped_for_drag = true;
+            continue;
+        }
         let Some((location, force, sample)) = resolve(info) else {
             continue;
         };
-        let is_originating = idx < current_frame_len && info.pointerId == frame.pointer_id;
+        let is_originating_down =
+            frame.is_pointer_down && is_originating && phase == TouchPhase::Started;
         if is_originating {
             originating_handled = true;
+        }
+        {
+            let mut state = userdata.window_state_lock();
+            let in_contact = matches!(phase, TouchPhase::Started | TouchPhase::Moved);
+            set_rune_pointer_active(&mut state, info.pointerId, in_contact);
         }
         if let Some(s) = sample {
             cache_pointer_source(info.pointerId, s, phase);
         }
-        let _down_guard = (frame.is_pointer_down && is_originating && phase == TouchPhase::Started)
-            .then(|| {
-                let origin = (location.x.floor() as i32, location.y.floor() as i32);
-                ActivePointerDownGuard::enter(userdata, frame.pointer_id, origin)
-            });
-        userdata.event_loop_runner.send_touch_event(
+        let origin = (location.x.floor() as i32, location.y.floor() as i32);
+        userdata.event_loop_runner.send_touch_event_scoped(
             window_id,
             Touch {
                 device_id: DEVICE_ID,
@@ -300,12 +321,25 @@ where
                 id: u64::from(info.pointerId),
             },
             sample.map(|s| (Some(info.pointerId), s)),
+            || {
+                is_originating_down
+                    .then(|| ActivePointerDownGuard::enter(userdata, frame.pointer_id, origin))
+            },
         );
     }
 
-    if frame.is_pointer_down
-        && userdata.window_state_lock().promoted_drag_pointer == Some(frame.pointer_id)
-    {
+    let promoted = if frame.is_pointer_down {
+        let mut state = userdata.window_state_lock();
+        if state.promoted_drag_pointer == Some(frame.pointer_id) {
+            set_rune_pointer_active(&mut state, frame.pointer_id, false);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if promoted {
         // The handler claimed an OS drag on this `WM_POINTERDOWN`. Drop the cached pointer source
         // and forward to `DefWindowProcW` without calling `SkipPointerFrameMessages` so Windows
         // promotes this contact to `VK_LBUTTON` + `MI_WP_SIGNATURE` mouse input. Do not synthesize
@@ -315,7 +349,7 @@ where
         return false;
     }
 
-    if originating_handled {
+    if originating_handled && !skipped_for_drag {
         skip_frame(frame.pointer_id);
     }
     originating_handled
@@ -415,6 +449,7 @@ pub(super) fn handle_wm_pointer_capture_changed(
     userdata: &WindowData,
 ) {
     let pointer_id = u32::from(loword(wparam as u32));
+    set_rune_pointer_active(&mut userdata.window_state_lock(), pointer_id, false);
     let (live_pos, live_sample) = resolve_pointer_capture_info(window, pointer_id);
     let cached_sample = take_cached_pointer_source(pointer_id);
     let sample = live_sample.or(cached_sample);

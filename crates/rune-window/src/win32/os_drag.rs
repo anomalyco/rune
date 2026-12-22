@@ -55,23 +55,24 @@ pub(crate) fn begin_os_drag(
     threshold: (u32, u32),
 ) -> bool {
     if let Some((pointer_id, origin)) = state.active_pointer_down {
-        if state.dragging {
-            state.pending_drag = None;
+        if state.dragging
+            || state.pending_drag.is_some()
+            || state.promoted_drag_pointer.is_some()
+        {
             return false;
         }
-        let same_pointer = state.promoted_drag_pointer == Some(pointer_id);
         state.promoted_drag_pointer = Some(pointer_id);
         if defer_caption {
-            let pending = state
-                .pending_drag
-                .filter(|_| same_pointer)
-                .unwrap_or(PendingOsDrag { origin, threshold });
+            let pending = PendingOsDrag { origin, threshold };
             if !pending.exceeded_by(origin) {
                 state.pending_drag = Some(pending);
                 return false;
             }
         }
         return state.begin_os_drag_tracking();
+    }
+    if state.dragging || state.promoted_drag_pointer.is_some() {
+        return false;
     }
     if defer_caption {
         state.begin_or_defer_caption_drag(left_held, threshold)
