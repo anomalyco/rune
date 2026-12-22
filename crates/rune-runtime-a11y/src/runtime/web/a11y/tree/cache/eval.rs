@@ -228,7 +228,7 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
             && (n.sticky.is_some() || self.sticky_of(i).is_some()
                 || self.scroll.stuck.get(i).is_some_and(|&s| s[0] != 0.0 || s[1] != 0.0));
         let is_above_or_screen = (self.tree.has_above && n.above.is_some()) || n.vis.screen_box();
-        let is_retained = env.has_retained && (n.retained_layer.is_some() || self.has_retained_root_sample(n.id));
+        let is_retained = env.has_retained && self.has_retained_root_sample(n.id);
         let mut own_desc_flags = 0u32;
         if (own_flags & F_SCROLLER) != 0 { own_desc_flags |= F_DESC_SCROLLER; }
         if is_sticky { own_desc_flags |= F_DESC_STICKY; }

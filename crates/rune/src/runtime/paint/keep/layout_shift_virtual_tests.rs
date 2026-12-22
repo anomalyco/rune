@@ -189,8 +189,7 @@ fn first_deferred_run<S: 'static>(rt: &crate::Runtime<S>) -> (usize, usize, usiz
 
 /// Static sibling `DotCycle` that populates `PaintKeep::prev_dot_cycles`, keeping
 /// `keep_copy_siblings` and `copy_shifted_or_siblings` from absorbing the deferred offscreen run
-/// before `try_skip_deferred_cull_run` executes (unrelated `has_retained_layer` no longer blocks
-/// sibling coalescing).
+/// before `try_skip_deferred_cull_run` executes.
 fn dot_cycle_coalesce_barrier() -> El {
     const BARRIER_DOTS: &[DotCycleDot] = &[DotCycleDot {
         x: 1.0,

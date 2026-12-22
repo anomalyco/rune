@@ -835,7 +835,6 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
             && c.native_view.is_none()
             && c.sticky.is_none()
             && c.above.is_none()
-            && c.retained_layer.is_none()
             && !c.help_open
     });
     let vis_cold_ok = n.vis.cold.get().is_none_or(|vc| {

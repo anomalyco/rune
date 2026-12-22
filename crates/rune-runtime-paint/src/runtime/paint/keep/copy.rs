@@ -258,7 +258,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             || k.cycles.has_open_cycle() || k.cycles.open.is_some()
             || !self.motion.flying.is_empty() || self.paint.paint_rank.is_some() || self.paint.fast.get().is_some_and(|fast| fast.snapshot.is_some())
             || slot != 0
-            || node_i.sticky.is_some() || node_i.scroll.is_some() || node_i.cold.get().is_some_and(|c| c.retained_layer.is_some())
+            || node_i.sticky.is_some() || node_i.scroll.is_some()
             || (has_sticky && (self.scroll.sticky_frame.is_ancestor(i) || k.sticky_frame.raw_idx(i) == u16::MAX))
             || self.paint.row_dy_at(i) != 0.0 || self.paint.row_dy_exact_at(i) != 0.0 || self.paint.row_phase_pt_at(i) != 0.0
         { return false; }
@@ -488,7 +488,6 @@ fn try_extend_keep_sibling(
         || node_next.above.is_some() || node_next.material.is_some() || node_next.vis.has_surface()
         || node_next.virtual_list() || node_next.scroll.is_some() || node_next.sticky.is_some()
         || spatial_bad
-        || node_next.cold.get().is_some_and(|c| c.retained_layer.is_some())
         || (k.scan_flags[next] & (SCAN_CLEAN | SCAN_KEEP | SCAN_LIFTED_EXCL)) != (SCAN_CLEAN | SCAN_KEEP)
         || (tree_order && layer_order.get(order_pos + (next - i)).copied() != Some(next as u32))
         || (has_sticky && (sticky.is_ancestor(next) || k.sticky_frame.raw_idx(next) != first_sticky))

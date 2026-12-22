@@ -208,7 +208,7 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
     fn keep_finish_retry_begin(&mut self, evicted_pages: u32) {
         const RETRY_DIRTY: u8 = SCAN_LAYOUT_CAND;
         let n = self.tree.live_len();
-        let (present, keep) = (&self.paint.present, self.paint.keep.or_insert());
+        let keep = self.paint.keep.or_insert();
         layout_shift::clear_layout_cand(&mut keep.scan_flags);
         let mut any_dirty = false;
         if evicted_pages != 0 {
@@ -226,39 +226,6 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
                     )
                 {
                     keep.scan_flags[i] = (keep.scan_flags[i] & !SCAN_CLEAN) | RETRY_DIRTY;
-                    any_dirty = true;
-                }
-            }
-        }
-        if let Some(bridge) = present.as_deref()
-            && !bridge.fallback_fresh_ids.is_empty()
-        {
-            for i in 0..n {
-                let is_retried = self.tree.node(i)
-                    .cold
-                    .get()
-                    .and_then(|c| c.retained_layer.as_deref())
-                    .is_some_and(|spec| {
-                        bridge.fallback_fresh_ids.iter().any(|&(fid, _)| fid == spec.id)
-                    });
-                if is_retried {
-                    if self.tree.topo_is_synced() {
-                        let root_present = self.tree.is_present(i);
-                        let mut cur = self.tree.walk_preorder_skip(i);
-                        while let Some(j) = cur.next() {
-                            if root_present && self.tree.is_exiting(j) {
-                                cur.skip_subtree(j);
-                                continue;
-                            }
-                            keep.scan_flags[j] &= !SCAN_CLEAN;
-                        }
-                    } else {
-                        let end = (keep.end[i] as usize).min(n).max(i + 1);
-                        for f in &mut keep.scan_flags[i..end] {
-                            *f &= !SCAN_CLEAN;
-                        }
-                    }
-                    keep.scan_flags[i] |= RETRY_DIRTY;
                     any_dirty = true;
                 }
             }

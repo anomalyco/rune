@@ -456,7 +456,7 @@ pub mod runtime {
                 F_HOVER_GROUP, F_HOVER_OR_PRESS, F_HOVER_SCALE, F_HOVER_SHARE, F_ICON_HELP, F_KEY_UP,
                 F_LINK_HELP, F_LINK_HOVER, F_LIVE_PIXELS, F_LOOP, F_MOUNT, F_NON_PREORDER,
                 F_PAINT_ORDER, F_PIXEL_ASPECT, F_POINTER_LOCK, F_POINTER_MOVE, F_RAISE,
-                F_RETAINED_LAYER, F_SECURE, F_STICKY, F_TEXT_HELP, F_TEXT_HOVER_OFFSET, F_UNMOUNT,
+                F_SECURE, F_STICKY, F_TEXT_HELP, F_TEXT_HOVER_OFFSET, F_UNMOUNT,
                 classify_node_flags, propagate_secure_flags,
             };
             #[allow(unused_imports)]

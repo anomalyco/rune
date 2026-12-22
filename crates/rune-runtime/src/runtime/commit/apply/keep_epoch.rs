@@ -62,7 +62,7 @@ fn same_node_rare(
         matched, matched_motion, above, above_boundary, portal, span_y_of, resolved_anchor,
         scroll_edges, wheel_scrolls, stick_bottom_stop, scroll_snap, sticky, growth, glide,
         pixel_aspect, aspect_fit, material, native_view, help_icons, help_cut_target,
-        help_cut_rest, help_delay, help_anchor, large_content, data, retained_layer, window_drag, ime_purpose,
+        help_cut_rest, help_delay, help_anchor, large_content, data, window_drag, ime_purpose,
         motion_overflow: _, hover_within_overflow: _, lang_overflow: _, scroll_chrome,
         #[cfg(debug_assertions)]
         scroll_source: _,
@@ -118,11 +118,6 @@ fn same_node_rare(
         && a.help_anchor == *help_anchor
         && opt_box_eq(&a.large_content, large_content)
         && crate::el::data::same_el_data(&a.data, data)
-        && match (&a.retained_layer, retained_layer) {
-            (Some(x), Some(y)) => x.same_bits(y),
-            (None, None) => true,
-            _ => false,
-        }
         && a.window_drag == *window_drag
         && a.ime_purpose == *ime_purpose
         && opt_rc_addr_eq(&a.scroll_chrome, scroll_chrome)

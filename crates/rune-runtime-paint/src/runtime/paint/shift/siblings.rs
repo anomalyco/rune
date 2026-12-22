@@ -100,7 +100,6 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         || slot != 0
         || node_i.sticky.is_some()
         || node_i.scroll.is_some()
-        || node_i.cold.get().is_some_and(|c| c.retained_layer.is_some())
         || (has_sticky && (rt.scroll.sticky_frame.is_ancestor(i) || k.sticky_frame.raw_idx(o) == u16::MAX))
         || rt.paint.row_dy_at(i) != 0.0
         || rt.paint.row_dy_exact_at(i) != 0.0
@@ -219,7 +218,6 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
             || node_next.virtual_list()
             || node_next.scroll.is_some()
             || node_next.sticky.is_some()
-            || node_next.cold.get().is_some_and(|c| c.retained_layer.is_some())
             || (has_sticky && rt.scroll.sticky_frame.is_ancestor(next))
             || rt.paint.row_dy_at(next) != 0.0
             || rt.paint.row_dy_exact_at(next) != 0.0

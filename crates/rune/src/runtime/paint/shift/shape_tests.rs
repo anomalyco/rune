@@ -526,10 +526,6 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
             Some(true),
             "step={step}: scroll viewport must retain HAS_UNBOXED_SHAPE in PaintKeep shift flags"
         );
-        assert!(
-            !strict.tree.has_retained_layer,
-            "step={step}: virtual viewport with HAS_UNBOXED_SHAPE must not arm auto-pose"
-        );
         assert_eq!(strict.paint_keep_mismatches(), 0, "step={step}: strict mismatch");
         assert_matches_fresh(&mut copy, &mut fresh, &format!("unboxed-siblings step={step}"));
         if copy.paint.keep.or_init().last_kept > 0 {
@@ -633,10 +629,6 @@ fn cold_generation_rebuild_introducing_unboxed_shape_blocks_auto_pose_immediatel
         .tree
         .find_slot(|n| n.key.as_deref() == Some("scroll"))
         .unwrap();
-    assert!(
-        !rt.tree.has_retained_layer,
-        "cold-generation rebuild with unboxed shape must not arm auto-pose before shift flags record"
-    );
     assert_eq!(
         rt.paint.keep.or_init().recorded_unboxed_shape(vp_idx, rt.tree.nodes_gen()),
         Some(true),

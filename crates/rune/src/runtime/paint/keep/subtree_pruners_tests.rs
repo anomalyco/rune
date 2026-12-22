@@ -13,7 +13,6 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use super::{SCAN_CLEAN, SCAN_DYNAMIC_EXCL, SCAN_KEEP, SCAN_LIFTED_EXCL};
-use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
 use crate::render::Instance;
 use crate::{
     Color, Cx, Cycle, DotCycle, DotCycleDot, El, Env, GrowthSpec, LoopSpec, Runtime, ScrollSpec,
@@ -44,7 +43,7 @@ fn sticky_tail_box(vp_key: &str, h: f32) -> El {
 }
 
 #[test]
-fn offscreen_subtree_skip_fires_with_unrelated_sticky_loop_and_retained_layer() {
+fn offscreen_subtree_skip_fires_with_unrelated_sticky_and_loop() {
     let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     #[derive(Clone)]
     struct State {
@@ -81,8 +80,7 @@ fn offscreen_subtree_skip_fires_with_unrelated_sticky_loop_and_retained_layer() 
                     .child(
                         el().key("other-retained")
                             .size(16.0, 16.0)
-                            .fill(rgb(0.30, 0.20, 0.40))
-                            .retained_layer(RetainedLayerSpec::new(RetainedLayerId(9101))),
+                            .fill(rgb(0.30, 0.20, 0.40)),
                     ),
             )
             .child(
@@ -179,7 +177,7 @@ fn offscreen_subtree_skip_fires_with_unrelated_sticky_loop_and_retained_layer() 
         skips
             .iter()
             .any(|&(s, e)| s == off_plain && e == off_plain_child + 1),
-        "plain offscreen subtree must skip even with sticky/loop/retained elsewhere; got {skips:?}",
+        "plain offscreen subtree must skip even with sticky/loop elsewhere; got {skips:?}",
     );
     for (name, idx) in [
         ("off-sticky-wrap", off_sticky_wrap),

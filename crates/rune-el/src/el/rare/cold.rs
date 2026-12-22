@@ -429,7 +429,7 @@ impl Empty for ElRare {
         virtual_selection_skip_eager: false, virtual_overscan: None, virtual_keep_mounted_up_to: 0, virtual_fill: crate::el::VirtualFill::Budgeted, virtual_row_heights: None,
         virtual_row_heights_version: None, virtual_row_estimates: None,
         virtual_row_estimates_version: None, virtual_row_set_pos: None, virtual_row_labels: None,
-        virtual_sticky_headers: None, virtual_visible_inset: None, virtual_items: None, retained: None, retained_layer: None,
+        virtual_sticky_headers: None, virtual_visible_inset: None, virtual_items: None, retained: None,
         expanded_memo: None, memo_identity: None, virtual_flat: VirtualFlat::None, glide: None,
         help_icons: Vec::new(), help_cut_target: None, help_cut_rest: 0, help_delay: None,
         help_anchor: None, large_content: None, material: None, native_view: None, aspect_fit: 0.0, list_disc: None,

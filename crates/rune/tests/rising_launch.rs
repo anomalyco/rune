@@ -286,26 +286,18 @@ fn wheel_takeover_clips_both_flights_to_the_list() {
 // A negative distance adds a matching reverse gesture after the pull.
 fn follow_up(gap: usize, leading: f32, wheel: Option<(usize, f32)>, height: f32) {
     use rune::{Color, Env, GrowthSpec, Runtime, ScrollGlide, ScrollSpec, col, el, text};
-    let mut rt = Runtime::new((0usize, leading, height, wheel.is_some() && gap == 5), |(n, _, height, retained), _: &mut rune::Cx<(usize, f32, f32, bool)>| {
+    let mut rt = Runtime::new((0usize, leading, height), |(n, _, height), _: &mut rune::Cx<(usize, f32, f32)>| {
         let rows = col().key("rows").w_full().growth(GrowthSpec::default())
             .virtual_rows(*n + 2, *height + 4.0,
-                |(n, _, _, _): &(usize, f32, f32, bool), j| if j > *n { "tail".into() } else { ["leading", "first", "second"][j].into() },
-                |(n, h, height, _): &(usize, f32, f32, bool), j| {
+                |(n, _, _): &(usize, f32, f32), j| if j > *n { "tail".into() } else { ["leading", "first", "second"][j].into() },
+                |(n, h, height): &(usize, f32, f32), j| {
                     if j == 0 { return el().h(*h); }
                     if j > *n { return el().h(86.0); }
                     let w = if j == 1 { 122.48 } else { 160.05 };
                     col().w_full().h(*height + 4.0).pt(4.0).child(col().key("bubble").w(w).h(*height)
                         .ml(468.0 - w).fill(Color::WHITE).child(text("one")))
                 });
-        let mut list = col().key("list").size(516.0, 555.0).scroll(ScrollSpec { stick_bottom: true }).child(rows);
-        // A retained viewport opens its parent clip for capture. The moving
-        // bubble must still be clipped to the visible list after takeoff.
-        if *retained {
-            use rune::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
-            list = list.retained_layer(RetainedLayerSpec::new(RetainedLayerId(1)).with_scroll(
-                ScrollConfig::vertical(PopulatedRange::vertical(0.0, 25000.0), 0.0),
-            ));
-        }
+        let list = col().key("list").size(516.0, 555.0).scroll(ScrollSpec { stick_bottom: true }).child(rows);
         col().size(516.0, 680.0)
             .child(list)
             .child(el().h(8.0))

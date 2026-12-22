@@ -30,7 +30,6 @@ use super::*;
 #[doc(hidden)] pub const F_GROUP_SCALE: u64 = 1 << 25;
 #[doc(hidden)] pub const F_POINTER_MOVE: u64 = 1 << 26;
 #[doc(hidden)] pub const F_NON_PREORDER: u64 = 1 << 27;
-#[doc(hidden)] pub const F_RETAINED_LAYER: u64 = 1 << 28;
 #[doc(hidden)] pub const F_BACKDROP_BOUNDARY: u64 = 1 << 29;
 #[doc(hidden)] pub const F_HOVER_GROUP: u64 = 1 << 30;
 #[doc(hidden)] pub const F_SECURE: u64 = 1 << 31;
@@ -437,9 +436,6 @@ impl FlagSummary {
             }
             if r.looping.is_some() {
                 bits |= F_LOOP;
-            }
-            if r.retained_layer.is_some() {
-                bits |= F_RETAINED_LAYER;
             }
             if let Some(packed) = r.scroll_edges.fade_style.packed_stops() {
                 on_fade_stops(packed);
