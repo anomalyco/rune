@@ -454,6 +454,72 @@ impl ImageAtlas {
         self.mark_page_dirty(page_idx);
     }
 
+    #[inline(never)]
+    pub(super) fn end_overlay_frame_impl(&mut self) {
+        let budgeted = self.gpu_budget_active();
+        if budgeted {
+            self.ensure_budget_indices();
+        }
+        let had_local = !self.touched_slots.is_empty()
+            || !self.touched_pages.is_empty()
+            || self.gpu_pins.has_drawn()
+            || !self.deferred_this_frame.is_empty();
+        if had_local {
+            let Self { slots, touched_slots, shown_slots, .. } = self;
+            let mut shown_set = (touched_slots.len() > 16)
+                .then(|| shown_slots.iter().copied().collect::<rune_core::FxHashSet<_>>());
+            for key in touched_slots.drain(..) {
+                if let Some(slot) = slots.get_mut(&key)
+                    && slot.exposure.is_touched()
+                    && slot.exposure.finish_frame()
+                {
+                    let add = match shown_set.as_mut() {
+                        Some(set) => set.insert(key),
+                        None => !shown_slots.contains(&key),
+                    };
+                    if add {
+                        shown_slots.push(key);
+                    }
+                }
+            }
+            if budgeted {
+                for idx in self.touched_pages.drain(..) {
+                    if let Some(page) = self.pages.get_mut(idx)
+                        && std::mem::take(&mut page.touched)
+                        && !std::mem::replace(&mut page.shown, true)
+                    {
+                        self.shown_pages.push(idx);
+                    }
+                }
+            } else {
+                self.touched_pages.clear();
+                for page in &mut self.pages {
+                    if std::mem::take(&mut page.touched) {
+                        page.shown = true;
+                        self.budget_indices_dirty = true;
+                    }
+                }
+            }
+            for rect in self.deferred_this_frame.drain(..) {
+                if !self.deferred_prev_frame.contains(&rect) {
+                    self.deferred_prev_frame.push(rect);
+                }
+            }
+            self.gpu_pins.merge_drawn_into_shown();
+            self.sync_gauge();
+            if budgeted {
+                self.sync_budget_pages();
+            }
+            #[cfg(test)]
+            if self.slots.len() <= 512 {
+                self.slots.check_live_slots(&self.pages);
+            }
+        }
+        if budgeted {
+            crate::residency::merge_atlas_frame(self.atlas_id, self.gpu_device_key.is_some());
+        }
+    }
+
     pub(super) fn finish_gpu_pins(&mut self) {
         if self.gpu_pins.is_empty() {
             return;

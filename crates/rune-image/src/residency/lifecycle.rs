@@ -283,11 +283,22 @@ pub fn finish_atlas_frame(atlas_id: u64, defer_unpin_until_submit: bool) -> EndF
         // Enforce BEFORE clearing `drawn_this_frame` so anything drawn in this frame is strictly
         // protected from eviction on this frame's `end_frame`.
         let excess = c.enforce_locked(None, &mut actions);
-        c.finish_frame_lists(atlas_id, defer_unpin_until_submit);
+        c.finish_frame_lists(atlas_id, defer_unpin_until_submit, true);
         excess
     };
     run_actions(actions);
     EndFrameBudgetPlan { excess_tail_bytes }
+}
+
+/// Merges `atlas_id`'s `drawn_this_frame` heads into `shown_last_frame` (and `pinned_for_submit`
+/// when `defer_unpin_until_submit` is true) without clearing previously shown heads or running
+/// budget enforcement.
+pub(crate) fn merge_atlas_frame(atlas_id: u64, defer_unpin_until_submit: bool) {
+    if !gpu_budget_active() {
+        return;
+    }
+    let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+    c.finish_frame_lists(atlas_id, defer_unpin_until_submit, false);
 }
 
 /// Pins heads shown in `atlas_id`'s latest finished frame until GPU submission finishes so

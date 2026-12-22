@@ -719,4 +719,65 @@ mod gpu_pin_tests {
         assert_eq!(slot.pin_count_for_device(DEV_B), 0);
         assert_eq!(up_b.take_unpinned(), vec![ptr]);
     }
+
+    #[test]
+    fn end_overlay_frame_preserves_and_merges_gpu_pins_without_unpinning() {
+        const DEV_KEY: u64 = 0x11536_01;
+        let _scope = crate::gpu_upload::test_scope::enter();
+        let uploader = RecordingUploader::new(DEV_KEY);
+        let _guard = UploaderGuard(Arc::clone(&uploader));
+        assert!(register_gpu_uploader_no_flush(
+            Arc::downgrade(&uploader) as Weak<dyn GpuImageUploader>,
+        ));
+
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let (img0, id0, slot0) = make_standalone_image(&cache, 11);
+        let (img1, _id1, slot1) = make_standalone_image(&cache, 22);
+
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(Backing::Gpu);
+        atlas.set_gpu_device_key(Some(DEV_KEY));
+
+        assert!(atlas.place(img0.pixels(), [520.0, 64.0]).is_none());
+        let alive = Arc::new(AtomicBool::new(true));
+        for payload in uploader.take_enqueued() {
+            if payload.id == id0 {
+                assert!(payload.publish(DEV_KEY, Arc::downgrade(&alive), Arc::new(1u8)).is_some());
+            }
+        }
+        assert!(atlas.place(img0.pixels(), [520.0, 64.0]).is_some());
+        atlas.end_frame();
+        assert_eq!(slot0.pin_count_for_device(DEV_KEY), 1);
+        assert!(uploader.take_unpinned().is_empty());
+
+        for _ in 0..95 {
+            atlas.end_overlay_frame();
+        }
+        assert!(slot0.is_pinned_for_device(DEV_KEY));
+        assert_eq!(slot0.pin_count_for_device(DEV_KEY), 1);
+        assert!(uploader.take_unpinned().is_empty());
+        assert!(atlas.has_slot(img0.pixels(), 0));
+
+        // Overlay touches a deferred standalone upload (`img1`) and re-touches already-shown `img0`.
+        assert!(atlas.place(img1.pixels(), [520.0, 64.0]).is_none());
+        assert!(atlas.place(img0.pixels(), [520.0, 64.0]).is_some());
+        atlas.end_overlay_frame();
+        assert!(!atlas.gpu_pins.has_drawn());
+        assert_eq!(slot0.pin_count_for_device(DEV_KEY), 1);
+        assert_eq!(slot1.pin_count_for_device(DEV_KEY), 1);
+        assert!(uploader.take_unpinned().is_empty());
+
+        // Visible rest keeps both the settled on-screen slot and the live deferred overlay pin.
+        atlas.rest();
+        assert_eq!(slot0.pin_count_for_device(DEV_KEY), 1);
+        assert_eq!(slot1.pin_count_for_device(DEV_KEY), 1);
+        assert!(uploader.take_unpinned().is_empty());
+
+        // Next full frame without `img1` releases `slot1` while keeping `slot0` pinned.
+        assert!(atlas.place(img0.pixels(), [520.0, 64.0]).is_some());
+        atlas.end_frame();
+        assert_eq!(slot0.pin_count_for_device(DEV_KEY), 1);
+        assert_eq!(slot1.pin_count_for_device(DEV_KEY), 0);
+        assert_eq!(uploader.take_unpinned(), vec![Arc::as_ptr(&slot1) as usize]);
+    }
 }

@@ -403,7 +403,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             || !self.edit.input_scroll.is_empty() || !self.scroll.requests.is_empty()
             || self.motion.growth_active() || self.scene.store().has_pending_sets()
             || !self.images.all_shown_current() || self.virtual_viewport_uncovered()
-            || self.text.has_pending_smoothing_change() || self.help_changes() || self.has_visible_help()
+            || self.text.has_pending_smoothing_change() || self.has_dirty_shape_for_mode() || self.help_changes() || self.has_visible_help()
             || non_spatial_scroll_mix(&self.scroll.scrolls, &self.paint.spatial.entries) != stamp.non_spatial_scroll_mix
             || self.compute_idle_paint_stamp_with_scroll_mix(Some(0)) != stamp.idle_base
         {

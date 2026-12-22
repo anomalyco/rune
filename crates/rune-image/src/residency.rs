@@ -26,9 +26,9 @@ pub use lifecycle::{
     unpin_atlas_after_submit, unregister_device_tail_page,
 };
 pub(crate) use lifecycle::{
-    can_retain_undrawn_head, current_event_seq, drain_events_since, migrate_scope,
-    on_source_dropped, resident_bytes_for_atlas, sync_atlas_pages, touch_warm_source,
-    unregister_atlas,
+    can_retain_undrawn_head, current_event_seq, drain_events_since, merge_atlas_frame,
+    migrate_scope, on_source_dropped, resident_bytes_for_atlas, sync_atlas_pages,
+    touch_warm_source, unregister_atlas,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use lifecycle::{
@@ -387,9 +387,9 @@ impl BudgetCoordinator {
         self.note_drawn_slot(slot, key, atlas_id);
     }
 
-    fn finish_frame_lists(&mut self, atlas_id: u64, defer_unpin_until_submit: bool) {
+    fn finish_frame_lists(&mut self, atlas_id: u64, defer_unpin_until_submit: bool, clear_shown: bool) {
         let Self { heads, atlas_drawn, atlas_shown, atlas_pinned, .. } = self;
-        if let Some(old_shown) = atlas_shown.get_mut(&atlas_id) {
+        if clear_shown && let Some(old_shown) = atlas_shown.get_mut(&atlas_id) {
             for key in old_shown.drain(..) {
                 // Keep membership for heads redrawn this frame so a 2-window shared head does not
                 // demote `Many -> One` and immediately reallocate `Box<Vec<u64>>` below.
@@ -417,10 +417,12 @@ impl BudgetCoordinator {
             if let Some(rec) = heads.get_mut(&key)
                 && rec.drawn_this_frame.remove(atlas_id)
             {
-                rec.shown_last_frame.insert(atlas_id);
-                shown.push(key);
-                if let Some(list) = pinned.as_mut() {
-                    rec.pinned_for_submit.insert(atlas_id);
+                if rec.shown_last_frame.insert(atlas_id) || clear_shown {
+                    shown.push(key);
+                }
+                if let Some(list) = pinned.as_mut()
+                    && (rec.pinned_for_submit.insert(atlas_id) || clear_shown)
+                {
                     list.push(key);
                 }
             }

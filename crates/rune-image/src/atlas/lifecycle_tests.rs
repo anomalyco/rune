@@ -219,3 +219,220 @@ fn restore_gpu_only_if_generation_ignores_stale_generation_and_wrong_state() {
     assert_eq!(px.signature().1, next_gen);
     assert_eq!(&px.rgba()[..4], &replaced);
 }
+#[test]
+fn end_overlay_frame_preserves_shelf_overflow_and_standalone_past_grace_and_rest() {
+    use crate::atlas::{IMAGE_ATLAS_MAX_PAGES, UNSHOWN_GRACE_FRAMES};
+    use crate::{ColorGamut, Decoded, Mip, MipChain};
+
+    let shared_page: Arc<[u8]> = Arc::from(vec![77u8; (IMAGE_ATLAS_SIZE as usize) * (IMAGE_ATLAS_SIZE as usize) * 4]);
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+
+    let mut pages_px = Vec::with_capacity(IMAGE_ATLAS_MAX_PAGES + 1);
+    for _ in 0..=IMAGE_ATLAS_MAX_PAGES {
+        let px = Pixels::new();
+        px.set_shared(IMAGE_ATLAS_SIZE, IMAGE_ATLAS_SIZE, Arc::clone(&shared_page));
+        let _ = atlas.place(&px, [IMAGE_ATLAS_SIZE as f32; 2]).expect("place shelf page");
+        pages_px.push(px);
+    }
+    let shelf_check = &pages_px[0];
+    let p_check_page = atlas.slots.get(&(shelf_check.id, 0)).expect("page-0 shelf slot").page;
+    assert_eq!(p_check_page, 0);
+    let overflow_px = pages_px.last().expect("overflow shelf pixel");
+    let overflow_page = atlas.slots.get(&(overflow_px.id, 0)).expect("overflow slot").page;
+    assert!(overflow_page >= IMAGE_ATLAS_MAX_PAGES, "expected overflow shelf page, got {overflow_page}");
+
+    let standalone_px = Pixels::new();
+    let mip0 = Mip {
+        width: 520,
+        height: 64,
+        pixels: vec![99u8; 520 * 64 * 4].into_boxed_slice(),
+    };
+    standalone_px.store_mips(Arc::new(Decoded {
+        mips: MipChain::from_mip0(mip0),
+        blocks: None,
+        motion: None,
+        intrinsic: None,
+        gamut: ColorGamut::Srgb,
+        opaque: true,
+    }));
+    let p_standalone = atlas.place(&standalone_px, [520.0, 64.0]).expect("place standalone");
+    assert!(atlas.pages[p_standalone.page].is_standalone_image());
+
+    atlas.end_frame();
+    let frame0 = atlas.frame;
+    assert!(atlas.pages[p_check_page].shown && !atlas.pages[p_check_page].touched);
+    assert!(atlas.pages[overflow_page].shown && !atlas.pages[overflow_page].touched);
+    assert!(atlas.pages[p_standalone.page].shown && !atlas.pages[p_standalone.page].touched);
+    assert!(atlas.all_shown_current());
+
+    for _ in 0..=UNSHOWN_GRACE_FRAMES + 5 {
+        atlas.end_overlay_frame();
+    }
+    assert_eq!(atlas.frame, frame0, "end_overlay_frame must not advance frame counter");
+    assert!(atlas.has_slot(shelf_check, 0));
+    assert!(atlas.has_slot(overflow_px, 0));
+    assert!(atlas.has_slot(&standalone_px, 0));
+    assert!(atlas.pages[p_check_page].shown && atlas.pages[overflow_page].shown);
+    assert!(atlas.pages[p_standalone.page].shown);
+    assert!(atlas.all_shown_current());
+
+    atlas.rest();
+    assert!(atlas.has_slot(shelf_check, 0), "rest() must keep settled shelf slot");
+    assert!(atlas.has_slot(overflow_px, 0), "rest() must keep settled overflow shelf slot");
+    assert!(atlas.has_slot(&standalone_px, 0), "rest() must keep settled standalone slot");
+
+    // Mutating a previously shown slot must still invalidate `all_shown_current()`.
+    shelf_check.set(16, 16, [200, 10, 30, 255].repeat(16 * 16));
+    assert!(!atlas.all_shown_current(), "shown_slots must stay populated after end_overlay_frame()");
+}
+
+#[test]
+fn end_overlay_frame_settles_new_retouched_cold_and_deduplicates_shown_and_deferred() {
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Cpu);
+
+    let main_px = make_px(16, 16, [10, 20, 30, 255]);
+    let cold_px = make_px(16, 16, [40, 50, 60, 255]);
+    let prev_mid = make_px(32, 32, [70, 80, 90, 255]);
+    assert!(atlas.place(&main_px, [16.0; 2]).is_some());
+    assert!(atlas.place(&cold_px, [16.0; 2]).is_some());
+    atlas.end_frame();
+
+    // Frame 1: drop `cold_px` to `Cold`, keep `main_px`, and seed `deferred_prev_frame`.
+    assert!(atlas.place(&main_px, [16.0; 2]).is_some());
+    assert!(atlas.place(&prev_mid, [32.0; 2]).is_some());
+    prev_mid.set(24, 24, [71, 81, 91, 255].repeat(24 * 24));
+    assert!(atlas.place(&prev_mid, [24.0; 2]).is_some());
+    atlas.end_frame();
+    assert!(!atlas.slots.get(&(cold_px.id, 0)).unwrap().exposure.is_shown());
+    assert!(atlas.slots.get(&(main_px.id, 0)).unwrap().exposure.is_shown());
+    assert_eq!(atlas.deferred_prev_frame.len(), 1);
+    let prior_deferred = atlas.deferred_prev_frame[0];
+    let frame0 = atlas.frame;
+
+    // Overlay frame: place a brand-new slot, re-touch `cold_px`, re-touch already-shown `main_px`,
+    // and mid-frame resize `mid_px` (enqueueing a duplicate key in `touched_slots` + deferred rect).
+    let new_px = make_px(16, 16, [100, 110, 120, 255]);
+    let mid_px = make_px(40, 40, [130, 140, 150, 255]);
+    assert!(atlas.place(&new_px, [16.0; 2]).is_some());
+    assert!(atlas.place(&cold_px, [16.0; 2]).is_some());
+    assert!(atlas.place(&main_px, [16.0; 2]).is_some());
+    let mid_old = atlas.place(&mid_px, [40.0; 2]).unwrap();
+    mid_px.set(20, 20, [131, 141, 151, 255].repeat(20 * 20));
+    assert!(atlas.place(&mid_px, [20.0; 2]).is_some());
+    assert!(atlas.touched_slots.iter().filter(|&&k| k == (mid_px.id, 0)).count() >= 2);
+    assert_eq!(atlas.deferred_this_frame.len(), 1);
+
+    atlas.end_overlay_frame();
+    assert_eq!(atlas.frame, frame0);
+    assert!(atlas.touched_slots.is_empty());
+    assert!(atlas.deferred_this_frame.is_empty());
+    assert!(atlas.pages.iter().all(|p| !p.touched));
+    assert_eq!(atlas.deferred_prev_frame.len(), 2);
+    assert!(atlas.deferred_prev_frame.contains(&prior_deferred));
+    assert!(atlas.deferred_prev_frame.contains(&(mid_old.page, mid_old.rect[0], mid_old.rect[1], mid_old.rect[2])));
+
+    for px in [&main_px, &cold_px, &prev_mid, &new_px, &mid_px] {
+        let key = (px.id, 0);
+        assert!(atlas.slots.get(&key).unwrap().exposure.is_shown(), "slot {key:?} must be settled");
+        assert_eq!(
+            atlas.shown_slots.iter().filter(|&&k| k == key).count(),
+            1,
+            "shown_slots must contain {key:?} exactly once",
+        );
+    }
+
+    // Immediate idle rest retains both previously shown and newly settled overlay slots.
+    atlas.rest();
+    for px in [&main_px, &cold_px, &prev_mid, &new_px, &mid_px] {
+        assert!(atlas.has_slot(px, 0));
+    }
+    assert!(atlas.deferred_prev_frame.is_empty());
+
+    // Subsequent full frame touching only `main_px` lets the transient overlay slots evict on rest.
+    assert!(atlas.place(&main_px, [16.0; 2]).is_some());
+    atlas.end_frame();
+    atlas.rest();
+    assert!(atlas.has_slot(&main_px, 0));
+    for px in [&cold_px, &prev_mid, &new_px, &mid_px] {
+        assert!(!atlas.has_slot(px, 0));
+    }
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[test]
+fn end_overlay_frame_preserves_and_merges_budgeted_residency_heads() {
+    use crate::atlas::UNSHOWN_GRACE_FRAMES;
+    use crate::{GpuBudget, HeadState, ImageCache, ImageLimits};
+
+    struct ResetGuard {
+        _scope: crate::gpu_upload::test_scope::ScopeGuard,
+    }
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            crate::reset_residency_for_test();
+        }
+    }
+
+    let _guard = ResetGuard { _scope: crate::gpu_upload::test_scope::enter() };
+    crate::reset_residency_for_test();
+    const DEV_KEY: u64 = 0x11536_b1;
+    const HEAD_BYTES: u64 = 192 * 192 * 4;
+    ImageCache::set_gpu_budget(Some(GpuBudget { resident: 4 * HEAD_BYTES, volatile: 0 }));
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let load = |rgba: [u8; 4]| {
+        let png = crate::test_fixtures::encode_png_solid(192, 192, rgba);
+        let img = cache.load_with_limits(png, ImageLimits::new().with_gpu_only(true).with_mips(false));
+        assert_eq!(img.wait(), Ok([192, 192]));
+        img
+    };
+    let img_main = load([20, 140, 220, 255]);
+    let img_overlay = load([220, 90, 40, 255]);
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    atlas.set_gpu_device_key(Some(DEV_KEY));
+    let scope = atlas.budget_scope();
+
+    let p_main = atlas.place(img_main.pixels(), [192.0; 2]).expect("place img_main");
+    atlas.end_frame();
+    crate::unpin_atlas_after_submit(atlas.atlas_id());
+    let frame0 = atlas.frame;
+
+    for _ in 0..=UNSHOWN_GRACE_FRAMES + 5 {
+        atlas.end_overlay_frame();
+    }
+    assert_eq!(atlas.frame, frame0);
+    assert!(atlas.has_slot(img_main.pixels(), 0));
+    assert_eq!(crate::head_state_for_test(img_main.pixels().id), Some(HeadState::Resident));
+    let (shown0, pinned0) =
+        crate::residency::shown_and_pinned_sets_for_test(scope, img_main.pixels().id).expect("tracked main");
+    assert_eq!((shown0.1, pinned0.1), (1, 0));
+    assert!(atlas.all_shown_current());
+
+    // Overlay touches both a new head (`img_overlay`) and the already-shown `img_main`.
+    let p_overlay = atlas.place(img_overlay.pixels(), [192.0; 2]).expect("place img_overlay");
+    assert!(atlas.place(img_main.pixels(), [192.0; 2]).is_some());
+    atlas.end_overlay_frame();
+    assert!(atlas.touched_slots.is_empty());
+    assert!(atlas.touched_pages.is_empty());
+    assert_eq!(atlas.shown_pages.iter().filter(|&&p| p == p_main.page).count(), 1);
+    assert_eq!(atlas.shown_pages.iter().filter(|&&p| p == p_overlay.page).count(), 1);
+    assert_eq!(atlas.shown_slots.iter().filter(|&&k| k == (img_main.pixels().id, 0)).count(), 1);
+    assert_eq!(atlas.shown_slots.iter().filter(|&&k| k == (img_overlay.pixels().id, 0)).count(), 1);
+    let (shown_m, pinned_m) =
+        crate::residency::shown_and_pinned_sets_for_test(scope, img_main.pixels().id).expect("main after overlay");
+    let (shown_o, pinned_o) =
+        crate::residency::shown_and_pinned_sets_for_test(scope, img_overlay.pixels().id).expect("overlay after overlay");
+    assert_eq!((shown_m.1, pinned_m.1), (1, 1));
+    assert_eq!((shown_o.1, pinned_o.1), (1, 1));
+
+    crate::unpin_atlas_after_submit(atlas.atlas_id());
+    atlas.rest();
+    assert_eq!(crate::head_state_for_test(img_main.pixels().id), Some(HeadState::Resident));
+    assert_eq!(crate::head_state_for_test(img_overlay.pixels().id), Some(HeadState::Resident));
+    assert!(atlas.has_slot(img_main.pixels(), 0));
+    assert!(atlas.has_slot(img_overlay.pixels(), 0));
+}

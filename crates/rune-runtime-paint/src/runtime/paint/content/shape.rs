@@ -216,6 +216,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             was
         });
         self.paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
+        self.paint.spatial.pure_scroll_stamp = None;
         // Preserve `PaintKeep` reuse across the Hold -> Live fallback `build()`. If the Hold pass
         // mutated interaction tracks or landed off-screen virtual entrances, present those scene
         // deltas and record them in `PaintKeep::moved` before advancing `keep.frame` so only
@@ -231,6 +232,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
         self.paint.keep.or_insert().frame_misses = 0;
         self.paint.keep.or_insert().frame_unshifted_hits = 0;
         self.paint.keep.or_insert().record_double_build_shape();
+        let prev_build_gen = self.tree.build_gen;
         let build_anim = self.build();
         if !self.motion.flights().is_empty() {
             let _ = self.paint.draw_text_flights(
@@ -252,7 +254,11 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             if let Some(fast) = self.paint.fast.get_mut() { fast.invalidate_upload_prefix(); }
         }
         self.note_atlas_miss_recovery();
-        self.images.end_frame();
+        if self.tree.build_gen != prev_build_gen {
+            self.images.end_frame();
+        } else {
+            self.images.end_overlay_frame();
+        }
         self.motion.or_non_text_fill_animating(build_anim);
         if was_idle && self.motion.flights().is_empty() {
             let sources = self.motion.anim_sources();

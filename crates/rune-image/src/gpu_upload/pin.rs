@@ -163,6 +163,11 @@ impl GpuPinSet {
         self.drawn.is_empty() && self.shown.is_empty()
     }
 
+    #[inline]
+    pub(crate) fn has_drawn(&self) -> bool {
+        !self.drawn.is_empty()
+    }
+
     /// Whether any currently tracked pin is waiting on a deferred upload/reload without an
     /// allocated atlas page.
     #[inline]
@@ -257,6 +262,22 @@ impl GpuPinSet {
         }
         std::mem::swap(&mut self.shown, &mut self.drawn);
         unpinned
+    }
+
+    /// Promotes `drawn` into `shown` without unpinning entries already in `shown`.
+    pub(crate) fn merge_drawn_into_shown(&mut self) {
+        if self.drawn.is_empty() {
+            return;
+        }
+        if self.shown.is_empty() {
+            std::mem::swap(&mut self.shown, &mut self.drawn);
+            return;
+        }
+        self.shown.reserve(self.drawn.len());
+        for (key, entry) in self.drawn.drain() {
+            debug_assert!(!self.shown.contains_key(&key), "GpuPinSet::drawn and shown must stay disjoint");
+            self.shown.insert(key, entry);
+        }
     }
 
     /// Unpins every currently held slot across both generations and clears pending replacement
