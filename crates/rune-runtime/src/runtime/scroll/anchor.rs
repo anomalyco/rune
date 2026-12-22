@@ -36,9 +36,18 @@ impl requests::ScrollTables {
     /// (a hold would stop a fling or a glide where it is), and not already holding a row or
     /// revealing one.
     #[doc(hidden)] pub fn anchor_holds(&self, nodes: &[Node], s: usize) -> bool {
-        let path = &nodes[s].path;
-        if self.requests.owns(path) { return false; }
-        self.scrolls.get(&nodes[s].id).is_some_and(|st| {
+        self.anchor_holds_node(&nodes[s])
+    }
+
+    /// `TreeState` counterpart of [`Self::anchor_holds`].
+    #[inline]
+    #[doc(hidden)] pub fn anchor_holds_tree(&self, tree: &types::TreeState, s: usize) -> bool {
+        self.anchor_holds_node(tree.node(s))
+    }
+
+    fn anchor_holds_node(&self, n: &Node) -> bool {
+        if self.requests.owns(&n.path) { return false; }
+        self.scrolls.get(&n.id).is_some_and(|st| {
             st.offset > 0.5 && !st.pinned() && !st.scrolling() && !st.direct() && st.coast() == 0.0 && !st.coast_elastic[1] && st.glide().is_none()
         })
     }
@@ -157,7 +166,7 @@ impl RuntimeCore {
                 if !n.scroll_edges.viewport_anchor() || n.scroll_edges.no_anchor || !n.scroll_axes.y() {
                     continue;
                 }
-                if !self.scroll.anchor_holds(&self.tree.nodes, s) {
+                if !self.scroll.anchor_holds_tree(&self.tree, s) {
                     continue;
                 }
                 if scope_retained
@@ -231,7 +240,7 @@ impl RuntimeCore {
                 if !n.scroll_edges.viewport_anchor()
                     || n.scroll_edges.no_anchor
                     || !n.scroll_axes.y()
-                    || !self.scroll.anchor_holds(&self.tree.nodes, s)
+                    || !self.scroll.anchor_holds_tree(&self.tree, s)
                 {
                     continue;
                 }

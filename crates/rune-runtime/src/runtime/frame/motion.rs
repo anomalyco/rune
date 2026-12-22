@@ -30,9 +30,7 @@ impl RuntimeCore {
     #[cfg(feature = "frame-profile")]
     #[doc(hidden)] pub fn fp_loops(&self) -> Vec<String> {
         self.tree
-            .nodes
-            .iter()
-            .enumerate()
+            .walk_nodes()
             .filter(|(i, n)| {
                 n.looping.is_some()
                     && self.paint.was_seen(*i, false)
@@ -310,7 +308,7 @@ impl RuntimeCore {
         let prefix_present = !self.tree.has_portal
             && (scratch.prefix_present_scene_gen == Some((nodes_gen, gen_before))
                 || (scratch.last_apply_scene_gen == Some(gen_before)
-                    && scratch.prev_summary.matches(nodes_gen, present_len, nodes_len, self.tree.nodes.as_ptr() as usize)));
+                    && scratch.prev_summary.matches(nodes_gen, present_len, nodes_len, self.tree.storage_ptr())));
         self.end_unseen_exits();
         let out = self.scene.frame();
         let (out_animating, exited) = (out.animating, !out.exited.is_empty());
@@ -731,7 +729,7 @@ impl RuntimeCore {
             scene,
             ..
         } = self;
-        let key_index = tree.key_index_for(&tree.nodes, commit.commit_gen());
+        let key_index = tree.key_index_at(commit.commit_gen());
         paint.update_layer_paint_order(
             tree,
             key_index,

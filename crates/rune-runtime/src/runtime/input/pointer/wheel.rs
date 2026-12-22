@@ -159,9 +159,7 @@ impl RuntimeCore {
             let scope = &self.tree.node(a).path;
             if let Some(i) = self
                 .tree
-                .nodes
-                .iter()
-                .position(|n| n.named(key) && within(&n.path, scope))
+                .find_slot(|n| n.named(key) && within(&n.path, scope))
             {
                 return (!self.subtree_exiting(i) && self.allowed(i)).then_some(i);
             }

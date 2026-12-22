@@ -285,8 +285,8 @@ impl RuntimeCore {
                                 }));
                             }
                             steps += 1;
-                            if steps >= self.tree.nodes.len() { break; }
-                            let Some(pi) = step_up(&self.tree.nodes, j) else { break };
+                            if steps >= self.tree.live_len() { break; }
+                            let Some(pi) = anchor::step_up_tree(&self.tree, j) else { break };
                             let p = self.tree.node(pi);
                             disabled |= p.a11y.disabled || p.focus.disabled;
                             moving |= animating(p.id)
@@ -387,7 +387,7 @@ impl RuntimeCore {
                             inset: self.node_inset(n),
                             margin: layout_info.0,
                             layout: layout_info.1,
-                            memo: inspect::innermost_memo(&self.tree.nodes, i),
+                            memo: inspect::innermost_memo(&self.tree, i),
                             text_size,
                             wrap: n.text().is_some_and(|t| t.wrap),
                             truncate: n.text().is_some_and(|t| t.truncate || t.truncate_fade || t.max_lines > 0),
@@ -435,7 +435,7 @@ impl RuntimeCore {
                 if self.tree.topo_is_synced() {
                     self.tree.walk_present().chain(self.tree.exiting_slots()).filter_map(build).collect()
                 } else {
-                    (0..self.tree.nodes.len()).filter_map(build).collect()
+                    (0..self.tree.live_len()).filter_map(build).collect()
                 }
             });
         for f in self.motion.flights() {
@@ -583,7 +583,7 @@ impl RuntimeCore {
     /// Presented shadows for every presented node that has at least one, keyed by element path,
     /// for `--tree` JSON.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))] #[doc(hidden)] pub fn presented_shadows_by_path(&self) -> HashMap<String, Vec<crate::el::Shadow>> {
-        self.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
+        self.tree.walk_nodes().filter_map(|(i, n)| {
             self.scene.presented(n.id)?;
             let shadows = self.presented_shadows_at(i);
             (!shadows.is_empty()).then(|| (n.path.to_string(), shadows))
@@ -594,7 +594,7 @@ impl RuntimeCore {
     /// for each presented node that produced one, keyed by element path, for `--tree` JSON.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))] #[doc(hidden)] pub fn presented_baselines_by_path(&self) -> HashMap<String, f32> {
         let s = self.env.scale;
-        self.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
+        self.tree.walk_nodes().filter_map(|(i, n)| {
             self.scene.presented(n.id)?;
             let mounted = self.commit.layout.mounted_node_index(n.id.0) == Some(i);
             let local_b = mounted
@@ -621,7 +621,7 @@ impl RuntimeCore {
     #[doc(hidden)]
     pub fn presented_ink_bounds_by_path(&self) -> HashMap<String, [f32; 4]> {
         let s = self.env.scale;
-        self.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
+        self.tree.walk_nodes().filter_map(|(i, n)| {
             if self.tree.node_is_secure(i) {
                 return None;
             }
@@ -646,7 +646,7 @@ impl RuntimeCore {
         let store = self.scene.store();
         let shadows = self.presented_shadows_at(i);
         let moving = self.rect_springing(i)
-            || anchor_ancestors(&self.tree.nodes, i).any(|p| {
+            || anchor::anchor_ancestors_tree(&self.tree, i).any(|p| {
                 let id = self.tree.node(p).id;
                 paint_pose_springing(store, id)
                     || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion)

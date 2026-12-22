@@ -80,7 +80,7 @@ impl RuntimeCore {
         let (preserve_focus, keeps) = (self.press_keeps_focus(ti), self.press_keeps_selection(ti));
         let takes_focus = self.allows_press_focus(n)
             && ((n.focus.enabled && !n.focus.preserve_on_press.focus) || (self.takes_focus(n) && !preserve_focus))
-            && !focus::ancestor_disabled(&self.tree.nodes, ti);
+            && !focus::ancestor_disabled_tree(&self.tree, ti);
         let keyed = (!takes_focus && !self.is_selectable(ti) && !preserve_focus).then(|| std::iter::successors(n.parent(), |&p| self.tree.node(p).parent())
             .take_while(|&p| self.allowed(p))
             .find(|&p| (self.tree.node(p).focus.key.is_some() || self.focuses_on_click(p)) && self.can_focus(p) && self.allows_press_focus(self.tree.node(p)))).flatten();

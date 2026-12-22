@@ -1,6 +1,6 @@
 //! Zero-allocation, text-free layout visitor (`RuntimeCore::visit_layout`).
 
-use super::super::{P_BORDER, RuntimeCore, step_up};
+use super::super::{P_BORDER, RuntimeCore, anchor};
 use super::LayoutNode;
 
 impl RuntimeCore {
@@ -137,7 +137,7 @@ impl RuntimeCore {
                 if steps >= limit {
                     break;
                 }
-                let Some(pi) = step_up(&self.tree.nodes, j) else {
+                let Some(pi) = anchor::step_up_tree(&self.tree, j) else {
                     break;
                 };
                 let anc = self.tree.node(pi);

@@ -64,7 +64,7 @@ impl RuntimeCore {
             return;
         }
         let mut ancs = rune_core::SmallVec::<(u64, usize), INLINE_POINTER_MOVE_HITS>::new();
-        for i in focus::ancestor_indices(&self.tree.nodes, Some(top)) {
+        for i in focus::ancestor_indices(&self.tree, Some(top)) {
             let node = self.tree.node(i);
             if node
                 .handlers

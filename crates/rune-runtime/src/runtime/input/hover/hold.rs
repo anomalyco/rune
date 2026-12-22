@@ -350,6 +350,20 @@ pub(super) fn anim_acts_at_target(anim: Anim) -> bool {
     }
 }
 
+/// `TreeState` counterpart of [`sync_within_paths`].
+#[inline]
+#[doc(hidden)] pub fn sync_within_paths_tree(dst: &mut Vec<String>, tree: &types::TreeState, indices: &[usize]) {
+    for (s, &i) in dst.iter_mut().zip(indices) {
+        s.clear();
+        s.push_str(&tree.node(i).path);
+    }
+    if indices.len() < dst.len() {
+        dst.truncate(indices.len());
+    } else {
+        dst.extend(indices[dst.len()..].iter().map(|&i| tree.node(i).path.to_string()));
+    }
+}
+
 #[inline]
 #[doc(hidden)] pub fn hover_scale_anim(curves: Option<(Anim, Anim)>, active: bool) -> Anim {
     match curves {
@@ -517,7 +531,7 @@ impl RuntimeCore {
 
     /// Whether `start` or any of its ancestors belongs to `hover_group_shared(key)`.
     #[doc(hidden)] pub fn ancestor_has_hover_share(&self, start: usize, key: &Rc<str>) -> bool {
-        focus::ancestor_indices(&self.tree.nodes, Some(start)).any(|k| {
+        focus::ancestor_indices(&self.tree, Some(start)).any(|k| {
             self.tree.node(k).vis.cold.get().and_then(|c| c.hover_share.as_ref()) == Some(key)
         })
     }

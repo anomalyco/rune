@@ -383,8 +383,7 @@ impl RuntimeCore {
         press_modals.iter().all(|pm| {
             let layer = scope.layers.iter().find(|l| {
                 self.tree
-                    .nodes
-                    .get(l.index)
+                    .get_node(l.index)
                     .is_some_and(|n| n.path == pm.path)
             });
             let in_subtree = |root: usize| self.node_holds(root, i);
@@ -520,7 +519,7 @@ impl RuntimeCore {
             return true;
         }
         let mut chain = Vec::new();
-        for i in focus::ancestor_indices(&self.tree.nodes, pressed) {
+        for i in focus::ancestor_indices(&self.tree, pressed) {
             let allowed = match press_modals.as_deref() {
                 Some(modals) => self.allowed_at_press(i, modals),
                 None => self.allowed(i),
@@ -532,7 +531,7 @@ impl RuntimeCore {
                 chain.push(i);
             }
         }
-        for i in focus::ancestor_indices(&self.tree.nodes, focused) {
+        for i in focus::ancestor_indices(&self.tree, focused) {
             if !self.allowed(i) || layer_scope.is_some_and(|l| !self.node_inside_layer(i, l)) {
                 break;
             }
@@ -572,7 +571,7 @@ impl RuntimeCore {
             }
         } else if pressed.is_some() && focused.is_some() && pressed != focused {
             // Keep shared ancestors (such as the root) after both focused elements.
-            let shared: Vec<usize> = focus::ancestor_indices(&self.tree.nodes, focused).collect();
+            let shared: Vec<usize> = focus::ancestor_indices(&self.tree, focused).collect();
             rune_core::sort::sort_by_u64_key_stable(&mut chain, |i| {
                 shared.iter().position(|s| s == i).map_or(0, |p| p + 1) as u64
             });

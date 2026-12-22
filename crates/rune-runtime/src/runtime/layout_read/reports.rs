@@ -78,7 +78,7 @@ struct DrawnGate {
         n.id.0.hash(&mut h);
         n.epoch.hash(&mut h);
         if include_target {
-            geom.target(&tree.nodes, i).map(f32::to_bits).hash(&mut h);
+            geom.target_of(n, geom.origin(i)).map(f32::to_bits).hash(&mut h);
             let (w, nh) = geom.size(n); (w.to_bits(), nh.to_bits()).hash(&mut h);
         }
     }
@@ -471,7 +471,7 @@ impl RuntimeCore {
         if memo.len() < self.tree.live_len() {
             memo.resize(self.tree.live_len(), 0);
         }
-        for p in anchor_ancestors(&self.tree.nodes, i) {
+        for p in anchor::anchor_ancestors_tree(&self.tree, i) {
             let cached = memo[p];
             if cached != 0 {
                 if cached == 2 {
@@ -496,7 +496,7 @@ impl RuntimeCore {
             .flights()
             .iter()
             .any(|f| f.lands(&n.path, n.key.as_deref()))
-            || anchor_ancestors(&self.tree.nodes, i).any(|p| self.node_self_springing(p))
+            || anchor::anchor_ancestors_tree(&self.tree, i).any(|p| self.node_self_springing(p))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -551,7 +551,7 @@ impl RuntimeCore {
     }
 
     fn rebuild_layout_scrollports(
-        nodes: &[Node],
+        tree: &types::TreeState,
         scrolls: &HashMap<NodeId, ScrollState>,
         observers: &[usize],
         gate: &mut LayoutGate,
@@ -566,7 +566,7 @@ impl RuntimeCore {
             let mut has_above = false;
             let mut cur = Some(i);
             while let Some(p) = cur {
-                let pn = &nodes[p];
+                let pn = tree.node(p);
                 if pn.above.is_some() {
                     has_above = true;
                 }
@@ -774,7 +774,7 @@ impl RuntimeCore {
             }
         }
         self.commit.set_layout_fired(screen, fired, last);
-        let gate = self.tree.report_gates.layout_gate_mut(screen);
+        let mut gate = std::mem::take(self.tree.report_gates.layout_gate_mut(screen));
         gate.active = true;
         gate.commit_gen = commit_gen;
         gate.nodes_gen = nodes_gen;
@@ -790,7 +790,8 @@ impl RuntimeCore {
         gate.quiet = quiet;
         gate.observer_count = observers.len();
         gate.observer_sig = observer_sig;
-        Self::rebuild_layout_scrollports(&self.tree.nodes, &self.scroll.scrolls, observers, gate);
+        Self::rebuild_layout_scrollports(&self.tree, &self.scroll.scrolls, observers, &mut gate);
+        *self.tree.report_gates.layout_gate_mut(screen) = gate;
         queued
     }
 }

@@ -204,7 +204,7 @@ fn for_each_rev_present_safe_dyn(
         };
         for_each_rev_preorder_dyn(tree, root, visit)
     } else {
-        (0..tree.nodes.len()).rev().any(visit)
+        (0..tree.live_len()).rev().any(visit)
     }
 }
 

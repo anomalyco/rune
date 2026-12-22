@@ -32,7 +32,7 @@ const NONE: u32 = u32::MAX;
 struct NodesId {
     commit: u64,
     len: usize,
-    at: std::ptr::NonNull<Node>,
+    at: std::num::NonZeroUsize,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -43,7 +43,16 @@ impl NodesId {
         NodesId {
             commit,
             len: nodes.len(),
-            at: std::ptr::NonNull::from(nodes).cast::<Node>(),
+            at: std::ptr::NonNull::from(nodes).cast::<Node>().addr(),
+        }
+    }
+
+    fn of_tree(tree: &types::TreeState, commit: u64) -> Self {
+        NodesId {
+            commit,
+            len: tree.live_len(),
+            at: std::num::NonZeroUsize::new(tree.storage_ptr())
+                .unwrap_or(std::num::NonZeroUsize::MIN),
         }
     }
 }
@@ -65,6 +74,13 @@ impl KeyIndex {
         index
     }
 
+    /// An index of `tree`, for lookups that won't come round again.
+    #[doc(hidden)] pub fn of_tree(tree: &types::TreeState) -> Self {
+        let mut index = KeyIndex::default();
+        index.build_tree(tree);
+        index
+    }
+
     /// Before `lookups` lookups in `nodes` (the runtime's current nodes as of `commit`):
     /// builds the index when there are enough of them, or when the last lookups were for the
     /// same nodes.
@@ -77,9 +93,24 @@ impl KeyIndex {
         self.seen = Some(id);
     }
 
+    /// `TreeState` counterpart of [`Self::prepare`].
+    #[doc(hidden)] pub fn prepare_tree(&mut self, tree: &types::TreeState, commit: u64, lookups: usize) {
+        let id = NodesId::of_tree(tree, commit);
+        if self.built != Some(id) && (lookups > SCAN_READS || self.seen == Some(id)) {
+            self.build_tree(tree);
+            self.built = Some(id);
+        }
+        self.seen = Some(id);
+    }
+
     /// The index, when it describes `nodes` as of `commit`.
     #[doc(hidden)] pub fn get(&self, nodes: &[Node], commit: u64) -> Option<&Self> {
         (self.built == Some(NodesId::of(nodes, commit))).then_some(self)
+    }
+
+    /// The index, when it describes `tree` as of `commit`.
+    #[doc(hidden)] pub fn get_tree(&self, tree: &types::TreeState, commit: u64) -> Option<&Self> {
+        (self.built == Some(NodesId::of_tree(tree, commit))).then_some(self)
     }
 
     #[inline]
@@ -130,6 +161,28 @@ impl KeyIndex {
         }
     }
 
+    fn build_tree(&mut self, tree: &types::TreeState) {
+        self.built = None;
+        self.keys.clear();
+        self.next_key.clear();
+        self.next_key.resize(tree.live_len(), NONE);
+        self.marks.clear();
+        self.mark_chain.clear();
+        for i in (0..tree.live_len()).rev() {
+            let n = tree.node(i);
+            if let Some(key) = n.key.as_deref() {
+                self.next_key[i] = self.keys.insert(hash(key), i as u32).unwrap_or(NONE);
+            }
+            let Some(text) = n.text() else { continue };
+            for key in text.cold.highlights.iter().filter_map(|h| h.key.as_deref()) {
+                let first = self.marks.entry(hash(key)).or_insert(NONE);
+                if *first != NONE && self.mark_chain[*first as usize].0 == i as u32 { continue; }
+                self.mark_chain.push((i as u32, *first));
+                *first = (self.mark_chain.len() - 1) as u32;
+            }
+        }
+    }
+
     /// The first node `selector` picks (see [`crate::flight::selects`]).
     #[doc(hidden)] pub fn first(&self, nodes: &[Node], selector: &str) -> Option<usize> {
         self.first_in(nodes, None, selector)
@@ -154,12 +207,43 @@ impl KeyIndex {
         }).min()
     }
 
+    /// `TreeState` counterpart of [`Self::first`].
+    #[doc(hidden)] pub fn first_tree(&self, tree: &types::TreeState, selector: &str) -> Option<usize> {
+        self.first_in_tree(tree, None, selector)
+    }
+
+    /// `TreeState` counterpart of [`Self::first_in`].
+    #[doc(hidden)] pub fn first_in_tree(&self, tree: &types::TreeState, scope: Option<&str>, selector: &str) -> Option<usize> {
+        tails(selector).filter_map(|key| {
+            let mut i = *self.keys.get(&hash(key))?;
+            while i != NONE {
+                let idx = i as usize;
+                let n = tree.node(idx);
+                if crate::flight::selects(selector, &n.path, n.key.as_deref())
+                    && node_in_scope_tree(tree, idx, scope)
+                {
+                    return Some(idx);
+                }
+                i = self.next_key[idx];
+            }
+            None
+        }).min()
+    }
+
     /// The nodes keyed exactly `key`, in order.
     #[doc(hidden)] pub fn keyed<'a>(&'a self, nodes: &'a [Node], key: &'a str) -> impl Iterator<Item = usize> + 'a {
         let first = self.keys.get(&hash(key)).copied().filter(|&i| i != NONE);
         std::iter::successors(first, |&i| Some(self.next_key[i as usize]).filter(|&n| n != NONE))
             .map(|i| i as usize)
             .filter(move |&i| nodes[i].key.as_deref() == Some(key))
+    }
+
+    /// `TreeState` counterpart of [`Self::keyed`].
+    #[doc(hidden)] pub fn keyed_tree<'a>(&'a self, tree: &'a types::TreeState, key: &'a str) -> impl Iterator<Item = usize> + 'a {
+        let first = self.keys.get(&hash(key)).copied().filter(|&i| i != NONE);
+        std::iter::successors(first, |&i| Some(self.next_key[i as usize]).filter(|&n| n != NONE))
+            .map(|i| i as usize)
+            .filter(move |&i| tree.node(i).key.as_deref() == Some(key))
     }
 
     /// Appends candidate node indices holding a highlight `selector` may pick (unsorted, may
@@ -208,7 +292,44 @@ impl KeyIndex {
     })
 }
 
+/// `TreeState` counterpart of [`node_in_scope`].
+#[doc(hidden)] pub fn node_in_scope_tree(tree: &types::TreeState, i: usize, scope: Option<&str>) -> bool {
+    match scope {
+        None => true,
+        Some(scope) => tree.parent_of(i).is_some_and(|p| super::in_scope(&tree.node(p).path, Some(scope))),
+    }
+}
+
+/// `TreeState` counterpart of [`scan_first`].
+#[doc(hidden)] pub fn scan_first_tree(tree: &types::TreeState, selector: &str) -> Option<usize> {
+    scan_first_in_tree(tree, None, selector)
+}
+
+/// `TreeState` counterpart of [`scan_first_in`].
+#[doc(hidden)] pub fn scan_first_in_tree(tree: &types::TreeState, scope: Option<&str>, selector: &str) -> Option<usize> {
+    tree.walk_nodes().find_map(|(i, n)| {
+        (n.key.as_deref().is_some_and(|key| tails(selector).any(|t| t == key))
+            && crate::flight::selects(selector, &n.path, n.key.as_deref())
+            && node_in_scope_tree(tree, i, scope))
+            .then_some(i)
+    })
+}
+
+impl types::TreeState {
+    /// The kept key index when it describes this tree as of `commit`.
+    #[inline]
+    #[doc(hidden)] pub fn key_index_at(&self, commit: u64) -> Option<&KeyIndex> {
+        self.key_index.get_tree(self, commit)
+    }
+}
+
 impl RuntimeCore {
+    /// The kept key index when it describes the current tree at the current commit.
+    #[inline]
+    #[doc(hidden)] pub fn key_index(&self) -> Option<&KeyIndex> {
+        self.tree.key_index_at(self.commit.commit_gen())
+    }
+
     /// The kept index, when `nodes` are the current nodes it describes.
     #[inline]
     #[doc(hidden)] pub fn key_index_for(&self, nodes: &[Node]) -> Option<&KeyIndex> {

@@ -140,7 +140,7 @@ impl RuntimeCore {
                 None
             } else {
                 ModalScope::build_from(
-                    &self.tree.nodes,
+                    &self.tree,
                     nodes_gen,
                     indices.modal_nodes.iter().copied(),
                     self.paint.layer_paint_order(),
@@ -150,7 +150,7 @@ impl RuntimeCore {
             }
         } else {
             ModalScope::build(
-                &self.tree.nodes,
+                &self.tree,
                 nodes_gen,
                 self.paint.layer_paint_order(),
                 |i| self.subtree_exiting(i),
@@ -176,7 +176,7 @@ impl RuntimeCore {
             self.tree.nodes_gen(),
             old_present_len,
             self.tree.live_len(),
-            self.tree.nodes.as_ptr() as usize,
+            self.tree.storage_ptr(),
         );
         #[cfg(any(test, feature = "test-helpers"))]
         if summary_ready {

@@ -587,9 +587,8 @@ impl RuntimeCore {
                 .any(|i| self.tree.node(i).cold.get().is_some_and(|c| !c.data.is_empty()))
         } else {
             self.tree
-                .nodes
-                .iter()
-                .any(|node| node.cold.get().is_some_and(|c| !c.data.is_empty()))
+                .find_slot(|node| node.cold.get().is_some_and(|c| !c.data.is_empty()))
+                .is_some()
         };
         let mut slot = self.hit.pick_grid.borrow_mut();
         let pg = slot.get_or_insert_with(|| Box::new(PickGrid::default()));

@@ -46,7 +46,7 @@ impl RuntimeCore {
         if old_nodes.is_none() && (!self.allowed(i) || self.node_disabled(i)) {
             return None;
         }
-        let local_only = super::super::action::nodes_local_only(&self.tree.nodes, i);
+        let local_only = self.is_node_local_only(i);
         Some((i, k, link.id.clone(), handler, local_only))
     }
 
@@ -85,7 +85,7 @@ impl RuntimeCore {
             return None;
         }
         let [sx, sy] =
-            scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, i);
+            crate::runtime::motion::tracks::scrolling::scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, i);
         let rect = [
             (f64::from(t[0]) + sx) as f32,
             (f64::from(t[1]) + sy) as f32,
@@ -141,7 +141,7 @@ impl RuntimeCore {
                 .find_path(&old_path, |i| old_nodes.is_some() || !self.subtree_exiting(i))
                 .and_then(|i| {
                     let f = self.tree.node(i).text_spec()?.cold.get()?.on_link_focus.clone()?;
-                    Some((f, super::super::action::nodes_local_only(&self.tree.nodes, i)))
+                    Some((f, self.is_node_local_only(i)))
                 })
                 .unwrap_or((old_handler, old_local));
             calls.push((leave_handler, None, None, leave_local));

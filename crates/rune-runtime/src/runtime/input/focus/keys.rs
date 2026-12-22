@@ -28,7 +28,7 @@ impl RuntimeCore {
     /// Whether node `i` is `layer` or inside it.
     #[inline]
     #[doc(hidden)] pub fn node_inside_layer(&self, i: usize, layer: usize) -> bool {
-        path_inside(&self.tree.nodes, i, layer)
+        path_inside(&self.tree, i, layer)
     }
 
     /// Whether the focused element (including a scrolled-out virtual input) is `layer` or inside it.
@@ -45,7 +45,7 @@ impl RuntimeCore {
             || (self.is_active_modal(i)
                 && self.reachable(i)
                 && !self.tree.node(i).focus.disabled
-                && !ancestor_disabled(&self.tree.nodes, i))
+                && !ancestor_disabled_tree(&self.tree, i))
     }
 
     /// `El::on_key_preview` handlers on the focused element's allowed ancestors and the focused
@@ -286,7 +286,7 @@ impl RuntimeCore {
                     std::iter::successors(Some(i), |&p| self.tree.parent_of(p))
                         .find(|&p| self.tree.node(p).scroll.is_some())
                 })
-                .is_some_and(|v| path_inside(&self.tree.nodes, target, v))
+                .is_some_and(|v| path_inside(&self.tree, target, v))
         };
         let reveal_hits_ancestor = |r: &crate::runtime::ScrollReveal| {
             if let Some(scope) = r.scope.as_deref()
@@ -300,7 +300,7 @@ impl RuntimeCore {
             {
                 return std::iter::successors(Some(i), |&p| self.tree.parent_of(p))
                     .find(|&p| self.tree.node(p).scroll.is_some())
-                    .is_some_and(|v| path_inside(&self.tree.nodes, target, v));
+                    .is_some_and(|v| path_inside(&self.tree, target, v));
             }
             // Unmounted virtual row key: treat as targeting `target`'s viewport (already
             // narrowed by `r.scope` above when specified).
@@ -410,7 +410,7 @@ impl RuntimeCore {
         let order = self.tab_order();
         let marks: Vec<(usize, usize)> = self.tree
             .walk_present()
-            .filter(|&i| is_landmark(&self.tree, i) && self.allowed(i) && node_sized(&self.tree.nodes, self.geom(), i) && !self.subtree_exiting(i))
+            .filter(|&i| is_landmark(&self.tree, i) && self.allowed(i) && node_sized_tree(&self.tree, self.geom(), i) && !self.subtree_exiting(i))
             .filter_map(|i| {
                 let first = order
                     .iter()
@@ -421,7 +421,7 @@ impl RuntimeCore {
             })
             .collect();
         if marks.is_empty() { return false; }
-        let here = self.focused_index().and_then(|f| marks.iter().rposition(|&(m, _)| path_inside(&self.tree.nodes, f, m)));
+        let here = self.focused_index().and_then(|f| marks.iter().rposition(|&(m, _)| path_inside(&self.tree, f, m)));
         let next = match here {
             Some(k) if back => (k + marks.len() - 1) % marks.len(),
             Some(k) => (k + 1) % marks.len(),

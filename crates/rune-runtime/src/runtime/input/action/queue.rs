@@ -34,10 +34,14 @@ use crate::time::Instant;
 }
 
 impl RuntimeCore {
-    #[inline]
-    #[track_caller]
-    #[doc(hidden)] pub fn is_node_local_only(&self, i: usize) -> bool {
-        nodes_local_only(&self.tree.nodes, i)
+    #[inline] #[track_caller] #[doc(hidden)] pub fn is_node_local_only(&self, i: usize) -> bool {
+        let n = self.tree.node(i);
+        n.handlers.get().and_then(|h| h.local_only).unwrap_or_else(|| {
+            n.input.as_ref().is_some_and(|inp| inp.local_only)
+                || std::iter::successors(n.parent(), |&p| self.tree.parent_of(p))
+                    .find_map(|k| self.tree.node(k).handlers.get().and_then(|h| h.local_only))
+                    .unwrap_or(false)
+        })
     }
 
     #[doc(hidden)] pub fn path_local_only(&self, path: &str) -> bool {

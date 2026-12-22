@@ -678,7 +678,7 @@ impl RuntimeCore {
     /// A picture sizing a side from its image changed shape (decoded, or a stream resized).
     /// The next commit lays those pictures out at once, whatever else it animates.
     #[doc(hidden)] pub fn pixel_aspect_changed(&mut self) -> bool {
-        for n in &mut self.tree.nodes {
+        self.tree.for_each_node_with_aspect_snap(|n, aspect_snap| {
             if let Some(rare) = n
                 .cold
                 .get_mut_if_some()
@@ -687,11 +687,11 @@ impl RuntimeCore {
             {
                 let now = pixel_ratio(pixels);
                 if now != *ratio {
-                    self.tree.aspect_snap.push(n.id);
+                    aspect_snap.push(n.id);
                 }
                 *ratio = now;
             }
-        }
+        });
         !self.tree.aspect_snap.is_empty()
     }
 }

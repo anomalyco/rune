@@ -51,7 +51,7 @@ impl RuntimeCore {
         let mut groups: Vec<(usize, GroupPick)> = Vec::new();
         for &i in &all {
             match self.focus_group(i) {
-                None => order.push((i, tab_sort_key(&self.tree.nodes, i))),
+                None => order.push((i, tab_sort_key(&self.tree, i))),
                 Some(g) => {
                     let node = self.tree.node(i);
                     let group = self.tree.node(g);
@@ -99,11 +99,11 @@ impl RuntimeCore {
                 let key = if self.tree.node(i).focus.order > 0 {
                     (self.tree.node(i).focus.order, fi)
                 } else {
-                    tab_sort_key(&self.tree.nodes, fi)
+                    tab_sort_key(&self.tree, fi)
                 };
                 (fi, key)
             } else {
-                (i, tab_sort_key(&self.tree.nodes, i))
+                (i, tab_sort_key(&self.tree, i))
             };
             order.push(entry);
         }
@@ -134,7 +134,7 @@ impl RuntimeCore {
         let mut view = None;
         let mut up = self.tree.parent_of(target);
         while let Some(v) = up {
-            if self.tree.node(v).scroll.is_some() && from.is_none_or(|f| !path_inside(&self.tree.nodes, f, v)) {
+            if self.tree.node(v).scroll.is_some() && from.is_none_or(|f| !path_inside(&self.tree, f, v)) {
                 view = Some(v);
             }
             up = self.tree.parent_of(v);
@@ -151,7 +151,7 @@ impl RuntimeCore {
             if !(w > 0.0 || h > 0.0) {
                 return None;
             }
-            let [sx, sy] = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, i);
+            let [sx, sy] = crate::runtime::motion::tracks::scrolling::scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, i);
             Some([(f64::from(t[0]) + sx) as f32, (f64::from(t[1]) + sy) as f32, w, h])
         };
         // Not above (Shift+Tab: not below) each scrolled view from `j` out to `v`.
@@ -207,12 +207,12 @@ impl RuntimeCore {
                 m != g
                     && !(g_present && self.tree.is_exiting(m))
                     && self.locally_focusable(self.tree.node(m))
-                    && path_inside(&self.tree.nodes, m, v)
+                    && path_inside(&self.tree, m, v)
                     && overlaps_view(m)
                     && self.focus_group(m) == Some(g)
                     && self.can_focus(m)
                     && trap_modal.is_none_or(|modal| self.modal_own_member(modal, m))
-                    && layer_scope.is_none_or(|layer| path_inside(&self.tree.nodes, m, layer))
+                    && layer_scope.is_none_or(|layer| path_inside(&self.tree, m, layer))
                     && clamp_scope.is_none_or(|opt| {
                         opt.is_some_and(|scope| m != scope && self.tree.contains_descendant(scope, m))
                     })
@@ -241,7 +241,7 @@ impl RuntimeCore {
             }
             in_view(j).then_some(j)
         };
-        let inside = |j: &usize| path_inside(&self.tree.nodes, *j, v);
+        let inside = |j: &usize| path_inside(&self.tree, *j, v);
         let pick = if back {
             order[..=next]
                 .iter()

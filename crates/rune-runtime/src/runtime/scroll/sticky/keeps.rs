@@ -538,7 +538,7 @@ impl RuntimeCore {
         // viewport again, including growth committed while the collapse is still settling.
         self.scroll.requests.step(requests::EndClamps { shown: |k: &Keep| {
             let Some(i) = self.tree.find_path(&k.path, |_| true) else { return requests::Shown::Unmounted };
-            let Some(s) = vertical_viewport(&self.tree.nodes, i) else { return requests::Shown::Loose };
+            let Some(s) = vertical_viewport_tree(&self.tree, i) else { return requests::Shown::Loose };
             if !self.scroll.scrolls.get(&self.tree.node(s).id).is_some_and(|st| st.pinned()) { return requests::Shown::Free; }
             requests::Shown::Pinned(keep_y_at(&self.paint, self.env.scale, i, s))
         } });

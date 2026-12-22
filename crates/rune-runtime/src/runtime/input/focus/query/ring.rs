@@ -7,7 +7,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn focus_ring_visible(&self, i: usize) -> bool {
         // `Cx::force_focus_rings`: the ring of whichever control owns node `i`.
         if self.commit.defaults.force_focus_rings {
-            return ancestor_indices(&self.tree.nodes, Some(i)).any(|j| self.can_focus(j));
+            return ancestor_indices(&self.tree, Some(i)).any(|j| self.can_focus(j));
         }
         if !self.kbd.focus.keyboard() {
             return false;
@@ -20,7 +20,7 @@ impl RuntimeCore {
     /// an enclosing control's focus.
     #[inline]
     #[doc(hidden)] pub fn focus_ring_owner_focused(&self, i: usize) -> bool {
-        for j in ancestor_indices(&self.tree.nodes, Some(i)) {
+        for j in ancestor_indices(&self.tree, Some(i)) {
             if self.kbd.focus.is(&self.tree.node(j).path) {
                 return true;
             }
@@ -158,7 +158,7 @@ impl RuntimeCore {
             self.commit.commit_gen(),
             self.tree.nodes_gen(),
             self.tree.live_len(),
-            self.tree.nodes.as_ptr() as usize,
+            self.tree.storage_ptr(),
         );
         let mut cache = self.commit.ring_owners.borrow_mut();
         if cache.stamp != Some(stamp) {
@@ -180,7 +180,7 @@ impl RuntimeCore {
 
     /// The nearest node at or above `j` that can take focus.
     fn owner_of(&self, j: usize) -> Option<usize> {
-        ancestor_indices(&self.tree.nodes, Some(j)).find(|&k| self.can_focus(k))
+        ancestor_indices(&self.tree, Some(j)).find(|&k| self.can_focus(k))
     }
 
     /// The view's `Cx::focus_ring`, else AppKit's: 3 points just outside the border box.

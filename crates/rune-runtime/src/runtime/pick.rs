@@ -334,7 +334,7 @@ impl RuntimeCore {
             commits: self.commit.commits,
             commit_gen: self.commit.commit_gen(),
             nodes_gen: tree.nodes_gen(),
-            nodes_ptr: tree.nodes.as_ptr().addr(),
+            nodes_ptr: tree.storage_ptr(),
             nodes_len: total_len,
             present_len,
             exiting_len,
