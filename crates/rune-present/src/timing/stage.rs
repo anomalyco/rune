@@ -82,11 +82,14 @@ impl Drop for GateState {
 pub(super) struct WeakGate(Weak<GateState>);
 
 impl WeakGate {
+    /// Upgrades to a strong `FrameGate` without dropping it inside the caller's lock guard.
+    /// Callers must bind and drop the returned handle strictly outside any mutex so
+    /// `GateState::drop` cannot run while holding a lock.
     #[inline]
-    pub(super) fn state(&self) -> Option<(bool, u64)> {
-        let strong = self.0.upgrade()?;
-        let raw = strong.0.load(Ordering::Acquire);
-        Some(((raw & 1) != 0, raw >> 1))
+    pub(super) fn upgrade(&self) -> Option<FrameGate> {
+        Some(FrameGate {
+            state: self.0.upgrade()?,
+        })
     }
 
     #[inline]
@@ -170,6 +173,14 @@ impl FrameGate {
     #[inline]
     pub fn state(&self) -> (bool, u64) {
         let raw = self.state.0.load(Ordering::Relaxed);
+        ((raw & 1) != 0, raw >> 1)
+    }
+
+    /// Returns `(enabled, epoch)` with acquire ordering so the caller observes all prior
+    /// transitions published by [`Self::set_enabled`].
+    #[inline]
+    pub(super) fn state_acquire(&self) -> (bool, u64) {
+        let raw = self.state.0.load(Ordering::Acquire);
         ((raw & 1) != 0, raw >> 1)
     }
 

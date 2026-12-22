@@ -13,7 +13,7 @@ use std::time::Duration;
 use rune_core::SmallBuf;
 use rune_core::time::Instant;
 
-use crate::timing::stage::{FrameObservation, WeakGate, any_gate_enabled};
+use crate::timing::stage::{FrameGate, FrameObservation, WeakGate, any_gate_enabled};
 
 /// Hard upper bound on queued off-UI-thread pipeline builds waiting to be drained by their
 /// originating observed UI window. Prevents unbounded heap growth if a `FrameGate` stays enabled
@@ -30,19 +30,17 @@ const INLINE_OBSERVERS: usize = 8;
 /// [`SmallBuf`].
 const INLINE_DRAIN: usize = 8;
 
-// Lock policy: `PENDING_BACKGROUND_*.items` is strictly a leaf lock — never lock `OBSERVERS`,
-// lock the other queue, call `WeakGate::state()`, or invoke user callbacks while holding `items`.
-// `OBSERVERS` is acquired only outside `items` (note `WeakGate::state()` upgrades and may drop the
-// final `Arc<GateState>` inside `OBSERVERS`, which triggers `clear_background_*` on `items`, so
-// keeping `items` a leaf avoids both lock-order inversion and `items -> OBSERVERS -> items`
-// self-deadlock). `clear` and `retain_other_observer` always lock `items` unconditionally and bump
-// `invalidation_gen` so `push` retries if an invalidation completed between its off-lock session
-// check and acquiring `items`.
+// Lock policy: both `OBSERVERS` and `PENDING_BACKGROUND_*.items` are strictly leaf locks — never
+// nest them, hold both queue mutexes, invoke user callbacks, or drop an upgraded `FrameGate`
+// (`Arc<GateState>`, whose `Drop` calls `dec_active_gates` -> `clear_background_*`) while holding
+// either mutex. `clear` and `purge_observer` always lock `items` unconditionally and bump
+// `invalidation_gen` so `push` retries if an invalidation completed between its off-lock lookup
+// and acquiring `items`.
 static PENDING_BACKGROUND_BUILDS: BackgroundQueue<PipelineBuildEvent> = BackgroundQueue::new();
 static PENDING_BACKGROUND_PRESENT_WORKERS: BackgroundQueue<PresentWorkerTiming> =
     BackgroundQueue::new();
 static OBSERVER_REGISTER_GEN: AtomicU64 = AtomicU64::new(0);
-static OBSERVERS: Mutex<Vec<(u64, WeakGate)>> = Mutex::new(Vec::new());
+static OBSERVERS: Mutex<Vec<(u64, u64, WeakGate)>> = Mutex::new(Vec::new());
 
 /// Identifies the exact recording session `(observer_id, epoch)` that initiated a pipeline build.
 ///
@@ -183,8 +181,16 @@ pub struct PresentWorkerTiming {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QueuedEvent<T> {
+    session: ObserverSession,
+    reg_id: u64,
+    event: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ObserverState {
     observer_id: u64,
+    reg_id: u64,
     epoch: u64,
     enabled: bool,
 }
@@ -207,10 +213,16 @@ enum SessionVerdict {
 fn classify_session(
     states: &SmallBuf<ObserverState, INLINE_OBSERVERS>,
     session: ObserverSession,
+    reg_id: u64,
 ) -> SessionVerdict {
     let Some(state) = states.iter().find(|s| s.observer_id == session.observer_id) else {
         return SessionVerdict::Stale;
     };
+    // Superseded registration for the same `observer_id` (since `take_for` already verified
+    // `OBSERVER_REGISTER_GEN == snapshot.register_gen`, `reg_id` cannot be newer).
+    if reg_id != state.reg_id {
+        return SessionVerdict::Stale;
+    }
     if session.epoch > state.epoch {
         return SessionVerdict::NewerThanSnapshot;
     }
@@ -222,43 +234,69 @@ fn classify_session(
 }
 
 pub(super) fn register_observer(observer_id: u64, gate: WeakGate) {
-    let mut observers = OBSERVERS.lock().unwrap_or_else(|e| e.into_inner());
-    observers.retain(|(id, g)| *id != observer_id && g.is_alive());
-    observers.push((observer_id, gate));
-    OBSERVER_REGISTER_GEN.fetch_add(1, Ordering::Release);
+    let (reg_id, replaced) = {
+        let mut observers = OBSERVERS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut had_existing = false;
+        observers.retain(|(id, _, g)| {
+            if *id == observer_id { had_existing = true; false } else { g.is_alive() }
+        });
+        let reg_id = OBSERVER_REGISTER_GEN.load(Ordering::Relaxed).wrapping_add(1);
+        observers.push((observer_id, reg_id, gate));
+        OBSERVER_REGISTER_GEN.store(reg_id, Ordering::Release);
+        (reg_id, had_existing)
+    };
+    if replaced {
+        PENDING_BACKGROUND_BUILDS.purge_observer(observer_id, Some(reg_id));
+        PENDING_BACKGROUND_PRESENT_WORKERS.purge_observer(observer_id, Some(reg_id));
+    }
 }
 
 pub(super) fn unregister_observer(observer_id: u64) {
     {
         let mut observers = OBSERVERS.lock().unwrap_or_else(|e| e.into_inner());
-        observers.retain(|(id, g)| *id != observer_id && g.is_alive());
+        observers.retain(|(id, _, g)| *id != observer_id && g.is_alive());
     }
-    PENDING_BACKGROUND_BUILDS.retain_other_observer(observer_id);
-    PENDING_BACKGROUND_PRESENT_WORKERS.retain_other_observer(observer_id);
+    PENDING_BACKGROUND_BUILDS.purge_observer(observer_id, None);
+    PENDING_BACKGROUND_PRESENT_WORKERS.purge_observer(observer_id, None);
+}
+
+fn upgrade_observer_gate(observer_id: u64) -> Option<(u64, FrameGate)> {
+    // Declared before locking `OBSERVERS` so `OBSERVERS` always drops before `FrameGate`.
+    let mut found = None;
+    let mut observers = OBSERVERS.lock().unwrap_or_else(|e| e.into_inner());
+    observers.retain(|(id, reg_id, gate)| {
+        if *id == observer_id && found.is_none() {
+            found = gate.upgrade().map(|strong| (*reg_id, strong));
+            found.is_some()
+        } else {
+            gate.is_alive()
+        }
+    });
+    drop(observers);
+    found
 }
 
 fn snapshot_observer_states() -> ObserverSnapshot {
     if !any_gate_enabled() {
         return ObserverSnapshot::NoneEnabled;
     }
-    let mut observers = OBSERVERS.lock().unwrap_or_else(|e| e.into_inner());
-    let register_gen = OBSERVER_REGISTER_GEN.load(Ordering::Relaxed);
+    // Declared before locking `OBSERVERS` so any final `Arc<GateState>` drop runs outside locks.
+    let mut upgraded: SmallBuf<(u64, u64, FrameGate), INLINE_OBSERVERS> = SmallBuf::new();
+    let register_gen = {
+        let mut observers = OBSERVERS.lock().unwrap_or_else(|e| e.into_inner());
+        let reg_gen = OBSERVER_REGISTER_GEN.load(Ordering::Relaxed);
+        observers.retain(|(id, reg_id, gate)| {
+            if let Some(strong) = gate.upgrade() { upgraded.push((*id, *reg_id, strong)); true }
+            else { false }
+        });
+        reg_gen
+    };
     let mut states = SmallBuf::new();
-    observers.retain(|(id, gate)| match gate.state() {
-        Some((enabled, epoch)) => {
-            states.push(ObserverState {
-                observer_id: *id,
-                epoch,
-                enabled,
-            });
-            true
-        }
-        None => false,
-    });
-    ObserverSnapshot::Live {
-        states,
-        register_gen,
+    for (observer_id, reg_id, gate) in upgraded {
+        let (enabled, epoch) = gate.state_acquire();
+        states.push(ObserverState { observer_id, reg_id, epoch, enabled });
     }
+    ObserverSnapshot::Live { states, register_gen }
 }
 
 /// Resolves the active [`ObserverSession`] for a background pipeline build.
@@ -272,17 +310,11 @@ pub fn active_observer_session(preferred_observer_id: Option<u64>) -> Option<Obs
     if !any_gate_enabled() {
         return None;
     }
-    let mut observers = OBSERVERS.lock().unwrap_or_else(|e| e.into_inner());
-    observers.retain(|(_, g)| g.is_alive());
-    observers.iter().find_map(|(obs_id, gate)| {
-        if *obs_id != id {
-            return None;
-        }
-        let (enabled, epoch) = gate.state()?;
-        enabled.then_some(ObserverSession {
-            observer_id: id,
-            epoch,
-        })
+    let (_, gate) = upgrade_observer_gate(id)?;
+    let (enabled, epoch) = gate.state_acquire();
+    enabled.then_some(ObserverSession {
+        observer_id: id,
+        epoch,
     })
 }
 
@@ -292,20 +324,19 @@ pub fn is_observer_session_active(session: ObserverSession) -> bool {
     if !any_gate_enabled() {
         return false;
     }
-    let mut observers = OBSERVERS.lock().unwrap_or_else(|e| e.into_inner());
-    observers.retain(|(_, g)| g.is_alive());
-    observers.iter().any(|(id, gate)| {
-        *id == session.observer_id && gate.state() == Some((true, session.epoch))
-    })
+    let Some((_, gate)) = upgrade_observer_gate(session.observer_id) else {
+        return false;
+    };
+    gate.state_acquire() == (true, session.epoch)
 }
 
 struct BackgroundQueue<T> {
     count: AtomicUsize,
-    /// Monotonic counter incremented under `items` on every `clear` and `retain_other_observer`
-    /// call (even when empty) so `push` can validate `session` outside `items` and retry if an
-    /// invalidation raced before `items` was locked.
+    /// Monotonic counter incremented under `items` on every `clear` and `purge_observer` call
+    /// (even when empty) and on `NoneEnabled` prunes so `push` can validate `session` outside
+    /// `items` and retry if an invalidation raced before `items` was locked.
     invalidation_gen: AtomicU64,
-    items: Mutex<VecDeque<(ObserverSession, T)>>,
+    items: Mutex<VecDeque<QueuedEvent<T>>>,
 }
 
 impl<T> BackgroundQueue<T> {
@@ -322,47 +353,65 @@ impl<T> BackgroundQueue<T> {
         self.count.load(Ordering::Acquire) > 0
     }
 
-    fn retain_other_observer(&self, observer_id: u64) {
+    fn purge_observer(&self, observer_id: u64, keep_reg_id: Option<u64>) {
         let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.is_empty() {
-            guard.retain(|(session, _)| session.observer_id != observer_id);
+            guard.retain(|entry| {
+                entry.session.observer_id != observer_id || keep_reg_id == Some(entry.reg_id)
+            });
             self.count.store(guard.len(), Ordering::Release);
         }
         self.invalidation_gen.fetch_add(1, Ordering::Release);
     }
 
-    fn push(&self, session: ObserverSession, event: T) {
-        if !any_gate_enabled() {
-            return;
-        }
+    fn push(&self, session: ObserverSession, mut event: T) {
+        if !any_gate_enabled() { return; }
+        let mut initial_reg_id = None;
         loop {
             let inv_gen = self.invalidation_gen.load(Ordering::Acquire);
-            if !is_observer_session_active(session) {
+            // Bound before locking `items` so `items` always drops strictly before `gate`
+            // (`Arc<GateState>`), preventing `GateState::drop` -> `clear_background_*` while held.
+            let Some((reg_id, gate)) = upgrade_observer_gate(session.observer_id) else { return; };
+            if reg_id != *initial_reg_id.get_or_insert(reg_id)
+                || gate.state_acquire() != (true, session.epoch)
+            {
                 return;
             }
-            let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
-            if self.invalidation_gen.load(Ordering::Relaxed) != inv_gen {
-                drop(guard);
-                if !any_gate_enabled() {
-                    return;
-                }
-                continue;
-            }
-            Self::push_locked(&mut guard, &self.count, session, event);
-            return;
+            let retry_event = {
+                let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = QueuedEvent { session, reg_id, event };
+                Self::try_push_locked(&mut guard, &self.count, &self.invalidation_gen, inv_gen, &gate, entry)
+            };
+            drop(gate);
+            let Some(pending) = retry_event else { return; };
+            event = pending;
+            if !any_gate_enabled() { return; }
         }
     }
 
-    fn push_locked(
-        guard: &mut VecDeque<(ObserverSession, T)>,
+    fn try_push_locked(
+        guard: &mut VecDeque<QueuedEvent<T>>,
         count: &AtomicUsize,
-        session: ObserverSession,
-        event: T,
-    ) {
+        invalidation_gen: &AtomicU64,
+        expected_inv_gen: u64,
+        gate: &FrameGate,
+        entry: QueuedEvent<T>,
+    ) -> Option<T> {
+        if gate.state_acquire() != (true, entry.session.epoch) {
+            return None;
+        }
+        if invalidation_gen.load(Ordering::Acquire) != expected_inv_gen {
+            return Some(entry.event);
+        }
+        Self::push_locked(guard, count, entry);
+        None
+    }
+
+    fn push_locked(guard: &mut VecDeque<QueuedEvent<T>>, count: &AtomicUsize, entry: QueuedEvent<T>) {
         if guard.len() >= MAX_PENDING_BACKGROUND_BUILDS {
             guard.pop_front();
         }
-        guard.push_back((session, event));
+        guard.push_back(entry);
         count.store(guard.len(), Ordering::Release);
     }
 
@@ -390,8 +439,8 @@ impl<T> BackgroundQueue<T> {
                     register_gen,
                 } => {
                     if OBSERVER_REGISTER_GEN.load(Ordering::Acquire) != register_gen
-                        || guard.iter().any(|(ev_session, _)| {
-                            classify_session(&states, *ev_session)
+                        || guard.iter().any(|entry| {
+                            classify_session(&states, entry.session, entry.reg_id)
                                 == SessionVerdict::NewerThanSnapshot
                         })
                     {
@@ -405,24 +454,29 @@ impl<T> BackgroundQueue<T> {
     }
 
     fn partition_locked(
-        guard: &mut VecDeque<(ObserverSession, T)>,
+        guard: &mut VecDeque<QueuedEvent<T>>,
         count: &AtomicUsize,
         states: &SmallBuf<ObserverState, INLINE_OBSERVERS>,
         session: ObserverSession,
     ) -> SmallBuf<T, INLINE_DRAIN> {
-        let target_active = classify_session(states, session) == SessionVerdict::Active;
+        let target_reg_id = states
+            .iter()
+            .find(|s| s.observer_id == session.observer_id && s.enabled && s.epoch == session.epoch)
+            .map(|s| s.reg_id);
         let mut out = SmallBuf::new();
         let len = guard.len();
         for _ in 0..len {
-            let Some((ev_session, ev)) = guard.pop_front() else {
+            let Some(entry) = guard.pop_front() else {
                 break;
             };
-            if ev_session == session {
-                if target_active {
-                    out.push(ev);
+            if entry.session == session {
+                if target_reg_id == Some(entry.reg_id) {
+                    out.push(entry.event);
                 }
-            } else if classify_session(states, ev_session) == SessionVerdict::Active {
-                guard.push_back((ev_session, ev));
+            } else if classify_session(states, entry.session, entry.reg_id)
+                == SessionVerdict::Active
+            {
+                guard.push_back(entry);
             }
         }
         count.store(guard.len(), Ordering::Release);

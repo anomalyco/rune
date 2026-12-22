@@ -16,7 +16,7 @@ use crate::timing::stage::{
     any_gate_enabled, emit_layer_target_allocated, emit_pipeline_built, obs_active,
 };
 
-static GATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static GATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn disabled_gate_skips_ui_pipeline_and_layer_events() {
