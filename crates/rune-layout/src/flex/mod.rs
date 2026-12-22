@@ -8,6 +8,8 @@ mod cull_cache;
 mod fast_col;
 mod fast_row;
 mod flexible;
+#[cfg(test)]
+mod item_pack_fast_tests;
 mod row_cross;
 mod setup;
 
@@ -201,7 +203,6 @@ enum FlexStep {
 #[derive(Debug, Clone)]
 pub(crate) struct FlexResumeState {
     pub(super) node: crate::store::SlotId,
-    pub(super) ctx: ContainerCtx,
     pub(super) input: LayoutInput,
     pub(super) constants: AlgoConstants,
     pub(super) available_space: Size<AvailableSpace>,
@@ -366,7 +367,6 @@ pub(crate) fn enter_flex(
 
     let mut state = FlexResumeState {
         node,
-        ctx,
         input: eff_inputs,
         constants,
         available_space,
@@ -483,7 +483,7 @@ pub(crate) fn step_flex(
                         return early;
                     }
                     for it in &mut solver.store.scratch.flex_items[s.item_base as usize..s.item_end as usize] {
-                        it.frozen = false;
+                        it.set_frozen(false);
                     }
                     s.step = start_resolve_flex(solver, s.line_base);
                 } else {
@@ -515,7 +515,7 @@ pub(crate) fn step_flex(
                     let (items, lines) = (&mut sc.flex_items, &mut sc.flex_lines[lb..le]);
                     align::calculate_cross_size(items, lines, s.input.known_dimensions, &s.constants);
                     align::handle_align_content_stretch(lines, s.input.known_dimensions, &s.constants);
-                    align::determine_used_cross_size(&solver.store.styles, s.ctx, s.node, s.in_whole_rows_col, items, lines, &s.constants);
+                    align::determine_used_cross_size(items, lines, &s.constants);
                     align::distribute_remaining_free_space(items, lines, &s.constants);
                     align::resolve_cross_axis_auto_margins(items, lines, &s.constants);
                     align::determine_container_cross_size(lines, s.input.known_dimensions, &mut s.constants)
