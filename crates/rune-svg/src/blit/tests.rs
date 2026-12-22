@@ -425,6 +425,7 @@ fn filter_sub_render_charge_failure_releases_paused_filter_bytes() {
             <filter id="f" x="0" y="0" width="4" height="4" filterUnits="userSpaceOnUse">
                 <feFlood flood-color="#ff0000" result="a"/>
                 <feImage href="#tile" result="img"/>
+                <feComposite in="img" in2="a" operator="over"/>
             </filter>
         </defs>
         <g filter="url(#f)">
@@ -449,11 +450,11 @@ fn filter_sub_render_charge_failure_releases_paused_filter_bytes() {
     );
     assert_eq!(ok_budget.live_alloc_bytes, PLANE);
 
-    // Allow root + layer + feFlood (`last` and named `"a"`) = 4 planes, then fail allocating the
-    // paused `<feImage>` sub-render's 5th plane. Paused filter extra bytes and the popped layer
-    // charge must all be released, leaving only the root surface charged.
+    // Allow root + layer + live named `"a"` = 3 planes, then fail allocating the paused
+    // `<feImage>` sub-render's 4th plane. Paused filter extra bytes and the popped layer charge
+    // must all be released, leaving only the root surface charged.
     let mut tight = CompileBudget::root();
-    tight.max_alloc_bytes = PLANE * 4;
+    tight.max_alloc_bytes = PLANE * 3;
     assert!(
         render_compiled(
             &compiled,
@@ -467,7 +468,7 @@ fn filter_sub_render_charge_failure_releases_paused_filter_bytes() {
         )
         .is_err()
     );
-    assert_eq!(tight.peak_alloc_bytes, PLANE * 4);
+    assert_eq!(tight.peak_alloc_bytes, PLANE * 3);
     assert_eq!(tight.live_alloc_bytes, PLANE);
 }
 
