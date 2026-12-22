@@ -478,46 +478,58 @@ fn upsample_integer_general_fancy(
     }
 }
 
-/// Samples a full component plane (`stride` bytes per row, `comp_w × comp_h` active samples) with
-/// arbitrary non-dividing sampling factors `(h_samp, v_samp)` relative to `(max_h, max_v)`.
-pub(crate) fn sample_general_row(
-    plane: &[u8],
-    stride: usize,
-    comp_w: usize,
-    comp_h: usize,
-    h_samp: usize,
+/// Computes the vertical source row pair `(y0, y1)` in `0..comp_h` and fractional blend weight
+/// `fy` in `0..(2 * max_v)` for general-ratio resampling of output row `y`.
+#[inline]
+pub(crate) fn general_vertical_tap(
+    y: usize,
     v_samp: usize,
+    max_v: usize,
+    comp_h: usize,
+    filter: UpsampleFilter,
+) -> (usize, usize, u64) {
+    let last_y = comp_h - 1;
+    if filter == UpsampleFilter::Nearest {
+        let sy = (y * v_samp / max_v).min(last_y);
+        return (sy, sy, 0);
+    }
+    let den_y = (2 * max_v) as i64;
+    let num_y = (2 * y as i64 + 1) * (v_samp as i64) - (max_v as i64);
+    if num_y <= 0 {
+        (0, 0, 0)
+    } else {
+        let i0 = (num_y / den_y) as usize;
+        (i0.min(last_y), (i0 + 1).min(last_y), (num_y % den_y) as u64)
+    }
+}
+
+/// Samples one output row from two component rows `(r0, r1)` (`comp_w` active samples each,
+/// selected by [`general_vertical_tap`]) with arbitrary non-dividing sampling factors relative to
+/// `(max_h, max_v)`.
+pub(crate) fn sample_general_row(
+    r0: &[u8],
+    r1: &[u8],
+    fy: u64,
+    comp_w: usize,
+    h_samp: usize,
     max_h: usize,
     max_v: usize,
     w: usize,
-    y: usize,
     filter: UpsampleFilter,
     out: &mut [u8],
 ) {
     let last_x = comp_w - 1;
-    let last_y = comp_h - 1;
     if filter == UpsampleFilter::Nearest {
-        let sy = (y * v_samp / max_v).min(last_y);
-        let row = &plane[sy * stride..sy * stride + comp_w];
         for x in 0..w {
-            out[x] = row[(x * h_samp / max_h).min(last_x)];
+            out[x] = r0[(x * h_samp / max_h).min(last_x)];
         }
         return;
     }
 
     let den_x = (2 * max_h) as i64;
-    let den_y = (2 * max_v) as i64;
-    let num_y = (2 * y as i64 + 1) * (v_samp as i64) - (max_v as i64);
-    let (y0, y1, fy) = if num_y <= 0 {
-        (0usize, 0usize, 0u64)
-    } else {
-        let i0 = (num_y / den_y) as usize;
-        (i0.min(last_y), (i0 + 1).min(last_y), (num_y % den_y) as u64)
-    };
-    let wy0 = (den_y as u64) - fy;
-    let r0 = &plane[y0 * stride..y0 * stride + comp_w];
-    let r1 = &plane[y1 * stride..y1 * stride + comp_w];
-    let denom = (den_x as u64) * (den_y as u64);
+    let den_y = (2 * max_v) as u64;
+    let wy0 = den_y - fy;
+    let denom = (den_x as u64) * den_y;
     let half = denom / 2;
 
     for x in 0..w {
