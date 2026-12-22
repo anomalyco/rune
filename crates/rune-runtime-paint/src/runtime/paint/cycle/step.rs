@@ -58,6 +58,33 @@ fn put_loop_scratch(rt: &mut RuntimeCore, mut seq: Vec<f32>, mut turns: Vec<f32>
     }
 }
 
+fn slide_spatial_holds(rt: &RuntimeCore, sl: &super::super::slide::Slide) -> bool {
+    let Some((sid, nid, [dx, dy, raw_y])) = sl.spatial_scroll() else { return true };
+    let (idx, sp, s) = (usize::from(sid), &rt.paint.spatial, rt.env.scale);
+    if s.to_bits() != sl.s.to_bits() || !rt.scroll.requests.is_empty() || sp.nodes().get(idx).is_none() { return false; }
+    let Some(e) = sp.entries.get(idx).filter(|e| {
+        e.node_id == nid && e.parent == 0 && e.is_scroll() && !e.has_soft_fade && e.snap_int == [true, true]
+            && e.offset_pt.map(|v| (-v + 0.0).to_bits()) == [dx, dy]
+            && rt.tree.get_node(e.node_idx).is_some_and(|n| n.id == nid)
+    }) else { return false };
+    let Some(st) = rt.scroll.scrolls.get(&nid).filter(|st| st.slack.height() == 0.0) else { return false };
+    if !st.offset.is_finite() || (st.offset + 0.0).to_bits() != raw_y { return false; }
+    let x_ok = if e.scroll_axes[0] {
+        (f64::from(st.drawn_x) + 0.0).to_bits() == dx
+            && (f64::from(grid(st.x.shift() as f32, s)) + 0.0).to_bits() == dx
+            && (st.x.shift() + 0.0).to_bits() == dx
+    } else { st.x.offset == 0.0 && st.drawn_x == 0.0 && dx == 0.0f64.to_bits() };
+    let y_ok = if e.has_scroll_y_state {
+        let (off, lag) = rt.stuck_offset_with_lag(e.node_idx, e.presented_bottom_pt).unwrap_or((st.offset, 0.0));
+        lag == 0.0 && st.paint_scroll_idx == Some(e.node_idx)
+            && !st.snap_phase.needs_sample(rt.commit.commit_gen(), st.pinned(), s)
+            && (st.paint_drawn_y + 0.0).to_bits() == dy
+            && (off + 0.0).to_bits() == (st.paint_exact_y + 0.0).to_bits()
+            && (st.drawn.draw(off, st.offset, st.pinned(), s).0 + 0.0).to_bits() == dy
+    } else { st.offset == 0.0 && st.paint_drawn_y == 0.0 && dy == 0.0f64.to_bits() };
+    x_ok && y_ok
+}
+
 impl CyclePaint {
     /// Paint drew node `node`'s loop, one a loop-only step has to draw too: not one reduced
     /// motion holds still (`LoopTrack::held_still`), which records no slot and doesn't move.
@@ -255,11 +282,12 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         // rigid scrolls / pulsing or hard-blinking carets move; resting, a stepped cycle's,
         // animated icon's, or hard-blinking caret's wake is due.
         let due = self.motion.loop_wake().is_some_and(|(due, _)| self.loop_wake_due(due, wall));
+        let has_spatial_slide = keep.slides.iter().any(|sl| sl.spatial_scroll().is_some());
         let mut allowed = AnimSource::LOOP;
         if has_icons { allowed |= AnimSource::ICON_ANIM; }
         if has_track_slots { allowed |= AnimSource::TRACKS; }
         if has_live_slots && has_live { allowed |= AnimSource::LIVE; }
-        if has_scroll_slots { allowed |= AnimSource::SCROLL; }
+        if has_scroll_slots && !has_spatial_slide { allowed |= AnimSource::SCROLL; }
         if has_caret_pulse_slot { allowed |= AnimSource::CARET_PULSE; }
         let disallowed = self.motion.anim_sources & !allowed;
         if self.animating && disallowed != 0 {
@@ -270,6 +298,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
                 (AnimSource::ICON_ANIM, "motion: an animated icon"), (AnimSource::SHADER_CLOCK, "motion: a shader clock"), (AnimSource::CARET_PULSE, "motion: a pulsing caret")];
             return Err(other.iter().find(|(bit, _)| disallowed & bit != 0).map_or("motion: unknown", |o| o.1));
         }
+        if has_spatial_slide && (has_scroll || self.has_active_scroll_coast()) { return Err("motion: a scroll"); }
         if !self.animating && !due { return Err("no loop due"); }
         if !self.slots_hold() || (due && !has_icons && !has_tracks && !has_live && !has_scroll && !has_caret_pulse && !has_hard_caret_step && self.ambient.is_none()) { return Err("a slot moved"); }
         if has_icons && !self.icon_slots_ready() { return Err("an animated icon needs an atlas slot"); }
@@ -480,6 +509,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
             && c.offsets.iter().all(|s| s.holds(&self.instances))
             && c.scrolls.iter().all(|s| s.holds(&self.instances))
             && c.caret_pulse.as_ref().is_none_or(|cp| cp.holds(&self.instances))
+            && c.slides.iter().all(|s| slide_spatial_holds(self, s))
     }
 
     /// True when every recorded animated icon already has both double-buffered atlas slots on

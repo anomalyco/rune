@@ -672,3 +672,198 @@ fn scroll_and_offset_fast_paths_unblock_paused_and_exact_active_rewind() {
     ofast.core_mut().frame.test_clock_mut().expect("manual clock").seek(onow);
     assert_eq!(ofast.core_mut().loop_step(DT), Err("rewind: needs sync"));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn counter_slide_in_stationary_scroll_spatial_scope_patches_and_falls_back_on_scroll() {
+    use crate::{LoopSpec, text};
+
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(true);
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let band = LoopSpec::slide(1.0, [0.0, 0.0], [2.0, 0.0]).easing(Easing::LINEAR);
+        let counter = LoopSpec::slide(1.0, [0.0, 0.0], [-120.0 / 240.0, 0.0]).easing(Easing::LINEAR);
+        col().size(320.0, 200.0).child(
+            col().key("vp").size(320.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                el().size(320.0, 600.0).child(
+                    el().absolute(20.0, 100.0)
+                        .size(60.0, 24.0)
+                        .clip_fade(14.0, 0.0, 14.0, 0.0)
+                        .looping(band)
+                        .child(
+                            el().absolute(0.0, 0.0)
+                                .size(240.0, 24.0)
+                                .looping(counter)
+                                .child(
+                                    text("Thinking through the plan...")
+                                        .font(TextStyle::new(13.0, 400.0))
+                                        .color(Color::WHITE)
+                                        .w(240.0)
+                                        .nowrap(),
+                                ),
+                        ),
+                ),
+            ),
+        )
+    }
+    let make = |scroll_y: f32, live: bool| -> (Runtime<()>, f64) {
+        let mut rt = Runtime::new((), view, (320.0, 200.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(false);
+        rt.set_live_visible(true);
+        let mut now = 1.0;
+        if live {
+            rt.core_mut().wall_start = Some(crate::time::now());
+            let mut clock = ManualClock::new(60.0);
+            clock.seek(now);
+            rt.core_mut().frame.set_test_clock(clock);
+        }
+        rt.frame(0.0);
+        if scroll_y > 0.0 {
+            rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, scroll_y));
+            rt.frame(0.0);
+        }
+        for _ in 0..12 {
+            now += DT;
+            if live { rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now); }
+            rt.frame(DT);
+        }
+        if let Some(f) = rt.core_mut().paint.fast.get_mut() { f.idle_stamp = None; }
+        now += DT;
+        if live { rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now); }
+        rt.frame(DT);
+        (rt, now)
+    };
+
+    for scroll_y in [0.0f32, 60.0] {
+        let (mut checked, _) = make(scroll_y, false);
+        let (mut fast, mut now) = make(scroll_y, true);
+        let (sid, vp_id) = {
+            let core = fast.core();
+            assert!(core.paint.spatial.is_active(), "scroll_y={scroll_y}: expected active spatial tree");
+            let slides = &core.paint.keep.or_init().cycles.slides;
+            assert_eq!(slides.len(), 1, "scroll_y={scroll_y}: expected 1 recorded counter slide");
+            let sid = core.paint.spatial.cur_sid_of(slides[0].window);
+            assert_ne!(sid, 0, "scroll_y={scroll_y}: counter slide must sit in non-zero spatial scope");
+            let slice = &fast.instances[slides[0].instances.clone()];
+            assert!(slice.iter().any(|q| q.kind() == Some(crate::render::Kind::Glyph)));
+            assert!(slice.iter().all(|q| q.spatial_id() == sid));
+            (sid, core.paint.spatial.entries[usize::from(sid)].node_id)
+        };
+        assert!((fast.core().scroll.scrolls[&vp_id].offset - f64::from(scroll_y)).abs() < 1e-6);
+
+        let paints0 = fast.core().paint_count();
+        for step in 1..=6usize {
+            assert_eq!(
+                checked.core_mut().loop_step_checked(DT),
+                Err("checked against an ordinary frame"),
+                "scroll_y={scroll_y} step={step}: loop_step_checked must accept"
+            );
+            checked.frame(DT);
+            assert_eq!(checked.core_mut().loop_checked(), Some((0, 0.0)), "scroll_y={scroll_y} step={step}");
+
+            now += DT;
+            fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+            let patched = fast.core_mut().loop_step(DT).unwrap_or_else(|why| {
+                panic!("scroll_y={scroll_y} step={step}: loop_step refused: {why}")
+            });
+            assert!(!patched.is_empty(), "scroll_y={scroll_y} step={step}: expected patched slots");
+            assert_eq!(fast.core().paint_count(), paints0);
+            if scroll_y > 0.0 {
+                let hints = fast.core().paint.spatial.damage_hints.as_ref().expect("damage hints");
+                assert_eq!(hints.full_reason, None, "step={step}: expected partial spatial damage");
+                assert!(!hints.dirty_rects().is_empty(), "step={step}: expected non-empty dirty rects");
+                assert!(
+                    hints.dirty_rects().iter().all(|r| r[1] >= 20 && r[3] <= 80),
+                    "step={step}: expected window-space dirty rects shifted by -{scroll_y}, got {:?}",
+                    hints.dirty_rects()
+                );
+            }
+        }
+
+        let (mut qfast, mut qnow) = make(scroll_y, true);
+        let (mut qref, _) = make(scroll_y, true);
+        let (q0, b0) = (qfast.core().paint.fast.or_init().quiet_loop_patches, qfast.core().tree.build_gen);
+        for step in 1..=3usize {
+            qnow += DT;
+            qfast.core_mut().frame.test_clock_mut().expect("manual clock").seek(qnow);
+            qref.core_mut().frame.test_clock_mut().expect("manual clock").seek(qnow);
+            if let Some(f) = qref.core_mut().paint.fast.get_mut() { f.idle_stamp = None; }
+            assert!(qfast.frame(DT));
+            assert!(qref.frame(DT));
+            assert_eq!(qfast.core().tree.build_gen, b0, "scroll_y={scroll_y} quiet step={step}");
+            assert_bit_identical(&qfast, &qref, &format!("spatial counter quiet scroll_y={scroll_y} step={step}"));
+        }
+        assert!(qfast.core().paint.fast.or_init().quiet_loop_patches > q0);
+
+        // Unpainted offset drift rejects `slots_hold` even without `stale()`.
+        let (mut drift, mut dnow) = make(scroll_y, true);
+        let drift_id = drift.core().paint.spatial.entries[usize::from(sid)].node_id;
+        drift.core_mut().scroll.scrolls.get_mut(&drift_id).expect("scroll").offset = f64::from(scroll_y) + 4.0;
+        dnow += DT;
+        drift.core_mut().frame.test_clock_mut().expect("manual clock").seek(dnow);
+        assert_eq!(drift.core_mut().loop_step(DT), Err("a slot moved"));
+
+        // Wheel delta immediately rejects `loop_step` and falls back to a full `build()`.
+        fast.wheel(160.0, 80.0, -40.0);
+        now += DT;
+        fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        assert!(fast.core_mut().loop_step(DT).is_err(), "scroll_y={scroll_y}: wheel must reject loop_step");
+        let (p_before, b_before) = (fast.core().paint_count(), fast.core().tree.build_gen);
+        fast.frame(DT);
+        assert!(fast.core().paint_count() > p_before && fast.core().tree.build_gen > b_before);
+    }
+
+    // Pinned (`stick_bottom: true`) viewport settled at `max == 60.0`: stationary ticks patch in
+    // place, while mutating only raw `st.offset` (`60.0 -> 56.0`) while still pinned fails closed.
+    fn pinned_view(_: &(), _: &mut Cx<()>) -> El {
+        let band = LoopSpec::slide(1.0, [0.0, 0.0], [2.0, 0.0]).easing(Easing::LINEAR);
+        let counter = LoopSpec::slide(1.0, [0.0, 0.0], [-120.0 / 240.0, 0.0]).easing(Easing::LINEAR);
+        col().size(320.0, 200.0).child(
+            col().key("vp").size(320.0, 200.0).scroll(ScrollSpec { stick_bottom: true }).child(
+                el().size(320.0, 260.0).child(
+                    el().absolute(20.0, 140.0).size(60.0, 24.0).clip_fade(14.0, 0.0, 14.0, 0.0).looping(band).child(
+                        el().absolute(0.0, 0.0).size(240.0, 24.0).looping(counter).child(
+                            text("Thinking through the plan...").font(TextStyle::new(13.0, 400.0)).color(Color::WHITE).w(240.0).nowrap(),
+                        ),
+                    ),
+                ),
+            ),
+        )
+    }
+    let mut pinned = Runtime::new((), pinned_view, (320.0, 200.0), Env::new(true, 1.0));
+    pinned.set_system_reduced_motion(false);
+    pinned.set_live_visible(true);
+    let mut pnow = 1.0;
+    pinned.core_mut().wall_start = Some(crate::time::now());
+    let mut pclock = ManualClock::new(60.0);
+    pclock.seek(pnow);
+    pinned.core_mut().frame.set_test_clock(pclock);
+    pinned.frame(0.0);
+    for _ in 0..12 {
+        pnow += DT;
+        pinned.core_mut().frame.test_clock_mut().expect("manual clock").seek(pnow);
+        pinned.frame(DT);
+    }
+    if let Some(f) = pinned.core_mut().paint.fast.get_mut() { f.idle_stamp = None; }
+    pnow += DT;
+    pinned.core_mut().frame.test_clock_mut().expect("manual clock").seek(pnow);
+    pinned.frame(DT);
+    let pvp_id = {
+        let core = pinned.core();
+        assert!(core.paint.spatial.is_active());
+        let slides = &core.paint.keep.or_init().cycles.slides;
+        assert_eq!(slides.len(), 1);
+        let sid = core.paint.spatial.cur_sid_of(slides[0].window);
+        assert_ne!(sid, 0);
+        core.paint.spatial.entries[usize::from(sid)].node_id
+    };
+    assert!(pinned.core().scroll.scrolls[&pvp_id].pinned());
+    assert!((pinned.core().scroll.scrolls[&pvp_id].offset - 60.0).abs() < 1e-6);
+    pnow += DT;
+    pinned.core_mut().frame.test_clock_mut().expect("manual clock").seek(pnow);
+    assert!(!pinned.core_mut().loop_step(DT).expect("unchanged pinned counter slide must patch").is_empty());
+    pinned.core_mut().scroll.scrolls.get_mut(&pvp_id).expect("scroll").offset = 56.0;
+    assert!(pinned.core().scroll.scrolls[&pvp_id].pinned());
+    pnow += DT;
+    pinned.core_mut().frame.test_clock_mut().expect("manual clock").seek(pnow);
+    assert_eq!(pinned.core_mut().loop_step(DT), Err("a slot moved"));
+}

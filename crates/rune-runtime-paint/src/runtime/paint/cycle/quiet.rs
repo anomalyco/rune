@@ -506,7 +506,8 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         if keep.mixed
             || keep.generation != self.commit.commits
             || self.has_active_quiet_track_conflict()
-            || (!keep.scrolls.is_empty()
+            || ((!keep.scrolls.is_empty()
+                || keep.slides.iter().any(|sl| sl.spatial_scroll().is_some()))
                 && ((self.motion.anim_sources() & AnimSource::SCROLL) != 0
                     || self.has_active_scroll_coast()))
         {

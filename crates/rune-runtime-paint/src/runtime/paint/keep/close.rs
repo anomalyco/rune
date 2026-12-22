@@ -149,6 +149,14 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
         self.paint.close_slide(self.instances.len(), self.env.scale);
         let n = self.tree.live_len();
         let k = self.paint.keep.or_insert();
+        for sl in &mut k.cycles.slides {
+            if let Some((_, nid, _)) = sl.spatial_scroll()
+                && let Some(st) = self.scroll.scrolls.get(&nid)
+                && st.offset.is_finite()
+            {
+                sl.set_spatial_raw_y((st.offset + 0.0).to_bits());
+            }
+        }
         k.moved.clear();
         #[cfg(debug_assertions)]
         { k.verify_layout_shift = Vec::new(); }
