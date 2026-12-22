@@ -148,18 +148,20 @@ pub(super) enum BlockSummary {
 
 impl BlockSummary {
     /// Returns `true` when the entire block produces no kept instances and leaves `skip_depth` and
-    /// the scope stack unchanged. Uses [`rects_overlap`], so any `NaN` in `cull_rect` fails closed
-    /// (`false`).
+    /// the scope stack unchanged. `Plain` blocks skip only when `skip_depth == 0` and `cull_rect`
+    /// is finite (so partial-`NaN` or non-finite rects fail closed to `false`) and disjoint under
+    /// [`rects_overlap`].
     #[inline]
     pub(super) fn can_skip(self, skip_depth: usize, active_mode: ScopeMode) -> bool {
         match self {
             Self::HasScopeOrKeepAll => false,
             Self::Empty => skip_depth > 0 || matches!(active_mode, ScopeMode::Cull(_)),
             Self::Plain { union_aabb } => {
-                skip_depth > 0
-                    || matches!(
+                skip_depth == 0
+                    && matches!(
                         active_mode,
-                        ScopeMode::Cull(cull_rect) if !rects_overlap(union_aabb, cull_rect)
+                        ScopeMode::Cull(cull_rect)
+                            if all_finite_4(cull_rect) && !rects_overlap(union_aabb, cull_rect)
                     )
             }
         }

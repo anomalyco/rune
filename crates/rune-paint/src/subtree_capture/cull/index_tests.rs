@@ -169,7 +169,7 @@ fn block_summary_classification_and_can_skip_predicates() {
         );
     }
 
-    // `can_skip` boundary, `NaN`, `KeepAll`, and `skip_depth` semantics.
+    // `can_skip` boundary, partial-`NaN`, `KeepAll`, and `skip_depth` semantics.
     let plain = BlockSummary::Plain {
         union_aabb: [10.0, 10.0, 50.0, 50.0],
     };
@@ -177,8 +177,12 @@ fn block_summary_classification_and_can_skip_predicates() {
     assert!(plain.can_skip(0, ScopeMode::Cull([0.0, 50.0, 100.0, 100.0])));
     assert!(!plain.can_skip(0, ScopeMode::Cull([49.5, 49.5, 100.0, 100.0])));
     assert!(!plain.can_skip(0, ScopeMode::Cull([f32::NAN, 0.0, 100.0, 100.0])));
+    assert!(!plain.can_skip(0, ScopeMode::Cull([f32::NAN, 60.0, 100.0, 100.0])));
+    assert!(!plain.can_skip(0, ScopeMode::Cull([60.0, f32::NAN, 100.0, 100.0])));
+    assert!(!plain.can_skip(0, ScopeMode::Cull([f32::INFINITY, 60.0, 100.0, 100.0])));
     assert!(!plain.can_skip(0, ScopeMode::KeepAll));
-    assert!(plain.can_skip(1, ScopeMode::KeepAll));
+    assert!(!plain.can_skip(1, ScopeMode::KeepAll));
+    assert!(!plain.can_skip(1, ScopeMode::Cull([50.0, 0.0, 100.0, 100.0])));
     assert!(BlockSummary::Empty.can_skip(0, ScopeMode::Cull([0.0, 0.0, 100.0, 100.0])));
     assert!(!BlockSummary::Empty.can_skip(0, ScopeMode::KeepAll));
     assert!(BlockSummary::Empty.can_skip(1, ScopeMode::KeepAll));
@@ -243,7 +247,7 @@ fn tile_culler_matches_shifted_tile_with_scopes_sidecars_and_fail_closed() {
     cap.has_surfaces = true;
     let mut insts = Vec::new();
 
-    // 0: KeepAll blurred layer spanning a full 64-instance plain block + full 64-instance empty block.
+    // 0: KeepAll blurred layer spanning an aligned 64-instance plain block plus 64 empty-clipped rects.
     let blur = LayerSpec { blur: 6.0, ..LayerSpec::default() };
     insts.push(Instance::begin_layer([0.0, 0.0, 50.0, 50.0], NO_CLIP, blur));
     for i in 0..CULL_BLOCK_SIZE * 2 {
@@ -392,6 +396,32 @@ fn tile_culler_matches_shifted_tile_with_scopes_sidecars_and_fail_closed() {
     }
     let uc = unclosed.tile_culler();
     assert_capture_eq(&uc.shifted_tile(10, 20, 100, 100), &unclosed.shifted_tile(10, 20, 100, 100), "unclosed");
+
+    // Aligned 64-instance `Plain` and `Empty` blocks inside a `KeepAll` layer stay preserved.
+    let mut keep_all = empty_capture((1200, 1200));
+    keep_all.instances.push(Instance::begin_layer([0.0, 0.0, 50.0, 50.0], NO_CLIP, blur));
+    keep_all.instances.extend(
+        (1..CULL_BLOCK_SIZE * 2).map(|i| rect_inst([900.0, 900.0, 10.0, 10.0], i as f32)),
+    );
+    keep_all.instances.extend((0..CULL_BLOCK_SIZE).map(|i| {
+        let mut clipped = rect_inst([0.0, 0.0, 10.0, 10.0], 300.0 + i as f32);
+        clipped.clip = [800.0, 800.0, 810.0, 810.0];
+        clipped
+    }));
+    keep_all.instances.push(Instance::end_layer());
+    let kc = keep_all.tile_culler();
+    assert!(matches!(
+        kc.blocks(),
+        [
+            BlockSummary::HasScopeOrKeepAll,
+            BlockSummary::Plain { .. },
+            BlockSummary::Empty,
+            BlockSummary::HasScopeOrKeepAll,
+        ]
+    ));
+    let kept = kc.shifted_tile(0, 0, 100, 100);
+    assert_eq!(kept.instances.len(), CULL_BLOCK_SIZE * 3 + 1);
+    assert_capture_eq(&kept, &keep_all.shifted_tile(0, 0, 100, 100), "aligned keep_all");
 }
 
 #[test]
