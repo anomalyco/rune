@@ -23,9 +23,7 @@ use rune_motion::{
 };
 
 #[allow(unused_imports)]
-use self::anchor::{
-    anchor_ancestors, anchor_index, anchor_index_live, anchor_index_live_in, step_up,
-};
+use self::anchor::{anchor_index, anchor_index_live, anchor_index_live_in};
 #[allow(unused_imports)]
 use self::commit::flatten::*;
 #[allow(unused_imports)]
@@ -74,10 +72,9 @@ use self::scroll::{
 use self::selection::{caret, click as input_click, links, text_marks};
 #[allow(unused_imports)]
 use self::turn::{
-    Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, has_presented_3d,
-    has_uniform_press_scale, is_3d_culled_or_singular, open_turned_layer, presented_press_scale_xy,
-    presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn,
-    screen_clip_of,
+    Turn, compose_turn, compose_turn_scaled, has_presented_3d, has_uniform_press_scale,
+    is_3d_culled_or_singular, open_turned_layer, presented_press_scale_xy, presented_rotate_x,
+    presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of,
 };
 #[allow(unused_imports)]
 use self::types::{

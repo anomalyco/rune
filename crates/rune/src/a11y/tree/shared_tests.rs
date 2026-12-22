@@ -158,11 +158,9 @@ fn sub_node_pruning_and_text_sub_print_reuse_preserve_full_build_parity() {
     let doc_nid = rt
         .core()
         .semantic_view()
-        .nodes()
-        .iter()
-        .find(|n| n.key.as_deref() == Some("doc"))
-        .expect("doc")
-        .id;
+        .iter_slot_nodes()
+        .find_map(|(_, n)| (n.key.as_deref() == Some("doc")).then_some(n.id))
+        .expect("doc");
     assert!(
         attr_upd
             .nodes
@@ -223,12 +221,10 @@ fn line_cache_invalidates_on_in_place_resize_rebreak() {
 
     let wrapped_info = |rt: &Runtime<S>| {
         let view = rt.core().semantic_view();
-        let idx = view
-            .nodes()
-            .iter()
-            .position(|n| n.key.as_deref() == Some("wrapped"))
+        let n = view
+            .iter_slot_nodes()
+            .find_map(|(_, n)| (n.key.as_deref() == Some("wrapped")).then_some(n))
             .expect("wrapped node");
-        let n = &view.nodes()[idx];
         let tree = view.a11y().expect("active tree");
         let shared = tree.shared.read();
         let entry = shared.entry(element_id(n.id)).expect("wrapped entry");
@@ -294,9 +290,8 @@ fn caret_browsing_blur_clears_selection_even_when_text_sub_print_matches() {
     let cb_id = {
         let view = rt.core().semantic_view();
         let n = view
-            .nodes()
-            .iter()
-            .find(|n| n.key.as_deref() == Some("cb"))
+            .iter_slot_nodes()
+            .find_map(|(_, n)| (n.key.as_deref() == Some("cb")).then_some(n))
             .expect("cb");
         element_id(n.id)
     };
@@ -477,11 +472,9 @@ fn sync_in_place_publishes_revision_before_os_notifications() {
     let btn_id = element_id(
         rt.core()
             .semantic_view()
-            .nodes()
-            .iter()
-            .find(|n| n.key.as_deref() == Some("go"))
-            .expect("go button")
-            .id,
+            .iter_slot_nodes()
+            .find_map(|(_, n)| (n.key.as_deref() == Some("go")).then_some(n.id))
+            .expect("go button"),
     );
 
     let mut link = AccessibilityLink::new();
@@ -558,7 +551,11 @@ fn rigid_text_translation_reuses_text_runs_and_anchored_container_establishes_tr
 
     let ak_id_of = |rt: &Runtime<S>, key: &str| {
         let view = rt.core().semantic_view();
-        element_id(view.nodes().iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id)
+        element_id(
+            view.iter_slot_nodes()
+                .find_map(|(_, n)| (n.key.as_deref() == Some(key)).then_some(n.id))
+                .unwrap(),
+        )
     };
     let run_boxes = |rt: &Runtime<S>, owner: AkId| -> Vec<(AkId, Rect)> {
         let view = rt.core().semantic_view();

@@ -204,8 +204,7 @@ impl PresentedOriginStack {
 
 #[doc(hidden)] pub use super::cold::{rebase_screen_box, update_sticky_frame};
 #[doc(hidden)] pub use crate::runtime::motion::tracks::{
-    FlightDest, ancestor_scene_offset, apply_size_frac, flight_rest_delta, interaction_scale,
-    size_frac,
+    FlightDest, apply_size_frac, flight_rest_delta, interaction_scale, size_frac,
 };
 
 
@@ -462,16 +461,6 @@ impl PaintBuildPoseCoreExt for RuntimeCore {
 /// A slide may sweep wholly outside its clip, so visibility is judged at its resting place; a
 /// counter-sliding child's resting rect already cancels its parent's slide, so we remove only
 /// the net (self + parent) offset and test against the parent window's outer clip.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn loop_visible(
-    nodes: &[Node], scene: &Scene, i: usize, counter_parent: Option<usize>,
-    r: [f32; 4], clip: [f32; 4], pinh_clip: [f32; 4], vp: [f32; 4],
-    filter_margin: f32, s: f32, node_turn: Option<Turn>, direct_shape_turn: bool,
-) -> bool {
-    loop_visible_inner(&nodes[i], counter_parent.map(|p| nodes[p].id), scene, r, clip, pinh_clip, vp, filter_margin, s, node_turn, direct_shape_turn)
-}
-
 #[inline]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn loop_visible_in(

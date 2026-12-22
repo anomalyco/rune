@@ -539,7 +539,7 @@ pub(in crate::platform::ios) unsafe fn active_first_responder_text_input(
         {
             return None;
         }
-        if sv.nodes()[idx].path.as_str() != target_path {
+        if sv.node(idx).path.as_str() != target_path {
             return None;
         }
         session_id
