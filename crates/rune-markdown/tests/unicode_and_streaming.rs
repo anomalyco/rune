@@ -848,8 +848,8 @@ fn swar_inline_triggers_and_utf8_at_offsets_0_to_15() {
                 Parser::new_inline(&format!("{sp}$x$"), Options::ENABLE_MATH)
                     .any(|e| matches!(e, Event::InlineMath(_)))
             );
-            let esc_evs: Vec<_> =
-                Parser::new_inline(&format!("{raw}\\*z"), Options::empty()).collect();
+            let escaped = format!("{raw}\\*z");
+            let esc_evs: Vec<_> = Parser::new_inline(&escaped, Options::empty()).collect();
             assert!(!esc_evs.iter().any(|e| matches!(e, Event::Start(Tag::Emphasis))));
             assert!(esc_evs.iter().any(|e| matches!(e, Event::Text(t) if t.as_ref() == "*")));
             assert!(

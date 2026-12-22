@@ -341,7 +341,7 @@ fn swar_line_ending_and_split_lines_cover_offsets_and_alignment() {
     }
     for align in 0..8 {
         for off in 0..=16 {
-            for &nl in &[b'\n', b'\r'] {
+            for &nl in b"\n\r" {
                 let mut buf = vec![b'x'; align + off + 1 + 10];
                 buf[align + off] = nl;
                 if off >= 2 {
