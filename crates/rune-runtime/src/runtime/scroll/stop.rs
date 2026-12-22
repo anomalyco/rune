@@ -91,7 +91,7 @@ impl RuntimeCore {
             if (vp_present && self.tree.is_exiting(j))
                 || n.above.is_some()
                 || self.is_exiting(n.id)
-                || !self.scene.contains(n.id)
+                || !self.scene_contains_at(j, n.id)
             {
                 cur.skip_subtree(j);
                 continue;
@@ -151,7 +151,7 @@ impl RuntimeCore {
                 if (vp_present && self.tree.is_exiting(j))
                     || n.above.is_some()
                     || self.is_exiting(n.id)
-                    || !self.scene.contains(n.id)
+                    || !self.scene_contains_at(j, n.id)
                 {
                     cur.skip_subtree(j);
                     continue;

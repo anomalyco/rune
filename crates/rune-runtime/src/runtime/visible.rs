@@ -367,7 +367,7 @@ impl RuntimeCore {
     ) -> VisibleInput {
         let n = self.tree.node(i);
         let drawn = self.paint.drawn.get(i).map(|&r| self.spatial_offset_xywh(i, r).map(f32::to_bits));
-        let presented = self.scene.presented(n.id).is_some();
+        let presented = self.scene_presented_at(i, n.id).is_some();
         // `meta.static_layer_opaque` caches only commit-invariant `vis.layer_opacity`; animated
         // ancestor `OPACITY` / `PRESENCE_OPACITY` / `live_opacity` still flows through
         // `paint.inh_scratch[i].opacity` every frame.

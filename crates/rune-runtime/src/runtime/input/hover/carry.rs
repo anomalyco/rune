@@ -234,9 +234,9 @@ impl RuntimeCore {
                 let (prop, rest) = (f.kind.prop(), f.kind.rest());
                 if paint_tracks::ready_from_rest(&mut self.scene, f.id, prop, rest, target) {
                     if f.snap_unseen {
-                        self.scene.set(f.id, prop, target);
+                        self.scene_set_at(i, f.id, prop, target);
                     } else {
-                        self.scene.animate(f.id, prop, target, anim);
+                        self.scene_animate_at(i, f.id, prop, target, anim);
                     }
                 }
             }
@@ -420,7 +420,7 @@ impl RuntimeCore {
         }
         track_active_id(active_tracks, id);
         if paint_tracks::ready_from_rest(&mut self.scene, id, P_GROUP_LIT, 0.0, 1.0) {
-            self.scene.animate(id, P_GROUP_LIT, 1.0, enter);
+            self.scene_animate_at(i, id, P_GROUP_LIT, 1.0, enter);
         }
     }
 }

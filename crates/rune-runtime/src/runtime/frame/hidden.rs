@@ -412,10 +412,10 @@ impl RuntimeCore {
         for (_, n) in self.tree.walk_nodes() {
             for prop in [P_HOVER, P_GROUP_LIT, P_HOVER_SCALE, P_GROUP_SCALE] {
                 if let Some(target) = self.scene.store().target(n.id, prop)
-                    && (self.scene.get(n.id, prop) != Some(target)
+                    && (scene_access::get(&self.scene, n.id, prop) != Some(target)
                         || self.scene.store().is_animating(n.id, prop))
                 {
-                    self.scene.set(n.id, prop, target);
+                    scene_access::set(&mut self.scene, n.id, prop, target);
                     repaint = true;
                 }
             }

@@ -118,7 +118,7 @@ impl RuntimeCore {
                 // A reflow can outlive the commit that narrowed the content. Clamp to
                 // its current local layout edge, without counting paint offsets or scale.
                 if self.scene.store().is_reflowing(child.id, prop::FRAME)
-                    && let Some(frame) = self.scene.get(child.id, prop::FRAME)
+                    && let Some(frame) = self.scene_get_at(c, child.id, prop::FRAME)
                 {
                     return f64::from(match flow {
                         crate::el::Flow::Ltr => frame.x + frame.w,
@@ -139,7 +139,7 @@ impl RuntimeCore {
         cur.next();
         while let Some(j) = cur.next() {
             let n = self.tree.node(j);
-            if (vp_present && self.tree.is_exiting(j)) || self.is_exiting(n.id) || !self.scene.contains(n.id) {
+            if (vp_present && self.tree.is_exiting(j)) || self.is_exiting(n.id) || !self.scene_contains_at(j, n.id) {
                 cur.skip_subtree(j);
                 continue;
             }

@@ -157,7 +157,7 @@ impl RuntimeCore {
                             .live_size_patches
                             .push(LiveSizePatch::auto(id, is_height));
                         collapse = Some(false);
-                    } else if let Some(v) = self.scene.get(id, prop).and_then(sanitize_live_size) {
+                    } else if let Some(v) = self.scene_get_at(i, id, prop).and_then(sanitize_live_size) {
                         self.frame.live_size_patches.push(LiveSizePatch {
                             id,
                             is_height,
@@ -191,7 +191,7 @@ impl RuntimeCore {
                 continue;
             }
             let id = self.tree.node(i).id;
-            if !self.scene.contains(id) || self.is_exiting(id) {
+            if !self.scene_contains_at(i, id) || self.is_exiting(id) {
                 continue;
             }
             let n = self.tree.node_mut(i);
@@ -510,9 +510,9 @@ impl RuntimeCore {
                 any_rect_changed = true;
                 if animate_reflow {
                     let anim = reflow::reflow_frame_anim(&self.tree, i, &self.commit.virtuals, &self.scene, scene_rect);
-                    self.scene.set_frame(n.id, scene_rect, anim);
+                    scene_access::set_frame(&mut self.scene, n.id, scene_rect, anim);
                 } else {
-                    self.scene.land_frame(n.id, scene_rect);
+                    scene_access::land_frame(&mut self.scene, n.id, scene_rect);
                 }
             }
             if update_prev && (force_prev_update || !types::rect_bits_eq(nl, prev_rect) || !n.geom_flags.is_empty() || taffy.is_box_written(n.taffy)) {
@@ -558,7 +558,7 @@ impl RuntimeCore {
         let idx = self.tree.node_index.get(&id)?;
         (self.tree.is_present(idx)
             && self.tree.node(idx).id == id
-            && self.scene.contains(id)
+            && self.scene_contains_at(idx, id)
             && !self.is_exiting(id)
             && self.commit.layout.mounted_node_index(id.0) == Some(idx))
         .then_some(idx)

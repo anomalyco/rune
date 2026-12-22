@@ -99,7 +99,7 @@ fn capture_fold_sections_tree(
         } else { 0.0 };
         let ph = geom.h(pn);
         let old_h = scene.store().target(pn.id, prop::FRAME)
-            .or_else(|| scene.get(pn.id, prop::FRAME)).map_or(ph, |r| r.h);
+            .or_else(|| scene_access::get_at(scene, p, pn.id, prop::FRAME)).map_or(ph, |r| r.h);
         let lost = (old_h + prev - ph).max(0.0);
         if lost > 0.5 {
             scroll.fold_sections.insert(key, lost);

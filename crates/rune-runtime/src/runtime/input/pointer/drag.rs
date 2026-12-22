@@ -209,7 +209,7 @@ impl RuntimeCore {
         // Do not steal another element that was already live at `next.path` before this commit.
         let already_live = old
             .old_slot_by_id(next.id, Some(next_slot))
-            .is_some_and(|oi| old.old_is_present(oi) && !matches!(self.scene.phase(next.id), Some(PresencePhase::Exiting { .. })));
+            .is_some_and(|oi| old.old_is_present(oi) && !matches!(self.scene_phase_at(next_slot, next.id), Some(PresencePhase::Exiting { .. })));
         (!already_live).then(|| next.path.to_string())
     }
 

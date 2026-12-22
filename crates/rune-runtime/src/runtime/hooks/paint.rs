@@ -313,7 +313,7 @@ pub const DEFAULT_PAINT_HOOKS: PaintHooks = PaintHooks {
         if !has_cache {
             resident_caches.clear();
         } else {
-            resident_caches.retain(|id, _| scene.contains(NodeId(*id)));
+            resident_caches.retain(|id, _| crate::runtime::motion::scene_access::contains(scene, NodeId(*id)));
         }
     },
     begin_frame: |ps| {

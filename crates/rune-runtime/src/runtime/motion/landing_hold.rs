@@ -48,10 +48,10 @@ impl tracks::MotionState {
         let cap = tree.slot_cap();
         let mut stack: Vec<usize> = Vec::new();
         for (i, n) in tree.walk_present_nodes() {
-            if !n.vis.cold.get().is_some_and(|c| c.hold_landing) || n.has_live_rect() || !scene.contains(n.id) {
+            if !n.vis.cold.get().is_some_and(|c| c.hold_landing) || n.has_live_rect() || !scene_access::contains_at(scene, i, n.id) {
                 continue;
             }
-            let Some(drawn) = scene.get(n.id, prop::FRAME) else { continue };
+            let Some(drawn) = scene_access::get_at(scene, i, n.id, prop::FRAME) else { continue };
             let was = scene.store().target(n.id, prop::FRAME).unwrap_or(drawn);
             if (was.w - geom.w(n)).abs() < 0.5 {
                 continue;
@@ -62,14 +62,14 @@ impl tracks::MotionState {
                     if !tree.is_present(c) { return false; }
                     let cn = tree.node(c);
                     !cn.has_live_rect()
-                        && scene.contains(cn.id)
-                        && !matches!(scene.phase(cn.id), Some(PresencePhase::Exiting { .. }))
+                        && scene_access::contains_at(scene, c, cn.id)
+                        && !matches!(scene_access::phase_at(scene, c, cn.id), Some(PresencePhase::Exiting { .. }))
                 })
                 .collect();
             let anchor = present.iter().copied()
                 .find(|&c| old.old_slot_by_id(tree.node(c).id, Some(c)).is_some_and(|o| Self::drew_old(old, seen, o, &mut stack)))
                 .or(present.first().copied());
-            let jump = anchor.and_then(|c| scene.get(tree.node(c).id, prop::FRAME).map(|r| r.x - geom.local_tree(tree, c).x)).unwrap_or(0.0);
+            let jump = anchor.and_then(|c| scene_access::get_at(scene, c, tree.node(c).id, prop::FRAME).map(|r| r.x - geom.local_tree(tree, c).x)).unwrap_or(0.0);
             held.resize(cap, false);
             for j in tree.walk_present_from(i) {
                 held[j] = true;

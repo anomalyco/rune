@@ -331,9 +331,7 @@ impl RuntimeCore {
         let corner_radius = if link_idx.is_some() {
             4.0 * zoom
         } else {
-            let radii = self
-                .scene
-                .presented(n.id)
+            let radii = self.scene_presented_at(i, n.id)
                 .map_or_else(|| n.vis.radii(), |p| p.radius.0);
             let max_r = radii.into_iter().fold(0.0f32, f32::max);
             if max_r.is_finite() && max_r > 0.0 { max_r * drawn_scale * zoom } else { 0.0 }

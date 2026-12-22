@@ -270,7 +270,7 @@ impl RuntimeCore {
         let Some(target_idx) = self.presented_index(key) else {
             return Vec::new();
         };
-        let Some(target_p) = self.scene.presented(self.tree.node(target_idx).id) else {
+        let Some(target_p) = self.scene_presented_at(target_idx, self.tree.node(target_idx).id) else {
             return Vec::new();
         };
         let Some(target_box) = self.node_visible_box(target_idx, &target_p, vp, true) else {
@@ -503,7 +503,7 @@ impl RuntimeCore {
         if !n.vis.occludes() {
             return None;
         }
-        let p = self.scene.presented(n.id)?;
+        let p = self.scene_presented_at(i, n.id)?;
         let h = *self.paint.inh_scratch.get(i)?;
         let o = (h.opacity * self.tree.effective_layer_opacity(i) * n.vis.paint_alpha).clamp(0.0, 1.0);
         if !o.is_finite() || o <= ALPHA_EPS {
@@ -567,12 +567,12 @@ impl RuntimeCore {
             n.material.is_some() && native_materials_on && !self.paint.material_fallback(n.id);
         let focus_flat = n.focus.flat_within && self.focus_within(i);
         let hov_v = if !focus_flat && (n.vis.tracks_hover_paint() || store.is_animating(n.id, P_HOVER_C)) {
-            self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
+            self.scene_get_at(i, n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let prs_v = if n.vis.tracks_press() || store.is_animating(n.id, P_PRESS_C) {
-            self.scene.get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
+            self.scene_get_at(i, n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
         } else {
             0.0
         };

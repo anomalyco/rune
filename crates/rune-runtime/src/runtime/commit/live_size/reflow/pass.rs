@@ -255,8 +255,8 @@ impl RuntimeCore {
             if !self.tree.is_present(idx)
                 || !self.tree.contains_descendant(subroot, idx)
                 || self.tree.node(idx).id != r.id
-                || !self.scene.contains(r.id)
-                || (exiting_any && matches!(self.scene.phase(r.id), Some(PresencePhase::Exiting { .. })))
+                || !self.scene_contains_at(idx, r.id)
+                || (exiting_any && matches!(self.scene_phase_at(idx, r.id), Some(PresencePhase::Exiting { .. })))
                 || taffy.mounted_node_index(r.id.0) != Some(idx)
             {
                 continue;
@@ -419,9 +419,9 @@ impl RuntimeCore {
                 any_rect_changed = true;
                 if animate_reflow {
                     let anim = reflow_frame_anim(&self.tree, i, &self.commit.virtuals, &self.scene, nl);
-                    self.scene.set_frame(n.id, nl, anim);
+                    crate::runtime::motion::scene_access::set_frame(&mut self.scene, n.id, nl, anim);
                 } else {
-                    self.scene.land_frame(n.id, nl);
+                    crate::runtime::motion::scene_access::land_frame(&mut self.scene, n.id, nl);
                 }
             }
         }

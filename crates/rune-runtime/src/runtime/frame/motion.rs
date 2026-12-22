@@ -754,7 +754,7 @@ impl RuntimeCore {
                 !scene.exiting().is_empty()
                     && std::iter::successors(Some(i), |&p| tree.node(p).parent()).any(|p| {
                         matches!(
-                            scene.phase(tree.node(p).id),
+                            scene_access::phase_at(scene, p, tree.node(p).id),
                             Some(PresencePhase::Exiting { .. })
                         )
                     })

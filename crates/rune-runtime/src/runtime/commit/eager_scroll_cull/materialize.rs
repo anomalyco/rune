@@ -233,7 +233,7 @@ impl RuntimeCore {
             self.paint.drawn[row_slot] = [rx, ry, row_local.w, row_local.h];
             self.paint.spatial.record_node_sid(row_slot, drawn_len, row_sid);
         }
-        if self.scene.contains(row_id) { self.scene.land_frame(row_id, row_local); }
+        if self.scene_contains_at(row_slot, row_id) { self.scene_land_frame_at(row_slot, row_id, row_local); }
         self.tree.node_mut(row_slot).epoch = crate::runtime::paint::state::next_epoch();
         let mut cur = next_present_in_subtree(self.tree.slots_slice(), self.tree.topo(), row_slot, row_slot);
         while let Some(j) = cur {
@@ -277,7 +277,7 @@ impl RuntimeCore {
                 self.paint.drawn[j] = [rx + dx, ry + dy, local.w, local.h];
                 self.paint.spatial.record_node_sid(j, drawn_len, row_sid);
             }
-            if self.scene.contains(nid) { self.scene.land_frame(nid, local); }
+            if self.scene_contains_at(j, nid) { self.scene_land_frame_at(j, nid, local); }
         }
         self.commit.layout.clear_box_written();
         self.paint.record_moved(self.tree.walk_present_from(row_slot).map(|s| self.tree.node(s).id));

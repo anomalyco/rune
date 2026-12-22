@@ -249,7 +249,7 @@ impl RuntimeCore {
                     continue;
                 }
                 let n = self.tree.node(i);
-                if self.scene.presented(n.id).is_none()
+                if self.scene_presented_at(i, n.id).is_none()
                     || self.subtree_exiting(i)
                     || self.subtree_unmounted(i)
                     || self.tree.node_is_secure(i)

@@ -129,7 +129,7 @@ impl RuntimeCore {
             || node.above.is_some()
             || node.vis_flags.raise()
             || self.paint.inh_scratch.get(i).is_some_and(|h| h.anchor_hidden())
-            || self.scene.presented(node.id).is_none()
+            || self.scene_presented(node.id).is_none()
         {
             return 0;
         }
@@ -418,8 +418,8 @@ impl RuntimeCore {
                 }
             }
         }
-        for (_, id) in unmount {
-            self.scene.unmount(NodeId(id));
+        for (slot, id) in unmount {
+            self.scene_unmount_at(slot, NodeId(id));
         }
     }
 

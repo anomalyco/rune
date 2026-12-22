@@ -72,7 +72,7 @@ fn ancestor_scene_offset_old(old: &types::OldTreeView<'_>, scene: &Scene, parent
         if limit == 0 { break; }
         limit -= 1;
         let Some(n) = old.old_node(pi) else { break };
-        if let Some(o) = scene.get(n.id, prop::OFFSET) {
+        if let Some(o) = scene_access::get(scene, n.id, prop::OFFSET) {
             off[0] += o.x;
             off[1] += o.y;
         }
@@ -94,10 +94,10 @@ pub(super) fn match_geometry_from_flight(env: &MatchEnv<'_>, scene: &mut Scene, 
     });
     let anc_off = ancestor_scene_offset_old(&env.old, scene, from_node.parent());
     let row_h = from_built.and_then(|k| paint.row_h.get(k)).copied().unwrap_or(-1.0);
-    let from_p = scene.presented(args.from);
+    let from_p = scene_access::presented(scene, args.from);
     let p_rect = from_p.map_or_else(|| env.old_geom.local_old(&env.old, args.from_i), |p| p.rect);
     let from_own_sc = from_p.map_or(1.0, |p| p.transform.scale.x)
-        * if from_node.scale_track() { scene.get(args.from, P_SCALE).unwrap_or(from_node.static_scale) } else { from_node.static_scale }
+        * if from_node.scale_track() { scene_access::get(scene, args.from, P_SCALE).unwrap_or(from_node.static_scale) } else { from_node.static_scale }
         * tracks::interaction_scale(scene, from_node, env.old_geom.target_old(&env.old, args.from_i));
     let delta = tracks::flight_rest_delta(scene, from_node, p_rect, from_own_sc, row_h, held, dxy, anc_off, env.root_dy);
     let travel = scene.store().sample(args.from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));

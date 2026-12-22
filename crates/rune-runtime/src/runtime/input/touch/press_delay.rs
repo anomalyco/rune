@@ -160,22 +160,22 @@ impl RuntimeCore {
         let snap_reduced = n.press_snap_reduced();
         let mut flashed = false;
         if tracks_press {
-            self.scene.set(id, P_PRESS, 1.0);
+            self.scene_set_at(i, id, P_PRESS, 1.0);
             flashed = true;
         }
         if let Some([sx, sy]) = press_scale.filter(|_| !self.reduced_motion || snap_reduced) {
-            self.scene.set(id, P_PRESS_SCALE, sx);
+            self.scene_set_at(i, id, P_PRESS_SCALE, sx);
             if sx != sy {
-                self.scene.set(id, P_PRESS_SCALE_Y, sy);
+                self.scene_set_at(i, id, P_PRESS_SCALE_Y, sy);
             } else if self.scene.store().has(id, P_PRESS_SCALE_Y) {
-                self.scene.set(id, P_PRESS_SCALE_Y, 1.0);
+                self.scene_set_at(i, id, P_PRESS_SCALE_Y, 1.0);
                 self.scene.store_mut().remove(id, P_PRESS_SCALE_Y);
             }
             flashed = true;
         }
         if let Some(off) = press_offset.filter(|_| !self.reduced_motion) {
-            self.scene.set(id, P_PRESS_OX, off[0]);
-            self.scene.set(id, P_PRESS_OY, off[1]);
+            self.scene_set_at(i, id, P_PRESS_OX, off[0]);
+            self.scene_set_at(i, id, P_PRESS_OY, off[1]);
             flashed = true;
         }
         if flashed {
@@ -215,9 +215,9 @@ impl RuntimeCore {
         ] {
             if self.scene.store().has(id, prop)
                 && (self.scene.store().target(id, prop) != Some(rest)
-                    || self.scene.get(id, prop) != Some(rest))
+                    || self.scene_get(id, prop) != Some(rest))
             {
-                self.scene.set(id, prop, rest);
+                self.scene_set(id, prop, rest);
                 snapped = true;
             }
         }

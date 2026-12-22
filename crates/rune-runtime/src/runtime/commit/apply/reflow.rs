@@ -102,7 +102,7 @@ impl RuntimeCore {
             if front.parent() != Some(parent) || !front.in_flow() || front.frame_motion() != node.frame_motion()
                 || !same_span(slots, geom, node, front) { return; }
             span = sample(scene, front)
-                .or_else(|| scene.get(front.id, prop::FRAME).map(|f| (f, MRect::ZERO)));
+                .or_else(|| scene_access::get_at(scene, front_slot, front.id, prop::FRAME).map(|f| (f, MRect::ZERO)));
             if span.is_none() { return; }
         } else if let Some(j) = above(tree, geom, i) && let Some((f, v)) = sample(scene, tree.node(j)) {
             start.y += f.bottom() - geom.local_tree(tree, j).bottom();
@@ -132,7 +132,7 @@ impl RuntimeCore {
         }
 
         if start == node_local && velocity == MRect::ZERO { return; }
-        scene.set(node.id, prop::FRAME, start);
+        scene_access::set(scene, node.id, prop::FRAME, start);
         scene.animate_with_velocity(node.id, prop::FRAME, node_local, velocity, anim);
         scene.store_mut().mark_reflow(node.id, prop::FRAME);
     }
@@ -161,7 +161,7 @@ impl RuntimeCore {
         let label = n.in_flow() && n.input.is_none() && new_geom.has_zero_inset(n);
         let joined = label && reflowing && !motion.reflow_widths.contains_key(&n.id);
         let prefix = joined && motion.wrap_glides.contains_key(&n.id);
-        let Some(frame) = scene.get(n.id, prop::FRAME) else { return };
+        let Some(frame) = scene_access::get_at(scene, i, n.id, prop::FRAME) else { return };
         // A token arriving with the width change has no departing line.
         // Keep its measured break even when the prefix is already gliding.
         let incoming = prefix || (label && frame.w < new_size.0 && spec.reveal >= 0.0

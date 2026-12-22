@@ -198,7 +198,7 @@ impl RuntimeCore {
             crate::runtime::semantic::hooks::with_accessible_name_lookup(sem_view, |accessible_name| {
                 let build = |i: usize| {
                         let n = self.tree.node(i);
-                        let p = self.scene.presented(n.id)?;
+                        let p = self.scene_presented_at(i, n.id)?;
                         let exiting = self.subtree_exiting(i);
                         let flight = self.motion.flights().iter().find(|f| f.lands(&n.path, n.key.as_deref()));
                         let mut moving = flight.is_some() || animating(n.id) || self.motion.grows.get(&n.id).is_some_and(|g| g.moving());
@@ -398,8 +398,8 @@ impl RuntimeCore {
                             scroll_axes: [n.scroll.is_some() && n.scroll_axes.x(), n.scroll.is_some() && n.scroll_axes.y()],
                             raised: n.vis_flags.raise(),
                             hover: if (n.focus.highlight.is_some() && self.highlight_visible(i)) || (n.focus.fill.is_some() && self.focus_ring_visible(i)) { 1.0 }
-                                else { self.scene.get(n.id, P_HOVER).unwrap_or(0.0) },
-                            press: self.scene.get(n.id, P_PRESS).unwrap_or(0.0),
+                                else { self.scene_get_at(i, n.id, P_HOVER).unwrap_or(0.0) },
+                            press: self.scene_get_at(i, n.id, P_PRESS).unwrap_or(0.0),
                             moving,
                             parent: n.parent(),
                             visible,
@@ -603,7 +603,7 @@ impl RuntimeCore {
     /// for `--tree` JSON.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))] #[doc(hidden)] pub fn presented_shadows_by_path(&self) -> HashMap<String, Vec<crate::el::Shadow>> {
         self.tree.walk_nodes().filter_map(|(i, n)| {
-            self.scene.presented(n.id)?;
+            self.scene_presented_at(i, n.id)?;
             let shadows = self.presented_shadows_at(i);
             (!shadows.is_empty()).then(|| (n.path.to_string(), shadows))
         }).collect()
@@ -614,7 +614,7 @@ impl RuntimeCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))] #[doc(hidden)] pub fn presented_baselines_by_path(&self) -> HashMap<String, f32> {
         let s = self.env.scale;
         self.tree.walk_nodes().filter_map(|(i, n)| {
-            self.scene.presented(n.id)?;
+            self.scene_presented_at(i, n.id)?;
             let mounted = self.commit.layout.mounted_node_index(n.id.0) == Some(i);
             let local_b = mounted
                 .then(|| self.commit.layout.first_baseline(n.taffy))
@@ -644,7 +644,7 @@ impl RuntimeCore {
             if self.tree.node_is_secure(i) {
                 return None;
             }
-            self.scene.presented(n.id)?;
+            self.scene_presented_at(i, n.id)?;
             let spec = n.text_spec()?;
             if spec.display_str(n.input.as_deref()).is_empty() && spec.cold.inline_boxes.is_empty() {
                 return None;
@@ -671,7 +671,7 @@ impl RuntimeCore {
                     || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion)
             });
         Some(Pose {
-            rotation: self.scene.presented(n.id).map_or(n.vis.rotate, |p| p.transform.rotate),
+            rotation: self.scene_presented_at(i, n.id).map_or(n.vis.rotate, |p| p.transform.rotate),
             rotate_y: presented_rotate_y(&self.scene, n),
             rotate_x: presented_rotate_x(&self.scene, n),
             scale: self.paint.inh_mod_of(self.paint.inh_scratch.get(i)?).scale,

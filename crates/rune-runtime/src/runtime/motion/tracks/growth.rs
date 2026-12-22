@@ -472,7 +472,7 @@ impl RuntimeCore {
                             nested_deficits.remove(id);
                         }
                         Stack::fold_retired_pinned_after(pinned_after, pinned_lead, *id, last_kept);
-                        if matches!(self.scene.phase(*id), Some(PresencePhase::Exiting { .. }))
+                        if matches!(scene_access::phase(&self.scene, *id), Some(PresencePhase::Exiting { .. }))
                             && !shut_exits.contains(id)
                         {
                             shut_exits.push(*id);

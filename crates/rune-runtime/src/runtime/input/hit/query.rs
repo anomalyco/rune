@@ -256,7 +256,7 @@ impl RuntimeCore {
     /// Unmounted in this commit (an instant removal), though still listed until the next.
     #[doc(hidden)] pub fn subtree_unmounted(&self, mut i: usize) -> bool {
         loop {
-            if !self.scene.contains(self.tree.node(i).id) { return true; }
+            if !self.scene_contains_at(i, self.tree.node(i).id) { return true; }
             let Some(parent) = self.tree.node(i).parent() else { return false };
             i = parent;
         }
@@ -264,7 +264,7 @@ impl RuntimeCore {
 
     #[inline]
     #[doc(hidden)] pub fn is_exiting(&self, id: NodeId) -> bool {
-        !self.scene.exiting().is_empty() && matches!(self.scene.phase(id), Some(PresencePhase::Exiting { .. }))
+        !self.scene.exiting().is_empty() && matches!(self.scene_phase(id), Some(PresencePhase::Exiting { .. }))
     }
 
     /// The single reachable editor in a textbox. Only resolve descendants on presses;

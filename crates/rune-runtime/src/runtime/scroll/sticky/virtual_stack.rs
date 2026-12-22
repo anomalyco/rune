@@ -206,12 +206,10 @@ impl RuntimeCore {
                 let Some((StickyEdge::Top, inset, tail)) = self.sticky_y_of(j) else {
                     continue;
                 };
-                let Some(p) = self.scene.presented(n.id) else {
+                let Some(p) = self.scene_presented_at(j, n.id) else {
                     continue;
                 };
-                let own_off = self
-                    .scene
-                    .get(n.id, prop::OFFSET)
+                let own_off = self.scene_get_at(j, n.id, prop::OFFSET)
                     .unwrap_or(rune_motion::Vec2::ZERO);
                 let row_dy = (f64::from(self.paint.row_dy_at(j))
                     + self.virtual_growth_origin(j)) as f32;

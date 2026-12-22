@@ -75,7 +75,7 @@ impl RuntimeCore {
         if self.scene.store().target(id, P_PRESS).unwrap_or(0.0) != press_want {
             changed = true;
             if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS, 0.0, press_want) {
-                self.scene.animate(
+                self.scene_animate_at(i,
                     id,
                     P_PRESS,
                     press_want,
@@ -92,37 +92,37 @@ impl RuntimeCore {
             // Switching a held node from non-uniform to uniform clears `P_PRESS_SCALE_Y`
             // immediately so it returns cleanly to the zero-layer crisp uniform fast path.
             if active && !non_uniform && self.scene.store().has(id, P_PRESS_SCALE_Y) {
-                self.scene.set(id, P_PRESS_SCALE_Y, 1.0);
+                self.scene_set_at(i, id, P_PRESS_SCALE_Y, 1.0);
                 self.scene.store_mut().remove(id, P_PRESS_SCALE_Y);
                 changed = true;
             }
             let y_active = non_uniform
                 || self.scene.store().is_animating(id, P_PRESS_SCALE_Y)
                 || self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0
-                || self.scene.get(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0;
+                || self.scene_get_at(i, id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0;
             if want_x != 1.0 || (y_active && want_y != 1.0) {
                 track_active_id(active_tracks, id);
             }
             if self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want_x {
                 changed = true;
                 if snap_reduced {
-                    self.scene.set(id, P_PRESS_SCALE, want_x);
+                    self.scene_set_at(i, id, P_PRESS_SCALE, want_x);
                 } else if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS_SCALE, 1.0, want_x) {
-                    self.scene.animate(id, P_PRESS_SCALE, want_x, anim);
+                    self.scene_animate_at(i, id, P_PRESS_SCALE, want_x, anim);
                 }
             }
             if y_active && self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != want_y {
                 changed = true;
                 if snap_reduced {
-                    self.scene.set(id, P_PRESS_SCALE_Y, want_y);
+                    self.scene_set_at(i, id, P_PRESS_SCALE_Y, want_y);
                 } else if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS_SCALE_Y, 1.0, want_y) {
-                    self.scene.animate(id, P_PRESS_SCALE_Y, want_y, anim);
+                    self.scene_animate_at(i, id, P_PRESS_SCALE_Y, want_y, anim);
                 }
             }
         } else if has_stale_scale {
             for prop in [P_PRESS_SCALE, P_PRESS_SCALE_Y] {
                 if self.scene.store().has(id, prop) {
-                    self.scene.set(id, prop, 1.0);
+                    self.scene_set_at(i, id, prop, 1.0);
                     self.scene.store_mut().remove(id, prop);
                     changed = true;
                 }
@@ -139,7 +139,7 @@ impl RuntimeCore {
                 if self.scene.store().target(id, prop).unwrap_or(0.0) != target {
                     changed = true;
                     if paint_tracks::ready_from_rest(&mut self.scene, id, prop, 0.0, target) {
-                        self.scene.animate(id, prop, target, anim);
+                        self.scene_animate_at(i, id, prop, target, anim);
                     }
                 }
             }
@@ -288,8 +288,8 @@ impl RuntimeCore {
             if press_scale.is_none()
                 && (self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != 1.0
                     || self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0
-                    || self.scene.get(id, P_PRESS_SCALE).unwrap_or(1.0) != 1.0
-                    || self.scene.get(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0)
+                    || self.scene_get_at(i, id, P_PRESS_SCALE).unwrap_or(1.0) != 1.0
+                    || self.scene_get_at(i, id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0)
             {
                 return true;
             }
@@ -315,7 +315,7 @@ impl RuntimeCore {
                 let y_active = non_uniform
                     || self.scene.store().is_animating(id, P_PRESS_SCALE_Y)
                     || self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0
-                    || self.scene.get(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0;
+                    || self.scene_get_at(i, id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0;
                 if y_active {
                     let want_y = if active && non_uniform { sy } else { 1.0 };
                     if self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != want_y {
@@ -407,9 +407,9 @@ impl RuntimeCore {
                     || store.target(f.id, P_HOVER).unwrap_or(0.0) != target
                 {
                     if !self.scene.store().has(f.id, P_HOVER) {
-                        self.scene.set(f.id, P_HOVER, 0.0);
+                        self.scene_set_at(f.i, f.id, P_HOVER, 0.0);
                     }
-                    self.scene.animate(f.id, P_HOVER, target, f.anim);
+                    self.scene_animate_at(f.i, f.id, P_HOVER, target, f.anim);
                 }
                 continue;
             }
@@ -418,9 +418,9 @@ impl RuntimeCore {
             let (prop, rest) = (f.kind.prop(), f.kind.rest());
             if paint_tracks::ready_from_rest(&mut self.scene, f.id, prop, rest, f.target) {
                 if f.kind == FlipKind::Hover && unseen.get_or_insert_with(|| self.drew_nothing()).get(f.i).copied().unwrap_or(false) {
-                    self.scene.set(f.id, prop, f.target);
+                    self.scene_set_at(f.i, f.id, prop, f.target);
                 } else {
-                    self.scene.animate(f.id, prop, f.target, f.anim);
+                    self.scene_animate_at(f.i, f.id, prop, f.target, f.anim);
                 }
             }
             changed = true;
@@ -450,10 +450,10 @@ impl RuntimeCore {
 /// Snaps track `prop` of node `id` back to `rest` immediately when it is away from rest.
 fn snap_track_to_rest(scene: &mut Scene, id: NodeId, prop: Prop<f32>, rest: f32) -> bool {
     if !scene.store().has(id, prop)
-        || (scene.store().target(id, prop) == Some(rest) && scene.get(id, prop) == Some(rest))
+        || (scene.store().target(id, prop) == Some(rest) && scene_access::get(scene, id, prop) == Some(rest))
     {
         return false;
     }
-    scene.set(id, prop, rest);
+    scene_access::set(scene, id, prop, rest);
     true
 }

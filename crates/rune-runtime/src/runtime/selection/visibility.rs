@@ -53,7 +53,7 @@ impl RuntimeCore {
                     return true;
                 }
             }
-            if let Some(p) = self.scene.presented(n.id) {
+            if let Some(p) = self.scene_presented_at(j, n.id) {
                 let mut own = p.opacity;
                 if own <= 0.001 {
                     let entering = p.phase == PresencePhase::Entering
@@ -62,7 +62,7 @@ impl RuntimeCore {
                     if !entering {
                         return true;
                     }
-                    own = self.scene.get(n.id, prop::OPACITY).unwrap_or(n.vis.opacity).clamp(0.0, 1.0);
+                    own = self.scene_get_at(j, n.id, prop::OPACITY).unwrap_or(n.vis.opacity).clamp(0.0, 1.0);
                 }
                 if n.vis.group_opacity.is_some() {
                     let parent_group = std::iter::successors(n.parent(), |&k| self.tree.node(k).parent())
@@ -70,7 +70,7 @@ impl RuntimeCore {
                             let an = self.tree.node(k);
                             an.vis.tracks_hover_paint() || an.vis_flags.hover_group()
                         })
-                        .map_or(0.0, |k| self.scene.get(self.tree.node(k).id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0));
+                        .map_or(0.0, |k| self.scene_get_at(k, self.tree.node(k).id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0));
                     own *= group_factor(
                         &self.scene,
                         self.kbd.focus.keyboard(),
@@ -84,7 +84,7 @@ impl RuntimeCore {
                     return true;
                 }
                 let static_k = if n.scale_track() {
-                    self.scene.get(n.id, P_SCALE).unwrap_or(n.static_scale)
+                    self.scene_get_at(j, n.id, P_SCALE).unwrap_or(n.static_scale)
                 } else {
                     n.static_scale
                 };

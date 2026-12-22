@@ -362,7 +362,7 @@ impl<'a> SemanticView<'a> {
 
     #[inline(always)]
     #[doc(hidden)] pub fn scene_contains(self, id: NodeId) -> bool {
-        self.core.scene.contains(id)
+        self.core.scene_contains(id)
     }
 
     #[inline(always)]

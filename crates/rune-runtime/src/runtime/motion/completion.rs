@@ -115,16 +115,16 @@ impl RuntimeCore {
             && self.scene.store().target(id, prop).unwrap_or(identity) != to
         {
             if !self.scene.store().has(id, prop) {
-                self.scene.set(id, prop, identity);
+                self.scene_set(id, prop, identity);
             }
-            self.scene.animate(
+            self.scene_animate(
                 id,
                 prop,
                 to,
                 Anim { curve: rune_motion::Curve::Instant, delay: 0.0, ..anim },
             );
         } else {
-            self.scene.set(id, prop, to);
+            self.scene_set(id, prop, to);
         }
     }
 
@@ -142,14 +142,14 @@ impl RuntimeCore {
         spring: Spring,
     ) {
         if quiet {
-            self.scene.set(id, prop, to);
+            self.scene_set(id, prop, to);
         } else if self.reduced_motion {
             self.set_or_complete_reduced(id, prop, to, identity, motion);
         } else if self.scene.store().target(id, prop) != Some(to) {
             if !self.scene.store().has(id, prop) {
-                self.scene.set(id, prop, identity);
+                self.scene_set(id, prop, identity);
             }
-            self.scene.animate(id, prop, to, motion.unwrap_or_else(|| spring.into()));
+            self.scene_animate(id, prop, to, motion.unwrap_or_else(|| spring.into()));
         }
     }
 

@@ -21,8 +21,8 @@ fn is_quiet_live_track_bound(bound: &Bound, is_present: bool, exiting_any: bool,
         && bound.is_tween()
         && bound.enter.is_none()
         && bound.leave.is_none()
-        && scene.contains(node_id)
-        && !(exiting_any && matches!(scene.phase(node_id), Some(PresencePhase::Exiting { .. })))
+        && scene_access::contains(scene, node_id)
+        && !(exiting_any && matches!(scene_access::phase(scene, node_id), Some(PresencePhase::Exiting { .. })))
 }
 
 #[inline]
@@ -51,7 +51,7 @@ fn layout_plain_single(tn: &mut types::NodeText, rare: &mut types::NodeRare, tex
 
 #[inline]
 fn apply_direct<T: rune_motion::Animatable>(scene: &mut Scene, id: NodeId, p: Prop<T>, value: T, snap: bool) {
-    if snap { scene.snap(id, p, value); } else { scene.set(id, p, value); }
+    if snap { scene_access::snap(scene, id, p, value); } else { scene_access::set(scene, id, p, value); }
 }
 
 impl timer_wake::FrameState {
@@ -182,7 +182,7 @@ impl timer_wake::FrameState {
                         only_quiet_tracks = false;
                         paint_text_changed = true;
                         node.epoch = crate::runtime::paint::state::next_epoch();
-                        if !node.is_secure() && scene.contains(node_id) { text_changed = true; }
+                        if !node.is_secure() && scene_access::contains_at(scene, i, node_id) { text_changed = true; }
                     }
                     if layout_text_in_place {
                         let geom = types::NodeGeom::curr(taffy, local_overrides, exiting_boxes, hidden_boxes, root_origins);
@@ -268,8 +268,8 @@ impl timer_wake::FrameState {
                 if bound.property == Property::Fill {
                     let is_direct = only_direct_fills && is_present && no_anim && !active_now
                         && matches!(op, LatchOp::Set(_) | LatchOp::Snap(_))
-                        && scene.contains(node_id)
-                        && !(exiting_any && matches!(scene.phase(node_id), Some(PresencePhase::Exiting { .. })))
+                        && scene_access::contains_at(scene, i, node_id)
+                        && !(exiting_any && matches!(scene_access::phase_at(scene, i, node_id), Some(PresencePhase::Exiting { .. })))
                         && !scene.store().is_animating(node_id, P_FILL);
                     if is_direct {
                         if !self.last_latch_direct_fills.iter().any(|&(_, id)| id == node_id) {
@@ -404,10 +404,10 @@ fn apply_size_bound(
     }
     let p = if is_height { P_LIVE_H } else { P_LIVE_W };
     if bound.is_auto_open() && matches!(op, LatchOp::Snap(b) if sanitize_live_size(f32::decode(b)).is_none()) {
-        if let Some(h) = sanitize_live_size(node_size.1) { scene.snap(id, p, h); }
+        if let Some(h) = sanitize_live_size(node_size.1) { scene_access::snap(scene, id, p, h); }
         return Some(false);
     }
-    let fallback = scene.get(id, p).unwrap_or(if is_height { node_size.1 } else { node_size.0 });
+    let fallback = scene_access::get(scene, id, p).unwrap_or(if is_height { node_size.1 } else { node_size.0 });
     let valid = match op {
         LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } => sanitize_live_size(f32::decode(b)).is_some(),
         LatchOp::Pulse { active: a, rest: r, .. } => sanitize_live_size(f32::decode(a)).is_some() && sanitize_live_size(f32::decode(r)).is_some(),
@@ -420,7 +420,7 @@ fn apply_size_bound(
         return Some(false);
     }
     if running { *springs = true; }
-    if let Some(v) = scene.get(id, p).and_then(sanitize_live_size) {
+    if let Some(v) = scene_access::get(scene, id, p).and_then(sanitize_live_size) {
         patches.push(LiveSizePatch { id, is_height, value: v });
     }
     bound.is_auto_size().then_some(true)

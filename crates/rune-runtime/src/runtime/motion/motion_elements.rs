@@ -114,7 +114,7 @@ impl RuntimeCore {
             let exiting = self.is_exiting(node.id) || node.parent().is_some_and(|p| down[p].2);
             down[i] = (parent.unwrap_or(u32::MAX), pass | VISITED, exiting);
             if exiting { flags |= MotionElement::EXITING; }
-            let Some(p) = self.scene.presented(node.id) else { return };
+            let Some(p) = self.scene_presented_at(i, node.id) else { return };
             let flight = if self.motion.flights.is_empty() { None } else { self.motion.flights.iter().find(|f| f.lands(&node.path, node.key.as_deref())) };
             if flight.is_some() || self.motion.reveals.get(&node.id).is_some_and(|r| r.fading()) { flags |= MotionElement::GROWING; }
             if intent(node) || self.motion.landing_holds.holds(node.id) { flags |= MotionElement::LIVE; }

@@ -569,7 +569,7 @@ impl RuntimeCore {
     /// `(target, zoom, bounds)` so an exiting overlay can hold its last valid position if its
     /// anchor unmounts.
     #[doc(hidden)] pub fn anchored_inh(&self, i: usize, j: usize, a: &Anchor, p: &rune_motion::Presented, pinh: &mut Inh, pcold: &mut InhCold) -> ([f32; 4], f32, [f32; 4]) {
-        let tracked = |m: &Node| if m.scale_track() { self.scene.get(m.id, P_SCALE).unwrap_or(m.static_scale) } else { m.static_scale };
+        let tracked = |m: &Node| if m.scale_track() { self.scene_get(m.id, P_SCALE).unwrap_or(m.static_scale) } else { m.static_scale };
         let k = sanitize_zoom(inherited_zoom_inner_tree(&self.tree, self.key_index(), i, &tracked, 0));
         let inset_win = self.anchor_window_bounds(false);
         let d = self.paint.drawn[j];
@@ -596,7 +596,7 @@ impl RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn anchored_inh_scaled(&self, i: usize, j: usize, a: &Anchor, p: &rune_motion::Presented, scale_ratio: f32, pinh: &mut Inh, pcold: &mut InhCold) -> f32 {
         let sr = if scale_ratio.is_finite() && scale_ratio > 0.0 { scale_ratio } else { 1.0 };
-        let tracked = |m: &Node| if m.scale_track() { self.scene.get(m.id, P_SCALE).unwrap_or(m.static_scale) } else { m.static_scale };
+        let tracked = |m: &Node| if m.scale_track() { self.scene_get(m.id, P_SCALE).unwrap_or(m.static_scale) } else { m.static_scale };
         let base_k = sanitize_zoom(inherited_zoom_inner_tree(&self.tree, self.key_index(), i, &tracked, 0));
         let inset_win = self.anchor_window_bounds(false);
         let d = self.paint.drawn[j];
@@ -703,7 +703,7 @@ impl RuntimeCore {
         );
         let pivot = attach_point(a, target, [ax, ay, ax + w, ay + h]);
         let pivot = if pivot[0].is_finite() && pivot[1].is_finite() { pivot } else { [ax, ay] };
-        let world = self.scene.world(self.tree.node(i).id).unwrap_or(p.rect);
+        let world = self.scene_world_at(i, self.tree.node(i).id).unwrap_or(p.rect);
         let (wx, wy) = (
             if world.x.is_finite() { world.x } else { 0.0 },
             if world.y.is_finite() { world.y } else { 0.0 },

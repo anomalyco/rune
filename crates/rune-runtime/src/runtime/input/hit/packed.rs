@@ -265,8 +265,8 @@ impl PickGrid {
         }
         self.scale_snapshot.iter().all(|&(idx, hb, gb)| {
             let Some(n) = tree.get_node(idx as usize) else { return false; };
-            scene.get(n.id, P_HOVER_SCALE).unwrap_or(1.0).to_bits() == hb
-                && scene.get(n.id, P_GROUP_SCALE).unwrap_or(1.0).to_bits() == gb
+            scene_access::get_at(scene, idx as usize, n.id, P_HOVER_SCALE).unwrap_or(1.0).to_bits() == hb
+                && scene_access::get_at(scene, idx as usize, n.id, P_GROUP_SCALE).unwrap_or(1.0).to_bits() == gb
         })
     }
 
@@ -598,8 +598,8 @@ impl RuntimeCore {
                     && (vc.hover_scale.is_some() || vc.group_scale.is_some())
                     && let Ok(i32_idx) = u32::try_from(idx)
                 {
-                    let hb = self.scene.get(node.id, P_HOVER_SCALE).unwrap_or(1.0).to_bits();
-                    let gb = self.scene.get(node.id, P_GROUP_SCALE).unwrap_or(1.0).to_bits();
+                    let hb = self.scene_get_at(idx, node.id, P_HOVER_SCALE).unwrap_or(1.0).to_bits();
+                    let gb = self.scene_get_at(idx, node.id, P_GROUP_SCALE).unwrap_or(1.0).to_bits();
                     pg.scale_snapshot.push((i32_idx, hb, gb));
                 }
             }

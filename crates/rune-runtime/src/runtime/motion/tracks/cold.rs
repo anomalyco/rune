@@ -191,7 +191,7 @@ pub(super) fn prune_landed_flights(motion: &mut MotionState, scene: &Scene, trac
     // Screen travel ends once it lands and no ancestor still moves. An exiting flight
     // stays lifted until it's gone.
     motion.flying.retain(|(id, _)| {
-        scene.store().has(*id, prop::TRAVEL) || matches!(scene.phase(*id), Some(PresencePhase::Exiting { .. }))
+        scene.store().has(*id, prop::TRAVEL) || matches!(scene_access::phase(scene, *id), Some(PresencePhase::Exiting { .. }))
     });
     if motion.flying.len() != before {
         let flipped = motion.launches.keep(&motion.flying, tracing);
@@ -206,9 +206,9 @@ pub(super) fn prune_landed_flights(motion: &mut MotionState, scene: &Scene, trac
 pub(super) fn prune_detached(
     motion: &mut MotionState, scene: &Scene, node_index: &NodeIndex, reveals_limit: usize, tracing: bool,
 ) {
-    if !motion.loops.is_empty() { motion.loops.retain(|id, _| scene.contains(*id)); }
+    if !motion.loops.is_empty() { motion.loops.retain(|id, _| scene_access::contains(scene, *id)); }
     if !motion.retreating_shadows.is_empty() {
-        motion.retreating_shadows.retain(|id, _| scene.contains(*id) && node_index.contains_key(id));
+        motion.retreating_shadows.retain(|id, _| scene_access::contains(scene, *id) && node_index.contains_key(id));
     }
     motion.cap_reveals(node_index, reveals_limit);
     // A growth stack whose container left the window (a closed tab) goes, and its rows'
@@ -216,7 +216,7 @@ pub(super) fn prune_detached(
     if !motion.stacks.is_empty() {
         let (before, grows) = (motion.stacks.len(), &mut motion.grows);
         motion.stacks.retain(|id, stack| {
-            let keep = node_index.contains_key(id) || scene.contains(*id);
+            let keep = node_index.contains_key(id) || scene_access::contains(scene, *id);
             if !keep {
                 for row in stack.order.iter().filter(|row| !node_index.contains_key(row)) { grows.remove(row); }
             }
@@ -246,8 +246,8 @@ pub(super) fn size_frac_slow(scene: &Scene, id: NodeId, rare: &types::NodeRare) 
     }
     if mask == 0 { return [None, None]; }
     [
-        ((mask & types::NodeRare::RETIRED_W_FRAC) != 0).then(|| scene.get(id, P_W_FRAC).unwrap_or(1.0).max(0.0)),
-        ((mask & types::NodeRare::RETIRED_H_FRAC) != 0).then(|| scene.get(id, P_H_FRAC).unwrap_or(1.0).max(0.0)),
+        ((mask & types::NodeRare::RETIRED_W_FRAC) != 0).then(|| scene_access::get(scene, id, P_W_FRAC).unwrap_or(1.0).max(0.0)),
+        ((mask & types::NodeRare::RETIRED_H_FRAC) != 0).then(|| scene_access::get(scene, id, P_H_FRAC).unwrap_or(1.0).max(0.0)),
     ]
 }
 
@@ -280,7 +280,7 @@ pub(super) fn flight_rest_delta_slow(
     scene: &Scene, n: &Node, p_rect: rune_motion::Rect, own_sc: f32, row_h: f32, args: FlightRestArgs,
 ) -> [f32; 4] {
     let (k_d, a_d, a_to) = args.held;
-    let own_off = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+    let own_off = scene_access::get(scene, n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
     let (end_rect, anc_off) = match scene.path_end(n.id) {
         Some(r) => (r.translated(own_off), args.anc_off),
         // Path ended while exiting: `p_rect` already rides `parent_origin` (includes `anc_off`).
@@ -409,8 +409,8 @@ pub(super) fn schedule_loop_wake(
 
 #[cold] #[inline(never)]
 pub(super) fn interaction_scale_slow(scene: &Scene, id: NodeId, has_press: bool, has_hover: bool, has_group: bool) -> f32 {
-    let pk = if has_press { scene.get(id, P_PRESS_SCALE).unwrap_or(1.0) } else { 1.0 };
-    let hk = if has_hover { scene.get(id, P_HOVER_SCALE).unwrap_or(1.0) } else { 1.0 };
-    let gk = if has_group { scene.get(id, P_GROUP_SCALE).unwrap_or(1.0) } else { 1.0 };
+    let pk = if has_press { scene_access::get(scene, id, P_PRESS_SCALE).unwrap_or(1.0) } else { 1.0 };
+    let hk = if has_hover { scene_access::get(scene, id, P_HOVER_SCALE).unwrap_or(1.0) } else { 1.0 };
+    let gk = if has_group { scene_access::get(scene, id, P_GROUP_SCALE).unwrap_or(1.0) } else { 1.0 };
     pk * hk * gk
 }
