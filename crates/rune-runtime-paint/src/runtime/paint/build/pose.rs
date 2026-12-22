@@ -81,6 +81,17 @@ impl PresentedOriginStack {
         self.len > 0 && self.entries[self.len - 1].0 == i
     }
 
+    /// Returns `(origin, anc_intent)` for `i` when `i` sits at the top of the stack.
+    #[inline(always)]
+    pub const fn top_origin_if(&self, i: usize) -> Option<([f64; 2], u32)> {
+        if self.len > 0 && self.entries[self.len - 1].0 == i {
+            let e = self.entries[self.len - 1];
+            Some((e.2, e.3 & Self::INTENT_MASK))
+        } else {
+            None
+        }
+    }
+
     /// Replaces the stack with a single pre-resolved root entry.
     #[inline]
     pub fn seed(&mut self, i: usize, node_id: NodeId, origin: [f64; 2], child_intent: u32) {
@@ -114,7 +125,8 @@ impl PresentedOriginStack {
     /// Resolves `node_id` (at tree index `i` with UI parent `node_parent`) using the closest
     /// matching ancestor on the stack, pushing `(i, node_id, origin, child_intent)` when
     /// `push_for_children` is true and capacity remains.
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn get(
         &mut self,
         ctx: scene_access::SceneReadCtx<'_>,
@@ -132,6 +144,31 @@ impl PresentedOriginStack {
             self.len += 1;
         }
         Some(p)
+    }
+
+    /// Compact pose lookup for rigid layout-shift planning without constructing `Presented`
+    /// on implicit-static nodes.
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
+    pub fn get_shift_pose(
+        &mut self,
+        ctx: scene_access::SceneReadCtx<'_>,
+        i: usize,
+        node_id: NodeId,
+        node_parent: Option<usize>,
+        push_for_children: bool,
+        check_scale_y: bool,
+    ) -> Option<scene_access::ShiftPose> {
+        let (parent_id, parent_origin, raw_intent) = self.unwind_parent(node_parent, 0);
+        let (sp, origin, child_intent) = scene_access::shift_pose_with_parent_origin(
+            ctx, i, node_id, parent_id, parent_origin, raw_intent & Self::INTENT_MASK, check_scale_y,
+        )?;
+        debug_assert!(child_intent <= Self::INTENT_MASK);
+        if push_for_children && self.len < self.entries.len() {
+            self.entries[self.len] = (i, node_id, origin, child_intent);
+            self.len += 1;
+        }
+        Some(sp)
     }
 
     /// Compact offscreen-skip pose lookup (raw snapped edges `[l, t, r, b]`), keeping entries

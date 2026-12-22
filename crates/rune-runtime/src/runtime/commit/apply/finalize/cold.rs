@@ -27,6 +27,7 @@ pub(super) struct RetireCtx<'a> {
     pub(super) scratch: &'a mut apply_scratch::ApplyScratch,
     pub(super) drew_nothing: &'a [bool],
     pub(super) exit_parents: &'a HashSet<NodeId>,
+    pub(super) park_scene_roots: &'a [u32],
     pub(super) has_sticky_next: bool,
     pub(super) instant: bool,
     pub(super) tracing: bool,
@@ -145,10 +146,16 @@ impl RuntimeCore {
         dropped_staged: &mut Vec<types::NodeSlot>,
     ) {
         let tree = &self.tree;
+        let scene = &mut self.scene;
         let slot_buf = self.commit.memo_reuse.parked.slot_buf_mut();
         self.commit.memo_reuse.park_staging.retain(|p| {
             let keep = p.all_slots_staged_in(taffy, tree, slot_buf);
             if !keep {
+                if scene.has_parked() {
+                    for &r in &p.roots {
+                        scene.unmount_parked_slot(r.0);
+                    }
+                }
                 tree.collect_parked_slots_with_overwritten(
                     &p.roots,
                     p.core.node_count as usize,
@@ -186,6 +193,7 @@ impl RuntimeCore {
             ctx.instant,
             ctx.drew_nothing,
             ctx.exit_parents,
+            ctx.park_scene_roots,
             ctx.scratch,
             &mut self.motion.retreating_shadows,
             &self.pointer.hover_within,

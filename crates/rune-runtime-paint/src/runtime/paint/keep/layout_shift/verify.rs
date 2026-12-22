@@ -115,7 +115,7 @@ use super::*;
         if !shift_contain_x && sp.mode == shift::ShiftMode::Visible && k.seen.get(old_idx).copied().unwrap_or(false) && exp_cold.snap_parent.is_some() {
             if plan.any_gliding {
                 let p = rt.scene_presented_at(idx, n.id).unwrap();
-                match eval_node_snap_x(rt, n, &p, drawn_to_rx(rt.paint.drawn[idx], s), drawn_to_rx(k.drawn[old_idx], s), exp_cold.snap_parent, ent_sp, steps, k.prev_shift[old_idx].flags, (plan.entering_dx, sp.ddx_px, rigid_x, rigid_x, eff_shift_x), (plan.entering_in_scroll, true, false, false), s) {
+                match eval_node_snap_x(rt, rt.scene_ctx(), idx, n, &p, drawn_to_rx(rt.paint.drawn[idx], s), drawn_to_rx(k.drawn[old_idx], s), exp_cold.snap_parent, ent_sp, steps, k.prev_shift[old_idx].flags, (plan.entering_dx, sp.ddx_px, rigid_x, rigid_x, eff_shift_x), (plan.entering_in_scroll, true, false, false), s) {
                     Some((_, next_sp, _, _)) => exp_cold.snap_parent = next_sp,
                     None => inh_diff = true,
                 }

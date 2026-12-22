@@ -150,11 +150,12 @@ impl MemoReuseCache {
         &mut self,
         layout: Option<&mut LayoutEngine>,
         tree: Option<&mut types::TreeState>,
+        scene: Option<&mut rune_motion::Scene>,
     ) {
         self.flattened = HashMap::default();
         self.flattened_lists = HashMap::default();
         self.flattened_siblings = HashMap::default();
-        self.clear_parked(layout, tree);
+        self.clear_parked(layout, tree, scene);
         self.pending_scratch = Vec::new();
         self.split_scratch = Vec::new();
         self.remount_spine = Vec::new();
@@ -179,8 +180,9 @@ impl MemoReuseCache {
         &mut self,
         mut layout: Option<&mut LayoutEngine>,
         mut tree: Option<&mut types::TreeState>,
+        mut scene: Option<&mut rune_motion::Scene>,
     ) {
-        self.parked.clear(layout.as_deref_mut(), tree.as_deref_mut());
+        self.parked.clear(layout.as_deref_mut(), tree.as_deref_mut(), scene.as_deref_mut());
         if !self.park_staging.is_empty() {
             debug_assert!(
                 layout.is_some() && tree.is_some(),
@@ -308,6 +310,7 @@ impl MemoReuseCache {
         dead: &HashSet<u64>,
         mut layout: Option<&mut LayoutEngine>,
         mut tree: Option<&mut types::TreeState>,
+        scene: Option<&mut rune_motion::Scene>,
     ) {
         if dead.is_empty()
             || (self.flattened.is_empty()
@@ -327,6 +330,7 @@ impl MemoReuseCache {
             |id| !dead.contains(&id),
             layout.as_deref_mut(),
             tree.as_deref_mut(),
+            scene,
         );
         if !self.park_staging.is_empty() {
             let slot_buf = self.parked.slot_buf_mut();
@@ -354,6 +358,7 @@ impl MemoReuseCache {
         memo: &crate::memo::MemoCache,
         layout: Option<&mut LayoutEngine>,
         tree: Option<&mut types::TreeState>,
+        scene: Option<&mut rune_motion::Scene>,
     ) {
         if self.flattened.is_empty() && self.flattened_siblings.is_empty() && self.parked.is_empty()
         {
@@ -367,7 +372,7 @@ impl MemoReuseCache {
         self.flattened_siblings
             .retain(|key, _| self.live_ids_scratch.contains(&key.built_id));
         let live = &self.live_ids_scratch;
-        self.parked.retain_built_ids(|id| live.contains(&id), layout, tree);
+        self.parked.retain_built_ids(|id| live.contains(&id), layout, tree, scene);
         self.live_ids_scratch.clear();
         self.sync_tables_gauge();
     }
@@ -379,8 +384,9 @@ impl MemoReuseCache {
         memo: &crate::memo::MemoCache,
         layout: Option<&mut LayoutEngine>,
         tree: Option<&mut types::TreeState>,
+        scene: Option<&mut rune_motion::Scene>,
     ) {
-        self.prune_against(memo, layout, tree);
+        self.prune_against(memo, layout, tree, scene);
         self.flattened_lists.clear();
     }
 
@@ -393,15 +399,17 @@ impl MemoReuseCache {
         pruned: bool,
         mut layout: Option<&mut LayoutEngine>,
         mut tree: Option<&mut types::TreeState>,
+        mut scene: Option<&mut rune_motion::Scene>,
     ) {
         self.parked.trim_unused(
             now_s,
             crate::memo::MemoCache::COLD_MAX_AGE_SECS,
             layout.as_deref_mut(),
             tree.as_deref_mut(),
+            scene.as_deref_mut(),
         );
         if pruned {
-            self.prune_against(memo, layout, tree);
+            self.prune_against(memo, layout, tree, scene);
         }
         self.shrink_sparse();
     }
@@ -414,10 +422,11 @@ impl MemoReuseCache {
         pruned: bool,
         mut layout: Option<&mut LayoutEngine>,
         mut tree: Option<&mut types::TreeState>,
+        mut scene: Option<&mut rune_motion::Scene>,
     ) {
-        self.clear_parked(layout.as_deref_mut(), tree.as_deref_mut());
+        self.clear_parked(layout.as_deref_mut(), tree.as_deref_mut(), scene.as_deref_mut());
         if pruned {
-            self.prune_against(memo, layout, tree);
+            self.prune_against(memo, layout, tree, scene);
         }
         self.shrink_sparse();
     }

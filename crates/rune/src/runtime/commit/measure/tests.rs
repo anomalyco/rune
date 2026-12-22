@@ -192,7 +192,7 @@ fn non_committing_measure_reuses_spare_layout_accounts_bytes_and_drops_on_trim_a
     assert_eq!(tree2.slots_capacity_for_test(), tree1_cap);
     assert_eq!(tree2.storage_ptr(), tree1_ptr);
 
-    { let core = rt.core_mut(); core.commit.trim_unused(100.0, &mut core.tree); }
+    { let core = rt.core_mut(); core.commit.trim_unused(100.0, &mut core.tree, &mut core.scene); }
     assert!(rt.core().commit.spare_layout.is_none(), "trim_unused drops spare_layout");
     assert!(rt.core().commit.spare_tree.is_none(), "trim_unused drops spare_tree");
     assert!(rt.core().commit.layout_and_virtuals_bytes() < bytes_with_spare);
@@ -200,7 +200,7 @@ fn non_committing_measure_reuses_spare_layout_accounts_bytes_and_drops_on_trim_a
     let _ = rt.content_height();
     assert!(rt.core().commit.spare_layout.is_some());
     assert!(rt.core().commit.spare_tree.is_some());
-    { let core = rt.core_mut(); core.commit.rest(&mut core.tree); }
+    { let core = rt.core_mut(); core.commit.rest(&mut core.tree, &mut core.scene); }
     assert!(rt.core().commit.spare_layout.is_none(), "rest drops spare_layout");
     assert!(rt.core().commit.spare_tree.is_none(), "rest drops spare_tree");
 

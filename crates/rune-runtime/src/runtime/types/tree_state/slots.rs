@@ -365,6 +365,30 @@ impl TreeState {
         self.implicit_static_count
     }
 
+    /// Queues a parked root `NodeId` to unmount from `Scene` once `Scene` is borrowed again.
+    #[inline]
+    #[doc(hidden)]
+    pub fn push_pending_scene_unmount(&mut self, id: NodeId) {
+        if id != NodeId(0) {
+            self.pending_scene_unmounts.push(id);
+        }
+    }
+
+    /// Unmounts any parked root `NodeId`s queued while `Scene` was unavailable.
+    #[inline]
+    #[doc(hidden)]
+    pub fn flush_pending_scene_unmounts(&mut self, scene: &mut rune_motion::Scene) {
+        if self.pending_scene_unmounts.is_empty() {
+            return;
+        }
+        for id in self.pending_scene_unmounts.drain(..) {
+            scene.unmount_parked_id(id);
+        }
+        if self.pending_scene_unmounts.capacity() > 32 {
+            self.pending_scene_unmounts = Vec::new();
+        }
+    }
+
     /// True when `slot` is live, present (non-exiting), and carries `NodeFlags::IMPLICIT_STATIC`.
     #[inline(always)]
     #[doc(hidden)]

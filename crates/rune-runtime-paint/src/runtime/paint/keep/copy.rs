@@ -87,15 +87,15 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn try_keep_layout_shifted_cold(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize) -> Option<Option<usize>> {
-        self.try_keep_layout_shifted(i, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count)
+    fn try_keep_layout_shifted_cold(&mut self, i: usize, p0_hint: Option<(&rune_motion::Presented, Option<([f64; 2], u32)>)>, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize) -> Option<Option<usize>> {
+        self.try_keep_layout_shifted(i, p0_hint, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count)
     }
 
     /// Node `i` inherits `pinh`: copies its subtree from the last paint when that's what it would
     /// paint, and returns how many nodes it holds.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn keep_or_paint(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, glyph_count: &mut usize, tree_order: bool) -> Option<usize> {
+    fn keep_or_paint(&mut self, i: usize, p0_hint: Option<(&rune_motion::Presented, Option<([f64; 2], u32)>)>, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, glyph_count: &mut usize, tree_order: bool) -> Option<usize> {
         // Only a node that can be copied (or finish this frame keepable) needs what it inherits.
         let (on, swapped_from_bank, scan_flags_i, subtree_unfit_i, track_reasons, prev_atlas_stamp) = {
             let k = self.paint.keep.or_init();
@@ -141,7 +141,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         };
         if !on || !clean {
             if on && layout_cand && self.paint.spatial.active_rigid_sid().is_none() && self.paint.spatial.can_reuse_keep_node(i, self.paint.keep.or_init().old[i] as usize)
-                && let Some(res) = self.try_keep_layout_shifted_cold(i, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count)
+                && let Some(res) = self.try_keep_layout_shifted_cold(i, p0_hint, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count)
             {
                 return res;
             }
@@ -463,8 +463,8 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
     fn classify_shift_plan_miss(&self, o: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), inh_base: u64) -> PaintKeepMissReason;
     fn record_unfit_miss_cold(&mut self, i: usize);
     fn record_unclean_miss_cold(&mut self, i: usize);
-    fn try_keep_layout_shifted_cold(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize) -> Option<Option<usize>>;
-    fn keep_or_paint(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, glyph_count: &mut usize, tree_order: bool) -> Option<usize>;
+    fn try_keep_layout_shifted_cold(&mut self, i: usize, p0_hint: Option<(&rune_motion::Presented, Option<([f64; 2], u32)>)>, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize) -> Option<Option<usize>>;
+    fn keep_or_paint(&mut self, i: usize, p0_hint: Option<(&rune_motion::Presented, Option<([f64; 2], u32)>)>, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, glyph_count: &mut usize, tree_order: bool) -> Option<usize>;
     fn keep_replay_clean(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize, tree_order: bool) -> Option<usize>;
     fn begin_kept_copy(&mut self, o: usize) -> (PaintRec, KeepBases);
     fn finish_kept_copy(&mut self, i: usize, o: usize, len: usize, r_inst0: u32, inst_at: usize, dot_shift: Option<[f32; 2]>);

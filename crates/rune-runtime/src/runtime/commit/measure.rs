@@ -91,10 +91,12 @@ impl RuntimeCore {
         let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
         let _focus_keys = self.scope_focus_target_keys();
         let selection = self.selection_by_path();
-        self.with_layout_fallback(committing, passes, |this| {
+        let measured = self.with_layout_fallback(committing, passes, |this| {
             let (m, text) = this.measurement(app, committing);
             Measured { selection, ..m.finish_from(text, tx, passes) }
-        })
+        });
+        if committing { self.tree.flush_pending_scene_unmounts(&mut self.scene); }
+        measured
     }
 
     #[doc(hidden)] pub fn measurement<'a>(&'a mut self, app: &'a dyn ViewDriver, committing: bool) -> (Measurement<'a>, &'a mut TextSystem) {
@@ -339,7 +341,7 @@ impl Measurement<'_> {
         payload: Box<dyn std::any::Any + Send>,
     ) {
         *self.memo = emptied;
-        self.memo_reuse.clear_parked(Some(&mut *self.layout), Some(&mut *self.tree)); *self.memo_reuse = memo_reuse::MemoReuseCache::default();
+        self.memo_reuse.clear_parked(Some(&mut *self.layout), Some(&mut *self.tree), None); *self.memo_reuse = memo_reuse::MemoReuseCache::default();
         self.abandon_build_staging();
         let location = panic_recovery::take_captured_location(self.panic.enabled() && self.panic.capture_location());
         let context = panic_recovery::format_panic_context(self.window_key.as_deref(), element_context);
@@ -405,7 +407,7 @@ impl Measurement<'_> {
                 let location = panic_recovery::take_captured_location(self.panic.enabled() && self.panic.capture_location());
                 drop(loc_guard);
                 drop(memo);
-                if self.committing { self.memo_reuse.clear_parked(Some(&mut *self.layout), Some(&mut *self.tree)); *self.memo_reuse = memo_reuse::MemoReuseCache::default(); }
+                if self.committing { self.memo_reuse.clear_parked(Some(&mut *self.layout), Some(&mut *self.tree), None); *self.memo_reuse = memo_reuse::MemoReuseCache::default(); }
                 self.abandon_build_staging();
                 let (msg, ctx) = (panic_recovery::panic_message(&*payload), panic_recovery::format_panic_context(self.window_key.as_deref(), None));
                 let report = if self.committing {
@@ -461,7 +463,7 @@ impl Measurement<'_> {
                 return (root, cx, memo);
             }
             drop(memo);
-            if self.committing { self.memo_reuse.clear_parked(Some(&mut *self.layout), Some(&mut *self.tree)); *self.memo_reuse = memo_reuse::MemoReuseCache::default(); }
+            if self.committing { self.memo_reuse.clear_parked(Some(&mut *self.layout), Some(&mut *self.tree), None); *self.memo_reuse = memo_reuse::MemoReuseCache::default(); }
             self.abandon_build_staging();
             cx = fresh_cx(self);
             memo = self.enter_memo(fallback_emptied, &cx);
@@ -605,7 +607,7 @@ impl Measurement<'_> {
                         // The failed build's memo scope, cache and context writes go; the startup
                         // view builds from scratch against the retained state.
                         drop(memo);
-                        if self.committing { self.memo_reuse.clear_parked(Some(&mut *self.layout), Some(&mut *self.tree)); *self.memo_reuse = memo_reuse::MemoReuseCache::default(); }
+                        if self.committing { self.memo_reuse.clear_parked(Some(&mut *self.layout), Some(&mut *self.tree), None); *self.memo_reuse = memo_reuse::MemoReuseCache::default(); }
                         self.clear_view_reads(); self.abandon_build_staging();
                         let emptied = emptied.unwrap();
                         let fallback_emptied = emptied.emptied();

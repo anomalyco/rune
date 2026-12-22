@@ -247,6 +247,6 @@ fn nested_virtual_list_clear_memo_drops_retained_row_source() {
     rt.update(|s, tx| { tx.instant(); s.tab = 1; s.token = None; });
     settle(&mut rt);
     assert_eq!(rt.commit.memo_reuse.parked.len(), 1);
-    rt.commit.clear_memo(&mut rt.tree);
+    rt.commit.clear_memo(&mut rt.tree, &mut rt.scene);
     assert_eq!(weak.strong_count(), 0, "clearing parked subtrees + memo cache must drop nested RowSource closure");
 }

@@ -172,6 +172,54 @@ pub(super) fn implicit_exact_rest(tree: &TreeState, geom: NodeGeom<'_>, scene: &
     pose.moving.then(|| (MRect::new(pose.rest_x64 as f32, pose.rest_y64 as f32, pose.frame.w, pose.frame.h), pose.rest_y64))
 }
 
+/// Compact pose returned by [`shift_pose_with_parent_origin`] for rigid layout-shift planning
+/// without constructing or copying a full `Presented` on implicit-static nodes.
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub struct ShiftPose {
+    #[doc(hidden)] pub rect: MRect,
+    #[doc(hidden)] pub opacity: f32,
+    #[doc(hidden)] pub flags: u32,
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_implicit_pose_cold(tree: &TreeState, geom: NodeGeom<'_>, scene: &Scene, slot: usize) -> Option<ImplicitPose> {
+    resolve_implicit_pose(tree, geom, scene, slot)
+}
+
+#[inline(always)]
+fn implicit_parent_origin(
+    ctx: SceneReadCtx<'_>, slot: usize, n: &Node, f: MRect,
+    parent_id: Option<NodeId>, parent_origin_f64: [f64; 2], parent_anc_intent: u32,
+) -> Option<(Option<NodeId>, f64, f64, u32)> {
+    match n.parent() {
+        None => Some((None, 0.0 + f64::from(f.x), 0.0 + f64::from(f.y), 0)),
+        Some(p) if parent_id == Some(ctx.tree.node(p).id) && ctx.tree.is_alive(p) => {
+            Some((parent_id, parent_origin_f64[0] + f64::from(f.x), parent_origin_f64[1] + f64::from(f.y), parent_anc_intent))
+        }
+        Some(p) if !ctx.tree.is_alive(p) => None,
+        Some(_) => {
+            let pose = resolve_implicit_pose_cold(ctx.tree, ctx.geom, ctx.scene, slot)?;
+            Some((pose.parent_id, pose.origin_x64, pose.origin_y64, pose.anc_intent))
+        }
+    }
+}
+
+#[inline(never)]
+fn presented_materialized_with_parent_origin(scene: &Scene, slot: usize, id: NodeId, parent_id: Option<NodeId>, parent_origin_f64: [f64; 2], parent_anc_intent: u32) -> Option<(Presented, [f64; 2], u32)> {
+    let ext = slot as u32;
+    if scene.slot_raw(ext) != SCENE_NONE { scene.presented_with_parent_origin_by_slot(ext, parent_id, parent_origin_f64, parent_anc_intent) }
+    else { scene.presented_with_parent_origin(id, parent_id, parent_origin_f64, parent_anc_intent) }
+}
+
+#[inline(never)]
+fn offscreen_materialized_with_parent_origin(scene: &Scene, slot: usize, id: NodeId, parent_id: Option<NodeId>, parent_origin_f64: [f64; 2], parent_anc_intent: u32) -> Option<([f32; 4], [f64; 2], u32)> {
+    let ext = slot as u32;
+    if scene.slot_raw(ext) != SCENE_NONE { scene.offscreen_rect_with_parent_origin_by_slot(ext, parent_id, parent_origin_f64, parent_anc_intent) }
+    else { scene.offscreen_rect_with_parent_origin(id, parent_id, parent_origin_f64, parent_anc_intent) }
+}
+
 #[inline(always)]
 #[doc(hidden)]
 pub fn presented_with_parent_origin(ctx: SceneReadCtx<'_>, slot: usize, id: NodeId, parent_id: Option<NodeId>, parent_origin_f64: [f64; 2], parent_anc_intent: u32) -> Option<(Presented, [f64; 2], u32)> {
@@ -179,17 +227,28 @@ pub fn presented_with_parent_origin(ctx: SceneReadCtx<'_>, slot: usize, id: Node
         if ctx.tree.is_implicit_unpresented(slot, ctx.scene.present_gen()) { return None; }
         let n = ctx.tree.node(slot);
         let f = implicit_local_rect(ctx.geom, ctx.tree, slot);
-        let (parent, ox64, oy64, anc_intent) = match n.parent() {
-            None => (None, 0.0 + f64::from(f.x), 0.0 + f64::from(f.y), 0),
-            Some(p) if !ctx.tree.is_alive(p) => return None,
-            Some(p) if parent_id == Some(ctx.tree.node(p).id) => (parent_id, parent_origin_f64[0] + f64::from(f.x), parent_origin_f64[1] + f64::from(f.y), parent_anc_intent),
-            Some(_) => { let pose = resolve_implicit_pose(ctx.tree, ctx.geom, ctx.scene, slot)?; (pose.parent_id, pose.origin_x64, pose.origin_y64, pose.anc_intent) }
-        };
+        let (parent, ox64, oy64, anc_intent) = implicit_parent_origin(ctx, slot, n, f, parent_id, parent_origin_f64, parent_anc_intent)?;
         return Some((build_presented_implicit(ctx.scene, n, parent, f, ox64, oy64, anc_intent), [ox64, oy64], anc_intent));
     }
-    let ext = slot as u32;
-    if ctx.scene.slot_raw(ext) != SCENE_NONE { ctx.scene.presented_with_parent_origin_by_slot(ext, parent_id, parent_origin_f64, parent_anc_intent) }
-    else { ctx.scene.presented_with_parent_origin(id, parent_id, parent_origin_f64, parent_anc_intent) }
+    presented_materialized_with_parent_origin(ctx.scene, slot, id, parent_id, parent_origin_f64, parent_anc_intent)
+}
+
+#[inline(always)]
+#[doc(hidden)]
+pub fn shift_pose_with_parent_origin(ctx: SceneReadCtx<'_>, slot: usize, id: NodeId, parent_id: Option<NodeId>, parent_origin_f64: [f64; 2], parent_anc_intent: u32, check_scale_y: bool) -> Option<(ShiftPose, [f64; 2], u32)> {
+    if is_implicit_slot(ctx.tree, slot, id) {
+        if ctx.tree.is_implicit_unpresented(slot, ctx.scene.present_gen()) { return None; }
+        let n = ctx.tree.node(slot);
+        let f = implicit_local_rect(ctx.geom, ctx.tree, slot);
+        let (_, ox64, oy64, anc_intent) = implicit_parent_origin(ctx, slot, n, f, parent_id, parent_origin_f64, parent_anc_intent)?;
+        let shown = MRect::new(ox64 as f32, oy64 as f32, f.w, f.h);
+        return Some((ShiftPose { rect: ctx.scene.presented_snap().snap_rect(shown), opacity: n.vis.opacity.clamp(0.0, 1.0), flags: implicit_flags(anc_intent) }, [ox64, oy64], anc_intent));
+    }
+    let (p, origin, anc_intent) = presented_materialized_with_parent_origin(ctx.scene, slot, id, parent_id, parent_origin_f64, parent_anc_intent)?;
+    if p.phase != PresencePhase::Present || p.blur != 0.0 || p.transform.rotate != 0.0 || p.transform.scale.x != 1.0 || (check_scale_y && p.transform.scale.y != 1.0) || !p.mask.is_none() {
+        return None;
+    }
+    Some((ShiftPose { rect: p.rect, opacity: p.opacity, flags: p.flags }, origin, anc_intent))
 }
 
 #[inline(always)]
@@ -199,18 +258,11 @@ pub fn offscreen_rect_with_parent_origin(ctx: SceneReadCtx<'_>, slot: usize, id:
         let n = ctx.tree.node(slot);
         if ctx.tree.is_implicit_unpresented(slot, ctx.scene.present_gen()) || n.vis.opacity.clamp(0.0, 1.0) != 1.0 { return None; }
         let f = implicit_local_rect(ctx.geom, ctx.tree, slot);
-        let (ox64, oy64, anc_intent) = match n.parent() {
-            None => (0.0 + f64::from(f.x), 0.0 + f64::from(f.y), 0),
-            Some(p) if !ctx.tree.is_alive(p) => return None,
-            Some(p) if parent_id == Some(ctx.tree.node(p).id) => (parent_origin_f64[0] + f64::from(f.x), parent_origin_f64[1] + f64::from(f.y), parent_anc_intent),
-            Some(_) => { let pose = resolve_implicit_pose(ctx.tree, ctx.geom, ctx.scene, slot)?; (pose.origin_x64, pose.origin_y64, pose.anc_intent) }
-        };
+        let (_, ox64, oy64, anc_intent) = implicit_parent_origin(ctx, slot, n, f, parent_id, parent_origin_f64, parent_anc_intent)?;
         let shown = MRect::new(ox64 as f32, oy64 as f32, f.w, f.h);
         return Some((ctx.scene.presented_snap().snap_edges_raw(shown.edges()), [ox64, oy64], anc_intent));
     }
-    let ext = slot as u32;
-    if ctx.scene.slot_raw(ext) != SCENE_NONE { ctx.scene.offscreen_rect_with_parent_origin_by_slot(ext, parent_id, parent_origin_f64, parent_anc_intent) }
-    else { ctx.scene.offscreen_rect_with_parent_origin(id, parent_id, parent_origin_f64, parent_anc_intent) }
+    offscreen_materialized_with_parent_origin(ctx.scene, slot, id, parent_id, parent_origin_f64, parent_anc_intent)
 }
 
 #[inline(always)]

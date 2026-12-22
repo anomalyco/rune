@@ -142,6 +142,24 @@ impl RuntimeCore {
 
         // 1. Removed nodes stay mounted in `Scene` until their exit transition settles at opacity 0.
         if !delta.removed.is_empty() || !delta.parked.is_empty() || self.tree.has_exiting() {
+            let mut park_scene_roots: Vec<u32> = Vec::new();
+            if kind == relayout::CommitKind::Rebuild
+                && !self.commit.memo_reuse.park_staging.is_empty()
+                && !delta.parked.is_empty()
+                && !self.scene.is_empty()
+            {
+                for entry in &self.commit.memo_reuse.park_staging {
+                    for &r in &entry.roots {
+                        if self.scene.slot_raw(r.0) != rune_motion::SCENE_NONE {
+                            park_scene_roots.push(r.0);
+                        }
+                    }
+                }
+                if park_scene_roots.len() > 1 {
+                    park_scene_roots.sort_unstable();
+                    park_scene_roots.dedup();
+                }
+            }
             self.retire_removed_nodes_cold(
                 tx,
                 cold::RetireCtx {
@@ -152,6 +170,7 @@ impl RuntimeCore {
                     scratch: &mut scratch,
                     drew_nothing: &drew_nothing,
                     exit_parents: &exit_parents,
+                    park_scene_roots: &park_scene_roots,
                     has_sticky_next: summary.flags.has_sticky(),
                     instant,
                     tracing,
@@ -331,7 +350,7 @@ impl RuntimeCore {
 
         // 9. Commit parked subtrees.
         let park_now_s = self.memo_cold_clock();
-        self.commit.memo_reuse.commit_parked(kind == relayout::CommitKind::Rebuild, park_now_s, &mut taffy, &mut self.tree, &undo.overwritten_parked);
+        self.commit.memo_reuse.commit_parked(kind == relayout::CommitKind::Rebuild, park_now_s, &mut taffy, &mut self.tree, &mut self.scene, &undo.overwritten_parked);
 
         // 10. Clear per-commit layout write tracking.
         taffy.clear_box_written();

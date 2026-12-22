@@ -443,6 +443,9 @@ impl SmallBuiltPrevIds {
     /// Pre-retire `(Node, SlotTopo)` backup for slots simultaneously `PARKED` and `EXITING`
     /// (`0 B` on instant switches).
     parked_exiting_backup: HashMap<NodeSlot, (Node, SlotTopo)>,
+    /// Root `NodeId`s of non-implicit parked entries evicted while `Scene` was not borrowed
+    /// (during `Measurement` memo eviction or view panic), flushed immediately afterward.
+    pending_scene_unmounts: Vec<NodeId>,
     /// Sorted `(NodeId, BoxLayout)` snapshots saved during `release_hidden` (0 B when visible).
     #[doc(hidden)] pub hidden_boxes: Vec<(NodeId, rune_layout::BoxLayout)>,
     /// Per-tree interned lookup tables for `Node`'s `motion`, `hover_within`, and `lang`
@@ -662,6 +665,7 @@ impl TreeState {
             implicit_all_unpresented: false,
             implicit_unpresented_slots: Vec::new(),
             parked_exiting_backup: HashMap::default(),
+            pending_scene_unmounts: Vec::new(),
             hidden_boxes: Vec::new(),
             tables: NodeTables::default(),
             pinned_unmounted_paths: Vec::new(),
