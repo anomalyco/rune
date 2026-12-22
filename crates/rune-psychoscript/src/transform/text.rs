@@ -10,11 +10,24 @@ use std::cmp::Reverse;
 
 use oxc_ast::ast::{BindingPattern, ModuleExportName, StringLiteral};
 
-/// `text: None` erases `start..end` (preserving `\n`); `Some(s)` replaces `start..end` (or inserts when `start == end`).
+/// Replacement payload for a source [`Edit`], keeping erasures and semicolons inline and indexing
+/// arbitrary replacement text into `Collector::arena`.
+#[derive(Clone, Copy)]
+pub(super) enum EditKind {
+    Erase,
+    Semicolon,
+    Span { off: u32, len: u32 },
+}
+
+/// Arena-backed source-range edit (`start == end` denotes a zero-width insertion).
+///
+/// `seq` preserves insertion order for equal sort keys under `sort_unstable_by_key`.
+#[derive(Clone, Copy)]
 pub(super) struct Edit {
-    pub(super) start: usize,
-    pub(super) end: usize,
-    pub(super) text: Option<String>,
+    pub(super) start: u32,
+    pub(super) end: u32,
+    pub(super) seq: u32,
+    pub(super) kind: EditKind,
 }
 
 pub(super) fn str_lit<'a>(s: &StringLiteral<'a>) -> Cow<'a, str> {
@@ -55,54 +68,56 @@ pub(super) fn collect_binding_names<'a>(pat: &BindingPattern<'a>, out: &mut Vec<
     }
 }
 
-pub(super) fn apply_edits(source: &str, mut edits: Vec<Edit>) -> String {
+pub(super) fn apply_edits(source: &str, mut edits: Vec<Edit>, arena: &str) -> String {
     let mut out = String::with_capacity(source.len() + 128);
-    apply_edits_into(source, 0, &mut edits, &mut out);
+    apply_edits_into(source, 0, &mut edits, arena, &mut out);
     out
 }
 
 /// Applies `edits` (whose byte offsets index the full source, with `source` starting at `base`)
 /// and appends the result directly into `out`, sorting `edits` in place if needed.
-pub(super) fn apply_edits_into(source: &str, base: usize, edits: &mut [Edit], out: &mut String) {
+pub(super) fn apply_edits_into(
+    source: &str,
+    base: usize,
+    edits: &mut [Edit],
+    arena: &str,
+    out: &mut String,
+) {
     // Zero-width inserts at `pos` sort BEFORE non-empty edits starting at `pos` so
     // trailing `; exports.a = a;` on statement A is never skipped by adjacent statement B.
-    let key = |e: &Edit| (e.start, e.start != e.end, Reverse(e.end));
+    let key = |e: &Edit| (e.start, e.start != e.end, Reverse(e.end), e.seq);
     if !edits.is_sorted_by_key(key) {
-        let mut order: Vec<usize> = (0..edits.len()).collect();
-        order
-            .sort_unstable_by(|&a, &b| key(&edits[a]).cmp(&key(&edits[b])).then_with(|| a.cmp(&b)));
-        for start in 0..order.len() {
-            let mut cur = start;
-            while order[cur] != start {
-                let next = order[cur];
-                order[cur] = cur;
-                edits.swap(cur, next);
-                cur = next;
-            }
-            order[cur] = cur;
-        }
+        edits.sort_unstable_by_key(key);
     }
     out.reserve(source.len());
     let mut cursor = 0usize;
     for edit in edits.iter() {
+        let edit_start = edit.start as usize;
+        let edit_end = edit.end as usize;
         debug_assert!(
-            edit.start >= base && edit.end <= base + source.len(),
-            "edit {}..{} outside {base}..{}",
-            edit.start,
-            edit.end,
+            edit_start >= base && edit_end <= base + source.len(),
+            "edit {edit_start}..{edit_end} outside {base}..{}",
             base + source.len(),
         );
-        let start = edit.start - base;
-        let end = edit.end - base;
+        let start = edit_start - base;
+        let end = edit_end - base;
         if start < cursor {
             debug_assert!(
-                edit.text.is_none(),
+                matches!(edit.kind, EditKind::Erase),
                 "unexpected overlapping replacement/insert edit at {start}..{end} (cursor {cursor})"
             );
             continue;
         }
         out.push_str(&source[cursor..start]);
-        match edit.text.as_deref() {
+        let text = match edit.kind {
+            EditKind::Erase => None,
+            EditKind::Semicolon => Some(";"),
+            EditKind::Span { off, len } => {
+                let off = off as usize;
+                Some(&arena[off..off + len as usize])
+            }
+        };
+        match text {
             None => {
                 for ch in source[start..end].chars() {
                     out.push(if ch == '\n' || ch == '\r' { ch } else { ' ' });
@@ -153,27 +168,51 @@ pub(super) fn prop_access(name: &str) -> String {
     if !b.is_empty() && is_ident_start(b[0]) && b[1..].iter().all(|&c| is_ident_continue(c)) {
         [".", name].concat()
     } else {
-        ["[", js_string_literal(name).as_str(), "]"].concat()
+        let mut out = String::with_capacity(name.len() + 4);
+        out.push('[');
+        write_js_string_literal(name, &mut out);
+        out.push(']');
+        out
     }
 }
 
-pub(super) fn js_string_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+pub(super) fn write_js_string_literal(s: &str, out: &mut String) {
+    out.reserve(s.len() + 2);
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c => out.push(c),
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let (esc, width) = match bytes[i] {
+            b'\\' => ("\\\\", 1),
+            b'"' => ("\\\"", 1),
+            b'\n' => ("\\n", 1),
+            b'\r' => ("\\r", 1),
+            b'\t' => ("\\t", 1),
+            0xE2 if i + 2 < bytes.len() && bytes[i + 1] == 0x80 => match bytes[i + 2] {
+                0xA8 => ("\\u2028", 3),
+                0xA9 => ("\\u2029", 3),
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            },
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if i > start {
+            out.push_str(&s[start..i]);
         }
+        out.push_str(esc);
+        i += width;
+        start = i;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
     out.push('"');
-    out
 }
 
 pub(super) fn skip_ws_and_comments(b: &[u8], mut i: usize, limit: usize) -> usize {

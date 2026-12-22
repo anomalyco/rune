@@ -5,8 +5,9 @@
 //! directly to the author's `.ts` / `.tsx` / `.jsx` / `.js` source lines.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Declaration, ExportSpecifier, ImportOrExportKind, StringLiteral};
@@ -20,9 +21,9 @@ mod visitor;
 
 use crate::{ErrorKind, ScriptError};
 use text::{
-    Edit, apply_edits, byte_to_line_col, contains_esm_keyword, export_name_str, find_export_default_end,
-    find_last_keyword, is_ident_continue, is_ident_start, js_string_literal, prop_access,
-    skip_ws_and_comments, str_lit,
+    Edit, EditKind, apply_edits, byte_to_line_col, contains_esm_keyword, export_name_str,
+    find_export_default_end, find_last_keyword, is_ident_continue, is_ident_start, prop_access,
+    skip_ws_and_comments, str_lit, write_js_string_literal,
 };
 
 /// Transforms TypeScript (`.ts`/`.tsx`), JSX (`.jsx`/`.tsx`), and ESM (`import`/`export`)
@@ -79,12 +80,14 @@ pub(crate) fn transform_module<'a>(
         path,
         source,
         edits: Vec::new(),
+        arena: String::new(),
         error: None,
         next_mod: 0,
         has_esm: false,
         templates: Vec::new(),
-        template_ids: BTreeMap::new(),
+        template_ids: HashMap::new(),
         template_prefix: None,
+        attr_scratch: jsx::JsxAttrScratch::default(),
     };
     c.visit_program(&ret.program);
     if let Some(err) = c.error {
@@ -92,10 +95,6 @@ pub(crate) fn transform_module<'a>(
     }
     let mut freeze_param = None;
     if c.has_esm || !c.templates.is_empty() {
-        let mut preamble = String::new();
-        if c.has_esm {
-            preamble.push_str("\"use strict\"; ");
-        }
         let pos = if c.has_esm {
             0
         } else {
@@ -104,23 +103,30 @@ pub(crate) fn transform_module<'a>(
                 .last()
                 .map_or(0, |d| d.span.end as usize)
         };
+        let off = c.arena.len();
+        if c.has_esm {
+            c.arena.push_str("\"use strict\"; ");
+        }
         if !c.templates.is_empty() {
             if pos > 0 && source.as_bytes().get(pos - 1) != Some(&b';') {
-                preamble.push(';');
+                c.arena.push(';');
             }
             let freeze = pick_fresh_ident(source, "__rune_freeze");
             let prefix = c.template_prefix.as_deref().unwrap_or("__rune_t");
             for (id, body) in c.templates.iter().enumerate() {
-                write!(preamble, "const {prefix}{id} = {freeze}({body}); ").ok();
+                write!(c.arena, "const {prefix}{id} = {freeze}({body}); ").ok();
             }
             freeze_param = Some(freeze);
         }
-        c.insert(pos, preamble);
+        c.finish_arena_edit(pos, pos, off);
     }
     if c.edits.is_empty() {
         return Ok((Cow::Borrowed(source), None));
     }
-    Ok((Cow::Owned(apply_edits(source, c.edits)), freeze_param))
+    Ok((
+        Cow::Owned(apply_edits(source, c.edits, &c.arena)),
+        freeze_param,
+    ))
 }
 
 fn pick_fresh_ident(source: &str, base: &str) -> String {
@@ -211,15 +217,36 @@ struct Collector<'s> {
     path: &'s str,
     source: &'s str,
     edits: Vec<Edit>,
+    arena: String,
     error: Option<ScriptError>,
     next_mod: usize,
     has_esm: bool,
-    templates: Vec<String>,
-    template_ids: BTreeMap<String, usize>,
+    templates: Vec<Arc<str>>,
+    template_ids: HashMap<Arc<str>, u32>,
     template_prefix: Option<String>,
+    attr_scratch: jsx::JsxAttrScratch,
 }
 
 impl<'s> Collector<'s> {
+    fn push_edit(&mut self, start: usize, end: usize, kind: EditKind) {
+        let start = u32::try_from(start).expect("transform edit offset exceeds u32::MAX");
+        let end = u32::try_from(end).expect("transform edit offset exceeds u32::MAX");
+        let seq = u32::try_from(self.edits.len()).expect("transform edit count exceeds u32::MAX");
+        self.edits.push(Edit {
+            start,
+            end,
+            seq,
+            kind,
+        });
+    }
+
+    fn finish_arena_edit(&mut self, start: usize, end: usize, off: usize) {
+        let len = self.arena.len() - off;
+        let off = u32::try_from(off).expect("transform edit arena exceeds 4 GiB");
+        let len = u32::try_from(len).expect("transform edit exceeds 4 GiB");
+        self.push_edit(start, end, EditKind::Span { off, len });
+    }
+
     fn erase(&mut self, s: Span) {
         self.erase_range(s.start as usize, s.end as usize);
     }
@@ -228,7 +255,7 @@ impl<'s> Collector<'s> {
     /// the preceding statement and the following line.
     fn erase_stmt(&mut self, s: Span) {
         if s.start < s.end {
-            self.replace_span(s, ";".to_owned());
+            self.push_edit(s.start as usize, s.end as usize, EditKind::Semicolon);
         }
     }
 
@@ -240,28 +267,32 @@ impl<'s> Collector<'s> {
 
     fn erase_range(&mut self, start: usize, end: usize) {
         if start < end {
-            self.edits.push(Edit {
-                start,
-                end,
-                text: None,
-            });
+            self.push_edit(start, end, EditKind::Erase);
         }
     }
 
-    fn replace(&mut self, start: usize, end: usize, text: String) {
-        self.edits.push(Edit {
-            start,
-            end,
-            text: Some(text),
-        });
+    pub(super) fn replace_with(&mut self, start: usize, end: usize, f: impl FnOnce(&mut String)) {
+        let off = self.arena.len();
+        f(&mut self.arena);
+        self.finish_arena_edit(start, end, off);
     }
 
-    fn replace_span(&mut self, s: Span, text: String) {
-        self.replace(s.start as usize, s.end as usize, text);
+    pub(super) fn replace_span_with(&mut self, s: Span, f: impl FnOnce(&mut String)) {
+        self.replace_with(s.start as usize, s.end as usize, f);
     }
 
-    fn insert(&mut self, pos: usize, text: String) {
-        self.replace(pos, pos, text);
+    pub(super) fn insert_with(&mut self, pos: usize, f: impl FnOnce(&mut String)) {
+        self.replace_with(pos, pos, f);
+    }
+
+    pub(super) fn push_str_edit(&mut self, start: usize, end: usize, text: &str) {
+        let off = self.arena.len();
+        self.arena.push_str(text);
+        self.finish_arena_edit(start, end, off);
+    }
+
+    pub(super) fn insert_semicolon(&mut self, pos: usize) {
+        self.push_edit(pos, pos, EditKind::Semicolon);
     }
 
     #[cold]
@@ -293,20 +324,22 @@ impl<'s> Collector<'s> {
         format!("__m{id}")
     }
 
-    pub(super) fn intern_template(&mut self, body: String) -> String {
-        let id = if let Some(&id) = self.template_ids.get(&body) {
-            id
-        } else {
-            let id = self.templates.len();
-            self.template_ids.insert(body.clone(), id);
-            self.templates.push(body);
-            id
-        };
+    pub(super) fn intern_template(&mut self, body: &str) -> u32 {
+        if let Some(&id) = self.template_ids.get(body) {
+            return id;
+        }
+        let id = u32::try_from(self.templates.len()).expect("JSX template count exceeds u32::MAX");
+        let shared: Arc<str> = Arc::from(body);
+        self.template_ids.insert(Arc::clone(&shared), id);
+        self.templates.push(shared);
         let source = self.source;
-        let prefix = self
-            .template_prefix
+        self.template_prefix
             .get_or_insert_with(|| pick_fresh_ident(source, "__rune_t"));
-        format!("{prefix}{id}")
+        id
+    }
+
+    pub(super) fn template_prefix(&self) -> &str {
+        self.template_prefix.as_deref().unwrap_or("__rune_t")
     }
 
     fn handle_ts_decl(&mut self, outer: Span, decl: &Declaration<'_>) -> bool {
@@ -426,24 +459,27 @@ impl<'s> Collector<'s> {
         } else {
             let kw_end =
                 find_export_default_end(self.source, outer.start as usize, inner_start as usize);
-            self.replace(
+            self.push_str_edit(
                 outer.start as usize,
                 kw_end,
-                "exports.__esModule = true; exports.default =".to_owned(),
+                "exports.__esModule = true; exports.default =",
             );
             visit(self);
             let pos = outer.end as usize;
             if pos == 0 || self.source.as_bytes().get(pos - 1) != Some(&b';') {
-                self.insert(pos, ";".to_owned());
+                self.insert_semicolon(pos);
             }
         }
     }
 
     fn export_binding(&mut self, end: u32, key: &str, local: &str) {
-        self.insert(
-            end as usize,
-            [" exports.__esModule = true; exports.", key, " = ", local, ";"].concat(),
-        );
+        self.insert_with(end as usize, |out| {
+            out.push_str(" exports.__esModule = true; exports.");
+            out.push_str(key);
+            out.push_str(" = ");
+            out.push_str(local);
+            out.push(';');
+        });
     }
 
     fn emit_export_list(
@@ -465,30 +501,34 @@ impl<'s> Collector<'s> {
             if specifiers.is_empty()
                 && let Some(src) = source
             {
-                let lit = js_string_literal(&str_lit(src));
-                return self.replace_span(span, ["require(", lit.as_str(), ");"].concat());
+                let lit = str_lit(src);
+                return self.replace_span_with(span, |out| {
+                    out.push_str("require(");
+                    write_js_string_literal(&lit, out);
+                    out.push_str(");");
+                });
             }
             return self.erase_stmt(span);
         }
-        let (tmp, mut out) = match source {
-            Some(src) => {
-                let t = self.fresh_mod();
-                let lit = js_string_literal(&str_lit(src));
-                let s = format!("const {t} = require({lit}); exports.__esModule = true;");
-                (Some(t), s)
+        let tmp = source.map(|src| (self.fresh_mod(), src));
+        self.replace_span_with(span, |out| {
+            if let Some((t, src)) = &tmp {
+                write!(out, "const {t} = require(").ok();
+                write_js_string_literal(&str_lit(src), out);
+                out.push_str("); exports.__esModule = true;");
+            } else {
+                out.push_str("exports.__esModule = true;");
             }
-            None => (None, String::from("exports.__esModule = true;")),
-        };
-        for spec in specs {
-            let local = export_name_str(&spec.local);
-            let exported = export_name_str(&spec.exported);
-            let rhs = match tmp.as_deref() {
-                Some(t) => esm_member(t, &local),
-                None => local.into_owned(),
-            };
-            write!(out, " exports{} = {rhs};", prop_access(&exported)).ok();
-        }
-        self.replace_span(span, out);
+            for spec in specs {
+                let local = export_name_str(&spec.local);
+                let exported = export_name_str(&spec.exported);
+                let rhs = match &tmp {
+                    Some((t, _)) => esm_member(t, &local),
+                    None => local.into_owned(),
+                };
+                write!(out, " exports{} = {rhs};", prop_access(&exported)).ok();
+            }
+        });
     }
 }
 
