@@ -365,7 +365,15 @@ pub(super) struct Borrowed {
 }
 
 /// The attributes Rune and winit set on a canvas.
-const CANVAS_ATTRIBUTES: [&str; 6] = ["tabindex", "alt", "width", "height", "data-rune-canvas", "data-rune-cpu"];
+const CANVAS_ATTRIBUTES: [&str; 7] = [
+    "tabindex",
+    "alt",
+    "width",
+    "height",
+    "data-rune-canvas",
+    "data-rune-cpu",
+    "data-rune-fallback-height",
+];
 
 impl Borrowed {
     /// Remembers a canvas the page owns, before Rune styles it.
@@ -414,6 +422,7 @@ impl Borrowed {
     /// fallback styles are never clobbered when the event loop exits.
     pub(super) fn give_back_styles(&mut self) {
         if let Some((canvas, css)) = self.canvas_style.take() {
+            super::platform::clear_inline_canvas_style(&canvas);
             canvas.style().set_css_text(&css);
         }
         let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
@@ -435,6 +444,9 @@ impl Borrowed {
     }
 
     pub(super) fn give_back(mut self) {
+        if let Some((canvas, _)) = &self.canvas_attrs {
+            super::platform::clear_inline_canvas_style(canvas);
+        }
         self.give_back_styles();
         if let Some((canvas, attributes)) = self.canvas_attrs.take() {
             for (name, value) in CANVAS_ATTRIBUTES.into_iter().zip(attributes) {
