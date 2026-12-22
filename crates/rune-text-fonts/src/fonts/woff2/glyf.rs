@@ -100,9 +100,8 @@ pub fn reconstruct_glyf_and_loca(
     );
     let mut offsets: Vec<usize> = Vec::with_capacity(num_glyphs + 1);
     let mut x_mins: Vec<i16> = Vec::with_capacity(num_glyphs);
-    let mut points: Vec<(i32, i32, bool)> = Vec::new();
     let mut end_pts: Vec<u16> = Vec::new();
-    let mut tt_flags: Vec<u8> = Vec::new();
+    let mut rle_flags: Vec<u8> = Vec::new();
     let mut x_coords: Vec<u8> = Vec::new();
     let mut y_coords: Vec<u8> = Vec::new();
 
@@ -137,31 +136,17 @@ pub fn reconstruct_glyf_and_loca(
                 end_pts.push((total_points - 1) as u16);
             }
 
-            points.clear();
-            let mut x: i32 = 0;
-            let mut y: i32 = 0;
-            let mut x_min: i32 = i32::MAX;
-            let mut y_min: i32 = i32::MAX;
-            let mut x_max: i32 = i32::MIN;
-            let mut y_max: i32 = i32::MIN;
-            for _ in 0..total_points {
-                let flag = flags.read_u8()?;
-                let (dx, dy, on_curve) = decode_triplet(flag, &mut glyph_stream)?;
-                x = x.checked_add(dx).ok_or(Woff2Error::InvalidTransform("glyph x coordinate overflow"))?;
-                y = y.checked_add(dy).ok_or(Woff2Error::InvalidTransform("glyph y coordinate overflow"))?;
-                if x < i32::from(i16::MIN)
-                    || x > i32::from(i16::MAX)
-                    || y < i32::from(i16::MIN)
-                    || y > i32::from(i16::MAX)
-                {
-                    return Err(Woff2Error::InvalidTransform("glyph coordinate outside i16 range"));
-                }
-                x_min = x_min.min(x);
-                y_min = y_min.min(y);
-                x_max = x_max.max(x);
-                y_max = y_max.max(y);
-                points.push((x, y, on_curve));
-            }
+            let overlap = has_overlap_bitmap
+                && (overlap_bitmap[glyph_id >> 3] & (0x80u8 >> (glyph_id & 7))) != 0;
+            let computed_bbox = decode_simple_glyph_points(
+                total_points,
+                overlap,
+                &mut flags,
+                &mut glyph_stream,
+                &mut rle_flags,
+                &mut x_coords,
+                &mut y_coords,
+            )?;
 
             let bbox = if has_bbox {
                 [
@@ -171,27 +156,38 @@ pub fn reconstruct_glyf_and_loca(
                     bbox_cursor.read_i16()?,
                 ]
             } else {
-                [x_min as i16, y_min as i16, x_max as i16, y_max as i16]
+                computed_bbox
             };
             x_mins.push(bbox[0]);
 
-            let instr_len = glyph_stream.read_255_u16()? as usize;
-            let instr_bytes = instructions.read_bytes(instr_len)?;
-            let overlap = has_overlap_bitmap
-                && (overlap_bitmap[glyph_id >> 3] & (0x80u8 >> (glyph_id & 7))) != 0;
-
-            encode_simple_glyph(
-                &mut glyf_out,
-                contours,
-                bbox,
-                &end_pts,
-                instr_bytes,
-                &points,
-                overlap,
-                &mut tt_flags,
-                &mut x_coords,
-                &mut y_coords,
-            )?;
+            let instr_len = glyph_stream.read_255_u16()?;
+            let instr_bytes = instructions.read_bytes(usize::from(instr_len))?;
+            // 10-byte glyph header + 2-byte instructionLength + endPts + payload slices.
+            let record_len = 12
+                + end_pts.len() * 2
+                + instr_bytes.len()
+                + rle_flags.len()
+                + x_coords.len()
+                + y_coords.len();
+            let padded_record_len = record_len.div_ceil(align) * align;
+            if glyf_out.len().saturating_add(padded_record_len).saturating_add(expected_loca)
+                > max_bytes
+            {
+                return Err(Woff2Error::SizeLimitExceeded { limit: max_bytes });
+            }
+            glyf_out.reserve(padded_record_len);
+            glyf_out.extend_from_slice(&contours.to_be_bytes());
+            for v in bbox {
+                glyf_out.extend_from_slice(&v.to_be_bytes());
+            }
+            for &end_pt in &end_pts {
+                glyf_out.extend_from_slice(&end_pt.to_be_bytes());
+            }
+            glyf_out.extend_from_slice(&instr_len.to_be_bytes());
+            glyf_out.extend_from_slice(instr_bytes);
+            glyf_out.extend_from_slice(&rle_flags);
+            glyf_out.extend_from_slice(&x_coords);
+            glyf_out.extend_from_slice(&y_coords);
             pad_to(&mut glyf_out, align);
         } else if contours == -1 {
             if !has_bbox {
@@ -273,21 +269,25 @@ pub fn reconstruct_glyf_and_loca(
         return Err(Woff2Error::SizeLimitExceeded { limit: max_bytes });
     }
     let mut loca = Vec::with_capacity(loca_len);
-    if final_index_format == 0 {
-        for off in offsets {
-            if (off & 1) != 0 {
-                return Err(Woff2Error::InvalidTransform("unaligned short loca offset"));
+    {
+        let mut batch = ByteBatch::new(&mut loca);
+        if final_index_format == 0 {
+            for off in offsets {
+                if (off & 1) != 0 {
+                    return Err(Woff2Error::InvalidTransform("unaligned short loca offset"));
+                }
+                let half = u16::try_from(off / 2)
+                    .map_err(|_| Woff2Error::InvalidTransform("short loca offset overflow"))?;
+                batch.push_array(half.to_be_bytes());
             }
-            let half = u16::try_from(off / 2)
-                .map_err(|_| Woff2Error::InvalidTransform("short loca offset overflow"))?;
-            loca.extend_from_slice(&half.to_be_bytes());
+        } else {
+            for off in offsets {
+                let off32 = u32::try_from(off)
+                    .map_err(|_| Woff2Error::InvalidTransform("long loca offset overflow"))?;
+                batch.push_array(off32.to_be_bytes());
+            }
         }
-    } else {
-        for off in offsets {
-            let off32 = u32::try_from(off)
-                .map_err(|_| Woff2Error::InvalidTransform("long loca offset overflow"))?;
-            loca.extend_from_slice(&off32.to_be_bytes());
-        }
+        batch.flush();
     }
 
     Ok(ReconstructedGlyf {
@@ -298,157 +298,206 @@ pub fn reconstruct_glyf_and_loca(
     })
 }
 
+/// Packed W3C WOFF2 §5.2 Table 2 descriptor for one triplet flag index (`0..=127`, 4 bytes).
+///
+/// Bits: `0..=2` byte count (`1..=4`), `3..=5` layout (`0` y8, `1` x8, `2` x4y4, `3` x8y8,
+/// `4` x12y12, `5` x16y16), `6` `x_neg`, `7` `y_neg`, `8..=18` `delta_x`, `19..=29` `delta_y`.
+#[derive(Clone, Copy)]
+struct TripletSpec(u32);
+
+impl TripletSpec {
+    const fn new(n_bytes: u8, layout: u8, x_neg: bool, y_neg: bool, dx: u16, dy: u16) -> Self {
+        Self(
+            (n_bytes as u32)
+                | ((layout as u32) << 3)
+                | ((x_neg as u32) << 6)
+                | ((y_neg as u32) << 7)
+                | ((dx as u32) << 8)
+                | ((dy as u32) << 19),
+        )
+    }
+
+    #[inline]
+    const fn n_bytes(self) -> usize { (self.0 & 0x07) as usize }
+    #[inline]
+    const fn layout(self) -> u32 { (self.0 >> 3) & 0x07 }
+    #[inline]
+    const fn x_neg(self) -> bool { (self.0 & (1 << 6)) != 0 }
+    #[inline]
+    const fn y_neg(self) -> bool { (self.0 & (1 << 7)) != 0 }
+    #[inline]
+    const fn delta_x(self) -> i32 { ((self.0 >> 8) & 0x7FF) as i32 }
+    #[inline]
+    const fn delta_y(self) -> i32 { ((self.0 >> 19) & 0x7FF) as i32 }
+}
+
+const fn build_triplet_lut() -> [TripletSpec; 128] {
+    let mut table = [TripletSpec(0); 128];
+    let mut i = 0usize;
+    while i < 128 {
+        let idx = i as u16;
+        table[i] = if idx < 10 {
+            TripletSpec::new(1, 0, false, (idx & 1) == 0, 0, (idx >> 1) << 8)
+        } else if idx < 20 {
+            let k = idx - 10;
+            TripletSpec::new(1, 1, (k & 1) == 0, false, (k >> 1) << 8, 0)
+        } else if idx < 84 {
+            let k = idx - 20;
+            TripletSpec::new(
+                1, 2, (k & 1) == 0, (k & 2) == 0,
+                1 + (((k >> 4) & 3) << 4), 1 + (((k >> 2) & 3) << 4),
+            )
+        } else if idx < 120 {
+            let k = idx - 84;
+            let grp = k >> 2;
+            TripletSpec::new(
+                2, 3, (k & 1) == 0, (k & 2) == 0,
+                1 + (grp / 3) * 256, 1 + (grp % 3) * 256,
+            )
+        } else if idx < 124 {
+            let k = idx - 120;
+            TripletSpec::new(3, 4, (k & 1) == 0, (k & 2) == 0, 0, 0)
+        } else {
+            let k = idx - 124;
+            TripletSpec::new(4, 5, (k & 1) == 0, (k & 2) == 0, 0, 0)
+        };
+        i += 1;
+    }
+    table
+}
+
+/// 512-byte `.rodata` lookup table mapping WOFF2 triplet flag index (`0..=127`) to its spec.
+static TRIPLET_LUT: [TripletSpec; 128] = build_triplet_lut();
+
 /// Decodes one WOFF2 simple-glyph coordinate triplet (W3C WOFF2 §5.2 Table 2).
+#[inline]
 fn decode_triplet(flag: u8, glyph_stream: &mut Cursor<'_>) -> Result<(i32, i32, bool), Woff2Error> {
-    let idx = flag & 0x7F;
+    let spec = TRIPLET_LUT[usize::from(flag & 0x7F)];
     let on_curve = (flag & 0x80) == 0;
-    let (dx, dy) = if idx < 10 {
-        let b0 = i32::from(glyph_stream.read_u8()?);
-        let mag = (i32::from(idx >> 1) << 8) + b0;
-        (0, if (idx & 1) == 0 { -mag } else { mag })
-    } else if idx < 20 {
-        let k = idx - 10;
-        let b0 = i32::from(glyph_stream.read_u8()?);
-        let mag = (i32::from(k >> 1) << 8) + b0;
-        (if (k & 1) == 0 { -mag } else { mag }, 0)
-    } else if idx < 84 {
-        let k = idx - 20;
-        let b0 = i32::from(glyph_stream.read_u8()?);
-        let dx_mag = 1 + (i32::from((k >> 4) & 3) << 4) + (b0 >> 4);
-        let dy_mag = 1 + (i32::from((k >> 2) & 3) << 4) + (b0 & 0x0F);
-        (
-            if (k & 1) == 0 { -dx_mag } else { dx_mag },
-            if (k & 2) == 0 { -dy_mag } else { dy_mag },
-        )
-    } else if idx < 120 {
-        let k = idx - 84;
-        let b0 = i32::from(glyph_stream.read_u8()?);
-        let b1 = i32::from(glyph_stream.read_u8()?);
-        let grp = i32::from(k >> 2);
-        let dx_mag = 1 + (grp / 3) * 256 + b0;
-        let dy_mag = 1 + (grp % 3) * 256 + b1;
-        (
-            if (k & 1) == 0 { -dx_mag } else { dx_mag },
-            if (k & 2) == 0 { -dy_mag } else { dy_mag },
-        )
-    } else if idx < 124 {
-        let k = idx - 120;
-        let b0 = i32::from(glyph_stream.read_u8()?);
-        let b1 = i32::from(glyph_stream.read_u8()?);
-        let b2 = i32::from(glyph_stream.read_u8()?);
-        let dx_mag = (b0 << 4) | (b1 >> 4);
-        let dy_mag = ((b1 & 0x0F) << 8) | b2;
-        (
-            if (k & 1) == 0 { -dx_mag } else { dx_mag },
-            if (k & 2) == 0 { -dy_mag } else { dy_mag },
-        )
-    } else {
-        let k = idx - 124;
-        let b0 = i32::from(glyph_stream.read_u8()?);
-        let b1 = i32::from(glyph_stream.read_u8()?);
-        let b2 = i32::from(glyph_stream.read_u8()?);
-        let b3 = i32::from(glyph_stream.read_u8()?);
-        let dx_mag = (b0 << 8) | b1;
-        let dy_mag = (b2 << 8) | b3;
-        (
-            if (k & 1) == 0 { -dx_mag } else { dx_mag },
-            if (k & 2) == 0 { -dy_mag } else { dy_mag },
-        )
+    let raw = glyph_stream.read_bytes(spec.n_bytes())?;
+    let (rx, ry) = match raw {
+        [b0] => {
+            let b0 = i32::from(*b0);
+            match spec.layout() {
+                0 => (0, b0),
+                1 => (b0, 0),
+                _ => (b0 >> 4, b0 & 0x0F),
+            }
+        }
+        [b0, b1] => (i32::from(*b0), i32::from(*b1)),
+        [b0, b1, b2] => {
+            let b0 = i32::from(*b0);
+            let b1 = i32::from(*b1);
+            let b2 = i32::from(*b2);
+            ((b0 << 4) | (b1 >> 4), ((b1 & 0x0F) << 8) | b2)
+        }
+        [b0, b1, b2, b3] => (
+            (i32::from(*b0) << 8) | i32::from(*b1),
+            (i32::from(*b2) << 8) | i32::from(*b3),
+        ),
+        _ => unreachable!(),
     };
+    let dx_mag = spec.delta_x() + rx;
+    let dy_mag = spec.delta_y() + ry;
+    let dx = if spec.x_neg() { -dx_mag } else { dx_mag };
+    let dy = if spec.y_neg() { -dy_mag } else { dy_mag };
     Ok((dx, dy, on_curve))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn encode_simple_glyph(
-    out: &mut Vec<u8>,
-    contours: i16,
-    bbox: [i16; 4],
-    end_pts: &[u16],
-    instructions: &[u8],
-    points: &[(i32, i32, bool)],
+#[inline]
+fn encode_delta(
+    delta: i32,
+    short_bit: u8,
+    same_or_pos_bit: u8,
+    coords: &mut Vec<u8>,
+    overflow_msg: &'static str,
+) -> Result<u8, Woff2Error> {
+    if delta == 0 {
+        Ok(same_or_pos_bit)
+    } else if (1..=255).contains(&delta) {
+        coords.push(delta as u8);
+        Ok(short_bit | same_or_pos_bit)
+    } else if (-255..=-1).contains(&delta) {
+        coords.push((-delta) as u8);
+        Ok(short_bit)
+    } else {
+        let d16 = i16::try_from(delta).map_err(|_| Woff2Error::InvalidTransform(overflow_msg))?;
+        coords.extend_from_slice(&d16.to_be_bytes());
+        Ok(0)
+    }
+}
+
+#[inline]
+fn flush_flag_run(out: &mut Vec<u8>, flag: u8, run_len: usize) {
+    match run_len {
+        0 => {}
+        1 => out.push(flag),
+        2 => out.extend_from_slice(&[flag, flag]),
+        _ => out.extend_from_slice(&[flag | TT_REPEAT, (run_len - 1) as u8]),
+    }
+}
+
+/// Decodes, validates, bounds-computes, and encodes one simple glyph's points in a single pass.
+fn decode_simple_glyph_points(
+    total_points: usize,
     overlap_simple: bool,
-    tt_flags: &mut Vec<u8>,
+    flags: &mut Cursor<'_>,
+    glyph_stream: &mut Cursor<'_>,
+    rle_flags: &mut Vec<u8>,
     x_coords: &mut Vec<u8>,
     y_coords: &mut Vec<u8>,
-) -> Result<(), Woff2Error> {
-    let instr_u16 = u16::try_from(instructions.len())
-        .map_err(|_| Woff2Error::InvalidTransform("simple glyph instruction length overflow"))?;
-    out.extend_from_slice(&contours.to_be_bytes());
-    for v in bbox {
-        out.extend_from_slice(&v.to_be_bytes());
-    }
-    for &end_pt in end_pts {
-        out.extend_from_slice(&end_pt.to_be_bytes());
-    }
-    out.extend_from_slice(&instr_u16.to_be_bytes());
-    out.extend_from_slice(instructions);
-
-    tt_flags.clear();
+) -> Result<[i16; 4], Woff2Error> {
+    rle_flags.clear();
     x_coords.clear();
     y_coords.clear();
-    let mut prev_x = 0i32;
-    let mut prev_y = 0i32;
-    for (i, &(x, y, on_curve)) in points.iter().enumerate() {
-        let dx = x - prev_x;
-        let dy = y - prev_y;
-        prev_x = x;
-        prev_y = y;
+    if total_points == 0 {
+        return Ok([0, 0, 0, 0]);
+    }
+
+    let flag_slice = flags.read_bytes(total_points)?;
+    let mut x = 0i32;
+    let mut y = 0i32;
+    let mut x_min = i32::MAX;
+    let mut y_min = i32::MAX;
+    let mut x_max = i32::MIN;
+    let mut y_max = i32::MIN;
+    let mut run_flag = 0u8;
+    let mut run_len = 0usize;
+
+    for (i, &flag) in flag_slice.iter().enumerate() {
+        let (dx, dy, on_curve) = decode_triplet(flag, glyph_stream)?;
+        // `x`/`y` stay in `i16` and `dx`/`dy` in `-65_535..=65_535`, so `i32` cannot overflow.
+        x += dx;
+        y += dy;
+        if x < i32::from(i16::MIN)
+            || x > i32::from(i16::MAX)
+            || y < i32::from(i16::MIN)
+            || y > i32::from(i16::MAX)
+        {
+            return Err(Woff2Error::InvalidTransform("glyph coordinate outside i16 range"));
+        }
+        x_min = x_min.min(x);
+        y_min = y_min.min(y);
+        x_max = x_max.max(x);
+        y_max = y_max.max(y);
 
         let mut f = if on_curve { TT_ON_CURVE } else { 0 };
         if i == 0 && overlap_simple {
             f |= TT_OVERLAP_SIMPLE;
         }
-        if dx == 0 {
-            f |= TT_X_SAME_OR_POS;
-        } else if (1..=255).contains(&dx) {
-            f |= TT_X_SHORT | TT_X_SAME_OR_POS;
-            x_coords.push(dx as u8);
-        } else if (-255..=-1).contains(&dx) {
-            f |= TT_X_SHORT;
-            x_coords.push((-dx) as u8);
-        } else {
-            let dx16 = i16::try_from(dx)
-                .map_err(|_| Woff2Error::InvalidTransform("glyph dx delta outside i16 range"))?;
-            x_coords.extend_from_slice(&dx16.to_be_bytes());
-        }
+        f |= encode_delta(dx, TT_X_SHORT, TT_X_SAME_OR_POS, x_coords, "glyph dx delta outside i16 range")?;
+        f |= encode_delta(dy, TT_Y_SHORT, TT_Y_SAME_OR_POS, y_coords, "glyph dy delta outside i16 range")?;
 
-        if dy == 0 {
-            f |= TT_Y_SAME_OR_POS;
-        } else if (1..=255).contains(&dy) {
-            f |= TT_Y_SHORT | TT_Y_SAME_OR_POS;
-            y_coords.push(dy as u8);
-        } else if (-255..=-1).contains(&dy) {
-            f |= TT_Y_SHORT;
-            y_coords.push((-dy) as u8);
+        if run_len > 0 && f == run_flag && run_len < 256 {
+            run_len += 1;
         } else {
-            let dy16 = i16::try_from(dy)
-                .map_err(|_| Woff2Error::InvalidTransform("glyph dy delta outside i16 range"))?;
-            y_coords.extend_from_slice(&dy16.to_be_bytes());
+            flush_flag_run(rle_flags, run_flag, run_len);
+            run_flag = f;
+            run_len = 1;
         }
-        tt_flags.push(f);
     }
-
-    // Run-length encode repeated TrueType flags to keep `glyf` compact.
-    let mut i = 0;
-    while i < tt_flags.len() {
-        let flag = tt_flags[i];
-        let mut run = 1usize;
-        while i + run < tt_flags.len() && tt_flags[i + run] == flag && run < 256 {
-            run += 1;
-        }
-        if run >= 3 {
-            out.push(flag | TT_REPEAT);
-            out.push((run - 1) as u8);
-        } else {
-            for _ in 0..run {
-                out.push(flag);
-            }
-        }
-        i += run;
-    }
-    out.extend_from_slice(x_coords);
-    out.extend_from_slice(y_coords);
-    Ok(())
+    flush_flag_run(rle_flags, run_flag, run_len);
+    Ok([x_min as i16, y_min as i16, x_max as i16, y_max as i16])
 }
 
 /// Extracts per-glyph `xMin` values from untransformed `glyf` and `loca` tables (needed when a
@@ -559,25 +608,67 @@ pub fn reconstruct_hmtx(
     }
 
     let mut out = Vec::with_capacity(out_len);
-    if let Some(lsbs) = prop_lsbs {
-        for (adv, lsb) in advances.chunks_exact(2).zip(lsbs.chunks_exact(2)) {
-            out.extend_from_slice(&[adv[0], adv[1], lsb[0], lsb[1]]);
+    {
+        let mut batch = ByteBatch::new(&mut out);
+        if let Some(lsbs) = prop_lsbs {
+            for (adv, lsb) in advances.chunks_exact(2).zip(lsbs.chunks_exact(2)) {
+                batch.push_array([adv[0], adv[1], lsb[0], lsb[1]]);
+            }
+        } else {
+            for (adv, &lsb) in advances.chunks_exact(2).zip(&x_mins[..num_h_metrics]) {
+                let lsb_be = lsb.to_be_bytes();
+                batch.push_array([adv[0], adv[1], lsb_be[0], lsb_be[1]]);
+            }
         }
-    } else {
-        for (adv, &lsb) in advances.chunks_exact(2).zip(&x_mins[..num_h_metrics]) {
-            let lsb_be = lsb.to_be_bytes();
-            out.extend_from_slice(&[adv[0], adv[1], lsb_be[0], lsb_be[1]]);
-        }
-    }
-    if let Some(lsbs) = mono_lsbs {
-        out.extend_from_slice(lsbs);
-    } else {
-        for &lsb in &x_mins[num_h_metrics..num_glyphs] {
-            out.extend_from_slice(&lsb.to_be_bytes());
+        if let Some(lsbs) = mono_lsbs {
+            batch.push_slice(lsbs);
+        } else {
+            for &lsb in &x_mins[num_h_metrics..num_glyphs] {
+                batch.push_array(lsb.to_be_bytes());
+            }
+            batch.flush();
         }
     }
     debug_assert_eq!(out.len(), out_len);
     Ok(out)
+}
+
+/// Accumulates short big-endian writes in a 256-byte stack buffer before flushing to a `Vec<u8>`.
+struct ByteBatch<'a> {
+    out: &'a mut Vec<u8>,
+    buf: [u8; 256],
+    len: usize,
+}
+
+impl<'a> ByteBatch<'a> {
+    #[inline]
+    fn new(out: &'a mut Vec<u8>) -> Self {
+        Self { out, buf: [0u8; 256], len: 0 }
+    }
+
+    #[inline]
+    fn push_array<const N: usize>(&mut self, bytes: [u8; N]) {
+        debug_assert!(N <= self.buf.len());
+        if self.len + N > self.buf.len() {
+            self.flush();
+        }
+        self.buf[self.len..self.len + N].copy_from_slice(&bytes);
+        self.len += N;
+    }
+
+    #[inline]
+    fn push_slice(&mut self, bytes: &[u8]) {
+        self.flush();
+        self.out.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        if self.len != 0 {
+            self.out.extend_from_slice(&self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
 }
 
 #[inline]
@@ -757,3 +848,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "glyf_fast_tests.rs"]
+mod glyf_fast_tests;
