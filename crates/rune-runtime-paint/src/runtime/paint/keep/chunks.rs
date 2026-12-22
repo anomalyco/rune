@@ -619,12 +619,16 @@ impl LoopSpatialPatch {
                 }
                 let sid_u16 = sid as u16;
                 let first_own = sp.draw_chunks.iter().position(|ch| {
-                    ch.spatial_id == sid_u16
-                        || (ch.spatial_id != 0
-                            && sp
-                                .entries
-                                .get(usize::from(ch.spatial_id))
-                                .is_some_and(|e| (e.is_sticky() || e.is_rigid_translate()) && e.parent == sid_u16))
+                    let mut s = ch.spatial_id;
+                    if s == sid_u16 { return true; }
+                    let Some(first) = (s != 0).then(|| sp.entries.get(usize::from(s))).flatten() else { return false; };
+                    if first.is_sticky() || first.is_rigid_translate() { return first.parent == sid_u16; }
+                    while s != 0 && s != sid_u16 {
+                        let Some(e) = sp.entries.get(usize::from(s)).filter(|e| e.is_scroll()) else { return false; };
+                        if e.parent >= s { return false; }
+                        s = e.parent;
+                    }
+                    s == sid_u16
                 });
                 if first_own.is_some_and(|pos| pos > min_ci) {
                     sp.scroll_bg_safe_mask[sid / 64] &= !(1u64 << (sid % 64));

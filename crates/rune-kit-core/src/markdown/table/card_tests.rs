@@ -55,13 +55,25 @@ fn table_cards<S>(rt: &Runtime<S>) -> Vec<[f32; 4]> {
         .collect()
 }
 
-fn right_fades<S>(rt: &Runtime<S>) -> Vec<f32> {
+fn edge_fades<S>(rt: &Runtime<S>, edge: usize) -> Vec<f32> {
+    let nodes = rt.spatial_nodes();
     rt.instances
         .iter()
-        .map(|i| rune::render::unpack_fade(i.fade).0[2])
+        .map(|i| {
+            let mut w = rune::render::unpack_fade(i.fade).0[edge];
+            let mut sid = usize::from(i.spatial_id());
+            for _ in 0..4 {
+                let Some(sn) = (sid != 0).then(|| nodes.get(sid)).flatten() else { break };
+                w = w.max(rune::render::unpack_fade(sn.fade).0[edge]);
+                sid = ((sn.meta >> 8) & 0xFF) as usize;
+            }
+            w
+        })
         .filter(|w| *w > 0.0)
         .collect()
 }
+
+fn right_fades<S>(rt: &Runtime<S>) -> Vec<f32> { edge_fades(rt, 2) }
 
 fn solid_pixels(w: u32, h: u32) -> Pixels {
     let px = Pixels::new();
@@ -143,7 +155,7 @@ fn wide_table_card_keeps_body_card_stationary_and_unmasked_across_themes_and_scr
         assert_eq!(tb_mid, tb0.rect, "dark={dark}: stationary inner card rect never scrolls");
         assert!(th_mid[0] < th0[0] - 100.0, "dark={dark}: rows scrolled left inside viewport");
         tb_unmasked(&rt);
-        let left_fades: Vec<f32> = rt.instances.iter().map(|i| rune::render::unpack_fade(i.fade).0[0]).filter(|w| *w > 0.0).collect();
+        let left_fades = edge_fades(&rt, 0);
         assert!(!left_fades.is_empty() && !right_fades(&rt).is_empty(), "dark={dark}: both edges fade mid-scroll");
 
         // Scroll all the way to the right end: `tb` still stays put, right edge becomes hard.
@@ -215,23 +227,25 @@ fn wide_table_card_aligns_wrapped_header_clips_hover_streams_and_overlays_bar_wi
             assert!(bar_opacity(&rt) > 0.9, "scale={scale}: overlay bar reveals on table hover");
 
             let want = hover.premul(1.0);
+            let nodes = rt.spatial_nodes();
             let (r1_idx, r1_hover) = rt
                 .instances
                 .iter()
                 .enumerate()
                 .find(|(_, i)| {
-                    i.params[1] == rune::render::KIND_RECT
+                    let oy = nodes.get(usize::from(i.spatial_id())).map_or(0.0, |n| n.offset[1]);
+                    i.kind() == Some(rune::render::Kind::Rect)
                         && i.fill.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3)
-                        && (i.rect[1] - r1[1] * scale).abs() < 2.0
+                        && ((i.rect[1] + oy) - r1[1] * scale).abs() < 2.0
                 })
                 .expect("hovered last row paints overlay");
             let mut clip_r = rune::render::unpack_clip_radii(r1_hover.fade[3]);
             if clip_r == [0.0; 4] {
                 let mut layers = Vec::new();
                 for inst in &rt.instances[..r1_idx] {
-                    if inst.params[1] == rune::render::KIND_LAYER {
+                    if inst.kind() == Some(rune::render::Kind::Layer) {
                         layers.push(inst);
-                    } else if inst.params[1] == rune::render::KIND_LAYER_END {
+                    } else if inst.kind() == Some(rune::render::Kind::LayerEnd) {
                         layers.pop();
                     }
                 }
@@ -485,11 +499,20 @@ fn row_zero_hover_clips_to_stationary_rounded_top_corners_after_sideways_scroll(
                 for _ in 0..20 { rt.frame(1.0 / 60.0); }
                 assert_eq!(rt.paint_keep_mismatches(), 0, "{label} scale={scale} {step}: PaintKeep self-check clean");
 
+                let nodes = rt.spatial_nodes();
                 let r0_hover = rt.instances.iter().find(|i| {
-                    i.params[1] == rune::render::KIND_RECT
+                    let oy = nodes.get(usize::from(i.spatial_id())).map_or(0.0, |n| n.offset[1]);
+                    i.kind() == Some(rune::render::Kind::Rect)
                         && i.fill.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3)
-                        && (i.rect[1] - r0[1] * scale).abs() < 2.0
+                        && ((i.rect[1] + oy) - r0[1] * scale).abs() < 2.0
                 }).unwrap_or_else(|| panic!("{label} scale={scale} {step}: missing r0 hover KIND_RECT"));
+                let off = nodes.get(usize::from(r0_hover.spatial_id())).map_or([0.0; 2], |n| n.offset);
+                let hover_clip = [
+                    r0_hover.clip[0] + off[0],
+                    r0_hover.clip[1] + off[1],
+                    r0_hover.clip[2] + off[0],
+                    r0_hover.clip[3] + off[1],
+                ];
 
                 let want_clip = [
                     tb[0] * scale,
@@ -497,11 +520,10 @@ fn row_zero_hover_clips_to_stationary_rounded_top_corners_after_sideways_scroll(
                     (tb[0] + tb[2]) * scale,
                     (tb[1] + tb[3]) * scale,
                 ];
-                for (got, exp) in r0_hover.clip.iter().zip(want_clip) {
+                for (got, exp) in hover_clip.iter().zip(want_clip) {
                     assert!(
                         (got - exp).abs() < 0.5,
-                        "{label} scale={scale} {step}: r0 hover clip {:?} must stay on stationary tb {want_clip:?} (r0={r0:?})",
-                        r0_hover.clip
+                        "{label} scale={scale} {step}: r0 hover clip {hover_clip:?} must stay on stationary tb {want_clip:?} (r0={r0:?})"
                     );
                 }
                 let radii = rune::render::unpack_clip_radii(r0_hover.fade[3]);
@@ -518,17 +540,17 @@ fn row_zero_hover_clips_to_stationary_rounded_top_corners_after_sideways_scroll(
                 let tr_out = [want_clip[2] - 0.5, want_clip[1] + 0.5];
                 let mid_in = [(want_clip[0] + want_clip[2]) * 0.5, want_clip[1] + 4.0 * scale];
                 assert_eq!(
-                    rounded_clip_alpha(tl_out, r0_hover.clip, radii),
+                    rounded_clip_alpha(tl_out, hover_clip, radii),
                     0.0,
                     "{label} scale={scale} {step}: top-left exterior corner pixel leaked hover fill"
                 );
                 assert_eq!(
-                    rounded_clip_alpha(tr_out, r0_hover.clip, radii),
+                    rounded_clip_alpha(tr_out, hover_clip, radii),
                     0.0,
                     "{label} scale={scale} {step}: top-right exterior corner pixel leaked hover fill"
                 );
                 assert_eq!(
-                    rounded_clip_alpha(mid_in, r0_hover.clip, radii),
+                    rounded_clip_alpha(mid_in, hover_clip, radii),
                     1.0,
                     "{label} scale={scale} {step}: interior row-0 pixel remains unclipped"
                 );
