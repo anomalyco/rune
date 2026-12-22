@@ -40,6 +40,35 @@ pub mod export {
     #[doc(hidden)]
     pub use snapshot::{StaticHtmlReadFn, dispatch_static_html_snapshot};
 
+    #[cfg(feature = "devtools")]
+    #[inline]
+    #[doc(hidden)]
+    pub fn page(_widths: &[(f32, Vec<ExportNode>)]) -> (String, String) {
+        (String::new(), String::new())
+    }
+
+    #[cfg(any(
+        feature = "tooling",
+        feature = "devtools",
+        all(debug_assertions, feature = "json"),
+    ))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn page_with_count(_widths: &[(f32, Vec<ExportNode>)]) -> (String, String, usize) {
+        (String::new(), String::new(), 0)
+    }
+
+    #[cfg(any(
+        feature = "tooling",
+        feature = "devtools",
+        all(debug_assertions, feature = "json"),
+    ))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn fill_template(_template: &str, _css: &str, _body: &str) -> String {
+        String::new()
+    }
+
     #[allow(dead_code)]
     #[doc(hidden)]
     pub trait WebExportCoreExt {
