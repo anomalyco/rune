@@ -478,10 +478,12 @@ fn parse_triple_f32(rest: &str, line: usize) -> Result<[f32; 3], LutError> {
 }
 
 /// Deterministic 64-bit FNV-1a hash helper shared across the grading module.
-pub(crate) fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        hash ^= u64::from(b);
+pub(crate) const fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+        i += 1;
     }
     hash
 }

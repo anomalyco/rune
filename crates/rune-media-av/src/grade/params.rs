@@ -497,20 +497,26 @@ impl CustomPass {
     /// and independent of runtime [`Self::params`]).
     #[must_use]
     pub fn variant_hash(&self) -> u64 {
-        let mut sorted: Vec<(&str, &str)> = self
-            .defines
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        rune_core::sort::small_sort_unstable_by(&mut sorted, |a, b| a < b);
-        let mut h = FNV1A_OFFSET_BASIS;
-        for (k, v) in sorted {
-            h = fnv1a_update(h, k.as_bytes());
-            h = fnv1a_update(h, b"=");
-            h = fnv1a_update(h, v.as_bytes());
-            h = fnv1a_update(h, b";");
+        const INLINE_DEFINE_CAP: usize = 8;
+        match self.defines.as_slice() {
+            [] => FNV1A_OFFSET_BASIS,
+            [(k, v)] => hash_define(FNV1A_OFFSET_BASIS, k, v),
+            defines if defines.len() <= INLINE_DEFINE_CAP => {
+                let mut stack: [(&str, &str); INLINE_DEFINE_CAP] = [("", ""); INLINE_DEFINE_CAP];
+                for (slot, (k, v)) in stack.iter_mut().zip(defines) {
+                    *slot = (k.as_str(), v.as_str());
+                }
+                let slice = &mut stack[..defines.len()];
+                rune_core::sort::small_sort_unstable_by(slice, |a, b| a < b);
+                hash_defines(slice)
+            }
+            defines => {
+                let mut sorted: Vec<(&str, &str)> =
+                    defines.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                rune_core::sort::small_sort_unstable_by(&mut sorted, |a, b| a < b);
+                hash_defines(&sorted)
+            }
         }
-        h
     }
 }
 
@@ -638,6 +644,19 @@ impl GradeChain {
     pub fn uses_secondary(&self) -> bool {
         self.stages.iter().any(GradeStage::uses_secondary)
     }
+}
+
+#[inline]
+fn hash_define(h: u64, k: &str, v: &str) -> u64 {
+    let h = fnv1a_update(h, k.as_bytes());
+    let h = fnv1a_update(h, b"=");
+    let h = fnv1a_update(h, v.as_bytes());
+    fnv1a_update(h, b";")
+}
+
+#[inline]
+fn hash_defines(pairs: &[(&str, &str)]) -> u64 {
+    pairs.iter().fold(FNV1A_OFFSET_BASIS, |h, &(k, v)| hash_define(h, k, v))
 }
 
 #[inline]
