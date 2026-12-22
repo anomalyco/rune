@@ -1,0 +1,1 @@
+- Fix inline `\(…\)` math at the start of a paragraph, heading, list item, blockquote, or table cell in `rune-kit` Markdown by preserving the leading escape backslash in `Math::prepare` alongside `\[` and `\\` (reported by @Young-caveman, #11735).
