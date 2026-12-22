@@ -832,7 +832,7 @@ fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
 
         // Direct call fail-closed checks on bad opacity, non-opacity InhMod, and exiting state.
         use rune_motion::snap::SnapScale;
-        use rune_runtime_paint::runtime::paint::build::pose::PresentedOriginStack;
+        use rune_runtime_paint::runtime::paint::build::pose::{OffscreenFail, PresentedOriginStack};
         use rune_runtime_paint::runtime::paint::keep::SCAN_KEEP;
         use rune_runtime_paint::runtime::paint::keep::layout_shift::offscreen::PaintKeepLayoutShiftOffscreenCoreExt as _;
         let list_i = key_idx(&rt, "list");
@@ -860,7 +860,7 @@ fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
             pinh.opacity = bad_op;
             assert!(
                 core.try_skip_offscreen_subtree(
-                    clip_i, &p0, 0.0, &mut origins, &pinh, clips, None, 0, 0, vp, 1.0, snap, false,
+                    clip_i, &p0, 0.0, &mut origins, &pinh, clips, None, 0, 0, vp, 1.0, snap, false, &mut OffscreenFail::NONE,
                 )
                 .is_none(),
                 "bad_op={bad_op:?}",
@@ -876,7 +876,7 @@ fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
         assert!(
             core.try_skip_offscreen_subtree(
                 clip_i, &p0, 0.0, &mut origins, &mod_pinh, mod_clips, None, mod_pinh.cold,
-                mod_pinh.clip_id, vp, 1.0, snap, false,
+                mod_pinh.clip_id, vp, 1.0, snap, false, &mut OffscreenFail::NONE,
             )
             .is_none(),
             "non-opacity InhMod must fail closed",
@@ -888,7 +888,7 @@ fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
         let ok_pinh = inh::Inh::default();
         assert!(
             core.try_skip_offscreen_subtree(
-                clip_i, &p0, 0.0, &mut origins, &ok_pinh, clips, None, 0, 0, vp, 1.0, snap, false,
+                clip_i, &p0, 0.0, &mut origins, &ok_pinh, clips, None, 0, 0, vp, 1.0, snap, false, &mut OffscreenFail::NONE,
             )
             .is_none(),
             "exiting_count() > 0 with empty scene.exiting must fail closed",
@@ -898,7 +898,7 @@ fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
         core.scene.remove(clip_id);
         assert!(
             core.try_skip_offscreen_subtree(
-                clip_i, &p0, 0.0, &mut origins, &ok_pinh, clips, None, 0, 0, vp, 1.0, snap, false,
+                clip_i, &p0, 0.0, &mut origins, &ok_pinh, clips, None, 0, 0, vp, 1.0, snap, false, &mut OffscreenFail::NONE,
             )
             .is_none(),
             "exiting root inside subtree must fail closed",

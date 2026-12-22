@@ -458,3 +458,30 @@ pub(super) fn scroll_clip_only_exact(
     );
     sp.r_paint_exact.map(f32::to_bits) == sr.map(f32::to_bits)
 }
+
+/// Writes `opacity = 0.0` and the interned zero-`(paint_opacity, hit_opacity)` `InhMod` for a
+/// skipped offscreen plain-icon leaf, returning matching `HAS_OWN_INH_HANDLE` /
+/// `HAS_EFF_OPACITY_SENSITIVE` bits identical to `build/finish` + `shift/note`.
+#[inline(never)]
+pub(super) fn apply_offscreen_zero_opacity(
+    inh_scratch: &mut [Inh],
+    inh_mods: &mut Vec<inh::InhMod>,
+    j: usize,
+    parent: Option<usize>,
+    parent_mod_hint: u32,
+) -> u8 {
+    const ZERO_MOD: inh::InhMod =
+        inh::InhMod { paint_opacity: 0.0, hit_opacity: 0.0, ..inh::InhMod::DEFAULT };
+    let mod_id = inh::store_inh_mod_in(inh_mods, parent_mod_hint, ZERO_MOD);
+    let (ph_op, ph_mod) =
+        parent.map_or((1.0_f32, 0u32), |p| (inh_scratch[p].opacity, inh_scratch[p].mod_id));
+    inh_scratch[j].opacity = 0.0;
+    inh_scratch[j].mod_id = mod_id;
+    if mod_id != ph_mod {
+        shift::HAS_OWN_INH_HANDLE | shift::HAS_EFF_OPACITY_SENSITIVE
+    } else if ph_op.to_bits() != 0.0_f32.to_bits() {
+        shift::HAS_EFF_OPACITY_SENSITIVE
+    } else {
+        0
+    }
+}

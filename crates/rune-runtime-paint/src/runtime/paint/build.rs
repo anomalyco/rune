@@ -69,6 +69,7 @@ impl PaintBuildCoreExt for RuntimeCore {
         let mut has_static_scales = self.paint.static_scales.get().is_some_and(|scales| !scales.is_empty());
         let mut slide_outer = None::<(usize, [f32; 4], [f32; 4])>;
         let mut origin_stack = pose::PresentedOriginStack::new();
+        let mut offscreen_fail = pose::OffscreenFail::NONE;
         let flying_set = if flying && !self.tree.is_empty() { super::cache_layer::FlyingSet::from_flying(&self.motion.flying) } else { super::cache_layer::FlyingSet::Empty };
         let order_len = if tree_order { self.paint.layer_paint_order.len() } else { 0 };
         let mut slots = (!tree_order).then(|| AllSlots::new(&self.tree));
@@ -158,7 +159,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             if tree_order { self.paint.keep.or_insert().cur_paint_index = cur_paint_index; }
             let p0_hint = p0_ok.then(|| (&p, origin_stack.top_origin_if(i)));
             if let Some(len) = self.keep_or_paint(i, p0_hint, &pinh, pinh_clips, pcold_buf.as_ref(), &mut glyph_count, tree_order)
-                .or_else(|| (!self.paint.spatial.is_owner_of_top(i)).then(|| self.try_skip_offscreen_subtree(i, &p, raw_blur, &mut origin_stack, &pinh, pinh_clips, pcold_buf.as_ref(), parent_cold, parent_clip_id, node_vp, s, snap_scale, tree_order)).flatten())
+                .or_else(|| (!self.paint.spatial.is_owner_of_top(i)).then(|| self.try_skip_offscreen_subtree(i, &p, raw_blur, &mut origin_stack, &pinh, pinh_clips, pcold_buf.as_ref(), parent_cold, parent_clip_id, node_vp, s, snap_scale, tree_order, &mut offscreen_fail)).flatten())
             {
                 if let Some(ref mut cur) = slots {
                     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]

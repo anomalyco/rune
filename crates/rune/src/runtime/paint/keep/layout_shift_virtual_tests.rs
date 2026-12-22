@@ -745,3 +745,161 @@ fn clip_fade_scroll_container_skips_strictly_offscreen_subtrees_and_matches_fres
     assert_eq!(rts[1].paint_keep_mismatches(), 0, "clip-fade self-verify mismatch");
     assert_triple_parity(&rts, "clip-fade-verify-4");
 }
+
+#[test]
+fn offscreen_plain_icon_zero_and_one_opacity_skip_and_fail_cursor() {
+    use super::layout_shift::offscreen::take_offscreen_subtree_skip_ranges;
+    use super::shift::{HAS_EFF_OPACITY_SENSITIVE, HAS_OWN_INH_HANDLE};
+    use crate::{Icon, icon};
+
+    static MARK_ICON: Icon = Icon {
+        name: "offscreen-plain-icon-mark",
+        view: 16.0,
+        body: r#"<path d="M3 8l3 3 7-7" stroke="currentColor" fill="none"/>"#,
+    };
+
+    #[derive(Clone)]
+    struct State {
+        tick: u32,
+        scroll_y: f32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let tint = rgb(0.9, 0.92, 0.95);
+        col()
+            .key("vp")
+            .size(280.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col()
+                    .key("doc")
+                    .w(280.0 - (s.tick as f32))
+                    .child(el().key("head").w_full().h(320.0).fill(rgb(0.1, 0.1, 0.12)))
+                    .child(
+                        col()
+                            .key("off-chunk")
+                            .w_full()
+                            .child(
+                                el().key("code")
+                                    .w_full()
+                                    .h(40.0)
+                                    .clip_rounded(6.0)
+                                    .fill(rgb(0.14, 0.15, 0.18)),
+                            )
+                            .child(
+                                row()
+                                    .key("task-off")
+                                    .w_full()
+                                    .h(24.0)
+                                    .child(
+                                        el().key("ctrl-off")
+                                            .size(16.0, 16.0)
+                                            .center()
+                                            .border(1.0, rgb(0.4, 0.4, 0.45))
+                                            .child(icon(&MARK_ICON, 10.0).key("mark-off").color(tint).opacity(0.0)),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .key("task-on")
+                                    .w_full()
+                                    .h(24.0)
+                                    .child(
+                                        el().key("ctrl-on")
+                                            .size(16.0, 16.0)
+                                            .center()
+                                            .child(icon(&MARK_ICON, 10.0).key("mark-on").color(tint).opacity(1.0)),
+                                    ),
+                            )
+                            .child(
+                                el().key("faded-wrap")
+                                    .w_full()
+                                    .h(20.0)
+                                    .child(icon(&MARK_ICON, 10.0).key("mark-one-color").icon_one_color().opacity(0.0)),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .key("bail-wrap")
+                            .w_full()
+                            .child(
+                                col()
+                                    .key("bail-inner")
+                                    .w_full()
+                                    .child(icon(&MARK_ICON, 10.0).key("mark-half").opacity(0.5)),
+                            )
+                            .child(el().key("bail-sib-ok").w_full().h(20.0)),
+                    )
+                    .child(
+                        el().key("after-ok")
+                            .w_full()
+                            .h(24.0)
+                            .child(icon(&MARK_ICON, 10.0).key("mark-after").opacity(1.0)),
+                    ),
+            )
+    }
+
+    let mut rts = make_triple(State { tick: 0, scroll_y: 0.0 }, view, (280.0, 200.0), 1.0, false);
+    rts[1].set_paint_keep_strict(true);
+
+    let chunk = node_by_key(&rts[1], "off-chunk");
+    let mark_one_color = node_by_key(&rts[1], "mark-one-color");
+    let mark_off = node_by_key(&rts[1], "mark-off");
+    let mark_on = node_by_key(&rts[1], "mark-on");
+    let bail_wrap = node_by_key(&rts[1], "bail-wrap");
+    let bail_inner = node_by_key(&rts[1], "bail-inner");
+    let bail_sib = node_by_key(&rts[1], "bail-sib-ok");
+    let after_ok = node_by_key(&rts[1], "after-ok");
+    let mark_after = node_by_key(&rts[1], "mark-after");
+
+    for r in &mut rts {
+        r.update(|s, tx| {
+            s.tick = 1;
+            tx.instant();
+        });
+    }
+    rts[0].frame(1.0 / 60.0);
+    let _ = take_offscreen_subtree_skip_ranges();
+    rts[1].frame(1.0 / 60.0);
+    let skips = take_offscreen_subtree_skip_ranges();
+    rts[2].paint.keep.or_insert().off_once = true;
+    rts[2].frame(1.0 / 60.0);
+
+    assert!(
+        skips.iter().any(|&(s, e)| s == chunk && e == mark_one_color + 1),
+        "offscreen chunk with clip_rounded + opacity(0/1) plain icons must skip ({chunk}..={mark_one_color}); got {skips:?}",
+    );
+    assert!(
+        skips.iter().all(|&(s, e)| bail_wrap < s || bail_wrap >= e)
+            && skips.iter().all(|&(s, e)| bail_inner < s || bail_inner >= e),
+        "subtree containing opacity(0.5) icon must bail out; got {skips:?}",
+    );
+    assert!(
+        skips.iter().any(|&(s, e)| s == bail_sib && e == bail_sib + 1)
+            && skips.iter().any(|&(s, e)| s == after_ok && e == mark_after + 1),
+        "disjoint siblings after bailout must still skip; got {skips:?}",
+    );
+
+    let k = rts[1].paint.keep.or_init();
+    assert_eq!(rts[1].paint.inh_scratch[mark_off].opacity, 0.0);
+    assert_eq!(rts[1].paint.inh_scratch[mark_on].opacity, 1.0);
+    assert_ne!(k.shift[mark_off].extra_flags & HAS_OWN_INH_HANDLE, 0);
+    assert_ne!(k.shift[mark_off].extra_flags & HAS_EFF_OPACITY_SENSITIVE, 0);
+    assert_ne!(k.shift[chunk].extra_flags & HAS_EFF_OPACITY_SENSITIVE, 0);
+    assert_eq!(k.shift[mark_on].extra_flags & (HAS_OWN_INH_HANDLE | HAS_EFF_OPACITY_SENSITIVE), 0);
+
+    assert_triple_parity(&rts, "offscreen-plain-icon-1");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.live_len(), "offscreen-plain-icon-1");
+
+    // Scroll skipped icons into view and verify strict self-verify parity.
+    for r in &mut rts {
+        r.update(|s, tx| {
+            s.scroll_y = 280.0;
+            tx.scroll_to_instant("vp", 0.0, s.scroll_y);
+            tx.instant();
+        });
+    }
+    step_triple(&mut rts, 1.0 / 60.0);
+    assert_triple_parity(&rts, "offscreen-plain-icon-2");
+    assert_eq!(rts[1].paint_keep_mismatches(), 0, "offscreen plain icon mismatch");
+}
