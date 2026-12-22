@@ -118,6 +118,9 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
             let rec = &mut k.recs[r];
             let inst_end = self.instances.len() as u32;
             let glyphs = (*glyph_count as u32) - open_start.glyphs;
+            if k.on && !k.has_lifted && !k.swapped_from_bank && k.last_same_topo && r < k.subtree_len.len() {
+                rec.subtree_len = k.subtree_len[r];
+            }
             rec.store_ranges(&mut k.rec_extras, [
                 [open_start.hits, self.hit.hits.len() as u32],
                 [open_start.wheel, self.hit.wheel_hits.len() as u32],
@@ -149,6 +152,11 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
     /// The end of a paint: what was moved is painted, and what wasn't kept is said.
     fn keep_end(&mut self) {
         self.paint.close_slide(self.instances.len(), self.env.scale);
+        rune_runtime::runtime::anchor::layout::incremental::validate_place_clean_gens(
+            &self.tree,
+            self.commit.eager_scroll_cull.release_gen,
+            self.frame.live_layout_gen,
+        );
         let (n, cap) = (self.tree.live_len(), self.tree.slot_cap());
         let k = self.paint.keep.or_insert();
         for sl in &mut k.cycles.slides {
@@ -288,13 +296,32 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
         debug_assert!(k.open.is_empty() && k.open_starts.is_empty(), "paint closed every subtree");
         // Subtree lengths: reuse `k.subtree_len` from `keep_begin` when `k.on`, else derive once.
         let present_count = self.tree.present_count();
-        if !k.on || k.subtree_len.len() != cap || k.end_present_count != present_count {
+        let recomputed = !k.on || k.subtree_len.len() != cap || k.end_present_count != present_count;
+        if recomputed {
             k.cur_dense_preorder = topo::compute_subtree_lens(&self.tree, &mut k.subtree_len, &mut k.cur_dense_sub);
             k.end_present_count = present_count;
             k.end_nodes_gen = Some(nodes_gen);
         }
-        for i in crate::runtime::paint::helpers::iter_all_slots(&self.tree) {
-            k.recs[i].subtree_len = k.subtree_len[i];
+        // Under identical topology to the prior completed recorded paint (`prev_topo_gen` only
+        // advances in `keep_begin` under `same_topo_known`), copied records preserve `subtree_len`
+        // from `k.prev` and freshly painted records populated it in `keep_close`.
+        let skip_subtree_fill = !recomputed
+            && k.last_same_topo
+            && !k.has_lifted
+            && !k.swapped_from_bank
+            && !k.in_retry
+            && k.deferred_recs_stamp.is_none()
+            && k.prev.len() == cap
+            && k.prev_topo_gen == Some(nodes_gen);
+        if !skip_subtree_fill {
+            for i in crate::runtime::paint::helpers::iter_all_slots(&self.tree) {
+                k.recs[i].subtree_len = k.subtree_len[i];
+            }
+        } else {
+            #[cfg(debug_assertions)]
+            for i in crate::runtime::paint::helpers::iter_all_slots(&self.tree) {
+                debug_assert_eq!(k.recs[i].subtree_len, k.subtree_len[i], "paint keep: skipped subtree_len fill diverged at slot {i}");
+            }
         }
         k.frame_hits = k.frame_hits.saturating_add(k.kept.min(u32::MAX as usize) as u32);
         k.frame_misses = k.frame_misses.saturating_add(n.saturating_sub(k.kept).min(u32::MAX as usize) as u32);

@@ -289,20 +289,45 @@ impl RuntimeCore {
             self.paint.dirty_epochs_clean = false;
             self.paint.dirty_epochs_clean_gen = None;
         } else {
-            let dirty_clean = self.paint.dirty_epochs_clean
+            let base_clean = self.paint.dirty_epochs_clean
                 && self.paint.dirty_epochs_clean_gen == Some(prev_nodes_gen)
                 && !bumped_reused_epoch
                 && undo.inserted.is_empty()
                 && undo.exiting_changed.is_empty()
                 && summary.virtual_list.is_empty()
-                && summary.node_lists.live.is_empty()
-                && undo.updated_nodes.len().saturating_mul(delta.updated.len().max(1)) <= 1024
-                && undo.updated_nodes.iter().all(|(s, prev)| {
-                    !self.tree.is_alive(*s)
-                        || (!delta.updated.is_empty() && delta.updated.contains(s))
-                        || (self.tree.node(*s).epoch == prev.epoch
-                            && self.tree.node(*s).flags.epoch_bits() == prev.flags.epoch_bits())
-                });
+                && summary.node_lists.live.is_empty();
+            let dirty_clean = base_clean
+                && if undo.updated_nodes.len().saturating_mul(delta.updated.len()) <= 1024 {
+                    undo.updated_nodes.iter().all(|(s, prev)| {
+                        !self.tree.is_alive(*s)
+                            || delta.updated.contains(s)
+                            || (self.tree.node(*s).epoch == prev.epoch
+                                && self.tree.node(*s).flags.epoch_bits() == prev.flags.epoch_bits())
+                    })
+                } else {
+                    let cap = self.tree.slot_cap();
+                    if scratch.dirty_anc_gen.len() < cap {
+                        scratch.dirty_anc_gen.resize(cap, 0);
+                    }
+                    scratch.dirty_anc_epoch = scratch.dirty_anc_epoch.wrapping_add(1);
+                    if scratch.dirty_anc_epoch == 0 {
+                        scratch.dirty_anc_gen.fill(0);
+                        scratch.dirty_anc_epoch = 1;
+                    }
+                    let mark = scratch.dirty_anc_epoch;
+                    let g = &mut scratch.dirty_anc_gen[..cap];
+                    for &s in &delta.updated {
+                        if let Some(cell) = g.get_mut(s) {
+                            *cell = mark;
+                        }
+                    }
+                    undo.updated_nodes.iter().all(|(s, prev)| {
+                        !self.tree.is_alive(*s)
+                            || g.get(*s).copied() == Some(mark)
+                            || (self.tree.node(*s).epoch == prev.epoch
+                                && self.tree.node(*s).flags.epoch_bits() == prev.flags.epoch_bits())
+                    })
+                };
             self.paint.dirty_epochs_clean = dirty_clean;
             self.paint.dirty_epochs_clean_gen = dirty_clean.then_some(cur_nodes_gen);
         }
@@ -315,6 +340,7 @@ impl RuntimeCore {
         // 5. Update sticky node index.
         self.scroll.sticky_nodes.update_tree(cur_nodes_gen, &self.tree, &summary.sticky);
 
+        let no_live_nodes = summary.node_lists.live.is_empty();
         // 6. Stamp and restore `prev_summary`.
         summary.mark_valid(
             cur_nodes_gen,
@@ -475,6 +501,38 @@ impl RuntimeCore {
             modal_cb |= self.sync_modals(app);
         }
         let space_cb = self.sync_armed_space(app);
+        let place_clean_eligible = no_live_nodes
+            && self.tree.nodes_gen() == cur_nodes_gen
+            && !self.tree.has_exiting()
+            && !self.tree.has_above
+            && !self.tree.has_secure_nodes
+            && !self.tree.has_released_text_layouts
+            && self.tree.local_overrides.is_empty()
+            && self.tree.hidden_boxes.is_empty()
+            && self.commit.layout.boxes_clean_since_apply()
+            && self.motion.reflow_widths.is_empty()
+            && self.motion.wrap_glides.is_empty()
+            && !self.frame.live_size_springs
+            && self.frame.live_size_patches.is_empty()
+            && self.frame.live_text_reflows.is_empty();
+        debug_assert!(!place_clean_eligible || !self.commit.layout.has_any_box_written());
+        anchor::layout::incremental::commit_pending_stamp(
+            anchor::layout::incremental::CommitStampInput {
+                tree: &self.tree,
+                memo_reuse_ptr: std::ptr::from_ref(&self.commit.memo_reuse) as usize,
+                live_clock_ptr: std::sync::Arc::as_ptr(&self.frame.live_clock) as usize,
+                prev_nodes_gen,
+                cur_nodes_gen,
+                commits: self.commit.commits,
+                text_epoch: self.commit.text_epoch,
+                scale_bits: self.env.scale.to_bits(),
+                defer_flag_gen: self.commit.memo_reuse.defer_flag_gen,
+                eager_cull_release_gen: self.commit.eager_scroll_cull.release_gen,
+                live_layout_gen: self.frame.live_layout_gen,
+                culls: self.commit.eager_scroll_cull.viewports(),
+                eligible: place_clean_eligible,
+            },
+        );
         modal_cb || step_cb || follows_cb || space_cb || self.kbd.focus_request.is_some()
     }
 

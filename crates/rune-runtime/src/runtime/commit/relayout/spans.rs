@@ -33,6 +33,11 @@ pub(super) fn relayout_scan_and_flags(
     nodes_gen: u64,
     node_count: usize,
 ) -> (Option<RelayoutScanCache>, bool, bool) {
+    anchor::layout::incremental::validate_place_clean_gens(
+        &this.tree,
+        this.commit.eager_scroll_cull.release_gen,
+        this.frame.live_layout_gen,
+    );
     let present_count = this.tree.present_count();
     let live_len = this.tree.live_len();
     let slot_cap = this.tree.slot_cap();
@@ -180,6 +185,7 @@ pub(super) struct SolveOldIndex {
     dirty_touched: Vec<u32>,
     undo_node: Vec<u32>,
     undo_touched: Vec<u32>,
+    gap_slots: Vec<usize>,
     indexed_undo: bool,
 }
 
@@ -190,6 +196,7 @@ impl SolveOldIndex {
             dirty_touched: Vec::new(),
             undo_node: Vec::new(),
             undo_touched: Vec::new(),
+            gap_slots: Vec::new(),
             indexed_undo: false,
         }
     }
@@ -202,6 +209,8 @@ impl SolveOldIndex {
         for s in self.undo_touched.drain(..) {
             if let Some(cell) = self.undo_node.get_mut(s as usize) { *cell = u32::MAX; }
         }
+        self.gap_slots.clear();
+        if self.gap_slots.capacity() > 4096 { self.gap_slots.shrink_to(64); }
         self.indexed_undo = false;
     }
 
@@ -469,6 +478,156 @@ fn place_inline_with_undo(
     );
 }
 
+struct TextSlotCtx<'a> { has_old: bool, saved_len: usize, attempt: usize, scale: f32, reflow_widths: Option<&'a HashMap<NodeId, tracks::ReflowState>> }
+struct TextLayoutOut { cur_text_epoch: u64, visited: usize, carried_non_reused: bool, bumped_reused_epoch: bool }
+
+fn collect_text_gap_slots(
+    alive: &[u64], nodes: &[Node], root: usize, cap: usize,
+    clean_text: &[(usize, usize)], para_changed: &[(usize, Option<std::num::NonZeroU64>)], out: &mut Vec<usize>,
+) -> bool {
+    let (mut covered, mut prev_end) = (0usize, 0usize);
+    for &(s, e) in clean_text {
+        if s < prev_end || s >= e || e > cap { return false; }
+        covered += e - s;
+        prev_end = e;
+    }
+    let gap_count = cap - covered;
+    if gap_count.saturating_add(para_changed.len()) > 2048 || gap_count > (cap >> 2).max(16) { return false; }
+    let mut push_if_text = |s: usize| -> bool {
+        if s >= cap || alive.get(s >> 6).is_none_or(|&w| (w >> (s & 63)) & 1 == 0) || nodes[s].geom_flags.is_exiting() { return true; }
+        let Some(tn) = nodes[s].cold.text_ref() else { return true };
+        let mut cur = s;
+        if nodes[cur].deferred_offscreen() { return true; }
+        while cur != root {
+            let Some(p) = nodes[cur].parent() else { return true };
+            if p == cur || nodes[p].geom_flags.is_exiting() || nodes[p].deferred_offscreen() { return true; }
+            cur = p;
+        }
+        if text_layout::needs_inline_placement(&tn.spec) { return false; }
+        out.push(s);
+        true
+    };
+    let mut cursor = 0usize;
+    for &(cs, ce) in clean_text {
+        for s in cursor..cs { if !push_if_text(s) { return false; } }
+        cursor = ce;
+    }
+    for s in (cursor..cap).chain(para_changed.iter().map(|&(s, _)| s)) {
+        if !push_if_text(s) { return false; }
+    }
+    if out.len() > 1 { out.sort_unstable(); out.dedup(); }
+    true
+}
+
+#[inline(always)]
+fn text_slot_clean_for_stamp(n: &Node, text_epoch: u64, scale_bits: u32) -> bool {
+    anchor::layout::node_text_clean_for_skip(n, text_epoch, scale_bits)
+        && !n.text_spec().is_some_and(text_layout::needs_inline_placement)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_one_text_slot(
+    lm: &mut types::TreeLayoutMut<'_>, undo: &mut types::CommitUndo,
+    departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides,
+    taffy: &mut LayoutEngine, text: &mut TextSystem, old_idx: &mut SolveOldIndex,
+    ctx: &TextSlotCtx<'_>, i: usize, orig_para: Option<Option<std::num::NonZeroU64>>, out: &mut TextLayoutOut,
+) {
+    let (w, prev_text_epoch, is_reused, has_inline, is_live, reflow, kept_valid) = {
+        let node = &lm.nodes[i];
+        let Some(spec) = node.text_spec() else { return };
+        out.visited = out.visited.saturating_add(1);
+        let curr_geom = types::NodeGeom::curr(taffy, lm.local_overrides, lm.exiting_boxes, &[], lm.root_origins);
+        let ins = curr_geom.inset(node);
+        let w = (taffy.box_layout(node.taffy).w - ins[0] - ins[2]).max(0.0);
+        let prev_text_epoch = node.text_epoch();
+        let epoch_stale = prev_text_epoch != out.cur_text_epoch;
+        let reused_old = (ctx.has_old && i < ctx.saved_len && !old_idx.is_dirty(i))
+            .then(|| old_idx.undo_node_ref(i, undo).unwrap_or(node));
+        let has_inline = text_layout::needs_inline_placement(spec);
+        let is_live = spec.cold.live.is_some();
+        let reflow = reused_old.and_then(|old| {
+            ctx.reflow_widths.filter(|m| !m.is_empty()).and_then(|m| m.get(&old.id).copied())
+        });
+        let kept_valid = ctx.attempt == 0 && if let Some(old) = reused_old {
+            let mut prev_ov_buf: Option<HashMap<NodeId, MRect>> = None;
+            if old.geom_flags.has_local_override() && !undo.overrides.is_empty()
+                && let Some(&(_, prev_ov)) = undo.overrides.iter().find(|&&(id, _)| id == old.id)
+            {
+                let mut m = HashMap::default();
+                if let Some(r) = prev_ov { m.insert(old.id, r); }
+                prev_ov_buf = Some(m);
+            }
+            let prev_ov_map = prev_ov_buf.as_ref().unwrap_or(&*lm.local_overrides);
+            let prev_geom = types::NodeGeom::prev(taffy, prev_ov_map, lm.exiting_boxes, lm.hidden_boxes, lm.root_origins);
+            if is_live {
+                text_layout::can_keep_live_text_layout(node, spec, old, prev_geom, w, epoch_stale, reflow)
+            } else {
+                orig_para.is_none_or(|old_id| matches!(node.text_layout(), Some(TextLayout::Paragraphs(p)) if Some(p.id()) == old_id))
+                    && text_layout::can_keep_reused_text_layout(node, spec, old, prev_geom, curr_geom, w, ctx.scale, epoch_stale, reflow)
+            }
+        } else {
+            let carried = text_layout::can_keep_carried_single_line_layout(node, spec, w, ctx.scale, epoch_stale);
+            if carried { out.carried_non_reused = true; }
+            carried
+        };
+        (w, prev_text_epoch, reused_old.is_some(), has_inline, is_live, reflow, kept_valid)
+    };
+    if kept_valid {
+        if has_inline {
+            place_inline_with_undo(taffy, text, lm.nodes, lm.topo, lm.tables, lm.local_overrides, lm.root_origins.as_mut_slice(), i, ctx.scale, departing_glides, undo, old_idx);
+            out.cur_text_epoch = text.text_epoch();
+        }
+        return;
+    }
+    let reflow_relaid = reflow.is_some();
+    let had_waiting = orig_para == Some(None)
+        || matches!(lm.nodes[i].text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting());
+    let prev_para_id = orig_para.unwrap_or_else(|| match lm.nodes[i].text_layout() {
+        Some(TextLayout::Paragraphs(p)) if !p.waiting() => Some(p.id()),
+        _ => None,
+    });
+    let mut epoch_bumped = false;
+    let curr_geom = types::NodeGeom::curr(taffy, lm.local_overrides, lm.exiting_boxes, &[], lm.root_origins);
+    if is_live {
+        if lm.nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
+            lay_out_text_inner(text, &mut lm.nodes[i], lm.tables, curr_geom, w, ctx.scale, true);
+            out.cur_text_epoch = text.text_epoch();
+            lm.nodes[i].epoch = crate::runtime::paint::state::next_epoch();
+            if is_reused { out.bumped_reused_epoch = true; }
+            if has_inline {
+                place_inline_with_undo(taffy, text, lm.nodes, lm.topo, lm.tables, lm.local_overrides, lm.root_origins.as_mut_slice(), i, ctx.scale, departing_glides, undo, old_idx);
+                out.cur_text_epoch = text.text_epoch();
+                if reflow_relaid { inline::bump_inline_descendant_epochs(lm.nodes, lm.topo, i); }
+            }
+            return;
+        }
+        if is_reused {
+            lm.nodes[i].epoch = crate::runtime::paint::state::next_epoch();
+            epoch_bumped = true;
+            out.bumped_reused_epoch = true;
+        }
+    } else {
+        tracks::record_departing_glide(departing_glides, &lm.nodes[i]);
+        text_layout::release_non_paragraph_layout(&mut lm.nodes[i]);
+    }
+    lay_out_text(text, &mut lm.nodes[i], lm.tables, curr_geom, w, ctx.scale);
+    out.cur_text_epoch = text.text_epoch();
+    let para_id_changed = (is_reused || prev_para_id.is_some())
+        && matches!(lm.nodes[i].text_layout(), Some(TextLayout::Paragraphs(p)) if Some(p.id()) != prev_para_id);
+    if !epoch_bumped && (reflow_relaid || had_waiting || para_id_changed || lm.nodes[i].text_epoch() != prev_text_epoch) {
+        lm.nodes[i].epoch = crate::runtime::paint::state::next_epoch();
+        if is_reused { out.bumped_reused_epoch = true; }
+    }
+    if has_inline {
+        place_inline_with_undo(taffy, text, lm.nodes, lm.topo, lm.tables, lm.local_overrides, lm.root_origins.as_mut_slice(), i, ctx.scale, departing_glides, undo, old_idx);
+        out.cur_text_epoch = text.text_epoch();
+        if reflow_relaid {
+            inline::bump_inline_descendant_epochs(lm.nodes, lm.topo, i);
+            if is_reused { out.bumped_reused_epoch = true; }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn layout_present_text(
     tree: &mut types::TreeState,
@@ -485,145 +644,94 @@ pub(super) fn layout_present_text(
     clean_text: &[(usize, usize)],
     para_changed: &[(usize, Option<std::num::NonZeroU64>)],
 ) -> (usize, bool, bool) {
+    let (tree_ptr, nodes_gen, cap, scale_bits) = (
+        std::ptr::from_ref(&*tree) as usize, tree.nodes_gen(), tree.slot_cap(), scale.to_bits(),
+    );
+    let track_clean = anchor::layout::incremental::has_pending_stamp(tree_ptr, nodes_gen);
+    let mut all_text_clean = attempt == 0 && reflow_widths.is_none_or(|m| m.is_empty());
     let mut old_idx = SOLVE_OLD_INDEX.with(|c| std::mem::take(&mut *c.borrow_mut()));
-    old_idx.populate(delta, undo);
-    let has_old = undo.saved_valid && undo.saved_slot_len > 0;
-    let saved_len = undo.saved_slot_len;
-    let lm = tree.split_layout_mut();
-    let (mut visited, mut carried_non_reused, mut bumped_reused_epoch) = (0usize, false, false);
-    let mut cur_text_epoch = text.text_epoch();
-    let mut clean_idx = 0usize;
-    let mut prev_i = 0usize;
-    let mut cur = Some(root);
-    while let Some(i) = cur {
-        let orig_para = if para_changed.is_empty() {
-            None
-        } else {
+    let mut gap_slots = std::mem::take(&mut old_idx.gap_slots);
+    gap_slots.clear();
+    let ctx = TextSlotCtx {
+        has_old: undo.saved_valid && undo.saved_slot_len > 0,
+        saved_len: undo.saved_slot_len,
+        attempt,
+        scale,
+        reflow_widths,
+    };
+    let mut lm = tree.split_layout_mut();
+    let mut out = TextLayoutOut { cur_text_epoch: text.text_epoch(), visited: 0, carried_non_reused: false, bumped_reused_epoch: false };
+    let lookup_para = |i: usize| {
+        if para_changed.is_empty() { None } else {
             para_changed.binary_search_by_key(&i, |&(j, _)| j).ok().map(|k| para_changed[k].1)
-        };
-        if !clean_text.is_empty() && cur_text_epoch == text_epoch && orig_para.is_none() {
-            let in_clean = if i >= prev_i {
-                while clean_idx < clean_text.len() && clean_text[clean_idx].1 <= i {
-                    clean_idx += 1;
+        }
+    };
+    let use_gap_walk = attempt == 0
+        && !clean_text.is_empty()
+        && out.cur_text_epoch == text_epoch
+        && clean_text.len() <= 2048
+        && cap > 0
+        && collect_text_gap_slots(lm.alive, lm.nodes, root, cap, clean_text, para_changed, &mut gap_slots);
+    let (mut run_preorder, mut skip_done) = (true, 0usize);
+    if use_gap_walk {
+        run_preorder = false;
+        if !gap_slots.is_empty() {
+            old_idx.populate(delta, undo);
+            for (idx, &i) in gap_slots.iter().enumerate() {
+                layout_one_text_slot(&mut lm, undo, departing_glides, taffy, text, &mut old_idx, &ctx, i, lookup_para(i), &mut out);
+                if track_clean && all_text_clean {
+                    all_text_clean = text_slot_clean_for_stamp(&lm.nodes[i], text_epoch, scale_bits);
                 }
-                clean_text.get(clean_idx).is_some_and(|&(s, _)| s <= i)
-            } else {
-                is_in_sorted_spans(clean_text, i)
-            };
-            if in_clean {
-                prev_i = i;
-                cur = if lm.nodes[i].deferred_offscreen() {
-                    next_present_skip_slices(lm.nodes, lm.topo, root, i)
-                } else {
-                    next_present_in_tree(lm.nodes, lm.topo, root, i)
-                };
-                continue;
-            }
-        }
-        prev_i = i;
-        if lm.nodes[i].deferred_offscreen() {
-            cur = next_present_skip_slices(lm.nodes, lm.topo, root, i);
-            continue;
-        }
-        cur = next_present_in_tree(lm.nodes, lm.topo, root, i);
-        let (w, prev_text_epoch, is_reused, has_inline, is_live, reflow, kept_valid) = {
-            let node = &lm.nodes[i];
-            let Some(spec) = node.text_spec() else { continue };
-            visited = visited.saturating_add(1);
-            let curr_geom = types::NodeGeom::curr(taffy, lm.local_overrides, lm.exiting_boxes, &[], lm.root_origins);
-            let ins = curr_geom.inset(node);
-            let w = (taffy.box_layout(node.taffy).w - ins[0] - ins[2]).max(0.0);
-            let prev_text_epoch = node.text_epoch();
-            let epoch_stale = prev_text_epoch != cur_text_epoch;
-            let reused_old = (has_old && i < saved_len && !old_idx.is_dirty(i))
-                .then(|| old_idx.undo_node_ref(i, undo).unwrap_or(node));
-            let has_inline = text_layout::needs_inline_placement(spec);
-            let is_live = spec.cold.live.is_some();
-            let reflow = reused_old.and_then(|old| {
-                reflow_widths.filter(|m| !m.is_empty()).and_then(|m| m.get(&old.id).copied())
-            });
-            let kept_valid = attempt == 0 && if let Some(old) = reused_old {
-                let mut prev_ov_buf: Option<HashMap<NodeId, MRect>> = None;
-                if old.geom_flags.has_local_override() && !undo.overrides.is_empty()
-                    && let Some(&(_, prev_ov)) = undo.overrides.iter().find(|&&(id, _)| id == old.id)
-                {
-                    let mut m = HashMap::default();
-                    if let Some(r) = prev_ov { m.insert(old.id, r); }
-                    prev_ov_buf = Some(m);
+                if out.cur_text_epoch != text_epoch {
+                    all_text_clean = false;
+                    skip_done = idx + 1;
+                    run_preorder = true;
+                    break;
                 }
-                let prev_ov_map = prev_ov_buf.as_ref().unwrap_or(&*lm.local_overrides);
-                let prev_geom = types::NodeGeom::prev(taffy, prev_ov_map, lm.exiting_boxes, lm.hidden_boxes, lm.root_origins);
-                if is_live {
-                    text_layout::can_keep_live_text_layout(node, spec, old, prev_geom, w, epoch_stale, reflow)
-                } else {
-                    orig_para.is_none_or(|old_id| matches!(node.text_layout(), Some(TextLayout::Paragraphs(p)) if Some(p.id()) == old_id))
-                        && text_layout::can_keep_reused_text_layout(node, spec, old, prev_geom, curr_geom, w, scale, epoch_stale, reflow)
-                }
-            } else {
-                let carried = text_layout::can_keep_carried_single_line_layout(node, spec, w, scale, epoch_stale);
-                if carried { carried_non_reused = true; }
-                carried
-            };
-            (w, prev_text_epoch, reused_old.is_some(), has_inline, is_live, reflow, kept_valid)
-        };
-        if kept_valid {
-            if has_inline {
-                place_inline_with_undo(taffy, text, lm.nodes, lm.topo, lm.tables, lm.local_overrides, lm.root_origins.as_mut_slice(), i, scale, departing_glides, undo, &mut old_idx);
-                cur_text_epoch = text.text_epoch();
-            }
-            continue;
-        }
-        let reflow_relaid = reflow.is_some();
-        let had_waiting = orig_para == Some(None)
-            || matches!(lm.nodes[i].text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting());
-        let prev_para_id = orig_para.unwrap_or_else(|| match lm.nodes[i].text_layout() {
-            Some(TextLayout::Paragraphs(p)) if !p.waiting() => Some(p.id()),
-            _ => None,
-        });
-        let mut epoch_bumped = false;
-        let curr_geom = types::NodeGeom::curr(taffy, lm.local_overrides, lm.exiting_boxes, &[], lm.root_origins);
-        if is_live {
-            if lm.nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
-                lay_out_text_inner(text, &mut lm.nodes[i], lm.tables, curr_geom, w, scale, true);
-                cur_text_epoch = text.text_epoch();
-                lm.nodes[i].epoch = crate::runtime::paint::state::next_epoch();
-                if is_reused { bumped_reused_epoch = true; }
-                if has_inline {
-                    place_inline_with_undo(taffy, text, lm.nodes, lm.topo, lm.tables, lm.local_overrides, lm.root_origins.as_mut_slice(), i, scale, departing_glides, undo, &mut old_idx);
-                    cur_text_epoch = text.text_epoch();
-                    if reflow_relaid { inline::bump_inline_descendant_epochs(lm.nodes, lm.topo, i); }
-                }
-                continue;
-            }
-            if is_reused {
-                lm.nodes[i].epoch = crate::runtime::paint::state::next_epoch();
-                epoch_bumped = true;
-                bumped_reused_epoch = true;
-            }
-        } else {
-            tracks::record_departing_glide(departing_glides, &lm.nodes[i]);
-            text_layout::release_non_paragraph_layout(&mut lm.nodes[i]);
-        }
-        lay_out_text(text, &mut lm.nodes[i], lm.tables, curr_geom, w, scale);
-        cur_text_epoch = text.text_epoch();
-        let para_id_changed = (is_reused || prev_para_id.is_some())
-            && matches!(lm.nodes[i].text_layout(), Some(TextLayout::Paragraphs(p)) if Some(p.id()) != prev_para_id);
-        if !epoch_bumped && (reflow_relaid || had_waiting || para_id_changed || lm.nodes[i].text_epoch() != prev_text_epoch) {
-            lm.nodes[i].epoch = crate::runtime::paint::state::next_epoch();
-            if is_reused { bumped_reused_epoch = true; }
-        }
-        if has_inline {
-            place_inline_with_undo(taffy, text, lm.nodes, lm.topo, lm.tables, lm.local_overrides, lm.root_origins.as_mut_slice(), i, scale, departing_glides, undo, &mut old_idx);
-            cur_text_epoch = text.text_epoch();
-            if reflow_relaid {
-                inline::bump_inline_descendant_epochs(lm.nodes, lm.topo, i);
-                if is_reused { bumped_reused_epoch = true; }
             }
         }
     }
+    if run_preorder {
+        if skip_done == 0 { old_idx.populate(delta, undo); }
+        let done_slice = &gap_slots[..skip_done];
+        let (mut clean_idx, mut prev_i, mut cur) = (0usize, 0usize, Some(root));
+        while let Some(i) = cur {
+            let orig_para = lookup_para(i);
+            if !clean_text.is_empty() && out.cur_text_epoch == text_epoch && orig_para.is_none() {
+                let in_clean = if i >= prev_i {
+                    while clean_idx < clean_text.len() && clean_text[clean_idx].1 <= i { clean_idx += 1; }
+                    clean_text.get(clean_idx).is_some_and(|&(s, _)| s <= i)
+                } else {
+                    is_in_sorted_spans(clean_text, i)
+                };
+                if in_clean {
+                    prev_i = i;
+                    cur = if lm.nodes[i].deferred_offscreen() { next_present_skip_slices(lm.nodes, lm.topo, root, i) } else { next_present_in_tree(lm.nodes, lm.topo, root, i) };
+                    continue;
+                }
+            }
+            prev_i = i;
+            if lm.nodes[i].deferred_offscreen() {
+                cur = next_present_skip_slices(lm.nodes, lm.topo, root, i);
+                continue;
+            }
+            cur = next_present_in_tree(lm.nodes, lm.topo, root, i);
+            if !done_slice.is_empty() && done_slice.binary_search(&i).is_ok() { continue; }
+            if lm.nodes[i].cold.text_ref().is_some() {
+                layout_one_text_slot(&mut lm, undo, departing_glides, taffy, text, &mut old_idx, &ctx, i, orig_para, &mut out);
+                if track_clean && all_text_clean {
+                    all_text_clean = text_slot_clean_for_stamp(&lm.nodes[i], text_epoch, scale_bits);
+                }
+            }
+        }
+    }
+    if track_clean {
+        anchor::layout::incremental::finish_layout_present_text(tree_ptr, nodes_gen, all_text_clean && out.cur_text_epoch == text_epoch);
+    }
+    old_idx.gap_slots = gap_slots;
     old_idx.clear();
     SOLVE_OLD_INDEX.with(|c| *c.borrow_mut() = old_idx);
-    (visited, carried_non_reused, bumped_reused_epoch)
+    (out.visited, out.carried_non_reused, out.bumped_reused_epoch)
 }
 
 #[inline(always)]
