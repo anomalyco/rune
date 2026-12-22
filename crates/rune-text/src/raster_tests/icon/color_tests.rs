@@ -392,3 +392,156 @@ fn replaced_color_icon_pixels_does_not_restore_stale_svg_on_second_atlas() {
     assert_eq!(px.signature(), replaced_sig);
     assert!(px.rgba().is_empty());
 }
+
+#[cfg(feature = "svg")]
+#[test]
+fn active_soft_trim_prunes_unused_svg_docs_across_image_hits() {
+    let mut text = TextSystem::default();
+    let blue = srgb(0x33, 0x66, 0xcc);
+    let own_sig = text.color_icon(&OWN, 16, Color::WHITE, false).expect("own 16").signature();
+    let docs_after_16 = text.raster.color_icons.docs_estimated_bytes();
+    assert!(docs_after_16 > 0);
+    assert!(text.raster.color_icons.docs_has_used());
+
+    // A second size in the same frame reuses the warm compiled SVG doc without growing `docs`.
+    assert!(text.color_icon(&OWN, 32, Color::WHITE, false).is_some());
+    assert_eq!(text.raster.color_icons.docs_estimated_bytes(), docs_after_16);
+    assert!(text.color_icon(&CURRENT, 16, blue, false).is_some());
+    let docs_both = text.raster.color_icons.docs_estimated_bytes();
+    assert!(docs_both > docs_after_16);
+
+    // Same-frame ActiveSoft trim keeps docs touched during the current frame.
+    text.trim_unused();
+    assert_eq!(text.raster.color_icons.docs_estimated_bytes(), docs_both);
+    if procwatch::gauges_enabled() {
+        assert_eq!(text.raster.color_icons.gauge_bytes(), text.raster.color_icons.estimated_bytes());
+    }
+
+    // Next frame: an `images` hit on `CURRENT` does not pin its SVG doc, while a new-size miss
+    // on `OWN` hits `docs` and keeps `OWN`'s doc alive across ActiveSoft trim.
+    text.begin_frame();
+    assert!(!text.raster.color_icons.has_used());
+    assert!(!text.raster.color_icons.docs_has_used());
+    assert!(text.color_icon(&CURRENT, 16, blue, false).is_some());
+    assert!(text.raster.color_icons.has_used());
+    assert!(!text.raster.color_icons.docs_has_used(), "images hit must not re-mark SVG doc used");
+    assert!(text.color_icon(&OWN, 24, Color::WHITE, false).is_some());
+    assert!(text.raster.color_icons.docs_has_used());
+    text.trim_unused();
+    let docs_after_partial = text.raster.color_icons.docs_estimated_bytes();
+    assert!(docs_after_partial > 0 && docs_after_partial < docs_both);
+    assert_eq!(text.raster.color_icons.images.len(), 4);
+    if procwatch::gauges_enabled() {
+        assert_eq!(text.raster.color_icons.gauge_bytes(), text.raster.color_icons.estimated_bytes());
+    }
+
+    // Next frame: hitting only the cached raster lets ActiveSoft reclaim `docs` to 0 bytes
+    // while keeping rasters resident and keeping the cache gauge exact.
+    text.begin_frame();
+    let hit = text.color_icon(&OWN, 16, Color::WHITE, false).expect("own 16 hit");
+    assert_eq!(hit.signature(), own_sig);
+    assert!(!text.raster.color_icons.docs_has_used());
+    let est_before = text.raster.color_icons.estimated_bytes();
+    text.trim_unused();
+    assert_eq!(text.raster.color_icons.docs_estimated_bytes(), 0);
+    assert!(!text.raster.color_icons.docs_has_used());
+    assert_eq!(text.raster.color_icons.images.len(), 4);
+    assert_eq!(text.raster.color_icons.bytes, (16 * 16 + 32 * 32 + 16 * 16 + 24 * 24) * 4);
+    assert_eq!(text.raster.color_icons.estimated_bytes(), est_before - docs_after_partial);
+    if procwatch::gauges_enabled() {
+        assert_eq!(text.raster.color_icons.gauge_bytes(), text.raster.color_icons.estimated_bytes());
+    }
+}
+
+#[test]
+fn idle_begin_frame_keeps_used_flags_clean_and_preserves_eviction() {
+    let mut text = TextSystem::default();
+    assert!(!text.raster.color_icons.has_used());
+    #[cfg(feature = "svg")]
+    assert!(!text.raster.color_icons.docs_has_used());
+
+    assert!(text.color_icon(&BROKEN, 1, Color::WHITE, false).is_none());
+    assert!(text.color_icon(&BROKEN, 2, Color::WHITE, false).is_none());
+    let d1 = OwnedIcon::from_parts("idle-dyn-1", 16.0, BROKEN.body);
+    let d2 = OwnedIcon::from_parts("idle-dyn-2", 16.0, BROKEN.body);
+    let _ = text.icon_kind_source(&IconSource::from(&d1));
+    let _ = text.icon_kind_source(&IconSource::from(&d2));
+    #[cfg(feature = "svg")]
+    assert!(text.color_icon(&OWN, 16, Color::WHITE, false).is_some());
+    assert!(text.raster.color_icons.has_used());
+    #[cfg(feature = "svg")]
+    assert!(text.raster.color_icons.docs_has_used());
+
+    // Repeated idle frames clear both dirty flags and leave under-cap entries intact.
+    for _ in 0..3 {
+        text.begin_frame();
+        assert!(!text.raster.color_icons.has_used());
+        #[cfg(feature = "svg")]
+        assert!(!text.raster.color_icons.docs_has_used());
+    }
+    let expected_imgs = if cfg!(feature = "svg") { 3 } else { 2 };
+    assert_eq!(text.raster.color_icons.images.len(), expected_imgs);
+    assert_eq!(text.raster.color_icons.dynamic_kinds.len(), 2);
+
+    // Touching one image and one dynamic kind lets only those survive `rest()`.
+    assert!(text.color_icon(&BROKEN, 1, Color::WHITE, false).is_none());
+    let _ = text.icon_kind_source(&IconSource::from(&d1));
+    assert!(text.raster.color_icons.has_used());
+    let _ = text.rest();
+    assert_eq!(text.raster.color_icons.images.len(), 1);
+    assert_eq!(text.raster.color_icons.dynamic_kinds.len(), 1);
+    assert!(text.raster.color_icons.has_dynamic_kind(d1.id()));
+    assert!(!text.raster.color_icons.has_dynamic_kind(d2.id()));
+    assert!(text.raster.color_icons.has_used());
+    #[cfg(feature = "svg")]
+    {
+        assert_eq!(text.raster.color_icons.docs_estimated_bytes(), 0);
+        assert!(!text.raster.color_icons.docs_has_used());
+    }
+
+    // Clearing on `begin_frame()` plus an extra idle frame lets `rest()` reclaim surviving entries.
+    text.begin_frame();
+    text.begin_frame();
+    assert!(!text.raster.color_icons.has_used());
+    let _ = text.rest();
+    assert_eq!(text.raster.color_icons.images.len(), 0);
+    assert_eq!(text.raster.color_icons.dynamic_kinds.len(), 0);
+    assert!(!text.raster.color_icons.has_used());
+
+    // `release_images()` clears `has_used` only when `dynamic_kinds` is empty so surviving
+    // dynamic-kind use bits are still cleared on the next `begin_frame()`.
+    assert!(text.color_icon(&BROKEN, 1, Color::WHITE, false).is_none());
+    text.raster.color_icons.release_images();
+    assert!(!text.raster.color_icons.has_used());
+    let d3 = OwnedIcon::from_parts("idle-dyn-3", 16.0, BROKEN.body);
+    let _ = text.icon_kind_source(&IconSource::from(&d3));
+    assert!(text.color_icon(&BROKEN, 1, Color::WHITE, false).is_none());
+    text.raster.color_icons.release_images();
+    assert_eq!(text.raster.color_icons.images.len(), 0);
+    assert!(text.raster.color_icons.has_used());
+    text.begin_frame();
+    assert!(!text.raster.color_icons.has_used());
+    let _ = text.rest();
+    assert_eq!(text.raster.color_icons.dynamic_kinds.len(), 0);
+
+    // Emptying `dynamic_kinds` via `evict_dynamic` also resets `has_used`.
+    let _ = text.icon_kind_source(&IconSource::from(&d3));
+    assert!(text.raster.color_icons.has_used());
+    text.raster.color_icons.evict_dynamic(d3.id());
+    assert!(!text.raster.color_icons.has_used());
+
+    // Over `MAX_IMAGES`, entries survive one frame when used and all evict after one idle frame.
+    let over = MAX_IMAGES as u32 + 2;
+    for px in 1..=over {
+        assert!(text.color_icon(&BROKEN, px, Color::WHITE, false).is_none());
+    }
+    text.begin_frame();
+    assert_eq!(text.raster.color_icons.images.len(), over as usize);
+    assert!(!text.raster.color_icons.has_used());
+    text.begin_frame();
+    assert_eq!(text.raster.color_icons.images.len(), 0);
+    assert!(!text.raster.color_icons.has_used());
+    if procwatch::gauges_enabled() {
+        assert_eq!(text.raster.color_icons.gauge_bytes(), text.raster.color_icons.estimated_bytes());
+    }
+}
