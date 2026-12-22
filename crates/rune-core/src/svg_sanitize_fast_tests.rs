@@ -174,7 +174,7 @@ fn sanitize_svg_preserves_output_limits_and_security_rejections() {
     assert!(out.animated);
     assert!(out.is_color);
     assert!(out.body.starts_with(r#"<g transform="translate(0 5)">"#));
-    assert!(out.body.contains(r#"<rect x="0" y="0" width="20" height="10" fill="#000000"/>"#));
+    assert!(out.body.contains(r##"<rect x="0" y="0" width="20" height="10" fill="#000000"/>"##));
     assert!(out.body.contains(r##"fill="#102030" stroke="#010203ff" stroke-dasharray="1 2.5" paint-order="stroke fill""##));
     assert!(out.body.contains(r#"<polyline points="0 0 1 -2 0.5 5 4 5" fill="none"/>"#));
     assert!(out.body.contains(r#"values="1 2;3 4" dur="0.5s""#));
