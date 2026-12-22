@@ -262,6 +262,25 @@ impl Cache<Rc<ParagraphLayout>> {
         }
     }
 
+    /// Clears `FixedWrapCache` payload across both unpinned (`strong_count == 1`) and externally
+    /// held (`strong_count > 1`) cached [`ParagraphLayout`] entries via `RefCell` interior
+    /// mutability without replacing `Rc<ParagraphLayout>`, `Rc<Vec<Paragraph>>`,
+    /// [`ParagraphLayout::id`], `BrokenParagraph` lines, or `PaintKeep`. Drops the empty
+    /// `Rc<RefCell<FixedWrapCache>>` header when this entry exclusively owns the layout and `Lazy`.
+    pub(crate) fn trim_idle_wrap_caches(&mut self) {
+        for entry in self.map.values_mut() {
+            if !entry.value.has_wrap_cache() {
+                continue;
+            }
+            entry.value.trim_idle_wrap_cache_unchecked(true);
+            if entry.value.wrap_cache_is_empty()
+                && let Some(pl) = Rc::get_mut(&mut entry.value)
+            {
+                pl.drop_empty_wrap_cache();
+            }
+        }
+    }
+
     /// Shrinks an oversized `Vec<Paragraph>` buffer on a uniquely held mounted `ParagraphLayout`
     /// in place while preserving both `Rc` pointers, `ParagraphLayout::id()`, SLRU entry metadata,
     /// and `LayoutTracker` accounting across both cached and detached-mounted entries.
@@ -528,3 +547,7 @@ fn release_paragraph_layouts(pl: &ParagraphLayout, tracker: &mut LayoutTracker, 
         });
     }
 }
+
+#[cfg(test)]
+#[path = "idle_wrap_tests.rs"]
+mod idle_wrap_tests;

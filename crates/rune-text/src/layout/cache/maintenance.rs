@@ -455,6 +455,9 @@ impl TextSystem {
         if mode == TrimMode::IdleRest {
             self.paragraphs.trim_idle_unpinned();
         }
+        if idle_rest {
+            self.paragraphs.trim_idle_wrap_caches();
+        }
         if matches!(mode, TrimMode::IdleRest | TrimMode::IdleRestHeldOnly | TrimMode::ColdTrim) {
             self.layouts.clear_l1();
         }
