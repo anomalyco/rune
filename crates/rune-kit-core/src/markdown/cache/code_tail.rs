@@ -209,12 +209,12 @@ pub(super) fn extend_code_tail_owned(
     let Parsed { doc: (blocks_rc, sources_rc, tasks, starts, maps_rc), cuts, meta: meta_rc, chunks, ast_bytes, meta_bytes, table_tail, .. } = base;
     let last_idx = blocks_rc.len().checked_sub(1)?;
     let (mut blocks, blocks_cloned) = rc_into_vec(blocks_rc);
-    let Block::Code(s) | Block::Diff(s) | Block::Mermaid(s) = blocks.get_mut(last_idx)? else { return None; };
+    let (Block::Code(s) | Block::Diff(s) | Block::Mermaid(s)) = blocks.get_mut(last_idx)? else { return None; };
     let old_code_cap = s.capacity();
     if !added.is_empty() { s.push_str(added); }
     let new_code_cap = s.capacity();
     let (mut maps, maps_cloned) = rc_into_vec(maps_rc);
-    let BlockMap::Code(m) | BlockMap::Diff { open: true, map: m } = maps.get_mut(last_idx)? else { return None; };
+    let (BlockMap::Code(m) | BlockMap::Diff { open: true, map: m }) = maps.get_mut(last_idx)? else { return None; };
     let old_map_bytes = m.heap_bytes();
     if new_len > 0 {
         if let Some(e) = m.0.first_mut() { (e.src_end, e.out_end) = (u32::try_from(append_end).ok()?, u32::try_from(new_len).ok()?); }
