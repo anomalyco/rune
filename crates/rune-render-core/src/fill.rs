@@ -19,6 +19,10 @@ pub(crate) const FILL_INSTANCE_FLOOR: usize = 64;
 /// Minimum byte floor when shrinking `FillPass::instances` (`64 × 128 B = 8 KiB`).
 pub(crate) const FILL_INSTANCE_MIN_BYTES: u64 =
     (FILL_INSTANCE_FLOOR as u64) * std::mem::size_of::<Instance>() as u64;
+/// Inline page-range capacity in [`PendingFills`] before spilling to the heap.
+const FILL_PAGE_INLINE: usize = 8;
+type PendingFillPages = rune_core::SmallBuf<(usize, std::ops::Range<u32>), FILL_PAGE_INLINE>;
+type EncodeFillPage<'a> = (usize, &'a rune_gpu::Texture, std::ops::Range<u32>);
 
 /// Number of power-of-two page-height slots packed into `FillPass::projections`
 /// (`ATLAS_START_ROWS` doubling up to `ATLAS_SIZE`, i.e. `256/512/1024/2048` = `4`).
@@ -72,6 +76,8 @@ struct FillGpu {
     last_fill_instances: usize,
     /// Cached per-page `R8Unorm` fill target views keyed by page index and texture identity.
     page_views: Vec<Option<CachedFillView>>,
+    /// Reusable CPU scratch for packed fill instances, cleared after each staging write.
+    stage_scratch: Vec<Instance>,
 }
 
 /// The fill pass's pipeline and what it draws with: the outline store, stand-ins for the atlas
@@ -182,6 +188,7 @@ impl FillPass {
             instances,
             last_fill_instances: 0,
             page_views: Vec::new(),
+            stage_scratch: Vec::new(),
         });
     }
 
@@ -208,10 +215,11 @@ impl FillPass {
         gpu.page_views.clear();
     }
 
-    /// Shrinks `FillPass::instances` back toward its `64`-instance (`8 KiB`) floor when oversized.
+    /// Shrinks `FillPass::instances` toward its `64`-instance floor and drops `stage_scratch`.
     /// Callers must flush any staged [`PendingFills`] before calling.
     pub fn shrink_if_oversized(&mut self, device: &rune_gpu::Device) -> bool {
         let Some(gpu) = self.gpu.as_mut() else { return false };
+        release_fill_scratch(&mut gpu.stage_scratch);
         let shrunk = gpu.instances.shrink_if_oversized(device, 0, FILL_INSTANCE_MIN_BYTES);
         if shrunk {
             gpu.last_fill_instances = 0;
@@ -328,27 +336,25 @@ impl FillPass {
     }
 
     /// Writes the instances of `pages`' fills through `staging`, for [`FillPass::encode`]: the
-    /// instance range each page draws.
-    fn stage(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging, pages: &[(usize, Vec<QueuedFill>)]) -> Vec<(usize, std::ops::Range<u32>)> {
+    /// instance range each non-empty page draws.
+    fn stage(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging, pages: &[(usize, Vec<QueuedFill>)]) -> PendingFillPages {
         let gpu = self.gpu.as_mut().expect("FillPass initialized before stage");
-        let count: usize = pages.iter().map(|(_, f)| f.len()).sum();
+        let out = pack_fill_instances(&mut gpu.stage_scratch, pages);
+        let count = gpu.stage_scratch.len();
         gpu.last_fill_instances = count;
-        gpu.instances.ensure(device, count);
-        let instances: Vec<Instance> = pages.iter().flat_map(|(_, fills)| fills.iter().map(instance)).collect();
-        staging.write_buffer(gpu.instances.buffer(), 0, bytemuck::cast_slice(&instances));
-        let mut first = 0u32;
-        pages.iter().map(|(page, fills)| {
-            let last = first + fills.len() as u32;
-            let range = first..last;
-            first = last;
-            (*page, range)
-        }).collect()
+        if count > 0 {
+            gpu.instances.ensure(device, count);
+            staging.write_buffer(gpu.instances.buffer(), 0, bytemuck::cast_slice(&gpu.stage_scratch));
+        }
+        clear_and_shrink_fill_scratch(&mut gpu.stage_scratch, count);
+        out
     }
 
     /// Records the fills `stage` wrote into `encoder`: one pass a page, each drawing into it.
-    fn encode(&self, encoder: &mut rune_gpu::CommandEncoder, pages: &[(usize, &rune_gpu::Texture, std::ops::Range<u32>)]) {
+    fn encode<'a, P: std::borrow::Borrow<EncodeFillPage<'a>>>(&self, encoder: &mut rune_gpu::CommandEncoder, pages: impl IntoIterator<Item = P>) {
         let Some(gpu) = &self.gpu else { return };
-        for (page, texture, range) in pages {
+        for entry in pages {
+            let (page, texture, range): &EncodeFillPage<'a> = std::borrow::Borrow::borrow(&entry);
             debug_assert!(
                 texture.height().is_power_of_two() && (ATLAS_START_ROWS..=ATLAS_SIZE).contains(&texture.height()),
                 "atlas page height {} outside expected power-of-two range {ATLAS_START_ROWS}..={ATLAS_SIZE}",
@@ -392,7 +398,7 @@ impl FillPass {
 pub struct PendingFills {
     device: rune_gpu::Device,
     queue: rune_gpu::Queue,
-    pages: Vec<(usize, std::ops::Range<u32>)>,
+    pages: PendingFillPages,
 }
 /// A queued fill as the Windfoil glyph instance that draws it, over its mask and one-texel border
 /// (which comes out clear), at zoom 1 with no clip.
@@ -410,6 +416,29 @@ fn instance(q: &QueuedFill) -> Instance {
         clip: NO_CLIP,
         fade: [0; 4],
     }
+}
+
+fn pack_fill_instances(scratch: &mut Vec<Instance>, pages: &[(usize, Vec<QueuedFill>)]) -> PendingFillPages {
+    scratch.clear();
+    scratch.reserve(pages.iter().map(|(_, fills)| fills.len()).sum());
+    let mut out = PendingFillPages::new();
+    for (page, fills) in pages {
+        if fills.is_empty() { continue; }
+        let first = scratch.len() as u32;
+        scratch.extend(fills.iter().map(instance));
+        out.push((*page, first..scratch.len() as u32));
+    }
+    out
+}
+
+fn clear_and_shrink_fill_scratch(scratch: &mut Vec<Instance>, used: usize) {
+    scratch.clear();
+    let keep = used.max(FILL_INSTANCE_FLOOR);
+    if keep.checked_mul(4).is_some_and(|limit| scratch.capacity() >= limit) { scratch.shrink_to(keep); }
+}
+
+fn release_fill_scratch(scratch: &mut Vec<Instance>) {
+    if scratch.capacity() > 0 { *scratch = Vec::new(); }
 }
 
 /// On native non-Apple targets (`DX12`, `Vulkan`, `GL`), glyph atlas pages live in
@@ -706,11 +735,11 @@ impl Renderer {
         let variant::Uber::Windfoil { fill, .. } = &self.uber else { return };
         rune_staging::track_encoder(encoder);
         let _glyph_atlas = rune_present::timing::stage::StageGuard::enter(rune_present::timing::stage::FrameStage::GlyphAtlas);
-        let pages: Vec<(usize, &rune_gpu::Texture, std::ops::Range<u32>)> = pending.pages.iter().filter_map(|(page, range)| {
-            let texture: Option<&rune_gpu::Texture> = if *page == 0 { Some(&self.atlas) } else { self.atlas_pages.get(page - 1).map(|p| p.0.as_ref()) };
-            texture.map(|t| (*page, t, range.clone()))
-        }).collect();
-        fill.encode(encoder, &pages);
+        let pages = pending.pages.into_iter().filter_map(|(page, range)| {
+            let texture: Option<&rune_gpu::Texture> = if page == 0 { Some(&self.atlas) } else { self.atlas_pages.get(page - 1).map(|p| p.0.as_ref()) };
+            texture.map(|t| (page, t, range))
+        });
+        fill.encode(encoder, pages);
     }
 
     /// Returns cloned `(device, queue)` handles for pending staged fills, if any.
@@ -743,3 +772,6 @@ impl Renderer {
 #[cfg(test)]
 #[path = "fill_tests.rs"]
 mod fill_tests;
+#[cfg(test)]
+#[path = "fill_fast_tests.rs"]
+mod fill_fast_tests;
