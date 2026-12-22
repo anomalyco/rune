@@ -1,15 +1,17 @@
 //! Emission of styled paint-only [`TextDecoration`] lines (solid, double, dotted, dashed, wavy)
 //! with optional thickness and vertical offset across underline, strikethrough, and overline.
 
-use super::super::cursor::{RangeBoxCache, range_boxes_into};
+use super::super::cursor::range_boxes_into;
 use super::{
     Deco, DecoPattern, Decoration, IntervalIndex, PaintedDeco, StrikeSpanIndex, Visit,
     count_visit, custom_fragment_byte_range, double_stroke_and_gap, line_fragment_byte_range,
     snap_custom_range, snap_range_to_clusters,
 };
-use crate::{BoundingBox, BrokenParagraph, LineView, PositionedItem};
+use crate::{BrokenParagraph, LineView, PositionedItem};
 use rune_core::HashMap as FxHashMap;
 use rune_core::color::Color;
+
+mod scratch;
 
 use crate::{
     CustomTextLayout, DecorationLine, DecorationStyle, Span, TextDecoration, TextSystem,
@@ -82,8 +84,8 @@ struct StyledLine {
 }
 
 impl StyledLine {
-    fn new(line: &LineView<'_>) -> Self {
-        let mut runs = Vec::new();
+    fn new(line: &LineView<'_>, mut runs: Vec<(StyledRun, f32)>) -> Self {
+        runs.clear();
         let (mut sorted, mut prev_x0) = (true, f32::NEG_INFINITY);
         for (order, item) in line.items().enumerate() {
             count_visit(Visit::StyledRun);
@@ -137,6 +139,30 @@ impl StyledLine {
             consider(&mut best, r);
         }
         best.map(|(_, _, m)| m)
+    }
+}
+
+#[derive(Default)]
+struct StyledLineCache {
+    lines: FxHashMap<usize, StyledLine>,
+    free_runs: Vec<Vec<(StyledRun, f32)>>,
+}
+
+impl StyledLineCache {
+    fn best(
+        &mut self,
+        line_idx: usize,
+        line: &LineView<'_>,
+        a: usize,
+        b: usize,
+        bx0: f32,
+        bx1: f32,
+    ) -> Option<RunMetrics> {
+        let free = &mut self.free_runs;
+        self.lines
+            .entry(line_idx)
+            .or_insert_with(|| StyledLine::new(line, free.pop().unwrap_or_default()))
+            .best(a, b, bx0, bx1)
     }
 }
 
@@ -313,82 +339,77 @@ impl TextSystem {
         } else {
             None
         };
-        let mut span_index: Option<StrikeSpanIndex> = None;
-        let mut line_cache: FxHashMap<usize, StyledLine> = FxHashMap::default();
         let multi = decorations.len() > 1;
-        let mut box_cache: Option<RangeBoxCache> = None;
-        let mut rects: Vec<(BoundingBox, usize)> = Vec::new();
-        for deco in decorations {
-            let (raw_a, raw_b) = (deco.start as usize, deco.end as usize);
-            if raw_a >= raw_b {
-                continue;
-            }
-            if let Some((vis_lo, vis_hi)) = vis_bytes
-                && (raw_b <= vis_lo || raw_a >= vis_hi)
-            {
-                continue;
-            }
-            let (a, b) = snap_range_to_clusters(layout, raw_a, raw_b);
-            let color = deco
-                .decoration_color()
-                .or_else(|| {
-                    if multi && spans.len() > 1 {
-                        span_index.get_or_insert_with(|| StrikeSpanIndex::new(spans)).color_for(raw_a, raw_b)
-                    } else {
-                        spans
-                            .iter()
-                            .find(|sp| (sp.start as usize) <= raw_a && raw_b <= (sp.end as usize) && sp.color.is_some())
-                            .and_then(|sp| sp.color)
-                    }
-                })
-                .unwrap_or(default_color);
-            if color.a <= 0.0 {
-                continue;
-            }
-            if multi {
-                box_cache.get_or_insert_default().range_boxes_into(layout, 0, a, b, &mut rects);
-            } else {
-                let mut intervals = Vec::new();
-                range_boxes_into(layout, a, b, false, &mut rects, &mut intervals);
-            }
-            let use_cache = multi || rects.len() > 1;
-            for (bi, &(bb, line_idx)) in rects.iter().enumerate() {
-                if !vis.contains(&line_idx) {
+        scratch::with_styled_scratch(|scratch| {
+            let mut span_index: Option<StrikeSpanIndex> = None;
+            for deco in decorations {
+                let (raw_a, raw_b) = (deco.start as usize, deco.end as usize);
+                if raw_a >= raw_b {
                     continue;
                 }
-                let w = bb.x1 - bb.x0;
-                if w <= 0.0 {
+                if let Some((vis_lo, vis_hi)) = vis_bytes
+                    && (raw_b <= vis_lo || raw_a >= vis_hi)
+                {
                     continue;
                 }
-                let Some(line) = layout.get(line_idx) else { continue };
-                let m = line.metrics();
-                let (bx0, bx1) = (bb.x0, bb.x1);
-                let rm = if use_cache {
-                    line_cache
-                        .entry(line_idx)
-                        .or_insert_with(|| StyledLine::new(&line))
-                        .best(a, b, bx0, bx1)
+                let (a, b) = snap_range_to_clusters(layout, raw_a, raw_b);
+                let color = deco
+                    .decoration_color()
+                    .or_else(|| {
+                        if multi && spans.len() > 1 {
+                            span_index.get_or_insert_with(|| StrikeSpanIndex::new(spans)).color_for(raw_a, raw_b)
+                        } else {
+                            spans
+                                .iter()
+                                .find(|sp| (sp.start as usize) <= raw_a && raw_b <= (sp.end as usize) && sp.color.is_some())
+                                .and_then(|sp| sp.color)
+                        }
+                    })
+                    .unwrap_or(default_color);
+                if color.a <= 0.0 {
+                    continue;
+                }
+                if multi {
+                    scratch.boxes.range_boxes_into(layout, 0, a, b, &mut scratch.rects);
                 } else {
-                    best_run_metrics(&line, a, b, bx0, bx1)
+                    range_boxes_into(layout, a, b, false, &mut scratch.rects, &mut scratch.intervals);
                 }
-                .unwrap_or(RunMetrics {
-                    baseline: m.baseline,
-                    ascent: m.line_height * 0.8,
-                    underline_offset: -2.0 * scale,
-                    underline_size: 0.0,
-                    strike_offset: m.line_height * 0.25,
-                    strike_size: 0.0,
-                });
-                let lr = line.text_range();
-                let byte = lr.end.min(raw_b).saturating_sub(1) as u32;
-                let multi_frag = (bi > 0 && rects[bi - 1].1 == line_idx) || (bi + 1 < rects.len() && rects[bi + 1].1 == line_idx);
-                let text_range = multi_frag
-                    .then(|| line_fragment_byte_range(layout, &line, a, b, bx0, bx1))
-                    .flatten()
-                    .map_or_else(|| { let s = lr.start.max(a).min(b); (s as u32, lr.end.min(b).max(s) as u32) }, |r| (r.start as u32, r.end as u32));
-                emit_styled_box(deco, rm, origin[0] + bb.x0, w, color, scale, origin[1], byte, text_range, line_idx as u32, out);
+                let use_cache = multi || scratch.rects.len() > 1;
+                for (bi, &(bb, line_idx)) in scratch.rects.iter().enumerate() {
+                    if !vis.contains(&line_idx) {
+                        continue;
+                    }
+                    let w = bb.x1 - bb.x0;
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let Some(line) = layout.get(line_idx) else { continue };
+                    let m = line.metrics();
+                    let (bx0, bx1) = (bb.x0, bb.x1);
+                    let rm = if use_cache {
+                        scratch.lines.best(line_idx, &line, a, b, bx0, bx1)
+                    } else {
+                        best_run_metrics(&line, a, b, bx0, bx1)
+                    }
+                    .unwrap_or(RunMetrics {
+                        baseline: m.baseline,
+                        ascent: m.line_height * 0.8,
+                        underline_offset: -2.0 * scale,
+                        underline_size: 0.0,
+                        strike_offset: m.line_height * 0.25,
+                        strike_size: 0.0,
+                    });
+                    let lr = line.text_range();
+                    let byte = lr.end.min(raw_b).saturating_sub(1) as u32;
+                    let multi_frag = (bi > 0 && scratch.rects[bi - 1].1 == line_idx) || (bi + 1 < scratch.rects.len() && scratch.rects[bi + 1].1 == line_idx);
+                    let text_range = multi_frag
+                        .then(|| line_fragment_byte_range(layout, &line, a, b, bx0, bx1))
+                        .flatten()
+                        .map_or_else(|| { let s = lr.start.max(a).min(b); (s as u32, lr.end.min(b).max(s) as u32) }, |r| (r.start as u32, r.end as u32));
+                    emit_styled_box(deco, rm, origin[0] + bb.x0, w, color, scale, origin[1], byte, text_range, line_idx as u32, out);
+                }
             }
-        }
+        });
     }
 
     /// Emits painted geometry for styled [`TextDecoration`] ranges on a provider-measured
@@ -411,68 +432,71 @@ impl TextSystem {
             return;
         }
         let cs = custom.scale;
-        for deco in decorations {
-            let (raw_a, raw_b) = (deco.start as usize, deco.end as usize);
-            if raw_a >= raw_b {
-                continue;
-            }
-            let (a, b) = snap_custom_range(custom, raw_a, raw_b);
-            let color = deco.decoration_color().unwrap_or(default_color);
-            if color.a <= 0.0 {
-                continue;
-            }
-            let boxes = custom.range_boxes_with_lines(a, b);
-            for (bi, &(bb, base_px, line_idx)) in boxes.iter().enumerate() {
-                if max_lines > 0 && line_idx >= max_lines {
+        scratch::with_styled_scratch(|scratch| {
+            for deco in decorations {
+                let (raw_a, raw_b) = (deco.start as usize, deco.end as usize);
+                if raw_a >= raw_b {
                     continue;
                 }
-                let w = bb.x1 - bb.x0;
-                if w <= 0.0 {
+                let (a, b) = snap_custom_range(custom, raw_a, raw_b);
+                let color = deco.decoration_color().unwrap_or(default_color);
+                if color.a <= 0.0 {
                     continue;
                 }
-                if (bb.y1) < rows.start || (bb.y0) > rows.end {
-                    continue;
+                custom.range_boxes_with_lines_into(a, b, &mut scratch.custom_boxes, &mut scratch.custom_intervals);
+                let boxes = &scratch.custom_boxes;
+                for (bi, &(bb, base_px, line_idx)) in boxes.iter().enumerate() {
+                    if max_lines > 0 && line_idx >= max_lines {
+                        continue;
+                    }
+                    let w = bb.x1 - bb.x0;
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    if (bb.y1) < rows.start || (bb.y0) > rows.end {
+                        continue;
+                    }
+                    let Some(line) = custom.measured.lines.get(line_idx) else { continue };
+                    let line_top_px = finite_or_zero(line.top) * cs;
+                    let line_h_px = non_neg_finite(line.height) * cs;
+                    let ascent = if base_px > line_top_px {
+                        base_px - line_top_px
+                    } else {
+                        line_h_px * 0.8
+                    };
+                    let rm = RunMetrics {
+                        baseline: base_px,
+                        ascent,
+                        underline_offset: -2.0 * scale,
+                        underline_size: 0.0,
+                        strike_offset: line_h_px * 0.25,
+                        strike_size: 0.0,
+                    };
+                    let byte = line.bytes.end.min(raw_b).saturating_sub(1) as u32;
+                    let multi_frag = (bi > 0 && boxes[bi - 1].2 == line_idx) || (bi + 1 < boxes.len() && boxes[bi + 1].2 == line_idx);
+                    let text_range = if multi_frag {
+                        let r = custom_fragment_byte_range(custom, line_idx, a, b, bb.x0, bb.x1);
+                        (r.start as u32, r.end as u32)
+                    } else {
+                        let s = line.bytes.start.max(a).min(b);
+                        (s as u32, line.bytes.end.min(b).max(s) as u32)
+                    };
+                    emit_styled_box(
+                        deco,
+                        rm,
+                        origin[0] + bb.x0,
+                        w,
+                        color,
+                        scale,
+                        origin[1],
+                        byte,
+                        text_range,
+                        line_idx as u32,
+                        out,
+                    );
                 }
-                let Some(line) = custom.measured.lines.get(line_idx) else { continue };
-                let line_top_px = finite_or_zero(line.top) * cs;
-                let line_h_px = non_neg_finite(line.height) * cs;
-                let ascent = if base_px > line_top_px {
-                    base_px - line_top_px
-                } else {
-                    line_h_px * 0.8
-                };
-                let rm = RunMetrics {
-                    baseline: base_px,
-                    ascent,
-                    underline_offset: -2.0 * scale,
-                    underline_size: 0.0,
-                    strike_offset: line_h_px * 0.25,
-                    strike_size: 0.0,
-                };
-                let byte = line.bytes.end.min(raw_b).saturating_sub(1) as u32;
-                let multi_frag = (bi > 0 && boxes[bi - 1].2 == line_idx) || (bi + 1 < boxes.len() && boxes[bi + 1].2 == line_idx);
-                let text_range = if multi_frag {
-                    let r = custom_fragment_byte_range(custom, line_idx, a, b, bb.x0, bb.x1);
-                    (r.start as u32, r.end as u32)
-                } else {
-                    let s = line.bytes.start.max(a).min(b);
-                    (s as u32, line.bytes.end.min(b).max(s) as u32)
-                };
-                emit_styled_box(
-                    deco,
-                    rm,
-                    origin[0] + bb.x0,
-                    w,
-                    color,
-                    scale,
-                    origin[1],
-                    byte,
-                    text_range,
-                    line_idx as u32,
-                    out,
-                );
             }
-        }
+        });
     }
 }
 
