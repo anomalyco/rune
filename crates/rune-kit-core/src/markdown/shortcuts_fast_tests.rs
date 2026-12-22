@@ -66,7 +66,7 @@ fn swar_scan_and_find_sep_match_scalar_across_all_alignments() {
     // Multiple separators return the earliest byte index.
     for len in 1..=33usize {
         for first in [0, len / 3, len - 1] {
-            for &sep in &[b'+', b'-'] {
+            for &sep in b"+-" {
                 let mut buf = vec![b'x'; len];
                 buf[len - 1] = b'-';
                 buf[first] = sep;
