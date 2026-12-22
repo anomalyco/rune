@@ -139,7 +139,10 @@ impl Transform {
 
 #[inline]
 fn tile_end(bx: usize, size_bits: u32, width: usize) -> usize {
-    (bx + 1).checked_shl(size_bits).map_or(width, |end| end.min(width))
+    if size_bits >= usize::BITS || bx >= (width >> size_bits) {
+        return width;
+    }
+    (bx + 1) << size_bits
 }
 
 fn inverse_predictor(
