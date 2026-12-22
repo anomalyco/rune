@@ -222,7 +222,7 @@ fn pooled_decode_reuses_single_bgra_plane_and_ignores_malformed_frames() {
     assert!(yuv420_888_to_bgra_pooled(&malformed, ColorInfo::default(), &pool).is_err());
     assert_eq!(pool.pooled_planes(), 1);
 
-    let y1 = vec![48u8; 24];
+    let y1 = [48u8; 24];
     let planes1 = Yuv420Planes { y: &y1, ..planes0 };
     let expected1 = yuv420_888_to_bgra_frame(&planes1, ColorInfo::default()).unwrap();
     let pooled1 = yuv420_888_to_bgra_pooled(&planes1, ColorInfo::default(), &pool).unwrap();

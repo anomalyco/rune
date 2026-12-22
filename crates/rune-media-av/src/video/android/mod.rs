@@ -63,6 +63,27 @@ impl Drop for Native {
     }
 }
 
+/// Retired sessions and plane pools collected while holding `shared.native` and `shared.ctl`
+/// so blocking JNI teardown and buffer deallocation run only after both locks are released.
+#[cfg(target_os = "android")]
+#[derive(Default)]
+struct DeferredClose {
+    sessions: Vec<Box<dyn AndroidPlayerSession>>,
+    pools: Vec<PlaneBufferPool>,
+}
+
+#[cfg(target_os = "android")]
+impl DeferredClose {
+    fn close_all(self) {
+        for session in self.sessions {
+            session.close();
+        }
+        for pool in self.pools {
+            pool.close();
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 struct LiveAndroidHost<'a> {
     shared: &'a Arc<Shared>,
@@ -70,6 +91,7 @@ struct LiveAndroidHost<'a> {
     kind: Kind,
     /// Deferred frame upload executed after releasing `shared.native` and `shared.ctl` locks.
     pending_push: Option<(PooledByteFrame, Orient, u64)>,
+    deferred_close: &'a mut DeferredClose,
 }
 
 #[cfg(target_os = "android")]
@@ -107,19 +129,21 @@ impl AndroidMediaHost for LiveAndroidHost<'_> {
             volume,
             wake,
         })?;
-        if let Some(pool) = self.native.plane_pool.take() {
-            pool.close();
+        if let Some(old_session) = self.native.session.replace(session) {
+            self.deferred_close.sessions.push(old_session);
         }
-        self.native.session = Some(session);
+        if let Some(pool) = self.native.plane_pool.take() {
+            self.deferred_close.pools.push(pool);
+        }
         Ok(())
     }
 
     fn stop_session(&mut self) {
         if let Some(session) = self.native.session.take() {
-            session.close();
+            self.deferred_close.sessions.push(session);
         }
         if let Some(pool) = self.native.plane_pool.take() {
-            pool.close();
+            self.deferred_close.pools.push(pool);
         }
     }
 
@@ -279,6 +303,7 @@ pub(super) fn apply(shared: &Arc<Shared>) {
 
 #[cfg(target_os = "android")]
 pub(super) fn drive(shared: &Arc<Shared>) {
+    let mut deferred_close = DeferredClose::default();
     {
         let mut native = lock(&shared.native);
         let mut ctl = lock(&shared.ctl);
@@ -287,6 +312,7 @@ pub(super) fn drive(shared: &Arc<Shared>) {
             native: &mut native,
             kind: shared.kind,
             pending_push: None,
+            deferred_close: &mut deferred_close,
         };
         let _active = run_android_turn(
             &mut ctl,
@@ -297,6 +323,7 @@ pub(super) fn drive(shared: &Arc<Shared>) {
             false,
         );
     }
+    deferred_close.close_all();
     shared.settle(true);
 }
 
@@ -341,6 +368,7 @@ pub(super) fn live_time(shared: &Shared, live: bool) -> Option<f64> {
 
 #[cfg(target_os = "android")]
 pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Instant) -> bool {
+    let mut deferred_close = DeferredClose::default();
     let (active, pending_push) = {
         let mut native = lock(&shared.native);
         let mut ctl = lock(&shared.ctl);
@@ -349,6 +377,7 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
             native: &mut native,
             kind: shared.kind,
             pending_push: None,
+            deferred_close: &mut deferred_close,
         };
         let active = run_android_turn(
             &mut ctl,
@@ -360,6 +389,7 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
         );
         (active, host.pending_push)
     };
+    deferred_close.close_all();
     if let Some((frame, orient, frame_id)) = pending_push
         && let Err(err) = frame.push_oriented_to(surface, frame_id, orient)
     {
