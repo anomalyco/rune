@@ -4,11 +4,13 @@
 //! disabled-option skipping) without any default visual chrome.
 
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::machine::Effects;
+use rune::tls::thread_local;
 mod builder;
 mod chips;
 
@@ -261,30 +263,119 @@ pub fn combobox_chip_remove_key(key: &str, option_id: &str) -> String {
     out
 }
 
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_ONE: u64 = 0x0101_0101_0101_0101;
+const ACTIVE_TRIM_CAP: usize = 64;
+const MAX_RETAINED_CAP: usize = 512;
+
+thread_local! {
+    static FILTER_SCRATCH: RefCell<Option<Vec<(usize, i32)>>> = const { RefCell::new(None) };
+    static FILTER_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static FILTER_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+struct FilterScratchGuard { buf: Vec<(usize, i32)>, epoch: u64 }
+impl Drop for FilterScratchGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() || FILTER_REST_EPOCH.try_with(Cell::get).ok() != Some(self.epoch) { return; }
+        let mut buf = std::mem::take(&mut self.buf);
+        if clear_and_cap_scratch(&mut buf, MAX_RETAINED_CAP) { park_filter_scratch(buf, self.epoch); }
+    }
+}
+fn take_parked_scratch() -> Option<Vec<(usize, i32)>> {
+    FILTER_SCRATCH.try_with(|c| c.try_borrow_mut().ok()?.take()).ok().flatten()
+}
+fn clear_and_cap_scratch(buf: &mut Vec<(usize, i32)>, max_cap: usize) -> bool {
+    buf.clear();
+    if buf.capacity() > max_cap {
+        buf.shrink_to(max_cap);
+        if buf.capacity() > max_cap { *buf = Vec::new(); }
+    }
+    buf.capacity() > 0
+}
+fn park_filter_scratch(buf: Vec<(usize, i32)>, epoch: u64) {
+    let mut incoming = Some(buf);
+    FILTER_SCRATCH.try_with(|c| {
+        if let Ok(mut s) = c.try_borrow_mut() && s.is_none()
+            && FILTER_REST_EPOCH.try_with(Cell::get).ok() == Some(epoch) { *s = incoming.take(); }
+    }).ok();
+    drop(incoming);
+}
+fn trim_filter_scratch() {
+    let epoch = FILTER_REST_EPOCH.try_with(|e| { let n = e.get().wrapping_add(1); e.set(n); n }).ok();
+    let Some(mut buf) = take_parked_scratch() else { return };
+    if let Some(epoch) = epoch && clear_and_cap_scratch(&mut buf, ACTIVE_TRIM_CAP) { park_filter_scratch(buf, epoch); }
+}
+fn release_filter_scratch() {
+    FILTER_REST_EPOCH.try_with(|e| e.set(e.get().wrapping_add(1))).ok();
+    drop(take_parked_scratch());
+}
+#[cold] #[inline(never)]
+fn register_filter_hooks() {
+    rune::register_thread_trim_hook(trim_filter_scratch);
+    rune::register_thread_rest_hook(release_filter_scratch);
+}
+fn take_filter_scratch() -> FilterScratchGuard {
+    if !FILTER_HOOKS_REGISTERED.try_with(|f| f.replace(true)).unwrap_or(true) { register_filter_hooks(); }
+    FilterScratchGuard { buf: take_parked_scratch().unwrap_or_default(), epoch: FILTER_REST_EPOCH.try_with(Cell::get).unwrap_or(0) }
+}
+
+/// Carry-free per-lane equality mask (`0x80` in each matching byte lane of `word`).
+#[inline]
+fn eq_byte_mask(word: u64, byte: u8) -> u64 {
+    let x = word ^ (SWAR_ONE * u64::from(byte));
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+/// Returns the first index in `hay` whose ASCII-lowercased byte equals `target` (`8`-byte SWAR).
+#[inline]
+fn find_ascii_lower_byte(hay: &[u8], target: u8) -> Option<usize> {
+    if target.is_ascii_uppercase() { return None; }
+    let hi = target.is_ascii_lowercase().then_some(target.to_ascii_uppercase());
+    let (chunks, tail) = hay.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let m = match hi {
+            Some(u) => eq_byte_mask(w, target) | eq_byte_mask(w, u),
+            None => eq_byte_mask(w, target),
+        };
+        if m != 0 { return Some(idx * 8 + (m.trailing_zeros() >> 3) as usize); }
+    }
+    tail.iter().position(|&b| b == target || hi == Some(b)).map(|off| chunks.len() * 8 + off)
+}
+
+fn score_ascii(needle: &[u8], hay: &[u8]) -> Option<i32> {
+    if needle.len() > hay.len() { return None; }
+    let (mut score, mut i, mut prev) = (0i32, 0usize, false);
+    for (n, &target) in needle.iter().enumerate() {
+        let end = hay.len() - (needle.len() - n) + 1;
+        let (pos, bonus) = if hay[i].to_ascii_lowercase() == target {
+            let boundary = i == 0 || !hay[i - 1].is_ascii_alphanumeric();
+            (i, if prev { 12 } else { 0 } + if boundary { 8 } else { 0 })
+        } else {
+            let skip = find_ascii_lower_byte(&hay[i + 1..end], target)?;
+            let pos = i + 1 + skip;
+            score -= (skip + 1) as i32;
+            (pos, if hay[pos - 1].is_ascii_alphanumeric() { 0 } else { 8 })
+        };
+        score += 10 + bonus;
+        prev = true;
+        i = pos + 1;
+    }
+    Some(score - (hay.len() - i) as i32)
+}
+
 /// Case-insensitive subsequence match score; contiguous runs and word-boundary matches rank first.
 ///
 /// Expects `query` to already be lowercased (see [`filter_combobox_options`]).
 pub fn score_combobox_match(query: &str, value: &str) -> Option<i32> {
-    if query.is_ascii() && value.is_ascii() {
-        let needle = query.as_bytes();
-        let mut n = 0;
-        let mut score = 0;
-        let mut previous = false;
-        let mut boundary = true;
-        for &b in value.as_bytes() {
-            let c = b.to_ascii_lowercase();
-            if n < needle.len() && c == needle[n] {
-                score += 10 + if previous { 12 } else { 0 } + if boundary { 8 } else { 0 };
-                previous = true;
-                n += 1;
-            } else {
-                previous = false;
-                score -= 1;
-            }
-            boundary = !c.is_ascii_alphanumeric();
-        }
-        return (n == needle.len()).then_some(score);
-    }
+    if query.is_ascii() && value.is_ascii() { return score_ascii(query.as_bytes(), value.as_bytes()); }
+    score_unicode(query, value)
+}
+
+fn score_unicode(query: &str, value: &str) -> Option<i32> {
+    if value.is_empty() { return query.is_empty().then_some(0); }
     let mut needle = query.chars();
     let mut expected = needle.next();
     let mut score = 0;
@@ -319,28 +410,28 @@ pub fn score_combobox_match(query: &str, value: &str) -> Option<i32> {
 /// Blank queries return all indices in original order; ties preserve slice order.
 pub fn filter_combobox_options(options: &[ComboboxOption], query: &str) -> Vec<usize> {
     let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return (0..options.len()).collect();
+    if trimmed.is_empty() { return (0..options.len()).collect(); }
+    if options.is_empty() { return Vec::new(); }
+    let (query, ascii) = if trimmed.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        (Cow::Borrowed(trimmed), true)
+    } else {
+        let owned = trimmed.to_lowercase();
+        let ascii = owned.is_ascii();
+        (Cow::Owned(owned), ascii)
+    };
+    let score = |v: &str| {
+        if ascii && v.is_ascii() { score_ascii(query.as_bytes(), v.as_bytes()) } else { score_unicode(&query, v) }
+    };
+    let mut guard = take_filter_scratch();
+    for (i, o) in options.iter().enumerate() {
+        let label = score(&o.label);
+        let best = if o.detail.is_empty() { label } else { label.max(score(&o.detail)) };
+        if let Some(s) = best { guard.buf.push((i, s)); }
     }
-    let query: Cow<'_, str> =
-        if trimmed.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
-            Cow::Borrowed(trimmed)
-        } else {
-            Cow::Owned(trimmed.to_lowercase())
-        };
-    let mut matches: Vec<_> = options
-        .iter()
-        .enumerate()
-        .filter_map(|(i, o)| {
-            score_combobox_match(&query, &o.label)
-                .into_iter()
-                .chain(score_combobox_match(&query, &o.detail))
-                .max()
-                .map(|s| (i, s))
-        })
-        .collect();
-    matches.sort_unstable_by_key(|&(i, s)| (Reverse(s), i));
-    matches.into_iter().map(|(i, _)| i).collect()
+    guard.buf.sort_unstable_by_key(|&(i, s)| (Reverse(s), i));
+    let out: Vec<usize> = guard.buf.iter().map(|&(i, _)| i).collect();
+    drop(guard);
+    out
 }
 
 /// Result of routing a search-field [`KeyEvent`] through [`handle_combobox_search_key`].
@@ -683,3 +774,7 @@ mod chips_tests;
 #[cfg(test)]
 #[path = "../combobox_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "filter_fast_tests.rs"]
+mod filter_fast_tests;
