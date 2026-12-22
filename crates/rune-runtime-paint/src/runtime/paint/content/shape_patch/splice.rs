@@ -507,8 +507,11 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 if delta != 0 && old_len > 0 {
                     let be = p.base_end as u32;
                     let k = self.paint.keep.or_insert();
-                    for rec in k.recs.iter_mut() {
-                        if rec.capture_slot() != 0 {
+                    for (idx, rec) in k.recs.iter_mut().enumerate() {
+                        if !self.tree.is_alive(idx)
+                            || rec.id == NodeId(u64::MAX)
+                            || rec.capture_slot() != 0
+                        {
                             continue;
                         }
                         if rec.inst_start >= be {

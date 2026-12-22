@@ -404,3 +404,112 @@ fn invalidate_and_rest_clear_deferred_recs_and_lifted_stamp() {
         assert_cleared(&k, if idle { "rest(idle)" } else { "rest(active)" });
     }
 }
+
+#[test]
+fn clear_dead_keep_slots_handles_dense_sparse_multiword_and_mismatched_kept_lens() {
+    use super::super::buffers::clear_dead_keep_slots;
+
+    let make_rec = |s: usize| PaintRec {
+        id: NodeId(s as u64 + 10),
+        own: s as u64 + 1,
+        inh: s as u64 + 2,
+        epoch: s as u32 + 3,
+        parent_slot: s as u32,
+        subtree_len: 4,
+        inst_start: s as u32 * 5 + 1,
+        extra_base_and_slot: 7,
+        inst_len: 9,
+        range_mask: RANGE_HITS,
+        flags: 3,
+    };
+    let make_shift = |s: usize| shift::ShiftRec {
+        inh_base: s as u64 + 100,
+        origin_id: s as u32 + 1,
+        bounds: [1.0, 2.0, 3.0, 4.0],
+        cull: [5.0, 6.0, 7.0, 8.0],
+        flags: 0x55,
+        contain: 2,
+        extra_flags: 1,
+    };
+    let rec_key = |r: PaintRec| {
+        (
+            r.id,
+            r.own,
+            r.inh,
+            r.epoch,
+            r.parent_slot,
+            r.subtree_len,
+            r.inst_start,
+            r.extra_base_and_slot,
+            r.inst_len,
+            r.range_mask,
+            r.flags,
+        )
+    };
+    let shift_key = |sr: shift::ShiftRec| {
+        (
+            sr.inh_base,
+            sr.origin_id,
+            sr.bounds.map(f32::to_bits),
+            sr.cull.map(f32::to_bits),
+            sr.flags,
+            sr.contain,
+            sr.extra_flags,
+        )
+    };
+    let def_rec = rec_key(PaintRec::default());
+    let def_shift = shift_key(shift::ShiftRec::default());
+
+    // Dense table (`live_len == slot_cap`) returns immediately in O(1) without touching entries.
+    let mut recs: Vec<PaintRec> = (0..70).map(make_rec).collect();
+    let mut shift: Vec<shift::ShiftRec> = (0..70).map(make_shift).collect();
+    clear_dead_keep_slots(&[0], 70, 70, 70, 70, &mut recs, &mut shift);
+    for s in 0..70 {
+        assert_eq!(rec_key(recs[s]), rec_key(make_rec(s)), "dense slot {s} rec mutated");
+        assert_eq!(shift_key(shift[s]), shift_key(make_shift(s)), "dense slot {s} shift mutated");
+    }
+
+    // Empty kept ranges and zero-cap tables are no-ops.
+    clear_dead_keep_slots(&[], 0, 70, 0, 0, &mut recs, &mut shift);
+    assert_eq!(rec_key(recs[0]), rec_key(make_rec(0)));
+    assert_eq!(shift_key(shift[0]), shift_key(make_shift(0)));
+    clear_dead_keep_slots(&[], 0, 0, 10, 10, &mut recs, &mut shift);
+
+    // Sparse multi-word (> 64 slots) with dead holes in word 0, word 1, and a missing word 2 tail,
+    // plus mismatched `kept_recs` / `kept_shift` in both directions.
+    let slot_cap = 140usize;
+    let live_slots = [0usize, 1, 17, 63, 64, 95, 127];
+    let mut alive_bits = [0u64; 2]; // omits word 2 (slots 128..140) so tail words default to dead
+    for &s in &live_slots {
+        alive_bits[s >> 6] |= 1u64 << (s & 63);
+    }
+    let is_live = |s: usize| live_slots.contains(&s);
+
+    for (kept_recs, kept_shift) in [(66usize, 135usize), (135usize, 66usize), (140usize, 140usize)] {
+        let mut recs: Vec<PaintRec> = (0..slot_cap).map(make_rec).collect();
+        let mut shift: Vec<shift::ShiftRec> = (0..slot_cap).map(make_shift).collect();
+        clear_dead_keep_slots(
+            &alive_bits,
+            live_slots.len(),
+            slot_cap,
+            kept_recs,
+            kept_shift,
+            &mut recs,
+            &mut shift,
+        );
+        for s in 0..slot_cap {
+            let want_rec = if s < kept_recs && !is_live(s) { def_rec } else { rec_key(make_rec(s)) };
+            let want_shift = if s < kept_shift && !is_live(s) { def_shift } else { shift_key(make_shift(s)) };
+            assert_eq!(
+                rec_key(recs[s]),
+                want_rec,
+                "kept=({kept_recs},{kept_shift}) slot {s} rec mismatch"
+            );
+            assert_eq!(
+                shift_key(shift[s]),
+                want_shift,
+                "kept=({kept_recs},{kept_shift}) slot {s} shift mismatch"
+            );
+        }
+    }
+}
