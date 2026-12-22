@@ -7,20 +7,23 @@ use super::ast::*;
 mod expr;
 #[cfg(test)]
 mod tests;
-use super::lexer::{Span, Token, TokenKind, tokenize};
+#[cfg(test)]
+pub(crate) use expr::parse_decimal_u64_fast;
+use super::lexer::{RawToken, RawTokenGuard, Span, Token, TokenKind, tokenize_raw_pooled};
 
 /// Parses WGSL `source` into an AST [`Module`].
 /// Maximum syntactic nesting depth accepted by the recursive-descent parser.
 pub const MAX_PARSE_DEPTH: u32 = 128;
 
 pub fn parse_module(source: &str) -> Result<Module, WgslError> {
-    let tokens = tokenize(source)?;
-    let mut p = Parser { tokens, pos: 0, pending_gt: 0, depth: 0, in_continuing: false };
+    let tokens = tokenize_raw_pooled(source)?;
+    let mut p = Parser { source, tokens, pos: 0, pending_gt: 0, depth: 0, in_continuing: false };
     p.parse_file()
 }
 
 pub(super) struct Parser<'a> {
-    pub(super) tokens: Vec<Token<'a>>,
+    pub(super) source: &'a str,
+    pub(super) tokens: RawTokenGuard,
     pub(super) pos: usize,
     /// Tracks split `>>` when closing nested template parameter lists (`array<vec2<f32>>`).
     pub(super) pending_gt: u8,
@@ -48,15 +51,11 @@ impl<'a> Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    pub(super) fn cur(&self) -> Token<'a> {
-        self.tokens[self.pos]
-    }
+    #[inline] fn tok_text(&self, tok: RawToken) -> &'a str { &self.source[tok.span.start..tok.span.end] }
+    #[inline] pub(super) fn cur_raw(&self) -> RawToken { self.tokens[self.pos] }
 
-    pub(super) fn peek(&self, offset: usize) -> Token<'a> {
-        self.tokens[(self.pos + offset).min(self.tokens.len() - 1)]
-    }
-
-    pub(super) fn bump(&mut self) -> Token<'a> {
+    #[inline]
+    pub(super) fn bump_raw(&mut self) -> RawToken {
         let tok = self.tokens[self.pos];
         if self.pos + 1 < self.tokens.len() {
             self.pos += 1;
@@ -64,70 +63,100 @@ impl<'a> Parser<'a> {
         tok
     }
 
+    #[inline]
+    pub(super) fn cur(&self) -> Token<'a> {
+        let tok = self.cur_raw();
+        Token { kind: tok.kind, text: self.tok_text(tok), span: tok.span }
+    }
+
+    #[inline]
+    pub(super) fn peek(&self, offset: usize) -> Token<'a> {
+        let tok = self.tokens[(self.pos + offset).min(self.tokens.len() - 1)];
+        Token { kind: tok.kind, text: self.tok_text(tok), span: tok.span }
+    }
+
+    #[inline]
+    pub(super) fn bump(&mut self) -> Token<'a> {
+        let tok = self.bump_raw();
+        Token { kind: tok.kind, text: self.tok_text(tok), span: tok.span }
+    }
+
+    #[inline]
     pub(super) fn at(&self, kind: TokenKind) -> bool {
-        self.pending_gt == 0 && self.cur().kind == kind
+        self.pending_gt == 0 && self.cur_raw().kind == kind
     }
 
+    #[inline]
     pub(super) fn at_kw(&self, kw: &str) -> bool {
-        self.pending_gt == 0 && self.cur().kind == TokenKind::Ident && self.cur().text == kw
+        let tok = self.cur_raw();
+        self.pending_gt == 0 && tok.kind == TokenKind::Ident && tok.span.end - tok.span.start == kw.len() && self.tok_text(tok) == kw
     }
 
+    #[inline]
     pub(super) fn eat(&mut self, kind: TokenKind) -> bool {
         if self.at(kind) {
-            self.bump();
+            self.bump_raw();
             true
         } else {
             false
         }
     }
 
+    #[inline]
     pub(super) fn eat_kw(&mut self, kw: &str) -> bool {
         if self.at_kw(kw) {
-            self.bump();
+            self.bump_raw();
             true
         } else {
             false
         }
     }
 
-    pub(super) fn expect(&mut self, kind: TokenKind, what: &str) -> Result<Token<'a>, WgslError> {
+    #[inline]
+    pub(super) fn expect(&mut self, kind: TokenKind, what: &str) -> Result<RawToken, WgslError> {
         if self.at(kind) {
-            Ok(self.bump())
+            Ok(self.bump_raw())
         } else {
-            Err(WgslError::at(self.cur().span, format!("expected {what}, found {:?}", self.cur().text)))
+            let tok = self.cur_raw();
+            Err(WgslError::at(tok.span, format!("expected {what}, found {:?}", self.tok_text(tok))))
         }
     }
 
+    #[inline]
     pub(super) fn expect_ident(&mut self) -> Result<(String, Span), WgslError> {
         if self.at(TokenKind::Ident) {
-            let t = self.bump();
-            Ok((t.text.to_owned(), t.span))
+            let tok = self.bump_raw();
+            Ok((self.tok_text(tok).to_owned(), tok.span))
         } else {
-            Err(WgslError::at(self.cur().span, format!("expected identifier, found {:?}", self.cur().text)))
+            let tok = self.cur_raw();
+            Err(WgslError::at(tok.span, format!("expected identifier, found {:?}", self.tok_text(tok))))
         }
     }
 
+    #[inline]
     pub(super) fn expect_gt(&mut self) -> Result<(), WgslError> {
         if self.pending_gt > 0 {
             self.pending_gt -= 1;
             return Ok(());
         }
-        match self.cur().kind {
+        let tok = self.cur_raw();
+        match tok.kind {
             TokenKind::Gt => {
-                self.bump();
+                self.bump_raw();
                 Ok(())
             }
             TokenKind::Shr => {
-                self.bump();
+                self.bump_raw();
                 self.pending_gt += 1;
                 Ok(())
             }
-            _ => Err(WgslError::at(self.cur().span, format!("expected '>', found {:?}", self.cur().text))),
+            _ => Err(WgslError::at(tok.span, format!("expected '>', found {:?}", self.tok_text(tok)))),
         }
     }
 
+    #[inline]
     pub(super) fn at_gt(&self) -> bool {
-        self.pending_gt > 0 || matches!(self.cur().kind, TokenKind::Gt | TokenKind::Shr)
+        self.pending_gt > 0 || matches!(self.cur_raw().kind, TokenKind::Gt | TokenKind::Shr)
     }
 
     fn parse_file(&mut self) -> Result<Module, WgslError> {
@@ -343,7 +372,7 @@ impl<'a> Parser<'a> {
         let mut idx = 0usize;
         while !self.at_gt() && !self.at(TokenKind::Eof) {
             let is_expr_arg = (name == "array" && idx == 1)
-                || matches!(self.cur().kind, TokenKind::IntLit | TokenKind::FloatLit);
+                || matches!(self.cur_raw().kind, TokenKind::IntLit | TokenKind::FloatLit);
             if is_expr_arg {
                 // Parse an expression stopping before `>` / `>>` / `,`.
                 let (expr, expr_h) = self.parse_additive_h()?;
@@ -649,7 +678,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::PhonyAssign { rhs, span });
         }
 
-        let span = self.cur().span;
+        let span = self.cur_raw().span;
         let lhs = self.parse_expr()?;
         if self.eat(TokenKind::PlusPlus) {
             return Ok(Stmt::IncrDecr { lhs, incr: true, span });
@@ -657,7 +686,7 @@ impl<'a> Parser<'a> {
         if self.eat(TokenKind::MinusMinus) {
             return Ok(Stmt::IncrDecr { lhs, incr: false, span });
         }
-        let op = match self.cur().kind {
+        let op = match self.cur_raw().kind {
             TokenKind::Eq => Some(AssignOp::Assign),
             TokenKind::PlusEq => Some(AssignOp::Add),
             TokenKind::MinusEq => Some(AssignOp::Sub),
@@ -672,7 +701,7 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         if let Some(op) = op {
-            self.bump();
+            self.bump_raw();
             let rhs = self.parse_expr()?;
             return Ok(Stmt::Assign { lhs, op, rhs, span });
         }
