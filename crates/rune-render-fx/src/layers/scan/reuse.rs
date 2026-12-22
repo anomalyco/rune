@@ -1,12 +1,229 @@
 //! Reuse of encoded offscreen layer targets across frames.
 
 use std::num::NonZeroU8;
+use std::sync::atomic::Ordering;
+
+use rune_alloc::SmallVec;
 
 use super::{
     Blend, Disposition, Instance, Kind, LayerRenderSig, Layers, LayersFxSlotExt as _, Target,
     descriptor, slab,
 };
 use crate::hash_bits;
+use crate::layers::cutout::InlineCutout;
+use crate::layers::plan::{Layer, bucket_of, rect_of};
+
+const REUSE_PENDING: u8 = 0;
+const REUSE_SKIP: u8 = 1;
+const REUSE_OTHER: u8 = 2;
+const REUSE_STACK: usize = 16;
+const MAX_FULL_SALVAGE_PENDING: usize = 64;
+const LARGE_SALVAGE_RADIUS: usize = 16;
+
+#[inline]
+fn ancestor_marked_skip(plan: &[Layer], states: &[u8], index: usize) -> bool {
+    let mut cur = plan[index].parent;
+    while let Some(p) = cur {
+        if states[p] == REUSE_SKIP {
+            return true;
+        }
+        cur = plan[p].parent;
+    }
+    false
+}
+
+#[inline]
+fn targets_swappable_for_reuse(dst: &Target, src: &Target) -> bool {
+    dst.cache.is_none()
+        && src.cache.is_none()
+        && dst.blur.is_none()
+        && src.blur.is_none()
+        && dst.shader.is_none()
+        && src.shader.is_none()
+        && dst.texture.width() == src.texture.width()
+        && dst.texture.height() == src.texture.height()
+        && dst.texture.format() == src.texture.format()
+        && dst.texture.mip_level_count() == src.texture.mip_level_count()
+        && dst.texture.sample_count() == src.texture.sample_count()
+        && dst.texture.usage() == src.texture.usage()
+}
+
+/// Returns `true` when `t` is an uncached `Disposition::Render` target whose already-encoded
+/// contents match `rect` and current renderer generations with a confirmed submission.
+pub(crate) fn render_target_confirmed_unchanged(
+    renderer: &crate::Renderer,
+    fx: &Layers,
+    t: &Target,
+    rect: [f32; 4],
+) -> bool {
+    if t.cache.is_some() || t.shader.is_some() || t.blur.is_some() {
+        return false;
+    }
+    let Some(staging) = renderer.uploads.staging.as_ref() else {
+        return false;
+    };
+    let (_, width, height) = bucket_of(rect);
+    let format = renderer.layer_format();
+    if width == 0
+        || height == 0
+        || !rect.iter().all(|v| v.is_finite())
+        || t.texture.format() != format
+        || t.texture.width() < width
+        || t.texture.height() < height
+    {
+        return false;
+    }
+    let fade_stops = [
+        hash_bits::f32_bits(renderer.fade_stops[0]),
+        hash_bits::f32_bits(renderer.fade_stops[1]),
+    ];
+    let core = &renderer.layers;
+    let expected_img = core
+        .page_bindings
+        .image_content_hash(t.rendered_image_mask, core.image_content_gen);
+    let rect_bits = hash_bits::f32x4_bits(rect);
+    let valid = t.rendered_sig.is_some_and(|sig| {
+        sig.rect_bits == rect_bits
+            && sig.blur_bits == hash_bits::f32_bits(0.0)
+            && sig.matches_format_and_srgb(format, renderer.srgb_blend)
+            && sig.fade_stops == fade_stops
+            && sig.bindings == core.bindings
+            && (sig.atlas_gen == 0 || sig.atlas_gen == core.atlas_content_gen)
+            && sig.image_gen == expected_img
+    });
+    if !valid {
+        return false;
+    }
+    let ctx = descriptor::DescriptorCtx::from_renderer(renderer, staging);
+    let unsubmitted_flush = renderer.uploads.unsubmitted_flush.load(Ordering::Acquire);
+    let slot = t.slab_slot.index();
+    fx.slabs.quad_has_bytes(slot)
+        && crate::Renderer::target_render_confirmed(t, slot, ctx, &fx.slabs, unsubmitted_flush)
+}
+
+/// Returns `true` when an uncached `Disposition::Render` layer overlapping `first_changed..`
+/// has an identical opening marker, exact clipped bounds, matching `LayerRenderSig`, and a
+/// confirmed submitted target so `try_keep_touched_layers` can keep the cached layer plan.
+pub(super) fn can_keep_unchanged_render_layer(
+    renderer: &crate::Renderer,
+    index: usize,
+    rect: [f32; 4],
+    instances: &[Instance],
+    viewport: (u32, u32),
+    staging: &rune_staging::Staging,
+) -> bool {
+    let Some(layers) = renderer.layers.fx.layers_ref() else {
+        return false;
+    };
+    let l = layers.plan[index];
+    let inst = &instances[l.begin as usize];
+    let expected_p3 = if l.fade_stops.is_some() {
+        crate::LAYER_FADE_STOPS_PARAM
+    } else {
+        0.0
+    };
+    if l.cache.is_some()
+        || l.free
+        || l.turn.is_some()
+        || l.blur != 0.0
+        || l.blur_atlas
+        || l.hw_bilinear
+        || l.mips
+        || l.support != 0.0
+        || l.shader.is_some()
+        || l.mask.is_some()
+        || l.motion_blur.is_some()
+        || l.scroll_fade_blur.is_some()
+        || l.drop_shadow.is_some()
+        || l.inline_cutout != InlineCutout::None
+        || !l
+            .parent
+            .is_none_or(|p| p < index && layers.planner.dispositions[p] == Disposition::Inline)
+        || inst.params[3].to_bits() != expected_p3.to_bits()
+        || inst.is_affine_layer()
+        || inst.layer_transform().is_some()
+        || inst.clip.map(f32::to_bits) != l.clip.map(f32::to_bits)
+        || inst.fade != l.fade
+        || inst.radii.map(f32::to_bits) != l.hole.map(f32::to_bits)
+        || crate::layers::policy::sanitize_layer_opacity(inst.fill[3]).to_bits()
+            != l.opacity.to_bits()
+        || inst.layer_blend() != l.blend
+        || inst.layer_blend_mode() != l.blend_mode
+        || inst.layer_isolated() != l.isolated
+        || inst.layer_filter() != l.filter
+        || inst.layer_mips() != l.mips
+        || crate::layer_blur::sigma(inst.params[2]) != 0.0
+        || inst.layer_fade_stops().map(|s| s.map(f32::to_bits))
+            != l.fade_stops.map(|s| s.map(f32::to_bits))
+    {
+        return false;
+    }
+    let r = inst.rect;
+    let r_box = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+    if !r.iter().all(|v| v.is_finite())
+        || !r_box[2].is_finite()
+        || !r_box[3].is_finite()
+        || !(r[2] >= 0.0 && r[3] >= 0.0)
+    {
+        return false;
+    }
+    let c = [
+        l.clip[0].max(l.limit[0]),
+        l.clip[1].max(l.limit[1]),
+        l.clip[2].min(l.limit[2]),
+        l.clip[3].min(l.limit[3]),
+    ];
+    if !(c.iter().all(|v| v.is_finite()) && c[2] > c[0] && c[3] > c[1]) {
+        return false;
+    }
+    let raw = [
+        r_box[0].max(c[0]).max(-0.0),
+        r_box[1].max(c[1]).max(-0.0),
+        r_box[2].min(c[2]).min(viewport.0 as f32),
+        r_box[3].min(c[3]).min(viewport.1 as f32),
+    ];
+    if !(raw[2] > raw[0] && raw[3] > raw[1]) {
+        return false;
+    }
+    let vis = [raw[0].floor(), raw[1].floor(), raw[2].ceil(), raw[3].ceil()];
+    if vis.map(f32::to_bits) != l.vis.map(f32::to_bits)
+        || vis.map(f32::to_bits) != l.edges.map(f32::to_bits)
+        || rect_of(vis).map(f32::to_bits) != rect.map(f32::to_bits)
+    {
+        return false;
+    }
+    let (_, width, height) = bucket_of(rect);
+    let Some(t) = layers.targets.get(index).and_then(Option::as_ref) else {
+        return false;
+    };
+    if width == 0
+        || height == 0
+        || t.cache.is_some()
+        || t.blur.is_some()
+        || t.shader.is_some()
+        || t.texture.format() != renderer.layer_format()
+        || t.texture.mip_level_count() != 1
+        || t.texture.width() < width
+        || t.texture.height() < height
+    {
+        return false;
+    }
+    let Some((sig, image_mask)) = renderer.compute_layer_render_sig(index, rect, instances) else {
+        return false;
+    };
+    if t.rendered_sig != Some(sig) || t.rendered_image_mask != image_mask {
+        return false;
+    }
+    let ctx = descriptor::DescriptorCtx::from_renderer(renderer, staging);
+    let unsubmitted_flush = renderer.uploads.unsubmitted_flush.load(Ordering::Acquire);
+    crate::Renderer::target_render_confirmed(
+        t,
+        t.slab_slot.index(),
+        ctx,
+        &layers.slabs,
+        unsubmitted_flush,
+    )
+}
 
 impl Target {
     /// Clears uncached `Disposition::Render` skip-render metadata while preserving
@@ -63,10 +280,17 @@ impl LayersScanReuseFxExt for crate::Renderer {
     ) {
         let ctx = self.descriptor_ctx(staging);
         self.layers.encode_tracker.prune_finished();
-        let unsubmitted_flush = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
+        let unsubmitted_flush = self.uploads.unsubmitted_flush.load(Ordering::Acquire);
         let Some(plan_len) = self.layers.fx.layers_ref().map(|fx| fx.plan.len()) else {
             return;
         };
+        let mut states: SmallVec<u8, REUSE_STACK> = SmallVec::with_capacity(plan_len);
+        let mut sigs: SmallVec<Option<(LayerRenderSig, u64)>, REUSE_STACK> =
+            SmallVec::with_capacity(plan_len);
+        let mut pending_count = 0usize;
+        let mut has_salvageable = false;
+        // Pass 1: claim in-place confirmed hits and ancestor-skipped slots without overwriting
+        // mismatched targets yet so shifted siblings can salvage them in Pass 2.
         for index in 0..plan_len {
             let rect = {
                 let fx = self.layers.fx.layers_mut().unwrap();
@@ -76,39 +300,133 @@ impl LayersScanReuseFxExt for crate::Renderer {
                         if let Some(t) = fx.targets.get_mut(index).and_then(Option::as_mut) {
                             t.clear_uncached_render_reuse();
                         }
+                        states.push(REUSE_OTHER);
+                        sigs.push(None);
                         continue;
                     }
                     _ => {
                         if let Some(t) = fx.targets.get_mut(index).and_then(Option::as_mut) {
                             t.invalidate_render_reuse();
                         }
+                        states.push(REUSE_OTHER);
+                        sigs.push(None);
                         continue;
                     }
                 }
             };
-            if self.ancestor_skip_render(index) {
-                if let Some(t) = self.layers.fx.layers_mut().unwrap().targets[index].as_mut() { t.skip_render = true; }
+            let ancestor_skip = {
+                let fx = self.layers.fx.layers_ref().unwrap();
+                ancestor_marked_skip(&fx.plan, &states, index)
+            };
+            if ancestor_skip {
+                if let Some(t) = self.layers.fx.layers_mut().unwrap().targets[index].as_mut() {
+                    t.skip_render = true;
+                }
+                states.push(REUSE_SKIP);
+                sigs.push(None);
                 continue;
             }
             let sig_and_mask = self.compute_layer_render_sig(index, rect, instances);
             let layers = self.layers.fx.layers_mut().unwrap();
             if let Some(t) = layers.targets[index].as_mut() {
-                let (sig, image_mask) = match sig_and_mask { Some((s, m)) => (Some(s), m), None => (None, 0) };
+                let sig = sig_and_mask.map(|(s, _)| s);
                 if sig.is_some()
                     && t.rendered_sig == sig
                     && Self::target_render_confirmed(t, t.slab_slot.index(), ctx, &layers.slabs, unsubmitted_flush)
                 {
                     t.skip_render = true;
+                    states.push(REUSE_SKIP);
+                    sigs.push(None);
                 } else {
-                    t.skip_render = false;
-                    t.rendered_sig = sig;
-                    t.rendered_image_mask = image_mask;
-                    t.encoded_lost_gen = ctx.lost_gen;
-                    t.encoded_error_gen = ctx.error_gen;
-                    *t.mips_valid.get_mut() = false;
-                    *t.child_mip_degraded.get_mut() = false;
-                    t.encode_sync.invalidate();
+                    if t.rendered_sig.is_some() && t.encode_sync.is_confirmed() {
+                        has_salvageable = true;
+                    }
+                    pending_count += 1;
+                    states.push(REUSE_PENDING);
+                    sigs.push(sig_and_mask);
                 }
+            } else {
+                states.push(REUSE_OTHER);
+                sigs.push(None);
+            }
+        }
+        if pending_count == 0 {
+            return;
+        }
+        // Pass 2: swap matching confirmed targets across unclaimed `Render { cache: None }` slots
+        // (e.g. ordinal shifts when a header layer appears or disappears). Each slot is marked
+        // `REUSE_SKIP` immediately after swapping so two siblings never alias one physical target.
+        let layers = self.layers.fx.layers_mut().unwrap();
+        if has_salvageable && pending_count >= 2 {
+            let bounded = pending_count > MAX_FULL_SALVAGE_PENDING;
+            for index in 0..plan_len {
+                if states[index] != REUSE_PENDING {
+                    continue;
+                }
+                if ancestor_marked_skip(&layers.plan, &states, index) {
+                    if let Some(t) = layers.targets[index].as_mut() {
+                        t.skip_render = true;
+                    }
+                    states[index] = REUSE_SKIP;
+                    continue;
+                }
+                let Some((sig, image_mask)) = sigs[index] else {
+                    continue;
+                };
+                let Some(dst_t) = layers.targets[index].as_ref() else {
+                    continue;
+                };
+                let (lo, hi) = if bounded {
+                    (
+                        index.saturating_sub(LARGE_SALVAGE_RADIUS),
+                        index.saturating_add(LARGE_SALVAGE_RADIUS + 1).min(plan_len),
+                    )
+                } else {
+                    (0, plan_len)
+                };
+                let donor = (lo..hi).find(|&src| {
+                    src != index
+                        && states[src] == REUSE_PENDING
+                        && layers.targets[src].as_ref().is_some_and(|src_t| {
+                            src_t.rendered_sig == Some(sig)
+                                && src_t.rendered_image_mask == image_mask
+                                && targets_swappable_for_reuse(dst_t, src_t)
+                                && Self::target_render_confirmed(
+                                    src_t,
+                                    src_t.slab_slot.index(),
+                                    ctx,
+                                    &layers.slabs,
+                                    unsubmitted_flush,
+                                )
+                        })
+                });
+                if let Some(src) = donor {
+                    layers.targets.swap(index, src);
+                    if let Some(t) = layers.targets[index].as_mut() {
+                        t.skip_render = true;
+                    }
+                    states[index] = REUSE_SKIP;
+                }
+            }
+        }
+        // Pass 3: arm remaining unresolved targets for fresh encoding.
+        for index in 0..plan_len {
+            if states[index] != REUSE_PENDING {
+                continue;
+            }
+            if let Some(t) = layers.targets[index].as_mut() {
+                let (sig, image_mask) = match sigs[index] {
+                    Some((s, m)) => (Some(s), m),
+                    None => (None, 0),
+                };
+                t.skip_render = false;
+                t.rendered_sig = sig;
+                t.rendered_image_mask = image_mask;
+                t.encoded_lost_gen = ctx.lost_gen;
+                t.encoded_error_gen = ctx.error_gen;
+                *t.mips_valid.get_mut() = false;
+                *t.child_mip_degraded.get_mut() = false;
+                t.encode_sync.invalidate();
             }
         }
     }

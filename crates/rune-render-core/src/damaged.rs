@@ -372,9 +372,17 @@ impl Renderer {
 
     /// The armed frame redraws its rectangles over a current kept frame, and no layer is among
     /// what it draws there: `prepare` leaves the layers as the last frame planned and drew them.
+    /// Per `DamageState::runs`, `None` or a slice shorter than the armed rect count (including
+    /// outer-empty `Some(vec![])`) falls back to unculled `draw_layer_range`, whereas
+    /// `Some(vec![vec![]])` covers one armed rect with zero reaching runs.
     pub fn cycle_leaves_layers(&self) -> bool {
         let d = lock(&self.damage);
-        d.loop_armed && !d.armed.is_empty() && d.runs.as_ref().is_some_and(|r| !r.is_empty()) && !d.layers_reached && d.retained.is_current()
+        let rect_count = d.armed.len().min(MAX_RECTS);
+        d.loop_armed
+            && rect_count > 0
+            && d.runs.as_ref().is_some_and(|r| r.len() >= rect_count)
+            && !d.layers_reached
+            && d.retained.is_current()
     }
 
     /// After every frame: whether it redrew only the armed rectangles, or why not. A frame that

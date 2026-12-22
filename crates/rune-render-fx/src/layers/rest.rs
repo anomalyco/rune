@@ -556,41 +556,53 @@ impl LayersRestFxExt for crate::Renderer {
         }
     }
 
-    fn layer_stats(&self) -> LayerStats {
-        let Some(fx) = self.layers.fx.layers_ref() else { return LayerStats::default() };
-        let mut stats = LayerStats { allocations: fx.allocations, ..Default::default() };
-        for (index, t) in fx.targets.iter().enumerate() {
-            let Some(t) = t else { continue };
-            stats.targets += 1;
-            stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(t);
-            if matches!(fx.planner.dispositions.get(index), Some(Disposition::Render { .. })) && !t.skip_render
-            {
-                stats.extra_passes += 1
-                    + usize::from(t.shader.as_ref().is_some_and(element_shader::Scratch::active))
-                    + t.blur.as_ref().map_or(0, layer_blur::Scratch::passes);
-            }
+    fn layer_stats(&self) -> LayerStats { collect_layer_stats(self, false) }
+}
+
+/// Extra offscreen passes excluding uncached `Disposition::Render` targets whose encoded contents
+/// are already confirmed on the GPU (used pre-`prepare_ui` by `UnchangedPresentBlit`).
+#[doc(hidden)]
+pub fn unconfirmed_extra_passes(renderer: &crate::Renderer) -> usize {
+    collect_layer_stats(renderer, true).extra_passes
+}
+
+fn collect_layer_stats(renderer: &crate::Renderer, skip_confirmed: bool) -> LayerStats {
+    let Some(fx) = renderer.layers.fx.layers_ref() else { return LayerStats::default() };
+    let mut stats = LayerStats { allocations: fx.allocations, ..Default::default() };
+    let allow_confirmed = skip_confirmed && !renderer.has_backdrop_blur();
+    for (index, t) in fx.targets.iter().enumerate() {
+        let Some(t) = t else { continue };
+        stats.targets += 1;
+        stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(t);
+        if let Some(Disposition::Render { rect, cache }) = fx.planner.dispositions.get(index).copied()
+            && !t.skip_render
+            && !(allow_confirmed && cache.is_none() && super::scan::reuse::render_target_confirmed_unchanged(renderer, fx, t, rect))
+        {
+            stats.extra_passes += 1
+                + usize::from(t.shader.as_ref().is_some_and(element_shader::Scratch::active))
+                + t.blur.as_ref().map_or(0, layer_blur::Scratch::passes);
         }
-        for t in &fx.retained {
-            stats.targets += 1;
-            stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(t);
-        }
-        for al in &fx.tiled.active {
-            for tile in &al.tiles {
-                stats.targets += 1;
-                stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(&tile.target);
-                stats.extra_passes += usize::from(tile.needs_render);
-            }
-        }
-        for rt in &fx.tiled.retained {
-            stats.targets += 1;
-            stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(&rt.target);
-        }
-        stats.bytes += fx.blur_pool.bytes();
-        fx.blur_atlas.add_layer_stats(&mut stats);
-        fx.scroll_fade_blur.add_layer_stats(&mut stats);
-        fx.drop_shadow.add_layer_stats(&mut stats);
-        stats
     }
+    for t in &fx.retained {
+        stats.targets += 1;
+        stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(t);
+    }
+    for al in &fx.tiled.active {
+        for tile in &al.tiles {
+            stats.targets += 1;
+            stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(&tile.target);
+            stats.extra_passes += usize::from(tile.needs_render);
+        }
+    }
+    for rt in &fx.tiled.retained {
+        stats.targets += 1;
+        stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(&rt.target);
+    }
+    stats.bytes += fx.blur_pool.bytes();
+    fx.blur_atlas.add_layer_stats(&mut stats);
+    fx.scroll_fade_blur.add_layer_stats(&mut stats);
+    fx.drop_shadow.add_layer_stats(&mut stats);
+    stats
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]

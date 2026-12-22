@@ -178,3 +178,303 @@ fn glyph_free_layers_survive_atlas_content_gen_bump_while_glyph_layers_invalidat
         "update_layer_render_reuse must invalidate parent of nested glyph layer after atlas bump",
     );
 }
+
+fn iso_layer(x: f32, fill: [f32; 4]) -> [Instance; 3] {
+    [
+        Instance::begin_layer(
+            [x, 10.0, 40.0, 40.0],
+            [x, 10.0, x + 40.0, 50.0],
+            LayerSpec { opacity: 0.6, ..Default::default() },
+        ),
+        rect_inst([x + 4.0, 14.0, 20.0, 20.0], fill),
+        Instance::end_layer(),
+    ]
+}
+
+#[test]
+fn empty_per_rect_runs_skip_layers_while_none_or_short_runs_fail_closed() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use crate::KeptDraw;
+
+    crate::install_fx_bootstrap();
+    let Some((device, queue)) = test_device_and_queue() else {
+        return;
+    };
+    let size = (256u32, 128u32);
+    let clear = [0.0; 4];
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(Arc::new(LiveHostHooks)));
+    let target = Offscreen::new(&device, size.0, size.1);
+    let mut atlas = rune_text::Atlas::new();
+
+    // Layer far from the synthetic `[0, 0, 1, 1]` corner pixel.
+    let make_scene = |fill: [f32; 4]| {
+        vec![
+            Instance::begin_layer(
+                [100.0, 40.0, 40.0, 40.0],
+                [100.0, 40.0, 140.0, 80.0],
+                LayerSpec { opacity: 0.5, ..Default::default() },
+            ),
+            rect_inst([104.0, 44.0, 20.0, 20.0], fill),
+            Instance::end_layer(),
+        ]
+    };
+    let scene0 = make_scene([0.9, 0.2, 0.2, 1.0]);
+    for _ in 0..2 {
+        renderer.prepare(&device, &queue, &mut atlas, &scene0, size);
+        renderer.arm_damage_culled(&device, &queue, &scene0, &[[0, 0, 1, 1]], clear, size, OFFSCREEN_FORMAT, false);
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, clear);
+        assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
+        renderer.submit(&queue, enc);
+    }
+
+    // `cycle_leaves_layers` predicate across `None`, outer-empty, short, and exact-length `Runs`.
+    renderer.arm_damage_culled(&device, &queue, &scene0, &[[0, 0, 1, 1]], clear, size, OFFSCREEN_FORMAT, false);
+    assert!(!renderer.cycle_leaves_layers(), "non-loop arm must not skip prepare_layers");
+    {
+        let mut d = renderer.lock_damage();
+        let runs = d.runs.as_ref().expect("culled runs");
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].is_empty());
+        assert!(!d.layers_reached);
+        d.loop_armed = true;
+    }
+    assert!(renderer.cycle_leaves_layers(), "Some(vec![vec![]]) covering 1 armed rect leaves layers untouched");
+    renderer.lock_damage().runs = None;
+    assert!(!renderer.cycle_leaves_layers(), "None runs must fail closed");
+    renderer.lock_damage().runs = Some(Arc::new(Vec::new()));
+    assert!(!renderer.cycle_leaves_layers(), "outer-empty Some(vec![]) falls back to unculled and must fail closed");
+    {
+        let mut d = renderer.lock_damage();
+        d.armed = vec![[0, 0, 1, 1], [4, 0, 1, 1]];
+        d.runs = Some(Arc::new(vec![Vec::new()]));
+    }
+    assert!(!renderer.cycle_leaves_layers(), "short Runs missing tail rect must fail closed");
+    renderer.lock_damage().runs = Some(Arc::new(vec![Vec::new(), Vec::new()]));
+    assert!(renderer.cycle_leaves_layers(), "Runs matching armed rect count with empty inner slices succeeds");
+    renderer.lock_damage().layers_reached = true;
+    assert!(!renderer.cycle_leaves_layers(), "layers_reached must fail closed");
+    renderer.disarm_damage();
+    assert!(!renderer.cycle_leaves_layers(), "disarmed state must return false");
+
+    // Dirty layer + disjoint `[[0, 0, 1, 1]]` with `Some(vec![vec![]])` skips `encode_layers`.
+    let scene1 = make_scene([0.2, 0.9, 0.2, 1.0]);
+    renderer.prepare(&device, &queue, &mut atlas, &scene1, size);
+    assert_eq!(renderer.layer_stats().extra_passes, 1);
+    renderer.arm_damage_culled(&device, &queue, &scene1, &[[0, 0, 1, 1]], clear, size, OFFSCREEN_FORMAT, false);
+    let before = renderer.layer_encode_passes.load(Ordering::Relaxed);
+    let mut enc = device.create_command_encoder(&Default::default());
+    assert!(renderer.draw_armed(&mut enc, &target.view));
+    assert!(matches!(renderer.damage_drawn(), Ok(KeptDraw::Partial | KeptDraw::PartialWholePresent)));
+    assert_eq!(renderer.layer_encode_passes.load(Ordering::Relaxed), before, "empty per-rect runs skip layer encode");
+    renderer.submit(&queue, enc);
+
+    // Outer-empty `Some(vec![])` falls back to unculled `draw_layer_range` and must still encode overlapping layer.
+    renderer.arm_damage_culled(&device, &queue, &scene1, &[[100, 40, 40, 40]], clear, size, OFFSCREEN_FORMAT, false);
+    {
+        let mut d = renderer.lock_damage();
+        d.runs = Some(Arc::new(Vec::new()));
+        d.layers_reached = false;
+    }
+    let before_empty = renderer.layer_encode_passes.load(Ordering::Relaxed);
+    let mut enc_empty = device.create_command_encoder(&Default::default());
+    assert!(renderer.draw_armed(&mut enc_empty, &target.view));
+    assert!(matches!(renderer.damage_drawn(), Ok(KeptDraw::Partial | KeptDraw::PartialWholePresent)));
+    assert_eq!(renderer.layer_encode_passes.load(Ordering::Relaxed), before_empty + 1, "outer-empty Runs must still encode");
+    renderer.submit(&queue, enc_empty);
+}
+
+#[test]
+fn unconfirmed_extra_passes_drops_to_zero_after_submit_while_preserving_layer_stats() {
+    crate::install_fx_bootstrap();
+    let Some((device, queue)) = test_device_and_queue() else {
+        return;
+    };
+    let size = (128u32, 64u32);
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
+    renderer.set_cache_budget(16 * 1024 * 1024);
+    let target = Offscreen::new(&device, size.0, size.1);
+    let mut atlas = rune_text::Atlas::new();
+
+    let scene = vec![
+        Instance::begin_layer([8.0, 8.0, 40.0, 40.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
+        glyph_inst([12.0, 12.0, 16.0, 16.0]),
+        Instance::end_layer(),
+    ];
+    renderer.prepare(&device, &queue, &mut atlas, &scene, size);
+    assert_eq!(renderer.layer_stats().extra_passes, 1);
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 1);
+
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, [0.0; 4]);
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 1, "unsubmitted encoder stays unconfirmed");
+
+    renderer.submit(&queue, enc);
+    assert_eq!(renderer.layer_stats().extra_passes, 1, "layer_stats preserves just-rendered frame count");
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 0, "confirmed target clears pre-prepare gate");
+
+    renderer.set_host_hooks(None);
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 1, "detached renderer fails closed");
+    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 0);
+
+    renderer.layers.bump_atlas_content_gen();
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 1, "atlas bump fails closed");
+
+    renderer.prepare(&device, &queue, &mut atlas, &scene, size);
+    let mut enc2 = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc2, &target.view, [0.0; 4]);
+    renderer.submit(&queue, enc2);
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 0);
+
+    renderer.layers_fx_mut().targets[0].as_mut().unwrap().encode_sync.invalidate();
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 1, "invalidated encode_sync fails closed");
+
+    renderer.prepare(&device, &queue, &mut atlas, &scene, size);
+    let mut enc3 = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc3, &target.view, [0.0; 4]);
+    renderer.submit(&queue, enc3);
+    renderer.layers_fx_mut().targets[0].as_mut().unwrap().rendered_sig = None;
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 1, "missing rendered_sig fails closed");
+
+    // Cold `Disposition::Render { cache: Some(_) }` must remain counted until next prepare promotes it.
+    let mut cached_begin = Instance::begin_layer([8.0, 8.0, 40.0, 40.0], NO_CLIP, LayerSpec::default());
+    cached_begin.params[3] = 1.0;
+    cached_begin.radii = crate::pack_u64_f32(99);
+    cached_begin.uv = crate::pack_u64_f32(1);
+    let cached_scene = vec![cached_begin, rect_inst([10.0, 10.0, 20.0, 20.0], [1.0, 0.0, 0.0, 1.0]), Instance::end_layer()];
+    renderer.prepare(&device, &queue, &mut atlas, &cached_scene, size);
+    let mut enc4 = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc4, &target.view, [0.0; 4]);
+    renderer.submit(&queue, enc4);
+    assert_eq!(renderer.layer_stats().extra_passes, 1);
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 1);
+}
+
+#[test]
+fn touched_frame_keeps_unchanged_render_sibling_and_fails_closed_on_mutation() {
+    crate::install_fx_bootstrap();
+    let Some((device, queue)) = test_device_and_queue() else {
+        return;
+    };
+    crate::layers::register_layer_effects();
+    let size = (256u32, 128u32);
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
+    let target = Offscreen::new(&device, size.0, size.1);
+    let mut atlas = rune_text::Atlas::new();
+
+    let mut scene = vec![
+        Instance::begin_layer([0.0, 0.0, 256.0, 128.0], [0.0, 0.0, 256.0, 128.0], LayerSpec::default()),
+        rect_inst([4.0, 4.0, 16.0, 16.0], [0.2, 0.2, 0.2, 1.0]),
+        Instance::begin_layer([40.0, 10.0, 40.0, 40.0], [40.0, 10.0, 80.0, 50.0], LayerSpec { opacity: 0.6, ..Default::default() }),
+        rect_inst([44.0, 14.0, 20.0, 20.0], [0.9, 0.3, 0.2, 1.0]),
+        Instance::end_layer(),
+        Instance::end_layer(),
+    ];
+    renderer.next_instances(1, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
+    let mut enc1 = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc1, &target.view, [0.0; 4]);
+    renderer.submit(&queue, enc1);
+    let prepares1 = renderer.layers_fx().prepares;
+
+    // Mutate only the earlier sibling inside the inline wrapper: trailing Render layer stays kept.
+    scene[1].fill = [0.2, 0.8, 0.2, 1.0];
+    renderer.next_instances(2, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
+    assert_eq!(renderer.layers_fx().prepares, prepares1, "unchanged trailing Render sibling must reuse plan");
+    assert!(renderer.layers_fx().targets[1].as_ref().unwrap().skip_render);
+    assert_eq!(renderer.layer_stats().extra_passes, 0);
+    let mut enc2 = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc2, &target.view, [0.0; 4]);
+    renderer.submit(&queue, enc2);
+
+    // Mutate child inside the Render layer: fails closed to full prepare.
+    scene[3].fill = [0.1, 0.1, 0.9, 1.0];
+    renderer.next_instances(3, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
+    assert_eq!(renderer.layers_fx().prepares, prepares1 + 1, "mutated Render child must fail closed");
+    assert!(!renderer.layers_fx().targets[1].as_ref().unwrap().skip_render);
+    let mut enc3 = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc3, &target.view, [0.0; 4]);
+    renderer.submit(&queue, enc3);
+
+    // Mutate opening marker opacity: fails closed to full prepare.
+    scene[2].fill[3] = 0.4;
+    renderer.next_instances(4, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
+    assert_eq!(renderer.layers_fx().prepares, prepares1 + 2, "mutated Render opacity must fail closed");
+}
+
+#[test]
+fn ordinal_shift_salvages_confirmed_targets_without_double_claiming_duplicates() {
+    crate::install_fx_bootstrap();
+    let Some((device, queue)) = test_device_and_queue() else {
+        return;
+    };
+    let size = (256u32, 128u32);
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
+    let target = Offscreen::new(&device, size.0, size.1);
+    let mut atlas = rune_text::Atlas::new();
+
+    let layer_h = iso_layer(130.0, [0.2, 0.3, 0.9, 1.0]);
+    let layer_a = iso_layer(10.0, [0.9, 0.2, 0.2, 1.0]);
+    let layer_b = iso_layer(70.0, [0.2, 0.8, 0.3, 1.0]);
+    let join = |parts: &[[Instance; 3]]| -> Vec<Instance> {
+        parts.iter().flat_map(|p| p.iter().copied()).collect()
+    };
+
+    // Frame 1: seed `[A, B]`.
+    renderer.prepare(&device, &queue, &mut atlas, &join(&[layer_a, layer_b]), size);
+    let mut enc1 = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc1, &target.view, [0.0; 4]);
+    renderer.submit(&queue, enc1);
+    let id_a = renderer.layers_fx().targets[0].as_ref().unwrap().identity;
+    let id_b = renderer.layers_fx().targets[1].as_ref().unwrap().identity;
+
+    // Frame 2 (+1 shift): `[H, A, B]` salvages both `A` and `B` into slots 1 and 2.
+    renderer.prepare(&device, &queue, &mut atlas, &join(&[layer_h, layer_a, layer_b]), size);
+    assert_eq!(renderer.layer_stats().extra_passes, 1);
+    {
+        let ts = &renderer.layers_fx().targets;
+        assert!(!ts[0].as_ref().unwrap().skip_render);
+        assert!(ts[1].as_ref().unwrap().skip_render);
+        assert!(ts[2].as_ref().unwrap().skip_render);
+        assert_eq!(ts[1].as_ref().unwrap().identity, id_a);
+        assert_eq!(ts[2].as_ref().unwrap().identity, id_b);
+    }
+    let mut enc2 = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc2, &target.view, [0.0; 4]);
+    renderer.submit(&queue, enc2);
+
+    // Frame 3 (-1 shift): `[A, B]` salvages `A` from slot 1 into slot 0 (slot 2 was parked on shrink).
+    renderer.prepare(&device, &queue, &mut atlas, &join(&[layer_a, layer_b]), size);
+    assert_eq!(renderer.layer_stats().extra_passes, 1);
+    assert!(renderer.layers_fx().targets[0].as_ref().unwrap().skip_render);
+    assert!(!renderer.layers_fx().targets[1].as_ref().unwrap().skip_render);
+    assert_eq!(renderer.layers_fx().targets[0].as_ref().unwrap().identity, id_a);
+    let mut enc3 = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc3, &target.view, [0.0; 4]);
+    renderer.submit(&queue, enc3);
+    let id_a_cur = renderer.layers_fx().targets[0].as_ref().unwrap().identity;
+
+    // Frame 4 (duplicate signatures): `[H, A, A]` claims `id_a_cur` once without aliasing slot 2.
+    renderer.prepare(&device, &queue, &mut atlas, &join(&[layer_h, layer_a, layer_a]), size);
+    assert_eq!(renderer.layer_stats().extra_passes, 2);
+    let ts = &renderer.layers_fx().targets;
+    let (id0, id1, id2) = (
+        ts[0].as_ref().unwrap().identity,
+        ts[1].as_ref().unwrap().identity,
+        ts[2].as_ref().unwrap().identity,
+    );
+    assert!(id0 != id1 && id1 != id2 && id0 != id2, "salvage must assign 3 distinct targets");
+    assert_eq!(id1, id_a_cur);
+    assert!(!ts[0].as_ref().unwrap().skip_render);
+    assert!(ts[1].as_ref().unwrap().skip_render);
+    assert!(!ts[2].as_ref().unwrap().skip_render);
+}
