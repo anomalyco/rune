@@ -6,7 +6,7 @@
 //! callers, and `1..=3` distinct calling chunks) directly into those chunks drops that bridge
 //! overhead and lets leaf-only chunks load without fetching `shared.wasm`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 
 use wasmparser::{BinaryReader, ExternalKind, Operator, OperatorsReader, RelocationType, ValType};
@@ -351,6 +351,7 @@ pub(super) fn collect_shared_indirect_guard(
     module: &ParsedModule,
     main_funcs: &[u32],
     main_defined_globals: &[u32],
+    main_data: &[u32],
     func_slots: &[OwnerSlot],
     shared_funcs: &[u32],
     existing_slots: &SlotMap,
@@ -475,22 +476,81 @@ pub(super) fn collect_shared_indirect_guard(
     // `main_leaked_types` is non-empty whenever any `main` function references a
     // `shared_or_unknown` global (or such a global is exported), so skip the scan when empty.
     if !guard.main_leaked_types.is_empty() {
-        propagate_main_taint(module, main_funcs, func_slots, &mut guard);
+        let addr_exposed = collect_main_addr_exposed(
+            module, main_funcs, main_data, func_slots, existing_slots, &values, &kept_globals, &main_exposed,
+        );
+        propagate_main_taint(module, main_funcs, func_slots, &addr_exposed, &mut guard);
     }
     Ok(guard)
+}
+
+fn collect_main_addr_exposed(
+    module: &ParsedModule,
+    main_funcs: &[u32],
+    main_data: &[u32],
+    func_slots: &[OwnerSlot],
+    existing_slots: &SlotMap,
+    global_values: &[GlobalVal],
+    kept_globals: &DenseBitSet,
+    main_exposed: &DenseBitSet,
+) -> DenseBitSet {
+    let imported = module.num_imported_funcs;
+    let mut exposed = DenseBitSet::with_capacity_bits(module.total_funcs() as usize);
+    let mut mark = |f: u32| {
+        if func_slot(imported, func_slots, f) == OwnerSlot::Main { exposed.insert(f); }
+    };
+    for &d in main_data {
+        for r in &module.data_segments[d as usize].relocs {
+            if let Some(f) = reloc_func_target(module, r.entry.ty, r.entry.index) { mark(f); }
+        }
+    }
+    for &mf in main_funcs {
+        let Some(off) = module.defined_func_offset(mf) else { continue };
+        let body = &module.bodies[off];
+        for &f in module.edges.ref_funcs(&body.ref_funcs) { mark(f); }
+        for r in &body.relocs {
+            if !is_direct_call_reloc(module, body, r)
+                && let Some(f) = reloc_func_target(module, r.entry.ty, r.entry.index)
+            {
+                mark(f);
+            }
+        }
+    }
+    for (i, g) in module.defined_globals.iter().enumerate() {
+        if kept_globals.contains(module.num_imported_globals + i as u32) {
+            for &f in &g.init_funcs { mark(f); }
+        }
+    }
+    let (mut kept_slots, mut has_main_unknown) = (BTreeSet::new(), false);
+    for (idx, &val) in global_values.iter().enumerate() {
+        let g = idx as u32;
+        if !kept_globals.contains(g) { continue; }
+        match val {
+            GlobalVal::Const(slot) => { kept_slots.insert(slot); }
+            GlobalVal::Unknown if main_exposed.contains(g) => { has_main_unknown = true; }
+            _ => {}
+        }
+    }
+    if has_main_unknown || !kept_slots.is_empty() {
+        for (slot, target_fn) in existing_slots.iter() {
+            if has_main_unknown || kept_slots.contains(&slot) { mark(target_fn); }
+        }
+    }
+    exposed
 }
 
 fn propagate_main_taint(
     module: &ParsedModule,
     main_funcs: &[u32],
     func_slots: &[OwnerSlot],
+    addr_exposed: &DenseBitSet,
     guard: &mut SharedIndirectGuard,
 ) {
-    let (imported, num_defs) = (module.num_imported_funcs, module.bodies.len());
+    let (imported, num_defs, num_types) = (module.num_imported_funcs, module.bodies.len(), module.types.len());
     if main_funcs.is_empty() || num_defs == 0 { return; }
     let mut tainted = DenseBitSet::with_capacity_bits(module.total_funcs() as usize);
     let mut queue = VecDeque::new();
-    let mut rev_off = vec![0usize; num_defs + 1];
+    let (mut rev_off, mut ty_off) = (vec![0usize; num_defs + 1], vec![0usize; num_types + 1]);
     for &f in main_funcs {
         let Some(off) = module.defined_func_offset(f) else { continue };
         let body = &module.bodies[off];
@@ -499,24 +559,48 @@ fn propagate_main_taint(
             continue;
         }
         for_each_main_ref(module, body, imported, func_slots, |co| rev_off[co + 1] += 1);
+        for &ty in module.edges.indirect_call_types(&body.indirect_call_types) {
+            if (ty as usize) < num_types { ty_off[ty as usize + 1] += 1; }
+        }
     }
     if queue.is_empty() { return; }
     for i in 0..num_defs { rev_off[i + 1] += rev_off[i]; }
-    if rev_off[num_defs] > 0 {
-        let mut rev_callers = vec![0u32; rev_off[num_defs]];
-        let mut cursor = rev_off[..num_defs].to_vec();
+    for i in 0..num_types { ty_off[i + 1] += ty_off[i]; }
+    let (mut rev_callers, mut rev_cur) = (vec![0u32; rev_off[num_defs]], rev_off[..num_defs].to_vec());
+    let (mut ty_callers, mut ty_cur) = (vec![0u32; ty_off[num_types]], ty_off[..num_types].to_vec());
+    if rev_off[num_defs] > 0 || ty_off[num_types] > 0 {
         for &f in main_funcs {
             if tainted.contains(f) { continue; }
             let Some(off) = module.defined_func_offset(f) else { continue };
-            for_each_main_ref(module, &module.bodies[off], imported, func_slots, |co| {
-                rev_callers[cursor[co]] = f;
-                cursor[co] += 1;
+            let body = &module.bodies[off];
+            for_each_main_ref(module, body, imported, func_slots, |co| {
+                rev_callers[rev_cur[co]] = f;
+                rev_cur[co] += 1;
             });
+            for &ty in module.edges.indirect_call_types(&body.indirect_call_types) {
+                let ti = ty as usize;
+                if ti < num_types { ty_callers[ty_cur[ti]] = f; ty_cur[ti] += 1; }
+            }
         }
-        while let Some(callee) = queue.pop_front() {
-            let Some(off) = module.defined_func_offset(callee) else { continue };
+    }
+    while let Some(callee) = queue.pop_front() {
+        if let Some(off) = module.defined_func_offset(callee) {
             for &caller in &rev_callers[rev_off[off]..rev_off[off + 1]] {
                 if tainted.insert(caller) { queue.push_back(caller); }
+            }
+        }
+        if addr_exposed.contains(callee)
+            && let Ok(ty_idx) = module.func_type_index(callee)
+            && (ty_idx as usize) < num_types
+            && !guard.main_leaked_types.contains(ty_idx)
+        {
+            let target = &module.types[ty_idx as usize];
+            for (ti, ty) in module.types.iter().enumerate() {
+                if ty == target && guard.main_leaked_types.insert(ti as u32) {
+                    for &mf in &ty_callers[ty_off[ti]..ty_off[ti + 1]] {
+                        if tainted.insert(mf) { queue.push_back(mf); }
+                    }
+                }
             }
         }
     }

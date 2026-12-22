@@ -830,17 +830,16 @@ fn global_sourced_call_indirect_tracks_const_chain_extended_imported_and_main_le
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Leak { None, Import, ExportG1, MainReadG1, MainReadImport }
 
-    let run = |leak: Leak| {
+    let run = |leak: Leak, via_main_data: bool| {
         let has_imp = matches!(leak, Leak::Import | Leak::MainReadImport);
         let base = u8::from(has_imp);
         let (g_sp, g1, g2, g3, g4, g_zero) = (base, base + 1, base + 2, base + 3, base + 4, base + 5);
         // Types: 0 = () -> (), 1 = (i32) -> (), 2 = (i32, i32) -> (), 3 = (i32) -> () (dup of 1).
-        // Funcs (all defined): 0 main_entry, 1 main_cb (ty 1, slot 1), 2 shared_cb (ty 1, slot 2),
-        // 3 main_dispatch (ty 1), 4 alpha, 5 beta, 6 gamma_const, 7 gamma_chain, 8 gamma_ext,
-        // 9 gamma_mut, 10 gamma_via_main, 11 delta_safe, 12 eps_other_ty, 13 delta_dup_ty,
-        // 14 m_read_call, 15 m_outer (-> 14), 16 m_safe, 17 s_m1 (-> 14), 18 s_m2 (-> 15),
-        // 19 s_msafe (-> 16), [20 gamma_imp if has_imp].
-        let n_fn = 20usize + usize::from(has_imp);
+        // 0 main_entry, 1 main_cb (slot 1), 2 shared_cb (slot 2), 3 main_dispatch (ty 1),
+        // 4..=13 alpha..delta_dup_ty, 14 m_read_call (slot 3, ty 0), 15 m_outer (->14), 16 m_safe,
+        // 17 s_m1 (->14), 18 s_m2 (->15), 19 s_msafe (->16), 20 m_vdisp (call_indirect ty 0),
+        // 21 s_dind (loads main_data -> call_indirect ty 0), 22 s_vdisp (->20), [23 gamma_imp].
+        let n_fn = 23usize + usize::from(has_imp);
         let (mut wasm, mut ord) = (vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00], 0u32);
         write_section(1, &[4, 0x60, 0, 0, 0x60, 1, 0x7F, 0, 0x60, 2, 0x7F, 0x7F, 0, 0x60, 1, 0x7F, 0], &mut wasm);
         ord += 1;
@@ -852,10 +851,11 @@ fn global_sourced_call_indirect_tracks_const_chain_extended_imported_and_main_le
             write_section(2, &imp, &mut wasm);
             ord += 1;
         }
-        let mut fsec = vec![n_fn as u8, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut fsec = vec![n_fn as u8, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         if has_imp { fsec.push(0); }
         write_section(3, &fsec, &mut wasm); ord += 1;
         write_section(4, &[0x01, 0x70, 0x00, 0x10], &mut wasm); ord += 1; // Table(0), min 16
+        write_section(5, &[0x01, 0x00, 0x01], &mut wasm); ord += 1; // Memory(0), min 1
         let mut gsec = vec![6u8, 0x7F, 0x00, 0x41];
         write_sleb128_i64(1_048_576, &mut gsec); gsec.push(0x0B); // g_sp = 1_048_576
         gsec.extend_from_slice(&[0x7F, 0x00, 0x41, 0x02, 0x0B]); // g1 = 2 (imm)
@@ -868,14 +868,15 @@ fn global_sourced_call_indirect_tracks_const_chain_extended_imported_and_main_le
         write_str("main_entry", &mut exp); exp.extend_from_slice(&[0x00, 0x00]);
         if leak == Leak::ExportG1 { write_str("leaked_slot", &mut exp); exp.extend_from_slice(&[0x03, g1]); }
         write_section(7, &exp, &mut wasm); ord += 1;
-        write_section(9, &[0x01, 0x00, 0x41, 0x01, 0x0B, 0x02, 1, 2], &mut wasm); ord += 1; // @1: main_cb, shared_cb
+        write_section(9, &[0x01, 0x00, 0x41, 0x01, 0x0B, 0x03, 1, 2, 14], &mut wasm); ord += 1; // @1: main_cb, shared_cb, m_read_call
         let code_ord = ord;
 
         let (mut code, mut relocs) = (vec![n_fn as u8], Vec::new());
         let call_ind_g = |g: u8, ty: u8| vec![0x00, 0x41, 0x07, 0x23, g, 0x11, ty, 0x00, 0x0B];
         // 0: main_entry (keeps main_cb via TableIndexSleb and calls main_dispatch + all split points)
-        let (mut mb, mut mlr) = (vec![0x00, 0x41], Vec::new());
-        mlr.push((1, mb.len(), 1, None)); mb.extend_from_slice(&encode_sleb128_i32_padded5(1)); mb.push(0x1A);
+        let (mut mb, mut mlr, dsym) = (vec![0x00, 0x41], Vec::new(), n_fn as u32);
+        mlr.push((1, mb.len(), 1, None)); mb.extend_from_slice(&encode_sleb128_i32_padded5(1)); mb.extend_from_slice(&[0x1A, 0x41]);
+        mlr.push((4, mb.len(), dsym, Some(0))); mb.extend_from_slice(&encode_sleb128_i32_padded5(1024)); mb.extend_from_slice(&[0x28, 2, 0, 0x1A]);
         if leak == Leak::MainReadImport { mb.extend_from_slice(&[0x23, 0, 0x1A]); }
         mb.extend_from_slice(&[0x41, 0x01, 0x10]); mlr.push((0, mb.len(), 3, None)); mb.extend_from_slice(&encode_uleb128_u32_padded5(3));
         for f in 4..n_fn as u32 { if f != 14 { mb.push(0x10); mlr.push((0, mb.len(), f, None)); mb.extend_from_slice(&encode_uleb128_u32_padded5(f)); } }
@@ -909,24 +910,35 @@ fn global_sourced_call_indirect_tracks_const_chain_extended_imported_and_main_le
         push_typed_body(&mut code, &mut relocs, &mrc, &[]); // 14 m_read_call
         call_one(&mut code, &mut relocs, 14); // 15 m_outer (-> m_read_call)
         push_typed_body(&mut code, &mut relocs, &[0x00, 0x41, 52, 0x1A, 0x0B], &[]); // 16 m_safe
-        for tgt in [14u32, 15, 16] { call_one(&mut code, &mut relocs, tgt); } // 17 s_m1, 18 s_m2, 19 s_msafe
-        if has_imp { push_typed_body(&mut code, &mut relocs, &call_ind_g(0, 1), &[]); } // 20 gamma_imp
-        write_section(10, &code, &mut wasm);
+        for tgt in [14u32, 15, 16] { call_one(&mut code, &mut relocs, tgt); } // 17..=19
+        push_typed_body(&mut code, &mut relocs, &[0x00, 0x41, 3, 0x11, 0, 0, 0x0B], &[]); // 20 m_vdisp
+        let mut di = vec![0x00, 0x41]; let dio = di.len(); di.extend_from_slice(&encode_sleb128_i32_padded5(1024));
+        di.extend_from_slice(&[0x28, 2, 0, 0x11, 0, 0, 0x0B]); push_typed_body(&mut code, &mut relocs, &di, &[(4, dio, dsym, Some(0))]); // 21 s_dind
+        call_one(&mut code, &mut relocs, 20); // 22 s_vdisp
+        if has_imp { push_typed_body(&mut code, &mut relocs, &call_ind_g(0, 1), &[]); } // 23 gamma_imp
+        write_section(10, &code, &mut wasm); let data_ord = ord + 1;
+        let mut dsec = vec![0x01, 0x00, 0x41]; write_sleb128_i64(1024, &mut dsec); dsec.extend_from_slice(&[0x0B, 0x04]);
+        let d_off = dsec.len() as u32; dsec.extend_from_slice(&3u32.to_le_bytes()); write_section(11, &dsec, &mut wasm);
 
         let mut names = vec![
-            (0, "main_entry"), (1, "main_cb"), (2, "shared_cb"), (3, "main_dispatch"),
-            (4, "s_alpha"), (5, "s_beta"), (6, "s_gconst"), (7, "s_gchain"), (8, "s_gext"),
-            (9, "s_gmut"), (10, "s_gmain"), (11, "s_delta"), (12, "s_eps"), (13, "s_ddup"),
-            (14, "m_read_call"), (15, "m_outer"), (16, "m_safe"),
-            (17, "s_m1"), (18, "s_m2"), (19, "s_msafe"),
+            (0, "main_entry"), (1, "main_cb"), (2, "shared_cb"), (3, "main_dispatch"), (4, "s_alpha"),
+            (5, "s_beta"), (6, "s_gconst"), (7, "s_gchain"), (8, "s_gext"), (9, "s_gmut"),
+            (10, "s_gmain"), (11, "s_delta"), (12, "s_eps"), (13, "s_ddup"), (14, "m_read_call"),
+            (15, "m_outer"), (16, "m_safe"), (17, "s_m1"), (18, "s_m2"), (19, "s_msafe"),
+            (20, "m_vdisp"), (21, "s_dind"), (22, "s_vdisp"),
         ];
         let mut splits = concat!(
             "s_alpha\talpha\ns_beta\tbeta\ns_gconst\tgconst\ns_gchain\tgchain\ns_gext\tgext\n",
             "s_gmut\tgmut\ns_gmain\tgmain\ns_delta\tdelta\ns_eps\teps\ns_ddup\tddup\n",
-            "s_m1\tm1\ns_m2\tm2\ns_msafe\tmsafe\n",
+            "s_m1\tm1\ns_m2\tm2\ns_msafe\tmsafe\ns_dind\tdind\ns_vdisp\tvdisp\n",
         ).to_string();
-        if has_imp { names.push((20, "s_gimp")); splits.push_str("s_gimp\tgimp\n"); }
-        push_reloc_linking(&mut wasm, &names, &[], code_ord, &relocs, &splits);
+        if has_imp { names.push((23, "s_gimp")); splits.push_str("s_gimp\tgimp\n"); }
+        push_reloc_linking(&mut wasm, &names, &[("main_data", 0, 4)], code_ord, &relocs, &splits);
+        if via_main_data {
+            let mut dr = Vec::new(); write_uleb128_u32(data_ord, &mut dr); write_uleb128_u32(1, &mut dr);
+            dr.push(2); write_uleb128_u32(d_off, &mut dr); write_uleb128_u32(14, &mut dr); // TableIndexI32 -> m_read_call
+            write_custom_section("reloc.DATA", &dr, &mut wasm);
+        }
         Validator::new().validate_all(&wasm).expect("valid global-indirect fixture");
         split_wasm_bytes(&wasm, true).expect("split global-indirect fixture")
     };
@@ -934,19 +946,23 @@ fn global_sourced_call_indirect_tracks_const_chain_extended_imported_and_main_le
     let has = |out: &crate::split::SplitOutput, name: &str| {
         out.manifest.chunks.iter().find(|c| c.name == name).expect("chunk").imports.iter().any(|m| m == "shared")
     };
-    let none = run(Leak::None);
+    let none = run(Leak::None, true);
     for c in ["alpha", "beta", "gconst", "gchain", "gext", "gmut", "gmain"] { assert!(has(&none, c), "none: {c}"); }
-    for c in ["delta", "ddup", "eps", "m1", "m2", "msafe"] { assert!(!has(&none, c), "none: {c}"); }
+    for c in ["delta", "ddup", "eps", "m1", "m2", "msafe", "dind", "vdisp"] { assert!(!has(&none, c), "none: {c}"); }
 
-    let imp = run(Leak::Import);
+    let imp = run(Leak::Import, true);
     assert!(has(&imp, "gimp"));
-    for c in ["delta", "eps", "m1", "m2", "msafe"] { assert!(!has(&imp, c), "imp: {c}"); }
+    for c in ["delta", "eps", "m1", "m2", "msafe", "dind", "vdisp"] { assert!(!has(&imp, c), "imp: {c}"); }
 
     for (label, leak) in [("export", Leak::ExportG1), ("main_read", Leak::MainReadG1), ("main_imp", Leak::MainReadImport)] {
-        let out = run(leak);
-        assert!(has(&out, "delta") && has(&out, "ddup"), "{label}: delta/ddup");
-        assert!(!has(&out, "eps") && !has(&out, "msafe"), "{label}: eps/msafe");
-        let expect_m = leak == Leak::MainReadG1;
-        assert_eq!((has(&out, "m1"), has(&out, "m2")), (expect_m, expect_m), "{label}: m1/m2");
+        for via_data in [false, true] {
+            let out = run(leak, via_data);
+            assert!(has(&out, "delta") && has(&out, "ddup"), "{label}/{via_data}: delta/ddup");
+            assert!(!has(&out, "eps") && !has(&out, "msafe"), "{label}/{via_data}: eps/msafe");
+            let em = leak == Leak::MainReadG1;
+            let ed = em && via_data;
+            assert_eq!((has(&out, "m1"), has(&out, "m2")), (em, em), "{label}/{via_data}: m1/m2");
+            assert_eq!((has(&out, "dind"), has(&out, "vdisp")), (ed, ed), "{label}/{via_data}: dind/vdisp");
+        }
     }
 }

@@ -152,7 +152,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
     )?;
 
     let shared_indirect = collect_shared_indirect_guard(
-        module, &main_funcs, &main.defined_globals, &func_slots, &shared_funcs, &existing_slots, table_type.table64,
+        module, &main_funcs, &main.defined_globals, &main_data, &func_slots, &shared_funcs, &existing_slots, table_type.table64,
     )?;
     let mut active_table_slots = bucket_chunk_table_slots(
         chunk_reach.len(), module.num_imported_funcs, &wbg, &func_slots, &existing_slots, &dispatch_slots,
