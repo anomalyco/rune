@@ -502,6 +502,8 @@ pub mod runtime {
             pub use rune_runtime::runtime::selection::links::*;
             #[path = "selection/link_focus_tests.rs"]
             mod link_focus_tests;
+            #[path = "selection/link_hover_repaint_tests.rs"]
+            mod link_hover_repaint_tests;
             #[path = "selection/link_hover_tests.rs"]
             mod link_hover_tests;
             #[path = "selection/link_rect_tests.rs"]
