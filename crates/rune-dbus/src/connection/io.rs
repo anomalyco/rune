@@ -133,14 +133,14 @@ impl Connection {
                 }
             };
 
-            let (hdr, _, _) = match Message::parse_header(&raw) {
+            let parsed = match Message::parse_header_checked(&raw) {
                 Ok(parsed) => parsed,
                 Err(err) => {
                     self.poison_reader(&mut reader);
                     return Err(err);
                 }
             };
-            let need_fds = hdr.unix_fds as usize;
+            let need_fds = parsed.header.unix_fds as usize;
             let have_fds = reader.pending_fds.len();
             if have_fds != need_fds {
                 self.poison_reader(&mut reader);
@@ -149,7 +149,7 @@ impl Connection {
                 )));
             }
             let msg_fds: Vec<OwnedFd> = reader.pending_fds.drain(..need_fds).collect();
-            let msg = match Message::from_wire(&raw, msg_fds, false) {
+            let msg = match Message::from_parsed_header(parsed, &raw, msg_fds, false) {
                 Ok(msg) => msg,
                 Err(err) => {
                     self.poison_reader(&mut reader);
@@ -169,7 +169,7 @@ impl Connection {
                         }
                     }
                 }
-                MessageType::Signal => route_signal(&mut reader.subscriptions, &raw, msg),
+                MessageType::Signal => route_signal(&mut reader.subscriptions, msg),
             }
         }
         drop(reader);
@@ -271,7 +271,7 @@ fn ingest_fds(
     Ok(())
 }
 
-fn route_signal(subs: &mut HashMap<u64, SubscriptionEntry>, raw: &[u8], msg: Message) {
+fn route_signal(subs: &mut HashMap<u64, SubscriptionEntry>, msg: Message) {
     let mut matching_ids = Vec::new();
     for (&id, entry) in subs.iter() {
         if entry.rule.matches(&msg) {
@@ -288,13 +288,12 @@ fn route_signal(subs: &mut HashMap<u64, SubscriptionEntry>, raw: &[u8], msg: Mes
     for id in matching_ids {
         let dup_fds: io::Result<Vec<OwnedFd>> = msg.fds().iter().map(OwnedFd::try_clone).collect();
         if let Ok(fds) = dup_fds
-            && let Ok(cloned) = Message::from_wire(raw, fds, false)
             && let Some(entry) = subs.get_mut(&id)
         {
             if entry.queue.len() >= MAX_SUBSCRIPTION_QUEUE {
                 entry.queue.pop_front();
             }
-            entry.queue.push_back(cloned);
+            entry.queue.push_back(msg.clone_with_fds(fds));
         }
     }
     if let Some(entry) = subs.get_mut(&last) {

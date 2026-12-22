@@ -7,7 +7,6 @@ use crate::decode::{DecodeBody, Decoder};
 use crate::encode::{EncodeBody, EncodedBody, Encoder, MAX_ARRAY_LEN, wipe_bytes};
 use crate::error::{Error, Result};
 use crate::names::{ObjectPath, Signature};
-use crate::value::Value;
 
 /// Maximum allowed total D-Bus message length (128 MiB per specification).
 pub const MAX_MESSAGE_LEN: usize = 128 * 1024 * 1024;
@@ -79,6 +78,24 @@ pub struct Header {
     pub sender: Option<String>,
     pub signature: Signature,
     pub unix_fds: u32,
+}
+
+/// Validated fixed 16-byte D-Bus message header prefix.
+struct FixedHeader {
+    big_endian: bool,
+    msg_type: MessageType,
+    flags: MessageFlags,
+    serial: u32,
+    header_len: usize,
+    total_len: usize,
+}
+
+/// Validated D-Bus header paired with its framing offsets for single-pass [`Message`] assembly.
+pub(crate) struct ParsedHeader {
+    pub(crate) header: Header,
+    header_len: usize,
+    total_len: usize,
+    big_endian: bool,
 }
 
 /// Complete D-Bus v1 message with header, raw body bytes, and optional Unix file descriptors.
@@ -372,79 +389,37 @@ impl Message {
 
     /// Parses the first 16 bytes of a D-Bus frame, returning `(header_len, total_len)`.
     pub fn parse_frame_lengths(prefix: &[u8; 16]) -> Result<(usize, usize)> {
-        let big_endian = match prefix[0] {
-            b'l' => false,
-            b'B' => true,
-            other => return Err(Error::Protocol(format!("invalid D-Bus endian byte: 0x{other:02x}"))),
-        };
-        let _ = MessageType::from_u8(prefix[1])?;
-        if prefix[3] != PROTOCOL_VERSION {
-            return Err(Error::Protocol(format!("unsupported D-Bus protocol version: {}", prefix[3])));
-        }
-        let read_u32 = |off: usize| -> u32 {
-            let raw: [u8; 4] = prefix[off..off + 4].try_into().unwrap();
-            if big_endian { u32::from_be_bytes(raw) } else { u32::from_le_bytes(raw) }
-        };
-        let body_len = read_u32(4) as usize;
-        let serial = read_u32(8);
-        if serial == 0 {
-            return Err(Error::Protocol("received D-Bus message with serial 0".into()));
-        }
-        let fields_len = read_u32(12) as usize;
-        if fields_len > MAX_ARRAY_LEN {
-            return Err(Error::Protocol("D-Bus header fields array exceeds 64 MiB limit".into()));
-        }
-        let header_unpadded = 16usize
-            .checked_add(fields_len)
-            .ok_or_else(|| Error::Protocol("D-Bus header length overflow".into()))?;
-        let header_len = header_unpadded
-            .checked_add(7)
-            .map(|n| n & !7)
-            .ok_or_else(|| Error::Protocol("D-Bus header length overflow".into()))?;
-        let total_len = header_len
-            .checked_add(body_len)
-            .ok_or_else(|| Error::Protocol("D-Bus message length overflow".into()))?;
-        if total_len > MAX_MESSAGE_LEN {
-            return Err(Error::Protocol("incoming D-Bus message exceeds 128 MiB limit".into()));
-        }
-        Ok((header_len, total_len))
+        let fixed = parse_fixed_header(prefix)?;
+        Ok((fixed.header_len, fixed.total_len))
     }
 
     /// Parses only the [`Header`] from a complete raw wire frame (used to inspect `unix_fds`
     /// before draining FDs from the socket's ancillary queue).
     pub fn parse_header(raw: &[u8]) -> Result<(Header, usize, bool)> {
-        let (header, header_len, _total_len, big_endian) = Self::parse_header_checked(raw)?;
-        Ok((header, header_len, big_endian))
+        let parsed = Self::parse_header_checked(raw)?;
+        Ok((parsed.header, parsed.header_len, parsed.big_endian))
     }
 
-    fn parse_header_checked(raw: &[u8]) -> Result<(Header, usize, usize, bool)> {
-        if raw.len() < 16 {
+    pub(crate) fn parse_header_checked(raw: &[u8]) -> Result<ParsedHeader> {
+        let Some(prefix) = raw.first_chunk::<16>() else {
             return Err(Error::Protocol("truncated D-Bus message header".into()));
-        }
-        let prefix: [u8; 16] = raw[..16].try_into().unwrap();
-        let (header_len, total_len) = Self::parse_frame_lengths(&prefix)?;
-        if raw.len() < total_len {
+        };
+        let fixed = parse_fixed_header(prefix)?;
+        if raw.len() < fixed.total_len {
             return Err(Error::Protocol("truncated D-Bus message frame".into()));
         }
-        let big_endian = prefix[0] == b'B';
-        let msg_type = MessageType::from_u8(prefix[1])?;
-        let flags = MessageFlags(prefix[2]);
-        let serial_raw: [u8; 4] = prefix[8..12].try_into().unwrap();
-        let serial = if big_endian { u32::from_be_bytes(serial_raw) } else { u32::from_le_bytes(serial_raw) };
 
         #[cfg(unix)]
-        let mut dec = Decoder::new(&raw[..header_len], big_endian, &[]);
+        let mut dec = Decoder::new(&raw[..fixed.header_len], fixed.big_endian, &[]);
         #[cfg(not(unix))]
-        let mut dec = Decoder::new(&raw[..header_len], big_endian);
+        let mut dec = Decoder::new(&raw[..fixed.header_len], fixed.big_endian);
         // Skip fixed 12-byte header so `dec` sits on the `a(yv)` array length at offset 12.
-        for _ in 0..12 {
-            let _ = dec.read_u8()?;
-        }
+        dec.skip_bytes(12)?;
         let fields_end = dec.read_array_end(8)?;
         let mut header = Header {
-            msg_type,
-            flags,
-            serial,
+            msg_type: fixed.msg_type,
+            flags: fixed.flags,
+            serial: fixed.serial,
             path: None,
             interface: None,
             member: None,
@@ -470,90 +445,176 @@ impl Message {
                     )));
                 }
                 *word |= bit;
-                let val = dec.read_value()?;
-                match (code, val) {
-                    (FIELD_PATH, Value::ObjectPath(v)) => header.path = Some(v),
-                    (FIELD_INTERFACE, Value::Str(v)) => header.interface = Some(v),
-                    (FIELD_MEMBER, Value::Str(v)) => header.member = Some(v),
-                    (FIELD_ERROR_NAME, Value::Str(v)) => header.error_name = Some(v),
-                    (FIELD_REPLY_SERIAL, Value::U32(0)) => {
-                        return Err(Error::Protocol(
-                            "D-Bus header REPLY_SERIAL must be non-zero".into(),
-                        ));
+                dec.read_variant(|dec, sig| {
+                    match (code, sig) {
+                        (FIELD_PATH, "o") => header.path = Some(dec.read_object_path()?),
+                        (FIELD_INTERFACE, "s") => {
+                            header.interface = Some(dec.read_str()?.to_owned());
+                        }
+                        (FIELD_MEMBER, "s") => header.member = Some(dec.read_str()?.to_owned()),
+                        (FIELD_ERROR_NAME, "s") => {
+                            header.error_name = Some(dec.read_str()?.to_owned());
+                        }
+                        (FIELD_REPLY_SERIAL, "u") => {
+                            let reply_serial = dec.read_u32()?;
+                            if reply_serial == 0 {
+                                return Err(Error::Protocol(
+                                    "D-Bus header REPLY_SERIAL must be non-zero".into(),
+                                ));
+                            }
+                            header.reply_serial = Some(reply_serial);
+                        }
+                        (FIELD_DESTINATION, "s") => {
+                            header.destination = Some(dec.read_str()?.to_owned());
+                        }
+                        (FIELD_SENDER, "s") => header.sender = Some(dec.read_str()?.to_owned()),
+                        (FIELD_SIGNATURE, "g") => header.signature = dec.read_signature()?,
+                        (FIELD_UNIX_FDS, "u") => header.unix_fds = dec.read_u32()?,
+                        (FIELD_PATH..=FIELD_UNIX_FDS, _) => {
+                            let other = dec.decode_variant_body(sig)?;
+                            return Err(Error::Protocol(format!(
+                                "unexpected variant value for D-Bus header field {code}: {other:?}"
+                            )));
+                        }
+                        _ => {
+                            // Validate and ignore unknown header fields per D-Bus spec.
+                            dec.decode_variant_body(sig)?;
+                        }
                     }
-                    (FIELD_REPLY_SERIAL, Value::U32(v)) => header.reply_serial = Some(v),
-                    (FIELD_DESTINATION, Value::Str(v)) => header.destination = Some(v),
-                    (FIELD_SENDER, Value::Str(v)) => header.sender = Some(v),
-                    (FIELD_SIGNATURE, Value::Signature(v)) => header.signature = v,
-                    (FIELD_UNIX_FDS, Value::U32(v)) => header.unix_fds = v,
-                    (FIELD_PATH..=FIELD_UNIX_FDS, other) => {
-                        return Err(Error::Protocol(format!(
-                            "unexpected variant value for D-Bus header field {code}: {other:?}"
-                        )));
-                    }
-                    _ => {} // Ignore unknown header fields per D-Bus spec.
-                }
-                Ok(())
+                    Ok(())
+                })
             })?;
         }
         if dec.pos() != fields_end {
             return Err(Error::Protocol("D-Bus header field overran fields array boundary".into()));
         }
-        if raw[fields_end..header_len].iter().any(|&b| b != 0) {
+        if raw[fields_end..fixed.header_len].iter().any(|&b| b != 0) {
             return Err(Error::Protocol("non-zero padding byte in D-Bus message header".into()));
         }
-        Ok((header, header_len, total_len, big_endian))
+        Ok(ParsedHeader {
+            header,
+            header_len: fixed.header_len,
+            total_len: fixed.total_len,
+            big_endian: fixed.big_endian,
+        })
     }
 
-    /// Parses a complete wire frame (with optional attached Unix FDs) into a [`Message`].
+    /// Builds a [`Message`] from a header already validated by [`Self::parse_header_checked`],
+    /// checking exact frame length and attached Unix FD count without re-parsing header fields.
     #[cfg(unix)]
-    pub fn from_wire(raw: &[u8], fds: Vec<OwnedFd>, zeroize: bool) -> Result<Self> {
-        let (header, header_len, total_len, big_endian) = Self::parse_header_checked(raw)?;
-        if raw.len() != total_len {
+    pub(crate) fn from_parsed_header(
+        parsed: ParsedHeader,
+        raw: &[u8],
+        fds: Vec<OwnedFd>,
+        zeroize: bool,
+    ) -> Result<Self> {
+        if raw.len() != parsed.total_len {
             return Err(Error::Protocol(format!(
-                "D-Bus frame length mismatch: expected {total_len} bytes, got {}",
+                "D-Bus frame length mismatch: expected {} bytes, got {}",
+                parsed.total_len,
                 raw.len()
             )));
         }
-        if header.unix_fds as usize != fds.len() {
+        if parsed.header.unix_fds as usize != fds.len() {
             return Err(Error::Protocol(format!(
                 "D-Bus header declared {} Unix FDs but {} received",
-                header.unix_fds,
+                parsed.header.unix_fds,
                 fds.len()
             )));
         }
         Ok(Self {
-            header,
-            body: raw[header_len..total_len].to_vec(),
-            big_endian,
+            header: parsed.header,
+            body: raw[parsed.header_len..parsed.total_len].to_vec(),
+            big_endian: parsed.big_endian,
             fds,
             zeroize,
         })
     }
 
+    /// Clones a decoded message with already-duplicated FDs for multi-subscriber signal fan-out.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(crate) fn clone_with_fds(&self, fds: Vec<OwnedFd>) -> Self {
+        debug_assert_eq!(self.header.unix_fds as usize, fds.len());
+        Self {
+            header: self.header.clone(),
+            body: self.body.clone(),
+            big_endian: self.big_endian,
+            fds,
+            zeroize: self.zeroize,
+        }
+    }
+
+    /// Parses a complete wire frame (with optional attached Unix FDs) into a [`Message`].
+    #[cfg(unix)]
+    pub fn from_wire(raw: &[u8], fds: Vec<OwnedFd>, zeroize: bool) -> Result<Self> {
+        let parsed = Self::parse_header_checked(raw)?;
+        Self::from_parsed_header(parsed, raw, fds, zeroize)
+    }
+
     /// Parses a complete wire frame into a [`Message`].
     #[cfg(not(unix))]
     pub fn from_wire(raw: &[u8], zeroize: bool) -> Result<Self> {
-        let (header, header_len, total_len, big_endian) = Self::parse_header_checked(raw)?;
-        if raw.len() != total_len {
+        let parsed = Self::parse_header_checked(raw)?;
+        if raw.len() != parsed.total_len {
             return Err(Error::Protocol(format!(
-                "D-Bus frame length mismatch: expected {total_len} bytes, got {}",
+                "D-Bus frame length mismatch: expected {} bytes, got {}",
+                parsed.total_len,
                 raw.len()
             )));
         }
-        if header.unix_fds != 0 {
+        if parsed.header.unix_fds != 0 {
             return Err(Error::Protocol(format!(
                 "D-Bus header declared {} Unix FDs on a platform without Unix FD support",
-                header.unix_fds
+                parsed.header.unix_fds
             )));
         }
         Ok(Self {
-            header,
-            body: raw[header_len..total_len].to_vec(),
-            big_endian,
+            header: parsed.header,
+            body: raw[parsed.header_len..parsed.total_len].to_vec(),
+            big_endian: parsed.big_endian,
             zeroize,
         })
     }
+}
+
+fn parse_fixed_header(prefix: &[u8; 16]) -> Result<FixedHeader> {
+    let big_endian = match prefix[0] {
+        b'l' => false,
+        b'B' => true,
+        other => return Err(Error::Protocol(format!("invalid D-Bus endian byte: 0x{other:02x}"))),
+    };
+    let msg_type = MessageType::from_u8(prefix[1])?;
+    let flags = MessageFlags(prefix[2]);
+    if prefix[3] != PROTOCOL_VERSION {
+        return Err(Error::Protocol(format!("unsupported D-Bus protocol version: {}", prefix[3])));
+    }
+    let read_u32 = |off: usize| -> u32 {
+        let raw = [prefix[off], prefix[off + 1], prefix[off + 2], prefix[off + 3]];
+        if big_endian { u32::from_be_bytes(raw) } else { u32::from_le_bytes(raw) }
+    };
+    let body_len = read_u32(4) as usize;
+    let serial = read_u32(8);
+    if serial == 0 {
+        return Err(Error::Protocol("received D-Bus message with serial 0".into()));
+    }
+    let fields_len = read_u32(12) as usize;
+    if fields_len > MAX_ARRAY_LEN {
+        return Err(Error::Protocol("D-Bus header fields array exceeds 64 MiB limit".into()));
+    }
+    let header_unpadded = 16usize
+        .checked_add(fields_len)
+        .ok_or_else(|| Error::Protocol("D-Bus header length overflow".into()))?;
+    let header_len = header_unpadded
+        .checked_add(7)
+        .map(|n| n & !7)
+        .ok_or_else(|| Error::Protocol("D-Bus header length overflow".into()))?;
+    let total_len = header_len
+        .checked_add(body_len)
+        .ok_or_else(|| Error::Protocol("D-Bus message length overflow".into()))?;
+    if total_len > MAX_MESSAGE_LEN {
+        return Err(Error::Protocol("incoming D-Bus message exceeds 128 MiB limit".into()));
+    }
+    Ok(FixedHeader { big_endian, msg_type, flags, serial, header_len, total_len })
 }
 
 fn write_header_field(
@@ -564,7 +625,6 @@ fn write_header_field(
 ) -> Result<()> {
     enc.write_struct(|enc| {
         enc.write_u8(code);
-        let sig = Signature::from_static(sig);
-        enc.write_variant(&sig, write_val)
+        enc.write_variant_str(sig, write_val)
     })
 }

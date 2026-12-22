@@ -12,10 +12,67 @@ use crate::encode::MAX_ARRAY_LEN;
 use crate::error::{Error, Result};
 use crate::message::Message;
 use crate::names::{
-    MAX_DEPTH, ObjectPath, Signature, parse_complete_type, type_alignment,
+    MAX_DEPTH, ObjectPath, Signature, parse_complete_type, type_alignment, validate_signature,
     validate_single_complete_type,
 };
 use crate::value::Value;
+
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+/// Returns the byte offset of the first byte outside `0x01..=0x7f` (NUL or non-ASCII), or
+/// `bytes.len()` when every byte is valid non-NUL ASCII UTF-8.
+///
+/// Carry-free across all eight lanes: masking with `SWAR_LO7` keeps every lane in `0x00..=0x7f`,
+/// so adding `SWAR_LO7` stays in `0x7f..=0xfe` without carrying into the next byte and leaves bit
+/// 7 clear iff the low 7 bits were zero.
+#[inline]
+pub(crate) fn first_non_ascii_or_nul(bytes: &[u8]) -> usize {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, &chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(chunk);
+        let non_nul = (w & SWAR_LO7).wrapping_add(SWAR_LO7);
+        let bad = (w | !non_nul) & SWAR_HI;
+        if bad != 0 {
+            return idx * 8 + (bad.trailing_zeros() as usize >> 3);
+        }
+    }
+    let base = chunks.len() * 8;
+    for (idx, &b) in tail.iter().enumerate() {
+        if b == 0 || b >= 0x80 {
+            return base + idx;
+        }
+    }
+    bytes.len()
+}
+
+#[inline]
+fn single_byte_signature(b: u8) -> Option<&'static str> {
+    match b {
+        b'y' => Some("y"),
+        b'b' => Some("b"),
+        b'n' => Some("n"),
+        b'q' => Some("q"),
+        b'i' => Some("i"),
+        b'u' => Some("u"),
+        b'x' => Some("x"),
+        b't' => Some("t"),
+        b'd' => Some("d"),
+        b's' => Some("s"),
+        b'o' => Some("o"),
+        b'g' => Some("g"),
+        b'h' => Some("h"),
+        b'v' => Some("v"),
+        _ => None,
+    }
+}
+
+fn decode_signature_str_slow(data: &[u8]) -> Result<&str> {
+    let s = core::str::from_utf8(data)
+        .map_err(|e| Error::Protocol(format!("invalid UTF-8 in D-Bus signature: {e}")))?;
+    validate_signature(s)?;
+    Ok(s)
+}
 
 /// D-Bus v1 binary wire decoder over a borrowed byte slice (and optional Unix FD table).
 pub struct Decoder<'a> {
@@ -78,6 +135,12 @@ impl<'a> Decoder<'a> {
             .ok_or_else(|| Error::Protocol("unexpected EOF in D-Bus wire frame".into()))?;
         self.pos = end;
         Ok(slice)
+    }
+
+    #[inline]
+    pub(crate) fn skip_bytes(&mut self, n: usize) -> Result<()> {
+        self.take_bytes(n)?;
+        Ok(())
     }
 
     #[inline]
@@ -150,7 +213,11 @@ impl<'a> Decoder<'a> {
         if nul != 0 {
             return Err(Error::Protocol("D-Bus string missing trailing NUL byte".into()));
         }
-        if data.contains(&0) {
+        if data.is_empty() {
+            return Ok("");
+        }
+        let bad = first_non_ascii_or_nul(data);
+        if bad < data.len() && (data[bad] == 0 || data[bad + 1..].contains(&0)) {
             return Err(Error::Protocol("D-Bus string contains interior NUL byte".into()));
         }
         core::str::from_utf8(data)
@@ -162,15 +229,30 @@ impl<'a> Decoder<'a> {
         ObjectPath::new(s)
     }
 
-    pub fn read_signature(&mut self) -> Result<Signature> {
+    /// Reads a validated D-Bus signature borrowed from the wire buffer without allocating.
+    pub(crate) fn read_signature_str(&mut self) -> Result<&'a str> {
         let len = self.read_u8()? as usize;
         let data = self.take_bytes(len)?;
         let nul = self.read_u8()?;
         if nul != 0 {
             return Err(Error::Protocol("D-Bus signature missing trailing NUL byte".into()));
         }
-        let s = core::str::from_utf8(data)
-            .map_err(|e| Error::Protocol(format!("invalid UTF-8 in D-Bus signature: {e}")))?;
+        if data.is_empty() {
+            return Ok("");
+        }
+        if let &[b] = data
+            && let Some(sig) = single_byte_signature(b)
+        {
+            return Ok(sig);
+        }
+        decode_signature_str_slow(data)
+    }
+
+    pub fn read_signature(&mut self) -> Result<Signature> {
+        let s = self.read_signature_str()?;
+        if s.is_empty() {
+            return Ok(Signature::empty());
+        }
         Signature::new(s)
     }
 
@@ -232,18 +314,33 @@ impl<'a> Decoder<'a> {
         self.enter_depth(f)
     }
 
+    /// Enters a variant nesting level and passes its validated single-complete-type signature to
+    /// `f` without allocating a [`Signature`].
+    pub(crate) fn read_variant<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self, &'a str) -> Result<T>,
+    ) -> Result<T> {
+        self.enter_depth(|dec| {
+            let sig = dec.read_signature_str()?;
+            validate_single_complete_type(sig)?;
+            f(dec, sig)
+        })
+    }
+
+    /// Decodes the payload of a variant whose signature `sig` was already validated as a single
+    /// complete type.
+    pub(crate) fn decode_variant_body(&mut self, sig: &str) -> Result<Value> {
+        if sig == "v" {
+            let inner = self.read_value()?;
+            Ok(Value::Variant(Box::new(inner)))
+        } else {
+            self.decode_value_with_validated_sig(sig)
+        }
+    }
+
     /// Decodes a D-Bus variant (`"v"`) into an owned [`Value`].
     pub fn read_value(&mut self) -> Result<Value> {
-        self.enter_depth(|dec| {
-            let sig = dec.read_signature()?;
-            validate_single_complete_type(sig.as_str())?;
-            if sig.as_str() == "v" {
-                let inner = dec.read_value()?;
-                Ok(Value::Variant(Box::new(inner)))
-            } else {
-                dec.decode_value_with_validated_sig(sig.as_str())
-            }
-        })
+        self.read_variant(|dec, sig| dec.decode_variant_body(sig))
     }
 
     /// Decodes a single complete D-Bus value whose wire signature is `sig`.
@@ -669,3 +766,5 @@ impl_decode_body_tuples!(
     (A, B, C, D, E, F, G),
     (A, B, C, D, E, F, G, H),
 );
+
+#[cfg(test)] #[path = "decode_fast_tests.rs"] mod decode_fast_tests;
