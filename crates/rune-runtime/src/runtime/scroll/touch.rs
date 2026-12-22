@@ -501,8 +501,8 @@ impl RuntimeCore {
             return;
         }
         let stick = !p.horizontal()
-            && self.tree.node_index.get(&p.id())
-                .and_then(|&i| self.tree.node(i).scroll)
+            && self.tree.slot_of_id(p.id())
+                .and_then(|i| self.tree.node(i).scroll)
                 .is_some_and(|s| s.stick_bottom);
         if let Some(st) = self.scroll.scrolls.get_mut(&p.id()) {
             let (offset, max) = st.axis(p.horizontal());
@@ -545,7 +545,7 @@ impl RuntimeCore {
 
     #[inline]
     fn is_touch_viewport_hidden(&self, id: NodeId) -> bool {
-        self.tree.node_index.get(&id).is_some_and(|&i| self.tree.node(i).hidden())
+        self.tree.slot_of_id(id).is_some_and(|i| self.tree.node(i).hidden())
     }
 
     /// Own the touched viewport's panned axis through momentum and its edge return. Other
@@ -613,8 +613,8 @@ impl RuntimeCore {
                         && ((off <= 0.0 && offset_vel < 0.0) || (off >= max && offset_vel > 0.0));
                     if at_wall {
                         if !horizontal {
-                            let stick = self.tree.node_index.get(&id)
-                                .and_then(|&i| self.tree.node(i).scroll)
+                            let stick = self.tree.slot_of_id(id)
+                                .and_then(|i| self.tree.node(i).scroll)
                                 .is_some_and(|s| s.stick_bottom);
                             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                                 st.land(stick);

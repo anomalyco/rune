@@ -36,8 +36,8 @@ impl StickyIndex {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn indices_for(&self, nodes_gen: u64, nodes: &[Node]) -> Option<&[usize]> {
-        (self.stamp == Some((nodes_gen, nodes.len(), nodes.as_ptr() as usize)))
+    #[doc(hidden)] pub fn indices_for(&self, nodes_gen: u64, tree: &types::TreeState) -> Option<&[usize]> {
+        (self.stamp == Some((nodes_gen, tree.live_len(), tree.nodes.as_ptr() as usize)))
             .then_some(self.indices.as_slice())
     }
 
@@ -84,7 +84,7 @@ impl RuntimeCore {
             }
             return;
         }
-        for j in 0..self.tree.nodes.len() {
+        for j in 0..self.tree.live_len() {
             visit(j);
         }
     }
@@ -98,8 +98,7 @@ impl RuntimeCore {
         min_exclusive: Option<usize>,
         mut visit: impl FnMut(usize),
     ) {
-        let nodes = &self.tree.nodes;
-        if let Some(indices) = self.scroll.sticky_nodes.indices_for(self.tree.nodes_gen(), nodes) {
+        if let Some(indices) = self.scroll.sticky_nodes.indices_for(self.tree.nodes_gen(), &self.tree) {
             let preorder = self.tree.fresh_input_indices().is_some_and(|idx| idx.preorder);
             let start = match min_exclusive {
                 Some(s) if preorder => indices.partition_point(|&j| j <= s),

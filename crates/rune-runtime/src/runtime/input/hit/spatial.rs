@@ -322,7 +322,7 @@ impl RuntimeCore {
         let entries = &self.paint.spatial.entries;
         if entries.len() <= 1
             || !(self.paint.spatial.frame_enabled || (self.tree.built && self.tree.built_matches()))
-            || self.paint.drawn.len() != self.tree.nodes.len()
+            || self.paint.drawn.len() != self.tree.live_len()
         {
             return 0;
         }
@@ -483,7 +483,7 @@ impl RuntimeCore {
         if !self.paint.spatial.is_active() {
             return None;
         }
-        let &i = self.tree.node_index.get(&id)?;
+        let i = self.tree.slot_of_id(id)?;
         let sid = self.resolved_sid_of(i);
         if sid == 0 {
             return None;

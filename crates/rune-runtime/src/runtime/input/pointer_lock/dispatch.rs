@@ -167,7 +167,7 @@ impl RuntimeCore {
             let r = self.hit_screen_rect(id, r); if r[2] <= r[0] || r[3] <= r[1] {
                 return None;
             }
-            let i = *self.tree.node_index.get(&id)?;
+            let i = self.tree.slot_of_id(id)?;
             (!self.subtree_exiting(i)
                 && self.allowed(i)
                 && !self.node_disabled(i)

@@ -61,7 +61,7 @@ impl RuntimeCore {
         }
         if let Some((old, old_ov, old_orig)) = old_nodes
             && self.paint.drawn.len() == old.len()
-            && let Some(&old_i) = self.tree.node_index.get(&self.tree.node(i).id)
+            && let Some(old_i) = self.tree.slot_of_id(self.tree.node(i).id)
             && old.get(old_i).is_some_and(|o| {
                 let og = types::NodeGeom::prev(&self.commit.layout, old_ov, &self.tree.exiting_boxes, &self.tree.hidden_boxes, old_orig);
                 o.id == self.tree.node(i).id && og.target(old, old_i) == self.node_target(i)

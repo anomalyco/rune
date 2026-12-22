@@ -320,7 +320,7 @@ impl RuntimeCore {
 
     fn autoscroll_has_viewport(&self, id: NodeId) -> bool {
         self.scroll.scrolls.contains_key(&id)
-            && self.tree.node_index.get(&id).is_some_and(|&i| self.tree.node(i).scroll.is_some() && !self.subtree_exiting(i))
+            && self.tree.slot_of_id(id).is_some_and(|i| self.tree.node(i).scroll.is_some() && !self.subtree_exiting(i))
     }
 
     /// Takes the step due by this frame.
@@ -427,7 +427,7 @@ impl RuntimeCore {
         }
         let mut moved_y = false;
         if let Some(id) = views.1 {
-            let stick = self.tree.node_index.get(&id).and_then(|&i| self.tree.node(i).scroll).is_some_and(|s| s.stick_bottom);
+            let stick = self.tree.slot_of_id(id).and_then(|i| self.tree.node(i).scroll).is_some_and(|s| s.stick_bottom);
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                 if !by.1.is_finite() {
                     if !st.offset.is_finite() { st.offset = 0.0; }

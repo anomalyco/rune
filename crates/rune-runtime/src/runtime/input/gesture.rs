@@ -616,7 +616,7 @@ impl RuntimeCore {
         if self.modal_blocking_point(x, y).is_some() { return None; }
         self.find_wheel_hit_at(x, y, |id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
-            let i = *self.tree.node_index.get(&id)?;
+            let i = self.tree.slot_of_id(id)?;
             (!self.subtree_exiting(i) && self.allowed(i) && accept(i)).then_some(i)
         })
     }
@@ -663,7 +663,7 @@ impl RuntimeCore {
             Some(indices) => indices.any_press_nodes.iter().rev().copied().filter(|&i| {
                 self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
             }).collect(),
-            None => (0..self.tree.nodes.len()).rev().filter(|&i| {
+            None => (0..self.tree.live_len()).rev().filter(|&i| {
                 self.tree.node(i).handlers.get().is_some_and(|h| h.on_any_press.is_some())
                     && self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
             }).collect(),
@@ -708,7 +708,7 @@ impl RuntimeCore {
         #[cfg(not(any(target_os = "linux", any(test, feature = "test-helpers"))))]
         let _ = primary_paste;
         if self.modal_blocking_point(x, y).is_some() { let _ = self.disarm_space_for_pointer(None); self.pointer.clear_press_clicks(); return; }
-        let hit = self.top_hit_id_at(x, y).and_then(|id| self.tree.node_index.get(&id).copied());
+        let hit = self.top_hit_id_at(x, y).and_then(|id| self.tree.slot_of_id(id));
         let middle = button == PointerButton::Middle;
         let target = std::iter::successors(hit, |&i| self.tree.node(i).parent())
             .take_while(|&i| !self.subtree_exiting(i) && self.allowed(i))
@@ -787,6 +787,6 @@ impl RuntimeCore {
 
     /// Some reachable element has an `on_wheel` handler.
     #[doc(hidden)] pub fn hears_wheel(&self) -> bool {
-        self.tree.nodes.iter().enumerate().any(|(i, n)| n.handlers.get().is_some_and(|h| h.gestures.as_ref().is_some_and(|g| g.wheel.is_some())) && self.allowed(i) && !self.node_disabled(i))
+        self.tree.walk_nodes().any(|(i, n)| n.handlers.get().is_some_and(|h| h.gestures.as_ref().is_some_and(|g| g.wheel.is_some())) && self.allowed(i) && !self.node_disabled(i))
     }
 }

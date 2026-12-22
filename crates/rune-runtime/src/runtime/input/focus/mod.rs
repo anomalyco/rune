@@ -334,8 +334,8 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
 }
 
 /// Whether node `i` in `nodes` is a landmark F6 cycles between.
-fn is_landmark(nodes: &[Node], i: usize) -> bool {
-    let n = &nodes[i];
+fn is_landmark(tree: &types::TreeState, i: usize) -> bool {
+    let n = tree.node(i);
     LANDMARK_ROLES.binary_search(&n.role()).is_ok()
         || (n.role() == "region" && n.label.as_deref().is_some_and(|l| !l.trim().is_empty()))
 }
@@ -348,8 +348,8 @@ fn is_landmark(nodes: &[Node], i: usize) -> bool {
 }
 
 /// The innermost landmark around node `i`, for F6 to come back to what had focus in it.
-fn landmark_of(nodes: &[Node], i: usize) -> Option<usize> {
-    ancestor_indices(nodes, Some(i)).find(|&k| is_landmark(nodes, k))
+fn landmark_of(tree: &types::TreeState, i: usize) -> Option<usize> {
+    ancestor_indices(&tree.nodes, Some(i)).find(|&k| is_landmark(tree, k))
 }
 
 /// Window caption buttons and Linux frame resize edges stay outside modal isolation.
@@ -369,7 +369,7 @@ fn is_window_caption(nodes: &[Node], n: &Node) -> bool {
 #[inline]
 pub(super) fn is_menu_modal_in(tree: &types::TreeState, i: usize) -> bool {
     if tree.fresh_input_indices().is_none() {
-        return is_menu_modal_node(&tree.nodes, i);
+        return is_menu_modal_node(tree, i);
     }
     let Some(node) = tree.get_node(i) else { return false };
     let role = node.role();

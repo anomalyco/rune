@@ -170,7 +170,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn build_keep_shifted(&self, i: usize, s: usize, old_s: usize, fallbacks: Vec<KeepCandidate>) -> Keep {
         let old_i = super::shifted_idx(old_s, s, i);
         let hold = (self.tree.has_sticky && self.scroll.stuck.len() == self.paint.drawn.len())
-            .then(|| self.scroll.stuck_header_shifted(&self.tree.nodes, i, s, old_s))
+            .then(|| self.scroll.stuck_header_shifted(&self.tree, i, s, old_s))
             .flatten()
             .map(|h| Hold {
                 path: self.tree.node(h).path.clone(),
@@ -202,7 +202,7 @@ impl RuntimeCore {
         // The last frame's rects describe these nodes only until a commit replaces them; when a
         // retained splice cleared `built`, restore deferred exterior anchor skips from `built_ids`
         // instead of dropping them before the follow-up commit measures.
-        if !self.tree.built || self.paint.drawn.len() != self.tree.nodes.len() {
+        if !self.tree.built || self.paint.drawn.len() != self.tree.live_len() {
             if !self.tree.built {
                 self.restore_scoped_anchor_keeps();
                 self.capture_explicit_keeps_from_built(tx);
@@ -232,7 +232,7 @@ impl RuntimeCore {
         if keys.is_empty() || drawn_len == 0 || self.tree.built_ids.len() != drawn_len {
             return;
         }
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        let present_len = self.commit.memo.present_len.min(self.tree.live_len());
         for key in keys {
             let Some(i) = self.live_named(None, &key).filter(|&i| i < present_len) else { continue };
             let Some(s) = self.viewport_of(i).filter(|&s| s < present_len) else { continue };
@@ -243,20 +243,16 @@ impl RuntimeCore {
                 self.tree.built_ids.iter().position(|&id| id == vp_id)
             };
             let Some(old_s) = old_s else { continue };
-            // EG2-PR7A: verifies a contiguous slice matching `built_ids[old_s..old_end]`.
-            let mut sub_end = s + 1;
-            while sub_end < present_len && self.tree.node(sub_end).parent().is_some_and(|p| p >= s) {
-                sub_end += 1;
-            }
-            let Some(old_end) = old_s.checked_add(sub_end - s).filter(|&e| e <= drawn_len) else {
+            let sub_end = super::super::anchor::present_subtree_end(&self.tree, s, present_len);
+            let Some(old_end) = sub_end.checked_sub(s).and_then(|d| old_s.checked_add(d)).filter(|&e| e <= drawn_len) else {
                 continue;
             };
             if i <= s
                 || i >= sub_end
-                || !self.tree.nodes[s..sub_end]
+                || !self.tree.built_ids[old_s..old_end]
                     .iter()
-                    .zip(&self.tree.built_ids[old_s..old_end])
-                    .all(|(node, &built_id)| node.id == built_id)
+                    .enumerate()
+                    .all(|(off, &built_id)| self.tree.node(s + off).id == built_id)
             {
                 continue;
             }
@@ -588,9 +584,8 @@ impl RuntimeCore {
     fn finish_keeps_cold(&mut self) {
         let mut requests = std::mem::take(&mut self.scroll.requests);
         let store = self.scene.store();
-        let nodes = &self.tree.nodes;
-        let node_index = &self.tree.node_index;
-        let index_valid = node_index.len() == nodes.len();
+        let tree = &self.tree;
+        let index_valid = tree.node_index.len() == tree.live_len();
         let has_scene_active = store.active_len() > 0;
         let has_moving_grows = self.motion.grows.values().any(|g| g.moving());
         let has_slack_scrolls = self
@@ -608,7 +603,7 @@ impl RuntimeCore {
                 return false;
             }
             if !index_valid {
-                return nodes.iter().any(|n| {
+                return tree.walk_nodes().any(|(_, n)| {
                     path_within(n.path.as_str(), viewport)
                         && (store.is_animating(n.id, prop::FRAME)
                             || store.is_animating(n.id, prop::TRAVEL)
@@ -620,17 +615,16 @@ impl RuntimeCore {
                                 .is_some_and(|st| st.slack.height() != 0.0 || st.slack.moving()))
                 });
             }
-            let vp_id = self.tree.path_ids.get(viewport).copied();
+            let vp_id = tree.path_ids.get(viewport).copied();
             let id_within = |id: NodeId| {
                 if vp_id == Some(id) {
-                    return node_index
-                        .get(&id)
-                        .and_then(|&idx| nodes.get(idx))
+                    return tree
+                        .slot_of_id(id)
+                        .and_then(|idx| tree.get_node(idx))
                         .is_some_and(|n| n.path == viewport);
                 }
-                node_index
-                    .get(&id)
-                    .and_then(|&idx| nodes.get(idx))
+                tree.slot_of_id(id)
+                    .and_then(|idx| tree.get_node(idx))
                     .is_some_and(|n| path_within(n.path.as_str(), viewport))
             };
             (has_scene_active

@@ -165,7 +165,7 @@ impl RuntimeCore {
                 if self.tree.is_present(j) && self.is_text_hit_eligible(j) { push_ord(j); }
             }
         } else {
-            for j in 0..self.tree.nodes.len() {
+            for j in 0..self.tree.live_len() {
                 if self.tree.contains_descendant(scope, j) && self.is_text_hit_eligible(j) { push_ord(j); }
             }
         }
@@ -222,7 +222,7 @@ impl RuntimeCore {
         if n.is_secure() || self.tree.node_is_secure(i) {
             return None;
         }
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.live_len();
         if valid && self.turn_of(i).is_some_and(Turn::is_singular) {
             return None;
         }

@@ -54,7 +54,7 @@ impl RuntimeCore {
         }
         if !self.scroll.requests.glide_reveal_is_idle()
             || self.scroll.requests.reveals().next().is_some()
-            || self.paint.drawn.len() != self.tree.nodes.len()
+            || self.paint.drawn.len() != self.tree.live_len()
         {
             return false;
         }
@@ -448,7 +448,7 @@ impl RuntimeCore {
             if let Some(after) = self.text.mask_cache_frame(false) {
                 self.schedule_wakes([after]);
             }
-            hooks::paint::record_idle_skip_hits(&mut self.paint, self.tree.nodes.len());
+            hooks::paint::record_idle_skip_hits(&mut self.paint, self.tree.live_len());
             self.motion.set_anim_sources(0);
             self.motion.record_rewind_unchanged(
                 self.clock,
@@ -471,7 +471,7 @@ impl RuntimeCore {
             let pre = (hooks::paint::paint_count(self), self.instances.len());
             hooks::paint::sync_quiet_idle_upload_prefix(self, &[], pre);
         }
-        hooks::paint::record_idle_skip_hits(&mut self.paint, self.tree.nodes.len());
+        hooks::paint::record_idle_skip_hits(&mut self.paint, self.tree.live_len());
         self.motion.set_anim_sources(0);
         self.motion.record_rewind_unchanged(
             self.clock,
@@ -563,7 +563,7 @@ impl RuntimeCore {
             self.schedule_wakes([after]);
         }
         hooks::paint::bump_paint_and_invalidate_upload_prefix(&mut self.paint);
-        hooks::paint::record_idle_skip_hits(&mut self.paint, self.tree.nodes.len());
+        hooks::paint::record_idle_skip_hits(&mut self.paint, self.tree.live_len());
         self.motion.set_anim_sources(0);
         self.motion.record_rewind_unchanged(
             self.clock,

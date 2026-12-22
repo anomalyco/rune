@@ -261,7 +261,7 @@ impl RuntimeCore {
                     let (list, index) = exact_virtual.map_or_else(|| self.resolve_virtual_row(scope, key), |(lp, rk)| self.commit.virtuals.get(lp).and_then(|v| v.index_of(rk).map(|i| (v, i))))?;
                     if list.horizontal {
                         let id = *self.tree.path_ids.get(list.scroll_path.as_str())?;
-                        let v = *self.tree.node_index.get(&id)?;
+                        let v = self.tree.slot_of_id(id)?;
                         estimated = true;
                         let left =
                             list.top + f64::from(list.pad_left) + list.item_offset(index);
@@ -273,7 +273,7 @@ impl RuntimeCore {
                             return None;
                         }
                         let id = *self.tree.path_ids.get(sx_path)?;
-                        let v = *self.tree.node_index.get(&id)?;
+                        let v = self.tree.slot_of_id(id)?;
                         let view = self.tree.node(v);
                         if !view.scroll_axes.x() {
                             return None;

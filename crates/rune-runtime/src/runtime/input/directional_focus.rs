@@ -100,7 +100,7 @@ impl RuntimeCore {
     /// drawn bounds (reflecting active scroll offsets and transforms) when available, falling
     /// back to laid-out target bounds before the first paint.
     fn directional_box(&self, i: usize) -> Option<[f32; 4]> {
-        if self.tree.built && self.paint.drawn.len() == self.tree.nodes.len() {
+        if self.tree.built && self.paint.drawn.len() == self.tree.live_len() {
             let d = self.paint.drawn[i];
             if d[2] > 0.0 && d[3] > 0.0 {
                 return Some(self.offset_rect_for_presented(i, [d[0], d[1], d[0] + d[2], d[1] + d[3]]));
@@ -279,9 +279,8 @@ impl RuntimeCore {
     ) -> bool {
         let Some(dir) = FocusDir::from_key(&ev.key) else { return false };
         let trap_modal = self.modal_tab_scope();
-        let nodes = &self.tree.nodes;
         let in_directional_scope = |j: usize| -> bool {
-            let mut anc = nodes[j].parent();
+            let mut anc = self.tree.parent_of(j);
             while let Some(scope) = anc {
                 if !self.allowed(scope)
                     || self.subtree_exiting(scope)
@@ -289,13 +288,13 @@ impl RuntimeCore {
                 {
                     return false;
                 }
-                if nodes[scope].focus.directional {
+                if self.tree.node(scope).focus.directional {
                     return true;
                 }
                 if self.is_active_modal(scope) {
                     return false;
                 }
-                anc = nodes[scope].parent();
+                anc = self.tree.parent_of(scope);
             }
             false
         };
@@ -315,7 +314,7 @@ impl RuntimeCore {
                 first = Some(j);
             }
             last = Some(j);
-            if autofocus.is_none() && nodes[j].focus.autofocus {
+            if autofocus.is_none() && self.tree.node(j).focus.autofocus {
                 autofocus = Some(j);
             }
         }

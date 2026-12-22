@@ -204,7 +204,7 @@ impl RuntimeCore {
 
     fn encloses_scroll(&self, ancestor: usize, scroll: Option<NodeId>) -> bool {
         scroll
-            .and_then(|sid| self.tree.node_index.get(&sid).copied())
+            .and_then(|sid| self.tree.slot_of_id(sid))
             .is_some_and(|si| si != ancestor && self.node_holds(ancestor, si))
     }
 
@@ -257,7 +257,7 @@ impl RuntimeCore {
         if self.bare_resize_edge(ti).is_some() || self.bare_drag_region(ti) {
             return true;
         }
-        let Some(&ci) = self.tree.node_index.get(&caught_id) else { return true };
+        let Some(ci) = self.tree.slot_of_id(caught_id) else { return true };
         if self.node_holds(ci, ti) {
             return self.has_direct_drag_in_subtree(ti, ci);
         }
@@ -409,7 +409,7 @@ impl RuntimeCore {
         horizontal: bool,
         origin: Option<(f32, f32)>,
     ) -> bool {
-        let Some(&ai) = self.tree.node_index.get(&node) else { return false };
+        let Some(ai) = self.tree.slot_of_id(node) else { return false };
         if self.subtree_exiting(ai)
             || self.subtree_unmounted(ai)
             || !self.allowed(ai)

@@ -58,7 +58,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn idle_stamp_scalars_match(&self, prev: IdlePaintStamp) -> bool {
         prev.commits == self.commit.commits
             && prev.nodes_gen == self.tree.nodes_gen()
-            && prev.node_count == self.tree.nodes.len()
+            && prev.node_count == self.tree.live_len()
             && prev.build_gen == self.tree.build_gen
             && prev.live_paint_text_gen == self.frame.live_paint_text_gen
             && prev.live_layout_gen == self.frame.live_layout_gen
@@ -236,7 +236,7 @@ impl RuntimeCore {
         IdlePaintStamp {
             commits: self.commit.commits,
             nodes_gen: self.tree.nodes_gen(),
-            node_count: self.tree.nodes.len(),
+            node_count: self.tree.live_len(),
             build_gen: self.tree.build_gen,
             live_paint_text_gen: self.frame.live_paint_text_gen,
             live_layout_gen: self.frame.live_layout_gen,

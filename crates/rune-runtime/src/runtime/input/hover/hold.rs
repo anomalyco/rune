@@ -381,7 +381,7 @@ impl RuntimeCore {
             if !self.hit_contains(id, r, x, y) {
                 return None;
             }
-            let i = *self.tree.node_index.get(&id)?;
+            let i = self.tree.slot_of_id(id)?;
             (!self.subtree_exiting(i) && self.allowed(i) && !self.tree.node(i).focus.hover_below)
                 .then_some(i)
         })
@@ -397,7 +397,7 @@ impl RuntimeCore {
         let Some((x, y)) = self.pointer.pos else {
             return false;
         };
-        let Some(&vi) = self.tree.node_index.get(&id) else {
+        let Some(vi) = self.tree.slot_of_id(id) else {
             return false;
         };
         if self.subtree_exiting(vi) || !self.allowed(vi) {

@@ -538,7 +538,7 @@ impl RuntimeCore {
                 && *cached_sig.get_or_insert_with(|| {
                     layout_read::reports::observer_nodes_sig(
                         &observers.on_visible,
-                        &self.tree.nodes,
+                        &self.tree,
                         self.geom(),
                         false,
                     )
@@ -666,7 +666,7 @@ impl RuntimeCore {
         }
         self.commit.set_visible_fired(seen, last);
         let observer_sig = cached_sig.unwrap_or_else(|| {
-            layout_read::reports::observer_nodes_sig(&observers.on_visible, &self.tree.nodes, self.geom(), false)
+            layout_read::reports::observer_nodes_sig(&observers.on_visible, &self.tree, self.geom(), false)
         });
         changed.clear();
         let gate = &mut self.tree.report_gates.visible;

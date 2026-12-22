@@ -95,7 +95,7 @@ impl RuntimeCore {
     /// Enables first-time `seen_rect` fallback against the committed present tree for a committing
     /// pass-0 measurement, then merges any resolved entries into `layout_seen.rects`.
     #[doc(hidden)] pub fn with_layout_fallback<R>(&mut self, committing: bool, passes: usize, f: impl FnOnce(&mut Self) -> R) -> R {
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        let present_len = self.commit.memo.present_len.min(self.tree.live_len());
         let env = ColdLayoutEnv { viewport: self.viewport, scale: self.env.scale };
         let cfg = (committing && passes == 0 && self.commit.commits > 0 && self.tree.built
             && present_len > 0 && self.commit.layout_seen.settled_env == Some(env))
@@ -174,7 +174,7 @@ impl RuntimeCore {
             }
             None => {
                 self.tree.prepare_key_index(self.commit.commit_gen(), reads.len());
-                (&self.tree.nodes[..], self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen()))
+                (self.tree.nodes.as_slice(), self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen()))
             }
         };
         let now: Vec<Option<[f32; 4]>> = reads.iter().map(|r| self.layout_of(nodes, index, &r.key)).collect();

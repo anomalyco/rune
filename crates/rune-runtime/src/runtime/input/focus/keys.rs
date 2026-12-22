@@ -16,7 +16,7 @@ impl RuntimeCore {
         if let Some(indices) = self.tree.fresh_input_indices() {
             return indices.key_layers.iter().rev().copied().find(|&i| ok(i));
         }
-        (0..self.tree.nodes.len()).rev().find(|&i| {
+        (0..self.tree.live_len()).rev().find(|&i| {
             self.tree.node(i)
                 .handlers
                 .get()
@@ -90,14 +90,14 @@ impl RuntimeCore {
     fn element_key_parent(&self, j: usize) -> Option<usize> {
         crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
             .or_else(|| self.tree.get_node(j)?.parent())
-            .filter(|&p| p < self.tree.nodes.len())
+            .filter(|&p| p < self.tree.live_len())
     }
 
     /// Innermost active modal enclosing `start` (including `modal_exempt` descendants).
     pub(crate) fn active_modal_boundary(&self, start: usize) -> Option<usize> {
         self.kbd.modal_scope.as_ref()?;
         if let Some(m) = self.modal_containing(start) { return Some(m); }
-        let len = self.tree.nodes.len();
+        let len = self.tree.live_len();
         if start >= len || !self.is_modal_exempt(start) { return None; }
         std::iter::successors(self.element_key_parent(start), |&j| self.element_key_parent(j))
             .take(len)
@@ -113,7 +113,7 @@ impl RuntimeCore {
     // Step through a portal root's logical owner so element key dispatch aligns with `key_layer`
     // and `focus_within`, stopping at modal (`allowed`/`in_modal_boundary`), exiting, or `layer_scope`.
     pub(super) fn dispatch_element_keys(&self, app: &mut dyn AppDriver, i: usize, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>, preview: bool) -> bool {
-        let len = self.tree.nodes.len();
+        let len = self.tree.live_len();
         let modal = self.active_modal_boundary(i);
         let mut handlers: Vec<_> = std::iter::successors(Some(i).filter(|&k| k < len), |&j| self.element_key_parent(j))
         .take(len)
@@ -191,7 +191,7 @@ impl RuntimeCore {
         let ok = |i: usize| self.reachable(i) && !self.node_press_disabled(i) && layer_scope.is_none_or(|l| self.node_inside_layer(i, l));
         let found = match self.tree.fresh_input_indices() {
             Some(indices) => indices.default_buttons.iter().rev().copied().find(|&i| ok(i)),
-            None => (0..self.tree.nodes.len()).rev().find(|&i| {
+            None => (0..self.tree.live_len()).rev().find(|&i| {
                 self.tree.node(i).focus.default
                     && self.tree.node(i).handlers.on_press.is_some()
                     && ok(i)
@@ -245,7 +245,7 @@ impl RuntimeCore {
                 }
             }
             None => {
-                for i in 0..self.tree.nodes.len() {
+                for i in 0..self.tree.live_len() {
                     consider(i);
                 }
             }
@@ -272,41 +272,40 @@ impl RuntimeCore {
     fn scroll_overrides_target(&self, cb_tx: &Tx, target: usize) -> bool {
         let Some(cold) = cb_tx.cold() else { return false };
         if !cold.scrolls() { return false; }
-        let nodes = &self.tree.nodes;
         let hits_ancestor_viewport = |selector: &str| {
-            let mut up = nodes[target].parent();
+            let mut up = self.tree.parent_of(target);
             while let Some(s) = up {
-                if nodes[s].scroll.is_some() && nodes[s].named(selector) {
+                if self.tree.node(s).scroll.is_some() && self.tree.node(s).named(selector) {
                     return true;
                 }
-                up = nodes[s].parent();
+                up = self.tree.parent_of(s);
             }
             self.tree.walk_present()
                 .find(|&i| self.tree.node(i).named(selector) && !self.subtree_exiting(i))
                 .and_then(|i| {
-                    std::iter::successors(Some(i), |&p| nodes[p].parent())
-                        .find(|&p| nodes[p].scroll.is_some())
+                    std::iter::successors(Some(i), |&p| self.tree.parent_of(p))
+                        .find(|&p| self.tree.node(p).scroll.is_some())
                 })
-                .is_some_and(|v| path_inside(nodes, target, v))
+                .is_some_and(|v| path_inside(&self.tree.nodes, target, v))
         };
         let reveal_hits_ancestor = |r: &crate::runtime::ScrollReveal| {
             if let Some(scope) = r.scope.as_deref()
-                && !std::iter::successors(Some(target), |&p| nodes[p].parent())
-                    .any(|p| nodes[p].named(scope))
+                && !std::iter::successors(Some(target), |&p| self.tree.parent_of(p))
+                    .any(|p| self.tree.node(p).named(scope))
             {
                 return false;
             }
             if let Some(i) = self.tree.walk_present()
                 .find(|&i| self.tree.node(i).named(&r.key) && !self.subtree_exiting(i))
             {
-                return std::iter::successors(Some(i), |&p| nodes[p].parent())
-                    .find(|&p| nodes[p].scroll.is_some())
-                    .is_some_and(|v| path_inside(nodes, target, v));
+                return std::iter::successors(Some(i), |&p| self.tree.parent_of(p))
+                    .find(|&p| self.tree.node(p).scroll.is_some())
+                    .is_some_and(|v| path_inside(&self.tree.nodes, target, v));
             }
             // Unmounted virtual row key: treat as targeting `target`'s viewport (already
             // narrowed by `r.scope` above when specified).
-            std::iter::successors(nodes[target].parent(), |&p| nodes[p].parent())
-                .any(|p| nodes[p].scroll.is_some())
+            std::iter::successors(self.tree.parent_of(target), |&p| self.tree.parent_of(p))
+                .any(|p| self.tree.node(p).scroll.is_some())
         };
         cold.scroll_offsets.iter().any(|r| hits_ancestor_viewport(&r.key))
             || cold.scroll_flings.iter().any(|(k, ..)| hits_ancestor_viewport(k))
@@ -383,17 +382,16 @@ impl RuntimeCore {
     /// else the first focusable descendant owned by `mark` marked with it. Descendants inside a
     /// nested landmark belong to that inner landmark and do not claim `mark`.
     fn landmark_entry_in(&self, mark: usize, order: &[usize]) -> Option<usize> {
-        let nodes = &self.tree.nodes;
-        let in_mark = |j: usize| landmark_of(nodes, j) == Some(mark);
+        let in_mark = |j: usize| landmark_of(&self.tree, j) == Some(mark);
         order
             .iter()
             .copied()
             .find(|&j| {
                 in_mark(j)
-                    && (nodes[j].focus.landmark_entry
+                    && (self.tree.node(j).focus.landmark_entry
                         || self
                             .focus_group(j)
-                            .is_some_and(|g| nodes[g].focus.landmark_entry && in_mark(g)))
+                            .is_some_and(|g| self.tree.node(g).focus.landmark_entry && in_mark(g)))
             })
             .or_else(|| {
                 self.tree
@@ -412,12 +410,12 @@ impl RuntimeCore {
         let order = self.tab_order();
         let marks: Vec<(usize, usize)> = self.tree
             .walk_present()
-            .filter(|&i| is_landmark(&self.tree.nodes, i) && self.allowed(i) && node_sized(&self.tree.nodes, self.geom(), i) && !self.subtree_exiting(i))
+            .filter(|&i| is_landmark(&self.tree, i) && self.allowed(i) && node_sized(&self.tree.nodes, self.geom(), i) && !self.subtree_exiting(i))
             .filter_map(|i| {
                 let first = order
                     .iter()
                     .copied()
-                    .find(|&j| landmark_of(&self.tree.nodes, j) == Some(i))
+                    .find(|&j| landmark_of(&self.tree, j) == Some(i))
                     .or_else(|| self.landmark_entry_in(i, &order))?;
                 Some((i, first))
             })
@@ -437,7 +435,7 @@ impl RuntimeCore {
             .scope_memory(&self.tree.node(mark).path)
             .and_then(|p| {
                 self.live(p).filter(|&j| {
-                    self.can_focus(j) && landmark_of(&self.tree.nodes, j) == Some(mark)
+                    self.can_focus(j) && landmark_of(&self.tree, j) == Some(mark)
                 })
             });
         let target = remembered
@@ -592,7 +590,7 @@ impl RuntimeCore {
                     })
                 } else if let Key::Text(t) = &ev.key && TYPE_SELECT_ROLES.contains(&self.tree.node(g).role()) && !t.trim().is_empty() {
                     let now = self.now_clock();
-                    self.kbd.type_select(&self.tree.nodes, &items, pos, t, now)
+                    self.kbd.type_select(&self.tree, &items, pos, t, now)
                 } else { None };
                 if let Some(next) = next {
                     let target = items[next];
@@ -780,7 +778,7 @@ impl focus_machine::KeyboardState {
     /// Type-select: the typed prefix picks the first item whose label starts with it. A
     /// repeated letter cycles the items starting with it. The prefix resets after a pause.
     /// When `pos` is `None` (focus is on the group container itself), search starts at index 0.
-    #[doc(hidden)] pub fn type_select(&mut self, nodes: &[Node], items: &[usize], pos: Option<usize>, typed: &str, now: f64) -> Option<usize> {
+    #[doc(hidden)] pub fn type_select(&mut self, tree: &types::TreeState, items: &[usize], pos: Option<usize>, typed: &str, now: f64) -> Option<usize> {
         let buffer = self.type_select.typed(typed, now).to_owned();
         let first = buffer.chars().next()?;
         let cycle = buffer.chars().all(|c| c == first);
@@ -791,6 +789,6 @@ impl focus_machine::KeyboardState {
         let mut one = [0u8; 4];
         let cycle_prefix: &str = first.encode_utf8(&mut one);
         let prefix: &str = if cycle { cycle_prefix } else { buffer.as_str() };
-        order.into_iter().find(|&j| lower_starts_with(nodes[items[j]].label.as_deref().unwrap_or(""), prefix))
+        order.into_iter().find(|&j| lower_starts_with(tree.node(items[j]).label.as_deref().unwrap_or(""), prefix))
     }
 }

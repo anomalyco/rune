@@ -129,20 +129,19 @@ impl RuntimeCore {
         back: bool,
         ctx: &crate::runtime::selectable::caret_browse::TabFilterCtx,
     ) -> usize {
-        let nodes = &self.tree.nodes;
         let target = order[next];
         // The outermost scrolled view around the target that focus comes into.
         let mut view = None;
-        let mut up = nodes[target].parent();
+        let mut up = self.tree.parent_of(target);
         while let Some(v) = up {
-            if nodes[v].scroll.is_some() && from.is_none_or(|f| !path_inside(nodes, f, v)) {
+            if self.tree.node(v).scroll.is_some() && from.is_none_or(|f| !path_inside(&self.tree.nodes, f, v)) {
                 view = Some(v);
             }
-            up = nodes[v].parent();
+            up = self.tree.parent_of(v);
         }
         let Some(v) = view else { return target };
         let rect = |i: usize| {
-            if self.tree.built && self.paint.drawn.len() == nodes.len() {
+            if self.tree.built && self.paint.drawn.len() == self.tree.live_len() {
                 return Some(self.paint.drawn[i])
                     .filter(|r| r[2] > 0.0 || r[3] > 0.0)
                     .map(|r| self.offset_xywh_for_presented(i, r));
@@ -152,15 +151,15 @@ impl RuntimeCore {
             if !(w > 0.0 || h > 0.0) {
                 return None;
             }
-            let [sx, sy] = scrolled_delta_f64(nodes, &self.scroll.scrolls, &self.commit.virtuals, i);
+            let [sx, sy] = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, i);
             Some([(f64::from(t[0]) + sx) as f32, (f64::from(t[1]) + sy) as f32, w, h])
         };
         // Not above (Shift+Tab: not below) each scrolled view from `j` out to `v`.
         let in_view = |j: usize| {
             let Some(r) = rect(j) else { return false };
-            let mut up = nodes[j].parent();
+            let mut up = self.tree.parent_of(j);
             while let Some(s) = up {
-                if nodes[s].scroll.is_some() {
+                if self.tree.node(s).scroll.is_some() {
                     let Some([_, top, _, h]) = rect(s) else {
                         return false;
                     };
@@ -175,16 +174,16 @@ impl RuntimeCore {
                 if s == v {
                     break;
                 }
-                up = nodes[s].parent();
+                up = self.tree.parent_of(s);
             }
             true
         };
         // Intersects (neither above nor below) each scrolled view from `j` out to `v`.
         let overlaps_view = |j: usize| {
             let Some(r) = rect(j) else { return false };
-            let mut up = nodes[j].parent();
+            let mut up = self.tree.parent_of(j);
             while let Some(s) = up {
-                if nodes[s].scroll.is_some() {
+                if self.tree.node(s).scroll.is_some() {
                     let Some([_, top, _, h]) = rect(s) else {
                         return false;
                     };
@@ -195,7 +194,7 @@ impl RuntimeCore {
                 if s == v {
                     break;
                 }
-                up = nodes[s].parent();
+                up = self.tree.parent_of(s);
             }
             true
         };
@@ -208,12 +207,12 @@ impl RuntimeCore {
                 m != g
                     && !(g_present && self.tree.is_exiting(m))
                     && self.locally_focusable(self.tree.node(m))
-                    && path_inside(nodes, m, v)
+                    && path_inside(&self.tree.nodes, m, v)
                     && overlaps_view(m)
                     && self.focus_group(m) == Some(g)
                     && self.can_focus(m)
                     && trap_modal.is_none_or(|modal| self.modal_own_member(modal, m))
-                    && layer_scope.is_none_or(|layer| path_inside(nodes, m, layer))
+                    && layer_scope.is_none_or(|layer| path_inside(&self.tree.nodes, m, layer))
                     && clamp_scope.is_none_or(|opt| {
                         opt.is_some_and(|scope| m != scope && self.tree.contains_descendant(scope, m))
                     })
@@ -242,7 +241,7 @@ impl RuntimeCore {
             }
             in_view(j).then_some(j)
         };
-        let inside = |j: &usize| path_inside(nodes, *j, v);
+        let inside = |j: &usize| path_inside(&self.tree.nodes, *j, v);
         let pick = if back {
             order[..=next]
                 .iter()

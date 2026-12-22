@@ -189,7 +189,7 @@ impl RuntimeCore {
     /// same-frame pan-and-lift replays a release spring while the viewport scrolls.
     #[doc(hidden)] pub fn snap_touch_press_tracks_to_rest(&mut self, id: NodeId) {
         self.snap_one_touch_press_track(id);
-        if let Some(&i) = self.tree.node_index.get(&id)
+        if let Some(i) = self.tree.slot_of_id(id)
             && self.tree.node(i).is_press_group()
         {
             let i_present = self.tree.is_present(i);

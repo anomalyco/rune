@@ -298,7 +298,7 @@ impl RuntimeCore {
                 continue;
             }
             let current_key = self.current_snapped_node(i, st)
-                .and_then(|sid| self.tree.node_index.get(&sid).copied())
+                .and_then(|sid| self.tree.slot_of_id(sid))
                 .and_then(|idx| self.tree.node(idx).key.as_deref());
             if matches!(&st.snap.reported, Some(prev) if prev.as_deref() == current_key) { continue; }
             let key_rc: Option<Rc<str>> = current_key.map(Rc::from);

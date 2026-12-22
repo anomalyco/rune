@@ -306,19 +306,19 @@ impl RuntimeCore {
         if self.commit.virtuals.is_empty() {
             return None;
         }
-        let nodes = &self.tree.nodes;
         let g_present = self.tree.is_present(g);
         let mut found: Option<usize> = None;
         for j in self.tree.walk_preorder(g) {
             if g_present && self.tree.is_exiting(j) {
                 continue;
             }
-            if !self.commit.virtuals.contains_key(nodes[j].path.as_str()) {
+            let nj = self.tree.node(j);
+            if !self.commit.virtuals.contains_key(nj.path.as_str()) {
                 continue;
             }
             let owned_by_g = j == g
-                || (!nodes[j].focus.group
-                    && !self.takes_focus(&nodes[j])
+                || (!nj.focus.group
+                    && !self.takes_focus(nj)
                     && self.focus_group(j) == Some(g));
             if !owned_by_g {
                 continue;
@@ -326,9 +326,9 @@ impl RuntimeCore {
             if !self.allowed(j)
                 || self.subtree_exiting(j)
                 || self.subtree_unmounted(j)
-                || nodes[j].hidden()
-                || nodes[j].focus.disabled
-                || ancestor_disabled(nodes, j)
+                || nj.hidden()
+                || nj.focus.disabled
+                || ancestor_disabled(&self.tree.nodes, j)
             {
                 continue;
             }
@@ -338,7 +338,7 @@ impl RuntimeCore {
             found = Some(j);
         }
         let vl = found?;
-        if !items.iter().all(|&j| path_inside(nodes, j, vl)) {
+        if !items.iter().all(|&j| path_inside(&self.tree.nodes, j, vl)) {
             return None;
         }
         Some(vl)
@@ -353,10 +353,9 @@ impl RuntimeCore {
 
     /// Returns the logical item index in `v` whose direct row child of `vl` contains `node_idx`.
     fn virtual_row_of_node(&self, vl: usize, v: &VirtualList, node_idx: usize) -> Option<usize> {
-        let nodes = &self.tree.nodes;
-        let row_node = ancestor_indices(nodes, Some(node_idx))
-            .find(|&p| nodes[p].parent() == Some(vl))?;
-        let key = nodes[row_node].key.as_deref()?;
+        let row_node = ancestor_indices(&self.tree.nodes, Some(node_idx))
+            .find(|&p| self.tree.parent_of(p) == Some(vl))?;
+        let key = self.tree.node(row_node).key.as_deref()?;
         v.index_of(key)
     }
 

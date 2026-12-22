@@ -721,7 +721,7 @@ impl RuntimeCore {
         }
         if let Some((mark, at)) = self
             .focused_index()
-            .and_then(|f| landmark_of(&self.tree.nodes, f).map(|m| (m, f)))
+            .and_then(|f| landmark_of(&self.tree, f).map(|m| (m, f)))
         {
             let (mark, at) = (
                 self.tree.node(mark).path.to_string(),

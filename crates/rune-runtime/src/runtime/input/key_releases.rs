@@ -330,7 +330,7 @@ impl RuntimeCore {
         let focused = (!ime_consumed && !repeat && logical.is_some())
             .then(|| self.kbd.focus.path().and_then(|p| self.live_index(p)))
             .flatten();
-        let nodes = &self.tree.nodes;
+        let tree = &self.tree;
         let kbd = &mut self.kbd;
         let focus = &kbd.focus;
         let modal_scope = &kbd.modal_scope;
@@ -347,13 +347,13 @@ impl RuntimeCore {
                         .layers
                         .iter()
                         .filter_map(|l| {
-                            let path = nodes.get(l.index)?.path.clone();
+                            let path = tree.get_node(l.index)?.path.clone();
                             let confined = l.host.is_none()
                                 || focused.is_some_and(|f| l.own.get(f).copied().unwrap_or(false));
                             let blocked_host = (!confined)
                                 .then(|| {
                                     l.host
-                                        .and_then(|h| nodes.get(h).map(|n| n.path.to_string()))
+                                        .and_then(|h| tree.get_node(h).map(|n| n.path.to_string()))
                                 })
                                 .flatten();
                             Some(PressModal {
@@ -565,7 +565,7 @@ impl RuntimeCore {
                     }
                 }
                 None => {
-                    for i in (0..self.tree.nodes.len()).rev() {
+                    for i in (0..self.tree.live_len()).rev() {
                         push_if(&mut chain, i);
                     }
                 }
@@ -601,7 +601,7 @@ impl RuntimeCore {
                     }
                 }
                 None => {
-                    for i in (0..self.tree.nodes.len()).rev() {
+                    for i in (0..self.tree.live_len()).rev() {
                         push_if(&mut chain, i);
                     }
                 }

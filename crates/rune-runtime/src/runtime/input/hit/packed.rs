@@ -255,7 +255,7 @@ impl PickGrid {
     }
 
     #[inline]
-    fn is_fresh(&self, stamp: PickGridStamp, nodes: &[Node], scene: &Scene, spatial: &SpatialTree) -> bool {
+    fn is_fresh(&self, stamp: PickGridStamp, tree: &types::TreeState, scene: &Scene, spatial: &SpatialTree) -> bool {
         if self.stamp != Some(stamp) { return false; }
         let sp_nodes = spatial.nodes();
         if self.spatial_snapshot.len() != sp_nodes.len()
@@ -264,7 +264,7 @@ impl PickGrid {
             return false;
         }
         self.scale_snapshot.iter().all(|&(idx, hb, gb)| {
-            let Some(n) = nodes.get(idx as usize) else { return false; };
+            let Some(n) = tree.get_node(idx as usize) else { return false; };
             scene.get(n.id, P_HOVER_SCALE).unwrap_or(1.0).to_bits() == hb
                 && scene.get(n.id, P_GROUP_SCALE).unwrap_or(1.0).to_bits() == gb
         })
@@ -400,9 +400,9 @@ impl RuntimeCore {
             let (meta, drawn) = if last_id == Some(id) {
                 (last_meta, last_drawn)
             } else {
-                let (m, d) = self.tree.node_index.get(&id).map_or(
+                let (m, d) = self.tree.slot_of_id(id).map_or(
                     ((u32::MAX, 0, 0), None),
-                    |&i| (self.bake_hit_entry_meta(i), self.paint.drawn.get(i).copied()),
+                    |i| (self.bake_hit_entry_meta(i), self.paint.drawn.get(i).copied()),
                 );
                 last_id = Some(id);
                 last_meta = m;
@@ -552,7 +552,7 @@ impl RuntimeCore {
 
     #[inline]
     fn pick_grid_stamp(&self, order: &[u32]) -> Option<PickGridStamp> {
-        let n = self.tree.nodes.len();
+        let n = self.tree.live_len();
         let sp_nodes = self.paint.spatial.nodes();
         (self.tree.built
             && self.paint.drawn.len() == n
@@ -580,7 +580,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     fn rebuild_pick_grid(&self, stamp: PickGridStamp, order: &[u32]) {
-        let n = self.tree.nodes.len();
+        let n = self.tree.live_len();
         let count = if order.is_empty() { n } else { order.len() };
         let has_any_data = if self.knows_no_el_data() {
             self.tree.exiting_slots()
@@ -595,7 +595,7 @@ impl RuntimeCore {
         let pg = slot.get_or_insert_with(|| Box::new(PickGrid::default()));
         pg.scale_snapshot.clear();
         if stamp.has_hover_scale || stamp.has_group_scale {
-            for (idx, node) in self.tree.nodes.iter().enumerate() {
+            for (idx, node) in self.tree.walk_nodes() {
                 if let Some(vc) = node.vis.cold.get()
                     && (vc.hover_scale.is_some() || vc.group_scale.is_some())
                     && let Ok(i32_idx) = u32::try_from(idx)
@@ -664,7 +664,7 @@ impl RuntimeCore {
     #[inline]
     fn ensure_pick_grid(&self, stamp: PickGridStamp, order: &[u32]) -> Ref<'_, Option<Box<PickGrid>>> {
         let b = self.hit.pick_grid.borrow();
-        if b.as_deref().is_some_and(|pg| pg.is_fresh(stamp, &self.tree.nodes, &self.scene, &self.paint.spatial)) {
+        if b.as_deref().is_some_and(|pg| pg.is_fresh(stamp, &self.tree, &self.scene, &self.paint.spatial)) {
             return b;
         }
         drop(b);
@@ -682,7 +682,7 @@ impl RuntimeCore {
         scope: Option<usize>,
     ) -> Option<Option<PackedPick>> {
         let order = self.paint.layer_paint_order();
-        let count = if order.is_empty() { self.tree.nodes.len() } else { order.len() };
+        let count = if order.is_empty() { self.tree.live_len() } else { order.len() };
         if (self.paint.spatial.is_active() && !self.paint.turn_scratch.is_empty()) || !self.should_use_grid(count, x, y) {
             return None;
         }
@@ -741,7 +741,7 @@ impl RuntimeCore {
         out: &mut Vec<usize>,
     ) -> bool {
         let order = self.paint.layer_paint_order();
-        let count = if order.is_empty() { self.tree.nodes.len() } else { order.len() };
+        let count = if order.is_empty() { self.tree.live_len() } else { order.len() };
         if (self.paint.spatial.is_active() && !self.paint.turn_scratch.is_empty()) || !self.should_use_grid(count, x, y) {
             return false;
         }

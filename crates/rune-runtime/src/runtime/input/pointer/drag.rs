@@ -207,9 +207,9 @@ impl RuntimeCore {
         let next = found.next()?;
         if found.next().is_some() { return None; }
         // Do not steal another element that was already live at `next.path` before this commit.
-        let already_live = self.tree.nodes.iter().enumerate()
-            .find(|(_, o)| o.id == next.id)
-            .is_some_and(|(oi, _)| !self.subtree_exiting(oi) && !self.subtree_unmounted(oi));
+        let already_live = self.tree
+            .find_slot(|o| o.id == next.id)
+            .is_some_and(|oi| !self.subtree_exiting(oi) && !self.subtree_unmounted(oi));
         (!already_live).then(|| next.path.to_string())
     }
 

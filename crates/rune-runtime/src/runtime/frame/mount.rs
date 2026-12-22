@@ -18,9 +18,8 @@ impl RuntimeCore {
     #[inline]
     fn is_node_id_live(&self, id: NodeId) -> bool {
         self.tree
-            .node_index
-            .get(&id)
-            .is_some_and(|&i| !self.subtree_exiting(i) && !self.subtree_unmounted(i))
+            .slot_of_id(id)
+            .is_some_and(|i| !self.subtree_exiting(i) && !self.subtree_unmounted(i))
     }
 
     /// Returns the sorted sparse `mount_nodes` / `unmount_nodes` slice for `0..present_len` and
@@ -28,7 +27,7 @@ impl RuntimeCore {
     /// full scan over `0..self.tree.nodes.len()`.
     #[inline]
     fn sparse_lifecycle_nodes(&self, unmount: bool) -> Option<(&[usize], usize)> {
-        let total_len = self.tree.nodes.len();
+        let total_len = self.tree.live_len();
         let present_len = self.commit.memo.present_len.min(total_len);
         let summary = &self.commit.apply_scratch.prev_summary;
         if !summary.matches(
@@ -46,17 +45,17 @@ impl RuntimeCore {
         };
         #[cfg(debug_assertions)]
         {
-            let expected = self.tree.nodes[..present_len]
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| {
-                    n.handlers.get().is_some_and(|h| {
-                        if unmount {
-                            h.on_unmount.is_some()
-                        } else {
-                            h.on_mount.is_some()
-                        }
-                    })
+            let expected = self.tree
+                .walk_nodes()
+                .filter(|&(i, n)| {
+                    i < present_len
+                        && n.handlers.get().is_some_and(|h| {
+                            if unmount {
+                                h.on_unmount.is_some()
+                            } else {
+                                h.on_mount.is_some()
+                            }
+                        })
                 })
                 .map(|(i, _)| i);
             debug_assert!(

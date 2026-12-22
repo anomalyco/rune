@@ -255,7 +255,7 @@ impl RuntimeCore {
             self.frame_step(app, 0.0, 0.0, 0.0);
         }
         let mut repaint = self.update_interaction(None);
-        for n in &self.tree.nodes {
+        for (_, n) in self.tree.walk_nodes() {
             for prop in [P_HOVER, P_GROUP_LIT, P_HOVER_SCALE, P_GROUP_SCALE] {
                 if let Some(target) = self.scene.store().target(n.id, prop)
                     && (self.scene.get(n.id, prop) != Some(target)

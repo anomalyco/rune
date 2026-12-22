@@ -57,9 +57,8 @@ impl RuntimeCore {
         horizontal: bool,
     ) -> crate::OverscrollBehavior {
         self.tree
-            .node_index
-            .get(&id)
-            .map_or(crate::OverscrollBehavior::Auto, |&i| {
+            .slot_of_id(id)
+            .map_or(crate::OverscrollBehavior::Auto, |i| {
                 self.node_overscroll(i, horizontal)
             })
     }
@@ -270,9 +269,8 @@ impl RuntimeCore {
             .wheel_vertical_run(now, ev.x, ev.y, ev.dy, ev.mods, false)
             .is_some_and(|id| {
                 self.tree
-                    .node_index
-                    .get(&id)
-                    .is_some_and(|&i| self.is_scroll_viewport(i, false))
+                    .slot_of_id(id)
+                    .is_some_and(|i| self.is_scroll_viewport(i, false))
             })
         {
             return None;
@@ -490,7 +488,7 @@ impl RuntimeCore {
         let id = self.scroll_in_chain(at, false, |_, st| {
             st.let_down && !st.pinned() && st.offset >= st.max - 0.5
         })?;
-        let &i = self.tree.node_index.get(&id)?;
+        let i = self.tree.slot_of_id(id)?;
         self.tree.node(i).scroll.is_some_and(|s| s.stick_bottom).then_some((id, i))
     }
 
@@ -505,7 +503,7 @@ impl RuntimeCore {
         start: crate::runtime::gesture_dispatch::WheelStart,
     ) -> bool {
         if let Some(id) = self.scroll_at_axis_from(x, y, false, start) {
-            let path = self.tree.node_index.get(&id).map(|&i| self.tree.node(i).path.as_str());
+            let path = self.tree.slot_of_id(id).map(|i| self.tree.node(i).path.as_str());
             if self.scroll.requests.has_reveal_for_viewport(id, path) {
                 return true;
             }
@@ -572,9 +570,8 @@ impl RuntimeCore {
             .wheel_vertical_run(now, x, y, dy, mods, phased)
             .filter(|id| {
                 self.tree
-                    .node_index
-                    .get(id)
-                    .is_some_and(|&i| self.is_scroll_viewport(i, false))
+                    .slot_of_id(*id)
+                    .is_some_and(|i| self.is_scroll_viewport(i, false))
             });
         let picked = held
             .map(|id| (id, true))
@@ -587,9 +584,8 @@ impl RuntimeCore {
         if !held { self.clear_blocked_wheel_snaps(x, y, false, start, Some(id), f64::from(dy), false); }
         let stick = self
             .tree
-            .node_index
-            .get(&id)
-            .and_then(|&i| self.tree.node(i).scroll)
+            .slot_of_id(id)
+            .and_then(|i| self.tree.node(i).scroll)
             .is_some_and(|s| s.stick_bottom);
         Some(WheelPick {
             now,
@@ -696,7 +692,7 @@ impl RuntimeCore {
         if offset_bad { st.offset = base; curve = scroll_wheel::WheelEase::still(base, curve_cfg); }
         let next = base - f64::from(dy);
         let raw_to = if next.is_finite() { next.clamp(0.0, max) } else { base };
-        let to = self.tree.node_index.get(&id).copied()
+        let to = self.tree.slot_of_id(id)
             .map_or(raw_to, |vi| self.snap_wheel_notch_target(vi, id, false, base, -f64::from(dy), max, ticks, now));
         let track_hand = self.tracks_hand_scroll_hover();
         let Some(st) = self.scroll.scrolls.get_mut(&id) else {

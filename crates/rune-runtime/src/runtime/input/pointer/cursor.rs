@@ -661,8 +661,8 @@ impl RuntimeCore {
         }
         if self.tree.has_disabled
             && self.tree.built
-            && self.paint.drawn.len() == self.tree.nodes.len()
-            && self.paint.inh_scratch.len() == self.tree.nodes.len()
+            && self.paint.drawn.len() == self.tree.live_len()
+            && self.paint.inh_scratch.len() == self.tree.live_len()
         {
             for i in self.tree.walk_present() {
                 if !self.is_disabled_control(i) || self.subtree_exiting(i) || !self.allowed(i) {

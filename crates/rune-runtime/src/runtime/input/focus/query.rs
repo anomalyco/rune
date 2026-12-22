@@ -9,8 +9,8 @@ use super::*;
 /// child of a non-dialog/non-listbox wrapper). Dialog (`"dialog"`, `"alertdialog"`) and select
 /// listbox (`"listbox"`) modals are never classified as menus even if they contain a `"menu"`
 /// child, and a separate nested modal child never reclassifies its enclosing modal.
-#[doc(hidden)] pub fn is_menu_modal_node(nodes: &[Node], i: usize) -> bool {
-    let Some(node) = nodes.get(i) else { return false };
+#[doc(hidden)] pub fn is_menu_modal_node(tree: &types::TreeState, i: usize) -> bool {
+    let Some(node) = tree.get_node(i) else { return false };
     let role = node.role();
     if role == "menu" {
         return true;
@@ -18,12 +18,12 @@ use super::*;
     if matches!(role, "dialog" | "alertdialog" | "listbox") {
         return false;
     }
-    (i.saturating_add(1)..nodes.len())
-        .take_while(|&j| nodes[j].parent().is_some_and(|p| p >= i))
+    (i.saturating_add(1)..tree.live_len())
+        .take_while(|&j| tree.contains_descendant(i, j))
         .any(|j| {
-            nodes[j].parent() == Some(i)
-                && nodes[j].role() == "menu"
-                && !nodes[j].handlers.get().is_some_and(|h| h.modal.is_some())
+            tree.parent_of(j) == Some(i)
+                && tree.node(j).role() == "menu"
+                && !tree.node(j).handlers.get().is_some_and(|h| h.modal.is_some())
         })
 }
 
@@ -298,8 +298,8 @@ impl focus_machine::KeyboardState {
 
     /// Input may reach node `i`: it's outside any `El::inert` subtree and not behind a modal.
     #[inline]
-    #[doc(hidden)] pub fn allowed(&self, nodes: &[Node], i: usize) -> bool {
-        nodes.get(i).is_some_and(|n| !n.inert()) && self.modal_member(i)
+    #[doc(hidden)] pub fn allowed(&self, tree: &types::TreeState, i: usize) -> bool {
+        tree.get_node(i).is_some_and(|n| !n.inert()) && self.modal_member(i)
     }
 }
 
@@ -308,11 +308,11 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn active_modal(&self) -> Option<usize> {
         self.kbd
             .active_modal()
-            .filter(|&i| i < self.tree.nodes.len())
+            .filter(|&i| i < self.tree.live_len())
     }
 
     #[doc(hidden)] pub fn active_modals(&self) -> Vec<usize> {
-        let len = self.tree.nodes.len();
+        let len = self.tree.live_len();
         self.kbd
             .modal_scope
             .as_ref()
@@ -345,7 +345,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn window_modal(&self) -> Option<usize> {
         self.kbd
             .window_modal()
-            .filter(|&i| i < self.tree.nodes.len())
+            .filter(|&i| i < self.tree.live_len())
     }
 
     #[inline]
@@ -367,7 +367,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn modal_containing(&self, i: usize) -> Option<usize> {
         self.kbd
             .modal_containing(i)
-            .filter(|&m| m < self.tree.nodes.len())
+            .filter(|&m| m < self.tree.live_len())
     }
 
     #[inline]
@@ -391,7 +391,7 @@ impl RuntimeCore {
         let scope = self.kbd.modal_scope.as_ref()?;
         let exempt = scope.exempt.as_deref().filter(|e| e.get(f).copied().unwrap_or(false))?;
         let is_exempt = |j: usize| exempt.get(j).copied().unwrap_or(false);
-        let (nodes, len) = (&self.tree.nodes, self.tree.nodes.len());
+        let (nodes, len) = (&self.tree.nodes, self.tree.live_len());
         let key_index = self.key_index_for(nodes);
         let (exiting, unmounted) = (|i: usize| self.subtree_exiting(i), |i: usize| self.subtree_unmounted(i));
         let (mut cur, mut hops) = (f, 0usize);
@@ -438,7 +438,7 @@ impl RuntimeCore {
         if self.focused_or_virtual_host_index().is_some() {
             self.focused_modal_layer().or_else(|| self.window_modal())
         } else {
-            let len = self.tree.nodes.len();
+            let len = self.tree.live_len();
             self.kbd.modal_scope.as_ref().and_then(|scope| {
                 scope
                     .layers
@@ -461,7 +461,7 @@ impl RuntimeCore {
 
     /// Whether node `i` is blocked by modal(s), all of which are menu modals.
     #[doc(hidden)] pub fn blocked_only_by_menu_modal(&self, i: usize) -> bool {
-        if i >= self.tree.nodes.len() {
+        if i >= self.tree.live_len() {
             return false;
         }
         let Some(scope) = self.kbd.modal_scope.as_ref() else {
@@ -498,7 +498,7 @@ impl RuntimeCore {
     /// Input may reach node `i`: it's outside any `El::inert` subtree and not behind a modal.
     #[inline]
     #[doc(hidden)] pub fn allowed(&self, i: usize) -> bool {
-        self.kbd.allowed(&self.tree.nodes, i)
+        self.kbd.allowed(&self.tree, i)
     }
 
     /// Whether press activation is disabled on node `i`: true when `i` or an ancestor is
@@ -670,13 +670,13 @@ impl RuntimeCore {
 
     #[inline]
     #[doc(hidden)] pub fn highlight_visible(&self, i: usize) -> bool {
-        self.kbd.highlight_visible(&self.tree.nodes, i)
+        self.kbd.highlight_visible(&self.tree, i)
     }
 
     /// Focus is on node `i` or inside it (CSS `:focus-within`), however it got there.
     #[inline]
     #[doc(hidden)] pub fn focus_within(&self, i: usize) -> bool {
-        self.kbd.focus_within(&self.tree.nodes, i)
+        self.kbd.focus_within(&self.tree, i)
     }
 
     /// The unfocused text field whose selection stays drawn while an in-window menu opened from

@@ -724,16 +724,15 @@ impl PointerState {
         self.long_press.cancel_if_inside(tree, id);
         let path = self.press.path()?;
         let i = tree.find_path(path, |_| true)?;
-        let nodes = &tree.nodes;
-        let inside = std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent())
-            .any(|p| nodes[p].id == id);
+        let inside = std::iter::successors(tree.parent_of(i), |&p| tree.parent_of(p))
+            .any(|p| tree.node(p).id == id);
         if inside
-            && nodes[i].handlers.on_drag.is_none()
+            && tree.node(i).handlers.on_drag.is_none()
             && let Some(held) = self.press.held_mut()
         {
             held.hit = held.hit.step(HitEvent::Cancel);
             self.hover_dirty = true;
-            return held.touch.then_some(nodes[i].id);
+            return held.touch.then_some(tree.node(i).id);
         }
         None
     }

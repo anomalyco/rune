@@ -36,8 +36,8 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub fn drop_hit_chain(&self, at: Option<(f32, f32)>) -> Vec<usize> {
         let ok = |id: NodeId| {
-            self.tree.node_index.get(&id).copied()
-                .filter(|&i| i < self.tree.nodes.len() && !self.subtree_exiting(i) && self.allowed(i))
+            self.tree.slot_of_id(id)
+                .filter(|&i| i < self.tree.live_len() && !self.subtree_exiting(i) && self.allowed(i))
         };
         let start = match at {
             None => None,
@@ -60,7 +60,7 @@ impl RuntimeCore {
             if self.allowed(i) && !self.subtree_exiting(i) { chain.push(i); }
             cur = self.tree.node(i).parent();
         }
-        if root < self.tree.nodes.len() && self.allowed(root) && !self.subtree_exiting(root) && !chain.contains(&root) {
+        if root < self.tree.live_len() && self.allowed(root) && !self.subtree_exiting(root) && !chain.contains(&root) {
             chain.push(root);
         }
         chain

@@ -425,13 +425,13 @@ impl RuntimeCore {
             }
             changed = true;
         }
-        active_tracks.retain(|&id| self.tree.node_index.get(&id).copied().is_some_and(|i| {
+        active_tracks.retain(|&id| self.tree.slot_of_id(id).is_some_and(|i| {
             let ex = self.subtree_exiting(i);
             retain_active_track(&mut self.scene, self.tree.node(i), self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i), ex, id, &mut changed)
         }));
         self.pointer.hover_hold.active_alone = if held {
             self.pointer.hover_hold.active_alone.filter(|&id| {
-                self.tree.node_index.get(&id).copied().is_some_and(|i| self.tree.node(i).vis.cold.get().is_some_and(|c| c.hover_alone) && !self.subtree_exiting(i) && self.allowed(i) && (next_alone == Some(id) || !self.hand_carries(i)))
+                self.tree.slot_of_id(id).is_some_and(|i| self.tree.node(i).vis.cold.get().is_some_and(|c| c.hover_alone) && !self.subtree_exiting(i) && self.allowed(i) && (next_alone == Some(id) || !self.hand_carries(i)))
             })
         } else if !self.pointer.hovers() { None } else { next_alone };
         self.pointer.hover_hold.active_tracks = active_tracks;

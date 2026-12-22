@@ -609,16 +609,12 @@ impl types::TreeState {
     #[inline(never)]
     fn find_path_dyn(&self, path: &str, keep: &dyn Fn(usize) -> bool) -> Option<usize> {
         let scan = || {
-            self.nodes
-                .iter()
-                .enumerate()
-                .position(|(i, n)| n.path == path && keep(i))
+            self.walk_nodes()
+                .find_map(|(i, n)| (n.path == path && keep(i)).then_some(i))
         };
-        let found = self.path_ids.get(path).and_then(|id| {
-            self.node_index
-                .get(id)
-                .copied()
-                .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == path) && keep(i))
+        let found = self.path_ids.get(path).and_then(|&id| {
+            self.slot_of_id(id)
+                .filter(|&i| self.get_node(i).is_some_and(|n| n.path == path) && keep(i))
                 .or_else(scan)
         });
         #[cfg(any(test, feature = "test-helpers"))]

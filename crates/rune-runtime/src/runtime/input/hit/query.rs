@@ -131,7 +131,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn hit_contains(&self, id: NodeId, r: [f32; 4], x: f32, y: f32) -> bool {
         if self.paint.turn_scratch.is_empty() && !self.paint.spatial.is_active() {
             return contains(r, x, y)
-                && self.tree.node_index.get(&id).is_none_or(|&i| self.slant_contains_node(i, x, y));
+                && self.tree.slot_of_id(id).is_none_or(|i| self.slant_contains_node(i, x, y));
         }
         self.hit_contains_turned(id, r, x, y)
     }
@@ -140,7 +140,7 @@ impl RuntimeCore {
     #[inline(never)]
     fn hit_contains_turned(&self, id: NodeId, r: [f32; 4], x: f32, y: f32) -> bool {
         if let Some(hit) = self.spatial_hit_contains(id, r, x, y) { return hit; }
-        let Some(&i) = self.tree.node_index.get(&id) else { return contains(r, x, y) };
+        let Some(i) = self.tree.slot_of_id(id) else { return contains(r, x, y) };
         let Some(t) = self.turn_of(i) else {
             return contains(r, x, y) && self.slant_contains_node(i, x, y);
         };
@@ -164,7 +164,7 @@ impl RuntimeCore {
         if self.paint.turn_scratch.is_empty() && !self.paint.spatial.is_active() {
             return r;
         }
-        let Some(&i) = self.tree.node_index.get(&id) else { return r };
+        let Some(i) = self.tree.slot_of_id(id) else { return r };
         if let Some(win) = self.spatial_rect_to_window(i, r) { return win; }
         let Some(t) = self.turn_of(i) else {
             return r;
@@ -283,7 +283,7 @@ impl RuntimeCore {
             let first = inputs.next()?;
             return inputs.next().is_none().then_some(first);
         }
-        let mut inputs = (0..self.tree.nodes.len()).filter(|&j| matches(j));
+        let mut inputs = (0..self.tree.live_len()).filter(|&j| matches(j));
         let first = inputs.next()?;
         inputs.next().is_none().then_some(first)
     }
@@ -504,8 +504,8 @@ impl RuntimeCore {
         let min_hit = hit_target.or(base_hit);
         if (!self.tree.has_disabled && (!self.tree.has_explicit_cursor || min_hit.is_none()))
             || !self.tree.built
-            || self.paint.drawn.len() != self.tree.nodes.len()
-            || self.paint.inh_scratch.len() != self.tree.nodes.len()
+            || self.paint.drawn.len() != self.tree.live_len()
+            || self.paint.inh_scratch.len() != self.tree.live_len()
         {
             return hit_target;
         }
@@ -521,7 +521,7 @@ impl RuntimeCore {
         if needs_rebuild {
             let mut cache = self.hit.disabled_cursor_cache.borrow_mut();
             cache.entries.clear();
-            let count = if order.is_empty() { self.tree.nodes.len() } else { order.len() };
+            let count = if order.is_empty() { self.tree.live_len() } else { order.len() };
             for k in 0..count {
                 let i = if order.is_empty() { k } else { order[k] as usize };
                 if self.tree.has_disabled && self.is_disabled_control(i) {

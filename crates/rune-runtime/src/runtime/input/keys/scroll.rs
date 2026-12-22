@@ -31,7 +31,7 @@ impl RuntimeCore {
         let pageable = |i: usize| self.pageable(i) && (!staged || self.under(i, crate::runtime::tooling_hooks::is_playground_stage));
         let around = |from: usize| std::iter::successors(Some(from), |&i| self.tree.node(i).parent()).find(|&i| pageable(i));
         let i = focused.and_then(around)
-            .or_else(|| self.pointer.pos.and_then(|(x, y)| self.scroll_at(x, y)).and_then(|id| self.tree.node_index.get(&id).copied()).and_then(around))
+            .or_else(|| self.pointer.pos.and_then(|(x, y)| self.scroll_at(x, y)).and_then(|id| self.tree.slot_of_id(id)).and_then(around))
             .or_else(|| self.tree.walk_present().find(|&i| pageable(i)));
         let Some(i) = i else { return false };
         let directional = matches!(ev.key, PageUp | PageDown);
