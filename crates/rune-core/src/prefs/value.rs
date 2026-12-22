@@ -325,20 +325,44 @@ impl<K: AsRef<str>, V: ToPrefsValue> ToPrefsValue for BTreeMap<K, V> {
     }
 }
 
-fn dedup_object_entries(entries: &[(String, Value)]) -> BTreeMap<&str, &Value> {
-    let mut last = BTreeMap::new();
-    for (k, v) in entries {
-        last.insert(k.as_str(), v);
+fn is_strictly_sorted(entries: &[(String, Value)]) -> bool {
+    entries.windows(2).all(|w| w[0].0 < w[1].0)
+}
+
+fn dedup_object_entries(entries: &[(String, Value)]) -> Vec<(&str, usize)> {
+    let mut indexed: Vec<(&str, usize)> = entries
+        .iter()
+        .enumerate()
+        .map(|(idx, (k, _))| (k.as_str(), idx))
+        .collect();
+    crate::sort::small_sort_unstable_by(&mut indexed, |a, b| {
+        a.0.cmp(b.0).then(a.1.cmp(&b.1)).is_lt()
+    });
+    let mut write = 0usize;
+    for read in 0..indexed.len() {
+        if write > 0 && indexed[write - 1].0 == indexed[read].0 {
+            indexed[write - 1] = indexed[read];
+        } else {
+            indexed[write] = indexed[read];
+            write += 1;
+        }
     }
-    last
+    indexed.truncate(write);
+    indexed
 }
 
 impl<V: FromPrefsValue> FromPrefsValue for BTreeMap<String, V> {
     fn from_prefs_value(value: &Value) -> Option<Self> {
         let entries = value.as_object()?;
         let mut out = BTreeMap::new();
-        for (k, v) in dedup_object_entries(entries) {
-            out.insert(k.to_owned(), V::from_prefs_value(v)?);
+        if is_strictly_sorted(entries) {
+            for (k, v) in entries {
+                out.insert(k.clone(), V::from_prefs_value(v)?);
+            }
+            return Some(out);
+        }
+        for (k, idx) in dedup_object_entries(entries) {
+            out.insert(k.to_owned(), V::from_prefs_value(&entries[idx].1)?);
         }
         Some(out)
     }
@@ -358,10 +382,17 @@ impl<K: AsRef<str>, V: ToPrefsValue, S> ToPrefsValue for HashMap<K, V, S> {
 impl<V: FromPrefsValue, S: BuildHasher + Default> FromPrefsValue for HashMap<String, V, S> {
     fn from_prefs_value(value: &Value) -> Option<Self> {
         let entries = value.as_object()?;
+        if is_strictly_sorted(entries) {
+            let mut out = HashMap::with_capacity_and_hasher(entries.len(), S::default());
+            for (k, v) in entries {
+                out.insert(k.clone(), V::from_prefs_value(v)?);
+            }
+            return Some(out);
+        }
         let deduped = dedup_object_entries(entries);
         let mut out = HashMap::with_capacity_and_hasher(deduped.len(), S::default());
-        for (k, v) in deduped {
-            out.insert(k.to_owned(), V::from_prefs_value(v)?);
+        for (k, idx) in deduped {
+            out.insert(k.to_owned(), V::from_prefs_value(&entries[idx].1)?);
         }
         Some(out)
     }
@@ -407,43 +438,99 @@ impl_prefs_tuple!(4, 0: T0, 1: T1, 2: T2, 3: T3);
 impl_prefs_tuple!(5, 0: T0, 1: T1, 2: T2, 3: T3, 4: T4);
 impl_prefs_tuple!(6, 0: T0, 1: T1, 2: T2, 3: T3, 4: T4, 5: T5);
 
-/// Parses a JSON object string into a sorted map (last matching key wins). Returns `None` when
-/// `text` is invalid JSON or its root is not an object.
-pub(super) fn parse_map_str(text: &str) -> Option<BTreeMap<String, Value>> {
-    let mut root = rune_json::parse_owned(text).ok()?;
-    let entries = std::mem::take(root.as_object_mut()?);
-    let mut map = BTreeMap::new();
-    for (k, v) in entries {
-        map.insert(k, v);
+/// Contiguous sorted, unique-key entry list backing [`Prefs`](super::Prefs).
+///
+/// Entries remain strictly ordered by key, so derived [`PartialEq`] matches key-value equality and
+/// serialization visits sorted keys directly without rebuilding a tree.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct PrefsEntries(Vec<(String, Value)>);
+
+impl PrefsEntries {
+    pub(super) const fn new() -> Self { Self(Vec::new()) }
+
+    pub(super) fn from_entries(mut entries: Vec<(String, Value)>) -> Self {
+        if is_strictly_sorted(&entries) {
+            return Self(entries);
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut write = 0usize;
+        for read in 0..entries.len() {
+            if write > 0 && entries[write - 1].0 == entries[read].0 {
+                entries.swap(write - 1, read);
+            } else {
+                if write != read {
+                    entries.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        entries.truncate(write);
+        Self(entries)
     }
-    Some(map)
+
+    pub(super) fn as_slice(&self) -> &[(String, Value)] { &self.0 }
+
+    #[cfg(any(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    pub(super) fn is_empty(&self) -> bool { self.0.is_empty() }
+
+    fn index_of(&self, key: &str) -> Result<usize, usize> {
+        self.0.binary_search_by(|(k, _)| k.as_str().cmp(key))
+    }
+
+    pub(super) fn get(&self, key: &str) -> Option<&Value> {
+        self.index_of(key).ok().map(|idx| &self.0[idx].1)
+    }
+
+    pub(super) fn contains_key(&self, key: &str) -> bool { self.index_of(key).is_ok() }
+
+    /// Inserts `value` under `key`, reusing the existing owned `String` key when overwriting.
+    pub(super) fn insert(&mut self, key: &str, value: Value) {
+        match self.index_of(key) {
+            Ok(idx) => self.0[idx].1 = value,
+            Err(idx) => self.0.insert(idx, (key.to_owned(), value)),
+        }
+    }
+
+    pub(super) fn remove(&mut self, key: &str) -> Option<Value> {
+        self.index_of(key).ok().map(|idx| self.0.remove(idx).1)
+    }
+
+    pub(super) fn clear(&mut self) { self.0.clear(); }
 }
 
-/// Parses UTF-8 JSON object bytes into a sorted map.
+/// Parses a JSON object string into sorted unique entries (last matching key wins). Returns `None`
+/// when `text` is invalid JSON or its root is not an object.
+pub(super) fn parse_map_str(text: &str) -> Option<PrefsEntries> {
+    let mut root = rune_json::parse_owned(text).ok()?;
+    let entries = std::mem::take(root.as_object_mut()?);
+    Some(PrefsEntries::from_entries(entries))
+}
+
+/// Parses UTF-8 JSON object bytes into sorted unique entries.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(super) fn parse_map_bytes(bytes: &[u8]) -> Option<BTreeMap<String, Value>> {
+pub(super) fn parse_map_bytes(bytes: &[u8]) -> Option<PrefsEntries> {
     let text = std::str::from_utf8(bytes).ok()?;
     parse_map_str(text)
 }
 
 /// Serializes `values` as a compact JSON object in sorted key order.
-pub(super) fn write_map_compact(values: &BTreeMap<String, Value>) -> Result<String, PrefsError> {
+pub(super) fn write_map_compact(values: &PrefsEntries) -> Result<String, PrefsError> {
     let mut out = String::new();
-    write_map(JsonWriter::compact(&mut out), values)?;
+    write_map(JsonWriter::compact(&mut out), values.as_slice())?;
     Ok(out)
 }
 
 /// Serializes `values` as a pretty-printed UTF-8 JSON object in sorted key order.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(super) fn write_map_pretty(values: &BTreeMap<String, Value>) -> Result<Vec<u8>, PrefsError> {
+pub(super) fn write_map_pretty(values: &PrefsEntries) -> Result<Vec<u8>, PrefsError> {
     let mut out = Vec::new();
-    write_map(JsonWriter::pretty(&mut out), values)?;
+    write_map(JsonWriter::pretty(&mut out), values.as_slice())?;
     Ok(out)
 }
 
 fn write_map<S: JsonSink>(
     mut writer: JsonWriter<'_, S>,
-    values: &BTreeMap<String, Value>,
+    values: &[(String, Value)],
 ) -> Result<(), PrefsError> {
     let map_err = |e: JsonError| PrefsError::Serialize(e.to_string());
     writer.begin_object().map_err(map_err)?;
