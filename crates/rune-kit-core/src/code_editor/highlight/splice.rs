@@ -2,9 +2,10 @@
 //!
 //! - When `delta == 0` and the dirty slice matches `mid`, returns the existing `SharedSpans`
 //!   untouched (`0` allocations, `0` writes).
-//! - For unweighted `ColorShared`: when uniquely owned (`Rc::strong_count == 1`) and span count is
-//!   unchanged (`mid.len() == suf_i - pre`), mutates `Rc<[ColorSpan]>` in place via `Rc::get_mut`
-//!   (`0` allocations); otherwise updates a persistent `SpliceBuf` and publishes a CoW `Rc`.
+//! - For unweighted `ColorSharedVec(Rc<Vec<ColorSpan>>)`: when uniquely owned (`Rc::strong_count == 1`),
+//!   splices in place via `try_splice_color_in_place` even when adding or removing spans (verifying
+//!   only `mid` and boundary neighbors in `O(|mid|)`); legacy `ColorShared` keeps its equal-count
+//!   in-place path; shared handles update a persistent `SpliceBuf` and publish a CoW `ColorSharedVec`.
 //! - For weighted `SharedCertifiedVec(Rc<CertifiedSpans>)`: when uniquely owned, splices the inner
 //!   `Vec<Span>` directly in place via `try_splice_certified_in_place` even when adding or removing
 //!   spans (`0` `CertifiedSpans` clones, `0` `Rc` reallocations); when shared, performs a single CoW
@@ -195,7 +196,7 @@ pub(super) fn collect_range_spans(
         let end_b = decode_session_lines(session, lines, start_byte, include_pending, &mut line_hl, |hl, off| {
             theme.append_color_spans(hl, off, &mut out);
         });
-        (SharedSpans::from_color_shared(out.into()), end_b)
+        (SharedSpans::from_color_vec(out), end_b)
     } else {
         let mut out = CertifiedSpans::new();
         let end_b = decode_session_lines(session, lines, start_byte, include_pending, &mut line_hl, |hl, off| {
@@ -278,18 +279,25 @@ fn splice_session_lines_inner(
         if unchanged {
             return SpliceOutcome { spans: old.clone(), end_byte: eb, mutated_in_place: false, keep_buf: true };
         }
-        // Zero-allocation in-place mutation when uniquely owned and span count is unchanged.
-        if can_shift_in_place
-            && old.try_edit_color_in_place(|slice| {
-                slice[pre..suf_i].copy_from_slice(mid);
-                if delta != 0 {
-                    for sp in &mut slice[suf_i..] {
-                        sp.start = (sp.start as isize + delta) as u32;
-                        sp.end = (sp.end as isize + delta) as u32;
-                    }
-                }
-            })
-        {
+        // Zero-clone in-place splice on uniquely owned `ColorSharedVec` (equal, growing, or
+        // shrinking span counts, certified in `O(|mid|)`), or equal-count edit on `ColorShared`.
+        let in_place = match old.try_splice_color_in_place(pre..suf_i, mid, delta) {
+            Ok(true) => true,
+            Ok(false) => {
+                can_shift_in_place
+                    && old.try_edit_color_in_place(|slice| {
+                        slice[pre..suf_i].copy_from_slice(mid);
+                        if delta != 0 {
+                            for sp in &mut slice[suf_i..] {
+                                sp.start = (sp.start as isize + delta) as u32;
+                                sp.end = (sp.end as isize + delta) as u32;
+                            }
+                        }
+                    })
+            }
+            Err(()) => false,
+        };
+        if in_place {
             return SpliceOutcome {
                 spans: std::mem::take(old),
                 end_byte: eb,
@@ -326,7 +334,7 @@ fn splice_session_lines_inner(
         let spans = if v.is_empty() {
             SharedSpans::EMPTY
         } else {
-            SharedSpans::from_color_shared(Rc::from(v.as_slice()))
+            SharedSpans::from_color_vec(v.clone())
         };
         SpliceOutcome { spans, end_byte: eb, mutated_in_place: false, keep_buf: true }
     } else {

@@ -9,7 +9,7 @@ use rune_highlights::{Lang, Token};
 use super::{
     CachedStream, MAX_LAST, MAX_STREAMS, STREAM_BUFFER_MIN_CAP, STREAM_CACHE_BYTES, push_highlights,
 };
-#[cfg(any(feature = "markdown", test))]
+#[cfg(test)]
 use crate::syntax::ThemedSpans;
 use crate::syntax::{Highlight, MAX_TOKENS, SYNTAX_GAUGE, SyntaxTheme, VerifiedSyntaxStream, rest_syntax_cache};
 
@@ -448,10 +448,33 @@ impl Lexers {
         theme.color_spans_shared(&hl, offset)
     }
 
+    /// Converts a live, still-growing code prefix into certified [`rune::SharedSpans`] in a single
+    /// lookup, reusing `ColorSharedVec` / `SharedCertifiedVec` backing without per-delta
+    /// `Rc<[ColorSpan]>` reallocation or downstream re-verification on hits.
+    #[cfg(feature = "markdown")]
+    pub(in crate::syntax) fn shared_spans_streaming(
+        &mut self,
+        lang: Lang,
+        code: &str,
+        theme: &SyntaxTheme,
+        offset: usize,
+        verified: Option<VerifiedSyntaxStream>,
+    ) -> rune::SharedSpans {
+        if let Some(out) = self.with_multiline_stream(lang, code, verified, |s| s.shared_spans(theme, offset)) {
+            return out;
+        }
+        let hl = self.highlights_streaming_rc(lang, code);
+        if theme.has_weights_in(&hl) {
+            rune::SharedSpans::from_certified_rc(Rc::new(theme.certified_spans(&hl, offset)))
+        } else {
+            rune::SharedSpans::from_color_vec(theme.color_spans(&hl, offset))
+        }
+    }
+
     /// Converts a live, still-growing code prefix into [`ThemedSpans`] in a single lookup,
     /// returning compact `Color` spans when no emitted token sets a font weight and shared `Full`
     /// spans otherwise without cloning `Vec<Span>` across unchanged mid-line tokens.
-    #[cfg(any(feature = "markdown", test))]
+    #[cfg(test)]
     pub(in crate::syntax) fn themed_spans_streaming(
         &mut self,
         lang: Lang,
