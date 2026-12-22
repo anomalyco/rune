@@ -471,3 +471,180 @@ fn cluster_ends_and_multi_cell_duplicate_labels_route_consistently() {
     let r1 = ctx.route(1, false, [0.0, 0.0]);
     assert!(r1.curve.len() >= 2 && r1.curve.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
 }
+
+const NO_CHAIN: &[usize] = &[];
+
+fn run_order_case(
+    ranks_of: &[usize],
+    edges: &[(usize, usize)],
+    n_real: usize,
+    ranks: usize,
+    chains: &[&[usize]],
+    parents: &[Option<usize>],
+    turned: bool,
+    held: Option<&Memo>,
+) -> (crate::layout::order::FlatLayers, usize) {
+    let nodes: Vec<LNode> = ranks_of
+        .iter()
+        .enumerate()
+        .map(|(v, &rank)| LNode {
+            kind: Kind::Real(v),
+            rank,
+            size: [60.0, 30.0],
+            cluster: chains[v].last().copied(),
+        })
+        .collect();
+    let preds = Csr::build(ranks_of.len(), |w| {
+        for &(u, v) in edges {
+            w.push(v, u);
+        }
+    });
+    let succs = Csr::build(ranks_of.len(), |w| {
+        for &(u, v) in edges {
+            w.push(u, v);
+        }
+    });
+    let lg = LGraph { nodes: &nodes, preds: &preds, succs: &succs };
+    let layers = order_layers(lg, n_real, ranks, chains, parents, turned, held);
+    let x = crate::layout::order::crossings(&layers, &succs);
+    (layers, x)
+}
+
+#[test]
+fn order_layers_converges_on_nonplanar_and_oscillating_graphs() {
+    let k33_edges: Vec<(usize, usize)> = (0..3).flat_map(|u| (3..6).map(move |v| (u, v))).collect();
+    let (k33, k33_x) = run_order_case(&[0, 0, 0, 1, 1, 1], &k33_edges, 6, 2, &[NO_CHAIN; 6], &[], false, None);
+    assert_eq!(k33.offs, [0, 3, 6]);
+    assert_eq!(k33.nodes, [0, 1, 2, 3, 4, 5]);
+    assert_eq!(k33_x, 9);
+
+    let mut k5_ranks = vec![0, 1, 2, 3, 4];
+    let mut k5_edges = Vec::new();
+    for u in 0usize..5 {
+        for v in (u + 1)..5 {
+            let mut cur = u;
+            for r in (u + 1)..v {
+                let d = k5_ranks.len();
+                k5_ranks.push(r);
+                k5_edges.push((cur, d));
+                cur = d;
+            }
+            k5_edges.push((cur, v));
+        }
+    }
+    let k5_chains = vec![NO_CHAIN; k5_ranks.len()];
+    let (k5, k5_x) = run_order_case(&k5_ranks, &k5_edges, 5, 5, &k5_chains, &[], false, None);
+    assert_eq!(k5.offs, [0, 1, 5, 10, 14, 15]);
+    assert_eq!(k5.nodes, [0, 1, 6, 5, 8, 12, 11, 7, 2, 9, 13, 3, 14, 10, 4]);
+    assert_eq!(k5_x, 1);
+
+    // Period-2 oscillation across adjacent layers: S0 (5) -> S1 (3) -> S0 (5); must retain S1.
+    let p2_edges = [(0, 3), (0, 4), (0, 5), (1, 3), (1, 4), (1, 5), (2, 4), (3, 6), (4, 6)];
+    let (p2, p2_x) = run_order_case(&[0, 0, 0, 1, 1, 1, 2], &p2_edges, 7, 3, &[NO_CHAIN; 7], &[], false, None);
+    assert_eq!(p2.offs, [0, 3, 6, 7]);
+    assert_eq!(p2.nodes, [0, 1, 2, 3, 5, 4, 6]);
+    assert_eq!(p2_x, 3);
+
+    // Bipartite fixed point of the downward sweep (4 crossings) improved by the upward sweep (2).
+    let up_edges = [(0, 3), (0, 4), (1, 4), (1, 5), (2, 3), (2, 4), (2, 5)];
+    let (up, up_x) = run_order_case(&[0, 0, 0, 1, 1, 1], &up_edges, 6, 2, &[NO_CHAIN; 6], &[], false, None);
+    assert_eq!(up.offs, [0, 3, 6]);
+    assert_eq!(up.nodes, [0, 2, 1, 3, 4, 5]);
+    assert_eq!(up_x, 2);
+}
+
+#[test]
+fn order_layers_preserves_nested_clusters_turned_held_and_edge_shapes() {
+    // Nested cluster 2 inside 0 with sibling 1; align_clusters restores cluster order mid-sweep.
+    let cl_edges = [
+        (0, 3), (0, 4), (0, 5), (1, 3), (1, 5), (2, 3), (2, 4), (2, 5),
+        (3, 6), (3, 7), (3, 8), (4, 6), (5, 6),
+    ];
+    let cl_chains: [&[usize]; 9] = [&[0, 2], &[0], &[1], &[0, 2], &[1], &[], &[0], &[0, 2], &[1]];
+    let parents = [None, None, Some(0)];
+    let (cl, cl_x) = run_order_case(&[0, 0, 0, 1, 1, 1, 2, 2, 2], &cl_edges, 9, 3, &cl_chains, &parents, false, None);
+    assert_eq!(cl.offs, [0, 3, 6, 9]);
+    assert_eq!(cl.nodes, [0, 1, 2, 3, 4, 5, 7, 6, 8]);
+    assert_eq!(cl_x, 9);
+
+    let (cl_t, cl_tx) = run_order_case(&[0, 0, 0, 1, 1, 1, 2, 2, 2], &cl_edges, 9, 3, &cl_chains, &parents, true, None);
+    assert_eq!(cl_t.nodes, [2, 1, 0, 5, 4, 3, 8, 6, 7]);
+    assert_eq!(cl_tx, 9);
+
+    let mut held_edges: Vec<(usize, usize)> = (0..3).flat_map(|u| (3..6).map(move |v| (u, v))).collect();
+    held_edges.push((6, 3));
+    let memo = Memo {
+        along: vec![Some(30.0), Some(10.0), Some(20.0), None, Some(5.0), Some(1.0), Some(-999.0)],
+        ..Memo::default()
+    };
+    let (held, held_x) = run_order_case(&[0, 0, 0, 1, 1, 1, 0], &held_edges, 6, 2, &[NO_CHAIN; 7], &[], false, Some(&memo));
+    assert_eq!(held.offs, [0, 4, 7]);
+    assert_eq!(held.nodes, [1, 2, 0, 6, 5, 4, 3]);
+    assert_eq!(held_x, 9);
+
+    let (empty, empty_x) = run_order_case(&[], &[], 0, 0, &[], &[], true, Some(&memo));
+    assert!(empty.nodes.is_empty() && empty.offs.is_empty() && empty_x == 0);
+    let (one, one_x) = run_order_case(&[0, 0, 0], &[], 3, 1, &[NO_CHAIN; 3], &[], false, None);
+    assert_eq!((one.nodes.as_slice(), one.offs.as_slice(), one_x), (&[0, 1, 2][..], &[0, 3][..], 0));
+    let (one_c, one_cx) = run_order_case(&[0, 0, 0, 0], &[(0, 1), (0, 3), (1, 2)], 4, 1, &[NO_CHAIN; 4], &[], false, None);
+    assert_eq!((one_c.nodes.as_slice(), one_c.offs.as_slice(), one_cx), (&[0, 1, 2, 3][..], &[0, 4][..], 1));
+}
+
+#[test]
+fn order_layers_wide_ties_and_packed_fenwick_match_pairwise() {
+    let mut ranks = vec![0usize; 6];
+    ranks.resize(42, 1);
+    let mut edges = Vec::new();
+    for j in 0usize..36 {
+        edges.push((5 - (j % 6), 6 + j));
+        if j.is_multiple_of(3) {
+            edges.push((j % 6, 6 + j));
+        }
+    }
+    let chains = vec![NO_CHAIN; 42];
+    let (wide, wide_x) = run_order_case(&ranks, &edges, 42, 2, &chains, &[], false, None);
+    assert_eq!(wide.offs, [0, 6, 42]);
+    assert_eq!(
+        wide.nodes,
+        [
+            0, 1, 5, 2, 3, 4,
+            11, 17, 23, 29, 35, 41, 10, 16, 22, 28, 34, 40, 6, 12, 18, 24, 30, 36,
+            9, 15, 21, 27, 33, 39, 8, 14, 20, 26, 32, 38, 7, 13, 19, 25, 31, 37,
+        ]
+    );
+    assert_eq!(wide_x, 66);
+
+    // Exact boundary across the 32-edge pairwise/Fenwick cutoff plus multi-layer permuted ranks.
+    let perm: Vec<usize> = (0usize..24).map(|i| (i * 5 + 3) % 24).collect();
+    let layers = crate::layout::order::FlatLayers { nodes: perm.clone(), offs: vec![0, 8, 16, 24] };
+    let pos = positions(&layers, 24);
+    for count in [32usize, 33, 48] {
+        let mut pairs = Vec::new();
+        for r in 0usize..2 {
+            for i in 0..count {
+                let u = perm[r * 8 + (i * 3 + r) % 8];
+                let v = perm[(r + 1) * 8 + (i * 5 + r * 2 + 1) % 8];
+                pairs.push((u, v));
+            }
+        }
+        let succs = Csr::build(24, |w| {
+            for &(u, v) in &pairs {
+                w.push(u, v);
+            }
+        });
+        let mut naive = 0usize;
+        for chunk in pairs.chunks(count) {
+            for (i, &(u0, v0)) in chunk.iter().enumerate() {
+                let (au, av) = (pos[u0], pos[v0]);
+                for &(u1, v1) in &chunk[(i + 1)..] {
+                    let (bu, bv) = (pos[u1], pos[v1]);
+                    if (au < bu && av > bv) || (au > bu && av < bv) {
+                        naive += 1;
+                    }
+                }
+            }
+        }
+        assert!(naive > 0);
+        assert_eq!(crate::layout::order::crossings(&layers, &succs), naive);
+    }
+}

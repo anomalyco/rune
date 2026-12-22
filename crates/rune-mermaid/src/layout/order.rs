@@ -60,6 +60,7 @@ struct OrderScratch {
     work: Vec<(usize, f32)>,
     item_group: Vec<u32>,
     groups: Vec<Group>,
+    flat: Vec<u64>,
     cluster_slot: Vec<u32>,
     slots: Vec<u32>,
     held: Vec<HeldGroup>,
@@ -169,9 +170,12 @@ pub(super) fn order_layers(
     let mut best_x = crossings_with(&layers, graph.succs, &mut pos, &mut edges, &mut bit);
     if best_x > 0 {
         let mut best = layers.nodes.clone();
-        for it in 0..16 {
-            let down = it % 2 == 0;
-            fill_positions(&layers, &mut pos);
+        let mut prev_cycle = layers.nodes.clone();
+        // `crossings_with` above and at the end of every sweep refills `pos` for the current
+        // `layers`. Each down/up sweep depends only on `layers.nodes`, so returning to
+        // `prev_cycle` after a full `(down, up)` pair repeats only states already scored.
+        for it in 0u8..16 {
+            let down = it & 1 == 0;
             for step in 0..ranks.saturating_sub(1) {
                 let r = if down { step + 1 } else { ranks - 2 - step };
                 let layer = &mut layers[r];
@@ -201,6 +205,12 @@ pub(super) fn order_layers(
                 if best_x == 0 {
                     break;
                 }
+            }
+            if !down {
+                if layers.nodes == prev_cycle {
+                    break;
+                }
+                prev_cycle.copy_from_slice(&layers.nodes);
             }
         }
         layers.nodes = best;
@@ -279,7 +289,8 @@ impl OrderScratch {
             items: Vec::with_capacity(cap),
             work: Vec::with_capacity(cluster_cap),
             item_group: Vec::with_capacity(cluster_cap),
-            groups: Vec::with_capacity(cap),
+            groups: Vec::with_capacity(cluster_cap),
+            flat: Vec::new(),
             cluster_slot: vec![NO_CLUSTER; clusters],
             slots: Vec::new(),
             held: Vec::new(),
@@ -312,19 +323,27 @@ impl OrderScratch {
             return;
         }
         if self.cluster_slot.is_empty() {
-            self.groups.clear();
-            self.groups.extend(self.items[..len].iter().enumerate().map(|(i, &(_, key))| Group {
-                key,
-                ord: i as u32,
-                cluster: NO_CLUSTER,
-                start: i as u32,
-                len: 1,
-            }));
-            crate::sort::small_sort_unstable_by(&mut self.groups, |a, b| {
-                a.key.total_cmp(&b.key).then_with(|| a.ord.cmp(&b.ord)).is_lt()
-            });
-            for (dst, g) in layer.iter_mut().zip(&self.groups) {
-                *dst = self.items[g.start as usize].0;
+            debug_assert!(len <= u32::MAX as usize);
+            let items = &self.items[..len];
+            if items.is_sorted_by_key(|&(_, key)| crate::sort::f32_sort_key(key)) {
+                for (dst, &(v, _)) in layer.iter_mut().zip(items) {
+                    *dst = v;
+                }
+                return;
+            }
+            let mut inline = [0u64; 32];
+            let keys = if len <= inline.len() {
+                &mut inline[..len]
+            } else {
+                self.flat.resize(len, 0);
+                &mut self.flat[..len]
+            };
+            for (i, (slot, &(_, key))) in keys.iter_mut().zip(items).enumerate() {
+                *slot = (u64::from(crate::sort::f32_sort_key(key)) << 32) | (i as u64);
+            }
+            crate::sort::sort_u64(keys);
+            for (dst, &packed) in layer.iter_mut().zip(keys.iter()) {
+                *dst = items[(packed & 0xFFFF_FFFF) as usize].0;
             }
             return;
         }
@@ -535,42 +554,53 @@ pub(super) fn crossings(layers: &FlatLayers, succs: &Csr<usize>) -> usize {
     crossings_with(layers, succs, &mut pos, &mut Vec::new(), &mut Vec::new())
 }
 
-/// [`crossings`] into caller scratch: `pos` (one slot per node, refilled with each node's
-/// place in `layers`), `edges` and `bit`, so the sweeps' repeated counts reuse three buffers
+/// [`crossings`] into caller scratch: `pos` (one slot per node, unconditionally refilled with
+/// each node's place in `layers` before scanning, relied on by [`order_layers`]), `edges` (packed
+/// as `(pos[u] << 32) | pos[v]`), and `bit`, so the sweeps' repeated counts reuse three buffers
 /// instead of allocating them on every call.
 fn crossings_with(
     layers: &FlatLayers,
     succs: &Csr<usize>,
     pos: &mut [usize],
-    edges: &mut Vec<(usize, usize)>,
+    edges: &mut Vec<u64>,
     bit: &mut Vec<usize>,
 ) -> usize {
+    debug_assert!(pos.len() <= u32::MAX as usize);
     fill_positions(layers, pos);
     let mut total = 0;
     for layer in layers.iter() {
         edges.clear();
         for &v in layer {
+            let pv = (pos[v] as u64) << 32;
             for &w in &succs[v] {
-                edges.push((pos[v], pos[w]));
+                edges.push(pv | (pos[w] as u64));
             }
         }
         if edges.len() <= 32 {
-            for (i, a) in edges.iter().enumerate() {
-                for b in &edges[i + 1..] {
-                    if (a.0 < b.0 && a.1 > b.1) || (a.0 > b.0 && a.1 < b.1) {
+            for (i, &a) in edges.iter().enumerate() {
+                let (au, av) = (a >> 32, a & 0xFFFF_FFFF);
+                for &b in &edges[i + 1..] {
+                    let (bu, bv) = (b >> 32, b & 0xFFFF_FFFF);
+                    if (au < bu && av > bv) || (au > bu && av < bv) {
                         total += 1;
                     }
                 }
             }
             continue;
         }
-        // Barth-Junger-Mutzel inversion count over (u, v) sorted ascending: edges with the same u
-        // appear in non-decreasing v order, so they never count as crossing each other.
-        crate::sort::small_sort_unstable_by(edges, |a, b| a < b);
-        let m = edges.iter().map(|e| e.1).max().unwrap_or(0) + 1;
+        // Barth-Junger-Mutzel inversion count over packed `(u, v)` sorted ascending: edges with
+        // the same `u` appear in non-decreasing `v` order, so they never count as crossing.
+        crate::sort::sort_u64(edges);
+        let m = edges
+            .iter()
+            .map(|&e| (e & 0xFFFF_FFFF) as usize)
+            .max()
+            .unwrap_or(0)
+            + 1;
         bit.clear();
         bit.resize(m + 1, 0);
-        for (seen, &(_, y)) in edges.iter().enumerate() {
+        for (seen, &e) in edges.iter().enumerate() {
+            let y = (e & 0xFFFF_FFFF) as usize;
             let mut le = 0usize;
             let mut idx = y + 1;
             while idx > 0 {
