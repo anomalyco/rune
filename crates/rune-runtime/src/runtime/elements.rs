@@ -343,7 +343,7 @@ impl RuntimeCore {
                             inert: !self.allowed(i) || exiting,
                             disabled,
                             exiting,
-                            flying: flying_idx.contains(n.id) || (!self.reduced_motion && flight.is_some()),
+                            flying: !self.reduced_motion && (flying_idx.contains(n.id) || flight.is_some()),
                             path: n.path.to_string(),
                             key: n.key.as_deref().map(str::to_owned),
                             test_id: n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned),

@@ -36,8 +36,9 @@ pub struct ElementInfo {
     /// as gone; it stays listed so tools can watch the exit.
     pub exiting: bool,
     /// Airborne destination of an active [`El::matched`](crate::El::matched), [`Tx::launch`](crate::Tx::launch),
-    /// or [`Tx::fly_text`](crate::Tx::fly_text) flight (or a synthetic `flight-source/<target>` entry);
-    /// `false` at rest, once landed, or on destinations under Reduce Motion.
+    /// or [`Tx::fly_text`](crate::Tx::fly_text) flight (or a synthetic `flight-source/<target>` entry,
+    /// which retains `flying = true` while present); `false` at rest, once landed, or on destinations
+    /// under Reduce Motion.
     pub flying: bool,
     pub path: String,
     pub key: Option<String>,

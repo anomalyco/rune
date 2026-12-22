@@ -835,14 +835,13 @@ fn element_info_flying_tracks_matched_launch_and_text_flights() {
             tx.fly_text("src", "body");
         });
         let mut airborne = 0usize;
-        let mut saw_synthetic_flying = false;
         let mut saw_synthetic = false;
         for _ in 0..300 {
             rt.frame(1.0 / 120.0);
             if flying_of(&rt, "body") { airborne += 1; }
             if let Some(src) = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("flight-source/body")) {
                 saw_synthetic = true;
-                saw_synthetic_flying |= src.flying;
+                assert!(src.flying, "fly_text (reduced={reduced}) synthetic flight-source/<key> retains flying=true");
             }
         }
         assert!(saw_synthetic, "fly_text (reduced={reduced}) should run its source entry");
@@ -850,12 +849,45 @@ fn element_info_flying_tracks_matched_launch_and_text_flights() {
             assert_eq!(airborne, 0, "fly_text destination must not report flying under reduced motion");
         } else {
             assert!(airborne > 5, "fly_text destination must report flying while airborne (got {airborne})");
-            assert!(saw_synthetic_flying, "fly_text synthetic flight-source/<key> must keep flying=true");
         }
         assert!(!flying_of(&rt, "body"), "fly_text (reduced={reduced}) clears flying at rest");
         assert!(
             !rt.elements().iter().any(|e| e.key.as_deref() == Some("flight-source/body")),
             "fly_text (reduced={reduced}) removes synthetic entry after landing"
         );
+    }
+
+    // Toggling Reduce Motion on mid-flight immediately clears `flying` on airborne destinations.
+    {
+        let mut rt = Runtime::new(
+            MatchedState { zoomed: false, in_place: false },
+            matched_view,
+            (300.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, _| s.zoomed = true);
+        for _ in 0..5 { rt.frame(1.0 / 120.0); }
+        assert!(flying_of(&rt, "tile"), "matched tile must be flying before toggling reduced motion");
+        rt.set_system_reduced_motion(true);
+        for _ in 0..10 {
+            rt.frame(1.0 / 120.0);
+            assert!(!flying_of(&rt, "tile"), "matched tile must stop reporting flying once reduced motion is enabled");
+        }
+    }
+    {
+        let mut rt = Runtime::new(false, send_view, (320.0, 260.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|sent, tx| {
+            *sent = true;
+            tx.launch("src", "dst");
+        });
+        for _ in 0..5 { rt.frame(1.0 / 120.0); }
+        assert!(flying_of(&rt, "dst"), "launched dst must be flying before toggling reduced motion");
+        rt.set_system_reduced_motion(true);
+        for _ in 0..10 {
+            rt.frame(1.0 / 120.0);
+            assert!(!flying_of(&rt, "dst"), "launched dst must stop reporting flying once reduced motion is enabled");
+        }
     }
 }
