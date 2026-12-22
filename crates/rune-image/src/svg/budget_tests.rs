@@ -322,20 +322,53 @@ fn rejects_css_descendant_backtracking_and_long_selector_chains() {
     let err = svg_rgba(svg.as_bytes(), 8).expect_err("many descendant combinators");
     assert!(err.0.contains(&MAX_CSS_DESCENDANT_COMBINATORS.to_string()), "{err}");
 
-    // 2. Low combinator count (k=3 <= 8) on deep tree (depth=300): C(300,3) = 4.45M > budget.
+    // 2. Low combinator count (k=3) on deep tree (depth=300): failure-memoized matching (#11811)
+    //    evaluates this in O(|parts| * depth) (~135k work) instead of C(300,3) backtracking, so the
+    //    valid SVG renders with its default black fill (unmatched `z`).
     let g300 = format!("{}{}{}", "<g>".repeat(300), "<rect width=\"4\" height=\"4\"/>", "</g>".repeat(300));
     let low_k = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><style>z g g g {{ fill: #f00; }}</style>{g300}</svg>"##
     );
-    let err = svg_rgba(low_k.as_bytes(), 8).expect_err("k=3 depth=300 backtracking");
-    assert!(err.0.contains(&MAX_CSS_MATCH_BUDGET.to_string()), "{err}");
+    let (w, h, px) = svg_rgba(low_k.as_bytes(), 8).expect("k=3 depth=300 memoized matching");
+    assert_eq!((w, h), (8, 8));
+    assert_eq!(pixel_at(&px, w, 0, 0), [0, 0, 0, 255]);
 
-    // 3. Moderate combinator count (k=7) on depth=30: C(30,7) = 2M * 8 > budget.
+    // 2b. Maximum allowed descendant chain (k=6 == MAX_CSS_DESCENDANT_COMBINATORS) on depth=40 also
+    //     completes in polynomial work (~4.4k vs C(41,7) unmemoized) without matching `z`.
+    let max_k_chain = " g".repeat(MAX_CSS_DESCENDANT_COMBINATORS);
+    let g40 = format!("{}{}{}", "<g>".repeat(40), "<rect width=\"4\" height=\"4\"/>", "</g>".repeat(40));
+    let max_k = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><style>z{max_k_chain} {{ fill: #f00; }}</style>{g40}</svg>"##
+    );
+    let (w, h, px) = svg_rgba(max_k.as_bytes(), 8).expect("k=6 depth=40 memoized matching");
+    assert_eq!((w, h), (8, 8));
+    assert_eq!(pixel_at(&px, w, 0, 0), [0, 0, 0, 255]);
+
+    // 3. Moderate combinator count (k=7) exceeds MAX_CSS_DESCENDANT_COMBINATORS (6) at parse time.
     let g30 = format!("{}{}{}", "<g>".repeat(30), "<rect width=\"4\" height=\"4\"/>", "</g>".repeat(30));
     let mod_k = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><style>z g g g g g g g {{ fill: #f00; }}</style>{g30}</svg>"##
     );
-    assert!(svg_rgba(mod_k.as_bytes(), 8).is_err(), "k=7 depth=30 backtracking must fail");
+    let err = svg_rgba(mod_k.as_bytes(), 8).expect_err("k=7 descendant chain exceeds cap");
+    assert!(err.0.contains(&MAX_CSS_DESCENDANT_COMBINATORS.to_string()), "{err}");
+
+    // 3b. MAX_CSS_MATCH_BUDGET remains actively enforced when cumulative memoized work exceeds it:
+    //     500 distinct k=3 rules (< 1,024 rules, 5,405 B < 64 KiB, 1 decl, 500 expanded decls) on
+    //     depth=60 plus 100 sibling `<g/>` leaves (depth 61 < 512, 325 max nodes < 100,000, within
+    //     the 64-deep inline memo bitset) require ~11.8M work units and abort at > 4M.
+    let many_rules = (0..500).map(|i| format!("z{i} g g g")).collect::<Vec<_>>().join(",");
+    let deep_fan = format!(
+        "{}{}{}{}",
+        "<g>".repeat(60),
+        "<g/>".repeat(100),
+        "<rect width=\"4\" height=\"4\"/>",
+        "</g>".repeat(60)
+    );
+    let budget_svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><style>{many_rules} {{ fill: #f00; }}</style>{deep_fan}</svg>"##
+    );
+    let err = svg_rgba(budget_svg.as_bytes(), 8).expect_err("cumulative memoized CSS work");
+    assert!(err.0.contains(&MAX_CSS_MATCH_BUDGET.to_string()), "{err}");
 
     // 4. Child-combinator chain past MAX_CSS_SELECTOR_COMPONENTS.
     let child_chain = (0..=MAX_CSS_SELECTOR_COMPONENTS).map(|_| "g").collect::<Vec<_>>().join(" > ");
