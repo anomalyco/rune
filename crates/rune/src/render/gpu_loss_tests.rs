@@ -750,6 +750,23 @@ fn device_destroy_callback_emits_diagnostic_and_survives_panicking_hook() {
     assert!(seen.load(Ordering::SeqCst) >= 1, "expected GpuDeviceLost diagnostic on destroy");
 }
 
+fn trigger_headless_policy_probe(gpu: &Gpu, label: &str) -> std::thread::Result<()> {
+    // DX12 accepts 4-byte `BufferUsages::empty()` descriptors, so exceed `max_buffer_size` to
+    // hit its pre-allocation `InvalidArgument` -> `report_validation` path on Windows.
+    if gpu.backend() == rune_gpu::Backend::Dx12 {
+        let size = gpu.device.limits().max_buffer_size.saturating_add(4);
+        return catch_unwind(AssertUnwindSafe(|| {
+            drop(gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: rune_gpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }));
+    }
+    trigger_validation_error_labeled(&gpu.device, label)
+}
+
 #[test]
 #[ignore]
 fn install_headless_error_policy_child() {
@@ -763,8 +780,8 @@ fn install_headless_error_policy_child() {
 
     display.install_headless_error_policy();
     assert!(!display.has_surface_error_policy());
-    let headless_panics = trigger_validation_error_labeled(&headless.device, "fresh-headless-probe").is_err();
-    let restored_panics = trigger_validation_error_labeled(&display.device, "restored-headless-probe").is_err();
+    let headless_panics = trigger_headless_policy_probe(&headless, "fresh-headless-probe").is_err();
+    let restored_panics = trigger_headless_policy_probe(&display, "restored-headless-probe").is_err();
     assert_eq!(
         restored_panics, headless_panics,
         "restored headless device must match a fresh headless device's uncaptured-error behavior",
@@ -778,7 +795,7 @@ fn install_headless_error_policy_child() {
     renderer.restore_device_callbacks(&display.device);
     assert!(!display.has_surface_error_policy());
     assert_eq!(
-        trigger_validation_error_labeled(&display.device, "restored-headless-after-restore").is_err(),
+        trigger_headless_policy_probe(&display, "restored-headless-after-restore").is_err(),
         headless_panics,
         "restore_device_callbacks must preserve restored headless uncaptured-error behavior",
     );
@@ -790,7 +807,7 @@ fn install_headless_error_policy_child() {
         foreign_seen_cb.fetch_add(1, Ordering::SeqCst);
     }));
     display.install_headless_error_policy();
-    assert!(trigger_validation_error_labeled(&display.device, "restored-headless-foreign").is_ok());
+    assert!(trigger_headless_policy_probe(&display, "restored-headless-foreign").is_ok());
     assert_eq!(
         foreign_seen.load(Ordering::SeqCst),
         1,
@@ -800,7 +817,7 @@ fn install_headless_error_policy_child() {
     // Re-enabling surface policy succeeds once the flag is cleared.
     display.install_surface_error_policy();
     assert!(display.has_surface_error_policy());
-    assert!(trigger_validation_error_labeled(&display.device, "repromoted-surface-probe").is_ok());
+    assert!(trigger_headless_policy_probe(&display, "repromoted-surface-probe").is_ok());
     assert_eq!(foreign_seen.load(Ordering::SeqCst), 1);
 }
 
