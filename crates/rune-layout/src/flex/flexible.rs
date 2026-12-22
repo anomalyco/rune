@@ -5,7 +5,6 @@ use crate::scratch::{
     FlexItem, RectAxisExt, RectAxisSumExt, SizeAxisExt, SizingKeywordResolution, dir_cross_axis,
     dir_main_axis, overflow_auto_min, resolve_sizing_keyword, sum_axis_gaps,
 };
-use crate::solver::aspect::resolve_flex_child_sizing;
 use crate::solver::{LayoutSolver, StepOutcome};
 use crate::store::SlotId;
 use crate::types::{
@@ -60,7 +59,7 @@ pub(super) fn step_resolve_flexible_lengths(
                     || (g && it.flex_basis > inner_t)
                     || (sh && it.flex_basis < inner_t)
                 {
-                    it.frozen = true;
+                    it.set_frozen(true);
                     it.outer_target_size.set_main_axis(dir, inner_t + it.margin.main_axis_sum(dir));
                 }
             }
@@ -71,7 +70,7 @@ pub(super) fn step_resolve_flexible_lengths(
             let used: f32 = gap
                 + items
                     .iter()
-                    .map(|it| if it.frozen { it.outer_target_size.main_axis(dir) } else { it.flex_basis + it.margin.main_axis_sum(dir) })
+                    .map(|it| if it.is_frozen() { it.outer_target_size.main_axis(dir) } else { it.flex_basis + it.margin.main_axis_sum(dir) })
                     .sum::<f32>();
             *total_main_gap = gap;
             *used_flex_factor = uff;
@@ -93,13 +92,13 @@ pub(super) fn step_resolve_flexible_lengths(
                 let items = &mut sc.flex_items[ls..le];
                 for &idx in &sc.flex_unfrozen[ub..ue] {
                     let it = &mut items[idx as usize];
-                    it.frozen = if tv > 0.0 {
+                    it.set_frozen(if tv > 0.0 {
                         it.violation > 0.0
                     } else if tv < 0.0 {
                         it.violation < 0.0
                     } else {
                         true
-                    };
+                    });
                 }
             }
             sc.flex_unfrozen.truncate(ub);
@@ -108,7 +107,7 @@ pub(super) fn step_resolve_flexible_lengths(
             let mut sum_g = 0.0f32;
             let mut sum_s = 0.0f32;
             for (k, it) in items.iter().enumerate() {
-                if it.frozen {
+                if it.is_frozen() {
                     used_items += it.outer_target_size.main_axis(dir);
                 } else {
                     used_items += it.flex_basis + it.margin.main_axis_sum(dir);
@@ -161,16 +160,15 @@ pub(super) fn step_resolve_flexible_lengths(
         let item_idx = ls + solver.store.scratch.flex_unfrozen[*u as usize] as usize;
         let (target_main, mut min_main, max_main, fb, pb_main) = {
             let it = &solver.store.scratch.flex_items[item_idx];
-            (it.target_size.main_axis(dir), it.resolved_minimum_main_size, it.max_size.main_axis(dir), it.flex_basis, (it.padding + it.border).main_axis_sum(dir))
+            (it.target_size.main_axis(dir), it.resolved_minimum_main_size, it.max_size.main_axis(dir).to_option(), it.flex_basis, (it.padding + it.border).main_axis_sum(dir))
         };
         if *waiting {
             *waiting = false;
             let mc = child_out.take().expect("deferred min-content").size.get_abs(main_axis);
-            let (sz, min_sz, max_sz, ar) = {
+            let (sz, max_sz, ar) = {
                 let it = &solver.store.scratch.flex_items[item_idx];
-                (it.size, it.min_size, it.max_size, it.aspect_ratio)
+                (it.size.to_option(), it.max_size.to_option(), it.aspect_ratio.to_option())
             };
-            let _ = min_sz;
             let t_max = max_sz.maybe_apply_aspect_ratio(ar);
             min_main = mc.maybe_min(sz.main_axis(dir)).maybe_min(t_max.main_axis(dir)).max(pb_main);
             solver.store.scratch.flex_items[item_idx].resolved_minimum_main_size = min_main;
@@ -178,7 +176,7 @@ pub(super) fn step_resolve_flexible_lengths(
             if target_main.maybe_min(max_main) < fb {
                 let (node, sz, sz_style, min_sz, max_sz, ar, aself, m, ma) = {
                     let it = &solver.store.scratch.flex_items[item_idx];
-                    (it.node, it.size, it.size_style, it.min_size, it.max_size, it.aspect_ratio, it.align_self, it.margin, it.margin_is_auto)
+                    (it.node, it.size.to_option(), it.size_style, it.min_size.to_option(), it.max_size.to_option(), it.aspect_ratio.to_option(), it.align_self, it.margin, it.margin_is_auto())
                 };
                 let (_, t_max, cross_avail, ckd, _) = child_cross_avail_and_known_dims(c, s.available_space, sz, sz_style, min_sz, max_sz, ar, aself, m, ma);
                 let slot = SlotId::from_node(node);
@@ -209,15 +207,16 @@ pub(super) fn can_remeasure_clamped_cross(c: &AlgoConstants, it: &FlexItem) -> b
     let dir = c.dir;
     if !c.is_column
         || c.is_wrap
-        || it.flex_basis_is_definite
+        || it.flex_basis_is_definite()
         || it.size.main_axis(dir).is_some()
         || it.size.cross_axis(dir).is_some()
         || it.size_style.main_axis(dir).is_sizing_keyword()
     {
         return false;
     }
-    let t_min_c = it.min_size.maybe_apply_aspect_ratio(it.aspect_ratio).cross_axis(dir);
-    let t_max_c = it.max_size.maybe_apply_aspect_ratio(it.aspect_ratio).cross_axis(dir);
+    let ar = it.aspect_ratio.to_option();
+    let t_min_c = it.min_size.to_option().maybe_apply_aspect_ratio(ar).cross_axis(dir);
+    let t_max_c = it.max_size.to_option().maybe_apply_aspect_ratio(ar).cross_axis(dir);
     if !t_max_c.is_some_and(|mx| mx.is_finite() && t_min_c.is_none_or(|mn| mx > mn)) {
         return false;
     }
@@ -225,7 +224,7 @@ pub(super) fn can_remeasure_clamped_cross(c: &AlgoConstants, it: &FlexItem) -> b
         c,
         it.align_self,
         it.size_style.cross_axis(dir),
-        it.margin_is_auto,
+        it.margin_is_auto(),
         it.margin.cross_axis_sum(dir),
         t_min_c,
         t_max_c,
@@ -245,16 +244,16 @@ fn apply_remeasured_main(
     let mm = it.margin.main_axis_sum(dir);
     let new_fb = new_raw_main.max(pb_main);
     let new_ifb = new_fb - pb_main;
-    let style_min = it.min_size.main_axis(dir);
-    let style_max = it.max_size.main_axis(dir);
-    let t_min_m = it.min_size.maybe_apply_aspect_ratio(it.aspect_ratio).main_axis(dir);
-    let t_max_m = it.max_size.maybe_apply_aspect_ratio(it.aspect_ratio).main_axis(dir);
-    let style_min_main = it.min_size.or(it.overflow.map(overflow_auto_min).into()).main_axis(dir);
+    let (min_sz, max_sz, ar) = (it.min_size.to_option(), it.max_size.to_option(), it.aspect_ratio.to_option());
+    let (style_min, style_max) = (min_sz.main_axis(dir), max_sz.main_axis(dir));
+    let t_min_m = min_sz.maybe_apply_aspect_ratio(ar).main_axis(dir);
+    let t_max_m = max_sz.maybe_apply_aspect_ratio(ar).main_axis(dir);
+    let style_min_main = min_sz.or(it.overflow.map(overflow_auto_min).into()).main_axis(dir);
     let resolved_min = match style_min_main {
         Some(mn) => mn,
         None => new_min_main
             .unwrap_or(new_fb)
-            .maybe_min(it.size.main_axis(dir))
+            .maybe_min(it.size.main_axis(dir).to_option())
             .maybe_min(t_max_m)
             .max(pb_main),
     };
@@ -308,7 +307,7 @@ fn finish_remeasure_main(
         (
             it.node,
             it.hypothetical_inner_size.cross_axis(dir),
-            it.min_size.or(it.overflow.map(overflow_auto_min).into()).main_axis(dir),
+            it.min_size.to_option().or(it.overflow.map(overflow_auto_min).into()).main_axis(dir),
         )
     };
     let new_min_main = if style_min_main.is_some() {
@@ -403,10 +402,11 @@ pub(super) fn step_hypothetical_cross_size(
             no_auto_cross, align_kw, baseline_part, can_remeasure,
         ) = {
             let it = &solver.store.scratch.flex_items[idx];
+            let m_auto = it.margin_is_auto();
             (it.node, (it.padding + it.border).cross_axis_sum(dir), it.margin.main_axis_sum(dir),
-             it.margin.cross_axis_sum(dir), it.min_size, it.max_size, it.aspect_ratio, it.size,
+             it.margin.cross_axis_sum(dir), it.min_size.to_option(), it.max_size.to_option(), it.aspect_ratio.to_option(), it.size.to_option(),
              it.size_style, it.target_size, item_known_dimension_definiteness(c, it),
-             !it.margin_is_auto.cross_start(dir) && !it.margin_is_auto.cross_end(dir),
+             !m_auto.cross_start(dir) && !m_auto.cross_end(dir),
              it.align_self.keyword, it.participates_in_baseline_alignment(dir),
              !s.cross_remeasured && want_main && can_remeasure_clamped_cross(c, it))
         };
@@ -433,14 +433,7 @@ pub(super) fn step_hypothetical_cross_size(
                     && ar.is_none()
                     && (!c.is_row || !baseline_part)
                     && (sz_style.cross_axis(dir).is_stretch()
-                        || (align_kw == AlignItemsKeyword::Stretch && {
-                            let ps = &solver.store.styles[s.node.0 as usize];
-                            let cs = &solver.store.styles[slot.0 as usize];
-                            resolve_flex_child_sizing(ps, s.ctx, cs, s.in_whole_rows_col)
-                                .size
-                                .cross_axis(dir)
-                                .is_auto()
-                        }));
+                        || (align_kw == AlignItemsKeyword::Stretch && sz_style.cross_axis(dir).is_auto()));
                 if skip_dead_probe {
                     (pb_cross, pb_cross, false)
                 } else {

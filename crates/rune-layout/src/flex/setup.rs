@@ -3,7 +3,7 @@
 use crate::geom::{AvailableSpace, MaybeMath, MaybeResolve, Point, Rect, ResolveOrZero, Size};
 use crate::length::LengthPercentageAuto;
 use crate::scratch::{
-    FlexItem, RectAxisExt, SizeAxisExt, compute_scrollable_overflow_contribution,
+    FlexItem, OptF32, OptSize, RectAxisExt, SizeAxisExt, compute_scrollable_overflow_contribution,
     resolve_self_alignment_safety, sort_by_order_keys, wrap_is_multi_line, wrap_is_reverse,
 };
 use crate::solver::LayoutSolver;
@@ -415,7 +415,8 @@ pub(super) fn generate_anonymous_flex_items(
         let padding = cs.padding().resolve_or_zero(c.node_inner_size.width);
         let border = cs.border().resolve_or_zero(c.node_inner_size.width);
         let pb_sum = (padding + border).sum_axes();
-        let adj = if cs.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
+        let content_box = cs.box_sizing() == BoxSizing::ContentBox;
+        let adj = if content_box { pb_sum } else { Size::ZERO };
         let rel = if cs.position() == Position::Relative {
             let ins = cs.inset().zip_with_size(c.node_inner_size, |p, s| p.maybe_resolve(s));
             resolve_relative_inset(ins, c)
@@ -430,28 +431,27 @@ pub(super) fn generate_anonymous_flex_items(
             node: child.to_node(),
             order: index as u32,
             css_order,
-            size: sizing.size.maybe_resolve(pct_res).maybe_apply_aspect_ratio(sizing.aspect_ratio).maybe_add(adj),
+            size: OptSize::from_option(sizing.size.maybe_resolve(pct_res).maybe_apply_aspect_ratio(sizing.aspect_ratio).maybe_add(adj)),
             size_style: sizing.size,
-            min_size: sizing.min_size.maybe_resolve(pct_res).maybe_add(adj),
-            max_size: sizing.max_size.maybe_resolve(pct_res).maybe_add(adj),
-            aspect_ratio: sizing.aspect_ratio,
+            flex_basis_style: sizing.flex_basis,
+            min_size: OptSize::from_option(sizing.min_size.maybe_resolve(pct_res).maybe_add(adj)),
+            max_size: OptSize::from_option(sizing.max_size.maybe_resolve(pct_res).maybe_add(adj)),
+            aspect_ratio: OptF32::from_option(sizing.aspect_ratio),
             relative_inset: rel,
             margin: cs.margin().resolve_or_zero(c.node_inner_size.width),
-            margin_is_auto: cs.margin().map(LengthPercentageAuto::is_auto),
             padding,
             border,
             align_self: resolve_normal_alignment(cs.align_self().unwrap_or(c.align_items))
                 .resolve_self_relative(cs.direction(), c.layout_direction, c.is_column),
             overflow: cs.overflow(),
             contain: cs.contain(),
+            flags: FlexItem::pack_flags(cs.margin().map(LengthPercentageAuto::is_auto), content_box),
             scrollbar_width: cs.scrollbar_width(),
             flex_grow: cs.flex_grow(),
             flex_shrink: cs.flex_shrink(),
-            flex_basis_is_definite: false,
             flex_basis: 0.0,
             inner_flex_basis: 0.0,
             violation: 0.0,
-            frozen: false,
             resolved_minimum_main_size: 0.0,
             hypothetical_inner_size: Size::ZERO,
             hypothetical_outer_size: Size::ZERO,
@@ -489,8 +489,9 @@ pub(super) fn determine_available_space(
 
 pub(in crate::flex) fn item_known_dimension_definiteness(c: &AlgoConstants, item: &FlexItem) -> Size<bool> {
     let dir = c.dir;
-    let main_def = c.has_definite_main_size || item.flex_basis_is_definite;
-    let has_auto = item.margin_is_auto.cross_start(dir) || item.margin_is_auto.cross_end(dir);
+    let main_def = c.has_definite_main_size || item.flex_basis_is_definite();
+    let m_auto = item.margin_is_auto();
+    let has_auto = m_auto.cross_start(dir) || m_auto.cross_end(dir);
     let cross_sz = item.size_style.cross_axis(dir);
     let stretched = !has_auto
         && (cross_sz.is_stretch()
