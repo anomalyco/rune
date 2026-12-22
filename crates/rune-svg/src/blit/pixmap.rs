@@ -269,41 +269,53 @@ impl Pixmap {
             return;
         }
 
-        let dst_stride = self.width as usize;
-        let src_stride = src.width as usize;
-        for dy in y0..y1 {
-            let sy = (dy - offset_y) as usize;
-            let dst_row = (dy as usize) * dst_stride;
-            let src_row = sy * src_stride;
-            for dx in x0..x1 {
-                let sx = (dx - offset_x) as usize;
-                let s_idx = (src_row + sx) * 4;
-                let mut sp = [
-                    src.data[s_idx],
-                    src.data[s_idx + 1],
-                    src.data[s_idx + 2],
-                    src.data[s_idx + 3],
-                ];
-                if sp[3] == 0 {
-                    continue;
+        let dst_stride = self.width as usize * 4;
+        let src_stride = src.width as usize * 4;
+        let dx0_bytes = x0 as usize * 4;
+        let sx0_bytes = (x0 - offset_x) as usize * 4;
+        let dy0 = y0 as usize;
+        let sy0 = (y0 - offset_y) as usize;
+        let rows = (y1 - y0) as usize;
+        let span_bytes = (x1 - x0) as usize * 4;
+
+        if mode == BlendMode::Normal {
+            if alpha_scale == 255 {
+                for row in 0..rows {
+                    let d_off = (dy0 + row) * dst_stride + dx0_bytes;
+                    let s_off = (sy0 + row) * src_stride + sx0_bytes;
+                    for_each_nonzero_pair(
+                        &mut self.data[d_off..d_off + span_bytes],
+                        &src.data[s_off..s_off + span_bytes],
+                        composite_normal_pixel,
+                    );
                 }
-                if alpha_scale < 255 {
-                    sp[0] = mul255(sp[0], alpha_scale);
-                    sp[1] = mul255(sp[1], alpha_scale);
-                    sp[2] = mul255(sp[2], alpha_scale);
-                    sp[3] = mul255(sp[3], alpha_scale);
-                    if sp[3] == 0 {
-                        continue;
-                    }
-                }
-                let d_idx = (dst_row + dx as usize) * 4;
-                let dp = &mut self.data[d_idx..d_idx + 4];
-                if mode == BlendMode::Normal {
-                    src_over_pixel(dp, sp);
-                } else {
-                    blend_mode_pixel(dp, sp, mode);
+            } else {
+                for row in 0..rows {
+                    let d_off = (dy0 + row) * dst_stride + dx0_bytes;
+                    let s_off = (sy0 + row) * src_stride + sx0_bytes;
+                    for_each_nonzero_pair(
+                        &mut self.data[d_off..d_off + span_bytes],
+                        &src.data[s_off..s_off + span_bytes],
+                        |dp, sp| {
+                            if let Some(scaled) = scale_nonzero_alpha(sp, alpha_scale) {
+                                src_over_pixel(dp, scaled);
+                            }
+                        },
+                    );
                 }
             }
+            return;
+        }
+
+        for row in 0..rows {
+            let d_off = (dy0 + row) * dst_stride + dx0_bytes;
+            let s_off = (sy0 + row) * src_stride + sx0_bytes;
+            composite_blend_row(
+                &mut self.data[d_off..d_off + span_bytes],
+                &src.data[s_off..s_off + span_bytes],
+                alpha_scale,
+                mode,
+            );
         }
     }
 
@@ -372,6 +384,73 @@ impl Pixmap {
     }
 }
 
+/// Visits each RGBA pixel pair in `dst_span`/`src_span`, skipping 4-pixel (16-byte) blocks whose
+/// source bytes are all zero (leaving `dst_span` unchanged for every `SrcOver`/blend mode).
+#[inline(always)]
+fn for_each_nonzero_pair(
+    dst_span: &mut [u8],
+    src_span: &[u8],
+    mut visit: impl FnMut(&mut [u8], [u8; 4]),
+) {
+    let (src_chunks, src_rem) = src_span.as_chunks::<16>();
+    let (dst_chunks, dst_rem) = dst_span.as_chunks_mut::<16>();
+    for (sc, dc) in src_chunks.iter().zip(dst_chunks) {
+        if *sc == [0u8; 16] {
+            continue;
+        }
+        for (sp, dp) in sc.chunks_exact(4).zip(dc.chunks_exact_mut(4)) {
+            visit(dp, [sp[0], sp[1], sp[2], sp[3]]);
+        }
+    }
+    for (sp, dp) in src_rem.chunks_exact(4).zip(dst_rem.chunks_exact_mut(4)) {
+        visit(dp, [sp[0], sp[1], sp[2], sp[3]]);
+    }
+}
+
+#[inline(always)]
+fn composite_normal_pixel(dp: &mut [u8], sp: [u8; 4]) {
+    let sa = sp[3];
+    if sa == 255 {
+        dp.copy_from_slice(&sp);
+    } else if sa != 0 {
+        src_over_pixel(dp, sp);
+    }
+}
+
+#[inline(always)]
+fn scale_nonzero_alpha(sp: [u8; 4], alpha_scale: u16) -> Option<[u8; 4]> {
+    if sp[3] == 0 {
+        return None;
+    }
+    let sa = mul255(sp[3], alpha_scale);
+    if sa == 0 {
+        return None;
+    }
+    Some([
+        mul255(sp[0], alpha_scale),
+        mul255(sp[1], alpha_scale),
+        mul255(sp[2], alpha_scale),
+        sa,
+    ])
+}
+
+#[inline]
+fn composite_blend_row(dst_span: &mut [u8], src_span: &[u8], alpha_scale: u16, mode: BlendMode) {
+    if alpha_scale == 255 {
+        for_each_nonzero_pair(dst_span, src_span, |dp, sp| {
+            if sp[3] != 0 {
+                blend_mode_pixel(dp, sp, mode);
+            }
+        });
+        return;
+    }
+    for_each_nonzero_pair(dst_span, src_span, |dp, sp| {
+        if let Some(scaled) = scale_nonzero_alpha(sp, alpha_scale) {
+            blend_mode_pixel(dp, scaled, mode);
+        }
+    });
+}
+
 /// Premultiplies straight RGBA8 `[r, g, b, a]` into premultiplied RGBA8.
 #[inline]
 pub fn premul_rgba(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
@@ -429,31 +508,68 @@ pub fn src_over_pixel(dst: &mut [u8], src: [u8; 4]) {
     dst[3] = sa.saturating_add(mul255(dst[3], inv));
 }
 
+const fn make_norm_255() -> [f32; 256] {
+    let mut table = [0.0; 256];
+    let mut i = 1usize;
+    while i < 256 {
+        table[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    table
+}
+
+const fn make_inv_alpha() -> [f32; 256] {
+    let mut table = [0.0; 256];
+    let mut i = 1usize;
+    while i < 256 {
+        // Compute `1.0 / (i / 255.0)` rather than `255.0 / i` to stay bit-exact with `1.0 / sa`.
+        table[i] = 1.0 / (i as f32 / 255.0);
+        i += 1;
+    }
+    table
+}
+
+static NORM_255: [f32; 256] = make_norm_255();
+static INV_ALPHA: [f32; 256] = make_inv_alpha();
+
 /// Porter-Duff + W3C Compositing and Blending Level 1 separable blend modes on premultiplied RGBA8.
 pub fn blend_mode_pixel(dst: &mut [u8], src: [u8; 4], mode: BlendMode) {
-    let sa = f32::from(src[3]) / 255.0;
-    let da = f32::from(dst[3]) / 255.0;
-    if sa <= 0.0 {
+    let s_a = src[3];
+    if s_a == 0 {
         return;
     }
-    if da <= 0.0 {
+    let d_a = dst[3];
+    if d_a == 0 {
         dst[0] = src[0];
         dst[1] = src[1];
         dst[2] = src[2];
-        dst[3] = src[3];
+        dst[3] = s_a;
         return;
     }
+    if s_a == 255 && d_a == 255 {
+        for c in 0..3 {
+            let b = blend_channel(NORM_255[dst[c] as usize], NORM_255[src[c] as usize], mode);
+            dst[c] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        dst[3] = 255;
+        return;
+    }
+    let sa = NORM_255[s_a as usize];
+    let da = NORM_255[d_a as usize];
     let out_a = sa + da - sa * da;
-    let inv_sa = 1.0 / sa;
-    let inv_da = 1.0 / da;
+    let inv_sa = INV_ALPHA[s_a as usize];
+    let inv_da = INV_ALPHA[d_a as usize];
+    let one_minus_da = 1.0 - da;
+    let one_minus_sa = 1.0 - sa;
+    let sa_da = sa * da;
     for c in 0..3 {
-        let cs = (f32::from(src[c]) / 255.0 * inv_sa).clamp(0.0, 1.0);
-        let cd = (f32::from(dst[c]) / 255.0 * inv_da).clamp(0.0, 1.0);
+        let sp = NORM_255[src[c] as usize];
+        let dp = NORM_255[dst[c] as usize];
+        let cs = (sp * inv_sa).clamp(0.0, 1.0);
+        let cd = (dp * inv_da).clamp(0.0, 1.0);
         let b = blend_channel(cd, cs, mode);
         // Premultiplied result: (1 - da)*Cs_premul + (1 - sa)*Cd_premul + sa*da*B(cd, cs)
-        let sp = f32::from(src[c]) / 255.0;
-        let dp = f32::from(dst[c]) / 255.0;
-        let out_p = (1.0 - da) * sp + (1.0 - sa) * dp + sa * da * b;
+        let out_p = one_minus_da * sp + one_minus_sa * dp + sa_da * b;
         dst[c] = (out_p.clamp(0.0, out_a) * 255.0).round() as u8;
     }
     dst[3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
