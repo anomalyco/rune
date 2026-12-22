@@ -15,7 +15,7 @@ use super::backend::{Backend, ProxyUserData};
 use super::ffi::{RUNE_MANAGED, WlArgument, WlMessage, WlProxy};
 use super::fx::FxHashMap;
 use super::types::{
-    ANONYMOUS_INTERFACE, Arg, ArgType, Interface, ObjectId, RawMessage, UninitObjectData,
+    ANONYMOUS_INTERFACE, Arg, ArgType, Interface, ObjectId, RawArgs, RawMessage, UninitObjectData,
     same_interface,
 };
 
@@ -129,9 +129,9 @@ unsafe fn dispatch_inner(proxy: *mut WlProxy, opcode: u32, args: *mut WlArgument
     if backend_ptr.is_null() {
         return -1;
     }
-    // SAFETY: `ACTIVE_BACKEND` is bound to `backend` for the duration of
-    // `wl_display_dispatch_queue_pending` and cleared on exit.
-    let backend = unsafe { &*backend_ptr }.clone();
+    // SAFETY: `ACTIVE_BACKEND` is bound to the caller's `&Backend` for the duration of
+    // `wl_display_dispatch_queue_pending` and cleared on exit; `Backend` is never mutated.
+    let backend = unsafe { &*backend_ptr };
     let lib = backend.lib();
 
     let Some(udata) = backend.clone_proxy_user_data(proxy) else {
@@ -142,7 +142,7 @@ unsafe fn dispatch_inner(proxy: *mut WlProxy, opcode: u32, args: *mut WlArgument
         return -1;
     };
 
-    let mut parsed = Vec::with_capacity(desc.signature.len());
+    let mut parsed = RawArgs::with_capacity(desc.signature.len());
     let mut arg_ifaces = desc.arg_interfaces.iter().copied();
     let mut created: Option<(*mut WlProxy, *mut ProxyUserData)> = None;
 
@@ -201,16 +201,18 @@ unsafe fn dispatch_inner(proxy: *mut WlProxy, opcode: u32, args: *mut WlArgument
                 }
                 // SAFETY: `obj` is a live `wl_proxy*` provided by libwayland.
                 let obj_wire_id = unsafe { (lib.wl_proxy_get_id)(obj) };
-                let resolved = if let Some(ou) = backend.clone_proxy_user_data(obj) {
-                    if !same_interface(expected, ou.interface) {
+                let resolved = if let Some((alive, interface, version)) =
+                    backend.clone_proxy_meta(obj)
+                {
+                    if !same_interface(expected, interface) {
                         return -1;
                     }
                     ObjectId {
                         id: obj_wire_id,
                         ptr: obj,
-                        version: ou.version,
-                        alive: Some(ou.alive),
-                        interface: ou.interface,
+                        version,
+                        alive: Some(alive),
+                        interface,
                     }
                 } else {
                     // SAFETY: `obj` is a live, refcounted `wl_proxy*` for this callback.
@@ -301,12 +303,13 @@ unsafe fn dispatch_inner(proxy: *mut WlProxy, opcode: u32, args: *mut WlArgument
         interface: udata.interface,
     };
 
+    let destructor_id = desc.is_destructor.then(|| sender_id.clone());
     let msg = RawMessage {
-        sender_id: sender_id.clone(),
+        sender_id,
         opcode: opcode as u16,
         args: parsed,
     };
-    let ret = udata.data.event(&backend, msg);
+    let ret = udata.data.event(backend, msg);
 
     match (created, ret) {
         (Some((child_ptr, child_udata_ptr)), Some(child_data)) => {
@@ -320,8 +323,8 @@ unsafe fn dispatch_inner(proxy: *mut WlProxy, opcode: u32, args: *mut WlArgument
         (None, _) => {}
     }
 
-    if desc.is_destructor {
-        backend.destroy_if_known(proxy, &sender_id);
+    if let Some(destructor_id) = destructor_id {
+        backend.destroy_if_known(proxy, &destructor_id);
     }
 
     0

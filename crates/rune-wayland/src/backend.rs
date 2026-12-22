@@ -32,7 +32,7 @@ pub mod protocol {
 }
 
 /// Heap-allocated user data stored in `wl_proxy_set_user_data` for every proxy owned by a
-/// [`Backend`]. Freed exactly once when destroyed or when the owning [`ConnectionState`] drops.
+/// [`Backend`]. Freed exactly once when destroyed or when the owning [`BackendInner`] drops.
 pub(crate) struct ProxyUserData {
     pub(crate) alive: Arc<AtomicBool>,
     pub(crate) data: Arc<dyn ObjectData>,
@@ -52,16 +52,12 @@ impl Clone for ProxyUserData {
 }
 
 struct ConnectionState {
-    lib: Arc<WaylandLib>,
-    display: *mut WlDisplay,
-    evq: *mut WlEventQueue,
-    display_id: ObjectId,
-    owns_display: bool,
     last_error: Option<WaylandError>,
     known_proxies: FxHashSet<*mut WlProxy>,
 }
 
-// SAFETY: Access to `ConnectionState` is serialized by `BackendInner::state`.
+// SAFETY: Access to `ConnectionState` is serialized by `BackendInner::state`, and `known_proxies`
+// pointers are never dereferenced outside that lock or `BackendInner::drop`.
 unsafe impl Send for ConnectionState {}
 
 impl ConnectionState {
@@ -74,17 +70,18 @@ impl ConnectionState {
         }
     }
 
-    fn store_and_return_error(&mut self, err: std::io::Error) -> WaylandError {
+    fn store_and_return_error(
+        &mut self,
+        lib: &WaylandLib,
+        display: *mut WlDisplay,
+        err: std::io::Error,
+    ) -> WaylandError {
         let wrapped = if err.raw_os_error() == Some(libc::EPROTO) {
             let mut object_id = 0u32;
             let mut iface_ptr = ptr::null();
-            // SAFETY: `self.display` is live while `ConnectionState` is alive.
+            // SAFETY: `display` is immutable and live while the owning `BackendInner` is alive.
             let code = unsafe {
-                (self.lib.wl_display_get_protocol_error)(
-                    self.display,
-                    &mut iface_ptr,
-                    &mut object_id,
-                )
+                (lib.wl_display_get_protocol_error)(display, &mut iface_ptr, &mut object_id)
             };
             let object_interface = if iface_ptr.is_null() {
                 String::new()
@@ -112,20 +109,51 @@ impl ConnectionState {
     }
 
     #[inline]
-    fn store_if_not_wouldblock(&mut self, err: std::io::Error) -> WaylandError {
+    fn store_if_not_wouldblock(
+        &mut self,
+        lib: &WaylandLib,
+        display: *mut WlDisplay,
+        err: std::io::Error,
+    ) -> WaylandError {
         if err.kind() == std::io::ErrorKind::WouldBlock {
             WaylandError::Io(err)
         } else {
-            self.store_and_return_error(err)
+            self.store_and_return_error(lib, display, err)
         }
     }
 }
 
-impl Drop for ConnectionState {
+struct BackendInner {
+    lib: Arc<WaylandLib>,
+    /// Immutable non-null `wl_display*` kept live until `BackendInner::drop`.
+    display: *mut WlDisplay,
+    /// Immutable non-null private `wl_event_queue*` kept live until `BackendInner::drop`.
+    evq: *mut WlEventQueue,
+    display_id: ObjectId,
+    owns_display: bool,
+    state: Mutex<ConnectionState>,
+    dispatch_lock: Mutex<()>,
+}
+
+// SAFETY: `display` and `evq` are immutable non-null handles destroyed only in `BackendInner::drop`
+// once exclusive ownership is reached; all remaining fields are `Send`.
+unsafe impl Send for BackendInner {}
+// SAFETY: `display` and `evq` are immutable and remain valid for the entire lifetime of
+// `BackendInner` (foreign displays outlive `Backend` by `from_foreign_display`'s contract);
+// unlocked callers only call thread-safe `libwayland-client` entry points (`wl_display_get_fd`,
+// `wl_display_prepare_read_queue`, `wl_display_read_events`, `wl_display_cancel_read`), dispatch is
+// serialized by `dispatch_lock`, and mutable connection state is serialized by `state`.
+unsafe impl Sync for BackendInner {}
+
+impl Drop for BackendInner {
     fn drop(&mut self) {
-        for proxy in self.known_proxies.drain() {
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for proxy in state.known_proxies.drain() {
             // SAFETY: `proxy` was inserted by this backend and has not yet been destroyed;
-            // `Drop` holds exclusive ownership of `ConnectionState`.
+            // `Drop` holds exclusive ownership of `BackendInner`.
             let udata_ptr = unsafe { (self.lib.wl_proxy_get_user_data)(proxy) };
             if !udata_ptr.is_null() {
                 // SAFETY: Clearing `user_data` before reclaiming the `Box` prevents double-free.
@@ -143,7 +171,8 @@ impl Drop for ConnectionState {
                 (self.lib.wl_proxy_destroy)(proxy);
             }
         }
-        // SAFETY: `self.evq` was created by `wl_display_create_queue` for this `ConnectionState`.
+        // SAFETY: `self.evq` was created by `wl_display_create_queue` for this `BackendInner` and
+        // every owned proxy has been destroyed above.
         unsafe {
             (self.lib.wl_event_queue_destroy)(self.evq);
         }
@@ -151,18 +180,13 @@ impl Drop for ConnectionState {
             if let Some(alive) = &self.display_id.alive {
                 alive.store(false, Ordering::Release);
             }
-            // SAFETY: `self.display` is owned by this `ConnectionState`.
+            // SAFETY: `self.display` is owned by this `BackendInner` and no `Backend` or
+            // `ReadEventsGuard` remains alive.
             unsafe {
                 (self.lib.wl_display_disconnect)(self.display);
             }
         }
     }
-}
-
-struct BackendInner {
-    lib: Arc<WaylandLib>,
-    state: Mutex<ConnectionState>,
-    dispatch_lock: Mutex<()>,
 }
 
 /// Thread-safe handle to a `libwayland-client` display and its private event queue.
@@ -204,31 +228,21 @@ impl WeakBackend {
 
 /// Guard holding a prepared `wl_display_prepare_read_queue` token.
 pub struct ReadEventsGuard {
-    inner: Arc<BackendInner>,
-    display: *mut WlDisplay,
+    backend: Backend,
     done: bool,
 }
 
-// SAFETY: `libwayland-client`'s prepare/read/cancel protocol is explicitly thread-safe and `inner`
-// keeps both `WaylandLib` and the owning `wl_display` alive.
-unsafe impl Send for ReadEventsGuard {}
-// SAFETY: `ReadEventsGuard` only exposes shared `connection_fd()` access; consuming `.read()` takes `self`.
-unsafe impl Sync for ReadEventsGuard {}
-
 impl ReadEventsGuard {
     fn try_new(backend: &Backend) -> Option<Self> {
-        let (display, evq) = {
-            let guard = backend.lock_state();
-            (guard.display, guard.evq)
-        };
-        // SAFETY: `display` and `evq` are live and kept alive by `backend.inner`.
-        let ret = unsafe { (backend.inner.lib.wl_display_prepare_read_queue)(display, evq) };
+        let inner = &backend.inner;
+        // SAFETY: `display` and `evq` are immutable and kept live by `backend.inner`;
+        // `wl_display_prepare_read_queue` is thread-safe in `libwayland-client`.
+        let ret = unsafe { (inner.lib.wl_display_prepare_read_queue)(inner.display, inner.evq) };
         if ret < 0 {
             None
         } else {
             Some(Self {
-                inner: backend.inner.clone(),
-                display,
+                backend: backend.clone(),
                 done: false,
             })
         }
@@ -237,43 +251,39 @@ impl ReadEventsGuard {
     /// Borrows the underlying Wayland socket file descriptor for polling.
     #[inline]
     pub fn connection_fd(&self) -> BorrowedFd<'_> {
-        // SAFETY: `self.display` is kept alive for the lifetime of `self`.
-        unsafe { BorrowedFd::borrow_raw((self.inner.lib.wl_display_get_fd)(self.display)) }
+        self.backend.poll_fd()
     }
 
     /// Reads incoming bytes from the socket and moves pending C events into their Rust queues.
     pub fn read(mut self) -> Result<usize, WaylandError> {
         self.done = true;
-        // SAFETY: `self` owns a prepared read token on `self.display`.
-        let ret = unsafe { (self.inner.lib.wl_display_read_events)(self.display) };
+        let inner = &self.backend.inner;
+        // SAFETY: `self` owns a prepared read token on `inner.display`.
+        let ret = unsafe { (inner.lib.wl_display_read_events)(inner.display) };
         if ret < 0 {
             let err = std::io::Error::last_os_error();
-            return Err(self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .store_if_not_wouldblock(err));
+            return Err(self.backend.lock_state().store_if_not_wouldblock(
+                &inner.lib,
+                inner.display,
+                err,
+            ));
         }
-        let backend = Backend {
-            inner: self.inner.clone(),
-        };
-        backend.dispatch_inner_queue()
+        self.backend.dispatch_inner_queue()
     }
 
     #[cfg(test)]
     pub(crate) fn read_without_dispatch(mut self) -> Result<(), WaylandError> {
         self.done = true;
-        // SAFETY: `self` owns a prepared read token on `self.display`.
-        let ret = unsafe { (self.inner.lib.wl_display_read_events)(self.display) };
+        let inner = &self.backend.inner;
+        // SAFETY: `self` owns a prepared read token on `inner.display`.
+        let ret = unsafe { (inner.lib.wl_display_read_events)(inner.display) };
         if ret < 0 {
             let err = std::io::Error::last_os_error();
-            Err(self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .store_if_not_wouldblock(err))
+            Err(self.backend.lock_state().store_if_not_wouldblock(
+                &inner.lib,
+                inner.display,
+                err,
+            ))
         } else {
             Ok(())
         }
@@ -304,9 +314,10 @@ impl AsFd for Backend {
 impl Drop for ReadEventsGuard {
     fn drop(&mut self) {
         if !self.done {
-            // SAFETY: `self` owns an unconsumed prepared read token on `self.display`.
+            let inner = &self.backend.inner;
+            // SAFETY: `self` owns an unconsumed prepared read token on `inner.display`.
             unsafe {
-                (self.inner.lib.wl_display_cancel_read)(self.display);
+                (inner.lib.wl_display_cancel_read)(inner.display);
             }
         }
     }
@@ -321,11 +332,15 @@ impl Backend {
     }
 
     #[inline]
-    pub(crate) fn lib(&self) -> Arc<WaylandLib> {
-        self.inner.lib.clone()
+    pub(crate) fn lib(&self) -> &WaylandLib {
+        &self.inner.lib
     }
 
-    pub(crate) fn clone_proxy_user_data(&self, proxy: *mut WlProxy) -> Option<ProxyUserData> {
+    fn with_proxy_user_data<R>(
+        &self,
+        proxy: *mut WlProxy,
+        f: impl FnOnce(&ProxyUserData) -> R,
+    ) -> Option<R> {
         let guard = self.lock_state();
         if !guard.known_proxies.contains(&proxy) {
             return None;
@@ -336,8 +351,19 @@ impl Backend {
             None
         } else {
             // SAFETY: `raw` points to a live `ProxyUserData` managed by this backend.
-            Some(unsafe { &*raw.cast::<ProxyUserData>() }.clone())
+            Some(f(unsafe { &*raw.cast::<ProxyUserData>() }))
         }
+    }
+
+    pub(crate) fn clone_proxy_user_data(&self, proxy: *mut WlProxy) -> Option<ProxyUserData> {
+        self.with_proxy_user_data(proxy, ProxyUserData::clone)
+    }
+
+    pub(crate) fn clone_proxy_meta(
+        &self,
+        proxy: *mut WlProxy,
+    ) -> Option<(Arc<AtomicBool>, &'static Interface, u32)> {
+        self.with_proxy_user_data(proxy, |u| (u.alive.clone(), u.interface, u.version))
     }
 
     pub(crate) fn register_known_proxy(&self, proxy: *mut WlProxy) {
@@ -422,19 +448,18 @@ impl Backend {
         }
         let display_alive = owns_display.then(|| Arc::new(AtomicBool::new(true)));
         let inner = Arc::new(BackendInner {
-            lib: lib.clone(),
+            lib,
+            display,
+            evq,
+            display_id: ObjectId {
+                id: 1,
+                ptr: display.cast(),
+                version: 1,
+                alive: display_alive,
+                interface: &WL_DISPLAY_DESC,
+            },
+            owns_display,
             state: Mutex::new(ConnectionState {
-                lib,
-                display,
-                evq,
-                display_id: ObjectId {
-                    id: 1,
-                    ptr: display.cast(),
-                    version: 1,
-                    alive: display_alive,
-                    interface: &WL_DISPLAY_DESC,
-                },
-                owns_display,
                 last_error: None,
                 known_proxies: FxHashSet::default(),
             }),
@@ -454,13 +479,13 @@ impl Backend {
     /// Returns the genuine underlying `wl_display*`.
     #[inline]
     pub fn display_ptr(&self) -> *mut WlDisplay {
-        self.lock_state().display
+        self.inner.display
     }
 
     /// Returns the `ObjectId` for `wl_display` (`id = 1`).
     #[inline]
     pub fn display_id(&self) -> ObjectId {
-        self.lock_state().display_id.clone()
+        self.inner.display_id.clone()
     }
 
     /// Returns the last recorded fatal error without invoking `libwayland-client`.
@@ -472,19 +497,23 @@ impl Backend {
     /// Borrows the display socket FD.
     #[inline]
     pub fn poll_fd(&self) -> BorrowedFd<'_> {
-        let display = self.display_ptr();
-        // SAFETY: `display` stays alive for at least `&self`.
-        unsafe { BorrowedFd::borrow_raw((self.inner.lib.wl_display_get_fd)(display)) }
+        // SAFETY: `self.inner.display` is immutable and stays alive for at least `&self`;
+        // `wl_display_get_fd` is thread-safe in `libwayland-client`.
+        unsafe { BorrowedFd::borrow_raw((self.inner.lib.wl_display_get_fd)(self.inner.display)) }
     }
 
     /// Flushes queued outgoing requests to the Wayland socket.
     pub fn flush(&self) -> Result<(), WaylandError> {
         let mut guard = self.lock_state();
         guard.no_last_error()?;
-        // SAFETY: `guard.display` is live and `guard` serializes access.
-        let ret = unsafe { (self.inner.lib.wl_display_flush)(guard.display) };
+        // SAFETY: `self.inner.display` is live and `guard` serializes flush/error state.
+        let ret = unsafe { (self.inner.lib.wl_display_flush)(self.inner.display) };
         if ret < 0 {
-            Err(guard.store_if_not_wouldblock(std::io::Error::last_os_error()))
+            Err(guard.store_if_not_wouldblock(
+                &self.inner.lib,
+                self.inner.display,
+                std::io::Error::last_os_error(),
+            ))
         } else {
             Ok(())
         }
@@ -503,17 +532,17 @@ impl Backend {
             .dispatch_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (display, evq) = {
-            let guard = self.lock_state();
-            (guard.display, guard.evq)
-        };
+        let display = self.inner.display;
+        let evq = self.inner.evq;
         let (ret, panicked) = with_active_backend(self, || {
-            // SAFETY: `display` and `evq` are live; `ACTIVE_BACKEND` stays bound for the call.
+            // SAFETY: `display` and `evq` are immutable and live; `ACTIVE_BACKEND` stays bound for the call.
             unsafe { (self.inner.lib.wl_display_dispatch_queue_pending)(display, evq) }
         });
         if panicked {
             let err = std::io::Error::other("wayland event dispatcher panicked");
-            return Err(self.lock_state().store_and_return_error(err));
+            return Err(self
+                .lock_state()
+                .store_and_return_error(&self.inner.lib, display, err));
         }
         if ret < 0 {
             let os_err = std::io::Error::last_os_error();
@@ -528,7 +557,9 @@ impl Backend {
             } else {
                 os_err
             };
-            Err(self.lock_state().store_if_not_wouldblock(err))
+            Err(self
+                .lock_state()
+                .store_if_not_wouldblock(&self.inner.lib, display, err))
         } else {
             Ok(ret as usize)
         }
@@ -554,8 +585,7 @@ impl Backend {
         if id.id == 1 {
             return Ok(Arc::new(DumbObjectData));
         }
-        self.clone_proxy_user_data(id.ptr)
-            .map(|u| u.data)
+        self.with_proxy_user_data(id.ptr, |u| u.data.clone())
             .ok_or(InvalidId)
     }
 
@@ -699,11 +729,11 @@ impl Backend {
         let is_owned_sender = guard.known_proxies.contains(&sender.ptr);
         if let Some((child_iface, child_version)) = resolved_child {
             let child_data = data.expect("constructor request requires ObjectData");
-            // SAFETY: `sender.ptr` and `guard.evq` are live; `c_args` and `c_arrays` outlive the call.
+            // SAFETY: `sender.ptr` and `self.inner.evq` are live; `c_args` and `c_arrays` outlive the call.
             let child_ptr = unsafe {
                 self.inner.lib.marshal_constructor(
                     sender.ptr,
-                    guard.evq,
+                    self.inner.evq,
                     u32::from(opcode),
                     child_iface.c_ptr,
                     child_version,
