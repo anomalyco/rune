@@ -14,25 +14,152 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::Cell;
+
 use rune_win32::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
 use rune_win32::core::BOOL;
-use rune_win32::Win32::Graphics::Dwm::{DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use rune_win32::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use rune_win32::Win32::Graphics::Gdi::{
     COMPLEXREGION, CombineRgn, CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, GetWindowRgn, HDC, HMONITOR, HRGN,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RGN_DIFF, RGN_OR, RectInRegion,
 };
 use rune_win32::Win32::System::StationsAndDesktops::{CloseDesktop, DESKTOP_READOBJECTS, GetThreadDesktop, GetUserObjectInformationW, HDESK, OpenInputDesktop, UOI_NAME};
 use rune_win32::Win32::System::Threading::GetCurrentThreadId;
+use rune_win32::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetLayeredWindowAttributes, GetWindowLongW, GetWindowPlacement, IsIconic, IsWindowVisible,
-    LWA_ALPHA, LWA_COLORKEY, SW_MAXIMIZE, WINDOWPLACEMENT, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    CHILDID_SELF, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetLayeredWindowAttributes, GetWindowLongW, GetWindowPlacement, IsIconic, IsWindow, IsWindowVisible,
+    LWA_ALPHA, LWA_COLORKEY, SW_MAXIMIZE, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_ACTIVATEAPP, WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGED,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
+
+/// `DWM_CLOAKED_APP` (not exported by `rune-win32`).
+const DWM_CLOAKED_APP: u32 = 0x1;
+/// `WM_DWMCOLORIZATIONCOLORCHANGED` (not exported by `rune-win32`).
+const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
+/// `EVENT_OBJECT_CLOAKED` (not exported by `rune-win32`).
+const EVENT_OBJECT_CLOAKED: u32 = 0x8017;
+/// `EVENT_OBJECT_UNCLOAKED` (not exported by `rune-win32`).
+const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
+/// `OBJID_WINDOW` (not exported by `rune-win32`).
+const OBJID_WINDOW: i32 = 0;
+
+thread_local! {
+    /// UI-thread `WINEVENT_OUTOFCONTEXT` hook for `EVENT_OBJECT_CLOAKED..=EVENT_OBJECT_UNCLOAKED`.
+    static CLOAK_HOOK: Cell<HWINEVENTHOOK> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+/// Installs the UI-thread `EVENT_OBJECT_CLOAKED..=EVENT_OBJECT_UNCLOAKED` WinEvent hook once so
+/// virtual-desktop cloak/uncloak wakes even inactive windows and non-activating overlays. Uses
+/// `idProcess = 0, idThread = 0` without `WINEVENT_SKIPOWNPROCESS` because Windows filters by the
+/// event-generating thread and does not guarantee DWM attributes cloak events to the target HWND's
+/// owning thread; `win_event_cloak_proc` drops non-window and untracked HWNDs in O(1).
+pub(crate) fn install_cloak_hook() {
+    if cloak_hook_installed() {
+        return;
+    }
+    // SAFETY: installs a UI-thread `WINEVENT_OUTOFCONTEXT` hook (`hmod = null`, valid callback,
+    // `idProcess = 0, idThread = 0`); `uninstall_cloak_hook` removes it via `UnhookWinEvent`.
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_CLOAKED,
+            EVENT_OBJECT_UNCLOAKED,
+            std::ptr::null_mut(),
+            Some(win_event_cloak_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    if !hook.is_null() {
+        CLOAK_HOOK.with(|slot| slot.set(hook));
+    }
+}
+
+/// Removes the UI-thread DWM cloak WinEvent hook on event-loop exit.
+pub(crate) fn uninstall_cloak_hook() {
+    let hook = CLOAK_HOOK.with(|slot| slot.replace(std::ptr::null_mut()));
+    if !hook.is_null() {
+        // SAFETY: `hook` is a valid non-null handle returned by `SetWinEventHook` on this thread.
+        unsafe { UnhookWinEvent(hook); }
+    }
+}
+
+pub(crate) fn cloak_hook_installed() -> bool {
+    CLOAK_HOOK.with(|slot| !slot.get().is_null())
+}
+
+unsafe extern "system" fn win_event_cloak_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if !matches!(event, EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED)
+        || id_object != OBJID_WINDOW
+        || id_child != CHILDID_SELF as i32
+        || hwnd.is_null()
+    {
+        return;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = super::dpi_drag::sample_system_occluded(hwnd);
+        super::overlay_window::sample_system_occluded(hwnd);
+    }))
+    .ok();
+}
+
+/// Whether the WTS session is inactive and this thread is not on `Desktop::Other`.
+pub(crate) fn is_session_inactive_for_desktop() -> bool {
+    super::session_lock::is_session_inactive() && !matches!(desktop(), Desktop::Other)
+}
 
 /// What a look found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum Found {
     Seen,
+    /// Covered in z-order by other opaque windows (or a locked desktop without a WTS lock event).
     Covered,
+    /// Minimized, DWM shell/inherited cloaked, or behind an inactive WTS session (`0` polling needed).
+    ShellHidden,
+}
+
+/// Whether a `DWMWA_CLOAKED` reason bitmask represents shell or inherited cloaking
+/// (`DWM_CLOAKED_SHELL | DWM_CLOAKED_INHERITED`), masking out `DWM_CLOAKED_APP` (`0x1`) so Rune's
+/// own first-frame/fullscreen cloak never emits false system occlusion.
+#[doc(hidden)] pub const fn is_system_cloaked(reason: u32) -> bool {
+    (reason & !DWM_CLOAKED_APP) != 0
+}
+
+/// Whether `message` is a non-paint Win32 message after which `system_occluded_hwnd` should be
+/// re-sampled (real-expose `WM_PAINT` is checked before `next.call()` via `paint_wake`).
+pub(crate) const fn is_occlusion_edge_message(message: u32) -> bool {
+    matches!(
+        message,
+        WM_SIZE | WM_WINDOWPOSCHANGED | WM_SHOWWINDOW | WM_ACTIVATE | WM_ACTIVATEAPP | WM_DWMCOLORIZATIONCOLORCHANGED
+    )
+}
+
+/// Whether `hwnd` is currently occluded by an OS-notified Windows shell or session state: live
+/// window (`IsWindow != 0`) AND locked/detached session, minimized, or DWM shell/inherited cloaked
+/// (masking out `DWM_CLOAKED_APP`) **when** the cloak WinEvent hook is installed. Returns `false`
+/// on `Desktop::Other` so hidden/offscreen capture desktops render unthrottled; if `SetWinEventHook`
+/// failed, DWM shell cloaking falls through to `Found::Covered` polling rather than `Cover::System`.
+#[doc(hidden)] pub fn system_occluded_hwnd(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    // SAFETY: `IsWindow`, `IsIconic`, and `DwmGetWindowAttribute` (inside `cloaked`) are read-only
+    // Win32 queries; `IsWindow != 0` guards liveness before the remaining calls.
+    let hidden = unsafe {
+        IsWindow(hwnd) != 0
+            && (super::session_lock::is_session_inactive()
+                || IsIconic(hwnd) != 0
+                || (cloak_hook_installed() && cloaked(hwnd).is_some_and(is_system_cloaked)))
+    };
+    hidden && !matches!(desktop(), Desktop::Other)
 }
 
 /// Whether `window` can be seen now.
@@ -40,13 +167,27 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
     let Some(hwnd) = super::hwnd(window) else { return Found::Seen };
     match desktop() {
         Desktop::Other => return Found::Seen,
-        Desktop::Locked => return Found::Covered,
+        Desktop::Locked => {
+            return if super::session_lock::is_session_inactive() {
+                Found::ShellHidden
+            } else {
+                Found::Covered
+            };
+        }
         Desktop::Shown => {}
+    }
+    if super::session_lock::is_session_inactive() {
+        return Found::ShellHidden;
     }
     // SAFETY: plain queries on a live top-level window.
     unsafe {
         if IsWindowVisible(hwnd) == 0 { return Found::Seen; }
-        if IsIconic(hwnd) != 0 || cloaked(hwnd).is_some_and(|c| c & DWM_CLOAKED_SHELL != 0) { return Found::Covered; }
+        if IsIconic(hwnd) != 0 {
+            return Found::ShellHidden;
+        }
+        if cloaked(hwnd).is_some_and(is_system_cloaked) {
+            return if cloak_hook_installed() { Found::ShellHidden } else { Found::Covered };
+        }
     }
     walk(hwnd)
 }

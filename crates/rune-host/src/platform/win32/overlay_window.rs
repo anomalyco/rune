@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
@@ -66,8 +66,52 @@ impl Input {
     }
 }
 
+struct OcclusionEntry {
+    hwnd: usize,
+    owner_id: u64,
+    input: Weak<Input>,
+    system_occluded: Cell<bool>,
+    pending: Cell<Option<bool>>,
+    wake: Option<crate::Waker>,
+}
+
 thread_local! {
     static INPUTS: RefCell<Vec<Rc<Input>>> = const { RefCell::new(Vec::new()) };
+    static OCCLUSION: RefCell<Vec<OcclusionEntry>> = const { RefCell::new(Vec::new()) };
+    static NEXT_OCCLUSION_OWNER: Cell<u64> = const { Cell::new(0) };
+}
+
+pub(crate) fn sample_system_occluded(hwnd: HWND) {
+    let key = hwnd.addr();
+    let owner = OCCLUSION.with(|list| {
+        list.borrow().iter().find_map(|e| {
+            (e.hwnd == key && e.input.upgrade().is_some_and(|inp| !inp.destroyed.get()))
+                .then_some(e.owner_id)
+        })
+    });
+    let Some(owner_id) = owner else { return };
+    let occluded = super::occlusion::system_occluded_hwnd(hwnd);
+    let flipped = OCCLUSION.with(|list| {
+        let list = list.borrow();
+        let entry = list.iter().find(|e| e.owner_id == owner_id)?;
+        let inp = entry.input.upgrade()?;
+        if inp.destroyed.get() || entry.system_occluded.replace(occluded) == occluded {
+            return None;
+        }
+        if !inp.visible.get() {
+            return None;
+        }
+        entry.pending.set(Some(occluded));
+        Some((occluded, entry.wake.clone()))
+    });
+    if let Some((occluded, wake)) = flipped {
+        if !occluded {
+            super::paint_wake::request_internal_paint(hwnd);
+        }
+        if let Some(wake) = wake {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).ok();
+        }
+    }
 }
 
 /// Synchronizes win32k/DWM's `WS_ACTIVECAPTION` frame bit directly through `DefWindowProcW`
@@ -130,11 +174,19 @@ impl Win32OverlayHook for OverlayHook {
             WM_CAPTURECHANGED => input.captured.set(false),
             _ => {}
         }
-        next.call()
+        let sample = super::occlusion::is_occlusion_edge_message(message)
+            || (message == WM_PAINT && super::paint_wake::repaint_owed(hwnd));
+        let result = next.call();
+        if sample {
+            sample_system_occluded(hwnd);
+        }
+        result
     }
 
-    fn on_ncdestroy(&self, _hwnd: isize) {
+    fn on_ncdestroy(&self, _raw_hwnd: isize) {
         self.0.destroyed.set(true);
+        let ptr = Rc::as_ptr(&self.0);
+        OCCLUSION.with(|list| list.borrow_mut().retain(|e| !std::ptr::eq(e.input.as_ptr(), ptr)));
     }
 }
 
@@ -149,6 +201,7 @@ impl Win32OverlayHook for OverlayHook {
     /// When true, the window presents via `UpdateLayeredWindowIndirect` (`ULW_ALPHA`) and
     /// must never call `SetLayeredWindowAttributes`.
     layered_cpu: bool,
+    occlusion_owner: u64,
 }
 impl OverlayWindow {
     pub fn new(window: &winit::window::Window, interactive: bool, options: &OverlayOptions, wake: Option<crate::Waker>) -> Result<Self, String> {
@@ -170,10 +223,31 @@ impl OverlayWindow {
         if !window.set_win32_overlay_hook(Some(Rc::new(OverlayHook(Rc::clone(&input))))) {
             return Err("failed to attach Win32OverlayHook".into());
         }
+        let initial_occluded = super::occlusion::system_occluded_hwnd(hwnd);
+        let key = hwnd.addr();
+        let occlusion_owner = NEXT_OCCLUSION_OWNER.with(|next| {
+            let id = next.get().wrapping_add(1).max(1);
+            next.set(id);
+            id
+        });
+        let entry_wake = wake.clone();
+        let weak_input = Rc::downgrade(&input);
+        OCCLUSION.with(|list| {
+            let mut list = list.borrow_mut();
+            list.retain(|e| e.hwnd != key);
+            list.push(OcclusionEntry {
+                hwnd: key,
+                owner_id: occlusion_owner,
+                input: weak_input,
+                system_occluded: Cell::new(initial_occluded),
+                pending: Cell::new(initial_occluded.then_some(true)),
+                wake: entry_wake,
+            });
+        });
         dark_mode::ensure_theme_refresh_hook();
         press_point::install_hwnd(hwnd);
         touch_input::install_hwnd(hwnd);
-        Ok(Self { input, observing: false, exclusion, watch: None, wake, keys: options.keys, layered_cpu })
+        Ok(Self { input, observing: false, exclusion, watch: None, wake, keys: options.keys, layered_cpu, occlusion_owner })
     }
     pub fn capture_exclusion(&self) -> OverlaySupport { self.exclusion }
     pub fn set_capture_exclusion(&mut self, exclude: bool) -> OverlaySupport {
@@ -226,6 +300,37 @@ impl OverlayWindow {
             self.sync_watch_geometry();
         } else { self.watch.take(); }
     }
+    /// Whether this overlay was last observed as shell/session occluded (minimized, DWM
+    /// shell/inherited cloaked, or in an inactive session).
+    pub fn system_occluded(&self) -> bool {
+        if self.input.destroyed.get() { return false; }
+        let owner_id = self.occlusion_owner;
+        OCCLUSION.with(|list| {
+            list.borrow().iter().find(|e| e.owner_id == owner_id).is_some_and(|e| e.system_occluded.get())
+        })
+    }
+    /// Drains any latched shell/session occlusion edge recorded for this overlay.
+    pub fn take_system_occluded_change(&self) -> Option<bool> {
+        if self.input.destroyed.get() { return None; }
+        let owner_id = self.occlusion_owner;
+        OCCLUSION.with(|list| {
+            list.borrow().iter().find(|e| e.owner_id == owner_id).and_then(|e| e.pending.take())
+        })
+    }
+    /// Re-samples `system_occluded_hwnd` directly, updating the cached bit and clearing any
+    /// latched edge (used on `show()` and `WakeEvent::SessionRevalidate`).
+    pub fn refresh_system_occluded(&self) -> bool {
+        if self.input.destroyed.get() { return false; }
+        let occluded = super::occlusion::system_occluded_hwnd(self.input.hwnd);
+        let owner_id = self.occlusion_owner;
+        OCCLUSION.with(|list| {
+            if let Some(entry) = list.borrow().iter().find(|e| e.owner_id == owner_id) {
+                entry.system_occluded.set(occluded);
+                entry.pending.set(None);
+            }
+        });
+        occluded
+    }
     pub fn take_click(&self, down: bool) -> Option<(f32, f32)> {
         clicks::take_click(&mut self.input.clicks.borrow_mut(), down)
     }
@@ -276,6 +381,7 @@ impl OverlayWindow {
         };
         if read >= 0 && cloaked != 0 { return Err(format!("Windows cloaked the overlay window (DWMWA_CLOAKED {cloaked:#x})")); }
         self.input.visible.set(true);
+        let _ = self.refresh_system_occluded();
         if self.input.backdrop_active.get() {
             // SAFETY: `hwnd` is a live visible overlay window owned by this thread.
             unsafe { sync_nc_active(hwnd, true) };
@@ -317,8 +423,17 @@ impl OverlayWindow {
     }
     #[allow(unsafe_code)]
     pub fn hide(&mut self) {
-        // SAFETY: a Win32 call on a live window owned by this thread.
-        unsafe { ShowWindow(self.input.hwnd, SW_HIDE); }
+        if !self.input.destroyed.get() {
+            // SAFETY: a Win32 call on a live window owned by this thread (`!destroyed`).
+            unsafe { ShowWindow(self.input.hwnd, SW_HIDE); }
+            let owner_id = self.occlusion_owner;
+            OCCLUSION.with(|list| {
+                if let Some(entry) = list.borrow().iter().find(|e| e.owner_id == owner_id) {
+                    entry.system_occluded.set(false);
+                    entry.pending.set(None);
+                }
+            });
+        }
         self.input.visible.set(false);
         self.input.captured.set(false);
         self.watch.take();
@@ -330,9 +445,16 @@ impl OverlayWindow {
 }
 impl Drop for OverlayWindow {
     fn drop(&mut self) {
-        self.hide();
         if !self.input.destroyed.get() {
-            let _ = set_hwnd_overlay_hook(self.input.hwnd as isize, None);
+            self.hide();
+            let owner_id = self.occlusion_owner;
+            OCCLUSION.with(|list| list.borrow_mut().retain(|e| e.owner_id != owner_id));
+            if !self.input.destroyed.get() {
+                let _ = set_hwnd_overlay_hook(self.input.hwnd as isize, None);
+            }
+        } else if self.observing {
+            INPUTS.with(|inputs| inputs.borrow_mut().retain(|i| !Rc::ptr_eq(i, &self.input)));
+            self.observing = false;
         }
     }
 }

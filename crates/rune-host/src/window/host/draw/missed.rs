@@ -7,8 +7,6 @@ use crate::window::state::Cover;
 #[cfg(target_os = "macos")]
 use crate::window::surface::TIMEOUT_RETRY;
 use crate::window::surface::{Backoff, BackoffEffect, BackoffEvent, Missed, Presented, SurfaceRetries};
-#[cfg(target_os = "windows")]
-use crate::window::win32::covered_draw::CoveredDrawEvent;
 
 /// The first frame the swap chain called occluded (a window DXGI won't present, as on a desktop
 /// no one sees): the window then waits `OCCLUDED_RETRY` before it tries again.
@@ -239,18 +237,19 @@ impl Host {
         let shown = self.life.shown();
         l.first_frame.skipped(crate::time::now());
         // Covered by other windows, it still draws what changed, later (`CoveredDraw`).
-        // While the Windows session is locked or detached, retain repaint intent as `Deferred`
-        // without arming a wake timer until the session returns.
+        // While the Windows session is inactive or OS-notified system occlusion is active, retain
+        // repaint intent as `Deferred` without re-arming a wake timer until recovery.
         #[cfg(target_os = "windows")]
         if shown && self.life.covered() && !l.minimized() {
-            let asked = l
-                .covered_draw
-                .step(CoveredDrawEvent::Asked(crate::time::now()));
-            l.covered_draw = if crate::platform::win32::session_lock::is_session_inactive() {
-                asked.step(CoveredDrawEvent::Defer)
-            } else {
-                asked
-            };
+            let defer = self.life.covered_by(Cover::System)
+                || crate::platform::win32::hwnd(&l.window)
+                    .is_some_and(crate::platform::win32::dpi_drag::cached_system_occluded)
+                || crate::platform::win32::occlusion::is_session_inactive_for_desktop();
+            l.covered_draw = crate::window::win32::look::step_covered_draw_asked(
+                l.covered_draw,
+                defer,
+                crate::time::now(),
+            );
         }
         self.land_frame();
         self.land_opacity_if_occluded();
