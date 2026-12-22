@@ -129,20 +129,16 @@ rune_core::tls::thread_local! {
 }
 
 fn clear_word_starts_cache() {
-    WORD_STARTS
+    let evicted = WORD_STARTS
         .try_with(|cell| {
-            let evicted = match cell.try_borrow_mut() {
-                Ok(mut cache) => {
-                    let entries = std::mem::take(&mut cache.entries);
-                    let order = std::mem::take(&mut cache.order);
-                    cache.bytes = 0;
-                    (entries, order)
-                }
-                Err(_) => return,
-            };
-            drop(evicted);
+            cell.try_borrow_mut().ok().map(|mut cache| {
+                cache.bytes = 0;
+                (std::mem::take(&mut cache.entries), std::mem::take(&mut cache.order))
+            })
         })
-        .ok();
+        .ok()
+        .flatten();
+    drop(evicted);
 }
 
 fn register_rest_hook_once() {

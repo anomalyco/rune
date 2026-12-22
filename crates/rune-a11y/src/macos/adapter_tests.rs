@@ -320,6 +320,10 @@ fn placeholder_promotion_unfocused_on_main() {
 
 #[test]
 fn platform_nodes_shrinks_with_2x_hysteresis_after_removals() {
+    on_main();
+}
+
+fn platform_nodes_shrinks_with_2x_hysteresis_after_removals_on_main() {
     let mut root = Node::new(Role::Window);
     let child_ids: Vec<NodeId> = (1..=256).map(NodeId).collect();
     root.set_children(child_ids.clone());
@@ -368,4 +372,5 @@ fn platform_nodes_shrinks_with_2x_hysteresis_after_removals() {
 register_main_thread_tests! {
     placeholder_promotion_focused_retires_outside_borrow_and_under_guard => placeholder_promotion_focused_on_main,
     placeholder_promotion_unfocused_and_deactivate_retire_under_guard => placeholder_promotion_unfocused_on_main,
+    platform_nodes_shrinks_with_2x_hysteresis_after_removals => platform_nodes_shrinks_with_2x_hysteresis_after_removals_on_main,
 }

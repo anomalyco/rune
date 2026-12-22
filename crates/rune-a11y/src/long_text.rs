@@ -68,18 +68,16 @@ rune_core::tls::thread_local! {
 }
 
 fn clear_checkpoints() {
-    CHECKPOINTS
+    let evicted = CHECKPOINTS
         .try_with(|cell| {
-            let evicted = match cell.try_borrow_mut() {
-                Ok(mut ring) => {
-                    ring.next = 0;
-                    std::mem::take(&mut ring.slots)
-                }
-                Err(_) => return,
-            };
-            drop(evicted);
+            cell.try_borrow_mut().ok().map(|mut ring| {
+                ring.next = 0;
+                std::mem::take(&mut ring.slots)
+            })
         })
-        .ok();
+        .ok()
+        .flatten();
+    drop(evicted);
 }
 
 fn register_rest_hook_once() {
