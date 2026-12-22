@@ -92,7 +92,7 @@ pub(super) const fn compute_cache_slot(kd: Size<Option<f32>>, avs: Size<Availabl
 }
 
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
-fn size_mixed_cache_key(kd: Size<Option<f32>>, avs: Size<AvailableSpace>) -> u64 {
+pub(super) fn size_mixed_cache_key(kd: Size<Option<f32>>, avs: Size<AvailableSpace>) -> u64 {
     ((mixed_cache_key(kd.width, avs.width) as u64) << 32)
         | (mixed_cache_key(kd.height, avs.height) as u64)
 }

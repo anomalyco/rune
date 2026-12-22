@@ -1,6 +1,7 @@
 //! Sparse eligibility and cleared-cache run tracking for culled vertical flex columns.
 
 use crate::cache::NO_OVERFLOW;
+use crate::scratch::{AUTO_HEIGHT_MASK, HEIGHT_MONO_MASK};
 use crate::types::AlignItems;
 
 use super::slot::{BoxLayout, SlotId};
@@ -263,9 +264,10 @@ impl LayoutStore {
         self.cull_column_caches.clear();
     }
 
-    /// Clears `height_mono` for `slot_id` and every cached ancestor, stepping past `slot_id` even
-    /// when its own entry is `0` (e.g. a previously skipped `Absolute` or `Display::None` child
-    /// promoted into flow).
+    /// Clears all 8 packed bits of `height_mono` (both `auto_height` bits `0..6` and
+    /// `subtree_height_monotonic` bits `6..8`) for `slot_id` and every cached ancestor, stepping
+    /// past `slot_id` even when its own entry is `0` (e.g. a previously skipped `Absolute` or
+    /// `Display::None` child promoted into flow).
     #[inline]
     fn invalidate_height_mono_slot(&mut self, slot_id: u32) {
         let memo = &mut self.scratch.height_mono;
@@ -285,6 +287,47 @@ impl LayoutStore {
             }
             *entry = 0;
             cur = self.parents.get(idx).copied().unwrap_or(UNMOUNTED);
+        }
+    }
+
+    /// Clears only the packed `auto_height` memo bits (`0..6`) for `slot_id` and every ancestor
+    /// with any bit in `0..6` set, preserving `subtree_height_monotonic` bits (`6..8`). Steps past
+    /// `slot_id` unconditionally so cached ancestors are cleared even if `slot_id`'s own entry is 0.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn invalidate_auto_height_bits(&mut self, slot_id: u32) {
+        let memo = &mut self.scratch.height_mono;
+        if memo.is_empty() {
+            return;
+        }
+        let start = slot_id as usize;
+        if let Some(entry) = memo.get_mut(start) {
+            *entry &= HEIGHT_MONO_MASK;
+        }
+        let mut cur = self.parents.get(start).copied().unwrap_or(UNMOUNTED);
+        while cur != UNMOUNTED {
+            let idx = cur as usize;
+            let Some(entry) = memo.get_mut(idx) else { break };
+            if (*entry & AUTO_HEIGHT_MASK) == 0 {
+                break;
+            }
+            *entry &= HEIGHT_MONO_MASK;
+            cur = self.parents.get(idx).copied().unwrap_or(UNMOUNTED);
+        }
+    }
+
+    #[inline]
+    pub(super) fn invalidate_active_scroll_cull_auto_height(&mut self) {
+        if self.scratch.height_mono.is_empty() || self.scroll_cull_targets.is_empty() {
+            return;
+        }
+        for i in 0..self.scroll_cull_targets.len() {
+            let list = self.scroll_cull_targets[i].list_slot.0;
+            let vp = self.scroll_cull_targets[i].vp_slot.0;
+            self.invalidate_auto_height_bits(list);
+            if vp != list {
+                self.invalidate_auto_height_bits(vp);
+            }
         }
     }
 

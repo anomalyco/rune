@@ -521,7 +521,9 @@ impl LayoutStore {
         for target in &mut targets {
             normalize_pinned_children(&mut target.pinned_children);
         }
+        self.invalidate_active_scroll_cull_auto_height();
         self.scroll_cull_targets = targets;
+        self.invalidate_active_scroll_cull_auto_height();
     }
 
     #[inline]
@@ -531,11 +533,13 @@ impl LayoutStore {
 
     #[inline]
     pub fn take_scroll_cull_targets(&mut self) -> Vec<ScrollCullTarget> {
+        self.invalidate_active_scroll_cull_auto_height();
         core::mem::take(&mut self.scroll_cull_targets)
     }
 
     #[inline]
     pub fn clear_scroll_cull_targets(&mut self) {
+        self.invalidate_active_scroll_cull_auto_height();
         self.scroll_cull_targets.clear();
         self.clear_cull_materializing();
     }

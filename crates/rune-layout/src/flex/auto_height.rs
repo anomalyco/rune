@@ -1,9 +1,10 @@
-//! Iterative, per-solve memoized auto-height single-pass eligibility and subtree height-monotonicity
-//! checks shared by `fast_col`, `fast_row`, and generic flex `basis`.
+//! Iterative, persistent packed-memo auto-height single-pass eligibility and subtree
+//! height-monotonicity checks shared by `fast_col`, `fast_row`, and generic flex `basis`.
 
 #![forbid(unsafe_code)]
 
 use crate::length::{CompactLength, LengthPercentage};
+use crate::scratch::HEIGHT_MONO_SHIFT;
 use crate::store::{LayoutStore, SlotId, SlotMeta};
 use crate::style::LayoutStyle;
 use crate::types::{
@@ -21,6 +22,8 @@ const AH_MASK: u8 = 0b11;
 const SHIFT_FALSE: u8 = 0;
 const SHIFT_TRUE: u8 = 2;
 const SHIFT_TWO_PASS_ROW: u8 = 4;
+
+const _: () = assert!(SHIFT_TWO_PASS_ROW + 2 <= HEIGHT_MONO_SHIFT);
 
 enum ChildCheck {
     Accept,
@@ -55,11 +58,11 @@ fn memo_lookup_safe(byte: u8, def: bool) -> u8 {
 }
 
 #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
-fn ensure_auto_height_memo(store: &mut LayoutStore) {
+fn ensure_height_memo(store: &mut LayoutStore) {
     let n = store.meta.len();
-    if store.scratch.auto_height_safe.len() < n {
-        store.scratch.auto_height_safe.resize(n, 0);
-        store.scratch.peak_auto_height_safe = store.scratch.peak_auto_height_safe.max(n);
+    if store.scratch.height_mono.len() < n {
+        store.scratch.height_mono.resize(n, 0);
+        store.scratch.peak_height_mono = store.scratch.peak_height_mono.max(n);
     }
 }
 
@@ -254,15 +257,22 @@ fn classify_auto_height_child(
 /// `PerformLayout(known=(Some(w), Some(h_k)))`) yields bit-identical output regardless of whether
 /// its parent supplies `known_dimensions_are_definite.height = true` or `false`,
 /// `parent_size.height = Some(_)` or `None`, and `available_space.height = Definite(_)` or
-/// `MaxContent`. Memoized per solve in bits `4..6` of `SolverScratch::auto_height_safe`.
+/// `MaxContent`. Memoized persistently in bits `4..6` of `SolverScratch::height_mono`.
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 pub(super) fn two_pass_kdef_invariant_row(store: &mut LayoutStore, node: SlotId) -> bool {
-    let idx = node.0 as usize;
-    if let Some(&b) = store.scratch.auto_height_safe.get(idx) {
+    if let Some(&b) = store.scratch.height_mono.get(node.0 as usize) {
         let v = memo_get(b, SHIFT_TWO_PASS_ROW);
         if v != AH_UNKNOWN {
             return v == AH_OK;
         }
     }
+    two_pass_kdef_invariant_row_slow(store, node)
+}
+
+#[cold]
+#[inline(never)]
+fn two_pass_kdef_invariant_row_slow(store: &mut LayoutStore, node: SlotId) -> bool {
+    let idx = node.0 as usize;
     let ok = if !store.scroll_cull_targets.is_empty()
         && store.scroll_cull_targets.iter().any(|t| t.list_slot == node || t.vp_slot == node)
     {
@@ -307,9 +317,9 @@ pub(super) fn two_pass_kdef_invariant_row(store: &mut LayoutStore, node: SlotId)
             children_ok && subtree_height_monotonic(store, node)
         }
     };
-    ensure_auto_height_memo(store);
+    ensure_height_memo(store);
     memo_set(
-        &mut store.scratch.auto_height_safe,
+        &mut store.scratch.height_mono,
         idx,
         SHIFT_TWO_PASS_ROW,
         if ok { AH_OK } else { AH_NO },
@@ -317,15 +327,11 @@ pub(super) fn two_pass_kdef_invariant_row(store: &mut LayoutStore, node: SlotId)
     ok
 }
 
-fn auto_height_container_safe(store: &mut LayoutStore, root: SlotId, root_def: bool) -> bool {
+#[cold]
+#[inline(never)]
+fn auto_height_container_safe_slow(store: &mut LayoutStore, root: SlotId, root_def: bool) -> bool {
     let root_idx = root.0 as usize;
-    if let Some(&b) = store.scratch.auto_height_safe.get(root_idx) {
-        let v = memo_lookup_safe(b, root_def);
-        if v != AH_UNKNOWN {
-            return v == AH_OK;
-        }
-    }
-    ensure_auto_height_memo(store);
+    ensure_height_memo(store);
     store.scratch.auto_height_stack.clear();
     store.scratch.auto_height_stack.push((root.0, 0));
     let mut last_bad = false;
@@ -344,14 +350,14 @@ fn auto_height_container_safe(store: &mut LayoutStore, root: SlotId, root_def: b
             if !is_row && node_def && two_pass_kdef_invariant_row(store, SlotId(prev_raw)) {
                 last_bad = false;
             } else {
-                memo_set(&mut store.scratch.auto_height_safe, idx, shift, AH_NO);
+                memo_set(&mut store.scratch.height_mono, idx, shift, AH_NO);
                 store.scratch.auto_height_stack.pop();
                 continue;
             }
         }
         last_bad = false;
         let (is_row, row_relax_ok, align_items) = if next_j == 0 {
-            match memo_lookup_safe(store.scratch.auto_height_safe[idx], node_def) {
+            match memo_lookup_safe(store.scratch.height_mono[idx], node_def) {
                 AH_OK => {
                     store.scratch.auto_height_stack.pop();
                     continue;
@@ -365,7 +371,7 @@ fn auto_height_container_safe(store: &mut LayoutStore, root: SlotId, root_def: b
             }
             let Some(hdr) = auto_height_header(store, SlotId(raw), &store.styles[idx], node_def)
             else {
-                memo_set(&mut store.scratch.auto_height_safe, idx, shift, AH_NO);
+                memo_set(&mut store.scratch.height_mono, idx, shift, AH_NO);
                 last_bad = true;
                 store.scratch.auto_height_stack.pop();
                 continue;
@@ -395,13 +401,13 @@ fn auto_height_container_safe(store: &mut LayoutStore, root: SlotId, root_def: b
             match check {
                 ChildCheck::Accept => {}
                 ChildCheck::Reject => {
-                    memo_set(&mut store.scratch.auto_height_safe, idx, shift, AH_NO);
+                    memo_set(&mut store.scratch.height_mono, idx, shift, AH_NO);
                     last_bad = true;
                     store.scratch.auto_height_stack.pop();
                     continue 'dfs;
                 }
                 ChildCheck::Recurse { allow_two_pass_row } => {
-                    match memo_lookup_safe(store.scratch.auto_height_safe[gc_idx], true) {
+                    match memo_lookup_safe(store.scratch.height_mono[gc_idx], true) {
                         AH_OK => {}
                         AH_NO => {
                             if allow_two_pass_row
@@ -409,7 +415,7 @@ fn auto_height_container_safe(store: &mut LayoutStore, root: SlotId, root_def: b
                             {
                                 continue;
                             }
-                            memo_set(&mut store.scratch.auto_height_safe, idx, shift, AH_NO);
+                            memo_set(&mut store.scratch.height_mono, idx, shift, AH_NO);
                             last_bad = true;
                             store.scratch.auto_height_stack.pop();
                             continue 'dfs;
@@ -423,16 +429,17 @@ fn auto_height_container_safe(store: &mut LayoutStore, root: SlotId, root_def: b
                 }
             }
         }
-        memo_set(&mut store.scratch.auto_height_safe, idx, shift, AH_OK);
+        memo_set(&mut store.scratch.height_mono, idx, shift, AH_OK);
         store.scratch.auto_height_stack.pop();
     }
-    memo_lookup_safe(store.scratch.auto_height_safe[root_idx], root_def) == AH_OK
+    memo_lookup_safe(store.scratch.height_mono[root_idx], root_def) == AH_OK
 }
 
 /// Checks whether evaluating an auto-height child once in `PerformLayout` with
 /// `known_dimensions.height = None` matches generic `enter_flex`'s two-pass `ComputeSize` +
-/// `PerformLayout` (`known_dimensions.height = Some(h)`) output, using an iterative, per-solve
+/// `PerformLayout` (`known_dimensions.height = Some(h)`) output, using an iterative, persistently
 /// memoized height-independence walk for nested `Row` and `Column` containers.
+#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
 pub(super) fn auto_height_child_safe(
     store: &mut LayoutStore,
     child: SlotId,
@@ -450,7 +457,13 @@ pub(super) fn auto_height_child_safe(
             && fc.border.right == 0.0
             && (fc.overflow.y != Overflow::Scroll || fc.scrollbar_width == 0.0);
     }
-    auto_height_container_safe(store, child, definite_parent_h)
+    if let Some(&b) = store.scratch.height_mono.get(child.0 as usize) {
+        let v = memo_lookup_safe(b, definite_parent_h);
+        if v != AH_UNKNOWN {
+            return v == AH_OK;
+        }
+    }
+    auto_height_container_safe_slow(store, child, definite_parent_h)
 }
 
 #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
@@ -514,8 +527,9 @@ pub(super) fn node_height_monotonic(st: &LayoutStyle, has_children: bool) -> boo
 }
 
 /// Returns whether `root`'s in-flow subtree is guaranteed monotonic in vertical available space
-/// (`MinContent <= MaxContent`), memoized across solves in `SolverScratch::height_mono` and
-/// invalidated via `LayoutStore::invalidate_cull_column_slot` / `clear_cull_column_caches`.
+/// (`MinContent <= MaxContent`), memoized across solves in bits `6..8` of
+/// `SolverScratch::height_mono` and invalidated via `LayoutStore::invalidate_cull_column_slot` /
+/// `clear_cull_column_caches`.
 ///
 /// Rejects non-flex containers (`Grid` / `Block`), wrapped flex containers (preventing cross-axis
 /// wrap coupling), `aspect_ratio`, `whole_rows_column`, `baseline` alignment, non-finite/negative
@@ -523,20 +537,17 @@ pub(super) fn node_height_monotonic(st: &LayoutStyle, has_children: bool) -> boo
 /// Out-of-flow and `Display::None` descendants are skipped because they do not affect intrinsic height.
 pub(super) fn subtree_height_monotonic(store: &mut LayoutStore, root: SlotId) -> bool {
     let root_idx = root.0 as usize;
-    if let Some(&cached) = store.scratch.height_mono.get(root_idx)
-        && cached != 0
-    {
-        return cached == 1;
+    if let Some(&cached) = store.scratch.height_mono.get(root_idx) {
+        let v = memo_get(cached, HEIGHT_MONO_SHIFT);
+        if v != AH_UNKNOWN {
+            return v == AH_OK;
+        }
     }
-    let n = store.meta.len();
-    if store.scratch.height_mono.len() < n {
-        store.scratch.height_mono.resize(n, 0);
-        store.scratch.peak_height_mono = store.scratch.peak_height_mono.max(n);
-    }
+    ensure_height_memo(store);
     let meta = &store.meta;
     let styles = &store.styles;
     let children = &store.curr_children;
-    let memo = &mut store.scratch.height_mono;
+    let memo = store.scratch.height_mono.as_mut_slice();
     let stack = &mut store.scratch.height_mono_stack;
     stack.clear();
     stack.push((root.0, 0));
@@ -545,7 +556,7 @@ pub(super) fn subtree_height_monotonic(store: &mut LayoutStore, root: SlotId) ->
         let top_idx = stack.len() - 1;
         let idx = raw as usize;
         if next_j > 0 && last_bad {
-            memo[idx] = 2;
+            memo_set(memo, idx, HEIGHT_MONO_SHIFT, AH_NO);
             stack.pop();
             continue;
         }
@@ -553,12 +564,12 @@ pub(super) fn subtree_height_monotonic(store: &mut LayoutStore, root: SlotId) ->
         let m = meta[idx];
         let c_len = m.child_len();
         if next_j == 0 {
-            match memo[idx] {
-                1 => {
+            match memo_get(memo[idx], HEIGHT_MONO_SHIFT) {
+                AH_OK => {
                     stack.pop();
                     continue;
                 }
-                2 => {
+                AH_NO => {
                     last_bad = true;
                     stack.pop();
                     continue;
@@ -567,12 +578,12 @@ pub(super) fn subtree_height_monotonic(store: &mut LayoutStore, root: SlotId) ->
             }
             let st = &styles[idx];
             if st.box_generation_mode() == BoxGenerationMode::None {
-                memo[idx] = 1;
+                memo_set(memo, idx, HEIGHT_MONO_SHIFT, AH_OK);
                 stack.pop();
                 continue;
             }
             if !node_height_monotonic(st, c_len > 0) {
-                memo[idx] = 2;
+                memo_set(memo, idx, HEIGHT_MONO_SHIFT, AH_NO);
                 last_bad = true;
                 stack.pop();
                 continue;
@@ -588,10 +599,10 @@ pub(super) fn subtree_height_monotonic(store: &mut LayoutStore, root: SlotId) ->
             {
                 continue;
             }
-            match memo[ci] {
-                1 => continue,
-                2 => {
-                    memo[idx] = 2;
+            match memo_get(memo[ci], HEIGHT_MONO_SHIFT) {
+                AH_OK => continue,
+                AH_NO => {
+                    memo_set(memo, idx, HEIGHT_MONO_SHIFT, AH_NO);
                     last_bad = true;
                     stack.pop();
                     continue 'dfs;
@@ -603,8 +614,8 @@ pub(super) fn subtree_height_monotonic(store: &mut LayoutStore, root: SlotId) ->
                 }
             }
         }
-        memo[idx] = 1;
+        memo_set(memo, idx, HEIGHT_MONO_SHIFT, AH_OK);
         stack.pop();
     }
-    memo[root_idx] == 1
+    memo_get(memo[root_idx], HEIGHT_MONO_SHIFT) == AH_OK
 }
