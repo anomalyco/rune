@@ -176,6 +176,41 @@ impl CssScratch {
             candidates: Vec::new(),
         }
     }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.owned_inline.clear();
+        self.matched.clear();
+        self.candidates.clear();
+    }
+
+    pub(crate) fn clear_and_cap(&mut self, max_bytes: usize, max_entries: usize) -> bool {
+        let kept = crate::compile::scratch::cap_string(&mut self.owned_inline, max_bytes)
+            | crate::compile::scratch::cap_vec(&mut self.matched, max_entries)
+            | crate::compile::scratch::cap_vec(&mut self.candidates, max_entries);
+        kept > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_caps(&self) -> (usize, usize, usize) {
+        (
+            self.owned_inline.capacity(),
+            self.matched.capacity(),
+            self.candidates.capacity(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_is_empty(&self) -> bool {
+        self.owned_inline.is_empty() && self.matched.is_empty() && self.candidates.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reserve(&mut self, bytes: usize, entries: usize) {
+        self.owned_inline.reserve(bytes);
+        self.matched.reserve(entries);
+        self.candidates.reserve(entries);
+    }
 }
 
 /// Fixed-slot resolved CSS/presentation property map for one SVG element.

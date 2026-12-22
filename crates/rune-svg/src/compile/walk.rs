@@ -7,15 +7,20 @@ mod cold;
 use std::rc::Rc;
 
 use crate::blit::pixmap::BlendMode;
-use crate::css::{CssScratch, Stylesheet};
+use crate::css::CssScratch;
 use crate::filter::parse::{PendingFeImage, parse_filter_attr};
 use crate::geom::Transform;
 use crate::limits::{CompileBudget, SvgError, SvgOptions};
-use crate::xml::{NodeId, XmlDoc};
+use crate::xml::{NodeId, XmlParseScratch};
 
 use super::DrawCmd;
-use super::defs::{DefsTable, MaskType};
-use super::resources::{OwnedDoc, PendingPattern, ResourceGuard, build_clip_plan, union_bbox};
+use super::defs::MaskType;
+use super::resources::{
+    OwnedDoc, PendingPattern, ResourceGuard, build_clip_plan, parse_sub_svg_doc, union_bbox,
+};
+use super::scratch::{
+    MAX_SPARE_DOCS, MAX_SPARE_ID_KEYS, MAX_SPARE_SINKS, SvgCompileScratch, cap_vec,
+};
 use super::style::{InheritedStyle, LocalProps};
 
 /// Pending isolated layer metadata finalized on `WalkTask::ExitElement { finish_layer: true }`.
@@ -45,6 +50,17 @@ impl CmdSink {
             cmds: Vec::new(),
             layer_stack: Vec::new(),
         }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.cmds.clear();
+        self.layer_stack.clear();
+    }
+
+    pub(super) fn clear_and_cap(&mut self, max_entries: usize) -> bool {
+        let kept =
+            cap_vec(&mut self.cmds, max_entries) | cap_vec(&mut self.layer_stack, max_entries);
+        kept > 0
     }
 }
 
@@ -157,79 +173,188 @@ pub(super) enum WalkTask {
     },
 }
 
-/// Compiles the full tree rooted at `doc.root` strictly iteratively into flat [`DrawCmd`]s.
-pub(crate) fn compile_tree(
-    doc: XmlDoc,
-    sheet: Stylesheet,
-    defs: DefsTable,
+/// Compiles the full tree rooted at `root_doc.doc.root` strictly iteratively into flat
+/// [`DrawCmd`]s, reusing and returning all scratch buffers on both `Ok` and `Err`.
+pub(super) fn compile_tree_with(
+    root_doc: OwnedDoc,
+    scratch: &mut SvgCompileScratch,
     initial_ctm: Transform,
     initial_vp: [f32; 2],
     options: &SvgOptions,
     budget: &mut CompileBudget,
 ) -> Result<Vec<DrawCmd>, SvgError> {
-    let root_node = doc.root;
+    let root_node = root_doc.doc.root;
+    let mut docs = std::mem::take(&mut scratch.docs);
+    docs.clear();
+    docs.push(root_doc);
+    let mut sinks = std::mem::take(&mut scratch.sinks);
+    sinks.clear();
+    let mut root_sink = scratch.take_sink();
+    root_sink.clear();
+    sinks.push(root_sink);
+    let mut guard = std::mem::take(&mut scratch.guard);
+    guard.clear();
+    let mut tasks = std::mem::take(&mut scratch.tasks);
+    tasks.clear();
+    if tasks.capacity() < 64 {
+        tasks.reserve(64);
+    }
+    let mut ancestors = std::mem::take(&mut scratch.ancestors);
+    ancestors.clear();
+    ancestors.push(root_node);
+    let mut use_cycle = std::mem::take(&mut scratch.use_cycle);
+    use_cycle.clear();
+    let mut css_scratch = std::mem::take(&mut scratch.css_scratch);
+    css_scratch.clear();
     let mut engine = CompileEngine {
-        docs: vec![OwnedDoc { doc, sheet, defs }],
-        sinks: vec![CmdSink::new()],
-        guard: ResourceGuard::new(),
-        tasks: Vec::with_capacity(64),
-        ancestors: vec![root_node],
-        use_cycle: Vec::new(),
-        css_scratch: CssScratch::default(),
+        docs,
+        spare_docs: std::mem::take(&mut scratch.spare_docs),
+        sinks,
+        spare_sinks: std::mem::take(&mut scratch.spare_sinks),
+        guard,
+        tasks,
+        ancestors,
+        use_cycle,
+        css_scratch,
+        xml_scratch: std::mem::take(&mut scratch.xml),
+        spare_id_keys: std::mem::take(&mut scratch.spare_id_keys),
         #[cfg(feature = "text")]
         text_scratch: crate::text::TextCompileScratch::new(),
     };
 
-    // Resolve style on root `<svg>` itself (including opacity, clip-path, mask, filter!).
-    let Some((root_style, root_local)) =
-        engine.resolve_doc_root_style(0, root_node, initial_vp, options, budget)?
-    else {
-        return Ok(Vec::new());
+    let res = engine.compile_root(root_node, initial_ctm, initial_vp, options, budget);
+    let cmds = match res {
+        Ok(true) => Ok(engine
+            .sinks
+            .first_mut()
+            .map_or_else(Vec::new, |s| std::mem::take(&mut s.cmds))),
+        Ok(false) => Ok(Vec::new()),
+        Err(err) => Err(err),
     };
-
-    let root_needs_layer = root_local.opacity < 1.0
-        || root_local.blend_mode != BlendMode::Normal
-        || root_local.clip_path_id.is_some()
-        || root_local.mask_id.is_some()
-        || root_local.filter_raw.is_some();
-
-    if root_needs_layer {
-        engine.push_root_layer(initial_ctm, initial_vp, &root_style, &root_local);
-    }
-
-    if let Some(last_child) = engine.docs[0].doc.node(root_node).last_child {
-        let ctx = ChildCtx {
-            doc_idx: 0,
-            ctm: initial_ctm,
-            vp: initial_vp,
-            xml_depth: 1,
-            sub_depth: 0,
-        };
-        engine.push_children(
-            last_child,
-            ctx,
-            Rc::new(root_style),
-            root_local.into_parent_rc(),
-        );
-    }
-
-    engine.run(options, budget)?;
-    Ok(engine.sinks.swap_remove(0).cmds)
+    engine.return_to_scratch(scratch);
+    cmds
 }
 
 pub(super) struct CompileEngine {
     pub(super) docs: Vec<OwnedDoc>,
+    spare_docs: Vec<OwnedDoc>,
     pub(super) sinks: Vec<CmdSink>,
+    spare_sinks: Vec<CmdSink>,
     pub(super) guard: ResourceGuard,
     pub(super) tasks: Vec<WalkTask>,
     pub(super) ancestors: Vec<NodeId>,
     pub(super) use_cycle: Vec<NodeId>,
     pub(super) css_scratch: CssScratch,
+    xml_scratch: XmlParseScratch,
+    spare_id_keys: Vec<String>,
     #[cfg(feature = "text")]
     pub(super) text_scratch: crate::text::TextCompileScratch,
 }
 
 impl CompileEngine {
+    fn compile_root(
+        &mut self,
+        root_node: NodeId,
+        initial_ctm: Transform,
+        initial_vp: [f32; 2],
+        options: &SvgOptions,
+        budget: &mut CompileBudget,
+    ) -> Result<bool, SvgError> {
+        // Resolve style on root `<svg>` itself (including opacity, clip-path, mask, filter!).
+        let Some((root_style, root_local)) =
+            self.resolve_doc_root_style(0, root_node, initial_vp, options, budget)?
+        else {
+            return Ok(false);
+        };
+
+        let root_needs_layer = root_local.opacity < 1.0
+            || root_local.blend_mode != BlendMode::Normal
+            || root_local.clip_path_id.is_some()
+            || root_local.mask_id.is_some()
+            || root_local.filter_raw.is_some();
+
+        if root_needs_layer {
+            self.push_root_layer(initial_ctm, initial_vp, &root_style, &root_local);
+        }
+
+        if let Some(last_child) = self.docs[0].doc.node(root_node).last_child {
+            let ctx = ChildCtx {
+                doc_idx: 0,
+                ctm: initial_ctm,
+                vp: initial_vp,
+                xml_depth: 1,
+                sub_depth: 0,
+            };
+            self.push_children(
+                last_child,
+                ctx,
+                Rc::new(root_style),
+                root_local.into_parent_rc(),
+            );
+        }
+
+        self.run(options, budget)?;
+        Ok(true)
+    }
+
+    fn return_to_scratch(self, scratch: &mut SvgCompileScratch) {
+        scratch.docs = self.docs;
+        scratch.spare_docs = self.spare_docs;
+        scratch.sinks = self.sinks;
+        scratch.spare_sinks = self.spare_sinks;
+        scratch.guard = self.guard;
+        scratch.tasks = self.tasks;
+        scratch.ancestors = self.ancestors;
+        scratch.use_cycle = self.use_cycle;
+        scratch.css_scratch = self.css_scratch;
+        scratch.xml = self.xml_scratch;
+        scratch.spare_id_keys = self.spare_id_keys;
+        scratch.recycle_active();
+    }
+
+    pub(super) fn push_sink(&mut self) {
+        let mut sink = self.spare_sinks.pop().unwrap_or_else(CmdSink::new);
+        sink.clear();
+        self.sinks.push(sink);
+    }
+
+    pub(super) fn recycle_sink_cmds(&mut self, mut sink: CmdSink) -> Vec<DrawCmd> {
+        let cmds = std::mem::take(&mut sink.cmds);
+        sink.clear();
+        if self.spare_sinks.len() < MAX_SPARE_SINKS {
+            self.spare_sinks.push(sink);
+        }
+        cmds
+    }
+
+    pub(super) fn recycle_doc(&mut self, mut doc: OwnedDoc) {
+        doc.clear(&mut self.spare_id_keys, MAX_SPARE_ID_KEYS);
+        if self.spare_docs.len() < MAX_SPARE_DOCS {
+            self.spare_docs.push(doc);
+        }
+    }
+
+    pub(super) fn parse_sub_svg(
+        &mut self,
+        bytes: &[u8],
+        budget: &mut CompileBudget,
+    ) -> Result<(OwnedDoc, [f32; 2], Transform, [f32; 2]), SvgError> {
+        let mut owned = self.spare_docs.pop().unwrap_or_default();
+        match parse_sub_svg_doc(
+            bytes,
+            budget,
+            &mut self.xml_scratch,
+            &mut self.spare_id_keys,
+            &mut owned,
+        ) {
+            Ok((intrinsic, vb_tf, vp)) => Ok((owned, intrinsic, vb_tf, vp)),
+            Err(err) => {
+                self.recycle_doc(owned);
+                Err(err)
+            }
+        }
+    }
+
     #[inline(never)]
     fn run(&mut self, options: &SvgOptions, budget: &mut CompileBudget) -> Result<(), SvgError> {
         while let Some(task) = self.tasks.pop() {

@@ -6,9 +6,10 @@ pub(crate) mod scan;
 
 use crate::geom::Transform;
 
+use crate::compile::scratch::{cap_string, cap_vec};
 use crate::limits::{CompileBudget, SvgError};
-use arena::{MAX_ARENA_LEN, parse_into};
-pub(crate) use arena::XmlStr;
+use arena::{MAX_ARENA_LEN, parse_into_existing};
+pub(crate) use arena::{XmlParseScratch, XmlStr};
 
 pub(crate) const SVG_NS: &str = "http://www.w3.org/2000/svg";
 pub(crate) const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
@@ -71,9 +72,9 @@ impl XmlNode {
 }
 
 /// Parsed XML document stored in flat `source`, `unescaped`, `attrs`, and `nodes` arenas.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct XmlDoc {
-    source: Box<str>,
+    source: String,
     unescaped: String,
     attrs: Vec<XmlAttr>,
     pub(crate) nodes: Vec<XmlNode>,
@@ -81,35 +82,112 @@ pub(crate) struct XmlDoc {
 }
 
 impl XmlDoc {
+    #[cfg(test)]
     /// Parses an SVG XML document iteratively while enforcing `budget.max_xml_depth` and `budget.max_nodes`.
     pub(crate) fn parse(input: &str, budget: &mut CompileBudget) -> Result<Self, SvgError> {
         Self::from_input(input, budget, false)
     }
 
+    #[cfg(test)]
     /// Parses an SVG inner fragment (without an outer `<svg>` wrapper) directly under a synthetic
     /// root `<svg>` node without rewriting the XML into a wrapper `<svg>` string.
     pub(crate) fn parse_fragment(input: &str, budget: &mut CompileBudget) -> Result<Self, SvgError> {
         Self::from_input(input, budget, true)
     }
 
+    #[cfg(test)]
     fn from_input(
         input: &str,
         budget: &mut CompileBudget,
         fragment: bool,
     ) -> Result<Self, SvgError> {
+        let mut doc = Self::default();
+        let mut scratch = XmlParseScratch::default();
+        doc.parse_into_reused(input, budget, fragment, &mut scratch)?;
+        Ok(doc)
+    }
+
+    /// Clears and reparses `input` into this document's existing arena allocations, reusing `scratch`.
+    pub(crate) fn parse_into_reused(
+        &mut self,
+        input: &str,
+        budget: &mut CompileBudget,
+        fragment: bool,
+        scratch: &mut XmlParseScratch,
+    ) -> Result<(), SvgError> {
+        self.clear();
         let stripped = input.strip_prefix('\u{FEFF}').unwrap_or(input);
         if stripped.len() > MAX_ARENA_LEN {
             return Err(SvgError::new("SVG is too large"));
         }
-        let source: Box<str> = stripped.into();
-        let parsed = parse_into(&source, budget, fragment)?;
-        Ok(Self {
-            source,
-            unescaped: parsed.unescaped,
-            attrs: parsed.attrs,
-            nodes: parsed.nodes,
-            root: parsed.root,
-        })
+        self.source.push_str(stripped);
+        match parse_into_existing(
+            &self.source,
+            budget,
+            fragment,
+            &mut self.unescaped,
+            &mut self.attrs,
+            &mut self.nodes,
+            scratch,
+        ) {
+            Ok(root) => {
+                self.root = root;
+                Ok(())
+            }
+            Err(err) => {
+                self.clear();
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.source.clear();
+        self.unescaped.clear();
+        self.attrs.clear();
+        self.nodes.clear();
+        self.root = 0;
+    }
+
+    pub(crate) fn clear_and_cap(&mut self, max_bytes: usize, max_entries: usize) -> bool {
+        self.root = 0;
+        let kept = cap_string(&mut self.source, max_bytes)
+            | cap_string(&mut self.unescaped, max_bytes)
+            | cap_vec(&mut self.attrs, max_entries)
+            | cap_vec(&mut self.nodes, max_entries);
+        kept > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_ptrs(&self) -> (*const u8, *const XmlNode, *const XmlAttr) {
+        (self.source.as_ptr(), self.nodes.as_ptr(), self.attrs.as_ptr())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_caps(&self) -> (usize, usize, usize, usize) {
+        (
+            self.source.capacity(),
+            self.unescaped.capacity(),
+            self.attrs.capacity(),
+            self.nodes.capacity(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reserve(&mut self, src: usize, unesc: usize, attrs: usize, nodes: usize) {
+        self.source.reserve(src);
+        self.unescaped.reserve(unesc);
+        self.attrs.reserve(attrs);
+        self.nodes.reserve(nodes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_is_empty(&self) -> bool {
+        self.source.is_empty()
+            && self.unescaped.is_empty()
+            && self.attrs.is_empty()
+            && self.nodes.is_empty()
+            && self.root == 0
     }
 
     /// When a fragment consists solely of a single root `<svg ...>...</svg>` element (ignoring

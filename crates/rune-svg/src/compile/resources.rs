@@ -9,10 +9,11 @@ use crate::limits::{
     CompileBudget, MAX_SUB_SVG_BYTES, MAX_SUB_SVG_XML_DEPTH, SvgError, decompress_svgz,
 };
 use crate::xml::{
-    Length, NodeId, NsKind, XmlDoc, resolve_root_viewport, view_box_transform,
+    Length, NodeId, NsKind, XmlDoc, XmlParseScratch, resolve_root_viewport, view_box_transform,
 };
 
 use super::defs::{DefsTable, MaskType, Units, ancestor_chain};
+use super::scratch::{MAX_SPARE_ID_KEYS, cap_vec};
 use super::shapes::{
     concat_tf, invert_tf, parse_transform, transform_rect_aabb,
 };
@@ -20,25 +21,69 @@ use super::walk::PendingLayer;
 use super::{ClipPlan, ClipShape, Paint, PatternPlan};
 
 /// Parsed document bundle stored in `CompileEngine::docs` for root & embedded sub-SVGs.
+#[derive(Default)]
 pub(crate) struct OwnedDoc {
     pub(crate) doc: XmlDoc,
     pub(crate) sheet: Stylesheet,
     pub(crate) defs: DefsTable,
 }
 
+impl OwnedDoc {
+    pub(crate) fn clear(&mut self, spare_id_keys: &mut Vec<String>, max_spare_keys: usize) {
+        self.doc.clear();
+        self.sheet = Stylesheet::default();
+        self.defs.clear(spare_id_keys, max_spare_keys);
+    }
+
+    pub(crate) fn clear_and_cap(
+        &mut self,
+        spare_id_keys: &mut Vec<String>,
+        max_spare_keys: usize,
+        max_bytes: usize,
+        max_entries: usize,
+        max_map_entries: usize,
+    ) -> bool {
+        self.sheet = Stylesheet::default();
+        let kept_doc = self.doc.clear_and_cap(max_bytes, max_entries);
+        let kept_defs = self
+            .defs
+            .clear_and_cap(spare_id_keys, max_spare_keys, max_map_entries);
+        kept_doc || kept_defs
+    }
+}
+
 /// Shared active resource cycle & depth guard across `<mask>`, `<clipPath>`, `<pattern>`,
 /// `<marker>`, `<filter>`, and `<feImage>` (keyed by `(doc_idx, NodeId)`).
+#[derive(Default)]
 pub(crate) struct ResourceGuard {
     active: Vec<(usize, NodeId)>,
     depth: usize,
 }
 
 impl ResourceGuard {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self {
-            active: Vec::new(),
-            depth: 0,
-        }
+        Self::default()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.active.clear();
+        self.depth = 0;
+    }
+
+    pub(crate) fn clear_and_cap(&mut self, max_entries: usize) -> usize {
+        self.depth = 0;
+        cap_vec(&mut self.active, max_entries)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_state(&self) -> (usize, usize, usize) {
+        (self.active.len(), self.active.capacity(), self.depth)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reserve(&mut self, n: usize) {
+        self.active.reserve(n);
     }
 
     pub(crate) fn can_enter(
@@ -97,12 +142,16 @@ pub(crate) struct PreparedMask {
     pub(crate) parent_mask_id: Option<Box<str>>,
 }
 
-/// Parses an embedded `data:image/svg+xml` sub-SVG iteratively into an [`OwnedDoc`] while
-/// charging the single shared `budget` directly (consistent counter propagation).
+/// Parses an embedded `data:image/svg+xml` sub-SVG iteratively into `dst` (reusing its arenas
+/// and `xml_scratch`/`spare_id_keys`) while charging the single shared `budget` directly.
 pub(crate) fn parse_sub_svg_doc(
     bytes: &[u8],
     budget: &mut CompileBudget,
-) -> Result<(OwnedDoc, [f32; 2], Transform, [f32; 2]), SvgError> {
+    xml_scratch: &mut XmlParseScratch,
+    spare_id_keys: &mut Vec<String>,
+    dst: &mut OwnedDoc,
+) -> Result<([f32; 2], Transform, [f32; 2]), SvgError> {
+    dst.clear(spare_id_keys, MAX_SPARE_ID_KEYS);
     let saved_max_bytes = budget.max_bytes;
     let saved_max_depth = budget.max_xml_depth;
     let saved_max_text = budget.max_text_bytes;
@@ -114,7 +163,7 @@ pub(crate) fn parse_sub_svg_doc(
     budget.max_text_bytes = budget.max_text_bytes.min(budget.text_bytes_used.saturating_add(sub_max_bytes));
     budget.max_tref_bytes = budget.max_tref_bytes.min(budget.tref_bytes_used.saturating_add(sub_max_bytes));
 
-    let res = (|| -> Result<(OwnedDoc, [f32; 2], Transform, [f32; 2]), SvgError> {
+    let res = (|| -> Result<([f32; 2], Transform, [f32; 2]), SvgError> {
         if bytes.len() > sub_max_bytes {
             return Err(SvgError::new("SVG is too large"));
         }
@@ -126,22 +175,26 @@ pub(crate) fn parse_sub_svg_doc(
             bytes
         };
         let text = std::str::from_utf8(raw).map_err(|_| SvgError::new("SVG is not UTF-8"))?;
-        let doc = XmlDoc::parse(text, budget)?;
-        let (intrinsic, vb, par) = resolve_root_viewport(&doc)?;
+        dst.doc.parse_into_reused(text, budget, false, xml_scratch)?;
+        let (intrinsic, vb, par) = resolve_root_viewport(&dst.doc)?;
         let root_vb_tf = match vb {
             Some(v) => view_box_transform(v, 0.0, 0.0, intrinsic[0], intrinsic[1], par),
             None => Transform::IDENTITY,
         };
-        let sheet = Stylesheet::from_doc(&doc, budget)?;
-        let defs = DefsTable::build(&doc);
+        dst.sheet = Stylesheet::from_doc(&dst.doc, budget)?;
+        dst.defs
+            .populate_from(&dst.doc, spare_id_keys, MAX_SPARE_ID_KEYS);
         let vp = vb.map_or(intrinsic, |v| [v.w, v.h]);
-        Ok((OwnedDoc { doc, sheet, defs }, intrinsic, root_vb_tf, vp))
+        Ok((intrinsic, root_vb_tf, vp))
     })();
 
     budget.max_bytes = saved_max_bytes;
     budget.max_xml_depth = saved_max_depth;
     budget.max_text_bytes = saved_max_text;
     budget.max_tref_bytes = saved_max_tref;
+    if res.is_err() {
+        dst.clear(spare_id_keys, MAX_SPARE_ID_KEYS);
+    }
     res
 }
 

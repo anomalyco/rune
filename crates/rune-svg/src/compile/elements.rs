@@ -16,12 +16,12 @@ use super::defs::ancestor_chain;
 use super::image::{ResolvedImage, resolve_image_href};
 use super::marker::{MarkerPos, marker_transform, path_marker_placements};
 use super::resources::{
-    PendingPattern, charge_text_subtree_budgets, is_non_rendering_tag, parse_sub_svg_doc,
-    record_bbox, resolve_paint_nonrecursive,
+    PendingPattern, charge_text_subtree_budgets, is_non_rendering_tag, record_bbox,
+    resolve_paint_nonrecursive,
 };
 use super::shapes::{build_shape, concat_tf, parse_transform, transform_rect_aabb};
 use super::style::{InheritedStyle, LocalProps, SvgTag};
-use super::walk::{ChildCtx, CmdSink, CompileEngine, PendingLayer, WalkTask};
+use super::walk::{ChildCtx, CompileEngine, PendingLayer, WalkTask};
 use super::{DrawCmd, FillStyle, StrokeStyle};
 
 #[inline]
@@ -378,7 +378,7 @@ impl CompileEngine {
                             }
                             ResolvedImage::SubSvg(sub_bytes) => {
                                 let (sub_doc, [sw, sh], sub_vb_tf, sub_vp) =
-                                    parse_sub_svg_doc(&sub_bytes, budget)?;
+                                    self.parse_sub_svg(&sub_bytes, budget)?;
                                 let iw = iw_opt.unwrap_or(sw);
                                 let ih = ih_opt.unwrap_or(sh);
                                 if is_finite_rect(ix, iy, iw, ih) {
@@ -425,6 +425,8 @@ impl CompileEngine {
                                             budget,
                                         )?;
                                     }
+                                } else {
+                                    self.recycle_doc(sub_doc);
                                 }
                             }
                             ResolvedImage::SkippedRaster => {}
@@ -635,7 +637,7 @@ impl CompileEngine {
         if !self.guard.enter(doc_idx, pat.pattern_node, budget)? {
             return Ok(());
         }
-        self.sinks.push(CmdSink::new());
+        self.push_sink();
         let saved_anc = std::mem::replace(
             &mut self.ancestors,
             ancestor_chain(&self.docs[doc_idx].doc, pat.content_node),
@@ -686,7 +688,7 @@ impl CompileEngine {
                 if !self.guard.enter(doc_idx, target, budget)? {
                     return Ok(());
                 }
-                self.sinks.push(CmdSink::new());
+                self.push_sink();
                 let saved_anc = std::mem::replace(
                     &mut self.ancestors,
                     ancestor_chain(&self.docs[doc_idx].doc, target),
@@ -717,11 +719,11 @@ impl CompileEngine {
                 });
             }
             PendingFeImage::SubSvg { prim_idx, bytes } => {
-                let (sub_doc, _intrinsic, sub_vb_tf, sub_vp) = parse_sub_svg_doc(&bytes, budget)?;
+                let (sub_doc, _intrinsic, sub_vb_tf, sub_vp) = self.parse_sub_svg(&bytes, budget)?;
                 let new_doc_idx = self.docs.len();
                 let sub_root = sub_doc.doc.root;
                 self.docs.push(sub_doc);
-                self.sinks.push(CmdSink::new());
+                self.push_sink();
                 let saved_anc = std::mem::replace(&mut self.ancestors, vec![sub_root]);
                 let saved_use = std::mem::take(&mut self.use_cycle);
                 self.tasks.push(WalkTask::RestoreContext {
