@@ -19,6 +19,9 @@ mod edit_tests;
 #[cfg(test)]
 #[path = "table/selection_tests.rs"]
 mod selection_tests;
+#[cfg(test)]
+#[path = "table/tsv_fast_tests.rs"]
+mod tsv_fast_tests;
 
 pub use builder::{
     Table, TableCellSelectHandler, TableHeaderRender, TableHeaderRenderState, TableRowIdFn,
