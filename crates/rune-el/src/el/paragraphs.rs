@@ -1,7 +1,10 @@
 //! `El::dir_by_paragraph`: each paragraph of a text in the direction of its own words, as CSS's
 //! `unicode-bidi: plaintext` lays a block's paragraphs out.
+use std::cell::{Cell, RefCell};
+
+use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
+
 use super::*;
-use rune_text_types::paragraph_ranges as paragraphs;
 
 impl El {
     /// Lays out each newline-ended line as its own `Layout`, reusing
@@ -60,77 +63,245 @@ impl El {
     /// placeholder laid out in the placeholder's own. A secure, live, truncated or
     /// line-clamped text, or a one-line field, stays one text in its first paragraph's direction.
     pub fn dir_by_paragraph(mut self) -> El {
-        let Some(t) = self.text.as_mut() else { return self };
-        let next = step_text_dir(t.dir(), TextDirEvent::ByParagraph);
-        t.set_dir(next);
-        t.clear_shape();
-        if self.cold.input.is_some() {
-            return self;
-        }
-        // Each paragraph's direction skips its isolates, and its piece takes their marks.
-        t.flags.set_sealed_isolates(false);
-        t.apply_isolates();
-        let paragraphs = paragraphs(&t.content);
-        // A paragraph with no strong character reads the way the one before it does, and the
-        // first ones the way the element does (None here, as it isn't flattened yet).
-        let mut dirs: Vec<(Option<Direction>, bool)> = Vec::with_capacity(paragraphs.len());
-        let mut last_dir = None;
-        for &(a, b) in &paragraphs {
-            let own = Direction::of(&t.content[a..b]);
-            last_dir = own.or(last_dir);
-            dirs.push((last_dir, own.is_none()));
-        }
-        let projection_crosses_paragraph = t.cold.get().is_some_and(|c| {
-            c.concealed.iter().any(|&(s, e)| !inside_one_paragraph(&paragraphs, s, e))
-                || c.replacements.iter().any(|(s, e, _)| !inside_one_paragraph(&paragraphs, *s, *e))
-                || c.a11y_replacements.iter().any(|(s, e, _)| !inside_one_paragraph(&paragraphs, *s, *e))
-        });
-        let whole = t.redacted || t.cold.live.is_some() || t.cold.advance_in.is_some() || t.cold.text_path.is_some() || !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || t.truncate || t.truncate_fade || t.max_lines > 0 || projection_crosses_paragraph;
-        if whole || dirs.iter().all(|&(d, _)| d == dirs[0].0) {
-            return self;
-        }
-        let Some(t) = self.text.take() else { return self };
-        let cursor = self.handlers.cursor;
-        // The I-beam `El::selectable` gave stays its own on every piece, so an
-        // `El::selection_enabled(false)` subtree still takes it back; the column, which keeps no
-        // text, drops it.
-        let given = t.flags.has(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR);
-        let a11y_disabled = self.cold.a11y.disabled;
-        let focus_disabled = self.cold.focus.disabled;
-        let focus_opt_out = self.cold.focus.opt_out;
-        let last = paragraphs.len() - 1;
-        let mut clipper = ColdClipper::new(&t);
-        use std::fmt::Write as _;
-        let mut pieces: Vec<El> = Vec::with_capacity(paragraphs.len() + self.children.len());
-        for (k, &range) in paragraphs.iter().enumerate() {
-            let mut key = String::with_capacity(8);
-            write!(&mut key, "p{k}").ok();
-            let mut e = text(String::new()).key(key);
-            // A line of digits or punctuation under an Arabic one reads right to left with it.
-            if let (Some(d), true) = dirs[k] {
-                e = e.dir(d);
+        let first_sep = {
+            let Some(t) = self.text.as_mut() else { return self };
+            let next = step_text_dir(t.dir(), TextDirEvent::ByParagraph);
+            t.set_dir(next);
+            t.clear_shape();
+            if self.cold.input.is_some() {
+                return self;
             }
-            let links = paragraph(&t, &mut clipper, k, range, k == last, &mut e);
-            if let Some(c) = cursor { e = e.cursor(c); }
-            if given && let Some(pt) = &mut e.text { pt.flags.set(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR, true); }
-            if a11y_disabled { e.cold_mut().a11y.disabled = true; }
-            if focus_disabled || focus_opt_out {
-                let f = &mut *e.cold_mut().focus;
-                f.disabled = focus_disabled;
-                f.opt_out = true;
-            } else if links {
-                e.cold_mut().focus.enabled = true;
+            // Each paragraph's direction skips its isolates, and its piece takes their marks.
+            t.flags.set_sealed_isolates(false);
+            t.apply_isolates();
+            if is_always_whole(t) {
+                return self;
             }
-            pieces.push(e);
-        }
-        // The links' Tab stops went with them.
-        if !t.cold.links.is_empty() && let Some(c) = self.cold.get_mut_if_some() { c.focus.enabled = false; }
-        if self.role == RoleTag::TEXT { self.role = RoleTag::GROUP; }
-        self.style.set_flex_direction(FlexDirection::Column);
-        pieces.append(&mut self.children);
-        self.children = pieces;
-        self
+            let Some(sep) = next_paragraph_sep(t.content.as_bytes(), 0) else {
+                return self;
+            };
+            sep
+        };
+        with_paragraph_scratch(move |scratch| {
+            let Some(t) = self.text.as_deref() else { return self };
+            fill_paragraph_ranges_from(&t.content, first_sep, &mut scratch.ranges);
+            if projection_crosses_paragraph(t, &scratch.ranges) {
+                return self;
+            }
+            // A paragraph with no strong character reads the way the one before it does, and the
+            // first ones the way the element does (None here, as it isn't flattened yet).
+            scratch.dirs.clear();
+            scratch.dirs.reserve(scratch.ranges.len());
+            let mut last_dir = None;
+            for &(a, b) in &scratch.ranges {
+                let own = Direction::of(&t.content[a..b]);
+                last_dir = own.or(last_dir);
+                scratch.dirs.push((last_dir, own.is_none()));
+            }
+            let first_dir = scratch.dirs[0].0;
+            if scratch.dirs.iter().all(|&(d, _)| d == first_dir) {
+                return self;
+            }
+            let Some(t) = self.text.take() else { return self };
+            let cursor = self.handlers.cursor;
+            // The I-beam `El::selectable` gave stays its own on every piece, so an
+            // `El::selection_enabled(false)` subtree still takes it back; the column, which keeps no
+            // text, drops it.
+            let given = t.flags.has(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR);
+            let a11y_disabled = self.cold.a11y.disabled;
+            let focus_disabled = self.cold.focus.disabled;
+            let focus_opt_out = self.cold.focus.opt_out;
+            let last = scratch.ranges.len() - 1;
+            let mut clipper = ColdClipper::new(&t);
+            use std::fmt::Write as _;
+            let mut pieces: Vec<El> = Vec::with_capacity(scratch.ranges.len() + self.children.len());
+            for (k, &range) in scratch.ranges.iter().enumerate() {
+                let mut key = String::with_capacity(8);
+                write!(&mut key, "p{k}").ok();
+                let mut e = text(String::new()).key(key);
+                // A line of digits or punctuation under an Arabic one reads right to left with it.
+                if let (Some(d), true) = scratch.dirs[k] {
+                    e = e.dir(d);
+                }
+                let links = paragraph(&t, &mut clipper, k, range, k == last, &mut e);
+                if let Some(c) = cursor { e = e.cursor(c); }
+                if given && let Some(pt) = &mut e.text { pt.flags.set(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR, true); }
+                if a11y_disabled { e.cold_mut().a11y.disabled = true; }
+                if focus_disabled || focus_opt_out {
+                    let f = &mut *e.cold_mut().focus;
+                    f.disabled = focus_disabled;
+                    f.opt_out = true;
+                } else if links {
+                    e.cold_mut().focus.enabled = true;
+                }
+                pieces.push(e);
+            }
+            // The links' Tab stops went with them.
+            if !t.cold.links.is_empty() && let Some(c) = self.cold.get_mut_if_some() { c.focus.enabled = false; }
+            if self.role == RoleTag::TEXT { self.role = RoleTag::GROUP; }
+            self.style.set_flex_direction(FlexDirection::Column);
+            pieces.append(&mut self.children);
+            self.children = pieces;
+            self
+        })
     }
+}
+
+/// Maximum element capacity kept warm per pooled vector after an active thread trim hook fires.
+const ACTIVE_TRIM_CAP: usize = 32;
+/// Maximum element capacity kept warm per pooled vector between calls in steady state.
+const MAX_RETAINED_CAP: usize = 256;
+
+/// Per-thread scratch buffers reused across multi-paragraph [`El::dir_by_paragraph`] calls.
+#[derive(Default)]
+struct ParagraphScratch {
+    ranges: Vec<(usize, usize)>,
+    dirs: Vec<(Option<Direction>, bool)>,
+}
+
+rune_core::tls::thread_local! {
+    static PARAGRAPH_SCRATCH: RefCell<Option<ParagraphScratch>> = const { RefCell::new(None) };
+    static PARAGRAPH_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static PARAGRAPH_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn clear_and_cap_vec<T>(vec: &mut Vec<T>, max_cap: usize) -> usize {
+    vec.clear();
+    if vec.capacity() > max_cap {
+        vec.shrink_to(max_cap);
+        if vec.capacity() > max_cap { *vec = Vec::new(); }
+    }
+    vec.capacity()
+}
+
+#[inline]
+fn clear_and_cap_scratch(scratch: &mut ParagraphScratch, max_cap: usize) -> bool {
+    (clear_and_cap_vec(&mut scratch.ranges, max_cap) | clear_and_cap_vec(&mut scratch.dirs, max_cap)) > 0
+}
+
+#[inline]
+fn take_pooled_scratch() -> Option<ParagraphScratch> {
+    PARAGRAPH_SCRATCH.try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take())).ok().flatten()
+}
+
+fn park_scratch(scratch: ParagraphScratch, expected_epoch: u64) {
+    let stale_epoch = expected_epoch.wrapping_add(1);
+    let mut incoming = Some(scratch);
+    PARAGRAPH_SCRATCH.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && slot.is_none()
+            && PARAGRAPH_REST_EPOCH.try_with(Cell::get).unwrap_or(stale_epoch) == expected_epoch
+        {
+            *slot = incoming.take();
+        }
+    }).ok();
+    drop(incoming);
+}
+
+fn trim_paragraph_scratch() {
+    let epoch = PARAGRAPH_REST_EPOCH.try_with(|e| { let next = e.get().wrapping_add(1); e.set(next); next }).ok();
+    let Some(mut scratch) = take_pooled_scratch() else { return };
+    let Some(epoch) = epoch else { drop(scratch); return };
+    if clear_and_cap_scratch(&mut scratch, ACTIVE_TRIM_CAP) { park_scratch(scratch, epoch); }
+}
+
+fn release_paragraph_scratch() {
+    PARAGRAPH_REST_EPOCH.try_with(|e| e.set(e.get().wrapping_add(1))).ok();
+    let evicted = take_pooled_scratch();
+    drop(evicted);
+}
+
+#[cold]
+#[inline(never)]
+fn register_paragraph_hooks() {
+    register_thread_trim_hook(trim_paragraph_scratch);
+    register_thread_rest_hook(release_paragraph_scratch);
+}
+
+struct ParagraphScratchGuard {
+    scratch: ParagraphScratch,
+    rest_epoch: u64,
+}
+
+impl Drop for ParagraphScratchGuard {
+    fn drop(&mut self) {
+        let stale_epoch = self.rest_epoch.wrapping_add(1);
+        if PARAGRAPH_REST_EPOCH.try_with(Cell::get).unwrap_or(stale_epoch) != self.rest_epoch {
+            return;
+        }
+        let mut scratch = std::mem::take(&mut self.scratch);
+        if clear_and_cap_scratch(&mut scratch, MAX_RETAINED_CAP) {
+            park_scratch(scratch, self.rest_epoch);
+        }
+    }
+}
+
+/// Runs `f` with a cleared [`ParagraphScratch`] taken from this thread's slot, or a fresh fallback
+/// when entered re-entrantly, under borrow contention, or during TLS teardown.
+fn with_paragraph_scratch<R>(f: impl FnOnce(&mut ParagraphScratch) -> R) -> R {
+    if !PARAGRAPH_HOOKS_REGISTERED.try_with(|flag| flag.replace(true)).unwrap_or(true) {
+        register_paragraph_hooks();
+    }
+    let rest_epoch = PARAGRAPH_REST_EPOCH.try_with(Cell::get).unwrap_or(0);
+    let mut guard = ParagraphScratchGuard { scratch: take_pooled_scratch().unwrap_or_default(), rest_epoch };
+    debug_assert!(guard.scratch.ranges.is_empty() && guard.scratch.dirs.is_empty());
+    let out = f(&mut guard.scratch);
+    drop(guard);
+    out
+}
+
+#[inline]
+fn text_extra(t: &TextSpec) -> Option<&TextExtra> { t.cold.get()?.rare.get()?.extra.get() }
+
+#[inline]
+fn is_always_whole(t: &TextSpec) -> bool {
+    t.redacted || t.truncate || t.truncate_fade || t.max_lines > 0
+        || text_extra(t).is_some_and(|ex| {
+            ex.live.is_some() || ex.advance_in.is_some() || ex.text_path.is_some()
+                || !ex.inline_boxes.is_empty() || ex.trailing_last_line.is_some()
+        })
+}
+
+fn projection_crosses_paragraph(t: &TextSpec, paragraphs: &[(usize, usize)]) -> bool {
+    text_extra(t).is_some_and(|ex| {
+        ex.concealed.iter().any(|&(s, e)| !inside_one_paragraph(paragraphs, s, e))
+            || ex.replacements.iter().any(|(s, e, _)| !inside_one_paragraph(paragraphs, *s, *e))
+            || ex.a11y_replacements.iter().any(|(s, e, _)| !inside_one_paragraph(paragraphs, *s, *e))
+    })
+}
+
+/// Returns `(sep_start, sep_end)` for the first UAX #9 `BidiClass::ParagraphSeparator` at or after
+/// `i` in valid UTF-8 `bytes` (`LF`, `CR`, `CRLF` as one, `U+001C..=U+001E`, `U+0085`, `U+2029`),
+/// matching `rune_text_types::paragraph_ranges`.
+#[inline]
+fn next_paragraph_sep(bytes: &[u8], mut i: usize) -> Option<(usize, usize)> {
+    while i < bytes.len() {
+        let len = match bytes[i] {
+            b'\n' | 0x1C..=0x1E => 1,
+            b'\r' => if bytes.get(i + 1) == Some(&b'\n') { 2 } else { 1 },
+            0xC2 if bytes.get(i + 1) == Some(&0x85) => 2,
+            0xE2 if bytes.get(i + 1) == Some(&0x80) && bytes.get(i + 2) == Some(&0xA9) => 3,
+            _ => { i += 1; continue; }
+        };
+        return Some((i, i + len));
+    }
+    None
+}
+
+/// Fills `out` with `content`'s paragraph byte ranges starting from the already-located first
+/// separator `sep`, matching `rune_text_types::paragraph_ranges`.
+fn fill_paragraph_ranges_from(content: &str, mut sep: (usize, usize), out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    let bytes = content.as_bytes();
+    let mut start = 0;
+    loop {
+        out.push((start, sep.0));
+        start = sep.1;
+        let Some(next) = next_paragraph_sep(bytes, start) else { break };
+        sep = next;
+    }
+    out.push((start, bytes.len()));
 }
 
 use crate::cold::Cold;
@@ -580,3 +751,7 @@ fn paragraph(
 #[cfg(test)]
 #[path = "paragraphs_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "paragraphs_fast_tests.rs"]
+mod fast_tests;
