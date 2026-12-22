@@ -35,8 +35,8 @@ fn elem<S: 'static>(rt: &Runtime<S>, key: &str) -> crate::runtime::ElementInfo {
 fn node_of<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a crate::runtime::Node {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
@@ -568,7 +568,7 @@ fn secure_ancestor_virtual_rows_never_demote_or_copy_mounted_or_pinned_inputs() 
     settle(&mut rt);
 
     // Mounted rows under `.secure()` ancestor stay `InputSpec` and never demote.
-    for n in rt.core().tree.nodes.iter().filter(|n| n.key.as_deref() == Some("secret-cell")) {
+    for n in rt.core().tree.walk_nodes().map(|(_, n)| n).filter(|n| n.key.as_deref() == Some("secret-cell")) {
         assert!(n.input.is_some(), "secure ancestor must prevent virtual-row input demotion");
         assert!(!n.text().is_some_and(|t| t.selectable));
     }

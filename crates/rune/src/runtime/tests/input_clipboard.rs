@@ -105,7 +105,7 @@ fn single_line_input_scrolls_to_the_caret_instead_of_wrapping() {
     edit.focused = true;
     let mut rt = Runtime::new(edit, view, (100.0, 24.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("search")).unwrap();
+    let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("search")).unwrap();
     let path = n.path.clone();
     assert_eq!(n.text_layout().and_then(crate::text::TextLayout::single).unwrap().lines().count(), 1);
     let scroll = rt.edit.input_scroll[path.as_str()];
@@ -210,7 +210,7 @@ fn grapheme_arrow_caret_hit_tests_roundtrip_after_single_line_scroll() {
     rt.frame(0.0);
     rt.key(KeyEvent { key: crate::Key::Home, mods: Default::default() });
     rt.frame(0.0);
-    let path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("search")).unwrap().path.clone();
+    let path = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("search")).unwrap().path.clone();
     let mut offset = 0;
     for grapheme in graphemes {
         offset += grapheme.len();
@@ -489,8 +489,8 @@ fn clipboard_requests_follow_handler_order_and_are_consumed_once() {
     edit.anchor = 0;
     let mut rt = Runtime::new(edit, view, (300.0, 200.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let button = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("copy")).unwrap().path.clone();
-    let input = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
+    let button = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("copy")).unwrap().path.clone();
+    let input = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
     rt.set_focus(Some(input.to_string()), true);
     let copy_key = KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } };
     rt.frame.queue.push(Action::Press(button.to_string(), crate::PointerButton::Primary, false, None, 0));

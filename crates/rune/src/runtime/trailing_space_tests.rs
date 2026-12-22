@@ -17,9 +17,7 @@ fn style() -> TextStyle {
 
 fn node_index<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
@@ -33,7 +31,7 @@ fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 
 fn point_at_byte<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> (f32, f32) {
     let i = node_index(rt, key);
-    let n = &rt.tree.nodes[i];
+    let n = rt.tree.node(i);
     let piece = n.text_layout().expect("text_layout").view().piece_at(byte);
     let (l, shaped) = (piece.layout, piece.shaped(byte));
     let s = rt.env.scale;
@@ -102,9 +100,9 @@ fn unset_element_allocates_no_cold_block_and_preserves_el_and_text_spec_sizes() 
     let b = node_index(&rt, "b");
     let t = node_index(&rt, "t");
     let c = node_index(&rt, "c");
-    assert!(rt.tree.nodes[b].cold.is_empty());
-    assert!(rt.tree.nodes[t].cold.is_empty());
-    assert!(!rt.tree.nodes[c].cold.is_empty());
+    assert!(rt.tree.node(b).cold.is_empty());
+    assert!(rt.tree.node(t).cold.is_empty());
+    assert!(!rt.tree.node(c).cold.is_empty());
     assert!(rt.core().trailing_space_on_double_click_for(t));
     assert!(!rt.core().trailing_space_on_double_click_for(c));
 }

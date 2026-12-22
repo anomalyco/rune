@@ -116,11 +116,9 @@ fn runtime() -> Runtime<State> {
 fn text_point_at<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize, frac: f32) -> (f32, f32) {
     let i = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"));
-    let n = &rt.tree.nodes[i];
+    let n = rt.tree.node(i);
     let spec = n.text().unwrap();
     let flow = n.text_layout().unwrap().view();
     let piece = flow.piece_at(byte);
@@ -142,11 +140,9 @@ fn text_point_at<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize, frac: f32)
 fn input_byte_edge<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> (f32, f32) {
     let i = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"));
-    let n = &rt.tree.nodes[i];
+    let n = rt.tree.node(i);
     let spec = n.text().unwrap();
     let inp = n.input.as_deref().unwrap();
     let disp = inp.edit.display_index(byte);
@@ -330,7 +326,7 @@ fn drop_into_input_or_drop_zone_copies_and_self_drop_is_noop() {
     assert_eq!(rt.state.dst_changes, 1);
 
     // Read-only source text itself was never mutated.
-    let single_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("single")).unwrap();
+    let single_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("single")).unwrap();
     assert_eq!(single_node.text().unwrap().content_str(), "hello world");
 
     // Dropping onto a read-only text_input does not mutate it and keeps selection intact.
@@ -673,12 +669,12 @@ fn demoted_readonly_input_preserves_drag_selection_false_without_growing_hot_str
     rt.set_os_drag(true);
     rt.frame(0.0);
 
-    let off_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("ro-off")).unwrap();
-    let on_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("ro-on")).unwrap();
-    assert!(rt.tree.nodes[off_i].input.is_none(), "ro-off must demote");
-    assert!(rt.tree.nodes[on_i].input.is_none(), "ro-on must demote");
-    assert!(rt.tree.nodes[off_i].text().unwrap().cold.no_drag_selection);
-    assert!(!rt.tree.nodes[on_i].text().unwrap().cold.no_drag_selection);
+    let off_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("ro-off")).unwrap();
+    let on_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("ro-on")).unwrap();
+    assert!(rt.tree.node(off_i).input.is_none(), "ro-off must demote");
+    assert!(rt.tree.node(on_i).input.is_none(), "ro-on must demote");
+    assert!(rt.tree.node(off_i).text().unwrap().cold.no_drag_selection);
+    assert!(!rt.tree.node(on_i).text().unwrap().cold.no_drag_selection);
     assert!(!rt.core().can_drag_selection_out(off_i));
     assert!(rt.core().can_drag_selection_out(on_i));
 
@@ -696,7 +692,7 @@ fn demoted_readonly_input_preserves_drag_selection_false_without_growing_hot_str
     // Re-enabling drag_selection on the demoted field updates the node and allows dragging.
     rt.update(|s, _| s.allow_drag = true);
     rt.frame(1.0);
-    let off_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("ro-off")).unwrap();
+    let off_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("ro-off")).unwrap();
     assert!(rt.core().can_drag_selection_out(off_i));
     rt.update(|_, tx| tx.select_text("ro-off", 0..7));
     rt.frame(1.0);
@@ -895,7 +891,7 @@ fn bounded_copy_extraction_caps_single_piece_and_stops_when_full() {
     assert!(ua_out.bytes().all(|b| b == b'b'));
 
     let rt = runtime();
-    let idx = |key: &str| rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
+    let idx = |key: &str| rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap();
     let (g1, g2) = (idx("g1"), idx("g2"));
     assert_eq!(rt.core().join_mounted_ranges(&[(g1, 0, 10)], 10, |_, _, _| {}), ("Alpha beta".into(), false));
 
@@ -920,7 +916,7 @@ fn bounded_copy_extraction_caps_single_piece_and_stops_when_full() {
         Env::new(true, 1.0),
     );
     u_rt.frame(0.0);
-    let uidx = |key: &str| u_rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
+    let uidx = |key: &str| u_rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap();
     let (u1, u2) = (uidx("u1"), uidx("u2"));
     seen = 0;
     let utf8_stop = u_rt.core().join_mounted_ranges(&[(u1, 0, 6), (u2, 0, 1)], 3, |_, _, _| seen += 1);

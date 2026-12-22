@@ -70,7 +70,7 @@ fn close(a: [f32; 4], b: [f32; 4]) -> bool {
 }
 
 fn text_node_index(rt: &Runtime<Doc>) -> usize {
-    rt.tree.nodes.iter().position(|n| n.text().is_some()).expect("text node")
+    rt.tree.find_slot(|n| n.text().is_some()).expect("text node")
 }
 
 #[test]
@@ -83,7 +83,7 @@ fn keyed_highlight_target_lays_out_only_matching_highlights() {
     let i = text_node_index(&rt);
     let all_boxes = core.highlight_boxes_in(&core.tree.nodes, i, core.node_target(i), 1.0);
     let expected_for = |key: &str| {
-        let spec = core.tree.nodes[i].text().unwrap();
+        let spec = core.tree.node(i).text().unwrap();
         let wanted: Vec<usize> = spec.cold.highlights.iter().enumerate()
             .filter_map(|(k, h)| (h.key.as_deref() == Some(key)).then_some(k))
             .collect();
@@ -116,7 +116,7 @@ fn keyed_highlight_inline_target_lays_out_only_matching_highlights() {
 
     let core = rt.core();
     let i = text_node_index(&rt);
-    let n = &core.tree.nodes[i];
+    let n = core.tree.node(i);
     let spec = n.text().unwrap();
     let all_inline = core.span_inline_boxes(n, core.node_target(i), 1.0, spec.cold.highlights.iter().map(|h| (h.start, h.end)));
     let expected_for = |key: &str| {
@@ -153,7 +153,7 @@ fn find_highlight_lays_out_only_first_matching_highlight() {
     let i = text_node_index(&rt);
     let drawn_boxes = core.highlight_boxes(i, core.drawn_box(i));
     let expected_center = |key: &str| {
-        let spec = core.tree.nodes[i].text().unwrap();
+        let spec = core.tree.node(i).text().unwrap();
         let k = spec.cold.highlights.iter().position(|h| h.key.as_deref() == Some(key)).unwrap();
         let (_, r) = drawn_boxes.iter().find(|(j, _)| *j == k).unwrap();
         ((r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5)
@@ -273,7 +273,7 @@ fn settle_link_doc(rt: &mut Runtime<LinkDoc>) {
 }
 
 fn link_text_node_index(rt: &Runtime<LinkDoc>) -> usize {
-    rt.tree.nodes.iter().position(|n| n.text().is_some()).expect("text node")
+    rt.tree.find_slot(|n| n.text().is_some()).expect("text node")
 }
 
 #[test]
@@ -286,7 +286,7 @@ fn find_link_lays_out_only_first_matching_link() {
     let i = link_text_node_index(&rt);
     let drawn_boxes = core.link_boxes(i, core.drawn_box(i));
     let link_index = |id: &str| {
-        core.tree.nodes[i].text().unwrap().cold.links.iter().position(|l| l.id == id).unwrap()
+        core.tree.node(i).text().unwrap().cold.links.iter().position(|l| l.id == id).unwrap()
     };
     let expected_center = |id: &str| {
         let k = link_index(id);
@@ -330,7 +330,7 @@ fn focused_link_menu_lays_out_only_focused_link() {
     let i = link_text_node_index(&rt);
     let drawn_boxes = rt.core().link_boxes(i, rt.core().drawn_box(i));
     let expected_bottom_left = |rt: &Runtime<LinkDoc>, id: &str| {
-        let k = rt.core().tree.nodes[i].text().unwrap().cold.links.iter().position(|l| l.id == id).unwrap();
+        let k = rt.core().tree.node(i).text().unwrap().cold.links.iter().position(|l| l.id == id).unwrap();
         let (_, r) = drawn_boxes.iter().find(|(j, _)| *j == k).unwrap();
         (r[0], r[3])
     };
@@ -747,7 +747,7 @@ fn link_fx_decos_matches_reference_for_split_rings_inline_code_and_overlaps() {
     }
 }
 fn reference_link_at(core: &RuntimeCore, i: usize, x: f32, y: f32) -> Option<usize> {
-    if core.tree.nodes[i].text().is_none_or(|t| t.cold.links.is_empty()) { return None; }
+    if core.tree.node(i).text().is_none_or(|t| t.cold.links.is_empty()) { return None; }
     let (rect, ux, uy) = core.unturned_box_and_point(i, x, y);
     core.link_boxes(i, rect).into_iter()
         .find(|(_, r)| contains(*r, ux, uy)).map(|(k, _)| k)
@@ -857,7 +857,7 @@ fn link_at_matches_reference_for_clip_edges_overlaps_elided_and_paragraphs() {
     }
     let mut rt = Runtime::new(ClipDoc { body, links }, clip_view, (260.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let ci = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("clipped")).unwrap();
+    let ci = rt.tree.find_slot(|n| n.key.as_deref() == Some("clipped")).unwrap();
     let cboxes = rt.core().link_boxes(ci, rt.core().drawn_box(ci));
     let (_, straddle) = cboxes.iter().copied().find(|(_, r)| r[0] < 45.0 && r[2] > 45.0)
         .expect("a link should straddle the x=45 clip edge");
@@ -887,7 +887,7 @@ fn link_at_matches_reference_for_clip_edges_overlaps_elided_and_paragraphs() {
     }
     let mut ort = Runtime::new((), overlap_view, (240.0, 60.0), Env::new(true, 1.0));
     ort.frame(0.0);
-    let oi = ort.tree.nodes.iter().position(|n| n.text().is_some()).unwrap();
+    let oi = ort.tree.find_slot(|n| n.text().is_some()).unwrap();
     let oboxes = ort.core().link_boxes(oi, ort.core().drawn_box(oi));
     for (_, r) in &oboxes {
         let (mx, my) = ((r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5);
@@ -931,7 +931,7 @@ third para";
     let mut prt = Runtime::new((), para_elided_view, (240.0, 200.0), Env::new(true, 1.0));
     prt.frame(0.0);
     for key in ["para", "elided"] {
-        let ni = prt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
+        let ni = prt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap();
         let boxes = prt.core().link_boxes(ni, prt.core().drawn_box(ni));
         assert!(!boxes.is_empty(), "{key} should have link boxes");
         for (_, r) in &boxes {

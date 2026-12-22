@@ -170,7 +170,7 @@ fn window_change_remounts_without_running_view_or_rebuilding_staying_items() {
     assert_eq!(mounted_child_keys(&rt, "canvas"), vec!["n0", "n1", "n2"]);
     assert_eq!(src.take_built(), vec!["n0", "n1", "n2"]);
 
-    let n1_before = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("n1")).unwrap();
+    let n1_before = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("n1")).unwrap();
     let (n1_id, n1_epoch) = (n1_before.id, n1_before.epoch);
     let sub_n1 = rt.core().frame.live_subscription(src.live_for("n1").source.id()).expect("n1 subscribed");
     let sub_n0_id = src.live_for("n0").source.id();
@@ -191,7 +191,7 @@ fn window_change_remounts_without_running_view_or_rebuilding_staying_items() {
 
     // Proof 2: staying items were not rebuilt, kept NodeId/epoch/memo and exact Live subscription!
     assert_eq!(src.take_built(), vec!["n3"], "only entering item n3 calls build");
-    let n1_after = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("n1")).unwrap();
+    let n1_after = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("n1")).unwrap();
     assert_eq!(n1_after.id, n1_id, "staying item keeps NodeId");
     assert_eq!(n1_after.epoch, n1_epoch, "staying item keeps PaintKeep epoch");
     assert_eq!(
@@ -204,7 +204,7 @@ fn window_change_remounts_without_running_view_or_rebuilding_staying_items() {
         "staying item's Live value must not be re-subscribed"
     );
     // Leaving item n0 unmounted immediately (no exit retention, Live subscription dropped).
-    assert!(rt.core().tree.nodes.iter().all(|n| n.key.as_deref() != Some("n0")));
+    assert!(rt.core().tree.walk_nodes().all(|(_, n)| n.key.as_deref() != Some("n0")));
     assert!(rt.core().frame.live_subscription(sub_n0_id).is_none());
     // Reorder staying items (n2 before n1): zero builds, order updates.
     src.set_keys(vec!["n2".into(), "n1".into(), "n3".into()]);

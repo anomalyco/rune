@@ -148,7 +148,7 @@ fn double_decorations_remap_through_elision_by_line_and_dir_by_paragraph() {
     }
     let mut rt = Runtime::new((), trunc_view, (200.0, 60.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("tr")).unwrap();
+    let node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("tr")).unwrap();
     assert!(node.elided.is_some(), "text should be elided at w=110");
     assert_eq!(rects_of_color(&rt, DU_C).len(), 2, "visible prefix double underline stays painted");
     assert!(rects_of_color(&rt, DS_C).is_empty(), "hidden truncated double strike is dropped");
@@ -222,7 +222,7 @@ fn text_input_double_decorations_shift_across_ime_and_clear_when_secure() {
     rt.frame(0.0);
 
     let ranges_of = |rt: &Runtime<App>| {
-        let cold = &rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap()
+        let cold = &rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("field")).unwrap()
             .text().unwrap().cold;
         (cold.double_underlines.clone(), cold.double_strikes.clone())
     };

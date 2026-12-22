@@ -50,7 +50,7 @@ fn phased_trackpad_and_momentum_scroll_hold_hover_and_index_group_members() {
     let lists = rt.core_mut().node_lists();
     assert_eq!(*lists, NodeLists::of(&rt.tree.nodes));
     assert_eq!(lists.hover_group_members.len(), 20, "10 group_motion/scale + 10 hover_share");
-    assert!(rt.tree.nodes.len() > 400);
+    assert!(rt.tree.live_len() > 400);
     assert!(rt.tree.fresh_node_lists(rt.commit.commit_gen()).is_some());
     drop(lists);
 

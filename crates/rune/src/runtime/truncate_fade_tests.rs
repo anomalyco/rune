@@ -405,7 +405,7 @@ fn max_lines_2_hides_line_3_without_shaving_line_2_descenders() {
                 Env::new(true, scale),
             );
             rt.frame(0.0);
-            let node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("clamped")).unwrap();
+            let node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("clamped")).unwrap();
             let layout = node.text_layout().and_then(crate::text::TextLayout::single).unwrap();
             assert_eq!(layout.len(), 2, "scale={scale} y_px={y_px}: line 3+ must be elided");
             assert!(node.elided.is_some(), "scale={scale} y_px={y_px}: expected elision");
@@ -577,8 +577,8 @@ fn single_line_truncation_collapses_all_hard_breaks_to_one_line() {
                 Env::new(true, 2.0),
             );
             rt.frame(0.0);
-            let idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("t")).unwrap();
-            let n = &rt.tree.nodes[idx];
+            let idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("t")).unwrap();
+            let n = rt.tree.node(idx);
             if sample == "\r\n\n" {
                 assert_eq!(n.text().unwrap().content_str(), "");
                 if let Some(laid) = n.text_layout().and_then(TextLayout::single) {
@@ -616,7 +616,7 @@ fn truncate_without_hard_breaks_keeps_zero_text_cold() {
         );
         rt.frame(0.0);
         for key in ["t", "f"] {
-            let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+            let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap();
             assert!(
                 n.text().unwrap().cold.get().is_none(),
                 "{key} unexpectedly allocated TextCold for {sample:?}",
@@ -647,7 +647,7 @@ fn truncate_hard_break_ordering_with_wrap_nowrap_max_lines_and_case() {
         Env::new(true, 2.0),
     );
     rt.frame(0.0);
-    let node = |k: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap();
+    let node = |k: &str| rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap();
     let lines = |k: &str| node(k).text_layout().and_then(TextLayout::single).unwrap().len();
 
     assert_eq!(lines("ml_then_t"), 1);
@@ -717,7 +717,7 @@ fn truncate_hard_breaks_preserve_copy_a11y_rich_and_memo_isolate() {
             Env::new(true, 2.0),
         );
         srt.frame(0.0);
-        let idx = srt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("s")).unwrap();
+        let idx = srt.tree.find_slot(|n| n.key.as_deref() == Some("s")).unwrap();
         let r = srt.core().node_target(idx);
         let (x, y) = (r[0] + 10.0, (r[1] + r[3]) / 2.0);
         srt.pointer_move(x, y);
@@ -729,7 +729,7 @@ fn truncate_hard_breaks_preserve_copy_a11y_rich_and_memo_isolate() {
         assert_eq!(srt.selected_text().as_deref(), Some(BODY), "select-all mismatch for fade={fade_mode}");
     }
 
-    let rich_n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rich")).unwrap();
+    let rich_n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("rich")).unwrap();
     assert_eq!(rich_n.text_layout().and_then(TextLayout::single).unwrap().len(), 1);
     let rspec = rich_n.text().unwrap();
     let link = &rspec.cold.links[0];
@@ -739,7 +739,7 @@ fn truncate_hard_breaks_preserve_copy_a11y_rich_and_memo_isolate() {
     let pill = &rspec.cold.pills[0];
     assert_eq!(&rspec.content_str()[pill.start as usize..pill.end as usize], "ef");
 
-    let memo_n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("memo")).unwrap();
+    let memo_n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("memo")).unwrap();
     assert_eq!(memo_n.text_layout().and_then(TextLayout::single).unwrap().len(), 1);
     let mspec = memo_n.text().unwrap();
     assert_eq!(mspec.content_str(), "\u{2066}a\u{2069} b");
@@ -777,7 +777,7 @@ fn live_text_truncate_transitions_between_multiline_and_single_line() {
     );
     let check = |rt: &Runtime<_>, shown: &str, authored: &str, expect_source: bool| {
         for key in ["trunc", "fade", "reflow"] {
-            let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+            let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap();
             let spec = n.text().unwrap();
             assert_eq!(spec.content_str(), shown, "{key} shown");
             assert_eq!(spec.source_text(), authored, "{key} authored");
@@ -819,7 +819,7 @@ fn truncate_fade_collapses_revealed_secure_text_without_retaining_source() {
     );
     rt.frame(0.0);
     for (key, expected) in [("rev", "a b"), ("hid", crate::edit::MULTILINE_SECURE_MASK), ("inh", "x y")] {
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap();
         let spec = n.text().unwrap();
         assert_eq!(spec.content_str(), expected, "{key} content");
         assert!(spec.cold.source.is_none(), "{key} must not retain CaseSource");

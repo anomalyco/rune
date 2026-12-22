@@ -326,17 +326,15 @@ fn queue_pointer_move_hits_handles_stale_and_cyclic_parent_links() {
     let mut rt = Runtime::new((), view, (160.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let len = rt.core().tree.nodes.len();
+    let len = rt.core().tree.live_len();
     let leaf = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("leaf"))
+        .find_slot(|n| n.key.as_deref() == Some("leaf"))
         .expect("leaf node");
-    let branch = rt.core().tree.nodes[leaf].parent().expect("leaf parent");
-    let leaf_path = rt.core().tree.nodes[leaf].path.to_string();
-    let branch_path = rt.core().tree.nodes[branch].path.to_string();
+    let branch = rt.core().tree.node(leaf).parent().expect("leaf parent");
+    let leaf_path = rt.core().tree.node(leaf).path.to_string();
+    let branch_path = rt.core().tree.node(branch).path.to_string();
 
     // Out-of-bounds `top` index returns cleanly without panicking.
     let before = rt.core().frame.queue.len();
@@ -344,7 +342,7 @@ fn queue_pointer_move_hits_handles_stale_and_cyclic_parent_links() {
     assert_eq!(rt.core().frame.queue.len(), before);
 
     // Stale out-of-bounds parent index does not panic and still delivers `leaf`.
-    rt.core_mut().tree.nodes[leaf].set_parent(Some(len + 10));
+    rt.core_mut().tree.node_mut(leaf).set_parent(Some(len + 10));
     let before = rt.core().frame.queue.len();
     rt.core_mut().queue_pointer_move_hits(20.0, 20.0, leaf);
     let queued: Vec<&str> = rt
@@ -361,8 +359,8 @@ fn queue_pointer_move_hits_handles_stale_and_cyclic_parent_links() {
     assert_eq!(queued, vec![leaf_path.as_str()]);
 
     // Cyclic parent links (`leaf <-> branch`) terminate without hanging and deliver both hits.
-    rt.core_mut().tree.nodes[leaf].set_parent(Some(branch));
-    rt.core_mut().tree.nodes[branch].set_parent(Some(leaf));
+    rt.core_mut().tree.node_mut(leaf).set_parent(Some(branch));
+    rt.core_mut().tree.node_mut(branch).set_parent(Some(leaf));
     let before = rt.core().frame.queue.len();
     rt.core_mut().queue_pointer_move_hits(20.0, 20.0, leaf);
     let queued: Vec<&str> = rt
@@ -397,34 +395,28 @@ fn collect_keyed_descendants_includes_leaf_in_non_preorder_tree() {
     let root = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("root"))
+        .find_slot(|n| n.key.as_deref() == Some("root"))
         .expect("root node");
     let branch = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("branch"))
+        .find_slot(|n| n.key.as_deref() == Some("branch"))
         .expect("branch node");
     let leaf = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("leaf"))
+        .find_slot(|n| n.key.as_deref() == Some("leaf"))
         .expect("leaf node");
     assert_eq!((root, branch, leaf), (0, 1, 2));
-    let leaf_path = rt.core().tree.nodes[leaf].path.to_string();
+    let leaf_path = rt.core().tree.node(leaf).path.to_string();
 
     // Rearrange into non-preorder `[root, leaf(parent=branch), branch(parent=root)]`.
     let (leaf_idx, branch_idx) = (branch, leaf);
     let core = rt.core_mut();
     core.tree.nodes.swap(leaf_idx, branch_idx);
     core.tree.root_origins.swap(leaf_idx, branch_idx);
-    core.tree.nodes[leaf_idx].set_parent(Some(branch_idx));
-    core.tree.nodes[branch_idx].set_parent(Some(root));
+    core.tree.node_mut(leaf_idx).set_parent(Some(branch_idx));
+    core.tree.node_mut(branch_idx).set_parent(Some(root));
     core.paint.drawn.swap(leaf_idx, branch_idx);
     core.paint.inh_scratch.swap(leaf_idx, branch_idx);
     if core.paint.drawn_scale.len() > branch_idx {
@@ -440,7 +432,7 @@ fn collect_keyed_descendants_includes_leaf_in_non_preorder_tree() {
     );
 
     // Also verify when only `leaf` is keyed (single-match fast path).
-    rt.core_mut().tree.nodes[branch_idx].key = crate::runtime::NodeKey::NONE;
+    rt.core_mut().tree.node_mut(branch_idx).key = crate::runtime::NodeKey::NONE;
     paths.clear();
     rt.core().collect_keyed_descendants(root, 20.0, 20.0, &mut paths);
     assert_eq!(
@@ -470,33 +462,25 @@ fn collect_keyed_descendants_includes_leaf_in_bfs_topological_tree() {
     let root = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("root"))
+        .find_slot(|n| n.key.as_deref() == Some("root"))
         .expect("root node");
     let branch = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("branch"))
+        .find_slot(|n| n.key.as_deref() == Some("branch"))
         .expect("branch node");
     let leaf = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("leaf"))
+        .find_slot(|n| n.key.as_deref() == Some("leaf"))
         .expect("leaf node");
     let sibling = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("sibling"))
+        .find_slot(|n| n.key.as_deref() == Some("sibling"))
         .expect("sibling node");
     assert_eq!((root, branch, leaf, sibling), (0, 1, 2, 3));
-    let leaf_path = rt.core().tree.nodes[leaf].path.to_string();
+    let leaf_path = rt.core().tree.node(leaf).path.to_string();
 
     // Rearrange into BFS topological order `[root, branch(0), sibling(0), leaf(1)]`,
     // where `parent < index` holds everywhere yet `branch`'s child `leaf` sits after `sibling`.
@@ -504,9 +488,9 @@ fn collect_keyed_descendants_includes_leaf_in_bfs_topological_tree() {
     let core = rt.core_mut();
     core.tree.nodes.swap(sibling_idx, leaf_idx);
     core.tree.root_origins.swap(sibling_idx, leaf_idx);
-    core.tree.nodes[branch].set_parent(Some(root));
-    core.tree.nodes[sibling_idx].set_parent(Some(root));
-    core.tree.nodes[leaf_idx].set_parent(Some(branch));
+    core.tree.node_mut(branch).set_parent(Some(root));
+    core.tree.node_mut(sibling_idx).set_parent(Some(root));
+    core.tree.node_mut(leaf_idx).set_parent(Some(branch));
     core.paint.drawn.swap(sibling_idx, leaf_idx);
     core.paint.inh_scratch.swap(sibling_idx, leaf_idx);
     if core.paint.drawn_scale.len() > leaf_idx {
@@ -516,9 +500,7 @@ fn collect_keyed_descendants_includes_leaf_in_bfs_topological_tree() {
     assert!(
         rt.core()
             .tree
-            .nodes
-            .iter()
-            .enumerate()
+            .walk_nodes()
             .all(|(i, n)| n.parent().is_none_or(|p| p < i)),
         "BFS layout must still satisfy parent < index everywhere",
     );

@@ -121,7 +121,7 @@ fn motion_looping_shadow_keyframes_animate_expand_damage_bounds_and_respect_redu
     assert!(b_mid.1 < b0.1 - 5.0 && b_mid.3 > b0.3 + 5.0, "damage bounds expand vertically: {b0:?} -> {b_mid:?}");
     assert!(sh_mid.fill[3] < alpha0 - 0.1, "shadow alpha fades across pulse: {alpha0} -> {}", sh_mid.fill[3]);
 
-    let idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("avatar")).unwrap();
+    let idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("avatar")).unwrap();
     let presented = rt.core().presented_shadows_at(idx);
     assert!(approx(presented[0].spread, 5.0, 0.25), "presented spread: {:?}", presented[0]);
     assert!(approx(presented[0].blur, 7.0, 0.25), "presented blur: {:?}", presented[0]);

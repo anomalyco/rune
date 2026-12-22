@@ -18,7 +18,7 @@ fn colours_out_of_sight_land_at_once() {
     rt.update(|n, _| *n = 1);
     rt.frame(1.0 / 120.0);
     let fading = |rt: &Runtime<u32>, key: &str| {
-        let id = rt.tree.nodes.iter().find(|n| n.named(key)).unwrap().id;
+        let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named(key)).unwrap().id;
         rt.scene.store().is_animating(id, P_FILL)
     };
     assert!(fading(&rt, "r0"), "a row in sight fades its fill");
@@ -105,7 +105,7 @@ fn typing_beside_mounted_scroll_list_avoids_per_offscreen_built_matches_scans() 
             assert!(core.tree.built, "tree must be built before typing");
             assert!(core.paint.spatial.is_active(), "scroll viewport must open a spatial scope");
             let mut count = 0usize;
-            for i in 0..core.tree.nodes.len() {
+            for i in 0..core.tree.live_len() {
                 if !core.paint.seen()[i] {
                     if let Some(slot) = core.paint.spatial.cur_node_sid.get_mut(i) {
                         *slot = 0;
@@ -168,10 +168,10 @@ fn fallback_spatial_offset_tracks_built_matches_invalidation_across_reorders() {
         rt.frame(1.0 / 120.0);
 
         let index_of = |rt: &Runtime<()>, key: &str| {
-            rt.core().tree.nodes.iter().position(|n| n.named(key)).unwrap()
+            rt.core().tree.find_slot(|n| n.named(key)).unwrap()
         };
         let vp_idx = index_of(&rt, "vp");
-        let vp_id = rt.core().tree.nodes[vp_idx].id;
+        let vp_id = rt.core().tree.node(vp_idx).id;
         let row_1 = index_of(&rt, "row-1");
         let row_2 = index_of(&rt, "row-2");
         assert!((rt.core().scroll.scrolls[&vp_id].offset - 320.0).abs() < 1e-3);

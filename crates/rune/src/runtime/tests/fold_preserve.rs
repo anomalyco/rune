@@ -39,7 +39,7 @@ fn active_fold_preserves_motion_across_unprompted_append_while_explicit_instant_
     rt.frame(0.0);
 
     let fold_id = |rt: &Runtime<State>| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("fold")).expect("fold node").id
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("fold")).expect("fold node").id
     };
     let fold_rect_h = |rt: &Runtime<State>| {
         rt.elements().into_iter().find(|e| e.key.as_deref() == Some("fold")).expect("fold element").rect[3]
@@ -145,7 +145,7 @@ fn active_fold_in_detached_virtual_scrollport_survives_row_reading_virtual_commi
     for _ in 0..4 {
         rt.frame(1.0 / 120.0);
     }
-    let scroll_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("scroll")).expect("scroll").id;
+    let scroll_id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("scroll")).expect("scroll").id;
     assert!(!rt.scroll.scrolls[&scroll_id].pinned(), "scrollport must start detached");
 
     // Start expanding the fold while holding it on screen.
@@ -157,7 +157,7 @@ fn active_fold_in_detached_virtual_scrollport_survives_row_reading_virtual_commi
     for _ in 0..3 {
         rt.frame(1.0 / 120.0);
     }
-    let fold_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("fold")).expect("fold").id;
+    let fold_id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("fold")).expect("fold").id;
     let before = rt.motion.grows[&fold_id];
     assert!(
         before.h > 30.0 && before.h < 450.0 && before.v > 0.0 && before.moving(),
@@ -243,7 +243,7 @@ fn resized_snaps_detached_active_fold_even_with_unchanged_target_height() {
     for _ in 0..4 {
         rt.frame(1.0 / 120.0);
     }
-    let scroll_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("scroll")).expect("scroll").id;
+    let scroll_id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("scroll")).expect("scroll").id;
     assert!(!rt.scroll.scrolls[&scroll_id].pinned(), "scrollport must start detached");
 
     rt.update(|open, tx| {
@@ -254,7 +254,7 @@ fn resized_snaps_detached_active_fold_even_with_unchanged_target_height() {
     for _ in 0..3 {
         rt.frame(1.0 / 120.0);
     }
-    let fold_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("fold")).expect("fold").id;
+    let fold_id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("fold")).expect("fold").id;
     let mid = rt.motion.grows[&fold_id];
     assert!(mid.h > 30.0 && mid.h < 450.0 && mid.moving(), "fold must be mid-flight before resize: {mid:?}");
 
@@ -851,28 +851,26 @@ fn virtual_rows_fold_glide_retry_and_stale_node_index_keep_visible_sibling() {
     let core = rt_stale.core();
     let list_idx = core
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.path == "vp/items")
+        .find_slot(|n| n.path == "vp/items")
         .expect("list node");
     let item16_id = core
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some("item-16"))
         .expect("item-16")
         .id;
     let item17_id = core
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some("item-17"))
         .expect("item-17")
         .id;
-    assert_ne!(core.tree.nodes[0].id, item16_id);
+    assert_ne!(core.tree.node(0).id, item16_id);
     let mut stale_index = crate::runtime::node_index::NodeIndex::default();
     stale_index.insert(item16_id, 0);
-    stale_index.insert(item17_id, core.tree.nodes.len() + 10);
+    stale_index.insert(item17_id, core.tree.live_len() + 10);
 
     let mut v = core.commit.virtuals["vp/items"].clone();
     v.select_with(

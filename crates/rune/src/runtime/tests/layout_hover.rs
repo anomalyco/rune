@@ -159,7 +159,7 @@ fn a_press_during_a_slide_still_shows_and_lets_go() {
     let mut rt = sliding(false);
     for _ in 0..4 { rt.frame(DT); }
     let under = row_at(&rt, 110.0).unwrap();
-    let id = rt.tree.nodes.iter().find(|n| n.named(&format!("r{under}"))).unwrap().id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named(&format!("r{under}"))).unwrap().id;
     rt.pointer_down(100.0, 110.0);
     rt.frame(DT);
     assert_eq!(rt.scene.store().target(id, P_PRESS), Some(1.0), "the press shows mid-slide");
@@ -202,13 +202,13 @@ fn a_press_mid_slide_follows_the_pointer_and_pairs_each_enter_with_a_leave() {
 fn a_move_before_the_next_tick_sees_layout_just_set_moving() {
     // A spring a commit between frames started (a scroll's), not yet ticked.
     let mut rt = resting(Rows::default());
-    let id = rt.tree.nodes.iter().find(|n| n.named("r3")).unwrap().id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("r3")).unwrap().id;
     rt.scene.animate(id, prop::OFFSET, rune_motion::Vec2::new(0.0, 40.0), crate::tok::motion::SNAPPY);
     rt.pointer_move(100.0, 111.0);
     assert!(rt.pointer.hover_hold().released(), "an untouched spring");
     // A growing element's height.
     let mut rt = resting(Rows::default());
-    let id = rt.tree.nodes.iter().find(|n| n.named("r3")).unwrap().id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("r3")).unwrap().id;
     let mut grow = crate::growth::GrowTrack::default();
     grow.target = 100.0;
     rt.motion.grows.insert(id, grow);
@@ -221,10 +221,10 @@ fn a_hold_keeps_all_three_hover_states_together() {
     let pan = crate::live::Live::new([0.0, 0.0]);
     let mut rt = resting(Rows { plain: true, pan: Some(pan.clone()), ..Rows::default() });
     let target = |rt: &Runtime<Rows>, key: &str| {
-        let id = rt.tree.nodes.iter().find(|n| n.named(key)).unwrap().id;
+        let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named(key)).unwrap().id;
         rt.scene.store().target(id, P_HOVER)
     };
-    let spot = rt.tree.nodes.iter().find(|n| n.named("spot")).unwrap().path.clone();
+    let spot = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("spot")).unwrap().path.clone();
     assert_eq!(rt.pointer.hovered.as_deref(), Some(spot.as_str()));
     assert_eq!((&rt.state.spot[..], target(&rt, "r5")), (&[true][..], Some(1.0)));
     rt.update(|s, _| s.open = true);
@@ -296,7 +296,7 @@ fn stationary_child_hovers_while_ancestor_only_resizes() {
         rt.pointer_move(40.0, 10.0);
         rt.frame(DT);
         rt.frame(DT);
-        let id = |rt: &Runtime<Card>, key: &str| rt.tree.nodes.iter().find(|n| n.named(key)).unwrap().id;
+        let id = |rt: &Runtime<Card>, key: &str| rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named(key)).unwrap().id;
         assert_eq!(rt.scene.store().target(id(&rt, "t0"), P_HOVER), Some(1.0), "{label}: initial tile hovered");
         assert_eq!(rt.state.changes, [("t0", true)], "{label}");
 
@@ -366,7 +366,7 @@ fn moving_far_edge_child_still_holds_hover_while_ancestor_widens() {
         for _ in 0..300 {
             rt.frame(DT);
             let t0 = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("t0")).unwrap();
-            let t0_id = rt.tree.nodes.iter().find(|n| n.named("t0")).unwrap().id;
+            let t0_id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("t0")).unwrap().id;
             if ride_trailing {
                 assert!(!rt.scene.store().is_animating(t0_id, prop::FRAME), "ride_trailing child rides parent's trailing edge without its own frame spring");
             }
@@ -412,8 +412,8 @@ fn ride_trailing_child_hovers_while_ancestor_widens_left_from_fixed_trailing_edg
     let mut animating_frames = 0;
     for f in 0..120 {
         rt.frame(DT);
-        let card_id = rt.tree.nodes.iter().find(|n| n.named("card")).unwrap().id;
-        let t1_id = rt.tree.nodes.iter().find(|n| n.named("t1")).unwrap().id;
+        let card_id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("card")).unwrap().id;
+        let t1_id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("t1")).unwrap().id;
         let t1_rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("t1")).unwrap().rect;
         assert!((t1_rect[0] - 220.0).abs() < 1e-3, "frame {f}: trailing child stayed at x=220: {t1_rect:?}");
         assert!(!rt.pointer.hover_hold().held(), "frame {f}: fixed trailing edge must not hold hover");
@@ -447,7 +447,7 @@ fn resizing_element_itself_still_holds_hover_while_its_edge_crosses_pointer() {
     let mut saw_crossing = false;
     for _ in 0..300 {
         rt.frame(DT);
-        let id = rt.tree.nodes.iter().find(|n| n.named("box")).unwrap().id;
+        let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("box")).unwrap().id;
         let rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("box")).unwrap().rect;
         let animating = rt.scene.store().is_animating(id, prop::FRAME);
         if animating && rect[0] + rect[2] > 150.0 {

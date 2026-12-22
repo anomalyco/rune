@@ -15,17 +15,15 @@ iota kappa lambda mu nu xi omicron pi.";
 
 fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
     rt.tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some(key))
         .expect("node by key")
 }
 
 fn node_index_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .expect("node index by key")
 }
 
@@ -178,7 +176,7 @@ fn drag_selection_across_columns_copies_exact_utf8_without_tab_and_never_bridges
 
     let idx = node_index_by_key(&rt, "mc");
     let rect = rt.core().drawn_box(idx);
-    let cl = rt.tree.nodes[idx].text_layout().unwrap().columns().unwrap().clone();
+    let cl = rt.tree.node(idx).text_layout().unwrap().columns().unwrap().clone();
     assert_eq!(cl.column_count(), 2);
     let c0 = &cl.columns[0];
     let c1 = &cl.columns[1];
@@ -282,7 +280,7 @@ fn link_spanning_column_break_keeps_single_identity_and_ignores_gutter() {
 
     // Pick a byte range strictly spanning the column 0 -> column 1 break.
     let idx = node_index_by_key(&rt, "mc");
-    let cl = rt.tree.nodes[idx].text_layout().unwrap().columns().unwrap().clone();
+    let cl = rt.tree.node(idx).text_layout().unwrap().columns().unwrap().clone();
     let break_byte = cl.columns[1].byte_range.start;
     let a = ARTICLE.floor_char_boundary(break_byte.saturating_sub(12));
     let b = ARTICLE.ceil_char_boundary((break_byte + 12).min(ARTICLE.len()));
@@ -291,7 +289,7 @@ fn link_spanning_column_break_keeps_single_identity_and_ignores_gutter() {
 
     let idx = node_index_by_key(&rt, "mc");
     let rect = rt.core().drawn_box(idx);
-    let cl = rt.tree.nodes[idx].text_layout().unwrap().columns().unwrap().clone();
+    let cl = rt.tree.node(idx).text_layout().unwrap().columns().unwrap().clone();
     let gutter_lo = rect[0] + cl.columns[0].x + cl.columns[0].col_width;
     let gutter_hi = rect[0] + cl.columns[1].x;
     let gutter_mid = (gutter_lo + gutter_hi) * 0.5;

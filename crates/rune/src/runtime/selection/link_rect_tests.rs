@@ -81,8 +81,8 @@ fn link_rect_matches_first_drawn_box_across_pointer_touch_keyboard_and_a11y() {
     rt.frame(0.0);
     settle(&mut rt);
 
-    let doc_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("doc")).unwrap();
-    let doc_path = rt.tree.nodes[doc_i].path.clone();
+    let doc_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("doc")).unwrap();
+    let doc_path = rt.tree.node(doc_i).path.clone();
     let want = first_box_xywh(&rt, doc_i, 0);
     assert!(want[2] > 20.0 && want[3] > 8.0, "non-empty link box: {want:?}");
     let cx = want[0] + want[2] * 0.5;
@@ -202,7 +202,7 @@ fn link_rect_returns_only_first_line_box_for_wrapped_link() {
     rt.frame(0.0);
     settle(&mut rt);
 
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("wrap")).unwrap();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("wrap")).unwrap();
     let all_boxes = rt.core().link_boxes_for(i, 0, rt.core().drawn_box(i));
     assert!(all_boxes.len() >= 2, "link must wrap across at least two lines, got {}", all_boxes.len());
     let first = all_boxes[0].1;
@@ -252,7 +252,7 @@ fn link_rect_follows_scroll_zoom_scale_and_hidpi() {
     rt.frame(0.0);
     settle(&mut rt);
 
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("doc")).unwrap();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("doc")).unwrap();
     let before = first_box_xywh(&rt, i, 0);
 
     rt.update(|_, tx| tx.scroll_to_instant("sc", 0.0, 60.0));
@@ -342,7 +342,7 @@ fn link_rect_handles_rtl_text() {
         ("rtl-arabic", "arabic-first", "arabic-second"),
         ("rtl-notdef", "notdef-first", "notdef-second"),
     ] {
-        let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(node_key)).unwrap();
+        let i = rt.tree.find_slot(|n| n.key.as_deref() == Some(node_key)).unwrap();
         let doc_box = rt.core().drawn_box(i);
         let first_want = first_box_xywh(&rt, i, 0);
         let second_want = first_box_xywh(&rt, i, 1);
@@ -438,7 +438,7 @@ fn link_rect_beside_inline_box_in_ltr_and_rtl() {
     };
 
     // LTR: "Lead" sits left of the 60pt inline box; "docs" sits right of it.
-    let ltr_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("ltr-inline")).unwrap();
+    let ltr_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("ltr-inline")).unwrap();
     let ltr_chip = chip_rect(&rt, "ltr-chip");
     let before_want = first_box_xywh(&rt, ltr_i, 0);
     let after_want = first_box_xywh(&rt, ltr_i, 1);
@@ -452,7 +452,7 @@ fn link_rect_beside_inline_box_in_ltr_and_rtl() {
     );
 
     // RTL: "beta" sits left of the inline box.
-    let rtl_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("rtl-inline")).unwrap();
+    let rtl_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("rtl-inline")).unwrap();
     let rtl_chip = chip_rect(&rt, "rtl-chip");
     let rtl_after_want = first_box_xywh(&rt, rtl_i, 0);
     assert!(
@@ -505,7 +505,7 @@ fn link_rect_is_none_when_not_drawn_truncated_or_empty() {
 
     let mut rt = Runtime::new(State::default(), simple_view, (200.0, 80.0), Env::new(true, 1.0));
     rt.commit(&Tx::default());
-    let plain_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("plain")).unwrap().path.clone();
+    let plain_path = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("plain")).unwrap().path.clone();
     {
         let (core, mut app) = rt.split_mut();
         let mut tx = Tx::default();
@@ -549,7 +549,7 @@ fn link_rect_is_none_when_not_drawn_truncated_or_empty() {
     settle(&mut rt);
 
     for (key, expected_id) in [("trunc", "elided"), ("empty", "zero"), ("anchor-hidden", "hidden")] {
-        let path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().path.clone();
+        let path = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap().path.clone();
         rt.state.calls.clear();
         let (core, mut app) = rt.split_mut();
         let mut tx = Tx::default();
@@ -648,8 +648,8 @@ fn link_rect_follows_single_line_text_input_horizontal_scroll() {
     rt.frame(0.0);
     settle(&mut rt);
 
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("field")).unwrap();
-    let path = rt.tree.nodes[i].path.clone();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("field")).unwrap();
+    let path = rt.tree.node(i).path.clone();
     let scroll_x = rt.edit.input_scroll.get(path.as_str()).copied().unwrap_or(0.0);
     assert!(scroll_x > 20.0, "expected single-line input to scroll horizontally: {scroll_x}");
 
@@ -704,8 +704,8 @@ fn press_link_queries_only_the_activated_link_and_zero_without_handler() {
     let mut rt = Runtime::new(make(true), view, (260.0, 400.0), Env::new(true, 1.0));
     rt.frame(0.0);
     settle(&mut rt);
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("many")).unwrap();
-    let path = rt.tree.nodes[i].path.clone();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("many")).unwrap();
+    let path = rt.tree.node(i).path.clone();
     let want = first_box_xywh(&rt, i, 25);
 
     let (handled, queries) = count_span_box_queries(|| {
@@ -720,8 +720,8 @@ fn press_link_queries_only_the_activated_link_and_zero_without_handler() {
     let mut no_handler = Runtime::new(make(false), view, (260.0, 400.0), Env::new(true, 1.0));
     no_handler.frame(0.0);
     settle(&mut no_handler);
-    let j = no_handler.tree.nodes.iter().position(|n| n.key.as_deref() == Some("many")).unwrap();
-    let path_no = no_handler.tree.nodes[j].path.clone();
+    let j = no_handler.tree.find_slot(|n| n.key.as_deref() == Some("many")).unwrap();
+    let path_no = no_handler.tree.node(j).path.clone();
     let (handled, queries) = count_span_box_queries(|| {
         let (core, mut app) = no_handler.split_mut();
         let mut tx = Tx::default();

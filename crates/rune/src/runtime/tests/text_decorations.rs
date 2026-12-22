@@ -177,7 +177,7 @@ fn styled_decorations_never_reshape_text_and_trigger_epoch_and_live_check() {
     rt.frame(0.0);
     let shaped_base = rt.text.shaped;
     let node_epoch = |rt: &Runtime<State>| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("diag")).unwrap().epoch
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("diag")).unwrap().epoch
     };
     let ep0 = node_epoch(&rt);
     #[cfg(debug_assertions)]
@@ -265,7 +265,7 @@ fn text_input_styled_decorations_remap_ime_secure_case_isolate_paragraphs_and_li
     rt.frame(0.0);
 
     let decos_of = |rt: &Runtime<App>| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("field")).unwrap()
             .text().unwrap().cold.text_decorations.clone()
     };
     assert_eq!(decos_of(&rt), vec![deco]);

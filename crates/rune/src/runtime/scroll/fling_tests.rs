@@ -127,11 +127,9 @@ fn snap_view(_: &(), _: &mut Cx<()>) -> El {
 fn scroll_state<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a ScrollState {
     let i = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.named(key))
+        .find_slot(|n| n.named(key))
         .unwrap_or_else(|| panic!("missing {key}"));
-    let id = rt.tree.nodes[i].id;
+    let id = rt.tree.node(i).id;
     rt.scroll
         .scrolls
         .get(&id)
@@ -141,11 +139,9 @@ fn scroll_state<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a ScrollStat
 fn scroll_state_mut<'a, S: 'static>(rt: &'a mut Runtime<S>, key: &str) -> &'a mut ScrollState {
     let i = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.named(key))
+        .find_slot(|n| n.named(key))
         .unwrap_or_else(|| panic!("missing {key}"));
-    let id = rt.tree.nodes[i].id;
+    let id = rt.tree.node(i).id;
     rt.scroll
         .scrolls
         .get_mut(&id)

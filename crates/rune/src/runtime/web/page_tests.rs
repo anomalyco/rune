@@ -16,7 +16,7 @@ fn a_page_lays_out_at_its_height_and_draws_the_band_it_is_scrolled_to() {
     rt.frame(0.0);
     assert_eq!(rt.page_height(), 1000.0, "the root keeps its natural height");
     assert_eq!(rt.viewport, (400.0, 200.0), "the window stays the band's size");
-    let button = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("button")).unwrap();
+    let button = rt.tree.find_slot(|n| n.key.as_deref() == Some("button")).unwrap();
     assert_eq!(rt.drawn_box(button)[1], 300.0);
 
     assert!(rt.set_page_scroll(250.4));

@@ -186,7 +186,7 @@ fn a_held_press_scale_keeps_its_hover_and_a_scroll_cancels_it() {
     }
     let mut rt = Runtime::new(State { pressed: Vec::new() }, view, (200.0, 200.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("b0")).unwrap().id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("b0")).unwrap().id;
     // Held at its right edge, which the shrunk row no longer covers: still hovered.
     rt.pointer_move(199.0, 20.0);
     rt.pointer_down(199.0, 20.0);
@@ -410,7 +410,7 @@ fn press_offset_shifts_subtree_keeps_rest_hits_cancels_on_scroll_and_respects_re
     }
     let mut srt = Runtime::new((), scroll_view, (200.0, 200.0), Env::new(true, 1.0));
     srt.frame(0.0);
-    let id = srt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("b0")).unwrap().id;
+    let id = srt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("b0")).unwrap().id;
     srt.pointer_move(100.0, 20.0);
     srt.pointer_down(100.0, 20.0);
     for _ in 0..30 { srt.frame(1.0 / 120.0); }

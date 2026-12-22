@@ -166,8 +166,8 @@ fn web_context_and_web_ime_route_app_drawn_editor_without_breaking_text_input() 
     });
     rt.frame(0.0);
 
-    let field_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap().path.clone();
-    let doc_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("doc")).unwrap().path.clone();
+    let field_path = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("field")).unwrap().path.clone();
+    let doc_path = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("doc")).unwrap().path.clone();
     let mut mirror = Mirror::default();
 
     // Plain caret_browsing(true) text WITHOUT El::ime_cursor keeps the hidden proxy parked.
@@ -398,7 +398,7 @@ fn two_fields_view(s: &TwoFieldsState, cx: &mut Cx<TwoFieldsState>) -> El {
 }
 
 fn node_path<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().path.to_string()
+    rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap().path.to_string()
 }
 
 fn preedit_ev(key: &str, expected: &str, start: usize, end: usize, text: &str) -> rune_json::Value {

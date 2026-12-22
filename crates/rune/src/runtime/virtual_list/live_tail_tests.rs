@@ -61,12 +61,12 @@ fn record(case: Case) -> Recording {
     run.step();
     let growing = matches!(case, Case::Delivery | Case::Resizing | Case::GeometryOnly | Case::InstantChild);
     while run.rt.state.phase != Phase::Delivered { assert!(run.rt.t < 0.6, "delivery did not poll"); run.step(); }
-    let row = run.rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pending"));
+    let row = run.rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("pending"));
     if matches!(case, Case::Room | Case::AnimatedRoom) {
-        let room = run.rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("room")).unwrap();
+        let room = run.rt.tree.find_slot(|n| n.key.as_deref() == Some("room")).unwrap();
         let first = run.rt.paint.drawn[room][3];
         assert!(first > 0.0 && first < 40.0, "room snapped to {first}");
-        let row = run.rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("arrival")).unwrap();
+        let row = run.rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("arrival")).unwrap();
         let remaining = 1.0 - run.rt.motion.grows[&row.id].h / 64.0;
         assert!((first - 40.0 * remaining).abs() < 1.0 / 64.0, "room {first} must follow the drawn row on the first frame");
     }
@@ -75,17 +75,17 @@ fn record(case: Case) -> Recording {
         assert!((48.0..64.0).contains(&h), "live row started at {h}");
         if matches!(case, Case::Delivery | Case::Resizing) {
             // A row that only resizes (Resizing) carries its contents' exits like one that moves.
-            let badge = run.rt.tree.nodes.iter().find(|n| n.named("badge")).expect("the visible badge fades on its row");
+            let badge = run.rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("badge")).expect("the visible badge fades on its row");
             assert!(run.rt.is_exiting(badge.id));
-            let label = run.rt.tree.nodes.iter().find(|n| n.named("label")).unwrap();
+            let label = run.rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("label")).unwrap();
             assert!(run.rt.scene.store().is_animating(label.id, P_FILL));
         }
         if case == Case::GeometryOnly {
-            assert!(!run.rt.tree.nodes.iter().any(|n| n.named("badge")), "geometry-only growth lands child exits");
+            assert!(!run.rt.tree.find_slot(|n| n.named("badge")).is_some(), "geometry-only growth lands child exits");
         }
         if case == Case::InstantChild {
-            let label = run.rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("label")).unwrap();
-            let group = run.rt.tree.nodes[label].parent().unwrap();
+            let label = run.rt.tree.find_slot(|n| n.key.as_deref() == Some("label")).unwrap();
+            let group = run.rt.tree.node(label).parent().unwrap();
             assert!((run.rt.paint.drawn[label][1] - run.rt.paint.drawn[group][1] - 12.0).abs() < 0.01, "explicitly instant contents must land within the moving row");
         }
     } else if let Some(row) = row {
@@ -146,7 +146,7 @@ fn live_tail_climb_fires_on_growth_settled_once_on_visual_rest() {
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(rt.state.settled_calls, 1, "must fire exactly once when streaming row lands");
-    let row = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("reply")).unwrap();
+    let row = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("reply")).unwrap();
     let g = &rt.motion.grows[&row.id];
     assert!(!g.moving() && (g.h - g.target).abs() < 1e-3 && g.mask == 0.0, "landed cleanly: {g:?}");
     assert!(!g.linear_edge, "pinned streaming row must use smoothstep (linear_edge == false)");
@@ -180,7 +180,7 @@ fn live_tail_motion_gate_joined_corner_retargets_on_adjacent_deliveries() {
     });
     let mut run = Run::new(rt, 60.0);
     while run.rt.state == 0 { assert!(run.rt.t < 0.6); run.step(); }
-    let id = run.rt.tree.nodes.iter().find(|n| n.named("second")).unwrap().id;
+    let id = run.rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("second")).unwrap().id;
     let radii = |rt: &Runtime<usize>| rt.scene.presented(id).unwrap().radius.0;
     let [tl, first, br, bl] = radii(&run.rt);
     assert_eq!([tl, br, bl], [10.0; 3]);
@@ -213,7 +213,7 @@ fn live_tail_motion_gate_joined_faces_share_their_drawn_and_interactive_seam() {
     let mut run = Run::new(rt,60.0);
     while run.rt.state.0 == 0 { assert!(run.rt.t < 0.6); run.step(); }
     for step in 0..36 {
-        let rect = |key| run.rt.paint.drawn[run.rt.tree.nodes.iter().position(|n| n.named(key)).unwrap()];
+        let rect = |key| run.rt.paint.drawn[run.rt.tree.find_slot(|n| n.named(key)).unwrap()];
         let (a,b) = (rect("top"),rect("bottom"));
         assert!((b[1]-a[1]-a[3]-4.0).abs()<0.05, "step {step}: {a:?} {b:?}");
         if step == 4 {
@@ -259,7 +259,7 @@ fn live_tail_motion_gate_closes_the_rows_it_loses() {
         });
         let mut run = Run::new(rt, 60.0);
         run.idle(0.45);
-        let retry = run.rt.tree.nodes.iter().find(|n| n.named("retry")).unwrap().id;
+        let retry = run.rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("retry")).unwrap().id;
         while !run.rt.state.0 { assert!(run.rt.t < 0.6, "removal did not poll"); run.step(); }
         let h = |rt: &Runtime<(bool, bool, bool)>| rt.motion.grows.get(&retry).map_or(0.0, |g| g.h);
         if instant {
@@ -307,7 +307,7 @@ fn live_tail_handoff_carries_a_shrinking_fold_row() {
     run.idle(0.45);
     while !run.rt.state { assert!(run.rt.t < 0.6, "delivery did not poll"); run.step(); }
     for step in 0..30 {
-        let id = |key| run.rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+        let id = |key| run.rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap().id;
         let (arrival, footer) = (run.rt.motion.grows[&id("arrival")].h, run.rt.motion.grows[&id("footer")].h);
         let left = 1.0 - arrival / 64.0;
         assert!((footer - (10.0 + 20.0 * left)).abs() < 1.0 / 32.0, "step {step}: footer {footer} must follow the arrival {arrival}");
@@ -338,7 +338,7 @@ fn live_tail_unprompted_close_keeps_the_clock_awake_and_fades_an_inked_row() {
         });
         let mut run = Run::new(rt, 120.0);
         run.idle(0.45);
-        let retry = run.rt.tree.nodes.iter().find(|n| n.named("retry")).unwrap().id;
+        let retry = run.rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("retry")).unwrap().id;
         while !run.rt.state.0 { assert!(run.rt.t < 0.6, "removal did not poll"); run.step(); }
         let h = |rt: &Runtime<(bool, bool)>| rt.motion.grows.get(&retry).map_or(0.0, |g| g.h);
         assert!(run.rt.animating, "ink {ink}: the commit frame leaves the closing row moving");
@@ -388,10 +388,10 @@ fn live_tail_motion_gate_resizing_in_place_carries_child_exits() {
     });
     let mut run = Run::new(rt, 120.0);
     run.idle(0.45);
-    let badge = run.rt.tree.nodes.iter().find(|n| n.named("badge")).unwrap().id;
-    let pending = run.rt.tree.nodes.iter().find(|n| n.named("pending")).unwrap().id;
-    let order = |rt: &Runtime<bool>| rt.tree.nodes.iter()
-        .filter(|n| n.parent().is_some_and(|p| rt.tree.nodes[p].named("rows")))
+    let badge = run.rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("badge")).unwrap().id;
+    let pending = run.rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("pending")).unwrap().id;
+    let order = |rt: &Runtime<bool>| rt.tree.walk_nodes().map(|(_, n)| n)
+        .filter(|n| n.parent().is_some_and(|p| rt.tree.node(p).named("rows")))
         .map(|n| n.key.clone()).collect::<Vec<_>>();
     let before = order(&run.rt);
     while run.rt.state { assert!(run.rt.t < 0.6, "shrink did not poll"); run.step(); }
@@ -401,7 +401,7 @@ fn live_tail_motion_gate_resizing_in_place_carries_child_exits() {
     let target = run.rt.motion.grows[&pending].target;
     assert!(target < 44.0, "the row resized in place: {target}");
     run.play(0.6);
-    assert!(!run.rt.tree.nodes.iter().any(|n| n.named("badge")), "the faded badge unmounts");
+    assert!(!run.rt.tree.find_slot(|n| n.named("badge")).is_some(), "the faded badge unmounts");
 }
 
 /// A settled tail row that changes in place without moving or resizing (a Pending label
@@ -430,8 +430,8 @@ fn live_tail_stationary_ink_row_carries_child_exits() {
     });
     let mut run = Run::new(rt, 120.0);
     run.idle(0.45);
-    let label = run.rt.tree.nodes.iter().find(|n| n.named("pending-label")).unwrap().id;
-    let row = run.rt.tree.nodes.iter().find(|n| n.named("row")).unwrap().id;
+    let label = run.rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("pending-label")).unwrap().id;
+    let row = run.rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("row")).unwrap().id;
     let h = run.rt.motion.grows[&row].h;
     while run.rt.state { assert!(run.rt.t < 0.6, "the change did not poll"); run.step(); }
     let g = &run.rt.motion.grows[&row];
@@ -439,7 +439,7 @@ fn live_tail_stationary_ink_row_carries_child_exits() {
     assert!(run.rt.scene.contains(label) && run.rt.is_exiting(label), "the label leaves on its parent's exit");
     assert!(run.rt.scene.store().is_animating(label, prop::PRESENCE), "and fades");
     run.play(0.6);
-    assert!(!run.rt.tree.nodes.iter().any(|n| n.named("pending-label")), "the faded label unmounts");
+    assert!(!run.rt.tree.find_slot(|n| n.named("pending-label")).is_some(), "the faded label unmounts");
 }
 
 /// When the viewport shrinks (a dock opens under the list) without an explicit `tail_rooms`
@@ -468,14 +468,14 @@ fn live_tail_keeps_growing_with_signed_slack_when_dock_opens_without_tail_rooms(
     run.idle(0.45);
     run.step();
     while !run.rt.state { assert!(run.rt.t < 0.6, "poll did not fire"); run.step(); }
-    let arrival = run.rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("arrival")).unwrap().id;
+    let arrival = run.rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("arrival")).unwrap().id;
     let first_h = run.rt.motion.grows[&arrival].h;
     assert!(first_h > 0.0 && first_h < 40.0, "live_tail must keep growing arrival row despite viewport shrink: {first_h}");
     run.play(1.0);
     let m = crate::motion_gate::metrics(&run.rec);
     assert!(m.max_excursion_pt <= 2.0, "excursion stayed <= 2 pt: {m:?}");
     let vp = run.rt.scroll_viewport("viewport").unwrap();
-    assert!(run.rt.scroll.scrolls[&run.rt.tree.nodes[vp].id].pinned(), "viewport stayed pinned");
+    assert!(run.rt.scroll.scrolls[&run.rt.tree.node(vp).id].pinned(), "viewport stayed pinned");
 }
 
 /// A later commit in the middle of a handoff keeps the heights its rows started from: the
@@ -508,7 +508,7 @@ fn live_tail_handoff_keeps_its_rows_across_a_later_commit() {
     run.idle(0.45);
     while !run.rt.state.0 { assert!(run.rt.t < 0.6, "delivery did not poll"); run.step(); }
     for step in 0..30 {
-        let id = |key| run.rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+        let id = |key| run.rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap().id;
         let (arrival, footer) = (run.rt.motion.grows[&id("arrival")].h, run.rt.motion.grows[&id("footer")].h);
         let left = 1.0 - arrival / 64.0;
         assert!((footer - (10.0 + 20.0 * left)).abs() < 1.0 / 32.0, "step {step}: footer {footer} must follow the arrival {arrival}");
@@ -543,10 +543,10 @@ fn ride_bottom_clamps_at_min_top_and_skips_the_stack() {
     let mut run = Run::new(rt, 120.0);
     run.idle(0.45);
     while !run.rt.state { assert!(run.rt.t < 0.6, "poll did not fire"); run.step(); }
-    let at = |rt: &Runtime<bool>, key: &str| rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
+    let at = |rt: &Runtime<bool>, key: &str| rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap();
     let mut clamped = false;
     for step in 0..120 {
-        let h = run.rt.motion.grows[&run.rt.tree.nodes[at(&run.rt, "arrival")].id].h;
+        let h = run.rt.motion.grows[&run.rt.tree.node(at(&run.rt, "arrival")).id].h;
         let dy = run.rt.paint.row_dy[at(&run.rt, "status")];
         clamped |= h < 55.0;
         assert!((dy - (h - 60.0).max(-5.0)).abs() < 1e-3, "step {step}: status rides {dy} for a row at {h}");
@@ -619,8 +619,8 @@ fn live_tail_poll_mounted_virtual_row_keeps_entrance_transition_and_smoothstep_f
         assert!(run.rt.t < 0.4, "poll did not fire");
         run.step();
     }
-    let cmd_idx = run.rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("cmd")).expect("cmd mounted");
-    let cmd_id = run.rt.tree.nodes[cmd_idx].id;
+    let cmd_idx = run.rt.tree.find_slot(|n| n.key.as_deref() == Some("cmd")).expect("cmd mounted");
+    let cmd_id = run.rt.tree.node(cmd_idx).id;
     let op = run.rt.scene.presented(cmd_id).expect("cmd presented").opacity;
     assert!(op > 0.0 && op < 0.85, "explicit opacity entrance must survive poll mount on virtual growth row, got {op}");
     let feather = run.rt.core().growth_feather(cmd_idx);
@@ -681,7 +681,7 @@ fn exiting_ride_bottom_elements_do_not_receive_growth_row_offset_push() {
         )
     }
     let at = |rt: &Runtime<State>, key: &str| {
-        rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key))
+        rt.tree.find_slot(|n| n.key.as_deref() == Some(key))
     };
 
     for mid_ride in [false, true] {
@@ -720,14 +720,14 @@ fn exiting_ride_bottom_elements_do_not_receive_growth_row_offset_push() {
         });
         rt.frame(1.0 / 60.0);
 
-        let tail_id = rt.tree.nodes[at(&rt, "tail").expect("tail mounted")].id;
+        let tail_id = rt.tree.node(at(&rt, "tail").expect("tail mounted")).id;
         let tail_h = rt.motion.grows[&tail_id].h;
         assert!(tail_h > 31.5, "mid_ride={mid_ride}: tail must stay above 31 pt layout, got {tail_h}");
 
         let (mut saw_exiting, mut saw_nested) = (false, false);
         for step in 0..8 {
             if let Some(si) = at(&rt, "status") {
-                assert!(rt.is_exiting(rt.tree.nodes[si].id), "mid_ride={mid_ride} step {step}: status exiting");
+                assert!(rt.is_exiting(rt.tree.node(si).id), "mid_ride={mid_ride} step {step}: status exiting");
                 saw_exiting = true;
                 assert!(
                     (rt.paint.row_dy_at(si) - pre_status_dy).abs() <= 1e-4,

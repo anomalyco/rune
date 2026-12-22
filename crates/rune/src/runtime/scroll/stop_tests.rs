@@ -125,7 +125,7 @@ fn make_rt(state: State) -> Runtime<State> {
 
 fn scroll_offset_max(rt: &Runtime<State>) -> (f64, f64) {
     let i = rt.scroll_viewport("scroll").expect("scroll viewport");
-    let id = rt.tree.nodes[i].id;
+    let id = rt.tree.node(i).id;
     let st = rt.scroll.scrolls.get(&id).expect("scroll state");
     (st.offset, st.max)
 }

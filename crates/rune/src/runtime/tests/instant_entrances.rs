@@ -35,12 +35,12 @@ fn opacity_of<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<f32> {
 }
 
 fn phase_of<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<PresencePhase> {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))?.id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key))?.id;
     rt.scene.phase(id)
 }
 
 fn reveal_fading_of<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
-    let Some(id) = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).map(|n| n.id) else {
+    let Some(id) = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).map(|n| n.id) else {
         return false;
     };
     rt.motion.reveal_fading(id)

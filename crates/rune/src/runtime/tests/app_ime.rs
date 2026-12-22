@@ -838,7 +838,7 @@ fn ime_area_uses_display_preedit_start_with_conceal_and_replace_range() {
     rt.frame(0.0);
 
     let field_x = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("field")).unwrap().rect[0];
-    let node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap();
+    let node = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("field")).unwrap();
     let inp = node.input.as_ref().unwrap();
     assert_eq!(node.text().unwrap().display_str(Some(inp)), "CDxy");
     assert_eq!(inp.edit.display_preedit_start(), 2);
@@ -862,7 +862,7 @@ fn ime_area_uses_display_preedit_start_with_conceal_and_replace_range() {
     rt.frame(0.0);
 
     let field_x = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("field")).unwrap().rect[0];
-    let node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap();
+    let node = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("field")).unwrap();
     let inp = node.input.as_ref().unwrap();
     assert_eq!(node.text().unwrap().display_str(Some(inp)), "LONG_PREFIXBCDxy");
     assert_eq!(inp.edit.display_preedit_start(), 14);

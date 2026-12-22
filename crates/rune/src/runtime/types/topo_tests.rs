@@ -345,7 +345,7 @@ fn runtime_commit_portal_exit_prune_rest_and_release_hidden_sync() {
     );
     rt.frame(0.0);
     assert!(rt.tree.has_portal);
-    let n0 = rt.tree.nodes.len();
+    let n0 = rt.tree.live_len();
     assert_eq!(rt.tree.present_len, n0);
     assert_eq!(rt.tree.topo().len(), n0);
     assert_eq!(
@@ -374,8 +374,8 @@ fn runtime_commit_portal_exit_prune_rest_and_release_hidden_sync() {
     // Trigger exiting child under non-last branch `left` + exiting portal host.
     let bye_id = rt
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some("bye"))
         .unwrap()
         .id;
@@ -391,10 +391,9 @@ fn runtime_commit_portal_exit_prune_rest_and_release_hidden_sync() {
         rt.tree.walk_present().collect::<Vec<_>>(),
         (0..pl).collect::<Vec<_>>()
     );
-    let bye_slot = *rt
+    let bye_slot = rt
         .tree
-        .node_index
-        .get(&bye_id)
+        .slot_of_id(bye_id)
         .expect("bye should be exiting");
     assert!(rt.tree.is_exiting(bye_slot) && !rt.tree.is_present(bye_slot));
 
@@ -409,23 +408,23 @@ fn runtime_commit_portal_exit_prune_rest_and_release_hidden_sync() {
     assert_eq!(rt.tree.present_len, rt.commit.memo.present_len);
     assert_eq!(
         rt.tree.exiting_slots(),
-        rt.tree.nodes.len()..rt.tree.nodes.len()
+        rt.tree.live_len()..rt.tree.live_len()
     );
-    assert_eq!(rt.tree.topo().len(), rt.tree.nodes.len());
+    assert_eq!(rt.tree.topo().len(), rt.tree.live_len());
 
     // External unmount of an interior container triggers full `prune_exited` compaction and
     // orphans its remaining child into a second root; `topo` must stay synchronized.
     let left_id = rt
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some("left"))
         .unwrap()
         .id;
     rt.scene.unmount(left_id);
     rt.prune_exited();
     assert_eq!(rt.tree.present_len, rt.commit.memo.present_len);
-    assert_eq!(rt.tree.topo().len(), rt.tree.nodes.len());
+    assert_eq!(rt.tree.topo().len(), rt.tree.live_len());
 
     // `rest()` shrinks oversized `topo` capacity back down toward the `64` floor.
     rt.core_mut().tree.topo.reserve_exact(4096);
@@ -437,7 +436,7 @@ fn runtime_commit_portal_exit_prune_rest_and_release_hidden_sync() {
 
     // `release_hidden()` keeps `topo` synchronized across its `nodes_gen` bump.
     rt.core_mut().release_hidden();
-    assert_eq!(rt.tree.topo().len(), rt.tree.nodes.len());
+    assert_eq!(rt.tree.topo().len(), rt.tree.live_len());
 
     // Rebuilding into an empty slice clears `topo` without panicking.
     let mut scratch = vec![SlotTopo::EMPTY; 4];
@@ -466,7 +465,7 @@ fn skip_subtree_before_first_next_rejects_descendant() {
 #[test]
 fn subtree_end_preorder_fast_path_matches_is_descendant() {
     let reference = |tree: &TreeState, root: usize| {
-        (root + 1..tree.nodes.len())
+        (root + 1..tree.live_len())
             .take_while(|&j| tree.is_descendant(j, root))
             .last()
             .unwrap_or(root)

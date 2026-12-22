@@ -21,9 +21,7 @@ fn has_hover_underline<S: 'static>(rt: &Runtime<S>) -> bool {
 fn node_index_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
@@ -35,7 +33,7 @@ fn link_center<S: 'static>(rt: &Runtime<S>, key: &str, link_idx: usize) -> (f32,
 
 fn set_scroll_y<S: 'static>(rt: &mut Runtime<S>, key: &str, y: f64) {
     let i = node_index_by_key(rt, key);
-    let id = rt.core().tree.nodes[i].id;
+    let id = rt.core().tree.node(i).id;
     rt.core_mut()
         .scroll
         .scrolls
@@ -92,7 +90,7 @@ fn post_build_hovered_link_change_repaints_without_handler_or_hover_group() {
         rt.frame(0.0);
         settle(&mut rt);
 
-        let p_id = rt.core().tree.nodes[node_index_by_key(&rt, "p")].id;
+        let p_id = rt.core().tree.node(node_index_by_key(&rt, "p")).id;
         let (lx, ly) = link_center(&rt, "p", 0);
         rt.pointer_move(lx, ly - 30.0);
         settle(&mut rt);
@@ -225,7 +223,7 @@ fn spatial_pure_scroll_hovered_link_change_repaints_cross_and_intra_node() {
         settle(&mut rt);
         assert!(rt.spatial_nodes().len() >= 2, "scrollport must use a spatial node");
 
-        let p_id = rt.core().tree.nodes[node_index_by_key(&rt, "p")].id;
+        let p_id = rt.core().tree.node(node_index_by_key(&rt, "p")).id;
         let (lx, ly) = link_center(&rt, "p", 0);
         rt.pointer_move(lx, ly - 32.0);
         settle(&mut rt);
@@ -272,8 +270,8 @@ fn spatial_pure_scroll_hovered_link_change_repaints_cross_and_intra_node() {
         assert!(intra.spatial_nodes().len() >= 2, "scrollport must use a spatial node");
 
         let para_i = node_index_by_key(&intra, "para");
-        let para_id = intra.core().tree.nodes[para_i].id;
-        let para_path = intra.core().tree.nodes[para_i].path.clone();
+        let para_id = intra.core().tree.node(para_i).id;
+        let para_path = intra.core().tree.node(para_i).path.clone();
         let (ix, iy) = link_center(&intra, "para", 0);
         let dy = 40.0_f32;
         intra.pointer_move(ix, iy - dy);

@@ -71,7 +71,7 @@ fn elem<S: 'static>(rt: &Runtime<S>, key: &str) -> ElementInfo {
 }
 
 fn scroll_y<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
-    let id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+    let id = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap().id;
     rt.core().scroll.scrolls.get(&id).map_or(0.0, |s| s.offset)
 }
 
@@ -676,7 +676,7 @@ fn caret_browsing_paragraph_navigation_across_nodes_and_shift_selection() {
 
     let focus_of = |rt: &Runtime<()>| -> (&'static str, usize) {
         let (node, byte, _) = rt.core().selectable_focus_mounted().expect("mounted caret");
-        let k = match rt.core().tree.nodes[node].key.as_deref() {
+        let k = match rt.core().tree.node(node).key.as_deref() {
             Some("p1") => "p1",
             Some("p2") => "p2",
             other => panic!("unexpected caret node: {other:?}"),
@@ -768,10 +768,10 @@ fn caret_browsing_virtual_paragraph_boundaries_and_offscreen_focus() {
 
     let focus_of = |rt: &Runtime<()>| -> (String, usize) {
         let (node, byte, _) = rt.core().selectable_focus_mounted().expect("mounted caret");
-        (rt.core().tree.nodes[node].key.as_deref().unwrap().to_owned(), byte)
+        (rt.core().tree.node(node).key.as_deref().unwrap().to_owned(), byte)
     };
     let vrange = |rt: &Runtime<()>| {
-        let p = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().path.clone();
+        let p = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("list")).unwrap().path.clone();
         rt.core().commit.virtuals[p.as_str()].range.clone()
     };
 

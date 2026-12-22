@@ -88,8 +88,8 @@ fn runtime() -> Runtime<App> {
 
 fn node<S>(rt: &Runtime<S>, suffix: &str) -> NodeId {
     rt.tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.path.as_str().ends_with(suffix))
         .unwrap_or_else(|| panic!("{suffix} not in tree"))
         .id
@@ -97,7 +97,7 @@ fn node<S>(rt: &Runtime<S>, suffix: &str) -> NodeId {
 
 /// Glyphs painted inside `node`'s drawn rect, in this window's instances.
 fn glyphs_in<S>(rt: &Runtime<S>, node: NodeId) -> usize {
-    let i = rt.tree.node_index[&node];
+    let i = rt.tree.slot_of_id(node).unwrap();
     let r = rt.paint.drawn[i];
     let s = rt.env.scale;
     let [x0, y0, x1, y1] = [r[0] * s, r[1] * s, (r[0] + r[2]) * s, (r[1] + r[3]) * s];
@@ -114,7 +114,7 @@ fn glyphs_in<S>(rt: &Runtime<S>, node: NodeId) -> usize {
 }
 
 fn max_white_glyph_alpha_in<S>(rt: &Runtime<S>, node: NodeId) -> f32 {
-    let i = rt.tree.node_index[&node];
+    let i = rt.tree.slot_of_id(node).unwrap();
     let r = rt.paint.drawn[i];
     let s = rt.env.scale;
     let [x0, y0, x1, y1] = [r[0] * s, r[1] * s, (r[0] + r[2]) * s, (r[1] + r[3]) * s];
@@ -146,7 +146,7 @@ fn a_matched_card_transfer_moves_the_placeholder_guard_to_the_receiving_editor()
     let source = node(&rt, "draft-card/editor");
     send(&mut rt);
     let receiver = node(&rt, "docked-card/editor");
-    assert!(!rt.tree.node_index.contains_key(&source), "the draft editor left with its card");
+    assert!(rt.tree.slot_of_id(source).is_none(), "the draft editor left with its card");
     let launches = rt.motion.launches();
     assert!(launches.holds_placeholder(), "the launch must take off and bind a guard");
     assert_eq!(
@@ -195,7 +195,7 @@ fn an_unpaired_editor_with_the_same_leaf_key_is_never_hidden() {
     });
     rt.frame(1.0 / 60.0);
     let other = node(&rt, "other-card/editor");
-    assert!(!rt.tree.node_index.contains_key(&source));
+    assert!(rt.tree.slot_of_id(source).is_none());
     let launches = rt.motion.launches();
     assert_eq!(launches.placeholder_bound_to(other), None, "a bare leaf key elsewhere never receives the guard");
     assert_eq!(launches.placeholder_alpha(other, rt.t, false), 1.0);
@@ -224,7 +224,7 @@ fn an_ime_composition_in_the_receiving_editor_is_never_hidden() {
     let receiver = node(&rt, "docked-card/editor");
     assert!(rt.motion.launches().holds_placeholder(), "the launch must take off before the composition");
     assert_eq!(rt.motion.launches().placeholder_alpha(receiver, rt.t, false), 0.0);
-    let path = rt.tree.nodes[rt.tree.node_index[&receiver]].path.to_string();
+    let path = rt.tree.node(rt.tree.slot_of_id(receiver).unwrap()).path.to_string();
     rt.set_focus(Some(path), true);
     rt.ime(Ime::Preedit("か".into(), Some((0, 3)), Vec::new()));
     rt.frame(0.0);
@@ -949,11 +949,11 @@ fn unfocused_receiving_editor_inside_el_cache_fades_placeholder_cleanly_to_one()
         let anim = rt.frame(1.0 / 120.0);
         mark_resident(&mut rt);
         let dock_id = node(&rt, "composer-dock");
-        let dock_idx = rt.tree.node_index[&dock_id];
+        let dock_idx = rt.tree.slot_of_id(dock_id).unwrap();
         let prompt_id = node(&rt, "composer-dock/prompt");
-        let prompt_idx = rt.tree.node_index[&prompt_id];
+        let prompt_idx = rt.tree.slot_of_id(prompt_id).unwrap();
         assert!(
-            !rt.tree.nodes[prompt_idx].input.as_ref().unwrap().edit.focused,
+            !rt.tree.node(prompt_idx).input.as_ref().unwrap().edit.focused,
             "receiving editor must remain unfocused throughout the test"
         );
         let ga = max_white_glyph_alpha_in(&rt, prompt_id);
@@ -982,7 +982,7 @@ fn unfocused_receiving_editor_inside_el_cache_fades_placeholder_cleanly_to_one()
     }
 
     let dock_id = node(&rt, "composer-dock");
-    let dock_idx = rt.tree.node_index[&dock_id];
+    let dock_idx = rt.tree.slot_of_id(dock_id).unwrap();
     assert!(saw_live_mid_fade, "unfocused cached editor must paint live mid-fade frames");
     assert!(!rt.core().paint.cache_live_scratch[dock_idx], "dock returns to cacheable at alpha == 1.0");
     assert!(

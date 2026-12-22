@@ -281,7 +281,7 @@ fn raised_and_anchored_overlays_occlude_horizontal_wheel_touch_fling_and_autoscr
     }
     let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let bg = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("bg")).unwrap().id;
+    let bg = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("bg")).unwrap().id;
 
     // Clear of overlays, bg is found on both axes.
     assert_eq!(rt.scroll_at_axis(260.0, 160.0, true), Some(bg));

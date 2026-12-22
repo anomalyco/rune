@@ -68,7 +68,7 @@ fn link_focus_tab_shift_tab_across_three_links_and_leave_with_accurate_rects() {
     rt.frame(0.0);
     assert!(rt.state.events.is_empty(), "initial unfocused mount fires nothing");
 
-    let para = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("para")).unwrap();
+    let para = rt.tree.find_slot(|n| n.key.as_deref() == Some("para")).unwrap();
     let ra = box_xywh(rt.core().link_boxes_for(para, 0, rt.core().drawn_box(para))[0].1);
     let rb = box_xywh(rt.core().link_boxes_for(para, 1, rt.core().drawn_box(para))[0].1);
     let rg = box_xywh(rt.core().link_boxes_for(para, 2, rt.core().drawn_box(para))[0].1);
@@ -210,7 +210,7 @@ fn link_focus_programmatic_tx_focus_blur_and_a11y_focus() {
     let mut rt = Runtime::new(State::default(), view, (340.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let para = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("para")).unwrap();
+    let para = rt.tree.find_slot(|n| n.key.as_deref() == Some("para")).unwrap();
     let r1 = box_xywh(rt.core().link_boxes_for(para, 0, rt.core().drawn_box(para))[0].1);
     let r2 = box_xywh(rt.core().link_boxes_for(para, 1, rt.core().drawn_box(para))[0].1);
     let r3 = box_xywh(rt.core().link_boxes_for(para, 2, rt.core().drawn_box(para))[0].1);
@@ -406,7 +406,7 @@ fn link_focus_single_text_wrap_multiline_live_only_zero_cost_and_sizes() {
     let mut rt = Runtime::new(State::default(), view, (180.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let wrap = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("wrap")).unwrap();
+    let wrap = rt.tree.find_slot(|n| n.key.as_deref() == Some("wrap")).unwrap();
     let wrapped_first = rt.core().link_first_rect(wrap, 0).expect("wrapped first line box");
     let tail_first = rt.core().link_first_rect(wrap, 1).expect("tail line box");
 

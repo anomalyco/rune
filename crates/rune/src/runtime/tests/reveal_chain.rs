@@ -17,7 +17,7 @@ fn words(n: usize) -> String {
 
 /// Each paragraph's (first, last) word start time.
 fn times(rt: &Runtime<Doc>, key: &str) -> Option<(f64, f64)> {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))?.id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key))?.id;
     let w = rt.motion.reveals_map().get(&id)?.words();
     Some((w.first()?.start, w.last()?.start))
 }

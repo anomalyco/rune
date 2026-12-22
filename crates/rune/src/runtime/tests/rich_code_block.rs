@@ -46,7 +46,7 @@ fn code_view(s: &CodeApp, _: &mut Cx<CodeApp>) -> El {
 }
 
 fn editor_node(rt: &Runtime<CodeApp>) -> &Node {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("editor")).expect("editor node")
+    rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("editor")).expect("editor node")
 }
 
 #[test]

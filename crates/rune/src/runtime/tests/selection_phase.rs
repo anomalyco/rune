@@ -724,8 +724,8 @@ fn the_reference_knows_where_each_spot_lands() {
     walk.rt.frame(0.0);
     for t in [T::A, T::M, T::B, T::C] {
         let doc = Doc { remounted: true, ..Doc::default() };
-        assert!(walk.rt.tree.nodes.iter().any(|n| n.path == doc.path(t)), "{t:?} at {}", doc.path(t));
+        assert!(walk.rt.tree.find_slot(|n| n.path == doc.path(t)).is_some(), "{t:?} at {}", doc.path(t));
     }
-    assert!(walk.rt.tree.nodes.iter().any(|n| n.path == "root/#1" && n.selection_group()));
+    assert!(walk.rt.tree.find_slot(|n| n.path == "root/#1" && n.selection_group()).is_some());
 }
 

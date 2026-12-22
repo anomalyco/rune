@@ -14,19 +14,19 @@ fn run_step(state: &mut State, event: Event) -> Vec<Effect> {
 }
 
 fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("missing scroll node").id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).expect("missing scroll node").id;
     let st = &rt.scroll.scrolls[&id];
     (st.offset, st.x.offset)
 }
 
 fn scroll_max<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("missing scroll node").id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).expect("missing scroll node").id;
     let st = &rt.scroll.scrolls[&id];
     (st.max, st.x.max)
 }
 
 fn scroll_pinned<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("missing scroll node").id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).expect("missing scroll node").id;
     rt.scroll.scrolls[&id].pinned()
 }
 

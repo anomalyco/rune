@@ -104,8 +104,8 @@ fn enter_key_hint_syncs_to_web_mirror_and_detects_changes() {
     rt.frame(0.0);
     let path_of = |rt: &Runtime<Form>, k: &str| {
         rt.tree
-            .nodes
-            .iter()
+            .walk_nodes()
+            .map(|(_, n)| n)
             .find(|n| n.key.as_deref() == Some(k))
             .unwrap()
             .path
@@ -199,8 +199,8 @@ fn web_edit_handles_optimistic_burst_and_preserves_clamped_caret() {
     rt.frame(0.0);
     let key = rt
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some("input"))
         .unwrap()
         .path
@@ -244,8 +244,8 @@ fn web_edit_handles_optimistic_burst_and_preserves_clamped_caret() {
     rt.frame(0.0);
     let cap_key = rt
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some("capped"))
         .unwrap()
         .path
@@ -308,8 +308,8 @@ fn web_edit_preserves_selection_on_equal_utf8_byte_rejected_replacement() {
     rt.frame(0.0);
     let key = rt
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some("capped"))
         .unwrap()
         .path
@@ -354,8 +354,8 @@ fn web_key_drives_undo_and_redo_for_ios_and_non_mac_history_chords() {
     rt.frame(0.0);
     let key = rt
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some("input"))
         .unwrap()
         .path
@@ -472,8 +472,8 @@ fn autocapitalize_and_autocorrect_tokens_and_web_mirror_sync() {
     rt.frame(0.0);
     let path = rt
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some("field"))
         .unwrap()
         .path
@@ -527,7 +527,7 @@ fn web_edit_rejects_stale_prefix_at_end_and_recovers_after_empty_preedit() {
     }
     let mut rt = Runtime::new(crate::TextEdit::new(""), view, (300.0, 100.0), Env::default());
     rt.frame(0.0);
-    let key = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
+    let key = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
     rt.set_focus(Some(key.to_string()), true);
     rt.frame(0.0);
     let mut mirror = Mirror::default();

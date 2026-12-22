@@ -590,7 +590,7 @@ fn web_focus_proxy_emits_css_bounds_across_controls_active_descendant_inline_lin
     assert_eq!(pal["r"], json!([16.0, 120.0, 160.0, 24.0]));
 
     // 3. Inline links emit the union of link_boxes_for for the focused link, distinct per link.
-    let para_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("para")).unwrap();
+    let para_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("para")).unwrap();
     rt.update(|_, tx| tx.focus("pal", true));
     rt.frame(0.0);
     let _ = rt.core().web_a11y_focus(&mut mirror);

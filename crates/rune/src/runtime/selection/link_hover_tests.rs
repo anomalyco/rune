@@ -83,8 +83,8 @@ fn link_hover_enter_dedup_switch_leave_and_matches_tx_link_rect() {
     rt.frame(0.0);
     settle(&mut rt);
 
-    let p1 = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("p1")).unwrap();
-    let p2 = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("p2")).unwrap();
+    let p1 = rt.tree.find_slot(|n| n.key.as_deref() == Some("p1")).unwrap();
+    let p2 = rt.tree.find_slot(|n| n.key.as_deref() == Some("p2")).unwrap();
     let ra = box_xywh(rt.core().link_boxes_for(p1, 0, rt.core().drawn_box(p1))[0].1);
     let rb = box_xywh(rt.core().link_boxes_for(p1, 1, rt.core().drawn_box(p1))[0].1);
     let rg = box_xywh(rt.core().link_boxes_for(p2, 0, rt.core().drawn_box(p2))[0].1);
@@ -188,7 +188,7 @@ fn link_hover_wrapped_multiline_reports_hit_line_box_and_does_not_refire_across_
     rt.frame(0.0);
     settle(&mut rt);
 
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("wrap")).unwrap();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("wrap")).unwrap();
     let boxes = rt.core().link_boxes_for(i, 0, rt.core().drawn_box(i));
     assert!(boxes.len() >= 2, "must wrap across >= 2 lines, got {}", boxes.len());
     let line0 = box_xywh(boxes[0].1);
@@ -567,7 +567,7 @@ fn link_hover_inline_box_rtl_zoom_scale_hidpi_live_only_and_zero_cost_when_unset
     assert!(rt.core().tree.has_link_hover);
 
     // Inline box link hover rect sits past the inline box and matches Tx::link_rect.
-    let inline_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("inline-doc")).unwrap();
+    let inline_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("inline-doc")).unwrap();
     let want_inline = rt.core().link_first_rect(inline_i, 0).expect("inline link rect");
     let badge_r = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("badge")).unwrap().rect;
     assert!(want_inline[0] > badge_r[0] + badge_r[2], "link past inline box: {want_inline:?} vs {badge_r:?}");
@@ -584,7 +584,7 @@ fn link_hover_inline_box_rtl_zoom_scale_hidpi_live_only_and_zero_cost_when_unset
     assert_eq!(rt.state.clicked, Some(hover_rect));
 
     // RTL link sits on the right half and tx.live_only() skips a view commit.
-    let rtl_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("rtl-doc")).unwrap();
+    let rtl_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("rtl-doc")).unwrap();
     let want_rtl = rt.core().link_first_rect(rtl_i, 0).expect("rtl link rect");
     assert!(want_rtl[0] > 120.0, "RTL link sits on right half: {want_rtl:?}");
     rt.pointer_leave();
@@ -672,7 +672,7 @@ fn a_drag_inside_a_static_texts_link_does_not_open_it() {
         let mut rt = Runtime::new(S { selectable, ..S::default() }, view, (300.0, 80.0), Env::new(true, 1.0));
         rt.frame(0.0);
         settle(&mut rt);
-        let t = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("t")).unwrap();
+        let t = rt.tree.find_slot(|n| n.key.as_deref() == Some("t")).unwrap();
         let r = box_xywh(rt.core().link_boxes_for(t, 0, rt.core().drawn_box(t))[0].1);
         let y = r[1] + r[3] * 0.5;
         let at = |f: f32| r[0] + r[2] * f;
@@ -876,7 +876,7 @@ fn wrapped_square_link_hover_recolors_in_place_without_duplicate_rounded_bg() {
 
     let mut rt = Runtime::new((), view, (180.0, 160.0), Env::new(true, 1.0));
     let out0 = rt.frame_snapshot(0.0);
-    let node_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("wrap-sq")).unwrap();
+    let node_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("wrap-sq")).unwrap();
     let boxes = rt.core().link_boxes_for(node_i, 0, rt.core().drawn_box(node_i));
     assert!(boxes.len() >= 2, "wrapped link must span >= 2 lines, got {}", boxes.len());
 

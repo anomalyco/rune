@@ -35,7 +35,7 @@ fn font_name_of(font: &crate::text::engine::ShapedFace) -> String {
 }
 
 fn single_layout<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a crate::text::BrokenParagraph {
-    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("node by key");
+    let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).expect("node by key");
     n.text_layout().expect("text layout").single().expect("single layout")
 }
 
@@ -179,14 +179,14 @@ fn span_styles_survive_text_case_isolate_truncate_and_by_line() {
     assert_eq!(families_in(cased, 3..7), vec!["IBM Plex Mono"]);
 
     // Isolate inserts 3-byte LRI before `world`, shifting `world` from 6..11 to 9..14.
-    let iso_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("isolated")).unwrap();
+    let iso_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("isolated")).unwrap();
     let iso_content = &iso_node.text().unwrap().content;
     let world_s = iso_content.find("world").unwrap();
     let iso_layout = iso_node.text_layout().unwrap().single().unwrap();
     assert_eq!(families_in(iso_layout, world_s..world_s + 5), vec!["IBM Plex Mono"]);
 
     // Multi-line `by_line` preserves span_family on line 0 and `zero` on line 1.
-    let lines_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("lines")).unwrap();
+    let lines_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("lines")).unwrap();
     let crate::text::TextLayout::Paragraphs(paras) = lines_node.text_layout().unwrap() else {
         panic!("expected Paragraphs layout for by_line");
     };
@@ -329,7 +329,7 @@ fn span_baseline_offset_remaps_through_case_isolate_elision_by_line_and_secure()
     rt.frame(0.0);
 
     // 1. Subscript + superscript in one element, preserving UTF-8 copy text.
-    let chem_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("chem")).unwrap();
+    let chem_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("chem")).unwrap();
     let chem_spec = chem_node.text().unwrap();
     assert_eq!(
         chem_spec.extract_slice(0, chem_spec.content.len() as u32, crate::el::Extract::COPY).as_deref(),
@@ -356,7 +356,7 @@ fn span_baseline_offset_remaps_through_case_isolate_elision_by_line_and_secure()
     assert!(trunc_runs[1].2 < trunc_runs[0].2, "truncated superscript raised: {trunc_runs:?}");
 
     // 5. Multi-line `by_line` preserves both shifts.
-    let lines_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("lines")).unwrap();
+    let lines_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("lines")).unwrap();
     let crate::text::TextLayout::Paragraphs(paras) = lines_node.text_layout().unwrap() else {
         panic!("expected Paragraphs layout");
     };
@@ -366,7 +366,7 @@ fn span_baseline_offset_remaps_through_case_isolate_elision_by_line_and_secure()
     assert!(l1[1].2 > l1[0].2, "line 1 subscript lowered: {l1:?}");
 
     // 6. Masked `secure` label clears `span_styles` on conceal.
-    let sec_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("sec")).unwrap();
+    let sec_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("sec")).unwrap();
     assert!(sec_node.text().unwrap().cold.span_styles.is_empty());
 
     // 7. Incompatible with `live_text` (byte-indexed override disables live_text).
@@ -377,7 +377,7 @@ fn span_baseline_offset_remaps_through_case_isolate_elision_by_line_and_secure()
         Env::default(),
     );
     rt_live.frame(0.0);
-    let l_node = rt_live.tree.nodes.iter().find(|n| n.key.as_deref() == Some("l")).unwrap();
+    let l_node = rt_live.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("l")).unwrap();
     assert!(l_node.text().unwrap().cold.live.is_none());
 }
 
@@ -572,7 +572,7 @@ fn text_input_span_family_shapes_single_and_multiline_with_caret_hit_selection_w
     rt.frame(0.0);
 
     // 1. Vertical line-box overrides are stripped on text_input while family + features stay.
-    let single_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("single")).unwrap();
+    let single_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("single")).unwrap();
     let stored = &single_node.text().unwrap().cold.span_styles;
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].span_family(), Some(&SpanFamily::Named("Missing Font, IBM Plex Mono".into())));
@@ -590,7 +590,7 @@ fn text_input_span_family_shapes_single_and_multiline_with_caret_hit_selection_w
     assert_eq!(families_in(single_l, single_code_end..SINGLE_TEXT.len()), vec!["Inter"]);
 
     // 3. Multi-line ParagraphLayout wraps paragraph 0 and shapes both paragraphs' monospace spans.
-    let multi_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("multi")).unwrap();
+    let multi_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("multi")).unwrap();
     let crate::text::TextLayout::Paragraphs(paras) = multi_node.text_layout().unwrap() else {
         panic!("expected Paragraphs layout for multi-line text_input");
     };
@@ -616,7 +616,7 @@ fn text_input_span_family_shapes_single_and_multiline_with_caret_hit_selection_w
     );
 
     // 4. Caret X/Y reflects wider monospace advance without vertical line-box drift.
-    let plain_flow = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("plain")).unwrap().text_layout().unwrap().view();
+    let plain_flow = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("plain")).unwrap().text_layout().unwrap().view();
     let single_flow = single_node.text_layout().unwrap().view();
     let plain_c5 = plain_flow.caret(single_code_start, crate::text::Affinity::Downstream, 1.0);
     let plain_c11 = plain_flow.caret(single_code_end, crate::text::Affinity::Downstream, 1.0);
@@ -744,8 +744,8 @@ fn text_input_span_family_tracks_typing_deletion_ime_preedit_and_memo_invalidati
 
     let span_ranges_of = |rt: &Runtime<State>, key: &str| -> Vec<(u32, u32)> {
         rt.tree
-            .nodes
-            .iter()
+            .walk_nodes()
+            .map(|(_, n)| n)
             .find(|n| n.key.as_deref() == Some(key))
             .unwrap()
             .text()
@@ -758,8 +758,8 @@ fn text_input_span_family_tracks_typing_deletion_ime_preedit_and_memo_invalidati
     };
     let layout_addr = |rt: &Runtime<State>, key: &str| -> usize {
         rt.tree
-            .nodes
-            .iter()
+            .walk_nodes()
+            .map(|(_, n)| n)
             .find(|n| n.key.as_deref() == Some(key))
             .unwrap()
             .text_layout()
@@ -910,8 +910,8 @@ fn text_input_span_family_secure_clears_when_masked_and_preserves_when_revealed(
 
     let span_styles_of = |rt: &Runtime<State>, key: &str| {
         rt.tree
-            .nodes
-            .iter()
+            .walk_nodes()
+            .map(|(_, n)| n)
             .find(|n| n.key.as_deref() == Some(key))
             .unwrap()
             .text()

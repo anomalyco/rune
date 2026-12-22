@@ -103,7 +103,7 @@ fn container_logs_hanging_indent_points_and_chars_paint_and_select_across_lines(
     // has ZERO ink in 0..60 and ink after 64; paragraph 1 line 0 ("api") starts back at 0..50 and
     // its continuation line has ZERO ink in 0..60.
     let px = render_cpu(&rt, 320, 180);
-    let node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("logs")).unwrap();
+    let node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("logs")).unwrap();
     let layout = node.text_layout().unwrap().single().unwrap();
     let api_byte = LOGS.find('\n').unwrap() + 1;
     let api_line_ix = layout.lines().position(|l| l.text_range().contains(&api_byte)).unwrap();
@@ -142,7 +142,7 @@ fn container_logs_hanging_indent_points_and_chars_paint_and_select_across_lines(
     rt.invalidate();
     rt.frame(2.0 / 60.0);
     let px_chars = render_cpu(&rt, 320, 180);
-    let node_c = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("logs")).unwrap();
+    let node_c = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("logs")).unwrap();
     let layout_c = node_c.text_layout().unwrap().single().unwrap();
     let l1_x = layout_c.get(1).unwrap().metrics().offset + layout_c.get(1).unwrap().metrics().inline_min_coord;
     assert!(l1_x > 40.0, "9-char mono hanging indent must exceed 40px, got {l1_x}");
@@ -157,7 +157,7 @@ fn container_logs_hanging_indent_points_and_chars_paint_and_select_across_lines(
     rt.state.max_lines = 2;
     rt.invalidate();
     rt.frame(3.0 / 60.0);
-    let node_m = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("logs")).unwrap();
+    let node_m = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("logs")).unwrap();
     assert!(node_m.elided.is_some(), "expected 4+ line log to elide under max_lines(2)");
     let l_m = node_m.text_layout().unwrap().single().unwrap();
     assert_eq!(l_m.len(), 2);
@@ -232,7 +232,7 @@ fn by_line_memo_invalidation_and_dynamic_hanging_indent_update_and_settle_idle()
     rt.frame(0.0);
 
     let cont_x = |rt: &Runtime<S>, key: &str, piece_ix: usize| {
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap();
         let piece = n.text_layout().unwrap().view().pieces().nth(piece_ix).unwrap();
         let m = piece.layout.get(1).unwrap().metrics();
         m.inline_min_coord + m.offset
@@ -311,8 +311,8 @@ fn accessibility_tree_html_export_and_dir_by_paragraph_respect_hanging_indent() 
     assert!((x0_cont - x0_first - 36.0).abs() < 1.5, "a11y cont run x0={x0_cont} vs line 0 x0={x0_first}");
 
     // `dir_by_paragraph` preserves `hanging_indent` on EVERY paragraph (unlike first-line `text_indent`).
-    let p0 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("p0")).unwrap();
-    let p1 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("p1")).unwrap();
+    let p0 = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("p0")).unwrap();
+    let p1 = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("p1")).unwrap();
     assert_eq!(p0.text().unwrap().cold.hanging_indent, HangingIndent::Points(28.0));
     assert_eq!(p1.text().unwrap().cold.hanging_indent, HangingIndent::Points(28.0));
 

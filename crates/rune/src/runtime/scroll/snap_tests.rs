@@ -251,7 +251,7 @@ pub(super) fn vp_id(rt: &Runtime<State>) -> NodeId {
 }
 
 fn node_id(rt: &Runtime<State>, key: &str) -> NodeId {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("key present").id
+    rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).expect("key present").id
 }
 
 pub(super) fn off_y(rt: &Runtime<State>) -> f64 {
@@ -753,7 +753,7 @@ fn non_snap_scroller_is_unchanged_and_has_zero_snap_list_entries() {
     let mut rt = Runtime::new(s, view, (300.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     assert!(rt.core_mut().node_lists().scroll_snaps.is_empty(), "non-snap viewport excluded from scroll_snaps");
-    assert!(rt.tree.nodes.iter().all(|n| n.cold.get().and_then(|c| c.scroll_snap.as_ref()).is_none()));
+    assert!(rt.tree.walk_nodes().all(|(_, n)| n.cold.get().and_then(|c| c.scroll_snap.as_ref()).is_none()));
 
     // Programmatic scroll stops at exact arbitrary offset 137.0 without snapping.
     rt.update(|_, tx| tx.scroll_to_y("vp", 137.0));

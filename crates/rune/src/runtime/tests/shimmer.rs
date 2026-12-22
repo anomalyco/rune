@@ -151,7 +151,7 @@ fn a_shimmer_that_stops_and_starts_again_keeps_its_bright_copy_on_the_label() {
 }
 
 fn loop_offsets(rt: &Runtime<Shimmer>) -> Option<(f32, f32)> {
-    let find = |key: &str| rt.tree.nodes.iter().find(|n| n.path.ends_with(key)).map(|n| n.id);
+    let find = |key: &str| rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.path.ends_with(key)).map(|n| n.id);
     let (s, l) = (find("/sheen")?, find("/lit")?);
     let off = |id| rt.scene.get(id, prop::OFFSET).map_or(0.0, |v| v.x);
     Some((off(s), off(l)))
@@ -268,7 +268,7 @@ fn window(rt: &mut Runtime<Shimmer>, secs: f64, events: &mut Vec<(f64, Ev)>, wor
         rt.invalidate();
         rt.frame_split(step.catch_up, step.dt);
         // A copy mounted mid-pass waits at its start for the next pass, while the window runs.
-        let waiting = |key: &str| rt.tree.nodes.iter().find(|n| n.path.ends_with(key)).and_then(|n| rt.motion.loop_track(n.id))
+        let waiting = |key: &str| rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.path.ends_with(key)).and_then(|n| rt.motion.loop_track(n.id))
             .is_some_and(|l| l.pending_start(rt.t).is_some());
         if waiting("/sheen") != waiting("/lit") { continue; }
         if let Some((a, b)) = loop_offsets(rt) && (a + b).abs() > worst.0.abs() { worst.0 = a + b; }
@@ -596,7 +596,7 @@ fn counter_sliding_shimmer_keeps_loop_vis_consistent_across_sweep_bounds() {
     for step in 0..=20 {
         let dt = if step == 0 { 0.0 } else { 0.05 };
         assert!(rt.frame(dt), "step {step}: clipped shimmer must remain active across entire sweep");
-        let find = |key: &str| rt.tree.nodes.iter().position(|n| n.path.ends_with(key)).unwrap();
+        let find = |key: &str| rt.tree.find_slot(|n| n.path.ends_with(key)).unwrap();
         let (label, sheen, lit) = (find("/label"), find("/sheen"), find("/lit"));
         assert_eq!(
             paint::state::PaintState::slide_counter_parent(&rt.tree.nodes, &rt.motion, lit),

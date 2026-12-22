@@ -6,7 +6,7 @@ use crate::el::{col, text, text_input};
 use crate::{Direction, Env, Link, Span, TextCase, TextEdit, TextStyle};
 
 fn node_lines<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> Vec<&'a str> {
-    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("node by key");
+    let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).expect("node by key");
     let spec = n.text().expect("text spec");
     let text = spec.display_str(n.input.as_deref());
     let flow = n.text_layout().expect("text layout").view();
@@ -116,7 +116,7 @@ fn el_no_wrap_range_moves_suffix_whole_and_keeps_copy_and_a11y_byte_identical() 
 
     // Copied text and authored content are byte-for-byte identical (zero U+00A0 NBSPs).
     for key in ["nowrap-parens", "nowrap-space"] {
-        let node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        let node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap();
         let spec = node.text().unwrap();
         assert_eq!(spec.content, AUTH);
         let copied = spec.copy_slice(0, spec.content.len() as u32).unwrap();
@@ -274,7 +274,7 @@ fn el_no_wrap_range_survives_max_lines_case_isolate_dir_by_paragraph_and_html_ex
     rt.frame(0.0);
 
     // max_lines elided cleanly and kept "(Keep Whole)" intact on one line.
-    let clamp_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("clamped")).unwrap();
+    let clamp_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("clamped")).unwrap();
     assert!(clamp_node.elided.is_some(), "clamped text should elide");
     let e = clamp_node.elided.unwrap();
     let drawn = format!("{}{}{}", &CLAMP_TXT[..e.head], "…", &CLAMP_TXT[e.tail..]);
@@ -296,8 +296,8 @@ fn el_no_wrap_range_survives_max_lines_case_isolate_dir_by_paragraph_and_html_ex
     assert_eq!(iso_lines[1], "(Edit description)", "{iso_lines:?}");
 
     // dir_by_paragraph carried the range to paragraph 0 and left paragraph 1 empty.
-    let p0 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("p0")).unwrap();
-    let p1 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("p1")).unwrap();
+    let p0 = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("p0")).unwrap();
+    let p1 = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("p1")).unwrap();
     assert_eq!(p0.text().unwrap().cold.no_wrap_ranges, vec![(bidi_r.start as u32, bidi_r.end as u32)]);
     assert!(p1.text().unwrap().cold.no_wrap_ranges.is_empty());
 
@@ -390,8 +390,8 @@ fn text_input_no_wrap_range_keeps_prefix_with_wrap_anywhere_and_preserves_copy_a
     );
 
     // Caret geometry and pointer hit-testing stay in sync with the wrapped layout.
-    let plain_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("plain")).unwrap();
-    let nowrap_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("nowrap")).unwrap();
+    let plain_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("plain")).unwrap();
+    let nowrap_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("nowrap")).unwrap();
     let plain_flow = plain_node.text_layout().unwrap().view();
     let nowrap_flow = nowrap_node.text_layout().unwrap().view();
     let p_c0 = plain_flow.caret(0, crate::text::Affinity::Downstream, 1.0);
@@ -409,7 +409,7 @@ fn text_input_no_wrap_range_keeps_prefix_with_wrap_anywhere_and_preserves_copy_a
     assert!(nowrap_hit > 3, "no_wrap_range row 0 extends into URL: {nowrap_hit}");
 
     // Multi-line ParagraphLayout honors no_wrap_ranges on every paragraph.
-    let multi_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("multi")).unwrap();
+    let multi_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("multi")).unwrap();
     assert!(matches!(multi_node.text_layout(), Some(crate::text::TextLayout::Paragraphs(_))));
     let multi_lines = node_lines(&rt, "multi");
     assert_eq!(
@@ -514,7 +514,7 @@ fn text_input_no_wrap_ranges_map_across_conceal_replacements_pills_secure_and_im
     rt.frame(0.0);
 
     let ranges_of = |rt: &Runtime<App>, key: &str| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap()
             .text().unwrap().cold.no_wrap_ranges.clone()
     };
     assert_eq!(ranges_of(&rt, "ime"), vec![(2, 8)]);
@@ -610,7 +610,7 @@ fn text_input_no_wrap_ranges_mutation_invalidates_layout_and_memo() {
     rt.frame(0.0);
 
     let layout_addr = |rt: &Runtime<App>, key: &str| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap()
             .text_layout().unwrap().address()
     };
 

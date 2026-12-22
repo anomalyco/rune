@@ -190,14 +190,14 @@ fn mixed(key: &str) -> El {
 }
 
 fn path_cursor(rt: &Runtime<()>, suffix: &str) -> Option<Cursor> {
-    let i = rt.tree.nodes.iter().position(|n| n.path.ends_with(suffix)).unwrap_or_else(|| panic!("missing {suffix}"));
+    let i = rt.tree.find_slot(|n| n.path.ends_with(suffix)).unwrap_or_else(|| panic!("missing {suffix}"));
     rt.core().explicit_cursor(i)
 }
 
 /// The cursor a node keeps, read off the node: a text that no longer selects isn't a hit target
 /// by itself, so the pointer can't show it.
 fn node_cursor(rt: &Runtime<()>, key: &str) -> Option<Cursor> {
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}"));
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}"));
     rt.core().explicit_cursor(i)
 }
 
@@ -216,7 +216,7 @@ fn only_the_cursor_selectable_gave_goes() {
     assert_eq!(path_cursor(&rt, "/mixed_on/p0"), Some(Cursor::Text));
     assert_eq!(path_cursor(&rt, "/mixed_on/p1"), Some(Cursor::Text));
     for suffix in ["/given", "/mixed/p0", "/mixed_on/p0", "/mixed_on/p1"] {
-        let n = rt.tree.nodes.iter().find(|n| n.path.ends_with(suffix)).unwrap();
+        let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.path.ends_with(suffix)).unwrap();
         assert!(n.handlers.get().is_none(), "{suffix} must not allocate Rc<Handlers> for SELECTABLE_CURSOR");
     }
 }

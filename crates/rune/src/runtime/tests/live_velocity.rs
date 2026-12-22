@@ -22,7 +22,7 @@ fn after(smooth: bool, go: impl Fn(&Live<[f32; 2]>)) -> (f32, f32) {
     for _ in 0..3 {
         rt.frame(1.0 / 120.0);
     }
-    let id = rt.tree.nodes.iter().find(|n| n.named("bound")).unwrap().id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("bound")).unwrap().id;
     let at = rt.scene.get(id, rune_motion::prop::OFFSET).unwrap().x;
     let v = rt.scene.store().velocity(id, rune_motion::prop::OFFSET).map_or(0.0, |v| v.x);
     (at, v)

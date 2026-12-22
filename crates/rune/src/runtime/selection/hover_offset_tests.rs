@@ -21,16 +21,14 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
 
 fn node_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node key {key:?}"))
 }
 
 fn glyph_box<S: 'static>(rt: &Runtime<S>, key: &str, start: usize, end: usize) -> [f32; 4] {
     let core = rt.core();
     let i = node_by_key(rt, key);
-    let n = &core.tree.nodes[i];
+    let n = core.tree.node(i);
     let z = core.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
     let scroll_x = n
         .input
@@ -207,7 +205,7 @@ fn hover_offset_zero_redraw_in_whitespace_intra_glyph_and_trailing_half_never_sn
     assert_eq!(rt.state.ellip_events.last(), Some(&Some(0)));
 
     let ellip_i = node_by_key(&rt, "ellip");
-    let elision = rt.tree.nodes[ellip_i].elided.expect("narrow truncated text must be elided");
+    let elision = rt.tree.node(ellip_i).elided.expect("narrow truncated text must be elided");
     let ell_box = glyph_box(&rt, "ellip", elision.head, elision.after());
     rt.pointer_move(mid(ell_box).0, mid(ell_box).1);
     rt.frame(1.0 / 60.0);

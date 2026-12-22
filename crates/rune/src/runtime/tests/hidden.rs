@@ -14,7 +14,7 @@ use crate::memo::memo;
 use crate::{Color, Cycle, Key, KeyEvent, Mods, Spring, TextEdit, text, text_input};
 
 fn scroll_state<'a, S>(rt: &'a Runtime<S>, key: &str) -> &'a ScrollState {
-    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("scroll node");
+    let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).expect("scroll node");
     rt.scroll.scrolls.get(&n.id).expect("scroll state")
 }
 
@@ -242,8 +242,8 @@ fn hidden_preserves_memo_caches_and_virtual_list_measurements() {
     assert!((saved_offset - 420.0).abs() < 1e-3);
     let vlist_path = rt
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some("vlist"))
         .unwrap()
         .path
@@ -517,7 +517,7 @@ fn hidden_clears_selection_and_suppresses_spurious_far_from_bottom_and_reveal() 
     }
 
     let txt_idx = |rt: &Runtime<State>| {
-        rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("txt")).expect("text node")
+        rt.tree.find_slot(|n| n.key.as_deref() == Some("txt")).expect("text node")
     };
 
     let mut rt = Runtime::new(

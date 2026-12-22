@@ -11,7 +11,7 @@ fn a_touch_pan_moves_the_axis_its_first_direction_picks() {
     }
     let mut rt = Runtime::new((), view, (300.0, 300.0), Env::default());
     rt.frame(0.0);
-    let id = |rt: &Runtime<()>, key: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+    let id = |rt: &Runtime<()>, key: &str| rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap().id;
     let (page, strip) = (id(&rt, "page"), id(&rt, "strip"));
 
     let vertical = rt.touch_scroll_start(150.0, 50.0);
@@ -205,7 +205,7 @@ fn streaming_commits_during_negative_touch_overscroll_do_not_snap_back_to_zero()
     };
     let mut rt = Runtime::new(init, view, (300.0, 300.0), Env::default());
     rt.frame(0.0);
-    let list = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let list = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("list")).unwrap().id;
 
     // Scroll to the top of the stick_bottom virtual list.
     rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, 0.0));
@@ -302,7 +302,7 @@ fn anchor_shift_during_active_touch_overscroll_keeps_origin_and_rubber_band_alig
     };
     let mut rt = Runtime::new(init, view, (300.0, 300.0), Env::default());
     rt.frame(0.0);
-    let list = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let list = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("list")).unwrap().id;
 
     // 1. Top overscroll with a row prepended above (delta = +40.0): stays smoothly negative
     //    (does not snap to 0.0) and matches the subsequent TouchPhase::Moved at the same spot.
@@ -428,7 +428,7 @@ fn horizontal_anchor_shift_during_touch_drag_preserves_overscroll_and_origin() {
         Env::default(),
     );
     rt.frame(0.0);
-    let strip = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
+    let strip = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
 
     // Pull past the left edge into negative horizontal overscroll.
     let v = rt.touch_scroll_start(150.0, 50.0);
@@ -486,7 +486,7 @@ fn touch_fling_velocity_filters_single_sample_jitter_and_axis_switch() {
         )
     }
 
-    let id = |rt: &Runtime<()>, key: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+    let id = |rt: &Runtime<()>, key: &str| rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap().id;
 
     // 1. Steady 500 pt/s swipe + a 0.5 ms 4 pt lift-off jitter spike (8000 pt/s single-sample)
     //    must coast at ~500-700 pt/s, not launch at 8000 pt/s.
@@ -569,7 +569,7 @@ fn touch_append_rebases_pan_origin_from_bottom_overscroll() {
     let mut rt = Runtime::new(20, view, (300.0, 200.0), Env::new(true, 1.0));
     rt.set_touch_controls(true);
     rt.frame(0.0);
-    let scroll_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("scroll")).unwrap().id;
+    let scroll_id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("scroll")).unwrap().id;
 
     rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 15.0 * ROW_HEIGHT));
     rt.frame(FRAME);
@@ -789,7 +789,7 @@ fn reduced_motion_keeps_a_pull_past_the_top_for_pull_to_refresh() {
         let mut rt = Runtime::new(log.clone(), view, (300.0, 400.0), Env::new(true, 1.0));
         rt.set_system_reduced_motion(reduced);
         rt.frame(0.0);
-        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+        let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("list")).unwrap().id;
         log.borrow_mut().clear();
         (rt, log, id)
     };
@@ -905,7 +905,7 @@ fn reduced_motion_keeps_a_pull_past_the_top_for_pull_to_refresh() {
     );
     rt_x.set_system_reduced_motion(true);
     rt_x.frame(0.0);
-    let strip = rt_x.tree.nodes.iter().find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
+    let strip = rt_x.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
     rt_x.touch(1, TouchPhase::Started, 100.0, 50.0, 0.0);
     rt_x.touch(1, TouchPhase::Moved, 220.0, 50.0, 0.02);
     rt_x.frame(FRAME);
@@ -934,7 +934,7 @@ fn reduced_motion_keeps_a_pull_past_the_top_for_pull_to_refresh() {
     );
     rt_fit.set_system_reduced_motion(true);
     rt_fit.frame(0.0);
-    let fit = rt_fit.tree.nodes.iter().find(|n| n.key.as_deref() == Some("fit")).unwrap().id;
+    let fit = rt_fit.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("fit")).unwrap().id;
     fit_log.borrow_mut().clear();
     rt_fit.touch(1, TouchPhase::Started, 150.0, 50.0, 0.0);
     rt_fit.touch(1, TouchPhase::Moved, 150.0, 200.0, 0.02);
@@ -960,7 +960,7 @@ fn touch_scroll_start_reports_caught_momentum_overscroll_and_rtl_velocity_sign()
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
-        let id = |k: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id;
+        let id = |k: &str| rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap().id;
         let (page, strip) = (id("page"), id("strip"));
         (rt, page, strip)
     };

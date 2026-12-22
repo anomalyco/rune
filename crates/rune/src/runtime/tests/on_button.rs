@@ -369,11 +369,11 @@ fn on_button_on_root_preserves_blur_press_cursor_text_selection_and_a11y() {
     assert!(rt.core().has_nonempty_selection(), "selectable text inside an on_button root still selects");
 
     // 4. Accessibility & web mirror: root keeps default role ("group"), not focusable, and web page text stays selectable.
-    let root_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("root")).unwrap();
+    let root_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("root")).unwrap();
     assert_eq!(root_node.role(), "group");
     assert!(!root_node.focus.enabled);
     rt.core_mut().page_mode();
-    let plain_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("plain")).unwrap();
+    let plain_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("plain")).unwrap();
     assert!(rt.core().page_text_selects()[plain_i], "on_button on root must not disable web page text selection");
 
     // 5. Back/Forward side buttons still work anywhere on root.
