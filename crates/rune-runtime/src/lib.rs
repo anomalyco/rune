@@ -207,13 +207,6 @@ pub mod platform {
 #[allow(unused_imports)]
 pub mod present {
     pub use rune_el::present::*;
-    pub use rune_present::bridge::{
-        CapturedLayer, FallbackPose, OpenRetainedCapture, PresentBridge,
-    };
-    pub use rune_present::composite::intersect_instance_clip;
-    pub use rune_present::content::{MAX_OVERLAY_OCCLUDERS, instances_bytes_eq};
-    #[cfg(any(feature = "retained-paint", test, feature = "test-helpers"))]
-    pub use rune_present::content::{glyph_pages_mask, hash_retained_content};
 }
 
 #[doc(hidden)]

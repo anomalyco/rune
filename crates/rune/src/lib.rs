@@ -767,18 +767,7 @@ pub use popup_menu::{
 #[cfg(feature = "full-runtime")]
 pub use power::{PowerEvent, system_idle_time};
 #[cfg(feature = "full-runtime")]
-#[cfg(not(target_arch = "wasm32"))]
-pub use present::ThreadedPresenter;
-#[cfg(feature = "full-runtime")]
-pub use present::{
-    CommittedScene, CompositingMode, DeviceGeneration, FallbackReason, FrameId, HitOutcome,
-    HitQuery, HitRegion, HitRejectReason, HitResult, HitTimestampTrust, InlinePresenter,
-    LayerContentKey, LayerSample, PatchBatch, PopulatedRange, PresentCadenceStats, PresentEffect,
-    PresentEvent, PresentRect, PresentState, PresentedFrame, PresenterConfig, PropertyUpdate,
-    ResourceFence, RetainedLayerContent, RetainedLayerDesc, RetainedLayerId, RetainedLayerSpec,
-    RetainedTargetBinding, SceneGeneration, ScenePatch, SceneSnapshot, ScrollCommitCorrection,
-    StructuralOp, SurfaceGeneration, TargetGeneration, TargetId,
-};
+pub use present::FrameId;
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "desktop-shell")]
 pub use print::{

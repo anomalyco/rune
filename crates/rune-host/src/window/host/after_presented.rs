@@ -165,14 +165,7 @@ impl Host {
     fn max_registered_macos_drawable_seq(&self) -> Option<u64> {
         let a = self.frame_presented.max_pending_drawable_seq();
         let b = self.after_presented.max_pending_drawable_seq();
-        let c = self
-            .app
-            .rt()
-            .paint
-            .present
-            .as_deref()
-            .and_then(crate::present::PresentBridge::max_pending_drawable_seq);
-        [a, b, c].into_iter().flatten().max()
+        [a, b].into_iter().flatten().max()
     }
 
     #[cfg(target_os = "macos")]

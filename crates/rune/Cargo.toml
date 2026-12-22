@@ -473,14 +473,13 @@ wgsl-compiler = ["rune-gpu/wgsl-compiler", "rune-media-surface?/wgsl-compiler", 
 # Off (with `metal-backend` on), Apple builds serve built-in shaders from precompiled `.metallib` archives.
 metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler", "rune-media-surface?/metal-wgsl-compiler", "rune-media-av?/metal-wgsl-compiler", "rune-render-core?/metal-wgsl-compiler", "rune-render-fx?/metal-wgsl-compiler"]
 # Offscreen layer compositor, backdrop blur, Gaussian layer blur, effect-backdrop batching,
-# background effect prewarming, `rune-present`'s `PresentBridge` retained-layer composition bridge,
-# and precompiled effects/mipmap shader archives across `rune-gpu`, `rune-present`, and
-# `rune-render`. Implies `uber-shaders` because blur and composite passes consume `uber_wgsl`
+# background effect prewarming, and precompiled effects/mipmap shader archives across `rune-gpu`
+# and `rune-render`. Implies `uber-shaders` because blur and composite passes consume `uber_wgsl`
 # constants/shaders (`uber-shaders` remains independently toggleable without `layer-effects`). On
 # by default (and in `rune` unit tests via `rune-render/test-hooks`); disable with
 # `default-features = false` (such as `examples/hello-400k`) to omit `EFFECTS_ARCHIVE` and
 # shader-backed layer passes while keeping public APIs intact.
-layer-effects = ["uber-shaders", "rune-cpu-boot?/layer-effects", "rune-gpu/effects-shaders", "rune-present/retained-layers", "dep:rune-render-fx", "rune-render-fx/uber-shaders", "rune-host/layer-effects"]
+layer-effects = ["uber-shaders", "rune-cpu-boot?/layer-effects", "rune-gpu/effects-shaders", "dep:rune-render-fx", "rune-render-fx/uber-shaders", "rune-host/layer-effects"]
 # Full uber, Windfoil outline, dual-source LCD, and pinned per-kind built-in shaders across
 # `rune-gpu` and `rune-render`. On by default (and in `rune` unit tests via
 # `rune-render/test-hooks`); disable with `default-features = false` (such as

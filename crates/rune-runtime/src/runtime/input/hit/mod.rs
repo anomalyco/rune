@@ -6,7 +6,6 @@ use super::*;
 #[doc(hidden)] pub mod large_content;
 #[doc(hidden)] pub mod packed;
 #[doc(hidden)] pub mod presented;
-#[doc(hidden)] pub mod presented_cursor;
 #[doc(hidden)] pub mod query;
 #[doc(hidden)] pub mod register;
 #[doc(hidden)] pub mod spatial;

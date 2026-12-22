@@ -4,9 +4,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::present::{
-    PopulatedRange, PoseRejectReason, RetainedLayerId, RetainedLayerSpec, ScrollConfig,
-};
 use crate::{
     App, AppSpec, CloseResponse, Color, Cx, Direction, El, Env, GesturePhase, GrowthSpec,
     QuitReason, QuitResponse, Runtime, ScrollPos, ScrollSource, ScrollSpec, TextEdit, TextStyle,

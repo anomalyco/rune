@@ -273,7 +273,6 @@ impl Walk {
             if !self.rt.frame(FRAME) { break; }
         }
         self.rt.clock = 0.0;
-        self.rt.present_shutdown();
         self.rt.frame(0.0);
     }
 
@@ -310,7 +309,6 @@ impl Walk {
             self.settle();
         }
         self.rt.clock = 0.0;
-        self.rt.present_shutdown();
         self.rt.frame(0.0);
         self.dev = Dev::new();
         match seed {

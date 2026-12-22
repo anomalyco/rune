@@ -417,9 +417,6 @@ impl RuntimeCore {
         #[cfg(not(target_arch = "wasm32"))]
         self.motion.trim_unused();
         self.shrink_frame_tables(false);
-        if let Some(bridge) = self.paint.present.as_deref_mut() {
-            bridge.trim_unused();
-        }
         self.host.companion.trim_unused(self.commit.commits);
         run_thread_trim_hooks();
         self.note_post_trim_retired_paragraphs();
@@ -460,9 +457,6 @@ impl RuntimeCore {
         #[cfg(not(target_arch = "wasm32"))]
         self.motion.trim_unused();
         self.shrink_frame_tables(false);
-        if let Some(bridge) = self.paint.present.as_deref_mut() {
-            bridge.trim_unused();
-        }
         self.host.companion.trim_unused(self.commit.commits);
         run_thread_trim_hooks();
         self.note_post_trim_retired_paragraphs();
@@ -650,22 +644,11 @@ impl RuntimeCore {
         });
     }
 
-    /// Updates already-built `KIND_IMAGE` instance UVs and atlas page indices in place — across
-    /// both `self.instances` and any saved retained-layer presenter streams — when
-    /// [`ImageAtlas::rest_with_moves`] compacts shelf pages within or across pages, so wake/expose
-    /// redraws and retained-layer recompositions before the next `build()` sample cleanly.
+    /// Updates already-built `KIND_IMAGE` instance UVs and atlas page indices in place in
+    /// `self.instances` when [`ImageAtlas::rest_with_moves`] compacts shelf pages within or across
+    /// pages, so wake/expose redraws before the next `build()` sample cleanly.
     fn remap_compacted_image_uvs(&mut self, moved: &[crate::pixels::RelocatedSlot]) {
         remap_image_uvs_slice(&mut self.instances, moved);
-        if let Some(bridge) = self.paint.present.as_deref_mut() {
-            bridge.remap_saved_instances(
-                |instances| {
-                    instances
-                        .iter()
-                        .any(|inst| relocated_image_uv_target(inst, moved).is_some())
-                },
-                |instances| remap_image_uvs_slice(instances, moved),
-            );
-        }
     }
 
     /// Shrinks oversized `Vec<Paragraph>` buffers on mounted `TextLayout::Paragraphs` nodes at

@@ -586,8 +586,7 @@ impl RuntimeCore {
         else if unseen.len() > n_len { unseen.truncate(n_len); }
         let eval_flags = EvalFlags {
             has_retained: false,
-            has_presented_offset: self.paint.spatial.is_active()
-                || self.paint.present.as_deref().is_some_and(|b| b.has_active_layers()),
+            has_presented_offset: self.paint.spatial.is_active(),
             has_sticky: self.tree.has_sticky,
             has_virtuals: !self.commit.virtuals.is_empty(),
             has_non_preorder,

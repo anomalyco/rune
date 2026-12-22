@@ -265,8 +265,7 @@ impl UnseenState {
             lazy.window = [0.0, 0.0, core.viewport.0, core.viewport.1];
             lazy.flags = EvalFlags {
                 has_retained: false,
-                has_presented_offset: core.paint.spatial.is_active()
-                    || core.paint.present.as_deref().is_some_and(|b| b.has_active_layers()),
+                has_presented_offset: core.paint.spatial.is_active(),
                 has_sticky: core.tree.has_sticky,
                 has_virtuals: !core.commit.virtuals.is_empty(),
                 has_non_preorder: false,

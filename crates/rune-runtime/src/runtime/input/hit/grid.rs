@@ -90,7 +90,6 @@ enum Placement {
     #[doc(hidden)] pub help: SpatialGrid,
     #[doc(hidden)] pub drops: SpatialGrid,
     #[doc(hidden)] pub present_hits: PresentIds,
-    #[doc(hidden)] pub presented_runs: super::presented_cursor::PresentedRunCache,
 }
 
 impl SpatialGrid {
@@ -109,7 +108,6 @@ impl HitGrids {
             .saturating_add(self.hits.retained_bytes()).saturating_add(self.wheel.retained_bytes())
             .saturating_add(self.help.retained_bytes()).saturating_add(self.drops.retained_bytes())
             .saturating_add(self.present_hits.ids.capacity().saturating_mul(size_of::<NodeId>() + 1))
-            .saturating_add(self.presented_runs.retained_bytes())
     }
 }
 

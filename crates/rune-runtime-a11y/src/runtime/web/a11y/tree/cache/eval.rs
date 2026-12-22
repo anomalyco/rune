@@ -13,7 +13,7 @@ use super::super::pose::MirrorPose;
 use super::buf::MirrorWalkStats;
 use super::buf::{
     CachedBuf, CachedWebNode, F_CARET_BROWSABLE, F_CARET_MAYBE, F_DESC_CARET, F_DESC_DYNAMIC,
-    F_DESC_FORCE_DRAWN, F_DESC_GROWTH, F_DESC_GROWTH_OR_SCALE, F_DESC_REL, F_DESC_RETAINED, F_DESC_SCROLLER,
+    F_DESC_FORCE_DRAWN, F_DESC_GROWTH, F_DESC_GROWTH_OR_SCALE, F_DESC_REL, F_DESC_SCROLLER,
     F_DESC_STICKY, F_DESC_VIRTUAL, F_DYNAMIC, F_FLOW_WORD, F_HAS_RELATION, F_ID_COLLIDES,
     F_POSITIONED_TEXT,
     F_SCROLLER, F_SUBTREE_GONE, F_VIRTUAL, F_VIRTUAL_LIST, GlobalStamp, INH_A11Y_DISABLED,
@@ -51,7 +51,6 @@ use crate::text::Language;
     #[doc(hidden)] pub has_exiting: bool,
     #[doc(hidden)] pub has_virtuals: bool,
     #[doc(hidden)] pub has_loops: bool,
-    #[doc(hidden)] pub has_retained: bool,
     #[doc(hidden)] pub has_growth: bool,
     #[doc(hidden)] pub has_scale: bool,
     #[doc(hidden)] pub modal_mask: Option<&'a A11yModalMask>,
@@ -113,7 +112,7 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
             } else { entering };
             (NO_SCROLL, next)
         } else if !is_page && n.scroll.is_some() && n.input.is_none() {
-            let has_st = self.scroll.scrolls.contains_key(&n.id) || self.has_retained_scroll_root(n.id);
+            let has_st = self.scroll.scrolls.contains_key(&n.id);
             let sh = if has_st { self.node_scroll_shift(i, false) } else { [0.0, 0.0] };
             let bits = if has_st { app_scroll_value(sh, zoom).map(f32::to_bits) } else { NO_SCROLL };
             let next = if pushed { [entering[0] + sh[0], entering[1] + sh[1]] } else { entering };
@@ -228,7 +227,6 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
             && (n.sticky.is_some() || self.sticky_of(i).is_some()
                 || self.scroll.stuck.get(i).is_some_and(|&s| s[0] != 0.0 || s[1] != 0.0));
         let is_above_or_screen = (self.tree.has_above && n.above.is_some()) || n.vis.screen_box();
-        let is_retained = env.has_retained && self.has_retained_root_sample(n.id);
         let mut own_desc_flags = 0u32;
         if (own_flags & F_SCROLLER) != 0 { own_desc_flags |= F_DESC_SCROLLER; }
         if is_sticky { own_desc_flags |= F_DESC_STICKY; }
@@ -243,7 +241,6 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
         if (own_flags & F_HAS_RELATION) != 0 { own_desc_flags |= F_DESC_REL; }
         if (own_flags & F_CARET_MAYBE) != 0 { own_desc_flags |= F_DESC_CARET; }
         if (own_flags & F_VIRTUAL) != 0 { own_desc_flags |= F_DESC_VIRTUAL; }
-        if is_retained { own_desc_flags |= F_DESC_RETAINED; }
         if n.growth.is_some() { own_desc_flags |= F_DESC_GROWTH; }
         if (env.has_virtuals && ((n.virtual_list() && n.growth.is_some()) || self.virtual_child_sub_err(i) != 0.0))
             || n.ride_bottom.is_some()
@@ -253,7 +250,7 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
         {
             own_desc_flags |= F_DESC_GROWTH_OR_SCALE;
         }
-        let is_scroll_sub = is_sticky || is_above_or_screen || child_pose.force_drawn || (is_retained && n.scroll.is_none());
+        let is_scroll_sub = is_sticky || is_above_or_screen || child_pose.force_drawn;
         NodeEval {
             gone: false, own_flags, own_desc_flags, is_scroll_sub, page_select,
             rect, rect_bits, scroll_bits, child_pose, geom_hash,

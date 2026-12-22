@@ -1999,11 +1999,8 @@ dependencies = [
 name = "rune-present"
 version = "0.0.1"
 dependencies = [
- "bytemuck",
- "procwatch",
  "rune-core",
  "rune-motion",
- "rune-paint",
 ]
 
 [[package]]
