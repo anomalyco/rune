@@ -219,35 +219,6 @@ pub(crate) fn first_overflow_row_y(
     None
 }
 
-/// Mirrors `LayoutStore::mark_box_written`'s non-ascending `prev_boxes` insertion outside
-/// `CommitPhase::PartialFlattening`.
-#[cold]
-#[inline(never)]
-fn push_prev_box_slow(
-    prev: &mut Vec<(u32, BoxLayout)>,
-    sorted_len: &mut usize,
-    all_sorted: &mut bool,
-    key: u32,
-    old: BoxLayout,
-) {
-    if *all_sorted {
-        let len = prev.len();
-        let min_pos = len.saturating_sub(8);
-        let mut pos = len - 1;
-        while pos > min_pos && prev[pos - 1].0 > key {
-            pos -= 1;
-        }
-        if pos == 0 || prev[pos - 1].0 < key {
-            prev.insert(pos, (key, old));
-            *sorted_len = len + 1;
-            return;
-        }
-        *sorted_len = len;
-        *all_sorted = false;
-    }
-    prev.push((key, old));
-}
-
 impl LayoutStore {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn set_box_layout_precomputed(&mut self, idx: usize, next: BoxLayout) {
@@ -542,17 +513,11 @@ impl LayoutStore {
             cache_overflows,
             box_written_slots,
             prev_boxes,
-            prev_boxes_sorted_len,
             ..
         } = self;
         let kids = &curr_children[slice_start..slice_start + run_len];
         let words_needed = boxes.len().div_ceil(64);
         let prev = prev_boxes.get_mut();
-        let sorted_len = prev_boxes_sorted_len.get_mut();
-        let prev_len = prev.len();
-        let mut all_sorted = *sorted_len == prev_len;
-        let mut has_prev = prev_len > 0;
-        let mut last_key = if has_prev { prev[prev_len - 1].0 } else { 0 };
         let mut bits_resized = false;
         let mut prev_reserved = false;
         for (off, &child_raw) in kids.iter().enumerate() {
@@ -580,14 +545,7 @@ impl LayoutStore {
                             prev.reserve(run_len - off);
                             prev_reserved = true;
                         }
-                        let key = ci as u32;
-                        if all_sorted && (!has_prev || last_key < key) {
-                            prev.push((key, old));
-                            has_prev = true;
-                            last_key = key;
-                        } else {
-                            push_prev_box_slow(prev, sorted_len, &mut all_sorted, key, old);
-                        }
+                        prev.push((ci as u32, old));
                     }
                 }
                 boxes[ci] = next;
@@ -598,9 +556,6 @@ impl LayoutStore {
                 debug_assert!(caches[ci].is_empty() && cache_overflow[ci] == NO_OVERFLOW);
             }
             cur_y += run.step;
-        }
-        if track_written && all_sorted {
-            *sorted_len = prev.len();
         }
         if !skip_cache_clear {
             self.record_cull_cleared_run(run.list_slot, run.child_start, run.from, run.to);

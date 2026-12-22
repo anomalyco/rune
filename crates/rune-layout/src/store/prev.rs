@@ -5,78 +5,89 @@ use core::cell::{Cell, Ref, RefCell};
 use super::slot::{BoxLayout, SlotId};
 use super::{CommitPhase, LayoutStore};
 
-/// Borrowed monotonic-cursor reader over [`LayoutStore`]'s pre-commit `prev_boxes` log.
+/// Maximum `prev_boxes` length scanned linearly before populating `PrevBoxIndex`.
+const PREV_BOX_LINEAR_MAX: usize = 16;
+
+/// Lazy direct-indexed lookup table mapping `SlotId.0` to its index in `LayoutStore::prev_boxes`.
 ///
-/// Holds a single shared `Ref` borrow across a scan, sorting an overflowing unsorted tail
-/// (`> 16` entries) once up front outside `CommitPhase::PartialFlattening` so concurrent
-/// [`LayoutStore::prev_box_layout`] reads never take a conflicting `borrow_mut`.
+/// Entries are never cleared between commits: readers gate on `box_written_slots` and verify the
+/// back-key `prev_boxes[pos].0 == target`, so resetting `indexed_len` to `0` is `O(1)` with zero
+/// memset. Allocated only when `prev_boxes.len() > 16` and released to `Vec::new()` on idle rest
+/// or when `trim` sees `prev_boxes` within the linear threshold.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PrevBoxIndex {
+    pub(crate) slots: Vec<u32>,
+    pub(crate) indexed_len: usize,
+}
+
+impl PrevBoxIndex {
+    #[inline]
+    pub(super) fn reset(&mut self) {
+        self.indexed_len = 0;
+    }
+
+    #[inline]
+    pub(super) fn clamp_len(&mut self, len: usize) {
+        if self.indexed_len > len {
+            self.indexed_len = len;
+        }
+    }
+
+    #[inline]
+    pub(super) fn release(&mut self) {
+        if self.slots.capacity() > 0 {
+            self.slots = Vec::new();
+        }
+        self.indexed_len = 0;
+    }
+
+    #[inline]
+    pub(super) fn trim(&mut self, prev_len: usize, slot_len: usize) {
+        if prev_len <= PREV_BOX_LINEAR_MAX {
+            self.release();
+            return;
+        }
+        let cap = slot_len.saturating_mul(2).max(64);
+        if self.slots.len() > slot_len || self.slots.capacity() > cap {
+            if self.slots.len() > slot_len {
+                self.slots.truncate(slot_len);
+                self.indexed_len = 0;
+            }
+            self.slots.shrink_to(cap);
+        }
+    }
+
+    #[inline]
+    pub(super) fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+}
+
+/// Borrowed reader over [`LayoutStore`]'s pre-commit `prev_boxes` log.
+///
+/// Holds shared `Ref` borrows across a scan, lazily populating `PrevBoxIndex` once up front when
+/// `prev_boxes.len() > 16` so concurrent [`LayoutStore::prev_box_layout`] reads never take a
+/// conflicting `borrow_mut`.
 #[doc(hidden)]
 pub struct PrevBoxesCursor<'a> {
     store: &'a LayoutStore,
     prev: Ref<'a, [(u32, BoxLayout)]>,
-    sorted_len: usize,
-    cursor: usize,
+    index: Option<Ref<'a, [u32]>>,
     boxes_clean: bool,
 }
 
-#[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
-fn lookup_prev_with_cursor(
-    prev: &[(u32, BoxLayout)],
-    sorted_len: usize,
-    cursor: &mut usize,
-    target: u32,
-) -> BoxLayout {
-    if prev.is_empty() {
-        return BoxLayout::ZERO;
-    }
-    if sorted_len > 0 {
-        let sorted = &prev[..sorted_len];
-        let cur = (*cursor).min(sorted_len - 1);
-        let cur_key = sorted[cur].0;
-        if cur_key == target {
-            *cursor = cur + 1;
-            return sorted[cur].1;
-        }
-        if target > cur_key {
-            let mut i = cur + 1;
-            let limit = (i + 8).min(sorted_len);
-            while i < limit && sorted[i].0 < target {
-                i += 1;
-            }
-            if i < sorted_len && sorted[i].0 == target {
-                *cursor = i + 1;
-                return sorted[i].1;
-            }
-            if i == sorted_len || sorted[i].0 > target {
-                *cursor = i;
-            } else {
-                match sorted[i..].binary_search_by_key(&target, |&(k, _)| k) {
-                    Ok(off) => {
-                        let idx = i + off;
-                        *cursor = idx + 1;
-                        return sorted[idx].1;
-                    }
-                    Err(off) => *cursor = i + off,
-                }
-            }
-        } else {
-            match sorted[..cur].binary_search_by_key(&target, |&(k, _)| k) {
-                Ok(idx) => {
-                    *cursor = idx + 1;
-                    return sorted[idx].1;
-                }
-                Err(idx) => *cursor = idx,
-            }
-        }
-    }
-    if sorted_len < prev.len() {
-        prev[sorted_len..]
-            .iter()
-            .find(|&&(k, _)| k == target)
-            .map_or(BoxLayout::ZERO, |&(_, b)| b)
-    } else {
-        BoxLayout::ZERO
-    }
+#[inline(always)]
+fn lookup_prev_linear(prev: &[(u32, BoxLayout)], target: u32) -> BoxLayout {
+    prev.iter().find(|&&(k, _)| k == target).map_or(BoxLayout::ZERO, |&(_, b)| b)
+}
+
+#[inline(always)]
+fn lookup_prev_indexed(prev: &[(u32, BoxLayout)], slots: &[u32], target: u32) -> BoxLayout {
+    slots
+        .get(target as usize)
+        .and_then(|&pos| prev.get(pos as usize))
+        .filter(|&&(k, _)| k == target)
+        .map_or(BoxLayout::ZERO, |&(_, b)| b)
 }
 
 impl PrevBoxesCursor<'_> {
@@ -94,37 +105,54 @@ impl PrevBoxesCursor<'_> {
     #[inline(always)]
     pub fn prev_box_layout_written(&mut self, slot: SlotId) -> BoxLayout {
         debug_assert!(self.boxes_clean && self.store.is_box_written(slot));
-        lookup_prev_with_cursor(&self.prev, self.sorted_len, &mut self.cursor, slot.0)
+        match self.index.as_deref() {
+            Some(slots) => lookup_prev_indexed(&self.prev, slots, slot.0),
+            None => lookup_prev_linear(&self.prev, slot.0),
+        }
     }
 }
 
-/// Sorts an overflowing `prev_boxes` tail in place and advances `sorted_len`.
+/// Incrementally scatters `prev[indexed_len..]` into `prev_box_index`.
 ///
-/// Every `prev_boxes` key is a unique `SlotId` index guarded by `box_written_slots`, so an
-/// unstable sort is deterministic and avoids temporary heap allocation.
+/// Leaves `prev_boxes` untouched in append order so `CommitPhase::PartialFlattening` abort
+/// `truncate` remains exact without skipping indexing.
 #[cold]
 #[inline(never)]
-fn sort_prev_boxes_overflow(
-    prev_boxes: &RefCell<Vec<(u32, BoxLayout)>>,
-    sorted_len: &Cell<usize>,
-) {
-    let mut prev = prev_boxes.borrow_mut();
-    prev.sort_unstable_by_key(|&(k, _)| k);
-    sorted_len.set(prev.len());
+fn sync_prev_box_index(prev: &[(u32, BoxLayout)], prev_box_index: &RefCell<PrevBoxIndex>) {
+    let mut index = prev_box_index.borrow_mut();
+    let start = index.indexed_len.min(prev.len());
+    if start == prev.len() {
+        index.indexed_len = start;
+        return;
+    }
+    let mut max_slot = 0u32;
+    for &(slot, _) in &prev[start..] {
+        if slot > max_slot {
+            max_slot = slot;
+        }
+    }
+    let needed = max_slot as usize + 1;
+    if index.slots.len() < needed {
+        index.slots.resize(needed, 0);
+    }
+    let slots = index.slots.as_mut_slice();
+    for (i, &(slot, _)) in prev[start..].iter().enumerate() {
+        slots[slot as usize] = (start + i) as u32;
+    }
+    index.indexed_len = prev.len();
 }
 
-/// Outlined cold path for [`LayoutStore::prev_box_layout`] when the unsorted tail exceeds 16
-/// entries outside `CommitPhase::PartialFlattening`.
+/// Outlined cold path for [`LayoutStore::prev_box_layout`] when `prev_boxes` has unindexed
+/// entries past `PREV_BOX_LINEAR_MAX`.
 #[cold]
 #[inline(never)]
-fn sort_and_lookup_prev_box(
-    prev_boxes: &RefCell<Vec<(u32, BoxLayout)>>,
-    sorted_len: &Cell<usize>,
+fn sync_and_lookup_prev_box(
+    prev: &[(u32, BoxLayout)],
+    prev_box_index: &RefCell<PrevBoxIndex>,
     target: u32,
 ) -> BoxLayout {
-    sort_prev_boxes_overflow(prev_boxes, sorted_len);
-    let prev = prev_boxes.borrow();
-    prev.binary_search_by_key(&target, |&(k, _)| k).map_or(BoxLayout::ZERO, |i| prev[i].1)
+    sync_prev_box_index(prev, prev_box_index);
+    lookup_prev_indexed(prev, &prev_box_index.borrow().slots, target)
 }
 
 /// Outlined cold path for [`LayoutStore::retired_box`] when unsorted entries exceed 16 outside
@@ -188,31 +216,7 @@ impl LayoutStore {
             }
             self.box_written_slots[word] |= bit;
             if let Some(&old) = self.boxes.get(idx) {
-                let key = idx as u32;
-                let prev = self.prev_boxes.get_mut();
-                let sorted_len = self.prev_boxes_sorted_len.get_mut();
-                let len = prev.len();
-                if *sorted_len == len {
-                    if len == 0 || prev[len - 1].0 < key {
-                        prev.push((key, old));
-                        *sorted_len = len + 1;
-                        return;
-                    }
-                    // Keep `prev_boxes` append-only during `PartialFlattening` so abort `truncate` is exact.
-                    if self.phase != CommitPhase::PartialFlattening {
-                        let min_pos = len.saturating_sub(8);
-                        let mut pos = len - 1;
-                        while pos > min_pos && prev[pos - 1].0 > key {
-                            pos -= 1;
-                        }
-                        if pos == 0 || prev[pos - 1].0 < key {
-                            prev.insert(pos, (key, old));
-                            *sorted_len = len + 1;
-                            return;
-                        }
-                    }
-                }
-                prev.push((key, old));
+                self.prev_boxes.get_mut().push((idx as u32, old));
             }
         }
     }
@@ -240,7 +244,7 @@ impl LayoutStore {
         self.box_written_slots.fill(0);
         self.boxes_clean_since_apply = true;
         self.prev_boxes.get_mut().clear();
-        *self.prev_boxes_sorted_len.get_mut() = 0;
+        self.prev_box_index.get_mut().reset();
         self.retired_boxes.get_mut().clear();
         *self.retired_boxes_sorted.get_mut() = true;
     }
@@ -282,36 +286,34 @@ impl LayoutStore {
             return BoxLayout::ZERO;
         }
         let target = slot.0;
-        let sorted_len = self.prev_boxes_sorted_len.get();
-        if prev.len() - sorted_len <= 16 || self.phase == CommitPhase::PartialFlattening {
-            if let Ok(i) = prev[..sorted_len].binary_search_by_key(&target, |&(k, _)| k) {
-                return prev[i].1;
-            }
-            return prev[sorted_len..]
-                .iter()
-                .find(|&&(k, _)| k == target)
-                .map_or(BoxLayout::ZERO, |&(_, b)| b);
+        if prev.len() <= PREV_BOX_LINEAR_MAX {
+            return lookup_prev_linear(&prev, target);
         }
-        drop(prev);
-        sort_and_lookup_prev_box(&self.prev_boxes, &self.prev_boxes_sorted_len, target)
+        let index = self.prev_box_index.borrow();
+        if index.indexed_len == prev.len() {
+            return lookup_prev_indexed(&prev, &index.slots, target);
+        }
+        drop(index);
+        sync_and_lookup_prev_box(&prev, &self.prev_box_index, target)
     }
 
-    /// Opens a monotonic cursor borrowing `prev_boxes` once across a scan, matching
-    /// [`Self::prev_box_layout`] while keeping `CommitPhase::PartialFlattening` append-only.
+    /// Opens a reader borrowing `prev_boxes` (and its lazy index when `len > 16`) once across a
+    /// scan, matching [`Self::prev_box_layout`] while keeping `prev_boxes` append-only.
     #[doc(hidden)]
     #[inline]
     pub fn prev_boxes_cursor(&self) -> PrevBoxesCursor<'_> {
         let boxes_clean = self.boxes_clean_since_apply;
-        if boxes_clean && self.phase != CommitPhase::PartialFlattening {
-            let needs_sort =
-                self.prev_boxes.borrow().len() - self.prev_boxes_sorted_len.get() > 16;
-            if needs_sort {
-                sort_prev_boxes_overflow(&self.prev_boxes, &self.prev_boxes_sorted_len);
-            }
-        }
         let prev = Ref::map(self.prev_boxes.borrow(), Vec::as_slice);
-        let sorted_len = self.prev_boxes_sorted_len.get();
-        PrevBoxesCursor { store: self, prev, sorted_len, cursor: 0, boxes_clean }
+        let index = if boxes_clean && prev.len() > PREV_BOX_LINEAR_MAX {
+            let needs_sync = self.prev_box_index.borrow().indexed_len != prev.len();
+            if needs_sync {
+                sync_prev_box_index(&prev, &self.prev_box_index);
+            }
+            Some(Ref::map(self.prev_box_index.borrow(), |idx| idx.slots.as_slice()))
+        } else {
+            None
+        };
+        PrevBoxesCursor { store: self, prev, index, boxes_clean }
     }
 
     /// Whether any retired-slot box snapshots are queued since the last `clear_box_written`.
@@ -338,5 +340,128 @@ impl LayoutStore {
         }
         drop(retired);
         sort_and_lookup_retired_box(&self.retired_boxes, &self.retired_boxes_sorted, key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::style::LayoutStyle;
+    use crate::types::FlexDirection;
+
+    fn saved_box(slot: SlotId) -> BoxLayout {
+        BoxLayout { x: slot.0 as f32 + 1.0, y: 2.0, w: 30.0, h: 40.0, inset: [0.0; 4] }
+    }
+
+    fn sync(st: &mut LayoutStore, key: u64, node_idx: u32, kids: &[SlotId]) -> SlotId {
+        let m = st.begin_children();
+        for &c in kids {
+            st.push_child(c);
+        }
+        st.sync_node(key, node_idx, LayoutStyle::rune_base(FlexDirection::Row), None, false, m, false).0
+    }
+
+    #[test]
+    fn prev_box_index_clear_stale_slot_retain_and_trim_release() {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let mut slots = Vec::with_capacity(40);
+        for i in 0..39 {
+            slots.push(sync(&mut st, (i + 1) as u64, i as u32, &[]));
+        }
+        sync(&mut st, 9999, 39, &slots);
+        st.finish_flatten();
+
+        // Mount `tail` in a second commit so it occupies the final slot index for in-place trim.
+        st.begin_commit();
+        let tail = sync(&mut st, 40, 40, &[]);
+        slots.push(tail);
+        for i in 0..39 {
+            sync(&mut st, (i + 1) as u64, i as u32, &[]);
+        }
+        sync(&mut st, 9999, 39, &slots);
+        st.finish_flatten();
+        assert_eq!(tail.0 as usize + 1, st.boxes.len());
+
+        for &s in &slots {
+            st.boxes[s.0 as usize] = saved_box(s);
+        }
+        st.clear_box_written();
+
+        // 1. Reverse-order writes populate the lazy index; `slots[19]` sits at `prev_boxes[0]`.
+        for i in (0..20).rev() {
+            st.mark_box_written(slots[i].0 as usize);
+            st.boxes[slots[i].0 as usize] = BoxLayout::ZERO;
+        }
+        assert!(st.prev_box_layout(slots[0]).bit_eq(&saved_box(slots[0])));
+        let cap = st.prev_box_index.borrow().slots.capacity();
+        assert!(cap > 0);
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 20);
+
+        // 2. `clear_box_written` resets `indexed_len` in O(1) without dropping capacity or leaking stale entries.
+        let cur_19 = BoxLayout { x: 999.0, y: 2.0, w: 3.0, h: 4.0, inset: [0.0; 4] };
+        st.boxes[slots[19].0 as usize] = cur_19;
+        st.clear_box_written();
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 0);
+        assert_eq!(st.prev_box_index.borrow().slots.capacity(), cap);
+        assert!(st.prev_box_layout(slots[19]).bit_eq(&cur_19));
+
+        // 3. Stale index slot `slots[19] -> 0` must resolve to `ZERO` when `slots[20]` reuses index `0`.
+        st.mark_new_box_written(slots[19].0 as usize);
+        for &s in &slots[20..38] {
+            st.mark_box_written(s.0 as usize);
+            st.boxes[s.0 as usize] = BoxLayout::ZERO;
+        }
+        assert!(st.prev_box_layout(slots[19]).bit_eq(&BoxLayout::ZERO));
+        assert!(st.prev_boxes_cursor().prev_box_layout_written(slots[19]).bit_eq(&BoxLayout::ZERO));
+        assert!(st.prev_box_layout(slots[20]).bit_eq(&saved_box(slots[20])));
+
+        // 4. Active `trim_in_place(false)` releases the index once `prev_boxes` is empty.
+        st.clear_box_written();
+        st.trim_in_place(false);
+        assert_eq!(st.prev_box_index.borrow().slots.capacity(), 0);
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 0);
+
+        // 5. Tail truncation retaining `> 16` entries shifts `prev_boxes` indices and resets `indexed_len`.
+        for &s in &slots {
+            st.boxes[s.0 as usize] = saved_box(s);
+        }
+        st.clear_box_written();
+        st.mark_box_written(slots[18].0 as usize);
+        st.mark_box_written(tail.0 as usize);
+        for &s in &slots[..18] {
+            st.mark_box_written(s.0 as usize);
+        }
+        for &s in &slots[..19] {
+            st.boxes[s.0 as usize] = BoxLayout::ZERO;
+        }
+        st.boxes[tail.0 as usize] = BoxLayout::ZERO;
+        assert!(st.prev_box_layout(slots[0]).bit_eq(&saved_box(slots[0])));
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 20);
+
+        st.begin_commit();
+        for i in 0..39 {
+            sync(&mut st, (i + 1) as u64, i as u32, &[]);
+        }
+        sync(&mut st, 9999, 39, &slots[..39]);
+        st.finish_flatten();
+        st.trim_in_place(false);
+        assert_eq!(st.boxes.len(), tail.0 as usize);
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 0);
+        assert!(st.prev_boxes.borrow().len() > PREV_BOX_LINEAR_MAX);
+        for &s in &slots[..19] {
+            assert!(st.prev_box_layout(s).bit_eq(&saved_box(s)));
+        }
+        assert_eq!(st.prev_box_index.borrow().indexed_len, st.prev_boxes.borrow().len());
+
+        // 6. Idle `trim_in_place(true)` drops `prev_box_index` to 0 B and reflects it in `storage_stats`.
+        let before_trim = st.storage_stats().inline_buffer_bytes;
+        let index_bytes = st.prev_box_index.borrow().slots.capacity() * core::mem::size_of::<u32>();
+        assert!(index_bytes > 0);
+        st.trim_in_place(true);
+        assert_eq!(st.prev_box_index.borrow().slots.capacity(), 0);
+        assert_eq!(st.prev_box_index.borrow().slots.len(), 0);
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 0);
+        assert!(st.storage_stats().inline_buffer_bytes + index_bytes <= before_trim);
     }
 }

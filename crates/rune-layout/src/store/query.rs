@@ -618,88 +618,94 @@ mod tests {
     }
 
     #[test]
-    fn prev_boxes_bounded_insert_tail_scan_overflow_sort_and_partial_flatten() {
+    fn prev_boxes_append_only_lazy_index_and_partial_flatten() {
         let (mut st, slots) = make_store(48);
 
-        // Build a 10-element strictly ascending prefix: indices 2, 4, ..., 20.
+        // Exactly 16 reverse-order writes stay append-only on the 0 B linear fast path.
         let mut written = Vec::new();
-        for i in (2..=20).step_by(2) {
+        for i in (2..33).step_by(2).rev() {
             write_slot(&mut st, slots[i]);
             written.push(slots[i]);
         }
-        assert_eq!(st.prev_boxes_sorted_len.get(), 10);
-
-        // Index 5 belongs after index 4 (shifting 8 elements `6..=20`), so bounded insertion keeps it sorted.
-        write_slot(&mut st, slots[5]);
-        written.push(slots[5]);
-        assert_eq!(st.prev_boxes_sorted_len.get(), 11);
-        assert!(st.prev_boxes.borrow().windows(2).all(|w| w[0].0 < w[1].0));
-
-        // Index 1 belongs at 0 (would shift 11 > 8 elements), starting the unsorted tail.
-        write_slot(&mut st, slots[1]);
-        written.push(slots[1]);
-        assert_eq!(st.prev_boxes_sorted_len.get(), 11);
-        assert_eq!(st.prev_boxes.borrow().len(), 12);
-        assert_eq!(st.prev_boxes.borrow()[11].0, slots[1].0);
-
-        // Fill tail to exactly 16 entries (1 + 15 more); lookup must scan tail without sorting.
-        for i in 21..36 {
-            write_slot(&mut st, slots[i]);
-            written.push(slots[i]);
-        }
-        assert_eq!(st.prev_boxes.borrow().len() - st.prev_boxes_sorted_len.get(), 16);
-        for &slot in &[slots[2], slots[5], slots[20], slots[1], slots[28], slots[35]] {
+        assert_eq!(written.len(), 16);
+        assert_eq!(
+            st.prev_boxes.borrow().iter().map(|&(k, _)| k).collect::<Vec<_>>(),
+            written.iter().map(|s| s.0).collect::<Vec<_>>()
+        );
+        for &slot in &written {
             assert!(st.prev_box_layout(slot).bit_eq(&saved_box(slot)));
         }
-        assert_eq!(st.prev_boxes_sorted_len.get(), 11);
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 0);
+        assert_eq!(st.prev_box_index.borrow().slots.capacity(), 0);
 
-        // 17th tail entry overflows the scan limit and triggers a single sort on lookup.
-        write_slot(&mut st, slots[36]);
-        written.push(slots[36]);
-        assert!(st.prev_box_layout(slots[36]).bit_eq(&saved_box(slots[36])));
-        assert_eq!(st.prev_boxes_sorted_len.get(), written.len());
-        assert!(st.prev_boxes.borrow().windows(2).all(|w| w[0].0 < w[1].0));
+        // 17th write allocates the lazy direct index on lookup without reordering `prev_boxes`.
+        write_slot(&mut st, slots[1]);
+        written.push(slots[1]);
+        assert_eq!(st.prev_box_index.borrow().slots.capacity(), 0);
+        let inline_before = st.storage_stats().inline_buffer_bytes;
+        assert!(st.prev_box_layout(slots[1]).bit_eq(&saved_box(slots[1])));
+        let index_cap = st.prev_box_index.borrow().slots.capacity();
+        assert!(index_cap > slots[32].0 as usize);
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 17);
+        assert_eq!(
+            st.storage_stats().inline_buffer_bytes,
+            inline_before + index_cap * core::mem::size_of::<u32>()
+        );
+        assert_eq!(
+            st.prev_boxes.borrow().iter().map(|&(k, _)| k).collect::<Vec<_>>(),
+            written.iter().map(|s| s.0).collect::<Vec<_>>()
+        );
+
+        // Incremental writes between lookups scatter only the new tail on the next lookup.
+        for i in [35, 3, 33, 5, 34] {
+            write_slot(&mut st, slots[i]);
+            written.push(slots[i]);
+        }
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 17);
+        assert!(st.prev_box_layout(slots[35]).bit_eq(&saved_box(slots[35])));
+        assert_eq!(st.prev_box_index.borrow().indexed_len, written.len());
         for &slot in &written {
             assert!(st.prev_box_layout(slot).bit_eq(&saved_box(slot)));
         }
 
-        // `PartialFlattening` must keep `prev_boxes` append-only and never sort even past 16 tail items.
+        // `PartialFlattening` keeps `prev_boxes` append-only while indexing past 16 items, and abort clamps cleanly.
         let (mut st, slots) = make_store(48);
         write_slot(&mut st, slots[20]);
         write_slot(&mut st, slots[30]);
-        assert_eq!(st.prev_boxes_sorted_len.get(), 2);
-
         st.begin_partial_commit([slots[0]]);
-        // Index 25 is only 1 slot behind 30, yet must append instead of shifting during `PartialFlattening`.
         write_slot(&mut st, slots[25]);
-        assert_eq!(st.prev_boxes_sorted_len.get(), 2);
-        let head: Vec<u32> = st.prev_boxes.borrow().iter().map(|&(k, _)| k).collect();
-        assert_eq!(head, vec![slots[20].0, slots[30].0, slots[25].0]);
-
         for i in 1..=17 {
             write_slot(&mut st, slots[i]);
         }
+        let head = vec![slots[20].0, slots[30].0, slots[25].0];
         assert_eq!(st.prev_boxes.borrow().len(), 20);
         assert!(st.prev_box_layout(slots[20]).bit_eq(&saved_box(slots[20])));
         assert!(st.prev_box_layout(slots[25]).bit_eq(&saved_box(slots[25])));
         assert!(st.prev_box_layout(slots[17]).bit_eq(&saved_box(slots[17])));
         assert!(st.prev_box_layout(slots[40]).bit_eq(&saved_box(slots[40])));
-        assert_eq!(st.prev_boxes_sorted_len.get(), 2);
-        assert_eq!(
-            st.prev_boxes.borrow()[..3].iter().map(|&(k, _)| k).collect::<Vec<_>>(),
-            vec![slots[20].0, slots[30].0, slots[25].0]
-        );
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 20);
+        assert_eq!(st.prev_boxes.borrow()[..3].iter().map(|&(k, _)| k).collect::<Vec<_>>(), head);
 
         st.abort_partial_commit();
-        assert_eq!(st.prev_boxes_sorted_len.get(), 2);
-        let after: Vec<u32> = st.prev_boxes.borrow().iter().map(|&(k, _)| k).collect();
-        assert_eq!(after, vec![slots[20].0, slots[30].0]);
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 2);
+        assert_eq!(
+            st.prev_boxes.borrow().iter().map(|&(k, _)| k).collect::<Vec<_>>(),
+            vec![slots[20].0, slots[30].0]
+        );
         assert!(!st.is_box_written(slots[25]));
         assert!(st.prev_box_layout(slots[20]).bit_eq(&saved_box(slots[20])));
+
+        // Stale entry `slots[25] -> 2` left by abort must not alias `slots[31]` after reusing index `2`.
+        st.mark_new_box_written(slots[25].0 as usize);
+        for i in 31..=45 {
+            write_slot(&mut st, slots[i]);
+        }
+        assert!(st.prev_box_layout(slots[25]).bit_eq(&BoxLayout::ZERO));
+        assert!(st.prev_box_layout(slots[31]).bit_eq(&saved_box(slots[31])));
     }
 
     #[test]
-    fn prev_boxes_cursor_matches_prev_box_layout_across_orders_tail_sort_and_partial() {
+    fn prev_boxes_cursor_matches_prev_box_layout_across_orders_index_and_partial() {
         let check_all = |st: &LayoutStore, query: &[SlotId]| {
             let mut cur = st.prev_boxes_cursor();
             for &slot in query {
@@ -730,29 +736,21 @@ mod tests {
         assert!(!dirty.has_retired_boxes());
         check_all(&dirty, &[s0, SlotId(999)]);
 
-        // 2. Sorted prefix + exact 16-item unsorted tail (must not sort) + missing & unwritten slots.
+        // 2. Exactly 16 out-of-order entries stay unindexed + written-without-prev & unwritten slots.
         let (mut st, slots) = make_store(64);
         assert!(!st.has_retired_boxes());
-        for i in (2..=40).step_by(2) {
+        for i in (2..33).step_by(2).rev() {
             write_slot(&mut st, slots[i]);
         }
-        assert_eq!(st.prev_boxes_sorted_len.get(), 20);
-        write_slot(&mut st, slots[1]);
-        for i in 41..56 {
-            write_slot(&mut st, slots[i]);
-        }
-        // Marked written as new without a `prev_boxes` entry -> must resolve to `ZERO`.
         st.mark_new_box_written(slots[60].0 as usize);
-        assert_eq!(st.prev_boxes.borrow().len() - st.prev_boxes_sorted_len.get(), 16);
-
         let mixed = [
             slots[2],
             slots[4],
             slots[3],
-            slots[30], // gap > 8 triggers binary search
-            slots[30], // duplicate query triggers backward search
-            slots[1],  // in unsorted tail
-            slots[55], // end of unsorted tail
+            slots[30],
+            slots[30],
+            slots[1],
+            slots[55],
             slots[60], // written without prev entry -> ZERO
             slots[61], // unwritten -> saved_box
             slots[0],  // jump to start (unwritten)
@@ -761,16 +759,21 @@ mod tests {
         ];
         check_all(&st, &slots);
         check_all(&st, &mixed);
-        assert_eq!(st.prev_boxes_sorted_len.get(), 20);
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 0);
+        assert_eq!(st.prev_box_index.borrow().slots.capacity(), 0);
 
-        // 3. 17th tail item triggers a single sort in `prev_boxes_cursor` without `BorrowMutError`.
-        write_slot(&mut st, slots[56]);
+        // 3. 17th+ entry populates `prev_box_index` in `prev_boxes_cursor` without `BorrowMutError`.
+        write_slot(&mut st, slots[1]);
+        for i in (40..=56).rev() {
+            write_slot(&mut st, slots[i]);
+        }
+        let order: Vec<u32> = st.prev_boxes.borrow().iter().map(|&(k, _)| k).collect();
         check_all(&st, &mixed);
-        assert_eq!(st.prev_boxes_sorted_len.get(), st.prev_boxes.borrow().len());
-        assert!(st.prev_boxes.borrow().windows(2).all(|w| w[0].0 < w[1].0));
+        assert_eq!(st.prev_box_index.borrow().indexed_len, st.prev_boxes.borrow().len());
+        assert_eq!(st.prev_boxes.borrow().iter().map(|&(k, _)| k).collect::<Vec<_>>(), order);
         check_all(&st, &slots);
 
-        // 4. `PartialFlattening` keeps `prev_boxes` append-only and unsorted past 16 tail items.
+        // 4. `PartialFlattening` keeps `prev_boxes` append-only past 16 items and rolls back cleanly.
         let (mut st, slots) = make_store(48);
         write_slot(&mut st, slots[20]);
         write_slot(&mut st, slots[30]);
@@ -779,15 +782,13 @@ mod tests {
         for i in 1..=17 {
             write_slot(&mut st, slots[i]);
         }
-        let head: Vec<u32> = st.prev_boxes.borrow()[..3].iter().map(|&(k, _)| k).collect();
+        let head = vec![slots[20].0, slots[30].0, slots[25].0];
         check_all(&st, &slots);
         check_all(&st, &[slots[30], slots[25], slots[1], slots[17], slots[40], slots[20]]);
-        assert_eq!(st.prev_boxes_sorted_len.get(), 2);
-        assert_eq!(
-            st.prev_boxes.borrow()[..3].iter().map(|&(k, _)| k).collect::<Vec<_>>(),
-            head
-        );
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 20);
+        assert_eq!(st.prev_boxes.borrow()[..3].iter().map(|&(k, _)| k).collect::<Vec<_>>(), head);
         st.abort_partial_commit();
+        assert_eq!(st.prev_box_index.borrow().indexed_len, 2);
         check_all(&st, &[slots[20], slots[25], slots[30], slots[40]]);
     }
 }
