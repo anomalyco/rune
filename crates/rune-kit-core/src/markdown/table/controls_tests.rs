@@ -244,12 +244,11 @@ fn frame_key_change_rebuilds_cached_table_frame() {
 
 #[test]
 fn windowed_table_hiding_column_updates_mounted_rows() {
-    use std::fmt::Write;
     let mut src = String::from("| ColA | ColB | ColC |
 | --- | --- | --- |
 ");
     for i in 0..48 {
-        let _ = writeln!(src, "| a{i} | b{i} | c{i} |");
+        src.push_str(&format!("| a{i} | b{i} | c{i} |\n"));
     }
     struct State {
         src: String,
