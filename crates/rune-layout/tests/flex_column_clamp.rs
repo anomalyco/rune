@@ -787,3 +787,127 @@ fn auto_height_column_clamps_content_basis_preferred_height_and_margin_floor() {
         approx(st.box_layout(parent).h, 40.0);
     }
 }
+
+#[test]
+fn nested_scroll_viewport_preserves_explicit_min_height_in_parent_column() {
+    let run = |basis: f32, min_h: LengthPercentageAuto| -> (f32, f32, f32) {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let content = add_node(&mut st, 5, 4, fixed_style(270.0, 1440.0), None, &[]);
+        let mut list_s = LayoutStyle::rune_base(FlexDirection::Column);
+        list_s.set_flex_grow(1.0);
+        list_s.set_flex_shrink(1.0);
+        list_s.set_flex_basis(length(basis));
+        list_s.set_min_height(min_h);
+        list_s.set_overflow(Overflow::Hidden, Overflow::Scroll);
+        let list = add_node(&mut st, 4, 3, list_s, None, &[content]);
+        let header = add_node(&mut st, 3, 2, fixed_style(270.0, 42.0), None, &[]);
+        let mut pane_s = LayoutStyle::rune_base(FlexDirection::Column);
+        pane_s.set_flex_grow(1.0);
+        pane_s.set_flex_shrink(1.0);
+        pane_s.set_flex_basis(length(0.0));
+        let pane = add_node(&mut st, 2, 1, pane_s, None, &[header, list]);
+        let toolbar = add_node(&mut st, 6, 5, fixed_style(270.0, 130.0), None, &[]);
+        let mut panel_s = LayoutStyle::rune_base(FlexDirection::Column);
+        panel_s.set_size(Size::new(length(270.0), length(177.0)));
+        panel_s.set_overflow(Overflow::Hidden, Overflow::Scroll);
+        let panel = add_node(&mut st, 1, 0, panel_s, None, &[toolbar, pane]);
+        st.finish_flatten();
+
+        let avail = Size::new(
+            AvailableSpace::Definite(270.0),
+            AvailableSpace::Definite(177.0),
+        );
+        st.compute_layout(panel, avail, def_leaf);
+        (st.box_layout(panel).h, st.box_layout(pane).h, st.box_layout(list).h)
+    };
+
+    for (basis, exp_pane, exp_list) in [
+        (0.0, 114.0, 72.0),
+        (36.0, 114.0, 72.0),
+        (72.0, 114.0, 72.0),
+        (90.0, 132.0, 90.0),
+    ] {
+        let (panel_h, pane_h, list_h) = run(basis, length(72.0));
+        approx(panel_h, 177.0);
+        approx(pane_h, exp_pane);
+        approx(list_h, exp_list);
+    }
+
+    // Automatic (`auto`) and explicit zero minimums keep scrollable content excluded.
+    for min_h in [auto(), length(0.0)] {
+        let (panel_h, pane_h, list_h) = run(0.0, min_h);
+        approx(panel_h, 177.0);
+        approx(pane_h, 47.0);
+        approx(list_h, 5.0);
+    }
+}
+
+#[test]
+fn scroll_container_explicit_min_row_max_content_content_box_and_min_over_max() {
+    fn run_col(configure: impl FnOnce(&mut LayoutStyle)) -> (f32, f32) {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let tall = add_node(&mut st, 3, 2, fixed_style(200.0, 1440.0), None, &[]);
+        let mut sc_s = LayoutStyle::rune_base(FlexDirection::Column);
+        sc_s.set_flex_grow(1.0);
+        sc_s.set_flex_shrink(1.0);
+        sc_s.set_flex_basis(length(0.0));
+        sc_s.set_overflow(Overflow::Hidden, Overflow::Scroll);
+        configure(&mut sc_s);
+        let sc = add_node(&mut st, 2, 1, sc_s, None, &[tall]);
+        let mut col_s = LayoutStyle::rune_base(FlexDirection::Column);
+        col_s.set_width(length(200.0));
+        let col = add_node(&mut st, 1, 0, col_s, None, &[sc]);
+        st.finish_flatten();
+
+        st.compute_layout(col, Size::MAX_CONTENT, def_leaf);
+        (st.box_layout(col).h, st.box_layout(sc).h)
+    }
+
+    for ov in [Overflow::Scroll, Overflow::Hidden] {
+        for avail in [Size::MIN_CONTENT, Size::MAX_CONTENT] {
+            let mut st = LayoutStore::new();
+            st.begin_commit();
+            let wide = add_node(&mut st, 3, 2, fixed_style(1440.0, 40.0), None, &[]);
+            let mut sc_s = LayoutStyle::rune_base(FlexDirection::Row);
+            sc_s.set_flex_grow(1.0);
+            sc_s.set_flex_shrink(1.0);
+            sc_s.set_flex_basis(length(0.0));
+            sc_s.set_min_width(length(72.0));
+            sc_s.set_overflow(ov, Overflow::Visible);
+            let sc = add_node(&mut st, 2, 1, sc_s, None, &[wide]);
+            let lead = add_node(&mut st, 4, 3, fixed_style(42.0, 40.0), None, &[]);
+            let row = add_node(
+                &mut st,
+                1,
+                0,
+                LayoutStyle::rune_base(FlexDirection::Row),
+                None,
+                &[lead, sc],
+            );
+            st.finish_flatten();
+
+            st.compute_layout(row, avail, def_leaf);
+            approx(st.box_layout(row).w, 114.0);
+            approx(st.box_layout(sc).w, 72.0);
+        }
+    }
+
+    // `Size::MAX_CONTENT` spot-checks: `ContentBox` includes padding; `min_height > max_height` wins.
+    let (cb_col, cb_sc) = run_col(|s| {
+        s.set_box_sizing(BoxSizing::ContentBox);
+        s.set_pad_top(10.0);
+        s.set_pad_bottom(6.0);
+        s.set_min_height(length(72.0));
+    });
+    approx(cb_col, 88.0);
+    approx(cb_sc, 88.0);
+
+    let (cl_col, cl_sc) = run_col(|s| {
+        s.set_min_height(length(100.0));
+        s.set_max_height(length(40.0));
+    });
+    approx(cl_col, 100.0);
+    approx(cl_sc, 100.0);
+}
