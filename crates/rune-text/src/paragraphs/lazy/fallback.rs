@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -13,15 +13,22 @@ use super::ascii::AsciiShapePlan;
 const MAX_FALLBACK_CACHE_ENTRIES: usize = 64;
 const MAX_FALLBACK_CACHE_BYTES: usize = 16 * 1024;
 const MAX_FALLBACK_CACHE_LINE_BYTES: usize = 512;
+const MAX_RETAINED_BUFFER_CAPACITY: usize = 4096;
 
 #[cfg(test)]
 thread_local! {
-    static FALLBACK_SHAPE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FALLBACK_SHAPE_CALLS: Cell<usize> = const { Cell::new(0) };
+    static FALLBACK_PLAN_BUILDS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(super) fn take_fallback_shape_calls() -> usize {
     FALLBACK_SHAPE_CALLS.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+fn take_fallback_plan_builds() -> usize {
+    FALLBACK_PLAN_BUILDS.with(|c| c.replace(0))
 }
 
 #[derive(Default)]
@@ -161,8 +168,91 @@ fn verify_guard_slice(
     true
 }
 
-/// Face and feature snapshot retained behind `OnceCell<ShaperData>` with a bounded advance
-/// cache so offscreen horizontal queries (hit-test, caret, selection) on deferred single-line
+fn collect_ltr_atoms(
+    gbuf: &rune_font::GlyphBuffer,
+    slice: &[u8],
+    plan: &AsciiShapePlan,
+    guard: usize,
+    has_pre: bool,
+    post_first: Option<u8>,
+) -> Option<Vec<(u32, f32)>> {
+    let n = slice.len();
+    let has_post = post_first.is_some();
+    let min_needed = usize::from(has_pre) * guard + usize::from(has_post) * guard;
+    let (infos, positions) = (gbuf.glyph_infos(), gbuf.glyph_positions());
+    if infos.is_empty() || infos.len() != positions.len() || infos.len() < min_needed {
+        return None;
+    }
+    if has_pre && !verify_guard_slice(infos, positions, slice, &plan.table, 0, 0, guard, true) {
+        return None;
+    }
+    if has_post
+        && !verify_guard_slice(
+            infos,
+            positions,
+            slice,
+            &plan.table,
+            n - guard,
+            infos.len() - guard,
+            guard,
+            false,
+        )
+    {
+        return None;
+    }
+    let right_seam = post_first.map_or(0, |next| plan.table.pair_delta(slice[n - 1], next));
+    let mut atoms: Vec<(u32, f32)> = Vec::with_capacity(infos.len());
+    let mut push_atom = |cs: usize, ce: usize, raw_adv: f32| -> Option<()> {
+        if cs >= ce {
+            return Some(());
+        }
+        if ce - cs > 1 && slice[cs..ce].contains(&b' ') {
+            return None;
+        }
+        let atom = raw_adv + plan.extra_for(slice[cs]);
+        if !(atom.is_finite() && atom > 0.0) {
+            return None;
+        }
+        atoms.push((ce as u32, atom));
+        Some(())
+    };
+    let last_idx = infos.len() - 1;
+    let (mut cur_id, mut cur_start, mut cur_adv) = (infos[0].cluster, 0_usize, 0.0_f32);
+    for (idx, (gi, gp)) in infos.iter().zip(positions).enumerate() {
+        if gi.cluster != cur_id {
+            let end = (gi.cluster as usize).min(n);
+            if end < cur_start {
+                return None;
+            }
+            push_atom(cur_start, end, cur_adv)?;
+            (cur_id, cur_start, cur_adv) = (gi.cluster, end, 0.0);
+        }
+        let x_adv = if idx == last_idx {
+            gp.x_advance.saturating_add(right_seam)
+        } else {
+            gp.x_advance
+        };
+        cur_adv += (x_adv as f32) * plan.px_scale;
+    }
+    push_atom(cur_start, n, cur_adv)?;
+    if atoms.last().is_none_or(|&(end, _)| end as usize != n) {
+        return None;
+    }
+    Some(atoms)
+}
+
+/// Owned `(ShaperInstance, ShapePlan)` compiled for one face, fixed feature slice, LTR `latn`
+/// script, no language tag, and `instance.coords()` normalized variation coordinates. Retaining
+/// `ShaperInstance` preserves resolved `GSUB`/`GPOS` `FeatureVariations` indices (even for empty
+/// coordinates) without heap-allocating when `coords` is empty.
+struct CachedFallbackPlan {
+    instance: rune_font::ShaperInstance,
+    plan: rune_font::ShapePlan,
+}
+
+/// Face and feature snapshot retained behind `OnceCell<ShaperData>` with a single-entry cached
+/// `(ShaperInstance, ShapePlan)`, a recycled bounded `UnicodeBuffer`, and bounded advance/atom
+/// caches so offscreen horizontal queries (hit-test, caret, selection) on deferred single-line
 /// `!can_shape` rows resolve exact shaped cluster advances without shaping during layout.
 pub(crate) struct AsciiFallbackFace {
     blob: FontBlob,
@@ -170,6 +260,8 @@ pub(crate) struct AsciiFallbackFace {
     font_size: f32,
     features: Box<[rune_font::Feature]>,
     shaper_data: OnceCell<rune_font::ShaperData>,
+    shape_plan: RefCell<Option<CachedFallbackPlan>>,
+    buffer: Cell<Option<rune_font::UnicodeBuffer>>,
     adv_cache: RefCell<FallbackAdvanceCache>,
     atom_cache: RefCell<SpanAtomCache>,
 }
@@ -188,8 +280,91 @@ impl AsciiFallbackFace {
             font_size,
             features,
             shaper_data: OnceCell::new(),
+            shape_plan: RefCell::new(None),
+            buffer: Cell::new(None),
             adv_cache: RefCell::new(FallbackAdvanceCache::default()),
             atom_cache: RefCell::new(SpanAtomCache::default()),
+        }
+    }
+
+    fn shape_cached(
+        &self,
+        font_ref: &rune_font::FontRef<'_>,
+        coords: &[rune_font::F2Dot14],
+        bytes: &[u8],
+        pre_cp: &[u32],
+        post_cp: &[u32],
+    ) -> rune_font::GlyphBuffer {
+        let data = self
+            .shaper_data
+            .get_or_init(|| rune_font::ShaperData::new(font_ref));
+        if let Ok(mut guard) = self.shape_plan.try_borrow_mut() {
+            let hit = guard
+                .as_ref()
+                .is_some_and(|cached| cached.instance.coords() == coords);
+            if !hit {
+                let instance = rune_font::ShaperInstance::from_coords(font_ref, coords);
+                let shaper = data.shaper(font_ref).instance(Some(&instance)).build();
+                #[cfg(test)]
+                FALLBACK_PLAN_BUILDS.with(|c| c.set(c.get() + 1));
+                let Ok(plan) = rune_font::ShapePlan::for_shaper(
+                    &shaper,
+                    rune_font::Direction::LeftToRight,
+                    Some(rune_font::tags::LATN),
+                    None,
+                    &self.features,
+                ) else {
+                    return rune_font::GlyphBuffer::default();
+                };
+                *guard = Some(CachedFallbackPlan { instance, plan });
+            }
+            if let Some(cached) = guard.as_ref() {
+                let shaper = data
+                    .shaper(font_ref)
+                    .instance(Some(&cached.instance))
+                    .build();
+                return self.shape_with_buffer(&shaper, Some(&cached.plan), bytes, pre_cp, post_cp);
+            }
+        }
+        let instance = rune_font::ShaperInstance::from_coords(font_ref, coords);
+        let shaper = data.shaper(font_ref).instance(Some(&instance)).build();
+        self.shape_with_buffer(&shaper, None, bytes, pre_cp, post_cp)
+    }
+
+    fn shape_with_buffer(
+        &self,
+        shaper: &rune_font::Shaper<'_>,
+        plan: Option<&rune_font::ShapePlan>,
+        bytes: &[u8],
+        pre_cp: &[u32],
+        post_cp: &[u32],
+    ) -> rune_font::GlyphBuffer {
+        let mut buf = self.buffer.take().unwrap_or_default();
+        buf.clear();
+        buf.set_cluster_level(rune_font::BufferClusterLevel::MonotoneCharacters);
+        buf.reserve(bytes.len());
+        for (i, &b) in bytes.iter().enumerate() {
+            buf.add(char::from(b), i as u32);
+        }
+        // Must run after `buf.add(...)` because `UnicodeBuffer::add` resets post-context.
+        buf.set_pre_context_codepoints(pre_cp);
+        buf.set_post_context_codepoints(post_cp);
+        buf.set_direction(rune_font::Direction::LeftToRight);
+        buf.set_script(rune_font::tags::LATN);
+        let opts = rune_font::ShapeOptions::new()
+            .plan(plan)
+            .features(&self.features)
+            .point_size(Some(self.font_size));
+        shaper.shape(buf, opts)
+    }
+
+    fn recycle_buffer(&self, gbuf: rune_font::GlyphBuffer) {
+        let retain_outputs = gbuf.info_capacity() <= MAX_RETAINED_BUFFER_CAPACITY
+            && gbuf.position_capacity() <= MAX_RETAINED_BUFFER_CAPACITY;
+        let buf = gbuf.clear();
+        let cap = buf.capacity();
+        if retain_outputs && cap > 0 && cap <= MAX_RETAINED_BUFFER_CAPACITY {
+            self.buffer.set(Some(buf));
         }
     }
 
@@ -264,24 +439,7 @@ impl AsciiFallbackFace {
         #[cfg(test)]
         FALLBACK_SHAPE_CALLS.with(|c| c.set(c.get() + 1));
         let font_ref = rune_font::FontRef::from_index(self.blob.data(), self.index).ok()?;
-        let data = self
-            .shaper_data
-            .get_or_init(|| rune_font::ShaperData::new(&font_ref));
-        let inst =
-            rune_font::ShaperInstance::from_coords(&font_ref, plan.table.normalized_coords());
-        let shaper = data.shaper(&font_ref).instance(Some(&inst)).build();
-        let mut buf = rune_font::UnicodeBuffer::default();
-        buf.set_cluster_level(rune_font::BufferClusterLevel::MonotoneCharacters);
-        buf.reserve(n);
-        for (i, &b) in bytes.iter().enumerate() {
-            buf.add(char::from(b), i as u32);
-        }
-        buf.set_direction(rune_font::Direction::LeftToRight);
-        buf.set_script(rune_font::tags::LATN);
-        let opts = rune_font::ShapeOptions::new()
-            .features(&self.features)
-            .point_size(Some(self.font_size));
-        let gbuf = shaper.shape(buf, opts);
+        let gbuf = self.shape_cached(&font_ref, plan.table.normalized_coords(), bytes, &[], &[]);
         let (infos, positions) = (gbuf.glyph_infos(), gbuf.glyph_positions());
         let (mut advs, mut line_adv) = (vec![0.0_f32; n], 0.0_f32);
         let mut emit = |cs: usize, ce: usize, raw_adv: f32| {
@@ -311,6 +469,7 @@ impl AsciiFallbackFace {
             }
             emit(cur_start, n, cur_adv);
         }
+        self.recycle_buffer(gbuf);
         let advs: Rc<[f32]> = Rc::from(advs);
         self.adv_cache.borrow_mut().insert(bytes, &advs, line_adv);
         Some((advs, line_adv))
@@ -354,94 +513,30 @@ impl AsciiFallbackFace {
             return Some(hit);
         }
         let font_ref = rune_font::FontRef::from_index(self.blob.data(), self.index).ok()?;
-        let data = self.shaper_data.get_or_init(|| rune_font::ShaperData::new(&font_ref));
-        let inst = rune_font::ShaperInstance::from_coords(&font_ref, plan.table.normalized_coords());
-        let shaper = data.shaper(&font_ref).instance(Some(&inst)).build();
-        let mut buf = rune_font::UnicodeBuffer::default();
-        buf.set_cluster_level(rune_font::BufferClusterLevel::MonotoneCharacters);
-        buf.reserve(n);
-        for (i, &b) in slice.iter().enumerate() {
-            buf.add(char::from(b), i as u32);
-        }
-        if pre_len > 0 {
-            let pre_cp = pre_buf.map(u32::from);
-            buf.set_pre_context_codepoints(&pre_cp[..usize::from(pre_len)]);
-        }
-        if post_len > 0 {
-            let post_cp = post_buf.map(u32::from);
-            buf.set_post_context_codepoints(&post_cp[..usize::from(post_len)]);
-        }
-        buf.set_direction(rune_font::Direction::LeftToRight);
-        buf.set_script(rune_font::tags::LATN);
-        let opts = rune_font::ShapeOptions::new()
-            .features(&self.features)
-            .point_size(Some(self.font_size));
-        let gbuf = shaper.shape(buf, opts);
-        let (infos, positions) = (gbuf.glyph_infos(), gbuf.glyph_positions());
-        if infos.is_empty() || infos.len() != positions.len() || infos.len() < min_needed {
-            return None;
-        }
-        if has_pre && !verify_guard_slice(infos, positions, slice, &plan.table, 0, 0, guard, true) {
-            return None;
-        }
-        if has_post
-            && !verify_guard_slice(
-                infos,
-                positions,
-                slice,
-                &plan.table,
-                n - guard,
-                infos.len() - guard,
-                guard,
-                false,
-            )
-        {
-            return None;
-        }
-        let right_seam = if has_post {
-            plan.table.pair_delta(slice[n - 1], post_buf[0])
-        } else {
-            0
-        };
-        let mut atoms: Vec<(u32, f32)> = Vec::with_capacity(infos.len());
-        let mut push_atom = |cs: usize, ce: usize, raw_adv: f32| -> Option<()> {
-            if cs >= ce {
-                return Some(());
-            }
-            if ce - cs > 1 && slice[cs..ce].contains(&b' ') {
-                return None;
-            }
-            let atom = raw_adv + plan.extra_for(slice[cs]);
-            if !(atom.is_finite() && atom > 0.0) {
-                return None;
-            }
-            atoms.push((ce as u32, atom));
-            Some(())
-        };
-        let last_idx = infos.len() - 1;
-        let (mut cur_id, mut cur_start, mut cur_adv) = (infos[0].cluster, 0_usize, 0.0_f32);
-        for (idx, (gi, gp)) in infos.iter().zip(positions).enumerate() {
-            if gi.cluster != cur_id {
-                let end = (gi.cluster as usize).min(n);
-                if end < cur_start {
-                    return None;
-                }
-                push_atom(cur_start, end, cur_adv)?;
-                (cur_id, cur_start, cur_adv) = (gi.cluster, end, 0.0);
-            }
-            let x_adv = if idx == last_idx {
-                gp.x_advance.saturating_add(right_seam)
-            } else {
-                gp.x_advance
-            };
-            cur_adv += (x_adv as f32) * plan.px_scale;
-        }
-        push_atom(cur_start, n, cur_adv)?;
-        if atoms.last().is_none_or(|&(end, _)| end as usize != n) {
-            return None;
-        }
-        let atoms: Rc<[(u32, f32)]> = Rc::from(atoms);
+        let pre_cp = pre_buf.map(u32::from);
+        let post_cp = post_buf.map(u32::from);
+        let gbuf = self.shape_cached(
+            &font_ref,
+            plan.table.normalized_coords(),
+            slice,
+            &pre_cp[..usize::from(pre_len)],
+            &post_cp[..usize::from(post_len)],
+        );
+        let parsed = collect_ltr_atoms(
+            &gbuf,
+            slice,
+            plan,
+            guard,
+            has_pre,
+            has_post.then_some(post_buf[0]),
+        );
+        self.recycle_buffer(gbuf);
+        let atoms: Rc<[(u32, f32)]> = Rc::from(parsed?);
         self.atom_cache.borrow_mut().insert(slice, pre_buf, pre_len, post_buf, post_len, &atoms);
         Some(atoms)
     }
 }
+
+#[cfg(test)]
+#[path = "fallback_tests.rs"]
+mod tests;
