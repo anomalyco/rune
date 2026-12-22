@@ -243,6 +243,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             crate::platform::win32::dpi_drag::set_occlusion_waker(std::sync::Arc::new(move || {
                 proxy.send_event(WakeEvent::Turn).ok();
             }));
+            crate::platform::win32::occlusion::install_cloak_hook();
         }
         self.resume_hosts(event_loop);
     }
@@ -369,7 +370,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 #[cfg(target_os = "windows")]
                 WakeEvent::SessionRevalidate => {
                     if crate::platform::win32::session_lock::take_revalidate_pending() {
-                        let inactive = crate::platform::win32::session_lock::is_session_inactive();
+                        let inactive = crate::platform::win32::occlusion::is_session_inactive_for_desktop();
                         for host in this.hosts.iter_mut().flatten() {
                             if let Some(window_host) = host.as_inspect_host()
                                 && !window_host.life.finished()
@@ -379,7 +380,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                                         h.revalidate_surface();
                                     }
                                     if let Some(hwnd) = h.win.as_ref().and_then(|w| crate::platform::win32::hwnd(&w.window)) {
-                                        let _ = crate::platform::win32::dpi_drag::refresh_system_occluded(hwnd);
+                                        let _ = crate::platform::win32::dpi_drag::refresh_system_occluded(hwnd, h.life.covered_by(crate::window::state::Cover::System));
                                     }
                                     let uncovered_looked = h.reconcile_win32_system_occluded(event_loop);
                                     if h.life.finished() || event_loop.exiting() {
@@ -632,7 +633,10 @@ impl ApplicationHandler<WakeEvent> for Windows {
 
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "windows")]
-        crate::platform::win32::dpi_drag::clear_occlusion_waker();
+        {
+            crate::platform::win32::occlusion::uninstall_cloak_hook();
+            crate::platform::win32::dpi_drag::clear_occlusion_waker();
+        }
         self.exit_hosts(event_loop);
     }
 }

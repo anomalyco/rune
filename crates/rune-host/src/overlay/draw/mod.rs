@@ -551,15 +551,17 @@ impl OverlayCore {
         if self.closed || !self.presence.drawing() || !self.is_live() {
             return;
         }
-        let native_occluded = self.native.as_ref().is_some_and(|native| {
-            if refresh {
-                native.refresh_system_occluded()
-            } else {
-                let _ = native.take_system_occluded_change();
-                native.system_occluded()
-            }
-        });
-        let occluded = crate::platform::win32::session_lock::is_session_inactive() || native_occluded;
+        let occluded = self.native.as_ref().map_or_else(
+            crate::platform::win32::occlusion::is_session_inactive_for_desktop,
+            |native| {
+                if refresh {
+                    native.refresh_system_occluded()
+                } else {
+                    let _ = native.take_system_occluded_change();
+                    native.system_occluded()
+                }
+            },
+        );
         self.handle_occluded_event(app, occluded);
     }
 

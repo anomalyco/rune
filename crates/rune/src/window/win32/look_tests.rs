@@ -161,3 +161,33 @@ fn shell_hidden_suppresses_relook_timer_and_masks_app_cloak() {
     assert!(is_system_cloaked(0x1 | 0x4));
     assert!(is_system_cloaked(0x2 | 0x4));
 }
+
+#[test]
+fn covered_draw_asked_stays_deferred_while_os_notified_hidden() {
+    use std::time::Duration;
+    use crate::window::win32::covered_draw::{CoveredDraw, CoveredDrawEvent};
+    use super::step_covered_draw_asked;
+
+    let t0 = crate::time::now();
+    let t1 = t0 + Duration::from_millis(50);
+    let t2 = t1 + Duration::from_millis(500);
+
+    // Owed -> Defer -> Asked while OS-notified hidden stays Deferred with no wake deadline.
+    let deferred = CoveredDraw::Current
+        .step(CoveredDrawEvent::Asked(t0))
+        .step(CoveredDrawEvent::Defer);
+    let still_deferred = step_covered_draw_asked(deferred, true, t1);
+    assert_eq!(still_deferred, CoveredDraw::Deferred);
+    assert_eq!(still_deferred.deadline(), None);
+
+    // Current -> Asked while OS-notified hidden parks directly in Deferred with no wake deadline.
+    let parked = step_covered_draw_asked(CoveredDraw::Current, true, t1);
+    assert_eq!(parked, CoveredDraw::Deferred);
+    assert_eq!(parked.deadline(), None);
+
+    // Once OS-notified occlusion lifts (defer == false), Asked or Resume arms a deadline again.
+    let rearmed = step_covered_draw_asked(still_deferred, false, t2);
+    assert_eq!(rearmed, CoveredDraw::Current.step(CoveredDrawEvent::Asked(t2)));
+    assert!(rearmed.deadline().is_some());
+    assert!(still_deferred.step(CoveredDrawEvent::Resume(t2)).deadline().is_some());
+}

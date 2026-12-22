@@ -14,6 +14,8 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::Cell;
+
 use rune_win32::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
 use rune_win32::core::BOOL;
 use rune_win32::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
@@ -22,10 +24,11 @@ use rune_win32::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RGN_DIFF, RGN_OR, RectInRegion,
 };
 use rune_win32::Win32::System::StationsAndDesktops::{CloseDesktop, DESKTOP_READOBJECTS, GetThreadDesktop, GetUserObjectInformationW, HDESK, OpenInputDesktop, UOI_NAME};
-use rune_win32::Win32::System::Threading::GetCurrentThreadId;
+use rune_win32::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use rune_win32::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetLayeredWindowAttributes, GetWindowLongW, GetWindowPlacement, IsIconic, IsWindow, IsWindowVisible,
-    LWA_ALPHA, LWA_COLORKEY, SW_MAXIMIZE, WINDOWPLACEMENT, WM_ACTIVATE, WM_ACTIVATEAPP, WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGED,
+    CHILDID_SELF, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetLayeredWindowAttributes, GetWindowLongW, GetWindowPlacement, IsIconic, IsWindow, IsWindowVisible,
+    LWA_ALPHA, LWA_COLORKEY, SW_MAXIMIZE, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_ACTIVATEAPP, WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGED,
     WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -33,6 +36,83 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
 const DWM_CLOAKED_APP: u32 = 0x1;
 /// `WM_DWMCOLORIZATIONCOLORCHANGED` (not exported by `rune-win32`).
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
+/// `EVENT_OBJECT_CLOAKED` (not exported by `rune-win32`).
+const EVENT_OBJECT_CLOAKED: u32 = 0x8017;
+/// `EVENT_OBJECT_UNCLOAKED` (not exported by `rune-win32`).
+const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
+/// `OBJID_WINDOW` (not exported by `rune-win32`).
+const OBJID_WINDOW: i32 = 0;
+
+thread_local! {
+    /// UI-thread `WINEVENT_OUTOFCONTEXT` hook for `EVENT_OBJECT_CLOAKED..=EVENT_OBJECT_UNCLOAKED`,
+    /// scoped strictly to this process and UI thread.
+    static CLOAK_HOOK: Cell<HWINEVENTHOOK> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+/// Installs the UI-thread `EVENT_OBJECT_CLOAKED..=EVENT_OBJECT_UNCLOAKED` WinEvent hook once so
+/// virtual-desktop cloak/uncloak wakes even inactive windows and non-activating overlays.
+pub(crate) fn install_cloak_hook() {
+    if cloak_hook_installed() {
+        return;
+    }
+    // SAFETY: installs a thread-local `WINEVENT_OUTOFCONTEXT` hook scoped strictly to this
+    // process and UI thread; `uninstall_cloak_hook` removes it via `UnhookWinEvent`.
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_CLOAKED,
+            EVENT_OBJECT_UNCLOAKED,
+            std::ptr::null_mut(),
+            Some(win_event_cloak_proc),
+            GetCurrentProcessId(),
+            GetCurrentThreadId(),
+            WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    if !hook.is_null() {
+        CLOAK_HOOK.with(|slot| slot.set(hook));
+    }
+}
+
+/// Removes the UI-thread DWM cloak WinEvent hook on event-loop exit.
+pub(crate) fn uninstall_cloak_hook() {
+    let hook = CLOAK_HOOK.with(|slot| slot.replace(std::ptr::null_mut()));
+    if !hook.is_null() {
+        // SAFETY: `hook` is a valid non-null handle returned by `SetWinEventHook` on this thread.
+        unsafe { UnhookWinEvent(hook); }
+    }
+}
+
+pub(crate) fn cloak_hook_installed() -> bool {
+    CLOAK_HOOK.with(|slot| !slot.get().is_null())
+}
+
+unsafe extern "system" fn win_event_cloak_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if !matches!(event, EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED)
+        || id_object != OBJID_WINDOW
+        || id_child != CHILDID_SELF as i32
+        || hwnd.is_null()
+    {
+        return;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = super::dpi_drag::sample_system_occluded(hwnd);
+        super::overlay_window::sample_system_occluded(hwnd);
+    }))
+    .ok();
+}
+
+/// Whether the WTS session is inactive and this thread is not on `Desktop::Other`.
+pub(crate) fn is_session_inactive_for_desktop() -> bool {
+    super::session_lock::is_session_inactive() && !matches!(desktop(), Desktop::Other)
+}
 
 /// What a look found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,8 +179,11 @@ pub(crate) const fn is_occlusion_edge_message(message: u32) -> bool {
     // SAFETY: plain queries on a live top-level window.
     unsafe {
         if IsWindowVisible(hwnd) == 0 { return Found::Seen; }
-        if IsIconic(hwnd) != 0 || cloaked(hwnd).is_some_and(is_system_cloaked) {
+        if IsIconic(hwnd) != 0 {
             return Found::ShellHidden;
+        }
+        if cloaked(hwnd).is_some_and(is_system_cloaked) {
+            return if cloak_hook_installed() { Found::ShellHidden } else { Found::Covered };
         }
     }
     walk(hwnd)

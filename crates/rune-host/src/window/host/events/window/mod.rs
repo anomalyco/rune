@@ -142,7 +142,7 @@ impl Host {
                     if self.life.covered_by(Cover::System)
                         && let Some(hwnd) = self.win.as_ref().and_then(|w| crate::platform::win32::hwnd(&w.window))
                     {
-                        let _ = crate::platform::win32::dpi_drag::refresh_system_occluded(hwnd);
+                        let _ = crate::platform::win32::dpi_drag::refresh_system_occluded(hwnd, true);
                         let _ = self.reconcile_win32_system_occluded(event_loop);
                         if self.life.finished() || self.win.is_none() {
                             return;
@@ -734,17 +734,20 @@ impl Host {
     /// `Cover::System`, `Look`, and `CoveredDraw`. Returns `true` when an uncover ran `look_and_flush_rest`.
     #[cfg(target_os = "windows")]
     #[doc(hidden)] pub fn reconcile_win32_system_occluded(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if !self.life.shown() || self.life.finished() || self.poll_gpu_loss() { return false; }
         let Some(hwnd) = self.win.as_ref().and_then(|w| crate::platform::win32::hwnd(&w.window)) else { return false };
         let Some(occluded) = crate::platform::win32::dpi_drag::take_system_occluded_change(hwnd) else { return false };
-        if !self.life.shown() || self.life.finished() || self.poll_gpu_loss() || self.life.covered_by(Cover::System) == occluded {
-            return false;
-        }
+        if self.life.covered_by(Cover::System) == occluded { return false; }
         let was_covered = self.life.covered();
         if occluded {
+            let shell_hidden = self.is_minimized_now()
+                || crate::platform::win32::occlusion::is_session_inactive_for_desktop()
+                || crate::platform::win32::occlusion::cloak_hook_installed();
+            let moving = !shell_hidden && self.app.rt().loops_shown();
             if let Some(l) = self.win.as_mut() {
                 l.native.tooltip.hide();
                 l.native.look = l.native.look.step(crate::window::win32::look::LookEvent::Found {
-                    seen: false, moving: false, shell_hidden: true, now: crate::time::now(),
+                    seen: false, moving, shell_hidden, now: crate::time::now(),
                 }).0;
                 l.covered_draw = l.covered_draw.step(crate::window::win32::covered_draw::CoveredDrawEvent::Defer);
             }

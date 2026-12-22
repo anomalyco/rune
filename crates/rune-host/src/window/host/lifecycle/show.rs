@@ -211,6 +211,10 @@ impl Host {
                     if self.release_gpu_minimized.is_some() && !self.is_minimized_now() {
                         self.note_window_restored();
                     }
+                    #[cfg(target_os = "windows")]
+                    if let Some(hwnd) = self.win.as_ref().and_then(|w| crate::platform::win32::hwnd(&w.window)) {
+                        let _ = crate::platform::win32::dpi_drag::refresh_system_occluded(hwnd, false);
+                    }
                 }
                 RevealEffect::KeepSystemCover => {
                     self.life.show_preserving_system_cover();

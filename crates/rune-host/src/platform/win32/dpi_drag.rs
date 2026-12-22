@@ -287,14 +287,8 @@ struct ModalEntry {
 }
 
 impl ModalEntry {
-    fn new(hwnd: usize, state: ModalTickState, pending_resize: bool) -> Self {
-        Self {
-            hwnd,
-            state,
-            pending_resize,
-            system_occluded: Cell::new(false),
-            pending_occluded: Cell::new(None),
-        }
+    fn new(hwnd: usize, state: ModalTickState, pending_resize: bool, system_occluded: bool) -> Self {
+        Self { hwnd, state, pending_resize, system_occluded: Cell::new(system_occluded), pending_occluded: Cell::new(system_occluded.then_some(true)) }
     }
 }
 
@@ -335,7 +329,7 @@ fn step_hwnd_modal(hwnd: HWND, event: ModalTickEvent) -> Effects<ModalTickEffect
             let mut state = ModalTickState::default();
             let effects = step_modal_tick(&mut state, event);
             if !matches!(event, ModalTickEvent::Destroy) {
-                list.push(ModalEntry::new(key, state, false));
+                list.push(ModalEntry::new(key, state, false, false));
             }
             effects
         }
@@ -369,12 +363,17 @@ fn apply_modal_effects(hwnd: HWND, effects: Effects<ModalTickEffect>) {
 #[doc(hidden)] pub fn follow_suggested_rect(window: &winit::window::Window) {
     let Some(hwnd) = super::hwnd(window) else { return };
     let key = hwnd.addr();
+    let initial_occluded = super::occlusion::system_occluded_hwnd(hwnd);
     MODAL.with(|list| {
         let mut list = list.borrow_mut();
-        if !list.iter().any(|e| e.hwnd == key) {
-            list.push(ModalEntry::new(key, ModalTickState::default(), false));
+        if let Some(entry) = list.iter().find(|e| e.hwnd == key) {
+            entry.system_occluded.set(initial_occluded);
+            entry.pending_occluded.set(initial_occluded.then_some(true));
+        } else {
+            list.push(ModalEntry::new(key, ModalTickState::default(), false, initial_occluded));
         }
     });
+    if initial_occluded { ANY_OCCLUSION_PENDING.with(|flag| flag.set(true)); }
     if window.set_win32_resize_modal_hook(Some(Rc::new(ResizeModalHook))) {
         super::paint_wake::register(hwnd);
     }
@@ -401,7 +400,7 @@ fn apply_modal_effects(hwnd: HWND, effects: Effects<ModalTickEffect>) {
         if let Some(entry) = list.iter_mut().find(|e| e.hwnd == key) {
             entry.pending_resize = pending;
         } else if pending {
-            list.push(ModalEntry::new(key, ModalTickState::default(), true));
+            list.push(ModalEntry::new(key, ModalTickState::default(), true, false));
         }
     });
 }
@@ -444,46 +443,71 @@ fn apply_modal_effects(hwnd: HWND, effects: Effects<ModalTickEffect>) {
     })
 }
 
-/// Re-samples `system_occluded_hwnd` for `hwnd` without waking the event loop, latching a pending
-/// transition if it differs from the cached bit. Callers should reconcile immediately.
-#[doc(hidden)] pub fn refresh_system_occluded(hwnd: HWND) -> bool {
-    update_system_occluded(hwnd, false)
+/// Returns the last cached `system_occluded` bit for `hwnd` (zero OS calls).
+pub(crate) fn cached_system_occluded(hwnd: HWND) -> bool {
+    let key = hwnd.addr();
+    MODAL.with(|list| list.borrow().iter().find(|e| e.hwnd == key).is_some_and(|e| e.system_occluded.get()))
 }
 
-fn update_system_occluded(hwnd: HWND, wake_on_change: bool) -> bool {
+/// Re-samples `system_occluded_hwnd` for `hwnd`, updating the cache and clearing any pending edge
+/// when the live state is now visible (`false`). Returns the live value.
+pub(crate) fn sync_system_occluded_now(hwnd: HWND) -> bool {
+    let occluded = super::occlusion::system_occluded_hwnd(hwnd);
     let key = hwnd.addr();
-    if !MODAL.with(|list| list.borrow().iter().any(|e| e.hwnd == key)) {
-        return false;
-    }
+    MODAL.with(|list| {
+        if let Some(entry) = list.borrow().iter().find(|e| e.hwnd == key) {
+            entry.system_occluded.set(occluded);
+            if !occluded { entry.pending_occluded.set(None); }
+        }
+    });
+    occluded
+}
+
+/// Re-samples `system_occluded_hwnd` for `hwnd` without waking the event loop, latching a pending
+/// transition if it changed or diverges from `current_cover`.
+#[doc(hidden)] pub fn refresh_system_occluded(hwnd: HWND, current_cover: bool) -> bool {
+    let key = hwnd.addr();
+    if !MODAL.with(|list| list.borrow().iter().any(|e| e.hwnd == key)) { return false; }
     let occluded = super::occlusion::system_occluded_hwnd(hwnd);
     let changed = MODAL.with(|list| {
         let list = list.borrow();
-        let Some(entry) = list.iter().find(|e| e.hwnd == key) else {
-            return false;
-        };
-        if entry.system_occluded.replace(occluded) == occluded {
-            return false;
+        let Some(entry) = list.iter().find(|e| e.hwnd == key) else { return false };
+        let prev = entry.system_occluded.replace(occluded);
+        if prev != occluded || occluded != current_cover {
+            entry.pending_occluded.set(Some(occluded));
+            true
+        } else {
+            entry.pending_occluded.set(None);
+            false
         }
+    });
+    if changed { ANY_OCCLUSION_PENDING.with(|flag| flag.set(true)); }
+    changed
+}
+
+/// Samples `system_occluded_hwnd` for a tracked `hwnd`, latching and waking the loop on flips.
+pub(crate) fn sample_system_occluded(hwnd: HWND) -> bool {
+    let key = hwnd.addr();
+    if !MODAL.with(|list| list.borrow().iter().any(|e| e.hwnd == key)) { return false; }
+    let occluded = super::occlusion::system_occluded_hwnd(hwnd);
+    let changed = MODAL.with(|list| {
+        let list = list.borrow();
+        let Some(entry) = list.iter().find(|e| e.hwnd == key) else { return false };
+        if entry.system_occluded.replace(occluded) == occluded { return false; }
         entry.pending_occluded.set(Some(occluded));
         true
     });
     if changed {
-        if wake_on_change {
-            if !occluded {
-                super::paint_wake::request_internal_paint(hwnd);
-            }
-            if !ANY_OCCLUSION_PENDING.with(|flag| flag.replace(true)) {
-                let wake = OCCLUSION_WAKER.with(|slot| slot.borrow().clone());
-                if let Some(wake) = wake {
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).is_err() {
-                        ANY_OCCLUSION_PENDING.with(|flag| flag.set(false));
-                    }
-                } else {
+        if !occluded { super::paint_wake::request_internal_paint(hwnd); }
+        if !ANY_OCCLUSION_PENDING.with(|flag| flag.replace(true)) {
+            let wake = OCCLUSION_WAKER.with(|slot| slot.borrow().clone());
+            if let Some(wake) = wake {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).is_err() {
                     ANY_OCCLUSION_PENDING.with(|flag| flag.set(false));
                 }
+            } else {
+                ANY_OCCLUSION_PENDING.with(|flag| flag.set(false));
             }
-        } else {
-            ANY_OCCLUSION_PENDING.with(|flag| flag.set(true));
         }
     }
     changed
@@ -704,7 +728,7 @@ impl Win32ResizeModalHook for ResizeModalHook {
                 let real_expose = super::paint_wake::repaint_owed(hwnd);
                 let result = next.call();
                 if real_expose {
-                    let _ = update_system_occluded(hwnd, true);
+                    let _ = sample_system_occluded(hwnd);
                 }
                 return result;
             }
@@ -722,7 +746,7 @@ impl Win32ResizeModalHook for ResizeModalHook {
         }
         let result = next.call();
         if super::occlusion::is_occlusion_edge_message(message) {
-            let _ = update_system_occluded(hwnd, true);
+            let _ = sample_system_occluded(hwnd);
         }
         result
     }

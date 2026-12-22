@@ -80,6 +80,18 @@ impl Look {
 
 }
 
+/// Advances `CoveredDraw` when a covered frame is requested, keeping repaint intent parked as
+/// `Deferred` (`deadline() == None`) while `defer` holds (inactive desktop session or `Cover::System`
+/// / OS-notified shell occlusion).
+#[doc(hidden)] pub fn step_covered_draw_asked(
+    current: super::covered_draw::CoveredDraw,
+    defer: bool,
+    now: Instant,
+) -> super::covered_draw::CoveredDraw {
+    let asked = current.step(super::covered_draw::CoveredDrawEvent::Asked(now));
+    if defer { asked.step(super::covered_draw::CoveredDrawEvent::Defer) } else { asked }
+}
+
 impl crate::window::host::Host {
     /// Before a frame draws: looks whether other windows cover the window when the last look is
     /// stale, and covers or uncovers it (`Cover::Windows`).
@@ -88,8 +100,13 @@ impl crate::window::host::Host {
         let Some(w) = self.win.as_mut() else { return };
         if w.minimized() { return; }
         let now = crate::time::now();
-        if crate::platform::win32::session_lock::is_session_inactive() {
+        let sys_covered = self.life.covered_by(crate::window::state::Cover::System);
+        let hwnd = crate::platform::win32::hwnd(&w.window);
+        if crate::platform::win32::occlusion::is_session_inactive_for_desktop() {
             w.covered_draw = w.covered_draw.step(super::covered_draw::CoveredDrawEvent::Defer);
+            if let Some(hwnd) = hwnd {
+                let _ = crate::platform::win32::dpi_drag::refresh_system_occluded(hwnd, sys_covered);
+            }
             self.look_found(false, false, true, now);
             return;
         }
@@ -103,12 +120,30 @@ impl crate::window::host::Host {
         };
         if shell_hidden {
             w.covered_draw = w.covered_draw.step(super::covered_draw::CoveredDrawEvent::Defer);
-            if let Some(hwnd) = crate::platform::win32::hwnd(&w.window) {
-                let _ = crate::platform::win32::dpi_drag::refresh_system_occluded(hwnd);
+            if let Some(hwnd) = hwnd {
+                let _ = crate::platform::win32::dpi_drag::refresh_system_occluded(hwnd, sys_covered);
             }
         }
         let moving = !shell_hidden && self.app.rt().loops_shown();
         self.look_found(seen, moving, shell_hidden, now);
+        if !shell_hidden
+            && let Some(hwnd) = hwnd
+            && (self.life.covered_by(crate::window::state::Cover::System)
+                || crate::platform::win32::dpi_drag::cached_system_occluded(hwnd))
+            && !crate::platform::win32::dpi_drag::sync_system_occluded_now(hwnd)
+            && self.life.covered_by(crate::window::state::Cover::System)
+        {
+            let was_covered = self.life.covered();
+            self.set_cover(crate::window::state::Cover::System, false);
+            if was_covered && !self.life.covered() {
+                if let Some(w) = self.win.as_mut() { w.damage.reset(); }
+                if self.release_gpu_minimized.is_some() && !self.is_minimized_now() {
+                    self.note_window_restored();
+                }
+            } else if !seen && self.life.covered() && let Some(w) = self.win.as_mut() && !w.minimized() {
+                w.covered_draw = w.covered_draw.step(super::covered_draw::CoveredDrawEvent::Resume(now));
+            }
+        }
     }
 
     /// The window's own event: its next frame looks.
