@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::num::NonZeroU32;
 use std::ops::{Deref, DerefMut};
 
+use super::presets::{self, PresetId};
 use super::{A11y, A11yMore, A11yMoreFlags, A11yProxy};
 use crate::a11y::A11yTextActions;
 use crate::cold::SharedBox;
@@ -90,6 +91,7 @@ pub(super) enum A11yPayload {
     RowIndex(u32),
     ColumnIndex(u32),
     Cell(u32, u32),
+    Preset(PresetId),
     Index(Box<A11yIndex>),
     Full(Box<A11yMore>),
 }
@@ -138,6 +140,7 @@ impl A11yPayload {
                 column_index: Some(*c),
                 ..A11yIndex::EMPTY
             },
+            Self::Preset(_) => A11yIndex::EMPTY,
             Self::Index(idx) => **idx,
             Self::Full(m) => A11yIndex::from_more(m),
         }
@@ -337,12 +340,18 @@ impl A11yMoreBox {
         matches!(&*self.0, A11yPayload::Full(_))
     }
 
-    /// The full [`A11yMore`] when promoted, or `None` for compact index-only variants.
+    #[inline(always)]
+    pub(super) fn preset(&self) -> Option<PresetId> {
+        match &*self.0 { A11yPayload::Preset(id) => Some(*id), _ => None }
+    }
+
+    /// The [`A11yMore`] when promoted or backed by a preset, or `None` for index-only variants.
     #[inline(always)]
     #[doc(hidden)]
     pub fn full(&self) -> Option<&A11yMore> {
         match &*self.0 {
             A11yPayload::Full(m) => Some(m),
+            A11yPayload::Preset(id) => Some(presets::get(*id)),
             _ => None,
         }
     }
@@ -362,7 +371,8 @@ impl A11yMoreBox {
         let rc_bytes =
             (2 * std::mem::size_of::<usize>()).saturating_add(std::mem::size_of::<A11yPayload>());
         match &*self.0 {
-            A11yPayload::Set(..)
+            A11yPayload::Preset(_) if self.0.strong_count() > 1 => 0,
+            A11yPayload::Preset(_) | A11yPayload::Set(..)
             | A11yPayload::RowCount(_)
             | A11yPayload::ColumnCount(_)
             | A11yPayload::Table(..)
@@ -457,6 +467,9 @@ impl A11yMoreBox {
         apply: impl FnOnce(&mut A11yIndex),
         apply_full: impl FnOnce(&mut A11yMore),
     ) {
+        if matches!(&*self.0, A11yPayload::Preset(_)) {
+            self.promote_to_full();
+        }
         if matches!(&*self.0, A11yPayload::Full(_) | A11yPayload::Index(_)) {
             match &mut *self.0 {
                 A11yPayload::Full(m) => apply_full(m),
@@ -559,7 +572,10 @@ impl A11yMoreBox {
     #[inline(never)]
     fn promote_to_full(&mut self) {
         let mut more = alloc_a11y_more_box();
-        *more = self.0.to_index().into_more();
+        *more = match &*self.0 {
+            A11yPayload::Preset(id) => presets::get(*id).clone(),
+            other => other.to_index().into_more(),
+        };
         self.replace_payload(A11yPayload::Full(more));
     }
 }
@@ -586,6 +602,7 @@ impl Deref for A11yMoreBox {
     fn deref(&self) -> &A11yMore {
         match &*self.0 {
             A11yPayload::Full(m) => m,
+            A11yPayload::Preset(id) => presets::get(*id),
             _ => &A11yMore::EMPTY,
         }
     }
@@ -617,6 +634,10 @@ impl PartialEq for A11yMoreBox {
         }
         match (&*self.0, &*other.0) {
             (A11yPayload::Full(a), A11yPayload::Full(b)) => a == b,
+            (A11yPayload::Preset(a), A11yPayload::Preset(b)) => a == b,
+            (A11yPayload::Preset(id), A11yPayload::Full(m))
+            | (A11yPayload::Full(m), A11yPayload::Preset(id)) => presets::get(*id) == m.as_ref(),
+            (A11yPayload::Preset(_), _) | (_, A11yPayload::Preset(_)) => false,
             (A11yPayload::Full(m), compact) | (compact, A11yPayload::Full(m)) => {
                 m.is_non_index_empty() && A11yIndex::from_more(m) == compact.to_index()
             }
