@@ -646,56 +646,140 @@ fn poll_wait_waits_for_concurrent_map_async_callback() {
 }
 
 #[test]
-fn device_probe_cache_deduplicates_keys_runs_unlocked_and_bounds_entries() {
+fn device_probe_cache_is_positive_only_runs_unlocked_and_bounds_entries() {
     use crate::features::MetalCapabilities;
-    use crate::metal::device;
+    use crate::metal::device::{self, DeviceProbe};
 
     let caps_a = MetalCapabilities { apple1: true, msl_version: (3, 1), ..MetalCapabilities::default() };
     let caps_b = MetalCapabilities { metal3: true, msl_version: (2, 4), ..MetalCapabilities::default() };
     let cache = Mutex::new(Vec::new());
-    let mut calls = 0usize;
 
-    let first = device::device_probe_cached(&cache, 101, || {
-        assert!(cache.try_lock().is_some(), "probe must run outside the cache mutex");
-        calls += 1;
-        (caps_a, true)
-    });
-    assert_eq!(first, (caps_a, true));
-    assert_eq!(calls, 1);
+    // Capabilities-only lookup populates capabilities without confirming `has_shared_event`.
+    let mut cap_only_calls = 0usize;
+    assert_eq!(
+        device::device_capabilities_cached(&cache, 101, || {
+            assert!(cache.try_lock().is_some(), "caps probe must run outside the cache mutex");
+            cap_only_calls += 1;
+            caps_a
+        }),
+        caps_a
+    );
+    assert_eq!(
+        device::device_capabilities_cached(&cache, 101, || panic!("101 caps must stay cached")),
+        caps_a
+    );
+    assert_eq!(cap_only_calls, 1);
+    let entry_101 = cache
+        .lock()
+        .iter()
+        .find_map(|&(id, entry)| (id == 101).then_some(entry))
+        .expect("101 cached");
+    assert_eq!(entry_101, DeviceProbe { capabilities: caps_a, has_shared_event: false });
 
-    // Repeated lookup for the same registry_id hits the cache without re-running the probe.
-    let repeat = device::device_probe_cached(&cache, 101, || {
-        calls += 1;
-        (caps_b, false)
-    });
-    assert_eq!(repeat, (caps_a, true));
-    assert_eq!(calls, 1);
+    // `has_shared_event = false` is NOT cached: capabilities stay cached while `shared` re-probes
+    // until it succeeds (`true`), after which neither closure runs again.
+    let mut caps_calls = 0usize;
+    let mut shared_calls = 0usize;
+    let first = device::device_probe_cached(
+        &cache,
+        102,
+        || {
+            assert!(cache.try_lock().is_some(), "caps probe must run outside the cache mutex");
+            caps_calls += 1;
+            caps_a
+        },
+        || {
+            assert!(cache.try_lock().is_some(), "shared probe must run outside the cache mutex");
+            shared_calls += 1;
+            false
+        },
+    );
+    assert_eq!(first, DeviceProbe { capabilities: caps_a, has_shared_event: false });
+    assert_eq!((caps_calls, shared_calls), (1, 1));
+
+    let second = device::device_probe_cached(
+        &cache,
+        102,
+        || panic!("102 caps must stay cached after false shared-event probe"),
+        || {
+            shared_calls += 1;
+            true
+        },
+    );
+    assert_eq!(second, DeviceProbe { capabilities: caps_a, has_shared_event: true });
+    assert_eq!((caps_calls, shared_calls), (1, 2));
+
+    let third = device::device_probe_cached(
+        &cache,
+        102,
+        || panic!("102 caps must stay cached"),
+        || panic!("102 positive shared-event result must stay cached"),
+    );
+    assert_eq!(third, DeviceProbe { capabilities: caps_a, has_shared_event: true });
+    assert_eq!((caps_calls, shared_calls), (1, 2));
 
     // Distinct registry_id probes independently and leaves existing entries intact.
-    let other = device::device_probe_cached(&cache, 202, || {
-        calls += 1;
-        (caps_b, false)
-    });
-    assert_eq!(other, (caps_b, false));
-    assert_eq!(calls, 2);
+    let other = device::device_probe_cached(&cache, 202, || caps_b, || false);
+    assert_eq!(other, DeviceProbe { capabilities: caps_b, has_shared_event: false });
     assert_eq!(
-        device::device_probe_cached(&cache, 101, || panic!("101 must stay cached")),
-        (caps_a, true)
+        device::device_capabilities_cached(&cache, 102, || panic!("102 must stay cached")),
+        caps_a
     );
 
-    // If a concurrent caller inserts the same registry_id while probing, keep the winner without duplicating.
-    let raced = device::device_probe_cached(&cache, 303, || {
-        cache.lock().push((303, (caps_a, true)));
-        (caps_b, false)
-    });
-    assert_eq!(raced, (caps_a, true));
+    // Concurrent `false` vs `true` merges keep `true` without duplicating in either order.
+    let raced_keep_true = device::device_probe_cached(
+        &cache,
+        303,
+        || {
+            cache.lock().push((303, DeviceProbe { capabilities: caps_a, has_shared_event: true }));
+            caps_b
+        },
+        || false,
+    );
+    assert_eq!(raced_keep_true, DeviceProbe { capabilities: caps_a, has_shared_event: true });
     assert_eq!(cache.lock().iter().filter(|&&(id, _)| id == 303).count(), 1);
+
+    let raced_promote_true = device::device_probe_cached(
+        &cache,
+        404,
+        || {
+            cache.lock().push((404, DeviceProbe { capabilities: caps_a, has_shared_event: false }));
+            caps_b
+        },
+        || true,
+    );
+    assert_eq!(raced_promote_true, DeviceProbe { capabilities: caps_a, has_shared_event: true });
+    assert_eq!(cache.lock().iter().filter(|&&(id, _)| id == 404).count(), 1);
+
+    // A stale `false` on a warm entry never downgrades a concurrent `true` promotion.
+    device::device_capabilities_cached(&cache, 505, || caps_a);
+    let raced_false = device::device_probe_cached(
+        &cache,
+        505,
+        || panic!("505 caps must stay cached"),
+        || {
+            let mut guard = cache.lock();
+            if let Some((_, entry)) = guard.iter_mut().find(|(id, _)| *id == 505) {
+                entry.has_shared_event = true;
+            }
+            false
+        },
+    );
+    assert!(!raced_false.has_shared_event);
+    assert!(
+        device::device_probe_cached(
+            &cache,
+            505,
+            || panic!("505 caps must stay cached"),
+            || panic!("505 positive cache must stay warm"),
+        )
+        .has_shared_event
+    );
 
     // FIFO eviction caps the cache at MAX_DEVICE_PROBES entries.
     let bounded = Mutex::new(Vec::new());
     for i in 0..=device::MAX_DEVICE_PROBES {
-        let id = i as u64;
-        device::device_probe_cached(&bounded, id, || (caps_a, id % 2 == 0));
+        device::device_capabilities_cached(&bounded, i as u64, || caps_a);
     }
     assert_eq!(bounded.lock().len(), device::MAX_DEVICE_PROBES);
     assert!(!bounded.lock().iter().any(|&(id, _)| id == 0));
@@ -703,9 +787,10 @@ fn device_probe_cache_deduplicates_keys_runs_unlocked_and_bounds_entries() {
 }
 
 #[test]
-fn device_probe_is_consistent_across_repeated_calls_on_default_device() {
+fn device_probe_is_consistent_across_repeated_calls_on_first_enumerated_device() {
     use crate::metal::{self, device};
 
+    // Exercises the first enumerated device (falling back to the system default device if empty).
     let Some(raw) = metal::devices()
         .into_iter()
         .next()
@@ -715,9 +800,10 @@ fn device_probe_is_consistent_across_repeated_calls_on_default_device() {
     };
     let first = device::probe(&raw);
     let second = device::probe(&raw);
-    assert_eq!(first, second);
-    assert_eq!(device::capabilities(&raw), first.0);
-    if first.1 {
+    assert_eq!(first.capabilities, second.capabilities);
+    assert_eq!(device::capabilities(&raw), first.capabilities);
+    if first.has_shared_event {
+        assert!(second.has_shared_event);
         assert!(metal::has_shared_event_device());
     }
     for info in metal::adapter_infos() {

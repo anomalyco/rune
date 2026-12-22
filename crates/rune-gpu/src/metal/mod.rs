@@ -217,14 +217,14 @@ fn any_device_matching(mut pred: impl FnMut(&MTLDevice) -> bool) -> bool {
 /// (required by Rune's native Metal submission pacing).
 #[doc(hidden)]
 pub fn has_shared_event_device() -> bool {
-    any_device_matching(|d| device::probe(d).1)
+    any_device_matching(|d| device::probe(d).has_shared_event)
 }
 
 /// Whether at least one Metal device on this host supports `MTLSharedEvent` and is not deferred
 /// to `CpuPainter` under `CpuFirst::Auto` (for example, Intel GPUs on `macOS >= 13`).
 #[doc(hidden)]
 pub fn has_auto_shared_event_device() -> bool {
-    any_device_matching(|d| !prefers_cpu_for_device(d) && device::probe(d).1)
+    any_device_matching(|d| !prefers_cpu_for_device(d) && device::probe(d).has_shared_event)
 }
 
 /// Candidate Metal devices in Rune's evaluation order (`MTLCopyAllDevices`).
