@@ -104,14 +104,12 @@ fn skip_ws_len_covers_lengths_0_to_64_mixed_ws_and_all_alignments() {
             }
             assert_eq!(skip_ws_len(slice), len);
 
-            if len > 0 {
-                for &stop in &stoppers {
-                    for pos in [0, 1, 2, 7.min(len - 1), 8.min(len - 1), len - 1] {
-                        let prev = slice[pos];
-                        slice[pos] = stop;
-                        assert_eq!(skip_ws_len(slice), pos);
-                        slice[pos] = prev;
-                    }
+            for &stop in &stoppers {
+                for pos in 0..len {
+                    let prev = slice[pos];
+                    slice[pos] = stop;
+                    assert_eq!(skip_ws_len(slice), pos);
+                    slice[pos] = prev;
                 }
             }
         }
