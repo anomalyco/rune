@@ -369,7 +369,7 @@ fn is_window_caption(nodes: &[Node], n: &Node) -> bool {
 #[inline]
 pub(super) fn is_menu_modal_in(tree: &types::TreeState, i: usize) -> bool {
     if tree.fresh_input_indices().is_none() {
-        return is_menu_modal_node(tree, i);
+        return is_menu_modal_node(&tree.nodes, i);
     }
     let Some(node) = tree.get_node(i) else { return false };
     let role = node.role();
