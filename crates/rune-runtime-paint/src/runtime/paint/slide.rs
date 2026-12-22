@@ -77,6 +77,7 @@ enum SlideKind {
         own: [f32; 4],
         /// Which axes this sliding window clips (`Both`, `X`, or `Y`).
         axes: crate::el::ClipAxes,
+        spatial_id: u16, spatial_scroll: Option<(NodeId, [u64; 2])>,
     },
     Marquee {
         /// Whole-pixel snap `(painted[0] * s + 0.5).floor()` emitted during ordinary paint.
@@ -121,6 +122,10 @@ impl Slide {
     #[inline]
     #[doc(hidden)] pub fn counter_outer_clip(&self) -> Option<[f32; 4]> {
         matches!(self.kind, SlideKind::Counter { .. }).then_some(self.outer[0])
+    }
+
+    #[inline] pub(crate) fn spatial_scroll(&self) -> Option<(u16, NodeId, [u64; 2])> {
+        match self.kind { SlideKind::Counter { spatial_id, spatial_scroll: Some((id, off)), .. } if spatial_id != 0 => Some((spatial_id, id, off)), _ => None }
     }
 
     /// Whether `apply_slides` can update `paint.drawn` bit-identically to a full `build()` pass.
@@ -272,6 +277,13 @@ fn shows(r: [f32; 4], clip: [f32; 4], vp: [f32; 4]) -> bool {
         && r[3] >= clip[1].max(vp[1]) - m && r[1] <= clip[3].min(vp[3]) + m
 }
 
+fn spatial_counter_scope(sp: &spatial::SpatialTree) -> Option<(u16, NodeId, [u64; 2])> {
+    let &[(_, sid)] = sp.active_stack.as_slice() else { return None };
+    if sid == 0 || sp.needs_retry || sp.active_rigid_sid().is_some() || sp.active_cull_local_rect().is_none() { return None; }
+    let e = sp.entries.get(usize::from(sid)).filter(|e| e.parent == 0 && e.is_scroll() && !e.has_soft_fade && e.snap_int == [true, true])?;
+    Some((sid, e.node_id, e.offset_pt.map(|v| (-v + 0.0).to_bits())))
+}
+
 impl PaintStateSlideExt for paint_state::PaintState {
     /// Node `i`'s loop glides: its edges land where the slide puts them, not on whole pixels, as
     /// a browser's compositor moves a transformed layer, so that a loop-only step (which moves
@@ -390,7 +402,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
         (k, sc): (f32, f32),
     ) {
         if !Self::slide_glides(tree, motion, reduced_motion, i) { return; }
-        let vp = [0.0, 0.0, viewport.0 * s, viewport.1 * s];
+        let vp = self.spatial.active_cull_vp([0.0, 0.0, viewport.0 * s, viewport.1 * s]);
         let (counter, end, f) = match self.slide_fits(tree, motion, scene, instances_len, root_inh, i, r, outer[0], vp) {
             Ok(fits) => fits,
             Err(why) => { self.keep.or_insert().cycles.missed = Some(why); return; }
@@ -421,7 +433,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
         let counter_has_rewind_target = (counter..end).any(|j| { let m = tree.node(j); m.key.is_some() || m.trace_name.is_some() });
         // Posed from its anchor (`slide_anchor`, this paint's), else from this paint's own rect.
         let (rect, offset, y) = match self.keep.or_init().cycles.anchor { Some((j, a)) if j == i => (a.rect, a.offset, a.y), _ => (rect, [ow.x, ow.y], [r[1], r[3]]) };
-        let c = &mut self.keep.or_insert().cycles;
+        let (spatial_id, spatial_scroll) = spatial_counter_scope(&self.spatial).map_or((0, None), |(sid, id, off)| (sid, Some((id, off)))); let c = &mut self.keep.or_insert().cycles;
         let glyph_start = c.slide_glyphs.len();
         let shown_start = c.slide_shown.len();
         let slide = Slide {
@@ -437,7 +449,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
             checked: None,
             has_rewind_target,
             kind: SlideKind::Counter {
-                counter,
+                counter, spatial_id, spatial_scroll,
                 rect,
                 offset,
                 y,
@@ -480,7 +492,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
     ) -> Result<(usize, usize, [f32; 4]), &'static str> {
         let c = &self.keep.or_init().cycles;
         if !motion.flying.is_empty() { return Err("a slide while something flies"); }
-        if self.spatial.has_open() { return Err("a slide in a spatial scope"); }
+        if self.spatial.has_open() && spatial_counter_scope(&self.spatial).is_none() { return Err("a slide in a spatial scope"); }
         if c.open.is_some() { return Err("a slide inside a slide"); }
         if c.open_cycle.is_some() { return Err("a slide inside a cycle"); }
         if c.opened != (i, instances_len) { return Err("a slide that draws itself"); }
@@ -635,10 +647,9 @@ impl PaintStateSlideExt for paint_state::PaintState {
         if let Some(ok) = sl.checked { return ok; }
         let range = sl.instances.clone();
         let ok = range.end <= instances.len() && match sl.kind {
-            SlideKind::Counter { .. } => Self::counter_pose(sl, &c.slide_shown, &c.slide_glyphs, &c.slide_glyph_outer, sl.painted).is_some_and(|(clip, fade)| {
+            SlideKind::Counter { spatial_id, .. } => Self::counter_pose(sl, &c.slide_shown, &c.slide_glyphs, &c.slide_glyph_outer, sl.painted).is_some_and(|(clip, fade)| {
                 let here = &instances[range.clone()];
-                // Spatial-tagged instances use content-local coords while `sl.vp` is in window space.
-                here.iter().all(|q| q.spatial_id() == 0 && q.clip == clip && q.fade == fade && !matches!(q.kind(), Some(crate::render::Kind::Layer | crate::render::Kind::LayerEnd)))
+                here.iter().all(|q| q.spatial_id() == spatial_id && q.clip == clip && q.fade == fade && !matches!(q.kind(), Some(crate::render::Kind::Layer | crate::render::Kind::LayerEnd)))
                     && here.iter().filter(|q| q.kind() == Some(crate::render::Kind::Glyph)).count() == c.slide_glyphs[sl.glyphs.clone()].iter().filter(|g| g.1).count()
             }),
             SlideKind::Marquee { fade_exact, fade_text, .. } => {
