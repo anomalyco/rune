@@ -1,9 +1,6 @@
 //! Exact rejection reasons and separate 16-byte content vs bounded scroll-chrome payload
 //! telemetry for the GPU pose-only retained scroll fast path.
 
-use super::POSE_PROJECTION_UNIFORM_BYTES;
-use super::chrome::PoseSubmit;
-
 /// Exact reason a wheel or pose-only frame was declined and routed to the full commit/splice path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -231,40 +228,6 @@ impl PoseTelemetry {
     #[inline]
     pub fn record_wheel_frame(&mut self) {
         self.wheel_frames_total = self.wheel_frames_total.saturating_add(1);
-    }
-
-    #[inline]
-    pub fn record_admitted(&mut self, wrote_uniform: bool) {
-        self.record_admitted_submit(
-            PoseSubmit {
-                wrote_projection: wrote_uniform,
-                chrome_quads_written: 0,
-                chrome_bytes_written: 0,
-            },
-            false,
-        );
-    }
-
-    #[inline]
-    pub fn record_admitted_submit(&mut self, submit: PoseSubmit, has_chrome: bool) {
-        self.pose_only_frames = self.pose_only_frames.saturating_add(1);
-        if submit.wrote_projection {
-            self.pose_only_16b_writes = self.pose_only_16b_writes.saturating_add(1);
-            self.pose_only_bytes_written = self
-                .pose_only_bytes_written
-                .saturating_add(POSE_PROJECTION_UNIFORM_BYTES);
-        }
-        if has_chrome {
-            self.pose_chrome_frames = self.pose_chrome_frames.saturating_add(1);
-        }
-        if submit.chrome_quads_written > 0 {
-            self.pose_chrome_quad_writes = self
-                .pose_chrome_quad_writes
-                .saturating_add(submit.chrome_quads_written as u64);
-            self.pose_chrome_bytes_written = self
-                .pose_chrome_bytes_written
-                .saturating_add(submit.chrome_bytes_written);
-        }
     }
 
     /// Combined content projection (`16 B`) plus bounded chrome (`128 B * quads`) payload bytes.

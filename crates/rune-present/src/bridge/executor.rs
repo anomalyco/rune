@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune_core::time::Instant;
-use rune_motion::Vec2;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::BridgeFrameHook;
@@ -17,7 +16,6 @@ use super::{Executor, PresentBridge};
 use crate::frame::PresenterConfig;
 use crate::geom::PresentRect;
 use crate::inline::InlinePresenter;
-use crate::pose::PoseRejectReason;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::threaded::{ThreadedPacing, ThreadedPresenter};
 
@@ -310,9 +308,6 @@ impl PresentBridge {
         self.pending_present.clear();
         self.last_target_stamped_frame_id = None;
         self.has_confirmed_frame = false;
-        if self.pose_state.armed_or_pending().is_some() {
-            let _ = self.invalidate_pose(PoseRejectReason::SurfaceOrDeviceLost, None, Vec2::ZERO);
-        }
         match &mut self.executor {
             Executor::Inline(p) => p.notify_surface_changed(self.surface_gen),
             #[cfg(not(target_arch = "wasm32"))]
@@ -341,9 +336,6 @@ impl PresentBridge {
         self.pending_present.clear();
         self.last_target_stamped_frame_id = None;
         self.has_confirmed_frame = false;
-        if self.pose_state.armed_or_pending().is_some() {
-            let _ = self.invalidate_pose(PoseRejectReason::SurfaceOrDeviceLost, None, Vec2::ZERO);
-        }
         match &mut self.executor {
             Executor::Inline(p) => p.notify_device_lost(self.device_gen),
             #[cfg(not(target_arch = "wasm32"))]

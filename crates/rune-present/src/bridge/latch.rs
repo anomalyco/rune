@@ -11,20 +11,13 @@
 #[cfg(any(feature = "retained-layers", test))]
 use rune_core::time::Instant;
 #[cfg(any(feature = "retained-layers", test))]
-use rune_motion::Vec2;
-#[cfg(any(feature = "retained-layers", test))]
 use rune_paint::Instance;
 
 use super::PresentBridge;
 #[cfg(any(feature = "retained-layers", test))]
 use crate::geom::PresentRect;
-use crate::pose::PoseFastPathState;
 #[cfg(any(feature = "retained-layers", test))]
-use crate::pose::{ArmedPoseLayer, PoseFastPathEffect, PosePlan, PoseRejectReason, PoseSubmit};
-#[cfg(any(feature = "retained-layers", test))]
-use crate::types::{FrameId, RetainedLayerId};
-
-pub(super) static FULL_POSE_STATE: PoseFastPathState = PoseFastPathState::Full;
+use crate::types::RetainedLayerId;
 
 impl PresentBridge {
     /// Whether this build compiles the full retained-layer [`PresentBridge`] implementation
@@ -117,35 +110,6 @@ impl PresentBridge {
         used() && self.has_upload_prefix_blocker_cold()
     }
 
-    /// Returns `true` when GPU-only `PoseOnly` presentation or scroll-chrome sync mutated
-    /// `base_instances` or advanced `last_composited_frame_id` without updating CPU `instances`.
-    #[inline]
-    pub fn has_pose_diverged_baseline(&self) -> bool {
-        used() && self.pose_baseline_diverged
-    }
-
-    /// Clears `pose_baseline_diverged` once a matching full CPU-composited frame is submitted.
-    #[inline]
-    pub fn clear_pose_diverged_baseline(&mut self, submitted_len: usize) {
-        if used()
-            && self.pose_baseline_diverged
-            && !self.manual_active
-            && self.open_capture.is_none()
-            && !self.needs_snapshot
-            && !self.has_uncomposited_frame_cold()
-            && if self.has_base_stream {
-                self.saved_composited_valid
-                    && self
-                        .saved_composited_lens
-                        .is_some_and(|(inst_len, _, _)| inst_len == submitted_len)
-            } else {
-                self.contents.is_empty()
-            }
-        {
-            self.pose_baseline_diverged = false;
-        }
-    }
-
     /// Returns `true` when `id` was already captured (eligible or fallback) earlier in this build.
     #[inline]
     pub fn has_captured_id(&self, id: RetainedLayerId) -> bool {
@@ -229,149 +193,5 @@ impl PresentBridge {
             return;
         }
         self.clear_base_stream_cold();
-    }
-
-    /// Current explicit pose fast-path state (`Full`, `Armed`, `PosePending`, or `Reconcile`).
-    #[inline]
-    pub fn pose_state(&self) -> &PoseFastPathState {
-        if !used() {
-            return &FULL_POSE_STATE;
-        }
-        &self.pose_state
-    }
-
-    /// Slides the armed layer's certified [`VirtualWindowCertificate`] `observed_visible_*` range
-    /// and `O(1)` bounds in-place after a verified read-only `on_visible_rows` callback.
-    #[inline]
-    pub fn slide_armed_visible_rows(&mut self, first_vis: usize, end_vis: usize) -> bool {
-        used() && self.slide_armed_visible_rows_cold(first_vis, end_vis)
-    }
-
-    /// Like [`Self::slide_armed_visible_rows`], anchoring guard bounds against the live raw and
-    /// snapped list offsets.
-    #[inline]
-    pub fn slide_armed_visible_rows_at(
-        &mut self,
-        first_vis: usize,
-        end_vis: usize,
-        raw_list_offset: f64,
-        snapped_list_offset: f64,
-    ) -> bool {
-        used()
-            && self.slide_armed_visible_rows_at_cold(
-                first_vis,
-                end_vis,
-                raw_list_offset,
-                snapped_list_offset,
-            )
-    }
-
-    /// Returns `true` when an armed layer is ready and either a pose-eligible wheel arrived or the
-    /// presenter has a newer uncomposited/animating pose frame ready to draw.
-    #[inline]
-    pub fn can_take_pose_only_frame(&self) -> bool {
-        used() && self.can_take_pose_only_frame_cold()
-    }
-
-    /// Transitions the pose state machine into `Armed` once the GPU buffer has been populated with
-    /// `[prefix, raw_retained_instances, suffix]`.
-    #[inline]
-    pub fn commit_armed_pose(&mut self, armed: ArmedPoseLayer) -> PoseFastPathEffect {
-        if !used() {
-            return PoseFastPathEffect::None;
-        }
-        self.commit_armed_pose_cold(armed)
-    }
-
-    /// Latches exactly one [`PresentedFrame`](crate::frame::PresentedFrame), validates
-    /// generations/epochs/coverage, and produces a [`PosePlan`] without splicing any CPU instances.
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    pub fn try_begin_pose_frame(
-        &mut self,
-        now_s: f64,
-        viewport: PresentRect,
-        dpi_scale: f32,
-        target_size_px: [u32; 2],
-        atlas_epoch: u64,
-        binding_epoch: u64,
-        overlay_hits: &mut Vec<[f32; 4]>,
-    ) -> Result<PosePlan, PoseRejectReason> {
-        if !used() {
-            return Err(PoseRejectReason::NoArmedLayer);
-        }
-        self.try_begin_pose_frame_cold(
-            now_s,
-            viewport,
-            dpi_scale,
-            target_size_px,
-            atlas_epoch,
-            binding_epoch,
-            overlay_hits,
-        )
-    }
-
-    /// Marks the pending pose frame `encoded_frame_id` as successfully submitted to the GPU,
-    /// returning the state machine from `PosePending` to `Armed` without re-querying latest frame.
-    #[inline]
-    pub fn note_pose_submit_succeeded(&mut self, encoded_frame_id: FrameId) {
-        if !used() {
-            return;
-        }
-        self.note_pose_submit_succeeded_cold(encoded_frame_id);
-    }
-
-    /// Like [`Self::note_pose_submit_succeeded`], recording exact GPU chrome vs 16-byte content
-    /// payload bytes reported by the renderer.
-    #[inline]
-    pub fn note_pose_submit_succeeded_with_stats(
-        &mut self,
-        encoded_frame_id: FrameId,
-        submit: PoseSubmit,
-    ) {
-        if !used() {
-            return;
-        }
-        self.note_pose_submit_succeeded_with_stats_cold(encoded_frame_id, submit);
-    }
-
-    /// Retires `encoded_frame_id` when GPU encoding, acquire, or submission failed so the failed
-    /// pose frame is never correlated or settled.
-    #[inline]
-    pub fn note_pose_submit_failed(&mut self, encoded_frame_id: FrameId, reason: PoseRejectReason) {
-        if !used() {
-            return;
-        }
-        self.note_pose_submit_failed_cold(encoded_frame_id, reason);
-    }
-
-    /// Invalidates any armed or pending GPU pose fast-path state and records `reason`.
-    #[inline]
-    pub fn invalidate_pose(
-        &mut self,
-        reason: PoseRejectReason,
-        authoritative_offset: Option<Vec2>,
-        residual_delta: Vec2,
-    ) -> PoseFastPathEffect {
-        if !used() {
-            return PoseFastPathEffect::None;
-        }
-        self.invalidate_pose_inner(reason, authoritative_offset, residual_delta, true)
-    }
-
-    /// Like [`Self::invalidate_pose`], without incrementing [`Self::consecutive_zero_pose_arms`]
-    /// or clearing `lazy_pose_arm` when a transient paced wake (such as a non-mutating 30 Hz
-    /// `loop_wake` tick) legitimately preempted an armed frame.
-    #[inline]
-    pub fn invalidate_pose_transient_wake(
-        &mut self,
-        reason: PoseRejectReason,
-        authoritative_offset: Option<Vec2>,
-        residual_delta: Vec2,
-    ) -> PoseFastPathEffect {
-        if !used() {
-            return PoseFastPathEffect::None;
-        }
-        self.invalidate_pose_inner(reason, authoritative_offset, residual_delta, false)
     }
 }

@@ -596,19 +596,6 @@ impl RuntimeCore {
                 }
             }
             if any_started {
-                if let Some(bridge) = self.paint.present.as_deref_mut()
-                    && bridge
-                        .pose_state()
-                        .armed_or_pending()
-                        .is_some_and(|armed| armed.root_node != id)
-                {
-                    bridge.clear_lazy_pose_arm();
-                    let _ = bridge.invalidate_pose(
-                        crate::present::PoseRejectReason::ScrollChainHandoff,
-                        None,
-                        rune_motion::Vec2::ZERO,
-                    );
-                }
                 if track_hand {
                     self.note_hand_scroll_step(id, now);
                 }

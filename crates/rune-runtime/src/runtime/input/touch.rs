@@ -237,7 +237,7 @@ impl RuntimeCore {
             has_press: self.pointer.press.path().is_some(), hover_dirty: self.pointer.hover_dirty,
             needs_commit: self.needs_commit(), keyboard_dismiss: self.keyboard_dismiss_requested(),
             scroll_active: !matches!(st.mode, ScrollMode::Rest(_)) || st.coast() != 0.0 || st.x.coast() != 0.0,
-            pending_pose: self.paint.present.as_deref().is_some_and(crate::present::PresentBridge::has_pending_pose_wheel),
+            pending_pose: false,
             scene_mutation_gen: self.scene.mutation_gen(),
             touch_seq: self.scene.store().touch_seq(), store_active_len: self.scene.store().active_len(),
         })

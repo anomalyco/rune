@@ -419,7 +419,6 @@ fn bridge_wake_deadline_and_advance_to_handle_large_timestamps() {
 
     use super::bridge::{CapturedLayer, PresentBridge};
     use super::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
-    use super::pose::PaintedCoverage;
 
     let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
     let pop = PopulatedRange::vertical(0.0, 5_000.0);
@@ -500,13 +499,7 @@ fn bridge_wake_deadline_and_advance_to_handle_large_timestamps() {
             help_targets: Vec::new(),
             overlay_local_rects: Vec::new(),
             glyph_pages_mask: 0,
-            painted_coverage: PaintedCoverage::default(),
-            virtual_window: None,
-            scroll_chrome: None,
-            scroll_fade: None,
-            stationary_span_count: 0,
-            stationary_spans: Default::default(),
-            stationary_targets: Default::default(),
+            fixed_viewport_box: false,
             has_stationary_targets: false,
             content_hash: 1,
         };
@@ -519,123 +512,6 @@ fn bridge_wake_deadline_and_advance_to_handle_large_timestamps() {
         let _ = bridge.commit_captures(vp, 1.0, t);
         assert_eq!(bridge.next_wake_deadline(), None);
     }
-}
-
-#[test]
-fn armed_scroll_chrome_rejects_non_finite_and_negative_inputs() {
-    use bytemuck::Zeroable as _;
-    use rune_motion::NodeId;
-    use rune_paint::{Instance, KIND_RECT, NO_CLIP};
-
-    use super::pose::{ArmedScrollChrome, VerticalNativeChromeSpec};
-
-    let template = Instance {
-        rect: [214.0, 6.0, 4.0, 44.0],
-        fill: [0.2, 0.5, 0.9, 1.0],
-        params: [0.0, KIND_RECT, 0.0, 1.0],
-        clip: NO_CLIP,
-        ..Instance::zeroed()
-    };
-    let base = ArmedScrollChrome {
-        spec: VerticalNativeChromeSpec {
-            viewport_size: [220.0, 160.0],
-            max_scroll: [0.0, 320.0],
-            strip_width: 8.0,
-            thumb_width: 4.0,
-            widest_width: 4.0,
-            edge_gap: 2.0,
-            top_offset: 0.0,
-            end_offset: 0.0,
-            inset: 4.0,
-            min_thumb: 32.0,
-            clear_border: 2.0,
-            device_pixels: 1.0,
-            gutter: false,
-            centered: false,
-            thumb_only: false,
-            rtl: false,
-        },
-        outer_origin: [0.0, 0.0],
-        pinh_dxy: [0.0, 0.0],
-        pinh_rigid: [0.0, 0.0],
-        hit_clip_pt: NO_CLIP,
-        dpi_scale: 1.0,
-        arm_logical_scroll_y: 0.0,
-        arm_base_scroll_y: 0.0,
-        overlay: true,
-        track_node: NodeId(100),
-        slot_node: NodeId(101),
-        thumb_node: NodeId(102),
-        press_node: NodeId(103),
-        base_thumb_slot: Some(2),
-        thumb_template: Some(template),
-    };
-    assert!(base.evaluate(0.0).is_some());
-
-    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        for field in 0..23 {
-            let mut c = base;
-            match field {
-                0 => c.spec.viewport_size[0] = bad,
-                1 => c.spec.viewport_size[1] = bad,
-                2 => c.spec.max_scroll[0] = bad,
-                3 => c.spec.max_scroll[1] = bad,
-                4 => c.spec.strip_width = bad,
-                5 => c.spec.thumb_width = bad,
-                6 => c.spec.widest_width = bad,
-                7 => c.spec.edge_gap = bad,
-                8 => c.spec.top_offset = bad,
-                9 => c.spec.end_offset = bad,
-                10 => c.spec.inset = bad,
-                11 => c.spec.min_thumb = bad,
-                12 => c.spec.clear_border = bad,
-                13 => c.spec.device_pixels = bad,
-                14 => c.pinh_dxy[0] = bad,
-                15 => c.pinh_dxy[1] = bad,
-                16 => c.pinh_rigid[0] = bad,
-                17 => c.pinh_rigid[1] = bad,
-                18 => c.hit_clip_pt[0] = bad,
-                19 => c.hit_clip_pt[1] = bad,
-                20 => c.hit_clip_pt[2] = bad,
-                21 => c.hit_clip_pt[3] = bad,
-                _ => c.dpi_scale = bad,
-            }
-            assert!(c.evaluate(0.0).is_none(), "field {field} bad={bad}");
-        }
-        let mut ox = base;
-        ox.outer_origin[0] = f64::from(bad);
-        assert!(ox.evaluate(0.0).is_none());
-        let mut oy = base;
-        oy.outer_origin[1] = f64::from(bad);
-        assert!(oy.evaluate(0.0).is_none());
-    }
-
-    for field in 0..3 {
-        let mut c = base;
-        match field {
-            0 => c.spec.viewport_size[0] = -1.0,
-            1 => c.spec.viewport_size[1] = -1.0,
-            _ => c.spec.device_pixels = -1.0,
-        }
-        assert!(c.evaluate(0.0).is_none());
-    }
-
-    let mut overflow_origin = base;
-    overflow_origin.outer_origin = [1e300, 0.0];
-    assert!(overflow_origin.evaluate(0.0).is_none());
-
-    let mut non_finite_arm = base;
-    non_finite_arm.arm_base_scroll_y = 10.0;
-    non_finite_arm.arm_logical_scroll_y = f32::NAN;
-    assert_eq!(non_finite_arm.logical_scroll_y_for_sample(10.0), 10.0);
-    non_finite_arm.arm_logical_scroll_y = f32::INFINITY;
-    assert_eq!(non_finite_arm.logical_scroll_y_for_sample(10.0), 10.0);
-    non_finite_arm.arm_base_scroll_y = f32::NAN;
-    non_finite_arm.arm_logical_scroll_y = 5.0;
-    assert_eq!(non_finite_arm.logical_scroll_y_for_sample(10.0), 10.0);
-    non_finite_arm.arm_base_scroll_y = 10.0;
-    non_finite_arm.arm_logical_scroll_y = 10.000_05;
-    assert_eq!(non_finite_arm.logical_scroll_y_for_sample(10.0), 10.000_05);
 }
 
 #[test]

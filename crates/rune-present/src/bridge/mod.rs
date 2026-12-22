@@ -18,7 +18,7 @@ use rune_motion::{NodeId, Vec2};
 use rune_paint::Instance;
 
 use super::content::{RetainedLayerContent, RetainedLayerSpec};
-use super::geom::{PopulatedRange, PresentRect};
+use super::geom::PresentRect;
 use super::registry::TargetRegistry;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "retained-layers", test)))]
 use super::threaded::ThreadedPresenter;
@@ -29,7 +29,6 @@ use super::{
     content::LayerContentKey,
     feedback::PresenterFeedback,
     inline::InlinePresenter,
-    pose::{PoseFastPathState, PoseTelemetry},
     types::{
         DeviceGeneration, FrameId, HitRegion, ResourceFence, SceneGeneration, ScrollConfig,
         SurfaceGeneration, TargetGeneration, TargetId, sanitize_scale,
@@ -51,14 +50,10 @@ mod pool;
 use latch::used;
 #[cfg(test)]
 mod pool_tests;
-#[cfg(any(feature = "retained-layers", test))]
-mod pose;
-#[cfg(any(feature = "retained-layers", test))]
-pub use pose::{ArmAttemptEvent, ArmAttemptState, step_arm_attempt};
 #[cfg(not(any(feature = "retained-layers", test)))]
 mod stub;
 #[cfg(not(any(feature = "retained-layers", test)))]
-pub use stub::{ArmAttemptEvent, ArmAttemptState, PresentBridge, step_arm_attempt};
+pub use stub::PresentBridge;
 
 /// Maximum in-flight host drawable-to-[`FrameId`] correlations retained per window.
 #[cfg(any(feature = "retained-layers", test))]
@@ -159,19 +154,13 @@ pub struct OpenRetainedCapture {
     pub cull_rect_px: [f32; 4],
     pub dpi_scale: f32,
     pub baked_scroll_offset: Vec2,
-    pub proven_interval: PopulatedRange,
-    pub scroll_axes_mask: u8,
-    pub culled_any: bool,
     pub fixed_viewport_box: bool,
     pub children_active: bool,
     pub cycles_active: bool,
     pub budget_exceeded: bool,
     pub early_traits: LayerTraits,
-    pub has_pose_blocking_descendants: bool,
     pub early_fallback: Option<FallbackReason>,
     pub duplicate_id: bool,
-    pub stationary: super::pose::StationaryCapture,
-    pub scroll_fade: Option<super::pose::ScrollFadeCapture>,
 }
 
 /// In-flight correlation between a host `FrameEncoded`/`FramePresented` submission and a
@@ -314,18 +303,6 @@ pub struct PresentBridge {
     local_feedback: VecDeque<PresenterFeedback>,
     /// Cached bitmask of glyph atlas pages referenced across all live retained layers.
     glyph_pages: u32,
-    /// Explicit GPU pose-only fast-path state machine (`Full -> Armed -> PosePending -> Armed`).
-    pose_state: PoseFastPathState,
-    /// Admission and exact rejection-reason telemetry for GPU pose-only scrolling.
-    pose_telemetry: PoseTelemetry,
-    /// Set when a pose-eligible wheel delta arrived since the last frame.
-    pending_pose_wheel: bool,
-    /// Set lazily when a wheel/trackpad gesture targets an unarmed pose-eligible retained viewport.
-    lazy_pose_arm: pose::LazyPoseArmRequest,
-    /// Tracks consecutive arm-then-reject cycles with zero admitted `PoseOnly` frames.
-    pose_arm_yield: pose::PoseArmYield,
-    /// Monotonic revision bumped whenever `base_instances` is saved on a normal commit.
-    base_stream_rev: u64,
     /// Whether the most recent `commit_captures` emitted a snapshot or non-empty patch.
     last_commit_had_ops: bool,
     /// Cached fingerprint of the currently saved base stream (`save_base_and_composite`) so
@@ -340,15 +317,6 @@ pub struct PresentBridge {
     /// `composite_and_splice` so `begin_paint` detects post-composition appends (tooltips,
     /// drag previews) and forces a clean re-splice instead of accumulating them.
     saved_composited_lens: Option<(usize, Option<usize>, usize)>,
-    /// Explicit state machine tracking host arming outcomes against `base_stream_rev`.
-    arm_attempt: pose::ArmAttemptState,
-    /// Set when at least one pose-only frame ran in the current gesture burst so gesture end
-    /// triggers a trailing hover refresh.
-    pose_burst_needs_hover_refresh: bool,
-    chrome_pose_dirty: bool,
-    pub(super) pose_baseline_diverged: bool,
-    /// Last `(root_node, logical_scroll_y_bits)` applied to runtime scroll chrome + base stream.
-    last_applied_chrome: Option<(NodeId, u32)>,
     /// Whether this bridge has been manually driven outside `El::retained_layer`.
     manual_active: bool,
     /// Shared host waker slot read by `ThreadedPresenter`'s observer so attaching the host waker
@@ -452,22 +420,11 @@ impl PresentBridge {
             pending_present: VecDeque::new(),
             local_feedback: VecDeque::new(),
             glyph_pages: 0,
-            pose_state: PoseFastPathState::Full,
-            pose_telemetry: PoseTelemetry::default(),
-            pending_pose_wheel: false,
-            lazy_pose_arm: pose::LazyPoseArmRequest::Idle,
-            pose_arm_yield: pose::PoseArmYield::Healthy,
-            base_stream_rev: 0,
             last_commit_had_ops: true,
             saved_base_fingerprint: None,
             prev_base_fingerprint: None,
             saved_composited_valid: false,
             saved_composited_lens: None,
-            arm_attempt: pose::ArmAttemptState::Untried,
-            pose_burst_needs_hover_refresh: false,
-            chrome_pose_dirty: false,
-            pose_baseline_diverged: false,
-            last_applied_chrome: None,
             manual_active: false,
             #[cfg(not(target_arch = "wasm32"))]
             host_waker,
@@ -530,11 +487,7 @@ impl PresentBridge {
     #[cold]
     #[inline(never)]
     pub(super) fn has_upload_prefix_blocker_cold(&self) -> bool {
-        if self.manual_active
-            || self.open_capture.is_some()
-            || self.needs_snapshot
-            || self.pose_baseline_diverged
-        {
+        if self.manual_active || self.open_capture.is_some() || self.needs_snapshot {
             return true;
         }
         if self.contents.is_empty() {
@@ -621,23 +574,6 @@ impl PresentBridge {
             && self.has_independent_present_layer_cold()
     }
 
-    /// Updates cached composited/armed tracking after an off-UI-thread lease presents `frame_id`.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[inline]
-    pub fn note_lease_frame_presented(&mut self, frame_id: FrameId, translation: Vec2) {
-        if !used() {
-            return;
-        }
-        self.saved_composited_valid = false;
-        self.pose_baseline_diverged = true;
-        self.saved_composited_lens = None;
-        self.last_composited_frame_id = Some(frame_id);
-        if let Some(armed) = self.pose_state.armed_mut() {
-            armed.last_frame_id = frame_id;
-            armed.last_translation = translation;
-        }
-    }
-
     #[cfg(target_os = "windows")]
     #[cold]
     #[inline(never)]
@@ -708,10 +644,7 @@ impl PresentBridge {
         self.frame_captures.clear();
         self.drained_z_slots.clear();
         self.chrome_paint_spans.clear();
-        self.chrome_pose_dirty = false;
-        self.last_applied_chrome = None;
         self.built_this_frame = false;
-        self.reset_pose_to_full_quiet();
         if self.has_base_stream {
             let fp = match self.saved_base_fingerprint.take() {
                 Some(fp) => fp,
@@ -763,8 +696,6 @@ impl PresentBridge {
         self.frame_captures.clear();
         self.drained_z_slots.clear();
         self.chrome_paint_spans.clear();
-        self.chrome_pose_dirty = false;
-        self.last_applied_chrome = None;
         self.retry_fallback_build = false;
     }
 
@@ -791,9 +722,5 @@ impl PresentBridge {
         self.shifts.clear();
         self.spliced_captures.clear();
         self.last_composited_frame_id = None;
-        self.lazy_pose_arm = pose::LazyPoseArmRequest::Idle;
-        self.chrome_pose_dirty = false;
-        self.last_applied_chrome = None;
-        self.reset_pose_to_full_quiet();
     }
 }

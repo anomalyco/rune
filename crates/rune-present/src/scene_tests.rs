@@ -891,11 +891,6 @@ fn settled_scroll_offset_half_pixel_tie_matches_pixel_snap_round() {
             .unwrap();
         let sample = &frame.layers[0];
         assert_eq!(sample.snapped_scroll_offset.y, expected_snapped_y);
-        assert_eq!(
-            compute_pose_projection_from_base(sample, Vec2::ZERO, dpi),
-            [0.0, 220.0, 0.0, 0.0],
-            "settled half-pixel scroll at dpi={dpi} must yield dy_px == -220.0",
-        );
     }
 }
 

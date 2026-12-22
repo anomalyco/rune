@@ -165,12 +165,6 @@ impl PresentBridge {
             mix_u64(&mut ha, &mut hb, c.surface_slot as u64);
             mix_u64(&mut ha, &mut hb, c.overlay_slot as u64);
             mix_u64(&mut ha, &mut hb, c.content_hash);
-            mix_u64(&mut ha, &mut hb, u64::from(c.stationary_targets.count));
-            for &[s, e] in &c.stationary_targets.overlay
-                [..(c.stationary_targets.count as usize).min(crate::pose::POSE_MAX_STATIONARY_SPANS)]
-            {
-                mix_u64(&mut ha, &mut hb, u64::from(s) | (u64::from(e) << 32));
-            }
             mix_u64(&mut ha, &mut hb, c.overlay_local_rects.len() as u64);
             for r in &c.overlay_local_rects {
                 let lo = u64::from(r.x.to_bits()) | (u64::from(r.y.to_bits()) << 32);
@@ -278,10 +272,6 @@ impl PresentBridge {
             overlay_hits.len(),
         ));
         self.saved_composited_valid = true;
-        if !base_unchanged {
-            self.base_stream_rev = self.base_stream_rev.wrapping_add(1);
-            self.note_rearm_commit_advanced();
-        }
         self.update_gauge();
     }
 
@@ -320,7 +310,7 @@ impl PresentBridge {
             return false;
         }
         for content in &self.contents {
-            if content.painted_coverage.fixed_viewport_box
+            if content.fixed_viewport_box
                 && let Some(sample) = frame.layer(content.layer_id)
                 && (sample.snapped_translation.x != 0.0
                     || sample.snapped_translation.y != 0.0
@@ -561,7 +551,7 @@ impl PresentBridge {
         let content = self.content_for_node_cold(node_id)?;
         let (content_delta, root_translation, _) =
             self.presented_content_pose_cold(content, event_time_s)?;
-        if content.root_node == node_id && content.painted_coverage.fixed_viewport_box {
+        if content.root_node == node_id && content.fixed_viewport_box {
             Some(root_translation)
         } else {
             Some(content_delta)

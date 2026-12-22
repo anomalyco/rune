@@ -264,49 +264,6 @@ impl RuntimeCore {
     }
 
     #[inline(never)]
-    #[doc(hidden)] pub fn present_pose_state(&self) -> crate::present::PoseFastPathState {
-        self.paint
-            .present
-            .as_deref()
-            .map_or(crate::present::PoseFastPathState::Full, |p| p.pose_state().clone())
-    }
-
-    #[inline(never)]
-    #[doc(hidden)] pub fn present_arm_pose_headless(
-        &mut self,
-        target_size_px: [u32; 2],
-    ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
-        let frame = self
-            .present_latest_frame()
-            .ok_or(crate::present::PoseRejectReason::NoArmedLayer)?;
-        let (armed, plan) = self
-            .paint
-            .present
-            .as_deref()
-            .ok_or(crate::present::PoseRejectReason::NoArmedLayer)?
-            .plan_arm_single_layer(&frame, target_size_px, 1, 1)?;
-        match self
-            .paint
-            .present
-            .as_deref_mut()
-            .ok_or(crate::present::PoseRejectReason::NoArmedLayer)?
-            .commit_armed_pose(armed)
-        {
-            crate::present::PoseFastPathEffect::None => Ok(plan),
-            _ => Err(crate::present::PoseRejectReason::UnsupportedSubtree),
-        }
-    }
-
-    #[inline(never)]
-    #[doc(hidden)] pub fn present_step_pose_headless(
-        &mut self,
-        target_size_px: [u32; 2],
-    ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
-        let _ = target_size_px;
-        Err(crate::present::PoseRejectReason::NoArmedLayer)
-    }
-
-    #[inline(never)]
     #[doc(hidden)] pub fn present_shutdown(&mut self) {
         if let Some(mut bridge) = self.paint.present.take() {
             bridge.shutdown();
@@ -488,38 +445,10 @@ impl<S: 'static> Runtime<S> {
         crate::present::PoseTelemetry::default()
     }
 
-    /// Current explicit GPU pose-only fast-path state (`Full` when no presenter exists).
-    #[inline]
-    pub fn present_pose_state(&self) -> crate::present::PoseFastPathState {
-        self.core().present_pose_state()
-    }
-
     /// Cumulative number of root `view()` rebuilds executed by this runtime.
     #[inline]
     pub fn present_view_commits(&self) -> u64 {
         self.core().commit.view_commits()
-    }
-
-    /// Headless helper arming the single-layer GPU pose state machine at `(atlas_epoch, binding_epoch) == (1, 1)`
-    /// without a GPU device (for deterministic cross-platform hit-geometry & admission unit tests).
-    #[doc(hidden)]
-    #[inline]
-    pub fn present_arm_pose_headless(
-        &mut self,
-        target_size_px: [u32; 2],
-    ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
-        self.core_mut().present_arm_pose_headless(target_size_px)
-    }
-
-    /// Headless helper stepping and settling one `PoseOnly` frame at `(atlas_epoch, binding_epoch) == (1, 1)`
-    /// without a GPU device.
-    #[doc(hidden)]
-    #[inline]
-    pub fn present_step_pose_headless(
-        &mut self,
-        target_size_px: [u32; 2],
-    ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
-        self.core_mut().present_step_pose_headless(target_size_px)
     }
 
     /// Shuts down and drops the lazy presenter (joining any native background thread cleanly).

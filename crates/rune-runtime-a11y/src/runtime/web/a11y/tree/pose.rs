@@ -430,6 +430,6 @@ impl WebA11yTreePoseHelpers for RuntimeCore {
         let content = bridge.contents.iter().find(|c| c.root_node == id)?;
         let frame = self.retained_selected_frame(bridge)?;
         let sample = *frame.layer(content.layer_id)?;
-        Some((sample, content.base_scroll_offset, content.painted_coverage.fixed_viewport_box))
+        Some((sample, content.base_scroll_offset, content.fixed_viewport_box))
     }
 }
