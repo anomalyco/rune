@@ -17,6 +17,8 @@ const SHORT_ZEROCODE_RUN: u32 = 59;
 const LONG_ZEROCODE_RUN: u32 = 63;
 const SHORTEST_LONG_RUN: u32 = 2 + LONG_ZEROCODE_RUN - SHORT_ZEROCODE_RUN;
 const LONG_BIT: u64 = 1u64 << 63;
+const SPECIAL_BIT: u64 = 1u64 << 62;
+const FAST_SKIP_MASK: u64 = LONG_BIT | SPECIAL_BIT | 0xFFFF_0000u64;
 
 /// Total byte footprint of the five fixed-size lookup tables allocated for a compressed `PIZ`
 /// chunk (`860,168` bytes: bitmap, reverse LUT, canonical Huffman codes, 14-bit decode table, and
@@ -36,11 +38,13 @@ pub(crate) struct LongCode {
 
 #[derive(Clone, Debug)]
 struct PizTables {
+    /// Kept to preserve [`PIZ_TABLE_BYTES`]; `decompress_piz` scans the packed bitmap window.
+    #[allow(dead_code)]
     bitmap: Vec<u8>,
     lut: Vec<u16>,
     hcode: Vec<u64>,
-    /// Packed 14-bit lookup entries: `0` = empty; bit 63 clear = `(len << 32) | lit`;
-    /// bit 63 set = `LONG_BIT | (count << 32) | start`.
+    /// Packed 14-bit lookup entries: `0` = empty; bit 63 clear = `[SPECIAL_BIT |] (len << 32) | lit`
+    /// (bit 62 flags `i_m` or `sym > u16::MAX`); bit 63 set = `LONG_BIT | (count << 32) | start`.
     hdec: Vec<u64>,
     long_counts: Vec<u32>,
 }
@@ -112,26 +116,45 @@ fn read_le_u32(src: &[u8], pos: &mut usize) -> Result<u32, ExrError> {
 }
 
 /// Populates `lut[..=max_val as usize]` in ascending order with `0` plus every set bit index in
-/// `bitmap` (little-endian bit order) and returns `max_val`.
+/// `slice` (bytes `min_nz..min_nz + slice.len()` of the 8 KiB `PIZ` bitmap) and returns `max_val`.
 ///
 /// Entries above `max_val` are left untouched; callers validate `sym <= max_val` before indexing.
-pub(crate) fn reverse_lut_from_bitmap(bitmap: &[u8], lut: &mut [u16]) -> u16 {
-    let mut k = 0usize;
-    for (word_idx, chunk) in bitmap.chunks_exact(8).enumerate() {
+pub(crate) fn reverse_lut_from_bitmap_window(min_nz: usize, slice: &[u8], lut: &mut [u16]) -> u16 {
+    debug_assert!(min_nz.saturating_add(slice.len()) <= BITMAP_SIZE);
+    debug_assert!(lut.len() >= LUT_SIZE);
+    lut[0] = 0;
+    let mut k = 1usize;
+    let mut byte_idx = min_nz;
+    let mut chunks = slice.chunks_exact(8);
+    for chunk in &mut chunks {
         let mut word = u64::from_le_bytes([
             chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]) | u64::from(word_idx == 0);
-        if word == 0 {
-            continue;
-        }
-        let base = (word_idx << 6) as u16;
+        ]) & !u64::from(byte_idx == 0);
+        let base = (byte_idx << 3) as u16;
         while word != 0 {
-            lut[k] = base | (word.trailing_zeros() as u16);
+            lut[k] = base + (word.trailing_zeros() as u16);
             k += 1;
             word &= word - 1;
         }
+        byte_idx += 8;
     }
-    k.saturating_sub(1) as u16
+    for &byte in chunks.remainder() {
+        let mut b = byte & !u8::from(byte_idx == 0);
+        let base = (byte_idx << 3) as u16;
+        while b != 0 {
+            lut[k] = base | (b.trailing_zeros() as u16);
+            k += 1;
+            b &= b - 1;
+        }
+        byte_idx += 1;
+    }
+    (k - 1) as u16
+}
+
+/// Populates `lut[..=max_val as usize]` in ascending order with `0` plus every set bit index in
+/// `bitmap` (little-endian bit order) and returns `max_val`.
+pub(crate) fn reverse_lut_from_bitmap(bitmap: &[u8], lut: &mut [u16]) -> u16 {
+    reverse_lut_from_bitmap_window(0, bitmap, lut)
 }
 
 fn huf_unpack_enc_table(
@@ -277,13 +300,13 @@ pub(crate) fn huf_build_dec_table(
             let shift = HUF_DECBITS - len;
             let start = (code as usize) << shift;
             let span = 1usize << shift;
-            let packed = ((len as u64) << 32) | (sym as u64);
-            for slot in &mut hdec[start..start + span] {
-                if *slot != 0 {
-                    return Err(ExrError::InvalidData);
-                }
-                *slot = packed;
+            let special = if sym == i_m || sym > usize::from(u16::MAX) { SPECIAL_BIT } else { 0 };
+            let packed = special | ((len as u64) << 32) | (sym as u64);
+            let dst = &mut hdec[start..start + span];
+            if dst.iter().any(|&slot| slot != 0) {
+                return Err(ExrError::InvalidData);
             }
+            dst.fill(packed);
         }
     }
     Ok(())
@@ -423,6 +446,45 @@ pub(crate) fn huf_decode(
     let mut out_pos = 0usize;
 
     while out_pos < out.len() {
+        if out.len().saturating_sub(out_pos) >= 4
+            && reader.full_bytes.saturating_sub(reader.byte_pos) >= 8
+        {
+            let full_bytes = reader.full_bytes;
+            let (mut byte_pos, mut buf, mut lc) = (reader.byte_pos, reader.buf, reader.lc);
+            'fast: while out.len().saturating_sub(out_pos) >= 4
+                && full_bytes.saturating_sub(byte_pos) >= 8
+            {
+                if lc < 56 {
+                    let s = &data[byte_pos..byte_pos + 8];
+                    let word =
+                        u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+                    buf |= word >> lc;
+                    byte_pos += ((63 - lc) >> 3) as usize;
+                    lc |= 56;
+                    buf &= u64::MAX << (64 - lc);
+                }
+                for slot in &mut out[out_pos..out_pos + 4] {
+                    let entry = hdec[(buf >> (64 - HUF_DECBITS)) as usize];
+                    let lit = entry as u32;
+                    let len = ((entry >> 32) & 0xFF) as u32;
+                    // Also catches entry == 0 (len == 0 wraps past HUF_DECBITS) and len > 14.
+                    if (entry & FAST_SKIP_MASK) != 0
+                        || lit == rlc
+                        || len.wrapping_sub(1) >= HUF_DECBITS as u32
+                    {
+                        break 'fast;
+                    }
+                    *slot = lit as u16;
+                    buf <<= len;
+                    lc -= len;
+                    out_pos += 1;
+                }
+            }
+            (reader.byte_pos, reader.buf, reader.lc) = (byte_pos, buf, lc);
+            if out_pos == out.len() {
+                break;
+            }
+        }
         if reader.lc < (HUF_DECBITS as u32) + 8 {
             reader.refill();
         }
@@ -491,7 +553,7 @@ fn wdec16(l: u16, h: u16) -> (u16, u16) {
     (aa as u16, bb as u16)
 }
 
-fn wav2_decode(
+pub(crate) fn wav2_decode(
     buf: &mut [u16],
     base: usize,
     nx: usize,
@@ -510,6 +572,15 @@ fn wav2_decode(
 #[inline(always)]
 fn wdec<const USE_14: bool>(l: u16, h: u16) -> (u16, u16) {
     if USE_14 { wdec14(l, h) } else { wdec16(l, h) }
+}
+
+#[inline(always)]
+fn wdec4<const USE_14: bool>(v00: u16, v10: u16, v01: u16, v11: u16) -> (u16, u16, u16, u16) {
+    let (t00, t01) = wdec::<USE_14>(v00, v01);
+    let (t10, t11) = wdec::<USE_14>(v10, v11);
+    let (r00, r10) = wdec::<USE_14>(t00, t10);
+    let (r01, r11) = wdec::<USE_14>(t01, t11);
+    (r00, r10, r01, r11)
 }
 
 fn wav2_decode_impl<const USE_14: bool>(
@@ -533,37 +604,46 @@ fn wav2_decode_impl<const USE_14: bool>(
     p = p2 >> 1;
 
     while p >= 1 {
+        let (p_oy, p_ox, p2_ox) = (p * oy, p * ox, p2 * ox);
         let mut py = 0usize;
         while py + p2 <= ny {
-            let mut px = 0usize;
-            while px + p2 <= nx {
-                let i00 = base + py * oy + px * ox;
-                let i10 = i00 + p * ox;
-                let i01 = i00 + p * oy;
-                let i11 = i01 + p * ox;
-                let (t00, t01) = wdec::<USE_14>(buf[i00], buf[i01]);
-                let (t10, t11) = wdec::<USE_14>(buf[i10], buf[i11]);
-                let (r00, r10) = wdec::<USE_14>(t00, t10);
-                let (r01, r11) = wdec::<USE_14>(t01, t11);
-                buf[i00] = r00;
-                buf[i10] = r10;
-                buf[i01] = r01;
-                buf[i11] = r11;
-                px += p2;
-            }
-            if (nx & p) != 0 {
-                let i00 = base + py * oy + px * ox;
-                let i01 = i00 + p * oy;
-                (buf[i00], buf[i01]) = wdec::<USE_14>(buf[i00], buf[i01]);
+            let row0 = base + py * oy;
+            let row1 = row0 + p_oy;
+            if ox == 1 && p_oy >= nx && buf.len().saturating_sub(row1) >= nx {
+                let (top, bot) = buf[row0..row1 + nx].split_at_mut(p_oy);
+                let top = &mut top[..nx];
+                let mut px = 0usize;
+                while px + p2 <= nx {
+                    (top[px], top[px + p], bot[px], bot[px + p]) =
+                        wdec4::<USE_14>(top[px], top[px + p], bot[px], bot[px + p]);
+                    px += p2;
+                }
+                if (nx & p) != 0 {
+                    (top[px], bot[px]) = wdec::<USE_14>(top[px], bot[px]);
+                }
+            } else {
+                let (mut px, mut x_off) = (0usize, 0usize);
+                while px + p2 <= nx {
+                    let (i00, i01) = (row0 + x_off, row1 + x_off);
+                    (buf[i00], buf[i00 + p_ox], buf[i01], buf[i01 + p_ox]) =
+                        wdec4::<USE_14>(buf[i00], buf[i00 + p_ox], buf[i01], buf[i01 + p_ox]);
+                    x_off += p2_ox;
+                    px += p2;
+                }
+                if (nx & p) != 0 {
+                    (buf[row0 + x_off], buf[row1 + x_off]) =
+                        wdec::<USE_14>(buf[row0 + x_off], buf[row1 + x_off]);
+                }
             }
             py += p2;
         }
         if (ny & p) != 0 {
-            let mut px = 0usize;
+            let row0 = base + py * oy;
+            let (mut px, mut x_off) = (0usize, 0usize);
             while px + p2 <= nx {
-                let i00 = base + py * oy + px * ox;
-                let i10 = i00 + p * ox;
-                (buf[i00], buf[i10]) = wdec::<USE_14>(buf[i00], buf[i10]);
+                let i00 = row0 + x_off;
+                (buf[i00], buf[i00 + p_ox]) = wdec::<USE_14>(buf[i00], buf[i00 + p_ox]);
+                x_off += p2_ox;
                 px += p2;
             }
         }
@@ -645,10 +725,11 @@ pub(crate) fn decompress_piz(
 
     let (tables, long_syms, samples) = scratch.get_or_init_parts(max_bytes)?;
     let max_val = if let Some(slice) = bitmap_slice {
-        tables.bitmap[..min_nz].fill(0);
-        tables.bitmap[min_nz..=max_nz].copy_from_slice(slice);
-        tables.bitmap[max_nz + 1..].fill(0);
-        reverse_lut_from_bitmap(&tables.bitmap, &mut tables.lut)
+        if min_nz == 0 {
+            reverse_lut_from_bitmap(slice, &mut tables.lut)
+        } else {
+            reverse_lut_from_bitmap_window(min_nz, slice, &mut tables.lut)
+        }
     } else {
         tables.lut[0] = 0;
         0
