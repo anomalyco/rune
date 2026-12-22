@@ -85,11 +85,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/dev' }}
           cache-on-failure: true
       - name: Check Web/Wasm companion crates
-        run: >-
-          cargo check --locked --profile dev-cold
-          -p rune-perf-monitor -p rune-highlights -p rune-mermaid -p rune-spell -p rune-speech -p rune-update
-          --features rune-perf-monitor/ui
-          --target wasm32-unknown-unknown --lib
+        run: |
+          cargo check --locked --profile dev-cold -p rune-perf-monitor --features ui --target wasm32-unknown-unknown --lib
+          cargo check --locked --profile dev-cold -p rune-highlights -p rune-mermaid -p rune-spell -p rune-speech -p rune-update --target wasm32-unknown-unknown --lib
 
   windows-check:
     runs-on: windows-latest
