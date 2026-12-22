@@ -162,6 +162,17 @@ const MAX_DIRECT_PITCH_TEXELS: usize = crate::frame::MAX_FRAME_DIMENSION as usiz
 /// `256 KiB` shrink ceiling so steady frames reuse `scratch` without shrinking every frame.
 const DIRECT_STRIP_BYTES: usize = 256 * 1024;
 
+/// Reserves exact capacity for the largest strip in an upload without triggering `Vec::reserve`'s
+/// geometric doubling, which could push `scratch` past `DIRECT_STRIP_BYTES` (`256 KiB`) and trip
+/// `ByteRingPool::upload_frame`'s shrink-to-`64 KiB` path on consecutive growing uploads.
+#[inline]
+fn reserve_strip_scratch(scratch: &mut Vec<u8>, max_strip_bytes: usize) {
+    if scratch.capacity() < max_strip_bytes {
+        scratch.clear();
+        scratch.reserve_exact(max_strip_bytes);
+    }
+}
+
 /// Returns `true` when an unstaged `Queue::write_texture` can read `src_stride` directly without
 /// packing rows into `scratch`.
 #[inline]
@@ -233,6 +244,9 @@ fn write_plane_rect(
         return;
     }
     let sub_row = (w as usize) * bpp;
+    if sub_row == 0 {
+        return;
+    }
     let h_usize = h as usize;
     let start = (y0 as usize) * src_stride + (x0 as usize) * bpp;
     let needed = (h_usize - 1) * src_stride + sub_row;
@@ -245,6 +259,7 @@ fn write_plane_rect(
             // Apple Silicon shared textures stay on `replaceRegion` without a blit encoder or
             // full-frame scratch allocation.
             let strip_rows = (DIRECT_STRIP_BYTES / sub_row).max(1);
+            reserve_strip_scratch(scratch, h_usize.min(strip_rows) * sub_row);
             let mut row_off = 0usize;
             while row_off < h_usize {
                 let chunk_h = (h_usize - row_off).min(strip_rows);
@@ -283,6 +298,7 @@ fn write_plane_rect(
         return;
     }
     let strip_rows = (DIRECT_STRIP_BYTES / sub_row).max(1);
+    reserve_strip_scratch(scratch, h_usize.min(strip_rows) * sub_row);
     let mut row_off = 0usize;
     while row_off < h_usize {
         let chunk_h = (h_usize - row_off).min(strip_rows);

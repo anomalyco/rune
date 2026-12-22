@@ -133,3 +133,48 @@ fn unstaged_packed_upload_streams_bounded_strips_with_exact_pixels() {
     let mismatch = got.iter().zip(&expected).position(|(a, b)| a != b);
     assert!(mismatch.is_none() && got.len() == expected.len(), "sub-rect pixel mismatch at byte {mismatch:?}");
 }
+
+#[test]
+fn unstaged_packed_upload_growing_frame_avoids_geometric_scratch_overshoot() {
+    let Some(gpu) = Gpu::headless_wgpu() else {
+        return;
+    };
+    // 195×200 reserves 156,000 B (< 256 KiB). A subsequent 195×337 needs a 336-row strip of
+    // 262,080 B; geometric `Vec::reserve` would double 156,000 -> 312,000 B (> 256 KiB) and trip
+    // `ByteRingPool::upload_frame`'s shrink-to-64 KiB threshold.
+    let w = 195u32;
+    let row_bytes = (w as usize) * 4;
+    let stride = row_bytes + 2;
+    assert!(200 * row_bytes * 2 > MAX_SCRATCH_BYTES);
+    let mut scratch = Vec::new();
+
+    for (h, transform, seed, expected_last_len) in [
+        (200u32, RowTransform::SwapRb, 11u8, 200 * row_bytes),
+        (337u32, RowTransform::ForceOpaqueAlpha, 29u8, row_bytes),
+    ] {
+        let tex = make_rgba_texture(&gpu.device, w, h);
+        let plane = make_strided_plane(w, h, stride, seed);
+        let mut expected = Vec::new();
+        rune_staging::pack_rows_transformed(&mut expected, &plane, stride, row_bytes, h as usize, transform);
+        let frame = ByteFrame::new(w, h, Format::Bgra, ColorInfo::default(), [plane, Vec::new()]);
+        write_byte_frame_rect(
+            &gpu.queue,
+            None,
+            &mut scratch,
+            &[tex.clone(), tex.clone()],
+            &frame,
+            Some(stride),
+            transform,
+            [0, 0, w, h],
+        );
+        assert!(
+            scratch.capacity() <= MAX_SCRATCH_BYTES,
+            "scratch grew to {} > {MAX_SCRATCH_BYTES} after {w}x{h} ({transform:?})",
+            scratch.capacity(),
+        );
+        assert_eq!(scratch.len(), expected_last_len, "unexpected trailing strip length for {w}x{h}");
+        let got = read_rgba(&gpu, &tex, w, h);
+        let mismatch = got.iter().zip(&expected).position(|(a, b)| a != b);
+        assert!(mismatch.is_none() && got.len() == expected.len(), "pixel mismatch at {mismatch:?} for {w}x{h}");
+    }
+}
