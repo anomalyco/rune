@@ -214,10 +214,11 @@ where
                 .try_reserve(m.add_length)
                 .map_err(|_| PatchError::OutOfMemory)?;
         }
+        self.buf.resize(m.add_length, 0);
         let old_slice = &self.old[m.add_old_start..m.add_old_start + m.add_length];
         let new_slice = &self.new[m.add_new_start..m.add_new_start + m.add_length];
-        for (&nb, &ob) in new_slice.iter().zip(old_slice.iter()) {
-            self.buf.push(nb.wrapping_sub(ob));
+        for ((dst, &nb), &ob) in self.buf.iter_mut().zip(new_slice).zip(old_slice) {
+            *dst = nb.wrapping_sub(ob);
         }
         self.state = TranslatorState::Pending(m);
         Ok(())
