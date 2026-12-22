@@ -141,37 +141,67 @@ fn build_sources(lines: &[Line]) -> (Arc<Source>, Arc<Source>) {
 pub(super) fn hunks(old: &Source, new: &Source, options: DiffOptions) -> Vec<Hunk> {
     let context = options.context_lines();
     let ignore_ws = options.ignores_edge_whitespace();
-    // Intern lines; a last line without its break differs from the same text with one.
-    let mut ids: HashMap<(&str, bool), u32> =
-        HashMap::with_capacity(old.len().max(new.len()) as usize);
-    let a = intern(old, &mut ids, ignore_ws);
-    let b = intern(new, &mut ids, ignore_ws);
-    let ops = myers::diff(&a, &b);
+    let (old_len, new_len) = (old.len(), new.len());
+    let (old_no_nl, new_no_nl) = (old.ends_without_newline(), new.ends_without_newline());
+    let common = old_len.min(new_len);
+    let mut pre = 0u32;
+    while pre < common
+        && line_key(old, pre + 1, old_len, old_no_nl, ignore_ws)
+            == line_key(new, pre + 1, new_len, new_no_nl, ignore_ws)
+    {
+        pre += 1;
+    }
+    if pre == old_len && pre == new_len {
+        return Vec::new();
+    }
+    let rem_common = common - pre;
+    let mut suf = 0u32;
+    while suf < rem_common
+        && line_key(old, old_len - suf, old_len, old_no_nl, ignore_ws)
+            == line_key(new, new_len - suf, new_len, new_no_nl, ignore_ws)
+    {
+        suf += 1;
+    }
+    let (old_mid_end, new_mid_end) = (old_len - suf, new_len - suf);
+    let (old_mid, new_mid) = (old_mid_end - pre, new_mid_end - pre);
     // Changes as (old range, new range), 0-based.
-    let mut changes: Vec<(Range<u32>, Range<u32>)> = Vec::new();
-    let (mut i, mut j) = (0u32, 0u32);
-    for op in &ops {
-        match *op {
-            Op::Equal { len, .. } => {
-                i += len as u32;
-                j += len as u32;
-            }
-            Op::Delete { len, .. } => {
-                match changes.last_mut() {
-                    Some(c) if c.0.end == i && c.1.end == j => c.0.end += len as u32,
-                    _ => changes.push((i..i + len as u32, j..j)),
+    let changes: Vec<(Range<u32>, Range<u32>)> = if old_mid == 0 || new_mid == 0 {
+        vec![(pre..old_mid_end, pre..new_mid_end)]
+    } else {
+        // Intern only the differing middle using `std::collections::HashMap` (SipHash) because
+        // diff inputs come from arbitrary user files and patches. A last line without its break
+        // differs from the same text with one.
+        let mut ids: HashMap<(&str, bool), u32> =
+            HashMap::with_capacity(old_mid.max(new_mid) as usize);
+        let a = intern_range(old, pre, old_mid_end, old_len, old_no_nl, &mut ids, ignore_ws);
+        let b = intern_range(new, pre, new_mid_end, new_len, new_no_nl, &mut ids, ignore_ws);
+        let ops = myers::diff(&a, &b);
+        let mut changes: Vec<(Range<u32>, Range<u32>)> = Vec::new();
+        let (mut i, mut j) = (pre, pre);
+        for op in &ops {
+            match *op {
+                Op::Equal { len, .. } => {
+                    i += len as u32;
+                    j += len as u32;
                 }
-                i += len as u32;
-            }
-            Op::Insert { len, .. } => {
-                match changes.last_mut() {
-                    Some(c) if c.0.end == i && c.1.end == j => c.1.end += len as u32,
-                    _ => changes.push((i..i, j..j + len as u32)),
+                Op::Delete { len, .. } => {
+                    match changes.last_mut() {
+                        Some(c) if c.0.end == i && c.1.end == j => c.0.end += len as u32,
+                        _ => changes.push((i..i + len as u32, j..j)),
+                    }
+                    i += len as u32;
                 }
-                j += len as u32;
+                Op::Insert { len, .. } => {
+                    match changes.last_mut() {
+                        Some(c) if c.0.end == i && c.1.end == j => c.1.end += len as u32,
+                        _ => changes.push((i..i, j..j + len as u32)),
+                    }
+                    j += len as u32;
+                }
             }
         }
-    }
+        changes
+    };
     let merge_gap = context.saturating_mul(2);
     fn text_at(s: &Source, n: u32) -> &str {
         s.line(n + 1).unwrap_or("")
@@ -229,19 +259,32 @@ pub(super) fn hunks(old: &Source, new: &Source, options: DiffOptions) -> Vec<Hun
         .collect()
 }
 
-fn intern<'a>(
+fn line_key(
+    s: &Source,
+    n: u32,
+    last: u32,
+    no_nl: bool,
+    ignore_edge_whitespace: bool,
+) -> (&str, bool) {
+    let mut text = s.line(n).unwrap_or("");
+    if ignore_edge_whitespace {
+        text = text.trim_matches([' ', '\t']);
+    }
+    (text, n == last && no_nl)
+}
+
+fn intern_range<'a>(
     s: &'a Source,
+    start: u32,
+    end: u32,
+    last: u32,
+    no_nl: bool,
     ids: &mut HashMap<(&'a str, bool), u32>,
     ignore_edge_whitespace: bool,
 ) -> Vec<u32> {
-    let last = s.len();
-    (1..=last)
-        .map(|n| {
-            let mut text = s.line(n).unwrap_or("");
-            if ignore_edge_whitespace {
-                text = text.trim_matches([' ', '\t']);
-            }
-            let key = (text, n == last && s.ends_without_newline());
+    (start..end)
+        .map(|idx| {
+            let key = line_key(s, idx + 1, last, no_nl, ignore_edge_whitespace);
             let next = ids.len() as u32;
             *ids.entry(key).or_insert(next)
         })

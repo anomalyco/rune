@@ -19,24 +19,71 @@ const MAX_D: usize = 1024;
 /// The edit script turning `a` into `b`, with each run of equal items, deletions and
 /// insertions coalesced.
 pub(super) fn diff<T: Eq>(a: &[T], b: &[T]) -> Vec<Op> {
-    let mut changed_a = vec![false; a.len()];
-    let mut changed_b = vec![false; b.len()];
-    let size = a.len() + b.len() + 3;
+    let pre = prefix(a, b);
+    let a_rest = &a[pre..];
+    let b_rest = &b[pre..];
+    let suf = suffix(a_rest, b_rest);
+    let a_mid = &a_rest[..a_rest.len() - suf];
+    let b_mid = &b_rest[..b_rest.len() - suf];
+    if a_mid.is_empty() && b_mid.is_empty() {
+        let len = pre + suf;
+        return if len == 0 {
+            Vec::new()
+        } else {
+            vec![Op::Equal {
+                old: 0,
+                new: 0,
+                len,
+            }]
+        };
+    }
+    if a_mid.is_empty() || b_mid.is_empty() {
+        let mut ops = Vec::with_capacity(usize::from(pre > 0) + 1 + usize::from(suf > 0));
+        if pre > 0 {
+            ops.push(Op::Equal {
+                old: 0,
+                new: 0,
+                len: pre,
+            });
+        }
+        if a_mid.is_empty() {
+            ops.push(Op::Insert {
+                new: pre,
+                len: b_mid.len(),
+            });
+        } else {
+            ops.push(Op::Delete {
+                old: pre,
+                len: a_mid.len(),
+            });
+        }
+        if suf > 0 {
+            ops.push(Op::Equal {
+                old: a.len() - suf,
+                new: b.len() - suf,
+                len: suf,
+            });
+        }
+        return ops;
+    }
+    let mut changed_a = vec![false; a_mid.len()];
+    let mut changed_b = vec![false; b_mid.len()];
+    let size = a_mid.len() + b_mid.len() + 3;
     let mut v = Vs {
         f: vec![0; size],
         b: vec![0; size],
-        off: b.len() as isize + 1,
+        off: b_mid.len() as isize + 1,
     };
     conquer(
-        a,
-        0..a.len(),
-        b,
-        0..b.len(),
+        a_mid,
+        0..a_mid.len(),
+        b_mid,
+        0..b_mid.len(),
         &mut v,
         &mut changed_a,
         &mut changed_b,
     );
-    script(&changed_a, &changed_b)
+    script(pre, suf, &changed_a, &changed_b)
 }
 
 /// The furthest-reaching x per diagonal (`x - y`), forward and backward, indexed from `-off`.
@@ -197,8 +244,15 @@ fn middle_snake<T: Eq>(
 
 /// The runs of an edit script from each side's changed flags. Deletions come before the
 /// insertions they pair with.
-fn script(ca: &[bool], cb: &[bool]) -> Vec<Op> {
-    let mut out = Vec::new();
+fn script(pre: usize, suf: usize, ca: &[bool], cb: &[bool]) -> Vec<Op> {
+    let mut out = Vec::with_capacity(usize::from(pre > 0) + 2 + usize::from(suf > 0));
+    if pre > 0 {
+        out.push(Op::Equal {
+            old: 0,
+            new: 0,
+            len: pre,
+        });
+    }
     let (mut i, mut j) = (0, 0);
     while i < ca.len() || j < cb.len() {
         let (si, sj) = (i, j);
@@ -208,8 +262,8 @@ fn script(ca: &[bool], cb: &[bool]) -> Vec<Op> {
         }
         if i > si {
             out.push(Op::Equal {
-                old: si,
-                new: sj,
+                old: pre + si,
+                new: pre + sj,
                 len: i - si,
             });
         }
@@ -219,7 +273,7 @@ fn script(ca: &[bool], cb: &[bool]) -> Vec<Op> {
         }
         if i > di {
             out.push(Op::Delete {
-                old: di,
+                old: pre + di,
                 len: i - di,
             });
         }
@@ -229,7 +283,7 @@ fn script(ca: &[bool], cb: &[bool]) -> Vec<Op> {
         }
         if j > dj {
             out.push(Op::Insert {
-                new: dj,
+                new: pre + dj,
                 len: j - dj,
             });
         }
@@ -237,6 +291,13 @@ fn script(ca: &[bool], cb: &[bool]) -> Vec<Op> {
             // Unchanged items left on one side only can't happen in a valid script; stop safely.
             break;
         }
+    }
+    if suf > 0 {
+        out.push(Op::Equal {
+            old: pre + ca.len(),
+            new: pre + cb.len(),
+            len: suf,
+        });
     }
     out
 }

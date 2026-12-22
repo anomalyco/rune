@@ -184,7 +184,16 @@ fn blocks(removed: &[Line], added: &[Line], scratch: &mut WordDiffScratch) -> [(
 
 /// Appends a line's text without whitespace, in UTF-16 code units, as Pierre compares lines
 /// (`line.replace(/\s+/g, "")`).
-fn push_stripped(l: &Line, out: &mut Vec<u16>) {
+pub(super) fn push_stripped(l: &Line, out: &mut Vec<u16>) {
+    if l.text.is_ascii() {
+        for &b in l.text.as_bytes() {
+            // Match `words::js_space` on ASCII (unlike `u8::is_ascii_whitespace`, `0x0b` is space).
+            if !matches!(b, b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ') {
+                out.push(u16::from(b));
+            }
+        }
+        return;
+    }
     let mut buf = [0; 2];
     for c in l.text.chars().filter(|&c| !js_space(c)) {
         out.extend_from_slice(c.encode_utf16(&mut buf));
