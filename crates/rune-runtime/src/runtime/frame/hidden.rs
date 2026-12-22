@@ -111,7 +111,10 @@ impl RuntimeCore {
         let polled_at = self.clock;
         let now = self.now_clock().max(polled_at);
         let wall_now_ns = self.frame.wall_now_ns(now);
-        let mask_due = mask_wake.is_some_and(|d| d.is_zero() || !(polled_at + d.as_secs_f64() > now));
+        let mask_due = mask_wake.is_some_and(|d| {
+            let due = polled_at + d.as_secs_f64();
+            d.is_zero() || !polled_at.is_finite() || !now.is_finite() || !due.is_finite() || due <= now
+        });
         let timer_only = !view_wall_due
             && !mask_due
             && one.as_mut().is_none_or(|(changed, tx)| {

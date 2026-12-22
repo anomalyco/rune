@@ -193,15 +193,17 @@ impl Tx {
         now: f64,
         wall_now_ns: i128,
     ) -> bool {
-        let rel_due = |d: &std::time::Duration| {
-            d.is_zero() || !(polled_at + d.as_secs_f64() > now)
-        };
+        if !polled_at.is_finite() || !now.is_finite() {
+            return true;
+        }
+        let at_due = |due: f64| !due.is_finite() || due <= now;
+        let rel_due = |d: &std::time::Duration| d.is_zero() || at_due(polled_at + d.as_secs_f64());
         self.wakes.iter().any(rel_due)
             || self.cold().is_some_and(|cold| {
                 cold.wall_wakes.iter().any(|&due_ns| due_ns <= wall_now_ns)
                     || cold.keyed_wakes.iter().any(|w| match w.op {
                         KeyedWakeOp::After(d) => rel_due(&d),
-                        KeyedWakeOp::At(due) => !(due > now),
+                        KeyedWakeOp::At(due) => at_due(due),
                         KeyedWakeOp::AtWall(due_ns) => due_ns <= wall_now_ns,
                         KeyedWakeOp::Cancel => false,
                     })
@@ -240,12 +242,12 @@ impl Tx {
     /// `dst.cold` when no wall or keyed wakes are present.
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn move_wakes_into(&mut self, dst: &mut Tx) {
-        dst.wakes.extend(self.wakes.drain(..));
+        dst.wakes.append(&mut self.wakes);
         if let Some(cold) = self.cold.as_deref_mut()
             && (!cold.wall_wakes.is_empty() || !cold.keyed_wakes.is_empty())
         {
             let dst_cold = dst.cold_mut();
-            dst_cold.wall_wakes.extend(cold.wall_wakes.drain(..));
+            dst_cold.wall_wakes.append(&mut cold.wall_wakes);
             for wake in cold.keyed_wakes.drain(..) {
                 dst_cold.set_keyed_wake(wake.key, wake.op);
             }
