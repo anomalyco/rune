@@ -272,7 +272,7 @@ fn probe_doc_tail_and_single_pass_streaming_match_reference_parse() {
     assert!(patch_start.is_some());
     assert!(!doc.0.is_empty());
     STREAM_SCRATCH.with(|cell| {
-        assert!(cell.borrow().capacity() <= STREAM_SCRATCH_CAP);
+        assert!(cell.borrow().as_ref().map_or(0, |s| s.view.capacity()) <= STREAM_SCRATCH_CAP);
     });
 }
 
