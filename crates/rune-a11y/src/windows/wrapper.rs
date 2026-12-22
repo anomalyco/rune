@@ -682,10 +682,13 @@ macro_rules! properties {
                 element: &ComPtr<IRawElementProviderSimple>,
                 old: &mut NodeWrapper<'_>,
             ) {
+                let is_text_input = self.node.is_text_input();
                 $({
                     let old_value = old.$m();
                     let new_value = self.$m();
-                    if old_value != new_value {
+                    if old_value != new_value
+                        && !($id == UIA_HelpTextPropertyId && is_text_input)
+                    {
                         enqueue_property_change(
                             queue,
                             element,

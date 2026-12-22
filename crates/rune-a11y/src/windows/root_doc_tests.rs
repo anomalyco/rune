@@ -1011,3 +1011,29 @@ fn root_web_area_excludes_bare_unnamed_groups_but_keeps_named_and_interactive_gr
     assert_eq!(crate::common_filter(&tree.node_by_id(NodeId(2)).unwrap()), crate::FilterResult::ExcludeNode);
     assert_eq!(crate::common_filter(&tree.node_by_id(NodeId(5)).unwrap()), crate::FilterResult::Include);
 }
+
+#[test]
+fn text_input_placeholder_change_updates_value_without_emitting_help_text_event() {
+    let mut edit = focusable_box(Role::MultilineTextInput, "prompt", vec![]);
+    edit.set_label("Prompt");
+    edit.set_placeholder("Ask anything");
+    let (ctx, _) = make_ctx(
+        vec![
+            (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+            (NodeId(1), box_n(Role::RootWebArea, "doc", vec![NodeId(2)])),
+            (NodeId(2), edit),
+        ],
+        NodeId(2),
+        true,
+    );
+    let mut edit2 = focusable_box(Role::MultilineTextInput, "prompt", vec![]);
+    edit2.set_label("Prompt");
+    edit2.set_placeholder("Add follow-up");
+    let queue = apply_inc(&ctx, vec![(NodeId(2), edit2)], NodeId(2));
+    assert!(
+        !queue.iter().any(|ev| matches!(ev, QueuedEvent::PropertyChanged { property_id, .. } if *property_id == rune_win32::Win32::UI::Accessibility::UIA_HelpTextPropertyId)),
+        "placeholder change on text input should not emit HelpText PropertyChangedEvent"
+    );
+    let el = simple_of(&ctx, 2);
+    assert_eq!(prop_bstr(&el, rune_win32::Win32::UI::Accessibility::UIA_HelpTextPropertyId), "Add follow-up");
+}

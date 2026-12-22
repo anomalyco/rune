@@ -1,0 +1,1 @@
+- **Accessibility: suppress spurious UIA `HelpText` change events when a text input's placeholder changes.** Keep `GetPropertyValue(UIA_HelpTextPropertyId)` returning the current placeholder while skipping `PropertyChanged` events on `is_text_input()` nodes so dynamic placeholder updates (such as switching between idle and follow-up prompt text) do not interrupt screen readers.
