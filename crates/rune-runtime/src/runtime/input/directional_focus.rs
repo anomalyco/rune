@@ -301,14 +301,14 @@ impl RuntimeCore {
         let mut first: Option<usize> = None;
         let mut last: Option<usize> = None;
         let mut autofocus: Option<usize> = None;
-        for j in self.tree.walk_present() {
+        let mut visit = |j: usize| {
             if !self.can_focus(j)
                 || trap_modal.is_some_and(|m| !self.modal_own_member(m, j))
                 || layer_scope.is_some_and(|l| !self.node_inside_layer(j, l))
                 || self.directional_box(j).is_none()
                 || !in_directional_scope(j)
             {
-                continue;
+                return;
             }
             if first.is_none() {
                 first = Some(j);
@@ -316,6 +316,16 @@ impl RuntimeCore {
             last = Some(j);
             if autofocus.is_none() && self.tree.node(j).focus.autofocus {
                 autofocus = Some(j);
+            }
+        };
+        if let Some(m) = trap_modal {
+            let _: Option<std::convert::Infallible> = self.for_each_modal_own_present(m, |j| {
+                visit(j);
+                std::ops::ControlFlow::Continue(())
+            });
+        } else {
+            for j in self.tree.walk_present() {
+                visit(j);
             }
         }
         let target = autofocus.or(if dir.is_forward() { first } else { last });

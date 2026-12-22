@@ -554,7 +554,7 @@ impl RuntimeCore {
             && let Some(g) = self.focus_group(i).or_else(|| self.tree.node(i).focus.group.then_some(i))
                 .filter(|&g| layer_scope.is_none_or(|l| self.node_inside_layer(g, l)))
         {
-            let items: Vec<_> = self.tree.walk_present().filter(|&j| self.can_focus(j) && self.focus_group(j) == Some(g)).collect();
+            let items = self.focus_group_items(g);
             if let Some(outcome) = self.virtual_focus_group_key(app, ev, shown, i, g, &items, physical_key, tx) {
                 if outcome != Ignored {
                     let cur_is_input = self.focused_index().is_some_and(|fi| self.tree.node(fi).input.is_some());

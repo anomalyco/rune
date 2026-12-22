@@ -134,30 +134,7 @@ fn is_same_parent_topo(old_nodes: &[Node], nodes: &[Node], reused: &[crate::runt
 
 impl RuntimeCore {
     #[doc(hidden)] pub fn refresh_modal_index(&mut self) {
-        let nodes_gen = self.tree.nodes_gen();
-        let scope = if let Some(indices) = self.tree.fresh_input_indices() {
-            if indices.modal_nodes.is_empty() {
-                None
-            } else {
-                ModalScope::build_from(
-                    &self.tree,
-                    nodes_gen,
-                    indices.modal_nodes.iter().copied(),
-                    self.paint.layer_paint_order(),
-                    |i| self.subtree_exiting(i),
-                    |i| self.subtree_unmounted(i),
-                )
-            }
-        } else {
-            ModalScope::build(
-                &self.tree,
-                nodes_gen,
-                self.paint.layer_paint_order(),
-                |i| self.subtree_exiting(i),
-                |i| self.subtree_unmounted(i),
-            )
-        };
-        self.kbd.set_modal_scope(scope);
+        self.refresh_modal_index_inner();
     }
 
     // EG2-PR7A: pre-finalize_apply (incoming uncommitted `nodes` and temporary `SlotTopo` swap).
@@ -714,11 +691,13 @@ impl RuntimeCore {
         else {
             return false;
         };
-        let Some(j) = self.tree.walk_present().find(|&j| {
-            self.tree.node(j).focus.selected
-                && self.tree.node(j).focus.follows != crate::el::FocusFollows::Never
-                && self.focus_group(j) == Some(g)
-                && self.can_focus(j)
+        let Some(j) = self.for_each_focus_group_item(g, |j| {
+            let n = self.tree.node(j);
+            if n.focus.selected && n.focus.follows != crate::el::FocusFollows::Never {
+                std::ops::ControlFlow::Break(j)
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
         }) else {
             return false;
         };
@@ -730,7 +709,20 @@ impl RuntimeCore {
 impl focus_machine::KeyboardState {
     #[inline]
     #[doc(hidden)] pub fn set_modal_scope(&mut self, scope: Option<ModalScope>) {
+        self.set_modal_scope_indexed(scope, Vec::new());
+    }
+
+    #[inline]
+    pub(crate) fn set_modal_scope_indexed(
+        &mut self,
+        scope: Option<ModalScope>,
+        own_roots: Vec<(usize, query::modal::ModalOwnRoots)>,
+    ) {
+        if self.modal_scope.is_none() && scope.is_none() && self.focus_index.modal_own_roots.is_empty() {
+            return;
+        }
         self.modal_scope = scope;
+        self.focus_index.on_modal_scope_replaced(own_roots);
     }
 
     #[allow(clippy::too_many_arguments)]

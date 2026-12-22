@@ -615,6 +615,7 @@ impl ArmedSpace {
     #[doc(hidden)] pub native_view_focus: crate::native_view::focus::NativeViewFocus,
     /// Reusable scratch topology buffer for `sync_requested_focus`'s temporary node swap.
     #[doc(hidden)] pub swap_topo: Vec<crate::runtime::types::SlotTopo>,
+    pub(crate) focus_index: crate::runtime::input::focus::FocusIndexCache,
 }
 
 impl KeyboardState {
@@ -665,6 +666,7 @@ impl KeyboardState {
             synced_inputs_gen: 0,
             modal_scope: None,
             swap_topo: Vec::new(),
+            focus_index: Default::default(),
         }
     }
 
@@ -773,20 +775,9 @@ impl KeyboardState {
         }
     }
 
-    #[inline]
-    #[doc(hidden)] pub fn focus_returned(&self) -> bool {
-        self.focus_returned
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn set_focus_returned(&mut self, returned: bool) {
-        self.focus_returned = returned;
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn take_focus_returned(&mut self) -> bool {
-        std::mem::take(&mut self.focus_returned)
-    }
+    #[inline] #[doc(hidden)] pub fn focus_returned(&self) -> bool { self.focus_returned }
+    #[inline] #[doc(hidden)] pub fn set_focus_returned(&mut self, returned: bool) { self.focus_returned = returned; }
+    #[inline] #[doc(hidden)] pub fn take_focus_returned(&mut self) -> bool { std::mem::take(&mut self.focus_returned) }
 
     /// Updates the last-reported modifiers and returns them if they changed.
     #[inline]

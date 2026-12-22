@@ -241,6 +241,8 @@ pub mod runtime {
             mod landmark_entry_tests;
             #[path = "input/focus/magic_tap_tests.rs"]
             mod magic_tap_tests;
+            #[path = "input/focus/modal_index_tests.rs"]
+            mod modal_index_tests;
             #[path = "input/focus/ring_tests.rs"]
             mod ring_tests;
             #[path = "input/focus/step_in_tests.rs"]

@@ -65,6 +65,9 @@ use super::*;
     #[doc(hidden)] pub any_press_nodes: Vec<usize>,
     #[doc(hidden)] pub modal_nodes: Vec<usize>,
     #[doc(hidden)] pub portal_roots: Vec<usize>,
+    /// Sorted indices in `0..present_len` carrying `El::modal_exempt` or a built-in window
+    /// caption key (`BUTTONS_KEY`, `EDGES_KEY`, `HEADERBAR_KEY`).
+    #[doc(hidden)] pub modal_exempt_nodes: Vec<usize>,
     /// Sorted indices in `0..present_len` carrying one or more `El::data` attachments.
     #[doc(hidden)] pub el_data_nodes: Vec<usize>,
     /// Sorted indices in `0..present_len` carrying an `El::on_mount` handler.
@@ -101,6 +104,7 @@ impl FlagSummary {
         self.any_press_nodes.clear();
         self.modal_nodes.clear();
         self.portal_roots.clear();
+        self.modal_exempt_nodes.clear();
         self.el_data_nodes.clear();
         self.mount_nodes.clear();
         self.unmount_nodes.clear();
@@ -125,6 +129,18 @@ impl FlagSummary {
             |i| self.return_to.push(i),
             |packed| self.fade_stops.push((node_idx, packed)),
         );
+        if n.cold.get().is_some_and(|c| c.modal_exempt)
+            || matches!(
+                n.key.as_deref(),
+                Some(
+                    crate::titlebar::BUTTONS_KEY
+                        | crate::titlebar::EDGES_KEY
+                        | crate::titlebar::HEADERBAR_KEY
+                )
+            )
+        {
+            self.modal_exempt_nodes.push(node_idx);
+        }
         if n.cold.get().is_some_and(|c| !c.data.is_empty()) {
             self.el_data_nodes.push(node_idx);
         }
@@ -202,6 +218,7 @@ impl FlagSummary {
             (&prev.any_press_nodes, &mut self.any_press_nodes),
             (&prev.modal_nodes, &mut self.modal_nodes),
             (&prev.portal_roots, &mut self.portal_roots),
+            (&prev.modal_exempt_nodes, &mut self.modal_exempt_nodes),
             (&prev.el_data_nodes, &mut self.el_data_nodes),
             (&prev.mount_nodes, &mut self.mount_nodes),
             (&prev.unmount_nodes, &mut self.unmount_nodes),
@@ -237,6 +254,7 @@ impl FlagSummary {
             &mut self.any_press_nodes,
             &mut self.modal_nodes,
             &mut self.portal_roots,
+            &mut self.modal_exempt_nodes,
             &mut self.el_data_nodes,
             &mut self.mount_nodes,
             &mut self.unmount_nodes,
@@ -264,6 +282,7 @@ impl FlagSummary {
             &mut self.any_press_nodes,
             &mut self.modal_nodes,
             &mut self.portal_roots,
+            &mut self.modal_exempt_nodes,
             &mut self.el_data_nodes,
             &mut self.mount_nodes,
             &mut self.unmount_nodes,
@@ -289,6 +308,7 @@ impl FlagSummary {
                 &self.any_press_nodes,
                 &self.modal_nodes,
                 &self.portal_roots,
+                &self.modal_exempt_nodes,
                 &self.el_data_nodes,
                 &self.mount_nodes,
                 &self.unmount_nodes,
@@ -554,6 +574,25 @@ impl RuntimeCore {
             self.tree.nodes.len(),
             self.tree.nodes.as_ptr() as usize,
         ) && summary.flags.el_data_nodes.is_empty()
+    }
+
+    /// Returns `(modal_exempt_nodes, above_backdrops)` for `0..present_len` when the commit's
+    /// sparse `FlagSummary` matches the current `TreeState::nodes`.
+    #[inline]
+    pub(crate) fn fresh_modal_summary(&self) -> Option<(&[usize], &[usize])> {
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        let summary = &self.commit.apply_scratch.prev_summary;
+        summary
+            .matches(
+                self.tree.nodes_gen(),
+                present_len,
+                self.tree.nodes.len(),
+                self.tree.nodes.as_ptr() as usize,
+            )
+            .then_some((
+                summary.flags.modal_exempt_nodes.as_slice(),
+                summary.flags.above_backdrops.as_slice(),
+            ))
     }
 }
 

@@ -324,6 +324,7 @@ impl RuntimeCore {
         if let Some(scope) = self.kbd.modal_scope.as_mut() {
             scope.rest();
         }
+        self.kbd.focus_index.rest(self.kbd.modal_scope.is_some(), idle_rest);
         if idle_rest {
             self.kbd.swap_topo = Vec::new();
         } else {

@@ -595,23 +595,29 @@ impl RuntimeCore {
         &self,
         ctx: &crate::runtime::selectable::caret_browse::TabFilterCtx,
     ) -> Vec<usize> {
-        let mut order = self.tab_order();
-        if let Some(mp) = ctx.trap_modal_path.as_deref()
-            && let Some(m) = self.live(mp)
-        {
-            order.retain(|&i| self.modal_own_member(m, i));
-        }
+        let trap_modal = ctx.trap_modal_path.as_deref().and_then(|p| self.live(p));
+        let clamp_scope = if let Some(sp) = ctx.clamp_scope_path.as_deref() {
+            let Some(scope) = self.clamp_scope_node(sp) else {
+                return Vec::new();
+            };
+            Some(scope)
+        } else {
+            None
+        };
+        let (mut order, clamp_applied) = if let Some(m) = trap_modal {
+            (self.tab_order_in_modal(m), false)
+        } else if let Some(scope) = clamp_scope {
+            (self.tab_order_in_subtree(scope, false), true)
+        } else {
+            (self.tab_order(), false)
+        };
         if let Some(lp) = ctx.layer_scope_path.as_deref()
             && let Some(layer) = self.live(lp)
         {
             order.retain(|&i| path_inside(&self.tree, i, layer));
         }
-        if let Some(sp) = ctx.clamp_scope_path.as_deref() {
-            if let Some(scope) = self.clamp_scope_node(sp) {
-                order.retain(|&i| i != scope && self.tree.contains_descendant(scope, i));
-            } else {
-                order.clear();
-            }
+        if let Some(scope) = clamp_scope && !clamp_applied {
+            order.retain(|&i| i != scope && self.tree.contains_descendant(scope, i));
         }
         if !self.kbd.tab_visits_all() && !ctx.option_tab {
             order.retain(|&i| self.tab_mode_admits(i, ctx.option_tab));

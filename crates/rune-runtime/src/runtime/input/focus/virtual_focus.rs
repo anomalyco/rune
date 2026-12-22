@@ -651,11 +651,7 @@ impl RuntimeCore {
             .virtual_focus_group(&vf)
             .filter(|&g| layer_scope.is_none_or(|l| self.node_inside_layer(g, l)))
         {
-            let items: Vec<_> = self
-                .tree
-                .walk_present()
-                .filter(|&j| self.can_focus(j) && self.focus_group(j) == Some(g))
-                .collect();
+            let items = self.focus_group_items(g);
             let web = self.commit.defaults.web_focus;
             let origin = super::virtual_group::GroupFocusOrigin::Virtual {
                 row_key: vf.row_key.clone(),
