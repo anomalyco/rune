@@ -17,6 +17,7 @@ use crate::render::cpu_boot::{CpuPainter, Scene, Target, attach_text};
 use crate::time::Instant;
 
 use super::super::ChoreographerTarget;
+use super::super::choreographer::choreographer_wake_after_secs;
 use super::super::telemetry::{
     clear_touch_latency, deliver_sync_touch_present, deliver_touch_drawn_unavailable,
     latch_touch_latency,
@@ -302,7 +303,12 @@ impl CpuSurface {
                 Ok(EmbedFrame {
                     drew: true,
                     animating: keep_ticking,
-                    wake_after_secs: embed_frame::wake_after_secs(rt),
+                    wake_after_secs: choreographer_wake_after_secs(
+                        rt,
+                        target.frame_start,
+                        refresh_hz,
+                        crate::time::now(),
+                    ),
                     cpu_us,
                 })
             }
