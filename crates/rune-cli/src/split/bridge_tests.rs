@@ -824,3 +824,113 @@ fn demoting_all_tiny_shared_leaves_omits_shared_chunk() {
         assert!(inspected.func_names.values().any(|n| n == "only_leaf"));
     }
 }
+
+#[test]
+fn global_sourced_call_indirect_tracks_const_chain_extended_imported_and_main_leaks() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Leak { None, Import, ExportG1, MainReadG1, MainReadImport }
+
+    let run = |leak: Leak| {
+        let has_imp = matches!(leak, Leak::Import | Leak::MainReadImport);
+        let base = u8::from(has_imp);
+        let (g_sp, g1, g2, g3, g4, g_zero) = (base, base + 1, base + 2, base + 3, base + 4, base + 5);
+        // Types: 0 = () -> (), 1 = (i32) -> (), 2 = (i32, i32) -> (), 3 = (i32) -> () (dup of 1).
+        // Funcs (all defined): 0 main_entry, 1 main_cb (ty 1, slot 1), 2 shared_cb (ty 1, slot 2),
+        // 3 main_dispatch (ty 1), 4 alpha, 5 beta, 6 gamma_const, 7 gamma_chain, 8 gamma_ext,
+        // 9 gamma_mut, 10 gamma_via_main, 11 delta_safe, 12 eps_other_ty, 13 delta_dup_ty,
+        // [14 gamma_imp if has_imp].
+        let n_fn = 14usize + usize::from(has_imp);
+        let (mut wasm, mut ord) = (vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00], 0u32);
+        write_section(1, &[4, 0x60, 0, 0, 0x60, 1, 0x7F, 0, 0x60, 2, 0x7F, 0x7F, 0, 0x60, 1, 0x7F, 0], &mut wasm);
+        ord += 1;
+        if has_imp {
+            let mut imp = vec![0x01];
+            write_str("env", &mut imp);
+            write_str("imp_slot", &mut imp);
+            imp.extend_from_slice(&[0x03, 0x7F, 0x00]); // imm i32 global 0
+            write_section(2, &imp, &mut wasm);
+            ord += 1;
+        }
+        let mut fsec = vec![n_fn as u8, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        if has_imp { fsec.push(0); }
+        write_section(3, &fsec, &mut wasm); ord += 1;
+        write_section(4, &[0x01, 0x70, 0x00, 0x10], &mut wasm); ord += 1; // Table(0), min 16
+        let mut gsec = vec![6u8, 0x7F, 0x00, 0x41];
+        write_sleb128_i64(1_048_576, &mut gsec); gsec.push(0x0B); // g_sp = 1_048_576
+        gsec.extend_from_slice(&[0x7F, 0x00, 0x41, 0x02, 0x0B]); // g1 = 2 (imm)
+        gsec.extend_from_slice(&[0x7F, 0x00, 0x23, g1, 0x0B]); // g2 = global.get g1 (transitive)
+        gsec.extend_from_slice(&[0x7F, 0x00, 0x41, 0x01, 0x41, 0x01, 0x6A, 0x0B]); // g3 = 1 + 1 (ext-const)
+        gsec.extend_from_slice(&[0x7F, 0x01, 0x41, 0x02, 0x0B]); // g4 = 2 (mut)
+        gsec.extend_from_slice(&[0x7F, 0x00, 0x41, 0x00, 0x0B]); // g_zero = 0 (imm)
+        write_section(6, &gsec, &mut wasm); ord += 1;
+        let mut exp = vec![1 + u8::from(leak == Leak::ExportG1)];
+        write_str("main_entry", &mut exp); exp.extend_from_slice(&[0x00, 0x00]);
+        if leak == Leak::ExportG1 { write_str("leaked_slot", &mut exp); exp.extend_from_slice(&[0x03, g1]); }
+        write_section(7, &exp, &mut wasm); ord += 1;
+        write_section(9, &[0x01, 0x00, 0x41, 0x01, 0x0B, 0x02, 1, 2], &mut wasm); ord += 1; // @1: main_cb, shared_cb
+        let code_ord = ord;
+
+        let (mut code, mut relocs) = (vec![n_fn as u8], Vec::new());
+        let call_ind_g = |g: u8, ty: u8| vec![0x00, 0x41, 0x07, 0x23, g, 0x11, ty, 0x00, 0x0B];
+        // 0: main_entry (keeps main_cb via TableIndexSleb and calls main_dispatch + all split points)
+        let (mut mb, mut mlr) = (vec![0x00, 0x41], Vec::new());
+        mlr.push((1, mb.len(), 1, None)); mb.extend_from_slice(&encode_sleb128_i32_padded5(1)); mb.push(0x1A);
+        if leak == Leak::MainReadG1 { mb.extend_from_slice(&[0x23, g1, 0x1A]); }
+        if leak == Leak::MainReadImport { mb.extend_from_slice(&[0x23, 0, 0x1A]); }
+        mb.extend_from_slice(&[0x41, 0x01, 0x10]); mlr.push((0, mb.len(), 3, None)); mb.extend_from_slice(&encode_uleb128_u32_padded5(3));
+        for f in 4..n_fn as u32 { mb.push(0x10); mlr.push((0, mb.len(), f, None)); mb.extend_from_slice(&encode_uleb128_u32_padded5(f)); }
+        mb.push(0x0B); push_typed_body(&mut code, &mut relocs, &mb, &mlr);
+        push_typed_body(&mut code, &mut relocs, &[0x00, 0x41, 1, 0x1A, 0x0B], &[]); // 1 main_cb
+        push_typed_body(&mut code, &mut relocs, &[0x00, 0x41, 2, 0x1A, 0x0B], &[]); // 2 shared_cb
+        push_typed_body(&mut code, &mut relocs, &[0x00, 0x41, 7, 0x20, 0, 0x11, 1, 0, 0x0B], &[]); // 3 main_dispatch
+        for _ in 0..2 { // 4 alpha, 5 beta: TableIndexSleb -> shared_cb (slot 2)
+            let mut b = vec![0x00, 0x41];
+            let o = b.len(); b.extend_from_slice(&encode_sleb128_i32_padded5(2)); b.extend_from_slice(&[0x1A, 0x0B]);
+            push_typed_body(&mut code, &mut relocs, &b, &[(1, o, 2, None)]);
+        }
+        for g in [g1, g2, g3, g4] { push_typed_body(&mut code, &mut relocs, &call_ind_g(g, 1), &[]); } // 6..=9
+        let mut vm = vec![0x00, 0x23, g1, 0x10]; // 10 gamma_via_main (no call_indirect in chunk)
+        let vo = vm.len(); vm.extend_from_slice(&encode_uleb128_u32_padded5(3)); vm.push(0x0B);
+        push_typed_body(&mut code, &mut relocs, &vm, &[(0, vo, 3, None)]);
+        let safe = |ty: u8| { // 11 delta_safe (ty 1), 13 delta_dup_ty (ty 3 alias)
+            let mut b = vec![0x00, 0x23, g_sp, 0x1A, 0x23, g_zero, 0x1A, 0x41, 7, 0x41];
+            let o = b.len(); b.extend_from_slice(&encode_sleb128_i32_padded5(1));
+            b.extend_from_slice(&[0x11, ty, 0x00, 0x0B]); (b, o)
+        };
+        let (db, doff) = safe(1); push_typed_body(&mut code, &mut relocs, &db, &[(1, doff, 1, None)]); // 11 delta_safe
+        push_typed_body(&mut code, &mut relocs, &[0x00, 0x41, 0, 0x41, 0, 0x41, 3, 0x11, 2, 0, 0x0B], &[]); // 12 eps_other_ty
+        let (d2b, d2o) = safe(3); push_typed_body(&mut code, &mut relocs, &d2b, &[(1, d2o, 1, None)]); // 13 delta_dup_ty
+        if has_imp { push_typed_body(&mut code, &mut relocs, &call_ind_g(0, 1), &[]); } // 14 gamma_imp
+        write_section(10, &code, &mut wasm);
+
+        let mut names = vec![
+            (0, "main_entry"), (1, "main_cb"), (2, "shared_cb"), (3, "main_dispatch"),
+            (4, "s_alpha"), (5, "s_beta"), (6, "s_gconst"), (7, "s_gchain"), (8, "s_gext"),
+            (9, "s_gmut"), (10, "s_gmain"), (11, "s_delta"), (12, "s_eps"), (13, "s_ddup"),
+        ];
+        let mut splits = String::from(
+            "s_alpha\talpha\ns_beta\tbeta\ns_gconst\tgconst\ns_gchain\tgchain\ns_gext\tgext\n             s_gmut\tgmut\ns_gmain\tgmain\ns_delta\tdelta\ns_eps\teps\ns_ddup\tddup\n",
+        );
+        if has_imp { names.push((14, "s_gimp")); splits.push_str("s_gimp\tgimp\n"); }
+        push_reloc_linking(&mut wasm, &names, &[], code_ord, &relocs, &splits);
+        Validator::new().validate_all(&wasm).expect("valid global-indirect fixture");
+        split_wasm_bytes(&wasm, true).expect("split global-indirect fixture")
+    };
+
+    let has = |out: &crate::split::SplitOutput, name: &str| {
+        out.manifest.chunks.iter().find(|c| c.name == name).expect("chunk").imports.iter().any(|m| m == "shared")
+    };
+    let none = run(Leak::None);
+    for c in ["alpha", "beta", "gconst", "gchain", "gext", "gmut", "gmain"] { assert!(has(&none, c), "none: {c}"); }
+    for c in ["delta", "ddup", "eps"] { assert!(!has(&none, c), "none: {c}"); }
+
+    let imp = run(Leak::Import);
+    assert!(has(&imp, "gimp") && !has(&imp, "delta") && !has(&imp, "eps"));
+
+    for (label, leak) in [("export", Leak::ExportG1), ("main_read", Leak::MainReadG1), ("main_imp", Leak::MainReadImport)] {
+        let out = run(leak);
+        assert!(has(&out, "delta"), "{label}: delta");
+        assert!(has(&out, "ddup"), "{label}: dup type alias ddup");
+        assert!(!has(&out, "eps"), "{label}: unrelated ty eps");
+    }
+}

@@ -17,7 +17,7 @@ use crate::split::plan::{
 use crate::split::reloc::{
     LinkingSymbol, ParsedDataKind, ParsedElemItem, ParsedElementKind, ParsedFuncBody, ParsedModule,
 };
-use crate::split::shared_prune::demote_tiny_shared_leaves;
+use crate::split::shared_prune::{collect_shared_indirect_guard, demote_tiny_shared_leaves};
 
 pub(crate) const WBINDGEN_PLACEHOLDER_MODULE: &str = "__wbindgen_placeholder__";
 pub(crate) const WBINDGEN_DESCRIBE_IMPORT: &str = "__wbindgen_describe";
@@ -151,6 +151,9 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         table_type,
     )?;
 
+    let shared_indirect = collect_shared_indirect_guard(
+        module, &main_funcs, &main.defined_globals, &func_slots, &shared_funcs, &existing_slots, table_type.table64,
+    )?;
     let mut active_table_slots = bucket_chunk_table_slots(
         chunk_reach.len(), module.num_imported_funcs, &wbg, &func_slots, &existing_slots, &dispatch_slots,
     );
@@ -158,6 +161,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
     let shared_ctx = ChunkBuildCtx {
         module,
         wbg: &wbg,
+        shared_indirect: &shared_indirect,
         all_table_slots: &all_table_slots,
         func_slots: &func_slots,
         data_slots: &data_slots,

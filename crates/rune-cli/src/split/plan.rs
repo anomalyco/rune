@@ -20,6 +20,7 @@ use crate::split::dense::{DenseBitSet, DenseMap, SlotMap, check_dense_index, che
 use crate::split::graph::{Owner, OwnerSlot, WbindgenDescriptors, func_slot};
 use crate::split::names::DenseNames;
 use crate::split::reloc::{LinkingSymbol, ParsedDataKind, ParsedModule, ParsedTable};
+use crate::split::shared_prune::SharedIndirectGuard;
 
 pub(super) const SPLIT_GUARD_PREFIX: &str = "__rune_split_guard_";
 
@@ -112,6 +113,7 @@ pub(crate) struct ExportMaps {
 pub(super) struct ChunkBuildCtx<'a> {
     pub module: &'a ParsedModule,
     pub wbg: &'a WbindgenDescriptors,
+    pub shared_indirect: &'a SharedIndirectGuard,
     pub all_table_slots: &'a Arc<DenseMap>,
     pub func_slots: &'a [OwnerSlot],
     pub data_slots: &'a [OwnerSlot],
@@ -588,10 +590,11 @@ pub(super) fn build_chunk_plan(
             insert_checked_globals(module, module.edges.used_globals(&body.used_globals), &mut needed_globals)?;
             for &callee in module.edges.direct_funcs(&body.direct_funcs) { record_callee(callee); }
             if owner_slot != OwnerSlot::Shared && !refs_shared_symbol {
-                // Explicit data/reloc edges suffice: any `Shared` table slot is reachable only
-                // through a chunk that already carries a relocation to `shared` (or transitively).
+                // Explicit data/reloc edges plus `shared_indirect` (for `Global` init values, which
+                // carry no `reloc.*` section under `--emit-relocs`) cover every `Shared` slot source.
                 refs_shared_symbol = module.edges.used_data(&body.used_data).iter()
-                    .any(|&d| ctx.data_slots.get(d as usize) == Some(&OwnerSlot::Shared));
+                    .any(|&d| ctx.data_slots.get(d as usize) == Some(&OwnerSlot::Shared))
+                    || ctx.shared_indirect.body_matches(module, body);
                 if refs_shared_symbol { continue; }
                 for reloc in &body.relocs {
                     if !matches!(

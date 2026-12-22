@@ -6,10 +6,15 @@
 //! callers, and `1..=3` distinct calling chunks) directly into those chunks drops that bridge
 //! overhead and lets leaf-only chunks load without fetching `shared.wasm`.
 
-use wasmparser::{ExternalKind, RelocationType};
+use std::collections::BTreeMap;
+use std::ops::Range;
 
-use crate::split::dense::DenseBitSet;
+use wasmparser::{BinaryReader, ExternalKind, Operator, OperatorsReader, RelocationType, ValType};
+
+use crate::CliError;
+use crate::split::dense::{DenseBitSet, SlotMap, check_dense_index};
 use crate::split::graph::{OwnerSlot, func_slot};
+use crate::split::plan::SPLIT_GUARD_PREFIX;
 use crate::split::reloc::{BodyReloc, LinkingSymbol, ParsedElemItem, ParsedFuncBody, ParsedModule};
 
 const MAX_DEMOTE_BODY_BYTES: usize = 32;
@@ -261,4 +266,252 @@ fn record_chunk_refs(
             if is_direct_call_reloc(module, body, r) { callers[rank].add_chunk(chunk_idx); } else { callers[rank].pin(); }
         }
     }
+}
+
+/// Sound fallback for `call_indirect` targets sourced through WebAssembly globals.
+///
+/// LLVM `--emit-relocs` attaches `TableIndex*` relocations only to `CODE` and `DATA`, not to the
+/// `Global` section, and `ParsedGlobal::init_funcs` tracks only `ref.func`. An `i32` global
+/// initialized to a `Shared` active `Table(0)` slot (or an imported / unresolved-const global)
+/// could therefore hand a `Shared` slot index to a chunk with no `CODE`/`DATA` relocation to
+/// `shared`. Normal globals such as `__stack_pointer` sit outside `Table(0)` and leave both sets
+/// empty.
+#[derive(Default)]
+pub(super) struct SharedIndirectGuard {
+    /// `FuncType` indices (including structurally identical aliases) of `Shared` active `Table(0)`
+    /// slots reachable via `main`-read or exported globals.
+    main_leaked_types: DenseBitSet,
+    /// Globals whose initial value matches a `Shared` active `Table(0)` slot or has unknown index
+    /// provenance (imported or unresolvable const initializer) while `shared` owns a table slot.
+    shared_or_unknown_globals: DenseBitSet,
+}
+
+impl SharedIndirectGuard {
+    #[inline]
+    pub(super) fn body_matches(&self, module: &ParsedModule, body: &ParsedFuncBody) -> bool {
+        if self.main_leaked_types.is_empty() && self.shared_or_unknown_globals.is_empty() {
+            return false;
+        }
+        if !self.main_leaked_types.is_empty()
+            && module
+                .edges
+                .indirect_call_types(&body.indirect_call_types)
+                .iter()
+                .any(|&ty| self.main_leaked_types.contains(ty))
+        {
+            return true;
+        }
+        if self.shared_or_unknown_globals.is_empty() {
+            return false;
+        }
+        module
+            .edges
+            .used_globals(&body.used_globals)
+            .iter()
+            .any(|&g| self.shared_or_unknown_globals.contains(g))
+            || body.relocs.iter().any(|r| {
+                reloc_global_target(module, r.entry.ty, r.entry.index)
+                    .is_some_and(|g| self.shared_or_unknown_globals.contains(g))
+            })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GlobalVal {
+    NonIndex,
+    Const(u32),
+    Unknown,
+}
+
+/// Computes the minimal [`SharedIndirectGuard`] covering `Table(0)` slots owned by `Shared` whose
+/// indices may originate from imported or defined WebAssembly globals without `CODE`/`DATA` relocs.
+pub(super) fn collect_shared_indirect_guard(
+    module: &ParsedModule,
+    main_funcs: &[u32],
+    main_defined_globals: &[u32],
+    func_slots: &[OwnerSlot],
+    shared_funcs: &[u32],
+    existing_slots: &SlotMap,
+    table64: bool,
+) -> Result<SharedIndirectGuard, CliError> {
+    let total_globals = module.num_imported_globals as usize + module.defined_globals.len();
+    if shared_funcs.is_empty() || total_globals == 0 {
+        return Ok(SharedIndirectGuard::default());
+    }
+    let has_index_global = module
+        .imported_globals
+        .iter()
+        .map(|(_, ty)| ty.content_type)
+        .chain(module.defined_globals.iter().map(|g| g.ty.content_type))
+        .any(|vt| is_table_index_val(vt, table64));
+    if !has_index_global {
+        return Ok(SharedIndirectGuard::default());
+    }
+
+    let imported_funcs = module.num_imported_funcs;
+    let mut shared_slot_types = BTreeMap::new();
+    let mut all_shared_types = DenseBitSet::with_capacity_bits(module.types.len());
+    for (slot, target_fn) in existing_slots.iter() {
+        if func_slot(imported_funcs, func_slots, target_fn) == OwnerSlot::Shared
+            && let Ok(ty_idx) = module.func_type_index(target_fn)
+        {
+            check_dense_index(ty_idx, module.types.len(), "function type")?;
+            shared_slot_types.insert(slot, ty_idx);
+            insert_equivalent_types(module, ty_idx, &mut all_shared_types);
+        }
+    }
+    if shared_slot_types.is_empty() {
+        return Ok(SharedIndirectGuard::default());
+    }
+
+    let mut values = Vec::with_capacity(total_globals);
+    for g in 0..module.num_imported_globals {
+        let val = match module.imported_global(g) {
+            Some((_, ty)) if !is_table_index_val(ty.content_type, table64) => GlobalVal::NonIndex,
+            _ => GlobalVal::Unknown,
+        };
+        values.push(val);
+    }
+    for g in &module.defined_globals {
+        let val = if !is_table_index_val(g.ty.content_type, table64) {
+            GlobalVal::NonIndex
+        } else if g.ty.content_type == ValType::I32 {
+            eval_global_i32(module, &g.init_expr_range, &values)
+        } else {
+            GlobalVal::Unknown
+        };
+        values.push(val);
+    }
+
+    let mut kept_globals = DenseBitSet::with_capacity_bits(total_globals);
+    for g in 0..module.num_imported_globals {
+        kept_globals.insert(g);
+    }
+    for &g in main_defined_globals {
+        if (g as usize) < total_globals {
+            kept_globals.insert(g);
+        }
+    }
+
+    let mut main_exposed = DenseBitSet::with_capacity_bits(total_globals);
+    for exp in &module.exports {
+        if exp.kind == ExternalKind::Global
+            && !exp.name.starts_with(SPLIT_GUARD_PREFIX)
+            && (exp.index as usize) < total_globals
+        {
+            main_exposed.insert(exp.index);
+        }
+    }
+    for (g_idx, name) in module.global_names.iter() {
+        if name == "__stack_pointer" && (g_idx as usize) < total_globals {
+            main_exposed.insert(g_idx);
+        }
+    }
+    for &f in main_funcs {
+        let Some(off) = module.defined_func_offset(f) else { continue };
+        let body = &module.bodies[off];
+        for &g in module.edges.used_globals(&body.used_globals) {
+            if (g as usize) < total_globals { main_exposed.insert(g); }
+        }
+        for r in &body.relocs {
+            if let Some(g) = reloc_global_target(module, r.entry.ty, r.entry.index)
+                && (g as usize) < total_globals
+            {
+                main_exposed.insert(g);
+            }
+        }
+    }
+
+    let mut guard = SharedIndirectGuard {
+        main_leaked_types: DenseBitSet::with_capacity_bits(module.types.len()),
+        shared_or_unknown_globals: DenseBitSet::with_capacity_bits(total_globals),
+    };
+    for (idx, &val) in values.iter().enumerate() {
+        let g = idx as u32;
+        if !kept_globals.contains(g) {
+            continue;
+        }
+        match val {
+            GlobalVal::NonIndex => {}
+            GlobalVal::Const(slot) => {
+                if let Some(&ty_idx) = shared_slot_types.get(&slot) {
+                    guard.shared_or_unknown_globals.insert(g);
+                    if main_exposed.contains(g) {
+                        insert_equivalent_types(module, ty_idx, &mut guard.main_leaked_types);
+                    }
+                }
+            }
+            GlobalVal::Unknown => {
+                guard.shared_or_unknown_globals.insert(g);
+                if main_exposed.contains(g) {
+                    guard.main_leaked_types.union_with(&all_shared_types);
+                }
+            }
+        }
+    }
+    Ok(guard)
+}
+
+#[inline]
+fn is_table_index_val(vt: ValType, table64: bool) -> bool {
+    vt == ValType::I32 || (table64 && vt == ValType::I64)
+}
+
+#[inline]
+fn reloc_global_target(module: &ParsedModule, ty: RelocationType, sym_idx: u32) -> Option<u32> {
+    if !matches!(ty, RelocationType::GlobalIndexLeb | RelocationType::GlobalIndexI32) {
+        return None;
+    }
+    match module.linking.symbols.get(sym_idx as usize) {
+        Some(LinkingSymbol::Global { index, .. }) => Some(*index),
+        _ => None,
+    }
+}
+
+fn insert_equivalent_types(module: &ParsedModule, ty_idx: u32, out: &mut DenseBitSet) {
+    if !out.insert(ty_idx) {
+        return;
+    }
+    let Some(target) = module.types.get(ty_idx as usize) else { return };
+    for (idx, ty) in module.types.iter().enumerate() {
+        if ty == target {
+            out.insert(idx as u32);
+        }
+    }
+}
+
+fn eval_global_i32(module: &ParsedModule, range: &Range<usize>, values: &[GlobalVal]) -> GlobalVal {
+    if range.start > range.end || range.end > module.raw.len() {
+        return GlobalVal::Unknown;
+    }
+    let mut stack: Vec<i32> = Vec::with_capacity(4);
+    for op in OperatorsReader::new(BinaryReader::new(&module.raw[range.clone()], range.start)) {
+        match op {
+            Ok(Operator::I32Const { value }) => stack.push(value),
+            Ok(Operator::GlobalGet { global_index }) => {
+                let is_mut = global_index
+                    .checked_sub(module.num_imported_globals)
+                    .and_then(|d| module.defined_globals.get(d as usize))
+                    .is_some_and(|g| g.ty.mutable);
+                match values.get(global_index as usize) {
+                    Some(&GlobalVal::Const(v)) if !is_mut => stack.push(v as i32),
+                    _ => return GlobalVal::Unknown,
+                }
+            }
+            Ok(op @ (Operator::I32Add | Operator::I32Sub | Operator::I32Mul)) => {
+                let (Some(rhs), Some(lhs)) = (stack.pop(), stack.pop()) else {
+                    return GlobalVal::Unknown;
+                };
+                stack.push(match op {
+                    Operator::I32Add => lhs.wrapping_add(rhs),
+                    Operator::I32Sub => lhs.wrapping_sub(rhs),
+                    Operator::I32Mul => lhs.wrapping_mul(rhs),
+                    _ => unreachable!(),
+                });
+            }
+            Ok(Operator::End) => break,
+            _ => return GlobalVal::Unknown,
+        }
+    }
+    if stack.len() == 1 { GlobalVal::Const(stack[0] as u32) } else { GlobalVal::Unknown }
 }
