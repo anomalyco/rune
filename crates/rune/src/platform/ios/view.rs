@@ -110,6 +110,7 @@ struct ViewCell {
     context_menu_host: RefCell<context_menu::ContextMenuHost>,
     drag_drop_host: RefCell<drag_drop::DragDropHost>,
     large_content_host: RefCell<large_content::LargeContentHost>,
+    empty_input_view: RefCell<Option<Retained<AnyObject>>>,
 }
 
 const STATE_IVAR: &std::ffi::CStr = c"_runeState";
@@ -439,6 +440,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
         context_menu_host: RefCell::new(context_menu_host),
         drag_drop_host: RefCell::new(drag_drop_host),
         large_content_host: RefCell::new(large_content_host),
+        empty_input_view: RefCell::new(None),
     }));
     // SAFETY: `view` is the freshly initialized `RuneView`; `set_cell_ptr` writes `_runeState`
     // through `Ivar::load_ptr` without forming `&mut AnyObject` while `WakeSlot` and observers

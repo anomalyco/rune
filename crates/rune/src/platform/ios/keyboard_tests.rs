@@ -3,6 +3,7 @@ use crate::KeyboardCurve;
 use super::keyboard::{
     KeyboardNotification, curve_from_uikit_raw, keyboard_inset_from_rects,
     keyboard_notification_from_rects, objc_type_is_cgrect, sanitize_animation_duration,
+    should_use_empty_input_view,
 };
 use super::machine::{Effect, Event, State, step};
 use super::text::session::{SessionEffect, SessionManager, sample_runtime};
@@ -341,4 +342,18 @@ fn session_manager_dismiss_active_resigns_once_and_reopens_on_field_tap() {
         .effects
         .iter()
         .any(|e| matches!(e, SessionEffect::ReopenResponder { id: reopened } if *reopened == id)));
+}
+
+#[test]
+fn rune_view_empty_input_view_only_when_live_first_responder() {
+    // Non-editable selection / idle RuneView: RuneView itself is first responder -> return empty
+    // zero-sized UIView so iOS 26+ edit-menu overflow ("›") does not raise the software keyboard.
+    assert!(should_use_empty_input_view(true, true));
+    // Editable text field (`RuneTextInput`) or hosted native subview is first responder: UIKit
+    // walks `inputView` up to `RuneView`, which must delegate to `super` (nil) so the system
+    // keyboard still opens.
+    assert!(!should_use_empty_input_view(false, true));
+    // Tearing down or uninitialized RuneView never allocates or caches an empty input view.
+    assert!(!should_use_empty_input_view(true, false));
+    assert!(!should_use_empty_input_view(false, false));
 }

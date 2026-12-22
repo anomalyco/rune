@@ -7,14 +7,15 @@ use std::ptr;
 use std::sync::OnceLock;
 
 use rune_objc::{
-    AnyObject, BOOL, CGFloat, CGPoint, Class, Retained, Sel, lookup_class, msg_send,
-    msg_send_super, objc_bool, sel,
+    AnyObject, BOOL, CGFloat, CGPoint, CGRect, Class, Retained, Sel, from_objc_bool, lookup_class,
+    msg_send, msg_send_super, objc_bool, sel,
 };
 
 #[cfg(feature = "accessibility")]
 use crate::platform::ios::accessibility;
 use crate::platform::ios::edit_actions;
 use crate::platform::ios::host::objc::{add_class_method, add_method, responds_to, rune_subclass};
+use crate::platform::ios::keyboard;
 use crate::platform::ios::links;
 use crate::platform::ios::machine::Event;
 use crate::platform::ios::presses;
@@ -22,7 +23,8 @@ use crate::platform::ios::text::undo;
 use crate::platform::ios::touch;
 
 use super::{
-    STATE_IVAR, cell_ptr, retain_live_view, selection, set_cell_ptr, step, step_view_retained, tint,
+    STATE_IVAR, ViewCell, cell_ptr, retain_live_view, selection, set_cell_ptr, step,
+    step_view_retained, tint,
 };
 
 mod display;
@@ -45,6 +47,7 @@ pub(super) fn rune_view_class() -> &'static Class {
             add_method!(builder, sel!(touchesMoved:withEvent:), c"v@:@@", touches_moved => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject));
             add_method!(builder, sel!(touchesEnded:withEvent:), c"v@:@@", touches_ended => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject));
             add_method!(builder, sel!(touchesCancelled:withEvent:), c"v@:@@", touches_cancelled => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject));
+            add_method!(builder, sel!(inputView), c"@@:", input_view => extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject);
             presses::register_methods(builder);
             edit_actions::register_methods(builder);
             #[cfg(feature = "desktop-shell")]
@@ -187,6 +190,83 @@ extern "C-unwind" fn touches_cancelled(
 ) {
     // SAFETY: UIKit delivers `touchesCancelled:withEvent:` on the main thread with a live `NSSet`.
     unsafe { forward_touches(this, touches) };
+}
+
+/// Releases the cached zero-sized empty `UIView` returned from `-inputView` during teardown.
+pub(super) fn clear_empty_input_view(cell: &ViewCell) {
+    let stale = cell
+        .empty_input_view
+        .try_borrow_mut()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    drop(stale);
+}
+
+unsafe fn super_input_view(this: *mut AnyObject) -> *mut AnyObject {
+    // SAFETY: `this` is a live `RuneView` subclassing `UIView` on UIKit's main thread.
+    unsafe {
+        if let Some(superclass) = lookup_class(c"UIView") {
+            msg_send_super![this, superclass, inputView]
+        } else {
+            ptr::null_mut()
+        }
+    }
+}
+
+unsafe fn alloc_empty_input_view() -> Option<Retained<AnyObject>> {
+    let cls = lookup_class(c"UIView")?;
+    let frame = CGRect::default();
+    // SAFETY: `UIView.alloc.initWithFrame:` runs on UIKit's main thread and returns a +1 owned
+    // zero-sized `UIView *` (or nil).
+    unsafe {
+        let alloc: *mut AnyObject = msg_send![cls, alloc];
+        if alloc.is_null() {
+            return None;
+        }
+        let raw: *mut AnyObject = msg_send![alloc, initWithFrame: frame];
+        Retained::from_retained(raw)
+    }
+}
+
+extern "C-unwind" fn input_view(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if this.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `isFirstResponder` is a standard read-only main-thread `UIResponder` query on a
+        // live `RuneView`.
+        let is_first_raw: BOOL = unsafe { msg_send![this, isFirstResponder] };
+        let is_first = from_objc_bool(is_first_raw);
+        // SAFETY: `this` is a non-null `RuneView` on UIKit's main thread.
+        let cell = unsafe { cell_ptr(&*this) };
+        let is_alive = !cell.is_null() && {
+            // SAFETY: `cell` is non-null and stays live while `this` is alive on the main thread.
+            unsafe { (*cell).slot.is_alive() }
+        };
+        if !keyboard::should_use_empty_input_view(is_first, is_alive) {
+            // SAFETY: `this` is a live `RuneView` subclassing `UIView` on UIKit's main thread.
+            return unsafe { super_input_view(this) };
+        }
+        // SAFETY: `cell` is non-null and stays live while `this` is alive on the main thread.
+        if let Ok(guard) = unsafe { (*cell).empty_input_view.try_borrow() }
+            && let Some(cached) = guard.as_ref()
+        {
+            return Retained::autorelease(Retained::clone(cached));
+        }
+        // Allocate outside any `RefCell` borrow so reentrant UIKit calls cannot double-borrow.
+        // SAFETY: main-thread `UIView` allocation with no `RefCell` borrows held.
+        let Some(fresh) = (unsafe { alloc_empty_input_view() }) else {
+            // SAFETY: `this` is a live `RuneView` subclassing `UIView` on UIKit's main thread.
+            return unsafe { super_input_view(this) };
+        };
+        // SAFETY: `cell` stays live while `this` is alive on the main thread.
+        if let Ok(mut guard) = unsafe { (*cell).empty_input_view.try_borrow_mut() } {
+            let stored = guard.get_or_insert_with(|| Retained::clone(&fresh));
+            return Retained::autorelease(Retained::clone(stored));
+        }
+        Retained::autorelease(fresh)
+    }))
+    .unwrap_or(ptr::null_mut())
 }
 
 extern "C-unwind" fn handle_open_url(
