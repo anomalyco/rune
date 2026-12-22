@@ -1,22 +1,25 @@
 //! Outlined cold and slow-path helpers for `glyphs::paint_text_glyphs`.
 
+use std::collections::BinaryHeap;
 use std::ops::Range;
 use std::rc::Rc;
 
+use rune_core::Color;
 use rune_motion::{NodeId, Scene};
 
+use super::super::field::byte_in_selected_ink_indexed;
 use super::super::opening::{self, Opening};
 use crate::el::TextSpec;
 use crate::render::Instance;
 use crate::runtime::motion::reveal_phase::Fade;
 use crate::runtime::motion::tracks::wrap_glide::WrapGlide;
 use crate::runtime::paint::blend::premul;
-use crate::runtime::paint::paint_ext::{PaintContentTextFieldCoreExt, PaintSlotExt};
+use crate::runtime::paint::paint_ext::PaintSlotExt;
 use crate::runtime::paint::quads::{self, GlideKey, QuadMeta};
 use crate::runtime::paint::state::{PaintState, TextLeaf};
 use crate::runtime::selection::links::LinkFx;
 use crate::runtime::types::TreeState;
-use crate::runtime::{Node, RuntimeCore};
+use crate::runtime::{Elision, Node};
 use crate::text::{
     BrokenParagraph, GlyphQuad, LayoutId, MAX_OVERFLOW_PAGES, PaintedDeco, Piece, RunLayout,
     TabularGlyphs, TextFlow, TextSystem,
@@ -192,10 +195,193 @@ pub(super) fn advance_fragment(
     }
 }
 
+/// Maximum non-empty entries scanned inline (zero heap allocation) before spilling to a sorted,
+/// disjoint, adjacent-coalesced table for `O(log N)` binary search.
+pub(crate) const FLAT_LINEAR_MAX: usize = 8;
+
+/// Step-function mapping half-open byte intervals `[start, end)` to `Copy` values.
+///
+/// Holds up to [`FLAT_LINEAR_MAX`] non-empty entries inline with zero heap allocation. Larger
+/// inputs flatten once (`O(N)` when already sorted and disjoint; `O(N log N)` sweep-line
+/// otherwise) and answer point lookups in `O(log N)` via `partition_point`. Defined here (rather
+/// than under `build::snapshot`) so live glyph painting can share it even when snapshot features
+/// are disabled.
+#[derive(Clone, Debug)]
+pub(crate) enum FlatByteMap<T> {
+    Empty,
+    Inline { entries: [(usize, usize, T); FLAT_LINEAR_MAX], len: u8, first_wins: bool },
+    Sorted(Vec<(usize, usize, T)>),
+}
+
+impl<T> Default for FlatByteMap<T> {
+    #[inline]
+    fn default() -> Self {
+        Self::Empty
+    }
+}
+
+impl<T: Copy + PartialEq> FlatByteMap<T> {
+    /// Builds a last-wins interval map (matching `iter().rev().find_map`), skipping `start >= end`.
+    #[inline]
+    pub(crate) fn from_last_wins(iter: impl IntoIterator<Item = (usize, usize, T)>) -> Self {
+        Self::build(iter, false)
+    }
+
+    /// Builds a first-wins interval map (matching `iter().find_map`), skipping `start >= end`.
+    #[cfg_attr(
+        not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn from_first_wins(iter: impl IntoIterator<Item = (usize, usize, T)>) -> Self {
+        Self::build(iter, true)
+    }
+
+    fn build(iter: impl IntoIterator<Item = (usize, usize, T)>, first_wins: bool) -> Self {
+        let mut iter = iter.into_iter().filter(|&(a, b, _)| a < b);
+        let Some(first) = iter.next() else {
+            return Self::Empty;
+        };
+        let mut inline = [first; FLAT_LINEAR_MAX];
+        let mut len = 1usize;
+        let mut sorted_disjoint = true;
+        let mut prev_end = first.1;
+        while let Some(item) = iter.next() {
+            if item.0 < prev_end {
+                sorted_disjoint = false;
+            } else {
+                prev_end = item.1;
+            }
+            if len < FLAT_LINEAR_MAX {
+                inline[len] = item;
+                len += 1;
+            } else {
+                let mut raw = Vec::with_capacity(iter.size_hint().0.saturating_add(FLAT_LINEAR_MAX + 1));
+                raw.extend_from_slice(&inline);
+                raw.push(item);
+                for rest in iter {
+                    if rest.0 < prev_end {
+                        sorted_disjoint = false;
+                    } else {
+                        prev_end = rest.1;
+                    }
+                    raw.push(rest);
+                }
+                return Self::Sorted(finalize_flat_entries(raw, sorted_disjoint, first_wins));
+            }
+        }
+        Self::Inline { entries: inline, len: len as u8, first_wins }
+    }
+
+    /// Returns the winning value covering `byte`, if any.
+    #[inline]
+    pub(crate) fn get(&self, byte: usize) -> Option<T> {
+        match self {
+            Self::Empty => None,
+            Self::Inline { entries, len, first_wins } => {
+                let slice = &entries[..usize::from(*len)];
+                if *first_wins {
+                    slice.iter().find_map(|&(a, b, v)| (a..b).contains(&byte).then_some(v))
+                } else {
+                    slice.iter().rev().find_map(|&(a, b, v)| (a..b).contains(&byte).then_some(v))
+                }
+            }
+            Self::Sorted(entries) => {
+                let idx = entries.partition_point(|&(_, b, _)| b <= byte);
+                entries.get(idx).filter(|&&(a, _, _)| a <= byte).map(|&(_, _, v)| v)
+            }
+        }
+    }
+
+    /// Whether any non-empty interval covers `byte`.
+    #[inline]
+    pub(crate) fn contains(&self, byte: usize) -> bool {
+        self.get(byte).is_some()
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn finalize_flat_entries<T: Copy + PartialEq>(
+    mut raw: Vec<(usize, usize, T)>,
+    sorted_disjoint: bool,
+    first_wins: bool,
+) -> Vec<(usize, usize, T)> {
+    if sorted_disjoint {
+        let mut write = 0usize;
+        for read in 0..raw.len() {
+            let item = raw[read];
+            if write > 0 && raw[write - 1].1 == item.0 && raw[write - 1].2 == item.2 {
+                raw[write - 1].1 = item.1;
+            } else {
+                raw[write] = item;
+                write += 1;
+            }
+        }
+        raw.truncate(write);
+        return raw;
+    }
+    let mut coords = Vec::with_capacity(raw.len().saturating_mul(2));
+    let mut order = Vec::with_capacity(raw.len());
+    for (idx, &(a, b, _)) in raw.iter().enumerate() {
+        coords.push(a);
+        coords.push(b);
+        order.push(idx);
+    }
+    rune_core::sort::sort_usize(&mut coords);
+    coords.dedup();
+    rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| raw[a].0 < raw[b].0);
+    // Max-heap keyed by unique priority (`idx` for last-wins, `usize::MAX - idx` for first-wins);
+    // intervals whose `end <= a` are evicted lazily when they surface at the top.
+    let mut active: BinaryHeap<(usize, usize)> = BinaryHeap::new();
+    let mut out: Vec<(usize, usize, T)> = Vec::with_capacity(coords.len().saturating_sub(1));
+    let mut next = 0usize;
+    for w in coords.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        while next < order.len() && raw[order[next]].0 <= a {
+            let idx = order[next];
+            let prio = if first_wins { usize::MAX - idx } else { idx };
+            active.push((prio, idx));
+            next += 1;
+        }
+        while active.peek().is_some_and(|&(_, idx)| raw[idx].1 <= a) {
+            active.pop();
+        }
+        if let Some(&(_, idx)) = active.peek() {
+            let val = raw[idx].2;
+            if let Some(last) = out.last_mut() && last.1 == a && last.2 == val {
+                last.1 = b;
+            } else {
+                out.push((a, b, val));
+            }
+        }
+    }
+    out
+}
+
+/// Pre-indexes elision-mapped foreground highlight colours once per text node (last-wins,
+/// skipping highlights without `fg` or with empty mapped ranges).
+#[inline]
+pub(crate) fn index_highlight_fg(
+    highlights: &[crate::text::TextHighlight],
+    elided: Option<Elision>,
+) -> FlatByteMap<Color> {
+    FlatByteMap::from_last_wins(highlights.iter().filter_map(|h| {
+        let fg = h.fg?;
+        let (a, b) = elided.map_or(
+            (h.start as usize, h.end as usize),
+            |e| e.mark(h.start as usize, h.end as usize, false),
+        );
+        (a < b).then_some((a, b, fg))
+    }))
+}
+
 pub(super) struct ByteGlyphCtx<'a> {
-    pub(super) node: &'a Node, pub(super) spec: &'a TextSpec, pub(super) piece: &'a Piece<'a>,
+    pub(super) node: &'a Node, pub(super) piece: &'a Piece<'a>,
     pub(super) link_fx: &'a LinkFx, pub(super) scene: &'a Scene, pub(super) piece_reveal: Option<Fade<'a>>,
-    pub(super) selected_ink: Option<(usize, usize, [f32; 4])>, pub(super) has_hl_fg: bool,
+    pub(super) selected_ink: Option<(usize, usize, [f32; 4])>,
+    pub(super) secondary_sel: &'a FlatByteMap<()>,
+    pub(super) hl_fg: &'a FlatByteMap<Color>,
     pub(super) o: f32, pub(super) srgb: bool,
 }
 
@@ -204,14 +390,13 @@ pub(super) fn resolve_byte_glyph(
     q_byte: u32, ctx: &ByteGlyphCtx<'_>, override_color: &mut Option<[f32; 4]>, custom_override: &mut bool,
 ) -> Option<f32> {
     let cbyte = ctx.piece.content(q_byte as usize);
-    if let Some((a, b, c)) = ctx.selected_ink && RuntimeCore::byte_in_selected_ink(ctx.node, (a, b), cbyte) {
+    if let Some((a, b, c)) = ctx.selected_ink
+        && byte_in_selected_ink_indexed((a, b), ctx.secondary_sel, cbyte)
+    {
         *override_color = Some(c);
         *custom_override = true;
     }
-    if ctx.has_hl_fg && let Some(c) = ctx.spec.cold.highlights.iter().rev().find_map(|h| {
-        let (a, b) = ctx.node.elided.map_or((h.start as usize, h.end as usize), |e| e.mark(h.start as usize, h.end as usize, false));
-        (a..b).contains(&cbyte).then_some(h.fg).flatten()
-    }) {
+    if let Some(c) = ctx.hl_fg.get(cbyte) {
         *override_color = Some(premul(c, ctx.o, ctx.srgb));
         *custom_override = true;
     }

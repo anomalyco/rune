@@ -5,7 +5,7 @@ use crate::runtime::paint::paint_ext::*;
 use super::*;
 use crate::runtime::paint::content::clip::band_line_range;
 
-mod cold;
+pub(crate) mod cold;
 
 /// Maximum visual lines eligible for whole-piece `TextQuads` caching so scrolling a partially
 /// clipped block keeps a stable cache key as `vis_lines` shifts line by line.
@@ -74,6 +74,10 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
         let mut all_pretagged = can_pretag;
         let color_spans = spec.spans.as_color_spans();
         let color_spans_disjoint = spec.spans.proof().is_sorted_disjoint();
+        let empty_hl_fg: cold::FlatByteMap<Color> = cold::FlatByteMap::Empty;
+        let empty_secondary_sel: cold::FlatByteMap<()> = cold::FlatByteMap::Empty;
+        let mut hl_fg_idx: Option<cold::FlatByteMap<Color>> = None;
+        let mut secondary_sel_idx: Option<cold::FlatByteMap<()>> = None;
         for piece in flow.pieces_in(leaf.rows.start, leaf.rows.end) {
             let layout = piece.layout;
             let origin = [rest_origin[0] + piece.x * tk, rest_origin[1] + piece.y * tk];
@@ -307,6 +311,24 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
             let base_exp = if !lands && !self.paint.glyph_scratch.is_empty() { self.text.coverage_exponent(base) } else { 1.0 };
             let mut cached_ink: (u32, Option<[f32; 4]>, f32) = (0, None, base_exp);
             let glyphs = if lands { &[][..] } else { &self.paint.glyph_scratch[..] };
+            let byte_ctx = if bytes && !cacheable && !glyphs.is_empty() {
+                let secondary_sel: &cold::FlatByteMap<()> = if selected_ink.is_some() {
+                    secondary_sel_idx.get_or_insert_with(|| super::field::index_secondary_selected_ink(n))
+                } else {
+                    &empty_secondary_sel
+                };
+                let hl_fg: &cold::FlatByteMap<Color> = if has_hl_fg {
+                    hl_fg_idx.get_or_insert_with(|| cold::index_highlight_fg(&spec.cold.highlights, n.elided))
+                } else {
+                    &empty_hl_fg
+                };
+                Some(cold::ByteGlyphCtx {
+                    node: n, piece: &piece, link_fx, scene: &self.scene, piece_reveal,
+                    selected_ink, secondary_sel, hl_fg, o, srgb,
+                })
+            } else {
+                None
+            };
             let mut frag = cold::FragmentState::new();
             for index in 0..glyphs.len() {
                 if (growing || opening.is_some()) && index == frag.next {
@@ -373,12 +395,8 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                     (None, base_exp)
                 };
                 let mut custom_override = false;
-                let reveal_a = if bytes {
-                    let ctx = cold::ByteGlyphCtx {
-                        node: n, spec, piece: &piece, link_fx, scene: &self.scene,
-                        piece_reveal, selected_ink, has_hl_fg, o, srgb,
-                    };
-                    let Some(a) = cold::resolve_byte_glyph(q.byte, &ctx, &mut override_color, &mut custom_override) else { continue };
+                let reveal_a = if let Some(ctx) = &byte_ctx {
+                    let Some(a) = cold::resolve_byte_glyph(q.byte, ctx, &mut override_color, &mut custom_override) else { continue };
                     a
                 } else {
                     1.0
