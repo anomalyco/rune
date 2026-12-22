@@ -103,7 +103,7 @@ impl PaintProbeCoreExt for RuntimeCore {
             bounds: g_bounds,
             origins: std::sync::Arc::from(g_origins),
         });
-        let n_nodes = self.tree.nodes.len();
+        let n_nodes = self.tree.live_len();
         let probes = self.paint.pixel_probes_or_insert();
         if probes.len() < n_nodes {
             probes.resize(n_nodes, None);
@@ -509,7 +509,7 @@ impl PaintProbeCoreExt for RuntimeCore {
                         }
                     }
                 } else {
-                    for j in 0..self.tree.nodes.len() {
+                    for j in 0..self.tree.live_len() {
                         if j == i || self.subtree_exiting(j) {
                             continue;
                         }

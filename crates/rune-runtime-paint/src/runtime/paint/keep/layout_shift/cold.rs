@@ -25,7 +25,7 @@ pub(super) struct EntSnapCtx {
 }
 
 pub(super) struct MutColdEnv<'a> {
-    pub(super) nodes: &'a [Node], pub(super) geom: types::NodeGeom<'a>, pub(super) scene: &'a rune_motion::Scene,
+    pub(super) tree: &'a types::TreeState, pub(super) geom: types::NodeGeom<'a>, pub(super) scene: &'a rune_motion::Scene,
     pub(super) inh_scratch: &'a [Inh], pub(super) inh_cold: &'a mut Vec<InhCold>,
     pub(super) prev_cold: &'a [InhCold], pub(super) sp: &'a shift::ShiftPlan,
 }
@@ -198,12 +198,12 @@ fn glide_by_x(rt: &RuntimeCore, n: &Node, p: &rune_motion::Presented, a: &GlideX
     (next_sp, gl)
 }
 
-#[cold] #[inline(never)] fn intern_cold(nodes: &[Node], inh_scratch: &[Inh], inh_cold: &mut Vec<InhCold>, idx: usize, val: &InhCold) -> u32 {
-    inh::store_inh_cold_in(inh_cold, nodes[idx].parent().map_or(0, |p| inh_scratch[p].cold), val, true)
+#[cold] #[inline(never)] fn intern_cold(tree: &types::TreeState, inh_scratch: &[Inh], inh_cold: &mut Vec<InhCold>, idx: usize, val: &InhCold) -> u32 {
+    inh::store_inh_cold_in(inh_cold, tree.node(idx).parent().map_or(0, |p| inh_scratch[p].cold), val, true)
 }
 
 #[cold] #[inline(never)] pub(super) fn mutate_node_cold(env: &mut MutColdEnv<'_>, node: &MutColdNode) -> u32 {
-    let (mut cold, n) = (node.old_cold.checked_sub(1).map_or(InhCold::DEFAULT, |c| env.prev_cold[c as usize]), &env.nodes[node.idx]);
+    let (mut cold, n) = (node.old_cold.checked_sub(1).map_or(InhCold::DEFAULT, |c| env.prev_cold[c as usize]), env.tree.node(node.idx));
     if node.has_hover || env.sp.group_rect_moved {
         let ent_gr = if node.d == 0 { env.sp.outer_group_rect } else { let pc = env.inh_scratch[n.parent().unwrap()].cold; if pc == 0 { inh::DEFAULT_GROUP_RECT } else { env.inh_cold[pc as usize - 1].group_rect } };
         cold.group_rect = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
@@ -218,42 +218,42 @@ fn glide_by_x(rt: &RuntimeCore, n: &Node, p: &rune_motion::Presented, a: &GlideX
         cold.snap_contain[0] = shift::shift_offset(cold.snap_contain[0], env.sp.ddx, node.s, node.pow2);
     }
     if node.sp_changed { cold.snap_parent = node.new_sp; }
-    intern_cold(env.nodes, env.inh_scratch, env.inh_cold, node.idx, &cold)
+    intern_cold(env.tree, env.inh_scratch, env.inh_cold, node.idx, &cold)
 }
 
-#[cold] #[inline(never)] fn store_clip_pair(nodes: &[Node], (inh_scratch, inh_clips, inh_cold): ClipTables<'_>, idx: usize, h: &mut Inh, parent_cid: u16, (c, pc): ([f32; 4], [f32; 4])) {
+#[cold] #[inline(never)] fn store_clip_pair(tree: &types::TreeState, (inh_scratch, inh_clips, inh_cold): ClipTables<'_>, idx: usize, h: &mut Inh, parent_cid: u16, (c, pc): ([f32; 4], [f32; 4])) {
     let has_spill = h.cold != 0 && inh_cold[h.cold as usize - 1].clip_spill.is_some();
     if !has_spill && let Some(cid) = inh::store_inh_clips_inline(inh_clips, parent_cid, c, pc) { h.clip_id = cid; return; }
     let mut cur_cold = if h.cold == 0 { InhCold::DEFAULT } else { inh_cold[h.cold as usize - 1] };
     h.clip_id = inh::store_inh_clips_into(inh_clips, parent_cid, c, pc, &mut cur_cold);
-    if has_spill || h.clip_id == inh::CLIP_OVERFLOW { h.cold = intern_cold(nodes, inh_scratch, inh_cold, idx, &cur_cold); }
+    if has_spill || h.clip_id == inh::CLIP_OVERFLOW { h.cold = intern_cold(tree, inh_scratch, inh_cold, idx, &cur_cold); }
 }
 
-#[cold] #[inline(never)] pub(super) fn patch_and_store_clips(nodes: &[Node], (inh_scratch, inh_clips, inh_cold): ClipTables<'_>, k: &PaintKeep, h: &mut Inh, (sp, old_h, new_drawn, s): (&shift::ShiftPlan, &Inh, [f32; 4], f32), (d, idx, parent_cid, has_clip, in_layer): (usize, usize, u16, bool, bool)) {
+#[cold] #[inline(never)] pub(super) fn patch_and_store_clips(tree: &types::TreeState, (inh_scratch, inh_clips, inh_cold): ClipTables<'_>, k: &PaintKeep, h: &mut Inh, (sp, old_h, new_drawn, s): (&shift::ShiftPlan, &Inh, [f32; 4], f32), (d, idx, parent_cid, has_clip, in_layer): (usize, usize, u16, bool, bool)) {
     let pair = if sp.mode == shift::ShiftMode::Visible {
         let (mut c, mut pc) = k.prev_inh_clips_of(old_h);
         patch_visible_clips_xy(&mut c, &mut pc, sp, has_clip, in_layer);
         (c, pc)
     } else {
-        let n = &nodes[idx];
+        let n = tree.node(idx);
         let (lc, mut pc) = if d == 0 { (sp.outer_clip, sp.outer_paint_clip) } else { inh::resolve_inh_clips(&inh_scratch[n.parent().unwrap()], inh_clips, inh_cold) };
         if let Some(axes) = if n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some() { Some(crate::el::ClipAxes::Both) } else { n.clip_axes() } {
             pc = axes.intersect(pc, [new_drawn[0] * s, new_drawn[1] * s, (new_drawn[0] + new_drawn[2]) * s, (new_drawn[1] + new_drawn[3]) * s]);
         }
         (intersect(lc, pc), pc)
     };
-    store_clip_pair(nodes, (inh_scratch, inh_clips, inh_cold), idx, h, parent_cid, pair);
+    store_clip_pair(tree, (inh_scratch, inh_clips, inh_cold), idx, h, parent_cid, pair);
 }
 
-#[cold] #[inline(never)] pub(super) fn remap_clip_id(nodes: &[Node], tables: ClipTables<'_>, prev_clips: &[([f32; 4], [f32; 4])], h: &mut Inh, (idx, parent_cid, old_cid): (usize, u16, u16), last_clip: &mut (u16, u16)) {
-    store_clip_pair(nodes, tables, idx, h, parent_cid, prev_clips[(old_cid - 1) as usize]);
+#[cold] #[inline(never)] pub(super) fn remap_clip_id(tree: &types::TreeState, tables: ClipTables<'_>, prev_clips: &[([f32; 4], [f32; 4])], h: &mut Inh, (idx, parent_cid, old_cid): (usize, u16, u16), last_clip: &mut (u16, u16)) {
+    store_clip_pair(tree, tables, idx, h, parent_cid, prev_clips[(old_cid - 1) as usize]);
     if h.clip_id != inh::CLIP_OVERFLOW { *last_clip = (old_cid, h.clip_id); }
 }
 
-#[cold] #[inline(never)] pub(super) fn slow_child_inh_keys(nodes: &[Node], (has_sticky, sticky_frame): (bool, &inh::StickyFrameTable), pixel_snap: &state::PixelSnapSlot, idx: usize, (cpinh, cp_cold, cp_clips): (&Inh, &InhCold, ([f32; 4], [f32; 4])), inh_mods: &[inh::InhMod], inh_base: &mut u64) -> u64 {
+#[cold] #[inline(never)] pub(super) fn slow_child_inh_keys(tree: &types::TreeState, (has_sticky, sticky_frame): (bool, &inh::StickyFrameTable), pixel_snap: &state::PixelSnapSlot, idx: usize, (cpinh, cp_cold, cp_clips): (&Inh, &InhCold, ([f32; 4], [f32; 4])), inh_mods: &[inh::InhMod], inh_base: &mut u64) -> u64 {
     let mut cold = *cp_cold;
     cold.first_fade = 1.0;
-    let (full, base) = inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap.or_init(), idx, cpinh, inh::resolve_inh_mod(cpinh, inh_mods), cp_clips, &cold, cold.is_default_sans_clip_spill());
+    let (full, base) = crate::runtime::paint::keep::scan::inh_keys_for_in(tree, has_sticky, sticky_frame, pixel_snap.or_init(), idx, cpinh, inh::resolve_inh_mod(cpinh, inh_mods), cp_clips, &cold, cold.is_default_sans_clip_spill());
     *inh_base = base;
     full
 }

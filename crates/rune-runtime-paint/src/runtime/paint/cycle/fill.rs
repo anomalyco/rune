@@ -261,7 +261,7 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
         if dup_or_multi {
             continue;
         }
-        let Some(&i) = rt.tree.node_index.get(&node_id) else {
+        let Some(i) = rt.tree.slot_of_id(node_id) else {
             continue;
         };
         if i == app_root
@@ -453,7 +453,7 @@ pub(super) fn apply_single(
     }
     if need_inval {
         invalidate_keep_chain(
-            &rt.tree.nodes,
+            &rt.tree,
             &mut rt.paint.keep.or_insert().recs,
             node,
             node + 1,

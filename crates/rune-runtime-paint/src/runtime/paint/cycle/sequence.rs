@@ -230,16 +230,16 @@ impl SequenceSlot {
         )),
         allow(dead_code)
     )]
-    pub(super) fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
+    pub(super) fn push_rewind_nodes(&self, tree: &crate::runtime::types::TreeState, out: &mut Vec<usize>) {
         if !self.has_rewind_target {
             return;
         }
-        let n = &nodes[self.node];
+        let n = tree.node(self.node);
         if n.key.is_some() || n.trace_name.is_some() {
             out.push(self.node);
         }
         for &(child, _, _, _) in &self.descendants {
-            let m = &nodes[child];
+            let m = tree.node(child);
             if m.key.is_some() || m.trace_name.is_some() {
                 out.push(child);
             }
@@ -354,7 +354,7 @@ pub(super) fn maybe_open_layer(
     {
         return;
     }
-    let end = super::super::slide::subtree_end(&rt.tree.nodes, info.node);
+    let end = super::super::slide::subtree_end(&rt.tree, info.node);
     let counts = layer_counts(&rt.paint, rt.surfaces.len());
     rt.paint.keep.or_insert().cycles.open_sequence = Some(OpenSequence {
         node: info.node,
@@ -376,7 +376,7 @@ pub(super) fn maybe_open_layer(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finish_layer(
     paint: &mut paint_state::PaintState,
-    nodes: &[Node],
+    tree: &crate::runtime::types::TreeState,
     instances: &[Instance],
     surfaces_len: usize,
     start: usize,
@@ -391,9 +391,9 @@ pub(super) fn finish_layer(
     if os.disqualified || layer_counts(paint, surfaces_len) != os.counts {
         return;
     }
-    let mut has_rewind_target = nodes[os.node].key.is_some() || nodes[os.node].trace_name.is_some();
+    let mut has_rewind_target = tree.node(os.node).key.is_some() || tree.node(os.node).trace_name.is_some();
     let mut descendants = Vec::with_capacity(os.end.saturating_sub(os.node + 1));
-    for (j, m) in nodes.iter().enumerate().take(os.end).skip(os.node + 1) {
+    for j in (os.node + 1)..os.end.min(tree.live_len()) { let m = tree.node(j);
         if m.looping.is_some()
             || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some())
             || m.vis_flags.raise()
@@ -482,7 +482,7 @@ pub(super) fn finish_layer(
     let rewind_exact = !has_rewind_target
         || (os.base_own == 1.0
             && descendants.iter().all(|&(j, op_scale, _, _)| {
-                !(nodes[j].key.is_some() || nodes[j].trace_name.is_some()) || op_scale == 1.0
+                !(tree.node(j).key.is_some() || tree.node(j).trace_name.is_some()) || op_scale == 1.0
             }));
     let cycles = &mut paint.keep.or_insert().cycles;
     cycles.has_keyed_cycle |= has_rewind_target;
@@ -535,7 +535,7 @@ pub(super) fn maybe_record_leaf(
         || n.vis.paint_alpha != 1.0
         || n.vis.slant != 0.0
         || n.vis.has_layer_affine()
-        || presented_press_scale_xy(&rt.scene, n, rt.tree.geom(&rt.commit.layout).target(&rt.tree.nodes, info.node)).is_some()
+        || presented_press_scale_xy(&rt.scene, n, rt.node_target(info.node)).is_some()
         || has_presented_3d(&rt.scene, n)
         || !n.vis.shadows.is_empty()
         || rt.motion.has_retreating_shadows(node_id)

@@ -546,7 +546,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
                     .is_none_or(|sr| (sr.flags & shift::HAS_LAYER) != 0)
                 || k.recs
                     .first()
-                    .is_none_or(|r| r.end as usize != self.tree.nodes.len()));
+                    .is_none_or(|r| r.end as usize != self.tree.live_len()));
         (prefix_len, suffix_len, prefix_has_layers)
     }
 
@@ -687,7 +687,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
     }
 
     fn enclosing_layer_bounds_for_instance(&self, inst_idx: usize) -> Option<(usize, usize)> {
-        let n = self.tree.nodes.len();
+        let n = self.tree.live_len();
         let k = self.paint.keep.or_init();
         let tree_order = self.paint.fast.get().is_some_and(|fast| fast.last_build_tree_order);
         if n == 0

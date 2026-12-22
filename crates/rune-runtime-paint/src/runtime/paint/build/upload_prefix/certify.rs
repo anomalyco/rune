@@ -32,7 +32,7 @@ pub(super) fn pass0_inst_end(rt: &RuntimeCore, n: usize, tree_order: bool) -> Op
 /// belong to the same frame, returning `None` when recording is off or layout is ambiguous.
 #[inline]
 pub(super) fn active_pass0_inst_end(rt: &RuntimeCore) -> Option<usize> {
-    let (k, n) = (rt.paint.keep.or_init(), rt.tree.nodes.len());
+    let (k, n) = (rt.paint.keep.or_init(), rt.tree.live_len());
     if !k.recording || n == 0 || k.recs.len() != n { return None; }
     let tree_order = rt.paint.fast.get().is_some_and(|fast| fast.last_build_tree_order);
     let base_len = rt.paint.present.as_deref().filter(|b| b.has_base_stream())
@@ -197,7 +197,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
             return spans::CertifiedUploadRanges::EMPTY;
         }
 
-        let n = self.tree.nodes.len();
+        let n = self.tree.live_len();
         if n == 0
             || k.recs.len() != n
             || k.shift.len() != n
@@ -680,7 +680,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
         let (now_inst, was_inst) = (now.inst(&k.rec_extras), was.inst(&k.prev_rec_extras));
         let (end, was_end) = (now.end as usize, was.end as usize);
         if end <= i
-            || end > self.tree.nodes.len()
+            || end > self.tree.live_len()
             || was_end <= o
             || was_end > k.prev.len()
             || end - i != was_end - o

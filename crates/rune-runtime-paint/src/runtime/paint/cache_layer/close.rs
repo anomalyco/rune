@@ -10,7 +10,7 @@ use super::*;
 impl PaintStateCacheLayerCloseExt for state::PaintState {
     #[allow(clippy::too_many_arguments)]
     fn close_cached_layer(
-        &mut self, nodes: &[Node], instances: &mut Vec<Instance>,
+        &mut self, tree: &crate::runtime::types::TreeState, instances: &mut Vec<Instance>,
         surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>,
         track_marks: bool, text: &mut TextSystem, commit_gen: u64, ac: ActiveCache,
         start: usize, surface_start: usize, glyph_count: &mut usize,
@@ -65,7 +65,7 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
         h.write_u32(ac.cur_scale.to_bits());
         h.write_u32(ac.size[0].to_bits());
         h.write_u32(ac.size[1].to_bits());
-        if let Some(key) = nodes[ac.node_index].vis.cache_key {
+        if let Some(key) = tree.node(ac.node_index).vis.cache_key {
             h.write_u8(1);
             h.write_u64(key);
         } else {
@@ -255,7 +255,7 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 #[doc(hidden)] pub trait PaintStateCacheLayerCloseExt {
-    fn close_cached_layer(&mut self, nodes: &[Node], instances: &mut Vec<Instance>, surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>, track_marks: bool, text: &mut TextSystem, commit_gen: u64, ac: ActiveCache, start: usize, surface_start: usize, glyph_count: &mut usize);
+    fn close_cached_layer(&mut self, tree: &crate::runtime::types::TreeState, instances: &mut Vec<Instance>, surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>, track_marks: bool, text: &mut TextSystem, commit_gen: u64, ac: ActiveCache, start: usize, surface_start: usize, glyph_count: &mut usize);
     fn truncate_effect_draws_from(&mut self, from: usize);
     fn seal_cache_marker(instances: &mut Vec<Instance>, marks: &mut Vec<u32>, track_marks: bool, start: usize, rect: [f32; 4], id: NodeId, sig: u64);
     fn capture_and_filter_cached_materials(&mut self, ac: ActiveCache) -> Vec<CachedMaterial>;

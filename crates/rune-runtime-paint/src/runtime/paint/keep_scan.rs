@@ -34,8 +34,8 @@ const UNBOUNDED_STICKY_BAND: [f32; 4] =
 /// Folds the parent's sticky viewport band into `base` only when bounded, so nodes outside any
 /// scroll viewport keep the same `inh` key across `TreeState::has_sticky` transitions.
 #[inline]
-fn fold_sticky_band(base: u64, nodes: &[Node], sticky_frame: &inh::StickyFrameTable, i: usize) -> u64 {
-    let Some(pr) = nodes[i].parent() else { return base };
+fn fold_sticky_band(base: u64, parent: Option<usize>, sticky_frame: &inh::StickyFrameTable) -> u64 {
+    let Some(pr) = parent else { return base };
     if sticky_frame.raw_idx(pr) == 0 {
         return base;
     }
@@ -61,12 +61,18 @@ fn inh_xor_mix(p: &Inh, m: &inh::InhMod, c: &InhCold) -> u64 {
 /// scroll viewport's sticky band so neither a changed layer nor a resized viewport reuses stale paint.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &inh::StickyFrameTable, pixel_snap: &pixel_snap::Glides, i: usize, p: &Inh, m: &inh::InhMod, clips: ([f32; 4], [f32; 4]), c: &InhCold, is_default_cold: bool) -> (u64, u64) {
+    inh_keys_for_parent(has_sticky.then(|| nodes[i].parent()).flatten(), has_sticky, sticky_frame, pixel_snap, p, m, clips, c, is_default_cold)
+}
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime::paint) fn inh_keys_for_in(tree: &crate::runtime::types::TreeState, has_sticky: bool, sticky_frame: &inh::StickyFrameTable, pixel_snap: &pixel_snap::Glides, i: usize, p: &Inh, m: &inh::InhMod, clips: ([f32; 4], [f32; 4]), c: &InhCold, is_default_cold: bool) -> (u64, u64) {
+    inh_keys_for_parent(has_sticky.then(|| tree.node(i).parent()).flatten(), has_sticky, sticky_frame, pixel_snap, p, m, clips, c, is_default_cold)
+}
+#[allow(clippy::too_many_arguments)]
+fn inh_keys_for_parent(parent: Option<usize>, has_sticky: bool, sticky_frame: &inh::StickyFrameTable, pixel_snap: &pixel_snap::Glides, p: &Inh, m: &inh::InhMod, clips: ([f32; 4], [f32; 4]), c: &InhCold, is_default_cold: bool) -> (u64, u64) {
     if !has_sticky && c.snap_layer == 0 { return inh_keys(p, m, c, is_default_cold, clips); }
     let xor_mix = inh_xor_mix(p, m, c);
     let mut base = fold_layer_snap(inh::inh_base_key(p, m, c, is_default_cold) ^ xor_mix, pixel_snap, c.snap_layer);
-    if has_sticky {
-        base = fold_sticky_band(base, nodes, sticky_frame, i);
-    }
+    if has_sticky { base = fold_sticky_band(base, parent, sticky_frame); }
     base ^= xor_mix;
     let lx = pixel_snap.layer_snap_x(c.snap_layer);
     (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.snap_shift_int, [c.snap_steady[0], c.snap_contain[0], lx[0], lx[1]], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin), base)
@@ -104,14 +110,9 @@ impl InhBaseKey {
     cache: &mut Option<(InhBaseKey, u64)>,
     inh_mods: &[inh::InhMod],
     inh_cold: &[InhCold],
-    pixel_snap: &pixel_snap::Glides,
-    nodes: &[Node],
-    has_sticky: bool,
-    sticky_frame: &inh::StickyFrameTable,
-    i: usize,
-    p: &Inh,
-    clips: ([f32; 4], [f32; 4]),
-    pcold_buf: Option<&InhCold>,
+    pixel_snap: &pixel_snap::Glides, tree: &crate::runtime::types::TreeState, has_sticky: bool,
+    sticky_frame: &inh::StickyFrameTable, i: usize, p: &Inh,
+    clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>,
 ) -> (u64, u64) {
     let pmod = inh::resolve_inh_mod(p, inh_mods);
     let (pcold, from_table, is_default) = match pcold_buf {
@@ -121,11 +122,8 @@ impl InhBaseKey {
             None => (&InhCold::DEFAULT, true, true),
         },
     };
-    let sticky_id = if has_sticky {
-        nodes[i].parent().map_or(0, |pr| sticky_frame.raw_idx(pr))
-    } else {
-        0
-    };
+    let parent = has_sticky.then(|| tree.node(i).parent()).flatten();
+    let sticky_id = if has_sticky { parent.map_or(0, |pr| sticky_frame.raw_idx(pr)) } else { 0 };
     let inh_base = if from_table && (!has_sticky || sticky_id != u16::MAX) {
         let key = InhBaseKey::of(p, if is_default { 0 } else { p.cold }, sticky_id);
         match *cache {
@@ -134,7 +132,7 @@ impl InhBaseKey {
                 let base = inh::inh_base_key(p, pmod, pcold, is_default);
                 let xor_mix = if has_sticky || pcold.snap_layer != 0 { inh_xor_mix(p, pmod, pcold) } else { 0 };
                 let raw_base = fold_layer_snap(base ^ xor_mix, pixel_snap, pcold.snap_layer);
-                let base = (if has_sticky { fold_sticky_band(raw_base, nodes, sticky_frame, i) } else { raw_base }) ^ xor_mix;
+                let base = (if has_sticky { fold_sticky_band(raw_base, parent, sticky_frame) } else { raw_base }) ^ xor_mix;
                 *cache = Some((key, base));
                 base
             }
@@ -142,12 +140,12 @@ impl InhBaseKey {
     } else {
         let xor_mix = if has_sticky || pcold.snap_layer != 0 { inh_xor_mix(p, pmod, pcold) } else { 0 };
         let raw_base = fold_layer_snap(inh::inh_base_key(p, pmod, pcold, is_default) ^ xor_mix, pixel_snap, pcold.snap_layer);
-        (if has_sticky { fold_sticky_band(raw_base, nodes, sticky_frame, i) } else { raw_base }) ^ xor_mix
+        (if has_sticky { fold_sticky_band(raw_base, parent, sticky_frame) } else { raw_base }) ^ xor_mix
     };
     let lx = pixel_snap.layer_snap_x(pcold.snap_layer);
     let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], pcold.snap_shift_int, [pcold.snap_steady[0], pcold.snap_contain[0], lx[0], lx[1]], pcold.group_rect, clips.0, clips.1, pcold.fade_origin, pcold.paint_fade_origin);
     #[cfg(any(test, feature = "test-helpers"))]
-    debug_assert_eq!((full, inh_base), inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, i, p, pmod, clips, pcold, is_default));
+    debug_assert_eq!((full, inh_base), inh_keys_for_in(tree, has_sticky, sticky_frame, pixel_snap, i, p, pmod, clips, pcold, is_default));
     (full, inh_base)
 }
 
@@ -180,7 +178,7 @@ impl InhBaseKey {
 /// per-node checks.
 #[doc(hidden)] pub fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
     const SPARSE_DYNAMIC_LIMIT: usize = 64;
-    let n = rt.tree.nodes.len();
+    let n = rt.tree.live_len();
     invalidation::mark_row_pose_ancestors(rt);
     let collapsed_caret = rt
         .edit
@@ -196,10 +194,10 @@ impl InhBaseKey {
     {
         rt.paint.keep.or_insert().scan_flags[fi] |= SCAN_DYNAMIC_EXCL;
     }
-    let node_index = &rt.tree.node_index;
+    let tree = &rt.tree;
     let state::PaintState { static_scales, keep, .. } = &mut rt.paint;
     let mark = |flags: &mut [u8], id: NodeId| {
-        if let Some(&i) = node_index.get(&id) && i < n { flags[i] |= SCAN_DYNAMIC_EXCL; true } else { false }
+        if let Some(i) = tree.slot_of_id(id) && i < n { flags[i] |= SCAN_DYNAMIC_EXCL; true } else { false }
     };
     if let Some(scales) = static_scales.get() && !scales.is_empty() {
         let flags = &mut keep.or_insert().scan_flags;
@@ -263,7 +261,7 @@ impl InhBaseKey {
         let flags = &mut rt.paint.keep.or_insert().scan_flags;
         for (&id, stack) in &rt.motion.stacks {
             if (stack.moving || stack.growing || stack.slides.shifts().next().is_some())
-                && let Some(&i) = tree.node_index.get(&id)
+                && let Some(i) = tree.slot_of_id(id)
                 && i < n
                 && tree.node(i).growth.is_some()
             {
@@ -283,7 +281,7 @@ impl InhBaseKey {
                 if has_active_rigid {
                     return;
                 }
-                if let Some(&i) = tree.node_index.get(&id)
+                if let Some(i) = tree.slot_of_id(id)
                     && i < n
                     && tree.node(i).growth.is_some()
                 {
@@ -308,7 +306,7 @@ impl InhBaseKey {
             has_exits = false;
             exiting_start = n;
             for &id in exiting {
-                let Some(&root) = tree.node_index.get(&id).filter(|&&i| i < n) else {
+                let Some(root) = tree.slot_of_id(id).filter(|&i| i < n) else {
                     has_exits = true;
                     exiting_start = 0;
                     break;
@@ -381,7 +379,7 @@ impl InhBaseKey {
 #[inline]
 fn growth_rows_tracked_sparse(rt: &RuntimeCore) -> bool {
     let p = &rt.paint;
-    let n = rt.tree.nodes.len();
+    let n = rt.tree.live_len();
     !p.growth_dirty_overflow
         && !p.growth_dirty_nodes.is_empty()
         && p.growth_dirty_nodes.len() <= state::SPARSE_GROWTH_DIRTY_LIMIT
@@ -577,11 +575,11 @@ const FIT_MASK: u8 = SCAN_FITS | SCAN_RANGED | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_E
 /// Matches current nodes to previous paint indices via cursor advance, 1-step lookahead, and
 /// suffix-only `by_id`, returning `(cur_max_id, same_topo)` where `same_topo` is true iff
 /// `prev.len() == nodes.len()` and every node `i` matched `o == i` with identical `up`.
-#[doc(hidden)] pub fn match_prev_ids(nodes: &[Node], prev: &[PaintRec], prev_max_id: u64, old: &mut Vec<u32>, by_id: &mut HashMap<NodeId, u32>) -> (u64, bool) {
-    old.clear(); reserve_twin_headroom(old, nodes.len(), 64); old.resize(nodes.len(), NONE); by_id.clear();
-    let mut same_topo = prev.len() == nodes.len();
+#[doc(hidden)] pub fn match_prev_ids(tree: &crate::runtime::types::TreeState, prev: &[PaintRec], prev_max_id: u64, old: &mut Vec<u32>, by_id: &mut HashMap<NodeId, u32>) -> (u64, bool) {
+    let n = tree.live_len(); old.clear(); reserve_twin_headroom(old, n, 64); old.resize(n, NONE); by_id.clear();
+    let mut same_topo = prev.len() == n;
     let (mut cursor, mut unvisited_lo, mut built, mut cur_max) = (0usize, 0usize, false, 0u64);
-    for (i, node) in nodes.iter().enumerate() {
+    for (i, node) in tree.walk_nodes() {
         let id = node.id;
         if id.0 != u64::MAX { cur_max = cur_max.max(id.0.saturating_add(1)); }
         let o = if prev.get(cursor).is_some_and(|r| r.id == id) {
@@ -610,7 +608,7 @@ const FIT_MASK: u8 = SCAN_FITS | SCAN_RANGED | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_E
 /// non-committing frames and across proven unchanged-epoch `same_topo.clean_spans`.
 #[doc(hidden)] pub fn fill_fits(rt: &mut RuntimeCore, reuse_clean_fits: bool) {
     invalidation::mark_row_pose_ancestors(rt);
-    let n = rt.tree.nodes.len();
+    let n = rt.tree.live_len();
     let stamp = (rt.tree.nodes_gen(), current_epoch(), n);
     let k = rt.paint.keep.or_insert();
     if k.fits_stamp == Some(stamp) && k.scan_flags.len() == n { return; }

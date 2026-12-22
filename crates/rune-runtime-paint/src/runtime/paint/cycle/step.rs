@@ -297,7 +297,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
             t = t.max(elapsed);
         }
         let step_dt = (t - self.t) as f32;
-        self.paint.slide_poses(&self.tree.nodes, self.tree.geom(&self.commit.layout), &self.motion, &self.scene, &self.instances, self.t, self.reduced_motion, rewind_active, t)?;
+        self.paint.slide_poses(&self.tree, self.tree.geom(&self.commit.layout), &self.motion, &self.scene, &self.instances, self.t, self.reduced_motion, rewind_active, t)?;
         let (mut seq_vals, mut turns, mut opacity_plan, mut offset_plan) = self.paint.keep.get_mut().map_or_else(
             || (Vec::new(), Vec::new(), fast::OpacityPlan::default(), offset::OffsetPlan::default()),
             |k| {
@@ -374,7 +374,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
             self.sample_cycle_slots(patched);
             sequence::apply_opacities(self, &seq_vals, patched, true);
             self.apply_rotations(&turns, patched);
-            self.paint.apply_slides(&self.tree.nodes, self.tree.geom(&self.commit.layout), &self.scene, &mut self.instances, patched, false);
+            self.paint.apply_slides(&self.tree, self.tree.geom(&self.commit.layout), &self.scene, &mut self.instances, patched, false);
             let icon_wake = if has_icons { self.sample_icon_slots(patched) } else { None };
             self.apply_opacity_plan(&opacity_plan, &offset_plan, wall, patched);
             self.scroll.scroll_motion_frame = if scroll_steps.is_empty() { 0 } else {
@@ -415,12 +415,12 @@ impl PaintCycleStepCoreExt for RuntimeCore {
                 }
             } else {
                 if has_track_or_offset {
-                    let node_index = &self.tree.node_index;
+                    let tree = &self.tree;
                     quiet::prune_patched_track_moved(
                         self.paint.keep.or_insert(),
                         &opacity_plan,
                         &offset_plan,
-                        |id, start, end| node_index.get(&id).is_some_and(|&i| i >= start && i < end),
+                        |id, start, end| tree.slot_of_id(id).is_some_and(|i| i >= start && i < end),
                     );
                 }
                 if has_track_or_offset && !self.animating {

@@ -272,12 +272,12 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         {
             return;
         }
-        let node_index = &self.tree.node_index;
+        let tree = &self.tree;
         self.paint
             .keep
             .or_insert()
             .direct_fill_slots
-            .retain(|id, _| node_index.contains_key(id));
+            .retain(|&id, _| tree.slot_of_id(id).is_some());
     }
 
     fn try_patch_direct_live_fills_impl(&mut self) -> bool {
@@ -498,7 +498,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         } else {
             self.sync_quiet_idle_upload_prefix(&[], (pre_paint, pre_len));
         }
-        let total = self.tree.nodes.len();
+        let total = self.tree.live_len();
         let misses = changed_count.min(total);
         let k = self.paint.keep.or_insert();
         k.frame_hits = (total - misses).min(u32::MAX as usize) as u32;

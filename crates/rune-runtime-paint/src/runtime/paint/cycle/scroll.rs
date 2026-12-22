@@ -97,11 +97,12 @@ impl ScrollSlot {
     }
 
     #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
+    #[doc(hidden)] pub fn push_rewind_nodes(&self, tree: &crate::runtime::types::TreeState, out: &mut Vec<usize>) {
         if !self.has_rewind_target {
             return;
         }
-        for (j, n) in nodes.iter().enumerate().take(self.end).skip(self.node + 1) {
+        for j in (self.node + 1)..self.end.min(tree.live_len()) {
+            let n = tree.node(j);
             if n.key.is_some() || n.trace_name.is_some() {
                 out.push(j);
             }
@@ -238,27 +239,27 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
 
     /// Node indices whose drawn geometry an external `El::above` / `El::anchored` overlay depends on.
     fn collect_above_dep_targets(&self) -> Vec<usize> {
-        let (nodes, key_index) = (&self.tree.nodes, self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen()));
+        let (tree, key_index) = (&self.tree, self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen()));
         let exiting = |idx: usize| self.subtree_exiting(idx);
         let mut deps = Vec::new();
         let mut push_overlay = |ov: usize| {
-            let Some(a) = nodes[ov].above.as_ref() else { return };
-            if !a.backdrop && let Some(j) = crate::runtime::anchor::anchor_index_live_in(nodes, key_index, ov, a, &exiting) {
+            let Some(a) = tree.node(ov).above.as_ref() else { return };
+            if !a.backdrop && let Some(j) = crate::runtime::anchor::anchor_index_live_in(&tree.nodes, key_index, ov, a, &exiting) {
                 deps.push(j);
             }
-            if nodes[ov].above_boundary.is_some() && let Some(b) = crate::runtime::anchor::boundary_index_live(nodes, key_index, ov, &exiting) {
+            if tree.node(ov).above_boundary.is_some() && let Some(b) = crate::runtime::anchor::boundary_index_live(&tree.nodes, key_index, ov, &exiting) {
                 deps.push(b);
             }
         };
-        if let Some(indices) = self.tree.fresh_input_indices() {
+        if let Some(indices) = tree.fresh_input_indices() {
             for &ov in &indices.above_overlays { push_overlay(ov); }
-            for id in self.paint.last_anchor_targets.keys() {
-                if let Some(&ov) = self.tree.node_index.get(id) && nodes[ov].above.as_ref().is_some_and(|a| a.backdrop) && nodes[ov].above_boundary.is_some() {
+            for &id in self.paint.last_anchor_targets.keys() {
+                if let Some(ov) = tree.slot_of_id(id) && tree.node(ov).above.as_ref().is_some_and(|a| a.backdrop) && tree.node(ov).above_boundary.is_some() {
                     push_overlay(ov);
                 }
             }
         } else {
-            for (ov, m) in nodes.iter().enumerate() { if m.above.is_some() { push_overlay(ov); } }
+            for (ov, m) in tree.walk_nodes() { if m.above.is_some() { push_overlay(ov); } }
         }
         deps
     }
@@ -305,7 +306,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                 continue;
             }
             let end = k.recs[v].end as usize;
-            if end <= v + 1 || end > self.tree.nodes.len() { continue; }
+            if end <= v + 1 || end > self.tree.live_len() { continue; }
             if self.tree.has_above {
                 let deps = above_deps.get_or_insert_with(|| { let mut d = self.collect_above_dep_targets(); rune_core::sort::sort_usize(&mut d); d });
                 if sorted_has_in_range(deps, v, end) { continue; }
@@ -620,7 +621,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                 }
             }
             if step.ddx != 0.0 || step.ddy != 0.0 {
-                let update_sticky_frame = self.tree.has_sticky && self.scroll.sticky_frame.len() == self.tree.nodes.len();
+                let update_sticky_frame = self.tree.has_sticky && self.scroll.sticky_frame.len() == self.tree.live_len();
                 if base.is_none() && (flags & (INNER_CLIP | HAS_LAYER | INNER_ROUND | INNER_HOVER)) == 0 && !update_sticky_frame {
                     let pow2 = is_pow2_scale(s);
                     shift_hit_rects(self, &ranges, step.ddx, step.ddy);
@@ -645,7 +646,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             }
             let sl = &mut self.paint.keep.or_insert().cycles.scrolls[step.slot_idx];
             (sl.painted_base, sl.base_clip_ids, sl.base_cold_ids) = (base, base_clip_ids, base_cold_ids);
-            if need_inval { invalidate_keep_chain(&self.tree.nodes, &mut self.paint.keep.or_insert().recs, node, end); }
+            if need_inval { invalidate_keep_chain(&self.tree, &mut self.paint.keep.or_insert().recs, node, end); }
         }
     }
 }

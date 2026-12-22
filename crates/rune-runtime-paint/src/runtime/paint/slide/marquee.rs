@@ -8,6 +8,7 @@ use crate::runtime::anchor::boundary_index_live;
 use crate::runtime::key_index::KeyIndex;
 
 use super::*;
+use crate::runtime::paint::helpers::{self, sideways_slide as sideways};
 
 /// Maximum coordinate magnitude (device px) kept eligible for exact `f32` integer translation.
 const MAX_MARQUEE_PX: f32 = 16_384.0;
@@ -44,25 +45,11 @@ fn translatable_kind(inst: &Instance) -> bool {
     )
 }
 
-fn has_stationary_clip_ancestor(nodes: &[Node], mut cur: Option<usize>) -> bool {
-    while let Some(p) = cur {
-        let pn = &nodes[p];
-        if pn.looping.is_some() {
-            return false;
-        }
-        if pn.vis.clip.is_some() && pn.vis.clip_axes.x() {
-            return true;
-        }
-        cur = pn.parent();
-    }
-    false
-}
-
 /// Returns `true` when any overlay in `nodes` anchors (`El::anchored` / `El::anchored_in`)
 /// against a node inside `range`. Moving `range` in place without rebuilding overlays would
 /// freeze and then jump those overlays.
 fn has_anchored_overlay_targeting(
-    nodes: &[Node],
+    tree: &types::TreeState,
     key_index: Option<&KeyIndex>,
     scene: &Scene,
     range: std::ops::Range<usize>,
@@ -70,23 +57,23 @@ fn has_anchored_overlay_targeting(
     let exiting = |idx: usize| -> bool {
         let mut cur = Some(idx);
         while let Some(c) = cur {
-            if matches!(scene.phase(nodes[c].id), Some(rune_motion::Phase::Exiting { .. })) {
+            if matches!(scene.phase(tree.node(c).id), Some(rune_motion::Phase::Exiting { .. })) {
                 return true;
             }
-            cur = nodes[c].parent();
+            cur = tree.node(c).parent();
         }
         false
     };
-    for (ov, m) in nodes.iter().enumerate() {
+    for (ov, m) in tree.walk_nodes() {
         let Some(cold) = m.cold.get() else { continue };
         if let Some(a) = cold.above.as_ref()
-            && anchor_index_live_in(nodes, key_index, ov, a, exiting)
+            && anchor_index_live_in(&tree.nodes, key_index, ov, a, exiting)
                 .is_some_and(|t| range.contains(&t))
         {
             return true;
         }
         if cold.above_boundary.is_some()
-            && boundary_index_live(nodes, key_index, ov, exiting)
+            && boundary_index_live(&tree.nodes, key_index, ov, exiting)
                 .is_some_and(|t| range.contains(&t))
         {
             return true;
@@ -173,7 +160,7 @@ fn x_shows_stable(at: [f32; 4], dx: f32, was: bool, clip: [f32; 4], vp: [f32; 4]
     (target_snap, ow_x, scene_offset_current): (f32, f32, bool),
     applied_snap: &mut f32,
     scene_x: &mut f32,
-    nodes: &[Node],
+    tree: &types::TreeState,
     geom: types::NodeGeom<'_>,
     scene: &Scene,
     instances: &mut [Instance],
@@ -202,16 +189,17 @@ fn x_shows_stable(at: [f32; 4], dx: f32, was: bool, clip: [f32; 4], vp: [f32; 4]
     }
     if let Some(MarqueeDrawn { drawn, inh_scratch, seen }) = drawn_ctx {
         for j in nodes_range {
-            if nodes[j].hidden() || !seen.get(j).copied().unwrap_or(false) {
+            let nj = tree.node(j);
+            if nj.hidden() || !seen.get(j).copied().unwrap_or(false) {
                 continue;
             }
             let (Some(ex_x64), Some(ex)) =
-                (scene.exact_x_f64(nodes[j].id), scene.exact_rect(nodes[j].id))
+                (scene.exact_x_f64(nj.id), scene.exact_rect(nj.id))
             else {
                 continue;
             };
             let base_x64 = ex_x64 - f64::from(*scene_x);
-            let parent_dx = nodes[j].parent().map_or(0.0, |p| inh_scratch[p].dx);
+            let parent_dx = nj.parent().map_or(0.0, |p| inh_scratch[p].dx);
             let [dx0, dw] = slide_drawn_x(
                 base_x64,
                 ex.w,
@@ -222,7 +210,7 @@ fn x_shows_stable(at: [f32; 4], dx: f32, was: bool, clip: [f32; 4], vp: [f32; 4]
                 0.0,
                 true,
                 false,
-                geom.w(&nodes[j]),
+                geom.w(nj),
                 s,
             );
             if drawn[j][0].to_bits() != dx0.to_bits() || drawn[j][2].to_bits() != dw.to_bits() {
@@ -264,20 +252,20 @@ impl PaintStateSlideMarqueeExt for paint_state::PaintState {
     /// onto whole device pixels (`offset_delta_px`) matching `loop_step`'s in-place translation.
     #[inline]
     fn marquee_snaps(
-        nodes: &[Node],
+        tree: &types::TreeState,
         motion: &crate::runtime::tracks::MotionState,
         reduced_motion: bool,
         i: usize,
     ) -> bool {
         if cfg!(target_arch = "wasm32") { return false; }
-        let n = &nodes[i];
+        let n = tree.node(i);
         if !sideways(n.looping.as_deref()) || !motion.has_loop(n.id) || motion.loop_held(n.id, reduced_motion) { return false; }
-        if Self::slide_pair(nodes, motion, i)
-            || n.parent().is_some_and(|p| p + 1 == i && Self::slide_pair(nodes, motion, p))
+        if Self::slide_pair(tree, motion, i)
+            || n.parent().is_some_and(|p| helpers::is_first_child(tree, p, i) && Self::slide_pair(tree, motion, p))
         {
             return false;
         }
-        has_stationary_clip_ancestor(nodes, n.parent())
+        helpers::has_stationary_clip_ancestor(tree, n.parent())
     }
 
     /// Opens a translating marquee record right before node `i` paints its own primitives so
@@ -286,7 +274,7 @@ impl PaintStateSlideMarqueeExt for paint_state::PaintState {
     #[allow(clippy::too_many_arguments)]
     fn note_marquee(
         &mut self,
-        nodes: &[Node],
+        tree: &types::TreeState,
         anchors: (bool, Option<&KeyIndex>),
         motion: &crate::runtime::tracks::MotionState,
         scene: &Scene,
@@ -300,14 +288,14 @@ impl PaintStateSlideMarqueeExt for paint_state::PaintState {
         outer: [[f32; 4]; 3],
     ) {
         let [clip, fade, fade_origin] = outer;
-        let end = match self.marquee_fits(nodes, anchors, motion, scene, instances_len, s, pinh, pcold, i, pose_ok, clip) {
+        let end = match self.marquee_fits(tree, anchors, motion, scene, instances_len, s, pinh, pcold, i, pose_ok, clip) {
             Ok(end) => end,
             Err(why) => {
                 self.keep.or_insert().cycles.missed = Some(why);
                 return;
             }
         };
-        let ow = scene.get(nodes[i].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let ow = scene.get(tree.node(i).id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
         if !ow.x.is_finite() || !ow.y.is_finite() || (ow.x * s).abs() >= MAX_MARQUEE_PX {
             self.keep.or_insert().cycles.missed = Some("a marquee out of range");
             return;
@@ -316,7 +304,7 @@ impl PaintStateSlideMarqueeExt for paint_state::PaintState {
         let vp = [0.0, 0.0, viewport.0 * s, viewport.1 * s];
         let fade_exact = crate::render::pack_fade(fade, fade_origin, clip);
         let fade_text = crate::render::pack_fade(fade, clip, clip);
-        let has_rewind_target = nodes[i..end].iter().any(|m| m.key.is_some() || m.trace_name.is_some());
+        let has_rewind_target = (i..end).any(|j| { let m = tree.node(j); m.key.is_some() || m.trace_name.is_some() });
         let c = &mut self.keep.or_insert().cycles;
         let glyph_start = c.slide_glyphs.len();
         let shown_start = c.slide_shown.len();
@@ -340,7 +328,7 @@ impl PaintStateSlideMarqueeExt for paint_state::PaintState {
     #[allow(clippy::too_many_arguments)]
     fn marquee_fits(
         &self,
-        nodes: &[Node],
+        tree: &types::TreeState,
         (has_above, key_index): (bool, Option<&KeyIndex>),
         motion: &crate::runtime::tracks::MotionState,
         scene: &Scene,
@@ -368,11 +356,12 @@ impl PaintStateSlideMarqueeExt for paint_state::PaintState {
         {
             return Err("a marquee in a transformed or cached layer");
         }
-        let end = subtree_end(nodes, i);
-        if has_above && has_anchored_overlay_targeting(nodes, key_index, scene, i..end) {
+        let end = subtree_end(tree, i);
+        if has_above && has_anchored_overlay_targeting(tree, key_index, scene, i..end) {
             return Err("a marquee holds an anchor");
         }
-        for (j, m) in nodes.iter().enumerate().take(end).skip(i) {
+        for j in i..end.min(tree.live_len()) {
+            let m = tree.node(j);
             if m.handlers.get().is_some() || m.focus.get().is_some() || m.vis_flags.hit()
                 || m.vis_flags.hover_group() || m.vis.tracks_hover_paint() || m.vis.tracks_hover_scale() || m.vis.tracks_press()
                 || m.input.is_some() || m.sticky.is_some() || m.help.is_some()
@@ -439,7 +428,7 @@ impl PaintStateSlideMarqueeExt for paint_state::PaintState {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 #[doc(hidden)] pub trait PaintStateSlideMarqueeExt {
-    fn marquee_snaps(nodes: &[Node], motion: &crate::runtime::tracks::MotionState, reduced_motion: bool, i: usize) -> bool;
-    fn note_marquee(&mut self, nodes: &[Node], anchors: (bool, Option<&KeyIndex>), motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances_len: usize, s: f32, viewport: (f32, f32), pinh: &Inh, pcold: &InhCold, i: usize, pose_ok: bool, outer: [[f32; 4]; 3]);
-    fn marquee_fits(&self, nodes: &[Node], anchors: (bool, Option<&KeyIndex>), motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances_len: usize, s: f32, pinh: &Inh, pcold: &InhCold, i: usize, pose_ok: bool, clip: [f32; 4]) -> Result<usize, &'static str>;
+    fn marquee_snaps(tree: &types::TreeState, motion: &crate::runtime::tracks::MotionState, reduced_motion: bool, i: usize) -> bool;
+    fn note_marquee(&mut self, tree: &types::TreeState, anchors: (bool, Option<&KeyIndex>), motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances_len: usize, s: f32, viewport: (f32, f32), pinh: &Inh, pcold: &InhCold, i: usize, pose_ok: bool, outer: [[f32; 4]; 3]);
+    fn marquee_fits(&self, tree: &types::TreeState, anchors: (bool, Option<&KeyIndex>), motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances_len: usize, s: f32, pinh: &Inh, pcold: &InhCold, i: usize, pose_ok: bool, clip: [f32; 4]) -> Result<usize, &'static str>;
 }

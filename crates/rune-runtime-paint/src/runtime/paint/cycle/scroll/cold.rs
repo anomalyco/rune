@@ -58,7 +58,7 @@ pub(super) fn capture_painted_base(
     b.v_inh = v_inh;
     b.drawn.clear(); b.drawn.extend(rt.paint.drawn[v + 1..end].iter().map(|d| [d[0], d[1]]));
     b.inh.clear(); b.inh.extend(rt.paint.inh_scratch[v + 1..end].iter().map(|h| [h.dx, h.dy, h.rigid[0], h.rigid[1]]));
-    if rt.tree.has_sticky && rt.scroll.sticky_frame.len() == rt.tree.nodes.len() {
+    if rt.tree.has_sticky && rt.scroll.sticky_frame.len() == rt.tree.live_len() {
         if b.sticky_frame.retained_bytes() == 0 { b.sticky_frame = rt.scroll.sticky_frame.slice_clone(v + 1..end); }
         else { b.sticky_frame.prepare_reusing_ancestors(end - (v + 1), None); b.sticky_frame.copy_range_from(0, v + 1, end - (v + 1), &rt.scroll.sticky_frame); }
     } else { b.sticky_frame.clear(); }

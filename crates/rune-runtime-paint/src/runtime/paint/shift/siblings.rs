@@ -74,14 +74,14 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
     glyph_count: &mut usize,
     tree_order: bool,
 ) -> usize {
-    let (k, has_sticky, node_i) = (rt.paint.keep.or_init(), rt.tree.has_sticky, &rt.tree.nodes[i]);
+    let (k, has_sticky, node_i) = (rt.paint.keep.or_init(), rt.tree.has_sticky, rt.tree.node(i));
     let r0 = k.prev[o];
     let slot = r0.capture_slot();
     let order_pos = k.cur_paint_index;
     if (tree_order
         && (!k.last_same_topo
             || !k.same_layer_order
-            || rt.paint.layer_paint_order.len() != rt.tree.nodes.len()
+            || rt.paint.layer_paint_order.len() != rt.tree.live_len()
             || rt.paint.layer_paint_order.get(order_pos).copied() != Some(i as u32)))
         || plan.edge_clipped
         || plan.contain != 0
@@ -109,13 +109,13 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         copy_shifted(rt, i, o, first_end, plan, glyph_count);
         return first_end;
     }
-    let Some(parent) = node_i.parent().filter(|&p| rt.tree.nodes[p].text().is_none()) else {
+    let Some(parent) = node_i.parent().filter(|&p| rt.tree.node(p).text().is_none()) else {
         copy_shifted(rt, i, o, first_end, plan, glyph_count);
         return first_end;
     };
-    let n = rt.tree.nodes.len();
+    let n = rt.tree.live_len();
     if first_end >= n
-        || rt.tree.nodes[first_end].parent() != Some(parent)
+        || rt.tree.node(first_end).parent() != Some(parent)
         || (tree_order
             && rt.paint.layer_paint_order.get(order_pos + (first_end - i)).copied()
                 != Some(first_end as u32))
@@ -209,7 +209,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         let next = end;
         let next_o = prev_end;
         let k = rt.paint.keep.or_init();
-        let node_next = &rt.tree.nodes[next];
+        let node_next = rt.tree.node(next);
         if node_next.parent() != Some(parent)
             || node_next.hidden()
             || node_next.vis_flags.raise()
@@ -439,7 +439,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         if !closed.keep() { k.recs[parent].set_keep(false); }
         if !closed.layout_vis() { k.recs[parent].set_layout_vis(false); }
         if closed.has_marker() { k.recs[parent].set_has_marker(true); }
-        fold_into_parent(&rt.tree.nodes, &mut k.shift, closed, sib, parent);
+        fold_into_parent_in(&rt.tree, &mut k.shift, closed, sib, parent);
         sib = k.end[sib] as usize;
     }
     if super::super::bank::ENABLED
@@ -449,7 +449,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         && end > i
         && merged_plan.origin_rebase_y == 0.0
     {
-        k.bank.record_kept_span(i as u32, end as u32, o as u32, &rt.tree.nodes);
+        k.bank.record_kept_span(i as u32, end as u32, o as u32, &rt.tree);
     }
     k.kept += len;
     #[cfg(any(test, feature = "test-helpers"))]

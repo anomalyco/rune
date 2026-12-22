@@ -271,6 +271,16 @@ const FOLD_CHILD_FLAGS: u16 = ANY_SEEN | INNER_CLIP | INNER_HOVER | CLIP_HIT | H
 }
 
 /// Folds closed child `r`'s shift metadata into its parent `p`.
+#[inline(always)]
+pub(in crate::runtime::paint) fn fold_into_parent_in(tree: &crate::runtime::types::TreeState, shift: &mut [ShiftRec], rec: PaintRec, r: usize, p: usize) {
+    debug_assert_ne!(r, p);
+    let parent_node = tree.node(p);
+    let mut acc = shift[p];
+    fold_child_into(parent_node, node_clips_hits(parent_node), &mut acc, rec, &mut shift[r]);
+    shift[p] = acc;
+}
+
+/// Slice-backed compatibility wrapper retained for external callers.
 #[doc(hidden)] pub fn fold_into_parent(nodes: &[Node], shift: &mut [ShiftRec], rec: PaintRec, r: usize, p: usize) {
     debug_assert_ne!(r, p);
     let parent_node = &nodes[p];
@@ -282,34 +292,34 @@ const FOLD_CHILD_FLAGS: u16 = ANY_SEEN | INNER_CLIP | INNER_HOVER | CLIP_HIT | H
 /// Sets `HAS_OWN_INH_HANDLE` on `idx` and its ancestors within `floor..idx` whenever
 /// `inh_scratch[idx]`'s `(cold, clip_id, mod_id)` differs from its parent's (or root defaults).
 #[inline(always)]
-#[doc(hidden)] pub fn sync_own_inh_handle(nodes: &[Node], inh_scratch: &[Inh], shift: &mut [ShiftRec], idx: usize, floor: usize) {
+#[doc(hidden)] pub fn sync_own_inh_handle(tree: &crate::runtime::types::TreeState, inh_scratch: &[Inh], shift: &mut [ShiftRec], idx: usize, floor: usize) {
     let extra_flags = shift[idx].extra_flags;
     if (extra_flags & HAS_OWN_INH_HANDLE) == 0 {
-        sync_own_inh_handle_with_parent(nodes, inh_scratch, shift, idx, floor, nodes[idx].parent(), extra_flags, inh_scratch[idx]);
+        sync_own_inh_handle_with_parent(tree, inh_scratch, shift, idx, floor, tree.node(idx).parent(), extra_flags, inh_scratch[idx]);
     }
 }
 
 /// Variant of [`sync_own_inh_handle`] reusing caller-held `parent`, `extra_flags`, and `h`.
 #[inline(always)]
-#[doc(hidden)] pub fn sync_own_inh_handle_with_parent(nodes: &[Node], inh_scratch: &[Inh], shift: &mut [ShiftRec], idx: usize, floor: usize, parent: Option<usize>, extra_flags: u8, h: Inh) {
+#[doc(hidden)] pub fn sync_own_inh_handle_with_parent(tree: &crate::runtime::types::TreeState, inh_scratch: &[Inh], shift: &mut [ShiftRec], idx: usize, floor: usize, parent: Option<usize>, extra_flags: u8, h: Inh) {
     if (extra_flags & HAS_OWN_INH_HANDLE) != 0 { return; }
     let (pc, pcl, pm) = parent.map_or((0, inh::CLIP_DEFAULT, 0), |p| { let ph = inh_scratch[p]; (ph.cold, ph.clip_id, ph.mod_id) });
     if h.cold != pc || h.clip_id != pcl || h.mod_id != pm {
-        mark_own_inh_handle_chain(nodes, shift, idx, floor);
+        mark_own_inh_handle_chain(tree, shift, idx, floor);
     }
 }
 
 #[cold]
 #[inline(never)]
-fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize, floor: usize) {
+fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mut [ShiftRec], idx: usize, floor: usize) {
     shift[idx].extra_flags |= HAS_OWN_INH_HANDLE;
-    let mut cur = nodes[idx].parent();
+    let mut cur = tree.node(idx).parent();
     while let Some(p) = cur {
         if p < floor || (shift[p].extra_flags & HAS_OWN_INH_HANDLE) != 0 {
             break;
         }
         shift[p].extra_flags |= HAS_OWN_INH_HANDLE;
-        cur = nodes[p].parent();
+        cur = tree.node(p).parent();
     }
 }
 
@@ -601,8 +611,9 @@ fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize,
 }
 
 #[inline]
-#[doc(hidden)] pub fn has_x_expanding_text(nodes: &[Node]) -> bool {
-    nodes.iter().any(|n| {
+#[doc(hidden)] pub fn has_x_expanding_text(tree: &crate::runtime::types::TreeState, mut range: std::ops::Range<usize>) -> bool {
+    range.any(|j| {
+        let n = tree.node(j);
         n.text_spec().is_some_and(|sp| {
             !sp.cold.line_layouts.is_empty()
                 && (sp.cold.has_nowrap_line_layout() || sp.cold.has_negative_line_layout())
@@ -648,7 +659,7 @@ fn offscreen_still_hidden(
     if !(y_outside || nx1 < v[0] - pad || nx0 > v[2] + pad) {
         return false;
     }
-    if !y_outside && has_x_expanding_text(&rt.tree.nodes[i..rt.paint.keep.or_init().end[i] as usize]) {
+    if !y_outside && has_x_expanding_text(&rt.tree, i..rt.paint.keep.or_init().end[i] as usize) {
         return false;
     }
     true

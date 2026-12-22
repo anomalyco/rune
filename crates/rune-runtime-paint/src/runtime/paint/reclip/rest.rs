@@ -531,7 +531,7 @@ impl PaintStateReclipRestExt for PaintState {
         shrink_live_vec(v, 64, idle_rest);
     }
     shrink_live_vec(&mut ps.growth_dirty_nodes, 64, idle_rest);
-    ps.edge_top.retain(|id, _| tree.node_index.contains_key(id));
+    ps.edge_top.retain(|&id, _| tree.slot_of_id(id).is_some());
     shrink_map(&mut ps.edge_top, 32);
     ps.seen.shrink_tight(64);
     shrink_live_vec(&mut ps.turn_scratch, 16, idle_rest);
@@ -602,7 +602,7 @@ impl PaintStateReclipRestExt for PaintState {
     shrink_map(&mut ps.icon_anim_clocks, 16);
     shrink_map(&mut ps.last_anchor_targets, 16);
     ps.unresolved_anchor_warnings.retain(|(path, _)| {
-        tree.path_ids.get(path.as_str()).is_some_and(|id| tree.node_index.contains_key(id))
+        tree.path_ids.get(path.as_str()).is_some_and(|&id| tree.slot_of_id(id).is_some())
     });
     while ps.unresolved_anchor_warnings.len()
         > crate::runtime::paint::state::MAX_UNRESOLVED_ANCHOR_WARNINGS
@@ -612,18 +612,18 @@ impl PaintStateReclipRestExt for PaintState {
     }
     shrink_set(&mut ps.unresolved_anchor_warnings, 16);
     if let Some(pixel_snap) = ps.pixel_snap.get_mut() {
-        pixel_snap.rest(&tree.node_index);
+        pixel_snap.rest(tree);
     }
     if let Some(text_quads) = ps.text_quads.get_mut() {
         let seen = &ps.seen;
         if idle_rest {
             text_quads.rest(true, |id| {
-                tree.node_index.get(&id).is_some_and(|&i| seen.get(i).copied().unwrap_or(false))
+                tree.slot_of_id(id).is_some_and(|i| seen.get(i).copied().unwrap_or(false))
             });
         } else {
             text_quads.trim_unused(
-                |id| tree.node_index.contains_key(&id),
-                |id| tree.node_index.get(&id).is_some_and(|&i| seen.get(i).copied().unwrap_or(false)),
+                |id| tree.slot_of_id(id).is_some(),
+                |id| tree.slot_of_id(id).is_some_and(|i| seen.get(i).copied().unwrap_or(false)),
             );
         }
     }

@@ -39,7 +39,7 @@ use crate::runtime::paint::PaintSlotExt;
     if !path_changed && !flags_changed && !ring_changed {
         return;
     }
-    let n = tree.nodes.len();
+    let n = tree.live_len();
     let mark_path = |path: &str, scan_flags: &mut [u8]| {
         if let Some(f) = tree.index_of_path(path) {
             let mut cur = Some(f);
@@ -75,7 +75,7 @@ use crate::runtime::paint::PaintSlotExt;
                 }
             } else {
                 for j in f + 1..n {
-                    if tree.node(j).parent().is_none_or(|p| p < f) {
+                    if !tree.contains_descendant(f, j) {
                         break;
                     }
                     mark_desc(j, scan_flags);
@@ -110,7 +110,7 @@ use crate::runtime::paint::PaintSlotExt;
     }
     if ring_changed {
         for id in [k.prev_default_ring, cur_default_ring].into_iter().flatten() {
-            if let Some(&i) = tree.node_index.get(&id)
+            if let Some(i) = tree.slot_of_id(id)
                 && i < n
             {
                 k.scan_flags[i] |= SCAN_MOVED | SCAN_LAYOUT_CAND;
@@ -123,7 +123,7 @@ use crate::runtime::paint::PaintSlotExt;
         let old_seg = old_focus.and_then(|p| p.rsplit('/').next());
         let new_seg = cur_focus.and_then(|p| p.rsplit('/').next());
         let check_group = old_kb || new_kb;
-        for (i, node) in tree.nodes.iter().enumerate() {
+        for (i, node) in tree.walk_nodes() {
             if (k.scan_flags[i] & SCAN_MOVED) != 0 {
                 continue;
             }
@@ -155,9 +155,9 @@ use crate::runtime::paint::PaintSlotExt;
 /// Marks only nodes whose link hover/press/focus paint is active on the current or previous
 /// frame so idle link-bearing text nodes keep cleanly without poisoning their ancestors.
 #[doc(hidden)] pub fn mark_links_dirty(tree: &crate::runtime::types::TreeState, k: &mut PaintKeep, cur_links: [Option<NodeId>; 2]) {
-    let n = tree.nodes.len();
+    let n = tree.live_len();
     for id in k.prev_link_nodes.into_iter().chain(cur_links).flatten() {
-        if let Some(&i) = tree.node_index.get(&id) && i < n { k.scan_flags[i] |= SCAN_MOVED | SCAN_LAYOUT_CAND; }
+        if let Some(i) = tree.slot_of_id(id) && i < n { k.scan_flags[i] |= SCAN_MOVED | SCAN_LAYOUT_CAND; }
     }
     k.prev_link_nodes = cur_links;
 }
@@ -166,7 +166,7 @@ use crate::runtime::paint::PaintSlotExt;
 /// Pass-0 siblings with no lifted descendants record and copy cleanly.
 #[doc(hidden)] pub fn prepare_lifted(rt: &mut RuntimeCore, tree_order: bool) {
     let tree = &rt.tree;
-    let n = tree.nodes.len();
+    let n = tree.live_len();
     let lifted_anchors = &rt.paint.lifted_anchors;
     let is_lifted_root = |i: usize| {
         tree.node(i).vis_flags.raise()
@@ -235,7 +235,7 @@ pub(super) fn mark_row_pose_ancestors(rt: &mut RuntimeCore) {
     }
     let tree = &rt.tree;
     let scan_flags = &mut keep.or_insert().scan_flags;
-    let n = tree.nodes.len().min(scan_flags.len());
+    let n = tree.live_len().min(scan_flags.len());
     let limit = n.min(row_dy_exact.len().max(row_phase_pt.len()));
     let mut mark_node = |j: usize| {
         if j >= limit {
@@ -296,7 +296,7 @@ pub(super) fn has_descendant_row_pose(rt: &RuntimeCore, i: usize) -> bool {
         return false;
     }
     let tree = &rt.tree;
-    let n = tree.nodes.len();
+    let n = tree.live_len();
     if i >= n || tree.node(i).scroll.is_some() {
         return false;
     }

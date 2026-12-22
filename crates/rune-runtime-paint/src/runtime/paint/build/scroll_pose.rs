@@ -146,13 +146,13 @@ impl PaintBuildScrollPoseCoreExt for RuntimeCore {
         let mut anc_had_phase = false;
         let mut anc_had_dy = false;
         let mut cum_row_dy = own_rdy_exact;
-        let mut cur = if self.tree.nodes[i].above.is_some() {
+        let mut cur = if self.tree.node(i).above.is_some() {
             return None;
         } else {
-            self.tree.nodes[i].parent()
+            self.tree.node(i).parent()
         };
         while let Some(anc) = cur {
-            let n = &self.tree.nodes[anc];
+            let n = self.tree.node(anc);
             if n.scroll.is_some() && n.scroll_axes.y() {
                 return Some((anc, anc_had_phase, anc_had_dy, cum_row_dy));
             }
@@ -218,7 +218,7 @@ impl PaintBuildScrollPoseCoreExt for RuntimeCore {
         let Some((scroll_idx, anc_had_phase, anc_had_dy, cum_row_dy)) = self.enclosing_scroll_row_ctx(i, rdy_exact) else {
             return;
         };
-        let scroll_id = self.tree.nodes[scroll_idx].id;
+        let scroll_id = self.tree.node(scroll_idx).id;
         let Some(st) = self.scroll.scrolls.get(&scroll_id) else {
             return;
         };
@@ -237,7 +237,7 @@ impl PaintBuildScrollPoseCoreExt for RuntimeCore {
             || touch_y;
         let pinned_tracking = st.pinned() && !direct_y && !scroll_driven;
         let aim_y = if pinned_tracking { self.viewport_pinned_aim_y(paint_scroll_idx, st) } else { None };
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let own_rigid = n.scroll.is_some() || n.scroll_axes.x() || n.growth.is_some();
         let node_id = n.id;
         // When `row_phase_pt == 0.0` (e.g. a reversed fold whose prefix cancelled back to zero while
@@ -331,7 +331,7 @@ impl PaintBuildScrollPoseCoreExt for RuntimeCore {
         rigid_px_y: f32,
         scale: f32,
     ) -> Option<f32> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let rest_h = if self.is_exiting(n.id) { 0.0 } else { self.node_h(n) };
         let own_phase = self.paint.row_phase_pt_at(i);
         let after_delta = self.paint.row_after_phase_pt_at(i) - own_phase;
@@ -346,7 +346,7 @@ impl PaintBuildScrollPoseCoreExt for RuntimeCore {
                 f64::from(self.paint.row_dy_at(i))
             };
             self.enclosing_scroll_row_ctx(i, own_rdy).and_then(|(scroll_idx, anc_had_phase, anc_had_dy, cum_row_dy)| {
-                let scroll_id = self.tree.nodes[scroll_idx].id;
+                let scroll_id = self.tree.node(scroll_idx).id;
                 let st = self.scroll.scrolls.get(&scroll_id)?;
                 let paint_idx = st.paint_scroll_idx.filter(|&si| si == scroll_idx)?;
                 let touch_y = self

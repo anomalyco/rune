@@ -12,7 +12,7 @@
 //! single atlas allocation with zero mid-entrance reallocations.
 
 use crate::render::{BlurCohortSlot, Instance, NO_CLIP};
-use crate::runtime::Node;
+use crate::runtime::types::TreeState;
 use crate::runtime::paint::intersect;
 
 /// Folds `opacity` (and presence `blur` when `gpu_presence_k.is_some()`) onto the already-opened
@@ -75,60 +75,13 @@ use crate::runtime::paint::intersect;
 
 /// Records a [`BlurCohortSlot`] reservation for node `i` when it is currently in an active
 /// `Entering`/`Exiting` presence transition carrying `blur > 0.0` (including delayed nodes
-/// waiting at `p.opacity == 0.0`) and its resting padded bounds intersect the viewport.
-///
-/// Takes disjoint field references so callers holding `&Node` (`&self.tree.nodes[i]`) incur zero
-/// borrow conflict.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn record_presence_blur_cohort_node(
-    cohort: &mut Vec<BlurCohortSlot>,
-    nodes: &[Node],
-    scene: &rune_motion::Scene,
-    present_len: usize,
-    enabled: bool,
-    i: usize,
-    raw_edges: [f32; 4],
-    pinh_scale: f32,
-    anchor: [f32; 2],
-    anchor_to: [f32; 2],
-    clip: [f32; 4],
-    vp: [f32; 4],
-    s: f32,
-    cur_blur_pt: f32,
-) {
-    if !enabled {
-        return;
-    }
-    let max_blur_pt = scene.active_presence_blur(nodes[i].id);
-    if !(max_blur_pt > 0.0 && max_blur_pt.is_finite()) {
-        return;
-    }
-    record_presence_blur_cohort_cold(
-        cohort,
-        nodes,
-        None,
-        present_len,
-        i,
-        raw_edges,
-        pinh_scale,
-        anchor,
-        anchor_to,
-        clip,
-        vp,
-        s,
-        max_blur_pt,
-        cur_blur_pt,
-    );
-}
-
-/// [`crate::runtime::types::TreeState`]-backed variant of [`record_presence_blur_cohort_node`]
+/// waiting at `p.opacity == 0.0`) and its resting padded bounds intersect the viewport,
 /// walking present descendants via `SlotTopo` when synchronized (skipping retained exiting tails).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime::paint) fn record_presence_blur_cohort_tree(
     cohort: &mut Vec<BlurCohortSlot>,
-    tree: &crate::runtime::types::TreeState,
+    tree: &TreeState,
     scene: &rune_motion::Scene,
     present_len: usize,
     enabled: bool,
@@ -151,8 +104,7 @@ pub(in crate::runtime::paint) fn record_presence_blur_cohort_tree(
     }
     record_presence_blur_cohort_cold(
         cohort,
-        &tree.nodes,
-        tree.topo_is_synced().then_some(tree),
+        tree,
         present_len,
         i,
         raw_edges,
@@ -172,8 +124,7 @@ pub(in crate::runtime::paint) fn record_presence_blur_cohort_tree(
 #[allow(clippy::too_many_arguments)]
 fn record_presence_blur_cohort_cold(
     cohort: &mut Vec<BlurCohortSlot>,
-    nodes: &[Node],
-    topo_tree: Option<&crate::runtime::types::TreeState>,
+    tree: &TreeState,
     present_len: usize,
     i: usize,
     raw_edges: [f32; 4],
@@ -200,7 +151,7 @@ fn record_presence_blur_cohort_cold(
     let halo = (3.0 * max_blur_pt * eff_scale).ceil();
     let [mut bl, mut bt, mut br, mut bb] = [0.0f32; 4];
     let mut add_shadows = |node_idx: usize| {
-        let m = &nodes[node_idx];
+        let m = tree.node(node_idx);
         for (k, sh) in m.vis.shadows.iter().enumerate() {
             if sh.inset {
                 continue;
@@ -223,7 +174,7 @@ fn record_presence_blur_cohort_cold(
         }
     };
     add_shadows(i);
-    if let Some(tree) = topo_tree {
+    if tree.topo_is_synced() {
         if tree.is_present(i) {
             let mut cur = tree.walk_preorder_skip(i);
             while let Some(j) = cur.next() {
@@ -237,10 +188,10 @@ fn record_presence_blur_cohort_cold(
             }
         }
     } else {
-        let live_end = present_len.min(nodes.len());
+        let live_end = present_len.min(tree.live_len());
         if i < live_end {
             let mut j = i + 1;
-            while j < live_end && nodes[j].parent().is_some_and(|p| p >= i) {
+            while j < live_end && tree.contains_descendant(i, j) {
                 add_shadows(j);
                 j += 1;
             }
@@ -276,7 +227,7 @@ fn record_presence_blur_cohort_cold(
     }
     let cur_sigma_px = if cur_blur_pt.is_finite() { cur_blur_pt.max(0.0) * eff_scale } else { 0.0 };
     cohort.push(BlurCohortSlot {
-        node_id: nodes[i].id.0,
+        node_id: tree.node(i).id.0,
         rect: [e[0] as i32, e[1] as i32, w, h],
         needs_direct_scratch: cur_sigma_px > 1.33,
     });

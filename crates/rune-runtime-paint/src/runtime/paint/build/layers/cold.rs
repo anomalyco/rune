@@ -77,7 +77,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn prepare_dissolve_cold(&mut self) {
-        let n_nodes = self.tree.nodes.len();
+        let n_nodes = self.tree.live_len();
         self.paint.dissolve_scratch.resize(n_nodes, false);
         let focus_keyboard = self.kbd.focus.keyboard();
         let focus_path = self.kbd.focus.path();

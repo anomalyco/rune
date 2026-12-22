@@ -168,7 +168,7 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
     /// aligns `corr` to the resting target pixel grid during early motion; pinned viewports keep
     /// `from_corr` locked while `SnapPhase` absorbs the pinned reflow so `rc == from_corr` at rest.
     fn scroll_rigid_motion_y(&self, i: usize, st: &ScrollState, stuck_y: bool) -> (bool, bool, bool, bool) {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let id = n.id;
         let hold_spine_moving = n.scroll.is_some()
             && self.scroll.requests.has_keeps()
@@ -235,7 +235,7 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
         i: usize,
         st: &ScrollState,
     ) -> Option<f64> {
-        if !st.pinned() || !self.tree.nodes[i].scroll.is_some_and(|sp| sp.stick_bottom) {
+        if !st.pinned() || !self.tree.node(i).scroll.is_some_and(|sp| sp.stick_bottom) {
             return None;
         }
         let raw_overflow = st
@@ -245,8 +245,8 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
         let rest_lag = self
             .scroll_content(i)
             .and_then(|c| {
-                let c_top = rest_rect(self.tree.nodes[c].id)?.edges()[1];
-                let vp_bot = rest_rect(self.tree.nodes[i].id)?.edges()[3];
+                let c_top = rest_rect(self.tree.node(c).id)?.edges()[1];
+                let vp_bot = rest_rect(self.tree.node(i).id)?.edges()[3];
                 Some(f64::from(
                     (c_top - self.node_target(c)[1]) - (vp_bot - self.node_target(i)[3]),
                 ))
@@ -273,9 +273,9 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
         if !self.paint.pixel_snap.or_init().any_snapped_y_this_frame() {
             return false;
         }
-        let mut cur = self.tree.nodes[i].parent();
+        let mut cur = self.tree.node(i).parent();
         while let Some(p) = cur {
-            let pn = &self.tree.nodes[p];
+            let pn = self.tree.node(p);
             if pn.scroll.is_some() && self.paint.pixel_snap.or_init().snapped_y_this_frame(pn.id) {
                 return true;
             }
@@ -296,7 +296,7 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
         (drawn_y, stuck_y): (Option<f64>, bool),
         s: f32,
     ) {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let is_scroll = n.scroll.is_some() || n.scroll_axes.x();
         let is_growth = n.growth.is_some();
         if !is_scroll && !is_growth {
@@ -353,14 +353,14 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
                     let mut dy = 0.0;
                     let mut child = i;
                     let owners = std::iter::from_fn(|| {
-                        let node = &self.tree.nodes[child];
+                        let node = self.tree.node(child);
                         if node.above.is_some() { return None; }
                         let parent = node.parent()?;
                         dy += if self.paint.row_dy_exact.is_empty() {
                             f64::from(self.paint.row_dy_at(child))
                         } else { self.paint.row_dy_exact_at(child) };
                         child = parent;
-                        Some(self.tree.nodes[parent].id)
+                        Some(self.tree.node(parent).id)
                     });
                     let local_phase = drawn_y.is_some_and(|d| (d * f64::from(s)).fract() != 0.0)
                         || next_cold.snap_phase != pcold.snap_phase;

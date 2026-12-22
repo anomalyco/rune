@@ -228,19 +228,19 @@ fn has_own_inh_handle_and_keep_copy_siblings_remap_parity() {
     let mut last = (0u32, 0u32);
     // Matches `parent_cold` (`1`) -> reuses `1` without pushing.
     assert_eq!(
-        shift::remap_kept_inh_cold_uncached(nodes, &inh_scratch, &mut inh_cold, &k, (r0_ix, r0_ix, r0_ix), 1, &mut last),
+        shift::remap_kept_inh_cold_uncached(&rt.core().tree, &inh_scratch, &mut inh_cold, &k, (r0_ix, r0_ix, r0_ix), 1, &mut last),
         1,
     );
     assert_eq!(inh_cold.len(), 2);
     // Matches `last` -> reuses `1` without pushing.
     assert_eq!(
-        shift::remap_kept_inh_cold_uncached(nodes, &inh_scratch, &mut inh_cold, &k, (r0_ix, r0_ix, r1_ix), 1, &mut last),
+        shift::remap_kept_inh_cold_uncached(&rt.core().tree, &inh_scratch, &mut inh_cold, &k, (r0_ix, r0_ix, r1_ix), 1, &mut last),
         1,
     );
     assert_eq!(inh_cold.len(), 2);
     // Distinct from `parent_cold` with `snap_parent.is_some()` -> bypasses tail scan and pushes `3`.
     assert_eq!(
-        shift::remap_kept_inh_cold_uncached(nodes, &inh_scratch, &mut inh_cold, &k, (r0_ix, r0_ix, r1_ix), 2, &mut last),
+        shift::remap_kept_inh_cold_uncached(&rt.core().tree, &inh_scratch, &mut inh_cold, &k, (r0_ix, r0_ix, r1_ix), 2, &mut last),
         3,
     );
     assert_eq!(inh_cold.len(), 3);

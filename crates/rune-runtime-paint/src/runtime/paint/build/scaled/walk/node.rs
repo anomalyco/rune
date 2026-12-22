@@ -60,14 +60,14 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
             && mask < 0.0
             && anchor == anchor_to
             && (own_sc - 1.0).abs() <= 1e-5
-            && { let t = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i); (p.rect.x - t[0]).abs() < 0.5 && (p.rect.y - t[1]).abs() < 0.5 && (p.rect.x + p.rect.w - t[2]).abs() < 0.5 && (p.rect.y + p.rect.h - t[3]).abs() < 0.5 };
+            && { let t = self.node_target(i); (p.rect.x - t[0]).abs() < 0.5 && (p.rect.y - t[1]).abs() < 0.5 && (p.rect.x + p.rect.w - t[2]).abs() < 0.5 && (p.rect.y + p.rect.h - t[3]).abs() < 0.5 };
         if !clipped_cull && !unclipped_cull {
             return None;
         }
         if self.scene.store().active_len() != 0 {
             return None;
         }
-        let end = subtree_end_fast(&self.tree.nodes, &self.paint.keep.or_init().recs, i);
+        let end = subtree_end_fast(&self.tree, &self.paint.keep.or_init().recs, i);
         if end <= i + 1 {
             return None;
         }
@@ -181,7 +181,7 @@ impl PaintIsolatedNodeWith for RuntimeCore {
         let mut fade_origin = pcold_in.paint_fade_origin;
         let mut rounded = pcold_in.rounded;
 
-        let nt = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i);
+        let nt = self.node_target(i);
         let press_k = pose::interaction_scale(&self.scene, n, nt);
         let press_xy = presented_press_scale_xy(&self.scene, n, nt);
         let has_press_offset = n.handlers.get().is_some_and(|h| h.press_offset.is_some());

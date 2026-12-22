@@ -165,7 +165,7 @@ fn find_owner_checked<T>(
 fn all_quiet_owned(rt: &RuntimeCore, keep: &PaintKeep, a: &[NodeId], b: &[NodeId]) -> bool {
     let queries = a.len().saturating_add(b.len());
     if queries == 0 { return true; }
-    let (c, nodes, store) = (&keep.cycles, &rt.tree.nodes, rt.scene.store());
+    let (c, tree, store) = (&keep.cycles, &rt.tree, rt.scene.store());
     let has_tracks = !c.track_slots.is_empty() || !c.offsets.is_empty() || !c.fill_slots.is_empty();
     if c.slides.is_empty() && !has_tracks { return false; }
     // `offsets` are always ascending/disjoint; `slides` and `track_slots` are too unless the prior
@@ -184,12 +184,12 @@ fn all_quiet_owned(rt: &RuntimeCore, keep: &PaintKeep, a: &[NodeId], b: &[NodeId
     };
     let (mut slide_spans, mut track_spans) = (None, None);
     a.iter().chain(b).all(|&id| {
-        let idx = rt.tree.node_index.get(&id).copied();
-        let mounted = if same_tree { idx.filter(|&i| nodes.get(i).is_some_and(|n| n.id == id)) } else { None };
+        let idx = tree.slot_of_id(id);
+        let mounted = if same_tree { idx.filter(|&i| tree.get_node(i).is_some_and(|n| n.id == id)) } else { None };
         let in_raw = |root_id: NodeId, s: usize, e: usize| root_id == id || idx.is_some_and(|i| (s..e).contains(&i));
         if !c.slides.is_empty() && mounted.map_or_else(
-            || c.slides.iter().any(|sl| sl.owns_subtree_id(nodes, id)),
-            |i| span_set_contains(&c.slides, i, mode, &mut slide_spans, |sl| (sl.window, sl.end), |sl| sl.end <= nodes.len()),
+            || c.slides.iter().any(|sl| sl.owns_subtree_id(tree, id)),
+            |i| span_set_contains(&c.slides, i, mode, &mut slide_spans, |sl| (sl.window, sl.end), |sl| sl.end <= tree.live_len()),
         ) { return true; }
         if !has_tracks { return false; }
         if !c.fill_slots.is_empty()
@@ -376,7 +376,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
                 || (track_slots.is_empty() && offsets.is_empty() && fill_slots.is_empty())
             { return true; }
             let mounted_of = |nid: NodeId| {
-                if same_tree { self.tree.node_index.get(&nid).copied().filter(|&i| self.tree.nodes.get(i).is_some_and(|n| n.id == nid)) }
+                if same_tree { self.tree.slot_of_id(nid).filter(|&i| self.tree.get_node(i).is_some_and(|n| n.id == nid)) }
                 else { None }
             };
             let (mut track_ids, mut off_ids, multi) = (None, None, active_len > 1);
@@ -430,8 +430,8 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         let draws = self.paint.element_shaders();
         if draws.is_empty() { return false; }
         let keep = self.paint.keep.or_init();
-        let (recs, extras, nodes) = (&keep.recs, &keep.rec_extras, &self.tree.nodes);
-        if !keep.is_recording() || recs.len() != nodes.len() {
+        let (recs, extras, tree) = (&keep.recs, &keep.rec_extras, &self.tree);
+        if !keep.is_recording() || recs.len() != tree.live_len() {
             return true;
         }
         // Only use `partition_point` when `draws.len() > 2`, structural guards exclude lifted/cached/
@@ -462,7 +462,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             let Some(owner) = find_owner_checked(
                 recs, mono_recs, |r| r.inst_start <= layer_idx,
                 |r| r.capture_slot() == 0 && (r.inst_start..r.inst_end(extras)).contains(&layer_idx),
-                |i| nodes[i].parent(),
+                |i| tree.node(i).parent(),
             ) else { return true; };
             let node = self.tree.node(owner);
             if recs[owner].id != node.id || node.hidden() { return true; }
@@ -604,7 +604,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         // runtime state.
         self.paint
             .slide_poses(
-                &self.tree.nodes,
+                &self.tree,
                 self.tree.geom(&self.commit.layout),
                 &self.motion,
                 &self.scene,
@@ -666,7 +666,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         }
         self.apply_rotations_with(&turns, &mut patched, false);
         self.paint.apply_slides(
-            &self.tree.nodes,
+            &self.tree,
             self.tree.geom(&self.commit.layout),
             &self.scene,
             &mut self.instances,
@@ -696,12 +696,12 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             self.apply_single_offset_slot(step, &mut patched);
         }
         if has_track_or_offset {
-            let node_index = &self.tree.node_index;
+            let tree = &self.tree;
             prune_patched_track_moved(
                 self.paint.keep.or_insert(),
                 &opacity_plan,
                 &offset_plan,
-                |id, start, end| node_index.get(&id).is_some_and(|&i| i >= start && i < end),
+                |id, start, end| tree.slot_of_id(id).is_some_and(|i| i >= start && i < end),
             );
         }
         if let Some(cp) = caret_plan {
@@ -740,7 +740,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         patched.clear();
         self.paint.keep.or_insert().cycles.quiet_patched = patched;
         put_quiet_plans(self, opacity_plan, offset_plan);
-        self.paint.record_idle_skip_hits(self.tree.nodes.len());
+        self.paint.record_idle_skip_hits(self.tree.live_len());
         let mut sources = 0u16;
         if self.motion.loops_active() {
             sources |= AnimSource::LOOP;

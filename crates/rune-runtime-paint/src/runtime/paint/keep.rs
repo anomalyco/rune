@@ -393,7 +393,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         if !retry_pass && !second && !is_snap && !flying && !has_lifted && !k.off_once
             && !self.paint.spatial.frame_enabled && !self.paint.spatial.prev_had_spatial && let Some(share_key) = key
         {
-            bank::maybe_swap_for_frame(k, &self.tree.nodes, share_key, atlas_stamp); if k.swapped_from_bank { k.prev_instances_stamp = (0, 0, 0, 0); }
+            bank::maybe_swap_for_frame(k, &self.tree, share_key, atlas_stamp); if k.swapped_from_bank { k.prev_instances_stamp = (0, 0, 0, 0); }
         }
         let prev_stamp = k.atlas_stamp;
         let evicted_pages = k.page_track.begin(&self.text.atlas);
@@ -417,7 +417,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         if was_off_once || key.is_none() || (prev_key.is_some() && prev_key != key) { k.bank.clear(); }
         k.on = key.is_some() && key == prev_key && !second && retry_stamp_ok && !was_off_once && prev_hits_ok;
         (k.key, k.vp) = (key, vp);
-        let n = self.tree.nodes.len();
+        let n = self.tree.live_len();
         #[cfg(debug_assertions)] cold::reset_verify(k, n);
         if retry_pass && k.recording && k.on && k.scan_flags.len() == n && k.own_at.len() == n && k.end.len() == n && k.old.len() == n { self.keep_finish_retry_begin(evicted_pages); return; }
         if !k.recording {
@@ -465,7 +465,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             true
         } else {
             debug_assert!(!same_topo_known || k.prev.iter().enumerate().all(|(i, r)| r.id == self.tree.node(i).id));
-            cold::match_prev_topo_cold(k, &self.tree.nodes, n, same_topo_known)
+            cold::match_prev_topo_cold(k, &self.tree, n, same_topo_known)
         };
         let (has_sticky, prev_has_sticky) = (self.tree.has_sticky, k.prev_has_sticky);
         let (prev_plain_own, prev_exiting_start, prev_any_screen_box, prev_lifted_gen) = (k.prev_plain_own, k.prev_exiting_start as usize, k.prev_any_screen_box, k.prev_lifted_gen);
@@ -488,7 +488,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             cold::verify_bank_stamps(self, n);
         } else {
             for id in &k.moved {
-                if let Some(&i) = self.tree.node_index.get(id) && i < n { k.scan_flags[i] |= SCAN_MOVED; }
+                if let Some(i) = self.tree.slot_of_id(*id) && i < n { k.scan_flags[i] |= SCAN_MOVED; }
             }
             self.reconcile_virtual_origin_steps(n, same_topo);
         }
@@ -563,7 +563,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         k.same_layer_order = same_topo_known && prev_layer_order_gen == Some(layer_order_gen);
         k.cur_layer_order_gen = Some(layer_order_gen);
         k.same_topo.text_fill_gen_at_paint = text_fill_gen;
-        layout_shift::propagate_scan_flags(same_topo && reuse_end, &self.tree.nodes, &k.prev, &k.old, &k.end, &mut k.scan_flags);
+        layout_shift::propagate_scan_flags(same_topo && reuse_end, &self.tree, &k.prev, &k.old, &k.end, &mut k.scan_flags);
         if k.swapped_from_bank { layout_shift::clear_layout_cand(&mut k.scan_flags); }
         #[cfg(any(test, feature = "test-helpers"))] { k.last_same_topo_fast = same_topo_known; k.last_clean_span_fast = fast_clean_own.is_some(); }
         k.global_miss_reason = None;
@@ -629,13 +629,13 @@ impl PaintKeepCoreExt for RuntimeCore {
 /// Clears `REC_FLAG_KEPT_COPY` unconditionally from `start` through every ancestor up to the root
 /// so an in-place `extra_base` relocation invalidates the contiguous pre-order `rec_extras` flag.
 #[inline]
-#[doc(hidden)] pub fn clear_kept_copy_chain(nodes: &[Node], recs: &mut [PaintRec], start: usize) {
+#[doc(hidden)] pub fn clear_kept_copy_chain(tree: &crate::runtime::types::TreeState, recs: &mut [PaintRec], start: usize) {
     let mut cur = Some(start);
     while let Some(idx) = cur {
         if let Some(rec) = recs.get_mut(idx) {
             rec.set_kept_copy(false);
         }
-        cur = nodes.get(idx).and_then(|n| n.parent());
+        cur = tree.parent_of(idx);
     }
 }
 

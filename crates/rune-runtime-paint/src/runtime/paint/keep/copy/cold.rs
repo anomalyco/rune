@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use crate::frame::stage::PaintKeepMissReason;
-use crate::runtime::{RuntimeCore, paint::{PaintSlotExt, inh::{self, Inh, InhCold}, pixel_snap}, types::Node};
+use crate::runtime::{RuntimeCore, paint::{PaintSlotExt, inh::{self, Inh, InhCold}, pixel_snap}, types::TreeState};
 use crate::text::TextSystem;
 use super::spatial_empty;
 use super::super::{KeepBases, NONE, PaintKeep, PaintRec, SCAN_KEEP, SCAN_LIFTED_EXCL, SCAN_MOVED, SCAN_RANGED, pages, reclip, scan, shift};
@@ -134,7 +134,7 @@ pub(super) fn check_cull_shift_empty(rt: &RuntimeCore, (i, o, end): (usize, usiz
         cull_miss = true;
         r.inh == inh && rounded_none && rt.paint.spatial.active_rigid_sid().is_none()
             && !k.has_prev_dot_cycle_in(o, r.end as usize)
-            && spatial_empty::offscreen_empty_across_cull_shift(&rt.tree.nodes, i, end, r, k.prev_shift[o], pc, cc)
+            && spatial_empty::offscreen_empty_across_cull_shift(&rt.tree, i, end, r, k.prev_shift[o], pc, cc)
     });
     if ok { None } else if cull_miss { Some(PaintKeepMissReason::ClipChanged) } else { Some(PaintKeepMissReason::KeepDisabled) }
 }
@@ -217,8 +217,8 @@ pub(super) fn arm_debug_verify(k: &mut PaintKeep, i: usize, o: usize, end: usize
     if imgs_r[1] > imgs_r[0] { k.images.extend_from_slice(&k.prev_images[imgs_r[0] as usize..imgs_r[1] as usize]); }
 }
 
-#[cold] #[inline(never)] pub(super) fn keep_true_outlines(nodes: &[Node], text: &mut TextSystem, k: &mut PaintKeep, i: usize, end: usize) {
-    for node in &nodes[i..end] { if node.text().is_some() { text.keep_outline_moving(node.id.0); } }
+#[cold] #[inline(never)] pub(super) fn keep_true_outlines(tree: &TreeState, text: &mut TextSystem, k: &mut PaintKeep, i: usize, end: usize) {
+    for j in i..end { let node = tree.node(j); if node.text().is_some() { text.keep_outline_moving(node.id.0); } }
     k.has_outlines = true;
 }
 

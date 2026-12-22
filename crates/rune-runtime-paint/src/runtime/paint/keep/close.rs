@@ -90,10 +90,10 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 let layer_opacity = self.instances[start].fill[3];
                 let folded = if active_cache.is_some_and(|ac| ac.instance_start == start) {
                     let ac = active_cache.take().unwrap();
-                    self.paint.close_cached_layer(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, self.track_marks, &mut self.text, self.commit.commit_gen(), ac, start, surface_start, glyph_count);
+                    self.paint.close_cached_layer(&self.tree, &mut self.instances, &mut self.surfaces, &mut self.marks, self.track_marks, &mut self.text, self.commit.commit_gen(), ac, start, surface_start, glyph_count);
                     self.instances.len() < before
                 } else {
-                    self.paint.end_paint_layer(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, start, surface_start)
+                    self.paint.end_paint_layer(&self.tree, &mut self.instances, &mut self.surfaces, &mut self.marks, start, surface_start)
                 };
                 // A scope folded into its one primitive took its marker out: what its subtree
                 // recorded after the marker moved down one.
@@ -134,7 +134,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 if !closed.keep() { k.recs[p].set_keep(false); }
                 if !closed.layout_vis() { k.recs[p].set_layout_vis(false); }
                 if closed.has_marker() { k.recs[p].set_has_marker(true); }
-                shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, r, p);
+                shift::fold_into_parent_in(&self.tree, &mut k.shift, closed, r, p);
             }
             next_r = k.open.last().copied();
             #[cfg(debug_assertions)]
@@ -147,7 +147,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
     /// The end of a paint: what was moved is painted, and what wasn't kept is said.
     fn keep_end(&mut self) {
         self.paint.close_slide(self.instances.len(), self.env.scale);
-        let n = self.tree.nodes.len();
+        let n = self.tree.live_len();
         let k = self.paint.keep.or_insert();
         k.moved.clear();
         #[cfg(debug_assertions)]
@@ -199,12 +199,12 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
             if k.cur_bank_stamps.len() == n
                 && (!k.swapped_from_bank || k.bank_text_release_gen == self.tree.text_release_gen)
             {
-                super::bank::mask_snap_off(&mut k.cur_bank_stamps, &self.tree.nodes, inh);
+                super::bank::mask_snap_off(&mut k.cur_bank_stamps, &self.tree, inh);
                 k.bank.finish_capture(next_guard, 0, n);
                 #[cfg(debug_assertions)]
                 {
                     let mut expected = Vec::new();
-                    super::bank::capture_all(&mut expected, &mut k.bank, &self.scene, &self.tree.nodes, geom, &self.text, inh);
+                    super::bank::capture_all(&mut expected, &mut k.bank, &self.scene, &self.tree, geom, &self.text, inh);
                     debug_assert!(k.cur_bank_stamps == expected, "pre-captured BankStamp diverged from capture_all");
                 }
             } else if !k.swapped_from_bank
@@ -222,7 +222,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                     &k.scan_flags,
                     &mut k.bank,
                     &self.scene,
-                    &self.tree.nodes,
+                    &self.tree,
                     geom,
                     &self.text,
                     inh,
@@ -234,7 +234,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                             &mut k.cur_bank_stamps,
                             &mut k.bank,
                             &self.scene,
-                            &self.tree.nodes,
+                            &self.tree,
                             geom,
                             &self.text,
                             inh,
@@ -246,7 +246,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 #[cfg(debug_assertions)]
                 if incremental.is_some() {
                     let mut expected = Vec::new();
-                    super::bank::capture_all(&mut expected, &mut k.bank, &self.scene, &self.tree.nodes, geom, &self.text, inh);
+                    super::bank::capture_all(&mut expected, &mut k.bank, &self.scene, &self.tree, geom, &self.text, inh);
                     debug_assert!(k.cur_bank_stamps == expected, "incremental BankStamp diverged from capture_all");
                 }
             } else {
@@ -254,7 +254,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                     &mut k.cur_bank_stamps,
                     &mut k.bank,
                     &self.scene,
-                    &self.tree.nodes,
+                    &self.tree,
                     geom,
                     &self.text,
                     inh,

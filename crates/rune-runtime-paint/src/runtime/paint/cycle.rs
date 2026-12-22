@@ -393,12 +393,12 @@ impl Slot {
     }
 
     #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers"))), allow(dead_code))]
-    fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
+    fn push_rewind_nodes(&self, tree: &crate::runtime::types::TreeState, out: &mut Vec<usize>) {
         if !self.has_rewind_target { return; }
-        let n = &nodes[self.node];
+        let n = tree.node(self.node);
         if n.key.is_some() || n.trace_name.is_some() { out.push(self.node); }
         for &(child, _, _) in &self.descendants {
-            let m = &nodes[child];
+            let m = tree.node(child);
             if m.key.is_some() || m.trace_name.is_some() { out.push(child); }
         }
     }

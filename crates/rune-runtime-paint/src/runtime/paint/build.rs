@@ -214,7 +214,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             let has_children = next.is_some_and(|j| self.tree.node(j).parent() == Some(i));
             let mut isolate = effective_opacity > 0.001 && (p.blur > 0.0 || dissolve || additive_parent
                 || (paint_own > 0.001 && (paint_own < 1.0 || cycle_iso) && (has_children || cold::faded_leaf_isolates_cold(self, n, shape_size, s))));
-            let nt = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i);
+            let nt = self.node_target(i);
             let (press_k, state_scale_end, state_scale_anim) = pose::interaction_scales(&self.scene, n, nt);
             let press_xy = presented_press_scale_xy(&self.scene, n, nt);
             let (press_off, press_target, own_press_by) = if n.handlers.get().is_some_and(|h| h.press_offset.is_some()) { cold::resolve_press_offset_cold(&self.scene, n.id) } else { ([0.0; 2], [0.0; 2], [0.0; 2]) };
@@ -361,7 +361,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             } else { None };
             let mut r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
             let base_can_snap = !snap_disabled && p.transform.rotate == 0.0 && !own_has_3d && !n.vis.has_layer_affine() && press_xy.is_none();
-            let (counter_slide_parent, can_snap) = if has_loops { cold::resolve_slide_snap_cold(&self.tree.nodes, &self.motion, self.reduced_motion, i, base_can_snap) } else { (None, base_can_snap) };
+            let (counter_slide_parent, can_snap) = if has_loops { cold::resolve_slide_snap_cold(&self.tree, &self.motion, self.reduced_motion, i, base_can_snap) } else { (None, base_can_snap) };
             let snap_vp = node_vp;
             let snaps = can_snap && (pinh.in_cache() || n.vis_flags.cache() || {
                 let m = filter_margin + 2.0;
@@ -411,7 +411,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             let cur_pinh_scale = self.paint.inh_mod_of(&pinh).scale;
             let no_off_snap = n.vis.cold.get().is_some_and(|c| c.no_offset_snap)
                 && can_snap && !is_flight && unscaled && pc_snap_layer == 0 && (cur_pinh_scale - 1.0).abs() <= 1e-5 && pc_anchor_eq;
-            let marquee_snap = n.looping.is_some() && paint_state::PaintState::marquee_snaps(&self.tree.nodes, &self.motion, self.reduced_motion, i);
+            let marquee_snap = n.looping.is_some() && paint_state::PaintState::marquee_snaps(&self.tree, &self.motion, self.reduced_motion, i);
             if !self_contained && !no_off_snap && can_snap && !is_flight
                 && unscaled
                 && pc_snap_layer == 0

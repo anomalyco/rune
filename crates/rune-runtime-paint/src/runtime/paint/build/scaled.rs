@@ -363,7 +363,7 @@ impl<'a> ScaledGuard<'a> {
             // Window-scope walks visit every ancestor before its descendants, so swapping
             // `inh_scratch` with `isolated_inh_scratch` isolates inheritance in O(1) without
             // copying per-node entries.
-            let n_nodes = guard.core.tree.nodes.len();
+            let n_nodes = guard.core.tree.live_len();
             if guard.core.paint.isolated_inh_scratch.len() < n_nodes {
                 guard.core.paint.isolated_inh_scratch.resize(n_nodes, Inh::default());
             }
@@ -552,7 +552,7 @@ fn paint_window_region_at_scale_inner(
     let order = if !core.paint.layer_paint_order.is_empty() {
         WalkOrder::Indexed(core.paint.layer_paint_order.len())
     } else {
-        WalkOrder::Sequential(core.tree.nodes.len())
+        WalkOrder::Sequential(core.tree.live_len())
     };
     if order.is_empty() {
         let empty = core.empty_scaled_paint_parts(size, scale);

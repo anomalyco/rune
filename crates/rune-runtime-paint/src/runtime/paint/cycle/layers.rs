@@ -34,7 +34,7 @@ impl PaintStateCycleLayersExt for paint_state::PaintState {
     /// cycle slot or shifts recorded slots on a fold. Returns `true` when `end_layer` removed the
     /// layer marker (`instances.len() < before`).
     fn end_paint_layer(
-        &mut self, nodes: &[Node], instances: &mut Vec<Instance>,
+        &mut self, tree: &crate::runtime::types::TreeState, instances: &mut Vec<Instance>,
         surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>,
         start: usize, surface_start: usize,
     ) -> bool {
@@ -90,11 +90,11 @@ impl PaintStateCycleLayersExt for paint_state::PaintState {
             }
         }
         if is_cycle {
-            self.finish_cycle_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, unscaled);
+            self.finish_cycle_layer(tree, instances, surfaces.len(), start, before, primitives, folded, unscaled);
         } else if is_sequence {
-            sequence::finish_layer(self, nodes, instances, surfaces.len(), start, before, primitives, folded, unscaled);
+            sequence::finish_layer(self, tree, instances, surfaces.len(), start, before, primitives, folded, unscaled);
         } else if is_track {
-            self.finish_track_layer(nodes, instances, surfaces.len(), start, before, primitives, folded, unscaled);
+            self.finish_track_layer(tree, instances, surfaces.len(), start, before, primitives, folded, unscaled);
         } else if folded {
             self.keep.or_insert().cycles.layer_folded(start, primitives, opacity);
         }
@@ -103,7 +103,7 @@ impl PaintStateCycleLayersExt for paint_state::PaintState {
 
     #[allow(clippy::too_many_arguments)]
     fn finish_cycle_layer(
-        &mut self, nodes: &[Node], instances: &[Instance], surfaces_len: usize,
+        &mut self, tree: &crate::runtime::types::TreeState, instances: &[Instance], surfaces_len: usize,
         start: usize, before: usize, primitives: usize, folded: bool, unscaled: Option<([Instance; 8], usize)>,
     ) {
         let Some(oc) = self.keep.or_insert().cycles.open_cycle.take() else { return };
@@ -122,9 +122,9 @@ impl PaintStateCycleLayersExt for paint_state::PaintState {
             self.keep.or_insert().cycles.note_missed("a cycle in a layer");
             return;
         }
-        let mut has_rewind_target = nodes[oc.node].key.is_some() || nodes[oc.node].trace_name.is_some();
+        let mut has_rewind_target = tree.node(oc.node).key.is_some() || tree.node(oc.node).trace_name.is_some();
         let mut descendants = Vec::with_capacity(oc.end.saturating_sub(oc.node + 1));
-        for (j, m) in nodes.iter().enumerate().take(oc.end).skip(oc.node + 1) {
+        for j in (oc.node + 1)..oc.end.min(tree.live_len()) { let m = tree.node(j);
             if m.looping.is_some() || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) {
                 self.keep.or_insert().cycles.note_missed("a cycle with a nested loop");
                 return;
@@ -198,7 +198,7 @@ impl PaintStateCycleLayersExt for paint_state::PaintState {
         let rewind_exact = !has_rewind_target
             || (oc.opacity_scale == 1.0
                 && descendants.iter().all(|&(j, op_scale, _)| {
-                    !(nodes[j].key.is_some() || nodes[j].trace_name.is_some()) || op_scale == 1.0
+                    !(tree.node(j).key.is_some() || tree.node(j).trace_name.is_some()) || op_scale == 1.0
                 }));
         self.keep.or_insert().cycles.has_keyed_cycle |= has_rewind_target;
         self.keep.or_insert().cycles.has_inexact_rewind_cycle |= !rewind_exact;
@@ -211,8 +211,8 @@ impl PaintStateCycleLayersExt for paint_state::PaintState {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 #[doc(hidden)] pub trait PaintStateCycleLayersExt {
-    fn end_paint_layer(&mut self, nodes: &[Node], instances: &mut Vec<Instance>, surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>, start: usize, surface_start: usize) -> bool;
-    fn finish_cycle_layer(&mut self, nodes: &[Node], instances: &[Instance], surfaces_len: usize, start: usize, before: usize, primitives: usize, folded: bool, unscaled: Option<([Instance; 8], usize)>);
+    fn end_paint_layer(&mut self, tree: &crate::runtime::types::TreeState, instances: &mut Vec<Instance>, surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>, start: usize, surface_start: usize) -> bool;
+    fn finish_cycle_layer(&mut self, tree: &crate::runtime::types::TreeState, instances: &[Instance], surfaces_len: usize, start: usize, before: usize, primitives: usize, folded: bool, unscaled: Option<([Instance; 8], usize)>);
 }
 
 impl PaintCycleLayersCoreExt for RuntimeCore {
@@ -248,7 +248,7 @@ impl PaintCycleLayersCoreExt for RuntimeCore {
         if !(info.base_opacity > 0.0 && info.base_opacity * min_stop > 0.001 && scale > 0.0 && scale * min_stop > 0.001) {
             return;
         }
-        let end = super::super::slide::subtree_end(&self.tree.nodes, info.node);
+        let end = super::super::slide::subtree_end(&self.tree, info.node);
         let cycles = &mut self.paint.keep.or_insert().cycles;
         let icon_start = cycles.icons.len();
         cycles.open_cycle = Some(OpenCycle {

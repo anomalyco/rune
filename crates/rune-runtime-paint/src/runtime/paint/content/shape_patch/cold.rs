@@ -27,8 +27,8 @@ impl PaintFastState {
         if idle_rest { self.idle_stamp = None; }
         self.upload_prefix.invalidate();
         self.pending_shape_slot = None;
-        self.shape_slots.retain(|id, _| tree.node_index.contains_key(id));
-        self.painted_revs.retain(|id, _| tree.node_index.contains_key(id));
+        self.shape_slots.retain(|&id, _| tree.slot_of_id(id).is_some());
+        self.painted_revs.retain(|&id, _| tree.slot_of_id(id).is_some());
         self.staged_shape_spares.clear();
         crate::runtime::rest::shrink_map(&mut self.staged_shape_spares, 0);
         crate::runtime::rest::shrink_clear(&mut self.splice_scratch, 32);
@@ -128,7 +128,7 @@ pub(super) fn prune_versioned_shape_slots(rt: &mut RuntimeCore) {
     }
     let tree = &rt.tree;
     let is_mounted_versioned = |id: &NodeId| {
-        tree.node_index.get(id).and_then(|&i| tree.get_node(i)).and_then(|n| n.vis.cold.get())
+        tree.slot_of_id(*id).and_then(|i| tree.get_node(i)).and_then(|n| n.vis.cold.get())
             .and_then(|vc| vc.shape_builder.as_ref()).is_some_and(|sb| sb.is_versioned())
     };
     if let Some(fast) = rt.paint.fast.get_mut() {

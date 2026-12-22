@@ -159,7 +159,7 @@ pub(super) fn skip_hidden_isolated_node_cold(
         core.paint.drawn[i] = [0.0; 4];
     }
     if pass.can_cull_subtrees {
-        return Ok(subtree_end_fast(&core.tree.nodes, &core.paint.keep.or_init().recs, i));
+        return Ok(subtree_end_fast(&core.tree, &core.paint.keep.or_init().recs, i));
     }
     if has_children {
         pinh.set_anchor_hidden(true);
@@ -353,11 +353,11 @@ pub(super) fn certify_offscreen_subtree_cull(
     pass: &PaintPass,
     ctx: OffscreenCullCtx,
 ) -> Option<usize> {
-    let nodes = &core.tree.nodes;
+    let tree = &core.tree;
     let has_focus = core.kbd.focus.path().is_some();
-    let n_target = core.tree.geom(&core.commit.layout).target(nodes, ctx.i);
+    let n_target = core.node_target(ctx.i);
     for j in (ctx.i + 1)..ctx.end {
-        let d = &nodes[j];
+        let d = tree.node(j);
         if (!pass.all_resting && !core.scene.is_resting(d.id)) || d.sticky.is_some() {
             return None;
         }
@@ -413,7 +413,7 @@ pub(super) fn certify_offscreen_subtree_cull(
             || d.scroll.is_some()
             || d.scroll_axes.x()
             || d.vis.offset != [0.0; 2]
-            || { let dt = core.tree.geom(&core.commit.layout).target(nodes, j); !(dt[0] >= n_target[0] && dt[1] >= n_target[1] && dt[2] <= n_target[2] && dt[3] <= n_target[3]) }
+            || { let dt = core.node_target(j); !(dt[0] >= n_target[0] && dt[1] >= n_target[1] && dt[2] <= n_target[2] && dt[3] <= n_target[3]) }
             || ctx.base_bleed + shadow_bleed + text_bleed + 4.0 >= ctx.screen_gap
         {
             return None;
@@ -630,7 +630,7 @@ pub(super) fn apply_isolated_child_clip_fade_cold(
     let s = pass.scale;
     let rs = if pass.mode.is_live() {
         core.paint.slide_anchor(
-            &core.tree.nodes, core.tree.geom(&core.commit.layout), &core.motion, &core.scene,
+            &core.tree, core.tree.geom(&core.commit.layout), &core.motion, &core.scene,
             s, core.reduced_motion, ctx.i, ctx.rect_pt, ctx.r_exact, ctx.r,
             if ctx.unscaled { 1.0 } else { ctx.sc },
         )
