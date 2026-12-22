@@ -270,7 +270,7 @@ impl ImageAtlas {
             debug_assert!(false, "ImageAtlas::place_at_filtered called without mark_image()");
             return None;
         }
-        self.place_at_inner(pixels, drawn, now, filter, &mut |_| {}).map(|(p, next, _)| (p, next))
+        self.place_at_inner(pixels, drawn, now, filter, &mut |_| {}, true).map(|(p, next, _)| (p, next))
     }
 
     /// [`Self::place_at_filtered`] also returning a [`Held`] token for still images (`None` for
@@ -281,7 +281,7 @@ impl ImageAtlas {
             debug_assert!(false, "ImageAtlas::place_at_filtered_held called without mark_image()");
             return None;
         }
-        self.place_at_inner(pixels, drawn, now, filter, &mut |_| {})
+        self.place_at_inner(pixels, drawn, now, filter, &mut |_| {}, true)
     }
 
     #[cfg(test)]
@@ -292,7 +292,7 @@ impl ImageAtlas {
         now: Option<f64>,
         mut on_copy_row: impl FnMut(usize),
     ) -> Option<(Placed, Option<f64>)> {
-        self.place_at_inner(pixels, drawn, now, ImageFilter::Linear, &mut on_copy_row).map(|(p, next, _)| (p, next))
+        self.place_at_inner(pixels, drawn, now, ImageFilter::Linear, &mut on_copy_row, true).map(|(p, next, _)| (p, next))
     }
 
     #[inline(never)] fn place_at_inner(
@@ -301,7 +301,7 @@ impl ImageAtlas {
         drawn: [f32; 2],
         now: Option<f64>,
         filter: ImageFilter,
-        on_copy_row: &mut dyn FnMut(usize),
+        on_copy_row: &mut dyn FnMut(usize), allow_reload: bool,
     ) -> Option<(Placed, Option<f64>, Option<Held>)> {
         let limit = max_side();
         let existing_slot = if let Some(slot) = self.slots.get_mut(&(pixels.id, 0)) {
@@ -650,7 +650,10 @@ impl ImageAtlas {
                         if need_relocate { pixels.inner.request_gpu_only_reload(); }
                         return Some((placed, None, held));
                     }
-                    pixels.inner.request_gpu_only_reload();
+                    if allow_reload {
+                        pixels.inner.request_gpu_only_reload();
+                        if pixels.inner.generation.load(Ordering::Acquire) != generation { return self.place_at_inner(pixels, drawn, now, filter, on_copy_row, false); }
+                    }
                     return None;
                 }
             },
