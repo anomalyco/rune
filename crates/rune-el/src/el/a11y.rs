@@ -12,6 +12,7 @@ mod large_content;
 mod payload;
 #[cfg(test)]
 mod payload_tests;
+mod presets;
 mod properties;
 mod proxy;
 mod table;
@@ -421,6 +422,19 @@ impl A11y {
         self.more.as_ref().and_then(A11yMoreBox::column_span)
     }
 
+    #[inline]
+    fn set_preset_or_mutate(
+        &mut self,
+        preset: Option<presets::PresetId>,
+        mutate: impl FnOnce(&mut A11yMore),
+    ) {
+        match (&mut self.more, preset) {
+            (None, Some(id)) => self.more = Some(presets::shared(id)),
+            (Some(more), Some(id)) if more.preset() == Some(id) => {}
+            _ => mutate(self.more()),
+        }
+    }
+
     fn set_position_in_set(&mut self, pos: usize, size: usize) {
         match &mut self.more {
             Some(more) => more.set_position_in_set(pos, size),
@@ -501,5 +515,35 @@ impl El {
         }
         self.cold_mut().a11y.more().settle_announce =
             Some(Box::new(SettleAnnounce { attempt, text, how }));
+    }
+
+    #[inline]
+    fn set_a11y_flag(
+        &mut self,
+        on: bool,
+        preset: presets::PresetId,
+        get: fn(&A11yMore) -> bool,
+        set: fn(&mut A11yMore, bool),
+    ) {
+        if self.cold.a11y.more.as_deref().is_some_and(get) != on {
+            self.cold_mut()
+                .a11y
+                .set_preset_or_mutate(on.then_some(preset), |m| set(m, on));
+        }
+    }
+
+    #[inline]
+    fn set_a11y_opt<T: Copy + PartialEq>(
+        &mut self,
+        value: Option<T>,
+        preset: Option<presets::PresetId>,
+        get: fn(&A11yMore) -> Option<T>,
+        set: fn(&mut A11yMore, Option<T>),
+    ) {
+        if self.cold.a11y.more.as_deref().and_then(get) != value {
+            self.cold_mut()
+                .a11y
+                .set_preset_or_mutate(preset, |m| set(m, value));
+        }
     }
 }

@@ -335,3 +335,121 @@ fn a11y_more_pool_recycles_pointer_skips_shared_and_discard_and_drains_on_hooks(
     rune_core::rest_hooks::run_thread_rest_hooks();
     assert_eq!(a11y_more_pool_stats(), (0, 0, 0));
 }
+
+#[test]
+fn single_scalar_presets_share_rc_and_promote_cleanly() {
+    use super::payload::{a11y_more_pool_stats, clear_a11y_more_pool};
+    use super::presets::PresetId;
+    use super::{AutoComplete, Current, HasPopup, Orientation};
+
+    fn assert_sync<T: Sync>() {}
+    assert_sync::<A11yMore>();
+
+    clear_a11y_more_pool();
+    drop(el().busy(true));
+    drop(A11yMoreBox::new(A11yPayload::Preset(PresetId::Busy)));
+    assert_eq!(a11y_more_pool_stats(), (0, 0, 0));
+
+    let compact = el().position_in_set(1, 2).cold.a11y.clone();
+    let empty_index = A11y {
+        more: Some(A11yMoreBox::new(A11yPayload::Index(Box::default()))),
+        ..A11y::EMPTY
+    };
+    let cases: [(fn() -> crate::El, fn(&mut A11yMore)); PresetId::COUNT] = [
+        (|| el().busy(true), |m| m.set_busy(true)),
+        (|| el().invalid(true), |m| m.set_invalid(true)),
+        (|| el().multiselectable(true), |m| m.set_multiselectable(true)),
+        (|| el().required(true), |m| m.set_required(true)),
+        (|| el().aria_disabled_pressable(true), |m| m.set_disabled_pressable(true)),
+        (|| el().read_only(true), |m| m.set_read_only(true)),
+        (|| el().a11y_hit_box(), |m| m.set_hit_box(true)),
+        (|| el().sorted(Some(true)), |m| m.sorted = Some(true)),
+        (|| el().sorted(Some(false)), |m| m.sorted = Some(false)),
+        (|| el().has_popup(HasPopup::Menu), |m| m.has_popup = Some(HasPopup::Menu)),
+        (|| el().has_popup(HasPopup::Listbox), |m| m.has_popup = Some(HasPopup::Listbox)),
+        (|| el().has_popup(HasPopup::Tree), |m| m.has_popup = Some(HasPopup::Tree)),
+        (|| el().has_popup(HasPopup::Grid), |m| m.has_popup = Some(HasPopup::Grid)),
+        (|| el().has_popup(HasPopup::Dialog), |m| m.has_popup = Some(HasPopup::Dialog)),
+        (|| el().orientation(Orientation::Horizontal), |m| m.orientation = Some(Orientation::Horizontal)),
+        (|| el().orientation(Orientation::Vertical), |m| m.orientation = Some(Orientation::Vertical)),
+        (|| el().auto_complete(AutoComplete::Inline), |m| m.auto_complete = Some(AutoComplete::Inline)),
+        (|| el().auto_complete(AutoComplete::List), |m| m.auto_complete = Some(AutoComplete::List)),
+        (|| el().auto_complete(AutoComplete::Both), |m| m.auto_complete = Some(AutoComplete::Both)),
+        (|| el().current(Current::Page), |m| m.current = Some(Current::Page)),
+        (|| el().current(Current::Step), |m| m.current = Some(Current::Step)),
+        (|| el().current(Current::Location), |m| m.current = Some(Current::Location)),
+        (|| el().current(Current::Date), |m| m.current = Some(Current::Date)),
+        (|| el().current(Current::Time), |m| m.current = Some(Current::Time)),
+        (|| el().current(Current::True), |m| m.current = Some(Current::True)),
+        (|| el().a11y_clip(), |m| m.proxy.clip = true),
+        (|| el().a11y_omit_bounds(), |m| m.proxy.omit_bounds = true),
+        (|| el().a11y_focused(), |m| m.proxy.focused = true),
+        (|| el().a11y_modal(), |m| m.proxy.modal = true),
+    ];
+
+    let mut addrs = Vec::with_capacity(PresetId::COUNT);
+    let mut prev: Option<A11y> = None;
+    for (make, apply) in cases {
+        let a = make();
+        let b = make();
+        let ma = a.cold.a11y.more.as_ref().unwrap();
+        let mb = b.cold.a11y.more.as_ref().unwrap();
+        assert!(!ma.is_full());
+        assert_eq!(ma.rc_addr(), mb.rc_addr());
+        assert!(ma.strong_count() >= 3);
+        assert_eq!(a.cold.a11y.heap_bytes(), 0);
+        assert_eq!(ma.index(), None);
+
+        let mut full_box = A11yMoreBox::new_full();
+        apply(&mut full_box);
+        let full = A11y { more: Some(full_box), ..A11y::EMPTY };
+        assert_eq!(ma.full(), full.more.as_ref().and_then(A11yMoreBox::full));
+        assert_eq!(a.cold.a11y, full);
+        assert_eq!(full, a.cold.a11y);
+        assert_ne!(a.cold.a11y, compact);
+        assert_ne!(compact, a.cold.a11y);
+        assert_ne!(a.cold.a11y, empty_index);
+        assert_ne!(empty_index, a.cold.a11y);
+        assert!(!addrs.contains(&ma.rc_addr()));
+        addrs.push(ma.rc_addr());
+        if let Some(p) = prev.replace(a.cold.a11y.clone()) {
+            assert_ne!(p, a.cold.a11y);
+        }
+    }
+
+    // Standalone (uncached) preset reports `rc_bytes` and compares equal to the cached handle.
+    let uncached = A11yMoreBox::new(A11yPayload::Preset(PresetId::Busy));
+    assert_eq!(uncached.heap_bytes(), rc_payload_bytes());
+    let cached_busy = el().busy(true);
+    assert_eq!(Some(uncached), cached_busy.cold.a11y.more);
+
+    // Re-setting the same preset keeps `ElColdSlot` sharing; default setters stay empty.
+    let same = cached_busy.clone().busy(true);
+    assert!(ElColdSlot::cold_ptr_eq(&cached_busy.cold, &same.cold));
+    let clip = el().a11y_clip();
+    assert!(ElColdSlot::cold_ptr_eq(&clip.cold, &clip.clone().a11y_clip().cold));
+    assert!(el().busy(false).invalid(false).sorted(None).cold.is_empty());
+
+    // Combining a preset with another scalar or index promotes via CoW without mutating the cache.
+    let busy_addr = cached_busy.cold.a11y.more.as_ref().unwrap().rc_addr();
+    let both = cached_busy.clone().required(true);
+    assert!(both.cold.a11y.more.as_ref().unwrap().is_full());
+    assert!(both.cold.a11y.more.as_deref().unwrap().busy());
+    assert!(both.cold.a11y.more.as_deref().unwrap().required());
+    assert!(!cached_busy.cold.a11y.more.as_deref().unwrap().required());
+    assert_eq!(cached_busy.cold.a11y.more.as_ref().unwrap().rc_addr(), busy_addr);
+
+    let indexed = cached_busy.clone().position_in_set(2, 5);
+    assert!(indexed.cold.a11y.more.as_ref().unwrap().is_full());
+    assert!(indexed.cold.a11y.more.as_deref().unwrap().busy());
+    assert_eq!(indexed.cold.a11y.set(), Some((2, 5)));
+    assert_eq!(cached_busy.cold.a11y.set(), None);
+
+    // Clearing a preset promotes to `Full` and stays distinct from `A11y::EMPTY`.
+    let cleared = cached_busy.clone().busy(false);
+    assert!(cleared.cold.a11y.more.as_ref().unwrap().is_full());
+    assert!(!cleared.cold.a11y.more.as_deref().unwrap().busy());
+    assert_ne!(cleared.cold.a11y, A11y::EMPTY);
+    assert_ne!(cleared.cold.a11y, cached_busy.cold.a11y);
+    clear_a11y_more_pool();
+}

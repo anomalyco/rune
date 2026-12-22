@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use super::{A11yMore, AutoComplete, Checked, Current, HasPopup, LiveRegion, Orientation, Range};
+use super::{A11yMore, AutoComplete, Checked, Current, HasPopup, LiveRegion, Orientation, Range, presets::PresetId};
 use crate::El;
 use crate::el::layout::{el_cold_setters, el_setter_pairs};
 
@@ -53,16 +53,16 @@ impl El {
         [a11y_more(described_by)] described_by(key: impl Into<String>) => Some(Cow::Owned(key.into()));
         /// The element is still changing and a reader should wait for it to settle (ARIA
         /// `aria-busy`): a turn while the reply streams, a tool call while it runs.
-        [el(e)] busy(busy: bool) => if e.cold.a11y.more.as_deref().is_some_and(A11yMore::busy) != busy {
-            e.cold_mut().a11y.more().set_busy(busy);
-        };
+        [el(e)] busy(busy: bool) => e.set_a11y_flag(
+            busy, PresetId::Busy, A11yMore::busy, A11yMore::set_busy,
+        );
         /// Whether the value entered here fails validation (ARIA `aria-invalid`).
-        [el(e)] invalid(invalid: bool) => if e.cold.a11y.more.as_deref().is_some_and(A11yMore::invalid) != invalid {
-            e.cold_mut().a11y.more().set_invalid(invalid);
-        };
+        [el(e)] invalid(invalid: bool) => e.set_a11y_flag(
+            invalid, PresetId::Invalid, A11yMore::invalid, A11yMore::set_invalid,
+        );
         /// How a column header sorts its table: `Some(true)` ascending, `Some(false)` descending
         /// (ARIA `aria-sort`).
-        [a11y_more(sorted)] sorted(ascending: Option<bool>) => ascending;
+        [el(e)] sorted(ascending: Option<bool>) => e.set_a11y_opt(ascending, ascending.map(PresetId::sorted), |m| m.sorted, |m, v| m.sorted = v);
         /// The value assistive technology reads for a control whose value isn't its text: a
         /// picker's chosen item, a colour well's colour, a step counter's "3 of 5". Text fields
         /// report their text and range controls their number without it.
@@ -110,9 +110,9 @@ impl El {
         ///
         /// Has no effect when the control (or an ancestor) is hard-disabled via [`El::disabled`]
         /// or sits inside a non-pressable [`El::aria_disabled`] ancestor.
-        [el(e)] aria_disabled_pressable(pressable: bool) => if e.cold.a11y.more.as_deref().is_some_and(A11yMore::disabled_pressable) != pressable {
-            e.cold_mut().a11y.more().set_disabled_pressable(pressable);
-        };
+        [el(e)] aria_disabled_pressable(pressable: bool) => e.set_a11y_flag(
+            pressable, PresetId::DisabledPressable, A11yMore::disabled_pressable, A11yMore::set_disabled_pressable,
+        );
         /// Whether users may select more than one item in a `listbox`, `tree`, `grid`, or
         /// `tablist` (ARIA `aria-multiselectable`).
         ///
@@ -124,9 +124,9 @@ impl El {
         ///     .multiselectable(true)
         ///     .child(el().key("apple").role("option").child(text("Apple")));
         /// ```
-        [el(e)] multiselectable(on: bool) => if e.cold.a11y.more.as_deref().is_some_and(A11yMore::multiselectable) != on {
-            e.cold_mut().a11y.more().set_multiselectable(on);
-        };
+        [el(e)] multiselectable(on: bool) => e.set_a11y_flag(
+            on, PresetId::Multiselectable, A11yMore::multiselectable, A11yMore::set_multiselectable,
+        );
         /// Whether user input or selection is required on this control before submitting (ARIA
         /// `aria-required`).
         ///
@@ -134,9 +134,9 @@ impl El {
         /// # use rune::{el, text};
         /// let picker = el().key("country").role("combobox").required(true).child(text("Country"));
         /// ```
-        [el(e)] required(on: bool) => if e.cold.a11y.more.as_deref().is_some_and(A11yMore::required) != on {
-            e.cold_mut().a11y.more().set_required(on);
-        };
+        [el(e)] required(on: bool) => e.set_a11y_flag(
+            on, PresetId::Required, A11yMore::required, A11yMore::set_required,
+        );
         /// The kind of interactive popup this element triggers (ARIA `aria-haspopup`).
         ///
         /// ```
@@ -147,7 +147,7 @@ impl El {
         ///     .has_popup(HasPopup::Menu)
         ///     .child(text("Actions"));
         /// ```
-        [a11y_more(has_popup)] has_popup(kind: HasPopup) => Some(kind);
+        [el(e)] has_popup(kind: HasPopup) => e.set_a11y_opt(Some(kind), Some(PresetId::has_popup(kind)), |m| m.has_popup, |m, v| m.has_popup = v);
         /// The layout orientation of a composite control, toolbar, scrollbar, or separator (ARIA
         /// `aria-orientation`).
         ///
@@ -155,7 +155,7 @@ impl El {
         /// # use rune::{Orientation, row};
         /// let bar = row().key("tabs").role("tablist").orientation(Orientation::Horizontal);
         /// ```
-        [a11y_more(orientation)] orientation(orientation: Orientation) => Some(orientation);
+        [el(e)] orientation(orientation: Orientation) => e.set_a11y_opt(Some(orientation), Some(PresetId::orientation(orientation)), |m| m.orientation, |m, v| m.orientation = v);
         /// How typing in this control suggests or completes values (ARIA `aria-autocomplete`), on
         /// an editable `combobox`, `textbox`, or `searchbox`. Leave unset for ARIA's implicit
         /// `none` default.
@@ -171,7 +171,7 @@ impl El {
         ///     .has_popup(HasPopup::Listbox)
         ///     .auto_complete(AutoComplete::List);
         /// ```
-        [a11y_more(auto_complete)] auto_complete(mode: AutoComplete) => Some(mode);
+        [el(e)] auto_complete(mode: AutoComplete) => e.set_a11y_opt(Some(mode), Some(PresetId::auto_complete(mode)), |m| m.auto_complete, |m, v| m.auto_complete = v);
         /// Marks this element as the current item within a set (ARIA `aria-current`), such as the
         /// active page in a navigation landmark, the active step in a wizard, or today's cell in a
         /// calendar. Leave unset when the element is not current.
@@ -184,7 +184,7 @@ impl El {
         ///     .child(el().key("home").href("/").current(Current::Page).child(text("Home")))
         ///     .child(el().key("settings").href("/settings").child(text("Settings")));
         /// ```
-        [a11y_more(current)] current(current: Current) => Some(current);
+        [el(e)] current(current: Current) => e.set_a11y_opt(Some(current), Some(PresetId::current(current)), |m| m.current, |m, v| m.current = v);
         /// The element whose contents or presence this element controls (ARIA `aria-controls`),
         /// such as a tab naming its panel or a popup trigger naming its menu or listbox. `key`
         /// resolves nearest-scope-first (own subtree, then enclosing ancestors) with fallback to
@@ -383,7 +383,7 @@ impl El {
         if a11y_diff || input_diff {
             let cold = self.cold_mut();
             if a11y_diff {
-                cold.a11y.more().set_read_only(read_only);
+                cold.a11y.set_preset_or_mutate(read_only.then_some(PresetId::ReadOnly), |m| m.set_read_only(read_only));
             }
             if input_diff && let Some(input) = cold.input.as_deref_mut() {
                 input.read_only = read_only;
