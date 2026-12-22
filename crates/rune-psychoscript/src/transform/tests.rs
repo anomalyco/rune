@@ -628,11 +628,11 @@ fn write_js_string_literal_matches_char_by_char_escaping() {
 
 #[test]
 fn arena_ts_erasure_asi_semicolons_and_duplicate_static_attrs() {
-    let ts = "const a: number = 1\n(foo)()\ntype T = string\n(bar)()\nexport default 42\n";
+    let ts = "const a: number = 1 as number\n(foo)()\ntype T = string\n(bar)()\nexport default 42\n";
     let js = transform("asi.ts", ts).expect("asi ts");
     assert_eq!(js.lines().count(), ts.lines().count(), "{js}");
     assert!(
-        js.contains("const a         = 1;\n(foo)()\n;\n(bar)()\nexports.__esModule = true; exports.default = 42;\n"),
+        js.contains("const a         = 1          ;\n(foo)()\n;\n(bar)()\nexports.__esModule = true; exports.default = 42;\n"),
         "{js}"
     );
 
