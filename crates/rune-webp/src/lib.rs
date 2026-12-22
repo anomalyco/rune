@@ -67,22 +67,95 @@ pub const fn premultiply_channel(c: u8, a: u8) -> u8 {
     ((t + (t >> 8)) >> 8) as u8
 }
 
+/// Bitmask selecting the two alpha lanes (bytes 3 and 7) of a little-endian `u64` pixel pair.
+pub(crate) const ALPHA_MASK_U64: u64 = 0xff00_0000_ff00_0000;
+
+/// Loads two packed `RGBA8` pixel pairs as little-endian `u64` words from a 4-pixel block.
+#[inline]
+pub(crate) const fn load_u64_pair_le(chunk: &[u8; 16]) -> (u64, u64) {
+    let w0 = u64::from_le_bytes([
+        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+    ]);
+    let w1 = u64::from_le_bytes([
+        chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+    ]);
+    (w0, w1)
+}
+
+#[inline]
+fn premultiply_pixel_in_place(px: &mut [u8; 4]) {
+    let a = px[3];
+    if a == 0 {
+        *px = [0, 0, 0, 0];
+    } else if a != 255 {
+        px[0] = premultiply_channel(px[0], a);
+        px[1] = premultiply_channel(px[1], a);
+        px[2] = premultiply_channel(px[2], a);
+    }
+}
+
+#[inline]
+fn premultiply_pixel_into(src: &[u8; 4], dst: &mut [u8; 4]) {
+    let a = src[3];
+    if a == 255 {
+        *dst = *src;
+    } else if a == 0 {
+        *dst = [0, 0, 0, 0];
+    } else {
+        dst[0] = premultiply_channel(src[0], a);
+        dst[1] = premultiply_channel(src[1], a);
+        dst[2] = premultiply_channel(src[2], a);
+        dst[3] = a;
+    }
+}
+
 /// Premultiplies a packed `RGBA8` buffer in place using [`premultiply_channel`].
 ///
 /// Any trailing bytes past a multiple of 4 are ignored.
 #[inline]
 pub fn premultiply_rgba8(rgba: &mut [u8]) {
-    for px in rgba.chunks_exact_mut(4) {
-        let a = px[3];
-        if a == 0 {
-            px[0] = 0;
-            px[1] = 0;
-            px[2] = 0;
-        } else if a != 255 {
-            px[0] = premultiply_channel(px[0], a);
-            px[1] = premultiply_channel(px[1], a);
-            px[2] = premultiply_channel(px[2], a);
+    let (blocks, tail) = rgba.as_chunks_mut::<16>();
+    for chunk in blocks {
+        let (w0, w1) = load_u64_pair_le(chunk);
+        if (w0 & w1 & ALPHA_MASK_U64) == ALPHA_MASK_U64 {
+            continue;
         }
+        if ((w0 | w1) & ALPHA_MASK_U64) == 0 {
+            *chunk = [0u8; 16];
+            continue;
+        }
+        for px in chunk.as_chunks_mut::<4>().0 {
+            premultiply_pixel_in_place(px);
+        }
+    }
+    for px in tail.as_chunks_mut::<4>().0 {
+        premultiply_pixel_in_place(px);
+    }
+}
+
+/// Premultiplies packed `RGBA8` pixels from `src` into `dst` using [`premultiply_channel`].
+///
+/// Processes `min(src.len(), dst.len())` bytes; any trailing bytes past a multiple of 4 are
+/// ignored.
+#[inline]
+pub(crate) fn premultiply_rgba8_into(src: &[u8], dst: &mut [u8]) {
+    let len = src.len().min(dst.len());
+    let (s_blocks, s_tail) = src[..len].as_chunks::<16>();
+    let (d_blocks, d_tail) = dst[..len].as_chunks_mut::<16>();
+    for (dc, sc) in d_blocks.iter_mut().zip(s_blocks) {
+        let (w0, w1) = load_u64_pair_le(sc);
+        if (w0 & w1 & ALPHA_MASK_U64) == ALPHA_MASK_U64 {
+            dc.copy_from_slice(sc);
+        } else if ((w0 | w1) & ALPHA_MASK_U64) == 0 {
+            *dc = [0u8; 16];
+        } else {
+            for (dp, sp) in dc.as_chunks_mut::<4>().0.iter_mut().zip(sc.as_chunks::<4>().0) {
+                premultiply_pixel_into(sp, dp);
+            }
+        }
+    }
+    for (dp, sp) in d_tail.as_chunks_mut::<4>().0.iter_mut().zip(s_tail.as_chunks::<4>().0) {
+        premultiply_pixel_into(sp, dp);
     }
 }
 
@@ -402,3 +475,7 @@ pub(crate) fn decode_bitstream_rgba8_alloc(
         Bitstream::Vp8l(data) => vp8l::decode_rgba8_alloc(data, limits),
     }
 }
+
+#[cfg(test)]
+#[path = "alpha_anim_fast_tests.rs"]
+mod alpha_anim_fast_tests;
