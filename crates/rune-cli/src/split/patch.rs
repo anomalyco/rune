@@ -607,6 +607,38 @@ pub(crate) fn write_section(id: u8, payload: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(payload);
 }
 
+/// Returns the canonical minimal unsigned LEB128 byte length of `value`.
+pub(super) fn uleb128_len(value: u32) -> usize { (u32::BITS - (value | 1).leading_zeros()).div_ceil(7) as usize }
+
+/// Returns the canonical minimal signed LEB128 byte length of `value`.
+pub(super) fn sleb128_len(value: i64) -> usize {
+    let m = if value < 0 { !value } else { value }; (i64::BITS - m.leading_zeros() + 1).div_ceil(7) as usize
+}
+
+/// Streams a section into `out` with a minimal ULEB128 length header; truncates `out` on error.
+pub(super) fn write_streamed_section(
+    id: u8, predicted_len: u32, out: &mut Vec<u8>,
+    emit_payload: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), CliError>,
+) -> Result<(), CliError> {
+    let (hdr_pos, pred_uleb) = (out.len(), uleb128_len(predicted_len));
+    let payload_start = hdr_pos + 1 + pred_uleb;
+    out.resize(payload_start, 0);
+    if let Err(err) = emit_payload(out, payload_start) { out.truncate(hdr_pos); return Err(err); }
+    let payload_len = out.len() - payload_start;
+    let Ok(mut v) = u32::try_from(payload_len) else { out.truncate(hdr_pos); return Err(CliError::new("encoded wasm section exceeds u32::MAX bytes")); };
+    let actual_uleb = uleb128_len(v);
+    if actual_uleb != pred_uleb {
+        let new_start = hdr_pos + 1 + actual_uleb;
+        if actual_uleb > pred_uleb { out.resize(new_start + payload_len, 0); }
+        out.copy_within(payload_start..payload_start + payload_len, new_start);
+        out.truncate(new_start + payload_len);
+    }
+    out[hdr_pos] = id;
+    for slot in &mut out[hdr_pos + 1..hdr_pos + 1 + actual_uleb] { *slot = if v >= 0x80 { ((v & 0x7F) as u8) | 0x80 } else { v as u8 }; v >>= 7; }
+    debug_assert_eq!(v, 0);
+    Ok(())
+}
+
 pub(crate) fn write_custom_section(name: &str, data: &[u8], out: &mut Vec<u8>) {
     let mut payload = Vec::with_capacity(5 + name.len() + data.len());
     write_str(name, &mut payload);

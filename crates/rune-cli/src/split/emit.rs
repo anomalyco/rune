@@ -10,7 +10,8 @@ use crate::CliError;
 use crate::args::error_fmt;
 use crate::split::abi::BUILD_ID_SECTION;
 use crate::split::data::{
-    coalesce_data_segments, collect_indexed_data_segments, write_data_section, write_element_section,
+    coalesce_data_segments, collect_indexed_data_segments, data_section_payload_len,
+    write_data_section, write_element_section,
 };
 use crate::split::dense::{DenseBitSet, DenseMap, check_dense_index, checked_dense_value};
 use crate::split::graph::Owner;
@@ -18,8 +19,8 @@ use crate::split::patch::{
     BodyEmitScratch, DeferredFuncOffsetPatch, PatchMaps, apply_deferred_func_offsets,
     encode_func_type, encode_global_type, encode_memory_type, encode_table_type,
     find_func_index_reloc_symbol, has_overlapping_range, patch_code_relocs_into, read_uleb128_u32,
-    remap_deferred_in_op, write_custom_section, write_section, write_sleb128_i64, write_str,
-    write_uleb128_u32,
+    remap_deferred_in_op, uleb128_len, write_custom_section, write_section, write_sleb128_i64,
+    write_str, write_streamed_section, write_uleb128_u32,
 };
 use crate::split::plan::{ModulePlan, PlannedElemTarget, PlannedExportTarget};
 use crate::split::reloc::{LinkingSymbol, ParsedModule};
@@ -155,11 +156,13 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
         }
     }
 
-    let mut needs_data_count = false;
+    let (mut needs_data_count, mut code_payload_est) = (false, 0usize);
     for &f in &plan.defined_funcs {
         if let Some(off) = module.defined_func_offset(f) {
             let body = &module.bodies[off];
             needs_data_count |= body.uses_bulk_data;
+            let raw_len = body.body_range.len();
+            code_payload_est = code_payload_est.saturating_add(uleb128_len(raw_len as u32)).saturating_add(raw_len);
             for &ty_idx in module.edges.used_types(&body.used_types) {
                 maps.intern_type(module, ty_idx)?;
             }
@@ -179,7 +182,27 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
         table_slots: &plan.all_table_slots,
     };
 
-    let mut out = Vec::from(WASM_HEADER);
+    let code_pred_u32 = if def_func_types.is_empty() { 0 } else {
+        let tr_est = trampoline_types.iter().chain(&wrapper_types)
+            .map(|&t| 14usize.saturating_add(maps.types[t as usize].params().len().saturating_mul(2)))
+            .fold(uleb128_len(def_func_types.len() as u32), usize::saturating_add);
+        code_payload_est = code_payload_est.saturating_add(tr_est);
+        u32::try_from(code_payload_est).unwrap_or(u32::MAX)
+    };
+    let data_payload_len = data_section_payload_len(module, &data_groups);
+    let sec_len = |n: usize| if n == 0 { 0 } else { 1usize.saturating_add(uleb128_len(u32::try_from(n).unwrap_or(u32::MAX))).saturating_add(n) };
+    let custom_est = module.preserved_customs.iter()
+        .filter(|c| c.name == "target_features" || plan.owner == Owner::Main)
+        .fold(0usize, |acc, c| acc.saturating_add(11).saturating_add(c.name.len()).saturating_add(c.data.len()));
+    let total_imports = plan.imported_funcs.len() + plan.imported_globals.len()
+        + usize::from(plan.import_memory.is_some()) + usize::from(plan.import_table.is_some());
+    let meta_est = (WASM_HEADER.len() + 1024)
+        .saturating_add(maps.types.len().saturating_mul(16).saturating_add(total_imports.saturating_mul(48)))
+        .saturating_add(def_func_types.len().saturating_mul(uleb128_len(maps.types.len() as u32)))
+        .saturating_add(plan.defined_globals.len().saturating_mul(12).saturating_add(plan.exports.len().saturating_mul(32)))
+        .saturating_add(plan.active_elements.len().saturating_add(plan.null_elements.len()).saturating_mul(4));
+    let mut out = Vec::with_capacity(meta_est.saturating_add(sec_len(code_payload_est)).saturating_add(sec_len(data_payload_len)).saturating_add(custom_est));
+    out.extend_from_slice(&WASM_HEADER);
     let mut sec = Vec::new();
 
     // Section 1: Type
@@ -192,10 +215,6 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
     }
 
     // Section 2: Import
-    let total_imports = plan.imported_funcs.len()
-        + plan.imported_globals.len()
-        + usize::from(plan.import_memory.is_some())
-        + usize::from(plan.import_table.is_some());
     if total_imports > 0 {
         sec.clear();
         write_uleb128_u32(total_imports as u32, &mut sec);
@@ -341,76 +360,74 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
         write_section(12, &sec, &mut out);
     }
 
-    // Section 10: Code (with exact `reloc.CODE` width-preserving patching + un-relocated fallback)
+    drop(sec);
+    // Section 10: Code (streamed directly into `out`; `reloc.CODE` width-preserving + un-relocated)
     let mut func_code_offsets = DenseMap::with_capacity(module.total_funcs() as usize);
     if !def_func_types.is_empty() {
-        sec.clear();
-        write_uleb128_u32(def_func_types.len() as u32, &mut sec);
-        let mut deferred_code_patches: Vec<(usize, DeferredFuncOffsetPatch)> = Vec::new();
-        let mut scratch = BodyEmitScratch::default();
-
-        for &f in &plan.defined_funcs {
-            let off = module.defined_func_offset(f).ok_or_else(|| {
-                error_fmt(format_args!("missing body for defined function {f}"))
-            })?;
-            let body = &module.bodies[off];
-            let raw_body = &module.raw[body.body_range.clone()];
-            // `emit_remapped_or_raw_op` only rewrites calls/ref.func, call_indirect/block func
-            // types, global.get/set, and memory.init/data.drop; skip decoding when none exist.
-            let identity = body.direct_funcs.is_empty()
-                && body.used_types.is_empty()
-                && body.used_globals.is_empty()
-                && !body.uses_bulk_data;
-            let (body_bytes, has_deferred) = if body.relocs.is_empty() && identity {
-                (raw_body, false)
-            } else {
-                patch_code_relocs_into(module, raw_body, &body.relocs, &patch_maps, &mut scratch)?;
-                if identity && scratch.deferred.is_empty() {
-                    (scratch.patched_body.as_slice(), false)
+        write_streamed_section(10, code_pred_u32, &mut out, |code, payload_start| {
+            write_uleb128_u32(def_func_types.len() as u32, code);
+            let mut deferred_code_patches: Vec<(usize, DeferredFuncOffsetPatch)> = Vec::new();
+            let mut scratch = BodyEmitScratch::default();
+            for &f in &plan.defined_funcs {
+                let off = module.defined_func_offset(f).ok_or_else(|| {
+                    error_fmt(format_args!("missing body for defined function {f}"))
+                })?;
+                let body = &module.bodies[off];
+                let raw_body = &module.raw[body.body_range.clone()];
+                // `emit_remapped_or_raw_op` only rewrites calls/ref.func, call_indirect/block func
+                // types, global.get/set, and memory.init/data.drop; skip decoding when none exist.
+                let identity = body.direct_funcs.is_empty()
+                    && body.used_types.is_empty()
+                    && body.used_globals.is_empty()
+                    && !body.uses_bulk_data;
+                let (body_bytes, has_deferred) = if body.relocs.is_empty() && identity {
+                    (raw_body, false)
                 } else {
-                    scratch.final_body.clear();
-                    scratch.final_body.reserve(scratch.patched_body.len());
-                    let locals_len = body.ops_start - body.body_range.start;
-                    scratch.final_body.extend_from_slice(&scratch.patched_body[..locals_len]);
-                    rewrite_body_ops(
-                        &module.raw,
-                        body.body_range.start,
-                        body.ops_start..body.body_range.end,
-                        &maps,
-                        &mut scratch,
-                    )?;
-                    (scratch.final_body.as_slice(), true)
+                    patch_code_relocs_into(module, raw_body, &body.relocs, &patch_maps, &mut scratch)?;
+                    if identity && scratch.deferred.is_empty() {
+                        (scratch.patched_body.as_slice(), false)
+                    } else {
+                        scratch.final_body.clear();
+                        scratch.final_body.reserve(scratch.patched_body.len());
+                        let locals_len = body.ops_start - body.body_range.start;
+                        scratch.final_body.extend_from_slice(&scratch.patched_body[..locals_len]);
+                        rewrite_body_ops(
+                            &module.raw,
+                            body.body_range.start,
+                            body.ops_start..body.body_range.end,
+                            &maps,
+                            &mut scratch,
+                        )?;
+                        (scratch.final_body.as_slice(), true)
+                    }
+                };
+                write_uleb128_u32(body_bytes.len() as u32, code);
+                let body_sec_base = code.len() - payload_start;
+                func_code_offsets.insert(f, checked_dense_value(body_sec_base, "function code offset")?);
+                if has_deferred {
+                    for &d in &scratch.remapped_deferred {
+                        deferred_code_patches.push((body_sec_base, d));
+                    }
                 }
-            };
-
-            write_uleb128_u32(body_bytes.len() as u32, &mut sec);
-            let body_sec_base = sec.len();
-            func_code_offsets.insert(f, checked_dense_value(body_sec_base, "function code offset")?);
-            if has_deferred {
-                for &d in &scratch.remapped_deferred {
-                    deferred_code_patches.push((body_sec_base, d));
-                }
+                code.extend_from_slice(body_bytes);
             }
-            sec.extend_from_slice(body_bytes);
-        }
-        for (&(split_f, slot), &out_ty) in plan.trampolines.iter().zip(&trampoline_types) {
-            let func_ty = maps.types[out_ty as usize];
-            emit_trampoline_body(func_ty.params().len() as u32, slot, out_ty, &mut scratch.final_body);
-            write_uleb128_u32(scratch.final_body.len() as u32, &mut sec);
-            func_code_offsets.insert(split_f, checked_dense_value(sec.len(), "trampoline code offset")?);
-            sec.extend_from_slice(&scratch.final_body);
-        }
-        for (wrapper, &out_ty) in plan.export_wrappers.iter().zip(&wrapper_types) {
-            let target = lookup_index(&maps.func_map, wrapper.target_input_func, "wrapper target", &plan.name)?;
-            let params = maps.types[out_ty as usize].params().len() as u32;
-            emit_forwarding_wrapper_body(params, target, &mut scratch.final_body);
-            write_uleb128_u32(scratch.final_body.len() as u32, &mut sec);
-            sec.extend_from_slice(&scratch.final_body);
-        }
-        apply_deferred_func_offsets(&mut sec, &deferred_code_patches, &func_code_offsets, &plan.name)?;
-        write_section(10, &sec, &mut out);
+            for (&(split_f, slot), &out_ty) in plan.trampolines.iter().zip(&trampoline_types) {
+                let func_ty = maps.types[out_ty as usize];
+                emit_trampoline_body(func_ty.params().len() as u32, slot, out_ty, &mut scratch.final_body);
+                write_uleb128_u32(scratch.final_body.len() as u32, code);
+                func_code_offsets.insert(split_f, checked_dense_value(code.len() - payload_start, "trampoline code offset")?);
+                code.extend_from_slice(&scratch.final_body);
+            }
+            for (wrapper, &out_ty) in plan.export_wrappers.iter().zip(&wrapper_types) {
+                let target = lookup_index(&maps.func_map, wrapper.target_input_func, "wrapper target", &plan.name)?;
+                let params = maps.types[out_ty as usize].params().len() as u32;
+                emit_forwarding_wrapper_body(params, target, &mut scratch.final_body);
+                write_uleb128_u32(scratch.final_body.len() as u32, code);
+                code.extend_from_slice(&scratch.final_body);
+            }
+            apply_deferred_func_offsets(&mut code[payload_start..], &deferred_code_patches, &func_code_offsets, &plan.name)
+        })?;
     }
-    drop(sec);
 
     // Section 11: Data (with exact `reloc.DATA` patching + contiguous active-segment coalescing)
     write_data_section(module, &data_groups, &patch_maps, &func_code_offsets, &mut out)?;
@@ -440,37 +457,39 @@ pub fn validate_wasm(bytes: &[u8], label: &str) -> Result<(), CliError> {
 
 /// Removes any existing `rune_build_id` custom section, returning canonical module bytes.
 pub fn strip_build_id_section(bytes: &[u8]) -> Result<Vec<u8>, CliError> {
-    if bytes.len() < 8 || bytes[..8] != WASM_HEADER {
-        return Err(CliError::new("invalid wasm header while stripping build id"));
-    }
-    let mut out = Vec::with_capacity(bytes.len());
-    out.extend_from_slice(&bytes[..8]);
-    let mut pos = 8usize;
+    if bytes.len() < 8 || bytes[..8] != WASM_HEADER { return Err(CliError::new("invalid wasm header while stripping build id")); }
+    let mut out = bytes.to_vec();
+    strip_build_id_section_in_place(&mut out)?;
+    Ok(out)
+}
+
+/// Removes any existing `rune_build_id` custom section in place; untouched on error.
+pub(super) fn strip_build_id_section_in_place(bytes: &mut Vec<u8>) -> Result<(), CliError> {
+    if bytes.len() < 8 || bytes[..8] != WASM_HEADER { return Err(CliError::new("invalid wasm header while stripping build id")); }
+    let (mut first, mut extra, mut pos) = (None, Vec::new(), 8usize);
     while pos < bytes.len() {
-        let sec_start = pos;
-        let sec_id = bytes[pos];
-        pos += 1;
-        let (sec_len, next_pos) = read_uleb128_u32(bytes, pos)?;
-        let payload_end = next_pos
-            .checked_add(sec_len as usize)
-            .filter(|&end| end <= bytes.len())
+        let (sec_start, sec_id) = (pos, bytes[pos]);
+        let (sec_len, next_pos) = read_uleb128_u32(bytes, pos + 1)?;
+        let payload_end = next_pos.checked_add(sec_len as usize).filter(|&end| end <= bytes.len())
             .ok_or_else(|| CliError::new("truncated wasm section while stripping build id"))?;
-        let skip = if sec_id == 0 {
+        if sec_id == 0 {
             let (name_len, name_start) = read_uleb128_u32(bytes, next_pos)?;
-            let name_end = name_start
-                .checked_add(name_len as usize)
-                .filter(|&end| end <= payload_end)
+            let name_end = name_start.checked_add(name_len as usize).filter(|&end| end <= payload_end)
                 .ok_or_else(|| CliError::new("truncated custom section name"))?;
-            &bytes[name_start..name_end] == BUILD_ID_SECTION.as_bytes()
-        } else {
-            false
-        };
-        if !skip {
-            out.extend_from_slice(&bytes[sec_start..payload_end]);
+            if &bytes[name_start..name_end] == BUILD_ID_SECTION.as_bytes() {
+                if first.is_none() { first = Some((sec_start, payload_end)); } else { extra.push((sec_start, payload_end)); }
+            }
         }
         pos = payload_end;
     }
-    Ok(out)
+    let Some((mut write, mut read)) = first else { return Ok(()); };
+    for (start, end) in extra {
+        if read < start { bytes.copy_within(read..start, write); write += start - read; }
+        read = end;
+    }
+    if read < bytes.len() { bytes.copy_within(read.., write); write += bytes.len() - read; }
+    bytes.truncate(write);
+    Ok(())
 }
 
 /// Stamps (or replaces) the `rune_build_id` custom section into `main.wasm` and validates it.
@@ -486,10 +505,9 @@ pub fn stamp_build_id(bytes: &[u8], build_id: &str, label: &str) -> Result<Vec<u
 /// Produces bytes identical to [`stamp_build_id`] without copying `canon` or re-validating;
 /// callers must guarantee `canon` passed [`validate_wasm`] and has no `rune_build_id` section.
 pub(super) fn append_build_id_validated_in_place(canon: &mut Vec<u8>, build_id: &str) {
-    let uleb_len = |v: u32| (u32::BITS - (v | 1).leading_zeros()).div_ceil(7) as usize;
     let payload_len =
-        uleb_len(BUILD_ID_SECTION.len() as u32) + BUILD_ID_SECTION.len() + build_id.len();
-    canon.reserve_exact(1 + uleb_len(payload_len as u32) + payload_len);
+        uleb128_len(BUILD_ID_SECTION.len() as u32) + BUILD_ID_SECTION.len() + build_id.len();
+    canon.reserve_exact(1 + uleb128_len(payload_len as u32) + payload_len);
     write_custom_section(BUILD_ID_SECTION, build_id.as_bytes(), canon);
 }
 

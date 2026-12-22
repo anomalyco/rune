@@ -26,7 +26,10 @@ use crate::CliError;
 use crate::args::error_fmt;
 use crate::split::dense::{DenseBitSet, DenseMap, check_dense_index};
 use crate::split::graph::Owner;
-use crate::split::patch::{PatchMaps, patch_data_relocs, write_section, write_sleb128_i64, write_uleb128_u32};
+use crate::split::patch::{
+    PatchMaps, patch_data_relocs, sleb128_len, uleb128_len, write_section, write_sleb128_i64,
+    write_streamed_section, write_uleb128_u32,
+};
 use crate::split::plan::{ModulePlan, PlannedExport, PlannedExportTarget, SPLIT_GUARD_PREFIX};
 use crate::split::reloc::{LinkingSymbol, ParsedData, ParsedDataKind, ParsedModule};
 
@@ -174,7 +177,37 @@ pub(super) fn coalesce_data_segments(
     EmittedDataGroups { groups, members }
 }
 
-/// Encodes Section 11 (Data) from `groups`, applying `reloc.DATA` patches to every member segment.
+/// Returns the exact encoded Section 11 payload byte length (excluding the section header), or `0`
+/// when `groups` is empty.
+pub(super) fn data_section_payload_len(module: &ParsedModule, groups: &EmittedDataGroups) -> usize {
+    if groups.is_empty() {
+        return 0;
+    }
+    let mut total = uleb128_len(groups.len() as u32);
+    for group in groups.iter() {
+        let members = groups.members(group);
+        let first = &module.data_segments[members[0] as usize];
+        let header = match &first.kind {
+            ParsedDataKind::Passive => 1,
+            ParsedDataKind::Active { memory_index, offset_expr, offset_const } => {
+                let mem = if *memory_index == 0 { 1 } else { 1 + uleb128_len(*memory_index) };
+                let off = match offset_const {
+                    Some(off) => 2 + sleb128_len(i64::from(*off)),
+                    None => offset_expr.len(),
+                };
+                mem + off
+            }
+        };
+        let payload = if members.len() == 1 { first.data.len() } else { group.total_len };
+        total = total
+            .saturating_add(header)
+            .saturating_add(uleb128_len(payload as u32))
+            .saturating_add(payload);
+    }
+    total
+}
+
+/// Streams Section 11 (Data) directly into `out`, applying `reloc.DATA` patches to every member.
 pub(super) fn write_data_section(
     module: &ParsedModule,
     groups: &EmittedDataGroups,
@@ -185,65 +218,59 @@ pub(super) fn write_data_section(
     if groups.is_empty() {
         return Ok(());
     }
-    let mut cap = 5usize;
-    for group in groups.iter() {
-        let members = groups.members(group);
-        let first = &module.data_segments[members[0] as usize];
-        let header = match &first.kind {
-            ParsedDataKind::Passive => 1,
-            ParsedDataKind::Active { memory_index, offset_expr, offset_const } => {
-                let mem = if *memory_index == 0 { 1 } else { 6 };
-                let off = if offset_const.is_some() { 7 } else { offset_expr.len() };
-                mem + off
-            }
-        };
-        let payload = if members.len() == 1 { first.data.len() } else { group.total_len };
-        cap = cap.saturating_add(header).saturating_add(5).saturating_add(payload);
-    }
-    let mut sec = Vec::with_capacity(cap);
-    write_uleb128_u32(groups.len() as u32, &mut sec);
-    for group in groups.iter() {
-        let members = groups.members(group);
-        let first = &module.data_segments[members[0] as usize];
-        match &first.kind {
-            ParsedDataKind::Passive => sec.push(0x01),
-            ParsedDataKind::Active { memory_index, offset_expr, offset_const } => {
-                if *memory_index == 0 {
-                    sec.push(0x00);
-                } else {
-                    sec.push(0x02);
-                    write_uleb128_u32(*memory_index, &mut sec);
-                }
-                if let Some(off) = offset_const {
-                    sec.push(0x41);
-                    write_sleb128_i64(i64::from(*off), &mut sec);
-                    sec.push(0x0B);
-                } else {
-                    sec.extend_from_slice(offset_expr);
+    let exact_payload_len = data_section_payload_len(module, groups);
+    let exact_u32 = u32::try_from(exact_payload_len)
+        .map_err(|_| CliError::new("encoded wasm data section exceeds u32::MAX bytes"))?;
+    let total_bytes = 1usize
+        .checked_add(uleb128_len(exact_u32))
+        .and_then(|n| n.checked_add(exact_payload_len))
+        .ok_or_else(|| CliError::new("encoded wasm data section exceeds address space"))?;
+    out.reserve(total_bytes);
+    write_streamed_section(11, exact_u32, out, |data, sec_payload_start| {
+        write_uleb128_u32(groups.len() as u32, data);
+        for group in groups.iter() {
+            let members = groups.members(group);
+            let first = &module.data_segments[members[0] as usize];
+            match &first.kind {
+                ParsedDataKind::Passive => data.push(0x01),
+                ParsedDataKind::Active { memory_index, offset_expr, offset_const } => {
+                    if *memory_index == 0 {
+                        data.push(0x00);
+                    } else {
+                        data.push(0x02);
+                        write_uleb128_u32(*memory_index, data);
+                    }
+                    if let Some(off) = offset_const {
+                        data.push(0x41);
+                        write_sleb128_i64(i64::from(*off), data);
+                        data.push(0x0B);
+                    } else {
+                        data.extend_from_slice(offset_expr);
+                    }
                 }
             }
-        }
-        if members.len() == 1 {
-            write_uleb128_u32(first.data.len() as u32, &mut sec);
-            append_patched_segment(module, first, patch_maps, func_code_offsets, &mut sec)?;
-            continue;
-        }
-        write_uleb128_u32(group.total_len as u32, &mut sec);
-        let payload_start = sec.len();
-        let mut cursor = group.base_offset;
-        for &d_idx in members {
-            let seg = &module.data_segments[d_idx as usize];
-            let off = active_const_offset(&seg.kind)?;
-            if off > cursor {
-                sec.resize(sec.len() + (off - cursor) as usize, 0);
+            if members.len() == 1 {
+                write_uleb128_u32(first.data.len() as u32, data);
+                append_patched_segment(module, first, patch_maps, func_code_offsets, data)?;
+                continue;
             }
-            append_patched_segment(module, seg, patch_maps, func_code_offsets, &mut sec)?;
-            cursor = off.wrapping_add(seg.data.len() as u32);
+            write_uleb128_u32(group.total_len as u32, data);
+            let payload_start = data.len();
+            let mut cursor = group.base_offset;
+            for &d_idx in members {
+                let seg = &module.data_segments[d_idx as usize];
+                let off = active_const_offset(&seg.kind)?;
+                if off > cursor {
+                    data.resize(data.len() + (off - cursor) as usize, 0);
+                }
+                append_patched_segment(module, seg, patch_maps, func_code_offsets, data)?;
+                cursor = off.wrapping_add(seg.data.len() as u32);
+            }
+            debug_assert_eq!(data.len() - payload_start, group.total_len);
         }
-        debug_assert_eq!(sec.len() - payload_start, group.total_len);
-    }
-    write_section(11, &sec, out);
-    Ok(())
+        debug_assert_eq!(data.len() - sec_payload_start, exact_payload_len);
+        Ok(())
+    })
 }
 
 fn active_const_offset(kind: &ParsedDataKind) -> Result<u32, CliError> {

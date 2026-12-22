@@ -6,7 +6,8 @@ use wasmparser::{ExternalKind, KnownCustom, Name, Parser, Payload, Validator};
 
 use crate::CliError;
 use crate::split::abi::{
-    MAIN_IMPORT_MODULE, MAIN_MODULE_NAME, SHARED_IMPORT_MODULE, SPLIT_POINTS_SECTION,
+    BUILD_ID_SECTION, MAIN_IMPORT_MODULE, MAIN_MODULE_NAME, SHARED_IMPORT_MODULE,
+    SPLIT_POINTS_SECTION,
 };
 use crate::split::bridge::{
     GENERIC_WRAPPER_PREFIX, ImporterCounts, MAIN_FUNC_BRIDGE_PREFIX, ModuleStampCursor,
@@ -15,12 +16,14 @@ use crate::split::bridge::{
 use crate::split::dense::DenseBitSet;
 use crate::split::emit::{
     append_build_id_validated_in_place, read_build_id, stamp_build_id, strip_build_id_section,
+    strip_build_id_section_in_place,
 };
 use crate::split::graph::{OwnerSlot, SplitPlan};
 use crate::split::manifest::{run_parallel_lpt, try_run_parallel_lpt};
 use crate::split::names::DenseNames;
 use crate::split::patch::{
-    encode_uleb128_u32_padded5, write_custom_section, write_section, write_str, write_uleb128_u32,
+    encode_uleb128_u32_padded5, sleb128_len, uleb128_len, write_custom_section, write_section,
+    write_sleb128_i64, write_str, write_streamed_section, write_uleb128_u32,
 };
 use crate::split::plan::ModulePlan;
 use crate::split::reloc::{ParsedModule, parse_wasm_module, parse_wasm_module_owned};
@@ -399,4 +402,122 @@ fn run_parallel_lpt_preserves_order_and_try_returns_lowest_index_error() {
     .unwrap_err();
     assert_eq!(err, CliError::new("err-1"));
     assert_eq!(try_run_parallel_lpt(&[3, 1, 2], |idx| Ok(idx * 2)).unwrap(), vec![0, 2, 4]);
+}
+
+#[test]
+fn strip_build_id_section_in_place_matches_copying_and_leaves_errors_untouched() {
+    const HDR: [u8; 8] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    let mut absent = HDR.to_vec();
+    write_section(1, &[0x01, 0x60, 0x00, 0x00], &mut absent);
+    write_custom_section("target_features", &[0x00], &mut absent);
+
+    let mut trailing = absent.clone();
+    write_custom_section(BUILD_ID_SECTION, b"0123456789abcdef", &mut trailing);
+
+    let mut interior = HDR.to_vec();
+    write_section(1, &[0x01, 0x60, 0x00, 0x00], &mut interior);
+    write_custom_section(BUILD_ID_SECTION, b"fedcba9876543210", &mut interior);
+    write_custom_section("target_features", &[0x00], &mut interior);
+
+    let mut multiple = HDR.to_vec();
+    write_custom_section(BUILD_ID_SECTION, b"first", &mut multiple);
+    write_section(1, &[0x01, 0x60, 0x00, 0x00], &mut multiple);
+    write_custom_section(BUILD_ID_SECTION, b"", &mut multiple);
+    write_custom_section(BUILD_ID_SECTION, b"adjacent", &mut multiple);
+    write_custom_section("target_features", &[0x01, b'x'], &mut multiple);
+    write_custom_section(BUILD_ID_SECTION, b"last", &mut multiple);
+
+    let mut padded = absent.clone();
+    let mut bid_payload = Vec::new();
+    write_str(BUILD_ID_SECTION, &mut bid_payload);
+    bid_payload.extend_from_slice(b"padded");
+    padded.push(0);
+    padded.extend_from_slice(&encode_uleb128_u32_padded5(bid_payload.len() as u32));
+    padded.extend_from_slice(&bid_payload);
+
+    let split = split_wasm_bytes(&build_multi_chunk_fixture(), true).expect("split fixture");
+    for input in [HDR.to_vec(), absent, trailing, interior, multiple, padded, split.files["main.wasm"].clone()] {
+        let expected = strip_build_id_section(&input).expect("strip copy");
+        let mut buf = input.clone();
+        let (ptr, cap) = (buf.as_ptr(), buf.capacity());
+        strip_build_id_section_in_place(&mut buf).expect("strip in place");
+        assert_eq!(buf, expected);
+        assert!(std::ptr::eq(buf.as_ptr(), ptr));
+        assert_eq!(buf.capacity(), cap);
+    }
+
+    let mut with_one = HDR.to_vec();
+    write_custom_section(BUILD_ID_SECTION, b"keep-on-err", &mut with_one);
+    let mut with_two = with_one.clone();
+    write_custom_section(BUILD_ID_SECTION, b"second-keep", &mut with_two);
+    let malformed = [
+        Vec::new(),
+        HDR[..7].to_vec(),
+        vec![0x00, 0x61, 0x73, 0x6D, 0x02, 0x00, 0x00, 0x00],
+        [with_one.as_slice(), &[0x01, 0x80]].concat(),
+        [with_one.as_slice(), &[0x00, 0x80, 0x80, 0x80, 0x80, 0x10]].concat(),
+        [with_one.as_slice(), &[0x01, 0x05, 0x00, 0x00]].concat(),
+        [with_one.as_slice(), &[0x00, 0x01, 0x80]].concat(),
+        [with_one.as_slice(), &[0x00, 0x02, 0x05, b'a']].concat(),
+        [with_two.as_slice(), &[0x01, 0x04, 0x00]].concat(),
+    ];
+    for bad in malformed {
+        let expected_err = strip_build_id_section(&bad).unwrap_err();
+        let mut buf = bad.clone();
+        let (ptr, cap) = (buf.as_ptr(), buf.capacity());
+        assert_eq!(strip_build_id_section_in_place(&mut buf).unwrap_err(), expected_err);
+        assert_eq!(buf, bad);
+        assert!(std::ptr::eq(buf.as_ptr(), ptr));
+        assert_eq!(buf.capacity(), cap);
+    }
+}
+
+#[test]
+fn write_streamed_section_matches_write_section_across_uleb128_boundaries() {
+    let mut enc = Vec::new();
+    for v in [
+        0u32, 1, 126, 127, 128, 129, 16_383, 16_384, 2_097_151, 2_097_152, 268_435_455,
+        268_435_456, u32::MAX,
+    ] {
+        enc.clear();
+        write_uleb128_u32(v, &mut enc);
+        assert_eq!(uleb128_len(v), enc.len(), "uleb128_len({v})");
+    }
+    for v in [
+        i64::MIN, i64::MIN + 1, -134_217_729, -134_217_728, -8_193, -8_192, -65, -64, -1, 0, 1,
+        63, 64, 8_191, 8_192, 1_048_575, 1_048_576, 134_217_727, 134_217_728,
+        i64::from(0x8000_0000u32), i64::from(u32::MAX), i64::MAX - 1, i64::MAX,
+    ] {
+        enc.clear();
+        write_sleb128_i64(v, &mut enc);
+        assert_eq!(sleb128_len(v), enc.len(), "sleb128_len({v})");
+    }
+
+    let prefix = b"PRE";
+    for actual_len in [0usize, 1, 126, 127, 128, 129, 16_383, 16_384, 16_385] {
+        let payload: Vec<u8> =
+            (0..actual_len).map(|i| (i.wrapping_mul(37).wrapping_add(13) & 0xFF) as u8).collect();
+        let mut expected = prefix.to_vec();
+        write_section(10, &payload, &mut expected);
+        for predicted in [0u32, 1, 127, 128, 16_383, 16_384, 2_097_152, u32::MAX] {
+            let mut got = prefix.to_vec();
+            write_streamed_section(10, predicted, &mut got, |buf, start| {
+                assert_eq!(start, prefix.len() + 1 + uleb128_len(predicted));
+                buf.extend_from_slice(&payload);
+                Ok(())
+            })
+            .expect("stream section");
+            assert_eq!(got, expected, "actual_len={actual_len} predicted={predicted}");
+            assert_eq!(got.len(), prefix.len() + 1 + uleb128_len(actual_len as u32) + actual_len);
+        }
+    }
+
+    let mut rollback = b"KEEP".to_vec();
+    let err = write_streamed_section(10, 0, &mut rollback, |buf, _| {
+        buf.extend_from_slice(&[1, 2, 3]);
+        Err(CliError::new("boom"))
+    })
+    .unwrap_err();
+    assert_eq!(err, CliError::new("boom"));
+    assert_eq!(rollback, b"KEEP");
 }
