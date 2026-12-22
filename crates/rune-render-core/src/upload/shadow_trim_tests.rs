@@ -705,37 +705,27 @@ mod idle_gpu_buffer_shrink_tests {
     use super::flat_shadows_tests::test_device_and_queue;
     use super::rect_inst;
     use crate::{
-        COMPACT_GLYPH_BYTES, Instance, KIND_GLYPH, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer,
-        SpatialNode, variant,
+        COMPACT_GLYPH_BYTES, ImageAtlas, Instance, KIND_GLYPH, NO_CLIP, OFFSCREEN_FORMAT,
+        Offscreen, Renderer, SpatialNode, variant,
     };
 
     fn chunk_buf(device: &rune_gpu::Device, cap: usize) -> GrowBuffer {
-        GrowBuffer::new(
-            device,
-            "chunk_test",
-            rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
-            size_of::<Instance>(),
-            cap,
-            0,
-        )
+        GrowBuffer::new(device, "chunk_test", rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST, size_of::<Instance>(), cap, 0)
     }
 
     fn gray_glyph(x: f32) -> Instance {
-        Instance {
-            rect: [x, 0.0, 8.0, 12.0],
-            fill: [1.0; 4],
-            params: [0.0, KIND_GLYPH, 0.0, 1.0],
-            uv: [16.0, 24.0, 0.0, 0.0],
-            clip: NO_CLIP,
-            ..Zeroable::zeroed()
-        }
+        Instance { rect: [x, 0.0, 8.0, 12.0], fill: [1.0; 4], params: [0.0, KIND_GLYPH, 0.0, 1.0], uv: [16.0, 24.0, 0.0, 0.0], clip: NO_CLIP, ..Zeroable::zeroed() }
+    }
+
+    fn draw_and_submit(r: &Renderer, device: &rune_gpu::Device, queue: &rune_gpu::Queue, target: &Offscreen) {
+        let mut enc = device.create_command_encoder(&Default::default());
+        r.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        r.submit(queue, enc);
     }
 
     #[test]
     fn chunk_arena_evict_unused_for_idle_drops_buffer_when_no_wide_slots_survive() {
-        let Some((device, _queue)) = test_device_and_queue() else {
-            return;
-        };
+        let Some((device, _queue)) = test_device_and_queue() else { return };
         let mut arena = ChunkArena::new(0);
         arena.advance_frame();
         arena.buffer = Some(chunk_buf(&device, INITIAL_CHUNK_CAP * 4));
@@ -769,9 +759,7 @@ mod idle_gpu_buffer_shrink_tests {
 
     #[test]
     fn chunk_arena_shrink_oversized_gpu_buffer_enforces_4x_floor_and_resets_slots() {
-        let Some((device, _queue)) = test_device_and_queue() else {
-            return;
-        };
+        let Some((device, _queue)) = test_device_and_queue() else { return };
         let mut arena = ChunkArena::new(0);
         assert!(!arena.shrink_oversized_gpu_buffer());
 
@@ -815,20 +803,16 @@ mod idle_gpu_buffer_shrink_tests {
 
     #[test]
     fn shrink_idle_text_textures_shrinks_4x_buffers_respects_guards_and_recovers() {
-        let Some((device, queue)) = test_device_and_queue() else {
-            return;
-        };
+        let Some((device, queue)) = test_device_and_queue() else { return };
         let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
         let mut atlas = rune_text::Atlas::new();
         let size = (64u32, 64u32);
         let target = Offscreen::new(&device, size.0, size.1);
-        let stride = size_of::<Instance>() as u64;
+        let (stride, mut resident, images) = (size_of::<Instance>() as u64, rune_core::HashMap::default(), ImageAtlas::default());
 
         // 1. Flat `Renderer::instances`: below 4x stays warm; 4x+ honors unsubmitted/outstanding
         //    encoder guards, invalidates `Baseline::Hashes`, shrinks, and recovers on next draw.
-        let peak: Vec<Instance> = (0..2_048)
-            .map(|i| rect_inst((i % 32) as f32, (i / 32) as f32))
-            .collect();
+        let peak: Vec<Instance> = (0..2_048).map(|i| rect_inst((i % 32) as f32, (i / 32) as f32)).collect();
         renderer.prepare_ui(&device, &queue, &mut atlas, &peak, size);
         assert_eq!(renderer.instances.capacity(), 2_048);
 
@@ -862,9 +846,7 @@ mod idle_gpu_buffer_shrink_tests {
         assert_ne!(renderer.uploads.prepare_seq, seq_before);
 
         renderer.prepare_ui(&device, &queue, &mut atlas, &peak[..16], size);
-        let mut enc = device.create_command_encoder(&Default::default());
-        renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
-        renderer.submit(&queue, enc);
+        draw_and_submit(&renderer, &device, &queue, &target);
 
         // 2. `ChunkArena::buffer`: evict front chunk -> pinned tail keeps > 4x buffer -> idle
         //    shrink drops it, invalidates baseline, and next `prepare_chunks` + `draw` recovers.
@@ -897,15 +879,9 @@ mod idle_gpu_buffer_shrink_tests {
 
             renderer.prepare_chunks(&device, &queue, &mut atlas, &nodes, &refs_small, size);
             assert!(renderer.is_chunk_mode_active());
-            assert_eq!(
-                renderer.uploads.chunk_buffer_residency().map(|(a, _)| a),
-                Some(INITIAL_CHUNK_CAP as u64 * stride),
-            );
-            let mut enc = device.create_command_encoder(&Default::default());
-            renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
-            renderer.submit(&queue, enc);
+            assert_eq!(renderer.uploads.chunk_buffer_residency().map(|(a, _)| a), Some(INITIAL_CHUNK_CAP as u64 * stride));
+            draw_and_submit(&renderer, &device, &queue, &target);
         }
-
         // 3. Windfoil `FillPass::instances`: shrinks 4x+ burst to floor without forgetting baseline.
         let _ = renderer.select(&device, variant::Event::OutlinesWanted);
         if matches!(renderer.uber, variant::Uber::Windfoil { .. }) {
@@ -938,7 +914,8 @@ mod idle_gpu_buffer_shrink_tests {
             assert_eq!(renderer.uploads.prepare_seq, seq_fill, "fill shrink must not forget instances");
         }
 
-        // 4. `CompactGlyphGpu` in chunk mode: shrinks 4x+ vertex and style buffers and recovers.
+        // 4. `CompactGlyphGpu` in chunk mode: independent 4x vertex/style checks, guard, recovery,
+        //    and cached-but-inactive chunks must not inflate reported active-frame glyph/style usage.
         let glyphs: Vec<Instance> = (0..64).map(|i| gray_glyph(i as f32 * 8.0)).collect();
         renderer.note_first_frame_submitted();
         renderer.prepare_ui(&device, &queue, &mut atlas, &glyphs, size);
@@ -953,30 +930,58 @@ mod idle_gpu_buffer_shrink_tests {
         if renderer.uploads.chunks.as_deref().is_some_and(ChunkArena::has_any_compact)
             && renderer.compact_glyphs.is_active()
         {
-            let _ = renderer.compact_glyphs.active_mut().expect("active compact").ensure_chunk_buffers(&device, 512, 2, false);
+            let _ = renderer.compact_glyphs.active_mut().expect("active").ensure_chunk_buffers(&device, 512, 2, false);
             renderer.shrink_idle_text_textures();
-            let cg = renderer.compact_glyphs.active().expect("active compact");
+            let cg = renderer.compact_glyphs.active().expect("active");
             assert_eq!((cg.vertex_buffer.capacity(), cg.style_capacity_blocks()), (512, 2));
-            let cg = renderer.compact_glyphs.active_mut().expect("active compact");
-            let _ = cg.ensure_chunk_buffers(&device, 4_096, 8, false);
+            // Style-only 4x shrink keeps 2x vertex buffer (512) intact.
+            let _ = renderer.compact_glyphs.active_mut().expect("active").ensure_chunk_buffers(&device, 512, 8, false);
+            renderer.shrink_idle_text_textures();
+            let cg = renderer.compact_glyphs.active().expect("active");
+            assert_eq!((cg.vertex_buffer.capacity(), cg.style_capacity_blocks()), (512, 1));
+            assert!(!cg.has_chunk_usage());
+            renderer.prepare_chunks(&device, &queue, &mut atlas, &nodes, &refs_glyphs, size);
+            let _ = renderer.compact_glyphs.active_mut().expect("active").ensure_chunk_buffers(&device, 4_096, 8, false);
             let seq_cg = renderer.uploads.prepare_seq;
             renderer.uploads.unsubmitted_flush.store(true, Ordering::Release);
             renderer.shrink_idle_text_textures();
             assert_eq!(renderer.compact_glyphs.active().expect("active").style_capacity_blocks(), 8);
             renderer.uploads.unsubmitted_flush.store(false, Ordering::Release);
             renderer.shrink_idle_text_textures();
-            let cg = renderer.compact_glyphs.active().expect("active compact");
+            let cg = renderer.compact_glyphs.active().expect("active");
             assert!(cg.vertex_buffer.buffer().size() < 4_096 * COMPACT_GLYPH_BYTES);
             assert_eq!(cg.style_capacity_blocks(), 1);
-            assert!(!cg.has_chunk_usage());
-            assert!(!renderer.is_chunk_mode_active());
-            assert_eq!(renderer.count, 0);
+            assert!(!cg.has_chunk_usage() && !renderer.is_chunk_mode_active() && renderer.count == 0);
             assert_ne!(renderer.uploads.prepare_seq, seq_cg);
+            // Two cached 64-glyph chunks with only chunk 3 visible still report 64 live glyphs.
+            let refs_two = [refs_glyphs[0], DrawChunkRef { chunk_id: 4, revision: 1, spatial_id: 0, instances: &glyphs }];
+            renderer.prepare_chunks(&device, &queue, &mut atlas, &nodes, &refs_two, size);
             renderer.prepare_chunks(&device, &queue, &mut atlas, &nodes, &refs_glyphs, size);
-            assert!(renderer.is_chunk_mode_active());
-            let mut enc = device.create_command_encoder(&Default::default());
-            renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
-            renderer.submit(&queue, enc);
+            renderer.submit_uploads();
+            renderer.trim_unused(&mut resident, &images);
+            assert!(renderer.uploads.chunks.as_deref().is_some_and(|a| a.slot(4).is_some()));
+            let cg = renderer.compact_glyphs.active().expect("active");
+            assert_eq!(cg.buffer_residency().1, 64 * COMPACT_GLYPH_BYTES);
+            assert_eq!(cg.buffer_residency().3, cg.style_block_stride());
+            draw_and_submit(&renderer, &device, &queue, &target);
+        }
+        // 5. Flat `trim_unused` (4,096 -> 1,024 glyphs) shrinks once to 1,366, never twice to 342.
+        let mut r_flat = Renderer::new(&device, OFFSCREEN_FORMAT);
+        let glyphs_4k: Vec<Instance> = (0..4_096).map(|i| gray_glyph((i % 64) as f32)).collect();
+        r_flat.note_first_frame_submitted();
+        r_flat.prepare_ui(&device, &queue, &mut atlas, &glyphs_4k, size);
+        if r_flat.compact_glyphs.is_building() {
+            r_flat.wait_compact_glyphs();
+            r_flat.prepare_ui(&device, &queue, &mut atlas, &glyphs_4k, size);
+        }
+        if r_flat.compact_glyphs.is_active() {
+            assert_eq!(r_flat.compact_glyphs.active().expect("active").vertex_buffer.capacity(), 4_096);
+            r_flat.prepare_ui(&device, &queue, &mut atlas, &glyphs_4k[..1_024], size);
+            r_flat.submit_uploads();
+            r_flat.trim_unused(&mut resident, &images);
+            assert_eq!(r_flat.compact_glyphs.active().expect("active").vertex_buffer.capacity(), 1_366);
+            r_flat.prepare_ui(&device, &queue, &mut atlas, &glyphs_4k[..1_024], size);
+            assert_eq!(r_flat.compact_glyphs.active().expect("active").vertex_buffer.capacity(), 1_366);
         }
     }
 }

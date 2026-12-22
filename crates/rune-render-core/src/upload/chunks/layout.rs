@@ -418,26 +418,23 @@ impl ChunkArena {
         true
     }
 
-    /// Returns `(live_glyphs, packed_glyph_cap, style_blocks, has_lcd)` across surviving compacted
-    /// chunk slots, excluding evicted holes inside the compact range pools.
+    /// Returns packed `(glyph_cap, style_blocks)` across all retained compacted chunk slots,
+    /// excluding evicted holes inside the compact range pools. Used strictly for `4×` shrink
+    /// sizing, never to overwrite `CompactGlyphGpu`'s active-frame residency counters.
     #[inline]
-    pub(crate) fn packed_compact_usage(&self) -> (u64, u64, u32, bool) {
+    pub(crate) fn packed_compact_usage(&self) -> (u64, u32) {
         if self.compact.is_none() {
-            return (0, 0, 0, false);
+            return (0, 0);
         }
-        let mut live_glyphs = 0u64;
         let mut packed_glyphs = 0u64;
         let mut styles = 0u32;
-        let mut has_lcd = false;
         for s in self.slots.values() {
             if let Some(cs) = s.compact.as_deref() {
-                live_glyphs = live_glyphs.saturating_add(u64::from(cs.glyph_len));
                 packed_glyphs = packed_glyphs.saturating_add(u64::from(cs.glyph_cap));
                 styles = styles.saturating_add(cs.style_blocks);
-                has_lcd |= cs.has_lcd;
             }
         }
-        (live_glyphs, packed_glyphs, styles, has_lcd)
+        (packed_glyphs, styles)
     }
 
     /// Drops `self.buffer` during idle trim when no surviving slot holds wide capacity or when the
