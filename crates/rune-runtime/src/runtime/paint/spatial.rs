@@ -269,7 +269,7 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
     #[doc(hidden)] pub prev_vp_size: Option<(u32, u32)>, #[doc(hidden)] pub last_damage_gen: u64,
     #[doc(hidden)] pub damage_hints: Option<FrameDamageHints>,
     #[doc(hidden)] pub pure_scroll_stamp: Option<SpatialPureScrollStamp>,
-    scratch: Vec<FlattenSlot>, fade_iso_rects: Vec<(u16, u32, [f32; 4])>, prev_fade_iso_rects: Vec<(u16, u32, [f32; 4])>, content_hash: u64, has_non_identity: bool, #[doc(hidden)] pub fade_iso_hit: bool,
+    scratch: Vec<FlattenSlot>, fade_iso_rects: Vec<(u16, u32, [f32; 4])>, prev_fade_iso_rects: Vec<(u16, u32, [f32; 4])>, content_hash: u64, has_non_identity: bool, fade_iso_dropped: bool, pass_iso_dropped: bool, #[doc(hidden)] pub fade_iso_hit: bool,
     #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub fast_scroll_hits: u64,
     #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub full_builds: u64,
 }
@@ -401,6 +401,7 @@ impl SpatialTree {
         if cur_sid == 0 && !self.prev_had_spatial { return true; }
         if self.needs_retry || self.is_owner_of_top(node_idx) || self.prev_sid_of(o) != cur_sid { return false; }
         if cur_sid == 0 { return true; }
+        if self.pass_iso_dropped && self.has_chained_fade(cur_sid) { return false; }
         match (self.entries.get(usize::from(cur_sid)), self.prev_scopes.get(usize::from(cur_sid))) {
             (Some(e), Some(ps)) => ps.node_id == e.node_id && ps.parent == e.parent && ps.kind == e.kind && ps.outline_glide == e.outline_glide && ps.cull_local_rect.map(f32::to_bits) == e.cull_local_rect.map(f32::to_bits),
             _ => false,
@@ -409,7 +410,7 @@ impl SpatialTree {
     /// Returns `(prev_cull, cur_cull)` when a matching `Scroll` scope changed only its bounded cull rect.
     #[cold] #[inline(never)] #[doc(hidden)] pub fn keep_cull_shifted_rects(&self, node_idx: usize, o: usize) -> Option<([f32; 4], [f32; 4])> {
         let cur_sid = self.cur_sid();
-        if cur_sid == 0 || self.needs_retry || self.is_owner_of_top(node_idx) || self.prev_sid_of(o) != cur_sid { return None; }
+        if cur_sid == 0 || self.needs_retry || (self.pass_iso_dropped && self.has_chained_fade(cur_sid)) || self.is_owner_of_top(node_idx) || self.prev_sid_of(o) != cur_sid { return None; }
         let (e, ps) = (self.entries.get(usize::from(cur_sid))?, self.prev_scopes.get(usize::from(cur_sid))?);
         (e.is_scroll() && ps.node_id == e.node_id && ps.parent == e.parent && ps.kind == e.kind && ps.outline_glide == e.outline_glide && ps.cull_local_rect.map(f32::to_bits) != e.cull_local_rect.map(f32::to_bits) && bounded_non_empty_cull(ps.cull_local_rect) && bounded_non_empty_cull(e.cull_local_rect)).then_some((ps.cull_local_rect, e.cull_local_rect))
     }
@@ -429,7 +430,7 @@ impl SpatialTree {
         };
         if !retry {
             self.prev_scopes.clear();
-            (self.retry_count, self.prev_had_spatial) = (0, self.entries.len() > 1);
+            (self.retry_count, self.prev_had_spatial, self.pass_iso_dropped) = (0, self.entries.len() > 1, std::mem::take(&mut self.fade_iso_dropped));
             self.prev_nodes.clear();
             if self.prev_had_spatial {
                 self.prev_nodes.extend_from_slice(&self.nodes);
@@ -511,7 +512,7 @@ impl SpatialTree {
         self.begin_pass(true, [0.0; 4], self.spilled_gen, false);
         self.prev_scopes.clear(); self.prev_nodes.clear(); self.prev_node_sid.clear(); self.prev_fade_iso_rects.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear();
         self.promoted_live_rects.clear(); self.rigid.clear();
-        self.prev_had_spatial = false; self.live_resize_x = false; self.retry_count = 0; self.prev_vp_size = None; self.last_damage_gen = 0; self.damage_hints = None;
+        self.prev_had_spatial = false; self.live_resize_x = false; self.fade_iso_dropped = false; self.pass_iso_dropped = false; self.retry_count = 0; self.prev_vp_size = None; self.last_damage_gen = 0; self.damage_hints = None;
     }
 
     /// Appends `entry` (lazily seeding slot `0`), flattens it against its parent, and records its
@@ -547,7 +548,12 @@ impl SpatialTree {
             if entry.max_chain_depth > MAX_FADE_CHAIN_DEPTH { return None; }
         }
         self.entries.push(entry); self.nodes.push(SpatialNode::IDENTITY); self.offsets_pt.push([0.0; 2]); self.scratch.push(FlattenSlot::default());
-        self.flatten_one(sid, scale); self.has_non_identity |= !self.nodes[sid].is_identity();
+        self.flatten_one(sid, scale);
+        if p_idx != 0 && self.has_chained_fade(p_idx as u16) {
+            if entry.is_rigid_translate() && fade::has_dup_aa_frac_clip(&self.nodes, sid) { self.entries.pop(); self.nodes.pop(); self.offsets_pt.pop(); self.scratch.pop(); return None; }
+            self.mark_chained_fade(sid as u16);
+        }
+        self.has_non_identity |= !self.nodes[sid].is_identity();
         let vw = self.scratch[sid].vis_win;
         let (pop, cull) = if vw[2] > vw[0] && vw[3] > vw[1] {
             let off = self.nodes[sid].offset;
@@ -728,7 +734,9 @@ impl SpatialTree {
         }
         (self.active_stack, self.scratch) = (Vec::new(), Vec::new());
         if idle_rest {
-            let had_side = !self.live_rects.is_empty() || !self.waiting_nodes.is_empty() || !self.fade_iso_rects.is_empty() || self.has_live_rect_entry() || self.rigid.has_any_side() || self.has_rigid_entry();
+            let had_iso = !self.fade_iso_rects.is_empty() || !self.prev_fade_iso_rects.is_empty();
+            let had_side = had_iso || !self.live_rects.is_empty() || !self.waiting_nodes.is_empty() || self.has_live_rect_entry() || self.rigid.has_any_side() || self.has_rigid_entry();
+            if had_iso { self.fade_iso_dropped = true; }
             (self.prev_scopes, self.prev_node_sid, self.prev_nodes) = (Vec::new(), Vec::new(), Vec::new());
             (self.live_rects, self.live_children, self.waiting_nodes) = (Vec::new(), Vec::new(), Vec::new()); (self.fade_iso_rects, self.prev_fade_iso_rects) = (Vec::new(), Vec::new());
             self.waiting_wake_at = None;

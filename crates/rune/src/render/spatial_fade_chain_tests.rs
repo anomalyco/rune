@@ -628,3 +628,161 @@ fn chained_scroll_fractional_shared_edge_spills_without_double_aa() {
     assert!(!check_pair([0.0, 0.0, 200.0, 200.0], vfade, [10.0, 50.5, 180.0, 120.0], hfade, false));
     assert!(check_pair([10.5, 0.0, 200.0, 200.0], vfade, [20.0, 40.0, 180.0, 120.0], z, true));
 }
+
+#[test]
+fn idle_rest_preserves_chained_fade_isolation_across_paint_keep_and_scroll() {
+    fn desc_fill_view(_: &(), _: &mut Cx<()>) -> El {
+        let card = col()
+            .size(80.0, 40.0)
+            .shrink_by(0.0)
+            .fill(rgb(1.0, 1.0, 1.0))
+            .child(el().size(80.0, 40.0).fill(rgb(1.0, 1.0, 1.0)));
+        col()
+            .key("outer")
+            .size(200.0, 200.0)
+            .fill(rgb(0.0, 0.0, 0.0))
+            .scroll(ScrollSpec::default())
+            .clip_fade(0.0, 20.0, 0.0, 20.0)
+            .child(el().size(200.0, 40.0).shrink_by(0.0).fill(rgb(0.0, 0.0, 0.0)))
+            .child(
+                row()
+                    .key("inner")
+                    .size(160.0, 80.0)
+                    .shrink_by(0.0)
+                    .scroll_x()
+                    .scroll_edge_fade(16.0)
+                    .child(card)
+                    .child(el().size(320.0, 80.0).shrink_by(0.0).fill(rgb(0.0, 0.0, 0.0))),
+            )
+            .child(el().size(200.0, 300.0).shrink_by(0.0).fill(rgb(0.0, 0.0, 0.0)))
+    }
+    let init = |enabled: bool| {
+        with_spatial_nodes_enabled(enabled, || {
+            let mut rt = Runtime::new((), desc_fill_view, (200.0, 200.0), Env::new(true, 1.0));
+            rt.set_srgb_blend(true);
+            rt.core_mut().reduced_motion = true;
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt
+        })
+    };
+    let mut off = init(false);
+    let mut on = init(true);
+    assert_eq!(on.spatial_nodes().len(), 3);
+
+    // Force a full rebuild with PaintKeep active so kept descendants copy isolation rects.
+    with_spatial_nodes_enabled(true, || {
+        on.core_mut().paint.spatial.pure_scroll_stamp = None;
+        let _ = on.build();
+    });
+    assert_eq!(on.spatial_nodes().len(), 3);
+
+    // Idle rest drops fade_iso_rects and clears pure_scroll_stamp (call twice to confirm latch).
+    on.core_mut().paint.spatial.rest(true);
+    on.core_mut().paint.spatial.rest(true);
+    assert!(on.core().paint.spatial.pure_scroll_stamp.is_none());
+
+    // Step 1: full rebuild at y=30..70 (still outside outer 20 px fade) must refuse PaintKeep
+    // inside the chained scope, repopulate fade_iso_rects, and re-arm pure scroll.
+    with_spatial_nodes_enabled(false, || { set_scroll(&mut off, "outer", None, Some(10.0)); let _ = off.build(); });
+    with_spatial_nodes_enabled(true, || { set_scroll(&mut on, "outer", None, Some(10.0)); let _ = on.build(); });
+    assert_eq!(on.spatial_nodes().len(), 3);
+    assert!(on.core().paint.spatial.pure_scroll_stamp.is_some());
+    assert!(max_channel_diff(&render_cpu(&off, 200, 200), &render_cpu(&on, 200, 200)) <= 1);
+
+    // Step 2: pure scroll into outer top 20 px fade (y=10..50) must still spill and isolate.
+    with_spatial_nodes_enabled(false, || { set_scroll(&mut off, "outer", None, Some(30.0)); let _ = off.build(); });
+    with_spatial_nodes_enabled(true, || { set_scroll(&mut on, "outer", None, Some(30.0)); let _ = on.build(); });
+    assert!(on.spatial_nodes().is_empty(), "idle rest must not lose fade isolation on subsequent pure scroll");
+    assert_eq!(max_channel_diff(&render_cpu(&off, 200, 200), &render_cpu(&on, 200, 200)), 0);
+}
+
+#[test]
+fn sticky_descendant_inside_chained_clip_fade_tracks_isolation_and_propagation() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let card = col()
+            .size(40.0, 40.0)
+            .shrink_by(0.0)
+            .fill(rgb(1.0, 1.0, 1.0))
+            .child(el().size(40.0, 40.0).fill(rgb(1.0, 1.0, 1.0)));
+        let sticky = col()
+            .size(40.0, 40.0)
+            .shrink_by(0.0)
+            .sticky_left(0.0)
+            .child(card);
+        col()
+            .key("outer")
+            .size(200.0, 200.0)
+            .fill(rgb(0.0, 0.0, 0.0))
+            .scroll(ScrollSpec::default())
+            .clip_fade(0.0, 20.0, 0.0, 20.0)
+            .child(el().size(200.0, 40.0).shrink_by(0.0).fill(rgb(0.0, 0.0, 0.0)))
+            .child(
+                row()
+                    .key("inner")
+                    .size(160.0, 80.0)
+                    .shrink_by(0.0)
+                    .scroll_x()
+                    .clip_fade(0.0, 0.0, 16.0, 0.0)
+                    .child(sticky)
+                    .child(el().size(320.0, 80.0).shrink_by(0.0).fill(rgb(0.0, 0.0, 0.0))),
+            )
+            .child(el().size(200.0, 300.0).shrink_by(0.0).fill(rgb(0.0, 0.0, 0.0)))
+    }
+    let init = |enabled: bool| {
+        with_spatial_nodes_enabled(enabled, || {
+            let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+            rt.set_srgb_blend(true);
+            rt.core_mut().reduced_motion = true;
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt
+        })
+    };
+    let mut off = init(false);
+    let mut on = init(true);
+    assert_eq!(on.spatial_nodes().len(), 4, "outer + chained inner + sticky child must open");
+    assert!(on.core().paint.spatial.has_chained_fade(3), "sticky child inherits chained_fade_mask");
+
+    // Horizontal scroll pins sticky at x=0..40 (clear of fades): stays on pure scroll.
+    let hits0 = on.core().paint.spatial.fast_scroll_hits;
+    with_spatial_nodes_enabled(false, || { set_scroll(&mut off, "inner", Some(20.0), None); let _ = off.build(); });
+    with_spatial_nodes_enabled(true, || { set_scroll(&mut on, "inner", Some(20.0), None); let _ = on.build(); });
+    assert!(on.core().paint.spatial.fast_scroll_hits > hits0);
+    assert!(max_channel_diff(&render_cpu(&off, 200, 200), &render_cpu(&on, 200, 200)) <= 1);
+
+    // Vertical scroll pushes sticky's filled card into outer's top 20 px fade: must spill & isolate.
+    with_spatial_nodes_enabled(false, || { set_scroll(&mut off, "outer", None, Some(30.0)); let _ = off.build(); });
+    with_spatial_nodes_enabled(true, || { set_scroll(&mut on, "outer", None, Some(30.0)); let _ = on.build(); });
+    assert!(on.spatial_nodes().is_empty(), "sticky descendant entering outer fade must spill to isolate");
+    assert_eq!(max_channel_diff(&render_cpu(&off, 200, 200), &render_cpu(&on, 200, 200)), 0);
+
+    // RigidTranslate under a chained scope inherits chained_fade_mask and rejects fractional overlap.
+    let mut sp = SpatialTree::default();
+    let vp = [0.0, 0.0, 200.0, 200.0];
+    sp.begin_pass(false, vp, 1, true);
+    let s1 = sp.push_entry(SpatialEntry {
+        parent: 0, node_id: NodeId(1), kind: SpatialKind::Scroll,
+        local_clip_px: vp, fade: ([0.0, 20.0, 0.0, 20.0], vp), ..SpatialEntry::IDENTITY
+    }, 1.0).unwrap();
+    let s2 = sp.push_entry(SpatialEntry {
+        parent: s1, node_id: NodeId(2), kind: SpatialKind::Scroll,
+        local_clip_px: [0.0, 40.0, 160.0, 120.0], fade: ([0.0, 0.0, 16.0, 0.0], [0.0, 40.0, 160.0, 120.0]),
+        ..SpatialEntry::IDENTITY
+    }, 1.0).unwrap();
+    sp.mark_chained_fade(s2);
+    let s_rigid = sp.push_entry(SpatialEntry {
+        parent: s2, node_id: NodeId(3), kind: SpatialKind::RigidTranslate,
+        local_clip_px: [0.0, 40.0, 160.0, 120.0], ..SpatialEntry::IDENTITY
+    }, 1.0).unwrap();
+    assert!(sp.has_chained_fade(s_rigid));
+    let s_live = sp.push_entry(SpatialEntry {
+        parent: s2, node_id: NodeId(4), kind: SpatialKind::LiveRect, ..SpatialEntry::IDENTITY
+    }, 1.0).unwrap();
+    assert!(sp.has_chained_fade(s_live));
+    assert!(sp.push_entry(SpatialEntry {
+        parent: s2, node_id: NodeId(5), kind: SpatialKind::RigidTranslate,
+        local_clip_px: [0.0, 40.0, 150.5, 120.0], ..SpatialEntry::IDENTITY
+    }, 1.0).is_none(), "fractional RigidTranslate inside ancestor fade must be rejected");
+    assert_eq!(sp.nodes().len(), 5);
+}
