@@ -514,7 +514,7 @@ fn emit_name_section_orders_dedups_and_streams_prefixes() {
 #[test]
 fn build_split_plan_assigns_ownership_and_reuses_stop_across_chunks() {
     let mut module = minimal_split_module();
-    // Single `() -> ()` signature so `shared_indirect_types` validates `func_type_index`.
+    // Single `() -> ()` signature matching the defined functions.
     module.types = parse_wasm_module(&[
         0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
     ])

@@ -20,6 +20,7 @@ use crate::split::dense::{DenseBitSet, DenseMap, SlotMap, check_dense_index, che
 use crate::split::graph::{Owner, OwnerSlot, WbindgenDescriptors, func_slot};
 use crate::split::names::DenseNames;
 use crate::split::reloc::{LinkingSymbol, ParsedDataKind, ParsedModule, ParsedTable};
+use crate::split::shared_prune::SharedIndirectGuard;
 
 pub(super) const SPLIT_GUARD_PREFIX: &str = "__rune_split_guard_";
 
@@ -112,7 +113,7 @@ pub(crate) struct ExportMaps {
 pub(super) struct ChunkBuildCtx<'a> {
     pub module: &'a ParsedModule,
     pub wbg: &'a WbindgenDescriptors,
-    pub shared_indirect_types: &'a DenseBitSet,
+    pub shared_indirect: &'a SharedIndirectGuard,
     pub all_table_slots: &'a Arc<DenseMap>,
     pub func_slots: &'a [OwnerSlot],
     pub data_slots: &'a [OwnerSlot],
@@ -589,10 +590,11 @@ pub(super) fn build_chunk_plan(
             insert_checked_globals(module, module.edges.used_globals(&body.used_globals), &mut needed_globals)?;
             for &callee in module.edges.direct_funcs(&body.direct_funcs) { record_callee(callee); }
             if owner_slot != OwnerSlot::Shared && !refs_shared_symbol {
+                // Explicit data/reloc edges plus `shared_indirect` (for `Global` init values, which
+                // carry no `reloc.*` section under `--emit-relocs`) cover every `Shared` slot source.
                 refs_shared_symbol = module.edges.used_data(&body.used_data).iter()
                     .any(|&d| ctx.data_slots.get(d as usize) == Some(&OwnerSlot::Shared))
-                    || module.edges.indirect_call_types(&body.indirect_call_types).iter()
-                        .any(|&ty_idx| ctx.shared_indirect_types.contains(ty_idx));
+                    || ctx.shared_indirect.body_matches(module, body);
                 if refs_shared_symbol { continue; }
                 for reloc in &body.relocs {
                     if !matches!(
@@ -603,15 +605,9 @@ pub(super) fn build_chunk_plan(
                     ) {
                         match module.linking.symbols.get(reloc.entry.index as usize) {
                             Some(LinkingSymbol::Data { symbol: Some(def), .. })
-                                if ctx.data_slots.get(def.index as usize) == Some(&OwnerSlot::Shared) =>
-                            {
-                                refs_shared_symbol = true;
-                            }
+                                if ctx.data_slots.get(def.index as usize) == Some(&OwnerSlot::Shared) => { refs_shared_symbol = true; break; }
                             Some(LinkingSymbol::Func { index, .. })
-                                if func_slot(imported, ctx.func_slots, *index) == OwnerSlot::Shared =>
-                            {
-                                refs_shared_symbol = true;
-                            }
+                                if func_slot(imported, ctx.func_slots, *index) == OwnerSlot::Shared => { refs_shared_symbol = true; break; }
                             _ => {}
                         }
                     }
@@ -632,7 +628,8 @@ pub(super) fn build_chunk_plan(
                     Some(LinkingSymbol::Data { symbol: Some(def), .. })
                         if ctx.data_slots.get(def.index as usize) == Some(&OwnerSlot::Shared) => refs_shared_symbol = true,
                     Some(LinkingSymbol::Func { index, .. })
-                        if func_slot(imported, ctx.func_slots, *index) == OwnerSlot::Shared => refs_shared_symbol = true,
+                        if func_slot(imported, ctx.func_slots, *index) == OwnerSlot::Shared
+                            || ctx.shared_indirect.is_tainted_main_func(*index) => refs_shared_symbol = true,
                     _ => {}
                 }
             }

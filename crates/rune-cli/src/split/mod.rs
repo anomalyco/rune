@@ -20,6 +20,7 @@ pub mod names;
 pub mod patch;
 pub mod plan;
 pub mod reloc;
+mod shared_prune;
 
 #[cfg(test)]
 mod bridge_tests;
