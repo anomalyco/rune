@@ -7,7 +7,9 @@ use core::mem::size_of;
 use crate::compress::{ChunkLayout, DecodeScratch, decompress_chunk};
 use crate::error::{ExrError, ExrLimits, try_alloc_cap, try_alloc_filled};
 use crate::f16::F16_ZERO;
-use crate::gather::{write_rgb_f32, write_rgba_f16, write_rgba_f32};
+use crate::gather::{
+    append_rgb_f32, append_rgba_f16, append_rgba_f32, write_rgb_f32, write_rgba_f16, write_rgba_f32,
+};
 use crate::header::{ParsedHeader, parse_header};
 use crate::tiled::{TiledPlan, decode_tiles, prepare_tiles};
 use crate::types::{Channel, Compression, ExrInfo, PixelType};
@@ -395,8 +397,9 @@ pub fn decode_rgba_f32_with_scratch(
         limits,
     )?;
     let total = out_bytes / size_of::<f32>();
-    // Scanline offset tables emit rows `0..h` in strict ascending order, so reserve exact capacity
-    // without a full-frame pre-zero pass and extend one cache-hot row at a time.
+    // Scanline offset tables emit rows `0..h` in strict ascending order (including `DECREASING_Y`,
+    // which reverses only physical chunk offsets), so reserve exact capacity and stream each row
+    // directly through an L1-resident stack tile without pre-zeroing `pixels`.
     let dense = matches!(plan, PartPlan::Scanline(..));
     let mut pixels = if dense {
         try_alloc_cap(total, limits.max_bytes)?
@@ -413,12 +416,18 @@ pub fn decode_rgba_f32_with_scratch(
         |x0, y, span_w, span_map, line| {
             let start = (y * w + x0) * 4;
             let end = start + span_w * 4;
-            if dense {
-                pixels.resize(end, 0.0f32);
+            if dense && pixels.len() == start && end <= total && end <= pixels.capacity() {
+                append_rgba_f32(&mut pixels, line, span_map, 0, span_w);
+            } else {
+                debug_assert!(!dense);
+                if dense {
+                    pixels.resize(end, 0.0f32);
+                }
+                write_rgba_f32(&mut pixels[start..end], line, span_map, 0);
             }
-            write_rgba_f32(&mut pixels[start..end], line, span_map, 0);
         },
     )?;
+    debug_assert_eq!(pixels.len(), total);
 
     Ok(DecodedExrF32 { info: parsed.info, width, height, pixels })
 }
@@ -472,12 +481,18 @@ pub fn decode_rgba_f16_with_scratch(
         |x0, y, span_w, span_map, line| {
             let start = (y * w + x0) * 4;
             let end = start + span_w * 4;
-            if dense {
-                pixels.resize(end, F16_ZERO);
+            if dense && pixels.len() == start && end <= total && end <= pixels.capacity() {
+                append_rgba_f16(&mut pixels, line, span_map, 0, span_w);
+            } else {
+                debug_assert!(!dense);
+                if dense {
+                    pixels.resize(end, F16_ZERO);
+                }
+                write_rgba_f16(&mut pixels[start..end], line, span_map, 0);
             }
-            write_rgba_f16(&mut pixels[start..end], line, span_map, 0);
         },
     )?;
+    debug_assert_eq!(pixels.len(), total);
 
     Ok(DecodedExrF16 { info: parsed.info, width, height, pixels })
 }
@@ -553,17 +568,27 @@ pub fn decode_display_f32(bytes: &[u8], limits: ExrLimits) -> Result<DecodedDisp
             let row_base = (dy as usize) * disp_w_usize * comps;
             let start = row_base + dx_start * comps;
             let end = start + count * comps;
-            if dense {
-                pixels.resize(end, 0.0f32);
-            }
-            let row_dst = &mut pixels[start..end];
-            if has_alpha {
-                write_rgba_f32(row_dst, line, span_map, lx_start);
+            if dense && pixels.len() == start && end <= total && end <= pixels.capacity() {
+                if has_alpha {
+                    append_rgba_f32(&mut pixels, line, span_map, lx_start, count);
+                } else {
+                    append_rgb_f32(&mut pixels, line, span_map, lx_start, count);
+                }
             } else {
-                write_rgb_f32(row_dst, line, span_map, lx_start);
+                debug_assert!(!dense);
+                if dense {
+                    pixels.resize(end, 0.0f32);
+                }
+                let row_dst = &mut pixels[start..end];
+                if has_alpha {
+                    write_rgba_f32(row_dst, line, span_map, lx_start);
+                } else {
+                    write_rgb_f32(row_dst, line, span_map, lx_start);
+                }
             }
         },
     )?;
+    debug_assert_eq!(pixels.len(), total);
 
     Ok(DecodedDisplayF32 {
         info: parsed.info,
