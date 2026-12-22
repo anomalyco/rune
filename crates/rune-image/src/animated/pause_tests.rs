@@ -592,3 +592,197 @@ fn per_view_pause_multi_atlas_isolation_and_dropped_atlas_freeze_extrapolation()
     drop(live_atlas);
     assert_eq!(ctrl_b.time_at(tb + long_sleep), 0.0);
 }
+
+fn encode_rect_gif(
+    cw: u16,
+    ch: u16,
+    palette: &[[u8; 3]; 4],
+    frames: &[(u16, u16, u16, u16, u8, Option<u8>, &[u8])],
+) -> Vec<u8> {
+    let mut out = b"GIF89a".to_vec();
+    out.extend_from_slice(&cw.to_le_bytes());
+    out.extend_from_slice(&ch.to_le_bytes());
+    out.extend_from_slice(&[0x81, 0, 0]); // 4-entry global color table
+    for rgb in palette {
+        out.extend_from_slice(rgb);
+    }
+    for &(left, top, fw, fh, dispose, transp, indices) in frames {
+        assert_eq!(indices.len(), usize::from(fw) * usize::from(fh));
+        let packed = ((dispose & 0x07) << 2) | u8::from(transp.is_some());
+        out.extend_from_slice(&[0x21, 0xf9, 0x04, packed, 10, 0, transp.unwrap_or(0), 0x00]);
+        out.push(0x2c);
+        for v in [left, top, fw, fh] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&[0x00, 2]); // no LCT, min_code_size = 2 (clear=4, eoi=5)
+        let (mut lzw, mut bits, mut nbits) = (Vec::new(), 0u32, 0u8);
+        let mut emit = |code: u8| {
+            bits |= u32::from(code) << nbits;
+            nbits += 3;
+            while nbits >= 8 {
+                lzw.push((bits & 0xff) as u8);
+                bits >>= 8;
+                nbits -= 8;
+            }
+        };
+        for &idx in indices {
+            assert!(idx < 4);
+            emit(4);
+            emit(idx);
+        }
+        emit(5);
+        if nbits > 0 {
+            lzw.push((bits & 0xff) as u8);
+        }
+        for chunk in lzw.chunks(255) {
+            out.push(chunk.len() as u8);
+            out.extend_from_slice(chunk);
+        }
+        out.push(0x00);
+    }
+    out.push(0x3b);
+    out
+}
+
+#[test]
+fn gif_first_frame_only_skips_canvas_and_reuses_frame_buf_for_subrects() {
+    use super::frames::GifFrames;
+
+    let pal = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]];
+    let z = [0u8; 4];
+    let lim = ImageLimits::new();
+    fn at(buf: &[u8], w: usize, x: usize, y: usize) -> &[u8] { &buf[(y * w + x) * 4..(y * w + x) * 4 + 4] }
+
+    // Full-canvas frame 0 with transparency + Dispose::Background: first_frame_only skips canvas.
+    let f0_idx = [0, 1, 2, 3];
+    let f1_idx = [3, 3, 3, 3];
+    let full_gif = encode_rect_gif(2, 2, &pal, &[
+        (0, 0, 2, 2, 2, Some(1), &f0_idx),
+        (0, 0, 2, 2, 1, None, &f1_idx),
+    ]);
+    let (mut owned, ..) = GifFrames::open(Arc::<[u8]>::from(full_gif.as_slice()), lim, false).unwrap();
+    let expected0 = owned.next_frame().unwrap().unwrap().rgba;
+    assert_eq!(expected0, [RED, z, BLUE, YELLOW].concat());
+
+    let (mut first, ..) = GifFrames::open(full_gif.as_slice(), lim.with_first_frame_only(true), false).unwrap();
+    let got0 = first.next_frame().unwrap().unwrap().rgba;
+    assert_eq!(got0, expected0);
+    assert!(first.canvas.is_none(), "full-canvas first_frame_only must skip canvas allocation");
+    assert!(first.next_frame().is_none(), "first_frame_only must stop after frame 0");
+    let super::AnimatedFirstFrame::Done(Ok((2, 2, fast0, _))) = super::decode_first_frame_rgba(&full_gif, lim) else {
+        panic!("expected decoded GIF first frame");
+    };
+    assert_eq!(fast0, expected0);
+    let exact = lim.with_max_alloc(16).with_first_frame_only(true);
+    let (mut exact_it, ..) = GifFrames::open(full_gif.as_slice(), exact, false).unwrap();
+    assert_eq!(exact_it.next_frame().unwrap().unwrap().rgba, expected0);
+    let (mut tight_it, ..) = GifFrames::open(full_gif.as_slice(), lim.with_max_alloc(15).with_first_frame_only(true), false).unwrap();
+    assert!(tight_it.next_frame().unwrap().is_err());
+
+    // Sub-rect frame 0 under first_frame_only composites onto transparent canvas, then stops.
+    let sub0_idx = [1, 1, 1, 1];
+    let sub0_gif = encode_rect_gif(4, 4, &pal, &[
+        (1, 1, 2, 2, 1, None, &sub0_idx),
+        (0, 0, 1, 1, 1, None, &[0]),
+    ]);
+    let (mut s_owned, ..) = GifFrames::open(Arc::<[u8]>::from(sub0_gif.as_slice()), lim, false).unwrap();
+    let s_want = s_owned.next_frame().unwrap().unwrap().rgba;
+    let (mut s_first, ..) = GifFrames::open(sub0_gif.as_slice(), lim.with_first_frame_only(true), false).unwrap();
+    assert_eq!(s_first.next_frame().unwrap().unwrap().rgba, s_want);
+    assert!(s_first.canvas.is_none() && s_first.frame_buf.is_empty());
+    assert!(s_first.next_frame().is_none());
+
+    // Multi-frame sub-rect GIF: borrowed parity + frame_buf allocation reuse across sub-rects.
+    let red16 = [0u8; 16];
+    let sub1 = [0, 1, 1, 1]; // index 0 transparent at (1,1)
+    let sub2 = [2, 2, 2, 2];
+    let sub3 = [3];
+    let anim = encode_rect_gif(4, 4, &pal, &[
+        (0, 0, 4, 4, 1, None, &red16),
+        (1, 1, 2, 2, 1, Some(0), &sub1),
+        (2, 2, 2, 2, 2, None, &sub2),
+        (0, 0, 1, 1, 3, None, &sub3),
+    ]);
+    let (mut b_it, ..) = GifFrames::open(anim.as_slice(), lim, false).unwrap();
+    let (mut o_it, ..) = GifFrames::open(Arc::<[u8]>::from(anim.as_slice()), lim, false).unwrap();
+    let mut b_frames = Vec::new();
+    let mut ptr_cap = None;
+    for i in 0..4usize {
+        let bf = b_it.next_frame().unwrap().unwrap().rgba;
+        let of = o_it.next_frame().unwrap().unwrap().rgba;
+        assert_eq!(bf, of, "borrowed GIF frame {i} parity");
+        if i == 1 {
+            ptr_cap = Some((b_it.frame_buf.as_ptr().addr(), b_it.frame_buf.capacity()));
+            assert!(b_it.frame_buf.capacity() >= 16);
+        } else if i >= 2 {
+            assert_eq!((b_it.frame_buf.as_ptr().addr(), b_it.frame_buf.capacity()), ptr_cap.unwrap(), "frame_buf reused on frame {i}");
+        }
+        b_frames.push(bf);
+    }
+    assert!(b_it.next_frame().is_none() && o_it.next_frame().is_none());
+    assert_eq!((at(&b_frames[1], 4, 1, 1), at(&b_frames[1], 4, 2, 1)), (&RED[..], &GREEN[..]));
+    assert_eq!((at(&b_frames[2], 4, 2, 2), at(&b_frames[2], 4, 1, 2)), (&BLUE[..], &GREEN[..]));
+    assert_eq!((at(&b_frames[3], 4, 0, 0), at(&b_frames[3], 4, 2, 2)), (&YELLOW[..], &z[..]));
+}
+
+#[cfg(feature = "png")]
+#[test]
+fn apng_borrowed_matches_owned_and_first_frame_only() {
+    use super::frames::ApngFrames;
+
+    let encode_apng = |frames: &[([u8; 4], u8)]| -> Vec<u8> {
+        let push = crate::test_fixtures::push_png_chunk;
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = 2u32.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        push(&mut out, b"IHDR", &ihdr);
+        let mut actl = (frames.len() as u32).to_be_bytes().to_vec();
+        actl.extend_from_slice(&[0; 4]);
+        push(&mut out, b"acTL", &actl);
+        let mut seq = 0u32;
+        for (i, &(rgba, blend)) in frames.iter().enumerate() {
+            let mut fc = Vec::with_capacity(26);
+            for v in [seq, 2, 2, 0, 0] { fc.extend_from_slice(&v.to_be_bytes()); }
+            fc.extend_from_slice(&[0, 1, 0, 10, 0, blend]);
+            push(&mut out, b"fcTL", &fc);
+            seq += 1;
+            let png = crate::test_fixtures::encode_png_solid(2, 2, rgba);
+            let (mut pos, mut data) = (8usize, Vec::new());
+            while pos + 12 <= png.len() {
+                let n = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
+                if &png[pos + 4..pos + 8] == b"IDAT" { data.extend_from_slice(&png[pos + 8..pos + 8 + n]); }
+                pos += 12 + n;
+            }
+            if i == 0 {
+                push(&mut out, b"IDAT", &data);
+            } else {
+                let mut fd = seq.to_be_bytes().to_vec();
+                fd.extend_from_slice(&data);
+                push(&mut out, b"fdAT", &fd);
+                seq += 1;
+            }
+        }
+        push(&mut out, b"IEND", &[]);
+        out
+    };
+
+    let lim = ImageLimits::new();
+    let apng = encode_apng(&[(RED, 0), (GREEN, 0)]);
+    let (mut b_it, ..) = ApngFrames::open(apng.as_slice(), lim, false).unwrap().unwrap();
+    let (mut o_it, ..) = ApngFrames::open(Arc::<[u8]>::from(apng.as_slice()), lim, false).unwrap().unwrap();
+    for i in 0..2 {
+        assert_eq!(b_it.next_frame().unwrap().unwrap().rgba, o_it.next_frame().unwrap().unwrap().rgba, "frame {i}");
+    }
+    assert!(b_it.next_frame().is_none() && o_it.next_frame().is_none());
+
+    let dirty = encode_apng(&[([200, 100, 50, 0], 1), (BLUE, 0)]);
+    let (mut f_it, ..) = ApngFrames::open(dirty.as_slice(), lim.with_first_frame_only(true), false).unwrap().unwrap();
+    let f0 = f_it.next_frame().unwrap().unwrap().rgba;
+    assert_eq!(f0, vec![0u8; 16]);
+    assert!(f_it.next_frame().is_none());
+    let super::AnimatedFirstFrame::Done(Ok((2, 2, fast, _))) = super::decode_first_frame_rgba(&dirty, lim) else {
+        panic!("expected decoded APNG first frame");
+    };
+    assert_eq!(fast, f0);
+}
