@@ -1,8 +1,6 @@
 //! Tests for pooled `BoxDecoScratch`, deferred single-hit `SpanBoxLine` indexing,
 //! `SpanBoxLine::new_from_pool`, capacity caps, re-entrancy, and TLS trim/rest hooks.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
 use rune_core::rest_hooks::{run_thread_rest_hooks, run_thread_trim_hooks};
 
 use super::*;
@@ -253,8 +251,9 @@ fn deferred_single_hit_indexing_and_visit_bounds() {
     span_box_decorations(&sparse_layout, &sparse_runs, style.size, 2.0, [0.0, 0.0], &mut out);
     assert_eq!(out.len(), DENSE_LINE_CACHE_LIMIT + 6);
     scratch::with_box_deco_scratch(|s| {
-        assert_eq!(s.line_sparse.capacity(), 0);
-        assert!(s.free_vecs.shaped_runs.is_empty());
+        assert!(s.line_sparse.is_empty() && s.line_dense.iter().all(Option::is_none));
+        assert!(s.free_vecs.shaped_runs.is_empty() && s.free_vecs.clusters.is_empty() && s.free_vecs.glyph_runs.is_empty());
+        assert!(s.free_vecs.zero_adv_runs.is_empty() && s.free_vecs.inline_boxes.is_empty());
         assert!(s.first_hit_sparse.is_empty() && s.first_hit_sparse.capacity() >= 1);
         assert!(s.first_hit_sparse.capacity() <= crate::hash_usable_cap(scratch::MAX_MAP_ENTRIES));
     });
@@ -265,6 +264,7 @@ fn deferred_single_hit_indexing_and_visit_bounds() {
         scratch::with_box_deco_scratch(|s| {
             s.prepare(vis);
             assert!(s.line_for_scan(a_idx, &line0, false).is_none());
+            assert!(s.line_sparse.is_empty() && s.line_dense.iter().all(Option::is_none));
             s.line_for_scan(a_idx, &line0, false).expect("2nd hit").scan_gen = 123;
             assert_eq!(s.line_for_scan(a_idx, &line0, false).expect("3rd hit").scan_gen, 123);
             s.line_for_scan(b_idx, &line1, true).expect("eager multi_frag").scan_gen = 456;
@@ -358,7 +358,7 @@ fn pooled_vec_reuse_and_steady_state_caps() {
 }
 
 #[test]
-fn tls_reentrancy_unwind_and_hooks_release_all_capacity() {
+fn tls_reentrancy_and_hooks_release_all_capacity() {
     run_thread_rest_hooks();
     let mut ts = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
@@ -395,6 +395,13 @@ fn tls_reentrancy_unwind_and_hooks_release_all_capacity() {
     });
     scratch::with_box_deco_scratch(|s| { assert!(s.intervals.is_empty() && s.intervals.capacity() >= 64); });
 
+    run_thread_rest_hooks();
+}
+
+#[cfg(panic = "unwind")]
+#[test]
+fn box_deco_scratch_panic_clears_and_returns_slot() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     run_thread_rest_hooks();
     let res = catch_unwind(AssertUnwindSafe(|| {
         scratch::with_box_deco_scratch(|s| { s.intervals.push((0.0, 1.0, 2.0, 3.0)); panic!("intentional unwind"); });
