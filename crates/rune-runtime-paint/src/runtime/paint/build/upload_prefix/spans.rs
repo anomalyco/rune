@@ -540,7 +540,7 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
             let frame = stack[depth - 1];
             let i = frame.node;
             let now = k.recs[i];
-            let end = now.end as usize;
+            let end = now.end_from(i);
             if let Some(next_sib) = self.next_paint_sibling(tree_order, i, end, frame.parent_end) {
                 stack[depth - 1].node = next_sib;
             } else {
@@ -576,12 +576,7 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
                 flush_open_span(&mut open, &mut best, &mut best_len);
                 continue;
             };
-            if (frame.parent_old == NONE && was.up != 0)
-                || (frame.parent_old != NONE
-                    && (was.up == 0
-                        || o < was.up as usize
-                        || o - was.up as usize != frame.parent_old as usize))
-            {
+            if was.parent_slot != frame.parent_old {
                 flush_open_span(&mut open, &mut best, &mut best_len);
                 continue;
             }

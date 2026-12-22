@@ -83,7 +83,7 @@ fn paint_rec_fits_in_one_cache_line_and_round_trips_sparse_ranges() {
     let mut help_only = PaintRec {
         id: NodeId(7),
         inst_start: 10,
-        end: 3,
+        subtree_len: 3,
         ..PaintRec::default()
     };
     help_only.set_keep(true);
@@ -123,7 +123,7 @@ fn paint_rec_fits_in_one_cache_line_and_round_trips_sparse_ranges() {
         0xCAFE,
     );
     assert_eq!(rebased.inst(&cur_extras), [100, 104]);
-    assert_eq!(rebased.end, 7);
+    assert_eq!(rebased.subtree_len, 3);
     assert_eq!(rebased.glyphs(&cur_extras), 12);
     assert!(rebased.keep());
     assert!(rebased.fits());
@@ -134,7 +134,7 @@ fn paint_rec_fits_in_one_cache_line_and_round_trips_sparse_ranges() {
 
     // 3b. Overflowing inst_len >= u16::MAX spills inst_end into RANGE_GLYPHS and rebases accurately.
     let mut big_extras = Vec::new();
-    let mut big = PaintRec { id: NodeId(9), inst_start: 100, end: 20, ..PaintRec::default() };
+    let mut big = PaintRec { id: NodeId(9), inst_start: 100, subtree_len: 20, ..PaintRec::default() };
     big.set_keep(true);
     big.set_capture_slot(7);
     let big_end = 100 + u32::from(u16::MAX) + 500;

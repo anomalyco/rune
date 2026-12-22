@@ -906,7 +906,7 @@ fn deep_scrolled_exiting_subtree_reuses_descendants_during_stationary_fade() {
         for _ in 0..4 { step(&mut strict, &mut copy, &mut fresh, DT); }
 
         let vi0 = node_idx_by_key(&copy, "viewer");
-        let v_end0 = copy.paint.keep.or_init().recs[vi0].end as usize;
+        let v_end0 = copy.paint.keep.or_init().recs[vi0].end_from(vi0);
         let viewer_ids: Vec<_> = copy.tree.nodes[vi0..v_end0].iter().map(|n| n.id).collect();
         let mi0 = node_idx_by_key(&copy, "md_root");
         assert!(copy.paint.inh_scratch[mi0].dy.abs() > 65_536.0, "scale={scale}: expected dy past 65536 pt, got {}", copy.paint.inh_scratch[mi0].dy);
@@ -927,7 +927,7 @@ fn deep_scrolled_exiting_subtree_reuses_descendants_during_stationary_fade() {
             assert!(copy.hit.hits.iter().all(|(id, _)| !viewer_ids.contains(id)), "{label}: stale exiting hit");
             let vi = node_idx_by_key(&copy, "viewer");
             let mi = node_idx_by_key(&copy, "md_root");
-            let m_end = copy.paint.keep.or_init().recs[mi].end as usize;
+            let m_end = copy.paint.keep.or_init().recs[mi].end_from(mi);
             for idx in mi..m_end {
                 let (ch, fh) = (copy.paint.inh_scratch[idx], fresh.paint.inh_scratch[idx]);
                 assert_eq!(ch.opacity.to_bits(), fh.opacity.to_bits(), "{label}: opacity[{idx}]");

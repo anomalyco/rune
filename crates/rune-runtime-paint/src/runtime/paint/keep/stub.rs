@@ -59,12 +59,19 @@ use super::*;
 #[doc(hidden)] pub struct PaintRec {
     #[doc(hidden)] pub id: NodeId,
     #[doc(hidden)] pub inh: u64,
-    #[doc(hidden)] pub end: u32,
+    #[doc(hidden)] pub parent_slot: u32,
+    #[doc(hidden)] pub subtree_len: u32,
     #[doc(hidden)] pub inst_start: u32,
     #[doc(hidden)] pub range_mask: u8,
 }
 
 impl PaintRec {
+    #[inline(always)]
+    #[doc(hidden)] pub const fn is_leaf(self) -> bool { false }
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_children(self) -> bool { false }
+    #[inline(always)]
+    #[doc(hidden)] pub const fn end_from(self, slot: usize) -> usize { slot.saturating_add(self.subtree_len as usize) }
     #[inline(always)]
     #[doc(hidden)] pub fn capture_slot(self) -> u8 {
         0
@@ -298,6 +305,10 @@ impl PaintKeep {
     #[doc(hidden)] pub fn clear_same_id_topo(&mut self) {}
     #[inline(always)]
     #[doc(hidden)] pub fn on_identity_nodes_gen(&mut self, _before_gen: u64, _after_gen: u64) {}
+    #[inline(always)]
+    #[doc(hidden)] pub fn note_dirty_slots(&mut self, _dirty: &[usize], _slot_cap: usize) {}
+    #[inline(always)]
+    #[doc(hidden)] pub fn clear_dirty_slots(&mut self) {}
     #[inline(always)]
     #[doc(hidden)] pub fn recorded_unboxed_shape(
         &self,

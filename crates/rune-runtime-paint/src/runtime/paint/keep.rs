@@ -75,8 +75,10 @@ const CAPTURE_SLOT_SHIFT: u32 = 24;
     #[doc(hidden)] pub own: u64,
     #[doc(hidden)] pub inh: u64,
     #[doc(hidden)] pub epoch: u32,
-    #[doc(hidden)] pub up: u32,
-    #[doc(hidden)] pub end: u32,
+    /// Recorded parent slot (`NONE = u32::MAX` for root).
+    #[doc(hidden)] pub parent_slot: u32,
+    /// Inclusive same-band subtree node count (`1` = leaf, `0` = unrecorded).
+    #[doc(hidden)] pub subtree_len: u32,
     #[doc(hidden)] pub inst_start: u32,
     /// Low 24 bits: `extra_base` (`EXTRA_NONE` when absent); high 8 bits: `capture_slot`.
     #[doc(hidden)] pub extra_base_and_slot: u32,
@@ -107,10 +109,19 @@ struct OpenRanges {
 impl Default for PaintRec {
     fn default() -> Self {
         PaintRec {
-            id: NodeId(u64::MAX), own: 0, inh: 0, epoch: 0, up: 0, end: 0, inst_start: 0,
+            id: NodeId(u64::MAX), own: 0, inh: 0, epoch: 0, parent_slot: NONE, subtree_len: 0, inst_start: 0,
             extra_base_and_slot: EXTRA_NONE, inst_len: 0, range_mask: 0, flags: 0,
         }
     }
+}
+
+impl PaintRec {
+    #[inline(always)]
+    #[doc(hidden)] pub const fn is_leaf(self) -> bool { self.subtree_len == 1 }
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_children(self) -> bool { self.subtree_len > 1 }
+    #[inline(always)]
+    #[doc(hidden)] pub const fn end_from(self, slot: usize) -> usize { slot.saturating_add(self.subtree_len as usize) }
 }
 
 #[derive(Default)]
@@ -199,10 +210,21 @@ impl Default for PaintRec {
     /// Current node emitted non-quantized shape triangles (expanded strokes or gradient meshes)
     /// whose `f32` vertex placement is not associative under `Instance::translate_geometry`.
     #[doc(hidden)] pub node_unquantized_tri: bool,
-    /// This paint's nodes: last paint's index of each, one past each subtree, whether each
-    /// subtree is as it was.
+    /// This paint's nodes: last paint's slot of each, inclusive same-band subtree node counts.
     #[doc(hidden)] pub old: Vec<u32>,
-    #[doc(hidden)] pub end: Vec<u32>,
+    #[doc(hidden)] pub subtree_len: Vec<u32>,
+    /// Slot-indexed dirty bitset (`0`-cap until populated by `note_dirty_slots`).
+    #[doc(hidden)] pub dirty_slots: super::state::BitVec,
+    #[allow(dead_code)]
+    dirty_slots_valid: bool,
+    /// Current and previous frame topology snapshots for `O(1)` sibling-order checks.
+    cur_topo: Vec<crate::runtime::types::SlotTopo>,
+    prev_topo: Vec<crate::runtime::types::SlotTopo>,
+    cur_topo_gen: Option<u64>,
+    prev_topo_gen: Option<u64>,
+    cur_root_slot: Option<u32>,
+    prev_root_slot: Option<u32>,
+    end_present_len: usize,
     /// Bitpacked per-node scan flags (`SCAN_MOVED`, `SCAN_CLEAN`, `SCAN_FITS`, `SCAN_RANGED`,
     /// `SCAN_KEEP`, `SCAN_LIFTED_EXCL`) replacing 6 separate `Vec<bool>` buffers.
     #[doc(hidden)] pub scan_flags: Vec<u8>,
@@ -402,7 +424,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             || (prev_stamp.0 == atlas_stamp.0
                 && prev_stamp.2 == atlas_stamp.2
                 && (!k.prev_has_outlines || prev_stamp.3 == atlas_stamp.3));
-        let prev_hits_ok = k.prev.first().is_some_and(|r| {
+        let prev_hits_ok = k.prev.get(k.prev_root_slot.map_or(0, |r| r as usize)).is_some_and(|r| {
             r.capture_slot() != 0 || {
                 let ex = &k.prev_rec_extras;
                 r.hits(ex)[1] as usize <= k.hits.len()
@@ -419,7 +441,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         (k.key, k.vp) = (key, vp);
         let n = self.tree.live_len();
         #[cfg(debug_assertions)] cold::reset_verify(k, n);
-        if retry_pass && k.recording && k.on && k.scan_flags.len() == n && k.own_at.len() == n && k.end.len() == n && k.old.len() == n { self.keep_finish_retry_begin(evicted_pages); return; }
+        if retry_pass && k.recording && k.on && k.scan_flags.len() == n && k.own_at.len() == n && k.subtree_len.len() == n && k.old.len() == n { self.keep_finish_retry_begin(evicted_pages); return; }
         if !k.recording {
             cold::reset_unrecorded_begin(k, cold::UnrecordedCtx { n, has_flights: flying || !self.motion.flights().is_empty(), prev_key, key, retry_stamp_ok, was_off_once, cur_focus, cur_focus_flags, cur_default_ring, cur_links });
             return;
@@ -460,12 +482,14 @@ impl PaintKeepCoreExt for RuntimeCore {
         }
         let k = self.paint.keep.or_insert();
         let same_topo = if same_topo_known && k.old_identity_len == Some(n) {
-            debug_assert!(k.prev.iter().enumerate().all(|(i, r)| r.id == self.tree.node(i).id));
+            debug_assert!(self.tree.walk_nodes().all(|(i, node)| k.prev[i].id == node.id));
+            if k.cur_topo_gen == prev_gen && k.cur_topo.len() == n { k.cur_topo_gen = Some(nodes_gen); }
+            if k.prev_topo_gen == prev_gen && k.prev_topo.len() == n { k.prev_topo_gen = Some(nodes_gen); }
             k.cur_max_id = k.prev_max_id;
             true
         } else {
-            debug_assert!(!same_topo_known || k.prev.iter().enumerate().all(|(i, r)| r.id == self.tree.node(i).id));
-            cold::match_prev_topo_cold(k, &self.tree, n, same_topo_known)
+            debug_assert!(!same_topo_known || self.tree.walk_nodes().all(|(i, node)| k.prev[i].id == node.id));
+            cold::match_prev_topo_cold(k, &self.tree, n, same_topo_known, prev_gen, nodes_gen)
         };
         let (has_sticky, prev_has_sticky) = (self.tree.has_sticky, k.prev_has_sticky);
         let (prev_plain_own, prev_exiting_start, prev_any_screen_box, prev_lifted_gen) = (k.prev_plain_own, k.prev_exiting_start as usize, k.prev_any_screen_box, k.prev_lifted_gen);
@@ -493,9 +517,10 @@ impl PaintKeepCoreExt for RuntimeCore {
             self.reconcile_virtual_origin_steps(n, same_topo);
         }
         let k = self.paint.keep.or_insert();
-        let reuse_end = same_topo && k.end_nodes_gen.is_some() && k.end_nodes_gen == k.prev_nodes_gen && k.end.len() == n;
-        if !reuse_end { k.end.clear(); reserve_twin_headroom(&mut k.end, n, 64); k.end.resize(n, n as u32); k.open.clear(); }
-        k.own_at.clear(); reserve_twin_headroom(&mut k.own_at, n, 64);
+        let present_len = self.tree.present_count();
+        let reuse_end = same_topo && k.end_nodes_gen.is_some() && k.end_nodes_gen == k.prev_nodes_gen && k.subtree_len.len() == n && k.end_present_len == present_len;
+        if !reuse_end { topo::compute_subtree_lens(&self.tree, &mut k.subtree_len); k.end_present_len = present_len; }
+        buffers::resize_no_zerofill(&mut k.own_at, n, 0);
         let scan_ctx = scan::prepare_scan_ctx(self);
         let has_cache = self.tree.has_cache;
         let (cache_ok, cur_cache_overflow, swap_cache_spans) = {
@@ -540,14 +565,13 @@ impl PaintKeepCoreExt for RuntimeCore {
                     let chunk_end = if has_stops { cold::clamp_clean_chunk_end(self, &scan_ctx, i, ce, (non_commit_clean, has_cache), &mut stops) } else { ce }.min(exiting_limit);
                     if chunk_end > i { scan::finish_clean_span_fast(self, &scan_ctx, i, chunk_end, default_own); i = chunk_end; continue; }
                 }
-                cold::scan_slow_node(self, &scan_ctx, i, same_topo, reuse_end, evicted_pages);
+                cold::scan_slow_node(self, &scan_ctx, i, same_topo, evicted_pages);
                 i += 1;
             }
-        } else { cold::scan_all_nodes_slow(self, &scan_ctx, n, same_topo, reuse_end, evicted_pages); }
+        } else { cold::scan_all_nodes_slow(self, &scan_ctx, same_topo, evicted_pages); }
         let next_plain_own = (!scan_ctx.has_modal).then_some(scan_ctx.plain_own).flatten();
         let need_sync = {
             let k = self.paint.keep.or_insert();
-            if !reuse_end { k.open.clear(); }
             k.end_nodes_gen = Some(nodes_gen);
             k.prev_plain_own = next_plain_own;
             k.prev_exiting_start = if next_plain_own.is_some() { scan_ctx.exiting_start.min(u32::MAX as usize) as u32 } else { 0 };
@@ -563,7 +587,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         k.same_layer_order = same_topo_known && prev_layer_order_gen == Some(layer_order_gen);
         k.cur_layer_order_gen = Some(layer_order_gen);
         k.same_topo.text_fill_gen_at_paint = text_fill_gen;
-        layout_shift::propagate_scan_flags(same_topo && reuse_end, &self.tree, &k.prev, &k.old, &k.end, &mut k.scan_flags);
+        layout_shift::propagate_scan_flags(same_topo && reuse_end, &self.tree, &k.prev, &k.old, &k.subtree_len, &k.prev_topo, &mut k.scan_flags);
         if k.swapped_from_bank { layout_shift::clear_layout_cand(&mut k.scan_flags); }
         #[cfg(any(test, feature = "test-helpers"))] { k.last_same_topo_fast = same_topo_known; k.last_clean_span_fast = fast_clean_own.is_some(); }
         k.global_miss_reason = None;
@@ -609,8 +633,8 @@ impl PaintKeepCoreExt for RuntimeCore {
             own,
             inh: 0,
             epoch: self.tree.node(i).epoch,
-            up: self.tree.node(i).parent().map_or(0, |p| (i - p) as u32),
-            end: 0,
+            parent_slot: self.tree.node(i).parent().map_or(NONE, |p| p as u32),
+            subtree_len: 0,
             inst_start: self.instances.len() as u32,
             extra_base_and_slot: PaintRec::pack_extra_base_and_slot(EXTRA_NONE, capture_slot),
             inst_len: 0,
@@ -657,6 +681,7 @@ impl PaintKeep {
 }
 mod bank;
 mod cold;
+mod topo;
 #[doc(hidden)] pub mod buffers;
 #[doc(hidden)] pub use buffers::PrevHitGeom;
 #[doc(hidden)] pub mod chunks;

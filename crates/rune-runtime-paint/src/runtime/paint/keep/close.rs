@@ -82,9 +82,9 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
         if !k.recording || k.in_lifted { return; }
         let mut next_r = k.open.last().copied();
         while let Some(r) = next_r {
-            if let Some(Some(p)) = parent && r <= p { break; }
+            if let Some(Some(p)) = parent && (r == p || self.tree.contains_descendant(r, p)) { break; }
             while let Some(&(owner, start, surface_start)) = layers.last() {
-                if owner < r { break; }
+                if owner != r && !self.tree.contains_descendant(r, owner) { break; }
                 layers.pop();
                 let before = self.instances.len();
                 let layer_opacity = self.instances[start].fill[3];
@@ -101,7 +101,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                     let k = self.paint.keep.or_insert();
                     let owner_slot = k.recs[owner].capture_slot();
                     k.invalidate_clean_inst_spans_from(start);
-                    scan::unmark_after(k, owner, start, owner_slot, layer_opacity);
+                    scan::unmark_after(&self.tree, k, owner, start, owner_slot, layer_opacity);
                 } else if self.instances.len() != before + 1 {
                     // A cached scope elided or replaced what it drew.
                     let k = self.paint.keep.or_insert();
@@ -165,9 +165,15 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
             k.bank.finish_capture(None, 0, 0);
             k.cur_max_id = 0;
             k.cur_nodes_gen = None;
+            k.cur_topo.clear();
+            k.cur_topo_gen = None;
+            k.cur_root_slot = None;
             return;
         }
-        k.cur_nodes_gen = Some(self.tree.nodes_gen());
+        let nodes_gen = self.tree.nodes_gen();
+        k.cur_nodes_gen = Some(nodes_gen);
+        k.cur_root_slot = self.tree.root_slot().map(|r| r as u32);
+        topo::sync_cur_topo(k, &self.tree, nodes_gen);
         // Match `keep_begin`'s `frame_enabled`/`prev_had_spatial` gate so we skip capturing unread
         // stamps; if `keep_begin` later unlocks non-spatial frames, drop both clauses together.
         if super::bank::ENABLED
@@ -267,20 +273,14 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
         }
         let k = self.paint.keep.or_insert();
         debug_assert!(k.open.is_empty() && k.open_starts.is_empty(), "paint closed every subtree");
-        // Subtree ends: reuse `k.end` computed in `keep_begin` when `k.on`, else derive once.
-        if k.on {
-            for (rec, &end) in k.recs.iter_mut().zip(&k.end) { rec.end = end; }
-        } else {
-            let open = &mut k.open;
-            for i in 0..n {
-                let parent = self.tree.node(i).parent();
-                while let Some(&r) = open.last() && parent.is_none_or(|p| r > p) {
-                    k.recs[r].end = i as u32;
-                    open.pop();
-                }
-                open.push(i);
-            }
-            for r in open.drain(..) { k.recs[r].end = n as u32; }
+        // Subtree lengths: reuse `k.subtree_len` from `keep_begin` when `k.on`, else derive once.
+        let present_len = self.tree.present_count();
+        if !k.on || k.subtree_len.len() != n || k.end_present_len != present_len {
+            topo::compute_subtree_lens(&self.tree, &mut k.subtree_len);
+            k.end_present_len = present_len;
+        }
+        for i in crate::runtime::paint::helpers::iter_all_slots(&self.tree) {
+            k.recs[i].subtree_len = k.subtree_len[i];
         }
         k.frame_hits = k.frame_hits.saturating_add(k.kept.min(u32::MAX as usize) as u32);
         k.frame_misses = k.frame_misses.saturating_add(n.saturating_sub(k.kept).min(u32::MAX as usize) as u32);

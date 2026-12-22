@@ -156,11 +156,12 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     fn keep_replay_clean(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize, tree_order: bool) -> Option<usize> {
         let k = self.paint.keep.or_init();
-        let (o, end) = (k.old[i] as usize, k.end[i] as usize);
+        let (o, len) = (k.old[i] as usize, k.subtree_len[i] as usize);
+        let end = i + len;
         let r = k.prev[o];
-        if !r.keep() || r.end as usize - o != end - i || r.capture_slot() != 0 || (k.swapped_from_bank && (self.paint.spatial.has_open() || self.paint.spatial.prev_had_spatial)) {
+        if !r.keep() || r.subtree_len as usize != len || r.capture_slot() != 0 || (k.swapped_from_bank && (self.paint.spatial.has_open() || self.paint.spatial.prev_had_spatial)) {
             if k.track_reasons {
-                let reason = if r.capture_slot() != 0 { PaintKeepMissReason::EffectOrLayer } else if r.end as usize - o != end - i { PaintKeepMissReason::TreeChanged } else { PaintKeepMissReason::KeepDisabled };
+                let reason = if r.capture_slot() != 0 { PaintKeepMissReason::EffectOrLayer } else if r.subtree_len as usize != len { PaintKeepMissReason::TreeChanged } else { PaintKeepMissReason::KeepDisabled };
                 self.paint.keep.or_insert().bump_pass_miss_reason(reason);
             }
             return None;
@@ -254,7 +255,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             || !k.last_same_topo || o != i || layer != 0 || vp_changed || inh == 0
             || (r.range_mask & (RANGE_HELP | RANGE_DROP)) != 0 || (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0
             || k.in_lifted || (k.scan_flags[i] & SCAN_LIFTED_EXCL) != 0
-            || k.has_prev_dot_cycle_in(o, r.end as usize)
+            || k.has_prev_dot_cycle_in(o, r.end_from(o))
             || k.cycles.has_open_cycle() || k.cycles.open.is_some()
             || !self.motion.flying.is_empty() || self.paint.paint_rank.is_some() || self.paint.fast.get().is_some_and(|fast| fast.snapshot.is_some())
             || slot != 0
@@ -387,7 +388,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             if !closed.layout_vis() { parent_rec.set_layout_vis(false); }
             if closed.has_marker() { parent_rec.set_has_marker(true); }
             shift::fold_child_into(parent_node, p_clips, &mut parent_shift, closed, &mut k.shift[sib]);
-            sib = k.end[sib] as usize;
+            sib += k.subtree_len[sib] as usize;
         }
         k.recs[parent] = parent_rec;
         k.shift[parent] = parent_shift;
@@ -426,7 +427,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             sync_own_inh_range(&self.tree, inh_scratch, &mut k.shift, i, end);
         }
         k.remap_shift_origins_range(i, len);
-        let root_up = self.tree.node(i).parent().map_or(0, |pr| (i - pr) as u32);
+        let root_parent = self.tree.parent_of(i).map_or(NONE, |pr| pr as u32);
         let root_starts = if (r.range_mask & RANGE_STD_MASK) != 0 { r.extra_starts(&k.prev_rec_extras) } else { [0; 7] };
         let fast_ok = o == i
             && r.capture_slot() == 0
@@ -435,9 +436,9 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             && {
                 let prev_recs = &k.prev[o..o + len];
                 let span = (r.kept_copy() && r.range_mask != 0).then(|| kept_subtree_extras_span(prev_recs, r, k.prev_rec_extras.len())).flatten();
-                copy_zero_delta_recs(prev_recs, &mut k.recs[i..end], &k.prev_rec_extras, &mut k.rec_extras, r.range_mask, r.kept_copy(), span, (r.up != root_up).then_some(root_up))
+                copy_zero_delta_recs(prev_recs, &mut k.recs[i..end], &k.prev_rec_extras, &mut k.rec_extras, r.range_mask, r.kept_copy(), span, (r.parent_slot != root_parent).then_some(root_parent))
             };
-        if !fast_ok { cold::rebase_recs_fallback(k, (i, o, len), r.inst_start, root_starts, bases, Some(root_up)); }
+        if !fast_ok { cold::rebase_recs_fallback(k, (i, o, len), r.inst_start, root_starts, bases, Some(root_parent)); }
         if bank::ENABLED && !k.swapped_from_bank && !k.has_lifted && k.bank.has_prev_guard() && end > i {
             k.bank.record_kept_span(i as u32, end as u32, o as u32, &self.tree);
         }
@@ -497,12 +498,13 @@ fn try_extend_keep_sibling(
     {
         return None;
     }
-    let (r_next, sr_next, next_end) = (k.prev[next], k.prev_shift[next], k.end[next] as usize);
+    let (r_next, sr_next, next_len) = (k.prev[next], k.prev_shift[next], k.subtree_len[next] as usize);
+    let next_end = next + next_len;
     let r_next_inst = r_next.inst(&k.prev_rec_extras);
     if !r_next.keep() || r_next.capture_slot() != slot || r_next.inh != inh
         || (r_next.range_mask & (RANGE_HELP | RANGE_DROP | RANGE_IMAGES)) != 0
         || (sr_next.flags & shift::HAS_OUTLINE_GLYPH) != 0
-        || next_end <= next || next_end > tree.live_len() || r_next.end as usize != next_end
+        || next_len == 0 || next_end > tree.live_len() || r_next.subtree_len as usize != next_len
         || (has_prev_dot_cycles && k.has_prev_dot_cycle_in(next, next_end))
         || r_next_inst[0] != inst_hi || !scene.is_presented(node_next.id)
         || cull_shift.is_some_and(|&(_, pc, cc)| !spatial_empty::offscreen_empty_across_cull_shift(tree, next, next_end, r_next, sr_next, pc, cc))
@@ -598,7 +600,7 @@ fn copy_zero_delta_recs(
     any_range_mask: u8,
     all_kept_copy: bool,
     extras_span: Option<(usize, usize)>,
-    root_up: Option<u32>,
+    root_parent: Option<u32>,
 ) -> bool {
     if any_range_mask == 0 {
         #[cfg(debug_assertions)]
@@ -609,8 +611,8 @@ fn copy_zero_delta_recs(
                 dst.flags |= REC_FLAG_KEPT_COPY;
             }
         }
-        if let (Some(up), Some(first)) = (root_up, dst_recs.first_mut()) {
-            first.up = up;
+        if let (Some(parent_slot), Some(first)) = (root_parent, dst_recs.first_mut()) {
+            first.parent_slot = parent_slot;
         }
         #[cfg(any(test, feature = "test-helpers"))]
         note_zero_delta_copy(false);
@@ -638,8 +640,8 @@ fn copy_zero_delta_recs(
             }
         }
     }
-    if let (Some(up), Some(first)) = (root_up, dst_recs.first_mut()) {
-        first.up = up;
+    if let (Some(parent_slot), Some(first)) = (root_parent, dst_recs.first_mut()) {
+        first.parent_slot = parent_slot;
     }
     #[cfg(any(test, feature = "test-helpers"))]
     note_zero_delta_copy(true);

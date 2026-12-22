@@ -37,7 +37,7 @@ use super::*;
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub fn check_layout_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: LayoutShiftPlan) {
     let (s, k, pow2, sp) = (rt.env.scale, rt.paint.keep.or_init(), shift::is_pow2_scale(rt.env.scale), plan.sp);
-    let (now, was, len) = (k.recs[r], k.prev[o], k.end[r] as usize - r);
+    let (now, was, len) = (k.recs[r], k.prev[o], k.subtree_len[r] as usize);
     let mut differ = Vec::new();
     if sp.mode == shift::ShiftMode::Offscreen {
         for (rg, name) in [(now.inst(&k.rec_extras), "instances"), (now.hits(&k.rec_extras), "hits"), (now.wheel(&k.rec_extras), "wheel hits"),
@@ -84,10 +84,10 @@ use super::*;
     let mut stack = [(0usize, None::<pixel_snap::Parent>, false, inh::DEFAULT_GROUP_RECT, (NO_CLIP, NO_CLIP)); MAX_STACK_DEPTH];
     for d in 0..len {
         let (idx, old_idx, n) = (r + d, o + d, rt.tree.node(r + d));
-        if has_layer && (k.prev_shift[old_idx].flags & shift::SELF_LAYER) != 0 { layer_end = layer_end.max((k.prev[old_idx].end as usize).saturating_sub(o)); }
-        if shift_round && (n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some()) { round_end = round_end.max((k.prev[old_idx].end as usize).saturating_sub(o)); }
+        if has_layer && (k.prev_shift[old_idx].flags & shift::SELF_LAYER) != 0 { layer_end = layer_end.max(d + k.prev[old_idx].subtree_len as usize); }
+        if shift_round && (n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some()) { round_end = round_end.max(d + k.prev[old_idx].subtree_len as usize); }
         if has_self_contain && n.vis.cold.get().and_then(|vc| vc.paint_contain) == Some(crate::el::PaintContain::SelfOrigin) {
-            self_contain_end = self_contain_end.max((k.prev[old_idx].end as usize).saturating_sub(o));
+            self_contain_end = self_contain_end.max(d + k.prev[old_idx].subtree_len as usize);
         }
         let shift_contain_x = sp.ddx != 0.0 && (sp.contain_x_shifted || d < self_contain_end);
         let (ent_sp, ent_steps, ent_gr, ent_clips) = if d == 0 {

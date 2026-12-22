@@ -368,12 +368,12 @@ fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mu
     let s = rt.env.scale;
     let old_h = k.inh[o];
     let old_cold = old_h.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);
-    if eff_opacity_base_xor != 0 && !cur_parent.zip(old_parent_h).is_some_and(|(cp, oph)| contain::eff_opacity_transition_ok(k, sr, o, r.end as usize, oph, old_h, rt.paint.inh_scratch[cp], pinh, pmod, pcold)) { return None; }
+    if eff_opacity_base_xor != 0 && !cur_parent.zip(old_parent_h).is_some_and(|(cp, oph)| contain::eff_opacity_transition_ok(k, sr, o, r.end_from(o), oph, old_h, rt.paint.inh_scratch[cp], pinh, pmod, pcold)) { return None; }
     if rigid_glide_changed {
         let cur_parent_cold = cur_parent.map_or(&InhCold::DEFAULT, |p| rt.paint.inh_cold_of(&rt.paint.inh_scratch[p]));
         if !contain::offscreen_rigid_transition_ok(sr, cur_parent_cold, old_entering_cold, old_cold, pcold)
             || (!is_offscreen
-                && (plan_helpers::prev_dot_cycles_in_range(&k.prev_dot_cycles, o, r.end as usize)
+                && (plan_helpers::prev_dot_cycles_in_range(&k.prev_dot_cycles, o, r.end_from(o))
                     || !rigid_corr_transition_safe(pcold, old_cold, old_entering_cold)))
         {
             return None;
@@ -659,7 +659,7 @@ fn offscreen_still_hidden(
     if !(y_outside || nx1 < v[0] - pad || nx0 > v[2] + pad) {
         return false;
     }
-    if !y_outside && has_x_expanding_text(&rt.tree, i..rt.paint.keep.or_init().end[i] as usize) {
+    if !y_outside && has_x_expanding_text(&rt.tree, i..i + rt.paint.keep.or_init().subtree_len[i] as usize) {
         return false;
     }
     true

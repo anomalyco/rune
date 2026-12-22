@@ -32,11 +32,11 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
         // Each instance against its shifted twin, one at a time: a list of them would be a heap
         // allocation in every scroll frame of a debug build (`tests/alloc.rs`).
         let prev_inst = prev_paint_slices(&rt.paint, was).instances;
-        let was_slice = rt.resampled_was_instances_for_shift(o, k.end[r] as usize - r, was.inst_start, prev_inst);
+        let was_slice = rt.resampled_was_instances_for_shift(o, k.subtree_len[r] as usize, was.inst_start, prev_inst);
         if !layers::instances_match_shifted(&rt.instances[range(now.inst(&k.rec_extras))], was_slice.as_deref().unwrap_or(prev_inst), &plan) { differ.push("instances"); }
         rt.check_kept_hits(now, was, &mut differ, |r1, r2| near_rect(r1, shift_hit(r2, &plan), r2, exact_y));
     }
-    let len = k.end[r] as usize - r;
+    let len = k.subtree_len[r] as usize;
     let mut scroll_err_differ = false;
     let drawn_differ = (0..len).any(|d| {
         let idx = r + d;

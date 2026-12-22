@@ -402,11 +402,11 @@ fn assert_skip_rec_and_inh_parity<S: 'static>(
             assert_eq!(r2.epoch, fresh.core().tree.node(j).epoch, "{label}: fresh PaintRec[{j}].epoch");
             assert_eq!(
                 (
-                    r1.id, r1.own, r1.inh, r1.up, r1.end, r1.inst_start,
+                    r1.id, r1.own, r1.inh, r1.parent_slot, r1.subtree_len, r1.inst_start,
                     r1.extra_base_and_slot, r1.inst_len, r1.range_mask, r1.flags,
                 ),
                 (
-                    r2.id, r2.own, r2.inh, r2.up, r2.end, r2.inst_start,
+                    r2.id, r2.own, r2.inh, r2.parent_slot, r2.subtree_len, r2.inst_start,
                     r2.extra_base_and_slot, r2.inst_len, r2.range_mask, r2.flags,
                 ),
                 "{label}: PaintRec[{j}] mismatch",

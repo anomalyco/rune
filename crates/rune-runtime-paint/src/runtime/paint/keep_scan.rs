@@ -445,16 +445,16 @@ impl PaintKeep {
     #[doc(hidden)] pub fn matches_cur_nodes_gen(&self, nodes_gen: u64) -> bool { self.cur_nodes_gen == Some(nodes_gen) }
     #[inline]
     #[doc(hidden)] pub fn subtree_end_for_gen(&self, o: usize, nodes_len: usize, nodes_gen: u64) -> Option<usize> {
-        let end = if self.cur_nodes_gen == Some(nodes_gen) && self.recs.len() == nodes_len {
-            self.recs.get(o)?.end
-        } else if self.end_nodes_gen == Some(nodes_gen) && self.end.len() == nodes_len {
-            *self.end.get(o)?
+        let len = if self.cur_nodes_gen == Some(nodes_gen) && self.recs.len() == nodes_len {
+            self.recs.get(o)?.subtree_len
+        } else if self.end_nodes_gen == Some(nodes_gen) && self.subtree_len.len() == nodes_len {
+            *self.subtree_len.get(o)?
         } else if self.prev_nodes_gen == Some(nodes_gen) && self.prev.len() == nodes_len {
-            self.prev.get(o)?.end
+            self.prev.get(o)?.subtree_len
         } else {
             return None;
         };
-        Some(end as usize)
+        (len > 0).then(|| o.saturating_add(len as usize))
     }
 
     /// Returns whether any previously recorded `DotCycle` node index lies in `[lo, hi)`.
@@ -475,6 +475,8 @@ impl PaintKeep {
         if before_gen == after_gen { return; }
         if self.cur_nodes_gen == Some(before_gen) { self.cur_nodes_gen = Some(after_gen); }
         if self.end_nodes_gen == Some(before_gen) { self.end_nodes_gen = Some(after_gen); }
+        if self.cur_topo_gen == Some(before_gen) { self.cur_topo_gen = Some(after_gen); }
+        if self.prev_topo_gen == Some(before_gen) { self.prev_topo_gen = Some(after_gen); }
         if let Some((g, _, _)) = &mut self.fits_stamp && *g == before_gen { *g = after_gen; }
         if self.same_topo.valid {
             if self.same_topo.base_gen == before_gen { self.same_topo.base_gen = after_gen; }
@@ -530,7 +532,7 @@ impl PaintKeep {
     }
 }
 
-const FIT_MASK: u8 = SCAN_FITS | SCAN_RANGED | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_EXCL;
+use super::topo::FIT_MASK;
 
 /// Bulk-fills `own_at` and updates `scan_flags` across a proven unchanged-epoch clean span
 /// `[s..e)` without reading `Node` or `PaintRec` memory.
@@ -541,12 +543,12 @@ const FIT_MASK: u8 = SCAN_FITS | SCAN_RANGED | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_E
         let k = rt.paint.keep.or_init();
         let flags = k.scan_flags[idx];
         let r = &k.prev[idx];
-        let up = rt.tree.node(idx).parent().map_or(0, |p| (idx - p) as u32);
+        let parent_slot = rt.tree.parent_of(idx).map_or(NONE, |p| p as u32);
         debug_assert_eq!(dbg_own, default_own, "clean span own mismatch at node {idx}");
         debug_assert_eq!(r.epoch, rt.tree.node(idx).epoch, "clean span epoch mismatch at node {idx}");
         if (flags & SCAN_LIFTED_EXCL) == 0 {
             debug_assert_eq!(r.own, default_own, "clean span prev.own mismatch at node {idx}");
-            debug_assert_eq!(r.up, up, "clean span up mismatch at node {idx}");
+            debug_assert_eq!(r.parent_slot, parent_slot, "clean span parent_slot mismatch at node {idx}");
         }
         debug_assert_eq!(
             dbg_fit,
@@ -557,32 +559,26 @@ const FIT_MASK: u8 = SCAN_FITS | SCAN_RANGED | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_E
     #[cfg(not(debug_assertions))]
     let _ = ctx;
     let k = rt.paint.keep.or_insert();
-    k.own_at.resize(e, default_own);
-    for f in &mut k.scan_flags[s..e] {
-        let flags = *f;
-        let mut next = flags & !SCAN_LAYOUT_CAND;
-        if (flags & FIT_MASK) == SCAN_FITS {
-            next |= SCAN_KEEP;
-            if (flags & SCAN_LAYOUT_CAND) == 0 {
-                next |= SCAN_LAYOUT_CAND;
-                if (flags & SCAN_MOVED) == 0 { next |= SCAN_CLEAN; }
-            }
-        }
-        *f = next;
-    }
+    k.own_at[s..e].fill(default_own);
+    for f in &mut k.scan_flags[s..e] { super::topo::apply_slot_clean_flags(f); }
 }
 
 /// Matches current nodes to previous paint indices via cursor advance, 1-step lookahead, and
 /// suffix-only `by_id`, returning `(cur_max_id, same_topo)` where `same_topo` is true iff
-/// `prev.len() == nodes.len()` and every node `i` matched `o == i` with identical `up`.
-#[doc(hidden)] pub fn match_prev_ids(tree: &crate::runtime::types::TreeState, prev: &[PaintRec], prev_max_id: u64, old: &mut Vec<u32>, by_id: &mut HashMap<NodeId, u32>) -> (u64, bool) {
+/// `prev.len() == nodes.len()` and every node `i` matched `o == i` with identical parent & topology.
+#[doc(hidden)] pub fn match_prev_ids(tree: &crate::runtime::types::TreeState, prev: &[PaintRec], prev_topo: &[crate::runtime::types::SlotTopo], prev_max_id: u64, old: &mut Vec<u32>, by_id: &mut HashMap<NodeId, u32>) -> (u64, bool) {
     let n = tree.live_len(); old.clear(); reserve_twin_headroom(old, n, 64); old.resize(n, NONE); by_id.clear();
+    let check_topo = tree.topo_is_synced() && prev_topo.len() == n;
+    let cur_topo = if check_topo { tree.topo() } else { &[] };
     let mut same_topo = prev.len() == n;
     let (mut cursor, mut unvisited_lo, mut built, mut cur_max) = (0usize, 0usize, false, 0u64);
     for (i, node) in tree.walk_nodes() {
         let id = node.id;
         if id.0 != u64::MAX { cur_max = cur_max.max(id.0.saturating_add(1)); }
-        let o = if prev.get(cursor).is_some_and(|r| r.id == id) {
+        let o = if prev.get(i).is_some_and(|r| r.id == id) {
+            if unvisited_lo == i { unvisited_lo = i + 1; }
+            Some(i)
+        } else if prev.get(cursor).is_some_and(|r| r.id == id) {
             if unvisited_lo == cursor { unvisited_lo = cursor + 1; }
             Some(cursor)
         } else if id.0 >= prev_max_id { None }
@@ -594,12 +590,8 @@ const FIT_MASK: u8 = SCAN_FITS | SCAN_RANGED | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_E
         if let Some(o) = o {
             old[i] = o as u32;
             cursor = o + 1;
-            if same_topo && (o != i || prev[i].up != node.parent().map_or(0, |p| (i - p) as u32)) {
-                same_topo = false;
-            }
-        } else {
-            same_topo = false;
-        }
+            if same_topo && (o != i || prev[i].parent_slot != node.parent().map_or(NONE, |p| p as u32) || (check_topo && prev_topo[i] != cur_topo[i])) { same_topo = false; }
+        } else { same_topo = false; }
     }
     (cur_max, same_topo)
 }
@@ -642,7 +634,7 @@ const FIT_MASK: u8 = SCAN_FITS | SCAN_RANGED | SCAN_LIFTED_EXCL | SCAN_DYNAMIC_E
         for i in cur..n { update_node(k, i); }
     } else {
         k.prev_any_screen_box = false;
-        for i in 0..n { update_node(k, i); }
+        for i in crate::runtime::paint::helpers::iter_all_slots(tree) { update_node(k, i); }
     }
     k.subtree_unfit.clear();
     let mut rev = crate::runtime::paint::helpers::RevAllSlots::new(tree);

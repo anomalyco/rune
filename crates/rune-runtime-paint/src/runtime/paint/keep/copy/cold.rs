@@ -67,15 +67,15 @@ pub(super) fn record_mismatch(k: &mut PaintKeep, shifted: bool, path: &str, diff
     if (flags & SCAN_KEEP) == 0 { return scan::classify_unfit_node(node); }
     let Some(r) = k.prev.get(o as usize) else { return PaintKeepMissReason::FirstPaint; };
     let parent = node.parent();
-    let up = parent.map_or(0, |p| (i - p) as u32);
-    let end_i = k.end.get(i).copied().unwrap_or(i as u32);
+    let parent_slot = parent.map_or(NONE, |p| p as u32);
+    let len_i = k.subtree_len.get(i).copied().unwrap_or(0);
     let topo_ok = if k.last_same_topo {
-        r.up == up && r.end - o == end_i - i as u32
+        r.parent_slot == parent_slot && r.subtree_len == len_i
     } else {
-        r.end - o == end_i - i as u32
-            && parent.map_or(r.up == 0, |p| {
+        r.subtree_len == len_i
+            && parent.map_or(r.parent_slot == NONE, |p| {
                 let po = k.old.get(p).copied().unwrap_or(NONE);
-                po != NONE && r.up > 0 && o >= r.up && o - r.up == po
+                po != NONE && r.parent_slot == po
             })
     };
     if !topo_ok || r.epoch != node.epoch { return PaintKeepMissReason::TreeChanged; }
@@ -133,7 +133,7 @@ pub(super) fn check_cull_shift_empty(rt: &RuntimeCore, (i, o, end): (usize, usiz
     let ok = rt.paint.spatial.has_open() && rt.paint.spatial.keep_cull_shifted_rects(i, o).is_some_and(|(pc, cc)| {
         cull_miss = true;
         r.inh == inh && rounded_none && rt.paint.spatial.active_rigid_sid().is_none()
-            && !k.has_prev_dot_cycle_in(o, r.end as usize)
+            && !k.has_prev_dot_cycle_in(o, r.end_from(o))
             && spatial_empty::offscreen_empty_across_cull_shift(&rt.tree, i, end, r, k.prev_shift[o], pc, cc)
     });
     if ok { None } else if cull_miss { Some(PaintKeepMissReason::ClipChanged) } else { Some(PaintKeepMissReason::KeepDisabled) }
@@ -223,12 +223,13 @@ pub(super) fn arm_debug_verify(k: &mut PaintKeep, i: usize, o: usize, end: usize
 }
 
 #[cold] #[inline(never)]
-pub(super) fn rebase_recs_fallback(k: &mut PaintKeep, (i, o, len): (usize, usize, usize), inst_lo: u32, root_starts: [u32; 7], bases: KeepBases, root_up: Option<u32>) {
+pub(super) fn rebase_recs_fallback(k: &mut PaintKeep, (i, o, len): (usize, usize, usize), inst_lo: u32, root_starts: [u32; 7], bases: KeepBases, root_parent: Option<u32>) {
     let (prev_recs, dst_recs, prev_extras, cur_extras) = (&k.prev[o..o + len], &mut k.recs[i..i + len], &k.prev_rec_extras, &mut k.rec_extras);
     let deltas = reclip::RebaseDeltas::new(inst_lo, root_starts, bases, o, i);
+    let node_delta = deltas.node_delta();
     for (d, (dst, &p)) in dst_recs.iter_mut().zip(prev_recs).enumerate() {
-        let up = if d == 0 { root_up.unwrap_or(p.up) } else { p.up };
-        *dst = p.rebase_with_deltas(&deltas, prev_extras, cur_extras, up, p.inh, true);
+        let parent_slot = if d == 0 { root_parent.unwrap_or(p.parent_slot) } else { p.parent_slot.wrapping_add(node_delta) };
+        *dst = p.rebase_with_deltas(&deltas, prev_extras, cur_extras, parent_slot, p.inh, true);
     }
 }
 

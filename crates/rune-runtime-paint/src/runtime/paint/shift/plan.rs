@@ -37,11 +37,11 @@ pub(super) fn pinh_can_shift(pmod: &inh::InhMod, pinh: &Inh, pcold: &InhCold) ->
 #[cold]
 #[inline(never)]
 pub(super) fn touches_scroll_hold(rt: &RuntimeCore, k: &PaintKeep, i: usize) -> bool {
-    let i_end = k.end[i] as usize;
+    let i_end = i + k.subtree_len[i] as usize;
     rt.scroll.requests.keeps().any(|keep| {
         let Some(hold) = &keep.hold else { return false; };
         let Some(h_idx) = rt.tree.index_of_path(&hold.path) else { return true; };
-        let h_end = k.end.get(h_idx).copied().unwrap_or(h_idx as u32 + 1) as usize;
+        let h_end = h_idx + k.subtree_len.get(h_idx).copied().unwrap_or(1) as usize;
         (i <= h_idx && h_idx < i_end) || (h_idx <= i && i < h_end)
     })
 }

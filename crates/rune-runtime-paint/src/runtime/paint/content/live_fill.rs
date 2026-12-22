@@ -378,7 +378,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
             // `Live` bindings from ordinary `PaintKeep` reuse. Validate the single-rect record's
             // own invariants directly instead.
             if rec.id != node_id
-                || rec.end as usize != i + 1
+                || !rec.is_leaf()
                 || rec.capture_slot() != 0
                 || rec.has_marker()
                 || rec.epoch != n.epoch

@@ -520,7 +520,7 @@ impl super::PaintRec {
         deltas: &RebaseDeltas,
         prev_extras: &[[u32; 2]],
         cur_extras: &mut Vec<[u32; 2]>,
-        up: u32,
+        parent_slot: u32,
         inh: u64,
         kept_copy: bool,
     ) -> Self {
@@ -569,9 +569,8 @@ impl super::PaintRec {
         };
         let new_slot = if self.capture_slot() == 0 { 0 } else { u8::MAX };
         super::PaintRec {
-            up,
+            parent_slot,
             inh,
-            end: self.end.wrapping_add(deltas.node),
             inst_start: self.inst_start.wrapping_add(deltas.inst),
             extra_base_and_slot: Self::pack_extra_base_and_slot(extra_base, new_slot),
             inst_len,
@@ -593,11 +592,11 @@ impl super::PaintRec {
         cur_extras: &mut Vec<[u32; 2]>,
         o: usize,
         i: usize,
-        up: u32,
+        parent_slot: u32,
         inh: u64,
     ) -> Self {
         let deltas = RebaseDeltas::new(root_inst0, root_starts, b, o, i);
-        self.rebase_with_deltas(&deltas, prev_extras, cur_extras, up, inh, false)
+        self.rebase_with_deltas(&deltas, prev_extras, cur_extras, parent_slot, inh, false)
     }
 
 }
@@ -628,6 +627,11 @@ impl RebaseDeltas {
             extras,
             extras_zero,
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn node_delta(self) -> u32 {
+        self.node
     }
 }
 

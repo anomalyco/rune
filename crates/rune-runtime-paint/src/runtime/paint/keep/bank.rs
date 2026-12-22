@@ -287,7 +287,7 @@ pub(super) fn capture_incremental(
                 None => {
                     origin_stack.clear();
                     moved_stack.clear();
-                    prev_recs[ou].up == 0
+                    prev_recs[ou].parent_slot == NONE
                 }
                 Some(pr) => {
                     while let Some(&top) = moved_stack.last() {
@@ -313,9 +313,7 @@ pub(super) fn capture_incremental(
                             pr_o != NONE && {
                                 let pr_ou = pr_o as usize;
                                 let r = prev_recs[ou];
-                                r.up > 0
-                                    && (ou as u32) >= r.up
-                                    && (ou as u32) - r.up == pr_o
+                                r.parent_slot == pr_o
                                     && prev_recs.get(pr_ou).is_some_and(|rp| rp.id == pr_id)
                                     && prev_stamps.get(pr_ou).is_some_and(|ps| {
                                         ps.rect[0] != NAN_BITS
@@ -702,6 +700,8 @@ impl ParkedPaintFrame {
         k.fits_stamp = None;
         k.old_identity_len = None;
         k.end_nodes_gen = None;
+        k.end_present_len = 0; k.prev_topo.clear(); k.prev_topo_gen = None;
+        k.prev_root_slot = (!k.prev.is_empty()).then_some(0);
         k.base_cache = None;
         k.prev_lifted_gen = None;
         k.prev_paint_epoch = None;

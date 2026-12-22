@@ -87,7 +87,7 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
         assert!(rt.core().paint.keep.or_init().scan_flag(i, SCAN_CLEAN), "{k} must be clean when unchanged");
     }
     let cells_idx = idx_of(&rt, "cells");
-    let cells_subtree = rt.core().paint.keep.or_init().end[cells_idx] as usize - cells_idx;
+    let cells_subtree = rt.core().paint.keep.or_init().subtree_len[cells_idx] as usize;
     assert_eq!(rt.core().paint.keep.or_init().kept, cells_subtree, "entire cells subtree including LiveText nodes must be copied");
 
     // Mutate only plain_a: it must repaint on this very frame while plain_b stays copied.

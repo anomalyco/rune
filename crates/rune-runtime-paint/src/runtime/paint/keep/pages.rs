@@ -152,7 +152,7 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
             && !k.off_once
             && k.scan_flags.len() == n
             && k.own_at.len() == n
-            && k.end.len() == n
+            && k.subtree_len.len() == n
             && k.old.len() == n;
         k.page_track.reset_retry(&self.text.atlas);
         k.has_outlines = false;

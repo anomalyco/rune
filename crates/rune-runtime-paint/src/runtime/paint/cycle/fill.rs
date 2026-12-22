@@ -283,7 +283,7 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
         };
         let rec_inst = rec.inst(&k.rec_extras);
         if rec.id != node_id
-            || rec.end as usize != i + 1
+            || !rec.is_leaf()
             || rec.capture_slot() != 0
             || rec.has_marker()
             || rec.epoch != n.epoch
