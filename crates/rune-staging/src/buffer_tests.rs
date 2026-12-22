@@ -336,3 +336,109 @@ fn readback_row_bytes_saturates_instead_of_overflowing() {
         (u32::MAX as usize).saturating_mul(u32::MAX as usize),
     );
 }
+
+#[test]
+fn stream_transformed_strips_matches_full_pack_across_boundaries_and_transforms() {
+    use crate::direct::{STACK_STRIP_BYTES, stream_transformed_strips};
+    use crate::{RowTransform, pack_rows_transformed};
+
+    assert_eq!(STACK_STRIP_BYTES, 16 * 1024);
+    let transforms = [
+        RowTransform::Copy,
+        RowTransform::SwapRb,
+        RowTransform::ForceOpaqueAlpha,
+        RowTransform::SwapRbForceOpaqueAlpha,
+    ];
+    let cases: &[(usize, usize, usize, &[usize])] = &[
+        (4_000, 10, 4_016, &[4, 4, 2]),
+        (4_096, 4, 4_128, &[4]),
+        (STACK_STRIP_BYTES, 3, STACK_STRIP_BYTES + 12, &[1, 1, 1]),
+        (STACK_STRIP_BYTES + 16, 3, STACK_STRIP_BYTES + 32, &[1, 1, 1]),
+        (256, 1, 512, &[1]),
+    ];
+
+    for &(row_bytes, rows, src_stride, expected_chunks) in cases {
+        let len = (rows - 1) * src_stride + row_bytes;
+        let mut data: Vec<u8> = (0..len).map(|i| [0xDE, 0xAD, 0xBE, 0xEF][i % 4]).collect();
+        for r in 0..rows {
+            for b in 0..row_bytes {
+                data[r * src_stride + b] = ((r * 31 + b * 17) & 0xFF) as u8;
+            }
+        }
+        for transform in transforms {
+            let mut expected = Vec::new();
+            pack_rows_transformed(&mut expected, &data, src_stride, row_bytes, rows, transform);
+            let mut actual = Vec::with_capacity(row_bytes * rows);
+            let mut chunks = Vec::new();
+            let written = stream_transformed_strips(
+                &data,
+                src_stride,
+                row_bytes,
+                rows,
+                transform,
+                |row_off, chunk_h, strip| {
+                    assert_eq!(row_off, actual.len() / row_bytes);
+                    assert_eq!(strip.len(), chunk_h * row_bytes);
+                    chunks.push(chunk_h);
+                    actual.extend_from_slice(strip);
+                    true
+                },
+            );
+            assert_eq!(written, rows, "row_bytes={row_bytes} transform={transform:?}");
+            assert_eq!(chunks, expected_chunks, "row_bytes={row_bytes} transform={transform:?}");
+            let mismatch = actual.iter().zip(&expected).position(|(a, b)| a != b);
+            assert!(
+                mismatch.is_none() && actual.len() == expected.len(),
+                "mismatch at {mismatch:?} for row_bytes={row_bytes} rows={rows} transform={transform:?}",
+            );
+        }
+    }
+
+    // Odd (non-4-byte-aligned) row widths remain valid for `RowTransform::Copy`.
+    let odd: Vec<u8> = (0u8..19 * 2 + 13).collect();
+    let mut odd_expected = Vec::new();
+    pack_rows_transformed(&mut odd_expected, &odd, 19, 13, 3, RowTransform::Copy);
+    let mut odd_actual = Vec::new();
+    assert_eq!(
+        stream_transformed_strips(&odd, 19, 13, 3, RowTransform::Copy, |_, _, strip| {
+            odd_actual.extend_from_slice(strip);
+            true
+        }),
+        3,
+    );
+    assert_eq!(odd_actual, odd_expected);
+
+    // Zero-sized extents emit nothing, and returning `false` stops without counting that strip.
+    let mut called = 0usize;
+    assert_eq!(
+        stream_transformed_strips(&[], 16, 16, 0, RowTransform::SwapRb, |_, _, _| {
+            called += 1;
+            true
+        }),
+        0,
+    );
+    assert_eq!(
+        stream_transformed_strips(&[], 0, 0, 4, RowTransform::Copy, |_, _, _| {
+            called += 1;
+            true
+        }),
+        0,
+    );
+    assert_eq!(called, 0);
+
+    let abort_src = vec![0x2Au8; 10 * 4_000];
+    let mut seen_offsets = Vec::new();
+    let accepted = stream_transformed_strips(
+        &abort_src,
+        4_000,
+        4_000,
+        10,
+        RowTransform::ForceOpaqueAlpha,
+        |row_off, _, _| {
+            seen_offsets.push(row_off);
+            row_off == 0
+        },
+    );
+    assert_eq!(seen_offsets, [0, 4]);
+    assert_eq!(accepted, 4);
+}

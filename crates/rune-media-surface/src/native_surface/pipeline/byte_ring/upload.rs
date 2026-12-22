@@ -157,6 +157,11 @@ pub(in crate::native_surface::pipeline) fn clamp_dirty_rect(
 /// `bytes_per_row >= width * bpp`). Wider or unaligned strides pack tightly into `scratch`.
 const MAX_DIRECT_PITCH_TEXELS: usize = crate::frame::MAX_FRAME_DIMENSION as usize;
 
+/// Maximum tightly packed strip size (`256 KiB`) when `write_plane_rect` packs strided or
+/// pixel-transformed rows through `ByteRingPool::scratch`. Matches `ByteRingPool::upload_frame`'s
+/// `256 KiB` shrink ceiling so steady frames reuse `scratch` without shrinking every frame.
+const DIRECT_STRIP_BYTES: usize = 256 * 1024;
+
 /// Returns `true` when an unstaged `Queue::write_texture` can read `src_stride` directly without
 /// packing rows into `scratch`.
 #[inline]
@@ -239,7 +244,6 @@ fn write_plane_rect(
             // Stream bounded strips through the caller's retained scratch buffer (<= 256 KiB) so
             // Apple Silicon shared textures stay on `replaceRegion` without a blit encoder or
             // full-frame scratch allocation.
-            const DIRECT_STRIP_BYTES: usize = 256 * 1024;
             let strip_rows = (DIRECT_STRIP_BYTES / sub_row).max(1);
             let mut row_off = 0usize;
             while row_off < h_usize {
@@ -262,12 +266,6 @@ fn write_plane_rect(
                 );
                 row_off += chunk_h;
             }
-        } else if cfg!(target_arch = "wasm32") && transform != rune_staging::RowTransform::Copy {
-            let total_bytes = sub_row * h_usize;
-            rune_staging::pack_rows_transformed(
-                scratch, src_slice, src_stride, sub_row, h_usize, transform,
-            );
-            s.write_texture_rect(texture, x0, y0, w, h, &scratch[..total_bytes]);
         } else {
             s.write_texture_rect_strided(
                 texture, x0, y0, w, h, src_stride, src_slice, transform,
@@ -284,18 +282,28 @@ fn write_plane_rect(
         queue_write_rect(queue, texture, rect, src_slice, 0, bpr);
         return;
     }
-    let total_bytes = sub_row * h_usize;
-    rune_staging::pack_rows_transformed(
-        scratch, src_slice, src_stride, sub_row, h_usize, transform,
-    );
-    queue_write_rect(
-        queue,
-        texture,
-        rect,
-        &scratch[..total_bytes],
-        0,
-        sub_row as u32,
-    );
+    let strip_rows = (DIRECT_STRIP_BYTES / sub_row).max(1);
+    let mut row_off = 0usize;
+    while row_off < h_usize {
+        let chunk_h = (h_usize - row_off).min(strip_rows);
+        rune_staging::pack_rows_transformed(
+            scratch,
+            &src_slice[row_off * src_stride..],
+            src_stride,
+            sub_row,
+            chunk_h,
+            transform,
+        );
+        queue_write_rect(
+            queue,
+            texture,
+            [x0, y0 + row_off as u32, w, chunk_h as u32],
+            &scratch[..chunk_h * sub_row],
+            0,
+            sub_row as u32,
+        );
+        row_off += chunk_h;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

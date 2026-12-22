@@ -28,6 +28,11 @@ pub enum RowTransform {
 /// without allocating or reading back mapped GPU bytes. Always a multiple of 4 bytes.
 const TRANSFORM_CHUNK_BYTES: usize = 4096;
 
+/// Stack-resident strip budget for streaming strided or pixel-transformed texture writes without
+/// heap allocation. Holds at least one full row for 4-byte-per-pixel textures up to 4,096 pixels
+/// wide; wider rows reuse a single-row heap buffer.
+pub(crate) const STACK_STRIP_BYTES: usize = 16 * 1024;
+
 #[inline]
 fn transform_bytes(src: &[u8], dst: &mut [u8], transform: RowTransform) {
     debug_assert_eq!(src.len(), dst.len());
@@ -89,6 +94,52 @@ pub fn pack_rows_transformed(
             off += n;
         }
     }
+}
+
+/// Streams `rows` rows of `row_bytes` separated by `src_stride_bytes` from `data` into `emit` as
+/// contiguous tightly packed strips, applying `transform` without reading inter-row padding or
+/// allocating when `row_bytes <= STACK_STRIP_BYTES` (wider rows reuse one single-row heap buffer).
+///
+/// Calls `emit(row_off, chunk_rows, strip)` with `strip.len() == chunk_rows * row_bytes`, stopping
+/// early without counting `chunk_rows` when `emit` returns `false`. Returns the count of accepted
+/// rows. Callers must uphold the same layout bounds as [`pack_rows_transformed`].
+pub(crate) fn stream_transformed_strips(
+    data: &[u8],
+    src_stride_bytes: usize,
+    row_bytes: usize,
+    rows: usize,
+    transform: RowTransform,
+    mut emit: impl FnMut(usize, usize, &[u8]) -> bool,
+) -> usize {
+    if rows == 0 || row_bytes == 0 {
+        return 0;
+    }
+    let mut stack = [0u8; STACK_STRIP_BYTES];
+    let mut heap: Vec<u8> = Vec::new();
+    let (buf, strip_rows) = if row_bytes <= STACK_STRIP_BYTES {
+        (stack.as_mut_slice(), (STACK_STRIP_BYTES / row_bytes).min(rows))
+    } else {
+        heap.resize(row_bytes, 0);
+        (heap.as_mut_slice(), 1)
+    };
+    let mut written_rows = 0usize;
+    while written_rows < rows {
+        let chunk_h = (rows - written_rows).min(strip_rows);
+        for r in 0..chunk_h {
+            let src_start = (written_rows + r) * src_stride_bytes;
+            let dst_start = r * row_bytes;
+            transform_bytes(
+                &data[src_start..src_start + row_bytes],
+                &mut buf[dst_start..dst_start + row_bytes],
+                transform,
+            );
+        }
+        if !emit(written_rows, chunk_h, &buf[..chunk_h * row_bytes]) {
+            break;
+        }
+        written_rows += chunk_h;
+    }
+    written_rows
 }
 
 #[inline]
@@ -417,37 +468,27 @@ impl Staging {
         if let Some(direct) = rune_gpu::direct::try_direct_texture_rect() {
             let has_pending = self.busy() && self.lock().has_pending_texture(texture);
             if !has_pending {
-                let strip_rows = (64 * 1024 / row).max(1).min(rows);
-                let mut strip = Vec::with_capacity(strip_rows * row);
-                let mut written_rows = 0usize;
-                let mut ok = true;
-                while written_rows < rows {
-                    let chunk_h = (rows - written_rows).min(strip_rows);
-                    pack_rows_transformed(
-                        &mut strip,
-                        &data[written_rows * src_stride_bytes..needed],
-                        src_stride_bytes,
-                        row,
-                        chunk_h,
-                        transform,
-                    );
-                    if !direct(
-                        texture,
-                        x,
-                        y + (written_rows as u32) * block_h,
-                        width,
-                        (chunk_h as u32) * block_h,
-                        &strip,
-                    ) {
-                        ok = false;
-                        break;
-                    }
-                    written_rows += chunk_h;
-                }
+                let written_rows = stream_transformed_strips(
+                    &data[..needed],
+                    src_stride_bytes,
+                    row,
+                    rows,
+                    transform,
+                    |row_off, chunk_h, strip| {
+                        direct(
+                            texture,
+                            x,
+                            y + (row_off as u32) * block_h,
+                            width,
+                            (chunk_h as u32) * block_h,
+                            strip,
+                        )
+                    },
+                );
                 if written_rows > 0 {
                     self.lock().stats.record_direct((written_rows * row) as u64);
                 }
-                if ok {
+                if written_rows == rows {
                     return;
                 }
                 let rem_rows = rows - written_rows;
@@ -519,9 +560,13 @@ impl Staging {
                 let needed = (rows - 1) * src_stride_bytes + row;
                 return self.write_texture_wasm(texture, x, y, width, height, bpr, &data[..needed]);
             }
-            let mut packed = Vec::with_capacity(layout.byte_len);
-            pack_rows_transformed(&mut packed, data, src_stride_bytes, row, rows, transform);
-            return self.write_texture_wasm(texture, x, y, width, height, layout.row_bytes, &packed);
+            debug_assert_eq!(texture.format().block_dimensions(), (1, 1));
+            debug_assert_eq!(rows, height as usize);
+            stream_transformed_strips(data, src_stride_bytes, row, rows, transform, |row_off, chunk_h, strip| {
+                self.write_texture_wasm(texture, x, y + row_off as u32, width, chunk_h as u32, layout.row_bytes, strip);
+                true
+            });
+            return;
         }
         self.with_stage_lock(layout.staged_size, |s, atomics, returned, retired| {
             let (src, at) = s.stage(layout.staged_size, TEX_OFFSET_ALIGN, atomics, returned, retired, |view| {
