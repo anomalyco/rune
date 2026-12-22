@@ -6,7 +6,7 @@ use crate::geom::{
 use crate::length::GridTrack;
 use crate::solver::aspect::{ContainerCtx, resolve_container_size_and_ratio};
 use crate::solver::{LayoutSolver, StepOutcome};
-use crate::store::{LayoutStore, SlotId};
+use crate::store::SlotId;
 use crate::types::{
     AlignContent, BoxSizing, Direction, LayoutInput, LayoutOutput, Overflow, RequestedAxis,
     RunMode, SizingMode,
@@ -31,60 +31,15 @@ struct GridBoxMetrics {
     is_scroll: bool,
 }
 
-#[cold]
-#[inline(never)]
-fn evict_uniform_grid(store: &mut LayoutStore, key: u64) {
-    store.uniform_grids.remove(&key);
-}
-
-#[cold]
-#[inline(never)]
-fn evict_uniform_grid_and_scan_oof(
-    store: &mut LayoutStore,
-    key: u64,
-    start: usize,
-    len: usize,
-) -> bool {
-    evict_uniform_grid(store, key);
-    store.curr_children[start..start + len]
-        .iter()
-        .any(|&c| store.styles[c as usize].position().is_out_of_flow())
-}
-
 fn grid_has_oof_children(solver: &mut LayoutSolver<'_, '_>, node: SlotId) -> bool {
     let m = solver.store.meta[node.0 as usize];
-    let start = m.child_start as usize;
-    let len = m.child_len() as usize;
-    let key = node.0 as u64;
-    if !solver.store.uniform_grids.is_empty()
-        && let Some(ug) = solver.store.uniform_grids.get(&key)
-        && ug.sig.child_count == len
-        && let Some(dirty) = ug.dirty.dirty_slice()
-    {
-        let mut has_oof = false;
-        for &ord in dirty {
-            if (ord as usize) >= len {
-                has_oof = true;
-                break;
-            }
-            let c = solver.store.curr_children[start + ord as usize] as usize;
-            if solver.store.styles[c].position().is_out_of_flow() {
-                has_oof = true;
-                break;
-            }
-        }
-        if has_oof {
-            return evict_uniform_grid_and_scan_oof(solver.store, key, start, len);
-        }
-        return false;
-    }
-    let has_oof = solver.store.curr_children[start..start + len]
-        .iter()
-        .any(|&c| solver.store.styles[c as usize].position().is_out_of_flow());
-    if has_oof && !solver.store.uniform_grids.is_empty() {
-        evict_uniform_grid(solver.store, key);
-    }
-    has_oof
+    uniform::scan_cached_oof_children(
+        solver.store,
+        node.0 as u64,
+        m.child_start as usize,
+        m.child_len() as usize,
+        false,
+    )
 }
 
 pub(crate) fn enter_grid(
@@ -149,54 +104,57 @@ pub(crate) fn enter_grid(
         is_scroll,
     };
 
-    let has_oof = grid_has_oof_children(solver, node);
-    let keep_detail = solver.store.retain_grid_info || has_oof;
     let eff_inputs = LayoutInput { known_dimensions: known_outer, ..inputs };
-
-    if !keep_detail && let Some((ust, oc)) = uniform::try_enter_uniform_grid(solver, node, eff_inputs) {
-        match (ust, oc) {
-            (None, done @ StepOutcome::Done(_)) => return (None, done),
-            (Some(u), push @ StepOutcome::PushChild { .. }) => {
-                return (
-                    Some(GridResumeState {
-                        node,
-                        input: eff_inputs,
-                        border: bx.border,
-                        content_inset: bx.content_inset,
-                        scrollbar_gutter: bx.scrollbar_gutter,
-                        min_size: bx.min_size,
-                        max_size: bx.max_size,
-                        known_outer: bx.known_outer,
-                        inner_size: Size::NONE,
-                        avail_space: inputs.available_space,
-                        align_content: bx.align_content,
-                        justify_content: bx.justify_content,
-                        direction: bx.direction,
-                        is_scroll: bx.is_scroll,
-                        keep_detail: false,
-                        col_auto_fit: false,
-                        row_auto_fit: false,
-                        col_neg_implicit: 0,
-                        col_explicit: 0,
-                        col_count: 0,
-                        row_neg_implicit: 0,
-                        row_explicit: 0,
-                        row_count: 0,
-                        col_base: 0,
-                        col_end: 0,
-                        row_base: 0,
-                        row_end: 0,
-                        item_base: 0,
-                        item_end: 0,
-                        container_size: Size::ZERO,
-                        step: GridStep::Uniform(u),
-                    }),
-                    push,
-                );
-            }
-            _ => unreachable!(),
+    let keep_detail = if solver.store.retain_grid_info {
+        grid_has_oof_children(solver, node);
+        true
+    } else {
+        match uniform::try_enter_uniform_grid(solver, node, eff_inputs) {
+            uniform::UniformAttempt::Entered(ust, oc) => match (ust, oc) {
+                (None, done @ StepOutcome::Done(_)) => return (None, done),
+                (Some(u), push @ StepOutcome::PushChild { .. }) => {
+                    return (
+                        Some(GridResumeState {
+                            node,
+                            input: eff_inputs,
+                            border: bx.border,
+                            content_inset: bx.content_inset,
+                            scrollbar_gutter: bx.scrollbar_gutter,
+                            min_size: bx.min_size,
+                            max_size: bx.max_size,
+                            known_outer: bx.known_outer,
+                            inner_size: Size::NONE,
+                            avail_space: inputs.available_space,
+                            align_content: bx.align_content,
+                            justify_content: bx.justify_content,
+                            direction: bx.direction,
+                            is_scroll: bx.is_scroll,
+                            keep_detail: false,
+                            col_auto_fit: false,
+                            row_auto_fit: false,
+                            col_neg_implicit: 0,
+                            col_explicit: 0,
+                            col_count: 0,
+                            row_neg_implicit: 0,
+                            row_explicit: 0,
+                            row_count: 0,
+                            col_base: 0,
+                            col_end: 0,
+                            row_base: 0,
+                            row_end: 0,
+                            item_base: 0,
+                            item_end: 0,
+                            container_size: Size::ZERO,
+                            step: GridStep::Uniform(u),
+                        }),
+                        push,
+                    );
+                }
+                _ => unreachable!(),
+            },
+            uniform::UniformAttempt::Fallback { has_oof } => has_oof,
         }
-    }
+    };
 
     enter_general_grid(solver, node, eff_inputs, &bx, keep_detail)
 }
