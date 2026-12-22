@@ -404,16 +404,14 @@ impl VulkanCommandEncoder {
             return Ok(());
         }
         let dst_span = BufferSpan::new(buffer.raw(), offset, offset + len);
-        if self.pending_transfer.needs_flush_before_write(dst_span) {
-            self.flush_pending_transfer_barrier();
-        }
+        self.prepare_buffer_transfer(BufferSpan::empty(), dst_span, buffer);
         // SAFETY: `buffer` is bounds-checked, 4-byte aligned, and retained.
         unsafe {
             self.shared.raw.cmd_fill_buffer(self.active, buffer.raw(), offset, len, 0);
         }
         self.uses.buffers.push(buffer.clone());
         self.record_cmd(1);
-        self.end_buffer_copy(BufferSpan::empty(), dst_span, buffer.usage());
+        self.finish_buffer_copy(None, BufferSpan::empty(), buffer, dst_span);
         Ok(())
     }
 
@@ -565,6 +563,7 @@ impl VulkanCommandEncoder {
             ));
         }
         self.flush_pending_transfer_barrier();
+        self.ensure_pre_transfer_buffer_barrier(destination);
         // SAFETY: `query_set` and `destination` are validated and retained.
         unsafe {
             self.shared.raw.cmd_copy_query_pool_results(
@@ -578,6 +577,7 @@ impl VulkanCommandEncoder {
                 vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
             );
         }
+        self.note_buffer_access(destination, super::buffer_hazard::ACCESS_TRANSFER | super::buffer_hazard::ACCESS_TRANSFER_WRITE, false);
         self.emit_transfer_write_barrier();
         self.uses.query_sets.push(query_set.clone());
         self.uses.buffers.push(destination.clone());
@@ -611,6 +611,7 @@ impl VulkanCommandEncoder {
         f: impl FnOnce(&vk::Device, vk::CommandBuffer) -> R,
     ) -> R {
         self.flush_pending_transfer_barrier();
+        self.pre_transfer.reset();
         self.uses.mark_raw_vk_cmd();
         self.record_cmd(1);
         f(&self.shared.raw, self.active)
@@ -670,6 +671,7 @@ impl VulkanRenderPass<'_> {
                 .raw
                 .cmd_draw_indirect(self.encoder.active, buffer.raw(), offset, 1, 16);
         }
+        self.encoder.note_buffer_access(buffer, super::buffer_hazard::ACCESS_DRAW_INDIRECT, false);
         self.encoder.uses.buffers.push(buffer.clone());
         self.encoder.record_cmd(1);
         Ok(())
@@ -694,6 +696,7 @@ impl VulkanRenderPass<'_> {
                 20,
             );
         }
+        self.encoder.note_buffer_access(buffer, super::buffer_hazard::ACCESS_DRAW_INDIRECT, false);
         self.encoder.uses.buffers.push(buffer.clone());
         self.encoder.record_cmd(1);
         Ok(())
@@ -782,6 +785,7 @@ impl VulkanComputePass<'_> {
                 .raw
                 .cmd_dispatch_indirect(self.encoder.active, buffer.raw(), offset);
         }
+        self.encoder.note_buffer_access(buffer, super::buffer_hazard::ACCESS_DRAW_INDIRECT, false);
         self.encoder.emit_compute_write_barrier();
         self.encoder.uses.buffers.push(buffer.clone());
         self.encoder.record_cmd(2);

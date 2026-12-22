@@ -40,9 +40,9 @@ fn set_or_anim_scene<T: rune_motion::Animatable>(
     instant: bool,
 ) {
     if instant {
-        scene_access::set(scene, id, p, val);
+        scene_access::set_mounted(scene, id, p, val);
     } else {
-        scene_access::animate(scene, id, p, val, s);
+        scene_access::animate_mounted(scene, id, p, val, s);
     }
 }
 
@@ -97,10 +97,10 @@ impl RuntimeCore {
                 && (vis.blur != 0.0 || (was_present && scene.store().has(id, prop::BLUR)))
             {
                 if !instant && was_present && let Some(&anim) = vis.blur_motion.as_deref() {
-                    if scene.store().target(id, prop::BLUR).or_else(|| scene_access::get_at(scene, i, id, prop::BLUR))
+                    if scene.store().target(id, prop::BLUR).or_else(|| scene.get(id, prop::BLUR))
                         != Some(vis.blur)
                     {
-                        scene_access::animate(scene, id, prop::BLUR, vis.blur, anim);
+                        scene_access::animate_mounted(scene, id, prop::BLUR, vis.blur, anim);
                     }
                 } else {
                     set_or_anim_scene(scene, id, prop::BLUR, vis.blur, spring_l, instant || !was_present);
@@ -127,10 +127,10 @@ impl RuntimeCore {
                 let had_bottom = was_present && scene.store().has(id, P_BORDER_BOTTOM);
                 if vis.border_bottom.is_some()
                     && !had_bottom
-                    && let Some(c) = scene_access::get_at(scene, i, id, P_BORDER).or(prev_border)
+                    && let Some(c) = scene_access::get_custom(scene, id, P_BORDER).or(prev_border)
                 {
                     // A solid border's bottom springs into the gradient rather than jumping.
-                    scene_access::set(scene, id, P_BORDER_BOTTOM, c);
+                    scene_access::set_mounted(scene, id, P_BORDER_BOTTOM, c);
                 }
                 if !live_colors.border {
                     paint_tracks::commit_paint(scene, id, P_BORDER, prev_border, vis.border(), spring_c, instant);
@@ -146,7 +146,7 @@ impl RuntimeCore {
                 && (vis.icon_turn != 0.0 || (was_present && scene.store().has(id, P_ICON_TURN)))
             {
                 if was_present && !scene.store().has(id, P_ICON_TURN) {
-                    scene_access::set(scene, id, P_ICON_TURN, 0.0);
+                    scene_access::set_mounted(scene, id, P_ICON_TURN, 0.0);
                 }
                 set_or_anim_scene(scene, id, P_ICON_TURN, vis.icon_turn, spring_l, instant || !was_present);
             }

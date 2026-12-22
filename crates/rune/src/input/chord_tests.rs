@@ -608,3 +608,102 @@ fn multi_scalar_non_ascii_text_uses_physical_fallback_and_preserves_guards() {
     rt.frame(0.0);
     assert_eq!(rt.state.hits, vec![(true, true), (false, false)]);
 }
+
+#[test]
+fn digit_row_chords_fall_back_to_physical_key_on_azerty_and_preserve_guards() {
+    use crate::{Key, KeyEvent, KeyModifierState, Mods, PhysicalKeyCode as P};
+
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    let ctrl_shift = Mods { ctrl: true, shift: true, ..Mods::default() };
+    let alt = Mods { alt: true, ..Mods::default() };
+    let ctrl_alt = Mods { ctrl: true, alt: true, ..Mods::default() };
+    let mac_cmd = Mods { logo: true, ..Mods::default() };
+
+    // All 10 French (Legacy, AZERTY) unshifted digit-row keys match ctrl+1..0 (and mod+1..0 on
+    // Windows/Linux) whether delivered raw or with non-ASCII chars remapped to US digits.
+    let azerty_row = [
+        (P::Digit1, '1', '&'),
+        (P::Digit2, '2', 'é'),
+        (P::Digit3, '3', '"'),
+        (P::Digit4, '4', '\''),
+        (P::Digit5, '5', '('),
+        (P::Digit6, '6', '-'),
+        (P::Digit7, '7', 'è'),
+        (P::Digit8, '8', '_'),
+        (P::Digit9, '9', 'ç'),
+        (P::Digit0, '0', 'à'),
+    ];
+    for (phys, digit, typed) in azerty_row {
+        let chord = Chord::parse(&format!("ctrl+{digit}")).unwrap();
+        let other = Chord::parse(&format!("ctrl+{}", if digit == '1' { '2' } else { '1' })).unwrap();
+        let remapped = Key::Command(if typed.is_ascii() { typed } else { digit });
+        let raw = Key::Command(typed);
+        for key in [remapped, raw] {
+            let ev = KeyEvent { key, mods: ctrl };
+            for platform in [KeyPlatform::Windows, KeyPlatform::Linux, KeyPlatform::Mac] {
+                assert!(
+                    chord.matches_with(&ev, Some(typed), Some(phys), None, platform),
+                    "ctrl+{digit} should match {typed:?} on {phys:?} ({platform:?})",
+                );
+                assert!(
+                    !other.matches_with(&ev, Some(typed), Some(phys), None, platform),
+                    "{other} must not match {typed:?} on {phys:?} ({platform:?})",
+                );
+            }
+        }
+    }
+
+    // AZERTY Digit6 ('-') keeps matching ctrl+- alongside ctrl+6.
+    let azerty_6 = KeyEvent { key: Key::Command('-'), mods: ctrl };
+    assert!(Chord::parse("ctrl+-").unwrap().matches_with(&azerty_6, Some('-'), Some(P::Digit6), None, KeyPlatform::Windows));
+    assert!(Chord::parse("ctrl+6").unwrap().matches_with(&azerty_6, Some('-'), Some(P::Digit6), None, KeyPlatform::Windows));
+
+    // macOS French AZERTY places '§' on Digit6 and '!' on Digit8.
+    let mac_6 = KeyEvent { key: Key::Command('§'), mods: mac_cmd };
+    let mac_8 = KeyEvent { key: Key::Command('!'), mods: mac_cmd };
+    assert!(Chord::parse("mod+6").unwrap().matches_with(&mac_6, Some('§'), Some(P::Digit6), None, KeyPlatform::Mac));
+    assert!(Chord::parse("mod+8").unwrap().matches_with(&mac_8, Some('!'), Some(P::Digit8), None, KeyPlatform::Mac));
+
+    // Ctrl+Shift+Digit1 matches ctrl+shift+1 and NOT ctrl+1 (shifted or unshifted char).
+    let ctrl_1 = Chord::parse("ctrl+1").unwrap();
+    let ctrl_shift_1 = Chord::parse("ctrl+shift+1").unwrap();
+    for ch in ['1', '&'] {
+        let ev = KeyEvent { key: Key::Command(ch), mods: ctrl_shift };
+        assert!(ctrl_shift_1.matches_with(&ev, Some('&'), Some(P::Digit1), None, KeyPlatform::Windows));
+        assert!(!ctrl_1.matches_with(&ev, Some('&'), Some(P::Digit1), None, KeyPlatform::Windows));
+    }
+
+    // German Ctrl+Shift+7 ('/') keeps rejecting ctrl+7 while matching ctrl+/.
+    let de_shift_7 = KeyEvent { key: Key::Command('/'), mods: ctrl_shift };
+    assert!(!Chord::parse("ctrl+7").unwrap().matches_with(&de_shift_7, None, Some(P::Digit7), None, KeyPlatform::Windows));
+    assert!(Chord::parse("ctrl+/").unwrap().matches_with(&de_shift_7, None, Some(P::Digit7), None, KeyPlatform::Windows));
+
+    // AltGr+Digit4 ('{') must NOT match digit chords (neither AltGraph flag nor Windows Ctrl+Alt text).
+    let altgr_state = Some(KeyModifierState::default().with_alt_graph(true));
+    let altgr_ev = KeyEvent { key: Key::Text("{".into()), mods: alt };
+    assert!(!Chord::parse("alt+4").unwrap().matches_with(&altgr_ev, Some('\''), Some(P::Digit4), altgr_state, KeyPlatform::Linux));
+    let win_altgr_ev = KeyEvent { key: Key::Text("{".into()), mods: ctrl_alt };
+    assert!(!Chord::parse("ctrl+alt+4").unwrap().matches_with(&win_altgr_ev, Some('\''), Some(P::Digit4), altgr_state, KeyPlatform::Windows));
+    assert!(!Chord::parse("ctrl+alt+4").unwrap().matches_with(&win_altgr_ev, Some('\''), Some(P::Digit4), None, KeyPlatform::Windows));
+    assert!(!Chord::parse("ctrl+4").unwrap().matches_with(&win_altgr_ev, Some('\''), Some(P::Digit4), None, KeyPlatform::Windows));
+
+    // Relocated digits (e.g. Left/Right-hand Dvorak or shifted Programmer Dvorak) follow the digit.
+    let reloc = KeyEvent { key: Key::Command('7'), mods: ctrl };
+    assert!(Chord::parse("ctrl+7").unwrap().matches_with(&reloc, Some('7'), Some(P::Digit1), None, KeyPlatform::Windows));
+    assert!(!ctrl_1.matches_with(&reloc, Some('7'), Some(P::Digit1), None, KeyPlatform::Windows));
+    let reloc_base = KeyEvent { key: Key::Command('%'), mods: ctrl_shift };
+    assert!(!ctrl_shift_1.matches_with(&reloc_base, Some('7'), Some(P::Digit1), None, KeyPlatform::Windows));
+
+    // Numpad keys do not spuriously cross-match via US digit-row fallback.
+    let numpad_punct = KeyEvent { key: Key::Command('&'), mods: ctrl };
+    assert!(!ctrl_1.matches_with(&numpad_punct, Some('&'), Some(P::Numpad1), None, KeyPlatform::Windows));
+    let numpad_digit = KeyEvent { key: Key::Command('1'), mods: ctrl };
+    assert!(ctrl_1.matches_with(&numpad_digit, Some('1'), Some(P::Numpad1), None, KeyPlatform::Windows));
+
+    // Bare and Shift-only AZERTY punctuation never falls back to a digit chord.
+    let bare_quote = KeyEvent { key: Key::Text("'".into()), mods: Mods::default() };
+    assert!(Chord::parse("'").unwrap().matches_with(&bare_quote, Some('\''), Some(P::Digit4), None, KeyPlatform::Windows));
+    assert!(!Chord::parse("4").unwrap().matches_with(&bare_quote, Some('\''), Some(P::Digit4), None, KeyPlatform::Windows));
+    let shift_quote = KeyEvent { key: Key::Text("'".into()), mods: Mods { shift: true, ..Mods::default() } };
+    assert!(!Chord::parse("shift+4").unwrap().matches_with(&shift_quote, Some('\''), Some(P::Digit4), None, KeyPlatform::Windows));
+}

@@ -84,6 +84,18 @@ use super::*;
     /// epochs/flags untouched (enabling `PaintKeep` `fast_clean_own` via `dirty_slots`).
     #[doc(hidden)] pub dirty_epochs_clean: bool,
     #[doc(hidden)] pub dirty_epochs_clean_gen: Option<u64>,
+    /// Nodes whose root-space origin changed since the last paint (cascades `SCAN_MOVED` into
+    /// implicit-static descendants in `keep_begin` without poisoning width/height/opacity-only
+    /// updates; `0 B` cap when empty).
+    #[doc(hidden)] pub origin_moved: Vec<NodeId>,
+    /// Implicit-static deferred-offscreen row roots skipped by `is_deferred_offscreen_width_only_row`
+    /// whose width changed since the last paint; `keep_begin` patches their cached `k.drawn[o][2]`
+    /// (and `cull[2]`/`bounds[2]`) in place while preserving `SCAN_CLEAN` (`0 B` cap when unused).
+    #[doc(hidden)] pub deferred_width_rows: Vec<u32>,
+    /// Run-length-encoded `(parent, x_bits, w_bits, end_in_deferred_width_rows)` metadata captured
+    /// while each skipped `Node` is hot in L1 so `keep_begin` avoids touching `TreeState::slots`
+    /// on the `same_topo` fast path. `parent == u32::MAX` marks a fallback span needing `SCAN_MOVED`.
+    #[doc(hidden)] pub deferred_width_spans: Vec<(u32, u32, u32, u32)>,
     /// Custom `El::shader` passes emitted for this frame's `instances`.
     #[doc(hidden)] pub element_shaders: Vec<crate::render::ElementShaderDraw>,
     /// Linear-gradient alpha masks emitted for this frame's `instances`.
@@ -363,6 +375,9 @@ impl PaintState {
             repaint_pending: false,
             dirty_epochs_clean: false,
             dirty_epochs_clean_gen: None,
+            origin_moved: Vec::new(),
+            deferred_width_rows: Vec::new(),
+            deferred_width_spans: Vec::new(),
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),

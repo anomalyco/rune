@@ -7,10 +7,9 @@
 //! `remap_mounted_node_idx = true` and forwards the remap table once to
 //! `TreeState::apply_slot_remap_table` and every dependent slot-indexed cache.
 
-use rune_layout::LayoutEngine;
 use rune_paint::NO_CLIP;
 
-use super::{CommitState, RuntimeCore, types};
+use super::{CommitState, RuntimeCore, apply_scratch, eager_scroll_cull, memo_reuse, relayout, types};
 use crate::runtime::paint::inh::Inh;
 use crate::runtime::paint::state::{BitVec, PaintState};
 use crate::runtime::scroll::requests::ScrollTables;
@@ -28,11 +27,22 @@ pub enum CompactMode {
     TrimAtRest,
 }
 
+/// Disjoint `CommitState` fields updated during compaction so `commit.layout` stays borrowed in
+/// place without a temporary swap (preserving `commit.layout` on unwind).
+struct CommitRemapTargets<'a> {
+    memo_reuse: &'a mut memo_reuse::MemoReuseCache,
+    eager_scroll_cull: &'a mut eager_scroll_cull::EagerScrollCullState,
+    reuse: &'a mut relayout::Reuse,
+    apply_scratch: &'a mut apply_scratch::ApplyScratch,
+    a11y_reused: &'a mut memo_reuse::A11yDeltaTracker,
+}
+
 #[cold]
 #[inline(never)]
 fn apply_compaction_remap(
     tree: &mut types::TreeState,
-    commit: &mut CommitState,
+    scene: &mut rune_motion::Scene,
+    commit: &mut CommitRemapTargets<'_>,
     paint: &mut PaintState,
     table: &[u32],
     new_len: usize,
@@ -45,13 +55,18 @@ fn apply_compaction_remap(
         return false;
     }
     tree.apply_slot_remap_table(table, new_len);
+    scene.remap_external_slots(table, new_len);
+    paint.remap_layer_paint_order(table, new_len, tree);
     commit.memo_reuse.remap_all_slots(table);
     commit.eager_scroll_cull.remap_or_clear(table);
     commit.reuse.remap_above_fit_styles(table);
     commit.apply_scratch.prev_summary.invalidate();
     commit.apply_scratch.layer_order_guard = Default::default();
     commit.a11y_reused.clear();
-    crate::runtime::hooks::paint::invalidate_keep_and_idle(paint, true);
+    paint.deferred_width_rows.clear();
+    paint.deferred_width_spans.clear();
+    crate::runtime::hooks::paint::invalidate_keep_and_idle(paint, false);
+    crate::runtime::hooks::paint::invalidate_cycles(paint);
     true
 }
 
@@ -145,6 +160,7 @@ fn remap_built_slot_buffers(
     if let Some(rank) = paint.paint_rank.as_mut() {
         remap_slot_vec(rank, tree, table, new_len, 0);
     }
+    crate::runtime::hooks::paint::remap_pixel_probes(paint, tree, table, new_len);
     paint.self_origin_delta.clear();
     paint.offset_snap_now.clear();
     paint.dissolve_scratch.clear();
@@ -187,29 +203,50 @@ impl RuntimeCore {
         let mut remapped = false;
         let post_commit = !matches!(mode, CompactMode::IfSparseAtCommitEnd);
         {
-            let Self { tree, commit, paint, scroll, .. } = self;
-            let mut layout = std::mem::replace(&mut commit.layout, LayoutEngine::with_capacity(0));
-            let on_remap = |table: &[u32], new_len: usize| {
-                if apply_compaction_remap(tree, commit, paint, table, new_len) {
-                    remapped = true;
-                    if post_commit && tree.built {
-                        remap_built_slot_buffers(tree, paint, scroll, table, new_len);
-                        tree.note_built();
+            let Self { tree, scene, commit, paint, scroll, .. } = self;
+            {
+                let CommitState {
+                    layout,
+                    memo_reuse,
+                    eager_scroll_cull,
+                    reuse,
+                    apply_scratch,
+                    a11y_reused,
+                    ..
+                } = commit;
+                let mut targets = CommitRemapTargets {
+                    memo_reuse,
+                    eager_scroll_cull,
+                    reuse,
+                    apply_scratch,
+                    a11y_reused,
+                };
+                let on_remap = |table: &[u32], new_len: usize| {
+                    if apply_compaction_remap(tree, scene, &mut targets, paint, table, new_len) {
+                        remapped = true;
+                        if post_commit && tree.built {
+                            remap_built_slot_buffers(tree, paint, scroll, table, new_len);
+                            tree.note_built();
+                        } else {
+                            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
+                            {
+                                paint.pixel_probes = None;
+                            }
+                        }
+                    }
+                };
+                match mode {
+                    CompactMode::IfSparseAtCommitEnd => {
+                        layout.compact_if_sparse_with_remap_table(None, true, |_| {}, on_remap);
+                    }
+                    CompactMode::TrimAfterCommit => {
+                        layout.trim_with_remap_table(false, None, true, |_| {}, on_remap);
+                    }
+                    CompactMode::TrimAtRest => {
+                        layout.trim_with_remap_table(true, None, true, |_| {}, on_remap);
                     }
                 }
-            };
-            match mode {
-                CompactMode::IfSparseAtCommitEnd => {
-                    layout.compact_if_sparse_with_remap_table(None, true, |_| {}, on_remap);
-                }
-                CompactMode::TrimAfterCommit => {
-                    layout.trim_with_remap_table(false, None, true, |_| {}, on_remap);
-                }
-                CompactMode::TrimAtRest => {
-                    layout.trim_with_remap_table(true, None, true, |_| {}, on_remap);
-                }
             }
-            commit.layout = layout;
             if matches!(mode, CompactMode::TrimAtRest) {
                 commit.sync_layout_gauge();
             }

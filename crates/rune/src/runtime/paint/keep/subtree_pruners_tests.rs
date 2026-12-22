@@ -622,7 +622,7 @@ fn origin_stack_truncate_on_offscreen_bailout_and_fast_rect_parity() {
     let (root_i, off_i, grand_i) = (key_idx(&rt, "root"), key_idx(&rt, "off"), key_idx(&rt, "ok-grand"));
     let core = rt.core_mut();
     let (root_id, off_id, grand_id) = (core.tree.node(root_i).id, core.tree.node(off_i).id, core.tree.node(grand_i).id);
-    let p0 = core.scene.presented(off_id).expect("off presented");
+    let p0 = core.scene_presented(off_id).expect("off presented");
     assert!(p0.rect.y >= 250.0);
     let n_nodes = core.tree.live_len();
     {
@@ -638,12 +638,12 @@ fn origin_stack_truncate_on_offscreen_bailout_and_fast_rect_parity() {
     let pinh_clips = core.paint.inh_clips_of(&pinh);
     let mut origins = PresentedOriginStack::new();
     origins.seed(root_i, root_id, [11.0, 22.0], 0);
-    assert!(origins.get(&core.scene, off_i, off_id, Some(root_i), true).is_some());
+    assert!(origins.get(core.scene_ctx(), off_i, off_id, Some(root_i), true).is_some());
     for raw_blur in [0.0_f32, 2.0] {
         assert!(core.try_skip_offscreen_subtree(off_i, &p0, raw_blur, &mut origins, &pinh, pinh_clips, None, pinh.cold, pinh.clip_id, vp, s, snap, false).is_none());
         assert_eq!((origins.len(), origins.top_is(off_i)), (2, true));
     }
-    assert!(origins.get_offscreen(&core.scene, grand_i, grand_id, Some(999), false, 2).is_some());
+    assert!(origins.get_offscreen(core.scene_ctx(), grand_i, grand_id, Some(999), false, 2).is_some());
     assert_eq!((origins.len(), origins.top_is(off_i)), (2, true));
     origins.truncate(1);
     assert_eq!((origins.len(), origins.top_is(root_i)), (1, true));

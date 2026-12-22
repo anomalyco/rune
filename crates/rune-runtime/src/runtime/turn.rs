@@ -17,7 +17,7 @@ use perspective::resolve_perspective_turn;
 /// non-finite). Reads `P_ROTATE_Y` from `scene` with fallback to the node's cold authored angle.
 #[inline]
 #[doc(hidden)] pub fn presented_rotate_y(scene: &Scene, n: &Node) -> f32 {
-    let v = scene_access::get(scene, n.id, P_ROTATE_Y).unwrap_or(n.vis.rotate_y);
+    let v = scene_access::get_custom(scene, n.id, P_ROTATE_Y).unwrap_or(n.vis.rotate_y);
     if v.is_finite() && v != 0.0 { v } else { 0.0 }
 }
 
@@ -25,7 +25,7 @@ use perspective::resolve_perspective_turn;
 /// non-finite). Reads `P_ROTATE_X` from `scene` with fallback to the node's cold authored angle.
 #[inline]
 #[doc(hidden)] pub fn presented_rotate_x(scene: &Scene, n: &Node) -> f32 {
-    let v = scene_access::get(scene, n.id, P_ROTATE_X).unwrap_or(n.vis.rotate_x);
+    let v = scene_access::get_custom(scene, n.id, P_ROTATE_X).unwrap_or(n.vis.rotate_x);
     if v.is_finite() && v != 0.0 { v } else { 0.0 }
 }
 
@@ -67,8 +67,8 @@ use perspective::resolve_perspective_turn;
     if !press_scale_is_non_uniform(scene, n, target) {
         return None;
     }
-    let px = scene_access::get(scene, n.id, P_PRESS_SCALE).unwrap_or(1.0);
-    let py = scene_access::get(scene, n.id, P_PRESS_SCALE_Y).unwrap_or(1.0);
+    let px = scene_access::get_custom(scene, n.id, P_PRESS_SCALE).unwrap_or(1.0);
+    let py = scene_access::get_custom(scene, n.id, P_PRESS_SCALE_Y).unwrap_or(1.0);
     let px = if px.is_finite() && px > 0.0 { px } else { 1.0 };
     let py = if py.is_finite() && py > 0.0 { py } else { 1.0 };
     ((px - 1.0).abs() > 1e-5 || (py - 1.0).abs() > 1e-5).then_some([px, py])

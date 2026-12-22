@@ -59,7 +59,7 @@ fn has_anchored_overlay_targeting(
     let exiting = |idx: usize| -> bool {
         let mut cur = Some(idx);
         while let Some(c) = cur {
-            if matches!(scene_access::phase_at(scene, c, tree.node(c).id), Some(rune_motion::Phase::Exiting { .. })) {
+            if scene_access::is_exiting_phase_at(scene, c, tree.node(c).id) {
                 return true;
             }
             cur = tree.node(c).parent();
@@ -195,9 +195,8 @@ fn x_shows_stable(at: [f32; 4], dx: f32, was: bool, clip: [f32; 4], vp: [f32; 4]
             if nj.hidden() || !seen.get(j).copied().unwrap_or(false) {
                 continue;
             }
-            let (Some(ex_x64), Some(ex)) =
-                (scene_access::exact_x_f64(scene, nj.id), scene_access::exact_rect(scene, nj.id))
-            else {
+            let sctx = scene_access::SceneReadCtx::from_geom(tree, geom, scene);
+            let (Some(ex_x64), Some(ex)) = (scene_access::exact_x_f64(sctx, nj.id), scene_access::exact_rect(sctx, nj.id)) else {
                 continue;
             };
             let base_x64 = ex_x64 - f64::from(*scene_x);
@@ -277,6 +276,7 @@ impl PaintStateSlideMarqueeExt for paint_state::PaintState {
     fn note_marquee(
         &mut self,
         tree: &types::TreeState,
+        geom: types::NodeGeom<'_>,
         anchors: (bool, Option<&KeyIndex>),
         motion: &crate::runtime::tracks::MotionState,
         scene: &Scene,
@@ -290,14 +290,14 @@ impl PaintStateSlideMarqueeExt for paint_state::PaintState {
         outer: [[f32; 4]; 3],
     ) {
         let [clip, fade, fade_origin] = outer;
-        let end = match self.marquee_fits(tree, anchors, motion, scene, instances_len, s, pinh, pcold, i, pose_ok, clip) {
+        let end = match self.marquee_fits(tree, geom, anchors, motion, scene, instances_len, s, pinh, pcold, i, pose_ok, clip) {
             Ok(end) => end,
             Err(why) => {
                 self.keep.or_insert().cycles.missed = Some(why);
                 return;
             }
         };
-        let ow = scene_access::get_at(scene, i, tree.node(i).id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let ow = scene_access::get_offset_or_zero(scene, tree.node(i).id);
         if !ow.x.is_finite() || !ow.y.is_finite() || (ow.x * s).abs() >= MAX_MARQUEE_PX {
             self.keep.or_insert().cycles.missed = Some("a marquee out of range");
             return;
@@ -328,9 +328,11 @@ impl PaintStateSlideMarqueeExt for paint_state::PaintState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn marquee_fits(
         &self,
         tree: &types::TreeState,
+        geom: types::NodeGeom<'_>,
         (has_above, key_index): (bool, Option<&KeyIndex>),
         motion: &crate::runtime::tracks::MotionState,
         scene: &Scene,
@@ -411,16 +413,16 @@ impl PaintStateSlideMarqueeExt for paint_state::PaintState {
             {
                 return Err("a marquee over dynamic or clipped text");
             }
-            let Some(p) = scene_access::presented_at(scene, j, m.id) else { return Err("a marquee missing presented state") };
+            let Some(p) = scene_access::presented_at(scene_access::SceneReadCtx::from_geom(tree, geom, scene), j, m.id) else { return Err("a marquee missing presented state") };
             if p.blur != 0.0 || !p.mask.is_none() || p.transform.rotate != 0.0 || has_presented_3d(scene, m)
                 || m.static_scale != 1.0 || m.scale_track()
                 || crate::runtime::paint::build::pose::size_frac(scene, m)[0].is_some()
                 || m.vis.resolve_screen_units(pcold.screen_units).screen_text
                 || m.vis.screen_box()
-                || (!m.hidden() && scene_access::exact_x_f64(scene, m.id).is_none())
+                || (!m.hidden() && scene_access::exact_x_f64(scene_access::SceneReadCtx::from_geom(tree, geom, scene), m.id).is_none())
                 || (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5
                 || (j == i && p.opacity != 1.0)
-                || (j != i && scene_access::get(scene, m.id, prop::OFFSET).is_some_and(|o| o != rune_motion::Vec2::ZERO))
+                || (j != i && scene_access::get_offset_or_zero(scene, m.id) != rune_motion::Vec2::ZERO)
                 || (p.rect.x * s).abs() >= MAX_MARQUEE_PX || ((p.rect.x + p.rect.w) * s).abs() >= MAX_MARQUEE_PX
             {
                 return Err("a marquee over nested transforms");
@@ -433,6 +435,6 @@ impl PaintStateSlideMarqueeExt for paint_state::PaintState {
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 #[doc(hidden)] pub trait PaintStateSlideMarqueeExt {
     fn marquee_snaps(tree: &types::TreeState, motion: &crate::runtime::tracks::MotionState, reduced_motion: bool, i: usize) -> bool;
-    fn note_marquee(&mut self, tree: &types::TreeState, anchors: (bool, Option<&KeyIndex>), motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances_len: usize, s: f32, viewport: (f32, f32), pinh: &Inh, pcold: &InhCold, i: usize, pose_ok: bool, outer: [[f32; 4]; 3]);
-    fn marquee_fits(&self, tree: &types::TreeState, anchors: (bool, Option<&KeyIndex>), motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances_len: usize, s: f32, pinh: &Inh, pcold: &InhCold, i: usize, pose_ok: bool, clip: [f32; 4]) -> Result<usize, &'static str>;
+    fn note_marquee(&mut self, tree: &types::TreeState, geom: types::NodeGeom<'_>, anchors: (bool, Option<&KeyIndex>), motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances_len: usize, s: f32, viewport: (f32, f32), pinh: &Inh, pcold: &InhCold, i: usize, pose_ok: bool, outer: [[f32; 4]; 3]);
+    fn marquee_fits(&self, tree: &types::TreeState, geom: types::NodeGeom<'_>, anchors: (bool, Option<&KeyIndex>), motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances_len: usize, s: f32, pinh: &Inh, pcold: &InhCold, i: usize, pose_ok: bool, clip: [f32; 4]) -> Result<usize, &'static str>;
 }

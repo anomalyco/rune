@@ -71,7 +71,7 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
         }
         let old = k.drawn[old_idx];
         let row_h = if snap_off || plan.recompute_drawn_y { rt.paint.row_h_at(idx) } else { -1.0 };
-        let b = shift_drawn(old, &h, &plan, s, pow2, (&rt.scene, rt.tree.node(idx), rt.node_h(rt.tree.node(idx)), row_h));
+        let b = shift_drawn(old, &h, &plan, s, pow2, (rt.scene_ctx(), rt.tree.node(idx), rt.node_h(rt.tree.node(idx)), row_h));
         let rx = (a[0] + a[2]).abs().max((b[0] + b[2]).abs()).max(old[0].abs() + old[2].abs());
         let ry = (a[1] + a[3]).abs().max((b[1] + b[3]).abs()).max(old[1].abs() + old[3].abs());
         if snap_off {

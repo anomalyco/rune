@@ -1,6 +1,8 @@
 //! Font family resolution, glyph coverage checks, and script cache keys.
 
 mod load;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
+mod scratch;
 
 use std::rc::Rc;
 
@@ -421,6 +423,7 @@ impl FontState {
     }
 
     /// Explicit (symbol- and math-tail-free) `FamilyId`s for an inline [`rune_text_types::SpanFamily`].
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
     pub(super) fn span_explicit_family_ids(&mut self, slot: (&str, &str), family: &rune_text_types::SpanFamily) -> Vec<FamilyId> {
         match family {
             rune_text_types::SpanFamily::Sans => self.active_family_ids_inner(slot, rune_core::tok::Family::Sans, false, false),

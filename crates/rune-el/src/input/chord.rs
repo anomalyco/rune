@@ -152,9 +152,14 @@ impl Chord {
     /// "{"), so the binding follows the layout as the menu bar's does. Where neither that
     /// character nor the typed text is ASCII (a Cyrillic, Greek, or Indic layout, "ü" on German,
     /// or a multi-scalar all-non-ASCII key sequence) an ASCII chord falls back to
-    /// `tx.physical_key()`, the key in that place on a US layout. Resolves `mod` using
-    /// `tx.key_platform()` (set via `Runtime::set_key_platform`, defaulting to
-    /// `KeyPlatform::current()`).
+    /// `tx.physical_key()`, the key in that place on a US layout. An ASCII digit chord with at
+    /// least one non-Shift modifier (such as `ctrl+1`) also falls back to `tx.physical_key()`
+    /// (`Digit0`–`Digit9`) when neither the typed character nor `tx.key_base()` is an ASCII
+    /// digit and AltGr is not active, so layouts whose unshifted digit row types ASCII
+    /// punctuation (such as French AZERTY) still match digit-row shortcuts while bare or
+    /// Shift-only typing, AltGr input, and layouts that relocate digits keep their logical
+    /// characters. Resolves `mod` using `tx.key_platform()` (set via `Runtime::set_key_platform`,
+    /// defaulting to `KeyPlatform::current()`).
     pub fn matches_tx(&self, ev: &KeyEvent, tx: &crate::Tx) -> bool { self.matches_tx_on(ev, tx, tx.key_platform()) }
 
     /// `matches`, resolving the chord with `platform`'s conventions: for tests, or an app that
@@ -210,15 +215,30 @@ impl Chord {
         // Past the typed character, the key's own: its unmodified character when the layout
         // gives one, else the US key that types it shifted, and past non-ASCII text (single or
         // multi-scalar) the US key in its place, as browsers' shortcut handling falls back to `code`.
+        // Modified ASCII digit chords also fall back to `Digit0`–`Digit9` when neither the typed
+        // character nor the layout base is an ASCII digit (e.g. French AZERTY's digit row),
+        // skipping AltGr text and layouts that relocate digits.
         let us = || c.is_ascii() && physical.and_then(crate::shortcuts::us_char) == Some(c);
         match typed {
             TypedKey::Single(ch) => {
                 let typed = fold_ctrl_char_on(ch, ev.mods, held, platform);
                 if want == held {
-                    return typed == c || match base {
-                        Some(b) => b == c || (!b.is_ascii() && !typed.is_ascii() && us()),
-                        None => (ev.mods.shift && us_unshifted(typed) == Some(c)) || (!typed.is_ascii() && us()),
-                    };
+                    let win_altgr_text = platform == KeyPlatform::Windows
+                        && ev.mods.ctrl
+                        && ev.mods.alt
+                        && matches!(ev.key, Key::Text(_));
+                    return typed == c
+                        || match base {
+                            Some(b) => b == c || (!b.is_ascii() && !typed.is_ascii() && us()),
+                            None => (ev.mods.shift && us_unshifted(typed) == Some(c)) || (!typed.is_ascii() && us()),
+                        }
+                        || (c.is_ascii_digit()
+                            && want & !SHIFT != 0
+                            && !ext.alt_graph()
+                            && !win_altgr_text
+                            && !typed.is_ascii_digit()
+                            && base.is_none_or(|b| !b.is_ascii_digit())
+                            && us());
                 }
                 // A chord on a shifted character ("mod+plus") is that character with or without the
                 // Shift that types it: Ctrl+Shift+= on a US layout, Ctrl++ on a German one.

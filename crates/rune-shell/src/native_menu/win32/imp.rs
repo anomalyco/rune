@@ -349,9 +349,10 @@ impl Native {
         physical: Option<PhysicalKeyCode>,
         logical: Option<&KeyEvent>,
         mods: Mods,
+        alt_graph: bool,
     ) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)> {
         let s = self.state.borrow();
-        let (id, keys_first) = find_accelerator(&s.accelerators, physical, logical, mods)?;
+        let (id, keys_first) = find_accelerator(&s.accelerators, physical, logical, mods, alt_graph)?;
         let sink = s.sink.clone()?;
         let id = id.to_owned();
         Some((Arc::new(move || sink(&id)), keys_first))

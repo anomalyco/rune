@@ -125,6 +125,7 @@ pub struct CommitUndo {
     #[doc(hidden)] pub saved_app_root: usize,
     #[doc(hidden)] pub saved_present_count: usize,
     #[doc(hidden)] pub saved_live_count: usize,
+    #[doc(hidden)] pub saved_implicit_static_count: usize,
     #[doc(hidden)] pub saved_exiting_slots: bool,
     #[doc(hidden)] pub saved_valid: bool,
 }
@@ -299,6 +300,7 @@ impl CommitUndo {
         self.saved_app_root = 0;
         self.saved_present_count = 0;
         self.saved_live_count = 0;
+        self.saved_implicit_static_count = 0;
         self.saved_exiting_slots = false;
         self.saved_valid = false;
     }

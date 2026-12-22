@@ -36,7 +36,7 @@ fn opacity_of<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<f32> {
 
 fn phase_of<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<PresencePhase> {
     let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key))?.id;
-    rt.scene.phase(id)
+    rt.core().scene_phase(id)
 }
 
 fn reveal_fading_of<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {

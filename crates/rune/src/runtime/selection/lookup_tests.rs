@@ -484,6 +484,6 @@ fn positioned_text_lookup_trims_uncopied_and_secure_ancestors_suppress_highlight
 
     // Unmounting an ancestor hides its descendant highlight so `find_highlight_box` moves on.
     let gone_wrap_id = rt.core().tree.node(gone_wrap_idx).id;
-    rt.core_mut().scene.unmount(gone_wrap_id);
+    rt.core_mut().scene_unmount(gone_wrap_id);
     assert_eq!(rt.core().find_highlight_box("gone-mark").map(|(i, _)| i), Some(gone_live_idx));
 }

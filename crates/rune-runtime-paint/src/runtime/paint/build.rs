@@ -123,7 +123,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 self.paint.layer_paint_order.get(paint_index).map(|&idx| idx as usize)
             };
             let next_is_child = next.is_some_and(|j| self.tree.node(j).parent() == Some(i));
-            let presented_opt = origin_stack.get(&self.scene, i, node_id, node_parent, next_is_child);
+            let presented_opt = origin_stack.get(self.scene_ctx(), i, node_id, node_parent, next_is_child);
             let Some(mut p) = presented_opt else { continue };
             let raw_blur = p.blur; if !blur_allowed { p.blur = 0.0; }
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
@@ -464,7 +464,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             let exact_snap = !snap_disabled && (off_d_rest != [0.0; 2] || pcold_snap.in_scroll);
             let sz = { let (nw, nh) = self.tree.geom(&self.commit.layout).size(n); [nw * size_frac[0].unwrap_or(1.0), nh * size_frac[1].unwrap_or(1.0)] };
             let sp = scroll_pose::resolve_scroll_pose_y(
-                &self.scene, n.id, masked_exact, r_exact, raw_edges.map(snap_px), [pinh.dx, pinh.dy], row_h,
+                self.scene_ctx(), n.id, masked_exact, r_exact, raw_edges.map(snap_px), [pinh.dx, pinh.dy], row_h,
                 n.vis.origin, size_frac, sz, off_d_rest, &pinh, cur_pinh_scale, pcold_snap, rigid[1],
                 self.paint.pixel_snap.or_init().layer_rigid_y(pcold_snap.snap_layer), if screen_box { sc } else { own_sc }, sc, unscaled, snap_disabled, is_flight, s,
             );
@@ -508,8 +508,9 @@ impl PaintBuildCoreExt for RuntimeCore {
                     self.paint.pixel_snap.or_insert().at_rest_shifted(n.id, r_paint_exact, rigid, eff_shift, pcold_snap.snap_parent.filter(|_| !marquee_snap), cap_thin)
                 }
             } else {
+                let sctx = scene_access::SceneReadCtx::new(&self.tree, &self.commit.layout, &self.scene);
                 motion_cold::snap_moving_node(
-                    self.paint.pixel_snap.or_insert(), &self.scene, n, &p,
+                    self.paint.pixel_snap.or_insert(), sctx, n, &p,
                     motion_cold::MovingSnapArgs {
                         row_h, exact_snap, unscaled, is_flight, flight_dest_none: flight_dest.is_none(),
                         has_children, rest, size_frac, off_d_rest, off_d_now, off_travel,

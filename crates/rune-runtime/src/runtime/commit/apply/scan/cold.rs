@@ -112,7 +112,7 @@ pub(super) fn retire_virtual_culled_cold(
         if let Some(l) = landed.as_mut() {
             l.note_gone(path, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
         }
-        scene_access::unmount(scene, id);
+        scene_access::unmount_mounted(scene, id);
         grows.remove(&id);
     };
     let cap = old.saved_slot_len();
@@ -179,8 +179,12 @@ pub(super) fn detect_concealing_cold(
 }
 
 #[cold] #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sync_fit_ride_cold(
-    tree: &types::TreeState,
+    tree: &mut types::TreeState,
+    taffy: &LayoutEngine,
+    old_scratch: &types::OldTreeScratch,
+    undo: &types::CommitUndo,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     scene: &mut Scene,
     fit: FitRide,
@@ -205,21 +209,33 @@ pub(super) fn sync_fit_ride_cold(
         }
     }
     if fit.ride != 0.0 || !fit.anchor_unchanged {
+        let mut to_mount: Vec<(usize, NodeId, f32)> = Vec::new();
         for (idx, node) in tree.walk_present_nodes() {
             if idx == root_slot { continue; }
             let id = node.id;
-            if scene_access::contains_at(scene, idx, id) {
-                let factor = if rides_y.get(idx).copied().unwrap_or(false) { fit.ride } else { 0.0 };
+            let factor = if rides_y.get(idx).copied().unwrap_or(false) { fit.ride } else { 0.0 };
+            if tree.is_implicit_static(idx) {
+                if factor != 0.0 {
+                    to_mount.push((idx, id, factor));
+                }
+            } else if scene_access::contains_at(tree, scene, idx, id) {
                 scene.set_ride_vertical(id, factor);
             }
         }
+        for (idx, id, factor) in to_mount {
+            scene_access::ensure_scene_mounted_in_apply(tree, scene, taffy, old_scratch, undo, idx, false);
+            scene.set_ride_vertical(id, factor);
+        }
     }
     if !fit.first && fit.shift != 0.0 {
-        let root = tree.node(root_slot);
-        if scene_access::contains_at(scene, root_slot, root.id)
-            && !matches!(scene_access::phase_at(scene, root_slot, root.id), Some(PresencePhase::Exiting { .. }))
+        let root_id = tree.node(root_slot).id;
+        if tree.is_implicit_static(root_slot) {
+            scene_access::ensure_scene_mounted_in_apply(tree, scene, taffy, old_scratch, undo, root_slot, false);
+        }
+        if scene_access::contains_at(tree, scene, root_slot, root_id)
+            && !scene_access::is_exiting_phase_at(scene, root_slot, root_id)
         {
-            scene.translate_root_y(root.id, fit.shift);
+            scene.translate_root_y(root_id, fit.shift);
         }
     }
 }
@@ -633,7 +649,7 @@ pub(super) fn finish_node_lists_delta(
 fn propagate_virtual_mount_at(nodes: &mut [Node], scene: &Scene, i: usize) {
     if let Some(p) = nodes[i].parent()
         && nodes[p].virtual_mount()
-        && !scene_access::contains_at(scene, p, nodes[p].id)
+        && !nodes[p].is_implicit_static() && !scene.contains(nodes[p].id)
     {
         nodes[i].set_virtual_mount(true);
     }
@@ -704,7 +720,7 @@ pub(super) fn propagate_virtual_mount_inner(
             continue;
         }
         propagate_virtual_mount_at(nodes, scene, s);
-        if nodes[s].virtual_mount() && !scene_access::contains_at(scene, s, nodes[s].id) {
+        if nodes[s].virtual_mount() && !nodes[s].is_implicit_static() && !scene.contains(nodes[s].id) {
             propagate_virtual_mount_subtree_cold(nodes, topo, scene, s);
         }
     }
@@ -713,7 +729,7 @@ pub(super) fn propagate_virtual_mount_inner(
             if slot_alive(alive, len, vl)
                 && !nodes[vl].geom_flags.is_exiting()
                 && nodes[vl].virtual_mount()
-                && !scene_access::contains_at(scene, vl, nodes[vl].id)
+                && !nodes[vl].is_implicit_static() && !scene.contains(nodes[vl].id)
             {
                 propagate_virtual_mount_subtree_cold(nodes, topo, scene, vl);
             }

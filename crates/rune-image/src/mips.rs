@@ -15,7 +15,7 @@ pub(crate) use convert::{
 };
 #[cfg(feature = "png")]
 pub(crate) use convert::{convert_rgb_bt2020_to_srgb, convert_rgb_p3_to_srgb};
-use area::{downsample_area_alive, downsample_rgba_alive};
+use area::{alloc_rgba_out, downsample_area_alive, downsample_rgba_alive};
 #[allow(unused_imports)]
 pub(crate) use area::{
     AxisWeights, accum_vert_opaque, accum_vert_rgba, emit_opaque_row, emit_rgba_row,
@@ -143,7 +143,7 @@ pub(crate) fn mip_chain_with_options_alive(
 pub(crate) fn mip_chain_from_owned_alive(
     width: u32,
     height: u32,
-    bytes: Vec<u8>,
+    mut bytes: Vec<u8>,
     intrinsic: Option<[f32; 2]>,
     gamut: ColorGamut,
     with_mips: bool,
@@ -151,17 +151,21 @@ pub(crate) fn mip_chain_from_owned_alive(
 ) -> Option<Result<Decoded, ImageError>> {
     if !alive() { return None; }
     if let Err(e) = validate_mip0_bytes(width, height, bytes.len()) { return Some(Err(e)); }
-    let need_mip1 = with_mips && (width > 1 || height > 1);
-    // Build mip 1 from straight-alpha bytes BEFORE premultiplying `bytes` in place for mip 0.
-    let prebuilt_mip1 = if need_mip1 && bytes.as_chunks::<4>().0.iter().any(|p| p[3] != 255) {
-        Some(build_mip1_straight_alive(width, height, &bytes, alive)?)
+    let chunk_bytes = rgba_chunk_bytes(width);
+    let (prebuilt_mip1, has_alpha) = if with_mips && (width > 1 || height > 1) {
+        match find_non_opaque_chunk(&bytes, chunk_bytes, alive)? {
+            None => (None, false),
+            Some(alpha_offset) => {
+                // Build mip 1 from straight-alpha bytes BEFORE premultiplying the tail in place.
+                let mip1 = build_mip1_straight_alive(width, height, &bytes, alive)?;
+                let has_alpha = premul_rgba_in_place(&mut bytes[alpha_offset..], chunk_bytes, alive)?;
+                (Some(mip1), has_alpha)
+            }
+        }
     } else {
-        None
+        (None, premul_rgba_in_place(&mut bytes, chunk_bytes, alive)?)
     };
-    let (mip0, has_alpha) = match build_mip0_owned_alive(width, height, bytes, alive)? {
-        Ok(v) => v,
-        Err(e) => return Some(Err(e)),
-    };
+    let mip0 = Mip { width, height, pixels: bytes.into_boxed_slice() };
     let mips = if !with_mips {
         MipChain::from_mip0_only(mip0)
     } else if let Some(mip1) = prebuilt_mip1 {
@@ -457,14 +461,27 @@ pub(crate) fn downsample_rgb_to_rgba_with_max_source_alive(
         return None;
     }
     if (nw, nh) == (w, h) {
-        let mut out = Vec::with_capacity(w as usize * h as usize * 4);
-        let chunk_pixels = (w as usize).saturating_mul(64).max(1);
-        for (idx, chunk) in bytes.as_chunks::<3>().0.chunks(chunk_pixels).enumerate() {
+        let mut out = match alloc_rgba_out(w, h) {
+            Ok(out) => out,
+            Err(e) => return Some(Err(e)),
+        };
+        let chunk_bytes = (w as usize).saturating_mul(64).max(1).saturating_mul(3);
+        for (idx, src_chunk) in bytes.chunks(chunk_bytes).enumerate() {
             if idx > 0 && !alive() {
                 return None;
             }
-            for p in chunk {
-                out.extend_from_slice(&[p[0], p[1], p[2], 255]);
+            let start = out.len();
+            out.resize(start + (src_chunk.len() / 3) * 4, 0);
+            let (src_quads, src_rem) = src_chunk.as_chunks::<12>();
+            let (dst_quads, dst_rem) = out[start..].as_chunks_mut::<16>();
+            for (s, d) in src_quads.iter().zip(dst_quads.iter_mut()) {
+                *d = [
+                    s[0], s[1], s[2], 255, s[3], s[4], s[5], 255,
+                    s[6], s[7], s[8], 255, s[9], s[10], s[11], 255,
+                ];
+            }
+            for (s, d) in src_rem.as_chunks::<3>().0.iter().zip(dst_rem.as_chunks_mut::<4>().0.iter_mut()) {
+                *d = [s[0], s[1], s[2], 255];
             }
         }
         return Some(Ok((w, h, out)));
@@ -527,6 +544,76 @@ fn validate_mip0_bytes(width: u32, height: u32, len: usize) -> Result<(), ImageE
     Ok(())
 }
 
+/// Little-endian mask covering both alpha lanes (`b[3]` and `b[7]`) of two adjacent RGBA8 pixels.
+const ALPHA_PAIR_OPAQUE: u64 = 0xff00_0000_ff00_0000;
+
+#[inline]
+fn rgba_chunk_bytes(width: u32) -> usize {
+    (width as usize).saturating_mul(64).max(1).saturating_mul(4)
+}
+
+#[inline]
+fn is_opaque_swar(bytes: &[u8]) -> bool {
+    let (quads, rem) = bytes.as_chunks::<16>();
+    for c in quads {
+        let w0 = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        let w1 = u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
+        if (w0 & w1 & ALPHA_PAIR_OPAQUE) != ALPHA_PAIR_OPAQUE {
+            return false;
+        }
+    }
+    rem.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
+}
+
+fn find_non_opaque_chunk(bytes: &[u8], chunk_bytes: usize, alive: &dyn Fn() -> bool) -> Option<Option<usize>> {
+    for (idx, chunk) in bytes.chunks(chunk_bytes).enumerate() {
+        if !alive() { return None; }
+        if !is_opaque_swar(chunk) {
+            return Some(Some(idx * chunk_bytes));
+        }
+    }
+    Some(None)
+}
+
+#[inline]
+fn premul_rgba_pixel(p: &mut [u8; 4], srgb: &srgb::Srgb) {
+    let a = p[3];
+    if a == 255 { return; }
+    if a == 0 { *p = [0; 4]; return; }
+    let a32 = u32::from(a);
+    let dec = &srgb.decode_u16;
+    for c in 0..3 {
+        let lin = ((u32::from(dec[p[c] as usize]) * a32 + 127) / 255) as u16;
+        p[c] = srgb.encode_u16(lin, a);
+    }
+}
+
+fn premul_rgba_in_place(bytes: &mut [u8], chunk_bytes: usize, alive: &dyn Fn() -> bool) -> Option<bool> {
+    if !alive() { return None; }
+    let srgb = &*SRGB;
+    let mut has_alpha = false;
+    for (chunk_idx, chunk) in bytes.chunks_mut(chunk_bytes).enumerate() {
+        if chunk_idx > 0 && !alive() { return None; }
+        let (pairs, rem) = chunk.as_chunks_mut::<8>();
+        for pair in pairs {
+            let alpha = u64::from_le_bytes(*pair) & ALPHA_PAIR_OPAQUE;
+            if alpha == ALPHA_PAIR_OPAQUE { continue; }
+            has_alpha = true;
+            if alpha == 0 { *pair = [0; 8]; continue; }
+            for p in pair.as_chunks_mut::<4>().0 {
+                premul_rgba_pixel(p, srgb);
+            }
+        }
+        for p in rem.as_chunks_mut::<4>().0 {
+            if p[3] != 255 {
+                has_alpha = true;
+                premul_rgba_pixel(p, srgb);
+            }
+        }
+    }
+    Some(has_alpha)
+}
+
 /// Premultiplies owned straight-alpha `top` into mip level 0 in place (zero copy).
 pub(crate) fn build_mip0_owned_alive(
     width: u32,
@@ -535,25 +622,7 @@ pub(crate) fn build_mip0_owned_alive(
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<(Mip, bool), ImageError>> {
     if let Err(e) = validate_mip0_bytes(width, height, top.len()) { return Some(Err(e)); }
-    if !alive() { return None; }
-    let srgb = &*SRGB;
-    let mut has_alpha = false;
-    let dec = &srgb.decode_u16;
-    let chunk_pixels = (width as usize).saturating_mul(64).max(1);
-    for (chunk_idx, chunk) in top.as_chunks_mut::<4>().0.chunks_mut(chunk_pixels).enumerate() {
-        if chunk_idx > 0 && !alive() { return None; }
-        for p in chunk {
-            let a = p[3];
-            if a == 255 { continue; }
-            has_alpha = true;
-            if a == 0 { *p = [0; 4]; continue; }
-            let a32 = u32::from(a);
-            for c in 0..3 {
-                let lin = ((u32::from(dec[p[c] as usize]) * a32 + 127) / 255) as u16;
-                p[c] = srgb.encode_u16(lin, a);
-            }
-        }
-    }
+    let has_alpha = premul_rgba_in_place(&mut top, rgba_chunk_bytes(width), alive)?;
     Some(Ok((Mip { width, height, pixels: top.into_boxed_slice() }, has_alpha)))
 }
 
@@ -732,3 +801,7 @@ pub(super) fn srgb_encode_u16(v: u16, a: u8) -> u8 { SRGB.encode_u16(v, a) }
 #[cfg(test)]
 #[allow(dead_code)]
 pub(super) fn srgb_decode_u16(b: u8) -> u16 { SRGB.decode_u16[b as usize] }
+
+#[cfg(test)]
+#[path = "mips_fast_tests.rs"]
+mod fast_tests;

@@ -219,15 +219,25 @@ pub(super) const ANDROID_FRAME_CALLBACK_PACED: bool = true;
 /// a blocking `vkQueuePresentKHR` call.
 ///
 /// Restricted to Vulkan (where `wgpu::Queue` submit/present is thread-safe by spec), plain
-/// submissions without pending native-video waits, and healthy devices; GLES stays inline to
-/// avoid thread-bound EGL context contention.
+/// submissions without pending native-video waits, healthy devices, and `!sync_env_forced`
+/// (`RUNE_SYNC_PRESENT=1` opt-out); GLES stays inline to avoid thread-bound EGL context contention.
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(super) fn can_offload_present_with(
+    backend: rune_gpu::Backend,
+    submits_plainly: bool,
+    gpu_lost: bool,
+    sync_env_forced: bool,
+) -> bool {
+    !sync_env_forced && backend == rune_gpu::Backend::Vulkan && submits_plainly && !gpu_lost
+}
+
+#[cfg(test)]
 pub(super) fn can_offload_present(
     backend: rune_gpu::Backend,
     submits_plainly: bool,
     gpu_lost: bool,
 ) -> bool {
-    backend == rune_gpu::Backend::Vulkan && submits_plainly && !gpu_lost
+    can_offload_present_with(backend, submits_plainly, gpu_lost, false)
 }
 
 /// Whether the current surface frame may offload submit/present to `PresentWorker`.
@@ -235,7 +245,8 @@ pub(super) fn can_offload_present(
 /// The first frame on every newly attached `ANativeWindow` (`surface_presented == false`) submits
 /// and presents synchronously on the UI thread so slow software Vulkan devices hand frame 1 to
 /// SurfaceFlinger before `on_ready` fires and before background `warm_effects()` shader compiles
-/// contend for the device. Steady-state frames (`surface_presented == true`) keep offloading.
+/// contend for the device. Steady-state frames (`surface_presented == true`) keep offloading
+/// unless `RUNE_SYNC_PRESENT=1` forces inline submit/present on Android (matching Windows).
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 pub(super) fn can_offload_surface_present(
     backend: rune_gpu::Backend,
@@ -243,7 +254,14 @@ pub(super) fn can_offload_surface_present(
     gpu_lost: bool,
     surface_presented: bool,
 ) -> bool {
-    surface_presented && can_offload_present(backend, submits_plainly, gpu_lost)
+    let sync_env_forced = {
+        #[cfg(target_os = "android")]
+        { crate::frame::present_worker::sync_present_forced() }
+        #[cfg(not(target_os = "android"))]
+        { false }
+    };
+    surface_presented
+        && can_offload_present_with(backend, submits_plainly, gpu_lost, sync_env_forced)
 }
 
 /// Whether an Android page frame should step `Runtime` before calling `get_current_texture()`

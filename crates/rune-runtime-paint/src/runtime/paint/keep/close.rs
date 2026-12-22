@@ -71,7 +71,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
             k.recs[i].set_text_elided(true);
         }
         if !k.cur_virtual_origins.is_empty() && i < k.cur_scene_stamps.len() {
-            k.cur_scene_stamps[i] = buffers::SceneStamp::capture(&self.scene, self.tree.node(i));
+            k.cur_scene_stamps[i] = buffers::SceneStamp::capture(scene_access::SceneReadCtx::new(&self.tree, &self.commit.layout, &self.scene), self.tree.node(i));
         }
     }
 

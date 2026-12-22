@@ -229,7 +229,7 @@ fn const_i32_body(val: i32) -> Vec<u8> {
 
 fn padded_const_i32_body(val: i32) -> Vec<u8> {
     let mut b = vec![0x00];
-    b.resize(33, 0x01); // > 32 B so tiny-leaf demotion keeps folded pairs in `shared`.
+    b.resize(65, 0x01); // > 64 B so tiny-leaf demotion keeps folded pairs in `shared`.
     b.push(0x41);
     write_sleb128_i64(i64::from(val), &mut b);
     b.push(0x0B);

@@ -482,9 +482,9 @@ fn place_line_widgets(
                 place_inline_children(taffy, text, nodes, topo, tables, overrides, origins, d, scale);
             }
         }
-        if scene_access::contains_at(scene, d, nodes[d].id) {
+        if !nodes[d].is_implicit_static() && scene.contains(nodes[d].id) {
             let dl = types::NodeGeom::with_overrides(taffy, overrides).local(nodes, d);
-            scene_access::land_frame(scene, nodes[d].id, dl);
+            scene.land_frame(nodes[d].id, dl);
         }
         nodes[d].epoch = crate::runtime::paint::state::next_epoch();
         cur = next_present_in_subtree(nodes, topo, parent_idx, d, true);

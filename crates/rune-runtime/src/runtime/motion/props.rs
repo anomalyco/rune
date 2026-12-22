@@ -191,12 +191,12 @@ use super::*;
         return false;
     }
     if quiet {
-        scene_access::set(scene, id, P_GROUP_REST, to);
+        scene_access::set_mounted(scene, id, P_GROUP_REST, to);
     } else if !had {
-        scene_access::set(scene, id, P_GROUP_REST, 1.0);
-        scene_access::animate(scene, id, P_GROUP_REST, to, motion);
+        scene_access::set_mounted(scene, id, P_GROUP_REST, 1.0);
+        scene_access::animate_mounted(scene, id, P_GROUP_REST, to, motion);
     } else if store.target(id, P_GROUP_REST) != Some(to) {
-        scene_access::animate(scene, id, P_GROUP_REST, to, motion);
+        scene_access::animate_mounted(scene, id, P_GROUP_REST, to, motion);
     }
     group.is_none()
 }
@@ -322,7 +322,7 @@ fn land_shadow_fades_cold(
         None if n.group_fade() => [1.0, 1.0],
         None => return 1.0,
     };
-    let rest = scene_access::get(scene, n.id, P_GROUP_REST).unwrap_or(rest);
+    let rest = scene_access::get_custom(scene, n.id, P_GROUP_REST).unwrap_or(rest);
     // A control the keyboard reached shows as if hovered, as CSS reveals a hover-only button
     // on `:focus-visible` (or `:focus-within` around it): focus is never on something unseen.
     // An element with curves of its own has the focus in its track already (`group_lit`).
@@ -335,7 +335,7 @@ fn land_shadow_fades_cold(
 /// (`El::group_motion`), else its hover group's `group`.
 #[inline]
 #[doc(hidden)] pub fn group_lit(scene: &Scene, n: &Node, group: f32) -> f32 {
-    if n.vis.group_motion.is_some() { scene_access::get(scene, n.id, P_GROUP_LIT).unwrap_or(0.0).clamp(0.0, 1.0) } else { group }
+    if n.vis.group_motion.is_some() { scene_access::get_custom(scene, n.id, P_GROUP_LIT).unwrap_or(0.0).clamp(0.0, 1.0) } else { group }
 }
 
 /// Effective group-lit weight (0 to 1) for `El::group_fill` and `El::group_border`: uses the
@@ -351,7 +351,7 @@ fn land_shadow_fades_cold(
     group: f32,
 ) -> f32 {
     if n.vis.group_motion.is_some() {
-        scene_access::get(scene, n.id, P_GROUP_LIT).unwrap_or(0.0).clamp(0.0, 1.0)
+        scene_access::get_custom(scene, n.id, P_GROUP_LIT).unwrap_or(0.0).clamp(0.0, 1.0)
     } else if group_focused(focus_keyboard, focus_path, n) {
         1.0
     } else {

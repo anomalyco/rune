@@ -279,8 +279,8 @@ fn unkeyed_plain_reuse_preserves_shift_diagnostics_and_absolute_snap() {
         .unwrap();
     let surviving_id = abs3_before.id;
     let frame_before = rt
-        .scene
-        .get(surviving_id, rune_motion::prop::FRAME)
+        .core()
+        .scene_get(surviving_id, rune_motion::prop::FRAME)
         .unwrap();
     assert!(
         (frame_before.x - 160.0).abs() < 0.01,

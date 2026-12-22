@@ -71,6 +71,21 @@ impl RuntimeCore {
         let mut scratch = std::mem::take(&mut self.commit.apply_scratch);
         let mut old_scratch = std::mem::take(&mut scratch.old_tree);
         old_scratch.populate(self.tree.slot_cap(), &undo, &delta.inserted);
+        if !self.scene.is_empty()
+            && (!delta.removed.is_empty() || !delta.updated.is_empty() || !delta.inserted.is_empty() || !delta.parked.is_empty() || !delta.unparked.is_empty())
+        {
+            for &s in delta.removed.iter().chain(&delta.parked).chain(&delta.inserted).chain(&delta.unparked) {
+                self.scene.clear_external_slot(s as u32);
+            }
+            if !delta.updated.is_empty() {
+                let old_view = self.tree.old_tree_view(&old_scratch, &undo);
+                for &s in &delta.updated {
+                    if !self.tree.is_alive(s) || old_view.old_node(s).is_none_or(|o| o.id != self.tree.node(s).id) {
+                        self.scene.clear_external_slot(s as u32);
+                    }
+                }
+            }
+        }
         let rebound_press = self.rebound_press_path(&self.tree.old_tree_view(&old_scratch, &undo));
         let unfroze_ids = std::mem::take(&mut self.edit.selectable.unfroze_ids);
         self.commit.defaults = defaults;
@@ -257,15 +272,22 @@ impl RuntimeCore {
         let mut rides_y = apply_scratch::take_cleared(&mut scratch.rides_y);
         let mut parent_dh = apply_scratch::take_cleared(&mut scratch.parent_dh);
         if fit_ride != 0.0 || !anchor_unchanged || fit_shift != 0.0 {
-            self.sync_fit_ride_cold((fit_ride, fit_shift), anchor_unchanged, first, &mut rides_y);
+            self.sync_fit_ride_cold(&taffy, &old_scratch, &undo, (fit_ride, fit_shift), anchor_unchanged, first, &mut rides_y);
         }
         let mut parent_slots = apply_scratch::take_cleared(&mut scratch.parent_slots);
-        let present_count = self.tree.present_count();
-        if first && !tracing && present_count >= 64 { self.scene.reserve_resting(present_count); }
+        let all_new_implicit = self.tree.implicit_static_count() == 0;
+        let scene_present_gen = self.scene.present_gen();
         let growth_shifted = mark_growth_shifted_siblings(&summary.growth, &self.tree, apply_geom(&self.tree, &taffy), &self.commit.virtuals, &self.motion, |nid| self.is_exiting(nid));
 
         let full_walk = first || !can_skip_apply || !assume_old_present || fit_ride != 0.0 || fit_shift != 0.0
             || !anchor_unchanged || !undo.saved_valid || !taffy.boxes_clean_since_apply() || !self.tree.topo_is_synced();
+        if !self.paint.deferred_width_rows.is_empty() {
+            // A prior commit ran without an intervening paint; downgrade its entries to fallback
+            // so stale per-node metadata is never trusted across multiple un-painted commits.
+            let end = self.paint.deferred_width_rows.len() as u32;
+            self.paint.deferred_width_spans.clear();
+            self.paint.deferred_width_spans.push((u32::MAX, 0, 0, end));
+        }
         let dirty_epoch = if !full_walk {
             cold::mark_dirty_ancestors(
                 &cold::DirtyAncInput {
@@ -275,6 +297,10 @@ impl RuntimeCore {
                     holds: &holds, held: &held, unkeyed_snap: &unkeyed_snap, growth_shifted: &growth_shifted,
                     unseen_ids: &unseen_ids, eager_culls: eager_scroll_culls.as_deref().unwrap_or(&[]),
                 },
+                self.paint.keep.as_slot().is_some().then_some((
+                    &mut self.paint.deferred_width_rows,
+                    &mut self.paint.deferred_width_spans,
+                )),
                 &mut scratch.dirty_anc_gen,
                 &mut scratch.dirty_anc_epoch,
             )
@@ -328,6 +354,8 @@ impl RuntimeCore {
                     parent_virtual.is_some(),
                     parent_virtual.is_none_or(crate::el::virtual_list::VirtualList::uses_growth_rows),
                 );
+                let parent_virtual_uses_growth = parent_virtual.is_some_and(crate::el::virtual_list::VirtualList::uses_growth_rows);
+                let parent_virtual_replaced = parent_virtual.is_some_and(crate::el::virtual_list::VirtualList::replaced_view);
                 if let Some(v) = parent_virtual && v.uses_growth_rows() { scene_rect.y = v.scene_y(scene_rect.y); }
                 if !live_by_id.is_empty() && let Some(&row) = live_by_id.get(&id) { live_row = Some((i, row)); }
                 let shift = live_row.and_then(|(_, row)| row.shift);
@@ -406,7 +434,110 @@ impl RuntimeCore {
                     || old_deferred_or_first_child
                     || (!self.tree.aspect_snap.is_empty() && self.tree.aspect_snap.contains(&id));
 
-                let existing_slot = self.scene.slot_of(id);
+                let is_implicit = self.tree.is_implicit_static(i);
+                let mut existing_slot = if is_implicit {
+                    None
+                } else {
+                    let raw = self.scene.slot_raw(i as u32);
+                    if raw != rune_motion::SCENE_NONE {
+                        Some(raw)
+                    } else if let Some(s) = self.scene.slot_of(id) {
+                        self.scene.set_external_slot(id, i as u32);
+                        Some(s)
+                    } else {
+                        None
+                    }
+                };
+                if is_implicit {
+                    let stay_frame_changed = {
+                        let horiz_stream = in_row == RowLayout::Horizontal
+                            && animated_changes && !instant_changes && !tx.commit.lands()
+                            && !first && !self.reduced_motion;
+                        let frame_instant_ok = (tx.relayout || tx.window_step || (lands && !horiz_stream))
+                            && !in_growth;
+                        let n = self.tree.node(i);
+                        let can_check = !tracing
+                            && (enters_at_once || unseen_ids.is_empty() || !unseen_ids.contains(&id))
+                            && !parent_slid && top_moved.is_empty() && live_row.is_none()
+                            && !ride_trailing && !live_rect && !reflow && !has_shape_builder && !has_above_node
+                            && fit_ride == 0.0 && fit_shift == 0.0 && anchor_unchanged
+                            && holds.is_empty() && !held.get(i).copied().unwrap_or(false)
+                            && !parent_virtual_uses_growth
+                            && !parent_virtual_replaced
+                            && self.motion.flying.is_empty()
+                            && !self.motion.has_retreating_shadows(id)
+                            && !self.scene.store().has_node_tracks(id)
+                            && !time_scaled && n.time_scale == 1.0
+                            && n.transition().is_none() && n.matched.is_none()
+                            && !n.geom_flags.has_local_override()
+                            && apply_scratch::is_plain_resting_mount(n);
+                        if can_check && old == Some(i) {
+                            let old_view = self.tree.old_tree_view(&old_scratch, &undo);
+                            if old_view.old_is_present(i)
+                                && let Some(old_n) = old_view.old_node(i)
+                                && old_n.id == id
+                                && old_n.is_implicit_static()
+                                && !old_n.scale_track()
+                                && !old_n.group_fade()
+                                && old_n.vis.origin == n.vis.origin
+                                && parent_id == old_n.parent().and_then(|p| old_view.old_node(p)).map(|pn| pn.id)
+                                && n.vis.opacity.to_bits() == old_n.vis.opacity.to_bits()
+                                && n.vis.radii().map(f32::to_bits) == old_n.vis.radii().map(f32::to_bits)
+                                && (instant || (memo_reuse::same_visual(&n.vis, &old_n.vis) && paint_tracks::text_color(n) == paint_tracks::text_color(old_n)))
+                            {
+                                let (changed, orig_changed) = if n.geom_flags.0 == 0
+                                    && old_n.geom_flags.0 == 0
+                                    && !n.deferred_offscreen()
+                                    && !old_n.deferred_offscreen()
+                                    && n.taffy == old_n.taffy
+                                    && taffy.boxes_clean_since_apply()
+                                {
+                                    if !taffy.is_box_written(n.taffy) {
+                                        (false, false)
+                                    } else {
+                                        let ob = taffy.prev_box_layout(old_n.taffy);
+                                        let oc = ob.x.to_bits() != scene_rect.x.to_bits()
+                                            || ob.y.to_bits() != scene_rect.y.to_bits();
+                                        let ch = oc
+                                            || ob.w.to_bits() != scene_rect.w.to_bits()
+                                            || ob.h.to_bits() != scene_rect.h.to_bits();
+                                        (ch, oc)
+                                    }
+                                } else {
+                                    let old_rect = scene_access::implicit_local_rect_old(self.tree.prev_geom(&taffy), &old_view, old_n);
+                                    let oc = old_rect.x.to_bits() != scene_rect.x.to_bits()
+                                        || old_rect.y.to_bits() != scene_rect.y.to_bits();
+                                    let ch = oc
+                                        || old_rect.w.to_bits() != scene_rect.w.to_bits()
+                                        || old_rect.h.to_bits() != scene_rect.h.to_bits();
+                                    (ch, oc)
+                                };
+                                if !changed || frame_instant_ok {
+                                    Some((changed, orig_changed && self.tree.first_present_child(i).is_some()))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((frame_changed, orig_changed)) = stay_frame_changed {
+                        if frame_changed {
+                            crate::runtime::hooks::paint::record_moved_one(&mut self.paint, id);
+                            if orig_changed {
+                                crate::runtime::hooks::paint::record_origin_moved_one(&mut self.paint, id);
+                            }
+                        }
+                        continue;
+                    }
+                    scene_access::ensure_scene_mounted_in_apply(
+                        &mut self.tree, &mut self.scene, &taffy, &old_scratch, &undo, i, false,
+                    );
+                    existing_slot = self.scene.slot_of(id);
+                }
                 let was_present = existing_slot.is_some();
                 let was_exiting = was_present && self.is_exiting(id);
                 let keep_flight = keeps_flights && was_present && !was_exiting && !hidden_snap && !self.reduced_motion;
@@ -440,13 +571,48 @@ impl RuntimeCore {
                         && holds.is_empty() && !self.motion.has_retreating_shadows(id) && apply_scratch::is_plain_resting_mount(self.tree.node(i))
                         && !(reflow && !tx.relayout && !has_parent_virtual && in_flow && apply_scratch::precedes_reflowing_sibling(&self.tree, apply_geom(&self.tree, &taffy), i, &self.scene))
                     {
+                        let rv = if fit_ride != 0.0 && rides_y.get(i).copied().unwrap_or(false) { fit_ride } else { 0.0 };
+                        let n = self.tree.node(i);
+                        let can_implicit = !tracing
+                            && !join_edge
+                            && !reflow
+                            && !live_rect
+                            && !ride_trailing
+                            && rv == 0.0
+                            && n.matched.is_none()
+                            && !n.geom_flags.is_exiting()
+                            && n.transition().is_none()
+                            && !parent_virtual_uses_growth
+                            && !n.geom_flags.has_local_override()
+                            && !has_above_node
+                            && n.time_scale == 1.0
+                            && !self.scene.store().has_node_tracks(id);
+                        if can_implicit {
+                            self.scene.clear_transition_motion(id);
+                            self.scene.clear_transition_opacity_motion(id);
+                            self.scene.clear_external_slot(i as u32);
+                            self.tree.set_implicit_static(i, true);
+                            self.tree.mark_implicit_unpresented(i, scene_present_gen, all_new_implicit);
+                            if parent_slid { slid[i] = true; }
+                            continue;
+                        }
+                        if let Some(p) = parent && self.tree.is_implicit_static(p) {
+                            scene_access::ensure_scene_mounted_in_apply(
+                                &mut self.tree, &mut self.scene, &taffy, &old_scratch, &undo, p, true,
+                            );
+                        }
                         apply_scratch::mount_resting_child(&mut self.scene, &mut parent_slots, &self.tree, i, scene_rect, fit_ride, &rides_y);
-                        if join_edge { self.join_reflow_edge(&taffy, i); }
+                        if join_edge { self.join_reflow_edge(&taffy, &old_scratch, &undo, i); }
                         if parent_slid { slid[i] = true; }
                         continue;
                     }
+                    if let Some(p) = parent && self.tree.is_implicit_static(p) {
+                        scene_access::ensure_scene_mounted_in_apply(
+                            &mut self.tree, &mut self.scene, &taffy, &old_scratch, &undo, p, true,
+                        );
+                    }
                     self.mount_animated_node_cold(i, parent_id, scene_rect, was_exiting, mount);
-                    if join_edge { self.join_reflow_edge(&taffy, i); }
+                    if join_edge { self.join_reflow_edge(&taffy, &old_scratch, &undo, i); }
                     if self.scene.phase(id) != Some(PresencePhase::Present) { entering_ids.insert(id); }
                 } else if tx.commit.lands() { self.scene.enter_now(id); }
                 if self.tree.first_present_child(i).is_some()

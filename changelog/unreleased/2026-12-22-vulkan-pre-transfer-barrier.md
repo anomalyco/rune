@@ -1,0 +1,1 @@
+- Fix one-frame black or garbled frames on Android Vulkan (Mali-G57) with offloaded submission by emitting coalesced pre-transfer WAR/WAW buffer pipeline barriers before Vulkan buffer transfer writes, and extend `RUNE_SYNC_PRESENT=1` to Android to opt out of `PresentWorker` offload.

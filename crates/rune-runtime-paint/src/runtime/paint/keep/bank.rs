@@ -158,6 +158,7 @@ impl BankStamp {
 fn resolve_resting_top_down(
     scene: &Scene,
     tree: &TreeState,
+    geom: NodeGeom<'_>,
     inh: Option<&[Inh]>,
     stack: &mut Vec<(usize, NodeId, [f64; 2])>,
     i: usize,
@@ -185,7 +186,7 @@ fn resolve_resting_top_down(
         }
     };
     let (p, origin, exact_size) =
-        crate::runtime::motion::scene_access::presented_stationary_top_down(scene, n.id, parent_id, parent_origin)?;
+        crate::runtime::motion::scene_access::presented_stationary_top_down(crate::runtime::motion::scene_access::SceneReadCtx::from_geom(tree, geom, scene), i, n.id, parent_id, parent_origin)?;
     if p.phase != Phase::Present
         || scene.store().is_node_animating(n.id)
         || !p.rect.x.is_finite()
@@ -360,7 +361,7 @@ pub(super) fn capture_incremental(
         {
             moved_stack.push(i);
         }
-        let stamp = match resolve_resting_top_down(scene, tree, Some(inh), origin_stack, i) {
+        let stamp = match resolve_resting_top_down(scene, tree, geom, Some(inh), origin_stack, i) {
             Some((p, origin, exact_size)) => {
                 BankStamp::from_stationary(scene, tree.node(i), geom, text, &p, origin, exact_size)
             }
@@ -389,7 +390,7 @@ pub(super) fn capture_all(
     out.clear(); reserve_twin_headroom(out, cap, 64); out.resize(cap, BankStamp::NONE);
     bank.origin_stack.clear();
     for i in crate::runtime::paint::helpers::iter_all_slots(tree) {
-        out[i] = match resolve_resting_top_down(scene, tree, Some(inh), &mut bank.origin_stack, i) {
+        out[i] = match resolve_resting_top_down(scene, tree, geom, Some(inh), &mut bank.origin_stack, i) {
             Some((p, origin, exact_size)) => BankStamp::from_stationary(scene, tree.node(i), geom, text, &p, origin, exact_size),
             None => BankStamp::NONE,
         };
@@ -415,7 +416,7 @@ pub(super) fn mark_mismatched_stamps(
     for i in crate::runtime::paint::helpers::iter_all_slots(tree) {
         // Always advance `origin_stack` even when `old[i] == NONE` or `SCAN_MOVED` so unchanged
         // parked descendants inside a newly mounted/moved resting container retain their origin.
-        let resolved = resolve_resting_top_down(scene, tree, None, &mut k.bank.origin_stack, i);
+        let resolved = resolve_resting_top_down(scene, tree, geom, None, &mut k.bank.origin_stack, i);
         let o = k.old[i];
         let already_moved = (k.scan_flags[i] & SCAN_MOVED) != 0;
         let cur = if capture || (o != NONE && !already_moved) {

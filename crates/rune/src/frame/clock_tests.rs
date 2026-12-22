@@ -189,7 +189,7 @@ fn one_presented_frame_is_one_runtime_pass() {
     let (trace, buffer) = rune_motion::MotionTrace::in_memory(&rune_motion::TraceHeader {
         launch: "frames".into(), width: 400.0, height: 50.0, hz: 60.0, scale: 1.0,
     });
-    rt.scene.set_trace(Some(trace));
+    rt.set_trace(Some(trace));
     clock.advance(&mut rt, start, false);
     rt.update(|s, _| s.a = 212.0);
     for k in 1..=3 { clock.advance(&mut rt, start + k * FRAME, false); }

@@ -260,6 +260,7 @@ impl RuntimeCore {
         }
         self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
         hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+        hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
         self.commit.sync_scene_gauge(&self.scene);
         pending_dirty
     }
@@ -424,6 +425,7 @@ impl RuntimeCore {
         let materialized_scroll = self.materialize_eager_scroll_culls();
         let wrapped_text = self.wrap_presented_text();
         hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+        hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
         let filled_text = hooks::paint::fill_text(self);
         self.project_shape_links();
         let mut non_text_fill = animating;
@@ -753,10 +755,7 @@ impl RuntimeCore {
             |i| {
                 !scene.exiting().is_empty()
                     && std::iter::successors(Some(i), |&p| tree.node(p).parent()).any(|p| {
-                        matches!(
-                            scene_access::phase_at(scene, p, tree.node(p).id),
-                            Some(PresencePhase::Exiting { .. })
-                        )
+                        scene_access::is_exiting_phase_at(scene, p, tree.node(p).id)
                     })
             },
         );

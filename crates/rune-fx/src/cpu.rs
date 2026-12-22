@@ -26,44 +26,130 @@ fn u01(n: u32) -> f32 {
     (pcg(n) >> 8) as f32 * (1.0 / 16777216.0)
 }
 #[inline]
-fn hcell(cx: i32, cy: i32, seed: u32) -> f32 {
-    (pcg((cx as u32) ^ pcg((cy as u32) ^ pcg(seed))) >> 8) as f32 * (1.0 / 16777216.0)
+fn hcell_seeded(cx: i32, cy: i32, seed_hash: u32) -> f32 {
+    (pcg((cx as u32) ^ pcg((cy as u32) ^ seed_hash)) >> 8) as f32 * (1.0 / 16777216.0)
 }
 #[inline]
-fn grad(cx: i32, cy: i32, seed: u32) -> (f32, f32) {
-    let (s, c) = (hcell(cx, cy, seed) * TAU).sin_cos();
+fn grad_seeded(cx: i32, cy: i32, seed_hash: u32) -> (f32, f32) {
+    let (s, c) = (hcell_seeded(cx, cy, seed_hash) * TAU).sin_cos();
     (c, s)
 }
 #[inline]
 fn fade(f: f32) -> f32 {
     f * f * f * (f * (f * 6.0 - 15.0) + 10.0)
 }
-/// Gradient noise, ~[-1, 1]; `per` > 0 makes it periodic in x.
-pub(crate) fn gnoise(x: f32, y: f32, per: i32, seed: u32) -> f32 {
-    if !x.is_finite() || !y.is_finite() {
-        return 0.0;
-    }
-    let (ix, iy) = (x.floor() as i32, y.floor() as i32);
-    let (fx, fy) = (x - x.floor(), y - y.floor());
-    let (x0, x1) = if per > 0 {
+#[inline]
+fn cell_x(ix: i32, per: i32) -> (i32, i32) {
+    if per > 0 {
         let a = ix.rem_euclid(per);
         (a, (a + 1) % per)
     } else {
         (ix, ix.wrapping_add(1))
-    };
-    let dot = |cx: i32, cy: i32, dx: f32, dy: f32| {
-        let g = grad(cx, cy, seed);
-        g.0 * dx + g.1 * dy
-    };
-    let iy1 = iy.wrapping_add(1);
-    let a = dot(x0, iy, fx, fy);
-    let b = dot(x1, iy, fx - 1.0, fy);
-    let c = dot(x0, iy1, fx, fy - 1.0);
-    let d = dot(x1, iy1, fx - 1.0, fy - 1.0);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CachedCell {
+    x0: i32,
+    x1: i32,
+    iy: i32,
+    g00: (f32, f32),
+    g10: (f32, f32),
+    g01: (f32, f32),
+    g11: (f32, f32),
+}
+
+#[inline]
+fn resolve_corner(prev: Option<CachedCell>, cx: i32, cy: i32, eval_grad: &mut impl FnMut(i32, i32) -> (f32, f32)) -> (f32, f32) {
+    if let Some(old) = prev {
+        if cy == old.iy {
+            if cx == old.x0 {
+                return old.g00;
+            }
+            if cx == old.x1 {
+                return old.g10;
+            }
+        } else if cy == old.iy.wrapping_add(1) {
+            if cx == old.x0 {
+                return old.g01;
+            }
+            if cx == old.x1 {
+                return old.g11;
+            }
+        }
+    }
+    eval_grad(cx, cy)
+}
+
+#[inline]
+fn interp_cell(cell: CachedCell, fx: f32, fy: f32) -> f32 {
+    let a = cell.g00.0 * fx + cell.g00.1 * fy;
+    let b = cell.g10.0 * (fx - 1.0) + cell.g10.1 * fy;
+    let c = cell.g01.0 * fx + cell.g01.1 * (fy - 1.0);
+    let d = cell.g11.0 * (fx - 1.0) + cell.g11.1 * (fy - 1.0);
     let (ux, uy) = (fade(fx), fade(fy));
     let ab = a + (b - a) * ux;
     let cd = c + (d - c) * ux;
     (ab + (cd - ab) * uy) * SQRT_2
+}
+
+/// One-cell gradient cache for sequential [`gnoise`] scans sharing a `seed`.
+///
+/// Reuses all four corner `sin_cos` gradients while `(x, y)` stays inside the same lattice cell
+/// and carries matching edge or corner gradients across adjacent crossings (including periodic `x`
+/// wraps), keeping outputs bit-identical to uncached [`gnoise`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GnoiseCell {
+    seed_hash: u32,
+    cached: Option<CachedCell>,
+}
+
+impl GnoiseCell {
+    /// Creates an empty gradient cache bound to `seed`.
+    #[inline]
+    pub(crate) fn new(seed: u32) -> Self {
+        Self { seed_hash: pcg(seed), cached: None }
+    }
+
+    /// Evaluates 2D gradient noise at `(x, y)` using the cached cell gradients.
+    #[inline]
+    pub(crate) fn sample(&mut self, x: f32, y: f32, per: i32) -> f32 {
+        let seed_hash = self.seed_hash;
+        self.sample_with_grad(x, y, per, |cx, cy| grad_seeded(cx, cy, seed_hash))
+    }
+
+    /// Evaluates 2D gradient noise at `(x, y)`, invoking `eval_grad` only for uncached corners.
+    #[inline]
+    pub(crate) fn sample_with_grad(&mut self, x: f32, y: f32, per: i32, mut eval_grad: impl FnMut(i32, i32) -> (f32, f32)) -> f32 {
+        if !x.is_finite() || !y.is_finite() {
+            return 0.0;
+        }
+        let (flx, fly) = (x.floor(), y.floor());
+        let (ix, iy) = (flx as i32, fly as i32);
+        let (fx, fy) = (x - flx, y - fly);
+        let (x0, x1) = cell_x(ix, per);
+        let prev = self.cached;
+        if let Some(old) = prev
+            && old.x0 == x0
+            && old.x1 == x1
+            && old.iy == iy
+        {
+            return interp_cell(old, fx, fy);
+        }
+        let iy1 = iy.wrapping_add(1);
+        let g00 = resolve_corner(prev, x0, iy, &mut eval_grad);
+        let g10 = if x1 == x0 { g00 } else { resolve_corner(prev, x1, iy, &mut eval_grad) };
+        let g01 = resolve_corner(prev, x0, iy1, &mut eval_grad);
+        let g11 = if x1 == x0 { g01 } else { resolve_corner(prev, x1, iy1, &mut eval_grad) };
+        let next = CachedCell { x0, x1, iy, g00, g10, g01, g11 };
+        self.cached = Some(next);
+        interp_cell(next, fx, fy)
+    }
+}
+
+/// Gradient noise, ~[-1, 1]; `per` > 0 makes it periodic in x.
+pub(crate) fn gnoise(x: f32, y: f32, per: i32, seed: u32) -> f32 {
+    GnoiseCell::new(seed).sample(x, y, per)
 }
 
 fn push_samples(data: &mut Vec<[f32; 4]>, v: &[f32]) {
@@ -270,16 +356,26 @@ pub(crate) fn aurora(p: &AuroraParams, rect: Rect, t: f32, seed: u32, data: &mut
     let scale = fin(p.scale, 1.0).max(1.0);
     let mut ys = [0.0f32; AURORA_SAMPLES];
     let mut ws = [0.0f32; AURORA_SAMPLES];
+    data.reserve(3 * 2 * AURORA_SAMPLES.div_ceil(4));
     for k in 0..3u32 {
         let fk = k as f32;
+        let base_seed = seed.wrapping_add(k);
+        let mut cells = [
+            GnoiseCell::new(base_seed),
+            GnoiseCell::new(base_seed.wrapping_add(131)),
+            GnoiseCell::new(base_seed.wrapping_add(262)),
+        ];
+        let tx = tt * (0.25 + 0.12 * fk);
+        let py0 = fk * 3.1 + tt * 0.07;
+        let y0 = 0.3 + 0.2 * fk;
         for i in 0..AURORA_SAMPLES {
             let x = rx + rw * i as f32 / (AURORA_SAMPLES - 1) as f32;
             let qx = x / scale;
             let mut s = 0.0;
             let mut a = 0.5;
-            let (mut px, mut py) = (qx * 0.55 + tt * (0.25 + 0.12 * fk), fk * 3.1 + tt * 0.07);
-            for o in 0..3u32 {
-                s += a * gnoise(px, py, 0, seed.wrapping_add(k).wrapping_add(o * 131));
+            let (mut px, mut py) = (qx * 0.55 + tx, py0);
+            for cell in &mut cells {
+                s += a * cell.sample(px, py, 0);
                 let (nx, ny) = (0.8 * px - 0.6 * py, 0.6 * px + 0.8 * py);
                 px = nx * 2.02;
                 py = ny * 2.02;
@@ -287,7 +383,7 @@ pub(crate) fn aurora(p: &AuroraParams, rect: Rect, t: f32, seed: u32, data: &mut
             }
             let wv = s / 0.875;
             ws[i] = wv;
-            ys[i] = 0.3 + 0.2 * fk + 0.22 * wv;
+            ys[i] = y0 + 0.22 * wv;
         }
         push_samples(data, &ys);
         push_samples(data, &ws);
@@ -419,3 +515,7 @@ pub(crate) fn blue_noise() -> &'static [[f32; 4]] {
         rank.chunks_exact(4).map(|c| [norm(c[0]), norm(c[1]), norm(c[2]), norm(c[3])]).collect()
     })
 }
+
+#[cfg(test)]
+#[path = "cpu_fast_tests.rs"]
+mod fast_tests;

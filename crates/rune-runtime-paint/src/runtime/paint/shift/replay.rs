@@ -57,8 +57,8 @@ fn shifted_cold_remap_miss(h: &mut Inh, old_cold: u32, parent_idx: Option<usize>
 
 #[cold]
 #[inline(never)]
-fn shift_drawn_slow(old: [f32; 4], h: &Inh, plan: &ShiftPlan, (s, pow2): (f32, bool), scene: &rune_motion::Scene, node: &Node, (local_h, row_h): (f32, f32)) -> [f32; 4] {
-    shift_drawn(old, h, plan, s, pow2, (scene, node, local_h, row_h))
+fn shift_drawn_slow(old: [f32; 4], h: &Inh, plan: &ShiftPlan, (s, pow2): (f32, bool), sctx: scene_access::SceneReadCtx<'_>, node: &Node, (local_h, row_h): (f32, f32)) -> [f32; 4] {
+    shift_drawn(old, h, plan, s, pow2, (sctx, node, local_h, row_h))
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
@@ -433,7 +433,7 @@ fn remap_kept_inh_cold_with_parent(
             [nx, ny, old_d[2], old_d[3]]
         } else {
             let row_h = paint.row_h.get(idx).copied().unwrap_or(-1.0);
-            shift_drawn_slow(old_d, &h, plan, (s, pow2), scene, tree.node(idx), (geom.h(tree.node(idx)), row_h))
+            shift_drawn_slow(old_d, &h, plan, (s, pow2), scene_access::SceneReadCtx::from_geom(tree, geom, scene), tree.node(idx), (geom.h(tree.node(idx)), row_h))
         };
         paint.drawn[idx] = new_drawn;
 
@@ -594,7 +594,7 @@ fn remap_kept_inh_cold_with_parent(
         {
             return None;
         }
-        let [mut y0, mut y1] = presented_y_edges(scene, n, tree.geom(&rt.commit.layout).h(n), h.dy, paint.row_h_at(idx), h.snap_off(), s)?;
+        let [mut y0, mut y1] = presented_y_edges(scene_access::SceneReadCtx::new(tree, &rt.commit.layout, scene), n, tree.geom(&rt.commit.layout).h(n), h.dy, paint.row_h_at(idx), h.snap_off(), s)?;
         if group_hidden {
             let gr = match n.parent() {
                 Some(p) if idx == i || (multi_sib && Some(p) == root_parent) => plan.outer_group_rect,
@@ -649,13 +649,13 @@ fn remap_kept_inh_cold_with_parent(
 }
 
 #[inline(always)]
-fn presented_y_edges(scene: &rune_motion::Scene, n: &Node, local_h: f32, dy: f32, row_h: f32, snap_off: bool, s: f32) -> Option<[f32; 2]> {
-    let rect = if snap_off { scene_access::exact_rect(scene, n.id).or_else(|| scene_access::presented(scene, n.id).map(|p| p.rect))? } else { scene_access::presented(scene, n.id)?.rect };
+fn presented_y_edges(sctx: scene_access::SceneReadCtx<'_>, n: &Node, local_h: f32, dy: f32, row_h: f32, snap_off: bool, s: f32) -> Option<[f32; 2]> {
+    let rect = if snap_off { scene_access::exact_rect(sctx, n.id).or_else(|| scene_access::presented(sctx, n.id).map(|p| p.rect))? } else { scene_access::presented(sctx, n.id)?.rect };
     let mut raw_edges = rect.edges();
     raw_edges[1] += dy;
     raw_edges[3] += dy;
     if row_h >= 0.0 { raw_edges[3] = raw_edges[1] + row_h; }
-    let size_frac = crate::runtime::paint::build::pose::size_frac(scene, n);
+    let size_frac = crate::runtime::paint::build::pose::size_frac(sctx.scene, n);
     if size_frac[1].is_some() { raw_edges = crate::runtime::paint::build::pose::apply_size_frac(raw_edges, n.vis.origin, size_frac); }
     if !snap_off {
         let target = grid(local_h * size_frac[1].unwrap_or(1.0), s);
@@ -671,10 +671,10 @@ fn presented_y_edges(scene: &rune_motion::Scene, n: &Node, local_h: f32, dy: f32
     plan: &ShiftPlan,
     s: f32,
     pow2: bool,
-    (scene, n, local_h, row_h): (&rune_motion::Scene, &Node, f32, f32),
+    (sctx, n, local_h, row_h): (scene_access::SceneReadCtx<'_>, &Node, f32, f32),
 ) -> [f32; 4] {
     if h.snap_off() {
-        if let Some(exact) = scene_access::exact_rect(scene, n.id) {
+        if let Some(exact) = scene_access::exact_rect(sctx, n.id) {
             let mut raw = exact.edges();
             (raw[0], raw[2], raw[1], raw[3]) = (raw[0] + h.dx, raw[2] + h.dx, raw[1] + h.dy, raw[3] + h.dy);
             if row_h >= 0.0 { raw[3] = raw[1] + row_h; }
@@ -685,7 +685,7 @@ fn presented_y_edges(scene: &rune_motion::Scene, n: &Node, local_h: f32, dy: f32
         return [if plan.ddx == 0.0 { old[0] } else { old[0] + plan.ddx }, if plan.ddy == 0.0 { old[1] } else { old[1] + plan.ddy }, old[2], old[3]];
     }
     let nx = if plan.ddx == 0.0 { old[0] } else if pow2 { old[0] + plan.ddx } else { grid(old[0] + plan.ddx, s) };
-    if plan.recompute_drawn_y && let Some([e1, e3]) = presented_y_edges(scene, n, local_h, h.dy, row_h, false, s) {
+    if plan.recompute_drawn_y && let Some([e1, e3]) = presented_y_edges(sctx, n, local_h, h.dy, row_h, false, s) {
         let y0 = grid(e1, s) * s;
         let y1 = (grid(e3, s) * s).max(y0);
         return [nx, y0 / s, old[2], (y1 - y0) / s];

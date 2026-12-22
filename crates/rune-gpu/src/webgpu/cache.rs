@@ -8,6 +8,8 @@
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use core::cell::{OnceCell, RefCell};
+use core::hash::BuildHasher;
+use std::collections::hash_map::RandomState;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use wasm_bindgen::JsValue;
 
@@ -274,18 +276,147 @@ pub(crate) const fn error_filter_atom(filter: ErrorFilter) -> Atom {
     }
 }
 
-/// Fixed-capacity FIFO cache for short strings (`<= MAX_STR_CACHE_BYTES` bytes, `<= 8 KiB` total).
-///
-/// Strings longer than [`MAX_STR_CACHE_BYTES`] bypass the cache entirely without evicting any
-/// resident entry. Generic over `V` so the eviction and size-cap policy is unit-tested natively.
-pub(crate) struct BoundedStrCache<V> {
-    entries: Vec<(Box<str>, V)>,
+/// Power-of-two bucket count (`2 * MAX_STR_CACHE_ENTRIES`, load `<= 0.50`, no tombstones).
+const STR_CACHE_BUCKETS: usize = MAX_STR_CACHE_ENTRIES * 2;
+const STR_CACHE_BUCKET_MASK: usize = STR_CACHE_BUCKETS - 1;
+const STR_CACHE_EMPTY: u8 = u8::MAX;
+const STR_CACHE_SLAB_BYTES: usize = MAX_STR_CACHE_ENTRIES * MAX_STR_CACHE_BYTES;
+const _: () = assert!(
+    STR_CACHE_BUCKETS.is_power_of_two() && STR_CACHE_BUCKETS > MAX_STR_CACHE_ENTRIES
+        && MAX_STR_CACHE_ENTRIES < STR_CACHE_EMPTY as usize && MAX_STR_CACHE_BYTES <= u8::MAX as usize
+);
+
+struct CacheStorage<V> {
+    buckets: [u8; STR_CACHE_BUCKETS],
+    key_slab: Box<[u8]>,
+    key_lens: [u8; MAX_STR_CACHE_ENTRIES],
+    key_hashes: [u64; MAX_STR_CACHE_ENTRIES],
+    values: Vec<V>,
     next_evict: usize,
+    hasher: RandomState,
+}
+
+impl<V> CacheStorage<V> {
+    #[cold]
+    #[inline(never)]
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            buckets: [STR_CACHE_EMPTY; STR_CACHE_BUCKETS],
+            key_slab: vec![0u8; STR_CACHE_SLAB_BYTES].into_boxed_slice(),
+            key_lens: [0; MAX_STR_CACHE_ENTRIES],
+            key_hashes: [0; MAX_STR_CACHE_ENTRIES],
+            values: Vec::with_capacity(MAX_STR_CACHE_ENTRIES),
+            next_evict: 0,
+            hasher: RandomState::new(),
+        })
+    }
+
+    #[inline]
+    fn hash_bytes(&self, bytes: &[u8]) -> u64 {
+        BuildHasher::hash_one(&self.hasher, bytes)
+    }
+
+    #[inline]
+    fn find_slot(&self, bytes: &[u8], hash: u64) -> Option<usize> {
+        let mut idx = (hash as usize) & STR_CACHE_BUCKET_MASK;
+        for _ in 0..STR_CACHE_BUCKETS {
+            let entry = self.buckets[idx];
+            if entry == STR_CACHE_EMPTY {
+                return None;
+            }
+            let slot = usize::from(entry);
+            let start = slot * MAX_STR_CACHE_BYTES;
+            let end = start + usize::from(self.key_lens[slot]);
+            if self.key_hashes[slot] == hash && &self.key_slab[start..end] == bytes {
+                return Some(slot);
+            }
+            idx = (idx + 1) & STR_CACHE_BUCKET_MASK;
+        }
+        None
+    }
+
+    fn insert_bucket(&mut self, slot: usize, hash: u64) {
+        let mut idx = (hash as usize) & STR_CACHE_BUCKET_MASK;
+        for _ in 0..STR_CACHE_BUCKETS {
+            if self.buckets[idx] == STR_CACHE_EMPTY {
+                self.buckets[idx] = slot as u8;
+                return;
+            }
+            idx = (idx + 1) & STR_CACHE_BUCKET_MASK;
+        }
+        debug_assert!(false, "BoundedStrCache bucket table exceeded half load factor");
+    }
+
+    fn remove_bucket(&mut self, slot: usize, old_hash: u64) {
+        let target = slot as u8;
+        let mut hole = (old_hash as usize) & STR_CACHE_BUCKET_MASK;
+        for _ in 0..STR_CACHE_BUCKETS {
+            let entry = self.buckets[hole];
+            if entry == target || entry == STR_CACHE_EMPTY {
+                break;
+            }
+            hole = (hole + 1) & STR_CACHE_BUCKET_MASK;
+        }
+        if self.buckets[hole] != target {
+            debug_assert!(false, "BoundedStrCache evicted slot missing from bucket table");
+            return;
+        }
+        // Backward-shift deletion keeps probe chains contiguous without tombstones.
+        let mut cur = (hole + 1) & STR_CACHE_BUCKET_MASK;
+        for _ in 0..STR_CACHE_BUCKETS {
+            let entry = self.buckets[cur];
+            if entry == STR_CACHE_EMPTY {
+                break;
+            }
+            let ideal = (self.key_hashes[usize::from(entry)] as usize) & STR_CACHE_BUCKET_MASK;
+            if (cur.wrapping_sub(ideal) & STR_CACHE_BUCKET_MASK)
+                >= (cur.wrapping_sub(hole) & STR_CACHE_BUCKET_MASK)
+            {
+                self.buckets[hole] = entry;
+                hole = cur;
+            }
+            cur = (cur + 1) & STR_CACHE_BUCKET_MASK;
+        }
+        self.buckets[hole] = STR_CACHE_EMPTY;
+    }
+
+    fn insert_with_hash(&mut self, bytes: &[u8], hash: u64, val: V) -> usize {
+        let growing = self.values.len() < MAX_STR_CACHE_ENTRIES;
+        let slot = if growing {
+            self.values.len()
+        } else {
+            let slot = self.next_evict;
+            self.next_evict = (slot + 1) % MAX_STR_CACHE_ENTRIES;
+            let old_hash = self.key_hashes[slot];
+            self.remove_bucket(slot, old_hash);
+            slot
+        };
+        let start = slot * MAX_STR_CACHE_BYTES;
+        self.key_slab[start..start + bytes.len()].copy_from_slice(bytes);
+        self.key_lens[slot] = bytes.len() as u8;
+        self.key_hashes[slot] = hash;
+        if growing {
+            self.values.push(val);
+            self.insert_bucket(slot, hash);
+        } else {
+            self.insert_bucket(slot, hash);
+            self.values[slot] = val;
+        }
+        slot
+    }
+}
+
+/// Fixed-capacity FIFO cache for short strings (`<= MAX_STR_CACHE_BYTES` bytes, `<= 8 KiB` total).
+/// Lazily allocates a flat 8 KiB key slab and a 256-bucket SipHash-1-3 (`RandomState`) table with
+/// tombstone-free backward-shift deletion on first eligible insert (`const fn new()` holds `None`).
+/// Longer strings bypass the cache without evicting resident entries; generic over `V` for tests.
+pub(crate) struct BoundedStrCache<V> {
+    storage: Option<Box<CacheStorage<V>>>,
 }
 
 impl<V> BoundedStrCache<V> {
     pub(crate) const fn new() -> Self {
-        Self { entries: Vec::new(), next_evict: 0 }
+        Self { storage: None }
     }
 
     pub(crate) fn with_or_insert<R>(
@@ -294,39 +425,49 @@ impl<V> BoundedStrCache<V> {
         make: impl FnOnce(&str) -> V,
         f: impl FnOnce(&V) -> R,
     ) -> R {
-        if s.len() > MAX_STR_CACHE_BYTES {
+        let bytes = s.as_bytes();
+        if bytes.len() > MAX_STR_CACHE_BYTES {
             let transient = make(s);
             return f(&transient);
         }
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k.as_ref() == s) {
-            return f(&self.entries[pos].1);
+        if let Some(storage) = self.storage.as_mut() {
+            let hash = storage.hash_bytes(bytes);
+            if let Some(slot) = storage.find_slot(bytes, hash) {
+                return f(&storage.values[slot]);
+            }
+            let val = make(s);
+            let slot = storage.insert_with_hash(bytes, hash, val);
+            return f(&storage.values[slot]);
         }
         let val = make(s);
-        let idx = if self.entries.len() < MAX_STR_CACHE_ENTRIES {
-            self.entries.push((s.into(), val));
-            self.entries.len() - 1
-        } else {
-            let slot = self.next_evict;
-            self.next_evict = (slot + 1) % MAX_STR_CACHE_ENTRIES;
-            self.entries[slot] = (s.into(), val);
-            slot
-        };
-        f(&self.entries[idx].1)
+        let storage = self.storage.insert(CacheStorage::new());
+        let hash = storage.hash_bytes(bytes);
+        let slot = storage.insert_with_hash(bytes, hash, val);
+        f(&storage.values[slot])
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        self.storage.as_ref().map_or(0, |storage| storage.values.len())
     }
 
     #[cfg(test)]
     pub(crate) fn total_key_bytes(&self) -> usize {
-        self.entries.iter().map(|(k, _)| k.len()).sum()
+        self.storage.as_ref().map_or(0, |s| {
+            s.key_lens[..s.values.len()].iter().map(|&len| usize::from(len)).sum()
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn contains(&self, s: &str) -> bool {
-        self.entries.iter().any(|(k, _)| k.as_ref() == s)
+        let bytes = s.as_bytes();
+        if bytes.len() > MAX_STR_CACHE_BYTES {
+            return false;
+        }
+        self.storage.as_ref().is_some_and(|storage| {
+            let hash = storage.hash_bytes(bytes);
+            storage.find_slot(bytes, hash).is_some()
+        })
     }
 }
 
@@ -365,3 +506,7 @@ pub(crate) fn with_fresh_str<R>(s: &str, f: impl FnOnce(&JsValue) -> R) -> R {
     let val = JsValue::from_str(s);
     f(&val)
 }
+
+#[cfg(test)]
+#[path = "cache_fast_tests.rs"]
+mod fast_tests;

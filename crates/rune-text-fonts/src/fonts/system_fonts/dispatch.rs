@@ -87,19 +87,15 @@ pub fn symbol_query_names(skip_slot_prefix: bool) -> &'static [&'static str] {
     SYMBOL_FAMILIES
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 fn push_unique_paths(out: &mut Vec<PathBuf>, paths: impl IntoIterator<Item = PathBuf>) {
-    for path in paths {
-        if !out.contains(&path) { out.push(path); }
-    }
+    for path in paths { if !out.contains(&path) { out.push(path); } }
 }
 
 /// Resolves fallback font files for `SCRIPT_FONTS[index]`, falling back to built-in Windows
 /// families if DirectWrite yields no local file even after neutral-locale retries.
-pub fn script_fallback_paths(
-    #[cfg_attr(not(windows), allow(unused_variables))] index: usize,
-    ch: char,
-    locale: Option<&str>,
-) -> Vec<PathBuf> {
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
+pub fn script_fallback_paths(#[cfg_attr(not(windows), allow(unused_variables))] index: usize, ch: char, locale: Option<&str>) -> Vec<PathBuf> {
     let files: Vec<_> = super::platform::fallback_family_files(&[ch], locale)
         .into_iter()
         .take(16)
@@ -118,6 +114,7 @@ pub fn script_fallback_paths(
 
 /// Resolves the platform's system monospace font files: optional preferred `(family, files)`
 /// (Linux fontconfig `monospace`) plus deduplicated fallback paths.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 pub fn collect_system_mono_paths() -> (Option<(String, Vec<PathBuf>)>, Vec<PathBuf>) {
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     let preferred = super::fontconfig::monospace();
@@ -224,43 +221,43 @@ impl FontState {
 
     fn resolve_three_tier_with_unresolved<A, T>(
         &mut self,
-        slot: Option<FallbackSlot>,
-        arg: A,
+        #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))), allow(unused_variables))] slot: Option<FallbackSlot>,
+        #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))), allow(unused_variables))] arg: A,
         cached: Option<T>,
-        unresolved: bool,
+        #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))), allow(unused_variables))] unresolved: bool,
         #[cfg(not(target_arch = "wasm32"))] make_job: impl FnOnce(&mut Self, A) -> FallbackJob,
-        sync_load: impl FnOnce(A) -> T,
+        #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))), allow(unused_variables))] sync_load: impl FnOnce(A) -> T,
         apply: impl FnOnce(&mut Self, T) -> bool,
     ) -> bool {
         if let Some(data) = cached {
             self.with_shape_invalidation(|ts| apply(ts, data));
             return true;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(should_enqueue) = self.begin_async(slot) {
-            if should_enqueue {
-                let job = make_job(self, arg);
-                let script_rollback = match &job {
-                    FallbackJob::Script { index, also_mono_scripts, .. } => Some((*index, *also_mono_scripts)),
-                    _ => None,
-                };
-                if !self.fallbacks.async_load.enqueue_with_unresolved(job, unresolved) {
-                    if let Some(s) = slot { self.fallbacks.async_load.clear_pending(s); }
-                    if let Some((index, also_mono)) = script_rollback {
-                        self.fallbacks.async_load.clear_script_pending(index);
-                        if also_mono { self.fallbacks.async_load.clear_pending(FallbackSlot::MonoScripts); }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))] { false }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(should_enqueue) = self.begin_async(slot) {
+                if should_enqueue {
+                    let job = make_job(self, arg);
+                    let script_rollback = match &job {
+                        FallbackJob::Script { index, also_mono_scripts, .. } => Some((*index, *also_mono_scripts)),
+                        _ => None,
+                    };
+                    if !self.fallbacks.async_load.enqueue_with_unresolved(job, unresolved) {
+                        if let Some(s) = slot { self.fallbacks.async_load.clear_pending(s); }
+                        if let Some((index, also_mono)) = script_rollback {
+                            self.fallbacks.async_load.clear_script_pending(index);
+                            if also_mono { self.fallbacks.async_load.clear_pending(FallbackSlot::MonoScripts); }
+                        }
                     }
                 }
+                return false;
             }
-            return false;
+            #[cfg(target_arch = "wasm32")]
+            let _ = (slot, unresolved);
+            self.with_shape_invalidation(|ts| { let data = sync_load(arg); apply(ts, data) });
+            true
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = (slot, unresolved);
-        self.with_shape_invalidation(|ts| {
-            let data = sync_load(arg);
-            apply(ts, data)
-        });
-        true
     }
 
     pub fn finish_script(&mut self, index: usize, source: FontSource, mono: Option<FontSource>) -> bool {
@@ -417,12 +414,13 @@ impl FontState {
                     also_mono_scripts: needs_mono && ts.fallbacks.async_load.mark_pending(FallbackSlot::MonoScripts),
                 }
             },
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
             |()| {
                 // The whole family, so a medium label takes its Semibold and a heading its Bold.
                 let files = script_fallback_paths(index, ch, locale);
-                let mono = needs_mono.then(|| FontSource::Paths(super::platform::family_files(fallback::MONO_SCRIPT_FAMILIES)));
-                (FontSource::Paths(files), mono)
+                (FontSource::Paths(files), needs_mono.then(|| FontSource::Paths(super::platform::family_files(fallback::MONO_SCRIPT_FAMILIES))))
             },
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))] |()| (FontSource::Preloaded(Vec::new()), None),
             |ts, (src, mono)| ts.finish_script(index, src, mono),
         );
     }
@@ -488,10 +486,10 @@ impl FontState {
     }
 
     #[cfg(not(windows))]
-    pub fn load_symbol_families_maybe_async(&mut self, emoji_wanted: bool) -> bool {
+    pub fn load_symbol_families_maybe_async(&mut self, #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))), allow(unused_variables))] emoji_wanted: bool) -> bool {
         if self.fallbacks.symbols { return true; }
         if self.is_slot_pending(FallbackSlot::Symbols) {
-            if emoji_wanted { self.fallbacks.async_load.emoji_wanted_with_symbols = true; }
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] if emoji_wanted { self.fallbacks.async_load.emoji_wanted_with_symbols = true; }
             return false;
         }
         let query_names = symbol_query_names(self.fallbacks.slot_fallback);
@@ -674,7 +672,7 @@ impl FontState {
             |()| Err(()),
             |ts, plan| match plan {
                 Ok((preferred, entries)) => ts.finish_system_mono_preloaded(preferred, entries),
-                Err(()) => {
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] Err(()) => {
                     let _fallback = rune_text_types::profile::TextStageScope::enter(rune_text_types::profile::TextStage::SystemFallback);
                     let (preferred, fallback_paths) = collect_system_mono_paths();
                     let mut names = Vec::new();
@@ -693,6 +691,7 @@ impl FontState {
                     ts.load_font_files(fallback_paths);
                     ts.finalize_system_mono(names)
                 }
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))] Err(()) => false,
             },
         ) {
             // While `FallbackJob::SystemMono` loads bold/italic/fallback monospace faces off-thread,
@@ -760,21 +759,21 @@ impl FontState {
                 changed |= self.finish_installed_family(&name, FontSource::Preloaded(entries)).1;
                 continue;
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            if self.ensure_async_enabled() {
-                #[cfg(any(windows, test, feature = "test-hooks"))]
-                if !skip_cache && !emoji_mode {
-                    changed |= self.try_sync_windows_installed_primary(&name);
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] {
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.ensure_async_enabled() {
+                    #[cfg(any(windows, test, feature = "test-hooks"))]
+                    if !skip_cache && !emoji_mode { changed |= self.try_sync_windows_installed_primary(&name); }
+                    let lower = crate::fonts::aliases::to_lowercase_owned(&name);
+                    if self.fallbacks.async_load.enqueue(FallbackJob::InstalledFamily { name }) {
+                        self.pending_installed.insert(lower);
+                        any_pending = true;
+                    }
+                    continue;
                 }
-                let lower = crate::fonts::aliases::to_lowercase_owned(&name);
-                if self.fallbacks.async_load.enqueue(FallbackJob::InstalledFamily { name }) {
-                    self.pending_installed.insert(lower);
-                    any_pending = true;
-                }
-                continue;
+                let files = super::installed_family_files(&name);
+                changed |= self.finish_installed_family(&name, FontSource::Paths(files)).1;
             }
-            let files = super::installed_family_files(&name);
-            changed |= self.finish_installed_family(&name, FontSource::Paths(files)).1;
         }
         if !emoji_mode && !skipped_deferred && !any_pending && self.installed_lists.len() < 512 {
             self.installed_lists.insert(list.to_owned());
@@ -785,3 +784,7 @@ impl FontState {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "dispatch_fast_tests.rs"]
+mod dispatch_fast_tests;

@@ -607,3 +607,124 @@ fn paint_at_scale_handles_sparse_slots_after_prune_exited() {
     let scaled = rt.paint_at_scale(2.0).expect("paint_at_scale across sparse hole");
     assert_eq!(scaled.instances.len(), live_instances);
 }
+
+#[test]
+fn compact_trim_at_rest_invalidates_active_opacity_cycle_and_remaps_pixel_probes() {
+    use crate::runtime::commit::compact::CompactMode;
+    use rune_runtime_paint::runtime::paint_probe::PaintProbeCoreExt as _;
+
+    #[derive(Clone, Copy)]
+    struct State {
+        bulk: usize,
+        keep: usize,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().size(200.0, 200.0);
+        for i in 0..s.bulk {
+            root = root.child(
+                el().key(format!("bulk-{i}"))
+                    .absolute(0.0, 500.0)
+                    .size(1.0, 1.0)
+                    .transition(Transition::none()),
+            );
+        }
+        for i in 0..s.keep {
+            root = root.child(
+                el().key(format!("keep-{i}"))
+                    .absolute(0.0, 500.0)
+                    .size(1.0, 1.0)
+                    .transition(Transition::none()),
+            );
+        }
+        root.child(
+            el().key("dot")
+                .absolute(10.0, 10.0)
+                .size(10.0, 10.0)
+                .fill(Color::WHITE)
+                .a11y_hidden()
+                .transition(Transition::none())
+                .cycle(crate::Cycle {
+                    period: 1.0,
+                    phase: 0.0,
+                    stops: &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)],
+                    still: 0.5,
+                    fps: crate::Cycle::DISPLAY_RATE,
+                }),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        State { bulk: 180, keep: 220 },
+        view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.wall_start = Some(crate::time::now());
+    rt.core_mut().enable_paint_rank();
+    assert!(rt.frame(0.0));
+    rt.core_mut()
+        .loop_step(1.0 / 60.0)
+        .unwrap_or_else(|why| panic!("cycle should step before trim: {why}"));
+
+    let cap = rt.core().commit.layout.storage_stats().slot_capacity;
+    let target_resident = (cap * 5) / 12;
+    assert!(
+        cap > target_resident * 2 && cap < target_resident * 3,
+        "expected {cap} inside (2*{target_resident}, 3*{target_resident})"
+    );
+    let target_keep = target_resident - 2; // root + dot
+    assert!(target_keep <= 220 && target_keep >= 1);
+
+    rt.update(|s, tx| {
+        s.bulk = 0;
+        s.keep = target_keep;
+        tx.instant();
+    });
+    assert!(rt.frame(1.0 / 60.0));
+
+    let dot_before = rt
+        .core()
+        .tree
+        .find_slot(|n| n.key.as_deref() == Some("dot"))
+        .expect("dot slot");
+    let dot_id = rt.core().tree.node(dot_before).id;
+    let dot_path = rt.core().tree.node(dot_before).path.as_str().to_owned();
+    assert!(rt.core().commit.layout.needs_compact_at_rest());
+    assert!(!rt.core().commit.layout.needs_compact());
+    rt.core_mut()
+        .loop_step(1.0 / 60.0)
+        .unwrap_or_else(|why| panic!("cycle should step right before TrimAtRest: {why}"));
+    let probe_before = rt
+        .core()
+        .paints()
+        .get(&(dot_path.clone(), false))
+        .and_then(|p| p.exact_px);
+    assert!(probe_before.is_some(), "expected pixel probe recorded for dot before TrimAtRest");
+
+    rt.core_mut().compact_layout_and_tree(CompactMode::TrimAtRest);
+
+    let new_cap = rt.core().tree.slot_cap();
+    let dot_after = rt.core().tree.slot_of_id(dot_id).expect("dot slot after TrimAtRest");
+    assert!(
+        dot_after < dot_before && dot_before >= new_cap,
+        "old dot slot {dot_before} must be OOB after compacting to {new_cap} (new={dot_after})"
+    );
+    let probe_after = rt
+        .core()
+        .paints()
+        .get(&(dot_path, false))
+        .and_then(|p| p.exact_px);
+    assert_eq!(probe_after, probe_before, "pixel probe must follow compacted dot slot");
+
+    assert!(
+        rt.core_mut().loop_step(1.0 / 60.0).is_err(),
+        "loop_step must refuse after TrimAtRest invalidates cycle slots"
+    );
+
+    assert!(rt.frame(1.0 / 60.0));
+    rt.core_mut()
+        .loop_step(1.0 / 60.0)
+        .unwrap_or_else(|why| panic!("cycle should resume after rebuild: {why}"));
+    assert!(!rt.core().instances.is_empty());
+}

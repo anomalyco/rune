@@ -52,6 +52,7 @@ impl FontState {
     }
 
     pub fn record_system_cjk_ids(&mut self, added: Vec<FamilyId>) -> bool {
+        if added.is_empty() { return false; }
         for &id in &added {
             if !self.fallbacks.system_cjk.contains(&id) {
                 self.fallbacks.system_cjk.push(id);
@@ -195,7 +196,7 @@ const _: () = assert!(std::mem::size_of::<FallbackJob>() <= 48);
 
 pub type PreloadedFont = (PathBuf, Blob);
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub struct CjkResult {
     pub entries: Vec<PreloadedFont>,
     #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
@@ -204,7 +205,7 @@ pub struct CjkResult {
     pub msyh_weights: super::windows_fast_path::MsyhWeights,
 }
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub struct MissingCharsResult {
     pub entries: Vec<PreloadedFont>,
     #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
@@ -217,7 +218,7 @@ pub struct MissingCharsResult {
     pub windows_segoe_styles: super::windows_fast_path::SegoeStyles,
 }
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub enum FallbackResult {
     #[cfg(not(windows))]
     Symbols {
@@ -240,6 +241,9 @@ pub enum FallbackResult {
     SlotFallback { entries: Vec<PreloadedFont> },
     InstalledFamily { name: String, entries: Vec<PreloadedFont> },
 }
+/// Uninhabited browser `wasm32` stub so untouched `pending::Inbox` compiles without payload variants.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))]
+pub enum FallbackResult {}
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<FallbackResult>() <= 56);
@@ -247,18 +251,17 @@ const _: () = assert!(std::mem::size_of::<FallbackResult>() <= 56);
 /// Per-`TextSystem` state for non-blocking background system fallback loading.
 #[derive(Default)]
 pub struct AsyncFallbacks {
-    waker: Option<AsyncWaker>,
-    pub inbox: Option<Arc<Inbox>>,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] waker: Option<AsyncWaker>,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] pub inbox: Option<Arc<Inbox>>,
     /// One load state per [`FallbackSlot`], in its order.
     slots: [SlotLoadState; FallbackSlot::COUNT],
     /// Bit `i` is set while an async `FallbackJob::Script` for `SCRIPT_FONTS[i]` is in flight.
-    scripts_pending: u64,
-    pending_jobs: usize,
-    unresolved_jobs: usize,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] scripts_pending: u64,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] pending_jobs: usize,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] unresolved_jobs: usize,
     #[cfg(not(target_arch = "wasm32"))] promotable: Vec<(PendingJobKey, Weak<AtomicBool>)>,
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))] deferred_promotable: Vec<(PendingJobKey, Arc<AtomicBool>)>,
-    #[cfg(not(windows))]
-    #[cfg_attr(target_vendor = "apple", allow(dead_code))]
+    #[cfg(not(windows))] #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] #[cfg_attr(target_vendor = "apple", allow(dead_code))]
     pub emoji_wanted_with_symbols: bool,
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     pub fail_enqueue: bool,
@@ -267,11 +270,8 @@ pub struct AsyncFallbacks {
 }
 
 impl AsyncFallbacks {
-    pub fn set_waker(&mut self, waker: Option<AsyncWaker>) {
-        if waker.is_some() && self.inbox.is_none() {
-            self.inbox = Some(Arc::new(Inbox::new()));
-        }
-        self.waker = waker;
+    pub fn set_waker(&mut self, #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))), allow(unused_variables))] waker: Option<AsyncWaker>) {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] { if waker.is_some() && self.inbox.is_none() { self.inbox = Some(Arc::new(Inbox::new())); } self.waker = waker; }
     }
 
     #[inline]
@@ -282,24 +282,27 @@ impl AsyncFallbacks {
         { self.waker.is_some() }
     }
 
-    #[inline]
-    pub fn is_ready(&self) -> bool {
-        self.inbox.as_ref().is_some_and(|inbox| inbox.is_ready())
+    #[inline] pub fn is_ready(&self) -> bool {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] { self.inbox.as_ref().is_some_and(|inbox| inbox.is_ready()) }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))] { Inbox::new().is_ready() } // ZST `#[inline]` stub returning `false`
     }
 
     pub fn drain_ready(&mut self) -> Vec<FallbackResult> {
-        let (results, drained_unresolved) = self.inbox.as_deref().map_or_else(|| (Vec::new(), 0), Inbox::drain);
-        if !results.is_empty() {
-            self.pending_jobs = self.pending_jobs.saturating_sub(results.len());
-            self.unresolved_jobs = self.unresolved_jobs.saturating_sub(drained_unresolved);
-            #[cfg(not(target_arch = "wasm32"))] self.promotable.retain(|(_, w)| w.strong_count() > 0);
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))] { Inbox::new().drain().0 } // ZST `#[inline]` stub returning `Vec::new()`
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] {
+            let (results, drained_unresolved) = self.inbox.as_deref().map_or_else(|| (Vec::new(), 0), Inbox::drain);
+            if !results.is_empty() {
+                self.pending_jobs = self.pending_jobs.saturating_sub(results.len());
+                self.unresolved_jobs = self.unresolved_jobs.saturating_sub(drained_unresolved);
+                #[cfg(not(target_arch = "wasm32"))] self.promotable.retain(|(_, w)| w.strong_count() > 0);
+            }
+            results
         }
-        results
     }
 
-    #[inline] pub fn pending_jobs(&self) -> usize { self.pending_jobs }
-    #[inline] pub fn unresolved_jobs(&self) -> usize { self.unresolved_jobs }
-    #[inline] pub fn has_unresolved_pending(&self) -> bool { self.unresolved_jobs > 0 }
+    #[inline] pub fn pending_jobs(&self) -> usize { #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] { self.pending_jobs } #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))] { 0 } }
+    #[inline] pub fn unresolved_jobs(&self) -> usize { #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] { self.unresolved_jobs } #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))] { 0 } }
+    #[inline] pub fn has_unresolved_pending(&self) -> bool { self.unresolved_jobs() > 0 }
 
     #[inline]
     pub fn has_unpromoted(&self, #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] key: PendingJobKey) -> bool {
@@ -333,22 +336,20 @@ impl AsyncFallbacks {
     }
 
     /// Whether an async job for `SCRIPT_FONTS[index]` is currently in flight.
-    #[inline]
-    pub fn is_script_pending(&self, index: usize) -> bool {
-        index < 64 && (self.scripts_pending & (1u64 << index)) != 0
+    #[inline] pub fn is_script_pending(&self, #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))), allow(unused_variables))] index: usize) -> bool {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] { index < 64 && (self.scripts_pending & (1u64 << index)) != 0 }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))] { false }
     }
 
     /// Marks `SCRIPT_FONTS[index]` as having an async load in flight.
-    #[inline]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn mark_script_pending(&mut self, index: usize) {
-        if index < 64 { self.scripts_pending |= 1u64 << index; }
+    #[inline] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn mark_script_pending(&mut self, #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))), allow(unused_variables))] index: usize) {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] if index < 64 { self.scripts_pending |= 1u64 << index; }
     }
 
     /// Clears the in-flight bit for `SCRIPT_FONTS[index]` once its result arrives.
-    #[inline]
-    pub fn clear_script_pending(&mut self, index: usize) {
-        if index < 64 { self.scripts_pending &= !(1u64 << index); }
+    #[inline] pub fn clear_script_pending(&mut self, #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))), allow(unused_variables))] index: usize) {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] if index < 64 { self.scripts_pending &= !(1u64 << index); }
     }
 
     /// Marks `slot` pending unless already in flight or done; true when it moved out of `Idle`.
@@ -368,6 +369,7 @@ impl AsyncFallbacks {
 
     /// Clears pending slot/script/Windows fast-path bits for a drained notification skipped while
     /// system fonts are disabled, so no request stays stuck pending after re-enable.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
     pub fn clear_pending_result(
         &mut self,
         result: &FallbackResult,
@@ -415,8 +417,7 @@ impl AsyncFallbacks {
 
     /// Takes whether the symbol load also carried emoji, so the frame that registers the symbol
     /// families asks for U+FE0F too.
-    #[cfg(not(windows))]
-    #[cfg_attr(target_vendor = "apple", allow(dead_code))]
+    #[cfg(not(windows))] #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] #[cfg_attr(target_vendor = "apple", allow(dead_code))]
     pub fn take_emoji_wanted_with_symbols(&mut self) -> bool {
         std::mem::take(&mut self.emoji_wanted_with_symbols)
     }
@@ -664,44 +665,45 @@ impl FontState {
     }
 
     #[doc(hidden)]
-    pub fn follow_async_fallbacks(&mut self, slot: (&str, &str)) -> bool {
-        let results = self.fallbacks.async_load.drain_ready();
-        if results.is_empty() { return false; }
-        let had_pending_installed = !self.pending_installed.is_empty();
-        if !self.allows_system_fonts() {
-            for result in &results {
-                if let FallbackResult::InstalledFamily { name, .. } = result { self.clear_pending_installed(name); }
-                self.fallbacks.async_load.clear_pending_result(
-                    result,
-                    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
-                    &mut self.fallbacks.windows_fast,
-                );
+    pub fn follow_async_fallbacks(&mut self, #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))), allow(unused_variables))] slot: (&str, &str)) -> bool {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))] { false }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] {
+            let results = self.fallbacks.async_load.drain_ready();
+            if results.is_empty() { return false; }
+            let had_pending_installed = !self.pending_installed.is_empty();
+            if !self.allows_system_fonts() {
+                for result in &results {
+                    if let FallbackResult::InstalledFamily { name, .. } = result { self.clear_pending_installed(name); }
+                    self.fallbacks.async_load.clear_pending_result(
+                        result,
+                        #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+                        &mut self.fallbacks.windows_fast,
+                    );
+                }
+                if had_pending_installed && !self.has_unresolved_or_pending_fallback() { self.measured_unresolved_fallback = false; }
+                return false;
             }
-            if had_pending_installed && !self.has_unresolved_or_pending_fallback() { self.measured_unresolved_fallback = false; }
-            return false;
-        }
-        let mut changed = false;
-        let mut loaded_fallback = false;
-        for result in results {
-            let is_fallback = !matches!(result, FallbackResult::InstalledFamily { .. } | FallbackResult::SystemMono { .. });
-            let snap = is_fallback.then(|| self.fallback_loaded_snapshot());
-            changed |= self.apply_async_fallback(slot, result);
-            if snap.is_some_and(|before| self.fallback_loaded_snapshot() != before) {
-                loaded_fallback = true;
+            let (mut changed, mut loaded_fallback) = (false, false);
+            for result in results {
+                let is_fallback = !matches!(result, FallbackResult::InstalledFamily { .. } | FallbackResult::SystemMono { .. });
+                let snap = is_fallback.then(|| self.fallback_loaded_snapshot());
+                changed |= self.apply_async_fallback(slot, result);
+                if snap.is_some_and(|before| self.fallback_loaded_snapshot() != before) { loaded_fallback = true; }
             }
+            if loaded_fallback { rune_core::marks::mark("text.fallback.loaded"); }
+            if changed {
+                if let Some(shared) = self.shared_fonts.as_ref() { shared.bump_mutation_epoch(); }
+                self.invalidate_for_system_fallback();
+                self.fallbacks.clear_unresolved_chars();
+                self.sync_fonts_gauge();
+            } else if had_pending_installed && !self.has_unresolved_or_pending_fallback() {
+                self.measured_unresolved_fallback = false;
+            }
+            changed
         }
-        if loaded_fallback { rune_core::marks::mark("text.fallback.loaded"); }
-        if changed {
-            if let Some(shared) = self.shared_fonts.as_ref() { shared.bump_mutation_epoch(); }
-            self.invalidate_for_system_fallback();
-            self.fallbacks.clear_unresolved_chars();
-            self.sync_fonts_gauge();
-        } else if had_pending_installed && !self.has_unresolved_or_pending_fallback() {
-            self.measured_unresolved_fallback = false;
-        }
-        changed
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
     fn apply_async_fallback(&mut self, slot: (&str, &str), result: FallbackResult) -> bool {
         let files_before = self.font_files.len();
         match result {

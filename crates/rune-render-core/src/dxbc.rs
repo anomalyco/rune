@@ -502,5 +502,5 @@ pub fn with_dxbc_enabled<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
         }
     }
     let _restore = Restore(FORCE.with(|c| c.replace(Some(enabled))));
-    f()
+    rune_gpu::builtin_dxbc::with_enabled(enabled, f)
 }

@@ -5,6 +5,7 @@ use std::ops::Range;
 use rune_font::{FontRef, tags};
 
 use super::line_glyph_bytes;
+use crate::atlas::place::{ResolvedAtlasRun, RunPlacePlan, place};
 use crate::*;
 
 pub(in crate::atlas) fn first_line_in_band(layout: &BrokenParagraph, band_start: f32) -> usize {
@@ -395,10 +396,16 @@ impl TextSystem {
                     self.prewarm_platform_glyphs(&face, k, &pre_reqs);
                 }
                 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-                let outline_eligible = self.raster.emit == outline::Emit::Outline && self.raster.glyph_effect.is_none() && !platform;
+                let skip_run = self.raster.glyph_effect.is_some() || platform;
                 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
-                let outline_eligible = self.raster.emit == outline::Emit::Outline && self.raster.glyph_effect.is_none();
-                let mut outline_run = if outline_eligible { OutlineRunState::Pending } else { OutlineRunState::Skip };
+                let skip_run = self.raster.glyph_effect.is_some();
+                let mut outline_run = if skip_run {
+                    OutlineRunState::Skip
+                } else if self.raster.emit == outline::Emit::Outline {
+                    OutlineRunState::Pending
+                } else {
+                    OutlineRunState::AtlasPending
+                };
                 let mut glyphs = glyph_run.positioned_glyphs();
                 while let Some((rel, g)) = glyphs.next_with_pen() {
                     let px = pen_x(rel, g.x);
@@ -434,8 +441,16 @@ impl TextSystem {
                         OutlineRunState::Skip => {
                             self.push_glyph(&face, &coords, g.id, at, k, ink, byte, out);
                         }
-                        OutlineRunState::AtlasOnly => {
-                            self.raster.push_glyph_atlas(&mut self.atlas, self.smoothing, &face, &coords, g.id, at, k, ink, byte, out);
+                        OutlineRunState::Atlas(run, plan) => {
+                            let pen = plan.map_or_else(|| place(at, run.font_size(), motion, run.quarter_pens()), |p| p.place(at));
+                            self.raster.push_glyph_atlas_run(&mut self.atlas, run, &face, &coords, g.id, at, pen, ink, byte, out);
+                        }
+                        OutlineRunState::AtlasPending => {
+                            let mut run = self.raster.prepare_atlas_run(self.smoothing, &face, k);
+                            let plan = offset.is_none().then(|| RunPlacePlan::new(baseline, run.font_size(), glide, run.quarter_pens()));
+                            let pen = plan.map_or_else(|| place(at, run.font_size(), motion, run.quarter_pens()), |p| p.place(at));
+                            self.raster.push_glyph_atlas_run(&mut self.atlas, &mut run, &face, &coords, g.id, at, pen, ink, byte, out);
+                            outline_run = OutlineRunState::Atlas(run, plan);
                         }
                         OutlineRunState::Pending => {
                             match self.raster.prepare_outline_run(self.smoothing, &face, &coords, k, ink) {
@@ -446,8 +461,11 @@ impl TextSystem {
                                     outline_run = OutlineRunState::Ready(run);
                                 }
                                 None => {
-                                    self.raster.push_glyph_atlas(&mut self.atlas, self.smoothing, &face, &coords, g.id, at, k, ink, byte, out);
-                                    outline_run = OutlineRunState::AtlasOnly;
+                                    let mut run = self.raster.prepare_atlas_run(self.smoothing, &face, k);
+                                    let plan = offset.is_none().then(|| RunPlacePlan::new(baseline, run.font_size(), glide, run.quarter_pens()));
+                                    let pen = plan.map_or_else(|| place(at, run.font_size(), motion, run.quarter_pens()), |p| p.place(at));
+                                    self.raster.push_glyph_atlas_run(&mut self.atlas, &mut run, &face, &coords, g.id, at, pen, ink, byte, out);
+                                    outline_run = OutlineRunState::Atlas(run, plan);
                                 }
                             }
                         }
@@ -465,9 +483,14 @@ impl TextSystem {
 enum OutlineRunState {
     Pending,
     Ready(crate::raster::windfoil::ResolvedOutlineRun),
-    AtlasOnly,
+    AtlasPending,
+    Atlas(ResolvedAtlasRun, Option<RunPlacePlan>),
     Skip,
 }
+
+#[cfg(test)]
+#[path = "atlas_run_fast_tests.rs"]
+mod atlas_run_fast_tests;
 
 #[cfg(test)]
 mod tests {

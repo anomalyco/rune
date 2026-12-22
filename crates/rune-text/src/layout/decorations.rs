@@ -495,6 +495,10 @@ impl<T, P: Copy> IntervalIndex<T, P> {
     pub(super) fn all(&self) -> &[(T, P)] {
         &self.entries
     }
+
+    pub(super) fn into_entries(self) -> Vec<(T, P)> {
+        self.entries
+    }
 }
 
 /// Flattened, cursor-walked lookup for the last ring overlapping a span's byte range.

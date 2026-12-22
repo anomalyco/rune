@@ -237,9 +237,9 @@ fn dot_cycle_geometry_quantization_scale_nonsquare_painter_order_culling_and_ele
             .find(|n| n.key.as_deref() == Some("gone"))
             .expect("gone tree node")
             .id;
-        rt.core_mut().scene.unmount(gone_id);
+        rt.core_mut().scene_unmount(gone_id);
         let _ = rt.core_mut().scene.frame();
-        assert!(rt.core().scene.presented(gone_id).is_none());
+        assert!(rt.core().scene_presented(gone_id).is_none());
 
         let f_remap = rt.frame_snapshot(0.05);
         let dots_remap = dot_fills(&f_remap.snapshot);

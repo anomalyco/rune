@@ -97,8 +97,8 @@ fn assert_full_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &s
             "{label}: inset mismatch at {}",
             na.path
         );
-        let pa = a.scene.presented(na.id).expect("presented node in rt");
-        let pb = b.scene.presented(nb.id).expect("presented node in fresh");
+        let pa = a.scene_presented(na.id).expect("presented node in rt");
+        let pb = b.scene_presented(nb.id).expect("presented node in fresh");
         assert_eq!(
             [pa.rect.x, pa.rect.y, pa.rect.w, pa.rect.h].map(f32::to_bits),
             [pb.rect.x, pb.rect.y, pb.rect.w, pb.rect.h].map(f32::to_bits),

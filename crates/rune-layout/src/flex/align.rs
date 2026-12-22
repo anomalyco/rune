@@ -1,18 +1,16 @@
 //! Iterative cross-axis sizing, baseline alignment, final placement pass, and OOF collection.
 
-use crate::geom::{Line, MaybeMath, MaybeResolve, Point, Size};
+use crate::geom::{Line, MaybeMath, Point, Size};
 use crate::scratch::{
     FlexItem, FlexLineRange, PointAxisExt, RectAxisExt, RectAxisSumExt, SizeAxisExt,
     apply_alignment_fallback, compute_alignment_offset, compute_scrollable_overflow_contribution,
     resolve_self_alignment_safety, sort_by_order_keys, sum_axis_gaps,
 };
-use crate::solver::aspect::{ContainerCtx, resolve_flex_child_sizing};
 use crate::solver::{LayoutSolver, StepOutcome};
 use crate::store::SlotId;
-use crate::style::LayoutStyle;
 use crate::types::{
     AlignContent, AlignContentKeyword, AlignItemsKeyword, AxisStaticAlign,
-    AxisStaticEdge, AxisStaticPosition, BoxGenerationMode, BoxSizing, Layout, LayoutInput,
+    AxisStaticEdge, AxisStaticPosition, BoxGenerationMode, Layout, LayoutInput,
     LayoutOutput, OofCandidate, OofCandidates, Overflow, RequestedAxis, RunMode, SizingMode,
 };
 
@@ -171,34 +169,24 @@ pub(super) fn handle_align_content_stretch(
 }
 
 pub(super) fn determine_used_cross_size(
-    styles: &[LayoutStyle],
-    ctx: ContainerCtx,
-    parent: SlotId,
-    in_whole_rows_col: bool,
     items: &mut [FlexItem],
     lines: &[FlexLineRange],
     c: &AlgoConstants,
 ) {
     let dir = c.dir;
-    let ps = &styles[parent.0 as usize];
     for line in lines {
         for it in &mut items[line.start as usize..line.end as usize] {
             let mc = it.margin.cross_axis_sum(dir);
-            let no_auto = !it.margin_is_auto.cross_start(dir) && !it.margin_is_auto.cross_end(dir);
-            let target_c = if no_auto {
-                let cs = &styles[SlotId::from_node(it.node).0 as usize];
-                let sizing = resolve_flex_child_sizing(ps, ctx, cs, in_whole_rows_col);
-                if it.size_style.cross_axis(dir).is_stretch()
-                    || (it.align_self.keyword == AlignItemsKeyword::Stretch
-                        && sizing.size.cross_axis(dir).is_auto())
-                {
-                    let pb = (it.padding + it.border).sum_axes();
-                    let adj = if cs.box_sizing() == BoxSizing::ContentBox { pb } else { Size::ZERO };
-                    let max_no_ar = sizing.max_size.maybe_resolve(c.node_inner_size).maybe_add(adj);
-                    (line.cross_size - mc).max(0.0).maybe_clamp(it.min_size.cross_axis(dir), max_no_ar.cross_axis(dir))
-                } else {
-                    it.hypothetical_inner_size.cross_axis(dir)
-                }
+            let m_auto = it.margin_is_auto();
+            let cross_sz = it.size_style.cross_axis(dir);
+            let stretched = !m_auto.cross_start(dir)
+                && !m_auto.cross_end(dir)
+                && (cross_sz.is_stretch()
+                    || (it.align_self.keyword == AlignItemsKeyword::Stretch && cross_sz.is_auto()));
+            let target_c = if stretched {
+                (line.cross_size - mc)
+                    .max(0.0)
+                    .maybe_clamp(it.min_size.cross_axis(dir).to_option(), it.max_size.cross_axis(dir).to_option())
             } else {
                 it.hypothetical_inner_size.cross_axis(dir)
             };
@@ -223,15 +211,16 @@ pub(super) fn distribute_remaining_free_space(
         let mut free = c.inner_container_size.main_axis(dir) - used;
         let auto_n: u32 = slice
             .iter()
-            .map(|it| it.margin_is_auto.main_start(dir) as u32 + it.margin_is_auto.main_end(dir) as u32)
+            .map(|it| { let ma = it.margin_is_auto(); ma.main_start(dir) as u32 + ma.main_end(dir) as u32 })
             .sum();
         if free > 0.0 && auto_n > 0 {
             let m = free / auto_n as f32;
             for it in slice.iter_mut() {
-                if it.margin_is_auto.main_start(dir) {
+                let ma = it.margin_is_auto();
+                if ma.main_start(dir) {
                     if c.is_row { it.margin.left = m; } else { it.margin.top = m; }
                 }
-                if it.margin_is_auto.main_end(dir) {
+                if ma.main_end(dir) {
                     if c.is_row { it.margin.right = m; } else { it.margin.bottom = m; }
                 }
             }
@@ -269,12 +258,13 @@ pub(super) fn resolve_cross_axis_auto_margins(
         for it in slice.iter_mut() {
             let child_cross = it.outer_target_size.cross_axis(dir);
             let free = line.cross_size - child_cross;
-            if it.margin_is_auto.cross_start(dir) && it.margin_is_auto.cross_end(dir) {
+            let ma = it.margin_is_auto();
+            if ma.cross_start(dir) && ma.cross_end(dir) {
                 if c.is_row { it.margin.top = free * 0.5; it.margin.bottom = free * 0.5; }
                 else { it.margin.left = free * 0.5; it.margin.right = free * 0.5; }
-            } else if it.margin_is_auto.cross_start(dir) {
+            } else if ma.cross_start(dir) {
                 if c.is_row { it.margin.top = free; } else { it.margin.left = free; }
-            } else if it.margin_is_auto.cross_end(dir) {
+            } else if ma.cross_end(dir) {
                 if c.is_row { it.margin.bottom = free; } else { it.margin.right = free; }
             } else {
                 let start_offset = if cross_rev { free } else { 0.0 };

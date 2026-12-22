@@ -710,3 +710,135 @@ fn by_slot_methods_match_node_id_methods() {
     assert_eq!(scene.exact_rect_by_slot(2), Some(Rect::new(30.0, 42.0, 25.0, 25.0)));
     check_all(&scene, "mid-motion");
 }
+
+#[test]
+fn insert_presented_resting_with_slot_is_presented_without_bumping_gens() {
+    let mut scene = Scene::new();
+    scene.set_pixel_scale(1.5);
+    scene.frame_at(0.0);
+    let pg0 = scene.presence_gen();
+    let mg0 = scene.mutation_gen();
+    let pres_gen0 = scene.present_gen();
+
+    let r0 = NodeId(10);
+    let r1 = NodeId(11);
+    let f0 = Rect::new(10.0, 20.0, 200.0, 100.0);
+    let f1 = Rect::new(5.5, 12.25, 80.0, 30.0);
+
+    let raw0 = scene.insert_presented_resting_with_slot(
+        0,
+        r0,
+        None,
+        None,
+        f0,
+        1.0,
+        Corners::ZERO,
+        Color::TRANSPARENT,
+        None,
+        false,
+        0.0,
+    );
+    let raw1 = scene.insert_presented_resting_with_slot(
+        3,
+        r1,
+        Some(r0),
+        Some(raw0),
+        f1,
+        0.75,
+        Corners::all(4.0),
+        Color::TRANSPARENT,
+        None,
+        false,
+        0.0,
+    );
+
+    assert_ne!(raw0, SCENE_NONE);
+    assert_ne!(raw1, SCENE_NONE);
+    assert_eq!(scene.slot_raw(0), raw0);
+    assert_eq!(scene.slot_raw(3), raw1);
+    assert_eq!(scene.presence_gen(), pg0, "must not bump presence_gen");
+    assert_eq!(scene.mutation_gen(), mg0, "must not bump mutation_gen");
+    assert_eq!(scene.materialized_len(), 0);
+    assert_eq!(scene.resting_len(), 2);
+    assert!(!scene.has_pending_present(), "must not mark has_unpresented or queue pending_frames");
+    assert!(scene.is_presented_by_slot(0));
+    assert!(scene.is_presented_by_slot(3));
+    assert_eq!(scene.exact_rect_by_slot(0), Some(f0));
+    assert_eq!(scene.exact_rect_by_slot(3), Some(Rect::new(15.5, 32.25, 80.0, 30.0)));
+    assert_eq!(scene.presented_by_slot(3).unwrap().opacity, 0.75);
+    assert_eq!(scene.presented_by_slot(3).unwrap().radius, Corners::all(4.0));
+    assert_eq!(scene.presented_by_slot(3).unwrap().parent, Some(r0));
+
+    // Idempotent re-insert returns existing handle without bumping gens.
+    let raw1_again = scene.insert_presented_resting_with_slot(
+        3,
+        r1,
+        Some(r0),
+        Some(raw0),
+        Rect::new(99.0, 99.0, 1.0, 1.0),
+        0.1,
+        Corners::ZERO,
+        Color::TRANSPARENT,
+        None,
+        false,
+        0.0,
+    );
+    assert_eq!(raw1_again, raw1);
+    assert_eq!(scene.presence_gen(), pg0);
+    assert_eq!(scene.exact_rect_by_slot(3), Some(Rect::new(15.5, 32.25, 80.0, 30.0)));
+
+    // Immediate animated set_frame starts smoothly from seeded presented pose (not an unpresented snap).
+    scene.set_frame_by_slot(3, Rect::new(105.5, 12.25, 80.0, 30.0), Spring::SMOOTH);
+    scene.frame_at(1.0 / 60.0);
+    assert_ne!(scene.present_gen(), pres_gen0);
+    let mid = scene.exact_rect_by_slot(3).unwrap();
+    assert!(mid.x > 15.5 && mid.x < 115.5, "expected smooth spring from 15.5 toward 115.5, got {}", mid.x);
+    assert_eq!(scene.slot_raw(0), scene.slot_of(r0).unwrap());
+    assert_eq!(scene.slot_raw(3), scene.slot_of(r1).unwrap());
+
+    // AncestorPose reflects moving active parent vs stationary resting sibling.
+    let ap0 = scene.ancestor_pose_by_slot(0).unwrap();
+    assert!(ap0.is_active);
+    assert_eq!(ap0.origin, [10.0, 20.0]);
+    assert!(ap0.settled_stationary);
+    let ap1 = scene.ancestor_pose_by_slot(3).unwrap();
+    assert!(ap1.is_active);
+    assert!(ap1.anc_moving);
+    assert!(!ap1.settled_stationary);
+}
+
+#[test]
+fn insert_implicit_resting_unpresented_and_empty_present_gen() {
+    let mut scene = Scene::new();
+    let g0 = scene.present_gen();
+    scene.present();
+    let g1 = scene.present_gen();
+    assert_ne!(g0, g1, "empty present() must advance present_gen");
+    scene.frame_at(0.0);
+    let g2 = scene.present_gen();
+    assert_ne!(g1, g2, "empty frame() must advance present_gen");
+
+    let pg = scene.presence_gen();
+    let id = NodeId(42);
+    let raw = scene.insert_implicit_resting(
+        Some(1),
+        false,
+        id,
+        None,
+        None,
+        Rect::new(0.0, 0.0, 50.0, 20.0),
+        1.0,
+        Corners::ZERO,
+        Color::TRANSPARENT,
+        None,
+        false,
+        0.0,
+    );
+    assert_eq!(scene.slot_raw(1), raw);
+    assert_eq!(scene.presence_gen(), pg);
+    assert!(!scene.is_presented_by_slot(1));
+    assert!(scene.ancestor_pose_by_slot(1).is_none());
+    scene.present();
+    assert!(scene.is_presented_by_slot(1));
+    assert!(scene.ancestor_pose_by_slot(1).is_some());
+}

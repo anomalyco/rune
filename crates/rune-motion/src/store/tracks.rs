@@ -170,7 +170,8 @@ impl AnimationStore {
 
     /// True when `node` currently owns at least one live track in this store.
     #[inline]
-    pub(crate) fn has_node_tracks(&self, node: NodeId) -> bool {
+    #[doc(hidden)]
+    pub fn has_node_tracks(&self, node: NodeId) -> bool {
         if self.node_head.is_empty() {
             return false;
         }

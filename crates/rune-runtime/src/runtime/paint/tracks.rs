@@ -296,7 +296,7 @@ impl LiveColors {
     if to == rest {
         return false;
     }
-    scene_access::set(scene, id, p, rest);
+    scene_access::set_mounted(scene, id, p, rest);
     true
 }
 
@@ -328,14 +328,14 @@ impl LiveColors {
     }
     if !tracked {
         match from {
-            Some(from) if !instant => scene_access::set(scene, id, p, from),
+            Some(from) if !instant => scene_access::set_mounted(scene, id, p, from),
             _ => return,
         }
     }
     if instant {
-        scene_access::set(scene, id, p, to);
+        scene_access::set_mounted(scene, id, p, to);
     } else {
-        scene_access::animate(scene, id, p, to, s);
+        scene_access::animate_mounted(scene, id, p, to, s);
     }
 }
 
@@ -434,8 +434,8 @@ fn commit_cold_paint_with_prev(
             } else {
                 if !(k == 0 && live.shadow) {
                     if sh.color.a > 0.0 {
-                        scene_access::snap(scene, id, P_SHADOWS[k], sh.color.alpha(0.0));
-                        scene_access::animate(scene, id, P_SHADOWS[k], sh.color, spring_c);
+                        scene_access::snap_mounted(scene, id, P_SHADOWS[k], sh.color.alpha(0.0));
+                        scene_access::animate_mounted(scene, id, P_SHADOWS[k], sh.color, spring_c);
                     } else {
                         scene.store_mut().remove(id, P_SHADOWS[k]);
                     }
@@ -457,13 +457,13 @@ fn commit_cold_paint_with_prev(
         if let Some((was, was_alpha)) = prev_authored {
             let live_anim = scene.store().is_animating(id, P_SHADOWS[k]);
             let live_color = if live_anim {
-                scene_access::get(scene, id, P_SHADOWS[k]).unwrap_or(was.color)
+                scene_access::get_custom(scene, id, P_SHADOWS[k]).unwrap_or(was.color)
             } else {
                 was.color
             };
             if !fade_instant && (live_color.a > 0.0 || live_anim) {
                 let live_sh = if scene.store().is_animating(id, P_SHADOW_GEO[k])
-                    && let Some(g) = scene_access::get(scene, id, P_SHADOW_GEO[k])
+                    && let Some(g) = scene_access::get_custom(scene, id, P_SHADOW_GEO[k])
                 {
                     crate::el::Shadow { x: g.x, y: g.y, blur: g.w.max(0.0), spread: g.h, ..was }
                 } else {
@@ -472,9 +472,9 @@ fn commit_cold_paint_with_prev(
                 let gone = crate::el::Shadow { color: live_color.alpha(0.0), ..live_sh };
                 scene.store_mut().remove(id, P_SHADOW_GEO[k]);
                 if !live_anim {
-                    scene_access::set(scene, id, P_SHADOWS[k], was.color);
+                    scene_access::set_mounted(scene, id, P_SHADOWS[k], was.color);
                 }
-                scene_access::animate(scene, id, P_SHADOWS[k], gone.color, spring_c);
+                scene_access::animate_mounted(scene, id, P_SHADOWS[k], gone.color, spring_c);
                 next_retreating.push(RetreatingShadow { slot: k as u8, alpha_cast: was_alpha, shadow: gone });
             } else {
                 scene.store_mut().remove(id, P_SHADOWS[k]);
@@ -522,12 +522,12 @@ fn commit_cold_paint_with_prev(
         let tracked = scene.store().has(id, P_BRIGHTNESS);
         if tracked || (was_b.is_some() && !quiet) {
             if !tracked {
-                scene_access::set(scene, id, P_BRIGHTNESS, was_b.unwrap_or(1.0));
+                scene_access::set_mounted(scene, id, P_BRIGHTNESS, was_b.unwrap_or(1.0));
             }
             if quiet {
-                scene_access::set(scene, id, P_BRIGHTNESS, to_b);
+                scene_access::set_mounted(scene, id, P_BRIGHTNESS, to_b);
             } else if scene.store().target(id, P_BRIGHTNESS) != Some(to_b) {
-                scene_access::animate(scene, id, P_BRIGHTNESS, to_b, anim);
+                scene_access::animate_mounted(scene, id, P_BRIGHTNESS, to_b, anim);
             }
         }
     }
@@ -593,7 +593,18 @@ fn commit_cold_paint_with_prev(
         && n.text().is_none_or(|t| {
             t.reveal < 0.0 || motion.reveal_caught_up_content(n.id, t.display_str(n.input.as_deref()))
         })
-        && scene_access::is_resting_at(scene, n.id, scene_rect)
+        && if tree.is_implicit_static(i) && o.is_implicit_static() && !n.geom_flags.has_local_override() {
+            old_geom.local_old(old, o_idx) == scene_rect
+                && !scene.store().has_node_tracks(n.id)
+                && (scene.store().active_len() == 0 || !scene.store().is_node_animating(n.id))
+        } else {
+            let ext = i as u32;
+            if scene.slot_raw(ext) != rune_motion::SCENE_NONE {
+                scene.is_resting_at_by_slot(ext, scene_rect)
+            } else {
+                scene.is_resting_at(n.id, scene_rect)
+            }
+        }
         && (motion.stacks.is_empty()
             || n.parent().is_none_or(|p| tree.node(p).growth.is_none())
             || reorder_jump() == 0.0)

@@ -9,7 +9,7 @@ use rune_motion::NodeId;
 
 use crate::frame::stage::{FrameExecPath, PaintKeepFastPathSnapshot};
 use crate::runtime::frame::idle_paint::IdlePaintStamp;
-use crate::runtime::types::CommitDelta;
+use crate::runtime::types::{CommitDelta, TreeState};
 use crate::runtime::paint as paint_mod;
 use crate::runtime::paint::PaintSlotExt;
 use rune_runtime::runtime::paint::state::PaintState;
@@ -81,6 +81,8 @@ fn invalidate_upload_prefix(ps: &mut PaintState) {
 }
 
 fn invalidate_keep_and_idle(ps: &mut PaintState, bump_paint: bool) {
+    ps.deferred_width_rows.clear();
+    ps.deferred_width_spans.clear();
     if let Some(keep) = ps.keep.get_mut() {
         if bump_paint {
             keep.cycles.bump_paint();
@@ -91,6 +93,39 @@ fn invalidate_keep_and_idle(ps: &mut PaintState, bump_paint: bool) {
         fast.invalidate_idle();
     }
 }
+
+fn invalidate_cycles(ps: &mut PaintState) {
+    if let Some(keep) = ps.keep.get_mut() {
+        keep.cycles.begin(u64::MAX);
+    }
+}
+
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
+fn remap_pixel_probes(ps: &mut PaintState, tree: &TreeState, table: &[u32], new_len: usize) {
+    use crate::runtime::paint_probe::PaintStateProbeExt as _;
+    let Some(probes) = ps.pixel_probes_mut() else { return };
+    if probes.is_empty() {
+        return;
+    }
+    if new_len == 0 {
+        probes.clear();
+        return;
+    }
+    let mut next = vec![None; new_len];
+    for (old, probe) in probes.drain(..).enumerate() {
+        if let Some(&raw) = table.get(old)
+            && raw != u32::MAX
+            && (raw as usize) < new_len
+            && tree.is_alive(raw as usize)
+        {
+            next[raw as usize] = probe;
+        }
+    }
+    *probes = next;
+}
+
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers"))))]
+fn remap_pixel_probes(_ps: &mut PaintState, _tree: &TreeState, _table: &[u32], _new_len: usize) {}
 
 fn clear_text_and_gradient_quads(ps: &mut PaintState) {
     if let Some(text_quads) = ps.text_quads.get_mut() {
@@ -457,6 +492,8 @@ static IN_CRATE_SLOT_HOOKS: PaintSlotHooks = PaintSlotHooks {
     invalidate_idle,
     invalidate_upload_prefix,
     invalidate_keep_and_idle,
+    invalidate_cycles,
+    remap_pixel_probes,
     clear_text_and_gradient_quads,
     paint_keep_stats,
     last_frame_exec_path,

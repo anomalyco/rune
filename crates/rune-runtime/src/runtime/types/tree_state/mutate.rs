@@ -23,6 +23,10 @@ impl TreeState {
         self.parked_bits.clear();
         self.parked_exiting_backup.clear();
         self.parked_count = 0;
+        self.implicit_static_count = 0;
+        self.implicit_unpresented_gen = u64::MAX;
+        self.implicit_all_unpresented = false;
+        self.implicit_unpresented_slots.clear();
         self.exiting_slots.clear();
         self.topo.clear();
         self.root_origins.clear();
@@ -192,6 +196,7 @@ impl TreeState {
         let id = node.id;
         let exiting = node.geom_flags.is_exiting();
         node.taffy = SlotId(slot as u32);
+        node.flags.set(NodeFlags::IMPLICIT_STATIC, false);
         node.set_parent(parent);
         self.slots[slot] = node;
         self.topo[slot] = SlotTopo::EMPTY;
@@ -229,8 +234,17 @@ impl TreeState {
         debug_assert!(!self.slots[slot].geom_flags.is_exiting(), "revive exiting slot before update");
         node.taffy = SlotId(slot as u32);
         let new_id = node.id;
+        let had_implicit = self.slots[slot].flags.has(NodeFlags::IMPLICIT_STATIC);
+        let old_id = self.slots[slot].id;
+        if had_implicit && new_id == old_id {
+            node.flags.set(NodeFlags::IMPLICIT_STATIC, true);
+        } else {
+            node.flags.set(NodeFlags::IMPLICIT_STATIC, false);
+            if had_implicit {
+                self.implicit_static_count -= 1;
+            }
+        }
         let prev = std::mem::replace(&mut self.slots[slot], node);
-        let old_id = prev.id;
         undo.record_updated_node(slot, prev);
         delta.updated.push(slot);
         if new_id != old_id {
@@ -348,6 +362,9 @@ impl TreeState {
                 self.exiting_slots.remove(pos);
             }
         } else {
+            if prev_node.flags.has(NodeFlags::IMPLICIT_STATIC) {
+                self.implicit_static_count -= 1;
+            }
             self.present_count -= 1;
         }
         undo.record_removed(slot, prev_node, prev_topo, prev_origin, was_exiting);
@@ -604,6 +621,10 @@ impl TreeState {
             u.save_exiting_slots(self.exiting_slots.iter().copied());
             u.record_exiting_changed(slot, false);
         }
+        if self.slots[slot].flags.has(NodeFlags::IMPLICIT_STATIC) {
+            self.slots[slot].flags.set(NodeFlags::IMPLICIT_STATIC, false);
+            self.implicit_static_count -= 1;
+        }
         self.slots[slot].geom_flags.set(NodeGeomFlags::EXITING, true);
         self.present_count -= 1;
         self.exiting_slots.push(slot);
@@ -685,6 +706,9 @@ impl TreeState {
             let old_id = self.slots[s].id;
             alive_set(&mut self.alive, s, false);
             alive_set(&mut self.parked_bits, s, true);
+            if self.slots[s].flags.has(NodeFlags::IMPLICIT_STATIC) {
+                self.implicit_static_count -= 1;
+            }
             self.live_count -= 1;
             self.present_count -= 1;
             self.parked_count += 1;
@@ -822,6 +846,7 @@ impl TreeState {
                 }
                 n.flags.set(NodeFlags::REBUILT, true);
                 n.flags.set(NodeFlags::REPAINTED, true);
+                n.flags.set(NodeFlags::IMPLICIT_STATIC, false);
                 n.set_virtual_mount(is_root && root_vm);
                 if is_root {
                     debug_assert!(
@@ -892,6 +917,7 @@ impl TreeState {
         }
         let id = node.id;
         node.taffy = SlotId(slot as u32);
+        node.flags.set(NodeFlags::IMPLICIT_STATIC, false);
         node.geom_flags.set(NodeGeomFlags::EXITING, true);
         node.set_parent(None);
         self.slots[slot] = node;
@@ -959,6 +985,9 @@ impl TreeState {
         alive_set(&mut self.alive, slot, false);
         self.live_count -= 1;
         if !was_exiting {
+            if prev.flags.has(NodeFlags::IMPLICIT_STATIC) {
+                self.implicit_static_count -= 1;
+            }
             self.present_count -= 1;
         }
         prev

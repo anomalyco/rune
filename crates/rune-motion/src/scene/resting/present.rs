@@ -771,12 +771,13 @@ impl Scene {
         } else {
             self.record_changed_id_only(rn_copy.id);
         }
-        let paint_dirty = own_dirty
-            || scale_changed
-            || old_ox.to_bits() != new_ox.to_bits()
-            || old_oy.to_bits() != new_oy.to_bits();
+        let orig_changed = old_ox.to_bits() != new_ox.to_bits() || old_oy.to_bits() != new_oy.to_bits();
+        let paint_dirty = own_dirty || scale_changed || orig_changed;
         if paint_dirty {
             self.paint_changed.push(rn_copy.id);
+        }
+        if orig_changed && !self.slot_to_scene.is_empty() {
+            self.origin_moved.push(rn_copy.id);
         }
         if rn_copy.first_child != NONE {
             self.enqueue_presented_children(

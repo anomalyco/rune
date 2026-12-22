@@ -322,7 +322,7 @@ impl Host {
                 winit::keyboard::PhysicalKey::Code(code) => Some(code),
                 _ => None,
             };
-            match self.menus.match_accelerator(physical, logical.as_ref(), mapped_mods) {
+            match self.menus.match_accelerator(physical, logical.as_ref(), mapped_mods, self.mods.alt_graph()) {
                 Some((run, false)) => {
                     run();
                     return;

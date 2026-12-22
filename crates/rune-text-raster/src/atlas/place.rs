@@ -1,14 +1,48 @@
 //! Single-glyph placement, atlas key tags, quad emission, and ink-span flattening.
 
-use rune_font::{FontRef, tags};
+use rune_font::tags;
 
 use super::fill::Residency;
 use crate::raster::synthetic_bold;
+use crate::raster::windfoil::{FaceKind, face_kind, resolve_font_ref};
 use crate::*;
 
 /// Positions a device pixel that the glyphs of a gliding box draw at down the screen
 /// ([`TextSystem::set_glide`]): a glyph has at most this many masks for each x phase.
 pub const GLIDE_PHASES: u8 = 4;
+
+/// Owned, run-invariant resting-atlas state hoisted out of per-glyph emission loops
+/// ([`crate::raster::RasterState::prepare_atlas_run`],
+/// [`crate::raster::RasterState::push_glyph_atlas_run`]).
+#[doc(hidden)]
+pub struct ResolvedAtlasRun {
+    smoothing: FontSmoothing,
+    font_id: u64,
+    font_index: u32,
+    coords_key: u64,
+    font_size: f32,
+    size_bits: u32,
+    key_tag: u8,
+    skew: u8,
+    bold: bool,
+    direct_write: bool,
+    windfoil: bool,
+    cached_ink: Option<u32>,
+    gamma: u8,
+    dilation: u32,
+    radius: f64,
+    face_kind: Option<FaceKind>,
+}
+
+impl ResolvedAtlasRun {
+    /// Scaled glyph size (`face.size * k`) in device pixels.
+    #[inline]
+    pub fn font_size(&self) -> f32 { self.font_size }
+
+    /// Whether resting pens snap to Skia quarter pixels (`direct_write || windfoil`).
+    #[inline]
+    pub fn quarter_pens(&self) -> bool { self.direct_write || self.windfoil }
+}
 
 impl crate::raster::RasterState {
     /// Rasterizes (once) and appends one glyph at device position `at`, `k` times its size.
@@ -44,47 +78,58 @@ impl crate::raster::RasterState {
         self.push_glyph_atlas(atlas, smoothing, face, coords, glyph, at, k, ink, byte, out)
     }
 
+    /// Resolves run-invariant resting-atlas state once per glyph run for
+    /// [`Self::push_glyph_atlas_run`]. Per-ink dilation/gamma buckets and `face_kinds` are populated
+    /// lazily on first use (and refreshed whenever `ink` changes) so warm runs pay no extra lookups.
+    #[doc(hidden)]
+    #[inline]
+    pub fn prepare_atlas_run(&mut self, smoothing: FontSmoothing, face: &Face, k: f32) -> ResolvedAtlasRun {
+        let (font_id, font_index, font_size) = (face.font.data.id(), face.font.index, face.size * k);
+        let direct_write = self.direct_write(smoothing);
+        let windfoil = smoothing.look().is_some();
+        let key_tag = self.glyph_key_tag(smoothing, direct_write);
+        ResolvedAtlasRun {
+            smoothing, font_id, font_index, coords_key: face.coords_key, font_size,
+            size_bits: font_size.to_bits(), key_tag, skew: face.skew, bold: face.bold,
+            direct_write, windfoil, cached_ink: None, gamma: 0, dilation: 0, radius: 0.0, face_kind: None,
+        }
+    }
+
     /// Atlas and colour-glyph placement path of [`Self::push_glyph`] after platform-face,
     /// `glyph_effect`, and `Emit::Outline` checks have already run.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub fn push_glyph_atlas(
-        &mut self,
-        atlas: &mut Atlas,
-        smoothing: FontSmoothing,
-        face: &Face,
-        coords: &[i16],
-        glyph: u32,
-        at: [f32; 2],
-        k: f32,
-        ink: u32,
-        byte: u32,
-        out: &mut Vec<GlyphQuad>,
-    ) -> Placed {
+    pub fn push_glyph_atlas(&mut self, atlas: &mut Atlas, smoothing: FontSmoothing, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], k: f32, ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Placed {
+        let mut run = self.prepare_atlas_run(smoothing, face, k);
+        let pen = place(at, run.font_size, self.glide, run.quarter_pens());
+        self.push_glyph_atlas_run(atlas, &mut run, face, coords, glyph, at, pen, ink, byte, out)
+    }
+
+    /// Like [`Self::push_glyph_atlas`], reusing run-invariant state from [`Self::prepare_atlas_run`]
+    /// and a precomputed `pen` (`([fx, fy], [subpx, subpy])`) matching [`place`] for `at`.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_glyph_atlas_run(&mut self, atlas: &mut Atlas, run: &mut ResolvedAtlasRun, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], pen: ([f32; 2], [u8; 2]), ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Placed {
         let [gx, gy] = at;
+        let ([fx, fy], [subpx, subpy]) = pen;
         let glide = self.glide;
-        let (font, font_size, skew) = (&face.font, face.size * k, face.skew);
-        let direct_write = self.direct_write(smoothing);
-        let windfoil = smoothing.look().is_some();
-        let radius = if direct_write {
-            0.0
-        } else {
-            self.apple.radius(ink, font_size) * if windfoil { outline::TEXT_WEIGHT } else { 1.0 }
-        };
-        let gamma = self.windows.bucket(ink);
-        let ([fx, fy], [subpx, subpy]) = place(at, font_size, self.glide, direct_write || windfoil);
+        let (font, font_size, skew) = (&face.font, run.font_size, run.skew);
+        let (direct_write, windfoil) = (run.direct_write, run.windfoil);
+        if run.cached_ink != Some(ink) {
+            run.cached_ink = Some(ink);
+            if direct_write {
+                run.gamma = self.windows.bucket(ink);
+                run.dilation = u32::from(run.gamma);
+            } else {
+                let radius = self.apple.radius(ink, font_size) * if windfoil { outline::TEXT_WEIGHT } else { 1.0 };
+                run.radius = radius;
+                run.dilation = (radius as f32).to_bits();
+            }
+        }
+        let (radius, gamma) = (run.radius, run.gamma);
         let key = GlyphKey::new(
-            font.data.id(),
-            font.index,
-            glyph,
-            font_size.to_bits(),
-            face.coords_key,
-            subpx,
-            subpy,
-            if direct_write { gamma as u32 } else { (radius as f32).to_bits() },
-            self.glyph_key_tag(smoothing, direct_write),
-            skew,
-            face.bold,
+            run.font_id, run.font_index, glyph, run.size_bits, run.coords_key,
+            subpx, subpy, run.dilation, run.key_tag, skew, run.bold,
         );
         let miss = rune_core::marks::counting() && !atlas.map.contains_key(&key);
         if miss {
@@ -107,7 +152,7 @@ impl crate::raster::RasterState {
                 {
                     self.color_lookups += 1;
                 }
-                if let Some(c) = self.color_glyphs.get_mut(&color_key) {
+                if !self.color_glyphs.is_empty() && let Some(c) = self.color_glyphs.get_mut(&color_key) {
                     c.used = true;
                     let c = *c;
                     out.push(c.quad(gx, gy, glide, ink, byte));
@@ -128,53 +173,63 @@ impl crate::raster::RasterState {
                 if windfoil && let Some(placed) = self.cached_mask(atlas, &key, face) {
                     return landed(placed, out);
                 }
-                let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else {
-                    return Placed::Other;
+                let data = font.data.as_ref();
+                let mut font_ref = None;
+                let kind = match run.face_kind {
+                    Some(kind) => kind,
+                    None => {
+                        let kind = match self.face_kinds.entry((run.font_id, run.font_index)) {
+                            std::collections::hash_map::Entry::Occupied(occ) => *occ.get(),
+                            std::collections::hash_map::Entry::Vacant(vac) => {
+                                let Some(fr) = resolve_font_ref(&mut font_ref, data, run.font_index) else {
+                                    return Placed::Other;
+                                };
+                                *vac.insert(face_kind(&fr))
+                            }
+                        };
+                        run.face_kind = Some(kind);
+                        kind
+                    }
                 };
-                // A colour glyph an earlier launch saved: no paint.
-                let has_colr = font_ref.table_data(tags::COLR).is_some();
-                let has_bitmap = font_ref.table_data(tags::CBDT).is_some() || font_ref.table_data(tags::SBIX).is_some();
-                let color_font = has_colr || has_bitmap;
-                if color_font && let Some((pixels, at)) = self.cached_color(&color_key, face) {
-                    let c = self.add_color_glyph(color_key, face, pixels, at);
-                    out.push(c.quad(gx, gy, glide, ink, byte));
-                    return Placed::Color(c);
-                }
-                // COLR v1 / v0 first, then embedded colour bitmaps (`sbix` / `CBDT`), and last
-                // an embedded `sbix` image only the platform's text system decodes (iOS's `emjc`
-                // emoji). A font without bitmaps is asked nothing more.
-                let color_image =
-                    if has_colr { crate::raster::colr::rasterize(&font_ref, glyph, font_size, coords) } else { None }
-                        .or_else(|| {
-                            has_bitmap
-                                .then(|| crate::raster::bitmap::rasterize_color(&font_ref, glyph, font_size))
-                                .flatten()
-                        })
-                        .or_else(|| {
-                            has_bitmap
-                                .then(|| {
-                                    crate::raster::color_glyph::platform(
-                                        &mut self.color_faces,
-                                        font,
-                                        &font_ref,
-                                        glyph,
-                                        font_size,
-                                    )
-                                })
-                                .flatten()
-                        });
-                if let Some((pixels, at)) = color_image {
-                    let c = self.add_color_glyph(color_key, face, pixels, at);
-                    out.push(c.quad(gx, gy, glide, ink, byte));
-                    return Placed::Color(c);
+                // `face_kind` returns `FaceKind::Color` whenever any of `COLR`/`CBDT`/`sbix`/`SVG `
+                // is present; non-colour faces skip SFNT table probing and `FontRef` parsing here.
+                if kind == FaceKind::Color {
+                    let Some(fr) = resolve_font_ref(&mut font_ref, data, run.font_index) else {
+                        return Placed::Other;
+                    };
+                    // A colour glyph an earlier launch saved: no paint.
+                    let has_colr = fr.table_data(tags::COLR).is_some();
+                    let has_bitmap = fr.table_data(tags::CBDT).is_some() || fr.table_data(tags::SBIX).is_some();
+                    if (has_colr || has_bitmap) && let Some((pixels, at)) = self.cached_color(&color_key, face) {
+                        let c = self.add_color_glyph(color_key, face, pixels, at);
+                        out.push(c.quad(gx, gy, glide, ink, byte));
+                        return Placed::Color(c);
+                    }
+                    // COLR v1 / v0 first, then embedded colour bitmaps (`sbix` / `CBDT`), and last
+                    // an embedded `sbix` image only the platform's text system decodes (iOS's `emjc`
+                    // emoji). A font without bitmaps is asked nothing more.
+                    let color_image =
+                        if has_colr { crate::raster::colr::rasterize(&fr, glyph, font_size, coords) } else { None }
+                            .or_else(|| has_bitmap.then(|| crate::raster::bitmap::rasterize_color(&fr, glyph, font_size)).flatten())
+                            .or_else(|| has_bitmap.then(|| crate::raster::color_glyph::platform(&mut self.color_faces, font, &fr, glyph, font_size)).flatten());
+                    if let Some((pixels, at)) = color_image {
+                        let c = self.add_color_glyph(color_key, face, pixels, at);
+                        out.push(c.quad(gx, gy, glide, ink, byte));
+                        return Placed::Color(c);
+                    }
                 }
                 // Windfoil masks place their own entries (GPU-filled ones are queued, not uploaded).
                 if windfoil {
                     self.note_mask_font(face);
-                    if let Some(placed) = self.windfoil_mask(atlas, smoothing, key, face, coords, font_size, ink, [subpx, subpy]) {
+                    if !matches!(kind, FaceKind::Color | FaceKind::Platform)
+                        && let Some(placed) = self.windfoil_mask(atlas, run.smoothing, key, face, coords, font_size, ink, [subpx, subpy])
+                    {
                         return landed(placed, out);
                     }
                 }
+                let Some(font_ref) = resolve_font_ref(&mut font_ref, data, run.font_index) else {
+                    return Placed::Other;
+                };
                 let (phase_x, shift_y) = (subpx as f32 / coretext_match::PHASES, subpy as f32 / GLIDE_PHASES as f32);
                 #[cfg(target_os = "windows")]
                 let bgr = self.subpixel_order().is_bgr();
@@ -194,7 +249,7 @@ impl crate::raster::RasterState {
                                 shift_y,
                                 skew,
                                 lum: gamma,
-                                lcd: smoothing == FontSmoothing::ClearType,
+                                lcd: run.smoothing == FontSmoothing::ClearType,
                                 bgr,
                             },
                         )
@@ -202,7 +257,7 @@ impl crate::raster::RasterState {
                     .flatten();
                 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
                 let placed = crate::raster::apple_hvgl::is_hvgl_only(&font_ref).then(|| {
-                    let smooth = self.apple.resolve().dilate || smoothing == FontSmoothing::Windfoil;
+                    let smooth = self.apple.resolve().dilate || run.smoothing == FontSmoothing::Windfoil;
                     use crate::raster::apple_hvgl::{HvglRaster, Job, rasterize_alpha};
                     match rasterize_alpha(
                         &mut self.hvgl_faces,

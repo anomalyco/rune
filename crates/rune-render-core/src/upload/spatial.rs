@@ -462,6 +462,10 @@ impl Renderer {
         if allocated {
             self.uploads.sync_gauge();
         }
+        #[cfg(target_os = "windows")]
+        if changed {
+            self.on_warp_spatial_nodes_changed();
+        }
     }
 
     pub(crate) fn flush_spatial_if_needed(&mut self, staging: &Staging) {

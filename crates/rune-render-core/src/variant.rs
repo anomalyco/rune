@@ -31,12 +31,8 @@ const _: () = {
     assert!(!shader_consts::OUTLINE_SUBPIXEL);
     // Keep `crates/rune-render/build.rs`'s `DXBC_PINNED_SPECS` table locked to `Kind` discriminants.
     assert!(
-        Kind::Rect.as_u8() == 0
-            && Kind::Shadow.as_u8() == 1
-            && Kind::Glyph.as_u8() == 2
-            && Kind::Triangle.as_u8() == 6
-            && Kind::Image.as_u8() == 7
-            && Kind::Layer.as_u8() == 8
+        Kind::Rect.as_u8() == 0 && Kind::Shadow.as_u8() == 1 && Kind::Glyph.as_u8() == 2
+            && Kind::Triangle.as_u8() == 6 && Kind::Image.as_u8() == 7 && Kind::Layer.as_u8() == 8
     );
 };
 
@@ -50,6 +46,7 @@ pub fn windfoil_wgsl() -> &'static str {
 const FS_ENTRY: &str = super::uber_wgsl::FS_ENTRY;
 /// Mean subpixel coverage floor below which dual-source text emits zero (`DUAL_ENTRY`).
 pub use rune_paint::LCD_MEAN_EPSILON;
+#[cfg(not(target_arch = "wasm32"))]
 pub const DUAL_ENTRY: &str = r#"
 struct DualOut {
     @location(0) @blend_src(0) color: vec4<f32>,
@@ -73,6 +70,9 @@ fn fs(i: Out) -> DualOut {
     return DualOut(vec4<f32>(c.rgb * k, c.a), vec4<f32>(c.a * k, c.a));
 }
 "#;
+// Keep below the verbatim `r#"` arm so `split_once` extractors read the raw entry.
+#[cfg(target_arch = "wasm32")]
+pub const DUAL_ENTRY: &str = "struct DualOut{@location(0)@blend_src(0)color:vec4<f32>,@location(0)@blend_src(1)blend:vec4<f32>,}@fragment fn fs(i:Out)->DualOut{let c=fs_premul(i);if(lcd_cov.w==0.0){return DualOut(c,vec4<f32>(c.a));}let e=i.params.w;let mean=pow((lcd_cov.x+lcd_cov.y+lcd_cov.z)/3.0,e);if(mean<1.0e-5){return DualOut(vec4<f32>(0.0),vec4<f32>(0.0));}let k=pow(lcd_cov.xyz,vec3<f32>(e))/mean;return DualOut(vec4<f32>(c.rgb*k,c.a),vec4<f32>(c.a*k,c.a));}";
 
 /// The original three kinds with precompiled DX12 fragments (`KIND_RECT`, `KIND_SHADOW`,
 /// `KIND_GLYPH`): retained at length 3 for public `PINNED_KINDS` API stability.
@@ -241,14 +241,9 @@ pub const fn windfoil_bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 8] {
         multisampled: false,
     };
     [
-        a,
-        b,
-        c,
-        d,
-        e,
+        a, b, c, d, e,
         rune_gpu::BindGroupLayoutEntry { binding: 5, visibility: rune_gpu::ShaderStages::FRAGMENT, ty: outlines, count: None },
-        plain,
-        spatial,
+        plain, spatial,
     ]
 }
 

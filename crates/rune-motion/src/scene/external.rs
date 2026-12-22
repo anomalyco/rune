@@ -113,6 +113,90 @@ impl Scene {
         raw
     }
 
+    /// Materializes a previously implicit-static node directly into compact [`RestingNode`]
+    /// storage as **already presented**, binding it to `ext_slot` without bumping `presence_gen`
+    /// or `mutation_gen` and without queueing a `pending_frames` entry.
+    ///
+    /// # Panics
+    /// Panics if `ext_slot == SCENE_NONE`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_presented_resting_with_slot(
+        &mut self,
+        ext_slot: ExternalSlot,
+        id: NodeId,
+        parent: Option<NodeId>,
+        parent_slot: Option<u32>,
+        frame: Rect,
+        opacity: f32,
+        radius: Corners,
+        fill: Color,
+        transition: Option<Transition>,
+        ride_trailing: bool,
+        ride_vertical: f32,
+    ) -> u32 {
+        assert_ne!(ext_slot, SCENE_NONE, "external slot cannot be SCENE_NONE");
+        self.insert_implicit_resting(
+            Some(ext_slot),
+            true,
+            id,
+            parent,
+            parent_slot,
+            frame,
+            opacity,
+            radius,
+            fill,
+            transition,
+            ride_trailing,
+            ride_vertical,
+        )
+    }
+
+    /// Quietly materializes an implicit-static node into [`RestingNode`] storage without bumping
+    /// `presence_gen` or `mutation_gen`. When `already_presented` is `true`, marks the node
+    /// presented (`unpresented_epoch != current_epoch`); when `ext_slot` is `Some`, binds it.
+    /// Idempotent when `id` is already mounted in `self`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn insert_implicit_resting(
+        &mut self,
+        ext_slot: Option<ExternalSlot>,
+        already_presented: bool,
+        id: NodeId,
+        parent: Option<NodeId>,
+        parent_slot: Option<u32>,
+        frame: Rect,
+        opacity: f32,
+        radius: Corners,
+        fill: Color,
+        transition: Option<Transition>,
+        ride_trailing: bool,
+        ride_vertical: f32,
+    ) -> u32 {
+        if let Some(slot) = ext_slot {
+            assert_ne!(slot, SCENE_NONE, "external slot cannot be SCENE_NONE");
+        }
+        let raw = self.insert_resting_inner(
+            id,
+            parent,
+            parent_slot,
+            frame,
+            opacity,
+            radius,
+            fill,
+            transition,
+            ride_trailing,
+            ride_vertical,
+            already_presented,
+            false,
+        );
+        if raw != SCENE_NONE
+            && let Some(slot) = ext_slot
+        {
+            self.bind_raw_external_slot(raw, slot);
+        }
+        raw
+    }
+
     /// Remaps all bound external slots according to `remap` (`old_slot -> new_slot`), matching
     /// `TreeState::apply_slot_remap_table` semantics: entries equal to `u32::MAX` or `>= new_len`
     /// are dropped (clearing the node's reverse mapping without unmounting the node from `Scene`).

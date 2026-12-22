@@ -412,6 +412,7 @@ impl RuntimeCore {
             }
             self.scene.present();
             hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+            hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
             self.commit.sync_scene_gauge(&self.scene);
             still_pending = (clamped || self.scroll_offset_changed_for_reads())
                 && self.layout_reads_moved_peek();

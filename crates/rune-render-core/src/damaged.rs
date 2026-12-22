@@ -218,6 +218,7 @@ impl<'a, T> IntoIterator for &'a RectList<T> {
 /// Fullscreen exact-texel blit shader used when the presentation drawable lacks `COPY_DST`
 /// (for example WebGL2 canvas targets): copies every texel via `textureLoad` with no filtering
 /// and no blending.
+#[cfg(not(target_arch = "wasm32"))]
 pub const BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var source: texture_2d<f32>;
 @vertex fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
@@ -228,6 +229,11 @@ pub const BLIT_WGSL: &str = r#"
     return textureLoad(source, vec2<i32>(point.xy), 0);
 }
 "#;
+// Keep below the verbatim `r#"` arm so `split_once` extractors read the raw shader.
+/// Fullscreen exact-texel blit shader on `wasm32`
+/// (minified via `crate::wgsl_minify::minify` to preserve the exact WGSL token stream).
+#[cfg(target_arch = "wasm32")]
+pub const BLIT_WGSL: &str = "@group(0)@binding(0)var source:texture_2d<f32>;@vertex fn vs(@builtin(vertex_index)index:u32)->@builtin(position)vec4<f32>{let points=array(vec2(-1.0,-1.0),vec2(3.0,-1.0),vec2(-1.0,3.0));return vec4(points[index],0.0,1.0);}@fragment fn fs(@builtin(position)point:vec4<f32>)->@location(0)vec4<f32>{return textureLoad(source,vec2<i32>(point.xy),0);}";
 
 /// Whether a partial-damage pass can clear a scissored rectangle in the retained texture to
 /// `clear`: opaque clears overwrite via the blended clear quad, and transparent black
@@ -594,3 +600,7 @@ impl Renderer {
     }
 
 }
+
+#[cfg(test)]
+#[path = "inline_wgsl_fast_tests.rs"]
+mod inline_wgsl_fast_tests;

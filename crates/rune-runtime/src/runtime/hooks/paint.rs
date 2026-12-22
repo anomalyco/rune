@@ -44,14 +44,14 @@ pub use slot_ops::{
     clear_idle_stamp, clear_last_idle_quiet_skip_and_has_stamp, clear_same_id_topo,
     clear_text_and_gradient_quads, finish_frame_telemetry, frame_quiet, had_any_surface,
     has_node_caches, headless_geom_only, idle_fast_base_eligible, idle_fast_snapshot, idle_stamp,
-    image_resume_pending, invalidate_idle, invalidate_idle_and_can_reuse_keep_same_frame,
+    image_resume_pending, invalidate_cycles, invalidate_idle, invalidate_idle_and_can_reuse_keep_same_frame,
     invalidate_keep_and_idle, invalidate_resident_cache_idle, invalidate_upload_prefix,
     keep_built_srgb_blend, keep_rec_has_instances, keep_retained_bytes, keep_subtree_end_for_gen, last_frame_exec_path,
     last_frame_paint_passes, note_atlas_miss_glyphs, note_commit_delta,
     on_animated_images_paused_changed, on_identity_nodes_gen, paint_keep_stats,
     record_pixels_build_skip, record_quiet_idle_skip, record_quiet_loop_skip,
     record_shape_splice_skip, record_tooltip_overlay_skip, refresh_keep_images_and_clear_hold,
-    register_slot_ops, register_slot_ops_bootstrap, set_frame_candidates, set_idle_stamp,
+    register_slot_ops, register_slot_ops_bootstrap, remap_pixel_probes, set_frame_candidates, set_idle_stamp,
     set_keep_off_once, set_last_build_landed_entrance, settle_rigid, snap_rigid, snap_rigid_x,
     snap_rigid_y,
 };
@@ -202,9 +202,9 @@ pub struct PaintHooks {
     #[doc(hidden)] pub set_paint_keep_copies: fn(&mut PaintState, bool),
     #[doc(hidden)] pub set_paint_keep_strict: fn(&mut PaintState, bool),
     #[doc(hidden)] pub scale_settling: fn(&PaintState) -> bool,
-    #[doc(hidden)] pub prune_static_scales: fn(&mut PaintState, &Scene),
+    #[doc(hidden)] pub prune_static_scales: fn(&mut PaintState, &types::TreeState, &Scene),
     #[doc(hidden)] pub record_static_scale_target: fn(&mut PaintState, NodeId, f32),
-    #[doc(hidden)] pub prune_caches: fn(&mut PaintState, bool, &Scene, &mut HashMap<u64, u64>),
+    #[doc(hidden)] pub prune_caches: fn(&mut PaintState, bool, &types::TreeState, &Scene, &mut HashMap<u64, u64>),
     #[doc(hidden)] pub begin_frame: fn(&mut PaintState),
     #[doc(hidden)] pub record_moved_one: fn(&mut PaintState, NodeId),
     #[doc(hidden)] pub record_moved_slice: fn(&mut PaintState, &[NodeId]),
@@ -307,13 +307,13 @@ pub const DEFAULT_PAINT_HOOKS: PaintHooks = PaintHooks {
     set_paint_keep_copies: |_, _| {},
     set_paint_keep_strict: |_, _| {},
     scale_settling: |_| false,
-    prune_static_scales: |_, _| {},
+    prune_static_scales: |_, _, _| {},
     record_static_scale_target: |_, _, _| {},
-    prune_caches: |_, has_cache, scene, resident_caches| {
+    prune_caches: |_, has_cache, tree, scene, resident_caches| {
         if !has_cache {
             resident_caches.clear();
         } else {
-            resident_caches.retain(|id, _| crate::runtime::motion::scene_access::contains(scene, NodeId(*id)));
+            resident_caches.retain(|id, _| crate::runtime::motion::scene_access::contains(tree, scene, NodeId(*id)));
         }
     },
     begin_frame: |ps| {
@@ -474,12 +474,28 @@ fn scaled_paint_heap_bytes(sp: &ScaledPaint) -> usize {
 #[inline] #[doc(hidden)] pub fn set_paint_keep_copies(ps: &mut PaintState, copies: bool) { (table().set_paint_keep_copies)(ps, copies) }
 #[inline] #[doc(hidden)] pub fn set_paint_keep_strict(ps: &mut PaintState, strict: bool) { (table().set_paint_keep_strict)(ps, strict) }
 #[inline] #[doc(hidden)] pub fn scale_settling(ps: &PaintState) -> bool { ps.scale_frame.is_some() || (ps.pixel_snap.as_slot().is_some() && (table().scale_settling)(ps)) }
-#[inline] #[doc(hidden)] pub fn prune_static_scales(ps: &mut PaintState, scene: &Scene) { if ps.static_scales.as_slot().is_some() { (table().prune_static_scales)(ps, scene); } }
+#[inline] #[doc(hidden)] pub fn prune_static_scales(ps: &mut PaintState, tree: &types::TreeState, scene: &Scene) { if ps.static_scales.as_slot().is_some() { (table().prune_static_scales)(ps, tree, scene); } }
 #[inline] #[doc(hidden)] pub fn record_static_scale_target(ps: &mut PaintState, id: NodeId, target: f32) { (table().record_static_scale_target)(ps, id, target) }
-#[inline] #[doc(hidden)] pub fn prune_caches(ps: &mut PaintState, has_cache: bool, scene: &Scene, resident_caches: &mut HashMap<u64, u64>) { (table().prune_caches)(ps, has_cache, scene, resident_caches) }
+#[inline] #[doc(hidden)] pub fn prune_caches(ps: &mut PaintState, has_cache: bool, tree: &types::TreeState, scene: &Scene, resident_caches: &mut HashMap<u64, u64>) { (table().prune_caches)(ps, has_cache, tree, scene, resident_caches) }
 #[inline] #[doc(hidden)] pub fn begin_frame(ps: &mut PaintState) { (table().begin_frame)(ps) }
 #[inline] #[doc(hidden)] pub fn record_moved_one(ps: &mut PaintState, id: NodeId) { if ps.keep.as_slot().is_some() { (table().record_moved_one)(ps, id); } }
 #[inline] #[doc(hidden)] pub fn record_moved_slice(ps: &mut PaintState, ids: &[NodeId]) { if !ids.is_empty() && ps.keep.as_slot().is_some() { (table().record_moved_slice)(ps, ids); } }
+#[inline] #[doc(hidden)] pub fn record_origin_moved_one(ps: &mut PaintState, id: NodeId) {
+    if ps.keep.as_slot().is_some() && (ps.origin_moved.len() > 8 || !ps.origin_moved.contains(&id)) {
+        ps.origin_moved.push(id);
+    }
+}
+#[inline] #[doc(hidden)] pub fn record_origin_moved_slice(ps: &mut PaintState, ids: &[NodeId]) {
+    if !ids.is_empty() && ps.keep.as_slot().is_some() {
+        if ps.origin_moved.len() + ids.len() <= 8 {
+            for &id in ids {
+                if !ps.origin_moved.contains(&id) { ps.origin_moved.push(id); }
+            }
+        } else {
+            ps.origin_moved.extend_from_slice(ids);
+        }
+    }
+}
 #[inline] #[doc(hidden)] pub fn note_cycle_other_deadline(ps: &mut PaintState) { if ps.keep.as_slot().is_some() { (table().note_cycle_other_deadline)(ps); } }
 #[inline] #[doc(hidden)] pub fn take_cycle_check_clock(ps: &mut PaintState) -> Option<f64> { if ps.keep.as_slot().is_none() { return None; } (table().take_cycle_check_clock)(ps) }
 #[inline] #[doc(hidden)] pub fn take_cycle_check_t(ps: &mut PaintState) -> Option<f64> { if ps.keep.as_slot().is_none() { return None; } (table().take_cycle_check_t)(ps) }

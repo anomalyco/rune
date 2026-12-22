@@ -8,7 +8,10 @@ use super::{
     store_resolved_anchor_slot, types, write_local_override_slot, write_origin_ref, zoomed_gap,
     zoomed_rect_tree,
 };
+use std::cell::{Cell, RefCell};
+
 use crate::runtime::HashSet;
+use crate::runtime::commit::apply::unkeyed::{PooledScratch, PooledScratchGuard, PooledScratchPool};
 
 pub(super) type DeferredEntry = (usize, Option<usize>, Option<usize>);
 
@@ -98,47 +101,178 @@ pub(super) fn populate_dirty_bits(buf: &mut Vec<u64>, words: usize, tree: &types
     pub(super) parent_clean: Vec<u64>,
 }
 
-rune_core::tls::thread_local! {
-    static PLACE_SCRATCH: std::cell::RefCell<PlaceScratch> = const {
-        std::cell::RefCell::new(PlaceScratch::new())
-    };
-}
+const PLACE_OVERSIZED_CAP: usize = 4096;
 
-#[inline(always)]
-pub(super) fn take_place_scratch() -> PlaceScratch {
-    PLACE_SCRATCH.with(|c| c.take())
-}
-
-#[inline(always)]
-pub(super) fn return_place_scratch(mut s: PlaceScratch) {
-    const OVERSIZED: usize = 4096;
-    if s.clean_text_spans.capacity() > OVERSIZED
-        || s.visited.capacity() > OVERSIZED
-        || s.dirty.capacity() > OVERSIZED
-        || s.skip_node_undo.capacity() > OVERSIZED
-        || s.parent_clean.capacity() > OVERSIZED
-    {
-        s.rest();
-    } else {
-        s.clear();
+impl PooledScratch for PlaceScratch {
+    #[inline]
+    fn clear(&mut self) {
+        PlaceScratch::clear(self);
     }
-    PLACE_SCRATCH.with(|c| *c.borrow_mut() = s);
+
+    #[inline]
+    fn has_capacity(&self) -> bool {
+        self.retained_bytes() > 0
+    }
+
+    fn cap(&mut self) -> bool {
+        if self.clean_text_spans.capacity() > PLACE_OVERSIZED_CAP
+            || self.deferred.capacity() > PLACE_OVERSIZED_CAP
+            || self.span_y.capacity() > PLACE_OVERSIZED_CAP
+            || self.moved_roots.capacity() > PLACE_OVERSIZED_CAP
+            || self.visited.capacity() > PLACE_OVERSIZED_CAP
+            || self.dirty.capacity() > PLACE_OVERSIZED_CAP
+            || self.skip_node_undo.capacity() > PLACE_OVERSIZED_CAP
+            || self.parent_clean.capacity() > PLACE_OVERSIZED_CAP
+        {
+            PlaceScratch::rest(self);
+        } else {
+            PlaceScratch::clear(self);
+        }
+        self.retained_bytes() > 0
+    }
+
+    fn trim(&mut self) -> bool {
+        PlaceScratch::rest(self);
+        self.retained_bytes() > 0
+    }
 }
 
+rune_core::tls::thread_local! {
+    static PLACE_SCRATCH: RefCell<Option<PlaceScratch>> = const { RefCell::new(None) };
+    static PLACE_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static PLACE_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn trim_place_scratch() { place_pool().trim(); }
+fn release_place_scratch() { place_pool().release(); }
+
 #[inline(always)]
+fn place_pool() -> PooledScratchPool<PlaceScratch> {
+    PooledScratchPool {
+        slot: &PLACE_SCRATCH,
+        epoch: &PLACE_REST_EPOCH,
+        registered: &PLACE_HOOKS_REGISTERED,
+        on_trim: trim_place_scratch,
+        on_rest: release_place_scratch,
+    }
+}
+
+#[inline]
+pub(super) fn take_place_scratch() -> PooledScratchGuard<PlaceScratch> {
+    place_pool().checkout()
+}
+
+#[inline]
+pub(super) fn return_place_scratch(guard: PooledScratchGuard<PlaceScratch>) {
+    drop(guard);
+}
+
+#[inline]
 pub(crate) fn recycle_clean_text_spans(mut spans: Vec<(usize, usize)>) {
     spans.clear();
-    if spans.capacity() > 4096 {
+    if spans.capacity() > PLACE_OVERSIZED_CAP {
         spans.shrink_to(16);
     }
-    if spans.capacity() > 0 {
-        PLACE_SCRATCH.with(|c| {
-            let mut s = c.borrow_mut();
-            if spans.capacity() > s.clean_text_spans.capacity() {
-                s.clean_text_spans = spans;
-            }
-        });
+    if spans.capacity() == 0 {
+        return;
     }
+    place_pool().ensure_hooks();
+    let mut incoming = Some(spans);
+    let mut evicted = None;
+    PLACE_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                match slot.as_mut() {
+                    Some(s) => {
+                        if let Some(buf) = incoming.as_ref()
+                            && buf.capacity() > s.clean_text_spans.capacity()
+                        {
+                            evicted = incoming
+                                .take()
+                                .map(|b| std::mem::replace(&mut s.clean_text_spans, b));
+                        }
+                    }
+                    None => {
+                        if let Some(buf) = incoming.take() {
+                            let mut fresh = PlaceScratch::new();
+                            fresh.clean_text_spans = buf;
+                            *slot = Some(fresh);
+                        }
+                    }
+                }
+            }
+        })
+        .ok();
+    drop(evicted);
+    drop(incoming);
+}
+
+#[cfg(test)]
+pub(crate) fn take_place_scratch_for_test() -> PooledScratchGuard<PlaceScratch> {
+    take_place_scratch()
+}
+
+#[cfg(test)]
+pub(crate) fn seed_all_place_vecs_for_test(s: &mut PlaceScratch, cap: usize) {
+    s.clean_text_spans.reserve(cap);
+    s.clean_text_spans.push((1, 2));
+    s.deferred.reserve(cap);
+    s.deferred.push((1, None, None));
+    s.span_y.reserve(cap);
+    s.span_y.push(1);
+    s.moved_roots.reserve(cap);
+    s.moved_roots.push(1);
+    s.visited.reserve(cap);
+    s.visited.push(1);
+    s.dirty.reserve(cap);
+    s.dirty.push(1);
+    s.skip_node_undo.reserve(cap);
+    s.skip_node_undo.push(1);
+    s.parent_clean.reserve(cap);
+    s.parent_clean.push(1);
+}
+
+#[cfg(test)]
+pub(crate) fn place_scratch_stats() -> Option<([usize; 8], [usize; 8])> {
+    PLACE_SCRATCH
+        .try_with(|cell| {
+            let slot = cell.try_borrow().ok()?;
+            let s = slot.as_ref()?;
+            Some((
+                [
+                    s.clean_text_spans.len(), s.deferred.len(), s.span_y.len(), s.moved_roots.len(),
+                    s.visited.len(), s.dirty.len(), s.skip_node_undo.len(), s.parent_clean.len(),
+                ],
+                [
+                    s.clean_text_spans.capacity(), s.deferred.capacity(), s.span_y.capacity(),
+                    s.moved_roots.capacity(), s.visited.capacity(), s.dirty.capacity(),
+                    s.skip_node_undo.capacity(), s.parent_clean.capacity(),
+                ],
+            ))
+        })
+        .ok()
+        .flatten()
+}
+
+#[cfg(test)]
+pub(crate) fn place_rest_epoch() -> u64 {
+    PLACE_REST_EPOCH.try_with(Cell::get).unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) fn park_place_scratch_for_test(scratch: PlaceScratch, expected_epoch: u64) {
+    place_pool().park(scratch, expected_epoch);
+}
+
+#[cfg(test)]
+pub(crate) fn with_place_scratch_borrowed_for_test<R>(f: impl FnOnce() -> R) -> Option<R> {
+    PLACE_SCRATCH
+        .try_with(|cell| {
+            let _held = cell.try_borrow_mut().ok()?;
+            Some(f())
+        })
+        .ok()
+        .flatten()
 }
 
 impl PlaceScratch {

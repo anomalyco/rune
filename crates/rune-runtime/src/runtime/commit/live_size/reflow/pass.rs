@@ -408,6 +408,8 @@ impl RuntimeCore {
         let animate_reflow =
             reflows.iter().any(|r| !r.instant) && !self.reduced_motion && !self.settled;
         let mut any_rect_changed = false;
+        let mut to_mount_frames: Vec<(usize, NodeId, MRect, MRect, rune_motion::LayoutAnim)> = Vec::new();
+        {
         let geom = types::NodeGeom::with_overrides(&taffy, &self.tree.local_overrides);
         for (k, &i) in scratch.subtree_slots.iter().enumerate().skip(1) {
             let n = self.tree.node(i);
@@ -417,14 +419,31 @@ impl RuntimeCore {
             let nl = geom.local_tree(&self.tree, i);
             if nl != scratch.prev[k].0 {
                 any_rect_changed = true;
+                let nid = n.id;
+                let prev_r = scratch.prev[k].0;
                 if animate_reflow {
                     let anim = reflow_frame_anim(&self.tree, i, &self.commit.virtuals, &self.scene, nl);
-                    crate::runtime::motion::scene_access::set_frame(&mut self.scene, n.id, nl, anim);
+                    if self.tree.is_implicit_static(i) {
+                        to_mount_frames.push((i, nid, prev_r, nl, anim));
+                    } else {
+                        self.scene.set_frame(nid, nl, anim);
+                    }
+                } else if self.tree.is_implicit_static(i) {
+                    crate::runtime::hooks::paint::record_moved_one(&mut self.paint, nid);
+                    if nl.x.to_bits() != prev_r.x.to_bits() || nl.y.to_bits() != prev_r.y.to_bits() {
+                        crate::runtime::hooks::paint::record_origin_moved_one(&mut self.paint, nid);
+                    }
                 } else {
-                    crate::runtime::motion::scene_access::land_frame(&mut self.scene, n.id, nl);
+                    self.scene.land_frame(nid, nl);
                 }
             }
         }
+        }
+        for (i, nid, prev_r, nl, anim) in to_mount_frames {
+            crate::runtime::motion::scene_access::ensure_scene_mounted_with_rect(&mut self.tree, &taffy, &mut self.scene, i, prev_r);
+            self.scene.set_frame(nid, nl, anim);
+        }
+        let geom = types::NodeGeom::with_overrides(&taffy, &self.tree.local_overrides);
         if !animate_reflow {
             for r in reflows.iter().filter(|r| r.instant) {
                 snap_reflow_chain(&taffy, &self.tree, geom, &self.commit.virtuals, &mut self.scene, r.id);

@@ -233,8 +233,8 @@ impl tracks::MotionState {
             let row = from_built.and_then(|k| paint.row_dy.get(k)).copied().unwrap_or(0.0);
             let flight_anim = matched_flight_anim(to_node, tx);
             let rest_fill = from_node.vis.fill;
-            let fill = if scene.store().is_animating(from, P_FILL) { scene_access::get(scene, from, P_FILL).unwrap_or(rest_fill) } else { rest_fill };
-            let opacity = scene_access::get(scene, from, prop::OPACITY);
+            let fill = if scene.store().is_animating(from, P_FILL) { scene_access::get_custom(scene, from, P_FILL).unwrap_or(rest_fill) } else { rest_fill };
+            let opacity = scene.get(from, prop::OPACITY);
             let anim = LayoutAnim::new(flight_anim).screen();
             if self.flying.iter().any(|f| f.0 == from) && !self.launches.launched(from) {
                 cold::match_geometry_from_flight(env, scene, from_built, cold::MidFlightArgs { from, to, from_i, from_parent_inh, from_spatial_off, row, anim });
@@ -279,12 +279,12 @@ impl tracks::MotionState {
             }
             let live = |p: crate::live::Property| to_node.live.iter().any(|b| b.property == p);
             if fill != to_node.vis.fill && !live(crate::live::Property::Fill) {
-                scene_access::set(scene, to, P_FILL, fill);
-                scene_access::animate(scene, to, P_FILL, to_node.vis.fill, Anim { token: 0, ..flight_anim });
+                scene_access::set_mounted(scene, to, P_FILL, fill);
+                scene_access::animate_mounted(scene, to, P_FILL, to_node.vis.fill, Anim { token: 0, ..flight_anim });
             }
             if let Some(o) = opacity.filter(|&o| o != to_node.vis.opacity) && !live(crate::live::Property::Opacity) {
-                scene_access::set(scene, to, prop::OPACITY, o);
-                scene_access::animate(scene, to, prop::OPACITY, to_node.vis.opacity, Anim { token: 0, ..flight_anim });
+                scene_access::set_mounted(scene, to, prop::OPACITY, o);
+                scene_access::animate_mounted(scene, to, prop::OPACITY, to_node.vis.opacity, Anim { token: 0, ..flight_anim });
             }
             // Its content mounted with it and flies as part of what was seen, so none of it fades
             // in on its own (each fresh level under a present parent otherwise would).
@@ -380,9 +380,11 @@ impl tracks::MotionState {
     /// text where its source's text was seen (slot-aligned when scrolled deeply inside its clip),
     /// at its own size, and flies to its place clipped to its launching slot's bottom edge.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn launch_elements(
         &mut self,
         tree: &types::TreeState,
+        taffy: &rune_layout::LayoutEngine,
         old: types::OldTreeView<'_>,
         paint: &paint_state::PaintState,
         scene: &mut Scene,
@@ -394,6 +396,7 @@ impl tracks::MotionState {
         scale: f32,
         reduced_motion: bool,
         tracing: bool,
+        cleared_implicit: &mut Vec<usize>,
     ) {
         let mounts = self.launches.commit();
         if mounts.is_empty() { return; }
@@ -411,7 +414,7 @@ impl tracks::MotionState {
             };
             let to_node = tree.node(i);
             let to = to_node.id;
-            if !matches!(scene_access::phase_at(scene, i, to), Some(PresencePhase::Exiting { .. }))
+            if !scene_access::is_exiting_phase_at(scene, i, to)
                 && old.old_slot_by_id(to, Some(i)).is_some()
             {
                 self.launches.miss(attempt, "target_already_mounted", tracing);
@@ -458,14 +461,17 @@ impl tracks::MotionState {
             let at = |axis: usize| anchor[axis] + (from_adj[axis] - anchor_to[axis]) / k - rel[axis] - shift[axis];
             let start = MRect::new(at(0), at(1), w, h);
             let spring = tx.motion.map_or(crate::tok::motion::REFLOW, MotionSource::spring);
+            if tree.is_implicit_static(i) {
+                scene_access::mount_implicit_present_in_retire(tree, scene, taffy, &old, i, cleared_implicit);
+            }
             scene.launch(to, start, LayoutAnim::new(spring).screen());
             let rise = super::launches::Rise::new(from_adj[1] - rel[1] * k, start.x - t[0], commit.flight_target_y_tree(tree, new_geom, i) - start.y, clearance, tree, new_geom, i);
             // A rising launch passes over scrolling text. Keep its backing
             // solid from takeoff so the moving words never mix with it.
             let fill = to_node.vis.fill;
             if fill.a > 0.0 {
-                scene_access::set(scene, to, P_FILL, from_fill.unwrap_or_else(|| if rise.is_some() { fill } else { fill.alpha(0.0) }));
-                scene_access::animate(scene, to, P_FILL, fill, spring);
+                scene_access::set_mounted(scene, to, P_FILL, from_fill.unwrap_or_else(|| if rise.is_some() { fill } else { fill.alpha(0.0) }));
+                scene_access::animate_mounted(scene, to, P_FILL, fill, spring);
             }
             self.flying.retain(|f| f.0 != to);
             self.flying.push((to, new_geom.local_tree(tree, i)));
@@ -616,8 +622,8 @@ fn matched_arrival_index(
     scene: &Scene,
 ) -> Option<usize> {
     let Some(&(i, true, _)) = by_id.get(key) else { return None };
-    let is_exiting = matches!(scene_access::phase(scene, from), Some(PresencePhase::Exiting { .. }));
-    (from != tree.node(i).id && tree.slot_of_id(from).is_none() && scene_access::contains(scene, from) && !is_exiting)
+    let is_exiting = scene_access::is_exiting_phase(scene, from);
+    (from != tree.node(i).id && tree.slot_of_id(from).is_none() && scene.contains(from) && !is_exiting)
         .then_some(i)
 }
 

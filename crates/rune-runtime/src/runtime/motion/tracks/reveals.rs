@@ -1,7 +1,150 @@
 //! Streaming word-reveal phase state, commit reconciliation, orphan capping and frame stepping.
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 
 use super::*;
+use crate::runtime::rest::{
+    hash_usable_cap, register_thread_rest_hook, register_thread_trim_hook, shrink_clear, shrink_set,
+};
+
+/// `reveals_kept` length above which [`MotionState::cap_reveals`] builds a SipHash lookup set.
+pub(in crate::runtime::motion) const KEPT_INDEX_THRESHOLD: usize = 16;
+/// Logical entry floor retained per pooled buffer after an active thread trim hook fires.
+pub(in crate::runtime::motion) const ACTIVE_TRIM_CAP: usize = 32;
+/// Logical entry ceiling retained per pooled buffer between calls in steady state.
+pub(in crate::runtime::motion) const MAX_RETAINED_CAP: usize = 512;
+
+/// Reusable SipHash membership set and orphan buffer for [`MotionState::cap_reveals`].
+#[derive(Default)]
+pub(in crate::runtime::motion) struct CapRevealsScratch {
+    pub(in crate::runtime::motion) kept_set: std::collections::HashSet<NodeId>,
+    pub(in crate::runtime::motion) gone: Vec<NodeId>,
+}
+
+rune_core::tls::thread_local! {
+    pub(in crate::runtime::motion) static CAP_REVEALS_SCRATCH: RefCell<Option<CapRevealsScratch>> =
+        const { RefCell::new(None) };
+    pub(in crate::runtime::motion) static CAP_REVEALS_REST_EPOCH: Cell<u64> =
+        const { Cell::new(0) };
+    static CAP_REVEALS_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn take_scratch() -> Option<CapRevealsScratch> {
+    CAP_REVEALS_SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten()
+}
+
+#[inline]
+fn bump_rest_epoch() -> Option<u64> {
+    CAP_REVEALS_REST_EPOCH
+        .try_with(|epoch| {
+            let next = epoch.get().wrapping_add(1);
+            epoch.set(next);
+            next
+        })
+        .ok()
+}
+
+#[inline]
+fn clear_and_cap_scratch(scratch: &mut CapRevealsScratch, max_cap: usize) -> bool {
+    let hash_bound = hash_usable_cap(max_cap);
+    scratch.kept_set.clear();
+    shrink_set(&mut scratch.kept_set, max_cap);
+    if scratch.kept_set.capacity() > hash_bound {
+        scratch.kept_set = std::collections::HashSet::new();
+    }
+    shrink_clear(&mut scratch.gone, max_cap);
+    if scratch.gone.capacity() > max_cap {
+        scratch.gone = Vec::new();
+    }
+    scratch.kept_set.capacity() > 0 || scratch.gone.capacity() > 0
+}
+
+pub(in crate::runtime::motion) fn park_scratch(scratch: CapRevealsScratch, expected_epoch: u64) {
+    let stale_epoch = expected_epoch.wrapping_add(1);
+    let mut incoming = Some(scratch);
+    CAP_REVEALS_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && slot.is_none()
+                && CAP_REVEALS_REST_EPOCH.try_with(Cell::get).unwrap_or(stale_epoch) == expected_epoch
+            {
+                *slot = incoming.take();
+            }
+        })
+        .ok();
+    drop(incoming);
+}
+
+fn trim_cap_reveals_scratch() {
+    let epoch = bump_rest_epoch();
+    let Some(mut scratch) = take_scratch() else { return };
+    let Some(epoch) = epoch else {
+        drop(scratch);
+        return;
+    };
+    if clear_and_cap_scratch(&mut scratch, ACTIVE_TRIM_CAP) {
+        park_scratch(scratch, epoch);
+    }
+}
+
+fn release_cap_reveals_scratch() {
+    bump_rest_epoch();
+    let evicted = take_scratch();
+    drop(evicted);
+}
+
+#[cold]
+#[inline(never)]
+fn register_cap_reveals_hooks() {
+    register_thread_trim_hook(trim_cap_reveals_scratch);
+    register_thread_rest_hook(release_cap_reveals_scratch);
+}
+
+struct CapRevealsScratchGuard {
+    scratch: CapRevealsScratch,
+    rest_epoch: u64,
+}
+
+impl Drop for CapRevealsScratchGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            || (self.scratch.kept_set.capacity() == 0 && self.scratch.gone.capacity() == 0)
+        {
+            return;
+        }
+        let stale_epoch = self.rest_epoch.wrapping_add(1);
+        if CAP_REVEALS_REST_EPOCH.try_with(Cell::get).unwrap_or(stale_epoch) != self.rest_epoch {
+            return;
+        }
+        let mut scratch = std::mem::take(&mut self.scratch);
+        if clear_and_cap_scratch(&mut scratch, MAX_RETAINED_CAP) {
+            park_scratch(scratch, self.rest_epoch);
+        }
+    }
+}
+
+pub(in crate::runtime::motion) fn with_cap_reveals_scratch<R>(
+    f: impl FnOnce(&mut CapRevealsScratch) -> R,
+) -> R {
+    if !CAP_REVEALS_HOOKS_REGISTERED
+        .try_with(|flag| flag.replace(true))
+        .unwrap_or(true)
+    {
+        register_cap_reveals_hooks();
+    }
+    let rest_epoch = CAP_REVEALS_REST_EPOCH.try_with(Cell::get).unwrap_or(0);
+    let mut scratch = take_scratch().unwrap_or_default();
+    scratch.kept_set.clear();
+    scratch.gone.clear();
+    let mut guard = CapRevealsScratchGuard { scratch, rest_epoch };
+    let out = f(&mut guard.scratch);
+    drop(guard);
+    out
+}
 
 impl MotionState {
     #[inline]
@@ -179,31 +322,50 @@ impl MotionState {
     /// dropping the oldest first.
     #[doc(hidden)] pub fn cap_reveals(&mut self, node_index: &NodeIndex, limit: usize) {
         if self.reveals.is_empty() {
-            self.reveals_kept.clear();
+            shrink_clear(&mut self.reveals_kept, 0);
             return;
         }
         // A text's reveal state and the id its path maps to outlive the node, so a keyed child
         // that comes back under its old path keeps its words (r349). Nodes dropped during an
         // instant parent unmount leave their reveal behind, so bound those orphans here.
-        let mut kept = std::mem::take(&mut self.reveals_kept);
-        kept.retain(|id| self.reveals.contains_key(id) && !node_index.contains_key(id));
-        let mut gone: Vec<NodeId> = self
-            .reveals
-            .keys()
-            .copied()
-            .filter(|id| !node_index.contains_key(id) && !kept.contains(id))
-            .collect();
-        if !gone.is_empty() {
-            rune_core::sort::small_sort_unstable_by(&mut gone, |a, b| b < a);
-            gone.append(&mut kept);
-            kept = gone;
+        let kept = &mut self.reveals_kept;
+        let reveals = &mut self.reveals;
+        kept.retain(|id| reveals.contains_key(id) && !node_index.contains_key(id));
+        debug_assert!(kept.len() <= reveals.len());
+        // `kept` holds distinct keys still in `reveals`, so equality means no new orphans exist.
+        if reveals.len() > kept.len() {
+            with_cap_reveals_scratch(|scratch| {
+                let CapRevealsScratch { kept_set, gone } = scratch;
+                let use_set = kept.len() > KEPT_INDEX_THRESHOLD;
+                if use_set {
+                    kept_set.clear();
+                    kept_set.reserve(kept.len());
+                    kept_set.extend(kept.iter().copied());
+                }
+                gone.clear();
+                for &id in reveals.keys() {
+                    if node_index.contains_key(&id) {
+                        continue;
+                    }
+                    let in_kept = if use_set { kept_set.contains(&id) } else { kept.contains(&id) };
+                    if !in_kept {
+                        gone.push(id);
+                    }
+                }
+                if !gone.is_empty() {
+                    rune_core::sort::small_sort_unstable_by(gone.as_mut_slice(), |a, b| b < a);
+                    kept.splice(0..0, gone.drain(..));
+                }
+            });
         }
         if kept.len() > limit {
-            for id in kept.split_off(limit) {
-                self.reveals.remove(&id);
+            for id in kept.drain(limit..) {
+                reveals.remove(&id);
             }
         }
-        self.reveals_kept = kept;
+        if reveals.is_empty() {
+            shrink_clear(kept, 0);
+        }
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
@@ -235,5 +397,17 @@ impl MotionState {
     #[inline]
     #[doc(hidden)] pub fn reveal_chain_until(&self) -> f64 {
         self.reveal_chain.until()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime::motion) fn reveals_kept_slice(&self) -> &[NodeId] {
+        &self.reveals_kept
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime::motion) fn reveals_kept_capacity(&self) -> usize {
+        self.reveals_kept.capacity()
     }
 }

@@ -206,34 +206,34 @@ fn accelerator_matching_respects_keys_first_enabled_and_layouts() {
     // Logical letter match works even when physical key differs (e.g. Dvorak Ctrl+B).
     let logical_b = KeyEvent { key: Key::Command('b'), mods: ctrl };
     assert_eq!(
-        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyN), Some(&logical_b), ctrl),
+        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyN), Some(&logical_b), ctrl, false),
         Some(("sidebar", false)),
     );
     // Physical KeyB typing 'x' on Dvorak must NOT falsely fire Ctrl+B.
     let logical_x = KeyEvent { key: Key::Command('x'), mods: ctrl };
     assert_eq!(
-        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyB), Some(&logical_x), ctrl),
+        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyB), Some(&logical_x), ctrl, false),
         None,
     );
     // keys_first propagates cleanly.
     let logical_i = KeyEvent { key: Key::Command('i'), mods: ctrl_shift };
     assert_eq!(
-        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyI), Some(&logical_i), ctrl_shift),
+        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyI), Some(&logical_i), ctrl_shift, false),
         Some(("inspector", true)),
     );
     // Non-letter keys (F5, Ctrl+=) match by physical key + modifiers.
     assert_eq!(
-        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::F5), None, Mods::default()),
+        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::F5), None, Mods::default(), false),
         Some(("reload", false)),
     );
     assert_eq!(
-        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::Equal), None, ctrl),
+        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::Equal), None, ctrl, false),
         Some(("zoom-in", false)),
     );
     // Disabled item never matches.
     let logical_d = KeyEvent { key: Key::Command('d'), mods: ctrl };
     assert_eq!(
-        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyD), Some(&logical_d), ctrl),
+        find_accelerator(&plan.accelerators, Some(PhysicalKeyCode::KeyD), Some(&logical_d), ctrl, false),
         None,
     );
 }

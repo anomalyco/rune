@@ -74,7 +74,7 @@ impl RuntimeCore {
         }
         if self.scene.store().target(id, P_PRESS).unwrap_or(0.0) != press_want {
             changed = true;
-            if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS, 0.0, press_want) {
+            if self.scene_ready_from_rest_at(i, id, P_PRESS, 0.0, press_want) {
                 self.scene_animate_at(i,
                     id,
                     P_PRESS,
@@ -107,7 +107,7 @@ impl RuntimeCore {
                 changed = true;
                 if snap_reduced {
                     self.scene_set_at(i, id, P_PRESS_SCALE, want_x);
-                } else if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS_SCALE, 1.0, want_x) {
+                } else if self.scene_ready_from_rest_at(i, id, P_PRESS_SCALE, 1.0, want_x) {
                     self.scene_animate_at(i, id, P_PRESS_SCALE, want_x, anim);
                 }
             }
@@ -115,7 +115,7 @@ impl RuntimeCore {
                 changed = true;
                 if snap_reduced {
                     self.scene_set_at(i, id, P_PRESS_SCALE_Y, want_y);
-                } else if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS_SCALE_Y, 1.0, want_y) {
+                } else if self.scene_ready_from_rest_at(i, id, P_PRESS_SCALE_Y, 1.0, want_y) {
                     self.scene_animate_at(i, id, P_PRESS_SCALE_Y, want_y, anim);
                 }
             }
@@ -138,7 +138,7 @@ impl RuntimeCore {
             for (prop, target) in [(P_PRESS_OX, want[0]), (P_PRESS_OY, want[1])] {
                 if self.scene.store().target(id, prop).unwrap_or(0.0) != target {
                     changed = true;
-                    if paint_tracks::ready_from_rest(&mut self.scene, id, prop, 0.0, target) {
+                    if self.scene_ready_from_rest_at(i, id, prop, 0.0, target) {
                         self.scene_animate_at(i, id, prop, target, anim);
                     }
                 }
@@ -416,7 +416,7 @@ impl RuntimeCore {
             if held && !f.now && (f.on || !self.hand_carries(f.i)) { continue; }
             if f.on { track_active_id(&mut active_tracks, f.id); }
             let (prop, rest) = (f.kind.prop(), f.kind.rest());
-            if paint_tracks::ready_from_rest(&mut self.scene, f.id, prop, rest, f.target) {
+            if self.scene_ready_from_rest_at(f.i, f.id, prop, rest, f.target) {
                 if f.kind == FlipKind::Hover && unseen.get_or_insert_with(|| self.drew_nothing()).get(f.i).copied().unwrap_or(false) {
                     self.scene_set_at(f.i, f.id, prop, f.target);
                 } else {
@@ -450,10 +450,10 @@ impl RuntimeCore {
 /// Snaps track `prop` of node `id` back to `rest` immediately when it is away from rest.
 fn snap_track_to_rest(scene: &mut Scene, id: NodeId, prop: Prop<f32>, rest: f32) -> bool {
     if !scene.store().has(id, prop)
-        || (scene.store().target(id, prop) == Some(rest) && scene_access::get(scene, id, prop) == Some(rest))
+        || (scene.store().target(id, prop) == Some(rest) && scene_access::get_custom(scene, id, prop) == Some(rest))
     {
         return false;
     }
-    scene_access::set(scene, id, prop, rest);
+    scene_access::set_mounted(scene, id, prop, rest);
     true
 }

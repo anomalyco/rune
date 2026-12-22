@@ -22,6 +22,8 @@ fn resolve_scroll_pose_y_single_slot_lookup_matches_override_and_custom_anchor()
     );
     scene.frame_at(0.0);
 
+    let (empty_tree, empty_layout) = (crate::runtime::types::TreeState::new(), rune_layout::LayoutEngine::with_capacity(0));
+    let sctx = crate::runtime::motion::scene_access::SceneReadCtx::new(&empty_tree, &empty_layout, &scene);
     let exact = scene.exact_rect(child).unwrap();
     let pinh = Inh { dy: -16.5, rigid: [0.0, -16.5], ..Inh::default() };
     let pcold_scroll = InhCold { in_scroll: true, ..InhCold::DEFAULT };
@@ -31,12 +33,12 @@ fn resolve_scroll_pose_y_single_slot_lookup_matches_override_and_custom_anchor()
     for snap_disabled in [false, true] {
         for origin in [None, Some([0.5, 0.25])] {
             let a = resolve_scroll_pose_y(
-                &scene, child, None, r_exact, raw_edges_px, [0.0, -16.5], -1.0, origin,
+                sctx, child, None, r_exact, raw_edges_px, [0.0, -16.5], -1.0, origin,
                 [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, 1.0, &pcold_scroll, -24.75,
                 None, 1.0, 1.0, true, snap_disabled, false, 1.5,
             );
             let b = resolve_scroll_pose_y(
-                &scene, child, Some(exact), r_exact, raw_edges_px, [0.0, -16.5], -1.0, origin,
+                sctx, child, Some(exact), r_exact, raw_edges_px, [0.0, -16.5], -1.0, origin,
                 [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, 1.0, &pcold_scroll, -24.75,
                 None, 1.0, 1.0, true, snap_disabled, false, 1.5,
             );
@@ -51,12 +53,12 @@ fn resolve_scroll_pose_y_single_slot_lookup_matches_override_and_custom_anchor()
 
     // Verify custom scene anchor (y = 0.8) actually drives `pivot_y_px` when `origin` is None.
     let sp_custom = resolve_scroll_pose_y(
-        &scene, child, None, r_exact, raw_edges_px, [0.0, -16.5], -1.0, None,
+        sctx, child, None, r_exact, raw_edges_px, [0.0, -16.5], -1.0, None,
         [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, 1.0, &pcold_scroll, -24.75,
         None, 1.0, 1.0, true, false, false, 1.5,
     );
     let sp_mid = resolve_scroll_pose_y(
-        &scene, child, None, r_exact, raw_edges_px, [0.0, -16.5], -1.0, Some([0.5, 0.5]),
+        sctx, child, None, r_exact, raw_edges_px, [0.0, -16.5], -1.0, Some([0.5, 0.5]),
         [None, None], [80.0, 20.0], [0.0, 0.0], &pinh, 1.0, &pcold_scroll, -24.75,
         None, 1.0, 1.0, true, false, false, 1.5,
     );
@@ -238,8 +240,10 @@ fn growth_row_snapped_bottom_matches_shared_sibling_top_edge() {
         rigid_corr: [0.0, 0.0],
         ..InhCold::DEFAULT
     };
+    let (empty_tree, empty_layout) = (crate::runtime::types::TreeState::new(), rune_layout::LayoutEngine::with_capacity(0));
+    let sctx = crate::runtime::motion::scene_access::SceneReadCtx::new(&empty_tree, &empty_layout, &scene);
     let bottom = growth_row_snapped_bottom(
-        &scene,
+        sctx,
         fold_id,
         None,
         None,
@@ -327,8 +331,10 @@ fn growth_row_snapped_bottom_uses_post_after_delta_corr_instead_of_stale_pre_cor
     let rest_h = 500.4375_f32;
     let after_delta = 0.4375_f64;
 
+    let (empty_tree, empty_layout) = (crate::runtime::types::TreeState::new(), rune_layout::LayoutEngine::with_capacity(0));
+    let sctx = crate::runtime::motion::scene_access::SceneReadCtx::new(&empty_tree, &empty_layout, &scene);
     let without_after_corr = growth_row_snapped_bottom_with(
-        &scene,
+        sctx,
         row_id,
         None,
         None,
@@ -345,7 +351,7 @@ fn growth_row_snapped_bottom_uses_post_after_delta_corr_instead_of_stale_pre_cor
     )
     .unwrap();
     let with_after_corr = growth_row_snapped_bottom_with(
-        &scene,
+        sctx,
         row_id,
         None,
         None,

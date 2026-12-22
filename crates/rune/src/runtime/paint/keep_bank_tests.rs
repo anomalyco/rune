@@ -266,7 +266,9 @@ fn run_settled_prop_bank_invalidation(
     fresh.frame(1.0 / 60.0);
     let b_node = banked.core().tree.iter_nodes().find(|n| n.id == b_id).expect("seeded target");
     let epoch0 = b_node.epoch;
-    let flags0 = banked.core().scene.presented(b_id).expect("seeded presented").flags;
+    banked.core_mut().ensure_scene_mounted_id(b_id);
+    fresh.core_mut().ensure_scene_mounted_id(f_id);
+    let flags0 = banked.core().scene_presented(b_id).expect("seeded presented").flags;
     assert!(!banked.core().scene.store().is_node_animating(b_id), "{target_key}: seed must be settled");
 
     for rt in [&mut banked, &mut fresh] {
@@ -292,7 +294,7 @@ fn run_settled_prop_bank_invalidation(
     let b_idx = banked.core().tree.find_slot(|n| n.id == b_id).expect("target back");
     assert_eq!(banked.core().tree.node(b_idx).epoch, epoch0, "{target_key}: epoch must stay stable");
     assert_eq!(
-        banked.core().scene.presented(b_id).expect("returned presented").flags,
+        banked.core().scene_presented(b_id).expect("returned presented").flags,
         flags0,
         "{target_key}: Presented::flags must stay equal so invalidation relies on track fingerprint"
     );

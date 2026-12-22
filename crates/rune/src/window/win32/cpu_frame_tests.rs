@@ -1,5 +1,6 @@
 use super::{
-    BackoffEvent, Blit, FirstCopy, PresentOutcome, Shown, TIMER_FRAME, note_copy_last_rest,
+    BackoffEvent, Blit, FirstCopy, PresentOutcome, Shown, TIMER_FRAME, can_open_on_cpu,
+    note_copy_last_rest,
     settle_flags_for, should_lift_held_cloak, should_lift_show_cloak, win32_cpu_rest_visible,
 };
 use crate::window::state::rest::{REST_AFTER, SUSTAINED_TRIM_AFTER};
@@ -305,4 +306,30 @@ fn win32_cpu_rest_visible_and_copy_last_reject_held_transition_cloak() {
             soft_due: t0 + SUSTAINED_TRIM_AFTER,
         }
     );
+}
+
+#[test]
+fn can_open_on_cpu_and_hidden_start_reveal_lifecycle() {
+    for cpu_boot in [false, true] {
+        for launcher in [false, true] {
+            for terminal_gpu_policy in [false, true] {
+                assert_eq!(
+                    can_open_on_cpu(cpu_boot, launcher, terminal_gpu_policy),
+                    cpu_boot && !launcher && !terminal_gpu_policy,
+                    "({cpu_boot}, {launcher}, {terminal_gpu_policy})",
+                );
+            }
+        }
+    }
+
+    let (waiting, render_out) =
+        Shown::Nothing.advance_render((340, 619), false, false, false, &[], |_| {
+            panic!("first render before copy_first must not present via advance_render")
+        });
+    assert_eq!((waiting, render_out), (Shown::Waiting, PresentOutcome::Empty));
+    assert!(!should_lift_held_cloak(waiting));
+
+    let (copied, first_out) = waiting.advance_first((340, 619), || PresentOutcome::Blitted);
+    assert_eq!((copied, first_out), (Shown::Copied((340, 619)), FirstCopy::Copied));
+    assert!(should_lift_held_cloak(copied));
 }

@@ -259,6 +259,7 @@ impl TreeState {
         self.app_root = undo.saved_app_root;
         self.present_count = undo.saved_present_count;
         self.live_count = undo.saved_live_count;
+        self.implicit_static_count = undo.saved_implicit_static_count;
         if self.node_index.len() == self.live_count {
             self.node_index.mark_synced_unscanned(self.live_count);
         }

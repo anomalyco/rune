@@ -59,10 +59,10 @@ fn descendant_opacity(rt: &Runtime<()>, ancestor_key: &str, key: &str) -> f32 {
         return 0.0;
     };
     let node = rt.tree.node(idx);
-    if !rt.scene.contains(node.id) {
+    if !rt.core().scene_contains(node.id) {
         return 0.0;
     }
-    rt.scene.get(node.id, prop::OPACITY).unwrap_or(node.vis.opacity)
+    rt.core().scene_get(node.id, prop::OPACITY).unwrap_or(node.vis.opacity)
 }
 
 #[test]

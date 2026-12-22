@@ -135,6 +135,7 @@ impl Node {
     #[inline(always)] #[doc(hidden)] pub const fn flow(&self) -> crate::el::Flow { self.flags.flow() }
     #[inline(always)] #[doc(hidden)] pub const fn in_whole_rows(&self) -> bool { self.flags.has(NodeFlags::IN_WHOLE_ROWS) }
     #[inline(always)] #[doc(hidden)] pub const fn in_flow(&self) -> bool { self.flags.has(NodeFlags::IN_FLOW) }
+    #[inline(always)] #[doc(hidden)] pub const fn is_implicit_static(&self) -> bool { self.flags.has(NodeFlags::IMPLICIT_STATIC) }
     #[inline(always)] #[doc(hidden)] pub const fn has_table_overflow(&self) -> bool {
         self.motion_idx == NodeTables::OVERFLOW
             || self.hover_within_idx == NodeTables::OVERFLOW

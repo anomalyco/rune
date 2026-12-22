@@ -72,7 +72,7 @@ impl WindowFrame<'_> {
                 rt.paint.set_native_carets(false);
                 if !rt.paint.host_carets().is_empty() {
                     self.state.ran_loop_step = false;
-                    self.state.looped = None;
+                    self.state.clear_looped();
                     let more = self.host.app.frame(0.0);
                     info.runtime_animating |= more;
                     info.animating |= more;
@@ -317,7 +317,7 @@ impl WindowFrame<'_> {
                 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                 self.host.app.rt_mut().paint.set_native_materials(true);
                 self.state.ran_loop_step = false;
-                self.state.looped = None;
+                self.state.clear_looped();
                 let more = self.host.app.frame(0.0);
                 info.runtime_animating |= more;
                 info.animating |= more;

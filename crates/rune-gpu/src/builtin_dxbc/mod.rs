@@ -27,6 +27,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
+use std::cell::Cell;
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 use std::sync::OnceLock;
 #[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -99,9 +101,31 @@ static EXTRA_LIBRARIES: RwLock<Vec<RegisteredDxbcLibrary>> = RwLock::new(Vec::ne
 static MISSES: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
+rune_core::tls::thread_local! {
+    static FORCE_ENABLED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Temporarily overrides precompiled DXBC archive lookups on the calling thread without mutating
+/// the process environment.
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
+#[doc(hidden)]
+pub fn with_enabled<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCE_ENABLED.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(FORCE_ENABLED.with(|c| c.replace(Some(enabled))));
+    f()
+}
+
+#[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
 fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !rune_core::env::flag("RUNE_DISABLE_DXBC"))
+    FORCE_ENABLED.with(Cell::get).unwrap_or_else(|| {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| !rune_core::env::flag("RUNE_DISABLE_DXBC"))
+    })
 }
 
 /// Canonical lookup key for `(hash, constants, entry_point)`.
@@ -285,6 +309,7 @@ mod stub {
     #[inline(always)] pub fn lookup_builtin_dxbc_by_hash_with_constants(_: &Hash, _: &str, _: &[(&str, f64)]) -> Option<&'static [u8]> { None }
     #[inline(always)] pub fn lookup_builtin_dxbc(_: &str, _: &str) -> Option<&'static [u8]> { None }
     #[inline(always)] pub fn lookup_builtin_dxbc_with_constants(_: &str, _: &str, _: &[(&str, f64)]) -> Option<&'static [u8]> { None }
+    #[doc(hidden)] #[inline(always)] pub fn with_enabled<R>(_: bool, f: impl FnOnce() -> R) -> R { f() }
     #[doc(hidden)] #[inline(always)] pub fn dxbc_misses() -> usize { 0 }
 }
 #[cfg(not(any(target_os = "windows", test, feature = "test-shader-archives")))]

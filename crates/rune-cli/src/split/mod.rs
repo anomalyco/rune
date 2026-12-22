@@ -20,6 +20,7 @@ pub mod names;
 pub mod patch;
 pub mod plan;
 pub mod reloc;
+mod shared_guard;
 mod shared_prune;
 
 #[cfg(test)]
@@ -32,6 +33,8 @@ mod dense_tests;
 mod icf_tests;
 #[cfg(test)]
 mod reachability_tests;
+#[cfg(test)]
+mod shared_prune_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

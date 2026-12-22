@@ -1,12 +1,16 @@
 //! Outermost-first lexicographic pre-order keys (`TreeOrder`) and multi-list selection span /
 //! between-hash helpers across sibling and nested virtual lists.
 
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::ops::ControlFlow;
 
+use rune_core::tls::thread_local;
+
 use super::EndRef;
 use crate::el::virtual_list::VirtualList;
+use crate::runtime::rest::{register_thread_rest_hook, register_thread_trim_hook};
 use crate::runtime::types::TreeState;
 use crate::runtime::{Node, RuntimeCore};
 
@@ -307,15 +311,173 @@ impl Ord for TreeOrder {
     }
 }
 
-#[derive(Default)]
+pub(crate) type PreorderRankKey = (u64, usize, usize, usize, bool);
+
+pub(crate) const PREORDER_RANK_TRIM_CAP: usize = 4096;
+pub(crate) const INVALID_PREORDER_RANK_KEY: PreorderRankKey = (u64::MAX, 0, 0, 0, false);
+
 struct PreorderRankCache {
-    key: (u64, usize, usize, usize, bool),
+    key: PreorderRankKey,
     ranks: Vec<u32>,
 }
 
-rune_core::tls::thread_local! {
-    static PREORDER_RANK_CACHE: std::cell::RefCell<PreorderRankCache> =
-        const { std::cell::RefCell::new(PreorderRankCache { key: (u64::MAX, 0, 0, 0, false), ranks: Vec::new() }) };
+thread_local! {
+    static PREORDER_RANK_CACHE: RefCell<PreorderRankCache> = const {
+        RefCell::new(PreorderRankCache { key: INVALID_PREORDER_RANK_KEY, ranks: Vec::new() })
+    };
+    static PREORDER_RANK_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn trim_preorder_rank_cache() {
+    let evicted = PREORDER_RANK_CACHE
+        .try_with(|cell| {
+            let Ok(mut cache) = cell.try_borrow_mut() else {
+                return None;
+            };
+            if cache.ranks.capacity() > PREORDER_RANK_TRIM_CAP {
+                cache.key = INVALID_PREORDER_RANK_KEY;
+                return Some(std::mem::take(&mut cache.ranks));
+            }
+            None
+        })
+        .ok()
+        .flatten();
+    drop(evicted);
+}
+
+fn release_preorder_rank_cache() {
+    let evicted = PREORDER_RANK_CACHE
+        .try_with(|cell| {
+            let Ok(mut cache) = cell.try_borrow_mut() else {
+                return None;
+            };
+            cache.key = INVALID_PREORDER_RANK_KEY;
+            Some(std::mem::take(&mut cache.ranks))
+        })
+        .ok()
+        .flatten();
+    drop(evicted);
+}
+
+#[cold]
+#[inline(never)]
+fn register_preorder_rank_hooks() {
+    register_thread_trim_hook(trim_preorder_rank_cache);
+    register_thread_rest_hook(release_preorder_rank_cache);
+}
+
+#[inline]
+fn ensure_preorder_rank_hooks() {
+    if !PREORDER_RANK_HOOKS_REGISTERED
+        .try_with(|flag| flag.replace(true))
+        .unwrap_or(true)
+    {
+        register_preorder_rank_hooks();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn fallback_tree_order_rank(tree: &TreeState, slot: usize) -> usize {
+    let cap = tree.slot_cap();
+    let mut found = slot;
+    for (rank, s) in tree.walk_present().chain(tree.exiting_slots()).enumerate() {
+        if s < cap && s == slot {
+            let r = rank as u32;
+            found = if r != u32::MAX { r as usize } else { slot };
+        }
+    }
+    found
+}
+
+fn cached_tree_order_rank(tree: &TreeState, slot: usize) -> usize {
+    let synced = tree.topo_is_synced();
+    if !synced {
+        return slot;
+    }
+    let cap = tree.slot_cap();
+    let key = (
+        tree.nodes_gen(),
+        cap,
+        tree.storage_ptr(),
+        tree.exiting_count(),
+        synced,
+    );
+    ensure_preorder_rank_hooks();
+    let cached = PREORDER_RANK_CACHE
+        .try_with(|cell| {
+            let Ok(mut cache) = cell.try_borrow_mut() else {
+                return None;
+            };
+            if cache.key != key || cache.ranks.len() != cap {
+                cache.key = INVALID_PREORDER_RANK_KEY;
+                cache.ranks.clear();
+                cache.ranks.resize(cap, u32::MAX);
+                for (rank, s) in tree.walk_present().chain(tree.exiting_slots()).enumerate() {
+                    if s < cap {
+                        cache.ranks[s] = rank as u32;
+                    }
+                }
+                cache.key = key;
+            }
+            Some(
+                cache
+                    .ranks
+                    .get(slot)
+                    .copied()
+                    .filter(|&r| r != u32::MAX)
+                    .map_or(slot, |r| r as usize),
+            )
+        })
+        .ok()
+        .flatten();
+    cached.unwrap_or_else(|| fallback_tree_order_rank(tree, slot))
+}
+
+#[cfg(test)]
+pub(crate) fn preorder_rank_for_test(tree: &TreeState, slot: usize) -> usize {
+    cached_tree_order_rank(tree, slot)
+}
+
+#[cfg(test)]
+pub(crate) fn preorder_rank_cache_stats() -> Option<(PreorderRankKey, usize, usize)> {
+    PREORDER_RANK_CACHE
+        .try_with(|cell| {
+            let cache = cell.try_borrow().ok()?;
+            Some((cache.key, cache.ranks.len(), cache.ranks.capacity()))
+        })
+        .ok()
+        .flatten()
+}
+
+#[cfg(test)]
+pub(crate) fn seed_preorder_rank_cache_for_test(key: PreorderRankKey, ranks: Vec<u32>) {
+    ensure_preorder_rank_hooks();
+    let mut incoming = Some(ranks);
+    let mut evicted = None;
+    PREORDER_RANK_CACHE
+        .try_with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut()
+                && let Some(next) = incoming.take()
+            {
+                cache.key = key;
+                evicted = Some(std::mem::replace(&mut cache.ranks, next));
+            }
+        })
+        .ok();
+    drop(evicted);
+    drop(incoming);
+}
+
+#[cfg(test)]
+pub(crate) fn with_preorder_rank_cache_borrowed_for_test<R>(f: impl FnOnce() -> R) -> Option<R> {
+    PREORDER_RANK_CACHE
+        .try_with(|cell| {
+            let _held = cell.try_borrow_mut().ok()?;
+            Some(f())
+        })
+        .ok()
+        .flatten()
 }
 
 fn build_tree_order_with<'a>(
@@ -382,37 +544,7 @@ impl RuntimeCore {
     /// falling back to `slot` only when `SlotTopo` is unsynced.
     #[inline]
     #[doc(hidden)] pub fn tree_order_rank(&self, slot: usize) -> usize {
-        let synced = self.tree.topo_is_synced();
-        if !synced {
-            return slot;
-        }
-        let cap = self.tree.slot_cap();
-        let key = (
-            self.tree.nodes_gen(),
-            cap,
-            self.tree.storage_ptr(),
-            self.tree.exiting_count(),
-            synced,
-        );
-        PREORDER_RANK_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            if cache.key != key || cache.ranks.len() != cap {
-                cache.key = key;
-                cache.ranks.clear();
-                cache.ranks.resize(cap, u32::MAX);
-                for (rank, s) in self.tree.walk_present().chain(self.tree.exiting_slots()).enumerate() {
-                    if s < cap {
-                        cache.ranks[s] = rank as u32;
-                    }
-                }
-            }
-            cache
-                .ranks
-                .get(slot)
-                .copied()
-                .filter(|&r| r != u32::MAX)
-                .map_or(slot, |r| r as usize)
-        })
+        cached_tree_order_rank(&self.tree, slot)
     }
 
     /// Outermost-first virtual-row steps enclosing `node` (excluding `node` itself).

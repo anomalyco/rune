@@ -143,7 +143,7 @@ fn populate_preview_scene(
         let live_id = live_scene.and_then(|(_, ids, _)| ids.get(i).copied());
         let src_scene = live_scene.map(|(s, _, _)| s);
         let baked_scale = live_scene.and_then(|(_, _, scales)| scales.get(i).copied()).unwrap_or(1.0);
-        let live_presented = src_scene.zip(live_id).and_then(|(s, id)| scene_access::presented(s, id));
+        let live_presented = src_scene.zip(live_id).and_then(|(s, id)| s.presented(id));
         let opacity = if i == 0 && let Some(ov) = root_opacity_override { ov } else { live_presented.map_or(n.vis.opacity, |p| p.opacity) };
         let radii = match live_presented {
             Some(p) if baked_scale > 0.0 && (baked_scale - 1.0).abs() > 1e-5 => p.radius.0.map(|v| v * baked_scale),
@@ -160,27 +160,27 @@ fn populate_preview_scene(
         if n.static_scale != 1.0 && live_scene.is_none() { scene.set(n.id, P_SCALE, n.static_scale); }
         let rot = live_presented.map_or(n.vis.rotate, |p| p.transform.rotate);
         if rot != 0.0 { scene.set(n.id, prop::ROTATION, rot); }
-        let ry = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get(s, id, P_ROTATE_Y)).unwrap_or(n.vis.rotate_y);
+        let ry = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get_custom(s, id, P_ROTATE_Y)).unwrap_or(n.vis.rotate_y);
         if ry != 0.0 { scene.set(n.id, P_ROTATE_Y, ry); }
-        let rx = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get(s, id, P_ROTATE_X)).unwrap_or(n.vis.rotate_x);
+        let rx = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get_custom(s, id, P_ROTATE_X)).unwrap_or(n.vis.rotate_x);
         if rx != 0.0 { scene.set(n.id, P_ROTATE_X, rx); }
         let blur = live_presented.map_or(n.vis.blur, |p| p.blur);
         if blur != 0.0 { scene.set(n.id, prop::BLUR, blur); }
-        let fill = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get(s, id, P_FILL)).unwrap_or(n.vis.fill);
+        let fill = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get_custom(s, id, P_FILL)).unwrap_or(n.vis.fill);
         if fill.a > 0.0 { scene.set(n.id, P_FILL, fill); }
         if n.vis.border_width() > 0.0 {
-            let border = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get(s, id, P_BORDER)).unwrap_or_else(|| n.vis.border());
+            let border = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get_custom(s, id, P_BORDER)).unwrap_or_else(|| n.vis.border());
             scene.set(n.id, P_BORDER, border);
-            if let Some(bb) = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get(s, id, P_BORDER_BOTTOM)).or(n.vis.border_bottom) {
+            if let Some(bb) = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get_custom(s, id, P_BORDER_BOTTOM)).or(n.vis.border_bottom) {
                 scene.set(n.id, P_BORDER_BOTTOM, bb);
             }
         }
-        if let Some(tc) = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get(s, id, P_TEXT)).or_else(|| paint_tracks::text_color(n)) {
+        if let Some(tc) = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get_custom(s, id, P_TEXT)).or_else(|| paint_tracks::text_color(n)) {
             scene.set(n.id, P_TEXT, tc);
         }
         if n.vis.icon_turn != 0.0 { scene.set(n.id, P_ICON_TURN, n.vis.icon_turn); }
-        if let Some(ca) = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get(s, id, P_CONIC_ANGLE)) { scene.set(n.id, P_CONIC_ANGLE, ca); }
-        if let Some(dp) = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get(s, id, P_DASH_PHASE)) { scene.set(n.id, P_DASH_PHASE, dp); }
+        if let Some(ca) = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get_custom(s, id, P_CONIC_ANGLE)) { scene.set(n.id, P_CONIC_ANGLE, ca); }
+        if let Some(dp) = src_scene.zip(live_id).and_then(|(s, id)| scene_access::get_custom(s, id, P_DASH_PHASE)) { scene.set(n.id, P_DASH_PHASE, dp); }
     }
     let _ = scene.frame();
     scene

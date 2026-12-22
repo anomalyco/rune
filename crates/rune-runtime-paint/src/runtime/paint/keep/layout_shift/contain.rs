@@ -157,7 +157,7 @@ pub(super) fn verify_self_origin_node(
     if anim
         && !steps
         && (rt.scene_rest(n.id).is_some()
-            || (in_scroll && in_scroll_rest_fallback(&rt.scene, n.id, s).is_some()))
+            || (in_scroll && in_scroll_rest_fallback(rt.scene_ctx(), n.id, s).is_some()))
     {
         return None;
     }
@@ -259,7 +259,7 @@ pub(super) fn resting_parent_x_matches(
     for_hit: bool,
 ) -> Option<[f32; 4]> {
     let idx = tree.slot_of_id(id)?;
-    let (n, h, p) = (tree.node(idx), paint.inh_scratch[idx], scene_access::presented_at(scene, idx, id)?);
+    let (n, h, p) = (tree.node(idx), paint.inh_scratch[idx], scene_access::presented_at(scene_access::SceneReadCtx::from_geom(tree, geom, scene), idx, id)?);
     let (mut rect_pt, _) = offscreen_node_rect_px(&p, n, geom, h.dx, h.dy, paint.row_h_at(idx), s);
     if h.opacity <= 0.001 && paint.inh_cold_of(&h).group_hidden {
         let gr = n
@@ -416,7 +416,7 @@ pub(super) fn is_zero_phase_scroll(pinh: &Inh, pcold: &InhCold) -> bool {
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn scroll_clip_only_exact(
-    scene: &Scene,
+    sctx: scene_access::SceneReadCtx<'_>,
     id: NodeId,
     sr: [f32; 4],
     pinh: &Inh,
@@ -433,7 +433,7 @@ pub(super) fn scroll_clip_only_exact(
         s,
     );
     let sp = crate::runtime::paint::build::scroll_pose::resolve_scroll_pose_y(
-        scene,
+        sctx,
         id,
         None,
         sr,

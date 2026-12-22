@@ -247,12 +247,15 @@ pub(super) fn parse_link_label(
             i += 2;
             continue;
         }
-        let ch = buf[i..end].chars().next()?;
+        if b.is_ascii() {
+            i += 1;
+        } else {
+            i += buf[i..end].chars().next()?.len_utf8();
+        }
         chars += 1;
         if chars > MAX_LABEL_CHARS {
             return None;
         }
-        i += ch.len_utf8();
     }
     cache.no_close_bracket = end;
     None
@@ -280,14 +283,18 @@ pub(crate) fn is_valid_raw_label(raw: &str) -> bool {
             i += 2;
             continue;
         }
-        let Some(ch) = raw[i..].chars().next() else {
-            return false;
-        };
+        if b.is_ascii() {
+            i += 1;
+        } else {
+            let Some(ch) = raw[i..].chars().next() else {
+                return false;
+            };
+            i += ch.len_utf8();
+        }
         chars += 1;
         if chars > MAX_LABEL_CHARS {
             return false;
         }
-        i += ch.len_utf8();
     }
     true
 }
@@ -298,10 +305,21 @@ pub(super) fn extract_footnote_label(raw: &str) -> Option<&str> {
     if label.is_empty() || label.len() > MAX_LABEL_CHARS * 4 {
         return None;
     }
+    let bytes = label.as_bytes();
+    let mut i = 0usize;
     let mut chars = 0usize;
-    for ch in label.chars() {
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii() {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'[' | b']' | b'^') {
+                return None;
+            }
+            i += 1;
+        } else {
+            i += label[i..].chars().next()?.len_utf8();
+        }
         chars += 1;
-        if chars > MAX_LABEL_CHARS || matches!(ch, ' ' | '\t' | '\n' | '\r' | '[' | ']' | '^') {
+        if chars > MAX_LABEL_CHARS {
             return None;
         }
     }

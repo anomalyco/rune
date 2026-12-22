@@ -1,37 +1,150 @@
 //! Highlights' language names and token types, from `languages.js` and `token-types.js` in
-//! `@pierre/highlights` 0.7.0, packed into flat ASCII pools and `u16`/`u8` index tables.
+//! `@pierre/highlights` 0.7.0, packed into flat ASCII pools and block-16 `u16`/`u8` index tables.
 
 use core::cmp::Ordering;
 
 pub(crate) const ALIAS_COUNT: usize = 447;
 pub(crate) const NAME_COUNT: usize = 191;
 pub(crate) const TOKEN_COUNT: usize = 75;
+const BLOCK_SIZE: usize = 16;
+const ALIAS_BLOCK_COUNT: usize = ALIAS_COUNT.div_ceil(BLOCK_SIZE);
+const TOKEN_BLOCK_COUNT: usize = TOKEN_COUNT.div_ceil(BLOCK_SIZE);
 
 const _: () = {
     assert!(ALIAS_POOL.len() <= u16::MAX as usize);
     assert!(TOKEN_POOL.len() <= u16::MAX as usize);
     assert!(NAME_COUNT <= u8::MAX as usize);
     assert!(TOKEN_COUNT <= u8::MAX as usize);
+    assert!(ALIAS_BLOCK_COUNT == 28);
+    assert!(TOKEN_BLOCK_COUNT == 5);
+    assert!(MAX_ALIAS_LEN == 18 && MAX_ALIAS_LEN <= u8::MAX as usize);
+    assert!(MAX_TOKEN_LEN == 26 && MAX_TOKEN_LEN <= u8::MAX as usize);
+    assert!(is_strictly_sorted_ascii_lower(ALIAS_POOL.as_bytes(), &ALIAS_OFFS));
 };
+
+struct PackedIndex<const N: usize, const B: usize> {
+    block_offs: [u16; B],
+    lens: [u8; N],
+    max_len: usize,
+}
+
+const fn is_strictly_sorted_ascii_lower(pool: &[u8], offs: &[u16]) -> bool {
+    let mut i = 0usize;
+    while i + 1 < offs.len() {
+        let start = offs[i] as usize;
+        let end = offs[i + 1] as usize;
+        if start >= end || end > pool.len() {
+            return false;
+        }
+        let mut j = start;
+        while j < end {
+            if !pool[j].is_ascii() || pool[j].is_ascii_uppercase() {
+                return false;
+            }
+            j += 1;
+        }
+        if i > 0 {
+            let prev = offs[i - 1] as usize;
+            let a_len = start - prev;
+            let b_len = end - start;
+            let min_len = if a_len < b_len { a_len } else { b_len };
+            let mut k = 0usize;
+            while k < min_len && pool[prev + k] == pool[start + k] {
+                k += 1;
+            }
+            let lt = if k < min_len { pool[prev + k] < pool[start + k] } else { a_len < b_len };
+            if !lt {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn pack_pool_index<const N: usize, const B: usize>(
+    pool: &[u8],
+    offs: &[u16],
+) -> PackedIndex<N, B> {
+    assert!(offs.len() == N + 1 && B == N.div_ceil(BLOCK_SIZE));
+    assert!(offs[0] == 0 && offs[N] as usize == pool.len());
+    let mut block_offs = [0u16; B];
+    let mut lens = [0u8; N];
+    let mut max_len = 0usize;
+    let mut i = 0usize;
+    while i < N {
+        let start = offs[i] as usize;
+        let end = offs[i + 1] as usize;
+        assert!(start < end, "pool entry must be non-empty");
+        let len = end - start;
+        assert!(len <= u8::MAX as usize, "pool entry length exceeds u8::MAX");
+        if len > max_len {
+            max_len = len;
+        }
+        if i % BLOCK_SIZE == 0 {
+            block_offs[i / BLOCK_SIZE] = offs[i];
+        }
+        lens[i] = len as u8;
+        i += 1;
+    }
+    PackedIndex { block_offs, lens, max_len }
+}
+
+#[inline]
+fn pool_entry(pool: &'static str, block_offs: &[u16], lens: &[u8], idx: usize) -> &'static str {
+    let len = usize::from(lens[idx]);
+    let block = idx / BLOCK_SIZE;
+    let mut start = usize::from(block_offs[block]);
+    for &entry_len in &lens[block * BLOCK_SIZE..idx] {
+        start += usize::from(entry_len);
+    }
+    &pool[start..start + len]
+}
 
 #[inline]
 fn alias_name(idx: usize) -> &'static str {
-    let start = usize::from(ALIAS_OFFS_TABLE[idx]);
-    let end = usize::from(ALIAS_OFFS_TABLE[idx + 1]);
-    &ALIAS_POOL[start..end]
+    pool_entry(ALIAS_POOL, &ALIAS_BLOCK_OFFS, &ALIAS_LENS, idx)
 }
 
 /// Looks up a language name or alias ignoring ASCII case, returning its lexer id.
 pub(crate) fn lookup_alias_ignore_ascii_case(name: &str) -> Option<u8> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_ALIAS_LEN {
+        return None;
+    }
+    let mut folded = [0u8; MAX_ALIAS_LEN];
+    for (dst, &src) in folded.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let needle = &folded[..bytes.len()];
+    let pool = ALIAS_POOL.as_bytes();
+
     let mut lo = 0usize;
-    let mut hi = ALIAS_COUNT;
+    let mut hi = ALIAS_BLOCK_COUNT;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let lower = name.bytes().map(|b| b.to_ascii_lowercase());
-        match alias_name(mid).bytes().cmp(lower) {
+        let head = usize::from(ALIAS_BLOCK_OFFS[mid]);
+        let len = usize::from(ALIAS_LENS[mid * BLOCK_SIZE]);
+        match pool[head..head + len].cmp(needle) {
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
-            Ordering::Equal => return Some(ALIAS_IDS[mid]),
+            Ordering::Equal => return Some(ALIAS_IDS[mid * BLOCK_SIZE]),
+        }
+    }
+    if lo == 0 {
+        return None;
+    }
+
+    let block = lo - 1;
+    let first = block * BLOCK_SIZE;
+    let end = (first + BLOCK_SIZE).min(ALIAS_COUNT);
+    let mut offset = usize::from(ALIAS_BLOCK_OFFS[block]) + usize::from(ALIAS_LENS[first]);
+    for i in first + 1..end {
+        let len = usize::from(ALIAS_LENS[i]);
+        match pool[offset..offset + len].cmp(needle) {
+            Ordering::Less => offset += len,
+            Ordering::Equal => return Some(ALIAS_IDS[i]),
+            Ordering::Greater => return None,
         }
     }
     None
@@ -39,7 +152,12 @@ pub(crate) fn lookup_alias_ignore_ascii_case(name: &str) -> Option<u8> {
 
 /// Iterates over every `(alias, lexer_id)` pair in sorted alias order.
 pub(crate) fn aliases() -> impl Iterator<Item = (&'static str, u8)> {
-    (0..ALIAS_COUNT).map(|i| (alias_name(i), ALIAS_IDS[i]))
+    let mut offset = 0usize;
+    ALIAS_LENS.iter().zip(ALIAS_IDS.iter()).map(move |(&len, &id)| {
+        let start = offset;
+        offset += usize::from(len);
+        (&ALIAS_POOL[start..offset], id)
+    })
 }
 
 /// Returns the canonical lexer name for `id` (`id < NAME_COUNT`).
@@ -51,14 +169,25 @@ pub(crate) fn name(id: usize) -> &'static str {
 /// Returns the Zed capture name for token `id` (`id < TOKEN_COUNT`).
 #[inline]
 pub(crate) fn token(id: usize) -> &'static str {
-    let start = usize::from(TOKEN_OFFS_TABLE[id]);
-    let end = usize::from(TOKEN_OFFS_TABLE[id + 1]);
-    &TOKEN_POOL[start..end]
+    pool_entry(TOKEN_POOL, &TOKEN_BLOCK_OFFS, &TOKEN_LENS, id)
 }
 
 /// Looks up a token id by exact Zed capture name.
 pub(crate) fn lookup_token(name: &str) -> Option<u8> {
-    (0..TOKEN_COUNT).find(|&i| token(i) == name).map(|i| i as u8)
+    let needle = name.as_bytes();
+    if needle.is_empty() || needle.len() > MAX_TOKEN_LEN {
+        return None;
+    }
+    let pool = TOKEN_POOL.as_bytes();
+    let mut offset = 0usize;
+    for (i, &raw_len) in TOKEN_LENS.iter().enumerate() {
+        let len = usize::from(raw_len);
+        if len == needle.len() && &pool[offset..offset + len] == needle {
+            return Some(i as u8);
+        }
+        offset += len;
+    }
+    None
 }
 
 const fn pool_bytes_eq(pool: &str, start: u16, end: u16, expected: &[u8]) -> bool {
@@ -150,9 +279,13 @@ const ALIAS_OFFS: [u16; ALIAS_COUNT + 1] = [
     2187, 2189, 2196, 2199, 2202, 2205, 2209, 2213, 2216, 2225, 2228, 2231, 2233, 2236,
 ];
 
-// Keep the `ALIAS_OFFS` literal as `const` for `const fn name_bytes_eq` and `web.test.mjs`,
-// and emit a single `static` copy so inlined runtime lookups share one `.rodata` table.
-static ALIAS_OFFS_TABLE: [u16; ALIAS_COUNT + 1] = ALIAS_OFFS;
+// Keep the `ALIAS_OFFS` literal as `const` for `const fn name_bytes_eq`, `ALIAS_PACKED`, and
+// `web.test.mjs` (unreferenced at runtime); emit one `static` block-16 checkpoint + `u8` index.
+const ALIAS_PACKED: PackedIndex<ALIAS_COUNT, ALIAS_BLOCK_COUNT> =
+    pack_pool_index(ALIAS_POOL.as_bytes(), &ALIAS_OFFS);
+const MAX_ALIAS_LEN: usize = ALIAS_PACKED.max_len;
+static ALIAS_BLOCK_OFFS: [u16; ALIAS_BLOCK_COUNT] = ALIAS_PACKED.block_offs;
+static ALIAS_LENS: [u8; ALIAS_COUNT] = ALIAS_PACKED.lens;
 
 static ALIAS_IDS: [u8; ALIAS_COUNT] = [
     20, 150, 1, 174, 174, 2, 2, 9, 2, 3, 3, 3, 4, 174, 5, 5, 6, 7, 8, 70, 174, 9, 10, 10, 11, 3,
@@ -217,7 +350,13 @@ const TOKEN_OFFS: [u16; TOKEN_COUNT + 1] = [
     714, 732, 748, 770, 774, 778, 791, 800, 808, 828, 843, 860, 870, 884, 891, 901, 911,
 ];
 
-static TOKEN_OFFS_TABLE: [u16; TOKEN_COUNT + 1] = TOKEN_OFFS;
+// Keep `TOKEN_OFFS` as `const` for `const fn token_bytes_eq` and `TOKEN_PACKED` (unreferenced at
+// runtime); emit one `static` block-16 checkpoint + `u8` length index.
+const TOKEN_PACKED: PackedIndex<TOKEN_COUNT, TOKEN_BLOCK_COUNT> =
+    pack_pool_index(TOKEN_POOL.as_bytes(), &TOKEN_OFFS);
+const MAX_TOKEN_LEN: usize = TOKEN_PACKED.max_len;
+static TOKEN_BLOCK_OFFS: [u16; TOKEN_BLOCK_COUNT] = TOKEN_PACKED.block_offs;
+static TOKEN_LENS: [u8; TOKEN_COUNT] = TOKEN_PACKED.lens;
 
 #[cfg(test)]
 mod tests {
@@ -297,3 +436,7 @@ mod tests {
         assert_eq!(lookup_token("no.such.token"), None);
     }
 }
+
+#[cfg(test)]
+#[path = "langs_fast_tests.rs"]
+mod langs_fast_tests;

@@ -156,9 +156,60 @@ impl RuntimeCore {
         if FORCE_GENERAL_RELAYOUT.with(std::cell::Cell::get) {
             return Some(root_slot);
         }
-        let Self { tree, scene, .. } = self;
+        struct MovedBatch<'a> {
+            paint: &'a mut crate::runtime::paint::state::PaintState,
+            moved: [NodeId; 32],
+            moved_len: usize,
+            orig: [NodeId; 32],
+            orig_len: usize,
+        }
+        impl MovedBatch<'_> {
+            #[inline(always)]
+            fn push_moved(&mut self, id: NodeId) {
+                if self.moved_len == self.moved.len() {
+                    crate::runtime::hooks::paint::record_moved_slice(self.paint, &self.moved);
+                    self.moved_len = 0;
+                }
+                self.moved[self.moved_len] = id;
+                self.moved_len += 1;
+            }
+            #[inline(always)]
+            fn push_orig(&mut self, id: NodeId) {
+                if self.orig_len == self.orig.len() {
+                    crate::runtime::hooks::paint::record_origin_moved_slice(self.paint, &self.orig);
+                    self.orig_len = 0;
+                }
+                self.orig[self.orig_len] = id;
+                self.orig_len += 1;
+            }
+        }
+        impl Drop for MovedBatch<'_> {
+            #[inline(always)]
+            fn drop(&mut self) {
+                if self.moved_len != 0 {
+                    crate::runtime::hooks::paint::record_moved_slice(self.paint, &self.moved[..self.moved_len]);
+                }
+                if self.orig_len != 0 {
+                    crate::runtime::hooks::paint::record_origin_moved_slice(self.paint, &self.orig[..self.orig_len]);
+                }
+            }
+        }
+
+        let Self { tree, scene, paint, .. } = self;
         let old_view = tree.old_tree_view(old_scratch, undo);
         let curr_geom = apply_geom(tree, taffy);
+        let has_implicit = tree.implicit_static_count() != 0;
+        let track_moved = has_implicit && paint.keep.as_slot().is_some();
+        let boxes_clean = track_moved && taffy.boxes_clean_since_apply();
+        let prev_geom = track_moved.then(|| tree.prev_geom(taffy));
+        let mut prev_cursor: Option<rune_layout::PrevBoxesCursor<'_>> = None;
+        let mut batch = MovedBatch {
+            paint,
+            moved: [NodeId(0); 32],
+            moved_len: 0,
+            orig: [NodeId(0); 32],
+            orig_len: 0,
+        };
         let mut cur = Some(root_slot);
         while let Some(i) = cur {
             if !full_walk && dirty_anc_gen.get(i).copied() != Some(dirty_epoch) {
@@ -178,8 +229,49 @@ impl RuntimeCore {
                 return Some(i);
             }
             debug_assert!(n.text().is_none_or(|t| t.reveal < 0.0));
+            if has_implicit && n.is_implicit_static() {
+                if track_moved {
+                    let (changed, orig_changed) = if n.geom_flags.0 == 0
+                        && old.geom_flags.0 == 0
+                        && !n.deferred_offscreen()
+                        && n.taffy == old.taffy
+                    {
+                        if !boxes_clean {
+                            (true, true)
+                        } else if !taffy.is_box_written(n.taffy) {
+                            (false, false)
+                        } else {
+                            let cb = taffy.try_box_layout(n.taffy);
+                            let ob = prev_cursor
+                                .get_or_insert_with(|| taffy.prev_boxes_cursor())
+                                .prev_box_layout_written(old.taffy);
+                            let oc = cb.x.to_bits() != ob.x.to_bits() || cb.y.to_bits() != ob.y.to_bits();
+                            (oc || cb.w.to_bits() != ob.w.to_bits() || cb.h.to_bits() != ob.h.to_bits(), oc)
+                        }
+                    } else if !boxes_clean {
+                        (true, true)
+                    } else {
+                        let sr = curr_geom.local_tree(tree, i);
+                        let or = prev_geom.unwrap().local_of_old(&old_view, old);
+                        let oc = sr.x.to_bits() != or.x.to_bits() || sr.y.to_bits() != or.y.to_bits();
+                        (oc || sr.w.to_bits() != or.w.to_bits() || sr.h.to_bits() != or.h.to_bits(), oc)
+                    };
+                    if changed {
+                        batch.push_moved(n.id);
+                        if orig_changed && tree.first_present_child(i).is_some() {
+                            batch.push_orig(n.id);
+                        }
+                    }
+                }
+                continue;
+            }
             let scene_rect = curr_geom.local_tree(tree, i);
-            scene.set_frame(n.id, scene_rect, LayoutAnim::INSTANT);
+            let ext = i as u32;
+            if scene.slot_raw(ext) != rune_motion::SCENE_NONE {
+                scene.set_frame_by_slot(ext, scene_rect, LayoutAnim::INSTANT);
+            } else {
+                scene.set_frame(n.id, scene_rect, LayoutAnim::INSTANT);
+            }
         }
         #[cfg(any(test, feature = "test-helpers"))]
         PURE_STATIC_RELAYOUT_HITS.with(|c| c.set(c.get().saturating_add(1)));

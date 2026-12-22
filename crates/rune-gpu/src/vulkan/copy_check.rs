@@ -367,6 +367,7 @@ impl PendingTransferBatch {
     /// Returns `true` when recording a write-only transfer to `dst` (such as `vkCmdFillBuffer`)
     /// requires flushing the deferred barrier first due to a WAW or WAR hazard against the
     /// pending run, or because the inline span cap is full.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn needs_flush_before_write(&self, dst: BufferSpan) -> bool {
@@ -523,7 +524,7 @@ mod tests {
         enc_dj.copy_buffer_to_buffer(&src, 32, &u0, 32, 32).expect("dj1");
         assert_eq!(enc_dj.transfer_write_barriers, 0);
         enc_dj.flush_pending_transfer_barrier();
-        assert_eq!((enc_dj.transfer_write_barriers, cmds(&enc_dj)), (1, 4));
+        assert_eq!((enc_dj.pre_transfer.emitted, enc_dj.transfer_write_barriers, cmds(&enc_dj)), (1, 1, 5));
         drop(enc_dj);
 
         for (s0, d0, o0, s1, d1, o1) in [

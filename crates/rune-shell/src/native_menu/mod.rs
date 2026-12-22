@@ -197,7 +197,7 @@ impl crate::app::shell_hooks::NativeMenuGuardHost for guard::MenuGuard {
     #[inline] fn detach_destroyed(&mut self) { Self::detach_destroyed(self); }
     #[inline] fn has_native_menubar(&self) -> bool { Self::has_native_menubar(self) }
     #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
-    #[inline] fn match_accelerator(&self, physical: Option<rune_el::shortcuts::PhysicalKeyCode>, logical: Option<&crate::KeyEvent>, mods: crate::Mods) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)> { Self::match_accelerator(self, physical, logical, mods) }
+    #[inline] fn match_accelerator(&self, physical: Option<rune_el::shortcuts::PhysicalKeyCode>, logical: Option<&crate::KeyEvent>, mods: crate::Mods, alt_graph: bool) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)> { Self::match_accelerator(self, physical, logical, mods, alt_graph) }
     #[inline] fn sync_app_menu_title(&mut self, runtime_core: &mut crate::runtime::RuntimeCore) -> bool { Self::sync_app_menu_title(self, runtime_core) }
     #[inline] fn fire(&self, selector: &str) -> Result<(), MenuError> { Self::fire(self, selector) }
     #[cfg(not(target_arch = "wasm32"))]

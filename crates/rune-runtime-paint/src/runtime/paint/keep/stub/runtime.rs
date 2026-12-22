@@ -286,6 +286,7 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
     fn note_marquee(
         &mut self,
         _tree: &crate::runtime::types::TreeState,
+        _geom: crate::runtime::types::NodeGeom<'_>,
         _anchors: (bool, Option<&KeyIndex>),
         _motion: &crate::runtime::tracks::MotionState,
         _scene: &Scene,
@@ -325,7 +326,7 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
     fn slide_anchor(&mut self, _tree: &crate::runtime::types::TreeState, _geom: crate::runtime::types::NodeGeom<'_>, _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _s: f32, _reduced_motion: bool, _i: usize, _rect: [f32; 4], _exact: [f32; 4], r: [f32; 4], _k: f32) -> [f32; 4];
     fn note_slide(&mut self, _tree: &crate::runtime::types::TreeState, _geom: crate::runtime::types::NodeGeom<'_>, _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _instances_len: usize, _s: f32, _viewport: (f32, f32), _reduced_motion: bool, _root_inh: Inh, _i: usize, _outer: [[f32; 4]; 3], _rect: [f32; 4], _r: [f32; 4], _scales: (f32, f32));
     fn marquee_snaps(tree: &crate::runtime::types::TreeState, motion: &crate::runtime::tracks::MotionState, reduced_motion: bool, i: usize) -> bool;
-    fn note_marquee(&mut self, _tree: &crate::runtime::types::TreeState, _anchors: (bool, Option<&KeyIndex>), _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _instances_len: usize, _s: f32, _viewport: (f32, f32), _pinh: &Inh, _pcold: &InhCold, _i: usize, _pose_ok: bool, _outer: [[f32; 4]; 3]);
+    fn note_marquee(&mut self, _tree: &crate::runtime::types::TreeState, _geom: crate::runtime::types::NodeGeom<'_>, _anchors: (bool, Option<&KeyIndex>), _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _instances_len: usize, _s: f32, _viewport: (f32, f32), _pinh: &Inh, _pcold: &InhCold, _i: usize, _pose_ok: bool, _outer: [[f32; 4]; 3]);
 }
 
 impl PaintKeepStubRuntimeCoreExt for RuntimeCore {

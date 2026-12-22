@@ -223,7 +223,7 @@ fn retained_exit_pruning_does_not_change_the_view_print() {
     let mut rt = app(false);
     let before = rt.view_print();
     let id = rt.tree.iter_nodes().last().unwrap().id;
-    rt.scene.remove(id);
+    rt.core_mut().scene_remove(id);
     let exiting = rt.view_print();
     assert!(before.first_difference(&exiting).is_some());
     rt.scene.set_time(10.0); rt.scene.frame(); rt.prune_exited();

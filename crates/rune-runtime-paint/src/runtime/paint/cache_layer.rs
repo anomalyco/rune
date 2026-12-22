@@ -507,7 +507,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
         if !text.has_animated_icons() {
             return false;
         }
-        let el_pb = scene_access::get(scene, n.id, P_ICON_PROGRESS)
+        let el_pb = scene_access::get_custom(scene, n.id, P_ICON_PROGRESS)
             .map(crate::AnimPlayback::progress)
             .unwrap_or(n.vis.icon_playback);
         n.vis.icon.as_ref().is_some_and(|(ic, _)| {

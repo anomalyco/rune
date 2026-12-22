@@ -845,8 +845,8 @@ fn paint_cycle_tick_refuses_while_store_track_running() {
     rt.frame(0.0);
     let target_id = rt.tree.iter_nodes().find(|n| n.named("box")).unwrap().id;
     // Start a track directly in the store while the runtime otherwise rests on its stepped cycle.
-    rt.scene.set(target_id, P_HOVER, 1.0);
-    rt.scene.animate(target_id, P_HOVER, 0.0, rune_motion::Curve::tween(0.2, rune_motion::Easing::EASE_OUT));
+    rt.core_mut().scene_set(target_id, P_HOVER, 1.0);
+    rt.core_mut().scene_animate(target_id, P_HOVER, 0.0, rune_motion::Curve::tween(0.2, rune_motion::Easing::EASE_OUT));
     assert!(rt.scene.store().running());
     // Push the loop wake into the past so wall >= due.
     rt.motion.set_loop_wake((0.0, 0.0));

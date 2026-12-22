@@ -523,6 +523,9 @@ impl PaintKeepCoreExt for RuntimeCore {
         self.prepare_virtual_origins(n);
         if !self.paint.keep.or_init().on {
             let has_flights = flying || !self.motion.flights().is_empty();
+            self.paint.origin_moved.clear();
+            self.paint.deferred_width_rows.clear();
+            self.paint.deferred_width_spans.clear();
             self.paint.keep.or_insert().clear_dirty_slots();
             cold::finish_begin_off(self, cold::BeginOffCtx { n, live_n, has_flights, prev_key, key, retry_stamp_ok, was_off_once, has_sticky, prev_has_sticky, has_lifted, layer_order_gen, cur_epoch, text_fill_gen, cur_focus_flags, cur_default_ring, cur_links });
             self.paint.dirty_epochs_clean = true;
@@ -536,12 +539,53 @@ impl PaintKeepCoreExt for RuntimeCore {
         // `mark_focus_dirty`, `mark_links_dirty`, and the `has_sticky` branch above already set
         // `SCAN_LAYOUT_CAND` alongside `SCAN_MOVED`, so no extra `0..n` scan is needed here.
         k.cur_bank_stamps.clear();
-        if k.swapped_from_bank {
+        let swapped_from_bank = k.swapped_from_bank;
+        if swapped_from_bank {
+            self.paint.origin_moved.clear();
+            self.paint.deferred_width_rows.clear();
+            self.paint.deferred_width_spans.clear();
             // `k.moved` tracks deltas against the outgoing frame, not the swapped-in banked frame.
             cold::verify_bank_stamps(self, live_n);
         } else {
             for id in &k.moved {
                 if let Some(i) = self.tree.slot_of_id(*id) && i < n { k.scan_flags[i] |= SCAN_MOVED; }
+            }
+            if self.tree.implicit_static_count() != 0 && self.tree.topo_is_synced() && !self.paint.origin_moved.is_empty() {
+                const CASCADED: u8 = SCAN_CLEAN;
+                let state::PaintState { origin_moved, keep, .. } = &mut self.paint;
+                let k = keep.or_insert();
+                for &id in origin_moved.iter() {
+                    if let Some(i) = self.tree.slot_of_id(id) && i < n && (k.scan_flags[i] & CASCADED) == 0 && self.tree.first_present_child(i).is_some() {
+                        k.scan_flags[i] |= CASCADED;
+                        let mut cursor = self.tree.walk_present_from_skip(i);
+                        while let Some(c) = cursor.next() {
+                            if c == i { continue; }
+                            if c >= n || !self.tree.node(c).is_implicit_static() || (k.scan_flags[c] & CASCADED) != 0 {
+                                cursor.skip_subtree(c);
+                                continue;
+                            }
+                            k.scan_flags[c] |= SCAN_MOVED | CASCADED;
+                        }
+                    }
+                }
+                for &id in origin_moved.iter() {
+                    if let Some(i) = self.tree.slot_of_id(id) && i < n && (k.scan_flags[i] & CASCADED) != 0 {
+                        k.scan_flags[i] &= !CASCADED;
+                        let mut cursor = self.tree.walk_present_from_skip(i);
+                        while let Some(c) = cursor.next() {
+                            if c == i { continue; }
+                            if c >= n || (k.scan_flags[c] & CASCADED) == 0 {
+                                cursor.skip_subtree(c);
+                                continue;
+                            }
+                            k.scan_flags[c] &= !CASCADED;
+                        }
+                    }
+                }
+            }
+            self.paint.origin_moved.clear();
+            if !self.paint.deferred_width_rows.is_empty() {
+                layout_shift::offscreen::sync_deferred_width_rows_cold(self, n, same_topo);
             }
             self.reconcile_virtual_origin_steps(n, same_topo);
         }

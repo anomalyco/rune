@@ -6,6 +6,7 @@ use super::*;
 
 mod pose;
 #[doc(hidden)] pub use pose::*;
+pub(crate) use pose::LoopPatchedGuard;
 
 /// Whether an untouched pacing redraw may enter `Gate::QuietTimer` (`quiet_tick`) to step before
 /// acquiring a drawable.
@@ -326,7 +327,7 @@ impl WindowFrame<'_> {
                 // decline restores `step_mode` cleanly and falls through to `clock_advance`.
                 let use_loop =
                     h.state.frame_decision == crate::window::surface::FrameDecision::LoopOnly;
-                let mut patched = take_loop_patched_scratch();
+                let mut patched = LoopPatchedGuard::take();
                 let step = if use_loop {
                     if step_mode == crate::el::PassiveShapeMode::Hold
                         && h.host.app.rt().has_dirty_versioned_shape()
@@ -347,16 +348,16 @@ impl WindowFrame<'_> {
                     Ok(dt) => {
                         h.state.ran_loop_step = true;
                         if !patched.is_empty() {
-                            if let Some(prev) = h.state.looped.replace(patched) {
+                            if let Some(prev) = h.state.looped.replace(patched.into_vec()) {
                                 recycle_loop_patched_scratch(prev);
                             }
                         } else {
-                            recycle_loop_patched_scratch(patched);
+                            drop(patched);
                         }
                         (h.host.app.rt().animating, dt)
                     }
                     Err(why) => {
-                        recycle_loop_patched_scratch(patched);
+                        drop(patched);
                         if !why.is_empty() {
                             h.state.profile.set_loop_why(why);
                         }

@@ -50,7 +50,7 @@ impl PaintStateTextFlightsExt for state::PaintState {
         let outlines_gen = text.atlas.outlines.generation();
         flights.retain(|f| f.outline_generation == outlines_gen
             && tree.walk_nodes().any(|(_, n)| f.lands(&n.path, n.key.as_deref())
-                && !matches!(scene_access::phase(scene, n.id), Some(PresencePhase::Exiting { .. }))));
+                && !scene_access::is_exiting_phase(scene, n.id)));
         flights.retain_mut(|f| {
             let Some((i, n)) = tree.walk_nodes().find(|(_, n)| f.lands(&n.path, n.key.as_deref())) else { return true };
             let (Some(spec), Some(layout)) = (&n.text(), n.text_layout().and_then(TextLayout::single)) else { return false };

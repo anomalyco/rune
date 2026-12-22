@@ -2,6 +2,102 @@
 
 use crate::{WordBreak, lookup};
 
+const SWAR_LO: u64 = 0x0101_0101_0101_0101u64;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080u64;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7fu64;
+
+#[inline(always)]
+const fn splat(b: u8) -> u64 {
+    (b as u64) * SWAR_LO
+}
+
+/// Sets bit 7 of each lane iff its low 7 bits lie in `lo..=hi` (`1 <= lo <= hi <= 0x7f`),
+/// without cross-lane carry. `lo7` must already be masked with `SWAR_LO7`.
+#[inline(always)]
+const fn in_range_lo7(lo7: u64, lo: u8, hi: u8) -> u64 {
+    !lo7.wrapping_add(splat(127 - hi)) & lo7.wrapping_add(splat(128 - lo)) & SWAR_HI
+}
+
+/// Sets bit 7 of each lane iff that byte equals `b`, without cross-lane carry.
+#[inline(always)]
+const fn eq_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ splat(b);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+/// Sets bit 7 of each lane iff that byte is not in `[A-Za-z0-9_]`, without cross-lane carry.
+#[inline(always)]
+const fn not_ident_mask(w: u64) -> u64 {
+    let lo = w & SWAR_LO7;
+    let ident = in_range_lo7(lo, b'A', b'Z')
+        | in_range_lo7(lo, b'a', b'z')
+        | in_range_lo7(lo, b'0', b'9')
+        | eq_byte(w, b'_');
+    ((w & SWAR_HI) | !ident) & SWAR_HI
+}
+
+/// Sets bit 7 of each lane iff that byte is not ASCII space (`0x20`), without cross-lane carry.
+#[inline(always)]
+const fn not_space_mask(w: u64) -> u64 {
+    let x = w ^ splat(b' ');
+    ((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+#[inline(always)]
+const fn is_ascii_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[inline]
+fn scan_ascii_until(
+    bytes: &[u8],
+    word_stop: impl Fn(u64) -> u64,
+    byte_stop: impl Fn(u8) -> bool,
+) -> usize {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let mask = word_stop(u64::from_le_bytes(*chunk));
+        if mask != 0 {
+            return i * 8 + (mask.trailing_zeros() >> 3) as usize;
+        }
+    }
+    let base = chunks.len() * 8;
+    for (i, &b) in tail.iter().enumerate() {
+        if byte_stop(b) {
+            return base + i;
+        }
+    }
+    bytes.len()
+}
+
+const fn expected_ascii_wb(b: u8) -> WordBreak {
+    match b {
+        b'A'..=b'Z' | b'a'..=b'z' => WordBreak::ALetter,
+        b'0'..=b'9' => WordBreak::Numeric,
+        b'_' => WordBreak::ExtendNumLet,
+        b' ' => WordBreak::WSegSpace,
+        b'\r' => WordBreak::CR,
+        b'\n' => WordBreak::LF,
+        0x0B | 0x0C => WordBreak::Newline,
+        b':' => WordBreak::MidLetter,
+        b',' | b';' => WordBreak::MidNum,
+        b'.' => WordBreak::MidNumLet,
+        b'\'' => WordBreak::SingleQuote,
+        b'"' => WordBreak::DoubleQuote,
+        _ => WordBreak::Other,
+    }
+}
+
+const _: () = {
+    let mut b = 0u8;
+    while b < 128 {
+        let props = lookup(b as char);
+        assert!(props.word_break() as u8 == expected_ascii_wb(b) as u8);
+        assert!(!props.is_extended_pictographic());
+        b += 1;
+    }
+};
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum WordState {
     Start,
@@ -45,7 +141,7 @@ pub struct WordBoundIndices<'a> {
     cached: Option<WordBreak>,
 }
 
-impl WordBoundIndices<'_> {
+impl<'a> WordBoundIndices<'a> {
     #[inline]
     fn next_prop(&self, idx: usize) -> Option<WordBreak> {
         let ch = self.rest[idx..].chars().next()?;
@@ -55,6 +151,16 @@ impl WordBoundIndices<'_> {
             .next()
             .map(|c| lookup(c).word_break())
     }
+
+    #[inline(always)]
+    fn take_ascii(&mut self, len: usize) -> (usize, &'a str) {
+        self.cached = None;
+        let start = self.offset;
+        let slice = &self.rest[..len];
+        self.rest = &self.rest[len..];
+        self.offset = start + len;
+        (start, slice)
+    }
 }
 
 impl<'a> Iterator for WordBoundIndices<'a> {
@@ -62,26 +168,71 @@ impl<'a> Iterator for WordBoundIndices<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.rest.is_empty() {
-            return None;
+        let bytes = self.rest.as_bytes();
+        let &b0 = bytes.first()?;
+
+        let mut scan_from = 0usize;
+        let mut idx = 0usize;
+        let mut state = WordState::Start;
+
+        if b0 < 0x80 {
+            if is_ascii_ident(b0) {
+                let k = scan_ascii_until(bytes, not_ident_mask, |b| !is_ascii_ident(b));
+                let Some(next_b) = bytes.get(k).copied() else {
+                    return Some(self.take_ascii(k));
+                };
+                let prev_b = bytes[k - 1];
+                let (tail_state, is_bridge) = if prev_b.is_ascii_alphabetic() {
+                    (WordState::Letter, matches!(next_b, b':' | b'.' | b'\''))
+                } else if prev_b.is_ascii_digit() {
+                    (WordState::Numeric, matches!(next_b, b',' | b';' | b'.' | b'\''))
+                } else {
+                    (WordState::ExtendNumLet, false)
+                };
+                if next_b < 0x80 && !is_bridge {
+                    return Some(self.take_ascii(k));
+                }
+                self.cached = None;
+                scan_from = k;
+                idx = k - 1;
+                state = tail_state;
+            } else if b0 == b' ' {
+                let k = scan_ascii_until(bytes, not_space_mask, |b| b != b' ');
+                if bytes.get(k).is_none_or(|&b| b < 0x80) {
+                    return Some(self.take_ascii(k));
+                }
+                self.cached = None;
+                scan_from = k;
+                idx = k - 1;
+                state = WordState::WSegSpace { clean: true };
+            } else if b0 == b'\r' {
+                let len = if bytes.get(1).copied() == Some(b'\n') { 2 } else { 1 };
+                return Some(self.take_ascii(len));
+            } else if matches!(b0, b'\n' | 0x0B | 0x0C)
+                || bytes.get(1).is_none_or(|&b1| b1 < 0x80)
+            {
+                return Some(self.take_ascii(1));
+            }
         }
 
         let mut take_curr = true;
         let mut take_cat = true;
-        let mut idx = 0usize;
         let mut save_idx = 0usize;
-        let mut state = WordState::Start;
         let mut cat = WordBreak::Other;
         let mut save_cat = WordBreak::Other;
 
-        for (curr, ch) in self.rest.char_indices() {
-            idx = curr;
+        for (rel, ch) in self.rest[scan_from..].char_indices() {
+            idx = scan_from + rel;
             let prev_zwj = cat == WordBreak::ZWJ;
-            let props = lookup(ch);
-            cat = match self.cached.take() {
-                Some(c) => c,
-                None => props.word_break(),
+            let (next_cat, is_ext_pict) = match self.cached.take() {
+                Some(c) if !prev_zwj => (c, false),
+                Some(c) => (c, lookup(ch).is_extended_pictographic()),
+                None => {
+                    let props = lookup(ch);
+                    (props.word_break(), props.is_extended_pictographic())
+                }
             };
+            cat = next_cat;
             take_cat = true;
 
             // WB4: ignore Extend, Format, and ZWJ after any character except SOT/CR/LF/Newline.
@@ -98,7 +249,7 @@ impl<'a> Iterator for WordBoundIndices<'a> {
             // If we are speculatively extending a MidLetter/MidNum/MidNumLet/Quote (`WB6`/`WB7b`/
             // `WB12`), rewind to `save_idx` because Extended_Pictographic is neither ALetter nor
             // Numeric; the next call will keep `Mid × ZWJ × ExtPict` together.
-            if prev_zwj && props.is_extended_pictographic() {
+            if prev_zwj && is_ext_pict {
                 let satisfies = match state {
                     WordState::FormatExtend(FormatExtendKind::RequireLetter) => {
                         matches!(cat, WordBreak::ALetter | WordBreak::HebrewLetter)
@@ -353,3 +504,7 @@ pub fn word_break_boundaries(text: &str) -> WordBoundaries<'_> {
         phase: BoundaryPhase::Start(split_word_bound_indices(text)),
     }
 }
+
+#[cfg(test)]
+#[path = "word_fast_tests.rs"]
+mod word_fast_tests;

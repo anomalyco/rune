@@ -70,7 +70,9 @@ use super::*;
         }
         stack.pop();
     }
-    let slot = scene.slot_of(tree.node(p).id)?;
+    let ext = p as u32;
+    let raw = scene.slot_raw(ext);
+    let slot = if raw != rune_motion::SCENE_NONE { raw } else { scene.slot_of(tree.node(p).id)? };
     stack.push((p, slot));
     Some(slot)
 }
@@ -122,7 +124,8 @@ use super::*;
     let pslot = resolve_parent_slot(parent_slots, tree, scene, parent_idx);
     let rv = if fit_ride != 0.0 && rides_y.get(i).copied().unwrap_or(false) { fit_ride } else { 0.0 };
     let tr = n.transition();
-    let slot = scene.insert_lazy_resting(
+    let slot = scene.insert_lazy_resting_with_slot(
+        i as u32,
         id,
         parent_id,
         pslot,
@@ -749,7 +752,7 @@ impl RuntimeCore {
     out.clear();
     for &mw in mount_whole_indices {
         let id = tree.node(mw).id;
-        if scene.slot_of(id).is_none() || matches!(scene.phase(id), Some(PresencePhase::Exiting { .. })) {
+        if (!tree.is_implicit_static(mw) && scene.slot_of(id).is_none()) || matches!(scene.phase(id), Some(PresencePhase::Exiting { .. })) {
             if out.is_empty() { out.resize(tree.slot_cap(), false); }
             out[mw] = true;
         }

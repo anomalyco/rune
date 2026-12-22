@@ -487,6 +487,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
                 k.cycles.begin(self.commit.commits);
             }
         }
+        self.paint.origin_moved.clear();
         if changed_count > 0 {
             self.finish_upload_prefix_splice(
                 (pre_paint, pre_len),

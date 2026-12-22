@@ -18,6 +18,8 @@ use std::thread::JoinHandle;
 
 use super::*;
 
+pub(crate) mod warp_spatial;
+
 /// Owned state of an in-flight native `rune-subpixel-shader` worker thread.
 ///
 /// UI-thread transitions retire `thread` into `Renderer::lcd_draining` via [`Self::retire`] so
@@ -107,6 +109,16 @@ fn build_lcd_atlas_native(job: &LcdBuildJob) -> (Option<dxbc::Shaders>, Option<r
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_lcd_worker(job: LcdBuildJob) {
+    #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+    if !job.use_dxbc {
+        rune_gpu::builtin_dxbc::with_enabled(false, || run_lcd_worker_inner(job));
+        return;
+    }
+    run_lcd_worker_inner(job);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_lcd_worker_inner(job: LcdBuildJob) {
     if job.cancel.load(Ordering::Acquire) {
         return;
     }
@@ -166,6 +178,24 @@ fn run_lcd_worker(job: LcdBuildJob) {
     }
 }
 
+/// Whether a Windows renderer should avoid monolithic Windfoil uber shaders (`uber.fs` and
+/// `uber.fs-dual`, both precompiled DXBC and runtime-compiled WGSL) when active spatial nodes are
+/// present.
+///
+/// On Windows D3D12 WARP (`Microsoft Basic Render Driver`, `Dx12` + `Cpu`), monolithic Windfoil
+/// shaders can silently drop or corrupt spatially tagged (`spatial_id != 0`) geometry. Non-Windows
+/// targets, hardware GPUs (or renderers with `is_software_adapter == false`), and non-WARP
+/// software backends return `false`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[inline]
+pub(crate) const fn should_avoid_warp_dual_uber_for_spatial(
+    is_windows: bool,
+    is_software_adapter: bool,
+    is_dx12_warp: bool,
+) -> bool {
+    is_windows && is_software_adapter && is_dx12_warp
+}
+
 /// Windfoil's subpixel pipelines for the window, built the first frame text draws subpixel masks
 /// (`FontSmoothing::WindfoilRgb`, `ClearType`) on a Windfoil renderer whose device blends by a
 /// second output. Layers keep the plain pipeline, so text in them draws grayscale.
@@ -181,6 +211,9 @@ pub enum Lcd {
         uber: rune_gpu::RenderPipeline,
         /// Specialized outline-free dual-source LCD atlas pipeline (`glyph_lcd_atlas.wgsl`).
         atlas: Option<rune_gpu::RenderPipeline>,
+        /// Avoid binding monolithic Windfoil dual-source uber on passes with active spatial nodes
+        /// (all Windows D3D12 WARP adapters, precompiled DXBC and runtime WGSL alike).
+        warp_avoid_spatial_uber: bool,
     },
     /// It can't be built here: subpixel text draws grayscale from now on.
     Refused,
@@ -200,6 +233,24 @@ impl Lcd {
         match self {
             Self::Built { atlas, .. } => atlas.as_ref(),
             _ => None,
+        }
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    #[inline]
+    pub(crate) const fn warp_avoid_spatial_uber(&self) -> bool {
+        matches!(self, Self::Built { warp_avoid_spatial_uber: true, .. })
+    }
+
+    #[inline]
+    pub(crate) const fn is_building(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            matches!(self, Self::Building(_))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
         }
     }
 }
@@ -301,6 +352,7 @@ impl Renderer {
                     self.replace_lcd(Lcd::Built {
                         uber: out.uber,
                         atlas: out.atlas,
+                        warp_avoid_spatial_uber: self.warp_avoid_spatial_uber_for(device),
                     });
                     self.lcd_built();
                 }
@@ -354,6 +406,7 @@ impl Renderer {
             return Ok(Lcd::Built {
                 uber: cached.uber,
                 atlas: cached.atlas,
+                warp_avoid_spatial_uber: self.warp_avoid_spatial_uber_for(device),
             });
         }
         let (layout, format, entry) = (self.layout.clone(), self.format, self.vertex_entry);
@@ -408,7 +461,7 @@ impl Renderer {
                         },
                     );
                 }
-                Lcd::Built { uber, atlas }
+                Lcd::Built { uber, atlas, warp_avoid_spatial_uber: false }
             })
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -484,8 +537,81 @@ impl Renderer {
         let (_, uber) = compile(device, &wgsl, |shader| {
             lcd_pipeline(device, &layout, format, entry, shader)
         })?;
-        self.replace_lcd(Lcd::Built { uber, atlas: None });
+        let warp_avoid_spatial_uber = self.warp_avoid_spatial_uber_for(device);
+        self.replace_lcd(Lcd::Built { uber, atlas: None, warp_avoid_spatial_uber });
         Ok(())
+    }
+
+    #[inline]
+    fn warp_avoid_spatial_uber_for(&self, device: &rune_gpu::Device) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            should_avoid_warp_dual_uber_for_spatial(
+                true,
+                self.is_software_adapter,
+                rune_gpu::present_policy::is_dx12_warp(&device.adapter_info()),
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = device;
+            false
+        }
+    }
+
+    /// Whether this renderer must avoid monolithic Windfoil uber shaders (`uber.fs` and
+    /// `uber.fs-dual`) whenever active spatial nodes or nonzero instance `spatial_id`s are present.
+    #[inline]
+    pub(crate) fn avoid_warp_uber_for_spatial(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            (self.pinned_building.warp.is_dx12_warp
+                && self.is_software_adapter
+                && self.uber.outlines().is_some())
+                || self.lcd.warp_avoid_spatial_uber()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    /// Whether the current frame carries unflattened spatial nodes or nonzero instance
+    /// `spatial_id`s on Windows DX12 WARP.
+    #[inline]
+    pub(crate) fn warp_frame_has_spatial(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            !self.pinned_building.warp.flattened_current_frame
+                && (self.uploads.has_active_spatial_nodes()
+                    || self.pinned_building.warp.has_nonzero_spatial_ids)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    /// Returns the cached outline-free Classic fallback pipeline for `format` on Windows DX12 WARP.
+    #[cfg(any(feature = "uber-shaders", test))]
+    #[inline]
+    pub(crate) fn warp_classic_general_for(
+        &self,
+        format: rune_gpu::TextureFormat,
+    ) -> Option<&rune_gpu::RenderPipeline> {
+        #[cfg(target_os = "windows")]
+        {
+            self.pinned_building
+                .warp
+                .use_classic_current_frame
+                .then(|| self.pinned_building.warp.classic_for(format))
+                .flatten()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = format;
+            None
+        }
     }
 }
 
@@ -580,7 +706,67 @@ mod diagnostic_tests {
     use rune_core::diagnostic::{
         DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics,
     };
-    use super::Renderer;
+    use super::{Lcd, Renderer, should_avoid_warp_dual_uber_for_spatial};
+
+    #[test]
+    fn should_avoid_warp_dual_uber_for_spatial_truth_table() {
+        for is_windows in [false, true] {
+            for is_software in [false, true] {
+                for is_warp in [false, true] {
+                    assert_eq!(
+                        should_avoid_warp_dual_uber_for_spatial(is_windows, is_software, is_warp),
+                        is_windows && is_software && is_warp,
+                        "({is_windows}, {is_software}, {is_warp})",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lcd_is_building_and_async_pipelines_pending() {
+        assert!(!Lcd::Unbuilt.is_building());
+        assert!(!Lcd::Unbuilt.warp_avoid_spatial_uber());
+        assert!(!Lcd::Refused.is_building());
+        assert!(!Lcd::Refused.warp_avoid_spatial_uber());
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::sync::{atomic::AtomicBool, mpsc};
+            use super::LcdBuilding;
+
+            let (_tx, rx) = mpsc::channel();
+            let building = Lcd::Building(Box::new(LcdBuilding {
+                cancel: Arc::new(AtomicBool::new(false)),
+                done: rx,
+                thread: None,
+            }));
+            assert!(building.is_building());
+            assert!(!building.warp_avoid_spatial_uber());
+
+            #[cfg_attr(not(feature = "test-gpu-noop"), allow(unused_mut))]
+            let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
+            #[cfg(feature = "test-gpu-noop")]
+            {
+                desc.backends = rune_gpu::Backends::NOOP;
+                desc.backend_options.noop.enable = true;
+            }
+            let instance = rune_gpu::Instance::new(desc);
+            if let Ok(adapter) = rune_core::task::block_on(
+                instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
+            ) && let Ok((device, _queue)) = rune_core::task::block_on(
+                adapter.request_device(&rune_gpu::DeviceDescriptor::default()),
+            ) && let Ok(mut renderer) =
+                Renderer::try_create(&device, rune_gpu::TextureFormat::Bgra8Unorm, false)
+            {
+                assert!(!renderer.async_pipelines_pending());
+                renderer.lcd = building;
+                assert!(renderer.async_pipelines_pending());
+                renderer.cancel_lcd_build();
+                assert!(!renderer.async_pipelines_pending());
+            }
+        }
+    }
 
     #[test]
     fn refuse_lcd_emits_shader_text_fallback_diagnostic() {

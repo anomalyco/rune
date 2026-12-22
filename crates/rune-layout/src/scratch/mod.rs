@@ -35,34 +35,64 @@ pub fn set_scratch_gauge_hook(hook: ScratchGaugeHook) {
     SCRATCH_GAUGE_HOOK.set(hook).ok();
 }
 
+/// 4-byte NaN-boxed `Option<f32>` storing a non-canonical quiet NaN sentinel for `None`.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(crate) struct OptF32(u32);
+
+impl OptF32 {
+    pub(crate) const NONE_BITS: u32 = 0x7ff8_0001;
+    pub(crate) const NONE: Self = Self(Self::NONE_BITS);
+    #[inline] pub(crate) const fn from_option(v: Option<f32>) -> Self {
+        match v {
+            None => Self::NONE,
+            Some(x) => Self(if x.to_bits() == Self::NONE_BITS { f32::NAN.to_bits() } else { x.to_bits() }),
+        }
+    }
+    #[inline] pub(crate) const fn to_option(self) -> Option<f32> { if self.0 == Self::NONE_BITS { None } else { Some(f32::from_bits(self.0)) } }
+    #[inline] pub(crate) const fn is_some(self) -> bool { !self.is_none() }
+    #[inline] pub(crate) const fn is_none(self) -> bool { self.0 == Self::NONE_BITS }
+    #[cfg(test)]
+    #[inline] pub(crate) const fn unwrap_or(self, default: f32) -> f32 { if self.0 == Self::NONE_BITS { default } else { f32::from_bits(self.0) } }
+}
+impl fmt::Debug for OptF32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Debug::fmt(&self.to_option(), f) }
+}
+
+/// 8-byte NaN-boxed `Size<Option<f32>>`.
+pub(crate) type OptSize = Size<OptF32>;
+impl Size<OptF32> {
+    #[inline] pub(crate) const fn from_option(s: Size<Option<f32>>) -> Self { Self { width: OptF32::from_option(s.width), height: OptF32::from_option(s.height) } }
+    #[inline] pub(crate) const fn to_option(self) -> Size<Option<f32>> { Size { width: self.width.to_option(), height: self.height.to_option() } }
+}
+
 /// Intermediate state for one in-flow flex item inside [`SolverScratch::flex_items`].
 #[derive(Debug)]
 pub(crate) struct FlexItem {
     pub(crate) node: NodeId,
     pub(crate) order: u32,
     pub(crate) css_order: i32,
-    pub(crate) size: Size<Option<f32>>,
+    pub(crate) size: OptSize,
     pub(crate) size_style: Size<Dimension>,
-    pub(crate) min_size: Size<Option<f32>>,
-    pub(crate) max_size: Size<Option<f32>>,
-    pub(crate) aspect_ratio: Option<f32>,
+    pub(crate) flex_basis_style: Dimension,
+    pub(crate) min_size: OptSize,
+    pub(crate) max_size: OptSize,
+    pub(crate) aspect_ratio: OptF32,
     pub(crate) align_self: AlignSelf,
     pub(crate) overflow: Point<Overflow>,
     pub(crate) contain: Contain,
+    pub(crate) flags: u8,
     pub(crate) scrollbar_width: f32,
     pub(crate) flex_shrink: f32,
     pub(crate) flex_grow: f32,
-    pub(crate) flex_basis_is_definite: bool,
     pub(crate) resolved_minimum_main_size: f32,
     pub(crate) relative_inset: Size<f32>,
     pub(crate) margin: Rect<f32>,
-    pub(crate) margin_is_auto: Rect<bool>,
     pub(crate) padding: Rect<f32>,
     pub(crate) border: Rect<f32>,
     pub(crate) flex_basis: f32,
     pub(crate) inner_flex_basis: f32,
     pub(crate) violation: f32,
-    pub(crate) frozen: bool,
     pub(crate) content_flex_fraction: f32,
     pub(crate) hypothetical_inner_size: Size<f32>,
     pub(crate) hypothetical_outer_size: Size<f32>,
@@ -75,16 +105,34 @@ pub(crate) struct FlexItem {
 }
 
 impl FlexItem {
+    pub(crate) const MARGIN_TOP: u8 = 1 << 0;
+    pub(crate) const MARGIN_RIGHT: u8 = 1 << 1;
+    pub(crate) const MARGIN_BOTTOM: u8 = 1 << 2;
+    pub(crate) const MARGIN_LEFT: u8 = 1 << 3;
+    pub(crate) const FLEX_BASIS_DEFINITE: u8 = 1 << 4;
+    pub(crate) const FROZEN: u8 = 1 << 5;
+    pub(crate) const CONTENT_BOX: u8 = 1 << 6;
+
+    #[inline] pub(crate) const fn pack_flags(m: Rect<bool>, content_box: bool) -> u8 {
+        (m.top as u8) | ((m.right as u8) << 1) | ((m.bottom as u8) << 2) | ((m.left as u8) << 3) | ((content_box as u8) << 6)
+    }
+    #[inline] fn set_flag(&mut self, bit: u8, v: bool) { if v { self.flags |= bit; } else { self.flags &= !bit; } }
+    #[inline] pub(crate) const fn margin_is_auto(&self) -> Rect<bool> {
+        Rect { left: self.flags & Self::MARGIN_LEFT != 0, right: self.flags & Self::MARGIN_RIGHT != 0, top: self.flags & Self::MARGIN_TOP != 0, bottom: self.flags & Self::MARGIN_BOTTOM != 0 }
+    }
+    #[inline] pub(crate) const fn flex_basis_is_definite(&self) -> bool { (self.flags & Self::FLEX_BASIS_DEFINITE) != 0 }
+    #[inline] pub(crate) fn set_flex_basis_is_definite(&mut self, v: bool) { self.set_flag(Self::FLEX_BASIS_DEFINITE, v); }
+    #[inline] pub(crate) const fn is_frozen(&self) -> bool { (self.flags & Self::FROZEN) != 0 }
+    #[inline] pub(crate) fn set_frozen(&mut self, v: bool) { self.set_flag(Self::FROZEN, v); }
+    #[inline] pub(crate) const fn is_content_box(&self) -> bool { (self.flags & Self::CONTENT_BOX) != 0 }
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn is_scroll_container(&self) -> bool {
         self.overflow.x.is_scroll_container() | self.overflow.y.is_scroll_container()
     }
-
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn participates_in_baseline_alignment(&self, dir: FlexDirection) -> bool {
-        self.align_self.keyword == AlignItemsKeyword::Baseline
-            && !self.margin_is_auto.cross_start(dir)
-            && !self.margin_is_auto.cross_end(dir)
+        let m = self.margin_is_auto();
+        self.align_self.keyword == AlignItemsKeyword::Baseline && !m.cross_start(dir) && !m.cross_end(dir)
     }
 }
 
