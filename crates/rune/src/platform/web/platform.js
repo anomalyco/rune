@@ -1104,6 +1104,9 @@ export function visualViewportScale() {
     return typeof s === 'number' && Number.isFinite(s) && s > 0 ? s : 1;
 }
 
+// Detaches all active viewport listeners (calling `clearInlineCanvasStyle` for each tracked
+// viewport's canvas) and disconnects any remaining inline-canvas fallback watchers whose viewport
+// never started (such as during panic teardown) without altering their fallback style.
 export function disposeAllViewports() {
     for (const dispose of Array.from(activeViewportDisposers)) {
         try {
@@ -1503,7 +1506,7 @@ export function viewport(canvas, callback, embedded) {
 
 const AUTO_HEIGHT = new Set(['auto', 'initial', 'unset', 'revert', 'revert-layer']);
 const FALLBACK_HEIGHT_ATTR = 'data-rune-fallback-height';
-const FALLBACK_HEIGHT_STYLE_ATTR = 'data-rune-fallback-height-style';
+const FALLBACK_HEIGHT_STYLE_ATTR = 'data-rune-fallback-sheet';
 const FALLBACK_HEIGHT_VAR = '--rune-fallback-height';
 const FALLBACK_HEIGHT_UNLAYERED_RULE = `:where([${FALLBACK_HEIGHT_ATTR}]){height:var(${FALLBACK_HEIGHT_VAR})}`;
 const FALLBACK_HEIGHT_LAYERED_RULE = `@layer rune-fallback{${FALLBACK_HEIGHT_UNLAYERED_RULE}}`;
@@ -1528,6 +1531,18 @@ function parseNonNegPx(value) {
     return Number.isFinite(n) && n >= 0 ? n : NaN;
 }
 
+function horizontalChrome(cs) {
+    if (!cs) return 0;
+    return (parseNonNegPx(cs.paddingLeft) || 0) + (parseNonNegPx(cs.paddingRight) || 0)
+        + (parseNonNegPx(cs.borderLeftWidth) || 0) + (parseNonNegPx(cs.borderRightWidth) || 0);
+}
+
+function verticalChrome(cs) {
+    if (!cs) return 0;
+    return (parseNonNegPx(cs.paddingTop) || 0) + (parseNonNegPx(cs.paddingBottom) || 0)
+        + (parseNonNegPx(cs.borderTopWidth) || 0) + (parseNonNegPx(cs.borderBottomWidth) || 0);
+}
+
 function hasAutoToken(value) {
     return value.split(/\s+/).includes('auto');
 }
@@ -1538,10 +1553,10 @@ function isExplicitAspectRatio(value) {
     return Boolean(value && !AUTO_HEIGHT.has(value) && !hasAutoToken(value));
 }
 
-function readComputedMapSizing(canvas) {
-    if (typeof canvas.computedStyleMap !== 'function') return null;
+function readComputedMapSizing(el) {
+    if (typeof el?.computedStyleMap !== 'function') return null;
     try {
-        const map = canvas.computedStyleMap();
+        const map = el.computedStyleMap();
         if (!map || typeof map.get !== 'function') return null;
         return {
             height: String(map.get('height') ?? '').trim().toLowerCase(),
@@ -1562,10 +1577,7 @@ function findStyleRoot(canvas) {
         const Shadow = doc?.defaultView?.ShadowRoot ?? globalThis.ShadowRoot;
         const isShadow = (typeof Shadow === 'function' && root instanceof Shadow)
             || (root.nodeType === 11 && 'host' in root);
-        if (isShadow) {
-            return { root, isShadow: true, doc: root.ownerDocument ?? doc };
-        }
-        return null;
+        return isShadow ? { root, isShadow: true, doc: root.ownerDocument ?? doc } : null;
     } catch {
         return null;
     }
@@ -1605,7 +1617,6 @@ function isStretchedByParent(canvas, cs) {
     const isFlex = display === 'flex' || display === 'inline-flex';
     const isGrid = display === 'grid' || display === 'inline-grid';
     if (!isFlex && !isGrid) return false;
-    const alignSelf = String(cs?.alignSelf ?? 'auto').trim().toLowerCase();
     if (isFlex) {
         const dir = String(pcs.flexDirection ?? 'row').trim().toLowerCase();
         if (dir.startsWith('column')) {
@@ -1614,18 +1625,13 @@ function isStretchedByParent(canvas, cs) {
             const basis = String(cs?.flexBasis ?? 'auto').trim().toLowerCase();
             return Boolean(basis && !AUTO_HEIGHT.has(basis) && basis !== 'content');
         }
-        const effective = !alignSelf || alignSelf === 'auto'
-            ? String(pcs.alignItems || 'normal').trim().toLowerCase()
-            : alignSelf;
-        return effective === 'stretch' || effective === 'normal';
     }
-    // CSS Grid §10.4: `normal` behaves as `start`, not `stretch`, for replaced elements with an
-    // intrinsic aspect ratio such as `<canvas>`.
-    if (alignSelf === 'stretch') return true;
-    if (!alignSelf || alignSelf === 'auto' || alignSelf === 'normal') {
-        return String(pcs.alignItems ?? '').trim().toLowerCase() === 'stretch';
-    }
-    return false;
+    // Only `auto` (or empty) inherits `align-items`; explicit `normal` overrides `stretch`.
+    // In CSS Grid §10.4, `normal` aligns replaced elements as `start`, not `stretch`.
+    const alignSelf = String(cs?.alignSelf ?? 'auto').trim().toLowerCase();
+    const alignItems = String(pcs.alignItems || 'normal').trim().toLowerCase();
+    const effective = !alignSelf || alignSelf === 'auto' ? alignItems : alignSelf;
+    return isGrid ? effective === 'stretch' : (effective === 'stretch' || effective === 'normal');
 }
 
 function resolveHeightBoundPx(canvas, rawValue) {
@@ -1637,106 +1643,109 @@ function resolveHeightBoundPx(canvas, rawValue) {
         const pct = Number.parseFloat(s);
         if (Number.isFinite(pct) && pct >= 0) {
             const parent = layoutParentOf(canvas);
-            const parentH = typeof parent?.getBoundingClientRect === 'function'
-                ? parent.getBoundingClientRect().height
-                : NaN;
-            if (Number.isFinite(parentH) && parentH > 0) return (parentH * pct) / 100;
+            if (!parent) return NaN;
+            const parentTyped = readComputedMapSizing(parent);
+            if (parentTyped?.height && AUTO_HEIGHT.has(parentTyped.height)) return NaN;
+            const parentRect = typeof parent.getBoundingClientRect === 'function'
+                ? parent.getBoundingClientRect()
+                : null;
+            const parentH = Number.isFinite(parentRect?.height) ? parentRect.height : NaN;
+            if (!(Number.isFinite(parentH) && parentH > 0)) return NaN;
+            const contentH = Math.max(0, parentH - verticalChrome(safeComputedStyle(parent)));
+            return (contentH * pct) / 100;
         }
     }
     return NaN;
 }
 
-function needsInlineFallbackHeight(canvas) {
+// Non-destructive CSS-only check (never mutates `width`/`height` HTML attributes).
+function inspectCssSizing(canvas) {
     const style = canvas.style;
     const inlineH = String(style.getPropertyValue?.('height') ?? style.height ?? '').trim().toLowerCase();
-    if (inlineH && !AUTO_HEIGHT.has(inlineH)) return { needs: false, hidden: false, watchOnly: false };
+    if (inlineH && !AUTO_HEIGHT.has(inlineH)) return { owned: true, typed: null, cs: null };
     const inlineAspect = String(style.getPropertyValue?.('aspect-ratio') ?? style.aspectRatio ?? '').trim().toLowerCase();
-    if (isExplicitAspectRatio(inlineAspect)) return { needs: false, hidden: false, watchOnly: false };
+    if (isExplicitAspectRatio(inlineAspect)) return { owned: true, typed: null, cs: null };
     const typed = readComputedMapSizing(canvas);
-    if (typed) {
-        if ((typed.height && !AUTO_HEIGHT.has(typed.height)) || isExplicitAspectRatio(typed.aspect)) {
-            return { needs: false, hidden: false, watchOnly: false };
-        }
+    if (typed && ((typed.height && !AUTO_HEIGHT.has(typed.height)) || isExplicitAspectRatio(typed.aspect))) {
+        return { owned: true, typed, cs: null };
     }
     const cs = safeComputedStyle(canvas);
     const csAspect = String(cs?.aspectRatio ?? '').trim().toLowerCase();
-    if (isExplicitAspectRatio(csAspect)) return { needs: false, hidden: false, watchOnly: false };
-    const rect = typeof canvas.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect() : null;
-    const before = Number.isFinite(rect?.height) ? rect.height : 0;
-    if (before > 0) {
-        const beforeW = Number.isFinite(rect?.width) && rect.width > 0 ? rect.width : 0;
-        const chromeX = cs
-            ? (parseNonNegPx(cs.paddingLeft) || 0) + (parseNonNegPx(cs.paddingRight) || 0)
-                + (parseNonNegPx(cs.borderLeftWidth) || 0) + (parseNonNegPx(cs.borderRightWidth) || 0)
-            : 0;
-        const chromeY = cs
-            ? (parseNonNegPx(cs.paddingTop) || 0) + (parseNonNegPx(cs.paddingBottom) || 0)
-                + (parseNonNegPx(cs.borderTopWidth) || 0) + (parseNonNegPx(cs.borderBottomWidth) || 0)
-            : 0;
-        const borderBox = String(cs?.boxSizing ?? '').trim().toLowerCase() === 'border-box';
-        const minH = resolveHeightBoundPx(canvas, cs?.minHeight);
-        const maxH = resolveHeightBoundPx(canvas, cs?.maxHeight);
-        const minVal = Number.isFinite(minH) ? minH : 0;
-        const ownMinBox = borderBox ? Math.max(minVal, chromeY) : minVal + chromeY;
-        const expectedBoxHeight = (rectWidth, attrW, attrH) => {
-            if (!(Number.isFinite(rectWidth) && rectWidth > 0)) return NaN;
-            const contentW = Math.max(0, rectWidth - chromeX);
-            const intrinsicContentH = contentW * (attrH / attrW);
-            if (borderBox) {
-                let total = intrinsicContentH + chromeY;
-                if (Number.isFinite(maxH)) total = Math.min(total, maxH);
-                if (Number.isFinite(minH)) total = Math.max(total, minH);
-                return Math.max(total, chromeY);
-            }
-            let contentH = intrinsicContentH;
-            if (Number.isFinite(maxH)) contentH = Math.min(contentH, maxH);
-            if (Number.isFinite(minH)) contentH = Math.max(contentH, minH);
-            return contentH + chromeY;
-        };
-        const matchesExpected = (afterRect, attrW, attrH, direction) => {
-            const after = Number.isFinite(afterRect?.height) ? afterRect.height : NaN;
-            if (!Number.isFinite(after)) return false;
-            const delta = direction < 0 ? before - after : after - before;
-            if (!(delta > 0.5)) return false;
-            const expected = expectedBoxHeight(afterRect?.width, attrW, attrH);
-            if (!Number.isFinite(expected)) return true;
-            return Math.abs(after - expected) <= PROBE_HEIGHT_TOLERANCE_PX;
-        };
-        const contentW = Math.max(0, beforeW - chromeX);
-        const probeW = Math.max(1, Math.round(contentW > 0 ? contentW : (beforeW || 100)));
-        const shrinkW = Math.max(100, Math.ceil(probeW));
-        const origW = canvas.getAttribute('width');
-        const origH = canvas.getAttribute('height');
-        let tracksIntrinsic = false;
-        try {
-            canvas.setAttribute('width', String(shrinkW));
-            canvas.setAttribute('height', '1');
-            const shrinkRect = canvas.getBoundingClientRect();
-            if (matchesExpected(shrinkRect, shrinkW, 1, -1)) {
-                tracksIntrinsic = true;
-            } else {
-                const shrinkExpected = expectedBoxHeight(shrinkRect?.width, shrinkW, 1);
-                const alreadyAtFloor = Number.isFinite(shrinkExpected) && before <= shrinkExpected + 1;
-                if (alreadyAtFloor || ownMinBox >= before - 0.5) {
-                    // Only nudge upward when the canvas is already at the shrink probe floor or
-                    // clamped by its own min-height/border+padding; a modest proportional bump
-                    // avoids inflating flex/grid ancestors with `min-height: auto`.
-                    const growH = Math.ceil(before) + 16;
-                    canvas.setAttribute('width', String(probeW));
-                    canvas.setAttribute('height', String(growH));
-                    if (matchesExpected(canvas.getBoundingClientRect(), probeW, growH, 1)) {
-                        tracksIntrinsic = true;
-                    }
+    if (isExplicitAspectRatio(csAspect)) return { owned: true, typed, cs };
+    return { owned: false, typed, cs };
+}
+
+// Initial-mount-only attribute probe. Never call post-mount: mutating `width`/`height` attributes
+// clears the HTML5 2D canvas backing store even when restored to the original dimensions.
+function probeTracksIntrinsic(canvas, cs, rect) {
+    const before = rect.height;
+    const beforeW = Number.isFinite(rect?.width) && rect.width > 0 ? rect.width : 0;
+    const chromeX = horizontalChrome(cs);
+    const chromeY = verticalChrome(cs);
+    const borderBox = String(cs?.boxSizing ?? '').trim().toLowerCase() === 'border-box';
+    const minH = resolveHeightBoundPx(canvas, cs?.minHeight);
+    const maxH = resolveHeightBoundPx(canvas, cs?.maxHeight);
+    const minVal = Number.isFinite(minH) ? minH : 0;
+    const ownMinBox = borderBox ? Math.max(minVal, chromeY) : minVal + chromeY;
+    const expectedBoxHeight = (rectWidth, attrW, attrH) => {
+        if (!(Number.isFinite(rectWidth) && rectWidth > 0)) return NaN;
+        const intrinsicContentH = Math.max(0, rectWidth - chromeX) * (attrH / attrW);
+        if (borderBox) {
+            let total = intrinsicContentH + chromeY;
+            if (Number.isFinite(maxH)) total = Math.min(total, maxH);
+            if (Number.isFinite(minH)) total = Math.max(total, minH);
+            return Math.max(total, chromeY);
+        }
+        let contentH = intrinsicContentH;
+        if (Number.isFinite(maxH)) contentH = Math.min(contentH, maxH);
+        if (Number.isFinite(minH)) contentH = Math.max(contentH, minH);
+        return contentH + chromeY;
+    };
+    const matchesExpected = (afterRect, attrW, attrH, direction) => {
+        const after = Number.isFinite(afterRect?.height) ? afterRect.height : NaN;
+        if (!Number.isFinite(after)) return false;
+        if (!((direction < 0 ? before - after : after - before) > 0.5)) return false;
+        const expected = expectedBoxHeight(afterRect?.width, attrW, attrH);
+        if (!Number.isFinite(expected)) return true;
+        return Math.abs(after - expected) <= PROBE_HEIGHT_TOLERANCE_PX;
+    };
+    const contentW = Math.max(0, beforeW - chromeX);
+    const probeW = Math.max(1, Math.round(contentW > 0 ? contentW : (beforeW || 100)));
+    const shrinkW = Math.max(100, Math.ceil(probeW));
+    const origW = canvas.getAttribute('width');
+    const origH = canvas.getAttribute('height');
+    let tracksIntrinsic = false;
+    try {
+        canvas.setAttribute('width', String(shrinkW));
+        canvas.setAttribute('height', '1');
+        const shrinkRect = canvas.getBoundingClientRect();
+        if (matchesExpected(shrinkRect, shrinkW, 1, -1)) {
+            tracksIntrinsic = true;
+        } else {
+            const shrinkExpected = expectedBoxHeight(shrinkRect?.width, shrinkW, 1);
+            const alreadyAtFloor = Number.isFinite(shrinkExpected) && before <= shrinkExpected + 1;
+            if (alreadyAtFloor || ownMinBox >= before - 0.5) {
+                // Only nudge upward when already at the shrink floor or clamped by own
+                // min-height/border+padding; a modest proportional bump avoids inflating
+                // flex/grid ancestors with `min-height: auto`.
+                const growH = Math.ceil(before) + 16;
+                canvas.setAttribute('width', String(probeW));
+                canvas.setAttribute('height', String(growH));
+                if (matchesExpected(canvas.getBoundingClientRect(), probeW, growH, 1)) {
+                    tracksIntrinsic = true;
                 }
             }
-        } finally {
-            if (origW === null) canvas.removeAttribute('width');
-            else canvas.setAttribute('width', origW);
-            if (origH === null) canvas.removeAttribute('height');
-            else canvas.setAttribute('height', origH);
         }
-        return { needs: tracksIntrinsic, hidden: false, watchOnly: false };
+    } finally {
+        if (origW === null) canvas.removeAttribute('width');
+        else canvas.setAttribute('width', origW);
+        if (origH === null) canvas.removeAttribute('height');
+        else canvas.setAttribute('height', origH);
     }
+    return tracksIntrinsic;
+}
+
+function classifyZeroHeight(canvas, typed, cs) {
     let watchCollapsedZero = false;
     if (!typed?.height) {
         const cssHeight = String(cs?.height ?? '').trim().toLowerCase();
@@ -1748,49 +1757,53 @@ function needsInlineFallbackHeight(canvas) {
             if (parseNonNegPx(cssHeight) === 0 && !isDisplayNone(canvas, cs)) {
                 watchCollapsedZero = true;
             } else {
-                return { needs: false, hidden: true, watchOnly: false };
+                return 'clear';
             }
         }
     }
-    if (isStretchedByParent(canvas, cs)) return { needs: false, hidden: true, watchOnly: false };
-    if (watchCollapsedZero) return { needs: false, hidden: true, watchOnly: true };
-    return { needs: true, hidden: true, watchOnly: false };
+    if (isStretchedByParent(canvas, cs)) return 'clear';
+    return watchCollapsedZero ? 'pending' : 'apply';
 }
 
+function needsInlineFallbackHeight(canvas) {
+    const check = inspectCssSizing(canvas);
+    if (check.owned) return { needs: false, hidden: false, watchOnly: false };
+    const { typed, cs } = check;
+    const rect = typeof canvas.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect() : null;
+    const before = Number.isFinite(rect?.height) ? rect.height : 0;
+    if (before > 0) {
+        return { needs: probeTracksIntrinsic(canvas, cs, rect), hidden: false, watchOnly: false };
+    }
+    const verdict = classifyZeroHeight(canvas, typed, cs);
+    return { needs: verdict === 'apply', hidden: true, watchOnly: verdict === 'pending' };
+}
+
+// Strictly non-destructive post-mount evaluation (zero `width`/`height` attribute mutations).
+function evaluateInlineRecovery(canvas) {
+    const check = inspectCssSizing(canvas);
+    if (check.owned) return 'clear';
+    const { typed, cs } = check;
+    if (isStretchedByParent(canvas, cs)) return 'clear';
+    const rect = typeof canvas.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect() : null;
+    const h = Number.isFinite(rect?.height) ? rect.height : 0;
+    if (h <= 0.5) {
+        const verdict = classifyZeroHeight(canvas, typed, cs);
+        return verdict === 'apply' ? 'keep' : verdict;
+    }
+    return 'apply';
+}
+
+// Installs a shared zero-specificity fallback rule as early in cascade order as possible:
+// 1. `<style data-rune-fallback-sheet>` as first child of `head`/`documentElement`/`ShadowRoot`,
+//    so `@layer rune-fallback` precedes all author `<link>`, `<style>`, and `adoptedStyleSheets`.
+// 2. If `<style>` is blocked (e.g. strict CSP leaves `.sheet == null`), prepends a constructed
+//    `CSSStyleSheet` to `adoptedStyleSheets` using `ownerDocument.defaultView.CSSStyleSheet`.
 function ensureFallbackStylesheet(canvas) {
     const info = findStyleRoot(canvas);
     if (!info) return false;
     const { root, isShadow, doc } = info;
-    const Sheet = doc?.defaultView?.CSSStyleSheet ?? globalThis.CSSStyleSheet;
-    if (typeof Sheet === 'function' && root.adoptedStyleSheets != null) {
-        try {
-            let sheet = (fallbackSheetsByDoc && doc ? fallbackSheetsByDoc.get(doc) : null) ?? null;
-            if (!sheet) {
-                const created = new Sheet();
-                if (typeof created.replaceSync === 'function') {
-                    created.replaceSync(FALLBACK_HEIGHT_LAYERED_RULE);
-                    try {
-                        if (created.cssRules && typeof created.cssRules.length === 'number' && created.cssRules.length === 0) {
-                            created.replaceSync(FALLBACK_HEIGHT_UNLAYERED_RULE);
-                        }
-                    } catch {}
-                    sheet = created;
-                    if (fallbackSheetsByDoc && doc) fallbackSheetsByDoc.set(doc, sheet);
-                }
-            }
-            if (sheet) {
-                const current = root.adoptedStyleSheets;
-                if (typeof current.includes === 'function' && current.includes(sheet)) return true;
-                root.adoptedStyleSheets = [sheet, ...current];
-                if (typeof root.adoptedStyleSheets?.includes === 'function'
-                    && root.adoptedStyleSheets.includes(sheet)) {
-                    return true;
-                }
-            }
-        } catch {}
-    }
     if (doc && typeof doc.createElement === 'function') {
-        const target = isShadow ? root : root.head;
+        const target = isShadow ? root : (root.head ?? root.documentElement ?? null);
         const hasPrepend = typeof target?.prepend === 'function';
         const hasInsertBefore = typeof target?.insertBefore === 'function';
         const hasAppend = typeof target?.append === 'function';
@@ -1818,6 +1831,35 @@ function ensureFallbackStylesheet(canvas) {
                 styleEl.remove?.();
             } catch {}
         }
+    }
+    const Sheet = doc?.defaultView ? doc.defaultView.CSSStyleSheet : globalThis.CSSStyleSheet;
+    if (typeof Sheet === 'function' && root.adoptedStyleSheets != null) {
+        try {
+            let sheet = (fallbackSheetsByDoc && doc ? fallbackSheetsByDoc.get(doc) : null) ?? null;
+            if (!sheet) {
+                const created = new Sheet();
+                if (typeof created.replaceSync === 'function') {
+                    created.replaceSync(FALLBACK_HEIGHT_LAYERED_RULE);
+                    try {
+                        if (created.cssRules && typeof created.cssRules.length === 'number'
+                            && created.cssRules.length === 0) {
+                            created.replaceSync(FALLBACK_HEIGHT_UNLAYERED_RULE);
+                        }
+                    } catch {}
+                    sheet = created;
+                    if (fallbackSheetsByDoc && doc) fallbackSheetsByDoc.set(doc, sheet);
+                }
+            }
+            if (sheet) {
+                const current = root.adoptedStyleSheets;
+                if (typeof current.includes === 'function' && current.includes(sheet)) return true;
+                root.adoptedStyleSheets = [sheet, ...current];
+                if (typeof root.adoptedStyleSheets?.includes === 'function'
+                    && root.adoptedStyleSheets.includes(sheet)) {
+                    return true;
+                }
+            }
+        } catch {}
     }
     return false;
 }
@@ -1879,8 +1921,8 @@ function readParentSnapshot(parent) {
 }
 
 // Separate from `watchInlineFallbackRecovery` so no observer or event-listener closure can capture
-// `canvas` or its parent strongly; every callback reads through `WeakRef` and self-detaches once
-// cleared or collected.
+// `canvas` or its parent strongly; every callback reads through `WeakRef` (when supported) and
+// self-detaches once cleared or collected.
 function createFallbackWatcher(ref, parentRef, initialParentSnap, entry, pendingLinks, wantReveal, wantResize, mutationTarget) {
     let disposed = false;
     let rechecking = false;
@@ -1888,8 +1930,7 @@ function createFallbackWatcher(ref, parentRef, initialParentSnap, entry, pending
     let lastParent = initialParentSnap;
     let resizeObserver = null;
     let mutationObserver = null;
-    let remainingLinks = 0;
-    const linkCleanups = [];
+    const linkCleanups = new Set();
     const watchedLinks = typeof WeakSet === 'function' ? new WeakSet() : null;
 
     const cleanup = () => {
@@ -1904,9 +1945,10 @@ function createFallbackWatcher(ref, parentRef, initialParentSnap, entry, pending
             try { mutationObserver.disconnect(); } catch {}
             mutationObserver = null;
         }
-        while (linkCleanups.length > 0) {
-            try { linkCleanups.pop()(); } catch {}
+        for (const detach of Array.from(linkCleanups)) {
+            try { detach(); } catch {}
         }
+        linkCleanups.clear();
         const c = ref.deref();
         if (c && entry.cleared && inlineFallbackState?.get(c) === entry) {
             inlineFallbackState.delete(c);
@@ -1914,7 +1956,7 @@ function createFallbackWatcher(ref, parentRef, initialParentSnap, entry, pending
     };
 
     const maybeFinish = () => {
-        if (remainingLinks === 0 && !resizeObserver && !mutationObserver) cleanup();
+        if (linkCleanups.size === 0 && !resizeObserver && !mutationObserver) cleanup();
     };
 
     const recheck = () => {
@@ -1927,15 +1969,17 @@ function createFallbackWatcher(ref, parentRef, initialParentSnap, entry, pending
         }
         rechecking = true;
         try {
-            clearInlineFallback(c, entry.px, entry.mode);
-            const probe = needsInlineFallbackHeight(c);
-            if (probe.needs) {
-                entry.mode = applyInlineFallback(c, entry.px);
-            } else if (probe.watchOnly) {
+            const prevMode = entry.mode;
+            clearInlineFallback(c, entry.px, prevMode);
+            const decision = evaluateInlineRecovery(c);
+            if (decision === 'clear') {
                 entry.mode = 'pending';
-            } else {
                 entry.cleared = true;
                 cleanup();
+            } else if (decision === 'apply' || (decision === 'keep' && prevMode !== 'pending')) {
+                entry.mode = applyInlineFallback(c, entry.px);
+            } else {
+                entry.mode = 'pending';
             }
         } finally {
             rechecking = false;
@@ -1952,7 +1996,7 @@ function createFallbackWatcher(ref, parentRef, initialParentSnap, entry, pending
         const detach = () => {
             if (done) return;
             done = true;
-            remainingLinks = Math.max(0, remainingLinks - 1);
+            linkCleanups.delete(detach);
             try { link.removeEventListener?.('load', onLoad); } catch {}
             try { link.removeEventListener?.('error', onError); } catch {}
         };
@@ -1970,8 +2014,7 @@ function createFallbackWatcher(ref, parentRef, initialParentSnap, entry, pending
             }
             maybeFinish();
         };
-        remainingLinks++;
-        linkCleanups.push(detach);
+        linkCleanups.add(detach);
         try {
             link.addEventListener('load', onLoad, { once: true });
             link.addEventListener('error', onError, { once: true });
@@ -1996,7 +2039,7 @@ function createFallbackWatcher(ref, parentRef, initialParentSnap, entry, pending
                 if (waitingReveal) {
                     const rect = typeof c.getBoundingClientRect === 'function' ? c.getBoundingClientRect() : null;
                     const h = Number.isFinite(rect?.height) ? rect.height : 0;
-                    if (h > 0) {
+                    if (h > 0.5) {
                         waitingReveal = false;
                         shouldRecheck = true;
                         try { resizeObserver?.unobserve?.(c); } catch {}
@@ -2062,7 +2105,7 @@ function createFallbackWatcher(ref, parentRef, initialParentSnap, entry, pending
     return {
         cleanup,
         resizeObserver,
-        hasActive: () => Boolean(resizeObserver || mutationObserver || remainingLinks > 0),
+        hasActive: () => Boolean(resizeObserver || mutationObserver || linkCleanups.size > 0),
     };
 }
 
@@ -2135,9 +2178,10 @@ export function clearInlineCanvasStyle(canvas) {
 // Styles an inline `App::canvas_id` canvas to fill its parent's width while preserving any height
 // the page gave it (inline style, stylesheet rule, `aspect-ratio`, or flex/grid stretch). When
 // `fitHeight` is false and the page left CSS height unset (which would keep `<canvas>`'s default
-// 2:1 intrinsic box), falls back to `specHeight` from `AppSpec::size` via a zero-specificity
-// `@layer rune-fallback { :where([data-rune-fallback-height]) }` rule when a stylesheet can be
-// attached (falling back to inline `height` when detached or blocked by CSP).
+// 2:1 intrinsic box), falls back to `specHeight` from `AppSpec::size` via a shared
+// `@layer rune-fallback { :where([data-rune-fallback-height]) }` rule (inserted first in `<style>`
+// when permitted, prepended to `adoptedStyleSheets` when `<style>` is blocked by CSP, or inline
+// `height` when detached or both fail).
 export function styleInlineCanvas(canvas, specHeight, fitHeight) {
     clearInlineCanvasStyle(canvas);
     const style = canvas.style;
