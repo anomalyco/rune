@@ -1,6 +1,9 @@
 //! Scratch-buffer reuse and zero-bleed regression tests for `blit` rasterization helpers.
 
+use std::cell::Cell;
 use std::sync::Arc;
+
+use rune_core::rest_hooks::{run_thread_rest_hooks, run_thread_trim_hooks};
 
 use crate::aaa::{Rule, Scratch};
 use crate::blit::gradient::{GradientLut, GradientSampler};
@@ -17,6 +20,11 @@ use crate::geom::Transform;
 use crate::path_stroke::{PathBuf, PathBuilder};
 use crate::xml::Length;
 use crate::{CompileBudget, SvgOptions, compile_svg, render_compiled_svg_pixmap, render_svg_rgba};
+
+use super::exec::{
+    BLIT_HOOKS_REGISTERED, BLIT_POOLS, BLIT_REST_GEN, BlitPoolsGuard, MAX_POOLED_SCRATCH_BYTES,
+};
+use super::render_compiled;
 
 fn pixel(rgba: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
     let idx = ((y * w + x) * 4) as usize;
@@ -425,4 +433,494 @@ fn tight_mask_parity_and_dirty_mask_into_apply_clip_plan() {
     assert_eq!(pixel(pm.data(), 64, 46, 46), [0xff, 0xaa, 0x00, 255]);
     assert_eq!(pixel(pm.data(), 64, 34, 46), [0x11, 0x22, 0x33, 255]);
     assert_eq!(pixel(pm.data(), 64, 16, 48), [0x00, 0xaa, 0xff, 255]);
+}
+
+fn reset_blit_pool() {
+    let prev = BLIT_POOLS.with(|cell| cell.borrow_mut().take());
+    drop(prev);
+}
+
+fn seed_pool_mask(cap: usize) -> *const u8 {
+    drop(BlitPoolsGuard::acquire());
+    BLIT_POOLS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let pools = slot.as_mut().expect("pool initialized");
+        pools.mask_buf = Vec::with_capacity(cap);
+        pools.mask_buf.as_ptr()
+    })
+}
+
+fn sample_gradient_and_dash_svg() -> &'static [u8] {
+    br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32" viewBox="0 0 64 32">
+        <defs>
+            <linearGradient id="g" x1="0" y1="0" x2="1" y2="0">
+                <stop offset="0%" stop-color="#ff0000"/>
+                <stop offset="50%" stop-color="currentColor"/>
+                <stop offset="100%" stop-color="#0000ff"/>
+            </linearGradient>
+        </defs>
+        <rect x="4" y="2" width="48" height="24" fill="url(#g)"/>
+        <path d="M4 29 H56" fill="none" stroke="#ffffff" stroke-width="2" stroke-dasharray="3 1 2"/>
+    </svg>"##
+}
+
+#[test]
+fn render_compiled_reuses_pooled_scratch_and_matches_fresh_output() {
+    reset_blit_pool();
+    let compiled = compile_svg(sample_gradient_and_dash_svg(), &SvgOptions::default())
+        .expect("compile sample svg");
+    let tf = Transform::translation(1.0, 1.0);
+    let cc = [0, 255, 0, 255];
+
+    let mut budget_a = CompileBudget::root();
+    let first = render_compiled(&compiled, 64, 32, tf, [64.0, 32.0], cc, 1.0, &mut budget_a)
+        .expect("first render")
+        .into_straight_rgba();
+    let snap_a = BLIT_POOLS.with(|cell| {
+        let slot = cell.borrow();
+        let pools = slot.as_ref().expect("pool cached after render");
+        assert!(pools.mask_buf.is_empty());
+        assert!(pools.dev_path.verbs.is_empty());
+        assert!(pools.path_builder.is_empty());
+        assert!(pools.stroke_out.verbs.is_empty());
+        assert!(pools.dashed_out.verbs.is_empty());
+        assert!(pools.dash_intervals.is_empty());
+        assert!(pools.mask_buf.capacity() >= 48 * 24);
+        assert!(pools.mask_buf.capacity() <= MAX_POOLED_SCRATCH_BYTES);
+        assert!(pools.dev_path.verbs.capacity() > 0);
+        assert!(pools.scratch.heap_bytes() > 0);
+        assert!(pools.scratch.heap_bytes() <= MAX_POOLED_SCRATCH_BYTES);
+        let lut_ptr = pools
+            .grad_lut
+            .as_deref()
+            .map(std::ptr::from_ref)
+            .expect("gradient LUT kept warm");
+        (
+            pools.mask_buf.as_ptr(),
+            pools.mask_buf.capacity(),
+            pools.dev_path.verbs.as_ptr(),
+            pools.dev_path.verbs.capacity(),
+            lut_ptr,
+        )
+    });
+
+    let mut budget_b = CompileBudget::root();
+    let second = render_compiled(&compiled, 64, 32, tf, [64.0, 32.0], cc, 1.0, &mut budget_b)
+        .expect("second render")
+        .into_straight_rgba();
+    assert_eq!(second, first);
+    let snap_b = BLIT_POOLS.with(|cell| {
+        let slot = cell.borrow();
+        let pools = slot.as_ref().expect("pool still cached after reuse");
+        let lut_ptr = pools
+            .grad_lut
+            .as_deref()
+            .map(std::ptr::from_ref)
+            .expect("gradient LUT still warm");
+        (
+            pools.mask_buf.as_ptr(),
+            pools.mask_buf.capacity(),
+            pools.dev_path.verbs.as_ptr(),
+            pools.dev_path.verbs.capacity(),
+            lut_ptr,
+        )
+    });
+    assert_eq!(snap_b, snap_a);
+
+    // Changing `currentColor` against a warm pool matches a freshly allocated pool bit-for-bit.
+    let alt_cc = [180, 40, 220, 255];
+    let mut budget_c = CompileBudget::root();
+    let pooled_alt =
+        render_compiled(&compiled, 64, 32, tf, [64.0, 32.0], alt_cc, 1.0, &mut budget_c)
+            .expect("pooled alt render")
+            .into_straight_rgba();
+    reset_blit_pool();
+    let mut budget_d = CompileBudget::root();
+    let fresh_alt =
+        render_compiled(&compiled, 64, 32, tf, [64.0, 32.0], alt_cc, 1.0, &mut budget_d)
+            .expect("fresh alt render")
+            .into_straight_rgba();
+    assert_eq!(pooled_alt, fresh_alt);
+    reset_blit_pool();
+}
+
+#[test]
+fn blit_pool_caps_oversized_buffers_and_keeps_warm_and_lut() {
+    reset_blit_pool();
+    let opts = SvgOptions::default();
+    let small = compile_svg(sample_gradient_and_dash_svg(), &opts).expect("compile small");
+    render_compiled_svg_pixmap(&small, 64, &opts).expect("warm gradient LUT");
+    let lut_ptr = BLIT_POOLS.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|p| p.grad_lut.as_deref().map(std::ptr::from_ref))
+            .expect("LUT allocated")
+    });
+
+    // Exact 256 KiB boundary stays warm (pointer and capacity preserved, length cleared).
+    let (exact_ptr, exact_cap) = {
+        let mut guard = BlitPoolsGuard::acquire();
+        let pools = guard.pools_mut();
+        pools.mask_buf = Vec::with_capacity(MAX_POOLED_SCRATCH_BYTES);
+        pools.mask_buf.resize(128, 0xAB);
+        (pools.mask_buf.as_ptr(), pools.mask_buf.capacity())
+    };
+    assert_eq!(exact_cap, MAX_POOLED_SCRATCH_BYTES);
+    BLIT_POOLS.with(|cell| {
+        let slot = cell.borrow();
+        let pools = slot.as_ref().expect("pool present");
+        assert!(pools.mask_buf.is_empty());
+        assert_eq!(pools.mask_buf.as_ptr(), exact_ptr);
+        assert_eq!(pools.mask_buf.capacity(), exact_cap);
+    });
+
+    // Exceeding 256 KiB drops `mask_buf` and oversized path/dash buffers while keeping `grad_lut`.
+    {
+        let mut guard = BlitPoolsGuard::acquire();
+        let pools = guard.pools_mut();
+        pools.mask_buf = Vec::with_capacity(MAX_POOLED_SCRATCH_BYTES + 1);
+        pools.mask_buf.resize(64, 0xCD);
+        pools.dash_intervals.resize(2048, 1.5);
+        pools.path_builder.reserve(8192, 8192);
+        pools.path_builder.move_to(0.0, 0.0);
+        pools.path_builder.line_to(10.0, 10.0);
+        pools.dev_path.verbs.reserve(8192);
+        pools.stroke_out.verbs.reserve(8192);
+        pools.dashed_out.verbs.reserve(8192);
+    }
+    BLIT_POOLS.with(|cell| {
+        let slot = cell.borrow();
+        let pools = slot.as_ref().expect("pool present");
+        assert!(pools.mask_buf.is_empty());
+        assert_eq!(pools.mask_buf.capacity(), 0);
+        assert!(pools.dash_intervals.is_empty());
+        assert_eq!(pools.dash_intervals.capacity(), 0);
+        assert!(pools.path_builder.is_empty());
+        assert!(pools.path_builder.verbs.capacity() <= 4096);
+        assert!(pools.dev_path.verbs.is_empty());
+        assert!(pools.dev_path.verbs.capacity() <= 4096);
+        assert!(pools.stroke_out.verbs.is_empty());
+        assert!(pools.stroke_out.verbs.capacity() <= 4096);
+        assert!(pools.dashed_out.verbs.is_empty());
+        assert!(pools.dashed_out.verbs.capacity() <= 4096);
+        assert_eq!(pools.grad_lut.as_deref().map(std::ptr::from_ref), Some(lut_ptr));
+    });
+
+    // End-to-end 600x600 fill exceeds 256 KiB in both `mask_buf` and `Scratch::heap_bytes()`.
+    let large_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600" viewBox="0 0 600 600">
+        <rect x="0" y="0" width="600" height="600" fill="#112233"/>
+    </svg>"##;
+    let large = compile_svg(large_svg, &opts).expect("compile large");
+    render_compiled_svg_pixmap(&large, 600, &opts).expect("render large");
+    BLIT_POOLS.with(|cell| {
+        let slot = cell.borrow();
+        let pools = slot.as_ref().expect("pool present after large render");
+        assert!(pools.mask_buf.is_empty());
+        assert!(pools.mask_buf.capacity() <= MAX_POOLED_SCRATCH_BYTES);
+        assert_eq!(pools.scratch.heap_bytes(), 0);
+        assert_eq!(pools.grad_lut.as_deref().map(std::ptr::from_ref), Some(lut_ptr));
+    });
+
+    // Direct `clear_and_cap` respects arbitrary custom limits.
+    BLIT_POOLS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let pools = slot.as_mut().expect("pool present");
+        pools.mask_buf = Vec::with_capacity(128);
+        pools.mask_buf.resize(16, 1);
+        pools.clear_and_cap(64);
+        assert!(pools.mask_buf.is_empty());
+        assert_eq!(pools.mask_buf.capacity(), 0);
+        pools.mask_buf = Vec::with_capacity(64);
+        let kept_ptr = pools.mask_buf.as_ptr();
+        pools.clear_and_cap(64);
+        assert_eq!(pools.mask_buf.as_ptr(), kept_ptr);
+        assert_eq!(pools.mask_buf.capacity(), 64);
+    });
+    reset_blit_pool();
+}
+
+#[test]
+fn reentrant_blit_pool_and_render_fall_back_without_panicking() {
+    reset_blit_pool();
+    let compiled = compile_svg(sample_gradient_and_dash_svg(), &SvgOptions::default())
+        .expect("compile svg");
+    let mut base_budget = CompileBudget::root();
+    let expected = render_compiled(
+        &compiled,
+        64,
+        32,
+        Transform::IDENTITY,
+        [64.0, 32.0],
+        [0; 4],
+        1.0,
+        &mut base_budget,
+    )
+    .expect("baseline render")
+    .into_straight_rgba();
+    let (outer_ptr, outer_cap) = BLIT_POOLS.with(|cell| {
+        let slot = cell.borrow();
+        let pools = slot.as_ref().expect("pool present");
+        (pools.mask_buf.as_ptr(), pools.mask_buf.capacity())
+    });
+
+    {
+        let mut outer = BlitPoolsGuard::acquire();
+        assert!(BLIT_POOLS.with(|cell| cell.borrow().is_none()));
+        assert_eq!(outer.pools_mut().mask_buf.as_ptr(), outer_ptr);
+
+        {
+            let mut inner = BlitPoolsGuard::acquire();
+            assert_eq!(inner.pools_mut().mask_buf.capacity(), 0);
+        }
+        assert!(BLIT_POOLS.with(|cell| cell.borrow().is_some()));
+
+        let mut inner_budget = CompileBudget::root();
+        let nested = render_compiled(
+            &compiled,
+            64,
+            32,
+            Transform::IDENTITY,
+            [64.0, 32.0],
+            [0; 4],
+            1.0,
+            &mut inner_budget,
+        )
+        .expect("nested render")
+        .into_straight_rgba();
+        assert_eq!(nested, expected);
+        assert_eq!(outer.pools_mut().mask_buf.as_ptr(), outer_ptr);
+    }
+
+    BLIT_POOLS.with(|cell| {
+        let slot = cell.borrow();
+        let pools = slot.as_ref().expect("outer pool restored");
+        assert_eq!(pools.mask_buf.as_ptr(), outer_ptr);
+        assert_eq!(pools.mask_buf.capacity(), outer_cap);
+    });
+
+    // An active `RefCell::borrow_mut()` also falls back to an unpooled allocation without panic.
+    BLIT_POOLS.with(|cell| {
+        let held = cell.borrow_mut();
+        let mut fallback = BlitPoolsGuard::acquire();
+        fallback.pools_mut().mask_buf.push(7);
+        drop(fallback);
+        assert!(held.is_some());
+    });
+    reset_blit_pool();
+}
+
+#[test]
+fn render_compiled_error_clears_caps_and_restores_pool() {
+    reset_blit_pool();
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+        <rect x="0" y="0" width="32" height="32" fill="#00ff00"/>
+        <g opacity="0.5">
+            <rect x="0" y="0" width="24" height="24" fill="#ff0000"/>
+            <rect x="8" y="8" width="24" height="24" fill="#0000ff"/>
+        </g>
+    </svg>"##;
+    let compiled = compile_svg(svg, &SvgOptions::default()).expect("compile layered svg");
+
+    let warm_ptr = seed_pool_mask(4096);
+    let mut tight = CompileBudget::root();
+    tight.max_alloc_bytes = 32 * 32 * 4;
+    let err_warm = render_compiled(
+        &compiled,
+        32,
+        32,
+        Transform::IDENTITY,
+        [32.0, 32.0],
+        [0; 4],
+        1.0,
+        &mut tight,
+    );
+    assert!(err_warm.is_err());
+    BLIT_POOLS.with(|cell| {
+        let slot = cell.borrow();
+        let pools = slot.as_ref().expect("warm pool restored on error");
+        assert!(pools.mask_buf.is_empty());
+        assert_eq!(pools.mask_buf.as_ptr(), warm_ptr);
+        assert_eq!(pools.mask_buf.capacity(), 4096);
+    });
+
+    let oversized_ptr = seed_pool_mask(MAX_POOLED_SCRATCH_BYTES + 4096);
+    assert!(!oversized_ptr.is_null());
+    BLIT_POOLS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let pools = slot.as_mut().expect("seeded pool");
+        pools.dash_intervals.resize(2048, 3.0);
+        pools.path_builder.move_to(0.0, 0.0);
+        pools.path_builder.line_to(10.0, 10.0);
+    });
+    let mut tight_over = CompileBudget::root();
+    tight_over.max_alloc_bytes = 32 * 32 * 4;
+    let err_over = render_compiled(
+        &compiled,
+        32,
+        32,
+        Transform::translation(1.0, 0.0),
+        [32.0, 32.0],
+        [0; 4],
+        1.0,
+        &mut tight_over,
+    );
+    assert!(err_over.is_err());
+    BLIT_POOLS.with(|cell| {
+        let slot = cell.borrow();
+        let pools = slot.as_ref().expect("oversized pool restored on error");
+        assert!(pools.mask_buf.is_empty());
+        assert_eq!(pools.mask_buf.capacity(), 0);
+        assert!(pools.dash_intervals.is_empty());
+        assert_eq!(pools.dash_intervals.capacity(), 0);
+        assert!(pools.dev_path.verbs.is_empty());
+        assert!(pools.path_builder.is_empty());
+    });
+    reset_blit_pool();
+}
+
+#[cfg(panic = "unwind")]
+#[test]
+fn blit_pools_guard_clears_caps_and_restores_on_unwind() {
+    reset_blit_pool();
+    let warm_ptr = seed_pool_mask(4096);
+    let warm_panic = std::panic::catch_unwind(|| {
+        let mut guard = BlitPoolsGuard::acquire();
+        let pools = guard.pools_mut();
+        pools.mask_buf.resize(32, 0xAA);
+        pools.dash_intervals.push(4.0);
+        pools.path_builder.move_to(0.0, 0.0);
+        pools.path_builder.line_to(10.0, 10.0);
+        assert!(pools.path_builder.finish_into(&mut pools.dev_path));
+        pools.path_builder.move_to(1.0, 1.0);
+        pools.path_builder.line_to(2.0, 2.0);
+        assert!(pools.path_builder.finish_into(&mut pools.stroke_out));
+        pools.path_builder.move_to(3.0, 3.0);
+        pools.path_builder.line_to(4.0, 4.0);
+        assert!(pools.path_builder.finish_into(&mut pools.dashed_out));
+        pools.path_builder.move_to(5.0, 5.0);
+        panic!("simulated warm blit panic");
+    })
+    .expect_err("expected simulated warm blit panic");
+    assert_eq!(warm_panic.downcast_ref::<&str>().copied(), Some("simulated warm blit panic"));
+    BLIT_POOLS.with(|cell| {
+        let slot = cell.borrow();
+        let pools = slot.as_ref().expect("pool restored after unwind");
+        assert!(pools.mask_buf.is_empty());
+        assert_eq!(pools.mask_buf.as_ptr(), warm_ptr);
+        assert_eq!(pools.mask_buf.capacity(), 4096);
+        assert!(pools.dash_intervals.is_empty());
+        assert!(pools.dev_path.verbs.is_empty());
+        assert!(pools.stroke_out.verbs.is_empty());
+        assert!(pools.dashed_out.verbs.is_empty());
+        assert!(pools.path_builder.is_empty());
+    });
+
+    reset_blit_pool();
+    let big_ptr = seed_pool_mask(MAX_POOLED_SCRATCH_BYTES + 4096);
+    assert!(!big_ptr.is_null());
+    let big_panic = std::panic::catch_unwind(|| {
+        let mut guard = BlitPoolsGuard::acquire();
+        let pools = guard.pools_mut();
+        pools.mask_buf.resize(64, 0xBB);
+        pools.dash_intervals.resize(2048, 2.0);
+        panic!("simulated oversized blit panic");
+    })
+    .expect_err("expected simulated oversized blit panic");
+    assert_eq!(big_panic.downcast_ref::<&str>().copied(), Some("simulated oversized blit panic"));
+    BLIT_POOLS.with(|cell| {
+        let slot = cell.borrow();
+        let pools = slot.as_ref().expect("oversized pool restored after unwind");
+        assert!(pools.mask_buf.is_empty());
+        assert_eq!(pools.mask_buf.capacity(), 0);
+        assert!(pools.dash_intervals.is_empty());
+        assert_eq!(pools.dash_intervals.capacity(), 0);
+    });
+
+    reset_blit_pool();
+    let fenced_ptr = seed_pool_mask(4096);
+    assert!(!fenced_ptr.is_null());
+    let fenced_panic = std::panic::catch_unwind(|| {
+        let _guard = BlitPoolsGuard::acquire();
+        run_thread_rest_hooks();
+        panic!("simulated panic after rest hook");
+    })
+    .expect_err("expected simulated panic after rest hook");
+    assert_eq!(fenced_panic.downcast_ref::<&str>().copied(), Some("simulated panic after rest hook"));
+    assert!(BLIT_POOLS.with(|cell| cell.borrow().is_none()));
+}
+
+#[test]
+fn rest_and_trim_hooks_drop_pool_and_fence_checked_out_guard() {
+    reset_blit_pool();
+    let seeded_ptr = seed_pool_mask(4096);
+    assert!(!seeded_ptr.is_null());
+    assert!(BLIT_HOOKS_REGISTERED.with(Cell::get));
+    assert!(BLIT_POOLS.with(|cell| cell.borrow().is_some()));
+
+    // Rest hook drops the cached pool to `None`, runs exactly once, and keeps registration set.
+    let gen0 = BLIT_REST_GEN.with(Cell::get);
+    run_thread_rest_hooks();
+    assert_eq!(BLIT_REST_GEN.with(Cell::get), gen0.wrapping_add(1));
+    assert!(BLIT_POOLS.with(|cell| cell.borrow().is_none()));
+    assert!(BLIT_HOOKS_REGISTERED.with(Cell::get));
+
+    // Repeated acquires after rest must not register duplicate hooks; trim hook fires once.
+    drop(BlitPoolsGuard::acquire());
+    drop(BlitPoolsGuard::acquire());
+    assert!(BLIT_POOLS.with(|cell| cell.borrow().is_some()));
+    let gen1 = BLIT_REST_GEN.with(Cell::get);
+    run_thread_trim_hooks();
+    assert_eq!(BLIT_REST_GEN.with(Cell::get), gen1.wrapping_add(1));
+    assert!(BLIT_POOLS.with(|cell| cell.borrow().is_none()));
+
+    // Rest hook firing while a guard holds `ScratchPools` prevents put-back on drop.
+    {
+        let mut guard = BlitPoolsGuard::acquire();
+        guard.pools_mut().mask_buf.resize(128, 0x55);
+        run_thread_rest_hooks();
+        assert!(BLIT_POOLS.with(|cell| cell.borrow().is_none()));
+    }
+    assert!(BLIT_POOLS.with(|cell| cell.borrow().is_none()));
+
+    // Trim hook firing while a guard holds `ScratchPools` also prevents put-back on drop.
+    {
+        let mut guard = BlitPoolsGuard::acquire();
+        guard.pools_mut().mask_buf.resize(128, 0x66);
+        run_thread_trim_hooks();
+    }
+    assert!(BLIT_POOLS.with(|cell| cell.borrow().is_none()));
+
+    // A stale outer guard cannot overwrite a pool checked out and returned after a rest hook.
+    let inner_ptr = {
+        let mut outer = BlitPoolsGuard::acquire();
+        outer.pools_mut().mask_buf = Vec::with_capacity(2048);
+        run_thread_rest_hooks();
+        let ptr = {
+            let mut inner = BlitPoolsGuard::acquire();
+            inner.pools_mut().mask_buf = Vec::with_capacity(8192);
+            inner.pools_mut().mask_buf.as_ptr()
+        };
+        assert_eq!(
+            BLIT_POOLS.with(|cell| cell.borrow().as_ref().map(|p| p.mask_buf.as_ptr())),
+            Some(ptr)
+        );
+        ptr
+    };
+    BLIT_POOLS.with(|cell| {
+        let slot = cell.borrow();
+        let pools = slot.as_ref().expect("post-rest inner pool kept");
+        assert_eq!(pools.mask_buf.as_ptr(), inner_ptr);
+        assert_eq!(pools.mask_buf.capacity(), 8192);
+    });
+
+    // A hook firing while `BLIT_POOLS` is borrowed mutably skips cleanly without panicking.
+    let gen2 = BLIT_REST_GEN.with(Cell::get);
+    BLIT_POOLS.with(|cell| {
+        let held = cell.borrow_mut();
+        run_thread_rest_hooks();
+        assert!(held.is_some());
+    });
+    assert_eq!(BLIT_REST_GEN.with(Cell::get), gen2.wrapping_add(1));
+    run_thread_rest_hooks();
+    assert!(BLIT_POOLS.with(|cell| cell.borrow().is_none()));
 }
