@@ -184,13 +184,7 @@ impl PaintKeep {
         self.subtree_unfit.shrink_tight_clear(if idle_rest { 64 } else { headroom_1_125(live_nodes, 64) });
         self.dirty_slots.shrink_tight_clear(0);
         self.dirty_slots_valid = false;
-        if idle_rest {
-            shrink_tight_clear(&mut self.cur_topo, 0);
-            self.cur_topo_gen = None;
-            self.cur_root_slot = None;
-        } else {
-            shrink_live_vec(&mut self.cur_topo, 64, false);
-        }
+        shrink_live_vec(&mut self.cur_topo, 64, idle_rest);
         shrink_twin_clear(&mut self.prev_topo, recs_live, 0, idle_rest);
         self.prev_topo_gen = None;
         self.prev_root_slot = None;
