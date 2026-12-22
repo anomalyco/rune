@@ -227,3 +227,24 @@ fn tight_display_math_handles_standalone_cr_line_breaks() {
     assert_eq!(sources[0].lang.as_deref(), Some("math"));
     assert_eq!(starts, vec![0, 6, 14]);
 }
+
+#[test]
+fn single_pass_with_angle_brackets_handles_html_and_claimed_lines() {
+    // `<` before a display block containing a Setext-like `=` or `#` heading exercises deferred
+    // draining so closer lines claimed by the outer block are skipped.
+    assert_eq!(
+        collect_code_with_lang("Intro <x>\n$$\na\n=\nb\n$$\nDone.\n"),
+        vec![("a\n=\nb".into(), Some("math".into()))],
+    );
+    assert_eq!(
+        collect_code_with_lang("$$\n# heading\n$$\n<p>after</p>\n"),
+        vec![("# heading".into(), Some("math".into()))],
+    );
+    // HTML block before display math and back-to-back display blocks with `<` in the document.
+    assert_eq!(
+        collect_code_with_lang("<div>hi</div>\n\n$$\nx < y\n$$\n$$\nz\n$$\n"),
+        vec![("x < y".into(), Some("math".into())), ("z".into(), Some("math".into()))],
+    );
+    // Display math containing an inequality still ends unclosed at a later HTML block.
+    assert!(collect_code_with_lang("$$\na < b\n<div>\n$$\n</div>\n").is_empty());
+}
