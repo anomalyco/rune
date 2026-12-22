@@ -514,7 +514,6 @@ pub(crate) fn face_kind(font: &FontRef<'_>) -> FaceKind {
 
 /// Whether `font`'s `gasp` table asks for grid fitting at `ppem` (`GASP_GRIDFIT` or
 /// `GASP_SYMMETRIC_GRIDFIT`), as DirectWrite reads it; a face without one is grid fitted.
-#[cfg(any(test, not(target_os = "macos")))]
 fn gasp_grid_fits(font: &FontRef<'_>, ppem: f32) -> bool {
     let Some(gasp) = font.table_data(tags::GASP) else { return true };
     let u16_at = |i: usize| gasp.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
@@ -616,7 +615,6 @@ mod gasp_cache {
     }
 }
 
-#[cfg(test)]
 /// Selects the outline hinting policy for a non-colour face under `smoothing` at `ppem`.
 /// Small CJK faces (`ppem <= CJK_HINT_MAX`) use `SmoothLcd` ([`outline::Hinting::TrueType`]) in
 /// LCD modes or above `CJK_MONO_HINT_MAX`, and full X+Y [`outline::Hinting::Mono`] otherwise.
