@@ -13325,7 +13325,7 @@ test('focusA11y mounts external canvas-aligned overlay, syncs embedded box & pro
             assert.equal(container.nextElementSibling, h.a11y, 'embedded focusContainer mounts alongside a11y');
             assert.equal(container.id, `rune-focus-container-${h.instanceId}`);
             assert.ok(
-                container.style.cssText.startsWith('position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;'),
+                container.style.cssText.startsWith('position:absolute;inset:0;overflow:hidden;overflow:clip;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;'),
                 `unexpected embedded overlay cssText: ${container.style.cssText}`,
             );
             assert.equal(container.style.left, '24px');
@@ -13397,7 +13397,7 @@ test('focusA11y mounts external canvas-aligned overlay, syncs embedded box & pro
             assert.equal(h.focusContainer.parentElement, body);
             assert.equal(
                 h.focusContainer.style.cssText,
-                'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;',
+                'position:fixed;inset:0;overflow:hidden;overflow:clip;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;',
             );
             const printStyle = doc.head.children.find(n => n.tagName === 'STYLE' && String(n.textContent).includes('@media print'));
             assert.ok(printStyle, 'full-window mode installs @media print style');
@@ -18008,7 +18008,7 @@ test('syncA11y separates sibling positioned control runs with a space text node,
     try {
         // 1. Two sibling positioned labels inside a button insert a literal ' ' separator without shifting spans.
         // 2. Single-run button still emits zero extra text nodes.
-        // 3. Unfocused textbox with clip_box wraps the scrolled run inside an overflow:hidden inset container.
+        // 3. Unfocused textbox with clip_box wraps the scrolled run inside an overflow:hidden;overflow:clip inset container.
         // 4. Multi-line wrapped run with trailing space calibrates visible glyphs against tw (excluding hanging space).
         bridge.syncA11y(h, JSON.stringify([
             {
@@ -18083,7 +18083,7 @@ test('syncA11y separates sibling positioned control runs with a space text node,
         assert.equal(field.children.length, 1);
         const clip = field.children[0];
         assert.equal(clip.tagName, 'SPAN');
-        assert.match(clip.style.cssText, /position:absolute;left:8px;top:0px;width:104px;height:28px;overflow:hidden;/);
+        assert.match(clip.style.cssText, /position:absolute;left:8px;top:0px;width:104px;height:28px;overflow:hidden;overflow:clip;/);
         assert.equal(clip.children.length, 1);
         assert.match(clip.children[0].style.cssText, /left:-20px;top:5px;width:150px;height:18px;/);
         assert.equal(clip.children[0].textContent, 'long-query-text');
@@ -18119,5 +18119,163 @@ test('syncA11y separates sibling positioned control runs with a space text node,
         bridge.destroy(h);
         if (prevOffscreenDesc) Object.defineProperty(globalThis, 'OffscreenCanvas', prevOffscreenDesc);
         else delete globalThis.OffscreenCanvas;
+    }
+});
+
+test('app-mode accessibility mirror clips containers with overflow:clip while preserving page, scroll_x, and automation inputs (#11436)', () => {
+    const hasClip = css => css.includes('overflow:hidden;overflow:clip;');
+
+    // 1. Fixed app-mode [data-rune-a11y], [data-rune-focus-container], scroll groups (including ul/ol),
+    //    cb inset clip span, non-input leaf controls, and scroll_x.
+    {
+        const { h } = setup({ embedded: false, page: false });
+        try {
+            assert.ok(hasClip(h.a11y.style.cssText), `fixed a11y root: ${h.a11y.style.cssText}`);
+            assert.ok(h.a11y.style.cssText.includes('position:fixed;inset:0;'));
+
+            bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Save', r: [10, 20, 80, 24] }));
+            assert.ok(hasClip(h.focusContainer.style.cssText), `fixed focusContainer: ${h.focusContainer.style.cssText}`);
+
+            bridge.syncA11y(h, JSON.stringify([
+                { k: 'group', g: 'section', o: 'region', i: 'rows', p: '#0/rows', r: [10, 30, 300, 120], sc: [0, 0], t: 'Rows' },
+                { k: 'group', g: 'div', p: '#0/plain', r: [10, 160, 300, 40] },
+                { k: 'group', g: 'ul', i: 'ulist', p: '#0/ulist', r: [10, 210, 200, 100], sc: [0, 12] },
+                { k: 'group', g: 'ol', i: 'olist', p: '#0/olist', r: [220, 210, 200, 100], sc: [0, 8] },
+                { k: 'scroll_x', p: '#0/sx', r: [10, 320, 200, 40], sc: [0, 0] },
+                { k: 'link', p: '#0/link', r: [10, 370, 100, 20], h: 'https://example.com', t: 'Docs' },
+                { k: 'link', p: '#0/link-dis', r: [120, 370, 100, 20], h: 'https://example.com', t: 'Disabled', dis: true },
+                { k: 'textbox', p: '#0/tb', o: 'textbox', r: [10, 400, 120, 28], t: 'Query', v: 'abc', cb: [4, 2, 112, 24], u: [{ t: 'abc', r: [6, 4, 30, 18] }] },
+                { k: 'button', p: '#0/btn', r: [10, 440, 80, 28], t: 'Save' },
+                { k: 'image', p: '#0/img', r: [100, 440, 40, 40], t: 'Logo' },
+                { k: 'progressbar', p: '#0/pb', r: [150, 440, 100, 12], t: 'Loading' },
+                { k: 'text', p: '#0/txt', r: [10, 490, 140, 20], t: 'Plain' },
+            ]));
+
+            const rows = h.a11yNodes.get('section:#0/rows');
+            assert.ok(hasClip(rows.style.cssText), `scroll group: ${rows.style.cssText}`);
+            assert.ok(rows._scrollContent.style.cssText.includes('overflow:visible;'));
+
+            const plain = h.a11yNodes.get('div:#0/plain');
+            assert.ok(plain.style.cssText.includes('overflow:visible;'));
+            assert.ok(!plain.style.cssText.includes('overflow:clip'));
+
+            const ulist = h.a11yNodes.get('ul:#0/ulist');
+            assert.ok(hasClip(ulist.style.cssText), `ul scroll wrapper: ${ulist.style.cssText}`);
+            assert.equal(ulist._scrollContent.tagName, 'UL');
+            assert.ok(ulist._scrollContent.style.cssText.includes('overflow:visible;'));
+
+            const olist = h.a11yNodes.get('ol:#0/olist');
+            assert.ok(hasClip(olist.style.cssText), `ol scroll wrapper: ${olist.style.cssText}`);
+            assert.equal(olist._scrollContent.tagName, 'OL');
+            assert.ok(olist._scrollContent.style.cssText.includes('overflow:visible;'));
+
+            const sx = h.a11yNodes.get('div:#0/sx');
+            assert.ok(sx.style.cssText.includes('overflow-x:auto;overflow-y:hidden;'), `scroll_x: ${sx.style.cssText}`);
+            assert.ok(!sx.style.cssText.includes('overflow:clip'));
+
+            for (const key of ['a:#0/link', 'a:#0/link-dis', 'div:#0/tb', 'button:#0/btn', 'div:#0/img', 'div:#0/pb', 'p:#0/txt']) {
+                const el = h.a11yNodes.get(key);
+                assert.ok(el, `missing mirror node ${key}`);
+                assert.ok(hasClip(el.style.cssText), `${key}: ${el.style.cssText}`);
+            }
+            const tbClip = h.a11yNodes.get('div:#0/tb').children[0];
+            assert.equal(tbClip.tagName, 'SPAN');
+            assert.ok(hasClip(tbClip.style.cssText), `cb clip span: ${tbClip.style.cssText}`);
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+
+    // 2. Embedded app-mode [data-rune-a11y] and [data-rune-focus-container].
+    {
+        const { doc, body } = installDom();
+        const host = doc.createElement('div');
+        const canvas = doc.createElement('canvas');
+        host.append(canvas);
+        body.append(host);
+        const h = bridge.mount(canvas, () => {}, true, false, false);
+        try {
+            assert.ok(hasClip(h.a11y.style.cssText), `embedded a11y root: ${h.a11y.style.cssText}`);
+            assert.ok(h.a11y.style.cssText.includes('position:absolute;inset:0;'));
+            bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Run', r: [4, 8, 60, 24] }));
+            assert.ok(hasClip(h.focusContainer.style.cssText), `embedded focusContainer: ${h.focusContainer.style.cssText}`);
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+
+    // 3. Page-mode [data-rune-a11y] keeps overflow-x:clip; without vertical clip.
+    {
+        const { h } = setup({ page: true });
+        try {
+            assert.ok(h.a11y.style.cssText.includes('overflow-x:clip;'), `page a11y root: ${h.a11y.style.cssText}`);
+            assert.ok(!h.a11y.style.cssText.includes('overflow-y:clip'));
+            assert.ok(!h.a11y.style.cssText.includes('overflow:clip'));
+            assert.ok(!h.a11y.style.cssText.includes('overflow:hidden'));
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+
+    // 4. Automation mode keeps overflow:hidden; (no overflow:clip) on native <input>/<textarea>
+    //    so caret scrolling keeps working, while non-input controls still use overflow:clip.
+    {
+        const { doc, body } = installDom();
+        const canvas = doc.createElement('canvas');
+        body.append(canvas);
+        const h = bridge.mount(canvas, () => {}, false, false, false, 'data-testid', true);
+        try {
+            bridge.syncA11y(h, JSON.stringify([
+                { k: 'textbox', g: 'input', p: '#0/in', o: 'textbox', r: [10, 10, 200, 32], t: 'Name', v: '' },
+                { k: 'textbox', g: 'textarea', p: '#0/ta', o: 'textbox', ml: true, r: [10, 50, 200, 80], t: 'Notes', v: '' },
+                { k: 'button', p: '#0/ok', r: [10, 140, 80, 28], t: 'OK' },
+            ]));
+            const input = h.a11yNodes.get('input:#0/in');
+            const textarea = h.a11yNodes.get('textarea:#0/ta');
+            assert.ok(input.style.cssText.includes('overflow:hidden;'), `auto input: ${input.style.cssText}`);
+            assert.ok(!input.style.cssText.includes('overflow:clip'), `auto input must keep overflow:hidden: ${input.style.cssText}`);
+            assert.ok(textarea.style.cssText.includes('overflow:hidden;'), `auto textarea: ${textarea.style.cssText}`);
+            assert.ok(!textarea.style.cssText.includes('overflow:clip'), `auto textarea must keep overflow:hidden: ${textarea.style.cssText}`);
+            assert.ok(hasClip(h.a11yNodes.get('button:#0/ok').style.cssText));
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+
+    // 5. linkContains clips scrolled-out inline links under both overflow:'clip' and overflow:'hidden'.
+    for (const overflow of ['clip', 'hidden']) {
+        const { canvas, h } = setup();
+        try {
+            bridge.syncA11y(h, JSON.stringify([
+                { k: 'group', g: 'div', p: '#0/sc', r: [0, 0, 320, 140], sc: [0, 0] },
+                {
+                    k: 'text', p: '#0/sc/t', a: 0, r: [12, 24, 160, 20], t: 'Open docs',
+                    u: [{ t: 'Open ' }, { t: 'docs', h: 'https://example.com/docs', p: '#0/sc/t', i: 0 }],
+                },
+            ]));
+            const sc = h.a11yNodes.get('div:#0/sc');
+            sc.style.overflow = overflow;
+            sc.getBoundingClientRect = () => ({ left: 0, top: 0, right: 320, bottom: 140, width: 320, height: 140 });
+            const a = h.a11y.querySelectorAll('a[target="_blank"]')[0];
+            assert.ok(a);
+
+            // Pointer over the link's own client rect, but below the clipped scroller viewport.
+            a.getClientRects = () => [{ left: 60, top: 170, right: 100, bottom: 190, width: 40, height: 20 }];
+            canvas.dispatchEvent({ type: 'pointermove', pointerType: 'mouse', buttons: 0, clientX: 80, clientY: 180 });
+            assert.equal(h.hoverLink, null, `link outside ${overflow} scroller must not arm`);
+
+            // Pointer over the same link once inside the scroller viewport.
+            a.getClientRects = () => [{ left: 60, top: 40, right: 100, bottom: 60, width: 40, height: 20 }];
+            canvas.dispatchEvent({ type: 'pointermove', pointerType: 'mouse', buttons: 0, clientX: 80, clientY: 50 });
+            assert.equal(h.hoverLink, a, `link inside ${overflow} scroller must arm`);
+
+            // Disarms on subsequent syncA11y if the link is still under the pointer rect-wise
+            // but clipped by the ancestor scroller (e.g. ancestor viewport shrunk above pointer).
+            sc.getBoundingClientRect = () => ({ left: 0, top: 0, right: 320, bottom: 30, width: 320, height: 30 });
+            bridge.syncA11y(h, JSON.stringify({ p: 1, u: [{ k: 'group', g: 'div', p: '#0/sc', r: [0, 0, 320, 30], sc: [0, 0] }] }));
+            assert.equal(h.hoverLink, null, `link clipped by ${overflow} scroller must disarm on sync`);
+        } finally {
+            bridge.destroy(h);
+        }
     }
 });
