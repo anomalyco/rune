@@ -4,6 +4,8 @@
 use crate::frame::clock::FrameClock;
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
+use crate::window::DriverBridge;
+use crate::window::host::WindowApp;
 
 thread_local! {
     static LOOP_PATCHED_SCRATCH: std::cell::RefCell<Vec<u32>> =
@@ -66,4 +68,32 @@ thread_local! {
     clock.frame_step(at, true);
     rt.frame.set_frame_target(at);
     Ok(dt)
+}
+
+/// Variant of [`loop_step_into`] that runs a sole due non-committing app timer once outside
+/// `Phase::Paint` when `loop_step` refuses with `"timer due"`, then retries the in-place patch.
+/// Any fallback leaves `TimerWake::Asked` armed so `clock_advance` does not poll a second time.
+#[doc(hidden)] pub fn loop_step_with_timer_poll_into(
+    clock: &mut FrameClock,
+    app: &mut dyn WindowApp,
+    at: Instant,
+    patched: &mut Vec<u32>,
+) -> Result<f64, &'static str> {
+    match loop_step_into(clock, app.rt_mut(), at, patched) {
+        Err("timer due") => {}
+        other => return other,
+    }
+    let Some((prev_clock, polled_at)) = app.driver(|rt, drv| rt.try_poll_due_loop_timer(drv)) else {
+        return Err("timer due");
+    };
+    let rt = app.rt_mut();
+    rt.clock = prev_clock;
+    let retry = loop_step_into(clock, rt, at, patched);
+    if rt.clock < polled_at {
+        rt.clock = polled_at;
+    }
+    if retry.is_ok() {
+        rt.cancel_timer_frame();
+    }
+    retry
 }
