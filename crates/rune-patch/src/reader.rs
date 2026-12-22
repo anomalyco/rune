@@ -7,7 +7,9 @@ use core::mem;
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::error::PatchError;
-use crate::patch::{HEADER_LEN, check_output_limit, checked_advance_old, parse_header};
+use crate::patch::{
+    HEADER_LEN, add_bytes_in_place, check_output_limit, checked_advance_old, parse_header,
+};
 use crate::varint::{VarintDecoder, zigzag_decode};
 
 const CHUNK_BUF_LEN: usize = 4096;
@@ -175,23 +177,43 @@ impl ReaderCore {
                     filled,
                 } => {
                     let target = *chunk_len;
-                    while *filled < target {
-                        let start = CHUNK_BUF_LEN + *filled;
-                        let end = CHUNK_BUF_LEN + target;
+                    let mut direct = false;
+                    if *filled == 0 && buf.len() >= target {
                         let got = read_some_retry(
                             old,
-                            &mut self.scratch[start..end],
+                            &mut buf[..target],
                             PatchError::OldOutOfBounds,
                         )?;
-                        *filled += got;
                         self.old_pos += got as u64;
+                        if got == target {
+                            add_bytes_in_place(&mut buf[..target], &self.scratch[..target]);
+                            direct = true;
+                        } else {
+                            self.scratch[CHUNK_BUF_LEN..CHUNK_BUF_LEN + got]
+                                .copy_from_slice(&buf[..got]);
+                            *filled = got;
+                        }
                     }
-                    let (diff_buf, old_buf) = self.scratch.split_at_mut(CHUNK_BUF_LEN);
-                    for (o, &d) in old_buf[..target].iter_mut().zip(&diff_buf[..target]) {
-                        *o = o.wrapping_add(d);
-                    }
-                    let emit = target.min(buf.len());
-                    buf[..emit].copy_from_slice(&old_buf[..emit]);
+                    let emit = if direct {
+                        target
+                    } else {
+                        while *filled < target {
+                            let start = CHUNK_BUF_LEN + *filled;
+                            let end = CHUNK_BUF_LEN + target;
+                            let got = read_some_retry(
+                                old,
+                                &mut self.scratch[start..end],
+                                PatchError::OldOutOfBounds,
+                            )?;
+                            *filled += got;
+                            self.old_pos += got as u64;
+                        }
+                        let (diff_buf, old_buf) = self.scratch.split_at_mut(CHUNK_BUF_LEN);
+                        add_bytes_in_place(&mut old_buf[..target], &diff_buf[..target]);
+                        let emit = target.min(buf.len());
+                        buf[..emit].copy_from_slice(&old_buf[..emit]);
+                        emit
+                    };
                     self.written += emit as u64;
                     *total += emit;
                     buf = &mut buf[emit..];

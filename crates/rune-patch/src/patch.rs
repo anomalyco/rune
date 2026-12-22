@@ -13,6 +13,63 @@ pub const VERSION: u32 = 0x1000;
 /// Byte length of the binary patch header (`MAGIC` + `VERSION`).
 pub const HEADER_LEN: usize = 8;
 
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+/// Adds eight packed `u8` lanes modulo 256 without cross-lane carry propagation.
+#[inline]
+pub(crate) const fn swar_wrapping_add_bytes(a: u64, b: u64) -> u64 {
+    ((a & SWAR_LO7).wrapping_add(b & SWAR_LO7)) ^ ((a ^ b) & !SWAR_LO7)
+}
+
+/// Writes `old[i].wrapping_add(diff[i])` into `dst[i]` across 8-byte SWAR lanes, copying
+/// unchanged zero-diff words directly and finishing the trailing `0..7` bytes scalarly.
+pub(crate) fn add_bytes_into(dst: &mut [u8], old: &[u8], diff: &[u8]) {
+    debug_assert!(dst.len() == old.len() && old.len() == diff.len());
+    let (dst_chunks, dst_tail) = dst.as_chunks_mut::<8>();
+    let (old_chunks, old_tail) = old.as_chunks::<8>();
+    let (diff_chunks, diff_tail) = diff.as_chunks::<8>();
+    for ((dst_chunk, old_chunk), diff_chunk) in dst_chunks
+        .iter_mut()
+        .zip(old_chunks.iter())
+        .zip(diff_chunks.iter())
+    {
+        let diff_word = u64::from_le_bytes(*diff_chunk);
+        if diff_word == 0 {
+            *dst_chunk = *old_chunk;
+            continue;
+        }
+        let sum = swar_wrapping_add_bytes(u64::from_le_bytes(*old_chunk), diff_word);
+        *dst_chunk = sum.to_le_bytes();
+    }
+    for ((dst_byte, &old_byte), &diff_byte) in dst_tail
+        .iter_mut()
+        .zip(old_tail.iter())
+        .zip(diff_tail.iter())
+    {
+        *dst_byte = old_byte.wrapping_add(diff_byte);
+    }
+}
+
+/// Adds `diff[i]` wrapping into `buf[i]` across 8-byte SWAR lanes, skipping unchanged zero-diff
+/// words and finishing the trailing `0..7` bytes scalarly.
+#[cfg(any(test, feature = "std"))]
+pub(crate) fn add_bytes_in_place(buf: &mut [u8], diff: &[u8]) {
+    debug_assert_eq!(buf.len(), diff.len());
+    let (buf_chunks, buf_tail) = buf.as_chunks_mut::<8>();
+    let (diff_chunks, diff_tail) = diff.as_chunks::<8>();
+    for (buf_chunk, diff_chunk) in buf_chunks.iter_mut().zip(diff_chunks.iter()) {
+        let diff_word = u64::from_le_bytes(*diff_chunk);
+        if diff_word == 0 {
+            continue;
+        }
+        let sum = swar_wrapping_add_bytes(u64::from_le_bytes(*buf_chunk), diff_word);
+        *buf_chunk = sum.to_le_bytes();
+    }
+    for (buf_byte, &diff_byte) in buf_tail.iter_mut().zip(diff_tail.iter()) {
+        *buf_byte = buf_byte.wrapping_add(diff_byte);
+    }
+}
+
 /// Explicit state machine for [`SliceReader`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StreamState {
@@ -195,15 +252,18 @@ fn patch_into_inner(
         if add_len > patch.len() - patch_pos {
             return Err(PatchError::UnexpectedEof);
         }
-        grow_capped(out, add_len, out_cap_limit)?;
-        let old_slice = &old[old_pos..old_pos + add_len];
-        let diff_slice = &patch[patch_pos..patch_pos + add_len];
-        for (&ob, &db) in old_slice.iter().zip(diff_slice.iter()) {
-            out.push(ob.wrapping_add(db));
+        if add_len > 0 {
+            grow_capped(out, add_len, out_cap_limit)?;
+            let dst_start = out.len();
+            let dst_end = dst_start.checked_add(add_len).ok_or(PatchError::OutOfMemory)?;
+            out.resize(dst_end, 0);
+            let old_slice = &old[old_pos..old_pos + add_len];
+            let diff_slice = &patch[patch_pos..patch_pos + add_len];
+            add_bytes_into(&mut out[dst_start..dst_end], old_slice, diff_slice);
+            old_pos += add_len;
+            patch_pos += add_len;
+            written += add_len;
         }
-        old_pos += add_len;
-        patch_pos += add_len;
-        written += add_len;
 
         let (copy_raw, used) = decode_u64(&patch[patch_pos..])?;
         patch_pos += used;
@@ -330,13 +390,7 @@ impl<'a> SliceReader<'a> {
                     if n > 0 {
                         let old_slice = &self.old[self.old_pos..self.old_pos + n];
                         let diff_slice = &self.patch[self.patch_pos..self.patch_pos + n];
-                        for ((dst, &ob), &db) in buf[..n]
-                            .iter_mut()
-                            .zip(old_slice.iter())
-                            .zip(diff_slice.iter())
-                        {
-                            *dst = ob.wrapping_add(db);
-                        }
+                        add_bytes_into(&mut buf[..n], old_slice, diff_slice);
                         self.old_pos += n;
                         self.patch_pos += n;
                         self.written += n;
@@ -391,3 +445,7 @@ impl<'a> SliceReader<'a> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "patch_fast_tests.rs"]
+mod fast_tests;
