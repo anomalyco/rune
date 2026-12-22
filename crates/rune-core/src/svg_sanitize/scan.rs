@@ -6,8 +6,11 @@
 //! `<pa<!-- x -->th/>`, `<path <!-- x --> d="M0 0"/>`, and comments inside quoted attributes are
 //! rejected immediately without copying the input document.
 
+#[cfg(test)]
 use std::borrow::Cow;
+use std::ops::Range;
 
+use super::scratch::{AttrBuf, RawAttrBuf, RawAttrVal};
 use super::{SanitizeResult, SvgDiagnostic, SvgDiagnosticKind};
 
 const SWAR_LO: u64 = 0x0101_0101_0101_0101u64;
@@ -57,7 +60,11 @@ pub(super) const fn eq_byte(w: u64, b: u8) -> u64 {
 
 /// Returns the offset of the first byte matching `word_mask` / `byte_hit`, or `bytes.len()`.
 #[inline]
-fn find_swar(bytes: &[u8], word_mask: impl Fn(u64) -> u64, byte_hit: impl Fn(u8) -> bool) -> usize {
+pub(super) fn find_swar(
+    bytes: &[u8],
+    word_mask: impl Fn(u64) -> u64,
+    byte_hit: impl Fn(u8) -> bool,
+) -> usize {
     let (chunks, tail) = bytes.as_chunks::<8>();
     for (idx, chunk) in chunks.iter().enumerate() {
         let mask = word_mask(u64::from_le_bytes(*chunk));
@@ -197,13 +204,19 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    /// Returns the BOM-stripped source slice that [`RawAttrVal::Src`] ranges index into.
+    #[inline]
+    pub(super) fn source(&self) -> &'a str {
+        self.src
+    }
+
     /// Returns the next XML token, or `Ok(None)` at EOF.
     ///
     /// For [`Token::Open`], clears and populates `attrs` in place so callers reuse one scratch
-    /// buffer across tags.
-    pub(super) fn next_token(
+    /// buffer across tags without allocating per-attribute strings.
+    pub(super) fn next_token_into(
         &mut self,
-        attrs: &mut Vec<(&'a str, Cow<'a, str>)>,
+        attrs: &mut RawAttrBuf,
     ) -> SanitizeResult<Option<Token<'a>>> {
         loop {
             if self.pos >= self.src.len() {
@@ -272,13 +285,35 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn next_token(
+        &mut self,
+        attrs: &mut Vec<(&'a str, Cow<'a, str>)>,
+    ) -> SanitizeResult<Option<Token<'a>>> {
+        let mut raw = RawAttrBuf::default();
+        let tok = self.next_token_into(&mut raw)?;
+        if matches!(tok, Some(Token::Open { .. })) {
+            attrs.clear();
+            for (name, val) in &raw.entries {
+                let k = &self.src[name.start..name.end];
+                let v = match val {
+                    RawAttrVal::Src(r) => Cow::Borrowed(&self.src[r.start..r.end]),
+                    RawAttrVal::Decoded(r) => Cow::Owned(raw.decoded[r.start..r.end].to_owned()),
+                };
+                attrs.push((k, v));
+            }
+        }
+        Ok(tok)
+    }
+
     /// Strict iterative opening-tag scan: stops names on quotes/angle brackets so malformed inputs
     /// like `<path a">b">` fail immediately, and requires ASCII whitespace before each attribute.
     fn scan_open_tag(
         &mut self,
         rem: &'a str,
-        attrs: &mut Vec<(&'a str, Cow<'a, str>)>,
+        attrs: &mut RawAttrBuf,
     ) -> SanitizeResult<Token<'a>> {
+        let base = self.pos;
         attrs.clear();
         let bytes = rem.as_bytes();
         let (mut i, name_valid) = scan_tag_name(bytes, 1);
@@ -365,22 +400,24 @@ impl<'a> Scanner<'a> {
             };
             let raw_val = &rem[val_start..val_end];
             i = val_end + 1;
-            if attrs.len() >= self.max_attrs {
+            if attrs.entries.len() >= self.max_attrs {
                 return Err(SvgDiagnostic::err_element(
                     SvgDiagnosticKind::LimitExceeded,
                     name,
                     format!("too many attributes on <{name}> (limit {})", self.max_attrs),
                 ));
             }
-            if attrs.iter().any(|(k, _)| *k == attr_name) {
+            if attrs.contains_key(self.src, attr_name) {
                 return Err(attr_fault(name, attr_name, AttrFault::Duplicate));
             }
             let value = if saw_amp {
-                decode_entities(raw_val)?
+                RawAttrVal::Decoded(decode_entities_into(raw_val, &mut attrs.decoded)?)
             } else {
-                Cow::Borrowed(raw_val)
+                RawAttrVal::Src((base + val_start)..(base + val_end))
             };
-            attrs.push((attr_name, value));
+            attrs
+                .entries
+                .push(((base + attr_start)..(base + attr_end), value));
         }
     }
 }
@@ -495,25 +532,42 @@ pub(super) fn validate_entities(raw: &str) -> SanitizeResult<()> {
     Ok(())
 }
 
-fn decode_entities(raw: &str) -> SanitizeResult<Cow<'_, str>> {
-    if !raw.as_bytes().contains(&b'&') {
-        return Ok(Cow::Borrowed(raw));
-    }
-    let mut out = String::with_capacity(raw.len());
-    let tail = walk_entities(raw, |text, ch| {
+fn decode_entities_into(raw: &str, out: &mut String) -> SanitizeResult<Range<usize>> {
+    let start = out.len();
+    match walk_entities(raw, |text, ch| {
         out.push_str(text);
         out.push(ch);
-    })?;
-    out.push_str(tail);
-    Ok(Cow::Owned(out))
+    }) {
+        Ok(tail) => {
+            out.push_str(tail);
+            Ok(start..out.len())
+        }
+        Err(err) => {
+            out.truncate(start);
+            Err(err)
+        }
+    }
 }
+
+#[inline]
+fn emit_attr_kv(out: &mut String, k: &str, v: &str) {
+    out.push(' ');
+    out.push_str(k);
+    out.push_str("=\"");
+    escape_xml_attr(out, v);
+    out.push('"');
+}
+
+pub(super) fn emit_attr_buf(out: &mut String, attrs: &AttrBuf) {
+    for (k, v) in attrs.iter() {
+        emit_attr_kv(out, k, v);
+    }
+}
+
+#[cfg(test)]
 pub(super) fn emit_attrs(out: &mut String, attrs: &[(&str, String)]) {
     for (k, v) in attrs {
-        out.push(' ');
-        out.push_str(k);
-        out.push_str("=\"");
-        escape_xml_attr(out, v);
-        out.push('"');
+        emit_attr_kv(out, k, v);
     }
 }
 

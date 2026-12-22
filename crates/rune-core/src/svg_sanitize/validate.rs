@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 //! Attribute and value validators for [`super::sanitize_svg`].
 
-use std::borrow::Cow;
-
 use super::path::validate_path_data;
+use super::scan::{eq_byte, find_swar};
+use super::scratch::{AttrBuf, RawAttrBuf, WorkScratch};
 use super::values::{
-    Pres, bad_attr, fmt_num, limit_attr, parse_coord, parse_finite, parse_length, parse_nonneg,
-    parse_numbers, parse_root_dim, set_attr, validate_points, validate_presentation,
-    validate_preserve_aspect_ratio, validate_safe_style, validate_transform,
+    PresOutcome, bad_attr, limit_attr, parse_coord, parse_finite, parse_length, parse_nonneg,
+    parse_numbers_into, parse_root_dim, push_fmt_num, validate_points_into,
+    validate_presentation_into, validate_preserve_aspect_ratio, validate_safe_style,
+    validate_transform_into,
 };
 use super::{SanitizeResult, ShapeKind, SvgDiagnostic, SvgDiagnosticKind, SvgLimits};
 
@@ -54,14 +55,21 @@ const FORBIDDEN_REFS: [&str; 15] = [
     "@import",
 ];
 
-fn check_forbidden_attr(tag: &str, name: &str, val: &str) -> SanitizeResult<()> {
+fn check_forbidden_attr(
+    tag: &str,
+    name: &str,
+    val: &str,
+    work: &mut WorkScratch,
+) -> SanitizeResult<()> {
     // Attribute names are almost always lowercase already: borrow them and fold only when needed.
-    let lower: Cow<'_, str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(name.to_ascii_lowercase())
+    let lower: &str = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        work.lower.clear();
+        work.lower.push_str(name);
+        work.lower.make_ascii_lowercase();
+        &work.lower
     } else {
-        Cow::Borrowed(name)
+        name
     };
-    let lower = lower.as_ref();
     let local = lower.rsplit_once(':').map_or(lower, |(_, l)| l);
     if lower.starts_with("on")
         || local.starts_with("on")
@@ -77,20 +85,26 @@ fn check_forbidden_attr(tag: &str, name: &str, val: &str) -> SanitizeResult<()> 
     }
     // Every `FORBIDDEN_REFS` entry contains `(`, `:`, or `@`, and neither ASCII-case folding nor
     // stripping whitespace/control bytes can produce those bytes from any other byte.
-    if !val.bytes().any(|b| matches!(b, b'(' | b':' | b'@')) {
+    let val_bytes = val.as_bytes();
+    if find_swar(
+        val_bytes,
+        |w| eq_byte(w, b'(') | eq_byte(w, b':') | eq_byte(w, b'@'),
+        |b| matches!(b, b'(' | b':' | b'@'),
+    ) == val_bytes.len()
+    {
         return Ok(());
     }
     // Strip ASCII whitespace and control bytes before checking schemes/functions so obfuscations
     // such as `java\tscript:` or `u r l (` cannot bypass admission.
-    // Sized for the value it filters, so an ASCII value lands in one allocation.
-    let mut compact = String::with_capacity(val.len());
-    compact.extend(
+    work.compact.clear();
+    work.compact.reserve(val.len());
+    work.compact.extend(
         val.bytes()
             .filter(|&b| !b.is_ascii_whitespace() && !b.is_ascii_control())
             .map(|b| b.to_ascii_lowercase() as char),
     );
     for bad in FORBIDDEN_REFS {
-        if compact.contains(bad) {
+        if work.compact.contains(bad) {
             return Err(SvgDiagnostic::err_attr(
                 SvgDiagnosticKind::DisallowedReference,
                 tag,
@@ -120,16 +134,13 @@ fn apply_presentation(
     tag: &str,
     name: &str,
     val: &str,
-    out: &mut Vec<(&'static str, String)>,
+    out: &mut AttrBuf,
+    nums: &mut Vec<f32>,
     limits: &SvgLimits,
 ) -> SanitizeResult<()> {
-    match validate_presentation(tag, name, val, limits)? {
-        Pres::Emit(k, v) => {
-            set_attr(out, k, v);
-            Ok(())
-        }
-        Pres::Drop => Ok(()),
-        Pres::Unknown => Err(SvgDiagnostic::err_attr(
+    match validate_presentation_into(tag, name, val, out, nums, limits)? {
+        PresOutcome::Emitted | PresOutcome::Drop => Ok(()),
+        PresOutcome::Unknown => Err(SvgDiagnostic::err_attr(
             SvgDiagnosticKind::DisallowedAttribute,
             tag,
             name,
@@ -169,23 +180,25 @@ fn shape_num_attr(kind: ShapeKind, name: &str) -> Option<(&'static str, bool)> {
     }
 }
 
-pub(super) type RootMeta = (f32, f32, f32, Vec<(&'static str, String)>);
+pub(super) type RootMeta = (f32, f32, f32);
 
 pub(super) fn validate_root(
-    attrs: &[(&str, Cow<'_, str>)],
+    src: &str,
+    attrs: &RawAttrBuf,
+    pres: &mut AttrBuf,
+    work: &mut WorkScratch,
     limits: &SvgLimits,
 ) -> SanitizeResult<RootMeta> {
+    pres.clear();
     let mut view_box: Option<[f32; 4]> = None;
     let mut width: Option<f32> = None;
     let mut height: Option<f32> = None;
-    let mut pres = Vec::new();
     let mut inline_style: Option<&str> = None;
-    for (name, val) in attrs {
-        let val: &str = val;
+    for (name, val) in attrs.iter(src) {
         if check_svg_xmlns("svg", name, val)? {
             continue;
         }
-        if *name == "xmlns:xlink" {
+        if name == "xmlns:xlink" {
             if val != "http://www.w3.org/1999/xlink" {
                 return Err(bad_attr(
                     "svg",
@@ -195,18 +208,18 @@ pub(super) fn validate_root(
             }
             continue;
         }
-        check_forbidden_attr("svg", name, val)?;
-        match *name {
+        check_forbidden_attr("svg", name, val, work)?;
+        match name {
             "viewBox" => {
-                let nums = parse_numbers("svg", "viewBox", val, 8)?;
-                if nums.len() != 4 {
+                parse_numbers_into("svg", "viewBox", val, 8, &mut work.nums)?;
+                if work.nums.len() != 4 {
                     return Err(bad_attr(
                         "svg",
                         "viewBox",
                         format!("invalid viewBox {val:?} on <svg>"),
                     ));
                 }
-                let [x, y, w, h] = [nums[0], nums[1], nums[2], nums[3]];
+                let [x, y, w, h] = [work.nums[0], work.nums[1], work.nums[2], work.nums[3]];
                 if !(-limits.max_view_dim..=limits.max_view_dim).contains(&x)
                     || !(-limits.max_view_dim..=limits.max_view_dim).contains(&y)
                     || !(limits.min_view_dim..=limits.max_view_dim).contains(&w)
@@ -254,11 +267,11 @@ pub(super) fn validate_root(
             "style" => inline_style = Some(val),
             "id" | "class" | "role" | "aria-hidden" | "aria-label" | "focusable" | "tabindex" => {}
             _ if name.starts_with("data-") => {}
-            other => apply_presentation("svg", other, val, &mut pres, limits)?,
+            other => apply_presentation("svg", other, val, pres, &mut work.nums, limits)?,
         }
     }
     if let Some(style) = inline_style {
-        validate_safe_style("svg", style, &mut pres, limits)?;
+        validate_safe_style("svg", style, pres, &mut work.nums, limits)?;
     }
     let [min_x, min_y, w, h] = match (view_box, width, height) {
         (Some(vb), _, _) => vb,
@@ -286,19 +299,23 @@ pub(super) fn validate_root(
             "viewBox centering translation exceeds coordinate bounds on <svg>",
         ));
     }
-    Ok((side, tx, ty, pres))
+    Ok((side, tx, ty))
 }
 
 /// Validates attributes on skipped metadata elements (`<title>`, `<desc>`) fail-closed.
-pub(super) fn validate_metadata(tag: &str, attrs: &[(&str, Cow<'_, str>)]) -> SanitizeResult<()> {
-    for (name, val) in attrs {
-        let val: &str = val;
+pub(super) fn validate_metadata(
+    tag: &str,
+    src: &str,
+    attrs: &RawAttrBuf,
+    work: &mut WorkScratch,
+) -> SanitizeResult<()> {
+    for (name, val) in attrs.iter(src) {
         if check_svg_xmlns(tag, name, val)? {
             continue;
         }
-        check_forbidden_attr(tag, name, val)?;
+        check_forbidden_attr(tag, name, val, work)?;
         let allowed = matches!(
-            *name,
+            name,
             "id" | "class"
                 | "lang"
                 | "xml:lang"
@@ -315,7 +332,7 @@ pub(super) fn validate_metadata(tag: &str, attrs: &[(&str, Cow<'_, str>)]) -> Sa
                 format!("disallowed attribute {name:?} on <{tag}>"),
             ));
         }
-        if *name == "xml:space" {
+        if name == "xml:space" {
             check_enum(tag, "xml:space", val, &["default", "preserve"])?;
         }
     }
@@ -323,77 +340,83 @@ pub(super) fn validate_metadata(tag: &str, attrs: &[(&str, Cow<'_, str>)]) -> Sa
 }
 
 pub(super) fn validate_group(
-    attrs: &[(&str, Cow<'_, str>)],
+    src: &str,
+    attrs: &RawAttrBuf,
     parent_ctm: [f64; 6],
+    out: &mut AttrBuf,
+    work: &mut WorkScratch,
     limits: &SvgLimits,
-) -> SanitizeResult<(Vec<(&'static str, String)>, [f64; 6])> {
-    let mut out = Vec::new();
+) -> SanitizeResult<[f64; 6]> {
+    out.clear();
     let mut ctm = parent_ctm;
     let mut inline_style: Option<&str> = None;
-    for (name, val) in attrs {
-        let val: &str = val;
+    for (name, val) in attrs.iter(src) {
         if check_svg_xmlns("g", name, val)? {
             continue;
         }
-        check_forbidden_attr("g", name, val)?;
-        match *name {
+        check_forbidden_attr("g", name, val, work)?;
+        match name {
             "transform" => {
-                let (s, next) = validate_transform("g", val, parent_ctm, limits)?;
-                ctm = next;
-                set_attr(&mut out, "transform", s);
+                ctm = out.try_set_with("transform", |buf| {
+                    validate_transform_into("g", val, parent_ctm, limits, buf, &mut work.nums)
+                })?;
             }
             "style" => inline_style = Some(val),
             "id" | "class" | "role" | "aria-hidden" | "aria-label" => {}
             _ if name.starts_with("data-") => {}
-            other => apply_presentation("g", other, val, &mut out, limits)?,
+            other => apply_presentation("g", other, val, out, &mut work.nums, limits)?,
         }
     }
     if let Some(style) = inline_style {
-        validate_safe_style("g", style, &mut out, limits)?;
+        validate_safe_style("g", style, out, &mut work.nums, limits)?;
     }
-    Ok((out, ctm))
+    Ok(ctm)
 }
 
 pub(super) fn validate_shape(
     kind: ShapeKind,
-    attrs: &[(&str, Cow<'_, str>)],
+    src: &str,
+    attrs: &RawAttrBuf,
     parent_ctm: [f64; 6],
+    out: &mut AttrBuf,
+    work: &mut WorkScratch,
     limits: &SvgLimits,
-) -> SanitizeResult<(Vec<(&'static str, String)>, [f64; 6])> {
+) -> SanitizeResult<[f64; 6]> {
+    out.clear();
     let tag = kind.tag();
-    let mut out = Vec::new();
     let mut ctm = parent_ctm;
     let mut has_d = false;
     let mut has_points = false;
     let mut inline_style: Option<&str> = None;
-    for (name, val) in attrs {
-        let val: &str = val;
+    for (name, val) in attrs.iter(src) {
         if check_svg_xmlns(tag, name, val)? {
             continue;
         }
-        check_forbidden_attr(tag, name, val)?;
+        check_forbidden_attr(tag, name, val, work)?;
         if let Some((key, nonneg)) = shape_num_attr(kind, name) {
             let n = if nonneg {
                 parse_nonneg(tag, key, val, limits)?
             } else {
                 parse_coord(tag, key, val, limits)?
             };
-            out.push((key, fmt_num(n)));
+            out.push_with(key, |buf| push_fmt_num(buf, n));
             continue;
         }
-        match (kind, *name) {
+        match (kind, name) {
             (ShapeKind::Path, "d") => {
-                out.push(("d", validate_path_data(val, limits)?));
+                out.push("d", validate_path_data(val, limits)?);
                 has_d = true;
             }
             (ShapeKind::Polyline | ShapeKind::Polygon, "points") => {
-                out.push(("points", validate_points(tag, val, limits)?));
+                out.try_push_with("points", |buf| {
+                    validate_points_into(tag, val, limits, buf, &mut work.nums)
+                })?;
                 has_points = true;
             }
             (_, "transform") => {
-                let (s, next) = validate_transform(tag, val, parent_ctm, limits)?;
-                ctm = next;
-                set_attr(&mut out, "transform", s);
+                ctm = out.try_set_with("transform", |buf| {
+                    validate_transform_into(tag, val, parent_ctm, limits, buf, &mut work.nums)
+                })?;
             }
             (_, "pathLength") => {
                 let n = parse_finite(tag, "pathLength", val)?;
@@ -408,11 +431,11 @@ pub(super) fn validate_shape(
             (_, "style") => inline_style = Some(val),
             (_, "id" | "class" | "role" | "aria-hidden" | "aria-label") => {}
             (_, n) if n.starts_with("data-") => {}
-            (_, other) => apply_presentation(tag, other, val, &mut out, limits)?,
+            (_, other) => apply_presentation(tag, other, val, out, &mut work.nums, limits)?,
         }
     }
     if let Some(style) = inline_style {
-        validate_safe_style(tag, style, &mut out, limits)?;
+        validate_safe_style(tag, style, out, &mut work.nums, limits)?;
     }
     if kind == ShapeKind::Path && !has_d {
         return Err(SvgDiagnostic::err_element(
@@ -428,5 +451,5 @@ pub(super) fn validate_shape(
             format!("<{tag}> missing points attribute"),
         ));
     }
-    Ok((out, ctm))
+    Ok(ctm)
 }
