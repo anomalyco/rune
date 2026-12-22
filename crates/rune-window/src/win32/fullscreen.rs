@@ -17,10 +17,11 @@ use rune_win32::Win32::System::Com::{
 };
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowPlacement, GetWindowRect, HWND_BOTTOM,
-    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG, PM_NOREMOVE, PeekMessageW, SW_SHOWMAXIMIZED,
-    SW_SHOWMINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SendMessageW, SetWindowLongW, SetWindowPlacement, SetWindowPos, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WINDOWPLACEMENT, WINDOWPOS, WPF_RESTORETOMAXIMIZED, WS_MAXIMIZE,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG, PM_NOREMOVE, PeekMessageW, SW_HIDE, SW_MINIMIZE,
+    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetWindowLongW, SetWindowPlacement, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WINDOWPLACEMENT, WINDOWPOS, WPF_RESTORETOMAXIMIZED, WS_MAXIMIZE,
 };
 use rune_win32::core::BOOL;
 
@@ -32,6 +33,7 @@ use super::event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID;
 use super::monitor::{
     current_monitor, find_matching_devmode, get_monitor_info, monitor_handle_from_hmonitor,
 };
+use super::show_plan::set_window_placement_no_activate;
 use super::state::{FullscreenBounds, SavedWindow, WindowFlags, WindowState, clamp_u32_to_i32};
 use super::wndproc::WindowData;
 
@@ -300,6 +302,56 @@ pub(crate) fn fullscreen_diff_styles(
     (style, style_ex)
 }
 
+/// Returns `0` when `SetWindowPos` may activate a visible, activatable fullscreen window, or
+/// `SWP_NOACTIVATE` for non-fullscreen, hidden, inactive (`!MARKER_ACTIVATE`), or `NO_ACTIVATE`
+/// (`WS_EX_NOACTIVATE`) windows.
+#[inline]
+pub(crate) const fn fullscreen_swp_activate_flag(new: WindowFlags) -> u32 {
+    let is_fullscreen = new.contains(WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN)
+        || new.contains(WindowFlags::MARKER_BORDERLESS_FULLSCREEN);
+    if is_fullscreen
+        && new.contains(WindowFlags::VISIBLE)
+        && new.contains(WindowFlags::MARKER_ACTIVATE)
+        && !new.contains(WindowFlags::NO_ACTIVATE)
+    {
+        0
+    } else {
+        SWP_NOACTIVATE
+    }
+}
+
+/// Adjusts a saved pre-fullscreen `WINDOWPLACEMENT` for `SetWindowPlacement` so leaving
+/// fullscreen never unhides a hidden window or activates an inactive (`!MARKER_ACTIVATE` or
+/// `NO_ACTIVATE`) window. Returns `(placement, guard_no_activate)`, where `guard_no_activate`
+/// is `true` when restoring `SW_SHOWMAXIMIZED` on an inactive visible window requires
+/// [`set_window_placement_no_activate`].
+pub(crate) fn plan_fullscreen_restore_placement(
+    mut placement: WINDOWPLACEMENT,
+    new: WindowFlags,
+) -> (WINDOWPLACEMENT, bool) {
+    if !new.contains(WindowFlags::VISIBLE) {
+        placement.showCmd = SW_HIDE as u32;
+        return (placement, false);
+    }
+    let can_activate =
+        new.contains(WindowFlags::MARKER_ACTIVATE) && !new.contains(WindowFlags::NO_ACTIVATE);
+    if can_activate {
+        return (placement, false);
+    }
+    match placement.showCmd as i32 {
+        SW_HIDE | SW_SHOWNA | SW_SHOWNOACTIVATE | SW_SHOWMINNOACTIVE => (placement, false),
+        SW_SHOWMINIMIZED | SW_MINIMIZE => {
+            placement.showCmd = SW_SHOWMINNOACTIVE as u32;
+            (placement, false)
+        }
+        SW_SHOWMAXIMIZED => (placement, true),
+        _ => {
+            placement.showCmd = SW_SHOWNOACTIVATE as u32;
+            (placement, false)
+        }
+    }
+}
+
 /// Whether leaving fullscreen can restore the saved outer rect in one atomic `SetWindowPos`.
 pub(crate) fn can_restore_rect_directly(show_cmd: u32, rect: RECT, monitor_exists: bool) -> bool {
     show_cmd != SW_SHOWMAXIMIZED as u32
@@ -337,10 +389,7 @@ pub(crate) fn apply_fullscreen_diff(
     };
 
     let (style, style_ex) = fullscreen_diff_styles(new, &bounds);
-    let entering = new.intersects(
-        WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
-    );
-    let activate_flag = if entering { 0 } else { SWP_NOACTIVATE };
+    let activate_flag = fullscreen_swp_activate_flag(new);
 
     // SAFETY: synchronous style + placement update on `window` owned by this UI thread.
     unsafe {
@@ -381,7 +430,13 @@ pub(crate) fn apply_fullscreen_diff(
                         z_flag | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     ));
                 } else {
-                    crate::win32::ignore(SetWindowPlacement(window, &saved.placement));
+                    let (placement, guard_no_activate) =
+                        plan_fullscreen_restore_placement(saved.placement, new);
+                    if guard_no_activate {
+                        set_window_placement_no_activate(window, &placement);
+                    } else {
+                        crate::win32::ignore(SetWindowPlacement(window, &placement));
+                    }
                     crate::win32::ignore(SetWindowPos(
                         window,
                         insert_after,
