@@ -2,7 +2,16 @@
 
 #![forbid(unsafe_code)]
 
-use super::{LAYER_SHADER_PARAM, SubtreeCapture};
+mod index;
+
+#[doc(hidden)]
+pub use index::SubtreeTileCuller;
+
+use index::{
+    BlockSummary, CULL_BLOCK_SIZE, CullOut, InstanceCullBounds, ScopeFrame, ScopeMode, SidecarOrder,
+    instance_cull_bounds, sidecar_meta, with_cull_scratch,
+};
+use super::{CaptureTile, LAYER_SHADER_PARAM, SubtreeCapture};
 use crate::{
     BackdropFilterDraw, EffectBackdropDraw, Instance, Kind, LAYER_DROP_SHADOW_PARAM,
     LAYER_FADE_STOPS_PARAM, LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM,
@@ -32,73 +41,12 @@ const _: () = {
     assert!(NO_CLIP[3] == OPEN_EDGE);
 };
 
-#[derive(Clone, Copy)]
-enum ScopeMode {
-    /// Active region `[x0, y0, x1, y1]` in original capture coordinates (finite, non-empty) whose
-    /// pixels can influence the output tile through enclosing layers.
-    Cull([f32; 4]),
-    /// Fail-closed: preserve every instance inside the enclosing layer scope.
-    KeepAll,
-}
-
-#[derive(Clone, Copy)]
-struct ScopeFrame {
-    mode: ScopeMode,
-    open_out_idx: usize,
-    can_elide_empty: bool,
-}
-
 enum LayerDecision {
     Skip,
     Enter {
         mode: ScopeMode,
         can_elide_empty: bool,
     },
-}
-
-#[derive(Clone, Copy)]
-struct SidecarOrder {
-    masks_sorted: bool,
-    motion_blurs_sorted: bool,
-    scroll_fade_blurs_sorted: bool,
-    drop_shadows_sorted: bool,
-}
-
-struct CullOut {
-    instances: Vec<Instance>,
-    kept_old: Vec<u32>,
-    init_cap: usize,
-    track_old: bool,
-    dx: f32,
-    dy: f32,
-    shifted: bool,
-}
-
-impl CullOut {
-    #[inline]
-    fn push(&mut self, old_idx: usize, mut inst: Instance) {
-        if self.instances.capacity() == 0 {
-            self.instances.reserve(self.init_cap);
-            if self.track_old {
-                self.kept_old.reserve(self.init_cap);
-            }
-        }
-        if self.shifted {
-            inst.translate(self.dx, self.dy);
-        }
-        self.instances.push(inst);
-        if self.track_old {
-            self.kept_old.push(old_idx as u32);
-        }
-    }
-
-    #[inline]
-    fn truncate(&mut self, len: usize) {
-        self.instances.truncate(len);
-        if self.track_old {
-            self.kept_old.truncate(len);
-        }
-    }
 }
 
 #[inline(always)]
@@ -429,42 +377,93 @@ fn should_keep_instance(
     spatial_id: u16,
     cull_rect: [f32; 4],
 ) -> bool {
-    if spatial_id != 0 {
-        return true;
+    match instance_cull_bounds(inst, kind, spatial_id) {
+        InstanceCullBounds::KeepAll => true,
+        InstanceCullBounds::Empty => false,
+        InstanceCullBounds::Bounds(clipped) => rects_overlap(clipped, cull_rect),
     }
-    match kind {
-        None | Some(Kind::Effect | Kind::BackdropBlur | Kind::Layer | Kind::LayerEnd) => {
-            return true;
+}
+
+struct CullState<'a, 's, S> {
+    capture: &'a SubtreeCapture<S>,
+    order: SidecarOrder,
+    root_mode: ScopeMode,
+    out: CullOut<'s>,
+    stack: &'s mut Vec<ScopeFrame>,
+    skip_depth: usize,
+}
+
+impl<S> CullState<'_, '_, S> {
+    #[inline]
+    fn active_mode(&self) -> ScopeMode {
+        self.stack.last().map_or(self.root_mode, |frame| frame.mode)
+    }
+
+    #[inline]
+    fn visit(&mut self, old_idx: usize, inst: &Instance) {
+        let (kind, spatial_id) = unpack_kind_spatial(inst.params[1]);
+        if self.skip_depth > 0 {
+            match kind {
+                Some(Kind::Layer) => self.skip_depth += 1,
+                Some(Kind::LayerEnd) => self.skip_depth -= 1,
+                _ => {}
+            }
+            return;
         }
-        Some(Kind::Glyph) if inst.params[0] != 0.0 => return true,
-        _ => {}
+        match kind {
+            Some(Kind::Layer) => {
+                let parent_mode = self.active_mode();
+                match enter_layer(
+                    self.capture,
+                    self.order,
+                    old_idx,
+                    inst,
+                    spatial_id,
+                    parent_mode,
+                    !self.stack.is_empty(),
+                ) {
+                    LayerDecision::Skip => {
+                        self.skip_depth = 1;
+                    }
+                    LayerDecision::Enter {
+                        mode,
+                        can_elide_empty,
+                    } => {
+                        let open_out_idx = self.out.instances.len();
+                        self.out.push(old_idx, *inst);
+                        self.stack.push(ScopeFrame {
+                            mode,
+                            open_out_idx,
+                            can_elide_empty,
+                        });
+                    }
+                }
+            }
+            Some(Kind::LayerEnd) => {
+                if let Some(frame) = self.stack.pop() {
+                    if frame.can_elide_empty && self.out.instances.len() == frame.open_out_idx + 1 {
+                        self.out.truncate(frame.open_out_idx);
+                    } else {
+                        self.out.push(old_idx, *inst);
+                    }
+                } else {
+                    // Stray end marker closes nothing; preserve it conservatively.
+                    self.out.push(old_idx, *inst);
+                }
+            }
+            _ => {
+                let keep = match self.active_mode() {
+                    ScopeMode::KeepAll => true,
+                    ScopeMode::Cull(cull_rect) => {
+                        should_keep_instance(inst, kind, spatial_id, cull_rect)
+                    }
+                };
+                if keep {
+                    self.out.push(old_idx, *inst);
+                }
+            }
+        }
     }
-    let r = inst.rect;
-    if !all_finite_4(r) || r[2] < 0.0 || r[3] < 0.0 || inst.clip.iter().any(|v| v.is_nan()) {
-        return true;
-    }
-    let Some((x0, y0, x1, y1)) = inst.damage_quad_bounds() else {
-        return true;
-    };
-    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite())
-        || x1 < x0
-        || y1 < y0
-    {
-        return true;
-    }
-    let padded = [
-        x0 - TILE_CULL_PAD,
-        y0 - TILE_CULL_PAD,
-        x1 + TILE_CULL_PAD,
-        y1 + TILE_CULL_PAD,
-    ];
-    if !all_finite_4(padded) {
-        return true;
-    }
-    let Some(clipped) = intersect_clip_padded(padded, inst.clip) else {
-        return false;
-    };
-    rects_overlap(clipped, cull_rect)
 }
 
 fn remap_scroll_fade_blurs(
@@ -553,6 +552,10 @@ fn remap_effect_backdrops(
     dst
 }
 
+pub(super) fn tile_culler<S>(capture: &SubtreeCapture<S>) -> SubtreeTileCuller<'_, S> {
+    SubtreeTileCuller::new(capture)
+}
+
 pub(super) fn shifted_tile<S: Clone>(
     capture: &SubtreeCapture<S>,
     x: u32,
@@ -560,6 +563,15 @@ pub(super) fn shifted_tile<S: Clone>(
     width: u32,
     height: u32,
 ) -> SubtreeCapture<S> {
+    shifted_tile_with(capture, CaptureTile { x, y, width, height }, None)
+}
+
+fn shifted_tile_with<S: Clone>(
+    capture: &SubtreeCapture<S>,
+    tile: CaptureTile,
+    precomputed: Option<(bool, SidecarOrder, &[BlockSummary])>,
+) -> SubtreeCapture<S> {
+    let (x, y, width, height) = (tile.x, tile.y, tile.width, tile.height);
     if x == 0
         && y == 0
         && capture.size.0 > 0
@@ -587,26 +599,13 @@ pub(super) fn shifted_tile<S: Clone>(
         return shifted_tile_unculled(capture, x, y, width, height);
     }
 
-    let has_sidecars = !(capture.element_shaders.is_empty()
-        && capture.layer_masks.is_empty()
-        && capture.layer_motion_blurs.is_empty()
-        && capture.layer_scroll_fade_blurs.is_empty()
-        && capture.layer_drop_shadows.is_empty()
-        && capture.backdrop_filters.is_empty()
-        && capture.effect_backdrops.is_empty());
-    let order = SidecarOrder {
-        masks_sorted: capture.layer_masks.is_sorted_by_key(|d| d.layer_instance),
-        motion_blurs_sorted: capture
-            .layer_motion_blurs
-            .is_sorted_by_key(|d| d.layer_instance),
-        scroll_fade_blurs_sorted: capture
-            .layer_scroll_fade_blurs
-            .is_sorted_by_key(|d| d.layer_instance),
-        drop_shadows_sorted: capture
-            .layer_drop_shadows
-            .is_sorted_by_key(|d| d.layer_instance),
+    let (has_sidecars, order, blocks) = match precomputed {
+        Some((has_sidecars, order, blocks)) => (has_sidecars, order, Some(blocks)),
+        None => {
+            let (has_sidecars, order) = sidecar_meta(capture);
+            (has_sidecars, order, None)
+        }
     };
-
     let root_mode = ScopeMode::Cull([x as f32, y as f32, x_end as f32, y_end as f32]);
     let shifted = x != 0 || y != 0;
     let (dx, dy) = if shifted {
@@ -614,158 +613,127 @@ pub(super) fn shifted_tile<S: Clone>(
     } else {
         (0.0, 0.0)
     };
-    let mut out = CullOut {
-        instances: Vec::new(),
-        kept_old: Vec::new(),
-        init_cap: estimate_tile_capacity(capture.instances.len(), capture.size, (width, height)),
-        track_old: has_sidecars,
-        dx,
-        dy,
-        shifted,
-    };
-    let mut stack: Vec<ScopeFrame> = Vec::new();
-    let mut skip_depth = 0usize;
 
-    for (old_idx, inst) in capture.instances.iter().enumerate() {
-        let (kind, spatial_id) = unpack_kind_spatial(inst.params[1]);
-        if skip_depth > 0 {
-            match kind {
-                Some(Kind::Layer) => skip_depth += 1,
-                Some(Kind::LayerEnd) => skip_depth -= 1,
-                _ => {}
-            }
-            continue;
-        }
-        match kind {
-            Some(Kind::Layer) => {
-                let parent_mode = stack.last().map_or(root_mode, |frame| frame.mode);
-                match enter_layer(
-                    capture,
-                    order,
-                    old_idx,
-                    inst,
-                    spatial_id,
-                    parent_mode,
-                    !stack.is_empty(),
-                ) {
-                    LayerDecision::Skip => {
-                        skip_depth = 1;
-                    }
-                    LayerDecision::Enter {
-                        mode,
-                        can_elide_empty,
-                    } => {
-                        let open_out_idx = out.instances.len();
-                        out.push(old_idx, *inst);
-                        stack.push(ScopeFrame {
-                            mode,
-                            open_out_idx,
-                            can_elide_empty,
-                        });
-                    }
-                }
-            }
-            Some(Kind::LayerEnd) => {
-                if let Some(frame) = stack.pop() {
-                    if frame.can_elide_empty && out.instances.len() == frame.open_out_idx + 1 {
-                        out.truncate(frame.open_out_idx);
-                    } else {
-                        out.push(old_idx, *inst);
-                    }
-                } else {
-                    // Stray end marker closes nothing; preserve it conservatively.
-                    out.push(old_idx, *inst);
-                }
-            }
-            _ => {
-                let active_mode = stack.last().map_or(root_mode, |frame| frame.mode);
-                let keep = match active_mode {
-                    ScopeMode::KeepAll => true,
-                    ScopeMode::Cull(cull_rect) => {
-                        should_keep_instance(inst, kind, spatial_id, cull_rect)
-                    }
-                };
-                if keep {
-                    out.push(old_idx, *inst);
-                }
-            }
-        }
-    }
-
-    if skip_depth > 0 {
-        return shifted_tile_unculled(capture, x, y, width, height);
-    }
-
-    let (
-        element_shaders,
-        layer_masks,
-        layer_motion_blurs,
-        layer_scroll_fade_blurs,
-        layer_drop_shadows,
-        backdrop_filters,
-        effect_backdrops,
-    ) = if has_sidecars {
-        macro_rules! remap_layer_draws {
-            ($draws:expr) => {{
-                let mut dst = Vec::new();
-                for draw in $draws {
-                    let Ok(pos) = out.kept_old.binary_search(&draw.layer_instance) else {
-                        continue;
-                    };
-                    let mut item = draw.clone();
-                    item.layer_instance = pos as u32;
-                    if shifted {
-                        item.translate(dx, dy);
-                        out.instances[pos].uv = crate::pack_u64_f32(item.state_hash);
-                    }
-                    dst.push(item);
-                }
-                dst
-            }};
-        }
-        (
-            remap_layer_draws!(&capture.element_shaders),
-            remap_layer_draws!(&capture.layer_masks),
-            remap_layer_draws!(&capture.layer_motion_blurs),
-            remap_scroll_fade_blurs(
-                &capture.layer_scroll_fade_blurs,
-                &out.kept_old,
-                &mut out.instances,
+    with_cull_scratch(|scratch| {
+        let mut state = CullState {
+            capture,
+            order,
+            root_mode,
+            out: CullOut {
+                instances: Vec::new(),
+                kept_old: &mut scratch.kept_old,
+                init_cap: estimate_tile_capacity(
+                    capture.instances.len(),
+                    capture.size,
+                    (width, height),
+                ),
+                track_old: has_sidecars,
                 dx,
                 dy,
                 shifted,
-            ),
-            remap_layer_draws!(&capture.layer_drop_shadows),
-            remap_backdrop_filters(&capture.backdrop_filters, &out.kept_old),
-            remap_effect_backdrops(&capture.effect_backdrops, &out.kept_old, dx, dy, shifted),
-        )
-    } else {
-        (
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        )
-    };
+            },
+            stack: &mut scratch.stack,
+            skip_depth: 0,
+        };
 
-    SubtreeCapture {
-        instances: out.instances,
-        size: (width, height),
-        srgb_blend: capture.srgb_blend,
-        fade_stops: capture.fade_stops,
-        font_smoothing: capture.font_smoothing.clone(),
-        has_surfaces: capture.has_surfaces,
-        element_shaders,
-        layer_masks,
-        layer_motion_blurs,
-        layer_scroll_fade_blurs,
-        layer_drop_shadows,
-        backdrop_filters,
-        effect_backdrops,
-    }
+        if let Some(blocks) = blocks {
+            debug_assert_eq!(blocks.len(), capture.instances.len().div_ceil(CULL_BLOCK_SIZE));
+            for (block_idx, (&block, chunk)) in blocks
+                .iter()
+                .zip(capture.instances.chunks(CULL_BLOCK_SIZE))
+                .enumerate()
+            {
+                if block.can_skip(state.skip_depth, state.active_mode()) {
+                    continue;
+                }
+                let base = block_idx * CULL_BLOCK_SIZE;
+                for (offset, inst) in chunk.iter().enumerate() {
+                    state.visit(base + offset, inst);
+                }
+            }
+        } else {
+            for (old_idx, inst) in capture.instances.iter().enumerate() {
+                state.visit(old_idx, inst);
+            }
+        }
+
+        if state.skip_depth > 0 {
+            return shifted_tile_unculled(capture, x, y, width, height);
+        }
+
+        let mut out = state.out;
+        let (
+            element_shaders,
+            layer_masks,
+            layer_motion_blurs,
+            layer_scroll_fade_blurs,
+            layer_drop_shadows,
+            backdrop_filters,
+            effect_backdrops,
+        ) = if has_sidecars {
+            let kept_old = out.kept_old.as_slice();
+            macro_rules! remap_layer_draws {
+                ($draws:expr) => {{
+                    let mut dst = Vec::new();
+                    for draw in $draws {
+                        let Ok(pos) = kept_old.binary_search(&draw.layer_instance) else {
+                            continue;
+                        };
+                        let mut item = draw.clone();
+                        item.layer_instance = pos as u32;
+                        if shifted {
+                            item.translate(dx, dy);
+                            out.instances[pos].uv = crate::pack_u64_f32(item.state_hash);
+                        }
+                        dst.push(item);
+                    }
+                    dst
+                }};
+            }
+            (
+                remap_layer_draws!(&capture.element_shaders),
+                remap_layer_draws!(&capture.layer_masks),
+                remap_layer_draws!(&capture.layer_motion_blurs),
+                remap_scroll_fade_blurs(
+                    &capture.layer_scroll_fade_blurs,
+                    kept_old,
+                    &mut out.instances,
+                    dx,
+                    dy,
+                    shifted,
+                ),
+                remap_layer_draws!(&capture.layer_drop_shadows),
+                remap_backdrop_filters(&capture.backdrop_filters, kept_old),
+                remap_effect_backdrops(&capture.effect_backdrops, kept_old, dx, dy, shifted),
+            )
+        } else {
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+
+        SubtreeCapture {
+            instances: out.instances,
+            size: (width, height),
+            srgb_blend: capture.srgb_blend,
+            fade_stops: capture.fade_stops,
+            font_smoothing: capture.font_smoothing.clone(),
+            has_surfaces: capture.has_surfaces,
+            element_shaders,
+            layer_masks,
+            layer_motion_blurs,
+            layer_scroll_fade_blurs,
+            layer_drop_shadows,
+            backdrop_filters,
+            effect_backdrops,
+        }
+    })
 }
 
 #[cfg(test)]
