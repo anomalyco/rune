@@ -152,7 +152,7 @@ pub(super) const LINK_CLOSE: &str = "\u{2069}";
 
 /// `text` without inline code's padding, isolates, and outer break opportunities, borrowing
 /// directly when no inline-code isolate markers are present.
-pub(super) fn unpadded_cow(text: &str) -> std::borrow::Cow<'_, str> {
+pub(in crate::markdown) fn unpadded_cow(text: &str) -> std::borrow::Cow<'_, str> {
     if text.is_ascii() || (!text.contains('\u{2066}') && !text.contains('\u{2069}')) {
         return std::borrow::Cow::Borrowed(text);
     }

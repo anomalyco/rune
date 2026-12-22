@@ -425,6 +425,7 @@ fn count_blocks(root: &Block, mut add: impl FnMut(&Block) -> usize) -> usize {
 
 pub(super) fn source_count(root: &Block) -> usize { count_blocks(root, |b| usize::from(matches!(b, Block::Code(_) | Block::Mermaid(_)))) }
 pub(super) fn diff_count(root: &Block) -> usize { count_blocks(root, |b| usize::from(matches!(b, Block::Diff(_)))) }
+pub(super) fn has_table(root: &Block) -> bool { count_blocks(root, |b| usize::from(matches!(b, Block::Table(_)))) > 0 }
 pub(super) fn task_count(root: &Block) -> usize { count_blocks(root, |b| match b { Block::List { items, .. } => items.len(), _ => 0 }) }
 
 fn inline_images(map: Option<&BlockMap>) -> &[(u32, u32)] { match map { Some(BlockMap::Inline(m)) => &m.1, _ => &[] } }

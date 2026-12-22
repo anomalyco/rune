@@ -1,0 +1,1 @@
+- Add `Markdown::table_frame`, `Markdown::table_header_cell`, `Markdown::table_frame_key`, `Markdown::table_collapsed`, `Markdown::table_column_hidden`, and `Markdown::table_state_key` (with `TableFrame` and `TableHeaderCell`) so apps can wrap, collapse, and hide columns on GFM Markdown tables without breaking memoisation or row virtualisation.
