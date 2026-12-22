@@ -76,8 +76,16 @@ pub(super) fn blit_two_alphas(mask: &mut Mask<'_>, y: i32, x: i32, a1: u8, a2: u
 }
 
 pub(super) fn blit_full_alpha(mask: &mut Mask<'_>, y: i32, x: i32, len: i32, full: u8) {
-    for i in 0..len {
-        safely_add(mask.at(y, x + i), full);
+    if len <= 0 {
+        return;
+    }
+    let span = mask.span_mut(y, x, len as usize);
+    if full == 0xFF {
+        span.fill(0xFF);
+    } else {
+        for p in span {
+            *p = p.saturating_add(full);
+        }
     }
 }
 
@@ -147,13 +155,13 @@ fn blit_aaa_trapezoid_span(
         let a2 = partial_triangle_to_alpha(second, l_dy);
         alphas[0] = alphas[0].saturating_sub(a1);
         alphas[1] = alphas[1].saturating_sub(a2);
-    } else {
+    } else if l_l > u_l {
         let off = (u_l - l) as usize;
-        temp.fill(0);
-        compute_alpha_below_line(&mut temp[off..], ul - (u_l << 16), ll - (u_l << 16), l_dy, full);
-        for i in u_l..l_l {
-            let k = (i - l) as usize;
-            alphas[k] = alphas[k].saturating_sub(temp[k]);
+        let sub_len = (l_l - u_l) as usize;
+        let sub = &mut temp[..sub_len];
+        compute_alpha_below_line(sub, ul - (u_l << 16), ll - (u_l << 16), l_dy, full);
+        for (a, &t) in alphas[off..off + sub_len].iter_mut().zip(sub.iter()) {
+            *a = a.saturating_sub(t);
         }
     }
     let (u_r, l_r) = (floor_to_int(ur), ceil_to_int(lr));
@@ -164,17 +172,18 @@ fn blit_aaa_trapezoid_span(
         let a2 = full.wrapping_sub(partial_triangle_to_alpha(second, r_dy));
         alphas[n - 2] = alphas[n - 2].saturating_sub(a1);
         alphas[n - 1] = alphas[n - 1].saturating_sub(a2);
-    } else {
+    } else if l_r > u_r {
         let off = (u_r - l) as usize;
-        temp.fill(0);
-        compute_alpha_above_line(&mut temp[off..], ur - (u_r << 16), lr - (u_r << 16), r_dy, full);
-        for i in u_r..l_r {
-            let k = (i - l) as usize;
-            alphas[k] = alphas[k].saturating_sub(temp[k]);
+        let sub_len = (l_r - u_r) as usize;
+        let sub = &mut temp[..sub_len];
+        compute_alpha_above_line(sub, ur - (u_r << 16), lr - (u_r << 16), r_dy, full);
+        for (a, &t) in alphas[off..off + sub_len].iter_mut().zip(sub.iter()) {
+            *a = a.saturating_sub(t);
         }
     }
-    for (i, &a) in alphas.iter().take(n).enumerate() {
-        safely_add(mask.at(y, l + i as i32), a);
+    let (skip, span) = mask.span_mut_with_skip(y, l, n);
+    for (p, &a) in span.iter_mut().zip(&alphas[skip..]) {
+        *p = p.saturating_add(a);
     }
 }
 
@@ -206,24 +215,15 @@ pub(super) fn blit_aaa_trapezoid_row(
     let Some(needed) = n.checked_add(1) else {
         return;
     };
-    if needed <= STACK_SPAN {
-        let mut alphas = [full; STACK_SPAN];
-        let mut temp = [0u8; STACK_SPAN];
-        blit_aaa_trapezoid_span(
-            mask,
-            y,
-            l,
-            n,
-            ul,
-            ur,
-            ll,
-            lr,
-            l_dy,
-            r_dy,
-            full,
-            &mut alphas[..needed],
-            &mut temp[..needed],
-        );
+    if needed <= 16 {
+        let (mut alphas, mut temp) = ([full; 16], [0u8; 16]);
+        blit_aaa_trapezoid_span(mask, y, l, n, ul, ur, ll, lr, l_dy, r_dy, full, &mut alphas[..needed], &mut temp[..needed]);
+    } else if needed <= 64 {
+        let (mut alphas, mut temp) = ([full; 64], [0u8; 64]);
+        blit_aaa_trapezoid_span(mask, y, l, n, ul, ur, ll, lr, l_dy, r_dy, full, &mut alphas[..needed], &mut temp[..needed]);
+    } else if needed <= STACK_SPAN {
+        let (mut alphas, mut temp) = ([full; STACK_SPAN], [0u8; STACK_SPAN]);
+        blit_aaa_trapezoid_span(mask, y, l, n, ul, ur, ll, lr, l_dy, r_dy, full, &mut alphas[..needed], &mut temp[..needed]);
     } else {
         let (alphas, temp) = row.prepare(needed, full);
         blit_aaa_trapezoid_span(mask, y, l, n, ul, ur, ll, lr, l_dy, r_dy, full, alphas, temp);
