@@ -612,14 +612,8 @@ impl LayoutStore {
                 (dirty, was_commit_dirty || (dirty && track_grids), false, oof_only)
             }
             ReconcileMode::Parked(warm) => {
-                if track_grids
-                    && let Some(prev) = self.uniform_grids.remove(&(s as u64))
-                {
-                    if is_preexisting_partial {
-                        self.partial.uniform_grid_undo.push((s as u64, prev));
-                    } else if is_preexisting_full {
-                        self.full_undo.uniform_grid_undo.push((s as u64, prev));
-                    }
+                if track_grids {
+                    self.remove_uniform_grid(s as u64);
                 }
                 if is_preexisting_partial {
                     self.partial_save_cache_for_parked(idx);
@@ -697,15 +691,7 @@ impl LayoutStore {
 
         match mode {
             ReconcileMode::Live { .. } if track_grids && self.uniform_grids.contains_key(&(s as u64)) => {
-                if is_preexisting_partial
-                    && let Some(ug) = self.uniform_grids.get(&(s as u64))
-                {
-                    self.partial.uniform_grid_undo.push((s as u64, ug.clone()));
-                } else if is_preexisting_full
-                    && let Some(ug) = self.uniform_grids.get(&(s as u64))
-                {
-                    self.full_undo.uniform_grid_undo.push((s as u64, ug.clone()));
-                }
+                self.record_uniform_grid_existing(s as u64);
                 if !first_visit
                     || style_changed
                     || kids_changed

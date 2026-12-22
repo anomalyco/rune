@@ -66,7 +66,7 @@ fn base_cell() -> LayoutStyle {
     s
 }
 
-fn sync_wrapped_grid(
+fn sync_wrapped_grid_open(
     st: &mut LayoutStore,
     count: usize,
     root_width: Option<f32>,
@@ -103,8 +103,20 @@ fn sync_wrapped_grid(
         rs.set_width(length(w));
     }
     let (root, _) = st.sync_node(1, 0, rs, None, false, rm, gd || sd);
-    st.finish_flatten();
     (root, grid, sib, kids)
+}
+
+fn sync_wrapped_grid(
+    st: &mut LayoutStore,
+    count: usize,
+    root_width: Option<f32>,
+    root_align: AlignItems,
+    grid_style: LayoutStyle,
+    cfg_cell: impl FnMut(usize, &mut LayoutStyle) -> Option<u64>,
+) -> (SlotId, SlotId, SlotId, Vec<SlotId>) {
+    let out = sync_wrapped_grid_open(st, count, root_width, root_align, grid_style, cfg_cell);
+    st.finish_flatten();
+    out
 }
 
 fn leaf_measure(inp: LayoutInput, ctx: Option<usize>, st: &LayoutStyle) -> LayoutOutput {
@@ -481,4 +493,235 @@ fn parity_oof_eviction_baseline_bailout_and_tail_scan() {
     fast.uniform_grids.insert(key, cache);
     assert!(!scan_cached_oof_children(&mut fast, key, start, COUNT, false));
     assert!(!fast.uniform_grids.contains_key(&key));
+}
+fn sync_partial_cell1_and_root(
+    st: &mut LayoutStore,
+    root: SlotId,
+    grid: SlotId,
+    sib: SlotId,
+    kids: &[SlotId],
+    grid_style: LayoutStyle,
+    cell1_style: LayoutStyle,
+    cell1_hash: u64,
+    root_width: f32,
+) {
+    st.begin_partial_commit([root, grid, kids[1]]);
+    let m1 = st.begin_children();
+    let (c1, d1) = st.sync_node(101, 11, cell1_style, Some(cell1_hash), false, m1, false);
+    assert_eq!(c1, kids[1]);
+    let gm = st.begin_children();
+    for &c in kids {
+        st.push_child(c);
+    }
+    let (g2, gd) = st.sync_node(2, 1, grid_style, None, false, gm, d1);
+    assert_eq!(g2, grid);
+    let rm = st.begin_children();
+    st.push_child(grid);
+    st.push_child(sib);
+    let mut rs = LayoutStyle::rune_base(FlexDirection::Column);
+    rs.set_align_items(AlignItems::STRETCH);
+    rs.set_width(length(root_width));
+    let (r2, _) = st.sync_node(1, 0, rs, None, false, rm, gd);
+    assert_eq!(r2, root);
+}
+
+#[test]
+fn rollback_removes_newly_created_uniform_entries_on_full_and_partial_abort() {
+    let make_gs = || {
+        let mut gs = LayoutStyle::rune_base(FlexDirection::Row);
+        gs.set_grid_columns(&[(40.0, 0.0); 2]);
+        gs.set_grid_auto_rows(&[GridTrack::fixed(30.0)]);
+        gs.set_justify_content(JustifyContent::CENTER);
+        gs
+    };
+    let abs_cell = |i: usize, s: &mut LayoutStyle| {
+        if i == 1 {
+            s.set_position(Position::Absolute);
+            s.set_inset(Rect { left: length(10.0), top: length(8.0), right: auto(), bottom: auto() });
+        }
+        Some(1)
+    };
+    let rel_cell = |i: usize, s: &mut LayoutStyle| {
+        if i == 1 {
+            s.set_position(Position::Relative);
+        }
+        Some(1)
+    };
+
+    for is_partial in [false, true] {
+        for probe_only in [false, true] {
+            let tag = format!("partial={is_partial}-probe={probe_only}");
+            let mut fast = LayoutStore::new();
+            let mut reference = LayoutStore::new();
+            reference.set_retain_grid_info(true);
+
+            let (rf, gf, sf, kf) =
+                sync_wrapped_grid(&mut fast, 4, Some(200.0), AlignItems::STRETCH, make_gs(), abs_cell);
+            let (rr, gr, sr, kr) =
+                sync_wrapped_grid(&mut reference, 4, Some(200.0), AlignItems::STRETCH, make_gs(), abs_cell);
+            assert_eq!((rf, gf, sf), (rr, gr, sr));
+            assert_eq!(kf, kr);
+            let mut all = vec![rf, gf, sf];
+            all.extend_from_slice(&kf);
+            let key = gf.0 as u64;
+
+            let a200 = Size::new(AvailableSpace::Definite(200.0), AvailableSpace::MaxContent);
+            fast.compute_layout(rf, a200, leaf_measure);
+            reference.compute_layout(rr, a200, leaf_measure);
+            assert!(!fast.uniform_grids.contains_key(&key), "{tag}: initial abs must not cache");
+            assert!(fast.detailed_grid_info(gf).is_some(), "{tag}: initial abs keeps detail");
+
+            // Tentative commit flips absolute child 1 -> relative and resizes root to 280.
+            let mut c1_rel = base_cell();
+            c1_rel.set_position(Position::Relative);
+            if is_partial {
+                sync_partial_cell1_and_root(&mut fast, rf, gf, sf, &kf, make_gs(), c1_rel, 1, 280.0);
+            } else {
+                sync_wrapped_grid_open(&mut fast, 4, Some(280.0), AlignItems::STRETCH, make_gs(), rel_cell);
+                fast.stage_unvisited_retire();
+            }
+
+            if probe_only {
+                let m = fast.meta[gf.0 as usize];
+                let hdr = resolve_uniform_header(&fast.styles[gf.0 as usize], compute_size_input(), 4).unwrap();
+                assert!(matches!(
+                    enter_compute_size(&mut fast, key, m.child_start as usize, 4, &hdr),
+                    UniformAttempt::Entered(None, _)
+                ));
+                assert!(fast.uniform_grids.get(&key).unwrap().dirty.is_prevalidated(), "{tag}");
+            } else {
+                let a280 = Size::new(AvailableSpace::Definite(280.0), AvailableSpace::MaxContent);
+                fast.compute_layout(rf, a280, leaf_measure);
+                assert_eq!(fast.uniform_grids.get(&key).unwrap().dirty, UniformDirtyState::Clean, "{tag}");
+            }
+
+            if is_partial {
+                fast.abort_partial_commit();
+            } else {
+                fast.abort_full_commit();
+            }
+            assert!(!fast.uniform_grids.contains_key(&key), "{tag}: abort must remove new cache entry");
+
+            // Re-solve at original width and at a new width (different `sig`, bypassing CompactCache).
+            fast.compute_layout(rf, a200, leaf_measure);
+            assert!(!fast.uniform_grids.contains_key(&key), "{tag}: restored abs must not re-enter");
+            assert!(fast.detailed_grid_info(gf).is_some(), "{tag}: restored abs keeps detail");
+            assert_parity(&fast, &reference, &all, &format!("{tag}-restored-200"));
+
+            sync_wrapped_grid(&mut fast, 4, Some(320.0), AlignItems::STRETCH, make_gs(), abs_cell);
+            sync_wrapped_grid(&mut reference, 4, Some(320.0), AlignItems::STRETCH, make_gs(), abs_cell);
+            let a320 = Size::new(AvailableSpace::Definite(320.0), AvailableSpace::MaxContent);
+            fast.compute_layout(rf, a320, leaf_measure);
+            reference.compute_layout(rr, a320, leaf_measure);
+            assert!(!fast.uniform_grids.contains_key(&key), "{tag}: resized abs must not re-enter");
+            assert!(fast.detailed_grid_info(gf).is_some(), "{tag}: resized abs keeps detail");
+            assert_parity(&fast, &reference, &all, &format!("{tag}-resized-320"));
+        }
+    }
+}
+
+#[test]
+fn rollback_restores_preexisting_dirty_overflow_and_clean_entries() {
+    let make_gs = || {
+        let mut gs = LayoutStyle::rune_base(FlexDirection::Row);
+        gs.set_grid_columns(&[(40.0, 0.0); 2]);
+        gs.set_grid_auto_rows(&[GridTrack::fixed(30.0)]);
+        gs
+    };
+    let mut fast = LayoutStore::new();
+    let mut reference = LayoutStore::new();
+    reference.set_retain_grid_info(true);
+
+    let (rf, gf, sf, kf) =
+        sync_wrapped_grid(&mut fast, 4, Some(200.0), AlignItems::STRETCH, make_gs(), |_, _| Some(1));
+    let (rr, _, _, _) =
+        sync_wrapped_grid(&mut reference, 4, Some(200.0), AlignItems::STRETCH, make_gs(), |_, _| Some(1));
+    let mut all = vec![rf, gf, sf];
+    all.extend_from_slice(&kf);
+    let key = gf.0 as u64;
+    let a200 = Size::new(AvailableSpace::Definite(200.0), AvailableSpace::MaxContent);
+    fast.compute_layout(rf, a200, leaf_measure);
+    reference.compute_layout(rr, a200, leaf_measure);
+    assert_eq!(fast.uniform_grids.get(&key).unwrap().dirty, UniformDirtyState::Clean);
+
+    // (a) Pre-existing Clean evicted via set_style_and_mark_ancestors inside full commit -> restored.
+    fast.begin_commit();
+    let mut abs_s = base_cell();
+    abs_s.set_position(Position::Absolute);
+    fast.set_style_and_mark_ancestors(kf[1], abs_s, [gf, rf]);
+    assert!(!fast.uniform_grids.contains_key(&key));
+    fast.abort_full_commit();
+    assert_eq!(fast.uniform_grids.get(&key).unwrap().dirty, UniformDirtyState::Clean);
+
+    // (b) Pre-existing Dirty { validated: false } with un-solved Baseline cell 1.
+    let baseline_cell = |i: usize, s: &mut LayoutStyle| {
+        if i == 1 {
+            s.set_align_self(Some(AlignSelf::BASELINE));
+        }
+        Some(1)
+    };
+    sync_wrapped_grid(&mut fast, 4, Some(200.0), AlignItems::STRETCH, make_gs(), baseline_cell);
+    sync_wrapped_grid(&mut reference, 4, Some(200.0), AlignItems::STRETCH, make_gs(), baseline_cell);
+    assert_eq!(fast.uniform_grids.get(&key).unwrap().dirty.dirty_slice(), Some(&[1][..]));
+    assert!(!fast.uniform_grids.get(&key).unwrap().dirty.all_children_validated());
+
+    // Full abort after tentatively fixing cell 1 and solving to Clean restores Dirty { validated: false }.
+    sync_wrapped_grid_open(&mut fast, 4, Some(200.0), AlignItems::STRETCH, make_gs(), |_, _| Some(1));
+    fast.stage_unvisited_retire();
+    fast.compute_layout(rf, a200, leaf_measure);
+    assert_eq!(fast.uniform_grids.get(&key).unwrap().dirty, UniformDirtyState::Clean);
+    fast.abort_full_commit();
+    assert_eq!(fast.uniform_grids.get(&key).unwrap().dirty.dirty_slice(), Some(&[1][..]));
+    assert!(!fast.uniform_grids.get(&key).unwrap().dirty.all_children_validated());
+
+    // Partial abort after tentatively fixing cell 1 and marking validated via enter_compute_size.
+    sync_partial_cell1_and_root(&mut fast, rf, gf, sf, &kf, make_gs(), base_cell(), 1, 200.0);
+    let m = fast.meta[gf.0 as usize];
+    let hdr = resolve_uniform_header(&fast.styles[gf.0 as usize], compute_size_input(), 4).unwrap();
+    assert!(matches!(
+        enter_compute_size(&mut fast, key, m.child_start as usize, 4, &hdr),
+        UniformAttempt::Entered(None, _)
+    ));
+    assert!(fast.uniform_grids.get(&key).unwrap().dirty.all_children_validated());
+    fast.abort_partial_commit();
+    assert_eq!(fast.uniform_grids.get(&key).unwrap().dirty.dirty_slice(), Some(&[1][..]));
+    assert!(!fast.uniform_grids.get(&key).unwrap().dirty.all_children_validated());
+
+    // Solving now must see the restored Baseline cell 1 and match reference.
+    fast.compute_layout(rf, a200, leaf_measure);
+    reference.compute_layout(rr, a200, leaf_measure);
+    assert!(!fast.uniform_grids.contains_key(&key));
+    assert_parity(&fast, &reference, &all, "dirty-baseline-restored");
+
+    // (c) Empty-scope partial abort restores Dirty { validated: false } and full abort restores Overflow.
+    sync_wrapped_grid(&mut fast, 4, Some(200.0), AlignItems::STRETCH, make_gs(), |_, _| Some(1));
+    fast.compute_layout(rf, a200, leaf_measure);
+    sync_wrapped_grid(&mut fast, 4, Some(200.0), AlignItems::STRETCH, make_gs(), |i, _| {
+        Some(if i == 1 { 2 } else { 1 })
+    });
+    assert!(!fast.uniform_grids.get(&key).unwrap().dirty.all_children_validated());
+    fast.begin_partial_commit([]);
+    let m = fast.meta[gf.0 as usize];
+    let hdr = resolve_uniform_header(&fast.styles[gf.0 as usize], compute_size_input(), 4).unwrap();
+    assert!(matches!(
+        enter_compute_size(&mut fast, key, m.child_start as usize, 4, &hdr),
+        UniformAttempt::Entered(None, _)
+    ));
+    assert!(fast.uniform_grids.get(&key).unwrap().dirty.all_children_validated());
+    fast.abort_partial_commit();
+    assert_eq!(fast.uniform_grids.get(&key).unwrap().dirty.dirty_slice(), Some(&[1][..]));
+    assert!(!fast.uniform_grids.get(&key).unwrap().dirty.all_children_validated());
+
+    let mut narrow = base_cell();
+    narrow.set_width(length(14.0));
+    fast.set_style_and_mark_ancestors(kf[1], narrow, [gf, rf]);
+    assert_eq!(fast.uniform_grids.get(&key).unwrap().dirty, UniformDirtyState::Overflow);
+    fast.begin_commit();
+    assert!(matches!(
+        enter_compute_size(&mut fast, key, m.child_start as usize, 4, &hdr),
+        UniformAttempt::Entered(None, _)
+    ));
+    assert!(fast.uniform_grids.get(&key).unwrap().dirty.is_prevalidated());
+    fast.abort_full_commit();
+    assert_eq!(fast.uniform_grids.get(&key).unwrap().dirty, UniformDirtyState::Overflow);
 }

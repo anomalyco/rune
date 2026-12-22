@@ -95,7 +95,7 @@ fn is_valid_uniform_child(cs: &LayoutStyle) -> bool {
 #[cold]
 #[inline(never)]
 fn evict_uniform_grid(store: &mut LayoutStore, key: u64) {
-    store.uniform_grids.remove(&key);
+    store.remove_uniform_grid(key);
 }
 
 #[inline]
@@ -317,10 +317,11 @@ fn enter_compute_size(
     hdr: &UniformHeader,
 ) -> UniformAttempt {
     enum ComputePlan {
-        Entered,
+        Entered(Option<UniformGridCache>),
         InsertPrevalidated,
         Fallback { has_oof: bool, evict: bool },
     }
+    let needs_undo = store.uniform_grid_needs_undo(node_key);
     let plan = {
         let kids = &store.curr_children[c_start_us..c_start_us + count];
         let styles = &store.styles;
@@ -329,14 +330,19 @@ fn enter_compute_size(
         {
             match check_cached_children(ug, kids, styles) {
                 CacheCheck::IncrementalValid { newly_validated } => {
-                    if newly_validated {
+                    let prev = if newly_validated {
+                        let snap = needs_undo.then(|| ug.clone());
                         ug.dirty.mark_validated();
-                    }
-                    ComputePlan::Entered
+                        snap
+                    } else {
+                        None
+                    };
+                    ComputePlan::Entered(prev)
                 }
                 CacheCheck::FullValid => {
+                    let prev = needs_undo.then(|| ug.clone());
                     ug.reset_prevalidated(hdr.sig);
-                    ComputePlan::Entered
+                    ComputePlan::Entered(prev)
                 }
                 CacheCheck::Invalid { has_oof } => ComputePlan::Fallback { has_oof, evict: true },
             }
@@ -348,9 +354,13 @@ fn enter_compute_size(
         }
     };
     match plan {
-        ComputePlan::Entered => {}
+        ComputePlan::Entered(prev) => {
+            if let Some(prev) = prev {
+                store.record_uniform_grid_undo(node_key, Some(prev));
+            }
+        }
         ComputePlan::InsertPrevalidated => {
-            store.uniform_grids.insert(node_key, UniformGridCache::prevalidated(hdr.sig));
+            store.insert_uniform_grid(node_key, UniformGridCache::prevalidated(hdr.sig));
         }
         ComputePlan::Fallback { has_oof, evict } => {
             if evict {
@@ -646,7 +656,7 @@ pub(super) fn step_uniform_grid(
     }
     let node_key = s.node.0 as u64;
     if s.oof_candidates.is_empty() && s.overflow.finite {
-        solver.store.uniform_grids.insert(
+        solver.store.insert_uniform_grid(
             node_key,
             UniformGridCache {
                 sig: s.sig,
@@ -661,7 +671,7 @@ pub(super) fn step_uniform_grid(
             },
         );
     } else if !solver.store.uniform_grids.is_empty() {
-        solver.store.uniform_grids.remove(&node_key);
+        evict_uniform_grid(solver.store, node_key);
     }
     let mut ov_rect = s.overflow.rect;
     if s.is_scroll {

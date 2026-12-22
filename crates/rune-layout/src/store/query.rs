@@ -12,7 +12,7 @@ use super::slot::{
 use super::{
     CommitPhase, LayoutStore, ParkedSlotLayout, STATE_PARKED, STATE_PARKED_EXITING,
     STATE_PARKED_STAGED, STATE_PARKED_STAGED_EXITING, UNMOUNTED, UniformDirtyEvent,
-    invalidate_uniform_grid_ancestor, is_mounted,
+    is_mounted,
 };
 
 impl LayoutStore {
@@ -135,7 +135,7 @@ impl LayoutStore {
             self.boxes[idx] = BoxLayout::ZERO;
         }
         if !self.uniform_grids.is_empty() {
-            self.uniform_grids.remove(&(idx as u64));
+            self.remove_uniform_grid(idx as u64);
         }
     }
 
@@ -352,11 +352,8 @@ impl LayoutStore {
         {
             self.full_undo.grid_info_undo.push((id.0 as u64, prev));
         }
-        if !self.uniform_grids.is_empty()
-            && let Some(prev) = self.uniform_grids.remove(&(id.0 as u64))
-            && is_pre_full
-        {
-            self.full_undo.uniform_grid_undo.push((id.0 as u64, prev));
+        if !self.uniform_grids.is_empty() {
+            self.remove_uniform_grid(id.0 as u64);
         }
         self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
         let mut had_ancestors = false;
@@ -368,7 +365,7 @@ impl LayoutStore {
                 ClearState::AlreadyEmpty
             );
             if !self.uniform_grids.is_empty() {
-                invalidate_uniform_grid_ancestor(&mut self.uniform_grids, anc.0, is_oof);
+                self.invalidate_uniform_grid_ancestor_slot(anc.0, is_oof);
             } else if was_empty {
                 break;
             }
@@ -397,7 +394,7 @@ impl LayoutStore {
             self.grid_infos.remove(&(id.0 as u64));
         }
         if !self.uniform_grids.is_empty() {
-            self.uniform_grids.remove(&(id.0 as u64));
+            self.remove_uniform_grid(id.0 as u64);
         }
         self.caches[idx]
             .invalidate_for_style_restore(&mut self.cache_overflow[idx], &mut self.cache_overflows);
@@ -413,7 +410,7 @@ impl LayoutStore {
         let idx = id.0 as usize;
         self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
         if !self.uniform_grids.is_empty() {
-            invalidate_uniform_grid_ancestor(&mut self.uniform_grids, id.0, false);
+            self.invalidate_uniform_grid_ancestor_slot(id.0, false);
         }
         for anc in ancestors {
             let ai = anc.0 as usize;
@@ -422,7 +419,7 @@ impl LayoutStore {
                 ClearState::AlreadyEmpty
             );
             if !self.uniform_grids.is_empty() {
-                invalidate_uniform_grid_ancestor(&mut self.uniform_grids, anc.0, false);
+                self.invalidate_uniform_grid_ancestor_slot(anc.0, false);
             } else if was_empty {
                 break;
             }
