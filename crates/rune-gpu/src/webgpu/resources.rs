@@ -407,21 +407,27 @@ impl WebGpuQueue {
     /// and texture-only submits), triggers deferred `map_buffer_on_submit` mappings, and retires
     /// deferred buffer `.destroy()` requests + `on_submitted_work_done` callbacks on completion.
     #[inline] pub fn submit<I: IntoIterator<Item = WebGpuCommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex { self.submit_batch(command_buffers.into_iter().collect()) }
-    #[inline(never)] fn submit_batch(&self, batch: rune_alloc::SmallBuf<WebGpuCommandBuffer, 4>) -> SubmissionIndex {
-        let js_arr = Array::new();
-        let mut pending_maps = Vec::new();
-        let mut work_done = Vec::new();
+    #[inline(never)] fn submit_batch(&self, mut batch: rune_alloc::SmallBuf<WebGpuCommandBuffer, 4>) -> SubmissionIndex {
         let mut retained_buffers = Vec::new();
-        let mut cmd_count = 0u32;
-
-        for mut cmd in batch {
+        let (js_arr, pending_maps, work_done, cmd_count) = if batch.len() == 1 && let Some(mut cmd) = batch.pop() {
             let (raw, maps, callbacks, buffers) = cmd.take_for_submit();
-            js_arr.push(raw.as_ref());
-            pending_maps.extend(maps);
-            work_done.extend(callbacks);
             merge_retained_scratch(&self.inner.retained_scratch_pool, &self.inner.retained_pool_closed, &mut retained_buffers, buffers);
-            cmd_count += 1;
-        }
+            (Array::of1(raw.as_ref()), maps, callbacks, 1u32)
+        } else {
+            let js_arr = Array::new();
+            let mut pending_maps = Vec::new();
+            let mut work_done = Vec::new();
+            let mut cmd_count = 0u32;
+            for mut cmd in batch {
+                let (raw, maps, callbacks, buffers) = cmd.take_for_submit();
+                js_arr.push(raw.as_ref());
+                pending_maps.extend(maps);
+                work_done.extend(callbacks);
+                merge_retained_scratch(&self.inner.retained_scratch_pool, &self.inner.retained_pool_closed, &mut retained_buffers, buffers);
+                cmd_count += 1;
+            }
+            (js_arr, pending_maps, work_done, cmd_count)
+        };
 
         self.inner.raw.submit(&js_arr);
 
