@@ -12,6 +12,17 @@ const DELTA_TRIM_FLOOR: usize = 64;
 const UNDO_TRIM_FLOOR: usize = 32;
 const OVERSIZED_CAP: usize = 4096;
 
+/// Flag packed into [`CommitUndo::unparked`] / [`CommitUndo::unparked_exiting`] `prev_flags`
+/// marking a root of the unparked entry whose `parent_idx` must reset to `None` on rollback.
+pub(super) const UNPARKED_ROOT_BIT: u32 = 1 << 0;
+/// Flag packed into [`CommitUndo::unparked`] / [`CommitUndo::unparked_exiting`] `prev_flags`
+/// recording the node's prior `NodeLayoutFlags::LAYOUT_RELEASED` bit for rollback.
+pub(super) const UNPARKED_LAYOUT_RELEASED_BIT: u32 = 1 << 1;
+
+const _: () = assert!(
+    (super::NodeFlags::EPOCH_IGNORE & (UNPARKED_ROOT_BIT | UNPARKED_LAYOUT_RELEASED_BIT)) == 0
+);
+
 #[inline(always)]
 fn clear_shrink_oversized<T>(v: &mut Vec<T>, floor: usize) {
     v.clear();
@@ -104,6 +115,10 @@ pub struct CommitUndo {
     #[doc(hidden)] pub exiting_changed: Vec<(NodeSlot, bool)>,
     #[doc(hidden)] pub index_ops: Vec<(NodeId, Option<NodeSlot>)>,
     #[doc(hidden)] pub built_prev_ids: Vec<(NodeSlot, Option<NodeId>)>,
+    #[doc(hidden)] pub parked_staged: Vec<NodeSlot>,
+    #[doc(hidden)] pub unparked: Vec<(NodeSlot, u32, u32)>,
+    #[doc(hidden)] pub unparked_exiting: Vec<(NodeSlot, SlotTopo, u32, u32)>,
+    #[doc(hidden)] pub overwritten_parked: Vec<(NodeSlot, Node, SlotTopo)>,
     #[doc(hidden)] pub exiting_slots_snapshot: Vec<NodeSlot>,
     #[doc(hidden)] pub saved_slot_len: usize,
     #[doc(hidden)] pub saved_root_slot: Option<NodeSlot>,
@@ -225,6 +240,40 @@ impl CommitUndo {
         self.built_prev_ids.push((slot, prev));
     }
 
+    /// Records a slot staged for parking in place during the tentative commit pass.
+    #[inline]
+    #[doc(hidden)]
+    pub fn record_parked_staged(&mut self, slot: NodeSlot) {
+        self.parked_staged.push(slot);
+    }
+
+    /// Records a non-exiting parked slot unparked in place during the tentative commit pass.
+    #[inline]
+    #[doc(hidden)]
+    pub fn record_unparked(&mut self, slot: NodeSlot, prev_epoch: u32, prev_flags: u32) {
+        self.unparked.push((slot, prev_epoch, prev_flags));
+    }
+
+    /// Records a `PARKED_EXITING` slot unparked in place during the tentative commit pass.
+    #[inline]
+    #[doc(hidden)]
+    pub fn record_unparked_exiting(
+        &mut self,
+        slot: NodeSlot,
+        parked_topo: SlotTopo,
+        prev_epoch: u32,
+        prev_flags: u32,
+    ) {
+        self.unparked_exiting.push((slot, parked_topo, prev_epoch, prev_flags));
+    }
+
+    /// Records a parked slot's prior `(Node, SlotTopo)` displaced by a normal insert or revive.
+    #[inline]
+    #[doc(hidden)]
+    pub fn record_overwritten_parked(&mut self, slot: NodeSlot, prev_node: Node, prev_topo: SlotTopo) {
+        self.overwritten_parked.push((slot, prev_node, prev_topo));
+    }
+
     /// Drops recorded undo entries and clears saved scalars while retaining backing `Vec`
     /// capacities for reuse.
     #[inline]
@@ -240,6 +289,10 @@ impl CommitUndo {
         clear_shrink_oversized(&mut self.exiting_changed, UNDO_TRIM_FLOOR);
         clear_shrink_oversized(&mut self.index_ops, UNDO_TRIM_FLOOR);
         clear_shrink_oversized(&mut self.built_prev_ids, UNDO_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.parked_staged, UNDO_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.unparked, UNDO_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.unparked_exiting, UNDO_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.overwritten_parked, UNDO_TRIM_FLOOR);
         clear_shrink_oversized(&mut self.exiting_slots_snapshot, UNDO_TRIM_FLOOR);
         self.saved_slot_len = 0;
         self.saved_root_slot = None;
@@ -266,6 +319,10 @@ impl CommitUndo {
             && self.exiting_changed.is_empty()
             && self.index_ops.is_empty()
             && self.built_prev_ids.is_empty()
+            && self.parked_staged.is_empty()
+            && self.unparked.is_empty()
+            && self.unparked_exiting.is_empty()
+            && self.overwritten_parked.is_empty()
             && self.exiting_slots_snapshot.is_empty()
     }
 
@@ -283,6 +340,10 @@ impl CommitUndo {
             + self.exiting_changed.len()
             + self.index_ops.len()
             + self.built_prev_ids.len()
+            + self.parked_staged.len()
+            + self.unparked.len()
+            + self.unparked_exiting.len()
+            + self.overwritten_parked.len()
     }
 
     /// Inline backing `Vec` capacity in bytes across all typed undo lists.
@@ -299,6 +360,10 @@ impl CommitUndo {
             .saturating_add(self.exiting_changed.capacity().saturating_mul(size_of::<(NodeSlot, bool)>()))
             .saturating_add(self.index_ops.capacity().saturating_mul(size_of::<(NodeId, Option<NodeSlot>)>()))
             .saturating_add(self.built_prev_ids.capacity().saturating_mul(size_of::<(NodeSlot, Option<NodeId>)>()))
+            .saturating_add(self.parked_staged.capacity().saturating_mul(size_of::<NodeSlot>()))
+            .saturating_add(self.unparked.capacity().saturating_mul(size_of::<(NodeSlot, u32, u32)>()))
+            .saturating_add(self.unparked_exiting.capacity().saturating_mul(size_of::<(NodeSlot, SlotTopo, u32, u32)>()))
+            .saturating_add(self.overwritten_parked.capacity().saturating_mul(size_of::<(NodeSlot, Node, SlotTopo)>()))
             .saturating_add(self.exiting_slots_snapshot.capacity().saturating_mul(size_of::<NodeSlot>()))
     }
 
@@ -316,6 +381,10 @@ impl CommitUndo {
         shrink_vec(&mut self.exiting_changed, UNDO_TRIM_FLOOR);
         shrink_vec(&mut self.index_ops, UNDO_TRIM_FLOOR);
         shrink_vec(&mut self.built_prev_ids, UNDO_TRIM_FLOOR);
+        shrink_vec(&mut self.parked_staged, UNDO_TRIM_FLOOR);
+        shrink_vec(&mut self.unparked, UNDO_TRIM_FLOOR);
+        shrink_vec(&mut self.unparked_exiting, UNDO_TRIM_FLOOR);
+        shrink_vec(&mut self.overwritten_parked, UNDO_TRIM_FLOOR);
         shrink_vec(&mut self.exiting_slots_snapshot, UNDO_TRIM_FLOOR);
     }
 }

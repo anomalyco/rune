@@ -425,6 +425,14 @@ impl SmallBuiltPrevIds {
     #[doc(hidden)] pub local_overrides: HashMap<NodeId, MRect>,
     /// Resolved `BoxLayout` snapshots for exiting nodes (0 B when empty; gated by `EXITING`).
     #[doc(hidden)] pub exiting_boxes: HashMap<NodeId, rune_layout::BoxLayout>,
+    /// Lazy bitset parallel to `slots` (`0 B` when unused): `1` = parked (may coexist with `alive`
+    /// while `PARKED_EXITING`).
+    parked_bits: Vec<u64>,
+    /// Count of parked nodes (popcount of `parked_bits`).
+    parked_count: usize,
+    /// Pre-retire `(Node, SlotTopo)` backup for slots simultaneously `PARKED` and `EXITING`
+    /// (`0 B` on instant switches).
+    parked_exiting_backup: HashMap<NodeSlot, (Node, SlotTopo)>,
     /// Sorted `(NodeId, BoxLayout)` snapshots saved during `release_hidden` (0 B when visible).
     #[doc(hidden)] pub hidden_boxes: Vec<(NodeId, rune_layout::BoxLayout)>,
     /// Per-tree interned lookup tables for `Node`'s `motion`, `hover_within`, and `lang`
@@ -637,6 +645,9 @@ impl TreeState {
             topo_needs_rebuild: false,
             local_overrides: HashMap::default(),
             exiting_boxes: HashMap::default(),
+            parked_bits: Vec::new(),
+            parked_count: 0,
+            parked_exiting_backup: HashMap::default(),
             hidden_boxes: Vec::new(),
             tables: NodeTables::default(),
             pinned_unmounted_paths: Vec::new(),
@@ -655,7 +666,12 @@ impl TreeState {
     #[inline]
     #[doc(hidden)] pub fn maybe_compact_tables(&mut self) {
         if self.tables.needs_compact() {
-            self.tables.compact_alive(&mut self.slots, &self.alive);
+            self.tables.compact_alive(
+                &mut self.slots,
+                &self.alive,
+                &self.parked_bits,
+                self.parked_exiting_backup.values_mut().map(|(n, _)| n),
+            );
         }
     }
 

@@ -25,9 +25,6 @@ use super::*;
 /// Minimum subtree node count worth parking (allows compact 4–9 node code/diff row memos to park).
 #[doc(hidden)] pub const MIN_PARK_LEN: usize = 4;
 
-/// Sentinel Taffy slot written into parked nodes while detached from `CommitState::layout`.
-#[doc(hidden)] pub const PARKED_TAFFY_SENTINEL: SlotId = SlotId(u32::MAX);
-
 /// Clock stamp of a parked flattened subtree for native `TrimUnused` age expiry.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[doc(hidden)] pub enum ParkedAt {
@@ -187,47 +184,50 @@ impl ParkedVirtualMeta {
     }
 }
 
-/// Immutable detached payload of a parked flattened subtree, shared via `Arc` across clean
-/// mount/unmount cycles so repeat tab departures avoid re-cloning nodes and re-estimating bytes.
+/// Immutable metadata header of a parked flattened subtree, shared via `Arc` across clean
+/// mount/unmount cycles so repeat tab departures skip byte estimation, nested-span collection,
+/// and virtual-list metadata capture without duplicating `Node` payloads.
 ///
-/// Layout styles, caches, resolved boxes, and child slices stay resident in `LayoutStore` as
-/// detached `PARKED` slots referenced by [`ParkedFlatSubtree::slots`] (never inside this shared
-/// core, so `live_cores` never alias or pin parked `LayoutStore` slots).
-#[doc(hidden)] pub struct ParkedFlatCore {
+/// The parked `Node`s, interior `SlotTopo` links, and `LayoutStore` slots all remain resident in
+/// place in `TreeState::slots` (`alive = 0, parked = 1`) and `LayoutStore` (`PARKED`), reachable
+/// from [`ParkedFlatSubtree::roots`].
+#[doc(hidden)] pub struct ParkedHeader {
     #[doc(hidden)] pub key: ParkedKey,
     #[doc(hidden)] pub root_id: NodeId,
     #[doc(hidden)] pub inherited: InheritedFlatten,
     #[doc(hidden)] pub hover_within: Option<(Anim, Anim)>,
     #[doc(hidden)] pub text_epoch: u64,
     #[doc(hidden)] pub scale_bits: u32,
+    #[doc(hidden)] pub node_count: u32,
+    #[doc(hidden)] pub root_count: u16,
     #[doc(hidden)] pub has_pixel_aspect: bool,
     #[doc(hidden)] pub has_pixels: bool,
-    #[doc(hidden)] pub nodes: Box<[Node]>,
-    #[doc(hidden)] pub motions: Box<[(u32, Spring)]>,
-    #[doc(hidden)] pub hover_withins: Box<[(u32, (Anim, Anim))]>,
-    #[doc(hidden)] pub langs: Box<[(u32, crate::text::Language)]>,
+    #[doc(hidden)] pub structure_hash: u64,
     #[doc(hidden)] pub nested_flats: Box<[NestedFlat]>,
     #[doc(hidden)] pub virtuals: Arc<[ParkedVirtualMeta]>,
     #[doc(hidden)] pub estimated_bytes: usize,
 }
 
 /// Cold parked entry in [`super::ParkedSubtrees`] (or staged in `MemoReuseCache::park_staging`),
-/// sharing its immutable `Node` payload via [`Arc<ParkedFlatCore>`] while uniquely owning the
-/// resident `PARKED` / `PARKED_STAGED` `LayoutStore` [`SlotId`]s in `slots`.
+/// sharing its immutable metadata header via [`Arc<ParkedHeader>`] while storing only the root
+/// [`SlotId`](s) of its resident parked subtree in `TreeState::slots` and `LayoutStore`.
 #[doc(hidden)] pub struct ParkedFlatSubtree {
     #[doc(hidden)] pub root_id: NodeId,
-    #[doc(hidden)] pub core: Arc<ParkedFlatCore>,
-    #[doc(hidden)] pub slots: Box<[SlotId]>,
+    #[doc(hidden)] pub core: Arc<ParkedHeader>,
+    #[doc(hidden)] pub roots: rune_core::SmallVec<SlotId, 4>,
     #[doc(hidden)] pub parked_at: ParkedAt,
     #[doc(hidden)] pub path_ids_resident: bool,
 }
 
 impl ParkedFlatSubtree {
     #[inline]
-    #[doc(hidden)] pub fn new_pending(core: Arc<ParkedFlatCore>, slots: Box<[SlotId]>) -> Self {
-        debug_assert_eq!(core.nodes.len(), slots.len());
+    #[doc(hidden)] pub fn new_pending(
+        core: Arc<ParkedHeader>,
+        roots: rune_core::SmallVec<SlotId, 4>,
+    ) -> Self {
+        debug_assert_eq!(core.root_count as usize, roots.len());
         let root_id = core.root_id;
-        Self { root_id, core, slots, parked_at: ParkedAt::Pending, path_ids_resident: true }
+        Self { root_id, core, roots, parked_at: ParkedAt::Pending, path_ids_resident: true }
     }
 
     #[inline]
@@ -236,29 +236,40 @@ impl ParkedFlatSubtree {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn id_slot_pairs(&self) -> impl Iterator<Item = (u64, SlotId)> + '_ {
-        self.core
-            .nodes
-            .iter()
-            .zip(self.slots.iter().copied())
-            .map(|(n, slot)| (n.id.0, slot))
+    #[doc(hidden)] pub fn collect_slots(&self, tree: &types::TreeState, slot_buf: &mut Vec<SlotId>) -> bool {
+        self.roots.len() == self.core.root_count as usize
+            && tree.collect_parked_slots(&self.roots, self.core.node_count as usize, slot_buf)
     }
 
     #[inline]
-    #[doc(hidden)] pub fn all_slots_parked_in(&self, taffy: &LayoutEngine) -> bool {
-        self.core.nodes.len() == self.slots.len()
-            && self.id_slot_pairs().all(|(id, slot)| taffy.is_slot_parked(id, slot))
+    #[doc(hidden)] pub fn all_slots_parked_in(
+        &self,
+        taffy: &LayoutEngine,
+        tree: &types::TreeState,
+        slot_buf: &mut Vec<SlotId>,
+    ) -> bool {
+        self.collect_slots(tree, slot_buf)
+            && slot_buf
+                .iter()
+                .all(|&slot| taffy.is_slot_parked(tree.parked_node(slot.0 as usize).id.0, slot))
     }
 
     #[inline]
-    #[doc(hidden)] pub fn all_slots_staged_in(&self, taffy: &LayoutEngine) -> bool {
-        self.core.nodes.len() == self.slots.len()
-            && self.id_slot_pairs().all(|(id, slot)| taffy.is_slot_staged_parked(id, slot))
+    #[doc(hidden)] pub fn all_slots_staged_in(
+        &self,
+        taffy: &LayoutEngine,
+        tree: &types::TreeState,
+        slot_buf: &mut Vec<SlotId>,
+    ) -> bool {
+        self.collect_slots(tree, slot_buf)
+            && slot_buf
+                .iter()
+                .all(|&slot| taffy.is_slot_staged_parked(tree.parked_node(slot.0 as usize).id.0, slot))
     }
 
     #[inline]
     #[doc(hidden)] pub fn remap_slots(&mut self, remap_table: &[u32]) {
-        for slot in self.slots.iter_mut() {
+        for slot in self.roots.iter_mut() {
             if let Some(&new_s) = remap_table.get(slot.0 as usize)
                 && new_s != u32::MAX
             {

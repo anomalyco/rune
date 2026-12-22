@@ -154,7 +154,7 @@ impl RuntimeCore {
         if swaps { self.finish_pressing_for_stage(app); }
         let clock = self.clock;
         if !app.playground_apply(clock) { return; }
-        self.commit.clear_memo();
+        self.commit.clear_memo(&mut self.tree);
         if swaps { self.leave_stage(app, was_open); }
         if let Some(setup) = app.playground_mut().and_then(crate::runtime::driver::PlaygroundDriver::take_scene_setup) {
             self.frame.merge_scene_setup(setup);

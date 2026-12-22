@@ -173,7 +173,7 @@ impl RuntimeCore {
         } else { held.clear(); Vec::new() };
 
         // What drew nothing last frame has no exit to show (`unseen_presence.rs`).
-        let any_gone = !delta.removed.is_empty();
+        let any_gone = !delta.removed.is_empty() || !delta.parked.is_empty();
         let any_replaced = self.commit.virtuals.values().any(crate::el::virtual_list::VirtualList::replaced_view);
         let mut drew_nothing = apply_scratch::take_cleared(&mut scratch.drew_nothing);
         let mut unseen_ids = std::mem::take(&mut scratch.unseen_ids);

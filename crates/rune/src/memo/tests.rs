@@ -61,7 +61,7 @@ fn an_unchanged_version_reuses_the_subtree_and_a_new_version_or_theme_builds() {
     rt.set_viewport((200.0, 200.0), 2.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(BUILDS.get(), 4, "a scale change builds");
-    rt.commit.clear_memo();
+    rt.commit.clear_memo(&mut rt.tree);
     commit(&mut rt);
     assert_eq!(BUILDS.get(), 5, "a cleared cache (hot patch, tunables) builds");
     assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("button")), "tools see reused nodes");

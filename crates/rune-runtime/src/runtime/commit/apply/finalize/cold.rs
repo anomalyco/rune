@@ -109,12 +109,28 @@ impl RuntimeCore {
     /// Drops any staged parked subtree whose outgoing root was already `Exiting` before
     /// `retire_removed_nodes` starts new exit transitions.
     #[cold] #[inline(never)]
-    pub(super) fn drop_exiting_park_staging_cold(&mut self, taffy: &mut LayoutEngine) {
+    pub(super) fn drop_exiting_park_staging_cold(
+        &mut self,
+        taffy: &mut LayoutEngine,
+        dropped_staged: &mut Vec<types::NodeSlot>,
+    ) {
         let scene = &self.scene;
+        let tree = &self.tree;
+        let slot_buf = self.commit.memo_reuse.parked.slot_buf_mut();
         self.commit.memo_reuse.park_staging.retain(|p| {
             let keep = !matches!(scene.phase(p.root_id), Some(PresencePhase::Exiting { .. }));
             if !keep {
-                taffy.release_staged_park_slots(p.id_slot_pairs());
+                tree.collect_parked_slots_with_overwritten(
+                    &p.roots,
+                    p.core.node_count as usize,
+                    &[],
+                    slot_buf,
+                );
+                taffy.release_staged_park_slots(slot_buf.iter().copied().filter_map(|slot| {
+                    let s = slot.0 as usize;
+                    tree.is_parked(s).then(|| (tree.parked_node(s).id.0, slot))
+                }));
+                dropped_staged.extend(slot_buf.iter().map(|s| s.0 as types::NodeSlot));
             }
             keep
         });
@@ -123,11 +139,27 @@ impl RuntimeCore {
     /// Drops any staged parked subtree whose slots are no longer all `PARKED_STAGED` (for example
     /// after `retire_removed_nodes_cold` calls `mark_slot_exiting` on a newly exiting node).
     #[cold] #[inline(never)]
-    pub(super) fn drop_unstaged_park_staging_cold(&mut self, taffy: &mut LayoutEngine) {
+    pub(super) fn drop_unstaged_park_staging_cold(
+        &mut self,
+        taffy: &mut LayoutEngine,
+        dropped_staged: &mut Vec<types::NodeSlot>,
+    ) {
+        let tree = &self.tree;
+        let slot_buf = self.commit.memo_reuse.parked.slot_buf_mut();
         self.commit.memo_reuse.park_staging.retain(|p| {
-            let keep = p.all_slots_staged_in(taffy);
+            let keep = p.all_slots_staged_in(taffy, tree, slot_buf);
             if !keep {
-                taffy.release_staged_park_slots(p.id_slot_pairs());
+                tree.collect_parked_slots_with_overwritten(
+                    &p.roots,
+                    p.core.node_count as usize,
+                    &[],
+                    slot_buf,
+                );
+                taffy.release_staged_park_slots(slot_buf.iter().copied().filter_map(|slot| {
+                    let s = slot.0 as usize;
+                    tree.is_parked(s).then(|| (tree.parked_node(s).id.0, slot))
+                }));
+                dropped_staged.extend(slot_buf.iter().map(|s| s.0 as types::NodeSlot));
             }
             keep
         });

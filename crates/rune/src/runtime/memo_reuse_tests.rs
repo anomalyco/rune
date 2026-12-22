@@ -353,7 +353,7 @@ fn hover_press_focus_selection_env_blend_and_hot_clear_match_fresh_build() {
     step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "increased-contrast", |rt| rt.set_system_increased_contrast(true));
 
     let before_hot = rt_m.commit.memo_builds();
-    rt_m.commit.clear_memo();
+    rt_m.commit.clear_memo(&mut rt_m.tree);
     step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "hot-clear-rebuild", |rt| rt.update(|s, _| s.tick += 1));
     assert!(rt_m.commit.memo_builds() > before_hot, "hot clear rebuilds memos cleanly");
 }

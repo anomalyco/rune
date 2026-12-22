@@ -203,7 +203,7 @@ fn deferred_idle_tail_parks_stays_quiet_splices_and_finishes_fill() {
     assert!(rt_m.wake_deadline().is_some());
     assert_eq!(snapshot_ids(&rt_m, "vtab-0"), ids0);
 
-    // Repeat departure and return before 100 ms elapses reuses the live Arc<ParkedFlatCore>.
+    // Repeat departure and return before 100 ms elapses reuses the live Arc<ParkedHeader>.
     let reuses_before = rt_m.commit.memo_reuse.parked.core_reuse_count();
     for rt in [&mut rt_m, &mut rt_f] {
         rt.update(|s, tx| {

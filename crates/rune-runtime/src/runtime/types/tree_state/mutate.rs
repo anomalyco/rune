@@ -4,13 +4,14 @@
 use rune_core::SmallVec;
 use rune_layout::SlotId;
 
+use super::super::commit_delta::{UNPARKED_LAYOUT_RELEASED_BIT, UNPARKED_ROOT_BIT};
 use super::super::topo::{
     SlotTopo, TOPO_NONE, decode, link_child_after, link_child_tail, unlink_slot_if_linked,
 };
 use super::slots::alive_set;
 use super::{
-    CommitDelta, CommitUndo, MRect, Node, NodeGeomFlags, NodeId, NodeSlot, NodeTables, TreeState,
-    reserve_quarter_octave,
+    CommitDelta, CommitUndo, MRect, Node, NodeFlags, NodeGeomFlags, NodeId, NodeSlot, NodeTables,
+    TreeState, reserve_quarter_octave,
 };
 
 impl TreeState {
@@ -19,6 +20,9 @@ impl TreeState {
     pub fn clear_keep_cap(&mut self) {
         self.slots.clear();
         self.alive.clear();
+        self.parked_bits.clear();
+        self.parked_exiting_backup.clear();
+        self.parked_count = 0;
         self.exiting_slots.clear();
         self.topo.clear();
         self.root_origins.clear();
@@ -177,6 +181,14 @@ impl TreeState {
     ) {
         self.ensure_slot_len(slot + 1);
         debug_assert!(!self.is_alive(slot), "insert_slot on live slot {slot}");
+        if self.is_parked(slot) {
+            let old_node = std::mem::replace(&mut self.slots[slot], Node::tombstone());
+            let old_topo = std::mem::replace(&mut self.topo[slot], SlotTopo::EMPTY);
+            let _ = self.parked_exiting_backup.remove(&slot);
+            alive_set(&mut self.parked_bits, slot, false);
+            self.parked_count -= 1;
+            undo.record_overwritten_parked(slot, old_node, old_topo);
+        }
         let id = node.id;
         let exiting = node.geom_flags.is_exiting();
         node.taffy = SlotId(slot as u32);
@@ -613,6 +625,251 @@ impl TreeState {
             self.exiting_slots.remove(pos);
         }
         self.present_count += 1;
+        if self.is_parked(slot) {
+            if let Some((old_node, old_topo)) = self.parked_exiting_backup.remove(&slot) {
+                undo.record_overwritten_parked(slot, old_node, old_topo);
+            }
+            alive_set(&mut self.parked_bits, slot, false);
+            self.parked_count -= 1;
+        }
+    }
+
+    /// Stages present `slots` (rooted at `roots`) for parking in place without moving or cloning
+    /// any [`Node`] or touching interior [`SlotTopo`] links.
+    ///
+    /// Detaches only `roots` from their live parents (leaving root `parent_idx` intact until
+    /// `commit_parked` so `OldTreeView` reads the original parent without cloning) and detaches
+    /// any live exiting direct children of `slots`.
+    #[doc(hidden)]
+    pub fn stage_park_subtree(
+        &mut self,
+        roots: &[NodeSlot],
+        slots: &[NodeSlot],
+        undo: &mut CommitUndo,
+        delta: &mut CommitDelta,
+    ) {
+        if slots.is_empty() {
+            return;
+        }
+        for &r in roots {
+            if self.is_alive(r) {
+                self.detach_slot(r, undo, delta);
+            }
+        }
+        if self.has_exiting() {
+            for &s in slots {
+                if !self.is_alive(s) {
+                    continue;
+                }
+                let mut cur = decode(self.topo[s].first_child);
+                while let Some(c) = cur {
+                    let next = decode(self.topo[c].next_sibling);
+                    if self.is_exiting(c) {
+                        self.detach_slot(c, undo, delta);
+                        self.record_node_mutation(c, undo, None);
+                        self.slots[c].set_parent(None);
+                    }
+                    cur = next;
+                }
+            }
+        }
+        let words = self.slots.len().div_ceil(64);
+        if self.parked_bits.len() < words {
+            self.parked_bits.resize(words, 0);
+        }
+        undo.parked_staged.reserve(slots.len());
+        delta.parked.reserve(slots.len());
+        for &s in slots {
+            debug_assert!(self.is_present(s), "stage_park_subtree on non-present slot {s}");
+            debug_assert!(!self.is_parked(s), "stage_park_subtree on already-parked slot {s}");
+            let old_id = self.slots[s].id;
+            alive_set(&mut self.alive, s, false);
+            alive_set(&mut self.parked_bits, s, true);
+            self.live_count -= 1;
+            self.present_count -= 1;
+            self.parked_count += 1;
+            self.record_built_id_change(s, old_id, NodeId(0), Some(undo));
+            if old_id != NodeId(0) {
+                self.remove_index_if(old_id, s, undo);
+            }
+            undo.record_parked_staged(s);
+            delta.parked.push(s);
+        }
+    }
+
+    /// Re-attaches parked `slots` (rooted at `roots`) back into the live tree in place with zero
+    /// [`Node`] clones and intact interior [`SlotTopo`] links.
+    ///
+    /// For any `PARKED_EXITING` slot (`alive == 1 && parked == 1`), detaches all exiting slots in
+    /// the batch (and any unrelated exiting children beneath them) before swapping parked
+    /// `(Node, SlotTopo)` payloads back from `parked_exiting_backup`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn unpark_slots(
+        &mut self,
+        roots: &[SlotId],
+        slots: &[SlotId],
+        fast_ids: bool,
+        parent: Option<NodeSlot>,
+        root_vm: bool,
+        undo: &mut CommitUndo,
+        delta: &mut CommitDelta,
+    ) {
+        if slots.is_empty() {
+            return;
+        }
+        if self.has_exiting() {
+            // Pass 1: unlink every exiting slot in the batch before any parked `SlotTopo` is
+            // swapped in, so unlinking an exiting child never mutates a restored parent's links.
+            for &slot in slots {
+                let s = slot.0 as usize;
+                if self.is_alive(s) {
+                    undo.record_topo(s, self.topo[s]);
+                    self.detach_slot(s, undo, delta);
+                    delta.topo_changed.push(s);
+                }
+            }
+            // Pass 2: any remaining direct child of an exiting slot in this batch is outside the
+            // batch (e.g. an earlier-commit exiting child); detach it as a standalone exiting root.
+            for &slot in slots {
+                let s = slot.0 as usize;
+                if !self.is_alive(s) {
+                    continue;
+                }
+                let mut cur = decode(self.topo[s].first_child);
+                while let Some(c) = cur {
+                    let next = decode(self.topo[c].next_sibling);
+                    if self.is_alive(c) {
+                        self.detach_slot(c, undo, delta);
+                        self.record_node_mutation(c, undo, None);
+                        self.slots[c].set_parent(None);
+                    }
+                    cur = next;
+                }
+            }
+        }
+        let single_root = roots.len() == 1;
+        delta.unparked.reserve(slots.len());
+        for (k, &slot) in slots.iter().enumerate() {
+            let s = slot.0 as usize;
+            let is_root = if single_root { k == 0 } else { roots.contains(&slot) };
+            debug_assert!(self.is_parked(s), "unpark_slots on non-parked slot {s}");
+            let is_exiting_dual = self.is_alive(s);
+            if !fast_ids {
+                let existing_path = {
+                    let pnode = if is_exiting_dual {
+                        &self.parked_exiting_backup[&s].0
+                    } else {
+                        &self.slots[s]
+                    };
+                    match self.path_ids.get_key_value(pnode.path.as_str()) {
+                        Some((existing, &id)) => {
+                            debug_assert_eq!(id, pnode.id);
+                            Some(existing.clone())
+                        }
+                        None => None,
+                    }
+                };
+                if let Some(p) = existing_path {
+                    if is_exiting_dual {
+                        self.parked_exiting_backup
+                            .get_mut(&s)
+                            .expect("parked+alive slot missing backup")
+                            .0
+                            .path = p;
+                    } else {
+                        self.slots[s].path = p;
+                    }
+                } else {
+                    let (p, id) = if is_exiting_dual {
+                        let pn = &self.parked_exiting_backup[&s].0;
+                        (pn.path.clone(), pn.id)
+                    } else {
+                        let pn = &self.slots[s];
+                        (pn.path.clone(), pn.id)
+                    };
+                    self.path_ids.insert(p, id);
+                }
+            } else {
+                #[cfg(debug_assertions)]
+                {
+                    let pnode = if is_exiting_dual {
+                        &self.parked_exiting_backup[&s].0
+                    } else {
+                        &self.slots[s]
+                    };
+                    debug_assert_eq!(
+                        self.path_ids.get(pnode.path.as_str()).copied(),
+                        Some(pnode.id),
+                        "fast parked splice requires resident path_ids mapping"
+                    );
+                }
+            }
+            let update_node = |n: &mut Node| -> (u32, u32) {
+                let prev_epoch = n.epoch;
+                let prev_flags = (n.flags.0 & NodeFlags::EPOCH_IGNORE)
+                    | if is_root { UNPARKED_ROOT_BIT } else { 0 }
+                    | if n.layout_released() { UNPARKED_LAYOUT_RELEASED_BIT } else { 0 };
+                n.taffy = slot;
+                let keep_epoch = fast_ids
+                    && prev_epoch != 0
+                    && n.input.is_none()
+                    && !n.is_secure()
+                    && !n.has_table_overflow()
+                    && n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()).is_none();
+                if !keep_epoch {
+                    n.epoch = crate::runtime::paint::state::next_epoch();
+                }
+                n.flags.set(NodeFlags::REBUILT, true);
+                n.flags.set(NodeFlags::REPAINTED, true);
+                n.set_virtual_mount(is_root && root_vm);
+                if is_root {
+                    debug_assert!(
+                        n.parent().is_none(),
+                        "committed parked root {s} must have parent=None"
+                    );
+                    n.set_parent(parent);
+                }
+                (prev_epoch, prev_flags)
+            };
+            if is_exiting_dual {
+                debug_assert!(self.slots[s].geom_flags.is_exiting());
+                undo.save_exiting_slots(self.exiting_slots.iter().copied());
+                undo.record_exiting_changed(s, true);
+                if let Some(pos) = self.exiting_slots.iter().position(|&es| es == s) {
+                    self.exiting_slots.remove(pos);
+                }
+                self.present_count += 1;
+                let (mut parked_node, parked_topo) = self
+                    .parked_exiting_backup
+                    .remove(&s)
+                    .expect("parked+alive slot missing backup");
+                let (prev_epoch, prev_flags) = update_node(&mut parked_node);
+                let new_id = parked_node.id;
+                let exit_node = std::mem::replace(&mut self.slots[s], parked_node);
+                debug_assert_eq!(exit_node.id, new_id);
+                undo.record_updated_node(s, exit_node);
+                self.topo[s] = parked_topo;
+                alive_set(&mut self.parked_bits, s, false);
+                self.parked_count -= 1;
+                undo.record_unparked_exiting(s, parked_topo, prev_epoch, prev_flags);
+                delta.unparked.push(s);
+            } else {
+                let (prev_epoch, prev_flags) = update_node(&mut self.slots[s]);
+                let new_id = self.slots[s].id;
+                alive_set(&mut self.parked_bits, s, false);
+                alive_set(&mut self.alive, s, true);
+                self.parked_count -= 1;
+                self.live_count += 1;
+                self.present_count += 1;
+                undo.record_unparked(s, prev_epoch, prev_flags);
+                self.record_built_id_change(s, NodeId(0), new_id, Some(undo));
+                if new_id != NodeId(0) {
+                    self.insert_index(new_id, s, undo);
+                }
+                delta.unparked.push(s);
+            }
+        }
     }
 
     /// Re-inserts a removed node into its exact former `slot` as a live `EXITING` node during
@@ -628,6 +885,11 @@ impl TreeState {
     ) {
         self.ensure_slot_len(slot + 1);
         debug_assert!(!self.is_alive(slot), "reinsert_exiting_slot on live slot {slot}");
+        if self.is_parked(slot) {
+            let parked_node = std::mem::replace(&mut self.slots[slot], Node::tombstone());
+            let parked_topo = std::mem::replace(&mut self.topo[slot], SlotTopo::EMPTY);
+            self.parked_exiting_backup.insert(slot, (parked_node, parked_topo));
+        }
         let id = node.id;
         node.taffy = SlotId(slot as u32);
         node.geom_flags.set(NodeGeomFlags::EXITING, true);
@@ -677,9 +939,20 @@ impl TreeState {
             child = next;
         }
         let was_exiting = self.slots[slot].geom_flags.is_exiting();
-        let prev = std::mem::replace(&mut self.slots[slot], Node::tombstone());
+        let (next_node, next_topo) = if self.is_parked(slot) {
+            debug_assert!(
+                self.parked_exiting_backup.contains_key(&slot),
+                "parked+alive slot {slot} missing backup in free_slot"
+            );
+            self.parked_exiting_backup
+                .remove(&slot)
+                .unwrap_or_else(|| (Node::tombstone(), SlotTopo::EMPTY))
+        } else {
+            (Node::tombstone(), SlotTopo::EMPTY)
+        };
+        let prev = std::mem::replace(&mut self.slots[slot], next_node);
         self.record_built_id_change(slot, prev.id, NodeId(0), None);
-        self.topo[slot] = SlotTopo::EMPTY;
+        self.topo[slot] = next_topo;
         if slot < self.root_origins.len() {
             self.root_origins[slot] = [0.0, 0.0];
         }
@@ -689,5 +962,29 @@ impl TreeState {
             self.present_count -= 1;
         }
         prev
+    }
+
+    /// Releases the parked half of `slot` on eviction or staged-park discard.
+    ///
+    /// No-op when `slot` is not currently parked (so Pass 2 `retain_retry_staging` never
+    /// tombstones a slot already restored to live by rollback). When `slot` is simultaneously
+    /// `EXITING`, removes only its `parked_exiting_backup` entry; otherwise tombstones
+    /// `slots[slot]` and clears `topo[slot]`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn free_parked_slot(&mut self, slot: NodeSlot) {
+        if !self.is_parked(slot) {
+            return;
+        }
+        alive_set(&mut self.parked_bits, slot, false);
+        self.parked_count -= 1;
+        if self.is_alive(slot) {
+            let _ = self.parked_exiting_backup.remove(&slot);
+        } else {
+            self.slots[slot] = Node::tombstone();
+            if slot < self.topo.len() {
+                self.topo[slot] = SlotTopo::EMPTY;
+            }
+        }
     }
 }

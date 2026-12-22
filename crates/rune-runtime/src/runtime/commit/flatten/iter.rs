@@ -780,14 +780,12 @@ fn advance_retained_siblings(
                     if let Some((deck, _)) = t.memo_ctx.parked
                         && let Some(parked) = deck.get(memo_reuse::ParkedKey::Sibling(key))
                     {
-                        for (pnode, &slot) in parked.core.nodes.iter().zip(parked.slots.iter()) {
-                            if pnode.parent().is_none() {
-                                let s = slot.0 as usize;
-                                child_slots.push(s);
-                                last = Some(s);
-                            }
+                        for &slot in parked.roots.iter() {
+                            let s = slot.0 as usize;
+                            child_slots.push(s);
+                            last = Some(s);
                         }
-                        exit.node_count += parked.core.nodes.len();
+                        exit.node_count += parked.core.node_count as usize;
                     }
                 }
                 if let Some(s) = last {

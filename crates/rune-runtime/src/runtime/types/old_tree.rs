@@ -29,6 +29,8 @@ pub struct OldTreeScratch {
     undo_overrides: HashMap<NodeId, Option<MRect>>,
     inserted_stamp: Vec<u32>,
     inserted_gen: u32,
+    parked_stamp: Vec<u32>,
+    parked_gen: u32,
     #[cfg(debug_assertions)]
     populated: bool,
 }
@@ -62,13 +64,34 @@ impl OldTreeScratch {
             self.inserted_stamp.fill(0);
             self.inserted_gen = 1;
         }
-        if !inserted.is_empty() {
+        if !inserted.is_empty() || !undo.unparked.is_empty() {
             if self.inserted_stamp.len() < cap {
                 self.inserted_stamp.resize(cap, 0);
             }
             let stamp = self.inserted_gen;
             for &s in inserted {
                 if let Some(cell) = self.inserted_stamp.get_mut(s) {
+                    *cell = stamp;
+                }
+            }
+            for &(s, _, _) in &undo.unparked {
+                if let Some(cell) = self.inserted_stamp.get_mut(s) {
+                    *cell = stamp;
+                }
+            }
+        }
+        self.parked_gen = self.parked_gen.wrapping_add(1);
+        if self.parked_gen == 0 {
+            self.parked_stamp.fill(0);
+            self.parked_gen = 1;
+        }
+        if !undo.parked_staged.is_empty() {
+            if self.parked_stamp.len() < cap {
+                self.parked_stamp.resize(cap, 0);
+            }
+            let stamp = self.parked_gen;
+            for &s in &undo.parked_staged {
+                if let Some(cell) = self.parked_stamp.get_mut(s) {
                     *cell = stamp;
                 }
             }
@@ -222,7 +245,8 @@ impl OldTreeScratch {
         (self.undo_node_idx.capacity()
             + self.undo_topo_idx.capacity()
             + self.undo_origin_idx.capacity()
-            + self.inserted_stamp.capacity())
+            + self.inserted_stamp.capacity()
+            + self.parked_stamp.capacity())
         .saturating_mul(size_of::<u32>())
         .saturating_add(self.was_exiting_override.capacity())
         .saturating_add(
@@ -243,12 +267,15 @@ impl OldTreeScratch {
         self.was_exiting_override.clear();
         self.inserted_stamp.clear();
         self.inserted_gen = 0;
+        self.parked_stamp.clear();
+        self.parked_gen = 0;
         self.undo_overrides.clear();
         shrink_vec(&mut self.undo_node_idx, SCRATCH_TRIM_FLOOR);
         shrink_vec(&mut self.undo_topo_idx, SCRATCH_TRIM_FLOOR);
         shrink_vec(&mut self.undo_origin_idx, SCRATCH_TRIM_FLOOR);
         shrink_vec(&mut self.was_exiting_override, SCRATCH_TRIM_FLOOR);
         shrink_vec(&mut self.inserted_stamp, SCRATCH_TRIM_FLOOR);
+        shrink_vec(&mut self.parked_stamp, SCRATCH_TRIM_FLOOR);
         shrink_map(&mut self.undo_overrides, OVERRIDE_TRIM_FLOOR);
     }
 }
@@ -272,6 +299,12 @@ impl<'a> OldTreeView<'a> {
     fn is_inserted(&self, slot: NodeSlot) -> bool {
         self.scratch.inserted_gen != 0
             && self.scratch.inserted_stamp.get(slot).copied() == Some(self.scratch.inserted_gen)
+    }
+
+    #[inline]
+    fn is_parked_staged(&self, slot: NodeSlot) -> bool {
+        self.scratch.parked_gen != 0
+            && self.scratch.parked_stamp.get(slot).copied() == Some(self.scratch.parked_gen)
     }
 
     #[inline]
@@ -314,7 +347,13 @@ impl<'a> OldTreeView<'a> {
                 };
             }
         }
-        self.is_cur_alive(slot).then(|| &self.cur_nodes[slot])
+        if self.is_cur_alive(slot)
+            || (!self.scratch.parked_stamp.is_empty() && self.is_parked_staged(slot))
+        {
+            self.cur_nodes.get(slot)
+        } else {
+            None
+        }
     }
 
     /// Whether `slot` held a live (present or exiting) node immediately before the commit pass.
@@ -354,7 +393,9 @@ impl<'a> OldTreeView<'a> {
                 self.undo.topo[idx].1
             };
         }
-        if self.is_cur_alive(slot) {
+        if self.is_cur_alive(slot)
+            || (!self.scratch.parked_stamp.is_empty() && self.is_parked_staged(slot))
+        {
             self.cur_topo.get(slot).copied().unwrap_or(SlotTopo::EMPTY)
         } else {
             SlotTopo::EMPTY
@@ -377,7 +418,9 @@ impl<'a> OldTreeView<'a> {
                 self.undo.origins[idx].1
             };
         }
-        if self.is_cur_alive(slot) {
+        if self.is_cur_alive(slot)
+            || (!self.scratch.parked_stamp.is_empty() && self.is_parked_staged(slot))
+        {
             self.cur_origins.get(slot).copied().unwrap_or([0.0, 0.0])
         } else {
             [0.0, 0.0]
@@ -502,10 +545,16 @@ impl<'a> OldTreeView<'a> {
                 return Some(*s);
             }
         }
+        for &s in &self.undo.parked_staged {
+            if self.old_node(s).is_some_and(|n| n.id == id) {
+                return Some(s);
+            }
+        }
         None
     }
 
-    /// Searches removed and updated pre-commit entries for the first slot whose old `path` matches.
+    /// Searches removed, updated, and staged-parked pre-commit entries for the first slot whose
+    /// old `path` matches.
     #[inline]
     #[doc(hidden)]
     pub fn old_slot_in_undo_by_path(&self, path: &str) -> Option<NodeSlot> {
@@ -517,6 +566,11 @@ impl<'a> OldTreeView<'a> {
         for (s, _) in &self.undo.updated_nodes {
             if self.old_node(*s).is_some_and(|n| n.path == path) {
                 return Some(*s);
+            }
+        }
+        for &s in &self.undo.parked_staged {
+            if self.old_node(s).is_some_and(|n| n.path == path) {
+                return Some(s);
             }
         }
         None

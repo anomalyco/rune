@@ -231,7 +231,7 @@ fn pixels_and_secure_memos_evict_immediately_on_unmount_and_evict_prefix_drops_c
     assert!(weak.upgrade().is_none(), "unmounted pixels memo released handle immediately");
 
     // evict_prefix removes cold entries too.
-    rt.commit.evict_memo_prefix("plain-");
+    rt.commit.evict_memo_prefix("plain-", &mut rt.tree);
     assert_eq!(rt.commit.memo_len(), 0, "evict_prefix must also evict cold entries");
 }
 

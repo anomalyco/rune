@@ -1,5 +1,5 @@
-//! Snapshotting eligible unmounted flattened memo/list/sibling subtrees into `Arc<ParkedFlatCore>`
-//! before unvisited slots are removed and retired.
+//! Staging eligible unmounted flattened memo/list/sibling subtrees into `Arc<ParkedHeader>`
+//! in place in `TreeState::slots` before unvisited slots are removed and retired.
 
 #![forbid(unsafe_code)]
 
@@ -19,10 +19,39 @@ pub(super) fn should_clear_parked_cache(node: &Node) -> bool {
         || node.text_spec().is_some_and(super::super::super::inline::has_auto_line_widgets)
 }
 
+#[inline]
+fn effective_parked_epoch(n: &Node) -> u32 {
+    if n.has_text() && super::text_layout_invalidates_epoch(n) {
+        0
+    } else {
+        n.epoch
+    }
+}
+
+#[inline]
+fn hash_parked_node(
+    h: &mut rune_core::fx::FxHasher,
+    n: &Node,
+    rel_parent: Option<u32>,
+    effective_epoch: u32,
+) {
+    use std::hash::Hasher as _;
+    h.write_u64(n.id.0);
+    h.write_u32(rel_parent.unwrap_or(u32::MAX));
+    h.write_u32(effective_epoch);
+    h.write_usize(n.path.len());
+    h.write(n.path.as_bytes());
+}
+
 #[cold] #[inline(never)]
-fn release_park_staging(staging: &mut Vec<ParkedFlatSubtree>, taffy: &mut LayoutEngine) {
+fn release_park_staging(
+    staging: &mut Vec<ParkedFlatSubtree>,
+    taffy: &mut LayoutEngine,
+    tree: &mut types::TreeState,
+    slot_buf: &mut Vec<SlotId>,
+) {
     for entry in staging.drain(..) {
-        taffy.release_staged_park_slots(entry.id_slot_pairs());
+        super::release_staged_entry(&entry, taffy, tree, slot_buf);
     }
 }
 
@@ -78,8 +107,8 @@ impl<'a> CandidateFlat<'a> {
 }
 
 #[cold] #[inline(never)]
-fn live_core_virtuals_match(
-    core: &ParkedFlatCore, slots: &[types::NodeSlot], old: &types::OldTreeView<'_>,
+fn live_header_virtuals_match(
+    core: &ParkedHeader, slots: &[types::NodeSlot], old: &types::OldTreeView<'_>,
     taffy: &LayoutEngine, virtuals: &HashMap<String, VirtualList>,
 ) -> bool {
     let has_nested = core.virtuals.iter().any(|vm| vm.nested.is_some());
@@ -141,19 +170,22 @@ fn live_core_virtuals_match(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn live_core_matches(
-    core: &ParkedFlatCore, key: ParkedKey, flat: CandidateFlat<'_>, slots: &[types::NodeSlot],
+fn live_header_matches(
+    core: &ParkedHeader, key: ParkedKey, flat: CandidateFlat<'_>, slots: &[types::NodeSlot],
     old: &types::OldTreeView<'_>, taffy: &LayoutEngine,
     virtuals: &HashMap<String, VirtualList>, outgoing_epoch: u64,
 ) -> bool {
+    use std::hash::Hasher as _;
+
     let (roots, root_ids) = (flat.roots(), flat.root_ids());
     let is_sibling = matches!(key, ParkedKey::Sibling(_));
     if roots.is_empty()
         || roots.len() != root_ids.len()
+        || roots.len() != core.root_count as usize
         || (!is_sibling && roots.len() != 1)
         || core.root_id != flat.root_id()
-        || core.nodes.len() != flat.node_count()
-        || slots.len() != core.nodes.len()
+        || core.node_count as usize != flat.node_count()
+        || slots.len() != core.node_count as usize
         || slots[0] != roots[0]
         || core.inherited != flat.inherited()
         || core.hover_within != flat.hover_within()
@@ -163,37 +195,46 @@ fn live_core_matches(
         return false;
     }
     let Some(old_parent) = old.old_parent_of(roots[0]) else { return false; };
+    let mut parent_stack = rune_core::SmallVec::<(types::NodeSlot, u32), 32>::new();
+    let mut hasher = rune_core::fx::FxHasher::default();
     let mut root_seen = 0usize;
     for (k, &s) in slots.iter().enumerate() {
         let Some(n) = old.old_node(s) else { return false; };
         let sid = SlotId(s as u32);
-        let pnode = &core.nodes[k];
         if n.taffy != sid
             || n.is_secure()
             || n.in_secure()
-            || n.id != pnode.id
-            || n.epoch != pnode.epoch
-            || n.path != pnode.path
             || (n.has_text() && n.text_epoch() != outgoing_epoch)
             || taffy.is_slot_mounted(sid)
             || !taffy.can_reuse(n.id.0, sid)
         {
             return false;
         }
-        match pnode.parent() {
-            None => {
-                if n.parent() != Some(old_parent)
-                    || (k > 0 && !is_sibling)
-                    || roots.get(root_seen).copied() != Some(s)
-                    || root_ids.get(root_seen).copied() != Some(n.id.0)
-                {
-                    return false;
-                }
-                root_seen += 1;
+        let np = n.parent();
+        let rel_parent = if np == Some(old_parent) {
+            if (k > 0 && !is_sibling)
+                || roots.get(root_seen).copied() != Some(s)
+                || root_ids.get(root_seen).copied() != Some(n.id.0)
+            {
+                return false;
             }
-            Some(rp) if rp < k && n.parent() == Some(slots[rp]) => {}
-            Some(_) => return false,
-        }
+            parent_stack.clear();
+            root_seen += 1;
+            None
+        } else {
+            while let Some(&(ps, _)) = parent_stack.last() {
+                if Some(ps) == np {
+                    break;
+                }
+                parent_stack.pop();
+            }
+            let Some(&(_, pk)) = parent_stack.last() else {
+                return false;
+            };
+            Some(pk)
+        };
+        parent_stack.push((s, k as u32));
+        hash_parked_node(&mut hasher, n, rel_parent, n.epoch);
         if core.has_pixel_aspect
             && !n.cold.get().and_then(|c| c.pixel_aspect).is_none_or(|r| {
                 n.vis.pixels.as_ref().is_some_and(|p| super::super::super::flatten::pixel_ratio(p) == r)
@@ -203,7 +244,8 @@ fn live_core_matches(
         }
     }
     root_seen == roots.len()
-        && (core.virtuals.is_empty() || live_core_virtuals_match(core, slots, old, taffy, virtuals))
+        && hasher.finish() == core.structure_hash
+        && (core.virtuals.is_empty() || live_header_virtuals_match(core, slots, old, taffy, virtuals))
 }
 
 #[derive(Clone, Copy)]
@@ -222,6 +264,9 @@ pub(super) struct ParkStageBufs {
     pub(super) all_spans: Vec<SpanEntry>,
     pub(super) spans_by_root: Vec<(types::NodeSlot, u32)>,
     pub(super) slot_buf: Vec<types::NodeSlot>,
+    pub(super) slot_ids_buf: Vec<SlotId>,
+    pub(super) to_park_roots: Vec<types::NodeSlot>,
+    pub(super) to_park_slots: Vec<types::NodeSlot>,
     pub(super) walk_stack: Vec<types::NodeSlot>,
     pub(super) slot_to_k: HashMap<types::NodeSlot, u32>,
     pub(super) covered_slots: HashSet<types::NodeSlot>,
@@ -236,6 +281,8 @@ impl ParkStageBufs {
     fn is_all_empty(&self) -> bool {
         self.pending_keys.is_empty() && self.candidates.is_empty() && self.all_spans.is_empty()
             && self.spans_by_root.is_empty() && self.slot_buf.is_empty()
+            && self.slot_ids_buf.is_empty() && self.to_park_roots.is_empty()
+            && self.to_park_slots.is_empty()
             && self.walk_stack.is_empty() && self.slot_to_k.is_empty()
             && self.covered_slots.is_empty() && self.wanted_ids.is_empty()
             && self.memo_owned.is_empty() && self.local_seen.is_empty() && self.probe_seen.is_empty()
@@ -253,6 +300,9 @@ impl ParkStageBufs {
         self.all_spans.clear();
         self.spans_by_root.clear();
         self.slot_buf.clear();
+        self.slot_ids_buf.clear();
+        self.to_park_roots.clear();
+        self.to_park_slots.clear();
         self.walk_stack.clear();
         if !self.slot_to_k.is_empty() { self.slot_to_k.clear(); }
         if !self.covered_slots.is_empty() { self.covered_slots.clear(); }
@@ -270,6 +320,9 @@ impl ParkStageBufs {
             .saturating_add(vec_cap_bytes(&self.all_spans))
             .saturating_add(vec_cap_bytes(&self.spans_by_root))
             .saturating_add(vec_cap_bytes(&self.slot_buf))
+            .saturating_add(vec_cap_bytes(&self.slot_ids_buf))
+            .saturating_add(vec_cap_bytes(&self.to_park_roots))
+            .saturating_add(vec_cap_bytes(&self.to_park_slots))
             .saturating_add(vec_cap_bytes(&self.walk_stack))
             .saturating_add(map_cap_bytes(&self.slot_to_k))
             .saturating_add(set_cap_bytes(&self.covered_slots))
@@ -301,6 +354,9 @@ impl ParkStageBufs {
         shrink_vec(&mut self.all_spans, 64);
         shrink_vec(&mut self.spans_by_root, 64);
         shrink_vec(&mut self.slot_buf, 64);
+        shrink_vec(&mut self.slot_ids_buf, 64);
+        shrink_vec(&mut self.to_park_roots, 16);
+        shrink_vec(&mut self.to_park_slots, 64);
         shrink_vec(&mut self.walk_stack, 32);
         shrink_map(&mut self.slot_to_k, 64);
         shrink_set(&mut self.covered_slots, 64);
@@ -365,14 +421,17 @@ fn fill_pending(pending: &[PendingFlat], set: &mut HashSet<ParkedKey>) {
 fn retain_retry_staging(
     park_staging: &mut Vec<ParkedFlatSubtree>, pending: &[PendingFlat],
     pending_keys: &mut HashSet<ParkedKey>, taffy: &mut LayoutEngine,
+    tree: &mut types::TreeState, slot_buf: &mut Vec<SlotId>,
 ) {
     fill_pending(pending, pending_keys);
     let pending_keys = &*pending_keys;
     park_staging.retain(|entry| {
         let keep = !pending_keys.contains(&entry.core.key)
             && !taffy.is_used_this_commit(entry.core.root_id.0)
-            && entry.all_slots_staged_in(taffy);
-        if !keep { taffy.release_staged_park_slots(entry.id_slot_pairs()); }
+            && entry.all_slots_staged_in(taffy, tree, slot_buf);
+        if !keep {
+            super::release_staged_entry(entry, taffy, tree, slot_buf);
+        }
         keep
     });
 }
@@ -402,7 +461,7 @@ struct StageEnv<'a> {
     parked: &'a ParkedSubtrees,
     memo: &'a crate::memo::MemoCache,
     old: types::OldTreeView<'a>,
-    tables: &'a types::NodeTables,
+    tree: &'a types::TreeState,
     pending: &'a [PendingFlat],
     virtuals: &'a HashMap<String, VirtualList>,
     outgoing_epoch: u64,
@@ -411,7 +470,7 @@ struct StageEnv<'a> {
 #[cold] #[inline(never)]
 fn stage_candidates(
     env: &StageEnv<'_>, park_staging: &mut Vec<ParkedFlatSubtree>, bufs: &mut ParkStageBufs,
-    taffy: &mut LayoutEngine, text: &mut crate::text::TextSystem, delta: &mut types::CommitDelta,
+    taffy: &mut LayoutEngine, text: &mut crate::text::TextSystem,
 ) {
     fill_pending(env.pending, &mut bufs.pending_keys);
     let pending_keys = &bufs.pending_keys;
@@ -450,17 +509,19 @@ fn stage_candidates(
     });
 
     for entry in park_staging.iter() {
-        bufs.covered_slots.extend(entry.slots.iter().map(|s| s.0 as types::NodeSlot));
+        if entry.collect_slots(env.tree, &mut bufs.slot_ids_buf) {
+            bufs.covered_slots.extend(bufs.slot_ids_buf.iter().map(|s| s.0 as types::NodeSlot));
+        }
     }
 
     let build_ctx = cold::BuildCtx {
-        old: env.old, tables: env.tables, virtuals: env.virtuals, outgoing_epoch: env.outgoing_epoch,
+        old: env.old, virtuals: env.virtuals, outgoing_epoch: env.outgoing_epoch,
     };
     let max_bytes = env.parked.byte_budget();
-    let mut staged_nodes: usize = park_staging.iter().map(|e| e.core.nodes.len()).sum();
+    let mut staged_nodes: usize = park_staging.iter().map(|e| e.core.node_count as usize).sum();
     let mut staged_bytes: usize = park_staging
         .iter()
-        .map(|e| e.core.estimated_bytes.saturating_add(e.slots.len().saturating_mul(size_of::<SlotId>())))
+        .map(|e| e.core.estimated_bytes)
         .sum();
     let mut memo_seeded = false;
 
@@ -492,32 +553,39 @@ fn stage_candidates(
             continue;
         }
 
-        let mut had_live_core = false;
-        if let Some(core) = env.parked.live_core(key) {
-            had_live_core = true;
-            let slots_bytes = core.nodes.len().saturating_mul(size_of::<SlotId>());
-            if core.estimated_bytes.saturating_add(slots_bytes) <= max_bytes.saturating_sub(staged_bytes)
-                && live_core_matches(core, key, flat, &bufs.slot_buf, &env.old, taffy, env.virtuals, env.outgoing_epoch)
+        let mut had_live_header = false;
+        if let Some(core) = env.parked.live_header(key) {
+            had_live_header = true;
+            if core.estimated_bytes <= max_bytes.saturating_sub(staged_bytes)
+                && live_header_matches(core, key, flat, &bufs.slot_buf, &env.old, taffy, env.virtuals, env.outgoing_epoch)
             {
                 #[cfg(any(test, feature = "test-helpers"))]
                 env.parked.core_reuses.set(env.parked.core_reuses.get() + 1);
-                let slots: Box<[SlotId]> = bufs.slot_buf.iter().map(|&s| SlotId(s as u32)).collect();
+                bufs.slot_ids_buf.clear();
+                bufs.slot_ids_buf.extend(bufs.slot_buf.iter().map(|&s| SlotId(s as u32)));
+                let single_root = roots.len() == 1;
+                let slot_buf_slice = bufs.slot_buf.as_slice();
                 taffy.stage_park_slots(
-                    &slots,
-                    |k| core.nodes[k].parent().is_none(),
-                    |k| should_clear_parked_cache(env.old.old_node(bufs.slot_buf[k]).expect("validated slot")),
+                    &bufs.slot_ids_buf,
+                    |k| if single_root { k == 0 } else { roots.contains(&slot_buf_slice[k]) },
+                    |k| should_clear_parked_cache(env.old.old_node(slot_buf_slice[k]).expect("validated slot")),
                 );
                 promote_slots_layouts(text, &env.old, &bufs.slot_buf);
-                delta.parked.extend(bufs.slot_buf.iter().copied());
+                bufs.to_park_roots.extend_from_slice(roots);
+                bufs.to_park_slots.extend_from_slice(&bufs.slot_buf);
                 bufs.covered_slots.extend(bufs.slot_buf.iter().copied());
+                let mut entry_roots = rune_core::SmallVec::<SlotId, 4>::with_capacity(roots.len());
+                for &r in roots {
+                    entry_roots.push(SlotId(r as u32));
+                }
                 let reused_core = Arc::clone(core);
-                staged_nodes += reused_core.nodes.len();
-                staged_bytes = staged_bytes.saturating_add(reused_core.estimated_bytes).saturating_add(slots_bytes);
-                park_staging.push(ParkedFlatSubtree::new_pending(reused_core, slots));
+                staged_nodes += reused_core.node_count as usize;
+                staged_bytes = staged_bytes.saturating_add(reused_core.estimated_bytes);
+                park_staging.push(ParkedFlatSubtree::new_pending(reused_core, entry_roots));
                 continue;
             }
         }
-        // Validate eligibility and populate `slot_to_k` before allocating nested metadata or clones.
+        // Validate eligibility and populate `slot_to_k` before allocating nested metadata.
         if !validate_flat_slots(
             key, roots, flat.root_ids(), len, &bufs.slot_buf, &env.old, taffy,
             env.virtuals, env.outgoing_epoch, &mut bufs.slot_to_k,
@@ -532,23 +600,22 @@ fn stage_candidates(
             if !memo_seeded {
                 memo_seeded = true;
                 cold::seed_memo_candidates(env.memo, env.parked, bufs, taffy, ci);
-            } else if had_live_core {
+            } else if had_live_header {
                 cold::seed_memo_single(env.memo, bufs, key, &nested);
             }
         }
         if let Some(parked_entry) = cold::build_parked_subtree(
-            &build_ctx, key, flat.root_id(), flat.inherited(), flat.hover_within(),
-            &bufs.slot_buf, &bufs.slot_to_k, taffy, nested,
+            &build_ctx, key, flat.root_id(), roots, flat.inherited(), flat.hover_within(),
+            &bufs.slot_buf, &bufs.slot_to_k, &mut bufs.slot_ids_buf, taffy, nested,
             &bufs.memo_owned, &mut bufs.local_seen, &mut bufs.probe_seen,
             max_bytes.saturating_sub(staged_bytes),
         ) {
             promote_slots_layouts(text, &env.old, &bufs.slot_buf);
-            delta.parked.extend(bufs.slot_buf.iter().copied());
+            bufs.to_park_roots.extend_from_slice(roots);
+            bufs.to_park_slots.extend_from_slice(&bufs.slot_buf);
             bufs.covered_slots.extend(bufs.slot_buf.iter().copied());
-            staged_nodes += parked_entry.core.nodes.len();
-            staged_bytes = staged_bytes
-                .saturating_add(parked_entry.core.estimated_bytes)
-                .saturating_add(parked_entry.slots.len().saturating_mul(size_of::<SlotId>()));
+            staged_nodes += parked_entry.core.node_count as usize;
+            staged_bytes = staged_bytes.saturating_add(parked_entry.core.estimated_bytes);
             park_staging.push(parked_entry);
         }
     }
@@ -566,8 +633,8 @@ fn stage_candidates(
 #[doc(hidden)] pub fn stage_unmounted_for_park(
     memo_reuse: &mut MemoReuseCache,
     memo: &crate::memo::MemoCache,
-    tree: &types::TreeState,
-    undo: &types::CommitUndo,
+    tree: &mut types::TreeState,
+    undo: &mut types::CommitUndo,
     taffy: &mut LayoutEngine,
     text: &mut crate::text::TextSystem,
     pending: &[PendingFlat],
@@ -581,7 +648,13 @@ fn stage_candidates(
     let epoch_changed = outgoing_epoch != incoming_text_epoch;
     if epoch_changed || !same_commit_retry {
         if !memo_reuse.park_staging.is_empty() {
-            release_park_staging(&mut memo_reuse.park_staging, taffy);
+            release_park_staging(
+                &mut memo_reuse.park_staging,
+                taffy,
+                tree,
+                &mut memo_reuse.park_scratch.bufs.slot_ids_buf,
+            );
+            memo_reuse.park_scratch.bufs.slot_ids_buf.clear();
         }
         memo_reuse.park_staging_commit = Some(commit_seq);
         if epoch_changed { return; }
@@ -598,10 +671,19 @@ fn stage_candidates(
     bufs.clear_non_empty();
 
     if same_commit_retry && !park_staging.is_empty() {
-        retain_retry_staging(park_staging, pending, &mut bufs.pending_keys, taffy);
+        retain_retry_staging(
+            park_staging,
+            pending,
+            &mut bufs.pending_keys,
+            taffy,
+            tree,
+            &mut bufs.slot_ids_buf,
+        );
         if delta.parked.is_empty() {
             for entry in park_staging.iter() {
-                delta.parked.extend(entry.slots.iter().map(|s| s.0 as types::NodeSlot));
+                if entry.collect_slots(tree, &mut bufs.slot_ids_buf) {
+                    delta.parked.extend(bufs.slot_ids_buf.iter().map(|s| s.0 as types::NodeSlot));
+                }
             }
         }
     }
@@ -648,12 +730,19 @@ fn stage_candidates(
     }
     if bufs.candidates.is_empty() { return; }
 
-    old_tree_scratch.populate(tree.slot_cap(), undo, &undo.inserted);
-    let ot_guard = ResetOldTreeOnDrop { scratch: old_tree_scratch, undo };
-    let old = tree.old_tree_view(ot_guard.scratch, undo);
-    let env = StageEnv {
-        flattened, flattened_lists, flattened_siblings, parked, memo, old,
-        tables: &tree.tables, pending, virtuals, outgoing_epoch,
-    };
-    stage_candidates(&env, park_staging, bufs, taffy, text, delta);
+    {
+        let tree_ref: &types::TreeState = tree;
+        let undo_ref: &types::CommitUndo = undo;
+        old_tree_scratch.populate(tree_ref.slot_cap(), undo_ref, &undo_ref.inserted);
+        let ot_guard = ResetOldTreeOnDrop { scratch: old_tree_scratch, undo: undo_ref };
+        let old = tree_ref.old_tree_view(ot_guard.scratch, undo_ref);
+        let env = StageEnv {
+            flattened, flattened_lists, flattened_siblings, parked, memo, old,
+            tree: tree_ref, pending, virtuals, outgoing_epoch,
+        };
+        stage_candidates(&env, park_staging, bufs, taffy, text);
+    }
+    if !bufs.to_park_slots.is_empty() {
+        tree.stage_park_subtree(&bufs.to_park_roots, &bufs.to_park_slots, undo, delta);
+    }
 }

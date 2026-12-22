@@ -1,15 +1,16 @@
-//! Linear warm-remount splicing of [`ParkedFlatSubtree`] records back into sparse `TreeState`
-//! slots (`NodeSlot == SlotId`), `tables`, `path_ids`, and `LayoutEngine` with preserved `NodeId`s
-//! and warm `CompactCache` / `box_rect` restoration.
+//! Zero-copy warm-remount splicing of [`ParkedFlatSubtree`] records back into sparse `TreeState`
+//! slots (`NodeSlot == SlotId`), `path_ids`, and `LayoutEngine` with preserved `NodeId`s and warm
+//! `CompactCache` / `box_rect` restoration.
 
 #![forbid(unsafe_code)]
 
 use super::*;
 
 #[inline]
-fn pixel_aspects_match(core: &ParkedFlatCore) -> bool {
+fn pixel_aspects_match(core: &ParkedHeader, slots: &[SlotId], tree: &types::TreeState) -> bool {
     !core.has_pixel_aspect
-        || core.nodes.iter().all(|pnode| {
+        || slots.iter().all(|&slot| {
+            let pnode = tree.parked_node(slot.0 as usize);
             pnode.cold.get().and_then(|c| c.pixel_aspect).is_none_or(|r| {
                 pnode
                     .vis
@@ -22,38 +23,56 @@ fn pixel_aspects_match(core: &ParkedFlatCore) -> bool {
 
 /// Checks whether `parked` can take the zero-probe fast path (all parked `(path, id)` pairs are
 /// still resident in `tree.path_ids` and unused this commit) or falls back to per-node `path_ids`
-/// verification. Returns `None` if any slot is no longer parked or is already alive in `tree`.
+/// verification, populating `slot_buf` in DFS pre-order. Returns `None` if any slot is no longer
+/// parked or is already alive as a non-matching node in `tree`.
 fn validate_parked_ids(
     parked: &ParkedFlatSubtree,
     taffy: &LayoutEngine,
     tree: &types::TreeState,
+    slot_buf: &mut Vec<SlotId>,
 ) -> Option<bool> {
     let core = &parked.core;
-    if core.nodes.is_empty() || core.nodes.len() != parked.slots.len() {
+    let expected = core.node_count as usize;
+    if expected == 0
+        || parked.roots.is_empty()
+        || parked.roots.len() != core.root_count as usize
+        || !tree.collect_parked_slots(&parked.roots, expected, slot_buf)
+        || slot_buf.len() != expected
+    {
         return None;
     }
+    let root0 = tree.parked_node(slot_buf[0].0 as usize);
     let fast_ids = parked.path_ids_resident
-        && core.nodes[0].id != NodeId(0)
-        && tree.path_ids.get(core.nodes[0].path.as_str()).copied() == Some(core.nodes[0].id);
-    let slot_free_or_same_exit = |slot: SlotId, id: NodeId| {
-        let s = slot.0 as usize;
+        && root0.id != NodeId(0)
+        && tree.path_ids.get(root0.path.as_str()).copied() == Some(root0.id);
+    let slot_free_or_same_exit = |s: usize, id: NodeId| {
         !tree.is_alive(s) || (tree.is_exiting(s) && tree.node(s).id == id)
     };
     if fast_ids {
-        for (pnode, &slot) in core.nodes.iter().zip(parked.slots.iter()) {
+        for &slot in slot_buf.iter() {
+            let s = slot.0 as usize;
+            if !tree.is_parked(s) {
+                return None;
+            }
+            let pnode = tree.parked_node(s);
             if pnode.id == NodeId(0)
                 || !taffy.is_slot_parked(pnode.id.0, slot)
-                || !slot_free_or_same_exit(slot, pnode.id)
+                || !slot_free_or_same_exit(s, pnode.id)
             {
                 return None;
             }
         }
         Some(true)
     } else {
-        for (pnode, &slot) in core.nodes.iter().zip(parked.slots.iter()) {
+        for &slot in slot_buf.iter() {
+            let s = slot.0 as usize;
+            if !tree.is_parked(s) {
+                return None;
+            }
+            let pnode = tree.parked_node(s);
             if pnode.id == NodeId(0)
                 || !taffy.is_slot_parked(pnode.id.0, slot)
-                || !slot_free_or_same_exit(slot, pnode.id)
+                || !slot_free_or_same_exit(s, pnode.id)
             {
                 return None;
             }
@@ -72,6 +91,7 @@ fn validate_parked_ids(
 #[allow(clippy::too_many_arguments)]
 fn splice_parked_nodes(
     parked: &ParkedFlatSubtree,
+    slots: &[SlotId],
     fast_ids: bool,
     parent: Option<types::NodeSlot>,
     root_vm: bool,
@@ -82,117 +102,24 @@ fn splice_parked_nodes(
     ctx: &mut MemoFlattenCtx<'_>,
 ) -> SlotId {
     let core = &parked.core;
-    let mut max_slot = 0usize;
-    for &slot in parked.slots.iter() {
-        max_slot = max_slot.max(slot.0 as usize);
-    }
-    tree.ensure_slot_len(max_slot + 1);
-    delta.unparked.reserve(parked.slots.len());
+    let node_count = core.node_count as usize;
+    debug_assert_eq!(slots.len(), node_count);
 
-    let (mut mi, mut hi, mut li) = (0usize, 0usize, 0usize);
-    for (k, (pnode, &slot)) in core.nodes.iter().zip(parked.slots.iter()).enumerate() {
-        let path = if fast_ids {
-            debug_assert_eq!(
-                tree.path_ids.get(pnode.path.as_str()).copied(),
-                Some(pnode.id),
-                "fast parked splice requires resident path_ids mapping"
-            );
-            pnode.path.clone()
-        } else {
-            match tree.path_ids.get_key_value(pnode.path.as_str()) {
-                Some((existing, &id)) => {
-                    debug_assert_eq!(id, pnode.id);
-                    existing.clone()
-                }
-                None => {
-                    tree.path_ids.insert(pnode.path.clone(), pnode.id);
-                    pnode.path.clone()
-                }
-            }
-        };
-        let s = slot.0 as usize;
-        let mut n = pnode.clone();
-        n.id = pnode.id;
-        n.path = path;
-        n.taffy = slot;
-        let keep_epoch = fast_ids
-            && pnode.epoch != 0
-            && n.input.is_none()
-            && !n.is_secure()
-            && !n.has_table_overflow()
-            && n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()).is_none();
-        if !keep_epoch {
-            n.epoch = crate::runtime::paint::state::next_epoch();
-        }
-        n.flags.set(types::NodeFlags::REBUILT, true);
-        n.flags.set(types::NodeFlags::REPAINTED, true);
-        n.set_virtual_mount(pnode.parent().is_none() && root_vm);
-
-        let ku = k as u32;
-        while let Some(&(mk, spring)) = core.motions.get(mi) {
-            if mk == ku {
-                tree.tables.set_node_motion(&mut n, spring);
-                mi += 1;
-            } else {
-                break;
-            }
-        }
-        while let Some(&(hk, hw)) = core.hover_withins.get(hi) {
-            if hk == ku {
-                tree.tables.set_node_hover_within(&mut n, Some(hw));
-                hi += 1;
-            } else {
-                break;
-            }
-        }
-        while let Some(&(lk, lang)) = core.langs.get(li) {
-            if lk == ku {
-                tree.tables.set_node_lang(&mut n, Some(lang));
-                li += 1;
-            } else {
-                break;
-            }
-        }
-
-        let new_parent = match pnode.parent() {
-            None => parent,
-            Some(rp) => Some(parked.slots[rp].0 as usize),
-        };
-        if tree.is_exiting(s) {
-            tree.revive_exiting_slot(s, undo);
-            tree.detach_slot(s, undo, delta);
-            n.set_parent(new_parent);
-            tree.update_slot(s, n, undo, delta);
-        } else {
-            tree.insert_slot(s, n, new_parent, undo, delta);
-        }
-        if pnode.parent().is_some()
-            && let Some(p) = new_parent
-        {
-            tree.attach_child_tail(p, s, undo, delta);
-        }
-        delta.unparked.push(s);
-    }
-    debug_assert_eq!(mi, core.motions.len());
-    debug_assert_eq!(hi, core.hover_withins.len());
-    debug_assert_eq!(li, core.langs.len());
-
-    taffy.unpark_slots_identity(&parked.slots);
-    ctx.reused_count += core.nodes.len();
+    tree.unpark_slots(parked.roots.as_slice(), slots, fast_ids, parent, root_vm, undo, delta);
+    taffy.unpark_slots_identity(slots);
+    ctx.reused_count += node_count;
 
     let mut outer_sibling_roots = rune_core::SmallVec::new();
     if matches!(core.key, ParkedKey::Sibling(_)) {
-        for (k, pnode) in core.nodes.iter().enumerate() {
-            if pnode.parent().is_none() {
-                outer_sibling_roots.push(parked.slots[k].0 as types::NodeSlot);
-            }
+        for &r in parked.roots.iter() {
+            outer_sibling_roots.push(r.0 as types::NodeSlot);
         }
     }
     ctx.pending.push(PendingFlat {
         target: core.key.flat_target(),
-        root_slot: parked.slots[0].0 as types::NodeSlot,
+        root_slot: parked.roots[0].0 as types::NodeSlot,
         sibling_roots: outer_sibling_roots,
-        node_count: core.nodes.len(),
+        node_count,
         inherited: core.inherited,
         hover_within: core.hover_within,
     });
@@ -202,15 +129,15 @@ fn splice_parked_nodes(
         let Some(end) = start.checked_add(len) else {
             continue;
         };
-        if len == 0 || end > parked.slots.len() {
+        if len == 0 || end > slots.len() {
             continue;
         }
         let mut sibling_roots = rune_core::SmallVec::new();
         if matches!(nf.target, FlatTarget::Sibling(_)) {
-            let sib_parent = core.nodes[start].parent();
-            for k in start..end {
-                if core.nodes[k].parent() == sib_parent {
-                    sibling_roots.push(parked.slots[k].0 as types::NodeSlot);
+            let sib_parent = tree.node(slots[start].0 as usize).parent();
+            for &sl in &slots[start..end] {
+                if tree.node(sl.0 as usize).parent() == sib_parent {
+                    sibling_roots.push(sl.0 as types::NodeSlot);
                 }
             }
             if sibling_roots.is_empty() {
@@ -219,14 +146,14 @@ fn splice_parked_nodes(
         }
         ctx.pending.push(PendingFlat {
             target: nf.target,
-            root_slot: parked.slots[start].0 as types::NodeSlot,
+            root_slot: slots[start].0 as types::NodeSlot,
             sibling_roots,
             node_count: len,
             inherited: nf.inherited,
             hover_within: nf.hover_within,
         });
     }
-    parked.slots[0]
+    parked.roots[0]
 }
 
 /// Attempts a warm remount splice for a `Built` memo from [`ParkedSubtrees`] when it was not in
@@ -262,29 +189,38 @@ fn splice_parked_nodes(
     }
     let parked = deck.get(ParkedKey::Memo(built.id))?;
     let core = &parked.core;
+    let &first_root = parked.roots.first()?;
     if (has_virtual && core.virtuals.is_empty())
         || core.inherited != inherited
         || core.hover_within != hover_within
         || core.text_epoch != text_epoch
         || core.scale_bits != inherited.scale_bits
-        || el.key.as_deref() != core.nodes[0].key.as_deref()
+        || !tree.is_parked(first_root.0 as usize)
+    {
+        return None;
+    }
+    let root_node = tree.parked_node(first_root.0 as usize);
+    if el.key.as_deref() != root_node.key.as_deref()
         || !super::super::path_matches(
-            core.nodes[0].path.as_str(),
+            root_node.path.as_str(),
             parent_path,
             el.key.as_deref(),
             index,
         )
-        || !pixel_aspects_match(core)
     {
         return None;
     }
-    let fast_ids = validate_parked_ids(parked, taffy, tree)?;
-    if sx_expect.is_some_and(|exp| !exp.matches(taffy.style(parked.slots[0]))) {
+    let mut slot_buf = deck.slot_buf.borrow_mut();
+    let fast_ids = validate_parked_ids(parked, taffy, tree, &mut slot_buf)?;
+    if !pixel_aspects_match(core, &slot_buf, tree)
+        || sx_expect.is_some_and(|exp| !exp.matches(taffy.style(first_root)))
+    {
         return None;
     }
     let root_vm = el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT);
-    let root_slot =
-        splice_parked_nodes(parked, fast_ids, parent, root_vm, taffy, tree, delta, undo, ctx);
+    let root_slot = splice_parked_nodes(
+        parked, &slot_buf, fast_ids, parent, root_vm, taffy, tree, delta, undo, ctx,
+    );
     deck.note_spliced(core.key);
     #[cfg(any(test, feature = "test-helpers"))]
     deck.splices.set(deck.splices.get() + 1);
@@ -319,29 +255,38 @@ fn splice_parked_nodes(
     }
     let parked = deck.get(ParkedKey::List(list_id))?;
     let core = &parked.core;
+    let &first_root = parked.roots.first()?;
     if core.virtuals.is_empty()
         || core.inherited != inherited
         || core.hover_within != hover_within
         || core.text_epoch != text_epoch
         || core.scale_bits != inherited.scale_bits
-        || el.key.as_deref() != core.nodes[0].key.as_deref()
+        || !tree.is_parked(first_root.0 as usize)
+    {
+        return None;
+    }
+    let root_node = tree.parked_node(first_root.0 as usize);
+    if el.key.as_deref() != root_node.key.as_deref()
         || !super::super::path_matches(
-            core.nodes[0].path.as_str(),
+            root_node.path.as_str(),
             parent_path,
             el.key.as_deref(),
             index,
         )
-        || !pixel_aspects_match(core)
     {
         return None;
     }
-    let fast_ids = validate_parked_ids(parked, taffy, tree)?;
-    if sx_expect.is_some_and(|exp| !exp.matches(taffy.style(parked.slots[0]))) {
+    let mut slot_buf = deck.slot_buf.borrow_mut();
+    let fast_ids = validate_parked_ids(parked, taffy, tree, &mut slot_buf)?;
+    if !pixel_aspects_match(core, &slot_buf, tree)
+        || sx_expect.is_some_and(|exp| !exp.matches(taffy.style(first_root)))
+    {
         return None;
     }
     let root_vm = el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT);
-    let root_slot =
-        splice_parked_nodes(parked, fast_ids, parent, root_vm, taffy, tree, delta, undo, ctx);
+    let root_slot = splice_parked_nodes(
+        parked, &slot_buf, fast_ids, parent, root_vm, taffy, tree, delta, undo, ctx,
+    );
     deck.note_spliced(core.key);
     #[cfg(any(test, feature = "test-helpers"))]
     deck.splices.set(deck.splices.get() + 1);
@@ -383,37 +328,38 @@ fn splice_parked_nodes(
         || core.hover_within != hover_within
         || core.text_epoch != text_epoch
         || core.scale_bits != inherited.scale_bits
-        || !pixel_aspects_match(core)
+        || parked.roots.len() != children_slice.len()
     {
         return false;
     }
-    let Some(fast_ids) = validate_parked_ids(parked, taffy, tree) else {
-        return false;
-    };
-    let mut found_roots = 0usize;
-    for pnode in core.nodes.iter() {
-        if pnode.parent().is_none() {
-            let Some(child_el) = children_slice.get(found_roots) else {
-                return false;
-            };
-            if child_el.key.as_deref() != pnode.key.as_deref()
-                || !super::super::path_matches(
-                    pnode.path.as_str(),
-                    parent_path,
-                    child_el.key.as_deref(),
-                    first_child_idx + found_roots,
-                )
-            {
-                return false;
-            }
-            found_roots += 1;
+    for (ri, &r) in parked.roots.iter().enumerate() {
+        let rs = r.0 as usize;
+        if !tree.is_parked(rs) {
+            return false;
+        }
+        let pnode = tree.parked_node(rs);
+        let child_el = &children_slice[ri];
+        if child_el.key.as_deref() != pnode.key.as_deref()
+            || !super::super::path_matches(
+                pnode.path.as_str(),
+                parent_path,
+                child_el.key.as_deref(),
+                first_child_idx + ri,
+            )
+        {
+            return false;
         }
     }
-    if found_roots != children_slice.len() {
+    let mut slot_buf = deck.slot_buf.borrow_mut();
+    let Some(fast_ids) = validate_parked_ids(parked, taffy, tree, &mut slot_buf) else {
+        return false;
+    };
+    if !pixel_aspects_match(core, &slot_buf, tree) {
         return false;
     }
     let _ = splice_parked_nodes(
         parked,
+        &slot_buf,
         fast_ids,
         Some(parent),
         false,
@@ -423,19 +369,14 @@ fn splice_parked_nodes(
         undo,
         ctx,
     );
-    let mut root_idx = 0usize;
-    for (k, pnode) in core.nodes.iter().enumerate() {
-        if pnode.parent().is_none() {
-            let slot = parked.slots[k];
-            let node = tree.node_mut(slot.0 as usize);
-            node.set_virtual_mount(
-                children_slice[root_idx]
-                    .flags
-                    .has(crate::el::ElFlags::VIRTUAL_MOUNT),
-            );
-            taffy.push_child(slot);
-            root_idx += 1;
-        }
+    for (root_idx, &slot) in parked.roots.iter().enumerate() {
+        let node = tree.node_mut(slot.0 as usize);
+        node.set_virtual_mount(
+            children_slice[root_idx]
+                .flags
+                .has(crate::el::ElFlags::VIRTUAL_MOUNT),
+        );
+        taffy.push_child(slot);
     }
     deck.note_spliced(core.key);
     #[cfg(any(test, feature = "test-helpers"))]

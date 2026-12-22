@@ -473,15 +473,11 @@ fn cold_layout_seen_trim_unused_rest_and_clear_memo_evict_as_specified() {
         .stamp_pending_cold(stamped_s + 10.0);
 
     // Just below COLD_MAX_AGE_SECS: stays warm.
-    rt.core_mut()
-        .commit
-        .trim_unused(stamped_s + MemoCache::COLD_MAX_AGE_SECS - 0.001);
+    { let core = rt.core_mut(); core.commit.trim_unused(stamped_s + MemoCache::COLD_MAX_AGE_SECS - 0.001, &mut core.tree); }
     assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 1);
 
     // At COLD_MAX_AGE_SECS: cold entry expires while live `panel-b` stays intact.
-    rt.core_mut()
-        .commit
-        .trim_unused(stamped_s + MemoCache::COLD_MAX_AGE_SECS);
+    { let core = rt.core_mut(); core.commit.trim_unused(stamped_s + MemoCache::COLD_MAX_AGE_SECS, &mut core.tree); }
     assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 0);
     assert_eq!(
         super::seen_rect(&rt.core().commit.layout_seen.rects, "panel-b"),
@@ -499,7 +495,7 @@ fn cold_layout_seen_trim_unused_rest_and_clear_memo_evict_as_specified() {
 
     // Verify `CommitState::rest()` flushes cold entries while keeping live `panel-a`.
     assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 1);
-    rt.core_mut().commit.rest();
+    { let core = rt.core_mut(); core.commit.rest(&mut core.tree); }
     assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 0);
     assert_eq!(
         super::seen_rect(&rt.core().commit.layout_seen.rects, "panel-a"),
@@ -513,7 +509,7 @@ fn cold_layout_seen_trim_unused_rest_and_clear_memo_evict_as_specified() {
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 1);
-    rt.core_mut().commit.clear_memo();
+    { let core = rt.core_mut(); core.commit.clear_memo(&mut core.tree); }
     assert_eq!(rt.core().commit.layout_seen.cold_rect_count(), 0);
 }
 #[test]

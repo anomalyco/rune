@@ -134,7 +134,7 @@ impl MemoReuseCache {
         }
         self.parked.clear_pending_targets();
         let Some(mut pending) = pending else {
-            self.parked.clear_live_cores();
+            self.parked.clear_live_headers();
             return;
         };
 
@@ -239,6 +239,8 @@ impl MemoReuseCache {
         is_rebuild: bool,
         now_s: f64,
         taffy: &mut LayoutEngine,
+        tree: &mut types::TreeState,
+        overwritten_parked: &[(types::NodeSlot, Node, types::SlotTopo)],
     ) {
         self.park_staging_commit = None;
         self.parked.remove_live(
@@ -247,21 +249,26 @@ impl MemoReuseCache {
             &self.flattened_lists,
             &self.flattened_siblings,
             taffy,
+            tree,
+            overwritten_parked,
         );
-        if taffy.take_adopted_parked() {
-            self.parked.evict_invalid_slots(taffy);
+        if taffy.take_adopted_parked() || !overwritten_parked.is_empty() {
+            self.parked.evict_invalid_slots(taffy, tree, overwritten_parked);
         }
         if is_rebuild && !self.park_staging.is_empty() {
             for entry in self.park_staging.drain(..) {
-                self.parked.park(entry, taffy);
+                self.parked.park(entry, taffy, tree, overwritten_parked);
             }
             self.parked.stamp_pending(now_s);
         } else {
             for entry in self.park_staging.drain(..) {
-                taffy.release_staged_park_slots(entry.id_slot_pairs());
+                self.parked.release_staged(entry, taffy, tree, overwritten_parked);
             }
         }
         debug_assert_eq!(taffy.staged_parked_count(), 0);
         debug_assert_eq!(taffy.parked_count(), self.parked.total_nodes);
+        debug_assert_eq!(tree.parked_count(), self.parked.total_nodes);
+        #[cfg(debug_assertions)]
+        tree.debug_verify_parked_topo();
     }
 }

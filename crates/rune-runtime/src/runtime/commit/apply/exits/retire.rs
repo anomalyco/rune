@@ -304,6 +304,7 @@ enum RetireAction {
     Drop {
         oi: usize,
         was_removed: bool,
+        was_parked: bool,
         undo_ref: UndoRef,
         park: bool,
         retire_text_only: bool,
@@ -312,6 +313,7 @@ enum RetireAction {
         oi: usize,
         id: NodeId,
         was_removed: bool,
+        was_parked: bool,
         undo_ref: UndoRef,
         need_reinsert: bool,
         surviving_parent: Option<usize>,
@@ -410,20 +412,24 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
 ) {
     reinsert.clear();
     scratch.exit_live_slots.clear();
-    if delta.removed.is_empty() && !tree.has_exiting() {
+    if delta.removed.is_empty() && delta.parked.is_empty() && !tree.has_exiting() {
         tree.exit_slots.clear();
         tree.exiting_boxes.clear();
         return;
     }
 
     let old_scratch = std::mem::take(&mut scratch.old_tree);
-    let mut actions: Vec<RetireAction> = Vec::with_capacity(delta.removed.len() + tree.exiting_count());
+    let mut actions: Vec<RetireAction> =
+        Vec::with_capacity(delta.removed.len() + delta.parked.len() + tree.exiting_count());
     let text_epoch = text.text_epoch();
 
     // Phase 1: inspect pre-commit state under `OldTreeView` without mutating `tree` or `undo`.
     {
         let old = tree.old_tree_view(&old_scratch, undo);
-        let mut removed_sorted: Vec<usize> = delta.removed.clone();
+        let mut removed_sorted: Vec<usize> =
+            Vec::with_capacity(delta.removed.len() + delta.parked.len());
+        removed_sorted.extend_from_slice(&delta.removed);
+        removed_sorted.extend_from_slice(&delta.parked);
         if removed_sorted.len() > 1 {
             removed_sorted.sort_unstable();
             removed_sorted.dedup();
@@ -516,7 +522,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
             HashSet::default()
         };
         let undo_entries = undo.updated_nodes.len().saturating_add(undo.removed.len());
-        let undo_map = (removed_sorted.len().saturating_mul(undo_entries) > 4096)
+        let undo_map = (delta.removed.len().saturating_mul(undo_entries) > 4096)
             .then(|| build_undo_ref_map(undo));
         let mut pending_exiting: HashMap<NodeId, usize> = HashMap::default();
         let mut dropped_exiting: HashSet<NodeId> = HashSet::default();
@@ -525,7 +531,8 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
 
         for &(oi, was_removed) in &ordered {
             let Some(old_n) = old.old_node(oi) else { continue };
-            let undo_ref = if was_removed {
+            let was_parked = was_removed && !tree.is_alive(oi) && tree.is_parked(oi);
+            let undo_ref = if was_removed && !was_parked {
                 find_undo_ref(undo, &undo_map, oi)
             } else {
                 UndoRef::None
@@ -534,6 +541,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                 actions.push(RetireAction::Drop {
                     oi,
                     was_removed,
+                    was_parked,
                     undo_ref,
                     park: false,
                     retire_text_only: true,
@@ -552,7 +560,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                 if !was_removed {
                     dropped_exiting.insert(old_n.id);
                 }
-                actions.push(RetireAction::Drop { oi, was_removed, undo_ref, park, retire_text_only: false });
+                actions.push(RetireAction::Drop { oi, was_removed, was_parked, undo_ref, park, retire_text_only: false });
                 continue;
             }
             let parent_remained_present = old_parent_id
@@ -581,7 +589,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                     if !was_removed {
                         dropped_exiting.insert(old_n.id);
                     }
-                    actions.push(RetireAction::Drop { oi, was_removed, undo_ref, park: false, retire_text_only: false });
+                    actions.push(RetireAction::Drop { oi, was_removed, was_parked, undo_ref, park: false, retire_text_only: false });
                     continue;
                 }
                 if let Some(vis) = parent_node.map(|p| &p.vis)
@@ -598,7 +606,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                     if !was_removed {
                         dropped_exiting.insert(old_n.id);
                     }
-                    actions.push(RetireAction::Drop { oi, was_removed, undo_ref, park: false, retire_text_only: false });
+                    actions.push(RetireAction::Drop { oi, was_removed, was_parked, undo_ref, park: false, retire_text_only: false });
                     continue;
                 }
                 if let Some(plan) = collapses.get(&oi).copied() {
@@ -612,7 +620,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                 if !was_removed {
                     dropped_exiting.insert(old_n.id);
                 }
-                actions.push(RetireAction::Drop { oi, was_removed, undo_ref, park: false, retire_text_only: false });
+                actions.push(RetireAction::Drop { oi, was_removed, was_parked, undo_ref, park: false, retire_text_only: false });
                 continue;
             }
             let surviving_parent = old_parent_id.and_then(|pid| {
@@ -640,6 +648,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                 oi,
                 id: old_n.id,
                 was_removed,
+                was_parked,
                 undo_ref,
                 need_reinsert,
                 surviving_parent,
@@ -655,7 +664,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
         || !hover_delays.is_empty()
         || link_hover_id.is_some()
         || text_hover_id.is_some();
-    let mut drop_unmounted = |mut old: Node, park: bool, text: &mut TextSystem| {
+    let drop_unmounted = |mut old: Node, park: bool, text: &mut TextSystem, retreating_shadows: &mut HashMap<NodeId, Vec<crate::runtime::motion::tracks::RetreatingShadow>>, pruned: &mut Vec<Node>| {
         if let Some(tl) = old.take_text_layout() {
             if park && matches!(tl, TextLayout::Single(_) | TextLayout::Columns(_)) {
                 text.park_culled_layout(tl);
@@ -673,15 +682,53 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
     let mut need_compact_exiting = false;
     for action in actions {
         match action {
-            RetireAction::Drop { oi, was_removed, undo_ref, park, retire_text_only } => {
-                if was_removed {
+            RetireAction::Drop { oi, was_removed, was_parked, undo_ref, park, retire_text_only } => {
+                if was_removed && was_parked {
+                    let (id, tl_opt, should_prune_hover) = {
+                        let n = &mut tree.slots_slice_mut()[oi];
+                        let id = n.id;
+                        let tl_opt = if n.has_text() {
+                            if crate::runtime::commit::memo_reuse::parked::text_layout_invalidates_epoch(n) {
+                                n.epoch = 0;
+                            }
+                            n.take_text_layout()
+                        } else {
+                            None
+                        };
+                        let hover = !retire_text_only
+                            && has_hover_prune
+                            && (link_hover_id == Some(id)
+                                || text_hover_id == Some(id)
+                                || hover_within.iter().any(|p| *p == n.path)
+                                || hover_delays.paths().any(|p| p == n.path.as_str()));
+                        (id, tl_opt, hover)
+                    };
+                    if let Some(tl) = tl_opt {
+                        if !retire_text_only
+                            && park
+                            && matches!(tl, TextLayout::Single(_) | TextLayout::Columns(_))
+                        {
+                            text.park_culled_layout(tl);
+                        } else {
+                            text.retire_text_layout(tl);
+                        }
+                    }
+                    if !retire_text_only {
+                        if !retreating_shadows.is_empty() {
+                            remove_retreating_shadow_cold(retreating_shadows, id);
+                        }
+                        if should_prune_hover {
+                            pruned.push(tree.slots_slice()[oi].clone());
+                        }
+                    }
+                } else if was_removed {
                     let mut old = take_undo_node(undo, undo_ref);
                     if retire_text_only {
                         if let Some(tl) = old.take_text_layout() {
                             text.retire_text_layout(tl);
                         }
                     } else {
-                        drop_unmounted(old, park, text);
+                        drop_unmounted(old, park, text, retreating_shadows, pruned);
                     }
                 } else if tree.is_alive(oi) {
                     let old = tree.free_slot(oi);
@@ -689,13 +736,14 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                     delta.removed.push(oi);
                     taffy.release_exiting_slots(std::iter::once((old.id.0, rune_layout::SlotId(oi as u32))));
                     need_compact_exiting = true;
-                    drop_unmounted(old, park, text);
+                    drop_unmounted(old, park, text, retreating_shadows, pruned);
                 }
             }
             RetireAction::Keep {
                 oi,
                 id,
                 was_removed,
+                was_parked,
                 undo_ref,
                 need_reinsert,
                 surviving_parent,
@@ -719,7 +767,18 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                     }
                 } else {
                     let mut old = if was_removed {
-                        take_undo_node(undo, undo_ref)
+                        if was_parked {
+                            let n = &mut tree.slots_slice_mut()[oi];
+                            let cloned = n.clone();
+                            if let Some(tl) =
+                                crate::runtime::commit::memo_reuse::parked::strip_parked_node_in_place(n)
+                            {
+                                text.retire_text_layout(tl);
+                            }
+                            cloned
+                        } else {
+                            take_undo_node(undo, undo_ref)
+                        }
                     } else {
                         let n = tree.free_slot(oi);
                         tree.node_index.remove(&n.id);
