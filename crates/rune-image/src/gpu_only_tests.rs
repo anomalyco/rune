@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -516,31 +517,47 @@ fn finish_reload_restores_pixels_before_exposing_decoded_bytes() {
 
     // Hold the frame lock on this thread and probe `decoded_bytes()` from a separate thread so we
     // observe any early publish without breaking the `current -> frame` lock order.
-    let guard = img.pixels().hold_frame();
+    let frame_guard = img.pixels().hold_frame();
     let (started_tx, started_rx) = mpsc::channel();
     let reload_thread = std::thread::spawn(move || {
         started_tx.send(()).unwrap();
         handle.finish_reload(reloaded);
     });
-    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let started = started_rx.recv_timeout(Duration::from_secs(5));
 
+    let stop = Arc::new(AtomicBool::new(false));
+    let probe_stop = Arc::clone(&stop);
     let probe = img.clone();
     let (bytes_tx, bytes_rx) = mpsc::channel();
-    let probe_thread = std::thread::spawn(move || loop {
-        let bytes = probe.decoded_bytes();
-        if bytes > 0 {
-            let _ = bytes_tx.send(bytes);
-            return;
+    let probe_thread = std::thread::spawn(move || {
+        while !probe_stop.load(Ordering::Acquire) {
+            let bytes = probe.decoded_bytes();
+            if bytes > 0 {
+                bytes_tx.send(bytes).unwrap();
+                return;
+            }
+            std::thread::yield_now();
         }
-        std::thread::yield_now();
     });
 
-    let early = bytes_rx.recv_timeout(Duration::from_millis(50));
-    drop(guard);
-    reload_thread.join().unwrap();
-    let observed = bytes_rx.recv_timeout(Duration::from_secs(5));
+    let early = if started.is_ok() {
+        bytes_rx.recv_timeout(Duration::from_millis(50))
+    } else {
+        Err(mpsc::RecvTimeoutError::Timeout)
+    };
+    drop(frame_guard);
+    let reload_res = reload_thread.join();
+    let observed = if early.is_ok() {
+        early
+    } else {
+        bytes_rx.recv_timeout(Duration::from_secs(5))
+    };
+    stop.store(true, Ordering::Release);
     probe_thread.join().unwrap();
+    drop(bytes_rx);
 
+    started.expect("reload thread started");
+    reload_res.expect("reload thread finished");
     assert!(
         matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
         "decoded_bytes() became {early:?} before Pixels::frame was restored"
