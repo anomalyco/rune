@@ -229,15 +229,36 @@ fn composite_or_spawn_pattern<'a>(
             let premul = premul_rgba(col[0], col[1], col[2], col[3]);
             let data = pm.data_mut();
             if premul[3] == 255 {
+                let mut solid32 = [0u8; 32];
+                for px in solid32.as_chunks_mut::<4>().0 {
+                    *px = premul;
+                }
                 for y in y0_u..y1_u {
                     let row = y * w_usize;
                     let src_row = (y - y0_u) * mask_stride;
-                    for (dst, &cov) in data[(row + x0_u) * 4..(row + x1_u) * 4]
-                        .chunks_exact_mut(4)
-                        .zip(&mask[src_row..src_row + sub_w])
-                    {
+                    let (dst_chunks, dst_rem) =
+                        data[(row + x0_u) * 4..(row + x1_u) * 4].as_chunks_mut::<32>();
+                    let (mask_chunks, mask_rem) = mask[src_row..src_row + sub_w].as_chunks::<8>();
+                    for (dst32, m8) in dst_chunks.iter_mut().zip(mask_chunks) {
+                        let word = u64::from_ne_bytes(*m8);
+                        if word == 0 {
+                            continue;
+                        }
+                        if word == u64::MAX {
+                            dst32.copy_from_slice(&solid32);
+                            continue;
+                        }
+                        for (dst, &cov) in dst32.as_chunks_mut::<4>().0.iter_mut().zip(m8) {
+                            if cov == 255 {
+                                *dst = premul;
+                            } else if cov != 0 {
+                                src_over_pixel(dst, scale_premul(premul, cov));
+                            }
+                        }
+                    }
+                    for (dst, &cov) in dst_rem.as_chunks_mut::<4>().0.iter_mut().zip(mask_rem) {
                         if cov == 255 {
-                            dst.copy_from_slice(&premul);
+                            *dst = premul;
                         } else if cov != 0 {
                             src_over_pixel(dst, scale_premul(premul, cov));
                         }
@@ -247,12 +268,39 @@ fn composite_or_spawn_pattern<'a>(
                 for y in y0_u..y1_u {
                     let row = y * w_usize;
                     let src_row = (y - y0_u) * mask_stride;
-                    for (dst, &cov) in data[(row + x0_u) * 4..(row + x1_u) * 4]
-                        .chunks_exact_mut(4)
-                        .zip(&mask[src_row..src_row + sub_w])
-                    {
+                    let (dst_chunks, dst_rem) =
+                        data[(row + x0_u) * 4..(row + x1_u) * 4].as_chunks_mut::<32>();
+                    let (mask_chunks, mask_rem) = mask[src_row..src_row + sub_w].as_chunks::<8>();
+                    for (dst32, m8) in dst_chunks.iter_mut().zip(mask_chunks) {
+                        let word = u64::from_ne_bytes(*m8);
+                        if word == 0 {
+                            continue;
+                        }
+                        if word == u64::MAX {
+                            for dst in dst32.as_chunks_mut::<4>().0 {
+                                src_over_pixel(dst, premul);
+                            }
+                            continue;
+                        }
+                        for (dst, &cov) in dst32.as_chunks_mut::<4>().0.iter_mut().zip(m8) {
+                            if cov != 0 {
+                                let src = if cov == 255 {
+                                    premul
+                                } else {
+                                    scale_premul(premul, cov)
+                                };
+                                src_over_pixel(dst, src);
+                            }
+                        }
+                    }
+                    for (dst, &cov) in dst_rem.as_chunks_mut::<4>().0.iter_mut().zip(mask_rem) {
                         if cov != 0 {
-                            src_over_pixel(dst, scale_premul(premul, cov));
+                            let src = if cov == 255 {
+                                premul
+                            } else {
+                                scale_premul(premul, cov)
+                            };
+                            src_over_pixel(dst, src);
                         }
                     }
                 }
@@ -369,18 +417,46 @@ pub(super) fn composite_pattern_mask(
         return;
     }
     let w_usize = w as usize;
+    let (x0_u, x1_u) = (x0 as usize, x1 as usize);
+    let sub_w = x1_u - x0_u;
     let data = pm.data_mut();
     for y in y0..y1 {
         let pm_row = (y as usize) * w_usize;
         let sub_row = (y - y0) as usize * raw_sub_w;
-        for x in x0..x1 {
-            let cov = mask[sub_row + (x - x0) as usize];
+        let (dst_chunks, dst_rem) =
+            data[(pm_row + x0_u) * 4..(pm_row + x1_u) * 4].as_chunks_mut::<32>();
+        let (mask_chunks, mask_rem) = mask[sub_row..sub_row + sub_w].as_chunks::<8>();
+        for (chunk_idx, (dst32, m8)) in dst_chunks.iter_mut().zip(mask_chunks).enumerate() {
+            if u64::from_ne_bytes(*m8) == 0 {
+                continue;
+            }
+            let base_x = x0 + (chunk_idx as u32) * 8;
+            for (lane, (dst, &cov)) in dst32.as_chunks_mut::<4>().0.iter_mut().zip(m8).enumerate()
+            {
+                if cov == 0 {
+                    continue;
+                }
+                let sp = scale_premul(sampler.sample(base_x + lane as u32, y), cov);
+                src_over_pixel(dst, sp);
+            }
+        }
+        let tail_x = x0 + (mask_chunks.len() as u32) * 8;
+        for (lane, (dst, &cov)) in dst_rem
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(mask_rem)
+            .enumerate()
+        {
             if cov == 0 {
                 continue;
             }
-            let sp = scale_premul(sampler.sample(x, y), cov);
-            let idx = (pm_row + x as usize) * 4;
-            src_over_pixel(&mut data[idx..idx + 4], sp);
+            let sp = scale_premul(sampler.sample(tail_x + lane as u32, y), cov);
+            src_over_pixel(dst, sp);
         }
     }
 }
+
+#[cfg(test)]
+#[path = "paint_mask_tests.rs"]
+mod paint_mask_tests;
