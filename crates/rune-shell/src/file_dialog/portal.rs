@@ -617,15 +617,23 @@ mod tests {
         Disconnect,
     }
 
-    fn read_sasl_line(stream: &mut std::os::unix::net::UnixStream) -> String {
-        use std::io::Read;
+    fn read_sasl_line(stream: &mut std::os::unix::net::UnixStream) -> Option<String> {
+        use std::io::{ErrorKind, Read};
         let mut buf = Vec::new();
         let mut byte = [0u8; 1];
         loop {
-            stream.read_exact(&mut byte).unwrap();
+            if let Err(err) = stream.read_exact(&mut byte) {
+                if matches!(
+                    err.kind(),
+                    ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+                ) {
+                    return None;
+                }
+                panic!("read SASL line: {err}");
+            }
             buf.push(byte[0]);
             if byte[0] == b'\n' {
-                return String::from_utf8(buf).unwrap();
+                return Some(String::from_utf8(buf).unwrap());
             }
         }
     }
@@ -657,11 +665,42 @@ mod tests {
         stream.write_all(&msg.to_wire_bytes().unwrap()).is_ok()
     }
 
+    struct FakePortalServer {
+        sock_path: PathBuf,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakePortalServer {
+        fn shutdown(&mut self, propagate_panic: bool) {
+            use std::os::unix::net::UnixStream;
+            use std::sync::atomic::Ordering;
+
+            self.stop.store(true, Ordering::Release);
+            if self.handle.is_some() {
+                drop(UnixStream::connect(&self.sock_path));
+            }
+            if let Some(handle) = self.handle.take() {
+                if propagate_panic {
+                    handle.join().unwrap();
+                } else {
+                    drop(handle.join());
+                }
+            }
+            drop(std::fs::remove_file(&self.sock_path));
+        }
+    }
+
+    impl Drop for FakePortalServer {
+        fn drop(&mut self) {
+            self.shutdown(false);
+        }
+    }
+
     struct FakePortalBus {
         conn: Connection,
-        sock_path: PathBuf,
         calls: Arc<Mutex<Vec<(String, String)>>>,
-        server: Option<std::thread::JoinHandle<()>>,
+        server: FakePortalServer,
     }
 
     impl FakePortalBus {
@@ -669,7 +708,7 @@ mod tests {
             use rune_dbus::{EncodedBody, Message, ObjectPath};
             use std::io::Write;
             use std::os::unix::net::UnixListener;
-            use std::sync::atomic::{AtomicU64, Ordering};
+            use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
             static NEXT_SOCK: AtomicU64 = AtomicU64::new(1);
             let sock_path = std::env::temp_dir().join(format!(
@@ -679,18 +718,52 @@ mod tests {
             ));
             drop(std::fs::remove_file(&sock_path));
             let listener = UnixListener::bind(&sock_path).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut server = FakePortalServer {
+                sock_path: sock_path.clone(),
+                stop: Arc::clone(&stop),
+                handle: None,
+            };
+            listener.set_nonblocking(true).unwrap();
             let calls = Arc::new(Mutex::new(Vec::new()));
             let recorded = Arc::clone(&calls);
 
-            let server = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
+            server.handle = Some(std::thread::spawn(move || {
+                let deadline = rune_core::time::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            if rune_core::time::now() >= deadline {
+                                panic!("timed out waiting for fake D-Bus client connection");
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(err) => panic!("accept fake D-Bus client: {err}"),
+                    }
+                };
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                drop(listener);
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                let auth = read_sasl_line(&mut stream);
+                stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                let Some(auth) = read_sasl_line(&mut stream) else { return };
                 assert!(auth.starts_with("\0AUTH EXTERNAL"), "unexpected SASL line: {auth:?}");
-                stream.write_all(b"OK 0123456789abcdef0123456789abcdef\r\n").unwrap();
-                assert_eq!(read_sasl_line(&mut stream), "NEGOTIATE_UNIX_FD\r\n");
-                stream.write_all(b"ERROR unsupported\r\n").unwrap();
-                assert_eq!(read_sasl_line(&mut stream), "BEGIN\r\n");
+                if stream.write_all(b"OK 0123456789abcdef0123456789abcdef\r\n").is_err() {
+                    return;
+                }
+                let Some(neg) = read_sasl_line(&mut stream) else { return };
+                assert_eq!(neg, "NEGOTIATE_UNIX_FD\r\n");
+                if stream.write_all(b"ERROR unsupported\r\n").is_err() {
+                    return;
+                }
+                let Some(begin) = read_sasl_line(&mut stream) else { return };
+                assert_eq!(begin, "BEGIN\r\n");
 
                 let mut serial = 1u32;
                 let mut take_serial = || {
@@ -698,7 +771,7 @@ mod tests {
                     serial += 1;
                     s
                 };
-                let hello = read_dbus_msg(&mut stream).unwrap();
+                let Some(hello) = read_dbus_msg(&mut stream) else { return };
                 assert_eq!(hello.header.member.as_deref(), Some("Hello"));
                 let hello_reply = Message::method_return_encoded(
                     take_serial(),
@@ -706,7 +779,9 @@ mod tests {
                     None,
                     EncodedBody::encode(&(":1.42",)).unwrap(),
                 );
-                assert!(send_dbus_msg(&mut stream, &hello_reply));
+                if !send_dbus_msg(&mut stream, &hello_reply) {
+                    return;
+                }
 
                 while let Some(req) = read_dbus_msg(&mut stream) {
                     let iface = req.header.interface.clone().unwrap_or_default();
@@ -767,19 +842,16 @@ mod tests {
                         break;
                     }
                 }
-            });
+            }));
 
             let address = format!("unix:path={}", sock_path.to_str().unwrap());
             let conn = Connection::connect_address(&address, Duration::from_secs(5)).unwrap();
-            Self { conn, sock_path, calls, server: Some(server) }
+            Self { conn, calls, server }
         }
 
         fn finish(mut self) -> Vec<(String, String)> {
             self.conn.close();
-            if let Some(handle) = self.server.take() {
-                handle.join().unwrap();
-            }
-            drop(std::fs::remove_file(&self.sock_path));
+            self.server.shutdown(true);
             self.calls.lock().unwrap().clone()
         }
     }
@@ -787,10 +859,7 @@ mod tests {
     impl Drop for FakePortalBus {
         fn drop(&mut self) {
             self.conn.close();
-            if let Some(handle) = self.server.take() {
-                drop(handle.join());
-            }
-            drop(std::fs::remove_file(&self.sock_path));
+            self.server.shutdown(false);
         }
     }
 

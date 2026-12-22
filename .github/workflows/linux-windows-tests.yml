@@ -141,7 +141,7 @@ jobs:
             --config 'profile.test.package.rune-shell.codegen-units=32' \
             --config 'profile.test.package.rune-devtools.codegen-units=32' \
             -p rune --test heap_trim_custom_alloc \
-            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
+            --features rune/speech,rune/keys-overlay,rune/native-file-dialog,rune/test-gpu-counters,rune-gpu/test-gpu-counters
       - name: Run Shard 2a rune integration and stability tests (lavapipe)
         shell: bash
         run: |
@@ -161,7 +161,7 @@ jobs:
             --test runtime_commit --test runtime_paint --test runtime_tests \
             --test shell_desktop --test tooling_devtools --test transcript_reading_virtual_tests \
             --test window_core --test window_host_surface \
-            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
+            --features rune/speech,rune/keys-overlay,rune/native-file-dialog,rune/test-gpu-counters,rune-gpu/test-gpu-counters
 
   linux-rune-core-b:
     name: Linux — Shard 2b (rune-core-suite)
@@ -208,7 +208,7 @@ jobs:
             --config 'profile.test.package.rune-shell.codegen-units=32' \
             --config 'profile.test.package.rune-devtools.codegen-units=32' \
             -p rune --test heap_trim_custom_alloc \
-            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
+            --features rune/speech,rune/keys-overlay,rune/native-file-dialog,rune/test-gpu-counters,rune-gpu/test-gpu-counters
       - name: Run Shard 2b rune unit and integration tests (lavapipe)
         shell: bash
         run: |
@@ -226,7 +226,7 @@ jobs:
             --config 'profile.test.package.rune-shell.codegen-units=32' \
             --config 'profile.test.package.rune-devtools.codegen-units=32' \
             -p rune-runtime -p rune-runtime-paint -p rune-runtime-a11y -p rune-host -p rune-shell -p rune-devtools -p rune --lib \
-            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters || rc=$?
+            --features rune/speech,rune/keys-overlay,rune/native-file-dialog,rune/test-gpu-counters,rune-gpu/test-gpu-counters || rc=$?
           CARGO_BUILD_JOBS=1 cargo nextest run --profile ci --no-fail-fast \
             --config 'profile.test.package.rune.codegen-units=32' \
             --config 'profile.test.package.rune-runtime.codegen-units=32' \
@@ -242,7 +242,7 @@ jobs:
             --test render_suites --test runtime_input \
             --test runtime_misc --test runtime_scroll_sel_web --test stationary_fold_paint_stability \
             --test transcript_wheel_fold_tests \
-            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters || rc=$?
+            --features rune/speech,rune/keys-overlay,rune/native-file-dialog,rune/test-gpu-counters,rune-gpu/test-gpu-counters || rc=$?
           exit "$rc"
 
   linux-kit-and-web-apps:
