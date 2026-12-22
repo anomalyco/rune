@@ -359,8 +359,8 @@ impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::Vi
     scope: RunScope,
     factory: crate::app::WindowFactory,
 ) -> Result<Option<&'static HeadlessRun>, StartError> {
+    let _discard_prewarm = headless::DiscardPrewarmOnExit;
     let headless = enter_headless_scope(scope);
-    crate::render::discard_prewarm();
     let _opened = OpenedGuard::new();
     let script = try_read_script(&args).map_err(StartError::Headless)?;
     let displays = try_desktop(&args, script.as_ref()).map_err(StartError::Headless)?.displays();

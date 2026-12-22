@@ -104,6 +104,36 @@ use super::app::HeadlessApp;
         && !bare_frames_benchmark
 }
 
+/// Whether headless GPU setup may claim the startup prewarm slot instead of building a second
+/// device behind `GPU_INIT`.
+///
+/// Production builds adopt an in-flight or parked prewarm automatically; `test` / `test-hooks`
+/// builds opt in only under `--first-pixels` so unit tests stay isolated on
+/// `SHARED_TEST_HEADLESS_GPU` and do not steal another test's prewarm slot.
+#[doc(hidden)] pub const fn should_adopt_prewarm(first_pixels: bool, is_test_build: bool) -> bool {
+    first_pixels || !is_test_build
+}
+
+/// Whether a GPU claimed from the startup prewarm slot satisfies a headless run's liveness,
+/// feature, backend, policy-epoch, instance-currency, and software-GL requirements.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub const fn prewarmed_gpu_compatible(
+    is_lost: bool,
+    has_features: bool,
+    backend_serves: bool,
+    policy_epoch_matches: bool,
+    instance_current: bool,
+    allow_software_gl: bool,
+    is_software_gl: bool,
+) -> bool {
+    !is_lost
+        && has_features
+        && backend_serves
+        && policy_epoch_matches
+        && instance_current
+        && (allow_software_gl || !is_software_gl)
+}
+
 /// A frame readback's destination and, when `--chrome` is active, the resolved macOS chrome on
 /// that frame so asynchronous readbacks paint the traffic lights that frame drew with.
 #[derive(Clone, Copy)]
@@ -154,6 +184,7 @@ impl HeadlessGpu {
         let (target_format, srgb_blend) = (plan.render_format, plan.srgb_blend);
         let (gpu, mut renderer) = match initial_gpu {
             Some(gpu) => {
+                crate::render::discard_prewarm();
                 if gpu.is_lost() {
                     return Err(HeadlessGpuInitError::Fatal(
                         "the provided GPU device was lost before headless rendering started".into(),
@@ -165,18 +196,29 @@ impl HeadlessGpu {
             }
             None => {
                 #[cfg(not(target_arch = "wasm32"))]
-                let prewarmed = if args.first_pixels {
+                let prewarmed = if should_adopt_prewarm(
+                    args.first_pixels,
+                    cfg!(any(test, feature = "test-hooks")),
+                ) {
                     crate::render::warmup::take_prewarmed_gpu().and_then(|(gpu, mut renderer)| {
-                        if gpu.is_lost() || !gpu.device.features().contains(features) {
+                        let is_software_gl = gpu.backend() == rune_gpu::Backend::Gl
+                            && crate::gpu::pick::is_software_info(&gpu.adapter.get_info());
+                        if !prewarmed_gpu_compatible(
+                            gpu.is_lost(),
+                            gpu.device.features().contains(features),
+                            crate::gpu::backend::serves(&gpu.device, features),
+                            gpu.policy_epoch() == crate::gpu::selector::policy_epoch(),
+                            crate::gpu::health::instance_is_current(&gpu.instance),
+                            allow_software_gl,
+                            is_software_gl,
+                        ) {
+                            crate::render::discard_prewarm();
                             return None;
                         }
-                        if !allow_software_gl
-                            && gpu.backend() == rune_gpu::Backend::Gl
-                            && crate::gpu::pick::is_software_info(&gpu.adapter.get_info())
-                        {
+                        if renderer.try_set_format(&gpu.device, target_format).is_err() {
+                            crate::render::discard_prewarm();
                             return None;
                         }
-                        renderer.try_set_format(&gpu.device, target_format).ok()?;
                         Some((Arc::new(gpu), renderer))
                     })
                 } else {

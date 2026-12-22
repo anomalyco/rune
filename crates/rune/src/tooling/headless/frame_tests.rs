@@ -1,4 +1,5 @@
-use super::frame_cpu_ms;
+use super::super::DiscardPrewarmOnExit;
+use super::{frame_cpu_ms, prewarmed_gpu_compatible, should_adopt_prewarm};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn burn_cpu_ms(ms: u64) {
@@ -45,4 +46,33 @@ fn headless_run_under_frame_profile_completes_cleanly() {
         },
     );
     std::fs::remove_file(snap).ok();
+}
+
+#[test]
+fn should_adopt_prewarm_allows_production_and_gates_tests_on_first_pixels() {
+    assert!(should_adopt_prewarm(false, false));
+    assert!(should_adopt_prewarm(true, false));
+    assert!(!should_adopt_prewarm(false, true));
+    assert!(should_adopt_prewarm(true, true));
+}
+
+#[test]
+fn prewarmed_gpu_compatible_checks_liveness_policy_and_software_gl() {
+    assert!(prewarmed_gpu_compatible(false, true, true, true, true, false, false));
+    assert!(!prewarmed_gpu_compatible(true, true, true, true, true, false, false));
+    assert!(!prewarmed_gpu_compatible(false, false, true, true, true, false, false));
+    assert!(!prewarmed_gpu_compatible(false, true, false, true, true, false, false));
+    assert!(!prewarmed_gpu_compatible(false, true, true, false, true, false, false));
+    assert!(!prewarmed_gpu_compatible(false, true, true, true, false, false, false));
+    assert!(!prewarmed_gpu_compatible(false, true, true, true, true, false, true));
+    assert!(prewarmed_gpu_compatible(false, true, true, true, true, true, true));
+}
+
+#[test]
+fn discard_prewarm_on_exit_drop_is_idempotent() {
+    let first = DiscardPrewarmOnExit;
+    let second = DiscardPrewarmOnExit;
+    drop(first);
+    drop(second);
+    drop(DiscardPrewarmOnExit);
 }

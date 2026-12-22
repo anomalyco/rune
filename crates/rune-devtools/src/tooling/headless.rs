@@ -278,6 +278,20 @@ impl crate::app::headless_stepper::HdrEncoder for hdr_encode::HdrEncodePass {
     crate::time::now()
 }
 
+/// Drops any unclaimed startup GPU prewarm when a headless entry point exits (normal return,
+/// early `--list-*`/`--html`/`--plan` exit, `Err`, or unwind). Cheap no-op when a prewarmed GPU
+/// was already claimed, discarded, or built under `test`/`test-hooks`.
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
+#[must_use = "hold the guard for the duration of the headless run"]
+#[doc(hidden)] pub struct DiscardPrewarmOnExit;
+
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
+impl Drop for DiscardPrewarmOnExit {
+    fn drop(&mut self) {
+        crate::render::discard_prewarm();
+    }
+}
+
 #[cfg(all(
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")),
     any(feature = "tooling", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks"),
@@ -290,20 +304,9 @@ impl crate::app::headless_stepper::HdrEncoder for hdr_encode::HdrEncodePass {
     args: Args,
     scope: RunScope,
 ) -> Result<Option<&'static HeadlessRun>, StartError> {
-    struct DiscardPrewarmOnExit(bool);
-    impl Drop for DiscardPrewarmOnExit {
-        fn drop(&mut self) {
-            if self.0 {
-                crate::render::discard_prewarm();
-            }
-        }
-    }
+    let _discard_prewarm = DiscardPrewarmOnExit;
     let headless = enter_headless_scope(scope);
-    if !args.first_pixels {
-        crate::render::discard_prewarm();
-    }
     let result = (|| -> Result<(), StartError> {
-        let _discard_unclaimed_prewarm = DiscardPrewarmOnExit(args.first_pixels);
         let _opened = OpenedGuard::new();
         if multi {
             return try_headless_multi(main, windows, args, accessory);
@@ -356,18 +359,7 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
 /// when a window whose own arguments aren't headless can't open, or when `--html` fails to write.
 #[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn try_headless<S: 'static>(mut app: crate::app::App<S>, args: Args) -> Result<(), StartError> {
-    struct DiscardPrewarmOnExit(bool);
-    impl Drop for DiscardPrewarmOnExit {
-        fn drop(&mut self) {
-            if self.0 {
-                crate::render::discard_prewarm();
-            }
-        }
-    }
-    if !args.first_pixels {
-        crate::render::discard_prewarm();
-    }
-    let _discard_unclaimed_prewarm = DiscardPrewarmOnExit(args.first_pixels);
+    let _discard_prewarm = DiscardPrewarmOnExit;
     let _opened = OpenedGuard::new();
     let primary_key = app.primary_window_key().to_owned();
     if app.windows.is_empty() && !app.has_pending_headless_overlays() && args.desktop.is_none() {

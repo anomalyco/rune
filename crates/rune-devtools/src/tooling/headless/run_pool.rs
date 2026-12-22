@@ -680,8 +680,10 @@ fn run_headless_pool_dyn(
         has_any_comp,
         initial_gpu.is_some(),
     ) {
+        crate::render::discard_prewarm();
         (None, None, 0.0, dims_px(size, scale))
     } else if cpu_eligible && cpu_first == crate::CpuFirst::Only {
+        crate::render::discard_prewarm();
         let t0 = crate::time::now();
         let (cpu_state, dims) = frame::HeadlessCpu::try_new(size, scale, args)
             .map_err(StartError::Headless)?;
