@@ -231,7 +231,7 @@ pub(super) fn can_offload_present_with(
     !sync_env_forced && backend == rune_gpu::Backend::Vulkan && submits_plainly && !gpu_lost
 }
 
-#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn can_offload_present(
     backend: rune_gpu::Backend,
     submits_plainly: bool,

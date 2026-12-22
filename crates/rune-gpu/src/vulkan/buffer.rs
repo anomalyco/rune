@@ -10,7 +10,7 @@ use super::allocator::{AllocationKind, MemoryClass, VulkanAllocation};
 use super::buffer_hazard::{
     ACCESS_COMPUTE_SHADER, ACCESS_DRAW_INDIRECT, ACCESS_FRAGMENT_SHADER, ACCESS_SHADER_WRITE,
     ACCESS_TRANSFER, ACCESS_TRANSFER_WRITE, ACCESS_VERTEX_INPUT, ACCESS_VERTEX_SHADER,
-    BufferAccessState, LocalAccessRecord, PreTransferBarrier, filter_shader_access,
+    AccessGuard, BufferAccessState, PreTransferBarrier, filter_shader_access,
 };
 use super::command::VulkanCommandEncoder;
 use super::copy_check::BufferSpan;
@@ -42,31 +42,16 @@ pub(crate) struct VulkanBufferInner {
     _live: super::query::VkLive,
 }
 
+impl AsRef<BufferAccessState> for VulkanBufferInner {
+    #[inline]
+    fn as_ref(&self) -> &BufferAccessState {
+        &self.access
+    }
+}
+
 /// Per-encoder RAII guard holding one buffer's unsubmitted access bit counts until committed on
 /// successful submission or canceled on drop/discard (never drops `Arc` during `commit`).
-pub(crate) struct RecordedBufferAccess {
-    buffer: Arc<VulkanBufferInner>,
-    record: LocalAccessRecord,
-}
-
-impl RecordedBufferAccess {
-    #[inline]
-    fn new(buffer: Arc<VulkanBufferInner>, bits: u8, in_batch: bool, batch_gen: u64) -> Self {
-        let record = LocalAccessRecord::new(&buffer.access, bits, in_batch, batch_gen);
-        Self { buffer, record }
-    }
-
-    #[inline]
-    pub(crate) fn commit(&mut self, serial: u64) {
-        self.record.commit(&self.buffer.access, serial);
-    }
-}
-
-impl Drop for RecordedBufferAccess {
-    fn drop(&mut self) {
-        self.record.cancel(&self.buffer.access);
-    }
-}
+pub(crate) type RecordedBufferAccess = AccessGuard<VulkanBufferInner>;
 
 #[inline]
 pub(crate) fn sync_map_flag(flag: &AtomicBool, state: &BufferMapState) {
@@ -246,7 +231,9 @@ impl VulkanBuffer {
 }
 
 #[inline]
-fn pre_transfer_vk_flags(barrier: PreTransferBarrier) -> (vk::PipelineStageFlags, vk::AccessFlags) {
+pub(crate) fn pre_transfer_vk_flags(
+    barrier: PreTransferBarrier,
+) -> (vk::PipelineStageFlags, vk::AccessFlags) {
     let mut stages = vk::PipelineStageFlags::empty();
     if (barrier.src_stages & ACCESS_DRAW_INDIRECT) != 0 {
         stages |= vk::PipelineStageFlags::DRAW_INDIRECT;
@@ -294,8 +281,7 @@ impl VulkanCommandEncoder {
         let batch_gen = self.pre_transfer.batch_gen();
         match self.uses.buffer_access.entry(key) {
             std::collections::hash_map::Entry::Occupied(mut e) => {
-                let entry = e.get_mut();
-                entry.record.record(&entry.buffer.access, bits, in_batch, batch_gen);
+                e.get_mut().record(bits, in_batch, batch_gen);
             }
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(RecordedBufferAccess::new(
@@ -325,17 +311,30 @@ impl VulkanCommandEncoder {
 
     pub(crate) fn ensure_pre_transfer_buffer_barrier(&mut self, dst: &VulkanBuffer) {
         let key = Arc::as_ptr(&dst.inner).addr();
+        let batch_gen = self.pre_transfer.batch_gen();
         let self_skip = self
             .uses
             .buffer_access
             .get(&key)
-            .map_or(0, |e| e.record.self_skip(self.pre_transfer.batch_gen()));
+            .map_or(0, |e| e.self_skip(batch_gen));
         let completed = self.shared.sync.last_completed_serial();
         let needed = dst.inner.access.active_bits(completed, self_skip);
         if let Some(barrier) = self.pre_transfer.plan_barrier(needed) {
             let (stages, access) = pre_transfer_vk_flags(barrier);
             self.emit_pre_transfer_barrier(stages, access);
         }
+        let cov = self.pre_transfer.entry_coverage();
+        match self.uses.buffer_access.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                e.get_mut().record_first_write_coverage(cov);
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let mut guard = RecordedBufferAccess::new(Arc::clone(&dst.inner), 0, false, batch_gen);
+                guard.record_first_write_coverage(cov);
+                e.insert(guard);
+            }
+        }
+        self.uses.has_transfer_writes = true;
     }
 
     #[inline]

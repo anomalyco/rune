@@ -91,6 +91,7 @@ pub(crate) type PostPassTransition = (VulkanTexture, u32, u32, u32, u32);
 pub(crate) struct EncoderUses {
     pub(crate) buffers: Vec<VulkanBuffer>,
     pub(crate) buffer_access: FxHashMap<usize, RecordedBufferAccess>,
+    pub(crate) has_transfer_writes: bool,
     pub(crate) textures: Vec<VulkanTexture>,
     // Declared and cleared before `views` so framebuffers drop before their attachment views.
     pub(crate) framebuffers: Vec<VulkanFramebuffer>,
@@ -158,6 +159,7 @@ impl EncoderUses {
         let Self {
             buffers,
             buffer_access,
+            has_transfer_writes,
             textures,
             framebuffers,
             views,
@@ -175,6 +177,7 @@ impl EncoderUses {
         } = self;
         clear_and_cap_vec(buffers);
         clear_and_cap_map(buffer_access);
+        *has_transfer_writes = false;
         clear_and_cap_vec(textures);
         clear_and_cap_vec(framebuffers);
         clear_and_cap_vec(views);
@@ -195,6 +198,7 @@ impl EncoderUses {
     pub(crate) fn is_empty(&self) -> bool {
         self.buffers.is_empty()
             && self.buffer_access.is_empty()
+            && !self.has_transfer_writes
             && self.textures.is_empty()
             && self.framebuffers.is_empty()
             && self.views.is_empty()

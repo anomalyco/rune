@@ -1,17 +1,25 @@
 //! Lock-free per-buffer GPU access tracking and pre-transfer WAR/WAW barrier planning for Vulkan.
 //!
-//! Kept free of `rune-vk-ffi` types so the atomic publication protocol and barrier coalescing
-//! state machine compile and unit-test on every host target without a Vulkan loader.
+//! Kept free of `rune-vk-ffi` types so the atomic publication protocol, record-time barrier
+//! coalescing, and submit-time submission-order reconciliation compile and unit-test on every host
+//! target without a Vulkan loader.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use rune_alloc::SmallBuf;
+use rune_core::FxHashMap;
 
 use crate::types::ShaderStages;
 
 /// Total number of tracked access/stage flag bits (`0..ACCESS_BIT_COUNT`).
 pub(crate) const ACCESS_BIT_COUNT: usize = 8;
+
+/// Inline capacity for per-submit pre-transfer barrier plans and batch-local buffer maps.
+pub(crate) const INLINE_BATCH_BUFFERS: usize = 8;
 
 /// No recorded buffer access.
 pub(crate) const ACCESS_NONE: u32 = 0;
@@ -86,6 +94,33 @@ pub(crate) const fn filter_shader_access(bits: u8, is_compute: bool) -> u32 {
     }
 }
 
+#[inline]
+#[must_use]
+const fn required_read_write_stages(bits: u32) -> (u32, u32) {
+    let read_stages = bits & ACCESS_STAGE_MASK;
+    let mut write_stages = ACCESS_NONE;
+    if (bits & ACCESS_SHADER_WRITE) != 0 {
+        write_stages |= read_stages & ACCESS_SHADER_STAGE_MASK;
+    }
+    if (bits & ACCESS_TRANSFER_WRITE) != 0 {
+        write_stages |= ACCESS_TRANSFER;
+    }
+    (read_stages, write_stages)
+}
+
+#[inline]
+#[must_use]
+const fn writes_for_stages(write_stages: u32) -> u32 {
+    let mut writes = ACCESS_NONE;
+    if (write_stages & ACCESS_SHADER_STAGE_MASK) != 0 {
+        writes |= ACCESS_SHADER_WRITE;
+    }
+    if (write_stages & ACCESS_TRANSFER) != 0 {
+        writes |= ACCESS_TRANSFER_WRITE;
+    }
+    writes
+}
+
 /// Lock-free per-buffer GPU access state for pre-transfer WAR/WAW hazard queries.
 ///
 /// Each of the [`ACCESS_BIT_COUNT`] bits tracks:
@@ -101,6 +136,13 @@ pub(crate) const fn filter_shader_access(bits: u8, is_compute: bool) -> u32 {
 pub(crate) struct BufferAccessState {
     unsubmitted: [AtomicU32; ACCESS_BIT_COUNT],
     submitted_serial: [AtomicU64; ACCESS_BIT_COUNT],
+}
+
+impl AsRef<Self> for BufferAccessState {
+    #[inline]
+    fn as_ref(&self) -> &Self {
+        self
+    }
 }
 
 impl BufferAccessState {
@@ -166,6 +208,23 @@ impl BufferAccessState {
         }
         active
     }
+
+    /// Returns the union of access bits whose highest committed submission serial exceeds
+    /// `completed`, ignoring unsubmitted encoders.
+    ///
+    /// Used under `submit_lock` to reconcile out-of-order cross-submit hazards without blocking on
+    /// unrelated future encoders.
+    #[inline]
+    #[must_use]
+    pub(crate) fn submitted_bits_after(&self, completed: u64) -> u32 {
+        let mut active = ACCESS_NONE;
+        for idx in 0..ACCESS_BIT_COUNT {
+            if self.submitted_serial[idx].load(Ordering::Acquire) > completed {
+                active |= 1u32 << idx;
+            }
+        }
+        active
+    }
 }
 
 /// Planned global `vkCmdPipelineBarrier` targeting `VK_PIPELINE_STAGE_TRANSFER_BIT`.
@@ -179,13 +238,18 @@ pub(crate) struct PreTransferBarrier {
 
 /// Per-encoder coalescing tracker for pre-transfer WAR/WAW barriers.
 ///
-/// Tracks which prior pipeline stages already have an execution dependency (`covered_read_stages`)
-/// and memory write availability (`covered_write_stages`) to `TRANSFER` since the last pass end,
-/// raw command, or non-batched transfer read.
+/// Tracks two coverage pairs:
+/// - `covered_{read,write}_stages`: stages synchronized since the last pass end, raw command, or
+///   non-batched transfer read (cleared on [`reset`](Self::reset) to protect intra-encoder work).
+/// - `entry_covered_{read,write}_stages`: monotonic union of stages synchronized anywhere earlier
+///   in this encoder (never cleared by [`reset`](Self::reset)), recording what the encoder already
+///   guarantees against prior command buffers when reordered at submit time.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PreTransferTracker {
     covered_read_stages: u32,
     covered_write_stages: u32,
+    entry_covered_read_stages: u32,
+    entry_covered_write_stages: u32,
     batch_gen: u64,
     #[cfg(test)]
     pub(crate) emitted: u32,
@@ -206,6 +270,8 @@ impl PreTransferTracker {
         Self {
             covered_read_stages: ACCESS_NONE,
             covered_write_stages: ACCESS_NONE,
+            entry_covered_read_stages: ACCESS_NONE,
+            entry_covered_write_stages: ACCESS_NONE,
             batch_gen: 1,
             #[cfg(test)]
             emitted: 0,
@@ -219,8 +285,16 @@ impl PreTransferTracker {
         self.batch_gen
     }
 
-    /// Clears all accumulated coverage after a pass ends, a raw command executes, or the encoder
-    /// is discarded, and advances the batch generation.
+    /// Monotonic `(covered_reads, covered_writes)` stage coverage already emitted inside this
+    /// encoder against any command buffer submitted ahead of it.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn entry_coverage(&self) -> (u8, u8) {
+        (self.entry_covered_read_stages as u8, self.entry_covered_write_stages as u8)
+    }
+
+    /// Clears intra-encoder coverage after a pass ends, a raw command executes, or the encoder is
+    /// discarded, and advances the batch generation.
     #[inline]
     pub(crate) fn reset(&mut self) {
         self.covered_read_stages = ACCESS_NONE;
@@ -234,11 +308,14 @@ impl PreTransferTracker {
     pub(crate) fn on_transfer_write_barrier(&mut self) {
         self.covered_read_stages |= ACCESS_TRANSFER;
         self.covered_write_stages |= ACCESS_TRANSFER;
+        self.entry_covered_read_stages |= ACCESS_TRANSFER;
+        self.entry_covered_write_stages |= ACCESS_TRANSFER;
         self.batch_gen = self.batch_gen.wrapping_add(1).max(1);
     }
 
-    /// Invalidates `TRANSFER` coverage after a buffer read executed outside `PendingTransferBatch`
-    /// (such as `copy_buffer_to_texture`) with no subsequent transfer-to-transfer barrier.
+    /// Invalidates intra-encoder `TRANSFER` coverage after a buffer read executed outside
+    /// `PendingTransferBatch` (such as `copy_buffer_to_texture`) with no subsequent
+    /// transfer-to-transfer barrier.
     #[inline]
     pub(crate) fn on_transfer_read(&mut self) {
         self.covered_read_stages &= !ACCESS_TRANSFER;
@@ -249,33 +326,25 @@ impl PreTransferTracker {
     /// access bits, or `None` when every required stage and write is already covered.
     #[must_use]
     pub(crate) fn plan_barrier(&mut self, needed: u32) -> Option<PreTransferBarrier> {
-        let needed_stages = needed & ACCESS_STAGE_MASK;
-        let mut needed_write_stages = ACCESS_NONE;
-        if (needed & ACCESS_SHADER_WRITE) != 0 {
-            needed_write_stages |= needed_stages & ACCESS_SHADER_STAGE_MASK;
-        }
-        if (needed & ACCESS_TRANSFER_WRITE) != 0 {
-            needed_write_stages |= ACCESS_TRANSFER;
-        }
-        let missing_reads = needed_stages & !self.covered_read_stages;
-        let missing_writes = needed_write_stages & !self.covered_write_stages;
+        let (needed_reads, needed_writes) = required_read_write_stages(needed);
+        let missing_reads = needed_reads & !self.covered_read_stages;
+        let missing_writes = needed_writes & !self.covered_write_stages;
         if missing_reads == 0 && missing_writes == 0 {
             return None;
         }
         let src_stages = missing_reads | missing_writes;
-        let mut src_writes = ACCESS_NONE;
-        if (missing_writes & ACCESS_SHADER_STAGE_MASK) != 0 {
-            src_writes |= ACCESS_SHADER_WRITE;
-        }
-        if (missing_writes & ACCESS_TRANSFER) != 0 {
-            src_writes |= ACCESS_TRANSFER_WRITE;
-        }
+        let src_writes = writes_for_stages(missing_writes);
         self.covered_read_stages |= src_stages;
+        self.entry_covered_read_stages |= src_stages;
         if (src_writes & ACCESS_SHADER_WRITE) != 0 {
-            self.covered_write_stages |= src_stages & ACCESS_SHADER_STAGE_MASK;
+            let shader = src_stages & ACCESS_SHADER_STAGE_MASK;
+            self.covered_write_stages |= shader;
+            self.entry_covered_write_stages |= shader;
         }
         if (src_writes & ACCESS_TRANSFER_WRITE) != 0 {
-            self.covered_write_stages |= src_stages & ACCESS_TRANSFER;
+            let transfer = src_stages & ACCESS_TRANSFER;
+            self.covered_write_stages |= transfer;
+            self.entry_covered_write_stages |= transfer;
         }
         #[cfg(test)]
         {
@@ -285,12 +354,14 @@ impl PreTransferTracker {
     }
 }
 
-/// Pure-Rust per-encoder entry tracking which access bits an encoder added to one buffer and
-/// whether each bit belongs solely to the currently open `PendingTransferBatch`.
+/// Pure-Rust per-encoder entry tracking which access bits an encoder added to one buffer, whether
+/// each bit belongs solely to the currently open `PendingTransferBatch`, and the monotonic entry
+/// coverage present before the buffer's first transfer write in that encoder.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LocalAccessRecord {
     bits: u8,
     batch_only: u8,
+    first_write_coverage: Option<(u8, u8)>,
     batch_gen: u64,
 }
 
@@ -305,6 +376,7 @@ impl LocalAccessRecord {
         Self {
             bits,
             batch_only: if in_batch { bits } else { 0 },
+            first_write_coverage: None,
             batch_gen: if in_batch { batch_gen } else { 0 },
         }
     }
@@ -333,6 +405,29 @@ impl LocalAccessRecord {
         } else if self.batch_gen == batch_gen {
             self.batch_only &= !bits;
         }
+    }
+
+    /// Latches the monotonic entry coverage present immediately before the buffer's first transfer
+    /// write in this encoder (subsequent writes keep the earlier, minimal coverage).
+    #[inline]
+    pub(crate) const fn record_first_write_coverage(&mut self, coverage: (u8, u8)) {
+        if self.first_write_coverage.is_none() {
+            self.first_write_coverage = Some(coverage);
+        }
+    }
+
+    /// Returns the currently uncommitted access bitmask recorded by this encoder.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn bits(&self) -> u8 {
+        self.bits
+    }
+
+    /// Returns the entry coverage captured at this buffer's first transfer write, if any.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn first_write_coverage(&self) -> Option<(u8, u8)> {
+        self.first_write_coverage
     }
 
     /// Returns the bitmask of `unsubmitted` counts owned strictly by the active transfer batch.
@@ -365,370 +460,212 @@ impl LocalAccessRecord {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::types::ShaderStages;
+/// Per-encoder RAII guard holding one buffer's unsubmitted access bit counts until committed on
+/// successful submission or canceled on drop/discard (never drops `Arc` during `commit`).
+pub(crate) struct AccessGuard<T: AsRef<BufferAccessState>> {
+    owner: Arc<T>,
+    record: LocalAccessRecord,
+}
 
-    use super::{
-        ACCESS_COMPUTE_SHADER, ACCESS_DRAW_INDIRECT, ACCESS_FRAGMENT_SHADER, ACCESS_NONE,
-        ACCESS_SHADER_WRITE, ACCESS_TRANSFER, ACCESS_TRANSFER_WRITE, ACCESS_VERTEX_INPUT,
-        ACCESS_VERTEX_SHADER, BufferAccessState, LocalAccessRecord, PreTransferBarrier,
-        PreTransferTracker, binding_buffer_access, filter_shader_access,
-    };
-
-    #[test]
-    fn fresh_buffer_needs_no_barrier() {
-        let buf = BufferAccessState::default();
-        let mut tracker = PreTransferTracker::new();
-        assert_eq!(buf.active_bits(0, ACCESS_NONE), ACCESS_NONE);
-        assert_eq!(tracker.plan_barrier(buf.active_bits(0, ACCESS_NONE)), None);
-        assert_eq!(tracker.emitted, 0);
+impl<T: AsRef<BufferAccessState>> AccessGuard<T> {
+    #[inline]
+    #[must_use]
+    pub(crate) fn new(owner: Arc<T>, bits: u8, in_batch: bool, batch_gen: u64) -> Self {
+        let record = LocalAccessRecord::new(owner.as_ref().as_ref(), bits, in_batch, batch_gen);
+        Self { owner, record }
     }
 
-    #[test]
-    fn in_flight_submitted_read_emits_execution_only_war_barrier() {
-        let buf = BufferAccessState::default();
-        let stages = ACCESS_VERTEX_INPUT | ACCESS_VERTEX_SHADER | ACCESS_FRAGMENT_SHADER;
-        let mut rec = LocalAccessRecord::new(&buf, stages as u8, false, 1);
-        rec.commit(&buf, 10);
-
-        let mut tracker = PreTransferTracker::new();
-        let needed = buf.active_bits(9, ACCESS_NONE);
-        assert_eq!(needed, stages);
-        assert_eq!(
-            tracker.plan_barrier(needed),
-            Some(PreTransferBarrier { src_stages: stages, src_writes: ACCESS_NONE })
-        );
-        assert_eq!(tracker.emitted, 1);
+    #[inline]
+    #[must_use]
+    pub(crate) fn owner(&self) -> &T {
+        &self.owner
     }
 
-    #[test]
-    fn retired_submitted_read_needs_no_barrier() {
-        let buf = BufferAccessState::default();
-        let stages = ACCESS_VERTEX_INPUT | ACCESS_DRAW_INDIRECT;
-        let mut rec = LocalAccessRecord::new(&buf, stages as u8, false, 1);
-        rec.commit(&buf, 10);
-
-        let mut tracker = PreTransferTracker::new();
-        assert_eq!(tracker.plan_barrier(buf.active_bits(10, ACCESS_NONE)), None);
-        assert_eq!(tracker.plan_barrier(buf.active_bits(11, ACCESS_NONE)), None);
-        assert_eq!(tracker.emitted, 0);
+    #[inline]
+    pub(crate) fn record(&mut self, bits: u8, in_batch: bool, batch_gen: u64) {
+        self.record.record(self.owner.as_ref().as_ref(), bits, in_batch, batch_gen);
     }
 
-    #[test]
-    fn unsubmitted_read_emits_war_barrier_and_cancel_clears_it() {
-        let buf = BufferAccessState::default();
-        let mut rec = LocalAccessRecord::new(&buf, ACCESS_FRAGMENT_SHADER as u8, false, 1);
-
-        let mut t1 = PreTransferTracker::new();
-        assert_eq!(
-            t1.plan_barrier(buf.active_bits(100, ACCESS_NONE)),
-            Some(PreTransferBarrier {
-                src_stages: ACCESS_FRAGMENT_SHADER,
-                src_writes: ACCESS_NONE,
-            })
-        );
-
-        rec.cancel(&buf);
-        // Double-cancel and post-cancel commit are harmless no-ops.
-        rec.cancel(&buf);
-        rec.commit(&buf, 101);
-
-        let mut t2 = PreTransferTracker::new();
-        assert_eq!(t2.plan_barrier(buf.active_bits(0, ACCESS_NONE)), None);
+    #[inline]
+    pub(crate) const fn record_first_write_coverage(&mut self, coverage: (u8, u8)) {
+        self.record.record_first_write_coverage(coverage);
     }
 
-    #[test]
-    fn in_flight_writable_storage_emits_waw_memory_barrier() {
-        for stage in [ACCESS_COMPUTE_SHADER, ACCESS_FRAGMENT_SHADER] {
-            let buf = BufferAccessState::default();
-            let bits = stage | ACCESS_SHADER_WRITE;
-            let mut rec = LocalAccessRecord::new(&buf, bits as u8, false, 1);
-            rec.commit(&buf, 5);
-
-            let mut tracker = PreTransferTracker::new();
-            assert_eq!(
-                tracker.plan_barrier(buf.active_bits(4, ACCESS_NONE)),
-                Some(PreTransferBarrier { src_stages: stage, src_writes: ACCESS_SHADER_WRITE })
-            );
-        }
+    #[inline]
+    #[must_use]
+    pub(crate) const fn bits(&self) -> u8 {
+        self.record.bits()
     }
 
-    #[test]
-    fn in_flight_transfer_write_emits_waw_barrier() {
-        let buf = BufferAccessState::default();
-        let bits = ACCESS_TRANSFER | ACCESS_TRANSFER_WRITE;
-        let mut rec = LocalAccessRecord::new(&buf, bits as u8, false, 1);
-        rec.commit(&buf, 7);
-
-        let mut tracker = PreTransferTracker::new();
-        assert_eq!(
-            tracker.plan_barrier(buf.active_bits(6, ACCESS_NONE)),
-            Some(PreTransferBarrier {
-                src_stages: ACCESS_TRANSFER,
-                src_writes: ACCESS_TRANSFER_WRITE,
-            })
-        );
-        assert_eq!(tracker.plan_barrier(buf.active_bits(7, ACCESS_NONE)), None);
+    #[inline]
+    #[must_use]
+    pub(crate) const fn first_write_coverage(&self) -> Option<(u8, u8)> {
+        self.record.first_write_coverage()
     }
 
-    #[test]
-    fn coalesces_across_batch_and_fifty_disjoint_spans_on_same_buffer() {
-        let instances = BufferAccessState::default();
-        let mut prev = LocalAccessRecord::new(&instances, ACCESS_VERTEX_INPUT as u8, false, 1);
-        prev.commit(&instances, 10);
-
-        let other = BufferAccessState::default();
-        let mut prev_other = LocalAccessRecord::new(&other, ACCESS_VERTEX_INPUT as u8, false, 1);
-        prev_other.commit(&other, 10);
-
-        let mut tracker = PreTransferTracker::new();
-        let mut local: Option<LocalAccessRecord> = None;
-        let tw = (ACCESS_TRANSFER | ACCESS_TRANSFER_WRITE) as u8;
-
-        for span in 0..50u32 {
-            // Simulate MAX_PENDING_SPANS = 32 trailing flush before span 32.
-            if span == 32 {
-                tracker.on_transfer_write_barrier();
-            }
-            let skip = local.map_or(ACCESS_NONE, |r| r.self_skip(tracker.batch_gen()));
-            let _ = tracker.plan_barrier(instances.active_bits(9, skip));
-            match local.as_mut() {
-                Some(r) => r.record(&instances, tw, true, tracker.batch_gen()),
-                None => local = Some(LocalAccessRecord::new(&instances, tw, true, tracker.batch_gen())),
-            }
-        }
-        // Only the very first span emits a pre-transfer barrier; spans 2..50 are covered.
-        assert_eq!(tracker.emitted, 1);
-
-        // A second buffer with already-covered stages emits zero extra pre-transfer barriers.
-        assert_eq!(tracker.plan_barrier(other.active_bits(9, ACCESS_NONE)), None);
-        assert_eq!(tracker.emitted, 1);
-
-        // Meanwhile a *separate* concurrent encoder MUST still see `instances`'s unsubmitted write.
-        let mut peer = PreTransferTracker::new();
-        assert_eq!(
-            peer.plan_barrier(instances.active_bits(10, ACCESS_NONE)),
-            Some(PreTransferBarrier {
-                src_stages: ACCESS_TRANSFER,
-                src_writes: ACCESS_TRANSFER_WRITE,
-            })
-        );
-
-        local.as_mut().expect("recorded").cancel(&instances);
+    #[inline]
+    #[must_use]
+    pub(crate) const fn self_skip(&self, batch_gen: u64) -> u32 {
+        self.record.self_skip(batch_gen)
     }
 
-    #[test]
-    fn fresh_buffer_fifty_disjoint_spans_emit_zero_pre_transfer_barriers() {
-        let buf = BufferAccessState::default();
-        let mut tracker = PreTransferTracker::new();
-        let mut local: Option<LocalAccessRecord> = None;
-        let tw = (ACCESS_TRANSFER | ACCESS_TRANSFER_WRITE) as u8;
-
-        for span in 0..50u32 {
-            if span == 32 {
-                tracker.on_transfer_write_barrier();
-            }
-            let skip = local.map_or(ACCESS_NONE, |r| r.self_skip(tracker.batch_gen()));
-            assert_eq!(tracker.plan_barrier(buf.active_bits(0, skip)), None);
-            match local.as_mut() {
-                Some(r) => r.record(&buf, tw, true, tracker.batch_gen()),
-                None => local = Some(LocalAccessRecord::new(&buf, tw, true, tracker.batch_gen())),
-            }
-        }
-        assert_eq!(tracker.emitted, 0);
-        local.as_mut().expect("recorded").cancel(&buf);
-    }
-
-    #[test]
-    fn intra_encoder_pass_end_resets_coverage_and_re_emits_barrier() {
-        let buf = BufferAccessState::default();
-        let mut tracker = PreTransferTracker::new();
-        let read_bits = (ACCESS_VERTEX_INPUT | ACCESS_VERTEX_SHADER | ACCESS_FRAGMENT_SHADER) as u8;
-
-        // Render pass reads `buf` in this encoder, then ends.
-        let mut rec = LocalAccessRecord::new(&buf, read_bits, false, tracker.batch_gen());
-        tracker.reset();
-
-        // Subsequent transfer write in the same encoder must emit a pre-transfer barrier.
-        let skip = rec.self_skip(tracker.batch_gen());
-        assert_eq!(skip, ACCESS_NONE);
-        assert_eq!(
-            tracker.plan_barrier(buf.active_bits(0, skip)),
-            Some(PreTransferBarrier { src_stages: u32::from(read_bits), src_writes: ACCESS_NONE })
-        );
-        rec.cancel(&buf);
-    }
-
-    #[test]
-    fn out_of_order_submit_keeps_remaining_unsubmitted_encoder_active() {
-        let buf = BufferAccessState::default();
-        let mut enc_a = LocalAccessRecord::new(&buf, ACCESS_VERTEX_INPUT as u8, false, 1);
-        let mut enc_b = LocalAccessRecord::new(&buf, ACCESS_VERTEX_INPUT as u8, false, 1);
-
-        // Encoder B submits at serial 11 and completes; Encoder A stays unsubmitted.
-        enc_b.commit(&buf, 11);
-        let mut enc_c = PreTransferTracker::new();
-        assert_eq!(
-            enc_c.plan_barrier(buf.active_bits(11, ACCESS_NONE)),
-            Some(PreTransferBarrier { src_stages: ACCESS_VERTEX_INPUT, src_writes: ACCESS_NONE })
-        );
-
-        // Dropping Encoder A clears the unsubmitted reference.
-        enc_a.cancel(&buf);
-        let mut enc_d = PreTransferTracker::new();
-        assert_eq!(enc_d.plan_barrier(buf.active_bits(11, ACCESS_NONE)), None);
-    }
-
-    #[test]
-    fn retired_write_bit_does_not_turn_later_read_into_waw() {
-        let buf = BufferAccessState::default();
-        let mut f1 = LocalAccessRecord::new(
-            &buf,
-            (ACCESS_TRANSFER | ACCESS_TRANSFER_WRITE | ACCESS_FRAGMENT_SHADER) as u8,
-            false,
-            1,
-        );
-        f1.commit(&buf, 1);
-
-        let mut f2 = LocalAccessRecord::new(&buf, ACCESS_FRAGMENT_SHADER as u8, false, 1);
-        f2.commit(&buf, 2);
-
-        // Frame 1 completed (1 <= 1), Frame 2 still in flight (2 > 1) -> WAR only, no write mask.
-        let mut f3 = PreTransferTracker::new();
-        assert_eq!(
-            f3.plan_barrier(buf.active_bits(1, ACCESS_NONE)),
-            Some(PreTransferBarrier {
-                src_stages: ACCESS_FRAGMENT_SHADER,
-                src_writes: ACCESS_NONE,
-            })
-        );
-    }
-
-    #[test]
-    fn shader_write_coverage_tracks_per_stage_and_read_then_write() {
-        let mut tracker = PreTransferTracker::new();
-
-        // Fragment WAR first, then fragment WAW: second must still emit `SHADER_WRITE`.
-        assert_eq!(
-            tracker.plan_barrier(ACCESS_FRAGMENT_SHADER),
-            Some(PreTransferBarrier {
-                src_stages: ACCESS_FRAGMENT_SHADER,
-                src_writes: ACCESS_NONE,
-            })
-        );
-        assert_eq!(
-            tracker.plan_barrier(ACCESS_FRAGMENT_SHADER | ACCESS_SHADER_WRITE),
-            Some(PreTransferBarrier {
-                src_stages: ACCESS_FRAGMENT_SHADER,
-                src_writes: ACCESS_SHADER_WRITE,
-            })
-        );
-
-        // Compute WAW is NOT covered by the earlier fragment WAW barrier.
-        assert_eq!(
-            tracker.plan_barrier(ACCESS_COMPUTE_SHADER | ACCESS_SHADER_WRITE),
-            Some(PreTransferBarrier {
-                src_stages: ACCESS_COMPUTE_SHADER,
-                src_writes: ACCESS_SHADER_WRITE,
-            })
-        );
-
-        // Combined fragment + compute WAW is now fully covered.
-        assert_eq!(
-            tracker.plan_barrier(
-                ACCESS_FRAGMENT_SHADER | ACCESS_COMPUTE_SHADER | ACCESS_SHADER_WRITE
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn transfer_read_invalidates_transfer_coverage_and_barrier_restores_it() {
-        let buf = BufferAccessState::default();
-        let mut tracker = PreTransferTracker::new();
-        tracker.on_transfer_write_barrier();
-        let _ = tracker.plan_barrier(ACCESS_VERTEX_INPUT);
-
-        // Non-batched `copy_buffer_to_texture` reads `buf` in TRANSFER.
-        let mut rec = LocalAccessRecord::new(&buf, ACCESS_TRANSFER as u8, false, tracker.batch_gen());
-        tracker.on_transfer_read();
-
-        // Subsequent write must emit TRANSFER -> TRANSFER WAR, while VERTEX_INPUT stays covered.
-        assert_eq!(
-            tracker.plan_barrier(buf.active_bits(0, rec.self_skip(tracker.batch_gen()))),
-            Some(PreTransferBarrier { src_stages: ACCESS_TRANSFER, src_writes: ACCESS_NONE })
-        );
-        assert_eq!(tracker.plan_barrier(ACCESS_VERTEX_INPUT), None);
-        rec.cancel(&buf);
-    }
-
-    #[test]
-    fn binding_and_filter_shader_access_masks_by_pass_kind() {
-        let rw_comp = binding_buffer_access(ShaderStages::COMPUTE, true);
-        assert_eq!(filter_shader_access(rw_comp, false), ACCESS_NONE);
-        assert_eq!(filter_shader_access(rw_comp, true), ACCESS_COMPUTE_SHADER | ACCESS_SHADER_WRITE);
-
-        let ro_all = binding_buffer_access(
-            ShaderStages::VERTEX | ShaderStages::FRAGMENT | ShaderStages::COMPUTE,
-            false,
-        );
-        assert_eq!(
-            filter_shader_access(ro_all, false),
-            ACCESS_VERTEX_SHADER | ACCESS_FRAGMENT_SHADER
-        );
-        assert_eq!(filter_shader_access(ro_all, true), ACCESS_COMPUTE_SHADER);
-
-        let rw_frag_comp = binding_buffer_access(ShaderStages::FRAGMENT | ShaderStages::COMPUTE, true);
-        assert_eq!(
-            filter_shader_access(rw_frag_comp, false),
-            ACCESS_FRAGMENT_SHADER | ACCESS_SHADER_WRITE
-        );
-        assert_eq!(
-            filter_shader_access(rw_frag_comp, true),
-            ACCESS_COMPUTE_SHADER | ACCESS_SHADER_WRITE
-        );
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn concurrent_submit_and_query_never_misses_active_access() {
-        use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-        use std::sync::Arc;
-
-        let buf = Arc::new(BufferAccessState::default());
-        let completed = Arc::new(AtomicU64::new(0));
-        let done = Arc::new(AtomicBool::new(false));
-
-        // Seed `s = 1` as unsubmitted BEFORE spawning the reader, then repeatedly advance
-        // `completed` to `s - 1` only AFTER `s` is already recorded unsubmitted, and commit `s`
-        // concurrently with the reader. Because `submitted_serial` is stamped before `unsubmitted`
-        // decrements, the reader must NEVER observe `active == 0` when `comp < current_s`.
-        let mut active_rec = LocalAccessRecord::new(&buf, ACCESS_VERTEX_INPUT as u8, false, 1);
-        let b_reader = Arc::clone(&buf);
-        let c_reader = Arc::clone(&completed);
-        let d_reader = Arc::clone(&done);
-        let reader = std::thread::spawn(move || {
-            let mut misses = 0u64;
-            while !d_reader.load(Ordering::Acquire) {
-                let comp = c_reader.load(Ordering::Acquire);
-                if b_reader.active_bits(comp, ACCESS_NONE) == ACCESS_NONE {
-                    misses += 1;
-                }
-            }
-            misses
-        });
-
-        for s in 1..=2000u64 {
-            active_rec.commit(&buf, s);
-            active_rec = LocalAccessRecord::new(&buf, ACCESS_VERTEX_INPUT as u8, false, 1);
-            completed.store(s, Ordering::Release);
-        }
-        active_rec.commit(&buf, 2001);
-        done.store(true, Ordering::Release);
-        assert_eq!(reader.join().expect("reader thread"), 0);
-        // Final check: once serial 2001 is committed and completed == 2000, bit stays active.
-        assert_eq!(buf.active_bits(2000, ACCESS_NONE), ACCESS_VERTEX_INPUT);
-        assert_eq!(buf.active_bits(2001, ACCESS_NONE), ACCESS_NONE);
+    #[inline]
+    pub(crate) fn commit(&mut self, serial: u64) {
+        self.record.commit(self.owner.as_ref().as_ref(), serial);
     }
 }
+
+impl<T: AsRef<BufferAccessState>> Drop for AccessGuard<T> {
+    fn drop(&mut self) {
+        self.record.cancel(self.owner.as_ref().as_ref());
+    }
+}
+
+/// Submit-time snapshot of one buffer's first transfer write inside a command buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PreTransferCheck {
+    /// Stable buffer identity key (matches the key passed in `accesses_of`).
+    pub(crate) key: usize,
+    /// Read/execution stage bits already covered before the buffer's first write in the CB.
+    pub(crate) covered_reads: u8,
+    /// Write stage bits already covered before the buffer's first write in the CB.
+    pub(crate) covered_writes: u8,
+    /// Committed prior submission access bits whose serial still exceeds `completed`.
+    pub(crate) submitted_bits: u8,
+}
+
+enum EarlierAccess {
+    Inline(SmallBuf<(usize, u8), INLINE_BATCH_BUFFERS>),
+    Heap(FxHashMap<usize, u8>),
+}
+
+impl EarlierAccess {
+    #[inline]
+    const fn new() -> Self {
+        Self::Inline(SmallBuf::new())
+    }
+
+    #[inline]
+    fn get(&self, key: usize) -> u8 {
+        match self {
+            Self::Inline(entries) => entries.iter().find_map(|&(k, v)| (k == key).then_some(v)).unwrap_or(0),
+            Self::Heap(map) => map.get(&key).copied().unwrap_or(0),
+        }
+    }
+
+    #[inline]
+    fn or_insert(&mut self, key: usize, bits: u8) {
+        if bits == 0 {
+            return;
+        }
+        match self {
+            Self::Inline(entries) => {
+                if let Some(entry) = entries.iter_mut().find(|e| e.0 == key) {
+                    entry.1 |= bits;
+                    return;
+                }
+                if entries.len() < INLINE_BATCH_BUFFERS {
+                    entries.push((key, bits));
+                    return;
+                }
+            }
+            Self::Heap(map) => {
+                *map.entry(key).or_insert(0) |= bits;
+                return;
+            }
+        }
+        self.spill(key, bits);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill(&mut self, key: usize, bits: u8) {
+        let Self::Inline(entries) = self else {
+            return;
+        };
+        let mut map = FxHashMap::default();
+        map.reserve(entries.len() + 1);
+        for &(k, v) in entries.iter() {
+            map.insert(k, v);
+        }
+        *map.entry(key).or_insert(0) |= bits;
+        *self = Self::Heap(map);
+    }
+}
+
+/// Computes the single coalesced preamble pre-transfer barrier needed immediately before one
+/// command buffer, or `None` when every prior submitted/in-batch access is already covered.
+#[must_use]
+pub(crate) fn plan_submit_pre_transfer_barrier<I, F>(
+    checks: I,
+    mut earlier_in_batch: F,
+) -> Option<PreTransferBarrier>
+where
+    I: IntoIterator<Item = PreTransferCheck>,
+    F: FnMut(usize) -> u8,
+{
+    let mut missing_reads = ACCESS_NONE;
+    let mut missing_writes = ACCESS_NONE;
+    for check in checks {
+        let active = u32::from(check.submitted_bits) | u32::from(earlier_in_batch(check.key));
+        if active == ACCESS_NONE {
+            continue;
+        }
+        let (req_r, req_w) = required_read_write_stages(active);
+        missing_reads |= req_r & !u32::from(check.covered_reads);
+        missing_writes |= req_w & !u32::from(check.covered_writes);
+    }
+    if missing_reads == 0 && missing_writes == 0 {
+        return None;
+    }
+    let src_stages = missing_reads | missing_writes;
+    Some(PreTransferBarrier { src_stages, src_writes: writes_for_stages(missing_writes) })
+}
+
+/// Plans per-CB preamble pre-transfer barriers for a submission batch `[cb_0, cb_1, ...]` in exact
+/// submission order, returning `(barriers, any_needed)`.
+///
+/// Only populates the batch-local map while a strictly later CB in the batch performs a transfer
+/// write, so single-CB submissions and standard `[upload, render]` batches do zero map work.
+#[must_use]
+pub(crate) fn plan_batch_pre_transfer<'a, S, CI, AI>(
+    cbs: &'a [S],
+    has_writes: impl Fn(&S) -> bool,
+    checks_of: impl Fn(&'a S) -> CI,
+    accesses_of: impl Fn(&'a S) -> AI,
+) -> (SmallBuf<Option<PreTransferBarrier>, INLINE_BATCH_BUFFERS>, bool)
+where
+    CI: IntoIterator<Item = PreTransferCheck>,
+    AI: IntoIterator<Item = (usize, u8)>,
+{
+    let mut out = SmallBuf::with_capacity(cbs.len());
+    let Some(last_writer) = cbs.iter().rposition(&has_writes) else {
+        out.extend(core::iter::repeat_n(None, cbs.len()));
+        return (out, false);
+    };
+    let mut earlier = EarlierAccess::new();
+    let mut any = false;
+    for (idx, cb) in cbs.iter().enumerate() {
+        if idx > last_writer {
+            out.push(None);
+            continue;
+        }
+        let barrier = if has_writes(cb) {
+            plan_submit_pre_transfer_barrier(checks_of(cb), |key| earlier.get(key))
+        } else {
+            None
+        };
+        any |= barrier.is_some();
+        out.push(barrier);
+        if idx < last_writer {
+            for (key, bits) in accesses_of(cb) {
+                earlier.or_insert(key, bits);
+            }
+        }
+    }
+    (out, any)
+}
+
+#[cfg(test)]
+#[path = "buffer_hazard_tests.rs"]
+mod tests;
