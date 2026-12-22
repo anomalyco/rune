@@ -142,7 +142,7 @@ fn assert_short_circuit_state_and_no_tls() {
     assert!(scratch_stats().is_none());
 
     // Text inputs return before clearing `sealed_isolates` and never touch the pool.
-    let mut field = text_input(&TextEdit::new(MIXED), TextStyle::BODY);
+    let mut field = text_input(&TextEdit::new(MIXED), TextStyle::new(14.0, 400.0));
     if let Some(t) = field.text.as_mut() {
         t.set_shape(Some((1.0_f32.to_bits(), 7)));
         t.flags.set_sealed_isolates(true);
