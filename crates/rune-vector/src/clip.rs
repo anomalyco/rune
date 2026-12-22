@@ -2,6 +2,8 @@
 
 use rune_shape::Path;
 
+use super::morph::take_points;
+use super::sink::recycle_ring;
 use super::transform::Affine2;
 
 const CLIP_EPS: f64 = 1e-5;
@@ -22,18 +24,12 @@ pub(super) fn dist_sq(a: [f32; 2], b: [f32; 2]) -> f32 {
     dx * dx + dy * dy
 }
 
-/// Extracts a CCW-normalized convex polygon ring in world space from `path`, returning `None`
-/// for empty, degenerate, non-finite, or concave paths.
-pub(super) fn extract_convex_clip(path: &Path, world_transform: Affine2) -> Option<Vec<[f32; 2]>> {
-    if !world_transform.is_finite() {
-        return None;
-    }
-    let sub = path.subpaths.iter().find(|s| s.points.len() >= 3)?;
-    let mut pts: Vec<[f32; 2]> = Vec::with_capacity(sub.points.len());
-    for &p in &sub.points {
+fn fill_convex_clip(points: &[[f32; 2]], world_transform: Affine2, pts: &mut Vec<[f32; 2]>) -> bool {
+    pts.clear();
+    for &p in points {
         let q = world_transform.transform_point(p);
         if !q[0].is_finite() || !q[1].is_finite() {
-            return None;
+            return false;
         }
         if pts.last().is_none_or(|&prev| dist_sq(prev, q) > CLIP_DEDUP_SQ) {
             pts.push(q);
@@ -43,7 +39,7 @@ pub(super) fn extract_convex_clip(path: &Path, world_transform: Affine2) -> Opti
         pts.pop();
     }
     if pts.len() < 3 {
-        return None;
+        return false;
     }
     let mut area2 = 0.0f64;
     for i in 0..pts.len() {
@@ -52,7 +48,7 @@ pub(super) fn extract_convex_clip(path: &Path, world_transform: Affine2) -> Opti
         area2 += (a[0] as f64) * (b[1] as f64) - (b[0] as f64) * (a[1] as f64);
     }
     if !area2.is_finite() || area2.abs() <= 1e-6 {
-        return None;
+        return false;
     }
     if area2 < 0.0 {
         pts.reverse();
@@ -60,10 +56,30 @@ pub(super) fn extract_convex_clip(path: &Path, world_transform: Affine2) -> Opti
     let n = pts.len();
     for i in 0..n {
         if cross2(pts[i], pts[(i + 1) % n], pts[(i + 2) % n]) < -CLIP_CONVEX_EPS {
-            return None;
+            return false;
         }
     }
-    Some(pts)
+    true
+}
+
+/// Extracts a CCW-normalized convex polygon ring in world space from `path`, reusing a buffer from
+/// `spare_rings` and returning it when `path` is empty, degenerate, non-finite, or concave.
+pub(super) fn extract_convex_clip_into(
+    path: &Path,
+    world_transform: Affine2,
+    spare_rings: &mut Vec<Vec<[f32; 2]>>,
+) -> Option<Vec<[f32; 2]>> {
+    if !world_transform.is_finite() {
+        return None;
+    }
+    let sub = path.subpaths.iter().find(|s| s.points.len() >= 3)?;
+    let mut pts = take_points(spare_rings, sub.points.len());
+    if fill_convex_clip(&sub.points, world_transform, &mut pts) {
+        Some(pts)
+    } else {
+        recycle_ring(pts, spare_rings);
+        None
+    }
 }
 
 #[inline]

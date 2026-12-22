@@ -12,7 +12,11 @@ use super::clip::{
 };
 use super::transform::Affine2;
 
+mod scratch;
 mod shape_sink;
+
+pub(crate) use scratch::recycle_ring;
+use scratch::SinkScratchGuard;
 
 const ALPHA_EPS: f32 = 1e-4;
 const MAX_SIMPLE_FILL_COORD: f32 = 1e14;
@@ -119,6 +123,40 @@ fn is_strictly_convex_simple(points: &[[f32; 2]]) -> bool {
         area2 += ax * by - bx * ay;
     }
     lex_mins == 1 && area2.is_finite() && area2.abs() > eps2
+}
+
+/// Clips `points` (optionally transformed by `transform`) against all active `clips`, reusing
+/// `clip_a` and `clip_b` as ping-pong scratch.
+fn clip_polygon_with(
+    clips: &[Option<Vec<[f32; 2]>>],
+    points: &[[f32; 2]],
+    transform: Option<Affine2>,
+    clip_a: &mut Vec<[f32; 2]>,
+    clip_b: &mut Vec<[f32; 2]>,
+) -> Option<Vec<[f32; 2]>> {
+    if points.len() < 3 {
+        return None;
+    }
+    let mut rings = clips.iter().flatten();
+    match transform {
+        Some(t) => {
+            clip_a.clear();
+            clip_a.extend(points.iter().map(|&p| t.transform_point(p)));
+        }
+        None => {
+            let Some(first) = rings.next() else {
+                return Some(points.to_vec());
+            };
+            clip_poly_against_convex_with(points, first, clip_a, clip_b);
+        }
+    }
+    for ring in rings {
+        if clip_a.len() < 3 {
+            return None;
+        }
+        clip_poly_against_convex_in_place(clip_a, ring, clip_b);
+    }
+    (clip_a.len() >= 3).then(|| clip_a.clone())
 }
 
 /// Streams contiguous clipped polyline runs through `emit` while reusing `run` across segments
@@ -330,38 +368,21 @@ pub trait VectorSink {
 pub struct ShapeSink<'a> {
     out: &'a mut Shape,
     apply_view_box: bool,
-    clips: Vec<Option<Vec<[f32; 2]>>>,
-    clip_a: Vec<[f32; 2]>,
-    clip_b: Vec<[f32; 2]>,
-    run_scratch: Vec<[f32; 2]>,
+    scratch: SinkScratchGuard,
 }
 
 impl<'a> ShapeSink<'a> {
     /// Creates a sink writing into `out` and populating `out.view_box` from the scene's view box.
     #[inline]
     pub fn new(out: &'a mut Shape) -> Self {
-        Self {
-            out,
-            apply_view_box: true,
-            clips: Vec::new(),
-            clip_a: Vec::new(),
-            clip_b: Vec::new(),
-            run_scratch: Vec::new(),
-        }
+        Self { out, apply_view_box: true, scratch: SinkScratchGuard::checkout() }
     }
 
     /// Creates a sink writing into `out` without overwriting `out.view_box` (used when an
     /// explicit viewport placement transform already maps coordinates into element points).
     #[inline]
     pub fn without_view_box(out: &'a mut Shape) -> Self {
-        Self {
-            out,
-            apply_view_box: false,
-            clips: Vec::new(),
-            clip_a: Vec::new(),
-            clip_b: Vec::new(),
-            run_scratch: Vec::new(),
-        }
+        Self { out, apply_view_box: false, scratch: SinkScratchGuard::checkout() }
     }
 
     /// Borrows the underlying [`Shape`].
@@ -372,7 +393,7 @@ impl<'a> ShapeSink<'a> {
 
     #[inline]
     fn has_active_clip(&self) -> bool {
-        self.clips.iter().any(Option::is_some)
+        self.scratch.scratch.clips.iter().any(Option::is_some)
     }
 
     fn clip_polygon(
@@ -380,29 +401,8 @@ impl<'a> ShapeSink<'a> {
         points: &[[f32; 2]],
         transform: Option<Affine2>,
     ) -> Option<Vec<[f32; 2]>> {
-        if points.len() < 3 {
-            return None;
-        }
-        let mut rings = self.clips.iter().flatten();
-        match transform {
-            Some(t) => {
-                self.clip_a.clear();
-                self.clip_a.extend(points.iter().map(|&p| t.transform_point(p)));
-            }
-            None => {
-                let Some(first) = rings.next() else {
-                    return Some(points.to_vec());
-                };
-                clip_poly_against_convex_with(points, first, &mut self.clip_a, &mut self.clip_b);
-            }
-        }
-        for ring in rings {
-            if self.clip_a.len() < 3 {
-                return None;
-            }
-            clip_poly_against_convex_in_place(&mut self.clip_a, ring, &mut self.clip_b);
-        }
-        (self.clip_a.len() >= 3).then(|| self.clip_a.clone())
+        let s = &mut self.scratch.scratch;
+        clip_polygon_with(&s.clips, points, transform, &mut s.clip_a, &mut s.clip_b)
     }
 
     fn emit_simple_fill(
@@ -535,3 +535,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "sink_fast_tests.rs"]
+mod sink_fast_tests;
