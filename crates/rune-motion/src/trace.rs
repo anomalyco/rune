@@ -127,7 +127,7 @@ pub mod flags {
     pub const LOOPING: u32 = 32;
     /// Draws nothing and holds nothing: a hit or hover zone, a spacer.
     pub const BLANK: u32 = 64;
-    /// Airborne launch or unclipped matched flight.
+    /// Airborne launch, matched flight, or text flight.
     pub const FLYING: u32 = 128;
 }
 

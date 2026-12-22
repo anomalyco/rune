@@ -192,6 +192,7 @@ impl RuntimeCore {
         if !sel_ranges.is_sorted_by_key(|r| r.0) { sel_ranges.sort_by_key(|r| r.0); }
         let menu_held = self.menu_held_input();
         let sem_view = self.semantic_view();
+        let flying_idx = commit::apply::flying::FlyingIndex::new(&self.motion.flying);
         let mut elements: Vec<ElementInfo> =
             crate::runtime::semantic::hooks::with_accessible_name_lookup(sem_view, |accessible_name| {
                 let build = |i: usize| {
@@ -276,7 +277,7 @@ impl RuntimeCore {
                                 let k = parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(1.0, |h| self.paint.inh_cold_of(h).still.0);
                                 scrolled = [scrolled[0] - fix[0] * k, scrolled[1] - fix[1] * k];
                             }
-                            if lifted.is_none() && self.motion.flying.iter().any(|f| f.0 == id) {
+                            if lifted.is_none() && flying_idx.contains(id) {
                                 let is_launch = self.motion.launches().launched(id);
                                 let in_place = self.tree.node(j).vis.flight_in_place && !is_launch;
                                 lifted = Some(parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or((1.0, 0), |h| {
@@ -342,7 +343,7 @@ impl RuntimeCore {
                             inert: !self.allowed(i) || exiting,
                             disabled,
                             exiting,
-                            flying: self.motion.launches().flying(n.id),
+                            flying: !self.reduced_motion && (flying_idx.contains(n.id) || flight.is_some()),
                             path: n.path.to_string(),
                             key: n.key.as_deref().map(str::to_owned),
                             test_id: n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned),
