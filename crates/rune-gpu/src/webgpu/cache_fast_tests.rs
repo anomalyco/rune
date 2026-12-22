@@ -3,7 +3,6 @@
 
 use core::cell::RefCell;
 use std::collections::VecDeque;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
 use super::{
@@ -293,8 +292,11 @@ fn drops_evicted_transient_and_remaining_values_in_fifo_order() {
     assert_eq!(drops.borrow().len(), 1 + MAX_STR_CACHE_ENTRIES * 2);
 }
 
+#[cfg(panic = "unwind")]
 #[test]
 fn make_panic_leaves_cache_unallocated_or_consistent() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     let mut cache = BoundedStrCache::<usize>::new();
     let empty_res = catch_unwind(AssertUnwindSafe(|| {
         cache.with_or_insert("boom-empty", |_| panic!("make failed"), |&v| v)
