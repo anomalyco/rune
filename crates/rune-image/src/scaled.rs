@@ -167,40 +167,42 @@ impl RowDownsampler {
         })
     }
 
-    /// Feeds one opaque sRGB RGB8 source row (`src_w * 3` bytes).
+    /// Feeds one opaque sRGB RGB8 source row (`src_w * 3` bytes), skipping horizontal work when
+    /// the row carries zero weight in every output span while still advancing and flushing rows.
     pub(crate) fn push_rgb_row(&mut self, row: &[u8]) -> Result<(), ImageError> {
         if self.rows_fed >= self.src_h || row.len() != self.src_w as usize * 3 {
             return Err(ImageError("RGB row length or count mismatch".into()));
         }
-        let pixels = row.as_chunks::<3>().0;
-        match &mut self.accum {
-            RowAccum::Opaque { horiz, .. } => {
-                horiz_opaque_rgb(pixels, &self.x_weights, horiz);
-            }
-            RowAccum::Rgba { horiz, .. } => {
-                let mut tmp = Vec::with_capacity(pixels.len());
-                for p in pixels {
-                    tmp.push([p[0], p[1], p[2], 255]);
+        if self.next_row_has_weight() {
+            let pixels = row.as_chunks::<3>().0;
+            match &mut self.accum {
+                RowAccum::Opaque { horiz, .. } => {
+                    horiz_opaque_rgb(pixels, &self.x_weights, horiz);
                 }
-                horiz_rgba(&tmp, &self.x_weights, horiz);
+                RowAccum::Rgba { horiz, .. } => {
+                    self.x_weights.horiz_rgb_into_rgba(pixels, horiz);
+                }
             }
         }
         self.accumulate_row();
         Ok(())
     }
 
-    /// Feeds one straight-alpha sRGB RGBA8 source row (`src_w * 4` bytes).
+    /// Feeds one straight-alpha sRGB RGBA8 source row (`src_w * 4` bytes), skipping horizontal work
+    /// when the row carries zero weight in every output span while still advancing and flushing.
     pub(crate) fn push_rgba_row(&mut self, row: &[u8]) -> Result<(), ImageError> {
         if self.rows_fed >= self.src_h || row.len() != self.src_w as usize * 4 {
             return Err(ImageError("RGBA row length or count mismatch".into()));
         }
-        let pixels = row.as_chunks::<4>().0;
-        match &mut self.accum {
-            RowAccum::Opaque { horiz, .. } => {
-                horiz_opaque_rgba(pixels, &self.x_weights, horiz);
-            }
-            RowAccum::Rgba { horiz, .. } => {
-                horiz_rgba(pixels, &self.x_weights, horiz);
+        if self.next_row_has_weight() {
+            let pixels = row.as_chunks::<4>().0;
+            match &mut self.accum {
+                RowAccum::Opaque { horiz, .. } => {
+                    horiz_opaque_rgba(pixels, &self.x_weights, horiz);
+                }
+                RowAccum::Rgba { horiz, .. } => {
+                    horiz_rgba(pixels, &self.x_weights, horiz);
+                }
             }
         }
         self.accumulate_row();
@@ -209,7 +211,7 @@ impl RowDownsampler {
 
     /// Returns `true` if the next source row (`self.rows_fed`) has a non-zero weight in at least
     /// one output row visited by [`Self::accumulate_row`].
-    #[cfg(feature = "png")]
+    #[cfg_attr(not(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "jpeg", feature = "exr")))), allow(dead_code))]
     #[inline]
     fn next_row_has_weight(&self) -> bool {
         let (sy, next_fed) = (self.rows_fed, self.rows_fed + 1);
@@ -301,6 +303,12 @@ impl RowDownsampler {
             return Err(ImageError("incomplete image rows during scaled decode".into()));
         }
         Ok((self.dst_w, self.dst_h, self.out))
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn set_y_weights_for_test(&mut self, y_weights: AxisWeights) {
+        self.y_weights = y_weights;
     }
 }
 

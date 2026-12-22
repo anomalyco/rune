@@ -94,6 +94,22 @@ pub(crate) fn horiz_rgba(row: &[[u8; 4]], x_weights: &AxisWeights, horiz: &mut [
     horiz_rgba_pixel::<[u8; 4], false>(row, x_weights, horiz);
 }
 
+/// Horizontal fixed-point linear-premultiplied filter for one opaque sRGB RGB8 row written into an
+/// RGBA accumulator (`alpha = 255`), avoiding a temporary per-row RGBA expansion buffer.
+#[cfg(any(
+    test,
+    feature = "png",
+    all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+    )
+))]
+#[allow(dead_code)]
+#[inline]
+pub(super) fn horiz_rgb_into_rgba(row: &[[u8; 3]], x_weights: &AxisWeights, horiz: &mut [[u32; 4]]) {
+    horiz_rgba_pixel::<[u8; 3], false>(row, x_weights, horiz);
+}
+
 #[inline]
 pub(super) fn horiz_rgba_pixel<P: SourcePixel, const PREMUL: bool>(
     row: &[P],
