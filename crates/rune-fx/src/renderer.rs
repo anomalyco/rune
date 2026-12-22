@@ -9,6 +9,7 @@ use rune_gpu::util::DeviceExt;
 
 #[path = "blur.rs"]
 mod blur;
+pub(crate) mod draw;
 #[path = "renderer_prepare.rs"]
 mod prepare;
 
@@ -648,44 +649,6 @@ impl FxRenderer {
     pub fn layer_bind_group(&self, layer: usize) -> Option<&rune_gpu::BindGroup> {
         let p = self.prepared.get(layer).copied().flatten()?;
         Some(self.binds.get(p.bind))
-    }
-
-    /// Draw one prepared layer (no-op when it was culled).
-    pub fn draw_layer(&self, pass: &mut rune_gpu::RenderPass<'_>, layer: usize) {
-        self.draw_layer_in(pass, self.format, [0.0; 2], layer);
-    }
-
-    /// `draw_layer` into a pass whose target has `format` (the renderer's own, or one from
-    /// `add_format`) and whose top-left pixel sits at `origin` in window device pixels: zero for
-    /// the frame target, `rune::render::EffectSite::origin` inside an isolated layer. Effects are
-    /// shaded in window coordinates; the viewport is shifted so they land in that target, so they
-    /// take the layer's opacity, blur and clip when it composites. Resets the viewport after.
-    pub fn draw_layer_in(&self, pass: &mut rune_gpu::RenderPass<'_>, format: rune_gpu::TextureFormat, origin: [f32; 2], layer: usize) {
-        if self.viewport[0] == 0 || self.viewport[1] == 0 || !origin[0].is_finite() || !origin[1].is_finite() {
-            return;
-        }
-        let Some(Some(p)) = self.prepared.get(layer) else { return };
-        let target = self.pipes.target(format).expect("FxRenderer::add_format first");
-        let shifted = origin != [0.0; 2];
-        if shifted {
-            pass.set_viewport(-origin[0], -origin[1], self.viewport[0] as f32, self.viewport[1] as f32, 0.0, 1.0);
-        }
-        pass.set_pipeline(self.pipes.get(target, p.kind, blend_index(p.blend)));
-        pass.set_bind_group(0, self.bg0.as_ref().unwrap(), &[]);
-        pass.set_bind_group(1, self.binds.get(p.bind), &[]);
-        pass.draw(0..4, p.instance..p.instance + 1);
-        if shifted {
-            pass.set_viewport(0.0, 0.0, self.viewport[0] as f32, self.viewport[1] as f32, 0.0, 1.0);
-        }
-    }
-
-    /// Draw every prepared layer with `place` in order.
-    pub fn draw_all(&self, pass: &mut rune_gpu::RenderPass<'_>, layers: &[FxLayer], place: Option<Place>) {
-        for (i, l) in layers.iter().enumerate() {
-            if place.is_none_or(|p| p == l.place) {
-                self.draw_layer(pass, i);
-            }
-        }
     }
 
     /// Bind a per-slot `backdrop` (`EffectSite::backdrop`) to `layer`. `blur_backdrop` calls this
