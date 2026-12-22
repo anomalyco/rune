@@ -534,9 +534,9 @@ fn give_back_drops_freed_image_pages_at_rest_and_all_pages_when_hidden_and_wakes
     assert_eq!(renderer.image_texture_count(), 2);
     assert_eq!(renderer.image_texture_bytes(), page0_bytes + page1_bytes);
     #[cfg(feature = "test-gpu-counters")]
-    let (tex_before_rest, mem_before_rest) = {
+    let (tex_before_rest, mem_before_rest, layers_before_rest) = {
         let c = gpu.device.get_internal_counters().hal;
-        (c.textures.read(), c.texture_memory.read())
+        (c.textures.read(), c.texture_memory.read(), renderer.layer_stats().targets as isize)
     };
 
     // Idle rest (Host::give_back(false)): interior page 0 is emptied by rest() and pruned from GPU;
@@ -553,7 +553,7 @@ fn give_back_drops_freed_image_pages_at_rest_and_all_pages_when_hidden_and_wakes
     #[cfg(feature = "test-gpu-counters")]
     {
         let c = gpu.device.get_internal_counters().hal;
-        assert_eq!(c.textures.read(), tex_before_rest - 1, "idle rest frees emptied page 0 HAL texture");
+        assert_eq!(c.textures.read(), tex_before_rest - 1 - (layers_before_rest - renderer.layer_stats().targets as isize), "idle rest frees emptied page 0 and uncached layer HAL textures");
         if mem_before_rest > base_mem {
             assert!(c.texture_memory.read() < mem_before_rest, "idle rest reclaims page 0 HAL texture memory");
         }

@@ -605,3 +605,385 @@ fn page_vertex_slab_overflow_on_skip_fails_closed_and_retries() {
     assert!(*p.vertices.buffer() != buf1);
     assert!(ba.uniform_writes > uw1);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn visible_idle_give_back_releases_ephemeral_fx_targets_and_preserves_caches() {
+    use bytemuck::Zeroable;
+
+    use crate::RendererFxAccessExt as _;
+    use crate::layers::Disposition;
+    use crate::residency::GpuResourceKind;
+    use crate::{
+        DropShadowEntry, Instance, KIND_RECT, LAYER_DROP_SHADOW_PARAM,
+        LAYER_SCROLL_FADE_BLUR_PARAM, LayerDropShadowDraw, LayerScrollFadeBlurDraw, LayerSpec,
+        NO_CLIP, OFFSCREEN_FORMAT, Renderer, ScrollFadeBlurEdge,
+    };
+
+    crate::install_fx_bootstrap();
+    crate::layers::register_layer_effects();
+    let Some((device, queue)) = fx_test_device_and_queue() else { return };
+
+    let vp = (320u32, 320u32);
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some("idle fx targets test target"),
+        size: rune_gpu::Extent3d { width: vp.0, height: vp.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::TEXTURE_BINDING
+            | rune_gpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
+    renderer.set_cache_budget(16 * 1024 * 1024);
+    let mut atlas = rune_text::Atlas::new();
+    let images = rune_image::pixels::ImageAtlas::default();
+
+    let mk_rect = |rect: [f32; 4]| Instance {
+        rect,
+        fill: [0.3, 0.6, 0.9, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let mk_cached = |node: u64, sig: u64, rect: [f32; 4], child: [f32; 4], clip: [f32; 4]| {
+        let mut begin = Instance::begin_layer(rect, clip, LayerSpec::default());
+        begin.params[3] = 1.0;
+        begin.radii = crate::pack_u64_f32(node);
+        begin.uv = crate::pack_u64_f32(sig);
+        [begin, mk_rect(child), Instance::end_layer()]
+    };
+
+    let mut instances = Vec::with_capacity(18);
+    // 0: monolithic El::cache; 1: oversized tiled El::cache; 2: uncached isolated Render.
+    instances.extend(mk_cached(10, 1, [0.0, 0.0, 48.0, 48.0], [0.0, 0.0, 32.0, 32.0], NO_CLIP));
+    instances.extend(mk_cached(
+        20,
+        1,
+        [0.0, 0.0, 5000.0, 5000.0],
+        [64.0, 0.0, 32.0, 32.0],
+        [64.0, 0.0, 128.0, 64.0],
+    ));
+    instances.extend([
+        Instance::begin_layer(
+            [140.0, 0.0, 48.0, 48.0],
+            NO_CLIP,
+            LayerSpec { opacity: 0.5, ..Default::default() },
+        ),
+        mk_rect([140.0, 0.0, 48.0, 48.0]),
+        Instance::end_layer(),
+    ]);
+    // 3: ScrollFadeBlur; 4: DropShadow; 5: BlurAtlas + shared blur pool.
+    let sfb_at = instances.len() as u32;
+    let sfb_clip = [0.0, 80.0, 96.0, 176.0];
+    let sfb_draw = LayerScrollFadeBlurDraw::new(
+        sfb_at,
+        sfb_clip,
+        [
+            ScrollFadeBlurEdge::default(),
+            ScrollFadeBlurEdge { strip_width_px: 24.0, sigma_edge_px: 4.0 },
+            ScrollFadeBlurEdge::default(),
+            ScrollFadeBlurEdge::default(),
+        ],
+    )
+    .expect("active top scroll-fade-blur strip");
+    let mut sfb_begin = Instance::begin_layer(
+        [sfb_clip[0], sfb_clip[1], sfb_clip[2] - sfb_clip[0], sfb_clip[3] - sfb_clip[1]],
+        sfb_clip,
+        LayerSpec::default(),
+    );
+    sfb_begin.params[3] = LAYER_SCROLL_FADE_BLUR_PARAM;
+    sfb_begin.uv = crate::pack_u64_f32(sfb_draw.state_hash);
+    instances.extend([sfb_begin, mk_rect([0.0, 80.0, 96.0, 40.0]), Instance::end_layer()]);
+
+    let ds_at = instances.len() as u32;
+    let ds_rect = [120.0, 80.0, 48.0, 48.0];
+    let ds_draw = LayerDropShadowDraw::new(
+        ds_at,
+        ds_rect,
+        &[DropShadowEntry { offset_px: [0.0, 2.0], sigma_px: 6.0, color: [0.0, 0.0, 0.0, 0.5] }],
+    )
+    .expect("valid drop shadow draw");
+    let mut ds_begin = Instance::begin_layer(ds_rect, NO_CLIP, LayerSpec::default());
+    ds_begin.params[3] = LAYER_DROP_SHADOW_PARAM;
+    ds_begin.uv = crate::pack_u64_f32(ds_draw.state_hash);
+    instances.extend([ds_begin, mk_rect(ds_rect), Instance::end_layer()]);
+
+    instances.extend([
+        Instance::begin_layer(
+            [200.0, 80.0, 48.0, 48.0],
+            NO_CLIP,
+            LayerSpec { blur: 6.0, ..Default::default() },
+        ),
+        mk_rect([200.0, 80.0, 48.0, 48.0]),
+        Instance::end_layer(),
+    ]);
+
+    let run_frame = |r: &mut Renderer, a: &mut rune_text::Atlas, paint: u64| {
+        r.set_layer_scroll_fade_blurs(std::slice::from_ref(&sfb_draw));
+        r.set_layer_drop_shadows(std::slice::from_ref(&ds_draw));
+        r.next_instances(paint, None, &instances);
+        r.prepare_ui(&device, &queue, a, &instances, vp);
+        let mut enc = device.create_command_encoder(&Default::default());
+        r.draw(&mut enc, &view, [0.0, 0.0, 0.0, 1.0]);
+        let _ = r.submit(&queue, enc);
+        rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
+    };
+
+    run_frame(&mut renderer, &mut atlas, 1);
+    run_frame(&mut renderer, &mut atlas, 2);
+
+    let (cached_id, had_ba, had_pool) = {
+        let fx = renderer.layers_fx();
+        let cached = fx.targets[0].as_ref().expect("monolithic cache target");
+        assert_eq!(cached.cache, Some((10, 1)));
+        assert!(fx.tiled.active.iter().any(|al| al.node == 20), "tiled cache must be active");
+        assert!(fx.targets[2].as_ref().is_some_and(|t| t.cache.is_none()));
+        assert!(fx.scroll_fade_blur.has_targets());
+        assert!(fx.drop_shadow.has_targets());
+        assert!(fx.plan_guard.is_some());
+        if fx.blur.is_some() {
+            assert!(!fx.blur_pool.is_empty());
+        }
+        (cached.identity, fx.blur_atlas.has_targets(), !fx.blur_pool.is_empty())
+    };
+
+    // An open unsubmitted encoder pins ephemeral targets across visible idle rest.
+    let mut held_enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut held_enc, &view, [0.0, 0.0, 0.0, 1.0]);
+    renderer.give_back(false, &mut atlas.resident_caches, &images);
+    {
+        let fx = renderer.layers_fx();
+        assert!(fx.targets[2].is_some(), "unsubmitted encoder must retain uncached target");
+        assert!(fx.scroll_fade_blur.has_targets(), "unsubmitted encoder must retain sfb strips");
+        assert!(fx.drop_shadow.has_targets(), "unsubmitted encoder must retain drop shadow");
+        assert_eq!(fx.blur_atlas.has_targets(), had_ba);
+        assert_eq!(!fx.blur_pool.is_empty(), had_pool);
+        assert!(fx.plan_guard.is_some());
+    }
+    let _ = renderer.submit(&queue, held_enc);
+    rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
+
+    let before_usage = renderer.gpu_resource_usage_for(0);
+    let gen_before = renderer.uploads.buffer_gen;
+    let seq_before = renderer.prepare_seq();
+    renderer.give_back(false, &mut atlas.resident_caches, &images);
+    let after_usage = renderer.gpu_resource_usage_for(0);
+    let staging = renderer.uploads.staging.clone().expect("staging");
+    {
+        let fx = renderer.layers_fx();
+        assert!(fx.targets[0].as_ref().is_some_and(|t| t.identity == cached_id && t.cache == Some((10, 1))));
+        assert!(fx.tiled.active.iter().any(|al| al.node == 20));
+        assert!(fx.targets[2].is_none());
+        assert!(fx.targets[4].is_none());
+        assert!(fx.targets[5].is_none());
+        assert!(!fx.scroll_fade_blur.has_targets());
+        assert!(!fx.drop_shadow.has_targets());
+        assert!(!fx.blur_atlas.has_targets());
+        assert!(fx.blur_pool.is_empty());
+        assert!(fx.plan_guard.is_none());
+    }
+    assert_ne!(renderer.uploads.buffer_gen, gen_before);
+    assert_ne!(renderer.prepare_seq(), seq_before);
+    assert_eq!(atlas.resident_caches.get(&10), Some(&1));
+    assert!(renderer.layer_stats().extra_passes >= 1);
+    assert!(crate::layers::rest::unconfirmed_extra_passes(&renderer) >= 1);
+    assert!(!renderer.can_keep_unchanged_layers(instances.len(), vp, &staging));
+    assert!(after_usage.bytes(GpuResourceKind::LayerTargetsLive) < before_usage.bytes(GpuResourceKind::LayerTargetsLive));
+    assert!(after_usage.bytes(GpuResourceKind::LayerBlurScratch) < before_usage.bytes(GpuResourceKind::LayerBlurScratch));
+
+    // Repeating visible idle rest is idempotent once ephemeral targets are released.
+    let (gen_after, seq_after) = (renderer.uploads.buffer_gen, renderer.prepare_seq());
+    renderer.give_back(false, &mut atlas.resident_caches, &images);
+    assert_eq!((renderer.uploads.buffer_gen, renderer.prepare_seq()), (gen_after, seq_after));
+
+    // Wake re-prepares ephemeral targets and re-claims the surviving El::cache without re-rasterizing.
+    renderer.set_layer_scroll_fade_blurs(std::slice::from_ref(&sfb_draw));
+    renderer.set_layer_drop_shadows(std::slice::from_ref(&ds_draw));
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    {
+        let fx = renderer.layers_fx();
+        assert!(matches!(fx.planner.dispositions[0], Disposition::Cached { cache: Some((10, 1)), .. }));
+        assert!(fx.targets[0].as_ref().is_some_and(|t| t.identity == cached_id));
+        assert!(fx.targets[2].is_some());
+        assert!(fx.scroll_fade_blur.has_targets());
+        assert!(fx.drop_shadow.has_targets());
+        assert_eq!(fx.blur_atlas.has_targets(), had_ba);
+        assert_eq!(!fx.blur_pool.is_empty(), had_pool);
+        assert!(fx.plan_guard.is_some());
+    }
+    let mut wake_enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut wake_enc, &view, [0.0, 0.0, 0.0, 1.0]);
+    let _ = renderer.submit(&queue, wake_enc);
+    rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn visible_idle_give_back_keeps_plan_guard_and_baseline_warm_for_flat_and_cached_only_ui() {
+    use bytemuck::Zeroable;
+
+    use crate::RendererFxAccessExt as _;
+    use crate::{Instance, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Renderer};
+
+    crate::install_fx_bootstrap();
+    crate::layers::register_layer_effects();
+    let Some((device, queue)) = fx_test_device_and_queue() else { return };
+
+    let vp = (128u32, 128u32);
+    let images = rune_image::pixels::ImageAtlas::default();
+    let rect = Instance {
+        rect: [8.0, 8.0, 48.0, 48.0],
+        fill: [0.4, 0.7, 0.2, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+
+    // 1. Flat UI: zero ephemeral targets dropped, so UI baseline metadata stays warm.
+    let mut flat_r = Renderer::new(&device, OFFSCREEN_FORMAT);
+    let mut flat_atlas = rune_text::Atlas::new();
+    let flat = [rect];
+    flat_r.next_instances(1, None, &flat);
+    flat_r.prepare_ui(&device, &queue, &mut flat_atlas, &flat, vp);
+    let (gen0, seq0) = (flat_r.uploads.buffer_gen, flat_r.prepare_seq());
+    flat_r.give_back(false, &mut flat_atlas.resident_caches, &images);
+    assert_eq!((flat_r.uploads.buffer_gen, flat_r.prepare_seq()), (gen0, seq0));
+    assert!(flat_r.matches_prepared_ui_baseline(1, flat.len()));
+
+    // 2. El::cache-only UI: target survives and both plan_guard and UI baseline stay warm.
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some("cached only idle rest target"),
+        size: rune_gpu::Extent3d { width: vp.0, height: vp.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let mut cached_r = Renderer::new(&device, OFFSCREEN_FORMAT);
+    cached_r.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
+    let mut cached_atlas = rune_text::Atlas::new();
+    let mut begin = Instance::begin_layer(rect.rect, NO_CLIP, LayerSpec::default());
+    begin.params[3] = 1.0;
+    begin.radii = crate::pack_u64_f32(10);
+    begin.uv = crate::pack_u64_f32(1);
+    let cached = [begin, rect, Instance::end_layer()];
+    for paint in [1u64, 2] {
+        cached_r.next_instances(paint, None, &cached);
+        cached_r.prepare_ui(&device, &queue, &mut cached_atlas, &cached, vp);
+        let mut enc = device.create_command_encoder(&Default::default());
+        cached_r.draw(&mut enc, &view, [0.0, 0.0, 0.0, 1.0]);
+        let _ = cached_r.submit(&queue, enc);
+        rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
+    }
+    let guard_before = cached_r.layers_fx().plan_guard;
+    assert!(guard_before.is_some());
+    let (gen1, seq1) = (cached_r.uploads.buffer_gen, cached_r.prepare_seq());
+    cached_r.give_back(false, &mut cached_atlas.resident_caches, &images);
+    let staging = cached_r.uploads.staging.clone().expect("staging");
+    assert!(cached_r.layers_fx().plan_guard == guard_before);
+    assert_eq!((cached_r.uploads.buffer_gen, cached_r.prepare_seq()), (gen1, seq1));
+    assert!(cached_r.matches_prepared_ui_baseline(2, cached.len()));
+    assert!(cached_r.layers_fx().targets[0].as_ref().is_some_and(|t| t.cache == Some((10, 1))));
+    assert_eq!(cached_r.layer_stats().extra_passes, 0);
+    assert!(cached_r.can_keep_unchanged_layers(cached.len(), vp, &staging));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn visible_idle_give_back_preserves_borrowed_over_budget_elided_cache() {
+    use bytemuck::Zeroable;
+
+    use crate::RendererFxAccessExt as _;
+    use crate::layers::Disposition;
+    use crate::{Instance, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer};
+
+    crate::install_fx_bootstrap();
+    crate::layers::register_layer_effects();
+    let Some((device, queue)) = fx_test_device_and_queue() else { return };
+
+    let vp = (128u32, 128u32);
+    let out = Offscreen::with_format(&device, vp.0, vp.1, OFFSCREEN_FORMAT);
+    let readback = device.adapter_info().backend != rune_gpu::Backend::Noop;
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
+    let mut atlas = rune_text::Atlas::new();
+    let images = rune_image::pixels::ImageAtlas::default();
+
+    let mut begin = Instance::begin_layer([16.0, 16.0, 48.0, 48.0], NO_CLIP, LayerSpec::default());
+    begin.params[3] = 1.0;
+    begin.radii = crate::pack_u64_f32(55);
+    begin.uv = crate::pack_u64_f32(1);
+    let rect = Instance {
+        rect: [16.0, 16.0, 48.0, 48.0],
+        fill: [0.2, 0.8, 0.4, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let seeded = [begin, rect, Instance::end_layer()];
+    let elided = [begin, Instance::end_layer()];
+    let draw_once = |r: &Renderer| {
+        let mut enc = device.create_command_encoder(&Default::default());
+        r.draw(&mut enc, &out.view, [0.0, 0.0, 0.0, 1.0]);
+        if readback {
+            out.copy(&mut enc);
+        }
+        let _ = r.submit(&queue, enc);
+        if readback {
+            Some(out.read(&device))
+        } else {
+            rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
+            None
+        }
+    };
+
+    // Frame 1 seeds the cache target under the default budget.
+    renderer.next_instances(1, None, &seeded);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &seeded, vp);
+    let _ = draw_once(&renderer);
+    let cached_id = renderer.layers_fx().targets[0].as_ref().expect("seeded cache").identity;
+    assert_eq!(atlas.resident_caches.get(&55), Some(&1));
+
+    // Frame 2 shrinks budget to 0 and submits an elided marker-only scope, borrowing the texture
+    // with `Disposition::Cached { cache: None }` (`t.cache == None`).
+    renderer.set_cache_budget(0);
+    renderer.next_instances(2, None, &elided);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &elided, vp);
+    let before_px = draw_once(&renderer);
+    {
+        let fx = renderer.layers_fx();
+        assert!(matches!(fx.planner.dispositions[0], Disposition::Cached { cache: None, .. }));
+        assert!(fx.targets[0].as_ref().is_some_and(|t| t.identity == cached_id && t.cache.is_none()));
+    }
+    if let Some(px) = &before_px {
+        let off = ((32 * vp.0 + 32) * 4) as usize;
+        assert!(px[off + 1] > 150 && px[off + 3] == 255, "borrowed cache must draw green pixels");
+    }
+
+    // Visible idle rest must keep the borrowed target alive and leave plan_guard/baseline intact.
+    let guard_before = renderer.layers_fx().plan_guard;
+    let (gen_before, seq_before) = (renderer.uploads.buffer_gen, renderer.prepare_seq());
+    renderer.give_back(false, &mut atlas.resident_caches, &images);
+    {
+        let fx = renderer.layers_fx();
+        assert!(fx.targets[0].as_ref().is_some_and(|t| t.identity == cached_id && t.cache.is_none()));
+        assert!(fx.plan_guard == guard_before);
+    }
+    assert_eq!((renderer.uploads.buffer_gen, renderer.prepare_seq()), (gen_before, seq_before));
+    assert_eq!((renderer.layer_stats().targets, renderer.layer_stats().extra_passes), (1, 0));
+
+    // Direct first-wake draw without re-preparing must reproduce the borrowed cache pixels.
+    let wake_px = draw_once(&renderer);
+    if readback {
+        assert_eq!(wake_px, before_px, "first-wake draw must match borrowed over-budget cache pixels");
+    }
+}
