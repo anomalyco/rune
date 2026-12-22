@@ -715,9 +715,9 @@ fn expand_to_and_reveal_preserve_visible_version_when_unchanged() {
     st.expand_to("c");
     let v5 = st.visible_version();
     assert!(st.insert(Some("b"), "f".into(), false));
-    assert!(st.visible.borrow().is_none());
+    assert!(st.visible.borrow().dirty);
     st.expand_to("f");
-    assert!(st.visible.borrow().is_none());
+    assert!(st.visible.borrow().dirty);
     assert_ne!(st.visible_version(), v5);
     assert_eq!(st.visible_row("f"), Some(4));
 }
@@ -774,4 +774,178 @@ fn filtered_expand_to_skips_rebuild_when_visible_and_persists_open_state() {
     assert!(st.is_expanded("a") && st.is_expanded("b"));
     assert_eq!(st.visible_row("c"), Some(2));
     assert_eq!(st.visible_row("d"), Some(3));
+}
+
+#[test]
+fn tree_state_is_send_and_shares_node_id_allocations() {
+    fn assert_send<T: Send>() {}
+    assert_send::<TreeState>();
+
+    let mut st = TreeState::with_capacity(2);
+    assert!(st.insert(None, "src".to_owned(), true));
+    let child = st.insert_under_index(Some(0), "src/lib.rs", false, 0).unwrap();
+    assert_eq!(child, 1);
+    for (idx, id) in [(0usize, "src"), (1usize, "src/lib.rs")] {
+        let (key, &mapped) = st.index.get_key_value(id).unwrap();
+        assert_eq!(mapped, idx);
+        assert!(Arc::ptr_eq(&st.nodes[idx].id, key));
+        assert_eq!(Arc::strong_count(&st.nodes[idx].id), 2);
+    }
+}
+
+fn assert_visible_bijection(st: &TreeState) {
+    let vis = st.rows();
+    assert_eq!(vis.row_of.len(), st.nodes.len());
+    let mut seen = vec![false; st.nodes.len()];
+    for (row, &node) in vis.rows.iter().enumerate() {
+        assert_eq!(vis.row_of[node], row);
+        assert!(!seen[node]);
+        seen[node] = true;
+    }
+    for (node, &was_seen) in seen.iter().enumerate() {
+        if !was_seen {
+            assert_eq!(vis.row_of[node], usize::MAX);
+        }
+    }
+}
+
+#[test]
+fn visible_cache_reuses_buffers_and_clears_stale_entries() {
+    let mut st = TreeState::with_capacity(43);
+    let a = st.insert_under_index(None, "a", true, 20).unwrap();
+    for i in 0..20 {
+        assert!(st.insert_under_index(Some(a), &format!("a_{i:02}"), false, 0).is_some());
+    }
+    let b = st.insert_under_index(None, "b", true, 20).unwrap();
+    for i in 0..20 {
+        assert!(st.insert_under_index(Some(b), &format!("b_{i:02}"), false, 0).is_some());
+    }
+    assert!(st.insert_under_index(None, "z", false, 0).is_some());
+    st.expand_all();
+    assert_eq!(st.visible_len(), 43);
+    assert_visible_bijection(&st);
+
+    let snap = {
+        let v = st.visible.borrow();
+        (v.rows.as_ptr(), v.rows.capacity(), v.row_of.as_ptr(), v.row_of.capacity(), v.stack.as_ptr(), v.stack.capacity())
+    };
+    st.toggle("a");
+    assert_eq!(st.visible_len(), 23);
+    assert_visible_bijection(&st);
+    assert_eq!(st.visible_row("a_00"), None);
+    assert_eq!(st.visible_row("b"), Some(1));
+    assert_eq!(st.visible_row("z"), Some(22));
+    st.toggle("a");
+    assert_eq!(st.visible_len(), 43);
+    assert_visible_bijection(&st);
+    let after_toggle = {
+        let v = st.visible.borrow();
+        (v.rows.as_ptr(), v.rows.capacity(), v.row_of.as_ptr(), v.row_of.capacity(), v.stack.as_ptr(), v.stack.capacity())
+    };
+    assert_eq!(after_toggle, snap);
+
+    let ids: Vec<String> = (0..st.len()).map(|i| st.id_of(i).to_owned()).collect();
+    st.sort_by(&mut |x, y| ids[y].cmp(&ids[x]));
+    assert_visible_bijection(&st);
+    assert_eq!(st.visible_id(0), Some("z"));
+
+    st.filter(&|i| ids[i] == "b_05");
+    assert_eq!(st.visible_len(), 2);
+    assert_visible_bijection(&st);
+    st.clear_filter();
+    assert_eq!(st.visible_len(), 43);
+    assert_visible_bijection(&st);
+    let after_ops = {
+        let v = st.visible.borrow();
+        (v.rows.as_ptr(), v.rows.capacity(), v.row_of.as_ptr(), v.row_of.capacity(), v.stack.as_ptr(), v.stack.capacity())
+    };
+    assert_eq!(after_ops, snap);
+
+    // `select_range`, `move_to(..., true)`, and `SelectAll` borrow the cached visible list directly.
+    st.set_multi(true);
+    assert!(st.set_disabled("b_18", true));
+    st.select("z");
+    st.select_range("b_17");
+    assert_eq!(st.selected().collect::<Vec<_>>(), ["z", "b", "b_19", "b_17"]);
+    let mut tx = Tx::default();
+    let down_shift = KeyEvent { key: Key::Down, mods: Mods { shift: true, ..Mods::NONE } };
+    assert_eq!(st.handle_key_with_default_labels(&down_shift, &mut tx), TreeKey::Handled);
+    assert!(st.is_selected("b_16"));
+    let cmd_a = KeyEvent { key: Key::Command('a'), mods: Mods { cmd: true, ..Mods::NONE } };
+    assert_eq!(st.handle_key_with_default_labels(&cmd_a, &mut tx), TreeKey::Handled);
+    assert_eq!(st.selected().count(), 42);
+    assert!(!st.is_selected("b_18"));
+
+    // Shrinking `nodes` truncates `row_of` without indexing out of bounds or leaving stale rows.
+    st.nodes.truncate(1);
+    st.nodes[0].children.clear();
+    st.roots.retain(|&idx| idx == 0);
+    st.index.retain(|_, idx| *idx == 0);
+    st.dirty();
+    assert_eq!(st.visible_len(), 1);
+    assert_visible_bijection(&st);
+    assert_eq!(st.visible.borrow().row_of, [0]);
+
+    let v_before_clear = st.visible_version();
+    st.clear();
+    {
+        let v = st.visible.borrow();
+        assert!(v.dirty);
+        assert_eq!((v.rows.capacity(), v.row_of.capacity(), v.stack.capacity()), (0, 0, 0));
+    }
+    assert_ne!(st.visible_version(), v_before_clear);
+    assert_eq!(st.visible_len(), 0);
+}
+
+#[test]
+fn with_capacity_insert_under_index_and_row_is_branch_parity() {
+    let mut by_id = TreeState::new();
+    let mut by_idx = TreeState::with_capacity(5);
+    assert!(by_idx.nodes.capacity() >= 5 && by_idx.index.capacity() >= 5);
+
+    assert!(by_id.insert(None, "empty".into(), true));
+    assert_eq!(by_idx.insert_under_index(None, "empty", true, 0), Some(0));
+
+    assert!(by_id.insert(None, "src".into(), true));
+    let src = by_idx.insert_under_index(None, "src", true, 2).unwrap();
+    assert_eq!(src, 1);
+    assert!(by_idx.nodes[src].children.capacity() >= 2);
+
+    for leaf in ["src/a.rs", "src/b.rs"] {
+        assert!(by_id.insert(Some("src"), leaf.into(), false));
+        assert!(by_idx.insert_under_index(Some(src), leaf, false, 0).is_some());
+    }
+    assert!(by_id.insert(None, "README.md".into(), false));
+    assert!(by_idx.insert_under_index(None, "README.md", false, 0).is_some());
+
+    // Duplicate IDs and out-of-range parent indices return `None` without mutating state.
+    assert_eq!(by_idx.visible_len(), 3);
+    assert!(!by_idx.visible.borrow().dirty);
+    assert_eq!(by_idx.insert_under_index(None, "src", true, 0), None);
+    assert_eq!(by_idx.insert_under_index(Some(src), "src/a.rs", false, 0), None);
+    assert_eq!(by_idx.insert_under_index(Some(99), "orphan", false, 0), None);
+    assert_eq!(by_idx.len(), 5);
+    assert!(!by_idx.contains("orphan"));
+    assert_eq!(by_idx.children(Some("src")).collect::<Vec<_>>(), ["src/a.rs", "src/b.rs"]);
+    assert!(!by_idx.visible.borrow().dirty);
+
+    by_id.expand_all();
+    by_idx.expand_all();
+    assert_eq!(by_id.visible_len(), by_idx.visible_len());
+    for r in 0..by_id.visible_len() {
+        let (ni_a, row_a) = by_id.row(r).unwrap();
+        let (ni_b, row_b) = by_idx.row(r).unwrap();
+        assert_eq!((ni_a, row_a), (ni_b, row_b));
+        assert_eq!(row_b.is_branch(), by_idx.is_branch(row_b.id));
+    }
+
+    // Under a filter, a matched branch with no shown children has `expanded == None` yet `is_branch() == true`.
+    let ids = ["empty", "src", "src/a.rs", "src/b.rs", "README.md"];
+    by_idx.filter(&|i| matches!(ids[i], "src" | "README.md"));
+    let (_, src_row) = by_idx.row(0).unwrap();
+    let (_, readme_row) = by_idx.row(1).unwrap();
+    assert_eq!((src_row.id, src_row.expanded, src_row.is_branch()), ("src", None, true));
+    assert_eq!((readme_row.id, readme_row.is_branch()), ("README.md", false));
+    assert!(!TreeRow::new("x", 0).is_branch());
+    assert!(TreeRow::new("x", 0).expanded(Some(false)).is_branch());
 }

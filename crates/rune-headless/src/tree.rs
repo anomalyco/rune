@@ -25,6 +25,7 @@ use std::cell::{Ref, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use rune::{KeyEvent, Mods, Tx};
@@ -59,15 +60,16 @@ pub struct TreeRow<'a> {
     multi: bool,
     editing: bool,
     disabled: bool,
+    branch: bool,
 }
 
 impl<'a> TreeRow<'a> {
     /// Creates a row state snapshot for drawing a tree item outside a [`TreeState`].
     pub fn new(id: &'a str, depth: u32) -> TreeRow<'a> {
-        TreeRow { id, depth, expanded: None, selected: false, cursor: false, matched: false, multi: false, editing: false, disabled: false }
+        TreeRow { id, depth, expanded: None, selected: false, cursor: false, matched: false, multi: false, editing: false, disabled: false, branch: false }
     }
     /// Sets the branch disclosure state (`Some(open)` for a branch, `None` for a leaf).
-    pub fn expanded(mut self, open: Option<bool>) -> Self { self.expanded = open; self }
+    pub fn expanded(mut self, open: Option<bool>) -> Self { self.expanded = open; self.branch = open.is_some(); self }
     /// Sets whether the row is selected.
     pub fn selected(mut self, on: bool) -> Self { self.selected = on; self }
     /// Sets whether this row belongs to a multi-select tree.
@@ -82,10 +84,13 @@ impl<'a> TreeRow<'a> {
     pub fn disabled(mut self, on: bool) -> Self { self.disabled = on; self }
     /// Whether this row is disabled.
     pub const fn is_disabled(&self) -> bool { self.disabled }
+    /// Whether the underlying node is a branch (even when a filter hides all of its children).
+    #[doc(hidden)]
+    pub const fn is_branch(&self) -> bool { self.branch || self.expanded.is_some() }
 }
 
 struct NodeMeta {
-    id: String,
+    id: Arc<str>,
     parent: Option<usize>,
     children: Vec<usize>,
     depth: u32,
@@ -100,19 +105,23 @@ enum Shown { Hidden, Path, Match }
 
 struct Filter { shown: Vec<Shown>, closed: Vec<bool> }
 
-struct Visible { rows: Vec<usize>, row_of: Vec<usize>, version: u64 }
+struct Visible { rows: Vec<usize>, row_of: Vec<usize>, stack: Vec<usize>, version: u64, dirty: bool }
+
+impl Visible {
+    fn new() -> Self { Self { rows: Vec::new(), row_of: Vec::new(), stack: Vec::new(), version: 0, dirty: true } }
+}
 
 /// Data-agnostic tree topology, expand/collapse state, filter, multi-selection, type-ahead
 /// buffer, and keyboard cursor shared by `rune_kit::TreeModel` and custom headless trees.
 pub struct TreeState {
     nodes: Vec<NodeMeta>,
-    index: HashMap<String, usize>,
+    index: HashMap<Arc<str>, usize>,
     roots: Vec<usize>,
     cursor: Option<usize>,
     anchor: Option<usize>,
     multi: bool,
     filter: Option<Filter>,
-    visible: RefCell<Option<Visible>>,
+    visible: RefCell<Visible>,
     type_ahead: TypeAhead,
     edit: Option<edit::TreeEdit>,
     key: String,
@@ -127,11 +136,14 @@ impl Default for TreeState {
 
 impl TreeState {
     /// Creates an empty tree state keyed `"tree"`.
-    pub fn new() -> Self {
+    pub fn new() -> Self { Self::with_capacity(0) }
+
+    #[doc(hidden)]
+    pub fn with_capacity(cap: usize) -> Self {
         Self {
-            nodes: Vec::new(), index: HashMap::new(), roots: Vec::new(),
+            nodes: Vec::with_capacity(cap), index: HashMap::with_capacity(cap), roots: Vec::new(),
             cursor: None, anchor: None, multi: false, filter: None,
-            visible: RefCell::new(None), type_ahead: TypeAhead::Idle, edit: None,
+            visible: RefCell::new(Visible::new()), type_ahead: TypeAhead::Idle, edit: None,
             key: "tree".into(), viewport: 0.0, row_height: 24.0, rtl: false,
         }
     }
@@ -154,7 +166,7 @@ impl TreeState {
     pub fn set_branch(&mut self, id: &str, branch: bool) { if let Some(&i) = self.index.get(id) { self.nodes[i].branch = branch; } }
     pub fn is_expanded(&self, id: &str) -> bool { self.index.get(id).is_some_and(|&i| self.open(i)) }
     pub fn is_selected(&self, id: &str) -> bool { self.index.get(id).is_some_and(|&i| self.nodes[i].selected) }
-    pub fn cursor(&self) -> Option<&str> { self.cursor.map(|c| self.nodes[c].id.as_str()) }
+    pub fn cursor(&self) -> Option<&str> { self.cursor.map(|c| self.id_of(c)) }
     pub fn clear_selection(&mut self) { self.nodes.iter_mut().for_each(|n| n.selected = false); }
     /// Marks `id` disabled or enabled, returning `true` when the node exists and changed.
     /// Disabling a selected node clears its selection.
@@ -208,7 +220,7 @@ impl TreeState {
         self.row_height = row_height;
     }
 
-    fn dirty(&mut self) { *self.visible.get_mut() = None; }
+    fn dirty(&mut self) { self.visible.get_mut().dirty = true; }
 
     /// Inserts `id` under `parent` (`None` for top level). Returns `false` if `id` already exists
     /// or `parent` is missing.
@@ -217,22 +229,27 @@ impl TreeState {
             Some(p) => match self.index.get(p) { Some(&p) => Some(p), None => return false },
             None => None,
         };
+        self.insert_under_index(parent, &id, branch, 0).is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn insert_under_index(&mut self, parent: Option<usize>, id: &str, branch: bool, child_cap: usize) -> Option<usize> {
+        let depth = match parent { Some(p) => self.nodes.get(p)?.depth + 1, None => 0 };
         let i = self.nodes.len();
         // One probe: a vacant slot both proves `id` is new and records its index.
-        let Entry::Vacant(slot) = self.index.entry(id) else {
-            return false;
+        let Entry::Vacant(slot) = self.index.entry(Arc::from(id)) else {
+            return None;
         };
-        let id = slot.key().clone();
+        let id = Arc::clone(slot.key());
         slot.insert(i);
-        let depth = parent.map_or(0, |p| self.nodes[p].depth + 1);
         match parent { Some(p) => self.nodes[p].children.push(i), None => self.roots.push(i) }
-        self.nodes.push(NodeMeta { id, parent, children: Vec::new(), depth, branch, open: false, selected: false, disabled: false });
+        self.nodes.push(NodeMeta { id, parent, children: Vec::with_capacity(child_cap), depth, branch, open: false, selected: false, disabled: false });
         if let Some(f) = &mut self.filter {
             f.shown.push(Shown::Hidden);
             f.closed.push(false);
         }
         self.dirty();
-        true
+        Some(i)
     }
 
     /// Removes all nodes, selection, cursor, filter, and inline edit state while keeping key, multi, viewport metrics, and `rtl`.
@@ -269,7 +286,7 @@ impl TreeState {
             Some(id) => self.index.get(id).map_or(&[][..], |&i| &self.nodes[i].children[..]),
             None => &self.roots[..],
         };
-        list.iter().map(|&c| self.nodes[c].id.as_str())
+        list.iter().map(|&c| self.id_of(c))
     }
 
     pub fn subtree_indices(&self, id: &str) -> impl Iterator<Item = usize> + '_ {
@@ -307,7 +324,7 @@ impl TreeState {
                 if !self.multi && self.nodes[c].selected { self.select_only(i); } else { self.cursor = Some(i); }
             }
             if let Some(a) = self.anchor && self.is_under(a, i) { self.anchor = Some(i); }
-            if self.edit.as_ref().is_some_and(|e| self.index.get(&e.id).is_some_and(|&ei| self.is_under(ei, i))) {
+            if self.edit.as_ref().is_some_and(|e| self.index.get(e.id.as_str()).is_some_and(|&ei| self.is_under(ei, i))) {
                 self.edit = None;
             }
         }
@@ -377,7 +394,7 @@ impl TreeState {
             }
         }
         if self.edit.as_ref().is_some_and(|e| {
-            self.index.get(&e.id).is_some_and(|&ei| self.nodes[ei].parent.is_some())
+            self.index.get(e.id.as_str()).is_some_and(|&ei| self.nodes[ei].parent.is_some())
         }) {
             self.edit = None;
             changed = true;
@@ -430,7 +447,7 @@ impl TreeState {
         let mut out = Vec::new();
         let mut stack: Vec<usize> = self.roots.iter().rev().copied().collect();
         while let Some(i) = stack.pop() {
-            if self.nodes[i].selected { out.push(self.nodes[i].id.as_str()); }
+            if self.nodes[i].selected { out.push(self.id_of(i)); }
             stack.extend(self.nodes[i].children.iter().rev());
         }
         out.into_iter()
@@ -456,21 +473,27 @@ impl TreeState {
     }
 
     pub fn select_range(&mut self, id: &str) {
-        let Some(&i) = self.index.get(id) else { return };
+        if let Some(&i) = self.index.get(id) { self.select_range_index(i); }
+    }
+
+    fn select_range_index(&mut self, i: usize) {
         if !self.multi { return self.select_only(i); }
         let anchor = self.anchor.unwrap_or(i);
-        let (a, b) = { let v = self.rows(); (v.row_of[anchor], v.row_of[i]) };
+        drop(self.rows());
+        let vis = self.visible.get_mut();
+        let (a, b) = (vis.row_of[anchor], vis.row_of[i]);
         if a == usize::MAX || b == usize::MAX { return self.select_only(i); }
-        let range: Vec<usize> = self.rows().rows[a.min(b)..=a.max(b)].to_vec();
-        self.clear_selection();
-        for j in range { if !self.nodes[j].disabled { self.nodes[j].selected = true; } }
+        for n in &mut self.nodes { n.selected = false; }
+        for &j in &vis.rows[a.min(b)..=a.max(b)] {
+            if !self.nodes[j].disabled { self.nodes[j].selected = true; }
+        }
         self.cursor = Some(i);
     }
 
     pub fn click(&mut self, id: &str, mods: Mods) -> bool {
         let Some(&i) = self.index.get(id) else { return false };
         if self.nodes[i].disabled { return false; }
-        if self.multi && mods.shift { self.select_range(id); return false; }
+        if self.multi && mods.shift { self.select_range_index(i); return false; }
         if self.multi && mods.cmd {
             self.nodes[i].selected = !self.nodes[i].selected;
             self.cursor = Some(i);
@@ -529,7 +552,7 @@ impl TreeState {
             (
                 self.cursor.is_some_and(|c| vis.row_of[c] == usize::MAX),
                 self.anchor.is_some_and(|a| vis.row_of[a] == usize::MAX),
-                self.edit.as_ref().is_some_and(|e| self.index.get(&e.id).is_none_or(|&i| vis.row_of[i] == usize::MAX)),
+                self.edit.as_ref().is_some_and(|e| self.index.get(e.id.as_str()).is_none_or(|&i| vis.row_of[i] == usize::MAX)),
             )
         };
         if hide_cursor { self.cursor = None; }
@@ -551,20 +574,28 @@ impl TreeState {
     }
 
     fn rows(&self) -> Ref<'_, Visible> {
-        if self.visible.borrow().is_none() {
+        if self.visible.borrow().dirty {
             static NEXT_VISIBLE_VERSION: AtomicU64 = AtomicU64::new(1);
-            let version = NEXT_VISIBLE_VERSION.fetch_add(1, AtomicOrdering::Relaxed);
-            let mut v = Visible { rows: Vec::new(), row_of: vec![usize::MAX; self.nodes.len()], version };
-            let mut stack: Vec<usize> = self.roots.iter().rev().copied().collect();
+            let mut v = self.visible.borrow_mut();
+            let Visible { rows, row_of, stack, version, dirty } = &mut *v;
+            row_of.truncate(self.nodes.len());
+            for &idx in rows.iter() {
+                if let Some(slot) = row_of.get_mut(idx) { *slot = usize::MAX; }
+            }
+            rows.clear();
+            row_of.resize(self.nodes.len(), usize::MAX);
+            stack.clear();
+            stack.extend(self.roots.iter().rev());
             while let Some(i) = stack.pop() {
                 if !self.shown(i) { continue; }
-                v.row_of[i] = v.rows.len();
-                v.rows.push(i);
+                row_of[i] = rows.len();
+                rows.push(i);
                 if self.open(i) { stack.extend(self.nodes[i].children.iter().rev()); }
             }
-            *self.visible.borrow_mut() = Some(v);
+            *version = NEXT_VISIBLE_VERSION.fetch_add(1, AtomicOrdering::Relaxed);
+            *dirty = false;
         }
-        Ref::map(self.visible.borrow(), |v| match v.as_ref() { Some(vis) => vis, None => unreachable!() })
+        self.visible.borrow()
     }
 
     fn shown(&self, i: usize) -> bool { self.filter.as_ref().is_none_or(|f| f.shown[i] != Shown::Hidden) }
@@ -634,16 +665,12 @@ impl TreeState {
             multi: self.multi,
             editing: self.is_editing(&n.id),
             disabled: n.disabled,
+            branch: n.branch || !n.children.is_empty(),
         }))
     }
 
     fn move_to(&mut self, i: usize, extend: bool) {
-        if extend && self.multi {
-            let id = self.nodes[i].id.clone();
-            self.select_range(&id);
-        } else {
-            self.select_only(i);
-        }
+        if extend && self.multi { self.select_range_index(i); } else { self.select_only(i); }
     }
 
     pub fn handle_key<'a>(
@@ -684,8 +711,10 @@ impl TreeState {
             TreeNavAction::Ignored => TreeKey::Ignored,
             TreeNavAction::Consume => TreeKey::Handled,
             TreeNavAction::SelectAll => {
-                let rows = self.rows().rows.clone();
-                for i in rows { if !self.nodes[i].disabled { self.nodes[i].selected = true; } }
+                drop(self.rows());
+                for &i in &self.visible.get_mut().rows {
+                    if !self.nodes[i].disabled { self.nodes[i].selected = true; }
+                }
                 TreeKey::Handled
             }
             TreeNavAction::Activate { row } => self.activate(row, tx),
@@ -699,7 +728,7 @@ impl TreeState {
                 let prefix = self.type_ahead.step(&t, tx.clock());
                 let matched = match label {
                     Some(label) => self.type_select(&prefix, label),
-                    None => self.type_select(&prefix, &|i| self.nodes[i].id.as_str()),
+                    None => self.type_select(&prefix, &|i| self.id_of(i)),
                 };
                 match matched {
                     Some(r) => self.go(r, false, tx),
@@ -720,13 +749,13 @@ impl TreeState {
         if self.nodes[i].branch || !self.nodes[i].children.is_empty() {
             return TreeKey::Handled;
         }
-        TreeKey::Open(self.nodes[i].id.clone())
+        TreeKey::Open(self.id_of(i).to_owned())
     }
 
     fn go(&mut self, row: usize, extend: bool, tx: &mut Tx) -> TreeKey {
         let i = self.rows().rows[row];
         self.move_to(i, extend);
-        tx.scroll_into_view_in(self.key.clone(), self.nodes[i].id.clone());
+        tx.scroll_into_view_in(self.key.clone(), self.id_of(i));
         TreeKey::Handled
     }
 

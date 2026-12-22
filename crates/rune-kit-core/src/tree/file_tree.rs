@@ -165,7 +165,7 @@ impl FileTree {
                 }
             }
         }
-        let mut sink = ModelSink { file_data, nodes: Vec::new() };
+        let mut sink = ModelSink { file_data, nodes: Vec::with_capacity(trie.node_cap()) };
         let meta = trie.finish(self.compact, self.dirs_first, self.key, &mut sink);
         TreeModel { meta, data: sink.nodes }
     }
@@ -232,7 +232,7 @@ struct FileMeta {
 
 trait TrieSink {
     fn prune(&mut self, file_idx: usize);
-    fn emit(&mut self, meta: &mut TreeState, parent: Option<&str>, name: String, path: String, file_idx: Option<usize>);
+    fn emit(&mut self, meta: &mut TreeState, parent: Option<usize>, name: String, path: String, file_idx: Option<usize>, child_cap: usize) -> Option<usize>;
 }
 
 const _: Option<&dyn TrieSink> = None;
@@ -247,19 +247,14 @@ impl<D> TrieSink for ModelSink<D> {
         self.file_data[file_idx] = None;
     }
 
-    fn emit(&mut self, meta: &mut TreeState, parent: Option<&str>, name: String, path: String, file_idx: Option<usize>) {
+    fn emit(&mut self, meta: &mut TreeState, parent: Option<usize>, name: String, path: String, file_idx: Option<usize>, child_cap: usize) -> Option<usize> {
         let (dir, data) = match file_idx {
-            Some(idx) => {
-                let Some(d) = self.file_data[idx].take() else {
-                    return;
-                };
-                (false, Some(d))
-            }
+            Some(idx) => (false, Some(self.file_data[idx].take()?)),
             None => (true, None),
         };
-        if meta.insert(parent, path.clone(), dir) {
-            self.nodes.push(FileNode { name, path, dir, data });
-        }
+        let idx = meta.insert_under_index(parent, &path, dir, child_cap)?;
+        self.nodes.push(FileNode { name, path, dir, data });
+        Some(idx)
     }
 }
 
@@ -414,6 +409,8 @@ impl FileTrie {
         Some(hint)
     }
 
+    fn node_cap(&self) -> usize { self.dirs.nodes.len().saturating_sub(1) + self.files.len() }
+
     #[inline(never)]
     fn finish(
         mut self,
@@ -422,7 +419,7 @@ impl FileTrie {
         key: Option<String>,
         sink: &mut dyn TrieSink,
     ) -> TreeState {
-        let mut meta = TreeState::new();
+        let mut meta = TreeState::with_capacity(self.node_cap());
         meta.set_key(key.unwrap_or_else(|| "files".to_owned()));
         if self.dirs.nodes[0].dir_count == 0 && self.dirs.nodes[0].file_count == 0 {
             return meta;
@@ -447,6 +444,7 @@ impl FileTrie {
             compact,
             dirs_first,
             path_buf: String::new(),
+            parent_idx: None,
             work: Vec::new(),
             dir_buf: Vec::new(),
             file_buf: Vec::new(),
@@ -455,33 +453,35 @@ impl FileTrie {
         scratch.schedule_children(&mut self.dirs.nodes, &mut self.files, 0, None, &mut meta, sink);
         while let Some(item) = scratch.work.pop() {
             match item {
-                EmitWork::Truncate(len) => scratch.path_buf.truncate(len),
+                EmitWork::Pop(len, parent) => { scratch.path_buf.truncate(len); scratch.parent_idx = parent; }
                 EmitWork::File(file_idx) => {
-                    emit_file(&mut self.files, file_idx, &mut meta, &mut scratch.path_buf, sink);
+                    emit_file(&mut self.files, file_idx, scratch.parent_idx, &mut meta, &mut scratch.path_buf, sink);
                 }
                 EmitWork::Dir(dir_idx) => {
-                    let prefix_len = scratch.path_buf.len();
+                    let (prefix_len, prev_parent) = (scratch.path_buf.len(), scratch.parent_idx);
                     let name = std::mem::take(&mut self.dirs.nodes[dir_idx].name);
-                    let has_children = self.dirs.nodes[dir_idx].dir_count > 0 || self.dirs.nodes[dir_idx].file_count > 0;
-                    if !has_children {
-                        emit_entry(name, None, &mut meta, &mut scratch.path_buf, sink);
+                    let child_cap = self.dirs.nodes[dir_idx].dir_count + self.dirs.nodes[dir_idx].file_count;
+                    if child_cap == 0 {
+                        emit_entry(name, None, prev_parent, &mut meta, &mut scratch.path_buf, sink);
                         continue;
                     }
-                    if prefix_len == 0 {
+                    let idx = if prefix_len == 0 {
                         scratch.path_buf.push_str(&name);
                         let path = name.clone();
-                        sink.emit(&mut meta, None, name, path, None);
+                        sink.emit(&mut meta, prev_parent, name, path, None, child_cap)
                     } else {
                         scratch.path_buf.push('/');
                         scratch.path_buf.push_str(&name);
                         let path = scratch.path_buf.clone();
-                        sink.emit(&mut meta, Some(&scratch.path_buf[..prefix_len]), name, path, None);
-                    }
+                        sink.emit(&mut meta, prev_parent, name, path, None, child_cap)
+                    };
+                    let Some(node_idx) = idx else { scratch.path_buf.truncate(prefix_len); continue; };
+                    scratch.parent_idx = Some(node_idx);
                     scratch.schedule_children(
                         &mut self.dirs.nodes,
                         &mut self.files,
                         dir_idx,
-                        Some(prefix_len),
+                        Some((prefix_len, prev_parent)),
                         &mut meta,
                         sink,
                     );
@@ -502,13 +502,14 @@ enum Child {
 enum EmitWork {
     Dir(usize),
     File(usize),
-    Truncate(usize),
+    Pop(usize, Option<usize>),
 }
 
 struct EmitScratch {
     compact: bool,
     dirs_first: bool,
     path_buf: String,
+    parent_idx: Option<usize>,
     work: Vec<EmitWork>,
     dir_buf: Vec<usize>,
     file_buf: Vec<usize>,
@@ -522,7 +523,7 @@ impl EmitScratch {
         dirs: &mut [DirNode],
         files: &mut [FileMeta],
         dir_idx: usize,
-        truncate_to: Option<usize>,
+        restore: Option<(usize, Option<usize>)>,
         meta: &mut TreeState,
         sink: &mut dyn TrieSink,
     ) {
@@ -534,23 +535,19 @@ impl EmitScratch {
             if file_count == 1 {
                 let file_idx = dirs[dir_idx].first_file;
                 if file_idx != NONE {
-                    emit_file(files, file_idx, meta, &mut self.path_buf, sink);
+                    emit_file(files, file_idx, self.parent_idx, meta, &mut self.path_buf, sink);
                 }
             } else if file_count > 1 {
                 collect_and_sort_files(files, dirs[dir_idx].first_file, file_count, &mut self.file_buf);
                 for &file_idx in &self.file_buf {
-                    emit_file(files, file_idx, meta, &mut self.path_buf, sink);
+                    emit_file(files, file_idx, self.parent_idx, meta, &mut self.path_buf, sink);
                 }
             }
-            if let Some(len) = truncate_to {
-                self.path_buf.truncate(len);
-            }
+            if let Some((len, parent)) = restore { self.path_buf.truncate(len); self.parent_idx = parent; }
             return;
         }
 
-        if let Some(len) = truncate_to {
-            self.work.push(EmitWork::Truncate(len));
-        }
+        if let Some((len, parent)) = restore { self.work.push(EmitWork::Pop(len, parent)); }
 
         if self.dirs_first || file_count == 0 {
             if file_count == 1 {
@@ -735,17 +732,19 @@ fn collect_and_sort_files(files: &[FileMeta], first: usize, count: usize, buf: &
 fn emit_file(
     files: &mut [FileMeta],
     file_idx: usize,
+    parent_idx: Option<usize>,
     meta: &mut TreeState,
     path_buf: &mut String,
     sink: &mut dyn TrieSink,
 ) {
     let name = std::mem::take(&mut files[file_idx].name);
-    emit_entry(name, Some(file_idx), meta, path_buf, sink);
+    emit_entry(name, Some(file_idx), parent_idx, meta, path_buf, sink);
 }
 
 fn emit_entry(
     name: String,
     file_idx: Option<usize>,
+    parent_idx: Option<usize>,
     meta: &mut TreeState,
     path_buf: &mut String,
     sink: &mut dyn TrieSink,
@@ -753,13 +752,13 @@ fn emit_entry(
     let prefix_len = path_buf.len();
     if prefix_len == 0 {
         let path = name.clone();
-        sink.emit(meta, None, name, path, file_idx);
+        sink.emit(meta, parent_idx, name, path, file_idx, 0);
         return;
     }
     path_buf.push('/');
     path_buf.push_str(&name);
     let path = path_buf.clone();
-    sink.emit(meta, Some(&path_buf[..prefix_len]), name, path, file_idx);
+    sink.emit(meta, parent_idx, name, path, file_idx, 0);
     path_buf.truncate(prefix_len);
 }
 

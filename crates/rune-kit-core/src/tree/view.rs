@@ -162,7 +162,7 @@ trait TreeRowOps: 'static {
     fn with_row(&self, s: StateRef<'_>, i: usize, finish: &dyn Fn(&TreeState, &TreeRow<'_>, TreeItem) -> El) -> El;
     fn has_checkboxes(&self) -> bool;
     fn checkbox_get(&self, s: StateRef<'_>, id: &str) -> Option<bool>;
-    fn bind_checkbox_toggle(&self, cb: Checkbox, id: String) -> Checkbox;
+    fn bind_checkbox_toggle(&self, cb: Checkbox, id: Rc<str>) -> Checkbox;
     fn build_editor(&self, row_id: &str, edit_snapshot: &TextEdit, item_label: &str, style: &TreeStyle, kit: &Kit) -> El;
     fn open_on_click(&self) -> bool;
     fn has_bg_menu(&self) -> bool;
@@ -207,7 +207,7 @@ impl<S: 'static, T: 'static> TreeRowOps for TypedTreeRows<S, T> {
     fn checkbox_get(&self, s: StateRef<'_>, id: &str) -> Option<bool> {
         self.checkboxes.as_ref().and_then(|(get_chk, _)| get_chk(s.downcast::<S>(), id))
     }
-    fn bind_checkbox_toggle(&self, cb: Checkbox, id: String) -> Checkbox {
+    fn bind_checkbox_toggle(&self, cb: Checkbox, id: Rc<str>) -> Checkbox {
         let Some((get_chk, set_chk)) = self.checkboxes.clone() else { return cb };
         cb.on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
             let next = get_chk(s, &id) != Some(true);
@@ -281,12 +281,12 @@ fn finish_tree_row(
     r: &TreeRow<'_>,
     mut item: TreeItem,
 ) -> El {
-    let (id, openable, is_disabled) = (r.id.to_owned(), r.expanded.is_some(), r.is_disabled());
-    let is_branch = m.is_branch(&id);
+    let id: Rc<str> = Rc::from(r.id);
+    let (openable, is_disabled, is_branch) = (r.expanded.is_some(), r.is_disabled(), r.is_branch());
     let check_state = if ops.has_checkboxes() {
         let state = ops.checkbox_get(s, &id);
         let mut cb = Checkbox::new(state == Some(true)).indeterminate(state.is_none()).disabled(is_disabled);
-        if !is_disabled { cb = ops.bind_checkbox_toggle(cb, id.clone()); }
+        if !is_disabled { cb = ops.bind_checkbox_toggle(cb, Rc::clone(&id)); }
         let checkbox = cb
             .build_with_tokens(cfg.checkbox_tokens)
             .key("checkbox")
@@ -320,20 +320,20 @@ fn finish_tree_row(
         // A click selects the row (Shift extends and Cmd toggles, in a multi-select tree);
         // on a folder it also opens or closes it, and with `open_on_click` a plain leaf
         // click invokes `on_open` once.
-        let (press_ops, pick) = (Rc::clone(ops), id.clone());
+        let (press_ops, pick) = (Rc::clone(ops), Rc::clone(&id));
         e = e.on_press(TxHandler::from_erased(move |s, tx| {
             handle_tree_row_press(press_ops.as_ref(), s, &pick, openable, is_branch, tx);
         }));
         if !is_branch && !ops.open_on_click() && ops.has_on_open() {
-            let (open_ops, target) = (Rc::clone(ops), id.clone());
+            let (open_ops, target) = (Rc::clone(ops), Rc::clone(&id));
             e = e.on_double_press(TxHandler::from_erased(move |s, tx| open_ops.on_open(s, &target, tx)));
         }
         if ops.has_drag_payload() {
-            let (drag_ops, drag_id) = (Rc::clone(ops), id.clone());
+            let (drag_ops, drag_id) = (Rc::clone(ops), Rc::clone(&id));
             e = e.on_drag_payload_handler(DragPayloadHandler::from_erased(move |s| drag_ops.drag_payload(s, &drag_id)));
         }
         if ops.has_drag_out() {
-            let (drag_ops, drag_id) = (Rc::clone(ops), id.clone());
+            let (drag_ops, drag_id) = (Rc::clone(ops), Rc::clone(&id));
             e = e.drag_out_handler(move |s| drag_ops.drag_out(s, &drag_id));
         }
         if ops.has_menu() {
