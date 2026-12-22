@@ -499,7 +499,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
                 fade,
             );
         }
-        if let Some((a, b)) = selectable::range_in_sorted(sel_ranges, i) {
+        if let Some((a, b)) = selectable::range_in(sel_ranges, i) {
             let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));
             // `::selection` with a colour recolours the selected glyphs, as a field's does.
             let (highlight, ink) = spec

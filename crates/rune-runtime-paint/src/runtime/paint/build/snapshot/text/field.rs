@@ -711,7 +711,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                 }
             }
         }
-        if let Some((a, b)) = selection::selectable::range_in_sorted(sel_ranges, i) {
+        if let Some((a, b)) = selection::selectable::range_in(sel_ranges, i) {
             let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));
             let (highlight, ink) = spec
                 .cold
