@@ -191,60 +191,97 @@ pub(super) fn line_x_span_pt(line: &MeasuredLine) -> (f32, f32) {
     (0.0, non_neg_finite(line.advance))
 }
 
+/// Resolves the caret `x` offset (logical points) for `(at, side)` on `line` in one pass over
+/// `line.carets` (or `line.clusters` when `carets` is empty), preserving exact priority and
+/// tie-breaking on unsorted or duplicate inputs. Note that when returning a cluster edge,
+/// `cluster_edges` (`cluster_is_rtl`) still inspects `line.clusters` to infer RTL direction.
 pub(super) fn caret_x_on_line(line: &MeasuredLine, at: usize, side: Affinity) -> f32 {
     let target_side = CaretSide::from_affinity(side);
-    if !line.carets.is_empty() {
-        if let Some(c) = line.carets.iter().find(|c| c.byte == at && c.side == target_side) {
-            return finite_or_zero(c.x);
+    if let Some((first, rest)) = line.carets.split_first() {
+        if first.byte == at && first.side == target_side {
+            return finite_or_zero(first.x);
         }
-        if let Some(c) = line.carets.iter().find(|c| c.byte == at) {
-            return finite_or_zero(c.x);
-        }
+        let mut same_byte = (first.byte == at).then_some(first);
         // Nearest caret stop without splitting mid-cluster.
-        let mut best = &line.carets[0];
-        let mut best_dist = best.byte.abs_diff(at);
-        for c in &line.carets[1..] {
-            let dist = c.byte.abs_diff(at);
-            if dist < best_dist
-                || (dist == best_dist
-                    && ((side == Affinity::Upstream && c.byte < best.byte)
-                        || (side == Affinity::Downstream && c.byte > best.byte)))
-            {
-                best = c;
-                best_dist = dist;
+        let mut best = first;
+        let mut best_dist = first.byte.abs_diff(at);
+        for c in rest {
+            if c.byte == at {
+                if c.side == target_side {
+                    return finite_or_zero(c.x);
+                }
+                if same_byte.is_none() {
+                    same_byte = Some(c);
+                }
+                continue;
+            }
+            if same_byte.is_none() {
+                let dist = c.byte.abs_diff(at);
+                if dist < best_dist
+                    || (dist == best_dist
+                        && ((side == Affinity::Upstream && c.byte < best.byte)
+                            || (side == Affinity::Downstream && c.byte > best.byte)))
+                {
+                    best = c;
+                    best_dist = dist;
+                }
             }
         }
-        return finite_or_zero(best.x);
+        return finite_or_zero(same_byte.unwrap_or(best).x);
     }
     if !line.clusters.is_empty() {
-        if side == Affinity::Upstream {
-            if let Some(cl) = line.clusters.iter().rev().find(|c| c.bytes.end == at) {
-                return cluster_edges(line, cl).4;
+        let mut last_end_eq: Option<&VisualCluster> = None;
+        let mut first_start_eq: Option<&VisualCluster> = None;
+        let mut first_inside: Option<&VisualCluster> = None;
+        let mut min_start: Option<&VisualCluster> = None;
+        let mut max_prev_end: Option<&VisualCluster> = None;
+        let mut max_end: Option<&VisualCluster> = None;
+        for cl in &line.clusters {
+            if cl.bytes.end == at {
+                last_end_eq = Some(cl);
             }
-            if let Some(cl) = line.clusters.iter().find(|c| c.bytes.start == at) {
-                return cluster_edges(line, cl).3;
+            if first_start_eq.is_none() && cl.bytes.start == at {
+                if side != Affinity::Upstream {
+                    return cluster_edges(line, cl).3;
+                }
+                first_start_eq = Some(cl);
             }
-        } else {
-            if let Some(cl) = line.clusters.iter().find(|c| c.bytes.start == at) {
-                return cluster_edges(line, cl).3;
+            if first_inside.is_none() && cl.bytes.start < at && at < cl.bytes.end {
+                first_inside = Some(cl);
             }
-            if let Some(cl) = line.clusters.iter().rev().find(|c| c.bytes.end == at) {
-                return cluster_edges(line, cl).4;
+            if min_start.is_none_or(|m| cl.bytes.start < m.bytes.start) {
+                min_start = Some(cl);
+            }
+            if cl.bytes.end <= at && max_prev_end.is_none_or(|m| cl.bytes.end >= m.bytes.end) {
+                max_prev_end = Some(cl);
+            }
+            if max_end.is_none_or(|m| cl.bytes.end >= m.bytes.end) {
+                max_end = Some(cl);
             }
         }
-        if let Some(cl) = line.clusters.iter().find(|c| c.bytes.start < at && at < c.bytes.end) {
+        if side == Affinity::Upstream {
+            if let Some(cl) = last_end_eq {
+                return cluster_edges(line, cl).4;
+            }
+            if let Some(cl) = first_start_eq {
+                return cluster_edges(line, cl).3;
+            }
+        } else if let Some(cl) = last_end_eq {
+            return cluster_edges(line, cl).4;
+        }
+        if let Some(cl) = first_inside {
             let (_, _, _, leading_x, trailing_x) = cluster_edges(line, cl);
             return if side == Affinity::Upstream { trailing_x } else { leading_x };
         }
-        if let Some(first) = line.clusters.iter().min_by_key(|c| c.bytes.start)
+        if let Some(first) = min_start
             && at < first.bytes.start
         {
             return cluster_edges(line, first).3;
         }
-        if let Some(prev) = line.clusters.iter().filter(|c| c.bytes.end <= at).max_by_key(|c| c.bytes.end) {
+        if let Some(prev) = max_prev_end {
             return cluster_edges(line, prev).4;
         }
-        if let Some(last) = line.clusters.iter().max_by_key(|c| c.bytes.end) {
+        if let Some(last) = max_end {
             return cluster_edges(line, last).4;
         }
     }

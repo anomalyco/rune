@@ -473,46 +473,51 @@ impl CustomTextLayout {
         Some(end + br)
     }
 
+    // `self.measured` and `self.scale` are `pub` fields without a mutation boundary, so keep
+    // sound linear semantics without caching monotonicity flags across them; fuse the priority
+    // passes into one scan while keeping immediate return on the first exact caret match.
     fn line_index_for_cursor(&self, at: usize, side: Affinity) -> Option<usize> {
         let lines = &self.measured.lines;
         if lines.is_empty() {
             return None;
         }
         let target_side = CaretSide::from_affinity(side);
-        if let Some(i) = lines
-            .iter()
-            .position(|l| l.carets.iter().any(|c| c.byte == at && c.side == target_side))
-        {
-            return Some(i);
-        }
-        if side == Affinity::Upstream
-            && let Some(i) = lines
-                .iter()
-                .position(|l| l.end == LineEnd::SoftWrap && l.bytes.end == at)
-        {
-            return Some(i);
-        }
-        if side == Affinity::Downstream
-            && let Some(i) = lines.iter().position(|l| l.bytes.start == at)
-        {
-            return Some(i);
-        }
-        if let Some(i) = lines.iter().position(|l| l.bytes.start <= at && at < l.bytes.end) {
-            return Some(i);
-        }
-        if let Some(i) = lines.iter().position(|l| l.bytes.start <= at && at == l.bytes.end) {
-            return Some(i);
-        }
-        if at < lines[0].bytes.start {
-            return Some(0);
-        }
-        let mut best = lines.len() - 1;
+        let mut soft_end = None;
+        let mut line_start = None;
+        let mut inside = None;
+        let mut at_end = None;
+        let mut last_le = None;
         for (i, l) in lines.iter().enumerate() {
+            if l.carets.iter().any(|c| c.byte == at && c.side == target_side) {
+                return Some(i);
+            }
+            if soft_end.is_none()
+                && side == Affinity::Upstream
+                && l.end == LineEnd::SoftWrap
+                && l.bytes.end == at
+            {
+                soft_end = Some(i);
+            }
+            if line_start.is_none() && side == Affinity::Downstream && l.bytes.start == at {
+                line_start = Some(i);
+            }
+            if inside.is_none() && l.bytes.start <= at && at < l.bytes.end {
+                inside = Some(i);
+            }
+            if at_end.is_none() && l.bytes.start <= at && at == l.bytes.end {
+                at_end = Some(i);
+            }
             if l.bytes.start <= at {
-                best = i;
+                last_le = Some(i);
             }
         }
-        Some(best)
+        soft_end.or(line_start).or(inside).or(at_end).or_else(|| {
+            if at < lines[0].bytes.start {
+                Some(0)
+            } else {
+                Some(last_le.unwrap_or(lines.len() - 1))
+            }
+        })
     }
 
     fn line_index_for_y(&self, y_pt: f32) -> Option<usize> {
@@ -521,27 +526,27 @@ impl CustomTextLayout {
             return None;
         }
         let y_pt = finite_or_zero(y_pt);
+        let mut best = lines.len() - 1;
+        let mut best_dist = f32::INFINITY;
         for (i, l) in lines.iter().enumerate() {
             let t = finite_or_zero(l.top);
             let b = t + non_neg_finite(l.height);
             if y_pt >= t && y_pt < b {
                 return Some(i);
             }
-        }
-        if y_pt < finite_or_zero(lines[0].top) {
-            return Some(0);
-        }
-        let mut best = lines.len() - 1;
-        let mut best_dist = f32::INFINITY;
-        for (i, l) in lines.iter().enumerate() {
-            let t = finite_or_zero(l.top);
-            let b = t + non_neg_finite(l.height);
             let dist = if y_pt < t { t - y_pt } else if y_pt > b { y_pt - b } else { 0.0 };
             if dist < best_dist {
                 best_dist = dist;
                 best = i;
             }
         }
+        if y_pt < finite_or_zero(lines[0].top) {
+            return Some(0);
+        }
         Some(best)
     }
 }
+
+#[cfg(test)]
+#[path = "index_tests.rs"]
+mod index_tests;
