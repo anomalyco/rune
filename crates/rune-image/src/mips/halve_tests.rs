@@ -155,3 +155,25 @@ fn odd_polyphase_sliced_rows_match_whole_and_handle_empty_and_opaque() {
     downsample_mip_rows(5, 3, &clear, true, 0..1, &mut clear_out, srgb);
     assert!(clear_out.iter().all(|&b| b == 0));
 }
+
+#[test]
+fn odd_polyphase_exact_alpha_half_tie_and_zero_dimensions() {
+    let srgb = &*SRGB;
+
+    // 25x2 straight-alpha with `[255, 255, 255, 5]` at `(14, 0)` and transparent black elsewhere:
+    // output `x = 7` has `wx = 5`, `wy = 1`, `denom = 25 * 2 = 50`, so exact weighted alpha is
+    // `25 / 50 = 0.5` (rounds half-away-from-zero to `1`), avoiding `f32` `0.49999997 -> 0` drift
+    // that would clamp linear `1 / 510` (sRGB `6`) down to `[0, 0, 0, 0]`.
+    let mut img = vec![0u8; 25 * 2 * 4];
+    img[14 * 4..14 * 4 + 4].copy_from_slice(&[255, 255, 255, 5]);
+    let mut out = Vec::new();
+    downsample_mip_rows(25, 2, &img, true, 0..1, &mut out, srgb);
+    assert_eq!(&out[7 * 4..7 * 4 + 4], &[6, 6, 6, 1]);
+    assert_eq!(out, reference_odd(25, 2, &img, true));
+
+    // Zero width or height with a non-empty row range returns without panicking or mutating `out`.
+    let mut prefix = vec![9, 8, 7];
+    downsample_mip_rows(0, 5, &[], true, 0..2, &mut prefix, srgb);
+    downsample_mip_rows(5, 0, &[], false, 0..2, &mut prefix, srgb);
+    assert_eq!(prefix, [9, 8, 7]);
+}
