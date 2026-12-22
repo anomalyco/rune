@@ -1,15 +1,16 @@
 //! Structured URL builders and path-normalization helpers shared by the parser and setters.
 
 use alloc::borrow::{Cow, ToOwned};
-use alloc::string::{String, ToString};
-use alloc::vec;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::str;
 
 use crate::Url;
 use crate::error::ParseError;
-use crate::host::{Host, HostInternal};
-use crate::percent::{AsciiSet, PATH, append_percent_encoded};
+#[cfg(feature = "std")]
+use crate::host::{Host, write_ipv4_into, write_ipv6_into};
+use crate::host::{HostInternal, parse_host_into};
+use crate::percent::{AsciiSet, PATH, append_percent_encoded, find_byte, find_either};
 
 const SMALL_SCHEME_CAP: usize = 16;
 
@@ -182,6 +183,26 @@ pub(crate) fn shorten_flat_path(scheme: &str, flat: &mut String) {
     }
 }
 
+fn push_flat_path_segment_str(scheme: &str, flat: &mut String, segment: &str, is_sep: bool) {
+    if is_double_dot(segment) {
+        shorten_flat_path(scheme, flat);
+        if !is_sep {
+            flat.push('/');
+        }
+    } else if is_single_dot(segment) {
+        if !is_sep {
+            flat.push('/');
+        }
+    } else if scheme == "file" && flat.is_empty() && is_windows_drive_letter(segment) {
+        flat.push('/');
+        flat.push(segment.as_bytes()[0] as char);
+        flat.push(':');
+    } else {
+        flat.push('/');
+        flat.push_str(segment);
+    }
+}
+
 /// Appends and normalizes `buffer` into a flat slash-prefixed path, reusing `buffer`'s capacity.
 pub(crate) fn push_flat_path_segment(
     scheme: &str,
@@ -189,54 +210,60 @@ pub(crate) fn push_flat_path_segment(
     buffer: &mut String,
     is_sep: bool,
 ) {
-    if is_double_dot(buffer) {
-        shorten_flat_path(scheme, flat);
-        if !is_sep {
-            flat.push('/');
-        }
-    } else if is_single_dot(buffer) {
-        if !is_sep {
-            flat.push('/');
-        }
-    } else if scheme == "file" && flat.is_empty() && is_windows_drive_letter(buffer) {
-        flat.push('/');
-        flat.push(buffer.as_bytes()[0] as char);
-        flat.push(':');
-    } else {
-        flat.push('/');
-        flat.push_str(buffer);
-    }
+    push_flat_path_segment_str(scheme, flat, buffer, is_sep);
     buffer.clear();
 }
 
-/// Parses and normalizes a replacement path string for [`Url::set_path`].
-pub(crate) fn parse_path_override(scheme: &str, has_authority: bool, input: &str) -> Vec<String> {
+/// Parses and normalizes a replacement path string into a flat slash-prefixed buffer for
+/// [`Url::set_path`], skipping intermediate segment allocation when a segment needs no encoding.
+pub(crate) fn parse_flat_path_override(scheme: &str, has_authority: bool, input: &str) -> String {
     let cleaned = strip_tab_and_newline(input);
     let special = is_special_scheme(scheme);
     if !special && cleaned.is_empty() {
         return if has_authority {
-            Vec::new()
+            String::new()
         } else {
-            vec![String::new()]
+            String::from("/")
         };
     }
     let start = usize::from(cleaned.starts_with('/') || (special && cleaned.starts_with('\\')));
-    let mut flat = String::with_capacity(cleaned.len() - start + 1);
+    let rest = &cleaned[start..];
+    let bytes = rest.as_bytes();
+    let mut flat = String::with_capacity(bytes.len() + 1);
     let mut buffer = String::new();
-    let mut chars = cleaned[start..].chars();
+    let mut cursor = 0usize;
     loop {
-        let c = chars.next();
-        let is_sep = c == Some('/') || (special && c == Some('\\'));
-        if c.is_none() || is_sep {
+        let tail = &bytes[cursor..];
+        let sep = if special {
+            find_either(tail, b'/', b'\\')
+        } else {
+            find_byte(tail, b'/')
+        };
+        let (seg_end, is_sep) = match sep {
+            Some(off) => (cursor + off, true),
+            None => (bytes.len(), false),
+        };
+        let raw = &rest[cursor..seg_end];
+        let first_enc = PATH.find_encoded(raw.as_bytes());
+        if first_enc == raw.len() {
+            push_flat_path_segment_str(scheme, &mut flat, raw, is_sep);
+        } else {
+            buffer.push_str(&raw[..first_enc]);
+            append_percent_encoded(&mut buffer, &raw.as_bytes()[first_enc..], PATH);
             push_flat_path_segment(scheme, &mut flat, &mut buffer, is_sep);
-            if c.is_none() {
-                break;
-            }
-        } else if let Some(ch) = c {
-            encode_char(&mut buffer, ch, PATH);
         }
+        if !is_sep {
+            break;
+        }
+        cursor = seg_end + 1;
     }
-    flat.strip_prefix('/')
+    flat
+}
+
+#[cfg(test)]
+pub(crate) fn parse_path_override(scheme: &str, has_authority: bool, input: &str) -> Vec<String> {
+    parse_flat_path_override(scheme, has_authority, input)
+        .strip_prefix('/')
         .map_or_else(Vec::new, |rest| rest.split('/').map(ToOwned::to_owned).collect())
 }
 
@@ -284,7 +311,8 @@ impl BuilderPath {
     }
 }
 
-/// Structured builder preserving `String` and [`ParsedPath`] fields for setters and `file_path`.
+/// Structured builder preserving `String` and [`ParsedPath`] fields for `file_path`.
+#[cfg(feature = "std")]
 #[derive(Clone, Debug)]
 pub(crate) struct UrlBuilder {
     pub(crate) scheme: String,
@@ -299,8 +327,8 @@ pub(crate) struct UrlBuilder {
     pub(crate) fragment: Option<String>,
 }
 
+#[cfg(feature = "std")]
 impl UrlBuilder {
-    #[cfg_attr(not(feature = "std"), allow(dead_code))]
     pub(crate) fn new() -> Self {
         Self {
             scheme: String::new(),
@@ -314,26 +342,6 @@ impl UrlBuilder {
             query: None,
             fragment: None,
         }
-    }
-
-    pub(crate) fn from_url(url: &Url) -> Self {
-        Self {
-            scheme: url.scheme().to_owned(),
-            username: url.username().to_owned(),
-            password: url.password().unwrap_or("").to_owned(),
-            has_authority: url.has_authority(),
-            host_str: url.host_str().unwrap_or("").to_owned(),
-            host_internal: url.host,
-            port: url.port,
-            path: path_from_url(url),
-            query: url.query().map(ToOwned::to_owned),
-            fragment: url.fragment().map(ToOwned::to_owned),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_special(&self) -> bool {
-        is_special_scheme(&self.scheme)
     }
 
     pub(crate) fn clear_host(&mut self, keep_authority: bool) {
@@ -414,13 +422,10 @@ impl FlatUrlBuilder {
         self.host_internal = HostInternal::None;
     }
 
-    pub(crate) fn set_parsed_host(&mut self, host: Host<String>) {
-        assign_parsed_host(
-            &mut self.has_authority,
-            &mut self.host_str,
-            &mut self.host_internal,
-            host,
-        );
+    pub(crate) fn parse_host(&mut self, input: &str, is_opaque: bool) -> Result<(), ParseError> {
+        self.host_internal = parse_host_into(input, is_opaque, &mut self.host_str)?;
+        self.has_authority = true;
+        Ok(())
     }
 
     pub(crate) fn copy_authority_from(&mut self, base: &Url) {
@@ -471,6 +476,7 @@ impl FlatUrlBuilder {
     }
 }
 
+#[cfg(feature = "std")]
 fn assign_parsed_host(
     has_authority: &mut bool,
     host_str: &mut String,
@@ -488,34 +494,68 @@ fn assign_parsed_host(
             *host_internal = HostInternal::Domain;
         }
         Host::Ipv4(addr) => {
-            *host_str = addr.to_string();
+            host_str.clear();
+            write_ipv4_into(addr, host_str);
             *host_internal = HostInternal::Ipv4(addr);
         }
         Host::Ipv6(addr) => {
-            *host_str = Host::<String>::Ipv6(addr).to_string();
+            host_str.clear();
+            write_ipv6_into(addr, host_str);
             *host_internal = HostInternal::Ipv6(addr);
         }
     }
 }
 
 #[derive(Clone, Copy)]
-enum SerializedPath<'a> {
+pub(crate) enum SerializedPath<'a> {
     Opaque(&'a str),
     Flat(&'a str),
     Segments(&'a [String]),
 }
 
-struct UrlParts<'a> {
-    scheme: &'a str,
-    username: &'a str,
-    password: &'a str,
-    has_authority: bool,
-    host_str: &'a str,
-    host_internal: HostInternal,
-    port: Option<u16>,
-    path: SerializedPath<'a>,
-    query: Option<&'a str>,
-    fragment: Option<&'a str>,
+#[derive(Clone, Copy)]
+pub(crate) struct UrlParts<'a> {
+    pub(crate) scheme: &'a str,
+    pub(crate) username: &'a str,
+    pub(crate) password: &'a str,
+    pub(crate) has_authority: bool,
+    pub(crate) host_str: &'a str,
+    pub(crate) host_internal: HostInternal,
+    pub(crate) port: Option<u16>,
+    pub(crate) path: SerializedPath<'a>,
+    pub(crate) query: Option<&'a str>,
+    pub(crate) fragment: Option<&'a str>,
+}
+
+impl<'a> UrlParts<'a> {
+    /// Borrows every component slice directly from `url` without allocating.
+    #[inline]
+    pub(crate) fn from_url(url: &'a Url) -> Self {
+        let path = if url.has_opaque_path {
+            SerializedPath::Opaque(url.path())
+        } else {
+            SerializedPath::Flat(url.path())
+        };
+        Self {
+            scheme: url.scheme(),
+            username: url.username(),
+            password: url.password().unwrap_or(""),
+            has_authority: url.has_authority(),
+            host_str: url.host_str().unwrap_or(""),
+            host_internal: url.host,
+            port: url.port,
+            path,
+            query: url.query(),
+            fragment: url.fragment(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_host(&mut self, keep_authority: bool) {
+        self.has_authority = keep_authority;
+        self.host_str = "";
+        self.host_internal = HostInternal::None;
+    }
 }
 
 #[inline]
@@ -590,7 +630,7 @@ fn serialized_len(
     Ok(len)
 }
 
-fn serialize_url(parts: UrlParts<'_>) -> Result<Url, ParseError> {
+pub(crate) fn serialize_url(parts: UrlParts<'_>) -> Result<Url, ParseError> {
     let mut port_buf = [0u8; 5];
     let port_str = match parts.port {
         Some(port) if parts.has_authority => Some(format_port(port, &mut port_buf)),

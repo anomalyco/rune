@@ -4,9 +4,12 @@ use alloc::borrow::ToOwned;
 use alloc::string::String;
 use core::fmt;
 use core::net::{Ipv4Addr, Ipv6Addr};
+use core::str;
 
 use crate::error::ParseError;
 use crate::percent::{CONTROLS, append_percent_encoded, from_hex_digit, percent_decode_str};
+
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 /// Parsed URL host component.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -128,6 +131,89 @@ pub(crate) fn parse_host(input: &str, is_opaque: bool) -> Result<Host<String>, P
         return parse_ipv4(&ascii).map(Host::Ipv4);
     }
     Ok(Host::Domain(ascii))
+}
+
+/// Parses a WHATWG host directly into `host_str`, replacing its contents, and returns the matching
+/// [`HostInternal`]. When `is_opaque` is `true`, non-bracketed hosts are parsed as opaque hosts
+/// (non-special schemes). Leaves `host_str` unchanged on error.
+pub(crate) fn parse_host_into(
+    input: &str,
+    is_opaque: bool,
+    host_str: &mut String,
+) -> Result<HostInternal, ParseError> {
+    if let Some(rest) = input.strip_prefix('[') {
+        let inner = rest
+            .strip_suffix(']')
+            .ok_or(ParseError::InvalidIpv6Address)?;
+        let addr = parse_ipv6(inner)?;
+        host_str.clear();
+        write_ipv6_into(addr, host_str);
+        return Ok(HostInternal::Ipv6(addr));
+    }
+    if is_opaque {
+        if input.bytes().any(is_forbidden_host_byte) {
+            return Err(ParseError::InvalidDomainCharacter);
+        }
+        host_str.clear();
+        if input.is_empty() {
+            return Ok(HostInternal::None);
+        }
+        append_percent_encoded(host_str, input.as_bytes(), CONTROLS);
+        return Ok(HostInternal::Domain);
+    }
+    if input.is_empty() {
+        return Err(ParseError::EmptyHost);
+    }
+    let mut has_upper = false;
+    let mut has_forbidden = false;
+    let mut needs_decode = false;
+    for &b in input.as_bytes() {
+        if b == b'%' || !b.is_ascii() {
+            needs_decode = true;
+            break;
+        }
+        has_upper |= b.is_ascii_uppercase();
+        has_forbidden |= is_forbidden_domain_byte(b);
+    }
+    if !needs_decode {
+        if has_forbidden {
+            return Err(ParseError::InvalidDomainCharacter);
+        }
+        return finish_ascii_host_into(input, has_upper, host_str);
+    }
+    let decoded = percent_decode_str(input)
+        .decode_utf8()
+        .map_err(|_| ParseError::InvalidDomainCharacter)?;
+    if !decoded.is_ascii() {
+        return Err(ParseError::IdnaError);
+    }
+    if decoded.bytes().any(is_forbidden_domain_byte) {
+        return Err(ParseError::InvalidDomainCharacter);
+    }
+    finish_ascii_host_into(&decoded, true, host_str)
+}
+
+fn finish_ascii_host_into(
+    ascii: &str,
+    may_have_upper: bool,
+    host_str: &mut String,
+) -> Result<HostInternal, ParseError> {
+    if ends_in_a_number(ascii) {
+        let addr = parse_ipv4(ascii)?;
+        host_str.clear();
+        write_ipv4_into(addr, host_str);
+        return Ok(HostInternal::Ipv4(addr));
+    }
+    host_str.clear();
+    if may_have_upper {
+        host_str.reserve(ascii.len());
+        for b in ascii.bytes() {
+            host_str.push(b.to_ascii_lowercase() as char);
+        }
+    } else {
+        host_str.push_str(ascii);
+    }
+    Ok(HostInternal::Domain)
 }
 
 /// Parses a WHATWG opaque host, rejecting forbidden host bytes and percent-encoding C0/non-ASCII.
@@ -361,15 +447,37 @@ fn parse_ipv6_embedded_ipv4(
     Ok(())
 }
 
-/// Formats an IPv6 address per the WHATWG URL serializer (lowercase hex, leftmost longest zero
-/// run of length `>= 2` compressed to `::`, never dotted IPv4 tail).
-pub(crate) fn write_ipv6(addr: Ipv6Addr, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+fn format_ipv4_bytes(addr: Ipv4Addr, buf: &mut [u8; 15]) -> usize {
+    let mut pos = 0usize;
+    for (i, octet) in addr.octets().into_iter().enumerate() {
+        if i != 0 {
+            buf[pos] = b'.';
+            pos += 1;
+        }
+        if octet >= 100 {
+            buf[pos] = b'0' + octet / 100;
+            buf[pos + 1] = b'0' + (octet / 10) % 10;
+            buf[pos + 2] = b'0' + octet % 10;
+            pos += 3;
+        } else if octet >= 10 {
+            buf[pos] = b'0' + octet / 10;
+            buf[pos + 1] = b'0' + octet % 10;
+            pos += 2;
+        } else {
+            buf[pos] = b'0' + octet;
+            pos += 1;
+        }
+    }
+    pos
+}
+
+fn format_ipv6_bytes(addr: Ipv6Addr, buf: &mut [u8; 39]) -> usize {
     let segs = addr.segments();
     let mut best_start = 0usize;
     let mut best_len = 0usize;
     let mut cur_start = 0usize;
     let mut cur_len = 0usize;
-    for (i, &seg) in segs.iter().enumerate() {
+    for (i, seg) in segs.into_iter().enumerate() {
         if seg == 0 {
             if cur_len == 0 {
                 cur_start = i;
@@ -383,26 +491,76 @@ pub(crate) fn write_ipv6(addr: Ipv6Addr, f: &mut fmt::Formatter<'_>) -> fmt::Res
             cur_len = 0;
         }
     }
-    let compress = if best_len > 1 {
-        Some(best_start)
-    } else {
-        None
-    };
+    let compress = (best_len > 1).then_some(best_start);
     let mut ignore_zero = false;
-    for (i, &seg) in segs.iter().enumerate() {
+    let mut pos = 0usize;
+    for (i, seg) in segs.into_iter().enumerate() {
         if ignore_zero && seg == 0 {
             continue;
         }
         ignore_zero = false;
         if compress == Some(i) {
-            f.write_str(if i == 0 { "::" } else { ":" })?;
+            buf[pos] = b':';
+            pos += 1;
+            if i == 0 {
+                buf[pos] = b':';
+                pos += 1;
+            }
             ignore_zero = true;
             continue;
         }
-        write!(f, "{seg:x}")?;
+        let nibbles = [
+            HEX_LOWER[((seg >> 12) & 0xf) as usize],
+            HEX_LOWER[((seg >> 8) & 0xf) as usize],
+            HEX_LOWER[((seg >> 4) & 0xf) as usize],
+            HEX_LOWER[(seg & 0xf) as usize],
+        ];
+        let start = if seg >= 0x1000 {
+            0
+        } else if seg >= 0x100 {
+            1
+        } else if seg >= 0x10 {
+            2
+        } else {
+            3
+        };
+        let count = 4 - start;
+        buf[pos..pos + count].copy_from_slice(&nibbles[start..]);
+        pos += count;
         if i != 7 {
-            f.write_str(":")?;
+            buf[pos] = b':';
+            pos += 1;
         }
     }
-    Ok(())
+    pos
+}
+
+/// Appends a decimal IPv4 address directly into `out` via a stack buffer.
+pub(crate) fn write_ipv4_into(addr: Ipv4Addr, out: &mut String) {
+    let mut buf = [0u8; 15];
+    let len = format_ipv4_bytes(addr, &mut buf);
+    if let Ok(text) = str::from_utf8(&buf[..len]) {
+        out.push_str(text);
+    }
+}
+
+/// Appends a bracketed WHATWG-formatted IPv6 host (`[...]`) directly into `out` via a stack buffer.
+pub(crate) fn write_ipv6_into(addr: Ipv6Addr, out: &mut String) {
+    let mut buf = [0u8; 39];
+    let len = format_ipv6_bytes(addr, &mut buf);
+    out.reserve(len + 2);
+    out.push('[');
+    if let Ok(text) = str::from_utf8(&buf[..len]) {
+        out.push_str(text);
+    }
+    out.push(']');
+}
+
+/// Formats an IPv6 address per the WHATWG URL serializer (lowercase hex, leftmost longest zero
+/// run of length `>= 2` compressed to `::`, never dotted IPv4 tail).
+pub(crate) fn write_ipv6(addr: Ipv6Addr, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let mut buf = [0u8; 39];
+    let len = format_ipv6_bytes(addr, &mut buf);
+    let text = str::from_utf8(&buf[..len]).map_err(|_| fmt::Error)?;
+    f.write_str(text)
 }
