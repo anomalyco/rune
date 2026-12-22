@@ -688,12 +688,10 @@ impl PlatformRange {
                 *state = st;
                 return Ok(());
             }
-            let start = back_to_unit_start(start, unit)?;
+            let root = *range.node();
+            let (start, end) = super::doc_unit::expand_bounds_clamped(tree, &root, start, unit)?;
             range.set_start(start);
-            if !start.is_document_end() {
-                let end = move_forward_to_end(start, unit)?;
-                range.set_end(end);
-            }
+            if let Some(end) = end { range.set_end(end); }
             *state = State::Runs(range.downgrade());
             Ok(())
         })

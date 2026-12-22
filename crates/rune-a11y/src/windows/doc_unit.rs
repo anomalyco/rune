@@ -21,7 +21,7 @@ use super::embedded::{
     is_textless_embedded, next_preorder, normalize_state, prev_preorder,
 };
 use super::embedded_move::{Atom, as_text_ep, finish_run_move, make_pos, next_atom, prev_atom, signed_moved};
-use super::text_move::{State, back_to_unit_start, move_backward, move_forward_to_start};
+use super::text_move::{State, back_to_unit_start, move_backward, move_forward_to_end, move_forward_to_start};
 use super::util::element_not_available;
 
 #[derive(Clone, Copy)]
@@ -132,7 +132,7 @@ fn last_embedded_between<'a>(
 
 /// Snaps `pos` back to its enclosing `unit` start without crossing an intervening textless
 /// embedded control.
-fn back_to_unit_start_clamped<'a>(
+pub(super) fn back_to_unit_start_clamped<'a>(
     tree: &'a A11yTree,
     root: &NodeRef<'a>,
     pos: TextPosition<'a>,
@@ -160,6 +160,46 @@ fn back_to_unit_start_clamped<'a>(
         cur = prev_preorder(tree, root, root_id, node);
     }
     Ok(start)
+}
+
+/// Expands `start` to its enclosing `unit` without crossing an intervening textless embedded
+/// control in either direction inside a `Document` / `RootWebArea`.
+pub(super) fn expand_bounds_clamped<'a>(
+    tree: &'a A11yTree,
+    root: &NodeRef<'a>,
+    start: TextPosition<'a>,
+    unit: TextUnit,
+) -> ComResult<(TextPosition<'a>, Option<TextPosition<'a>>)> {
+    let s = if is_document(root) {
+        back_to_unit_start_clamped(tree, root, start, unit)?
+    } else {
+        back_to_unit_start(start, unit)?
+    };
+    if s.is_document_end() {
+        return Ok((s, None));
+    }
+    let mut e = move_forward_to_end(s, unit)?;
+    let from = s.inner.node;
+    if is_document(root) && from.role() == Role::TextRun && e.inner.node.id() != from.id() {
+        let root_id = root.id();
+        let stop_id = e.inner.node.id();
+        let mut last_run = from;
+        let mut cur = next_preorder(tree, root_id, from, false);
+        while let Some(node) = cur {
+            if node.id() == stop_id {
+                break;
+            }
+            if is_textless_embedded(root, &node) {
+                e = make_pos(*root, last_run, last_run.data().character_lengths().len());
+                break;
+            }
+            if node.role() == Role::TextRun && !node.data().character_lengths().is_empty() {
+                last_run = node;
+            }
+            cur = next_preorder(tree, root_id, node, true);
+        }
+    }
+    Ok((s, Some(e)))
 }
 
 fn step_forward_one<'a>(

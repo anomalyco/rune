@@ -18,7 +18,7 @@ use rune_win32::Win32::{
     UI::Accessibility::{
         SupportedTextSelection, SupportedTextSelection_Single, TextPatternRangeEndpoint,
         TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
-        TextUnit_Document, TextUnit_Line, UIA_AutomationFocusChangedEventId,
+        TextUnit_Document, TextUnit_Line, TextUnit_Word, UIA_AutomationFocusChangedEventId,
         UIA_AutomationIdPropertyId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
         UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_IsKeyboardFocusablePropertyId,
         UIA_PaneControlTypeId, UIA_TextChildPatternId, UIA_TextPattern2Id, UIA_TextPatternId,
@@ -929,5 +929,49 @@ fn control_only_root_web_area_steps_across_embedded_controls_by_line() {
         (cur.vtbl().Move)(cur.as_raw(), TextUnit_Line, -1, &mut back).ok().unwrap();
         assert_eq!(back, -1);
         assert_eq!(enclosing_aid(&cur), "b1");
+    }
+}
+#[test]
+fn root_web_area_word_expand_starts_at_new_block_without_crossing_embedded_buttons() {
+    let mut copy = box_n(Role::Button, "copy", vec![]);
+    copy.set_label("Copy message");
+    let mut trigger = box_n(Role::Button, "trigger", vec![]);
+    trigger.set_label("Explored 1 file");
+    let (ctx, _) = make_ctx(
+        vec![
+            (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+            (NodeId(1), box_n(Role::RootWebArea, "doc", vec![NodeId(2), NodeId(4), NodeId(5), NodeId(7), NodeId(8)])),
+            (NodeId(2), box_n(Role::Paragraph, "p1", vec![NodeId(3)])),
+            (NodeId(3), run_n("Why?")),
+            (NodeId(4), copy),
+            (NodeId(5), box_n(Role::Heading, "h3", vec![NodeId(6)])),
+            (NodeId(6), run_n("Response")),
+            (NodeId(7), trigger),
+            (NodeId(8), box_n(Role::Paragraph, "p2", vec![NodeId(9)])),
+            (NodeId(9), {
+                let mut r = run_n("The sidebar store");
+                // Match `positioned.rs` (`chunk_idx == 0` omits leading `0`).
+                r.set_word_starts(vec![4, 12]);
+                r
+            }),
+        ],
+        NodeId(1),
+        true,
+    );
+    let tp = tp_of(&ctx, 1);
+    let r = rfc(&ctx, &tp, 8);
+    // SAFETY: in-process COM provider calls in unit test.
+    unsafe {
+        test_client::range_move_endpoint_by_range(&r, TextPatternRangeEndpoint_End, &r, TextPatternRangeEndpoint_Start).unwrap();
+        let ew = clone_r(&r);
+        test_client::range_expand_to_enclosing_unit(&ew, TextUnit_Word).unwrap();
+        assert_eq!(text_of(&ew), "The ");
+        assert_eq!(enclosing_aid(&ew), "p2");
+        let mut moved = 0i32;
+        (r.vtbl().Move)(r.as_raw(), TextUnit_Word, 1, &mut moved).ok().unwrap();
+        assert_eq!(moved, 1);
+        test_client::range_expand_to_enclosing_unit(&r, TextUnit_Word).unwrap();
+        assert_eq!(text_of(&r), "sidebar ");
+        assert_eq!(enclosing_aid(&r), "p2");
     }
 }

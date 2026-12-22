@@ -554,11 +554,9 @@ impl PlatformRange {
                 *state = State::Runs(s.to_degenerate_range().downgrade());
                 return Ok(());
             }
-            let s = back_to_unit_start(s, unit)?;
+            let (s, e) = super::doc_unit::expand_bounds_clamped(tree, &root_node, s, unit)?;
             let mut r = s.to_degenerate_range();
-            if !s.is_document_end() {
-                r.set_end(move_forward_to_end(s, unit)?);
-            }
+            if let Some(e) = e { r.set_end(e); }
             *state = State::Runs(r.downgrade());
             Ok(())
         }))
