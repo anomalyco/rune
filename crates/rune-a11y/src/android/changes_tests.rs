@@ -252,6 +252,30 @@ fn non_text_updates_skip_spurious_text_and_live_events() {
         } if *virtual_view_id == field_vvid
     )));
 
+    // ScrolledOnly fast path sets only BOUNDS_OR_TRANSFORM | NUMERIC_OR_SCROLL even when
+    // text_selection changes with unchanged focus; TextSelectionChanged must still fire.
+    let mut field_scroll_sel = field_sel.clone();
+    field_scroll_sel.set_text_selection(long_text_selection(field_id, 1, 3));
+    let ev_scroll_sel = adapter
+        .update_if_active(|| TreeUpdate {
+            nodes: vec![(field_id, field_scroll_sel)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: field_id,
+            kind: UpdateKind::ScrolledOnly,
+        })
+        .expect("scrolled-only sel update");
+    assert!(text_changed_events(ev_scroll_sel.events()).is_empty());
+    assert!(ev_scroll_sel.events().iter().any(|e| matches!(
+        e,
+        QueuedEvent::TextSelectionChanged {
+            virtual_view_id,
+            start: 1,
+            end: 3,
+            ..
+        } if *virtual_view_id == field_vvid
+    )));
+
     // Value edit emits exact TextChanged.
     let mut field_edit = field_sel;
     field_edit.set_value("edited");
@@ -414,6 +438,75 @@ fn deferred_document_text_changes_flush_regardless_of_order() {
 }
 
 #[test]
+fn wrapper_bounds_and_run_role_change_emit_on_untouched_document() {
+    for wrapper_first in [true, false] {
+        let (root_id, doc_id, wrap_id, run_id) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![doc_id]);
+        let mut doc = Node::new(Role::Document);
+        doc.set_children(vec![wrap_id]);
+        let mut wrap = Node::new(Role::GenericContainer);
+        wrap.set_children(vec![run_id]);
+        let mut adapter = active_adapter(full_update(
+            root_id,
+            root_id,
+            vec![
+                (root_id, root),
+                (doc_id, doc),
+                (wrap_id, wrap.clone()),
+                (run_id, make_run("A")),
+            ],
+        ));
+        let doc_vvid = adapter.register_virtual_view_for_test(doc_id);
+        let mut wrap_moved = wrap;
+        wrap_moved.set_bounds(Rect::new(0.0, 4.0, 50.0, 20.0));
+        let mut run_as_label = Node::new(Role::Label);
+        run_as_label.set_value("A");
+        let updates = if wrapper_first {
+            vec![(wrap_id, wrap_moved), (run_id, run_as_label)]
+        } else {
+            vec![(run_id, run_as_label), (wrap_id, wrap_moved)]
+        };
+        let ev = adapter
+            .update_if_active(|| inc_update(root_id, updates))
+            .expect("wrapper+role update");
+        let doc_events: Vec<_> = text_changed_events(ev.events())
+            .into_iter()
+            .filter(|&(id, _, _)| id == doc_vvid)
+            .collect();
+        assert_eq!(doc_events, vec![(doc_vvid, "A", "")], "wrapper_first={wrapper_first}");
+    }
+}
+
+#[test]
+fn hiding_root_prunes_ordinary_mapped_descendants() {
+    let root_id = NodeId(1);
+    let child_ids: Vec<NodeId> = (10..20u64).map(NodeId).collect();
+    let mut root = Node::new(Role::Window);
+    root.set_children(child_ids.clone());
+    let mut nodes = vec![(root_id, root.clone())];
+    for &id in &child_ids {
+        nodes.push((id, Node::new(Role::Button)));
+    }
+    let mut adapter = active_adapter(full_update(root_id, root_id, nodes));
+    let v_first = adapter.register_virtual_view_for_test(child_ids[0]);
+    let v_last = adapter.register_virtual_view_for_test(child_ids[9]);
+    assert_eq!(adapter.mapped_node_count(), 2);
+
+    root.set_hidden();
+    drop(adapter.update_if_active(|| inc_update(root_id, vec![(root_id, root)])));
+    assert_eq!(adapter.mapped_node_count(), 0);
+    assert_eq!(adapter.node_id_for_virtual_view(v_first), None);
+    assert_eq!(adapter.node_id_for_virtual_view(v_last), None);
+    assert_eq!(adapter.node_id_for_virtual_view(HOST_VIEW_ID), Some(root_id));
+
+    let mut moved_child = Node::new(Role::Button);
+    moved_child.set_bounds(Rect::new(1.0, 1.0, 10.0, 10.0));
+    drop(adapter.update_if_active(|| inc_update(root_id, vec![(child_ids[0], moved_child)])));
+    assert_eq!(adapter.mapped_node_count(), 0);
+}
+
+#[test]
 fn live_region_and_password_parity() {
     let (root_id, live_id, btn_live_id, child_lbl_id, pw_id, morph_id, added_live_id) = (
         NodeId(1),
@@ -436,6 +529,7 @@ fn live_region_and_password_parity() {
     btn_live.set_live(Live::Polite);
     btn_live.set_children(vec![child_lbl_id]);
     let mut child_lbl = Node::new(Role::Label);
+    child_lbl.set_live(Live::Off);
     child_lbl.set_value("one");
 
     let mut pw = Node::new(Role::PasswordInput);
@@ -479,6 +573,7 @@ fn live_region_and_password_parity() {
 
     // Button without direct label picks up updated child Label.
     let mut child_lbl2 = Node::new(Role::Label);
+    child_lbl2.set_live(Live::Off);
     child_lbl2.set_value("two");
     let mut btn_live_moved = btn_live;
     btn_live_moved.set_bounds(Rect::new(0.0, 2.0, 10.0, 10.0));

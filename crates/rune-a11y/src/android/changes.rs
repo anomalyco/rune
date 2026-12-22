@@ -54,6 +54,30 @@ fn can_have_text_ranges(node: &NodeRef<'_>) -> bool {
 }
 
 #[inline]
+fn may_emit_parent_text(node: &NodeRef<'_>) -> bool {
+    if node.label_comes_from_value() {
+        true
+    } else if node.raw_value().is_some() {
+        node.is_password_input()
+    } else {
+        can_have_text_ranges(node)
+    }
+}
+
+#[inline]
+fn first_local_included_parent<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
+    let mut cur = node.parent();
+    while let Some(anc) = cur {
+        match android_filter_local(&anc) {
+            FilterResult::Include => return Some(anc),
+            FilterResult::ExcludeNode => cur = anc.parent(),
+            FilterResult::ExcludeSubtree => return None,
+        }
+    }
+    None
+}
+
+#[inline]
 fn direct_content_description<'a>(node: &NodeRef<'a>) -> Option<&'a str> {
     if node.label_comes_from_value() {
         node.raw_value()
@@ -102,6 +126,7 @@ pub(crate) struct ChangeScratch {
     checked_text_change: FxHashSet<NodeId>,
     dirty_text_ancestors: FxHashSet<NodeId>,
     skipped_text_containers: FxHashSet<NodeId>,
+    skipped_wrapper_parents: FxHashSet<NodeId>,
     pruned_subtrees: FxHashSet<NodeId>,
 }
 
@@ -110,6 +135,7 @@ impl ChangeScratch {
         clear_capped(&mut self.checked_text_change);
         clear_capped(&mut self.dirty_text_ancestors);
         clear_capped(&mut self.skipped_text_containers);
+        clear_capped(&mut self.skipped_wrapper_parents);
         clear_capped(&mut self.pruned_subtrees);
     }
 }
@@ -241,16 +267,29 @@ impl AdapterChangeHandler<'_> {
         while let Some(anc) = cur {
             let anc_id = anc.id();
             let inserted = self.scratch.dirty_text_ancestors.insert(anc_id);
-            if self.scratch.skipped_text_containers.remove(&anc_id)
+            if self.scratch.skipped_text_containers.remove(&anc_id) {
+                self.scratch.skipped_wrapper_parents.remove(&anc_id);
+                if let (Some(old_anc), Some(new_anc)) = (
+                    old_node.tree.node_by_id(anc_id),
+                    new_node.tree.node_by_id(anc_id),
+                ) {
+                    self.emit_text_change_if_needed_parent(&old_anc, &new_anc);
+                }
+            } else if self.scratch.skipped_wrapper_parents.remove(&anc_id)
                 && let (Some(old_anc), Some(new_anc)) = (
                     old_node.tree.node_by_id(anc_id),
                     new_node.tree.node_by_id(anc_id),
                 )
+                && filter(&old_anc) == FilterResult::Include
+                && filter(&new_anc) == FilterResult::Include
             {
                 self.emit_text_change_if_needed_parent(&old_anc, &new_anc);
             }
             if is_text_barrier(&anc)
-                || (stop_if_seen && !inserted && self.scratch.skipped_text_containers.is_empty())
+                || (stop_if_seen
+                    && !inserted
+                    && self.scratch.skipped_text_containers.is_empty()
+                    && self.scratch.skipped_wrapper_parents.is_empty())
             {
                 break;
             }
@@ -491,21 +530,41 @@ impl AdapterChangeHandler<'_> {
         }
         let propagate_parent = match new_role {
             Role::TextRun => has_any(flags, TEXT_RUN_CHANGE_FLAGS) || parent_changed,
-            Role::GenericContainer => {
-                has_any(flags, OWN_TEXT_FLAGS)
-                    || parent_changed
-                    || self.scratch.dirty_text_ancestors.contains(&new_node.id())
-            }
+            Role::GenericContainer => has_any(flags, OWN_TEXT_FLAGS) || parent_changed,
             _ => false,
         };
-        if propagate_parent
-            && let (Some(old_parent), Some(new_parent)) = (
+        if propagate_parent {
+            if let (Some(old_parent), Some(new_parent)) = (
                 android_filtered_parent(old_node),
                 android_filtered_parent(new_node),
-            )
-            && old_parent.id() == new_parent.id()
+            ) && old_parent.id() == new_parent.id()
+            {
+                self.emit_text_change_if_needed_parent(&old_parent, &new_parent);
+            }
+        } else if matches!(new_role, Role::TextRun | Role::GenericContainer)
+            && let Some(new_cand) = first_local_included_parent(new_node)
+            && may_emit_parent_text(&new_cand)
         {
-            self.emit_text_change_if_needed_parent(&old_parent, &new_parent);
+            let cand_id = new_cand.id();
+            if self.scratch.checked_text_change.contains(&cand_id)
+                || self.scratch.skipped_text_containers.contains(&cand_id)
+                || self.scratch.skipped_wrapper_parents.contains(&cand_id)
+            {
+                return;
+            }
+            if let Some(old_cand) = first_local_included_parent(old_node)
+                && old_cand.id() == cand_id
+            {
+                if self.scratch.dirty_text_ancestors.contains(&cand_id) {
+                    if filter(&old_cand) == FilterResult::Include
+                        && filter(&new_cand) == FilterResult::Include
+                    {
+                        self.emit_text_change_if_needed_parent(&old_cand, &new_cand);
+                    }
+                } else {
+                    self.scratch.skipped_wrapper_parents.insert(cand_id);
+                }
+            }
         }
     }
 
@@ -513,29 +572,34 @@ impl AdapterChangeHandler<'_> {
         let skip_prune = self.node_id_map.is_empty() || self.sweep_mapped_on_finish;
         let local_filter = android_filter_local(new_node);
         if local_filter != FilterResult::Include {
-            if !new_node.is_root() && !skip_prune {
+            if !skip_prune {
                 match local_filter {
                     FilterResult::ExcludeSubtree => {
+                        // Also prune descendants when the root itself transitions to hidden
+                        // (`prune_subtree` preserves the root's own entry if present).
                         if !old_node.is_hidden() {
                             self.prune_subtree(new_node);
                         }
                     }
-                    FilterResult::ExcludeNode if new_node.data().children().is_empty() => {
-                        self.prune_removed_node(new_node.id());
-                    }
-                    FilterResult::ExcludeNode => {
-                        let (new_filter, new_hidden) = android_filter_with_hidden(new_node);
-                        match new_filter {
-                            FilterResult::ExcludeSubtree => {
-                                if !(new_hidden && old_node.is_hidden()) {
-                                    self.prune_subtree(new_node);
+                    FilterResult::ExcludeNode if !new_node.is_root() => {
+                        if new_node.data().children().is_empty() {
+                            self.prune_removed_node(new_node.id());
+                        } else {
+                            let (new_filter, new_hidden) = android_filter_with_hidden(new_node);
+                            match new_filter {
+                                FilterResult::ExcludeSubtree => {
+                                    if !(new_hidden && old_node.is_hidden()) {
+                                        self.prune_subtree(new_node);
+                                    }
                                 }
+                                FilterResult::ExcludeNode => {
+                                    self.prune_removed_node(new_node.id());
+                                }
+                                FilterResult::Include => unreachable!(),
                             }
-                            FilterResult::ExcludeNode => self.prune_removed_node(new_node.id()),
-                            FilterResult::Include => unreachable!(),
                         }
                     }
-                    FilterResult::Include => unreachable!(),
+                    FilterResult::ExcludeNode | FilterResult::Include => {}
                 }
             }
             return false;
@@ -591,8 +655,7 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
         self.emit_text_change_if_needed_node(old_node, new_node, flags);
         let new_wrapper = NodeWrapper(new_node);
         if new_node.has_text_selection()
-            && ((has_any(flags, ChangeFlags::SELECTION_OR_STATE)
-                && old_node.raw_text_selection() != new_node.raw_text_selection())
+            && (old_node.raw_text_selection() != new_node.raw_text_selection()
                 || old_node.is_focused() != new_node.is_focused())
             && let Some((start, end)) = new_wrapper.text_selection()
             && let Some(text) = new_wrapper.text()
