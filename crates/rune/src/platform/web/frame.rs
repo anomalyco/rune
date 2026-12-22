@@ -14,6 +14,7 @@ use crate::window::Missed;
 use super::{Browser, Running, Wake, after, draw::HandingOver, full_faces, gpu::{self, Draw}, page_fonts, web_math::{self, handover_machine::{HandoverEffect, HandoverEvent, handover_gpu_flip_samples_presented}}};
 mod loops;
 mod quiet;
+pub(super) mod raf_stall;
 pub(super) use super::panic_hook::run_with_island_recovery;
 pub(super) use super::surface::{CPU_MAX_DIM, ResizeRedraw, band_css, set_band_height};
 

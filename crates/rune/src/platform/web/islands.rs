@@ -578,7 +578,9 @@ impl IslandManager {
                 let _island = r.panic_target.enter();
                 let now = Instant::now();
                 let hidden = !slot.shared.is_visible();
-                if r.poll_first_ready_fallback(&slot.window, now) {
+                if r.poll_first_ready_fallback(&slot.window, now)
+                    || r.check_and_catch_up_raf_stall(hidden, &slot.window, now)
+                {
                     to_unmount.push(slot.id);
                     continue;
                 }
@@ -654,15 +656,19 @@ impl IslandManager {
                 to_unmount.push(slot.id);
                 continue;
             }
-            let covered = web_math::raf_wake::web_timer_wake_covered(
-                r.raf_wake,
-                !slot.shared.is_visible(),
-                r.suspended,
-            );
-            if covered {
-                if r.handle_covered_timer_wake(&slot.window, now) {
-                    to_unmount.push(slot.id);
-                }
+            let hidden = !slot.shared.is_visible();
+            let stall = r.promote_raf_stall_if_due(hidden, &slot.window, now);
+            if stall.should_end {
+                to_unmount.push(slot.id);
+                continue;
+            }
+            if web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended) {
+                let end = if stall.entered {
+                    r.run_stalled_catch_up_wake(&slot.window, now)
+                } else {
+                    r.handle_covered_timer_wake(&slot.window, now)
+                };
+                if end { to_unmount.push(slot.id); }
             } else if r.handle_visible_timer_wake(&slot.window, now) {
                 to_unmount.push(slot.id);
             }

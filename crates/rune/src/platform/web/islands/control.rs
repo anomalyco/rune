@@ -56,18 +56,25 @@ impl IslandManager {
     /// Schedules an uncapped redraw on any visible mounted sibling island whose surface-configure
     /// retry timer is due so `redraw_island` drains and reconfigures it without waiting for other events.
     pub(in crate::platform::web) fn wake_configure_retries(&mut self) {
+        let now = crate::time::turn_now();
+        let mut to_unmount = Vec::new();
         for slot in &self.slots {
+            let hidden = !slot.shared.is_visible();
             if let Some(r) = &mut *slot.running.borrow_mut()
                 && r.draw.gpu().is_some_and(super::super::gpu::has_configure_retry_due)
-                && !web_math::raf_wake::web_canvas_wake_covered(
-                    r.raf_wake,
-                    !slot.shared.is_visible(),
-                    r.suspended,
-                )
             {
-                r.frame_touch.mark_full();
-                r.request_redraw_uncapped(&slot.window);
+                if r.check_and_catch_up_raf_stall(hidden, &slot.window, now) {
+                    to_unmount.push(slot.id);
+                    continue;
+                }
+                if !web_math::raf_wake::web_canvas_wake_covered(r.raf_wake, hidden, r.suspended) {
+                    r.frame_touch.mark_full();
+                    r.request_redraw_uncapped(&slot.window);
+                }
             }
+        }
+        for id in to_unmount {
+            self.unmount_island(id);
         }
     }
 
@@ -99,15 +106,19 @@ impl IslandManager {
                 r.request_release_surface_buffers(&slot.window);
             }
             if let Some(r) = &mut *slot.running.borrow_mut() {
+                let now = crate::time::turn_now();
+                let hidden = !slot.shared.is_visible();
+                let stall = r.promote_raf_stall_if_due(hidden, &slot.window, now);
+                if stall.should_end {
+                    to_unmount.push(slot.id);
+                    continue;
+                }
+                let mut pending_stall_catch_up = stall.entered;
                 if r.app.rt().text.families_behind() {
                     r.frame_touch.mark_full();
                     slot.window.request_redraw();
                 } else if r.draw.gpu().is_some_and(super::super::gpu::has_configure_retry_due)
-                    && !web_math::raf_wake::web_canvas_wake_covered(
-                        r.raf_wake,
-                        !slot.shared.is_visible(),
-                        r.suspended,
-                    )
+                    && !web_math::raf_wake::web_canvas_wake_covered(r.raf_wake, hidden, r.suspended)
                 {
                     r.frame_touch.mark_full();
                     r.request_redraw_uncapped(&slot.window);
@@ -217,6 +228,7 @@ impl IslandManager {
                             }
                         } else {
                             if matches!(outcome.plan, web_math::raf_wake::WebAppWakePlan::Redraw { .. }) && covered {
+                                pending_stall_catch_up = false;
                                 if outcome.covered_dirty {
                                     r.note_covered_dirty();
                                 }
@@ -227,6 +239,7 @@ impl IslandManager {
                                 r.sync_input(false);
                             }
                             if r.take_quit_or_consent() {
+                                pending_stall_catch_up = false;
                                 to_unmount.push(slot.id);
                             }
                         }
@@ -295,6 +308,7 @@ impl IslandManager {
                             }
                         } else {
                             if matches!(outcome.plan, web_math::raf_wake::WebAppWakePlan::Redraw { .. }) && covered {
+                                pending_stall_catch_up = false;
                                 if outcome.covered_dirty {
                                     r.note_covered_dirty();
                                 }
@@ -303,10 +317,14 @@ impl IslandManager {
                             r.commit_requests(&slot.window);
                             r.sync_input(false);
                             if r.take_quit_or_consent() {
+                                pending_stall_catch_up = false;
                                 to_unmount.push(slot.id);
                             }
                         }
                     }
+                }
+                if pending_stall_catch_up && r.run_stalled_catch_up_wake(&slot.window, now) {
+                    to_unmount.push(slot.id);
                 }
             }
         }
@@ -325,28 +343,71 @@ impl IslandManager {
 
     /// Marks every island belonging to shared-state `group_id` dirty and schedules its redraw.
     pub(in crate::platform::web) fn sync_shared_group(&mut self, group_id: u64) {
+        let mut to_unmount = Vec::new();
         for slot in &mut self.slots {
             if let Some(r) = &mut *slot.running.borrow_mut()
                 && r.app.state_group() == Some(group_id)
             {
                 let _island = r.panic_target.enter();
                 if r.app.sync_shared_state() {
-                r.frame_touch.mark_full();
-                if web_math::raf_wake::web_canvas_wake_covered(
-                    r.raf_wake,
-                    !slot.shared.is_visible(),
-                    r.suspended,
-                ) {
-                    if r.app.covered_wake() || r.app.rt().needs_commit() {
-                        r.note_covered_dirty();
+                    let (hidden, now) = (!slot.shared.is_visible(), crate::time::turn_now());
+                    r.frame_touch.mark_full();
+                    if r.promote_raf_stall_if_due(hidden, &slot.window, now).should_end {
+                        to_unmount.push(slot.id);
+                    } else if web_math::raf_wake::web_canvas_wake_covered(r.raf_wake, hidden, r.suspended) {
+                        if r.app.covered_wake() || r.app.rt().needs_commit() {
+                            r.note_covered_dirty();
+                        }
+                        let _ = r.note_covered_trim_wake(now);
+                        r.commit_requests(&slot.window);
+                        if r.take_quit_or_consent() {
+                            to_unmount.push(slot.id);
+                        }
+                    } else {
+                        r.request_redraw(&slot.window);
                     }
-                    let _ = r.note_covered_trim_wake(crate::time::Instant::now());
-                    r.commit_requests(&slot.window);
-                } else {
-                    r.request_redraw(&slot.window);
-                }
                 }
             }
         }
+        for id in to_unmount {
+            self.unmount_island(id);
+        }
+    }
+
+    /// Promotes every mounted island whose armed rAF crossed `WEB_RAF_STALL` and runs its
+    /// immediate catch-up `covered_wake`.
+    pub(in crate::platform::web) fn check_raf_stalls(&mut self, now: crate::time::Instant) {
+        let mut to_unmount = Vec::new();
+        for slot in &self.slots {
+            if let Ok(mut running) = slot.running.try_borrow_mut()
+                && let Some(r) = &mut *running
+                && r.check_and_catch_up_raf_stall(!slot.shared.is_visible(), &slot.window, now)
+            {
+                to_unmount.push(slot.id);
+            }
+        }
+        for id in to_unmount {
+            self.unmount_island(id);
+        }
+    }
+
+    /// Earliest remaining stall wait across mounted visible, non-suspended `Armed` islands.
+    pub(in crate::platform::web) fn earliest_raf_stall_remaining(
+        &self,
+        now: crate::time::Instant,
+    ) -> Option<std::time::Duration> {
+        self.slots
+            .iter()
+            .filter_map(|slot| {
+                let running = slot.running.try_borrow().ok()?;
+                let r = running.as_ref()?;
+                web_math::raf_wake::web_raf_stall_remaining(
+                    r.raf_wake,
+                    !slot.shared.is_visible(),
+                    r.suspended,
+                    now,
+                )
+            })
+            .min()
     }
 }

@@ -98,11 +98,7 @@ impl Running {
     /// `App::unfocused_fps`). When deferred, leaves `raf_wake` `Idle` so `about_to_wait` arms
     /// `ControlFlow::WaitUntil` until the cap deadline.
     pub(in crate::platform::web) fn request_redraw_capped(&mut self, window: &Window, now: Instant) {
-        use web_math::raf_wake::{WebRafEffect, request_web_redraw_capped};
-        if request_web_redraw_capped(&mut self.raf_wake, &mut self.frame_cap, now)
-            .into_iter()
-            .any(|e| e == WebRafEffect::RequestRedraw)
-        {
+        if self.note_redraw_requested_capped(now) {
             window.request_redraw();
         }
     }

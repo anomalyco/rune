@@ -237,7 +237,7 @@ enum Wake {
     SyncUrl,
     /// Microtask redraw for a specific resized island canvas.
     IslandResizeRedraw(WindowId),
-    /// Re-evaluates `about_to_wait` / `ControlFlow` after a raw DOM hide without mutating app state.
+    /// Single shared rAF-stall watchdog wake that promotes overdue armed canvases and re-syncs timers.
     SyncTimer,
 }
 
