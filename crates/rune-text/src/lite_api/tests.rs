@@ -219,3 +219,83 @@ fn lite_text_flow_extent_reports_horizontal_span() {
     );
     assert_eq!(TextFlow::Custom(&advance_custom).extent(), Some((0.0, 70.0)));
 }
+
+#[test]
+fn lite_line_view_extra_matches_linear_scan_across_layouts_and_hints() {
+    use super::engine::{BreakReason, BrokenParagraph, LineExtra, LineRecord};
+
+    const HAS_EXTRA: u16 = 1 << 2;
+    const EXTRA_SHIFT: u32 = 3;
+    const EXTRA_SENTINEL: u16 = 0x1FFF;
+
+    let make_extra = |line_index: u32, offset: f32| LineExtra {
+        line_index,
+        offset,
+        inline_min_coord: offset,
+        inline_max_coord: offset + 40.0,
+        ..LineExtra::default()
+    };
+    let make_lines = |count: usize| {
+        (0..count)
+            .map(|i| {
+                let top = i as f32 * 16.0;
+                LineRecord::new(0, 0, BreakReason::None, top, top + 12.0, top + 16.0, 40.0)
+            })
+            .collect::<Vec<_>>()
+    };
+    let assert_matches_linear = |bp: &BrokenParagraph, label: &str| {
+        for li in 0..bp.lines.len() {
+            let expected = bp.line_extras.iter().find(|e| e.line_index as usize == li).copied();
+            assert_eq!(bp.line(li).unwrap().extra(), expected, "{label}: line {li}");
+        }
+    };
+
+    // Empty `line_extras`.
+    let mut empty = BrokenParagraph::empty();
+    empty.lines = make_lines(16);
+    assert_matches_linear(&empty, "empty");
+
+    // Dense unflagged `line_extras` (as emitted by centered/right-aligned `lite_api` shaping).
+    let mut dense = BrokenParagraph::empty();
+    dense.lines = make_lines(32);
+    dense.line_extras = (0..32u32).map(|i| make_extra(i, i as f32 + 1.0)).collect();
+    assert_matches_linear(&dense, "dense");
+
+    // Sparse unflagged `line_extras`.
+    let mut sparse = BrokenParagraph::empty();
+    sparse.lines = make_lines(64);
+    for (slot, li) in [0u32, 3, 7, 16, 17, 31, 63].into_iter().enumerate() {
+        sparse.line_extras.push(make_extra(li, (slot + 1) as f32 * 5.0));
+    }
+    assert_matches_linear(&sparse, "sparse-unflagged");
+
+    // Valid `LF_HAS_EXTRA` hint preserves `BreakReason` bits and resolves directly.
+    sparse.lines[17].flags = (BreakReason::Explicit as u16) | HAS_EXTRA | (4u16 << EXTRA_SHIFT);
+    sparse.lines[63].flags = (BreakReason::Regular as u16) | HAS_EXTRA | (6u16 << EXTRA_SHIFT);
+    assert!(sparse.lines[17].has_extra());
+    assert_eq!(sparse.line(17).unwrap().break_reason(), BreakReason::Explicit);
+    assert_eq!(sparse.line(63).unwrap().break_reason(), BreakReason::Regular);
+    assert_matches_linear(&sparse, "sparse-hinted");
+
+    // Stale, out-of-bounds, and sentinel hints fall back to ascending `partition_point`.
+    sparse.lines[3].flags = HAS_EXTRA | (5u16 << EXTRA_SHIFT);
+    sparse.lines[16].flags = HAS_EXTRA | (99u16 << EXTRA_SHIFT);
+    sparse.lines[31].flags = HAS_EXTRA | (EXTRA_SENTINEL << EXTRA_SHIFT);
+    sparse.lines[10].flags = HAS_EXTRA | (2u16 << EXTRA_SHIFT);
+    assert_matches_linear(&sparse, "sparse-stale-and-sentinel");
+
+    // Duplicate `line_index` entries preserve first-match semantics even when hinted at the second.
+    let mut dups = BrokenParagraph::empty();
+    dups.lines = make_lines(8);
+    dups.line_extras = vec![
+        make_extra(1, 11.0),
+        make_extra(1, 19.0),
+        make_extra(4, 41.0),
+        make_extra(4, 49.0),
+    ];
+    dups.lines[1].flags = HAS_EXTRA | (1u16 << EXTRA_SHIFT);
+    dups.lines[4].flags = HAS_EXTRA | (3u16 << EXTRA_SHIFT);
+    assert_eq!(dups.line(1).unwrap().extra().unwrap().offset, 11.0);
+    assert_eq!(dups.line(4).unwrap().extra().unwrap().offset, 41.0);
+    assert_matches_linear(&dups, "duplicates");
+}

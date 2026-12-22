@@ -181,7 +181,36 @@ impl<'a> LineView<'a> {
     #[inline] pub fn is_empty(self) -> bool { self.len() == 0 }
     #[inline] pub fn record(self) -> LineRecord { self.broken.lines[self.line_index] }
     #[inline] pub fn extra(self) -> Option<LineExtra> {
-        self.broken.line_extras.iter().find(|e| e.line_index as usize == self.line_index).copied()
+        // Matches `engine::breaker::LineRecord` hint layout (`LF_EXTRA_SHIFT = 3`, sentinel
+        // `0x1FFF`), while falling back to direct-slot and `partition_point` lookup because
+        // `lite_api::engine::LineRecord` does not expose `extra_pos` and `lite_api::shaping`
+        // appends ascending `line_extras` without setting `has_extra()`.
+        const EXTRA_SHIFT: u32 = 3;
+        const EXTRA_SENTINEL: usize = 0x1FFF;
+        let extras = &self.broken.line_extras;
+        if extras.is_empty() {
+            return None;
+        }
+        let target = u32::try_from(self.line_index).ok()?;
+        let rec = self.record();
+        if rec.has_extra() {
+            let hint = usize::from(rec.flags >> EXTRA_SHIFT);
+            if hint < EXTRA_SENTINEL
+                && let Some(&ex) = extras.get(hint)
+                && ex.line_index == target
+                && (hint == 0 || extras[hint - 1].line_index < target)
+            {
+                return Some(ex);
+            }
+        }
+        if let Some(&ex) = extras.get(self.line_index)
+            && ex.line_index == target
+            && (self.line_index == 0 || extras[self.line_index - 1].line_index < target)
+        {
+            return Some(ex);
+        }
+        let pos = extras.partition_point(|e| e.line_index < target);
+        extras.get(pos).filter(|e| e.line_index == target).copied()
     }
     #[inline] pub fn top(self) -> f32 { self.record().top }
     #[inline] pub fn baseline(self) -> f32 { self.record().baseline }
