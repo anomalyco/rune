@@ -136,14 +136,16 @@ impl Renderer {
         let layer_scopes = self.layers.top_scopes_for(instances.len());
         let has_layer_scopes = layer_scopes.is_some();
         let compact_allowed = allow_compact && self.compact_glyphs_allowed();
+        let can_flatten =
+            flat_layers::can_flatten_layers(matches!(self.uber, variant::Uber::FlatCore));
         let was_flat = self.uploads.flat_layers_active;
-        let flatten_active = flat_layers::should_flatten_layers(
-            matches!(self.uber, variant::Uber::FlatCore),
-            instances,
-        );
+        let shadow_baseline_marker_free = !was_flat
+            && was_batched
+            && !self.uploads.has_layers
+            && self.layers.plan_is_empty()
+            && self.count as usize == instances.len();
 
-        if !flatten_active
-            && !was_flat
+        if !was_flat
             && let Some((paint, true, _)) = &next
             && self
                 .uploads
@@ -153,6 +155,12 @@ impl Renderer {
                 Baseline::Shadow { instances: held, held_paint, .. }
                     if *held_paint == Some(*paint) && instances.len() == held.len()
             )
+            && (!can_flatten
+                || (shadow_baseline_marker_free
+                    && !flat_layers::patched_has_layer_marker(
+                        instances,
+                        &self.uploads.next_patched,
+                    )))
         {
             let mut patched = std::mem::take(&mut self.uploads.next_patched);
             let touches_compact = !self.compact_synced_for(allow_compact) || {
@@ -564,12 +572,24 @@ impl Renderer {
             }
         };
 
-        flat_layers::sync_flattened_uploads(
+        let had_same_len_shadow = shadow_prev_len == Some(instances.len());
+        let proof_may_have_layers = matches!(decision, prefix::PrefixDecision::Admitted { .. })
+            && next_prefix.as_ref().is_some_and(|p| p.prefix_has_layers);
+        let flatten_active = flat_layers::resolve_flatten_active(
+            can_flatten,
+            was_flat,
+            had_same_len_shadow && shadow_baseline_marker_free,
+            proof_may_have_layers,
+            instances,
+            &dirty_spans,
+        );
+        flat_layers::sync_flattened_uploads_incremental(
             &mut self.uploads,
             instances,
             self.fade_stops,
             was_flat,
             flatten_active,
+            had_same_len_shadow,
             has_prev_compact,
             compact_synced,
             &mut dirty_spans,
