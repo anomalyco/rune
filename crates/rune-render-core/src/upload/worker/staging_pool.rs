@@ -52,15 +52,16 @@ struct PoolInner<B> {
     idle: Vec<(usize, B)>,
     in_flight: Vec<(u64, usize, B)>,
     next_slot_id: u64,
+    closed: bool,
 }
 
 impl<B> PoolInner<B> {
     fn new() -> Self {
-        Self { idle: Vec::new(), in_flight: Vec::new(), next_slot_id: 1 }
+        Self { idle: Vec::new(), in_flight: Vec::new(), next_slot_id: 1, closed: false }
     }
 
     fn pop_fitting(&mut self, buf_len: usize) -> Option<(usize, B)> {
-        if buf_len == 0 || buf_len > MAX_BATCH_STAGING_BYTES {
+        if self.closed || buf_len == 0 || buf_len > MAX_BATCH_STAGING_BYTES {
             return None;
         }
         // Clamp the 2x ceiling to `MIN_BATCH_STAGING_BYTES` so sub-128 KiB batches reuse an idle
@@ -79,6 +80,9 @@ impl<B> PoolInner<B> {
     /// Appends `buffer` to `idle`, evicting and returning the oldest idle buffer when full so two
     /// unsuitable cached buffers cannot block a new size class indefinitely.
     fn push_idle(&mut self, size: usize, buffer: B) -> Option<B> {
+        if self.closed {
+            return Some(buffer);
+        }
         let evicted = if self.idle.len() >= MAX_POOLED_BUFFERS {
             Some(self.idle.remove(0).1)
         } else {
@@ -133,7 +137,8 @@ impl<B> BatchStagingPool<B> {
     ) -> Option<u64> {
         let (slot_id, rejected) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if self.trim_gen.load(Ordering::Acquire) != expected_gen
+            if inner.closed
+                || self.trim_gen.load(Ordering::Acquire) != expected_gen
                 || inner.in_flight.len() >= MAX_IN_FLIGHT_BUFFERS
             {
                 (None, Some(buffer))
@@ -157,7 +162,7 @@ impl<B> BatchStagingPool<B> {
             let Some((size, buffer)) = inner.take_in_flight(slot_id) else {
                 return;
             };
-            if ok && self.trim_gen.load(Ordering::Acquire) == expected_gen {
+            if ok && !inner.closed && self.trim_gen.load(Ordering::Acquire) == expected_gen {
                 inner.push_idle(size, buffer)
             } else {
                 Some(buffer)
@@ -166,15 +171,18 @@ impl<B> BatchStagingPool<B> {
         drop(dropped);
     }
 
-    fn take_drained(&self) -> (Vec<(usize, B)>, Vec<(u64, usize, B)>) {
+    fn take_drained(&self, close: bool) -> (Vec<(usize, B)>, Vec<(u64, usize, B)>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if close {
+            inner.closed = true;
+        }
         self.trim_gen.fetch_add(1, Ordering::AcqRel);
         (std::mem::take(&mut inner.idle), std::mem::take(&mut inner.in_flight))
     }
 
     #[cfg(test)]
     pub(super) fn drain(&self) -> bool {
-        let (idle, in_flight) = self.take_drained();
+        let (idle, in_flight) = self.take_drained(false);
         let had_in_flight = !in_flight.is_empty();
         drop((idle, in_flight));
         had_in_flight
@@ -227,6 +235,27 @@ impl<B> PoolRegistry<B> {
         }
     }
 
+    /// Atomically looks up (or creates) `key`'s pool, pops the smallest fitting idle buffer, and
+    /// captures `trim_gen` under `state -> inner` so a concurrent removal cannot detach the pool
+    /// between lookup and generation capture.
+    fn acquire_entry(
+        &self,
+        key: PoolKey,
+        buf_len: usize,
+    ) -> (Weak<BatchStagingPool<B>>, Option<(usize, B)>, u64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = if let Some((_, pool)) = st.entries.iter().find(|(k, _)| *k == key) {
+            Arc::clone(pool)
+        } else {
+            let pool = Arc::new(BatchStagingPool::new());
+            st.entries.push((key, Arc::clone(&pool)));
+            pool
+        };
+        let (reused, trim_gen) = pool.pop_or_gen(buf_len);
+        (Arc::downgrade(&pool), reused, trim_gen)
+    }
+
+    #[cfg(test)]
     pub(super) fn get_or_insert(&self, key: PoolKey) -> Arc<BatchStagingPool<B>> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, pool)) = st.entries.iter().find(|(k, _)| *k == key) {
@@ -252,7 +281,7 @@ impl<B> PoolRegistry<B> {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let (had, to_drop) = match take_entry(&mut st.entries, key) {
                 Some(pool) => {
-                    let (idle, in_flight) = pool.take_drained();
+                    let (idle, in_flight) = pool.take_drained(true);
                     (!in_flight.is_empty(), Some((idle, in_flight, pool)))
                 }
                 None => (false, None),
@@ -400,10 +429,7 @@ pub(super) fn acquire(
             return_target: None,
         };
     };
-    let pool = STAGING_POOLS.get_or_insert(key);
-    let (reused, trim_gen) = pool.pop_or_gen(buf_len);
-    let weak = Arc::downgrade(&pool);
-    drop(pool);
+    let (weak, reused, trim_gen) = STAGING_POOLS.acquire_entry(key, buf_len);
     let (size, buffer) = reused.unwrap_or_else(|| {
         (
             target,

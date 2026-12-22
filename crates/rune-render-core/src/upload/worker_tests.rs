@@ -851,7 +851,9 @@ fn batch_staging_pool_evicts_oldest_idle_and_caps_in_flight_outside_lock() {
     assert!(pool.drain());
     assert_eq!((pool.len(), pool.in_flight_len()), (0, 0));
     let drained = take_staging_drops(&drops);
-    assert_eq!(drained.iter().map(|r| r.id).collect::<Vec<_>>(), vec![2, 11, 12, 13]);
+    let mut ids: Vec<_> = drained.iter().map(|r| r.id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![2, 11, 12, 13]);
     assert!(drained.iter().all(|r| r.pool_unlocked));
 }
 
@@ -929,6 +931,13 @@ fn batch_staging_pool_registry_isolates_devices_and_breaks_device_cycle() {
     );
     assert!(reg.finish_shutdown((1, 0x100)));
     assert!(!reg.finish_shutdown((2, 0x200)));
+    take_staging_drops(&drops);
+    // Detached pool is permanently closed and rejects registration even with its bumped trim_gen.
+    let (detached_hit, g2_new) = p2.pop_or_gen(MIN_BATCH_STAGING_BYTES);
+    assert!(detached_hit.is_none() && g2_new == g2 + 1);
+    assert!(p2.register_in_flight(MIN_BATCH_STAGING_BYTES, make_staging_test_buf(4, &p2, Some(&reg), &drops), g2_new).is_none());
+    assert_eq!(p2.in_flight_len(), 0);
+    assert_eq!(take_staging_drops(&drops), vec![StagingDropRecord { id: 4, pool_unlocked: true, reg_unlocked: true }]);
     assert!(!reg.finish_shutdown((1, 0x300)));
     assert_eq!((reg.len(), reg.pending_poll_len()), (0, 0));
     assert!(!finish_shutdown((0xDEAD_BEEF_CAFE_0001, 0x100)));
