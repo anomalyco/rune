@@ -4,6 +4,8 @@
 //! All `Option`, `PixelType`, and channel-offset checks are resolved once per span outside the `x`
 //! loop, and `parse_chlist` guarantees `x_sampling == 1` and `y_sampling == 1` for every channel.
 
+use alloc::vec::Vec;
+
 use crate::decode::{ChannelPlan, ColorMapping};
 use crate::f16::{F16_ONE, F16_ZERO, f16_to_f32, f32_to_f16};
 use crate::types::PixelType;
@@ -381,5 +383,86 @@ pub(crate) fn write_rgba_f16(dst: &mut [u16], line: &[u8], mapping: ColorMapping
             }
             scatter_channel_f16(dst, 3, line, a, start_x, F16_ONE);
         }
+    }
+}
+
+/// Pixels gathered per L1-resident stack tile when streaming directly into an output `Vec`.
+const TILE_PIXELS: usize = 256;
+
+/// Streams `count` pixels starting at `start_x` in `line` into `dst` as interleaved RGBA `f32`
+/// through a `4 KiB` L1-resident stack tile, avoiding a full-row pre-zero pass on `dst`.
+///
+/// Caller must reserve at least `count * 4` spare elements in `dst` to prevent reallocation.
+pub(crate) fn append_rgba_f32(
+    dst: &mut Vec<f32>,
+    line: &[u8],
+    mapping: ColorMapping,
+    start_x: usize,
+    count: usize,
+) {
+    if count == 0 {
+        return;
+    }
+    debug_assert!(count.checked_mul(4).is_some_and(|n| dst.capacity() - dst.len() >= n));
+    let mut tile = [0.0f32; TILE_PIXELS * 4];
+    let mut done = 0usize;
+    while done < count {
+        let chunk = (count - done).min(TILE_PIXELS);
+        let buf = &mut tile[..chunk * 4];
+        write_rgba_f32(buf, line, mapping, start_x + done);
+        dst.extend_from_slice(buf);
+        done += chunk;
+    }
+}
+
+/// Streams `count` pixels starting at `start_x` in `line` into `dst` as interleaved RGB `f32`
+/// through a `3 KiB` L1-resident stack tile, avoiding a full-row pre-zero pass on `dst`.
+///
+/// Caller must reserve at least `count * 3` spare elements in `dst` to prevent reallocation.
+pub(crate) fn append_rgb_f32(
+    dst: &mut Vec<f32>,
+    line: &[u8],
+    mapping: ColorMapping,
+    start_x: usize,
+    count: usize,
+) {
+    if count == 0 {
+        return;
+    }
+    debug_assert!(count.checked_mul(3).is_some_and(|n| dst.capacity() - dst.len() >= n));
+    let mut tile = [0.0f32; TILE_PIXELS * 3];
+    let mut done = 0usize;
+    while done < count {
+        let chunk = (count - done).min(TILE_PIXELS);
+        let buf = &mut tile[..chunk * 3];
+        write_rgb_f32(buf, line, mapping, start_x + done);
+        dst.extend_from_slice(buf);
+        done += chunk;
+    }
+}
+
+/// Streams `count` pixels starting at `start_x` in `line` into `dst` as interleaved RGBA `f16`
+/// bits through a `2 KiB` L1-resident stack tile, avoiding a full-row pre-zero pass on `dst`.
+///
+/// Caller must reserve at least `count * 4` spare elements in `dst` to prevent reallocation.
+pub(crate) fn append_rgba_f16(
+    dst: &mut Vec<u16>,
+    line: &[u8],
+    mapping: ColorMapping,
+    start_x: usize,
+    count: usize,
+) {
+    if count == 0 {
+        return;
+    }
+    debug_assert!(count.checked_mul(4).is_some_and(|n| dst.capacity() - dst.len() >= n));
+    let mut tile = [F16_ZERO; TILE_PIXELS * 4];
+    let mut done = 0usize;
+    while done < count {
+        let chunk = (count - done).min(TILE_PIXELS);
+        let buf = &mut tile[..chunk * 4];
+        write_rgba_f16(buf, line, mapping, start_x + done);
+        dst.extend_from_slice(buf);
+        done += chunk;
     }
 }

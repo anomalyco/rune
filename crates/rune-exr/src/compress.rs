@@ -42,25 +42,18 @@ impl DecodeScratch {
     }
 }
 
-/// Separates even- and odd-indexed bytes of `raw` into the lower and upper halves of `dst`.
-///
-/// Caller guarantees `raw.len() == dst.len()`.
-pub(crate) fn reorder(raw: &[u8], dst: &mut [u8]) {
-    let half = raw.len().div_ceil(2);
-    let (even_dst, odd_dst) = dst.split_at_mut(half);
-    let mut t1 = 0usize;
-    let mut t2 = 0usize;
-    let mut i = 0usize;
-    while i + 1 < raw.len() {
-        even_dst[t1] = raw[i];
-        odd_dst[t2] = raw[i + 1];
-        t1 += 1;
-        t2 += 1;
-        i += 2;
+/// Clears `dst`, ensures exact capacity without zero-filling, and separates even- and odd-indexed
+/// bytes of `raw` into the lower and upper halves of `dst`.
+pub(crate) fn reorder_into(raw: &[u8], dst: &mut Vec<u8>) -> Result<(), ExrError> {
+    reserve_scratch_clear(dst, raw.len(), isize::MAX as usize)?;
+    let pairs = raw.chunks_exact(2);
+    let last = pairs.remainder().first().copied();
+    dst.extend(pairs.clone().map(|p| p[0]));
+    if let Some(byte) = last {
+        dst.push(byte);
     }
-    if i < raw.len() {
-        even_dst[t1] = raw[i];
-    }
+    dst.extend(pairs.map(|p| p[1]));
+    Ok(())
 }
 
 /// Reinterleaves the lower (even) and upper (odd) halves of `src` back into `raw`.
@@ -283,14 +276,12 @@ pub(crate) fn compress_chunk(
     match compression {
         Compression::None => Ok(false),
         Compression::Rle => {
-            tmp.resize(raw.len(), 0);
-            reorder(raw, tmp);
+            reorder_into(raw, tmp)?;
             predictor(tmp);
             Ok(rle_compress(tmp, compressed))
         }
         Compression::Zips | Compression::Zip => {
-            tmp.resize(raw.len(), 0);
-            reorder(raw, tmp);
+            reorder_into(raw, tmp)?;
             predictor(tmp);
             compressed.clear();
             compress_zlib_with_scratch(tmp, zlib_level.min(9), compressed, deflate);
