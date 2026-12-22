@@ -6,6 +6,7 @@ use super::*;
 
 mod pose;
 #[doc(hidden)] pub use pose::*;
+pub(crate) use pose::LoopPatchedGuard;
 
 /// Whether an untouched pacing redraw may enter `Gate::QuietTimer` (`quiet_tick`) to step before
 /// acquiring a drawable.

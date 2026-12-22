@@ -184,14 +184,14 @@ fn ensure_hooks_registered() {
 
 /// RAII guard for a buffer checked out via [`take_loop_patched_scratch`], ensuring early returns
 /// and panic unwinds still call [`recycle_loop_patched_scratch`] so `IN_FLIGHT` stays balanced.
-#[doc(hidden)] pub struct LoopPatchedGuard {
+pub(crate) struct LoopPatchedGuard {
     buf: Vec<u32>,
     active: bool,
 }
 
 impl LoopPatchedGuard {
     #[inline]
-    #[doc(hidden)] pub fn take() -> Self {
+    pub(crate) fn take() -> Self {
         Self {
             buf: take_loop_patched_scratch(),
             active: true,
@@ -199,7 +199,7 @@ impl LoopPatchedGuard {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn into_vec(mut self) -> Vec<u32> {
+    pub(crate) fn into_vec(mut self) -> Vec<u32> {
         self.active = false;
         std::mem::take(&mut self.buf)
     }
