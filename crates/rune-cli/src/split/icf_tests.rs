@@ -227,6 +227,15 @@ fn const_i32_body(val: i32) -> Vec<u8> {
     b
 }
 
+fn padded_const_i32_body(val: i32) -> Vec<u8> {
+    let mut b = vec![0x00];
+    b.resize(33, 0x01); // > 32 B so tiny-leaf demotion keeps folded pairs in `shared`.
+    b.push(0x41);
+    write_sleb128_i64(i64::from(val), &mut b);
+    b.push(0x0B);
+    b
+}
+
 fn call_sum_body(targets: &[(u32, Option<u32>)]) -> (Vec<u8>, Vec<(u8, usize, u32, Option<i32>)>) {
     let (mut b, mut r) = (vec![0x00], Vec::new());
     for (i, &(tgt, sym)) in targets.iter().enumerate() {
@@ -346,8 +355,8 @@ fn folds_identical_leaf_and_cross_chunk_helpers_and_dedups_main_exports() {
     // Use an unrelocated `call 2` to exercise `icf_redirects` aliasing in `emit.rs`.
     let (bb, br) = call_sum_body(&[(2, None), (6, Some(6))]);
     b.add_func(0, "split_beta", bb, br);
-    b.add_func(0, "a_leaf", const_i32_body(99), vec![]);
-    b.add_func(0, "b_leaf", const_i32_body(99), vec![]);
+    b.add_func(0, "a_leaf", padded_const_i32_body(99), vec![]);
+    b.add_func(0, "b_leaf", padded_const_i32_body(99), vec![]);
     b.exports.push(("main_entry".into(), 0x00, 0));
     b.splits = "split_alpha\talpha\nsplit_beta\tbeta\n".into();
     let wasm = b.build();
@@ -576,12 +585,12 @@ fn canonical_name_selection_and_weak_undef_relocs() {
     b.syms.push(SymDef::Func { flags: 0x10 | 0x01 | 0x40, index: 0, name: "weak_a".into() });
     let (eb, er) = call_sum_body(&[(8, Some(8)), (10, Some(10)), (11, Some(11)), (12, Some(12)), (13, Some(13))]);
     b.add_func(0, "main_entry", eb, er);
-    b.add_func(0, "web_split::settings::dup", const_i32_body(10), vec![]);
-    b.add_func(0, "web_split::dashboard::dup", const_i32_body(10), vec![]);
-    b.add_func(0, "core::ptr::drop_in_place<web_split::settings::A>", const_i32_body(20), vec![]);
-    b.add_func(0, "core::ptr::drop_in_place<web_split::dashboard::B>", const_i32_body(20), vec![]);
-    b.add_func(0, "core::ops::noop", const_i32_body(30), vec![]);
-    b.add_func(0, "web_split::dashboard::noop", const_i32_body(30), vec![]);
+    b.add_func(0, "web_split::settings::dup", padded_const_i32_body(10), vec![]);
+    b.add_func(0, "web_split::dashboard::dup", padded_const_i32_body(10), vec![]);
+    b.add_func(0, "core::ptr::drop_in_place<web_split::settings::A>", padded_const_i32_body(20), vec![]);
+    b.add_func(0, "core::ptr::drop_in_place<web_split::dashboard::B>", padded_const_i32_body(20), vec![]);
+    b.add_func(0, "core::ops::noop", padded_const_i32_body(30), vec![]);
+    b.add_func(0, "web_split::dashboard::noop", padded_const_i32_body(30), vec![]);
     b.add_func(0, "main_keep", const_i32_body(40), vec![]);
     b.add_func(0, "web_split::settings::keep", const_i32_body(40), vec![]);
     let (cwa_b, cwa_r) = call_sum_body(&[(0, Some(0))]);

@@ -17,6 +17,7 @@ use crate::split::plan::{
 use crate::split::reloc::{
     LinkingSymbol, ParsedDataKind, ParsedElemItem, ParsedElementKind, ParsedFuncBody, ParsedModule,
 };
+use crate::split::shared_prune::demote_tiny_shared_leaves;
 
 pub(crate) const WBINDGEN_PLACEHOLDER_MODULE: &str = "__wbindgen_placeholder__";
 pub(crate) const WBINDGEN_DESCRIBE_IMPORT: &str = "__wbindgen_describe";
@@ -104,7 +105,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         chunk_reach.push((logical.as_str(), reach));
     }
 
-    let (func_slots, data_slots) = assign_ownership(
+    let (mut func_slots, data_slots) = assign_ownership(
         module,
         &split_entries,
         &split_func_set,
@@ -116,8 +117,12 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
     let (dispatch_slots, all_table_slots, table_type) =
         assign_dispatch_slots(module, &split_entries, &existing_slots)?;
 
-    let (mut main_funcs, mut shared_funcs, func_off, mut chunk_funcs) =
+    let (mut main_funcs, mut shared_funcs, mut func_off, mut chunk_funcs) =
         group_by_owner(chunk_reach.len(), module.num_imported_funcs, &func_slots);
+    demote_tiny_shared_leaves(
+        module, &split_func_set, &main_funcs, &mut func_slots,
+        &mut shared_funcs, &mut func_off, &mut chunk_funcs,
+    );
     sort_funcs_canonical(module, &mut main_funcs);
     sort_funcs_canonical(module, &mut shared_funcs);
     for c in 0..chunk_reach.len() { sort_funcs_canonical(module, &mut chunk_funcs[func_off[c]..func_off[c + 1]]); }
@@ -146,20 +151,6 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         table_type,
     )?;
 
-    let shared_indirect_types = if shared_funcs.is_empty() {
-        DenseBitSet::new()
-    } else {
-        let mut types = DenseBitSet::with_capacity_bits(module.types.len());
-        for (_, target_fn) in existing_slots.iter() {
-            if func_slot(module.num_imported_funcs, &func_slots, target_fn) == OwnerSlot::Shared
-                && let Ok(ty_idx) = module.func_type_index(target_fn)
-            {
-                check_dense_index(ty_idx, module.types.len(), "function type")?;
-                types.insert(ty_idx);
-            }
-        }
-        types
-    };
     let mut active_table_slots = bucket_chunk_table_slots(
         chunk_reach.len(), module.num_imported_funcs, &wbg, &func_slots, &existing_slots, &dispatch_slots,
     );
@@ -167,7 +158,6 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
     let shared_ctx = ChunkBuildCtx {
         module,
         wbg: &wbg,
-        shared_indirect_types: &shared_indirect_types,
         all_table_slots: &all_table_slots,
         func_slots: &func_slots,
         data_slots: &data_slots,

@@ -112,7 +112,6 @@ pub(crate) struct ExportMaps {
 pub(super) struct ChunkBuildCtx<'a> {
     pub module: &'a ParsedModule,
     pub wbg: &'a WbindgenDescriptors,
-    pub shared_indirect_types: &'a DenseBitSet,
     pub all_table_slots: &'a Arc<DenseMap>,
     pub func_slots: &'a [OwnerSlot],
     pub data_slots: &'a [OwnerSlot],
@@ -589,10 +588,10 @@ pub(super) fn build_chunk_plan(
             insert_checked_globals(module, module.edges.used_globals(&body.used_globals), &mut needed_globals)?;
             for &callee in module.edges.direct_funcs(&body.direct_funcs) { record_callee(callee); }
             if owner_slot != OwnerSlot::Shared && !refs_shared_symbol {
+                // Explicit data/reloc edges suffice: any `Shared` table slot is reachable only
+                // through a chunk that already carries a relocation to `shared` (or transitively).
                 refs_shared_symbol = module.edges.used_data(&body.used_data).iter()
-                    .any(|&d| ctx.data_slots.get(d as usize) == Some(&OwnerSlot::Shared))
-                    || module.edges.indirect_call_types(&body.indirect_call_types).iter()
-                        .any(|&ty_idx| ctx.shared_indirect_types.contains(ty_idx));
+                    .any(|&d| ctx.data_slots.get(d as usize) == Some(&OwnerSlot::Shared));
                 if refs_shared_symbol { continue; }
                 for reloc in &body.relocs {
                     if !matches!(
@@ -603,15 +602,9 @@ pub(super) fn build_chunk_plan(
                     ) {
                         match module.linking.symbols.get(reloc.entry.index as usize) {
                             Some(LinkingSymbol::Data { symbol: Some(def), .. })
-                                if ctx.data_slots.get(def.index as usize) == Some(&OwnerSlot::Shared) =>
-                            {
-                                refs_shared_symbol = true;
-                            }
+                                if ctx.data_slots.get(def.index as usize) == Some(&OwnerSlot::Shared) => { refs_shared_symbol = true; break; }
                             Some(LinkingSymbol::Func { index, .. })
-                                if func_slot(imported, ctx.func_slots, *index) == OwnerSlot::Shared =>
-                            {
-                                refs_shared_symbol = true;
-                            }
+                                if func_slot(imported, ctx.func_slots, *index) == OwnerSlot::Shared => { refs_shared_symbol = true; break; }
                             _ => {}
                         }
                     }
