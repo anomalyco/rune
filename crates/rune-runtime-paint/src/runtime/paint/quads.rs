@@ -265,6 +265,8 @@ fn try_match_entry(
     /// Reusable scratch map for multi-piece / glided eviction in `trim_pass` so repeat `rest()`
     /// calls allocate zero temporary maps.
     newest_scratch: HashMap<NodeId, u64>,
+    /// Reusable scratch buffer for LRU eviction ordering in `evict_lru_to`.
+    pub(super) evict_order_scratch: Vec<(u64, Slot)>,
     uncacheable_whole: Vec<LayoutId>,
     uncacheable_whole_next: usize,
     glide_entries: usize,
@@ -289,6 +291,7 @@ impl TextQuads {
             style_map_scratch: HashMap::default(),
             piece_color_scratch: Vec::new(),
             newest_scratch: HashMap::default(),
+            evict_order_scratch: Vec::new(),
             uncacheable_whole: Vec::new(),
             uncacheable_whole_next: 0,
             glide_entries: 0,

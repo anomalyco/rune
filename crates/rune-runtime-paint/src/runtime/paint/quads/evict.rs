@@ -147,35 +147,56 @@ impl TextQuads {
         if self.entries.len() <= max_entries && self.bytes <= max_bytes {
             return;
         }
-        let mut order: Vec<(u64, Slot)> = self
-            .entries
-            .iter()
-            .filter(|&(&slot, e)| eligible(slot, e))
-            .map(|(&slot, e)| (e.stamp, slot))
-            .collect();
-        rune_core::sort::small_sort_unstable_by(&mut order, |a, b| a.0 < b.0);
-        for (stamp, slot) in order {
-            if self.entries.len() <= max_entries && self.bytes <= max_bytes {
-                break;
+        let mut order = std::mem::take(&mut self.evict_order_scratch);
+        order.clear();
+        order.extend(
+            self.entries
+                .iter()
+                .filter(|&(&slot, e)| eligible(slot, e))
+                .map(|(&slot, e)| (e.stamp, slot)),
+        );
+        let base_drop = self.entries.len().saturating_sub(max_entries);
+        let min_drop = if keep_stamp == u64::MAX {
+            base_drop
+        } else {
+            base_drop.saturating_add(1)
+        };
+        let mut chunk = min_drop.clamp(32, 256);
+        let mut start = 0usize;
+        while start < order.len() && (self.entries.len() > max_entries || self.bytes > max_bytes) {
+            let rem = &mut order[start..];
+            let k = chunk.min(rem.len());
+            if k < rem.len() {
+                rem.select_nth_unstable_by_key(k - 1, |&(stamp, _)| stamp);
             }
-            if stamp != keep_stamp
-                && let Some(old) = self.entries.remove(&slot)
-            {
-                Self::unindex_layout(&mut self.by_layout, slot, old.layout);
-                self.bytes -= old.heap_bytes();
-                if slot.phase != 0 {
-                    self.glide_entries -= 1;
+            rune_core::sort::small_sort_unstable_by(&mut rem[..k], |a, b| a.0 < b.0);
+            for &(stamp, slot) in &rem[..k] {
+                if self.entries.len() <= max_entries && self.bytes <= max_bytes {
+                    break;
                 }
-                if stash {
-                    Self::stash_spare(
-                        &mut self.spare_pool,
-                        &mut self.spare_pool_bytes,
-                        self.max_bytes,
-                        old.into_bufs(),
-                    );
+                if stamp != keep_stamp
+                    && let Some(old) = self.entries.remove(&slot)
+                {
+                    Self::unindex_layout(&mut self.by_layout, slot, old.layout);
+                    self.bytes -= old.heap_bytes();
+                    if slot.phase != 0 {
+                        self.glide_entries -= 1;
+                    }
+                    if stash {
+                        Self::stash_spare(
+                            &mut self.spare_pool,
+                            &mut self.spare_pool_bytes,
+                            self.max_bytes,
+                            old.into_bufs(),
+                        );
+                    }
                 }
             }
+            start += k;
+            chunk = chunk.saturating_mul(2);
         }
+        order.clear();
+        self.evict_order_scratch = order;
     }
 
     #[inline]
@@ -230,6 +251,7 @@ impl TextQuads {
         self.style_map_scratch = HashMap::default();
         self.piece_color_scratch = Vec::new();
         self.newest_scratch = HashMap::default();
+        self.evict_order_scratch = Vec::new();
         self.uncacheable_whole = Vec::new();
         self.uncacheable_whole_next = 0;
         self.glide_entries = 0;
@@ -355,6 +377,7 @@ impl TextQuads {
             self.style_map_scratch = HashMap::default();
             self.piece_color_scratch = Vec::new();
             self.newest_scratch = HashMap::default();
+            self.evict_order_scratch = Vec::new();
             self.uncacheable_whole = Vec::new();
             self.uncacheable_whole_next = 0;
         } else {
@@ -373,6 +396,11 @@ impl TextQuads {
             } else if self.by_layout.capacity() > lim {
                 self.by_layout.shrink_to(cap);
             }
+            if idle {
+                self.evict_order_scratch = Vec::new();
+            } else if self.evict_order_scratch.capacity() > cap {
+                self.evict_order_scratch.shrink_to(cap);
+            }
         }
         self.sync_gauge();
     }
@@ -386,6 +414,7 @@ impl TextQuads {
             self.style_map_scratch.clear();
             self.piece_color_scratch.clear();
             self.newest_scratch.clear();
+            self.evict_order_scratch = Vec::new();
             self.uncacheable_whole.clear();
             self.uncacheable_whole_next = 0;
             self.glide_entries = 0;
@@ -397,3 +426,7 @@ impl TextQuads {
         self.evict_lru_to(max_e, max_b, keep_stamp, true, |_, _| true);
     }
 }
+
+#[cfg(test)]
+#[path = "evict_fast_tests.rs"]
+mod evict_fast_tests;
