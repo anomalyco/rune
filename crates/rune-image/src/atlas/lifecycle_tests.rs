@@ -755,3 +755,50 @@ fn cached_pixels_lifecycle_grace_overlay_merge_and_invalidation() {
         assert!(anim_px.cache_signature().is_some(), "still set() clears animated flag");
     }
 }
+#[test]
+fn cached_pixels_unbudgeted_rest_unseen_preserves_live_and_indexes_over_16() {
+    let mut atlas = ImageAtlas::default();
+    let live_px = make_px(8, 8, [255, 0, 0, 255]);
+    let drop_px = make_px(8, 8, [0, 255, 0, 255]);
+    let untouched_px = make_px(8, 8, [0, 0, 255, 255]);
+
+    let sig_live = live_px.cache_signature().expect("live");
+    let sig_drop = drop_px.cache_signature().expect("drop");
+    let sig_untouched = untouched_px.cache_signature().expect("untouched");
+
+    let _ = atlas.place(&live_px, [8.0, 8.0]).expect("place live");
+    atlas.note_cached_pixels(&[(live_px.clone(), sig_live.1), (drop_px.clone(), sig_drop.1)]);
+    atlas.end_frame();
+    // Queue an uncommitted `touched_cached` entry and drop `drop_px` before unbudgeted `rest_unseen`.
+    atlas.note_cached_pixels(&[(untouched_px.clone(), sig_untouched.1)]);
+    drop(drop_px);
+    atlas.rest_unseen();
+
+    assert!(atlas.touched_cached.is_empty(), "rest_unseen clears touched_cached");
+    assert!(atlas.touched_cached_index.is_empty(), "rest_unseen clears touched_cached_index");
+    assert_eq!(atlas.shown_cached.len(), 1, "rest_unseen drops dead weak entry and keeps live entry");
+    assert!(atlas.all_shown_current());
+
+    // Mutating `live_px` while hidden must still wake `all_shown_current() == false`.
+    live_px.set(8, 8, [0, 0, 0, 255].repeat(64));
+    assert!(!atlas.all_shown_current(), "live cached pixel mutation after rest_unseen must invalidate");
+
+    // Verify lazy hash index (> 16 distinct cached pixels) deduplicates and keeps min generation.
+    let many: Vec<Pixels> = (0..40).map(|i| make_px(4, 4, [i as u8, 10, 20, 255])).collect();
+    let entries: Vec<(Pixels, u64)> = many.iter().map(|p| (p.clone(), p.cache_signature().unwrap().1)).collect();
+    atlas.note_cached_pixels(&entries);
+    // Re-note a few with higher generation and one with lower generation (0).
+    let mut dupes = vec![(many[0].clone(), 99), (many[20].clone(), 99), (many[35].clone(), 0)];
+    dupes.push((many[39].clone(), 5));
+    atlas.note_cached_pixels(&dupes);
+    assert_eq!(atlas.touched_cached.len(), 40);
+    assert_eq!(atlas.touched_cached_index.len(), 40);
+    assert_eq!(atlas.touched_cached[0].1, entries[0].1);
+    assert_eq!(atlas.touched_cached[20].1, entries[20].1);
+    assert_eq!(atlas.touched_cached[35].1, 0);
+    atlas.end_frame();
+    assert!(atlas.touched_cached.is_empty());
+    assert!(atlas.touched_cached_index.is_empty());
+    assert_eq!(atlas.shown_cached.len(), 40);
+    assert!(!atlas.all_shown_current(), "min generation 0 on entry 35 forces rebuild");
+}

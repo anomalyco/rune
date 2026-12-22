@@ -29,6 +29,7 @@ pub struct ActiveCachePixels {
     pub active: bool,
     pub unready: bool,
     pub pixels: Vec<(crate::pixels::Pixels, u64)>,
+    pub index: HashMap<u64, usize>,
 }
 
 impl ActiveCachePixels {
@@ -37,6 +38,7 @@ impl ActiveCachePixels {
         self.active = true;
         self.unready = false;
         self.pixels.clear();
+        self.index.clear();
     }
 
     #[inline]
@@ -44,22 +46,37 @@ impl ActiveCachePixels {
         self.active = false;
         self.unready = false;
         self.pixels.clear();
+        self.index.clear();
     }
 
     #[inline]
     pub fn record(&mut self, pixels: &crate::pixels::Pixels, id: u64, generation: u64) {
-        if let Some(&(_, prev)) = self.pixels.iter().find(|(p, _)| p.id() == id) {
-            if prev != generation {
-                self.unready = true;
+        if self.index.is_empty() && self.pixels.len() < 16 {
+            if let Some(&(_, prev)) = self.pixels.iter().find(|(p, _)| p.id() == id) {
+                if prev != generation { self.unready = true; }
+                return;
             }
+            self.pixels.push((pixels.clone(), generation));
             return;
         }
-        self.pixels.push((pixels.clone(), generation));
+        if self.index.is_empty() {
+            self.index.reserve(self.pixels.len().saturating_add(16));
+            for (i, (p, _)) in self.pixels.iter().enumerate() {
+                self.index.insert(p.id(), i);
+            }
+        }
+        if let Some(&pos) = self.index.get(&id) {
+            if self.pixels[pos].1 != generation { self.unready = true; }
+        } else {
+            self.index.insert(id, self.pixels.len());
+            self.pixels.push((pixels.clone(), generation));
+        }
     }
 
     #[inline]
     pub fn take(&mut self) -> (Vec<(crate::pixels::Pixels, u64)>, bool) {
         self.active = false;
+        self.index.clear();
         let unready = std::mem::take(&mut self.unready);
         let pixels = if self.pixels.is_empty() { Vec::new() } else { std::mem::take(&mut self.pixels) };
         (pixels, unready)

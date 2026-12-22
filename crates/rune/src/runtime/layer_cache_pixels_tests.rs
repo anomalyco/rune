@@ -227,3 +227,47 @@ fn layer_cache_animated_gif_stays_live_and_gpu_only_unready_waits() {
         "restored GPU-only Pixels caches cleanly once ready",
     );
 }
+#[test]
+fn layer_cache_still_pixels_idle_recovery_after_elided_page_invalidation_and_20_distinct() {
+    type S = (Pixels, Vec<Pixels>);
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut group = el().key("many").size(32.0, 32.0).cache();
+        for p in &s.1 {
+            group = group.child(el().size(4.0, 4.0).pixels(p));
+        }
+        el().size(64.0, 64.0)
+            .child(el().key("card").size(24.0, 24.0).cache().pixels(&s.0))
+            .child(el().absolute(32.0, 0.0).child(group))
+    }
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let target = Offscreen::new(&gpu.device, 64, 64);
+    let mut ren = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let px = Pixels::from_rgba(16, 16, solid(16, 16, [255, 0, 0, 255]));
+    let many: Vec<Pixels> = (0..20).map(|i| Pixels::from_rgba(4, 4, solid(4, 4, [i as u8, 80, 160, 255]))).collect();
+    let mut rt = Runtime::new((px.clone(), many.clone()), view, (64.0, 64.0), Env::new(true, 1.0));
+
+    // Frame 1 populates both caches; frame 2 elides both (and exercises >16 ActiveCachePixels index).
+    let (_, extra1) = step_gpu(&gpu, &mut rt, &mut ren, &target, 0.0, (64, 64));
+    assert_eq!(extra1, 2);
+    let (out2, extra2) = step_gpu(&gpu, &mut rt, &mut ren, &target, 1.0 / 60.0, (64, 64));
+    assert_eq!(extra2, 0);
+    assert_eq!(&out2[(12 * 64 + 12) * 4..][..4], &[255, 0, 0, 255]);
+    assert_eq!(rt.instances.len(), 4, "both caches elided to [Layer, LayerEnd] pairs");
+
+    // Invalidate whole page 0 while `rt` is idle and already elided; frame 3 must still draw red
+    // without flashing blank, and frame 4 must recover and re-rasterize even while idle.
+    ren.layers.invalidate_caches_for_image_page(0);
+    let (out3, extra3) = step_gpu(&gpu, &mut rt, &mut ren, &target, 1.0 / 60.0, (64, 64));
+    assert_eq!(extra3, 0);
+    assert_eq!(&out3[(12 * 64 + 12) * 4..][..4], &[255, 0, 0, 255], "must not flash blank on elided invalidation");
+    assert!(rt.text.atlas.resident_caches.is_empty(), "evicted from resident_caches for idle recovery");
+
+    let (out4, extra4) = step_gpu(&gpu, &mut rt, &mut ren, &target, 1.0 / 60.0, (64, 64));
+    assert_eq!(extra4, 2, "idle recovery re-rasterizes both evicted caches on next frame");
+    assert_eq!(&out4[(12 * 64 + 12) * 4..][..4], &[255, 0, 0, 255]);
+
+    // Mutating the 20th pixel in the indexed cache invalidates only that cache.
+    many[19].set(4, 4, solid(4, 4, [255, 255, 255, 255]));
+    let (_, extra5) = step_gpu(&gpu, &mut rt, &mut ren, &target, 1.0 / 60.0, (64, 64));
+    assert_eq!(extra5, 1, "mutating 20th distinct pixel invalidates only its enclosing cache");
+}

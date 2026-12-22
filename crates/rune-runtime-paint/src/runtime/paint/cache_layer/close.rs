@@ -23,6 +23,7 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
                 let entry = self.node_caches.get_mut().and_then(|m| m.get_mut(&ac.node_id)).expect("elided cache entry");
                 entry.scale = ac.scale;
                 entry.awaiting_elision = false;
+                entry.elided = true;
                 if !entry.pixels.is_empty() {
                     images.note_cached_pixels(&entry.pixels);
                 }
@@ -102,6 +103,8 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
             && !instances[start].layer_mips()
             && ac.outer_turn.is_none() && crate::render::can_tile_cache_bounds([b0, b1, b2, b3]);
         let fits_tiled = !fits_mono && tileable;
+        let image_unready = image_unready
+            || cached_pixels.iter().any(|(px, pgen)| px.cache_signature() != Some((px.id(), *pgen)));
         if (!fits_mono && !fits_tiled) || text.atlas.missed() != ac.atlas_missed || image_unready {
             self.evict_cache(text, ac.node_id);
             let before = instances.len();
@@ -142,7 +145,7 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
         self.node_caches.or_insert().insert(ac.node_id, NodeCache {
             signature: sig, raster_scale: ac.cur_scale, scale: ac.scale, env_scale: ac.env_scale,
             phase: RasterPhase::Raster { paint_hash: ac.paint_hash }, rel_bounds, glyphs,
-            commit_gen, has_screen_units: ac.has_screen_units, awaiting_elision,
+            commit_gen, has_screen_units: ac.has_screen_units, awaiting_elision, elided: false,
             materials: cached_materials, pixels: cached_pixels,
         });
         if is_resident && surfaces.len() == surface_start {

@@ -110,6 +110,8 @@ impl ScaleSettle {
     /// True when the last paint emitted an elision-eligible, non-surface cache unelided solely
     /// because its raster signature was not yet resident; cleared once `RasterPass::Elide` runs.
     #[doc(hidden)] pub awaiting_elision: bool,
+    /// True when the last paint elided this cached layer to `[Layer, LayerEnd]`.
+    #[doc(hidden)] pub elided: bool,
     /// `El::system_material` draws recorded while painting this cached layer; empty (zero heap
     /// allocation) for cached subtrees with no material elements.
     #[doc(hidden)] pub materials: Vec<CachedMaterial>,

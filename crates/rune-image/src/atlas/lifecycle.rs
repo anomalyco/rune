@@ -16,6 +16,7 @@ impl ImageAtlas {
     pub(super) fn end_frame_impl(&mut self) {
         self.shown_cached.clear();
         std::mem::swap(&mut self.shown_cached, &mut self.touched_cached);
+        self.touched_cached_index.clear();
         if self.gpu_budget_active() {
             self.ensure_budget_indices();
             self.end_frame_budgeted();
@@ -177,6 +178,7 @@ impl ImageAtlas {
             return self.rest_budgeted_pinned(pinned);
         }
         self.touched_cached.clear();
+        self.touched_cached_index.clear();
         for (page, x, y, w) in self.deferred_prev_frame.drain(..).chain(self.deferred_this_frame.drain(..)) {
             if let Some(p) = self.pages.get_mut(page) { p.free_rect(x, y, w); }
         }
@@ -771,6 +773,7 @@ impl ImageAtlas {
         if self.shown_cached.capacity() > sc_cap { self.shown_cached.shrink_to(sc_cap); }
         let tc_cap = (self.touched_cached.len().saturating_mul(2)).max(16);
         if self.touched_cached.capacity() > tc_cap { self.touched_cached.shrink_to(tc_cap); }
+        if self.touched_cached_index.capacity() > tc_cap { self.touched_cached_index.shrink_to(tc_cap); }
         self.budget_scratch = Default::default();
     }
 }

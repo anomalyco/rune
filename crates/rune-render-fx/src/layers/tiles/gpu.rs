@@ -462,6 +462,7 @@ impl LayersTilesGpuFxExt for crate::Renderer {
                     self.rebind_if_stale(device, &mut t);
                     t.cache = Some((cand.node, cand.sig));
                     t.last_used = stamp;
+                    if t.image_invalidated && let Some(wake) = &self.frame_wake { wake.notify(); }
                     total_hit_bytes = total_hit_bytes.saturating_add(Self::target_bytes(&t));
                     total_hit_count += 1;
                     tiles.push(ActiveTile {
@@ -536,6 +537,7 @@ impl LayersTilesGpuFxExt for crate::Renderer {
                 t.invalidate_render_reuse();
                 t.blur = None;
                 t.shader = None;
+                t.image_invalidated = false;
                 t.cache = Some((node, sig));
                 t.last_used = stamp;
                 t.content_size = [tp.rect[2], tp.rect[3]];

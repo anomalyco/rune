@@ -332,3 +332,84 @@ fn upload_images_disjoint_shelf_rect_preserves_sibling_cached_layer() {
         "overlapping shelf rect must invalidate cached layer for px_a",
     );
 }
+#[test]
+fn elided_cached_layer_survives_33_disjoint_siblings_and_whole_page_invalidation_without_blank_frame() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render_fx::layers::register_layer_effects();
+    let size = (96u32, 64u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let px_a = Pixels::from_rgba(16, 16, solid_rgba(16, 16, [255, 0, 0, 255]));
+    let siblings: Vec<Pixels> = (0..33)
+        .map(|i| Pixels::from_rgba(16, 16, solid_rgba(16, 16, [0, 0, (40 + i * 5) as u8, 255])))
+        .collect();
+    let mut images = ImageAtlas::default();
+    let placed_a = images.place(&px_a, [32.0, 32.0]).expect("place a");
+    for s in &siblings {
+        let ps = images.place(s, [16.0, 16.0]).expect("place sibling");
+        assert_eq!(ps.page, placed_a.page, "all 34 16x16 images share one 1024-wide shelf row");
+    }
+    images.end_frame();
+
+    let mut open = Instance::begin_layer([16.0, 16.0, 32.0, 32.0], NO_CLIP, LayerSpec::default());
+    open.params[3] = 1.0;
+    open.radii = pack_u64_f32(12);
+    open.uv = pack_u64_f32(77);
+    let img_a = Instance {
+        rect: [16.0, 16.0, 32.0, 32.0],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [placed_a.page as f32, KIND_IMAGE, 0.0, 1.0],
+        uv: placed_a.rect.map(|v| v as f32),
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let full = vec![open, img_a, Instance::end_layer()];
+    let elided = vec![open, Instance::end_layer()];
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::Atlas::new();
+    let (tex, view) = render_target(&gpu, size);
+    let readback = rune_staging::Readback::new(&gpu.device, "cache-33-rb", size.0, size.1, 4);
+    let draw_center = |ren: &mut Renderer| -> [u8; 4] {
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        ren.draw(&mut enc, &view, clear);
+        readback.copy_from(&mut enc, &tex);
+        ren.submit(&gpu.queue, enc);
+        pixel_at(&readback.read(&gpu.device), size.0, 32, 32)
+    };
+
+    // Frame 1: upload all 34 images and populate the cached layer for `px_a`.
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &full, size);
+    assert!(renderer.layers_fx().has_pending_cache_renders());
+    let c1 = draw_center(&mut renderer);
+    assert!(c1[0] > 200 && c1[1] < 20 && c1[2] < 20, "frame 1 red, got {c1:?}");
+
+    // Frame 2: update all 33 disjoint siblings in one upload (exceeding the 32-rect inline cap).
+    for (i, s) in siblings.iter().enumerate() {
+        s.set(16, 16, solid_rgba(16, 16, [0, (60 + i * 5) as u8, 255, 255]));
+    }
+    assert!(images.try_refresh_shown_in_place().is_some());
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &elided, size);
+    assert!(!renderer.layers_fx().has_pending_cache_renders(), "33 disjoint uploads must not invalidate");
+    let c2 = draw_center(&mut renderer);
+    assert!(c2[0] > 200 && c2[1] < 20 && c2[2] < 20, "frame 2 after 33 disjoint updates must stay red, got {c2:?}");
+
+    // Frame 3: forced whole-page invalidation while elided must still composite the prior baked
+    // texture (no blank flash) and evict node 12 from `resident_caches` so frame 4 re-emits it.
+    renderer.layers.invalidate_caches_for_image_page(placed_a.page);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &elided, size);
+    assert!(!atlas.resident_caches.contains_key(&12), "evicted from resident_caches for next frame");
+    let c3 = draw_center(&mut renderer);
+    assert!(c3[0] > 200 && c3[1] < 20 && c3[2] < 20, "frame 3 whole-page invalidation must not flash blank, got {c3:?}");
+
+    // Frame 4: full emission re-rasterizes cleanly and re-registers residency.
+    px_a.set(16, 16, solid_rgba(16, 16, [0, 255, 0, 255]));
+    assert!(images.try_refresh_shown_in_place().is_some());
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &full, size);
+    assert!(renderer.layers_fx().has_pending_cache_renders());
+    let c4 = draw_center(&mut renderer);
+    assert!(c4[0] < 20 && c4[1] > 200 && c4[2] < 20, "frame 4 refreshed to green, got {c4:?}");
+    assert!(atlas.resident_caches.contains_key(&12));
+}

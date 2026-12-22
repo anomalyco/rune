@@ -56,6 +56,7 @@ impl Target {
         self.cached_images.clear();
         self.cached_image_mask = 0;
         self.cached_image_rects.clear();
+        self.image_invalidated = false;
     }
 
     #[inline]
@@ -121,16 +122,11 @@ impl Layers {
     }
 
     pub(crate) fn invalidate_caches_for_image_page_impl(&mut self, page: usize) {
-        for t in self.targets.iter_mut().flatten().chain(&mut self.retained) {
-            if t.cache.is_some() && t.has_cached_image_page(page) {
-                t.cache = None;
-                t.clear_cached_images();
-            }
-        }
-        self.tiled.invalidate_for_image_page(page, &mut self.spare);
+        self.mark_caches_image_invalidated(|t| t.has_cached_image_page(page));
     }
 
-    /// Invalidates every cached `El::cache` target whose baked image texels overlap `rect` on `page`.
+    /// Marks every cached `El::cache` target whose baked image texels overlap `rect` on `page`
+    /// for invalidation (resolved on prepare so elided frames do not flash blank for one frame).
     #[inline]
     pub fn invalidate_caches_for_image_rect(&mut self, page: usize, rect: [u32; 4]) {
         if let Some(h) = super::hooks::get() {
@@ -142,13 +138,61 @@ impl Layers {
         if rect[2] == 0 || rect[3] == 0 {
             return;
         }
+        self.mark_caches_image_invalidated(|t| t.overlaps_cached_image_rect(page, rect));
+    }
+
+    fn mark_caches_image_invalidated(&mut self, mut matches: impl FnMut(&Target) -> bool) {
+        let mut any = false;
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained) {
-            if t.cache.is_some() && t.overlaps_cached_image_rect(page, rect) {
-                t.cache = None;
-                t.clear_cached_images();
+            if t.cache.is_some() && matches(t) {
+                t.image_invalidated = true;
+                any = true;
             }
         }
-        self.tiled.invalidate_for_image_rect(page, rect, &mut self.spare);
+        any |= self.tiled.mark_image_invalidated(&mut matches);
+        if any {
+            self.has_invalidated_image_cache = true;
+        }
+    }
+
+    /// Drops `image_invalidated` cached targets/tiles unless referenced by an elided marker-only
+    /// layer (`[Layer, LayerEnd]`) in `instances`, so elided frames keep displaying their prior
+    /// baked texture for one frame instead of flashing blank.
+    pub(crate) fn resolve_invalidated_image_caches(&mut self, instances: &[Instance]) -> bool {
+        if !self.has_invalidated_image_cache {
+            return false;
+        }
+        let mut elided: Vec<(u64, u64)> = Vec::new();
+        for (i, inst) in instances.iter().enumerate() {
+            if inst.kind() == Some(Kind::Layer)
+                && inst.params[3] == 1.0
+                && instances.get(i + 1).is_some_and(|next| next.kind() == Some(Kind::LayerEnd))
+            {
+                elided.push((unpack_u64_f32(inst.radii), unpack_u64_f32(inst.uv)));
+            }
+        }
+        let sorted = elided.len() > 16;
+        if sorted {
+            elided.sort_unstable();
+            elided.dedup();
+        }
+        let is_elided = |key: (u64, u64)| {
+            if sorted { elided.binary_search(&key).is_ok() } else { elided.contains(&key) }
+        };
+        let mut kept_stale = false;
+        for t in &mut self.retained {
+            if !t.image_invalidated { continue; }
+            if t.cache.is_some_and(&is_elided) {
+                kept_stale = true;
+            } else {
+                t.cache = None;
+                t.clear_cached_images();
+                t.invalidate_render_reuse();
+            }
+        }
+        kept_stale |= self.tiled.purge_invalidated(&is_elided, &mut self.spare);
+        self.has_invalidated_image_cache = kept_stale;
+        true
     }
 
     /// Releases stale image bind groups across live, retained, and spare targets without touching
@@ -194,6 +238,7 @@ impl Layers {
     }
 
     pub(crate) fn clear_images_targets_impl(&mut self) {
+        self.has_invalidated_image_cache = false;
         let _ = self.tiled.evict_image_backed_active(None);
         self.tiled.retained.retain(|rt| rt.target.cached_images.is_empty());
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()).chain(self.scroll_fade_blur.all_targets_mut()) {
@@ -572,15 +617,15 @@ fn record_page(page: usize, out: &mut Vec<usize>, bits: &mut PageBits) {
 #[inline]
 fn instance_image_texel_rect(uv: [f32; 4]) -> Option<[u32; 4]> {
     let [u0, v0, uw, vh] = uv;
-    if !u0.is_finite() || !v0.is_finite() || !uw.is_finite() || !vh.is_finite() {
+    if !u0.is_finite() || !v0.is_finite() || !uw.is_finite() || !vh.is_finite() || uw < 0.0 || vh < 0.0 {
         return None;
     }
     let (u1, v1) = (u0 + uw, v0 + vh);
     if !u1.is_finite() || !v1.is_finite() {
         return None;
     }
-    let (x0, y0) = (u0.min(u1).floor().max(0.0), v0.min(v1).floor().max(0.0));
-    let (x1, y1) = (u0.max(u1).ceil().max(0.0), v0.max(v1).ceil().max(0.0));
+    let (x0, y0) = (u0.floor().max(0.0), v0.floor().max(0.0));
+    let (x1, y1) = (u1.ceil().max(0.0), v1.ceil().max(0.0));
     if x1 >= u32::MAX as f32 || y1 >= u32::MAX as f32 {
         return None;
     }

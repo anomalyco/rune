@@ -46,6 +46,9 @@ pub struct Target {
     /// Half-open texel bounds `(page, [x0, y0, x1, y1])` baked into this cached raster; empty
     /// while `cached_images` is non-empty means overflow/untracked (fall back to whole-page).
     pub cached_image_rects: Vec<(u32, [u32; 4])>,
+    /// True once an image-page/rect upload invalidated this target's cached pixels; cleared on
+    /// recycle/rerender, or on the single elided frame that borrows the prior texture.
+    pub image_invalidated: bool,
     pub blur: Option<layer_blur::Scratch>,
     pub shader: Option<element_shader::Scratch>,
     /// The node and signature of the cached content, if this target is kept.
@@ -258,7 +261,7 @@ impl LayersPrivFxExt for crate::Renderer {
             identity, composite_parent: None, composite_slab_gen: slab_gen,
             composite_globals: None, composite_globals_state: CompositeGlobalsState::Main,
             base, composite, images: Vec::new(), glyphs: Vec::new(),
-            bound_images: Vec::new(), bound_glyphs: Vec::new(), needed_images: Vec::new(), needed_glyphs: Vec::new(), cached_images: Vec::new(), cached_image_mask: 0, cached_image_rects: Vec::new(),
+            bound_images: Vec::new(), bound_glyphs: Vec::new(), needed_images: Vec::new(), needed_glyphs: Vec::new(), cached_images: Vec::new(), cached_image_mask: 0, cached_image_rects: Vec::new(), image_invalidated: false,
             blur: None, shader: None,
             cache: None, last_used: 0, content_size: [0.0; 2], binding: self.layers.bindings,
             rendered_sig: None, rendered_image_mask: 0, rendered_spatial_mask: [0; 4], encoded_lost_gen: 0, encoded_error_gen: 0,

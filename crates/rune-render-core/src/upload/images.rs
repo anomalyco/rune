@@ -5,11 +5,14 @@ use rune_image::pixels::ImageAtlas;
 use crate::{Instance, Renderer};
 
 const MAX_UPLOAD_INVALIDATE_RECTS: usize = 32;
+const MAX_UPLOAD_OVERFLOW_RECTS: usize = 1024;
 
-/// Zero-allocation accumulator of uploaded shelf texel rectangles for one page.
+/// Inline-first accumulator of uploaded shelf texel rectangles for one page (spills to heap
+/// beyond 32 rectangles up to 1024 before falling back to whole-page invalidation).
 pub(super) struct UploadedRects {
     rects: [[u32; 4]; MAX_UPLOAD_INVALIDATE_RECTS],
     len: usize,
+    overflow: Vec<[u32; 4]>,
     full: bool,
     any: bool,
 }
@@ -17,7 +20,7 @@ pub(super) struct UploadedRects {
 impl UploadedRects {
     #[inline]
     pub(super) fn new(full: bool) -> Self {
-        Self { rects: [[0; 4]; MAX_UPLOAD_INVALIDATE_RECTS], len: 0, full, any: false }
+        Self { rects: [[0; 4]; MAX_UPLOAD_INVALIDATE_RECTS], len: 0, overflow: Vec::new(), full, any: false }
     }
 
     #[inline]
@@ -29,13 +32,17 @@ impl UploadedRects {
         if self.len < MAX_UPLOAD_INVALIDATE_RECTS {
             self.rects[self.len] = rect;
             self.len += 1;
+        } else if self.overflow.len() < MAX_UPLOAD_OVERFLOW_RECTS {
+            self.overflow.push(rect);
         } else {
+            self.overflow.clear();
             self.full = true;
         }
     }
 
     #[inline]
     pub(super) fn mark_full(&mut self) {
+        self.overflow.clear();
         self.full = true;
     }
 
@@ -48,7 +55,7 @@ impl UploadedRects {
         if self.full {
             layers.invalidate_caches_for_image_page(page);
         } else {
-            for &rect in &self.rects[..self.len] {
+            for &rect in self.rects[..self.len].iter().chain(&self.overflow) {
                 layers.invalidate_caches_for_image_rect(page, rect);
             }
         }

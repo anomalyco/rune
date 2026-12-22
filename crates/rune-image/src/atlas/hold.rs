@@ -181,10 +181,25 @@ impl ImageAtlas {
                     slot.last_frame = frame;
                 }
             }
-            if let Some(entry) = self.touched_cached.iter_mut().find(|e| e.0 == px.id) {
-                entry.1 = entry.1.min(*generation);
+            if self.touched_cached_index.is_empty() && self.touched_cached.len() < 16 {
+                if let Some(entry) = self.touched_cached.iter_mut().find(|e| e.0 == px.id) {
+                    entry.1 = entry.1.min(*generation);
+                } else {
+                    self.touched_cached.push((px.id, *generation, std::sync::Arc::downgrade(&px.inner)));
+                }
             } else {
-                self.touched_cached.push((px.id, *generation, std::sync::Arc::downgrade(&px.inner)));
+                if self.touched_cached_index.is_empty() {
+                    self.touched_cached_index.reserve(self.touched_cached.len().saturating_add(16));
+                    for (i, e) in self.touched_cached.iter().enumerate() {
+                        self.touched_cached_index.insert(e.0, i);
+                    }
+                }
+                if let Some(&pos) = self.touched_cached_index.get(&px.id) {
+                    self.touched_cached[pos].1 = self.touched_cached[pos].1.min(*generation);
+                } else {
+                    self.touched_cached_index.insert(px.id, self.touched_cached.len());
+                    self.touched_cached.push((px.id, *generation, std::sync::Arc::downgrade(&px.inner)));
+                }
             }
         }
     }
@@ -267,6 +282,7 @@ impl ImageAtlas {
         self.touched_pages = Vec::new();
         self.shown_pages = Vec::new();
         self.touched_cached = Vec::new();
+        self.touched_cached_index = rune_core::FxHashMap::default();
         self.shown_cached = Vec::new();
         self.head_slots_by_source.clear();
         self.tail_slots_by_source.clear();
@@ -554,6 +570,7 @@ impl ImageAtlas {
                 }
             }
             if !self.touched_cached.is_empty() {
+                self.touched_cached_index.clear();
                 let Self { touched_cached, shown_cached, .. } = self;
                 let mut index = (touched_cached.len() > 16).then(|| {
                     shown_cached.iter().enumerate().map(|(i, e)| (e.0, i)).collect::<rune_core::FxHashMap<_, _>>()

@@ -73,7 +73,8 @@ impl LayersPrepareFxExt for crate::Renderer {
         bindings_before: u64,
     ) {
         let has_layers = self.uploads.has_layers;
-        let layers_kept = (self.uploads.patched
+        let no_stale_img_cache = !self.layers.fx.layers_ref().is_some_and(|fx| fx.has_invalidated_image_cache);
+        let layers_kept = no_stale_img_cache && ((self.uploads.patched
             && self.cycle_leaves_layers()
             && self.can_keep_blur_atlas_pages_on_loop(staging))
             || (has_layers
@@ -90,7 +91,7 @@ impl LayersPrepareFxExt for crate::Renderer {
                             staging,
                             first_changed.unwrap_or(0),
                         )
-                });
+                }));
         if !layers_kept {
             let scoped = has_layers && same_layer_structure;
             self.prepare_layers_inner_impl(
@@ -168,7 +169,7 @@ impl LayersPrepareFxExt for crate::Renderer {
             return;
         }
         let staging = self.uploads.staging(device, queue);
-        let use_scoped = scoped_scan && self.layers.top_scopes_for(instances.len()).is_some();
+        let had_top_scopes = scoped_scan && self.layers.top_scopes_for(instances.len()).is_some();
         let fx = self.layers.fx.layers_or_init();
         #[cfg(any(test, feature = "test-hooks"))]
         {
@@ -178,6 +179,7 @@ impl LayersPrepareFxExt for crate::Renderer {
         let before = fx.plan.len();
         super::filter::retain_cached_targets(fx);
         self.layers.frame_seq = fx.tiled.park_active_to_retained_at(self.layers.frame_seq);
+        let use_scoped = had_top_scopes && !fx.resolve_invalidated_image_caches(instances);
         fx.plan.clear();
         fx.stack.clear();
         self.layers.plan.clear();
@@ -605,14 +607,29 @@ impl LayersPreparePrivFxExt for crate::Renderer {
             match disp {
                 Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } => {}
                 Disposition::Cached { rect, cache } => {
-                    let t = self.layers.fx.layers_mut().unwrap().targets[index].as_mut().expect("a claimed cache has its target");
-                    t.cache = cache;
-                    if cache.is_some() { t.last_used = stamp; }
+                    let mut drop_cache = false;
+                    {
+                        let fx = self.layers.fx.layers_mut().unwrap();
+                        let t = fx.targets[index].as_mut().expect("a claimed cache has its target");
+                        if t.image_invalidated {
+                            t.cache = None;
+                            t.clear_cached_images();
+                            drop_cache = true;
+                            fx.planner.dispositions[index] = Disposition::Cached { rect, cache: None };
+                        } else {
+                            t.cache = cache;
+                            if cache.is_some() { t.last_used = stamp; }
+                        }
+                    }
+                    if drop_cache && let Some(wake) = &self.frame_wake {
+                        wake.notify();
+                    }
                     self.write_layer_quad(index, rect, true, ctx);
                 }
                 Disposition::Render { rect, cache } => {
                     let (slot, skip_render) = {
                         let t = self.layers.fx.layers_mut().unwrap().targets[index].as_mut().expect("a rendering layer has its target");
+                        t.image_invalidated = false;
                         t.cache = cache;
                         t.last_used = stamp;
                         t.content_size = [rect[2], rect[3]];

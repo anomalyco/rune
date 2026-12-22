@@ -479,6 +479,7 @@ impl LayersRestSpare2FxExt for crate::Renderer {
             fx.cutout = None;
             fx.motion_blur = None;
             fx.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+            fx.has_invalidated_image_cache = false;
         }
     }
 
@@ -527,6 +528,7 @@ impl LayersRestSpare2FxExt for crate::Renderer {
                 fx.planner.dispositions.clear();
                 fx.plan_guard = None;
                 fx.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+                fx.has_invalidated_image_cache = false;
             } else {
                 for slot in &mut fx.targets {
                     if slot.as_ref().is_some_and(|t| t.cache.is_none()) {

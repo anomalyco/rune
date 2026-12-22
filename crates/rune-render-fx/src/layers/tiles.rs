@@ -291,6 +291,8 @@ impl ActiveTiledLayer {
     pub(crate) fn has_confirmed_tiles(&self) -> bool {
         self.complete && self.tiles.iter().any(|t| t.target.encode_sync.is_confirmed())
     }
+    #[inline]
+    pub(crate) fn has_stale_image(&self) -> bool { self.tiles.iter().any(|t| t.target.image_invalidated) }
 }
 
 impl RetainedTile {
@@ -547,39 +549,35 @@ impl TiledLayers {
 
     /// Evicts any active or retained tile whose cached raster sampled image atlas `page`,
     /// recycling its GPU texture into `spare`.
-    pub fn invalidate_for_image_page(&mut self, page: usize, spare: &mut Vec<Target>) {
-        self.invalidate_for_image(spare, |t| t.has_cached_image_page(page));
+    pub(crate) fn mark_image_invalidated(&mut self, matches: &mut impl FnMut(&Target) -> bool) -> bool {
+        let mut any = false;
+        for rt in &mut self.retained {
+            if matches(&rt.target) { rt.target.image_invalidated = true; any = true; }
+        }
+        for al in &mut self.active {
+            for tile in &mut al.tiles {
+                if matches(&tile.target) { tile.target.image_invalidated = true; any = true; }
+            }
+        }
+        any
     }
 
-    pub fn invalidate_for_image_rect(&mut self, page: usize, rect: [u32; 4], spare: &mut Vec<Target>) {
-        self.invalidate_for_image(spare, |t| t.overlaps_cached_image_rect(page, rect));
-    }
-
-    fn invalidate_for_image(&mut self, spare: &mut Vec<Target>, mut matches: impl FnMut(&Target) -> bool) {
+    pub(crate) fn purge_invalidated(&mut self, is_elided: &impl Fn((u64, u64)) -> bool, spare: &mut Vec<Target>) -> bool {
+        let mut kept_stale = false;
         let mut i = 0;
         while i < self.retained.len() {
-            if matches(&self.retained[i].target) {
+            let rt = &self.retained[i];
+            if rt.target.image_invalidated && !is_elided((rt.key.node, rt.key.sig)) {
                 let mut rt = self.retained.swap_remove(i);
                 let reusable = target_is_reusable(&rt.target);
                 rt.target.recycle();
                 if reusable { spare.push(rt.target); }
             } else {
+                kept_stale |= rt.target.image_invalidated;
                 i += 1;
             }
         }
-        for al in &mut self.active {
-            let mut j = 0;
-            while j < al.tiles.len() {
-                if matches(&al.tiles[j].target) {
-                    let mut tile = al.tiles.swap_remove(j);
-                    let reusable = target_is_reusable(&tile.target);
-                    tile.target.recycle();
-                    if reusable { spare.push(tile.target); }
-                } else {
-                    j += 1;
-                }
-            }
-        }
+        kept_stale
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -642,23 +640,23 @@ impl TiledLayers {
         // so replacement nodes reuse freed `Vec<u64>` capacity in the same frame.
         if !out.is_empty() {
             if use_index {
-                for al in active { if al.has_confirmed_tiles() { keep_buf.push(al.node); } }
-                for rt in retained { if rt.is_confirmed() && !is_incomplete(rt.key.node) { keep_buf.push(rt.key.node); } }
+                for al in active { if al.has_confirmed_tiles() && !al.has_stale_image() { keep_buf.push(al.node); } }
+                for rt in retained { if rt.is_confirmed() && !rt.target.image_invalidated && !is_incomplete(rt.key.node) { keep_buf.push(rt.key.node); } }
                 sort_dedup_u64(keep_buf);
             }
             let keep_nodes: &[u64] = keep_buf;
             out.retain(|&node, (_, _, _, coords)| {
                 coords.clear();
                 let keep = if use_index { keep_nodes.binary_search(&node).is_ok() } else {
-                    active.iter().any(|al| al.node == node && al.has_confirmed_tiles())
-                        || (!is_incomplete(node) && retained.iter().any(|rt| rt.key.node == node && rt.is_confirmed()))
+                    active.iter().any(|al| al.node == node && al.has_confirmed_tiles() && !al.has_stale_image())
+                        || (!is_incomplete(node) && retained.iter().any(|rt| rt.key.node == node && rt.is_confirmed() && !rt.target.image_invalidated))
                 };
                 if !keep { recycle_coord_buf(pool, std::mem::take(coords)); }
                 keep
             });
         }
         for al in active.iter() {
-            if !al.complete {
+            if !al.complete || al.has_stale_image() {
                 continue;
             }
             let confirmed_len = al
@@ -692,7 +690,7 @@ impl TiledLayers {
             }
         }
         for rt in retained.iter() {
-            if !rt.is_confirmed() || is_incomplete(rt.key.node) {
+            if !rt.is_confirmed() || rt.target.image_invalidated || is_incomplete(rt.key.node) {
                 continue;
             }
             match out.entry(rt.key.node) {

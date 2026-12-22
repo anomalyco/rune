@@ -44,6 +44,7 @@ impl Default for ImageAtlas {
             touched_pages: Vec::new(),
             shown_pages: Vec::new(),
             touched_cached: Vec::new(),
+            touched_cached_index: FxHashMap::default(),
             shown_cached: Vec::new(),
             head_slots_by_source: FxHashMap::default(),
             tail_slots_by_source: FxHashMap::default(),
