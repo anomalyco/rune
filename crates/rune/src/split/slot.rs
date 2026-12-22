@@ -20,7 +20,7 @@ use std::task::{Context, Poll, Wake};
 
 use crate::Waker;
 use crate::el::{Tx, WakeKey};
-use crate::lazy::{Attempt, LazyError, LazyOptions, LazySlot, LazyState, LazyStep, apply_step};
+use crate::lazy::{Attempt, LazyError, LazyOptions, LazySlot, LazyStep, apply_step};
 
 use super::error::SplitError;
 use super::loader::{DEFAULT_SPLIT_DEADLINE, note_stale_build};
@@ -49,6 +49,10 @@ fn mint_wake_key() -> WakeKey {
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn is_stale_error(err: Option<&LazyError<SplitError>>) -> bool {
+    matches!(err, Some(LazyError::Load(SplitError::Stale { .. })))
 }
 
 type SplitEntryFuture<T> = Pin<Box<dyn Future<Output = Result<T, SplitError>>>>;
@@ -100,15 +104,264 @@ impl Wake for WakeBridge {
     }
 }
 
-struct InFlightSplit<T> {
+struct ActiveBridge {
     attempt: Attempt,
-    future: SplitEntryFuture<T>,
     bridge: Arc<WakeBridge>,
 }
 
-impl<T> Drop for InFlightSplit<T> {
+impl Drop for ActiveBridge {
     fn drop(&mut self) {
         self.bridge.disarm();
+    }
+}
+
+struct DisarmOnDrop<'a>(Option<&'a WakeBridge>);
+
+impl Drop for DisarmOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(bridge) = self.0 {
+            bridge.disarm();
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RawOutcome {
+    Other,
+    Stale,
+}
+
+trait SplitOps {
+    fn active_attempt(&self) -> Option<Attempt>;
+    fn start(&mut self);
+    fn clear_future(&mut self);
+    fn poll_future(&mut self, cx: &mut Context<'_>, bridge: &WakeBridge) -> Poll<RawOutcome>;
+    fn complete(&mut self, attempt: Attempt, now: f64) -> LazyStep;
+}
+
+struct SplitHarness<'a, T> {
+    slot: &'a mut LazySlot<T, SplitError>,
+    entry: &'a mut SplitEntryFn<T>,
+    future: &'a mut Option<SplitEntryFuture<T>>,
+    pending_result: Option<Result<T, SplitError>>,
+}
+
+impl<'a, T> SplitHarness<'a, T> {
+    #[inline]
+    fn new(
+        slot: &'a mut LazySlot<T, SplitError>,
+        entry: &'a mut SplitEntryFn<T>,
+        future: &'a mut Option<SplitEntryFuture<T>>,
+    ) -> Self {
+        Self { slot, entry, future, pending_result: None }
+    }
+}
+
+impl<T> SplitOps for SplitHarness<'_, T> {
+    fn active_attempt(&self) -> Option<Attempt> {
+        self.slot.active_attempt()
+    }
+
+    fn start(&mut self) {
+        *self.future = Some((self.entry)());
+    }
+
+    fn clear_future(&mut self) {
+        *self.future = None;
+    }
+
+    fn poll_future(&mut self, cx: &mut Context<'_>, bridge: &WakeBridge) -> Poll<RawOutcome> {
+        let Some(mut fut) = self.future.take() else {
+            return Poll::Pending;
+        };
+        // Declared after `fut` so `bridge` is disarmed before `fut` drops on both ready and unwind.
+        let mut disarm = DisarmOnDrop(Some(bridge));
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(result) => {
+                let outcome = if matches!(result, Err(SplitError::Stale { .. })) {
+                    RawOutcome::Stale
+                } else {
+                    RawOutcome::Other
+                };
+                self.pending_result = Some(result);
+                Poll::Ready(outcome)
+            }
+            Poll::Pending => {
+                disarm.0 = None;
+                *self.future = Some(fut);
+                Poll::Pending
+            }
+        }
+    }
+
+    fn complete(&mut self, attempt: Attempt, now: f64) -> LazyStep {
+        let Some(result) = self.pending_result.take() else {
+            return LazyStep::default();
+        };
+        self.slot.complete(attempt, result, now)
+    }
+}
+
+struct RawSplitDriver {
+    wake_key: WakeKey,
+    app_waker: Option<Waker>,
+    active: Option<ActiveBridge>,
+}
+
+impl RawSplitDriver {
+    #[inline(never)]
+    fn new() -> Self {
+        Self { wake_key: mint_wake_key(), app_waker: None, active: None }
+    }
+
+    #[inline(never)]
+    fn set_waker(&mut self, waker: Waker) {
+        if let Some(active) = &self.active {
+            active.bridge.set_waker(waker.clone());
+        }
+        let old = self.app_waker.replace(waker);
+        drop(old);
+    }
+
+    #[inline(never)]
+    fn clear_waker(&mut self) {
+        if let Some(active) = &self.active {
+            active.bridge.clear_waker();
+        }
+        let old = self.app_waker.take();
+        drop(old);
+    }
+
+    #[inline(never)]
+    fn clear_if_stale(&mut self, active: Option<Attempt>) -> bool {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|in_flight| active != Some(in_flight.attempt))
+        {
+            self.active = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(never)]
+    fn finish_poll(
+        &mut self,
+        step: LazyStep,
+        settled_stale: bool,
+        tx: &mut Tx,
+        ops: &mut dyn SplitOps,
+    ) -> bool {
+        let started_new = step.started_attempt().is_some();
+        let mut changed = self.drive_step(step, tx, ops);
+        if settled_stale {
+            note_stale_build();
+        }
+        if !started_new && self.poll_in_flight(tx, ops) {
+            changed = true;
+        }
+        changed
+    }
+
+    #[inline(never)]
+    fn drop_stale_and_drive(
+        &mut self,
+        step: LazyStep,
+        tx: &mut Tx,
+        ops: &mut dyn SplitOps,
+    ) -> bool {
+        self.drop_stale_in_flight(ops);
+        self.drive_step(step, tx, ops)
+    }
+
+    #[inline(never)]
+    fn finish_reset(&self, step: &LazyStep, tx: &mut Tx) -> bool {
+        apply_step(step, self.wake_key, tx);
+        step.changed
+    }
+
+    #[inline(never)]
+    fn drive_step(&mut self, mut step: LazyStep, tx: &mut Tx, ops: &mut dyn SplitOps) -> bool {
+        let mut changed = step.changed;
+        let mut saw_stale = false;
+        let now = tx.clock();
+        while let Some(attempt) = apply_step(&step, self.wake_key, tx) {
+            self.start_in_flight(attempt, ops);
+            let Some(outcome) = self.poll_in_flight_once(ops) else {
+                break;
+            };
+            if outcome == RawOutcome::Stale {
+                saw_stale = true;
+            }
+            step = ops.complete(attempt, now);
+            changed |= step.changed;
+        }
+        self.drop_stale_in_flight(ops);
+        if saw_stale {
+            note_stale_build();
+        }
+        changed
+    }
+
+    fn start_in_flight(&mut self, attempt: Attempt, ops: &mut dyn SplitOps) {
+        self.active = None;
+        ops.clear_future();
+        ops.start();
+        self.active = Some(ActiveBridge {
+            attempt,
+            bridge: WakeBridge::new(self.app_waker.clone()),
+        });
+    }
+
+    fn poll_in_flight(&mut self, tx: &mut Tx, ops: &mut dyn SplitOps) -> bool {
+        self.drop_stale_in_flight(ops);
+        let Some(attempt) = self.active.as_ref().map(|active| active.attempt) else {
+            return false;
+        };
+        let Some(outcome) = self.poll_in_flight_once(ops) else {
+            return false;
+        };
+        let saw_stale = outcome == RawOutcome::Stale;
+        let step = ops.complete(attempt, tx.clock());
+        let changed = self.drive_step(step, tx, ops);
+        if saw_stale {
+            note_stale_build();
+        }
+        changed
+    }
+
+    fn poll_in_flight_once(&mut self, ops: &mut dyn SplitOps) -> Option<RawOutcome> {
+        let active = self.active.take()?;
+        let task_waker = std::task::Waker::from(Arc::clone(&active.bridge));
+        let mut cx = Context::from_waker(&task_waker);
+        match ops.poll_future(&mut cx, &active.bridge) {
+            Poll::Ready(outcome) => {
+                drop(active);
+                Some(outcome)
+            }
+            Poll::Pending => {
+                self.active = Some(active);
+                None
+            }
+        }
+    }
+
+    fn drop_stale_in_flight(&mut self, ops: &mut dyn SplitOps) {
+        if self.clear_if_stale(ops.active_attempt()) {
+            ops.clear_future();
+        }
+    }
+
+    #[inline(never)]
+    fn fmt_debug(&self, slot: &dyn fmt::Debug, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SplitSlot")
+            .field("slot", slot)
+            .field("wake_key", &self.wake_key)
+            .field("has_waker", &self.app_waker.is_some())
+            .field("in_flight", &self.active.as_ref().map(|a| a.attempt))
+            .finish()
     }
 }
 
@@ -122,10 +375,10 @@ impl<T> Drop for InFlightSplit<T> {
 /// [`crate::lazy::lazy_el`] accept `&split_slot` directly.
 pub struct SplitSlot<T> {
     slot: LazySlot<T, SplitError>,
-    wake_key: WakeKey,
-    app_waker: Option<Waker>,
+    // Declared before `future` so `ActiveBridge::drop` disarms wakes before `future` drops.
+    driver: RawSplitDriver,
     entry: SplitEntryFn<T>,
-    in_flight: Option<InFlightSplit<T>>,
+    future: Option<SplitEntryFuture<T>>,
 }
 
 impl<T> SplitSlot<T> {
@@ -151,10 +404,9 @@ impl<T> SplitSlot<T> {
     {
         Self {
             slot: LazySlot::new(options).with_retry_if(SplitError::is_retryable),
-            wake_key: mint_wake_key(),
-            app_waker: None,
+            driver: RawSplitDriver::new(),
             entry: Box::new(move || Box::pin(entry())),
-            in_flight: None,
+            future: None,
         }
     }
 
@@ -171,13 +423,13 @@ impl<T> SplitSlot<T> {
 
     /// Overrides the auto-minted [`WakeKey`] used for [`Tx`] deadline and backoff timers.
     pub fn with_wake_key(mut self, key: WakeKey) -> Self {
-        self.wake_key = key;
+        self.driver.wake_key = key;
         self
     }
 
     /// Returns the [`WakeKey`] used for [`Tx`] deadline and backoff timers.
     pub const fn wake_key(&self) -> WakeKey {
-        self.wake_key
+        self.driver.wake_key
     }
 
     /// Attaches an app [`Waker`] notified when a pending split future wakes the runtime.
@@ -189,18 +441,12 @@ impl<T> SplitSlot<T> {
     /// Attaches or replaces the app [`Waker`] notified when a pending split future wakes the
     /// runtime (including any attempt already in flight).
     pub fn set_waker(&mut self, waker: Waker) {
-        if let Some(in_flight) = &self.in_flight {
-            in_flight.bridge.set_waker(waker.clone());
-        }
-        self.app_waker = Some(waker);
+        self.driver.set_waker(waker);
     }
 
     /// Removes any attached app [`Waker`].
     pub fn clear_waker(&mut self) {
-        if let Some(in_flight) = &self.in_flight {
-            in_flight.bridge.clear_waker();
-        }
-        self.app_waker = None;
+        self.driver.clear_waker();
     }
 
     /// Starts loading if the slot is [`crate::lazy::LazyState::Idle`], polling the newly created
@@ -210,7 +456,11 @@ impl<T> SplitSlot<T> {
     pub fn load(&mut self, tx: &mut Tx) -> bool {
         self.drop_stale_in_flight();
         let step = self.slot.load(tx.clock());
-        self.drive_step(step, tx)
+        self.driver.drive_step(
+            step,
+            tx,
+            &mut SplitHarness::new(&mut self.slot, &mut self.entry, &mut self.future),
+        )
     }
 
     /// Advances deadlines, automatic retry backoff, and any in-flight split future at
@@ -220,20 +470,13 @@ impl<T> SplitSlot<T> {
     /// direct return value of `AppSpec::poll`.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         let step = self.slot.poll(tx.clock());
-        let started_new = step.started_attempt().is_some();
-        let settled_stale = step.changed
-            && matches!(
-                self.slot.state(),
-                LazyState::Failed(LazyError::Load(SplitError::Stale { .. }))
-            );
-        let mut changed = self.drive_step(step, tx);
-        if settled_stale {
-            note_stale_build();
-        }
-        if !started_new && self.poll_in_flight(tx) {
-            changed = true;
-        }
-        changed
+        let settled_stale = step.changed && is_stale_error(self.slot.error());
+        self.driver.finish_poll(
+            step,
+            settled_stale,
+            tx,
+            &mut SplitHarness::new(&mut self.slot, &mut self.entry, &mut self.future),
+        )
     }
 
     /// Explicitly retries loading from `Failed`, `Idle`, or while `Loading` (superseding any
@@ -242,8 +485,11 @@ impl<T> SplitSlot<T> {
     /// Returns `true` iff the slot's visible [`crate::lazy::LazyState`] changed.
     pub fn retry(&mut self, tx: &mut Tx) -> bool {
         let step = self.slot.retry(tx.clock());
-        self.drop_stale_in_flight();
-        self.drive_step(step, tx)
+        self.driver.drop_stale_and_drive(
+            step,
+            tx,
+            &mut SplitHarness::new(&mut self.slot, &mut self.entry, &mut self.future),
+        )
     }
 
     /// Unconditionally starts a fresh load from any state (`Idle`, `Loading`, `Ready`, or
@@ -252,8 +498,11 @@ impl<T> SplitSlot<T> {
     /// Returns `true` iff the slot's visible [`crate::lazy::LazyState`] changed.
     pub fn reload(&mut self, tx: &mut Tx) -> bool {
         let step = self.slot.reload(tx.clock());
-        self.drop_stale_in_flight();
-        self.drive_step(step, tx)
+        self.driver.drop_stale_and_drive(
+            step,
+            tx,
+            &mut SplitHarness::new(&mut self.slot, &mut self.entry, &mut self.future),
+        )
     }
 
     /// Resets the slot to [`crate::lazy::LazyState::Idle`], dropping any in-flight future and
@@ -263,84 +512,13 @@ impl<T> SplitSlot<T> {
     pub fn reset(&mut self, tx: &mut Tx) -> bool {
         let step = self.slot.reset();
         self.drop_stale_in_flight();
-        apply_step(&step, self.wake_key, tx);
-        step.changed
+        self.driver.finish_reset(&step, tx)
     }
 
-    fn drive_step(&mut self, mut step: LazyStep, tx: &mut Tx) -> bool {
-        let mut changed = step.changed;
-        let mut saw_stale = false;
-        let now = tx.clock();
-        while let Some(attempt) = apply_step(&step, self.wake_key, tx) {
-            self.start_in_flight(attempt);
-            let Some(result) = self.poll_in_flight_once() else {
-                break;
-            };
-            if matches!(result, Err(SplitError::Stale { .. })) {
-                saw_stale = true;
-            }
-            step = self.slot.complete(attempt, result, now);
-            changed |= step.changed;
-        }
-        self.drop_stale_in_flight();
-        if saw_stale {
-            note_stale_build();
-        }
-        changed
-    }
-
-    fn start_in_flight(&mut self, attempt: Attempt) {
-        self.in_flight = None;
-        let future = (self.entry)();
-        let bridge = WakeBridge::new(self.app_waker.clone());
-        self.in_flight = Some(InFlightSplit {
-            attempt,
-            future,
-            bridge,
-        });
-    }
-
-    fn poll_in_flight(&mut self, tx: &mut Tx) -> bool {
-        self.drop_stale_in_flight();
-        let Some(attempt) = self.in_flight.as_ref().map(|active| active.attempt) else {
-            return false;
-        };
-        let Some(result) = self.poll_in_flight_once() else {
-            return false;
-        };
-        let saw_stale = matches!(result, Err(SplitError::Stale { .. }));
-        let step = self.slot.complete(attempt, result, tx.clock());
-        let changed = self.drive_step(step, tx);
-        if saw_stale {
-            note_stale_build();
-        }
-        changed
-    }
-
-    fn poll_in_flight_once(&mut self) -> Option<Result<T, SplitError>> {
-        let mut in_flight = self.in_flight.take()?;
-        let task_waker = std::task::Waker::from(Arc::clone(&in_flight.bridge));
-        let mut cx = Context::from_waker(&task_waker);
-        match in_flight.future.as_mut().poll(&mut cx) {
-            Poll::Ready(result) => {
-                drop(in_flight);
-                Some(result)
-            }
-            Poll::Pending => {
-                self.in_flight = Some(in_flight);
-                None
-            }
-        }
-    }
-
+    #[inline]
     fn drop_stale_in_flight(&mut self) {
-        let active = self.slot.active_attempt();
-        if self
-            .in_flight
-            .as_ref()
-            .is_some_and(|in_flight| active != Some(in_flight.attempt))
-        {
-            self.in_flight = None;
+        if self.driver.clear_if_stale(self.slot.active_attempt()) {
+            self.future = None;
         }
     }
 }
@@ -370,12 +548,7 @@ impl<T> AsRef<LazySlot<T, SplitError>> for SplitSlot<T> {
 
 impl<T: fmt::Debug> fmt::Debug for SplitSlot<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SplitSlot")
-            .field("slot", &self.slot)
-            .field("wake_key", &self.wake_key)
-            .field("has_waker", &self.app_waker.is_some())
-            .field("in_flight", &self.in_flight.as_ref().map(|a| a.attempt))
-            .finish()
+        self.driver.fmt_debug(&self.slot, f)
     }
 }
 
