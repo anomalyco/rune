@@ -234,6 +234,15 @@ impl PaintBuildSnapshotStubCoreExt for RuntimeCore {
     }
 }
 
+#[inline(always)]
+pub(crate) fn paint_or_snapshot_node_box_with(
+    core: &mut RuntimeCore,
+    node: primitives::NodePaint<'_>,
+    sel_ranges: crate::runtime::paint::content::SelRanges<'_>,
+) -> (Option<usize>, Option<usize>, [f32; 4]) {
+    primitives::paint_node_box_with(core, node, sel_ranges)
+}
+
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 #[doc(hidden)] pub trait PaintBuildSnapshotStubCoreExt {
     fn frame_snapshot(&mut self, app: &mut dyn AppDriver, dt: f64) -> SnapshotFrame;

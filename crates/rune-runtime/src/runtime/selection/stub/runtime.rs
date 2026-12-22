@@ -19,7 +19,7 @@ use self::selectable::phase;
 use self::selectable::virtual_selection::incremental_copy::{
     SelectionCopyBudget, SelectionCopyInvalidated, SelectionCopyJob, SelectionCopyStep,
 };
-use self::selectable::{TextSelection, VirtualDocumentCopyRange};
+use self::selectable::{SortedSelectionRanges, TextSelection, VirtualDocumentCopyRange};
 use super::blink::CaretFingerprint;
 use super::caret::PendingClipboardRequests;
 use super::click::Hit;
@@ -202,6 +202,15 @@ impl RuntimeCore {
     }
 
     #[inline]
+    #[doc(hidden)] pub fn painted_selection_ranges_sorted_into<'a>(
+        &self,
+        out: &'a mut Vec<(usize, usize, usize)>,
+    ) -> SortedSelectionRanges<'a> {
+        out.clear();
+        SortedSelectionRanges::EMPTY
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn virtual_selection_range_geometry(
         &self,
         _app: &dyn ViewDriver,
@@ -364,6 +373,7 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn move_hold_selection_drag(&mut self, _x: f32, _y: f32);
         #[doc(hidden)] pub fn note_reflow_scroll_reveals(&mut self, _reveals: &[ScrollReveal]);
         #[doc(hidden)] pub fn paint_positioned_text(&mut self, _i: usize, _b: &LeafBox, _tc: Option<Color>, _lfx: Option<&LinkFx>, _sr: &[(usize, usize, usize)], _mr: &[(usize, usize, usize)]);
+        #[doc(hidden)] pub fn paint_positioned_text_sorted(&mut self, _i: usize, _b: &LeafBox, _tc: Option<Color>, _lfx: Option<&LinkFx>, _sr: SortedSelectionRanges<'_>, _mr: &[(usize, usize, usize)]);
         #[doc(hidden)] pub fn place_caret(&mut self, _ji: usize, _x: f32, _y: f32);
         #[doc(hidden)] pub fn press_selection(&mut self, _target: Option<usize>, _x: f32, _y: f32);
         #[doc(hidden)] pub fn restore_reflow_caret(&mut self, _a: &mut dyn AppDriver, _tx: Option<&Tx>);
@@ -698,6 +708,17 @@ impl RuntimeCore {
         debug_assert!(ranges.is_sorted_by_key(|r| r.0));
         let at = ranges.partition_point(|r| r.0 < i);
         ranges.get(at).filter(|r| r.0 == i).map(|r| (r.1, r.2))
+    }
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[doc(hidden)] pub struct SortedSelectionRanges<'a>(&'a [(usize, usize, usize)]);
+    impl<'a> SortedSelectionRanges<'a> {
+        #[doc(hidden)] pub const EMPTY: Self = Self(&[]);
+        #[inline] pub(crate) fn new_unchecked(ranges: &'a [(usize, usize, usize)]) -> Self { debug_assert!(ranges.is_sorted_by_key(|r| r.0)); Self(ranges) }
+        #[inline] #[doc(hidden)] pub fn from_slice(ranges: &'a [(usize, usize, usize)]) -> Option<Self> { ranges.is_sorted_by_key(|r| r.0).then_some(Self(ranges)) }
+        #[inline] #[doc(hidden)] pub fn as_slice(self) -> &'a [(usize, usize, usize)] { self.0 }
+        #[inline] #[doc(hidden)] pub fn is_empty(self) -> bool { self.0.is_empty() }
+        #[inline] #[doc(hidden)] pub fn len(self) -> usize { self.0.len() }
+        #[inline] #[doc(hidden)] pub fn range_in(self, i: usize) -> Option<(usize, usize)> { range_in_sorted(self.0, i) }
     }
     stub_voids! {
         #[doc(hidden)] pub fn push_selection(_o: &mut Vec<Instance>, _sr: &mut Vec<usize>, _f: TextFlow<'_>, _a: usize, _b: usize, _or: [f32; 2], _k: f32, _fi: [f32; 4], _s: f32, _c: [f32; 4], _fa: [f32; 4], _j: usize);

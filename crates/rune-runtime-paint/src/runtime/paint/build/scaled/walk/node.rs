@@ -86,6 +86,38 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
         pcold_buf: &mut Option<InhCold>,
         next: Option<usize>,
     ) -> Result<Option<usize>, String> {
+        self.paint_isolated_node_with(pass, target, node, pcold_buf, next, crate::runtime::selectable::SortedSelectionRanges::EMPTY)
+    }
+}
+
+#[inline]
+pub(super) fn paint_isolated_node_sorted(
+    core: &mut RuntimeCore,
+    pass: &mut PaintPass,
+    target: &mut CaptureTarget,
+    node: IsolatedNode<'_>,
+    pcold_buf: &mut Option<InhCold>,
+    next: Option<usize>,
+    sel_ranges: crate::runtime::selectable::SortedSelectionRanges<'_>,
+) -> Result<Option<usize>, String> {
+    core.paint_isolated_node_with(pass, target, node, pcold_buf, next, sel_ranges)
+}
+
+trait PaintIsolatedNodeWith {
+    fn paint_isolated_node_with(&mut self, pass: &mut PaintPass, target: &mut CaptureTarget, node: IsolatedNode<'_>, pcold_buf: &mut Option<InhCold>, next: Option<usize>, sel_ranges: crate::runtime::selectable::SortedSelectionRanges<'_>) -> Result<Option<usize>, String>;
+}
+
+impl PaintIsolatedNodeWith for RuntimeCore {
+    #[inline(never)]
+    fn paint_isolated_node_with(
+        &mut self,
+        pass: &mut PaintPass,
+        target: &mut CaptureTarget,
+        node: IsolatedNode<'_>,
+        pcold_buf: &mut Option<InhCold>,
+        next: Option<usize>,
+        sel_ranges: crate::runtime::selectable::SortedSelectionRanges<'_>,
+    ) -> Result<Option<usize>, String> {
         let IsolatedNode {
             index: i, subtree_key, p, mut pinh, mut pinh_clips, parent_cold, parent_clip_id, kids_fade,
             snap_disabled, is_flight, flight_dest, has_children,
@@ -356,7 +388,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
             None
         };
         let (faded_slot, text_start, border_inset) = if painted {
-            self.paint_node_box(primitives::NodePaint {
+            primitives::paint_node_box_with(self, primitives::NodePaint {
                 i, s, now: pass.now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold_buf: Some(pcold_ref), r, r_exact, raw_edges,
                 shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size),
                 radii, w, h, sc, scale_ratio: mode.ratio().unwrap_or(1.0), baked_stroke_scale: 1.0,
@@ -376,11 +408,11 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
                 direct_shape_turn: None,
                 caret,
                 video_clock: pass.video_clock,
-                sel_ranges: &pass.sel_ranges,
+                sel_ranges: sel_ranges.as_slice(),
                 mark_ranges: &pass.mark_ranges,
                 video_signature: &mut pass.video_signature,
                 glyph_count: &mut pass.glyph_count,
-            })
+            }, crate::runtime::paint::content::SelRanges::Sorted(sel_ranges))
         } else {
             (None, None, [0.0; 4])
         };

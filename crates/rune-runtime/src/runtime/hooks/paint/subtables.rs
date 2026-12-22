@@ -17,6 +17,8 @@ use crate::render::Instance;
 use crate::runtime::HashMap;
 #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
 use crate::runtime::paint::state::TextLeaf;
+#[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+use crate::runtime::selectable::SortedSelectionRanges;
 use crate::runtime::paint::state::{LeafBox, PaintState};
 use crate::runtime::{RuntimeCore, types};
 use crate::text::TextSystem;
@@ -160,12 +162,14 @@ pub fn icon_paint() -> &'static IconPaintHooks {
 #[doc(hidden)]
 pub struct SelectionPaintHooks {
     #[doc(hidden)] pub paint_selectable_text: fn(&mut RuntimeCore, &mut TextLeaf, &[(usize, usize, usize)], &[(usize, usize, usize)]),
+    #[doc(hidden)] pub paint_selectable_text_sorted: fn(&mut RuntimeCore, &mut TextLeaf, SortedSelectionRanges<'_>, &[(usize, usize, usize)]),
 }
 
 #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
 #[doc(hidden)]
 pub const DEFAULT_SELECTION_PAINT_HOOKS: SelectionPaintHooks = SelectionPaintHooks {
     paint_selectable_text: |_, _, _, _| {},
+    paint_selectable_text_sorted: |_, _, _, _| {},
 };
 
 #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]

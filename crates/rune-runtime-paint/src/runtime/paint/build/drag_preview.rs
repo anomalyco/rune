@@ -710,7 +710,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
             let first_instance = self.instances.len();
             let painted = !skip_paint && effective_opacity > 0.001 && o > 0.001 && visible;
             let (faded_slot, text_start, border_inset) = if painted {
-                self.paint_node_box(primitives::NodePaint {
+                primitives::paint_node_box_with(self, primitives::NodePaint {
                     i, s, now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold_buf: Some(&pcold), r, r_exact, raw_edges,
                     shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size), radii, w, h, sc, scale_ratio: 1.0,
                     baked_stroke_scale: baked_stroke_scales.get(i).copied().unwrap_or(1.0),
@@ -723,7 +723,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
                     turn_index, direct_shape_turn: None, caret: None, video_clock,
                     sel_ranges: &[], mark_ranges: &[],
                     video_signature: &mut video_signature, glyph_count: &mut glyph_count,
-                })
+                }, crate::runtime::paint::content::SelRanges::Sorted(crate::runtime::selectable::SortedSelectionRanges::EMPTY))
             } else { (None, None, [0.0; 4]) };
             let (eff_brightness, smart_invert_exempt, eff_color_matrix) = self.node_eff_color_filters(i, &pcold);
             if first_instance < self.instances.len() && let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(first_instance); }

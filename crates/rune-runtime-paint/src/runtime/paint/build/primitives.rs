@@ -72,12 +72,33 @@ use super::*;
 
 impl PaintBuildPrimitivesCoreExt for RuntimeCore {
     fn paint_node_box(&mut self, node: NodePaint<'_>) -> (Option<usize>, Option<usize>, [f32; 4]) {
+        let sel = node.sel_ranges;
+        self.paint_node_box_inner(node, crate::runtime::paint::content::SelRanges::Unsorted(sel))
+    }
+}
+
+#[inline]
+pub(crate) fn paint_node_box_with(
+    core: &mut RuntimeCore,
+    node: NodePaint<'_>,
+    sel_ranges: crate::runtime::paint::content::SelRanges<'_>,
+) -> (Option<usize>, Option<usize>, [f32; 4]) {
+    debug_assert!(sel_ranges.same_slice(node.sel_ranges));
+    core.paint_node_box_inner(node, sel_ranges)
+}
+
+trait PaintNodeBoxInner {
+    fn paint_node_box_inner(&mut self, node: NodePaint<'_>, sel_ranges: crate::runtime::paint::content::SelRanges<'_>) -> (Option<usize>, Option<usize>, [f32; 4]);
+}
+
+impl PaintNodeBoxInner for RuntimeCore {
+    fn paint_node_box_inner(&mut self, node: NodePaint<'_>, sel_ranges: crate::runtime::paint::content::SelRanges<'_>) -> (Option<usize>, Option<usize>, [f32; 4]) {
         let NodePaint {
             i, s, now, pinh, pinh_clip, pcold_buf, r, r_exact, raw_edges, shape: (snaps, origin_pt, shape_size),
             radii, w, h, sc, scale_ratio, baked_stroke_scale, o, base_own, hairline_alpha, effective_opacity, base_opacity, draw, m, clip, hit_clip, fade, fade_origin, rounded,
             vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion, scale_lands_at_one,
             snap_rest, next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_open_layer,
-            loop_vis, gliding, pos_gliding, unscaled, un_snapped_offset, turn_index, direct_shape_turn, caret, video_clock, sel_ranges, mark_ranges,
+            loop_vis, gliding, pos_gliding, unscaled, un_snapped_offset, turn_index, direct_shape_turn, caret, video_clock, sel_ranges: _, mark_ranges,
             video_signature, glyph_count,
         } = node;
         let turned = turn_index != 0;
@@ -346,7 +367,8 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
             });
         #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
         let ca_caret_eligible = false;
-        let text_start = self.paint_content(
+        let text_start = paint_content::paint_content_with(
+            self,
             i,
             paint_content::LeafBox {
                 r,

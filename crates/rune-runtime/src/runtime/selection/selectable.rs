@@ -162,6 +162,20 @@ pub(crate) fn range_in_sorted(ranges: &[(usize, usize, usize)], i: usize) -> Opt
     ranges.get(at).filter(|r| r.0 == i).map(|r| (r.1, r.2))
 }
 
+/// Borrowed selection highlight slice guaranteed sorted in ascending order of node index (`r.0`).
+/// The inner field stays private so cross-crate callers cannot forge a sorted proof.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub struct SortedSelectionRanges<'a>(&'a [(usize, usize, usize)]);
+impl<'a> SortedSelectionRanges<'a> {
+    #[doc(hidden)] pub const EMPTY: Self = Self(&[]);
+    #[inline] pub(crate) fn new_unchecked(ranges: &'a [(usize, usize, usize)]) -> Self { debug_assert!(ranges.is_sorted_by_key(|r| r.0)); Self(ranges) }
+    #[inline] #[doc(hidden)] pub fn from_slice(ranges: &'a [(usize, usize, usize)]) -> Option<Self> { ranges.is_sorted_by_key(|r| r.0).then_some(Self(ranges)) }
+    #[inline] #[doc(hidden)] pub fn as_slice(self) -> &'a [(usize, usize, usize)] { self.0 }
+    #[inline] #[doc(hidden)] pub fn is_empty(self) -> bool { self.0.is_empty() }
+    #[inline] #[doc(hidden)] pub fn len(self) -> usize { self.0.len() }
+    #[inline] #[doc(hidden)] pub fn range_in(self, i: usize) -> Option<(usize, usize)> { range_in_sorted(self.0, i) }
+}
+
 /// Whether `a` and `b` have the same keyed segments and the same unkeyed tail after their last
 /// key, so a keyed text keeps its selection when a sibling shifts an unkeyed ancestor's index.
 #[doc(hidden)] pub fn same_keyed_path(a: &str, b: &str) -> bool {
@@ -182,6 +196,14 @@ pub(crate) fn range_in_sorted(ranges: &[(usize, usize, usize)], i: usize) -> Opt
 }
 
 impl RuntimeCore {
+    /// Writes active selection highlight ranges into `out` sorted by node index and returns a
+    /// type-checked [`SortedSelectionRanges`] view without re-scanning.
+    #[inline]
+    #[doc(hidden)] pub fn painted_selection_ranges_sorted_into<'a>(&self, out: &'a mut Vec<(usize, usize, usize)>) -> SortedSelectionRanges<'a> {
+        self.painted_selection_ranges_into(out);
+        SortedSelectionRanges::new_unchecked(out.as_slice())
+    }
+
     #[doc(hidden)] pub fn is_selectable(&self, i: usize) -> bool {
         let n = self.tree.node(i);
         n.input.is_none()

@@ -332,6 +332,7 @@ static IN_CRATE_ICON_PAINT_HOOKS: IconPaintHooks = IconPaintHooks {
 #[allow(clippy::needless_update)]
 static IN_CRATE_SELECTION_PAINT_HOOKS: SelectionPaintHooks = SelectionPaintHooks {
     paint_selectable_text: <RuntimeCore as paint_mod::content::text::field::PaintContentTextFieldCoreExt>::paint_selectable_text_impl,
+    paint_selectable_text_sorted: paint_mod::content::text::field::paint_selectable_text_sorted_impl,
     ..DEFAULT_SELECTION_PAINT_HOOKS
 };
 

@@ -407,13 +407,8 @@ impl PaintBuildSnapshotCoreExt for RuntimeCore {
         &mut self,
         node: primitives::NodePaint<'_>,
     ) -> (Option<usize>, Option<usize>, [f32; 4]) {
-        if self.paint.fast.get().is_some_and(|fast| fast.headless_step) {
-            (None, None, self.headless_step_node_box(node))
-        } else if self.paint.is_snapshot() {
-            (None, None, self.snapshot_node_box(node))
-        } else {
-            self.paint_node_box(node)
-        }
+        let sel = node.sel_ranges;
+        paint_or_snapshot_node_box_with(self, node, crate::runtime::paint::content::SelRanges::Unsorted(sel))
     }
 
 
@@ -483,6 +478,21 @@ impl PaintBuildSnapshotCoreExt for RuntimeCore {
             }
         }
         bounds_pt
+    }
+}
+
+#[inline]
+pub(crate) fn paint_or_snapshot_node_box_with(
+    core: &mut RuntimeCore,
+    node: primitives::NodePaint<'_>,
+    sel_ranges: crate::runtime::paint::content::SelRanges<'_>,
+) -> (Option<usize>, Option<usize>, [f32; 4]) {
+    if core.paint.fast.get().is_some_and(|fast| fast.headless_step) {
+        (None, None, core.headless_step_node_box(node))
+    } else if core.paint.is_snapshot() {
+        (None, None, self::node::snapshot_node_box_with(core, node, sel_ranges))
+    } else {
+        primitives::paint_node_box_with(core, node, sel_ranges)
     }
 }
 

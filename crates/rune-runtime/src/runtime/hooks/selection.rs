@@ -58,6 +58,12 @@ use crate::runtime::{AppDriver, RuntimeCore, ViewDriver, paint, selectable, type
         &[(usize, usize, usize)],
         &[(usize, usize, usize)],
     ),
+    #[doc(hidden)] pub paint_selectable_text_sorted: fn(
+        &mut RuntimeCore,
+        &mut paint::state::TextLeaf,
+        selectable::SortedSelectionRanges<'_>,
+        &[(usize, usize, usize)],
+    ),
     #[doc(hidden)] pub apply_frozen_in_flatten: fn(
         &selectable::freeze::FrozenMap,
         &str,
@@ -171,6 +177,16 @@ fn paint_selectable_text_dispatch(
 }
 
 #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+fn paint_selectable_text_sorted_dispatch(
+    core: &mut RuntimeCore,
+    leaf: &mut paint::state::TextLeaf,
+    sel_ranges: selectable::SortedSelectionRanges<'_>,
+    mark_ranges: &[(usize, usize, usize)],
+) {
+    (super::paint::selection_paint().paint_selectable_text_sorted)(core, leaf, sel_ranges, mark_ranges);
+}
+
+#[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
 #[cold]
 #[inline(never)]
 fn register_selection_cold() {
@@ -197,6 +213,7 @@ fn register_selection_cold() {
         edge_scroll_moved: RuntimeCore::edge_scroll_moved_impl,
         fire_edge_scroll: RuntimeCore::fire_edge_scroll_impl,
         paint_selectable_text: paint_selectable_text_dispatch,
+        paint_selectable_text_sorted: paint_selectable_text_sorted_dispatch,
         apply_frozen_in_flatten: selectable::freeze::apply_frozen_in_flatten,
         apply_frozen_offscreen: selectable::freeze::apply_frozen_offscreen,
         apply_select_request: RuntimeCore::apply_select_request_impl,
@@ -513,6 +530,18 @@ impl RuntimeCore {
     ) {
         if let Some(h) = selection() {
             (h.paint_selectable_text)(self, leaf, sel_ranges, mark_ranges);
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn paint_selectable_text_sorted(
+        &mut self,
+        leaf: &mut paint::state::TextLeaf,
+        sel_ranges: selectable::SortedSelectionRanges<'_>,
+        mark_ranges: &[(usize, usize, usize)],
+    ) {
+        if let Some(h) = selection() {
+            (h.paint_selectable_text_sorted)(self, leaf, sel_ranges, mark_ranges);
         }
     }
 
