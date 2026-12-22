@@ -20,7 +20,10 @@ macro_rules! define_edit_cmds {
             ///
             /// Returns `None` for `noop:`, `cancelOperation:`, viewport-only scroll selectors
             /// (`scrollPageUp:`, `scrollPageDown:`, `scrollToBeginningOfDocument:`,
-            /// `scrollToEndOfDocument:`), and unrecognized selectors.
+            /// `scrollToEndOfDocument:`), and unrecognized selectors. Always returns `None` on
+            /// browser `wasm32-unknown-unknown` builds outside `test`, where AppKit
+            /// `doCommandBySelector:` is never invoked.
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(test))))]
             pub fn from_macos_selector(selector: &str) -> Option<Self> {
                 let stem = selector.strip_suffix(':')?;
                 let (stem, extend) = match stem.strip_suffix("AndModifySelection") {
@@ -33,6 +36,17 @@ macro_rules! define_edit_cmds {
                     $( $($u_stem)|+ if !extend => Some(Self::$u_var), )*
                     _ => None,
                 }
+            }
+
+            /// Maps a macOS AppKit `NSStandardKeyBindingResponding` selector name (from
+            /// `-[NSTextInputClient doCommandBySelector:]`) to an [`EditCmd`].
+            ///
+            /// Always returns `None` on browser `wasm32-unknown-unknown` builds outside `test`,
+            /// where AppKit `doCommandBySelector:` is never invoked.
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(test)))]
+            #[inline]
+            pub fn from_macos_selector(_selector: &str) -> Option<Self> {
+                None
             }
 
             const fn move_extend(self) -> Option<bool> {
@@ -49,15 +63,18 @@ macro_rules! define_edit_cmds {
                     || matches!(self, Self::SelectAll | Self::SelectLine | Self::SelectParagraph | Self::SelectWord)
             }
 
+            #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(test)), allow(dead_code))]
             pub(super) const fn preserves_column(self) -> bool {
                 matches!(self, Self::MoveUp { .. } | Self::MoveDown { .. } | Self::PageUp { .. } | Self::PageDown { .. })
             }
 
+            #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(test)), allow(dead_code))]
             pub(super) const fn is_multi_caret_move(self) -> bool {
                 self.move_extend().is_some()
                     && !matches!(self, Self::MoveToBeginningOfDocument { .. } | Self::MoveToEndOfDocument { .. })
             }
 
+            #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(test)), allow(dead_code))]
             pub(super) const fn hidden_multiline_extend(self) -> bool {
                 matches!(self.move_extend(), Some(true))
                     || matches!(self, Self::SelectLine | Self::SelectParagraph | Self::SelectWord)
@@ -174,7 +191,10 @@ pub struct KeyCommands {
 
 impl KeyCommands {
     /// Translates macOS `doCommandBySelector:` selector names (in invocation order) into a
-    /// [`KeyCommands`] bundle, ignoring empty strings and `"noop:"`.
+    /// [`KeyCommands`] bundle, ignoring empty strings and `"noop:"`. Always returns
+    /// [`Self::default()`] on browser `wasm32-unknown-unknown` builds outside `test`, where
+    /// AppKit `doCommandBySelector:` is never invoked.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(test))))]
     pub fn from_macos_selectors<S: AsRef<str>>(selectors: &[S]) -> Self {
         let mut cmds = Vec::with_capacity(selectors.len());
         let mut from_selector = false;
@@ -192,6 +212,16 @@ impl KeyCommands {
             cmds,
             from_selector,
         }
+    }
+
+    /// Translates macOS `doCommandBySelector:` selector names into a [`KeyCommands`] bundle.
+    ///
+    /// Always returns [`Self::default()`] on browser `wasm32-unknown-unknown` builds outside
+    /// `test`, where AppKit `doCommandBySelector:` is never invoked.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(test)))]
+    #[inline]
+    pub fn from_macos_selectors<S: AsRef<str>>(_selectors: &[S]) -> Self {
+        Self::default()
     }
 
     /// True when no selector and no commands are present.
