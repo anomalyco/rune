@@ -500,6 +500,10 @@ impl PaintBuildCoreExt for RuntimeCore {
             let mut screen_r = [r_exact[0], r_exact[1], r_exact[2].max(r_exact[0]), r_exact[3].max(r_exact[1])];
             if let Some(t) = node_turn { screen_r = t.bbox(screen_r); }
             self.paint.drawn[i] = [screen_r[0] / s, screen_r[1] / s, (screen_r[2] - screen_r[0]) / s, (screen_r[3] - screen_r[1]) / s];
+            // Record the enclosing spatial scope before `paint_content` so `drawn_box` (used by
+            // `link_fx` -> `link_at`) maps content-local `drawn[i]` into window points during paint.
+            let cur_sid = self.paint.spatial.cur_sid();
+            if cur_sid != 0 && !self.paint.spatial.needs_retry { self.paint.spatial.record_node_sid(i, n_nodes, cur_sid); }
             if cover.is_none() { self.paint.set_drawn_scale(i, sc, n_nodes); }
             let radii = p.radius.0.map(|v| v * sc * s);
 

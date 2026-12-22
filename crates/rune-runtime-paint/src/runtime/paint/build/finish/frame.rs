@@ -237,12 +237,21 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         // geometry without inventing pointer-move or drag events on animation frames. Tooltips
         // follow the hold this decides.
         let skip_interaction = !hit_changed && was_built && !self.needs_build_interaction();
+        let track_link = !skip_interaction && !self.paint.is_snapshot() && self.pointer.pos.is_some();
+        let prev_link = track_link.then(|| self.hovered_link()).flatten();
         let queued = self.frame.queue.len();
         let held = if skip_interaction {
             None
         } else {
             self.pointer.pos.map(|(x, y)| self.refresh_hover_for_build(x, y))
         };
+        let link_changed = track_link && self.hovered_link() != prev_link;
+        if link_changed {
+            // Link hover paint reads `pointer.hovered` during the walk above; when hover refresh
+            // flips the hovered link without an `on_link_hover` handler or hover-group track,
+            // force a follow-up paint so `IdlePaintStamp` is not stamped over the stale frame.
+            self.paint.repaint_pending = true;
+        }
         if !skip_interaction {
             self.frame.queue.observe_since(queued);
         }
@@ -291,7 +300,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         let interaction = !skip_interaction
             && (self.pointer.pos.is_some() || self.kbd.focus.keyboard() || self.kbd.armed_space.is_held() || !self.pointer.active_tracks_empty() || self.pointer.captured())
             && self.update_interaction(held);
-        let build_changed = self.frame.queue.len() > queued || interaction;
+        let build_changed = self.frame.queue.len() > queued || interaction || link_changed;
         if build_changed {
             self.paint.fast.or_insert().last_build_interaction = true;
         } else if let Some(fast) = self.paint.fast.get_mut() {
