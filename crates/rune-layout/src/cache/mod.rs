@@ -7,9 +7,10 @@ mod pool;
 use crate::geom::{Point, Rect, Size};
 use crate::types::{
     Baselines, ClearState, CollapsibleMarginSet, LayoutInput, LayoutOutput, NodeId, RunMode,
+    SizingMode,
 };
 
-use key::{CacheKey, cache_mode, compute_cache_slot};
+use key::{CacheKey, cache_mode, compute_cache_slot, size_mixed_cache_key};
 pub use pool::CacheOverflowPool;
 pub(crate) use pool::OverflowSnapshot;
 pub(crate) use pool::ParkedColdFinal;
@@ -81,33 +82,12 @@ impl CompactCache {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn m0_kd_def(&self) -> u8 { ((self.final_entry.meta >> M0_DEF_SHIFT) & 0b11) as u8 }
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
-    fn set_m0_kd_def(&mut self, kd_def: u8) {
-        self.final_entry.meta =
-            (self.final_entry.meta & !(0b11 << M0_DEF_SHIFT)) | (((kd_def & 0b11) as u32) << M0_DEF_SHIFT);
-    }
-    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn final_kd_def(&self) -> u8 { ((self.final_entry.meta >> FINAL_DEF_SHIFT) & 0b11) as u8 }
-    #[cfg_attr(not(feature = "size-lean"), inline(always))]
-    fn set_final_kd_def(&mut self, kd_def: u8) {
-        self.final_entry.meta = (self.final_entry.meta & !(0b11 << FINAL_DEF_SHIFT))
-            | (((kd_def & 0b11) as u32) << FINAL_DEF_SHIFT);
-    }
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn final_kd_some(&self) -> u8 { ((self.final_entry.meta >> FINAL_KD_SOME_SHIFT) & 0b11) as u8 }
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
-    fn set_final_kd_some(&mut self, kd_some: u8) {
-        self.final_entry.meta = (self.final_entry.meta & !(0b11 << FINAL_KD_SOME_SHIFT))
-            | (((kd_some & 0b11) as u32) << FINAL_KD_SOME_SHIFT);
-    }
-    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn m0_bucket(&self) -> usize {
         ((self.final_entry.meta >> M0_BUCKET_SHIFT) & 0xF) as usize
-    }
-    #[cfg_attr(not(feature = "size-lean"), inline(always))]
-    fn set_m0_bucket(&mut self, bucket: usize) {
-        debug_assert!(bucket < CACHE_SIZE);
-        self.final_entry.meta = (self.final_entry.meta & !M0_BUCKET_MASK)
-            | (((bucket as u32) & 0xF) << M0_BUCKET_SHIFT);
     }
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn overflow_index(bucket: usize, m0_b: usize) -> usize {
@@ -135,6 +115,37 @@ impl CompactCache {
         input: &LayoutInput,
     ) -> Option<LayoutOutput> {
         self.get_masked(overflow, pool, input, false, false)
+    }
+
+    /// Fast pre-check that rejects definite misses from inline cache metadata and
+    /// `kd_available_space` before loading `LayoutStyle` or `CacheOverflowPool`.
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
+    pub(crate) fn may_hit(&self, input: &LayoutInput) -> bool {
+        let meta = self.final_entry.meta;
+        if (meta & VALID_BITS_MASK) == 0 || self.mode() != cache_mode(input) {
+            return false;
+        }
+        let kd_avs_fixed = input.known_dimensions.width.is_some()
+            || input.sizing_mode != SizingMode::InherentSize;
+        match input.run_mode {
+            RunMode::PerformLayout => {
+                (meta & FINAL_VALID_BIT) != 0
+                    && (!kd_avs_fixed
+                        || self.final_entry.kd_available_space
+                            == size_mixed_cache_key(input.known_dimensions, input.available_space))
+            }
+            RunMode::ComputeSize => {
+                let bucket = compute_cache_slot(input.known_dimensions, input.available_space);
+                if (meta & (1u32 << bucket)) == 0 {
+                    return false;
+                }
+                !kd_avs_fixed
+                    || bucket != self.m0_bucket()
+                    || self.m0.kd_available_space
+                        == size_mixed_cache_key(input.known_dimensions, input.available_space)
+            }
+            RunMode::PerformHiddenLayout => false,
+        }
     }
 
     #[inline]
@@ -230,6 +241,67 @@ impl CompactCache {
         self.store_masked(overflow, pool, input, &layout_output, false, false);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn clear_final_cold(&mut self, overflow: &mut u32, pool: &mut CacheOverflowPool) {
+        self.clear_final(overflow, pool);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reset_mode_cold(&mut self, overflow: &mut u32, pool: &mut CacheOverflowPool, mode: u8) {
+        self.clear(overflow, pool);
+        self.set_mode(mode);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_cold_final_cold(
+        overflow: &mut u32,
+        pool: &mut CacheOverflowPool,
+        layout_output: &LayoutOutput,
+    ) {
+        let r = layout_output.scrollable_overflow_rect;
+        pool.set_cold_final(
+            overflow,
+            ColdFinalOutput {
+                overflow_lt: Point { x: r.left, y: r.top },
+                overflow_br: Size { width: r.right, height: r.bottom },
+                baseline_last: layout_output.baselines.last,
+                top_margin: layout_output.top_margin,
+                bottom_margin: layout_output.bottom_margin,
+                margins_can_collapse_through: layout_output.margins_can_collapse_through,
+                oof_candidates: layout_output.oof_candidates.clone(),
+            },
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_cold_final_cold(&self, overflow: &mut u32, pool: &mut CacheOverflowPool) {
+        pool.clear_cold_final(overflow, self.overflow_measure_bits() != 0);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn store_overflow_measure_cold(
+        &mut self,
+        overflow: &mut u32,
+        pool: &mut CacheOverflowPool,
+        bucket: usize,
+        m0_b: usize,
+        kd_def: u8,
+        new_entry: CompactMeasureEntry,
+    ) {
+        let ov = pool.ensure_full(overflow);
+        let ov_idx = Self::overflow_index(bucket, m0_b);
+        let shift = ov_idx * 2;
+        ov.kd_defs = (ov.kd_defs & !(0b11u32 << shift)) | (((kd_def & 0b11) as u32) << shift);
+        ov.measures[ov_idx] = new_entry;
+        self.final_entry.meta |= 1u32 << bucket;
+    }
+
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline)]
     pub(crate) fn store_masked(
         &mut self,
         overflow: &mut u32,
@@ -246,34 +318,39 @@ impl CompactCache {
             if input.run_mode == RunMode::PerformLayout {
                 // Drop any prior final entry across modes so `positive -> negative -> positive`
                 // layout cannot reuse a stale hit after child boxes were overwritten.
-                self.clear_final(overflow, pool);
+                self.clear_final_cold(overflow, pool);
             }
             return;
         };
         let mode = cache_mode(input);
         if self.mode() != mode {
-            self.clear(overflow, pool);
-            self.set_mode(mode);
+            self.reset_mode_cold(overflow, pool, mode);
         }
         match input.run_mode {
             RunMode::PerformLayout => {
-                self.final_entry.meta |= FINAL_VALID_BIT;
-                self.set_final_kd_def(key.kd_def);
-                self.set_final_kd_some(key.kd_some);
+                const FINAL_META_CLEAR: u32 = (0b11 << FINAL_DEF_SHIFT)
+                    | (0b11 << FINAL_KD_SOME_SHIFT)
+                    | FINAL_OVERFLOW_BR_EQ_SIZE_BIT;
                 let r = layout_output.scrollable_overflow_rect;
                 let br_is_zero = r.right.to_bits() == 0 && r.bottom.to_bits() == 0;
                 let br_eq_size = r.right.to_bits() == layout_output.size.width.to_bits()
                     && r.bottom.to_bits() == layout_output.size.height.to_bits();
-                let meta = if br_eq_size {
-                    self.final_entry.meta | FINAL_OVERFLOW_BR_EQ_SIZE_BIT
-                } else {
-                    self.final_entry.meta & !FINAL_OVERFLOW_BR_EQ_SIZE_BIT
-                };
+                let mut meta = (self.final_entry.meta & !FINAL_META_CLEAR)
+                    | FINAL_VALID_BIT
+                    | (((key.kd_def & 0b11) as u32) << FINAL_DEF_SHIFT)
+                    | (((key.kd_some & 0b11) as u32) << FINAL_KD_SOME_SHIFT);
+                if br_eq_size {
+                    meta |= FINAL_OVERFLOW_BR_EQ_SIZE_BIT;
+                }
                 self.final_entry = CompactFinalEntry {
                     kd_available_space: key.kd_available_space,
                     parent_size: key.parent_size,
                     size: layout_output.size,
-                    baseline_first: layout_output.baselines.first.filter(|b| !b.is_nan()).unwrap_or(f32::NAN),
+                    baseline_first: layout_output
+                        .baselines
+                        .first
+                        .filter(|b| !b.is_nan())
+                        .unwrap_or(f32::NAN),
                     meta,
                 };
                 let needs_cold = r.left.to_bits() != 0
@@ -285,20 +362,9 @@ impl CompactCache {
                     || layout_output.bottom_margin != CollapsibleMarginSet::ZERO
                     || !layout_output.oof_candidates.is_empty();
                 if needs_cold {
-                    pool.set_cold_final(
-                        overflow,
-                        ColdFinalOutput {
-                            overflow_lt: Point { x: r.left, y: r.top },
-                            overflow_br: Size { width: r.right, height: r.bottom },
-                            baseline_last: layout_output.baselines.last,
-                            top_margin: layout_output.top_margin,
-                            bottom_margin: layout_output.bottom_margin,
-                            margins_can_collapse_through: layout_output.margins_can_collapse_through,
-                            oof_candidates: layout_output.oof_candidates.clone(),
-                        },
-                    );
+                    Self::set_cold_final_cold(overflow, pool, layout_output);
                 } else if *overflow != NO_OVERFLOW {
-                    pool.clear_cold_final(overflow, self.overflow_measure_bits() != 0);
+                    self.clear_cold_final_cold(overflow, pool);
                 }
             }
             RunMode::ComputeSize => {
@@ -309,25 +375,26 @@ impl CompactCache {
                     return;
                 }
                 let bucket = compute_cache_slot(input.known_dimensions, input.available_space);
+                debug_assert!(bucket < CACHE_SIZE);
                 let new_entry = CompactMeasureEntry {
                     kd_available_space: key.kd_available_space,
                     parent_size: key.parent_size,
                     size: layout_output.size,
                 };
-                let measure_mask = self.final_entry.meta & MEASURE_MASK_BITS;
-                if measure_mask == 0 || bucket == self.m0_bucket() {
-                    self.set_m0_bucket(bucket);
-                    self.set_m0_kd_def(key.kd_def);
+                let meta = self.final_entry.meta;
+                let measure_mask = meta & MEASURE_MASK_BITS;
+                let m0_b = ((meta >> M0_BUCKET_SHIFT) & 0xF) as usize;
+                if measure_mask == 0 || bucket == m0_b {
                     self.m0 = new_entry;
+                    self.final_entry.meta = (meta & !(M0_BUCKET_MASK | (0b11 << M0_DEF_SHIFT)))
+                        | (((bucket as u32) & 0xF) << M0_BUCKET_SHIFT)
+                        | (((key.kd_def & 0b11) as u32) << M0_DEF_SHIFT)
+                        | (1u32 << bucket);
                 } else {
-                    let ov = pool.ensure_full(overflow);
-                    let ov_idx = Self::overflow_index(bucket, self.m0_bucket());
-                    let shift = ov_idx * 2;
-                    ov.kd_defs = (ov.kd_defs & !(0b11u32 << shift))
-                        | (((key.kd_def & 0b11) as u32) << shift);
-                    ov.measures[ov_idx] = new_entry;
+                    self.store_overflow_measure_cold(
+                        overflow, pool, bucket, m0_b, key.kd_def, new_entry,
+                    );
                 }
-                self.final_entry.meta |= 1u32 << bucket;
             }
             RunMode::PerformHiddenLayout => {}
         }

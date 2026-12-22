@@ -25,6 +25,16 @@ use crate::types::{
     Overflow,
 };
 
+/// Bit mask covering the 6 packed `auto_height` memo bits (`0..2`: `def = false`,
+/// `2..4`: `def = true`, `4..6`: `two_pass_kdef_invariant_row`) in [`SolverScratch::height_mono`].
+pub(crate) const AUTO_HEIGHT_MASK: u8 = 0x3F;
+/// Bit shift for the 2-bit `subtree_height_monotonic` memo in [`SolverScratch::height_mono`].
+pub(crate) const HEIGHT_MONO_SHIFT: u8 = 6;
+/// Bit mask covering the 2-bit `subtree_height_monotonic` memo (bits `6..8`).
+pub(crate) const HEIGHT_MONO_MASK: u8 = !AUTO_HEIGHT_MASK;
+
+const _: () = assert!(AUTO_HEIGHT_MASK == (1u8 << HEIGHT_MONO_SHIFT) - 1);
+
 /// Callback receiving total retained heap bytes across a [`crate::LayoutStore`]'s scratch arenas.
 pub type ScratchGaugeHook = fn(usize);
 
@@ -320,14 +330,17 @@ pub(crate) struct SolverScratch {
     /// LIFO stack of validated `FastChild` records shared across nested `fast_col` / `fast_row` frames.
     pub(crate) fast_children: Vec<FastChild>,
     pub(crate) order_keys: Vec<(u64, u32)>,
-    /// Persistent memo for `subtree_height_monotonic` (`0 = unknown, 1 = monotonic, 2 = non-monotonic`),
-    /// invalidated on store mutations and cleared on clear/compaction/idle trim.
+    /// Persistent packed per-slot memo, invalidated on store mutations and cleared on
+    /// clear/compaction/idle trim (`0 = unknown, 1 = ok/monotonic, 2 = no/non-monotonic`):
+    /// - bits `0..2`: `auto_height_container_safe(_, false)`
+    /// - bits `2..4`: `auto_height_container_safe(_, true)`
+    /// - bits `4..6`: `two_pass_kdef_invariant_row`
+    /// - bits `6..8`: `subtree_height_monotonic`
+    ///
+    /// `scroll_cull_targets` changes clear only bits `0..6` ([`AUTO_HEIGHT_MASK`]) on affected
+    /// slots and ancestors, preserving bits `6..8`.
     pub(crate) height_mono: Vec<u8>,
     pub(crate) height_mono_stack: Vec<(u32, u32)>,
-    /// Per-solve packed memo for `auto_height_container_safe` and `two_pass_kdef_invariant_row`
-    /// (bits `0..2`: `def = false`, `2..4`: `def = true`, `4..6`: 2-pass row;
-    /// `0 = unknown, 1 = ok, 2 = no`). Cleared on every `solve_root` via `clear_transient()`.
-    pub(crate) auto_height_safe: Vec<u8>,
     pub(crate) auto_height_stack: Vec<(u32, u32)>,
     #[cfg(any(feature = "css-grid", test))]
     pub(crate) grid_cols: Vec<GridTrackState>,
@@ -360,7 +373,6 @@ pub(crate) struct SolverScratch {
     peak_fast_children: usize,
     pub(crate) peak_order_keys: usize,
     pub(crate) peak_height_mono: usize,
-    pub(crate) peak_auto_height_safe: usize,
     #[cfg(any(feature = "css-grid", test))]
     peak_grid_cols: usize,
     #[cfg(any(feature = "css-grid", test))]
@@ -472,7 +484,6 @@ impl SolverScratch {
             order_keys: Vec::new(),
             height_mono: Vec::new(),
             height_mono_stack: Vec::new(),
-            auto_height_safe: Vec::new(),
             auto_height_stack: Vec::new(),
             #[cfg(any(feature = "css-grid", test))]
             grid_cols: Vec::new(),
@@ -505,7 +516,6 @@ impl SolverScratch {
             peak_fast_children: 0,
             peak_order_keys: 0,
             peak_height_mono: 0,
-            peak_auto_height_safe: 0,
             #[cfg(any(feature = "css-grid", test))]
             peak_grid_cols: 0,
             #[cfg(any(feature = "css-grid", test))]
@@ -536,7 +546,6 @@ impl SolverScratch {
         self.fast_children.clear();
         self.order_keys.clear();
         self.height_mono_stack.clear();
-        self.auto_height_safe.clear();
         self.auto_height_stack.clear();
         #[cfg(any(feature = "css-grid", test))]
         {
@@ -627,7 +636,6 @@ impl SolverScratch {
             + self.order_keys.capacity() * size_of::<(u64, u32)>()
             + self.height_mono.capacity() * size_of::<u8>()
             + self.height_mono_stack.capacity() * size_of::<(u32, u32)>()
-            + self.auto_height_safe.capacity() * size_of::<u8>()
             + self.auto_height_stack.capacity() * size_of::<(u32, u32)>()
             + grid_bytes
             + self.oof_list.capacity() * size_of::<OofCandidate>()
@@ -667,7 +675,6 @@ impl SolverScratch {
             if self.height_mono_stack.capacity() > 64 {
                 self.height_mono_stack.shrink_to(64);
             }
-            shrink_scratch_vec(&mut self.auto_height_safe, &mut self.peak_auto_height_safe, 64);
             self.auto_height_stack.clear();
             if self.auto_height_stack.capacity() > 64 {
                 self.auto_height_stack.shrink_to(64);

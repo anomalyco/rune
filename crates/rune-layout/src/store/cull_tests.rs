@@ -3,6 +3,7 @@
 use crate::cache::NO_OVERFLOW;
 use crate::flex::cull::ScrollCullTarget;
 use crate::prelude::*;
+use crate::scratch::{AUTO_HEIGHT_MASK, HEIGHT_MONO_SHIFT};
 use crate::solver::leaf::compute_leaf_layout;
 
 use super::cull::{
@@ -552,78 +553,79 @@ fn height_mono_persists_across_resize_and_invalidates_on_mutations() {
         (p.0, c.0, g0.0, g.0, oof.0)
     };
 
+    let hm = |st: &LayoutStore, s: SlotId| st.scratch.height_mono[s.0 as usize] >> HEIGHT_MONO_SHIFT;
     let mut st = LayoutStore::new();
     let (p, c, _, g, oof) =
         build(&mut st, 200.0, FlexWrap::NoWrap, FlexWrap::NoWrap, false, None, 0.0, Position::Absolute);
     st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 1);
-    assert_eq!(st.scratch.height_mono[g.0 as usize], 1);
-    assert_eq!(st.scratch.height_mono[oof.0 as usize], 0, "OOF child is skipped");
+    assert_eq!(hm(&st, c), 1);
+    assert_eq!(hm(&st, g), 1);
+    assert_eq!(hm(&st, oof), 0, "OOF child is skipped");
 
     // Resizing root width (without mutating `c` or descendants) keeps `height_mono[c] == 1`.
     let (p, c, _, _, _) =
         build(&mut st, 240.0, FlexWrap::NoWrap, FlexWrap::NoWrap, false, None, 0.0, Position::Absolute);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 1);
+    assert_eq!(hm(&st, c), 1);
     st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 1);
+    assert_eq!(hm(&st, c), 1);
 
     // Non-idle `trim_in_place(false)` preserves warm memo entries.
     st.trim_in_place(false);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 1);
+    assert_eq!(hm(&st, c), 1);
 
     // Promoting a skipped `Position::Absolute` (memo == 0) `Wrap` child to `Relative` must still
     // walk up and invalidate `c` (not stop at `oof`'s 0 entry).
     let (p, c, _, _, _) =
         build(&mut st, 200.0, FlexWrap::NoWrap, FlexWrap::NoWrap, false, None, 0.0, Position::Relative);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 0);
+    assert_eq!(hm(&st, c), 0);
     st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 2);
+    assert_eq!(hm(&st, c), 2);
 
     // `aspect_ratio`, negative `margin_top`, and inserting a `Wrap` grandchild each invalidate `c`.
     let (p, c, g0, g, _) =
         build(&mut st, 200.0, FlexWrap::NoWrap, FlexWrap::NoWrap, false, None, 0.0, Position::Absolute);
     st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 1);
+    assert_eq!(hm(&st, c), 1);
 
     let mut ar_s = fixed(FlexDirection::Row, 80.0, 20.0);
     ar_s.set_aspect_ratio(Some(1.0));
     st.set_style_and_mark_ancestors(g0, ar_s, [g, c, p]);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 0);
+    assert_eq!(hm(&st, c), 0);
     st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 2);
+    assert_eq!(hm(&st, c), 2);
 
     let (p, c, _, _, _) =
         build(&mut st, 200.0, FlexWrap::NoWrap, FlexWrap::NoWrap, false, None, 0.0, Position::Absolute);
     st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 1);
+    assert_eq!(hm(&st, c), 1);
 
     let (p, c, _, _, _) =
         build(&mut st, 200.0, FlexWrap::NoWrap, FlexWrap::NoWrap, false, None, -10.0, Position::Absolute);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 0);
+    assert_eq!(hm(&st, c), 0);
     st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 2);
+    assert_eq!(hm(&st, c), 2);
 
     let (p, c, _, _, _) =
         build(&mut st, 200.0, FlexWrap::NoWrap, FlexWrap::NoWrap, false, None, 0.0, Position::Absolute);
     st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 1);
+    assert_eq!(hm(&st, c), 1);
 
     let (p, c, _, _, _) =
         build(&mut st, 200.0, FlexWrap::NoWrap, FlexWrap::NoWrap, true, None, 0.0, Position::Absolute);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 0);
+    assert_eq!(hm(&st, c), 0);
     st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 2);
+    assert_eq!(hm(&st, c), 2);
 
     // Mutating `G` and `T` from `NoWrap` -> `Wrap` switches cached `1` -> `2` and yields `h == 120.0`.
     let (p, c, _, _, _) =
         build(&mut st, 200.0, FlexWrap::NoWrap, FlexWrap::NoWrap, false, None, 0.0, Position::Absolute);
     st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 1);
+    assert_eq!(hm(&st, c), 1);
     let (p, c, _, _, _) =
         build(&mut st, 200.0, FlexWrap::Wrap, FlexWrap::Wrap, false, None, 0.0, Position::Absolute);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 0);
+    assert_eq!(hm(&st, c), 0);
     st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 2);
+    assert_eq!(hm(&st, c), 2);
     assert_eq!(st.box_layout(c).h, 120.0);
 
     // `abort_partial_commit` and `trim_in_place(true)` clear `height_mono`.
@@ -632,8 +634,121 @@ fn height_mono_persists_across_resize_and_invalidates_on_mutations() {
     assert!(st.scratch.height_mono.is_empty());
     st.mark_all_dirty();
     st.compute_layout(p, Size::MAX_CONTENT, def_leaf);
-    assert_eq!(st.scratch.height_mono[c.0 as usize], 2);
+    assert_eq!(hm(&st, c), 2);
     st.trim_in_place(true);
     assert!(st.scratch.height_mono.is_empty());
     assert_eq!(st.scratch.height_mono.capacity(), 0);
+}
+
+#[test]
+fn auto_height_memo_persists_and_invalidates_preserving_height_mono() {
+    let col_full = || {
+        let mut s = LayoutStyle::rune_base(FlexDirection::Column);
+        s.set_width(percent(1.0));
+        s
+    };
+    let leaf_style = |h: f32| {
+        let mut s = LayoutStyle::rune_base(FlexDirection::Row);
+        s.set_size(Size::new(length(60.0), length(h)));
+        s
+    };
+    let build = |st: &mut LayoutStore, root_w: f32, extra_leaf: bool| {
+        st.begin_commit();
+        let leaf_a = add_node(st, 10, 10, leaf_style(20.0), None, &[]);
+        let mut a_kids = vec![leaf_a];
+        if extra_leaf {
+            a_kids.push(add_node(st, 11, 11, leaf_style(10.0), None, &[]));
+        }
+        let mid_a = add_node(st, 12, 12, col_full(), None, &a_kids);
+        let outer_a = add_node(st, 13, 13, col_full(), None, &[mid_a]);
+        let leaf_b = add_node(st, 20, 20, leaf_style(20.0), None, &[]);
+        let mid_b = add_node(st, 21, 21, col_full(), None, &[leaf_b]);
+        let outer_b = add_node(st, 22, 22, col_full(), None, &[mid_b]);
+        let mut root_s = LayoutStyle::rune_base(FlexDirection::Column);
+        root_s.set_size(Size::new(length(root_w), length(500.0)));
+        root_s.set_justify_content(JustifyContent::FLEX_START);
+        let root = add_node(st, 1, 1, root_s, None, &[outer_a, outer_b]);
+        st.finish_flatten();
+        (root, outer_a, mid_a, leaf_a, outer_b, mid_b)
+    };
+    let ah = |st: &LayoutStore, s: SlotId| st.scratch.height_mono[s.0 as usize] & AUTO_HEIGHT_MASK;
+    let hm = |st: &LayoutStore, s: SlotId| st.scratch.height_mono[s.0 as usize] >> HEIGHT_MONO_SHIFT;
+    let target = |list: SlotId, vp: SlotId| ScrollCullTarget::new(list, vp, 0.0, 0.0, false, vec![]);
+
+    let mut st = LayoutStore::new();
+    let (root, outer_a, mid_a, _, outer_b, _) = build(&mut st, 200.0, false);
+    st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    let ok_bits = ah(&st, outer_a);
+    assert_ne!(ok_bits, 0);
+    assert_eq!(ah(&st, mid_a), ok_bits);
+    assert_eq!(ah(&st, outer_b), ok_bits);
+
+    // Persists across `clear_transient()` and root-width resize.
+    st.scratch.clear_transient();
+    assert_eq!(ah(&st, outer_a), ok_bits);
+    assert_eq!(ah(&st, mid_a), ok_bits);
+    let (root, outer_a, mid_a, leaf_a, outer_b, mid_b) = build(&mut st, 240.0, false);
+    st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    assert_eq!(ah(&st, outer_a), ok_bits);
+    assert_eq!(ah(&st, mid_a), ok_bits);
+
+    // `set_scroll_cull_targets` clears bits `0..6` on target + ancestor while preserving bits `6..8`.
+    st.scratch.height_mono[outer_a.0 as usize] |= 1 << HEIGHT_MONO_SHIFT;
+    st.scratch.height_mono[mid_a.0 as usize] |= 2 << HEIGHT_MONO_SHIFT;
+    st.set_scroll_cull_targets(vec![target(mid_a, mid_a)]);
+    assert_eq!(ah(&st, mid_a), 0);
+    assert_eq!(ah(&st, outer_a), 0);
+    assert_eq!(hm(&st, outer_a), 1);
+    assert_eq!(hm(&st, mid_a), 2);
+    assert_eq!(ah(&st, outer_b), ok_bits);
+
+    // Re-layout records ineligible bits while preserving `height_mono`; clearing targets resets them.
+    st.mark_all_dirty();
+    st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    assert_ne!(ah(&st, mid_a), 0);
+    assert_ne!(ah(&st, mid_a), ok_bits);
+    assert_eq!(hm(&st, outer_a), 1);
+    assert_eq!(hm(&st, mid_a), 2);
+
+    // Swapping targets invalidates both removed (`mid_a`) and incoming (`mid_b`) chains.
+    st.set_scroll_cull_targets(vec![target(mid_b, mid_b)]);
+    assert_eq!(ah(&st, mid_a), 0);
+    assert_eq!(ah(&st, outer_a), 0);
+    assert_eq!(ah(&st, mid_b), 0);
+    assert_eq!(ah(&st, outer_b), 0);
+    assert_eq!(hm(&st, outer_a), 1);
+    assert_eq!(hm(&st, mid_a), 2);
+
+    // `take_scroll_cull_targets` and `clear_scroll_cull_targets` (incl. `vp_slot`) clear bits `0..6`.
+    st.mark_all_dirty();
+    st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    assert_eq!(ah(&st, mid_a), ok_bits);
+    assert_eq!(st.take_scroll_cull_targets().len(), 1);
+    assert_eq!(ah(&st, mid_b), 0);
+    assert_eq!(ah(&st, outer_b), 0);
+    st.set_scroll_cull_targets(vec![target(mid_b, mid_a)]);
+    assert_eq!(ah(&st, mid_a), 0);
+    assert_eq!(ah(&st, outer_a), 0);
+    assert_eq!(hm(&st, outer_a), 1);
+    st.mark_all_dirty();
+    st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    st.clear_scroll_cull_targets();
+    assert_eq!(ah(&st, mid_a), 0);
+    assert_eq!(ah(&st, outer_a), 0);
+    assert_eq!(hm(&st, mid_a), 2);
+
+    // Style and child mutations clear all 8 packed bits on the mutated chain.
+    st.mark_all_dirty();
+    st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    assert_eq!(ah(&st, outer_a), ok_bits);
+    st.set_style_and_mark_ancestors(leaf_a, leaf_style(30.0), [mid_a, outer_a, root]);
+    assert_eq!(st.scratch.height_mono[mid_a.0 as usize], 0);
+    assert_eq!(st.scratch.height_mono[outer_a.0 as usize], 0);
+
+    st.mark_all_dirty();
+    st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    st.scratch.height_mono[outer_a.0 as usize] |= 1 << HEIGHT_MONO_SHIFT;
+    let (_, outer_a, mid_a, _, _, _) = build(&mut st, 240.0, true);
+    assert_eq!(st.scratch.height_mono[mid_a.0 as usize], 0);
+    assert_eq!(st.scratch.height_mono[outer_a.0 as usize], 0);
 }
