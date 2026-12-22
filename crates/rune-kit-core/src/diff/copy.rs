@@ -8,7 +8,7 @@ use super::state::CompactDiffKey;
 /// Inline-stored `(side, row_key)` cell identity for [`CopySide`]. Unused slots past `len` inside
 /// [`SmallVec`] are default-filled and never read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HoverCell(Side, CompactDiffKey);
+pub(super) struct HoverCell(Side, CompactDiffKey);
 
 impl Default for HoverCell {
     fn default() -> Self {

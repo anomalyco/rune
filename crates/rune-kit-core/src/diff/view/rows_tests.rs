@@ -356,9 +356,17 @@ fn hidden_plus_omits_label_while_staying_clickable_and_cursor_plus_keeps_label()
     assert_eq!(cursor_plus.label.as_deref(), Some("Comment on this line"));
 
     let hidden_plus = find_el(&rt, "df0.o1/gutter/plus");
-    assert_ne!(hidden_plus.role, "button");
+    // `bind_plus` calls `on_press`, which auto-promotes the default group role to `"button"`.
+    assert_eq!(hidden_plus.role, "button");
     assert!(hidden_plus.label.is_none());
     assert_eq!(hidden_plus.opacity, 0.0);
+    let hidden_node = rt
+        .core()
+        .tree
+        .iter_nodes()
+        .find(|n| n.path == hidden_plus.path)
+        .expect("hidden plus node");
+    assert!(hidden_node.a11y.hidden);
 
     let tree = rt.accessibility_json();
     let visible_a11y = a11y_find(a11y_find(&tree, "df0.n1").unwrap(), "plus").expect("cursor plus in a11y tree");
