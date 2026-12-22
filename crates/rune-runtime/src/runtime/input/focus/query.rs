@@ -27,15 +27,6 @@ use super::*;
         })
 }
 
-fn is_menu_modal_node_in(nodes: &[Node], i: usize) -> bool {
-    let Some(node) = nodes.get(i) else { return false };
-    let role = node.role();
-    if role == "menu" { return true; }
-    if matches!(role, "dialog" | "alertdialog" | "listbox") { return false; }
-    (i.saturating_add(1)..nodes.len())
-        .take_while(|&j| nodes[j].parent().is_some_and(|p| p >= i))
-        .any(|j| nodes[j].parent() == Some(i) && nodes[j].role() == "menu" && !nodes[j].handlers.get().is_some_and(|h| h.modal.is_some()))
-}
 /// Per host container, the last (topmost) mounted modal wins; returns `(host, modal)` pairs
 /// ordered outermost-first (ascending DFS pre-order index) so enclosing whole-window or outer-host
 /// modals take precedence over nested or occluded hosts.
@@ -187,11 +178,11 @@ pub(crate) fn is_modal_exempt_surface(n: &Node) -> bool {
     is_exiting: &impl Fn(usize) -> bool,
     is_unmounted: &impl Fn(usize) -> bool,
 ) -> Option<Box<[bool]>> {
-    if all.len() < 2 || !layers.iter().any(|l| is_menu_modal_node_in(nodes, l.index)) {
+    if all.len() < 2 || !layers.iter().any(|l| is_menu_modal_node(nodes, l.index)) {
         return None;
     }
     let non_menu: Vec<(usize, Option<usize>)> =
-        all.iter().copied().filter(|&(m, _)| !is_menu_modal_node_in(nodes, m)).collect();
+        all.iter().copied().filter(|&(m, _)| !is_menu_modal_node(nodes, m)).collect();
     if non_menu.is_empty() {
         return None;
     }
