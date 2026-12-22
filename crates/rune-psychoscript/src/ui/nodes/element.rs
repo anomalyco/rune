@@ -58,7 +58,7 @@ pub(crate) fn build(
             Base::Box(_, kind) => kind,
             Base::Text(_) | Base::Rich(_) => u8::MAX,
         };
-        let Frame { arena, attach, env } = frame;
+        let Frame { arena, attach, env, .. } = frame;
         // Decode `ui.rich` segments before any template colour recording begins.
         let (box_fn, text_content, rich) = match base {
             Base::Box(f, _) => (Some(f), None, None),

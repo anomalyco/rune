@@ -818,7 +818,7 @@ fn build_from(
     has_override: bool,
 ) -> Result<u64, String> {
     top(|frame| {
-        let Frame { arena, attach, env } = frame;
+        let Frame { arena, attach, env, .. } = frame;
         let slot = arena.alloc(el)?;
         let mut p = Props::new(env);
         {

@@ -308,27 +308,28 @@ pub(super) const MAX_CHILDREN: usize = 1_000_000;
 pub(super) const MAX_CHILD_NEST_DEPTH: usize = 32;
 
 /// Takes a rendered root result, keeping `null`/`undefined` distinct (`Ok(None)`) from an
-/// explicitly rendered empty fragment array (`Ok(Some(rune::el()))`).
+/// explicitly rendered empty fragment array (`Ok(Some((rune::el(), None)))`). Also returns any
+/// pending `scrollToIndex` target id owned directly by the returned root element.
 pub(crate) fn take_node_or_fragment_opt(
     ctx: &HostCtx<'_>,
     out: Val,
     what: &str,
-) -> Result<Option<El>, String> {
+) -> Result<Option<(El, Option<u64>)>, String> {
     if out.is_nullish() {
         return Ok(None);
     }
     if let Some(handle) = unwrap_handle(out) {
-        return top(|f| f.take(handle))
+        return top(|f| f.take_with_scroll_target(handle))
             .unwrap_or_else(|| Err("no render in progress".into()))
             .map(Some);
     }
     if ctx.is_array(out) {
-        let mut els = top(|f| take_children(ctx, out, f))
+        let (mut els, scroll_target) = top(|f| take_children_with_single_scroll_target(ctx, out, f))
             .unwrap_or_else(|| Err("no render in progress".into()))?;
         return Ok(Some(match els.len() {
-            0 => rune::el(),
-            1 => els.swap_remove(0),
-            _ => col().children(els),
+            0 => (rune::el(), None),
+            1 => (els.swap_remove(0), scroll_target),
+            _ => (col().children(els), None),
         }));
     }
     Err(not_a_node(what, ctx.type_name(out)))
@@ -342,8 +343,12 @@ fn not_a_node(what: &str, got: &str) -> String {
 
 /// Takes a rendered root or memo result: `null`/`undefined` becomes an empty element, a UI node
 /// handle is unwrapped, and a Fragment array yields empty / single unwrapped element / `col`.
-pub(crate) fn take_node_or_fragment(ctx: &HostCtx<'_>, out: Val, what: &str) -> Result<El, String> {
-    take_node_or_fragment_opt(ctx, out, what).map(|el| el.unwrap_or_else(rune::el))
+pub(crate) fn take_node_or_fragment(
+    ctx: &HostCtx<'_>,
+    out: Val,
+    what: &str,
+) -> Result<(El, Option<u64>), String> {
+    take_node_or_fragment_opt(ctx, out, what).map(|el| el.unwrap_or_else(|| (rune::el(), None)))
 }
 
 /// Takes elements from a children array (flattening nested arrays such as JSX Fragments);
@@ -358,6 +363,28 @@ pub(crate) fn take_children(
     let out: Vec<El> =
         Children::new(ctx, ChildSource::JsArray(arr), arena.all(), env, &mut failed).collect();
     failed.map_or(Ok(out), Err)
+}
+
+fn take_children_with_single_scroll_target(
+    ctx: &HostCtx<'_>,
+    arr: Val,
+    frame: &mut Frame,
+) -> Result<(Vec<El>, Option<u64>), String> {
+    let mut failed = None;
+    let Frame { arena, env, .. } = frame;
+    let mut iter = Children::new(ctx, ChildSource::JsArray(arr), arena.all(), env, &mut failed);
+    let out: Vec<El> = (&mut iter).collect();
+    let last_slot = iter.last_handle_slot;
+    drop(iter);
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    let scroll_target = if out.len() == 1 {
+        last_slot.and_then(|slot| arena.take_scroll_target(slot))
+    } else {
+        None
+    };
+    Ok((out, scroll_target))
 }
 
 /// Child sequence passed into [`build`] without forcing a temporary JS `Array` allocation.
@@ -385,6 +412,7 @@ pub(crate) struct Children<'a, 'ctx> {
     slots: Slots<'a>,
     env: &'a Env,
     failed: &'a mut Option<String>,
+    last_handle_slot: Option<usize>,
 }
 
 impl<'a, 'ctx> Children<'a, 'ctx> {
@@ -426,6 +454,7 @@ impl<'a, 'ctx> Children<'a, 'ctx> {
             slots,
             env,
             failed,
+            last_handle_slot: None,
         }
     }
 }
@@ -479,7 +508,10 @@ impl Iterator for Children<'_, '_> {
             }
             if let Some(handle) = unwrap_handle(item) {
                 match self.slots.slot(handle) {
-                    Ok(slot) if slot.is_some() => return slot.take(),
+                    Ok(slot) if slot.is_some() => {
+                        self.last_handle_slot = Slots::slot_index(handle);
+                        return slot.take();
+                    }
                     Ok(_) => {
                         *self.failed = Some("a node can only be placed once".into());
                         return None;
@@ -493,11 +525,13 @@ impl Iterator for Children<'_, '_> {
             if let Some(s) = self.ctx.with_str(item, text_from_str) {
                 let mut t = text(s);
                 t.set_color(self.env.text_color());
+                self.last_handle_slot = None;
                 return Some(t);
             }
             if let Some(n) = item.as_f64() {
                 let mut t = text(num_text(n));
                 t.set_color(self.env.text_color());
+                self.last_handle_slot = None;
                 return Some(t);
             }
             let what = props::with_value(self.ctx, item, props::name);

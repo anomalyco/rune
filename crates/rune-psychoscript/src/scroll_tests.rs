@@ -432,7 +432,7 @@ fn scroll_state_uses_siphash_reuses_pending_buffers_and_caps_scroll_to() {
     for i in 0..(super::SCROLL_TO_CAP + 16) {
         let key = format!("list-{i}");
         assert!(state.should_scroll_to(&key, i));
-        state.queue_scroll_to(key, format!("row-{i}"), i, false);
+        state.queue_scroll_to(key.clone(), key, format!("row-{i}"), i, false);
     }
     assert_eq!(state.last_scroll_to.len(), super::SCROLL_TO_CAP);
     assert_eq!(state.take_scroll_to().len(), super::SCROLL_TO_CAP + 16);
@@ -511,4 +511,230 @@ module.exports = {
     let seen = rt.state.query("seen", []).expect("seen");
     let got = seen.as_str().expect("seen string");
     assert!(got.ends_with("b:50,a:30,a:70"), "unexpected scroll order: {got}");
+}
+
+/// `ui.virtualList` with `scrollToIndex` scrolls even when the list is the root returned by
+/// `Script::surface`, `view.Memo`, `ui.each`, nested memos, single-element fragments,
+/// `Script::render_fn`, an outer `virtualList`'s `renderRow`, or an inline (`scrollY: false`)
+/// list inside `view.Memo`, without mis-rekeying an inner list wrapped in a same-keyed container.
+#[test]
+fn scroll_to_index_survives_memo_wrapper_key_replacement() {
+    let src = r#"
+import * as ui from "@rune/ui";
+let y = 0;
+const mkList = (extra) => ui.virtualList({
+    key: "list",
+    w: 100,
+    h: 100,
+    count: 100,
+    estimatedRowHeight: 20,
+    scrollToIndex: 50,
+    onScroll(e) { y = e.y; },
+    renderRow() { return ui.box({ w: 100, h: 20 }); },
+    ...(extra || {}),
+});
+export const nested = () => <col key="root">{mkList()}</col>;
+export const surfaceRoot = () => mkList();
+export const memoRoot = view => <col key="root">{view.Memo("memo", 1, () => mkList())}</col>;
+export const eachRoot = () => <col key="root">{ui.each(["a"], x => x, () => 1, () => mkList())}</col>;
+export const nestedMemoRoot = view => view.Memo("inner", 1, () => mkList());
+export const fragSurfaceRoot = () => <>{mkList()}</>;
+export const fragMemoRoot = view => <col key="root">{view.Memo("frag-memo", 1, () => <>{mkList()}</>)}</col>;
+export const rowListRoot = () => ui.virtualList({
+    key: "outer",
+    w: 100,
+    h: 100,
+    count: 1,
+    estimatedRowHeight: 100,
+    renderRow() { return mkList(); },
+});
+export const inlineMemoRoot = view => (
+    <col key="vp" w={100} h={100} scrollY={true} onScroll={e => { y = e.y; }}>
+        {view.Memo("inline-memo", 1, () => ui.virtualList({
+            key: "list",
+            scrollY: false,
+            w: 100,
+            count: 100,
+            estimatedRowHeight: 20,
+            scrollToIndex: 50,
+            renderRow() { return ui.box({ w: 100, h: 20 }); },
+        }))}
+    </col>
+);
+export const sameKeyWrapper = view => (
+    <col key="root">
+        {view.Memo("same-key-memo", 1, () => (
+            <col key="list" w={100} h={100}>
+                {mkList()}
+            </col>
+        ))}
+    </col>
+);
+export const offset = () => y;
+"#;
+
+    for surface in [
+        "nested",
+        "surfaceRoot",
+        "memoRoot",
+        "eachRoot",
+        "nestedMemoRoot",
+        "fragSurfaceRoot",
+        "fragMemoRoot",
+        "rowListRoot",
+        "inlineMemoRoot",
+        "sameKeyWrapper",
+    ] {
+        let script = Script::new("scroll_to_root", Sources::new().with("init.tsx", src));
+        assert!(script.error().is_none(), "{surface}: {:?}", script.error());
+        let mut rt = Runtime::new(
+            (script, surface),
+            |s: &(Script, &'static str), cx: &mut Cx<_>| s.0.surface(cx, s.1),
+            (100.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.poll = Some(|s, now, tx| s.0.poll(now, tx));
+        for _ in 0..10 {
+            rt.frame(0.016);
+        }
+        assert!(
+            rt.state.0.log().is_empty(),
+            "{surface}: unexpected logs: {:?}",
+            rt.state.0.log()
+        );
+        let y = rt
+            .state
+            .0
+            .query("offset", [])
+            .expect("offset")
+            .as_f64()
+            .expect("f64");
+        assert!(
+            (y - 920.0).abs() < 1e-2,
+            "{surface}: expected y ~= 920, got {y}"
+        );
+    }
+
+    // Also cover `Script::render_fn` returning a root `ui.virtualList`.
+    let script = Script::new("scroll_to_render_fn", Sources::new().with("init.tsx", src));
+    assert!(script.error().is_none(), "{:?}", script.error());
+    let panel = {
+        let module = script.module().expect("module");
+        script
+            .with_ctx(move |ctx| module.get_fn(ctx, "surfaceRoot"))
+            .flatten()
+            .expect("surfaceRoot fn")
+    };
+    let mut rt = Runtime::new(
+        (script, panel),
+        |s: &(Script, crate::JsFn), cx: &mut Cx<_>| {
+            s.0.render_fn::<(Script, crate::JsFn)>("panel", 1, cx.system_dark(), &s.1, &[])
+                .expect("render_fn")
+                .expect("element")
+        },
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(|s, now, tx| s.0.poll(now, tx));
+    for _ in 0..10 {
+        rt.frame(0.016);
+    }
+    assert!(rt.state.0.log().is_empty(), "{:?}", rt.state.0.log());
+    let y = rt
+        .state
+        .0
+        .query("offset", [])
+        .expect("offset")
+        .as_f64()
+        .expect("f64");
+    assert!((y - 920.0).abs() < 1e-2, "render_fn: expected y ~= 920, got {y}");
+}
+
+/// Sibling `ui.each` root lists sharing a user `key` scroll independently, and changing/clearing
+/// `scrollToIndex` updates without re-scrolling on unchanged rebuilds.
+#[test]
+fn scroll_to_index_scopes_sibling_each_lists_and_deduplicates_updates() {
+    let src = r#"
+import * as ui from "@rune/ui";
+const offsets = { a: 0, b: 0 };
+let targetA = 50;
+let ver = 1;
+export const render = () => (
+    <col key="root" w={100} h={200}>
+        {ui.each(["a", "b"], x => x, () => ver, (id) => ui.virtualList({
+            key: "list",
+            w: 100,
+            h: 100,
+            count: 100,
+            estimatedRowHeight: 20,
+            scrollToIndex: id === "a" ? targetA : 50,
+            onScroll(e) { offsets[id] = e.y; },
+            renderRow() { return ui.box({ w: 100, h: 20 }); },
+        }))}
+    </col>
+);
+export const setTargetA = (v) => { targetA = v; ver += 1; };
+export const bump = () => { ver += 1; };
+export const state = () => offsets;
+"#;
+    let script = Script::new("scroll_to_siblings", Sources::new().with("init.tsx", src));
+    assert!(script.error().is_none(), "{:?}", script.error());
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (100.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    for _ in 0..10 {
+        rt.frame(0.016);
+    }
+    let s0 = rt.state.query("state", []).expect("state");
+    assert!((s0.get("a").as_f64().unwrap() - 920.0).abs() < 1e-2, "s0={s0:?}");
+    assert!((s0.get("b").as_f64().unwrap() - 920.0).abs() < 1e-2, "s0={s0:?}");
+
+    // Move targetA to 80 -> list A scrolls down, list B stays put.
+    rt.update(|s, _| {
+        s.call("setTargetA", [Data::from(80)]).expect("setTargetA");
+    });
+    for _ in 0..10 {
+        rt.frame(0.016);
+    }
+    let s1 = rt.state.query("state", []).expect("state");
+    assert!((s1.get("a").as_f64().unwrap() - 1520.0).abs() < 1e-2, "s1={s1:?}");
+    assert!((s1.get("b").as_f64().unwrap() - 920.0).abs() < 1e-2, "s1={s1:?}");
+
+    // User scrolls list A back to top; an unrelated rebuild with the same targetA=80 must not
+    // force it back down.
+    let list_a_key = format!("{}render:each:0:a", rt.state.memo_prefix());
+    rt.update(|_, tx| {
+        tx.scroll_to_y(list_a_key, 0.0);
+    });
+    for _ in 0..6 {
+        rt.frame(0.016);
+    }
+    rt.update(|s, _| {
+        s.call("bump", []).expect("bump");
+    });
+    for _ in 0..6 {
+        rt.frame(0.016);
+    }
+    let s2 = rt.state.query("state", []).expect("state");
+    assert!((s2.get("a").as_f64().unwrap() - 0.0).abs() < 1e-2, "s2={s2:?}");
+
+    // Clearing targetA to null then setting back to 50 scrolls list A again.
+    rt.update(|s, _| {
+        s.call("setTargetA", [Data::Nil]).expect("clear");
+    });
+    for _ in 0..6 {
+        rt.frame(0.016);
+    }
+    rt.update(|s, _| {
+        s.call("setTargetA", [Data::from(50)]).expect("re-set");
+    });
+    for _ in 0..10 {
+        rt.frame(0.016);
+    }
+    let s3 = rt.state.query("state", []).expect("state");
+    assert!((s3.get("a").as_f64().unwrap() - 920.0).abs() < 1e-2, "s3={s3:?}");
 }

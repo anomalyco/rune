@@ -34,6 +34,8 @@ pub(crate) struct PendingScroll {
 
 /// A pending `virtualList` `scrollToIndex` instruction applied on the next `Script::poll`.
 pub(crate) struct PendingScrollTo {
+    pub(crate) id: u64,
+    pub(crate) track_key: String,
     pub(crate) list_key: String,
     pub(crate) row_key: String,
     pub(crate) inline: bool,
@@ -45,6 +47,7 @@ pub(crate) struct ScrollState {
     pending: HashMap<Box<str>, PendingScroll>,
     order: VecDeque<Box<str>>,
     seq: u64,
+    scroll_to_seq: u64,
     last_scroll_to: HashMap<String, usize>,
     pending_scroll_to: Vec<PendingScrollTo>,
 }
@@ -55,6 +58,7 @@ impl ScrollState {
         self.pending.clear();
         self.order.clear();
         self.seq = 0;
+        self.scroll_to_seq = 0;
         self.last_scroll_to.clear();
         self.pending_scroll_to.clear();
     }
@@ -143,6 +147,7 @@ impl ScrollState {
         }
         for p in &self.pending_scroll_to {
             bytes = bytes
+                .saturating_add(p.track_key.capacity())
                 .saturating_add(p.list_key.capacity())
                 .saturating_add(p.row_key.capacity());
         }
@@ -230,19 +235,20 @@ impl ScrollState {
         self.last.insert(path, (snap, self.seq));
     }
 
-    pub(crate) fn should_scroll_to(&self, list_key: &str, idx: usize) -> bool {
-        self.last_scroll_to.get(list_key).copied() != Some(idx)
+    pub(crate) fn should_scroll_to(&self, track_key: &str, idx: usize) -> bool {
+        self.last_scroll_to.get(track_key).copied() != Some(idx)
     }
 
     pub(crate) fn queue_scroll_to(
         &mut self,
+        track_key: String,
         list_key: String,
         row_key: String,
         idx: usize,
         inline: bool,
-    ) {
-        // A list scrolled again updates its index in place; only a new list clones its key.
-        if let Some(last) = self.last_scroll_to.get_mut(list_key.as_str()) {
+    ) -> u64 {
+        // A list scrolled again updates its index in place; only a new list clones its track key.
+        if let Some(last) = self.last_scroll_to.get_mut(track_key.as_str()) {
             *last = idx;
         } else {
             if self.last_scroll_to.len() >= SCROLL_TO_CAP
@@ -250,18 +256,34 @@ impl ScrollState {
             {
                 self.last_scroll_to.remove(&first);
             }
-            self.last_scroll_to.insert(list_key.clone(), idx);
+            self.last_scroll_to.insert(track_key.clone(), idx);
         }
-        self.pending_scroll_to.retain(|p| p.list_key != list_key);
+        self.scroll_to_seq = self.scroll_to_seq.wrapping_add(1);
+        let id = self.scroll_to_seq;
+        self.pending_scroll_to.retain(|p| p.track_key != track_key);
         self.pending_scroll_to.push(PendingScrollTo {
+            id,
+            track_key,
             list_key,
             row_key,
             inline,
         });
+        id
     }
 
-    pub(crate) fn clear_scroll_to(&mut self, list_key: &str) {
-        self.last_scroll_to.remove(list_key);
+    pub(crate) fn rekey_scroll_to(&mut self, id: u64, new_key: &str) {
+        if let Some(target) = self.pending_scroll_to.iter_mut().find(|p| p.id == id) {
+            target.list_key.clear();
+            target.list_key.push_str(new_key);
+        }
+    }
+
+    pub(crate) fn clear_scroll_to(&mut self, track_key: &str) {
+        if self.last_scroll_to.is_empty() && self.pending_scroll_to.is_empty() {
+            return;
+        }
+        self.last_scroll_to.remove(track_key);
+        self.pending_scroll_to.retain(|p| p.track_key != track_key);
     }
 
     pub(crate) fn take_scroll_to(&mut self) -> Vec<PendingScrollTo> {

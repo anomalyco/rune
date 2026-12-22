@@ -139,12 +139,16 @@ pub(crate) struct Env {
 pub(crate) struct Arena {
     slots: Vec<Option<El>>,
     generation: u64,
+    /// `(slot_index, scroll_to_id)` for elements owning a newly queued `scrollToIndex`.
+    scroll_targets: Vec<(usize, u64)>,
 }
 
 pub(crate) struct Frame {
     pub(crate) arena: Arena,
     pub(crate) attach: &'static Attach,
     pub(crate) env: Rc<Env>,
+    /// Active enclosing memo key (`view.Memo` / `ui.each`) while its build closure runs.
+    pub(crate) memo_scope: Option<view::MemoKeyBuf>,
 }
 
 rune_core::tls::thread_local! {
@@ -220,13 +224,42 @@ pub(crate) fn with_frame<R>(attach: &'static Attach, env: Rc<Env>, f: impl FnOnc
     let slots = POOL.with_borrow_mut(Vec::pop).unwrap_or_default();
     FRAMES.with_borrow_mut(|f| {
         f.push(Frame {
-            arena: Arena { slots, generation },
+            arena: Arena {
+                slots,
+                generation,
+                scroll_targets: Vec::new(),
+            },
             attach,
             env,
+            memo_scope: None,
         })
     });
     let _pop = Pop;
     f()
+}
+
+pub(crate) fn with_memo_scope<R>(scope: &str, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<view::MemoKeyBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            top(|frame| frame.memo_scope = prev);
+        }
+    }
+    let mut next = view::MemoKeyBuf::new();
+    next.push_str(scope);
+    let prev = top(|frame| frame.memo_scope.replace(next)).flatten();
+    let _restore = Restore(prev);
+    f()
+}
+
+pub(crate) fn rekey_memo_el(el: El, scroll_target: Option<u64>, new_key: &str) -> El {
+    if let Some(id) = scroll_target
+        && let Some(script) = top(|f| f.env.script.upgrade()).flatten()
+    {
+        script.rekey_scroll_to(id, new_key);
+    }
+    el.key(new_key)
 }
 
 pub(crate) fn top<R>(f: impl FnOnce(&mut Frame) -> R) -> Option<R> {
@@ -234,19 +267,37 @@ pub(crate) fn top<R>(f: impl FnOnce(&mut Frame) -> R) -> Option<R> {
 }
 
 impl Frame {
-    pub(crate) fn put(&mut self, el: El) -> Result<u64, String> {
-        self.arena.put(el)
+    pub(crate) fn put_with_scroll_target(
+        &mut self,
+        el: El,
+        scroll_target: Option<u64>,
+    ) -> Result<u64, String> {
+        let slot = self.arena.alloc(el)?;
+        if let Some(id) = scroll_target {
+            self.arena.scroll_targets.push((slot, id));
+        }
+        Ok(self.arena.handle(slot))
     }
 
     pub(crate) fn take(&mut self, handle: u64) -> Result<El, String> {
         self.arena.take(handle)
     }
+
+    pub(crate) fn take_with_scroll_target(&mut self, handle: u64) -> Result<(El, Option<u64>), String> {
+        let el = self.arena.take(handle)?;
+        let slot = ((handle & SLOT_MASK) - 1) as usize;
+        let scroll_target = self.arena.take_scroll_target(slot);
+        Ok((el, scroll_target))
+    }
 }
 
 impl Arena {
-    pub(crate) fn put(&mut self, el: El) -> Result<u64, String> {
-        let slot = self.alloc(el)?;
-        Ok(self.handle(slot))
+    pub(crate) fn take_scroll_target(&mut self, slot: usize) -> Option<u64> {
+        if self.scroll_targets.is_empty() {
+            return None;
+        }
+        let pos = self.scroll_targets.iter().position(|&(s, _)| s == slot)?;
+        Some(self.scroll_targets.swap_remove(pos).1)
     }
 
     pub(crate) fn alloc(&mut self, el: El) -> Result<usize, String> {
@@ -299,6 +350,11 @@ pub(crate) struct Slots<'a> {
 }
 
 impl Slots<'_> {
+    #[inline]
+    pub(crate) fn slot_index(handle: u64) -> Option<usize> {
+        (handle & SLOT_MASK).checked_sub(1).map(|i| i as usize)
+    }
+
     pub(crate) fn slot(&mut self, handle: u64) -> Result<&mut Option<El>, String> {
         if (handle >> SLOT_BITS) != self.generation {
             return Err(
