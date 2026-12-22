@@ -659,3 +659,284 @@ fn uniform_and_switch_streams_reject_every_byte_truncation() {
         }
     }
 }
+
+struct TestBitWriter {
+    out: Vec<u8>,
+    acc: u64,
+    cnt: u32,
+}
+
+impl TestBitWriter {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            acc: 0,
+            cnt: 0,
+        }
+    }
+
+    fn put(&mut self, val: u64, n: u32) {
+        assert!(n <= 24);
+        self.acc |= val << self.cnt;
+        self.cnt += n;
+        while self.cnt >= 8 {
+            self.out.push((self.acc & 0xFF) as u8);
+            self.acc >>= 8;
+            self.cnt -= 8;
+        }
+    }
+
+    fn put_simple_tree(&mut self, alphabet_bits: u32, syms: &[u16]) {
+        self.put(1, 2); // HSKIP = 1 (simple prefix code)
+        self.put((syms.len() - 1) as u64, 2);
+        for &sym in syms {
+            self.put(u64::from(sym), alphabet_bits);
+        }
+        if syms.len() == 4 {
+            self.put(0, 1); // balanced 2-bit tree-select shape
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.cnt > 0 {
+            self.out.push((self.acc & 0xFF) as u8);
+        }
+        self.out
+    }
+}
+
+fn cmd_for_insert_only(len: usize) -> (u16, u32, u32) {
+    const BANDS: &[(usize, u32, u16)] = &[
+        (1, 0, 1),
+        (2, 0, 2),
+        (3, 0, 3),
+        (4, 0, 4),
+        (5, 0, 5),
+        (6, 1, 6),
+        (8, 1, 7),
+        (10, 2, 8),
+        (14, 2, 9),
+        (18, 3, 10),
+        (26, 3, 11),
+        (34, 4, 12),
+    ];
+    for &(base, extra, idx) in BANDS {
+        if len >= base && len < base + (1usize << extra) {
+            let cmd = if idx < 8 {
+                idx << 3
+            } else {
+                (4 << 6) | ((idx - 8) << 3)
+            };
+            return (cmd, extra, (len - base) as u32);
+        }
+    }
+    panic!("unsupported literal-only insert length {len}");
+}
+
+/// Encodes a single-meta-block compressed RFC 7932 stream using two balanced 4-symbol literal
+/// trees selected by `mask` under literal context `mode` (`0..=3`) for `len` in `1..=37`.
+fn encode_two_tree_context(
+    mode: u8,
+    mask: u64,
+    trees: [[u8; 4]; 2],
+    raw_codes: u128,
+    len: usize,
+) -> Vec<u8> {
+    let mut bw = TestBitWriter::new();
+    bw.put(0, 1); // WBITS = 16
+    bw.put(1, 1); // ISLAST = 1
+    bw.put(0, 1); // ISLASTEMPTY = 0
+    bw.put(0, 2); // MNIBBLES = 4
+    bw.put((len - 1) as u64, 16);
+    bw.put(0, 3); // NBLTYPESL = NBLTYPESI = NBLTYPESD = 1
+    bw.put(0, 6); // NPOSTFIX = NDIRECT = 0
+    bw.put(u64::from(mode), 2);
+    bw.put(1, 1); // NTREESL = 2 (VarLenUint8 = 1)
+    bw.put(0, 3);
+    bw.put(0, 1); // RLEMAX = 0
+    bw.put_simple_tree(1, &[0, 1]);
+    for ctx in 0..64u32 {
+        bw.put((mask >> ctx) & 1, 1);
+    }
+    bw.put(0, 1); // IMTF = 0
+    bw.put(0, 1); // NTREESD = 1
+    for tree in trees {
+        bw.put_simple_tree(8, &tree.map(u16::from));
+    }
+    let (cmd, extra_bits, extra_val) = cmd_for_insert_only(len);
+    bw.put_simple_tree(10, &[cmd]);
+    bw.put_simple_tree(6, &[0]);
+    if extra_bits > 0 {
+        bw.put(u64::from(extra_val), extra_bits);
+    }
+    for i in 0..len {
+        bw.put(((raw_codes >> (2 * i)) & 3) as u64, 2);
+    }
+    bw.finish()
+}
+
+/// Two-tree `SIGNED` context-mapped streams whose trees carry code lengths 1..=14 plus two 15-bit
+/// codes, exercising consecutive 15+15+15 = 45-bit triples, an 8/9/14-bit subtable triple, and
+/// lengths 15..=18 across multiple 64-bit `BitReader::refill` boundaries.
+const DEEP_CONTEXT_15BIT_15: &[u8] = &[
+    0xc2, 0x01, 0x00, 0xc0, 0xa1, 0x04, 0x18, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xaa, 0x22,
+    0xaa, 0xaa, 0x42, 0x62, 0x51, 0xf3, 0xc8, 0xea, 0xd9, 0xfb, 0xa7, 0xaa, 0x88, 0xaa, 0xaa, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90, 0x58, 0xd4, 0x3c, 0xb2, 0x7a, 0xf6, 0xfe, 0x03,
+    0xa1, 0x00, 0xfa, 0xff, 0xfd, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xdf, 0xff, 0xff, 0xff, 0xf7,
+    0xff, 0xff, 0xff, 0xfd, 0xfd, 0xfb, 0xff, 0xfe, 0x7f, 0xff, 0xff, 0xff, 0x1f,
+];
+const DEEP_CONTEXT_15BIT_16: &[u8] = &[
+    0xe2, 0x01, 0x00, 0xc0, 0xa1, 0x04, 0x18, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xaa, 0x22,
+    0xaa, 0xaa, 0x42, 0x62, 0x51, 0xf3, 0xc8, 0xea, 0xd9, 0xfb, 0xa7, 0xaa, 0x88, 0xaa, 0xaa, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90, 0x58, 0xd4, 0x3c, 0xb2, 0x7a, 0xf6, 0xfe, 0x03,
+    0xa1, 0x00, 0xfc, 0xff, 0xfd, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xdf, 0xff, 0xff, 0xff, 0xf7,
+    0xff, 0xff, 0xff, 0xfd, 0xfd, 0xfb, 0xff, 0xfe, 0x7f, 0xff, 0xff, 0xff, 0xdf, 0xff, 0x1f,
+];
+const DEEP_CONTEXT_15BIT_17: &[u8] = &[
+    0x02, 0x02, 0x00, 0xc0, 0xa1, 0x04, 0x18, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xaa, 0x22,
+    0xaa, 0xaa, 0x42, 0x62, 0x51, 0xf3, 0xc8, 0xea, 0xd9, 0xfb, 0xa7, 0xaa, 0x88, 0xaa, 0xaa, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90, 0x58, 0xd4, 0x3c, 0xb2, 0x7a, 0xf6, 0xfe, 0x03,
+    0xa1, 0x00, 0xfe, 0xff, 0xfd, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xdf, 0xff, 0xff, 0xff, 0xf7,
+    0xff, 0xff, 0xff, 0xfd, 0xfd, 0xfb, 0xff, 0xfe, 0x7f, 0xff, 0xff, 0xff, 0xdf, 0xff, 0xff, 0xff,
+    0x07,
+];
+const DEEP_CONTEXT_15BIT_18: &[u8] = &[
+    0x22, 0x02, 0x00, 0xc0, 0xa1, 0x04, 0x18, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xaa, 0x22,
+    0xaa, 0xaa, 0x42, 0x62, 0x51, 0xf3, 0xc8, 0xea, 0xd9, 0xfb, 0xa7, 0xaa, 0x88, 0xaa, 0xaa, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90, 0x58, 0xd4, 0x3c, 0xb2, 0x7a, 0xf6, 0xfe, 0x03,
+    0xa2, 0x00, 0xf0, 0xff, 0xfb, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xbf, 0xff, 0xff, 0xff, 0xef,
+    0xff, 0xff, 0xff, 0xfb, 0xfb, 0xf7, 0xff, 0xfd, 0xff, 0xfe, 0xff, 0xff, 0xbf, 0xff, 0xff, 0xff,
+    0xef, 0xff, 0x0f,
+];
+const DEEP_CONTEXT_15BIT_EXPECTED: [u8; 18] = [
+    14, 31, 30, 15, 14, 31, 30, 15, 14, 23, 24, 13, 14, 31, 30, 15, 14, 31,
+];
+
+/// Two-tree `LSB6` stream mixing a 1-symbol 0-bit tree (`'A'`) with a 2-symbol tree (`{'B', 'C'}`).
+const ZERO_BIT_MIXED_CTX: &[u8] = &[
+    0x62, 0x02, 0x00, 0x00, 0xa1, 0x54, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x25, 0x82, 0x4a,
+    0x68, 0x28, 0x20, 0x0a, 0x40, 0xda, 0x36,
+];
+
+/// 4-byte truncated compressed meta-block header declaring the maximum `MLEN = 16 MiB`.
+const HUGE_MLEN_TRUNCATED: &[u8] = &[0xf2, 0xff, 0xff, 0x1f];
+
+#[test]
+fn context_mapped_literal_runs_all_modes_lengths_1_to_37_and_prefix_isolation() {
+    const TREES: [[u8; 4]; 2] = [[1, 32, 48, 97], [33, 65, 129, 240]];
+    const MASK: u64 = 0x9669_A55A_3CC3_5AA5;
+    const RAW_CODES: u128 = 0x015a_b8b2_1697_87c6_b202;
+    const CASES: [(u8, [u8; 37]); 4] = [
+        (0, [
+            65, 1, 1, 1, 32, 1, 97, 65, 32, 48, 33, 240, 240, 129, 1, 32, 97, 129, 48, 65, 32, 48,
+            129, 1, 32, 1, 97, 65, 1, 32, 97, 65, 32, 32, 48, 129, 48,
+        ]),
+        (1, [
+            65, 33, 1, 33, 32, 1, 240, 65, 65, 129, 1, 240, 240, 129, 1, 65, 240, 129, 48, 65, 65,
+            129, 48, 33, 32, 1, 240, 65, 33, 32, 97, 32, 32, 32, 48, 129, 48,
+        ]),
+        (2, [
+            65, 33, 33, 1, 32, 1, 240, 65, 32, 48, 1, 240, 240, 129, 1, 65, 240, 129, 48, 32, 32,
+            48, 48, 1, 65, 33, 240, 32, 1, 65, 240, 65, 32, 32, 48, 48, 48,
+        ]),
+        (3, [
+            65, 1, 33, 33, 32, 1, 97, 32, 32, 48, 1, 97, 97, 129, 33, 32, 97, 129, 129, 65, 65,
+            129, 129, 33, 32, 1, 97, 32, 1, 32, 240, 32, 65, 65, 129, 129, 129,
+        ]),
+    ];
+    for (mode, expected) in CASES {
+        for len in 1..=37 {
+            let stream = encode_two_tree_context(mode, MASK, TREES, RAW_CODES, len);
+            assert_eq!(
+                decompress(&stream).unwrap(),
+                &expected[..len],
+                "mode {mode} len {len}"
+            );
+            // Prefix `0x20, 0x20` flips byte-0 tree selection in all four modes if leaked.
+            let mut out = vec![0x20, 0x20];
+            assert_eq!(decompress_into(&stream, &mut out, 64), Ok(stream.len()));
+            assert_eq!(&out[..2], &[0x20, 0x20]);
+            assert_eq!(&out[2..], &expected[..len], "prefixed mode {mode} len {len}");
+        }
+    }
+
+    assert_eq!(decompress(ZERO_BIT_MIXED_CTX).unwrap(), b"ABACBACCBACCBACCBACC");
+    let mut mixed = vec![0x01];
+    assert_eq!(
+        decompress_into(ZERO_BIT_MIXED_CTX, &mut mixed, 64),
+        Ok(ZERO_BIT_MIXED_CTX.len())
+    );
+    assert_eq!(mixed, b"\x01ABACBACCBACCBACCBACC");
+    for cut in 0..ZERO_BIT_MIXED_CTX.len() {
+        assert_eq!(decompress(&ZERO_BIT_MIXED_CTX[..cut]), Err(BrotliError::UnexpectedEof));
+    }
+}
+
+#[test]
+fn deep_15bit_context_literals_refill_and_mid_triple_eof() {
+    for (stream, len) in [
+        (DEEP_CONTEXT_15BIT_15, 15usize),
+        (DEEP_CONTEXT_15BIT_16, 16),
+        (DEEP_CONTEXT_15BIT_17, 17),
+        (DEEP_CONTEXT_15BIT_18, 18),
+    ] {
+        assert_eq!(decompress(stream).unwrap(), &DEEP_CONTEXT_15BIT_EXPECTED[..len]);
+        // `0x01, 0x01` maps to SIGNED context 9 (tree 1) instead of context 0 (tree 0) if leaked.
+        let mut prefixed = vec![0x01, 0x01];
+        assert_eq!(decompress_into(stream, &mut prefixed, 64), Ok(stream.len()));
+        assert_eq!(&prefixed[..2], &[0x01, 0x01]);
+        assert_eq!(&prefixed[2..], &DEEP_CONTEXT_15BIT_EXPECTED[..len]);
+    }
+
+    const PARTIAL_AT_CUT_53: [usize; 30] = [
+        1, 1, 2, 2, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 10, 11, 11, 12, 12, 13, 14, 14, 15, 15, 16,
+        16, 17, 17,
+    ];
+    for cut in 0..DEEP_CONTEXT_15BIT_18.len() {
+        let mut out = vec![0x01, 0x01];
+        assert_eq!(
+            decompress_into(&DEEP_CONTEXT_15BIT_18[..cut], &mut out, 64),
+            Err(BrotliError::UnexpectedEof),
+            "cut {cut}"
+        );
+        let want_emitted = if cut < 53 { 0 } else { PARTIAL_AT_CUT_53[cut - 53] };
+        assert_eq!(&out[..2], &[0x01, 0x01]);
+        assert_eq!(
+            &out[2..],
+            &DEEP_CONTEXT_15BIT_EXPECTED[..want_emitted],
+            "partial output mismatch at cut {cut}"
+        );
+    }
+}
+
+#[test]
+fn huge_mlen_tiny_input_rejects_limit_and_bounds_prereservation() {
+    assert_eq!(
+        decompress_limit(HUGE_MLEN_TRUNCATED, 64 * 1024),
+        Err(BrotliError::OutputLimitExceeded {
+            needed: Some(16 * 1024 * 1024),
+        })
+    );
+
+    let mut out = Vec::new();
+    assert_eq!(
+        decompress_into(HUGE_MLEN_TRUNCATED, &mut out, usize::MAX),
+        Err(BrotliError::UnexpectedEof)
+    );
+    assert!(out.is_empty());
+    assert!(out.capacity() <= 8_192, "unexpected capacity {}", out.capacity());
+
+    let mut prefixed = vec![0xAAu8; 65_536];
+    prefixed.shrink_to_fit();
+    let cap_before = prefixed.capacity();
+    assert_eq!(
+        decompress_into(HUGE_MLEN_TRUNCATED, &mut prefixed, usize::MAX),
+        Err(BrotliError::UnexpectedEof)
+    );
+    assert_eq!(prefixed.len(), 65_536);
+    assert!(
+        prefixed.capacity() <= cap_before + 8_192,
+        "unexpected prefixed capacity {} (before {cap_before})",
+        prefixed.capacity()
+    );
+}

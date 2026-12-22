@@ -81,6 +81,15 @@ pub fn decompress_into(
             }
             MetaBlockKind::Compressed { len } => {
                 let target_len = check_output_limit(out.len(), len, max_output_bytes)?;
+                // Pre-reserve a bounded estimate so typical meta-blocks avoid repeated doubling
+                // without trusting an arbitrary 16 MiB header on tiny input; cap at
+                // `out.len() + hint` so a large pre-existing `out` capacity cannot amplify the
+                // speculative reservation before the meta-block header is decoded.
+                let remaining_approx = input.len().saturating_sub((bits.bit_pos() >> 3) as usize);
+                let hint = len
+                    .min(remaining_approx.saturating_mul(4).max(4_096))
+                    .min(target_len.saturating_sub(out.len()));
+                ensure_capacity(out, hint, out.len() + hint)?;
                 decode_compressed_metablock(
                     &mut bits,
                     out,
@@ -474,18 +483,17 @@ fn decode_compressed_metablock(
                     // Reload `p1`/`p2` from `out` so a preceding uniform run or copy preserves the
                     // exact RFC 7932 literal context without reading before `out_base`.
                     let emitted = out.len() - out_base;
-                    let mut p1 = if emitted >= 1 { out[out.len() - 1] } else { 0 };
-                    let mut p2 = if emitted >= 2 { out[out.len() - 2] } else { 0 };
-                    for _ in 0..run {
-                        let ctx =
-                            usize::from(ctx_lut[usize::from(p1)] | ctx_lut[usize::from(p2) | 256]);
-                        let tree_idx =
-                            usize::from(lit_cmap_block[ctx & (LITERAL_CONTEXT_SIZE - 1)]);
-                        let lit = lit_trees.decode(tree_idx, bits)? as u8;
-                        out.push(lit);
-                        p2 = p1;
-                        p1 = lit;
-                    }
+                    let p1 = if emitted >= 1 { out[out.len() - 1] } else { 0 };
+                    let p2 = if emitted >= 2 { out[out.len() - 2] } else { 0 };
+                    lit_trees.decode_context_literals(
+                        run,
+                        ctx_lut,
+                        lit_cmap_block,
+                        p1,
+                        p2,
+                        bits,
+                        out,
+                    )?;
                 }
                 lit_remaining -= run;
             }
