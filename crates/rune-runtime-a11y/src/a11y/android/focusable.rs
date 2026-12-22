@@ -20,11 +20,20 @@
     allow(dead_code)
 )]
 
+mod delta;
 #[doc(hidden)] pub mod index;
+mod ordinal;
+mod patch;
+mod scan;
 
 use rune_a11y::{ActionRequest, Node, NodeId, Role, SharedA11yTree};
 #[cfg(any(test, feature = "test-helpers"))]
-use rune_a11y::{A11yTree, NoopChangeHandler, TreeUpdate};
+use rune_a11y::{A11yTree, TreeUpdate};
+
+pub(crate) use delta::AndroidDelta;
+#[cfg(any(all(feature = "accessibility", target_os = "android"), test))]
+pub(crate) use delta::TeeChangeHandler;
+use index::{CachedNode, IndexScratch, IndexStats};
 
 use super::semantics::{
     ActivePane, AndroidNodeSemantics, CustomActionIdMap, FOCUS_ACCESSIBILITY, FOCUS_INPUT,
@@ -57,6 +66,15 @@ impl AndroidNodeProps {
             flags |= FLAG_HEADING;
         }
         flags
+    }
+
+    #[cfg_attr(not(any(test, feature = "test-helpers")), allow(dead_code))]
+    #[inline]
+    pub(super) const fn from_flags(flags: i32) -> Self {
+        Self {
+            screen_reader_focusable: (flags & FLAG_SCREEN_READER_FOCUSABLE) != 0,
+            heading: (flags & FLAG_HEADING) != 0,
+        }
     }
 }
 
@@ -176,26 +194,85 @@ struct IndexedNode {
 #[doc(hidden)] pub struct AndroidTreeIndex {
     shared: Option<SharedA11yTree>,
     dirty: bool,
-    #[cfg_attr(not(any(test, feature = "test-helpers")), allow(dead_code))]
-    props_by_id: HashMap<u64, AndroidNodeProps>,
+    indexed: bool,
+    full_dirty: bool,
+    has_shared_edges: bool,
+    last_root_id: Option<NodeId>,
+    last_focus_id: Option<NodeId>,
+    cached: HashMap<u64, CachedNode>,
     semantics_by_id: HashMap<u64, AndroidNodeSemantics>,
-    entries: Vec<IndexedNode>,
+    entries_by_id: HashMap<u64, IndexedNode>,
+    panes_by_id: HashMap<u64, ActivePane>,
+    labelled_by_fwd: HashMap<u64, Vec<NodeId>>,
+    labelled_by_rev: HashMap<u64, Vec<NodeId>>,
+    pending_delta: AndroidDelta,
+    scratch: IndexScratch,
+    removed_ids: Vec<NodeId>,
+    needs_full_prune: bool,
     vvid_to_node: HashMap<i32, NodeId>,
     node_to_vvid: HashMap<u64, i32>,
     custom_action_ids: CustomActionIdMap,
     accessibility_focus: Option<i32>,
     active_panes: Vec<(NodeId, ActivePane)>,
     pending_panes: Vec<(NodeId, ActivePane)>,
+    panes_dirty: bool,
+    panes_changed_since_diff: bool,
     has_initial_panes: bool,
+    stats: IndexStats,
 }
 
 impl AndroidTreeIndex {
+    #[inline]
+    fn mark_full_dirty(&mut self) {
+        self.dirty = true;
+        self.full_dirty = true;
+        self.pending_delta.full_rebuild = true;
+    }
+
+    /// Takes the reusable delta collector before an in-place `A11yTree` delta transaction.
+    /// Marks `full_dirty` upfront so an unwound transaction falls back cleanly to a full rebuild.
+    pub(crate) fn begin_delta(&mut self, shared: &SharedA11yTree) -> AndroidDelta {
+        let eligible = self.indexed
+            && !self.dirty
+            && !self.full_dirty
+            && !self.has_shared_edges
+            && self.shared.as_ref().is_some_and(|s| s.ptr_eq(shared));
+        self.dirty = true;
+        self.full_dirty = true;
+        let mut delta = std::mem::take(&mut self.pending_delta);
+        delta.reset(eligible, self.cached.len());
+        delta
+    }
+
+    #[inline]
+    fn finish_delta(&mut self, delta: AndroidDelta) {
+        if !delta.full_rebuild {
+            self.full_dirty = false;
+        }
+        self.pending_delta = delta;
+    }
+
+    /// Binds `shared`, applies the captured transaction `delta` incrementally when eligible, and
+    /// returns any pane transition events since the previous synced tree.
+    pub(crate) fn sync_shared_delta_and_pane_events(
+        &mut self,
+        shared: SharedA11yTree,
+        mut delta: AndroidDelta,
+    ) -> Vec<PaneEvent> {
+        if !self.shared.as_ref().is_some_and(|s| s.ptr_eq(&shared)) {
+            delta.full_rebuild = true;
+        }
+        self.shared = Some(shared);
+        self.finish_delta(delta);
+        self.refresh_pane_events()
+    }
+
     /// Binds `shared`, refreshes the semantic index directly from the canonical tree, and returns
     /// any pane transition events since the previous synced tree (zero mirror map, zero clones).
     #[cfg_attr(not(all(feature = "accessibility", target_os = "android")), allow(dead_code))]
     #[doc(hidden)] pub fn sync_shared_and_pane_events(&mut self, shared: SharedA11yTree) -> Vec<PaneEvent> {
         self.shared = Some(shared);
-        self.dirty = true;
+        self.mark_full_dirty();
         self.refresh_pane_events()
     }
 
@@ -204,12 +281,19 @@ impl AndroidTreeIndex {
     #[doc(hidden)] pub fn apply_update(&mut self, update: &TreeUpdate) {
         if update.tree.is_some() {
             self.shared = Some(SharedA11yTree::new(A11yTree::new(update.clone(), true)));
-        } else if let Some(shared) = &self.shared {
-            shared
-                .write()
-                .apply_update(update.clone(), &mut NoopChangeHandler);
+            self.mark_full_dirty();
+            return;
         }
-        self.dirty = true;
+        let Some(shared) = self.shared.clone() else {
+            self.mark_full_dirty();
+            return;
+        };
+        let mut delta = self.begin_delta(&shared);
+        {
+            let mut tree = shared.write();
+            tree.apply_update(update.clone(), &mut delta);
+        }
+        self.finish_delta(delta);
     }
 
     /// Applies `update` in tests, refreshes the semantic index, and returns any pane transition
@@ -222,17 +306,23 @@ impl AndroidTreeIndex {
 
     fn refresh_pane_events(&mut self) -> Vec<PaneEvent> {
         self.ensure_indexed();
-        let next = std::mem::take(&mut self.pending_panes);
-        let events = if !self.has_initial_panes {
-            self.active_panes = next;
-            self.has_initial_panes = true;
+        let events = if !self.panes_changed_since_diff && self.has_initial_panes {
             Vec::new()
         } else {
-            let events = diff_pane_events(&self.active_panes, &next, |id| {
-                self.node_to_vvid.get(&id.0).copied()
-            });
-            self.active_panes = next;
-            events
+            self.panes_changed_since_diff = false;
+            if !self.has_initial_panes {
+                std::mem::swap(&mut self.active_panes, &mut self.pending_panes);
+                self.pending_panes.clear();
+                self.has_initial_panes = true;
+                Vec::new()
+            } else {
+                let events = diff_pane_events(&self.active_panes, &self.pending_panes, |id| {
+                    self.node_to_vvid.get(&id.0).copied()
+                });
+                std::mem::swap(&mut self.active_panes, &mut self.pending_panes);
+                self.pending_panes.clear();
+                events
+            }
         };
         // Prune removed nodes AFTER deriving pane-disappearance events so disappearing panes
         // keep their bound virtual view ID for `CONTENT_CHANGE_TYPE_PANE_DISAPPEARED`.
@@ -241,20 +331,41 @@ impl AndroidTreeIndex {
     }
 
     fn prune_removed_mappings(&mut self) {
-        let live = &self.semantics_by_id;
-        let a11y_focus = self.accessibility_focus;
-        let mut pruned_focus = false;
-        self.vvid_to_node.retain(|&vvid, node_id| {
-            let keep = live.contains_key(&node_id.0);
-            if !keep && a11y_focus == Some(vvid) {
-                pruned_focus = true;
+        if self.needs_full_prune {
+            self.needs_full_prune = false;
+            self.removed_ids.clear();
+            let live = &self.semantics_by_id;
+            let a11y_focus = self.accessibility_focus;
+            let mut pruned_focus = false;
+            self.vvid_to_node.retain(|&vvid, node_id| {
+                let keep = live.contains_key(&node_id.0);
+                if !keep && a11y_focus == Some(vvid) {
+                    pruned_focus = true;
+                }
+                keep
+            });
+            self.node_to_vvid
+                .retain(|node_raw, _| live.contains_key(node_raw));
+            if pruned_focus {
+                self.accessibility_focus = None;
             }
-            keep
-        });
-        self.node_to_vvid
-            .retain(|node_raw, _| live.contains_key(node_raw));
-        if pruned_focus {
-            self.accessibility_focus = None;
+            return;
+        }
+        if self.removed_ids.is_empty() {
+            return;
+        }
+        for id in self.removed_ids.drain(..) {
+            if self.semantics_by_id.contains_key(&id.0) {
+                continue;
+            }
+            if let Some(vvid) = self.node_to_vvid.remove(&id.0) {
+                if self.vvid_to_node.get(&vvid) == Some(&id) {
+                    self.vvid_to_node.remove(&vvid);
+                }
+                if self.accessibility_focus == Some(vvid) {
+                    self.accessibility_focus = None;
+                }
+            }
         }
     }
 
@@ -301,7 +412,10 @@ impl AndroidTreeIndex {
     #[cfg_attr(not(any(test, feature = "test-helpers")), allow(dead_code))]
     #[doc(hidden)] pub fn props_for_node(&mut self, id: NodeId) -> AndroidNodeProps {
         self.ensure_indexed();
-        self.props_by_id.get(&id.0).copied().unwrap_or_default()
+        self.semantics_by_id
+            .get(&id.0)
+            .map(|s| AndroidNodeProps::from_flags(s.flags))
+            .unwrap_or_default()
     }
 
     /// Direct per-node Android semantics lookup (flags, collection, item, pane title, actions).
@@ -442,7 +556,7 @@ impl AndroidTreeIndex {
         // Refuse ambiguous matches so identical sibling nodes can never bind a virtual view ID
         // to the wrong row; callers with an exact AccessKit NodeId bind via `bind_virtual_view`.
         let mut exact: Option<NodeId> = None;
-        for entry in &self.entries {
+        for entry in self.entries_by_id.values() {
             if entry.class_name != query.class_name
                 || entry.focusable != query.focusable
                 || entry.clickable != query.clickable
@@ -468,7 +582,7 @@ impl AndroidTreeIndex {
         // Pass 2: fallback when common_filter clipped offscreen children inside a scroll
         // container, reducing child_count below the unfiltered count.
         let mut relaxed: Option<NodeId> = None;
-        for entry in &self.entries {
+        for entry in self.entries_by_id.values() {
             if entry.class_name != query.class_name
                 || entry.focusable != query.focusable
                 || entry.clickable != query.clickable
@@ -492,8 +606,13 @@ impl AndroidTreeIndex {
     #[cfg_attr(not(any(test, feature = "test-helpers")), allow(dead_code))]
     fn lookup_props(&self, query: &NodeQuery<'_>) -> AndroidNodeProps {
         // First pass: exact match including child count and actionable flags.
-        let mut exact: Option<AndroidNodeProps> = None;
-        for entry in &self.entries {
+        // On ambiguous exact collision, retain the earliest entry in DFS pre-order.
+        let shared = self.shared.as_ref();
+        let tree_guard = shared.map(SharedA11yTree::read);
+        let mut exact: Option<(NodeId, AndroidNodeProps)> = None;
+        let mut path_a = Vec::new();
+        let mut path_b = Vec::new();
+        for entry in self.entries_by_id.values() {
             if entry.class_name != query.class_name
                 || entry.focusable != query.focusable
                 || entry.clickable != query.clickable
@@ -504,23 +623,25 @@ impl AndroidTreeIndex {
             {
                 continue;
             }
-            if let Some(prev) = exact {
-                if prev == entry.props {
-                    continue;
+            if let Some((prev_id, _)) = exact {
+                if self.cmp_node_order(tree_guard.as_deref(), entry.id, prev_id, &mut path_a, &mut path_b)
+                    .is_lt()
+                {
+                    exact = Some((entry.id, entry.props));
                 }
-                // Ambiguous exact collision: prefer the first (shallowest) entry's flags.
-                return prev;
+            } else {
+                exact = Some((entry.id, entry.props));
             }
-            exact = Some(entry.props);
         }
-        if let Some(props) = exact {
+        drop(tree_guard);
+        if let Some((_, props)) = exact {
             return props;
         }
 
         // Fallback when common_filter clipped offscreen children inside a scroll container,
         // reducing child_count below the unfiltered count.
         let mut relaxed: Option<AndroidNodeProps> = None;
-        for entry in &self.entries {
+        for entry in self.entries_by_id.values() {
             if entry.class_name != query.class_name
                 || entry.focusable != query.focusable
                 || entry.clickable != query.clickable
@@ -544,7 +665,7 @@ impl AndroidTreeIndex {
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn indexed_bounds(&mut self, id: NodeId) -> Option<[i32; 4]> {
         self.ensure_indexed();
-        self.entries.iter().find(|e| e.id == id).and_then(|e| e.bounds_px)
+        self.entries_by_id.get(&id.0).and_then(|e| e.bounds_px)
     }
 }
 
@@ -554,7 +675,11 @@ impl AndroidTreeIndex {
     let mut index = AndroidTreeIndex::default();
     index.apply_update(update);
     index.ensure_indexed();
-    index.props_by_id
+    index
+        .semantics_by_id
+        .into_iter()
+        .map(|(id, s)| (id, AndroidNodeProps::from_flags(s.flags)))
+        .collect()
 }
 
 #[inline]
@@ -567,3 +692,6 @@ fn bounds_match(entry: Option<[i32; 4]>, query: Option<[i32; 4]>) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod index_tests;

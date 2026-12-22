@@ -266,8 +266,7 @@ impl crate::a11y::tree::TreeCommitTarget for IosCommitTarget<'_> {
         shared: &mut rune_a11y::SharedA11yTree,
         apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
     ) {
-        apply(&mut shared.write(), &mut rune_a11y::NoopChangeHandler);
-        *self.outcome = self.tree.sync_shared(shared.clone(), self.zoom);
+        *self.outcome = self.tree.apply_shared_delta(shared, self.zoom, apply);
     }
 }
 

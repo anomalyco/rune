@@ -127,8 +127,14 @@ mod bridge {
                     shared: &mut rune_a11y::SharedA11yTree,
                     apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
                 ) {
-                    *self.events = self.inner.commit_shared_delta(shared, apply);
-                    *self.pane_events = self.index.sync_shared_and_pane_events(shared.clone());
+                    let mut delta = self.index.begin_delta(shared);
+                    *self.events = self.inner.commit_shared_delta(shared, &mut |tree, inner| {
+                        let mut tee = super::focusable::TeeChangeHandler::new(inner, &mut delta);
+                        apply(tree, &mut tee);
+                    });
+                    *self.pane_events = self
+                        .index
+                        .sync_shared_delta_and_pane_events(shared.clone(), delta);
                 }
             }
             for effect in throttle::step(&mut self.seq, &mut self.throttle, event) {
