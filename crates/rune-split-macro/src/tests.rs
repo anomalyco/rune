@@ -639,31 +639,17 @@ fn sync_split_isolates_param_names_unsafe_lint_and_lifetimes() {
 
 #[test]
 fn invisible_group_before_bang_stays_boxed_and_macro_rules_ne_stays_sync() {
-    let attr = lex_str("\"c\"").expect("test attr lex");
+    let (attr, sp) = (lex_str("\"c\"").expect("attr lex"), SpanId::default());
     let mut item = lex_str("async fn forwarded() -> u32").expect("header lex");
-    let path_frag = Tok::Group(Delim::None, lex_str("foo").expect("path lex"), SpanId::default());
-    let args = Tok::Group(Delim::Paren, Vec::new(), SpanId::default());
-    item.push(Tok::Group(
-        Delim::Brace,
-        vec![path_frag, Tok::Punct('!', false, SpanId::default()), args],
-        SpanId::default(),
-    ));
+    let path_frag = Tok::Group(Delim::None, lex_str("foo").expect("path lex"), sp);
+    item.push(Tok::Group(Delim::Brace, vec![path_frag, Tok::Punct('!', false, sp), Tok::Group(Delim::Paren, Vec::new(), sp)], sp));
     let expanded = format_toks(&expand_split(&attr, &item).expect("forwarded expansion"));
     assert!(expanded.contains("Box :: pin"), "expected boxed ABI:\n{expanded}");
     assert!(!expanded.contains("__call_sync_split"), "unexpected sync ABI:\n{expanded}");
 
     let mut ne_item = lex_str("async fn forwarded_ne(v: u32) -> bool").expect("header lex");
-    let expr_frag = Tok::Group(Delim::None, lex_str("v").expect("expr lex"), SpanId::default());
-    ne_item.push(Tok::Group(
-        Delim::Brace,
-        vec![
-            expr_frag,
-            Tok::Punct('!', true, SpanId::default()),
-            Tok::Punct('=', false, SpanId::default()),
-            Tok::Lit("0".to_owned(), SpanId::default()),
-        ],
-        SpanId::default(),
-    ));
+    let expr_frag = Tok::Group(Delim::None, lex_str("v").expect("expr lex"), sp);
+    ne_item.push(Tok::Group(Delim::Brace, vec![expr_frag, Tok::Punct('!', true, sp), Tok::Punct('=', false, sp), Tok::Lit("0".to_owned(), sp)], sp));
     let ne_out = format_toks(&expand_split(&attr, &ne_item).expect("ne expansion"));
     assert!(ne_out.contains("__call_sync_split"), "expected sync ABI:\n{ne_out}");
 
