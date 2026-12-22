@@ -857,7 +857,7 @@ fn tab_order_roving_focus_group_walks_ancestors_once_per_member() {
     let mut rt = Runtime::new(RovingState { selected: None }, roving_view, (400.0, 600.0), Env::new(true, 1.0));
     rt.frame(0.0);
     fn keys<'a>(rt: &'a Runtime<RovingState>, ids: &[usize]) -> Vec<&'a str> {
-        ids.iter().filter_map(|&i| rt.tree.nodes[i].key.as_deref()).collect()
+        ids.iter().filter_map(|&i| rt.tree.node(i).key.as_deref()).collect()
     }
 
     // Default (no focused/selected): picks first group member with linear ancestor walks.

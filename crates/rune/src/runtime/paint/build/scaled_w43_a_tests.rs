@@ -68,7 +68,7 @@ fn paint_rect_at_scale_zero_side_table_growth_and_preserves_live_scratch() {
     assert_eq!(rt.core().paint.drawn_scale, drawn_scale_before, "live drawn_scale must stay untouched");
     assert_eq!(rt.core().paint.seen, seen_before, "live seen must stay untouched");
     assert!(
-        rt.core().paint.isolated_inh_scratch.capacity() >= rt.core().tree.nodes.len(),
+        rt.core().paint.isolated_inh_scratch.capacity() >= rt.core().tree.live_len(),
         "window-scope scaled walk must reuse isolated_inh_scratch"
     );
 

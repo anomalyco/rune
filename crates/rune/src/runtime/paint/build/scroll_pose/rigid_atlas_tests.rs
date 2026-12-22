@@ -70,7 +70,7 @@ fn atlas_smoothing_snaps_scroll_pose_while_windfoil_keeps_subpixel_outlines() {
     atlas_rt.pointer_move(120.0, 110.0);
     atlas_rt.frame(1.0 / 60.0);
 
-    let atlas_idx = atlas_rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
+    let atlas_idx = atlas_rt.tree.find_slot(|n| n.named("scroll")).unwrap();
     let mut prev_y = fill_y_by_alpha(&atlas_rt, 0.85);
     let mut visible_shift_frames = 0usize;
     for step in 0..10 {
@@ -116,7 +116,7 @@ fn atlas_smoothing_snaps_scroll_pose_while_windfoil_keeps_subpixel_outlines() {
     wf_rt.pointer_move(120.0, 110.0);
     wf_rt.frame(1.0 / 60.0);
 
-    let wf_idx = wf_rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
+    let wf_idx = wf_rt.tree.find_slot(|n| n.named("scroll")).unwrap();
     let mut frac_outlines = 0usize;
     for step in 0..10 {
         let phase = if step == 0 { GesturePhase::Began } else { GesturePhase::Moved };
@@ -189,7 +189,7 @@ fn atlas_smoothing_wheel_ease_keeps_snapped_loop_step_checked_parity() {
     rt.pointer_move(150.0, 150.0);
     rt.frame(DT);
 
-    let vp_idx = rt.tree.nodes.iter().position(|n| n.named("vp")).unwrap();
+    let vp_idx = rt.tree.find_slot(|n| n.named("vp")).unwrap();
     rt.wheel_event(WheelEvent::new(0.0, -60.0).at(150.0, 150.0).notch(true));
     rt.frame(DT);
     assert!(
@@ -380,7 +380,7 @@ fn fractional_zoom_stick_bottom_virtual_rows_hydration_and_wheel_notch_keep_pari
             assert_parity(copied, fresh, &format!("zoom={zoom} count={count} rest"));
         }
 
-        let vp_idx = strict.tree.nodes.iter().position(|n| n.named("vp")).unwrap();
+        let vp_idx = strict.tree.find_slot(|n| n.named("vp")).unwrap();
         assert_eq!(
             strict.paint.inh_cold_of(&strict.paint.inh_scratch[vp_idx]).rigid_gliding,
             [false, false],

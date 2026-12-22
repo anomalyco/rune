@@ -365,7 +365,7 @@ mod linux_frame {
     }
 
     fn drawn(rt: &Runtime<State>, key: &str) -> Option<[f32; 4]> {
-        rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).map(|i| rt.drawn_box(i))
+        rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).map(|i| rt.drawn_box(i))
     }
 
     fn near(a: [f32; 4], b: [f32; 4]) -> bool {
@@ -540,12 +540,12 @@ mod linux_frame {
 
         // Suppressing edges (full screen / maximized / non-resizable) drops SERVER_EDGES_KEY
         // while keeping FRAME_KEY so view node paths remain stable.
-        let root_path_before = rt.tree.nodes[rt.core().tree.app_root()].path.clone();
+        let root_path_before = rt.tree.node(rt.core().tree.app_root()).path.clone();
         rt.set_server_resize_edges(Some(Sides::NONE));
         rt.frame(0.3);
         assert!(drawn(&rt, FRAME_KEY).is_some());
         assert!(drawn(&rt, SERVER_EDGES_KEY).is_none());
-        assert_eq!(rt.tree.nodes[rt.core().tree.app_root()].path, root_path_before);
+        assert_eq!(rt.tree.node(rt.core().tree.app_root()).path, root_path_before);
         rt.pointer_down(200.0, 2.0);
         assert_eq!(rt.take_resize_action(), None);
         rt.pointer_up(200.0, 2.0);

@@ -12,7 +12,7 @@ fn solid_pixels(w: u32, h: u32, rgba: [u8; 4]) -> Pixels {
 }
 
 fn idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
-    rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap()
+    rt.core().tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap()
 }
 
 fn assert_same<S: 'static>(copy: &Runtime<S>, fresh: &Runtime<S>, label: &str) {

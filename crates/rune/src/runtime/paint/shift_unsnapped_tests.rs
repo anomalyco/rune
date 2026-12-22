@@ -11,13 +11,13 @@ fn assert_drawn_and_instances_match<S: 'static>(copied: &Runtime<S>, fresh: &Run
     assert_eq!(copied.paint.drawn_scale, fresh.paint.drawn_scale, "{label}: drawn_scale differs");
     assert_eq!(copied.paint.drawn.len(), fresh.paint.drawn.len(), "{label}: drawn len differs");
     for (idx, (&d1, &d2)) in copied.paint.drawn.iter().zip(&fresh.paint.drawn).enumerate() {
-        let path = &copied.tree.nodes[idx].path;
+        let path = &copied.tree.node(idx).path;
         assert_eq!(d1, d2, "{label}: drawn[{idx}] ({path}) differs: {d1:?} vs {d2:?}");
     }
 }
 
 fn dot_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
-    rt.tree.nodes.iter().position(|n| n.named(key)).expect("named node exists")
+    rt.tree.find_slot(|n| n.named(key)).expect("named node exists")
 }
 
 #[test]

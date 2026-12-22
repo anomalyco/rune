@@ -28,9 +28,7 @@ const CARD_BG: Color = Color { r: 0.18, g: 0.22, b: 0.28, a: 1.0 };
 fn idx_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
@@ -440,7 +438,7 @@ fn screen_box_spanning_caption_live_width_reflow() {
         assert!(((cap_d[1] + cap_d[3]) - (txt_d[1] + txt_d[3]) - 6.0).abs() <= 0.5, "z={z}: bottom pad");
         assert_eq!(rt.core().paint.drawn_scale_at(txt_idx), 1.0, "z={z}: caption text stays 1x");
 
-        let lines = rt.core().tree.nodes[txt_idx]
+        let lines = rt.core().tree.node(txt_idx)
             .text_layout()
             .and_then(crate::text::TextLayout::single)
             .expect("wrapped text layout")

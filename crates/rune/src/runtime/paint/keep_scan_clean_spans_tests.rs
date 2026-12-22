@@ -91,9 +91,7 @@ fn assert_paint_parity<S: 'static>(
 fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
@@ -438,7 +436,7 @@ fn retained_splice_clean_intervals_handle_text_cold_blur_and_lifted_siblings() {
         let mut rt_verify = make(false);
         let mut rt_copy = make(true);
         let mut rt_full = make(false);
-        let total = rt_verify.core().tree.nodes.len();
+        let total = rt_verify.core().tree.live_len();
         let lamp_idx = node_idx(&rt_verify, "lamp");
         let unfit_idx = node_idx(&rt_verify, unfit_key);
         let expected_spans = [
@@ -605,7 +603,7 @@ fn fast_clean_own_runs_with_text_mark_and_cache_layer() {
             rt.set_paint_keep_copies(true);
         }
         rt.frame(0.0);
-        let path = rt.core().tree.nodes[node_idx(&rt, "marked")].path.to_string();
+        let path = rt.core().tree.node(node_idx(&rt, "marked")).path.to_string();
         rt.update(|s, tx| {
             s.mark = Some(path);
             tx.instant();

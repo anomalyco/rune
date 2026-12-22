@@ -428,9 +428,7 @@ fn shift_reuses_clipped_child_inside_isolated_layer_inh_clips_exact() {
 #[cfg(debug_assertions)]
 fn node_idx_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
@@ -802,10 +800,10 @@ fn shift_reuses_offscreen_rounded_and_isolated_rows_in_offscreen_mode() {
                 assert_eq!(strict.paint_keep_mismatches(), 0, "outer={outer_rounded} scale={scale} step={step}: verify mismatch");
                 assert_bit_exact(&copy, &fresh, &format!("offscreen_round outer={outer_rounded} scale={scale} step={step}"));
                 #[cfg(debug_assertions)]
-                if (0..strict.tree.nodes.len()).any(|idx| {
+                if (0..strict.tree.live_len()).any(|idx| {
                     !strict.paint.seen[idx]
-                        && (strict.tree.nodes[idx].vis.clip_radius.is_some()
-                            || strict.tree.nodes[idx].vis.clip_corners.is_some())
+                        && (strict.tree.node(idx).vis.clip_radius.is_some()
+                            || strict.tree.node(idx).vis.clip_corners.is_some())
                         && strict.paint.keep.or_init().verify_shift[idx]
                             .is_some_and(|p| p.mode == ShiftMode::Offscreen)
                 }) {

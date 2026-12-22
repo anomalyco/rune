@@ -793,7 +793,7 @@ fn el_field_menu_extends_native_and_fallback_menus_and_dispatches_custom_vs_buil
         s.edit.set_selection(0, 5);
     });
     rt.frame(0.0);
-    let r = rt.node_target(rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("doc")).unwrap());
+    let r = rt.node_target(rt.tree.find_slot(|n| n.key.as_deref() == Some("doc")).unwrap());
     let (px, py) = (r[0] + 10.0, r[1] + 10.0);
     rt.secondary_down(px, py);
     assert_eq!(rt.core().secondary_claim(), "app", "customized field menu claims app menu on web");

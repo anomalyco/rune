@@ -140,9 +140,7 @@ fn right_aligned_px10_virtual_badge_shift_rec_bounds_clearance_2x() {
 
     let badge_idx = rts[1]
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("badge-000"))
+        .find_slot(|n| n.key.as_deref() == Some("badge-000"))
         .expect("missing badge-000");
     let sr = rts[1].paint.keep.or_init().shift[badge_idx];
     let safe_right = 960.0 * 2.0 - 3.0;
@@ -167,9 +165,7 @@ fn right_aligned_px10_virtual_badge_shift_rec_bounds_clearance_2x() {
 }
 fn node_by_key<S: 'static>(rt: &crate::Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
@@ -180,8 +176,8 @@ fn first_deferred_run<S: 'static>(rt: &crate::Runtime<S>) -> (usize, usize, usiz
     );
     let vp = &rt.commit.eager_scroll_cull.viewports()[0];
     let list_idx = vp.list_idx();
-    for idx in (list_idx + 1)..rt.tree.nodes.len() {
-        if rt.tree.nodes[idx].parent() == Some(list_idx)
+    for idx in (list_idx + 1)..rt.tree.live_len() {
+        if rt.tree.node(idx).parent() == Some(list_idx)
             && let Some((start, end)) = vp.unpinned_offscreen_run_at(&rt.tree.nodes, idx)
             && end > start + 1
         {
@@ -245,7 +241,7 @@ fn assert_deferred_inh_parity<S: 'static>(
     range: std::ops::Range<usize>,
     label: &str,
 ) {
-    assert_eq!(copied.tree.nodes.len(), fresh.tree.nodes.len(), "{label}: node count differs");
+    assert_eq!(copied.tree.live_len(), fresh.tree.live_len(), "{label}: node count differs");
     for idx in range {
         let (h1, h2) = (copied.paint.inh_scratch[idx], fresh.paint.inh_scratch[idx]);
         assert_eq!(h1.opacity.to_bits(), h2.opacity.to_bits(), "{label}: node {idx} opacity");
@@ -392,7 +388,7 @@ fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_
         rts[1].paint.keep.or_init().unshifted_kept,
     );
     assert_triple_parity(&rts, "deferred-inh-preserve copy-1");
-    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "deferred-inh-preserve copy-1");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.live_len(), "deferred-inh-preserve copy-1");
     assert_row_inhs(&rts[1], "deferred-inh-preserve copy-1");
 
     // Frame 2 (verify unshifted): flip copied runtime to strict self-check on the very next frame
@@ -411,7 +407,7 @@ fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_
     );
     assert_eq!(rts[1].paint_keep_mismatches(), 0, "deferred-inh-preserve verify-unshifted: copied runtime mismatch");
     assert_triple_parity(&rts, "deferred-inh-preserve verify-unshifted");
-    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "deferred-inh-preserve verify-unshifted");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.live_len(), "deferred-inh-preserve verify-unshifted");
     assert_row_inhs(&rts[1], "deferred-inh-preserve verify-unshifted");
 
     // Frame 3 (copy) -> Frame 4 (verify outer shift): translate vp right by +40pt immediately
@@ -427,7 +423,7 @@ fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_
         "deferred-inh-preserve copy-2: expected exact deferred cull skip range",
     );
     assert_triple_parity(&rts, "deferred-inh-preserve copy-2");
-    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "deferred-inh-preserve copy-2");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.live_len(), "deferred-inh-preserve copy-2");
     assert_row_inhs(&rts[1], "deferred-inh-preserve copy-2");
 
     rts[1].set_paint_keep_copies(false);
@@ -445,7 +441,7 @@ fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_
     assert_no_debug_skips(&skips, "deferred-inh-preserve verify-outer-shift");
     assert_eq!(rts[1].paint_keep_mismatches(), 0, "deferred-inh-preserve verify-outer-shift: copied runtime mismatch");
     assert_triple_parity(&rts, "deferred-inh-preserve verify-outer-shift");
-    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "deferred-inh-preserve verify-outer-shift");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.live_len(), "deferred-inh-preserve verify-outer-shift");
     assert_row_inhs(&rts[1], "deferred-inh-preserve verify-outer-shift");
 
     // Frame 5 (copy) -> Frame 6 (verify scroll): scroll vp while rows 71..=74 stay offscreen so
@@ -462,7 +458,7 @@ fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_
         "deferred-inh-preserve copy-3: expected exact deferred cull skip range",
     );
     assert_triple_parity(&rts, "deferred-inh-preserve copy-3");
-    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "deferred-inh-preserve copy-3");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.live_len(), "deferred-inh-preserve copy-3");
     assert_row_inhs(&rts[1], "deferred-inh-preserve copy-3");
 
     rts[1].set_paint_keep_copies(false);
@@ -482,7 +478,7 @@ fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_
     );
     assert_eq!(rts[1].paint_keep_mismatches(), 0, "deferred-inh-preserve verify-scroll: copied runtime mismatch");
     assert_triple_parity(&rts, "deferred-inh-preserve verify-scroll");
-    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "deferred-inh-preserve verify-scroll");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.live_len(), "deferred-inh-preserve verify-scroll");
     assert_row_inhs(&rts[1], "deferred-inh-preserve verify-scroll");
 
     for r in &mut rts {
@@ -496,7 +492,7 @@ fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_
     assert_no_debug_skips(&skips, "deferred-inh-preserve post-scroll");
     assert_eq!(rts[1].paint_keep_mismatches(), 0, "deferred-inh-preserve post-scroll: copied runtime mismatch");
     assert_triple_parity(&rts, "deferred-inh-preserve post-scroll");
-    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "deferred-inh-preserve post-scroll");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.live_len(), "deferred-inh-preserve post-scroll");
 }
 
 #[test]
@@ -586,7 +582,7 @@ fn deferred_cull_run_stops_at_row_boundary_on_outer_clip_resize_when_row_modifie
             "{label}: deferred cull skip must not cover Inh-modifying rows 70..=73 ({r70}..{r74}), got {skips:?}",
         );
         assert_triple_parity(&rts, &label);
-        assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), &label);
+        assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.live_len(), &label);
         assert!(
             rts[1].paint.keep.or_init().unshifted_kept >= r70 - run_start,
             "{label}: plain prefix ({} nodes) should still bulk-skip on outer clip resize, got {}",
@@ -620,7 +616,7 @@ fn deferred_cull_run_stops_at_row_boundary_on_outer_clip_resize_when_row_modifie
     assert_no_debug_skips(&skips, "deferred-inh-resize verify");
     assert_eq!(rts[1].paint_keep_mismatches(), 0, "deferred-inh-resize verify: copied runtime mismatch");
     assert_triple_parity(&rts, "deferred-inh-resize verify");
-    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "deferred-inh-resize verify");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.live_len(), "deferred-inh-resize verify");
 }
 #[test]
 fn clip_fade_scroll_container_skips_strictly_offscreen_subtrees_and_matches_fresh() {
@@ -690,12 +686,12 @@ fn clip_fade_scroll_container_skips_strictly_offscreen_subtrees_and_matches_fres
     );
     assert!(!rts[1].paint.seen[r90]);
     assert_triple_parity(&rts, "clip-fade-scroll-1");
-    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "clip-fade-scroll-1");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.live_len(), "clip-fade-scroll-1");
 
     // Frame 2: same scroll offset with a dirty row immediately before `run_start` so sibling
     // coalescing stops there and `try_skip_deferred_cull_run` runs under `clip_fade`.
     let (_, run_start, run_end) = first_deferred_run(&rts[1]);
-    let run_row = rts[1].tree.nodes[run_start]
+    let run_row = rts[1].tree.node(run_start)
         .key
         .as_deref()
         .and_then(|k| k.strip_prefix("row-"))
@@ -726,7 +722,7 @@ fn clip_fade_scroll_container_skips_strictly_offscreen_subtrees_and_matches_fres
         "dirty offscreen row after deferred run under clip_fade must skip; got {off_skips2:?}",
     );
     assert_triple_parity(&rts, "clip-fade-deferred-2");
-    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "clip-fade-deferred-2");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.live_len(), "clip-fade-deferred-2");
 
     // Frame 3: scroll further (crossing fade edge) and verify, then self-verify in strict mode.
     for r in &mut rts {
@@ -737,7 +733,7 @@ fn clip_fade_scroll_container_skips_strictly_offscreen_subtrees_and_matches_fres
     }
     step_triple(&mut rts, 1.0 / 60.0);
     assert_triple_parity(&rts, "clip-fade-scroll-3");
-    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "clip-fade-scroll-3");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.live_len(), "clip-fade-scroll-3");
 
     rts[1].set_paint_keep_copies(false);
     for r in &mut rts {

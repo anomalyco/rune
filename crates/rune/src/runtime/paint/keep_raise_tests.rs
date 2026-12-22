@@ -83,7 +83,7 @@ fn idle_links_keep_and_active_link_hover_press_focus_blur_unmount_repaint_cleanl
     // 1. Idle frame: all three link-bearing cards pass static_ok and keep cleanly.
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "idle");
     let idx_of = |rt: &Runtime<State>, k: &str| {
-        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap()
     };
     for k in ["card-0", "link-text-0", "card-1", "link-text-1", "card-2", "link-text-2"] {
         let i = idx_of(&copy, k);
@@ -567,7 +567,7 @@ fn opening_and_closing_raised_popover_keeps_background_and_matches_fresh() {
     let mut copy = Runtime::new(init(), view, (240.0, 220.0), Env::new(true, 1.0));
     let mut fresh = Runtime::new(init(), view, (240.0, 220.0), Env::new(true, 1.0));
     let idx_of = |rt: &Runtime<State>, k: &str| {
-        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap()
     };
 
     for r in [&mut strict, &mut copy, &mut fresh] {
@@ -665,7 +665,7 @@ fn mounting_and_unmounting_sticky_keeps_unbounded_background_and_reorders_modal(
     let mut copy = Runtime::new(init(), view, (200.0, 200.0), Env::new(true, 1.0));
     let mut fresh = Runtime::new(init(), view, (200.0, 200.0), Env::new(true, 1.0));
     let idx_of = |rt: &Runtime<State>, k: &str| {
-        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap()
     };
 
     for r in [&mut strict, &mut copy, &mut fresh] {

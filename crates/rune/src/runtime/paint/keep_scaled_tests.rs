@@ -8,9 +8,7 @@ use crate::{Color, Cx, El, Env, GROWTH, GrowthSpec, Live, Runtime, ScrollSpec, S
 fn idx_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node key `{key}`"))
 }
 
@@ -719,7 +717,7 @@ fn settled_scaled_motion_snaps_press_offset_glide_never_keeps_stale_glide() {
         let btn_idx = idx_of(&rt, "press-btn");
         let child_idx = idx_of(&rt, "press-child");
         let peer_idx = idx_of(&rt, "steady-peer");
-        let child_id = rt.core().tree.nodes[child_idx].id;
+        let child_id = rt.core().tree.node(child_idx).id;
         if rt.core().paint.pixel_snap.or_init().node_gliding(child_id) {
             assert!(!rt.core().paint.keep.or_init().recs[btn_idx].keep(), "press-down step={step}: gliding button must not keep");
             assert!(!rt.core().paint.keep.or_init().recs[child_idx].keep(), "press-down step={step}: gliding child must not keep");
@@ -730,7 +728,7 @@ fn settled_scaled_motion_snaps_press_offset_glide_never_keeps_stale_glide() {
     assert!(saw_down_glide, "expected active press_offset glide under motion_snaps inside scaled layer");
     let btn_idx = idx_of(&rt, "press-btn");
     let child_idx = idx_of(&rt, "press-child");
-    let child_id = rt.core().tree.nodes[child_idx].id;
+    let child_id = rt.core().tree.node(child_idx).id;
     assert!(!rt.core().paint.pixel_snap.or_init().node_gliding(child_id));
     assert!(rt.core().paint.keep.or_init().recs[btn_idx].keep());
     assert!(rt.core().paint.keep.or_init().recs[child_idx].keep());
@@ -751,7 +749,7 @@ fn settled_scaled_motion_snaps_press_offset_glide_never_keeps_stale_glide() {
 
         let btn_idx = idx_of(&rt, "press-btn");
         let child_idx = idx_of(&rt, "press-child");
-        let child_id = rt.core().tree.nodes[child_idx].id;
+        let child_id = rt.core().tree.node(child_idx).id;
         if rt.core().paint.pixel_snap.or_init().node_gliding(child_id) {
             assert!(!rt.core().paint.keep.or_init().recs[btn_idx].keep(), "press-up step={step}: gliding button must not keep");
             assert!(!rt.core().paint.keep.or_init().recs[child_idx].keep(), "press-up step={step}: gliding child must not keep");
@@ -762,7 +760,7 @@ fn settled_scaled_motion_snaps_press_offset_glide_never_keeps_stale_glide() {
     assert_eq!(rt.state.presses, 1);
     let btn_idx = idx_of(&rt, "press-btn");
     let child_idx = idx_of(&rt, "press-child");
-    assert!(!rt.core().paint.pixel_snap.or_init().node_gliding(rt.core().tree.nodes[child_idx].id));
+    assert!(!rt.core().paint.pixel_snap.or_init().node_gliding(rt.core().tree.node(child_idx).id));
     assert!(rt.core().paint.keep.or_init().recs[btn_idx].keep());
     assert!(rt.core().paint.keep.or_init().recs[child_idx].keep());
 }

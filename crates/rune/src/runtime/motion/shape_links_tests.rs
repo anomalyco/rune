@@ -112,7 +112,7 @@ fn same_paint_retargets_do_not_resample_the_source() {
 fn peek_sees_the_same_pose_on_rebuild_reversal_and_interruption() {
     fn peek(rt: &Runtime<Canvases>) -> [f32; 2] {
         let core = rt.core();
-        let node = &core.tree.nodes[core.tree.versioned_shape_nodes[0]];
+        let node = core.tree.node(core.tree.versioned_shape_nodes[0]);
         let shape = node.vis.resolve_shape([200.0, 30.0], 1.0, PassiveShapeMode::Peek).unwrap();
         let crate::shape::Op::Rect { rect, .. } = &shape.ops[0] else { panic!("expected bar") };
         [rect[2], rect[3]]
@@ -162,7 +162,7 @@ fn replace_during_morph(replacement: El) {
     use super::props::P_SHAPE_MIX;
 
     let mut rt = window(vec![(10.0, bar(20.0))]);
-    let id = rt.tree.nodes[rt.tree.versioned_shape_nodes[0]].id;
+    let id = rt.tree.node(rt.tree.versioned_shape_nodes[0]).id;
     rt.update(|s, _| s[0].1 = bar(120.0));
     rt.frame(0.0);
     rt.frame(0.05);

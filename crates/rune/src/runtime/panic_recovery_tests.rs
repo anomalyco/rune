@@ -6,7 +6,7 @@ use crate::runtime::panic_recovery::{REPEAT_WINDOW_SECS, RecoveryEffect, Recover
 use crate::{App, AppSpec, Env, Key, KeyEvent, Mods, PanicPhase, PhysicalInput, Runtime, Tx, WindowSpec, col, el, memo, text};
 
 fn has_key<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
-    rt.core().tree.nodes.iter().any(|n| n.key.as_deref() == Some(key) && !rt.core().is_exiting(n.id))
+    rt.core().tree.find_slot(|n| n.key.as_deref() == Some(key) && !rt.core().is_exiting(n.id)).is_some()
 }
 
 fn text_of<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<String> {

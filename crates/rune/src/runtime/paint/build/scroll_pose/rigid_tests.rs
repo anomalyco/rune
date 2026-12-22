@@ -127,8 +127,8 @@ fn fast_fallback_wheel_ease_snaps_to_pixels_for_paint_keep_while_slow_tail_glide
         rt.pointer_move(120.0, 120.0);
         rt.frame(1.0 / 120.0);
 
-        let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-        let scroll_id = rt.tree.nodes[scroll_idx].id;
+        let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
+        let scroll_id = rt.tree.node(scroll_idx).id;
 
         rt.wheel_event(WheelEvent::new(0.0, -100.0).at(120.0, 120.0).notch(true));
 
@@ -330,8 +330,8 @@ fn consecutive_chromium_notches_hold_fast_snap_across_hysteresis_band_without_ch
     rt.pointer_move(120.0, 120.0);
     rt.frame(1.0 / 120.0);
 
-    let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-    let scroll_id = rt.tree.nodes[scroll_idx].id;
+    let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
+    let scroll_id = rt.tree.node(scroll_idx).id;
 
     // First notch (-40 pt @ 1.5x = 60 px) peaks ~490 px/s, then decelerates into the 200..320 px/s
     // hysteresis band around step 19..20 where a second notch retargets the curve upward again.
@@ -430,8 +430,8 @@ fn slow_motion_time_scale_keeps_wheel_ease_smooth_subpixel_with_outlines() {
 
     let mut frac_outline_frames = 0usize;
     let mut fast_snapped_mid_curve = 0usize;
-    let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-    let scroll_id = rt.tree.nodes[scroll_idx].id;
+    let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
+    let scroll_id = rt.tree.node(scroll_idx).id;
 
     for _ in 0..80 {
         let moving = rt.frame(1.0 / 120.0);
@@ -574,7 +574,7 @@ fn wheel_ease_loop_step_checked_bails_and_matches_across_slow_to_fast_and_fast_t
     rt.pointer_move(150.0, 150.0);
     rt.frame(DT);
 
-    let vp_idx = rt.tree.nodes.iter().position(|n| n.named("vp")).unwrap();
+    let vp_idx = rt.tree.find_slot(|n| n.named("vp")).unwrap();
     // -75 pt @ 1.5x = 112.5 px on Chromium: ramps smoothly (< 320 px/s), crosses slow -> fast
     // (>= 320 px/s), cruises fast-snapped (>= 200 px/s), crosses fast -> slow (< 200 px/s), and
     // finishes in a smooth sub-pixel settle tail while keeping all visible cards in the safe band.
@@ -697,7 +697,7 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
         rt.pointer_move(120.0, 120.0);
         rt.frame(1.0 / 120.0);
 
-        let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
+        let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
         rt.wheel_event(WheelEvent::new(0.0, -100.0).at(120.0, 120.0).notch(true));
         rt.frame(1.0 / 120.0); // Frame 0 of wheel_notch
         assert!(
@@ -738,7 +738,7 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
         rt.set_paint_keep_copies(true);
         rt.frame(0.0);
 
-        let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
+        let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
         rt.update(|_, tx| tx.scroll_to("scroll", 0.0, 420.0));
         let (mut snapped_frames, mut snapped_atlas, mut kept_frames) = (0usize, 0usize, 0usize);
         for step in 1..=140 {
@@ -781,7 +781,7 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
         rt.frame(1.0 / 60.0);
         rt.wheel_event(WheelEvent::new(0.0, 0.0).at(120.0, 120.0).phase(GesturePhase::Ended).precise(true));
 
-        let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
+        let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
         let (mut snapped_frames, mut snapped_atlas, mut kept_frames) = (0usize, 0usize, 0usize);
         for step in 1..=520 {
             let moving = rt.frame(1.0 / 120.0);
@@ -836,8 +836,8 @@ fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() 
     fast.pointer_move(120.0, 120.0);
     fast.frame(1.0 / 60.0);
 
-    let scroll_idx = fast.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-    let scroll_id = fast.tree.nodes[scroll_idx].id;
+    let scroll_idx = fast.tree.find_slot(|n| n.named("scroll")).unwrap();
+    let scroll_id = fast.tree.node(scroll_idx).id;
     let (mut snapped_frames, mut landed_atlas_frames, mut kept_frames) = (0usize, 0usize, 0usize);
     let mut prev_gliding = false;
     for step in 0..14 {
@@ -881,7 +881,7 @@ fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() 
     mixed.pointer_move(120.0, 120.0);
     mixed.frame(1.0 / 120.0);
 
-    let mixed_idx = mixed.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
+    let mixed_idx = mixed.tree.find_slot(|n| n.named("scroll")).unwrap();
     let (mut mixed_snapped, mut mixed_landed_atlas) = (0usize, 0usize);
     let mut mixed_prev_gliding = false;
     for tick in 0..24 {
@@ -921,7 +921,7 @@ fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() 
     slow.pointer_move(120.0, 120.0);
     slow.frame(1.0 / 60.0);
 
-    let slow_idx = slow.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
+    let slow_idx = slow.tree.find_slot(|n| n.named("scroll")).unwrap();
     let mut frac_frames = 0usize;
     for step in 0..10 {
         let phase = if step == 0 { GesturePhase::Began } else { GesturePhase::Moved };

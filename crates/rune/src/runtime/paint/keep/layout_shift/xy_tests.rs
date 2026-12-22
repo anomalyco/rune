@@ -20,9 +20,7 @@ const SCALES: [f32; 4] = [1.0, 1.25, 1.5, 2.0];
 
 fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
@@ -511,7 +509,7 @@ fn fractional_subpixel_y_and_active_y_spring_glide_fail_closed() {
         r.update(|s, _| s.y = 200.0);
     }
     let card_idx = node_idx(&rts[1], "y-card");
-    let card_id = rts[1].tree.nodes[card_idx].id;
+    let card_id = rts[1].tree.node(card_idx).id;
     let mut gliding_steps = 0usize;
     for step in 1..=30 {
         let prev_y = rts[1].paint.drawn[card_idx][1];

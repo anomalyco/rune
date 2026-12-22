@@ -18,7 +18,7 @@ mod windows {
     }
 
     fn caption_bounds<S: 'static>(rt: &Runtime<S>) -> [f32; 4] {
-        let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(crate::titlebar::BUTTONS_KEY))
+        let i = rt.tree.find_slot(|n| n.key.as_deref() == Some(crate::titlebar::BUTTONS_KEY))
             .expect("rune-caption node");
         rt.drawn_box(i)
     }
@@ -293,7 +293,7 @@ fn headless_chrome_controls_false_hides_system_controls_and_zeroes_edge_insets()
         assert_eq!(rt.state.insets.get(), ChromeInsets::new(0.0, 0.0, expected_height), "rtl={rtl}");
         assert!(rt.tree.nodes.iter().all(|n| n.key.as_deref() != Some(crate::titlebar::BUTTONS_KEY)), "controls(false) must draw no caption buttons");
         if cfg!(target_os = "windows") {
-            assert!(rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some(crate::titlebar::FRAME_KEY)), "Windows keeps rune-frame so view paths stay stable");
+            assert!(rt.tree.find_slot(|n| n.key.as_deref() == Some(crate::titlebar::FRAME_KEY)).is_some(), "Windows keeps rune-frame so view paths stay stable");
         }
     }
 
@@ -308,11 +308,11 @@ fn headless_chrome_controls_false_hides_system_controls_and_zeroes_edge_insets()
     rt.frame(0.0);
     assert!(rt.core().headless_chrome_current().traffic_light_rects().is_some());
     if cfg!(target_os = "windows") {
-        assert!(rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some(crate::titlebar::BUTTONS_KEY)));
+        assert!(rt.tree.find_slot(|n| n.key.as_deref() == Some(crate::titlebar::BUTTONS_KEY)).is_some());
     }
 
     let has_live_caption = |rt: &Runtime<State>| {
-        rt.tree.nodes.iter().enumerate().any(|(i, n)| {
+        rt.tree.walk_nodes().any(|(i, n)| {
             n.key.as_deref() == Some(crate::titlebar::BUTTONS_KEY) && !rt.core().subtree_exiting(i)
         })
     };
@@ -601,14 +601,12 @@ fn own_frame_caption_buttons_follow_resolved_color_scheme_and_override() {
 
     let button_idx = |rt: &Runtime<State>, key: &str| -> usize {
         rt.tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some(key))
+            .find_slot(|n| n.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing caption button node {key}"))
     };
 
     let is_descendant = |rt: &Runtime<State>, mut idx: usize, ancestor: usize| -> bool {
-        while let Some(p) = rt.tree.nodes[idx].parent() {
+        while let Some(p) = rt.tree.node(idx).parent() {
             if p == ancestor {
                 return true;
             }
@@ -621,9 +619,7 @@ fn own_frame_caption_buttons_follow_resolved_color_scheme_and_override() {
         let parent = button_idx(rt, key);
         let child = rt
             .tree
-            .nodes
-            .iter()
-            .enumerate()
+            .walk_nodes()
             .find(|&(i, n)| {
                 is_descendant(rt, i, parent)
                     && n.vis.cold.get().and_then(|c| c.shape.as_ref()).is_some()
@@ -685,7 +681,7 @@ fn own_frame_caption_buttons_follow_resolved_color_scheme_and_override() {
             assert_eq!(symbol_ink(&rt, key), Color::BLACK, "{label} {key} Light+dark OS");
         }
         if is_round {
-            let close = &rt.tree.nodes[button_idx(&rt, "rune-caption-close")];
+            let close = rt.tree.node(button_idx(&rt, "rune-caption-close"));
             assert_eq!(close.vis.fill, Color::BLACK.alpha(0.1), "{label} rest pill wash");
             assert_eq!(close.vis.hover_fill, Some(Color::BLACK.alpha(0.15)), "{label} hover pill wash");
             assert_eq!(close.vis.press_fill, Some(Color::BLACK.alpha(0.3)), "{label} press pill wash");
@@ -716,7 +712,7 @@ fn own_frame_caption_buttons_follow_resolved_color_scheme_and_override() {
             assert_eq!(symbol_ink(&rt, key), Color::WHITE, "{label} {key} Dark+light OS");
         }
         if is_round {
-            let close = &rt.tree.nodes[button_idx(&rt, "rune-caption-close")];
+            let close = rt.tree.node(button_idx(&rt, "rune-caption-close"));
             assert_eq!(close.vis.fill, Color::WHITE.alpha(0.1), "{label} dark rest pill wash");
             assert_eq!(close.vis.hover_fill, Some(Color::WHITE.alpha(0.15)), "{label} dark hover pill wash");
             assert_eq!(close.vis.press_fill, Some(Color::WHITE.alpha(0.3)), "{label} dark press pill wash");

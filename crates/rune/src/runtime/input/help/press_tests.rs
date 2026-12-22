@@ -68,9 +68,7 @@ fn setup() -> Runtime<State> {
 
 fn node_idx(rt: &Runtime<State>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
@@ -409,7 +407,7 @@ fn keyboard_focus_suppression_survives_forced_help_while_pointer_is_over_empty_s
     let mut rt = Runtime::new(false, focus_view, (400.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let (ex, ey) = (360.0, 170.0);
-    let c_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("c")).unwrap();
+    let c_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("c")).unwrap();
     let (cx, cy) = mid(rt.drawn_box(c_idx));
 
     // Place pointer on empty space and keyboard-focus "b".

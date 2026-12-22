@@ -298,7 +298,7 @@ fn glides_to_the_exact_bottom_of_a_virtual_list() {
 
 fn max(rt: &Runtime<Chat>) -> f64 {
     let i = rt.scroll_viewport("scroll").unwrap();
-    rt.scroll.scrolls[&rt.tree.nodes[i].id].max
+    rt.scroll.scrolls[&rt.tree.node(i).id].max
 }
 
 /// Reads far up a virtual list whose unmounted tail rows are much taller than the estimate.
@@ -346,7 +346,7 @@ fn a_glide_measures_the_virtual_tail_before_it_starts() {
 
 fn scroll_state<'a>(rt: &'a Runtime<Chat>, key: &str) -> &'a ScrollState {
     let i = rt.scroll_viewport(key).unwrap();
-    &rt.scroll.scrolls[&rt.tree.nodes[i].id]
+    &rt.scroll.scrolls[&rt.tree.node(i).id]
 }
 
 fn page_height(rt: &Runtime<Chat>, key: &str) -> f64 {

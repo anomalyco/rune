@@ -44,9 +44,7 @@ fn new_rt<S: 'static>(
 fn node_idx_by_key<S>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
@@ -54,8 +52,7 @@ fn key_of_idx<S>(rt: &Runtime<S>, idx: Option<usize>) -> Option<String> {
     let i = idx?;
     rt.core()
         .tree
-        .nodes
-        .get(i)?
+        .get_node(i)?
         .key
         .as_deref()
         .map(str::to_owned)
@@ -68,7 +65,7 @@ fn key_of_id<S>(rt: &Runtime<S>, id: rune_motion::NodeId) -> Option<String> {
 
 fn set_scroll<S>(rt: &mut Runtime<S>, key: &str, x: Option<f64>, y: Option<f64>) {
     let i = node_idx_by_key(rt, key);
-    let id = rt.core().tree.nodes[i].id;
+    let id = rt.core().tree.node(i).id;
     let st = rt
         .core_mut()
         .scroll
@@ -744,8 +741,8 @@ fn a11y_bounds_match_disabled_across_scroll() {
                 }
             });
 
-            let vp_off = element_id(off.core().tree.nodes[node_idx_by_key(&off, "vp")].id);
-            let vp_on = element_id(on.core().tree.nodes[node_idx_by_key(&on, "vp")].id);
+            let vp_off = element_id(off.core().tree.node(node_idx_by_key(&off, "vp")).id);
+            let vp_on = element_id(on.core().tree.node(node_idx_by_key(&on, "vp")).id);
             assert_eq!(
                 nodes_off.get(&vp_off).and_then(|n| n.bounds()),
                 nodes_on.get(&vp_on).and_then(|n| n.bounds()),
@@ -761,8 +758,8 @@ fn a11y_bounds_match_disabled_across_scroll() {
             let first = (y as usize) / 20;
             for r in first..(first + 5).min(12) {
                 let key = format!("r{r}");
-                let id_off = element_id(off.core().tree.nodes[node_idx_by_key(&off, &key)].id);
-                let id_on = element_id(on.core().tree.nodes[node_idx_by_key(&on, &key)].id);
+                let id_off = element_id(off.core().tree.node(node_idx_by_key(&off, &key)).id);
+                let id_on = element_id(on.core().tree.node(node_idx_by_key(&on, &key)).id);
                 let bo = nodes_off.get(&id_off).and_then(|n| n.bounds());
                 let bn = nodes_on.get(&id_on).and_then(|n| n.bounds());
                 assert!(
@@ -778,7 +775,7 @@ fn a11y_bounds_match_disabled_across_scroll() {
 fn brute_pick_all<S>(rt: &Runtime<S>, x: f32, y: f32, transparent: bool) -> Vec<usize> {
     let core = rt.core();
     let order = core.paint.layer_paint_order();
-    let count = if order.is_empty() { core.tree.nodes.len() } else { order.len() };
+    let count = if order.is_empty() { core.tree.live_len() } else { order.len() };
     (0..count)
         .rev()
         .map(|k| if order.is_empty() { k } else { order[k] as usize })
@@ -889,7 +886,7 @@ fn pick_grid_spatial_parity_and_invalidation() {
                 let want_all = brute_pick_all(rt, x, y, transparent);
                 let got_all = rt.elements_at_with(x, y, pick);
                 let got_keys: Vec<_> = got_all.iter().map(|p| p.key()).collect();
-                let want_keys: Vec<_> = want_all.iter().map(|&i| core.tree.nodes[i].key.as_deref()).collect();
+                let want_keys: Vec<_> = want_all.iter().map(|&i| core.tree.node(i).key.as_deref()).collect();
                 assert_eq!(got_keys, want_keys, "{ctx} t={transparent} ({x},{y}): elements_at");
                 let got_top = rt.element_at_with(x, y, pick);
                 assert_eq!(got_top.as_ref().map(|p| p.key()), want_keys.first().copied(), "{ctx} t={transparent} ({x},{y}): element_at");

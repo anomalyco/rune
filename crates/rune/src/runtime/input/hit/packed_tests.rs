@@ -30,14 +30,14 @@ fn brute_top_hover<S>(rt: &Runtime<S>, x: f32, y: f32) -> Option<usize> {
             return None;
         }
         let i = *core.tree.node_index.get(&id)?;
-        (!core.subtree_exiting(i) && core.allowed(i) && !core.tree.nodes[i].focus.hover_below)
+        (!core.subtree_exiting(i) && core.allowed(i) && !core.tree.node(i).focus.hover_below)
             .then_some(i)
     })
 }
 
 fn brute_pick_top<S>(rt: &Runtime<S>, x: f32, y: f32, transparent: bool) -> Option<usize> {
     let core = rt.core();
-    let n = core.tree.nodes.len();
+    let n = core.tree.live_len();
     let order = core.paint.layer_paint_order();
     let count = if order.is_empty() { n } else { order.len() };
     (0..count)
@@ -196,8 +196,8 @@ fn packed_hit_entry_and_single_slice_grid_match_edge_cases() {
         if !modal_open {
             let hit = rt.core().top_hit(50.0, 365.0).unwrap();
             let hover = rt.core().top_hover_hit(50.0, 365.0).unwrap();
-            assert_eq!(rt.core().tree.nodes[hit].key.as_deref(), Some("pass-hover"));
-            assert_eq!(rt.core().tree.nodes[hover].key.as_deref(), Some("under-hover"));
+            assert_eq!(rt.core().tree.node(hit).key.as_deref(), Some("pass-hover"));
+            assert_eq!(rt.core().tree.node(hover).key.as_deref(), Some("under-hover"));
         }
     }
 }
@@ -295,7 +295,7 @@ fn pick_grid_matches_brute_force_and_picked_shares_node_rc_without_allocating() 
             let want = brute_pick_top(&rt, x, y, transparent);
             assert_eq!(
                 got.as_ref().map(|v| v.path()),
-                want.map(|i| rt.core().tree.nodes[i].path.as_str()),
+                want.map(|i| rt.core().tree.node(i).path.as_str()),
                 "pick_grid mismatch at ({x}, {y}) transparent={transparent}"
             );
         }
@@ -626,7 +626,7 @@ fn pick_interactive_via_packed_hits_and_sparse_el_data_match_brute_force() {
                 });
                 assert_eq!(
                     got.as_ref().map(|p| p.path()),
-                    brute_idx.map(|i| core.tree.nodes[i].path.as_str()),
+                    brute_idx.map(|i| core.tree.node(i).path.as_str()),
                     "{label} within={within:?} mismatch at ({x}, {y})"
                 );
             }
@@ -723,7 +723,7 @@ fn paint_keep_scroll_shift_preserves_packed_hits_without_rebuilding() {
             let pick = rt.element_at_with(40.0, y, Pick::new().interactive(true));
             assert_eq!(
                 pick.as_ref().map(|p| p.path()),
-                want.map(|i| rt.core().tree.nodes[i].path.as_str()),
+                want.map(|i| rt.core().tree.node(i).path.as_str()),
                 "step={step} interactive pick mismatch at y={y}"
             );
         }

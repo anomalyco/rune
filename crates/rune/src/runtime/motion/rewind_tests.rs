@@ -62,16 +62,14 @@ fn flatten_propagates_in_secure_top_down_from_secure_redacted_and_input_ancestor
 
     let by_key = |rt: &Runtime<FormState>, k: &str| {
         rt.tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some(k))
+            .find_slot(|n| n.key.as_deref() == Some(k))
             .unwrap_or_else(|| panic!("missing key {k}"))
     };
 
     for public_key in ["root", "portal-host", "public-branch", "public-leaf"] {
         let idx = by_key(&rt, public_key);
         assert!(
-            !rt.tree.nodes[idx].in_secure(),
+            !rt.tree.node(idx).in_secure(),
             "{public_key} must not have IN_SECURE"
         );
         assert!(!rt.tree.node_is_secure(idx));
@@ -90,7 +88,7 @@ fn flatten_propagates_in_secure_top_down_from_secure_redacted_and_input_ancestor
     ] {
         let idx = by_key(&rt, secure_key);
         assert!(
-            rt.tree.nodes[idx].in_secure(),
+            rt.tree.node(idx).in_secure(),
             "{secure_key} must propagate IN_SECURE"
         );
         assert!(rt.tree.node_is_secure(idx));
@@ -184,17 +182,15 @@ fn has_secure_nodes_and_record_rewind_redact_memo_and_exiting_children_under_tog
     for key in ["vault", "memo-inside-vault", "departing-secret"] {
         let idx = rt
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some(key))
+            .find_slot(|n| n.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("expected {key} in tree"));
         assert!(
-            rt.tree.nodes[idx].in_secure(),
+            rt.tree.node(idx).in_secure(),
             "{key} must have IN_SECURE under newly secured vault"
         );
         assert!(rt.tree.node_is_secure(idx));
     }
-    for i in 0..rt.tree.nodes.len() {
+    for i in 0..rt.tree.live_len() {
         assert_eq!(
             rt.tree.node_is_secure(i),
             types::TreeState::node_is_secure_in(&rt.tree.nodes, i),
@@ -218,22 +214,18 @@ fn has_secure_nodes_and_record_rewind_redact_memo_and_exiting_children_under_tog
     rt.update(|s, _| s.secure = false);
     for _ in 0..180 {
         rt.frame(1.0 / 60.0);
-        if !rt
+        if rt
             .tree
-            .nodes
-            .iter()
-            .any(|n| n.key.as_deref() == Some("departing-secret"))
+            .find_slot(|n| n.key.as_deref() == Some("departing-secret")).is_none()
         {
             break;
         }
     }
     let memo_idx = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("memo-inside-vault"))
+        .find_slot(|n| n.key.as_deref() == Some("memo-inside-vault"))
         .unwrap();
-    assert!(!rt.tree.nodes[memo_idx].in_secure());
+    assert!(!rt.tree.node(memo_idx).in_secure());
     assert!(!rt.tree.has_secure_nodes);
     assert!(!rt.motion.has_secure_nodes);
 
@@ -309,11 +301,9 @@ fn in_place_focus_sync_promotes_secure_input_without_commit_and_invalidates_prev
 
     let second_idx = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("promoted-second"))
+        .find_slot(|n| n.key.as_deref() == Some("promoted-second"))
         .unwrap();
-    let second_path = rt.tree.nodes[second_idx].path.to_string();
+    let second_path = rt.tree.node(second_idx).path.to_string();
 
     let commits_before = rt.stats.commits;
     // Mutate `second` to secure in app state WITHOUT marking a commit dirty, then run an in-place
@@ -328,7 +318,7 @@ fn in_place_focus_sync_promotes_secure_input_without_commit_and_invalidates_prev
     );
     assert!(rt.tree.has_secure_nodes);
     assert!(rt.motion.has_secure_nodes);
-    assert!(rt.tree.nodes[second_idx].in_secure());
+    assert!(rt.tree.node(second_idx).in_secure());
     assert!(rt.tree.node_is_secure(second_idx));
     assert!(rt.element_is_secure(&second_path));
 
@@ -404,12 +394,12 @@ fn prune_exited_attributes_work_to_apply_frame_stage_only_when_nodes_exist() {
     let mut saw_prune_apply = false;
     for step in 0..180u64 {
         events.borrow_mut().clear();
-        let was_present = rt.tree.nodes.iter().any(|n| n.id == fading_id);
+        let was_present = rt.tree.find_slot(|n| n.id == fading_id).is_some();
         {
             let _scope = obs.scope_stages(Some(10 + step));
             rt.frame(1.0 / 60.0);
         }
-        let still_present = rt.tree.nodes.iter().any(|n| n.id == fading_id);
+        let still_present = rt.tree.find_slot(|n| n.id == fading_id).is_some();
         if was_present && !still_present {
             let apply_events: Vec<_> = events
                 .borrow()
@@ -436,10 +426,10 @@ fn record_rewind_reference<S: 'static>(rt: &Runtime<S>, ref_r: &Rewind) {
     let c = rt.core();
     let mut tape = ref_r.lock();
     tape.begin(c.clock, c.viewport);
-    if c.paint.drawn.len() == c.tree.nodes.len()
-        && c.paint.inh_scratch.len() == c.tree.nodes.len()
+    if c.paint.drawn.len() == c.tree.live_len()
+        && c.paint.inh_scratch.len() == c.tree.live_len()
     {
-        for (i, n) in c.tree.nodes.iter().enumerate() {
+        for (i, n) in c.tree.walk_nodes() {
             if (n.key.is_none() && n.trace_name.is_none()) || !c.paint.was_seen(i, true) {
                 continue;
             }
@@ -705,15 +695,11 @@ fn record_rewind_slot_deltas_falls_back_on_duplicate_keys_preserving_first_sampl
 
     let first_idx = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("dup-a"))
+        .find_slot(|n| n.key.as_deref() == Some("dup-a"))
         .expect("dup-a node");
     let second_idx = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("dup-b"))
+        .find_slot(|n| n.key.as_deref() == Some("dup-b"))
         .expect("dup-b node");
     let first_rect = rt.paint.drawn[first_idx];
 
@@ -723,7 +709,7 @@ fn record_rewind_slot_deltas_falls_back_on_duplicate_keys_preserving_first_sampl
     let mut deltas = Vec::new();
     {
         let core = rt.core_mut();
-        core.tree.nodes[second_idx].path = core.tree.nodes[first_idx].path.clone();
+        core.tree.node_mut(second_idx).path = core.tree.node(first_idx).path.clone();
         core.motion.rewind_cache.borrow_mut().invalidate();
         core.clock += 1.0 / 60.0;
         core.paint.drawn[second_idx] = [99.0, 77.0, 80.0, 30.0];
@@ -741,8 +727,8 @@ fn record_rewind_slot_deltas_falls_back_on_duplicate_keys_preserving_first_sampl
     let clip = rt.state.rewind.snapshot_clip();
     let last_frame = clip.frame(clip.len() - 1);
     let dup_key = crate::rewind::StableKey::for_path(
-        rt.tree.nodes[first_idx].path.as_str(),
-        rt.tree.nodes[first_idx].id.0,
+        rt.tree.node(first_idx).path.as_str(),
+        rt.tree.node(first_idx).id.0,
     );
     let (_, shot) = last_frame
         .into_iter()
@@ -957,19 +943,19 @@ fn incremental_rewind_target_cache_carries_surviving_nodes_and_invalidates_on_br
         let t = rt.state.rewind.lock();
         (t.tape_id(), t.compaction_epoch(), t.serial(), t.delta_epoch())
     };
-    let a_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("a")).unwrap();
-    let e_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("extra")).unwrap();
+    let a_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("a")).unwrap();
+    let e_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("extra")).unwrap();
     {
         let core = rt.core_mut();
-        let orig_path = core.tree.nodes[e_idx].path.clone();
-        core.tree.nodes[e_idx].path = core.tree.nodes[a_idx].path.clone();
+        let orig_path = core.tree.node(e_idx).path.clone();
+        core.tree.node_mut(e_idx).path = core.tree.node(a_idx).path.clone();
         core.tree.nodes_changed();
         let lists = core.node_lists();
         let ng = core.tree.nodes_gen();
         let mut c = core.motion.rewind_cache.borrow_mut();
         assert!(!c.rebuild_for_test(tid, &core.tree.nodes, ng, ep, ser, de, true, false, lists.rewind_targets(&core.tree.nodes), |_| None));
         assert!(!c.is_baseline_synced());
-        core.tree.nodes[e_idx].path = orig_path;
+        core.tree.node_mut(e_idx).path = orig_path;
         core.tree.nodes_changed();
     }
     // Swapping to a new `Rewind` tape rebuilds fresh and stays consistent.

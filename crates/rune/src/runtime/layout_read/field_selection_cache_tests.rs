@@ -356,8 +356,8 @@ fn deferred_paragraph_fill_stays_in_place_and_invalidates_cache() {
 
     let (id_before, id_after) = {
         let core = rt.core_mut();
-        let idx = core.tree.nodes.iter().position(|n| n.named("editor")).expect("editor node");
-        let mut pl = match core.tree.nodes[idx].take_text_layout() {
+        let idx = core.tree.find_slot(|n| n.named("editor")).expect("editor node");
+        let mut pl = match core.tree.node_mut(idx).take_text_layout() {
             Some(TextLayout::Paragraphs(p)) => p,
             _ => panic!("expected ParagraphLayout"),
         };
@@ -368,7 +368,7 @@ fn deferred_paragraph_fill_stays_in_place_and_invalidates_cache() {
         assert_eq!(Rc::as_ptr(&pl), ptr_before, "cache must not hold Rc/Weak blocking in-place fill");
         assert!(!pl.waiting());
         let id_after = pl.id();
-        core.tree.nodes[idx].set_text_layout(Some(TextLayout::Paragraphs(pl)));
+        core.tree.node_mut(idx).set_text_layout(Some(TextLayout::Paragraphs(pl)));
         (id_before, id_after)
     };
     assert!(id_after > id_before, "fill_paragraphs_in_place must advance ParagraphLayout::id()");

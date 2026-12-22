@@ -18,7 +18,7 @@ fn forced_rings_skip_a_control_whose_part_draws_its_own() {
     let mut rt = Runtime::new((), view, (200.0, 120.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let core = rt.core();
-    let at = |key: &str| core.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect(key);
+    let at = |key: &str| core.tree.find_slot(|n| n.key.as_deref() == Some(key)).expect(key);
     let plain = at("plain");
     let wrapped = at("wrapped");
     assert!(core.forced_default_ring(plain), "a plain control draws the default ring");
@@ -37,7 +37,7 @@ fn button_row() -> Runtime<()> {
 
 /// The tree indices of [`button_row`]'s buttons, in key order.
 fn button_indices(core: &RuntimeCore) -> Vec<usize> {
-    let mut at: Vec<(u32, usize)> = core.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
+    let mut at: Vec<(u32, usize)> = core.tree.walk_nodes().filter_map(|(i, n)| {
         let k = n.key.as_deref()?.strip_prefix('b')?;
         Some((k.parse().ok()?, i))
     }).collect();

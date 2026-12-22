@@ -338,9 +338,9 @@ fn settled_virtual_rows_leaves_growth_vecs_empty_while_active_growth_populates_b
         assert_bit_exact_parity(&rt, &fresh, &format!("active growth step={step}"));
         if !rt.paint.row_h.is_empty() {
             saw_active = true;
-            assert_eq!(rt.paint.row_dy.len(), rt.tree.nodes.len());
-            assert_eq!(rt.paint.row_h.len(), rt.tree.nodes.len());
-            assert_eq!(rt.paint.row_mask.len(), rt.tree.nodes.len());
+            assert_eq!(rt.paint.row_dy.len(), rt.tree.live_len());
+            assert_eq!(rt.paint.row_h.len(), rt.tree.live_len());
+            assert_eq!(rt.paint.row_mask.len(), rt.tree.live_len());
             assert_eq!(rt.paint.row_dy, fresh.paint.row_dy, "active growth row_dy must match fresh");
             assert_eq!(rt.paint.row_h, fresh.paint.row_h, "active growth row_h must match fresh");
             assert_eq!(rt.paint.row_mask, fresh.paint.row_mask, "active growth row_mask must match fresh");

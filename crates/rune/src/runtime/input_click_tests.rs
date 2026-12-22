@@ -623,8 +623,8 @@ fn clicking_centered_end_aligned_rtl_and_multiline_inputs_hits_drawn_glyphs() {
 
     // Drawn window coordinates of byte `byte` inside field `key`, computed by the canonical paint rule.
     let drawn_byte_pt = |rt: &Runtime<AlignForm>, key: &str, byte: usize| -> (f32, f32) {
-        let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
-        let n = &rt.tree.nodes[i];
+        let i = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap();
+        let n = rt.tree.node(i);
         let spec = n.text().unwrap();
         let flow = n.text_layout().unwrap().view();
         let s = rt.env.scale;

@@ -6,8 +6,8 @@ use crate::{
 };
 
 fn scroll_y<S>(rt: &Runtime<S>, key: &str) -> f64 {
-    let i = rt.tree.nodes.iter().position(|n| n.named(key)).expect("scroll viewport");
-    rt.scroll.scrolls.get(&rt.tree.nodes[i].id).expect("scroll state").offset
+    let i = rt.tree.find_slot(|n| n.named(key)).expect("scroll viewport");
+    rt.scroll.scrolls.get(&rt.tree.node(i).id).expect("scroll state").offset
 }
 
 #[test]

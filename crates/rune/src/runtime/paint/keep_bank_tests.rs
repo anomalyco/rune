@@ -212,7 +212,7 @@ fn paint_bank_ignores_outgoing_frame_moved_when_stamp_matches() {
         assert_eq!(inst_bytes(&banked), inst_bytes(&fresh), "step {step} parity");
     }
 
-    let row0_idx = banked.core().tree.nodes.iter().position(|n| n.id == row0_id).expect("row-0 back");
+    let row0_idx = banked.core().tree.find_slot(|n| n.id == row0_id).expect("row-0 back");
     let k = banked.core().paint.keep.or_init();
     assert!(k.last_swapped_from_bank());
     assert_eq!(k.scan_flags[row0_idx] & SCAN_MOVED, 0, "matching BankStamp must not be kept SCAN_MOVED from outgoing k.moved");
@@ -289,8 +289,8 @@ fn run_settled_prop_bank_invalidation(
     banked.frame(3.0 / 60.0);
     fresh.frame(3.0 / 60.0);
 
-    let b_idx = banked.core().tree.nodes.iter().position(|n| n.id == b_id).expect("target back");
-    assert_eq!(banked.core().tree.nodes[b_idx].epoch, epoch0, "{target_key}: epoch must stay stable");
+    let b_idx = banked.core().tree.find_slot(|n| n.id == b_id).expect("target back");
+    assert_eq!(banked.core().tree.node(b_idx).epoch, epoch0, "{target_key}: epoch must stay stable");
     assert_eq!(
         banked.core().scene.presented(b_id).expect("returned presented").flags,
         flags0,
@@ -445,7 +445,7 @@ fn paint_bank_incremental_stamps_reuse_unchanged_spans_and_match_oracle() {
 
     // Frame 0: cold initial capture.
     rt.frame(0.0);
-    let n = rt.core().tree.nodes.len();
+    let n = rt.core().tree.live_len();
     assert!(n >= 164);
 
     // Frame 1: single fixed-size header leaf edits; both sibling lists copy incrementally.
@@ -544,7 +544,7 @@ fn paint_bank_skips_capture_when_spatial_nodes_enabled_and_reuses_shifted_spans_
     rt.set_paint_keep_strict(true);
     rt.set_paint_keep_copies(true);
     rt.frame(0.0);
-    let n = rt.core().tree.nodes.len();
+    let n = rt.core().tree.live_len();
     rt.update_if(|_, tx| { tx.scroll_to_instant("vp", 0.0, 20.0); false });
     for _ in 0..4 { rt.frame(1.0 / 60.0); }
     let enabled = cfg!(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")));

@@ -30,7 +30,7 @@ fn runtime_rest_shrinks_retained_tables_prunes_exited_paths_and_preserves_paint_
     rt.a11y_activate("Test");
     rt.frame(0.0);
     let _ = rt.a11y_update();
-    assert!(rt.tree.nodes.len() > 1500);
+    assert!(rt.tree.live_len() > 1500);
     assert!(rt.tree.path_ids.len() > 1500);
 
     // Switch to the small start page and let exits finish.
@@ -41,7 +41,7 @@ fn runtime_rest_shrinks_retained_tables_prunes_exited_paths_and_preserves_paint_
         }
     }
     let _ = rt.a11y_update();
-    assert!(rt.tree.nodes.len() < 10);
+    assert!(rt.tree.live_len() < 10);
 
     rt.rest();
     assert!(rt.tree.path_ids.len() <= 16, "exited paths pruned: {}", rt.tree.path_ids.len());
@@ -436,8 +436,8 @@ fn rest_shrinks_motion_and_paint_collections_and_prunes_dead_entries() {
     });
     rt.frame(1.0 / 60.0);
 
-    let live_id = rt.tree.nodes[0].id;
-    let live_path = rt.tree.nodes[0].path.clone();
+    let live_id = rt.tree.node(0).id;
+    let live_path = rt.tree.node(0).path.clone();
     rt.motion.bloat_for_rest_test(live_id, live_path.to_string(), dead_id);
     rt.paint.reserve_element_shaders_for_test(512);
     rt.paint.edge_top.reserve(512);
@@ -538,7 +538,7 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
     for _ in 0..120 {
         assert!(rt.frame(1.0 / 60.0), "spinner loop keeps window animating");
     }
-    assert!(rt.core().tree.nodes.len() < 16, "exits finished before active trim");
+    assert!(rt.core().tree.live_len() < 16, "exits finished before active trim");
     assert!(rt.core().text.cached_layout_count() >= 400, "stale layouts stayed cached while continuously drawing");
     let commits_before = rt.stats.commits;
     let page0_height = rt.core().images.pages[0].height;
@@ -840,9 +840,7 @@ fn runtime_rest_preserves_visible_inline_masks_after_paint_keep_and_text_quads_f
     let before_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
     let visible_layout = rt
         .tree
-        .nodes
-        .iter()
-        .enumerate()
+        .walk_nodes()
         .find_map(|(i, n)| {
             rt.paint.was_seen(i, false)
                 .then(|| n.text_layout().and_then(crate::text::TextLayout::single).cloned())

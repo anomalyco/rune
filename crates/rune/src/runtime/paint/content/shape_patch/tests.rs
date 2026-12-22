@@ -47,9 +47,7 @@ static TEST_SPINNER: crate::Icon = crate::Icon {
 fn node_idx_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
@@ -398,7 +396,7 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
                 .any(|q| q.kind() == Some(crate::render::Kind::Layer)),
             "{label}: test scene must emit KIND_LAYER"
         );
-        let chart_id = checked.core().tree.nodes[node_idx_of(&checked, "chart")].id;
+        let chart_id = checked.core().tree.node(node_idx_of(&checked, "chart")).id;
         assert!(
             checked.core().paint.fast.or_init().shape_slots[&chart_id].in_open_layer,
             "{label}: chart slot must record in_open_layer == true"
@@ -481,7 +479,7 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
             }
             Case::InsideRaise | Case::InsideLiftedAnchor => {
                 let chart_idx = node_idx_of(&rt, "chart");
-                let chart_id = rt.core().tree.nodes[chart_idx].id;
+                let chart_id = rt.core().tree.node(chart_idx).id;
                 assert!(
                     !rt.core().paint.keep.or_init().recs[chart_idx].keep(),
                     "{label}: Pass-1 lifted chart must have rec.keep == false"
@@ -584,7 +582,7 @@ fn loop_step_recycles_staged_shape_spares_and_restores_on_decline_and_rest() {
     rt.set_system_reduced_motion(false);
     rt.frame(0.0);
     rt.core_mut().wall_start = Some(crate::time::now());
-    let chart_id = rt.core().tree.nodes[node_idx_of(&rt, "chart")].id;
+    let chart_id = rt.core().tree.node(node_idx_of(&rt, "chart")).id;
     let ptr_a = seen_ops_ptrs.borrow()[0];
 
     // Step 1 allocates buffer B for staging and stores evicted buffer A in staged_shape_spares.

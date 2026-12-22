@@ -273,7 +273,7 @@ fn node_lists_tracks_drawn_rect_observers_and_updates_in_o_k() {
     rt.frame(0.0);
 
     let lists = rt.core_mut().node_lists();
-    let expected: Vec<usize> = rt.core().tree.nodes.iter().enumerate()
+    let expected: Vec<usize> = rt.core().tree.walk_nodes()
         .filter(|(_, n)| matches!(n.key.as_deref(), Some("obs-a" | "obs-b")))
         .map(|(i, _)| i)
         .collect();
@@ -295,7 +295,7 @@ fn node_lists_tracks_drawn_rect_observers_and_updates_in_o_k() {
     rt.frame(0.0);
     let lists2 = rt.core_mut().node_lists();
     assert_eq!(lists2.drawn_rect.len(), 1);
-    assert_eq!(rt.core().tree.nodes[lists2.drawn_rect[0]].key.as_deref(), Some("obs-a"));
+    assert_eq!(rt.core().tree.node(lists2.drawn_rect[0]).key.as_deref(), Some("obs-a"));
 }
 
 #[test]
@@ -556,7 +556,7 @@ fn observer_reports_gate_static_frames_and_shared_hover_reuses_scratch() {
     assert!(rt.state.drawns.len() > drawn_before_spring, "on_drawn_layout fired once spring settled");
 
     // Shared hover reuses hover_hold.shared_hovered scratch and leaves it cleared (0 retained Rc<str>).
-    let shared_a_y = rt.core().node_target(rt.core().tree.nodes.iter().position(|n| n.named("shared-a")).unwrap())[1] + 5.0;
+    let shared_a_y = rt.core().node_target(rt.core().tree.find_slot(|n| n.named("shared-a")).unwrap())[1] + 5.0;
     rt.pointer_move(20.0, shared_a_y);
     rt.frame(1.0 / 60.0);
     let cap0 = rt.core().pointer.hover_hold().shared_hovered.capacity();

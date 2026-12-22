@@ -27,9 +27,7 @@ fn solid_pixels(w: u32, h: u32, rgba: [u8; 4]) -> Pixels {
 fn idx_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
@@ -147,9 +145,9 @@ fn paint_keep_copies_rebuilt_unchanged_nodes_without_memo() {
         rt.frame(0.0);
     }
 
-    let toolbar_epoch0 = strict.core().tree.nodes[idx_of(&strict, "toolbar")].epoch;
-    let status_epoch0 = strict.core().tree.nodes[idx_of(&strict, "status")].epoch;
-    let counter_epoch0 = strict.core().tree.nodes[idx_of(&strict, "counter_text")].epoch;
+    let toolbar_epoch0 = strict.core().tree.node(idx_of(&strict, "toolbar")).epoch;
+    let status_epoch0 = strict.core().tree.node(idx_of(&strict, "status")).epoch;
+    let counter_epoch0 = strict.core().tree.node(idx_of(&strict, "counter_text")).epoch;
 
 
     // Trigger a full view rebuild by mutating only `counter`.
@@ -172,17 +170,17 @@ fn paint_keep_copies_rebuilt_unchanged_nodes_without_memo() {
 
     // Unchanged rebuilt subtrees must keep their epochs and be clean & copied.
     assert_eq!(
-        strict.core().tree.nodes[idx_of(&strict, "toolbar")].epoch,
+        strict.core().tree.node(idx_of(&strict, "toolbar")).epoch,
         toolbar_epoch0,
         "rebuilt unchanged toolbar must preserve its epoch",
     );
     assert_eq!(
-        strict.core().tree.nodes[idx_of(&strict, "status")].epoch,
+        strict.core().tree.node(idx_of(&strict, "status")).epoch,
         status_epoch0,
         "rebuilt unchanged status bar must preserve its epoch",
     );
     assert_ne!(
-        strict.core().tree.nodes[idx_of(&strict, "counter_text")].epoch,
+        strict.core().tree.node(idx_of(&strict, "counter_text")).epoch,
         counter_epoch0,
         "changed counter text must get a new epoch",
     );
@@ -809,8 +807,8 @@ fn viewport_resize_keeps_interior_and_repaints_edge_straddling_and_offscreen_scr
     let assert_full_parity = |copy: &Runtime<State>, fresh: &Runtime<State>, label: &str| {
         assert_paint_matches(copy, fresh, label);
         assert_eq!(copy.core().paint.seen, fresh.core().paint.seen, "{label}: seen differs");
-        let n = copy.core().tree.nodes.len();
-        assert_eq!(n, fresh.core().tree.nodes.len(), "{label}: node count differs");
+        let n = copy.core().tree.live_len();
+        assert_eq!(n, fresh.core().tree.live_len(), "{label}: node count differs");
         for idx in 0..n {
             let ch = &copy.core().paint.inh_scratch[idx];
             let fh = &fresh.core().paint.inh_scratch[idx];

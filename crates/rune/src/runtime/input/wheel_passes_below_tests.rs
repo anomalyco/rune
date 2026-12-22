@@ -471,8 +471,8 @@ fn non_finite_wheel_inputs_and_bounds_are_ignored_and_sanitized() {
 
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let idx = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
-    let id = rt.tree.nodes[idx].id;
+    let idx = rt.tree.find_slot(|n| n.named("vp")).expect("vp");
+    let id = rt.tree.node(idx).id;
     assert!(rt.core().wheel_target(50.0, 50.0, -20.0, WheelStart::Unknown).is_some());
     assert!(rt.core().wheel_x_target(50.0, 50.0, -20.0, 0.0, WheelStart::Unknown).is_some());
 

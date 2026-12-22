@@ -490,7 +490,7 @@ fn on_visible_on_drawn_layout_and_drawn_rect_into_offscreen_match_fresh_paint() 
         assert_eq!(rt.state.live_onscreen.get(), fresh.state.live_onscreen.get(), "step={step}: onscreen drawn_rect_into differs");
     }
     assert_ne!(rt.state.live_onscreen.get(), [0.0; 4], "onscreen drawn_rect_into must track real shifted rect");
-    assert_ne!(rt.state.live_offscreen.get(), [0.0; 4], "offscreen drawn_rect_into must track real shifted rect (nodes={})", rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some("o180")));
+    assert_ne!(rt.state.live_offscreen.get(), [0.0; 4], "offscreen drawn_rect_into must track real shifted rect (nodes={})", rt.tree.find_slot(|n| n.key.as_deref() == Some("o180")).is_some());
     assert_eq!(rt.state.visible_log, fresh.state.visible_log, "on_visible sequence differs");
     assert!(!rt.state.visible_log.is_empty(), "on_visible must fire as rows cross the viewport");
     assert_eq!(rt.state.drawn_log, fresh.state.drawn_log, "on_drawn_layout sequence differs");

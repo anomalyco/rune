@@ -10,7 +10,7 @@ use crate::{
 fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
     rt.core()
         .focused_index()
-        .and_then(|i| rt.core().tree.nodes[i].key.as_deref().map(str::to_owned))
+        .and_then(|i| rt.core().tree.node(i).key.as_deref().map(str::to_owned))
 }
 
 fn focused_path<S: 'static>(rt: &Runtime<S>) -> Option<String> {
@@ -21,11 +21,9 @@ fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
     let core = rt.core();
     let i = core
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.named(key))
+        .find_slot(|n| n.named(key))
         .unwrap_or_else(|| panic!("missing scroll viewport {key:?}"));
-    let id = core.tree.nodes[i].id;
+    let id = core.tree.node(i).id;
     core.scroll.scrolls.get(&id).map_or(0.0, |s| s.offset)
 }
 
@@ -769,12 +767,12 @@ fn scoped_caret_traversal_preserves_mounted_virtual_row_layout() {
     let caret_key = {
         let core = rt.core();
         core.caret_browse_focus_in(&core.tree.nodes)
-            .and_then(|(fi, _, _)| core.tree.nodes[fi].key.as_deref().map(str::to_owned))
+            .and_then(|(fi, _, _)| core.tree.node(fi).key.as_deref().map(str::to_owned))
     };
     assert_eq!(caret_key.as_deref(), Some("t29"), "backward entry must mount and land on final virtual row");
     assert_eq!(
         rt.core().commit.layout.live_count(),
-        rt.core().tree.nodes.len(),
+        rt.core().tree.live_len(),
         "outer finalizer must not clobber the layout installed by the reentrant virtual scroll commit"
     );
 }

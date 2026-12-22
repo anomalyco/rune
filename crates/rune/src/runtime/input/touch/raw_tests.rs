@@ -566,7 +566,7 @@ fn scale_and_rotate_transforms_map_to_local_and_preserve_window_and_size() {
     rt.touch(1, TouchPhase::Ended, 120.0, 110.0, 0.02);
 
     // Rotated 100x100 at (300, 100) has center (350, 150); +30 window pt right maps along local Y.
-    let rot_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("rotated")).unwrap();
+    let rot_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("rotated")).unwrap();
     let expected_rot = rt.core().to_local(rot_idx, 380.0, 150.0);
     rt.touch(2, TouchPhase::Started, 380.0, 150.0, 0.03);
     rt.touch(2, TouchPhase::Ended, 380.0, 150.0, 0.04);

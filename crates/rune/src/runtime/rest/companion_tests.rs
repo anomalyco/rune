@@ -260,7 +260,7 @@ fn trim_unused_releases_spare_nodes_after_zero_commit_window_and_keeps_warm_duri
     });
     rt.frame(1.0 / 60.0);
 
-    let live_nodes = rt.tree.nodes.len();
+    let live_nodes = rt.tree.live_len();
     assert!(live_nodes >= 1000, "expected >= 1000 nodes, got {live_nodes}");
     assert!(
         rt.tree.spare_nodes.capacity() >= live_nodes,

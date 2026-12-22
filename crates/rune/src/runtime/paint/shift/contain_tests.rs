@@ -9,9 +9,7 @@ fn rgb(r: f32, g: f32, b: f32) -> Color {
 
 fn node_idx_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
@@ -912,7 +910,7 @@ fn deep_scrolled_exiting_subtree_reuses_descendants_during_stationary_fade() {
         let viewer_ids: Vec<_> = copy.tree.nodes[vi0..v_end0].iter().map(|n| n.id).collect();
         let mi0 = node_idx_by_key(&copy, "md_root");
         assert!(copy.paint.inh_scratch[mi0].dy.abs() > 65_536.0, "scale={scale}: expected dy past 65536 pt, got {}", copy.paint.inh_scratch[mi0].dy);
-        let r0_id = copy.tree.nodes[node_idx_by_key(&copy, "r-0")].id;
+        let r0_id = copy.tree.node(node_idx_by_key(&copy, "r-0")).id;
         assert!(copy.hit.hits.iter().any(|(id, _)| *id == r0_id), "scale={scale}: r-0 must hit at bottom");
 
         for r in [&mut strict, &mut copy, &mut fresh] { r.update(|open, _| *open = false); }

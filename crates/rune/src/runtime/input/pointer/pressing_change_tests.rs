@@ -6,7 +6,7 @@ use crate::runtime::{Env, Node, Runtime};
 use crate::{Cx, TouchPhase};
 
 fn thumb_width<S: 'static>(rt: &Runtime<S>, key: &str) -> f32 {
-    let idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
+    let idx = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap();
     let b = rt.drawn_box(idx);
     b[2] - b[0]
 }
@@ -758,8 +758,8 @@ fn press_scale_inset_rejects_invalid_dims_and_clears_active_scale_track() {
     rt.set_system_reduced_motion(true);
     rt.frame(0.0);
 
-    let idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("btn")).unwrap();
-    let id = rt.tree.nodes[idx].id;
+    let idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("btn")).unwrap();
+    let id = rt.tree.node(idx).id;
     rt.pointer_move(10.0, 10.0);
     rt.pointer_down(10.0, 10.0);
     rt.frame(0.0);
@@ -773,7 +773,7 @@ fn press_scale_inset_rejects_invalid_dims_and_clears_active_scale_track() {
         [0.0, 0.0, 0.0, 40.0],
         [20.0, 0.0, 10.0, 40.0],
     ] {
-        assert_eq!(rt.core().tree.nodes[idx].press_scale_opt(bad), None, "bad={bad:?}");
+        assert_eq!(rt.core().tree.node(idx).press_scale_opt(bad), None, "bad={bad:?}");
     }
     let mut active = vec![id];
     { let c = rt.core_mut(); c.tree.root_origins[idx] = [0.0, 0.0]; crate::runtime::types::set_local_override(&mut c.tree.local_overrides, &mut c.tree.nodes[idx], crate::runtime::MRect::new(0.0, 0.0, f32::INFINITY, 40.0)); }

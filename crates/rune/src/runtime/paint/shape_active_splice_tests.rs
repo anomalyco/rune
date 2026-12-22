@@ -138,7 +138,7 @@ fn active_shape_only_splice_skips_build_for_fixed_len_live_shape_and_live_rev_wi
     let mut presented = None;
     Presented::record(&mut presented, &rt, &cfg, false);
     let build0 = rt.core().tree.build_gen;
-    let total_nodes = rt.core().tree.nodes.len() as u32;
+    let total_nodes = rt.core().tree.live_len() as u32;
 
     // 1. Consecutive fixed-length LiveShape + LiveRev updates splice in place without full build().
     for phase in 1..=3u32 {

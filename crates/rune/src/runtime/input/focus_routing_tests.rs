@@ -34,8 +34,8 @@ fn menu_runtime(state: Menu) -> Runtime<Menu> {
     rt.frame(0.0); rt
 }
 fn highlighted(rt: &Runtime<Menu>) -> Option<String> {
-    (0..rt.tree.nodes.len()).find(|&i| rt.tree.nodes[i].focus.highlight.is_some() && rt.highlight_visible(i))
-        .and_then(|i| rt.tree.nodes[i].key.as_deref().map(str::to_owned))
+    (0..rt.tree.live_len()).find(|&i| rt.tree.node(i).focus.highlight.is_some() && rt.highlight_visible(i))
+        .and_then(|i| rt.tree.node(i).key.as_deref().map(str::to_owned))
 }
 
 #[test]

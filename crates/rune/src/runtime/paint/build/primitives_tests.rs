@@ -735,8 +735,8 @@ fn opacity_only_presence_stays_still_and_scaling_child_exit_stays_moving() {
     rt.frame(0.0);
     rt.update(|show, _| *show = false);
     rt.frame(1.0 / 60.0);
-    let leaving = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("leaving")).expect("exiting child still mounted");
-    let fade_lbl = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("fade-label")).expect("fading label mounted");
+    let leaving = rt.tree.find_slot(|n| n.key.as_deref() == Some("leaving")).expect("exiting child still mounted");
+    let fade_lbl = rt.tree.find_slot(|n| n.key.as_deref() == Some("fade-label")).expect("fading label mounted");
     assert!(rt.paint.inh_scratch[leaving].scale_motion == ScaleMotion::Moving, "scaling child_exit must enter ScaleMotion::Moving");
     assert!(rt.paint.inh_scratch[fade_lbl].scale_motion == ScaleMotion::Still, "opacity-only transition must stay ScaleMotion::Still");
 }

@@ -192,7 +192,7 @@ fn shift_plan_reuses_rows_under_constant_quantized_rigid_corr_with_bit_exact_par
         assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
         assert_instances_byte_identical(&copy, &fresh, &label);
 
-        if let Some(card_idx) = copy.tree.nodes.iter().position(|n| n.named("plain-card")) {
+        if let Some(card_idx) = copy.tree.find_slot(|n| n.named("plain-card")) {
             let cold = copy.paint.inh_cold_of(&copy.paint.inh_scratch[card_idx]);
             if cold.rigid_gliding[1] && cold.rigid_corr[1] != 0.0 && copy.paint_keep_last_kept() > 0 {
                 nonzero_corr_kept_frames += 1;
@@ -207,8 +207,8 @@ fn shift_plan_reuses_rows_under_constant_quantized_rigid_corr_with_bit_exact_par
         }
         #[cfg(debug_assertions)]
         {
-            let plain_idx = strict.tree.nodes.iter().position(|n| n.named("plain-card")).unwrap();
-            let text_idx = strict.tree.nodes.iter().position(|n| n.named("text-card")).unwrap();
+            let plain_idx = strict.tree.find_slot(|n| n.named("plain-card")).unwrap();
+            let text_idx = strict.tree.find_slot(|n| n.named("text-card")).unwrap();
             let text_cold = strict.paint.inh_cold_of(&strict.paint.inh_scratch[text_idx]);
             if text_cold.rigid_gliding[1] && text_cold.rigid_corr[1] != 0.0 {
                 if let Some(plan) = strict.paint.keep.or_init().verify_shift[plain_idx]
@@ -559,7 +559,7 @@ fn svg_icon_and_outline_row_reuses_fractional_shifts_and_quantized_settle_transi
                 saw_outline_glyph = true;
             }
 
-            let c_idx = copy.tree.nodes.iter().position(|n| n.named("icon-row")).unwrap();
+            let c_idx = copy.tree.find_slot(|n| n.named("icon-row")).unwrap();
             let c_cold = copy.paint.inh_cold_of(&copy.paint.inh_scratch[c_idx]);
             if c_cold.rigid_gliding[1] {
                 let cy = c_cold.rigid_corr[1];
@@ -578,12 +578,10 @@ fn svg_icon_and_outline_row_reuses_fractional_shifts_and_quantized_settle_transi
 
             #[cfg(debug_assertions)]
             {
-                let s_row = strict.tree.nodes.iter().position(|n| n.named("icon-row")).unwrap();
+                let s_row = strict.tree.find_slot(|n| n.named("icon-row")).unwrap();
                 let s_icon = strict
                     .tree
-                    .nodes
-                    .iter()
-                    .position(|n| n.named("icon-only-row"))
+                    .find_slot(|n| n.named("icon-only-row"))
                     .unwrap();
                 let s_cold = strict.paint.inh_cold_of(&strict.paint.inh_scratch[s_row]);
                 if s_cold.rigid_gliding[1] {
@@ -716,7 +714,7 @@ fn atlas_rasterized_text_still_misses_fractional_shifts_at_125x_and_150x() { let
             assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
             assert_instances_byte_identical(&copy, &fresh, &label);
 
-            let s_row = strict.tree.nodes.iter().position(|n| n.named("atlas-row")).unwrap();
+            let s_row = strict.tree.find_slot(|n| n.named("atlas-row")).unwrap();
             let s_cold = strict.paint.inh_cold_of(&strict.paint.inh_scratch[s_row]);
             let k = strict.paint.keep.or_init();
             if (k.shift[s_row].flags & HAS_ATLAS_GLYPH) != 0 {
@@ -797,7 +795,7 @@ fn check_guarded_glide(
             assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
             assert_instances_byte_identical(&copy, &fresh, &label);
             matched_inst |= copy.instances.iter().any(&saw_inst);
-            let s_row = strict.tree.nodes.iter().position(|n| n.named(row_key)).unwrap();
+            let s_row = strict.tree.find_slot(|n| n.named(row_key)).unwrap();
             let s_cold = strict.paint.inh_cold_of(&strict.paint.inh_scratch[s_row]);
             let corr_changed = if s_cold.rigid_gliding[axis] {
                 let c = s_cold.rigid_corr[axis];
@@ -905,7 +903,7 @@ fn icon_only_shifted_and_unshifted_reuse_keeps_has_outlines_false() { let _sp = 
             assert_instances_byte_identical(&copy, &fresh, &label);
             assert!(!copy.paint.keep.or_init().has_outlines, "{label}: copy set has_outlines for icon-only scene");
             assert!(!strict.paint.keep.or_init().has_outlines, "{label}: strict set has_outlines for icon-only scene");
-            let s_icon = strict.tree.nodes.iter().position(|n| n.named("icon-only-row")).unwrap();
+            let s_icon = strict.tree.find_slot(|n| n.named("icon-only-row")).unwrap();
             let k = strict.paint.keep.or_init();
             let s_sr = k.shift[s_icon];
             assert_eq!(s_sr.extra_flags & HAS_TRUE_OUTLINE, 0, "{label}: icon-only row must not set HAS_TRUE_OUTLINE");
@@ -1017,9 +1015,9 @@ fn sibling_dot_cycle_allows_outline_and_plain_rigid_corr_reuse_while_inner_rejec
             assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
             assert_instances_byte_identical(&copy, &fresh, &label);
 
-            let s_plain = strict.tree.nodes.iter().position(|n| n.named("plain-row")).unwrap();
-            let s_outline = strict.tree.nodes.iter().position(|n| n.named("outline-row")).unwrap();
-            let s_dot = strict.tree.nodes.iter().position(|n| n.named("dot-row")).unwrap();
+            let s_plain = strict.tree.find_slot(|n| n.named("plain-row")).unwrap();
+            let s_outline = strict.tree.find_slot(|n| n.named("outline-row")).unwrap();
+            let s_dot = strict.tree.find_slot(|n| n.named("dot-row")).unwrap();
             let s_cold = strict.paint.inh_cold_of(&strict.paint.inh_scratch[s_plain]);
             let corr_changed = if s_cold.rigid_gliding[1] {
                 let cy = s_cold.rigid_corr[1];
@@ -1186,10 +1184,10 @@ fn plain_siblings_reuse_rigid_corr_without_coalescing_guarded_neighbors_or_atlas
             assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
             assert_instances_byte_identical(&copy, &fresh, &label);
 
-            let s_a = strict.tree.nodes.iter().position(|n| n.named("plain-a")).unwrap();
-            let s_b = strict.tree.nodes.iter().position(|n| n.named("plain-b")).unwrap();
-            let s_nested = strict.tree.nodes.iter().position(|n| n.named("nested-wrap")).unwrap();
-            let s_atlas = strict.tree.nodes.iter().position(|n| n.named("atlas-row")).unwrap();
+            let s_a = strict.tree.find_slot(|n| n.named("plain-a")).unwrap();
+            let s_b = strict.tree.find_slot(|n| n.named("plain-b")).unwrap();
+            let s_nested = strict.tree.find_slot(|n| n.named("nested-wrap")).unwrap();
+            let s_atlas = strict.tree.find_slot(|n| n.named("atlas-row")).unwrap();
             let s_cold = strict.paint.inh_cold_of(&strict.paint.inh_scratch[s_a]);
             let corr_changed = if s_cold.rigid_gliding[1] {
                 let cy = s_cold.rigid_corr[1];
@@ -1289,9 +1287,7 @@ fn assert_hover_shift_parity<S: 'static>(copy: &Runtime<S>, fresh: &Runtime<S>, 
 
 fn find_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 

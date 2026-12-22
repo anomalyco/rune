@@ -350,8 +350,8 @@ fn tall_upward_launch_clips_below_sticky_scroll_header() {
     let mut saw_bottom_fade = false;
     for f in 0..60 {
         rt.frame(1.0 / 60.0);
-        let Some(idx) = rt.tree.nodes.iter().position(|n| n.path.ends_with("u-2/bubble")) else { continue };
-        let id = rt.tree.nodes[idx].id;
+        let Some(idx) = rt.tree.find_slot(|n| n.path.ends_with("u-2/bubble")) else { continue };
+        let id = rt.tree.node(idx).id;
         if rt.motion.launches().launched(id) {
             saw_airborne = true;
             // Effective clip (accounting for soft_fade_isolate moving paint_clip to BeginLayer)

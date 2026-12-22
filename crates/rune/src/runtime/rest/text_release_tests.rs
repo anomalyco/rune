@@ -16,9 +16,7 @@ fn body_style() -> TextStyle {
 fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.named(key))
+        .find_slot(|n| n.named(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
 }
 
@@ -79,23 +77,23 @@ fn rest_releases_offscreen_text_layouts_and_rematerializes_byte_identically() {
         rested.core().commit.eager_scroll_cull.is_empty(),
         "auto-height scrolled paragraphs must not use EagerCullViewport",
     );
-    assert!(rested.core().tree.nodes.len() >= 128);
+    assert!(rested.core().tree.live_len() >= 128);
 
     let p120 = node_idx(&rested, "p-120");
     let code120 = node_idx(&rested, "code-120");
     assert!(!rested.core().paint.was_seen(p120, false));
     assert!(!rested.core().paint.was_seen(code120, false));
     assert!(matches!(
-        rested.core().tree.nodes[code120].text_layout(),
+        rested.core().tree.node(code120).text_layout(),
         Some(TextLayout::Paragraphs(_))
     ));
 
     let cached_before = rested.core().text.cached_layout_count();
-    let p120_epoch = rested.core().tree.nodes[p120].epoch;
-    let p120_text_epoch = rested.core().tree.nodes[p120].text_epoch();
-    let code120_epoch = rested.core().tree.nodes[code120].epoch;
-    let code120_text_epoch = rested.core().tree.nodes[code120].text_epoch();
-    let p120_taffy = rested.core().tree.nodes[p120].taffy;
+    let p120_epoch = rested.core().tree.node(p120).epoch;
+    let p120_text_epoch = rested.core().tree.node(p120).text_epoch();
+    let code120_epoch = rested.core().tree.node(code120).epoch;
+    let code120_text_epoch = rested.core().tree.node(code120).text_epoch();
+    let p120_taffy = rested.core().tree.node(p120).taffy;
     let p120_box = rested.core().commit.layout.box_layout(p120_taffy);
 
     rested.rest();
@@ -107,7 +105,7 @@ fn rest_releases_offscreen_text_layouts_and_rematerializes_byte_identically() {
 
     let mut visible_single_addrs = HashSet::new();
     let mut released_count = 0usize;
-    for (i, n) in rested.core().tree.nodes.iter().enumerate() {
+    for (i, n) in rested.core().tree.walk_nodes() {
         if !n.has_text() {
             continue;
         }
@@ -139,11 +137,11 @@ fn rest_releases_offscreen_text_layouts_and_rematerializes_byte_identically() {
         visible_single_addrs.len(),
         "cached_layout_count must drop to distinct visible single layouts (before={cached_before})",
     );
-    assert_eq!(rested.core().tree.nodes[p120].epoch, p120_epoch);
-    assert_eq!(rested.core().tree.nodes[p120].text_epoch(), p120_text_epoch);
-    assert_eq!(rested.core().tree.nodes[code120].epoch, code120_epoch);
+    assert_eq!(rested.core().tree.node(p120).epoch, p120_epoch);
+    assert_eq!(rested.core().tree.node(p120).text_epoch(), p120_text_epoch);
+    assert_eq!(rested.core().tree.node(code120).epoch, code120_epoch);
     assert_eq!(
-        rested.core().tree.nodes[code120].text_epoch(),
+        rested.core().tree.node(code120).text_epoch(),
         code120_text_epoch
     );
 
@@ -164,13 +162,13 @@ fn rest_releases_offscreen_text_layouts_and_rematerializes_byte_identically() {
         rt.frame(1.0 / 60.0);
     }
 
-    assert!(rested.core().tree.nodes[p120].text_layout().is_some());
-    assert!(!rested.core().tree.nodes[p120].layout_released());
-    assert!(rested.core().tree.nodes[code120].text_layout().is_some());
-    assert!(!rested.core().tree.nodes[code120].layout_released());
-    assert_eq!(rested.core().tree.nodes[p120].epoch, p120_epoch);
-    assert_eq!(rested.core().tree.nodes[p120].text_epoch(), p120_text_epoch);
-    assert_eq!(rested.core().tree.nodes[p120].taffy, p120_taffy);
+    assert!(rested.core().tree.node(p120).text_layout().is_some());
+    assert!(!rested.core().tree.node(p120).layout_released());
+    assert!(rested.core().tree.node(code120).text_layout().is_some());
+    assert!(!rested.core().tree.node(code120).layout_released());
+    assert_eq!(rested.core().tree.node(p120).epoch, p120_epoch);
+    assert_eq!(rested.core().tree.node(p120).text_epoch(), p120_text_epoch);
+    assert_eq!(rested.core().tree.node(p120).taffy, p120_taffy);
     let after_box = rested.core().commit.layout.box_layout(p120_taffy);
     assert_eq!(
         [after_box.x, after_box.y, after_box.w, after_box.h].map(f32::to_bits),
@@ -221,11 +219,11 @@ fn rest_release_preserves_selection_copy_find_and_a11y_parity() {
     let p100 = node_idx(&rested, "p-100");
     let p105 = node_idx(&rested, "p-105");
     let p120 = node_idx(&rested, "p-120");
-    assert!(rested.core().tree.nodes[p100].layout_released());
-    assert!(rested.core().tree.nodes[p100].text_layout().is_none());
+    assert!(rested.core().tree.node(p100).layout_released());
+    assert!(rested.core().tree.node(p100).text_layout().is_none());
     // Highlighted offscreen nodes remain pinned so &self find_highlight stays exact.
-    assert!(!rested.core().tree.nodes[p120].layout_released());
-    assert!(rested.core().tree.nodes[p120].text_layout().is_some());
+    assert!(!rested.core().tree.node(p120).layout_released());
+    assert!(rested.core().tree.node(p120).text_layout().is_some());
 
     let hl_rested = rested.core().find_highlight("hl-target");
     let hl_control = control.core().find_highlight("hl-target");
@@ -377,29 +375,29 @@ fn rest_release_skips_protected_node_kinds() {
 
     let sel_i = node_idx(&rt, "off-selected");
     let focus_i = node_idx(&rt, "off-focused");
-    let focus_path = rt.core().tree.nodes[focus_i].path.to_string();
+    let focus_path = rt.core().tree.node(focus_i).path.to_string();
     rt.core_mut().select_span(sel_i, sel_i);
     rt.set_focus(Some(focus_path), false);
     assert_eq!(rt.core().focused_index(), Some(focus_i));
     assert!(!rt.core().paint.was_seen(sel_i, false));
     assert!(!rt.core().paint.was_seen(focus_i, false));
     assert!(
-        rt.core().tree.nodes[node_idx(&rt, "off-input")]
+        rt.core().tree.node(node_idx(&rt, "off-input"))
             .input
             .is_some()
     );
     assert!(
-        rt.core().tree.nodes[node_idx(&rt, "off-glide")]
+        rt.core().tree.node(node_idx(&rt, "off-glide"))
             .glide_layout()
             .is_some()
     );
     assert!(
-        rt.core().tree.nodes[node_idx(&rt, "off-elided")]
+        rt.core().tree.node(node_idx(&rt, "off-elided"))
             .elided
             .is_some()
     );
     assert!(
-        rt.core().tree.nodes[node_idx(&rt, "off-clamped")]
+        rt.core().tree.node(node_idx(&rt, "off-clamped"))
             .elided
             .is_some()
     );
@@ -408,8 +406,8 @@ fn rest_release_skips_protected_node_kinds() {
 
     let filler = node_idx(&rt, "p-80");
     assert!(
-        rt.core().tree.nodes[filler].text_layout().is_none()
-            && rt.core().tree.nodes[filler].layout_released(),
+        rt.core().tree.node(filler).text_layout().is_none()
+            && rt.core().tree.node(filler).layout_released(),
         "plain offscreen filler p-80 must be released",
     );
 
@@ -424,14 +422,14 @@ fn rest_release_skips_protected_node_kinds() {
         "off-path",
     ] {
         let i = node_idx(&rt, key);
-        let n = &rt.core().tree.nodes[i];
+        let n = rt.core().tree.node(i);
         assert!(
             n.text_layout().is_some() && !n.layout_released(),
             "protected offscreen node {key:?} must not be released",
         );
     }
     let pos_i = node_idx(&rt, "off-positioned");
-    assert!(!rt.core().tree.nodes[pos_i].layout_released());
+    assert!(!rt.core().tree.node(pos_i).layout_released());
 }
 
 #[test]
@@ -479,8 +477,8 @@ fn rest_release_preserved_across_update_and_reused_without_losing_text() {
     rt.rest();
 
     let p120 = node_idx(&rt, "p-120");
-    assert!(rt.core().tree.nodes[p120].layout_released());
-    assert!(rt.core().tree.nodes[p120].text_layout().is_none());
+    assert!(rt.core().tree.node(p120).layout_released());
+    assert!(rt.core().tree.node(p120).text_layout().is_none());
 
     for r in [&mut rt, &mut control] {
         r.update(|tick, tx| {
@@ -491,7 +489,7 @@ fn rest_release_preserved_across_update_and_reused_without_losing_text() {
     }
 
     let p120_after = node_idx(&rt, "p-120");
-    let n = &rt.core().tree.nodes[p120_after];
+    let n = rt.core().tree.node(p120_after);
     assert!(n.layout_released() && n.text_layout().is_none());
     assert!(
         n.text_spec()
@@ -508,7 +506,7 @@ fn rest_release_preserved_across_update_and_reused_without_losing_text() {
         });
         r.frame(1.0 / 60.0);
     }
-    let n_now = &rt.core().tree.nodes[node_idx(&rt, "p-120")];
+    let n_now = rt.core().tree.node(node_idx(&rt, "p-120"));
     assert!(n_now.text_layout().is_some() && !n_now.layout_released());
     assert_eq!(
         bytemuck::cast_slice::<_, u8>(&rt.instances),
@@ -572,7 +570,7 @@ fn rest_release_bank_stamp_incremental_capture_stays_in_sync() {
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     let p120 = node_idx(&rt, "p-120");
-    assert!(rt.core().tree.nodes[p120].layout_released());
+    assert!(rt.core().tree.node(p120).layout_released());
 
     // Rematerialize offscreen node without bumping its epoch; incremental BankStamp capture must
     // see the bumped text_release_gen and fall back to capture_all without diverging.
@@ -591,7 +589,7 @@ fn rest_release_bank_stamp_incremental_capture_stays_in_sync() {
     });
     rt.frame(1.0 / 60.0);
     assert!(
-        rt.core().tree.nodes[node_idx(&rt, "p-120")]
+        rt.core().tree.node(node_idx(&rt, "p-120"))
             .text_layout()
             .is_some()
     );
@@ -630,7 +628,7 @@ fn rest_release_caret_browse_doc_end_scrolls_to_released_node() {
     rt.frame(1.0 / 60.0);
     let scroll_i = node_idx(&rt, "scroll");
     assert_eq!(rt.core().kbd.focused_index(&rt.core().tree), Some(scroll_i));
-    let scroll_id = rt.core().tree.nodes[scroll_i].id;
+    let scroll_id = rt.core().tree.node(scroll_i).id;
     assert_eq!(
         rt.core()
             .scroll
@@ -642,8 +640,8 @@ fn rest_release_caret_browse_doc_end_scrolls_to_released_node() {
 
     rt.rest();
     let last = node_idx(&rt, "p-139");
-    assert!(rt.core().tree.nodes[last].layout_released());
-    assert!(rt.core().tree.nodes[last].text_layout().is_none());
+    assert!(rt.core().tree.node(last).layout_released());
+    assert!(rt.core().tree.node(last).text_layout().is_none());
 
     let doc_end = if cfg!(target_os = "macos") {
         KeyEvent {
@@ -665,8 +663,8 @@ fn rest_release_caret_browse_doc_end_scrolls_to_released_node() {
     rt.key(doc_end);
     rt.frame(1.0 / 60.0);
 
-    assert!(rt.core().tree.nodes[last].text_layout().is_some());
-    assert!(!rt.core().tree.nodes[last].layout_released());
+    assert!(rt.core().tree.node(last).text_layout().is_some());
+    assert!(!rt.core().tree.node(last).layout_released());
     let offset = rt
         .core()
         .scroll
@@ -706,14 +704,14 @@ fn rest_release_apply_select_request_populates_selection_boxes() {
     rt.frame(0.0);
     rt.rest();
     let p120 = node_idx(&rt, "p-120");
-    assert!(rt.core().tree.nodes[p120].layout_released());
-    assert!(rt.core().tree.nodes[p120].text_layout().is_none());
+    assert!(rt.core().tree.node(p120).layout_released());
+    assert!(rt.core().tree.node(p120).text_layout().is_none());
 
     rt.update(|_, tx| tx.select_text("p-120", 0..14));
     rt.frame(1.0 / 60.0);
 
     assert!(
-        rt.core().tree.nodes[node_idx(&rt, "p-120")]
+        rt.core().tree.node(node_idx(&rt, "p-120"))
             .text_layout()
             .is_some()
     );
@@ -766,8 +764,8 @@ fn rest_release_keeps_cached_layer_descendants_warm() {
 
     rt.rest();
     let filler = node_idx(&rt, "p-80");
-    assert!(rt.core().tree.nodes[filler].text_layout().is_none());
-    assert!(rt.core().tree.nodes[filler].layout_released());
-    assert!(rt.core().tree.nodes[cached_i].text_layout().is_some());
-    assert!(!rt.core().tree.nodes[cached_i].layout_released());
+    assert!(rt.core().tree.node(filler).text_layout().is_none());
+    assert!(rt.core().tree.node(filler).layout_released());
+    assert!(rt.core().tree.node(cached_i).text_layout().is_some());
+    assert!(!rt.core().tree.node(cached_i).layout_released());
 }

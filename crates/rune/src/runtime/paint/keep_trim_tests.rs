@@ -309,7 +309,7 @@ fn runtime_trim_unused_shrinks_paint_keep_twins_and_retained_slots_after_peak_sp
 
     rt.core_mut().trim_unused();
 
-    let live_nodes = rt.core().tree.nodes.len();
+    let live_nodes = rt.core().tree.live_len();
     let expected_cap = live_nodes.saturating_add(live_nodes / 2).max(64);
     let k = rt.core().paint.keep.or_init();
     assert!(
@@ -608,7 +608,7 @@ fn hit_state_and_paint_keep_rest_shrink_hit_twins_to_live_hits_and_keep_unused_m
         Env::new(true, 1.0),
     );
     rt.frame(1.0 / 60.0);
-    assert!(rt.core().tree.nodes.len() >= 6_000, "expected >= 6,000 nodes");
+    assert!(rt.core().tree.live_len() >= 6_000, "expected >= 6,000 nodes");
     assert!(!rt.core().track_marks);
     assert_eq!(rt.core().marks.capacity(), 0, "marks stay lazy (0 cap) when track_marks is off");
     assert_eq!(rt.core().paint.keep.or_init().marks.capacity(), 0);

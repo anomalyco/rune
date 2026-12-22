@@ -64,7 +64,7 @@ fn fold_leading_top_header_rejects_clipped_intermediate_ancestors() {
             None,
             "clipped intermediate ancestor must not qualify as fold header container"
         );
-        let turn_id = rt.tree.nodes[j].id;
+        let turn_id = rt.tree.node(j).id;
         assert!(
             !rt.motion.fold_headers.contains_key(&turn_id),
             "pinned open must not counter-shift header outside clipped ancestor"
@@ -137,13 +137,13 @@ fn fold_leading_top_header_rejects_partial_height_intermediate_ancestor() {
     rt.frame(1.0 / 120.0);
     let (j, end) = fold_span(&rt.tree.nodes, "turn");
     assert_eq!(fold_leading_top_header(&rt.tree.nodes, rt.geom(), j, end), None);
-    assert!(!rt.motion.fold_headers.contains_key(&rt.tree.nodes[j].id));
+    assert!(!rt.motion.fold_headers.contains_key(&rt.tree.node(j).id));
 
     // Full-height wrapper inside a bottom-padded fold (`turn.pb(16.0)`) reaches `target[3] - inset[3]` and qualifies.
     let mut full = Runtime::new(true, full_padded_view, (300.0, 600.0), Env::new(true, 1.0));
     full.frame(0.0);
     let (fj, fend) = fold_span(&full.tree.nodes, "turn");
-    let hdr_idx = full.tree.nodes.iter().position(|n| n.key.as_deref() == Some("hdr")).unwrap();
+    let hdr_idx = full.tree.find_slot(|n| n.key.as_deref() == Some("hdr")).unwrap();
     assert_eq!(fold_leading_top_header(&full.tree.nodes, full.geom(), fj, fend), Some((hdr_idx, 0.0)));
 }
 
@@ -178,7 +178,7 @@ fn fold_leading_top_header_computes_sticky_top_showing_tail_inset_and_glides_cle
     run.idle(0.1);
     run.step();
     let (j, end) = fold_span(&run.rt.tree.nodes, "turn");
-    let hdr_idx = run.rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("hdr")).unwrap();
+    let hdr_idx = run.rt.tree.find_slot(|n| n.key.as_deref() == Some("hdr")).unwrap();
     assert_eq!(
         fold_leading_top_header(&run.rt.tree.nodes, run.rt.geom(), j, end),
         Some((hdr_idx, -28.0)),
@@ -224,8 +224,8 @@ fn restore_above_shifts_active_glide_destination_with_offset() {
     rt.frame(0.0);
 
     let scroll_idx = rt.core().scroll_viewport("scroll").unwrap();
-    let scroll_id = rt.tree.nodes[scroll_idx].id;
-    let stack_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("stack")).unwrap();
+    let scroll_id = rt.tree.node(scroll_idx).id;
+    let stack_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("stack")).unwrap();
     let fold_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("fold")).unwrap().id;
 
     {

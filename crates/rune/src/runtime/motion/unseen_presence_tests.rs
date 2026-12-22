@@ -84,7 +84,7 @@ fn motion_frame_inspects_no_unseen_nodes_when_nothing_is_exiting() {
         rt.frame(1.0 / 120.0);
     }
     assert!(!rt.scene.contains(badge_id), "visible exit still finishes");
-    assert!(!rt.tree.nodes.iter().any(|n| n.id == badge_id), "finished exit is pruned from the tree");
+    assert!(rt.tree.find_slot(|n| n.id == badge_id).is_none(), "finished exit is pruned from the tree");
 
     let after_done = rt.motion.unseen_exit_checks;
     for _ in 0..5 {
@@ -156,7 +156,7 @@ fn unseen_exit_under_hidden_group_ends_at_once_while_visible_exit_plays_on() {
 
     assert!(!rt.scene.contains(hidden_id), "unseen exit unmounts from the scene");
     assert!(!rt.scene.contains(leaf_id), "unseen exit's child unmounts with it");
-    assert!(!rt.tree.nodes.iter().any(|n| n.id == hidden_id || n.id == leaf_id), "unseen exit is pruned from the tree");
+    assert!(rt.tree.find_slot(|n| n.id == hidden_id || n.id == leaf_id).is_none(), "unseen exit is pruned from the tree");
     assert!(rt.is_exiting(visible_id), "the visible exit keeps playing");
 
     // The visible exit still finishes on its own schedule.
@@ -167,7 +167,7 @@ fn unseen_exit_under_hidden_group_ends_at_once_while_visible_exit_plays_on() {
         rt.frame(1.0 / 120.0);
     }
     assert!(!rt.scene.contains(visible_id), "visible exit finishes cleanly");
-    assert!(!rt.tree.nodes.iter().any(|n| n.id == visible_id));
+    assert!(rt.tree.find_slot(|n| n.id == visible_id).is_none());
 }
 
 #[test]
@@ -226,7 +226,7 @@ fn exit_scrolled_out_of_clip_ends_at_once_and_unmounts() {
 
     assert!(!rt.scene.contains(leaving_id), "clipped-out exit ends and unmounts from the scene");
     assert!(!rt.scene.contains(child_id), "clipped-out exit's child unmounts with it");
-    assert!(!rt.tree.nodes.iter().any(|n| n.id == leaving_id || n.id == child_id), "clipped-out exit is pruned from the tree");
+    assert!(rt.tree.find_slot(|n| n.id == leaving_id || n.id == child_id).is_none(), "clipped-out exit is pruned from the tree");
 }
 
 #[test]
@@ -728,8 +728,8 @@ fn fold_limit_is_unbounded_for_pinned_stick_bottom_and_tolerates_one_pixel_snap_
         Env::new(true, 1.98),
     );
     rt_pinned.frame(0.0);
-    let fold_idx = rt_pinned.tree.nodes.iter().position(|n| n.key.as_deref() == Some("fold")).unwrap();
-    let fold_id = rt_pinned.tree.nodes[fold_idx].id;
+    let fold_idx = rt_pinned.tree.find_slot(|n| n.key.as_deref() == Some("fold")).unwrap();
+    let fold_id = rt_pinned.tree.node(fold_idx).id;
     let mut finder = paint_tracks::Finder::default();
     let lim_pinned = rt_pinned.core().fold_limit(fold_id, fold_idx, false, &mut finder);
     assert!(
@@ -746,9 +746,9 @@ fn fold_limit_is_unbounded_for_pinned_stick_bottom_and_tolerates_one_pixel_snap_
         Env::new(true, 2.0),
     );
     rt_plain.frame(0.0);
-    let idx = rt_plain.tree.nodes.iter().position(|n| n.key.as_deref() == Some("fold")).unwrap();
-    let id = rt_plain.tree.nodes[idx].id;
-    let vp_clip_bottom = rt_plain.core().screen_clip_of_parent(rt_plain.tree.nodes[idx].parent())[3]
+    let idx = rt_plain.tree.find_slot(|n| n.key.as_deref() == Some("fold")).unwrap();
+    let id = rt_plain.tree.node(idx).id;
+    let vp_clip_bottom = rt_plain.core().screen_clip_of_parent(rt_plain.tree.node(idx).parent())[3]
         / rt_plain.core().env.scale;
     // Place row flush + 0.25 pt (0.5 device px at 2x) past clip bottom: tolerated -> limit == h.
     rt_plain.core_mut().paint.drawn[idx] = [0.0, vp_clip_bottom - 79.75, 200.0, 80.0];
@@ -827,7 +827,7 @@ fn unseen_before_and_after_skips_4000_resting_clean_apply_nodes_and_preserves_of
     );
     rt.frame(0.0);
     rt.frame(1.0 / 120.0);
-    assert!(rt.tree.nodes.len() >= 4_000, "expected >= 4000 resting nodes, got {}", rt.tree.nodes.len());
+    assert!(rt.tree.live_len() >= 4_000, "expected >= 4000 resting nodes, got {}", rt.tree.live_len());
 
     let sweeps_before = rt.commit.unseen_sweep_runs();
     let visited_before = rt.commit.unseen_visited_nodes();
@@ -926,8 +926,8 @@ fn unskipped_clean_apply_span_under_unseen_parent_resolves_exact_old_indices_wit
     rt.frame(1.0 / 120.0);
 
     // Record `inner-leaf`'s old index while `hidden-parent` had opacity 0 (unseen before).
-    let leaf_old_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("inner-leaf")).unwrap();
-    let leaf_id = rt.tree.nodes[leaf_old_idx].id;
+    let leaf_old_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("inner-leaf")).unwrap();
+    let leaf_id = rt.tree.node(leaf_old_idx).id;
 
     // Reveal `hidden-parent` AND mount `new-before` on the same commit:
     // - `clean-inner` is a `CleanApplySpan`, and `hidden-parent` is unseen before and after,
@@ -941,7 +941,7 @@ fn unskipped_clean_apply_span_under_unseen_parent_resolves_exact_old_indices_wit
     });
     rt.frame(1.0 / 120.0);
 
-    let leaf_new_idx = rt.tree.nodes.iter().position(|n| n.id == leaf_id).expect("inner-leaf stayed mounted");
+    let leaf_new_idx = rt.tree.find_slot(|n| n.id == leaf_id).expect("inner-leaf stayed mounted");
     assert_eq!(
         rt.scene.phase(leaf_id),
         Some(PresencePhase::Present),

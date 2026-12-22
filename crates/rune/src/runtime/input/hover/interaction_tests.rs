@@ -1,7 +1,7 @@
 use crate::{Color, Cx, El, Env, Runtime, col, el};
 
 fn node_index_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
-    rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect("keyed node")
+    rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).expect("keyed node")
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn node_lists_hover_or_press_nodes_is_sparse_and_covers_all_predicates() {
     );
     assert_eq!(lists.hover_or_press_nodes, expected);
     assert_eq!(keys.len(), 19);
-    assert!(rt.tree.nodes.len() >= 80);
+    assert!(rt.tree.live_len() >= 80);
     assert!(rt.tree.fresh_node_lists(rt.commit.commit_gen()).is_some());
 
     let mut candidates = Vec::new();
@@ -317,8 +317,8 @@ fn interaction_changes_short_circuits_same_top_leaf_and_plain_container() {
     let leaf_a = node_index_by_key(&rt, "leaf-a");
     let leaf_b = node_index_by_key(&rt, "leaf-b");
     let plain_container = node_index_by_key(&rt, "plain-container");
-    let leaf_a_id = rt.tree.nodes[leaf_a].id;
-    let leaf_b_id = rt.tree.nodes[leaf_b].id;
+    let leaf_a_id = rt.tree.node(leaf_a).id;
+    let leaf_b_id = rt.tree.node(leaf_b).id;
 
     // Settle on `leaf-a`.
     rt.pointer_move(30.0, 25.0);
@@ -415,8 +415,8 @@ fn non_leaf_top_with_hover_descendant_does_not_short_circuit() {
     let child = node_index_by_key(&rt, "unhit-child");
     let grand_parent = node_index_by_key(&rt, "grand-parent");
     let grand_child = node_index_by_key(&rt, "grand-child");
-    let child_id = rt.tree.nodes[child].id;
-    let grand_child_id = rt.tree.nodes[grand_child].id;
+    let child_id = rt.tree.node(child).id;
+    let grand_child_id = rt.tree.node(grand_child).id;
 
     rt.pointer_move(25.0, 25.0);
     rt.frame(1.0 / 60.0);
@@ -461,7 +461,7 @@ fn empty_top_with_unhit_hover_node_does_not_short_circuit() {
 
     let mut rt = Runtime::new((), view, (200.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let unhit_id = rt.tree.nodes[node_index_by_key(&rt, "unhit")].id;
+    let unhit_id = rt.tree.node(node_index_by_key(&rt, "unhit")).id;
 
     rt.pointer_move(20.0, 30.0);
     rt.frame(1.0 / 60.0);
