@@ -54,7 +54,7 @@ fn assert_front_coded_layout(name: &str, table: FrontCodedRef<'_>) {
                 assert_eq!(table.block_first(block), &buf[..len], "{name} block_first {block}");
             }
             if idx > 0 {
-                assert!(&prev[..prev_len] < &buf[..len], "{name} out of order at {idx}");
+                assert!(prev[..prev_len] < buf[..len], "{name} out of order at {idx}");
             }
             assert_eq!(table.find(&buf[..len]), Some(idx), "{name} find mismatch at {idx}");
             prev[..len].copy_from_slice(&buf[..len]);
