@@ -1,13 +1,66 @@
 //! Bounded CSS `<style>` stylesheet and inline `style="..."` declaration parser.
 
+use std::borrow::Cow;
+
 use crate::limits::{
     MAX_CSS_DECLARATIONS, MAX_CSS_DECL_TERMS, MAX_CSS_EXPANDED_DECLARATIONS, MAX_CSS_RULES,
     MAX_CSS_STYLE_BYTES, MAX_INLINE_STYLE_BYTES, MAX_INLINE_STYLE_DECLARATIONS,
     MAX_INLINE_STYLE_TERMS, SvgError,
 };
+use crate::xml::entity::find_bytes;
 
 use super::PropId;
 use super::selector::Selector;
+
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+/// Sets bit 7 of each byte lane iff that lane equals `b` (strictly carry-free).
+#[inline]
+const fn eq_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ ((b as u64) * SWAR_LO);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+/// Returns the offset of the first byte in `bytes` matching any entry of `needles` (or
+/// `bytes.len()` when absent), scanning 8 bytes per word via carry-free `SWAR_LO7`.
+#[inline]
+fn find_any<const N: usize>(bytes: &[u8], needles: [u8; N]) -> usize {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let mut mask = 0u64;
+        for b in needles {
+            mask |= eq_byte(w, b);
+        }
+        if mask != 0 {
+            return idx * 8 + (mask.trailing_zeros() >> 3) as usize;
+        }
+    }
+    let base = chunks.len() * 8;
+    tail.iter()
+        .position(|b| needles.contains(b))
+        .map_or(bytes.len(), |off| base + off)
+}
+
+/// Advances `i` (immediately after an opening `quote` byte) past the matching unescaped `quote`,
+/// or to `bytes.len()` when unterminated.
+#[inline]
+fn skip_quoted(bytes: &[u8], mut i: usize, quote: u8) -> usize {
+    while i < bytes.len() {
+        i += find_any(&bytes[i..], [quote, b'\\']);
+        if i >= bytes.len() {
+            return bytes.len();
+        }
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+        } else {
+            return i + 1;
+        }
+    }
+    bytes.len()
+}
 
 /// A single CSS `property: value [!important]` declaration.
 #[derive(Clone, Debug)]
@@ -49,7 +102,8 @@ pub(crate) fn parse_stylesheet(
             "SVG CSS <style> exceeds maximum size of {MAX_CSS_STYLE_BYTES} bytes"
         )));
     }
-    let clean = strip_css_comments(css);
+    let clean_buf = strip_css_comments(css);
+    let clean: &str = &clean_buf;
     let bytes = clean.as_bytes();
     let mut i = 0usize;
 
@@ -70,9 +124,7 @@ pub(crate) fn parse_stylesheet(
             continue;
         }
         let sel_start = i;
-        while i < bytes.len() && bytes[i] != b'{' && bytes[i] != b'}' {
-            i += 1;
-        }
+        i += find_any(&bytes[i..], [b'{', b'}']);
         if i >= bytes.len() {
             break;
         }
@@ -84,22 +136,22 @@ pub(crate) fn parse_stylesheet(
         i += 1; // skip '{'
         let body_start = i;
         let mut depth = 1usize;
-        let mut quote = 0u8;
         while i < bytes.len() && depth > 0 {
+            i += find_any(&bytes[i..], [b'{', b'}', b'"', b'\'']);
+            if i >= bytes.len() {
+                break;
+            }
             let c = bytes[i];
-            i += 1;
-            if quote != 0 {
-                if c == b'\\' && i < bytes.len() {
+            match c {
+                b'"' | b'\'' => i = skip_quoted(bytes, i + 1, c),
+                b'{' => {
+                    depth += 1;
                     i += 1;
-                } else if c == quote {
-                    quote = 0;
                 }
-            } else if c == b'"' || c == b'\'' {
-                quote = c;
-            } else if c == b'{' {
-                depth += 1;
-            } else if c == b'}' {
-                depth -= 1;
+                _ => {
+                    depth -= 1;
+                    i += 1;
+                }
             }
         }
         let body_end = if depth == 0 { i - 1 } else { i };
@@ -114,34 +166,43 @@ pub(crate) fn parse_stylesheet(
         }
 
         let decls = parse_declarations(body, false, budget)?;
-        let mut sel_count = 0usize;
+        let decl_len = decls.len();
+        let mut pending: Option<Selector> = None;
         for raw_sel in SplitTopLevel::new(sel_list, b',') {
             let Some(sel) = Selector::parse(raw_sel)? else {
                 continue;
             };
-            sel_count += 1;
             budget.rules = budget.rules.saturating_add(1);
             if budget.rules > MAX_CSS_RULES {
                 return Err(SvgError::new(format!(
                     "SVG CSS exceeds maximum rule count of {MAX_CSS_RULES}"
                 )));
             }
-            budget.expanded_decls = budget.expanded_decls.saturating_add(decls.len());
+            budget.expanded_decls = budget.expanded_decls.saturating_add(decl_len);
             if budget.expanded_decls > MAX_CSS_EXPANDED_DECLARATIONS {
                 return Err(SvgError::new(format!(
                     "SVG CSS exceeds maximum expanded declaration count of {MAX_CSS_EXPANDED_DECLARATIONS}"
                 )));
             }
-            if !decls.is_empty() {
+            if decl_len != 0
+                && let Some(prev) = pending.replace(sel)
+            {
                 let order = out.len() as u32;
                 out.push(StyleRule {
-                    selector: sel,
+                    selector: prev,
                     declarations: decls.clone(),
                     source_order: order,
                 });
             }
         }
-        let _ = sel_count;
+        if let Some(last) = pending {
+            let order = out.len() as u32;
+            out.push(StyleRule {
+                selector: last,
+                declarations: decls,
+                source_order: order,
+            });
+        }
     }
     Ok(())
 }
@@ -167,8 +228,10 @@ pub(crate) fn validate_inline_style_budget(
 ) -> Result<usize, SvgError> {
     check_inline_style_len(raw)?;
     *budget = SheetBudget::default();
-    if raw.contains("/*") {
-        strip_css_comments_into(raw, comment_buf);
+    if let Some(first) = find_unquoted_comment(raw.as_bytes()) {
+        comment_buf.clear();
+        comment_buf.reserve(raw.len());
+        strip_css_comments_from(raw, first, comment_buf);
         visit_declarations(comment_buf.as_str(), true, budget, |_, _, _| {})
     } else {
         visit_declarations(raw, true, budget, |_, _, _| {})
@@ -180,12 +243,8 @@ pub(crate) fn validate_inline_style_budget(
 pub(crate) fn parse_inline_style(raw: &str) -> Result<Vec<Declaration>, SvgError> {
     check_inline_style_len(raw)?;
     let mut local = SheetBudget::default();
-    if raw.contains("/*") {
-        let clean = strip_css_comments(raw);
-        parse_declarations(&clean, true, &mut local)
-    } else {
-        parse_declarations(raw, true, &mut local)
-    }
+    let clean = strip_css_comments(raw);
+    parse_declarations(&clean, true, &mut local)
 }
 
 fn parse_declarations(
@@ -288,112 +347,97 @@ fn count_value_terms(val: &str) -> usize {
     count.max(1)
 }
 
-fn strip_css_comments(css: &str) -> String {
-    let mut out = String::new();
-    strip_css_comments_into(css, &mut out);
-    out
+/// Returns the byte offset of the first unquoted `/*` in `bytes`, or `None` when absent.
+fn find_unquoted_comment(bytes: &[u8]) -> Option<usize> {
+    let first = find_bytes(bytes, b"/*")?;
+    let quote_pos = find_any(&bytes[..first], [b'"', b'\'']);
+    if quote_pos == first {
+        return Some(first);
+    }
+    let mut i = skip_quoted(bytes, quote_pos + 1, bytes[quote_pos]);
+    while i < bytes.len() {
+        i += find_any(&bytes[i..], [b'/', b'"', b'\'']);
+        if i >= bytes.len() {
+            return None;
+        }
+        let c = bytes[i];
+        if c == b'/' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                return Some(i);
+            }
+            i += 1;
+        } else {
+            i = skip_quoted(bytes, i + 1, c);
+        }
+    }
+    None
+}
+
+/// Appends `css` with unquoted `/* ... */` comments replaced by single ASCII spaces into `out`,
+/// starting from a known unquoted `/*` at `comment`.
+fn strip_css_comments_from(css: &str, mut comment: usize, out: &mut String) {
+    let bytes = css.as_bytes();
+    let mut last = 0usize;
+    loop {
+        out.push_str(&css[last..comment]);
+        out.push(' ');
+        last = find_bytes(&bytes[comment + 2..], b"*/")
+            .map_or(bytes.len(), |rel| comment + 4 + rel);
+        let Some(rel) = find_unquoted_comment(&bytes[last..]) else {
+            out.push_str(&css[last..]);
+            return;
+        };
+        comment = last + rel;
+    }
+}
+
+/// Returns `css` with unquoted `/* ... */` comments replaced by single ASCII spaces, borrowing
+/// `css` without allocating when no unquoted `/*` is present.
+fn strip_css_comments(css: &str) -> Cow<'_, str> {
+    let Some(first) = find_unquoted_comment(css.as_bytes()) else {
+        return Cow::Borrowed(css);
+    };
+    let mut out = String::with_capacity(css.len());
+    strip_css_comments_from(css, first, &mut out);
+    Cow::Owned(out)
 }
 
 /// Writes `css` with unquoted `/* ... */` comments replaced by single ASCII spaces into `out`,
 /// preserving quoted UTF-8 text and reusing `out`'s allocation.
 pub(crate) fn strip_css_comments_into(css: &str, out: &mut String) {
     out.clear();
-    if !css.contains("/*") {
+    let Some(first) = find_unquoted_comment(css.as_bytes()) else {
         out.push_str(css);
         return;
-    }
+    };
     out.reserve(css.len());
-    let bytes = css.as_bytes();
-    let mut i = 0usize;
-    let mut quote = 0u8;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if quote != 0 {
-            if c == b'\\' {
-                out.push('\\');
-                i += 1;
-                if i < bytes.len() {
-                    let ch_len = utf8_char_len(bytes[i]);
-                    if let Some(s) = css.get(i..i + ch_len) {
-                        out.push_str(s);
-                    }
-                    i += ch_len;
-                }
-            } else {
-                let ch_len = utf8_char_len(c);
-                if let Some(s) = css.get(i..i + ch_len) {
-                    out.push_str(s);
-                }
-                i += ch_len;
-                if c == quote {
-                    quote = 0;
-                }
-            }
-            continue;
-        }
-        if c == b'"' || c == b'\'' {
-            quote = c;
-            out.push(c as char);
-            i += 1;
-            continue;
-        }
-        if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            out.push(' ');
-            continue;
-        }
-        let ch_len = utf8_char_len(c);
-        if let Some(s) = css.get(i..i + ch_len) {
-            out.push_str(s);
-        }
-        i += ch_len;
-    }
-}
-
-#[inline]
-fn utf8_char_len(first: u8) -> usize {
-    if first < 0x80 {
-        1
-    } else if first < 0xE0 {
-        2
-    } else if first < 0xF0 {
-        3
-    } else {
-        4
-    }
+    strip_css_comments_from(css, first, out);
 }
 
 fn skip_at_rule(bytes: &[u8], mut i: usize) -> usize {
     let start = i;
-    let mut quote = 0u8;
     let mut depth = 0usize;
     while i < bytes.len() {
+        i += find_any(&bytes[i..], [b'@', b';', b'{', b'}', b'"', b'\'']);
+        if i >= bytes.len() {
+            break;
+        }
         let c = bytes[i];
-        if quote == 0 && depth == 0 && c == b'@' && i > start {
+        if depth == 0 && c == b'@' && i > start {
             break;
         }
         i += 1;
-        if quote != 0 {
-            if c == b'\\' && i < bytes.len() {
-                i += 1;
-            } else if c == quote {
-                quote = 0;
+        match c {
+            b'"' | b'\'' => i = skip_quoted(bytes, i, c),
+            b';' if depth == 0 => break,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
             }
-        } else if c == b'"' || c == b'\'' {
-            quote = c;
-        } else if c == b';' && depth == 0 {
-            break;
-        } else if c == b'{' {
-            depth += 1;
-        } else if c == b'}' {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                break;
-            }
+            _ => {}
         }
     }
     i
@@ -428,32 +472,31 @@ impl<'a> Iterator for SplitTopLevel<'a> {
         let bytes = self.s.as_bytes();
         let start = self.pos;
         let mut i = start;
-        let mut quote = 0u8;
         let mut paren = 0usize;
         let mut bracket = 0usize;
         while i < bytes.len() {
+            i += find_any(
+                &bytes[i..],
+                [self.delim, b'"', b'\'', b'(', b')', b'[', b']'],
+            );
+            if i >= bytes.len() {
+                break;
+            }
             let c = bytes[i];
-            if quote != 0 {
-                if c == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
+            match c {
+                b'"' | b'\'' => {
+                    i = skip_quoted(bytes, i + 1, c);
                     continue;
                 }
-                if c == quote {
-                    quote = 0;
+                b'(' => paren += 1,
+                b')' => paren = paren.saturating_sub(1),
+                b'[' => bracket += 1,
+                b']' => bracket = bracket.saturating_sub(1),
+                c if c == self.delim && paren == 0 && bracket == 0 => {
+                    self.pos = i + 1;
+                    return Some(&self.s[start..i]);
                 }
-            } else if c == b'"' || c == b'\'' {
-                quote = c;
-            } else if c == b'(' {
-                paren += 1;
-            } else if c == b')' {
-                paren = paren.saturating_sub(1);
-            } else if c == b'[' {
-                bracket += 1;
-            } else if c == b']' {
-                bracket = bracket.saturating_sub(1);
-            } else if c == self.delim && paren == 0 && bracket == 0 {
-                self.pos = i + 1;
-                return Some(&self.s[start..i]);
+                _ => {}
             }
             i += 1;
         }
@@ -469,3 +512,7 @@ fn skip_ws(b: &[u8], mut i: usize) -> usize {
     }
     i
 }
+
+#[cfg(test)]
+#[path = "parse_fast_tests.rs"]
+mod fast_tests;
