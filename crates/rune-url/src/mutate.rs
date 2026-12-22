@@ -1,5 +1,6 @@
 //! In-place URL component setters, [`UrlQuery`], and [`PathSegmentsMut`].
 
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::mem;
@@ -7,15 +8,30 @@ use core::mem;
 use crate::Url;
 use crate::error::ParseError;
 use crate::form;
-use crate::host::{Host, parse_host};
+use crate::host::{HostInternal, parse_host_into};
 use crate::parser::builder::{
-    ParsedPath, UrlBuilder, default_port, is_special_scheme, parse_path_override,
-    strip_tab_and_newline,
+    SerializedPath, SmallScheme, UrlParts, default_port, is_special_scheme,
+    parse_flat_path_override, serialize_url, strip_tab_and_newline,
 };
 use crate::percent::{
-    FRAGMENT, PATH_SEGMENT, QUERY, SPECIAL_PATH_SEGMENT, SPECIAL_QUERY, USERINFO,
-    append_percent_encoded,
+    AsciiSet, FRAGMENT, PATH_SEGMENT, QUERY, SPECIAL_PATH_SEGMENT, SPECIAL_QUERY, USERINFO,
+    append_percent_encoded, utf8_percent_encode,
 };
+
+fn encode_stripped<'a>(input: &'a str, set: &'static AsciiSet) -> Cow<'a, str> {
+    match strip_tab_and_newline(input) {
+        Cow::Borrowed(clean) => Cow::from(utf8_percent_encode(clean, set)),
+        Cow::Owned(clean) => {
+            if set.find_encoded(clean.as_bytes()) == clean.len() {
+                Cow::Owned(clean)
+            } else {
+                let mut out = String::new();
+                append_percent_encoded(&mut out, clean.as_bytes(), set);
+                Cow::Owned(out)
+            }
+        }
+    }
+}
 
 impl Url {
     /// Changes this URL's scheme, returning `Err(())` for invalid or incompatible transitions.
@@ -29,9 +45,17 @@ impl Url {
         {
             return Err(());
         }
-        let next = scheme.to_ascii_lowercase();
+        let mut inline = SmallScheme::new();
+        let next = if bytes.iter().any(u8::is_ascii_uppercase) {
+            for &b in bytes {
+                inline.push_ascii(b.to_ascii_lowercase());
+            }
+            inline.as_str()
+        } else {
+            scheme
+        };
         let was_special = is_special_scheme(self.scheme());
-        let is_special = is_special_scheme(&next);
+        let is_special = is_special_scheme(next);
         if was_special != is_special {
             return Err(());
         }
@@ -42,15 +66,15 @@ impl Url {
         if is_special && next != "file" && !self.has_host() {
             return Err(());
         }
-        let mut builder = UrlBuilder::from_url(self);
-        builder.scheme = next;
-        if builder.scheme == "file" && builder.host_str == "localhost" {
-            builder.clear_host(true);
+        let mut parts = UrlParts::from_url(self);
+        parts.scheme = next;
+        if parts.scheme == "file" && parts.host_str == "localhost" {
+            parts.clear_host(true);
         }
-        if builder.port == default_port(&builder.scheme) {
-            builder.port = None;
+        if parts.port == default_port(parts.scheme) {
+            parts.port = None;
         }
-        *self = builder.finish().map_err(|_| ())?;
+        *self = serialize_url(parts).map_err(|_| ())?;
         Ok(())
     }
 
@@ -59,10 +83,10 @@ impl Url {
         if !self.has_host() || self.scheme() == "file" {
             return Err(());
         }
-        let mut builder = UrlBuilder::from_url(self);
-        builder.username.clear();
-        append_percent_encoded(&mut builder.username, username.as_bytes(), USERINFO);
-        *self = builder.finish().map_err(|_| ())?;
+        let encoded = Cow::from(utf8_percent_encode(username, USERINFO));
+        let mut parts = UrlParts::from_url(self);
+        parts.username = &encoded;
+        *self = serialize_url(parts).map_err(|_| ())?;
         Ok(())
     }
 
@@ -71,12 +95,10 @@ impl Url {
         if !self.has_host() || self.scheme() == "file" {
             return Err(());
         }
-        let mut builder = UrlBuilder::from_url(self);
-        builder.password.clear();
-        if let Some(pw) = password {
-            append_percent_encoded(&mut builder.password, pw.as_bytes(), USERINFO);
-        }
-        *self = builder.finish().map_err(|_| ())?;
+        let encoded = password.map(|pw| Cow::from(utf8_percent_encode(pw, USERINFO)));
+        let mut parts = UrlParts::from_url(self);
+        parts.password = encoded.as_deref().unwrap_or("");
+        *self = serialize_url(parts).map_err(|_| ())?;
         Ok(())
     }
 
@@ -85,17 +107,18 @@ impl Url {
         if self.has_opaque_path {
             return Err(ParseError::SetHostOnCannotBeABaseUrl);
         }
-        let mut builder = UrlBuilder::from_url(self);
-        let special = builder.is_special();
-        let is_file = builder.scheme == "file";
+        let special = is_special_scheme(self.scheme());
+        let is_file = self.scheme() == "file";
         let has_creds_or_port =
-            builder.port.is_some() || !builder.username.is_empty() || !builder.password.is_empty();
+            self.port.is_some() || !self.username().is_empty() || self.password().is_some();
+        let mut host_buf = String::new();
+        let mut parts = UrlParts::from_url(self);
         match host {
             None => {
                 if (special && !is_file) || has_creds_or_port {
                     return Err(ParseError::EmptyHost);
                 }
-                builder.clear_host(is_file);
+                parts.clear_host(is_file);
             }
             Some(raw) => {
                 let cleaned = strip_tab_and_newline(raw);
@@ -103,18 +126,20 @@ impl Url {
                     if (special && !is_file) || (!is_file && has_creds_or_port) {
                         return Err(ParseError::EmptyHost);
                     }
-                    builder.clear_host(true);
+                    parts.clear_host(true);
                 } else {
-                    let parsed = parse_host(&cleaned, !special)?;
-                    if is_file && matches!(&parsed, Host::Domain(d) if d == "localhost") {
-                        builder.clear_host(true);
+                    let internal = parse_host_into(&cleaned, !special, &mut host_buf)?;
+                    if is_file && internal == HostInternal::Domain && host_buf == "localhost" {
+                        parts.clear_host(true);
                     } else {
-                        builder.set_parsed_host(parsed);
+                        parts.has_authority = true;
+                        parts.host_str = &host_buf;
+                        parts.host_internal = internal;
                     }
                 }
             }
         }
-        *self = builder.finish()?;
+        *self = serialize_url(parts)?;
         Ok(())
     }
 
@@ -123,13 +148,13 @@ impl Url {
         if !self.has_host() || self.scheme() == "file" {
             return Err(());
         }
-        let mut builder = UrlBuilder::from_url(self);
-        builder.port = if port == default_port(&builder.scheme) {
+        let mut parts = UrlParts::from_url(self);
+        parts.port = if port == default_port(parts.scheme) {
             None
         } else {
             port
         };
-        *self = builder.finish().map_err(|_| ())?;
+        *self = serialize_url(parts).map_err(|_| ())?;
         Ok(())
     }
 
@@ -138,46 +163,35 @@ impl Url {
         if self.has_opaque_path {
             return;
         }
-        let mut builder = UrlBuilder::from_url(self);
-        builder.path = ParsedPath::List(parse_path_override(
-            &builder.scheme,
-            builder.has_authority,
-            path,
-        ));
-        if let Ok(updated) = builder.finish() {
+        let flat = parse_flat_path_override(self.scheme(), self.has_authority(), path);
+        let mut parts = UrlParts::from_url(self);
+        parts.path = SerializedPath::Flat(&flat);
+        if let Ok(updated) = serialize_url(parts) {
             *self = updated;
         }
     }
 
     /// Replaces or clears this URL's query string.
     pub fn set_query(&mut self, query: Option<&str>) {
-        let mut builder = UrlBuilder::from_url(self);
-        builder.query = query.map(|q| {
-            let cleaned = strip_tab_and_newline(q);
-            let set = if builder.is_special() {
-                SPECIAL_QUERY
-            } else {
-                QUERY
-            };
-            let mut out = String::with_capacity(cleaned.len());
-            append_percent_encoded(&mut out, cleaned.as_bytes(), set);
-            out
-        });
-        if let Ok(updated) = builder.finish() {
+        let set = if is_special_scheme(self.scheme()) {
+            SPECIAL_QUERY
+        } else {
+            QUERY
+        };
+        let encoded = query.map(|q| encode_stripped(q, set));
+        let mut parts = UrlParts::from_url(self);
+        parts.query = encoded.as_deref();
+        if let Ok(updated) = serialize_url(parts) {
             *self = updated;
         }
     }
 
     /// Replaces or clears this URL's fragment identifier.
     pub fn set_fragment(&mut self, fragment: Option<&str>) {
-        let mut builder = UrlBuilder::from_url(self);
-        builder.fragment = fragment.map(|f| {
-            let cleaned = strip_tab_and_newline(f);
-            let mut out = String::with_capacity(cleaned.len());
-            append_percent_encoded(&mut out, cleaned.as_bytes(), FRAGMENT);
-            out
-        });
-        if let Ok(updated) = builder.finish() {
+        let encoded = fragment.map(|f| encode_stripped(f, FRAGMENT));
+        let mut parts = UrlParts::from_url(self);
+        parts.fragment = encoded.as_deref();
+        if let Ok(updated) = serialize_url(parts) {
             *self = updated;
         }
     }
@@ -296,14 +310,18 @@ impl Drop for PathSegmentsMut<'_> {
         if !self.dirty {
             return;
         }
-        let mut builder = UrlBuilder::from_url(self.url);
         let mut segments = mem::take(&mut self.segments);
-        if (builder.is_special() || self.had_leading_slash) && segments.is_empty() {
+        if (is_special_scheme(self.url.scheme()) || self.had_leading_slash) && segments.is_empty() {
             segments.push(String::new());
         }
-        builder.path = ParsedPath::List(segments);
-        if let Ok(updated) = builder.finish() {
+        let mut parts = UrlParts::from_url(self.url);
+        parts.path = SerializedPath::Segments(&segments);
+        if let Ok(updated) = serialize_url(parts) {
             *self.url = updated;
         }
     }
 }
+
+#[cfg(test)]
+#[path = "mutate_fast_tests.rs"]
+mod mutate_fast_tests;

@@ -10,7 +10,7 @@ use core::mem;
 
 use crate::Url;
 use crate::error::ParseError;
-use crate::host::{Host, parse_host};
+use crate::host::HostInternal;
 use crate::percent::{AsciiSet, CONTROLS, FRAGMENT, PATH, QUERY, SPECIAL_QUERY, USERINFO};
 
 use builder::{
@@ -338,7 +338,67 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Fast-forwards an `@`-free authority straight from `self.input` into host and optional port,
+    /// returning `Ok(false)` when `@` is encountered so [`Self::step_authority`] handles userinfo.
+    fn try_fast_forward_authority(&mut self) -> Result<bool, ParseError> {
+        let bytes = self.input.as_bytes();
+        let start = self.pointer;
+        let is_special = self.url.is_special();
+        let mut end = start;
+        let mut colon: Option<usize> = None;
+        let mut in_brackets = false;
+        while end < bytes.len() {
+            match bytes[end] {
+                b'@' => return Ok(false),
+                b'/' | b'?' | b'#' => break,
+                b'\\' if is_special => break,
+                b'[' => in_brackets = true,
+                b']' => in_brackets = false,
+                b':' if !in_brackets && colon.is_none() => colon = Some(end),
+                _ => {}
+            }
+            end += 1;
+        }
+        match colon {
+            Some(colon_idx) => {
+                let host = &self.input[start..colon_idx];
+                if host.is_empty() {
+                    return Err(ParseError::EmptyHost);
+                }
+                self.url.parse_host(host, !is_special)?;
+                let port_bytes = &bytes[colon_idx + 1..end];
+                if !port_bytes.is_empty() {
+                    let port = parse_port_bytes(port_bytes)?;
+                    self.url.port =
+                        (default_port(self.url.scheme.as_str()) != Some(port)).then_some(port);
+                }
+            }
+            None => {
+                let host = &self.input[start..end];
+                if host.is_empty() {
+                    if is_special {
+                        return Err(ParseError::EmptyHost);
+                    }
+                    self.url.clear_host(true);
+                } else {
+                    self.url.parse_host(host, !is_special)?;
+                }
+            }
+        }
+        self.pointer = end;
+        self.state = State::PathStart;
+        Ok(true)
+    }
+
     fn step_authority(&mut self, c: Option<char>) -> Result<Control, ParseError> {
+        if !self.at_sign_seen
+            && !self.password_token_seen
+            && !self.inside_brackets
+            && self.buffer.is_empty()
+            && self.try_fast_forward_authority()?
+        {
+            return Ok(Control::Reconsume);
+        }
         if c == Some('@') {
             if self.at_sign_seen {
                 self.buffer.insert_str(0, "%40");
@@ -378,8 +438,8 @@ impl<'a> Parser<'a> {
             if self.buffer.is_empty() {
                 return Err(ParseError::EmptyHost);
             }
-            let host = parse_host(&self.buffer, !self.url.is_special())?;
-            self.url.set_parsed_host(host);
+            let is_opaque = !self.url.is_special();
+            self.url.parse_host(&self.buffer, is_opaque)?;
             self.buffer.clear();
             self.state = State::Port;
             return Ok(Control::Continue);
@@ -391,8 +451,8 @@ impl<'a> Parser<'a> {
                 }
                 self.url.clear_host(true);
             } else {
-                let host = parse_host(&self.buffer, !self.url.is_special())?;
-                self.url.set_parsed_host(host);
+                let is_opaque = !self.url.is_special();
+                self.url.parse_host(&self.buffer, is_opaque)?;
                 self.buffer.clear();
             }
             self.state = State::PathStart;
@@ -503,11 +563,9 @@ impl<'a> Parser<'a> {
         if self.buffer.is_empty() {
             self.url.clear_host(true);
         } else {
-            let host = parse_host(&self.buffer, false)?;
-            if matches!(&host, Host::Domain(d) if d == "localhost") {
+            self.url.parse_host(&self.buffer, false)?;
+            if self.url.host_internal == HostInternal::Domain && self.url.host_str == "localhost" {
                 self.url.clear_host(true);
-            } else {
-                self.url.set_parsed_host(host);
             }
             self.buffer.clear();
         }
@@ -616,4 +674,18 @@ impl<'a> Parser<'a> {
         self.state = State::Fragment;
         Control::Continue
     }
+}
+
+fn parse_port_bytes(bytes: &[u8]) -> Result<u16, ParseError> {
+    let mut port = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return Err(ParseError::InvalidPort);
+        }
+        port = port * 10 + u32::from(b - b'0');
+        if port > u32::from(u16::MAX) {
+            return Err(ParseError::InvalidPort);
+        }
+    }
+    Ok(port as u16)
 }
