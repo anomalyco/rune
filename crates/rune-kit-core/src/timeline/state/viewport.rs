@@ -1,18 +1,16 @@
 //! Viewport transforms, culling, and pointer-anchored zoom for the timeline.
 
-use std::collections::BTreeSet;
-
 use rune::{MagnifyEvent, Tx, WheelEvent};
 
 use super::TimelineState;
+use super::index::IDX_SPANS;
 use crate::timeline::math::{
     RulerTick, compute_ruler_ticks, frame_to_x, visible_frame_range, x_to_frame, x_to_frame_f64,
     zoom_around_x,
 };
 use crate::timeline::paint::visible_track_bands;
 use crate::timeline::types::{
-    ClipId, DEFAULT_PX_PER_FRAME, Frame, TimelineClip, TimelineViewport, TrackId,
-    sanitize_track_height,
+    ClipId, DEFAULT_PX_PER_FRAME, Frame, TimelineViewport, sanitize_track_height,
 };
 use crate::zoom_pan::{magnify_zoom_factor, wheel_zoom_factor};
 
@@ -92,9 +90,11 @@ impl TimelineState {
 
     /// Highest ending frame among all clips and markers (or `0` when empty).
     pub fn content_end_frame(&self) -> Frame {
-        let clip_end = self.clips.iter().map(TimelineClip::end).max().unwrap_or(0);
-        let marker_end = self.markers.iter().map(|m| m.frame).max().unwrap_or(0);
-        clip_end.max(marker_end)
+        let mut idx = self.indices.borrow_mut();
+        if idx.needs_sync(self.tracks.len(), self.clips.len()) {
+            idx.sync(&self.tracks, &self.clips);
+        }
+        idx.content_end_frame(&self.clips, &self.markers)
     }
 
     /// Converts a frame coordinate to a lane-local horizontal position in logical points.
@@ -138,16 +138,31 @@ impl TimelineState {
             return Vec::new();
         }
         let [_, vh] = self.cached_viewport.get();
+        let bands = visible_track_bands(&self.tracks, self.scroll_y, vh);
+        if bands.is_empty() {
+            return Vec::new();
+        }
         let (vis_start, vis_end) = self.visible_frame_range(overscan_px);
-        let vis_tracks: BTreeSet<&TrackId> = visible_track_bands(&self.tracks, self.scroll_y, vh)
-            .into_iter()
-            .map(|b| &self.tracks[b.track_index].id)
-            .collect();
-        self.clips
-            .iter()
-            .filter(|c| vis_tracks.contains(&c.track_id) && c.end() >= vis_start && c.start <= vis_end)
-            .map(|c| c.id.clone())
-            .collect()
+        let indices = self.borrow_indices_with(IDX_SPANS);
+        let unique_tracks = indices.track_index.len() == self.tracks.len();
+        let mut clip_idxs = Vec::new();
+        for (band_pos, band) in bands.iter().enumerate() {
+            let bucket = indices.bucket_for_track(&self.tracks, band.track_index);
+            if !unique_tracks
+                && bands[..band_pos].iter().any(|b| indices.bucket_for_track(&self.tracks, b.track_index) == bucket)
+            {
+                continue;
+            }
+            indices.for_each_overlapping_span(bucket, vis_start, vis_end, |span| {
+                if span.raw_end >= vis_start {
+                    clip_idxs.push(span.clip_idx);
+                }
+            });
+        }
+        if clip_idxs.len() > 1 {
+            rune_core::sort::sort_usize(&mut clip_idxs);
+        }
+        clip_idxs.into_iter().map(|ci| self.clips[ci].id.clone()).collect()
     }
 
     /// Zooms horizontally by `factor`, anchoring the frame under lane-local `anchor_x`.

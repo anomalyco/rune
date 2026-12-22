@@ -1,12 +1,15 @@
 //! Application-owned timeline state, track/clip/marker CRUD, viewport transforms, hit testing,
 //! zoom-invariant snapping, transactional drag lifecycle, and live GPU vector layer sync.
 
+pub(super) mod index;
 mod viewport;
 
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use rune::{LiveShape, LiveText, Shape};
+
+use self::index::{IDX_BASE, IDX_MARKERS, IDX_SNAPS, IDX_SPANS, TimelineIndices};
 
 use super::machine::TimelinePhase;
 use super::paint::TimelineTheme;
@@ -22,85 +25,6 @@ pub(super) const SHAPE_RULER: u8 = 1 << 0;
 pub(super) const SHAPE_LANES: u8 = 1 << 1;
 pub(super) const SHAPE_OVERLAY: u8 = 1 << 2;
 pub(super) const SHAPE_ALL: u8 = SHAPE_RULER | SHAPE_LANES | SHAPE_OVERLAY;
-
-/// SipHash-backed ID maps and per-track clip index lists in strictly ascending `clips` order.
-#[derive(Default)]
-pub(super) struct TimelineIndices {
-    pub(super) clip_index: HashMap<ClipId, usize>,
-    pub(super) track_index: HashMap<TrackId, usize>,
-    pub(super) track_clips: Vec<Vec<usize>>,
-    clip_track: Vec<Option<usize>>,
-    orphan_clips: usize,
-    pending_clip: Option<usize>,
-    pending_track: Option<usize>,
-}
-
-impl TimelineIndices {
-    #[inline]
-    fn needs_sync(&self, t: usize, c: usize) -> bool {
-        self.track_clips.len() != t || self.clip_track.len() != c || self.pending_clip.is_some() || self.pending_track.is_some()
-    }
-
-    #[inline]
-    pub(super) fn bucket_for_track(&self, tracks: &[TimelineTrack], ti: usize) -> usize {
-        if self.track_index.len() == tracks.len() { ti } else { self.track_index.get(&tracks[ti].id).copied().unwrap_or(ti) }
-    }
-
-    fn sync(&mut self, tracks: &[TimelineTrack], clips: &[TimelineClip]) {
-        if self.track_clips.len() != tracks.len() || self.clip_track.len() != clips.len() {
-            self.rebuild(tracks, clips);
-            return;
-        }
-        if let Some(ti) = self.pending_track.take()
-            && tracks.get(ti).is_none_or(|t| self.track_index.get(&t.id) != Some(&ti))
-        {
-            self.rebuild(tracks, clips);
-            return;
-        }
-        let Some(ci) = self.pending_clip.take() else { return };
-        let Some(clip) = clips.get(ci) else { self.rebuild(tracks, clips); return };
-        if self.clip_index.get(&clip.id) != Some(&ci) { self.rebuild(tracks, clips); return; }
-        let prev = self.clip_track[ci];
-        let same = match prev {
-            Some(ti) => tracks.get(ti).is_some_and(|t| t.id == clip.track_id),
-            None => !self.track_index.contains_key(&clip.track_id),
-        };
-        if !same { self.set_clip_track(ci, prev, self.track_index.get(&clip.track_id).copied()); }
-    }
-
-    fn rebuild(&mut self, tracks: &[TimelineTrack], clips: &[TimelineClip]) {
-        self.track_index.clear();
-        self.track_index.reserve(tracks.len());
-        self.track_clips.clear();
-        self.track_clips.resize_with(tracks.len(), Vec::new);
-        for (ti, t) in tracks.iter().enumerate() { self.track_index.entry(t.id.clone()).or_insert(ti); }
-        self.clip_index.clear();
-        self.clip_index.reserve(clips.len());
-        self.clip_track.clear();
-        self.clip_track.reserve(clips.len());
-        self.orphan_clips = 0;
-        for (ci, c) in clips.iter().enumerate() {
-            self.clip_index.entry(c.id.clone()).or_insert(ci);
-            let ti = self.track_index.get(&c.track_id).copied();
-            match ti { Some(ti) => self.track_clips[ti].push(ci), None => self.orphan_clips += 1 }
-            self.clip_track.push(ti);
-        }
-        self.pending_clip = None;
-        self.pending_track = None;
-    }
-
-    fn set_clip_track(&mut self, ci: usize, prev: Option<usize>, next: Option<usize>) {
-        match prev {
-            Some(ti) => { if let Ok(p) = self.track_clips[ti].binary_search(&ci) { self.track_clips[ti].remove(p); } }
-            None => self.orphan_clips = self.orphan_clips.saturating_sub(1),
-        }
-        match next {
-            Some(ti) => { if let Err(p) = self.track_clips[ti].binary_search(&ci) { self.track_clips[ti].insert(p, ci); } }
-            None => self.orphan_clips += 1,
-        }
-        self.clip_track[ci] = next;
-    }
-}
 
 /// Optional validation callback invoked on each drag preview before commit.
 pub type DragValidator<'a> = &'a dyn Fn(&TimelineDragPreview) -> Result<(), String>;
@@ -213,8 +137,32 @@ impl TimelineState {
     }
 
     pub(super) fn borrow_indices(&self) -> Ref<'_, TimelineIndices> {
-        if self.indices.borrow().needs_sync(self.tracks.len(), self.clips.len()) {
-            self.indices.borrow_mut().sync(&self.tracks, &self.clips);
+        self.borrow_indices_with(IDX_BASE)
+    }
+
+    pub(super) fn borrow_indices_with(&self, mask: u8) -> Ref<'_, TimelineIndices> {
+        let need_base = mask & (IDX_BASE | IDX_SPANS | IDX_SNAPS) != 0;
+        let dirty = {
+            let idx = self.indices.borrow();
+            (need_base && idx.needs_sync(self.tracks.len(), self.clips.len()))
+                || (mask & IDX_SPANS != 0 && idx.spans_dirty(self.tracks.len()))
+                || (mask & IDX_SNAPS != 0 && idx.snaps_dirty(self.clips.len()))
+                || (mask & IDX_MARKERS != 0 && idx.markers_dirty(self.markers.len()))
+        };
+        if dirty {
+            let mut idx = self.indices.borrow_mut();
+            if need_base && idx.needs_sync(self.tracks.len(), self.clips.len()) {
+                idx.sync(&self.tracks, &self.clips);
+            }
+            if mask & IDX_SPANS != 0 {
+                idx.ensure_track_spans(&self.tracks, &self.clips);
+            }
+            if mask & IDX_SNAPS != 0 {
+                idx.ensure_snap_points(&self.clips);
+            }
+            if mask & IDX_MARKERS != 0 {
+                idx.ensure_markers(&self.markers);
+            }
         }
         self.indices.borrow()
     }
@@ -234,15 +182,24 @@ impl TimelineState {
             idx.rebuild(&self.tracks, &self.clips);
             return;
         }
+        let mut spans_changed = false;
+        let mut snaps_changed = false;
         for diff in diffs {
             let Some(&ci) = idx.clip_index.get(&diff.clip_id) else { continue };
             let clip = &mut self.clips[ci];
             if clip.track_id != diff.after_track_id {
                 idx.set_clip_track(ci, idx.clip_track[ci], idx.track_index.get(&diff.after_track_id).copied());
                 clip.track_id.clone_from(&diff.after_track_id);
+                spans_changed = true;
+            }
+            if clip.start != diff.after_start || clip.duration != diff.after_duration {
+                spans_changed = true;
+                snaps_changed = true;
             }
             (clip.start, clip.duration, clip.source_in) = (diff.after_start, diff.after_duration, diff.after_source_in);
         }
+        if spans_changed { idx.invalidate_spans(); }
+        if snaps_changed { idx.invalidate_snaps(); }
     }
 
     // -------------------------------------------------------------------------
@@ -372,7 +329,9 @@ impl TimelineState {
                     }
                 }
             }
+            let adopted = !members.is_empty();
             idx.track_clips.push(members);
+            idx.on_track_pushed(adopted);
         }
         self.mark_shapes_dirty(SHAPE_LANES, true);
     }
@@ -423,13 +382,29 @@ impl TimelineState {
         let next_ti = idx.track_index.get(&clip.track_id).copied();
         if let Some(ci) = existing_ci {
             let prev_ti = idx.clip_track[ci];
-            if prev_ti != next_ti { idx.set_clip_track(ci, prev_ti, next_ti); }
+            let prev_start = self.clips[ci].start;
+            let prev_duration = self.clips[ci].duration;
+            if prev_ti != next_ti {
+                idx.set_clip_track(ci, prev_ti, next_ti);
+                idx.invalidate_spans();
+            }
+            if prev_start != clip.start || prev_duration != clip.duration {
+                if prev_ti.is_some() || next_ti.is_some() { idx.invalidate_spans(); }
+                idx.invalidate_snaps();
+            }
             self.clips[ci] = clip;
         } else {
             let ci = self.clips.len();
             idx.clip_index.insert(clip.id.clone(), ci);
-            match next_ti { Some(ti) => idx.track_clips[ti].push(ci), None => idx.orphan_clips += 1 }
+            match next_ti {
+                Some(ti) => {
+                    idx.track_clips[ti].push(ci);
+                    idx.invalidate_spans();
+                }
+                None => idx.orphan_clips += 1,
+            }
             idx.clip_track.push(next_ti);
+            idx.invalidate_snaps();
             self.clips.push(clip);
         }
         self.mark_shapes_dirty(mask, true);
@@ -445,9 +420,13 @@ impl TimelineState {
         if ci == self.clips.len() && idx.clip_index.len() == idx.clip_track.len() {
             idx.clip_index.remove(&removed.id);
             match idx.clip_track.pop().flatten() {
-                Some(ti) => { if idx.track_clips[ti].last() == Some(&ci) { idx.track_clips[ti].pop(); } }
+                Some(ti) => {
+                    if idx.track_clips[ti].last() == Some(&ci) { idx.track_clips[ti].pop(); }
+                    idx.invalidate_spans();
+                }
                 None => idx.orphan_clips = idx.orphan_clips.saturating_sub(1),
             }
+            idx.invalidate_snaps();
         } else {
             idx.rebuild(&self.tracks, &self.clips);
         }
@@ -484,15 +463,21 @@ impl TimelineState {
         self.sync_indices_mut();
         let idx = self.indices.get_mut();
         let ci = idx.clip_index.get(id).copied()?;
-        idx.pending_clip = Some(ci);
+        idx.pending_clip = Some((ci, self.clips[ci].start, self.clips[ci].duration));
         self.mutated_since_lanes_sync.set(true);
         self.clips.get_mut(ci)
     }
 
     /// Inserts or replaces a marker by its [`MarkerId`].
     pub fn add_marker(&mut self, marker: TimelineMarker) {
-        if let Some(existing) = self.markers.iter_mut().find(|m| m.id == marker.id) { *existing = marker; }
-        else { self.markers.push(marker); }
+        if let Some(existing) = self.markers.iter_mut().find(|m| m.id == marker.id) {
+            let moved = existing.frame != marker.frame;
+            *existing = marker;
+            if moved { self.indices.get_mut().invalidate_markers(); }
+        } else {
+            self.markers.push(marker);
+            self.indices.get_mut().invalidate_markers();
+        }
         self.mark_shapes_dirty(SHAPE_RULER | SHAPE_OVERLAY, true);
     }
 
@@ -500,6 +485,7 @@ impl TimelineState {
     pub fn remove_marker(&mut self, id: &MarkerId) -> Option<TimelineMarker> {
         let idx = self.markers.iter().position(|m| &m.id == id)?;
         let removed = self.markers.remove(idx);
+        self.indices.get_mut().invalidate_markers();
         self.mark_shapes_dirty(SHAPE_RULER | SHAPE_OVERLAY, true);
         Some(removed)
     }

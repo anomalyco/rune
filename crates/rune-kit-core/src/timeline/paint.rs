@@ -7,6 +7,7 @@ use rune::{Color, LineCap, Shape};
 use rune_core::SmallVec;
 
 use super::math::{RulerTick, frame_to_x, visible_frame_range};
+use super::state::index::{TimelineIndices, visible_marker_indices};
 use super::types::{
     ClipId, ClipTone, Frame, TimelineClip, TimelineDragPreview, TimelineMarker, TimelineTrack,
     TrackId, sanitize_track_height,
@@ -142,9 +143,10 @@ pub(crate) fn visible_track_bands(
 }
 
 /// Inputs for building the virtualized time-ruler GPU [`Shape`].
-pub(crate) struct RulerPaintInput<'a> {
+pub(super) struct RulerPaintInput<'a> {
     pub ticks: &'a [RulerTick],
     pub markers: &'a [TimelineMarker],
+    pub(super) markers_by_frame: &'a [(Frame, usize)],
     pub scroll_frame: f64,
     pub px_per_frame: f64,
     pub width: f32,
@@ -154,7 +156,7 @@ pub(crate) struct RulerPaintInput<'a> {
 }
 
 /// Paints the time ruler background, adaptive culled ticks, markers, and playhead cap.
-pub(crate) fn build_ruler_shape(mut buf: Shape, input: &RulerPaintInput<'_>) -> Shape {
+pub(super) fn build_ruler_shape(mut buf: Shape, input: &RulerPaintInput<'_>) -> Shape {
     let w = input.width;
     let h = input.height;
     if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
@@ -179,10 +181,9 @@ pub(crate) fn build_ruler_shape(mut buf: Shape, input: &RulerPaintInput<'_>) -> 
 
     let (vis_start, vis_end) =
         visible_frame_range(input.scroll_frame, input.px_per_frame, w, 12.0);
-    for marker in input.markers {
-        if marker.frame < vis_start || marker.frame > vis_end {
-            continue;
-        }
+    let vis_markers = visible_marker_indices(input.markers_by_frame, vis_start, vis_end);
+    for &mi in vis_markers.as_slice() {
+        let marker = &input.markers[mi];
         let mx = frame_to_x(marker.frame as f64, input.scroll_frame, input.px_per_frame);
         let color = input.theme.marker_tone(marker.tone);
         let top = (h - 9.0).max(2.0);
@@ -204,12 +205,10 @@ pub(crate) fn build_ruler_shape(mut buf: Shape, input: &RulerPaintInput<'_>) -> 
 }
 
 /// Inputs for building the virtualized track lanes & clips GPU [`Shape`].
-pub(crate) struct LanesPaintInput<'a> {
+pub(super) struct LanesPaintInput<'a> {
     pub tracks: &'a [TimelineTrack],
     pub clips: &'a [TimelineClip],
-    pub clip_index: &'a HashMap<ClipId, usize>,
-    pub track_index: &'a HashMap<TrackId, usize>,
-    pub track_clips: &'a [Vec<usize>],
+    pub(super) indices: &'a TimelineIndices,
     pub ticks: &'a [RulerTick],
     pub selected_clips: &'a BTreeSet<ClipId>,
     pub hovered_clip: Option<&'a ClipId>,
@@ -223,7 +222,7 @@ pub(crate) struct LanesPaintInput<'a> {
 
 /// Paints only the viewport-visible track lanes, grid lines, clips, trim handles, and preview
 /// ghosts into `buf` without creating per-clip or per-tick UI elements.
-pub(crate) fn build_lanes_shape(mut buf: Shape, input: &LanesPaintInput<'_>) -> Shape {
+pub(super) fn build_lanes_shape(mut buf: Shape, input: &LanesPaintInput<'_>) -> Shape {
     let [vw, vh] = input.viewport;
     if !vw.is_finite() || !vh.is_finite() || vw <= 0.0 || vh <= 0.0 {
         return buf;
@@ -255,9 +254,10 @@ pub(crate) fn build_lanes_shape(mut buf: Shape, input: &LanesPaintInput<'_>) -> 
     let (vis_start, vis_end) = visible_frame_range(input.scroll_frame, input.px_per_frame, vw, 8.0);
     let overrides = ClipOverrides::from_preview(input.preview);
     let preview_invalid = input.preview.is_some_and(|p| p.rejection.is_some());
-    let incoming = collect_incoming_cross_track(input, &bands, &overrides);
-    let unique_tracks = input.track_index.len() == input.tracks.len();
+    let incoming = collect_visible_preview_clips(input, &bands, &overrides, vis_start, vis_end);
+    let unique_tracks = input.indices.track_index.len() == input.tracks.len();
     let mut inc_pos = 0usize;
+    let mut own_buf: SmallVec<usize, 64> = SmallVec::new();
 
     for (band_pos, &band) in bands.iter().enumerate() {
         let track_id = &input.tracks[band.track_index].id;
@@ -269,13 +269,22 @@ pub(crate) fn build_lanes_shape(mut buf: Shape, input: &LanesPaintInput<'_>) -> 
         let bucket = if unique_tracks {
             band.track_index
         } else {
-            let Some(&ti) = input.track_index.get(track_id) else { continue };
+            let Some(&ti) = input.indices.track_index.get(track_id) else { continue };
             ti
         };
         let inc_start = inc_pos;
         while inc_pos < incoming.len() && incoming[inc_pos].0 == band_pos { inc_pos += 1; }
         let band_inc = &incoming.as_slice()[inc_start..inc_pos];
-        let own = &input.track_clips[bucket];
+        own_buf.clear();
+        let mut own_sorted = true;
+        let mut prev_ci = 0usize;
+        input.indices.for_each_overlapping_span(bucket, vis_start, vis_end, |span| {
+            if !own_buf.is_empty() && span.clip_idx < prev_ci { own_sorted = false; }
+            prev_ci = span.clip_idx;
+            own_buf.push(span.clip_idx);
+        });
+        if !own_sorted { rune_core::sort::sort_usize(own_buf.as_mut_slice()); }
+        let own = own_buf.as_slice();
         let ctx = BandPaintCtx { band, track_id, vis_start, vis_end, vw, preview_invalid };
         let (mut oi, mut ii, mut last_ci) = (0usize, 0usize, None);
         while oi < own.len() || ii < band_inc.len() {
@@ -305,36 +314,37 @@ struct BandPaintCtx<'a> {
     preview_invalid: bool,
 }
 
-fn collect_incoming_cross_track(
+fn collect_visible_preview_clips(
     input: &LanesPaintInput<'_>,
     bands: &[TrackBand],
     overrides: &ClipOverrides<'_>,
+    vis_start: Frame,
+    vis_end: Frame,
 ) -> SmallVec<(usize, usize), 4> {
     let mut incoming = SmallVec::new();
     let Some(prev) = input.preview else { return incoming };
-    let unique_clips = input.clip_index.len() == input.clips.len();
-    let unique_tracks = input.track_index.len() == input.tracks.len();
+    let unique_clips = input.indices.clip_index.len() == input.clips.len();
+    let unique_tracks = input.indices.track_index.len() == input.tracks.len();
     let band_for = |tid: &TrackId| {
         if unique_tracks {
-            let &ti = input.track_index.get(tid)?;
+            let &ti = input.indices.track_index.get(tid)?;
             bands.binary_search_by_key(&ti, |b| b.track_index).ok()
         } else {
             bands.iter().rposition(|b| &input.tracks[b.track_index].id == tid)
         }
     };
     for diff in std::iter::once(&prev.primary_diff).chain(prev.ripple_diffs.iter()) {
+        let Some(ov) = overrides.get(&diff.clip_id) else { continue };
+        let eff_end = ov.1.saturating_add(ov.2.max(0));
+        if eff_end < vis_start || ov.1 > vis_end { continue; }
+        let Some(bp) = band_for(ov.0) else { continue };
         if unique_clips {
-            let Some(&ci) = input.clip_index.get(&diff.clip_id) else { continue };
-            if diff.after_track_id == input.clips[ci].track_id { continue; }
-            if let Some(ov) = overrides.get(&diff.clip_id)
-                && ov.0 != &input.clips[ci].track_id
-                && let Some(bp) = band_for(ov.0)
-            {
+            if let Some(&ci) = input.indices.clip_index.get(&diff.clip_id) {
                 incoming.push((bp, ci));
             }
-        } else if let Some(ov) = overrides.get(&diff.clip_id) && let Some(bp) = band_for(ov.0) {
+        } else {
             for (ci, clip) in input.clips.iter().enumerate() {
-                if clip.id == diff.clip_id && &clip.track_id != ov.0 { incoming.push((bp, ci)); }
+                if clip.id == diff.clip_id { incoming.push((bp, ci)); }
             }
         }
     }
@@ -479,8 +489,9 @@ impl<'a> ClipOverrides<'a> {
 }
 
 /// Inputs for building the overlay GPU [`Shape`] (markers, playhead line, active snap guide).
-pub(crate) struct OverlayPaintInput<'a> {
+pub(super) struct OverlayPaintInput<'a> {
     pub markers: &'a [TimelineMarker],
+    pub(super) markers_by_frame: &'a [(Frame, usize)],
     pub playhead: Frame,
     pub preview: Option<&'a TimelineDragPreview>,
     pub scroll_frame: f64,
@@ -490,7 +501,7 @@ pub(crate) struct OverlayPaintInput<'a> {
 }
 
 /// Paints marker vertical hairlines, the full-height playhead line, and the active snap guide.
-pub(crate) fn build_overlay_shape(mut buf: Shape, input: &OverlayPaintInput<'_>) -> Shape {
+pub(super) fn build_overlay_shape(mut buf: Shape, input: &OverlayPaintInput<'_>) -> Shape {
     let [vw, vh] = input.viewport;
     if !vw.is_finite() || !vh.is_finite() || vw <= 0.0 || vh <= 0.0 {
         return buf;
@@ -498,11 +509,9 @@ pub(crate) fn build_overlay_shape(mut buf: Shape, input: &OverlayPaintInput<'_>)
 
     let (vis_start, vis_end) =
         visible_frame_range(input.scroll_frame, input.px_per_frame, vw, 4.0);
-
-    for marker in input.markers {
-        if marker.frame < vis_start || marker.frame > vis_end {
-            continue;
-        }
+    let vis_markers = visible_marker_indices(input.markers_by_frame, vis_start, vis_end);
+    for &mi in vis_markers.as_slice() {
+        let marker = &input.markers[mi];
         let mx = frame_to_x(marker.frame as f64, input.scroll_frame, input.px_per_frame).round();
         let color = input.theme.marker_tone(marker.tone).alpha(0.35);
         buf = buf.line([mx, 0.0], [mx, vh], 1.0, LineCap::Butt, color);
