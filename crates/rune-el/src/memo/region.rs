@@ -48,6 +48,7 @@ pub fn region_with(id: impl IntoMemoKey, inputs: impl Hash, build: impl FnOnce()
     })
 }
 
+#[inline(never)]
 #[cfg_attr(debug_assertions, track_caller)]
 fn region_inner(key: &mut dyn MemoKeySlot, version: u64, build: &mut dyn FnMut() -> El) -> El {
     #[cfg(not(debug_assertions))]

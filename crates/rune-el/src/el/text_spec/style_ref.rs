@@ -287,7 +287,7 @@ impl StyleRef {
         Self::intern_fast(style)
     }
 
-    #[inline]
+    #[inline(never)]
     fn intern_fast(style: &TextStyle) -> Self {
         let tag = style_tag(style);
         let hit = STYLE_CACHE
