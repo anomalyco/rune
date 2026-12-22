@@ -2,6 +2,7 @@
 //! cell-free `root_table_rows` scanning.
 
 use alloc::borrow::Cow;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem;
@@ -9,11 +10,12 @@ use core::ops::Range;
 
 use crate::event::{Alignment, BlockQuoteKind, Event, HeadingLevel, Tag, TagEnd};
 use crate::options::Options;
+use crate::util::{find_line_ending, find_unescape_trigger, is_blank_slice, unescape_and_decode};
 use crate::MAX_NESTING_DEPTH;
 
 use super::table::{MAX_TABLE_COLUMNS, TableCellSlice, split_table_row_into};
 use super::tree::{NodeKind, SpanLine, SpanLines, TableNode, TableRow};
-use super::{parse, root_table_rows, scan_blocks};
+use super::{parse, root_table_rows, scan_blocks, split_lines};
 
 fn sl(start: usize, end: usize) -> SpanLine {
     SpanLine {
@@ -322,5 +324,118 @@ fn node_kind_and_span_lines_stay_compact() {
         assert_eq!(mem::size_of::<SpanLine>(), 24);
         assert_eq!(mem::size_of::<SpanLines>(), 32);
         assert!(mem::size_of::<NodeKind<'_>>() <= 72);
+    }
+}
+
+#[test]
+fn swar_line_ending_and_split_lines_cover_offsets_and_alignment() {
+    assert_eq!(find_line_ending(b""), 0);
+    for len in 0..=24 {
+        let mut buf = vec![b'a'; len + 8];
+        buf[len] = b'\n';
+        for align in 0..8 {
+            let slice = &buf[align..align + len];
+            let expected = slice.iter().position(|&b| b == b'\n' || b == b'\r').unwrap_or(len);
+            assert_eq!(find_line_ending(slice), expected);
+        }
+    }
+    for align in 0..8 {
+        for off in 0..=16 {
+            for &nl in &[b'\n', b'\r'] {
+                let mut buf = vec![b'x'; align + off + 1 + 10];
+                buf[align + off] = nl;
+                if off >= 2 {
+                    buf[align] = 0xC2;
+                    buf[align + 1] = 0xA0;
+                }
+                if off >= 3 {
+                    buf[align + 2] = 0x00;
+                }
+                assert_eq!(find_line_ending(&buf[align..]), off);
+            }
+        }
+    }
+    for off in 0..=16 {
+        let mut s = "a".repeat(off);
+        s.push_str("\u{00A0}日🦀\r\nmid\rtail\r\n\n\r");
+        let got: Vec<_> = split_lines(&s)
+            .map(|l| (l.start, l.content_end, l.end))
+            .collect();
+        let bytes = s.as_bytes();
+        let mut expected = Vec::new();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+                pos += 1;
+            }
+            let content_end = pos;
+            if pos < bytes.len() {
+                pos += if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') { 2 } else { 1 };
+            }
+            expected.push((start, content_end, pos));
+        }
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
+fn swar_blank_slice_and_unescape_cover_offsets_and_utf8() {
+    for len in 0..=32 {
+        assert!(is_blank_slice(&vec![b' '; len]));
+        assert!(is_blank_slice(&vec![b'\t'; len]));
+        let mixed: Vec<u8> = (0..len).map(|i| if i % 3 == 0 { b'\t' } else { b' ' }).collect();
+        assert!(is_blank_slice(&mixed));
+        for align in 0..len.min(8) {
+            assert!(is_blank_slice(&mixed[align..]));
+        }
+    }
+    for len in 1..=24 {
+        for pos in 0..len {
+            for &bad in &[b'a', 0x00, b'\n', b'\r', 0x0B, 0x0C, 0xC2, 0xA0, 0xFF] {
+                let mut buf = vec![b' '; len];
+                buf[pos] = bad;
+                assert!(!is_blank_slice(&buf));
+                if len >= 2 && pos != 0 {
+                    buf[0] = b'\t';
+                    assert!(!is_blank_slice(&buf));
+                }
+            }
+        }
+    }
+    for off in 0..=16 {
+        let mut clean = "a".repeat(off);
+        clean.push_str("\u{00A0}é日🦀\r");
+        assert_eq!(find_unescape_trigger(clean.as_bytes()), clean.len());
+        assert!(matches!(unescape_and_decode(&clean), Cow::Borrowed(v) if v == clean.as_str()));
+
+        for &trig in &[b'\\', b'&', 0x00] {
+            let mut raw = vec![b'a'; off + 10];
+            raw[off] = trig;
+            assert_eq!(find_unescape_trigger(&raw), off);
+        }
+
+        for noop in ["\\a", "\\", "&nope;"] {
+            let mut s = "a".repeat(off);
+            s.push_str(noop);
+            assert!(matches!(unescape_and_decode(&s), Cow::Borrowed(v) if v == s.as_str()));
+        }
+
+        let mut encoded = "a".repeat(off);
+        encoded.push_str("\\*");
+        encoded.push_str(&"b".repeat(off + 9));
+        encoded.push_str("&amp;");
+        encoded.push_str(&"c".repeat(off));
+        encoded.push('\0');
+        let mut expected = String::with_capacity(encoded.len());
+        expected.push_str(&"a".repeat(off));
+        expected.push('*');
+        expected.push_str(&"b".repeat(off + 9));
+        expected.push('&');
+        expected.push_str(&"c".repeat(off));
+        expected.push('\u{FFFD}');
+        let decoded = unescape_and_decode(&encoded);
+        assert!(matches!(decoded, Cow::Owned(_)));
+        assert_eq!(decoded.as_ref(), expected.as_str());
     }
 }
