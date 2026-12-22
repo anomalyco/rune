@@ -1,39 +1,160 @@
 //! Loop-only scratch recycling and `loop_step` entry points shared by [`super`]
 //! (`Gate::QuietTimer`) and `WindowFrame`.
 
+use std::cell::{Cell, RefCell};
+
+use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
+
 use crate::frame::clock::FrameClock;
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::DriverBridge;
 use crate::window::host::WindowApp;
 
-thread_local! {
-    static LOOP_PATCHED_SCRATCH: std::cell::RefCell<Vec<u32>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+/// Maximum element capacity kept warm in `LOOP_PATCHED_SCRATCH` after an active thread trim hook.
+const ACTIVE_TRIM_CAP: usize = 64;
+/// Maximum element capacity kept warm in `LOOP_PATCHED_SCRATCH` between steady-state frames.
+const MAX_RETAINED_CAP: usize = 4096;
+
+rune_core::tls::thread_local! {
+    static LOOP_PATCHED_SCRATCH: RefCell<Option<Vec<u32>>> = const { RefCell::new(None) };
+    static LOOP_PATCHED_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static LOOP_PATCHED_CHECKOUT_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static LOOP_PATCHED_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn clear_and_cap_vec(vec: &mut Vec<u32>, max_cap: usize) -> usize {
+    vec.clear();
+    if vec.capacity() > max_cap {
+        vec.shrink_to(max_cap);
+        if vec.capacity() > max_cap {
+            *vec = Vec::new();
+        }
+    }
+    vec.capacity()
+}
+
+#[inline]
+fn take_slot() -> Option<Vec<u32>> {
+    LOOP_PATCHED_SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten()
+}
+
+#[inline]
+fn bump_rest_epoch() -> Option<u64> {
+    LOOP_PATCHED_REST_EPOCH
+        .try_with(|epoch| {
+            let next = epoch.get().wrapping_add(1);
+            epoch.set(next);
+            next
+        })
+        .ok()
+}
+
+fn park_scratch(buf: Vec<u32>, expected_epoch: u64) {
+    let stale_epoch = expected_epoch.wrapping_add(1);
+    let buf_cap = buf.capacity();
+    let mut incoming = Some(buf);
+    LOOP_PATCHED_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && LOOP_PATCHED_REST_EPOCH
+                    .try_with(Cell::get)
+                    .unwrap_or(stale_epoch)
+                    == expected_epoch
+                && slot.as_ref().is_none_or(|cur| buf_cap > cur.capacity())
+            {
+                std::mem::swap(&mut *slot, &mut incoming);
+            }
+        })
+        .ok();
+    drop(incoming);
+}
+
+fn trim_loop_patched_scratch() {
+    let epoch = bump_rest_epoch();
+    let Some(mut buf) = take_slot() else {
+        return;
+    };
+    let Some(epoch) = epoch else {
+        drop(buf);
+        return;
+    };
+    if clear_and_cap_vec(&mut buf, ACTIVE_TRIM_CAP) > 0 {
+        park_scratch(buf, epoch);
+    }
+}
+
+fn release_loop_patched_scratch() {
+    bump_rest_epoch();
+    let evicted = take_slot();
+    drop(evicted);
+}
+
+#[cold]
+#[inline(never)]
+fn register_hooks() {
+    register_thread_trim_hook(trim_loop_patched_scratch);
+    register_thread_rest_hook(release_loop_patched_scratch);
+}
+
+#[inline]
+fn ensure_hooks_registered() {
+    if !LOOP_PATCHED_HOOKS_REGISTERED
+        .try_with(|flag| flag.replace(true))
+        .unwrap_or(true)
+    {
+        register_hooks();
+    }
 }
 
 /// Takes the UI-thread persistent `loop_step` patched-indices buffer (preserving capacity).
 #[inline]
 #[doc(hidden)] pub fn take_loop_patched_scratch() -> Vec<u32> {
-    LOOP_PATCHED_SCRATCH.with(|buf| {
-        let mut out = std::mem::take(&mut *buf.borrow_mut());
-        out.clear();
-        out
-    })
+    ensure_hooks_registered();
+    if let Ok(epoch) = LOOP_PATCHED_REST_EPOCH.try_with(Cell::get) {
+        LOOP_PATCHED_CHECKOUT_EPOCH
+            .try_with(|slot| slot.set(epoch))
+            .ok();
+    }
+    let mut out = take_slot().unwrap_or_default();
+    out.clear();
+    out
 }
 
 /// Recycles a `loop_step` patched-indices buffer back into the UI-thread scratch slot (bounded).
 #[inline]
 #[doc(hidden)] pub fn recycle_loop_patched_scratch(mut buf: Vec<u32>) {
     buf.clear();
-    if buf.capacity() > 0 && buf.capacity() <= 4096 {
-        LOOP_PATCHED_SCRATCH.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            if buf.capacity() > slot.capacity() {
-                *slot = buf;
-            }
-        });
+    if buf.capacity() == 0 {
+        return;
     }
+    let Ok(expected_epoch) = LOOP_PATCHED_CHECKOUT_EPOCH.try_with(Cell::get) else {
+        return;
+    };
+    let stale_epoch = expected_epoch.wrapping_add(1);
+    if LOOP_PATCHED_REST_EPOCH
+        .try_with(Cell::get)
+        .unwrap_or(stale_epoch)
+        != expected_epoch
+    {
+        return;
+    }
+    ensure_hooks_registered();
+    if clear_and_cap_vec(&mut buf, MAX_RETAINED_CAP) > 0 {
+        park_scratch(buf, expected_epoch);
+    }
+}
+
+#[cfg(test)]
+#[doc(hidden)] pub fn with_loop_patched_scratch_borrowed_for_test<R>(f: impl FnOnce() -> R) -> R {
+    LOOP_PATCHED_SCRATCH.with(|cell| {
+        let _guard = cell.borrow_mut();
+        f()
+    })
 }
 
 /// A loop-only step for the frame presented at `at` (`Runtime::loop_step`): the instances it
