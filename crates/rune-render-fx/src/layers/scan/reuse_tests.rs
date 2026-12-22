@@ -487,6 +487,7 @@ fn salvaged_parent_invalidates_displaced_target_in_ancestor_skipped_child() {
     let Some((device, queue)) = test_device_and_queue() else {
         return;
     };
+    crate::layers::register_layer_effects();
     let size = (256u32, 128u32);
     let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
     renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
@@ -516,7 +517,8 @@ fn salvaged_parent_invalidates_displaced_target_in_ancestor_skipped_child() {
     scene_hpc.extend_from_slice(&scene_pc);
 
     // Frame 1: seed and confirm `[H, P, C]`.
-    renderer.prepare(&device, &queue, &mut atlas, &scene_hpc, size);
+    renderer.next_instances(1, None, &scene_hpc);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene_hpc, size);
     let mut enc1 = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc1, &target.view, [0.0; 4]);
     renderer.submit(&queue, enc1);
@@ -534,7 +536,8 @@ fn salvaged_parent_invalidates_displaced_target_in_ancestor_skipped_child() {
     // Frame 2: remove `H` -> `[P, C]`. `P` salvages `id_p` into slot 0, displacing `id_h` into
     // slot 1 (`C`, ancestor-skipped). `id_h`'s stale `rendered_sig` must be invalidated so `C`
     // cannot inherit `H`'s texture later.
-    renderer.prepare(&device, &queue, &mut atlas, &scene_pc, size);
+    renderer.next_instances(2, None, &scene_pc);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene_pc, size);
     assert_eq!(renderer.layer_stats().extra_passes, 0);
     {
         let ts = &renderer.layers_fx().targets;
@@ -555,7 +558,8 @@ fn salvaged_parent_invalidates_displaced_target_in_ancestor_skipped_child() {
     // Frame 3: bump glyph atlas generation on the kept-layer fast path. `P` re-renders, and `C`
     // must also re-render rather than serving `H`'s old glyph-free texture.
     renderer.layers.bump_atlas_content_gen();
-    renderer.prepare(&device, &queue, &mut atlas, &scene_pc, size);
+    renderer.next_instances(3, None, &scene_pc);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene_pc, size);
     assert_eq!(renderer.layers_fx().prepares, prepares2, "unchanged layout stays on kept-layer fast path");
     assert_eq!(renderer.layer_stats().extra_passes, 2);
     assert!(!renderer.layers_fx().targets[0].as_ref().unwrap().skip_render);
