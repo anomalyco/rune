@@ -386,16 +386,9 @@ impl AnyHost for OverlayHost {
             let Backing::Window(window) = &live.backing;
             crate::platform::display_link::DisplayLink::update_slot(&mut live.pacing, window);
         }
-        // The panel's own state, which winit's source window forwards; kept while hidden too.
-        #[cfg(target_os = "macos")]
+        // Kept while hidden too; macOS reconciles against the hosting `NSPanel`.
         if let WindowEvent::Occluded(occluded) = event {
-            let occluded = core.panel.as_ref().map_or(occluded, |p| p.occluded());
-            let occluded = core.occlusion_reading(occluded);
-            let was_occluded = core.presence.occluded();
-            core.occluded(app, occluded);
-            if !occluded && !was_occluded && core.presence.drawing() {
-                core.rebuild_pacing();
-            }
+            core.handle_occluded_event(app, occluded);
             return;
         }
         if let WindowEvent::Focused(focused) = &event {
@@ -545,7 +538,7 @@ impl AnyHost for OverlayHost {
             core.poll_after_committed(app);
             core.hidden_input(app);
             #[cfg(target_os = "windows")]
-            let more = if core.has_cpu() { core.draw_cpu(app, Some(_event_loop)) } else { core.draw(app, Some(_event_loop)) };
+            let more = if core.has_cpu() && !core.presence.occluded() { core.draw_cpu(app, Some(_event_loop)) } else { core.draw(app, Some(_event_loop)) };
             #[cfg(not(target_os = "windows"))]
             let more = core.draw(app, Some(_event_loop));
             core.poll_activation_tokens(crate::time::now());
@@ -624,7 +617,7 @@ impl AnyHost for OverlayHost {
         core.poll_after_presented(app);
         core.poll_after_committed(app);
         #[cfg(target_os = "windows")]
-        let more = if core.has_cpu() { core.draw_cpu(app, Some(_event_loop)) } else { core.draw(app, Some(_event_loop)) };
+        let more = if core.has_cpu() && !core.presence.occluded() { core.draw_cpu(app, Some(_event_loop)) } else { core.draw(app, Some(_event_loop)) };
         #[cfg(not(target_os = "windows"))]
         let more = core.draw(app, Some(_event_loop));
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

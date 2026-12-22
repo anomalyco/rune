@@ -15,7 +15,7 @@
 //!   presentation modes (`Mailbox` and `Immediate`) perform one commit without keeping animations
 //!   spinning; blocking FIFO modes (`Fifo`, `AutoVsync`, `FifoRelaxed`, `AutoNoVsync`) resolve
 //!   immediately with [`CommittedOutcome::NotCommitted`] instead of stalling the event loop.
-//! - Hiding, closing, becoming occluded on macOS, losing the surface/output or GPU, or queueing
+//! - Hiding, closing, becoming occluded, losing the surface/output or GPU, or queueing
 //!   while not drawing resolves unanswered callbacks with [`CommittedOutcome::NotCommitted`].
 
 /// Outcome passed to [`OverlayHandle::after_committed`](crate::OverlayHandle::after_committed).
@@ -289,7 +289,7 @@ impl OverlayCore {
     /// needs no redraw to satisfy [`OverlayHandle::after_committed`].
     #[doc(hidden)] pub fn is_current_state_committed(&self, app: &dyn OverlayApp) -> bool {
         if !self.presence.drawing()
-            || (cfg!(target_os = "macos") && self.presence.occluded())
+            || self.presence.occluded()
             || self.gpu.as_ref().is_some_and(|gpu| gpu.is_lost())
             || self.after_committed.has_waiting_commit()
         {
