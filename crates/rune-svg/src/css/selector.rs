@@ -644,7 +644,9 @@ enum MatchFrame {
 
 struct FailedMemo {
     bits: [u64; FAILED_INLINE_PARTS],
-    spill: BTreeSet<(u32, NodeId)>,
+    /// Keyed by `(p_idx, anc_idx, node)` because `<use>` can place physical siblings at distinct
+    /// depths in `ancestors`, changing which prefix `Child`/`Descendant` inspect from that node.
+    spill: BTreeSet<(usize, usize, NodeId)>,
 }
 
 impl FailedMemo {
@@ -687,7 +689,7 @@ impl FailedMemo {
         {
             return (self.bits[p_idx] & (1u64 << anc_idx)) != 0;
         }
-        self.spill.contains(&(p_idx as u32, node))
+        self.spill.contains(&(p_idx, anc_idx, node))
     }
 
     #[inline]
@@ -706,7 +708,7 @@ impl FailedMemo {
         {
             self.bits[p_idx] |= 1u64 << anc_idx;
         } else {
-            self.spill.insert((p_idx as u32, node));
+            self.spill.insert((p_idx, anc_idx, node));
         }
     }
 }

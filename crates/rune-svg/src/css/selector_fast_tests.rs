@@ -261,11 +261,44 @@ fn wide_general_sibling_scales_linearly_and_memo_spill_is_exact() {
     assert!(!memo.contains(1, 5, 998, Combinator::GeneralSibling, &synthetic));
     assert!(!memo.spill.is_empty());
 
-    // Depth >= 64 and p_idx >= 16 spill cleanly without colliding with inline bits.
+    // Sibling spill and inline bits stay isolated across distinct `anc_idx` (e.g. under `<use>`).
+    assert!(!memo.contains(1, 6, 999, Combinator::GeneralSibling, &synthetic));
+    memo.mark(2, 1, 1, Combinator::GeneralSibling, &synthetic);
+    assert!(memo.contains(2, 1, 1, Combinator::GeneralSibling, &synthetic));
+    assert!(!memo.contains(2, 2, 1, Combinator::GeneralSibling, &synthetic));
+
+    // Depth >= 64 and p_idx >= 16 spill cleanly without colliding with inline bits or depths.
     memo.mark(0, 64, 64, Combinator::Descendant, &synthetic);
     assert!(memo.contains(0, 64, 64, Combinator::Descendant, &synthetic));
+    assert!(!memo.contains(0, 65, 64, Combinator::Descendant, &synthetic));
     assert!(!memo.contains(0, 0, 0, Combinator::Descendant, &synthetic));
     memo.mark(16, 2, 2, Combinator::Child, &synthetic);
     assert!(memo.contains(16, 2, 2, Combinator::Child, &synthetic));
     assert!(!memo.contains(0, 2, 2, Combinator::Child, &synthetic));
+}
+
+#[test]
+fn use_shadow_ancestors_do_not_collide_across_depths() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+        <g class="m"/>
+        <g class="p"/>
+        <use id="u" class="x" href="#b"/>
+        <g id="b" class="x"><rect id="r" width="10" height="10"/></g>
+    </svg>"##;
+    let mut parse_budget = CompileBudget::root();
+    let doc = XmlDoc::parse(svg, &mut parse_budget).expect("parse use svg");
+    let use_id = find_by_id(&doc, "u");
+    let b_id = find_by_id(&doc, "b");
+    let r_id = find_by_id(&doc, "r");
+    let sel = Selector::parse(".x > .m + .p ~ .x rect").expect("parse").expect("some");
+
+    let shadow_anc = [doc.root, use_id, b_id, r_id];
+    let mut budget = CompileBudget::root();
+    assert!(ref_matches(&sel, &doc, &shadow_anc));
+    assert!(sel.matches(&doc, &shadow_anc, element_key(&doc, r_id), &mut budget).expect("shadow"));
+
+    let direct_anc = [doc.root, b_id, r_id];
+    let mut direct_budget = CompileBudget::root();
+    assert!(!ref_matches(&sel, &doc, &direct_anc));
+    assert!(!sel.matches(&doc, &direct_anc, element_key(&doc, r_id), &mut direct_budget).expect("direct"));
 }
