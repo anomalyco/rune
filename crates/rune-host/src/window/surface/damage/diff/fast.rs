@@ -4,8 +4,8 @@ use crate::render::{Instance, Kind};
 use super::super::RectList;
 use super::super::trim::{FAST_BLOCK, same_block};
 use super::flat_rect::{
-    MAX_SYM_HOLES, SymPair, finalize_with_holes_inline, is_flat_opaque_rect, middle_layers_safe,
-    push_sym_diff_strips, shared_opaque_interior,
+    MAX_SYM_HOLES, PairCursor, SymPair, finalize_with_holes_inline, is_flat_opaque_rect,
+    middle_layers_safe, push_sym_diff_strips, shared_opaque_interior,
 };
 use super::layers::layer_is_spatial;
 use super::{InlineArea, MANY, Scratch, bounds, hash};
@@ -16,7 +16,8 @@ use super::{InlineArea, MANY, Scratch, bounds, hash};
 const FAST_DIFF_MAX: usize = MANY - 1;
 /// Stack-only mismatch limit for the same-length fast path (covers typical steady-state frames
 /// with a few animated elements without touching heap hash buffers).
-const FAST_STACK_MAX: usize = 16;
+pub(super) const FAST_STACK_MAX: usize = 16;
+const _: () = assert!(FAST_STACK_MAX <= u16::BITS as usize);
 /// Maximum qualifying opaque `Kind::Rect` candidates scanned per contiguous diff run.
 const MAX_RUN_CANDIDATES: usize = 16;
 /// Early mismatch sample size at which `try_same_len_fast_diff` checks for a uniform or
@@ -124,6 +125,68 @@ fn proves_many_added_bloom(old: &[Instance], new: &[Instance]) -> bool {
     false
 }
 
+/// `u16` index bitmasks summarising hash multiplicity for the `<= FAST_STACK_MAX` fast path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct StackHashMasks {
+    pub(super) old_first: u16,
+    pub(super) old_unique_only: u16,
+    pub(super) new_first_only: u16,
+    pub(super) new_unique_only: u16,
+}
+
+/// Classifies equal-length `old_h` and `new_h` (`m <= FAST_STACK_MAX <= 16`) into bitmasks in one
+/// pass per side, returning `None` when any shared hash cancels (`old_c == new_c`) so the caller
+/// delegates to the general path.
+pub(super) fn classify_stack_hashes(old_h: &[u64], new_h: &[u64]) -> Option<StackHashMasks> {
+    debug_assert_eq!(old_h.len(), new_h.len());
+    let m = old_h.len();
+    debug_assert!(m <= FAST_STACK_MAX);
+    let (mut old_seen, mut new_in_old, mut old_first, mut old_unique_only) = (0u16, 0u16, 0u16, 0u16);
+    for a in 0..m {
+        let bit_a = 1u16 << a;
+        if old_seen & bit_a != 0 { continue; }
+        old_first |= bit_a;
+        let h = old_h[a];
+        let mut old_c = 1usize;
+        for a2 in (a + 1)..m {
+            if old_h[a2] == h { old_seen |= 1u16 << a2; old_c += 1; }
+        }
+        let mut new_c = 0usize;
+        for b in 0..m {
+            if new_h[b] == h { new_in_old |= 1u16 << b; new_c += 1; }
+        }
+        if old_c == new_c { return None; }
+        if old_c == 1 && new_c == 0 { old_unique_only |= bit_a; }
+    }
+    let (mut new_seen, mut new_first_only, mut new_unique_only) = (new_in_old, 0u16, 0u16);
+    for b in 0..m {
+        let bit_b = 1u16 << b;
+        if new_seen & bit_b != 0 { continue; }
+        new_first_only |= bit_b;
+        let h = new_h[b];
+        let mut dup = false;
+        for b2 in (b + 1)..m {
+            if new_h[b2] == h { new_seen |= 1u16 << b2; dup = true; }
+        }
+        if !dup { new_unique_only |= bit_b; }
+    }
+    Some(StackHashMasks { old_first, old_unique_only, new_first_only, new_unique_only })
+}
+
+/// Emits bounds for every mismatched index in `diffs` not suppressed by `paired` (strictly
+/// occurrence-indexed, never suppressing by hash).
+fn emit_unpaired_diff_bounds(
+    old: &[Instance], new: &[Instance], diffs: &[usize], paired: &[SymPair],
+    size: (u32, u32), each: &mut Vec<[u32; 4]>,
+) {
+    debug_assert!(diffs.windows(2).all(|w| w[0] < w[1]), "diff indices must be strictly ascending");
+    let mut cursor = PairCursor::new(paired);
+    for &idx in diffs {
+        if !cursor.contains_old(idx) && let Some(r) = bounds(&old[idx], size) { each.push(r); }
+        if !cursor.contains_new(idx) && let Some(r) = bounds(&new[idx], size) { each.push(r); }
+    }
+}
+
 /// Counts occurrences of `h` in a sorted `(hash, index)` slice.
 #[inline]
 fn sorted_count(sorted: &[(u64, u32)], h: u64) -> usize {
@@ -168,7 +231,7 @@ fn compact_and_refill_cands(
     diffs: &[usize],
     rest: std::ops::Range<usize>,
     hash_of: impl Fn(usize) -> u64,
-    is_unique: impl Fn(u64) -> bool,
+    is_unique: impl Fn(usize, u64) -> bool,
     out_has_hash: impl Fn(u64) -> bool,
     cands: &mut [(usize, u64); MAX_RUN_CANDIDATES],
     len: &mut usize,
@@ -189,7 +252,7 @@ fn compact_and_refill_cands(
         let idx = diffs[k];
         if is_flat_opaque_rect(&slice[idx]) {
             let h = hash_of(k);
-            if is_unique(h)
+            if is_unique(k, h)
                 && !out_has_hash(h)
                 && !cands[..*len].iter().any(|&(_, ch)| ch == h)
                 && absent_outside_diffs(slice, diffs, &slice[idx])
@@ -217,8 +280,8 @@ fn collect_run_pairs(
     size: (u32, u32),
     hash_of_old: impl Fn(usize) -> u64,
     hash_of_new: impl Fn(usize) -> u64,
-    is_unique_old: impl Fn(u64) -> bool,
-    is_unique_new: impl Fn(u64) -> bool,
+    is_unique_old: impl Fn(usize, u64) -> bool,
+    is_unique_new: impl Fn(usize, u64) -> bool,
     out: &mut Vec<SymPair>,
 ) {
     if out.len() >= MAX_SYM_HOLES {
@@ -237,7 +300,7 @@ fn collect_run_pairs(
         let idx = diffs[k];
         if old_overflow.is_none() && is_flat_opaque_rect(&old[idx]) {
             let h = hash_of_old(k);
-            if is_unique_old(h)
+            if is_unique_old(k, h)
                 && !out.iter().any(|p| p.old_hash == h)
                 && !old_cands[..old_n].iter().any(|&(_, ch)| ch == h)
             {
@@ -251,7 +314,7 @@ fn collect_run_pairs(
         }
         if new_overflow.is_none() && is_flat_opaque_rect(&new[idx]) {
             let h = hash_of_new(k);
-            if is_unique_new(h)
+            if is_unique_new(k, h)
                 && !out.iter().any(|p| p.new_hash == h)
                 && !new_cands[..new_n].iter().any(|&(_, ch)| ch == h)
             {
@@ -512,16 +575,9 @@ fn diff_inside_spatial_layer(old_prefix: &[Instance], old: &[Instance], diffs: &
             old_h[k] = hash(&old[i]);
             new_h[k] = hash(&new[i]);
         }
-        for a in 0..m {
-            let h = old_h[a];
-            if new_h[..m].contains(&h) {
-                let old_c = old_h[..m].iter().filter(|&&x| x == h).count();
-                let new_c = new_h[..m].iter().filter(|&&x| x == h).count();
-                if old_c == new_c {
-                    return FastDiffOutcome::DelegateGeneral;
-                }
-            }
-        }
+        let Some(masks) = classify_stack_hashes(&old_h[..m], &new_h[..m]) else {
+            return FastDiffOutcome::DelegateGeneral;
+        };
         if allow_sym {
             let mut run_start = 0usize;
             while run_start < m {
@@ -537,14 +593,8 @@ fn diff_inside_spatial_layer(old_prefix: &[Instance], old: &[Instance], diffs: &
                     size,
                     |k| old_h[k],
                     |k| new_h[k],
-                    |h| {
-                        old_h[..m].iter().filter(|&&x| x == h).count() == 1
-                            && !new_h[..m].contains(&h)
-                    },
-                    |h| {
-                        new_h[..m].iter().filter(|&&x| x == h).count() == 1
-                            && !old_h[..m].contains(&h)
-                    },
+                    |k, _| (masks.old_unique_only >> k) & 1 != 0,
+                    |k, _| (masks.new_unique_only >> k) & 1 != 0,
                     &mut s.sym_pairs,
                 );
                 run_start = run_end;
@@ -561,37 +611,17 @@ fn diff_inside_spatial_layer(old_prefix: &[Instance], old: &[Instance], diffs: &
             }
         }
         if s.sym_pairs.is_empty() {
-            for a in 0..m {
-                let h = old_h[a];
-                if !old_h[..a].contains(&h)
-                    && let Some(r) = bounds(&old[s.diffs[a]], size)
-                {
-                    s.each.push(r);
-                }
-            }
-            for b in 0..m {
-                let h = new_h[b];
-                if !new_h[..b].contains(&h)
-                    && !old_h[..m].contains(&h)
-                    && let Some(r) = bounds(&new[s.diffs[b]], size)
-                {
-                    s.each.push(r);
+            for (slice, mut bits) in [(old, masks.old_first), (new, masks.new_first_only)] {
+                while bits != 0 {
+                    let k = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if let Some(r) = bounds(&slice[s.diffs[k]], size) {
+                        s.each.push(r);
+                    }
                 }
             }
         } else {
-            // Occurrence-indexed suppression: never suppress an unpaired occurrence by hash.
-            for &idx in &s.diffs {
-                if !s.sym_pairs.iter().any(|p| p.old_idx == idx)
-                    && let Some(r) = bounds(&old[idx], size)
-                {
-                    s.each.push(r);
-                }
-                if !s.sym_pairs.iter().any(|p| p.new_idx == idx)
-                    && let Some(r) = bounds(&new[idx], size)
-                {
-                    s.each.push(r);
-                }
-            }
+            emit_unpaired_diff_bounds(old, new, &s.diffs, &s.sym_pairs, size, &mut s.each);
         }
     } else {
         s.fast_old.clear();
@@ -650,8 +680,8 @@ fn diff_inside_spatial_layer(old_prefix: &[Instance], old: &[Instance], diffs: &
                     size,
                     |k| s.old_layers[k],
                     |k| s.new_layers[k],
-                    |h| sorted_count(&s.fast_old, h) == 1 && sorted_count(&s.fast_new, h) == 0,
-                    |h| sorted_count(&s.fast_new, h) == 1 && sorted_count(&s.fast_old, h) == 0,
+                    |_, h| sorted_count(&s.fast_old, h) == 1 && sorted_count(&s.fast_new, h) == 0,
+                    |_, h| sorted_count(&s.fast_new, h) == 1 && sorted_count(&s.fast_old, h) == 0,
                     &mut s.sym_pairs,
                 );
                 run_start = run_end;
@@ -692,18 +722,7 @@ fn diff_inside_spatial_layer(old_prefix: &[Instance], old: &[Instance], diffs: &
                 }
             }
         } else {
-            for &idx in &s.diffs {
-                if !s.sym_pairs.iter().any(|p| p.old_idx == idx)
-                    && let Some(r) = bounds(&old[idx], size)
-                {
-                    s.each.push(r);
-                }
-                if !s.sym_pairs.iter().any(|p| p.new_idx == idx)
-                    && let Some(r) = bounds(&new[idx], size)
-                {
-                    s.each.push(r);
-                }
-            }
+            emit_unpaired_diff_bounds(old, new, &s.diffs, &s.sym_pairs, size, &mut s.each);
         }
     }
     let used = m.max(s.each.len());
