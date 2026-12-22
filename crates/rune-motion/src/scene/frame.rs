@@ -30,6 +30,9 @@ impl Scene {
                     continue;
                 }
                 let Some(SlotRef::Active(idx)) = self.index.get(&node.0).copied().and_then(decode_slot) else { continue };
+                if self.parked_active_count > 0 && Self::is_active_in_parked_subtree_parts(&self.nodes, idx) {
+                    continue;
+                }
                 let i = idx as u32;
                 let spatial =
                     Self::node_track_parts(&self.nodes, &self.hot_tracks, &self.cold_tracks, idx, prop::PRESENCE.id)
@@ -70,6 +73,9 @@ impl Scene {
                 continue;
             }
             let Some(SlotRef::Active(idx)) = self.index.get(&node.0).copied().and_then(decode_slot) else { continue };
+            if self.parked_active_count > 0 && Self::is_active_in_parked_subtree_parts(&self.nodes, idx) {
+                continue;
+            }
             let i = idx as u32;
             if !Self::presence_exiting_parts(&self.nodes, &self.presences, idx) || self.nodes[idx].is_retiring() {
                 continue;
@@ -102,8 +108,17 @@ impl Scene {
         if self.resting.live_len() > 0 {
             let mut to_promote: Vec<NodeId> = Vec::new();
             for (_, node, _) in self.store.touched_tracks() {
-                if let Some(SlotRef::Resting(_)) = self.index.get(&node.0).copied().and_then(decode_slot) {
-                    to_promote.push(node);
+                if let Some(SlotRef::Resting(r)) = self.index.get(&node.0).copied().and_then(decode_slot) {
+                    if (self.parked_resting_count == 0 && self.parked_active_count == 0)
+                        || !Self::is_resting_in_parked_subtree_parts(
+                            &self.nodes,
+                            &self.resting.nodes,
+                            self.parked_active_count,
+                            r,
+                        )
+                    {
+                        to_promote.push(node);
+                    }
                 }
             }
             for id in to_promote {
@@ -113,6 +128,9 @@ impl Scene {
         // Mark what moved; refresh the track cache from the store.
         for (tid, node, p) in self.store.touched_tracks() {
             if let Some(SlotRef::Active(idx)) = self.index.get(&node.0).copied().and_then(decode_slot) {
+                if self.parked_active_count > 0 && Self::is_active_in_parked_subtree_parts(&self.nodes, idx) {
+                    continue;
+                }
                 if (p.0 as usize) < B {
                     Self::set_node_track_parts(
                         &mut self.nodes,
@@ -134,6 +152,10 @@ impl Scene {
         let mut k = 0;
         while k < self.travelling.len() {
             let i = self.travelling[k] as usize;
+            if self.parked_active_count > 0 && Self::is_active_in_parked_subtree_parts(&self.nodes, i) {
+                k += 1;
+                continue;
+            }
             let travel = self.node_track(i, prop::TRAVEL.id);
             let arrived = travel.is_none_or(|t| !self.store.is_active(t));
             if arrived && !self.ancestor_moving(i) {
@@ -161,7 +183,9 @@ impl Scene {
         for k in 0..self.to_remove.len() {
             let i = self.to_remove[k] as usize;
             if self.nodes[i].is_alive() {
-                self.remove_now(i);
+                if self.parked_active_count == 0 || !Self::is_active_in_parked_subtree_parts(&self.nodes, i) {
+                    self.remove_now(i);
+                }
             } else {
                 self.nodes[i].set_retiring(false);
             }
@@ -237,7 +261,9 @@ impl Scene {
             while k < self.dirty_slots.len() {
                 let i = self.dirty_slots[k] as usize;
                 k += 1;
-                if !self.nodes[i].is_alive() {
+                if !self.nodes[i].is_alive()
+                    || (self.parked_active_count > 0 && self.order_pos.get(i).copied().unwrap_or(NONE) == NONE)
+                {
                     continue;
                 }
                 if self.nodes[i].is_dirty() || self.nodes[i].cascades() {

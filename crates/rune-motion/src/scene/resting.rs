@@ -33,6 +33,7 @@ const REST_ANCESTOR_PRESENTED: u16 = 1 << 2;
 const REST_PENDING_FRAME: u16 = 1 << 3;
 const REST_SUBTREE_PENDING: u16 = 1 << 4;
 const REST_EDGE_FRAME: u16 = 1 << 5;
+const REST_PARKED: u16 = 1 << 6;
 
 /// Decoded handle stored in [`Scene::index`] or [`RestingNode::parent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +148,20 @@ impl RestingNode {
             self.flags |= REST_EDGE_FRAME;
         } else {
             self.flags &= !REST_EDGE_FRAME;
+        }
+    }
+
+    #[inline]
+    pub(super) const fn is_parked(&self) -> bool {
+        (self.flags & REST_PARKED) != 0
+    }
+
+    #[inline]
+    pub(super) fn set_parked(&mut self, on: bool) {
+        if on {
+            self.flags |= REST_PARKED;
+        } else {
+            self.flags &= !REST_PARKED;
         }
     }
 
@@ -604,6 +619,7 @@ impl Scene {
                 self.resting.live += 1;
                 self.resting.has_unpresented = true;
                 let encoded = encode_resting(r as usize);
+                debug_assert_eq!(self.resting_ext.get(r as usize).copied().unwrap_or(SCENE_NONE), SCENE_NONE);
                 self.index.insert(id.0, encoded);
                 Some((r, encoded))
         };
@@ -625,7 +641,7 @@ impl Scene {
         encoded
     }
 
-    fn link_resting_child(&mut self, r: u32, parent_handle: u32) {
+    pub(super) fn link_resting_child(&mut self, r: u32, parent_handle: u32) {
         match decode_slot(parent_handle) {
             None => {
                 let tail = self.resting.root_tail;
@@ -665,7 +681,13 @@ impl Scene {
         }
     }
 
-    fn unlink_resting_node(&mut self, r: u32) {
+    pub(super) fn unlink_resting_node(&mut self, r: u32) {
+        if self.resting.nodes[r as usize].is_parked() {
+            debug_assert_eq!(self.resting.nodes[r as usize].parent, NONE);
+            debug_assert_eq!(self.resting.nodes[r as usize].prev_sibling, NONE);
+            debug_assert_eq!(self.resting.nodes[r as usize].next_sibling, NONE);
+            return;
+        }
         let parent_handle = self.resting.nodes[r as usize].parent;
         let prev = self.resting.nodes[r as usize].prev_sibling;
         let next = self.resting.nodes[r as usize].next_sibling;
@@ -767,6 +789,10 @@ impl Scene {
             if !self.presence_opacity_tracks.is_empty() {
                 self.presence_opacity_tracks.remove(&id.0);
             }
+            if rn.is_parked() {
+                self.parked_resting_count -= 1;
+            }
+            self.unlink_resting_external_slot(idx as usize);
             self.index.remove(&id.0);
             let slot = &mut self.resting.nodes[idx as usize];
             slot.flags = 0;

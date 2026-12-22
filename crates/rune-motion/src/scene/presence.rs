@@ -142,6 +142,7 @@ impl Scene {
                 } else {
                     self.nodes[parent as usize].last_child = i;
                 }
+                debug_assert_eq!(self.active_ext.get(i as usize).copied().unwrap_or(SCENE_NONE), SCENE_NONE);
                 self.index.insert(id.0, i);
                 Some((i, custom_anchor, custom_reveal))
         };
@@ -388,6 +389,7 @@ impl Scene {
             self.nodes[tail as usize].next_sibling = i;
         }
         if parent == NONE { self.root_tail = i; } else { self.nodes[parent as usize].last_child = i; }
+        debug_assert_eq!(self.active_ext.get(i as usize).copied().unwrap_or(SCENE_NONE), SCENE_NONE);
         self.index.insert(id.0, i);
         self.order_dirty = true;
         self.mark_dirty(i as usize);
@@ -399,14 +401,27 @@ impl Scene {
     /// leaves with, and how it enters if it revives. An entrance already running keeps its look;
     /// an exiting node keeps the transition it is leaving with.
     pub fn set_transition(&mut self, id: NodeId, transition: Transition) {
-        match self.slot_ref(id) {
-            Some(SlotRef::Active(i)) => {
+        if let Some(slot) = self.slot_ref(id) {
+            self.set_transition_slot(slot, transition);
+        }
+    }
+
+    /// Direct-index [`Self::set_transition`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    pub fn set_transition_by_slot(&mut self, slot: ExternalSlot, transition: Transition) {
+        if let Some(slot_ref) = self.slot_ref_by_ext(slot) {
+            self.set_transition_slot(slot_ref, transition);
+        }
+    }
+
+    fn set_transition_slot(&mut self, slot: SlotRef, transition: Transition) {
+        match slot {
+            SlotRef::Active(i) => {
                 if !self.presence_exiting(i) {
                     self.set_node_transition(i, transition);
                 }
             }
-            Some(SlotRef::Resting(r)) => self.set_resting_transition(r, transition),
-            None => {}
+            SlotRef::Resting(r) => self.set_resting_transition(r, transition),
         }
     }
 

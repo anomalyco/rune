@@ -31,13 +31,26 @@ impl Scene {
         self.set_frame_drawn(id, frame, anim.into(), [Vec2::ZERO; 2]);
     }
 
+    /// Direct-index [`Self::set_frame`] via an [`ExternalSlot`], skipping `SceneIndex`.
+    #[inline]
+    pub fn set_frame_by_slot(&mut self, slot: ExternalSlot, frame: Rect, anim: impl Into<LayoutAnim>) {
+        let Some(slot_ref) = self.slot_ref_by_ext(slot) else { return };
+        let id = self.node_id_of_slot_ref(slot_ref);
+        self.set_frame_slot(slot_ref, id, frame, anim.into(), [Vec2::ZERO; 2]);
+    }
+
     /// [`set_frame`](Self::set_frame) for a node drawn `drawn[0]` away from its scene rect,
     /// moving `drawn[1]` faster: a screen path starts there, at that speed.
     pub(super) fn set_frame_drawn(&mut self, id: NodeId, frame: Rect, anim: LayoutAnim, drawn: [Vec2; 2]) {
+        let Some(slot_ref) = self.slot_ref(id) else { return };
+        self.set_frame_slot(slot_ref, id, frame, anim, drawn);
+    }
+
+    fn set_frame_slot(&mut self, slot_ref: SlotRef, id: NodeId, frame: Rect, anim: LayoutAnim, drawn: [Vec2; 2]) {
         let has_store_frame = self.store.track_len() > 0 && self.store.has(id, prop::FRAME);
-        let i = match self.slot_ref(id) {
-            Some(SlotRef::Active(i)) => i,
-            Some(SlotRef::Resting(r)) => {
+        let i = match slot_ref {
+            SlotRef::Active(i) => i,
+            SlotRef::Resting(r) => {
                 if self.resting.target_frame(r) == frame && !has_store_frame {
                     return;
                 }
@@ -53,7 +66,6 @@ impl Scene {
                 }
                 self.promote_resting(r)
             }
-            None => return,
         };
         let old = self.nodes[i].frame;
         let pending_store_diff =

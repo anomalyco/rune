@@ -105,6 +105,7 @@ pub use props::PropId;
 pub use props::REDUCED_FADE;
 pub use props::prop;
 pub use rate::AnimRate;
+pub use scene::ExternalSlot;
 pub use scene::FrameOutput;
 pub use scene::Handover;
 pub use scene::LayoutAnim;
@@ -115,6 +116,7 @@ pub use scene::Phase;
 pub use scene::Presented;
 #[doc(hidden)]
 pub use scene::RigidChildPose;
+pub use scene::SCENE_NONE;
 pub use scene::Scene;
 pub use scene::Travel;
 pub use scene::WIDTH_LEAD;
