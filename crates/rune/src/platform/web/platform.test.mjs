@@ -1239,6 +1239,287 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
     }
 });
 
+test('styleInlineCanvas does not pin fallback height on min-height: auto grid/flex layouts', () => {
+    installDom();
+
+    // Helper simulating a grid/flex pane whose min-height: auto grows when probed with tall
+    // intrinsic dimensions, while its canvas has stylesheet height: 100% (or grid stretch).
+    function makeMinHeightAutoCanvas({
+        width = 1200,
+        trackHeight = 984,
+        expandedHeight = 1036,
+        shrinkThresholdRatio = 0,
+        computedMap = null,
+    } = {}) {
+        const props = new Map();
+        const attributes = new Map();
+        let setAttrCalls = 0;
+        const canvas = {
+            style: {
+                setProperty(name, value) { props.set(name, String(value)); },
+                getPropertyValue(name) { return props.get(name) ?? ''; },
+                removeProperty(name) { props.delete(name); },
+                get height() { return props.get('height') ?? ''; },
+            },
+            getAttribute(name) { return attributes.has(name) ? attributes.get(name) : null; },
+            setAttribute(name, value) {
+                setAttrCalls++;
+                attributes.set(name, String(value));
+            },
+            removeAttribute(name) { attributes.delete(name); },
+            getBoundingClientRect() {
+                const inlineH = props.get('height');
+                if (inlineH && inlineH !== 'auto') {
+                    return { width, height: parseFloat(inlineH) };
+                }
+                const iw = Number(attributes.get('width') ?? 300);
+                const ih = Number(attributes.get('height') ?? 150);
+                const intrinsicH = width * (ih / iw);
+                const h = intrinsicH > trackHeight
+                    ? (shrinkThresholdRatio > 0 && ih / iw <= shrinkThresholdRatio ? trackHeight : expandedHeight)
+                    : trackHeight;
+                return { width, height: h };
+            },
+        };
+        if (computedMap) {
+            canvas.computedStyleMap = () => ({ get: name => computedMap[name] });
+        }
+        return { canvas, props, attributes, getSetAttrCalls: () => setAttrCalls };
+    }
+
+    // 1. Exact #11674 repro with computedStyleMap (Chrome/Safari): stylesheet height: 100%
+    // inside a min-height: auto grid pane must not be pinned to fallback height.
+    {
+        const { canvas, props } = makeMinHeightAutoCanvas({
+            width: 1200,
+            trackHeight: 984,
+            expandedHeight: 1036,
+            computedMap: { height: '100%', 'aspect-ratio': 'auto' },
+        });
+        platform.styleInlineCanvas(canvas, 480, false);
+        assert.equal(props.has('height'), false, 'stylesheet height: 100% must not be pinned to 480px');
+        assert.equal(canvas.getBoundingClientRect().height, 984);
+    }
+
+    // 1b. computedStyleMap with definite non-percentage lengths or definite aspect-ratio skips
+    // probing; percentage calc() goes through the probe and still avoids pinning when resolved
+    // against a definite container; `aspect-ratio: auto 16 / 9` still falls back to specHeight.
+    {
+        for (const computedMap of [
+            { height: '400px', 'aspect-ratio': 'auto' },
+            { height: 'calc(50vh - 20px)', 'aspect-ratio': 'auto' },
+            { height: 'auto', 'aspect-ratio': '16 / 9' },
+        ]) {
+            const { canvas, props, getSetAttrCalls } = makeMinHeightAutoCanvas({ computedMap });
+            platform.styleInlineCanvas(canvas, 480, false);
+            assert.equal(props.has('height'), false);
+            assert.equal(getSetAttrCalls(), 0);
+        }
+
+        const calcPercent = makeMinHeightAutoCanvas({
+            width: 1200,
+            trackHeight: 984,
+            expandedHeight: 1036,
+            computedMap: { height: 'calc(100% - 20px)', 'aspect-ratio': 'auto' },
+        });
+        platform.styleInlineCanvas(calcPercent.canvas, 480, false);
+        assert.equal(calcPercent.props.has('height'), false);
+
+        const autoFallback = makeInlineCanvas({
+            parentWidth: 478,
+            computedMap: { height: 'auto', 'aspect-ratio': 'auto 16 / 9' },
+        });
+        platform.styleInlineCanvas(autoFallback.canvas, 560, false);
+        assert.equal(autoFallback.props.get('height'), '560px');
+    }
+
+    // 1c. CSS2 §10.5: stylesheet height: 100% (or calc with %) inside an auto-height parent
+    // resolves as auto (box follows canvas intrinsic attributes) and must still pin specHeight.
+    {
+        for (const height of ['100%', 'calc(100% - 20px)']) {
+            const unresolvedPercent = makeInlineCanvas({
+                parentWidth: 1200,
+                computedMap: { height, 'aspect-ratio': 'auto' },
+            });
+            assert.equal(unresolvedPercent.canvas.getBoundingClientRect().height, 600);
+            platform.styleInlineCanvas(unresolvedPercent.canvas, 480, false);
+            assert.equal(
+                unresolvedPercent.props.get('height'),
+                '480px',
+                `unresolved ${height} on auto-height parent must still pin specHeight`,
+            );
+            assert.equal(unresolvedPercent.attributes.has('width'), false);
+            assert.equal(unresolvedPercent.attributes.has('height'), false);
+        }
+    }
+
+    // 2. Firefox (no computedStyleMap) or direct grid/flex-stretched canvas (height: auto) with
+    // min-height: auto: even if an unconstrained flex ancestor would overflow to width*100 under
+    // a 1x100 probe, the tall probe is skipped because canvas's own min-height is auto/0px.
+    {
+        Object.defineProperty(globalThis, 'getComputedStyle', {
+            value: () => ({
+                minHeight: 'auto',
+                maxHeight: 'none',
+                aspectRatio: 'auto',
+                boxSizing: 'content-box',
+                paddingTop: '0px',
+                paddingRight: '0px',
+                paddingBottom: '0px',
+                paddingLeft: '0px',
+                borderTopWidth: '0px',
+                borderRightWidth: '0px',
+                borderBottomWidth: '0px',
+                borderLeftWidth: '0px',
+            }),
+            configurable: true,
+        });
+        const directGrid = makeMinHeightAutoCanvas({
+            width: 1200,
+            trackHeight: 984,
+            expandedHeight: 120000,
+            computedMap: { height: 'auto', 'aspect-ratio': 'auto' },
+        });
+        platform.styleInlineCanvas(directGrid.canvas, 480, false);
+        assert.equal(directGrid.props.has('height'), false, 'direct grid-stretched canvas must not pin 480px');
+
+        const firefoxPercent = makeMinHeightAutoCanvas({
+            width: 1200,
+            trackHeight: 984,
+            expandedHeight: 1036,
+        });
+        platform.styleInlineCanvas(firefoxPercent.canvas, 480, false);
+        assert.equal(firefoxPercent.props.has('height'), false, 'Firefox height: 100% must not pin 480px');
+    }
+
+    // 3. Even when minHeight is unknown/clamping so the tall probe runs, a 984 -> 1036 shift
+    // does not match the intrinsic-ratio height (1200 * 100 = 120000) and is rejected.
+    {
+        installDom();
+        const gridDelta = makeMinHeightAutoCanvas({
+            width: 1200,
+            trackHeight: 984,
+            expandedHeight: 1036,
+        });
+        platform.styleInlineCanvas(gridDelta.canvas, 480, false);
+        assert.equal(gridDelta.props.has('height'), false, 'grid expansion 984 -> 1036 is not intrinsic tracking');
+    }
+
+    // 4. Wide/short grid where default 300x150 intrinsic height (600px) initially expanded a 348px
+    // 1fr track to 400px, so 100x1 shrinks it from 400px to 348px (far from intrinsic 12px).
+    {
+        Object.defineProperty(globalThis, 'getComputedStyle', {
+            value: () => ({ minHeight: 'auto', maxHeight: 'none', aspectRatio: 'auto' }),
+            configurable: true,
+        });
+        const wideShort = makeMinHeightAutoCanvas({
+            width: 1200,
+            trackHeight: 348,
+            expandedHeight: 400,
+            shrinkThresholdRatio: 0.02,
+        });
+        assert.equal(wideShort.canvas.getBoundingClientRect().height, 400);
+        platform.styleInlineCanvas(wideShort.canvas, 480, false);
+        assert.equal(wideShort.props.has('height'), false, '400 -> 348 shrink is track recovery, not 12px intrinsic');
+    }
+
+    // 5. Defaults that must not move: unset height with real getComputedStyle values, min-height
+    // + max-height bounds, border/padding box-sizing, and pre-existing 100x1 attributes.
+    {
+        Object.defineProperty(globalThis, 'getComputedStyle', {
+            value: () => ({
+                minHeight: '0px',
+                maxHeight: 'none',
+                aspectRatio: 'auto',
+                boxSizing: 'content-box',
+                paddingTop: '0px',
+                paddingRight: '0px',
+                paddingBottom: '0px',
+                paddingLeft: '0px',
+                borderTopWidth: '0px',
+                borderRightWidth: '0px',
+                borderBottomWidth: '0px',
+                borderLeftWidth: '0px',
+            }),
+            configurable: true,
+        });
+        const unsetDefault = makeInlineCanvas({
+            parentWidth: 478,
+            computedMap: { height: 'auto', 'aspect-ratio': 'auto' },
+        });
+        platform.styleInlineCanvas(unsetDefault.canvas, 560, false);
+        assert.equal(unsetDefault.props.get('height'), '560px');
+
+        const alreadyTiny = makeInlineCanvas({
+            parentWidth: 478,
+            attrs: { width: '100', height: '1' },
+            computedMap: { height: 'auto', 'aspect-ratio': 'auto' },
+        });
+        platform.styleInlineCanvas(alreadyTiny.canvas, 560, false);
+        assert.equal(alreadyTiny.props.get('height'), '560px');
+        assert.equal(alreadyTiny.attributes.get('width'), '100');
+        assert.equal(alreadyTiny.attributes.get('height'), '1');
+
+        Object.defineProperty(globalThis, 'getComputedStyle', {
+            value: () => ({
+                minHeight: '300px',
+                maxHeight: '600px',
+                aspectRatio: 'auto',
+                boxSizing: 'content-box',
+            }),
+            configurable: true,
+        });
+        const minAndMax = makeInlineCanvas({
+            parentWidth: 478,
+            minHeight: 300,
+            maxHeight: 600,
+            computedMap: { height: 'auto', 'aspect-ratio': 'auto' },
+        });
+        platform.styleInlineCanvas(minAndMax.canvas, 560, false);
+        assert.equal(minAndMax.props.get('height'), '560px');
+
+        Object.defineProperty(globalThis, 'getComputedStyle', {
+            value: () => ({
+                minHeight: '0px',
+                maxHeight: 'none',
+                aspectRatio: 'auto',
+                boxSizing: 'border-box',
+                paddingTop: '10px',
+                paddingRight: '10px',
+                paddingBottom: '10px',
+                paddingLeft: '10px',
+                borderTopWidth: '2px',
+                borderRightWidth: '2px',
+                borderBottomWidth: '2px',
+                borderLeftWidth: '2px',
+            }),
+            configurable: true,
+        });
+        const paddedProps = new Map();
+        const paddedAttrs = new Map();
+        const paddedCanvas = {
+            style: {
+                setProperty(name, value) { paddedProps.set(name, String(value)); },
+                getPropertyValue(name) { return paddedProps.get(name) ?? ''; },
+                removeProperty(name) { paddedProps.delete(name); },
+                get height() { return paddedProps.get('height') ?? ''; },
+            },
+            getAttribute(name) { return paddedAttrs.has(name) ? paddedAttrs.get(name) : null; },
+            setAttribute(name, value) { paddedAttrs.set(name, String(value)); },
+            removeAttribute(name) { paddedAttrs.delete(name); },
+            computedStyleMap: () => ({ get: name => ({ height: 'auto', 'aspect-ratio': 'auto' })[name] }),
+            getBoundingClientRect() {
+                const iw = Number(paddedAttrs.get('width') ?? 300);
+                const ih = Number(paddedAttrs.get('height') ?? 150);
+                const contentW = 500 - 24;
+                return { width: 500, height: contentW * (ih / iw) + 24 };
+            },
+        };
+        platform.styleInlineCanvas(paddedCanvas, 560, false);
+        assert.equal(paddedProps.get('height'), '560px');
+    }
+});
+
 test('readClipboard and pngBytes transcode non-PNG raster images via createImageBitmap and prefer PNG when present', async () => {
     const origNav = globalThis.navigator;
     const origCreateBitmap = globalThis.createImageBitmap;

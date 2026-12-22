@@ -1497,6 +1497,18 @@ export function viewport(canvas, callback, embedded) {
 
 const AUTO_HEIGHT = new Set(['auto', 'initial', 'unset', 'revert', 'revert-layer']);
 
+function hasAutoToken(value) {
+    return value.split(/\s+/).includes('auto');
+}
+
+function parsePx(value) {
+    if (typeof value !== 'string') return Number.NaN;
+    const trimmed = value.trim().toLowerCase();
+    if (!trimmed.endsWith('px')) return Number.NaN;
+    const n = Number.parseFloat(trimmed);
+    return Number.isFinite(n) ? n : Number.NaN;
+}
+
 // Styles an inline `App::canvas_id` canvas to fill its parent's width while preserving any height
 // the page gave it (inline style, stylesheet rule, `aspect-ratio`, or flex/grid stretch). When
 // `fitHeight` is false and the page left CSS height unset (which would keep `<canvas>`'s default
@@ -1517,21 +1529,87 @@ export function styleInlineCanvas(canvas, specHeight, fitHeight) {
     if (fitHeight || !Number.isFinite(specHeight) || specHeight <= 0) return;
     const inlineH = String(style.getPropertyValue?.('height') ?? style.height ?? '').trim().toLowerCase();
     if (inlineH && !AUTO_HEIGHT.has(inlineH)) return;
-    const before = typeof canvas.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect().height : 0;
+    let cssHeight = '';
+    let cssAspect = '';
+    if (typeof canvas.computedStyleMap === 'function') {
+        try {
+            const map = canvas.computedStyleMap();
+            cssHeight = String(map.get('height') ?? '').trim().toLowerCase();
+            cssAspect = String(map.get('aspect-ratio') ?? '').trim().toLowerCase();
+        } catch {}
+    }
+    if (cssHeight && !AUTO_HEIGHT.has(cssHeight) && !cssHeight.includes('%')) return;
+    if (cssAspect && !hasAutoToken(cssAspect)) return;
+    const cs = typeof getComputedStyle === 'function' ? getComputedStyle(canvas) : null;
+    if (!cssAspect && cs) {
+        cssAspect = String(cs.aspectRatio ?? '').trim().toLowerCase();
+        if (cssAspect && !hasAutoToken(cssAspect)) return;
+    }
+    const beforeRect = typeof canvas.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect() : null;
+    const before = beforeRect?.height ?? 0;
     if (before > 0) {
+        const pxOrZero = value => {
+            const n = parsePx(value);
+            return Number.isFinite(n) && n > 0 ? n : 0;
+        };
+        const chromeX = cs
+            ? pxOrZero(cs.paddingLeft) + pxOrZero(cs.paddingRight)
+                + pxOrZero(cs.borderLeftWidth) + pxOrZero(cs.borderRightWidth)
+            : 0;
+        const chromeY = cs
+            ? pxOrZero(cs.paddingTop) + pxOrZero(cs.paddingBottom)
+                + pxOrZero(cs.borderTopWidth) + pxOrZero(cs.borderBottomWidth)
+            : 0;
+        const borderBox = String(cs?.boxSizing ?? '').trim().toLowerCase() === 'border-box';
+        const maxHeightPx = parsePx(cs?.maxHeight);
+        const minHeightRaw = String(cs?.minHeight ?? '').trim().toLowerCase();
+        const minHeightPx = parsePx(minHeightRaw);
+        const expectedHeight = (rectWidth, probeW, probeH) => {
+            if (!(Number.isFinite(rectWidth) && rectWidth > 0)) return Number.NaN;
+            const contentW = Math.max(0, rectWidth - chromeX);
+            let contentH = contentW * (probeH / probeW);
+            if (borderBox) {
+                let totalH = contentH + chromeY;
+                if (Number.isFinite(maxHeightPx)) totalH = Math.min(totalH, maxHeightPx);
+                if (Number.isFinite(minHeightPx)) totalH = Math.max(totalH, minHeightPx);
+                return totalH;
+            }
+            if (Number.isFinite(maxHeightPx)) contentH = Math.min(contentH, maxHeightPx);
+            if (Number.isFinite(minHeightPx)) contentH = Math.max(contentH, minHeightPx);
+            return contentH + chromeY;
+        };
+        const matchesIntrinsic = (rect, probeW, probeH) => {
+            if (!(Math.abs(rect.height - before) > 0.5)) return false;
+            const expected = expectedHeight(rect.width, probeW, probeH);
+            if (!Number.isFinite(expected)) return true;
+            const tol = Math.max(2, expected * 0.02);
+            return Math.abs(rect.height - expected) <= tol;
+        };
         const origW = canvas.getAttribute('width');
         const origH = canvas.getAttribute('height');
         let tracksIntrinsic = false;
         try {
             canvas.setAttribute('width', '100');
             canvas.setAttribute('height', '1');
-            if (Math.abs(canvas.getBoundingClientRect().height - before) > 0.5) {
+            const shrinkRect = canvas.getBoundingClientRect();
+            if (matchesIntrinsic(shrinkRect, 100, 1)) {
                 tracksIntrinsic = true;
             } else {
-                canvas.setAttribute('width', '1');
-                canvas.setAttribute('height', '100');
-                if (Math.abs(canvas.getBoundingClientRect().height - before) > 0.5) {
-                    tracksIntrinsic = true;
+                const shrinkExpected = expectedHeight(shrinkRect.width, 100, 1);
+                const alreadyTiny = Number.isFinite(shrinkExpected) && before <= shrinkExpected + 1;
+                const minHeightClamps = !minHeightRaw
+                    ? true
+                    : (Number.isFinite(minHeightPx)
+                        ? (minHeightPx > 0 && minHeightPx >= before - (borderBox ? 0 : chromeY) - 1)
+                        : (minHeightRaw !== 'auto' && minHeightRaw !== 'none' && minHeightRaw !== '0'));
+                if (alreadyTiny || minHeightClamps) {
+                    const probeH = Math.max(100, Math.ceil((before + 100) / Math.max(shrinkRect.width || 1, 1)));
+                    canvas.setAttribute('width', '1');
+                    canvas.setAttribute('height', String(probeH));
+                    const tallRect = canvas.getBoundingClientRect();
+                    if (matchesIntrinsic(tallRect, 1, probeH)) {
+                        tracksIntrinsic = true;
+                    }
                 }
             }
         } finally {
@@ -1543,21 +1621,10 @@ export function styleInlineCanvas(canvas, specHeight, fitHeight) {
         if (tracksIntrinsic) style.setProperty('height', `${specHeight}px`);
         return;
     }
-    let cssHeight = '';
-    let cssAspect = '';
-    if (typeof canvas.computedStyleMap === 'function') {
-        try {
-            const map = canvas.computedStyleMap();
-            cssHeight = String(map.get('height') ?? '').trim().toLowerCase();
-            cssAspect = String(map.get('aspect-ratio') ?? '').trim().toLowerCase();
-        } catch {}
-    }
-    if (!cssHeight && typeof getComputedStyle === 'function') {
-        const cs = getComputedStyle(canvas);
+    if (!cssHeight && cs) {
         cssHeight = String(cs.height ?? '').trim().toLowerCase();
-        cssAspect = String(cs.aspectRatio ?? '').trim().toLowerCase();
     }
-    if ((!cssHeight || AUTO_HEIGHT.has(cssHeight)) && (!cssAspect || cssAspect === 'auto')) {
+    if ((!cssHeight || AUTO_HEIGHT.has(cssHeight)) && (!cssAspect || hasAutoToken(cssAspect))) {
         style.setProperty('height', `${specHeight}px`);
     }
 }
