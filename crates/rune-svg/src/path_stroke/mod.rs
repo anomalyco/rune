@@ -384,6 +384,19 @@ impl Iterator for SegmentsIter<'_> {
     }
 }
 
+/// Snapshot of [`PathBuilder`] length and contour state used to roll back a partially outlined
+/// glyph without allocating a temporary builder.
+#[cfg(feature = "text")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PathBuilderCheckpoint {
+    verbs_len: usize,
+    points_len: usize,
+    weights_len: usize,
+    last_move_to_index: usize,
+    move_to_required: bool,
+    trailing_move: Option<Point>,
+}
+
 /// Reusable builder for [`PathBuf`].
 #[derive(Clone, Debug)]
 pub struct PathBuilder {
@@ -439,6 +452,42 @@ impl PathBuilder {
         self.weights.clear();
         self.last_move_to_index = 0;
         self.move_to_required = true;
+    }
+
+    /// Records the current [`PathBuilder`] lengths and contour state so [`Self::restore`] can undo
+    /// subsequent appends, including an in-place overwrite of a trailing orphan [`Verb::Move`].
+    #[cfg(feature = "text")]
+    #[inline]
+    pub(crate) fn checkpoint(&self) -> PathBuilderCheckpoint {
+        let trailing_move = if matches!(self.verbs.last(), Some(Verb::Move)) {
+            self.points.last().copied()
+        } else {
+            None
+        };
+        PathBuilderCheckpoint {
+            verbs_len: self.verbs.len(),
+            points_len: self.points.len(),
+            weights_len: self.weights.len(),
+            last_move_to_index: self.last_move_to_index,
+            move_to_required: self.move_to_required,
+            trailing_move,
+        }
+    }
+
+    /// Rewinds this builder back to `cp`, preserving allocated vector capacities.
+    #[cfg(feature = "text")]
+    #[inline]
+    pub(crate) fn restore(&mut self, cp: PathBuilderCheckpoint) {
+        self.verbs.truncate(cp.verbs_len);
+        self.points.truncate(cp.points_len);
+        self.weights.truncate(cp.weights_len);
+        self.last_move_to_index = cp.last_move_to_index;
+        self.move_to_required = cp.move_to_required;
+        if let Some(pt) = cp.trailing_move
+            && let Some(last) = self.points.last_mut()
+        {
+            *last = pt;
+        }
     }
 
     /// Total heap bytes currently retained by this path builder.

@@ -176,6 +176,8 @@ pub(crate) fn compile_tree(
         ancestors: vec![root_node],
         use_cycle: Vec::new(),
         css_scratch: CssScratch::default(),
+        #[cfg(feature = "text")]
+        text_scratch: crate::text::TextCompileScratch::new(),
     };
 
     // Resolve style on root `<svg>` itself (including opacity, clip-path, mask, filter!).
@@ -223,6 +225,8 @@ pub(super) struct CompileEngine {
     pub(super) ancestors: Vec<NodeId>,
     pub(super) use_cycle: Vec<NodeId>,
     pub(super) css_scratch: CssScratch,
+    #[cfg(feature = "text")]
+    pub(super) text_scratch: crate::text::TextCompileScratch,
 }
 
 impl CompileEngine {

@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use rune_font::{F2Dot14, FontRef};
 
-use super::{FontSet, SvgFontData, is_generic_family, normalized_weight_coords, shape_run_to_path};
+use super::{
+    FontSet, SvgFontData, TextCompileScratch, is_generic_family, normalized_weight_coords,
+    shape_run_to_path,
+};
 use crate::{SvgOptions, render_svg_rgba};
 
 fn load_repo_font(rel: &str) -> Option<Vec<u8>> {
@@ -119,10 +122,11 @@ fn variable_font_wght_normalizes_and_renders_bolder_weight() {
     set.set_fallback_family("Inter");
     let face = set.select_face("Inter", 700, false).expect("Inter face");
 
+    let mut scratch = TextCompileScratch::new();
     let (path_400, adv_400, _, _) =
-        shape_run_to_path(face, "HM", 64.0, 400, 0.0, 4.0, 56.0).expect("shape 400");
+        shape_run_to_path(face, "HM", 64.0, 400, 0.0, 4.0, 56.0, &mut scratch).expect("shape 400");
     let (path_700, adv_700, _, _) =
-        shape_run_to_path(face, "HM", 64.0, 700, 0.0, 4.0, 56.0).expect("shape 700");
+        shape_run_to_path(face, "HM", 64.0, 700, 0.0, 4.0, 56.0, &mut scratch).expect("shape 700");
     assert!(path_400.is_some() && path_700.is_some());
     assert!(
         adv_400 > 0.0 && adv_700 > 0.0 && adv_700 >= adv_400,
@@ -172,7 +176,9 @@ fn add_static_font_bytes_borrows_slice_without_copying() {
     assert!(matches!(face.data, SvgFontData::Static(_)));
     assert!(std::ptr::eq(face.data.as_slice(), static_bytes));
 
+    let mut scratch = TextCompileScratch::new();
     let (path, advance, _, _) =
-        shape_run_to_path(face, "Hi", 32.0, 400, 0.0, 0.0, 24.0).expect("shape static Inter");
+        shape_run_to_path(face, "Hi", 32.0, 400, 0.0, 0.0, 24.0, &mut scratch)
+            .expect("shape static Inter");
     assert!(path.is_some() && advance > 0.0);
 }

@@ -453,6 +453,7 @@ impl CompileEngine {
                         &style,
                         vp,
                         fonts,
+                        &mut self.text_scratch,
                         budget,
                     )?;
                     for gp in glyphs {
