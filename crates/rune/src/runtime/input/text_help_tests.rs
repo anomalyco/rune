@@ -791,3 +791,133 @@ fn scrolled_single_line_pill_inline_image_tooltip_tracks_scroll_and_clips() {
         );
     }
 }
+
+#[test]
+fn multi_pill_and_elided_inline_icon_boxes_and_replaced_pill_at_parity() {
+    use crate::{InlineImage, Pixels};
+
+    struct State {
+        edit: TextEdit,
+        px: Pixels,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let px_in = s.px.clone();
+        let multi = text_input(&s.edit, TextStyle::new(16.0, 400.0).lh(22.0))
+            .key("multi")
+            .size(420.0, 220.0)
+            .on_edit(|s: &mut State| &mut s.edit)
+            .pill_inline_image(move |id| {
+                if let Some(tag) = id.strip_prefix("img:") {
+                    Some(InlineImage::new(px_in.clone(), 18.0, 12.0, 2.0).help(format!("tip-{tag}")))
+                } else if id.starts_with("raw:") {
+                    Some(InlineImage::new(px_in.clone(), 18.0, 12.0, 2.0))
+                } else {
+                    None
+                }
+            });
+
+        // 14 inline images (> INLINE_DRAWN_PILLS = 12) with mixed helped/unhelped entries so
+        // middle truncation exercises the heap fallback while keeping first and last visible.
+        let mut body = String::new();
+        let mut ranges = Vec::new();
+        for idx in 0..14 {
+            if idx > 0 {
+                body.push(' ');
+            }
+            if idx > 0 && idx < 13 {
+                body.push_str(&format!("middle_pad_{idx:02} "));
+            }
+            let start = body.len();
+            body.push_str(&format!("${idx:02}$"));
+            ranges.push(start..body.len());
+        }
+        let mut elided = text(body)
+            .key("elided")
+            .font(TextStyle::new(16.0, 400.0).lh(22.0))
+            .truncate_middle();
+        for (idx, range) in ranges.into_iter().enumerate() {
+            let mut img = InlineImage::new(s.px.clone(), 16.0, 12.0, 2.0);
+            if idx == 0 || idx == 13 || idx % 2 == 0 {
+                img = img.help(format!("tip-{idx}"));
+            }
+            elided = elided.inline_image(range, img);
+        }
+
+        col()
+            .w_full()
+            .h_full()
+            .gap(12.0)
+            .child(el().pin(Some(10.0), Some(10.0), None, None).child(multi))
+            .child(el().pin(Some(10.0), Some(250.0), None, None).child(col().w(160.0).child(elided)))
+    }
+
+    let px = Pixels::new();
+    px.set(18, 14, vec![255; 18 * 14 * 4]);
+    let mut edit = TextEdit::new("").rich();
+    for para in 0..4 {
+        if para > 0 {
+            edit.insert("\n");
+        }
+        for slot in 0..3 {
+            let idx = para * 3 + slot;
+            edit.insert("p ");
+            if slot == 0 {
+                edit.insert_pill(&format!("img:{idx}"), ":i:");
+            } else if slot == 1 {
+                edit.insert_pill(&format!("raw:{idx}"), ":r:");
+            } else {
+                edit.insert_pill(&format!("tag:{idx}"), "@t");
+            }
+            edit.insert(" ");
+        }
+    }
+
+    let mut rt = Runtime::new(State { edit, px }, view, (520.0, 360.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let mi = node_by_key(&rt, "multi");
+    let Some(mspec) = rt.tree.nodes[mi].text_spec() else { panic!("missing multi text_spec") };
+    assert_eq!(mspec.cold.pills.len(), 12);
+    let Some(mlaid) = rt.tree.nodes[mi].text_layout() else { panic!("missing multi text_layout") };
+    let piece_count = mlaid.view().pieces().count();
+    let has_sliced = mlaid.view().pieces().any(|p| !p.is_whole());
+    assert!(piece_count == 4 && has_sliced, "expected 4 sliced pieces, got {piece_count}");
+
+    let me = rt.drawn_box(mi);
+    let mboxes = rt.core().inline_icon_boxes(mi, me);
+    let got_ids: Vec<usize> = mboxes.iter().map(|&(k, _)| k).collect();
+    assert_eq!(got_ids, vec![0, 3, 6, 9]);
+    for &(k, b) in &mboxes {
+        let (mx, my) = mid(b);
+        assert_eq!(rt.core().replaced_pill_at(mi, mx, my, 0.0), Some(k), "pill {k} hit");
+    }
+    assert_eq!(rt.core().replaced_pill_at(mi, me[2] - 2.0, me[3] - 2.0, 0.0), None);
+
+    let ei = node_by_key(&rt, "elided");
+    let Some(elision) = rt.tree.nodes[ei].elided else { panic!("expected elided layout") };
+    let Some(espec) = rt.tree.nodes[ei].text_spec() else { panic!("missing elided text_spec") };
+    assert_eq!(espec.cold.pills.len(), 14);
+    let want_ids: Vec<usize> = espec
+        .cold
+        .pills
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            elision.pill_range(p.start as usize, p.end as usize).is_some()
+                && p.bare.as_deref().is_some_and(|b| b.help.is_some())
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    assert!(want_ids.contains(&0) && want_ids.contains(&13), "want outer pills visible: {want_ids:?}");
+    assert!(want_ids.len() < 8, "expected middle pills elided: {want_ids:?}");
+
+    let ee = rt.drawn_box(ei);
+    let eboxes = rt.core().inline_icon_boxes(ei, ee);
+    let got_elided: Vec<usize> = eboxes.iter().map(|&(k, _)| k).collect();
+    assert_eq!(got_elided, want_ids);
+    for &(k, b) in &eboxes {
+        let (mx, my) = mid(b);
+        assert_eq!(rt.core().replaced_pill_at(ei, mx, my, 0.0), Some(k), "elided pill {k} hit");
+    }
+}
