@@ -1,26 +1,28 @@
 //! Guarded live hot-patching loop powered by Dioxus CLI (`dx`) and the embedded AST guard.
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal};
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::CliError;
 use crate::config::ResolvedDevConfig;
 use crate::dev::fingerprint::{clear_manifest_fingerprints, is_manifest_change};
 use crate::dev::mirror::{
-    atomic_write, default_target_dir_for, discover_layout, join_posix, mirror_dir_for,
-    resolve_package_crate_key, sync_generated_lockfile, sync_mirror, touch_bin_entries,
+    PendingScan, ProjectLayout, atomic_write, default_target_dir_for, discover_layout, join_posix,
+    mirror_dir_for, resolve_package_crate_key_map, scan_layout_changes,
+    sync_generated_lockfile_map, sync_mirror_map, touch_bin_entries_map,
 };
 use crate::dev::proc::ChildGuard;
 use crate::dev::state::DevStateHandoff;
 use crate::glob;
 use crate::guard::{self, GuardOutcome};
 use crate::watch::{
-    FileCache, FileWatcher, IDLE_LIVENESS_INTERVAL, SETTLE_WINDOW, Snapshot, WatchWait,
-    diff_snapshots, scan_sources,
+    ArcSnapshot, FileCache, FileWatcher, Snapshot, SnapshotDiff, diff_arc_snapshots,
+    diff_snapshots, scan_sources_arc,
 };
 
 struct Joined<'a, T>(&'a [T], &'static str);
@@ -111,10 +113,10 @@ pub fn shell_join(args: &[String]) -> String {
 
 /// Collects minimal trailing-slash directory prefixes for nested Cargo packages under `prefix`
 /// across both `before` and `after`.
-fn collect_nested_package_prefixes<'a>(
+fn collect_nested_package_prefixes<'a, V>(
     prefix: &str,
-    before: &'a Snapshot,
-    after: &'a Snapshot,
+    before: &'a BTreeMap<String, V>,
+    after: &'a BTreeMap<String, V>,
 ) -> Vec<&'a str> {
     const MANIFEST: &str = "Cargo.toml";
     let min_len = prefix.len() + MANIFEST.len();
@@ -158,6 +160,26 @@ pub fn classify_change(
     after: &Snapshot,
 ) -> Option<ChangeDecision> {
     let diff = diff_snapshots(before, after);
+    classify_change_with_diff(crate_key, patch_globs, before, after, diff)
+}
+
+pub(super) fn classify_change_arc(
+    crate_key: &str,
+    patch_globs: &[String],
+    before: &ArcSnapshot,
+    after: &ArcSnapshot,
+) -> Option<ChangeDecision> {
+    let diff = diff_arc_snapshots(before, after);
+    classify_change_with_diff(crate_key, patch_globs, before, after, diff)
+}
+
+fn classify_change_with_diff<V: AsRef<[u8]>>(
+    crate_key: &str,
+    patch_globs: &[String],
+    before: &BTreeMap<String, V>,
+    after: &BTreeMap<String, V>,
+    diff: SnapshotDiff,
+) -> Option<ChangeDecision> {
     if diff.is_empty() {
         return None;
     }
@@ -201,8 +223,8 @@ pub fn classify_change(
     // always reports WaitForSyntax rather than degrading crate-wide const checks on another file.
     let mut parsed_edits = Vec::with_capacity(diff.modified.len());
     for key in &diff.modified {
-        let old_bytes = before.get(key).map(Vec::as_slice).unwrap_or(&[]);
-        let new_bytes = after.get(key).map(Vec::as_slice).unwrap_or(&[]);
+        let old_bytes: &[u8] = before.get(key).map_or(&[], AsRef::as_ref);
+        let new_bytes: &[u8] = after.get(key).map_or(&[], AsRef::as_ref);
         let (Ok(old_src), Ok(new_src)) =
             (std::str::from_utf8(old_bytes), std::str::from_utf8(new_bytes))
         else {
@@ -234,7 +256,7 @@ pub fn classify_change(
             if other_key != *key
                 && other_key.ends_with(".rs")
                 && !nested_prefixes.iter().any(|&n| other_key.starts_with(n))
-                && let Ok(src) = std::str::from_utf8(bytes)
+                && let Ok(src) = std::str::from_utf8(bytes.as_ref())
             {
                 other_sources.push(src);
             }
@@ -434,6 +456,72 @@ pub fn ensure_workspace_lockfile_with(
     }
 }
 
+/// Tracks the last mirrored `baseline` snapshot separately from the incrementally updated
+/// `current` snapshot so [`ChangeDecision::WaitForSyntax`] leaves `baseline` untouched until a
+/// subsequent edit validates and commits a patch.
+pub(super) struct HotSnapshotState {
+    baseline: ArcSnapshot,
+    current: ArcSnapshot,
+    last_syntax_notice: Option<String>,
+}
+
+impl HotSnapshotState {
+    pub(super) fn new(baseline: ArcSnapshot) -> Self {
+        let current = baseline.clone();
+        Self {
+            baseline,
+            current,
+            last_syntax_notice: None,
+        }
+    }
+
+    pub(super) fn baseline(&self) -> &ArcSnapshot {
+        &self.baseline
+    }
+
+    pub(super) fn current(&self) -> &ArcSnapshot {
+        &self.current
+    }
+
+    pub(super) fn scan_and_classify(
+        &mut self,
+        layout: &ProjectLayout,
+        cache: &mut FileCache,
+        paths: Option<&[PathBuf]>,
+        target_crate_key: &str,
+        patch_globs: &[String],
+    ) -> io::Result<Option<ChangeDecision>> {
+        let scan_diff = scan_layout_changes(layout, cache, &mut self.current, paths)?;
+        if scan_diff.is_empty() {
+            return Ok(None);
+        }
+        Ok(classify_change_arc(
+            target_crate_key,
+            patch_globs,
+            &self.baseline,
+            &self.current,
+        ))
+    }
+
+    pub(super) fn commit_patch(&mut self) {
+        self.last_syntax_notice = None;
+        self.baseline = self.current.clone();
+    }
+
+    pub(super) fn should_report_syntax(&mut self, msg: String) -> bool {
+        if self.last_syntax_notice.as_deref() == Some(msg.as_str()) {
+            false
+        } else {
+            self.last_syntax_notice = Some(msg);
+            true
+        }
+    }
+
+    pub(super) fn changed_keys(&self) -> Vec<String> {
+        diff_arc_snapshots(&self.baseline, &self.current).all_changed()
+    }
+}
+
 /// Runs the guarded hot-patching loop with a fixed config.
 pub fn run_hot(cfg: &ResolvedDevConfig, dx_path: &Path) -> Result<(), CliError> {
     let initial = cfg.clone();
@@ -510,16 +598,16 @@ fn run_hot_with_reloader_dyn(
         let (rec_roots, top_roots) = layout.watch_roots();
         let watcher = FileWatcher::from_roots(&rec_roots, &top_roots);
         let sources = layout.source_entries();
-        let mut baseline = scan_sources(&mut cache, &sources).map_err(|err| {
+        let baseline = scan_sources_arc(&mut cache, &sources).map_err(|err| {
             CliError::new(format!("failed to scan project files: {err}"))
         })?;
-        let target_crate_key = resolve_package_crate_key(
+        let target_crate_key = resolve_package_crate_key_map(
             &layout.crate_key,
             &baseline,
             (!cfg.package.is_empty()).then_some(cfg.package.as_str()),
         );
-        sync_mirror(&mirror_dir, &layout.crate_key, &baseline)?;
-        touch_bin_entries(
+        sync_mirror_map(&mirror_dir, &layout.crate_key, &baseline)?;
+        touch_bin_entries_map(
             &mirror_dir,
             &layout.crate_key,
             &baseline,
@@ -558,19 +646,19 @@ fn run_hot_with_reloader_dyn(
             ))
         })?;
 
-        let mut last_syntax_notice: Option<String> = None;
-        let mut retry_scan = false;
+        let mut snapshots = HotSnapshotState::new(baseline);
+        let mut pending_scan = PendingScan::None;
 
         loop {
             if let Some(status) = child
                 .try_wait()
                 .map_err(|err| CliError::new(format!("failed waiting on dx: {err}")))?
             {
-                if let Err(err) = sync_generated_lockfile(
+                if let Err(err) = sync_generated_lockfile_map(
                     &mirror_dir,
                     &layout,
                     &cfg.meta.workspace_root,
-                    &baseline,
+                    snapshots.baseline(),
                 ) {
                     eprintln!("rune dev: warning: {}", err.message);
                 }
@@ -583,36 +671,35 @@ fn run_hot_with_reloader_dyn(
                 ));
             }
 
-            if retry_scan {
-                let _changed = watcher.wait_for_change(SETTLE_WINDOW);
-                retry_scan = false;
-            } else if watcher.wait_for_change(IDLE_LIVENESS_INTERVAL) == WatchWait::Timeout {
-                continue;
-            }
-
-            let current_sources = layout.source_entries();
-            let Ok(current) = scan_sources(&mut cache, &current_sources) else {
-                // An editor is mid-save; retry after a short settle window.
-                retry_scan = true;
+            let Some(scan_paths) = pending_scan.wait(&watcher) else {
                 continue;
             };
 
-            let Some(decision) =
-                classify_change(&target_crate_key, &cfg.patch, &baseline, &current)
-            else {
+            let Ok(decision) = snapshots.scan_and_classify(
+                &layout,
+                &mut cache,
+                scan_paths.as_deref(),
+                &target_crate_key,
+                &cfg.patch,
+            ) else {
+                // An editor is mid-save; retry after a short settle window.
+                pending_scan.retry(scan_paths);
+                continue;
+            };
+
+            let Some(decision) = decision else {
                 continue;
             };
 
             match decision {
                 ChangeDecision::Patch { files } => {
-                    last_syntax_notice = None;
                     for key in &files {
-                        if let Some(bytes) = current.get(key) {
+                        if let Some(bytes) = snapshots.current().get(key) {
                             let dest = join_posix(&mirror_dir, key);
                             atomic_write(&dest, bytes)?;
                         }
                     }
-                    baseline = current;
+                    snapshots.commit_patch();
                     // When dx's interactive TUI owns the alternate screen, dx displays the live
                     // hot-patch result itself; writing directly to stdout would corrupt the TUI.
                     if !interactive {
@@ -620,14 +707,12 @@ fn run_hot_with_reloader_dyn(
                     }
                 }
                 ChangeDecision::WaitForSyntax { file, error } => {
-                    let msg = format!("{file}: {error}");
-                    if last_syntax_notice.as_deref() != Some(msg.as_str()) {
+                    if snapshots.should_report_syntax(format!("{file}: {error}")) {
                         eprintln!("rune dev: edit not ready in {file}: {error}");
-                        last_syntax_notice = Some(msg);
                     }
                 }
                 ChangeDecision::Restart { reason } => {
-                    let changed_keys = diff_snapshots(&baseline, &current).all_changed();
+                    let changed_keys = snapshots.changed_keys();
                     clear_fingerprints_next = is_manifest_change(&changed_keys);
                     // Give any app opted into `App::dev_state` a brief window to snapshot its
                     // state before stopping `dx` and the app process group.
@@ -639,11 +724,11 @@ fn run_hot_with_reloader_dyn(
                     child.stop();
                     println!("rune dev: restart needed: {reason}");
                     println!("rune dev: rebuilding and relaunching...");
-                    if let Err(err) = sync_generated_lockfile(
+                    if let Err(err) = sync_generated_lockfile_map(
                         &mirror_dir,
                         &layout,
                         &cfg.meta.workspace_root,
-                        &baseline,
+                        snapshots.baseline(),
                     ) {
                         eprintln!("rune dev: warning: {}", err.message);
                     }

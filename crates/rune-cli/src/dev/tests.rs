@@ -1,16 +1,60 @@
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::watch::{ArcSnapshot, FileCache, Snapshot, scan_sources_arc};
+
+use super::hot::{ChangeDecision, HotSnapshotState, classify_change, classify_change_arc};
+use super::mirror::{
+    ProjectLayout, discover_layout, resolve_package_crate_key, resolve_package_crate_key_map,
+    scan_layout_changes, sync_generated_lockfile, sync_generated_lockfile_map, sync_mirror,
+    sync_mirror_map, touch_bin_entries, touch_bin_entries_map,
+};
 use super::*;
-use super::hot::{ChangeDecision, classify_change};
-use super::mirror::resolve_package_crate_key;
-use crate::watch::Snapshot;
 
 fn svec(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| s.to_string()).collect()
+}
+
+static DEV_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct DevTempDir(PathBuf);
+
+impl DevTempDir {
+    fn new(tag: &str) -> Self {
+        let id = DEV_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rune-cli-dev-test-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for DevTempDir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).ok();
+    }
 }
 
 fn snap(entries: &[(&str, &str)]) -> Snapshot {
     entries
         .iter()
         .map(|(k, v)| ((*k).to_string(), v.as_bytes().to_vec()))
+        .collect()
+}
+
+fn arc_snap(entries: &[(&str, &str)]) -> ArcSnapshot {
+    entries
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), Arc::<[u8]>::from(v.as_bytes())))
         .collect()
 }
 
@@ -443,5 +487,401 @@ fn resolve_package_crate_key_aligns_workspace_package_override_with_classify_cha
     assert_eq!(
         resolve_package_crate_key("external/apps/alpha", &before, None),
         "external/apps/alpha"
+    );
+}
+
+#[test]
+fn hot_snapshot_state_wait_for_syntax_preserves_baseline_until_patch() {
+    let tmp = DevTempDir::new("wait-for-syntax");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let main_rs = root.join("src/main.rs");
+    let view_rs = root.join("src/view.rs");
+    let helper_rs = root.join("src/helper.rs");
+    fs::write(&main_rs, "mod helper;\nmod view;\nfn main() {}\n").unwrap();
+    fs::write(&view_rs, "pub fn v() -> u32 { 1 }\n").unwrap();
+    fs::write(&helper_rs, "pub fn h() -> u32 { 10 }\n").unwrap();
+
+    let layout = discover_layout(&root.join("Cargo.toml")).unwrap();
+    assert_eq!(layout.crate_key, "external");
+    let mut cache = FileCache::default();
+    let initial = scan_sources_arc(&mut cache, &layout.source_entries()).unwrap();
+    let mut state = HotSnapshotState::new(initial);
+    let globs = svec(&["src/**/*.rs"]);
+
+    let main_arc_v1 = Arc::clone(&state.baseline()["external/src/main.rs"]);
+    let view_arc_v1 = Arc::clone(&state.baseline()["external/src/view.rs"]);
+    let helper_arc_v1 = Arc::clone(&state.baseline()["external/src/helper.rs"]);
+
+    // Save a valid edit to `helper.rs` alongside a syntax error in `view.rs`.
+    fs::write(&helper_rs, "pub fn h() -> u32 { 200 }\n").unwrap();
+    fs::write(&view_rs, "pub fn v( {\n").unwrap();
+    let bad = state
+        .scan_and_classify(
+            &layout,
+            &mut cache,
+            Some(&[helper_rs, view_rs.clone()]),
+            &layout.crate_key,
+            &globs,
+        )
+        .unwrap();
+    assert!(matches!(
+        &bad,
+        Some(ChangeDecision::WaitForSyntax { file, .. }) if file == "external/src/view.rs"
+    ));
+    assert!(state.should_report_syntax("external/src/view.rs: syntax".to_string()));
+    assert!(!state.should_report_syntax("external/src/view.rs: syntax".to_string()));
+
+    // `baseline` stays pinned to the last mirrored `ArcSnapshot`; `current` holds pending edits.
+    assert!(Arc::ptr_eq(&main_arc_v1, &state.baseline()["external/src/main.rs"]));
+    assert!(Arc::ptr_eq(&view_arc_v1, &state.baseline()["external/src/view.rs"]));
+    assert!(Arc::ptr_eq(&helper_arc_v1, &state.baseline()["external/src/helper.rs"]));
+    assert!(Arc::ptr_eq(&main_arc_v1, &state.current()["external/src/main.rs"]));
+    assert_eq!(state.current()["external/src/view.rs"].as_ref(), b"pub fn v( {\n");
+    assert_eq!(
+        state.current()["external/src/helper.rs"].as_ref(),
+        b"pub fn h() -> u32 { 200 }\n"
+    );
+
+    // Fix `view.rs` alone: because `baseline` was preserved, the incremental scan patches both
+    // `helper.rs` and `view.rs` without re-walking untouched files.
+    fs::write(&view_rs, "pub fn v() -> u32 { 42 }\n").unwrap();
+    let good = state
+        .scan_and_classify(
+            &layout,
+            &mut cache,
+            Some(std::slice::from_ref(&view_rs)),
+            &layout.crate_key,
+            &globs,
+        )
+        .unwrap();
+    assert_eq!(
+        good,
+        Some(ChangeDecision::Patch {
+            files: svec(&["external/src/helper.rs", "external/src/view.rs"]),
+        })
+    );
+
+    state.commit_patch();
+    assert!(Arc::ptr_eq(
+        &main_arc_v1,
+        &state.baseline()["external/src/main.rs"]
+    ));
+    assert!(Arc::ptr_eq(
+        &state.baseline()["external/src/view.rs"],
+        &state.current()["external/src/view.rs"]
+    ));
+    assert!(Arc::ptr_eq(
+        &state.baseline()["external/src/helper.rs"],
+        &state.current()["external/src/helper.rs"]
+    ));
+    assert_eq!(
+        state.baseline()["external/src/view.rs"].as_ref(),
+        b"pub fn v() -> u32 { 42 }\n"
+    );
+    assert_eq!(
+        state.baseline()["external/src/helper.rs"].as_ref(),
+        b"pub fn h() -> u32 { 200 }\n"
+    );
+    assert!(state.should_report_syntax("external/src/view.rs: syntax".to_string()));
+
+    // A repeated event with no byte change is a no-op.
+    assert_eq!(
+        state
+            .scan_and_classify(
+                &layout,
+                &mut cache,
+                Some(std::slice::from_ref(&view_rs)),
+                &layout.crate_key,
+                &globs,
+            )
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn scan_layout_changes_falls_back_on_deleted_directory_prefix() {
+    let tmp = DevTempDir::new("deleted-dir-prefix");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let sub = root.join("src/sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(sub.join("item.rs"), "pub fn item() {}\n").unwrap();
+
+    let layout = discover_layout(&root.join("Cargo.toml")).unwrap();
+    let mut cache = FileCache::default();
+    let mut snapshot = scan_sources_arc(&mut cache, &layout.source_entries()).unwrap();
+
+    fs::remove_dir_all(&sub).unwrap();
+    let diff = scan_layout_changes(&layout, &mut cache, &mut snapshot, Some(&[sub])).unwrap();
+    assert_eq!(diff.removed, svec(&["external/src/sub/item.rs"]));
+    assert!(!snapshot.contains_key("external/src/sub/item.rs"));
+    assert!(snapshot.contains_key("external/src/main.rs"));
+}
+
+#[test]
+fn scan_layout_changes_falls_back_when_directory_replaced_by_file() {
+    let tmp = DevTempDir::new("dir-to-file");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let sub = root.join("src/sub");
+    fs::create_dir_all(&sub).unwrap();
+    let item = sub.join("item.rs");
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(&item, "pub fn item() {}\n").unwrap();
+
+    let sub2 = root.join("src/sub2");
+    fs::create_dir_all(&sub2).unwrap();
+    let leaf = sub2.join("leaf.rs");
+    fs::write(&leaf, "pub fn leaf() {}\n").unwrap();
+
+    let layout = discover_layout(&root.join("Cargo.toml")).unwrap();
+    let mut cache = FileCache::default();
+    let mut snapshot = scan_sources_arc(&mut cache, &layout.source_entries()).unwrap();
+
+    // Replace `src/sub` directory with a regular file and deliver both paths in one event batch.
+    fs::remove_dir_all(&sub).unwrap();
+    fs::write(&sub, "pub fn sub_file() {}\n").unwrap();
+    let diff = scan_layout_changes(&layout, &mut cache, &mut snapshot, Some(&[item, sub])).unwrap();
+    assert_eq!(diff.removed, svec(&["external/src/sub/item.rs"]));
+    assert_eq!(diff.added, svec(&["external/src/sub"]));
+    assert!(!snapshot.contains_key("external/src/sub/item.rs"));
+    assert_eq!(
+        snapshot["external/src/sub"].as_ref(),
+        b"pub fn sub_file() {}\n"
+    );
+    assert!(snapshot.contains_key("external/src/main.rs"));
+
+    // Even if only the former child path is delivered, `scan_incremental_paths` clears it without
+    // stalling on `NotADirectory`.
+    fs::remove_dir_all(&sub2).unwrap();
+    fs::write(&sub2, "pub fn sub2_file() {}\n").unwrap();
+    let child_only =
+        scan_layout_changes(&layout, &mut cache, &mut snapshot, Some(&[leaf])).unwrap();
+    assert_eq!(child_only.removed, svec(&["external/src/sub2/leaf.rs"]));
+    assert!(!snapshot.contains_key("external/src/sub2/leaf.rs"));
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_layout_changes_falls_back_when_directory_replaced_by_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = DevTempDir::new("dir-to-symlink");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let sub = root.join("src/sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(sub.join("item.rs"), "pub fn item() {}\n").unwrap();
+    let outside_tmp = DevTempDir::new("dir-to-symlink-target");
+    let outside = outside_tmp.path().to_path_buf();
+
+    let layout = discover_layout(&root.join("Cargo.toml")).unwrap();
+    let mut cache = FileCache::default();
+    let mut snapshot = scan_sources_arc(&mut cache, &layout.source_entries()).unwrap();
+
+    fs::remove_dir_all(&sub).unwrap();
+    symlink(&outside, &sub).unwrap();
+    let diff = scan_layout_changes(&layout, &mut cache, &mut snapshot, Some(&[sub])).unwrap();
+    assert_eq!(diff.removed, svec(&["external/src/sub/item.rs"]));
+    assert!(!snapshot.contains_key("external/src/sub/item.rs"));
+    assert!(snapshot.contains_key("external/src/main.rs"));
+}
+
+#[test]
+fn sync_mirror_and_classify_change_match_between_snapshot_and_arc_snapshot() {
+    let base: &[(&str, &str)] = &[
+        (
+            "external/Cargo.toml",
+            "[workspace]\nmembers = [\"app\", \"unused\"]\n",
+        ),
+        (
+            "external/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        ),
+        ("external/app/src/main.rs", "fn main() {}\n"),
+        (
+            "external/app/src/view.rs",
+            "struct S { x: u32 } pub fn view(s: &S) -> u32 { s.x + 1 }\n",
+        ),
+    ];
+    let before_vec = snap(base);
+    let before_arc = arc_snap(base);
+    let globs = svec(&["src/**/*.rs"]);
+
+    assert_eq!(
+        resolve_package_crate_key("external", &before_vec, Some("app")),
+        resolve_package_crate_key_map("external", &before_arc, Some("app"))
+    );
+
+    let cases: &[(&str, Option<&str>)] = &[
+        (
+            "external/app/src/view.rs",
+            Some("struct S { x: u32 } pub fn view(s: &S) -> u32 { s.x + 1 }\n"),
+        ),
+        (
+            "external/app/src/view.rs",
+            Some("struct S { x: u32 } pub fn view(s: &S) -> u32 { s.x + 2 }\n"),
+        ),
+        ("external/app/src/view.rs", Some("pub fn view( {\n")),
+        (
+            "external/app/src/view.rs",
+            Some("struct S { x: i64 } pub fn view(s: &S) -> u32 { s.x as u32 + 1 }\n"),
+        ),
+        (
+            "external/app/Cargo.toml",
+            Some("[package]\nname = \"app\"\nversion = \"0.2.0\"\n"),
+        ),
+        ("external/app/src/extra.rs", Some("pub fn extra() {}\n")),
+        ("external/app/src/view.rs", None),
+    ];
+    for (key, replacement) in cases {
+        let mut after_vec = before_vec.clone();
+        let mut after_arc = before_arc.clone();
+        match replacement {
+            Some(text) => {
+                after_vec.insert((*key).to_string(), text.as_bytes().to_vec());
+                after_arc.insert((*key).to_string(), Arc::<[u8]>::from(text.as_bytes()));
+            }
+            None => {
+                after_vec.remove(*key);
+                after_arc.remove(*key);
+            }
+        }
+        assert_eq!(
+            classify_change("external/app", &globs, &before_vec, &after_vec),
+            classify_change_arc("external/app", &globs, &before_arc, &after_arc),
+            "decision mismatch for {key}"
+        );
+    }
+
+    let tmp = DevTempDir::new("mirror-parity");
+    let mirror_vec = tmp.path().join("mirror-vec");
+    let mirror_arc = tmp.path().join("mirror-arc");
+    sync_mirror(&mirror_vec, "external/app", &before_vec).unwrap();
+    sync_mirror_map(&mirror_arc, "external/app", &before_arc).unwrap();
+    for rel in [
+        ".inputs.json",
+        "external/Cargo.toml",
+        "external/app/Cargo.toml",
+        "external/app/src/main.rs",
+        "external/app/src/view.rs",
+    ] {
+        assert_eq!(
+            fs::read(mirror_vec.join(rel)).unwrap(),
+            fs::read(mirror_arc.join(rel)).unwrap(),
+            "mirror mismatch for {rel}"
+        );
+    }
+
+    let mut with_extra_vec = before_vec.clone();
+    let mut with_extra_arc = before_arc.clone();
+    with_extra_vec.insert(
+        "external/app/src/extra.rs".to_string(),
+        b"pub fn x() {}".to_vec(),
+    );
+    with_extra_arc.insert(
+        "external/app/src/extra.rs".to_string(),
+        Arc::<[u8]>::from(b"pub fn x() {}".as_slice()),
+    );
+    sync_mirror(&mirror_vec, "external/app", &with_extra_vec).unwrap();
+    sync_mirror_map(&mirror_arc, "external/app", &with_extra_arc).unwrap();
+    assert_eq!(
+        fs::read(mirror_vec.join("external/app/src/extra.rs")).unwrap(),
+        fs::read(mirror_arc.join("external/app/src/extra.rs")).unwrap()
+    );
+
+    sync_mirror(&mirror_vec, "external/app", &before_vec).unwrap();
+    sync_mirror_map(&mirror_arc, "external/app", &before_arc).unwrap();
+    assert!(!mirror_vec.join("external/app/src/extra.rs").exists());
+    assert!(!mirror_arc.join("external/app/src/extra.rs").exists());
+    assert_eq!(
+        fs::read(mirror_vec.join(".inputs.json")).unwrap(),
+        fs::read(mirror_arc.join(".inputs.json")).unwrap()
+    );
+
+    let touched_vec =
+        touch_bin_entries(&mirror_vec, "external", &before_vec, Some("app"), None).unwrap();
+    let touched_arc =
+        touch_bin_entries_map(&mirror_arc, "external", &before_arc, Some("app"), None).unwrap();
+    assert_eq!(touched_vec, vec![mirror_vec.join("external/app/src/main.rs")]);
+    assert_eq!(touched_arc, vec![mirror_arc.join("external/app/src/main.rs")]);
+
+    let ws_root = tmp.path().join("ws");
+    fs::create_dir_all(&ws_root).unwrap();
+    fs::write(mirror_vec.join("external/Cargo.lock"), b"# partial\n").unwrap();
+    fs::write(mirror_arc.join("external/Cargo.lock"), b"# partial\n").unwrap();
+    let layout = ProjectLayout {
+        base: ws_root.clone(),
+        crate_key: "external/app".to_string(),
+        package_dirs: svec(&["app"]),
+        top_files: svec(&["Cargo.toml"]),
+    };
+    assert_eq!(
+        sync_generated_lockfile(&mirror_vec, &layout, &ws_root, &before_vec).unwrap(),
+        sync_generated_lockfile_map(&mirror_arc, &layout, &ws_root, &before_arc).unwrap()
+    );
+    assert!(!ws_root.join("Cargo.lock").exists());
+
+    let solo_entries: &[(&str, &str)] = &[
+        (
+            "external/Cargo.toml",
+            "[package]\nname = \"solo\"\nversion = \"0.1.0\"\n",
+        ),
+        ("external/src/main.rs", "fn main() {}\n"),
+    ];
+    let solo_vec = snap(solo_entries);
+    let solo_arc = arc_snap(solo_entries);
+    let solo_ws_vec = tmp.path().join("solo-ws-vec");
+    let solo_ws_arc = tmp.path().join("solo-ws-arc");
+    let solo_m_vec = tmp.path().join("solo-m-vec");
+    let solo_m_arc = tmp.path().join("solo-m-arc");
+    fs::create_dir_all(&solo_ws_vec).unwrap();
+    fs::create_dir_all(&solo_ws_arc).unwrap();
+    sync_mirror(&solo_m_vec, "external", &solo_vec).unwrap();
+    sync_mirror_map(&solo_m_arc, "external", &solo_arc).unwrap();
+    fs::write(solo_m_vec.join("external/Cargo.lock"), b"# lock\n").unwrap();
+    fs::write(solo_m_arc.join("external/Cargo.lock"), b"# lock\n").unwrap();
+    let solo_layout_vec = ProjectLayout {
+        base: solo_ws_vec.clone(),
+        crate_key: "external".to_string(),
+        package_dirs: svec(&[""]),
+        top_files: Vec::new(),
+    };
+    let solo_layout_arc = ProjectLayout {
+        base: solo_ws_arc.clone(),
+        crate_key: "external".to_string(),
+        package_dirs: svec(&[""]),
+        top_files: Vec::new(),
+    };
+    assert!(
+        sync_generated_lockfile(&solo_m_vec, &solo_layout_vec, &solo_ws_vec, &solo_vec).unwrap()
+    );
+    assert!(
+        sync_generated_lockfile_map(&solo_m_arc, &solo_layout_arc, &solo_ws_arc, &solo_arc).unwrap()
+    );
+    assert_eq!(
+        fs::read(solo_ws_vec.join("Cargo.lock")).unwrap(),
+        fs::read(solo_ws_arc.join("Cargo.lock")).unwrap()
     );
 }

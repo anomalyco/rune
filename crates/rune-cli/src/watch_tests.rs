@@ -557,3 +557,259 @@ fn file_watcher_coalesces_writes_without_120ms_poll_delay() {
         "pub fn view() -> u32 { 3 }\n"
     );
 }
+
+#[test]
+fn scan_sources_arc_reuses_cached_keys_and_arcs_on_clean_scan() {
+    let tmp = TempDir::new("arc-key-reuse");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let main_rs = root.join("src/main.rs");
+    let view_rs = root.join("src/view.rs");
+    let drop_rs = root.join("src/drop_me.rs");
+    fs::write(&main_rs, "fn main() {}\n").unwrap();
+    fs::write(&view_rs, "pub fn view() -> u32 { 1 }\n").unwrap();
+    fs::write(&drop_rs, "pub fn old() {}\n").unwrap();
+
+    let mut cache = FileCache::default();
+    let snap1 = scan_sources_arc(
+        &mut cache,
+        &[
+            ("external/src/drop_me.rs".to_string(), drop_rs),
+            ("external/src/main.rs".to_string(), main_rs.clone()),
+            ("external/src/view.rs".to_string(), view_rs.clone()),
+        ],
+    )
+    .unwrap();
+
+    let (main_key, (_, main_arc)) = cache.entries.get_key_value("external/src/main.rs").unwrap();
+    let main_key_ptr = main_key.as_ptr();
+    let main_arc_before = Arc::clone(main_arc);
+    assert!(Arc::ptr_eq(&main_arc_before, &snap1["external/src/main.rs"]));
+
+    let (view_key, (_, view_arc)) = cache.entries.get_key_value("external/src/view.rs").unwrap();
+    let view_key_ptr = view_key.as_ptr();
+    let view_arc_before = Arc::clone(view_arc);
+
+    // Change byte length so `FileStamp` advances even on coarse-mtime filesystems.
+    fs::write(&view_rs, "pub fn view() -> u32 { 222 }\n").unwrap();
+
+    let snap2 = scan_sources_arc(
+        &mut cache,
+        &[
+            ("external/src/main.rs".to_string(), main_rs.clone()),
+            ("external/src/view.rs".to_string(), view_rs.clone()),
+        ],
+    )
+    .unwrap();
+
+    let (main_key_after, (_, main_arc_after)) =
+        cache.entries.get_key_value("external/src/main.rs").unwrap();
+    assert_eq!(main_key_after.as_ptr(), main_key_ptr);
+    assert!(Arc::ptr_eq(&main_arc_before, main_arc_after));
+    assert!(Arc::ptr_eq(&main_arc_before, &snap2["external/src/main.rs"]));
+
+    let (view_key_after, (_, view_arc_after)) =
+        cache.entries.get_key_value("external/src/view.rs").unwrap();
+    assert_eq!(view_key_after.as_ptr(), view_key_ptr);
+    assert!(!Arc::ptr_eq(&view_arc_before, view_arc_after));
+    assert_eq!(
+        snap2["external/src/view.rs"].as_ref(),
+        b"pub fn view() -> u32 { 222 }\n"
+    );
+
+    assert!(!cache.entries.contains_key("external/src/drop_me.rs"));
+    assert!(!snap2.contains_key("external/src/drop_me.rs"));
+
+    // Duplicate keys retain last-writer-wins semantics even when a changed entry precedes an
+    // unchanged one matching the cache.
+    let dup_reuse = scan_sources_arc(
+        &mut cache,
+        &[
+            ("external/src/main.rs".to_string(), view_rs.clone()),
+            ("external/src/main.rs".to_string(), main_rs.clone()),
+        ],
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&main_arc_before, &dup_reuse["external/src/main.rs"]));
+    let (dup_key_after, (_, dup_arc_after)) =
+        cache.entries.get_key_value("external/src/main.rs").unwrap();
+    assert_eq!(dup_key_after.as_ptr(), main_key_ptr);
+    assert!(Arc::ptr_eq(&main_arc_before, dup_arc_after));
+
+    let dup_replace = scan_sources_arc(
+        &mut cache,
+        &[
+            ("external/src/main.rs".to_string(), main_rs),
+            ("external/src/main.rs".to_string(), view_rs),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        dup_replace["external/src/main.rs"].as_ref(),
+        b"pub fn view() -> u32 { 222 }\n"
+    );
+    let (rep_key_after, _) = cache.entries.get_key_value("external/src/main.rs").unwrap();
+    assert_eq!(rep_key_after.as_ptr(), main_key_ptr);
+}
+
+#[test]
+fn scan_sources_arc_leaves_cache_untouched_when_read_fails_mid_scan() {
+    let tmp = TempDir::new("arc-err-atomic");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let a_rs = root.join("src/a.rs");
+    let b_rs = root.join("src/b.rs");
+    let c_rs = root.join("src/c.rs");
+    let new_rs = root.join("src/new.rs");
+    let bad_dir = root.join("src/unreadable_dir");
+    fs::write(&a_rs, "pub fn a() {}\n").unwrap();
+    fs::write(&b_rs, "pub fn b() -> u32 { 1 }\n").unwrap();
+    fs::write(&c_rs, "pub fn c() {}\n").unwrap();
+
+    let mut cache = FileCache::default();
+    let initial = scan_sources_arc(
+        &mut cache,
+        &[
+            ("external/src/a.rs".to_string(), a_rs.clone()),
+            ("external/src/b.rs".to_string(), b_rs.clone()),
+            ("external/src/c.rs".to_string(), c_rs),
+        ],
+    );
+    assert!(initial.is_ok());
+
+    let (a_key, (_, a_arc)) = cache.entries.get_key_value("external/src/a.rs").unwrap();
+    let a_key_ptr = a_key.as_ptr();
+    let a_arc_before = Arc::clone(a_arc);
+    let (b_key, (_, b_arc)) = cache.entries.get_key_value("external/src/b.rs").unwrap();
+    let b_key_ptr = b_key.as_ptr();
+    let b_arc_before = Arc::clone(b_arc);
+    let (c_key, (_, c_arc)) = cache.entries.get_key_value("external/src/c.rs").unwrap();
+    let c_key_ptr = c_key.as_ptr();
+    let c_arc_before = Arc::clone(c_arc);
+
+    // Modify `b.rs` (new length), add `new.rs`, omit `c.rs`, and pass a directory last so
+    // `fs::metadata` succeeds while `fs::read` fails on Unix (including root) and Windows.
+    fs::write(&b_rs, "pub fn b() -> u32 { 9999 }\n").unwrap();
+    fs::write(&new_rs, "pub fn added() {}\n").unwrap();
+    fs::create_dir(&bad_dir).unwrap();
+
+    let failed = scan_sources_arc(
+        &mut cache,
+        &[
+            ("external/src/a.rs".to_string(), a_rs),
+            ("external/src/b.rs".to_string(), b_rs),
+            ("external/src/new.rs".to_string(), new_rs),
+            ("external/src/unreadable_dir".to_string(), bad_dir),
+        ],
+    );
+    assert!(failed.is_err());
+
+    assert_eq!(cache.entries.len(), 3);
+    let (a_key_after, (_, a_arc_after)) = cache.entries.get_key_value("external/src/a.rs").unwrap();
+    assert_eq!(a_key_after.as_ptr(), a_key_ptr);
+    assert!(Arc::ptr_eq(&a_arc_before, a_arc_after));
+
+    let (b_key_after, (_, b_arc_after)) = cache.entries.get_key_value("external/src/b.rs").unwrap();
+    assert_eq!(b_key_after.as_ptr(), b_key_ptr);
+    assert!(Arc::ptr_eq(&b_arc_before, b_arc_after));
+    assert_eq!(b_arc_after.as_ref(), b"pub fn b() -> u32 { 1 }\n");
+
+    let (c_key_after, (_, c_arc_after)) = cache.entries.get_key_value("external/src/c.rs").unwrap();
+    assert_eq!(c_key_after.as_ptr(), c_key_ptr);
+    assert!(Arc::ptr_eq(&c_arc_before, c_arc_after));
+
+    assert!(!cache.entries.contains_key("external/src/new.rs"));
+    assert!(!cache.entries.contains_key("external/src/unreadable_dir"));
+}
+
+#[test]
+fn scan_incremental_paths_removes_child_when_parent_becomes_file() {
+    let tmp = TempDir::new("parent-to-file");
+    let root = tmp.path();
+    let sub = root.join("src/sub");
+    fs::create_dir_all(&sub).unwrap();
+    let leaf = sub.join("leaf.rs");
+    fs::write(&leaf, "pub fn leaf() {}\n").unwrap();
+
+    let mut cache = FileCache::default();
+    let mut baseline = scan_sources_arc(
+        &mut cache,
+        &[("external/src/sub/leaf.rs".to_string(), leaf.clone())],
+    )
+    .unwrap();
+
+    fs::remove_dir_all(&sub).unwrap();
+    fs::write(&sub, "pub fn file() {}\n").unwrap();
+
+    let diff = scan_incremental_paths(
+        &mut cache,
+        &mut baseline,
+        &[("external/src/sub/leaf.rs".to_string(), leaf)],
+    )
+    .unwrap();
+    assert!(diff.added.is_empty());
+    assert!(diff.modified.is_empty());
+    assert_eq!(diff.removed, vec!["external/src/sub/leaf.rs"]);
+    assert!(!baseline.contains_key("external/src/sub/leaf.rs"));
+    assert!(!cache.entries.contains_key("external/src/sub/leaf.rs"));
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_incremental_paths_removes_tracked_file_replaced_by_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("file-to-symlink");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let main_rs = root.join("src/main.rs");
+    let view_rs = root.join("src/view.rs");
+    let dangling_rs = root.join("src/dangling.rs");
+    let target_rs = root.join("src/target.rs");
+    fs::write(&main_rs, "fn main() {}\n").unwrap();
+    fs::write(&view_rs, "pub fn v() -> u32 { 1 }\n").unwrap();
+    fs::write(&dangling_rs, "pub fn d() {}\n").unwrap();
+    fs::write(&target_rs, "pub fn v() -> u32 { 2 }\n").unwrap();
+
+    let mut cache = FileCache::default();
+    let mut baseline = scan_sources_arc(
+        &mut cache,
+        &[
+            ("external/src/dangling.rs".to_string(), dangling_rs.clone()),
+            ("external/src/main.rs".to_string(), main_rs),
+            ("external/src/view.rs".to_string(), view_rs.clone()),
+        ],
+    )
+    .unwrap();
+
+    fs::remove_file(&view_rs).unwrap();
+    symlink(&target_rs, &view_rs).unwrap();
+    fs::remove_file(&dangling_rs).unwrap();
+    symlink(root.join("src/missing_target.rs"), &dangling_rs).unwrap();
+    let untracked_link = root.join("src/untracked_link.rs");
+    symlink(&target_rs, &untracked_link).unwrap();
+
+    let diff = scan_incremental_paths(
+        &mut cache,
+        &mut baseline,
+        &[
+            ("external/src/view.rs".to_string(), view_rs),
+            ("external/src/dangling.rs".to_string(), dangling_rs),
+            ("external/src/untracked_link.rs".to_string(), untracked_link),
+        ],
+    )
+    .unwrap();
+    assert!(diff.added.is_empty());
+    assert!(diff.modified.is_empty());
+    assert_eq!(
+        diff.removed,
+        vec!["external/src/view.rs", "external/src/dangling.rs"]
+    );
+    assert!(!baseline.contains_key("external/src/view.rs"));
+    assert!(!cache.entries.contains_key("external/src/view.rs"));
+    assert!(!baseline.contains_key("external/src/dangling.rs"));
+    assert!(!cache.entries.contains_key("external/src/dangling.rs"));
+    assert!(!baseline.contains_key("external/src/untracked_link.rs"));
+    assert!(baseline.contains_key("external/src/main.rs"));
+    assert!(cache.entries.contains_key("external/src/main.rs"));
+}

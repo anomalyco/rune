@@ -14,9 +14,116 @@ use crate::CliError;
 use crate::args::error_fmt;
 use crate::config::{canonical_or_self, find_workspace_root, parse_toml};
 use crate::glob;
-use crate::watch::{Snapshot, walk_files};
+use crate::watch::{
+    ArcSnapshot, FileCache, FileWatcher, IDLE_LIVENESS_INTERVAL, SETTLE_WINDOW, Snapshot,
+    SnapshotDiff, WatchEvent, diff_arc_snapshots, scan_incremental_paths, scan_sources_arc,
+    walk_files,
+};
 
+pub(super) use bins::{resolve_package_crate_key_map, touch_bin_entries_map};
 pub use bins::{resolve_bin_entry_keys, resolve_package_crate_key, touch_bin_entries};
+
+#[derive(Debug, Default)]
+pub(super) enum PendingScan {
+    #[default]
+    None,
+    Paths(Vec<PathBuf>),
+    Full,
+}
+
+impl PendingScan {
+    /// Waits for the next watcher batch, or settles and merges follow-up events while retrying a
+    /// mid-save scan. Returns `None` on idle timeout so callers can re-check child liveness,
+    /// `Some(Some(paths))` for an incremental scan, or `Some(None)` for a full layout rescan.
+    pub(super) fn wait(&mut self, watcher: &FileWatcher) -> Option<Option<Vec<PathBuf>>> {
+        match std::mem::take(self) {
+            Self::None => match watcher.wait_for_events(IDLE_LIVENESS_INTERVAL) {
+                WatchEvent::Timeout => None,
+                WatchEvent::Paths(paths) => Some(Some(paths)),
+                WatchEvent::FullRescan => Some(None),
+            },
+            Self::Paths(mut paths) => match watcher.wait_for_events(SETTLE_WINDOW) {
+                WatchEvent::Timeout => Some(Some(paths)),
+                WatchEvent::Paths(more) => {
+                    for p in more {
+                        if !paths.contains(&p) {
+                            paths.push(p);
+                        }
+                    }
+                    Some(Some(paths))
+                }
+                WatchEvent::FullRescan => Some(None),
+            },
+            Self::Full => {
+                drop(watcher.wait_for_events(SETTLE_WINDOW));
+                Some(None)
+            }
+        }
+    }
+
+    pub(super) fn retry(&mut self, scan_paths: Option<Vec<PathBuf>>) {
+        *self = match scan_paths {
+            Some(paths) => Self::Paths(paths),
+            None => Self::Full,
+        };
+    }
+}
+
+/// Applies watcher-reported `paths` incrementally to `snapshot` via [`scan_incremental_paths`],
+/// falling back to a full [`scan_sources_arc`] walk on `None` (`FullRescan`), directory events,
+/// or non-directory paths (missing, replaced by a regular file, or replaced by a symlink) whose
+/// prefix matches tracked keys in `snapshot`.
+///
+/// Mirrors `dev::cdylib::scan_cdylib_changes`, and also triggers a full scan when a tracked
+/// directory is replaced in place by a non-directory.
+pub(super) fn scan_layout_changes(
+    layout: &ProjectLayout,
+    cache: &mut FileCache,
+    snapshot: &mut ArcSnapshot,
+    paths: Option<&[PathBuf]>,
+) -> io::Result<SnapshotDiff> {
+    if let Some(changed_paths) = paths {
+        let mut candidates: Vec<(String, PathBuf)> = Vec::with_capacity(changed_paths.len());
+        let mut needs_full = false;
+        for path in changed_paths {
+            let is_real_dir = fs::symlink_metadata(path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+            if is_real_dir {
+                needs_full = true;
+                break;
+            }
+            let Some(key) = layout.key_for_path(path) else {
+                continue;
+            };
+            let dir_prefix = [key.as_str(), "/"].concat();
+            let has_tracked_descendant =
+                snapshot.keys().any(|k| k.starts_with(dir_prefix.as_str()));
+            if has_tracked_descendant {
+                needs_full = true;
+                break;
+            }
+            candidates.push((key, path.clone()));
+        }
+        if !needs_full {
+            if candidates.is_empty() {
+                return Ok(SnapshotDiff {
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                    modified: Vec::new(),
+                });
+            }
+            return scan_incremental_paths(cache, snapshot, &candidates);
+        }
+    }
+
+    let current_sources = layout.source_entries();
+    let current = scan_sources_arc(cache, &current_sources)?;
+    let diff = diff_arc_snapshots(snapshot, &current);
+    if !diff.is_empty() {
+        *snapshot = current;
+    }
+    Ok(diff)
+}
 
 const WORKSPACE_TOP_FILES: &[&str] = &[
     "Cargo.toml",
@@ -141,7 +248,9 @@ impl ProjectLayout {
         // On symlinked temp roots or workspaces, notify may report a
         // non-canonical path while `self.base` is canonicalized. Canonicalize the path (or its
         // parent when the file was just deleted) as a fallback.
-        if let Ok(canon) = fs::canonicalize(&stripped) {
+        let is_symlink =
+            fs::symlink_metadata(&stripped).is_ok_and(|meta| meta.file_type().is_symlink());
+        if !is_symlink && let Ok(canon) = fs::canonicalize(&stripped) {
             let canon = crate::config::strip_windows_verbatim(canon);
             if let Ok(rel) = canon.strip_prefix(&self.base) {
                 return Some(glob::normalize_rel(&rel.to_string_lossy()));
@@ -301,6 +410,15 @@ pub fn sync_generated_lockfile(
     workspace_root: &Path,
     snapshot: &Snapshot,
 ) -> Result<bool, CliError> {
+    sync_generated_lockfile_map(mirror_dir, layout, workspace_root, snapshot)
+}
+
+pub(super) fn sync_generated_lockfile_map<V: AsRef<[u8]>>(
+    mirror_dir: &Path,
+    layout: &ProjectLayout,
+    workspace_root: &Path,
+    snapshot: &BTreeMap<String, V>,
+) -> Result<bool, CliError> {
     let host_lock = workspace_root.join("Cargo.lock");
     if host_lock.exists() {
         return Ok(false);
@@ -393,6 +511,14 @@ pub fn sync_mirror(
     crate_key: &str,
     snapshot: &Snapshot,
 ) -> Result<(), CliError> {
+    sync_mirror_map(mirror_dir, crate_key, snapshot)
+}
+
+pub(super) fn sync_mirror_map<V: AsRef<[u8]>>(
+    mirror_dir: &Path,
+    crate_key: &str,
+    snapshot: &BTreeMap<String, V>,
+) -> Result<(), CliError> {
     fs::create_dir_all(mirror_dir).map_err(|err| {
         error_fmt(format_args!(
             "failed to create mirror {}: {err}",
@@ -418,7 +544,7 @@ pub fn sync_mirror(
 
     let overrides = compute_workspace_overrides(crate_key, snapshot)?;
     for (key, data) in snapshot {
-        let bytes = overrides.get(key).unwrap_or(data);
+        let bytes = overrides.get(key).map_or(data.as_ref(), Vec::as_slice);
         let dest = join_posix(mirror_dir, key);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|err| {
@@ -428,7 +554,7 @@ pub fn sync_mirror(
                 ))
             })?;
         }
-        let unchanged = fs::read(&dest).is_ok_and(|existing| existing == *bytes);
+        let unchanged = fs::read(&dest).is_ok_and(|existing| existing.as_slice() == bytes);
         if !unchanged {
             atomic_write(&dest, bytes)?;
         }
@@ -480,9 +606,9 @@ pub fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<(), CliError> {
     })
 }
 
-fn compute_workspace_overrides(
+fn compute_workspace_overrides<V: AsRef<[u8]>>(
     crate_key: &str,
-    snapshot: &Snapshot,
+    snapshot: &BTreeMap<String, V>,
 ) -> Result<BTreeMap<String, Vec<u8>>, CliError> {
     let mut overrides = BTreeMap::new();
     let Some(ws_key) = find_staged_workspace_key(crate_key, snapshot) else {
@@ -501,7 +627,7 @@ fn compute_workspace_overrides(
         let Some(pkg_rel) = rest.strip_suffix("/Cargo.toml") else {
             continue;
         };
-        if let Ok(text) = std::str::from_utf8(bytes)
+        if let Ok(text) = std::str::from_utf8(bytes.as_ref())
             && let Ok(doc) = rune_toml::parse(text)
             && doc.get("package").is_some()
         {
@@ -509,7 +635,7 @@ fn compute_workspace_overrides(
         }
     }
     if let Some(ws_bytes) = snapshot.get(&ws_key)
-        && let Ok(ws_text) = std::str::from_utf8(ws_bytes)
+        && let Ok(ws_text) = std::str::from_utf8(ws_bytes.as_ref())
     {
         let pruned = prune_workspace_manifest(ws_text, &staged)?;
         overrides.insert(ws_key, pruned.into_bytes());
@@ -517,12 +643,15 @@ fn compute_workspace_overrides(
     Ok(overrides)
 }
 
-fn find_staged_workspace_key(crate_key: &str, snapshot: &Snapshot) -> Option<String> {
+fn find_staged_workspace_key<V: AsRef<[u8]>>(
+    crate_key: &str,
+    snapshot: &BTreeMap<String, V>,
+) -> Option<String> {
     let mut cur = crate_key;
     loop {
         let key = [cur, "/Cargo.toml"].concat();
         if let Some(bytes) = snapshot.get(&key)
-            && let Ok(text) = std::str::from_utf8(bytes)
+            && let Ok(text) = std::str::from_utf8(bytes.as_ref())
             && let Ok(doc) = rune_toml::parse(text)
             && doc.get("workspace").is_some()
         {

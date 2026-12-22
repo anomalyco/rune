@@ -6,13 +6,10 @@ use std::process::Command;
 use crate::CliError;
 use crate::args::error_fmt;
 use crate::config::ResolvedDevConfig;
-use crate::dev::mirror::discover_layout;
+use crate::dev::mirror::{PendingScan, discover_layout, scan_layout_changes};
 use crate::dev::proc::ChildGuard;
 use crate::dev::state::DevStateHandoff;
-use crate::watch::{
-    FileCache, FileWatcher, IDLE_LIVENESS_INTERVAL, SETTLE_WINDOW, WatchWait, diff_snapshots,
-    scan_sources,
-};
+use crate::watch::{FileCache, FileWatcher, scan_sources_arc};
 
 struct ChangedPreview<'a>(&'a [String]);
 
@@ -98,7 +95,7 @@ where
         let (rec_roots, top_roots) = layout.watch_roots();
         let watcher = FileWatcher::from_roots(&rec_roots, &top_roots);
         let sources = layout.source_entries();
-        let baseline = scan_sources(&mut cache, &sources).map_err(|err| {
+        let mut baseline = scan_sources_arc(&mut cache, &sources).map_err(|err| {
             error_fmt(format_args!("failed to scan project files: {err}"))
         })?;
 
@@ -116,7 +113,7 @@ where
             .map_err(|err| error_fmt(format_args!("failed to invoke cargo run: {err}")))?;
 
         let mut waiting_after_error = false;
-        let mut retry_scan = false;
+        let mut pending_scan = PendingScan::None;
 
         loop {
             if !waiting_after_error
@@ -134,19 +131,16 @@ where
                 waiting_after_error = true;
             }
 
-            if retry_scan {
-                let _changed = watcher.wait_for_change(SETTLE_WINDOW);
-                retry_scan = false;
-            } else if watcher.wait_for_change(IDLE_LIVENESS_INTERVAL) == WatchWait::Timeout {
-                continue;
-            }
-
-            let current_sources = layout.source_entries();
-            let Ok(current) = scan_sources(&mut cache, &current_sources) else {
-                retry_scan = true;
+            let Some(scan_paths) = pending_scan.wait(&watcher) else {
                 continue;
             };
-            let diff = diff_snapshots(&baseline, &current);
+
+            let Ok(diff) =
+                scan_layout_changes(&layout, &mut cache, &mut baseline, scan_paths.as_deref())
+            else {
+                pending_scan.retry(scan_paths);
+                continue;
+            };
             if !diff.is_empty() {
                 let changed = diff.all_changed();
                 println!("rune dev: changed {}; rebuilding...", ChangedPreview(&changed));
