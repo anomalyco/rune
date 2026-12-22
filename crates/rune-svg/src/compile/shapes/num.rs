@@ -6,7 +6,9 @@ const F64_POW10_MAX: usize = 22;
 const POW10_EXACT_LEN: usize = F64_POW10_MAX + 1;
 const F64_TO_F32_LOW_MASK: u64 = 0x1FFF_FFFF;
 const F64_TO_F32_HALF: u64 = 0x1000_0000;
-const MAX_EXP_BEFORE_MUL: i32 = 100_000_000;
+// Strictly below `core::num::dec2flt::parse::parse_scientific`'s `0x10000` cap so huge
+// explicit exponents defer to `str::parse::<f32>()` instead of diverging.
+const MAX_EXP_BEFORE_MUL: i32 = 0x1000;
 
 const _: () = assert!(F32_POW10_MAX <= F64_POW10_MAX);
 const _: () = assert!(POW10_EXACT_LEN == 23);

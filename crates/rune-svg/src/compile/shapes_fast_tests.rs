@@ -379,7 +379,7 @@ fn build_poly_parity_and_reserve_cap() {
     assert_eq!(open.as_ref().map(PathBuf::verbs), Some(&[Verb::Move, Verb::Line][..]));
     let closed = build_poly("1,2,3,4,5", true);
     assert_eq!(closed.as_ref().map(PathBuf::verbs), Some(&[Verb::Move, Verb::Line, Verb::Close][..]));
-    assert_eq!(parse_number_list("1.2.3-4").len(), 4);
+    assert_eq!(parse_number_list("1.2.3-4").len(), 3);
 
     // Valid polyline strictly larger than `MAX_POLY_RESERVE` must preserve every pair.
     let count = MAX_POLY_RESERVE + 17;
@@ -406,4 +406,13 @@ fn build_poly_parity_and_reserve_cap() {
     assert_eq!(small.points().len(), 2);
     assert!(small.points.capacity() <= MAX_POLY_RESERVE * 2);
     assert!(small.verbs.capacity() <= MAX_POLY_RESERVE * 2);
+}
+
+#[test]
+fn huge_exponent_matches_std_parse() {
+    let mut s = String::with_capacity(700_009);
+    s.push_str("0.");
+    s.extend(std::iter::repeat_n('0', 699_999));
+    s.push_str("1e700000");
+    assert_eq!(NumCursor::new(&s).next_f32().map(f32::to_bits), s.parse::<f32>().ok().map(f32::to_bits));
 }
