@@ -84,8 +84,8 @@ pub(super) fn parse_into(
     let mut unescaped = String::new();
     let mut attrs: Vec<XmlAttr> = Vec::with_capacity(attr_cap);
     let mut nodes: Vec<XmlNode> = Vec::with_capacity(node_cap);
-    let mut raw_attrs: Vec<RawAttr<'_>> = Vec::new();
-    let mut stack: Vec<OpenElem<'_>> = Vec::new();
+    let mut raw_attrs: Vec<RawAttr<'_>> = Vec::with_capacity(8);
+    let mut stack: Vec<OpenElem<'_>> = Vec::with_capacity(16);
     let mut ns_stack: Vec<(&str, NsKind)> = Vec::new();
     let (mut root, min_stack) = if fragment {
         nodes.push(XmlNode::new(
