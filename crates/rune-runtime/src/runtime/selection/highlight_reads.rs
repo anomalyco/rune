@@ -17,7 +17,7 @@ fn authored_highlight_range(h: &crate::text::TextHighlight) -> std::ops::Range<u
 
 /// Whether node `i` is inside scroll viewport `viewport` without crossing an `El::above` overlay
 /// boundary.
-fn in_viewport(tree: &types::TreeState, i: usize, viewport: usize) -> bool {
+fn in_viewport(tree: &crate::runtime::types::TreeState, i: usize, viewport: usize) -> bool {
     let mut cur = Some(i);
     while let Some(p) = cur {
         if p == viewport {
