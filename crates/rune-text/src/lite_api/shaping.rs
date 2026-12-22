@@ -85,13 +85,7 @@ impl TextSystem {
                     (Alignment::End | Alignment::Right, Some(mw)) => (mw - sl.width).max(0.0),
                     _ => 0.0,
                 };
-                // Encode the 13-bit `line_extras` slot hint matching `engine::breaker::LineRecord`
-                // (`LF_HAS_EXTRA = 1 << 2`, `LF_EXTRA_SHIFT = 3`, sentinel `0x1FFF`).
-                const HAS_EXTRA: u16 = 1 << 2;
-                const EXTRA_SHIFT: u32 = 3;
-                const EXTRA_SENTINEL: usize = 0x1FFF;
-                let extra_flags = if offset != 0.0 {
-                    let hint = line_extras.len().min(EXTRA_SENTINEL) as u16;
+                if offset != 0.0 {
                     line_extras.push(LineExtra {
                         line_index: i as u32,
                         offset,
@@ -102,10 +96,7 @@ impl TextSystem {
                         line_height: lh,
                         ..LineExtra::default()
                     });
-                    HAS_EXTRA | (hint << EXTRA_SHIFT)
-                } else {
-                    0
-                };
+                }
 
                 let byte_start = sl
                     .glyphs
@@ -127,10 +118,10 @@ impl TextSystem {
                         .min(text_len)
                 };
                 prev_end = byte_end;
-                let mut rec = LineRecord::new(0, 0, BreakReason::None, top, baseline, bottom, sl.width)
-                    .with_byte_range(byte_start, byte_end);
-                rec.flags |= extra_flags;
-                lines.push(rec);
+                lines.push(
+                    LineRecord::new(0, 0, BreakReason::None, top, baseline, bottom, sl.width)
+                        .with_byte_range(byte_start, byte_end),
+                );
                 sys_lines.push(SysLine { shaped: sl, font_size_px: size_px });
             }
 

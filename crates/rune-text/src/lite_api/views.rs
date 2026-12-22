@@ -181,30 +181,7 @@ impl<'a> LineView<'a> {
     #[inline] pub fn is_empty(self) -> bool { self.len() == 0 }
     #[inline] pub fn record(self) -> LineRecord { self.broken.lines[self.line_index] }
     #[inline] pub fn extra(self) -> Option<LineExtra> {
-        // Matches `engine::breaker::LineRecord` hint layout (`LF_EXTRA_SHIFT = 3`, sentinel
-        // `0x1FFF`) populated by `lite_api::shaping`. Because `line_extras` is a public `Vec` and
-        // callers may populate unsorted or duplicate entries without setting `has_extra()`, any
-        // unhinted, stale, out-of-bounds, sentinel, or adjacent-duplicate lookup falls back to the
-        // exact linear scan.
-        const EXTRA_SHIFT: u32 = 3;
-        const EXTRA_SENTINEL: usize = 0x1FFF;
-        let extras = &self.broken.line_extras;
-        if extras.is_empty() {
-            return None;
-        }
-        let target = u32::try_from(self.line_index).ok()?;
-        let rec = self.record();
-        if rec.has_extra() {
-            let hint = usize::from(rec.flags >> EXTRA_SHIFT);
-            if hint < EXTRA_SENTINEL
-                && let Some(&ex) = extras.get(hint)
-                && ex.line_index == target
-                && (hint == 0 || extras[hint - 1].line_index != target)
-            {
-                return Some(ex);
-            }
-        }
-        extras.iter().find(|e| e.line_index == target).copied()
+        self.broken.line_extras.iter().find(|e| e.line_index as usize == self.line_index).copied()
     }
     #[inline] pub fn top(self) -> f32 { self.record().top }
     #[inline] pub fn baseline(self) -> f32 { self.record().baseline }
