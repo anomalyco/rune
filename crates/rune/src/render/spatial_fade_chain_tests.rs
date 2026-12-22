@@ -80,7 +80,7 @@ fn new_rt(view: fn(&(), &mut Cx<()>) -> El, size: (f32, f32), scale: f32) -> Run
     rt
 }
 
-fn set_scroll(rt: &mut Runtime<()>, key: &str, x: Option<f64>, y: Option<f64>) {
+fn set_scroll<S: 'static>(rt: &mut Runtime<S>, key: &str, x: Option<f64>, y: Option<f64>) {
     let id = rt
         .core()
         .tree
@@ -631,19 +631,20 @@ fn chained_scroll_fractional_shared_edge_spills_without_double_aa() {
 
 #[test]
 fn idle_rest_preserves_chained_fade_isolation_across_paint_keep_and_scroll() {
-    fn desc_fill_view(_: &(), _: &mut Cx<()>) -> El {
+    fn desc_fill_view(tick: &u32, _: &mut Cx<u32>) -> El {
         let card = col()
+            .key("card")
             .size(80.0, 40.0)
             .shrink_by(0.0)
             .fill(rgb(1.0, 1.0, 1.0))
-            .child(el().size(80.0, 40.0).fill(rgb(1.0, 1.0, 1.0)));
+            .child(el().key("card-child").size(80.0, 40.0).fill(rgb(1.0, 1.0, 1.0)));
         col()
             .key("outer")
             .size(200.0, 200.0)
             .fill(rgb(0.0, 0.0, 0.0))
             .scroll(ScrollSpec::default())
             .clip_fade(0.0, 20.0, 0.0, 20.0)
-            .child(el().size(200.0, 40.0).shrink_by(0.0).fill(rgb(0.0, 0.0, 0.0)))
+            .child(el().key("hdr").size(200.0, 40.0).shrink_by(0.0).radius(*tick as f32).fill(rgb(0.0, 0.0, 0.0)))
             .child(
                 row()
                     .key("inner")
@@ -652,13 +653,13 @@ fn idle_rest_preserves_chained_fade_isolation_across_paint_keep_and_scroll() {
                     .scroll_x()
                     .scroll_edge_fade(16.0)
                     .child(card)
-                    .child(el().size(320.0, 80.0).shrink_by(0.0).fill(rgb(0.0, 0.0, 0.0))),
+                    .child(el().key("pad").size(320.0, 80.0).shrink_by(0.0).fill(rgb(0.0, 0.0, 0.0))),
             )
-            .child(el().size(200.0, 300.0).shrink_by(0.0).fill(rgb(0.0, 0.0, 0.0)))
+            .child(el().key("tail").size(200.0, 300.0).shrink_by(0.0).fill(rgb(0.0, 0.0, 0.0)))
     }
     let init = |enabled: bool| {
         with_spatial_nodes_enabled(enabled, || {
-            let mut rt = Runtime::new((), desc_fill_view, (200.0, 200.0), Env::new(true, 1.0));
+            let mut rt = Runtime::new(0u32, desc_fill_view, (200.0, 200.0), Env::new(true, 1.0));
             rt.set_srgb_blend(true);
             rt.core_mut().reduced_motion = true;
             rt.frame(0.0);
@@ -668,13 +669,19 @@ fn idle_rest_preserves_chained_fade_isolation_across_paint_keep_and_scroll() {
     };
     let mut off = init(false);
     let mut on = init(true);
+    // Per-Runtime flag: execute real PaintKeep copies in debug builds rather than the verify pass.
+    on.set_paint_keep_copies(true);
     assert_eq!(on.spatial_nodes().len(), 3);
 
-    // Force a full rebuild with PaintKeep active so kept descendants copy isolation rects.
-    with_spatial_nodes_enabled(true, || {
-        on.core_mut().paint.spatial.pure_scroll_stamp = None;
-        let _ = on.build();
-    });
+    // Control rebuild on the next frame (before rest): dirty only `hdr` radius so `frame()` advances
+    // the keep frame counter and copies `card`, `card-child`, `pad`, and `tail` via PaintKeep.
+    let builds0 = on.core().paint.spatial.full_builds;
+    with_spatial_nodes_enabled(false, || { off.update(|t, tx| { *t = 1; tx.instant(); }); off.frame(1.0 / 60.0); });
+    with_spatial_nodes_enabled(true, || { on.update(|t, tx| { *t = 1; tx.instant(); }); on.frame(1.0 / 60.0); });
+    let builds_ctrl = on.core().paint.spatial.full_builds;
+    assert!(builds_ctrl > builds0, "control rebuild must execute a full build");
+    let kept_control = on.paint_keep_last_kept();
+    assert!(kept_control >= 4, "control rebuild must copy card subtree + siblings via PaintKeep, got {kept_control}");
     assert_eq!(on.spatial_nodes().len(), 3);
 
     // Idle rest drops fade_iso_rects and clears pure_scroll_stamp (call twice to confirm latch).
@@ -682,10 +689,26 @@ fn idle_rest_preserves_chained_fade_isolation_across_paint_keep_and_scroll() {
     on.core_mut().paint.spatial.rest(true);
     assert!(on.core().paint.spatial.pure_scroll_stamp.is_none());
 
-    // Step 1: full rebuild at y=30..70 (still outside outer 20 px fade) must refuse PaintKeep
-    // inside the chained scope, repopulate fade_iso_rects, and re-arm pure scroll.
-    with_spatial_nodes_enabled(false, || { set_scroll(&mut off, "outer", None, Some(10.0)); let _ = off.build(); });
-    with_spatial_nodes_enabled(true, || { set_scroll(&mut on, "outer", None, Some(10.0)); let _ = on.build(); });
+    // Step 1: full rebuild on the next frame at y=30..70 (still outside outer 20 px fade) must
+    // refuse PaintKeep inside the chained scope (repainting `card`, `card-child`, and `pad`),
+    // repopulate fade_iso_rects, and re-arm pure scroll.
+    with_spatial_nodes_enabled(false, || {
+        set_scroll(&mut off, "outer", None, Some(10.0));
+        off.update(|t, tx| { *t = 2; tx.instant(); });
+        off.frame(1.0 / 60.0);
+    });
+    with_spatial_nodes_enabled(true, || {
+        set_scroll(&mut on, "outer", None, Some(10.0));
+        on.update(|t, tx| { *t = 2; tx.instant(); });
+        on.frame(1.0 / 60.0);
+    });
+    let builds_rest = on.core().paint.spatial.full_builds;
+    assert!(builds_rest > builds_ctrl, "post-rest step must execute a full build");
+    let kept_post_rest = on.paint_keep_last_kept();
+    assert!(
+        kept_post_rest + 3 <= kept_control,
+        "post-rest rebuild must repaint the 3 nodes inside chained scope: ctrl={kept_control} post={kept_post_rest}",
+    );
     assert_eq!(on.spatial_nodes().len(), 3);
     assert!(on.core().paint.spatial.pure_scroll_stamp.is_some());
     assert!(max_channel_diff(&render_cpu(&off, 200, 200), &render_cpu(&on, 200, 200)) <= 1);
