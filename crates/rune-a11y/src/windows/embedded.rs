@@ -368,19 +368,14 @@ pub(super) fn last_preorder<'a>(root: &NodeRef<'_>, container: NodeRef<'a>) -> O
     Some(cur)
 }
 
-fn last_trailing_embedded(tree: &A11yTree, root: &NodeRef<'_>) -> Option<NodeId> {
+pub(super) fn has_trailing_embedded(tree: &A11yTree, root: &NodeRef<'_>) -> bool {
     let (root_id, mut cur) = (root.id(), last_preorder(root, *root));
     while let Some(node) = cur {
-        if node.role() == Role::TextRun && !node.data().character_lengths().is_empty() { return None; }
-        if is_textless_embedded(root, &node) { return Some(node.id()); }
+        if node.role() == Role::TextRun && !node.data().character_lengths().is_empty() { return false; }
+        if is_textless_embedded(root, &node) { return true; }
         cur = prev_preorder(tree, root, root_id, node);
     }
-    None
-}
-
-#[inline]
-pub(super) fn has_trailing_embedded(tree: &A11yTree, root: &NodeRef<'_>) -> bool {
-    last_trailing_embedded(tree, root).is_some()
+    false
 }
 
 pub(super) fn child_embedded_span<'a>(
@@ -411,17 +406,13 @@ pub(super) fn document_range_state(tree: &A11yTree, root: NodeRef<'_>) -> State 
     let doc_range = root.document_range();
     if matches!(root.role(), Role::Document | Role::RootWebArea) {
         let empty_runs = root.text_runs().next().is_none();
-        let (lead, trail) = (first_leading_embedded(tree, &root), last_trailing_embedded(tree, &root));
-        if lead.is_some() || trail.is_some() {
-            let (start, end) = if empty_runs {
-                (DocEndpoint::DocStart, DocEndpoint::DocEnd)
-            } else {
-                (
-                    lead.map_or(DocEndpoint::DocStart, |child| DocEndpoint::Embedded { child, offset: 0 }),
-                    trail.map_or(DocEndpoint::DocEnd, |child| DocEndpoint::Embedded { child, offset: 1 }),
-                )
+        if first_leading_embedded(tree, &root).is_some() || has_trailing_embedded(tree, &root) {
+            return State::Mixed {
+                root: root.id(),
+                start: DocEndpoint::DocStart,
+                end: DocEndpoint::DocEnd,
+                empty_runs,
             };
-            return State::Mixed { root: root.id(), start, end, empty_runs };
         }
     }
     State::Runs(doc_range.downgrade())

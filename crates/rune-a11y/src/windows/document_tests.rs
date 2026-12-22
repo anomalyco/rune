@@ -381,7 +381,10 @@ fn range_from_child_handles_textless_and_rejects_invalid_targets() {
     // Embedded `TextInput` boundary -> non-collapsed 1-cell `U+FFFC` range (does not include `"edit"`).
     let r_in = range_from_child_raw(&tp, simple_of(&ctx, NodeId(13)).as_raw()).unwrap();
     assert_eq!(range_text(&r_in), "");
-    assert_eq!(enclosing_id(&r_in), "nested-in");
+    // Value-bearing embedded `TextInput` exposes its parent as enclosing and itself in `GetChildren`
+    // so NVDA sets `isEmbedded = True` and announces its value.
+    assert_eq!(enclosing_id(&r_in), "doc");
+    assert_eq!(child_ids(&r_in), vec!["nested-in"]);
     // SAFETY: in-process COM call in unit test.
     assert_eq!(
         unsafe {

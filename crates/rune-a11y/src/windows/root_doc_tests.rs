@@ -392,7 +392,8 @@ fn root_web_area_nested_controls_and_boundaries() {
             .unwrap()
             .unwrap();
         assert_eq!(text_of(&tr), "");
-        assert_eq!(enclosing_aid(&tr), aid);
+        assert_eq!(enclosing_aid(&tr), "app-root");
+        assert_eq!(child_aids(&tr), vec![aid]);
         assert_eq!(text_of(&rfc(&ctx, &tp, id)), "");
     }
 
@@ -838,19 +839,23 @@ fn root_web_area_browse_mode_line_steps_through_all_embedded_controls_and_self_r
     assert_eq!(unsafe { test_client::range_compare_endpoints(&form_r, TextPatternRangeEndpoint_Start, &form_r, TextPatternRangeEndpoint_End) }.unwrap(), -1);
     assert_eq!(enclosing_aid(&form_r), "composer");
 
+    let element_at = |r: &ComPtr<ITextRangeProvider>| -> String {
+        let kids = child_aids(r);
+        if kids.len() == 1 { kids.into_iter().next().unwrap() } else { enclosing_aid(r) }
+    };
     // Forward DownArrow simulation from DocStart visits every leading, interior, and trailing item.
     let cur = clone_r(&start_r);
     let mut visited = Vec::new();
     for _ in 0..10 {
         let probe = clone_r(&cur);
         expand_line(&probe);
-        visited.push(enclosing_aid(&probe));
+        visited.push(element_at(&probe));
         expand_line(&cur);
         collapse(&cur, false);
         let moved = move_line(&cur, 1);
         let after = clone_r(&cur);
         expand_line(&after);
-        if moved == 0 || (enclosing_aid(&after) == *visited.last().unwrap() && visited.len() >= 6) {
+        if moved == 0 || (element_at(&after) == *visited.last().unwrap() && visited.len() >= 6) {
             break;
         }
     }
@@ -861,14 +866,14 @@ fn root_web_area_browse_mode_line_steps_through_all_embedded_controls_and_self_r
     collapse(&end_r, true);
     let probe_end = clone_r(&end_r);
     expand_line(&probe_end);
-    assert_eq!(enclosing_aid(&probe_end), "send");
+    assert_eq!(element_at(&probe_end), "send");
 
     let back = clone_r(&end_r);
     let mut rev = Vec::new();
     for _ in 0..10 {
         let probe = clone_r(&back);
         expand_line(&probe);
-        rev.push(enclosing_aid(&probe));
+        rev.push(element_at(&probe));
         expand_line(&back);
         collapse(&back, false);
         if move_line(&back, -1) == 0 {
@@ -974,4 +979,35 @@ fn root_web_area_word_expand_starts_at_new_block_without_crossing_embedded_butto
         assert_eq!(text_of(&r), "sidebar ");
         assert_eq!(enclosing_aid(&r), "p2");
     }
+}
+
+#[test]
+fn root_web_area_excludes_bare_unnamed_groups_but_keeps_named_and_interactive_groups() {
+    let mut named = box_n(Role::Group, "named-grp", vec![NodeId(4)]);
+    named.set_label("Composer");
+    let mut bare_clip = box_n(Role::Group, "bare-clip", vec![NodeId(3)]);
+    bare_clip.set_clips_children();
+    bare_clip.set_bounds(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let mut btn = box_n(Role::Button, "btn", vec![]);
+    btn.set_label("Send");
+    let mut outside_bare = box_n(Role::Group, "outside-bare", vec![]);
+    outside_bare.set_bounds(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let (ctx, _) = make_ctx(
+        vec![
+            (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1), NodeId(5)])),
+            (NodeId(1), box_n(Role::RootWebArea, "doc", vec![NodeId(2)])),
+            (NodeId(2), bare_clip),
+            (NodeId(3), named),
+            (NodeId(4), btn),
+            (NodeId(5), outside_bare),
+        ],
+        NodeId(1),
+        true,
+    );
+    let tree = ctx.read_tree();
+    let doc = tree.node_by_id(NodeId(1)).unwrap();
+    let kids: Vec<_> = doc.filtered_children(&crate::common_filter).map(|n| n.id()).collect();
+    assert_eq!(kids, vec![NodeId(3)]);
+    assert_eq!(crate::common_filter(&tree.node_by_id(NodeId(2)).unwrap()), crate::FilterResult::ExcludeNode);
+    assert_eq!(crate::common_filter(&tree.node_by_id(NodeId(5)).unwrap()), crate::FilterResult::Include);
 }

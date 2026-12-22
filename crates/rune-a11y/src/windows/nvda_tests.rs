@@ -810,8 +810,8 @@ fn browse_mode_range_from_child_for_textless_link_and_button_is_non_collapsed() 
     let r_next = rfc(7);
 
     for (r, aid, next_expected) in [
-        (&r_link, "link-1", "￼"),
-        (&r_copy, "copy-1", "￼"),
+        (&r_link, "link-1", ""),
+        (&r_copy, "copy-1", ""),
         (&r_fork, "fork-1", "Next line"),
     ] {
         // Non-collapsed 1-cell U+FFFC range so NVDA UIAWebTextInfo does not report "blank".
