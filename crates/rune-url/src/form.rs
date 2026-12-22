@@ -6,13 +6,10 @@ use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::str;
 
-use crate::percent::{percent_decode, percent_encode_byte};
-
-/// Returns `true` if `byte` is serialized verbatim in `application/x-www-form-urlencoded`.
-#[inline]
-const fn is_form_unencoded(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'*' | b'-' | b'.' | b'_')
-}
+use crate::percent::{
+    decode_hex_pair, find_byte, find_either, find_form_encoded, percent_encode_byte,
+    vec_to_utf8_lossy,
+};
 
 /// Iterator yielding `application/x-www-form-urlencoded`-encoded string chunks.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,17 +22,14 @@ impl<'a> Iterator for ByteSerialize<'a> {
 
     fn next(&mut self) -> Option<&'a str> {
         let &first = self.bytes.first()?;
-        if first == b' ' {
+        let end = find_form_encoded(self.bytes);
+        if end == 0 {
             self.bytes = &self.bytes[1..];
-            return Some("+");
-        }
-        if !is_form_unencoded(first) {
-            self.bytes = &self.bytes[1..];
-            return Some(percent_encode_byte(first));
-        }
-        let mut end = 1;
-        while end < self.bytes.len() && is_form_unencoded(self.bytes[end]) {
-            end += 1;
+            return Some(if first == b' ' {
+                "+"
+            } else {
+                percent_encode_byte(first)
+            });
         }
         let (head, tail) = self.bytes.split_at(end);
         self.bytes = tail;
@@ -50,21 +44,91 @@ pub fn byte_serialize(input: &[u8]) -> ByteSerialize<'_> {
     ByteSerialize { bytes: input }
 }
 
-fn append_encoded(target: &mut String, input: &str) {
-    for chunk in byte_serialize(input.as_bytes()) {
-        target.push_str(chunk);
+/// Returns the extra bytes added when form-encoding `bytes` (`2` per `%XX` byte; `0` for ` `).
+#[inline]
+fn form_encoded_extra_len(mut bytes: &[u8]) -> usize {
+    let mut extra = 0usize;
+    while !bytes.is_empty() {
+        let skip = find_form_encoded(bytes);
+        if skip == bytes.len() {
+            break;
+        }
+        if bytes[skip] != b' ' {
+            extra = extra.saturating_add(2);
+        }
+        bytes = &bytes[skip + 1..];
+    }
+    extra
+}
+
+/// Appends form-encoded `input` starting after its already-scanned clean ASCII prefix `..first`.
+fn append_encoded_from(target: &mut String, input: &str, first: usize) {
+    let bytes = input.as_bytes();
+    if first == bytes.len() {
+        target.push_str(input);
+        return;
+    }
+    if first > 0 {
+        target.push_str(&input[..first]);
+    }
+    let mut pos = first;
+    while pos < bytes.len() {
+        let byte = bytes[pos];
+        target.push_str(if byte == b' ' {
+            "+"
+        } else {
+            percent_encode_byte(byte)
+        });
+        pos += 1;
+        let skip = find_form_encoded(&bytes[pos..]);
+        if skip > 0 {
+            target.push_str(&input[pos..pos + skip]);
+            pos += skip;
+        }
     }
 }
 
+/// Fuses `+` -> ` ` substitution, `%XX` decoding, and UTF-8 conversion into a single `Vec`
+/// allocation on valid UTF-8 hits, borrowing `input` directly when no effective escape exists.
 fn decode_component(input: &[u8]) -> Cow<'_, str> {
-    if !input.contains(&b'+') {
-        return percent_decode(input).decode_utf8_lossy();
+    let mut scan = 0;
+    let (first, first_byte, next_cursor) = loop {
+        let Some(off) = find_either(&input[scan..], b'+', b'%') else {
+            return String::from_utf8_lossy(input);
+        };
+        let pos = scan + off;
+        if input[pos] == b'+' {
+            break (pos, b' ', pos + 1);
+        }
+        if pos + 2 < input.len()
+            && let Some(decoded) = decode_hex_pair(input[pos + 1], input[pos + 2])
+        {
+            break (pos, decoded, pos + 3);
+        }
+        scan = pos + 1;
+    };
+    let mut out = Vec::with_capacity(input.len() - (next_cursor - first - 1));
+    out.extend_from_slice(&input[..first]);
+    out.push(first_byte);
+    let mut cursor = next_cursor;
+    while let Some(off) = find_either(&input[cursor..], b'+', b'%') {
+        let pos = cursor + off;
+        out.extend_from_slice(&input[cursor..pos]);
+        if input[pos] == b'+' {
+            out.push(b' ');
+            cursor = pos + 1;
+        } else if pos + 2 < input.len()
+            && let Some(decoded) = decode_hex_pair(input[pos + 1], input[pos + 2])
+        {
+            out.push(decoded);
+            cursor = pos + 3;
+        } else {
+            out.push(b'%');
+            cursor = pos + 1;
+        }
     }
-    let replaced: Vec<u8> = input
-        .iter()
-        .map(|&b| if b == b'+' { b' ' } else { b })
-        .collect();
-    Cow::Owned(percent_decode(&replaced).decode_utf8_lossy().into_owned())
+    out.extend_from_slice(&input[cursor..]);
+    Cow::Owned(vec_to_utf8_lossy(out))
 }
 
 /// Parses an `application/x-www-form-urlencoded` byte slice into `(name, value)` pairs.
@@ -94,19 +158,30 @@ impl<'a> Iterator for Parse<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         while !self.input.is_empty() {
-            let (sequence, rest) = match self.input.iter().position(|&b| b == b'&') {
-                Some(idx) => (&self.input[..idx], &self.input[idx + 1..]),
-                None => (self.input, &self.input[self.input.len()..]),
-            };
-            self.input = rest;
-            if sequence.is_empty() {
-                continue;
+            let input = self.input;
+            match find_either(input, b'&', b'=') {
+                Some(idx) if input[idx] == b'&' => {
+                    self.input = &input[idx + 1..];
+                    if idx == 0 {
+                        continue;
+                    }
+                    return Some((decode_component(&input[..idx]), Cow::Borrowed("")));
+                }
+                Some(eq) => {
+                    let name = &input[..eq];
+                    let after_eq = &input[eq + 1..];
+                    let (value, rest) = match find_byte(after_eq, b'&') {
+                        Some(amp) => (&after_eq[..amp], &after_eq[amp + 1..]),
+                        None => (after_eq, &after_eq[after_eq.len()..]),
+                    };
+                    self.input = rest;
+                    return Some((decode_component(name), decode_component(value)));
+                }
+                None => {
+                    self.input = &input[input.len()..];
+                    return Some((decode_component(input), Cow::Borrowed("")));
+                }
             }
-            let (name, value) = match sequence.iter().position(|&b| b == b'=') {
-                Some(idx) => (&sequence[..idx], &sequence[idx + 1..]),
-                None => (sequence, &sequence[sequence.len()..]),
-            };
-            return Some((decode_component(name), decode_component(value)));
         }
         None
     }
@@ -214,12 +289,26 @@ impl<T: Target> Serializer<T> {
     pub fn append_pair(&mut self, name: &str, value: &str) -> &mut Self {
         let start = self.start_position;
         let out = self.string();
-        if out.len() > start {
+        let sep = usize::from(out.len() > start);
+        let name_bytes = name.as_bytes();
+        let value_bytes = value.as_bytes();
+        let name_first = find_form_encoded(name_bytes);
+        let value_first = find_form_encoded(value_bytes);
+        let name_extra = form_encoded_extra_len(&name_bytes[name_first..]);
+        let value_extra = form_encoded_extra_len(&value_bytes[value_first..]);
+        out.reserve(
+            sep.saturating_add(name.len())
+                .saturating_add(name_extra)
+                .saturating_add(1)
+                .saturating_add(value.len())
+                .saturating_add(value_extra),
+        );
+        if sep != 0 {
             out.push('&');
         }
-        append_encoded(out, name);
+        append_encoded_from(out, name, name_first);
         out.push('=');
-        append_encoded(out, value);
+        append_encoded_from(out, value, value_first);
         self
     }
 
@@ -227,10 +316,15 @@ impl<T: Target> Serializer<T> {
     pub fn append_key_only(&mut self, name: &str) -> &mut Self {
         let start = self.start_position;
         let out = self.string();
-        if out.len() > start {
+        let sep = usize::from(out.len() > start);
+        let name_bytes = name.as_bytes();
+        let name_first = find_form_encoded(name_bytes);
+        let name_extra = form_encoded_extra_len(&name_bytes[name_first..]);
+        out.reserve(sep.saturating_add(name.len()).saturating_add(name_extra));
+        if sep != 0 {
             out.push('&');
         }
-        append_encoded(out, name);
+        append_encoded_from(out, name, name_first);
         self
     }
 
