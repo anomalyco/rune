@@ -690,7 +690,7 @@ impl Marks<'_> {
     /// Authored range `start..end` in the marked text. A range inside an isolate stays inside
     /// its marks; one that holds an isolate's end holds its PDI, and one that starts at an
     /// isolate's start without ending inside it starts before the opening mark.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn range(&self, start: u32, end: u32) -> (u32, u32) {
         let slice = self.0;
         if slice.is_empty() {

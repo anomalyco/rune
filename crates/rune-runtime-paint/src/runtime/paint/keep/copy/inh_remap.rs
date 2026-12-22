@@ -5,7 +5,7 @@ use super::super::{Inh, InhCold, PaintKeep, inh, shift, state};
 use crate::runtime::types::TreeState;
 use crate::runtime::paint::PaintSlotExt as _;
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn remap_kept_inh_range_in_place(
     tree: &TreeState,
     paint: &mut state::PaintState,
@@ -129,7 +129,7 @@ fn debug_assert_inh_matches_parent(slice: &[Inh], cur_p: Inh, lo: usize, hi: usi
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn parent_inh_handles_match(
     cur_p: Inh,
     prev_p: Inh,
@@ -190,7 +190,7 @@ fn parent_inh_identity(
         && k.inh_clips.len() + 1 < inh::CLIP_OVERFLOW as usize
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn seed_parent_inh_remap(
     cur_p: Inh,
     prev_p: Inh,
@@ -367,7 +367,7 @@ fn copy_and_remap_inh<const HAS_COLD: bool, const HAS_CLIPS: bool, const HAS_MOD
     clip_overflow
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[allow(clippy::too_many_arguments)]
 fn copy_and_remap_inh_dispatch(
     tree: &TreeState,
@@ -397,7 +397,7 @@ fn copy_and_remap_inh_dispatch(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn copy_and_remap_siblings_inh(
     tree: &TreeState,
     paint: &mut state::PaintState,
@@ -469,7 +469,7 @@ pub(super) fn copy_and_remap_siblings_inh(
     clip_overflow
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn copy_and_remap_subtree_inh(tree: &TreeState, paint: &mut state::PaintState, i: usize, o: usize, len: usize) -> bool {
     let state::PaintState { inh_scratch, inh_clips, inh_cold, inh_mods, keep, .. } = paint;
     let k = keep.or_insert();
