@@ -263,10 +263,14 @@ impl FontState {
     /// `FamilyId`s resolved from the app's opt-in `preferred_emoji` setting, lazily loading any
     /// installed system font it names on first emoji encounter. Empty when `preferred_emoji` is
     /// `None` or resolves to no registered family.
-    fn preferred_emoji_family_ids(&mut self, slot: (&str, &str)) -> Vec<FamilyId> {
+    fn preferred_emoji_family_ids(
+        &mut self,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] slot: (&str, &str),
+    ) -> Vec<FamilyId> {
         let Some(list) = self.preferred_emoji.clone() else {
             return Vec::new();
         };
+        #[cfg(not(target_arch = "wasm32"))]
         self.load_installed_emoji(slot, &list);
         let mut ids = Vec::new();
         push_family_ids(&self.fonts, &self.family_aliases, emoji_family_list(&list), &mut ids);
@@ -421,6 +425,7 @@ impl FontState {
     }
 
     /// Explicit (symbol- and math-tail-free) `FamilyId`s for an inline [`rune_text_types::SpanFamily`].
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(super) fn span_explicit_family_ids(&mut self, slot: (&str, &str), family: &rune_text_types::SpanFamily) -> Vec<FamilyId> {
         match family {
             rune_text_types::SpanFamily::Sans => self.active_family_ids_inner(slot, rune_core::tok::Family::Sans, false, false),

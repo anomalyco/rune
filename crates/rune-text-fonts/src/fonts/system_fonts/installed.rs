@@ -4,6 +4,7 @@
 
 // Lowercase family names come from the platform font registry: trusted keys, Fx hashing.
 use rune_core::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 
 use crate::fonts::aliases::{to_lowercase_owned, with_lowercase};
@@ -92,20 +93,27 @@ impl InstalledFamily {
 /// let _ = mono;
 /// ```
 pub fn installed_families() -> &'static [InstalledFamily] {
-    static FAMILIES: OnceLock<Vec<InstalledFamily>> = OnceLock::new();
-    static GAUGE: OnceLock<procwatch::Lease> = OnceLock::new();
-    FAMILIES.get_or_init(|| {
-        let list = finalize(super::platform::installed_families());
-        if procwatch::gauges_enabled() {
-            let bytes = list.capacity() * std::mem::size_of::<InstalledFamily>()
-                + list
-                    .iter()
-                    .map(|f| f.name.capacity() + f.weights.capacity() * std::mem::size_of::<u16>())
-                    .sum::<usize>();
-            GAUGE.get_or_init(|| crate::fonts::FONTS_GAUGE.track(bytes));
-        }
-        list
-    })
+    #[cfg(target_arch = "wasm32")]
+    {
+        &[]
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static FAMILIES: OnceLock<Vec<InstalledFamily>> = OnceLock::new();
+        static GAUGE: OnceLock<procwatch::Lease> = OnceLock::new();
+        FAMILIES.get_or_init(|| {
+            let list = finalize(super::platform::installed_families());
+            if procwatch::gauges_enabled() {
+                let bytes = list.capacity() * std::mem::size_of::<InstalledFamily>()
+                    + list
+                        .iter()
+                        .map(|f| f.name.capacity() + f.weights.capacity() * std::mem::size_of::<u16>())
+                        .sum::<usize>();
+                GAUGE.get_or_init(|| crate::fonts::FONTS_GAUGE.track(bytes));
+            }
+            list
+        })
+    }
 }
 
 /// How many entries in `chars` the installed font family's default (regular, or first available)

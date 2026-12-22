@@ -65,7 +65,6 @@ use fontconfig as platform;
 mod platform {
     pub fn family_files(_: &[&str]) -> Vec<std::path::PathBuf> { Vec::new() }
     pub fn fallback_family_files(_: &[char], _: Option<&str>) -> Vec<std::path::PathBuf> { Vec::new() }
-    pub fn installed_families() -> Vec<super::installed::RawFamily> { Vec::new() }
     pub fn prewarm() {}
 }
 pub use dirs::system_font_files;
@@ -433,29 +432,35 @@ impl super::FontState {
     /// When the sans or mono slot names no family the collection has, loads the system font
     /// its text falls back to, once, so a missing family draws in the system's font, not
     /// nothing (`load_fallbacks` loads nothing for Latin text). Run where the slots are set.
-    pub fn load_slot_fallbacks(&mut self, slot: (&str, &str)) {
-        if !self.allows_system_fonts() {
-            return;
-        }
-        let collection = &mut self.fonts;
-        let aliases = &self.family_aliases;
-        if slot_resolves(collection, aliases, slot.0) && slot_resolves(collection, aliases, slot.1) {
-            return;
-        }
-        let _fallback = rune_text_types::profile::TextStageScope::enter(rune_text_types::profile::TextStage::SystemFallback);
-        #[cfg(windows)]
-        if !self.fallbacks.slot_fallback && !self.fallbacks.symbols {
-            self.fallbacks.slot_fallback = true;
-            let locale = self.language.as_ref().map(|l| l.to_string());
-            self.add_symbol_files(direct_write::fallback_files(&['A'], locale.as_deref()));
-        }
-        #[cfg(target_vendor = "apple")]
-        if !self.fallbacks.slot_fallback && !self.fallbacks.symbols {
-            let _ = self.load_slot_fallback_maybe_async();
-        }
-        #[cfg(not(any(windows, target_vendor = "apple")))]
-        if !self.fallbacks.symbols {
-            let _ = self.load_symbol_families_maybe_async(false);
+    pub fn load_slot_fallbacks(
+        &mut self,
+        #[cfg_attr(all(target_arch = "wasm32", not(test)), allow(unused_variables))] slot: (&str, &str),
+    ) {
+        #[cfg(any(not(target_arch = "wasm32"), test))]
+        {
+            if !self.allows_system_fonts() {
+                return;
+            }
+            let collection = &mut self.fonts;
+            let aliases = &self.family_aliases;
+            if slot_resolves(collection, aliases, slot.0) && slot_resolves(collection, aliases, slot.1) {
+                return;
+            }
+            let _fallback = rune_text_types::profile::TextStageScope::enter(rune_text_types::profile::TextStage::SystemFallback);
+            #[cfg(windows)]
+            if !self.fallbacks.slot_fallback && !self.fallbacks.symbols {
+                self.fallbacks.slot_fallback = true;
+                let locale = self.language.as_ref().map(|l| l.to_string());
+                self.add_symbol_files(direct_write::fallback_files(&['A'], locale.as_deref()));
+            }
+            #[cfg(target_vendor = "apple")]
+            if !self.fallbacks.slot_fallback && !self.fallbacks.symbols {
+                let _ = self.load_slot_fallback_maybe_async();
+            }
+            #[cfg(not(any(windows, target_vendor = "apple")))]
+            if !self.fallbacks.symbols {
+                let _ = self.load_symbol_families_maybe_async(false);
+            }
         }
     }
 
