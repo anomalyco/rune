@@ -517,7 +517,7 @@ pub(super) fn step_container_main_size(
                     }
                     _ if is_scroll => {
                         (if fb_def {
-                            fb
+                            fb.maybe_max(style_min)
                         } else {
                             fb.maybe_clamp(style_min, style_max).max(pb)
                         }) + mm
