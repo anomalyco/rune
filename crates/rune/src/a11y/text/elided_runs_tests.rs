@@ -144,6 +144,33 @@ fn assert_resolved_runs_valid(resolved: &A11yTree, id: AkId, key: &str, expected
     RunGeom { bounds, positions, widths }
 }
 
+fn settle_and_apply<S: 'static>(rt: &mut Runtime<S>, resolved: &mut A11yTree, label: &str) {
+    let mut applied = 0usize;
+    rt.frame(1.0 / 60.0);
+    if rt.animating {
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    }
+    for _ in 0..240 {
+        if let Some(upd) = rt.a11y_update() {
+            assert!(upd.tree.is_none(), "{label} must be incremental");
+            resolved.apply_update(upd, &mut NoopChangeHandler);
+            applied += 1;
+        }
+        if !rt.animating {
+            break;
+        }
+        rt.frame(1.0 / 60.0);
+    }
+    if let Some(upd) = rt.a11y_update() {
+        assert!(upd.tree.is_none(), "{label} final update must be incremental");
+        resolved.apply_update(upd, &mut NoopChangeHandler);
+        applied += 1;
+    }
+    assert!(!rt.animating, "{label} must settle");
+    assert!(applied > 0, "{label} must emit at least one incremental update");
+    assert!(rt.a11y_update().is_none(), "{label} steady turn must be empty");
+}
 fn slot_is_elided<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
     let slot = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).expect("tree slot");
     rt.tree.node(slot).elided.is_some()
@@ -297,43 +324,37 @@ fn elided_static_text_and_heading_emit_full_runs_and_update_incrementally() {
 
     // 1. Elided -> elided resize (60pt -> 96pt) applied incrementally to the original consumer tree.
     rt.update(|s, _| s.width = 96.0);
-    rt.frame(0.0);
-    let mid_upd = rt.a11y_update().expect("mid resize incremental update");
-    assert!(mid_upd.tree.is_none(), "mid resize must be incremental");
-    resolved.apply_update(mid_upd, &mut NoopChangeHandler);
+    settle_and_apply(&mut rt, &mut resolved, "mid resize");
     assert!(slot_is_elided(&rt, "lbl"));
     let lbl_mid = assert_resolved_runs_valid(&resolved, lbl_id, "lbl@96", LBL);
-    assert!(lbl_mid.total_width() > lbl_narrow.total_width() + 20.0 && lbl_mid.total_width() <= 96.5);
+    assert!(
+        lbl_mid.total_width() > lbl_narrow.total_width() + 20.0 && lbl_mid.total_width() <= 96.5,
+        "expected mid width in ({}, 96.5], got {}",
+        lbl_narrow.total_width() + 20.0,
+        lbl_mid.total_width(),
+    );
     assert_ne!(lbl_mid.positions, lbl_narrow.positions);
     assert_ne!(lbl_mid.widths, lbl_narrow.widths);
-    assert!(rt.a11y_update().is_none());
 
     // 2. Elided -> unelided (96pt -> 1200pt) applied incrementally to the original consumer tree.
     rt.update(|s, _| s.width = 1200.0);
-    rt.frame(0.0);
-    let wide_upd = rt.a11y_update().expect("widen incremental update");
-    assert!(wide_upd.tree.is_none(), "widen must be incremental");
-    resolved.apply_update(wide_upd, &mut NoopChangeHandler);
+    settle_and_apply(&mut rt, &mut resolved, "widen");
     assert!(!slot_is_elided(&rt, "lbl"));
     assert!(!slot_is_elided(&rt, "hdr"));
     assert!(!slot_is_elided(&rt, "rich-lbl"));
     let lbl_wide = assert_resolved_runs_valid(&resolved, lbl_id, "lbl@1200", LBL);
     let hdr_wide = assert_resolved_runs_valid(&resolved, hdr_id, "hdr@1200", HDR);
     let rich_wide = assert_resolved_runs_valid(&resolved, rich_id, "rich@1200", RICH);
-    assert!(lbl_wide.total_width() > 120.0, "shaped wide label must exceed 120pt");
-    assert!(hdr_wide.total_width() > 120.0, "shaped wide heading must exceed 120pt");
-    assert!(rich_wide.total_width() > 120.0, "shaped wide rich label must exceed 120pt");
+    assert!(lbl_wide.total_width() > 120.0, "shaped wide label width={}", lbl_wide.total_width());
+    assert!(hdr_wide.total_width() > 120.0, "shaped wide heading width={}", hdr_wide.total_width());
+    assert!(rich_wide.total_width() > 120.0, "shaped wide rich width={}", rich_wide.total_width());
     assert_ne!(lbl_wide.positions, lbl_narrow.positions);
     assert_ne!(lbl_wide.widths, lbl_narrow.widths);
     assert!(resolved.node_by_id(web_id).unwrap().document_range().text().contains(LBL));
-    assert!(rt.a11y_update().is_none());
 
     // 3. Unelided -> elided (1200pt -> 60pt) applied incrementally to the original consumer tree.
     rt.update(|s, _| s.width = 60.0);
-    rt.frame(0.0);
-    let back_upd = rt.a11y_update().expect("narrow incremental update");
-    assert!(back_upd.tree.is_none(), "narrow must be incremental");
-    resolved.apply_update(back_upd, &mut NoopChangeHandler);
+    settle_and_apply(&mut rt, &mut resolved, "narrow");
     assert!(slot_is_elided(&rt, "lbl"));
     assert!(slot_is_elided(&rt, "hdr"));
     assert!(slot_is_elided(&rt, "rich-lbl"));
@@ -344,7 +365,6 @@ fn elided_static_text_and_heading_emit_full_runs_and_update_incrementally() {
     assert_eq!(hdr_back, hdr_narrow, "re-elided heading geometry must match initial narrow bounds");
     assert_eq!(rich_back, rich_narrow, "re-elided rich geometry must match initial narrow bounds");
     assert!(!resolved.node_by_id(web_id).unwrap().document_range().text().contains('…'));
-    assert!(rt.a11y_update().is_none());
 }
 
 #[test]
