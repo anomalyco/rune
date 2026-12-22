@@ -145,8 +145,8 @@ struct ArenaState {
     chunks: Vec<PoolChunk>,
 }
 
-/// Chunked `VkDescriptorPool` allocator growing on demand and freeing empty non-head chunks
-/// outside the mutex.
+/// Chunked `VkDescriptorPool` allocator growing on demand, reusing under-capacity chunks, freeing
+/// empty non-tail chunks on `free`, and releasing all empty chunks at idle rest outside the mutex.
 pub struct DescriptorArena {
     state: Mutex<ArenaState>,
 }
@@ -161,23 +161,37 @@ impl DescriptorArena {
         Self { state: Mutex::new(ArenaState { next_id: 1, chunks: Vec::new() }) }
     }
 
+    fn try_allocate_existing_with(
+        &self,
+        mut alloc_from_pool: impl FnMut(vk::DescriptorPool) -> vk::VkResult<vk::DescriptorSet>,
+    ) -> Result<Option<(u64, vk::DescriptorSet)>, VulkanError> {
+        let mut state = lock_unpoison(&self.state);
+        for chunk in state.chunks.iter_mut().rev() {
+            if chunk.live_sets >= MAX_SETS_PER_CHUNK {
+                continue;
+            }
+            match alloc_from_pool(chunk.raw) {
+                Ok(set) => {
+                    chunk.live_sets += 1;
+                    return Ok(Some((chunk.id, set)));
+                }
+                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {}
+                Err(err) => return Err(VulkanError::from_vk("vkAllocateDescriptorSets", err)),
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) fn allocate(&self, raw: &vk::Device, layout: vk::DescriptorSetLayout) -> Result<(u64, vk::DescriptorSet), VulkanError> {
         let layouts = [layout];
-        {
-            let mut state = lock_unpoison(&self.state);
-            if let Some(chunk) = state.chunks.last_mut() {
-                let info = vk::DescriptorSetAllocateInfo { descriptor_pool: chunk.raw, descriptor_set_count: layouts.len() as u32, p_set_layouts: layouts.as_ptr(), ..Default::default() };
-                let mut sets = [vk::DescriptorSet::null(); 1];
-                // SAFETY: `chunk.raw` and `layout` are live handles on `raw`, synchronized by mutex, and `sets.len() == info.descriptor_set_count`.
-                match unsafe { raw.allocate_descriptor_sets_into(&info, &mut sets) } {
-                    Ok(()) => {
-                        chunk.live_sets += 1;
-                        return Ok((chunk.id, sets[0]));
-                    }
-                    Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {}
-                    Err(err) => return Err(VulkanError::from_vk("vkAllocateDescriptorSets", err)),
-                }
-            }
+        if let Some(allocated) = self.try_allocate_existing_with(|descriptor_pool| {
+            let info = vk::DescriptorSetAllocateInfo { descriptor_pool, descriptor_set_count: layouts.len() as u32, p_set_layouts: layouts.as_ptr(), ..Default::default() };
+            let mut sets = [vk::DescriptorSet::null(); 1];
+            // SAFETY: `descriptor_pool` and `layout` are live handles on `raw`, synchronized by `self.state`, and `sets.len() == info.descriptor_set_count`.
+            unsafe { raw.allocate_descriptor_sets_into(&info, &mut sets) }?;
+            Ok(sets[0])
+        })? {
+            return Ok(allocated);
         }
 
         let pool_sizes = [
@@ -227,6 +241,35 @@ impl DescriptorArena {
             dead
         };
         if let Some(pool) = retired_pool {
+            // SAFETY: `pool` has zero live sets and has been removed from `chunks`.
+            unsafe { raw.destroy_descriptor_pool(pool) };
+        }
+    }
+
+    fn take_empty_pools(&self, rest: bool) -> Vec<vk::DescriptorPool> {
+        if !rest {
+            return Vec::new();
+        }
+        let mut state = lock_unpoison(&self.state);
+        let mut dead = Vec::new();
+        state.chunks.retain(|chunk| {
+            if chunk.live_sets == 0 {
+                dead.push(chunk.raw);
+                false
+            } else {
+                true
+            }
+        });
+        if state.chunks.is_empty() {
+            state.chunks.shrink_to_fit();
+        }
+        dead
+    }
+
+    /// Destroys all empty (`live_sets == 0`) descriptor pools outside `self.state` when `rest` is
+    /// `true`, preserving the warm empty tail chunk during active frames (`!rest`).
+    pub(crate) fn trim_idle(&self, raw: &vk::Device, rest: bool) {
+        for pool in self.take_empty_pools(rest) {
             // SAFETY: `pool` has zero live sets and has been removed from `chunks`.
             unsafe { raw.destroy_descriptor_pool(pool) };
         }
@@ -536,3 +579,7 @@ impl VulkanTextureView {
         self.inner.texture.as_ref().map(|t| VulkanTexture { inner: Arc::clone(t) })
     }
 }
+
+#[cfg(test)]
+#[path = "descriptors_tests.rs"]
+mod descriptors_tests;

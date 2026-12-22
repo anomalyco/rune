@@ -2,8 +2,11 @@
 //!
 //! Registers each live `VulkanDeviceShared` weakly once on first queue creation and installs
 //! `rune_core::rest_hooks` trim/rest callbacks via `Once`. Soft trim retains one warm 2 MiB upload
-//! slab; full rest drops the final warm slab. Both passes enter `VulkanSync::state` and pool locks
-//! via `try_lock` (retiring popped objects still uses existing blocking destroy/allocator locks),
+//! slab and one idle command pool; full rest drops the final warm slab, all idle command pools, and
+//! empty descriptor pool chunks. Both passes enter `VulkanSync::state`, `upload_ring`, and
+//! `encoder_scratch` via `try_lock` (`command_pools` and `descriptor_arena` take their leaf mutexes
+//! via `lock_unpoison` and destroy removed pools outside them; retiring popped objects still uses
+//! existing blocking destroy/allocator locks),
 //! cap explicit reaping strictly before the earliest queued callback, and arm a packed `AtomicU64`
 //! `(target_serial << 2) | mode` deferred trim consumed on the next empty explicit poll.
 
@@ -157,6 +160,8 @@ fn trim_idle_pools(shared: &VulkanDeviceShared, rest: bool) -> bool {
     let retain = if rest { TRIM_RETAIN_REST } else { TRIM_RETAIN_SOFT };
     let ring = shared.upload_ring.trim_to(&shared.raw, &shared.allocator, retain);
     let scratch_ok = shared.encoder_scratch.try_clear();
+    shared.command_pools.trim_to(&shared.raw, retain);
+    shared.descriptor_arena.trim_idle(&shared.raw, rest);
     ring.contended || ring.has_pinned || !scratch_ok
 }
 
