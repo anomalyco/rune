@@ -540,16 +540,24 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             case_lbls.push(lbl);
         }
-        let mut sw_words = vec![sel.id, default_lbl];
+        let body_start = self.body.len();
+        let sel_count: usize = cases.iter().map(|c| c.selectors.len()).sum();
+        let sw_wc = 3 + sel_count * 2;
+        self.body.reserve(3 + sw_wc);
+        push_inst(&mut self.body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+        self.body.push(((sw_wc as u32) << 16) | u32::from(OP_SWITCH));
+        self.body.extend_from_slice(&[sel.id, default_lbl]);
         for (c, &lbl) in cases.iter().zip(&case_lbls) {
             for s_expr in &c.selectors {
-                let lit = matrix::eval_switch_selector(self.b.module, &self.locals, s_expr, signed)?;
-                sw_words.push(lit);
-                sw_words.push(lbl);
+                match matrix::eval_switch_selector(self.b.module, &self.locals, s_expr, signed) {
+                    Ok(lit) => self.body.extend_from_slice(&[lit, lbl]),
+                    Err(err) => {
+                        self.body.truncate(body_start);
+                        return Err(err);
+                    }
+                }
             }
         }
-        push_inst(&mut self.body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
-        push_inst(&mut self.body, OP_SWITCH, &sw_words);
         let enclosing_cont = self.loop_stack.last().map(|&(_, c)| c);
         self.loop_stack.push((merge_lbl, enclosing_cont.unwrap_or(merge_lbl)));
         let cases_start = self.body.len();

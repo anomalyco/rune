@@ -7,6 +7,65 @@ use std::collections::{HashMap, HashSet};
 use super::fn_emit::{FnCtx, LocalSlot};
 use super::*;
 
+/// Appends a SPIR-V instruction with `op` and operand `words` directly into `buf`.
+#[inline]
+pub(crate) fn push_inst(buf: &mut Vec<u32>, op: u16, words: &[u32]) {
+    let wc = words.len() + 1;
+    buf.reserve(wc);
+    buf.push(((wc as u32) << 16) | u32::from(op));
+    buf.extend_from_slice(words);
+}
+
+/// Appends a SPIR-V instruction whose operands are `head` followed by `tail` directly into `buf`.
+#[inline]
+pub(crate) fn push_inst_parts(buf: &mut Vec<u32>, op: u16, head: &[u32], tail: &[u32]) {
+    let wc = 1 + head.len() + tail.len();
+    buf.reserve(wc);
+    buf.push(((wc as u32) << 16) | u32::from(op));
+    buf.extend_from_slice(head);
+    buf.extend_from_slice(tail);
+}
+
+/// Appends a SPIR-V instruction whose operands are `head` followed by `count` copies of `val`.
+#[inline]
+pub(crate) fn push_inst_repeat(buf: &mut Vec<u32>, op: u16, head: &[u32], val: u32, count: usize) {
+    let wc = 1 + head.len() + count;
+    buf.reserve(wc);
+    buf.push(((wc as u32) << 16) | u32::from(op));
+    buf.extend_from_slice(head);
+    buf.resize(buf.len() + count, val);
+}
+
+/// Exact 32-bit word count of a SPIR-V NUL-terminated UTF-8 literal string.
+#[inline]
+pub(crate) const fn str_word_len(s: &str) -> usize {
+    s.len() / 4 + 1
+}
+
+/// Packs `s` as little-endian NUL-padded SPIR-V UTF-8 literal words directly into `buf`.
+#[inline]
+pub(crate) fn push_str_words(buf: &mut Vec<u32>, s: &str) {
+    let (chunks, rem) = s.as_bytes().as_chunks::<4>();
+    buf.reserve(chunks.len() + 1);
+    for &chunk in chunks {
+        buf.push(u32::from_le_bytes(chunk));
+    }
+    let mut tail = [0u8; 4];
+    tail[..rem.len()].copy_from_slice(rem);
+    buf.push(u32::from_le_bytes(tail));
+}
+
+/// Appends a SPIR-V instruction whose operands are `head`, NUL-padded `s`, and `tail`.
+#[inline]
+pub(crate) fn push_inst_str(buf: &mut Vec<u32>, op: u16, head: &[u32], s: &str, tail: &[u32]) {
+    let wc = 1 + head.len() + str_word_len(s) + tail.len();
+    buf.reserve(wc);
+    buf.push(((wc as u32) << 16) | u32::from(op));
+    buf.extend_from_slice(head);
+    push_str_words(buf, s);
+    buf.extend_from_slice(tail);
+}
+
 /// Maximum constituent count that fits in `OpCompositeConstruct`'s 16-bit word count (`65535 - 3`).
 pub(super) const MAX_COMPOSITE_CONSTITUENTS: u32 = u16::MAX as u32 - 3;
 
@@ -210,11 +269,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             vals.push(self.load_from_ptr(ac, elem, sc)?.id);
         }
         let id = self.b.alloc_id();
-        let mut words = Vec::with_capacity(2 + vals.len());
-        words.push(plain_spv);
-        words.push(id);
-        words.extend_from_slice(&vals);
-        push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &words);
+        push_inst_parts(&mut self.body, OP_COMPOSITE_CONSTRUCT, &[plain_spv, id], &vals);
         Ok(Val { id, ty: plain_ty })
     }
 
@@ -349,11 +404,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
                 let dst_spv = self.b.intern_type(self.b.spv_type_for_sc(ty, sc)?)?;
                 let out = self.b.alloc_id();
-                let mut words = Vec::with_capacity(2 + fields.len());
-                words.push(dst_spv);
-                words.push(out);
-                words.extend_from_slice(&fields);
-                push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &words);
+                push_inst_parts(&mut self.body, OP_COMPOSITE_CONSTRUCT, &[dst_spv, out], &fields);
                 Ok(out)
             }
             Type::Array { elem, len: Some(n), .. } => {
@@ -379,11 +430,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
                 let dst_spv = self.b.intern_type(self.b.spv_type_for_sc(ty, sc)?)?;
                 let out = self.b.alloc_id();
-                let mut words = Vec::with_capacity(2 + elems.len());
-                words.push(dst_spv);
-                words.push(out);
-                words.extend_from_slice(&elems);
-                push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &words);
+                push_inst_parts(&mut self.body, OP_COMPOSITE_CONSTRUCT, &[dst_spv, out], &elems);
                 Ok(out)
             }
             Type::Array { len: None, .. } => {

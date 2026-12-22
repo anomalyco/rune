@@ -21,6 +21,7 @@ mod texture;
 pub(crate) use fn_emit::{emit_io_var, field_binding_is_flat};
 use image::{PrivConstCtx, reject_runtime_array, validate_storage_runtime_array};
 pub(crate) use image::resolve_ast_type;
+pub(crate) use layout::{push_inst, push_inst_parts, push_inst_repeat, push_inst_str};
 pub(crate) use texture::{is_ast_depth_array_2d, is_ast_ms_2d, spv_sampled_scalar};
 use texture::storage_format_info;
 #[cfg(test)]
@@ -36,6 +37,9 @@ mod entry_point_tests;
 mod f16_tests;
 #[cfg(test)]
 mod soundness_tests;
+#[cfg(test)]
+#[path = "spv_stream_fast_tests.rs"]
+mod spv_stream_fast_tests;
 #[cfg(test)]
 mod texture_tests;
 #[cfg(test)]
@@ -323,30 +327,16 @@ pub(crate) struct SpvBuilder<'a> {
     pub(crate) types_consts: Vec<u32>,
     pub(crate) functions: Vec<u32>,
     pub(crate) type_ids: HashMap<SpvType, u32>,
+    pub(crate) const_u32_lo: [u32; 16],
     pub(crate) const_u32: HashMap<u32, u32>,
+    pub(crate) const_i32_lo: [u32; 16],
     pub(crate) const_i32: HashMap<i32, u32>,
     pub(crate) const_f32: HashMap<u32, u32>,
     pub(crate) const_f16: HashMap<u16, u32>,
-    pub(crate) const_bool: HashMap<bool, u32>,
+    pub(crate) const_bool: [u32; 2],
     pub(crate) globals: HashMap<String, GlobalHandle>,
     pub(crate) helper_fns: HashMap<String, (u32, Type, Vec<Type>)>,
     pub(crate) reachable_globals: Option<HashSet<&'a str>>,
-}
-
-pub(crate) fn push_inst(buf: &mut Vec<u32>, op: u16, words: &[u32]) {
-    let wc = (words.len() + 1) as u32;
-    buf.push((wc << 16) | u32::from(op));
-    buf.extend_from_slice(words);
-}
-
-pub(crate) fn encode_str(s: &str) -> Vec<u32> {
-    let bytes = s.as_bytes();
-    let word_count = (bytes.len() + 4) / 4;
-    let mut out = vec![0u32; word_count];
-    for (i, &b) in bytes.iter().enumerate() {
-        out[i / 4] |= u32::from(b) << ((i % 4) * 8);
-    }
-    out
 }
 
 impl<'a> SpvBuilder<'a> {
@@ -370,11 +360,13 @@ impl<'a> SpvBuilder<'a> {
             types_consts: Vec::new(),
             functions: Vec::new(),
             type_ids: HashMap::new(),
+            const_u32_lo: [0; 16],
             const_u32: HashMap::new(),
+            const_i32_lo: [0; 16],
             const_i32: HashMap::new(),
             const_f32: HashMap::new(),
             const_f16: HashMap::new(),
-            const_bool: HashMap::new(),
+            const_bool: [0; 2],
             globals: HashMap::new(),
             helper_fns: HashMap::new(),
             reachable_globals: None,
@@ -560,14 +552,18 @@ impl<'a> SpvBuilder<'a> {
             }
             SpvType::Fn(ret, params) => {
                 let ret_id = self.intern_type((**ret).clone())?;
-                let mut words = Vec::with_capacity(2 + params.len());
                 let id = self.alloc_id();
-                words.push(id);
-                words.push(ret_id);
-                for p in params {
-                    words.push(self.intern_type(p.clone())?);
+                let (mut stack, mut heap) = ([0u32; 8], Vec::new());
+                let pids = if params.len() <= stack.len() {
+                    &mut stack[..params.len()]
+                } else {
+                    heap.resize(params.len(), 0);
+                    heap.as_mut_slice()
+                };
+                for (slot, p) in pids.iter_mut().zip(params) {
+                    *slot = self.intern_type(p.clone())?;
                 }
-                push_inst(&mut self.types_consts, OP_TYPE_FUNCTION, &words);
+                push_inst_parts(&mut self.types_consts, OP_TYPE_FUNCTION, &[id, ret_id], pids);
                 id
             }
         };
@@ -576,24 +572,23 @@ impl<'a> SpvBuilder<'a> {
     }
 
     pub(crate) fn intern_const_u32(&mut self, v: u32) -> Result<u32, WgslError> {
-        if let Some(&id) = self.const_u32.get(&v) {
-            return Ok(id);
-        }
+        if v < 16 && self.const_u32_lo[v as usize] != 0 { return Ok(self.const_u32_lo[v as usize]); }
+        if v >= 16 && let Some(&id) = self.const_u32.get(&v) { return Ok(id); }
         let ty = self.intern_type(SpvType::U32)?;
         let id = self.alloc_id();
         push_inst(&mut self.types_consts, OP_CONSTANT, &[ty, id, v]);
-        self.const_u32.insert(v, id);
+        if v < 16 { self.const_u32_lo[v as usize] = id; } else { self.const_u32.insert(v, id); }
         Ok(id)
     }
 
     pub(crate) fn intern_const_i32(&mut self, v: i32) -> Result<u32, WgslError> {
-        if let Some(&id) = self.const_i32.get(&v) {
-            return Ok(id);
-        }
+        let lo = (0..16).contains(&v);
+        if lo && self.const_i32_lo[v as usize] != 0 { return Ok(self.const_i32_lo[v as usize]); }
+        if !lo && let Some(&id) = self.const_i32.get(&v) { return Ok(id); }
         let ty = self.intern_type(SpvType::I32)?;
         let id = self.alloc_id();
         push_inst(&mut self.types_consts, OP_CONSTANT, &[ty, id, v as u32]);
-        self.const_i32.insert(v, id);
+        if lo { self.const_i32_lo[v as usize] = id; } else { self.const_i32.insert(v, id); }
         Ok(id)
     }
 
@@ -610,17 +605,13 @@ impl<'a> SpvBuilder<'a> {
     }
 
     pub(crate) fn intern_const_bool(&mut self, v: bool) -> Result<u32, WgslError> {
-        if let Some(&id) = self.const_bool.get(&v) {
-            return Ok(id);
-        }
+        let slot = usize::from(v);
+        if self.const_bool[slot] != 0 { return Ok(self.const_bool[slot]); }
         let ty = self.intern_type(SpvType::Bool)?;
         let id = self.alloc_id();
-        push_inst(
-            &mut self.types_consts,
-            if v { OP_CONSTANT_TRUE } else { OP_CONSTANT_FALSE },
-            &[ty, id],
-        );
-        self.const_bool.insert(v, id);
+        let op = if v { OP_CONSTANT_TRUE } else { OP_CONSTANT_FALSE };
+        push_inst(&mut self.types_consts, op, &[ty, id]);
+        self.const_bool[slot] = id;
         Ok(id)
     }
 
@@ -788,9 +779,7 @@ impl<'a> SpvBuilder<'a> {
         if self.need_storage_write_without_fmt { push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]); }
         self.emit_f16_capabilities(&mut out);
         // GLSL.std.450 import
-        let mut ext_words = vec![self.glsl_ext_id];
-        ext_words.extend_from_slice(&encode_str("GLSL.std.450"));
-        push_inst(&mut out, OP_EXT_INST_IMPORT, &ext_words);
+        push_inst_str(&mut out, OP_EXT_INST_IMPORT, &[self.glsl_ext_id], "GLSL.std.450", &[]);
         // MemoryModel Logical(0) GLSL450(1)
         push_inst(&mut out, OP_MEMORY_MODEL, &[0, 1]);
         out.extend_from_slice(&self.entry_points);
