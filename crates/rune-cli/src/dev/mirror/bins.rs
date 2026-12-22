@@ -1,6 +1,6 @@
 //! Resolves and touches the mirrored binary entry files so each hot-patch launch relinks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,14 @@ use super::{atomic_write, is_missing_or_dir, join_posix};
 pub fn resolve_package_crate_key(
     default_crate_key: &str,
     snapshot: &Snapshot,
+    package: Option<&str>,
+) -> String {
+    resolve_package_crate_key_map(default_crate_key, snapshot, package)
+}
+
+pub(crate) fn resolve_package_crate_key_map<V: AsRef<[u8]>>(
+    default_crate_key: &str,
+    snapshot: &BTreeMap<String, V>,
     package: Option<&str>,
 ) -> String {
     let default_key = default_crate_key.trim_end_matches('/');
@@ -51,11 +59,19 @@ pub fn resolve_bin_entry_keys(
     snapshot: &Snapshot,
     bin: Option<&str>,
 ) -> Vec<String> {
+    resolve_bin_entry_keys_map(crate_key, snapshot, bin)
+}
+
+fn resolve_bin_entry_keys_map<V: AsRef<[u8]>>(
+    crate_key: &str,
+    snapshot: &BTreeMap<String, V>,
+    bin: Option<&str>,
+) -> Vec<String> {
     let prefix = crate_key.trim_end_matches('/');
     let manifest_key = [prefix, "/Cargo.toml"].concat();
     let doc = snapshot
         .get(&manifest_key)
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|bytes| std::str::from_utf8(bytes.as_ref()).ok())
         .and_then(|text| rune_toml::parse(text).ok());
 
     let pkg_table = doc
@@ -157,8 +173,18 @@ pub fn touch_bin_entries(
     package: Option<&str>,
     bin: Option<&str>,
 ) -> Result<Vec<PathBuf>, CliError> {
-    let target_crate = resolve_package_crate_key(crate_key, snapshot, package);
-    let keys = resolve_bin_entry_keys(&target_crate, snapshot, bin);
+    touch_bin_entries_map(mirror_dir, crate_key, snapshot, package, bin)
+}
+
+pub(crate) fn touch_bin_entries_map<V: AsRef<[u8]>>(
+    mirror_dir: &Path,
+    crate_key: &str,
+    snapshot: &BTreeMap<String, V>,
+    package: Option<&str>,
+    bin: Option<&str>,
+) -> Result<Vec<PathBuf>, CliError> {
+    let target_crate = resolve_package_crate_key_map(crate_key, snapshot, package);
+    let keys = resolve_bin_entry_keys_map(&target_crate, snapshot, bin);
     let mut touched = Vec::with_capacity(keys.len());
     for key in keys {
         let dest = join_posix(mirror_dir, &key);
@@ -216,18 +242,21 @@ fn touch_mirror_file(path: &Path) -> Result<bool, CliError> {
     Ok(true)
 }
 
-fn manifest_package_name(snapshot: &Snapshot, manifest_key: &str) -> Option<String> {
+fn manifest_package_name<V: AsRef<[u8]>>(
+    snapshot: &BTreeMap<String, V>,
+    manifest_key: &str,
+) -> Option<String> {
     let bytes = snapshot.get(manifest_key)?;
-    let text = std::str::from_utf8(bytes).ok()?;
+    let text = std::str::from_utf8(bytes.as_ref()).ok()?;
     let doc = rune_toml::parse(text).ok()?;
     doc.get_path(&["package", "name"])
         .and_then(Value::as_str)
         .map(ToString::to_string)
 }
 
-fn infer_named_bin_key(
+fn infer_named_bin_key<V>(
     prefix: &str,
-    snapshot: &Snapshot,
+    snapshot: &BTreeMap<String, V>,
     pkg_name: Option<&str>,
     bin_name: &str,
 ) -> Option<String> {

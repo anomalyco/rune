@@ -217,13 +217,22 @@ fn walk_recursive(root: &Path, dir: &Path, out: &mut Vec<String>) {
 }
 
 /// Scans `sources` (`(key, host_path)` pairs) into an `Arc<[u8]>`-backed snapshot, reading bytes
-/// only when metadata changed and reusing shared `Arc` buffers for unchanged files.
-/// If any file changes while being read, returns `Err` without mutating `cache`.
+/// only when metadata changed and reusing shared `Arc` buffers and cached `String` keys for
+/// surviving files. If any file fails to read or changes while being read, returns `Err` without
+/// mutating `cache`.
 pub fn scan_sources_arc(
     cache: &mut FileCache,
     sources: &[(String, PathBuf)],
 ) -> io::Result<ArcSnapshot> {
-    let mut next_entries: BTreeMap<String, (FileStamp, Arc<[u8]>)> = BTreeMap::new();
+    enum PlannedEntry<'a> {
+        Reuse(&'a str),
+        Replace,
+    }
+
+    // Phase 1: stat and read all changed inputs before mutating `cache.entries` so any mid-scan
+    // error leaves existing cached entries, keys, and `Arc` buffers untouched.
+    let mut planned: Vec<PlannedEntry<'_>> = Vec::with_capacity(sources.len());
+    let mut updated: Vec<(&str, FileStamp, Arc<[u8]>)> = Vec::new();
     for (key, path) in sources {
         if is_ignored_file(path) {
             continue;
@@ -233,10 +242,10 @@ pub fn scan_sources_arc(
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err),
         };
-        if let Some((cached_stamp, cached_bytes)) = cache.entries.get(key)
+        if let Some((cached_stamp, _)) = cache.entries.get(key)
             && *cached_stamp == before
         {
-            next_entries.insert(key.clone(), (before, Arc::clone(cached_bytes)));
+            planned.push(PlannedEntry::Reuse(key.as_str()));
             continue;
         }
         let data: Arc<[u8]> = fs::read(path)?.into();
@@ -245,7 +254,36 @@ pub fn scan_sources_arc(
                 "input changed while reading: {key}"
             )));
         }
-        next_entries.insert(key.clone(), (before, data));
+        updated.push((key.as_str(), before, data));
+        planned.push(PlannedEntry::Replace);
+    }
+
+    // Phase 2: move surviving keys (and unchanged `(FileStamp, Arc<[u8]>)` values) out of
+    // `cache.entries` without cloning `String` keys. Walking in reverse preserves last-writer-wins
+    // semantics if `sources` contains duplicate keys.
+    let mut next_entries: BTreeMap<String, (FileStamp, Arc<[u8]>)> = BTreeMap::new();
+    let mut updated_iter = updated.into_iter();
+    for entry in planned.into_iter().rev() {
+        match entry {
+            PlannedEntry::Reuse(key) => {
+                if !next_entries.contains_key(key)
+                    && let Some((cached_key, cached_val)) = cache.entries.remove_entry(key)
+                {
+                    next_entries.insert(cached_key, cached_val);
+                }
+            }
+            PlannedEntry::Replace => {
+                if let Some((key, stamp, data)) = updated_iter.next_back()
+                    && !next_entries.contains_key(key)
+                {
+                    let owned_key = cache
+                        .entries
+                        .remove_entry(key)
+                        .map_or_else(|| key.to_owned(), |(cached_key, _)| cached_key);
+                    next_entries.insert(owned_key, (stamp, data));
+                }
+            }
+        }
     }
     let snapshot = next_entries
         .iter()
