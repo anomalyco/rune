@@ -7,6 +7,7 @@
 //! Dynamic custom MIME formats share one case-insensitive bounded cache (`MAX_CUSTOM_FORMATS`)
 //! matching Chromium's USER atom-table exhaustion guard.
 
+use std::collections::HashMap;
 #[cfg(target_os = "windows")]
 use std::sync::{Mutex, OnceLock};
 
@@ -26,14 +27,14 @@ pub(crate) const MAX_CUSTOM_FORMATS: usize = 256;
 
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub(crate) struct FormatCache {
-    pub(crate) by_name: rune_core::fx::FxHashMap<String, u16>,
+    pub(crate) by_name: HashMap<String, u16>,
 }
 
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 impl FormatCache {
     pub(crate) fn new() -> Self {
         Self {
-            by_name: rune_core::fx::FxHashMap::default(),
+            by_name: HashMap::new(),
         }
     }
 
