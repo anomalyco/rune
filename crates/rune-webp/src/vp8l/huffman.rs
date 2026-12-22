@@ -3,12 +3,14 @@
 use alloc::vec::Vec;
 use core::mem::size_of;
 
-use crate::error::{ByteBudget, WebpError, try_alloc_filled, try_reserve_typed};
+use crate::error::{ByteBudget, WebpError, try_reserve_typed};
 use crate::vp8l::bit::BitReader;
 
 const MAX_CODE_LEN: usize = 15;
 const ROOT_BITS: u32 = 8;
 const ROOT_SIZE: usize = 1 << ROOT_BITS;
+const FLAG_SUBTABLE: u32 = 1 << 31;
+const SUB_OFFSET_MASK: u32 = 0x007f_ffff;
 const NUM_CODE_LEN_CODES: usize = 19;
 const CL_MAX_LEN: usize = 7;
 const CL_TABLE_SIZE: usize = 1 << CL_MAX_LEN;
@@ -16,128 +18,158 @@ const DEFAULT_CODE_LEN: u8 = 8;
 
 /// Maximum green + length + color-cache alphabet size (`256 + 24 + 2^11`).
 const MAX_ALPHABET_SIZE: usize = 256 + 24 + (1 << 11);
+/// Combined maximum code-length buffer for all 5 trees in a group (`green, R, B, A, dist`).
+const MAX_GROUP_ALPHABET: usize = MAX_ALPHABET_SIZE + 256 * 3 + 40;
 
 const CODE_LEN_ORDER: [usize; NUM_CODE_LEN_CODES] =
     [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
-/// One decoded VP8L prefix-code tree.
+/// Descriptor locating one prefix-code tree packed inside [`HuffmanGroup::entries`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HuffmanTree {
+    pub(super) offset: u32,
+    pub(super) mask: u32,
+    pub(super) max_bits: u8,
+}
+
+/// Group of 5 prefix-code trees decoded for a VP8L image (or meta-prefix tile), packed
+/// contiguously into a single two-level lookup table.
+///
+/// Leaf entries encode `(len << 16) | sym` (`len` in `0..=15`, bit 31 clear). Root slots covering
+/// codes longer than 8 bits redirect via `FLAG_SUBTABLE | (sub_offset << 8) | sub_bits` where
+/// `sub_bits` is in `1..=7` and `sub_offset` indexes from the start of `entries`. Each tree has at
+/// most `256` root slots and `256 * 128` overflow slots (`33,024` unconditional; `<= 5,016` across
+/// all 5 canonical trees), so `sub_offset` fits comfortably inside the 23-bit `[30:8]` field.
 #[derive(Clone, Debug)]
-pub(crate) enum HuffmanCode {
-    /// Degenerate single-symbol tree; consumes `0` bits on every decode.
+pub(super) struct HuffmanGroup {
+    pub(super) entries: Vec<u32>,
+    pub(super) green: HuffmanTree,
+    pub(super) red: HuffmanTree,
+    pub(super) blue: HuffmanTree,
+    pub(super) alpha: HuffmanTree,
+    pub(super) dist: HuffmanTree,
+    pub(super) literal_max_bits: u8,
+}
+
+#[derive(Clone, Copy)]
+enum ParsedTree {
     Single(u16),
-    /// Simple 2-symbol tree; consumes `1` bit (`0 => first`, `1 => second`, unsorted per RFC 9649).
     Two(u16, u16),
-    /// Full canonical tree with an 8-bit bit-reversed primary LUT and canonical fallback (`9..=15`).
-    Table {
-        /// Packed `(len << 16) | sym` entries; `0` denotes a code longer than 8 bits.
-        root: Vec<u32>,
-        max_bits: u32,
+    Normal {
         count: [u16; MAX_CODE_LEN + 1],
-        first_code: [u32; MAX_CODE_LEN + 1],
-        first_sym: [u16; MAX_CODE_LEN + 1],
-        symbols: Vec<u16>,
+        max_bits: u8,
+        total_entries: usize,
+        sub_bits: [u8; ROOT_SIZE],
     },
 }
 
-/// Group of 5 prefix-code trees decoded for a VP8L image (or meta-prefix tile).
-#[derive(Clone, Debug)]
-pub(crate) struct HuffmanGroup {
-    pub(crate) green: HuffmanCode,
-    pub(crate) red: HuffmanCode,
-    pub(crate) blue: HuffmanCode,
-    pub(crate) alpha: HuffmanCode,
-    pub(crate) dist: HuffmanCode,
+impl ParsedTree {
+    #[inline]
+    const fn entry_count(&self) -> usize {
+        match *self {
+            Self::Single(_) => 1,
+            Self::Two(_, _) => 2,
+            Self::Normal { total_entries, .. } => total_entries,
+        }
+    }
 }
 
 impl HuffmanGroup {
-    pub(crate) fn read(
+    /// Reads all 5 prefix-code trees from `br` and packs them into one fallibly allocated table.
+    pub(super) fn read(
         br: &mut BitReader<'_>,
         green_size: usize,
         budget: &mut ByteBudget,
     ) -> Result<Self, WebpError> {
-        let green = HuffmanCode::read(br, green_size, budget)?;
-        let red = HuffmanCode::read(br, 256, budget)?;
-        let blue = HuffmanCode::read(br, 256, budget)?;
-        let alpha = HuffmanCode::read(br, 256, budget)?;
-        let dist = HuffmanCode::read(br, 40, budget)?;
-        Ok(Self { green, red, blue, alpha, dist })
-    }
-}
-
-impl HuffmanCode {
-    /// Reads either a simple (1- or 2-symbol) or normal prefix code from `br`.
-    pub(crate) fn read(
-        br: &mut BitReader<'_>,
-        alphabet_size: usize,
-        budget: &mut ByteBudget,
-    ) -> Result<Self, WebpError> {
-        if alphabet_size == 0 || alphabet_size > MAX_ALPHABET_SIZE {
+        if green_size == 0 || green_size > MAX_ALPHABET_SIZE {
             return Err(WebpError::InvalidHuffmanTable);
         }
-        if br.read_bit()? {
-            read_simple(br, alphabet_size)
-        } else {
-            read_normal(br, alphabet_size, budget)
+        let sizes = [green_size, 256, 256, 256, 40];
+        let mut all_lengths = [0u8; MAX_GROUP_ALPHABET];
+        let mut parsed = [ParsedTree::Single(0); 5];
+        let mut len_off = 0usize;
+        for i in 0..5 {
+            let end = len_off + sizes[i];
+            parsed[i] = read_tree(br, &mut all_lengths[len_off..end])?;
+            len_off = end;
         }
+
+        let mut total_entries = 0usize;
+        for tree in &parsed {
+            total_entries += tree.entry_count();
+        }
+        budget.charge(total_entries * size_of::<u32>())?;
+        let mut entries = try_reserve_typed::<u32>(total_entries, budget.max())?;
+        entries.resize(total_entries, 0);
+
+        let mut trees = [HuffmanTree { offset: 0, mask: 0, max_bits: 0 }; 5];
+        len_off = 0;
+        let mut cursor = 0usize;
+        for i in 0..5 {
+            let end = len_off + sizes[i];
+            trees[i] =
+                write_tree(&parsed[i], &all_lengths[len_off..end], &mut entries, &mut cursor);
+            len_off = end;
+        }
+        debug_assert_eq!(cursor, total_entries);
+
+        let [green, red, blue, alpha, dist] = trees;
+        let literal_max_bits = green.max_bits + red.max_bits + blue.max_bits + alpha.max_bits;
+        Ok(Self { entries, green, red, blue, alpha, dist, literal_max_bits })
     }
 
-    /// Decodes the next symbol from `br`.
+    /// Decodes one symbol of `tree` from caller-buffered `(buf, bits)` without refilling.
+    ///
+    /// Callers must guarantee `*bits >= u32::from(tree.max_bits)`.
     #[inline]
-    pub(crate) fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, WebpError> {
-        match self {
-            Self::Single(sym) => Ok(*sym),
-            Self::Two(s0, s1) => {
-                let bit = br.read_bits(1)?;
-                Ok(if bit == 0 { *s0 } else { *s1 })
-            }
-            Self::Table { root, max_bits, count, first_code, first_sym, symbols } => {
-                if br.available() < *max_bits {
-                    br.fill();
-                }
-                let entry = root[(br.peek() & ((ROOT_SIZE - 1) as u64)) as usize];
-                let len = entry >> 16;
-                if len != 0 {
-                    if br.available() < len {
-                        return Err(WebpError::UnexpectedEof);
-                    }
-                    br.consume(len);
-                    return Ok((entry & 0xffff) as u16);
-                }
-                decode_long(br, *max_bits, count, first_code, first_sym, symbols)
-            }
+    pub(super) fn decode_fast(
+        entries: &[u32],
+        tree: HuffmanTree,
+        buf: &mut u64,
+        bits: &mut u32,
+    ) -> u16 {
+        let peek = *buf;
+        let entry = resolve_entry(entries, tree, peek);
+        let len = entry >> 16;
+        *buf = peek >> len;
+        *bits -= len;
+        (entry & 0xffff) as u16
+    }
+
+    /// Decodes the next symbol of `tree` from `br`, refilling once when fewer than `max_bits`
+    /// bits remain buffered.
+    #[inline]
+    pub(super) fn decode(
+        &self,
+        tree: HuffmanTree,
+        br: &mut BitReader<'_>,
+    ) -> Result<u16, WebpError> {
+        if br.available() < u32::from(tree.max_bits) {
+            br.fill();
         }
+        let entry = resolve_entry(&self.entries, tree, br.peek());
+        let len = entry >> 16;
+        if br.available() < len {
+            return Err(WebpError::UnexpectedEof);
+        }
+        br.consume(len);
+        Ok((entry & 0xffff) as u16)
     }
 }
 
-#[cold]
-fn decode_long(
-    br: &mut BitReader<'_>,
-    max_bits: u32,
-    count: &[u16; MAX_CODE_LEN + 1],
-    first_code: &[u32; MAX_CODE_LEN + 1],
-    first_sym: &[u16; MAX_CODE_LEN + 1],
-    symbols: &[u16],
-) -> Result<u16, WebpError> {
-    // Reverse bottom 15 bits so the earliest bit read from the LSB stream sits at bit 14.
-    let rev = (br.peek() as u16).reverse_bits() >> 1;
-    let avail = br.available();
-    for len in (ROOT_BITS + 1)..=max_bits {
-        let li = len as usize;
-        let cnt = u32::from(count[li]);
-        if cnt == 0 {
-            continue;
-        }
-        let code = u32::from(rev >> (MAX_CODE_LEN as u32 - len));
-        if code < first_code[li] + cnt {
-            if avail < len {
-                return Err(WebpError::UnexpectedEof);
-            }
-            br.consume(len);
-            let idx = usize::from(first_sym[li]) + (code - first_code[li]) as usize;
-            return symbols.get(idx).copied().ok_or(WebpError::InvalidBitstream);
-        }
+#[inline(always)]
+fn resolve_entry(entries: &[u32], tree: HuffmanTree, peek: u64) -> u32 {
+    let first = entries[tree.offset as usize + ((peek as u32) & tree.mask) as usize];
+    if (first & FLAG_SUBTABLE) == 0 {
+        return first;
     }
-    Err(WebpError::InvalidBitstream)
+    let sub_offset = ((first >> 8) & SUB_OFFSET_MASK) as usize;
+    let sub_mask = (1u32 << (first & 0xff)) - 1;
+    entries[sub_offset + (((peek >> ROOT_BITS) as u32) & sub_mask) as usize]
+}
+
+fn read_tree(br: &mut BitReader<'_>, out: &mut [u8]) -> Result<ParsedTree, WebpError> {
+    if br.read_bit()? { read_simple(br, out.len()) } else { read_normal(br, out) }
 }
 
 /// Reads a 1- or 2-symbol simple prefix code.
@@ -147,7 +179,7 @@ fn decode_long(
 /// `webp` decoder, and `image-webp` 0.2.4 (`src/huffman.rs` `build_two_node` called from
 /// `src/lossless.rs` `read_huffman_code`) — assign bit `0 => symbol0` and bit `1 => symbol1`
 /// directly in transmission order without sorting by symbol value. We match them verbatim.
-fn read_simple(br: &mut BitReader<'_>, alphabet_size: usize) -> Result<HuffmanCode, WebpError> {
+fn read_simple(br: &mut BitReader<'_>, alphabet_size: usize) -> Result<ParsedTree, WebpError> {
     let num_symbols = br.read_bits(1)? + 1;
     let is_first_8bits = br.read_bits(1)?;
     let s0 = br.read_bits(if is_first_8bits == 1 { 8 } else { 1 })? as usize;
@@ -155,13 +187,13 @@ fn read_simple(br: &mut BitReader<'_>, alphabet_size: usize) -> Result<HuffmanCo
         return Err(WebpError::InvalidHuffmanTable);
     }
     if num_symbols == 1 {
-        return Ok(HuffmanCode::Single(s0 as u16));
+        return Ok(ParsedTree::Single(s0 as u16));
     }
     let s1 = br.read_bits(8)? as usize;
     if s1 >= alphabet_size {
         return Err(WebpError::InvalidHuffmanTable);
     }
-    Ok(HuffmanCode::Two(s0 as u16, s1 as u16))
+    Ok(ParsedTree::Two(s0 as u16, s1 as u16))
 }
 
 /// Stack-allocated canonical prefix table for the 19-symbol code-length alphabet (max 7 bits).
@@ -263,11 +295,8 @@ impl CodeLenTable {
     }
 }
 
-fn read_normal(
-    br: &mut BitReader<'_>,
-    alphabet_size: usize,
-    budget: &mut ByteBudget,
-) -> Result<HuffmanCode, WebpError> {
+fn read_normal(br: &mut BitReader<'_>, out: &mut [u8]) -> Result<ParsedTree, WebpError> {
+    let alphabet_size = out.len();
     let num_cl = 4 + br.read_bits(4)? as usize;
     let mut cl_lengths = [0u8; NUM_CODE_LEN_CODES];
     for &slot in &CODE_LEN_ORDER[..num_cl] {
@@ -286,8 +315,6 @@ fn read_normal(
         alphabet_size
     };
 
-    let mut lengths = [0u8; MAX_ALPHABET_SIZE];
-    let out = &mut lengths[..alphabet_size];
     let mut symbol = 0usize;
     let mut prev_len = DEFAULT_CODE_LEN;
 
@@ -319,10 +346,20 @@ fn read_normal(
         }
     }
 
-    build_canonical(out, budget)
+    parse_canonical(out)
 }
 
-fn build_canonical(lengths: &[u8], budget: &mut ByteBudget) -> Result<HuffmanCode, WebpError> {
+fn compute_next_codes(count: &[u16; MAX_CODE_LEN + 1], max_bits: usize) -> [u32; MAX_CODE_LEN + 1] {
+    let mut next_code = [0u32; MAX_CODE_LEN + 1];
+    let mut code = 0u32;
+    for bits in 1..=max_bits {
+        code = (code + u32::from(count[bits - 1])) << 1;
+        next_code[bits] = code;
+    }
+    next_code
+}
+
+fn parse_canonical(lengths: &[u8]) -> Result<ParsedTree, WebpError> {
     let mut count = [0u16; MAX_CODE_LEN + 1];
     let mut present = 0usize;
     let mut single_sym = 0u16;
@@ -358,67 +395,104 @@ fn build_canonical(lengths: &[u8], budget: &mut ByteBudget) -> Result<HuffmanCod
         if single_len != 1 {
             return Err(WebpError::InvalidHuffmanTable);
         }
-        return Ok(HuffmanCode::Single(single_sym));
+        return Ok(ParsedTree::Single(single_sym));
     }
     if left != 0 {
         return Err(WebpError::InvalidHuffmanTable);
     }
 
-    let mut first_code = [0u32; MAX_CODE_LEN + 1];
-    let mut next_code = [0u32; MAX_CODE_LEN + 1];
-    let mut code = 0u32;
-    for bits in 1..=max_bits {
-        code = (code + u32::from(count[bits - 1])) << 1;
-        first_code[bits] = code;
-        next_code[bits] = code;
-    }
-
-    let mut first_sym = [0u16; MAX_CODE_LEN + 1];
-    let mut next_sym = [0u16; MAX_CODE_LEN + 1];
-    let mut long_total = 0usize;
-    for bits in (ROOT_BITS as usize + 1)..=max_bits {
-        first_sym[bits] = long_total as u16;
-        next_sym[bits] = long_total as u16;
-        long_total += usize::from(count[bits]);
-    }
-
-    let root_bytes = ROOT_SIZE * size_of::<u32>();
-    let sym_bytes = long_total * size_of::<u16>();
-    budget.charge(root_bytes + sym_bytes)?;
-
-    let mut root = try_alloc_filled(ROOT_SIZE, 0u32, budget.max())?;
-    let mut symbols = try_reserve_typed::<u16>(long_total, budget.max())?;
-    symbols.resize(long_total, 0);
-
-    for (sym, &len) in lengths.iter().enumerate() {
-        if len == 0 {
-            continue;
-        }
-        let l = usize::from(len);
-        let c = next_code[l];
-        next_code[l] += 1;
-        if l <= ROOT_BITS as usize {
-            let rev = ((c as u16).reverse_bits() >> (16 - l)) as usize;
-            let step = 1usize << l;
-            let packed = (u32::from(len) << 16) | (sym as u32);
-            let mut idx = rev;
-            while idx < ROOT_SIZE {
-                root[idx] = packed;
-                idx += step;
+    let mut sub_bits = [0u8; ROOT_SIZE];
+    let mut total_entries = ROOT_SIZE;
+    if max_bits > ROOT_BITS as usize {
+        let first_code = compute_next_codes(&count, max_bits);
+        for bits in (ROOT_BITS as usize + 1)..=max_bits {
+            let cnt = u32::from(count[bits]);
+            if cnt == 0 {
+                continue;
             }
-        } else {
-            let slot = usize::from(next_sym[l]);
-            next_sym[l] += 1;
-            symbols[slot] = sym as u16;
+            let shift = (bits - ROOT_BITS as usize) as u32;
+            let first_prefix = first_code[bits] >> shift;
+            let last_prefix = (first_code[bits] + cnt - 1) >> shift;
+            let need = (bits - ROOT_BITS as usize) as u8;
+            for prefix in first_prefix..=last_prefix {
+                sub_bits[(prefix as u8).reverse_bits() as usize] = need;
+            }
+        }
+        for &sb in &sub_bits {
+            if sb != 0 {
+                total_entries += 1usize << sb;
+            }
         }
     }
 
-    Ok(HuffmanCode::Table {
-        root,
-        max_bits: max_bits as u32,
-        count,
-        first_code,
-        first_sym,
-        symbols,
-    })
+    Ok(ParsedTree::Normal { count, max_bits: max_bits as u8, total_entries, sub_bits })
+}
+
+fn write_tree(
+    parsed: &ParsedTree,
+    lengths: &[u8],
+    entries: &mut [u32],
+    cursor: &mut usize,
+) -> HuffmanTree {
+    let offset = *cursor;
+    match parsed {
+        ParsedTree::Single(sym) => {
+            entries[offset] = u32::from(*sym);
+            *cursor = offset + 1;
+            HuffmanTree { offset: offset as u32, mask: 0, max_bits: 0 }
+        }
+        ParsedTree::Two(s0, s1) => {
+            entries[offset] = (1 << 16) | u32::from(*s0);
+            entries[offset + 1] = (1 << 16) | u32::from(*s1);
+            *cursor = offset + 2;
+            HuffmanTree { offset: offset as u32, mask: 1, max_bits: 1 }
+        }
+        ParsedTree::Normal { count, max_bits, total_entries, sub_bits } => {
+            let max_b = usize::from(*max_bits);
+            let mut next_code = compute_next_codes(count, max_b);
+            let mut sub_cursor = offset + ROOT_SIZE;
+            if max_b > ROOT_BITS as usize {
+                for (r, &sb) in sub_bits.iter().enumerate() {
+                    if sb != 0 {
+                        debug_assert!(sub_cursor <= SUB_OFFSET_MASK as usize);
+                        entries[offset + r] =
+                            FLAG_SUBTABLE | ((sub_cursor as u32) << 8) | u32::from(sb);
+                        sub_cursor += 1usize << sb;
+                    }
+                }
+            }
+            debug_assert_eq!(sub_cursor, offset + *total_entries);
+
+            for (sym, &len) in lengths.iter().enumerate() {
+                if len == 0 {
+                    continue;
+                }
+                let l = usize::from(len);
+                let c = next_code[l];
+                next_code[l] += 1;
+                let rev = ((c as u16).reverse_bits() >> (16 - l)) as usize;
+                let packed = (u32::from(len) << 16) | (sym as u32);
+                if l <= ROOT_BITS as usize {
+                    let step = 1usize << l;
+                    let mut idx = rev;
+                    while idx < ROOT_SIZE {
+                        entries[offset + idx] = packed;
+                        idx += step;
+                    }
+                } else {
+                    let root_entry = entries[offset + (rev & (ROOT_SIZE - 1))];
+                    let sub_offset = ((root_entry >> 8) & SUB_OFFSET_MASK) as usize;
+                    let sub_size = 1usize << (root_entry & 0xff);
+                    let step = 1usize << (l - ROOT_BITS as usize);
+                    let mut idx = rev >> ROOT_BITS;
+                    while idx < sub_size {
+                        entries[sub_offset + idx] = packed;
+                        idx += step;
+                    }
+                }
+            }
+            *cursor = sub_cursor;
+            HuffmanTree { offset: offset as u32, mask: (ROOT_SIZE - 1) as u32, max_bits: *max_bits }
+        }
+    }
 }
