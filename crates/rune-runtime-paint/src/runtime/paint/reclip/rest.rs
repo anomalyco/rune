@@ -243,6 +243,7 @@ impl PaintKeep {
         self.bank.shrink_scratch(idle_rest);
         shrink_live_vec(&mut self.cur_bank_stamps, 64, idle_rest);
         shrink_twin_clear(&mut self.prev_bank_stamps, recs_live, 64, idle_rest);
+        crate::runtime::paint::keep::layout_shift::offscreen::trim_rect_scratch(idle_rest);
         self.cycles.rest();
     }
 
@@ -293,6 +294,7 @@ impl PaintKeep {
         let frame = self.frame;
         let mut cycles = std::mem::take(&mut self.cycles);
         cycles.rest();
+        crate::runtime::paint::keep::layout_shift::offscreen::trim_rect_scratch(true);
         #[cfg(debug_assertions)]
         let (check_mismatches, verify_mismatches, strict_check) =
             (self.check_mismatches, self.verify_mismatches, self.strict_check);

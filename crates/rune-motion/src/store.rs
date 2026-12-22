@@ -288,8 +288,8 @@ impl Default for AnimationStore {
 }
 
 impl AnimationStore {
-    #[inline(always)]
-    pub(crate) fn has_prop_bucket(&self, prop: PropId) -> bool {
+    #[inline(always)] #[doc(hidden)]
+    pub fn has_prop_bucket(&self, prop: PropId) -> bool {
         (self.prop_mask & (1_u128 << (prop.0 & 127))) != 0
     }
 
