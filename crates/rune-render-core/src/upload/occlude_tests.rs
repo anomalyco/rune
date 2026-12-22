@@ -582,3 +582,145 @@ fn disabled_occlusion_clears_cached_map_and_skips_ensure_until_reenabled() {
     assert_eq!(occ.occluded_by(0), Some(1));
     assert_eq!(occ.rebuilds, rebuilds + 1);
 }
+
+fn plain_scene(len: usize) -> Vec<Instance> {
+    (0..len).map(|i| glyph(500.0 + i as f32, 10.0)).collect()
+}
+
+#[test]
+fn bounded_rebuild_nonempty_prefix_interior_edit_and_shrink_stop_at_enclosing_fence() {
+    // [0..40): occluded pair (10, 20); 40: inline Layer fence; 41..45: interior; 45: LayerEnd.
+    let mut frame1 = plain_scene(46);
+    frame1[10] = glyph(30.0, 30.0);
+    frame1[20] = rect(0.0, 0.0, 120.0, 120.0, 1.0);
+    frame1[40] = inline_layer([0.0, 0.0, 400.0, 400.0], NO_CLIP);
+    frame1[41] = glyph(30.0, 30.0);
+    frame1[42] = glyph(160.0, 30.0);
+    frame1[45] = Instance::end_layer();
+
+    let mut occ = Occlusion::default();
+    occ.rebuild_with_fences(&frame1, &[]);
+    assert_eq!((occ.occluded_by(10), occ.culled_count()), (Some(20), 1));
+
+    // Add occluder at interior slot 44 (non-empty prior map, not boundary-fenced).
+    let mut frame2 = frame1.clone();
+    frame2[44] = rect(0.0, 0.0, 240.0, 120.0, 1.0);
+    occ.invalidate_from(44);
+    occ.ensure_for_test(&frame2);
+    assert_eq!((occ.bounded_rebuilds, occ.last_scanned), (1, frame2.len() - 40));
+    assert_eq!((occ.occluded_by(10), occ.occluded_by(41), occ.occluded_by(42)), (Some(20), Some(44), Some(44)));
+    assert_occ_matches_full(&occ, &frame2, &[], "non-empty interior add occluder");
+
+    // Remove occluder at 44: clears 41 & 42 back to visible without scanning [0..40).
+    let mut frame3 = frame2.clone();
+    frame3[44] = glyph(520.0, 100.0);
+    occ.invalidate_from(44);
+    occ.ensure_for_test(&frame3);
+    assert_eq!((occ.bounded_rebuilds, occ.last_scanned, occ.culled_count()), (2, frame3.len() - 40, 1));
+    assert_eq!((occ.occluded_by(10), occ.occluded_by(41), occ.occluded_by(42)), (Some(20), None, None));
+    assert_occ_matches_full(&occ, &frame3, &[], "non-empty interior remove occluder");
+
+    // Smaller occluder at 43 (covers 41) + larger at 44 (covers 41, 42, 43), then shrink at 44.
+    let mut frame4 = frame1;
+    frame4[43] = rect(10.0, 10.0, 100.0, 100.0, 1.0);
+    frame4[44] = rect(0.0, 0.0, 240.0, 120.0, 1.0);
+    occ.invalidate_from(43);
+    occ.ensure_for_test(&frame4);
+    assert_eq!(occ.bounded_rebuilds, 3);
+    assert_occ_matches_full(&occ, &frame4, &[], "non-empty two-occluder setup");
+
+    let frame5 = frame4[..44].to_vec();
+    occ.invalidate_from(44);
+    occ.ensure_for_test(&frame5);
+    assert_eq!((occ.bounded_rebuilds, occ.last_scanned), (4, frame5.len() - 40));
+    assert_eq!((occ.occluded_by(10), occ.occluded_by(41), occ.occluded_by(42), occ.occluded_by(43)), (Some(20), Some(43), None, None));
+    assert_occ_matches_full(&occ, &frame5, &[], "non-empty interior truncate shrink");
+}
+
+#[test]
+fn bounded_rebuild_nonempty_prefix_respects_surface_fence_and_nested_layers() {
+    // Surface fence at 25 with occluded pair (5, 10) below it; edit at 28 stops before slot 24.
+    let mut surf = plain_scene(30);
+    for i in [5, 24, 25, 26] {
+        surf[i] = glyph(30.0, 30.0);
+    }
+    for i in [10, 28] {
+        surf[i] = rect(0.0, 0.0, 160.0, 160.0, 1.0);
+    }
+    let mut occ = Occlusion::default();
+    occ.rebuild_with_fences(&surf, &[25]);
+    assert_eq!((occ.occluded_by(5), occ.occluded_by(24), occ.occluded_by(25), occ.occluded_by(26)), (Some(10), None, Some(28), Some(28)));
+
+    surf[28] = glyph(600.0, 200.0);
+    occ.invalidate_from(28);
+    occ.ensure_for_test(&surf);
+    assert_eq!((occ.bounded_rebuilds, occ.last_scanned), (1, surf.len() - 25));
+    assert_eq!((occ.occluded_by(5), occ.occluded_by(25), occ.occluded_by(26)), (Some(10), None, None));
+    assert_occ_matches_full(&occ, &surf, &[25], "non-empty surface fence interior edit");
+
+    // Nested pure inline layers: outer [10..26), inner [15..19). Edit at 22 stops at LayerEnd 18.
+    let mut nested = plain_scene(26);
+    for i in [2, 16, 19] {
+        nested[i] = glyph(30.0, 30.0);
+    }
+    for i in [6, 17, 22] {
+        nested[i] = rect(0.0, 0.0, 160.0, 160.0, 1.0);
+    }
+    nested[10] = inline_layer([0.0, 0.0, 400.0, 400.0], NO_CLIP);
+    nested[15] = inline_layer([0.0, 0.0, 400.0, 400.0], NO_CLIP);
+    nested[18] = Instance::end_layer();
+    nested[25] = Instance::end_layer();
+    let mut occ_n = Occlusion::default();
+    occ_n.rebuild_with_fences(&nested, &[]);
+    assert_eq!(occ_n.culled_count(), 3);
+
+    nested[22] = glyph(600.0, 10.0);
+    occ_n.invalidate_from(22);
+    occ_n.ensure_for_test(&nested);
+    assert_eq!((occ_n.bounded_rebuilds, occ_n.last_scanned), (1, nested.len() - 18));
+    assert_eq!((occ_n.occluded_by(2), occ_n.occluded_by(16), occ_n.occluded_by(19)), (Some(6), Some(17), None));
+    assert_occ_matches_full(&occ_n, &nested, &[], "non-empty nested LayerEnd fence");
+}
+
+#[test]
+fn bounded_rebuild_nonempty_prefix_handles_dirty_slot0_and_clear_to_empty() {
+    // Dirty slot 0 + non-empty unfenced edit at 35: stops at Layer 30, preserves (15, 20),
+    // uncovers 32, and re-evaluates slot 0 up to Layer 10.
+    let mut scene = plain_scene(37);
+    for i in [0, 15, 32] {
+        scene[i] = glyph(30.0, 30.0);
+    }
+    for i in [5, 20, 35] {
+        scene[i] = rect(0.0, 0.0, 160.0, 160.0, 1.0);
+    }
+    scene[10] = inline_layer([0.0, 0.0, 400.0, 400.0], NO_CLIP);
+    scene[25] = Instance::end_layer();
+    scene[30] = inline_layer([0.0, 0.0, 400.0, 400.0], NO_CLIP);
+    scene[36] = Instance::end_layer();
+    let mut occ = Occlusion::default();
+    occ.rebuild_with_fences(&scene, &[]);
+    assert_eq!(occ.culled_count(), 3);
+
+    scene[0] = glyph(40.0, 40.0);
+    scene[35] = glyph(600.0, 10.0);
+    occ.invalidate_slot0_and_from(35);
+    occ.ensure_for_test(&scene);
+    assert_eq!((occ.bounded_rebuilds, occ.last_scanned), (1, (scene.len() - 30) + 9 + 1));
+    assert_eq!((occ.occluded_by(0), occ.occluded_by(15), occ.occluded_by(32)), (Some(5), Some(20), None));
+    assert_occ_matches_full(&occ, &scene, &[], "non-empty dirty slot 0 + interior edit");
+
+    // Removing the sole occluder clears culled_count to 0 and empties occluded_by boundedly.
+    let mut solo = plain_scene(26);
+    solo[20] = inline_layer([0.0, 0.0, 400.0, 400.0], NO_CLIP);
+    solo[21] = glyph(30.0, 30.0);
+    solo[23] = rect(0.0, 0.0, 160.0, 160.0, 1.0);
+    solo[25] = Instance::end_layer();
+    let mut occ_s = Occlusion::default();
+    occ_s.rebuild_with_fences(&solo, &[]);
+    solo[23] = glyph(600.0, 10.0);
+    occ_s.invalidate_from(23);
+    occ_s.ensure_for_test(&solo);
+    assert_eq!((occ_s.bounded_rebuilds, occ_s.last_scanned, occ_s.culled_count()), (1, solo.len() - 20, 0));
+    assert!(occ_s.is_empty());
+    assert_occ_matches_full(&occ_s, &solo, &[], "non-empty clears back to empty");
+}
