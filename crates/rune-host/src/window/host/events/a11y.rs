@@ -107,23 +107,25 @@ impl A11yTurnState {
 }
 
 /// Chooses how [`Host::a11y_receive`] delivers queued accessibility work without draining
-/// unrelated batched input on a screen-reader-only visibility refresh.
+/// unrelated batched input on stale-activation, preference-change, or screen-reader-only
+/// refreshes.
 #[cfg_attr(
     not(any(test, feature = "test-hooks", all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))),
     allow(dead_code)
 )]
 #[inline]
 #[doc(hidden)] pub const fn a11y_receive_action(
-    queued: bool,
+    needs_redraw: bool,
+    action_queued: bool,
     covered: bool,
     sr_covered_dirty: bool,
     sr_view_dirty: bool,
 ) -> A11yReceiveAction {
-    if !queued && !sr_covered_dirty && !sr_view_dirty {
+    if !needs_redraw && !action_queued && !sr_covered_dirty && !sr_view_dirty {
         A11yReceiveAction::None
     } else if covered {
         A11yReceiveAction::CoveredFrame
-    } else if queued {
+    } else if action_queued {
         A11yReceiveAction::ImmediateDispatchOrRedraw
     } else {
         A11yReceiveAction::RequestRedraw
@@ -151,7 +153,7 @@ impl Host {
             self.app.rt_mut().set_a11y_expand_static_text_runs(
                 screen_reader || adapter.is_text_pattern_requested(),
             );
-            let queued = adapter.receive_core(self.app.rt_mut(), &self.geometry.title);
+            let received = adapter.receive_outcome_core(self.app.rt_mut(), &self.geometry.title);
             let covered = self.life.shown() && (self.life.covered() || w.minimized());
             let sr_covered_dirty = !was_screen_reader
                 && screen_reader
@@ -162,7 +164,13 @@ impl Host {
                 && self.life.shown()
                 && !covered
                 && self.app.rt().system_screen_reader_read();
-            match a11y_receive_action(queued, covered, sr_covered_dirty, sr_view_dirty) {
+            match a11y_receive_action(
+                received.needs_redraw,
+                received.action_queued,
+                covered,
+                sr_covered_dirty,
+                sr_view_dirty,
+            ) {
                 A11yReceiveAction::None => {}
                 A11yReceiveAction::CoveredFrame => {
                     self.covered_frame();

@@ -12,7 +12,8 @@ use crate::window::DriverBridge;
 use crate::window::WakeEvent;
 use crate::window::host::{Host, WindowApp};
 use crate::window::state::{Cover, Life, RestEvent, Reveal};
-use crate::window::surface::{BackoffEvent, Redraw, RedrawEffect, RedrawEvent, TIMER_FRAME_STALL, Win, timer_deadline_core};
+use crate::window::surface::pacing::TIMER_FRAME_STALL;
+use crate::window::surface::{BackoffEvent, Redraw, RedrawEffect, RedrawEvent, Win, timer_deadline_core};
 #[cfg(target_os = "windows")]
 use crate::window::win32::covered_draw::CoveredDrawEvent;
 
