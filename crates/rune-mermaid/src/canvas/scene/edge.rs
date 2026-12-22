@@ -7,6 +7,78 @@ use super::Piece;
 
 mod turn;
 
+/// Borrowed node-map key avoiding per-probe `format!("n:{id}")` allocations while preserving
+/// `std::collections::HashMap` (SipHash) over user-authored Mermaid IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum NodeLookupKey<'a> {
+    /// A `"n:<base>"` (`false`) or `"n:<base>|v"` (`true`) node piece key.
+    Node(&'a str, bool),
+    /// Any node-piece key without the `"n:"` prefix (for example, wire-decoded scenes).
+    Raw(&'a str),
+}
+
+/// Splits `"n:<base>[|v]"` into its base slice and whether it ended with `"|v"`.
+#[inline]
+pub(super) fn parse_node_key(key: &str) -> Option<(&str, bool)> {
+    let rest = key.strip_prefix("n:")?;
+    Some(match rest.strip_suffix("|v") {
+        Some(base) => (base, true),
+        None => (rest, false),
+    })
+}
+
+/// Converts a full node-piece key into a lossless [`NodeLookupKey`].
+#[inline]
+pub(super) fn node_lookup_key(key: &str) -> NodeLookupKey<'_> {
+    match parse_node_key(key) {
+        Some((base, turned)) => NodeLookupKey::Node(base, turned),
+        None => NodeLookupKey::Raw(key),
+    }
+}
+
+#[inline]
+fn get_node<'a, 'q>(
+    nodes: &HashMap<NodeLookupKey<'q>, &'a Piece>,
+    key: NodeLookupKey<'q>,
+) -> Option<&'a Piece> {
+    nodes.get(&key).copied()
+}
+
+/// Looks up `"n:{id}"`, falling back to `"n:{id}|v"` when `turned` is true, without allocating.
+#[inline]
+pub(super) fn lookup_node<'a>(
+    nodes: &HashMap<NodeLookupKey<'_>, &'a Piece>,
+    id: &str,
+    turned: bool,
+) -> Option<&'a Piece> {
+    // A literal ID ending in `"|v"` is stored as `Node(base, true)` under `"n:{base}|v"`,
+    // while its turned key `"n:{id}|v"` strips one `"|v"` to `Node(id, true)`.
+    let plain = match id.strip_suffix("|v") {
+        Some(base) => NodeLookupKey::Node(base, true),
+        None => NodeLookupKey::Node(id, false),
+    };
+    if let Some(piece) = get_node(nodes, plain) {
+        return Some(piece);
+    }
+    if turned {
+        return get_node(nodes, NodeLookupKey::Node(id, true));
+    }
+    None
+}
+
+/// Formats `"{key}.chip"` into a 32-byte stack buffer when `key` is at most 27 UTF-8 bytes.
+#[inline]
+pub(super) fn fmt_chip_key<'a>(key: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
+    const SUFFIX: &[u8] = b".chip";
+    if key.len() > buf.len() - SUFFIX.len() {
+        return None;
+    }
+    let n = key.len() + SUFFIX.len();
+    buf[..key.len()].copy_from_slice(key.as_bytes());
+    buf[key.len()..n].copy_from_slice(SUFFIX);
+    core::str::from_utf8(&buf[..n]).ok()
+}
+
 fn strip_turned(key: &str) -> (&str, bool) {
     if let Some(base) = key.strip_suffix("|v") {
         return (base, true);
@@ -20,20 +92,18 @@ fn strip_turned(key: &str) -> (&str, bool) {
     (key, false)
 }
 
-pub(super) fn resolve_ends<'a>(edge_key: &str, nodes: &HashMap<&str, &'a Piece>) -> Option<[&'a Piece; 2]> {
+pub(super) fn resolve_ends<'a>(
+    edge_key: &str,
+    nodes: &HashMap<NodeLookupKey<'_>, &'a Piece>,
+) -> Option<[&'a Piece; 2]> {
     // Names::new gives parallel edges a `~N` suffix, Canvas::part_key adds `|v` on turned
     // horizontal flowcharts, and pieces() adds `~N` to extra runs. Prefer a literal destination
     // id before stripping trailing numeric `~N` suffixes so a node id containing `~` still resolves.
     let (rest, turned) = strip_turned(edge_key.strip_prefix("e:")?);
     let (a, mut b) = rest.split_once('>')?;
-    let node = |id: &str| {
-        nodes.get(format!("n:{id}").as_str()).copied().or_else(|| {
-            turned.then(|| nodes.get(format!("n:{id}|v").as_str()).copied()).flatten()
-        })
-    };
-    let from = node(a)?;
+    let from = lookup_node(nodes, a, turned)?;
     let to = loop {
-        if let Some(n) = node(b) {
+        if let Some(n) = lookup_node(nodes, b, turned) {
             break Some(n);
         }
         let Some((id, n)) = b.rsplit_once('~') else { break None };
@@ -84,7 +154,12 @@ impl Tag {
         let (local, chip) = self.chip?;
         // Only the text springs. Like the cut, the chip reads its presented
         // frame, including the lane offset and scale, without rounding again.
-        Some(rune::el().key(format!("{key}.chip"))
+        let mut buf = [0u8; 32];
+        let chip_el = match fmt_chip_key(key, &mut buf) {
+            Some(chip_key) => rune::el().key(chip_key),
+            None => rune::el().key(format!("{key}.chip")),
+        };
+        Some(chip_el
             .absolute(0.0, 0.0).size(size[0], size[1])
             .pixel_snap(false).a11y_hidden()
             .shape_between([key.to_owned(), UNIT.into()], move |frames, mut out| {
@@ -102,7 +177,7 @@ impl Tag {
 pub(super) fn linked(
     el: El,
     edge: &Piece,
-    nodes: &HashMap<&str, &Piece>,
+    nodes: &HashMap<NodeLookupKey<'_>, &Piece>,
     label: Option<&mut Tag>,
     scale: f32,
 ) -> El {
