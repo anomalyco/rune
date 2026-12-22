@@ -12,6 +12,8 @@ mod batch;
 #[cfg(not(target_arch = "wasm32"))]
 mod encode;
 mod guard;
+#[cfg(not(target_arch = "wasm32"))]
+mod lru;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::VecDeque;
@@ -31,6 +33,8 @@ pub use guard::evict_image_uploader_by_key;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use guard::{evict_stale_for_device, touch_active_for_device};
+#[cfg(not(target_arch = "wasm32"))]
+use lru::{ResidentRecord, evict_stale_for_device_cold, touch_active_for_device_cold};
 pub use guard::ImageUploadGuard;
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -98,13 +102,6 @@ pub const REST_EVICT_STALE_AGE: std::time::Duration = std::time::Duration::from_
 const MAX_UPLOAD_WORKERS: usize = 2;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_BATCH_JOBS: usize = 16;
-
-#[cfg(not(target_arch = "wasm32"))]
-struct ResidentRecord {
-    slot: Weak<GpuResidentSlot>,
-    bytes: u64,
-    last_used: rune_core::time::Instant,
-}
 
 #[cfg(not(target_arch = "wasm32"))]
 trait UploadJob {
@@ -291,90 +288,33 @@ pub fn set_resident_budget_for_test(device_key: u64, max_entries: usize, max_byt
             .find_map(|(_, w)| w.upgrade().filter(|u| u.device_key == device_key))
     };
     if let Some(worker) = worker {
-        let evicted = {
+        {
             let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
             st.max_entries = max_entries;
             st.max_bytes = max_bytes;
-            worker.pop_over_budget_locked(&mut st, false)
-        };
-        for slot in evicted {
-            if let Some(slot) = slot.upgrade() {
-                slot.evict_device(device_key);
-            }
         }
+        worker.evict_over_budget(None);
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[cold]
-#[inline(never)]
-pub(super) fn touch_active_for_device_cold(
-    device_key: u64,
-    active_slot_ptrs: &rune_core::HashSet<usize>,
-    now: rune_core::time::Instant,
-) {
-    let worker = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter()
-        .find_map(|(_, w)| w.upgrade().filter(|u| u.device_key == device_key));
-    let Some(worker) = worker else { return };
-    let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
-    for rec in &mut st.lru {
-        if rec.slot.upgrade().is_some_and(|s| active_slot_ptrs.contains(&(Arc::as_ptr(&s) as usize))) {
-            rec.last_used = now;
-        }
-    }
-}
-
-/// Evicts off-thread standalone GPU textures on `device_key` not present in `keep_slot_ptrs`
-/// whose device-wide `last_used` timestamp is at least `min_age` old (preserving textures shown
-/// in this or any sibling window sharing the device).
-#[cfg(not(target_arch = "wasm32"))]
-#[cold]
-#[inline(never)]
-pub(super) fn evict_stale_for_device_cold(
-    device_key: u64,
-    keep_slot_ptrs: &rune_core::HashSet<usize>,
-    now: rune_core::time::Instant,
-    min_age: std::time::Duration,
-) -> bool {
-    let worker = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter()
-        .find_map(|(_, w)| w.upgrade().filter(|u| u.device_key == device_key));
-    let Some(worker) = worker else { return false };
-    let evicted: Vec<Arc<GpuResidentSlot>> = {
-        let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < st.lru.len() {
-            let live = st.lru[i].slot.upgrade();
-            if let Some(ref s) = live && keep_slot_ptrs.contains(&(Arc::as_ptr(s) as usize)) {
-                st.lru[i].last_used = now;
-                i += 1;
-                continue;
-            }
-            if live.is_some() && now.saturating_duration_since(st.lru[i].last_used) < min_age {
-                i += 1;
-                continue;
-            }
-            if let Some(old) = st.lru.remove(i) {
-                st.resident_bytes = st.resident_bytes.saturating_sub(old.bytes);
-                if let Some(s) = live { out.push(s); }
-            }
-        }
-        out
-    };
-    let dropped = !evicted.is_empty();
-    for slot in evicted { slot.evict_device(device_key); }
-    dropped
 }
 
 /// Test hook: evicts every currently resident off-thread GPU texture on `device_key`.
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 pub fn evict_all_resident(device_key: u64) {
-    let _ = evict_stale_for_device(
-        device_key,
-        &Default::default(),
-        rune_core::time::now(),
-        std::time::Duration::ZERO,
-    );
+    if !rune_core::render_used::image_used() {
+        return;
+    }
+    let worker = WORKER_REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find_map(|(_, w)| w.upgrade().filter(|u| u.device_key == device_key));
+    let Some(worker) = worker else { return };
+    let evicted: Vec<Arc<GpuResidentSlot>> = {
+        let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.resident_bytes = 0;
+        st.lru.drain(..).filter_map(|r| r.slot.upgrade()).collect()
+    };
+    lru::evict_slots_unconditional(device_key, evicted);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -392,33 +332,6 @@ impl ImageUploadWorker {
     #[inline]
     pub(super) fn alive_weak(&self) -> Weak<AtomicBool> {
         Arc::downgrade(&self.alive)
-    }
-
-    fn pop_over_budget_locked(
-        &self,
-        st: &mut WorkerState,
-        keep_newest: bool,
-    ) -> Vec<Weak<GpuResidentSlot>> {
-        let mut evicted = Vec::new();
-        let mut i = 0;
-        while i < st.lru.len() {
-            if st.lru[i].slot.strong_count() == 0
-                && let Some(dead) = st.lru.remove(i)
-            {
-                st.resident_bytes = st.resident_bytes.saturating_sub(dead.bytes);
-            } else {
-                i += 1;
-            }
-        }
-        let min_keep = usize::from(keep_newest);
-        while st.lru.len() > min_keep
-            && (st.lru.len() > st.max_entries || st.resident_bytes > st.max_bytes)
-        {
-            let Some(old) = st.lru.pop_front() else { break };
-            st.resident_bytes = st.resident_bytes.saturating_sub(old.bytes);
-            evicted.push(old.slot);
-        }
-        evicted
     }
 
     pub(super) fn ensure_tail(
@@ -446,39 +359,6 @@ impl ImageUploadWorker {
         }
         self.tail_pool
             .publish_tail_level(device, queue, self.alive_weak(), payload, Some(level))
-    }
-
-    pub(super) fn record_resident(&self, slot: Weak<GpuResidentSlot>, bytes: u64) {
-        let budgeted = rune_image::gpu_budget_active();
-        if budgeted {
-            // Process-wide GPU residency budget owns LRU eviction & device-loss teardown in O(1);
-            // avoid O(N) worker LRU scans when tracking thousands of heads (#6505).
-            if !self.is_live()
-                && let Some(old) = slot.upgrade()
-            {
-                old.evict_device(self.device_key);
-            }
-            return;
-        }
-        let evicted = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.closed || !self.is_live() {
-                vec![slot]
-            } else {
-                st.lru.push_back(ResidentRecord {
-                    slot,
-                    bytes,
-                    last_used: rune_core::time::now(),
-                });
-                st.resident_bytes = st.resident_bytes.saturating_add(bytes);
-                self.pop_over_budget_locked(&mut st, true)
-            }
-        };
-        for old in evicted {
-            if let Some(old) = old.upgrade() {
-                old.evict_device(self.device_key);
-            }
-        }
     }
 
     pub(super) fn evict_without_join(&self) {
@@ -639,6 +519,10 @@ impl GpuImageUploader for ImageUploadWorker {
         };
         self.tail_pool
             .publish_tail(&device, &queue, self.alive_weak(), payload)
+    }
+
+    fn on_slots_unpinned(&self, slots: &[Arc<GpuResidentSlot>]) {
+        ImageUploadWorker::on_slots_unpinned(self, slots);
     }
 }
 

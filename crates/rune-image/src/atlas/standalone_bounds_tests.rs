@@ -283,3 +283,440 @@ fn expired_standalone_page_clears_before_bounds_so_128_valid_photos_survive() {
         assert!(atlas.has_slot(px, 0), "valid standalone photo {i} was unnecessarily evicted");
     }
 }
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod gpu_pin_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, Weak};
+
+    use super::super::{Backing, ImageAtlas};
+    use crate::gpu_upload::{
+        GpuImageUploader, GpuResidentSlot, GpuUploadPayload, register_gpu_uploader_no_flush,
+        unregister_gpu_uploader,
+    };
+    use crate::{ImageCache, ImageFilter, ImageId};
+
+    struct RecordingUploader {
+        device_key: u64,
+        alive: Arc<AtomicBool>,
+        enqueued: Mutex<Vec<GpuUploadPayload>>,
+        unpinned_ptrs: Mutex<Vec<usize>>,
+        sync_publish: Mutex<Option<Arc<u8>>>,
+    }
+
+    impl RecordingUploader {
+        fn new(device_key: u64) -> Arc<Self> {
+            Arc::new(Self {
+                device_key,
+                alive: Arc::new(AtomicBool::new(true)),
+                enqueued: Mutex::new(Vec::new()),
+                unpinned_ptrs: Mutex::new(Vec::new()),
+                sync_publish: Mutex::new(None),
+            })
+        }
+
+        fn take_enqueued(&self) -> Vec<GpuUploadPayload> {
+            std::mem::take(&mut *self.enqueued.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+
+        fn take_unpinned(&self) -> Vec<usize> {
+            std::mem::take(&mut *self.unpinned_ptrs.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+    }
+
+    impl GpuImageUploader for RecordingUploader {
+        fn device_key(&self) -> u64 {
+            self.device_key
+        }
+
+        fn max_texture_dim(&self) -> u32 {
+            4096
+        }
+
+        fn is_live(&self) -> bool {
+            self.alive.load(Ordering::Acquire)
+        }
+
+        fn enqueue(&self, payload: GpuUploadPayload) -> bool {
+            if !self.is_live() || payload.target_tail_level.is_some() {
+                return false;
+            }
+            if let Some(tag) = self.sync_publish.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                let _ = payload.publish(self.device_key, Arc::downgrade(&self.alive), tag);
+            }
+            self.enqueued.lock().unwrap_or_else(|e| e.into_inner()).push(payload);
+            true
+        }
+
+        fn on_slots_unpinned(&self, slots: &[Arc<GpuResidentSlot>]) {
+            let mut out = self.unpinned_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+            out.extend(slots.iter().map(|s| Arc::as_ptr(s) as usize));
+        }
+    }
+
+    struct UploaderGuard(Arc<RecordingUploader>);
+    impl Drop for UploaderGuard {
+        fn drop(&mut self) {
+            self.0.alive.store(false, Ordering::Release);
+            unregister_gpu_uploader(self.0.device_key);
+        }
+    }
+
+    fn make_standalone_image(cache: &ImageCache, tag: u8) -> (crate::Image, ImageId, Arc<GpuResidentSlot>) {
+        let mut px = vec![tag; 520 * 64 * 4];
+        px[0] = tag.wrapping_add(17);
+        let img = cache.rgba(520, 64, px);
+        assert_eq!(img.wait(), Ok([520, 64]));
+        let id = img.id();
+        let slot = Arc::clone(img.pixels().gpu_slot().expect("cached image has gpu_slot"));
+        (img, id, slot)
+    }
+
+    #[test]
+    fn visible_standalone_images_stay_pinned_across_end_frame_hold_all_and_trim_on_unmount() {
+        const DEV_KEY: u64 = 0x11446_01;
+        let _scope = crate::gpu_upload::test_scope::enter();
+        let uploader = RecordingUploader::new(DEV_KEY);
+        let _guard = UploaderGuard(Arc::clone(&uploader));
+        assert!(register_gpu_uploader_no_flush(
+            Arc::downgrade(&uploader) as Weak<dyn GpuImageUploader>,
+        ));
+
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let (img0, id0, slot0) = make_standalone_image(&cache, 1);
+        let (img1, id1, slot1) = make_standalone_image(&cache, 2);
+        let (img2, id2, slot2) = make_standalone_image(&cache, 3);
+
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(Backing::Gpu);
+        atlas.set_gpu_device_key(Some(DEV_KEY));
+
+        assert!(atlas.place(img0.pixels(), [520.0, 64.0]).is_none());
+        assert!(atlas.place(img1.pixels(), [520.0, 64.0]).is_none());
+        assert!(atlas.place(img2.pixels(), [520.0, 64.0]).is_none());
+        atlas.end_frame();
+        assert_eq!(
+            (
+                slot0.pin_count_for_device(DEV_KEY),
+                slot1.pin_count_for_device(DEV_KEY),
+                slot2.pin_count_for_device(DEV_KEY),
+            ),
+            (1, 1, 1)
+        );
+        assert!(uploader.take_unpinned().is_empty());
+
+        let alive = Arc::new(AtomicBool::new(true));
+        for payload in uploader.take_enqueued() {
+            if [id0, id1, id2].contains(&payload.id) {
+                assert!(payload.publish(DEV_KEY, Arc::downgrade(&alive), Arc::new(1u8)).is_some());
+            }
+        }
+
+        let h0 = atlas.place_at_filtered_held(img0.pixels(), [520.0, 64.0], None, ImageFilter::Linear).unwrap().2.unwrap();
+        let h1 = atlas.place_at_filtered_held(img1.pixels(), [520.0, 64.0], None, ImageFilter::Linear).unwrap().2.unwrap();
+        let h2 = atlas.place_at_filtered_held(img2.pixels(), [520.0, 64.0], None, ImageFilter::Linear).unwrap().2.unwrap();
+        atlas.end_frame();
+        assert_eq!(
+            (
+                slot0.pin_count_for_device(DEV_KEY),
+                slot1.pin_count_for_device(DEV_KEY),
+                slot2.pin_count_for_device(DEV_KEY),
+            ),
+            (1, 1, 1)
+        );
+        assert!(uploader.take_unpinned().is_empty());
+
+        assert!(atlas.hold_all(&[h0, h1, h2]));
+        atlas.end_frame();
+        assert_eq!(
+            (
+                slot0.pin_count_for_device(DEV_KEY),
+                slot1.pin_count_for_device(DEV_KEY),
+                slot2.pin_count_for_device(DEV_KEY),
+            ),
+            (1, 1, 1)
+        );
+        assert!(uploader.take_unpinned().is_empty());
+
+        {
+            let mut atlas2 = ImageAtlas::default();
+            atlas2.set_backing(Backing::Gpu);
+            atlas2.set_gpu_device_key(Some(DEV_KEY));
+            assert!(atlas2.place(img0.pixels(), [520.0, 64.0]).is_some());
+            atlas2.end_frame();
+            assert_eq!(slot0.pin_count_for_device(DEV_KEY), 2);
+        }
+        assert_eq!(slot0.pin_count_for_device(DEV_KEY), 1);
+        assert!(uploader.take_unpinned().contains(&(Arc::as_ptr(&slot0) as usize)));
+
+        assert!(atlas.place(img0.pixels(), [520.0, 64.0]).is_some());
+        atlas.end_frame();
+        assert_eq!(
+            (
+                slot0.pin_count_for_device(DEV_KEY),
+                slot1.pin_count_for_device(DEV_KEY),
+                slot2.pin_count_for_device(DEV_KEY),
+            ),
+            (1, 0, 0)
+        );
+        let unpinned = uploader.take_unpinned();
+        assert_eq!(unpinned.len(), 2);
+        assert!(unpinned.contains(&(Arc::as_ptr(&slot1) as usize)));
+        assert!(unpinned.contains(&(Arc::as_ptr(&slot2) as usize)));
+    }
+
+    #[test]
+    fn defer_standalone_upload_keeps_uploaded_sibling_and_adopts_replacement() {
+        const DEV_KEY: u64 = 0x11446_02;
+        let _scope = crate::gpu_upload::test_scope::enter();
+        let uploader = RecordingUploader::new(DEV_KEY);
+        let _guard = UploaderGuard(Arc::clone(&uploader));
+        assert!(register_gpu_uploader_no_flush(
+            Arc::downgrade(&uploader) as Weak<dyn GpuImageUploader>,
+        ));
+
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let (img, id, slot) = make_standalone_image(&cache, 9);
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(Backing::Gpu);
+        atlas.set_gpu_device_key(Some(DEV_KEY));
+
+        assert!(atlas.place(img.pixels(), [520.0, 64.0]).is_none());
+        let alive = Arc::new(AtomicBool::new(true));
+        for payload in uploader.take_enqueued() {
+            if payload.id == id {
+                assert!(payload.publish(DEV_KEY, Arc::downgrade(&alive), Arc::new(1u8)).is_some());
+            }
+        }
+        let placed1 = atlas.place(img.pixels(), [520.0, 64.0]).expect("initial adopt");
+        let mut dirty = Vec::new();
+        atlas.take_dirty_pages(&mut dirty);
+        atlas.mark_standalone_page_uploaded(placed1.page);
+        atlas.end_frame();
+        assert!(uploader.take_enqueued().is_empty());
+
+        // Evict shared slot; placing again retains the bound sibling without blanking or marking
+        // dirty while dispatching a replacement upload.
+        slot.evict_device(DEV_KEY);
+        let epoch_before = atlas.dirty_epoch();
+        let placed2 = atlas.place(img.pixels(), [520.0, 64.0]).expect("sibling retained");
+        assert_eq!(placed2.page, placed1.page);
+        assert_eq!(atlas.dirty_epoch(), epoch_before);
+        assert!(!atlas.pages[placed2.page].pending_adopt);
+        assert_eq!(slot.pin_count_for_device(DEV_KEY), 1);
+        let replacement_payloads = uploader.take_enqueued();
+        assert!(replacement_payloads.iter().any(|p| p.id == id));
+        atlas.end_frame();
+
+        // Publish replacement handle #2 at the SAME generation; idle currency reports stale and
+        // placing marks `pending_adopt = true` and queues the page for renderer adoption.
+        for payload in replacement_payloads {
+            if payload.id == id {
+                assert!(payload.publish(DEV_KEY, Arc::downgrade(&alive), Arc::new(2u8)).is_some());
+            }
+        }
+        assert!(!atlas.all_shown_current(), "ready replacement must invalidate idle skip");
+        let epoch_ready = atlas.dirty_epoch();
+        let (placed3, _, held3) = atlas
+            .place_at_filtered_held(img.pixels(), [520.0, 64.0], None, ImageFilter::Linear)
+            .expect("replacement placed");
+        assert_eq!(placed3.page, placed1.page);
+        assert!(atlas.dirty_epoch() > epoch_ready, "replacement must advance dirty_epoch");
+        assert!(atlas.pages[placed3.page].pending_adopt);
+        atlas.take_dirty_pages(&mut dirty);
+        assert!(dirty.contains(&placed3.page));
+        let handle = atlas.page_gpu_handle(placed3.page, DEV_KEY).expect("new handle");
+        assert_eq!(*handle.downcast::<u8>().unwrap(), 2u8);
+        atlas.mark_standalone_page_uploaded(placed3.page);
+        atlas.end_frame();
+
+        // Once adopted, the next placement must not re-dirty the page.
+        let epoch_steady = atlas.dirty_epoch();
+        assert!(atlas.hold(&held3.expect("held token")));
+        assert_eq!(atlas.dirty_epoch(), epoch_steady);
+        assert!(!atlas.pages[placed3.page].pending_adopt);
+        atlas.end_frame();
+
+        // PaintKeep hold path also triggers adoption when a replacement publishes.
+        slot.evict_device(DEV_KEY);
+        assert!(atlas.place(img.pixels(), [520.0, 64.0]).is_some());
+        let p3 = uploader.take_enqueued();
+        let (_, _, held4) = atlas
+            .place_at_filtered_held(img.pixels(), [520.0, 64.0], None, ImageFilter::Linear)
+            .unwrap();
+        atlas.end_frame();
+        for payload in p3 {
+            if payload.id == id {
+                assert!(payload.publish(DEV_KEY, Arc::downgrade(&alive), Arc::new(3u8)).is_some());
+            }
+        }
+        let epoch_hold = atlas.dirty_epoch();
+        assert!(atlas.hold(&held4.unwrap()));
+        assert!(atlas.dirty_epoch() > epoch_hold);
+        assert!(atlas.pages[placed3.page].pending_adopt);
+        atlas.take_dirty_pages(&mut dirty);
+        assert!(dirty.contains(&placed3.page));
+        atlas.mark_standalone_page_uploaded(placed3.page);
+
+        // Synchronous publish inside dispatch adopts on the same frame without dropping sibling.
+        slot.evict_device(DEV_KEY);
+        *uploader.sync_publish.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(4u8));
+        let epoch_sync = atlas.dirty_epoch();
+        let placed4 = atlas.place(img.pixels(), [520.0, 64.0]).expect("sync replacement retained");
+        assert!(atlas.dirty_epoch() > epoch_sync);
+        assert!(atlas.pages[placed4.page].pending_adopt);
+        let h4 = atlas.page_gpu_handle(placed4.page, DEV_KEY).expect("sync handle");
+        assert_eq!(*h4.downcast::<u8>().unwrap(), 4u8);
+    }
+
+    #[test]
+    fn rest_dropping_standalone_page_preserves_co_visible_deferred_pin() {
+        const DEV_KEY: u64 = 0x11446_04;
+        let _scope = crate::gpu_upload::test_scope::enter();
+        let uploader = RecordingUploader::new(DEV_KEY);
+        let _guard = UploaderGuard(Arc::clone(&uploader));
+        assert!(register_gpu_uploader_no_flush(
+            Arc::downgrade(&uploader) as Weak<dyn GpuImageUploader>,
+        ));
+
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let (img_shown, id_shown, slot_shown) = make_standalone_image(&cache, 21);
+        let (img_deferred, id_deferred, slot_deferred) = make_standalone_image(&cache, 22);
+
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(Backing::Gpu);
+        atlas.set_gpu_device_key(Some(DEV_KEY));
+
+        assert!(atlas.place(img_shown.pixels(), [520.0, 64.0]).is_none());
+        let alive = Arc::new(AtomicBool::new(true));
+        for payload in uploader.take_enqueued() {
+            if payload.id == id_shown {
+                assert!(payload.publish(DEV_KEY, Arc::downgrade(&alive), Arc::new(1u8)).is_some());
+            }
+        }
+        assert!(atlas.place(img_shown.pixels(), [520.0, 64.0]).is_some());
+        assert!(atlas.place(img_deferred.pixels(), [520.0, 64.0]).is_none());
+        atlas.end_frame();
+        assert_eq!(slot_shown.pin_count_for_device(DEV_KEY), 1);
+        assert_eq!(slot_deferred.pin_count_for_device(DEV_KEY), 1);
+
+        // Drop the shown image's owner so `rest()` drops its standalone page while `img_deferred`
+        // is still live and waiting without an allocated page.
+        drop(img_shown);
+        atlas.rest();
+        assert_eq!(slot_shown.pin_count_for_device(DEV_KEY), 0, "dropped shown slot must unpin");
+        assert_eq!(
+            slot_deferred.pin_count_for_device(DEV_KEY),
+            1,
+            "co-visible deferred upload must stay pinned across rest()"
+        );
+
+        // Once adopted and placed into a page, `deferred` clears so a subsequent drop + rest unpins it.
+        for payload in uploader.take_enqueued() {
+            if payload.id == id_deferred {
+                assert!(payload.publish(DEV_KEY, Arc::downgrade(&alive), Arc::new(2u8)).is_some());
+            }
+        }
+        assert!(atlas.place(img_deferred.pixels(), [520.0, 64.0]).is_some());
+        atlas.end_frame();
+        assert_eq!(slot_deferred.pin_count_for_device(DEV_KEY), 1);
+        drop(img_deferred);
+        atlas.rest();
+        assert_eq!(slot_deferred.pin_count_for_device(DEV_KEY), 0);
+    }
+
+    #[test]
+    fn rest_releases_orphaned_deferred_pin_with_no_allocated_standalone_page() {
+        const DEV_KEY: u64 = 0x11446_06;
+        let _scope = crate::gpu_upload::test_scope::enter();
+        let saw_unpinned_zero = Arc::new(AtomicBool::new(false));
+        struct CheckUploader {
+            inner: Arc<RecordingUploader>,
+            saw_unpinned_zero: Arc<AtomicBool>,
+        }
+        impl GpuImageUploader for CheckUploader {
+            fn device_key(&self) -> u64 { self.inner.device_key() }
+            fn max_texture_dim(&self) -> u32 { self.inner.max_texture_dim() }
+            fn is_live(&self) -> bool { self.inner.is_live() }
+            fn enqueue(&self, payload: GpuUploadPayload) -> bool { self.inner.enqueue(payload) }
+            fn on_slots_unpinned(&self, slots: &[Arc<GpuResidentSlot>]) {
+                if slots.iter().all(|s| !s.is_pinned_for_device(DEV_KEY) && s.pin_count_for_device(DEV_KEY) == 0) {
+                    self.saw_unpinned_zero.store(true, Ordering::Release);
+                }
+                self.inner.on_slots_unpinned(slots);
+            }
+        }
+        let rec = RecordingUploader::new(DEV_KEY);
+        let uploader = Arc::new(CheckUploader { inner: Arc::clone(&rec), saw_unpinned_zero: Arc::clone(&saw_unpinned_zero) });
+        let _guard = UploaderGuard(Arc::clone(&rec));
+        assert!(register_gpu_uploader_no_flush(
+            Arc::downgrade(&uploader) as Weak<dyn GpuImageUploader>,
+        ));
+
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let (img_only, _, slot) = make_standalone_image(&cache, 33);
+        let ptr = Arc::as_ptr(&slot) as usize;
+        let weak = Arc::downgrade(&slot);
+        drop(slot);
+
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(Backing::Gpu);
+        atlas.set_gpu_device_key(Some(DEV_KEY));
+        assert!(atlas.place(img_only.pixels(), [520.0, 64.0]).is_none());
+        assert!(atlas.pages.is_empty());
+        atlas.end_frame();
+        assert_eq!(weak.upgrade().expect("pinned in atlas").pin_count_for_device(DEV_KEY), 1);
+
+        // Drop the sole owner (and cache handle); `rest()` must still reconcile and release the
+        // orphaned deferred pin even though no standalone page was ever allocated or dropped.
+        drop(img_only);
+        drop(cache);
+        atlas.rest();
+        assert_eq!(rec.take_unpinned(), vec![ptr], "orphaned deferred pin must notify unpin on rest()");
+        assert!(saw_unpinned_zero.load(Ordering::Acquire), "slot must be unpinned before callback");
+        assert!(weak.upgrade().is_none(), "orphaned deferred GpuResidentSlot must be released");
+        assert!(!atlas.gpu_pins.has_deferred());
+    }
+
+    #[test]
+    fn clear_device_change_unbound_bind_and_drop_release_gpu_pins() {
+        const DEV_A: u64 = 0x11446_03;
+        const DEV_B: u64 = 0x11446_05;
+        let _scope = crate::gpu_upload::test_scope::enter();
+        let up_a = RecordingUploader::new(DEV_A);
+        let up_b = RecordingUploader::new(DEV_B);
+        let _guard_a = UploaderGuard(Arc::clone(&up_a));
+        let _guard_b = UploaderGuard(Arc::clone(&up_b));
+        assert!(register_gpu_uploader_no_flush(Arc::downgrade(&up_a) as Weak<dyn GpuImageUploader>));
+        assert!(register_gpu_uploader_no_flush(Arc::downgrade(&up_b) as Weak<dyn GpuImageUploader>));
+
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let (img, _, slot) = make_standalone_image(&cache, 15);
+        let ptr = Arc::as_ptr(&slot) as usize;
+
+        // Placing before binding a device key pins once `set_gpu_device_key(Some(DEV_A))` runs.
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(Backing::Gpu);
+        let _ = atlas.place(img.pixels(), [520.0, 64.0]);
+        assert_eq!(slot.pin_count_for_device(DEV_A), 0);
+        atlas.set_gpu_device_key(Some(DEV_A));
+        assert_eq!(slot.pin_count_for_device(DEV_A), 1);
+        assert_eq!(slot.pin_count_for_device(DEV_B), 0);
+
+        let _ = atlas.clear();
+        assert_eq!(slot.pin_count_for_device(DEV_A), 0);
+        assert_eq!(up_a.take_unpinned(), vec![ptr]);
+
+        let _ = atlas.place(img.pixels(), [520.0, 64.0]);
+        assert_eq!(slot.pin_count_for_device(DEV_A), 1);
+        atlas.set_gpu_device_key(Some(DEV_B));
+        assert_eq!(slot.pin_count_for_device(DEV_A), 0);
+        assert_eq!(slot.pin_count_for_device(DEV_B), 0);
+        assert_eq!(up_a.take_unpinned(), vec![ptr]);
+
+        let _ = atlas.place(img.pixels(), [520.0, 64.0]);
+        assert_eq!(slot.pin_count_for_device(DEV_B), 1);
+        drop(atlas);
+        assert_eq!(slot.pin_count_for_device(DEV_B), 0);
+        assert_eq!(up_b.take_unpinned(), vec![ptr]);
+    }
+}

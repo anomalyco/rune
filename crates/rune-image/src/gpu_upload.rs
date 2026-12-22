@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 mod dispatch;
 mod payload;
+mod pin;
 
 pub use dispatch::{
     GpuImageUploader, flush_pending_pre_device_tails, register_gpu_uploader,
@@ -20,7 +21,7 @@ pub use dispatch::{
 };
 pub(crate) use dispatch::{
     BudgetTailPublish, dispatch_gpu_tail_level_for_pixels, dispatch_gpu_upload,
-    dispatch_gpu_upload_for_pixels, has_live_uploader, on_budget_cleared,
+    dispatch_gpu_upload_for_pixels, has_live_uploader, notify_slots_unpinned, on_budget_cleared,
     publish_budget_tails_on_decode, schedule_tail_publish_or_defer,
     start_budget_heads_after_decode,
 };
@@ -33,6 +34,7 @@ pub(crate) use dispatch::has_any_live_uploader_for_epoch;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use dispatch::set_allowed_gpu_uploaders_for_test;
 pub use payload::GpuUploadPayload;
+pub(crate) use pin::GpuPinSet;
 
 use crate::{BlockFormat, ColorGamut, TailPageMeta};
 
@@ -216,6 +218,7 @@ struct GpuResidentInner {
     in_flight_tails: Vec<(u64, u64, usize)>,
     /// Target device awaiting an async `with_gpu_only(true)` reload before GPU upload.
     pending_reload: PendingReload,
+    pins: Vec<(u64, u32)>,
 }
 
 /// Per-image off-UI-thread GPU residency slot, shared by [`State`] and [`crate::Pixels`].
@@ -226,6 +229,7 @@ pub struct GpuResidentSlot {
     has_resident: AtomicBool,
     has_tail: AtomicBool,
     warm_requested: AtomicBool,
+    has_pins: AtomicBool,
     inner: Mutex<GpuResidentInner>,
 }
 
@@ -235,6 +239,7 @@ impl GpuResidentSlot {
             has_resident: AtomicBool::new(false),
             has_tail: AtomicBool::new(false),
             warm_requested: AtomicBool::new(false),
+            has_pins: AtomicBool::new(false),
             inner: Mutex::new(GpuResidentInner::default()),
         }
     }

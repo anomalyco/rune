@@ -12,7 +12,7 @@ use crate::{
     Renderer,
 };
 
-static BUDGET_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static BUDGET_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct GpuBudgetGuard {
     _lock: MutexGuard<'static, ()>,

@@ -1,6 +1,7 @@
 //! `PaintKeep` slot holding (`can_hold`, `hold`, `hold_all`), idle-frame currency checks
 //! (`all_shown_current`), slot content tags, and atlas clearing for [`ImageAtlas`].
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use rune_core::FxHashMap;
@@ -123,6 +124,7 @@ impl ImageAtlas {
         if !self.can_hold(held) { return false; }
         let Some(page) = self.touch_slot_key((held.id, held.level)) else { return false; };
         self.touch_held_budget_head(held.id, page, held.generation);
+        self.pin_page_gpu_slot(page);
         true
     }
 
@@ -140,6 +142,7 @@ impl ImageAtlas {
         for h in held {
             if let Some(page) = self.touch_slot_key((h.id, h.level)) {
                 self.touch_held_budget_head(h.id, page, h.generation);
+                self.pin_page_gpu_slot(page);
             }
         }
         true
@@ -179,9 +182,10 @@ impl ImageAtlas {
                     && !s.relocate
                     && !self.starts.contains_key(&id)
                     && self.is_held_budget_valid(id, s.page, s.generation, s.gpu_alloc_id)
-                    && s.live
-                        .upgrade()
-                        .is_some_and(|i| i.generation.load(Ordering::Acquire) == s.generation))
+                    && s.live.upgrade().is_some_and(|i| {
+                        i.generation.load(Ordering::Acquire) == s.generation
+                            && !self.replacement_ready_for_inner(id, &i, s.generation)
+                    }))
         })
     }
 
@@ -234,6 +238,7 @@ impl ImageAtlas {
         self.budget_pages_dirty = false;
         self.budget_indices_dirty = false;
         self.budget_scratch = Default::default();
+        self.clear_gpu_pins();
         crate::residency::unregister_atlas(self.atlas_id, self.budget_scope(), true);
         self.sync_gauge();
         Self::notify_gpu_only_reloads(reloads);
@@ -316,5 +321,174 @@ impl ImageAtlas {
     #[inline]
     pub fn atlas_id(&self) -> u64 {
         self.atlas_id
+    }
+
+    #[inline]
+    fn gpu_pin_epoch(&self) -> u64 {
+        #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+        {
+            self.test_gpu_epoch
+        }
+        #[cfg(not(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown")))))]
+        {
+            0
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn on_gpu_device_key_changed(&mut self, new_key: Option<u64>) {
+        if self.gpu_device_key.is_some() {
+            self.clear_gpu_pins();
+        }
+        self.gpu_pins.bind_device(new_key);
+    }
+
+    /// Pins `pixels`'s shared `GpuResidentSlot` on this atlas's `device_key` for the current
+    /// unbudgeted frame. When bound and `*pre_uploaded` is `true`, checks residency under the slot
+    /// mutex so eviction cannot slip between pinning and sampling `*pre_uploaded`.
+    pub(super) fn pin_and_refresh_pre_uploaded(
+        &mut self,
+        pixels: &Pixels,
+        generation: u64,
+        pre_uploaded: &mut bool,
+    ) {
+        if self.gpu_budget_active() {
+            return;
+        }
+        let Some(slot) = pixels.gpu_slot() else {
+            return;
+        };
+        let check = *pre_uploaded && self.gpu_device_key.is_some();
+        let resident = self.gpu_pins.pin_and_check(slot, generation, check);
+        if check {
+            *pre_uploaded = resident;
+        }
+    }
+
+    /// Marks `pixels`'s current-frame pin as a deferred upload/reload without an allocated atlas
+    /// page so idle `rest()` does not drop its pin before publication.
+    pub(super) fn mark_gpu_pin_deferred(&mut self, pixels: &Pixels) {
+        if self.gpu_budget_active() {
+            return;
+        }
+        if let Some(slot) = pixels.gpu_slot() {
+            self.gpu_pins.mark_deferred(slot);
+        }
+    }
+
+    /// Re-pins the `GpuResidentSlot` bound to standalone/block `page_idx` when `PaintKeep` holds
+    /// the slot without re-running `place_at_inner`, and schedules adoption if a replacement handle
+    /// published while this sibling was retained.
+    pub(super) fn pin_page_gpu_slot(&mut self, page_idx: usize) {
+        if self.gpu_budget_active() {
+            return;
+        }
+        let (standalone_meta, live) = {
+            let Some(page) = self.pages.get(page_idx) else {
+                return;
+            };
+            if !page.is_standalone_image() {
+                return;
+            }
+            (page.standalone_meta(), page.source_live.as_ref().and_then(std::sync::Weak::upgrade))
+        };
+        let Some(inner) = live else {
+            return;
+        };
+        let Some(slot) = inner.gpu_slot() else {
+            return;
+        };
+        let adopt = standalone_meta.is_some_and(|m| self.gpu_pins.has_awaiting_replacement(m.source_id));
+        let generation = standalone_meta.map_or(0, |m| m.generation);
+        let resident = self.gpu_pins.pin_and_check(slot, generation, adopt);
+        if adopt && resident && let Some(meta) = standalone_meta {
+            self.gpu_pins.clear_awaiting_replacement(meta.source_id);
+            self.mark_page_pending_adopt(page_idx);
+        }
+    }
+
+    #[inline]
+    fn replacement_ready_for_inner(
+        &self,
+        source_id: u64,
+        inner: &crate::pixels::FrameInner,
+        generation: u64,
+    ) -> bool {
+        self.gpu_pins.has_awaiting_replacement(source_id)
+            && self.gpu_device_key.is_some_and(|dk| {
+                inner
+                    .gpu_slot()
+                    .is_some_and(|g| g.get_handle(dk, generation).is_some())
+            })
+    }
+
+    pub(super) fn take_ready_standalone_replacement(
+        &mut self,
+        pixels: &Pixels,
+        generation: u64,
+        pre_uploaded: bool,
+    ) -> bool {
+        if !pre_uploaded || !self.gpu_pins.has_awaiting_replacement(pixels.id) {
+            return false;
+        }
+        let ready = self.gpu_device_key.is_some_and(|dk| {
+            pixels
+                .gpu_slot()
+                .is_some_and(|g| g.get_handle(dk, generation).is_some())
+        });
+        if ready {
+            self.gpu_pins.clear_awaiting_replacement(pixels.id);
+        }
+        ready
+    }
+
+    pub(super) fn mark_page_pending_adopt(&mut self, page_idx: usize) {
+        if let Some(page) = self.pages.get_mut(page_idx) {
+            page.full_upload = false;
+            page.dirty = None;
+            page.gpu_uploaded = true;
+            page.pending_adopt = true;
+            page.pending.clear();
+        }
+        self.mark_page_dirty(page_idx);
+    }
+
+    pub(super) fn finish_gpu_pins(&mut self) {
+        if self.gpu_pins.is_empty() {
+            return;
+        }
+        let unpinned = self.gpu_pins.finish_frame();
+        self.notify_unpinned_gpu_slots(unpinned);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn clear_gpu_pins(&mut self) {
+        let unpinned = self.gpu_pins.clear();
+        self.notify_unpinned_gpu_slots(unpinned);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn retain_active_gpu_pins(&mut self) {
+        let head_slots = &self.head_slots_by_source;
+        self.gpu_pins.retain_awaiting_replacements(|id| head_slots.contains_key(&id));
+        if self.gpu_pins.is_empty() {
+            return;
+        }
+        let active = self.active_gpu_slot_ptrs_impl();
+        let unpinned = self.gpu_pins.retain_active(&active);
+        self.notify_unpinned_gpu_slots(unpinned);
+    }
+
+    fn notify_unpinned_gpu_slots(&self, unpinned: Vec<Arc<crate::gpu_upload::GpuResidentSlot>>) {
+        if unpinned.is_empty() {
+            return;
+        }
+        let Some(device_key) = self.gpu_device_key else {
+            return;
+        };
+        crate::gpu_upload::notify_slots_unpinned(device_key, self.gpu_pin_epoch(), &unpinned);
     }
 }

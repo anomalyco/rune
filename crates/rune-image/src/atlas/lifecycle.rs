@@ -92,6 +92,7 @@ impl ImageAtlas {
         self.sync_gauge();
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
+        self.finish_gpu_pins();
         Self::notify_gpu_only_reloads(reloads);
     }
 
@@ -177,6 +178,7 @@ impl ImageAtlas {
             if let Some(p) = self.pages.get_mut(page) { p.free_rect(x, y, w); }
         }
         let mut reloads = Vec::new();
+        let mut dropped_standalone = false;
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |_, s, pages| {
             let (keep, notify_reload) = match s.exposure {
@@ -193,6 +195,9 @@ impl ImageAtlas {
                 }
             };
             if !keep {
+                if pages[s.page].is_standalone_image() {
+                    dropped_standalone = true;
+                }
                 pages[s.page].free_rect(s.x, s.y, s.w);
                 if notify_reload {
                     Self::collect_gpu_only_reload(s, &mut reloads);
@@ -229,6 +234,9 @@ impl ImageAtlas {
         self.sync_gauge();
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
+        if dropped_standalone || self.gpu_pins.has_deferred() {
+            self.retain_active_gpu_pins();
+        }
         Self::notify_gpu_only_reloads(reloads);
         moved
     }

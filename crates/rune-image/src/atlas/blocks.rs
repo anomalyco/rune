@@ -418,6 +418,7 @@ impl ImageAtlas {
             self.sync_gauge();
             return Some((placed, None, held));
         }
+        self.mark_gpu_pin_deferred(pixels);
         handle.request_reload();
         None
     }
