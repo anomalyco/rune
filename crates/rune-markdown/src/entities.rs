@@ -103,11 +103,33 @@ const VAL_OFFSET_MASK: usize = 0x1FFF;
 /// Bit shift for the 3-bit `len - 1` field packed into each `VAL_SPANS` entry (`1..=8` bytes).
 const VAL_LEN_SHIFT: u32 = 13;
 
+/// Low-nibble escape value in `NAME_HEADERS` indicating a leading `suffix_len` byte (`16..=31`).
+const NAME_SUFFIX_ESCAPE: usize = 0x0F;
+
+/// Stack buffer capacity for front-coded entity name decoding (longest entry is 31 bytes).
+const MAX_ENTITY_NAME_LEN: usize = 32;
+
+/// Decodes `(shared_prefix, suffix_len, suffix_start)` for entry `idx` at byte offset `pos`
+/// inside `NAME_SUFFIXES`.
 #[inline]
-fn entry_name(idx: usize) -> &'static [u8] {
-    let start = usize::from(NAME_OFFSETS[idx]);
-    let end = usize::from(NAME_OFFSETS[idx + 1]);
-    &ENTITY_NAMES[start..end]
+fn decode_suffix_span(idx: usize, pos: usize) -> (usize, usize, usize) {
+    let hdr = usize::from(NAME_HEADERS[idx]);
+    let shared = hdr >> 4;
+    let low = hdr & NAME_SUFFIX_ESCAPE;
+    if low == NAME_SUFFIX_ESCAPE {
+        (shared, usize::from(NAME_SUFFIXES[pos]), pos + 1)
+    } else {
+        (shared, low + 1, pos)
+    }
+}
+
+/// Returns the uncompressed first entity name of restart `block` directly from `NAME_SUFFIXES`.
+#[inline]
+fn block_first_name(block: usize) -> &'static [u8] {
+    let idx = block * NAME_BLOCK_SIZE;
+    let pos = usize::from(NAME_BLOCK_OFFSETS[block]);
+    let (_shared, len, start) = decode_suffix_span(idx, pos);
+    &NAME_SUFFIXES[start..start + len]
 }
 
 #[inline]
@@ -119,157 +141,52 @@ fn entry_value(idx: usize) -> &'static str {
 }
 
 /// Looks up an HTML5 named character reference (without `&` or `;`) via binary search over
-/// the strictly sorted ASCII table.
+/// the 32-entry restart blocks followed by a stack-buffered front-coded scan.
 fn lookup_named(name: &[u8]) -> Option<&'static str> {
+    if name.is_empty() || name.len() > MAX_ENTITY_NAME_LEN {
+        return None;
+    }
     let mut lo = 0usize;
-    let mut hi = ENTITY_COUNT;
+    let mut hi = NAME_BLOCK_COUNT;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        match entry_name(mid).cmp(name) {
+        match block_first_name(mid).cmp(name) {
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
-            Ordering::Equal => return Some(entry_value(mid)),
+            Ordering::Equal => return Some(entry_value(mid * NAME_BLOCK_SIZE)),
+        }
+    }
+    if lo == 0 {
+        return None;
+    }
+    let block = lo - 1;
+    let start_idx = block * NAME_BLOCK_SIZE;
+    let end_idx = (start_idx + NAME_BLOCK_SIZE).min(ENTITY_COUNT);
+    let mut pos = usize::from(NAME_BLOCK_OFFSETS[block]);
+    let mut buf = [0u8; MAX_ENTITY_NAME_LEN];
+    let (_, first_len, first_start) = decode_suffix_span(start_idx, pos);
+    let first_end = first_start + first_len;
+    buf[..first_len].copy_from_slice(&NAME_SUFFIXES[first_start..first_end]);
+    pos = first_end;
+    for idx in start_idx + 1..end_idx {
+        let (shared, suffix_len, suffix_start) = decode_suffix_span(idx, pos);
+        let suffix_end = suffix_start + suffix_len;
+        let len = shared + suffix_len;
+        buf[shared..len].copy_from_slice(&NAME_SUFFIXES[suffix_start..suffix_end]);
+        pos = suffix_end;
+        match buf[..len].cmp(name) {
+            Ordering::Less => {}
+            Ordering::Greater => return None,
+            Ordering::Equal => return Some(entry_value(idx)),
         }
     }
     None
 }
 
 // Full WHATWG HTML5 named character reference table (2,125 entries, without `&` / `;`),
-// strictly sorted in ASCII lexicographical order and packed into pointer-free `u16` tables.
+// strictly sorted in ASCII lexicographical order and packed with block-32 front-coding.
 include!("entities.rs.inc");
 
 #[cfg(test)]
-mod tests {
-    use alloc::string::String;
-    use core::str;
-
-    use super::{
-        DecodedEntity, ENTITY_COUNT, ENTITY_NAMES, ENTITY_VALS, NAME_OFFSETS, VAL_LEN_SHIFT,
-        VAL_OFFSET_MASK, VAL_SPANS, decode_entity, entry_name, entry_value, lookup_named,
-    };
-
-    #[test]
-    fn packed_table_invariants_and_round_trip() {
-        assert_eq!(ENTITY_COUNT, 2125);
-        assert_eq!(NAME_OFFSETS.len(), ENTITY_COUNT + 1);
-        assert_eq!(VAL_SPANS.len(), ENTITY_COUNT);
-        assert_eq!(NAME_OFFSETS[0], 0);
-        assert_eq!(usize::from(NAME_OFFSETS[ENTITY_COUNT]), ENTITY_NAMES.len());
-
-        let mut prev: Option<&[u8]> = None;
-        let mut wrapped = String::with_capacity(33);
-        for idx in 0..ENTITY_COUNT {
-            let start = usize::from(NAME_OFFSETS[idx]);
-            let end = usize::from(NAME_OFFSETS[idx + 1]);
-            assert!(start < end, "empty or inverted name span at index {idx}");
-
-            let name = entry_name(idx);
-            assert!(name.is_ascii(), "non-ASCII entity name at index {idx}");
-            assert!(
-                name.iter().all(u8::is_ascii_alphanumeric),
-                "non-alphanumeric entity name at index {idx}"
-            );
-            let name_str = str::from_utf8(name).expect("ASCII name is valid UTF-8");
-            if let Some(prev_name) = prev {
-                assert!(
-                    prev_name < name,
-                    "entity table out of order at index {idx}: {prev_name:?} >= {name:?}"
-                );
-            }
-            prev = Some(name);
-
-            let span = usize::from(VAL_SPANS[idx]);
-            let off = span & VAL_OFFSET_MASK;
-            let len = (span >> VAL_LEN_SHIFT) + 1;
-            assert!(
-                off + len <= ENTITY_VALS.len(),
-                "value span out of bounds at index {idx}"
-            );
-            let val = entry_value(idx);
-            assert!(!val.is_empty(), "empty entity value at index {idx}");
-            assert_eq!(
-                lookup_named(name),
-                Some(val),
-                "lookup mismatch for {name_str}"
-            );
-
-            wrapped.clear();
-            wrapped.push('&');
-            wrapped.push_str(name_str);
-            wrapped.push(';');
-            assert_eq!(
-                decode_entity(&wrapped),
-                Some((DecodedEntity::Str(val), wrapped.len())),
-                "decode_entity mismatch for {wrapped}"
-            );
-        }
-    }
-
-    #[test]
-    fn named_entity_spot_checks() {
-        assert_eq!(entry_name(0), b"AElig");
-        assert_eq!(entry_name(ENTITY_COUNT - 1), b"zwnj");
-
-        let cases = [
-            ("amp", "&"),
-            ("AMP", "&"),
-            ("lt", "<"),
-            ("gt", ">"),
-            ("quot", "\""),
-            ("QUOT", "\""),
-            ("nbsp", "\u{00A0}"),
-            ("copy", "\u{00A9}"),
-            ("NewLine", "\n"),
-            ("Tab", "\t"),
-            ("bsol", "\\"),
-            ("NotEqualTilde", "\u{2242}\u{0338}"),
-            ("ThickSpace", "\u{205F}\u{200A}"),
-            ("CounterClockwiseContourIntegral", "\u{2233}"),
-            ("AElig", "\u{00C6}"),
-            ("aelig", "\u{00E6}"),
-            ("zwj", "\u{200D}"),
-            ("zwnj", "\u{200C}"),
-        ];
-        for (name, expected) in cases {
-            assert_eq!(
-                lookup_named(name.as_bytes()),
-                Some(expected),
-                "unexpected value for {name}"
-            );
-        }
-
-        for missing in [
-            "",
-            " ",
-            "~",
-            "amp;",
-            "notanentity",
-            "0",
-            "AElig2",
-            "zwnj2",
-            "CounterClockwiseContourIntegralX",
-        ] {
-            assert_eq!(
-                lookup_named(missing.as_bytes()),
-                None,
-                "unexpected hit for {missing:?}"
-            );
-        }
-
-        assert_eq!(
-            decode_entity("&amp;rest"),
-            Some((DecodedEntity::Str("&"), 5))
-        );
-        assert_eq!(decode_entity("&amp"), None);
-        assert_eq!(decode_entity("&;"), None);
-        assert_eq!(decode_entity("&a;"), None);
-        assert_eq!(decode_entity("&notanentity;"), None);
-        assert_eq!(
-            decode_entity("&CounterClockwiseContourIntegral;"),
-            Some((DecodedEntity::Str("\u{2233}"), 33))
-        );
-        assert_eq!(decode_entity("&CounterClockwiseContourIntegralX;"), None);
-        assert_eq!(decode_entity("&#38;"), Some((DecodedEntity::Char('&'), 5)));
-        assert_eq!(decode_entity("&#x26;"), Some((DecodedEntity::Char('&'), 6)));
-    }
-}
+#[path = "entities_tests.rs"]
+mod tests;
