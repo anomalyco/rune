@@ -1,9 +1,377 @@
 //! Rich-text block decorations, list markers, and line backgrounds.
 
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
+
+use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
+use rune_core::tls::thread_local;
+
+use crate::edit::{Block, MAX_LIST_LEVEL};
+
 use super::{
     Color, Instance, ScaleMotion, TextFlow, TextSpec, TextSystem, glyph_or_image, premul, rect_inst,
     zoom_glyph,
 };
+
+/// Logical entry floor retained per pooled decoration buffer after an active thread trim.
+const ACTIVE_TRIM_CAP: usize = 64;
+/// Logical entry ceiling retained per pooled marker, run, metadata, or order buffer in steady state.
+const MAX_RETAINED_CAP: usize = 512;
+/// Logical entry ceiling retained per flattened code-line-number buffer in steady state.
+const MAX_RETAINED_NUMS_CAP: usize = 1024;
+
+/// Flattened CSR code-gutter run: `(bg_top, bg_h, para_count, code_nums_range)`.
+pub(crate) type CodeGutterRun = (f32, f32, usize, Range<usize>);
+/// In-progress contiguous code block: `(top, bot, para_count, code_nums_start)`.
+pub(crate) type ActiveCodeRun = (f32, f32, usize, usize);
+
+/// Appends one `Block::Code` line to the active contiguous code run, recording its optional
+/// line-number entry into the flat CSR buffer `code_nums` only on the first line of a paragraph.
+#[inline]
+pub(crate) fn push_code_line<T>(
+    run: &mut Option<ActiveCodeRun>,
+    code_nums: &mut Vec<T>,
+    top: f32,
+    bot: f32,
+    first_line_of_para: bool,
+    entry: impl FnOnce(u32) -> Option<T>,
+) {
+    match run {
+        Some((_, b, count, _)) => {
+            *b = bot;
+            if first_line_of_para {
+                *count += 1;
+                if let Some(item) = entry(*count as u32) {
+                    code_nums.push(item);
+                }
+            }
+        }
+        None => {
+            let start = code_nums.len();
+            if first_line_of_para && let Some(item) = entry(1) {
+                code_nums.push(item);
+            }
+            *run = Some((top, bot, 1, start));
+        }
+    }
+}
+
+/// Closes the active code run and returns `(top, bot, para_count, code_nums_range)`.
+#[inline]
+pub(crate) fn take_code_gutter_run(
+    run: &mut Option<ActiveCodeRun>,
+    code_nums_len: usize,
+) -> Option<CodeGutterRun> {
+    run.take().map(|(top, bot, count, start)| (top, bot, count, start..code_nums_len))
+}
+
+#[inline]
+fn clear_and_cap_vec<T>(vec: &mut Vec<T>, max_cap: usize) -> bool {
+    vec.clear();
+    if vec.capacity() > max_cap {
+        vec.shrink_to(max_cap);
+        if vec.capacity() > max_cap {
+            *vec = Vec::new();
+        }
+    }
+    vec.capacity() > 0
+}
+
+/// Reusable thread-local scratch for GPU rich-text block decoration emission.
+#[derive(Default)]
+struct BlockDecoScratch {
+    markers: Vec<(f32, f32, Block, u32)>,
+    code_gutter_runs: Vec<CodeGutterRun>,
+    code_nums: Vec<(f32, u32)>,
+}
+
+impl BlockDecoScratch {
+    #[inline]
+    fn clear(&mut self) {
+        self.markers.clear();
+        self.code_gutter_runs.clear();
+        self.code_nums.clear();
+    }
+
+    #[inline]
+    fn has_capacity(&self) -> bool {
+        self.markers.capacity() > 0
+            || self.code_gutter_runs.capacity() > 0
+            || self.code_nums.capacity() > 0
+    }
+
+    #[inline]
+    fn clear_and_cap(&mut self, cap: usize, nums_cap: usize) -> bool {
+        let keep_markers = clear_and_cap_vec(&mut self.markers, cap);
+        let keep_runs = clear_and_cap_vec(&mut self.code_gutter_runs, cap);
+        let keep_nums = clear_and_cap_vec(&mut self.code_nums, nums_cap);
+        keep_markers || keep_runs || keep_nums
+    }
+}
+
+thread_local! {
+    static BLOCK_DECO_SCRATCH: RefCell<Option<BlockDecoScratch>> = const { RefCell::new(None) };
+    static BLOCK_DECO_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static BLOCK_DECO_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn take_block_scratch() -> Option<BlockDecoScratch> {
+    BLOCK_DECO_SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten()
+}
+
+#[inline]
+fn bump_block_rest_epoch() -> Option<u64> {
+    BLOCK_DECO_REST_EPOCH
+        .try_with(|epoch| {
+            let next = epoch.get().wrapping_add(1);
+            epoch.set(next);
+            next
+        })
+        .ok()
+}
+
+fn park_block_scratch(scratch: BlockDecoScratch, expected_epoch: u64) {
+    let stale_epoch = expected_epoch.wrapping_add(1);
+    let mut incoming = Some(scratch);
+    BLOCK_DECO_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && slot.is_none()
+                && BLOCK_DECO_REST_EPOCH.try_with(Cell::get).unwrap_or(stale_epoch) == expected_epoch
+            {
+                *slot = incoming.take();
+            }
+        })
+        .ok();
+    drop(incoming);
+}
+
+fn trim_block_scratch() {
+    let epoch = bump_block_rest_epoch();
+    let Some(mut scratch) = take_block_scratch() else { return };
+    let Some(epoch) = epoch else { drop(scratch); return; };
+    if scratch.clear_and_cap(ACTIVE_TRIM_CAP, ACTIVE_TRIM_CAP) {
+        park_block_scratch(scratch, epoch);
+    }
+}
+
+fn release_block_scratch() {
+    bump_block_rest_epoch();
+    let evicted = take_block_scratch();
+    drop(evicted);
+}
+
+#[cold]
+#[inline(never)]
+fn register_block_hooks() {
+    register_thread_trim_hook(trim_block_scratch);
+    register_thread_rest_hook(release_block_scratch);
+}
+
+struct BlockDecoScratchGuard {
+    scratch: BlockDecoScratch,
+    rest_epoch: u64,
+}
+
+impl Drop for BlockDecoScratchGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() || !self.scratch.has_capacity() {
+            self.scratch.clear();
+            return;
+        }
+        let stale_epoch = self.rest_epoch.wrapping_add(1);
+        if BLOCK_DECO_REST_EPOCH.try_with(Cell::get).unwrap_or(stale_epoch) != self.rest_epoch {
+            self.scratch.clear();
+            return;
+        }
+        let mut scratch = std::mem::take(&mut self.scratch);
+        if scratch.clear_and_cap(MAX_RETAINED_CAP, MAX_RETAINED_NUMS_CAP) {
+            park_block_scratch(scratch, self.rest_epoch);
+        }
+    }
+}
+
+fn with_block_deco_scratch<R>(f: impl FnOnce(&mut BlockDecoScratch) -> R) -> R {
+    if !BLOCK_DECO_HOOKS_REGISTERED.try_with(|flag| flag.replace(true)).unwrap_or(true) {
+        register_block_hooks();
+    }
+    let rest_epoch = BLOCK_DECO_REST_EPOCH.try_with(Cell::get).unwrap_or(0);
+    let mut scratch = take_block_scratch().unwrap_or_default();
+    scratch.clear();
+    let mut guard = BlockDecoScratchGuard { scratch, rest_epoch };
+    let out = f(&mut guard.scratch);
+    drop(guard);
+    out
+}
+
+#[cfg(all(
+    any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+    not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+))]
+mod snapshot_pool {
+    use std::cell::{Cell, RefCell};
+
+    use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
+    use rune_core::tls::thread_local;
+
+    use super::{
+        ACTIVE_TRIM_CAP, Block, CodeGutterRun, MAX_RETAINED_CAP, MAX_RETAINED_NUMS_CAP,
+        clear_and_cap_vec,
+    };
+
+    /// Reusable thread-local scratch for headless snapshot block and text decoration emission.
+    #[derive(Default)]
+    pub(crate) struct SnapshotDecoScratch {
+        pub(crate) markers: Vec<(f32, f32, usize, Block, u32)>,
+        pub(crate) code_gutter_runs: Vec<CodeGutterRun>,
+        pub(crate) code_nums: Vec<(f32, usize, u32)>,
+        pub(crate) meta: Vec<(&'static str, Option<crate::DecorationStyle>)>,
+        pub(crate) order: Vec<usize>,
+    }
+
+    impl SnapshotDecoScratch {
+        #[inline]
+        fn clear(&mut self) {
+            self.markers.clear();
+            self.code_gutter_runs.clear();
+            self.code_nums.clear();
+            self.meta.clear();
+            self.order.clear();
+        }
+
+        #[inline]
+        fn has_capacity(&self) -> bool {
+            self.markers.capacity() > 0
+                || self.code_gutter_runs.capacity() > 0
+                || self.code_nums.capacity() > 0
+                || self.meta.capacity() > 0
+                || self.order.capacity() > 0
+        }
+
+        #[inline]
+        fn clear_and_cap(&mut self, cap: usize, nums_cap: usize) -> bool {
+            let keep_markers = clear_and_cap_vec(&mut self.markers, cap);
+            let keep_runs = clear_and_cap_vec(&mut self.code_gutter_runs, cap);
+            let keep_nums = clear_and_cap_vec(&mut self.code_nums, nums_cap);
+            let keep_meta = clear_and_cap_vec(&mut self.meta, cap);
+            let keep_order = clear_and_cap_vec(&mut self.order, cap);
+            keep_markers || keep_runs || keep_nums || keep_meta || keep_order
+        }
+    }
+
+    thread_local! {
+        pub(super) static SNAPSHOT_DECO_SCRATCH: RefCell<Option<SnapshotDecoScratch>> = const { RefCell::new(None) };
+        pub(super) static SNAPSHOT_DECO_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+        static SNAPSHOT_DECO_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[inline]
+    fn take_scratch() -> Option<SnapshotDecoScratch> {
+        SNAPSHOT_DECO_SCRATCH
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+            .ok()
+            .flatten()
+    }
+
+    #[inline]
+    fn bump_rest_epoch() -> Option<u64> {
+        SNAPSHOT_DECO_REST_EPOCH
+            .try_with(|epoch| {
+                let next = epoch.get().wrapping_add(1);
+                epoch.set(next);
+                next
+            })
+            .ok()
+    }
+
+    pub(super) fn park_scratch(scratch: SnapshotDecoScratch, expected_epoch: u64) {
+        let stale_epoch = expected_epoch.wrapping_add(1);
+        let mut incoming = Some(scratch);
+        SNAPSHOT_DECO_SCRATCH
+            .try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut()
+                    && slot.is_none()
+                    && SNAPSHOT_DECO_REST_EPOCH.try_with(Cell::get).unwrap_or(stale_epoch)
+                        == expected_epoch
+                {
+                    *slot = incoming.take();
+                }
+            })
+            .ok();
+        drop(incoming);
+    }
+
+    pub(super) fn trim_scratch() {
+        let epoch = bump_rest_epoch();
+        let Some(mut scratch) = take_scratch() else { return };
+        let Some(epoch) = epoch else { drop(scratch); return; };
+        if scratch.clear_and_cap(ACTIVE_TRIM_CAP, ACTIVE_TRIM_CAP) {
+            park_scratch(scratch, epoch);
+        }
+    }
+
+    pub(super) fn release_scratch() {
+        bump_rest_epoch();
+        let evicted = take_scratch();
+        drop(evicted);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn register_hooks() {
+        register_thread_trim_hook(trim_scratch);
+        register_thread_rest_hook(release_scratch);
+    }
+
+    struct ScratchGuard {
+        scratch: SnapshotDecoScratch,
+        rest_epoch: u64,
+    }
+
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            if std::thread::panicking() || !self.scratch.has_capacity() {
+                self.scratch.clear();
+                return;
+            }
+            let stale_epoch = self.rest_epoch.wrapping_add(1);
+            if SNAPSHOT_DECO_REST_EPOCH.try_with(Cell::get).unwrap_or(stale_epoch) != self.rest_epoch
+            {
+                self.scratch.clear();
+                return;
+            }
+            let mut scratch = std::mem::take(&mut self.scratch);
+            if scratch.clear_and_cap(MAX_RETAINED_CAP, MAX_RETAINED_NUMS_CAP) {
+                park_scratch(scratch, self.rest_epoch);
+            }
+        }
+    }
+
+    /// Runs `f` with a cleared [`SnapshotDecoScratch`] taken from this thread's slot, or a fresh
+    /// fallback when entered re-entrantly, under borrow contention, or during TLS teardown.
+    pub(crate) fn with_snapshot_deco_scratch<R>(f: impl FnOnce(&mut SnapshotDecoScratch) -> R) -> R {
+        if !SNAPSHOT_DECO_HOOKS_REGISTERED.try_with(|flag| flag.replace(true)).unwrap_or(true) {
+            register_hooks();
+        }
+        let rest_epoch = SNAPSHOT_DECO_REST_EPOCH.try_with(Cell::get).unwrap_or(0);
+        let mut scratch = take_scratch().unwrap_or_default();
+        scratch.clear();
+        let mut guard = ScratchGuard { scratch, rest_epoch };
+        let out = f(&mut guard.scratch);
+        drop(guard);
+        out
+    }
+}
+
+#[cfg(all(
+    any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+    not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+))]
+pub(crate) use snapshot_pool::with_snapshot_deco_scratch;
 
 /// How a text's decorations and line fills draw: its spec and laid-out flow, its rest origin and
 /// box edges `x` (device px), its scale `tk` about that origin rasterized at `raster`, the
@@ -45,21 +413,22 @@ use super::{
     let &TextPaint {
         spec, layout, origin, still_origin, x: (x0, x1), s, tk, raster, scale_motion, glide, color: text_color, o, srgb, clip, fade,
     } = paint;
-    use crate::edit::{Block, MAX_LIST_LEVEL};
     let line_h_default = spec.style.line_px() * s * tk;
     let box_w = (x1 - x0).max(layout.full_width() * tk).max(40.0 * s * tk);
+    let code_style = spec.cold.code_block_style;
+    let has_line_numbers = code_style.has_line_numbers();
+    with_block_deco_scratch(|scratch| {
     let mut para_idx = 0usize;
     let mut first_line_of_para = true;
     let mut list_counts = [0u32; (MAX_LIST_LEVEL as usize) + 1];
-    let code_style = spec.cold.code_block_style;
-    type CodeGutterRun = (f32, f32, usize, Vec<(f32, u32)>);
-    let mut code_run: Option<CodeGutterRun> = None;
+    let mut code_run: Option<ActiveCodeRun> = None;
     let mut quote_run: Option<(f32, f32)> = None;
-    let mut markers: Vec<(f32, f32, Block, u32)> = Vec::new();
-    let mut code_gutter_runs: Vec<CodeGutterRun> = Vec::new();
+    let markers = &mut scratch.markers;
+    let code_gutter_runs = &mut scratch.code_gutter_runs;
+    let code_nums = &mut scratch.code_nums;
 
-    let mut flush_code = |instances: &mut Vec<Instance>, run: &mut Option<CodeGutterRun>| {
-        if let Some((top, bot, para_count, nums)) = run.take() {
+    let mut flush_code = |instances: &mut Vec<Instance>, run: &mut Option<ActiveCodeRun>, nums_len: usize| {
+        if let Some((top, bot, para_count, nums_range)) = take_code_gutter_run(run, nums_len) {
             let pad_y = code_style.layout().paint_pad_y_px(s, tk);
             let bg_top = top - pad_y;
             let bg_h = (bot - top) + 2.0 * pad_y;
@@ -70,8 +439,8 @@ use super::{
                 clip,
                 fade,
             ));
-            if code_style.has_line_numbers() {
-                code_gutter_runs.push((bg_top, bg_h, para_count, nums));
+            if has_line_numbers {
+                code_gutter_runs.push((bg_top, bg_h, para_count, nums_range));
             }
         }
     };
@@ -101,32 +470,17 @@ use super::{
 
         if blk == Block::Code {
             flush_quote(instances, &mut quote_run);
-            match &mut code_run {
-                Some((_, b, count, nums)) => {
-                    *b = bot;
-                    if first_line_of_para {
-                        *count += 1;
-                        if code_style.has_line_numbers() {
-                            nums.push((baseline, *count as u32));
-                        }
-                    }
-                }
-                None => {
-                    let mut nums = Vec::new();
-                    if first_line_of_para && code_style.has_line_numbers() {
-                        nums.push((baseline, 1));
-                    }
-                    code_run = Some((top, bot, 1, nums));
-                }
-            }
+            push_code_line(&mut code_run, code_nums, top, bot, first_line_of_para, |n| {
+                has_line_numbers.then_some((baseline, n))
+            });
         } else if blk == Block::Quote {
-            flush_code(instances, &mut code_run);
+            flush_code(instances, &mut code_run, code_nums.len());
             match &mut quote_run {
                 Some((_, b)) => *b = bot,
                 None => quote_run = Some((top, bot)),
             }
         } else {
-            flush_code(instances, &mut code_run);
+            flush_code(instances, &mut code_run, code_nums.len());
             flush_quote(instances, &mut quote_run);
             if blk == Block::Rule {
                 let rule_h = if tk == 1.0 { (1.0 * s).round().max(1.0) } else { (1.0 * s * tk).max(1.0 * tk) };
@@ -190,8 +544,9 @@ use super::{
         let baseline = top + spec.style.size * 0.8 * s * tk;
         match blk {
             Block::Code => {
-                let nums = if code_style.has_line_numbers() { vec![(baseline, 1)] } else { Vec::new() };
-                code_run = Some((top, bot, 1, nums));
+                push_code_line(&mut code_run, code_nums, top, bot, true, |n| {
+                    has_line_numbers.then_some((baseline, n))
+                });
             }
             Block::Quote => quote_run = Some((top, bot)),
             Block::Bullet(_) => {
@@ -218,10 +573,10 @@ use super::{
         }
     }
 
-    flush_code(instances, &mut code_run);
+    flush_code(instances, &mut code_run, code_nums.len());
     flush_quote(instances, &mut quote_run);
 
-    if !code_gutter_runs.is_empty() {
+    if !scratch.code_gutter_runs.is_empty() {
         let num_color = code_style.line_number_color_value().unwrap_or_else(|| {
             spec.rich_style().marker.unwrap_or_else(|| text_color.alpha(0.5))
         });
@@ -234,7 +589,8 @@ use super::{
         let num_style = crate::tok::TextStyle { family: crate::tok::Family::Mono, ..spec.style };
         let div_w = if tk == 1.0 { (1.0 * s).round().max(1.0) } else { (1.0 * s * tk).max(1.0 * tk) };
         let cull_pad = spec.style.line_px() * 2.0 * s * tk;
-        for (bg_top, bg_h, para_count, nums) in code_gutter_runs {
+        for run in &scratch.code_gutter_runs {
+            let (bg_top, bg_h, para_count) = (run.0, run.1, run.2);
             let digits = crate::text::code_digits_for_count(para_count);
             let geom = code_style.layout().line_geometry(spec.style.size, s, digits);
             if let Some(div_x_px) = geom.divider_x && div_color.a > 0.0 {
@@ -242,7 +598,7 @@ use super::{
                 let dx = if tk == 1.0 { dx.round() } else { dx };
                 instances.push(rect_inst([dx + glide[0], bg_top + glide[1], div_w, bg_h], dc, 0.0, clip, fade));
             }
-            for (baseline_y, num) in nums {
+            for &(baseline_y, num) in &scratch.code_nums[run.3.clone()] {
                 if baseline_y + glide[1] + cull_pad < clip[1] || baseline_y + glide[1] - cull_pad > clip[3] {
                     continue;
                 }
@@ -278,10 +634,10 @@ use super::{
         }
     }
 
-    if !markers.is_empty() {
+    if !scratch.markers.is_empty() {
         let marker_color = spec.rich_style().marker.unwrap_or_else(|| text_color.alpha(0.68));
         let mc = premul(marker_color, o, srgb);
-        for (indent_px, baseline_y, blk, num) in markers {
+        for &(indent_px, baseline_y, blk, num) in &scratch.markers {
             match blk {
                 Block::Bullet(lvl) => {
                     let d = if tk == 1.0 { (4.5 * s).round().max(3.0) } else { (4.5 * s * tk).max(3.0 * tk) };
@@ -326,6 +682,7 @@ use super::{
             }
         }
     }
+    });
 }
 
 /// Full-width line background fills and left bars ([`crate::El::line_fills`]) under glyphs.
@@ -377,3 +734,7 @@ use super::{
         }
     }
 }
+
+#[cfg(test)]
+#[path = "decorations_fast_tests.rs"]
+mod fast_tests;
