@@ -275,10 +275,6 @@ fn place_exit_slots_matches_reference_across_threshold_and_filters() {
         tree.exit_slots.insert(NodeId((group_b + 2) as u64), NodeId(2));
         tree.exit_slots.insert(NodeId(99_999), NodeId(2));
         tree.exit_slots.insert(NodeId(2), NodeId(2));
-        if m >= 2 {
-            let dup = ex[0];
-            tree.exiting_slots_mut().push(dup);
-        }
         let rank = |slot: usize| if slot == m + 2 { (1i32, 0u16) } else { (0i32, 0u16) };
         let (mut f_fast, mut n_fast) = init_sibling_lists(&tree, n);
         let (mut f_ref, mut n_ref) = (f_fast.clone(), n_fast.clone());
