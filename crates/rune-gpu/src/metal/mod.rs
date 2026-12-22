@@ -37,7 +37,7 @@ mod write_check;
 
 use rune_objc::foundation::{NSError, NSProcessInfo};
 use rune_objc::metal::{MTLDevice, MTLGPUFamily, copy_all_devices};
-use rune_objc::{AnyObject, BOOL, Class, Retained, Sel, from_objc_bool, msg_send};
+use rune_objc::{AnyObject, BOOL, Class, Retained, Sel, autoreleasepool, from_objc_bool, msg_send};
 
 pub use crate::surface_hdr::EdrMetadata;
 pub(crate) use device::{MetalDevice, Shared};
@@ -169,16 +169,18 @@ send_sync!(MetalAdapter);
 
 #[allow(unsafe_code)]
 fn devices() -> Vec<Obj<MTLDevice>> {
-    let arr = copy_all_devices();
-    let mut out = Vec::with_capacity(arr.len());
-    for i in 0..arr.len() {
-        let Some(ptr) = arr.get_raw(i) else { continue };
-        // SAFETY: `copy_all_devices` yields a `CFArray` of live `id<MTLDevice>` objects.
-        if let Some(dev) = unsafe { Retained::retain_raw(ptr.cast_mut().cast::<MTLDevice>()) } {
-            out.push(dev);
+    autoreleasepool(|| {
+        let arr = copy_all_devices();
+        let mut out = Vec::with_capacity(arr.len());
+        for i in 0..arr.len() {
+            let Some(ptr) = arr.get_raw(i) else { continue };
+            // SAFETY: `copy_all_devices` yields a `CFArray` of live `id<MTLDevice>` objects.
+            if let Some(dev) = unsafe { Retained::retain_raw(ptr.cast_mut().cast::<MTLDevice>()) } {
+                out.push(dev);
+            }
         }
-    }
-    out
+        out
+    })
 }
 
 fn prefers_cpu_for_device(device: &MTLDevice) -> bool {
@@ -189,41 +191,45 @@ fn prefers_cpu_for_device(device: &MTLDevice) -> bool {
     if major < crate::present_policy::MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR {
         return false;
     }
-    let is_apple_silicon = device.supports_family(MTLGPUFamily::Apple1);
-    if is_apple_silicon {
-        return false;
-    }
-    let name = device.name().to_string();
-    let has_metal3 = device.supports_family(MTLGPUFamily::Metal3);
-    crate::present_policy::should_prefer_cpu_for_macos_gpu(major, &name, is_apple_silicon, has_metal3)
+    autoreleasepool(|| {
+        let is_apple_silicon = device.supports_family(MTLGPUFamily::Apple1);
+        if is_apple_silicon {
+            return false;
+        }
+        let name = device.name().to_string();
+        let has_metal3 = device.supports_family(MTLGPUFamily::Metal3);
+        crate::present_policy::should_prefer_cpu_for_macos_gpu(major, &name, is_apple_silicon, has_metal3)
+    })
 }
 
 fn any_device_matching(mut pred: impl FnMut(&MTLDevice) -> bool) -> bool {
-    let all = devices();
-    if all.is_empty() {
-        rune_objc::metal::create_system_default_device().is_some_and(|d| pred(&d))
-    } else {
-        all.iter().any(|d| pred(d))
-    }
+    autoreleasepool(|| {
+        let all = devices();
+        if all.is_empty() {
+            rune_objc::metal::create_system_default_device().is_some_and(|d| pred(&d))
+        } else {
+            all.iter().any(|d| pred(d))
+        }
+    })
 }
 
 /// Whether at least one Metal device on this host supports `MTLSharedEvent`
 /// (required by Rune's native Metal submission pacing).
 #[doc(hidden)]
 pub fn has_shared_event_device() -> bool {
-    any_device_matching(|d| d.new_shared_event().is_some())
+    any_device_matching(|d| device::probe(d).has_shared_event)
 }
 
 /// Whether at least one Metal device on this host supports `MTLSharedEvent` and is not deferred
 /// to `CpuPainter` under `CpuFirst::Auto` (for example, Intel GPUs on `macOS >= 13`).
 #[doc(hidden)]
 pub fn has_auto_shared_event_device() -> bool {
-    any_device_matching(|d| !prefers_cpu_for_device(d) && d.new_shared_event().is_some())
+    any_device_matching(|d| !prefers_cpu_for_device(d) && device::probe(d).has_shared_event)
 }
 
 /// Candidate Metal devices in Rune's evaluation order (`MTLCopyAllDevices`).
 pub fn adapter_infos() -> Vec<crate::AdapterInfo> {
-    devices().iter().map(|device| info(device)).collect()
+    autoreleasepool(|| devices().iter().map(|device| info(device)).collect())
 }
 
 thread_local! {
@@ -281,15 +287,17 @@ fn preferred(
 }
 
 fn info(device: &MTLDevice) -> crate::types::AdapterInfo {
-    let kind = if device.has_unified_memory() {
-        crate::types::DeviceType::IntegratedGpu
-    } else {
-        crate::types::DeviceType::DiscreteGpu
-    };
-    let mut info = crate::types::AdapterInfo::new(kind, crate::types::Backend::Metal);
-    info.name = device.name().to_string();
-    info.driver = "rune metal".into();
-    info
+    autoreleasepool(|| {
+        let kind = if device.has_unified_memory() {
+            crate::types::DeviceType::IntegratedGpu
+        } else {
+            crate::types::DeviceType::DiscreteGpu
+        };
+        let mut info = crate::types::AdapterInfo::new(kind, crate::types::Backend::Metal);
+        info.name = device.name().to_string();
+        info.driver = "rune metal".into();
+        info
+    })
 }
 
 fn limits(
