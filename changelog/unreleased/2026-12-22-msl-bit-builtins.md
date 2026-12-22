@@ -1,0 +1,1 @@
+- Translate WGSL integer bit builtins (`countOneBits`, `reverseBits`, `countLeadingZeros`, `countTrailingZeros`, `firstLeadingBit`, `firstTrailingBit`, `extractBits`, and `insertBits`) to Metal intrinsics and guarded helpers in `rune-wgsl`'s MSL emitter.
