@@ -15,6 +15,7 @@ use rune_el::runtime::rect::intersect;
 use rune_motion::NodeId;
 use rune_paint::{MAX_SPATIAL_NODES, NO_CLIP, SPATIAL_FLAG_EXEMPT_FADE, SpatialNode, pack_clip_radii, pack_fade};
 
+mod fade;
 #[doc(hidden)] pub mod rigid;
 #[doc(hidden)] pub use rigid::{MAX_PROMOTED_RIGID, MAX_RIGID_TOTAL_CHILDREN, PromotedRigid, RIGID_PROMOTE_TTL, SpatialRigidChild, SpatialRigidScope, SpatialRigidState};
 use super::damage_emit::FrameDamageHints;
@@ -25,8 +26,8 @@ use crate::el::StickyEdge;
 use crate::runtime::frame::idle_paint::IdlePaintStamp;
 use crate::runtime::scroll::sticky;
 
-const OPEN_EDGE: f32 = 1e6 - 1.0;
-const MAX_FADE_CHAIN_DEPTH: u8 = 4;
+pub(super) const OPEN_EDGE: f32 = 1e6 - 1.0;
+pub(super) const MAX_FADE_CHAIN_DEPTH: u8 = 4;
 const SPILL_INITIAL_TTL: u16 = 60;
 const SPILL_MAX_TTL: u16 = 240;
 const PROMOTE_INITIAL_TTL: u16 = 60;
@@ -264,11 +265,11 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
     #[doc(hidden)] pub prev_had_spatial: bool, #[doc(hidden)] pub live_resize_x: bool,
     #[doc(hidden)] pub needs_retry: bool, #[doc(hidden)] pub retry_count: u8, prev_live_layout_gen: u64,
     #[doc(hidden)] pub pretagged: (u16, Range<usize>),
-    #[doc(hidden)] pub prev_nodes: Vec<SpatialNode>, #[doc(hidden)] pub scroll_bg_safe_mask: [u64; 4], clip_in_scroll_mask: [u64; 4],
+    #[doc(hidden)] pub prev_nodes: Vec<SpatialNode>, #[doc(hidden)] pub scroll_bg_safe_mask: [u64; 4], clip_in_scroll_mask: [u64; 4], chained_fade_mask: [u64; 4],
     #[doc(hidden)] pub prev_vp_size: Option<(u32, u32)>, #[doc(hidden)] pub last_damage_gen: u64,
     #[doc(hidden)] pub damage_hints: Option<FrameDamageHints>,
     #[doc(hidden)] pub pure_scroll_stamp: Option<SpatialPureScrollStamp>,
-    scratch: Vec<FlattenSlot>, content_hash: u64, has_non_identity: bool,
+    scratch: Vec<FlattenSlot>, fade_iso_rects: Vec<(u16, u32, [f32; 4])>, prev_fade_iso_rects: Vec<(u16, u32, [f32; 4])>, content_hash: u64, has_non_identity: bool, #[doc(hidden)] pub fade_iso_hit: bool,
     #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub fast_scroll_hits: u64,
     #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub full_builds: u64,
 }
@@ -277,7 +278,7 @@ impl SpatialTree {
     #[inline(always)] #[doc(hidden)] pub fn nodes(&self) -> &[SpatialNode] { if self.nodes.len() > 1 { &self.nodes } else { &[] } }
     /// Exact unsnapped cumulative offset (logical points, `-0.0` normalized) for logical `paint.drawn` reads.
     #[inline(always)] #[doc(hidden)] pub fn exact_offset_pt(&self, sid: u16) -> [f32; 2] { self.offsets_pt.get(usize::from(sid)).copied().unwrap_or([0.0, 0.0]) }
-    #[inline(always)] #[doc(hidden)] pub fn is_empty(&self) -> bool { self.nodes.is_empty() && self.offsets_pt.is_empty() && self.entries.is_empty() && self.active_stack.is_empty() && self.cur_node_sid.is_empty() && self.draw_chunks.is_empty() && self.live_rects.is_empty() && self.live_children.is_empty() && self.waiting_nodes.is_empty() && self.rigid.is_empty() }
+    #[inline(always)] #[doc(hidden)] pub fn is_empty(&self) -> bool { self.nodes.is_empty() && self.offsets_pt.is_empty() && self.entries.is_empty() && self.active_stack.is_empty() && self.cur_node_sid.is_empty() && self.draw_chunks.is_empty() && self.live_rects.is_empty() && self.live_children.is_empty() && self.waiting_nodes.is_empty() && self.fade_iso_rects.is_empty() && self.rigid.is_empty() }
     #[inline(always)] #[doc(hidden)] pub fn draw_chunks(&self) -> &[DrawChunk] { if self.nodes.len() > 1 { &self.draw_chunks } else { &[] } }
     #[inline(always)] #[doc(hidden)] pub fn is_chunks_valid_for(&self, stamp: (u64, u64, u64, usize)) -> bool { self.nodes.len() > 1 && !self.draw_chunks.is_empty() && self.draw_chunks_stamp == stamp }
     #[inline(always)] #[doc(hidden)] pub fn clear_draw_chunks(&mut self, clear_prev: bool) { self.draw_chunks.clear(); self.draw_chunks_stamp = (0, 0, 0, 0); self.has_layer_effects_in_chunks = false; self.scroll_bg_safe_mask = [0; 4]; self.damage_hints = None; if clear_prev { self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); self.prev_draw_chunks_stamp = (0, 0, 0, 0); } }
@@ -313,8 +314,12 @@ impl SpatialTree {
     #[inline(always)] #[doc(hidden)] pub fn has_soft_fade(&self, sid: u16) -> bool { self.entries.get(usize::from(sid)).is_some_and(|e| e.has_soft_fade) }
     #[inline(always)] #[doc(hidden)] pub fn mark_clip_in_scroll(&mut self, sid: u16) { let s = usize::from(sid); if s < MAX_SPATIAL_NODES { self.clip_in_scroll_mask[s / 64] |= 1u64 << (s % 64); } }
     #[inline(always)] #[doc(hidden)] pub fn has_clip_in_scroll(&self, sid: u16) -> bool { let s = usize::from(sid); s < MAX_SPATIAL_NODES && ((self.clip_in_scroll_mask[s / 64] >> (s % 64)) & 1) != 0 }
-    #[inline] #[doc(hidden)] pub fn soft_fade_edge_mask(&self, mut sid: u16) -> u8 { let mut m = 0u8; while sid != 0 { let Some(e) = self.entries.get(usize::from(sid)) else { break; }; if e.is_scroll() { m |= fade_edge_mask(e.fade.0) | fade_edge_mask(e.outer_fade.0) | if e.has_edge_fade { u8::from(e.scroll_axes[0]) * 5 | u8::from(e.scroll_axes[1]) * 10 } else { 0 }; } if e.parent >= sid { break; } sid = e.parent; } m }
-    #[inline] #[doc(hidden)] pub fn can_chain_soft_fade(&self, parent_sid: u16, own_mask: u8, has_round: bool) -> bool { let Some(p) = self.entries.get(usize::from(parent_sid)) else { return false; }; let next = if parent_sid == 0 { 1 } else if p.has_potential_fade || has_round { p.max_chain_depth.saturating_add(1) } else { p.max_chain_depth }; next <= MAX_FADE_CHAIN_DEPTH && (self.soft_fade_edge_mask(parent_sid) & own_mask) == 0 }
+    #[inline(always)] #[doc(hidden)] pub fn mark_chained_fade(&mut self, sid: u16) { let s = usize::from(sid); if s < MAX_SPATIAL_NODES { self.chained_fade_mask[s / 64] |= 1u64 << (s % 64); } }
+    #[inline(always)] #[doc(hidden)] pub fn has_chained_fade(&self, sid: u16) -> bool { let s = usize::from(sid); s < MAX_SPATIAL_NODES && ((self.chained_fade_mask[s / 64] >> (s % 64)) & 1) != 0 }
+    #[inline(always)] #[doc(hidden)] pub fn record_fade_iso_rect(&mut self, sid: u16, node_idx: u32, rect: [f32; 4]) { if self.fade_iso_rects.last().is_none_or(|&(s, idx, _)| s != sid || idx != node_idx) { self.fade_iso_rects.push((sid, node_idx, rect)); } }
+    #[inline] #[doc(hidden)] pub fn has_dup_aa_frac_clip(&self, sid: u16) -> bool { fade::has_dup_aa_frac_clip(&self.nodes, usize::from(sid)) }
+    #[inline] #[doc(hidden)] pub fn soft_fade_edge_mask(&self, sid: u16) -> u8 { fade::soft_fade_edge_mask(&self.entries, sid) }
+    #[inline] #[doc(hidden)] pub fn can_chain_soft_fade(&self, parent_sid: u16, own_mask: u8, has_round: bool) -> bool { fade::can_chain_soft_fade(&self.entries, parent_sid, own_mask, has_round) }
     #[inline(always)] #[doc(hidden)] pub fn prev_sid_of(&self, o: usize) -> u16 { self.prev_node_sid.get(o).copied().unwrap_or(0) }
     #[inline(always)] #[doc(hidden)] pub fn cur_sid_of(&self, i: usize) -> u16 { self.cur_node_sid.get(i).copied().unwrap_or(0) }
     /// Whether spatial scope topology, flattened offsets/clips, or per-node `spatial_id`
@@ -346,27 +351,7 @@ impl SpatialTree {
     }
     /// Returns `(node_offset, win_clip, fade, win_fade_origin)` when active scope `sid` owns or
     /// inherits a non-zero soft fade (walking through sticky/nested ancestors).
-    #[inline] #[doc(hidden)] pub fn active_fade_window(&self, sid: u16) -> Option<([f32; 2], [f32; 4], [f32; 4], [f32; 4])> {
-        let (s_idx, mut chain, mut n) = (usize::from(sid), [0u16; MAX_FADE_CHAIN_DEPTH as usize], 0usize);
-        let cur_node = self.nodes.get(s_idx)?;
-        let (mut cur, mut win_clip) = (s_idx, cur_node.clip);
-        while cur != 0 {
-            let e = self.entries.get(cur)?;
-            win_clip = intersect(win_clip, self.nodes.get(cur)?.clip);
-            if e.is_scroll() && has_nonzero_fade(e.fade.0) && n < chain.len() { chain[n] = cur as u16; n += 1; }
-            let next = usize::from(e.parent);
-            if next >= cur { break; }
-            cur = next;
-        }
-        if n == 0 { return None; }
-        let first = self.entries[usize::from(chain[n - 1])];
-        let (mut fade, mut origin) = (first.fade.0, translate_clip(first.fade.1, self.nodes.get(usize::from(first.parent)).map_or([0.0; 2], |p| p.offset)));
-        for &idx in chain[..n - 1].iter().rev() {
-            let e = self.entries[usize::from(idx)];
-            super::soft_edges::inherit_fade(&mut fade, &mut origin, win_clip, translate_clip(e.fade.1, self.nodes.get(usize::from(e.parent)).map_or([0.0; 2], |p| p.offset)), e.fade.0);
-        }
-        Some((cur_node.offset, win_clip, fade, origin))
-    }
+    #[inline] #[doc(hidden)] pub fn active_fade_window(&self, sid: u16) -> Option<([f32; 2], [f32; 4], [f32; 4], [f32; 4])> { fade::active_fade_window(&self.entries, &self.nodes, sid) }
     #[inline] #[doc(hidden)] pub fn scroll_scope_owned_by(&self, i: usize) -> u16 {
         self.entries.iter().enumerate().skip(1).find_map(|(sid, e)| (e.is_scroll() && e.node_idx == i).then_some(sid as u16)).unwrap_or(0)
     }
@@ -406,6 +391,7 @@ impl SpatialTree {
         let copy_len = len.min(self.prev_node_sid.len().saturating_sub(o));
         if copy_len > 0 { self.cur_node_sid[i..i + copy_len].copy_from_slice(&self.prev_node_sid[o..o + copy_len]); }
         if copy_len < len { self.cur_node_sid[i + copy_len..end].fill(0); }
+        if !self.prev_fade_iso_rects.is_empty() { let s = self.cur_sid(); fade::copy_kept_iso_rects(&self.prev_fade_iso_rects, &mut self.fade_iso_rects, i, o, len, s); }
     }
 
     /// Whether `PaintKeep` may reuse old node `o` at `node_idx` under the current spatial scope
@@ -456,8 +442,8 @@ impl SpatialTree {
                         populated_local_rect: e.populated_local_rect, cull_local_rect: e.cull_local_rect, offset, offset_pt, clip,
                     }
                 }));
-                swap(&mut self.prev_node_sid, &mut self.cur_node_sid);
-            } else { self.prev_node_sid.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); self.prev_vp_size = None; self.last_damage_gen = 0; }
+                swap(&mut self.prev_node_sid, &mut self.cur_node_sid); swap(&mut self.prev_fade_iso_rects, &mut self.fade_iso_rects);
+            } else { self.prev_node_sid.clear(); self.prev_fade_iso_rects.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear(); self.prev_vp_size = None; self.last_damage_gen = 0; }
             self.rigid.begin_frame_swap(self.prev_had_spatial, self.has_layer_effects_in_chunks);
             if self.spilled_gen != nodes_gen {
                 self.spilled_gen = nodes_gen;
@@ -478,7 +464,7 @@ impl SpatialTree {
         self.clear_draw_chunks(false);
         self.prev_draw_chunks_stamp = prev_chunks_stamp;
         (self.frame_vp, self.frame_enabled, self.needs_retry, self.pure_scroll_stamp, self.content_hash, self.has_non_identity) = (vp, allow, false, None, 0, false);
-        self.pretagged = (0, 0..0); self.clip_in_scroll_mask = [0; 4];
+        self.pretagged = (0, 0..0); self.clip_in_scroll_mask = [0; 4]; self.chained_fade_mask = [0; 4]; self.fade_iso_rects.clear(); self.fade_iso_hit = false;
     }
 
     /// Records scrollport `id` as spilled (doubling its cooldown on immediate re-spill after a
@@ -523,7 +509,7 @@ impl SpatialTree {
 
     #[doc(hidden)] pub fn clear(&mut self) {
         self.begin_pass(true, [0.0; 4], self.spilled_gen, false);
-        self.prev_scopes.clear(); self.prev_nodes.clear(); self.prev_node_sid.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear();
+        self.prev_scopes.clear(); self.prev_nodes.clear(); self.prev_node_sid.clear(); self.prev_fade_iso_rects.clear(); self.prev_draw_chunks.clear(); self.prev_draw_chunks_scratch.clear();
         self.promoted_live_rects.clear(); self.rigid.clear();
         self.prev_had_spatial = false; self.live_resize_x = false; self.retry_count = 0; self.prev_vp_size = None; self.last_damage_gen = 0; self.damage_hints = None;
     }
@@ -646,15 +632,17 @@ impl SpatialTree {
                 vw[0] - off[0] < pop[0] || vw[1] - off[1] < pop[1]
                     || vw[2] - off[0] > pop[2] || vw[3] - off[1] > pop[3]
             };
-            let clip_shifted = self.has_clip_in_scroll(sid as u16) && {
+            let sid_u16 = sid as u16;
+            let clip_shifted = self.has_clip_in_scroll(sid_u16) && {
                 let pi = usize::from(e.parent).min(sid - 1);
                 let (pp, pc, cp, cc) = (saved[pi].0.offset, self.nodes[pi].offset, saved[sid].0.offset, self.nodes[sid].offset);
                 (e.scroll_axes[0] && (cc[0] - pc[0]).to_bits() != (cp[0] - pp[0]).to_bits()) || (e.scroll_axes[1] && (cc[1] - pc[1]).to_bits() != (cp[1] - pp[1]).to_bits())
             };
-            if shadow_changed || outside || clip_shifted {
-                for k in 1..=sid {
-                    (self.nodes[k], self.offsets_pt[k], self.entries[k].offset_pt) = saved[k];
-                }
+            let fade_iso = fade::iso_rect_enters_fade(&self.entries, &self.nodes, &self.fade_iso_rects, sid_u16);
+            let frac_aa = self.has_chained_fade(sid_u16) && fade::has_dup_aa_frac_clip(&self.nodes, sid);
+            if shadow_changed || outside || clip_shifted || fade_iso || frac_aa {
+                for k in 1..=sid { (self.nodes[k], self.offsets_pt[k], self.entries[k].offset_pt) = saved[k]; }
+                if fade_iso { self.fade_iso_hit = true; }
                 self.pure_scroll_stamp = None;
                 return false;
             }
@@ -728,7 +716,7 @@ impl SpatialTree {
         vb(&self.nodes) + vb(&self.offsets_pt) + vb(&self.entries) + vb(&self.active_stack) + vb(&self.prev_scopes)
             + vb(&self.prev_node_sid) + vb(&self.cur_node_sid) + vb(&self.spilled_nodes) + vb(&self.scratch)
             + vb(&self.draw_chunks) + vb(&self.prev_draw_chunks) + vb(&self.prev_draw_chunks_scratch) + vb(&self.prev_nodes)
-            + vb(&self.promoted_live_rects) + vb(&self.live_rects) + vb(&self.live_children) + vb(&self.waiting_nodes) + self.rigid.heap_bytes()
+            + vb(&self.promoted_live_rects) + vb(&self.live_rects) + vb(&self.live_children) + vb(&self.waiting_nodes) + vb(&self.fade_iso_rects) + vb(&self.prev_fade_iso_rects) + self.rigid.heap_bytes()
     }
 
     /// Trims transient scratch buffers on rest while keeping live `nodes` / `entries` intact.
@@ -740,9 +728,9 @@ impl SpatialTree {
         }
         (self.active_stack, self.scratch) = (Vec::new(), Vec::new());
         if idle_rest {
-            let had_side = !self.live_rects.is_empty() || !self.waiting_nodes.is_empty() || self.has_live_rect_entry() || self.rigid.has_any_side() || self.has_rigid_entry();
+            let had_side = !self.live_rects.is_empty() || !self.waiting_nodes.is_empty() || !self.fade_iso_rects.is_empty() || self.has_live_rect_entry() || self.rigid.has_any_side() || self.has_rigid_entry();
             (self.prev_scopes, self.prev_node_sid, self.prev_nodes) = (Vec::new(), Vec::new(), Vec::new());
-            (self.live_rects, self.live_children, self.waiting_nodes) = (Vec::new(), Vec::new(), Vec::new());
+            (self.live_rects, self.live_children, self.waiting_nodes) = (Vec::new(), Vec::new(), Vec::new()); (self.fade_iso_rects, self.prev_fade_iso_rects) = (Vec::new(), Vec::new());
             self.waiting_wake_at = None;
             if had_side { self.pure_scroll_stamp = None; }
             (self.prev_vp_size, self.last_damage_gen, self.damage_hints) = (None, 0, None);
@@ -756,7 +744,7 @@ impl SpatialTree {
             shrink_live_vec(&mut self.prev_scopes, 8, false); shrink_live_vec(&mut self.prev_node_sid, 64, false);
             shrink_live_vec(&mut self.cur_node_sid, 64, false);
             shrink_live_vec(&mut self.live_rects, 8, false); shrink_live_vec(&mut self.live_children, 8, false);
-            shrink_live_vec(&mut self.waiting_nodes, 8, false); shrink_live_vec(&mut self.promoted_live_rects, 8, false); self.rigid.rest(false);
+            shrink_live_vec(&mut self.waiting_nodes, 8, false); shrink_live_vec(&mut self.promoted_live_rects, 8, false); shrink_live_vec(&mut self.fade_iso_rects, 8, false); shrink_live_vec(&mut self.prev_fade_iso_rects, 8, false); self.rigid.rest(false);
             shrink_live_vec(&mut self.draw_chunks, 8, false); shrink_live_vec(&mut self.prev_draw_chunks, 8, false); shrink_live_vec(&mut self.prev_draw_chunks_scratch, 8, false); shrink_live_vec(&mut self.prev_nodes, 8, false);
         }
     }

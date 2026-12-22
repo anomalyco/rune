@@ -715,6 +715,36 @@ pub(super) fn allow_clip_in_scroll_cold(rt: &mut RuntimeCore, i: usize, cur_sid:
     true
 }
 
+/// Validates a nested `Scroll` scope opened under a faded ancestor: rejects duplicate-AA
+/// fractional clip overlap, marks `sid` in `chained_fade_mask`, and tracks `i` if it needs
+/// group isolation upon scrolling into an active soft-fade band.
+#[cold] #[inline(never)]
+pub(super) fn register_chained_fade_scope_cold(rt: &mut RuntimeCore, i: usize, parent_sid: u16, sid: u16, r: [f32; 4], group: f32) -> bool {
+    if rt.paint.spatial.has_dup_aa_frac_clip(sid) { return false; }
+    rt.paint.spatial.mark_chained_fade(sid);
+    note_chained_fade_node(rt, i, parent_sid, r, group);
+    true
+}
+
+/// Records descendant `i` inside a chained faded scope `cur_sid` when it would require
+/// `check_soft_fade_isolate_cold` upon entering a soft-fade band during pure scroll.
+#[cold] #[inline(never)]
+pub(super) fn note_chained_fade_desc_cold(rt: &mut RuntimeCore, i: usize, cur_sid: u16) {
+    let group = rt.tree.node(i).parent().map_or(0.0, |p| rt.paint.inh_mod_of(&rt.paint.inh_scratch[p]).group);
+    let [dx, dy, dw, dh] = rt.paint.drawn[i];
+    let s = rt.env.scale;
+    note_chained_fade_node(rt, i, cur_sid, [dx * s - 1.0, dy * s - 1.0, (dx + dw) * s + 1.0, (dy + dh) * s + 1.0], group);
+}
+
+fn note_chained_fade_node(rt: &mut RuntimeCore, i: usize, target_sid: u16, r: [f32; 4], group: f32) {
+    let n = rt.tree.node(i);
+    let trunc = n.text().is_some_and(|t| t.truncate_fade);
+    let paints = if trunc { 0 } else { rt.live_own_paints(i, group) + usize::from(n.vis.shadows.is_empty() && rt.motion.has_retreating_shadows(n.id)) };
+    if trunc || paints >= 2 || (paints == 1 && crate::runtime::paint::helpers::tree_has_any_child(&rt.tree, &rt.scene, i, None)) {
+        rt.paint.spatial.record_fade_iso_rect(target_sid, i as u32, r);
+    }
+}
+
 #[cold] #[inline(never)]
 pub(super) fn should_retry_paint_frame_cold(rt: &mut RuntimeCore, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>) -> bool {
     rt.paint.spatial.needs_retry && rt.abort_spatial_pass_for_retry(layers, active_cache)

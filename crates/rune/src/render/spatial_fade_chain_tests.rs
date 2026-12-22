@@ -461,3 +461,170 @@ fn emit_pure_scroll_damage_comoving_and_rejection_cases() {
     sp_sib.nodes[4].clip = [0.0, 0.0, 24.0, 20.0];
     assert!(emit_pure_scroll_damage(&prev_sib, &sp_sib, stamp, 2, vp).0.scroll_blit.is_none());
 }
+
+#[test]
+fn chained_scroll_with_fill_and_child_isolates_on_entering_outer_fade() {
+    fn inner_fill_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("outer")
+            .size(200.0, 200.0)
+            .fill(rgb(0.0, 0.0, 0.0))
+            .scroll(ScrollSpec::default())
+            .clip_fade(0.0, 20.0, 0.0, 20.0)
+            .child(el().size(200.0, 40.0).shrink_by(0.0).fill(rgb(0.0, 0.0, 0.0)))
+            .child(
+                row()
+                    .key("inner")
+                    .size(160.0, 80.0)
+                    .shrink_by(0.0)
+                    .fill(rgb(1.0, 1.0, 1.0))
+                    .scroll_x()
+                    .scroll_edge_fade(16.0)
+                    .children((0..8).map(|_| el().size(40.0, 80.0).shrink_by(0.0).fill(rgb(1.0, 1.0, 1.0)))),
+            )
+            .child(el().size(200.0, 300.0).shrink_by(0.0).fill(rgb(0.0, 0.0, 0.0)))
+    }
+    let init = |view: fn(&(), &mut Cx<()>) -> El, enabled: bool| {
+        with_spatial_nodes_enabled(enabled, || {
+            let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+            rt.set_srgb_blend(true);
+            rt.core_mut().reduced_motion = true;
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt
+        })
+    };
+    let mut off = init(inner_fill_view, false);
+    let mut on = init(inner_fill_view, true);
+    assert_eq!(on.spatial_nodes().len(), 3, "outside outer fade at y=40..120 must chain");
+    assert_eq!((on.spatial_nodes()[2].meta >> 8) & 0xFF, 1);
+
+    // Stay outside outer 20 px fade (y=30..110): remains on pure scroll.
+    let hits0 = on.core().paint.spatial.fast_scroll_hits;
+    with_spatial_nodes_enabled(false, || { set_scroll(&mut off, "outer", None, Some(10.0)); let _ = off.build(); });
+    with_spatial_nodes_enabled(true, || { set_scroll(&mut on, "outer", None, Some(10.0)); let _ = on.build(); });
+    assert!(on.core().paint.spatial.fast_scroll_hits > hits0);
+    assert!(max_channel_diff(&render_cpu(&off, 200, 200), &render_cpu(&on, 200, 200)) <= 1);
+
+    // Enter outer top 20 px fade (y=10..90): must exit pure scroll, spill, and isolate (~54%, not ~79%).
+    with_spatial_nodes_enabled(false, || { set_scroll(&mut off, "outer", None, Some(30.0)); let _ = off.build(); });
+    with_spatial_nodes_enabled(true, || { set_scroll(&mut on, "outer", None, Some(30.0)); let _ = on.build(); });
+    assert!(on.spatial_nodes().is_empty(), "inner fill + children entering outer fade must spill to isolate");
+    let ref_px = render_cpu(&off, 200, 200);
+    let got_px = render_cpu(&on, 200, 200);
+    assert_eq!(max_channel_diff(&ref_px, &got_px), 0, "must match flat isolated blend");
+    let sample_r = got_px[(10 * 200 + 20) * 4];
+    assert!(sample_r >= 110 && sample_r <= 155, "expected ~50% isolated coverage (not ~75%), got {sample_r}");
+
+    // Descendant card with opaque fill + child inside an unpainted chained inner scrollport.
+    fn desc_fill_view(_: &(), _: &mut Cx<()>) -> El {
+        let card = col()
+            .size(80.0, 40.0)
+            .shrink_by(0.0)
+            .fill(rgb(1.0, 1.0, 1.0))
+            .child(el().size(80.0, 40.0).fill(rgb(1.0, 1.0, 1.0)));
+        col()
+            .key("outer")
+            .size(200.0, 200.0)
+            .fill(rgb(0.0, 0.0, 0.0))
+            .scroll(ScrollSpec::default())
+            .clip_fade(0.0, 20.0, 0.0, 20.0)
+            .child(el().size(200.0, 40.0).shrink_by(0.0).fill(rgb(0.0, 0.0, 0.0)))
+            .child(
+                row()
+                    .key("inner")
+                    .size(160.0, 80.0)
+                    .shrink_by(0.0)
+                    .scroll_x()
+                    .scroll_edge_fade(16.0)
+                    .child(card)
+                    .child(el().size(320.0, 80.0).shrink_by(0.0).fill(rgb(0.0, 0.0, 0.0))),
+            )
+            .child(el().size(200.0, 300.0).shrink_by(0.0).fill(rgb(0.0, 0.0, 0.0)))
+    }
+    let mut off_d = init(desc_fill_view, false);
+    let mut on_d = init(desc_fill_view, true);
+    assert_eq!(on_d.spatial_nodes().len(), 3, "card clear of both fades must chain initially");
+    with_spatial_nodes_enabled(false, || { set_scroll(&mut off_d, "outer", None, Some(30.0)); let _ = off_d.build(); });
+    with_spatial_nodes_enabled(true, || { set_scroll(&mut on_d, "outer", None, Some(30.0)); let _ = on_d.build(); });
+    assert!(on_d.spatial_nodes().is_empty(), "descendant fill + child entering outer fade must spill");
+    assert_eq!(max_channel_diff(&render_cpu(&off_d, 200, 200), &render_cpu(&on_d, 200, 200)), 0);
+}
+
+#[test]
+fn chained_scroll_fractional_shared_edge_spills_without_double_aa() {
+    // 7.0 pt at 1.5x scale places the shared left hard edge at exact 10.5 device px.
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        el().size(200.0, 200.0)
+            .pixel_snap(false)
+            .fill(rgb(0.0, 0.0, 0.0))
+            .child(
+                col()
+                    .key("outer")
+                    .absolute(7.0, 0.0)
+                    .size(160.0, 200.0)
+                    .pixel_snap(false)
+                    .scroll(ScrollSpec::default())
+                    .clip_fade(0.0, 20.0, 0.0, 20.0)
+                    .child(el().size(160.0, 40.0).shrink_by(0.0).pixel_snap(false).fill(rgb(0.0, 0.0, 0.0)))
+                    .child(
+                        row()
+                            .key("inner")
+                            .size(140.0, 80.0)
+                            .shrink_by(0.0)
+                            .pixel_snap(false)
+                            .scroll_x()
+                            .clip_fade(0.0, 0.0, 16.0, 0.0)
+                            .children((0..8).map(|_| el().size(40.0, 80.0).shrink_by(0.0).pixel_snap(false).fill(rgb(1.0, 1.0, 1.0)))),
+                    )
+                    .child(el().size(160.0, 240.0).shrink_by(0.0).pixel_snap(false).fill(rgb(0.0, 0.0, 0.0))),
+            )
+    }
+    let init = |enabled: bool| {
+        with_spatial_nodes_enabled(enabled, || {
+            let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.5));
+            rt.set_srgb_blend(true);
+            rt.core_mut().reduced_motion = true;
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            // Shift white children past x=10.5 px so SDF coverage is 1.0 and only the clip attenuates.
+            set_scroll(&mut rt, "inner", Some(8.0), None);
+            let _ = rt.build();
+            rt
+        })
+    };
+    let off = init(false);
+    let on = init(true);
+    assert!(on.spatial_nodes().is_empty(), "shared fractional hard edge at x=10.5 px must spill");
+    let ref_px = render_cpu(&off, 300, 300);
+    let got_px = render_cpu(&on, 300, 300);
+    assert_eq!(max_channel_diff(&ref_px, &got_px), 0, "fractional edge must match flat coverage");
+    let edge_r = got_px[(100 * 300 + 10) * 4];
+    assert!(edge_r >= 115 && edge_r <= 140, "expected ~50% edge AA (not ~25%), got {edge_r}");
+
+    // Unit-check `has_dup_aa_frac_clip` boundaries directly.
+    let check_pair = |parent_clip: [f32; 4], parent_fade: [f32; 4], child_clip: [f32; 4], child_fade: [f32; 4], child_round: bool| {
+        let mut sp = SpatialTree::default();
+        sp.begin_pass(false, [0.0, 0.0, 200.0, 200.0], 1, true);
+        let s1 = sp.push_entry(SpatialEntry {
+            parent: 0, node_id: NodeId(1), kind: SpatialKind::Scroll,
+            local_clip_px: parent_clip, fade: (parent_fade, parent_clip), ..SpatialEntry::IDENTITY
+        }, 1.0).unwrap();
+        let s2 = sp.push_entry(SpatialEntry {
+            parent: s1, node_id: NodeId(2), kind: SpatialKind::Scroll,
+            local_clip_px: child_clip, fade: (child_fade, child_clip),
+            round_clip: child_round.then_some((child_clip, [6.0; 4])), ..SpatialEntry::IDENTITY
+        }, 1.0).unwrap();
+        sp.has_dup_aa_frac_clip(s2)
+    };
+    let z = [0.0; 4];
+    let vfade = [0.0, 20.0, 0.0, 20.0];
+    let hfade = [0.0, 0.0, 16.0, 0.0];
+    assert!(check_pair([10.5, 0.0, 200.0, 200.0], vfade, [10.5, 40.0, 180.0, 120.0], hfade, false));
+    assert!(check_pair([10.5, 0.0, 200.0, 200.0], vfade, [10.25, 40.0, 180.0, 120.0], hfade, false));
+    assert!(!check_pair([10.25, 0.0, 200.0, 200.0], vfade, [11.5, 40.0, 180.0, 120.0], hfade, false));
+    assert!(!check_pair([10.0, 0.0, 200.0, 200.0], vfade, [10.0, 40.0, 180.0, 120.0], hfade, false));
+    assert!(check_pair([0.0, 0.0, 200.0, 200.0], vfade, [10.0, 10.5, 180.0, 120.0], hfade, false));
+    assert!(!check_pair([0.0, 0.0, 200.0, 200.0], vfade, [10.0, 50.5, 180.0, 120.0], hfade, false));
+    assert!(check_pair([10.5, 0.0, 200.0, 200.0], vfade, [20.0, 40.0, 180.0, 120.0], z, true));
+}

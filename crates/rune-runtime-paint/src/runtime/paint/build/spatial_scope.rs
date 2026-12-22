@@ -237,7 +237,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             #[cfg(debug_assertions)] { let want = pack_kind_spatial(Kind::Glyph, cur_sid).to_bits(); for inst in &self.instances[range.clone()] { debug_assert!(inst.params[1].to_bits() == want && inst.spatial_id() == cur_sid && inst.kind() == Some(Kind::Glyph), "pretagged glyph mismatch: params[1]={:#x} want={want:#x}", inst.params[1].to_bits()); } }
             tag_instance_slice(&mut self.instances[first_instance..range.start], cur_sid) && tag_instance_slice(&mut self.instances[range.end..len], cur_sid)
         } else { tag_instance_slice(&mut self.instances[first_instance..len], cur_sid) };
-        if !ok { self.spill_active_spatial(); }
+        if !ok { self.spill_active_spatial(); } else if self.paint.spatial.has_chained_fade(cur_sid) { super::cold::note_chained_fade_desc_cold(self, i, cur_sid); }
     }
 
     #[cold]
@@ -258,10 +258,8 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let has_edge_fade = n.scroll_edges.fade > 0.0;
         let own_soft = has_nonzero_fade(*a.fade) || has_edge_fade;
         let own_mask = spatial::fade_edge_mask(*a.fade) | if has_edge_fade { u8::from(n.scroll_axes.x()) * 5 | u8::from(n.scroll.is_some() && n.scroll_axes.y()) * 10 } else { 0 };
-        if parent_sid != 0 && self.paint.spatial.has_soft_fade(parent_sid) && own_soft && !self.paint.spatial.can_chain_soft_fade(parent_sid, own_mask, a.rounded.is_some()) {
-            self.spill_active_spatial();
-            return false;
-        }
+        let chained_anc = parent_sid != 0 && self.paint.spatial.has_soft_fade(parent_sid);
+        if chained_anc && own_soft && !self.paint.spatial.can_chain_soft_fade(parent_sid, own_mask, a.rounded.is_some()) { self.spill_active_spatial(); return false; }
         if !self.paint.spatial.can_push() || self.paint.spatial.is_spilled(id)
             || a.in_cache || a.open_cache || a.skip_paint || a.is_flight || a.raised
             || n.above.is_some() || (a.sc - 1.0).abs() > 1e-5 || a.anchor != a.anchor_to
@@ -306,6 +304,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             opacity: 1.0, flags: 0, sticky: None, ..SpatialEntry::IDENTITY
         };
         let Some(sid) = self.paint.spatial.push_entry(entry, a.s) else { return false; };
+        if chained_anc { let g = self.paint.inh_mod_of(a.pinh).group; if !super::cold::register_chained_fade_scope_cold(self, a.i, parent_sid, sid, a.r, g) { self.spill_active_spatial(); return false; } }
         self.paint.spatial.active_stack.push((a.i, sid));
         (*a.dx, *a.dy, *a.next_rigid) = a.pre_offset;
         (nc.in_scroll, nc.scroll_dy_err, nc.scroll_rigid_err) = (pc_orig.in_scroll, pc_orig.scroll_dy_err, pc_orig.scroll_rigid_err);
@@ -534,12 +533,11 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
                     (e.offset_pt, e.rigid_corr_px, e.fade) = (off, corr, fade);
                 }
             }
-            for (lr, &dpx) in sp.live_rects.iter_mut().zip(&prev_live_deltas).take(live_len) {
-                lr.delta_px = dpx;
-            }
-            let n = prev_damage_nodes.len().min(sp.nodes.len());
+            for (lr, &dpx) in sp.live_rects.iter_mut().zip(&prev_live_deltas).take(live_len) { lr.delta_px = dpx; }
+            let (n, fade_iso_hit) = (prev_damage_nodes.len().min(sp.nodes.len()), std::mem::take(&mut sp.fade_iso_hit));
             sp.nodes[..n].copy_from_slice(&prev_damage_nodes[..n]);
             sp.prev_nodes = prev_damage_nodes;
+            if fade_iso_hit { self.paint.keep.or_insert().off_once = true; }
             return false;
         }
         if let Some((ime_sid, prev_off)) = ime_prev
