@@ -165,6 +165,34 @@ impl AxisWeights {
     ) {
         horiz::horiz_opaque_indexed(row, bit_depth, lin_pal, self, horiz);
     }
+
+    /// Horizontal fixed-point linear-premultiplied filter for one opaque sRGB RGB8 row written
+    /// into an RGBA accumulator (`alpha = 255`), matching `horiz_rgba` on expanded `[r, g, b, 255]`.
+    #[cfg(any(
+        test,
+        feature = "png",
+        all(
+            not(all(target_arch = "wasm32", target_os = "unknown")),
+            any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+        )
+    ))]
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn horiz_rgb_into_rgba(&self, row: &[[u8; 3]], horiz: &mut [[u32; 4]]) {
+        horiz::horiz_rgb_into_rgba(row, self, horiz);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn from_rows_for_test(rows: &[(u32, &[u32])]) -> Self {
+        let mut spans = Vec::with_capacity(rows.len());
+        let mut weights = Vec::new();
+        for &(start, ws) in rows {
+            spans.push(AxisSpan { start, offset: weights.len() as u32, len: ws.len() as u32 });
+            weights.extend_from_slice(ws);
+        }
+        Self { spans, weights }
+    }
 }
 
 /// Accumulates one horizontally filtered opaque row into the vertical `u64` row accumulator.
@@ -213,8 +241,29 @@ pub(crate) fn emit_rgba_row(vert: &[[u64; 4]], out: &mut Vec<u8>) {
     let srgb = &*SRGB;
     const ALPHA_SHIFT: u32 = WEIGHT_BITS * 2;
     const ALPHA_HALF: u64 = 1u64 << (ALPHA_SHIFT - 1);
+    const FULL_VA: u64 = 255u64 << ALPHA_SHIFT;
+    const FULL_RGB_SHIFT: u32 = ALPHA_SHIFT - 17;
+    const FULL_BIAS: u64 = 255u64 << (FULL_RGB_SHIFT - 1);
+    const FULL_MAX_RGB: u64 = (65535u64 * 255) << FULL_RGB_SHIFT;
+    // When every contributing tap has alpha == 255, va = 255 * 2^48 and half = 255 * 2^47;
+    // cancelling 2^17 reduces floor(((c << 17) + half) / va) to ((c + 255 * 2^30) >> 31) / 255.
+    // Clamping at FULL_MAX_RGB (65535 * 255 * 2^31 < 2^55, the exact accumulator bound) avoids u64
+    // overflow on synthetic inputs and keeps the shifted dividend <= 16,711,552 < u32::MAX.
+    let unpremul_opaque = |c: u64| {
+        let q = ((c.min(FULL_MAX_RGB) + FULL_BIAS) >> FULL_RGB_SHIFT) as u32;
+        (q / 255) as u16
+    };
     for v in vert {
         let va = v[3];
+        if va == FULL_VA {
+            out.extend_from_slice(&[
+                srgb.encode_u16_opaque(unpremul_opaque(v[0])),
+                srgb.encode_u16_opaque(unpremul_opaque(v[1])),
+                srgb.encode_u16_opaque(unpremul_opaque(v[2])),
+                255,
+            ]);
+            continue;
+        }
         let a = ((va + ALPHA_HALF) >> ALPHA_SHIFT).min(255) as u8;
         if a == 0 || va == 0 {
             out.extend_from_slice(&[0, 0, 0, 0]);
@@ -667,7 +716,12 @@ fn downsample_area_mode_alive<P: SourcePixel, const PREMUL: bool>(
     let is_opaque = if P::OPAQUE {
         true
     } else {
-        scan_opaque_alive(src.len(), w_usize, alive, &|s, e| src[s..e].iter().all(|p| p.alpha_u8() == 255))?
+        scan_opaque_alive(src.len(), w_usize, alive, &|s, e| {
+            let (quads, tail) = src[s..e].as_chunks::<4>();
+            quads.iter().all(|c| {
+                (c[0].alpha_u8() & c[1].alpha_u8() & c[2].alpha_u8() & c[3].alpha_u8()) == 255
+            }) && tail.iter().all(|p| p.alpha_u8() == 255)
+        })?
     };
     if is_opaque {
         return downsample_opaque_pixel_alive(dims, src, alive);
