@@ -52,14 +52,50 @@ pub(crate) fn scatter_row_bytes(
     let x0 = PASS_X_START[pass] as usize;
     let dx = PASS_X_STEP[pass] as usize;
     let y = (PASS_Y_START[pass] + pass_y * PASS_Y_STEP[pass]) as usize;
-    let row_base = y * (full_width as usize);
+    let fw = full_width as usize;
+    let row_base = y * fw;
     let pw = pass_width as usize;
+    if pw == 0 {
+        return;
+    }
 
-    for px in 0..pw {
-        let dst_px = row_base + x0 + px * dx;
-        let s = px * bytes_per_pixel;
-        let d = dst_px * bytes_per_pixel;
-        dst[d..d + bytes_per_pixel].copy_from_slice(&src_row[s..s + bytes_per_pixel]);
+    if dx == 1 && x0 == 0 {
+        let row_len = pw * bytes_per_pixel;
+        let d0 = row_base * bytes_per_pixel;
+        dst[d0..d0 + row_len].copy_from_slice(&src_row[..row_len]);
+        return;
+    }
+
+    match bytes_per_pixel {
+        4 => scatter_row_fixed::<4>(
+            x0,
+            dx,
+            &src_row[..pw * 4],
+            &mut dst[row_base * 4..(row_base + fw) * 4],
+        ),
+        3 => scatter_row_fixed::<3>(
+            x0,
+            dx,
+            &src_row[..pw * 3],
+            &mut dst[row_base * 3..(row_base + fw) * 3],
+        ),
+        _ => {
+            for px in 0..pw {
+                let dst_px = row_base + x0 + px * dx;
+                let s = px * bytes_per_pixel;
+                let d = dst_px * bytes_per_pixel;
+                dst[d..d + bytes_per_pixel].copy_from_slice(&src_row[s..s + bytes_per_pixel]);
+            }
+        }
+    }
+}
+
+#[inline]
+fn scatter_row_fixed<const BPP: usize>(x0: usize, dx: usize, src_row: &[u8], dst_row: &mut [u8]) {
+    let (src_px, _) = src_row.as_chunks::<BPP>();
+    let (dst_px, _) = dst_row.as_chunks_mut::<BPP>();
+    for (i, &pixel) in src_px.iter().enumerate() {
+        dst_px[x0 + i * dx] = pixel;
     }
 }
 
@@ -88,6 +124,18 @@ pub(crate) fn scatter_row_native(
     let y = (PASS_Y_START[pass] + pass_y * PASS_Y_STEP[pass]) as usize;
     let dst_row = &mut dst[y * full_row_bytes..(y + 1) * full_row_bytes];
     let pw = pass_width as usize;
+
+    if dx == 1 && x0 == 0 {
+        let ppb = 8 / usize::from(bits);
+        let full_bytes = pw / ppb;
+        dst_row[..full_bytes].copy_from_slice(&src_row[..full_bytes]);
+        let rem_bits = (pw % ppb) * usize::from(bits);
+        if rem_bits > 0 {
+            let mask = 0xFFu8 << (8 - rem_bits);
+            dst_row[full_bytes] = (dst_row[full_bytes] & !mask) | (src_row[full_bytes] & mask);
+        }
+        return;
+    }
 
     match bit_depth {
         BitDepth::One => {

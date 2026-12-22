@@ -193,9 +193,13 @@ fn expand_indexed_row<const N: usize>(
             expand_subbyte_lut::<N>(depth, sub, width, src, dst);
         }
         BitDepth::Eight => {
-            let entries = &lut.entries;
-            for (&idx, px) in src[..width].iter().zip(dst[..width * N].chunks_exact_mut(N)) {
-                px.copy_from_slice(&entries[idx as usize][..N]);
+            if N == 4 {
+                expand_indexed8_rgba8(&lut.entries, &src[..width], &mut dst[..width * N]);
+            } else {
+                let entries = &lut.entries;
+                for (&idx, px) in src[..width].iter().zip(dst[..width * N].chunks_exact_mut(N)) {
+                    px.copy_from_slice(&entries[idx as usize][..N]);
+                }
             }
         }
         BitDepth::Sixteen => return Err(CodecError::UnsupportedFormat),
@@ -220,15 +224,108 @@ const fn premul_px(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
     }
 }
 
+/// Bitmask selecting the two alpha bytes (indices 3 and 7) inside a little-endian `u64` pixel pair.
+const RGBA8_ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
+
+#[inline]
+const fn rgba8_block_words(block: &[u8; 16]) -> (u64, u64) {
+    let w0 = u64::from_le_bytes([
+        block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
+    ]);
+    let w1 = u64::from_le_bytes([
+        block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15],
+    ]);
+    (w0, w1)
+}
+
+#[inline]
+fn expand_rgba8_premul(src: &[u8], dst: &mut [u8]) {
+    let (src_blocks, src_tail) = src.as_chunks::<16>();
+    let (dst_blocks, dst_tail) = dst.as_chunks_mut::<16>();
+    for (sb, db) in src_blocks.iter().zip(dst_blocks) {
+        let (w0, w1) = rgba8_block_words(sb);
+        if (w0 & w1 & RGBA8_ALPHA_MASK) == RGBA8_ALPHA_MASK {
+            *db = *sb;
+        } else if ((w0 | w1) & RGBA8_ALPHA_MASK) == 0 {
+            *db = [0u8; 16];
+        } else {
+            let (sp, _) = sb.as_chunks::<4>();
+            let (dp, _) = db.as_chunks_mut::<4>();
+            for (s, d) in sp.iter().zip(dp) {
+                *d = premul_px(s[0], s[1], s[2], s[3]);
+            }
+        }
+    }
+    let (sp, _) = src_tail.as_chunks::<4>();
+    let (dp, _) = dst_tail.as_chunks_mut::<4>();
+    for (s, d) in sp.iter().zip(dp) {
+        *d = premul_px(s[0], s[1], s[2], s[3]);
+    }
+}
+
+#[inline]
+fn expand_rgb8_opaque_rgba8(src: &[u8], dst: &mut [u8]) {
+    let (src_blocks, src_tail) = src.as_chunks::<12>();
+    let (dst_blocks, dst_tail) = dst.as_chunks_mut::<16>();
+    for (s, d) in src_blocks.iter().zip(dst_blocks) {
+        *d = [
+            s[0], s[1], s[2], 255, s[3], s[4], s[5], 255, s[6], s[7], s[8], 255, s[9], s[10],
+            s[11], 255,
+        ];
+    }
+    let (sp, _) = src_tail.as_chunks::<3>();
+    let (dp, _) = dst_tail.as_chunks_mut::<4>();
+    for (s, d) in sp.iter().zip(dp) {
+        *d = [s[0], s[1], s[2], 255];
+    }
+}
+
+#[inline]
+fn expand_indexed8_rgba8(entries: &[[u8; 4]; 256], src: &[u8], dst: &mut [u8]) {
+    let (src_blocks, src_tail) = src.as_chunks::<4>();
+    let (dst_blocks, dst_tail) = dst.as_chunks_mut::<16>();
+    for (&[i0, i1, i2, i3], d) in src_blocks.iter().zip(dst_blocks) {
+        let p0 = entries[i0 as usize];
+        let p1 = entries[i1 as usize];
+        let p2 = entries[i2 as usize];
+        let p3 = entries[i3 as usize];
+        *d = [
+            p0[0], p0[1], p0[2], p0[3], p1[0], p1[1], p1[2], p1[3], p2[0], p2[1], p2[2], p2[3],
+            p3[0], p3[1], p3[2], p3[3],
+        ];
+    }
+    let (dp, _) = dst_tail.as_chunks_mut::<4>();
+    for (&idx, d) in src_tail.iter().zip(dp) {
+        *d = entries[idx as usize];
+    }
+}
+
 /// Premultiplies packed RGBA8 pixels in place using [`premul_px`], matching [`expand_row_rgba8`].
 ///
 /// Any trailing bytes past a multiple of 4 are ignored.
 #[inline]
 pub(crate) fn premultiply_rgba8_in_place(pixels: &mut [u8]) {
-    for px in pixels.chunks_exact_mut(4) {
-        let a = px[3];
-        if a != 255 {
-            px.copy_from_slice(&premul_px(px[0], px[1], px[2], a));
+    let (blocks, tail) = pixels.as_chunks_mut::<16>();
+    for block in blocks {
+        let (w0, w1) = rgba8_block_words(block);
+        if (w0 & w1 & RGBA8_ALPHA_MASK) == RGBA8_ALPHA_MASK {
+            continue;
+        }
+        if ((w0 | w1) & RGBA8_ALPHA_MASK) == 0 {
+            *block = [0u8; 16];
+            continue;
+        }
+        let (quad, _) = block.as_chunks_mut::<4>();
+        for px in quad {
+            if px[3] != 255 {
+                *px = premul_px(px[0], px[1], px[2], px[3]);
+            }
+        }
+    }
+    let (tail_px, _) = tail.as_chunks_mut::<4>();
+    for px in tail_px {
+        if px[3] != 255 {
+            *px = premul_px(px[0], px[1], px[2], px[3]);
         }
     }
 }
@@ -285,12 +382,7 @@ pub(crate) fn expand_row_rgba8(
                     });
                 }
             } else {
-                for (s, px) in src.chunks_exact(3).zip(out.take(width)) {
-                    px[0] = s[0];
-                    px[1] = s[1];
-                    px[2] = s[2];
-                    px[3] = 255;
-                }
+                expand_rgb8_opaque_rgba8(&src[..width * 3], &mut dst[..width * 4]);
             }
         }
         (ColorType::Rgb, BitDepth::Sixteen) => {
@@ -332,12 +424,11 @@ pub(crate) fn expand_row_rgba8(
             }
         }
         (ColorType::Rgba, BitDepth::Eight) => {
+            let bytes = width * 4;
             if premul {
-                for (s, px) in src.chunks_exact(4).zip(out.take(width)) {
-                    px.copy_from_slice(&premul_px(s[0], s[1], s[2], s[3]));
-                }
+                expand_rgba8_premul(&src[..bytes], &mut dst[..bytes]);
             } else {
-                dst[..width * 4].copy_from_slice(&src[..width * 4]);
+                dst[..bytes].copy_from_slice(&src[..bytes]);
             }
         }
         (ColorType::Rgba, BitDepth::Sixteen) => {
@@ -407,3 +498,7 @@ pub(crate) fn expand_row_rgb8(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "pixel_fast_tests.rs"]
+mod pixel_fast_tests;
