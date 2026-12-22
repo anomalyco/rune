@@ -601,3 +601,75 @@ pub async fn ensure_loaded(logical_name: &'static str) -> Result<(), SplitError>
 pub async fn ensure_loaded(logical_name: &'static str) -> Result<(), SplitError> {
     super::hook::check(logical_name).await
 }
+
+/// Stack-allocated transfer frame for synchronous multi-argument `#[rune::split]` calls.
+#[doc(hidden)]
+#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
+#[repr(C)]
+pub struct __SyncSplitFrame<A, T> {
+    /// Initialized by the caller right before `entry` runs; moved out once by `entry`.
+    pub args: core::mem::MaybeUninit<A>,
+    /// Left uninitialized by the caller; initialized by `entry` before returning.
+    pub out: core::mem::MaybeUninit<T>,
+}
+
+/// Awaits [`ensure_loaded`] and invokes a synchronous zero-argument `#[rune::split]` entrypoint
+/// that writes its initialized `T` into a caller-owned stack slot.
+///
+/// # Safety
+///
+/// `entry` must be the `#[rune::split]`-generated zero-argument entrypoint for `T`: it must treat
+/// its argument as a valid, aligned, exclusively writable `*mut T`, initialize `T` before
+/// returning, and never unwind across `extern "C"`.
+#[doc(hidden)]
+#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
+#[allow(unsafe_code)]
+pub async unsafe fn __call_sync_split<T>(
+    logical_name: &'static str,
+    entry: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
+) -> Result<T, SplitError> {
+    ensure_loaded(logical_name).await?;
+    let mut out = core::mem::MaybeUninit::<T>::uninit();
+    let entry = core::hint::black_box(entry);
+    // SAFETY: `ensure_loaded` returned `Ok(())`, so `entry`'s dispatch slot is populated.
+    // `out.as_mut_ptr()` is aligned and exclusively writable for `T` (including ZSTs), and the
+    // caller guarantees `entry` initializes `out` before returning without unwinding.
+    unsafe {
+        let _ = entry(out.as_mut_ptr().cast::<core::ffi::c_void>());
+        Ok(out.assume_init())
+    }
+}
+
+/// Awaits [`ensure_loaded`] and invokes a synchronous `#[rune::split]` entrypoint passing `args`
+/// and receiving `T` through a stack [`__SyncSplitFrame`].
+///
+/// Keeping `args` owned across the `await` ensures normal drops if loading fails or is cancelled.
+///
+/// # Safety
+///
+/// `entry` must be the `#[rune::split]`-generated entrypoint for `(A, T)`: it must treat its
+/// argument as a valid, aligned, exclusively writable `*mut __SyncSplitFrame<A, T>`, move `args`
+/// out once, initialize `out` before returning, and never unwind across `extern "C"`.
+#[doc(hidden)]
+#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
+#[allow(unsafe_code)]
+pub async unsafe fn __call_sync_split_args<A, T>(
+    logical_name: &'static str,
+    args: A,
+    entry: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
+) -> Result<T, SplitError> {
+    ensure_loaded(logical_name).await?;
+    let mut frame = __SyncSplitFrame::<A, T> {
+        args: core::mem::MaybeUninit::new(args),
+        out: core::mem::MaybeUninit::uninit(),
+    };
+    let entry = core::hint::black_box(entry);
+    // SAFETY: `ensure_loaded` returned `Ok(())`, so `entry`'s dispatch slot is populated.
+    // `ptr::from_mut(&mut frame)` is aligned and exclusively writable for `__SyncSplitFrame<A, T>`
+    // with `frame.args` initialized. The caller guarantees `entry` moves `args` out once (avoiding
+    // double-drop) and initializes `frame.out` before returning without unwinding.
+    unsafe {
+        let _ = entry(core::ptr::from_mut(&mut frame).cast::<core::ffi::c_void>());
+        Ok(frame.out.assume_init())
+    }
+}

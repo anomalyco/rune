@@ -1,3 +1,6 @@
+use core::ffi::c_void;
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::cell::Cell;
 use std::future::Future;
 use std::pin::{Pin, pin};
@@ -10,8 +13,9 @@ use rune_core::machine::Attempt;
 use super::error::SplitError;
 use super::hook;
 use super::loader::{
-    BUILD_ID_LEN, CallerId, ChunkState, DEFAULT_SPLIT_DEADLINE, STALE_TEST_LOCK, SplitEffect,
-    SplitLoader, ensure_loaded, is_valid_build_id, reset_stale_build, validate_chunk_build_id,
+    __SyncSplitFrame, __call_sync_split, __call_sync_split_args, BUILD_ID_LEN, CallerId,
+    ChunkState, DEFAULT_SPLIT_DEADLINE, STALE_TEST_LOCK, SplitEffect, SplitLoader, ensure_loaded,
+    is_valid_build_id, reset_stale_build, validate_chunk_build_id,
 };
 
 const MAIN_BUILD: &str = "0123456789abcdef";
@@ -633,4 +637,181 @@ fn loader_prefetch_without_waiters_caches_on_success_and_resets_cleanly_on_failu
     let _a_timeout = start_attempt(&fx_timeout);
     assert!(collect_effects(loader.tick(8.0)).is_empty());
     assert_eq!(loader.state("settings"), ChunkState::Unloaded);
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn sync_split_zero_arg_handles_values_unit_zst_drop_and_errors() {
+    static UNIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static OUT_DROPS: AtomicUsize = AtomicUsize::new(0);
+    static ERR_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[repr(align(16))]
+    #[derive(Debug, PartialEq, Eq)]
+    struct AlignedZst;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DropOut(u32);
+    impl Drop for DropOut {
+        fn drop(&mut self) {
+            OUT_DROPS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    unsafe extern "C" fn write_u32(out: *mut c_void) -> *mut c_void {
+        // SAFETY: caller passes a valid, aligned `*mut u32` stack slot.
+        unsafe { out.cast::<u32>().write(42) };
+        core::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn write_unit(out: *mut c_void) -> *mut c_void {
+        UNIT_CALLS.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: caller passes a valid, aligned `*mut ()` slot.
+        unsafe { out.cast::<()>().write(()) };
+        core::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn write_zst(out: *mut c_void) -> *mut c_void {
+        assert_eq!(out.addr() % align_of::<AlignedZst>(), 0);
+        // SAFETY: caller passes a valid, 16-byte-aligned `*mut AlignedZst` slot.
+        unsafe { out.cast::<AlignedZst>().write(AlignedZst) };
+        core::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn write_drop(out: *mut c_void) -> *mut c_void {
+        ERR_CALLS.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: caller passes a valid, aligned `*mut DropOut` slot.
+        unsafe { out.cast::<DropOut>().write(DropOut(77)) };
+        core::ptr::null_mut()
+    }
+
+    // SAFETY: `write_u32` matches the zero-arg out-pointer contract for `u32`.
+    let fut_u32 = unsafe { __call_sync_split::<u32>("z", write_u32) };
+    assert_eq!(block_ready(fut_u32), Ok(42));
+    // SAFETY: `write_unit` initializes `()` before returning.
+    let fut_unit = unsafe { __call_sync_split::<()>("z", write_unit) };
+    assert_eq!(block_ready(fut_unit), Ok(()));
+    assert_eq!(UNIT_CALLS.load(Ordering::SeqCst), 1);
+    // SAFETY: `write_zst` initializes `AlignedZst` after checking alignment.
+    let fut_zst = unsafe { __call_sync_split::<AlignedZst>("z", write_zst) };
+    assert_eq!(block_ready(fut_zst), Ok(AlignedZst));
+
+    // SAFETY: `write_drop` writes an initialized `DropOut`.
+    let fut_drop = unsafe { __call_sync_split::<DropOut>("z", write_drop) };
+    let out = block_ready(fut_drop).expect("drop output should succeed");
+    assert_eq!(out.0, 77);
+    assert_eq!(OUT_DROPS.load(Ordering::SeqCst), 0);
+    drop(out);
+    assert_eq!(OUT_DROPS.load(Ordering::SeqCst), 1);
+
+    let calls_before = ERR_CALLS.load(Ordering::SeqCst);
+    let _guard = hook::install(|_| Err(SplitError::Fetch(503)));
+    // SAFETY: when `ensure_loaded` fails, `write_drop` is never invoked and `out` is not read.
+    let fut_err = unsafe { __call_sync_split::<DropOut>("z", write_drop) };
+    let err = block_ready(fut_err);
+    assert_eq!(err, Err(SplitError::Fetch(503)));
+    assert_eq!(ERR_CALLS.load(Ordering::SeqCst), calls_before);
+    assert_eq!(OUT_DROPS.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn sync_split_args_transfers_drop_types_and_drops_args_on_error_or_cancel() {
+    static ARG_DROPS: AtomicUsize = AtomicUsize::new(0);
+    static OUT_DROPS: AtomicUsize = AtomicUsize::new(0);
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[repr(align(16))]
+    struct AlignedZst;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DropArg(u32);
+    impl Drop for DropArg {
+        fn drop(&mut self) {
+            ARG_DROPS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DropOut(u32);
+    impl Drop for DropOut {
+        fn drop(&mut self) {
+            OUT_DROPS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct NeverReady;
+    impl Future for NeverReady {
+        type Output = Result<(), SplitError>;
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            Poll::Pending
+        }
+    }
+
+    unsafe extern "C" fn add_entry(raw: *mut c_void) -> *mut c_void {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        let frame = raw.cast::<__SyncSplitFrame<(DropArg, u32), DropOut>>();
+        // SAFETY: caller passes an aligned frame with initialized `args`; raw projection avoids
+        // creating intermediate references that would narrow write provenance over `out`.
+        let (arg, bonus) = unsafe { (&raw const (*frame).args).read().assume_init() };
+        let sum = arg.0 + bonus;
+        drop(arg);
+        // SAFETY: `frame.out` is exclusively writable and uninitialized.
+        unsafe { (&raw mut (*frame).out).write(MaybeUninit::new(DropOut(sum))) };
+        core::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn zst_unit_entry(raw: *mut c_void) -> *mut c_void {
+        type Frame = __SyncSplitFrame<(AlignedZst,), ()>;
+        assert_eq!(raw.addr() % align_of::<Frame>(), 0);
+        let frame = raw.cast::<Frame>();
+        // SAFETY: caller passes an aligned frame with initialized `args`.
+        let (_z,) = unsafe { (&raw const (*frame).args).read().assume_init() };
+        // SAFETY: `frame.out` is exclusively writable.
+        unsafe { (&raw mut (*frame).out).write(MaybeUninit::new(())) };
+        core::ptr::null_mut()
+    }
+
+    // SAFETY: `add_entry` moves `(DropArg, u32)` out once and initializes `DropOut`.
+    let fut_add = unsafe {
+        __call_sync_split_args::<(DropArg, u32), DropOut>("a", (DropArg(10), 32), add_entry)
+    };
+    let out = block_ready(fut_add).expect("args call should succeed");
+    assert_eq!(out.0, 42);
+    assert_eq!(ARG_DROPS.load(Ordering::SeqCst), 1);
+    assert_eq!(OUT_DROPS.load(Ordering::SeqCst), 0);
+    drop(out);
+    assert_eq!(OUT_DROPS.load(Ordering::SeqCst), 1);
+
+    // SAFETY: `zst_unit_entry` matches `__SyncSplitFrame<(AlignedZst,), ()>`.
+    let fut_zst =
+        unsafe { __call_sync_split_args::<(AlignedZst,), ()>("a", (AlignedZst,), zst_unit_entry) };
+    assert_eq!(block_ready(fut_zst), Ok(()));
+
+    let calls_before = CALLS.load(Ordering::SeqCst);
+    {
+        let _guard = hook::install(|_| Err(SplitError::Timeout));
+        // SAFETY: load failure returns before calling `add_entry` and drops owned `DropArg`.
+        let fut_err = unsafe {
+            __call_sync_split_args::<(DropArg, u32), DropOut>("a", (DropArg(5), 1), add_entry)
+        };
+        assert_eq!(block_ready(fut_err), Err(SplitError::Timeout));
+    }
+    assert_eq!(CALLS.load(Ordering::SeqCst), calls_before);
+    assert_eq!(ARG_DROPS.load(Ordering::SeqCst), 2);
+    assert_eq!(OUT_DROPS.load(Ordering::SeqCst), 1);
+
+    {
+        let _guard = hook::install_async(|_| NeverReady);
+        // SAFETY: cancelling while pending never invokes `add_entry` and drops owned `DropArg`.
+        let fut_pending = unsafe {
+            __call_sync_split_args::<(DropArg, u32), DropOut>("a", (DropArg(7), 2), add_entry)
+        };
+        let mut fut = pin!(fut_pending);
+        assert_eq!(poll_once(fut.as_mut()), Poll::Pending);
+        assert_eq!(ARG_DROPS.load(Ordering::SeqCst), 2);
+    }
+    assert_eq!(CALLS.load(Ordering::SeqCst), calls_before);
+    assert_eq!(ARG_DROPS.load(Ordering::SeqCst), 3);
+    assert_eq!(OUT_DROPS.load(Ordering::SeqCst), 1);
 }
