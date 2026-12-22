@@ -238,3 +238,108 @@ fn hiding_and_closing_take_a_minimize_back_out_but_not_one_a_poll_holds() {
     assert!(!apply_event(&mut state, MinimizeEvent::Returned));
     assert_eq!(state, Minimize::Asked);
 }
+
+#[test]
+fn app_wake_during_inferred_wayland_stall_polls_without_timer_or_callback() {
+    use std::time::Duration;
+
+    use super::{Rest, RestEvent, rest};
+    use crate::window::host::lifecycle::drain::is_wayland_stalled_wake;
+    use crate::window::surface::pacing::TIMER_FRAME_STALL;
+    use crate::window::surface::{Redraw, RedrawEvent, TimerFrame, timer_deadline_core};
+
+    #[derive(Default)]
+    struct Inbox {
+        queued: u32,
+        delivered: u32,
+    }
+
+    let t0 = crate::time::now();
+    let mut rt = Runtime::new(Inbox::default(), |_: &Inbox, _: &mut Cx<Inbox>| crate::el(), (100.0, 100.0), crate::Env::default());
+    rt.wall_start = Some(t0);
+    rt.set_live_visible(true);
+    rt.poll = Some(|inbox: &mut Inbox, _, _| {
+        if inbox.queued == 0 {
+            return false;
+        }
+        inbox.delivered += inbox.queued;
+        inbox.queued = 0;
+        true
+    });
+    rt.frame(0.0);
+    rt.motion.set_loop_wake((0.0, 0.0));
+
+    let mut rest_state = Rest::Rested;
+    let _ = rest::step_with_delay(&mut rest_state, RestEvent::Drew { now: t0, low: false }, rest::REST_AFTER);
+    let mut timer_frame = TimerFrame::default();
+    timer_frame.asked_quiet(t0);
+    let (redraw, _) = Redraw::Idle.step(RedrawEvent::Ask(t0));
+    let redraw_asked = matches!(redraw, Redraw::Asked { .. });
+
+    // A normal visible window waiting `< 250 ms` on its frame callback stays on the paint path.
+    let t_before = t0 + Duration::from_millis(100);
+    assert!(!timer_frame.stalled(t_before));
+    assert!(!is_wayland_stalled_wake(true, false, rt.live_visible(), rest_state, redraw_asked, timer_frame.asked().is_some()));
+
+    // At `TIMER_FRAME_STALL`, `Host::new_events_in_turn` enters unseen rest and advances `asked`.
+    let t_stall = t0 + TIMER_FRAME_STALL;
+    assert!(timer_frame.stalled(t_stall));
+    timer_frame.stalled_again(t_stall);
+    rt.set_live_visible(false);
+    let _ = rest::step_with_delay(&mut rest_state, RestEvent::Unseen, rest::REST_AFTER);
+    assert_eq!(rest_state, Rest::Rested);
+    let _ = rt.covered_wake();
+    assert!(!rt.live_visible());
+    assert_eq!(rt.motion_wake_deadline(), None);
+    assert_eq!(timer_deadline_core(rt.core()), None);
+    assert_eq!(timer_frame.wait(None, t_stall), None);
+
+    // Every single gating condition of `is_wayland_stalled_wake` is required.
+    assert!(is_wayland_stalled_wake(true, false, false, Rest::Rested, true, true));
+    assert!(!is_wayland_stalled_wake(false, false, false, Rest::Rested, true, true));
+    assert!(!is_wayland_stalled_wake(true, true, false, Rest::Rested, true, true));
+    assert!(!is_wayland_stalled_wake(true, false, true, Rest::Rested, true, true));
+    assert!(!is_wayland_stalled_wake(true, false, false, Rest::Idle, true, true));
+    assert!(!is_wayland_stalled_wake(true, false, false, Rest::Rested, false, true));
+    assert!(!is_wayland_stalled_wake(true, false, false, Rest::Rested, true, false));
+
+    // A `WakeEvent::App` arrives 10 ms after `stalled_again` with no timer and no callback
+    // (`!timer_frame.stalled(t_wake)` yet): `Host::drain` still runs `covered_wake()` immediately.
+    let t_wake = t_stall + Duration::from_millis(10);
+    assert!(!timer_frame.stalled(t_wake));
+    rt.state.queued += 1;
+    timer_frame.no_longer_quiet();
+    let work = WakeWork::of(
+        WakeFacts { window: true, visible: true, was_shown: true, quiet: false, covered: false, ..WakeFacts::default() },
+        || false,
+    );
+    assert_eq!(work, WakeWork::Paint);
+    assert!(is_wayland_stalled_wake(true, false, rt.live_visible(), rest_state, redraw_asked, timer_frame.asked().is_some()));
+    assert!(rt.covered_wake(), "poll-driven notification delivered immediately");
+    assert_eq!(rt.state.delivered, 1);
+    assert!(!rt.live_visible(), "live_visible stays paused after covered wake");
+    assert_eq!(rt.motion_wake_deadline(), None);
+    assert_eq!(timer_deadline_core(rt.core()), None);
+    assert_eq!(timer_frame.wait(None, t_wake), None);
+    assert_eq!(timer_frame.asked(), Some(t_stall), "TimerFrame ask stays latched");
+    assert!(matches!(redraw, Redraw::Asked { at } if at == t0), "Redraw::Asked stays latched");
+
+    // A later `WakeEvent::App` past `TIMER_FRAME_STALL` refreshes `asked` so a `Duration::ZERO`
+    // continuation timer stays bounded instead of spinning, while `None` still sleeps at 0 Hz.
+    let t_wake2 = t_stall + TIMER_FRAME_STALL + Duration::from_secs(2);
+    assert!(timer_frame.stalled(t_wake2));
+    rt.state.queued += 1;
+    timer_frame.no_longer_quiet();
+    assert!(is_wayland_stalled_wake(true, false, rt.live_visible(), rest_state, redraw_asked, timer_frame.asked().is_some()));
+    timer_frame.stalled_again(t_wake2);
+    assert!(rt.covered_wake());
+    assert_eq!(rt.state.delivered, 2);
+    assert_eq!(timer_frame.wait(Some(t_wake2), t_wake2), Some(t_wake2 + TIMER_FRAME_STALL));
+    assert_eq!(timer_frame.wait(None, t_wake2), None);
+
+    // Uncover (`wl_callback.done` -> `Host::paint`) clears `TimerFrame` and restores live visibility.
+    timer_frame.drawn();
+    rt.set_live_visible(true);
+    assert_eq!(timer_frame.asked(), None);
+    assert!(!is_wayland_stalled_wake(true, false, rt.live_visible(), rest_state, false, timer_frame.asked().is_some()));
+}
