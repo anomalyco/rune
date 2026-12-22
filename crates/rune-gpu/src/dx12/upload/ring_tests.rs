@@ -887,11 +887,14 @@ fn upload_ring_trim_keeps_one_warm_slab_and_preserves_in_flight() {
     let s = ring.stats();
     assert_eq!((s.active_slabs, s.in_flight_slabs, s.recycled_slabs), (0, 0, TRIM_RETAIN_SLABS));
 
-    // An allocation at exact `UPLOAD_SLAB_SIZE / 2` (1 MiB) stays pooled and reuses the warm slab.
+    // An allocation at exact `UPLOAD_SLAB_SIZE / 2` (1 MiB) stays pooled on a grown slab (leaving
+    // the smaller 256 KiB warm slab untouched); retiring pools it and `trim()` drops it back to 1.
     let half = ring.alloc_upload_slice(raw, UPLOAD_SLAB_SIZE / 2, 256).expect("alloc half-slab");
-    assert_eq!((ring.stats().active_slabs, ring.stats().recycled_slabs), (1, 0));
+    assert_eq!((ring.stats().active_slabs, ring.stats().recycled_slabs), (1, TRIM_RETAIN_SLABS));
     drop(half);
     ring.seal_active_serial(6);
     ring.retire_up_to(6);
+    assert_eq!(ring.stats().recycled_slabs, MAX_RECYCLED_SLABS);
+    ring.trim();
     assert_eq!(ring.stats().recycled_slabs, TRIM_RETAIN_SLABS);
 }
