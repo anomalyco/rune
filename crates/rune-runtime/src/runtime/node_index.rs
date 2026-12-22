@@ -2,14 +2,13 @@
 //! table from the tree being placed, not the largest id ever issued: a virtual list can mint
 //! millions of ids with only a few dozen mounted. Old live ids sharing a slot go in `overflow`.
 use super::memo_reuse::ReusedSpan;
-use super::{HashMap, Node, NodeId};
+use super::{HashMap, HashSet, Node, NodeId};
 
-/// Committed tree-wide layout scan bits cached alongside a synchronized [`NodeIndex`].
-#[doc(hidden)] pub const SCAN_VALID: u8 = 1 << 0;
-#[doc(hidden)] pub const SCAN_ASPECT_FIT: u8 = 1 << 1;
-#[doc(hidden)] pub const SCAN_TRAILING: u8 = 1 << 2;
-#[doc(hidden)] pub const SCAN_AUTO_LINE_WIDGETS: u8 = 1 << 3;
-#[doc(hidden)] pub const SCAN_SECURE: u8 = 1 << 4;
+#[doc(hidden)]
+pub use crate::runtime::types::solve_meta::{
+    SCAN_ASPECT_FIT, SCAN_AUTO_LINE_WIDGETS, SCAN_SECURE, SCAN_TRAILING, SCAN_VALID, ScanFlags,
+    SolveMeta,
+};
 
 #[inline(always)]
 fn resolve_slot_id(
@@ -38,19 +37,8 @@ fn resolve_slot_id(
     /// `TreeState::nodes[..len]`, cleared on any `rebuild`, `insert`, or matching `remove` until
     /// re-synchronized by `finalize_apply`, `prune_exited`, or `rest`.
     synced_len: Option<usize>,
-    /// Committed tree-wide presence bits (`SCAN_*`) for `TreeState::nodes`, valid when `synced_len`
-    /// matches and `SCAN_VALID` is set.
-    committed_scan_flags: u8,
-    /// Staged `SCAN_*` bits from the latest `solve_inner`, promoted by [`Self::mark_synced`].
-    pending_scan_flags: u8,
-    /// Taffy node visits recorded by the latest `solve_inner` (`None` before solve or after clear).
-    last_solve_taffy_visits: Option<usize>,
-    /// Whether the latest `solve_inner` bumped `epoch` on any node inside a `ReusedSpan`.
-    last_solve_bumped_reused_epoch: bool,
-    /// Single virtual grid container whose window stayed `w.same` with non-empty keys and `shown`
-    /// on this pass (cleared on multiple grids so multi-grid trees fall back conservatively).
-    same_grid_id: Option<NodeId>,
-    same_grid_multi: bool,
+    scan: ScanFlags,
+    solve: SolveMeta,
     #[cfg(any(test, feature = "test-helpers"))]
     rebuilds: u64,
 }
@@ -62,7 +50,7 @@ impl NodeIndex {
         self.overflow.clear();
         self.len = 0;
         self.synced_len = None;
-        self.committed_scan_flags = 0;
+        self.scan.clear_committed();
         self.clear_solve_meta();
         #[cfg(any(test, feature = "test-helpers"))]
         {
@@ -124,18 +112,9 @@ impl NodeIndex {
     /// `len`, promoting any staged `solve_inner` scan summary flags.
     #[inline]
     #[doc(hidden)] pub fn mark_synced(&mut self, len: usize) {
-        if self.len == len {
-            self.synced_len = Some(len);
-            self.committed_scan_flags = if (self.pending_scan_flags & SCAN_VALID) != 0 {
-                self.pending_scan_flags
-            } else {
-                0
-            };
-        } else {
-            self.synced_len = None;
-            self.committed_scan_flags = 0;
-        }
-        self.pending_scan_flags = 0;
+        let synced = self.len == len;
+        self.synced_len = synced.then_some(len);
+        self.scan.promote_pending(synced);
     }
 
     /// Marks this index as synchronized with `TreeState::nodes` of length `len` without promoting
@@ -143,7 +122,7 @@ impl NodeIndex {
     /// rescans.
     #[inline]
     #[doc(hidden)] pub fn mark_synced_unscanned(&mut self, len: usize) {
-        self.pending_scan_flags = 0;
+        self.scan.clear_pending();
         self.mark_synced(len);
     }
 
@@ -154,20 +133,21 @@ impl NodeIndex {
 
     #[inline(always)]
     #[doc(hidden)] pub fn committed_scan_flags_if_synced(&self, len: usize) -> Option<u8> {
-        (self.is_synced_len(len) && (self.committed_scan_flags & SCAN_VALID) != 0)
-            .then_some(self.committed_scan_flags)
+        if self.is_synced_len(len) {
+            self.scan.committed_if_valid()
+        } else {
+            None
+        }
     }
 
     #[inline(always)]
     #[doc(hidden)] pub fn set_pending_scan_flags(&mut self, flags: u8) {
-        self.pending_scan_flags = flags | SCAN_VALID;
+        self.scan.set_pending(flags);
     }
 
     #[inline(always)]
     #[doc(hidden)] pub fn mark_committed_secure(&mut self) {
-        if (self.committed_scan_flags & SCAN_VALID) != 0 {
-            self.committed_scan_flags |= SCAN_SECURE;
-        }
+        self.scan.mark_committed_secure();
     }
 
     #[inline(always)]
@@ -176,55 +156,107 @@ impl NodeIndex {
         taffy_visits: usize,
         bumped_reused_epoch: bool,
     ) {
-        self.last_solve_taffy_visits = Some(taffy_visits);
-        self.last_solve_bumped_reused_epoch = bumped_reused_epoch;
+        self.solve.set_last_solve(taffy_visits, bumped_reused_epoch);
     }
 
     #[inline(always)]
     #[doc(hidden)] pub fn last_solve_taffy_visits(&self) -> Option<usize> {
-        self.last_solve_taffy_visits
+        self.solve.last_taffy_visits()
     }
 
     #[inline(always)]
     #[doc(hidden)] pub fn last_solve_bumped_reused_epoch(&self) -> bool {
-        self.last_solve_bumped_reused_epoch
+        self.solve.last_bumped_reused_epoch()
     }
 
     /// Invalidates per-solve Taffy visit and virtual-grid identity tokens so post-commit
     /// solves (such as `live_size`) never reuse a prior commit's `measure_grid_children` skip.
     #[inline(always)]
     #[doc(hidden)] pub fn clear_solve_meta(&mut self) {
-        self.last_solve_taffy_visits = None;
-        self.same_grid_id = None;
-        self.same_grid_multi = false;
+        self.solve.clear();
     }
 
     #[inline(always)]
     #[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub fn clear_same_grid(&mut self) {
-        self.same_grid_id = None;
-        self.same_grid_multi = false;
+        self.solve.clear_same_grid();
     }
 
     #[inline(always)]
     #[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub fn record_same_grid(&mut self, id: Option<NodeId>) {
-        if self.same_grid_multi {
-            return;
-        }
-        match (self.same_grid_id, id) {
-            (None, Some(gid)) => self.same_grid_id = Some(gid),
-            _ => {
-                self.same_grid_id = None;
-                self.same_grid_multi = true;
-            }
-        }
+        self.solve.record_same_grid(id);
     }
 
     #[inline(always)]
     #[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub fn is_same_grid(&self, id: NodeId) -> bool {
-        !self.same_grid_multi && self.same_grid_id == Some(id)
+        self.solve.is_same_grid(id)
+    }
+
+    /// Remaps stored slot indices simultaneously according to `(old_slot, new_slot)` pairs.
+    ///
+    /// Entries pointing at overwritten destination slots (present as a `new_slot` but not an
+    /// `old_slot`) are evicted, and `synced_len` is cleared when `remap` is non-empty.
+    #[doc(hidden)] pub fn remap_slots(&mut self, remap: &[(usize, usize)]) {
+        if remap.is_empty() {
+            return;
+        }
+        self.synced_len = None;
+        if self.len == 0 {
+            return;
+        }
+        let (src_map, dst_set) = if remap.len() > 16 {
+            let mut map: HashMap<usize, usize> = HashMap::default();
+            let mut dsts: HashSet<usize> = HashSet::default();
+            map.reserve(remap.len());
+            dsts.reserve(remap.len());
+            for &(old, new) in remap {
+                map.insert(old, new);
+                dsts.insert(new);
+            }
+            (Some(map), Some(dsts))
+        } else {
+            (None, None)
+        };
+        let lookup_src = |slot: usize| -> Option<usize> {
+            match &src_map {
+                Some(m) => m.get(&slot).copied(),
+                None => remap.iter().find_map(|&(o, n)| (o == slot).then_some(n)),
+            }
+        };
+        let is_dst = |slot: usize| -> bool {
+            match &dst_set {
+                Some(s) => s.contains(&slot),
+                None => remap.iter().any(|&(_, n)| n == slot),
+            }
+        };
+        for entry in &mut self.slots {
+            if entry.1 == usize::MAX {
+                continue;
+            }
+            if let Some(new) = lookup_src(entry.1) {
+                entry.1 = new;
+            } else if is_dst(entry.1) {
+                *entry = (NodeId(0), usize::MAX);
+                self.len -= 1;
+            }
+        }
+        if !self.overflow.is_empty() {
+            let mut removed = 0usize;
+            self.overflow.retain(|_, idx| {
+                if let Some(new) = lookup_src(*idx) {
+                    *idx = new;
+                    true
+                } else if is_dst(*idx) {
+                    removed += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            self.len -= removed;
+        }
     }
 
     /// Returns `true` when this index is already synchronized with `old_nodes` and every node in
@@ -312,14 +344,14 @@ impl NodeIndex {
         let overflow_floor = (self.overflow.len().saturating_mul(2)).max(32);
         if self.slots.capacity() > slot_floor || self.overflow.capacity() > overflow_floor {
             let was_synced = self.is_synced_len(nodes.len());
-            let saved_flags = self.committed_scan_flags;
+            let saved_flags = self.scan.committed_raw();
             self.rebuild(nodes.len());
             for (i, n) in nodes.iter().enumerate() {
                 self.insert(n.id, i);
             }
             if was_synced && self.len == nodes.len() {
                 self.synced_len = Some(nodes.len());
-                self.committed_scan_flags = saved_flags;
+                self.scan.restore_committed(saved_flags);
             }
             self.slots.shrink_to(target_slots.max(64));
             let ov_cap = (self.overflow.len().saturating_mul(2)).max(16);

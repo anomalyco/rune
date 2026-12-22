@@ -10,7 +10,7 @@ use super::slot::{
     HIDDEN_CLEARED_BIT, MUTATED_BIT, OOF_ONLY_DIRTY_BIT, SlotId, SlotMeta, reserve_quarter_octave,
 };
 use super::{
-    CommitPhase, LayoutStore, PARKED, PARKED_STAGED, ParkedSlotLayout, UNMOUNTED,
+    CommitPhase, EXITING, LayoutStore, PARKED, PARKED_STAGED, ParkedSlotLayout, UNMOUNTED,
     UniformDirtyEvent, attach_children, attach_children_logged, child_span_cap, detach_children,
     detach_children_logged, is_mounted,
 };
@@ -112,7 +112,7 @@ impl LayoutStore {
         debug_assert!(idx < self.meta.len());
         debug_assert!(is_mounted(node_idx));
         let prev = self.node_idx[idx];
-        debug_assert!(!matches!(prev, PARKED | PARKED_STAGED));
+        debug_assert!(!matches!(prev, PARKED | PARKED_STAGED | EXITING));
         if self.phase == CommitPhase::PartialFlattening {
             if prev == UNMOUNTED {
                 self.visited_existing += 1;
@@ -151,7 +151,7 @@ impl LayoutStore {
                 let idx = slot.0 as usize;
                 debug_assert!(idx < self.meta.len());
                 let prev = self.node_idx[idx];
-                debug_assert!(!matches!(prev, PARKED | PARKED_STAGED));
+                debug_assert!(!matches!(prev, PARKED | PARKED_STAGED | EXITING));
                 if prev == UNMOUNTED {
                     self.visited_existing += 1;
                 } else if idx < saved_meta && self.born_commit[idx] != self.commit_gen {
@@ -166,7 +166,7 @@ impl LayoutStore {
             let idx = slot.0 as usize;
             debug_assert!(idx < self.meta.len());
             let prev = self.node_idx[idx];
-            debug_assert!(!matches!(prev, PARKED | PARKED_STAGED));
+            debug_assert!(!matches!(prev, PARKED | PARKED_STAGED | EXITING));
             if prev == UNMOUNTED {
                 self.visited_existing += 1;
                 self.curr_live_slots.push(slot.0);
@@ -263,6 +263,7 @@ impl LayoutStore {
         let prev_node_idx = self.node_idx[idx];
         let was_parked = prev_node_idx == PARKED;
         let was_staged = prev_node_idx == PARKED_STAGED;
+        let was_exiting = prev_node_idx == EXITING;
         let first_visit = !is_mounted(prev_node_idx);
         if prev_node_idx == UNMOUNTED {
             self.visited_existing += 1;
@@ -270,15 +271,17 @@ impl LayoutStore {
                 reserve_quarter_octave(&mut self.curr_live_slots, 1);
                 self.curr_live_slots.push(s);
             }
-        } else if was_parked || was_staged {
+        } else if was_parked || was_staged || was_exiting {
             if is_preexisting_partial {
                 self.record_partial_slot_undo(s);
             }
             if was_parked {
                 self.parked_count -= 1;
                 self.adopted_parked = true;
-            } else {
+            } else if was_staged {
                 self.staged_parked_count -= 1;
+            } else {
+                self.exiting_count -= 1;
             }
             if !is_partial {
                 self.born_commit[idx] = self.commit_gen;
@@ -414,8 +417,8 @@ impl LayoutStore {
         let was_commit_dirty = self.meta[idx].is_commit_dirty();
         let was_oof_only = self.meta[idx].is_oof_only_dirty();
         let was_hidden_cleared = self.meta[idx].is_hidden_cleared();
-        let now_mutated = was_mutated || style_changed || kids_changed || measure_changed;
-        if style_changed || kids_changed || measure_changed || was_parked || was_staged {
+        let now_mutated = was_mutated || style_changed || kids_changed || measure_changed || was_exiting;
+        if style_changed || kids_changed || measure_changed || was_parked || was_staged || was_exiting {
             self.invalidate_cull_column_slot(s);
         }
         let track_grids = !self.uniform_grids.is_empty();
@@ -425,6 +428,7 @@ impl LayoutStore {
                 let self_dirty = style_changed
                     || kids_changed
                     || measure_changed
+                    || was_exiting
                     || ancestors_stale
                     || (was_mutated && self.caches[idx].is_empty());
                 let dirty = self_dirty || children_dirty;
@@ -524,6 +528,7 @@ impl LayoutStore {
             && !dirty
             && !was_parked
             && !was_staged
+            && !was_exiting
             && self.styles[idx].is_hidden();
         if was_hidden_cleared && !now_hidden_cleared {
             debug_assert!(self.hidden_cleared_count > 0);

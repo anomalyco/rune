@@ -77,13 +77,14 @@ impl LayoutStore {
     }
 
     #[inline(never)]
-    fn compact_slots_inner(
+    pub(super) fn compact_slots_inner(
         &mut self,
         idle_rest: bool,
         cap: usize,
         root: Option<&mut SlotId>,
         remap: &mut dyn FnMut(u32, SlotId),
         remap_parked: &mut dyn FnMut(&[u32]),
+        on_move: &mut dyn FnMut(SlotId, SlotId),
     ) {
         if self.dead_children > 0 {
             self.compact_children_arena();
@@ -113,6 +114,9 @@ impl LayoutStore {
             let oi = old_s as usize;
             let new_s = new_meta.len() as u32;
             remap_table[oi] = new_s;
+            if old_s != new_s {
+                on_move(SlotId(old_s), SlotId(new_s));
+            }
             let mut cache = store.caches[oi];
             let mut ov = store.cache_overflow[oi];
             if idle_rest {
@@ -398,7 +402,7 @@ impl LayoutStore {
             return;
         }
         let cap = resident.saturating_mul(2).max(32);
-        self.compact_slots_inner(false, cap, Some(root), remap, remap_parked);
+        self.compact_slots_inner(false, cap, Some(root), remap, remap_parked, &mut |_, _| {});
         self.sparse_by_key.shrink_to(cap);
         let curr_cap = self.curr_children.len().max(cap);
         self.curr_children.shrink_to(curr_cap);
@@ -486,6 +490,7 @@ impl LayoutStore {
             self.dead_children = 0;
             self.parked_count = 0;
             self.staged_parked_count = 0;
+            self.exiting_count = 0;
             self.hidden_cleared_count = 0;
             self.adopted_parked = false;
             self.partial.clear();
@@ -506,7 +511,7 @@ impl LayoutStore {
         let compacted = if should_compact {
             let cap =
                 if idle_rest { resident } else { resident.saturating_add(resident / 4).max(32) };
-            self.compact_slots_inner(idle_rest, cap, root, remap, remap_parked);
+            self.compact_slots_inner(idle_rest, cap, root, remap, remap_parked, &mut |_, _| {});
             true
         } else {
             self.trim_slots_in_place(idle_rest);

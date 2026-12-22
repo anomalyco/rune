@@ -51,6 +51,7 @@ pub(super) struct PartialCommitLog {
     pub(super) saved_dead_children: usize,
     pub(super) saved_parked_count: usize,
     pub(super) saved_staged_parked_count: usize,
+    pub(super) saved_exiting_count: usize,
     pub(super) saved_adopted_parked: bool,
     pub(super) saved_meta_len: usize,
     pub(super) saved_dense_len: usize,
@@ -91,6 +92,7 @@ impl PartialCommitLog {
         self.saved_dead_children = 0;
         self.saved_parked_count = 0;
         self.saved_staged_parked_count = 0;
+        self.saved_exiting_count = 0;
         self.saved_adopted_parked = false;
         self.saved_meta_len = 0;
         self.saved_dense_len = 0;
@@ -299,6 +301,7 @@ impl LayoutStore {
         self.partial.saved_dead_children = self.dead_children;
         self.partial.saved_parked_count = self.parked_count;
         self.partial.saved_staged_parked_count = self.staged_parked_count;
+        self.partial.saved_exiting_count = self.exiting_count;
         self.partial.saved_adopted_parked = self.adopted_parked;
         self.partial.saved_meta_len = self.meta.len();
         self.partial.saved_dense_len = self.dense_by_key.len();
@@ -470,6 +473,7 @@ impl LayoutStore {
         self.dead_children = self.partial.saved_dead_children;
         self.parked_count = self.partial.saved_parked_count;
         self.staged_parked_count = self.partial.saved_staged_parked_count;
+        self.exiting_count = self.partial.saved_exiting_count;
         self.adopted_parked = self.partial.saved_adopted_parked;
         self.prev_live = self.partial.saved_prev_live;
         self.visited_existing = self.partial.saved_visited_existing;

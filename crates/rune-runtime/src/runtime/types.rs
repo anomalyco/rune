@@ -2,15 +2,19 @@
 use super::*;
 
 #[doc(hidden)] pub mod accessors;
+#[doc(hidden)] pub mod commit_delta;
 #[doc(hidden)] pub mod flags;
 #[doc(hidden)] pub mod geom;
 #[doc(hidden)] pub mod node_cold;
 #[doc(hidden)] pub mod node_pack;
+#[doc(hidden)] pub mod solve_meta;
 #[doc(hidden)] pub mod tables;
 #[doc(hidden)] pub mod topo;
 #[doc(hidden)] pub mod tree_state;
 
+#[doc(hidden)] pub use commit_delta::{CommitDelta, CommitUndo, UndoOp};
 #[doc(hidden)] pub use flags::{NodeFlags, NodeGeomFlags, NodeLayoutFlags};
+#[doc(hidden)] pub use solve_meta::{SCAN_ASPECT_FIT, SCAN_AUTO_LINE_WIDGETS, SCAN_SECURE, SCAN_TRAILING, SCAN_VALID, ScanFlags, SolveMeta};
 #[doc(hidden)] pub use geom::{
     NodeGeom, copy_geom_from, inset_bits_eq, node_target, rect_bits_eq, restore_local_override,
     save_and_override_local, set_local_override, set_placed_geom, set_zero_geom, set_zero_target,

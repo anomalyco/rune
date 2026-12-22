@@ -15,6 +15,7 @@ mod commit_tests;
 pub(crate) mod cull;
 #[cfg(test)]
 mod cull_tests;
+mod lifecycle;
 #[cfg(test)]
 mod park_tests;
 mod partial;
@@ -79,12 +80,13 @@ pub struct StorageStats {
 pub(crate) const UNMOUNTED: u32 = u32::MAX;
 pub(crate) const PARKED: u32 = u32::MAX - 1;
 pub(crate) const PARKED_STAGED: u32 = u32::MAX - 2;
+pub(crate) const EXITING: u32 = u32::MAX - 3;
 
 pub(super) const CHILD_FREE_CLASSES: usize = 5;
 
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn is_mounted(n: u32) -> bool {
-    n < PARKED_STAGED
+    n < EXITING
 }
 
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -147,6 +149,7 @@ pub struct LayoutStore {
     pub(super) dead_children: usize,
     pub(super) parked_count: usize,
     pub(super) staged_parked_count: usize,
+    pub(super) exiting_count: usize,
     pub(super) hidden_cleared_count: usize,
     pub(super) adopted_parked: bool,
     pub(super) partial: PartialCommitLog,
@@ -214,6 +217,7 @@ impl LayoutStore {
             dead_children: 0,
             parked_count: 0,
             staged_parked_count: 0,
+            exiting_count: 0,
             hidden_cleared_count: 0,
             adopted_parked: false,
             partial: PartialCommitLog::default(),
@@ -274,6 +278,7 @@ impl LayoutStore {
         self.dead_children = 0;
         self.parked_count = 0;
         self.staged_parked_count = 0;
+        self.exiting_count = 0;
         self.hidden_cleared_count = 0;
         self.adopted_parked = false;
         self.partial.clear();
