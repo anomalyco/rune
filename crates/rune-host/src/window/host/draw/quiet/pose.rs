@@ -18,8 +18,10 @@ const MAX_RETAINED_CAP: usize = 4096;
 
 rune_core::tls::thread_local! {
     static LOOP_PATCHED_SCRATCH: RefCell<Option<Vec<u32>>> = const { RefCell::new(None) };
+    static LOOP_PATCHED_IN_FLIGHT: Cell<usize> = const { Cell::new(0) };
+    static LOOP_PATCHED_POISONED: Cell<bool> = const { Cell::new(false) };
+    static LOOP_PATCHED_TRIMMED: Cell<bool> = const { Cell::new(false) };
     static LOOP_PATCHED_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
-    static LOOP_PATCHED_CHECKOUT_EPOCH: Cell<u64> = const { Cell::new(0) };
     static LOOP_PATCHED_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -56,18 +58,18 @@ fn bump_rest_epoch() -> Option<u64> {
 
 fn park_scratch(buf: Vec<u32>, expected_epoch: u64) {
     let stale_epoch = expected_epoch.wrapping_add(1);
-    let buf_cap = buf.capacity();
     let mut incoming = Some(buf);
     LOOP_PATCHED_SCRATCH
         .try_with(|cell| {
             if let Ok(mut slot) = cell.try_borrow_mut()
+                && slot.is_none()
+                && !LOOP_PATCHED_POISONED.try_with(Cell::get).unwrap_or(true)
                 && LOOP_PATCHED_REST_EPOCH
                     .try_with(Cell::get)
                     .unwrap_or(stale_epoch)
                     == expected_epoch
-                && slot.as_ref().is_none_or(|cur| buf_cap > cur.capacity())
             {
-                std::mem::swap(&mut *slot, &mut incoming);
+                *slot = incoming.take();
             }
         })
         .ok();
@@ -76,6 +78,9 @@ fn park_scratch(buf: Vec<u32>, expected_epoch: u64) {
 
 fn trim_loop_patched_scratch() {
     let epoch = bump_rest_epoch();
+    if LOOP_PATCHED_IN_FLIGHT.try_with(Cell::get).unwrap_or(0) > 0 {
+        LOOP_PATCHED_TRIMMED.try_with(|flag| flag.set(true)).ok();
+    }
     let Some(mut buf) = take_slot() else {
         return;
     };
@@ -83,6 +88,10 @@ fn trim_loop_patched_scratch() {
         drop(buf);
         return;
     };
+    if LOOP_PATCHED_POISONED.try_with(Cell::get).unwrap_or(true) {
+        drop(buf);
+        return;
+    }
     if clear_and_cap_vec(&mut buf, ACTIVE_TRIM_CAP) > 0 {
         park_scratch(buf, epoch);
     }
@@ -90,6 +99,9 @@ fn trim_loop_patched_scratch() {
 
 fn release_loop_patched_scratch() {
     bump_rest_epoch();
+    if LOOP_PATCHED_IN_FLIGHT.try_with(Cell::get).unwrap_or(0) > 0 {
+        LOOP_PATCHED_POISONED.try_with(|flag| flag.set(true)).ok();
+    }
     let evicted = take_slot();
     drop(evicted);
 }
@@ -115,12 +127,15 @@ fn ensure_hooks_registered() {
 #[inline]
 #[doc(hidden)] pub fn take_loop_patched_scratch() -> Vec<u32> {
     ensure_hooks_registered();
-    if let Ok(epoch) = LOOP_PATCHED_REST_EPOCH.try_with(Cell::get) {
-        LOOP_PATCHED_CHECKOUT_EPOCH
-            .try_with(|slot| slot.set(epoch))
-            .ok();
-    }
-    let mut out = take_slot().unwrap_or_default();
+    LOOP_PATCHED_IN_FLIGHT
+        .try_with(|depth| depth.set(depth.get().saturating_add(1)))
+        .ok();
+    let poisoned = LOOP_PATCHED_POISONED.try_with(Cell::get).unwrap_or(true);
+    let mut out = if poisoned {
+        Vec::new()
+    } else {
+        take_slot().unwrap_or_default()
+    };
     out.clear();
     out
 }
@@ -128,23 +143,41 @@ fn ensure_hooks_registered() {
 /// Recycles a `loop_step` patched-indices buffer back into the UI-thread scratch slot (bounded).
 #[inline]
 #[doc(hidden)] pub fn recycle_loop_patched_scratch(mut buf: Vec<u32>) {
+    let depth = LOOP_PATCHED_IN_FLIGHT.try_with(Cell::get).unwrap_or(0);
+    if depth == 0 {
+        drop(buf);
+        return;
+    }
+    let new_d = depth - 1;
+    LOOP_PATCHED_IN_FLIGHT.try_with(|d| d.set(new_d)).ok();
+    let was_poisoned = LOOP_PATCHED_POISONED.try_with(Cell::get).unwrap_or(true);
+    let was_trimmed = LOOP_PATCHED_TRIMMED.try_with(Cell::get).unwrap_or(false);
+    if new_d == 0 {
+        LOOP_PATCHED_POISONED.try_with(|flag| flag.set(false)).ok();
+        LOOP_PATCHED_TRIMMED.try_with(|flag| flag.set(false)).ok();
+    }
+    if was_poisoned {
+        drop(buf);
+        if new_d == 0 {
+            let evicted = take_slot();
+            drop(evicted);
+        }
+        return;
+    }
     buf.clear();
     if buf.capacity() == 0 {
         return;
     }
-    let Ok(expected_epoch) = LOOP_PATCHED_CHECKOUT_EPOCH.try_with(Cell::get) else {
+    let cap_limit = if was_trimmed {
+        ACTIVE_TRIM_CAP
+    } else {
+        MAX_RETAINED_CAP
+    };
+    let Ok(expected_epoch) = LOOP_PATCHED_REST_EPOCH.try_with(Cell::get) else {
+        drop(buf);
         return;
     };
-    let stale_epoch = expected_epoch.wrapping_add(1);
-    if LOOP_PATCHED_REST_EPOCH
-        .try_with(Cell::get)
-        .unwrap_or(stale_epoch)
-        != expected_epoch
-    {
-        return;
-    }
-    ensure_hooks_registered();
-    if clear_and_cap_vec(&mut buf, MAX_RETAINED_CAP) > 0 {
+    if clear_and_cap_vec(&mut buf, cap_limit) > 0 {
         park_scratch(buf, expected_epoch);
     }
 }

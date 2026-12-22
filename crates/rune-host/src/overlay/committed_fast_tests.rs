@@ -113,24 +113,20 @@ fn inline_batches_one_two_and_three_plus_preserve_fifo_and_promotion() {
     assert_eq!(state.pop_next_ready(), None);
     assert!(state.is_empty());
 
-    // Wrapped VecDeque (len 2 inline path and len 5 overflow path) keeps logical FIFO order.
+    // Genuinely wrapped VecDeque (len 2 inline path and len 5 overflow path) keeps FIFO order.
     let mut wrapped_two = VecDeque::with_capacity(4);
-    wrapped_two.push_back(1_u64);
-    wrapped_two.push_back(2_u64);
-    wrapped_two.push_back(3_u64);
-    assert_eq!(wrapped_two.pop_front(), Some(1_u64));
-    assert_eq!(wrapped_two.pop_front(), Some(2_u64));
+    wrapped_two.push_front(3_u64);
     wrapped_two.push_back(4_u64);
+    assert!(!wrapped_two.as_slices().1.is_empty());
     assert!(state.push(Batch::WaitingCommit { ids: wrapped_two }).is_empty());
 
     let mut wrapped_five = VecDeque::with_capacity(6);
-    for v in 0_u64..5_u64 {
-        wrapped_five.push_back(v);
-    }
-    assert_eq!(wrapped_five.pop_front(), Some(0_u64));
-    assert_eq!(wrapped_five.pop_front(), Some(1_u64));
+    wrapped_five.push_front(3_u64);
+    wrapped_five.push_front(2_u64);
+    wrapped_five.push_back(4_u64);
     wrapped_five.push_back(5_u64);
     wrapped_five.push_back(6_u64);
+    assert!(!wrapped_five.as_slices().1.is_empty());
     assert!(state.push(Batch::WaitingCommit { ids: wrapped_five }).is_empty());
     assert_eq!(
         state.take_waiting_ids(),
@@ -376,7 +372,8 @@ fn completed_scratch_reuses_and_caps_at_limit() {
 #[test]
 fn loop_patched_scratch_reentrancy_trim_and_rest_hooks() {
     run_on_fresh_thread(|| {
-        // Cold take starts empty with zero allocation.
+        // Cold take starts empty with zero allocation; stray recycle before take is dropped.
+        recycle_loop_patched_scratch(Vec::with_capacity(64));
         let mut first = take_loop_patched_scratch();
         assert!(first.is_empty());
         assert_eq!(first.capacity(), 0);
@@ -387,6 +384,7 @@ fn loop_patched_scratch_reentrancy_trim_and_rest_hooks() {
         recycle_loop_patched_scratch(first);
 
         // Next take clears and reuses capacity; nested take gets a fresh empty Vec.
+        // First recycle fills the empty slot; a later larger recycle does not overwrite it.
         let outer = take_loop_patched_scratch();
         assert!(outer.is_empty());
         assert!(outer.capacity() >= first_cap);
@@ -396,10 +394,11 @@ fn loop_patched_scratch_reentrancy_trim_and_rest_hooks() {
         inner.reserve_exact(128);
         let inner_cap = inner.capacity();
         assert!(inner_cap >= 128);
+        let outer_ptr = outer.as_ptr();
         recycle_loop_patched_scratch(outer);
         recycle_loop_patched_scratch(inner);
         let mut reused = take_loop_patched_scratch();
-        assert!(reused.capacity() >= inner_cap);
+        assert_eq!(reused.as_ptr(), outer_ptr);
 
         // Oversized buffer is capped at `MAX_RETAINED_CAP` (4096) on recycle.
         reused.reserve_exact(8_192);
@@ -407,7 +406,7 @@ fn loop_patched_scratch_reentrancy_trim_and_rest_hooks() {
         recycle_loop_patched_scratch(reused);
         let capped = take_loop_patched_scratch();
         assert!(capped.capacity() <= 4096);
-        drop(capped);
+        recycle_loop_patched_scratch(capped);
 
         // Small buffer (`<= ACTIVE_TRIM_CAP` = 64) remains warm across trim hooks.
         run_thread_rest_hooks();
@@ -422,7 +421,7 @@ fn loop_patched_scratch_reentrancy_trim_and_rest_hooks() {
             assert!(after_small_trim.capacity() <= 64);
         }
 
-        // Larger buffer trims down to `<= 64` on trim hooks, then evicts to 0 on rest hooks.
+        // Larger parked buffer trims down to `<= 64` on trim hooks, then evicts to 0 on rest hooks.
         after_small_trim.reserve_exact(256);
         assert!(after_small_trim.capacity() >= 256);
         recycle_loop_patched_scratch(after_small_trim);
@@ -437,41 +436,98 @@ fn loop_patched_scratch_reentrancy_trim_and_rest_hooks() {
         run_thread_rest_hooks();
         let after_rest = take_loop_patched_scratch();
         assert_eq!(after_rest.capacity(), 0);
-
-        // Rest or trim hook firing while a buffer is checked out rejects recycling it.
-        let mut stale_rest = after_rest;
-        stale_rest.reserve_exact(64);
-        run_thread_rest_hooks();
-        recycle_loop_patched_scratch(stale_rest);
-        let mut fresh_after_stale_rest = take_loop_patched_scratch();
-        assert_eq!(fresh_after_stale_rest.capacity(), 0);
-
-        fresh_after_stale_rest.reserve_exact(128);
-        run_thread_trim_hooks();
-        recycle_loop_patched_scratch(fresh_after_stale_rest);
-        let mut parked = take_loop_patched_scratch();
-        assert_eq!(parked.capacity(), 0);
+        recycle_loop_patched_scratch(after_rest);
 
         // Active `RefCell::borrow_mut` contention never panics or overwrites the parked slot.
+        let mut parked = take_loop_patched_scratch();
         parked.reserve_exact(48);
         let parked_cap = parked.capacity();
         recycle_loop_patched_scratch(parked);
         with_loop_patched_scratch_borrowed_for_test(|| {
-            let nested = take_loop_patched_scratch();
+            let mut nested = take_loop_patched_scratch();
             assert!(nested.is_empty());
             assert_eq!(nested.capacity(), 0);
-            let mut contending = Vec::with_capacity(96);
-            contending.push(7_u32);
-            recycle_loop_patched_scratch(contending);
+            nested.reserve_exact(96);
+            nested.push(7_u32);
+            recycle_loop_patched_scratch(nested);
+            recycle_loop_patched_scratch(Vec::with_capacity(96));
         });
         let intact = take_loop_patched_scratch();
         assert!(intact.capacity() >= parked_cap);
-        drop(intact);
+        recycle_loop_patched_scratch(intact);
 
         with_loop_patched_scratch_borrowed_for_test(|| {
             run_thread_trim_hooks();
             run_thread_rest_hooks();
         });
+        run_thread_rest_hooks();
+    });
+}
+
+#[test]
+fn loop_patched_scratch_poison_and_trim_are_order_independent() {
+    // 1. `take(A) -> rest -> take(B) -> recycle(A) -> recycle(B)`: both dropped, slot empty.
+    run_on_fresh_thread(|| {
+        let mut a = take_loop_patched_scratch();
+        a.reserve_exact(64);
+        run_thread_rest_hooks();
+        let mut b = take_loop_patched_scratch();
+        assert_eq!(b.capacity(), 0);
+        b.reserve_exact(128);
+        recycle_loop_patched_scratch(a);
+        recycle_loop_patched_scratch(b);
+        let next = take_loop_patched_scratch();
+        assert_eq!(next.capacity(), 0);
+        recycle_loop_patched_scratch(next);
+    });
+
+    // 2. `take(A) -> rest -> take(B) -> recycle(B) -> recycle(A)`: both dropped, slot empty.
+    run_on_fresh_thread(|| {
+        let mut a = take_loop_patched_scratch();
+        a.reserve_exact(64);
+        run_thread_rest_hooks();
+        let mut b = take_loop_patched_scratch();
+        assert_eq!(b.capacity(), 0);
+        b.reserve_exact(128);
+        recycle_loop_patched_scratch(b);
+        recycle_loop_patched_scratch(a);
+        let next = take_loop_patched_scratch();
+        assert_eq!(next.capacity(), 0);
+        recycle_loop_patched_scratch(next);
+    });
+
+    // 3. `take(A) -> rest -> recycle(A) -> take(C) -> recycle(C)`: `C` parks cleanly after depth 0.
+    run_on_fresh_thread(|| {
+        let mut a = take_loop_patched_scratch();
+        a.reserve_exact(64);
+        run_thread_rest_hooks();
+        recycle_loop_patched_scratch(a);
+
+        let mut c = take_loop_patched_scratch();
+        assert_eq!(c.capacity(), 0);
+        c.reserve_exact(48);
+        let c_cap = c.capacity();
+        let c_ptr = c.as_ptr();
+        recycle_loop_patched_scratch(c);
+
+        let reused = take_loop_patched_scratch();
+        assert_eq!(reused.as_ptr(), c_ptr);
+        assert!(reused.capacity() >= c_cap);
+        recycle_loop_patched_scratch(reused);
+        run_thread_rest_hooks();
+    });
+
+    // 4. `take(A) -> trim -> recycle(A)`: `A` is capped to `<= ACTIVE_TRIM_CAP` (64).
+    run_on_fresh_thread(|| {
+        let mut a = take_loop_patched_scratch();
+        a.reserve_exact(256);
+        assert!(a.capacity() >= 256);
+        run_thread_trim_hooks();
+        recycle_loop_patched_scratch(a);
+
+        let trimmed = take_loop_patched_scratch();
+        assert!(trimmed.capacity() <= 64);
+        recycle_loop_patched_scratch(trimmed);
         run_thread_rest_hooks();
     });
 }
