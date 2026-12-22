@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use crate::model::NodeId;
 use crate::roles::TextSelection;
@@ -64,6 +64,29 @@ rune_core::tls::thread_local! {
             next: 0,
         })
     };
+    static REST_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn clear_checkpoints() {
+    CHECKPOINTS
+        .try_with(|cell| {
+            let evicted = match cell.try_borrow_mut() {
+                Ok(mut ring) => {
+                    ring.next = 0;
+                    std::mem::take(&mut ring.slots)
+                }
+                Err(_) => return,
+            };
+            drop(evicted);
+        })
+        .ok();
+}
+
+fn register_rest_hook_once() {
+    let register = REST_REGISTERED.try_with(|f| !f.replace(true)).unwrap_or(false);
+    if register {
+        rune_core::rest_hooks::register_thread_rest_hook(clear_checkpoints);
+    }
 }
 
 fn edge_sample(s: &str) -> [u8; 32] {
@@ -85,7 +108,7 @@ fn with_checkpoints_total<R>(
         return f(&[Mark { byte: 0, utf16: 0, usv: 0, newlines: 0 }], None);
     }
     let edge = edge_sample(s);
-    CHECKPOINTS.with(|cell| {
+    let (inserted, out) = CHECKPOINTS.with(|cell| {
         let mut ring = cell.borrow_mut();
         if let Some(hit) = ring
             .slots
@@ -93,23 +116,40 @@ fn with_checkpoints_total<R>(
             .flatten()
             .find(|c| c.content_key == content_key && c.len == s.len() && c.edge == edge)
         {
-            return f(hit.marks.as_slice(), Some(hit.total_usv));
+            return (false, f(hit.marks.as_slice(), Some(hit.total_usv)));
         }
         let mut marks = Vec::with_capacity(s.len() / CHECKPOINT_STRIDE + 2);
-        marks.push(Mark { byte: 0, utf16: 0, usv: 0, newlines: 0 });
         let mut usv = 0usize;
         let mut utf16 = 0usize;
         let mut newlines = 0usize;
-        let mut next_at = CHECKPOINT_STRIDE;
-        for (k, ch) in s.char_indices() {
-            if k >= next_at {
-                marks.push(Mark { byte: k, utf16, usv, newlines });
-                next_at = k + CHECKPOINT_STRIDE;
+        let mut pos = 0usize;
+        while pos < s.len() {
+            marks.push(Mark { byte: pos, utf16, usv, newlines });
+            let target = pos.saturating_add(CHECKPOINT_STRIDE).min(s.len());
+            let end = s.floor_char_boundary(target);
+            let chunk = &s[pos..end];
+            if chunk.is_ascii() {
+                usv += chunk.len();
+                utf16 += chunk.len();
+                newlines += count_newlines_slice(chunk);
+            } else {
+                for ch in chunk.chars() {
+                    usv += 1;
+                    utf16 += ch.len_utf16();
+                    if ch == '\n' {
+                        newlines += 1;
+                    }
+                }
             }
-            usv += 1;
-            utf16 += ch.len_utf16();
-            if ch == '\n' {
-                newlines += 1;
+            pos = end;
+            if end < target
+                && let Some(ch) = s[end..].chars().next()
+            {
+                // Straddling multi-byte char started before `target` and is never `'\n'`;
+                // consume it so the next mark lands at the first boundary `>= target`.
+                usv += 1;
+                utf16 += ch.len_utf16();
+                pos = end + ch.len_utf8();
             }
         }
         let idx = ring.next % CHECKPOINT_SLOTS;
@@ -124,8 +164,12 @@ fn with_checkpoints_total<R>(
         let (marks, total) = ring.slots[idx]
             .as_ref()
             .map_or((&[][..], None), |c| (c.marks.as_slice(), Some(c.total_usv)));
-        f(marks, total)
-    })
+        (true, f(marks, total))
+    });
+    if inserted {
+        register_rest_hook_once();
+    }
+    out
 }
 
 fn with_checkpoints<R>(s: &str, content_key: u64, f: impl FnOnce(&[Mark]) -> R) -> R {

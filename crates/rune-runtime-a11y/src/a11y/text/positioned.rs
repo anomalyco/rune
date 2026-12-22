@@ -6,7 +6,7 @@
 //! footprint. Scaling (`El::live_scale`, `PositionedText::view_box`) and scrolling transform
 //! source coordinates linearly without re-segmenting the page.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::mem::size_of;
 use std::sync::Arc;
@@ -125,6 +125,31 @@ impl WordStartCache {
 
 rune_core::tls::thread_local! {
     static WORD_STARTS: RefCell<WordStartCache> = RefCell::new(WordStartCache::default());
+    static REST_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn clear_word_starts_cache() {
+    WORD_STARTS
+        .try_with(|cell| {
+            let evicted = match cell.try_borrow_mut() {
+                Ok(mut cache) => {
+                    let entries = std::mem::take(&mut cache.entries);
+                    let order = std::mem::take(&mut cache.order);
+                    cache.bytes = 0;
+                    (entries, order)
+                }
+                Err(_) => return,
+            };
+            drop(evicted);
+        })
+        .ok();
+}
+
+fn register_rest_hook_once() {
+    let register = REST_REGISTERED.try_with(|f| !f.replace(true)).unwrap_or(false);
+    if register {
+        rune_core::rest_hooks::register_thread_rest_hook(clear_word_starts_cache);
+    }
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -171,15 +196,19 @@ fn is_continuation_word_start(text: &str, line_start: usize, split_byte: usize, 
         .nth(2)
         .map_or(line_vis_end, |(i, _)| split_byte + i);
     let window = &text[left_start..right_end];
-    let mut lengths = Vec::with_capacity(4);
+    // `left_start` backs up at most 2 chars and `right_end` advances at most 2 chars, so
+    // `window` holds at most 4 Unicode scalar values (each 1..=4 UTF-8 bytes).
+    let (mut lengths, mut n) = ([0u8; 8], 0usize);
     let mut split_char = 0usize;
     for (off, ch) in window.char_indices() {
         if left_start + off < split_byte {
             split_char += 1;
         }
-        lengths.push(ch.len_utf8() as u8);
+        debug_assert!(n < lengths.len());
+        lengths[n] = ch.len_utf8() as u8;
+        n += 1;
     }
-    rune_text::segmenter::word_starts_for_lengths(window, &lengths)
+    rune_text::segmenter::word_starts_for_lengths(window, &lengths[..n])
         .contains(&(split_char as u8))
 }
 
@@ -252,7 +281,14 @@ fn build_word_starts(text: &str, chunks: &[PositionedA11yChunk]) -> WordStarts {
         return None;
     }
 
-    let word_starts = WORD_STARTS.with_borrow_mut(|c| c.get_or_build(pt.id(), text, &chunks));
+    let (word_starts, inserted) = WORD_STARTS.with_borrow_mut(|c| {
+        let was_empty = c.entries.is_empty();
+        let built = c.get_or_build(pt.id(), text, &chunks);
+        (built, was_empty && !c.entries.is_empty())
+    });
+    if inserted {
+        register_rest_hook_once();
+    }
     let sx = if tf.sx.is_finite() { tf.sx.max(0.0) } else { 0.0 };
 
     let mut out = Vec::with_capacity(chunks.len());
@@ -275,3 +311,7 @@ fn build_word_starts(text: &str, chunks: &[PositionedA11yChunk]) -> WordStarts {
     }
     Some(out)
 }
+
+#[cfg(test)]
+#[path = "positioned_tests.rs"]
+mod tests;
