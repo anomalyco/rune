@@ -71,10 +71,34 @@ impl RuntimeCore {
         let mut scratch = std::mem::take(&mut self.commit.apply_scratch);
         let mut old_scratch = std::mem::take(&mut scratch.old_tree);
         old_scratch.populate(self.tree.slot_cap(), &undo, &delta.inserted);
+        self.tree.flush_pending_scene_unmounts(&mut self.scene);
         if !self.scene.is_empty()
-            && (!delta.removed.is_empty() || !delta.updated.is_empty() || !delta.inserted.is_empty() || !delta.parked.is_empty() || !delta.unparked.is_empty())
+            && (!delta.removed.is_empty() || !delta.updated.is_empty() || !delta.inserted.is_empty() || !delta.unparked.is_empty() || !undo.overwritten_parked.is_empty())
         {
-            for &s in delta.removed.iter().chain(&delta.parked).chain(&delta.inserted).chain(&delta.unparked) {
+            if self.scene.has_parked() {
+                for &(s, ref old_n, _) in &undo.overwritten_parked {
+                    if !self.scene.unmount_parked_slot(s as u32) {
+                        self.scene.unmount_parked_id(old_n.id);
+                    }
+                }
+                for &s in delta.inserted.iter().chain(&delta.updated) {
+                    if self.tree.is_present(s) {
+                        self.scene.unmount_parked_id(self.tree.node(s).id);
+                    }
+                }
+                for &s in &delta.unparked {
+                    if !self.scene.is_parked_slot(s as u32)
+                        || self.scene.external_slot_id(s as u32) != Some(self.tree.node(s).id)
+                    {
+                        self.scene.clear_external_slot(s as u32);
+                    }
+                }
+            } else {
+                for &s in &delta.unparked {
+                    self.scene.clear_external_slot(s as u32);
+                }
+            }
+            for &s in delta.removed.iter().chain(&delta.inserted) {
                 self.scene.clear_external_slot(s as u32);
             }
             if !delta.updated.is_empty() {
@@ -435,6 +459,18 @@ impl RuntimeCore {
                     || (!self.tree.aspect_snap.is_empty() && self.tree.aspect_snap.contains(&id));
 
                 let is_implicit = self.tree.is_implicit_static(i);
+                let was_unparked_scene = !is_implicit
+                    && self.scene.has_parked()
+                    && self.scene.is_parked_slot(i as u32)
+                    && self.scene.external_slot_id(i as u32) == Some(id);
+                if was_unparked_scene {
+                    if let Some(p) = parent && self.tree.is_implicit_static(p) {
+                        scene_access::ensure_scene_mounted_in_apply(
+                            &mut self.tree, &mut self.scene, &taffy, &old_scratch, &undo, p, true,
+                        );
+                    }
+                    self.scene.unpark_subtree(i as u32, parent.map(|p| p as u32));
+                }
                 let mut existing_slot = if is_implicit {
                     None
                 } else {
@@ -614,7 +650,15 @@ impl RuntimeCore {
                     self.mount_animated_node_cold(i, parent_id, scene_rect, was_exiting, mount);
                     if join_edge { self.join_reflow_edge(&taffy, &old_scratch, &undo, i); }
                     if self.scene.phase(id) != Some(PresencePhase::Present) { entering_ids.insert(id); }
-                } else if tx.commit.lands() { self.scene.enter_now(id); }
+                } else if tx.commit.lands() {
+                    self.scene.enter_now(id);
+                } else if was_unparked_scene
+                    && !enters_at_once && !instant_entrances && !mount_whole_now && !virtual_mount
+                    && !self.mounts_unseen_at(&mut unseen, self.tree.old_tree_view(&old_scratch, &undo), self.tree.prev_geom(&taffy), apply_geom(&self.tree, &taffy), &delta, i, old)
+                {
+                    self.scene.reenter(id);
+                    if self.scene.phase(id) != Some(PresencePhase::Present) { entering_ids.insert(id); }
+                }
                 if self.tree.first_present_child(i).is_some()
                     && let Some(slot) = existing_slot.or_else(|| self.scene.slot_of(id))
                 {
@@ -654,7 +698,8 @@ impl RuntimeCore {
                         && !tx.commit.lands()
                         && !first
                         && !self.reduced_motion;
-                    let snap_frame = out_of_sight || hidden_snap || held.get(i).copied().unwrap_or(false)
+                    let unparked_snap = was_unparked_scene || (!was_exiting && old.is_none() && !delta.unparked.is_empty());
+                    let snap_frame = out_of_sight || hidden_snap || unparked_snap || held.get(i).copied().unwrap_or(false)
                         || unkeyed_snap.get(i).copied().unwrap_or(false) || (!unfroze_ids.is_empty() && unfroze_ids.contains(&id));
                     land_reflow |= snap_frame;
                     let layout_anim = if snap_frame {

@@ -381,3 +381,95 @@ fn warm_tab_switch_reuses_slots_and_headers_without_slot_growth() {
     assert_eq!(rt_m.commit.memo_reuse.parked.splice_count(), splices0 + 4);
     assert_eq!(rt_m.commit.memo_reuse.parked.core_reuse_count(), reuses0 + 4);
 }
+
+#[test]
+fn scene_park_and_unpark_preserves_materialized_root_and_unmounts_on_eviction() {
+    use rune_motion::{SCENE_NONE, Transition};
+
+    struct ParkSceneState {
+        use_memo: bool,
+        active_tab: usize,
+        tab_a_ver: u32,
+    }
+
+    fn view(s: &ParkSceneState, _: &mut Cx<ParkSceneState>) -> El {
+        let body = if s.active_tab == 0 {
+            let build = || {
+                col()
+                    .transition(Transition::opacity())
+                    .children((0..MIN_PARK_LEN + 2).map(|i| el().size(10.0, 10.0).key(format!("m-{i}"))))
+            };
+            if s.use_memo { memo("scene-tab-a", s.tab_a_ver, build) } else { build().key("scene-tab-a") }
+        } else {
+            let build = || {
+                col()
+                    .children((0..MIN_PARK_LEN + 2).map(|i| el().size(10.0, 10.0).key(format!("p-{i}"))))
+            };
+            if s.use_memo { memo("scene-tab-b", 0u32, build) } else { build().key("scene-tab-b") }
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let mut rt_m = Runtime::new(
+        ParkSceneState { use_memo: true, active_tab: 0, tab_a_ver: 0 },
+        view,
+        (240.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    let mut rt_f = Runtime::new(
+        ParkSceneState { use_memo: false, active_tab: 0, tab_a_ver: 0 },
+        view,
+        (240.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    step_both(&mut rt_m, &mut rt_f, 0.0, "ps-init", |_| {});
+    let slot_a = rt_m.tree.find_present_slot(|n| n.key.as_deref() == Some("scene-tab-a")).expect("scene-tab-a");
+    let id_a = rt_m.tree.node(slot_a).id;
+    let scene_slot_a = rt_m.scene.slot_of(id_a).expect("custom transition root is materialized in Scene");
+    assert_ne!(rt_m.scene.slot_raw(slot_a as u32), SCENE_NONE);
+    assert!(!rt_m.scene.is_parked_slot(slot_a as u32));
+
+    // Park materialized Tab A by switching to implicit-static Tab B.
+    step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "ps-park-a", |rt| {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.active_tab = 1;
+        });
+    });
+    assert!(rt_m.scene.is_parked_slot(slot_a as u32), "materialized root must stay parked in Scene");
+    assert!(rt_m.scene.contains(id_a));
+    assert_eq!(rt_m.scene.slot_of(id_a), Some(scene_slot_a), "parking must not unmount/remount");
+    let slot_b = rt_m.tree.find_present_slot(|n| n.key.as_deref() == Some("scene-tab-b")).expect("scene-tab-b");
+    assert!(rt_m.tree.is_implicit_static(slot_b));
+    assert_eq!(rt_m.scene.slot_raw(slot_b as u32), SCENE_NONE);
+
+    // Warm switch back to Tab A unparks the exact same Scene node and leaves implicit Tab B unmaterialized.
+    let splices0 = rt_m.commit.memo_reuse.parked.splice_count();
+    step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "ps-unpark-a", |rt| {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.active_tab = 0;
+        });
+    });
+    assert_eq!(rt_m.commit.memo_reuse.parked.splice_count(), splices0 + 1);
+    assert!(!rt_m.scene.is_parked_slot(slot_a as u32));
+    assert_eq!(rt_m.scene.slot_of(id_a), Some(scene_slot_a), "warm unpark must keep same Scene slot");
+    assert_eq!(rt_m.scene.slot_raw(slot_b as u32), SCENE_NONE, "parking implicit-static tab must not materialize it");
+    assert!(!rt_m.scene.is_parked_slot(slot_b as u32));
+
+    // Park Tab A again, then evict by memo cache clear -> Scene node is cleanly unmounted.
+    step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "ps-park-a-2", |rt| {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.active_tab = 1;
+        });
+    });
+    assert!(rt_m.scene.is_parked_slot(slot_a as u32));
+    {
+        let core = rt_m.core_mut();
+        core.commit.evict_memo_prefix("scene-tab-a", &mut core.tree, &mut core.scene);
+    }
+    assert!(!rt_m.scene.is_parked_slot(slot_a as u32));
+    assert!(!rt_m.scene.contains(id_a), "evicted parked root must be unmounted from Scene");
+    assert!(!rt_m.scene.has_parked());
+}

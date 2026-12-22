@@ -296,7 +296,7 @@ impl Measurement<'_> {
             return;
         }
         if !memo.dead_built_ids().is_empty() {
-            self.memo_reuse.evict_built_ids(memo.dead_built_ids(), Some(&mut *self.layout), Some(&mut *self.tree));
+            self.memo_reuse.evict_built_ids(memo.dead_built_ids(), Some(&mut *self.layout), Some(&mut *self.tree), None);
             memo.clear_dead_built_ids();
         }
         *self.memo = memo;

@@ -150,12 +150,14 @@ impl PaintBuildCoreExt for RuntimeCore {
             }
             self.apply_row_pose(i, &mut pinh, &mut pcold_buf, s);
             if self.tree.node(i).above.is_some() && !self.apply_anchored_overlay_cold(i, node_id, parent_cold, &p, &mut pinh, &mut pcold_buf) { continue; }
-            if self.paint.spatial.needs_promoted_scope_check() { cold::try_open_spatial_promoted_cold(self, (i, is_flight, raised, s), &mut p, &mut pinh, &mut pinh_clips, &mut pcold_buf, &layers); }
+            let mut p0_ok = !has_snapshot && !snap_disabled && raw_blur == 0.0;
+            if self.paint.spatial.needs_promoted_scope_check() { p0_ok = false; cold::try_open_spatial_promoted_cold(self, (i, is_flight, raised, s), &mut p, &mut pinh, &mut pinh_clips, &mut pcold_buf, &layers); }
             let kids_fade = if self.tree.has_sticky { self.apply_sticky_inh(i, node_parent, &p, &mut pinh, &mut pinh_clips, &mut pcold_buf, &layers) } else { 1.0 };
             let node_vp = self.paint.spatial.active_cull_vp(vp);
             #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
             if tree_order { self.paint.keep.or_insert().cur_paint_index = cur_paint_index; }
-            if let Some(len) = self.keep_or_paint(i, &pinh, pinh_clips, pcold_buf.as_ref(), &mut glyph_count, tree_order)
+            let p0_hint = p0_ok.then(|| (&p, origin_stack.top_origin_if(i)));
+            if let Some(len) = self.keep_or_paint(i, p0_hint, &pinh, pinh_clips, pcold_buf.as_ref(), &mut glyph_count, tree_order)
                 .or_else(|| (!self.paint.spatial.is_owner_of_top(i)).then(|| self.try_skip_offscreen_subtree(i, &p, raw_blur, &mut origin_stack, &pinh, pinh_clips, pcold_buf.as_ref(), parent_cold, parent_clip_id, node_vp, s, snap_scale, tree_order)).flatten())
             {
                 if let Some(ref mut cur) = slots {

@@ -129,7 +129,8 @@ impl SnapScale {
     }
 
     /// Snaps raw edges `[left, top, right, bottom]` to the 1/64 px grid without deriving width/height.
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn snap_edges_raw(self, e: [f32; 4]) -> [f32; 4] {
         if self.inv_q_pow2 != 0.0 {
             let (q, inv) = (self.q, self.inv_q_pow2);
@@ -159,14 +160,16 @@ impl SnapScale {
 
     /// Snaps edges `[left, top, right, bottom]` and derives the rectangle (bit-identical to
     /// [`snap_edges`]).
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn snap_edges(self, e: [f32; 4]) -> Rect {
         let s = self.snap_edges_raw(e);
         Rect::from_edges(s[0], s[1], s[2], s[3])
     }
 
     /// Snaps a rectangle's four edges to the 1/64 px grid and derives its size from them.
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn snap_rect(self, r: Rect) -> Rect {
         self.snap_edges(r.edges())
     }

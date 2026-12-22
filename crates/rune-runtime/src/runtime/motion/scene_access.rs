@@ -29,9 +29,9 @@ pub use materialize::{
 };
 #[doc(hidden)]
 pub use pose::{
-    offscreen_rect_with_parent_origin, presented_resting_with_parent_origin,
+    ShiftPose, offscreen_rect_with_parent_origin, presented_resting_with_parent_origin,
     presented_stationary_top_down, presented_with_parent_origin, resting_child_world_pose,
-    rigid_child_pose_with_parent_origin,
+    rigid_child_pose_with_parent_origin, shift_pose_with_parent_origin,
 };
 use pose::{
     implicit_base, implicit_exact_rest, implicit_is_presented, implicit_presented, implicit_rest,
@@ -62,6 +62,16 @@ impl<'a> SceneReadCtx<'a> {
 #[inline(always)]
 pub(crate) fn implicit_local_rect(geom: NodeGeom<'_>, tree: &TreeState, slot: usize) -> MRect {
     let n = tree.node(slot);
+    if !geom.prev && n.geom_flags.0 == 0 && !n.deferred_offscreen() {
+        let b = geom.layout.try_box_layout(n.taffy);
+        return MRect::new(b.x, b.y, b.w, b.h);
+    }
+    implicit_local_rect_cold(geom, tree, slot, n)
+}
+
+#[cold]
+#[inline(never)]
+fn implicit_local_rect_cold(geom: NodeGeom<'_>, tree: &TreeState, slot: usize, n: &Node) -> MRect {
     if !n.geom_flags.has_local_override() {
         return geom.local_tree(tree, slot);
     }
@@ -107,7 +117,11 @@ pub(crate) fn is_implicit_slot(tree: &TreeState, slot: usize, id: NodeId) -> boo
 
 #[inline(always)]
 pub(super) fn implicit_slot_of_id(tree: &TreeState, id: NodeId) -> Option<usize> {
-    (tree.implicit_static_count() != 0).then(|| tree.slot_of_id(id)).flatten().filter(|&s| tree.is_implicit_static(s))
+    if tree.implicit_static_count() == 0 {
+        return None;
+    }
+    let s = tree.slot_of_id(id)?;
+    tree.is_implicit_static(s).then_some(s)
 }
 
 #[cfg(debug_assertions)]

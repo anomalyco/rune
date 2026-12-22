@@ -703,7 +703,7 @@ fn async_fallback_arrival_reruns_view_in_pass_two_when_layout_size_changes() {
         .get()
         .expect("layout_size must settle on Frame 0");
     assert!(det.core_mut().text.set_families("IBM Plex Mono", "Inter"));
-    { let core = det.core_mut(); core.commit.clear_memo(&mut core.tree); }
+    { let core = det.core_mut(); core.commit.clear_memo(&mut core.tree, &mut core.scene); }
     det.core_mut().commit.layout.mark_all_dirty();
     assert!(
         !det.core().commit.dirty,

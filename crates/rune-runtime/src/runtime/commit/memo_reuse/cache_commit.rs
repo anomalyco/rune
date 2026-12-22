@@ -234,12 +234,14 @@ impl MemoReuseCache {
 
     /// Commits staged unmounted subtrees into `self.parked` after a rebuild `apply`, evicting
     /// any parked entries that just remounted live and stamping newly parked entries with `now_s`.
+    #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn commit_parked(
         &mut self,
         is_rebuild: bool,
         now_s: f64,
         taffy: &mut LayoutEngine,
         tree: &mut types::TreeState,
+        scene: &mut rune_motion::Scene,
         overwritten_parked: &[(types::NodeSlot, Node, types::SlotTopo)],
     ) {
         self.park_staging_commit = None;
@@ -250,19 +252,20 @@ impl MemoReuseCache {
             &self.flattened_siblings,
             taffy,
             tree,
+            scene,
             overwritten_parked,
         );
         if taffy.take_adopted_parked() || !overwritten_parked.is_empty() {
-            self.parked.evict_invalid_slots(taffy, tree, overwritten_parked);
+            self.parked.evict_invalid_slots(taffy, tree, scene, overwritten_parked);
         }
         if is_rebuild && !self.park_staging.is_empty() {
             for entry in self.park_staging.drain(..) {
-                self.parked.park(entry, taffy, tree, overwritten_parked);
+                self.parked.park(entry, taffy, tree, scene, overwritten_parked);
             }
             self.parked.stamp_pending(now_s);
         } else {
             for entry in self.park_staging.drain(..) {
-                self.parked.release_staged(entry, taffy, tree, overwritten_parked);
+                self.parked.release_staged(entry, taffy, tree, Some(scene), overwritten_parked);
             }
         }
         debug_assert_eq!(taffy.staged_parked_count(), 0);

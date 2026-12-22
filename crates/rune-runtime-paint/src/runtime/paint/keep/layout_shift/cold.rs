@@ -37,12 +37,8 @@ pub(super) struct MutColdNode {
     pub(super) sp_changed: bool, pub(super) new_sp: Option<pixel_snap::Parent>,
 }
 
-#[cold] #[inline(never)] pub(super) fn cold_eq_modulo_layout(cur: &InhCold, old: &InhCold) -> bool {
-    let (mut a, mut b) = (*cur, *old);
-    (a.snap_parent, b.snap_parent, a.group_rect, b.group_rect) = (None, None, inh::DEFAULT_GROUP_RECT, inh::DEFAULT_GROUP_RECT);
-    (a.fade_origin, b.fade_origin, a.paint_fade_origin, b.paint_fade_origin) = (NO_CLIP, NO_CLIP, NO_CLIP, NO_CLIP);
-    (a.snap_steady[0], b.snap_steady[0], a.snap_contain[0], b.snap_contain[0]) = (0.0, 0.0, 0.0, 0.0);
-    a.eq_sans_clip_spill(&b)
+#[inline] pub(super) fn cold_eq_modulo_layout(cur: &InhCold, old: &InhCold) -> bool {
+    std::ptr::eq(cur, old) || cur.eq_modulo_layout(old)
 }
 
 /// Non-scroll, non-ancestor descendants inherit only the enclosing viewport band (`set_from_parent_band`).
@@ -194,7 +190,7 @@ fn glide_by_x(rt: &RuntimeCore, n: &Node, p: &rune_motion::Presented, a: &GlideX
 #[cold] #[inline(never)] pub(super) fn eval_glide_x_copy(rt: &RuntimeCore, plan: &LayoutShiftPlan, idx: usize, (new_drawn, old_drawn): ([f32; 4], [f32; 4]), (old_sp, ent_sp): (Option<pixel_snap::Parent>, Option<pixel_snap::Parent>), (steps, old_flags): (bool, u16), (rigid_x, eff_shift_x, s): (f32, f32, f32)) -> (Option<pixel_snap::Parent>, bool) {
     let n = rt.tree.node(idx);
     let p = rt.scene_presented_at(idx, n.id).unwrap();
-    let (_, next_sp, gl, _) = eval_node_snap_x(rt, n, &p, drawn_to_rx(new_drawn, s), drawn_to_rx(old_drawn, s), old_sp, ent_sp, steps, old_flags, (plan.entering_dx, plan.sp.ddx_px, rigid_x, rigid_x, eff_shift_x), (plan.entering_in_scroll, true, false, false), s).unwrap();
+    let (_, next_sp, gl, _) = eval_node_snap_x(rt, rt.scene_ctx(), idx, n, &p, drawn_to_rx(new_drawn, s), drawn_to_rx(old_drawn, s), old_sp, ent_sp, steps, old_flags, (plan.entering_dx, plan.sp.ddx_px, rigid_x, rigid_x, eff_shift_x), (plan.entering_in_scroll, true, false, false), s).unwrap();
     (next_sp, gl)
 }
 

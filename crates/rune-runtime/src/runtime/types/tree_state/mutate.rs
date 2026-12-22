@@ -22,6 +22,7 @@ impl TreeState {
         self.alive.clear();
         self.parked_bits.clear();
         self.parked_exiting_backup.clear();
+        self.pending_scene_unmounts.clear();
         self.parked_count = 0;
         self.implicit_static_count = 0;
         self.implicit_unpresented_gen = u64::MAX;

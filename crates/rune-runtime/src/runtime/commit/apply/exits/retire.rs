@@ -402,6 +402,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
     instant: bool,
     drew_nothing: &[bool],
     exit_parents: &HashSet<NodeId>,
+    park_scene_roots: &[u32],
     scratch: &mut apply_scratch::ApplyScratch,
     retreating_shadows: &mut HashMap<NodeId, Vec<crate::runtime::motion::tracks::RetreatingShadow>>,
     hover_within: &[String],
@@ -531,11 +532,28 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
         let mut pending_exiting: HashMap<NodeId, usize> = HashMap::default();
         let mut dropped_exiting: HashSet<NodeId> = HashSet::default();
         let mut reinserted_set: HashSet<usize> = HashSet::default();
+        let mut parked_in_scene: HashSet<usize> = HashSet::default();
         let culled = &scratch.culled;
 
         for &(oi, was_removed) in &ordered {
             let Some(old_n) = old.old_node(oi) else { continue };
             let was_parked = was_removed && !tree.is_alive(oi) && tree.is_parked(oi);
+            if was_parked
+                && !parked_in_scene.is_empty()
+                && (parked_in_scene.contains(&oi)
+                    || old_n.parent().is_some_and(|p| parked_in_scene.contains(&p)))
+            {
+                parked_in_scene.insert(oi);
+                actions.push(RetireAction::Drop {
+                    oi,
+                    was_removed,
+                    was_parked: true,
+                    undo_ref: UndoRef::None,
+                    park: false,
+                    retire_text_only: false,
+                });
+                continue;
+            }
             let undo_ref = if was_removed && !was_parked {
                 find_undo_ref(undo, &undo_map, oi)
             } else {
@@ -593,7 +611,38 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                         note_cut_unmounted_cold(l, cut_unmounted, old_n);
                     }
                     if old_in_scene {
-                        scene.unmount(old_n.id);
+                        if was_parked
+                            && !is_exiting
+                            && park_scene_roots.binary_search(&(oi as u32)).is_ok()
+                            && scene.park_subtree(oi as u32)
+                        {
+                            parked_in_scene.insert(oi);
+                        } else {
+                            if !park_scene_roots.is_empty() {
+                                for &r in park_scene_roots {
+                                    let rs = r as usize;
+                                    if parked_in_scene.contains(&rs)
+                                        || !tree.is_parked(rs)
+                                        || tree.is_alive(rs)
+                                        || matches!(scene.phase_by_slot(r), Some(PresencePhase::Exiting { .. }))
+                                        || old.old_node(rs).is_some_and(|rn| tree.index_of_id(rn.id).is_some_and(|i| tree.is_present(i)))
+                                    {
+                                        continue;
+                                    }
+                                    let mut anc = old.old_parent_of(rs);
+                                    while let Some(a) = anc {
+                                        if a == oi {
+                                            if scene.park_subtree(r) {
+                                                parked_in_scene.insert(rs);
+                                            }
+                                            break;
+                                        }
+                                        anc = old.old_parent_of(a);
+                                    }
+                                }
+                            }
+                            scene.unmount(old_n.id);
+                        }
                     }
                     if !was_removed {
                         dropped_exiting.insert(old_n.id);

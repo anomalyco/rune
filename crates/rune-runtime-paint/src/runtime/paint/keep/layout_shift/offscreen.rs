@@ -307,12 +307,9 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                     ex.cold.get().is_some_and(|c| c.elided.is_some() || c.scroll.is_some() || c.rare.get().is_some_and(|r|
                         r.growth.is_some() || r.above.is_some() || r.sticky.is_some() || r.retired_size_frac != 0 || r.portal.is_some()
                     )) || ex.text.as_ref().is_some_and(|nt| {
-                        let sp = &*nt.spec;
-                        if sp.paint_bleed_pt() != 0.0 { return true; }
-                        if let Some(tc) = sp.cold.get() {
-                            if !tc.line_layouts.is_empty() { return true; }
-                            any_inline_parent |= !tc.inline_boxes.is_empty() || !tc.line_widgets.is_empty();
-                        }
+                        let Some(te) = nt.spec.cold.get().and_then(|tc| tc.rare.get()).and_then(|r| r.extra.get()) else { return false; };
+                        if !te.line_layouts.is_empty() || nt.spec.paint_bleed_pt() != 0.0 { return true; }
+                        any_inline_parent |= !te.inline_boxes.is_empty() || !te.line_widgets.is_empty();
                         false
                     })
                 })

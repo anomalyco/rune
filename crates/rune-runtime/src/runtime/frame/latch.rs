@@ -687,7 +687,7 @@ impl RuntimeCore {
 
     /// Drops this runtime's cached subtrees whose memo id starts with `prefix`, then invalidates.
     #[doc(hidden)] pub fn invalidate_memos_by_prefix(&mut self, prefix: &str) {
-        self.commit.evict_memo_prefix(prefix, &mut self.tree);
+        self.commit.evict_memo_prefix(prefix, &mut self.tree, &mut self.scene);
         self.invalidate();
     }
 }

@@ -270,6 +270,59 @@ impl Scene {
         self.slot_to_scene = next;
     }
 
+    /// Returns `true` when any active or resting subtree is currently parked in `self`.
+    #[inline]
+    #[doc(hidden)]
+    pub const fn has_parked(&self) -> bool {
+        self.parked_active_count != 0 || self.parked_resting_count != 0
+    }
+
+    /// Returns the `NodeId` currently bound to `slot`, or `None` when unbound.
+    #[inline]
+    #[doc(hidden)]
+    pub fn external_slot_id(&self, slot: ExternalSlot) -> Option<NodeId> {
+        Some(self.node_id_of_slot_ref(self.slot_ref_by_ext(slot)?))
+    }
+
+    /// Returns `true` when `id` is live in `self` and belongs to a parked subtree.
+    #[inline]
+    #[doc(hidden)]
+    pub fn is_parked_id(&self, id: NodeId) -> bool {
+        if !self.has_parked() {
+            return false;
+        }
+        match self.slot_ref(id) {
+            Some(SlotRef::Active(i)) => self.is_active_in_parked_subtree(i),
+            Some(SlotRef::Resting(r)) => self.is_resting_in_parked_subtree(r),
+            None => false,
+        }
+    }
+
+    /// Unmounts the parked subtree node bound to `slot` if `slot` is currently parked, returning `true`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn unmount_parked_slot(&mut self, slot: ExternalSlot) -> bool {
+        if !self.is_parked_slot(slot) {
+            return false;
+        }
+        if let Some(id) = self.external_slot_id(slot) {
+            self.unmount(id);
+            return true;
+        }
+        false
+    }
+
+    /// Unmounts `id` if `id` is currently inside a parked subtree, returning `true`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn unmount_parked_id(&mut self, id: NodeId) -> bool {
+        if !self.is_parked_id(id) {
+            return false;
+        }
+        self.unmount(id);
+        true
+    }
+
     /// Returns `true` when `slot` is bound to a live node that is either a parked subtree root or
     /// descends from one.
     #[inline]

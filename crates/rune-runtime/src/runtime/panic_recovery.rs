@@ -558,7 +558,7 @@ impl RuntimeCore {
         for effect in effects {
             if effect == RecoveryEffect::Rebuild {
                 self.commit.panic.clear_boundaries();
-                self.commit.clear_memo(&mut self.tree);
+                self.commit.clear_memo(&mut self.tree, &mut self.scene);
                 self.commit.request_reveal_settle();
                 self.commit.dirty = true;
                 self.frame.set_poll_capped(false);
@@ -603,7 +603,7 @@ impl RuntimeCore {
             match effect {
                 RecoveryEffect::NotifyApp => notify = true,
                 RecoveryEffect::Rebuild => {
-                    self.commit.clear_memo(&mut self.tree);
+                    self.commit.clear_memo(&mut self.tree, &mut self.scene);
                     self.commit.request_reveal_settle();
                     self.commit.dirty = true;
                 }

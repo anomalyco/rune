@@ -100,6 +100,21 @@ impl PaintRec {
     (rect_pt, sr, [sr[0] / s, sr[1] / s, (sr[2] - sr[0]) / s, (sr[3] - sr[1]) / s])
 }
 
+#[inline(always)] fn rect_drawn_px(rect: rune_motion::Rect, n: &Node, geom: types::NodeGeom<'_>, (dx, dy): (f32, f32), row_h: f32, snap_scale: rune_motion::snap::SnapScale, s: f32) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    let (rect_pt, sr) = offscreen::offscreen_edges_rect_px(rect, [f32::NAN; 4], n, geom, dx, dy, row_h, snap_scale, false);
+    (rect_pt, sr, [sr[0] / s, sr[1] / s, (sr[2] - sr[0]) / s, (sr[3] - sr[1]) / s])
+}
+
+#[inline(always)] fn shift_pose_presented(id: NodeId, sp: scene_access::ShiftPose) -> rune_motion::Presented {
+    rune_motion::Presented {
+        node: id, parent: None, rect: sp.rect, opacity: sp.opacity,
+        transform: rune_motion::Transform { translate: rune_motion::Vec2::ZERO, scale: rune_motion::Vec2::new(1.0, 1.0), rotate: 0.0 },
+        anchor: rune_motion::Vec2::new(sp.rect.x + 0.5 * sp.rect.w, sp.rect.y + 0.5 * sp.rect.h),
+        blur: 0.0, radius: rune_motion::Corners([0.0; 4]), fill: rune_motion::Color::TRANSPARENT,
+        mask: rune_motion::Mask::default(), phase: rune_motion::Phase::Present, in_flow: true, flags: sp.flags, draw: 1.0,
+    }
+}
+
 #[inline(always)] fn inh_scalars_eq(a: &Inh, am: &inh::InhMod, b: &Inh, bm: &inh::InhMod) -> bool {
     let eq = |x: f32, y: f32| x.to_bits() == y.to_bits() && !x.is_nan();
     eq(a.opacity, b.opacity) && am.eq_bits(bm)
@@ -110,13 +125,13 @@ impl PaintRec {
 /// Evaluates one visible node's `(shift_x, out_snap_parent, is_gliding, outline_x_rebase)`.
 #[allow(clippy::too_many_arguments)]
 fn eval_node_snap_x(
-    rt: &RuntimeCore, n: &Node, p: &rune_motion::Presented, cur_r_x: [f32; 2], prev_r_x: [f32; 2],
+    rt: &RuntimeCore, sctx: scene_access::SceneReadCtx<'_>, j: usize, n: &Node, p: &rune_motion::Presented, cur_r_x: [f32; 2], prev_r_x: [f32; 2],
     old_sp: Option<pixel_snap::Parent>, ent_sp: Option<pixel_snap::Parent>, steps: bool, old_flags: u16,
     (dx, ddx_px, old_rigid_x, rigid_x, eff_shift_x): (f32, f32, f32, f32, f32),
     (in_scroll, allow_glide, allow_ulp, shift_contain_x): (bool, bool, bool, bool), s: f32,
 ) -> Option<(f32, Option<pixel_snap::Parent>, bool, Option<(f32, f32, f32)>)> {
     let anim = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
-    match if anim && !steps { rt.scene_rest(n.id) } else { None } {
+    match if anim && !steps { scene_access::rest_at(sctx, j, n.id) } else { None } {
         None => {
             if rt.paint.pixel_snap.or_init().node_gliding(n.id) || ent_sp.is_some_and(|sp| sp.left_moving())
                 || ddx_px != ddx_px.trunc() || (old_flags & shift::HAS_OUTLINE_GLYPH) != 0
@@ -134,13 +149,13 @@ fn eval_node_snap_x(
 /// Evaluates one visible node's non-gliding exact integer-pixel 2D snap translation (`ddy != 0.0`).
 #[allow(clippy::too_many_arguments)] #[inline]
 fn eval_node_snap_xy_rigid(
-    rt: &RuntimeCore, n: &Node, p: &rune_motion::Presented,
+    rt: &RuntimeCore, sctx: scene_access::SceneReadCtx<'_>, j: usize, n: &Node, p_flags: u32,
     cur_r_x: [f32; 2], prev_r_x: [f32; 2], cur_r_y: [f32; 2], prev_r_y: [f32; 2],
     old_sp: Option<pixel_snap::Parent>, ent_sp: Option<pixel_snap::Parent>, steps: bool, old_flags: u16,
     (ddx_px, ddy_px, rigid_x, rigid_y): (f32, f32, f32, f32), allow_ulp: bool,
 ) -> Option<Option<pixel_snap::Parent>> {
-    let anim = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
-    if (anim && !steps && rt.scene_rest(n.id).is_some())
+    let anim = p_flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
+    if (anim && !steps && scene_access::rest_at(sctx, j, n.id).is_some())
         || rt.paint.pixel_snap.or_init().node_gliding(n.id) || ent_sp.is_some_and(|sp| sp.left_moving())
         || (old_flags & shift::HAS_OUTLINE_GLYPH) != 0
         || (ddx_px != 0.0 && !edges_shifted_ok(prev_r_x, cur_r_x, ddx_px, rigid_x, rigid_x, allow_ulp))
@@ -190,8 +205,9 @@ fn visible_safe_bounds_xy(
 
 #[allow(clippy::too_many_arguments)]
 fn plan_layout_shift(
-    rt: &RuntimeCore, i: usize, o: usize, end: usize, pinh: &Inh,
-    pinh_clips: ([f32; 4], [f32; 4]), pcold: &InhCold, inh_full: u64, inh_base: u64,
+    rt: &RuntimeCore, i: usize, o: usize, end: usize,
+    p0_hint: Option<(&rune_motion::Presented, Option<([f64; 2], u32)>)>,
+    pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold: &InhCold, inh_full: u64, inh_base: u64,
 ) -> Option<LayoutShiftPlan> {
     let k = rt.paint.keep.or_init();
     let (len, r, sr) = (end - i, k.prev[o], k.prev_shift[o]);
@@ -208,7 +224,27 @@ fn plan_layout_shift(
         || !pcold.scroll_dy_err.is_finite() || !pcold.scroll_rigid_err.is_finite() || !pcold.snap_phase_err.is_finite()
         || !shift::f32_same(pinh.dx, sr_origin[0]) || !shift::f32_same(pinh.dy, sr_origin[1]) || !shift::f32_same(pinh.rigid[1], sr_origin[3])
     { return None; }
-    let parent = rt.tree.node(i).parent();
+    let (s, pow2) = (rt.env.scale, shift::is_pow2_scale(rt.env.scale));
+    let n0 = rt.tree.node(i);
+    let parent = n0.parent();
+    if !s.is_finite() || s <= 0.0 || n0.vis_flags.no_pixel_snap() { return None; }
+    let (geom, snap_scale) = (rt.tree.geom(&rt.commit.layout), rune_motion::snap::SnapScale::new(s));
+    let sctx = scene_access::SceneReadCtx::from_geom(&rt.tree, geom, &rt.scene);
+    let mut p0_owned = None;
+    let mut p0_orig: Option<([f64; 2], u32)> = None;
+    let p0: &rune_motion::Presented = match p0_hint {
+        Some((pr, orig)) => { p0_orig = orig; pr }
+        None => {
+            let (p, orig, intent) = scene_access::presented_with_parent_origin(sctx, i, n0.id, None, [0.0; 2], 0)?;
+            p0_orig = Some((orig, intent));
+            p0_owned.insert(p)
+        }
+    };
+    let ((rect_pt0, sr0, cur_drawn0), old_drawn0) = (rect_drawn_px(p0.rect, n0, geom, (pinh.dx, pinh.dy), rt.paint.row_h_at(i), snap_scale, s), k.drawn[o]);
+    let (x_same, y_same) = (cur_drawn0[0].to_bits() == old_drawn0[0].to_bits(), cur_drawn0[1].to_bits() == old_drawn0[1].to_bits());
+    let (w_same, h_same) = (cur_drawn0[2].to_bits() == old_drawn0[2].to_bits(), cur_drawn0[3].to_bits() == old_drawn0[3].to_bits());
+    let maybe_slack = len == 1 && x_same && y_same && !w_same && h_same;
+    if !maybe_slack && ((pow2 && (!w_same || !h_same)) || (x_same && y_same)) { return None; }
     if let Some(p) = parent && (rt.paint.self_origin_delta.get(p).is_some_and(|&(_, live)| live != [0.0; 2]) || rt.paint.offset_snap_now.get(p).is_some_and(Option::is_some)) { return None; }
     let (pinh_clip, vis_clip) = pinh_clips;
     let (old_outer_clip, old_outer_paint_clip, old_ent, old_parent_rigid_x, exp_sticky_band) = match parent {
@@ -224,16 +260,9 @@ fn plan_layout_shift(
         }
         None => (pinh_clip, vis_clip, &InhCold::DEFAULT, cold::check_root_entering(rt, pinh, pmod, pcold)?, rt.tree.has_sticky.then_some(crate::runtime::scroll::sticky::UNBOUNDED)),
     };
-    let (s, pow2) = (rt.env.scale, shift::is_pow2_scale(rt.env.scale));
-    if !s.is_finite() || s <= 0.0 { return None; }
     let in_contained = sr.contain != 0 || pcold.snap_contain != [0.0; 2] || pcold.snap_steady != [0.0; 2] || old_ent.snap_contain != [0.0; 2] || old_ent.snap_steady != [0.0; 2];
-    let (p0, orig0, intent0) = rt.scene_presented_with_parent_origin(rt.tree.node(i).id, None, [0.0; 2], 0)?;
-    let ((rect_pt0, sr0, cur_drawn0), old_drawn0) = (node_drawn_px(rt, &p0, rt.tree.node(i), (pinh.dx, pinh.dy), rt.paint.row_h_at(i), s), k.drawn[o]);
-    let (ddx, ddy, ddx_px, ddy_px, slack_text) = if len == 1 && !in_contained
-        && cur_drawn0[0].to_bits() == old_drawn0[0].to_bits() && cur_drawn0[1].to_bits() == old_drawn0[1].to_bits()
-        && cur_drawn0[2].to_bits() != old_drawn0[2].to_bits() && cur_drawn0[3].to_bits() == old_drawn0[3].to_bits()
-    {
-        (0.0f32, 0.0f32, 0.0f32, 0.0f32, Some(plan_slack_text_cold(rt, i, (r, sr), &p0, [rect_pt0, old_drawn0, cur_drawn0, sr0], (pinh, pcold, old_ent.snap_parent), (vis_clip, s))?))
+    let (ddx, ddy, ddx_px, ddy_px, slack_text) = if maybe_slack && !in_contained {
+        (0.0f32, 0.0f32, 0.0f32, 0.0f32, Some(plan_slack_text_cold(rt, i, (r, sr), p0, [rect_pt0, old_drawn0, cur_drawn0, sr0], (pinh, pcold, old_ent.snap_parent), (vis_clip, s))?))
     } else {
         if pow2 && (cur_drawn0[2].to_bits() != old_drawn0[2].to_bits() || cur_drawn0[3].to_bits() != old_drawn0[3].to_bits()) { return None; }
         let max_mag = if pow2 { 65536.0 } else { 8192.0 };
@@ -263,8 +292,8 @@ fn plan_layout_shift(
     if (vp_edges != 0 && !pow2 && slack_text.is_none()) || (is_visible && (!r.layout_vis() || (cur_sid != 0 && rt.paint.spatial.has_soft_fade(cur_sid))))
         || (non_pow2_hits && ((r.range_mask & RANGE_OVERLAY) != 0 || rt.tree.has_hover_scale || rt.tree.has_group_scale))
     { return None; }
-    let (store, geom) = (rt.scene.store(), rt.tree.geom(&rt.commit.layout));
-    let has_tracks = store.track_len() > 0;
+    let store = rt.scene.store();
+    let (has_tracks, has_active) = (store.track_len() > 0, store.active_len() > 0);
     let has_extra_checks = has_tracks || rt.tree.has_sticky || non_pow2_hits;
     let (ent_old_rigid_x, rigid_x) = (pixel_snap::quantize_px(sr_origin[2] * s), pixel_snap::quantize_px(pinh.rigid[0] * s));
     let ent_rigid_y = inh::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s);
@@ -273,10 +302,16 @@ fn plan_layout_shift(
     let (mut common_outline_rebase, mut root_scroll_y) = (None::<(f32, f32, f32)>, None::<[f32; 2]>);
     let mut stack = [(0usize, None::<pixel_snap::Parent>, false, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32); MAX_STACK_DEPTH];
     let mut origins = pose::PresentedOriginStack::new();
-    if len > 1 { origins.seed(i, rt.tree.node(i).id, orig0, intent0); }
+    if len > 1 {
+        let (orig0, intent0) = match p0_orig {
+            Some(v) => v,
+            None => { let (_, orig, intent) = scene_access::presented_with_parent_origin(sctx, i, n0.id, None, [0.0; 2], 0)?; (orig, intent) }
+        };
+        origins.seed(i, n0.id, orig0, intent0);
+    }
     for d in 0..len {
         let (j, old_j, n) = (i + d, o + d, rt.tree.node(i + d));
-        if rt.paint.spatial.prev_sid_of(old_j) != cur_sid || store.is_node_animating(n.id) || store.get(n.id, prop::OFFSET).is_some()
+        if rt.paint.spatial.prev_sid_of(old_j) != cur_sid || (has_active && store.is_node_animating(n.id)) || (has_tracks && store.get(n.id, prop::OFFSET).is_some())
             || pose::size_frac(&rt.scene, n) != [None, None] || rt.paint.row_dy_at(j) != 0.0
             || rt.paint.row_dy_exact_at(j) != 0.0 || rt.paint.row_phase_pt_at(j) != 0.0
             || (ddy != 0.0 && (k.prev[old_j].sub_err() || rt.virtual_child_sub_err(j) != 0.0 || rt.virtual_growth_origin(j) != 0.0))
@@ -294,31 +329,37 @@ fn plan_layout_shift(
             if depth == 0 { return None; }
             let t = stack[depth - 1]; (t.1, t.2, t.3, t.4, t.5, t.6, t.7)
         };
-        let p = if d == 0 { p0 } else { origins.get(rt.scene_ctx(), j, n.id, n.parent(), crate::runtime::paint::helpers::tree_has_child(&rt.tree, j))? };
+        let has_child = crate::runtime::paint::helpers::tree_has_child(&rt.tree, j);
+        let sp_j = if d == 0 {
+            if p0.phase != rune_motion::Phase::Present || p0.blur != 0.0 || p0.transform.rotate != 0.0 || p0.transform.scale.x != 1.0 || (ddy != 0.0 && p0.transform.scale.y != 1.0) || !p0.mask.is_none() { return None; }
+            scene_access::ShiftPose { rect: p0.rect, opacity: p0.opacity, flags: p0.flags }
+        } else {
+            origins.get_shift_pose(sctx, j, n.id, n.parent(), has_child, ddy != 0.0)?
+        };
         let row_h = rt.paint.row_h_at(j);
-        if (row_h >= 0.0 && (row_h.to_bits() != p.rect.h.to_bits() || rt.paint.row_mask_at(j) >= 0.0 || (ddy != 0.0 && rt.paint.row_after_phase_pt_at(j) != 0.0)))
-            || p.phase != rune_motion::Phase::Present || p.blur != 0.0 || p.transform.rotate != 0.0 || p.transform.scale.x != 1.0 || (ddy != 0.0 && p.transform.scale.y != 1.0) || !p.mask.is_none()
+        if row_h >= 0.0 && (row_h.to_bits() != sp_j.rect.h.to_bits() || rt.paint.row_mask_at(j) >= 0.0 || (ddy != 0.0 && rt.paint.row_after_phase_pt_at(j) != 0.0))
         { return None; }
         let (old_h, old_drawn, steps) = (k.inh[old_j], k.drawn[old_j], ent_steps || n.vis.cold.get().is_some_and(|c| c.motion_snaps));
         let old_c = old_h.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);
-        let eff_op = (p.opacity * group_factor(&rt.scene, rt.kbd.focus.keyboard(), rt.kbd.focus.path(), n, group_lit(&rt.scene, n, ent_grp)) * ent_op).clamp(0.0, 1.0);
-        let next_grp = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() { rt.scene_get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0) } else { ent_grp };
+        let eff_op = (sp_j.opacity * group_factor(&rt.scene, rt.kbd.focus.keyboard(), rt.kbd.focus.path(), n, group_lit(&rt.scene, n, ent_grp)) * ent_op).clamp(0.0, 1.0);
+        let next_grp = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() { scene_access::get_custom(&rt.scene, n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0) } else { ent_grp };
         if eff_op.to_bits() != old_h.opacity.to_bits() || next_grp.to_bits() != k.prev_inh_mod_of(&old_h).group.to_bits() { return None; }
         let (in_self_before, mut node_in_self) = (d < self_contain_end, d < self_contain_end);
-        if let Some(pc) = n.vis.cold.get().and_then(|vc| vc.paint_contain)
-            && let Some((orx, crx)) = cold::check_paint_contain(rt, pc, (n, &p, &old_h, old_c), (sr.contain, contain_x_shifted, has_self_contain, in_self_before, pcold.in_scroll), (steps, pow2), (ddx, ddx_px, s))?
-        {
-            self_contain_end = self_contain_end.max(d + k.prev[old_j].subtree_len as usize);
-            (node_in_self, root_is_self_contain, ent_sp, node_old_rx, node_cur_rx) = (true, root_is_self_contain || d == 0, None, orx, crx);
+        if let Some(pc) = n.vis.cold.get().and_then(|vc| vc.paint_contain) {
+            let p_tmp = shift_pose_presented(n.id, sp_j);
+            if let Some((orx, crx)) = cold::check_paint_contain(rt, pc, (n, &p_tmp, &old_h, old_c), (sr.contain, contain_x_shifted, has_self_contain, in_self_before, pcold.in_scroll), (steps, pow2), (ddx, ddx_px, s))? {
+                self_contain_end = self_contain_end.max(d + k.prev[old_j].subtree_len as usize);
+                (node_in_self, root_is_self_contain, ent_sp, node_old_rx, node_cur_rx) = (true, root_is_self_contain || d == 0, None, orx, crx);
+            }
         }
         let node_shift_contain_x = contain_x_shifted || node_in_self;
         let (cur_drawn, cur_r_x, cur_r_y) = if d == 0 { (cur_drawn0, [sr0[0], sr0[2]], [sr0[1], sr0[3]]) } else {
-            let (_, sr_j, cd_j) = node_drawn_px(rt, &p, n, (pinh.dx, pinh.dy), row_h, s);
+            let (_, sr_j, cd_j) = rect_drawn_px(sp_j.rect, n, geom, (pinh.dx, pinh.dy), row_h, snap_scale, s);
             (cd_j, [sr_j[0], sr_j[2]], [sr_j[1], sr_j[3]])
         };
         if slack_text.is_some() {
-            let anim = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
-            if old_c.snap_parent.is_some() || !k.seen.get(old_j).copied().unwrap_or(false) || (anim && !ent_steps && rt.scene_rest(n.id).is_some()) { return None; }
+            let anim = sp_j.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
+            if old_c.snap_parent.is_some() || !k.seen.get(old_j).copied().unwrap_or(false) || (anim && !ent_steps && scene_access::rest_at(sctx, j, n.id).is_some()) { return None; }
             common_shift_x = Some(0.0);
         } else {
             let (old_rx, old_ry, seen_j) = (drawn_to_rx(old_drawn, s), drawn_to_ry(old_drawn, s), k.seen.get(old_j).copied().unwrap_or(false));
@@ -340,7 +381,8 @@ fn plan_layout_shift(
                 } else {
                     if (k.prev_shift[old_j].flags & shift::HAS_OUTLINE_GLYPH) != 0 && n.vis.cold.get().is_some_and(|c| c.shape.is_some() || c.shape_builder.is_some()) { return None; }
                     if ddy == 0.0 {
-                        let (sx, next_sp, gl, orb) = eval_node_snap_x(rt, n, &p, cur_r_x, old_rx, out_sp, ent_sp, steps, k.prev_shift[old_j].flags, (pinh.dx, ddx_px, node_old_rx, node_cur_rx, eff_shift_x), (pcold.in_scroll, !in_contained && drawn_exact && !edges_ulp, allow_ulp_xy, node_shift_contain_x), s)?;
+                        let p_tmp = shift_pose_presented(n.id, sp_j);
+                        let (sx, next_sp, gl, orb) = eval_node_snap_x(rt, sctx, j, n, &p_tmp, cur_r_x, old_rx, out_sp, ent_sp, steps, k.prev_shift[old_j].flags, (pinh.dx, ddx_px, node_old_rx, node_cur_rx, eff_shift_x), (pcold.in_scroll, !in_contained && drawn_exact && !edges_ulp, allow_ulp_xy, node_shift_contain_x), s)?;
                         (out_sp, any_gliding) = (next_sp, any_gliding | gl);
                         if let Some(prev_sx) = common_shift_x { if prev_sx.to_bits() != sx.to_bits() { return None; } } else { common_shift_x = Some(sx); }
                         if let Some(rb) = orb {
@@ -350,14 +392,15 @@ fn plan_layout_shift(
                         }
                     } else {
                         if pcold.in_scroll {
-                            let sy = cold::in_scroll_y_edges_exact(rt, n, &p, row_h, s)?;
+                            let p_tmp = shift_pose_presented(n.id, sp_j);
+                            let sy = cold::in_scroll_y_edges_exact(rt, n, &p_tmp, row_h, s)?;
                             if d == 0 { root_scroll_y = Some(sy); }
                         }
-                        out_sp = eval_node_snap_xy_rigid(rt, n, &p, cur_r_x, old_rx, cur_r_y, old_ry, out_sp, ent_sp, steps, k.prev_shift[old_j].flags, (ddx_px, ddy_px, node_cur_rx, node_ry), allow_ulp_xy)?;
+                        out_sp = eval_node_snap_xy_rigid(rt, sctx, j, n, sp_j.flags, cur_r_x, old_rx, cur_r_y, old_ry, out_sp, ent_sp, steps, k.prev_shift[old_j].flags, (ddx_px, ddy_px, node_cur_rx, node_ry), allow_ulp_xy)?;
                     }
                 }
             } else if rt.paint.pixel_snap.or_init().node_gliding(n.id) || out_sp.is_some() { return None; }
-            if crate::runtime::paint::helpers::tree_has_child(&rt.tree, j) {
+            if has_child {
                 if depth >= MAX_STACK_DEPTH { return None; }
                 let child_old_rx = pixel_snap::quantize_px(old_h.rigid[0] * s);
                 let child_cur_rx = if node_shift_contain_x { pixel_snap::quantize_px(shift::shift_offset(old_h.rigid[0], ddx, s, pow2) * s) } else { child_old_rx };
@@ -465,11 +508,11 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
     /// `Some(None)` queued for debug verify, `None` rejected.
     #[allow(clippy::too_many_arguments)]
     fn try_keep_layout_shifted(
-        &mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]),
+        &mut self, i: usize, p0_hint: Option<(&rune_motion::Presented, Option<([f64; 2], u32)>)>, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]),
         pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize,
     ) -> Option<Option<usize>> {
         let (o, end) = { let k = self.paint.keep.or_init(); let (o, len) = (k.old[i] as usize, k.subtree_len[i] as usize); if !k.subtrees_dense_preorder(i, o, len) { return None; } (o, i + len) };
-        let plan = plan_layout_shift(self, i, o, end, pinh, pinh_clips, pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)), inh, inh_base)?;
+        let plan = plan_layout_shift(self, i, o, end, p0_hint, pinh, pinh_clips, pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)), inh, inh_base)?;
         let r_imgs = { let k = self.paint.keep.or_init(); k.prev[o].images(&k.prev_rec_extras) };
         let (needs_images, imgs) = (r_imgs[1] > r_imgs[0] && plan.sp.mode == shift::ShiftMode::Visible, r_imgs[0] as usize..r_imgs[1] as usize);
         #[cfg(debug_assertions)]
@@ -583,6 +626,6 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 #[doc(hidden)] pub trait PaintKeepLayoutShiftCoreExt {
-    fn try_keep_layout_shifted(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize) -> Option<Option<usize>>;
+    fn try_keep_layout_shifted(&mut self, i: usize, p0_hint: Option<(&rune_motion::Presented, Option<([f64; 2], u32)>)>, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize) -> Option<Option<usize>>;
     fn copy_layout_shifted(&mut self, i: usize, o: usize, end: usize, plan: LayoutShiftPlan, glyph_count: &mut usize);
 }

@@ -151,7 +151,7 @@ impl RuntimeCore {
     pub fn invalidate_text_measurements(&mut self) {
         self.text.invalidate_measurements();
         let _ = self.text.take_measured_unresolved_fallback();
-        self.commit.clear_memo(&mut self.tree);
+        self.commit.clear_memo(&mut self.tree, &mut self.scene);
         self.commit.layout.mark_all_dirty();
         self.commit.dirty = true;
         self.commit.relayout = true;
@@ -182,7 +182,7 @@ impl RuntimeCore {
         let fallbacks = self.text.follow_async_fallbacks();
         if faces || chosen || fallbacks {
             let measured_unresolved = self.text.take_measured_unresolved_fallback();
-            self.commit.clear_memo(&mut self.tree);
+            self.commit.clear_memo(&mut self.tree, &mut self.scene);
             self.commit.layout.mark_all_dirty();
             self.commit.dirty |= faces || chosen || (fallbacks && measured_unresolved);
             self.commit.relayout = true;
@@ -190,7 +190,7 @@ impl RuntimeCore {
         }
         if self.text_epoch_behind() {
             if self.text.take_measured_unresolved_fallback() {
-                self.commit.clear_memo(&mut self.tree);
+                self.commit.clear_memo(&mut self.tree, &mut self.scene);
                 self.commit.layout.mark_all_dirty();
                 self.commit.dirty = true;
             }

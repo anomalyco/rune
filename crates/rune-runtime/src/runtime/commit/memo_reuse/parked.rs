@@ -239,7 +239,7 @@ impl ParkedSubtrees {
     }
 
     #[inline]
-    fn pop_oldest(&mut self, taffy: &mut LayoutEngine, tree: &mut types::TreeState) -> Option<ParkedFlatSubtree> {
+    fn pop_oldest(&mut self, taffy: &mut LayoutEngine, tree: &mut types::TreeState, scene: Option<&mut rune_motion::Scene>) -> Option<ParkedFlatSubtree> {
         let evicted = self.entries.pop_front()?;
         self.head_seq = self.head_seq.wrapping_add(1);
         self.entry_index.remove(&evicted.core.key);
@@ -249,6 +249,7 @@ impl ParkedSubtrees {
             &evicted,
             taffy,
             tree,
+            scene,
             Some(&mut self.parked_ids),
             &[],
             self.slot_buf.get_mut(),
@@ -257,7 +258,7 @@ impl ParkedSubtrees {
     }
 
     #[inline]
-    fn pop_newest(&mut self, taffy: &mut LayoutEngine, tree: &mut types::TreeState) -> Option<ParkedFlatSubtree> {
+    fn pop_newest(&mut self, taffy: &mut LayoutEngine, tree: &mut types::TreeState, scene: Option<&mut rune_motion::Scene>) -> Option<ParkedFlatSubtree> {
         let evicted = self.entries.pop_back()?;
         self.entry_index.remove(&evicted.core.key);
         self.total_nodes = self.total_nodes.saturating_sub(evicted.core.node_count as usize);
@@ -266,6 +267,7 @@ impl ParkedSubtrees {
             &evicted,
             taffy,
             tree,
+            scene,
             Some(&mut self.parked_ids),
             &[],
             self.slot_buf.get_mut(),
@@ -278,6 +280,7 @@ impl ParkedSubtrees {
         key: ParkedKey,
         taffy: &mut LayoutEngine,
         tree: &mut types::TreeState,
+        scene: Option<&mut rune_motion::Scene>,
         overwritten: &[(types::NodeSlot, Node, types::SlotTopo)],
     ) {
         let Some(seq) = self.entry_index.remove(&key) else {
@@ -293,6 +296,7 @@ impl ParkedSubtrees {
                     &old,
                     taffy,
                     tree,
+                    scene,
                     Some(&mut self.parked_ids),
                     overwritten,
                     self.slot_buf.get_mut(),
@@ -307,6 +311,7 @@ impl ParkedSubtrees {
                 &old,
                 taffy,
                 tree,
+                scene,
                 Some(&mut self.parked_ids),
                 overwritten,
                 self.slot_buf.get_mut(),
@@ -322,6 +327,7 @@ impl ParkedSubtrees {
         &mut self,
         mut layout: Option<&mut LayoutEngine>,
         mut tree: Option<&mut types::TreeState>,
+        mut scene: Option<&mut rune_motion::Scene>,
         overwritten: &[(types::NodeSlot, Node, types::SlotTopo)],
         mut keep: impl FnMut(
             &mut ParkedFlatSubtree,
@@ -353,6 +359,7 @@ impl ParkedSubtrees {
                         &entry,
                         taffy,
                         tr,
+                        scene.as_deref_mut(),
                         Some(&mut self.parked_ids),
                         overwritten,
                         slot_buf,
@@ -421,12 +428,14 @@ impl ParkedSubtrees {
         entry: ParkedFlatSubtree,
         taffy: &mut LayoutEngine,
         tree: &mut types::TreeState,
+        scene: Option<&mut rune_motion::Scene>,
         overwritten: &[(types::NodeSlot, Node, types::SlotTopo)],
     ) {
         release_staged_entry_with_overwritten(
             &entry,
             taffy,
             tree,
+            scene,
             overwritten,
             self.slot_buf.get_mut(),
         );
@@ -449,6 +458,7 @@ impl ParkedSubtrees {
         entry: ParkedFlatSubtree,
         taffy: &mut LayoutEngine,
         tree: &mut types::TreeState,
+        scene: &mut rune_motion::Scene,
         overwritten: &[(types::NodeSlot, Node, types::SlotTopo)],
     ) {
         let len = entry.core.node_count as usize;
@@ -461,12 +471,13 @@ impl ParkedSubtrees {
                 &entry,
                 taffy,
                 tree,
+                Some(scene),
                 overwritten,
                 self.slot_buf.get_mut(),
             );
             return;
         }
-        self.remove_by_key(entry.core.key, taffy, tree, overwritten);
+        self.remove_by_key(entry.core.key, taffy, tree, Some(scene), overwritten);
         let projected_for = |this: &Self, next_len: usize| -> usize {
             this.total_bytes
                 .saturating_add(this.live_header_bytes)
@@ -484,7 +495,7 @@ impl ParkedSubtrees {
                 || self.total_nodes.saturating_add(len) > MAX_PARKED_NODES
                 || projected_for(self, self.entries.len() + 1) > max_bytes)
         {
-            self.pop_oldest(taffy, tree);
+            self.pop_oldest(taffy, tree, Some(scene));
         }
         if self.entries.is_empty()
             && entry_bytes
@@ -499,7 +510,7 @@ impl ParkedSubtrees {
         }
         let slot_buf = self.slot_buf.get_mut();
         if !entry.all_slots_staged_in(taffy, tree, slot_buf) {
-            release_staged_entry_with_overwritten(&entry, taffy, tree, overwritten, slot_buf);
+            release_staged_entry_with_overwritten(&entry, taffy, tree, Some(scene), overwritten, slot_buf);
             self.sync_lease();
             return;
         }
@@ -526,14 +537,14 @@ impl ParkedSubtrees {
             self.clear_live_headers();
         }
         while self.entries.len() > 1 && self.accounted_bytes() > max_bytes {
-            self.pop_oldest(taffy, tree);
+            self.pop_oldest(taffy, tree, Some(scene));
         }
         if self.accounted_bytes() > max_bytes {
             self.entries.shrink_to_fit();
             self.shrink_aux_tables();
         }
         if self.accounted_bytes() > max_bytes {
-            self.pop_newest(taffy, tree);
+            self.pop_newest(taffy, tree, Some(scene));
             self.entries.shrink_to_fit();
             self.shrink_aux_tables();
         }
@@ -561,12 +572,13 @@ impl ParkedSubtrees {
         max_age_s: f64,
         layout: Option<&mut LayoutEngine>,
         tree: Option<&mut types::TreeState>,
+        scene: Option<&mut rune_motion::Scene>,
     ) {
         if !self.live_headers.is_empty() {
             self.clear_live_headers();
         }
         if now_s.is_finite() && !self.entries.is_empty() {
-            self.retain_entries(layout, tree, &[], |e, _, _, _| match e.parked_at {
+            self.retain_entries(layout, tree, scene, &[], |e, _, _, _| match e.parked_at {
                 ParkedAt::Pending => {
                     e.parked_at = ParkedAt::At(now_s);
                     true
@@ -597,11 +609,12 @@ impl ParkedSubtrees {
         keep: impl Fn(u64) -> bool,
         layout: Option<&mut LayoutEngine>,
         tree: Option<&mut types::TreeState>,
+        scene: Option<&mut rune_motion::Scene>,
     ) {
         if self.entries.is_empty() && self.live_headers.is_empty() {
             return;
         }
-        self.retain_entries(layout, tree, &[], |e, _, _, _| e.core.key.built_id().is_none_or(&keep));
+        self.retain_entries(layout, tree, scene, &[], |e, _, _, _| e.core.key.built_id().is_none_or(&keep));
         let mut kept_live_bytes = 0usize;
         self.live_headers.retain(|key, core| {
             let ok = key.built_id().is_none_or(&keep);
@@ -620,13 +633,14 @@ impl ParkedSubtrees {
         &mut self,
         taffy: &mut LayoutEngine,
         tree: &mut types::TreeState,
+        scene: &mut rune_motion::Scene,
         overwritten: &[(types::NodeSlot, Node, types::SlotTopo)],
     ) {
         if self.entries.is_empty() {
             return;
         }
         let prev_len = self.entries.len();
-        self.retain_entries(Some(taffy), Some(tree), overwritten, |entry, layout, tr, slot_buf| {
+        self.retain_entries(Some(taffy), Some(tree), Some(scene), overwritten, |entry, layout, tr, slot_buf| {
             layout.zip(tr).is_some_and(|(t, tr)| entry.all_slots_parked_in(t, tr, slot_buf))
         });
         if self.entries.len() != prev_len {
@@ -699,6 +713,7 @@ impl ParkedSubtrees {
         siblings: &HashMap<SiblingSpanKey, FlattenedSiblingSpan>,
         taffy: &mut LayoutEngine,
         tree: &mut types::TreeState,
+        scene: &mut rune_motion::Scene,
         overwritten: &[(types::NodeSlot, Node, types::SlotTopo)],
     ) {
         let mut spliced = std::mem::take(self.spliced_this_commit.get_mut());
@@ -746,6 +761,7 @@ impl ParkedSubtrees {
                             &entry,
                             taffy,
                             tree,
+                            Some(scene),
                             Some(&mut self.parked_ids),
                             overwritten,
                             slot_buf,
@@ -817,6 +833,7 @@ impl ParkedSubtrees {
         &mut self,
         mut layout: Option<&mut LayoutEngine>,
         mut tree: Option<&mut types::TreeState>,
+        mut scene: Option<&mut rune_motion::Scene>,
     ) {
         if !self.entries.is_empty() {
             debug_assert!(
@@ -826,7 +843,7 @@ impl ParkedSubtrees {
             if let (Some(taffy), Some(tree)) = (layout.as_deref_mut(), tree.as_deref_mut()) {
                 let slot_buf = self.slot_buf.get_mut();
                 for entry in self.entries.drain(..) {
-                    release_parked_entry(&entry, taffy, tree, None, &[], slot_buf);
+                    release_parked_entry(&entry, taffy, tree, scene.as_deref_mut(), None, &[], slot_buf);
                 }
             }
         }
@@ -949,14 +966,42 @@ fn dec_parked_id(parked_ids: &mut HashMap<NodeId, u32>, id: NodeId) {
     }
 }
 
+fn unmount_parked_entry_scene(
+    entry: &ParkedFlatSubtree,
+    tree: &mut types::TreeState,
+    scene: Option<&mut rune_motion::Scene>,
+    overwritten: &[(types::NodeSlot, Node, types::SlotTopo)],
+) {
+    if let Some(sc) = scene {
+        if !sc.has_parked() {
+            return;
+        }
+        for &r in &entry.roots {
+            let id = tree.parked_node_opt(r.0 as usize, overwritten).map(|n| n.id);
+            if !sc.unmount_parked_slot(r.0) && let Some(id) = id {
+                sc.unmount_parked_id(id);
+            }
+        }
+    } else {
+        for &r in &entry.roots {
+            let id = tree.parked_node_opt(r.0 as usize, overwritten).filter(|n| !n.is_implicit_static()).map(|n| n.id);
+            if let Some(id) = id {
+                tree.push_pending_scene_unmount(id);
+            }
+        }
+    }
+}
+
 fn release_parked_entry(
     entry: &ParkedFlatSubtree,
     taffy: &mut LayoutEngine,
     tree: &mut types::TreeState,
+    scene: Option<&mut rune_motion::Scene>,
     parked_ids: Option<&mut HashMap<NodeId, u32>>,
     overwritten: &[(types::NodeSlot, Node, types::SlotTopo)],
     slot_buf: &mut Vec<SlotId>,
 ) {
+    unmount_parked_entry_scene(entry, tree, scene, overwritten);
     tree.collect_parked_slots_with_overwritten(
         &entry.roots,
         entry.core.node_count as usize,
@@ -988,7 +1033,7 @@ pub(crate) fn release_staged_entry(
     tree: &mut types::TreeState,
     slot_buf: &mut Vec<SlotId>,
 ) {
-    release_staged_entry_with_overwritten(entry, taffy, tree, &[], slot_buf);
+    release_staged_entry_with_overwritten(entry, taffy, tree, None, &[], slot_buf);
 }
 
 #[cold] #[inline(never)]
@@ -996,9 +1041,13 @@ pub(crate) fn release_staged_entry_with_overwritten(
     entry: &ParkedFlatSubtree,
     taffy: &mut LayoutEngine,
     tree: &mut types::TreeState,
+    scene: Option<&mut rune_motion::Scene>,
     overwritten: &[(types::NodeSlot, Node, types::SlotTopo)],
     slot_buf: &mut Vec<SlotId>,
 ) {
+    if let Some(sc) = scene && sc.has_parked() {
+        unmount_parked_entry_scene(entry, tree, Some(sc), overwritten);
+    }
     tree.collect_parked_slots_with_overwritten(
         &entry.roots,
         entry.core.node_count as usize,
