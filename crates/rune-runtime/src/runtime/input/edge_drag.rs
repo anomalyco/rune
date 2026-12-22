@@ -267,7 +267,7 @@ impl RuntimeCore {
         let pos = active.pos;
         let time = active.vel.clock_for(self.pointer.touch.event_time, self.input_clock());
         let d = match live {
-            Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.node(i).id) => {
+            Some(i) if self.tree.built || self.tree.built_id_at(i) == Some(self.tree.node(i).id) => {
                 self.build_edge_drag(i, active.edge, Phase::Up, active.origin, pos, true, escaped, active.last_drag.press_mods, [0.0; 2], time)
             }
             _ => {

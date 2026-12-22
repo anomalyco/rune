@@ -28,7 +28,7 @@ impl TreeState {
         self.exit_slots.clear();
         self.node_index.rebuild(0);
         self.path_ids.clear();
-        self.built_ids.clear();
+        self.clear_built_state();
         self.aspect_snap.clear();
         self.versioned_shape_nodes.clear();
         self.pinned_unmounted_paths.clear();
@@ -196,6 +196,7 @@ impl TreeState {
         }
         undo.record_inserted(slot);
         delta.inserted.push(slot);
+        self.record_built_id_change(slot, NodeId(0), id, Some(undo));
         if id != NodeId(0) {
             self.insert_index(id, slot, undo);
         }
@@ -221,6 +222,7 @@ impl TreeState {
         undo.record_updated_node(slot, prev);
         delta.updated.push(slot);
         if new_id != old_id {
+            self.record_built_id_change(slot, old_id, new_id, Some(undo));
             if old_id != NodeId(0) {
                 self.remove_index_if(old_id, slot, undo);
             }
@@ -338,6 +340,7 @@ impl TreeState {
         }
         undo.record_removed(slot, prev_node, prev_topo, prev_origin, was_exiting);
         delta.removed.push(slot);
+        self.record_built_id_change(slot, id, NodeId(0), Some(undo));
         if id != NodeId(0) {
             self.remove_index_if(id, slot, undo);
         }
@@ -649,6 +652,7 @@ impl TreeState {
             delta.topo_changed.push(p);
         }
         delta.topo_changed.push(slot);
+        self.record_built_id_change(slot, NodeId(0), id, None);
         if id != NodeId(0) {
             self.node_index.insert(id, slot);
         }
@@ -674,6 +678,7 @@ impl TreeState {
         }
         let was_exiting = self.slots[slot].geom_flags.is_exiting();
         let prev = std::mem::replace(&mut self.slots[slot], Node::tombstone());
+        self.record_built_id_change(slot, prev.id, NodeId(0), None);
         self.topo[slot] = SlotTopo::EMPTY;
         if slot < self.root_origins.len() {
             self.root_origins[slot] = [0.0, 0.0];

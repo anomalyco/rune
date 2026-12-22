@@ -103,6 +103,7 @@ pub struct CommitUndo {
     #[doc(hidden)] pub overrides: Vec<(NodeId, Option<MRect>)>,
     #[doc(hidden)] pub exiting_changed: Vec<(NodeSlot, bool)>,
     #[doc(hidden)] pub index_ops: Vec<(NodeId, Option<NodeSlot>)>,
+    #[doc(hidden)] pub built_prev_ids: Vec<(NodeSlot, Option<NodeId>)>,
     #[doc(hidden)] pub exiting_slots_snapshot: Vec<NodeSlot>,
     #[doc(hidden)] pub saved_slot_len: usize,
     #[doc(hidden)] pub saved_root_slot: Option<NodeSlot>,
@@ -217,6 +218,13 @@ impl CommitUndo {
         self.index_ops.push((id, prev));
     }
 
+    /// Records a `built_prev_ids` entry's previous value (`None` if previously absent).
+    #[inline]
+    #[doc(hidden)]
+    pub fn record_built_prev_id(&mut self, slot: NodeSlot, prev: Option<NodeId>) {
+        self.built_prev_ids.push((slot, prev));
+    }
+
     /// Drops recorded undo entries and clears saved scalars while retaining backing `Vec`
     /// capacities for reuse.
     #[inline]
@@ -231,6 +239,7 @@ impl CommitUndo {
         clear_shrink_oversized(&mut self.overrides, UNDO_TRIM_FLOOR);
         clear_shrink_oversized(&mut self.exiting_changed, UNDO_TRIM_FLOOR);
         clear_shrink_oversized(&mut self.index_ops, UNDO_TRIM_FLOOR);
+        clear_shrink_oversized(&mut self.built_prev_ids, UNDO_TRIM_FLOOR);
         clear_shrink_oversized(&mut self.exiting_slots_snapshot, UNDO_TRIM_FLOOR);
         self.saved_slot_len = 0;
         self.saved_root_slot = None;
@@ -256,6 +265,7 @@ impl CommitUndo {
             && self.overrides.is_empty()
             && self.exiting_changed.is_empty()
             && self.index_ops.is_empty()
+            && self.built_prev_ids.is_empty()
             && self.exiting_slots_snapshot.is_empty()
     }
 
@@ -272,6 +282,7 @@ impl CommitUndo {
             + self.overrides.len()
             + self.exiting_changed.len()
             + self.index_ops.len()
+            + self.built_prev_ids.len()
     }
 
     /// Inline backing `Vec` capacity in bytes across all typed undo lists.
@@ -287,6 +298,7 @@ impl CommitUndo {
             .saturating_add(self.overrides.capacity().saturating_mul(size_of::<(NodeId, Option<MRect>)>()))
             .saturating_add(self.exiting_changed.capacity().saturating_mul(size_of::<(NodeSlot, bool)>()))
             .saturating_add(self.index_ops.capacity().saturating_mul(size_of::<(NodeId, Option<NodeSlot>)>()))
+            .saturating_add(self.built_prev_ids.capacity().saturating_mul(size_of::<(NodeSlot, Option<NodeId>)>()))
             .saturating_add(self.exiting_slots_snapshot.capacity().saturating_mul(size_of::<NodeSlot>()))
     }
 
@@ -303,6 +315,7 @@ impl CommitUndo {
         shrink_vec(&mut self.overrides, UNDO_TRIM_FLOOR);
         shrink_vec(&mut self.exiting_changed, UNDO_TRIM_FLOOR);
         shrink_vec(&mut self.index_ops, UNDO_TRIM_FLOOR);
+        shrink_vec(&mut self.built_prev_ids, UNDO_TRIM_FLOOR);
         shrink_vec(&mut self.exiting_slots_snapshot, UNDO_TRIM_FLOOR);
     }
 }
@@ -399,14 +412,16 @@ mod tests {
         undo.record_override(NodeId(42), Some(MRect::new(1.0, 2.0, 3.0, 4.0)));
         undo.record_exiting_changed(2, false);
         undo.record_index_op(NodeId(42), Some(1));
+        undo.record_built_prev_id(3, Some(NodeId(44)));
         assert!(!undo.is_empty());
-        assert_eq!(undo.len(), 518);
+        assert_eq!(undo.len(), 519);
         assert_eq!(undo.updated_nodes.len(), 1);
         assert_eq!(undo.removed.len(), 1);
         assert!(undo.removed[0].4);
         assert_eq!(undo.origins, vec![(1, [1.0, 2.0])]);
         assert_eq!(undo.exiting_changed, vec![(2, false)]);
         assert_eq!(undo.index_ops, vec![(NodeId(42), Some(1))]);
+        assert_eq!(undo.built_prev_ids, vec![(3, Some(NodeId(44)))]);
 
         let peak_inserted_cap = undo.inserted.capacity();
         let peak_topo_cap = undo.topo.capacity();

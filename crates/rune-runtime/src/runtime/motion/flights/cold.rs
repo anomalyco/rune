@@ -82,7 +82,7 @@ fn ancestor_scene_offset_old(old: &types::OldTreeView<'_>, scene: &Scene, parent
 }
 
 #[cold] #[inline(never)]
-pub(super) fn match_geometry_from_flight(env: &MatchEnv<'_>, scene: &mut Scene, built: &HashMap<NodeId, usize>, args: MidFlightArgs) {
+pub(super) fn match_geometry_from_flight(env: &MatchEnv<'_>, scene: &mut Scene, from_built: Option<usize>, args: MidFlightArgs) {
     // Mid-flight toggle: `from` drew along its blended flight frame rather than its
     // parent's full zoom, so continue from that exact drawn rect and speed.
     let paint = env.paint;
@@ -93,7 +93,7 @@ pub(super) fn match_geometry_from_flight(env: &MatchEnv<'_>, scene: &mut Scene, 
         [h.dx - cover[0] + args.from_spatial_off[0], h.dy - cover[1] + args.from_spatial_off[1] + args.row]
     });
     let anc_off = ancestor_scene_offset_old(&env.old, scene, from_node.parent());
-    let row_h = built.get(&args.from).and_then(|&k| paint.row_h.get(k)).copied().unwrap_or(-1.0);
+    let row_h = from_built.and_then(|k| paint.row_h.get(k)).copied().unwrap_or(-1.0);
     let from_p = scene.presented(args.from);
     let p_rect = from_p.map_or_else(|| env.old_geom.local_old(&env.old, args.from_i), |p| p.rect);
     let from_own_sc = from_p.map_or(1.0, |p| p.transform.scale.x)
@@ -103,23 +103,6 @@ pub(super) fn match_geometry_from_flight(env: &MatchEnv<'_>, scene: &mut Scene, 
     let travel = scene.store().sample(args.from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
     let radius_scale = 1.0 + (held.0 - 1.0) * (0.5 * (travel.x + travel.y)).clamp(0.0, 1.0);
     scene.match_geometry_from_flight(args.from, args.to, delta, radius_scale, args.anim);
-}
-
-#[cold] #[inline(never)]
-pub(super) fn record_matched_handovers(
-    motion: &mut tracks::MotionState, scene: &mut Scene, built: &HashMap<NodeId, usize>,
-    paint: &paint_state::PaintState, paths: (&str, &str), scale: f32,
-) {
-    for h in scene.take_handovers() {
-        let start = [h.start.x, h.start.y, h.start.w, h.start.h];
-        let from_rect = built
-            .get(&h.from)
-            .and_then(|&k| paint.drawn.get(k).map(|&d| crate::runtime::elements::spatial_offset_xywh_from(paint, scale, k, d)))
-            .unwrap_or(start);
-        motion.record_handover(tracks::RecordedHandover {
-            from_path: paths.0.to_owned(), to_path: paths.1.to_owned(), to_id: h.to, from_rect, start_rect: start,
-        });
-    }
 }
 
 #[cold] #[inline(never)]

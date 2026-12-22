@@ -321,7 +321,9 @@ pub(super) fn assign_missing_node_id(tree: &mut types::TreeState, undo: &mut typ
         id
     };
     if record_node { tree.record_node_mutation(slot, undo, None); }
+    let old_id = tree.node(slot).id;
     tree.node_mut(slot).id = id;
+    tree.record_built_id_change(slot, old_id, id, undo.saved_valid.then_some(undo));
     if tree.slot_of_id(id) != Some(slot) {
         if undo.saved_valid { tree.insert_index(id, slot, undo); } else { tree.node_index.insert(id, slot); }
     }

@@ -324,7 +324,7 @@ impl RuntimeCore {
         let launch = start.clamp(est_end - reach, est_end + reach).clamp(0.0, g.max);
 
         if r.unless_visible {
-            self.scroll.cancel_viewport(&self.tree.built_ids, &g.path, Some(g.id));
+            self.scroll.cancel_viewport(&g.path, Some(g.id));
         }
         self.scroll.requests.step(requests::Event::Arrive(requests::Request::Reveal(sticky::Reveal {
             scope: r.scope.clone(),
@@ -622,7 +622,7 @@ impl RuntimeCore {
             (was, scroll.offset, scroll.pinned())
         };
         if first && r.unless_visible {
-            self.scroll.cancel_viewport(&self.tree.built_ids, &g.path, Some(g.id));
+            self.scroll.cancel_viewport(&g.path, Some(g.id));
         }
         let raw_offset = place(center, cur, g.top, g.height, g.vis_viewport, g.margin).clamp(0.0, g.max);
         let offset = if g.estimated {

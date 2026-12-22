@@ -524,6 +524,13 @@ impl TreeState {
             self.nodes_replaced();
             return;
         }
+        let tracked_end = self.slots.len().min(self.built_slot_cap);
+        if !self.built_compacted && len < tracked_end {
+            for s in len..tracked_end {
+                let old_id = self.slots[s].id;
+                self.record_built_id_change(s, old_id, NodeId(0), None);
+            }
+        }
         self.slots.truncate(len);
         self.alive.truncate(len.div_ceil(64));
         mask_tail_bits(&mut self.alive, len);
@@ -543,6 +550,13 @@ impl TreeState {
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)]
     pub fn clear_slots_for_test(&mut self) {
+        let tracked_end = self.slots.len().min(self.built_slot_cap);
+        if !self.built_compacted && tracked_end > 0 {
+            for s in 0..tracked_end {
+                let old_id = self.slots[s].id;
+                self.record_built_id_change(s, old_id, NodeId(0), None);
+            }
+        }
         self.slots.clear();
         self.alive.clear();
         self.exiting_slots.clear();
@@ -560,6 +574,12 @@ impl TreeState {
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)]
     pub fn swap_slots_for_test(&mut self, a: NodeSlot, b: NodeSlot) {
+        if a != b {
+            let old_a = self.slots[a].id;
+            let old_b = self.slots[b].id;
+            self.record_built_id_change(a, old_a, old_b, None);
+            self.record_built_id_change(b, old_b, old_a, None);
+        }
         self.slots.swap(a, b);
         let aa = alive_get(&self.alive, a);
         let ab = alive_get(&self.alive, b);
@@ -590,9 +610,11 @@ impl TreeState {
     #[doc(hidden)]
     pub fn push_node_for_test(&mut self, node: Node) -> NodeSlot {
         let slot = self.slots.len();
+        let id = node.id;
         let exiting = node.geom_flags.is_exiting();
         let is_root = !exiting && node.parent().is_none();
         self.slots.push(node);
+        self.record_built_id_change(slot, NodeId(0), id, None);
         let words = self.slots.len().div_ceil(64);
         if self.alive.len() < words {
             self.alive.resize(words, 0);

@@ -114,8 +114,7 @@ impl RuntimeCore {
         let painted = |path: &str| {
             let id = self.tree.id_of_path(path)?;
             let i = self.tree.index_of_id(id)?;
-            if self.tree.built_ids.get(i) == Some(&id) { Some(i) }
-            else { self.tree.built_ids.iter().position(|&old| old == id) }
+            self.tree.built_slot_of_id(i, id)
         };
         let track = painted(&path)?;
         let slot = painted(&crate::child_path(&path, "thumb-slot"))?;

@@ -63,7 +63,7 @@ impl types::TreeState {
         shrink_vec(&mut self.root_origins, 64);
         shrink_vec(&mut self.topo, 64);
         self.rest_node_index();
-        shrink_vec(&mut self.built_ids, 64);
+        self.rest_built_prev_ids();
         shrink_map(&mut self.path_ids, 64);
         shrink_map(&mut self.exit_slots, 16);
         shrink_map(&mut self.local_overrides, 16);
@@ -252,7 +252,7 @@ impl RuntimeCore {
         shrink_vec(&mut self.tree.root_origins, 64);
         shrink_vec(&mut self.tree.topo, 64);
         self.kbd.swap_topo = Vec::new();
-        self.tree.built_ids = Vec::new();
+        self.tree.release_built_state();
         let before_gen = self.tree.nodes_gen();
         self.tree.nodes_changed();
         self.tree.on_identity_nodes_gen(before_gen, self.tree.nodes_gen());

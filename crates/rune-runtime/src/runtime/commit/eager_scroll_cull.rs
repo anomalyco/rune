@@ -423,6 +423,7 @@ fn ensure_slot_node_id(
         tree.record_node_mutation(slot, undo, None);
     }
     tree.node_mut(slot).id = id;
+    tree.record_built_id_change(slot, cur, id, undo.saved_valid.then_some(undo));
     tree.insert_index(id, slot, undo);
     id
 }

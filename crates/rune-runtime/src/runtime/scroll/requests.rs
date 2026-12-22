@@ -76,7 +76,7 @@ use crate::machine::{Attempt, Effects};
     #[doc(hidden)] pub has_tx_watch: bool,
     #[doc(hidden)] pub tell_followups: u8,
     #[doc(hidden)] pub scoped_anchors_skipped: bool,
-    #[doc(hidden)] pub scoped_anchor_skips: Vec<usize>,
+    #[doc(hidden)] pub scoped_anchor_skips: Vec<(crate::runtime::types::NodeSlot, NodeId)>,
 }
 
 impl ScrollTables {

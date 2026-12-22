@@ -200,7 +200,7 @@ impl RuntimeCore {
     /// when the upcoming commit is an eligible `CommitKind::Retained` splice.
     #[doc(hidden)] pub fn capture_keeps_scoped(&mut self, tx: &mut Tx, scope_retained: bool) {
         // The last frame's rects describe these nodes only until a commit replaces them; when a
-        // retained splice cleared `built`, restore deferred exterior anchor skips from `built_ids`
+        // retained splice cleared `built`, restore deferred exterior anchor skips from `built_id_at`
         // instead of dropping them before the follow-up commit measures.
         if !self.tree.built || self.paint.drawn.len() != self.tree.slot_cap() {
             if !self.tree.built {
@@ -223,33 +223,27 @@ impl RuntimeCore {
     }
 
     /// Captures explicit `Tx::keep_on_screen` targets after a retained splice cleared `tree.built`
-    /// while `tree.built_ids`, `paint.drawn`, and `scroll.stuck` still hold the pre-splice frame.
+    /// while `tree.built_id_at`, `paint.drawn`, and `scroll.stuck` still hold the pre-splice frame.
     #[cold]
     #[inline(never)]
     fn capture_explicit_keeps_from_built(&mut self, tx: &mut Tx) {
         let keys = tx.take_cold(|cold| &mut cold.keep_on_screen);
         let drawn_len = self.paint.drawn.len();
-        if keys.is_empty() || drawn_len == 0 || self.tree.built_ids.len() != drawn_len {
+        if keys.is_empty()
+            || drawn_len == 0
+            || self.tree.built_compacted()
+            || self.tree.built_slot_cap() != drawn_len
+        {
             return;
         }
         for key in keys {
             let Some(i) = self.live_named(None, &key).filter(|&i| self.tree.is_present(i)) else { continue };
             let Some(s) = self.viewport_of(i).filter(|&s| self.tree.is_present(s)) else { continue };
             let vp_id = self.tree.node(s).id;
-            let old_s = if self.tree.built_ids.get(s) == Some(&vp_id) {
-                Some(s)
-            } else {
-                self.tree.built_ids.iter().position(|&id| id == vp_id)
-            };
-            let Some(old_s) = old_s else { continue };
+            let Some(old_s) = self.tree.built_slot_of_id(s, vp_id) else { continue };
             if i == s
                 || !self.tree.contains_descendant(s, i)
-                || !super::super::anchor::subtree_matches_built_ids(
-                    &self.tree,
-                    &self.tree.built_ids,
-                    s,
-                    old_s,
-                )
+                || !super::super::anchor::subtree_matches_built_ids(&self.tree, s, old_s)
             {
                 continue;
             }

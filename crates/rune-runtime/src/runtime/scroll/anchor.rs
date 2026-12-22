@@ -5,11 +5,10 @@
 use super::*;
 
 /// Returns `true` when every present node in `s`'s subtree matches its corresponding pre-splice
-/// entry in `built_ids` (identity slot when `old_s == s`, else rigidly shifted by `old_s - s`).
+/// last-built node id (identity slot when `old_s == s`, else rigidly shifted by `old_s - s`).
 #[inline]
 pub(crate) fn subtree_matches_built_ids(
     tree: &types::TreeState,
-    built_ids: &[NodeId],
     s: usize,
     old_s: usize,
 ) -> bool {
@@ -25,7 +24,7 @@ pub(crate) fn subtree_matches_built_ids(
             };
             shifted
         };
-        built_ids.get(old_j) == Some(&tree.node(j).id)
+        tree.built_id_at(old_j) == Some(tree.node(j).id)
     };
     if tree.topo_is_synced() {
         tree.walk_present_from(s).all(check)
@@ -67,7 +66,6 @@ impl requests::ScrollTables {
     #[inline]
     #[doc(hidden)] pub fn cancel_viewport(
         &mut self,
-        built_ids: &[NodeId],
         viewport: &str,
         id: Option<NodeId>,
     ) {
@@ -75,7 +73,7 @@ impl requests::ScrollTables {
         if self.scoped_anchors_skipped
             && let Some(id) = id
         {
-            self.scoped_anchor_skips.retain(|&old_s| built_ids.get(old_s) != Some(&id));
+            self.scoped_anchor_skips.retain(|&(_, skip_id)| skip_id != id);
             if self.scoped_anchor_skips.is_empty() {
                 self.scoped_anchors_skipped = false;
             }
@@ -145,7 +143,7 @@ impl RuntimeCore {
     /// alongside `!self.commit.relayout`. Later invalidations remain queued for the next frame;
     /// if any viewport is skipped, [`Self::restore_scoped_anchor_keeps`] recaptures it before any
     /// non-retained commit, fallback rebuild, or same-frame follow-up commit (including after a
-    /// retained splice clears `tree.built`, mapping through `tree.built_ids` into `paint.drawn`).
+    /// retained splice clears `tree.built`, mapping through `tree.built_id_at` into `paint.drawn`).
     #[doc(hidden)] pub fn capture_anchor_keeps_scoped(&mut self, scope_retained: bool) {
         if !self.tree.built {
             self.restore_scoped_anchor_keeps();
@@ -177,7 +175,7 @@ impl RuntimeCore {
                     && !self.commit.retained.path_overlaps_pending_batch(n.path.as_str())
                 {
                     self.scroll.scoped_anchors_skipped = true;
-                    self.scroll.scoped_anchor_skips.push(s);
+                    self.scroll.scoped_anchor_skips.push((s, n.id));
                     continue;
                 }
             }
@@ -220,7 +218,7 @@ impl RuntimeCore {
     }
 
     /// Recaptures skipped exterior viewports after a retained splice mutated `tree` and cleared
-    /// `tree.built`, while `tree.built_ids`, `paint.drawn`, and `scroll.stuck` still hold the
+    /// `tree.built`, while `tree.built_id_at`, `paint.drawn`, and `scroll.stuck` still hold the
     /// pre-splice frame. Untouched exterior subtrees keep intact slots and ids.
     #[cold]
     #[inline(never)]
@@ -230,7 +228,8 @@ impl RuntimeCore {
         let drawn_len = self.paint.drawn.len();
         if !skips.is_empty()
             && drawn_len > 0
-            && self.tree.built_ids.len() == drawn_len
+            && !self.tree.built_compacted()
+            && self.tree.built_slot_cap() == drawn_len
             && !self.scroll.scrolls.is_empty()
         {
             if !self.tree.topo_is_synced() {
@@ -238,8 +237,10 @@ impl RuntimeCore {
             }
             let slot_cap = self.tree.slot_cap();
             let mut candidates = AnchorCandidates::new();
-            for &old_s in &skips {
-                let Some(&id) = self.tree.built_ids.get(old_s) else { continue };
+            for &(old_s, id) in &skips {
+                if self.tree.built_id_at(old_s) != Some(id) {
+                    continue;
+                }
                 let Some(s) = self.tree.slot_of_id(id).filter(|&s| self.tree.is_present(s)) else {
                     continue;
                 };
@@ -251,7 +252,7 @@ impl RuntimeCore {
                 {
                     continue;
                 }
-                if !subtree_matches_built_ids(&self.tree, &self.tree.built_ids, s, old_s) {
+                if !subtree_matches_built_ids(&self.tree, s, old_s) {
                     continue;
                 }
                 let limit = if old_s == s { drawn_len } else { slot_cap };
