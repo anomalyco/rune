@@ -86,7 +86,10 @@ fn ref_morph(from: &Path, to: &Path, t: f32) -> Path {
                 let n = sa.points.len().max(sb.points.len()).clamp(if closed { 3 } else { 2 }, MAX_MORPH_SAMPLES);
                 let ra = if sa.points.is_empty() { vec![centroid(&sb.points); n] } else { ref_resample(&sa.points, sa.closed, n) };
                 let mut rb = if sb.points.is_empty() { vec![centroid(&sa.points); n] } else { ref_resample(&sb.points, sb.closed, n) };
-                if closed { rb.rotate_left(ref_best_shift(&ra, &rb)); }
+                if closed {
+                    let shift = ref_best_shift(&ra, &rb);
+                    rb.rotate_left(shift);
+                }
                 push(ra, rb, closed);
             }
             (Some(sa), None) if !sa.points.is_empty() => { let (o, c) = lone(sa); push(o, c, sa.closed); }
