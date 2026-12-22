@@ -77,7 +77,7 @@ enum SlideKind {
         own: [f32; 4],
         /// Which axes this sliding window clips (`Both`, `X`, or `Y`).
         axes: crate::el::ClipAxes,
-        spatial_id: u16, spatial_scroll: Option<(NodeId, [u64; 2])>,
+        spatial_id: u16, spatial_scroll: Option<(NodeId, [u64; 3])>,
     },
     Marquee {
         /// Whole-pixel snap `(painted[0] * s + 0.5).floor()` emitted during ordinary paint.
@@ -124,9 +124,10 @@ impl Slide {
         matches!(self.kind, SlideKind::Counter { .. }).then_some(self.outer[0])
     }
 
-    #[inline] pub(crate) fn spatial_scroll(&self) -> Option<(u16, NodeId, [u64; 2])> {
+    #[inline] pub(crate) fn spatial_scroll(&self) -> Option<(u16, NodeId, [u64; 3])> {
         match self.kind { SlideKind::Counter { spatial_id, spatial_scroll: Some((id, off)), .. } if spatial_id != 0 => Some((spatial_id, id, off)), _ => None }
     }
+    #[inline] pub(crate) fn set_spatial_raw_y(&mut self, raw: u64) { if let SlideKind::Counter { spatial_scroll: Some((_, off)), .. } = &mut self.kind { off[2] = raw; } }
 
     /// Whether `apply_slides` can update `paint.drawn` bit-identically to a full `build()` pass.
     #[inline] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -277,11 +278,11 @@ fn shows(r: [f32; 4], clip: [f32; 4], vp: [f32; 4]) -> bool {
         && r[3] >= clip[1].max(vp[1]) - m && r[1] <= clip[3].min(vp[3]) + m
 }
 
-fn spatial_counter_scope(sp: &spatial::SpatialTree) -> Option<(u16, NodeId, [u64; 2])> {
+fn spatial_counter_scope(sp: &spatial::SpatialTree) -> Option<(u16, NodeId, [u64; 3])> {
     let &[(_, sid)] = sp.active_stack.as_slice() else { return None };
     if sid == 0 || sp.needs_retry || sp.active_rigid_sid().is_some() || sp.active_cull_local_rect().is_none() { return None; }
     let e = sp.entries.get(usize::from(sid)).filter(|e| e.parent == 0 && e.is_scroll() && !e.has_soft_fade && e.snap_int == [true, true])?;
-    Some((sid, e.node_id, e.offset_pt.map(|v| (-v + 0.0).to_bits())))
+    Some((sid, e.node_id, [(-e.offset_pt[0] + 0.0).to_bits(), (-e.offset_pt[1] + 0.0).to_bits(), u64::MAX]))
 }
 
 impl PaintStateSlideExt for paint_state::PaintState {

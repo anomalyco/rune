@@ -59,7 +59,7 @@ fn put_loop_scratch(rt: &mut RuntimeCore, mut seq: Vec<f32>, mut turns: Vec<f32>
 }
 
 fn slide_spatial_holds(rt: &RuntimeCore, sl: &super::super::slide::Slide) -> bool {
-    let Some((sid, nid, [dx, dy])) = sl.spatial_scroll() else { return true };
+    let Some((sid, nid, [dx, dy, raw_y])) = sl.spatial_scroll() else { return true };
     let (idx, sp, s) = (usize::from(sid), &rt.paint.spatial, rt.env.scale);
     if s.to_bits() != sl.s.to_bits() || !rt.scroll.requests.is_empty() || sp.nodes().get(idx).is_none() { return false; }
     let Some(e) = sp.entries.get(idx).filter(|e| {
@@ -68,6 +68,7 @@ fn slide_spatial_holds(rt: &RuntimeCore, sl: &super::super::slide::Slide) -> boo
             && rt.tree.get_node(e.node_idx).is_some_and(|n| n.id == nid)
     }) else { return false };
     let Some(st) = rt.scroll.scrolls.get(&nid).filter(|st| st.slack.height() == 0.0) else { return false };
+    if !st.offset.is_finite() || (st.offset + 0.0).to_bits() != raw_y { return false; }
     let x_ok = if e.scroll_axes[0] {
         (f64::from(st.drawn_x) + 0.0).to_bits() == dx
             && (f64::from(grid(st.x.shift() as f32, s)) + 0.0).to_bits() == dx

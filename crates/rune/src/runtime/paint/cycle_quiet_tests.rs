@@ -811,4 +811,59 @@ fn counter_slide_in_stationary_scroll_spatial_scope_patches_and_falls_back_on_sc
         fast.frame(DT);
         assert!(fast.core().paint_count() > p_before && fast.core().tree.build_gen > b_before);
     }
+
+    // Pinned (`stick_bottom: true`) viewport settled at `max == 60.0`: stationary ticks patch in
+    // place, while mutating only raw `st.offset` (`60.0 -> 56.0`) while still pinned fails closed.
+    fn pinned_view(_: &(), _: &mut Cx<()>) -> El {
+        let band = LoopSpec::slide(1.0, [0.0, 0.0], [2.0, 0.0]).easing(Easing::LINEAR);
+        let counter = LoopSpec::slide(1.0, [0.0, 0.0], [-120.0 / 240.0, 0.0]).easing(Easing::LINEAR);
+        col().size(320.0, 200.0).child(
+            col().key("vp").size(320.0, 200.0).scroll(ScrollSpec { stick_bottom: true }).child(
+                el().size(320.0, 260.0).child(
+                    el().absolute(20.0, 140.0).size(60.0, 24.0).clip_fade(14.0, 0.0, 14.0, 0.0).looping(band).child(
+                        el().absolute(0.0, 0.0).size(240.0, 24.0).looping(counter).child(
+                            text("Thinking through the plan...").font(TextStyle::new(13.0, 400.0)).color(Color::WHITE).w(240.0).nowrap(),
+                        ),
+                    ),
+                ),
+            ),
+        )
+    }
+    let mut pinned = Runtime::new((), pinned_view, (320.0, 200.0), Env::new(true, 1.0));
+    pinned.set_system_reduced_motion(false);
+    pinned.set_live_visible(true);
+    let mut pnow = 1.0;
+    pinned.core_mut().wall_start = Some(crate::time::now());
+    let mut pclock = ManualClock::new(60.0);
+    pclock.seek(pnow);
+    pinned.core_mut().frame.set_test_clock(pclock);
+    pinned.frame(0.0);
+    for _ in 0..12 {
+        pnow += DT;
+        pinned.core_mut().frame.test_clock_mut().expect("manual clock").seek(pnow);
+        pinned.frame(DT);
+    }
+    if let Some(f) = pinned.core_mut().paint.fast.get_mut() { f.idle_stamp = None; }
+    pnow += DT;
+    pinned.core_mut().frame.test_clock_mut().expect("manual clock").seek(pnow);
+    pinned.frame(DT);
+    let pvp_id = {
+        let core = pinned.core();
+        assert!(core.paint.spatial.is_active());
+        let slides = &core.paint.keep.or_init().cycles.slides;
+        assert_eq!(slides.len(), 1);
+        let sid = core.paint.spatial.cur_sid_of(slides[0].window);
+        assert_ne!(sid, 0);
+        core.paint.spatial.entries[usize::from(sid)].node_id
+    };
+    assert!(pinned.core().scroll.scrolls[&pvp_id].pinned());
+    assert!((pinned.core().scroll.scrolls[&pvp_id].offset - 60.0).abs() < 1e-6);
+    pnow += DT;
+    pinned.core_mut().frame.test_clock_mut().expect("manual clock").seek(pnow);
+    assert!(!pinned.core_mut().loop_step(DT).expect("unchanged pinned counter slide must patch").is_empty());
+    pinned.core_mut().scroll.scrolls.get_mut(&pvp_id).expect("scroll").offset = 56.0;
+    assert!(pinned.core().scroll.scrolls[&pvp_id].pinned());
+    pnow += DT;
+    pinned.core_mut().frame.test_clock_mut().expect("manual clock").seek(pnow);
+    assert_eq!(pinned.core_mut().loop_step(DT), Err("a slot moved"));
 }
