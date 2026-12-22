@@ -827,3 +827,105 @@ fn provider_some_on_mounted_multi_row_keeps_custom_text_and_all_mounted_pieces()
     assert_eq!(rt.state.copy_calls.get(), 1);
     assert_eq!(rt.state.tx_seen, Some(("CUSTOM".to_owned(), 12, false, false)));
 }
+
+#[test]
+fn host_mounted_declining_provider_matches_host_byte_cap_and_truncation() {
+    use crate::{TextSelection, VirtualSelectionEndpoint};
+    let cap = super::virtual_selection::MAX_VIRTUAL_COPY_BYTES;
+    let prefix: Rc<str> = "p".repeat(cap - 24).into();
+    let calls = Rc::new(Cell::new(0usize));
+    struct S { prefix: Rc<str>, calls: Rc<Cell<usize>>, tx_sel: Option<TextSelection> }
+    let mut rt = Runtime::new(
+        S { prefix, calls: calls.clone(), tx_sel: None },
+        |s: &S, _| {
+            let calls_cb = s.calls.clone();
+            col().w_full().h_full().child(
+                col().key("scroll").w_full().grow(1.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                    col().key("list").w_full().growth(GrowthSpec::default()).selection_group(true)
+                        .virtual_document_copy(1, move |_| { calls_cb.set(calls_cb.get() + 1); None })
+                        .virtual_rows(
+                            20, ROW_H, |_: &S, i| format!("r{i}").into(),
+                            |s: &S, i| match i {
+                                0 => text("0123456789abcdef").copy_prefix(s.prefix.clone()).font(mono()).w_full().h(ROW_H).selectable(true),
+                                1 => text("ABCDEFGHIJKLMNOP").font(mono()).w_full().h(ROW_H).selectable(true),
+                                _ => text("tail").font(mono()).w_full().h(ROW_H).selectable(true),
+                            },
+                        ),
+                ),
+            )
+        },
+        (400.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    settle(&mut rt);
+    let lp = "#0/scroll/list";
+    assert!(rt.set_virtual_selection(
+        VirtualSelectionEndpoint::new(lp, "r0", "", 0),
+        VirtualSelectionEndpoint::new(lp, "r2", "", 4),
+    ));
+    assert!(!rt.core().selection_spans_unmounted());
+    assert_eq!(calls.get(), 0, "provider must stay lazy before reading text_selection");
+
+    rt.update(|s, tx| s.tx_sel = tx.text_selection().cloned());
+    assert_eq!(calls.get(), 1);
+    let tx_sel = rt.state.tx_sel.clone().expect("capped tx selection");
+    let host_sel = rt.selection().expect("capped host selection");
+    let copied = rt.copy_text().expect("capped copy text");
+    assert!(tx_sel.truncated(), "exceeding 4 MiB must set truncated()");
+    assert_eq!(tx_sel.text().len(), cap);
+    assert_eq!(tx_sel.texts().len(), 2, "row after cap must not be collected");
+    assert_eq!(tx_sel, host_sel);
+    assert_eq!(tx_sel.text(), copied.as_str());
+}
+
+#[test]
+fn host_mounted_declining_provider_matches_horizontal_virtual_item_separator() {
+    use crate::{TextSelection, VirtualSelectionEndpoint};
+    struct S { change_sel: Option<TextSelection>, tx_sel: Option<TextSelection> }
+    let mut rt = Runtime::new(
+        S { change_sel: None, tx_sel: None },
+        |_: &S, _| {
+            row().w_full().h_full().child(
+                row().key("strip").size(480.0, 48.0).scroll_x().child(
+                    row().key("cols").h_full().selection_group(true)
+                        .virtual_document_copy(1, |_| None)
+                        .on_selection_change(|s: &mut S, change, _| {
+                            s.change_sel = change.selection().cloned();
+                        })
+                        .virtual_cols(
+                            12, 120.0, |_: &S, i| format!("c{i}").into(),
+                            |_: &S, i| row().w(120.0).h(48.0).children([
+                                text(format!("c{i}a")).key("a").font(mono()).w(50.0).h(24.0).selectable(true),
+                                text(format!("c{i}b")).key("b").font(mono()).w(50.0).h(24.0).selectable(true),
+                            ]),
+                        ),
+                ),
+            )
+        },
+        (480.0, 48.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    settle(&mut rt);
+    let lp = "#0/strip/cols";
+    assert!(rt.set_virtual_selection(
+        VirtualSelectionEndpoint::new(lp, "c0", "a", 0),
+        VirtualSelectionEndpoint::new(lp, "c2", "b", 3),
+    ));
+    tick(&mut rt);
+    assert!(!rt.core().selection_spans_unmounted());
+    let n0b = rt.core().selection_live("#0/strip/cols/c0/b").expect("c0/b mounted");
+    let n1a = rt.core().selection_live("#0/strip/cols/c1/a").expect("c1/a mounted");
+    assert!(rt.core().beside(n0b, n1a), "adjacent horizontal items must sit side by side");
+
+    rt.update(|s, tx| s.tx_sel = tx.text_selection().cloned());
+    let expected = "c0a\tc0b\nc1a\tc1b\nc2a\tc2b";
+    let host_sel = rt.selection().expect("host selection");
+    let copied = rt.copy_text().expect("copy text");
+    assert_eq!(host_sel.text(), expected);
+    assert_eq!(copied, expected);
+    assert_eq!(rt.state.change_sel.as_ref(), Some(&host_sel));
+    assert_eq!(rt.state.tx_sel.as_ref(), Some(&host_sel));
+    assert!(!host_sel.truncated());
+}

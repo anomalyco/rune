@@ -409,14 +409,19 @@ impl RuntimeCore {
                 backward: resolved.backward,
                 list_path: strip_relative_path(resolved.list_path, Some(self.tree.node(p).path.as_str())),
             };
-            if !self.selection_spans_unmounted()
-                && (!self.is_host_selection()
-                    || (resolved.first_end.is_some() && resolved.last_end.is_some()))
-            {
-                let ranges = self.selection_ranges_impl();
-                let texts = ranges.iter().map(|&(i, a, b)| self.selected_piece(i, a..b, None)).collect();
-                let (text, _) = self.join_mounted_ranges(&ranges, usize::MAX, |_, _, _| {});
-                return Some(LazyVirtualSelection::with_provider_collected(range, provider, texts, text, false));
+            if !self.selection_spans_unmounted() {
+                if self.is_host_selection() {
+                    if let Some((texts, text, truncated)) = self.collect_mounted_host_selection() {
+                        return Some(LazyVirtualSelection::with_provider_collected(
+                            range, provider, texts, text, truncated,
+                        ));
+                    }
+                } else {
+                    let ranges = self.selection_ranges_impl();
+                    let texts = ranges.iter().map(|&(i, a, b)| self.selected_piece(i, a..b, None)).collect();
+                    let (text, _) = self.join_mounted_ranges(&ranges, usize::MAX, |_, _, _| {});
+                    return Some(LazyVirtualSelection::with_provider_collected(range, provider, texts, text, false));
+                }
             }
             if let (Some(EndRef::Offscreen(vi0, ti0)), Some(EndRef::Offscreen(vi1, ti1))) =
                 (resolved.first_end, resolved.last_end)
