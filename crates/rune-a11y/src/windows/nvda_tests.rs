@@ -809,10 +809,10 @@ fn browse_mode_range_from_child_for_textless_link_and_button_is_non_collapsed() 
     let r_b2 = rfc(2);
     let r_next = rfc(7);
 
-    for (r, aid) in [
-        (&r_link, "link-1"),
-        (&r_copy, "copy-1"),
-        (&r_fork, "fork-1"),
+    for (r, aid, next_expected) in [
+        (&r_link, "link-1", "￼"),
+        (&r_copy, "copy-1", "￼"),
+        (&r_fork, "fork-1", "Next line"),
     ] {
         // Non-collapsed 1-cell U+FFFC range so NVDA UIAWebTextInfo does not report "blank".
         // SAFETY: in-process COM provider calls in unit test.
@@ -884,7 +884,7 @@ fn browse_mode_range_from_child_for_textless_link_and_button_is_non_collapsed() 
             test_client::range_expand_to_enclosing_unit(&cloned, TextUnit_Line).unwrap();
             assert_eq!(enclosing(&cloned), aid);
 
-            // Moving forward 1 line exits cleanly to the following text line.
+            // Moving forward 1 line visits each consecutive embedded control, then exits to text.
             let mut moved = 0i32;
             (cloned.vtbl().Move)(cloned.as_raw(), TextUnit_Line, 1, &mut moved)
                 .ok()
@@ -894,7 +894,7 @@ fn browse_mode_range_from_child_for_textless_link_and_button_is_non_collapsed() 
                 test_client::range_get_text(&cloned, -1)
                     .unwrap()
                     .to_string_lossy(),
-                "Next line"
+                next_expected
             );
         }
     }

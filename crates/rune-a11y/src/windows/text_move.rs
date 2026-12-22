@@ -281,7 +281,7 @@ pub(crate) fn back_to_unit_start(start: Position<'_>, unit: TextUnit) -> ComResu
     }
 }
 
-fn move_forward_to_start(pos: Position<'_>, unit: TextUnit) -> ComResult<Position<'_>> {
+pub(super) fn move_forward_to_start(pos: Position<'_>, unit: TextUnit) -> ComResult<Position<'_>> {
     match unit {
         TextUnit_Character => Ok(pos.forward_to_character_start()),
         TextUnit_Format => Ok(pos.forward_to_format_start()),
@@ -307,7 +307,7 @@ pub(crate) fn move_forward_to_end(pos: Position<'_>, unit: TextUnit) -> ComResul
     }
 }
 
-fn move_backward(pos: Position<'_>, unit: TextUnit) -> ComResult<Position<'_>> {
+pub(super) fn move_backward(pos: Position<'_>, unit: TextUnit) -> ComResult<Position<'_>> {
     match unit {
         TextUnit_Character => Ok(pos.backward_to_character_start()),
         TextUnit_Format => Ok(pos.backward_to_format_start()),
@@ -673,9 +673,19 @@ impl PlatformRange {
                 Ok(())
             });
         }
-        self.write(|range| {
+        self.with_tree(|tree| {
+            let mut state = self.write_state();
+            let (mut range, _) = upgrade_range_checked(runs(&state)?, tree)?;
             let start = range.start();
             if unit == TextUnit_Character && start.is_document_end() {
+                *state = State::Runs(range.downgrade());
+                return Ok(());
+            }
+            if range.is_degenerate()
+                && start.is_document_end()
+                && let Some(st) = super::embedded_unit::expand_runs_trailing_embedded(tree, *range.node(), start)?
+            {
+                *state = st;
                 return Ok(());
             }
             let start = back_to_unit_start(start, unit)?;
@@ -684,6 +694,7 @@ impl PlatformRange {
                 let end = move_forward_to_end(start, unit)?;
                 range.set_end(end);
             }
+            *state = State::Runs(range.downgrade());
             Ok(())
         })
     }

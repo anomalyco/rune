@@ -12,8 +12,8 @@ use rune_win32::Win32::{
     System::Variant::{VARIANT, VT_BOOL, VT_I4},
     UI::Accessibility::{
         StyleId_BulletedList, StyleId_Heading1, StyleId_Normal, StyleId_NumberedList,
-        StyleId_Quote, UIA_CultureAttributeId, UIA_IsReadOnlyAttributeId, UIA_LinkAttributeId,
-        UIA_StyleIdAttributeId, UIA_TEXTATTRIBUTE_ID,
+        StyleId_Quote, UIA_CultureAttributeId, UIA_IsReadOnlyAttributeId, UIA_StyleIdAttributeId,
+        UIA_TEXTATTRIBUTE_ID,
     },
 };
 use rune_win32::core::BSTR;
@@ -21,9 +21,8 @@ use rune_win32::core::BSTR;
 use crate::roles::{ListStyle, Role};
 use crate::text::{InnerPosition, TextRange, TextRangePropertyValue};
 use crate::tree::PASSWORD_MASKING_CHARACTER;
-use crate::{FilterResult, NodeId, NodeRef, common_filter};
+use crate::{NodeId, NodeRef};
 
-use super::document::is_text_boundary;
 use super::text::PlatformRange;
 use super::util::locale_lcid;
 
@@ -55,56 +54,6 @@ pub(super) fn style_id_for_node(node: &NodeRef<'_>, root_id: NodeId) -> i32 {
         cur = n.parent();
     }
     StyleId_Normal
-}
-
-/// Returns `true` when `node` is or lies inside an included `Role::Link` within `root_id`,
-/// stopping at intermediate text-range boundaries and `root_id`.
-pub(super) fn is_link_for_node(node: &NodeRef<'_>, root_id: NodeId) -> bool {
-    let mut cur = Some(*node);
-    let mut is_first = true;
-    while let Some(n) = cur {
-        if !is_first && n.id() != root_id && is_text_boundary(&n) {
-            return false;
-        }
-        if n.role() == Role::Link && common_filter(&n) == FilterResult::Include {
-            return true;
-        }
-        if n.id() == root_id {
-            break;
-        }
-        is_first = false;
-        cur = n.parent();
-    }
-    false
-}
-
-pub(super) fn is_link_for_range(range: &TextRange<'_>) -> TextRangePropertyValue<bool> {
-    let root_id = range.node().id();
-    let mut found: Option<bool> = None;
-    let mixed = !range.is_degenerate()
-        && range
-            .traverse_text(|node, s| {
-                if s.is_empty() {
-                    return None;
-                }
-                let cur = is_link_for_node(node, root_id);
-                match found {
-                    Some(prev) if prev != cur => Some(()),
-                    None => {
-                        found = Some(cur);
-                        None
-                    }
-                    _ => None,
-                }
-            })
-            .is_some();
-    if mixed {
-        TextRangePropertyValue::Mixed
-    } else {
-        TextRangePropertyValue::Single(
-            found.unwrap_or_else(|| is_link_for_node(range.start().inner_node(), root_id)),
-        )
-    }
 }
 
 pub(super) fn style_id_for_range(range: &TextRange<'_>) -> TextRangePropertyValue<i32> {
@@ -297,9 +246,6 @@ impl PlatformRange {
                 let matched = s < e
                     && match id {
                         UIA_IsReadOnlyAttributeId => variant_bool(value) == Some(root.is_read_only()),
-                        UIA_LinkAttributeId => {
-                            variant_bool(value) == Some(is_link_for_node(&child, root.id()))
-                        }
                         UIA_StyleIdAttributeId => {
                             variant_i32(value) == Some(style_id_for_node(&child, root.id()))
                         }
@@ -328,9 +274,6 @@ impl PlatformRange {
                 }
                 let matched = match id {
                     UIA_IsReadOnlyAttributeId => variant_bool(value) == Some(node.is_read_only()),
-                    UIA_LinkAttributeId => {
-                        variant_bool(value) == Some(is_link_for_node(&node, node.id()))
-                    }
                     UIA_StyleIdAttributeId => {
                         variant_i32(value) == Some(style_id_for_node(&node, node.id()))
                     }
@@ -354,15 +297,6 @@ impl PlatformRange {
                     let Some(want) = variant_bool(value) else { return Ok(ptr::null_mut()) };
                     (!range.is_degenerate() && range.node().is_read_only() == want)
                         .then_some(range)
-                }
-                UIA_LinkAttributeId => {
-                    let Some(want) = variant_bool(value) else { return Ok(ptr::null_mut()) };
-                    let root_id = range.node().id();
-                    find_matching_attr_span(
-                        &range,
-                        |run| is_link_for_node(run, root_id) == want,
-                        backward,
-                    )
                 }
                 UIA_StyleIdAttributeId => {
                     let Some(want) = variant_i32(value) else { return Ok(ptr::null_mut()) };

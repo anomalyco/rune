@@ -38,11 +38,11 @@ fn validate_unit(unit: TextUnit) -> ComResult<()> {
     }
 }
 
-fn as_text_ep(pos: TextPosition<'_>) -> DocEndpoint {
+pub(super) fn as_text_ep(pos: TextPosition<'_>) -> DocEndpoint {
     DocEndpoint::Text(pos.to_degenerate_range().downgrade())
 }
 
-fn finish_run_move(pos: TextPosition<'_>, unit: TextUnit, degenerate: bool) -> ComResult<State> {
+pub(super) fn finish_run_move(pos: TextPosition<'_>, unit: TextUnit, degenerate: bool) -> ComResult<State> {
     let mut range = pos.to_degenerate_range();
     if !degenerate && !pos.is_document_end() {
         range.set_end(move_forward_to_end(pos, unit)?);
@@ -80,7 +80,7 @@ fn unpack_doc_state(
     }
 }
 
-enum Atom<'a> {
+pub(super) enum Atom<'a> {
     Emb(NodeRef<'a>),
     Run(NodeRef<'a>, usize),
 }
@@ -91,12 +91,12 @@ enum Cursor<'a> {
     Text(NodeRef<'a>, usize),
 }
 
-fn make_pos<'a>(root: NodeRef<'a>, node: NodeRef<'a>, character_index: usize) -> TextPosition<'a> {
+pub(super) fn make_pos<'a>(root: NodeRef<'a>, node: NodeRef<'a>, character_index: usize) -> TextPosition<'a> {
     let inner = InnerPosition { node, character_index };
     TextRange { node: root, start: inner, end: inner }.start()
 }
 
-fn next_atom<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, from: NodeRef<'a>, descend: bool) -> Option<Atom<'a>> {
+pub(super) fn next_atom<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, from: NodeRef<'a>, descend: bool) -> Option<Atom<'a>> {
     let mut cur = next_preorder(tree, root.id(), from, descend);
     while let Some(node) = cur {
         if node.role() == Role::TextRun {
@@ -110,7 +110,7 @@ fn next_atom<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, from: NodeRef<'a>, desc
     None
 }
 
-fn prev_atom<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, from: NodeRef<'a>) -> Option<Atom<'a>> {
+pub(super) fn prev_atom<'a>(tree: &'a A11yTree, root: &NodeRef<'a>, from: NodeRef<'a>) -> Option<Atom<'a>> {
     let mut cur = prev_preorder(tree, root, root.id(), from);
     while let Some(node) = cur {
         if node.role() == Role::TextRun {
@@ -274,12 +274,17 @@ pub(super) fn move_runs_unit<'a>(
     count: i32,
 ) -> ComResult<(Option<State>, i32)> {
     let (root, degenerate) = (*range.node(), range.is_degenerate());
-    if unit == TextUnit_Character && count != 0 && matches!(root.role(), Role::Document | Role::RootWebArea) {
-        let Some(cur) = cursor_from_resolved(tree, &root, &ResolvedEp::Text(range.start())) else {
-            return Ok((None, 0));
-        };
-        let (next, moved) = step_char(tree, root, cur, count, degenerate);
-        return Ok((next.map(|c| cursor_to_state(root, c, degenerate)), moved));
+    if count != 0 && matches!(root.role(), Role::Document | Role::RootWebArea) {
+        if unit == TextUnit_Character {
+            let Some(cur) = cursor_from_resolved(tree, &root, &ResolvedEp::Text(range.start())) else {
+                return Ok((None, 0));
+            };
+            let (next, moved) = step_char(tree, root, cur, count, degenerate);
+            return Ok((next.map(|c| cursor_to_state(root, c, degenerate)), moved));
+        }
+        if let Some(res) = super::embedded_unit::move_runs_non_char(tree, root, range.start(), unit, count, degenerate)? {
+            return Ok(res);
+        }
     }
     let start = if degenerate { range.start() } else { back_to_unit_start(range.start(), unit)? };
     let (pos, moved) = move_position(start, unit, false, count)?;
@@ -410,31 +415,15 @@ fn move_from_embedded<'a>(
         let (next, moved) = step_char(tree, root_node, Cursor::Emb(child_node, s), count, degenerate);
         return Ok((next.map(|c| cursor_to_state(root_node, c, degenerate)), moved));
     }
-    if count > 0 {
-        if s == 0 && !anchor.is_document_end() {
-            let (pos, extra) = move_position(anchor, unit, false, count - 1)?;
-            return Ok((Some(finish_run_move(pos, unit, degenerate)?), 1i32.saturating_add(extra)));
-        }
-        let (pos, moved) = move_position(anchor, unit, false, count)?;
-        return Ok((if moved != 0 { Some(finish_run_move(pos, unit, degenerate)?) } else { None }, moved));
-    }
-    if s == 1 {
-        let (pos, extra) = move_position(anchor, unit, false, count + 1)?;
-        if extra < 0 {
-            return Ok((Some(finish_run_move(pos, unit, degenerate)?), (-1i32).saturating_add(extra)));
-        }
-        return Ok((
-            Some(State::Mixed {
-                root,
-                start: DocEndpoint::Embedded { child, offset: 0 },
-                end: DocEndpoint::Embedded { child, offset: u8::from(!degenerate) },
-                empty_runs: false,
-            }),
-            -1,
-        ));
-    }
-    let (pos, moved) = move_position(anchor, unit, false, count)?;
-    Ok((if moved != 0 { Some(finish_run_move(pos, unit, degenerate)?) } else { None }, moved))
+    super::embedded_unit::step_doc_unit(
+        tree,
+        root_node,
+        super::embedded_unit::UnitPos::Emb(child_node, s),
+        unit,
+        count,
+        degenerate,
+        empty_runs,
+    )
 }
 
 impl PlatformRange {
@@ -536,16 +525,28 @@ impl PlatformRange {
                 };
                 return Ok(());
             }
-            if empty_runs {
-                return Ok(());
-            }
             if let Some(child) = embedded_after_ep(tree, &root_node, &rs) {
                 *state = State::Mixed {
                     root,
                     start: DocEndpoint::Embedded { child, offset: 0 },
                     end: DocEndpoint::Embedded { child, offset: 1 },
-                    empty_runs: false,
+                    empty_runs,
                 };
+                return Ok(());
+            }
+            if matches!(rs, ResolvedEp::DocEnd(_))
+                && unit != TextUnit_Character
+                && let Some(child) = embedded_before_ep(tree, &root_node, &rs)
+            {
+                *state = State::Mixed {
+                    root,
+                    start: DocEndpoint::Embedded { child, offset: 0 },
+                    end: DocEndpoint::Embedded { child, offset: 1 },
+                    empty_runs,
+                };
+                return Ok(());
+            }
+            if empty_runs {
                 return Ok(());
             }
             let s = resolved_pos(&rs);
@@ -593,9 +594,6 @@ impl PlatformRange {
                 if let Some(st) = next { *state = st; }
                 return Ok(moved);
             }
-            if empty_runs {
-                return Ok(0);
-            }
             let (rs, re) = (resolve_ep(tree, root_node, &start)?, resolve_ep(tree, root_node, &end)?);
             let degenerate = cmp_resolved(tree, &root_node, &rs, &re)? == Ordering::Equal;
             if let Some(child) = embedded_after_ep(tree, &root_node, &rs) {
@@ -610,10 +608,19 @@ impl PlatformRange {
                 if let Some(st) = next { *state = st; }
                 return Ok(moved);
             }
+            if empty_runs {
+                return Ok(0);
+            }
             if unit == TextUnit_Character {
                 let Some(cur) = cursor_from_resolved(tree, &root_node, &rs) else { return Ok(0); };
                 let (next, moved) = step_char(tree, root_node, cur, count, degenerate);
                 if let Some(c) = next { *state = cursor_to_state(root_node, c, degenerate); }
+                return Ok(moved);
+            }
+            if unit != TextUnit_Document && matches!(root_node.role(), Role::Document | Role::RootWebArea) {
+                let pos = super::embedded_unit::UnitPos::Text(resolved_pos(&rs));
+                let (next, moved) = super::embedded_unit::step_doc_unit(tree, root_node, pos, unit, count, degenerate, empty_runs)?;
+                if let Some(st) = next { *state = st; }
                 return Ok(moved);
             }
             let base = resolved_pos(&rs);

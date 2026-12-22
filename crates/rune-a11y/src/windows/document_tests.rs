@@ -404,8 +404,34 @@ fn range_from_child_handles_textless_and_rejects_invalid_targets() {
         range_from_child_raw(&tp, simple_of(&other_ctx, NodeId(3)).as_raw()).map(|_| ()),
         Err(invalid_arg())
     );
-    // Self, ancestor, sibling outside doc, and descendants inside nested input/document.
-    for bad in [NodeId(1), NodeId(0), NodeId(20), NodeId(14), NodeId(15), NodeId(17), NodeId(18)] {
+    // Document self returns its full DocumentRange (matching Chromium / NVDA quick-nav).
+    let r_self = range_from_child_raw(&tp, simple_of(&ctx, NodeId(1)).as_raw()).unwrap();
+    // SAFETY: in-process COM calls in unit test.
+    unsafe {
+        let doc = test_client::document_range(&tp).unwrap();
+        assert_eq!(
+            test_client::range_compare_endpoints(
+                &r_self,
+                TextPatternRangeEndpoint_Start,
+                &doc,
+                TextPatternRangeEndpoint_Start,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            test_client::range_compare_endpoints(
+                &r_self,
+                TextPatternRangeEndpoint_End,
+                &doc,
+                TextPatternRangeEndpoint_End,
+            )
+            .unwrap(),
+            0
+        );
+    }
+    // Ancestor, sibling outside doc, and descendants inside nested input/document.
+    for bad in [NodeId(0), NodeId(20), NodeId(14), NodeId(15), NodeId(17), NodeId(18)] {
         assert_eq!(
             range_from_child_raw(&tp, simple_of(&ctx, bad).as_raw()).map(|_| ()),
             Err(invalid_arg()),

@@ -30,7 +30,7 @@ use super::document::{
     child_text_run_span, get_children_for_keys, insertion_range,
     is_strict_descendant_in_text_scope, is_text_boundary, mixed_enclosing_id,
 };
-use super::document_search::{is_link_for_node, style_id_for_node};
+use super::document_search::style_id_for_node;
 use super::text::{PlatformRange, attribute_value_for_range, write_range_text};
 use super::text_move::{
     State, position_from_endpoint, uia_catch, upgrade_range, validate_live_range,
@@ -370,7 +370,7 @@ pub(super) fn last_preorder<'a>(root: &NodeRef<'_>, container: NodeRef<'a>) -> O
     Some(cur)
 }
 
-fn has_trailing_embedded(tree: &A11yTree, root: &NodeRef<'_>) -> bool {
+pub(super) fn has_trailing_embedded(tree: &A11yTree, root: &NodeRef<'_>) -> bool {
     let (root_id, mut cur) = (root.id(), last_preorder(root, *root));
     while let Some(node) = cur {
         if node.role() == Role::TextRun && !node.data().character_lengths().is_empty() { return false; }
@@ -745,7 +745,6 @@ impl PlatformRange {
                 let c = resolve_child(tree, root.id(), child)?;
                 let val: Variant = match id {
                     UIA_IsReadOnlyAttributeId => root.is_read_only().into(),
-                    UIA_LinkAttributeId => is_link_for_node(&c, root.id()).into(),
                     UIA_StyleIdAttributeId => style_id_for_node(&c, root.id()).into(),
                     UIA_CultureAttributeId => locale_lcid_variant(c.language()),
                     UIA_CaretPositionAttributeId => {
@@ -768,7 +767,6 @@ impl PlatformRange {
             if empty_runs {
                 let val: Variant = match id {
                     UIA_IsReadOnlyAttributeId => root.is_read_only().into(),
-                    UIA_LinkAttributeId => is_link_for_node(&root, root.id()).into(),
                     UIA_StyleIdAttributeId => style_id_for_node(&root, root.id()).into(),
                     UIA_CultureAttributeId => locale_lcid_variant(root.language()),
                     _ => reserved_not_supported_value()?.into(),

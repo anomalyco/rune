@@ -762,3 +762,172 @@ fn stale_document_ranges_reanchor_while_root_alive_and_fail_when_removed() {
         );
     }
 }
+
+#[test]
+fn root_web_area_browse_mode_line_steps_through_all_embedded_controls_and_self_rfc() {
+    let mut btn_lead1 = box_n(Role::Button, "lead-1", vec![]);
+    btn_lead1.set_label("Menu");
+    let mut btn_lead2 = box_n(Role::Button, "lead-2", vec![]);
+    btn_lead2.set_label("Sidebar");
+    let mut btn_mid = box_n(Role::Button, "mid-btn", vec![]);
+    btn_mid.set_label("Read 1 file");
+    let mut prompt = box_n(Role::MultilineTextInput, "prompt", vec![]);
+    prompt.set_label("Prompt");
+    let mut send = box_n(Role::Button, "send", vec![]);
+    send.set_label("Send");
+    let (ctx, _) = make_ctx(
+        vec![
+            (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+            (
+                NodeId(1),
+                box_n(Role::RootWebArea, "doc", vec![NodeId(2), NodeId(5), NodeId(7), NodeId(8), NodeId(10)]),
+            ),
+            (NodeId(2), box_n(Role::Banner, "banner", vec![NodeId(3), NodeId(4)])),
+            (NodeId(3), btn_lead1),
+            (NodeId(4), btn_lead2),
+            (NodeId(5), box_n(Role::Paragraph, "p1", vec![NodeId(6)])),
+            (NodeId(6), run_n("First")),
+            (NodeId(7), btn_mid),
+            (NodeId(8), box_n(Role::Paragraph, "p2", vec![NodeId(9)])),
+            (NodeId(9), run_n("Last")),
+            (NodeId(10), box_n(Role::Form, "composer", vec![NodeId(11), NodeId(12)])),
+            (NodeId(11), prompt),
+            (NodeId(12), send),
+        ],
+        NodeId(1),
+        true,
+    );
+    let tp = tp_of(&ctx, 1);
+    let move_line = |r: &ComPtr<ITextRangeProvider>, count: i32| -> i32 {
+        let mut moved = 0i32;
+        // SAFETY: in-process COM provider call in unit test.
+        unsafe { (r.vtbl().Move)(r.as_raw(), TextUnit_Line, count, &mut moved) }.ok().unwrap();
+        moved
+    };
+    let collapse = |r: &ComPtr<ITextRangeProvider>, to_end: bool| {
+        let (src, dst) = if to_end {
+            (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End)
+        } else {
+            (TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start)
+        };
+        // SAFETY: in-process COM provider call in unit test.
+        unsafe { test_client::range_move_endpoint_by_range(r, src, r, dst) }.unwrap();
+    };
+    let expand_line = |r: &ComPtr<ITextRangeProvider>| {
+        // SAFETY: in-process COM provider call in unit test.
+        unsafe { test_client::range_expand_to_enclosing_unit(r, TextUnit_Line) }.unwrap();
+    };
+
+    // Ctrl+Home collapses DocumentRange to DocStart; RangeFromChild(enclosing == doc) must return
+    // the full DocumentRange instead of E_INVALIDARG (NVDA UIAControlQuicknavIterator).
+    // SAFETY: in-process COM provider calls in unit test.
+    let doc_r = unsafe { test_client::document_range(&tp) }.unwrap();
+    let start_r = clone_r(&doc_r);
+    collapse(&start_r, false);
+    assert_eq!(enclosing_aid(&start_r), "doc");
+    let self_r = rfc(&ctx, &tp, 1);
+    // SAFETY: in-process COM provider calls in unit test.
+    unsafe {
+        assert_eq!(test_client::range_compare_endpoints(&self_r, TextPatternRangeEndpoint_Start, &doc_r, TextPatternRangeEndpoint_Start).unwrap(), 0);
+        assert_eq!(test_client::range_compare_endpoints(&self_r, TextPatternRangeEndpoint_End, &doc_r, TextPatternRangeEndpoint_End).unwrap(), 0);
+    }
+
+    // Embedded-only Form landmark (composer) must be non-collapsed and enclose composer.
+    let form_r = rfc(&ctx, &tp, 10);
+    // SAFETY: in-process COM provider call in unit test.
+    assert_eq!(unsafe { test_client::range_compare_endpoints(&form_r, TextPatternRangeEndpoint_Start, &form_r, TextPatternRangeEndpoint_End) }.unwrap(), -1);
+    assert_eq!(enclosing_aid(&form_r), "composer");
+
+    // Forward DownArrow simulation from DocStart visits every leading, interior, and trailing item.
+    let cur = clone_r(&start_r);
+    let mut visited = Vec::new();
+    for _ in 0..10 {
+        let probe = clone_r(&cur);
+        expand_line(&probe);
+        visited.push(enclosing_aid(&probe));
+        expand_line(&cur);
+        collapse(&cur, false);
+        let moved = move_line(&cur, 1);
+        let after = clone_r(&cur);
+        expand_line(&after);
+        if moved == 0 || (enclosing_aid(&after) == *visited.last().unwrap() && visited.len() >= 6) {
+            break;
+        }
+    }
+    assert_eq!(visited, vec!["lead-1", "lead-2", "p1", "mid-btn", "p2", "prompt", "send"]);
+
+    // Backward UpArrow simulation from Ctrl+End (DocEnd) expands to `send` and walks back to `lead-1`.
+    let end_r = clone_r(&doc_r);
+    collapse(&end_r, true);
+    let probe_end = clone_r(&end_r);
+    expand_line(&probe_end);
+    assert_eq!(enclosing_aid(&probe_end), "send");
+
+    let back = clone_r(&end_r);
+    let mut rev = Vec::new();
+    for _ in 0..10 {
+        let probe = clone_r(&back);
+        expand_line(&probe);
+        rev.push(enclosing_aid(&probe));
+        expand_line(&back);
+        collapse(&back, false);
+        if move_line(&back, -1) == 0 {
+            break;
+        }
+    }
+    assert_eq!(rev, vec!["send", "prompt", "p2", "mid-btn", "p1", "lead-2", "lead-1"]);
+
+    // NVDA `readUnit=line` quick-nav (`collapse() + move(Line, 1, endPoint="end")`) on `prompt`
+    // and on the final control `send` must remain non-collapsed (never speak "blank").
+    for id in [11u64, 12u64] {
+        let field = rfc(&ctx, &tp, id);
+        let info = clone_r(&field);
+        collapse(&info, false);
+        let tmp = clone_r(&info);
+        assert_eq!(move_line(&tmp, 1), 1, "id {id}");
+        // SAFETY: in-process COM provider calls in unit test.
+        unsafe {
+            test_client::range_move_endpoint_by_range(&info, TextPatternRangeEndpoint_End, &tmp, TextPatternRangeEndpoint_End).unwrap();
+            if test_client::range_compare_endpoints(&info, TextPatternRangeEndpoint_End, &field, TextPatternRangeEndpoint_End).unwrap() > 0 {
+                test_client::range_move_endpoint_by_range(&info, TextPatternRangeEndpoint_End, &field, TextPatternRangeEndpoint_End).unwrap();
+            }
+            assert_eq!(test_client::range_compare_endpoints(&info, TextPatternRangeEndpoint_Start, &info, TextPatternRangeEndpoint_End).unwrap(), -1, "id {id}");
+        }
+    }
+}
+
+#[test]
+fn control_only_root_web_area_steps_across_embedded_controls_by_line() {
+    let mut b1 = box_n(Role::Button, "b1", vec![]);
+    b1.set_label("One");
+    let mut b2 = box_n(Role::Button, "b2", vec![]);
+    b2.set_label("Two");
+    let (ctx, _) = make_ctx(
+        vec![
+            (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+            (NodeId(1), box_n(Role::RootWebArea, "doc", vec![NodeId(2), NodeId(3)])),
+            (NodeId(2), b1),
+            (NodeId(3), b2),
+        ],
+        NodeId(1),
+        true,
+    );
+    let tp = tp_of(&ctx, 1);
+    // SAFETY: in-process COM provider calls in unit test.
+    unsafe {
+        let doc_r = test_client::document_range(&tp).unwrap();
+        let cur = clone_r(&doc_r);
+        test_client::range_move_endpoint_by_range(&cur, TextPatternRangeEndpoint_End, &cur, TextPatternRangeEndpoint_Start).unwrap();
+        let p = clone_r(&cur);
+        test_client::range_expand_to_enclosing_unit(&p, TextUnit_Line).unwrap();
+        assert_eq!(enclosing_aid(&p), "b1");
+        let mut moved = 0i32;
+        (cur.vtbl().Move)(cur.as_raw(), TextUnit_Line, 1, &mut moved).ok().unwrap();
+        assert_eq!(moved, 1);
+        assert_eq!(enclosing_aid(&cur), "b2");
+        let mut back = 0i32;
+        (cur.vtbl().Move)(cur.as_raw(), TextUnit_Line, -1, &mut back).ok().unwrap();
+        assert_eq!(back, -1);
+        assert_eq!(enclosing_aid(&cur), "b1");
+    }
+}

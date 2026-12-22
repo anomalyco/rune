@@ -177,7 +177,6 @@ pub const UIA_IsRequiredForFormPropertyId: UIA_PROPERTY_ID = 30025i32;
 pub const UIA_LabeledByPropertyId: UIA_PROPERTY_ID = 30018i32;
 pub const UIA_LandmarkTypePropertyId: UIA_PROPERTY_ID = 30157i32;
 pub const UIA_LevelPropertyId: UIA_PROPERTY_ID = 30154i32;
-pub const UIA_LinkAttributeId: UIA_TEXTATTRIBUTE_ID = 40035i32;
 pub const UIA_ListControlTypeId: UIA_CONTROLTYPE_ID = 50008i32;
 pub const UIA_ListItemControlTypeId: UIA_CONTROLTYPE_ID = 50007i32;
 pub const UIA_LiveRegionChangedEventId: UIA_EVENT_ID = 20024i32;

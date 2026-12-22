@@ -54,18 +54,30 @@ pub(super) fn enclosing_text_container<'a>(node: &NodeRef<'a>) -> Option<NodeRef
     None
 }
 
-fn range_state_from_child(root: NodeRef<'_>, child: &NodeRef<'_>) -> ComResult<State> {
-    if long_text(&root).is_some() || !is_strict_descendant_in_text_scope(child, root.id()) {
+fn range_state_from_child(
+    tree: &crate::A11yTree,
+    root: NodeRef<'_>,
+    child: &NodeRef<'_>,
+) -> ComResult<State> {
+    if long_text(&root).is_some() {
+        return Err(invalid_arg());
+    }
+    let is_self_doc =
+        child.id() == root.id() && matches!(root.role(), Role::Document | Role::RootWebArea);
+    if !is_self_doc && !is_strict_descendant_in_text_scope(child, root.id()) {
         return Err(invalid_arg());
     }
     if !root.supports_text_ranges() {
         return Err(element_not_available());
     }
-    // Per UIA `ITextProvider::RangeFromChild`, span the child's text runs when present; for a
-    // textless embedded control inside a document, return a non-collapsed 1-cell `U+FFFC` range so
-    // browse-mode readers do not treat it as collapsed/blank; otherwise return a degenerate
-    // insertion range.
-    if let Some((first, last)) = child_text_run_span(root.id(), child) {
+    if is_self_doc {
+        return Ok(super::embedded::document_range_state(tree, root));
+    }
+    let text_span = child_text_run_span(root.id(), child);
+    if let Some((first, last)) = text_span {
+        if let Some(st) = super::embedded_unit::container_range_state(tree, root, child, Some((first, last)))? {
+            return Ok(st);
+        }
         Ok(State::Runs(span_range(root, first, last).downgrade()))
     } else if super::embedded::is_embedded_object(&root, child) {
         Ok(State::Mixed {
@@ -74,6 +86,10 @@ fn range_state_from_child(root: NodeRef<'_>, child: &NodeRef<'_>) -> ComResult<S
             end: DocEndpoint::Embedded { child: child.id(), offset: 1 },
             empty_runs: false,
         })
+    } else if !is_text_boundary(child)
+        && let Some(st) = super::embedded_unit::container_range_state(tree, root, child, None)?
+    {
+        Ok(st)
     } else {
         let range = insertion_range(root, child).ok_or_else(element_not_available)?;
         Ok(State::Runs(range.downgrade()))
@@ -382,7 +398,7 @@ impl PlatformNode {
             }
             let root = self.node(tree)?;
             let child_ref = child_node.node(tree).map_err(|_| invalid_arg())?;
-            let state = range_state_from_child(root, &child_ref)?;
+            let state = range_state_from_child(tree, root, &child_ref)?;
             Ok(PlatformRange::new_state(&self.context, state).into_com())
         })
     }
@@ -497,12 +513,13 @@ impl PlatformNode {
     }
 
     pub(crate) fn text_child_range(&self) -> ComResult<*mut c_void> {
-        self.resolve_with_context(|node, context| {
+        self.with_tree_and_context(|tree, context| {
             context.mark_tree_traversed();
+            let node = self.node(tree)?;
             let Some(container) = enclosing_text_container(&node) else {
                 return Ok(ptr::null_mut());
             };
-            let state = range_state_from_child(container, &node)?;
+            let state = range_state_from_child(tree, container, &node)?;
             Ok(PlatformRange::new_state(&self.context, state).into_com().into_raw())
         })
     }
