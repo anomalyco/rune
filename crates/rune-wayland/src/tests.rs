@@ -526,7 +526,7 @@ fn null_object_event_arg_yields_inert_proxy_and_nullable_yields_none() {
     let ptr_msg = RawMessage {
         sender_id: ObjectId::null(wl_pointer::WlPointer::interface()),
         opcode: wl_pointer::EVT_LEAVE_OPCODE,
-        args: vec![Arg::Uint(7), Arg::Object(ObjectId::null(WlSurface::interface()))],
+        args: [Arg::Uint(7), Arg::Object(ObjectId::null(WlSurface::interface()))].into(),
     };
     let (_, ptr_ev) = wl_pointer::WlPointer::parse_event(&conn, ptr_msg, None).expect("pointer leave");
     match ptr_ev {
@@ -543,7 +543,7 @@ fn null_object_event_arg_yields_inert_proxy_and_nullable_yields_none() {
     let kbd_msg = RawMessage {
         sender_id: ObjectId::null(wl_keyboard::WlKeyboard::interface()),
         opcode: wl_keyboard::EVT_LEAVE_OPCODE,
-        args: vec![Arg::Uint(8), Arg::Object(ObjectId::null(WlSurface::interface()))],
+        args: [Arg::Uint(8), Arg::Object(ObjectId::null(WlSurface::interface()))].into(),
     };
     let (_, kbd_ev) = wl_keyboard::WlKeyboard::parse_event(&conn, kbd_msg, None).expect("keyboard leave");
     assert!(matches!(kbd_ev, wl_keyboard::Event::Leave { serial: 8, ref surface } if surface.id().is_null()));
@@ -551,7 +551,7 @@ fn null_object_event_arg_yields_inert_proxy_and_nullable_yields_none() {
     let sel_msg = RawMessage {
         sender_id: ObjectId::null(WlDataDevice::interface()),
         opcode: wl_data_device::EVT_SELECTION_OPCODE,
-        args: vec![Arg::Object(ObjectId::null(WlDataOffer::interface()))],
+        args: [Arg::Object(ObjectId::null(WlDataOffer::interface()))].into(),
     };
     let (_, sel_ev) = WlDataDevice::parse_event(&conn, sel_msg, None).expect("selection");
     assert!(matches!(sel_ev, wl_data_device::Event::Selection { id: None }));
@@ -578,7 +578,7 @@ fn event_queue_drop_breaks_cycle_and_releases_pending_fds() {
         RawMessage {
             sender_id: ObjectId::null(WlCallback::interface()),
             opcode: 0,
-            args: vec![Arg::Fd(w1)],
+            args: [Arg::Fd(w1)].into(),
         },
         odata,
     );
@@ -596,7 +596,7 @@ fn event_queue_drop_breaks_cycle_and_releases_pending_fds() {
         RawMessage {
             sender_id: ObjectId::null(WlCallback::interface()),
             opcode: 0,
-            args: vec![Arg::Fd(w2)],
+            args: [Arg::Fd(w2)].into(),
         },
         odata2,
     );
@@ -668,7 +668,7 @@ fn dispatch_pending_drains_queued_events_and_propagates_inner_error() {
         RawMessage {
             sender_id: ObjectId::null(WlCallback::interface()),
             opcode: wl_callback::EVT_DONE_OPCODE,
-            args: vec![Arg::Uint(42)],
+            args: [Arg::Uint(42)].into(),
         },
         odata,
     );

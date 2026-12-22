@@ -118,12 +118,84 @@ pub fn to_cstring(s: String) -> CString {
     })
 }
 
+/// Inline capacity for [`RawArgs`] before spilling to a heap `Vec` (`len <= 8` in `Inline`).
+pub const RAW_ARGS_INLINE_CAP: usize = 8;
+
+/// Decoded event arguments stored inline up to [`RAW_ARGS_INLINE_CAP`] entries without allocation.
+/// Unused trailing slots hold `Arg::Int(0)` so dropping stays trivial with zero `unsafe`.
+pub enum RawArgs { Inline { items: [Arg; RAW_ARGS_INLINE_CAP], len: u8 }, Heap(Vec<Arg>) }
+
+impl RawArgs {
+    #[inline] pub fn new() -> Self { Self::Inline { items: [const { Arg::Int(0) }; RAW_ARGS_INLINE_CAP], len: 0 } }
+    #[inline] pub fn with_capacity(cap: usize) -> Self { if cap <= RAW_ARGS_INLINE_CAP { Self::new() } else { Self::Heap(Vec::with_capacity(cap)) } }
+    #[inline] pub fn as_slice(&self) -> &[Arg] { match self { Self::Inline { items, len } => &items[..usize::from(*len)], Self::Heap(v) => v.as_slice() } }
+    #[inline] pub fn len(&self) -> usize { self.as_slice().len() }
+    #[inline] pub fn is_empty(&self) -> bool { self.as_slice().is_empty() }
+    #[inline] pub fn push(&mut self, arg: Arg) {
+        match self {
+            Self::Inline { items, len } if usize::from(*len) < RAW_ARGS_INLINE_CAP => { items[usize::from(*len)] = arg; *len += 1; }
+            Self::Inline { items, .. } => {
+                let mut v = Vec::with_capacity(RAW_ARGS_INLINE_CAP * 2);
+                v.extend(items.iter_mut().map(|s| core::mem::replace(s, Arg::Int(0))));
+                v.push(arg);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push(arg),
+        }
+    }
+    #[inline] pub fn clear(&mut self) {
+        match self { Self::Inline { items, len } => { items[..usize::from(*len)].fill_with(|| Arg::Int(0)); *len = 0; } Self::Heap(v) => v.clear() }
+    }
+}
+impl Default for RawArgs { #[inline] fn default() -> Self { Self::new() } }
+impl core::ops::Deref for RawArgs { type Target = [Arg]; #[inline] fn deref(&self) -> &[Arg] { self.as_slice() } }
+impl fmt::Debug for RawArgs { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_list().entries(self.as_slice()).finish() } }
+impl Extend<Arg> for RawArgs {
+    fn extend<T: IntoIterator<Item = Arg>>(&mut self, iter: T) {
+        match self { Self::Heap(v) => v.extend(iter), Self::Inline { .. } => iter.into_iter().for_each(|a| self.push(a)) }
+    }
+}
+impl FromIterator<Arg> for RawArgs {
+    fn from_iter<T: IntoIterator<Item = Arg>>(iter: T) -> Self {
+        let iter = iter.into_iter();
+        let mut out = Self::with_capacity(iter.size_hint().0);
+        out.extend(iter);
+        out
+    }
+}
+impl<const N: usize> From<[Arg; N]> for RawArgs { #[inline] fn from(arr: [Arg; N]) -> Self { arr.into_iter().collect() } }
+impl From<Vec<Arg>> for RawArgs { #[inline] fn from(v: Vec<Arg>) -> Self { if v.len() <= RAW_ARGS_INLINE_CAP { v.into_iter().collect() } else { Self::Heap(v) } } }
+
+/// Owning iterator over a [`RawArgs`] buffer.
+pub enum RawArgsIntoIter { Inline { items: [Arg; RAW_ARGS_INLINE_CAP], pos: u8, len: u8 }, Heap(std::vec::IntoIter<Arg>) }
+impl Iterator for RawArgsIntoIter {
+    type Item = Arg;
+    #[inline] fn next(&mut self) -> Option<Arg> {
+        match self {
+            Self::Inline { items, pos, len } if *pos < *len => { let idx = usize::from(*pos); *pos += 1; Some(core::mem::replace(&mut items[idx], Arg::Int(0))) }
+            Self::Inline { .. } => None,
+            Self::Heap(iter) => iter.next(),
+        }
+    }
+    #[inline] fn size_hint(&self) -> (usize, Option<usize>) {
+        match self { Self::Inline { pos, len, .. } => { let r = usize::from(len.saturating_sub(*pos)); (r, Some(r)) } Self::Heap(iter) => iter.size_hint() }
+    }
+}
+impl ExactSizeIterator for RawArgsIntoIter {}
+impl core::iter::FusedIterator for RawArgsIntoIter {}
+impl IntoIterator for RawArgs {
+    type Item = Arg; type IntoIter = RawArgsIntoIter;
+    #[inline] fn into_iter(self) -> RawArgsIntoIter {
+        match self { Self::Inline { items, len } => RawArgsIntoIter::Inline { items, pos: 0, len }, Self::Heap(v) => RawArgsIntoIter::Heap(v.into_iter()) }
+    }
+}
+
 /// Non-generic decoded incoming event message.
 #[derive(Debug)]
 pub struct RawMessage {
     pub sender_id: ObjectId,
     pub opcode: u16,
-    pub args: Vec<Arg>,
+    pub args: RawArgs,
 }
 
 /// Metadata returned by [`Connection::object_info`].
@@ -616,10 +688,10 @@ pub trait Proxy: Sized + Clone + PartialEq + Eq + Hash + fmt::Debug + Send + Syn
         if !same_interface(Self::interface(), id.interface()) || !id.is_alive() {
             return Err(InvalidId);
         }
-        let data = conn.backend().get_data(&id).ok();
+        let data = conn.backend_ref().get_data(&id).ok();
         Ok(Self::from_inner(ProxyInner::new(
             id,
-            conn.backend().downgrade(),
+            conn.backend_ref().downgrade(),
             data,
         )))
     }
@@ -668,17 +740,17 @@ pub trait Dispatch<I: Proxy, UserData>: Sized {
 pub fn take_proxy<I: Proxy>(conn: &Connection, id: ObjectId) -> Option<I> {
     if id.is_null() {
         return Some(I::from_inner(ProxyInner::inert(
-            conn.backend().downgrade(),
+            conn.backend_ref().downgrade(),
             I::interface(),
         )));
     }
     if !same_interface(I::interface(), id.interface()) {
         return None;
     }
-    let data = conn.backend().get_data(&id).ok();
+    let data = conn.backend_ref().get_data(&id).ok();
     Some(I::from_inner(ProxyInner::new(
         id,
-        conn.backend().downgrade(),
+        conn.backend_ref().downgrade(),
         data,
     )))
 }
@@ -711,7 +783,11 @@ pub fn sender_proxy<I: Proxy>(
 ) -> I {
     I::from_inner(ProxyInner::new(
         sender_id,
-        conn.backend().downgrade(),
+        conn.backend_ref().downgrade(),
         sender_data,
     ))
 }
+
+#[cfg(test)]
+#[path = "args_fast_tests.rs"]
+mod args_fast_tests;

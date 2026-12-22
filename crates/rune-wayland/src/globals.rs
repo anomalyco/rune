@@ -249,8 +249,9 @@ where
             _ => {}
         }
         if let Some(fwd) = forward_msg {
-            let handle = self.handle.clone();
-            handle.enqueue_event::<WlRegistry, GlobalListContents>(fwd, self);
+            if let Some(inner) = self.handle.upgrade_queue() {
+                QueueHandle::<S>::enqueue_into::<WlRegistry, GlobalListContents>(&inner, fwd, self);
+            }
         }
         None
     }
@@ -296,8 +297,9 @@ where
         fixes: fixes.clone(),
         initial_roundtrip_done: AtomicBool::new(false),
     });
-    let display_id = conn.backend().display_id();
-    let reg_id = conn.backend().send_request(
+    let backend = conn.backend_ref();
+    let display_id = backend.display_id();
+    let reg_id = backend.send_request(
         &display_id,
         1,
         &[SendArg::NewId],
@@ -306,7 +308,7 @@ where
     )?;
     let registry = WlRegistry::from_inner(super::types::ProxyInner::new(
         reg_id,
-        conn.backend().downgrade(),
+        backend.downgrade(),
         Some(state.clone()),
     ));
     conn.roundtrip()?;

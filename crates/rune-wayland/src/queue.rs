@@ -90,15 +90,20 @@ impl<S: 'static> QueueHandle<S> {
         })
     }
 
-    pub(crate) fn enqueue_event<I, U>(&self, msg: RawMessage, odata: Arc<dyn ObjectData>)
-    where
+    #[inline]
+    pub(crate) fn upgrade_queue(&self) -> Option<Arc<Mutex<QueueInner<S>>>> {
+        self.inner.upgrade()
+    }
+
+    pub(crate) fn enqueue_into<I, U>(
+        inner: &Mutex<QueueInner<S>>,
+        msg: RawMessage,
+        odata: Arc<dyn ObjectData>,
+    ) where
         I: Proxy + 'static,
         U: Send + Sync + 'static,
         S: Dispatch<I, U>,
     {
-        let Some(inner) = self.inner.upgrade() else {
-            return;
-        };
         let mut guard = inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -110,6 +115,17 @@ impl<S: 'static> QueueHandle<S> {
             msg,
             odata,
         });
+    }
+
+    pub(crate) fn enqueue_event<I, U>(&self, msg: RawMessage, odata: Arc<dyn ObjectData>)
+    where
+        I: Proxy + 'static,
+        U: Send + Sync + 'static,
+        S: Dispatch<I, U>,
+    {
+        if let Some(inner) = self.upgrade_queue() {
+            Self::enqueue_into::<I, U>(&inner, msg, odata);
+        }
     }
 }
 
@@ -164,8 +180,9 @@ where
             .get(usize::from(msg.opcode))
             .is_some_and(|d| d.child_interface.is_some());
         let child = has_new_id.then(|| S::event_created_child(msg.opcode, &self.handle));
-        let handle = self.handle.clone();
-        handle.enqueue_event::<I, U>(msg, self);
+        if let Some(inner) = self.handle.upgrade_queue() {
+            QueueHandle::<S>::enqueue_into::<I, U>(&inner, msg, self);
+        }
         child
     }
 
@@ -290,6 +307,12 @@ impl Connection {
     #[inline]
     pub fn backend(&self) -> Backend {
         self.backend.clone()
+    }
+
+    /// Borrows the underlying [`Backend`] without cloning its `Arc`.
+    #[inline]
+    pub(crate) fn backend_ref(&self) -> &Backend {
+        &self.backend
     }
 
     /// Returns the `WlDisplay` singleton proxy (`id = 1`).
