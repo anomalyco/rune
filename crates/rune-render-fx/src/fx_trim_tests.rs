@@ -123,6 +123,19 @@ fn fx_test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
     }
 }
 
+/// Attached host hooks so `DescriptorCtx::from_renderer` reports a live device instead of failing
+/// closed with `device_lost = true` (which forces `PageCaptureMode::Full`).
+#[cfg(not(target_arch = "wasm32"))]
+struct LiveHostHooks;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::HostDeviceHooks for LiveHostHooks {
+    fn is_lost(&self) -> bool { false }
+    fn error_gen(&self) -> u64 { 0 }
+    fn is_lost_or_terminal_failed(&self) -> bool { false }
+    fn with_live_device_for_trim(&self, _f: &mut dyn FnMut(&rune_gpu::Device)) {}
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn layer_blur_scratch_and_atlas_page_pack_uniforms_and_defer_optional_quads() {
@@ -417,6 +430,7 @@ fn page_vertex_slab_slices_and_skip_capture_reallocation() {
     });
     let view = target.create_view(&Default::default());
     let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
     let mut atlas = rune_text::Atlas::new();
     renderer.set_presence_blur_cohort(&[
         BlurCohortSlot { node_id: 1, rect: [0, 0, 128, 128], needs_direct_scratch: true },
@@ -521,6 +535,7 @@ fn page_vertex_slab_overflow_on_skip_fails_closed_and_retries() {
     });
     let view = target.create_view(&Default::default());
     let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
     let mut atlas = rune_text::Atlas::new();
     renderer.set_presence_blur_cohort(&[
         BlurCohortSlot { node_id: 1, rect: [0, 0, 128, 128], needs_direct_scratch: true },
@@ -548,6 +563,8 @@ fn page_vertex_slab_overflow_on_skip_fails_closed_and_retries() {
 
     run(&mut renderer, &mut atlas, &scene(2.0));
     if !renderer.layers_fx().blur_atlas.has_active() || renderer.layers_fx().blur_atlas.active_pages().len() != 1 { return; }
+    run(&mut renderer, &mut atlas, &scene(2.0));
+    assert_eq!(renderer.layers_fx().blur_atlas.active_pages()[0].capture_mode, PageCaptureMode::Skip);
     let (slab_bytes, buf1, uw1) = {
         let ba = &renderer.layers_fx().blur_atlas;
         let p = &ba.active_pages()[0];
