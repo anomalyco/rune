@@ -481,6 +481,18 @@ pub fn stamp_build_id(bytes: &[u8], build_id: &str, label: &str) -> Result<Vec<u
     Ok(out)
 }
 
+/// Appends `rune_build_id` in place to an already-validated module with no build-ID section.
+///
+/// Produces bytes identical to [`stamp_build_id`] without copying `canon` or re-validating;
+/// callers must guarantee `canon` passed [`validate_wasm`] and has no `rune_build_id` section.
+pub(super) fn append_build_id_validated_in_place(canon: &mut Vec<u8>, build_id: &str) {
+    let uleb_len = |v: u32| (u32::BITS - (v | 1).leading_zeros()).div_ceil(7) as usize;
+    let payload_len =
+        uleb_len(BUILD_ID_SECTION.len() as u32) + BUILD_ID_SECTION.len() + build_id.len();
+    canon.reserve_exact(1 + uleb_len(payload_len as u32) + payload_len);
+    write_custom_section(BUILD_ID_SECTION, build_id.as_bytes(), canon);
+}
+
 /// Reads the `rune_build_id` custom section from a WebAssembly binary, if present.
 pub fn read_build_id(bytes: &[u8]) -> Result<Option<String>, CliError> {
     for payload in wasmparser::Parser::new(0).parse_all(bytes) {

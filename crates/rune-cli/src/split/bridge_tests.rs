@@ -4,18 +4,27 @@ use std::collections::{BTreeMap, HashSet};
 
 use wasmparser::{ExternalKind, KnownCustom, Name, Parser, Payload, Validator};
 
-use crate::split::abi::{MAIN_IMPORT_MODULE, SHARED_IMPORT_MODULE, SPLIT_POINTS_SECTION};
+use crate::CliError;
+use crate::split::abi::{
+    MAIN_IMPORT_MODULE, MAIN_MODULE_NAME, SHARED_IMPORT_MODULE, SPLIT_POINTS_SECTION,
+};
 use crate::split::bridge::{
     GENERIC_WRAPPER_PREFIX, ImporterCounts, MAIN_FUNC_BRIDGE_PREFIX, ModuleStampCursor,
     count_generic_wrapper_ranks, encode_ranked_export_name, next_bridge_name, rank_by_symbol,
 };
 use crate::split::dense::DenseBitSet;
-use crate::split::graph::OwnerSlot;
+use crate::split::emit::{
+    append_build_id_validated_in_place, read_build_id, stamp_build_id, strip_build_id_section,
+};
+use crate::split::graph::{OwnerSlot, SplitPlan};
+use crate::split::manifest::{run_parallel_lpt, try_run_parallel_lpt};
 use crate::split::names::DenseNames;
 use crate::split::patch::{
     encode_uleb128_u32_padded5, write_custom_section, write_section, write_str, write_uleb128_u32,
 };
-use crate::split::split_wasm_bytes;
+use crate::split::plan::ModulePlan;
+use crate::split::reloc::{ParsedModule, parse_wasm_module, parse_wasm_module_owned};
+use crate::split::{split_wasm_bytes, split_wasm_bytes_with_tag, split_wasm_owned_with_tag};
 
 #[test]
 fn bijective_base62_boundaries_monotonicity_and_suffix_disjointness() {
@@ -175,8 +184,7 @@ fn push_body(code: &mut Vec<u8>, relocs: &mut Vec<(u32, u32)>, body: &[u8], call
     }
 }
 
-#[test]
-fn multi_chunk_split_ranks_exports_by_distinct_importer_modules_not_call_count() {
+fn build_multi_chunk_fixture() -> Vec<u8> {
     // 2 host imports (0: h_cold, 1: h_hot) + 9 defined funcs (2..=10), all () -> ().
     let (h_cold, h_hot) = (0u32, 1u32);
     let (entry, cold_a, warm_b, hot_c, sh_cold, sh_hot, alpha, beta, gamma) = (2, 3, 4, 5, 6, 7, 8, 9, 10);
@@ -265,7 +273,12 @@ fn multi_chunk_split_ranks_exports_by_distinct_importer_modules_not_call_count()
     write_uleb128_u32(g_sub.len() as u32, &mut name_sec);
     name_sec.extend_from_slice(&g_sub);
     write_custom_section("name", &name_sec, &mut wasm);
+    wasm
+}
 
+#[test]
+fn multi_chunk_split_ranks_exports_by_distinct_importer_modules_not_call_count() {
+    let wasm = build_multi_chunk_fixture();
     let out = split_wasm_bytes(&wasm, true).expect("split multi-chunk fixture");
     let main = inspect(&out.files["main.wasm"]);
     let shared = inspect(&out.files[&out.manifest.shared.as_ref().expect("shared").file]);
@@ -289,4 +302,101 @@ fn multi_chunk_split_ranks_exports_by_distinct_importer_modules_not_call_count()
     }
     assert!(alpha_m.imports.contains(&(SHARED_IMPORT_MODULE.into(), "_s0".into())));
     assert!(alpha_m.imports.contains(&(SHARED_IMPORT_MODULE.into(), "_s1".into())));
+}
+
+#[test]
+fn append_build_id_validated_in_place_matches_stamp_build_id() {
+    let wasm = build_multi_chunk_fixture();
+    let split = split_wasm_bytes(&wasm, true).expect("split fixture");
+    let mut minimal_with_custom = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    write_custom_section("target_features", &[0x00], &mut minimal_with_custom);
+    let main_canon = strip_build_id_section(&split.files["main.wasm"]).expect("strip main");
+    let long_id = "a".repeat(200);
+    let bases = [
+        vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00],
+        minimal_with_custom,
+        main_canon,
+    ];
+    for base in &bases {
+        for build_id in ["", "0123456789abcdef", long_id.as_str()] {
+            let expected = stamp_build_id(base, build_id, MAIN_MODULE_NAME).expect("stamp");
+            let mut in_place = base.clone();
+            in_place.shrink_to_fit();
+            append_build_id_validated_in_place(&mut in_place, build_id);
+            assert_eq!(in_place, expected, "build_id len {}", build_id.len());
+            Validator::new().validate_all(&in_place).expect("valid wasm");
+            assert_eq!(read_build_id(&in_place).expect("read build id").as_deref(), Some(build_id));
+        }
+    }
+    let mut stripped = strip_build_id_section(&split.files["main.wasm"]).expect("strip again");
+    let (ptr_before, cap_before) = (stripped.as_ptr(), stripped.capacity());
+    let next_id = "fedcba9876543210";
+    let expected = stamp_build_id(&split.files["main.wasm"], next_id, MAIN_MODULE_NAME).expect("restamp");
+    append_build_id_validated_in_place(&mut stripped, next_id);
+    assert_eq!(stripped, expected);
+    assert_eq!(stripped.capacity(), cap_before);
+    assert!(std::ptr::eq(stripped.as_ptr(), ptr_before));
+}
+
+#[test]
+fn parse_wasm_module_owned_matches_borrowed() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ParsedModule>();
+    assert_send_sync::<ModulePlan>();
+    assert_send_sync::<SplitPlan>();
+    assert_send_sync::<CliError>();
+
+    let wasm = build_multi_chunk_fixture();
+    let borrowed = parse_wasm_module(&wasm).expect("parse borrowed");
+    let owned_input = wasm.clone();
+    let expected_ptr = owned_input.as_ptr();
+    let owned = parse_wasm_module_owned(owned_input).expect("parse owned");
+    assert!(std::ptr::eq(owned.raw.as_ptr(), expected_ptr));
+    assert_eq!(owned.raw, wasm);
+    assert_eq!(owned.raw, borrowed.raw);
+    assert_eq!(owned.types, borrowed.types);
+    assert_eq!(owned.defined_func_types, borrowed.defined_func_types);
+    assert_eq!(owned.split_points, borrowed.split_points);
+    assert_eq!(owned.has_split_points_section, borrowed.has_split_points_section);
+    assert_eq!(owned.icf_redirects, borrowed.icf_redirects);
+    assert_eq!(format!("{owned:?}"), format!("{borrowed:?}"));
+
+    let bad = b"not a wasm module";
+    assert_eq!(parse_wasm_module_owned(bad.to_vec()).unwrap_err(), parse_wasm_module(bad).unwrap_err());
+}
+
+#[test]
+fn split_wasm_owned_with_tag_matches_borrowed_deterministically() {
+    let wasm = build_multi_chunk_fixture();
+    for (pre_opt, tag, runs) in [(true, None, 4usize), (true, Some("webgl"), 2), (false, Some("webgpu"), 1)] {
+        let borrowed = split_wasm_bytes_with_tag(&wasm, pre_opt, tag).expect("split borrowed");
+        for _ in 0..runs {
+            let owned = split_wasm_owned_with_tag(wasm.clone(), pre_opt, tag).expect("split owned");
+            assert_eq!(owned.manifest, borrowed.manifest);
+            assert_eq!(owned.files, borrowed.files);
+        }
+    }
+    let err_borrowed = split_wasm_bytes_with_tag(&wasm, true, Some("BAD!")).unwrap_err();
+    let err_owned = split_wasm_owned_with_tag(wasm, true, Some("BAD!")).unwrap_err();
+    assert_eq!(err_owned, err_borrowed);
+}
+
+#[test]
+fn run_parallel_lpt_preserves_order_and_try_returns_lowest_index_error() {
+    assert!(run_parallel_lpt(&[], |idx| idx).is_empty());
+    assert_eq!(run_parallel_lpt(&[42], |idx| idx + 10), vec![10]);
+
+    let weights = [10u64, 100, 10, 50, 100, 0, 1, 50];
+    let ordered = run_parallel_lpt(&weights, |idx| (idx, weights[idx]));
+    let expected: Vec<(usize, u64)> = weights.iter().copied().enumerate().collect();
+    assert_eq!(ordered, expected);
+
+    let err_weights = [1u64, 1, 1, 1, 10_000, 1, 5_000];
+    let err = try_run_parallel_lpt(&err_weights, |idx| match idx {
+        1 | 4 | 6 => Err(CliError::new(format!("err-{idx}"))),
+        _ => Ok(idx),
+    })
+    .unwrap_err();
+    assert_eq!(err, CliError::new("err-1"));
+    assert_eq!(try_run_parallel_lpt(&[3, 1, 2], |idx| Ok(idx * 2)).unwrap(), vec![0, 2, 4]);
 }
