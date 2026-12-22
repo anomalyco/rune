@@ -133,6 +133,9 @@ impl crate::window::host::Host {
             && !crate::platform::win32::dpi_drag::sync_system_occluded_now(hwnd)
             && self.life.covered_by(crate::window::state::Cover::System)
         {
+            if self.dispatch_win32_occluded_hook(false) { return; }
+            self.placement_watch.mark_dirty();
+            crate::marks::mark("window.uncovered");
             let was_covered = self.life.covered();
             self.set_cover(crate::window::state::Cover::System, false);
             if was_covered && !self.life.covered() {

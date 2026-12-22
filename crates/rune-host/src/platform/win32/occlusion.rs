@@ -24,7 +24,7 @@ use rune_win32::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RGN_DIFF, RGN_OR, RectInRegion,
 };
 use rune_win32::Win32::System::StationsAndDesktops::{CloseDesktop, DESKTOP_READOBJECTS, GetThreadDesktop, GetUserObjectInformationW, HDESK, OpenInputDesktop, UOI_NAME};
-use rune_win32::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use rune_win32::Win32::System::Threading::GetCurrentThreadId;
 use rune_win32::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetLayeredWindowAttributes, GetWindowLongW, GetWindowPlacement, IsIconic, IsWindow, IsWindowVisible,
@@ -44,27 +44,29 @@ const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
 const OBJID_WINDOW: i32 = 0;
 
 thread_local! {
-    /// UI-thread `WINEVENT_OUTOFCONTEXT` hook for `EVENT_OBJECT_CLOAKED..=EVENT_OBJECT_UNCLOAKED`,
-    /// scoped strictly to this process and UI thread.
+    /// UI-thread `WINEVENT_OUTOFCONTEXT` hook for `EVENT_OBJECT_CLOAKED..=EVENT_OBJECT_UNCLOAKED`.
     static CLOAK_HOOK: Cell<HWINEVENTHOOK> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 /// Installs the UI-thread `EVENT_OBJECT_CLOAKED..=EVENT_OBJECT_UNCLOAKED` WinEvent hook once so
-/// virtual-desktop cloak/uncloak wakes even inactive windows and non-activating overlays.
+/// virtual-desktop cloak/uncloak wakes even inactive windows and non-activating overlays. Uses
+/// `idProcess = 0, idThread = 0` without `WINEVENT_SKIPOWNPROCESS` because Windows filters by the
+/// event-generating thread and does not guarantee DWM attributes cloak events to the target HWND's
+/// owning thread; `win_event_cloak_proc` drops non-window and untracked HWNDs in O(1).
 pub(crate) fn install_cloak_hook() {
     if cloak_hook_installed() {
         return;
     }
-    // SAFETY: installs a thread-local `WINEVENT_OUTOFCONTEXT` hook scoped strictly to this
-    // process and UI thread; `uninstall_cloak_hook` removes it via `UnhookWinEvent`.
+    // SAFETY: installs a UI-thread `WINEVENT_OUTOFCONTEXT` hook (`hmod = null`, valid callback,
+    // `idProcess = 0, idThread = 0`); `uninstall_cloak_hook` removes it via `UnhookWinEvent`.
     let hook = unsafe {
         SetWinEventHook(
             EVENT_OBJECT_CLOAKED,
             EVENT_OBJECT_UNCLOAKED,
             std::ptr::null_mut(),
             Some(win_event_cloak_proc),
-            GetCurrentProcessId(),
-            GetCurrentThreadId(),
+            0,
+            0,
             WINEVENT_OUTOFCONTEXT,
         )
     };
@@ -140,10 +142,11 @@ pub(crate) const fn is_occlusion_edge_message(message: u32) -> bool {
     )
 }
 
-/// Whether `hwnd` is currently occluded by the Windows shell or session state: live window
-/// (`IsWindow != 0`) AND locked/detached session, minimized, or DWM shell/inherited cloaked
-/// (masking out `DWM_CLOAKED_APP`). Returns `false` on `Desktop::Other` so hidden/offscreen
-/// capture desktops render unthrottled.
+/// Whether `hwnd` is currently occluded by an OS-notified Windows shell or session state: live
+/// window (`IsWindow != 0`) AND locked/detached session, minimized, or DWM shell/inherited cloaked
+/// (masking out `DWM_CLOAKED_APP`) **when** the cloak WinEvent hook is installed. Returns `false`
+/// on `Desktop::Other` so hidden/offscreen capture desktops render unthrottled; if `SetWinEventHook`
+/// failed, DWM shell cloaking falls through to `Found::Covered` polling rather than `Cover::System`.
 #[doc(hidden)] pub fn system_occluded_hwnd(hwnd: HWND) -> bool {
     if hwnd.is_null() {
         return false;
@@ -154,7 +157,7 @@ pub(crate) const fn is_occlusion_edge_message(message: u32) -> bool {
         IsWindow(hwnd) != 0
             && (super::session_lock::is_session_inactive()
                 || IsIconic(hwnd) != 0
-                || cloaked(hwnd).is_some_and(is_system_cloaked))
+                || (cloak_hook_installed() && cloaked(hwnd).is_some_and(is_system_cloaked)))
     };
     hidden && !matches!(desktop(), Desktop::Other)
 }

@@ -528,6 +528,19 @@ impl Host {
         event_loop: &ActiveEventLoop,
         event: &WindowEvent,
     ) -> bool {
+        self.dispatch_window_event_hook_in(Some(event_loop), event)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn dispatch_win32_occluded_hook(&mut self, occluded: bool) -> bool {
+        self.dispatch_window_event_hook_in(None, &WindowEvent::Occluded(occluded))
+    }
+
+    fn dispatch_window_event_hook_in(
+        &mut self,
+        event_loop: Option<&ActiveEventLoop>,
+        event: &WindowEvent,
+    ) -> bool {
         if !self.app.has_window_event() {
             return false;
         }
@@ -601,7 +614,11 @@ impl Host {
             self.reset_frame_hold();
         }
         if outcome.sync_host {
-            self.shell(event_loop);
+            if let Some(event_loop) = event_loop {
+                self.shell(event_loop);
+            } else if let Some(l) = self.win.as_ref() {
+                l.request_redraw();
+            }
             if self.life.finished() || self.win.is_none() {
                 return true;
             }

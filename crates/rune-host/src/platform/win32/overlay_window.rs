@@ -423,10 +423,9 @@ impl OverlayWindow {
     }
     #[allow(unsafe_code)]
     pub fn hide(&mut self) {
-        // SAFETY: a Win32 call on a live window owned by this thread.
-        unsafe { ShowWindow(self.input.hwnd, SW_HIDE); }
-        self.input.visible.set(false);
         if !self.input.destroyed.get() {
+            // SAFETY: a Win32 call on a live window owned by this thread (`!destroyed`).
+            unsafe { ShowWindow(self.input.hwnd, SW_HIDE); }
             let owner_id = self.occlusion_owner;
             OCCLUSION.with(|list| {
                 if let Some(entry) = list.borrow().iter().find(|e| e.owner_id == owner_id) {
@@ -435,6 +434,7 @@ impl OverlayWindow {
                 }
             });
         }
+        self.input.visible.set(false);
         self.input.captured.set(false);
         self.watch.take();
         self.input.clicks.borrow_mut().clear();
@@ -445,11 +445,16 @@ impl OverlayWindow {
 }
 impl Drop for OverlayWindow {
     fn drop(&mut self) {
-        self.hide();
         if !self.input.destroyed.get() {
+            self.hide();
             let owner_id = self.occlusion_owner;
             OCCLUSION.with(|list| list.borrow_mut().retain(|e| e.owner_id != owner_id));
-            let _ = set_hwnd_overlay_hook(self.input.hwnd as isize, None);
+            if !self.input.destroyed.get() {
+                let _ = set_hwnd_overlay_hook(self.input.hwnd as isize, None);
+            }
+        } else if self.observing {
+            INPUTS.with(|inputs| inputs.borrow_mut().retain(|i| !Rc::ptr_eq(i, &self.input)));
+            self.observing = false;
         }
     }
 }
