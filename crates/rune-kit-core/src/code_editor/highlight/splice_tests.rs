@@ -166,6 +166,7 @@ fn splice_buf_reuses_and_caps_line_hl_for_weighted_theme() {
 }
 
 #[test]
+#[allow(clippy::reversed_empty_ranges)]
 fn color_shared_vec_in_place_append_cow_and_proof_rejection() {
     let c1 = Color::WHITE;
     let c2 = Color::BLACK;
@@ -203,7 +204,6 @@ fn color_shared_vec_in_place_append_cow_and_proof_rejection() {
     }
 
     assert!(spans.try_splice_color_in_place(0..10, &[], 0).is_err());
-    #[allow(clippy::reversed_empty_ranges)]
     assert!(spans.try_splice_color_in_place(2..1, &[], 0).is_err());
     assert!(spans.try_splice_color_in_place(1..2, &[ColorSpan::new(2, 6, c1)], 0).is_err());
     assert!(spans.try_splice_color_in_place(0..1, &[ColorSpan::new(0, 5, c1)], 0).is_err());
