@@ -588,7 +588,7 @@ impl CompiledSvg {
     /// Rasterizes this compiled document into straight-alpha sRGB RGBA8 bytes `(w, h, rgba)`.
     pub fn render_rgba(&self, render_opts: &RenderOptions) -> Result<(u32, u32, Vec<u8>), SvgError> {
         let pm = self.render(render_opts)?;
-        Ok((pm.width(), pm.height(), pm.to_straight_rgba()))
+        Ok((pm.width(), pm.height(), pm.into_straight_rgba()))
     }
 
     fn resolve_render_transform(

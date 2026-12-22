@@ -47,6 +47,8 @@ struct IconStrokeScratch {
     dash: DashScratch,
     els: Vec<El>,
     mask: Vec<u8>,
+    cov_buf: Vec<u8>,
+    path_els: Vec<El>,
     convex: ConvexScratch,
 }
 
@@ -66,6 +68,8 @@ impl IconStrokeScratch {
         self.dash.shrink_scratch(SCRATCH_SHRINK_THRESHOLD);
         shrink_vec(&mut self.els, SCRATCH_SHRINK_THRESHOLD);
         shrink_vec(&mut self.mask, SCRATCH_SHRINK_THRESHOLD);
+        shrink_vec(&mut self.cov_buf, SCRATCH_SHRINK_THRESHOLD);
+        shrink_vec(&mut self.path_els, SCRATCH_SHRINK_THRESHOLD);
         self.convex.clear_and_shrink(SCRATCH_SHRINK_THRESHOLD, reset_acc);
     }
 }
@@ -94,6 +98,21 @@ fn with_scratch<R>(f: impl FnOnce(&mut IconStrokeScratch) -> R) -> R {
     })
 }
 
+/// Takes `(cov_buf, path_els)` out of `ICON_SCRATCH` so `icon_coverage_at` never holds the
+/// `RefCell` borrow across nested `with_scratch` calls inside `paint_shape_dirty` or `clip`.
+pub(super) fn take_cov_scratch() -> (Vec<u8>, Vec<El>) {
+    ICON_SCRATCH.with(|c| c.try_borrow_mut().map(|mut s| (std::mem::take(&mut s.cov_buf), std::mem::take(&mut s.path_els))).unwrap_or_default())
+}
+
+pub(super) fn put_cov_scratch(mut cov_buf: Vec<u8>, mut path_els: Vec<El>) {
+    shrink_vec(&mut cov_buf, SCRATCH_SHRINK_THRESHOLD);
+    shrink_vec(&mut path_els, SCRATCH_SHRINK_THRESHOLD);
+    ICON_SCRATCH.try_with(|c| { if let Ok(mut s) = c.try_borrow_mut() {
+        if cov_buf.capacity() > s.cov_buf.capacity() { s.cov_buf = cov_buf; }
+        if path_els.capacity() > s.path_els.capacity() { s.path_els = path_els; }
+    } }).ok();
+}
+
 /// Releases all of this thread's icon stroking, dashing, mask, and convex scratch buffers on idle rest.
 pub fn shrink_idle_scratch() {
     ICON_SCRATCH
@@ -110,7 +129,7 @@ pub fn scratch_retained_bytes() -> usize {
     use super::convex::cap_bytes;
     ICON_SCRATCH.with(|cell| {
         let s = cell.borrow();
-        cap_bytes(&s.els) + cap_bytes(&s.mask) + s.convex.retained_bytes()
+        cap_bytes(&s.els) + cap_bytes(&s.mask) + cap_bytes(&s.cov_buf) + cap_bytes(&s.path_els) + s.convex.retained_bytes()
     })
 }
 
@@ -122,6 +141,8 @@ pub fn scratch_snapshot() -> Vec<(usize, usize)> {
         let mut out = Vec::with_capacity(32);
         push_vec_snap(&s.els, &mut out);
         push_vec_snap(&s.mask, &mut out);
+        push_vec_snap(&s.cov_buf, &mut out);
+        push_vec_snap(&s.path_els, &mut out);
         s.convex.push_snapshot(&mut out);
         out
     })
@@ -532,7 +553,7 @@ fn render_aaa_with_scratch(
     if !res.is_finite() || res <= 0.0 || res > 256.0 {
         return None;
     }
-    let IconStrokeScratch { builder, user, dashed, stroked, stroker, dash, els, mask, convex } = scratch;
+    let IconStrokeScratch { builder, user, dashed, stroked, stroker, dash, els, mask, convex, .. } = scratch;
     // Keep conics for undashed strokes (Skia strokes conics directly), but flatten conics into
     // accurate quads when dashing because contour dashing measures conics as hull quads.
     let keep_conics = pen.is_none_or(|p| p.dash.is_none());

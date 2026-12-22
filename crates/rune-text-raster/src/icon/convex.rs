@@ -409,9 +409,17 @@ impl Convexicator {
 
 /// Skia's elements for SVG path data: arcs as the conics `SkPath::arcTo` makes, the rest as is.
 pub fn parse(d: &str) -> Vec<El> {
-    let mut out = Elements(Vec::new());
-    let _ = rune_shape::parse_svg_path(d, &mut out);
-    out.0
+    let mut out = Vec::new();
+    parse_into(d, &mut out);
+    out
+}
+
+/// Parses SVG path data `d` into `out`, clearing prior elements while preserving heap capacity.
+pub(super) fn parse_into(d: &str, out: &mut Vec<El>) {
+    out.clear();
+    let mut sink = Elements(std::mem::take(out));
+    let _ = rune_shape::parse_svg_path(d, &mut sink);
+    *out = sink.0;
 }
 
 struct Elements(Vec<El>);

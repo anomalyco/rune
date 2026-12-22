@@ -417,6 +417,17 @@ fn pop_layer(layers: &mut Vec<Layer>, acc: &mut [u8], stride: usize, scratch: &m
     }
 }
 
+struct CoverageScratch {
+    cov_buf: Vec<u8>,
+    path_els: Vec<convex::El>,
+}
+
+impl Drop for CoverageScratch {
+    fn drop(&mut self) {
+        area::put_cov_scratch(std::mem::take(&mut self.cov_buf), std::mem::take(&mut self.path_els));
+    }
+}
+
 /// `icon`'s coverage drawn `size` device pixels across, from the top-left of a `px` × `px`
 /// canvas placed at `origin`. For animated monochrome icons (e.g. under reduced motion), renders
 /// the exact `t = 0` resting frame via [`anim::AnimatedIcons::render_rest_coverage`]; if an
@@ -442,7 +453,11 @@ fn icon_coverage_at(icon: dynamic::IconData<'_>, px: u32, size: f32, origin: Poi
     let canvas_len = stride.saturating_mul(stride);
     // Each open group with an `opacity` and/or `clip-path`: what it holds so far, opacity, clip mask.
     let mut layers: Vec<Layer> = Vec::new();
-    let mut buf = vec![0u8; canvas_len];
+    let (cov_buf, path_els) = area::take_cov_scratch();
+    let mut cov_scratch = CoverageScratch { cov_buf, path_els };
+    let (buf, path_els) = (&mut cov_scratch.cov_buf, &mut cov_scratch.path_els);
+    buf.clear();
+    buf.resize(canvas_len, 0);
     let mut mask_scratch = clip::ClipScratch::default();
     let vb_diag = dash::view_box_diagonal(vb);
     let root = Scope { ctm: view_box::transform(vb, size), paints: true, group: None, layer: false };
@@ -469,7 +484,7 @@ fn icon_coverage_at(icon: dynamic::IconData<'_>, px: u32, size: f32, origin: Poi
             if open {
                 let alpha = opacity(attr(el, "opacity"));
                 let clip_mask = if paints && !clip_defs.is_empty() && let Some(id) = clip::clip_path_ref(el) {
-                    match clip_defs.resolve_group_mask_with(id, clip::ClipTarget { ctm, origin, px }, &mut buf, &mut mask_scratch, rest) {
+                    match clip_defs.resolve_group_mask_with(id, clip::ClipTarget { ctm, origin, px }, buf, &mut mask_scratch, rest) {
                         clip::ResolvedClip::Unclipped => None,
                         clip::ResolvedClip::Empty => { paints = false; None }
                         clip::ResolvedClip::Mask(mask) => Some(mask),
@@ -499,7 +514,7 @@ fn icon_coverage_at(icon: dynamic::IconData<'_>, px: u32, size: f32, origin: Poi
         if !paints {
             continue;
         }
-        let mut parsed_els = Vec::new();
+        path_els.clear();
         let shape = if let Some(s) = element_shape(el) {
             s
         } else {
@@ -508,11 +523,12 @@ fn icon_coverage_at(icon: dynamic::IconData<'_>, px: u32, size: f32, origin: Poi
                 continue;
             }
             // Skia's elements: an arc stays the conics Blink's `SkPath::arcTo` makes.
-            parsed_els = convex::parse(&d);
-            area::Shape::Path(parsed_els.as_slice())
+            convex::parse_into(&d, path_els);
+            area::Shape::Path(path_els.as_slice())
         };
+        let parsed_els: &[convex::El] = path_els.as_slice();
         let clip_mask = if !clip_defs.is_empty() && let Some(id) = clip::clip_path_ref(el) {
-            match clip_defs.resolve_shape_mask_with(id, clip::ClipTarget { ctm, origin, px }, &mut buf, &mut mask_scratch, || clip::shape_bbox(el, &parsed_els)) {
+            match clip_defs.resolve_shape_mask_with(id, clip::ClipTarget { ctm, origin, px }, buf, &mut mask_scratch, || clip::shape_bbox(el, parsed_els)) {
                 clip::ResolvedClip::Unclipped => None,
                 clip::ResolvedClip::Empty => continue,
                 clip::ResolvedClip::Mask(mask) => Some(mask),
@@ -546,7 +562,7 @@ fn icon_coverage_at(icon: dynamic::IconData<'_>, px: u32, size: f32, origin: Poi
                 Some(b) => b,
                 None => into,
             };
-            if let Some(r) = paint_shape_dirty(&shape, &args, direct_clip, &mut buf, target) {
+            if let Some(r) = paint_shape_dirty(&shape, &args, direct_clip, buf, target) {
                 if combined_buf.is_some() {
                     combined_dirty = clip::union_dirty(combined_dirty, r);
                 } else if let Some(pd) = into_dirty.as_deref_mut() {
@@ -602,7 +618,7 @@ fn icon_coverage_at(icon: dynamic::IconData<'_>, px: u32, size: f32, origin: Poi
                     Some(b) => b,
                     None => into,
                 };
-                if let Some(r) = paint_shape_dirty(&shape, &args, direct_clip, &mut buf, target) {
+                if let Some(r) = paint_shape_dirty(&shape, &args, direct_clip, buf, target) {
                     if combined_buf.is_some() {
                         combined_dirty = clip::union_dirty(combined_dirty, r);
                     } else if let Some(pd) = into_dirty.as_deref_mut() {

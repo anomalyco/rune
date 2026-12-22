@@ -116,7 +116,8 @@ fn color_icons_rest_evicts_unused_rasters_and_accounts_map_capacity() {
             .saturating_add(hashbrown_map_bytes(
                 ts.raster.color_icons.dynamic_kinds.capacity(),
                 std::mem::size_of::<(u64, (Kind, bool))>(),
-            ));
+            ))
+            .saturating_add(ts.raster.color_icons.docs_estimated_bytes());
         assert_eq!(ts.raster.color_icons.estimated_bytes(), expected);
         if procwatch::gauges_enabled() {
             assert_eq!(ts.raster.color_icons.gauge_bytes(), expected);
