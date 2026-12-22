@@ -8,11 +8,50 @@ use std::ops::Range;
 
 pub(crate) use super::model::{Code, mono_size};
 
+const PUNCT: u8 = 1 << 0;
+const IDENT: u8 = 1 << 1;
+const PATH: u8 = 1 << 2;
+
+/// ASCII byte classification table in `.rodata` (all bytes `>= 0x80` are `0`).
+static CODE_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut b = 0usize;
+    while b < 128 {
+        let byte = b as u8;
+        let mut flags = 0u8;
+        if matches!(
+            byte,
+            b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'=' | b'<' | b'>'
+                | b'.' | b':' | b'_' | b'$' | b'*' | b'+' | b'/' | b'&' | b'|' | b'!'
+        ) {
+            flags |= PUNCT;
+        }
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') {
+            flags |= IDENT;
+        }
+        if byte.is_ascii_alphanumeric()
+            || matches!(byte, b'.' | b'_' | b'-' | b'/' | b'@' | b'~' | b'$' | b'*')
+        {
+            flags |= PATH;
+        }
+        lut[b] = flags;
+        b += 1;
+    }
+    lut
+};
+
+#[inline]
+fn first_two_ticks(s: &str) -> Option<(usize, usize)> {
+    let first = s.find('`')?;
+    let len = s[first + 1..].find('`')?;
+    Some((first, len))
+}
+
 /// `s` without the backticks that mark its code spans, and where its code is.
 pub(crate) fn split(s: &str) -> (String, Code) {
-    // Stops at the second backtick instead of counting every one.
-    if s.bytes().filter(|&b| b == b'`').nth(1).is_some() {
-        let (text, ranges) = ticked(s);
+    // Locate the first two backticks in one pass instead of rescanning from zero in `ticked`.
+    if let Some((first_tick, first_len)) = first_two_ticks(s) {
+        let (text, ranges) = ticked(s, first_tick, first_len);
         if !ranges.is_empty() {
             let whole = ranges.len() == 1 && ranges[0] == (0..text.len());
             return (text, Code { ranges, whole });
@@ -33,14 +72,11 @@ pub(crate) fn split(s: &str) -> (String, Code) {
 }
 
 /// Backtick pairs taken out, and the ranges between them; an unpaired one stays as written.
-fn ticked(s: &str) -> (String, Vec<Range<usize>>) {
+fn ticked(s: &str, mut open: usize, mut len: usize) -> (String, Vec<Range<usize>>) {
     let mut out = String::with_capacity(s.len());
     let mut ranges = Vec::new();
     let mut rest = s;
-    while let Some(open) = rest.find('`') {
-        let Some(len) = rest[open + 1..].find('`') else {
-            break;
-        };
+    loop {
         out.push_str(&rest[..open]);
         let start = out.len();
         out.push_str(&rest[open + 1..open + 1 + len]);
@@ -48,6 +84,11 @@ fn ticked(s: &str) -> (String, Vec<Range<usize>>) {
             ranges.push(start..out.len());
         }
         rest = &rest[open + len + 2..];
+        let Some((next_open, next_len)) = first_two_ticks(rest) else {
+            break;
+        };
+        open = next_open;
+        len = next_len;
     }
     out.push_str(rest);
     (out, ranges)
@@ -65,7 +106,7 @@ pub(crate) fn reads_as_code(s: &str) -> bool {
     let (mut words, mut codeish) = (0usize, 0usize);
     for w in t.split_whitespace() {
         words += 1;
-        codeish += usize::from(w.bytes().any(|b| b"()[]{}=<>.:_$*+/&|!".contains(&b)));
+        codeish += usize::from(w.bytes().any(|b| CODE_LUT[usize::from(b)] & PUNCT != 0));
     }
     if words == 1 {
         // `t` is trimmed with the same whitespace `split_whitespace` uses, so its one word is `t`.
@@ -76,16 +117,24 @@ pub(crate) fn reads_as_code(s: &str) -> bool {
 
 /// A call (`name(`), an arrow, an assignment, a spread, an index or a type's brackets.
 fn has_mark(t: &str) -> bool {
-    let b = t.as_bytes();
-    let call = b
-        .windows(2)
-        .any(|w| w[1] == b'(' && (w[0].is_ascii_alphanumeric() || w[0] == b'_' || w[0] == b'$'));
-    call || t.contains("=>")
-        || t.contains(" = ")
-        || t.contains("...")
-        || t.contains("[]")
-        || t.contains("::")
-        || t.contains("{ ")
+    let (mut prev2, mut prev1) = (0u8, 0u8);
+    for &cur in t.as_bytes() {
+        let hit = match cur {
+            b'(' => CODE_LUT[usize::from(prev1)] & IDENT != 0,
+            b'>' => prev1 == b'=',
+            b' ' => prev1 == b'{' || (prev2 == b' ' && prev1 == b'='),
+            b'.' => prev2 == b'.' && prev1 == b'.',
+            b']' => prev1 == b'[',
+            b':' => prev1 == b':',
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+        prev2 = prev1;
+        prev1 = cur;
+    }
+    false
 }
 
 /// The words of prose `s` that are code on their own: file paths and identifiers.
@@ -109,13 +158,24 @@ fn code_words(s: &str) -> Vec<Range<usize>> {
 fn trim_word(w: &str) -> &str {
     let mut w = w.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | '?' | '!'));
     w = w.trim_end_matches(['.', ':']);
-    let opens = |w: &str| w.matches(['(', '[', '{']).count();
-    let closes = |w: &str| w.matches([')', ']', '}']).count();
-    while w.starts_with(['(', '[']) && opens(w) > closes(w) {
-        w = &w[1..];
-    }
-    while w.ends_with([')', ']']) && closes(w) > opens(w) {
-        w = &w[..w.len() - 1];
+    let b = w.as_bytes();
+    if matches!(b.first(), Some(b'(' | b'[')) || matches!(b.last(), Some(b')' | b']')) {
+        let (mut opens, mut closes) = (0usize, 0usize);
+        for &byte in b {
+            match byte {
+                b'(' | b'[' | b'{' => opens += 1,
+                b')' | b']' | b'}' => closes += 1,
+                _ => {}
+            }
+        }
+        while opens > closes && matches!(w.as_bytes().first(), Some(b'(' | b'[')) {
+            w = &w[1..];
+            opens -= 1;
+        }
+        while closes > opens && matches!(w.as_bytes().last(), Some(b')' | b']')) {
+            w = &w[..w.len() - 1];
+            closes -= 1;
+        }
     }
     w.trim_end_matches([',', '.', ':'])
 }
@@ -123,7 +183,7 @@ fn trim_word(w: &str) -> &str {
 /// A file name or path (`host.ts`, `packages/core/src`, `/api/users`), an identifier
 /// (`unavailableLayer`, `is_water`, `Self::new`) or a call (`fetch()`).
 fn code_word(w: &str) -> bool {
-    if w.len() < 2 || !w.chars().any(|c| c.is_ascii_alphabetic()) {
+    if w.len() < 2 || !w.bytes().any(|b| b.is_ascii_alphabetic()) {
         return false;
     }
     if w.ends_with("()") && w.len() > 2 {
@@ -136,10 +196,9 @@ fn code_word(w: &str) -> bool {
 }
 
 fn ident(w: &str) -> bool {
-    !w.is_empty()
-        && w.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-        && !w.starts_with(|c: char| c.is_ascii_digit())
+    let b = w.as_bytes();
+    b.first().is_some_and(|first| !first.is_ascii_digit())
+        && b.iter().all(|&byte| CODE_LUT[usize::from(byte)] & IDENT != 0)
 }
 
 /// `lowerCamel`: two lower-case letters, then an upper-case one followed by a lower-case one.
@@ -159,10 +218,7 @@ fn snake(w: &str) -> bool {
 }
 
 fn path(w: &str) -> bool {
-    if !w
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "._-/@~$*".contains(c))
-    {
+    if !w.bytes().all(|b| CODE_LUT[usize::from(b)] & PATH != 0) {
         return false;
     }
     let file = w.rsplit('/').next().unwrap_or(w);
@@ -181,3 +237,7 @@ fn path(w: &str) -> bool {
 #[cfg(test)]
 #[path = "code_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "canvas_fast_tests.rs"]
+mod canvas_fast_tests;

@@ -8,8 +8,23 @@ use std::borrow::Cow;
 
 use rune::{Align, Color, LineCap, TextStyle};
 
-use super::{CARD_PAD, Label, Op, Scene, TITLE_GAP, measure, title_font};
+use super::model::Code;
+use super::{CARD_PAD, Op, Scene, TITLE_GAP, measure, title_font};
 use crate::DiagramStyle;
+
+const MONO_SVG_FAMILY: &str = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+struct LabelLayout {
+    at: [f32; 2],
+    size: [f32; 2],
+    font: TextStyle,
+    color: Color,
+    wrap: bool,
+    align: Align,
+}
 
 /// Serializes `scene` styled by `paint` into a self-contained static SVG document.
 ///
@@ -18,7 +33,8 @@ use crate::DiagramStyle;
 /// with padding and border. When false, emits only the title and fitted diagram with a tight
 /// `viewBox`.
 pub(crate) fn render(scene: &Scene, paint: &DiagramStyle, framed: bool) -> String {
-    let title_m = scene.title.as_deref().map(|t| measure(t, title_font(paint)));
+    let title_style = title_font(paint);
+    let title_m = scene.title.as_deref().map(|t| measure(t, title_style));
     let title_h = title_m.as_ref().map_or(0.0, |t| t.size[1] + TITLE_GAP);
     let content_w = title_m.as_ref().map_or(scene.size[0], |t| scene.size[0].max(t.size[0]));
     let content_h = scene.size[1] + title_h;
@@ -53,17 +69,11 @@ pub(crate) fn render(scene: &Scene, paint: &DiagramStyle, framed: bool) -> Strin
     }
 
     if let Some(t) = &title_m {
-        let lbl = Label {
-            text: t.text.clone(),
-            code: t.code.clone(),
-            at: [(total_w - t.size[0]) * 0.5, pad],
-            size: t.size,
-            font: title_font(paint),
-            color: paint.text,
-            wrap: t.wrap,
-            align: Align::Center,
+        let layout = LabelLayout {
+            at: [(total_w - t.size[0]) * 0.5, pad], size: t.size, font: title_style,
+            color: paint.text, wrap: t.wrap, align: Align::Center,
         };
-        emit_label(&mut out, "  ", &lbl);
+        emit_label(&mut out, "  ", &t.text, &t.code, layout);
     }
 
     let dx = (total_w - scene.size[0]) * 0.5;
@@ -97,7 +107,10 @@ pub(crate) fn render(scene: &Scene, paint: &DiagramStyle, framed: bool) -> Strin
         emit_op(&mut out, op, ox, oy);
     }
     for l in &scene.labels {
-        emit_label(&mut out, "    ", l);
+        let layout = LabelLayout {
+            at: l.at, size: l.size, font: l.font, color: l.color, wrap: l.wrap, align: l.align,
+        };
+        emit_label(&mut out, "    ", &l.text, &l.code, layout);
     }
 
     out.push_str("  </g>\n</svg>\n");
@@ -153,36 +166,36 @@ fn push_points(out: &mut String, points: &[[f32; 2]], closed: bool, ox: f32, oy:
     }
 }
 
-fn emit_label(out: &mut String, indent: &str, l: &Label) {
-    if l.text.is_empty() || l.color.a <= 1e-4 {
+fn emit_label(out: &mut String, indent: &str, text: &str, code: &Code, layout: LabelLayout) {
+    if text.is_empty() || layout.color.a <= 1e-4 {
         return;
     }
-    let lines = rune::text::measure_lines(&l.text, l.font, l.wrap.then_some(l.size[0] + 2.0));
+    let lines = rune::text::measure_lines(text, layout.font, layout.wrap.then_some(layout.size[0] + 2.0));
     if lines.is_empty() {
         return;
     }
-    let (anchor_x, anchor) = match l.align {
-        Align::Center => (l.at[0] + l.size[0] * 0.5, "middle"),
-        Align::End => (l.at[0] + l.size[0], "end"),
-        Align::Start => (l.at[0], "start"),
+    let (anchor_x, anchor) = match layout.align {
+        Align::Center => (layout.at[0] + layout.size[0] * 0.5, "middle"),
+        Align::End => (layout.at[0] + layout.size[0], "end"),
+        Align::Start => (layout.at[0], "start"),
     };
-    let family = svg_font_family(l.font.family);
+    let family = svg_font_family(layout.font.family);
+    let mono_pt = if code.is_empty() { 0.0 } else { super::code::mono_size(layout.font) };
 
     if lines.len() == 1 {
         let (ref range, baseline) = lines[0];
-        let text = l.text.get(range.clone()).unwrap_or("");
-        if text.is_empty() {
+        if text.get(range.clone()).unwrap_or("").is_empty() {
             return;
         }
         out.push_str(indent);
         out.push_str(r#"<text x=""#);
         fmt_num(out, anchor_x);
         out.push_str(r#"" y=""#);
-        fmt_num(out, l.at[1] + baseline);
+        fmt_num(out, layout.at[1] + baseline);
         out.push('"');
-        push_text_attrs(out, l.color, l.font, &family, anchor);
+        push_text_attrs(out, layout.color, layout.font, &family, anchor);
         out.push('>');
-        push_runs(out, l, range.clone());
+        push_runs(out, text, code, mono_pt, range.clone());
         out.push_str("</text>\n");
         return;
     }
@@ -191,41 +204,43 @@ fn emit_label(out: &mut String, indent: &str, l: &Label) {
     out.push_str(r#"<text x=""#);
     fmt_num(out, anchor_x);
     out.push('"');
-    push_text_attrs(out, l.color, l.font, &family, anchor);
+    push_text_attrs(out, layout.color, layout.font, &family, anchor);
     out.push('>');
     for (range, baseline) in lines {
-        let text = l.text.get(range.clone()).unwrap_or("");
-        if text.is_empty() {
+        if text.get(range.clone()).unwrap_or("").is_empty() {
             continue;
         }
         out.push_str(r#"<tspan x=""#);
         fmt_num(out, anchor_x);
         out.push_str(r#"" y=""#);
-        fmt_num(out, l.at[1] + baseline);
+        fmt_num(out, layout.at[1] + baseline);
         out.push_str(r#"">"#);
-        push_runs(out, l, range);
+        push_runs(out, text, code, mono_pt, range);
         out.push_str("</tspan>");
     }
     out.push_str("</text>\n");
 }
 
-/// `l`'s text in `range`, its code in nested monospace `<tspan>`s.
-fn push_runs(out: &mut String, l: &Label, range: std::ops::Range<usize>) {
+/// `text` in `range`, its `code` in nested monospace `<tspan>`s.
+fn push_runs(out: &mut String, text: &str, code: &Code, mono_pt: f32, range: std::ops::Range<usize>) {
+    if code.is_empty() {
+        push_xml_escaped(out, text.get(range).unwrap_or(""));
+        return;
+    }
     let mut at = range.start;
-    let mono = svg_font_family(rune::tok::Family::Mono);
-    for r in l.code.ranges.iter().filter(|r| r.end > range.start && r.start < range.end) {
+    for r in code.ranges.iter().filter(|r| r.end > range.start && r.start < range.end) {
         let (s, e) = (r.start.max(range.start), r.end.min(range.end));
-        push_xml_escaped(out, l.text.get(at..s).unwrap_or(""));
+        push_xml_escaped(out, text.get(at..s).unwrap_or(""));
         out.push_str(r#"<tspan font-family=""#);
-        push_xml_escaped(out, &mono);
+        out.push_str(MONO_SVG_FAMILY);
         out.push_str(r#"" font-size=""#);
-        fmt_num(out, super::code::mono_size(l.font));
+        fmt_num(out, mono_pt);
         out.push_str(r#"">"#);
-        push_xml_escaped(out, l.text.get(s..e).unwrap_or(""));
+        push_xml_escaped(out, text.get(s..e).unwrap_or(""));
         out.push_str("</tspan>");
         at = e;
     }
-    push_xml_escaped(out, l.text.get(at..range.end).unwrap_or(""));
+    push_xml_escaped(out, text.get(at..range.end).unwrap_or(""));
 }
 
 fn push_text_attrs(out: &mut String, color: Color, font: TextStyle, family: &str, anchor: &str) {
@@ -255,9 +270,7 @@ fn svg_font_family(family: rune::tok::Family) -> Cow<'static, str> {
         rune::tok::Family::Sans => {
             Cow::Borrowed("system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif")
         }
-        rune::tok::Family::Mono | rune::tok::Family::SystemMono => {
-            Cow::Borrowed("ui-monospace, SFMono-Regular, Menlo, Consolas, monospace")
-        }
+        rune::tok::Family::Mono | rune::tok::Family::SystemMono => Cow::Borrowed(MONO_SVG_FAMILY),
         rune::tok::Family::Named(list) => {
             let mut out = String::new();
             let mut clean = String::new();
@@ -344,18 +357,64 @@ pub(crate) fn fmt_alpha(out: &mut String, a: f32) {
     crate::syntax::push_trimmed_fixed(out, f64::from(r), 3);
 }
 
-fn push_xml_escaped(out: &mut String, text: &str) {
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c if c < '\x20' && !matches!(c, '\t' | '\n' | '\r') => {}
-            c => out.push(c),
+#[inline]
+const fn splat(b: u8) -> u64 { (b as u64) * SWAR_LO }
+
+/// Sets bit 7 of each byte lane iff that lane equals `b` (strictly carry-free across lanes).
+#[inline]
+const fn eq_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ splat(b);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+#[inline]
+fn find_xml_special(bytes: &[u8]) -> usize {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let lo = w & SWAR_LO7;
+        // Carry-free `< 0x20` test: `0x7f + 0x60 = 0xdf < 0x100`, so lanes never carry across bytes.
+        let ctrl = !w & !lo.wrapping_add(splat(0x60)) & SWAR_HI;
+        let special = ctrl | eq_byte(w, b'&') | eq_byte(w, b'<') | eq_byte(w, b'>') | eq_byte(w, b'"') | eq_byte(w, b'\'');
+        if special != 0 {
+            return idx * 8 + (special.trailing_zeros() >> 3) as usize;
         }
     }
+    let base = chunks.len() * 8;
+    for (idx, &b) in tail.iter().enumerate() {
+        if b < 0x20 || matches!(b, b'&' | b'<' | b'>' | b'"' | b'\'') {
+            return base + idx;
+        }
+    }
+    bytes.len()
+}
+
+pub(super) fn push_xml_escaped(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let (mut last, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        i += find_xml_special(&bytes[i..]);
+        if i == bytes.len() {
+            break;
+        }
+        let replacement = match bytes[i] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            b'\t' | b'\n' | b'\r' => {
+                i += 1;
+                continue;
+            }
+            _ => "",
+        };
+        out.push_str(&text[last..i]);
+        out.push_str(replacement);
+        i += 1;
+        last = i;
+    }
+    out.push_str(&text[last..]);
 }
 
 #[cfg(test)]
