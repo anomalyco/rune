@@ -1,10 +1,17 @@
 //! Thread-local recycled `Vec<Paragraph>` pool bounded by cache-lease accounting.
 
+#![forbid(unsafe_code)]
+
+use std::cell::{Cell, RefCell};
+
+use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
+
 use super::Paragraph;
 
 const PARAGRAPH_POOL_SLOTS: usize = 4;
 const PARAGRAPH_POOL_MIN_CAP: usize = 8;
 pub(in crate::paragraphs) const PARAGRAPH_POOL_MAX_CAP: usize = 4096;
+const PARAGRAPH_POOL_TRIM_CAP: usize = 1024;
 const PARAGRAPH_IDLE_TRIM_FLOOR: usize = PARAGRAPH_POOL_MAX_CAP;
 const PARAGRAPH_IDLE_TRIM_TRIGGER_MULT: usize = 4;
 const PARAGRAPH_IDLE_TRIM_TARGET_MULT: usize = 2;
@@ -27,20 +34,89 @@ impl ParagraphVecPool {
 }
 
 rune_core::tls::thread_local! {
-    static PARAGRAPH_VEC_POOL: std::cell::RefCell<ParagraphVecPool> =
-        std::cell::RefCell::new(ParagraphVecPool::default());
+    static PARAGRAPH_VEC_POOL: RefCell<ParagraphVecPool> =
+        RefCell::new(ParagraphVecPool::default());
+    static POOL_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
-#[cfg(test)]
+#[cold]
+#[inline(never)]
+fn register_pool_hooks() {
+    register_thread_trim_hook(trim_paragraph_vec_pool);
+    register_thread_rest_hook(clear_paragraph_vec_pool);
+}
+
+#[inline]
+fn ensure_pool_hooks_registered() {
+    if !POOL_HOOKS_REGISTERED.try_with(|flag| flag.replace(true)).unwrap_or(true) {
+        register_pool_hooks();
+    }
+}
+
 pub(crate) fn clear_paragraph_vec_pool() {
-    PARAGRAPH_VEC_POOL
+    let drained = PARAGRAPH_VEC_POOL
         .try_with(|cell| {
-            if let Ok(mut pool) = cell.try_borrow_mut() {
-                pool.slots = Default::default();
-                pool.lease.set(0);
-            }
+            let Ok(mut pool) = cell.try_borrow_mut() else {
+                return None;
+            };
+            let old = std::mem::take(&mut pool.slots);
+            pool.lease.set(0);
+            Some(old)
         })
-        .ok();
+        .ok()
+        .flatten();
+    drop(drained);
+}
+
+fn trim_paragraph_vec_pool() {
+    let taken = PARAGRAPH_VEC_POOL
+        .try_with(|cell| {
+            let Ok(mut pool) = cell.try_borrow_mut() else {
+                return None;
+            };
+            let old = std::mem::take(&mut pool.slots);
+            pool.lease.set(0);
+            Some(old)
+        })
+        .ok()
+        .flatten();
+    let Some(mut slots) = taken else {
+        return;
+    };
+    let best = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.capacity() > 0)
+        .max_by_key(|(_, v)| v.capacity())
+        .map(|(i, _)| i);
+    let keep = best.map(|i| std::mem::take(&mut slots[i]));
+    drop(slots);
+    let Some(mut warm) = keep else {
+        return;
+    };
+    warm.clear();
+    if warm.capacity() > PARAGRAPH_POOL_TRIM_CAP {
+        warm.shrink_to(PARAGRAPH_POOL_TRIM_CAP);
+        if warm.capacity() > PARAGRAPH_POOL_TRIM_CAP {
+            drop(warm);
+            return;
+        }
+    }
+    let mut incoming = Some(warm);
+    let evicted = PARAGRAPH_VEC_POOL
+        .try_with(|cell| {
+            let mut pool = cell.try_borrow_mut().ok()?;
+            if !pool.slots.iter().all(|s| s.capacity() == 0) {
+                return None;
+            }
+            let old = std::mem::replace(&mut pool.slots[0], incoming.take()?);
+            pool.sync_lease();
+            Some(old)
+        })
+        .ok()
+        .flatten();
+    drop(evicted);
+    drop(incoming);
 }
 
 pub(in crate::paragraphs) fn take_paragraph_vec(min_cap: usize) -> Vec<Paragraph> {
@@ -138,24 +214,35 @@ pub(in crate::paragraphs) fn recycle_paragraph_vec(mut v: Vec<Paragraph>) {
     if !(PARAGRAPH_POOL_MIN_CAP..=PARAGRAPH_POOL_MAX_CAP).contains(&cap) {
         return;
     }
-    PARAGRAPH_VEC_POOL
+    let mut incoming = Some(v);
+    let (stored, evicted) = PARAGRAPH_VEC_POOL
         .try_with(|cell| {
             let Ok(mut pool) = cell.try_borrow_mut() else {
-                return;
+                return (false, None);
             };
-            if let Some(slot) = pool.slots.iter_mut().find(|s| s.capacity() == 0) {
-                *slot = v;
+            if let Some(slot) = pool.slots.iter_mut().find(|s| s.capacity() == 0)
+                && let Some(buf) = incoming.take()
+            {
+                let old = std::mem::replace(slot, buf);
                 pool.sync_lease();
-                return;
+                return (true, Some(old));
             }
             if let Some(smallest) = pool.slots.iter_mut().min_by_key(|s| s.capacity())
                 && smallest.capacity() < cap
+                && let Some(buf) = incoming.take()
             {
-                *smallest = v;
+                let old = std::mem::replace(smallest, buf);
                 pool.sync_lease();
+                return (true, Some(old));
             }
+            (false, None)
         })
-        .ok();
+        .unwrap_or((false, None));
+    drop(evicted);
+    drop(incoming);
+    if stored {
+        ensure_pool_hooks_registered();
+    }
 }
 
 /// Target `Vec<Paragraph>` capacity when idle-trimming an oversized paragraph table, or `None`
@@ -177,3 +264,7 @@ pub(in crate::paragraphs) fn idle_paragraph_trim_target(len: usize, cap: usize) 
 #[cfg(test)]
 #[path = "pool_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "pool_fast_tests.rs"]
+mod fast_tests;

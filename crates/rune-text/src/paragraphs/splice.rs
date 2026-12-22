@@ -13,8 +13,7 @@ pub(super) use classify::{CLASSIFIED_SPLICE_MAX_BYTES, CLASSIFIED_SPLICE_MAX_NEW
 pub(super) use classify::eager_edit_newline_cap;
 use classify::{
     SplicedLazyCtx, can_classify_eager_splice, can_splice_waiting_old_mid, finish_spliced_lazy,
-    has_waiting_outside, mid_shaped_cost_delta, return_dirty_found, return_dirty_paragraphs,
-    take_dirty_found, take_dirty_paragraphs,
+    has_waiting_outside, mid_shaped_cost_delta, take_dirty_found, take_dirty_paragraphs,
 };
 
 #[cfg(test)]
@@ -206,7 +205,6 @@ impl TextSystem {
             && tail_start < ps.len()
             && dirty_found.last().map_or(head_flow, |f| f.2) != entering
         {
-            return_dirty_found(dirty_found);
             return SpliceOutcome::Fallback;
         }
         // Bounded shaped-tail direction convergence: when a direction flip reaches `tail_start`,
@@ -222,8 +220,8 @@ impl TextSystem {
                     (tail_start, t_old, t_new, converged_steps) = (st.tail_start, st.t_old, st.t_new, steps);
                     if let Some(c) = verified_lazy { verified_lazy_content = Some(c); }
                 }
-                ConvergeOutcome::Fallback => { return_dirty_found(dirty_found); return SpliceOutcome::Fallback; }
-                ConvergeOutcome::RejectBounds => { return_dirty_found(dirty_found); return SpliceOutcome::RejectBounds; }
+                ConvergeOutcome::Fallback => return SpliceOutcome::Fallback,
+                ConvergeOutcome::RejectBounds => return SpliceOutcome::RejectBounds,
             }
         }
         let old_mid = &ps[head_len..tail_start];
@@ -241,7 +239,6 @@ impl TextSystem {
             None => (new_mid_waiting > 0, Some(new_mid_waiting)),
             Some(pl) if pl.waiting_stats.0 == prev_ref.id => {
                 let Some(outside) = pl.waiting_stats.1.checked_sub(old_mid_waiting) else {
-                    return_dirty_found(dirty_found);
                     return SpliceOutcome::Fallback;
                 };
                 let total = outside + new_mid_waiting;
@@ -250,10 +247,7 @@ impl TextSystem {
             Some(_) if new_mid_waiting > 0 || old_mid_all_shaped => (true, None),
             Some(_) => match has_waiting_outside(ps, head_len, tail_start) {
                 Some(rem) => (rem, (!rem).then_some(0)),
-                None => {
-                    return_dirty_found(dirty_found);
-                    return SpliceOutcome::Fallback;
-                }
+                None => return SpliceOutcome::Fallback,
             },
         };
 
@@ -460,7 +454,7 @@ impl TextSystem {
         drop(shared_blank);
         let (old_mid_shaped_bytes, old_mid_shaped_count, new_mid_shaped_bytes, new_mid_shaped_count, mid_has_blank) =
             mid_shaped_cost_delta(old_mid, &new_mid, outside_blank_addr);
-        return_dirty_found(dirty_found);
+        drop(dirty_found);
 
         // Attempt single-owner ownership transfer of `prev` so `paragraphs` splices in place.
         let owned_pl = if let (Some(prev_key), Some(p_rc)) = (take_owned_key, prev.as_ref()) {
@@ -522,7 +516,7 @@ impl TextSystem {
             paragraphs.extend_from_slice(&ps[tail_start..]);
             (paragraphs, tail_count, prev_ref.lazy.clone())
         };
-        return_dirty_paragraphs(new_mid);
+        drop(new_mid);
 
         let mut any_tail_rebroken = false;
         let (next_shifts, total_height) = if tail_count == 0 {
