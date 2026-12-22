@@ -330,13 +330,7 @@ impl PaintBuildColdCoreExt for RuntimeCore {
         snap_disabled: bool,
         s: f32,
     ) -> [f32; 4] {
-        let n = self.tree.node(node_idx);
-        let Some(v) = std::iter::successors(n.parent().filter(|_| n.above.is_none()), |&p| {
-            self.tree.node(p)
-                .parent()
-                .filter(|_| self.tree.node(p).above.is_none())
-        })
-        .find(|&p| self.tree.node(p).scroll.is_some()) else {
+        let Some(v) = clip_in_scroll_viewport(&self.tree, node_idx) else {
             return mask;
         };
         let [dx, dy, dw, dh] = self
@@ -348,12 +342,22 @@ impl PaintBuildColdCoreExt for RuntimeCore {
                 || self.paint.drawn[v],
                 |&(b, _)| [b[0], b[1], b[2] - b[0], b[3] - b[1]],
             );
-        let vr = if snap_disabled || self.tree.node(v).vis_flags.no_pixel_snap() {
+        let mut vr = if snap_disabled || self.tree.node(v).vis_flags.no_pixel_snap() {
             [dx * s, dy * s, (dx + dw) * s, (dy + dh) * s]
         } else {
             let snap_px = |pt: f32| grid(pt, s) * s;
             [snap_px(dx), snap_px(dy), snap_px(dx + dw), snap_px(dy + dh)]
         };
+        if self.paint.spatial.has_open() {
+            let (cur_sid, vp_sid) = (self.paint.spatial.cur_sid_of(node_idx), self.paint.spatial.cur_sid_of(v));
+            if cur_sid != vp_sid
+                && self.paint.spatial.entries.get(usize::from(cur_sid)).is_some_and(|e| e.is_scroll() && e.node_idx == v && e.parent == vp_sid)
+                && let (Some(cn), Some(pn)) = (self.paint.spatial.nodes.get(usize::from(cur_sid)), self.paint.spatial.nodes.get(usize::from(vp_sid)))
+            {
+                let (rx, ry) = (cn.offset[0] - pn.offset[0], cn.offset[1] - pn.offset[1]);
+                if rx.is_finite() && ry.is_finite() { vr = [vr[0] - rx, vr[1] - ry, vr[2] - rx, vr[3] - ry]; }
+            }
+        }
         let axes = self.tree.node(v).scroll_axes;
         if axes.x() {
             mask[0] = mask[0].max(vr[0]);
@@ -681,6 +685,34 @@ pub(super) fn eval_loop_visibility_and_wake_cold(rt: &mut RuntimeCore, a: &LoopW
 #[cold] #[inline(never)]
 pub(super) fn fold_unpulled_video_cold(signature: u64, surface: &rune_core::hosted_surface::HostedSurface) -> u64 {
     crate::runtime::paint::hooks::fold_unpulled_video(signature, surface)
+}
+
+/// Returns the nearest enclosing scroll viewport ancestor of `node_idx` (stopping at `El::above`).
+#[inline]
+pub(super) fn clip_in_scroll_viewport(tree: &crate::runtime::types::TreeState, node_idx: usize) -> Option<usize> {
+    let n = tree.node(node_idx);
+    std::iter::successors(n.parent().filter(|_| n.above.is_none()), |&p| {
+        tree.node(p).parent().filter(|_| tree.node(p).above.is_none())
+    })
+    .find(|&p| tree.node(p).scroll.is_some())
+}
+
+/// Keeps `El::clip_in_scroll` inside active scroll scope `cur_sid` when its viewport is `cur_sid`'s
+/// own owner or a non-spatial scrollport inside `cur_sid`; marks `cur_sid` when `i` rounds so pure
+/// scroll rebuilds whenever `cur_sid` translates relative to its parent on its scroll axes.
+#[cold] #[inline(never)]
+pub(super) fn allow_clip_in_scroll_cold(rt: &mut RuntimeCore, i: usize, cur_sid: u16) -> bool {
+    let Some(cur) = rt.paint.spatial.entries.get(usize::from(cur_sid)).copied() else { return false; };
+    if !cur.is_scroll() { return false; }
+    let Some(v) = clip_in_scroll_viewport(&rt.tree, i) else { return true; };
+    let vp_sid = rt.paint.spatial.cur_sid_of(v);
+    if vp_sid == cur_sid { return true; }
+    if cur.node_idx != v || cur.parent != vp_sid { return false; }
+    let (Some(cn), Some(pn)) = (rt.paint.spatial.nodes.get(usize::from(cur_sid)), rt.paint.spatial.nodes.get(usize::from(vp_sid))) else { return false; };
+    if !(cn.offset[0] - pn.offset[0]).is_finite() || !(cn.offset[1] - pn.offset[1]).is_finite() { return false; }
+    let n = rt.tree.node(i);
+    if n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some() { rt.paint.spatial.mark_clip_in_scroll(cur_sid); }
+    true
 }
 
 #[cold] #[inline(never)]

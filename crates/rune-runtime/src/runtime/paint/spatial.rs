@@ -264,7 +264,7 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
     #[doc(hidden)] pub prev_had_spatial: bool, #[doc(hidden)] pub live_resize_x: bool,
     #[doc(hidden)] pub needs_retry: bool, #[doc(hidden)] pub retry_count: u8, prev_live_layout_gen: u64,
     #[doc(hidden)] pub pretagged: (u16, Range<usize>),
-    #[doc(hidden)] pub prev_nodes: Vec<SpatialNode>, #[doc(hidden)] pub scroll_bg_safe_mask: [u64; 4],
+    #[doc(hidden)] pub prev_nodes: Vec<SpatialNode>, #[doc(hidden)] pub scroll_bg_safe_mask: [u64; 4], clip_in_scroll_mask: [u64; 4],
     #[doc(hidden)] pub prev_vp_size: Option<(u32, u32)>, #[doc(hidden)] pub last_damage_gen: u64,
     #[doc(hidden)] pub damage_hints: Option<FrameDamageHints>,
     #[doc(hidden)] pub pure_scroll_stamp: Option<SpatialPureScrollStamp>,
@@ -311,6 +311,10 @@ impl SpatialTree {
     #[inline(always)] #[doc(hidden)] pub fn is_spilled(&self, id: NodeId) -> bool { self.spilled_nodes.iter().any(|s| s.id == id && s.ttl > 0) }
     #[inline(always)] #[doc(hidden)] pub fn content_hash(&self) -> u64 { if self.nodes.len() > 1 { self.content_hash } else { 0 } }
     #[inline(always)] #[doc(hidden)] pub fn has_soft_fade(&self, sid: u16) -> bool { self.entries.get(usize::from(sid)).is_some_and(|e| e.has_soft_fade) }
+    #[inline(always)] #[doc(hidden)] pub fn mark_clip_in_scroll(&mut self, sid: u16) { let s = usize::from(sid); if s < MAX_SPATIAL_NODES { self.clip_in_scroll_mask[s / 64] |= 1u64 << (s % 64); } }
+    #[inline(always)] #[doc(hidden)] pub fn has_clip_in_scroll(&self, sid: u16) -> bool { let s = usize::from(sid); s < MAX_SPATIAL_NODES && ((self.clip_in_scroll_mask[s / 64] >> (s % 64)) & 1) != 0 }
+    #[inline] #[doc(hidden)] pub fn soft_fade_edge_mask(&self, mut sid: u16) -> u8 { let mut m = 0u8; while sid != 0 { let Some(e) = self.entries.get(usize::from(sid)) else { break; }; if e.is_scroll() { m |= fade_edge_mask(e.fade.0) | fade_edge_mask(e.outer_fade.0) | if e.has_edge_fade { u8::from(e.scroll_axes[0]) * 5 | u8::from(e.scroll_axes[1]) * 10 } else { 0 }; } if e.parent >= sid { break; } sid = e.parent; } m }
+    #[inline] #[doc(hidden)] pub fn can_chain_soft_fade(&self, parent_sid: u16, own_mask: u8, has_round: bool) -> bool { let Some(p) = self.entries.get(usize::from(parent_sid)) else { return false; }; let next = if parent_sid == 0 { 1 } else if p.has_potential_fade || has_round { p.max_chain_depth.saturating_add(1) } else { p.max_chain_depth }; next <= MAX_FADE_CHAIN_DEPTH && (self.soft_fade_edge_mask(parent_sid) & own_mask) == 0 }
     #[inline(always)] #[doc(hidden)] pub fn prev_sid_of(&self, o: usize) -> u16 { self.prev_node_sid.get(o).copied().unwrap_or(0) }
     #[inline(always)] #[doc(hidden)] pub fn cur_sid_of(&self, i: usize) -> u16 { self.cur_node_sid.get(i).copied().unwrap_or(0) }
     /// Whether spatial scope topology, flattened offsets/clips, or per-node `spatial_id`
@@ -343,22 +347,25 @@ impl SpatialTree {
     /// Returns `(node_offset, win_clip, fade, win_fade_origin)` when active scope `sid` owns or
     /// inherits a non-zero soft fade (walking through sticky/nested ancestors).
     #[inline] #[doc(hidden)] pub fn active_fade_window(&self, sid: u16) -> Option<([f32; 2], [f32; 4], [f32; 4], [f32; 4])> {
-        let s_idx = usize::from(sid);
+        let (s_idx, mut chain, mut n) = (usize::from(sid), [0u16; MAX_FADE_CHAIN_DEPTH as usize], 0usize);
         let cur_node = self.nodes.get(s_idx)?;
-        let mut cur = s_idx;
-        let mut win_clip = cur_node.clip;
+        let (mut cur, mut win_clip) = (s_idx, cur_node.clip);
         while cur != 0 {
             let e = self.entries.get(cur)?;
             win_clip = intersect(win_clip, self.nodes.get(cur)?.clip);
-            if e.is_scroll() && has_nonzero_fade(e.fade.0) {
-                let p_off = self.nodes.get(usize::from(e.parent)).map_or([0.0; 2], |p| p.offset);
-                return Some((cur_node.offset, win_clip, e.fade.0, translate_clip(e.fade.1, p_off)));
-            }
+            if e.is_scroll() && has_nonzero_fade(e.fade.0) && n < chain.len() { chain[n] = cur as u16; n += 1; }
             let next = usize::from(e.parent);
             if next >= cur { break; }
             cur = next;
         }
-        None
+        if n == 0 { return None; }
+        let first = self.entries[usize::from(chain[n - 1])];
+        let (mut fade, mut origin) = (first.fade.0, translate_clip(first.fade.1, self.nodes.get(usize::from(first.parent)).map_or([0.0; 2], |p| p.offset)));
+        for &idx in chain[..n - 1].iter().rev() {
+            let e = self.entries[usize::from(idx)];
+            super::soft_edges::inherit_fade(&mut fade, &mut origin, win_clip, translate_clip(e.fade.1, self.nodes.get(usize::from(e.parent)).map_or([0.0; 2], |p| p.offset)), e.fade.0);
+        }
+        Some((cur_node.offset, win_clip, fade, origin))
     }
     #[inline] #[doc(hidden)] pub fn scroll_scope_owned_by(&self, i: usize) -> u16 {
         self.entries.iter().enumerate().skip(1).find_map(|(sid, e)| (e.is_scroll() && e.node_idx == i).then_some(sid as u16)).unwrap_or(0)
@@ -471,7 +478,7 @@ impl SpatialTree {
         self.clear_draw_chunks(false);
         self.prev_draw_chunks_stamp = prev_chunks_stamp;
         (self.frame_vp, self.frame_enabled, self.needs_retry, self.pure_scroll_stamp, self.content_hash, self.has_non_identity) = (vp, allow, false, None, 0, false);
-        self.pretagged = (0, 0..0);
+        self.pretagged = (0, 0..0); self.clip_in_scroll_mask = [0; 4];
     }
 
     /// Records scrollport `id` as spilled (doubling its cooldown on immediate re-spill after a
@@ -639,7 +646,12 @@ impl SpatialTree {
                 vw[0] - off[0] < pop[0] || vw[1] - off[1] < pop[1]
                     || vw[2] - off[0] > pop[2] || vw[3] - off[1] > pop[3]
             };
-            if shadow_changed || outside {
+            let clip_shifted = self.has_clip_in_scroll(sid as u16) && {
+                let pi = usize::from(e.parent).min(sid - 1);
+                let (pp, pc, cp, cc) = (saved[pi].0.offset, self.nodes[pi].offset, saved[sid].0.offset, self.nodes[sid].offset);
+                (e.scroll_axes[0] && (cc[0] - pc[0]).to_bits() != (cp[0] - pp[0]).to_bits()) || (e.scroll_axes[1] && (cc[1] - pc[1]).to_bits() != (cp[1] - pp[1]).to_bits())
+            };
+            if shadow_changed || outside || clip_shifted {
                 for k in 1..=sid {
                     (self.nodes[k], self.offsets_pt[k], self.entries[k].offset_pt) = saved[k];
                 }
@@ -771,9 +783,8 @@ fn eval_sticky(st: &SpatialSticky, p_off_pt: [f64; 2], slots: &[FlattenSlot]) ->
 #[inline(always)] fn bounded_non_empty_cull(c: [f32; 4]) -> bool { c[2] > c[0] && c[3] > c[1] && c.iter().all(|v| v.is_finite() && v.abs() < OPEN_EDGE) }
 /// True when `c` is non-empty, `r` is finite, and `r` lies strictly outside `c` by `> pad` px.
 #[inline(always)] #[doc(hidden)] pub fn rect_disjoint_from_cull(r: [f32; 4], c: [f32; 4], pad: f32) -> bool { c[2] > c[0] && c[3] > c[1] && r.iter().all(|v| v.is_finite()) && (r[2] < c[0] - pad || r[0] > c[2] + pad || r[3] < c[1] - pad || r[1] > c[3] + pad) }
-#[inline(always)] #[doc(hidden)] pub fn has_nonzero_fade(f: [f32; 4]) -> bool {
-    (f[0].to_bits() | f[1].to_bits() | f[2].to_bits() | f[3].to_bits()) != 0
-}
+#[inline(always)] #[doc(hidden)] pub fn has_nonzero_fade(f: [f32; 4]) -> bool { (f[0].to_bits() | f[1].to_bits() | f[2].to_bits() | f[3].to_bits()) != 0 }
+#[inline(always)] #[doc(hidden)] pub fn fade_edge_mask(f: [f32; 4]) -> u8 { u8::from(f[0].to_bits() != 0) | (u8::from(f[1].to_bits() != 0) << 1) | (u8::from(f[2].to_bits() != 0) << 2) | (u8::from(f[3].to_bits() != 0) << 3) }
 
 #[inline(always)] fn snap_offset_px(raw_px: f64, rigid_corr: f32, snap_int: bool) -> f32 {
     let q = quantize_px_f64(raw_px);

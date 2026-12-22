@@ -226,9 +226,19 @@ pub(super) fn compute_scroll_bg_safe_mask(instances: &[Instance], chunks: &[Draw
     for (ci, ch) in chunks.iter().enumerate() {
         let csid = usize::from(ch.spatial_id);
         if csid < len && first_own[csid] == usize::MAX { first_own[csid] = ci; remaining -= 1; }
-        if let Some(e) = entries.get(csid) && (e.is_sticky() || e.is_rigid_translate()) {
-            let parent = usize::from(e.parent);
-            if parent < len && first_own[parent] == usize::MAX { first_own[parent] = ci; remaining -= 1; }
+        if let Some(e) = entries.get(csid) {
+            if e.is_scroll() {
+                let mut anc = usize::from(e.parent);
+                while anc != 0 && anc < len && entries[anc].is_scroll() {
+                    if first_own[anc] == usize::MAX { first_own[anc] = ci; remaining -= 1; }
+                    let next = usize::from(entries[anc].parent);
+                    if next >= anc { break; }
+                    anc = next;
+                }
+            } else if e.is_sticky() || e.is_rigid_translate() {
+                let parent = usize::from(e.parent);
+                if parent < len && first_own[parent] == usize::MAX { first_own[parent] = ci; remaining -= 1; }
+            }
         }
         if remaining == 0 { break; }
     }

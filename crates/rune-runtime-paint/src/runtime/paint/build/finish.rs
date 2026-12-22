@@ -254,9 +254,12 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 Some(crate::el::PaintContain::Origin(o)) => Some(o),
                 _ => None,
             };
-            let is_scroll_or_growth = n.scroll.is_some() || n.scroll_axes.x() || n.growth.is_some();
-            let needs_cold_setup = origin_contain.is_some() || is_scroll_or_growth || open_cache;
-            if self.paint.spatial.has_open() && (!layers.is_empty() || ((spatial::has_nonzero_fade(fade) || spatial::has_nonzero_fade(own_child_fade)) && self.paint.spatial.has_soft_fade(self.paint.spatial.cur_sid()))) { self.spill_active_spatial(); }
+            let is_scroll = n.scroll.is_some() || n.scroll_axes.x();
+            let needs_cold_setup = origin_contain.is_some() || is_scroll || n.growth.is_some() || open_cache;
+            let nested_fade = self.paint.spatial.has_open()
+                && (spatial::has_nonzero_fade(fade) || spatial::has_nonzero_fade(own_child_fade))
+                && self.paint.spatial.has_soft_fade(self.paint.spatial.cur_sid());
+            if self.paint.spatial.has_open() && (!layers.is_empty() || (nested_fade && (!is_scroll || !self.paint.spatial.frame_enabled))) { self.spill_active_spatial(); }
             let pre_offset = (dx, dy, next_rigid);
             let mut next_cold_opt = if needs_cold_setup {
                 Some(self.setup_node_inh_cold(
@@ -267,7 +270,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 None
             };
             let mut opened_spatial = self.paint.spatial.is_owner_of_top(i);
-            if self.paint.spatial.frame_enabled && (self.tree.node(i).scroll.is_some() || self.tree.node(i).scroll_axes.x()) {
+            if self.paint.spatial.frame_enabled && is_scroll {
                 let vp_bot = if self.paint.spatial.active_rigid_sid().is_some() { self.scene.presented(self.tree.node(i).id).map_or_else(|| p.rect.edges()[3], |pr| pr.rect.edges()[3]) } else { p.rect.edges()[3] };
                 let did_open = self.try_open_scroll_spatial_scope(super::spatial_scope::SpatialScrollArgs {
                     i, s, r, presented_bottom_pt: vp_bot, sc, anchor, anchor_to, turn_index, snap_off,
@@ -278,6 +281,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                     fade_origin: &mut fade_origin, hit_fade: &mut hit_fade, hit_origin: &mut hit_origin,
                     rounded: &mut rounded, outer_fade,
                 });
+                if !did_open && nested_fade && self.paint.spatial.has_open() { self.spill_active_spatial(); }
                 if !did_open && self.paint.spatial.active_rigid_sid().is_some() { self.paint.spatial.mark_active_rigid_spilled(); self.disable_keep_for_spatial_retry(); }
                 opened_spatial |= did_open;
             }

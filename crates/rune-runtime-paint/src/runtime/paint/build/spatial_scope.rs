@@ -226,9 +226,9 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         if cur_sid == 0 || self.paint.spatial.needs_retry { return; }
         let n = self.tree.node(i);
         let cur_rigid = self.paint.spatial.current_is_rigid_translate();
-        let bad_contain = n.vis.cold.get().is_some_and(|c| c.clip_in_scroll || match c.paint_contain { Some(crate::el::PaintContain::Origin(_)) => true, Some(crate::el::PaintContain::SelfOrigin) => !cur_rigid, None => false });
+        let (bad_contain, clip_in_scroll) = n.vis.cold.get().map_or((false, false), |c| (match c.paint_contain { Some(crate::el::PaintContain::Origin(_)) => true, Some(crate::el::PaintContain::SelfOrigin) => !cur_rigid, None => false }, c.clip_in_scroll));
         let unsupported = blocked || n.above.is_some() || n.vis.has_surface() || n.vis.backdrop_blur > 0.0 || n.vis.effect.is_some() || bad_contain;
-        if unsupported { self.spill_active_spatial(); return; }
+        if unsupported || (clip_in_scroll && !super::cold::allow_clip_in_scroll_cold(self, i, cur_sid)) { self.spill_active_spatial(); return; }
         if rigid::node_spills_active_rigid(self, i) { self.paint.spatial.mark_active_rigid_spilled(); self.disable_keep_for_spatial_retry(); return; }
         self.paint.spatial.record_node_sid(i, self.tree.nodes.len(), cur_sid);
         let len = self.instances.len();
@@ -257,7 +257,8 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let id = n.id;
         let has_edge_fade = n.scroll_edges.fade > 0.0;
         let own_soft = has_nonzero_fade(*a.fade) || has_edge_fade;
-        if parent_sid != 0 && self.paint.spatial.has_soft_fade(parent_sid) && own_soft {
+        let own_mask = spatial::fade_edge_mask(*a.fade) | if has_edge_fade { u8::from(n.scroll_axes.x()) * 5 | u8::from(n.scroll.is_some() && n.scroll_axes.y()) * 10 } else { 0 };
+        if parent_sid != 0 && self.paint.spatial.has_soft_fade(parent_sid) && own_soft && !self.paint.spatial.can_chain_soft_fade(parent_sid, own_mask, a.rounded.is_some()) {
             self.spill_active_spatial();
             return false;
         }
