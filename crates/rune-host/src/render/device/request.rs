@@ -77,7 +77,7 @@ impl Gpu {
             Err(DisplayDeviceError::NoHardwareAdapter(msg)) => {
                 Err(DisplayDeviceError::NoHardwareAdapter(msg))
             }
-            Err(DisplayDeviceError::Failed(error)) if can_switch_backend => {
+            Err(DisplayDeviceError::NoAdapter(error) | DisplayDeviceError::Failed(error)) if can_switch_backend => {
                 Self::try_picked_once(
                     switch_backend(&error),
                     None,
@@ -143,7 +143,7 @@ impl Gpu {
             )
         };
         if report_pick_failure
-            && let Err(DisplayDeviceError::Failed(error)) = &result
+            && let Err(DisplayDeviceError::NoAdapter(error) | DisplayDeviceError::Failed(error)) = &result
         {
             crate::gpu::pick::report_failure(error);
         }
@@ -176,12 +176,13 @@ impl Gpu {
         #[cfg(feature = "native-surface")] crate::native_surface::release_removed_device();
         let pick = match Self::pick_quiet_with_linux_gl_locked(&mut instance, surface, presented, hardware_only, app_choice) {
             Ok(pick) => pick,
-            Err(crate::gpu::pick::PickError::NoHardwareAdapter(msg)) => {
-                return Err(DisplayDeviceError::NoHardwareAdapter(msg));
-            }
-            Err(crate::gpu::pick::PickError::Unavailable(error)) => {
-                *report_pick_failure = true;
-                return Err(DisplayDeviceError::Failed(error));
+            Err(err) => {
+                if !matches!(err, crate::gpu::pick::PickError::NoHardwareAdapter(_)) {
+                    *report_pick_failure = true;
+                }
+                // On Windows, `dxgi::pick` also reports transient hardware probe errors
+                // (such as `E_OUTOFMEMORY` and `DXGI_ERROR_DEVICE_REMOVED`) as `Unavailable`.
+                return Err(Self::classify_pick_error(err, cfg!(target_os = "windows")));
             }
         };
         let policy = pick.policy();
@@ -297,6 +298,29 @@ impl Gpu {
     /// Drops software and NVIDIA Kepler `NVK` fallback candidates during hardware-only automatic
     /// selection (`hardware_only && policy == Policy::Automatic`), returning `true` if any were
     /// removed so callers can report `NoHardwareAdapter` instead of `Failed`.
+    /// Maps a [`crate::gpu::pick::PickError`] into [`DisplayDeviceError`], keeping transient probe
+    /// failures (and Windows DXGI `Unavailable` when `treat_unavailable_as_failed` is true) on
+    /// `Failed` so handover continues retrying instead of settling permanently.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub fn classify_pick_error(
+        err: crate::gpu::pick::PickError,
+        treat_unavailable_as_failed: bool,
+    ) -> DisplayDeviceError {
+        match err {
+            crate::gpu::pick::PickError::NoHardwareAdapter(msg) => {
+                DisplayDeviceError::NoHardwareAdapter(msg)
+            }
+            crate::gpu::pick::PickError::ProbeFailed(error) => DisplayDeviceError::Failed(error),
+            crate::gpu::pick::PickError::Unavailable(error) => {
+                if treat_unavailable_as_failed {
+                    DisplayDeviceError::Failed(error)
+                } else {
+                    DisplayDeviceError::NoAdapter(error)
+                }
+            }
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn filter_hardware_only_fallbacks<T>(
         ordered: &mut Vec<usize>,
@@ -491,7 +515,9 @@ impl Gpu {
         )
         .map_err(|err| match err {
             PickError::NoHardwareAdapter(msg) => SurfaceSetupFailure::NoHardwareAdapter(msg),
-            PickError::Unavailable(message) => SurfaceSetupError { kind: crate::gpu::fallback::Failure::DeviceCreate, message }.into(),
+            PickError::Unavailable(message) | PickError::ProbeFailed(message) => {
+                SurfaceSetupError { kind: crate::gpu::fallback::Failure::DeviceCreate, message }.into()
+            }
         })?;
         let policy = policy_override.unwrap_or_else(|| pick.policy());
         let compositor = pick.compositor().map(str::to_owned);

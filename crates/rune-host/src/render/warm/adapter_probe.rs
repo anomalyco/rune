@@ -29,6 +29,8 @@ use crate::render::device::DisplayDeviceError;
     /// Linux pre-display warm-up deferred software/missing Vulkan until `EventLoop::run_app`
     /// registers the display handle (does not latch a `Terminal` owner).
     DeferredPreDisplay,
+    /// No qualifying GPU adapter was available (missing drivers or zero matching adapters).
+    NoAdapter(String),
     /// Genuine initialization failure.
     Failed(String),
 }
@@ -46,6 +48,13 @@ use crate::render::device::DisplayDeviceError;
                 DisplayDeviceDecision::NoHardwareAdapter
             } else {
                 DisplayDeviceDecision::DeferredPreDisplay
+            }
+        }
+        Err(DisplayDeviceError::NoAdapter(err)) => {
+            if linux_pre_display_gl_deferred {
+                DisplayDeviceDecision::DeferredPreDisplay
+            } else {
+                DisplayDeviceDecision::NoAdapter(err)
             }
         }
         Err(DisplayDeviceError::Failed(err)) => {

@@ -213,7 +213,10 @@ fn warm_unix_gpu_cache() -> Result<(), String> {
     ) {
         Ok(gpu) => gpu,
         Err(super::device::DisplayDeviceError::NoHardwareAdapter(_)) => return Ok(()),
-        Err(super::device::DisplayDeviceError::Failed(err)) => return Err(err),
+        Err(
+            super::device::DisplayDeviceError::NoAdapter(err)
+            | super::device::DisplayDeviceError::Failed(err),
+        ) => return Err(err),
     };
     let mut renderer = Renderer::try_new(&gpu.device, super::prewarm::warm_format(gpu.backend()))?;
     renderer.attach_gpu(&gpu);

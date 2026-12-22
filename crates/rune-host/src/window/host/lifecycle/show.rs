@@ -464,21 +464,22 @@ impl Host {
         let now = crate::time::now();
         let minimized = self.win.as_ref().is_some_and(Win::minimized);
         let backing_off = self.win.as_ref().is_some_and(|w| w.backing_off(now));
-        match decide_url_callback_delivery(
+        let delivery = decide_url_callback_delivery(
             self.life.finished(),
             self.gpu_loss_failed(),
             self.life.shown(),
             self.life.covered(),
             minimized,
             backing_off,
-        ) {
+        );
+        match delivery {
             UrlCallbackDelivery::Skip => {}
             UrlCallbackDelivery::Hidden => {
                 if let Some(el) = event_loop {
                     self.hidden_input(el);
                 }
             }
-            UrlCallbackDelivery::CoveredFrame => {
+            UrlCallbackDelivery::CoveredFrame | UrlCallbackDelivery::BackoffWake => {
                 std::thread_local! {
                     static DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
                 }
@@ -487,7 +488,14 @@ impl Host {
                     return;
                 }
                 DEPTH.set(depth + 1);
-                self.covered_frame();
+                if delivery == UrlCallbackDelivery::CoveredFrame {
+                    self.covered_frame();
+                } else {
+                    // Match `any_host/turn.rs`: drain the callback while pacing in `backing_off`
+                    // without clearing `live_visible` or reporting the frame as covered.
+                    self.app.covered_wake();
+                    self.clipboard.flush_core(self.app.rt_mut());
+                }
                 if let Some(el) = event_loop {
                     self.shell(el);
                 }
@@ -690,9 +698,13 @@ impl Host {
     Skip,
     /// Window is hidden: deliver via `hidden_input` without drawing.
     Hidden,
-    /// Window is shown but covered, minimized, or backing off: run `covered_frame` now so the
+    /// Window is shown but covered or minimized: run `covered_frame` now so the
     /// callback never stalls behind a missing `RedrawRequested`.
     CoveredFrame,
+    /// Window is shown, uncovered, and not minimized, but currently backing off: run
+    /// `covered_wake` without clearing `live_visible` so the callback executes promptly while
+    /// animations and loops stay live.
+    BackoffWake,
     /// Window is shown and drawable: request a redraw and arm a stall-bounded wake so a Wayland
     /// surface that became physically covered without an occlusion event still runs `covered_wake`.
     RedrawWithStallFallback,
@@ -714,8 +726,10 @@ impl Host {
         UrlCallbackDelivery::Skip
     } else if !shown {
         UrlCallbackDelivery::Hidden
-    } else if covered || minimized || backing_off {
+    } else if covered || minimized {
         UrlCallbackDelivery::CoveredFrame
+    } else if backing_off {
+        UrlCallbackDelivery::BackoffWake
     } else {
         UrlCallbackDelivery::RedrawWithStallFallback
     }
