@@ -7,8 +7,9 @@ use std::rc::Rc;
 use rune_core::rest_hooks::run_thread_rest_hooks;
 
 use super::zst_cache::{
-    MAX_CACHE_LEN, MRU_LEN, PressStateOnly, PressTryTx, PressTx, all_slot_stats, cached_press,
-    clear_caches, layout_tx_cache_stats, press_cache_stats, with_press_cache_borrowed,
+    MAX_CACHE_LEN, MRU_LEN, PressStateOnly, PressTryTx, PressTx, all_slot_stats, cached_layout_tx,
+    cached_press, clear_caches, layout_tx_cache_stats, press_cache_stats,
+    with_press_cache_borrowed,
 };
 use crate::el::{LayoutTxFn, PressFn};
 use crate::states::{States, downcast};
@@ -128,13 +129,16 @@ fn non_capturing_handlers_share_rc_identity_and_capturing_do_not() {
     let tt2 = make_tx_try_new();
     assert!(tt1.ptr_eq(&tt2));
 
-    // Within MRU_LEN entries the overflow map remains completely unallocated.
+    // Within MRU_LEN total entries the shared overflow map remains completely unallocated.
     assert_eq!(press_cache_stats(), (MRU_LEN, 0));
 
     let d1 = make_drawn_layout_tx();
     let d2 = make_drawn_layout_tx();
     assert!(Rc::ptr_eq(drawn_of(&d1), drawn_of(&d2)));
-    assert_eq!(layout_tx_cache_stats(), (1, 0));
+    // The 5th distinct entry spills one MRU item into the single shared overflow map.
+    assert_eq!(layout_tx_cache_stats().0, 1);
+    assert!(layout_tx_cache_stats().1 > 0);
+    assert_eq!(layout_tx_cache_stats().1, press_cache_stats().1);
 
     // Function items are zero-sized with distinct types and cache cleanly.
     let fi1 = el().on_press(shared_state_only_item);
@@ -292,10 +296,17 @@ fn cache_enforces_cap_and_promotes_overflow_entries() {
         .collect();
     assert_eq!(addrs.len(), MAX_CACHE_LEN);
 
-    // Once full, additional distinct keys fall back to fresh allocations without evicting.
+    // Once full, additional distinct keys of the same handler type fall back without evicting.
     let e1 = probe::<Extra>();
     let e2 = probe::<Extra>();
     assert!(!Rc::ptr_eq(&e1, &e2));
+    assert_eq!(press_cache_stats().0, MAX_CACHE_LEN);
+
+    // Filling `PressFn` to `MAX_CACHE_LEN` must not starve other handler types in the shared cache.
+    let d1 = make_drawn_layout_tx();
+    let d2 = make_drawn_layout_tx();
+    assert!(Rc::ptr_eq(drawn_of(&d1), drawn_of(&d2)));
+    assert_eq!(layout_tx_cache_stats().0, 1);
     assert_eq!(press_cache_stats().0, MAX_CACHE_LEN);
 
     // Re-probing all 256 keys (including overflow-to-MRU promotions) still hits every entry.
@@ -308,6 +319,7 @@ fn cache_enforces_cap_and_promotes_overflow_entries() {
 
     run_thread_rest_hooks();
     assert_eq!(press_cache_stats(), (0, 0));
+    assert_eq!(layout_tx_cache_stats(), (0, 0));
 }
 
 #[test]
@@ -784,8 +796,106 @@ fn extended_handlers_and_setters_share_rc_bypass_capturing_and_drain_on_rest() {
     fn a_edit(_: StateAccess<'_>) -> Option<&mut TextEdit> { None }
     let _ = (make_drawn_layout_tx(), EditLens::from_erased_opt(a_edit));
 
-    // rest() drains all 45 caches (including overflow capacity) back to (0, 0)
+    // rest() drains all 45 handler types (including shared overflow capacity) back to (0, 0)
     assert!(all_slot_stats().iter().all(|&(len, _)| len > 0));
     run_thread_rest_hooks();
     assert!(all_slot_stats().iter().all(|&s| s == (0, 0)));
+}
+
+#[test]
+fn shared_cache_keeps_same_tag_state_fn_disjoint_across_handler_types() {
+    struct SharedTag;
+
+    clear_caches();
+    let p1 = cached_press::<SharedTag, App, _>((), |()| -> PressFn {
+        Rc::new(|_: States<'_>, _: &mut Tx| {})
+    });
+    let l1 = cached_layout_tx::<SharedTag, App, _>((), |()| -> LayoutTxFn {
+        Rc::new(|_: States<'_>, _: [f32; 4], _: &mut Tx| {})
+    });
+    let p2 = cached_press::<SharedTag, App, _>((), |()| -> PressFn {
+        panic!("PressFn entry should hit cache")
+    });
+    let l2 = cached_layout_tx::<SharedTag, App, _>((), |()| -> LayoutTxFn {
+        panic!("LayoutTxFn entry should hit cache")
+    });
+    assert!(Rc::ptr_eq(&p1, &p2));
+    assert!(Rc::ptr_eq(&l1, &l2));
+    assert_eq!(press_cache_stats().0, 1);
+    assert_eq!(layout_tx_cache_stats().0, 1);
+    clear_caches();
+}
+
+#[test]
+fn shared_cache_init_reentrancy_contention_and_outer_drop() {
+    struct Outer;
+    struct Inner;
+    struct ClearDrop;
+
+    clear_caches();
+    let mut entered = false;
+    let mut inner_same = false;
+    let mut inner_rc: Option<PressFn> = None;
+    let outer_rc = cached_press::<Outer, App, _>((), |()| -> PressFn {
+        entered = true;
+        // Another handler type populates and hits while `Outer` is constructing.
+        let layout = cached_layout_tx::<Inner, App, _>((), |()| -> LayoutTxFn {
+            Rc::new(|_: States<'_>, _: [f32; 4], _: &mut Tx| {})
+        });
+        let layout_hit = cached_layout_tx::<Inner, App, _>((), |()| -> LayoutTxFn {
+            panic!("inner LayoutTxFn entry should hit cache")
+        });
+        assert!(Rc::ptr_eq(&layout, &layout_hit));
+        // Same-key re-entry wins the cache slot without panicking or double-counting.
+        let first = cached_press::<Outer, App, _>((), |()| -> PressFn {
+            inner_same = true;
+            Rc::new(|_: States<'_>, _: &mut Tx| {})
+        });
+        inner_rc = Some(first);
+        Rc::new(|_: States<'_>, _: &mut Tx| {})
+    });
+    assert!(entered);
+    assert!(inner_same);
+    let first = inner_rc.expect("inner init ran");
+    assert!(!Rc::ptr_eq(&outer_rc, &first));
+    let cached = cached_press::<Outer, App, _>((), |()| -> PressFn {
+        panic!("Outer entry should already be cached")
+    });
+    assert!(Rc::ptr_eq(&cached, &first));
+    assert_eq!(press_cache_stats().0, 1);
+    assert_eq!(layout_tx_cache_stats().0, 1);
+
+    // Holding the single cache borrow falls back across other handler types and ignores clear.
+    let (la, lb) = with_press_cache_borrowed(|| {
+        clear_caches();
+        (make_drawn_layout_tx(), make_drawn_layout_tx())
+    });
+    assert!(!Rc::ptr_eq(drawn_of(&la), drawn_of(&lb)));
+    assert_eq!(press_cache_stats().0, 1);
+    assert_eq!(layout_tx_cache_stats().0, 1);
+
+    // Dropping cached handlers during `clear_caches()` runs strictly outside the `RefCell` borrow.
+    struct ReentrantDrop(Rc<Cell<bool>>, Rc<Cell<bool>>);
+    impl ReentrantDrop {
+        fn touch(&self) {}
+    }
+    impl Drop for ReentrantDrop {
+        fn drop(&mut self) {
+            self.0.set(true);
+            with_press_cache_borrowed(|| self.1.set(true));
+        }
+    }
+    let dropped = Rc::new(Cell::new(false));
+    let unborrowed = Rc::new(Cell::new(false));
+    let guard = ReentrantDrop(Rc::clone(&dropped), Rc::clone(&unborrowed));
+    let guarded = cached_press::<ClearDrop, App, _>((), move |()| -> PressFn {
+        Rc::new(move |_: States<'_>, _: &mut Tx| guard.touch())
+    });
+    drop(guarded);
+    assert!(!dropped.get());
+    clear_caches();
+    assert!(dropped.get());
+    assert!(unborrowed.get());
+    assert_eq!(press_cache_stats(), (0, 0));
+    assert_eq!(layout_tx_cache_stats(), (0, 0));
 }
