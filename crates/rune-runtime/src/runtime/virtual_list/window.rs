@@ -123,7 +123,7 @@ fn extend_for_active_growth_with<'a>(
     let committed_node = |id: &NodeId| {
         node_index
             .get(id)
-            .and_then(|&ri| get_node(ri))
+            .and_then(|ri| get_node(ri))
             .filter(|n| n.id == *id)
             .or_else(|| find_by_id(id))
     };

@@ -545,7 +545,7 @@ impl TreeState {
     #[inline(always)]
     #[doc(hidden)]
     pub fn slot_of_id(&self, id: NodeId) -> Option<NodeSlot> {
-        self.node_index.get(&id).copied()
+        self.node_index.get(&id)
     }
 
     /// Number of currently live nodes (present plus exiting).

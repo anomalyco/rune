@@ -128,12 +128,12 @@ fn assert_full_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &s
             .tree
             .node_index
             .get(ida)
-            .map(|&i| a.tree.node(i).path.as_str());
+            .map(|i| a.tree.node(i).path.as_str());
         let pb = b
             .tree
             .node_index
             .get(idb)
-            .map(|&i| b.tree.node(i).path.as_str());
+            .map(|i| b.tree.node(i).path.as_str());
         assert_eq!(pa, pb, "{label}: hit target path mismatch at {idx}");
         assert_eq!(
             ra.map(f32::to_bits),

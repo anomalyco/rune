@@ -533,7 +533,7 @@ impl RuntimeCore {
             };
             if indexed {
                 for (&id, st) in scrolls {
-                    let Some(&idx) = tree.node_index.get(&id) else { continue };
+                    let Some(idx) = tree.node_index.get(&id) else { continue };
                     if tree.is_present(idx) && tree.node(idx).id == id {
                         consider(idx, st);
                     }

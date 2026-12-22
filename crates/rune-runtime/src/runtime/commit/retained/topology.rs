@@ -95,7 +95,7 @@ impl RuntimeCore {
         let Some(&node_id) = self.tree.path_ids.get(entry.path.as_str()) else {
             return false;
         };
-        let Some(&container_slot) = self.tree.node_index.get(&node_id) else {
+        let Some(container_slot) = self.tree.node_index.get(&node_id) else {
             return false;
         };
         if container_slot == root_slot || !self.tree.is_present(container_slot) {
@@ -175,7 +175,7 @@ impl RuntimeCore {
             self.tree
                 .node_index
                 .get(&id)
-                .is_some_and(|&i| i != container_slot && self.tree.contains_descendant(container_slot, i))
+                .is_some_and(|i| i != container_slot && self.tree.contains_descendant(container_slot, i))
         };
         if !self.scene.store().active().all(|(id, _)| in_body(id)) {
             return false;

@@ -59,7 +59,7 @@ fn key_of_idx<S>(rt: &Runtime<S>, idx: Option<usize>) -> Option<String> {
 }
 
 fn key_of_id<S>(rt: &Runtime<S>, id: rune_motion::NodeId) -> Option<String> {
-    let i = *rt.core().tree.node_index.get(&id)?;
+    let i = rt.core().tree.node_index.get(&id)?;
     key_of_idx(rt, Some(i))
 }
 

@@ -458,7 +458,7 @@ impl VirtualItemsState {
                 continue;
             }
             let container_id = tree.path_ids[path.as_str()];
-            let old_idx = tree.node_index[&container_id];
+            let old_idx = tree.node_index.get(&container_id).expect("node not indexed");
             let mut mounted_items = HashMap::default();
             for cur in tree.children(old_idx).filter(|&c| tree.is_present(c)) {
                 let node = tree.node(cur);

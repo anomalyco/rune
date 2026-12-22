@@ -156,7 +156,7 @@ impl TreeState {
     #[inline]
     #[doc(hidden)]
     pub fn remove_index_if(&mut self, id: NodeId, slot: NodeSlot, undo: &mut CommitUndo) {
-        if self.node_index.get(&id).copied() == Some(slot) {
+        if self.node_index.get(&id) == Some(slot) {
             let prev = self.node_index.remove(&id);
             undo.record_index_op(id, prev);
         }

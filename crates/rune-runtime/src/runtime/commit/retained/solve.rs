@@ -284,7 +284,7 @@ impl Measurement<'_> {
                 for s in self.tree.walk_present_from(plan.container_slot) {
                     let n = self.tree.node(s);
                     debug_assert!(
-                        n.id != NodeId(0) && self.tree.node_index.get(&n.id).copied() == Some(s),
+                        n.id != NodeId(0) && self.tree.node_index.get(&n.id) == Some(s),
                         "retained node_index mismatch at slot {s} (id={:?})",
                         n.id,
                     );

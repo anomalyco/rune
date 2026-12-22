@@ -15,7 +15,7 @@ fn brute_top_hit<S>(rt: &Runtime<S>, x: f32, y: f32) -> Option<usize> {
         if !core.hit_contains(id, r, x, y) {
             return None;
         }
-        let i = *core.tree.node_index.get(&id)?;
+        let i = core.tree.node_index.get(&id)?;
         (!core.subtree_exiting(i) && core.allowed(i)).then_some(i)
     })
 }
@@ -29,7 +29,7 @@ fn brute_top_hover<S>(rt: &Runtime<S>, x: f32, y: f32) -> Option<usize> {
         if !core.hit_contains(id, r, x, y) {
             return None;
         }
-        let i = *core.tree.node_index.get(&id)?;
+        let i = core.tree.node_index.get(&id)?;
         (!core.subtree_exiting(i) && core.allowed(i) && !core.tree.node(i).focus.hover_below)
             .then_some(i)
     })
@@ -614,7 +614,7 @@ fn pick_interactive_via_packed_hits_and_sparse_el_data_match_brute_force() {
                     if !core.hit_contains(id, r, x, y) {
                         return None;
                     }
-                    let i = *core.tree.node_index.get(&id)?;
+                    let i = core.tree.node_index.get(&id)?;
                     (core.paint.drawn.get(i).is_some()
                         && !core.subtree_exiting(i)
                         && core.allowed(i)

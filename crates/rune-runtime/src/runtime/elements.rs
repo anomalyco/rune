@@ -154,7 +154,7 @@ impl RuntimeCore {
     pub fn matched_handovers(&self) -> Vec<MatchedHandover> {
         self.motion.handovers().iter().map(|h| {
             let to_rect = self.tree.node_index.get(&h.to_id)
-                .and_then(|&i| self.paint.drawn.get(i).map(|&d| self.spatial_offset_xywh(i, d)))
+                .and_then(|i| self.paint.drawn.get(i).map(|&d| self.spatial_offset_xywh(i, d)))
                 .unwrap_or(h.start_rect);
             MatchedHandover {
                 from: h.from_path.clone(),

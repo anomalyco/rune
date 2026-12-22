@@ -769,7 +769,7 @@ fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
         let shadow_i = key_idx(&copy, "off-shadow");
         assert_eq!(copy.core().scene.exiting().len(), 1);
         let ex_id = copy.core().scene.exiting()[0];
-        let ex_i = *copy.core().tree.node_index.get(&ex_id).expect("exiting root in node_index");
+        let ex_i = copy.core().tree.node_index.get(&ex_id).expect("exiting root in node_index");
         assert_eq!(copy.core().tree.node(ex_i).parent(), Some(wrap_i));
         assert!(!spans_cover(&skips, wrap_i), "off-wrap with exiting child must not skip: {skips:?}");
         assert!(spans_cover(&skips, clip_i), "off-clip sibling should skip: {skips:?}");
