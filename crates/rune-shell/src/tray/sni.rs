@@ -87,7 +87,7 @@ impl StopSignal {
     #[doc(hidden)] pub model: Shared,
     #[doc(hidden)] pub commands: Option<WakeSender<Command>>,
     #[doc(hidden)] pub stop: Option<Arc<StopSignal>>,
-    #[doc(hidden)] pub done: Option<mpsc::Receiver<()>>,
+    #[doc(hidden)] pub done: Mutex<Option<mpsc::Receiver<()>>>,
     #[doc(hidden)] pub worker: Option<JoinHandle<()>>,
 }
 
@@ -660,7 +660,14 @@ impl Native {
             Ok(Ok(())) => {
                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                 LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((id, Arc::clone(&stop)));
-                Ok(Self { id, model: shared, commands: Some(commands), stop: Some(stop), done: Some(done_rx), worker: Some(worker) })
+                Ok(Self {
+                    id,
+                    model: shared,
+                    commands: Some(commands),
+                    stop: Some(stop),
+                    done: Mutex::new(Some(done_rx)),
+                    worker: Some(worker),
+                })
             }
             Ok(Err(e)) => {
                 worker.join().ok();
@@ -734,9 +741,25 @@ impl Drop for Native {
         self.commands.take();
         // Join cleanly when the worker exits promptly; detach if a callback or socket is stalled
         // so UI teardown never blocks waiting on a remote watcher.
-        let exited = self.done.take().is_some_and(|rx| rx.recv_timeout(SHUTDOWN_JOIN_TIMEOUT).is_ok());
+        let exited = self
+            .done
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .is_some_and(|rx| rx.recv_timeout(SHUTDOWN_JOIN_TIMEOUT).is_ok());
         if exited && let Some(worker) = self.worker.take() {
             worker.join().ok();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Native;
+
+    #[test]
+    fn native_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Native>();
     }
 }
