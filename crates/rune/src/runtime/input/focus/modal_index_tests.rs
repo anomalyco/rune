@@ -331,7 +331,11 @@ fn nested_hidden_exempt_and_portaled_modals_preserve_topmost_and_tab_parity() {
         option_tab: false,
         ring: true,
     };
-    let outer_scoped = rt.core().filtered_tab_order(&outer_ctx);
+    assert!(rt.core().is_active_modal(outer));
+    assert!(!rt.core().modal_member(outer));
+    let (outer_scoped, outer_builds) =
+        count_tab_base_builds(|| rt.core().filtered_tab_order(&outer_ctx));
+    assert_eq!(outer_builds, 0, "active outer modal behind scoped child must stay modal-scoped");
     let outer_expected: Vec<usize> = rt
         .core()
         .tab_order()
@@ -341,6 +345,10 @@ fn nested_hidden_exempt_and_portaled_modals_preserve_topmost_and_tab_parity() {
     assert_eq!(outer_scoped, outer_expected);
     assert_eq!(keys_of(&rt, &outer_scoped), vec!["nested-btn"]);
     assert!(!elem(&rt, "exempt-btn").inert);
+    rt.set_focus(None, false);
+    assert_eq!(rt.core().modal_tab_scope(), Some(outer));
+    send(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("nested-btn"));
 }
 
 #[test]

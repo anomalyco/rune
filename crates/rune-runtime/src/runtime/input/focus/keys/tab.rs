@@ -590,12 +590,29 @@ impl RuntimeCore {
         })
     }
 
+    /// Resolves a `TabFilterCtx::trap_modal_path` to its live or active-modal node index.
+    ///
+    /// An outer modal stays active in `modal_scope.layers` even when a nested modal scoped to it
+    /// removes the outer root from `modal_scope.members` (causing `live` to return `None`), so
+    /// falling back to an active, mounted, visible, non-inert, non-exiting layer keeps Tab trapped
+    /// inside the modal's `own` surface.
+    pub(crate) fn trap_modal_node(&self, path: &str) -> Option<usize> {
+        self.tree.find_path(path, |i| {
+            !self.subtree_exiting(i)
+                && (self.allowed(i)
+                    || (self.is_active_modal(i)
+                        && !self.tree.node(i).hidden()
+                        && !self.tree.node(i).inert()
+                        && !self.subtree_unmounted(i)))
+        })
+    }
+
     /// Tab stops filtered by the active modal trap, key layer, and keyboard navigation policy.
     #[doc(hidden)] pub fn filtered_tab_order(
         &self,
         ctx: &crate::runtime::selectable::caret_browse::TabFilterCtx,
     ) -> Vec<usize> {
-        let trap_modal = ctx.trap_modal_path.as_deref().and_then(|p| self.live(p));
+        let trap_modal = ctx.trap_modal_path.as_deref().and_then(|p| self.trap_modal_node(p));
         let clamp_scope = if let Some(sp) = ctx.clamp_scope_path.as_deref() {
             let Some(scope) = self.clamp_scope_node(sp) else {
                 return Vec::new();
