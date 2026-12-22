@@ -122,6 +122,27 @@ pub(crate) fn keyboard_notification_from_rects(
     }
 }
 
+/// Returns whether `RuneView`'s `-inputView` override should return an empty zero-sized `UIView`
+/// instead of delegating to `[super inputView]`.
+///
+/// Since iOS 26, tapping "›" in an overflowing `UIEditMenuInteraction` reopens the edit menu as a
+/// type-to-select context-menu list that calls `reloadInputViewsWithoutReset` on the first
+/// responder. When non-editable text is selected, `RuneView` itself is first responder; returning
+/// an empty `UIView` suppresses the system software keyboard while it is first responder.
+///
+/// Because `RuneTextInput` and hosted native subviews live under `RuneView` and UIKit walks
+/// `-inputView` up the responder chain, `RuneView` must delegate to `[super inputView]` whenever
+/// it is not itself first responder (or while tearing down), so editable text fields still receive
+/// the system keyboard.
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+#[inline]
+pub(crate) const fn should_use_empty_input_view(
+    view_is_first_responder: bool,
+    view_is_alive: bool,
+) -> bool {
+    view_is_first_responder && view_is_alive
+}
+
 /// Validates an Objective-C `NSValue.objCType` C string as holding a `CGRect` (64-bit `double`
 /// or 32-bit `float` `CGFloat` fields) before reading its bytes.
 #[cfg(test)]

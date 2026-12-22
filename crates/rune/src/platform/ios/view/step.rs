@@ -370,6 +370,7 @@ unsafe fn step_view_inner(view: &AnyObject, cell: &ViewCell, event: Event) -> Pe
         unsafe { accessibility::post_notifications(pending_notifications) };
     }
     if !cell.slot.is_alive() {
+        uiview::clear_empty_input_view(cell);
         return PendingModal::default();
     }
     pending
