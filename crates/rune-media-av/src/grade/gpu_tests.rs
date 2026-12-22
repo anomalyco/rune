@@ -1,10 +1,17 @@
 use super::cpu::{RgbaImageF32, evaluate_chain};
-use super::lut::{Lut3d, LutInterpolation, f16_to_f32, f32_to_f16};
+use super::config::{GradeConfig, GradeError};
+use super::lut::{FNV1A_OFFSET_BASIS, Lut3d, LutInterpolation, f16_to_f32, f32_to_f16, fnv1a_update};
 use super::params::{
     AscCdl, CustomPass, FilmGrain, GradeChain, LutStage, PreviewBlur, PrimaryGrade, WipeComposite,
 };
-use super::config::GradeConfig;
-use super::runner::{GradeInput, GradeOutput, GradeRunner};
+use super::runner::{
+    GradeInput, GradeOutput, GradeRunner, MIN_UNIFORM_SLOTS, align_uniform_stride,
+    plan_uniform_slab_slots,
+};
+use super::shader::{
+    BuiltInPass, PASS_DUAL_WGSL, PASS_EXTERNAL_WGSL, PASS_LUT_WGSL, PASS_SINGLE_WGSL,
+    PipelineCache, PipelineKey, UNIFORM_SIZE_BYTES,
+};
 use crate::native_surface::{
     ByteFrame, ColorInfo, ExternalTextureOptions, Format, NativeSurface, SurfaceImporter,
 };
@@ -504,4 +511,323 @@ fn gpu_single_turn_external_surface_and_rgba8_fallback() {
     let out = readback_f16(&gpu, &dst_t, 8, 8);
     let px = out.pixel(4, 4);
     assert!(px[0] > px[1] && px[1] > px[2], "expected warm slope ordering, got {px:?}");
+}
+fn runtime_fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = FNV1A_OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
+}
+
+#[test]
+fn const_fnv1a_and_builtin_pipeline_keys_match_runtime_hash() {
+    const SINGLE: u64 = fnv1a_update(FNV1A_OFFSET_BASIS, PASS_SINGLE_WGSL.as_bytes());
+    const LUT: u64 = fnv1a_update(FNV1A_OFFSET_BASIS, PASS_LUT_WGSL.as_bytes());
+    const DUAL: u64 = fnv1a_update(FNV1A_OFFSET_BASIS, PASS_DUAL_WGSL.as_bytes());
+    const EXTERNAL: u64 = fnv1a_update(FNV1A_OFFSET_BASIS, PASS_EXTERNAL_WGSL.as_bytes());
+    const EMPTY: u64 = fnv1a_update(FNV1A_OFFSET_BASIS, b"");
+
+    assert_eq!(EMPTY, FNV1A_OFFSET_BASIS);
+    assert_eq!(SINGLE, runtime_fnv1a(PASS_SINGLE_WGSL.as_bytes()));
+    assert_eq!(LUT, runtime_fnv1a(PASS_LUT_WGSL.as_bytes()));
+    assert_eq!(DUAL, runtime_fnv1a(PASS_DUAL_WGSL.as_bytes()));
+    assert_eq!(EXTERNAL, runtime_fnv1a(PASS_EXTERNAL_WGSL.as_bytes()));
+
+    let fmt = rune_gpu::TextureFormat::Rgba16Float;
+    let cases = [
+        (BuiltInPass::Blit, PASS_SINGLE_WGSL, "fs_blit"),
+        (BuiltInPass::Primary, PASS_SINGLE_WGSL, "fs_primary"),
+        (BuiltInPass::Cdl, PASS_SINGLE_WGSL, "fs_cdl"),
+        (BuiltInPass::LutTrilinear, PASS_LUT_WGSL, "fs_lut_trilinear"),
+        (BuiltInPass::LutTetrahedral, PASS_LUT_WGSL, "fs_lut_tetrahedral"),
+        (BuiltInPass::Grain, PASS_SINGLE_WGSL, "fs_grain"),
+        (BuiltInPass::Blur, PASS_SINGLE_WGSL, "fs_blur"),
+        (BuiltInPass::Wipe, PASS_DUAL_WGSL, "fs_wipe"),
+        (BuiltInPass::Ingest, PASS_DUAL_WGSL, "fs_ingest"),
+        (BuiltInPass::External, PASS_EXTERNAL_WGSL, "fs_external"),
+    ];
+    for (pass, wgsl, entry) in cases {
+        let key = PipelineKey::for_builtin(pass, fmt);
+        assert_eq!(key.shader_hash, runtime_fnv1a(wgsl.as_bytes()), "{pass:?} shader_hash");
+        assert_eq!(key.variant_hash, runtime_fnv1a(entry.as_bytes()), "{pass:?} variant_hash");
+    }
+}
+
+#[test]
+fn custom_pass_variant_hash_matches_reference_across_inline_and_heap_counts() {
+    let reference = |defines: &[(String, String)]| -> u64 {
+        let mut sorted: Vec<(&str, &str)> =
+            defines.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        sorted.sort_unstable();
+        let mut h = FNV1A_OFFSET_BASIS;
+        for (k, v) in sorted {
+            h = fnv1a_update(h, k.as_bytes());
+            h = fnv1a_update(h, b"=");
+            h = fnv1a_update(h, v.as_bytes());
+            h = fnv1a_update(h, b";");
+        }
+        h
+    };
+
+    for count in [0usize, 1, 2, 8, 9, 16] {
+        // Include unsorted keys and duplicate keys with both matching and distinct values.
+        let mut defines: Vec<(String, String)> = (0..count)
+            .map(|i| {
+                let key_idx = (i * 5 + 3) % count.max(1);
+                let name = if i % 4 == 2 && count >= 4 {
+                    "DUP_KEY".to_string()
+                } else {
+                    format!("DEF_{key_idx:02}")
+                };
+                let value = format!("{}.0", (i * 7 + 1) % 3);
+                (name, value)
+            })
+            .collect();
+        let mut reversed = defines.clone();
+        reversed.reverse();
+        if count >= 2 {
+            defines.swap(0, count - 1);
+        }
+
+        let mut pass_a = CustomPass::new("fn grade_custom() {}");
+        pass_a.defines = defines.clone();
+        let mut pass_b = CustomPass::new("fn grade_custom() {}")
+            .with_params([[9.0; 4]; 4]);
+        pass_b.defines = reversed;
+
+        let expected = reference(&defines);
+        assert_eq!(pass_a.variant_hash(), expected, "count={count}");
+        assert_eq!(pass_b.variant_hash(), expected, "count={count} reversed");
+    }
+}
+
+#[test]
+fn uniform_slab_stride_and_slot_hysteresis_and_limits() {
+    assert_eq!(UNIFORM_SIZE_BYTES, 80);
+    assert_eq!(MIN_UNIFORM_SLOTS, 4);
+    assert_eq!(align_uniform_stride(0), 80);
+    assert_eq!(align_uniform_stride(1), 80);
+    assert_eq!(align_uniform_stride(4), 80);
+    assert_eq!(align_uniform_stride(16), 80);
+    assert_eq!(align_uniform_stride(32), 96);
+    assert_eq!(align_uniform_stride(64), 128);
+    assert_eq!(align_uniform_stride(128), 128);
+    assert_eq!(align_uniform_stride(256), 256);
+    assert_eq!(align_uniform_stride(512), 512);
+    assert_eq!(
+        align_uniform_stride(u32::MAX),
+        u64::from(u32::MAX).next_multiple_of(rune_gpu::COPY_BUFFER_ALIGNMENT)
+    );
+
+    let max = 1u64 << 28;
+    assert_eq!(plan_uniform_slab_slots(0, 0, 256, max), Ok(None));
+    assert_eq!(plan_uniform_slab_slots(4, 0, 256, max), Ok(None));
+    assert_eq!(plan_uniform_slab_slots(0, 1, 256, max), Ok(Some(4)));
+    assert_eq!(plan_uniform_slab_slots(0, 4, 256, max), Ok(Some(4)));
+    assert_eq!(plan_uniform_slab_slots(4, 1, 256, max), Ok(None));
+    assert_eq!(plan_uniform_slab_slots(4, 4, 256, max), Ok(None));
+    assert_eq!(plan_uniform_slab_slots(4, 5, 256, max), Ok(Some(8)));
+    assert_eq!(plan_uniform_slab_slots(8, 1, 256, max), Ok(None));
+    assert_eq!(plan_uniform_slab_slots(8, 8, 256, max), Ok(None));
+    assert_eq!(plan_uniform_slab_slots(8, 9, 256, max), Ok(Some(16)));
+    assert_eq!(plan_uniform_slab_slots(16, 5, 256, max), Ok(None));
+    assert_eq!(plan_uniform_slab_slots(16, 4, 256, max), Ok(Some(4)));
+    assert_eq!(plan_uniform_slab_slots(16, 1, 256, max), Ok(Some(4)));
+    assert_eq!(plan_uniform_slab_slots(32, 5, 256, max), Ok(Some(8)));
+
+    // Exact-floor fallback when power-of-two rounding exceeds max_buffer_size, and overflow guard.
+    assert_eq!(plan_uniform_slab_slots(0, 3, 256, 768), Ok(Some(3)));
+    assert_eq!(plan_uniform_slab_slots(0, 4, 256, 768), Err(1024));
+    assert_eq!(plan_uniform_slab_slots(0, 5, 256, 1536), Ok(Some(5)));
+    assert_eq!(plan_uniform_slab_slots(0, usize::MAX, 256, u64::MAX), Err(u64::MAX));
+    assert_eq!(plan_uniform_slab_slots(0, 1, 0, max), Err(u64::MAX));
+}
+
+#[test]
+fn gpu_uniform_slab_pack_grow_shrink_clear_and_bind_invalidation() {
+    let Some(gpu) = headless_gpu() else { return };
+    let mut runner = GradeRunner::new(&gpu.device);
+    let min_align = u64::from(gpu.device.limits().min_uniform_buffer_offset_alignment.max(1));
+    let (init_snap, init_steps_cap) = runner.uniform_slab_snapshot();
+    assert_eq!((init_snap.buffer_bytes, init_snap.slot_capacity, init_snap.staging_capacity), (None, 0, 0));
+    assert_eq!(init_steps_cap, 0);
+    assert!(init_snap.stride >= UNIFORM_SIZE_BYTES);
+    assert_eq!(init_snap.stride % min_align, 0);
+    assert_eq!(init_snap.stride % rune_gpu::COPY_BUFFER_ALIGNMENT, 0);
+    let stride = init_snap.stride;
+    let stride_usize = stride as usize;
+
+    // 1. Validate custom defines on direct PipelineCache::get_custom(..., false) and encode precedence.
+    let bad_custom = CustomPass::new("fn grade_custom(a: vec4<f32>, b: vec4<f32>, uv: vec2<f32>, p: array<vec4<f32>, 4>) -> vec4<f32> { return a; }")
+        .with_define("1BAD", "1.0");
+    let mut cache = PipelineCache::new(&gpu.device, 4);
+    assert!(matches!(
+        cache.get_custom(&gpu.device, &bad_custom, rune_gpu::TextureFormat::Rgba16Float, false),
+        Err(GradeError::InvalidCustomShader(_))
+    ));
+    let (_src_t, src_v) = upload_f16_image(&gpu, &RgbaImageF32::solid(4, 4, [0.1, 0.2, 0.05, 1.0]).expect("solid"));
+    let (dst_t, dst_v) = make_f16_target(&gpu, 4, 4);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    let bad_only = GradeChain::new().with_custom(bad_custom.clone());
+    let bad_and_wipe = GradeChain::new().with_custom(bad_custom).with_wipe(WipeComposite::vertical(0.5));
+    let err = runner.encode(
+        &gpu.device,
+        &gpu.queue,
+        &mut enc,
+        GradeInput::Texture2d { view: &src_v, size: [4, 4] },
+        None,
+        &bad_and_wipe,
+        GradeOutput { view: &dst_v, format: rune_gpu::TextureFormat::Rgba16Float, size: [4, 4] },
+    );
+    assert_eq!(err, Err(GradeError::MissingSecondaryInput));
+    let err = runner.encode(
+        &gpu.device,
+        &gpu.queue,
+        &mut enc,
+        GradeInput::Texture2d { view: &src_v, size: [4, 4] },
+        None,
+        &bad_only,
+        GradeOutput { view: &dst_v, format: rune_gpu::TextureFormat::Rgba16Float, size: [4, 4] },
+    );
+    assert!(matches!(err, Err(GradeError::InvalidCustomShader(_))));
+    assert_eq!(runner.uniform_slab_snapshot().0.buffer_bytes, None);
+    drop(enc);
+
+    // 2. Non-commutative 16-pass chain verifies every packed slot binds its own aligned offset.
+    let mut burst_chain = GradeChain::new();
+    for i in 0..16u32 {
+        if i % 2 == 0 {
+            burst_chain.push(super::params::GradeStage::Primary(
+                PrimaryGrade::identity().with_exposure(if i % 4 == 0 { 0.15 } else { -0.1 }),
+            ));
+        } else {
+            let f = (i + 1) as f32 * 0.004;
+            burst_chain.push(super::params::GradeStage::Cdl(
+                AscCdl::identity().with_offset([f, f * 0.5, 0.07 - f]),
+            ));
+        }
+    }
+    let primary_img = RgbaImageF32::solid(4, 4, [0.12, 0.2, 0.08, 1.0]).expect("img");
+    let expected = evaluate_chain(&primary_img, None, &burst_chain).expect("cpu ref");
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    let (_bsrc_t, bsrc_v) = upload_f16_image(&gpu, &primary_img);
+    let report = runner
+        .encode(
+            &gpu.device,
+            &gpu.queue,
+            &mut enc,
+            GradeInput::Texture2d { view: &bsrc_v, size: [4, 4] },
+            None,
+            &burst_chain,
+            GradeOutput { view: &dst_v, format: rune_gpu::TextureFormat::Rgba16Float, size: [4, 4] },
+        )
+        .expect("encode 16-pass burst");
+    assert_eq!(report.passes_executed, 16);
+    gpu.queue.submit([enc.finish()]);
+    let actual = readback_f16(&gpu, &dst_t, 4, 4);
+    assert_images_close(&actual, &expected, 1e-2, "16-pass packed uniform slab");
+
+    let (burst_snap, burst_steps_cap) = runner.uniform_slab_snapshot();
+    assert_eq!(burst_snap.slot_capacity, 16);
+    assert_eq!(burst_snap.buffer_bytes, Some(16 * stride));
+    assert!(burst_snap.staging_capacity >= 16 * stride_usize);
+    assert!(burst_steps_cap >= 16);
+
+    // 3. Steady-state shrink from 16 -> 4 invalidates uniform bind groups while keeping plane views warm.
+    let mut nv12_runner = GradeRunner::for_adapter(&gpu.adapter, &gpu.device);
+    let mut importer = SurfaceImporter::new(&gpu.device);
+    let surface = NativeSurface::new();
+    let (_nv12_dst_t, nv12_dst_v) = make_f16_target(&gpu, 8, 8);
+    surface
+        .push_bytes(
+            ByteFrame {
+                width: 8,
+                height: 8,
+                format: Format::Nv12Video,
+                color: ColorInfo::default(),
+                planes: [vec![126u8; 64], vec![128u8; 32]],
+            },
+            1,
+        )
+        .expect("push nv12");
+    let imported = importer.import(&gpu.queue, &surface).expect("import").expect("frame");
+    let run_nv12 = |r: &mut GradeRunner, chain: &GradeChain| {
+        let mut e = gpu.device.create_command_encoder(&Default::default());
+        r.encode(
+            &gpu.device,
+            &gpu.queue,
+            &mut e,
+            GradeInput::Imported(&imported),
+            None,
+            chain,
+            GradeOutput { view: &nv12_dst_v, format: rune_gpu::TextureFormat::Rgba16Float, size: [8, 8] },
+        )
+        .expect("encode nv12");
+        gpu.queue.submit([e.finish()]);
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
+    };
+    let identity = GradeChain::new();
+    run_nv12(&mut nv12_runner, &identity);
+    run_nv12(&mut nv12_runner, &identity);
+    let warm_stats = nv12_runner.bind_cache_stats();
+    let warm_counts = nv12_runner.bind_cache_counts();
+    let (warm_snap, _) = nv12_runner.uniform_slab_snapshot();
+    assert_eq!(warm_snap.slot_capacity, 4);
+    assert_eq!(warm_snap.staging_len, stride_usize);
+    assert_eq!((warm_counts.plane_views, warm_counts.dual_binds), (1, 1));
+
+    let mut burst_nv12 =
+        GradeChain::new().with_lut(LutStage::new(Arc::new(Lut3d::identity(2).expect("id lut"))));
+    for _ in 0..14 {
+        burst_nv12 = burst_nv12.with_primary(PrimaryGrade::identity().with_exposure(0.05));
+    }
+    run_nv12(&mut nv12_runner, &burst_nv12);
+    let burst_stats = nv12_runner.bind_cache_stats();
+    let burst_counts = nv12_runner.bind_cache_counts();
+    let (nv12_burst_snap, _) = nv12_runner.uniform_slab_snapshot();
+    assert_eq!(nv12_burst_snap.slot_capacity, 16);
+    assert_eq!(nv12_burst_snap.staging_len, 16 * stride_usize);
+    assert_eq!(burst_stats.plane_view_creations, warm_stats.plane_view_creations);
+    assert_eq!(burst_stats.bind_group_creations, warm_stats.bind_group_creations + 16);
+    assert_eq!((burst_counts.single_binds, burst_counts.dual_binds, burst_counts.lut_binds), (14, 1, 1));
+
+    run_nv12(&mut nv12_runner, &identity);
+    let shrink_stats = nv12_runner.bind_cache_stats();
+    let shrink_counts = nv12_runner.bind_cache_counts();
+    let (shrink_snap, shrink_steps_cap) = nv12_runner.uniform_slab_snapshot();
+    assert_eq!(shrink_snap.slot_capacity, 4);
+    assert_eq!(shrink_snap.buffer_bytes, Some(4 * stride));
+    assert_eq!(shrink_snap.staging_len, 4 * stride_usize);
+    assert!(shrink_snap.staging_capacity < nv12_burst_snap.staging_capacity);
+    assert!(shrink_snap.staging_capacity <= 4 * stride_usize);
+    assert_eq!(shrink_stats.plane_view_creations, warm_stats.plane_view_creations);
+    assert_eq!(shrink_stats.bind_group_creations, burst_stats.bind_group_creations + 1);
+    assert_eq!(
+        (shrink_counts.plane_views, shrink_counts.single_binds, shrink_counts.dual_binds, shrink_counts.lut_binds),
+        (1, 0, 1, 0)
+    );
+    assert!(shrink_steps_cap <= 4);
+
+    // Repeated steady-state frame performs zero extra bind-group creations or scratch growth.
+    run_nv12(&mut nv12_runner, &identity);
+    let (steady_snap, steady_steps_cap) = nv12_runner.uniform_slab_snapshot();
+    assert_eq!(steady_snap, shrink_snap);
+    assert_eq!(steady_steps_cap, shrink_steps_cap);
+    assert_eq!(nv12_runner.bind_cache_stats(), shrink_stats);
+
+    // 4. clear_pool releases the uniform slab, CPU staging, scratch steps, and cached bind groups.
+    nv12_runner.clear_pool();
+    let (cleared_snap, cleared_steps_cap) = nv12_runner.uniform_slab_snapshot();
+    let cleared_counts = nv12_runner.bind_cache_counts();
+    assert_eq!(
+        (cleared_snap.buffer_bytes, cleared_snap.slot_capacity, cleared_snap.staging_len, cleared_snap.staging_capacity),
+        (None, 0, 0, 0)
+    );
+    assert_eq!(cleared_steps_cap, 0);
+    assert_eq!(
+        (cleared_counts.plane_views, cleared_counts.single_binds, cleared_counts.dual_binds, cleared_counts.lut_binds),
+        (0, 0, 0, 0)
+    );
 }

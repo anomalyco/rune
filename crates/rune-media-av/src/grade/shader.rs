@@ -10,6 +10,11 @@ use std::num::NonZeroU64;
 
 include!("wgsl_gen.rs.inc");
 
+const PASS_SINGLE_HASH: u64 = fnv1a_update(FNV1A_OFFSET_BASIS, PASS_SINGLE_WGSL.as_bytes());
+const PASS_LUT_HASH: u64 = fnv1a_update(FNV1A_OFFSET_BASIS, PASS_LUT_WGSL.as_bytes());
+const PASS_DUAL_HASH: u64 = fnv1a_update(FNV1A_OFFSET_BASIS, PASS_DUAL_WGSL.as_bytes());
+const PASS_EXTERNAL_HASH: u64 = fnv1a_update(FNV1A_OFFSET_BASIS, PASS_EXTERNAL_WGSL.as_bytes());
+
 /// Default bounded capacity for compiled render pipelines inside [`PipelineCache`].
 pub const DEFAULT_MAX_PIPELINES: usize = 128;
 
@@ -61,14 +66,10 @@ pub struct PipelineKey {
 }
 
 impl PipelineKey {
-    /// Builds the cache key for a built-in grading pass.
+    /// Builds the cache key for a built-in grading pass in `O(1)` from precomputed hashes.
     #[must_use]
     pub fn for_builtin(pass: BuiltInPass, format: rune_gpu::TextureFormat) -> Self {
-        Self {
-            shader_hash: fnv1a_update(FNV1A_OFFSET_BASIS, pass.wgsl().as_bytes()),
-            variant_hash: fnv1a_update(FNV1A_OFFSET_BASIS, pass.entry_point().as_bytes()),
-            format,
-        }
+        Self { shader_hash: pass.shader_hash(), variant_hash: pass.variant_hash(), format }
     }
 
     /// Builds the cache key for a [`CustomPass`], hashing only WGSL source, canonical sorted
@@ -120,12 +121,30 @@ enum LayoutKind {
 }
 
 impl BuiltInPass {
-    const fn wgsl(self) -> &'static str {
+    const fn shader_hash(self) -> u64 {
         match self {
-            Self::Blit | Self::Primary | Self::Cdl | Self::Grain | Self::Blur => PASS_SINGLE_WGSL,
-            Self::LutTrilinear | Self::LutTetrahedral => PASS_LUT_WGSL,
-            Self::Wipe | Self::Ingest => PASS_DUAL_WGSL,
-            Self::External => PASS_EXTERNAL_WGSL,
+            Self::Blit | Self::Primary | Self::Cdl | Self::Grain | Self::Blur => PASS_SINGLE_HASH,
+            Self::LutTrilinear | Self::LutTetrahedral => PASS_LUT_HASH,
+            Self::Wipe | Self::Ingest => PASS_DUAL_HASH,
+            Self::External => PASS_EXTERNAL_HASH,
+        }
+    }
+
+    const fn variant_hash(self) -> u64 {
+        const fn hash(pass: BuiltInPass) -> u64 {
+            fnv1a_update(FNV1A_OFFSET_BASIS, pass.entry_point().as_bytes())
+        }
+        match self {
+            Self::Blit => const { hash(Self::Blit) },
+            Self::Primary => const { hash(Self::Primary) },
+            Self::Cdl => const { hash(Self::Cdl) },
+            Self::LutTrilinear => const { hash(Self::LutTrilinear) },
+            Self::LutTetrahedral => const { hash(Self::LutTetrahedral) },
+            Self::Grain => const { hash(Self::Grain) },
+            Self::Blur => const { hash(Self::Blur) },
+            Self::Wipe => const { hash(Self::Wipe) },
+            Self::Ingest => const { hash(Self::Ingest) },
+            Self::External => const { hash(Self::External) },
         }
     }
 
@@ -404,8 +423,11 @@ impl PipelineCache {
         device: &rune_gpu::Device,
         custom: &CustomPass,
         format: rune_gpu::TextureFormat,
+        defines_validated: bool,
     ) -> Result<rune_gpu::RenderPipeline, GradeError> {
-        validate_custom_defines(&custom.defines)?;
+        if !defines_validated {
+            validate_custom_defines(&custom.defines)?;
+        }
         self.stamp = self.stamp.wrapping_add(1);
         let stamp = self.stamp;
         let key = PipelineKey::for_custom(custom, format);

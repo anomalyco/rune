@@ -5,16 +5,19 @@
 mod binds;
 mod passes;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) use passes::{MIN_UNIFORM_SLOTS, align_uniform_stride, plan_uniform_slab_slots};
+use passes::{PassDst, PassInputs, PassTarget, PreparedPass, UniformSlab, record_fullscreen_pass};
+
 use super::config::{GradeConfig, GradeError};
-use super::params::{
-    AscCdl, CustomPass, FilmGrain, GradeChain, GradeStage, LutStage, PreviewBlur,
-    PrimaryGrade, WipeComposite,
-};
+use super::params::{GradeChain, GradeStage};
 use super::pool::{LutTextureCache, TargetPool, TargetPoolStats};
 use super::shader::{PipelineCache, PipelineCacheStats, validate_custom_defines};
 use crate::native_surface::{
     ExternalSurface, ExternalTextureOptions, ImportedSurface, NativeSurface, SurfaceImporter,
 };
+
+const MIN_STEP_SCRATCH_CAP: usize = 4;
 
 /// Video or texture frame fed into [`GradeRunner::encode`].
 pub enum GradeInput<'a> {
@@ -58,31 +61,30 @@ pub struct GradePassReport {
     pub pipeline_stats: PipelineCacheStats,
 }
 
-enum ScheduledStep {
+#[derive(Clone, Copy)]
+pub(super) enum ScheduledStep {
     IngestPrimary,
-    Primary(PrimaryGrade),
-    Cdl(AscCdl),
-    Lut3d(LutStage),
-    Grain(FilmGrain),
-    BlurH(PreviewBlur),
-    BlurV(PreviewBlur),
-    Wipe(WipeComposite),
-    Custom(CustomPass),
+    Stage(usize),
+    BlurH(usize),
+    BlurV(usize),
 }
 
 /// Stateful per-device GPU grading and compositing pass-chain runner.
 ///
 /// Owns a bounded [`TargetPool`] of `Rgba16Float` (or `Rgba8Unorm` fallback) ping-pong textures,
 /// a uniform-invariant `(shader_hash, variant_hash, format)` pipeline cache, cached 3D LUT GPU
-/// textures, and reusable uniform buffers so steady-state 60 fps playback allocates zero per-frame
-/// GPU buffers or textures and never recompiles pipelines on uniform updates.
+/// textures, and a single stride-aligned uniform slab uploaded once per frame so steady-state
+/// playback allocates zero per-frame GPU buffers or textures and never recompiles pipelines on
+/// uniform updates.
 pub struct GradeRunner {
     config: GradeConfig,
     pool: TargetPool,
     pipelines: PipelineCache,
     sampler_linear: rune_gpu::Sampler,
     sampler_lut: rune_gpu::Sampler,
-    uniform_buffers: Vec<rune_staging::OwnedBuffer>,
+    uniforms: UniformSlab,
+    scheduled_steps: Vec<ScheduledStep>,
+    prepared_passes: Vec<PreparedPass>,
     lut_cache: LutTextureCache,
     bind_cache: binds::BindCache,
 }
@@ -120,7 +122,9 @@ impl GradeRunner {
             pipelines: PipelineCache::new(device, config.max_cached_pipelines),
             sampler_linear: make_sampler("grade linear sampler"),
             sampler_lut: make_sampler("grade 3d lut sampler"),
-            uniform_buffers: Vec::new(),
+            uniforms: UniformSlab::new(device),
+            scheduled_steps: Vec::new(),
+            prepared_passes: Vec::new(),
             lut_cache: LutTextureCache::new(config.max_cached_luts),
             bind_cache: binds::BindCache::new(),
             config,
@@ -158,21 +162,41 @@ impl GradeRunner {
         self.bind_cache.sync_pool_evictions(self.pool.stats().evictions);
     }
 
-    /// Immediately releases all pooled intermediate textures and cached pass bind groups.
+    /// Immediately releases all pooled intermediate textures, the uniform slab, scratch storage,
+    /// and cached pass bind groups.
     pub fn clear_pool(&mut self) {
         self.pool.clear();
+        self.uniforms.clear();
+        self.scheduled_steps = Vec::new();
+        self.prepared_passes = Vec::new();
         self.bind_cache.clear();
         self.bind_cache.sync_pool_evictions(self.pool.stats().evictions);
     }
 
     #[cfg(test)]
-    fn bind_cache_stats(&self) -> binds::BindCacheStats {
+    pub(super) fn bind_cache_stats(&self) -> binds::BindCacheStats {
         self.bind_cache.stats
     }
 
     #[cfg(test)]
-    fn bind_cache_counts(&self) -> binds::BindCacheCounts {
+    pub(super) fn bind_cache_counts(&self) -> binds::BindCacheCounts {
         self.bind_cache.counts()
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn uniform_slab_snapshot(&self) -> (passes::UniformSlabSnapshot, usize) {
+        (self.uniforms.snapshot(), self.scheduled_steps.capacity())
+    }
+
+    fn prepare_uniform_slab(
+        &mut self,
+        device: &rune_gpu::Device,
+        pass_count: usize,
+    ) -> Result<(), GradeError> {
+        if self.uniforms.prepare(device, pass_count)? {
+            self.bind_cache.clear_uniform_binds();
+        }
+        Ok(())
     }
 
     /// Encodes the ordered grading and compositing chain into `encoder` without CPU readback.
@@ -192,7 +216,9 @@ impl GradeRunner {
     ) -> Result<GradePassReport, GradeError> {
         rune_staging::track_encoder(encoder);
         self.bind_cache.begin_frame(self.pool.stats().evictions);
-        let res = self.encode_inner(device, queue, encoder, primary, secondary, chain, output);
+        let res = self.encode_inner(device, queue, encoder, (primary, secondary), chain, output);
+        self.prepared_passes.clear();
+        shrink_scratch(&mut self.prepared_passes, res.as_ref().map_or(0, |(n, _)| *n));
         self.pool.release_all();
         self.bind_cache.end_frame(self.pool.stats().evictions);
         res.map(|(passes_executed, bypassed)| GradePassReport {
@@ -269,94 +295,99 @@ impl GradeRunner {
         Ok(Some((report, submission)))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn encode_inner(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
         encoder: &mut rune_gpu::CommandEncoder,
-        primary: GradeInput<'_>,
-        secondary: Option<GradeInput<'_>>,
+        inputs: (GradeInput<'_>, Option<GradeInput<'_>>),
         chain: &GradeChain,
         output: GradeOutput<'_>,
     ) -> Result<(usize, bool), GradeError> {
+        let (primary, secondary) = inputs;
         let [out_w, out_h] = output.size;
         if out_w == 0 || out_h == 0 {
             return Err(GradeError::ZeroDimensions);
         }
 
-        let needs_secondary = chain.uses_secondary();
-        if needs_secondary && secondary.is_none() {
-            return Err(GradeError::MissingSecondaryInput);
+        let primary_is_plain = primary.is_plain_texture_2d();
+        let mut needs_secondary = false;
+        let mut first_invalid: Option<GradeError> = None;
+        self.scheduled_steps.clear();
+        if !primary_is_plain {
+            self.scheduled_steps.push(ScheduledStep::IngestPrimary);
         }
-
-        for stage in chain.active_stages() {
-            if let GradeStage::Custom(custom) = stage {
-                validate_custom_defines(&custom.defines)?;
+        for (stage_idx, stage) in chain.stages.iter().enumerate() {
+            if stage.is_identity() {
+                continue;
+            }
+            match stage {
+                GradeStage::Primary(_)
+                | GradeStage::Cdl(_)
+                | GradeStage::Lut3d(_)
+                | GradeStage::Grain(_) => {
+                    self.scheduled_steps.push(ScheduledStep::Stage(stage_idx));
+                }
+                GradeStage::Blur(_) => {
+                    self.scheduled_steps.push(ScheduledStep::BlurH(stage_idx));
+                    self.scheduled_steps.push(ScheduledStep::BlurV(stage_idx));
+                }
+                GradeStage::Wipe(_) => {
+                    needs_secondary = true;
+                    self.scheduled_steps.push(ScheduledStep::Stage(stage_idx));
+                }
+                GradeStage::Custom(custom) => {
+                    needs_secondary |= custom.uses_secondary;
+                    if first_invalid.is_none()
+                        && let Err(err) = validate_custom_defines(&custom.defines)
+                    {
+                        first_invalid = Some(err);
+                    }
+                    self.scheduled_steps.push(ScheduledStep::Stage(stage_idx));
+                }
             }
         }
+        if needs_secondary && secondary.is_none() {
+            self.scheduled_steps.clear();
+            shrink_scratch(&mut self.scheduled_steps, 0);
+            return Err(GradeError::MissingSecondaryInput);
+        }
+        if let Some(err) = first_invalid {
+            self.scheduled_steps.clear();
+            shrink_scratch(&mut self.scheduled_steps, 0);
+            return Err(err);
+        }
 
-        if chain.is_identity() {
-            self.encode_input_pass(
+        let total_steps = self.scheduled_steps.len();
+        shrink_scratch(&mut self.scheduled_steps, total_steps);
+        if total_steps <= usize::from(!primary_is_plain) {
+            self.prepare_uniform_slab(device, 1)?;
+            let pass = self.prepare_input_pass(
                 device,
-                queue,
-                encoder,
                 &primary,
                 chain.space,
-                output.view,
-                output.format,
-                0,
+                PassTarget { dst: PassDst::Output, format: output.format, uniform_idx: 0 },
             )?;
+            self.uniforms.flush(queue, 1);
+            record_fullscreen_pass(encoder, pass.label, output.view, &pass.pipeline, &pass.bind);
             return Ok((1, true));
         }
 
-        let mut steps = Vec::with_capacity(chain.total_gpu_passes() + 1);
-        if !primary.is_plain_texture_2d() {
-            steps.push(ScheduledStep::IngestPrimary);
-        }
-        for stage in chain.active_stages() {
-            match stage {
-                GradeStage::Primary(p) => steps.push(ScheduledStep::Primary(*p)),
-                GradeStage::Cdl(c) => steps.push(ScheduledStep::Cdl(*c)),
-                GradeStage::Lut3d(l) => steps.push(ScheduledStep::Lut3d(l.clone())),
-                GradeStage::Grain(g) => steps.push(ScheduledStep::Grain(*g)),
-                GradeStage::Blur(b) => {
-                    steps.push(ScheduledStep::BlurH(*b));
-                    steps.push(ScheduledStep::BlurV(*b));
-                }
-                GradeStage::Wipe(w) => steps.push(ScheduledStep::Wipe(*w)),
-                GradeStage::Custom(c) => steps.push(ScheduledStep::Custom(c.clone())),
-            }
-        }
-
-        let total_steps = steps.len();
         let inter_fmt = self.config.intermediate_format;
-        let mut uniform_idx = 0usize;
+        let needs_sec_ingest =
+            needs_secondary && secondary.as_ref().is_some_and(|sec| !sec.is_plain_texture_2d());
+        let total_passes = total_steps.checked_add(usize::from(needs_sec_ingest)).ok_or(
+            GradeError::PoolBudgetExceeded {
+                required: u64::MAX,
+                budget: self.uniforms.max_buffer_size(),
+            },
+        )?;
 
-        let sec_slot: Option<usize> = if needs_secondary {
-            match secondary.as_ref() {
-                Some(sec) if !sec.is_plain_texture_2d() => {
-                    let slot = self.pool.acquire_one(device, out_w, out_h, inter_fmt)?;
-                    let dst_view = self.pool.view(slot).ok_or(GradeError::ZeroDimensions)?.clone();
-                    self.encode_input_pass(
-                        device,
-                        queue,
-                        encoder,
-                        sec,
-                        chain.space,
-                        &dst_view,
-                        inter_fmt,
-                        uniform_idx,
-                    )?;
-                    uniform_idx += 1;
-                    Some(slot)
-                }
-                _ => None,
-            }
+        let sec_slot: Option<usize> = if needs_sec_ingest {
+            Some(self.pool.acquire_one(device, out_w, out_h, inter_fmt)?)
         } else {
             None
         };
-
         let ping_pong: [Option<usize>; 2] = if total_steps <= 1 {
             [None, None]
         } else if total_steps == 2 {
@@ -366,46 +397,61 @@ impl GradeRunner {
             [Some(a), Some(b)]
         };
 
+        self.prepare_uniform_slab(device, total_passes)?;
+
         let slot_views: [Option<rune_gpu::TextureView>; 2] = [
             ping_pong[0].and_then(|s| self.pool.view(s).cloned()),
             ping_pong[1].and_then(|s| self.pool.view(s).cloned()),
         ];
-        let sec_view_owned: Option<rune_gpu::TextureView> =
-            sec_slot.and_then(|s| self.pool.view(s).cloned());
-        let secondary_view_ref: Option<&rune_gpu::TextureView> = if let Some(v) = sec_view_owned.as_ref()
+        let sec_view_owned: Option<rune_gpu::TextureView> = sec_slot
+            .map(|slot| self.pool.view(slot).cloned().ok_or(GradeError::ZeroDimensions))
+            .transpose()?;
+
+        self.prepared_passes.clear();
+        let mut uniform_idx = 0usize;
+        if let Some(sec) = secondary.as_ref()
+            && sec_view_owned.is_some()
         {
-            Some(v)
-        } else if let Some(GradeInput::Texture2d { view, .. }) = secondary.as_ref() {
-            Some(*view)
-        } else {
-            None
-        };
+            let pass = self.prepare_input_pass(
+                device,
+                sec,
+                chain.space,
+                PassTarget { dst: PassDst::Secondary, format: inter_fmt, uniform_idx },
+            )?;
+            self.prepared_passes.push(pass);
+            uniform_idx += 1;
+        }
+
+        let secondary_view_ref: Option<&rune_gpu::TextureView> =
+            if let Some(v) = sec_view_owned.as_ref() {
+                Some(v)
+            } else if let Some(GradeInput::Texture2d { view, .. }) = secondary.as_ref() {
+                Some(*view)
+            } else {
+                None
+            };
 
         let mut read_ping: Option<usize> = None;
         let mut next_write_ping: usize = 0;
 
-        for (step_idx, step) in steps.iter().enumerate() {
+        for step_idx in 0..total_steps {
+            let step = self.scheduled_steps[step_idx];
             let is_last = step_idx + 1 == total_steps;
             let dst_format = if is_last { output.format } else { inter_fmt };
             let write_ping = next_write_ping;
-            let dst_view: &rune_gpu::TextureView = if is_last {
-                output.view
+            let dst = if is_last {
+                PassDst::Output
             } else {
-                slot_views[write_ping].as_ref().ok_or(GradeError::ZeroDimensions)?
+                if slot_views[write_ping].is_none() {
+                    return Err(GradeError::ZeroDimensions);
+                }
+                PassDst::PingPong(write_ping)
             };
+            let target = PassTarget { dst, format: dst_format, uniform_idx };
 
-            match step {
+            let prepared = match step {
                 ScheduledStep::IngestPrimary => {
-                    self.encode_input_pass(
-                        device,
-                        queue,
-                        encoder,
-                        &primary,
-                        chain.space,
-                        dst_view,
-                        dst_format,
-                        uniform_idx,
-                    )?;
+                    Some(self.prepare_input_pass(device, &primary, chain.space, target)?)
                 }
                 _ => {
                     let src_view: &rune_gpu::TextureView = match read_ping {
@@ -415,22 +461,20 @@ impl GradeRunner {
                             _ => return Err(GradeError::ZeroDimensions),
                         },
                     };
-                    self.encode_stage_step(
-                        device,
-                        queue,
-                        encoder,
+                    self.prepare_stage_step(
+                        (device, queue),
                         step,
-                        src_view,
-                        secondary_view_ref,
-                        dst_view,
-                        dst_format,
-                        output.size,
-                        uniform_idx,
-                    )?;
+                        &chain.stages,
+                        PassInputs { src_view, secondary_view: secondary_view_ref, size: output.size },
+                        target,
+                    )?
                 }
-            }
+            };
 
-            uniform_idx += 1;
+            if let Some(pass) = prepared {
+                self.prepared_passes.push(pass);
+                uniform_idx += 1;
+            }
             if !is_last {
                 read_ping = Some(write_ping);
                 if ping_pong[1].is_some() {
@@ -439,6 +483,32 @@ impl GradeRunner {
             }
         }
 
+        debug_assert_eq!(uniform_idx, total_passes);
+        debug_assert_eq!(self.prepared_passes.len(), uniform_idx);
+        // Upload once after all fallible pass preparation succeeds and before recording the first
+        // render pass so Metal keeps its direct idle-write / spare-storage-swap path.
+        self.uniforms.flush(queue, uniform_idx);
+        for pass in self.prepared_passes.drain(..) {
+            let dst_view = match pass.dst {
+                PassDst::Output => output.view,
+                PassDst::Secondary => {
+                    let Some(v) = sec_view_owned.as_ref() else { continue };
+                    v
+                }
+                PassDst::PingPong(idx) => {
+                    let Some(v) = slot_views.get(idx).and_then(Option::as_ref) else { continue };
+                    v
+                }
+            };
+            record_fullscreen_pass(encoder, pass.label, dst_view, &pass.pipeline, &pass.bind);
+        }
         Ok((uniform_idx, false))
+    }
+}
+
+fn shrink_scratch<T>(buf: &mut Vec<T>, used: usize) {
+    let floor = used.max(MIN_STEP_SCRATCH_CAP);
+    if floor.checked_mul(4).is_some_and(|lim| buf.capacity() >= lim) {
+        buf.shrink_to(floor);
     }
 }

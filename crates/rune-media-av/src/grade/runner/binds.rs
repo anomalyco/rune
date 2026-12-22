@@ -19,8 +19,10 @@
 //!   cache because WebGPU `GPUExternalTexture` handles expire after their synchronous frame turn.
 
 use crate::grade::pool::DEFAULT_MAX_IDLE_FRAMES;
+use crate::grade::shader::UNIFORM_SIZE_BYTES;
 use crate::native_surface::{Format, ImportedSurface, ImportedToken};
 use std::collections::VecDeque;
+use std::num::NonZeroU64;
 use std::ops::Deref;
 
 /// Matches `KEPT_BINDS` in `native_surface::pipeline::frame` so typical 2–8 slot decoder rings
@@ -396,21 +398,41 @@ pub(super) struct BindCache {
     pub(super) stats: BindCacheStats,
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct BindCacheStats {
-    pub(super) plane_view_creations: u64,
-    pub(super) bind_group_creations: u64,
+/// Aligned single-pass uniform slab subrange bound at `@binding(0)`.
+#[derive(Clone, Copy)]
+pub(super) struct UniformBinding<'a> {
+    pub(super) slot: usize,
+    pub(super) buffer: &'a rune_gpu::Buffer,
+    pub(super) offset: u64,
+}
+
+/// Texture, sampler, and cache-key parameters for a cached 3D LUT pass bind group.
+pub(super) struct LutBind<'a> {
+    pub(super) sampler_linear: &'a rune_gpu::Sampler,
+    pub(super) sampler_lut: &'a rune_gpu::Sampler,
+    pub(super) src_view: &'a rune_gpu::TextureView,
+    pub(super) lut_view: &'a rune_gpu::TextureView,
+    pub(super) lut_hash: u64,
+    pub(super) lut_format: rune_gpu::TextureFormat,
+    pub(super) size: [u32; 2],
 }
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct BindCacheCounts {
-    pub(super) plane_views: usize,
-    pub(super) plane_view_bytes: u64,
-    pub(super) dual_binds: usize,
-    pub(super) lut_binds: usize,
-    pub(super) seen_once: usize,
+pub(crate) struct BindCacheStats {
+    pub(crate) plane_view_creations: u64,
+    pub(crate) bind_group_creations: u64,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BindCacheCounts {
+    pub(crate) plane_views: usize,
+    pub(crate) plane_view_bytes: u64,
+    pub(crate) single_binds: usize,
+    pub(crate) dual_binds: usize,
+    pub(crate) lut_binds: usize,
+    pub(crate) seen_once: usize,
 }
 
 impl Default for BindCache {
@@ -453,14 +475,20 @@ impl BindCache {
         self.lut.prune_idle(frame);
     }
 
+    /// Drops every cached pass bind group referencing the uniform slab while keeping cached
+    /// imported plane views and one-shot promotion tokens warm.
+    pub(super) fn clear_uniform_binds(&mut self) {
+        self.single.clear();
+        self.ingest.dual.clear();
+        self.lut.clear();
+    }
+
     /// Drops cached pass bind groups whenever the intermediate target pool evicted a texture so
     /// evicted views are released immediately instead of waiting for idle expiry.
     pub(super) fn sync_pool_evictions(&mut self, pool_evictions: u64) {
         if pool_evictions != self.last_pool_evictions {
             self.last_pool_evictions = pool_evictions;
-            self.single.clear();
-            self.ingest.dual.clear();
-            self.lut.clear();
+            self.clear_uniform_binds();
         }
     }
 
@@ -486,8 +514,7 @@ impl BindCache {
     pub(super) fn clear(&mut self) {
         self.ingest.clear_all();
         self.seen_once.clear();
-        self.single.clear();
-        self.lut.clear();
+        self.clear_uniform_binds();
     }
 
     #[inline]
@@ -503,6 +530,7 @@ impl BindCache {
         BindCacheCounts {
             plane_views: self.ingest.plane_views.len(),
             plane_view_bytes: self.ingest.plane_view_bytes,
+            single_binds: self.single.len(),
             dual_binds: self.ingest.dual.len(),
             lut_binds: self.lut.len(),
             seen_once: self.seen_once.len(),
@@ -514,10 +542,10 @@ impl BindCache {
         device: &rune_gpu::Device,
         dual_bgl: &rune_gpu::BindGroupLayout,
         sampler_linear: &rune_gpu::Sampler,
-        uniform_slot: usize,
-        ubuf: &rune_gpu::Buffer,
+        uniform: UniformBinding<'_>,
         imported: &ImportedSurface,
     ) -> BindRef<'_> {
+        let uniform_slot = uniform.slot;
         let plane0 = imported.texture();
         let plane1 = imported.chroma();
         let size = imported.size();
@@ -551,7 +579,7 @@ impl BindCache {
             }
             if !should_cache {
                 let view1_ref = view1.as_ref().unwrap_or(&view0);
-                let bind = create_dual_bg(device, dual_bgl, sampler_linear, ubuf, &view0, view1_ref);
+                let bind = create_dual_bg(device, dual_bgl, sampler_linear, uniform, [&view0, view1_ref]);
                 #[cfg(test)]
                 {
                     self.stats.bind_group_creations += 1;
@@ -590,7 +618,7 @@ impl BindCache {
                 {
                     created_bg = true;
                 }
-                let bind = create_dual_bg(device, dual_bgl, sampler_linear, ubuf, view0, view1_ref);
+                let bind = create_dual_bg(device, dual_bgl, sampler_linear, uniform, [view0, view1_ref]);
                 (
                     DualKey {
                         uniform_slot,
@@ -609,17 +637,16 @@ impl BindCache {
         BindRef::Cached(self.ingest.dual.get_value(dual_idx))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn single_bind_group(
         &mut self,
         device: &rune_gpu::Device,
         single_bgl: &rune_gpu::BindGroupLayout,
         sampler_linear: &rune_gpu::Sampler,
-        uniform_slot: usize,
-        ubuf: &rune_gpu::Buffer,
+        uniform: UniformBinding<'_>,
         src_view: &rune_gpu::TextureView,
         size: [u32; 2],
     ) -> &rune_gpu::BindGroup {
+        let uniform_slot = uniform.slot;
         let (frame, mut created) = (self.frame, false);
         let idx = self.single.get_or_insert_index(
             frame,
@@ -629,7 +656,7 @@ impl BindCache {
                 let bind = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
                     label: Some("grade single bg"),
                     layout: single_bgl,
-                    entries: &[bg_buf(0, ubuf), bg_view(1, src_view), bg_sampler(2, sampler_linear)],
+                    entries: &[uniform_entry(0, uniform), bg_view(1, src_view), bg_sampler(2, sampler_linear)],
                 });
                 (SingleKey { uniform_slot, src_view: src_view.clone(), size }, bind)
             },
@@ -638,25 +665,24 @@ impl BindCache {
         self.single.get_value(idx)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn dual_bind_group(
         &mut self,
         device: &rune_gpu::Device,
         dual_bgl: &rune_gpu::BindGroupLayout,
         sampler_linear: &rune_gpu::Sampler,
-        uniform_slot: usize,
-        ubuf: &rune_gpu::Buffer,
-        a_view: &rune_gpu::TextureView,
-        b_view: &rune_gpu::TextureView,
+        uniform: UniformBinding<'_>,
+        views: [&rune_gpu::TextureView; 2],
         size: [u32; 2],
     ) -> &rune_gpu::BindGroup {
+        let [a_view, b_view] = views;
+        let uniform_slot = uniform.slot;
         let (frame, mut created) = (self.frame, false);
         let idx = self.ingest.dual.get_or_insert_index(
             frame,
             |k| k.uniform_slot == uniform_slot && k.size == size && k.a_view == *a_view && k.b_view == *b_view,
             || {
                 created = true;
-                let bind = create_dual_bg(device, dual_bgl, sampler_linear, ubuf, a_view, b_view);
+                let bind = create_dual_bg(device, dual_bgl, sampler_linear, uniform, views);
                 (DualKey { uniform_slot, a_view: a_view.clone(), b_view: b_view.clone(), size }, bind)
             },
         );
@@ -664,24 +690,19 @@ impl BindCache {
         self.ingest.dual.get_value(idx)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn lut_bind_group(
         &mut self,
         device: &rune_gpu::Device,
         lut_bgl: &rune_gpu::BindGroupLayout,
-        sampler_linear: &rune_gpu::Sampler,
-        sampler_lut: &rune_gpu::Sampler,
-        uniform_slot: usize,
-        ubuf: &rune_gpu::Buffer,
-        src_view: &rune_gpu::TextureView,
-        lut_view: &rune_gpu::TextureView,
-        lut_hash: u64,
-        lut_format: rune_gpu::TextureFormat,
-        size: [u32; 2],
+        uniform: UniformBinding<'_>,
+        lut: LutBind<'_>,
     ) -> &rune_gpu::BindGroup {
+        let uniform_slot = uniform.slot;
         // Drop bind groups referencing an evicted/re-uploaded texture for the same LUT key.
         self.lut.retain_keys(|k| {
-            !(k.lut_hash == lut_hash && k.lut_format == lut_format && k.lut_view != *lut_view)
+            !(k.lut_hash == lut.lut_hash
+                && k.lut_format == lut.lut_format
+                && k.lut_view != *lut.lut_view)
         });
         let frame = self.frame;
         #[cfg(test)]
@@ -690,11 +711,11 @@ impl BindCache {
             frame,
             |k| {
                 k.uniform_slot == uniform_slot
-                    && k.size == size
-                    && k.lut_hash == lut_hash
-                    && k.lut_format == lut_format
-                    && k.src_view == *src_view
-                    && k.lut_view == *lut_view
+                    && k.size == lut.size
+                    && k.lut_hash == lut.lut_hash
+                    && k.lut_format == lut.lut_format
+                    && k.src_view == *lut.src_view
+                    && k.lut_view == *lut.lut_view
             },
             || {
                 #[cfg(test)]
@@ -704,16 +725,22 @@ impl BindCache {
                 let bind = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
                     label: Some("grade lut bg"),
                     layout: lut_bgl,
-                    entries: &[bg_buf(0, ubuf), bg_view(1, src_view), bg_sampler(2, sampler_linear), bg_view(3, lut_view), bg_sampler(4, sampler_lut)],
+                    entries: &[
+                        uniform_entry(0, uniform),
+                        bg_view(1, lut.src_view),
+                        bg_sampler(2, lut.sampler_linear),
+                        bg_view(3, lut.lut_view),
+                        bg_sampler(4, lut.sampler_lut),
+                    ],
                 });
                 (
                     LutKey {
                         uniform_slot,
-                        src_view: src_view.clone(),
-                        lut_view: lut_view.clone(),
-                        lut_hash,
-                        lut_format,
-                        size,
+                        src_view: lut.src_view.clone(),
+                        lut_view: lut.lut_view.clone(),
+                        lut_hash: lut.lut_hash,
+                        lut_format: lut.lut_format,
+                        size: lut.size,
                     },
                     bind,
                 )
@@ -731,19 +758,33 @@ fn create_dual_bg(
     device: &rune_gpu::Device,
     dual_bgl: &rune_gpu::BindGroupLayout,
     sampler_linear: &rune_gpu::Sampler,
-    ubuf: &rune_gpu::Buffer,
-    a_view: &rune_gpu::TextureView,
-    b_view: &rune_gpu::TextureView,
+    uniform: UniformBinding<'_>,
+    views: [&rune_gpu::TextureView; 2],
 ) -> rune_gpu::BindGroup {
     device.create_bind_group(&rune_gpu::BindGroupDescriptor {
         label: Some("grade dual bg"),
         layout: dual_bgl,
-        entries: &[bg_buf(0, ubuf), bg_view(1, a_view), bg_view(2, b_view), bg_sampler(3, sampler_linear)],
+        entries: &[
+            uniform_entry(0, uniform),
+            bg_view(1, views[0]),
+            bg_view(2, views[1]),
+            bg_sampler(3, sampler_linear),
+        ],
     })
 }
 
-fn bg_buf(binding: u32, buf: &rune_gpu::Buffer) -> rune_gpu::BindGroupEntry<'_> {
-    rune_gpu::BindGroupEntry { binding, resource: buf.as_entire_binding() }
+pub(super) fn uniform_entry(
+    binding: u32,
+    uniform: UniformBinding<'_>,
+) -> rune_gpu::BindGroupEntry<'_> {
+    rune_gpu::BindGroupEntry {
+        binding,
+        resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
+            buffer: uniform.buffer,
+            offset: uniform.offset,
+            size: NonZeroU64::new(UNIFORM_SIZE_BYTES),
+        }),
+    }
 }
 
 fn bg_view(binding: u32, view: &rune_gpu::TextureView) -> rune_gpu::BindGroupEntry<'_> {
