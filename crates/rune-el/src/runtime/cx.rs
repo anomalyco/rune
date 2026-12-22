@@ -97,6 +97,7 @@ impl PrimaryPointer {
     pub env: Env,
     #[doc(hidden)] pub window_key: Option<Rc<str>>,
     pub current_url: Option<Rc<str>>,
+    #[doc(hidden)] pub current_url_gen: Rc<std::cell::Cell<u64>>,
     #[doc(hidden)] pub a11y_active: bool,
     pub a11y_read: std::cell::Cell<bool>,
     #[doc(hidden)] pub system_screen_reader: Rc<std::cell::Cell<bool>>, #[doc(hidden)] pub system_screen_reader_read: std::cell::Cell<bool>,
@@ -334,7 +335,6 @@ impl CxCore {
     cx_core_methods! { @pointer hover_none, touch_controls }
 
     #[doc(hidden)] pub fn window_key(&self) -> Option<&str> { self.window_key.as_deref() }
-    pub fn current_url(&self) -> Option<&str> { self.current_url.as_deref() }
     #[doc(hidden)] pub fn app_menu_title(&self) -> Option<&str> { self.app_menu_title.as_deref() }
     pub fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool { backdrop.is_supported_in(self.window_backdrop_supported) }
     #[doc(hidden)] pub fn focus_ring(&mut self, width: f32, offset: f32, color: Color) { self.defaults.focus_ring = Some(crate::el::Outline { width, offset, color }); }

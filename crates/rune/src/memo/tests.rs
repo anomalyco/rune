@@ -581,6 +581,153 @@ fn track_generation_invalidates_memo_without_arming_clock_generation_watch() {
     assert!(!replayed.clock_generation, "ExternalGeneration replay must not set replayed.clock_generation");
 }
 
+#[test]
+fn url_change_rebuilds_only_memos_and_regions_that_read_current_url() {
+    #[derive(Default)]
+    struct App {
+        plain_memo: Cell<usize>,
+        plain_region: Cell<usize>,
+        url_memo: Cell<usize>,
+        retyped_memo: Cell<usize>,
+        nested_outer: Cell<usize>,
+        nested_inner: Cell<usize>,
+        url_region: Cell<usize>,
+        tick: u32,
+    }
+
+    fn app_view(s: &App, cx: &mut Cx<App>) -> El {
+        let sub: Cx<()> = cx.retype();
+        col().size(240.0, 200.0).children([
+            memo("plain-memo", 0u32, || {
+                s.plain_memo.set(s.plain_memo.get() + 1);
+                text("plain")
+            }),
+            region("plain-region", || {
+                s.plain_region.set(s.plain_region.get() + 1);
+                text("plain-region")
+            }),
+            memo("url-memo", 0u32, || {
+                s.url_memo.set(s.url_memo.get() + 1);
+                text(cx.current_url().unwrap_or("none").to_owned())
+            }),
+            memo("retyped-url-memo", 0u32, || {
+                s.retyped_memo.set(s.retyped_memo.get() + 1);
+                text(sub.current_url().unwrap_or("none").to_owned())
+            }),
+            memo("nested-outer", 0u32, || {
+                s.nested_outer.set(s.nested_outer.get() + 1);
+                col().child(memo("nested-inner", 0u32, || {
+                    s.nested_inner.set(s.nested_inner.get() + 1);
+                    text(cx.current_url().unwrap_or("none").to_owned())
+                }))
+            }),
+            region("url-region", || {
+                s.url_region.set(s.url_region.get() + 1);
+                text(cx.current_url().unwrap_or("none").to_owned())
+            }),
+            text(format!("tick {}", s.tick)).key("tick"),
+        ])
+    }
+
+    let mut rt = Runtime::new(App::default(), app_view, (240.0, 200.0), Env::new(true, 1.0));
+    let initial_languages_gen = rt.core().host.languages_gen;
+    rt.set_current_url(Some("https://example.com/a"));
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.plain_memo.get(), 1);
+    assert_eq!(rt.state.plain_region.get(), 1);
+    assert_eq!(rt.state.url_memo.get(), 1);
+    assert_eq!(rt.state.retyped_memo.get(), 1);
+    assert_eq!(rt.state.nested_outer.get(), 1);
+    assert_eq!(rt.state.nested_inner.get(), 1);
+    assert_eq!(rt.state.url_region.get(), 1);
+    assert_eq!(rt.core().host.languages_gen, initial_languages_gen);
+
+    // Unrelated commit keeps every memo and region cached, including URL readers.
+    rt.state.tick += 1;
+    commit(&mut rt);
+    assert_eq!(rt.state.plain_memo.get(), 1);
+    assert_eq!(rt.state.plain_region.get(), 1);
+    assert_eq!(rt.state.url_memo.get(), 1);
+    assert_eq!(rt.state.retyped_memo.get(), 1);
+    assert_eq!(rt.state.nested_outer.get(), 1);
+    assert_eq!(rt.state.nested_inner.get(), 1);
+    assert_eq!(rt.state.url_region.get(), 1);
+
+    // Runtime::set_current_url rebuilds only URL readers (direct, retyped, nested, region).
+    rt.set_current_url(Some("https://example.com/b"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.plain_memo.get(), 1, "memo that never reads current_url must stay cached");
+    assert_eq!(rt.state.plain_region.get(), 1, "region that never reads current_url must stay cached");
+    assert_eq!(rt.state.url_memo.get(), 2, "memo reading current_url must rebuild");
+    assert_eq!(rt.state.retyped_memo.get(), 2, "memo reading retyped Cx::current_url must rebuild");
+    assert_eq!(rt.state.nested_outer.get(), 2, "outer memo wrapping a current_url reader must rebuild");
+    assert_eq!(rt.state.nested_inner.get(), 2, "nested memo reading current_url must rebuild");
+    assert_eq!(rt.state.url_region.get(), 2, "region reading current_url must rebuild");
+    assert_eq!(rt.core().host.languages_gen, initial_languages_gen);
+
+    // Tx::push_url and Tx::replace_url keep unrelated memos cached and rebuild URL readers.
+    rt.update(|_, tx| {
+        tx.push_url("/c").unwrap();
+    });
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.current_url(), Some("https://example.com/c"));
+    assert_eq!(rt.state.plain_memo.get(), 1);
+    assert_eq!(rt.state.plain_region.get(), 1);
+    assert_eq!(rt.state.url_memo.get(), 3);
+    assert_eq!(rt.state.retyped_memo.get(), 3);
+    assert_eq!(rt.state.nested_outer.get(), 3);
+    assert_eq!(rt.state.nested_inner.get(), 3);
+    assert_eq!(rt.state.url_region.get(), 3);
+
+    rt.update(|_, tx| {
+        tx.replace_url("/d").unwrap();
+    });
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.current_url(), Some("https://example.com/d"));
+    assert_eq!(rt.state.plain_memo.get(), 1);
+    assert_eq!(rt.state.plain_region.get(), 1);
+    assert_eq!(rt.state.url_memo.get(), 4);
+    assert_eq!(rt.state.retyped_memo.get(), 4);
+    assert_eq!(rt.state.nested_outer.get(), 4);
+    assert_eq!(rt.state.nested_inner.get(), 4);
+    assert_eq!(rt.state.url_region.get(), 4);
+
+    // Back/Forward delivery (`notify_url_change`) and `set_current_url_rc` behave identically.
+    assert!(rt.notify_url_change("https://example.com/e"));
+    rt.frame(4.0 / 60.0);
+    assert_eq!(rt.state.plain_memo.get(), 1);
+    assert_eq!(rt.state.plain_region.get(), 1);
+    assert_eq!(rt.state.url_memo.get(), 5);
+    assert_eq!(rt.state.retyped_memo.get(), 5);
+    assert_eq!(rt.state.nested_outer.get(), 5);
+    assert_eq!(rt.state.nested_inner.get(), 5);
+    assert_eq!(rt.state.url_region.get(), 5);
+
+    assert!(rt.core_mut().host.set_current_url_rc(Some(Rc::from("https://example.com/f"))));
+    commit(&mut rt);
+    assert_eq!(rt.state.plain_memo.get(), 1);
+    assert_eq!(rt.state.plain_region.get(), 1);
+    assert_eq!(rt.state.url_memo.get(), 6);
+    assert_eq!(rt.state.retyped_memo.get(), 6);
+    assert_eq!(rt.state.nested_outer.get(), 6);
+    assert_eq!(rt.state.nested_inner.get(), 6);
+    assert_eq!(rt.state.url_region.get(), 6);
+
+    // Clearing the URL (empty string -> None) rebuilds URL readers without touching plain memos.
+    rt.set_current_url(Some(""));
+    rt.frame(5.0 / 60.0);
+    assert_eq!(rt.current_url(), None);
+    assert_eq!(rt.state.plain_memo.get(), 1);
+    assert_eq!(rt.state.plain_region.get(), 1);
+    assert_eq!(rt.state.url_memo.get(), 7);
+    assert_eq!(rt.state.retyped_memo.get(), 7);
+    assert_eq!(rt.state.nested_outer.get(), 7);
+    assert_eq!(rt.state.nested_inner.get(), 7);
+    assert_eq!(rt.state.url_region.get(), 7);
+    assert_eq!(rt.core().host.languages_gen, initial_languages_gen);
+}
+
 /// `cargo test -p rune --profile perf --lib memo_build_time -- --ignored --nocapture`
 #[test]
 #[ignore]

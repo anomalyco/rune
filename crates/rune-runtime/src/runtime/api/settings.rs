@@ -229,7 +229,7 @@ impl<S: 'static> Runtime<S> {
         pub fn set_window_key(key: Option<&str>);
         /// Sets what [`Cx::current_url`] and [`Self::current_url`] report in headless tests
         /// without invoking [`App::on_url_change`](crate::App::on_url_change), marking the view
-        /// and its memos dirty when it changes. Empty strings normalize to `None`.
+        /// and any memos that read it dirty when it changes. Empty strings normalize to `None`.
         pub fn set_current_url(url: Option<&str>);
         /// Sets the host dark-mode preference reflected in [`Self::env`] and
         /// [`Cx::system_dark`](crate::Cx::system_dark), marking the view dirty when it changes.

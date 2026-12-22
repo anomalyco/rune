@@ -196,6 +196,7 @@ impl Measurement<'_> {
             env: self.env,
             window_key: self.window_key.clone(),
             current_url: self.current_url.clone(),
+            current_url_gen: self.current_url_gen.clone(),
             a11y_active: self.a11y_active,
             a11y_read: Default::default(),
             titlebar_inset: self.titlebar_inset,

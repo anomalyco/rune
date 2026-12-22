@@ -127,6 +127,11 @@ use crate::runtime::layout_read::{encode_user_key, scoped_key, size, window_key}
     record(|| Read::BlurAllowed(Rc::clone(cell), value));
 }
 
+/// Records a `Cx::current_url` read for the memo building, if any.
+#[doc(hidden)] pub fn read_current_url(cell: &Rc<Cell<u64>>, generation: u64) {
+    record(|| Read::CurrentUrl(Rc::clone(cell), generation));
+}
+
 /// Records a `Cx::caret` read for the memo building, if any.
 #[doc(hidden)] pub fn read_caret(key: &str, rect: Option<[f32; 4]>) {
     record(|| Read::Caret(Rc::from(key), rect));

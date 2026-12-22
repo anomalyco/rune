@@ -111,6 +111,9 @@ use presentation::FitHold;
     /// startup and kept in sync across `popstate`, `hashchange`, `Tx::push_url`, and
     /// `Tx::replace_url`.
     #[doc(hidden)] pub current_url: Option<Rc<str>>,
+    /// Monotonic generation bumped when `current_url` changes, for per-read `memo` / `region`
+    /// invalidation (`Cx::current_url`).
+    #[doc(hidden)] pub current_url_gen: Rc<std::cell::Cell<u64>>,
     /// Whether this live web runtime mirrors the shared thread-local live page URL cell so
     /// reentrant `web::push_url` / `web::replace_url` calls update `Cx::current_url` immediately.
     #[doc(hidden)] pub syncs_live_page_url: bool,
@@ -439,6 +442,7 @@ impl HostState {
             window_opacity: None,
             window_key: None,
             current_url: None,
+            current_url_gen: Rc::new(std::cell::Cell::new(0)),
             syncs_live_page_url: false,
             live_url_gen: 0,
             window_title: Default::default(),
