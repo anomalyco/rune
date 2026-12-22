@@ -79,24 +79,58 @@ impl Source {
         matches!(c, '\n' | '\x0B' | '\x0C' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}')
     }
 
-    /// Whether `s` contains any Unicode mandatory line break scalar, using a two-stage byte scan.
-    #[inline]
+    /// Whether `s` contains any Unicode mandatory line break scalar, using a SWAR printable-ASCII
+    /// fast path backed by an outlined exact UTF-8 byte scan.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn contains_hard_line_break(s: &str) -> bool {
-        let bytes = s.as_bytes();
-        let Some(mut i) = bytes.iter().position(|&b| matches!(b, b'\n'..=b'\r' | 0xC2 | 0xE2)) else {
-            return false;
-        };
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\n'..=b'\r' => return true,
-                0xC2 if i + 1 < bytes.len() && bytes[i + 1] == 0x85 => return true,
-                0xE2 if i + 2 < bytes.len()
-                    && bytes[i + 1] == 0x80
-                    && matches!(bytes[i + 2], 0xA8 | 0xA9) =>
-                {
-                    return true;
+        Self::contains_hard_line_break_bytes(s.as_bytes())
+    }
+
+    /// Whether UTF-8 `bytes` contain any Unicode mandatory line break scalar, without requiring
+    /// callers holding validated inline byte buffers to re-run `str::from_utf8`.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    #[doc(hidden)]
+    pub fn contains_hard_line_break_bytes(bytes: &[u8]) -> bool {
+        // For every lane `b`: `(b | (b - 0x20)) & 0x80 == 0` iff `0x20 <= b <= 0x7F`.
+        // The lowest offending lane never receives a borrow from lower printable-ASCII lanes,
+        // so `(w | w.wrapping_sub(LO)) & HI != 0` iff at least one byte is `< 0x20` or `>= 0x80`.
+        const LO64: u64 = 0x2020_2020_2020_2020;
+        const HI64: u64 = 0x8080_8080_8080_8080;
+        const LO32: u32 = 0x2020_2020;
+        const HI32: u32 = 0x8080_8080;
+        if bytes.len() >= 8 {
+            let mut chunks = bytes.chunks_exact(8);
+            let mut offset = 0usize;
+            for chunk in &mut chunks {
+                let w = u64::from_ne_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                if (w | w.wrapping_sub(LO64)) & HI64 != 0 {
+                    return contains_hard_line_break_slow(bytes, offset);
                 }
-                _ => i += 1,
+                offset += 8;
+            }
+            if !chunks.remainder().is_empty()
+                && let Some(tail) = bytes.last_chunk::<8>()
+            {
+                let w = u64::from_ne_bytes(*tail);
+                if (w | w.wrapping_sub(LO64)) & HI64 != 0 {
+                    return contains_hard_line_break_slow(bytes, offset);
+                }
+            }
+            return false;
+        }
+        if let (Some(head), Some(tail)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+            let w0 = u32::from_ne_bytes(*head);
+            let w1 = u32::from_ne_bytes(*tail);
+            if ((w0 | w0.wrapping_sub(LO32)) | (w1 | w1.wrapping_sub(LO32))) & HI32 != 0 {
+                return contains_hard_line_break_slow(bytes, 0);
+            }
+            return false;
+        }
+        for (i, &b) in bytes.iter().enumerate() {
+            if b.wrapping_sub(0x20) >= 0x60 {
+                return contains_hard_line_break_slow(bytes, i);
             }
         }
         false
@@ -310,6 +344,25 @@ impl Source {
         let b = self.bounds.get(b_idx).map_or(self.text.len() as u32, |b| b.0);
         if a > b { Some((b, b)) } else { Some((a, b)) }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn contains_hard_line_break_slow(bytes: &[u8], mut i: usize) -> bool {
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n'..=b'\r' => return true,
+            0xC2 if i + 1 < bytes.len() && bytes[i + 1] == 0x85 => return true,
+            0xE2 if i + 2 < bytes.len()
+                && bytes[i + 1] == 0x80
+                && matches!(bytes[i + 2], 0xA8 | 0xA9) =>
+            {
+                return true;
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 #[cfg(test)]

@@ -400,18 +400,28 @@ impl TextSpec {
     #[inline(always)]
     #[doc(hidden)] pub const fn greedy(&self) -> bool { self.flags.has(TextFlags::GREEDY) }
 
-    #[inline] #[doc(hidden)] pub const fn collapses_hard_breaks(&self) -> bool { !self.wrap && (self.truncate || self.truncate_fade) }
+    #[inline(always)] #[doc(hidden)] pub const fn collapses_hard_breaks(&self) -> bool { !self.wrap && (self.truncate || self.truncate_fade) }
 
     /// Whether this text carries any display-only projection (`El::text_case`,
     /// `El::text_case_range`, static-text `El::conceal` / `El::replace_range`, or single-line truncation hard breaks).
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[doc(hidden)] pub fn has_display_projection(&self) -> bool {
+        if self.case().is_none() && self.cold.get().is_none() {
+            return self.collapses_hard_breaks()
+                && crate::text::CaseSource::contains_hard_line_break_bytes(self.content.as_bytes());
+        }
+        self.has_display_projection_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn has_display_projection_slow(&self) -> bool {
         self.case().is_some()
             || self.cold.get().is_some_and(|c| {
                 !c.case_ranges.is_empty() || !c.concealed.is_empty() || !c.replacements.is_empty()
             })
             || (self.collapses_hard_breaks()
-                && crate::text::CaseSource::contains_hard_line_break(self.content.as_str()))
+                && crate::text::CaseSource::contains_hard_line_break_bytes(self.content.as_bytes()))
     }
 
     #[inline(always)]

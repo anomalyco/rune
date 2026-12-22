@@ -111,6 +111,7 @@ fn begin_plain_container_body<'e>(
 }
 
 impl<'e> PlainContainerFrame<'e> {
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[doc(hidden)] pub fn record_child(
         &mut self,
         done: DoneNode,
@@ -123,22 +124,26 @@ impl<'e> PlainContainerFrame<'e> {
         self.node_count += done.count;
         self.j += 1;
         self.children_dirty |= done.dirty;
+        if self.all_reused && done.reused && !done.dirty && self.expected_child == Some(kid_slot) {
+            plain_kids.push(done.slot);
+            let next = node_prep::next_present_sibling(t.tree, kid_slot);
+            self.expected_child = next;
+            if self.next_old_child == Some(kid_slot) {
+                self.next_old_child = next;
+            } else {
+                advance_old_child_cursor(t.tree, &mut self.next_old_child, self.me, kid_slot);
+            }
+            return;
+        }
         advance_old_child_cursor(t.tree, &mut self.next_old_child, self.me, kid_slot);
         if self.all_reused {
-            if done.reused && !done.dirty && self.expected_child == Some(kid_slot) {
-                plain_kids.push(done.slot);
-                self.expected_child = node_prep::next_present_sibling(t.tree, kid_slot);
-            } else {
-                self.all_reused = false;
-                self.child_mark = Some(t.taffy.begin_children());
-                for s in plain_kids.drain(self.kids_start..) {
-                    t.taffy.push_child(s);
-                }
-                t.taffy.push_child(done.slot);
+            self.all_reused = false;
+            self.child_mark = Some(t.taffy.begin_children());
+            for s in plain_kids.drain(self.kids_start..) {
+                t.taffy.push_child(s);
             }
-        } else {
-            t.taffy.push_child(done.slot);
         }
+        t.taffy.push_child(done.slot);
     }
 
     #[doc(hidden)] pub fn next_child(

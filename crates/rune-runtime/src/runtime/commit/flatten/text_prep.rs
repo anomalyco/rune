@@ -165,7 +165,8 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
         // direction in O(1), skip `key_shape_with` byte hashing, and force-dirty Taffy measurement
         // so entering the visible window always keys & measures cleanly while staying offscreen avoids
         // hashing tens of thousands of unseen rows.
-        if defer_shape && t.spans.is_empty() && !t.has_display_projection() {
+        let has_projection = t.has_display_projection();
+        if defer_shape && t.spans.is_empty() && !has_projection {
             if t.dir() != dir {
                 t.set_dir(dir);
             }
@@ -179,7 +180,7 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
                 debug_assert_eq!(key, t.fresh_shape_key_for(t.content_str(), f32::from_bits(scale_bits)));
             }
         }
-        if t.has_display_projection() {
+        if has_projection {
             t.apply_case();
         }
         let scale_bits = scale.to_bits();
