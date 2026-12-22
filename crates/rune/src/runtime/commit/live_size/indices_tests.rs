@@ -20,7 +20,7 @@ fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 }
 
 fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a super::Node {
-    let present = rt.core().commit.memo.present_len.min(rt.core().tree.nodes.len());
+    let present = rt.core().commit.memo.present_len.min(rt.core().tree.live_len());
     rt.core().tree.nodes[..present]
         .iter()
         .find(|n| n.key.as_deref() == Some(key))
@@ -50,12 +50,12 @@ fn paired_runtimes<S: 'static>(
 fn assert_live_size_parity<S: 'static>(rt_idx: &Runtime<S>, rt_full: &Runtime<S>, label: &str) {
     assert_eq!(rt_idx.stats.commits, rt_full.stats.commits, "{label}: commits");
     assert_eq!(rt_idx.stats.relayouts, rt_full.stats.relayouts, "{label}: relayouts");
-    let idx_present = rt_idx.core().commit.memo.present_len.min(rt_idx.core().tree.nodes.len());
-    let full_present = rt_full.core().commit.memo.present_len.min(rt_full.core().tree.nodes.len());
+    let idx_present = rt_idx.core().commit.memo.present_len.min(rt_idx.core().tree.live_len());
+    let full_present = rt_full.core().commit.memo.present_len.min(rt_full.core().tree.live_len());
     assert_eq!(idx_present, full_present, "{label}: present_len");
-    assert_eq!(rt_idx.core().tree.nodes.len(), rt_full.core().tree.nodes.len(), "{label}: total nodes");
+    assert_eq!(rt_idx.core().tree.live_len(), rt_full.core().tree.live_len(), "{label}: total nodes");
     for i in 0..idx_present {
-        let (a, b) = (&rt_idx.core().tree.nodes[i], &rt_full.core().tree.nodes[i]);
+        let (a, b) = (rt_idx.core().tree.node(i), rt_full.core().tree.node(i));
         assert_eq!(
             (&a.key, rt_idx.core().node_local_of(a), rt_idx.core().node_target(i), rt_idx.core().node_inset(a), a.text_epoch()),
             (&b.key, rt_full.core().node_local_of(b), rt_full.core().node_target(i), rt_full.core().node_inset(b), b.text_epoch()),
@@ -202,7 +202,7 @@ fn live_size_indexed_matches_full_scan_with_exiting_nodes_and_membership_changes
     rt_full.update(|s, _| s.show_exiting = false);
     rt_idx.frame(1.0 / 60.0);
     rt_full.frame(1.0 / 60.0);
-    assert!(rt_idx.core().tree.nodes.len() > rt_idx.core().commit.memo.present_len, "expected exiting tail");
+    assert!(rt_idx.core().tree.live_len() > rt_idx.core().commit.memo.present_len, "expected exiting tail");
     let commits_exit = rt_idx.stats.commits;
 
     for w in [170.0_f32, 220.0, 270.0, 310.0] {
@@ -212,9 +212,9 @@ fn live_size_indexed_matches_full_scan_with_exiting_nodes_and_membership_changes
         rt_full.frame(1.0 / 165.0);
         assert_eq!(rt_idx.stats.commits, commits_exit, "exit drag w={w}: 0 commits");
         let present_len = rt_idx.core().commit.memo.present_len;
-        assert!(rt_idx.core().tree.nodes.len() > present_len, "exit tail stays active");
-        for (i, n) in rt_idx.core().tree.nodes.iter().enumerate().skip(present_len) {
-            assert_eq!(rt_idx.core().tree.node_index.get(&n.id).copied(), Some(i), "exit tail node indexed");
+        assert!(rt_idx.core().tree.live_len() > present_len, "exit tail stays active");
+        for (i, n) in rt_idx.core().tree.walk_nodes().skip(present_len) {
+            assert_eq!(rt_idx.core().tree.slot_of_id(n.id), Some(i), "exit tail node indexed");
         }
         assert_live_size_parity(&rt_idx, &rt_full, &format!("during exit drag w={w}"));
     }
@@ -222,13 +222,13 @@ fn live_size_indexed_matches_full_scan_with_exiting_nodes_and_membership_changes
     for _ in 0..180 {
         rt_idx.frame(1.0 / 60.0);
         rt_full.frame(1.0 / 60.0);
-        if rt_idx.core().tree.nodes.len() == rt_idx.core().commit.memo.present_len
-            && rt_full.core().tree.nodes.len() == rt_full.core().commit.memo.present_len
+        if rt_idx.core().tree.live_len() == rt_idx.core().commit.memo.present_len
+            && rt_full.core().tree.live_len() == rt_full.core().commit.memo.present_len
         {
             break;
         }
     }
-    assert_eq!(rt_idx.core().tree.nodes.len(), rt_idx.core().commit.memo.present_len);
+    assert_eq!(rt_idx.core().tree.live_len(), rt_idx.core().commit.memo.present_len);
 
     rt_idx.update(|s, _| s.add_new = true);
     rt_full.update(|s, _| s.add_new = true);
@@ -547,12 +547,12 @@ fn assert_bitwise_geometry_and_index<S: 'static>(
     label: &str,
 ) {
     let (ca, cb) = (rt_a.core(), rt_b.core());
-    let pa = ca.commit.memo.present_len.min(ca.tree.nodes.len());
-    let pb = cb.commit.memo.present_len.min(cb.tree.nodes.len());
+    let pa = ca.commit.memo.present_len.min(ca.tree.live_len());
+    let pb = cb.commit.memo.present_len.min(cb.tree.live_len());
     assert_eq!(pa, pb, "{label}: present_len");
-    assert_eq!(ca.tree.nodes.len(), cb.tree.nodes.len(), "{label}: total nodes");
+    assert_eq!(ca.tree.live_len(), cb.tree.live_len(), "{label}: total nodes");
     for i in 0..pa {
-        let (na, nb) = (&ca.tree.nodes[i], &cb.tree.nodes[i]);
+        let (na, nb) = (ca.tree.node(i), cb.tree.node(i));
         let (la, lb) = (ca.node_local_of(na), cb.node_local_of(nb));
         assert_eq!(
             [la.x.to_bits(), la.y.to_bits(), la.w.to_bits(), la.h.to_bits()],
@@ -573,13 +573,13 @@ fn assert_bitwise_geometry_and_index<S: 'static>(
             na.key
         );
     }
-    assert_eq!(ca.tree.node_index.len(), ca.tree.nodes.len(), "{label}: a node_index len");
-    assert_eq!(cb.tree.node_index.len(), cb.tree.nodes.len(), "{label}: b node_index len");
-    for (i, n) in ca.tree.nodes.iter().enumerate() {
-        assert_eq!(ca.tree.node_index.get(&n.id).copied(), Some(i), "{label}: a node_index[{i}]");
+    assert_eq!(ca.tree.node_index.len(), ca.tree.live_len(), "{label}: a node_index len");
+    assert_eq!(cb.tree.node_index.len(), cb.tree.live_len(), "{label}: b node_index len");
+    for (i, n) in ca.tree.walk_nodes() {
+        assert_eq!(ca.tree.slot_of_id(n.id), Some(i), "{label}: a node_index[{i}]");
     }
-    for (i, n) in cb.tree.nodes.iter().enumerate() {
-        assert_eq!(cb.tree.node_index.get(&n.id).copied(), Some(i), "{label}: b node_index[{i}]");
+    for (i, n) in cb.tree.walk_nodes() {
+        assert_eq!(cb.tree.slot_of_id(n.id), Some(i), "{label}: b node_index[{i}]");
     }
     assert_eq!(rt_a.instances.len(), rt_b.instances.len(), "{label}: instance len");
     for (k, (a, b)) in rt_a.instances.iter().zip(&rt_b.instances).enumerate() {
@@ -730,7 +730,7 @@ fn live_width_spring_preserves_node_index_caches_indices_and_invalidates_on_node
     assert!(same_gen_ticks >= 6, "expected >= 6 zero-commit spring ticks, got {same_gen_ticks}");
     {
         let core = rt_idx.core();
-        assert!(core.tree.node_index.is_synced_len(core.tree.nodes.len()));
+        assert!(core.tree.node_index.is_synced_len(core.tree.live_len()));
         assert!(!core.frame.live_size_scratch.has_fit_above);
         assert_eq!(core.frame.live_size_scratch.scroll_nodes.len(), 1);
         assert!(core.frame.live_size_scratch.index_builds >= 1);
@@ -922,7 +922,7 @@ fn eager_scroll_cull_mutation_gen_gates_live_size_prev_reuse() {
     assert_eq!(cull.mutation_gen(), 1);
     {
         let core = rt_idx.core();
-        let present = core.commit.memo.present_len.min(core.tree.nodes.len());
+        let present = core.commit.memo.present_len.min(core.tree.live_len());
         cull.prune_for_nodes(&core.tree.node_index, &core.tree.nodes, present);
         assert_eq!(cull.mutation_gen(), 1);
         cull.prune_for_nodes(&core.tree.node_index, &core.tree.nodes, 0);

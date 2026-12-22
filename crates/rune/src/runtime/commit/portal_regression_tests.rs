@@ -37,9 +37,7 @@ fn overlay_host(key: &str, target: OverlayTarget) -> El {
 fn live_index_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<usize> {
     let core = rt.core();
     core.tree
-        .nodes
-        .iter()
-        .enumerate()
+        .walk_nodes()
         .find(|&(i, n)| n.key.as_deref() == Some(key) && !core.subtree_exiting(i))
         .map(|(i, _)| i)
 }
@@ -122,7 +120,7 @@ fn virtual_rows_scroll_remount_falls_back_when_portal_leaves_or_enters() {
 
     let host = live_index_by_key(&rt, "pop-host").unwrap();
     let r0 = live_index_by_key(&rt, "row0-pop").expect("row 0 portal should mount initially");
-    assert_eq!(rt.core().tree.nodes[r0].parent(), Some(host));
+    assert_eq!(rt.core().tree.node(r0).parent(), Some(host));
     assert!(live_index_by_key(&rt, "row25-pop").is_none());
 
     // Scroll-only commit (no state change): leaving row 0 and entering row 25 must fall back from
@@ -138,7 +136,7 @@ fn virtual_rows_scroll_remount_falls_back_when_portal_leaves_or_enters() {
         "scrolled-out row's portal must not remain orphaned after scroll remount"
     );
     let r25 = live_index_by_key(&rt, "row25-pop").expect("entering row 25 portal must relocate");
-    assert_eq!(rt.core().tree.nodes[r25].parent(), Some(host_after));
+    assert_eq!(rt.core().tree.node(r25).parent(), Some(host_after));
 
     // Scroll back to top: row 25 unmounts and row 0 re-mounts into pop-host.
     rt.update_if(|_, tx| {
@@ -149,7 +147,7 @@ fn virtual_rows_scroll_remount_falls_back_when_portal_leaves_or_enters() {
     assert!(live_index_by_key(&rt, "row25-pop").is_none());
     let r0_back = live_index_by_key(&rt, "row0-pop").expect("row 0 portal should return");
     assert_eq!(
-        rt.core().tree.nodes[r0_back].parent(),
+        rt.core().tree.node(r0_back).parent(),
         live_index_by_key(&rt, "pop-host")
     );
 }
@@ -202,7 +200,7 @@ fn region_virtual_rows_with_portal_survives_unrelated_commit() {
     settle(&mut rt);
     let pop_before = live_index_by_key(&rt, "reg-pop").expect("initial portal missing");
     assert_eq!(
-        rt.core().tree.nodes[pop_before].parent(),
+        rt.core().tree.node(pop_before).parent(),
         live_index_by_key(&rt, "pop-host")
     );
 
@@ -212,7 +210,7 @@ fn region_virtual_rows_with_portal_survives_unrelated_commit() {
     settle(&mut rt);
     let pop_after = live_index_by_key(&rt, "reg-pop").expect("region virtual_rows dropped portal");
     assert_eq!(
-        rt.core().tree.nodes[pop_after].parent(),
+        rt.core().tree.node(pop_after).parent(),
         live_index_by_key(&rt, "pop-host")
     );
 }
@@ -263,9 +261,9 @@ fn hiding_preceding_sibling_portal_preserves_keyed_portal_identity_and_focus() {
 
     let menu_idx = live_index_by_key(&rt, "menu").unwrap();
     let item_idx = live_index_by_key(&rt, "menu-item").unwrap();
-    let menu_id_before = rt.core().tree.nodes[menu_idx].id;
-    let item_id_before = rt.core().tree.nodes[item_idx].id;
-    assert_eq!(rt.core().tree.nodes[menu_idx].path, "root/trig/#p/menu");
+    let menu_id_before = rt.core().tree.node(menu_idx).id;
+    let item_id_before = rt.core().tree.node(item_idx).id;
+    assert_eq!(rt.core().tree.node(menu_idx).path, "root/trig/#p/menu");
 
     // Hiding preceding tooltip must keep keyed menu's path, NodeId, and focus intact.
     rt.update(|s, tx| {
@@ -276,11 +274,11 @@ fn hiding_preceding_sibling_portal_preserves_keyed_portal_identity_and_focus() {
     let menu_idx_after = live_index_by_key(&rt, "menu").unwrap();
     let item_idx_after = live_index_by_key(&rt, "menu-item").unwrap();
     assert_eq!(
-        rt.core().tree.nodes[menu_idx_after].path,
+        rt.core().tree.node(menu_idx_after).path,
         "root/trig/#p/menu"
     );
-    assert_eq!(rt.core().tree.nodes[menu_idx_after].id, menu_id_before);
-    assert_eq!(rt.core().tree.nodes[item_idx_after].id, item_id_before);
+    assert_eq!(rt.core().tree.node(menu_idx_after).id, menu_id_before);
+    assert_eq!(rt.core().tree.node(item_idx_after).id, item_id_before);
     assert_eq!(focused_key(&rt).as_deref(), Some("menu-item"));
 
     // Duplicate keyed portal on the same owner gets disambiguated (#p1/menu) with a warning.
@@ -564,7 +562,7 @@ fn transparent_portal_wrapper_does_not_block_outer_modal_outside_click() {
     );
     settle(&mut rt);
     let wrap_idx = live_index_by_key(&rt, "transparent-wrap").unwrap();
-    assert!(!rt.core().tree.nodes[wrap_idx].is_portal_surface());
+    assert!(!rt.core().tree.node(wrap_idx).is_portal_surface());
 
     // Clicking empty space covered only by transparent full-window wrapper dismisses outer modal.
     click(&mut rt, 350.0, 250.0);

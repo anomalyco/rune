@@ -341,9 +341,9 @@ fn ancestor_has_hover_share_handles_stale_and_cyclic_parents() {
     let mut rt = Runtime::new((), view, (160.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let len = rt.tree.nodes.len();
+    let len = rt.tree.live_len();
     let index_of = |rt: &Runtime<()>, key: &str| {
-        rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect("node")
+        rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).expect("node")
     };
     let (leaf, branch, group) =
         (index_of(&rt, "leaf"), index_of(&rt, "branch"), index_of(&rt, "group"));
@@ -358,18 +358,18 @@ fn ancestor_has_hover_share_handles_stale_and_cyclic_parents() {
     assert!(!rt.core().ancestor_has_hover_share(len + 10, &key));
 
     // Stale out-of-bounds parent index stops cleanly without panicking.
-    rt.tree.nodes[leaf].set_parent(Some(len + 10));
+    rt.tree.node_mut(leaf).set_parent(Some(len + 10));
     assert!(!rt.core().ancestor_has_hover_share(leaf, &key));
     assert!(rt.core().ancestor_has_hover_share(group, &key));
 
     // Cyclic parent links (`leaf <-> branch`) terminate cleanly without hanging.
-    rt.tree.nodes[leaf].set_parent(Some(branch));
-    rt.tree.nodes[branch].set_parent(Some(leaf));
+    rt.tree.node_mut(leaf).set_parent(Some(branch));
+    rt.tree.node_mut(branch).set_parent(Some(leaf));
     assert!(!rt.core().ancestor_has_hover_share(leaf, &key));
 
     // Cyclic parent links that include the shared group match its key and terminate on misses.
-    rt.tree.nodes[branch].set_parent(Some(group));
-    rt.tree.nodes[group].set_parent(Some(leaf));
+    rt.tree.node_mut(branch).set_parent(Some(group));
+    rt.tree.node_mut(group).set_parent(Some(leaf));
     assert!(rt.core().ancestor_has_hover_share(leaf, &key));
     assert!(!rt.core().ancestor_has_hover_share(leaf, &other));
 }

@@ -63,7 +63,7 @@ fn at_zoom_one_point_six_the_overlay_draws_at_the_zoom_beside_the_drawn_anchor()
     assert_eq!(rect(&rt, "pop"), [160.0, 200.0, 192.0, 96.0]);
     assert_eq!(rect(&rt, "btn"), [176.0, 216.0, 160.0, 48.0]);
     // Its text rasterizes at the zoom, as the page's does.
-    let label = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("label")).unwrap();
+    let label = rt.tree.find_slot(|n| n.key.as_deref() == Some("label")).unwrap();
     assert!(rt.paint.inh_mod_of(&rt.paint.inh_scratch[label]).scale == 1.6 && rt.paint.inh_scratch[label].scale_motion == ScaleMotion::Still);
 }
 
@@ -125,7 +125,7 @@ fn at_zoom_one_point_six_a_fitted_list_fits_the_room_it_draws_in() {
 fn rect_of<T>(rt: &Runtime<T>, key: &str) -> [f32; 4] { rt.presented(key).unwrap().0 }
 
 fn node_idx<T>(rt: &Runtime<T>, key: &str) -> usize {
-    rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap()
+    rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap()
 }
 
 fn assert_finite_inh(pinh: &Inh, pcold: &InhCold, ctx: &str) {
@@ -185,8 +185,8 @@ fn overflowed_nested_ancestor_scales_and_boundary_do_not_panic_or_emit_nan() {
         assert!(rect_all_finite(rect_of(&rt, "pop")), "scale={scale}: pop presented");
         assert!(rect_all_finite(rect_of(&rt, "pop-fwd")), "scale={scale}: fwd presented");
 
-        let a = core.tree.nodes[pop_i].above.as_ref().unwrap();
-        let p = core.scene.presented(core.tree.nodes[pop_i].id).unwrap();
+        let a = core.tree.node(pop_i).above.as_ref().unwrap();
+        let p = core.scene.presented(core.tree.node(pop_i).id).unwrap();
         let (mut pinh, mut pcold) = (Inh::default(), InhCold::default());
         let (_, k, _) = core.anchored_inh(pop_i, target_i, a, &p, &mut pinh, &mut pcold);
         assert_eq!(k, MAX_ZOOM);
@@ -203,8 +203,8 @@ fn overflowed_nested_ancestor_scales_and_boundary_do_not_panic_or_emit_nan() {
     let (pop_i, target_i) = (node_idx(&rt_zero, "pop"), node_idx(&rt_zero, "target"));
     let core = rt_zero.core();
     assert_eq!(inherited_zoom(&core.tree.nodes, pop_i, &|m: &Node| m.static_scale), 0.0);
-    let a = core.tree.nodes[pop_i].above.as_ref().unwrap();
-    let p = core.scene.presented(core.tree.nodes[pop_i].id).unwrap();
+    let a = core.tree.node(pop_i).above.as_ref().unwrap();
+    let p = core.scene.presented(core.tree.node(pop_i).id).unwrap();
     let (mut pinh, mut pcold) = (Inh::default(), InhCold::default());
     let (_, k, _) = core.anchored_inh(pop_i, target_i, a, &p, &mut pinh, &mut pcold);
     assert_eq!(k, MIN_ZOOM);
@@ -235,8 +235,8 @@ fn non_finite_anchor_gaps_sanitize_to_zero_across_layout_fit_and_paint() {
         let mut rt0 = Runtime::new((zoom, 0.0), view, (800.0, 600.0), Env::new(true, 1.0));
         rt0.frame(0.0);
         let (pop0, target0) = (node_idx(&rt0, "pop"), node_idx(&rt0, "target"));
-        let a0 = rt0.core().tree.nodes[pop0].above.as_ref().unwrap().clone();
-        let p0 = rt0.core().scene.presented(rt0.core().tree.nodes[pop0].id).unwrap();
+        let a0 = rt0.core().tree.node(pop0).above.as_ref().unwrap().clone();
+        let p0 = rt0.core().scene.presented(rt0.core().tree.node(pop0).id).unwrap();
         let (mut inh0, mut cold0) = (Inh::default(), InhCold::default());
         rt0.core().anchored_inh_at(pop0, &a0, [100.0, 100.0, 180.0, 120.0], zoom, win, ScaleMotion::Still, &p0, &mut inh0, &mut cold0);
         let want_place = resolved_placement(
@@ -257,7 +257,7 @@ fn non_finite_anchor_gaps_sanitize_to_zero_across_layout_fit_and_paint() {
                 assert_eq!(r, rect_of(&rt0, key), "zoom={zoom} gap={bad_gap} key={key}");
             }
             let (pop_b, target_b) = (node_idx(&rt_bad, "pop"), node_idx(&rt_bad, "target"));
-            let ab = rt_bad.core().tree.nodes[pop_b].above.as_ref().unwrap();
+            let ab = rt_bad.core().tree.node(pop_b).above.as_ref().unwrap();
             assert_eq!(zoomed_gap(ab, zoom).gap, 0.0);
             assert_eq!(fit::fit_bound(ab, [100.0, 100.0, 180.0, 120.0], 800.0, win), want_fit);
             assert_eq!(
@@ -267,7 +267,7 @@ fn non_finite_anchor_gaps_sanitize_to_zero_across_layout_fit_and_paint() {
                 ),
                 want_place,
             );
-            let pb = rt_bad.core().scene.presented(rt_bad.core().tree.nodes[pop_b].id).unwrap();
+            let pb = rt_bad.core().scene.presented(rt_bad.core().tree.node(pop_b).id).unwrap();
             let (mut inh_b, mut cold_b) = (Inh::default(), InhCold::default());
             rt_bad.core().anchored_inh_at(pop_b, ab, [100.0, 100.0, 180.0, 120.0], zoom, win, ScaleMotion::Still, &pb, &mut inh_b, &mut cold_b);
             assert_eq!((inh_b.dx, inh_b.dy, inh_b.rigid), (inh0.dx, inh0.dy, inh0.rigid));
@@ -306,7 +306,7 @@ fn negative_and_non_finite_viewports_with_backdrop_boundary_never_panic() {
     let mut rt_ok = Runtime::new((), view, (400.0, 300.0), Env::new(true, 1.0));
     rt_ok.frame(0.0);
     let (ok_scrim, ok_target, ok_bound) = (node_idx(&rt_ok, "scrim"), node_idx(&rt_ok, "target"), node_idx(&rt_ok, "bound"));
-    let ok_a = rt_ok.core().tree.nodes[ok_scrim].above.as_ref().unwrap();
+    let ok_a = rt_ok.core().tree.node(ok_scrim).above.as_ref().unwrap();
 
     for (vp, expected_win) in [
         ((-100.0, 200.0), [0.0, 0.0, 0.0, 200.0]),
@@ -366,14 +366,14 @@ fn scaled_paint_helpers_handle_non_positive_and_overflowing_scale_ratios() {
         node_idx(&rt, "target"),
         node_idx(&rt, "bound"),
     );
-    let pop_p = rt.core().scene.presented(rt.core().tree.nodes[pop_i].id).unwrap();
-    let rect_p = rt.core().scene.presented(rt.core().tree.nodes[rect_i].id).unwrap();
+    let pop_p = rt.core().scene.presented(rt.core().tree.node(pop_i).id).unwrap();
+    let rect_p = rt.core().scene.presented(rt.core().tree.node(rect_i).id).unwrap();
     let inset_win = rt.core().anchor_window_bounds(false);
 
     {
         let core = rt.core();
-        let pop_a = core.tree.nodes[pop_i].above.as_ref().unwrap();
-        let rect_a = core.tree.nodes[rect_i].above.as_ref().unwrap();
+        let pop_a = core.tree.node(pop_i).above.as_ref().unwrap();
+        let rect_a = core.tree.node(rect_i).above.as_ref().unwrap();
         let (mut base_inh, mut base_cold) = (Inh::default(), InhCold::default());
         let base_k = core.anchored_inh_scaled(pop_i, target_i, pop_a, &pop_p, 1.0, &mut base_inh, &mut base_cold);
         let base_b = core.anchored_bounds_drawn_scaled(pop_i, false, inset_win, 1.0);
@@ -406,7 +406,7 @@ fn scaled_paint_helpers_handle_non_positive_and_overflowing_scale_ratios() {
     rt.core_mut().paint.drawn[target_i] = [0.0; 4];
     rt.core_mut().paint.drawn[bound_i] = [0.0; 4];
     let core = rt.core();
-    let pop_a = core.tree.nodes[pop_i].above.as_ref().unwrap();
+    let pop_a = core.tree.node(pop_i).above.as_ref().unwrap();
     let (mut pinh, mut pcold) = (Inh::default(), InhCold::default());
     let k = core.anchored_inh_scaled(pop_i, target_i, pop_a, &pop_p, f32::MAX, &mut pinh, &mut pcold);
     assert_eq!(k, MAX_ZOOM);
@@ -475,7 +475,7 @@ fn clear_and_store_resolved_anchor_reject_non_finite_dimensions_and_overflow() {
     rt.frame(0.0);
     for key in ["pop-inline", "pop-deferred"] {
         let idx = node_idx(&rt, key);
-        let n = &rt.tree.nodes[idx];
+        let n = rt.tree.node(idx);
         let nl = rt.node_local(idx);
         assert_eq!((nl.x, nl.y, nl.w, nl.h), (0.0, 0.0, 10.0, 10.0), "{key}");
         assert_eq!(rt.node_target(idx), [0.0; 4], "{key}");
@@ -642,7 +642,7 @@ fn far_side_anchor_overflow_suppresses_while_exact_max_and_start_clamp_stay_plac
         "pop-slight-over",
     ] {
         let idx = node_idx(&rt, key);
-        let n = &c.tree.nodes[idx];
+        let n = c.tree.node(idx);
         let nl = c.node_local(idx);
         assert_eq!((nl.x, nl.y, nl.w, nl.h), (0.0, 0.0, 10.0, 10.0), "{key}");
         assert_eq!(c.node_target(idx), [0.0; 4], "{key}");
@@ -668,7 +668,7 @@ fn far_side_anchor_overflow_suppresses_while_exact_max_and_start_clamp_stay_plac
     }
 
     let left_i = node_idx(&rt, "pop-left-clamp");
-    let left_n = &c.tree.nodes[left_i];
+    let left_n = c.tree.node(left_i);
     assert_eq!(c.node_target(left_i), [8.0, 8.0, 18.0, 18.0]);
     assert_eq!(
         left_n.cold.get().and_then(|cold| cold.rare.get()).and_then(|r| r.resolved_anchor),
@@ -676,7 +676,7 @@ fn far_side_anchor_overflow_suppresses_while_exact_max_and_start_clamp_stay_plac
     );
 
     let max_i = node_idx(&rt, "pop-exact-max");
-    let max_n = &c.tree.nodes[max_i];
+    let max_n = c.tree.node(max_i);
     assert_eq!(c.node_target(max_i), [f32::MAX, 8.0, f32::MAX, 18.0]);
     assert_eq!(
         max_n.cold.get().and_then(|cold| cold.rare.get()).and_then(|r| r.resolved_anchor),

@@ -18,9 +18,7 @@ fn find<S: 'static>(rt: &Runtime<S>, key: &str) -> ElementInfo {
 
 fn node_idx<S>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
@@ -68,7 +66,7 @@ fn dropping_vertical_scroll_prunes_state_and_resets_same_commit() {
     settle(&mut rt);
     scroll_to(&mut rt, "panel", 0.0, 180.0);
 
-    let panel_id = rt.tree.nodes[node_idx(&rt, "panel")].id;
+    let panel_id = rt.tree.node(node_idx(&rt, "panel")).id;
     assert_eq!(rt.scroll.scrolls[&panel_id].offset, 180.0);
     assert_eq!(rt.state.action_layout.get(), Some([0.0, -180.0, 160.0, 30.0]));
     let before = find(&rt, "action");
@@ -79,7 +77,7 @@ fn dropping_vertical_scroll_prunes_state_and_resets_same_commit() {
     rt.state.scrollable = false;
     rt.commit(&Tx::default());
 
-    assert_eq!(rt.tree.nodes[node_idx(&rt, "panel")].id, panel_id, "keyed node keeps identity");
+    assert_eq!(rt.tree.node(node_idx(&rt, "panel")).id, panel_id, "keyed node keeps identity");
     assert!(
         !rt.scroll.scrolls.contains_key(&panel_id),
         "scroll state must be pruned on the commit that drops .scroll(..)",
@@ -102,7 +100,7 @@ fn dropping_vertical_scroll_prunes_state_and_resets_same_commit() {
 
     rt.state.scrollable = true;
     rt.commit(&Tx::default());
-    assert_eq!(rt.tree.nodes[node_idx(&rt, "panel")].id, panel_id);
+    assert_eq!(rt.tree.node(node_idx(&rt, "panel")).id, panel_id);
     assert_eq!(rt.scroll.scrolls[&panel_id].offset, 0.0, "re-enabled scroll starts at 0");
     rt.frame(DT);
     let resumed = find(&rt, "action");
@@ -155,8 +153,8 @@ fn dropping_inner_scroll_keeps_outer_offset_and_updates_sticky() {
     scroll_to(&mut rt, "outer", 0.0, 50.0);
     scroll_to(&mut rt, "panel", 0.0, 192.0);
 
-    let outer_id = rt.tree.nodes[node_idx(&rt, "outer")].id;
-    let panel_id = rt.tree.nodes[node_idx(&rt, "panel")].id;
+    let outer_id = rt.tree.node(node_idx(&rt, "outer")).id;
+    let panel_id = rt.tree.node(node_idx(&rt, "panel")).id;
     assert_eq!(rt.scroll.scrolls[&outer_id].offset, 50.0);
     assert_eq!(rt.scroll.scrolls[&panel_id].offset, 192.0);
     assert_eq!(find(&rt, "action").scrolled, [0.0, 242.0]);
@@ -215,7 +213,7 @@ fn dropping_horizontal_and_xy_scroll_prunes_state_and_resets() {
         settle(&mut rt);
 
         scroll_to(&mut rt, "panel", 140.0, target_y);
-        let panel_id = rt.tree.nodes[node_idx(&rt, "panel")].id;
+        let panel_id = rt.tree.node(node_idx(&rt, "panel")).id;
         assert_eq!(find(&rt, "action").scrolled, [140.0, target_y], "two_axis={two_axis}");
         assert_eq!(
             rt.state.action_layout.get(),

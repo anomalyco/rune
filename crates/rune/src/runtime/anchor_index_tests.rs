@@ -67,7 +67,7 @@ fn painting_anchored_overlays_resolves_through_the_key_index() {
     rt.frame(2.0 / 60.0);
     let core = rt.core();
     assert!(core.key_index_for(&core.tree.nodes).is_some(), "a second paint of the same nodes indexes their keys");
-    for (i, n) in core.tree.nodes.iter().enumerate() {
+    for (i, n) in core.tree.walk_nodes() {
         if n.above.is_some() { assert_eq!(core.paint.drawn[i], before[i], "{:?} draws where scanning put it", n.key); }
     }
     let early = at(&core.tree.nodes, "early", None);

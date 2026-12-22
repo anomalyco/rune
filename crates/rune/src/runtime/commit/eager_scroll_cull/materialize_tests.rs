@@ -406,9 +406,7 @@ fn stale_epoch_node_layout_is_not_parked_on_commit_deferral() {
         let core = culled.core();
         let s = core
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some("row-10"))
+            .find_slot(|n| n.key.as_deref() == Some("row-10"))
             .unwrap();
         let e = super::subtree_end(&core.tree.nodes, s);
         let (sans, mono) = core.text.families();
@@ -765,7 +763,7 @@ fn keep_on_screen_and_scroll_anchor_fallback_pin_without_undef_all() {
             rt.frame(DT);
         }
         let core = rt.core();
-        let vp_idx = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("vp")).expect("vp");
+        let vp_idx = core.tree.find_slot(|n| n.key.as_deref() == Some("vp")).expect("vp");
         assert!(core.scroll.anchor_holds(&core.tree.nodes, vp_idx));
     }
 
@@ -798,7 +796,7 @@ fn keep_on_screen_and_scroll_anchor_fallback_pin_without_undef_all() {
             culled.frame(DT);
         }
         let core = culled.core();
-        let vp_idx = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("vp")).expect("vp");
+        let vp_idx = core.tree.find_slot(|n| n.key.as_deref() == Some("vp")).expect("vp");
         assert!(core.scroll.anchor_holds(&core.tree.nodes, vp_idx));
         culled.update(|s, tx| {
             s.tick += 1;

@@ -197,7 +197,7 @@ fn remount_during_exit_transition_refires_for_element_and_descendant() {
     rt.frame(1.0 / 60.0);
 
     // Panel must still be in tree.nodes as Exiting, yet cleared from mounted_seen.
-    let panel_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("panel")).expect("exiting panel stays in nodes");
+    let panel_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("panel")).expect("exiting panel stays in nodes");
     assert!(rt.core().subtree_exiting(panel_idx), "panel is mid-exit transition");
     assert!(rt.commit.mounted_seen_empty(), "exiting element and its descendant are cleared from mounted_seen");
 
@@ -590,7 +590,7 @@ fn logical_unmount_on_exiting_and_strict_pairing_across_mid_exit_remount() {
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
 
-    let panel_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("panel")).unwrap();
+    let panel_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("panel")).unwrap();
     assert!(rt.core().subtree_exiting(panel_idx), "panel is mid-exit transition");
     assert!(rt.commit.mounted_seen_empty() && rt.commit.unmount_armed_empty());
     assert_eq!(rt.state.log, vec!["+panel", "+inner", "-inner", "-panel"]);

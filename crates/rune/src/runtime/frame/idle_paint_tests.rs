@@ -154,7 +154,7 @@ fn quiet_repaint_splices_dirty_versioned_shape_bit_identically_across_len_transi
         assert!(!rt.core().has_dirty_versioned_shape());
 
         // Single-frame PaintKeep accounting stays exact.
-        let total = rt.core().tree.nodes.len() as u32;
+        let total = rt.core().tree.live_len() as u32;
         let (hits, misses) = rt.core().paint.keep_frame_counts();
         assert_eq!(hits + misses, total, "rev={next_rev}: single-frame keep count mismatch");
 
@@ -239,7 +239,7 @@ fn quiet_repaint_fallback_preserves_paint_keep_reuse_instead_of_cold_repaint() {
         !rt.core().paint.fast.or_init().last_repaint_spliced,
         "non-leaf versioned shape must exercise the fallback self.build() path"
     );
-    let total = rt.core().tree.nodes.len() as u32;
+    let total = rt.core().tree.live_len() as u32;
     let (hits, misses) = rt.core().paint.keep_frame_counts();
     assert_eq!(hits + misses, total);
     // Regression check: before advancing `keep.frame`, `second == true` forced `hits == 0`.
@@ -392,7 +392,7 @@ fn quiet_timer_unchanged_frames_skip_build_even_with_scroll_input_and_dirty_vers
     let mut presented = None;
     Presented::record(&mut presented, &rt, &cfg, false);
     let paints_after_boot = rt.core().paint_count();
-    let total_nodes = rt.core().tree.nodes.len() as u32;
+    let total_nodes = rt.core().tree.live_len() as u32;
 
     // Step 5 resting quiet timer wakes with dt > 50 ms while passive shape rev advances every wake.
     for step in 1..=5u64 {

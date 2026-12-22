@@ -55,7 +55,7 @@ fn deferred_offscreen_rows_fast_copy_across_width_and_height_resize_and_scroll()
     unculled.frame(0.0);
 
     assert!(
-        culled.core().tree.nodes.iter().any(|n| n.deferred_offscreen()),
+        culled.core().tree.find_slot(|n| n.deferred_offscreen()).is_some(),
         "expected offscreen rows to be deferred on culled runtime"
     );
 
@@ -166,20 +166,16 @@ fn deferred_offscreen_rows_fast_copy_across_width_and_height_resize_and_scroll()
     let r80_idx = culled
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("r80"))
+        .find_slot(|n| n.key.as_deref() == Some("r80"))
         .unwrap();
     let r80_u_idx = unculled
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("r80"))
+        .find_slot(|n| n.key.as_deref() == Some("r80"))
         .unwrap();
     for offset in 0..=2 {
-        let cn = &culled.core().tree.nodes[r80_idx + offset];
-        let un = &unculled.core().tree.nodes[r80_u_idx + offset];
+        let cn = culled.core().tree.node(r80_idx + offset);
+        let un = unculled.core().tree.node(r80_u_idx + offset);
         assert!(!cn.deferred_offscreen());
         assert_eq!(culled.node_local_of(cn), unculled.node_local_of(un), "materialized local mismatch at {}", cn.path);
         assert_eq!(culled.node_target(r80_idx + offset), unculled.node_target(r80_u_idx + offset), "materialized target mismatch at {}", cn.path);
@@ -250,9 +246,9 @@ fn relayout_width_resize_skips_deferred_rows_and_scroll_materializes_exact_width
     culled.frame(4.0 / 60.0);
     unculled.frame(4.0 / 60.0);
 
-    let r80_c = culled.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("r80")).unwrap();
-    let r80_u = unculled.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("r80")).unwrap();
-    let r80_id = culled.core().tree.nodes[r80_c].id;
+    let r80_c = culled.core().tree.find_slot(|n| n.key.as_deref() == Some("r80")).unwrap();
+    let r80_u = unculled.core().tree.find_slot(|n| n.key.as_deref() == Some("r80")).unwrap();
+    let r80_id = culled.core().tree.node(r80_c).id;
     assert_eq!(culled.node_local(r80_c).w, 820.0);
     assert_eq!(
         culled.core().scene.get(r80_id, rune_motion::prop::FRAME).map(|r| r.w),
@@ -261,8 +257,8 @@ fn relayout_width_resize_skips_deferred_rows_and_scroll_materializes_exact_width
     );
     assert_eq!(culled.core().paint.drawn[r80_c][2], 820.0);
     for off in 0..=2 {
-        let cn = &culled.core().tree.nodes[r80_c + off];
-        let un = &unculled.core().tree.nodes[r80_u + off];
+        let cn = culled.core().tree.node(r80_c + off);
+        let un = unculled.core().tree.node(r80_u + off);
         assert!(!cn.deferred_offscreen());
         assert_eq!(culled.node_local_of(cn), unculled.node_local_of(un));
         assert_eq!(culled.node_target(r80_c + off), unculled.node_target(r80_u + off));
@@ -303,9 +299,9 @@ fn deferred_offscreen_text_skips_shape_key_and_keys_on_materialize() {
     culled.frame(1.0 / 60.0);
     unculled.frame(1.0 / 60.0);
 
-    let r80_c = culled.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("r80")).unwrap();
+    let r80_c = culled.core().tree.find_slot(|n| n.key.as_deref() == Some("r80")).unwrap();
     {
-        let meta = &culled.core().tree.nodes[r80_c + 2];
+        let meta = culled.core().tree.node(r80_c + 2);
         assert!(meta.deferred_offscreen());
         assert!(
             meta.text_spec().unwrap().shape().is_none(),
@@ -322,9 +318,9 @@ fn deferred_offscreen_text_skips_shape_key_and_keys_on_materialize() {
     culled.frame(2.0 / 60.0);
     unculled.frame(2.0 / 60.0);
 
-    let r80_u = unculled.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("r80")).unwrap();
-    let meta_c = &culled.core().tree.nodes[r80_c + 2];
-    let meta_u = &unculled.core().tree.nodes[r80_u + 2];
+    let r80_u = unculled.core().tree.find_slot(|n| n.key.as_deref() == Some("r80")).unwrap();
+    let meta_c = culled.core().tree.node(r80_c + 2);
+    let meta_u = unculled.core().tree.node(r80_u + 2);
     assert!(!meta_c.deferred_offscreen());
     assert_eq!(meta_c.text_spec().unwrap().shape(), meta_u.text_spec().unwrap().shape());
     assert_eq!(culled.node_local_of(meta_c), unculled.node_local_of(meta_u));
@@ -366,12 +362,10 @@ fn ancestor_memo_span_wakeup_lands_exact_scene_width_after_resize() {
     let r80 = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("r80"))
+        .find_slot(|n| n.key.as_deref() == Some("r80"))
         .unwrap();
     assert!(
-        rt.core().tree.nodes[r80 + 1].deferred_offscreen(),
+        rt.core().tree.node(r80 + 1).deferred_offscreen(),
         "r80 children must start deferred offscreen"
     );
 
@@ -394,12 +388,10 @@ fn ancestor_memo_span_wakeup_lands_exact_scene_width_after_resize() {
     let r80_now = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("r80"))
+        .find_slot(|n| n.key.as_deref() == Some("r80"))
         .unwrap();
-    let r80_id = rt.core().tree.nodes[r80_now].id;
-    assert!(!rt.core().tree.nodes[r80_now + 1].deferred_offscreen());
+    let r80_id = rt.core().tree.node(r80_now).id;
+    assert!(!rt.core().tree.node(r80_now + 1).deferred_offscreen());
     assert_eq!(rt.node_local(r80_now).w, 820.0);
     assert_eq!(
         rt.core()
@@ -475,13 +467,11 @@ fn isolated_splice_shifting_list_with_equal_node_count_keeps_relayout_sound() {
 
     let mut culled = make(false);
     let mut unculled = make(true);
-    let len_before = culled.core().tree.nodes.len();
+    let len_before = culled.core().tree.live_len();
     let list_before = culled
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("list"))
+        .find_slot(|n| n.key.as_deref() == Some("list"))
         .unwrap();
 
     // Isolated RetainedRegion splice removing 2 nodes before `list` and adding 2 after `list`
@@ -497,13 +487,11 @@ fn isolated_splice_shifting_list_with_equal_node_count_keeps_relayout_sound() {
         rt.frame(1.0 / 60.0);
     }
 
-    assert_eq!(culled.core().tree.nodes.len(), len_before);
+    assert_eq!(culled.core().tree.live_len(), len_before);
     let list_after = culled
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("list"))
+        .find_slot(|n| n.key.as_deref() == Some("list"))
         .unwrap();
     assert_eq!(list_after + 2, list_before, "expected list_idx to shift by -2");
 
@@ -513,7 +501,7 @@ fn isolated_splice_shifting_list_with_equal_node_count_keeps_relayout_sound() {
     culled.frame(2.0 / 60.0);
     unculled.frame(2.0 / 60.0);
 
-    assert_eq!(culled.core().tree.nodes.len(), unculled.core().tree.nodes.len());
+    assert_eq!(culled.core().tree.live_len(), unculled.core().tree.live_len());
     for (i, (cn, un)) in culled
         .core()
         .tree

@@ -448,7 +448,7 @@ fn a11y_cost() {
     }).collect();
     let nodes = rt.accessibility_tree().nodes.len();
     println!("a11y_cost elements={} nodes={nodes} commit_us={:.0} commit_active_us={:.0} full_us={:.0} incremental_us={:.0} scroll_us={:.1} idle_turn_us={:.2}",
-        rt.tree.nodes.len(), median(off), median(on), median(full), median(incremental), median(scroll), median(idle));
+        rt.tree.live_len(), median(off), median(on), median(full), median(incremental), median(scroll), median(idle));
 }
 
 #[test]
@@ -515,7 +515,7 @@ fn scaled_text_and_long_field_lines_use_drawn_scale_and_invalidate() {
     let make_text = |scale: f32| {
         let mut rt = Runtime::new(scale, scaled_text_view, (500.0, 200.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("t")).unwrap();
+        let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("t")).unwrap();
         rt.core().a11y_lines(i).unwrap().1
     };
     let l1 = make_text(1.0);
@@ -539,7 +539,7 @@ fn scaled_text_and_long_field_lines_use_drawn_scale_and_invalidate() {
     let big_text = "long line for a11y scaling test\n".repeat(2500);
     let mut rt = Runtime::new(LongScaled { edit: TextEdit::new(big_text), scale: 1.0 }, long_view, (600.0, 400.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("big")).unwrap();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("big")).unwrap();
     assert!(rt.core().a11y_uses_long_field(i), "fixture must use the long-field path");
     rt.a11y_activate("Long");
     let first = rt.a11y_update().expect("initial tree");
@@ -554,7 +554,7 @@ fn scaled_text_and_long_field_lines_use_drawn_scale_and_invalidate() {
 
     rt.update(|s, tx| { s.scale = 2.0; tx.instant(); });
     rt.frame(1.0 / 60.0);
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("big")).unwrap();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("big")).unwrap();
     let print2 = rt.core().a11y_lines_box_print(i, &walk);
     assert_ne!(print1, print2, "a11y_lines_box_print must change when drawn_scale changes");
     let update = rt.a11y_update().expect("scale change emits updated long-field lines");
@@ -610,8 +610,8 @@ fn a11y_active_descendant_and_labelled_by_skip_exiting_shadow() {
     rt.frame(0.0);
     rt.update(|s, _| *s = false);
     rt.frame(1.0 / 60.0);
-    let list_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("list")).unwrap();
-    let live_item = rt.tree.nodes.iter().enumerate().position(|(i, n)| n.key.as_deref() == Some("item") && !rt.core().subtree_exiting(i)).unwrap();
+    let list_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("list")).unwrap();
+    let live_item = rt.tree.walk_nodes().position(|(i, n)| n.key.as_deref() == Some("item") && !rt.core().subtree_exiting(i)).unwrap();
     assert_eq!(rt.core().a11y_active_descendant(list_idx), Some(live_item), "exiting child must not shadow live active_descendant");
 
     // 2. a11y_keyed (labelled_by): exiting local key must not shadow live outer key.
@@ -629,8 +629,8 @@ fn a11y_active_descendant_and_labelled_by_skip_exiting_shadow() {
     rt.frame(0.0);
     rt.update(|s, _| *s = false);
     rt.frame(1.0 / 60.0);
-    let btn_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("btn")).unwrap();
-    let outer_title = rt.tree.nodes.iter().enumerate().position(|(i, n)| n.key.as_deref() == Some("title") && !rt.core().subtree_exiting(i)).unwrap();
+    let btn_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("btn")).unwrap();
+    let outer_title = rt.tree.walk_nodes().position(|(i, n)| n.key.as_deref() == Some("title") && !rt.core().subtree_exiting(i)).unwrap();
     assert_eq!(rt.core().a11y_keyed(btn_idx, "title"), Some(outer_title), "exiting inner key must not shadow live outer key");
 }
 
@@ -945,11 +945,11 @@ fn a11y_show_context_menu_on_link_lays_out_only_that_link() {
     let mut rt = Runtime::new(Doc { body, links, menus: Vec::new() }, view, (180.0, 500.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let i = rt.tree.nodes.iter().position(|n| n.text().is_some()).expect("text node");
-    let node_id = rt.tree.nodes[i].id;
+    let i = rt.tree.find_slot(|n| n.text().is_some()).expect("text node");
+    let node_id = rt.tree.node(i).id;
     let drawn_boxes = rt.core().link_boxes(i, rt.core().drawn_box(i));
     let link_index = |rt: &Runtime<Doc>, id: &str| {
-        rt.core().tree.nodes[i].text().unwrap().cold.links.iter().position(|l| l.id == id).unwrap()
+        rt.core().tree.node(i).text().unwrap().cold.links.iter().position(|l| l.id == id).unwrap()
     };
     let wrapped_k = link_index(&rt, "wrapped");
     let wrapped_boxes = drawn_boxes.iter().filter(|(j, _)| *j == wrapped_k).count();

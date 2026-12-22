@@ -22,7 +22,7 @@ const WHITE: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
 const PROSE: &str = "Interactive divider resize verifies exact wrapping line breaks, cursor geometry, hit offsets, copy selection, inline pills, and overlays without cloning shaped runs.";
 
 fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a super::Node {
-    let present = rt.core().commit.memo.present_len.min(rt.core().tree.nodes.len());
+    let present = rt.core().commit.memo.present_len.min(rt.core().tree.live_len());
     rt.core().tree.nodes[..present]
         .iter()
         .find(|n| n.key.as_deref() == Some(key))
@@ -160,12 +160,12 @@ fn snapshot_text_parity(nodes: &[super::Node], n: &super::Node, geom: crate::run
 
 fn assert_full_tree_parity<S: 'static>(a: &Runtime<S>, b: &Runtime<S>, label: &str) {
     assert_eq!(a.stats.commits, b.stats.commits, "{label}: commits");
-    let a_present = a.core().commit.memo.present_len.min(a.core().tree.nodes.len());
-    let b_present = b.core().commit.memo.present_len.min(b.core().tree.nodes.len());
+    let a_present = a.core().commit.memo.present_len.min(a.core().tree.live_len());
+    let b_present = b.core().commit.memo.present_len.min(b.core().tree.live_len());
     assert_eq!(a_present, b_present, "{label}: present_len");
-    assert_eq!(a.core().tree.nodes.len(), b.core().tree.nodes.len(), "{label}: total nodes");
+    assert_eq!(a.core().tree.live_len(), b.core().tree.live_len(), "{label}: total nodes");
     for i in 0..a_present {
-        let (na, nb) = (&a.core().tree.nodes[i], &b.core().tree.nodes[i]);
+        let (na, nb) = (a.core().tree.node(i), b.core().tree.node(i));
         assert_eq!(na.key, nb.key, "{label}: key at {i}");
         assert_eq!(na.text_epoch(), nb.text_epoch(), "{label}: text_epoch at {i} ({:?})", na.key);
         assert_eq!(snapshot_text_parity(&a.core().tree.nodes, na, a.core().geom()), snapshot_text_parity(&b.core().tree.nodes, nb, b.core().geom()), "{label}: node {i} ({:?})", na.key);

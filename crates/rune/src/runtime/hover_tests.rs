@@ -149,12 +149,12 @@ fn children_of_an_exiting_parent_stop_hovering_and_pressing() {
     rt.frame(1.0 / 60.0);
 
     // Move pointer onto the child of the exiting panel while the panel is mid-exit.
-    let btn_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("btn")).expect("child still in exiting subtree");
-    assert!(rt.core().subtree_exiting(btn_idx) && !rt.core().is_exiting(rt.tree.nodes[btn_idx].id), "only parent holds Exiting phase");
+    let btn_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("btn")).expect("child still in exiting subtree");
+    assert!(rt.core().subtree_exiting(btn_idx) && !rt.core().is_exiting(rt.tree.node(btn_idx).id), "only parent holds Exiting phase");
     rt.pointer_move(20.0, 20.0);
     rt.frame(1.0 / 60.0);
 
-    let btn_id = rt.tree.nodes[btn_idx].id;
+    let btn_id = rt.tree.node(btn_idx).id;
     let target = rt.scene.store().target(btn_id, P_HOVER).unwrap_or(0.0);
     assert_eq!(target, 0.0, "child of exiting parent must not light hover");
     assert!(rt.core().hovered_alone().is_none(), "child of exiting parent must not claim hover_alone");
@@ -803,9 +803,9 @@ fn hovered_node_scrolled_offscreen_resets_hover_track() {
         rt.pointer_move(60.0, 15.0);
         rt.frame(1.0 / 120.0);
 
-        let row0_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("row-0")).unwrap();
-        let grp0_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("group-0")).unwrap();
-        let (row0_id, grp0_id) = (rt.tree.nodes[row0_idx].id, rt.tree.nodes[grp0_idx].id);
+        let row0_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("row-0")).unwrap();
+        let grp0_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("group-0")).unwrap();
+        let (row0_id, grp0_id) = (rt.tree.node(row0_idx).id, rt.tree.node(grp0_idx).id);
         assert!(rt.paint.seen()[row0_idx], "row-0 starts visible");
         assert_eq!(rt.scene.get(row0_id, P_HOVER).unwrap_or(0.0), 1.0, "row-0 starts hovered");
         assert_eq!(rt.scene.get(grp0_id, P_HOVER).unwrap_or(0.0), 1.0, "group-0 starts hovered");

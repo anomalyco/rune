@@ -75,9 +75,7 @@ pub(super) fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
 pub(super) fn node_index_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<usize> {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
 }
 
 fn paint_pos<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
@@ -249,7 +247,7 @@ fn clipped_scrollable_trigger_inside_modal_portals_above_scrim_and_tracks_scroll
 
     let host_idx = node_index_by_key(&rt, "popover-host").unwrap();
     let pop_idx = node_index_by_key(&rt, "pop").unwrap();
-    assert_eq!(rt.core().tree.nodes[pop_idx].parent(), Some(host_idx));
+    assert_eq!(rt.core().tree.node(pop_idx).parent(), Some(host_idx));
     assert!(paint_pos(&rt, "pop") > paint_pos(&rt, "modal-scrim"));
     assert!(paint_pos(&rt, "pop") > paint_pos(&rt, "outer-modal"));
     assert_eq!(pop.path, format!("{}/#p/pop", elem(&rt, "row-1").path));

@@ -21,8 +21,8 @@ fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, st
     let ma = memo_rt.core();
     let fb = fresh_rt.core();
     assert_eq!(
-        ma.tree.nodes.len(),
-        fb.tree.nodes.len(),
+        ma.tree.live_len(),
+        fb.tree.live_len(),
         "{step}: node count"
     );
     for (idx, (a, b)) in ma.tree.nodes.iter().zip(&fb.tree.nodes).enumerate() {

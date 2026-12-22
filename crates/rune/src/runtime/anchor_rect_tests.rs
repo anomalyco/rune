@@ -274,7 +274,7 @@ fn anchored_rect_adversarial_inputs_suppress_and_preserve_selection_visibility()
     );
     rt.frame(0.0);
     assert_eq!(rt.presented("pop").unwrap().0, [100.0, 80.0, 80.0, 30.0]);
-    let txt_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("pop-text")).unwrap();
+    let txt_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("pop-text")).unwrap();
     assert!(!rt.core().is_text_hidden(txt_idx), "text inside valid rect overlay must stay selectable");
 
     // Negative width/height clamps to 0x0 at [x, y] instead of suppressing.
@@ -305,7 +305,7 @@ fn anchored_rect_adversarial_inputs_suppress_and_preserve_selection_visibility()
         rt_bad.frame(0.0);
         assert_eq!(rt_bad.presented("pop").unwrap(), ([0.0; 4], 0.0), "invalid rect {bad:?} must suppress overlay");
         assert_eq!(rt_bad.state.seen.get(), None, "invalid rect {bad:?} must clear resolved_anchor");
-        let idx = rt_bad.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("pop-text")).unwrap();
+        let idx = rt_bad.core().tree.find_slot(|n| n.key.as_deref() == Some("pop-text")).unwrap();
         assert!(rt_bad.core().is_text_hidden(idx), "text inside invalid rect {bad:?} must be hidden");
     }
 }

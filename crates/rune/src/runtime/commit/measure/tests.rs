@@ -160,7 +160,7 @@ fn non_committing_measure_reuses_spare_layout_accounts_bytes_and_drops_on_trim_a
         .expect("spare_layout retained after non-committing probe")
         .storage_stats();
     assert_eq!(stats1.live_nodes, 0, "stashed spare_layout must retain zero live nodes");
-    assert!(stats1.slot_capacity >= rt.core().tree.nodes.len());
+    assert!(stats1.slot_capacity >= rt.core().tree.live_len());
     assert!(stats1.total_retained_bytes > 0);
     let bytes_with_spare = rt.core().commit.layout_and_virtuals_bytes();
 
@@ -194,7 +194,7 @@ fn assert_node_index_matches_tree(core: &RuntimeCore) {
     assert!(core.tree.node_index.is_synced_len(nodes.len()), "node_index must remain synced after probe discard");
     for (i, n) in nodes.iter().enumerate() {
         assert_eq!(
-            core.tree.node_index.get(&n.id).copied(),
+            core.tree.slot_of_id(n.id),
             Some(i),
             "node_index entry mismatch at index {i} for {:?}",
             n.path
@@ -294,14 +294,14 @@ fn non_committing_probe_restores_node_index_after_same_length_node_id_replacemen
     let mut rt = crate::Runtime::new(false, swap_view, (100.0, 60.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let a_id = rt.core().tree.path_ids["root/a"];
-    let len0 = rt.core().tree.nodes.len();
+    let len0 = rt.core().tree.live_len();
     let next_id0 = rt.core().tree.next_id;
     let path_ids_len0 = rt.core().tree.path_ids.len();
 
     rt.update(|s, _| *s = true);
     let _ = rt.content_height();
 
-    assert_eq!(rt.core().tree.nodes.len(), len0);
+    assert_eq!(rt.core().tree.live_len(), len0);
     assert_eq!(rt.core().tree.next_id, next_id0, "probe must not advance tree.next_id");
     assert_eq!(rt.core().tree.path_ids.len(), path_ids_len0, "probe must not leave entries in tree.path_ids");
     assert!(!rt.core().tree.path_ids.contains_key("root/b"), "uncommitted probe path leaked into path_ids");

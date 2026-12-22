@@ -175,7 +175,7 @@ fn editing_one_leaf_skips_unchanged_memoized_sibling_subtrees() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    let total_nodes = rt.core().tree.nodes.len();
+    let total_nodes = rt.core().tree.live_len();
     assert!(total_nodes > 200, "expected a large tree, got {total_nodes}");
 
     let (mut link, mut mirror) = activate_mirror(&mut rt);

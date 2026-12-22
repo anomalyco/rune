@@ -273,9 +273,9 @@ fn tab_switch_under_resized_resting_parent_skips_new_paint_changed_and_paints_id
     assert!(changed.contains(&panel_id), "resized resting panel must emit in paint_changed");
     assert!(
         !changed.iter().any(|&id| {
-            lazy.core().tree.nodes.iter().any(|n| {
+            lazy.core().tree.find_slot(|n| {
                 n.id == id && n.key.as_deref().is_some_and(|k| k.starts_with("t1-"))
-            })
+            }).is_some()
         }),
         "newly mounted resting rows must not enter paint_changed"
     );
@@ -295,7 +295,7 @@ fn assert_relayout_parity<S: 'static>(
     label: &str,
 ) {
     let (fc, gc) = (fast.core(), general.core());
-    assert_eq!(fc.tree.nodes.len(), gc.tree.nodes.len(), "{label}: node count");
+    assert_eq!(fc.tree.live_len(), gc.tree.live_len(), "{label}: node count");
     assert_eq!(fc.tree.nodes_gen(), gc.tree.nodes_gen(), "{label}: nodes_gen");
     assert_eq!(fc.stats.relayouts, gc.stats.relayouts, "{label}: relayouts");
     assert_eq!(

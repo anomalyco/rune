@@ -72,7 +72,7 @@ fn assert_runs_parity(tree: &rune_a11y::TreeUpdate, key: &str, expected_value: &
 }
 
 fn assert_byte_roundtrip<S: 'static>(rt: &Runtime<S>, key: &str) {
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect("tree node");
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).expect("tree node");
     let (content, lines) = rt.core().a11y_lines(i).expect("a11y_lines");
     for (k, l) in lines.iter().enumerate() {
         for c in 0..l.lengths.len() {
@@ -89,7 +89,7 @@ fn assert_byte_roundtrip<S: 'static>(rt: &Runtime<S>, key: &str) {
 }
 
 fn assert_selection_matches_byte<S: 'static>(rt: &Runtime<S>, tree: &rune_a11y::TreeUpdate, key: &str, byte: usize) {
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect("tree node");
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).expect("tree node");
     let (_, lines) = rt.core().a11y_lines(i).expect("a11y_lines");
     let (k, c) = runs::position(&lines, byte).expect("position for selection byte");
     let (_, node, runs) = run_nodes_for(tree, key);
@@ -132,7 +132,7 @@ fn multiline_60kib_typing_and_ime_preedit_commit_preserve_runs_and_selection() {
     rt.frame(0.0);
     let _ = rt.a11y_update();
 
-    let note_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("note")).unwrap();
+    let note_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("note")).unwrap();
     assert!(!rt.core().a11y_uses_long_field(note_idx), "60 KiB note must use TextRun path");
 
     let tree0 = rt.accessibility_tree();
@@ -208,7 +208,7 @@ fn mixed_bidi_combining_and_crlf_runs_preserve_directions_links_and_geometry() {
     }
 
     let (_, edit_node, edit_runs) = run_nodes_for(&tree, "bidi-edit");
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("bidi-edit")).unwrap();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("bidi-edit")).unwrap();
     let (_, lines) = rt.core().a11y_lines(i).unwrap();
     let (ak, ac) = runs::position(&lines, sel_a).unwrap();
     let (fk, fc) = runs::position(&lines, sel_b).unwrap();
@@ -329,7 +329,7 @@ fn line_cache_hit_and_long_field_over_64kib_fallback_preserve_parity() {
     }
 
     // Long field (> 64 KiB) falls back to `LINES_BOX_CLASS` + `LINE_CLASS` visual lines.
-    let huge_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("huge")).unwrap();
+    let huge_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("huge")).unwrap();
     assert!(rt.core().a11y_uses_long_field(huge_idx));
     let (huge_id, huge_node, huge_runs) = run_nodes_for(&warm_tree, "huge");
     assert!(huge_runs.is_empty(), "long field must not emit TextRun children");

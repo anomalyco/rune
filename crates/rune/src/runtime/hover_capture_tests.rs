@@ -840,7 +840,7 @@ fn hovered_link_and_link_states_align_with_capture_under_ancestor_secondary_capt
 
     let mut rt = Runtime::new(State::default(), view, (280.0, 60.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let doc_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("doc")).unwrap();
+    let doc_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("doc")).unwrap();
     let (l1x, l1y) = rt.find("https://example.com/1").unwrap();
     let (l2x, l2y) = rt.find("https://example.com/2").unwrap();
     let mid_x = (l1x + l2x) * 0.5;

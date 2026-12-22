@@ -429,7 +429,7 @@ fn relayout_has_inputs_guard_and_all_moved_spans_parity() {
         unculled.frame(DT);
         assert_eq!(culled.stats.layout_commit_kind, Some("relayout"));
         assert_eq!(culled.paint_keep_mismatches(), 0);
-        let r50 = culled.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("r50")).unwrap();
+        let r50 = culled.core().tree.find_slot(|n| n.key.as_deref() == Some("r50")).unwrap();
         assert_eq!(culled.node_local(r50), unculled.node_local(r50));
         assert_eq!(culled.node_target(r50), unculled.node_target(r50));
     }
@@ -472,8 +472,8 @@ fn relayout_has_inputs_guard_and_all_moved_spans_parity() {
     culled.frame(DT);
     unculled.frame(DT);
     assert!(!culled.core().commit.apply_scratch.prev_summary.flags.inputs.is_empty());
-    assert_eq!(culled.core().commit.layout.live_count(), culled.core().tree.nodes.len());
-    let field_i = culled.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("field")).unwrap();
+    assert_eq!(culled.core().commit.layout.live_count(), culled.core().tree.live_len());
+    let field_i = culled.core().tree.find_slot(|n| n.key.as_deref() == Some("field")).unwrap();
     let w0 = culled.node_local(field_i).w;
     for (w, invalidate) in [(780.0f32, false), (620.0, true)] {
         if invalidate {

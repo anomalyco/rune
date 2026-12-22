@@ -443,7 +443,7 @@ fn has_drop_targets_tracks_mount_unmount_exiting_modal_root_and_rejects() {
     // Unmounting an exiting node keeps it in the tree while exiting, but it must not count.
     rt.update(|s, _| s.child_drop = false);
     rt.frame(1.0 / 60.0);
-    assert!(rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some("drop")), "exiting node still present");
+    assert!(rt.tree.find_slot(|n| n.key.as_deref() == Some("drop")).is_some(), "exiting node still present");
     assert!(!rt.core().has_drop_targets(), "exiting drop target must not count");
 
     // Modal without drop targets hides a background drop target.

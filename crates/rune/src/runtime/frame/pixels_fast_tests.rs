@@ -97,7 +97,7 @@ fn pixels_only_same_size_update_skips_build_and_updates_cpu_and_gpu_uploads() {
     Presented::record(&mut presented, &rt, &cfg, false);
 
     let paint0 = rt.core().paint_count();
-    let total_nodes = rt.core().tree.nodes.len() as u32;
+    let total_nodes = rt.core().tree.live_len() as u32;
     let stream_inst = rt
         .core()
         .instances

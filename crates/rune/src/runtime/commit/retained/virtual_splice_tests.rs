@@ -119,9 +119,9 @@ fn el_rect_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 }
 
 fn byte_x<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> f32 {
-    let i = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(key))
+    let i = rt.core().tree.find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"));
-    let n = &rt.core().tree.nodes[i];
+    let n = rt.core().tree.node(i);
     let left = rt.core().node_target(i)[0] + rt.core().node_inset(n)[0];
     if byte == 0 { return left + 0.5; }
     let scale = rt.core().env.scale;

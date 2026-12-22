@@ -250,7 +250,7 @@ fn empty_pinned_exterior_overlay_target_admits_with_bit_exact_parity_and_hit_foc
         rt_ref.frame(0.0);
         settle(&mut rt_bounded, &mut rt_ref);
 
-        let total_nodes = rt_bounded.core().tree.nodes.len();
+        let total_nodes = rt_bounded.core().tree.live_len();
         assert!(
             total_nodes > 600,
             "{name}: expected >600 nodes, got {total_nodes}"

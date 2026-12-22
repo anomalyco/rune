@@ -10,9 +10,7 @@ use crate::{Color, Cx, El, Env, RetainedRegion, Runtime, TextEdit, TextStyle, co
 fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
@@ -107,7 +105,7 @@ fn in_place_retained_splice_enables_fast_clean_own_with_parity() {
         };
         let (mut rt_verify, mut rt_copy, mut rt_full) = (make(false), make(true), make(false));
         let start = node_idx(&rt_verify, "composer-host") + 1;
-        let total = rt_verify.core().tree.nodes.len();
+        let total = rt_verify.core().tree.live_len();
         let post_box_idx = has_suffix.then(|| node_idx(&rt_verify, "post-box"));
         let end = post_box_idx.unwrap_or(total);
         let pre_box_idx = node_idx(&rt_verify, "pre-box");
@@ -117,8 +115,8 @@ fn in_place_retained_splice_enables_fast_clean_own_with_parity() {
         } else {
             vec![(0, start as u32)]
         };
-        let ext_epoch_verify = rt_verify.core().tree.nodes[ext_input_idx].epoch;
-        let ext_epoch_copy = rt_copy.core().tree.nodes[ext_input_idx].epoch;
+        let ext_epoch_verify = rt_verify.core().tree.node(ext_input_idx).epoch;
+        let ext_epoch_copy = rt_copy.core().tree.node(ext_input_idx).epoch;
 
         // Step 1 warms `PaintKeep::end` / `fits_stamp`; step >= 2 asserts `last_clean_span_fast`
         // whenever the process-wide `EPOCH` did not advance concurrently between `note_same_id_topo`
@@ -149,7 +147,7 @@ fn in_place_retained_splice_enables_fast_clean_own_with_parity() {
                 assert_eq!(rt.core().commit.memo_reuse.in_place_retained_splices, step, "{label}");
                 assert_eq!(rt.retained_stats().splices, step, "{label}: splices");
                 assert_eq!(rt.retained_stats().fallbacks, 0, "{label}: fallbacks");
-                assert_eq!(rt.core().tree.nodes[ext_input_idx].epoch, ext_epoch, "{label}: ext-input epoch");
+                assert_eq!(rt.core().tree.node(ext_input_idx).epoch, ext_epoch, "{label}: ext-input epoch");
                 let k = rt.core().paint.keep.or_init();
                 assert!(k.on && k.last_same_topo_fast, "{label}: same_topo_fast");
                 assert_eq!(k.same_topo_clean_spans(), expected_spans.as_slice(), "{label}: clean_spans");

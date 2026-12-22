@@ -641,8 +641,8 @@ fn horizontal_scroll_shelf_navigates_and_reveals_offscreen_cards() {
         press(&mut rt, Key::Right);
         assert_eq!(focused_key(&rt).as_deref(), Some(format!("card-{i}").as_str()));
     }
-    let shelf_idx = rt.tree.nodes.iter().position(|n| n.named("shelf")).expect("shelf node");
-    let scroll_x = rt.scroll.scrolls.get(&rt.tree.nodes[shelf_idx].id).expect("shelf scroll").x.offset;
+    let shelf_idx = rt.tree.find_slot(|n| n.named("shelf")).expect("shelf node");
+    let scroll_x = rt.scroll.scrolls.get(&rt.tree.node(shelf_idx).id).expect("shelf scroll").x.offset;
     assert!(scroll_x > 100.0, "expected horizontal scroll-into-view, got {scroll_x}");
 
     // Enter activates focused card via Cx::press_on_return().

@@ -493,7 +493,7 @@ fn multi_pass_solver_and_placement_telemetry_sums_all_passes_preserving_layout_n
     let mut rt = Runtime::new((), view, (240.0, 160.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let total = rt.core().tree.nodes.len();
+    let total = rt.core().tree.live_len();
     assert_eq!(rt.stats.layout_nodes, total);
     assert_eq!(rt.stats.layout_total_nodes, total);
     assert_eq!(rt.stats.layout_commit_kind, Some("rebuild"));

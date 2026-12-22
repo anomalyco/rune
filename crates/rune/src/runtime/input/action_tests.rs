@@ -622,9 +622,7 @@ fn drag_end_chains_flags_after_os_text_move() {
     rt.frame(1.0);
     let fi = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("a"))
+        .find_slot(|n| n.key.as_deref() == Some("a"))
         .expect("field node");
     let rect = rt
         .elements()
@@ -816,9 +814,7 @@ fn tx_took_and_declining_input_handlers_retract_retained_only() {
     rt.frame(0.0);
     let outer_idx = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("outer"))
+        .find_slot(|n| n.key.as_deref() == Some("outer"))
         .expect("outer node");
     let down = KeyEvent { key: Key::Down, mods: Mods::default() };
 
@@ -926,15 +922,13 @@ fn continuous_actions_share_node_path_allocation() {
 
     let find = |k| {
         rt.tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some(k))
+            .find_slot(|n| n.key.as_deref() == Some(k))
             .unwrap()
     };
     let (ti, ri, si) = (find("target"), find("rows"), find("scroll"));
-    let tptr = rt.tree.nodes[ti].path.as_str().as_ptr();
-    let rptr = rt.tree.nodes[ri].path.as_str().as_ptr();
-    let sid = rt.tree.nodes[si].id;
+    let tptr = rt.tree.node(ti).path.as_str().as_ptr();
+    let rptr = rt.tree.node(ri).path.as_str().as_ptr();
+    let sid = rt.tree.node(si).id;
 
     let (tx, ty) = rt.find("target").unwrap();
     rt.pointer_move(tx, ty);

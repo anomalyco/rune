@@ -51,9 +51,7 @@ fn max_channel_diff(a: &[u8], b: &[u8]) -> u8 {
 fn key_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
@@ -400,8 +398,8 @@ fn assert_skip_rec_and_inh_parity<S: 'static>(
             assert!(!cp.seen[j], "{label}: skipped node {j} marked seen");
             let (r1, r2) = (ck.recs[j], fk.recs[j]);
             assert_eq!(r1.inst_len, 0, "{label}: skipped PaintRec[{j}] must be empty");
-            assert_eq!(r1.epoch, copy.core().tree.nodes[j].epoch, "{label}: copy PaintRec[{j}].epoch");
-            assert_eq!(r2.epoch, fresh.core().tree.nodes[j].epoch, "{label}: fresh PaintRec[{j}].epoch");
+            assert_eq!(r1.epoch, copy.core().tree.node(j).epoch, "{label}: copy PaintRec[{j}].epoch");
+            assert_eq!(r2.epoch, fresh.core().tree.node(j).epoch, "{label}: fresh PaintRec[{j}].epoch");
             assert_eq!(
                 (
                     r1.id, r1.own, r1.inh, r1.up, r1.end, r1.inst_start,
@@ -845,7 +843,7 @@ fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
             let k = core.paint.keep.or_insert();
             (k.recording, k.on, k.in_lifted) = (true, true, false);
             k.recs[clip_i].set_keep(true);
-            let n = core.tree.nodes.len();
+            let n = core.tree.live_len();
             if k.scan_flags.len() < n {
                 k.scan_flags.resize(n, SCAN_KEEP);
             }
@@ -883,7 +881,7 @@ fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
             "non-opacity InhMod must fail closed",
         );
         // Simulate an exiting root recorded inside 0..present_len (or stale present_len).
-        core.commit.memo.present_len = core.tree.nodes.len().saturating_sub(1);
+        core.commit.memo.present_len = core.tree.live_len().saturating_sub(1);
         let ok_pinh = inh::Inh::default();
         assert!(
             core.try_skip_offscreen_subtree(
@@ -892,7 +890,7 @@ fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
             .is_none(),
             "present_len < n_nodes with empty scene.exiting must fail closed",
         );
-        core.commit.memo.present_len = core.tree.nodes.len();
+        core.commit.memo.present_len = core.tree.live_len();
         core.scene.remove(clip_id);
         assert!(
             core.try_skip_offscreen_subtree(

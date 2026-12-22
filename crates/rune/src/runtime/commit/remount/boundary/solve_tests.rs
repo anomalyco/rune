@@ -118,7 +118,7 @@ fn assert_nodes_bit_exact(
 ) {
     let a_core = rt_bounded.core();
     let b_core = rt_ref.core();
-    assert_eq!(a_core.tree.nodes.len(), b_core.tree.nodes.len(), "{label}: node count");
+    assert_eq!(a_core.tree.live_len(), b_core.tree.live_len(), "{label}: node count");
     for (i, (a, b)) in a_core.tree.nodes.iter().zip(b_core.tree.nodes.iter()).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "{label}: path {i}");
         assert_eq!(
@@ -189,7 +189,7 @@ fn masonry_oof_strips_preserve_bit_exact_parity_and_skip_reused_span_placement()
             if rt_bounded.stats.commits > commits_before
                 && rt_bounded.stats.layout_commit_kind == Some("remount_bounded")
             {
-                let total = rt_bounded.core().tree.nodes.len();
+                let total = rt_bounded.core().tree.live_len();
                 // Reused masonry strips with fixed-size OOF cards skip per-node `box_layout` placement.
                 if rt_bounded.stats.layout_placed_nodes * 2 < total {
                     saw_clean_span_savings = true;

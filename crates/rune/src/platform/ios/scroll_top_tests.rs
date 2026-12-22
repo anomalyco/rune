@@ -20,11 +20,9 @@ fn scroll_y<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
     let core = rt.core();
     let i = core
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.named(key))
+        .find_slot(|n| n.named(key))
         .unwrap_or_else(|| panic!("no scroll node named {key}"));
-    let id = core.tree.nodes[i].id;
+    let id = core.tree.node(i).id;
     core.semantic_view()
         .scroll_state(id)
         .unwrap_or_else(|| panic!("no scroll state for {key}"))

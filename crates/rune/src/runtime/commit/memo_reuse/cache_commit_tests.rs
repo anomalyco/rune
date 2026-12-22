@@ -35,8 +35,8 @@ fn assert_parity<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: 
         "{step}: live_count must equal present_len"
     );
     assert_eq!(
-        memo_rt.tree.nodes.len(),
-        fresh_rt.tree.nodes.len(),
+        memo_rt.tree.live_len(),
+        fresh_rt.tree.live_len(),
         "{step}: node count"
     );
     for (idx, (a, b)) in memo_rt
@@ -82,11 +82,9 @@ fn byte_x<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> f32 {
     let i = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"));
-    let n = &rt.core().tree.nodes[i];
+    let n = rt.core().tree.node(i);
     let left = rt.core().node_target(i)[0] + rt.core().node_inset(n)[0];
     if byte == 0 {
         return left + 0.5;
@@ -629,8 +627,8 @@ fn rebuild_reused_span_preserves_geometry_across_reuse_and_discard_rollback() {
     }
 
     let snap = |rt: &Runtime<State>, key: &str| {
-        let idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect(key);
-        let n = &rt.tree.nodes[idx];
+        let idx = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).expect(key);
+        let n = rt.tree.node(idx);
         (idx, n.parent(), rt.node_local(idx), rt.node_target(idx), rt.node_inset(n))
     };
 
@@ -663,7 +661,7 @@ fn rebuild_reused_span_preserves_geometry_across_reuse_and_discard_rollback() {
     );
     let prev_g = rt.tree.prev_geom(if measured.owns_layout { &measured.layout } else { &rt.commit.layout });
     for (label, orig) in [("card", card0), ("inner", inner0), ("body", body0)] {
-        let stub = &rt.tree.nodes[orig.0];
+        let stub = rt.tree.node(orig.0);
         assert!(stub.is_moved_stub(), "{label} must leave a moved_stub while measured");
         assert_eq!(
             (stub.parent(), prev_g.local(&rt.tree.nodes, orig.0), prev_g.target(&rt.tree.nodes, orig.0), prev_g.inset(stub)),
@@ -677,7 +675,7 @@ fn rebuild_reused_span_preserves_geometry_across_reuse_and_discard_rollback() {
     assert_eq!(snap(&rt, "inner"), inner0);
     assert_eq!(snap(&rt, "body"), body0);
     assert!(
-        rt.tree.nodes[body0.0].text_layout().is_some(),
+        rt.tree.node(body0.0).text_layout().is_some(),
         "discard_measured rollback must keep text_layout when preserved box matches stub"
     );
 

@@ -151,8 +151,8 @@ fn bottom_up_nested_growth_delegation_keeps_outer_row_settled_and_tracks_deficit
     });
     rt.frame(0.0);
     let outer_stack_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("outer-stack")).unwrap().id;
-    let outer_row_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("outer-row")).unwrap();
-    let outer_row_id = rt.tree.nodes[outer_row_idx].id;
+    let outer_row_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("outer-row")).unwrap();
+    let outer_row_id = rt.tree.node(outer_row_idx).id;
     let outer_g = rt.core().motion.grows.get(&outer_row_id).copied().unwrap();
     let outer_stack = rt.core().motion.stacks.get(&outer_stack_id).unwrap();
     let deficit_open = outer_stack.nested_deficits.get(&outer_row_id).copied().unwrap_or(0.0);
@@ -247,8 +247,8 @@ fn parallel_horizontal_container_caps_nested_deficit_by_tallest_sibling() {
     });
     rt.frame(0.0);
     let outer_stack_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("outer-stack")).unwrap().id;
-    let outer_row_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("outer-row")).unwrap();
-    let outer_row_id = rt.tree.nodes[outer_row_idx].id;
+    let outer_row_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("outer-row")).unwrap();
+    let outer_row_id = rt.tree.node(outer_row_idx).id;
     let (deficit, moving, _) = nested::compute_nested_growth_deficit(
         &rt.tree.nodes,
         rt.core().commit.memo.present_len,
@@ -406,7 +406,7 @@ fn exiting_scroll_subtree_with_active_nested_growth_survives_layout_compaction_t
     });
     rt.frame(0.0);
 
-    let wrapper_before = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("wrapper")).unwrap();
+    let wrapper_before = rt.tree.find_slot(|n| n.key.as_deref() == Some("wrapper")).unwrap();
     let (deficit_before, moving_before, _) = nested::compute_nested_growth_deficit(
         &rt.tree.nodes,
         rt.core().commit.memo.present_len,
@@ -434,10 +434,10 @@ fn exiting_scroll_subtree_with_active_nested_growth_survives_layout_compaction_t
             "LayoutStore must compact below retired nodes' old SlotIds"
         );
     }
-    let vp_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("vp")).unwrap();
-    let wrapper_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("wrapper")).unwrap();
+    let vp_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("vp")).unwrap();
+    let wrapper_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("wrapper")).unwrap();
     assert!(vp_idx >= present_len && wrapper_idx >= present_len, "exiting scroll subtree must sit in retired tail");
-    let wrapper_node = &rt.tree.nodes[wrapper_idx];
+    let wrapper_node = rt.tree.node(wrapper_idx);
     assert!(
         rt.core().commit.layout.mounted_style(wrapper_node.id.0, wrapper_node.taffy).is_none(),
         "retired wrapper must not be mounted in Taffy after compaction"
@@ -551,13 +551,13 @@ fn panel_switch_nested_outer_and_inner_growth_survives_slot_recycling_and_preser
     }
 
     let present_len = rt.core().commit.memo.present_len;
-    let v_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("v-wrap")).unwrap();
-    let h_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("h-wrap")).unwrap();
-    let outer_row_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("outer-row")).unwrap();
+    let v_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("v-wrap")).unwrap();
+    let h_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("h-wrap")).unwrap();
+    let outer_row_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("outer-row")).unwrap();
     assert!(v_idx >= present_len && h_idx >= present_len && outer_row_idx >= present_len);
 
-    let v_node = &rt.tree.nodes[v_idx];
-    let h_node = &rt.tree.nodes[h_idx];
+    let v_node = rt.tree.node(v_idx);
+    let h_node = rt.tree.node(h_idx);
     assert!(rt.core().commit.layout.mounted_style(v_node.id.0, v_node.taffy).is_none());
     assert!(rt.core().commit.layout.mounted_style(h_node.id.0, h_node.taffy).is_none());
     let recycled_row = rt.tree.nodes[..present_len]
@@ -634,9 +634,9 @@ fn nested_growth_deficit_exact_after_rest_trim_and_release_hidden_zero_capacity(
     });
     rt.frame(0.0);
 
-    let vp_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("vp")).unwrap();
-    let v_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("v-wrap")).unwrap();
-    let h_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("h-wrap")).unwrap();
+    let vp_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("vp")).unwrap();
+    let v_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("v-wrap")).unwrap();
+    let h_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("h-wrap")).unwrap();
     let measure = |rt: &Runtime<State>| {
         let present = rt.core().commit.memo.present_len;
         let v = nested::compute_nested_growth_deficit(
@@ -661,8 +661,8 @@ fn nested_growth_deficit_exact_after_rest_trim_and_release_hidden_zero_capacity(
 
     rt.core_mut().release_hidden();
     assert_eq!(rt.core().commit.layout.storage_stats().slot_capacity, 0, "release_hidden must reset layout to zero capacity");
-    assert!(rt.core().commit.layout.mounted_style(rt.tree.nodes[v_idx].id.0, rt.tree.nodes[v_idx].taffy).is_none());
-    assert!(rt.core().commit.layout.mounted_style(rt.tree.nodes[h_idx].id.0, rt.tree.nodes[h_idx].taffy).is_none());
+    assert!(rt.core().commit.layout.mounted_style(rt.tree.node(v_idx).id.0, rt.tree.node(v_idx).taffy).is_none());
+    assert!(rt.core().commit.layout.mounted_style(rt.tree.node(h_idx).id.0, rt.tree.node(h_idx).taffy).is_none());
     let (v_rel, h_rel) = measure(&rt);
     assert!((v_rel - v0).abs() <= 1e-6 && (h_rel - h0).abs() <= 1e-6, "post-release_hidden deficits drifted: ({v_rel}, {h_rel})");
     let _ = rt.core().scroll_overflow(vp_idx);
@@ -729,12 +729,12 @@ fn live_root_nested_growth_deficit_ignores_retired_tail_nodes() {
     rt.frame(0.0);
 
     let present_len = rt.core().commit.memo.present_len;
-    let live_wrap_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("live-wrap")).unwrap();
-    let fading_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("fading-branch")).unwrap();
-    let retired_stack_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("retired-stack")).unwrap();
+    let live_wrap_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("live-wrap")).unwrap();
+    let fading_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("fading-branch")).unwrap();
+    let retired_stack_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("retired-stack")).unwrap();
     assert!(live_wrap_idx < present_len, "live-wrap must remain in mounted prefix");
     assert!(fading_idx >= present_len && retired_stack_idx >= present_len, "fading subtree must sit in retired tail");
-    assert_eq!(rt.tree.nodes[fading_idx].parent(), Some(live_wrap_idx));
+    assert_eq!(rt.tree.node(fading_idx).parent(), Some(live_wrap_idx));
 
     // Even with `is_exiting = |_| false`, live-root clamping to `present_len` must exclude the
     // retired tail (`+80 pt`) and report only the live child stack (`+30 pt`).
@@ -744,7 +744,7 @@ fn live_root_nested_growth_deficit_ignores_retired_tail_nodes() {
     assert!((live_only - 30.0).abs() <= 1e-3, "live root must ignore retired tail nodes, got {live_only}");
 
     let (unclamped, _, _) = nested::compute_nested_growth_deficit(
-        &rt.tree.nodes, rt.tree.nodes.len(), rt.geom(), &rt.commit.virtuals, &rt.motion, |_| false, live_wrap_idx,
+        &rt.tree.nodes, rt.tree.live_len(), rt.geom(), &rt.commit.virtuals, &rt.motion, |_| false, live_wrap_idx,
     );
     assert!((unclamped - 110.0).abs() <= 1e-3, "unclamped control must see retired tail under live-wrap, got {unclamped}");
 
@@ -815,9 +815,7 @@ fn assume_old_present_drew_nothing_and_reenter_unseen_row_work_with_exiting_grow
     rt.core().drew_nothing_into(&mut dn);
     let offscreen: Vec<(NodeId, u32)> = rt
         .tree
-        .nodes
-        .iter()
-        .enumerate()
+        .walk_nodes()
         .filter(|&(i, n)| {
             dn.get(i).copied().unwrap_or(false)
                 && n.key.as_deref().is_some_and(|k| k.starts_with('r'))
