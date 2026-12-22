@@ -12,29 +12,47 @@ use std::borrow::Cow;
 /// Cap rich clipboard payloads so a multi-megabyte pasteboard never stalls the worker.
 pub(crate) const MAX_RICH_BYTES: usize = 4 * 1024 * 1024;
 
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+/// Sets bit 7 of each byte lane iff that lane equals `b` (strictly carry-free across lanes).
+#[inline]
+const fn eq_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ ((b as u64) * SWAR_LO);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+/// Folds ASCII to lowercase and maps non-ASCII scalars to `0x80` (disjoint from ASCII tokens).
+#[inline]
+fn fold_ascii_byte(c: char) -> u8 { if c.is_ascii() { (c as u8).to_ascii_lowercase() } else { 0x80 } }
+
 /// Elements dropped with everything inside them.
-const DROP_WITH_CONTENT: &[&str] = &[
-    "script", "iframe", "object", "applet", "noscript", "noembed", "noframes", "template", "frameset",
-    "svg", "math", "xml", "portal", "fencedframe",
-];
+#[inline]
+fn is_drop_with_content(name: &str) -> bool {
+    matches!(name.as_bytes(),
+        b"script" | b"iframe" | b"object" | b"applet" | b"noscript" | b"noembed" | b"noframes"
+        | b"template" | b"frameset" | b"svg" | b"math" | b"xml" | b"portal" | b"fencedframe")
+}
 /// Elements dropped on their own; their content (if any) is sanitised as ordinary markup.
-const DROP_TAG: &[&str] = &[
-    "base", "link", "meta", "embed", "frame", "param", "form",
-    "title", "textarea", "xmp", "plaintext", "listing",
-];
+#[inline]
+fn is_drop_tag(name: &str) -> bool {
+    matches!(name.as_bytes(),
+        b"base" | b"link" | b"meta" | b"embed" | b"frame" | b"param" | b"form"
+        | b"title" | b"textarea" | b"xmp" | b"plaintext" | b"listing")
+}
 /// Attributes that hold a URL (or, for `srcset`, a list of them).
-const URL_ATTRIBUTES: &[&str] = &[
-    "href", "src", "xlink:href", "background", "poster", "cite", "longdesc", "lowsrc",
-    "dynsrc", "data", "codebase", "ping", "srcset", "manifest", "icon", "profile", "classid", "archive",
-];
-const DROP_ATTRIBUTES: &[&str] = &["srcdoc", "http-equiv", "action", "formaction"];
-const CSS_FORBIDDEN: &[&str] = &[
-    "expression(", "javascript:", "vbscript:", "data:", "@import", "url(", "image-set(",
-    "behavior:", "-moz-binding", "</", "\\", "<",
-];
-const RASTER_DATA_PREFIXES: &[&str] = &[
-    "data:image/png", "data:image/jpeg", "data:image/jpg", "data:image/gif", "data:image/webp",
-];
+#[inline]
+fn is_url_attribute(name: &str) -> bool {
+    matches!(name.as_bytes(),
+        b"href" | b"src" | b"xlink:href" | b"background" | b"poster" | b"cite" | b"longdesc"
+        | b"lowsrc" | b"dynsrc" | b"data" | b"codebase" | b"ping" | b"srcset" | b"manifest"
+        | b"icon" | b"profile" | b"classid" | b"archive")
+}
+#[inline]
+fn is_drop_attribute(name: &str) -> bool {
+    matches!(name.as_bytes(), b"srcdoc" | b"http-equiv" | b"action" | b"formaction")
+}
 
 /// HTML from outside the app with scripts, event handlers, frames, embeds, forms, raw-text
 /// elements, `javascript:` and other non-web URLs, and CSS that imports or loads anything
@@ -75,7 +93,7 @@ pub fn sanitize_html(raw: &str) -> String {
         } else if at(1).is_ascii_alphabetic() {
             let Some(tag) = Tag::parse(&rest[1..]) else { return out };
             i = lt + 1 + tag.len;
-            if DROP_WITH_CONTENT.contains(&tag.name.as_ref()) || tag.name.as_ref() == "style" {
+            if is_drop_with_content(&tag.name) || tag.name.as_ref() == "style" {
                 let Some((inner, close)) = until_close(&html[i..], &tag.name) else { return out };
                 if tag.name.as_ref() == "style" && !tag.closed && css_is_inert(inner) {
                     let decoded = decode_entities(inner);
@@ -86,7 +104,7 @@ pub fn sanitize_html(raw: &str) -> String {
                     }
                 }
                 i += close;
-            } else if !DROP_TAG.contains(&tag.name.as_ref()) {
+            } else if !is_drop_tag(&tag.name) {
                 tag.write(&mut out);
             }
         } else {
@@ -123,7 +141,7 @@ fn comment_end(rest: &str) -> Option<usize> {
     None
 }
 
-fn dropped(name: &str) -> bool { DROP_WITH_CONTENT.contains(&name) || DROP_TAG.contains(&name) }
+fn dropped(name: &str) -> bool { is_drop_with_content(name) || is_drop_tag(name) }
 
 /// The text before `</name`, and the byte length through that end tag's `>`. Scans in place
 /// without allocating a lowercase copy of the remaining document.
@@ -215,14 +233,7 @@ impl<'a> Tag<'a> {
             out.push_str(name);
             if let Some(value) = value {
                 out.push_str("=\"");
-                for c in value.chars() {
-                    match c {
-                        '"' => out.push_str("&quot;"),
-                        '<' => out.push_str("&lt;"),
-                        '>' => out.push_str("&gt;"),
-                        _ => out.push(c),
-                    }
-                }
+                write_attr_value(value, out);
                 out.push('"');
             }
         }
@@ -231,11 +242,39 @@ impl<'a> Tag<'a> {
     }
 }
 
+fn write_attr_value(value: &str, out: &mut String) {
+    let escape = |b: u8| match b { b'"' => "&quot;", b'<' => "&lt;", _ => "&gt;" };
+    let bytes = value.as_bytes();
+    let mut last = 0usize;
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let mut mask = eq_byte(w, b'"') | eq_byte(w, b'<') | eq_byte(w, b'>');
+        while mask != 0 {
+            let i = ci * 8 + (mask.trailing_zeros() >> 3) as usize;
+            out.push_str(&value[last..i]);
+            out.push_str(escape(bytes[i]));
+            last = i + 1;
+            mask &= mask - 1;
+        }
+    }
+    let base = chunks.len() * 8;
+    for (ti, &b) in tail.iter().enumerate() {
+        if matches!(b, b'"' | b'<' | b'>') {
+            let i = base + ti;
+            out.push_str(&value[last..i]);
+            out.push_str(escape(b));
+            last = i + 1;
+        }
+    }
+    out.push_str(&value[last..]);
+}
+
 fn keep_attribute(name: &str, value: Option<&str>) -> bool {
     if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b':' | b'_' | b'.')) {
         return false;
     }
-    if name.starts_with("on") || DROP_ATTRIBUTES.contains(&name) { return false; }
+    if name.starts_with("on") || is_drop_attribute(name) { return false; }
     let value = value.unwrap_or("");
     if name == "style" {
         if !css_is_inert(value) {
@@ -245,7 +284,7 @@ fn keep_attribute(name: &str, value: Option<&str>) -> bool {
         return matches!(decoded, Cow::Borrowed(_)) || css_is_inert(&decoded);
     }
     if name == "srcset" { return srcset_is_safe(value); }
-    if URL_ATTRIBUTES.contains(&name) { return url_is_safe(value, name == "src"); }
+    if is_url_attribute(name) { return url_is_safe(value, name == "src"); }
     true
 }
 
@@ -295,37 +334,63 @@ fn css_is_inert(css: &str) -> bool {
 }
 
 fn css_tokens_clean(css: &str) -> bool {
-    let mut plain = String::with_capacity(css.len());
+    let (mut stack, mut len, mut heap) = ([0u8; 256], 0usize, Vec::new());
     for c in css.chars() {
-        if !c.is_whitespace() && !c.is_control() {
-            plain.push(c.to_ascii_lowercase());
+        if c.is_whitespace() || c.is_control() { continue; }
+        let b = fold_ascii_byte(c);
+        // Rejecting `<` also covers `</`.
+        if b == b'<' || b == b'\\' { return false; }
+        if !heap.is_empty() {
+            heap.push(b);
+        } else if len < stack.len() {
+            stack[len] = b; len += 1;
+        } else {
+            heap.reserve(css.len()); heap.extend_from_slice(&stack); heap.push(b);
         }
     }
-    !CSS_FORBIDDEN.iter().any(|bad| plain.contains(bad))
+    let plain = if heap.is_empty() { &stack[..len] } else { heap.as_slice() };
+    for (i, &b) in plain.iter().enumerate() {
+        let tail: &[u8] = match b {
+            b'e' => b"xpression(", b'j' => b"avascript:", b'v' => b"bscript:",
+            b'd' => b"ata:", b'@' => b"import", b'u' => b"rl(",
+            b'i' => b"mage-set(", b'b' => b"ehavior:", b'-' => b"moz-binding",
+            _ => continue,
+        };
+        if plain[i + 1..].starts_with(tail) { return false; }
+    }
+    true
 }
 
 /// A relative URL, or one whose scheme is web, mail, phone or an attachment; `image` also
 /// allows raster `data:` images.
 fn url_is_safe(raw: &str, image: bool) -> bool {
     let decoded = decode_entities(raw);
-    let mut url = String::with_capacity(decoded.len());
-    for c in decoded.chars() {
-        if !c.is_control() && !c.is_whitespace() {
-            url.push(c.to_ascii_lowercase());
+    let mut chars = decoded.chars().filter(|c| !c.is_control() && !c.is_whitespace());
+    let (mut prefix, mut total, mut saw_rel_delim, mut saw_colon) = ([0u8; 16], 0usize, false, false);
+    for c in chars.by_ref() {
+        let b = fold_ascii_byte(c);
+        if b == b':' { saw_colon = true; break; }
+        // Reject un-decoded `&` entities before `:`, or anywhere when there is no `:`.
+        if b == b'&' { return false; }
+        if matches!(b, b'/' | b'?' | b'#') { saw_rel_delim = true; }
+        if total < prefix.len() { prefix[total] = b; }
+        total += 1;
+    }
+    if !saw_colon || saw_rel_delim {
+        return !(total >= 2 && matches!(&prefix[..2], b"//" | b"\\\\"));
+    }
+    if total > prefix.len() { return false; }
+    match &prefix[..total] {
+        b"http" | b"https" | b"mailto" | b"tel" | b"cid" => true,
+        b"data" if image => {
+            let (mut rest, mut rlen) = ([0u8; 16], 0usize);
+            for c in chars.take(rest.len()) { rest[rlen] = fold_ascii_byte(c); rlen += 1; }
+            let Some(sub) = rest[..rlen].strip_prefix(b"image/") else { return false };
+            let after = sub.strip_prefix(b"png").or_else(|| sub.strip_prefix(b"jpg"))
+                .or_else(|| sub.strip_prefix(b"gif")).or_else(|| sub.strip_prefix(b"jpeg"))
+                .or_else(|| sub.strip_prefix(b"webp"));
+            after.is_some_and(|s| matches!(s.first(), Some(b';' | b',')))
         }
-    }
-    let Some(colon) = url.find(':') else {
-        // Reject un-decoded `&` entities that could hide a colon, or protocol-relative `//` / `\\`.
-        return !url.starts_with("//") && !url.starts_with("\\\\") && !url.contains('&');
-    };
-    if url[..colon].contains(['/', '?', '#', '&']) {
-        return !url.starts_with("//") && !url.starts_with("\\\\") && !url[..colon].contains('&');
-    }
-    match &url[..colon] {
-        "http" | "https" | "mailto" | "tel" | "cid" => true,
-        "data" => image && RASTER_DATA_PREFIXES.iter().any(|prefix| {
-            url.starts_with(prefix) && matches!(url.as_bytes().get(prefix.len()), Some(b';' | b','))
-        }),
         _ => false,
     }
 }
@@ -587,3 +652,7 @@ pub(crate) fn declare_utf8(html: &str) -> Cow<'_, str> {
 #[cfg(test)]
 #[path = "html_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "html_fast_tests.rs"]
+mod fast_tests;
