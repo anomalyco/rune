@@ -20,7 +20,7 @@ use super::super::queue::MetalQueue;
 use super::super::resource::{BufferRaw, MappedRange};
 use super::super::submit::Callback;
 use super::super::surface::{MetalOutput, MetalSurface};
-use super::super::upload_ring::{RING_MAX_SLICE, ViewLease};
+use super::super::upload_ring::RING_MAX_SLICE;
 use super::super::write_check::{BufferSide, check_write_buffer};
 use super::command::CommandBuffer;
 use super::resources::{Buffer, MetalMapState, QueueWriteBufferView, Texture};
@@ -147,13 +147,13 @@ impl Queue {
         // Keep standalone allocations for full-buffer zero-copy swaps (`Store::try_replace_full`)
         // and slices above `RING_MAX_SLICE`; suballocate partial/pinned writes from the ring.
         let full_replaceable = offset == 0 && bytes == store.size() && !store.pinned();
-        let range = if !full_replaceable && bytes <= RING_MAX_SLICE {
+        let staged = if !full_replaceable && bytes <= RING_MAX_SLICE {
             shared.trim.upload_ring.lease_range(shared, bytes, crate::types::COPY_BUFFER_ALIGNMENT)
         } else {
             BufferRaw::new(shared, bytes, Some("rune metal write_buffer_with"))
-                .map(|raw| Arc::new(raw).range(0..bytes))
+                .map(|raw| (Arc::new(raw).range(0..bytes), 0usize))
         };
-        let Some(range) = range else {
+        let Some((range, zero_len)) = staged else {
             shared.report(
                 ErrorFilter::OutOfMemory,
                 format!(
@@ -162,7 +162,11 @@ impl Queue {
             );
             return None;
         };
-        Some(QueueWriteBufferView::new(self, buffer, offset, range))
+        let mut view = QueueWriteBufferView::new(self, buffer, offset, range);
+        if zero_len > 0 && let Some(stale) = view.get_mut(..zero_len) {
+            stale.fill(0);
+        }
+        Some(view)
     }
 
     pub(super) fn commit_write_buffer_view(
@@ -175,7 +179,7 @@ impl Queue {
             return;
         };
         let shared = &self.0.0;
-        let ring_lease = shared.trim.upload_ring.take_view_lease(&staging, at.as_ptr().addr(), len);
+        let mut ring_lease = shared.trim.upload_ring.take_view_lease(&staging, at.as_ptr().addr(), len);
         if shared.is_lost() || shared.error_hub.is_destroyed_or_lost() {
             return;
         }
@@ -233,8 +237,6 @@ impl Queue {
             return;
         };
         let src_offset = ring_lease.as_ref().map_or(0, |lease| lease.offset() as usize);
-        let slab_id = ring_lease.as_ref().map(ViewLease::slab_id);
-        let mut encoded = false;
         shared.upload(
             "write_buffer",
             |blit| {
@@ -249,17 +251,14 @@ impl Queue {
                         len,
                     )
                 }
-                if let Some(id) = slab_id {
-                    shared.trim.upload_ring.mark_encoded(id);
+                if let Some(lease) = ring_lease.as_mut() {
+                    shared.trim.upload_ring.mark_encoded(lease.slab_id());
+                    lease.mark_committed();
                 }
-                encoded = true;
             },
             [staging.clone() as _, target.clone() as _],
             None,
         );
-        if encoded && let Some(mut lease) = ring_lease {
-            lease.mark_committed();
-        }
     }
 
     pub fn write_texture(

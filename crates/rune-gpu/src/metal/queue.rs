@@ -12,7 +12,7 @@ use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, copy_ran
 use super::resource::{BufferRaw, MetalBuffer};
 use super::submit::{FrameEntry, Held, Keep, Pending};
 use super::surface::MetalOutput;
-use super::upload_ring::{RING_MAX_SLICE, UploadLease};
+use super::upload_ring::RING_MAX_SLICE;
 use super::write_check::{BufferSide, Span, check_write, check_write_buffer};
 use super::Shared;
 
@@ -61,19 +61,14 @@ impl MetalQueue {
             (Arc::new(staging), None, 0)
         };
         let Some(target) = store.gpu_write() else { return };
-        let slab_id = lease.as_ref().map(UploadLease::slab_id);
-        let mut encoded = false;
         self.0.upload("write_buffer", |blit| {
             // SAFETY: both ranges are in bounds, checked by `check_write_buffer` above and `MetalUploadRing::lease`.
             unsafe { blit.copy_from_buffer_to_buffer(&staging.raw, src_offset, &target.raw, offset as usize, data.len()) }
-            if let Some(id) = slab_id {
-                self.0.trim.upload_ring.mark_encoded(id);
+            if let Some(lease) = lease.as_mut() {
+                self.0.trim.upload_ring.mark_encoded(lease.slab_id());
+                lease.mark_committed();
             }
-            encoded = true;
         }, [staging.clone() as _, target.clone() as _], None);
-        if encoded && let Some(lease) = lease.as_mut() {
-            lease.mark_committed();
-        }
     }
 
     pub(super) fn write_texture_direct(
@@ -186,23 +181,18 @@ impl MetalQueue {
             }
         }
         let uses = texture.uses.clone();
-        let slab_id = lease.as_ref().map(UploadLease::slab_id);
-        let mut encoded = false;
         self.0.upload(
             "write_texture",
             |blit| {
                 buffer_to_texture(blit, &staging.raw, span, TextureCopy { texture: &texture, aspect, mip: mip_level, origin }, size);
-                if let Some(id) = slab_id {
-                    self.0.trim.upload_ring.mark_encoded(id);
+                if let Some(lease) = lease.as_mut() {
+                    self.0.trim.upload_ring.mark_encoded(lease.slab_id());
+                    lease.mark_committed();
                 }
-                encoded = true;
             },
             [staging.clone() as _, texture.clone() as _],
             uses.as_ref(),
         );
-        if encoded && let Some(lease) = lease.as_mut() {
-            lease.mark_committed();
-        }
     }
 
     pub(super) fn present_direct(&self, output: &MetalOutput) {

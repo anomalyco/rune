@@ -68,11 +68,23 @@ pub(super) struct RingStats {
     pub(super) total_bytes: u64,
 }
 
+/// Suballocated slice location plus the leading byte count requiring zero-initialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LeaseSpan {
+    pub(super) slab_id: u64,
+    pub(super) offset: u64,
+    /// Leading bytes (`<= len`) overlapping previously leased storage (`< high_water`) that
+    /// must be zeroed before exposing the slice to `Queue::write_buffer_with` callers.
+    pub(super) zero_len: u64,
+}
+
 #[derive(Debug)]
 struct SlabEntry<T> {
     id: u64,
     size: u64,
     cursor: u64,
+    /// Highest byte offset ever leased on this slab; monotonic across reclaim and recycle.
+    high_water: u64,
     active_leases: u32,
     dirty_unsubmitted: bool,
     last_submit_serial: u64,
@@ -83,14 +95,16 @@ impl<T> SlabEntry<T> {
     const fn is_oversized(&self) -> bool { self.size > BASE_SLAB_BYTES }
     const fn is_completely_idle(&self) -> bool { self.active_leases == 0 && !self.dirty_unsubmitted }
 
-    fn try_bump(&mut self, len: u64, align: u64) -> Option<u64> {
+    fn try_bump(&mut self, len: u64, align: u64) -> Option<(u64, u64)> {
         let offset = align_up(self.cursor, align)?;
         let end = offset.checked_add(len)?;
         if end > self.size { return None; }
         let next_leases = self.active_leases.checked_add(1)?;
+        let zero_len = self.high_water.saturating_sub(offset).min(len);
+        if end > self.high_water { self.high_water = end; }
         self.cursor = end;
         self.active_leases = next_leases;
-        Some(offset)
+        Some((offset, zero_len))
     }
 }
 
@@ -132,45 +146,45 @@ impl<T> RingSlabPlan<T> {
 
     /// Bumps an aligned `[offset, offset + len)` slice from `active` or the smallest fitting
     /// `free` slab, incrementing `active_leases` on success.
-    pub(super) fn try_lease(&mut self, len: u64, align: u64) -> Option<(u64, u64, &T)> {
+    pub(super) fn try_lease(&mut self, len: u64, align: u64) -> Option<(LeaseSpan, &T)> {
         let align = normalize_align(align)?;
         if len == 0 { return None; }
         let next_total = self.total_active_leases.checked_add(1)?;
         let active_fit = self.active.as_mut().and_then(|active| {
             if active.is_completely_idle() && active.cursor > 0 { active.cursor = 0; }
-            active.try_bump(len, align).map(|offset| (active.id, offset))
+            active.try_bump(len, align).map(|(offset, zero_len)| LeaseSpan { slab_id: active.id, offset, zero_len })
         });
-        if let Some((id, offset)) = active_fit {
+        if let Some(span) = active_fit {
             self.total_active_leases = next_total;
-            return Some((id, offset, &self.active.as_ref()?.backing));
+            return Some((span, &self.active.as_ref()?.backing));
         }
         let pos = self.free.iter().enumerate()
             .filter(|(_, slab)| slab.size >= len)
             .min_by_key(|(_, slab)| slab.size)
             .map(|(idx, _)| idx)?;
         let mut slab = self.free.remove(pos)?;
-        let Some(offset) = slab.try_bump(len, align) else {
+        let Some((offset, zero_len)) = slab.try_bump(len, align) else {
             self.free.push_front(slab);
             return None;
         };
         self.shelve_active();
         self.total_active_leases = next_total;
-        let id = slab.id;
-        Some((id, offset, &self.active.insert(slab).backing))
+        let span = LeaseSpan { slab_id: slab.id, offset, zero_len };
+        Some((span, &self.active.insert(slab).backing))
     }
 
     /// Installs a freshly allocated `size`-byte slab as `active` and leases its leading slice.
     /// Returns `Err(backing)` on rejection so callers drop `backing` outside the lock.
-    pub(super) fn install_and_lease(&mut self, size: u64, backing: T, len: u64, align: u64) -> Result<(u64, u64, &T), T> {
+    pub(super) fn install_and_lease(&mut self, size: u64, backing: T, len: u64, align: u64) -> Result<(LeaseSpan, &T), T> {
         let Some(align) = normalize_align(align) else { return Err(backing); };
         if len == 0 { return Err(backing); }
         let Some(next_total) = self.total_active_leases.checked_add(1) else { return Err(backing); };
         let id = self.alloc_id();
-        let mut slab = SlabEntry { id, size, cursor: 0, active_leases: 0, dirty_unsubmitted: false, last_submit_serial: 0, backing };
-        let Some(offset) = slab.try_bump(len, align) else { return Err(slab.backing); };
+        let mut slab = SlabEntry { id, size, cursor: 0, high_water: 0, active_leases: 0, dirty_unsubmitted: false, last_submit_serial: 0, backing };
+        let Some((offset, zero_len)) = slab.try_bump(len, align) else { return Err(slab.backing); };
         self.shelve_active();
         self.total_active_leases = next_total;
-        Ok((id, offset, &self.active.insert(slab).backing))
+        Ok((LeaseSpan { slab_id: id, offset, zero_len }, &self.active.insert(slab).backing))
     }
 
     pub(super) fn find_leased(&self, mut pred: impl FnMut(&T) -> bool) -> Option<(u64, u64, &T)> {
@@ -397,17 +411,17 @@ impl MetalUploadRing {
         self.active_leases.store(plan.total_active_leases(), Ordering::Release);
     }
 
-    fn lease_raw(&self, shared: &Shared, len: u64, align: u64) -> Option<(u64, u64, Arc<BufferRaw>)> {
+    fn lease_raw(&self, shared: &Shared, len: u64, align: u64) -> Option<(LeaseSpan, Arc<BufferRaw>)> {
         let align = normalize_align(align)?;
         if len == 0 || usize::try_from(len).is_err() || len > isize::MAX as u64 { return None; }
         let completed = self.last_retired.load(Ordering::Acquire);
         {
             let mut plan = self.inner.lock();
             if plan.has_in_flight() { plan.retire_completed(completed, is_backing_unique); }
-            if let Some((id, offset, backing)) = plan.try_lease(len, align) {
+            if let Some((span, backing)) = plan.try_lease(len, align) {
                 let raw = Arc::clone(&backing.raw);
                 self.sync_flags(&plan);
-                return Some((id, offset, raw));
+                return Some((span, raw));
             }
             self.sync_flags(&plan);
         }
@@ -418,11 +432,11 @@ impl MetalUploadRing {
         let (result, unused) = {
             let mut plan = self.inner.lock();
             if plan.has_in_flight() { plan.retire_completed(completed, is_backing_unique); }
-            let out = if let Some((id, offset, existing)) = plan.try_lease(len, align) {
-                (Some((id, offset, Arc::clone(&existing.raw))), Some(backing))
+            let out = if let Some((span, existing)) = plan.try_lease(len, align) {
+                (Some((span, Arc::clone(&existing.raw))), Some(backing))
             } else {
                 match plan.install_and_lease(slab_size, backing, len, align) {
-                    Ok((id, offset, installed)) => (Some((id, offset, Arc::clone(&installed.raw))), None),
+                    Ok((span, installed)) => (Some((span, Arc::clone(&installed.raw))), None),
                     Err(returned) => (None, Some(returned)),
                 }
             };
@@ -433,16 +447,18 @@ impl MetalUploadRing {
         result
     }
 
-    /// Leases an aligned slice for immediate copy (`write_buffer_direct` / `write_texture_direct`).
+    /// Leases an aligned slice for immediate overwrite (`write_buffer_direct` / `write_texture_direct`).
     pub(super) fn lease(&self, shared: &Shared, len: u64, align: u64) -> Option<UploadLease<'_>> {
-        let (slab_id, offset, raw) = self.lease_raw(shared, len, align)?;
-        Some(UploadLease { view: ViewLease { ring: self, slab_id, offset, len, committed: false }, raw })
+        let (span, raw) = self.lease_raw(shared, len, align)?;
+        Some(UploadLease { view: ViewLease { ring: self, slab_id: span.slab_id, offset: span.offset, len, committed: false }, raw })
     }
 
-    /// Leases an aligned disjoint [`MappedRange::Live`] for `Queue::write_buffer_with`.
-    pub(super) fn lease_range(&self, shared: &Shared, len: u64, align: u64) -> Option<MappedRange> {
-        let (_, offset, raw) = self.lease_raw(shared, len, align)?;
-        Some(raw.range(offset..offset + len))
+    /// Leases an aligned disjoint [`MappedRange::Live`] for `Queue::write_buffer_with`, returning
+    /// `(range, zero_len)` where `zero_len` is the leading byte count overlapping previously
+    /// leased storage that the caller must zero before exposing the slice (`0` on fresh bytes).
+    pub(super) fn lease_range(&self, shared: &Shared, len: u64, align: u64) -> Option<(MappedRange, usize)> {
+        let (span, raw) = self.lease_raw(shared, len, align)?;
+        Some((raw.range(span.offset..span.offset + len), span.zero_len as usize))
     }
 
     /// Recovers a [`ViewLease`] guard for a `MappedRange::Live` leased from this ring, or `None`
@@ -472,7 +488,7 @@ impl MetalUploadRing {
         self.sync_flags(&plan);
     }
 
-    /// Stamps `serial` onto dirty slabs and seals a dirty `active` slab on submission.
+    /// Stamps `serial` onto dirty slabs and seals a dirty `active` slab on upload-buffer commit.
     #[inline]
     pub(super) fn seal_pending(&self, serial: u64) {
         if !self.has_unsealed.load(Ordering::Acquire) { return; }
