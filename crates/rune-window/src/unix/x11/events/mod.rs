@@ -63,6 +63,7 @@ pub(crate) struct X11EventProcessor {
     pub(crate) pending_dnd_request: Option<PendingDndRequest>,
     pub(crate) valuators: DeviceValuators,
     pub(crate) xim: Option<XimManager>,
+    pub(crate) xim_needs_poll: bool,
     pub(crate) ime_rx: Receiver<ImeRequest>,
     pub(crate) pending_ime_events: VecDeque<(u32, ImeEvent, u64)>,
     pub(crate) pending_xim_drained: VecDeque<(XimDrainedEvent, u64)>,
@@ -84,6 +85,7 @@ impl X11EventProcessor {
         let mut valuators = DeviceValuators::default();
         valuators.refresh(&xconn);
         let dnd = Dnd::new(Arc::clone(&xconn));
+        let xim_needs_poll = xim.is_some();
         Self {
             xconn,
             xkb,
@@ -91,6 +93,7 @@ impl X11EventProcessor {
             pending_dnd_request: None,
             valuators,
             xim,
+            xim_needs_poll,
             ime_rx,
             pending_ime_events: VecDeque::new(),
             pending_xim_drained: VecDeque::new(),
@@ -100,6 +103,13 @@ impl X11EventProcessor {
             active_window: None,
             device_events: DeviceEvents::default(),
             events_sink: EventSink::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_xim_dirty(&mut self) {
+        if self.xim.is_some() {
+            self.xim_needs_poll = true;
         }
     }
 
@@ -142,6 +152,7 @@ impl X11EventProcessor {
                 ImeRequest::Position(win, x, y) => {
                     if let Some(xim) = self.xim.as_mut() {
                         xim.set_spot(win, x, y);
+                        self.xim_needs_poll = true;
                     }
                 }
                 ImeRequest::Allow(win, allowed) => {
@@ -155,6 +166,7 @@ impl X11EventProcessor {
                     }
                     if let Some(xim) = self.xim.as_mut() {
                         xim.set_ime_allowed(win, allowed);
+                        self.xim_needs_poll = true;
                     }
                     self.collect_ime_events();
                     if !allowed {
@@ -172,8 +184,12 @@ impl X11EventProcessor {
     pub(crate) fn collect_xim_queue(&mut self) {
         let drained = match self.xim.as_mut() {
             Some(xim) => xim.drain_xim_events(),
-            None => return,
+            None => {
+                self.xim_needs_poll = false;
+                return;
+            }
         };
+        self.xim_needs_poll = false;
         for item in drained {
             let win = match &item {
                 XimDrainedEvent::Commit(w, _) => *w,
@@ -194,7 +210,9 @@ impl X11EventProcessor {
         mut emit: impl FnMut(WindowId, WindowEvent),
     ) {
         self.process_ime_requests();
-        self.collect_xim_queue();
+        if self.xim_needs_poll {
+            self.collect_xim_queue();
+        }
 
         let ime_count = self.pending_ime_events.len();
         for _ in 0..ime_count {
@@ -315,6 +333,7 @@ impl X11EventProcessor {
                 self.on_dnd_window_destroyed(ev.window);
                 if let Some(xim) = self.xim.as_mut() {
                     xim.remove_context(ev.window);
+                    self.xim_needs_poll = true;
                 }
                 if windows.contains_key(&ev.window) {
                     self.events_sink
@@ -338,8 +357,14 @@ impl X11EventProcessor {
                     }
                 }
             }
-            XrbEvent::KeyPress(ev) => self.on_key_event(&ev, true, windows),
-            XrbEvent::KeyRelease(ev) => self.on_key_event(&ev, false, windows),
+            XrbEvent::KeyPress(ev) => {
+                self.on_key_event(&ev, true, windows);
+                self.mark_xim_dirty();
+            }
+            XrbEvent::KeyRelease(ev) => {
+                self.on_key_event(&ev, false, windows);
+                self.mark_xim_dirty();
+            }
             XrbEvent::XinputButtonPress(ev) => self.on_xi_button(&ev, true, windows),
             XrbEvent::XinputButtonRelease(ev) => self.on_xi_button(&ev, false, windows),
             XrbEvent::XinputMotion(ev) => self.on_xi_motion(&ev, windows),
@@ -360,8 +385,14 @@ impl X11EventProcessor {
                     );
                 }
             }
-            XrbEvent::XinputFocusIn(ev) => self.on_xi_focus_in(&ev, windows),
-            XrbEvent::XinputFocusOut(ev) => self.on_xi_focus_out(&ev, windows),
+            XrbEvent::XinputFocusIn(ev) => {
+                self.on_xi_focus_in(&ev, windows);
+                self.mark_xim_dirty();
+            }
+            XrbEvent::XinputFocusOut(ev) => {
+                self.on_xi_focus_out(&ev, windows);
+                self.mark_xim_dirty();
+            }
             XrbEvent::XinputTouchBegin(ev) => self.on_xi_touch(&ev, TouchPhase::Started, windows),
             XrbEvent::XinputTouchUpdate(ev) => self.on_xi_touch(&ev, TouchPhase::Moved, windows),
             XrbEvent::XinputTouchEnd(ev) => self.on_xi_touch(&ev, TouchPhase::Ended, windows),
@@ -436,7 +467,9 @@ impl X11EventProcessor {
             }
             _ => {}
         }
-        self.collect_xim_queue();
+        if self.xim_needs_poll {
+            self.collect_xim_queue();
+        }
     }
 
     fn reload_keymap_from_x11(&mut self) {

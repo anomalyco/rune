@@ -2,12 +2,15 @@
 
 #![allow(unsafe_code)]
 
+mod ext_cache;
+
 use core::ffi::{c_int, c_void};
 use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::Mutex;
+
+use self::ext_cache::ExtensionCache;
 
 use super::errors::{
     ConnectError, ConnectionError, ErrorKind, ParseError, ReplyError, ReplyOrIdError, X11Error,
@@ -43,38 +46,6 @@ pub struct ExtensionSet {
     pub dri3: Option<ExtensionInformation>,
 }
 
-#[derive(Default)]
-struct ExtensionCache {
-    entries: Vec<(&'static str, Option<ExtensionInformation>)>,
-    snapshot: ExtensionSet,
-}
-
-impl ExtensionCache {
-    fn get(&self, name: &str) -> Option<Option<ExtensionInformation>> {
-        self.entries.iter().find(|&&(n, _)| n == name).map(|&(_, v)| v)
-    }
-
-    fn insert(&mut self, name: &'static str, info: Option<ExtensionInformation>) {
-        if let Some((_, slot)) = self.entries.iter_mut().find(|(n, _)| *n == name) {
-            *slot = info;
-        } else {
-            self.entries.push((name, info));
-        }
-        match name {
-            "RANDR" => self.snapshot.randr = info,
-            "XInputExtension" => self.snapshot.xinput = info,
-            "XFIXES" => self.snapshot.xfixes = info,
-            "SYNC" => self.snapshot.sync = info,
-            "SHAPE" => self.snapshot.shape = info,
-            "MIT-SHM" => self.snapshot.shm = info,
-            "RENDER" => self.snapshot.render = info,
-            "XKEYBOARD" => self.snapshot.xkb = info,
-            "DRI3" => self.snapshot.dri3 = info,
-            _ => {}
-        }
-    }
-}
-
 /// Unified X11 connection backed by a real `xcb_connection_t*` from `libxcb.so.1`.
 ///
 /// Supports both owned connections ([`XcbConn::connect`]) and non-owning borrows
@@ -86,11 +57,11 @@ pub struct XcbConn {
     owning: bool,
     setup: Setup,
     max_req_bytes: usize,
-    exts: Mutex<ExtensionCache>,
+    exts: ExtensionCache,
 }
 
 // SAFETY: `libxcb` internally synchronizes `xcb_connection_t` with pthread mutexes, and
-// `self.exts` is guarded by a `Mutex`.
+// `self.exts` synchronizes known slots via atomics/seqlock and overflow entries via a `Mutex`.
 unsafe impl Send for XcbConn {}
 // SAFETY: See above.
 unsafe impl Sync for XcbConn {}
@@ -186,7 +157,7 @@ impl XcbConn {
             owning,
             setup,
             max_req_bytes,
-            exts: Mutex::new(ExtensionCache::default()),
+            exts: ExtensionCache::default(),
         })
     }
 
@@ -243,18 +214,15 @@ impl XcbConn {
         &self,
         name: &'static str,
     ) -> Result<Option<ExtensionInformation>, ConnectionError> {
-        {
-            let cache = self.exts.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = cache.get(name) {
-                return Ok(hit);
-            }
+        if let Some(hit) = self.exts.get(name) {
+            return Ok(hit);
         }
         let reply = self
             .query_extension(name.as_bytes())?
             .reply()
             .map_err(reply_err_to_connection)?;
         let info = extension_info_from_reply(reply);
-        self.exts.lock().unwrap_or_else(|e| e.into_inner()).insert(name, info);
+        self.exts.insert(name, info);
         Ok(info)
     }
 
@@ -271,12 +239,9 @@ impl XcbConn {
             return Ok(());
         }
         let mut pending = Vec::new();
-        {
-            let cache = self.exts.lock().unwrap_or_else(|e| e.into_inner());
-            for &name in names {
-                if cache.get(name).is_none() && !pending.contains(&name) {
-                    pending.push(name);
-                }
+        for &name in names {
+            if !pending.contains(&name) && self.exts.get(name).is_none() {
+                pending.push(name);
             }
         }
         if pending.is_empty() {
@@ -304,12 +269,7 @@ impl XcbConn {
                 }
             }
         }
-        if !resolved.is_empty() {
-            let mut cache = self.exts.lock().unwrap_or_else(|e| e.into_inner());
-            for (name, info) in resolved {
-                cache.insert(name, info);
-            }
-        }
+        self.exts.insert_batch(&resolved);
         if let Some(err) = first_err {
             return Err(err);
         }
@@ -367,7 +327,7 @@ impl XcbConn {
     }
 
     pub(crate) fn extension_snapshot(&self) -> ExtensionSet {
-        self.exts.lock().unwrap_or_else(|e| e.into_inner()).snapshot
+        self.exts.snapshot()
     }
 
     /// Non-blockingly polls the next X11 event already queued in `libxcb` or readable on the socket.
@@ -724,3 +684,7 @@ fn extension_info_from_reply(reply: QueryExtensionReply) -> Option<ExtensionInfo
 /// Marker helper for unused type parameters in internal wire adapters.
 #[allow(dead_code)]
 pub(crate) type _UnusedPhantom<T> = PhantomData<T>;
+
+#[cfg(test)]
+#[path = "conn_fast_tests.rs"]
+mod conn_fast_tests;
