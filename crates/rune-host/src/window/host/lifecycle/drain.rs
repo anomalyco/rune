@@ -5,8 +5,32 @@ use winit::event_loop::ActiveEventLoop;
 use super::Host;
 use crate::app::{Activation, WindowRequest};
 use crate::window::DriverBridge;
-use crate::window::state::{MinimizeEvent, WakeFacts, WakeWork};
-use crate::window::surface::Win;
+use crate::window::state::{MinimizeEvent, Rest, WakeFacts, WakeWork};
+use crate::window::surface::{Redraw, Win};
+
+/// Whether a `WakeWork::Paint` drain reached a shown, uncovered, non-launcher Wayland host that
+/// already paused live visibility and rested unseen after a stalled frame callback, with both its
+/// redraw request and `TimerFrame` ask still latched.
+///
+/// Checks `timer_frame_asked` rather than `TimerFrame::stalled` because `Host::new_events_in_turn`
+/// calls `stalled_again(now)` when entering unseen rest, advancing `asked` to `now` for the next
+/// 250 ms while the window is already stalled and `!live_visible`. A visible window waiting on a
+/// normal `< 250 ms` frame callback has `live_visible == true` and stays on the paint path.
+#[doc(hidden)] pub const fn is_wayland_stalled_wake(
+    wayland: bool,
+    launcher: bool,
+    live_visible: bool,
+    rest: Rest,
+    redraw_asked: bool,
+    timer_frame_asked: bool,
+) -> bool {
+    wayland
+        && !launcher
+        && !live_visible
+        && matches!(rest, Rest::Rested)
+        && redraw_asked
+        && timer_frame_asked
+}
 
 impl Host {
     /// Applies everything other threads asked for since the last wake-up. A `wake` polls a
@@ -112,10 +136,11 @@ impl Host {
         if wake && !quiet && let Some(w) = &mut self.win { w.loop_frame.touched(); }
         let urgent = requests.urgent || self.app.rt_mut().take_urgent_frame() || self.app.rt().patch_pending();
         let asked_hold = self.app.rt_mut().take_hold_frame();
+        let launcher = self.launcher();
         let work = WakeWork::of(
             WakeFacts {
                 window: self.win.is_some(),
-                launcher: self.launcher(),
+                launcher,
                 visible: self.life.shown(),
                 was_shown: shown,
                 changed,
@@ -136,6 +161,39 @@ impl Host {
                 self.covered_frame();
                 self.shell_with_native_dialogs(event_loop, offscreen.is_none());
                 if offscreen.is_some() { self.clipboard.flush_core(self.app.rt_mut()); }
+                true
+            }
+            WakeWork::Paint
+                if is_wayland_stalled_wake(
+                    self.wayland,
+                    launcher,
+                    self.app.rt().live_visible(),
+                    self.rest,
+                    self.win.as_ref().is_some_and(|w| matches!(w.redraw.get(), Redraw::Asked { .. })),
+                    self.win.as_ref().is_some_and(|w| w.timer_frame.asked().is_some()),
+                ) =>
+            {
+                // Run `covered_wake()` directly instead of `covered_frame()` so `TimerFrame`
+                // keeps its `asked` latch (and `Redraw::Asked` + `WaylandState.redraw_flags`
+                // stay armed) for uncover and subsequent `WakeEvent::App` turns.
+                let now = crate::time::now();
+                self.reset_frame_hold();
+                if let Some(w) = &mut self.win {
+                    w.timer_frame.no_longer_quiet();
+                    if w.timer_frame.stalled(now) {
+                        w.timer_frame.stalled_again(now);
+                    }
+                    w.window.request_redraw();
+                }
+                let _guard = offscreen.is_some().then(crate::compose::suppress_offscreen_dialogs);
+                self.app.covered_wake();
+                let _ = self.app.rt_mut().take_hold_frame();
+                self.clipboard.flush_core(self.app.rt_mut());
+                self.shell_with_native_dialogs(event_loop, offscreen.is_none());
+                if offscreen.is_some() { self.clipboard.flush_core(self.app.rt_mut()); }
+                if !self.life.finished() && !event_loop.exiting() {
+                    self.app.rt_mut().schedule_pending_wakes();
+                }
                 true
             }
             WakeWork::Paint => {

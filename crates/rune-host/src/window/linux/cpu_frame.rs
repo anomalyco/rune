@@ -18,6 +18,7 @@ use crate::frame::host_step::{Gate, RenderPrep, StepInfo};
 use crate::platform::cpu_frames::{Frames, Put, Retired};
 use crate::render::cpu_boot::CpuPainter;
 use crate::time::Instant;
+use crate::window::DriverBridge;
 use crate::window::cpu_first::{CpuGpuState, NeedsGpuEscalation, NeedsGpuLogGate, NeedsGpuPaint};
 use crate::window::cpu_first::frame_host::{
     CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuWinInit, PreparedFrame, backoff_to_refresh,
@@ -258,6 +259,10 @@ impl CpuFrameBackend for LinuxCpuFrame {
         if !owed && !state.resizing && l.backing_off(crate::time::now()) { return Gate::Skip; }
         l.timer_frame.drawn();
         let meter_paced = l.paced_for_stats();
+        if !host.life.covered() && !minimized && !host.app.rt().live_visible() {
+            host.app.set_live_visible(true);
+            host.app.rt_mut().settle_reveal();
+        }
         state.finish_gate(host, false, owed, meter_paced, backing_mismatch)
     }
 
