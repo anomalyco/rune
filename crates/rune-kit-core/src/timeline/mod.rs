@@ -75,4 +75,6 @@ pub use view::Timeline;
 pub use view::track_header_el_key;
 
 #[cfg(test)]
+mod interval_index_tests;
+#[cfg(test)]
 mod tests;
