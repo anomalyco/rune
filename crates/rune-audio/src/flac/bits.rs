@@ -3,7 +3,8 @@
 use crate::error::AudioError;
 
 static CRC8_TABLE: [u8; 256] = make_crc8_table();
-static CRC16_TABLE: [u16; 256] = make_crc16_table();
+// Single shared 4 KiB slicing-by-8 table so inlined/cross-CGU callers do not duplicate it.
+static CRC16_TABLES: [[u16; 256]; 8] = make_crc16_tables();
 
 const fn make_crc8_table() -> [u8; 256] {
     let mut table = [0u8; 256];
@@ -25,8 +26,8 @@ const fn make_crc8_table() -> [u8; 256] {
     table
 }
 
-const fn make_crc16_table() -> [u16; 256] {
-    let mut table = [0u16; 256];
+const fn make_crc16_tables() -> [[u16; 256]; 8] {
+    let mut tables = [[0u16; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut crc = (i as u16) << 8;
@@ -39,10 +40,20 @@ const fn make_crc16_table() -> [u16; 256] {
             }
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev << 8) ^ tables[0][(prev >> 8) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
 /// Computes the FLAC CRC-8 checksum (polynomial `0x07`, init `0x00`, unreflected).
@@ -59,11 +70,47 @@ pub(crate) fn crc8(data: &[u8]) -> u8 {
 #[inline]
 pub(crate) fn crc16(data: &[u8]) -> u16 {
     let mut crc = 0u16;
-    for &b in data {
+    let t = &CRC16_TABLES;
+    let (chunks, tail) = data.as_chunks::<8>();
+    for c in chunks {
+        let hi = usize::from(((crc >> 8) as u8) ^ c[0]);
+        let lo = usize::from((crc as u8) ^ c[1]);
+        crc = t[7][hi]
+            ^ t[6][lo]
+            ^ t[5][usize::from(c[2])]
+            ^ t[4][usize::from(c[3])]
+            ^ t[3][usize::from(c[4])]
+            ^ t[2][usize::from(c[5])]
+            ^ t[1][usize::from(c[6])]
+            ^ t[0][usize::from(c[7])];
+    }
+    for &b in tail {
         let idx = usize::from(((crc >> 8) as u8) ^ b);
-        crc = (crc << 8) ^ CRC16_TABLE[idx];
+        crc = (crc << 8) ^ t[0][idx];
     }
     crc
+}
+
+/// Pulls `1..=8` bytes into a left-aligned MSB-first reservoir when `*bits <= 56` and at least
+/// 8 unread bytes remain in `data`.
+#[inline]
+fn refill_regs(data: &[u8], byte_pos: &mut usize, buf: &mut u64, bits: &mut u32) {
+    debug_assert!(*bits <= 56 && data.len().saturating_sub(*byte_pos) >= 8);
+    let src = &data[*byte_pos..*byte_pos + 8];
+    let chunk = u64::from_be_bytes([
+        src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+    ]);
+    let take = ((64 - *bits) >> 3) as usize;
+    let new_bits = *bits + ((take as u32) << 3);
+    *buf = (*buf | (chunk >> *bits)) & (!0u64 << (64 - new_bits));
+    *byte_pos += take;
+    *bits = new_bits;
+}
+
+/// Unfolds a zigzag-encoded unsigned Rice residual to a signed `i64`.
+#[inline]
+const fn zigzag_i64(folded: u64) -> i64 {
+    ((folded >> 1) as i64) ^ -((folded & 1) as i64)
 }
 
 /// Returns the inclusive `(min, max)` signed integer range for a two's-complement `bits`-wide value
@@ -119,15 +166,7 @@ impl<'a> BitReader<'a> {
         }
         let avail_bytes = self.data.len().saturating_sub(self.byte_pos);
         if avail_bytes >= 8 {
-            let src = &self.data[self.byte_pos..self.byte_pos + 8];
-            let chunk = u64::from_be_bytes([
-                src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
-            ]);
-            let take_bytes = ((64 - self.bits) >> 3) as usize;
-            let new_bits = self.bits + ((take_bytes as u32) << 3);
-            self.buf = (self.buf | (chunk >> self.bits)) & (!0u64 << (64 - new_bits));
-            self.byte_pos += take_bytes;
-            self.bits = new_bits;
+            refill_regs(self.data, &mut self.byte_pos, &mut self.buf, &mut self.bits);
             return;
         }
         while self.bits <= 56 && self.byte_pos < self.data.len() {
@@ -259,6 +298,121 @@ impl<'a> BitReader<'a> {
         let quotient = self.read_unary_bounded(max_zeros)?;
         let rem = self.read_bits(param)?;
         Ok((u64::from(quotient) << param) | rem)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_rice_slow(
+        &mut self,
+        param: u32,
+        max_folded: u64,
+        max_q: u32,
+        slack: &mut u64,
+    ) -> Result<i64, AudioError> {
+        let folded = self.read_rice(param, max_q)?;
+        *slack -= folded >> param;
+        if folded > max_folded {
+            return Err(AudioError::InvalidData);
+        }
+        Ok(zigzag_i64(folded))
+    }
+
+    /// Decodes a Rice/Rice2 partition (`param <= 31`) of zigzag-folded residuals into `dst`,
+    /// enforcing `max_folded` and remaining-bit slack identically to [`Self::read_rice`].
+    pub(crate) fn read_rice_partition_fast(
+        &mut self,
+        param: u32,
+        max_folded: u64,
+        dst: &mut [i64],
+    ) -> Result<(), AudioError> {
+        if param > 31 {
+            return Err(AudioError::InvalidData);
+        }
+        let min_step = 1u64 + u64::from(param);
+        let total_min = (dst.len() as u64).saturating_mul(min_step);
+        let rem_bits = self.remaining_bits();
+        if rem_bits < total_min {
+            return Err(AudioError::UnexpectedEof);
+        }
+        let mut slack = rem_bits - total_min;
+        let q_cap = (max_folded >> param).min(u64::from(u32::MAX));
+        let mut i = 0usize;
+
+        if let Some(safe_end) = self.data.len().checked_sub(8) {
+            let data = self.data;
+            let mut buf = self.buf;
+            let mut bits = self.bits;
+            let mut byte_pos = self.byte_pos;
+            if param == 0 {
+                while i < dst.len() && byte_pos <= safe_end {
+                    if bits <= 56 {
+                        refill_regs(data, &mut byte_pos, &mut buf, &mut bits);
+                    }
+                    let max_q = q_cap.min(slack) as u32;
+                    let zeros = buf.leading_zeros();
+                    if zeros < bits {
+                        if zeros > max_q {
+                            (self.buf, self.bits, self.byte_pos) = (buf, bits, byte_pos);
+                            return Err(AudioError::InvalidData);
+                        }
+                        let consume = zeros + 1;
+                        buf = if consume == 64 { 0 } else { buf << consume };
+                        bits -= consume;
+                        let folded = u64::from(zeros);
+                        slack -= folded;
+                        dst[i] = zigzag_i64(folded);
+                    } else {
+                        (self.buf, self.bits, self.byte_pos) = (buf, bits, byte_pos);
+                        dst[i] = self.read_rice_slow(0, max_folded, max_q, &mut slack)?;
+                        (buf, bits, byte_pos) = (self.buf, self.bits, self.byte_pos);
+                    }
+                    i += 1;
+                }
+            } else {
+                let rem_shift = 64 - param;
+                while i < dst.len() && byte_pos <= safe_end {
+                    if bits <= 56 {
+                        refill_regs(data, &mut byte_pos, &mut buf, &mut bits);
+                    }
+                    let max_q = q_cap.min(slack) as u32;
+                    let zeros = buf.leading_zeros();
+                    if zeros < bits && param <= bits - zeros - 1 {
+                        if zeros > max_q {
+                            (self.buf, self.bits, self.byte_pos) = (buf, bits, byte_pos);
+                            return Err(AudioError::InvalidData);
+                        }
+                        let rem = (buf << (zeros + 1)) >> rem_shift;
+                        let total = zeros + 1 + param;
+                        buf = if total == 64 { 0 } else { buf << total };
+                        bits -= total;
+                        let folded = (u64::from(zeros) << param) | rem;
+                        slack -= u64::from(zeros);
+                        if folded > max_folded {
+                            (self.buf, self.bits, self.byte_pos) = (buf, bits, byte_pos);
+                            return Err(AudioError::InvalidData);
+                        }
+                        dst[i] = zigzag_i64(folded);
+                    } else {
+                        (self.buf, self.bits, self.byte_pos) = (buf, bits, byte_pos);
+                        dst[i] = self.read_rice_slow(param, max_folded, max_q, &mut slack)?;
+                        (buf, bits, byte_pos) = (self.buf, self.bits, self.byte_pos);
+                    }
+                    i += 1;
+                }
+            }
+            (self.buf, self.bits, self.byte_pos) = (buf, bits, byte_pos);
+        }
+
+        for slot in &mut dst[i..] {
+            let max_q = q_cap.min(slack) as u32;
+            let folded = self.read_rice(param, max_q)?;
+            slack -= folded >> param;
+            if folded > max_folded {
+                return Err(AudioError::InvalidData);
+            }
+            *slot = zigzag_i64(folded);
+        }
+        Ok(())
     }
 
     /// Advances to the next byte boundary and rejects non-zero padding bits.

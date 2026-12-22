@@ -85,23 +85,66 @@ fn decode_fixed(
     decode_residual(reader, block_size, order, max_folded, &mut out[order..block_size])?;
 
     let (min_val, max_val) = sample_bounds(bps);
-    for i in order..block_size {
-        // Prior samples are validated in [-2^32, 2^32 - 1], so the linear combination fits in i64.
-        let pred = match order {
-            0 => 0,
-            1 => out[i - 1],
-            2 => 2 * out[i - 1] - out[i - 2],
-            3 => 3 * out[i - 1] - 3 * out[i - 2] + out[i - 3],
-            4 => 4 * out[i - 1] - 6 * out[i - 2] + 4 * out[i - 3] - out[i - 4],
-            _ => return Err(AudioError::InvalidData),
-        };
-        let sample = out[i].checked_add(pred).ok_or(AudioError::InvalidData)?;
-        if sample < min_val || sample > max_val {
-            return Err(AudioError::InvalidData);
+    let out = &mut out[..block_size];
+    // Prior samples are validated in [-2^32, 2^32 - 1], so the linear combination fits in i64.
+    match order {
+        0 => {
+            for &sample in out.iter() {
+                if sample < min_val || sample > max_val {
+                    return Err(AudioError::InvalidData);
+                }
+            }
         }
-        out[i] = sample;
+        1 => {
+            let mut s0 = out[0];
+            for slot in &mut out[1..] {
+                s0 = checked_sample(*slot, s0, min_val, max_val)?;
+                *slot = s0;
+            }
+        }
+        2 => {
+            let (mut s1, mut s0) = (out[0], out[1]);
+            for slot in &mut out[2..] {
+                let sample = checked_sample(*slot, 2 * s0 - s1, min_val, max_val)?;
+                s1 = s0;
+                s0 = sample;
+                *slot = sample;
+            }
+        }
+        3 => {
+            let (mut s2, mut s1, mut s0) = (out[0], out[1], out[2]);
+            for slot in &mut out[3..] {
+                let sample = checked_sample(*slot, 3 * s0 - 3 * s1 + s2, min_val, max_val)?;
+                s2 = s1;
+                s1 = s0;
+                s0 = sample;
+                *slot = sample;
+            }
+        }
+        4 => {
+            let (mut s3, mut s2, mut s1, mut s0) = (out[0], out[1], out[2], out[3]);
+            for slot in &mut out[4..] {
+                let pred = 4 * s0 - 6 * s1 + 4 * s2 - s3;
+                let sample = checked_sample(*slot, pred, min_val, max_val)?;
+                s3 = s2;
+                s2 = s1;
+                s1 = s0;
+                s0 = sample;
+                *slot = sample;
+            }
+        }
+        _ => return Err(AudioError::InvalidData),
     }
     Ok(())
+}
+
+#[inline]
+fn checked_sample(res: i64, pred: i64, min_val: i64, max_val: i64) -> Result<i64, AudioError> {
+    let sample = res.checked_add(pred).ok_or(AudioError::InvalidData)?;
+    if sample < min_val || sample > max_val {
+        return Err(AudioError::InvalidData);
+    }
+    Ok(sample)
 }
 
 fn decode_lpc(
@@ -128,9 +171,11 @@ fn decode_lpc(
     }
     let shift = shift_signed as u32;
 
-    let mut coeffs = [0i64; 32];
+    // Store coefficients reversed in the tail of `coeffs_rev` so the inner dot product walks both
+    // `coeffs_rev[32 - order..]` and `out[i - order..i]` forward contiguously.
+    let mut coeffs_rev = [0i64; 32];
     let mut coeff_abs_sum = 0u64;
-    for coeff in &mut coeffs[..order] {
+    for coeff in coeffs_rev[32 - order..].iter_mut().rev() {
         let c = reader.read_signed(precision)?;
         *coeff = c;
         coeff_abs_sum += c.unsigned_abs();
@@ -140,20 +185,17 @@ fn decode_lpc(
     let max_folded = half.saturating_add(max_pred).saturating_mul(2).min(MAX_FOLDED_RESIDUAL);
     decode_residual(reader, block_size, order, max_folded, &mut out[order..block_size])?;
 
+    let taps = &coeffs_rev[32 - order..];
+    let out = &mut out[..block_size];
     let (min_val, max_val) = sample_bounds(bps);
     for i in order..block_size {
-        // order <= 32, |coeff| <= 2^14, |out| <= 2^32 => |sum| <= 2^51, well within i64.
+        // order <= 32, |coeff| <= 2^14, |out| <= 2^32 => |sum| <= 2^51, so exact i64 addition
+        // never overflows regardless of traversal direction.
         let mut sum = 0i64;
-        for (j, &coeff) in coeffs[..order].iter().enumerate() {
-            sum += coeff * out[i - 1 - j];
+        for (&coeff, &prev) in taps.iter().zip(&out[i - order..i]) {
+            sum += coeff * prev;
         }
-        let sample = out[i]
-            .checked_add(sum >> shift)
-            .ok_or(AudioError::InvalidData)?;
-        if sample < min_val || sample > max_val {
-            return Err(AudioError::InvalidData);
-        }
-        out[i] = sample;
+        out[i] = checked_sample(out[i], sum >> shift, min_val, max_val)?;
     }
     Ok(())
 }
@@ -206,23 +248,7 @@ fn decode_residual(
                 }
             }
         } else {
-            let min_step = 1u64 + u64::from(param);
-            let total_min = (count as u64).saturating_mul(min_step);
-            let rem_bits = reader.remaining_bits();
-            if rem_bits < total_min {
-                return Err(AudioError::UnexpectedEof);
-            }
-            let mut slack = rem_bits - total_min;
-            let quotient_cap = max_folded >> param;
-            for slot in dst {
-                let max_q = quotient_cap.min(slack).min(u64::from(u32::MAX)) as u32;
-                let folded = reader.read_rice(param, max_q)?;
-                slack -= folded >> param;
-                if folded > max_folded {
-                    return Err(AudioError::InvalidData);
-                }
-                *slot = ((folded >> 1) as i64) ^ -((folded & 1) as i64);
-            }
+            reader.read_rice_partition_fast(param, max_folded, dst)?;
         }
     }
     Ok(())
