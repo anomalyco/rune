@@ -423,18 +423,49 @@ fn hidden_hover_animating_opacity_hover_and_focus_fail_closed() {
         }
         step_triple(&mut strict, &mut copy, &mut fresh, DT);
     }
-    let close8_pt = rect_center(element_by_key(&strict, "close-8").rect);
+    // 2a. Pointer move followed by a wheel notch before painting re-arms `HAND_HOLD` (100 ms),
+    // suppressing pending hover entry so `row-8` and `row-9` stay hidden with exact shift parity.
+    let held_pt = rect_center(element_by_key(&strict, "close-8").rect);
     for r in [&mut strict, &mut copy, &mut fresh] {
-        r.pointer_move(close8_pt.0, close8_pt.1);
+        r.pointer_move(held_pt.0, held_pt.1);
         scroll_notch(r, GUTTER_X, GUTTER_Y, -ROW_H);
     }
     step_triple(&mut strict, &mut copy, &mut fresh, DT);
+    assert!(strict.pointer.hover_hold().held(), "wheel step after pointer move must arm hover hold");
+    assert_eq!(element_by_key(&strict, "close-8").opacity, 0.0, "held hover keeps close-8 hidden");
+    assert_eq!(element_by_key(&strict, "close-9").opacity, 0.0, "held hover keeps close-9 hidden");
+    assert_full_parity(&strict, &mut copy, &mut fresh, "hover-held-scroll");
+
+    // 2b. Advance past `HAND_HOLD` so hover hold expires, then dispatch wheel *before* pointer move
+    // so `pointer_move` releases the hold and `row-8` genuinely flips 0.0 -> 1.0 on the scroll frame.
+    let settle_frames =
+        ((rune_runtime::runtime::scroll::nudge::HAND_HOLD + 0.05) / DT).ceil() as usize;
+    for _ in 0..settle_frames {
+        step_triple(&mut strict, &mut copy, &mut fresh, DT);
+    }
+    assert!(!strict.pointer.hover_hold().held(), "hover hold must expire after HAND_HOLD");
+    assert_eq!(element_by_key(&strict, "close-9").opacity, 1.0, "close-9 reveals once hold expires");
+    assert_eq!(element_by_key(&strict, "close-8").opacity, 0.0, "close-8 still hidden before move");
+    let close8_pt = rect_center(element_by_key(&strict, "close-8").rect);
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        scroll_notch(r, GUTTER_X, GUTTER_Y, ROW_H);
+        r.pointer_move(close8_pt.0, close8_pt.1);
+    }
+    step_triple(&mut strict, &mut copy, &mut fresh, DT);
+    assert!(strict.pointer.hover_hold().released(), "pointer move after wheel releases hover hold");
+    assert_eq!(
+        element_by_key(&strict, "close-8").opacity,
+        1.0,
+        "genuine hover enter must reveal close-8 on the scroll frame",
+    );
     assert_full_parity(&strict, &mut copy, &mut fresh, "hover-enter-scroll");
     #[cfg(debug_assertions)]
     assert!(
         strict.paint.keep.or_init().verify_shift[node_idx_by_key(&strict, "row-8")].is_none(),
         "hover-entering row must fail closed on scroll frame",
     );
+
+    // 2c. Scroll while steadily hovered (parity) and genuine hover-leave (1.0 -> 0.0) on scroll.
     let close8_pt = rect_center(element_by_key(&strict, "close-8").rect);
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.pointer_move(close8_pt.0, close8_pt.1);
@@ -446,13 +477,25 @@ fn hidden_hover_animating_opacity_hover_and_focus_fail_closed() {
     }
     step_triple(&mut strict, &mut copy, &mut fresh, DT);
     assert_full_parity(&strict, &mut copy, &mut fresh, "hovered-scroll");
+
+    let close8_pt = rect_center(element_by_key(&strict, "close-8").rect);
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.pointer_move(close8_pt.0, close8_pt.1);
+    }
+    step_triple(&mut strict, &mut copy, &mut fresh, DT);
+    assert_eq!(element_by_key(&strict, "close-8").opacity, 1.0, "precondition: close-8 hovered");
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.pointer_leave();
         scroll_notch(r, GUTTER_X, GUTTER_Y, ROW_H);
     }
     step_triple(&mut strict, &mut copy, &mut fresh, DT);
+    assert_eq!(element_by_key(&strict, "close-8").opacity, 0.0, "hover leave hides close-8");
     assert_full_parity(&strict, &mut copy, &mut fresh, "hover-leave-scroll");
-    assert_eq!(element_by_key(&strict, "close-8").opacity, 0.0);
+    #[cfg(debug_assertions)]
+    assert!(
+        strict.paint.keep.or_init().verify_shift[node_idx_by_key(&strict, "row-8")].is_none(),
+        "hover-leaving row must fail closed on scroll frame",
+    );
 
     // Tab moves focus to row-6 (only earlier focusable node), then close-8; verify reveal & scroll parity.
     for r in [&mut strict, &mut copy, &mut fresh] {
@@ -461,7 +504,7 @@ fn hidden_hover_animating_opacity_hover_and_focus_fail_closed() {
     step_triple(&mut strict, &mut copy, &mut fresh, DT);
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
-        scroll_notch(r, GUTTER_X, GUTTER_Y, ROW_H);
+        scroll_notch(r, GUTTER_X, GUTTER_Y, -ROW_H);
     }
     step_triple(&mut strict, &mut copy, &mut fresh, DT);
     assert_eq!(strict.focused_key().as_deref(), Some("close-8"));
@@ -542,40 +585,68 @@ fn hidden_hover_owner_non_uniform_outer_group_rect_fails_closed() {
         }
     }
 
-    // Also verify `cycle::scroll` does not record a ScrollSlot for an otherwise-eligible viewport
-    // inside a bounded outer hover group containing a `group_hidden` hover_owner descendant.
-    fn slot_view(_: &(), _: &mut Cx<()>) -> El {
+    // Positive control + rejection check for `cycle::scroll::record_scroll_slots`: the exact same
+    // layout records a `ScrollSlot` when the outer container is unbounded (`DEFAULT_GROUP_RECT`),
+    // and rejects it solely when `.hover_group()` introduces a bounded stationary outer `group_rect`.
+    fn slot_view(bounded: &bool, _: &mut Cx<bool>) -> El {
+        let mut outer = col().key("outer-grp").size(260.0, 90.0);
+        if *bounded {
+            outer = outer.hover_group();
+        }
         col().size(300.0, 200.0).child(
-            col().key("outer-grp").size(260.0, 50.0).hover_group().child(
+            outer.child(
                 col()
                     .key("vp")
                     .absolute(0.0, 0.0)
-                    .size(260.0, 140.0)
+                    .size(260.0, 200.0)
                     .scroll(ScrollSpec { stick_bottom: false })
                     .child(
-                        col().w(260.0).h(400.0).child(
-                            row()
-                                .key("hidden-hover-btn")
-                                .absolute(10.0, 20.0)
-                                .size(120.0, 40.0)
-                                .hover_group_pointer()
-                                .group_opacity(0.0, 1.0)
-                                .on_press(|_: &mut ()| {}),
-                        ),
+                        col()
+                            .w(260.0)
+                            .h(500.0)
+                            .child(
+                                row()
+                                    .key("hidden-hover-btn")
+                                    .absolute(10.0, 80.0)
+                                    .size(120.0, 20.0)
+                                    .hover_group_pointer()
+                                    .group_opacity(0.0, 1.0)
+                                    .on_press(|_: &mut bool| {}),
+                            )
+                            .child(
+                                el().key("vis-item")
+                                    .absolute(10.0, 120.0)
+                                    .size(120.0, 20.0)
+                                    .fill(Color::srgb_u8(80, 175, 220)),
+                            ),
                     ),
             ),
         )
     }
-    let mut glide = Runtime::new((), slot_view, (300.0, 200.0), Env::new(true, 1.0));
-    glide.set_wheel_glide(true);
-    glide.set_system_reduced_motion(false);
-    glide.frame(0.0);
-    scroll_notch(&mut glide, 130.0, 100.0, -20.0);
-    glide.frame(DT);
-    assert!(
-        glide.paint.keep.or_init().cycles.scrolls.is_empty(),
-        "ScrollSlot must reject viewport with bounded outer group_rect and INNER_GROUP_HIDDEN child",
-    );
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    let want_flags = SHIFT_VIS | INNER_HOVER | INNER_GROUP_HIDDEN;
+    for (bounded, expected_slots) in [(false, 1usize), (true, 0usize)] {
+        let mut rt = Runtime::new(bounded, slot_view, (300.0, 200.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to("vp", 0.0, 40.0));
+        rt.frame(DT);
+        let vp_idx = node_idx_by_key(&rt, "vp");
+        let btn_idx = node_idx_by_key(&rt, "hidden-hover-btn");
+        let vp_gr = rt.paint.inh_cold_of(&rt.paint.inh_scratch[vp_idx]).group_rect;
+        let is_default_gr = vp_gr == crate::runtime::paint::inh::DEFAULT_GROUP_RECT;
+        assert_eq!(is_default_gr, !bounded, "bounded={bounded}: unexpected vp group_rect {vp_gr:?}");
+        assert_eq!(
+            rt.paint.keep.or_init().shift[btn_idx].flags & want_flags,
+            want_flags,
+            "bounded={bounded}: hidden-hover-btn must keep SHIFT_VIS | INNER_HOVER | INNER_GROUP_HIDDEN",
+        );
+        assert_eq!(
+            rt.paint.keep.or_init().cycles.scrolls.len(),
+            expected_slots,
+            "bounded={bounded}: expected {expected_slots} recorded ScrollSlot(s)",
+        );
+    }
 }
 
 #[derive(Clone)]
