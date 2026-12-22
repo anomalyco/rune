@@ -66,8 +66,9 @@ impl RuntimeCore {
         }
 
         scratch.old_finder.reset();
+        let mut dropped_staged: Vec<types::NodeSlot> = Vec::new();
         if !self.commit.memo_reuse.park_staging.is_empty() {
-            self.drop_exiting_park_staging_cold(&mut taffy);
+            self.drop_exiting_park_staging_cold(&mut taffy, &mut dropped_staged);
         }
         // Capture `prev_nodes_gen` before bumping `nodes_gen`, keeping `topo_gen` synced across the
         // bump so `carry_live_bindings` / `retire_removed_nodes` can traverse the in-place `SlotTopo`.
@@ -140,7 +141,7 @@ impl RuntimeCore {
             };
 
         // 1. Removed nodes stay mounted in `Scene` until their exit transition settles at opacity 0.
-        if !delta.removed.is_empty() || self.tree.has_exiting() {
+        if !delta.removed.is_empty() || !delta.parked.is_empty() || self.tree.has_exiting() {
             self.retire_removed_nodes_cold(
                 tx,
                 cold::RetireCtx {
@@ -184,7 +185,7 @@ impl RuntimeCore {
 
         // Drop any staged parked subtree whose slots were marked `EXITING` by retirement above.
         if !self.commit.memo_reuse.park_staging.is_empty() {
-            self.drop_unstaged_park_staging_cold(&mut taffy);
+            self.drop_unstaged_park_staging_cold(&mut taffy, &mut dropped_staged);
         }
 
         // 2. Finalize `LayoutStore` after `mark_slot_exiting` has run for surviving exits.
@@ -310,6 +311,11 @@ impl RuntimeCore {
         // 7. Reset `OldTreeScratch` in `O(|undo|)` and restore `apply_scratch`.
         scratch.old_tree.reset(&undo);
         self.commit.apply_scratch = scratch;
+        if !dropped_staged.is_empty() {
+            for s in dropped_staged.drain(..) {
+                self.tree.free_parked_slot(s);
+            }
+        }
 
         // 8. Commit memo reuse metadata.
         let had_reused = reused_count > 0;
@@ -325,7 +331,7 @@ impl RuntimeCore {
 
         // 9. Commit parked subtrees.
         let park_now_s = self.memo_cold_clock();
-        self.commit.memo_reuse.commit_parked(kind == relayout::CommitKind::Rebuild, park_now_s, &mut taffy);
+        self.commit.memo_reuse.commit_parked(kind == relayout::CommitKind::Rebuild, park_now_s, &mut taffy, &mut self.tree, &undo.overwritten_parked);
 
         // 10. Clear per-commit layout write tracking.
         taffy.clear_box_written();

@@ -114,7 +114,7 @@ fn reused_subtree_count(
         && let Some((deck, _)) = t.memo_ctx.parked
         && let Some(parked) = deck.get(parked_key)
     {
-        return parked.core.nodes.len();
+        return parked.core.node_count as usize;
     }
     t.tree.walk_present_from(slot.0 as usize).count()
 }

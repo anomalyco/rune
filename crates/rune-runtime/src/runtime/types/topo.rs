@@ -490,18 +490,63 @@ pub fn debug_verify_topo(
     live_count: usize,
     topo: &[SlotTopo],
 ) {
+    debug_verify_topo_with_parked(
+        slots,
+        alive,
+        exiting_slots,
+        root_slot,
+        present_count,
+        live_count,
+        topo,
+        &[],
+        0,
+        |_| false,
+    );
+}
+
+/// Like [`debug_verify_topo`], allowing non-empty [`SlotTopo`] on parked (`parked` bit set) slots
+/// and verifying `parked_count == popcount(parked)` plus `PARKED_EXITING` backup presence.
+#[cfg(debug_assertions)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn debug_verify_topo_with_parked(
+    slots: &[Node],
+    alive: &[u64],
+    exiting_slots: &[NodeSlot],
+    root_slot: Option<NodeSlot>,
+    present_count: usize,
+    live_count: usize,
+    topo: &[SlotTopo],
+    parked: &[u64],
+    parked_count: usize,
+    has_parked_backup: impl Fn(usize) -> bool,
+) {
     let n = slots.len();
+    let expected_words = n.div_ceil(64);
     assert_eq!(topo.len(), n, "topo/slots len mismatch");
-    assert_eq!(alive.len(), n.div_ceil(64), "alive/slots len mismatch");
+    assert_eq!(alive.len(), expected_words, "alive/slots len mismatch");
+    assert!(parked.len() <= expected_words, "parked/slots len mismatch");
     let rem = n & 63;
     if rem != 0
         && let Some(&last) = alive.last()
     {
         assert_eq!(last >> rem, 0, "alive tail padding bits non-zero");
     }
+    if rem != 0
+        && parked.len() == expected_words
+        && let Some(&last) = parked.last()
+    {
+        assert_eq!(last >> rem, 0, "parked tail padding bits non-zero");
+    }
     let is_alive = |i: usize| i < n && ((alive[i >> 6] >> (i & 63)) & 1 != 0);
+    let is_parked = |i: usize| {
+        parked_count != 0
+            && i < n
+            && parked.get(i >> 6).is_some_and(|&w| (w >> (i & 63)) & 1 != 0)
+    };
     let pop: usize = alive.iter().map(|w| w.count_ones() as usize).sum();
     assert_eq!(pop, live_count, "live_count != alive popcount");
+    let parked_pop: usize = parked.iter().map(|w| w.count_ones() as usize).sum();
+    assert_eq!(parked_pop, parked_count, "parked_count != parked popcount");
     assert_eq!(
         present_count + exiting_slots.len(),
         live_count,
@@ -526,8 +571,14 @@ pub fn debug_verify_topo(
     let mut present_roots = 0usize;
     for (i, (node, link)) in slots.iter().zip(topo).enumerate() {
         if !is_alive(i) {
-            assert_eq!(*link, SlotTopo::EMPTY, "dead slot {i} has non-empty topo");
+            if !is_parked(i) {
+                assert_eq!(*link, SlotTopo::EMPTY, "dead slot {i} has non-empty topo");
+            }
             continue;
+        }
+        if is_parked(i) {
+            assert!(node.geom_flags.is_exiting(), "parked+alive slot {i} must be exiting");
+            assert!(has_parked_backup(i), "parked+alive slot {i} missing parked_exiting_backup");
         }
         if node.geom_flags.is_exiting() {
             assert_ne!(marks[i] & EXIT_SEEN, 0, "exiting node {i} missing from exiting_slots");

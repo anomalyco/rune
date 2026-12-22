@@ -194,6 +194,8 @@ impl TreeState {
             .capacity()
             .saturating_mul(size_of::<Node>())
             .saturating_add(vec_cap_bytes(&self.alive))
+            .saturating_add(vec_cap_bytes(&self.parked_bits))
+            .saturating_add(map_cap_bytes(&self.parked_exiting_backup))
             .saturating_add(vec_cap_bytes(&self.exiting_slots))
             .saturating_add(path_bytes)
             .saturating_add(key_bytes)

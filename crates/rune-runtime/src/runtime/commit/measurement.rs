@@ -296,7 +296,7 @@ impl Measurement<'_> {
             return;
         }
         if !memo.dead_built_ids().is_empty() {
-            self.memo_reuse.evict_built_ids(memo.dead_built_ids(), Some(&mut *self.layout));
+            self.memo_reuse.evict_built_ids(memo.dead_built_ids(), Some(&mut *self.layout), Some(&mut *self.tree));
             memo.clear_dead_built_ids();
         }
         *self.memo = memo;
@@ -411,7 +411,7 @@ impl Measurement<'_> {
     #[inline(never)]
     pub(super) fn rollback_probe_on_unwind(&mut self) {
         self.recycle_all_scratch();
-        self.memo_reuse.parked.rollback_spliced(None);
+        self.memo_reuse.parked.rollback_spliced(None, None);
         self.memo_reuse.sync_tables_gauge();
         self.parked_scroll_seed = None;
         if let Some(mut cp) = self.splice_undo.take() {
@@ -522,7 +522,7 @@ impl CommitState {
             pending.clear();
             self.memo_reuse.pending_scratch = pending;
         }
-        self.memo_reuse.parked.rollback_spliced(measured.owns_layout.then_some(&mut measured.layout));
+        self.memo_reuse.parked.rollback_spliced(measured.owns_layout.then_some(&mut measured.layout), measured.owns_layout.then_some(&*tree));
         self.memo_reuse.sync_tables_gauge();
         if let Some(mut checkpoint) = measured.virtual_splice_rollback.take() {
             if let Some(diag) = checkpoint.take_probe_key_diagnostics() {

@@ -31,7 +31,7 @@ fn parked_slots_stay_resident_across_unrelated_commits_warm_unpark_and_evict() {
     assert!(parked_nodes >= MIN_PARK_LEN);
     assert_eq!(rt_m.commit.layout.parked_count(), parked_nodes);
     assert_eq!(rt_m.commit.layout.staged_parked_count(), 0);
-    assert!(rt_m.commit.memo_reuse.parked.all_slots_parked_in(&rt_m.commit.layout));
+    assert!(rt_m.commit.memo_reuse.parked.all_slots_parked_in(&rt_m.commit.layout, &rt_m.tree));
 
     // Several unrelated commits on Tab 1 leave Tab 0's PARKED slots resident and intact.
     for i in 0..4u32 {
@@ -42,7 +42,7 @@ fn parked_slots_stay_resident_across_unrelated_commits_warm_unpark_and_evict() {
             });
         });
         assert_eq!(rt_m.commit.layout.parked_count(), parked_nodes);
-        assert!(rt_m.commit.memo_reuse.parked.all_slots_parked_in(&rt_m.commit.layout));
+        assert!(rt_m.commit.memo_reuse.parked.all_slots_parked_in(&rt_m.commit.layout, &rt_m.tree));
     }
 
     // Warm unpark Tab 0 -> splices cleanly with exact tree parity while parking Tab 1.
@@ -149,4 +149,235 @@ fn focus_change_evict_memos_releases_parked_layout_slots() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.commit.layout.live_count(), rt.tree.present_count());
     assert_eq!(rt.commit.layout.parked_count(), rt.commit.memo_reuse.parked.total_nodes());
+}
+
+#[test]
+fn compaction_with_parked_tabs_preserves_slots_and_warm_splices() {
+    struct CompactState {
+        use_memo: bool,
+        active_tab: usize,
+        filler: usize,
+    }
+
+    fn view(s: &CompactState, _: &mut Cx<CompactState>) -> El {
+        let tab = s.active_tab;
+        let build = || {
+            col()
+                .w_full()
+                .children((0..8usize).map(|i| el().size(20.0, 12.0).key(format!("r-{i}"))))
+        };
+        let pane = if s.use_memo {
+            memo(format!("ctab-{tab}"), tab, build)
+        } else {
+            build().key(format!("ctab-{tab}"))
+        };
+        let filler = (0..s.filler).map(|i| el().size(2.0, 2.0).key(format!("f-{i}")));
+        col().key("root").w_full().h_full().child(pane).children(filler)
+    }
+
+    let make = |use_memo| CompactState { use_memo, active_tab: 0, filler: 400 };
+    let mut rt_m = Runtime::new(make(true), view, (360.0, 240.0), Env::new(true, 1.0));
+    let mut rt_f = Runtime::new(make(false), view, (360.0, 240.0), Env::new(true, 1.0));
+    step_both(&mut rt_m, &mut rt_f, 0.0, "compact-init", |_| {});
+    let cap_before = rt_m.tree.slot_cap();
+
+    step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "compact-park-0", |rt| {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.active_tab = 1;
+            s.filler = 0;
+        });
+    });
+    rt_m.core_mut()
+        .compact_layout_and_tree(crate::runtime::commit::compact::CompactMode::TrimAtRest);
+    assert!(rt_m.tree.slot_cap() < cap_before, "compaction must shrink slot_cap");
+    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1);
+    assert_eq!(rt_m.tree.parked_count(), rt_m.commit.layout.parked_count());
+    assert_eq!(rt_m.tree.parked_count(), rt_m.commit.memo_reuse.parked.total_nodes());
+    assert!(rt_m.commit.memo_reuse.parked.all_slots_parked_in(&rt_m.commit.layout, &rt_m.tree));
+
+    let splices_before = rt_m.commit.memo_reuse.parked.splice_count();
+    step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "compact-unpark-0", |rt| {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.active_tab = 0;
+        });
+    });
+    assert_eq!(rt_m.commit.memo_reuse.parked.splice_count(), splices_before + 1);
+    assert_eq!(rt_m.tree.parked_count(), rt_m.commit.layout.parked_count());
+}
+
+#[test]
+fn compact_alive_preserves_parked_node_table_indices() {
+    use crate::Spring;
+    let tab0_spring = Spring::new(0.77, 0.23);
+
+    struct TableState {
+        use_memo: bool,
+        active_tab: usize,
+    }
+
+    fn view(s: &TableState, _: &mut Cx<TableState>) -> El {
+        let body = if s.active_tab == 0 {
+            let build = || {
+                col()
+                    .motion(Spring::new(0.77, 0.23))
+                    .children((0..6usize).map(|i| el().size(12.0, 12.0).key(format!("t-{i}"))))
+            };
+            if s.use_memo { memo("tab0-box", 0u32, build) } else { build().key("tab0-box") }
+        } else {
+            el().key("plain-tab-1").size(12.0, 12.0)
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let mut rt_m = Runtime::new(
+        TableState { use_memo: true, active_tab: 0 },
+        view,
+        (240.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    let mut rt_f = Runtime::new(
+        TableState { use_memo: false, active_tab: 0 },
+        view,
+        (240.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    for i in 0..140u32 {
+        let _ = rt_m.tree.tables.intern_motion(Spring::new(0.30 + i as f32 * 0.002, 0.1));
+    }
+    step_both(&mut rt_m, &mut rt_f, 0.0, "tbl-init", |_| {});
+    step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "tbl-park-0", |rt| {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.active_tab = 1;
+        });
+    });
+    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1);
+    assert!(rt_m.tree.tables.needs_compact());
+    rt_m.tree.maybe_compact_tables();
+    assert!(!rt_m.tree.tables.needs_compact());
+    assert!(rt_m.tree.tables.table_lens().0 < 10);
+
+    let splices_before = rt_m.commit.memo_reuse.parked.splice_count();
+    step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "tbl-unpark-0", |rt| {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.active_tab = 0;
+        });
+    });
+    assert_eq!(rt_m.commit.memo_reuse.parked.splice_count(), splices_before + 1);
+    let slot = rt_m
+        .tree
+        .find_present_slot(|n| n.key.as_deref() == Some("tab0-box"))
+        .expect("tab0-box present");
+    assert_eq!(rt_m.tree.tables.node_motion(rt_m.tree.node(slot)), tab0_spring);
+}
+
+#[test]
+fn partial_adoption_frees_parked_descendants_without_leak() {
+    struct AdoptState {
+        mode: u8,
+    }
+
+    fn view(s: &AdoptState, _: &mut Cx<AdoptState>) -> El {
+        let body = match s.mode {
+            0 => memo("adopt-tab", 0u32, || {
+                col()
+                    .key("adopt-tab")
+                    .children((0..8usize).map(|i| el().size(10.0, 10.0).key(format!("c-{i}"))))
+            }),
+            1 => el().key("other-tab").size(10.0, 10.0),
+            _ => el().key("adopt-tab").size(10.0, 10.0),
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let mut rt = Runtime::new(AdoptState { mode: 0 }, view, (240.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let root_id = rt
+        .tree
+        .find_present_slot(|n| n.key.as_deref() == Some("adopt-tab"))
+        .map(|s| rt.tree.node(s).id)
+        .expect("adopt-tab mounted");
+
+    rt.update(|s, tx| {
+        tx.instant();
+        s.mode = 1;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.commit.memo_reuse.parked.len(), 1);
+    assert_eq!(rt.tree.parked_count(), 9);
+    assert_eq!(rt.commit.layout.parked_count(), 9);
+
+    // Replace with an unmemoized node sharing the exact same key/path, adopting the parked root
+    // slot without splicing; evict_invalid_slots must release all 8 parked descendants too.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.mode = 2;
+    });
+    rt.frame(1.0 / 60.0);
+    let adopted_slot = rt
+        .tree
+        .find_present_slot(|n| n.key.as_deref() == Some("adopt-tab"))
+        .expect("adopt-tab remounted");
+    assert_eq!(rt.tree.node(adopted_slot).id, root_id);
+    assert_eq!(rt.commit.memo_reuse.parked.len(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.total_nodes(), 0);
+    assert_eq!(rt.commit.layout.parked_count(), 0);
+    assert_eq!(rt.tree.parked_count(), 0);
+    assert_eq!(rt.commit.layout.live_count(), rt.tree.present_count());
+}
+
+#[test]
+fn warm_tab_switch_reuses_slots_and_headers_without_slot_growth() {
+    let init = |use_memo| TabState {
+        use_memo,
+        active_tab: 0,
+        tab_outer_ver: 0,
+        tick: 0,
+        inert: false,
+    };
+    let mut rt_m = Runtime::new(init(true), tab_view, (480.0, 360.0), Env::new(true, 1.0));
+    let mut rt_f = Runtime::new(init(false), tab_view, (480.0, 360.0), Env::new(true, 1.0));
+    step_both(&mut rt_m, &mut rt_f, 0.0, "warm-init", |_| {});
+    for (step, tab) in [(1, 1), (2, 0), (3, 1)] {
+        step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, &format!("warmup-{step}"), |rt| {
+            rt.update(|s, tx| {
+                tx.instant();
+                s.active_tab = tab;
+            });
+        });
+    }
+
+    let slot_cap = rt_m.tree.slot_cap();
+    let slots_buf_cap = rt_m.tree.slots_capacity_for_test();
+    let layout_cap = rt_m.commit.layout.storage_stats().slot_capacity;
+    let splices0 = rt_m.commit.memo_reuse.parked.splice_count();
+    let reuses0 = rt_m.commit.memo_reuse.parked.core_reuse_count();
+
+    for (step, tab) in [(0, 0), (1, 1), (2, 0), (3, 1)] {
+        step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, &format!("steady-{step}"), |rt| {
+            rt.update(|s, tx| {
+                tx.instant();
+                s.active_tab = tab;
+            });
+        });
+        assert_eq!(rt_m.tree.slot_cap(), slot_cap, "steady switch must not grow slot_cap");
+        assert_eq!(
+            rt_m.tree.slots_capacity_for_test(),
+            slots_buf_cap,
+            "steady switch must not reallocate TreeState::slots"
+        );
+        assert_eq!(
+            rt_m.commit.layout.storage_stats().slot_capacity,
+            layout_cap,
+            "steady switch must not reallocate LayoutStore slots"
+        );
+        assert_eq!(rt_m.tree.parked_count(), rt_m.commit.layout.parked_count());
+        assert_eq!(rt_m.tree.parked_count(), rt_m.commit.memo_reuse.parked.total_nodes());
+        assert_eq!(rt_m.commit.memo_reuse.parked.retained_text_layout_count(&rt_m.tree), 0);
+    }
+    assert_eq!(rt_m.commit.memo_reuse.parked.splice_count(), splices0 + 4);
+    assert_eq!(rt_m.commit.memo_reuse.parked.core_reuse_count(), reuses0 + 4);
 }

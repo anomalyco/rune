@@ -344,10 +344,10 @@ impl CommitState {
         self.apply_scratch.prev_summary.invalidate();
     }
 
-    #[doc(hidden)] pub fn trim_unused(&mut self, now_s: f64) {
-        self.flush_dead_built_ids();
+    #[doc(hidden)] pub fn trim_unused(&mut self, now_s: f64, tree: &mut types::TreeState) {
+        self.flush_dead_built_ids(tree);
         let expired = self.memo.trim_unused(now_s);
-        self.memo_reuse.trim_unused(now_s, &self.memo, expired, Some(&mut self.layout));
+        self.memo_reuse.trim_unused(now_s, &self.memo, expired, Some(&mut self.layout), Some(tree));
         self.retained.trim_unused();
         self.recent_virtuals.trim_unused(now_s);
         self.layout_seen.trim_unused(now_s);
@@ -361,10 +361,10 @@ impl CommitState {
     /// after closing a heavy view (`Tx::request_cold_trim`), keeping all currently mounted memos,
     /// virtual lists, and layout state intact.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn trim_after_view_close(&mut self) {
-        self.flush_dead_built_ids();
+    #[doc(hidden)] pub fn trim_after_view_close(&mut self, tree: &mut types::TreeState) {
+        self.flush_dead_built_ids(tree);
         let flushed = self.memo.flush_cold_after_view_close();
-        self.memo_reuse.rest(&self.memo, flushed, Some(&mut self.layout));
+        self.memo_reuse.rest(&self.memo, flushed, Some(&mut self.layout), Some(tree));
         self.retained.trim_unused();
         self.recent_virtuals.clear();
         self.layout_seen.flush_cold();
@@ -374,10 +374,10 @@ impl CommitState {
         self.sync_layout_gauge();
     }
 
-    #[doc(hidden)] pub fn rest(&mut self) {
-        self.flush_dead_built_ids();
+    #[doc(hidden)] pub fn rest(&mut self, tree: &mut types::TreeState) {
+        self.flush_dead_built_ids(tree);
         let flushed = self.memo.rest();
-        self.memo_reuse.rest(&self.memo, flushed, Some(&mut self.layout));
+        self.memo_reuse.rest(&self.memo, flushed, Some(&mut self.layout), Some(tree));
         self.a11y_reused.rest();
         self.retained.rest();
         self.recent_virtuals.clear();
@@ -511,23 +511,23 @@ impl CommitState {
     }
 
     #[inline]
-    fn flush_dead_built_ids(&mut self) {
+    fn flush_dead_built_ids(&mut self, tree: &mut types::TreeState) {
         if !self.memo.dead_built_ids().is_empty() {
-            self.memo_reuse.evict_built_ids(self.memo.dead_built_ids(), Some(&mut self.layout));
+            self.memo_reuse.evict_built_ids(self.memo.dead_built_ids(), Some(&mut self.layout), Some(tree));
             self.memo.clear_dead_built_ids();
         }
     }
     #[inline]
-    fn keep_memo_since(&mut self, since: u64, now_s: f64) {
-        self.flush_dead_built_ids();
+    fn keep_memo_since(&mut self, since: u64, now_s: f64, tree: &mut types::TreeState) {
+        self.flush_dead_built_ids(tree);
         self.recent_virtuals.flush_dropped_rows(&self.virtuals, &mut self.memo);
-        if self.memo.keep_since(since, now_s) { self.memo_reuse.prune_against(&self.memo, Some(&mut self.layout)); }
+        if self.memo.keep_since(since, now_s) { self.memo_reuse.prune_against(&self.memo, Some(&mut self.layout), Some(tree)); }
         self.memo_reuse.sync_tables_gauge();
     }
     #[inline]
-    #[doc(hidden)] pub fn clear_memo(&mut self) {
+    #[doc(hidden)] pub fn clear_memo(&mut self, tree: &mut types::TreeState) {
         self.memo.clear();
-        self.memo_reuse.clear(Some(&mut self.layout));
+        self.memo_reuse.clear(Some(&mut self.layout), Some(tree));
         self.recent_virtuals.clear();
         self.layout_seen.flush_cold();
         for v in self.virtuals.values_mut() {
@@ -537,9 +537,9 @@ impl CommitState {
     }
     #[inline] #[doc(hidden)] pub fn memo_counts(&self) -> (u64, u64) { (self.memo.hits, self.memo.misses) }
     #[inline] #[doc(hidden)] pub fn memo_has_pixels(&self) -> bool { self.memo.has_pixels() || self.memo_reuse.has_pixels() }
-    #[inline] #[doc(hidden)] pub fn evict_memo_prefix(&mut self, prefix: &str) {
-        self.flush_dead_built_ids();
-        if self.memo.evict_prefix(prefix) { self.memo_reuse.prune_after_prefix_evict(&self.memo, Some(&mut self.layout)); }
+    #[inline] #[doc(hidden)] pub fn evict_memo_prefix(&mut self, prefix: &str, tree: &mut types::TreeState) {
+        self.flush_dead_built_ids(tree);
+        if self.memo.evict_prefix(prefix) { self.memo_reuse.prune_after_prefix_evict(&self.memo, Some(&mut self.layout), Some(tree)); }
     }
     #[cfg(any(test, feature = "test-helpers"))] #[inline] #[doc(hidden)] pub fn memo_builds(&self) -> usize { self.memo.builds }
     #[cfg(any(test, feature = "test-helpers"))] #[inline] #[doc(hidden)] pub fn memo_len(&self) -> usize { self.memo.len() }
@@ -690,7 +690,7 @@ impl RuntimeCore {
         self.resolve_caret_follow();
         self.scene.keep_flights(false);
         let cold_now_s = self.memo_cold_clock();
-        self.commit.keep_memo_since(self.commit.memo_since, cold_now_s);
+        self.commit.keep_memo_since(self.commit.memo_since, cold_now_s, &mut self.tree);
         self.commit.recent_virtuals.stamp_pending(cold_now_s);
         self.commit.layout_seen.stamp_pending_cold(cold_now_s);
         self.compact_layout_and_tree(compact::CompactMode::TrimAfterCommit);

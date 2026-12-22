@@ -30,7 +30,7 @@ impl RuntimeCore {
             }
             // Replace handler trait objects before queued input can call an old vtable.
             // A regular commit preserves keyed nodes, scrolls and spring velocities.
-            self.commit.clear_memo();
+            self.commit.clear_memo(&mut self.tree);
             self.commit(app, &Tx::default());
         }
     }

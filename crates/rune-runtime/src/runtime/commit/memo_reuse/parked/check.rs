@@ -287,8 +287,8 @@ fn measure_dedup_against_memo(
 /// Estimates backing bytes of `nodes`, deduplicating `Rc`s already owned by `memo_owned` (read
 /// immutably with zero cloning) and within this subtree using reusable cleared `local_seen` and
 /// `probe` scratch sets.
-#[doc(hidden)] pub fn estimate_nodes_backing_bytes(
-    nodes: &[Node],
+#[doc(hidden)] pub fn estimate_nodes_backing_bytes<'a>(
+    nodes: impl IntoIterator<Item = &'a Node>,
     memo_owned: &HashSet<usize>,
     local_seen: &mut HashSet<usize>,
     probe: &mut HashSet<usize>,

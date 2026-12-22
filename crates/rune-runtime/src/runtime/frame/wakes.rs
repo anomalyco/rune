@@ -563,7 +563,7 @@ impl RuntimeCore {
         let next_gen = self.host.clock_generation.get().wrapping_add(1);
         self.host.clock_generation.set(next_gen);
         self.commit.dirty = true;
-        self.commit.clear_memo();
+        self.commit.clear_memo(&mut self.tree);
         self.cancel_timer_frame();
         if app.has_on_clock_change() && !self.is_panicked() {
             let (mut one, stall) = self.begin_update(app);

@@ -21,7 +21,6 @@ pub(super) struct NestedMetaCtx<'a> {
 
 pub(super) struct BuildCtx<'a> {
     pub(super) old: types::OldTreeView<'a>,
-    pub(super) tables: &'a types::NodeTables,
     pub(super) virtuals: &'a HashMap<String, VirtualList>,
     pub(super) outgoing_epoch: u64,
 }
@@ -152,7 +151,7 @@ pub(super) fn seed_memo_candidates(
     let first_key = bufs.candidates.get(ci).map(|&(k, _, _)| k);
     for (offset, &(ck, first_root, _)) in bufs.candidates[ci..].iter().enumerate() {
         if bufs.covered_slots.contains(&first_root)
-            || (offset > 0 && parked.live_core(ck).is_some())
+            || (offset > 0 && parked.live_header(ck).is_some())
         {
             continue;
         }
@@ -167,7 +166,7 @@ pub(super) fn seed_memo_candidates(
             continue;
         }
         let pk = ParkedKey::from_flat_target(s.target);
-        if (Some(pk) == first_key || parked.live_core(pk).is_none())
+        if (Some(pk) == first_key || parked.live_header(pk).is_none())
             && let Some(id) = pk.built_id()
         {
             bufs.wanted_ids.insert(id);
@@ -374,10 +373,12 @@ pub(super) fn build_parked_subtree(
     ctx: &BuildCtx<'_>,
     key: ParkedKey,
     root_id: NodeId,
+    roots_slots: &[types::NodeSlot],
     inherited: InheritedFlatten,
     hover_within: Option<(Anim, Anim)>,
     slot_list: &[types::NodeSlot],
     slot_to_k: &HashMap<types::NodeSlot, u32>,
+    slot_ids_buf: &mut Vec<SlotId>,
     taffy: &mut LayoutEngine,
     nested_flats: Box<[NestedFlat]>,
     memo_owned: &HashSet<usize>,
@@ -385,20 +386,22 @@ pub(super) fn build_parked_subtree(
     probe_seen: &mut HashSet<usize>,
     max_bytes: usize,
 ) -> Option<ParkedFlatSubtree> {
+    use std::hash::Hasher as _;
+
     let len = slot_list.len();
-    let (mut nodes, mut slots) = (Vec::with_capacity(len), Vec::with_capacity(len));
-    let (mut motions, mut hover_withins, mut langs) = (Vec::new(), Vec::new(), Vec::new());
+    let node_count = u32::try_from(len).ok()?;
+    let root_count = u16::try_from(roots_slots.len()).ok()?;
     let (mut parked_virtuals, mut parked_virtual_slots): (Vec<ParkedVirtualMeta>, Vec<types::NodeSlot>) =
         (Vec::new(), Vec::new());
     let (mut has_pixel_aspect, mut has_pixels) = (false, false);
+    let mut hasher = rune_core::fx::FxHasher::default();
 
     for (k, &s) in slot_list.iter().enumerate() {
         let old = ctx.old.old_node(s)?;
         let rel_parent = old
             .parent()
-            .and_then(|p| slot_to_k.get(&p).copied().map(|pk| pk as usize))
-            .filter(|&pk| pk < k);
-        slots.push(SlotId(s as u32));
+            .and_then(|p| slot_to_k.get(&p).copied())
+            .filter(|&pk| (pk as usize) < k);
         if old.cold.get().and_then(|c| c.pixel_aspect).is_some() {
             has_pixel_aspect = true;
         }
@@ -411,105 +414,54 @@ pub(super) fn build_parked_subtree(
             parked_virtual_slots.push(s);
             parked_virtuals.push(meta);
         }
-
-        let mut n = old.clone();
-        // Preserve `n.id` and `n.epoch` so warm remounts keep `NodeId` invariant (`TextQuads` and
-        // `PaintBank` hits, zero `path_ids` churn across tab switches).
-        n.taffy = PARKED_TAFFY_SENTINEL;
-        n.geom_flags = types::NodeGeomFlags::ZERO;
-        n.set_parent(rel_parent);
-        n.set_scale_track(false);
-        n.set_group_fade(false);
-        n.set_collapsing(false);
-        n.set_virtual_mount(false);
-        n.clear_commit_marks();
-        n.set_elided(None);
-        n.clear_run_layout();
-        n.clear_tabular_layout();
-        if n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| !r.live.is_empty())
-            && let Some(rare) = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
-        {
-            for b in &mut rare.live {
-                b.seen = None;
-            }
-        }
-        // Drop `TextLayout` handles on park while keeping Taffy `CompactCache` + `TextSpec`'s
-        // cached `shape_key`; `stage_unmounted_for_park` promotes staged entries into SLRU once
-        // accepted. `0` is a valid initial `shaped_epoch`, so zero `n.epoch` directly for waiting
-        // paragraphs or columns/custom layouts to force a fresh epoch on splice.
-        if n.has_text() {
-            let invalidate_epoch = (n.layout_released() && n.text_spec().is_some_and(|s| s.by_line))
-                || matches!(n.text_layout(), Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting())
-                || matches!(
-                    n.text_layout(),
-                    Some(crate::text::TextLayout::Columns(_) | crate::text::TextLayout::Custom(_))
-                );
-            n.set_text_layout(None);
-            if invalidate_epoch {
-                n.epoch = 0;
-            }
-        }
-        if n.motion_idx >= 2 && n.motion_idx != types::NodeTables::OVERFLOW {
-            motions.push((k as u32, ctx.tables.node_motion(&n)));
-            n.motion_idx = types::NodeTables::DEFAULT_MOTION;
-        }
-        if n.hover_within_idx >= 1 && n.hover_within_idx != types::NodeTables::OVERFLOW {
-            if let Some(hw) = ctx.tables.node_hover_within(&n) {
-                hover_withins.push((k as u32, hw));
-            }
-            n.hover_within_idx = types::NodeTables::NO_HOVER_WITHIN;
-        }
-        if n.lang_idx >= 1 && n.lang_idx != types::NodeTables::OVERFLOW {
-            if let Some(lang) = ctx.tables.node_lang(&n) {
-                langs.push((k as u32, lang));
-            }
-            n.lang_idx = types::NodeTables::NO_LANG;
-        }
-        nodes.push(n);
+        super::hash_parked_node(&mut hasher, old, rel_parent, super::effective_parked_epoch(old));
     }
 
     let virtuals_bytes: usize = parked_virtuals
         .iter()
         .map(ParkedVirtualMeta::estimated_bytes)
         .sum();
-    let slots_bytes = len.saturating_mul(size_of::<SlotId>());
-    let estimated_bytes = size_of::<ParkedFlatCore>()
+    let estimated_bytes = size_of::<ParkedHeader>()
         .saturating_add(estimate_nodes_backing_bytes(
-            &nodes, memo_owned, local_seen, probe_seen,
+            slot_list.iter().filter_map(|&s| ctx.old.old_node(s)),
+            memo_owned,
+            local_seen,
+            probe_seen,
         ))
-        .saturating_add(nodes.len().saturating_mul(size_of::<Node>()))
-        .saturating_add(motions.len().saturating_mul(size_of::<(u32, Spring)>()))
-        .saturating_add(hover_withins.len().saturating_mul(size_of::<(u32, (Anim, Anim))>()))
-        .saturating_add(langs.len().saturating_mul(size_of::<(u32, crate::text::Language)>()))
         .saturating_add(nested_flats.len().saturating_mul(size_of::<NestedFlat>()))
         .saturating_add(virtuals_bytes);
-    if estimated_bytes.saturating_add(slots_bytes) > max_bytes {
+    if estimated_bytes > max_bytes {
         return None;
     }
 
-    let slots = slots.into_boxed_slice();
+    slot_ids_buf.clear();
+    slot_ids_buf.extend(slot_list.iter().map(|&s| SlotId(s as u32)));
+    let single_root = roots_slots.len() == 1;
     taffy.stage_park_slots(
-        &slots,
-        |k| nodes[k].parent().is_none(),
+        slot_ids_buf,
+        |k| if single_root { k == 0 } else { roots_slots.contains(&slot_list[k]) },
         |k| super::should_clear_parked_cache(ctx.old.old_node(slot_list[k]).expect("validated slot")),
     );
+    let mut roots = rune_core::SmallVec::<SlotId, 4>::with_capacity(roots_slots.len());
+    for &r in roots_slots {
+        roots.push(SlotId(r as u32));
+    }
     #[allow(clippy::arc_with_non_send_sync)]
-    let core = Arc::new(ParkedFlatCore {
+    let core = Arc::new(ParkedHeader {
         key,
         root_id,
         inherited,
         hover_within,
         text_epoch: ctx.outgoing_epoch,
         scale_bits: inherited.scale_bits,
+        node_count,
+        root_count,
         has_pixel_aspect,
         has_pixels,
-        nodes: nodes.into_boxed_slice(),
-        motions: motions.into_boxed_slice(),
-        hover_withins: hover_withins.into_boxed_slice(),
-        langs: langs.into_boxed_slice(),
+        structure_hash: hasher.finish(),
         nested_flats,
         virtuals: Arc::from(parked_virtuals),
         estimated_bytes,
     });
-    Some(ParkedFlatSubtree::new_pending(core, slots))
+    Some(ParkedFlatSubtree::new_pending(core, roots))
 }

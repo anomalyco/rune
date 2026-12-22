@@ -279,20 +279,37 @@ impl NodeTables {
             || self.languages.len() >= Self::COMPACT_THRESHOLD
     }
 
-    /// Re-interns only slots whose bit is set in
-    /// `alive` (iterated via trailing-zero scan), skipping dead tombstones.
+    /// Re-interns only slots whose bit is set in `alive | parked` (iterated via trailing-zero
+    /// scan) plus any extra retained nodes (such as `parked_exiting_backup` payloads), skipping
+    /// dead tombstones.
     ///
-    /// Caller must ensure no live [`Node`] outside `slots` (for example in `CommitUndo` or
-    /// `spare_tree`) references `self`.
-    #[doc(hidden)] pub fn compact_alive(&mut self, slots: &mut [Node], alive: &[u64]) {
+    /// Caller must ensure no live or parked [`Node`] outside `slots` and `extra` (for example in
+    /// `CommitUndo` or `spare_tree`) references `self`.
+    #[doc(hidden)] pub fn compact_alive<'a>(
+        &mut self,
+        slots: &mut [Node],
+        alive: &[u64],
+        parked: &[u64],
+        extra: impl IntoIterator<Item = &'a mut Node>,
+    ) {
         let mut next = Self::default();
+        let re_intern = |old: &Self, dst: &mut Self, n: &mut Node| {
+            let spring = old.node_motion(n);
+            let hw = old.node_hover_within(n);
+            let lang = old.node_lang(n);
+            dst.set_node_motion(n, spring);
+            dst.set_node_hover_within(n, hw);
+            dst.set_node_lang(n, lang);
+        };
         let len = slots.len();
-        for (word_idx, &raw_word) in alive.iter().enumerate() {
+        let words = alive.len().max(parked.len());
+        for word_idx in 0..words {
             let Some(base) = word_idx.checked_mul(64) else { break };
             if base >= len {
                 break;
             }
-            let mut word = raw_word;
+            let mut word = alive.get(word_idx).copied().unwrap_or(0)
+                | parked.get(word_idx).copied().unwrap_or(0);
             while word != 0 {
                 let bit = word.trailing_zeros() as usize;
                 word &= word - 1;
@@ -300,14 +317,11 @@ impl NodeTables {
                 if s >= len {
                     break;
                 }
-                let n = &mut slots[s];
-                let spring = self.node_motion(n);
-                let hw = self.node_hover_within(n);
-                let lang = self.node_lang(n);
-                next.set_node_motion(n, spring);
-                next.set_node_hover_within(n, hw);
-                next.set_node_lang(n, lang);
+                re_intern(self, &mut next, &mut slots[s]);
             }
+        }
+        for n in extra {
+            re_intern(self, &mut next, n);
         }
         *self = next;
     }

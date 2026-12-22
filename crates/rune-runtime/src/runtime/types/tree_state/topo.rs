@@ -1,7 +1,7 @@
 //! Zero-allocation intrusive topology synchronization and traversal helpers on [`TreeState`].
 
 #[cfg(debug_assertions)]
-use super::super::topo::debug_verify_topo;
+use super::super::topo::debug_verify_topo_with_parked;
 use super::super::topo::{
     decode, is_ancestor_or_eq, next_skip_unbounded, prev_present_within, rightmost_present,
 };
@@ -160,7 +160,7 @@ impl TreeState {
         if let Some(prev) = self.built_prev_ids.get(s) {
             return Some(prev);
         }
-        Some(self.slots.get(s).map_or(NodeId(0), |n| n.id))
+        Some(if self.is_alive(s) { self.slots[s].id } else { NodeId(0) })
     }
 
     /// Resolves `id` to the slot it occupied at the last [`Self::note_built`], checking `hint`
@@ -257,15 +257,26 @@ impl TreeState {
             self.topo_needs_rebuild = false;
         }
         #[cfg(debug_assertions)]
-        debug_verify_topo(
-            &self.slots,
-            &self.alive,
-            &self.exiting_slots,
-            self.root_slot,
-            self.present_count,
-            self.live_count,
-            &self.topo,
-        );
+        {
+            if self.parked_count == 0 {
+                debug_assert!(
+                    self.parked_exiting_backup.is_empty(),
+                    "orphan parked_exiting_backup when parked_count == 0"
+                );
+            }
+            debug_verify_topo_with_parked(
+                &self.slots,
+                &self.alive,
+                &self.exiting_slots,
+                self.root_slot,
+                self.present_count,
+                self.live_count,
+                &self.topo,
+                &self.parked_bits,
+                self.parked_count,
+                |i| self.parked_exiting_backup.contains_key(&i),
+            );
+        }
     }
 
     /// Synchronizes [`Self::topo`]: never rebuilds a sparse production tree (where `SlotTopo` is
@@ -276,7 +287,18 @@ impl TreeState {
     pub fn sync_topo(&mut self) {
         #[cfg(any(test, feature = "test-helpers"))]
         if self.topo_needs_rebuild || self.topo.len() != self.slots.len() {
-            rebuild_topo_alive(&self.slots, &self.alive, &mut self.topo);
+            if self.parked_count == 0 {
+                rebuild_topo_alive(&self.slots, &self.alive, &mut self.topo);
+            } else {
+                let prev = std::mem::take(&mut self.topo);
+                rebuild_topo_alive(&self.slots, &self.alive, &mut self.topo);
+                let limit = prev.len().min(self.topo.len());
+                for (i, &link) in prev[..limit].iter().enumerate() {
+                    if alive_get(&self.parked_bits, i) && !alive_get(&self.alive, i) {
+                        self.topo[i] = link;
+                    }
+                }
+            }
             self.topo_needs_rebuild = false;
             self.mark_topo_synced();
             return;
@@ -668,7 +690,11 @@ impl TreeState {
         let was_topo_synced =
             self.topo_gen == self.nodes_gen && self.topo.len() == old_len;
         let old_alive = std::mem::take(&mut self.alive);
+        let old_parked = std::mem::take(&mut self.parked_bits);
+        let old_backup = std::mem::take(&mut self.parked_exiting_backup);
+        let had_parked = self.parked_count != 0;
         let old_is_alive = |old: usize| old < old_len && alive_get(&old_alive, old);
+        let old_is_parked = |old: usize| had_parked && old < old_len && alive_get(&old_parked, old);
         let remap_opt = |old: usize| -> Option<NodeSlot> {
             let new_raw = *remap.get(old)?;
             (new_raw != u32::MAX && (new_raw as usize) < new_slot_len).then_some(new_raw as usize)
@@ -684,9 +710,16 @@ impl TreeState {
         reserve_quarter_octave(&mut next_slots, new_slot_len);
         next_slots.resize_with(new_slot_len, Node::tombstone);
         let mut next_alive = vec![0u64; new_slot_len.div_ceil(64)];
-        let (mut new_live, mut new_present) = (0usize, 0usize);
+        let mut next_parked = if had_parked {
+            vec![0u64; new_slot_len.div_ceil(64)]
+        } else {
+            Vec::new()
+        };
+        let (mut new_live, mut new_present, mut new_parked) = (0usize, 0usize, 0usize);
         for (old, mut node) in self.slots.drain(..).enumerate() {
-            if !old_is_alive(old) {
+            let was_alive = old_is_alive(old);
+            let was_parked = old_is_parked(old);
+            if !was_alive && !was_parked {
                 continue;
             }
             let Some(new_s) = remap_opt(old) else { continue };
@@ -694,16 +727,28 @@ impl TreeState {
                 node.set_parent(remap_opt(p));
             }
             node.taffy = SlotId(new_s as u32);
-            debug_assert!(!alive_get(&next_alive, new_s), "duplicate destination slot {new_s}");
-            alive_set(&mut next_alive, new_s, true);
-            new_live += 1;
-            if !node.geom_flags.is_exiting() {
-                new_present += 1;
+            if was_alive {
+                debug_assert!(!alive_get(&next_alive, new_s), "duplicate destination slot {new_s}");
+                alive_set(&mut next_alive, new_s, true);
+                new_live += 1;
+                if !node.geom_flags.is_exiting() {
+                    new_present += 1;
+                }
+            }
+            if was_parked {
+                debug_assert!(!alive_get(&next_parked, new_s), "duplicate parked destination slot {new_s}");
+                alive_set(&mut next_parked, new_s, true);
+                new_parked += 1;
             }
             next_slots[new_s] = node;
         }
+        if new_parked == 0 && !next_parked.is_empty() {
+            next_parked = Vec::new();
+        }
         self.slots = next_slots;
         self.alive = next_alive;
+        self.parked_bits = next_parked;
+        self.parked_count = new_parked;
 
         if !self.root_origins.is_empty() {
             let mut next_origins = vec![[0.0, 0.0]; new_slot_len];
@@ -717,17 +762,17 @@ impl TreeState {
             self.root_origins = next_origins;
         }
 
+        let remap_link = |raw: u32| -> u32 {
+            if raw == TOPO_NONE {
+                TOPO_NONE
+            } else {
+                remap_opt(raw as usize).map_or(TOPO_NONE, |s| s as u32)
+            }
+        };
         if !self.topo.is_empty() || new_slot_len > 0 {
-            let remap_link = |raw: u32| -> u32 {
-                if raw == TOPO_NONE {
-                    TOPO_NONE
-                } else {
-                    remap_opt(raw as usize).map_or(TOPO_NONE, |s| s as u32)
-                }
-            };
             let mut next_topo = vec![SlotTopo::EMPTY; new_slot_len];
             for (old, &link) in self.topo.iter().enumerate() {
-                if old_is_alive(old)
+                if (old_is_alive(old) || old_is_parked(old))
                     && let Some(new_s) = remap_opt(old)
                 {
                     next_topo[new_s] = SlotTopo {
@@ -739,6 +784,34 @@ impl TreeState {
                 }
             }
             self.topo = next_topo;
+        }
+        if !old_backup.is_empty() {
+            let mut next_backup =
+                super::HashMap::with_capacity_and_hasher(old_backup.len(), Default::default());
+            for (old, (mut pnode, ptopo)) in old_backup {
+                if let Some(new_s) = remap_opt(old)
+                    && alive_get(&self.alive, new_s)
+                    && alive_get(&self.parked_bits, new_s)
+                {
+                    if let Some(p) = pnode.parent() {
+                        pnode.set_parent(remap_opt(p));
+                    }
+                    pnode.taffy = SlotId(new_s as u32);
+                    next_backup.insert(
+                        new_s,
+                        (
+                            pnode,
+                            SlotTopo {
+                                first_child: remap_link(ptopo.first_child),
+                                last_child: remap_link(ptopo.last_child),
+                                prev_sibling: remap_link(ptopo.prev_sibling),
+                                next_sibling: remap_link(ptopo.next_sibling),
+                            },
+                        ),
+                    );
+                }
+            }
+            self.parked_exiting_backup = next_backup;
         }
 
         self.root_slot = self.root_slot.and_then(remap_opt);
@@ -1071,5 +1144,157 @@ mod tests {
         tree.release_built_state();
         assert_eq!(tree.built_slot_cap(), 0);
         assert_eq!(tree.built_prev_ids.retained_bytes(), 0);
+    }
+
+    fn named_node(tree: &mut TreeState, id: u64, name: &str) -> Node {
+        let mut n = bare_node(id, None);
+        let path = NodePath::from(name);
+        n.path = path.clone();
+        tree.path_ids.insert(path, n.id);
+        n
+    }
+
+    #[test]
+    fn parked_transitions_track_built_matches_and_built_id_at() {
+        let mut tree = TreeState::new();
+        let mut undo = crate::runtime::types::CommitUndo::default();
+        let mut delta = crate::runtime::types::CommitDelta::default();
+        let n0 = named_node(&mut tree, 100, "r");
+        let n1 = named_node(&mut tree, 101, "r/a");
+        let n2 = named_node(&mut tree, 102, "r/a/b");
+        tree.insert_slot(0, n0, None, &mut undo, &mut delta);
+        tree.insert_slot(1, n1, None, &mut undo, &mut delta);
+        tree.insert_slot(2, n2, None, &mut undo, &mut delta);
+        tree.attach_child_tail(0, 1, &mut undo, &mut delta);
+        tree.attach_child_tail(1, 2, &mut undo, &mut delta);
+        tree.set_root_slot(Some(0));
+        tree.mark_topo_synced();
+        undo.clear();
+        delta.clear();
+
+        tree.note_built();
+        assert!(tree.built_matches());
+        assert_eq!(tree.built_id_at(1), Some(NodeId(101)));
+
+        // Parking slot 1..=2 diverges from the built snapshot and remembers prior live ids.
+        tree.save_commit_scalars(&mut undo);
+        tree.stage_park_subtree(&[1], &[1, 2], &mut undo, &mut delta);
+        tree.parked_node_mut(1).set_parent(None);
+        assert!(!tree.built_matches());
+        assert_eq!(tree.built_id_at(1), Some(NodeId(101)));
+        assert_eq!(tree.built_id_at(2), Some(NodeId(102)));
+        assert_eq!(tree.built_slot_of_id(99, NodeId(101)), Some(1));
+        assert!(!tree.is_alive(1) && tree.is_parked(1));
+        assert_eq!(tree.parked_count(), 2);
+
+        // After note_built() while parked, parked slots report NodeId(0) instead of retained n.id.
+        undo.clear();
+        delta.clear();
+        tree.note_built();
+        assert!(tree.built_matches());
+        assert_eq!(tree.built_id_at(1), Some(NodeId(0)));
+        assert_eq!(tree.built_id_at(2), Some(NodeId(0)));
+
+        // Unparking diverges again until note_built(); freeing a parked slot stays a match.
+        tree.save_commit_scalars(&mut undo);
+        tree.unpark_slots(&[SlotId(1)], &[SlotId(1), SlotId(2)], true, Some(0), false, &mut undo, &mut delta);
+        assert!(!tree.built_matches());
+        assert_eq!(tree.built_id_at(1), Some(NodeId(0)));
+        tree.rollback_undo(&mut undo);
+        delta.clear();
+        assert!(tree.built_matches());
+        assert_eq!(tree.built_id_at(1), Some(NodeId(0)));
+
+        tree.free_parked_slot(1);
+        tree.free_parked_slot(2);
+        assert_eq!(tree.parked_count(), 0);
+        assert!(tree.built_matches());
+        assert_eq!(tree.built_id_at(1), Some(NodeId(0)));
+    }
+
+    #[test]
+    fn rollback_undo_restores_parked_staged_unparked_exiting_and_overwritten() {
+        let mut tree = TreeState::new();
+        let mut undo = crate::runtime::types::CommitUndo::default();
+        let mut delta = crate::runtime::types::CommitDelta::default();
+        for s in 0..7usize {
+            let mut n = named_node(&mut tree, 100 + s as u64, &format!("r/n{s}"));
+            n.epoch = 10 + s as u32;
+            tree.insert_slot(s, n, None, &mut undo, &mut delta);
+        }
+        tree.attach_child_tail(0, 1, &mut undo, &mut delta);
+        tree.attach_child_tail(1, 2, &mut undo, &mut delta);
+        tree.attach_child_tail(0, 3, &mut undo, &mut delta);
+        tree.attach_child_tail(0, 4, &mut undo, &mut delta);
+        tree.attach_child_tail(4, 5, &mut undo, &mut delta);
+        tree.attach_child_tail(0, 6, &mut undo, &mut delta);
+        tree.set_root_slot(Some(0));
+        tree.mark_topo_synced();
+        undo.clear();
+        delta.clear();
+
+        // Commit 1: park [1, 2], park+exit [3], and park [4, 5]; keep [0, 6] live.
+        tree.save_commit_scalars(&mut undo);
+        tree.stage_park_subtree(&[1, 3, 4], &[1, 2, 3, 4, 5], &mut undo, &mut delta);
+        for r in [1, 3, 4] {
+            tree.parked_node_mut(r).set_parent(None);
+        }
+        let exit3 = tree.parked_node(3).clone();
+        tree.reinsert_exiting_slot(3, exit3, Some(0), [0.0, 0.0], &mut delta);
+        tree.mark_topo_synced();
+        #[cfg(debug_assertions)]
+        tree.debug_verify_parked_topo();
+        undo.clear();
+        delta.clear();
+        tree.note_built();
+        assert_eq!((tree.live_len(), tree.present_count(), tree.parked_count()), (3, 2, 5));
+
+        // Tentative commit: unpark [1, 2], unpark PARKED_EXITING [3], overwrite parked [4],
+        // and stage-park live [6].
+        tree.save_commit_scalars(&mut undo);
+        tree.unpark_slots(&[SlotId(1)], &[SlotId(1), SlotId(2)], true, Some(0), true, &mut undo, &mut delta);
+        tree.unpark_slots(&[SlotId(3)], &[SlotId(3)], true, Some(0), false, &mut undo, &mut delta);
+        let repl4 = named_node(&mut tree, 204, "r/new4");
+        tree.insert_slot(4, repl4, Some(0), &mut undo, &mut delta);
+        tree.replace_children(0, &[1, 3, 4, 6], &mut undo, &mut delta);
+        tree.stage_park_subtree(&[6], &[6], &mut undo, &mut delta);
+        assert_eq!(undo.overwritten_parked.len(), 1);
+        assert_eq!(undo.unparked.len(), 2);
+        assert_eq!(undo.unparked_exiting.len(), 1);
+        assert_eq!(undo.parked_staged.len(), 1);
+        assert!(tree.is_alive(4) && !tree.is_parked(4));
+        assert!(!tree.is_alive(6) && tree.is_parked(6));
+
+        // Rollback must restore exact pre-commit state across all four slot transitions.
+        tree.rollback_undo(&mut undo);
+        delta.clear();
+        assert_eq!((tree.live_len(), tree.present_count(), tree.parked_count()), (3, 2, 5));
+        assert!(tree.built_matches());
+        assert!(!tree.is_alive(1) && tree.is_parked(1));
+        assert_eq!(tree.parked_node(1).parent(), None);
+        assert_eq!(tree.parked_node(1).epoch, 11);
+        assert!(!tree.parked_node(1).virtual_mount());
+        assert!(!tree.is_alive(2) && tree.is_parked(2));
+        assert_eq!(tree.parked_node(2).parent(), Some(1));
+        assert!(tree.is_alive(3) && tree.is_exiting(3) && tree.is_parked(3));
+        assert_eq!(tree.parked_node(3).parent(), None);
+        assert!(!tree.is_alive(4) && tree.is_parked(4));
+        assert_eq!(tree.parked_node(4).id, NodeId(104));
+        let mut buf = Vec::new();
+        assert!(tree.collect_parked_slots(&[SlotId(4)], 2, &mut buf));
+        assert_eq!(buf, vec![SlotId(4), SlotId(5)]);
+        assert!(tree.is_present(6) && !tree.is_parked(6));
+        #[cfg(debug_assertions)]
+        tree.debug_verify_parked_topo();
+
+        // Finishing exit on [3] restores its parked copy in place; free_parked_slot on live [6] is a no-op.
+        let freed3 = tree.free_slot(3);
+        tree.node_index.remove(&freed3.id);
+        tree.exiting_slots_mut().clear();
+        assert!(!tree.is_alive(3) && tree.is_parked(3));
+        tree.free_parked_slot(6);
+        assert!(tree.is_present(6));
+        #[cfg(debug_assertions)]
+        tree.debug_verify_parked_topo();
     }
 }

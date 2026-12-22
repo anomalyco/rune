@@ -1,5 +1,5 @@
 //! Unit tests for W25 warm parked subtrees: `NodeId` retention, Taffy `CompactCache` hit/reflow
-//! parity, `Arc<ParkedFlatCore>` reuse, same-path `scroll_chrome` + `scroll_x` child parking,
+//! parity, `Arc<ParkedHeader>` reuse, same-path `scroll_chrome` + `scroll_x` child parking,
 //! fail-closed `virtual_rows` window parking, and `rest()` cleanup of parked bytes and `path_ids`.
 
 #![forbid(unsafe_code)]
@@ -167,7 +167,7 @@ fn warm_parked_splice_preserves_node_ids_hits_compact_cache_and_reflows_on_resiz
     }
     assert_parity(&rt_m, &rt_f, "switch-to-tab-1");
     assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1);
-    assert_eq!(rt_m.commit.memo_reuse.parked.retained_text_layout_count(), 0);
+    assert_eq!(rt_m.commit.memo_reuse.parked.retained_text_layout_count(&rt_m.tree), 0);
     for (path, id) in &tab0_ids {
         assert_eq!(
             rt_m.tree.path_ids.get(path.as_str()).map(|n| n.0),
@@ -199,7 +199,7 @@ fn warm_parked_splice_preserves_node_ids_hits_compact_cache_and_reflows_on_resiz
         rt_f.stats.layout_solver_visits
     );
 
-    // Clean re-departure Tab 0 -> Tab 1 reuses Arc<ParkedFlatCore> in O(1).
+    // Clean re-departure Tab 0 -> Tab 1 reuses Arc<ParkedHeader> in O(1).
     for rt in [&mut rt_m, &mut rt_f] {
         rt.update(|s, tx| {
             tx.instant();
@@ -210,7 +210,7 @@ fn warm_parked_splice_preserves_node_ids_hits_compact_cache_and_reflows_on_resiz
     assert_parity(&rt_m, &rt_f, "re-depart-tab-0");
     assert!(
         rt_m.commit.memo_reuse.parked.core_reuse_count() >= 1,
-        "clean re-departure must reuse Arc<ParkedFlatCore>"
+        "clean re-departure must reuse Arc<ParkedHeader>"
     );
 
     // Resize viewport width while Tab 0 is parked, then switch back: Taffy misses CacheKey and

@@ -556,10 +556,10 @@ fn memo_reuse_cache_tables_gauge_tracks_capacity_rest_and_clear() {
         assert!(tables_before >= staging_cap_bytes);
         assert!(crate::memo::live_gauge().get() >= tables_before as i64);
     }
-    reuse.rest(&memo, false, None);
+    reuse.rest(&memo, false, None, None);
     assert_eq!(reuse.park_staging.capacity(), 0, "rest() must release park_staging capacity");
     assert!(reuse.split_scratch.capacity() <= 64);
-    reuse.clear(None);
+    reuse.clear(None, None);
     if procwatch::gauges_enabled() {
         assert_eq!(reuse.table_bytes(), 0, "clear() must zero reuse table_bytes()");
     }

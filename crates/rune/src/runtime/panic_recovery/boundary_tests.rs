@@ -660,9 +660,7 @@ mod unwind {
         rt.recover_panic_at("memo-card");
         rt.frame(0.016);
         assert!(has_key(&rt, "memo-ok"));
-        rt.core_mut()
-            .commit
-            .trim_unused(crate::runtime::panic_recovery::REPEAT_WINDOW_SECS + 10.0);
+        { let core = rt.core_mut(); core.commit.trim_unused(crate::runtime::panic_recovery::REPEAT_WINDOW_SECS + 10.0, &mut core.tree); }
         assert_eq!(rt.core().commit.panic.tracked_boundary_count(), 0);
 
         // Unmounting a tripped memoized boundary sweeps it once `rest` flushes the cold memo.

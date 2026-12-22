@@ -107,7 +107,7 @@ fn virtual_list_retained_across_tab_switch_and_flushed_on_rest_and_clear_memo() 
     // clear_memo() (hot reload / font change) also flushes parked virtual tables.
     instant_update(&mut rt, |s| s.tab = 0);
     assert_eq!(rt.commit.recent_virtuals.len(), 1);
-    rt.commit.clear_memo();
+    rt.commit.clear_memo(&mut rt.tree);
     assert_eq!(rt.commit.recent_virtuals.len(), 0, "clear_memo() flushes recent_virtuals");
 }
 

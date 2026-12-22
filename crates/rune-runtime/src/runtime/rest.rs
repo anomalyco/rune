@@ -155,7 +155,7 @@ impl RuntimeCore {
             });
         if dropped || has_tree_pixels || has_memo_pixels || has_virtual_pixels {
             // Clear memos first so `Cold` / `SharedBox` refcounts drop to 1 before mutating in place.
-            self.commit.clear_memo();
+            self.commit.clear_memo(&mut self.tree);
         }
         if has_tree_pixels {
             self.tree.for_each_node_mut(|node| {
@@ -269,9 +269,10 @@ impl RuntimeCore {
         self.hit.release_hidden();
         #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
         self.edit.group_bands.rest();
-        self.commit.clear_memo();
+        self.commit.clear_memo(&mut self.tree);
+        self.tree.shrink_parked_storage();
         self.commit.layout = LayoutEngine::with_capacity(0);
-        self.commit.rest();
+        self.commit.rest(&mut self.tree);
         self.commit.panic.trim_boundaries(Some(self.now_clock()));
         self.commit.dirty = true;
         self.commit.relayout = true;
@@ -388,7 +389,7 @@ impl RuntimeCore {
         let drop_spare = self.host.companion.record_trim_commits(self.commit.commits);
         self.prune_path_ids_if_needed();
         let now_s = self.now_clock();
-        self.commit.trim_unused(now_s);
+        self.commit.trim_unused(now_s, &mut self.tree);
         if drop_spare {
             self.compact_layout_at_rest();
         }
@@ -427,7 +428,7 @@ impl RuntimeCore {
     /// dirty or disturbing mounted views or active loops.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn trim_after_view_close(&mut self) {
-        self.commit.trim_after_view_close();
+        self.commit.trim_after_view_close(&mut self.tree);
         self.commit.panic.trim_boundaries(Some(self.now_clock()));
         self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));
@@ -512,7 +513,7 @@ impl RuntimeCore {
 
     fn rest_inner(&mut self, unseen_budgeted: bool) {
         self.host.companion.note_rest_commits(self.commit.commits);
-        self.commit.rest();
+        self.commit.rest(&mut self.tree);
         self.compact_layout_at_rest();
         self.commit.panic.trim_boundaries(Some(self.now_clock()));
         self.prune_path_ids_if_needed();
