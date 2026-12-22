@@ -155,10 +155,10 @@ fn build_dual_variant_fixture() -> Vec<u8> {
         b.extend_from_slice(&[0x41, 0x14, 0x6A, 0x0B]);
         push_body(&mut sec_code, &mut code_relocs, &b, &[(0, o, 3, None)]);
     }
-    // Func 3: shared_helper (> 32 B so tiny-leaf demotion keeps `shared` emitted)
-    let mut sh = [0x01u8; 36];
+    // Func 3: shared_helper (> 64 B so tiny-leaf demotion keeps `shared` emitted)
+    let mut sh = [0x01u8; 68];
     sh[0] = 0x00;
-    sh[33..].copy_from_slice(&[0x41, 0x07, 0x0B]);
+    sh[65..].copy_from_slice(&[0x41, 0x07, 0x0B]);
     push_body(&mut sec_code, &mut code_relocs, &sh, &[]);
     write_section(10, &sec_code, &mut wasm);
 
