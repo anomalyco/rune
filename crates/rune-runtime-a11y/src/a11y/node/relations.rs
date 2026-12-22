@@ -252,15 +252,25 @@ fn is_anchored_popup_modal(view: SemanticView<'_>, i: usize) -> bool {
 
 /// Tooltip words that describe node `i`, omitted when blank, truncation-only while not
 /// cut, or starting with the element's accessible `name`.
+fn repeats_name(name: Option<&str>, text: &str) -> bool {
+    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else { return false };
+    text.starts_with(name)
+        || name.strip_prefix(text).is_some_and(|r| r.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+        || name.strip_suffix(text).is_some_and(|r| r.chars().next_back().is_none_or(|c| !c.is_alphanumeric()))
+}
+
 #[doc(hidden)] pub fn help_description<'a>(view: SemanticView<'a>, i: usize, name: Option<&str>) -> Option<Cow<'a, str>> {
-    let w_help = crate::el::help_words(view.node_help_text(i)?);
+    let raw = view.node_help_text(i)?;
+    if !raw.contains(crate::el::HELP_ROW) && let Some((words, keys)) = raw.split_once(crate::el::HELP_KEY) {
+        let wt = words.trim();
+        if !wt.is_empty() && repeats_name(name, wt) {
+            let k = crate::el::help_words(keys);
+            return (!k.trim().is_empty()).then_some(k);
+        }
+    }
+    let w_help = crate::el::help_words(raw);
     let trimmed = w_help.trim();
-    let redundant = name.is_some_and(|name| {
-        let name = name.trim();
-        trimmed.starts_with(name)
-            || name.strip_prefix(trimmed).is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
-    });
-    if trimmed.is_empty() || redundant { return None; }
+    if trimmed.is_empty() || repeats_name(name, trimmed) { return None; }
     Some(w_help)
 }
 
