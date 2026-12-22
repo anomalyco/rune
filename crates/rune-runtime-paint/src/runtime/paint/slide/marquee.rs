@@ -46,14 +46,16 @@ fn translatable_kind(inst: &Instance) -> bool {
 }
 
 /// Returns `true` when any overlay in `nodes` anchors (`El::anchored` / `El::anchored_in`)
-/// against a node inside `range`. Moving `range` in place without rebuilding overlays would
+/// against a node inside `root`'s same-band subtree. Moving `root` in place without rebuilding overlays would
 /// freeze and then jump those overlays.
 fn has_anchored_overlay_targeting(
     tree: &types::TreeState,
     key_index: Option<&KeyIndex>,
     scene: &Scene,
-    range: std::ops::Range<usize>,
+    root: usize,
 ) -> bool {
+    let root_present = tree.is_present(root);
+    let in_sub = |t: usize| tree.is_present(t) == root_present && tree.contains_descendant(root, t);
     let exiting = |idx: usize| -> bool {
         let mut cur = Some(idx);
         while let Some(c) = cur {
@@ -68,13 +70,13 @@ fn has_anchored_overlay_targeting(
         let Some(cold) = m.cold.get() else { continue };
         if let Some(a) = cold.above.as_ref()
             && anchor_index_live_in_tree(tree, key_index, ov, a, exiting)
-                .is_some_and(|t| range.contains(&t))
+                .is_some_and(in_sub)
         {
             return true;
         }
         if cold.above_boundary.is_some()
             && boundary_index_live_tree(tree, key_index, ov, exiting)
-                .is_some_and(|t| range.contains(&t))
+                .is_some_and(in_sub)
         {
             return true;
         }
@@ -356,11 +358,13 @@ impl PaintStateSlideMarqueeExt for paint_state::PaintState {
         {
             return Err("a marquee in a transformed or cached layer");
         }
-        let end = subtree_end(tree, i);
-        if has_above && has_anchored_overlay_targeting(tree, key_index, scene, i..end) {
+        if has_above && has_anchored_overlay_targeting(tree, key_index, scene, i) {
             return Err("a marquee holds an anchor");
         }
-        for j in i..end.min(tree.live_len()) {
+        let (mut end, mut sub) = (i, helpers::SameBandSubtree::new(tree, i));
+        while let Some(j) = sub.next(tree) {
+            if j != end { return Err("a marquee on a non-contiguous subtree"); }
+            end = end.saturating_add(1);
             let m = tree.node(j);
             if m.handlers.get().is_some() || m.focus.get().is_some() || m.vis_flags.hit()
                 || m.vis_flags.hover_group() || m.vis.tracks_hover_paint() || m.vis.tracks_hover_scale() || m.vis.tracks_press()

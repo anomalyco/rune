@@ -302,6 +302,16 @@ impl PaintKeep {
         None
     }
     #[inline(always)]
+    #[doc(hidden)] pub fn note_commit_delta(
+        &mut self,
+        _prev_gen: u64,
+        _cur_gen: u64,
+        _slot_cap: usize,
+        _delta: &crate::runtime::types::CommitDelta,
+        _text_fill_gen: u64,
+    ) {
+    }
+    #[inline(always)]
     #[doc(hidden)] pub fn clear_same_id_topo(&mut self) {}
     #[inline(always)]
     #[doc(hidden)] pub fn on_identity_nodes_gen(&mut self, _before_gen: u64, _after_gen: u64) {}

@@ -89,7 +89,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         #[cfg(not(feature = "media"))]
         let video_clock = super::VideoClock;
         let video_signature = 0u64;
-        let n_nodes = self.tree.live_len();
+        let n_nodes = self.tree.slot_cap();
         self.paint.snapshot_reset_pass(n_nodes);
         self.paint.inh_scratch.clear();
         self.paint.inh_clips.clear();

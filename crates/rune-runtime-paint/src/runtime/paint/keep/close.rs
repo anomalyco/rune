@@ -147,7 +147,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
     /// The end of a paint: what was moved is painted, and what wasn't kept is said.
     fn keep_end(&mut self) {
         self.paint.close_slide(self.instances.len(), self.env.scale);
-        let n = self.tree.live_len();
+        let (n, cap) = (self.tree.live_len(), self.tree.slot_cap());
         let k = self.paint.keep.or_insert();
         k.moved.clear();
         #[cfg(debug_assertions)]
@@ -167,6 +167,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
             k.cur_nodes_gen = None;
             k.cur_topo.clear();
             k.cur_topo_gen = None;
+            k.cur_dense_preorder = false;
             k.cur_root_slot = None;
             return;
         }
@@ -202,7 +203,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 has_sticky: self.tree.has_sticky,
             };
             let next_guard = (!scene_pending && !defer_pending && guard.key.is_some()).then_some(guard);
-            if k.cur_bank_stamps.len() == n
+            if k.cur_bank_stamps.len() == cap
                 && (!k.swapped_from_bank || k.bank_text_release_gen == self.tree.text_release_gen)
             {
                 super::bank::mask_snap_off(&mut k.cur_bank_stamps, &self.tree, inh);
@@ -274,10 +275,10 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
         let k = self.paint.keep.or_insert();
         debug_assert!(k.open.is_empty() && k.open_starts.is_empty(), "paint closed every subtree");
         // Subtree lengths: reuse `k.subtree_len` from `keep_begin` when `k.on`, else derive once.
-        let present_len = self.tree.present_count();
-        if !k.on || k.subtree_len.len() != n || k.end_present_len != present_len {
-            topo::compute_subtree_lens(&self.tree, &mut k.subtree_len);
-            k.end_present_len = present_len;
+        let present_count = self.tree.present_count();
+        if !k.on || k.subtree_len.len() != cap || k.end_present_count != present_count {
+            k.cur_dense_preorder = topo::compute_subtree_lens(&self.tree, &mut k.subtree_len);
+            k.end_present_count = present_count;
         }
         for i in crate::runtime::paint::helpers::iter_all_slots(&self.tree) {
             k.recs[i].subtree_len = k.subtree_len[i];

@@ -10,6 +10,7 @@ use rune_motion::NodeId;
 use crate::frame::stage::{FrameExecPath, PaintKeepFastPathSnapshot};
 use crate::runtime::frame::idle_paint::IdlePaintStamp;
 use crate::runtime::memo_reuse::{CleanApplySpan, ReusedSpan};
+use crate::runtime::types::CommitDelta;
 use crate::runtime::paint as paint_mod;
 use crate::runtime::paint::PaintSlotExt;
 use rune_runtime::runtime::paint::state::PaintState;
@@ -56,6 +57,19 @@ fn note_same_id_topo(
             live_nodes,
             text_fill_gen,
         );
+    }
+}
+
+fn note_commit_delta(
+    ps: &mut PaintState,
+    prev_gen: u64,
+    cur_gen: u64,
+    slot_cap: usize,
+    delta: &CommitDelta,
+    text_fill_gen: u64,
+) {
+    if let Some(keep) = ps.keep.get_mut() {
+        keep.note_commit_delta(prev_gen, cur_gen, slot_cap, delta, text_fill_gen);
     }
 }
 
@@ -458,6 +472,7 @@ static IN_CRATE_SLOT_HOOKS: PaintSlotHooks = PaintSlotHooks {
     set_keep_off_once,
     on_identity_nodes_gen,
     note_same_id_topo,
+    note_commit_delta,
     clear_same_id_topo,
     carry_painted_rev_epoch,
     image_resume_pending,

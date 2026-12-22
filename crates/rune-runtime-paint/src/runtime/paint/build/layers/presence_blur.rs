@@ -83,7 +83,6 @@ pub(in crate::runtime::paint) fn record_presence_blur_cohort_tree(
     cohort: &mut Vec<BlurCohortSlot>,
     tree: &TreeState,
     scene: &rune_motion::Scene,
-    present_len: usize,
     enabled: bool,
     i: usize,
     raw_edges: [f32; 4],
@@ -105,7 +104,6 @@ pub(in crate::runtime::paint) fn record_presence_blur_cohort_tree(
     record_presence_blur_cohort_cold(
         cohort,
         tree,
-        present_len,
         i,
         raw_edges,
         pinh_scale,
@@ -125,7 +123,6 @@ pub(in crate::runtime::paint) fn record_presence_blur_cohort_tree(
 fn record_presence_blur_cohort_cold(
     cohort: &mut Vec<BlurCohortSlot>,
     tree: &TreeState,
-    present_len: usize,
     i: usize,
     raw_edges: [f32; 4],
     pinh_scale: f32,
@@ -187,14 +184,15 @@ fn record_presence_blur_cohort_cold(
                 }
             }
         }
-    } else {
-        let live_end = present_len.min(tree.live_len());
-        if i < live_end {
-            let mut j = i + 1;
-            while j < live_end && tree.contains_descendant(i, j) {
-                add_shadows(j);
-                j += 1;
+    } else if tree.is_present(i) {
+        let cap = tree.slot_cap();
+        let mut j = i + 1;
+        while j < cap {
+            if tree.is_alive(j) {
+                if !tree.contains_descendant(i, j) { break; }
+                if tree.is_present(j) { add_shadows(j); }
             }
+            j += 1;
         }
     }
     // Include the 1 px AA quad expansion (`GROW_RECT_PAD` / `GROW_FLAT`) added by

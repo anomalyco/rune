@@ -30,7 +30,6 @@ use super::super::shift::{
     self, CLIP_HIT, HAS_ATLAS_GLYPH, HAS_LAYER, HAS_OUTLINE_GLYPH, HAS_TEXT_FADE,
     HAS_UNBOXED_SHAPE, INNER_CLIP, INNER_HOVER, INNER_ROUND, SHIFT_VIS, is_pow2_scale,
 };
-use super::super::slide::subtree_end;
 use super::*;
 
 const SAFE_PAD: f32 = 3.0;
@@ -132,7 +131,8 @@ impl OffsetTrackSlot {
     #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub fn push_rewind_nodes(&self, tree: &types::TreeState, out: &mut Vec<usize>) {
         if !self.has_rewind_target { return; }
-        for j in self.node..self.end.min(tree.live_len()) {
+        let mut sub = crate::runtime::paint::helpers::SameBandSubtree::new(tree, self.node);
+        while let Some(j) = sub.next(tree) {
             let n = tree.node(j); if n.key.is_some() || n.trace_name.is_some() { out.push(j); }
         }
     }
@@ -353,7 +353,7 @@ fn classify_cached(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>,
     while j < ctx.end {
         check_node_pose(rt, ctx, j, snap_boxes)?;
         let (m, mrec) = (rt.tree.node(j), k.recs[j]);
-        let mend = mrec.end_from(j);
+        let mend = j.saturating_add(mrec.subtree_len as usize);
         if mrec.id != m.id || mrec.capture_slot() != 0 || mend <= j || mend > ctx.end
             || !rt.paint.seen.get(j).copied().unwrap_or(false) { return None; }
         let d = rt.paint.drawn[j];
@@ -535,6 +535,7 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
             || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty() || !(s > 0.0 && s.is_finite()) { return; }
         let has_active_tracks = self.scene.store().active_len() > 0;
         if has_active_tracks { super::fill::record_slots(self); }
+        if !self.paint.keep.or_init().cur_dense_preorder { return; }
         let lists = self.node_lists();
         if lists.live.is_empty() && !has_active_tracks { return; }
         let mut candidates = Vec::new();
@@ -555,14 +556,14 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
         let max_mag = if pow2 { 65_536.0 } else { 8_192.0 };
         let mut above_deps: Option<Vec<usize>> = None;
         for v in candidates {
-            if v >= k.recs.len() || v >= self.tree.live_len() { continue; }
+            if !self.tree.is_alive(v) || v >= k.recs.len() { continue; }
             let vn = self.tree.node(v);
             let Some(parent) = vn.parent() else { continue };
             let Some(source) = offset_slot_source(self, v, parent) else { continue };
             let vrec = k.recs[v];
-            let end = vrec.end_from(v);
-            if vrec.id != vn.id || vrec.capture_slot() != 0 || end <= v || end > self.tree.live_len()
-                || end != subtree_end(&self.tree, v) || !self.paint.seen.get(v).copied().unwrap_or(false) { continue; }
+            let end = v.saturating_add(vrec.subtree_len as usize);
+            if vrec.id != vn.id || vrec.capture_slot() != 0 || vrec.subtree_len == 0 || end > self.tree.slot_cap()
+                || k.subtree_len.get(v).copied() != Some(vrec.subtree_len) || !self.paint.seen.get(v).copied().unwrap_or(false) { continue; }
             let [is, ie] = vrec.inst(&k.rec_extras);
             let inst = is as usize..ie as usize;
             // Skip spatial-tagged subtrees: `vis_vp` and `seen` checks below use window space.
@@ -742,7 +743,7 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
                 mutated = true;
             }
         }
-        if self.paint.drawn.len() == self.tree.live_len() {
+        if self.paint.drawn.len() == self.tree.slot_cap() {
             let mut drawn_changed = false;
             for j in node..end {
                 let m = self.tree.node(j);

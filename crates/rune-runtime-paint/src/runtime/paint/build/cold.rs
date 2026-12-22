@@ -617,11 +617,11 @@ pub(super) fn rebase_screen_box_cold(paint: &mut paint_state::PaintState, pinh: 
 }
 
 #[cold] #[inline(never)]
-pub(super) fn record_presence_blur_cold(paint: &mut paint_state::PaintState, tree: &crate::runtime::types::TreeState, scene: &Scene, (i, present_len): (usize, usize), (pinh, pcold_buf): (&Inh, Option<&InhCold>), (raw_edges, clip, vp, s, blur): ([f32; 4], [f32; 4], [f32; 4], f32, f32)) {
+pub(super) fn record_presence_blur_cold(paint: &mut paint_state::PaintState, tree: &crate::runtime::types::TreeState, scene: &Scene, i: usize, (pinh, pcold_buf): (&Inh, Option<&InhCold>), (raw_edges, clip, vp, s, blur): ([f32; 4], [f32; 4], [f32; 4], f32, f32)) {
     let scale = paint.inh_mod_of(pinh).scale;
     let pc = pcold_buf.unwrap_or_else(|| paint.inh_cold_of(pinh));
     let (anchor, anchor_to) = (pc.anchor, pc.anchor_to);
-    layers::record_presence_blur_cohort_tree(&mut paint.presence_blur_cohort, tree, scene, present_len, true, i, raw_edges, scale, anchor, anchor_to, clip, vp, s, blur);
+    layers::record_presence_blur_cohort_tree(&mut paint.presence_blur_cohort, tree, scene, true, i, raw_edges, scale, anchor, anchor_to, clip, vp, s, blur);
 }
 
 #[cold] #[inline(never)]

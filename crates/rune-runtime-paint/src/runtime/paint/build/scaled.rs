@@ -363,7 +363,7 @@ impl<'a> ScaledGuard<'a> {
             // Window-scope walks visit every ancestor before its descendants, so swapping
             // `inh_scratch` with `isolated_inh_scratch` isolates inheritance in O(1) without
             // copying per-node entries.
-            let n_nodes = guard.core.tree.live_len();
+            let n_nodes = guard.core.tree.slot_cap();
             if guard.core.paint.isolated_inh_scratch.len() < n_nodes {
                 guard.core.paint.isolated_inh_scratch.resize(n_nodes, Inh::default());
             }

@@ -39,7 +39,7 @@ use crate::runtime::paint::PaintSlotExt;
     if !path_changed && !flags_changed && !ring_changed {
         return;
     }
-    let n = tree.live_len();
+    let n = tree.slot_cap();
     let mark_path = |path: &str, scan_flags: &mut [u8]| {
         if let Some(f) = tree.index_of_path(path) {
             let mut cur = Some(f);
@@ -75,6 +75,7 @@ use crate::runtime::paint::PaintSlotExt;
                 }
             } else {
                 for j in f + 1..n {
+                    if !tree.is_alive(j) { continue; }
                     if !tree.contains_descendant(f, j) {
                         break;
                     }
@@ -155,7 +156,7 @@ use crate::runtime::paint::PaintSlotExt;
 /// Marks only nodes whose link hover/press/focus paint is active on the current or previous
 /// frame so idle link-bearing text nodes keep cleanly without poisoning their ancestors.
 #[doc(hidden)] pub fn mark_links_dirty(tree: &crate::runtime::types::TreeState, k: &mut PaintKeep, cur_links: [Option<NodeId>; 2]) {
-    let n = tree.live_len();
+    let n = tree.slot_cap();
     for id in k.prev_link_nodes.into_iter().chain(cur_links).flatten() {
         if let Some(i) = tree.slot_of_id(id) && i < n { k.scan_flags[i] |= SCAN_MOVED | SCAN_LAYOUT_CAND; }
     }
@@ -166,7 +167,7 @@ use crate::runtime::paint::PaintSlotExt;
 /// Pass-0 siblings with no lifted descendants record and copy cleanly.
 #[doc(hidden)] pub fn prepare_lifted(rt: &mut RuntimeCore, tree_order: bool) {
     let tree = &rt.tree;
-    let n = tree.live_len();
+    let n = tree.slot_cap();
     let lifted_anchors = &rt.paint.lifted_anchors;
     let is_lifted_root = |i: usize| {
         tree.node(i).vis_flags.raise()
@@ -175,7 +176,7 @@ use crate::runtime::paint::PaintSlotExt;
     let k = rt.paint.keep.or_insert();
     if tree.topo_is_synced() {
         for i in 0..n {
-            if (k.scan_flags[i] & SCAN_LIFTED_EXCL) != 0 || !is_lifted_root(i) {
+            if !tree.is_alive(i) || (k.scan_flags[i] & SCAN_LIFTED_EXCL) != 0 || !is_lifted_root(i) {
                 continue;
             }
             let mut cur = tree.walk_preorder_skip(i);
@@ -188,7 +189,7 @@ use crate::runtime::paint::PaintSlotExt;
             }
         }
         for i in 0..n {
-            if (k.scan_flags[i] & SCAN_LIFTED_EXCL) == 0 {
+            if !tree.is_alive(i) || (k.scan_flags[i] & SCAN_LIFTED_EXCL) == 0 {
                 continue;
             }
             let mut cur = tree.node(i).parent();
@@ -202,12 +203,12 @@ use crate::runtime::paint::PaintSlotExt;
         }
     } else {
         for i in 0..n {
-            if is_lifted_root(i) || tree.node(i).parent().is_some_and(|p| (k.scan_flags[p] & SCAN_LIFTED_EXCL) != 0) {
+            if tree.is_alive(i) && (is_lifted_root(i) || tree.node(i).parent().is_some_and(|p| (k.scan_flags[p] & SCAN_LIFTED_EXCL) != 0)) {
                 k.scan_flags[i] |= SCAN_LIFTED_EXCL;
             }
         }
         for i in (0..n).rev() {
-            if (k.scan_flags[i] & SCAN_LIFTED_EXCL) != 0 && let Some(p) = tree.node(i).parent() {
+            if tree.is_alive(i) && (k.scan_flags[i] & SCAN_LIFTED_EXCL) != 0 && let Some(p) = tree.node(i).parent() {
                 k.scan_flags[p] |= SCAN_LIFTED_EXCL;
             }
         }
@@ -235,7 +236,7 @@ pub(super) fn mark_row_pose_ancestors(rt: &mut RuntimeCore) {
     }
     let tree = &rt.tree;
     let scan_flags = &mut keep.or_insert().scan_flags;
-    let n = tree.live_len().min(scan_flags.len());
+    let n = tree.slot_cap().min(scan_flags.len());
     let limit = n.min(row_dy_exact.len().max(row_phase_pt.len()));
     let mut mark_node = |j: usize| {
         if j >= limit {
@@ -296,14 +297,14 @@ pub(super) fn has_descendant_row_pose(rt: &RuntimeCore, i: usize) -> bool {
         return false;
     }
     let tree = &rt.tree;
-    let n = tree.live_len();
-    if i >= n || tree.node(i).scroll.is_some() {
+    let n = tree.slot_cap();
+    if !tree.is_alive(i) || tree.node(i).scroll.is_some() {
         return false;
     }
     let limit = n.min(row_dy_exact.len().max(row_phase_pt.len()));
     for j in 0..limit {
-        if row_dy_exact.get(j).copied().unwrap_or(0.0) == 0.0
-            && row_phase_pt.get(j).copied().unwrap_or(0.0) == 0.0
+        if !tree.is_alive(j) || (row_dy_exact.get(j).copied().unwrap_or(0.0) == 0.0
+            && row_phase_pt.get(j).copied().unwrap_or(0.0) == 0.0)
         {
             continue;
         }

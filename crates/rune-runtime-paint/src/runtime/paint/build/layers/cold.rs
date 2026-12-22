@@ -77,14 +77,16 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn prepare_dissolve_cold(&mut self) {
-        let n_nodes = self.tree.live_len();
+        let n_nodes = self.tree.slot_cap();
         self.paint.dissolve_scratch.resize(n_nodes, false);
         let focus_keyboard = self.kbd.focus.keyboard();
         let focus_path = self.kbd.focus.path();
-        let mut topo_it = (self.paint.layer_paint_order.is_empty() && self.tree.topo_is_synced())
-            .then(|| self.tree.walk_present().chain(self.tree.exiting_slots()));
-        for index in 0..n_nodes {
-            let Some(i) = (match &mut topo_it { Some(it) => it.next(), None => Some(self.paint.layer_paint_order.get(index).map_or(index, |&idx| idx as usize)) }) else { break };
+        let mut topo_it = self.paint.layer_paint_order.is_empty().then(|| iter_all_slots(&self.tree));
+        let mut index = 0usize;
+        while let Some(i) = match &mut topo_it {
+            Some(it) => it.next(),
+            None => self.paint.layer_paint_order.get(index).map(|&idx| { index += 1; idx as usize }),
+        } {
             let n = self.tree.node(i);
             let inherited_group = n.parent().map_or(0.0, |p| self.paint.inh_mod_of(&self.paint.inh_scratch[p]).group);
             let next_group = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {

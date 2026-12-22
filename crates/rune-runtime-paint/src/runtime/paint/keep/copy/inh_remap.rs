@@ -31,7 +31,7 @@ pub(super) fn remap_kept_inh_range_in_place(
         ((0u32, 0u32), (0u16, 0u16), (0u32, 0u32))
     };
     let mut clip_overflow = false;
-    assert!(i + len <= inh_scratch.len() && i + len <= tree.live_len());
+    assert!(i + len <= inh_scratch.len() && i + len <= tree.slot_cap());
     for d in 0..len {
         let idx = i + d;
         if has_mods {
@@ -317,7 +317,7 @@ fn copy_and_remap_inh<const HAS_COLD: bool, const HAS_CLIPS: bool, const HAS_MOD
 ) -> bool {
     let (mut lc, mut lcl, mut lm) = (*last_cold, *last_clip, *last_mod);
     let mut clip_overflow = false;
-    assert!(i + len <= inh_scratch.len() && i + len <= tree.live_len() && o + len <= k.inh.len());
+    assert!(i + len <= inh_scratch.len() && i + len <= tree.slot_cap() && o + len <= k.inh.len());
     for d in 0..len {
         let idx = i + d;
         let mut h = k.inh[o + d];
@@ -409,6 +409,7 @@ pub(super) fn copy_and_remap_siblings_inh(
 ) -> bool {
     let state::PaintState { inh_scratch, inh_clips, inh_cold, inh_mods, keep, .. } = paint;
     let k = keep.or_insert();
+    debug_assert!(k.both_dense_preorder());
     let active = (!k.inh_cold.is_empty(), !k.inh_clips.is_empty(), !k.inh_mods.is_empty());
     if !active.0 && !active.1 && !active.2 {
         inh_scratch[i..end].copy_from_slice(&k.inh[i..end]);
@@ -508,4 +509,93 @@ pub(super) fn copy_and_remap_subtree_inh(tree: &TreeState, paint: &mut state::Pa
         (&mut last_cold, &mut last_clip, &mut last_mod),
     );
     overflow || !identity
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) fn seed_subtree_inh_remap(
+    tree: &TreeState,
+    inh_scratch: &[Inh],
+    inh_cold: &[InhCold],
+    inh_clips: &[([f32; 4], [f32; 4])],
+    inh_mods: &[inh::InhMod],
+    k: &mut PaintKeep,
+    i: usize,
+    o: usize,
+) -> (bool, (u32, u32), (u16, u16), (u32, u32)) {
+    let same_topo_parent = (o == i && k.last_same_topo)
+        .then(|| tree.node(i).parent().filter(|&p| p < k.inh.len()))
+        .flatten();
+    match same_topo_parent {
+        Some(p) => {
+            let (cur_p, prev_p) = (inh_scratch[p], k.inh[p]);
+            let eq = parent_inh_handles_match(cur_p, prev_p, inh_cold, inh_clips, inh_mods, k);
+            let id = parent_inh_identity(cur_p, prev_p, eq, inh_clips, k);
+            let (lc, lcl, lm) = seed_parent_inh_remap(cur_p, prev_p, eq, k);
+            (id, lc, lcl, lm)
+        }
+        None => (false, (0, 0), (0, 0), (0, 0)),
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn copy_and_remap_inh_one(
+    tree: &TreeState,
+    inh_scratch: &mut [Inh],
+    inh_clips: &mut Vec<([f32; 4], [f32; 4])>,
+    inh_cold: &mut Vec<InhCold>,
+    inh_mods: &mut Vec<inh::InhMod>,
+    k: &mut PaintKeep,
+    idx: usize,
+    o_idx: usize,
+    o_parent: Option<usize>,
+    (has_cold, has_clips, has_mods): (bool, bool, bool),
+    (last_cold, last_clip, last_mod): (&mut (u32, u32), &mut (u16, u16), &mut (u32, u32)),
+) -> bool {
+    let mut h = k.inh[o_idx];
+    let mut clip_overflow = false;
+    if has_mods && h.mod_id != 0 {
+        let old_m = h.mod_id;
+        h.mod_id = if old_m == last_mod.0 {
+            last_mod.1
+        } else if let Some(&cached) = k.mod_remap.get(old_m as usize - 1) && cached != 0 {
+            *last_mod = (old_m, cached);
+            cached
+        } else {
+            remap_inh_mod_miss(tree, inh_scratch, inh_mods, k, idx, old_m, last_mod)
+        };
+    }
+    if has_cold && h.cold != 0 {
+        let old = h.cold;
+        h.cold = if old == last_cold.0 {
+            last_cold.1
+        } else if let Some(&cached) = k.cold_remap.get(old as usize - 1) && cached != 0 {
+            let m = cached - 1;
+            *last_cold = (old, m);
+            m
+        } else if let Some(op) = o_parent
+            && let Some(p) = tree.parent_of(idx)
+            && k.inh.get(op).is_some_and(|ph| ph.cold == old)
+        {
+            inh_scratch[p].cold
+        } else {
+            remap_inh_cold_miss(tree, inh_scratch, inh_cold, k, (usize::MAX, 0, idx), old, last_cold)
+        };
+    }
+    if has_clips {
+        let old_cid = h.clip_id;
+        if old_cid != inh::CLIP_DEFAULT && old_cid != inh::CLIP_OVERFLOW {
+            if old_cid == last_clip.0 {
+                h.clip_id = last_clip.1;
+            } else if let Some(&cached) = k.clip_remap.get((old_cid - 1) as usize) && cached != 0 {
+                h.clip_id = cached;
+                *last_clip = (old_cid, cached);
+            } else {
+                clip_overflow |= remap_inh_clip_miss(tree, inh_scratch, inh_clips, inh_cold, k, idx, old_cid, &mut h, last_clip);
+            }
+        }
+    }
+    inh_scratch[idx] = h;
+    clip_overflow
 }

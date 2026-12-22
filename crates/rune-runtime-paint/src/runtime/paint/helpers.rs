@@ -444,8 +444,8 @@ pub(crate) fn dot_cycle_wake_rate(spec: &crate::DotCycle, cpu: bool) -> Option<(
     }
 }
 
-/// Yields every slot in `tree` in `walk_present().chain(exiting_slots())` order when `SlotTopo`
-/// is synchronized, falling back to `0..tree.live_len()` when `topo` is stale.
+/// Yields every live slot in `tree` in `walk_present().chain(exiting_slots())` order when `SlotTopo`
+/// is synchronized, falling back to `tree.walk_nodes()` when `topo` is stale.
 #[inline]
 pub(crate) fn iter_all_slots(
     tree: &crate::runtime::types::TreeState,
@@ -453,8 +453,102 @@ pub(crate) fn iter_all_slots(
     let topo = tree
         .topo_is_synced()
         .then(|| tree.walk_present().chain(tree.exiting_slots()));
-    let linear = topo.is_none().then_some(0..tree.live_len());
+    let linear = topo.is_none().then(|| tree.walk_nodes().map(|(i, _)| i));
     topo.into_iter().flatten().chain(linear.into_iter().flatten())
+}
+
+#[inline] pub(crate) fn first_same_band_child(tree: &crate::runtime::types::TreeState, u: usize, band_present: bool) -> Option<usize> {
+    let mut c = tree.first_child(u);
+    while let Some(ch) = c { if !band_present || tree.is_present(ch) { return Some(ch); } c = tree.next_sibling(ch); }
+    None
+}
+#[inline] pub(crate) fn next_same_band_sibling(tree: &crate::runtime::types::TreeState, u: usize, band_present: bool) -> Option<usize> {
+    let mut s = tree.next_sibling(u);
+    while let Some(sib) = s { if !band_present || tree.is_present(sib) { return Some(sib); } s = tree.next_sibling(sib); }
+    None
+}
+#[inline] pub(crate) fn next_same_band_after(tree: &crate::runtime::types::TreeState, root: usize, band_present: bool, mut v: usize) -> Option<usize> {
+    while v != root { if let Some(sib) = next_same_band_sibling(tree, v, band_present) { return Some(sib); } v = tree.parent_of(v)?; }
+    None
+}
+#[inline] fn next_same_band_step(tree: &crate::runtime::types::TreeState, root: usize, band_present: bool, u: usize) -> Option<usize> {
+    first_same_band_child(tree, u, band_present).or_else(|| next_same_band_after(tree, root, band_present, u))
+}
+#[derive(Clone, Copy)] pub(crate) enum SameBandSubtree {
+    Topo { root: usize, root_present: bool, cur: Option<usize> },
+    Linear { root: usize, root_present: bool, cur: usize, end: usize },
+}
+impl SameBandSubtree {
+    #[inline] pub(crate) fn new(tree: &crate::runtime::types::TreeState, root: usize) -> Self {
+        if !tree.is_alive(root) { return Self::Linear { root, root_present: false, cur: 0, end: 0 }; }
+        let root_present = tree.is_present(root);
+        if tree.topo_is_synced() { Self::Topo { root, root_present, cur: Some(root) } } else { Self::Linear { root, root_present, cur: root, end: tree.slot_cap() } }
+    }
+    #[inline] pub(crate) fn descendants(tree: &crate::runtime::types::TreeState, root: usize) -> Self { let mut it = Self::new(tree, root); let _ = it.next(tree); it }
+    #[inline] pub(crate) fn next(&mut self, tree: &crate::runtime::types::TreeState) -> Option<usize> {
+        match self {
+            Self::Topo { root, root_present, cur } => { let u = (*cur)?; *cur = next_same_band_step(tree, *root, *root_present, u); Some(u) }
+            Self::Linear { root, root_present, cur, end } => {
+                while *cur < *end {
+                    let u = *cur; *cur += 1;
+                    if !tree.is_alive(u) { continue; }
+                    if u == *root || ((!*root_present || tree.is_present(u)) && tree.contains_descendant(*root, u)) { return Some(u); }
+                    *cur = *end; return None;
+                }
+                None
+            }
+        }
+    }
+}
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+#[inline] pub(crate) fn subtree_len_and_dense(tree: &crate::runtime::types::TreeState, root: usize) -> (usize, bool) {
+    let (mut len, mut dense, mut expected, mut it) = (0usize, true, root, SameBandSubtree::new(tree, root));
+    while let Some(u) = it.next(tree) { if u != expected { dense = false; } expected = expected.saturating_add(1); len += 1; }
+    (len, dense)
+}
+#[derive(Clone, Copy)] pub(crate) enum AllSlots {
+    Topo { cur: Option<usize>, root: usize, exit_idx: usize },
+    Linear { cur: usize, end: usize },
+}
+impl AllSlots {
+    #[inline] pub(crate) fn new(tree: &crate::runtime::types::TreeState) -> Self {
+        if tree.topo_is_synced() {
+            let (root, cur) = tree.root_slot().filter(|&r| tree.is_present(r)).map_or((0, None), |r| (r, Some(r)));
+            Self::Topo { cur, root, exit_idx: 0 }
+        } else { Self::Linear { cur: 0, end: tree.slot_cap() } }
+    }
+    #[inline] pub(crate) fn peek(&self, tree: &crate::runtime::types::TreeState) -> Option<usize> {
+        match *self {
+            Self::Topo { cur, exit_idx, .. } => cur.or_else(|| tree.exiting_slots().nth(exit_idx)),
+            Self::Linear { mut cur, end } => { while cur < end { if tree.is_alive(cur) { return Some(cur); } cur += 1; } None }
+        }
+    }
+    #[inline] pub(crate) fn next(&mut self, tree: &crate::runtime::types::TreeState) -> Option<usize> {
+        match self {
+            Self::Topo { cur, root, exit_idx } => {
+                if let Some(u) = *cur { *cur = next_same_band_step(tree, *root, true, u); return Some(u); }
+                let u = tree.exiting_slots().nth(*exit_idx)?; *exit_idx += 1; Some(u)
+            }
+            Self::Linear { cur, end } => { while *cur < *end { let u = *cur; *cur += 1; if tree.is_alive(u) { return Some(u); } } None }
+        }
+    }
+    #[inline] pub(crate) fn skip_after_current(&mut self, tree: &crate::runtime::types::TreeState, last: usize, len: usize, subtree_lens: &[u32]) {
+        let mut rem = len.saturating_sub(1);
+        if rem == 0 { return; }
+        match self {
+            Self::Topo { cur, root, exit_idx } => {
+                if tree.is_present(last) && let Some(&sl) = subtree_lens.get(last) && (sl as usize) > 1 && (sl as usize) - 1 <= rem {
+                    *cur = next_same_band_after(tree, *root, true, last); rem -= (sl as usize) - 1;
+                }
+                while rem > 0 {
+                    let Some(u) = *cur else { *exit_idx = exit_idx.saturating_add(rem); break; };
+                    if let Some(&sl) = subtree_lens.get(u) && sl > 0 && (sl as usize) <= rem { *cur = next_same_band_after(tree, *root, true, u); rem -= sl as usize; }
+                    else { *cur = next_same_band_step(tree, *root, true, u); rem -= 1; }
+                }
+            }
+            Self::Linear { cur, end } => { while rem > 0 && *cur < *end { if tree.is_alive(*cur) { rem -= 1; } *cur += 1; } }
+        }
+    }
 }
 
 /// Whether `i` has any child (present or retained exiting), using `SlotTopo` in `O(1)` when
@@ -479,7 +573,6 @@ pub(crate) fn tree_has_any_child(
 
 /// Whether `i` has a child in the same presence band (excluding retained exiting tail children
 /// when `i` is present), using `SlotTopo` when synchronized and `i + 1` otherwise.
-#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 #[inline]
 pub(crate) fn tree_has_child(tree: &crate::runtime::types::TreeState, i: usize) -> bool {
     if tree.topo_is_synced() {
@@ -490,11 +583,11 @@ pub(crate) fn tree_has_child(tree: &crate::runtime::types::TreeState, i: usize) 
     }
 }
 
-/// Exclusive end index one past `i`'s contiguous pre-order subtree (`tree.live_len()` if OOB).
+/// Exclusive end index one past `i`'s contiguous pre-order subtree (`tree.slot_cap()` if OOB).
 #[inline]
 pub(crate) fn tree_subtree_end_excl(tree: &crate::runtime::types::TreeState, i: usize) -> usize {
-    let n = tree.live_len();
-    if i >= n { n } else { (tree.subtree_end(i) + 1).min(n) }
+    let n = tree.slot_cap();
+    if !tree.is_alive(i) { n } else { (tree.subtree_end(i) + 1).min(n) }
 }
 
 /// Returns `i`'s sole direct child in the same presence band (excluding retained exiting tail
@@ -508,7 +601,7 @@ pub(crate) fn tree_sole_child(tree: &crate::runtime::types::TreeState, i: usize)
         it.next().is_none().then_some(first)
     } else {
         let c = i.checked_add(1)?;
-        (c < tree.live_len()
+        (tree.is_alive(c)
             && tree.parent_of(c) == Some(i)
             && tree.subtree_end(c) == tree.subtree_end(i))
         .then_some(c)
@@ -644,7 +737,7 @@ impl<'a> RevAllSlots<'a> {
             };
             Self::Topo { ex, root, cur }
         } else {
-            Self::Linear(tree.live_len())
+            Self::Linear(tree.slot_cap())
         }
     }
 
@@ -660,11 +753,13 @@ impl<'a> RevAllSlots<'a> {
                 Some(i)
             }
             Self::Linear(n) => {
-                if *n == 0 {
-                    return None;
+                while *n > 0 {
+                    *n -= 1;
+                    if tree.is_alive(*n) {
+                        return Some(*n);
+                    }
                 }
-                *n -= 1;
-                Some(*n)
+                None
             }
         }
     }

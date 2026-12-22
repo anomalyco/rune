@@ -258,10 +258,10 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         {
             return None;
         }
-        let end = i + k.subtree_len.get(i).copied().unwrap_or(0) as usize;
-        if end <= i || end > n_nodes || (tree_order && k.cur_paint_index.saturating_add(end - i) > n_nodes) {
-            return None;
-        }
+        let (sub_len, cap) = (k.subtree_len.get(i).copied().unwrap_or(0) as usize, self.tree.slot_cap());
+        let end = i.saturating_add(sub_len);
+        if end <= i || end > cap || (sub_len > 1 && !k.cur_dense_preorder) || (tree_order && k.cur_paint_index.saturating_add(sub_len) > n_nodes) { return None; }
+        // Deferred to EG2-PR8b-5: `spatial_offscreen_rounded_tests` mutates `commit.memo.present_len` directly.
         let (exiting, present_len, order_pos) = (self.scene.exiting(), self.commit.memo.present_len.min(n_nodes), k.cur_paint_index);
         if (!exiting.is_empty() || present_len < n_nodes) && !super::contain::exiting_disjoint_from_subtree(&self.tree, exiting, present_len, n_nodes, i, end) { return None; }
         let (vis_clip, active_vp) = (pinh_clips.1, vp);
@@ -316,7 +316,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 if len > 1 && !origins.top_is(i) { origins.warm_offscreen(&self.scene, i, n.id, n.parent(), saved_len); }
                 (p0.rect, [p0.rect.x, p0.rect.y, f32::NAN, f32::NAN])
             } else {
-                let push = j + 1 < end && tree.node(j + 1).parent() == Some(j);
+                let push = crate::runtime::paint::helpers::tree_has_child(tree, j);
                 let Some(e) = origins.get_offscreen(&self.scene, j, n.id, n.parent(), push, saved_len) else {
                     origins.truncate(saved_len); return None;
                 };
@@ -359,7 +359,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         if len > cached.len() { origins.truncate(saved_len); }
         for d in 0..len {
             let (j, n) = (i + d, self.tree.node(i + d));
-            let push = j + 1 < end && self.tree.node(j + 1).parent() == Some(j);
+            let push = crate::runtime::paint::helpers::tree_has_child(&self.tree, j);
             let (rect_pt, sr) = if d < cached.len() {
                 if len > cached.len() && push && (d > 0 || !origins.top_is(j)) {
                     origins.warm_offscreen(&self.scene, j, n.id, n.parent(), saved_len);
@@ -459,13 +459,13 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         tree_order: bool,
     ) -> Option<usize> {
         let parent = node_parent?;
-        let n_nodes = self.tree.live_len();
+        let n_nodes = self.tree.slot_cap();
         let k = self.paint.keep.or_init();
         if tree_order || self.paint.spatial.active_rigid_sid().is_some()
             || !k.recording
             || !k.on
             || k.in_lifted
-            || !k.last_same_topo
+            || !k.last_same_topo || !k.both_dense_preorder()
             || !k.stepped_virtual_origins.is_empty()
             || parent >= n_nodes
             || k.prev.len() != n_nodes

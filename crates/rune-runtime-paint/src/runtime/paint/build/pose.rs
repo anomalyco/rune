@@ -474,7 +474,7 @@ impl PaintBuildPoseCoreExt for RuntimeCore {
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(in crate::runtime::paint) fn loop_visible_in(
+#[doc(hidden)] pub fn loop_visible_in(
     tree: &crate::runtime::types::TreeState, scene: &Scene, i: usize, counter_parent: Option<usize>,
     r: [f32; 4], clip: [f32; 4], pinh_clip: [f32; 4], vp: [f32; 4],
     filter_margin: f32, s: f32, node_turn: Option<Turn>, direct_shape_turn: bool,

@@ -29,7 +29,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
     }
 
     fn hover_nodes_geom_changed(&self, prev: &paint_keep::PrevHitGeom<'_>, any_turned: bool) -> bool {
-        let n = self.tree.live_len();
+        let n = self.tree.slot_cap();
         let check_interaction = self.tree.has_hover_or_press_visuals || self.tree.has_hover_alone;
         for i in iter_all_slots(&self.tree) {
             let node = self.tree.node(i);
@@ -346,7 +346,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
         let text_rows_changed = prev_meta.text_rows_stamp != cur_meta.text_rows_stamp
             || prev_meta.text_fill_gen != cur_meta.text_fill_gen;
         let any_turned = (both_flags & META_TURNED) != 0;
-        let n = self.tree.live_len();
+        let n = self.tree.slot_cap();
         let hover_cached = self.pointer.pos.is_some()
             && self.pointer.hover_cache.borrow().basis.is_some();
 

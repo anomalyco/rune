@@ -393,7 +393,8 @@ pub(super) fn finish_layer(
     }
     let mut has_rewind_target = tree.node(os.node).key.is_some() || tree.node(os.node).trace_name.is_some();
     let mut descendants = Vec::with_capacity(os.end.saturating_sub(os.node + 1));
-    for j in (os.node + 1)..os.end.min(tree.live_len()) { let m = tree.node(j);
+    let mut sub = crate::runtime::paint::helpers::SameBandSubtree::descendants(tree, os.node);
+    while let Some(j) = sub.next(tree) { let m = tree.node(j);
         if m.looping.is_some()
             || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some())
             || m.vis_flags.raise()

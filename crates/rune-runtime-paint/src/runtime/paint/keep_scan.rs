@@ -64,7 +64,7 @@ fn inh_xor_mix(p: &Inh, m: &inh::InhMod, c: &InhCold) -> u64 {
     inh_keys_for_parent(has_sticky.then(|| nodes[i].parent()).flatten(), has_sticky, sticky_frame, pixel_snap, p, m, clips, c, is_default_cold)
 }
 #[allow(clippy::too_many_arguments)]
-pub(in crate::runtime::paint) fn inh_keys_for_in(tree: &crate::runtime::types::TreeState, has_sticky: bool, sticky_frame: &inh::StickyFrameTable, pixel_snap: &pixel_snap::Glides, i: usize, p: &Inh, m: &inh::InhMod, clips: ([f32; 4], [f32; 4]), c: &InhCold, is_default_cold: bool) -> (u64, u64) {
+#[doc(hidden)] pub fn inh_keys_for_in(tree: &crate::runtime::types::TreeState, has_sticky: bool, sticky_frame: &inh::StickyFrameTable, pixel_snap: &pixel_snap::Glides, i: usize, p: &Inh, m: &inh::InhMod, clips: ([f32; 4], [f32; 4]), c: &InhCold, is_default_cold: bool) -> (u64, u64) {
     inh_keys_for_parent(has_sticky.then(|| tree.node(i).parent()).flatten(), has_sticky, sticky_frame, pixel_snap, p, m, clips, c, is_default_cold)
 }
 #[allow(clippy::too_many_arguments)]
@@ -178,7 +178,7 @@ impl InhBaseKey {
 /// per-node checks.
 #[doc(hidden)] pub fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
     const SPARSE_DYNAMIC_LIMIT: usize = 64;
-    let n = rt.tree.live_len();
+    let n = rt.tree.slot_cap();
     invalidation::mark_row_pose_ancestors(rt);
     let collapsed_caret = rt
         .edit
@@ -379,7 +379,7 @@ impl InhBaseKey {
 #[inline]
 fn growth_rows_tracked_sparse(rt: &RuntimeCore) -> bool {
     let p = &rt.paint;
-    let n = rt.tree.live_len();
+    let n = rt.tree.slot_cap();
     !p.growth_dirty_overflow
         && !p.growth_dirty_nodes.is_empty()
         && p.growth_dirty_nodes.len() <= state::SPARSE_GROWTH_DIRTY_LIMIT
@@ -411,10 +411,10 @@ fn default_plain_own_with(exiting: bool) -> u64 {
 /// `k.end`, `SCAN_FITS`, and skips `own_and_dynamic` across unchanged-epoch clean spans.
 #[derive(Default)]
 #[doc(hidden)] pub struct SameTopoState {
-    base_gen: u64,
-    to_gen: u64,
+    pub(super) base_gen: u64,
+    pub(super) to_gen: u64,
     #[doc(hidden)] pub len: usize,
-    valid: bool,
+    pub(super) valid: bool,
     clean_from_gen: u64,
     epoch_after_apply: u32,
     text_fill_gen_after_apply: u64,
@@ -445,16 +445,16 @@ impl PaintKeep {
     #[doc(hidden)] pub fn matches_cur_nodes_gen(&self, nodes_gen: u64) -> bool { self.cur_nodes_gen == Some(nodes_gen) }
     #[inline]
     #[doc(hidden)] pub fn subtree_end_for_gen(&self, o: usize, nodes_len: usize, nodes_gen: u64) -> Option<usize> {
-        let len = if self.cur_nodes_gen == Some(nodes_gen) && self.recs.len() == nodes_len {
-            self.recs.get(o)?.subtree_len
+        let (len, dense) = if self.cur_nodes_gen == Some(nodes_gen) && self.recs.len() == nodes_len {
+            (self.recs.get(o)?.subtree_len, self.cur_dense_preorder)
         } else if self.end_nodes_gen == Some(nodes_gen) && self.subtree_len.len() == nodes_len {
-            *self.subtree_len.get(o)?
+            (*self.subtree_len.get(o)?, self.cur_dense_preorder)
         } else if self.prev_nodes_gen == Some(nodes_gen) && self.prev.len() == nodes_len {
-            self.prev.get(o)?.subtree_len
+            (self.prev.get(o)?.subtree_len, self.prev_dense_preorder)
         } else {
             return None;
         };
-        (len > 0).then(|| o.saturating_add(len as usize))
+        (len > 0 && (len == 1 || dense)).then(|| o.saturating_add(len as usize))
     }
 
     /// Returns whether any previously recorded `DotCycle` node index lies in `[lo, hi)`.
@@ -567,7 +567,7 @@ use super::topo::FIT_MASK;
 /// suffix-only `by_id`, returning `(cur_max_id, same_topo)` where `same_topo` is true iff
 /// `prev.len() == nodes.len()` and every node `i` matched `o == i` with identical parent & topology.
 #[doc(hidden)] pub fn match_prev_ids(tree: &crate::runtime::types::TreeState, prev: &[PaintRec], prev_topo: &[crate::runtime::types::SlotTopo], prev_max_id: u64, old: &mut Vec<u32>, by_id: &mut HashMap<NodeId, u32>) -> (u64, bool) {
-    let n = tree.live_len(); old.clear(); reserve_twin_headroom(old, n, 64); old.resize(n, NONE); by_id.clear();
+    let n = tree.slot_cap(); old.clear(); reserve_twin_headroom(old, n, 64); old.resize(n, NONE); by_id.clear();
     let check_topo = tree.topo_is_synced() && prev_topo.len() == n;
     let cur_topo = if check_topo { tree.topo() } else { &[] };
     let mut same_topo = prev.len() == n;
@@ -600,7 +600,7 @@ use super::topo::FIT_MASK;
 /// non-committing frames and across proven unchanged-epoch `same_topo.clean_spans`.
 #[doc(hidden)] pub fn fill_fits(rt: &mut RuntimeCore, reuse_clean_fits: bool) {
     invalidation::mark_row_pose_ancestors(rt);
-    let n = rt.tree.live_len();
+    let n = rt.tree.slot_cap();
     let stamp = (rt.tree.nodes_gen(), current_epoch(), n);
     let k = rt.paint.keep.or_insert();
     if k.fits_stamp == Some(stamp) && k.scan_flags.len() == n { return; }

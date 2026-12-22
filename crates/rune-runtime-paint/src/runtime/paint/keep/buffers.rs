@@ -197,6 +197,13 @@ impl PaintKeep {
     }
 
     #[inline]
+    #[doc(hidden)] pub fn copy_scene_stamp_one(&mut self, i: usize, o: usize) {
+        if i < self.cur_scene_stamps.len() {
+            self.cur_scene_stamps[i] = self.prev_scene_stamps.get(o).copied().unwrap_or(SceneStamp::NONE);
+        }
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn invalidate_scene_stamps(&mut self, i: usize, len: usize) {
         if !self.cur_scene_stamps.is_empty() && i + len <= self.cur_scene_stamps.len() {
             self.cur_scene_stamps[i..i + len].fill(SceneStamp::NONE);
@@ -206,13 +213,14 @@ impl PaintKeep {
     /// Returns `Some(delta_origin)` when node `i` lies strictly inside a single stepped virtual
     /// list, `Some(f64::NAN)` on nested ambiguity (fail closed), or `None` when unstepped.
     #[inline]
-    #[doc(hidden)] pub fn stepped_origin_for(&self, i: usize) -> Option<f64> {
+    #[doc(hidden)] pub fn stepped_origin_for(&self, tree: &crate::runtime::types::TreeState, i: usize) -> Option<f64> {
         if self.stepped_virtual_origins.is_empty() {
             return None;
         }
         let mut found: Option<f64> = None;
-        for &(start, end, delta) in &self.stepped_virtual_origins {
-            if i > start as usize && i < end as usize {
+        for &(start, delta) in &self.stepped_virtual_origins {
+            let root = start as usize;
+            if i != root && tree.is_present(root) == tree.is_present(i) && tree.contains_descendant(root, i) {
                 if found.is_some() {
                     return Some(f64::NAN);
                 }
@@ -339,6 +347,8 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         swap(&mut k.shift, &mut k.prev_shift);
         swap(&mut k.cur_topo, &mut k.prev_topo);
         swap(&mut k.cur_topo_gen, &mut k.prev_topo_gen);
+        k.prev_dense_preorder = k.cur_dense_preorder;
+        k.cur_dense_preorder = false;
         // Reserve twin headroom across swap buffers (never copying stale peak capacity).
         swap_twin(&mut k.rec_extras, &mut k.prev_rec_extras, true, 64);
         swap_twin(&mut self.hit.hits, &mut k.hits, false, 64);
@@ -365,7 +375,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         k.cur_bank_stamps.clear();
         k.swapped_from_bank = false;
         k.bank.on_swap();
-        let n_nodes = self.tree.live_len();
+        let n_nodes = self.tree.slot_cap();
         #[cfg(any(test, feature = "test-helpers"))]
         let (kept_recs, kept_shift) = (k.recs.len().min(n_nodes), k.shift.len().min(n_nodes));
         resize_no_zerofill(&mut k.recs, n_nodes, PaintRec::default());
@@ -466,8 +476,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
             }
             let Some(list_idx) = self.tree.slot_of_id(cid) else { continue };
             if list_idx >= n { continue; }
-            let list_end = (self.tree.subtree_end(list_idx) + 1).min(n);
-            k.stepped_virtual_origins.push((list_idx as u32, list_end as u32, delta_origin));
+            k.stepped_virtual_origins.push((list_idx as u32, delta_origin));
         }
         if k.stepped_virtual_origins.is_empty() {
             return;
@@ -480,19 +489,22 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         let store = self.scene.store();
         let stepped_count = k.stepped_virtual_origins.len();
         for s_idx in 0..stepped_count {
-            let (start_u, end_u, delta_origin) = k.stepped_virtual_origins[s_idx];
-            let (list_idx, list_end) = (start_u as usize, end_u as usize);
+            let (start_u, delta_origin) = k.stepped_virtual_origins[s_idx];
+            let list_idx = start_u as usize;
             let overlaps = (0..stepped_count).any(|other| {
                 if other == s_idx {
                     return false;
                 }
-                let (os, oe, _) = k.stepped_virtual_origins[other];
-                os < end_u && start_u < oe
+                let other_idx = k.stepped_virtual_origins[other].0 as usize;
+                list_idx == other_idx
+                    || self.tree.contains_descendant(list_idx, other_idx)
+                    || self.tree.contains_descendant(other_idx, list_idx)
             });
             if overlaps {
                 continue;
             }
-            for j in (list_idx + 1)..list_end {
+            let mut sub = crate::runtime::paint::helpers::SameBandSubtree::descendants(&self.tree, list_idx);
+            while let Some(j) = sub.next(&self.tree) {
                 if (k.scan_flags[j] & SCAN_MOVED) == 0 {
                     continue;
                 }

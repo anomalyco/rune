@@ -87,7 +87,7 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
     if tree.topo_is_synced() {
         for j in tree.walk_preorder(owner).skip(1) { visit(j); }
     } else {
-        for j in owner + 1..hi { visit(j); }
+        for j in owner + 1..hi.min(tree.slot_cap()) { if tree.is_alive(j) { visit(j); } }
     }
     RuntimeCore::unmark_dot_cycles_after(k, start, owner_slot, layer_opacity);
     #[cfg(any(test, feature = "test-helpers"))]
@@ -97,7 +97,7 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
     // with stale pre-truncation `inst` indices above a later sibling layer's `start`.
     #[cfg(any(test, feature = "test-helpers"))]
     assert!(
-        k.recs[hi..].iter().all(|r| r.inst(&k.rec_extras).iter().all(|&v| v as usize <= start)),
+        k.recs[hi.min(k.recs.len())..].iter().all(|r| r.inst(&k.rec_extras).iter().all(|&v| v as usize <= start)),
         "paint keep: a record past {hi} follows layer {owner}'s marker"
     );
 }
@@ -236,7 +236,7 @@ impl PaintKeep {
         allow(dead_code)
     )]
     #[doc(hidden)] pub fn node_for_instance(&self, tree: &crate::runtime::types::TreeState, instance_index: usize) -> Option<usize> {
-        if !self.recording || self.recs.len() != tree.live_len() {
+        if !self.recording || self.recs.len() != tree.slot_cap() {
             return None;
         }
         let target = u32::try_from(instance_index).ok()?;

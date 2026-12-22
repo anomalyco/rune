@@ -141,7 +141,7 @@ use super::*;
         let act_key = inh_key(&rt.paint.inh_scratch[idx], &rt.paint.inh_mods, &rt.paint.inh_clips, &rt.paint.inh_cold);
         let (cc, cpc) = rt.paint.inh_clips_of(&rt.paint.inh_scratch[idx]);
         if exp_key != act_key || exp_c.map(f32::to_bits) != cc.map(f32::to_bits) || exp_pc.map(f32::to_bits) != cpc.map(f32::to_bits) { inh_diff = true; }
-        if idx + 1 < r + len && rt.tree.node(idx + 1).parent() == Some(idx) { stack[depth] = (idx, exp_cold.snap_parent, steps, exp_cold.group_rect, (exp_c, exp_pc)); depth += 1; }
+        if crate::runtime::paint::helpers::tree_has_child(&rt.tree, idx) { stack[depth] = (idx, exp_cold.snap_parent, steps, exp_cold.group_rect, (exp_c, exp_pc)); depth += 1; }
     }
     if inh_diff { differ.push("inherited state"); }
     rt.check_kept_common_tails(r, now, was, &mut differ, true, sp.mode == shift::ShiftMode::Visible);

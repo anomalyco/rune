@@ -6,7 +6,8 @@
 #![forbid(unsafe_code)]
 
 use crate::runtime::paint::helpers;
-use crate::runtime::types::{SlotTopo, TOPO_NONE, TreeState};
+pub(super) use crate::runtime::paint::helpers::AllSlots;
+use crate::runtime::types::{CommitDelta, SlotTopo, TOPO_NONE, TreeState};
 
 use super::{
     NONE, PaintKeep, PaintRec, SCAN_CLEAN, SCAN_DYNAMIC_EXCL, SCAN_FITS, SCAN_KEEP,
@@ -36,26 +37,136 @@ impl PaintKeep {
         self.dirty_slots.clear();
         self.dirty_slots_valid = false;
     }
+
+    /// Records an incremental in-place commit delta ahead of the next paint (`EG2-PR8b`).
+    #[inline]
+    #[doc(hidden)] pub fn note_commit_delta(
+        &mut self,
+        prev_gen: u64,
+        cur_gen: u64,
+        slot_cap: usize,
+        delta: &CommitDelta,
+        _text_fill_gen: u64,
+    ) {
+        let topo_unchanged = delta.inserted.is_empty()
+            && delta.removed.is_empty()
+            && delta.topo_changed.is_empty()
+            && delta.parked.is_empty()
+            && delta.unparked.is_empty();
+        if topo_unchanged {
+            let prev_painted = self.cur_nodes_gen == Some(prev_gen);
+            let st = &mut self.same_topo;
+            if !prev_painted && st.valid && st.to_gen == prev_gen && st.len == slot_cap {
+                st.to_gen = cur_gen;
+            } else {
+                (st.base_gen, st.to_gen, st.len, st.valid) = (prev_gen, cur_gen, slot_cap, true);
+            }
+            st.clean_spans.clear();
+        } else {
+            self.clear_same_id_topo();
+        }
+        let merge = self.dirty_slots_valid
+            && self.dirty_slots.len() == slot_cap
+            && self.cur_nodes_gen != Some(prev_gen);
+        if !merge {
+            self.dirty_slots.clear_and_resize(slot_cap);
+        }
+        for &slot in delta
+            .inserted
+            .iter()
+            .chain(&delta.updated)
+            .chain(&delta.removed)
+            .chain(&delta.topo_changed)
+            .chain(&delta.parked)
+            .chain(&delta.unparked)
+        {
+            if slot < slot_cap {
+                self.dirty_slots.set(slot, true);
+            }
+        }
+        self.dirty_slots_valid = true;
+    }
+
+    /// True when both the current and previous frames occupy contiguous dense pre-order slots.
+    #[inline(always)]
+    pub(super) const fn both_dense_preorder(&self) -> bool {
+        self.cur_dense_preorder && self.prev_dense_preorder
+    }
+
+    /// True when a `len`-node subtree is guaranteed contiguous in both current and previous frames.
+    #[inline(always)]
+    pub(super) const fn subtrees_dense_preorder(&self, len: usize) -> bool {
+        len <= 1 || self.both_dense_preorder()
+    }
+
+    /// Whether any previously recorded `DotCycle` sits at or inside `o`'s recorded subtree.
+    #[inline]
+    #[doc(hidden)] pub fn has_prev_dot_cycle_in_subtree(&self, o: usize) -> bool {
+        if self.prev_dot_cycles.is_empty() {
+            return false;
+        }
+        if self.prev_dense_preorder {
+            let Some(r) = self.prev.get(o) else { return false };
+            return self.has_prev_dot_cycle_in(o, o.saturating_add(r.subtree_len as usize));
+        }
+        let max_steps = self.prev.len();
+        self.prev_dot_cycles
+            .iter()
+            .any(|kd| prev_contains_descendant(&self.prev, o, kd.node, max_steps))
+    }
 }
 
-/// Computes inclusive same-band subtree node counts for every live slot (`1` = leaf),
-/// walking strictly child-before-parent via [`helpers::RevAllSlots`] with zero allocation.
 #[inline]
-pub(super) fn compute_subtree_lens(tree: &TreeState, out: &mut Vec<u32>) {
-    let n = tree.live_len();
+fn prev_contains_descendant(
+    prev: &[PaintRec],
+    ancestor: usize,
+    mut candidate: usize,
+    max_steps: usize,
+) -> bool {
+    if ancestor >= prev.len() || candidate >= prev.len() {
+        return false;
+    }
+    for _ in 0..max_steps {
+        if candidate == ancestor {
+            return true;
+        }
+        let p = prev[candidate].parent_slot;
+        if p == NONE || p as usize == candidate || p as usize >= prev.len() {
+            return false;
+        }
+        candidate = p as usize;
+    }
+    false
+}
+
+/// Computes inclusive same-band subtree node counts for every live slot (`1` = leaf, `0` = dead),
+/// walking strictly child-before-parent via [`helpers::RevAllSlots`] with zero allocation.
+/// Returns `true` iff all slots `0..slot_cap` were visited in strict reverse dense pre-order.
+#[inline]
+pub(super) fn compute_subtree_lens(tree: &TreeState, out: &mut Vec<u32>) -> bool {
+    let cap = tree.slot_cap();
     out.clear();
-    reserve_twin_headroom(out, n, 64);
-    out.resize(n, 1);
+    reserve_twin_headroom(out, cap, 64);
+    out.resize(cap, 0);
+    let (mut dense, mut expected) = (true, cap);
     let mut rev = helpers::RevAllSlots::new(tree);
     while let Some(i) = rev.next(tree) {
+        if expected == 0 || i != expected - 1 {
+            dense = false;
+        } else {
+            expected -= 1;
+        }
+        let len = out[i].saturating_add(1);
+        out[i] = len;
         if let Some(p) = tree.parent_of(i)
-            && p < n
+            && p < cap
             && p != i
             && tree.is_present(i) == tree.is_present(p)
         {
-            out[p] = out[p].saturating_add(out[i]);
+            out[p] = out[p].saturating_add(len);
         }
     }
+    dense && expected == 0
 }
 
 /// Returns `slot`'s previous direct sibling in the same presence band (skipping retained
@@ -172,62 +283,39 @@ pub(super) fn sync_cur_topo(k: &mut PaintKeep, tree: &TreeState, nodes_gen: u64)
     k.cur_topo_gen = Some(nodes_gen);
 }
 
-/// Stackless, lifetime-free forward traversal over all slots: present subtree in pre-order,
-/// then the retained exiting tail, falling back to `0..tree.live_len()` when `SlotTopo` is stale.
-pub(super) enum AllSlots {
-    Topo { cur: Option<usize>, root: usize, limit: usize, exit_idx: usize },
-    Linear { cur: usize, end: usize },
-}
-
-impl AllSlots {
-    #[inline]
-    pub(super) fn new(tree: &TreeState) -> Self {
-        if tree.topo_is_synced() {
-            let limit = tree.present_count();
-            let (root, cur) = match tree.root_slot().filter(|&r| r < limit) {
-                Some(r) => (r, Some(r)),
-                None => (0, None),
-            };
-            Self::Topo { cur, root, limit, exit_idx: 0 }
-        } else {
-            Self::Linear { cur: 0, end: tree.live_len() }
+/// Patches `cur_topo` in `O(|delta|)` for `delta.topo_changed ∪ delta.inserted ∪ delta.removed`,
+/// resizing to `tree.slot_cap()` when needed so sparse commits avoid copying `16 B × slot_cap`.
+/// Returns `true` when updated in place, or `false` to fall back to [`sync_cur_topo`].
+#[allow(dead_code)]
+#[inline]
+#[doc(hidden)] pub fn patch_cur_topo(
+    cur_topo: &mut Vec<SlotTopo>,
+    tree: &TreeState,
+    delta: &CommitDelta,
+) -> bool {
+    if !tree.topo_is_synced() {
+        return false;
+    }
+    let cap = tree.slot_cap();
+    let src = tree.topo();
+    if src.len() != cap {
+        return false;
+    }
+    if cur_topo.len() < cap {
+        reserve_twin_headroom(cur_topo, cap, 64);
+        cur_topo.resize(cap, SlotTopo::EMPTY);
+    } else if cur_topo.len() > cap {
+        cur_topo.truncate(cap);
+    }
+    for &slot in &delta.removed {
+        if slot < cap {
+            cur_topo[slot] = SlotTopo::EMPTY;
         }
     }
-
-    #[inline]
-    pub(super) fn next(&mut self, tree: &TreeState) -> Option<usize> {
-        match self {
-            Self::Topo { cur, root, limit, exit_idx } => {
-                if let Some(u) = *cur {
-                    *cur = if let Some(fc) = tree.first_child(u).filter(|&c| c < *limit) {
-                        Some(fc)
-                    } else {
-                        let mut v = u;
-                        loop {
-                            if v == *root {
-                                break None;
-                            }
-                            if let Some(sib) = tree.next_sibling(v).filter(|&s| s < *limit) {
-                                break Some(sib);
-                            }
-                            let Some(p) = tree.parent_of(v) else { break None };
-                            v = p;
-                        }
-                    };
-                    return Some(u);
-                }
-                let u = tree.exiting_slots().nth(*exit_idx)?;
-                *exit_idx += 1;
-                Some(u)
-            }
-            Self::Linear { cur, end } => {
-                if *cur >= *end {
-                    return None;
-                }
-                let u = *cur;
-                *cur += 1;
-                Some(u)
-            }
+    for &slot in delta.topo_changed.iter().chain(&delta.inserted) {
+        if slot < cap {
+            cur_topo[slot] = src[slot];
         }
     }
+    true
 }
