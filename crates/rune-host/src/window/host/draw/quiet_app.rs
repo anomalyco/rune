@@ -89,7 +89,6 @@ use crate::window::surface::{PresentedSurface, QuietOrigin, resting_app_runtime_
         && !app.compositor_animating()
         && !app.compositor_draws_own()
         && !rt.paint.has_compositor_markers()
-        && !rt.has_uncomposited_retained_frame()
         && renderer_srgb == rt.srgb_blend()
         && presented.is_some_and(|p| p.unchanged_surface(rt, config, surface, animating, next_tick))
 }

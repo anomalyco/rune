@@ -192,61 +192,6 @@ fn interaction_changes_reuses_hover_hold_scratch_and_matches_known_top() {
     assert!(rt.core().pointer.hover_hold.shared_hovered.is_empty());
 }
 
-#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
-fn observe_pointer_falls_back_to_live_hit_when_retained_layers_are_active() {
-    use crate::present::{PropertyUpdate, RetainedLayerId, RetainedLayerSpec};
-    use rune_motion::Vec2;
-
-    fn retained_view(_: &(), _: &mut Cx<()>) -> El {
-        el().key("root")
-            .size(400.0, 240.0)
-            .child(
-                el().key("ret-box")
-                    .absolute(10.0, 10.0)
-                    .size(80.0, 40.0)
-                    .hit()
-                    .hover(Color::WHITE)
-                    .retained_layer(
-                        RetainedLayerSpec::new(RetainedLayerId(91))
-                            .with_translation(Vec2::new(150.0, 40.0)),
-                    ),
-            )
-    }
-
-    let mut rt = Runtime::new((), retained_view, (400.0, 240.0), Env::new(true, 1.0));
-    rt.frame(0.0);
-    assert!(rt.core().has_active_retained_layers());
-    let ret_box = node_index_by_key(&rt, "ret-box");
-
-    // Base (untranslated) coordinates do not hit the retained layer.
-    assert!(!rt.observe_pointer(40.0, 25.0));
-    assert_eq!(rt.core().pos_top(), None);
-
-    // Presented coordinates `(160..240, 50..90)` hit `ret-box` via live retained hit-testing.
-    assert!(rt.observe_pointer(190.0, 65.0));
-    assert_eq!(rt.core().pos_top(), Some(ret_box));
-    rt.frame(1.0 / 60.0);
-    assert!(!rt.observe_pointer(200.0, 65.0), "staying inside settled retained layer is quiet");
-
-    // Presenter-only translation update advances live hit geometry without changing `commit_gen`.
-    let gen_before = rt.core().commit.commit_gen();
-    assert!(
-        rt.present_send_property(PropertyUpdate::SetTranslation {
-            id: RetainedLayerId(91),
-            target: Vec2::new(220.0, 80.0),
-            spring: None,
-        })
-        .is_some()
-    );
-    assert_eq!(rt.core().commit.commit_gen(), gen_before);
-    // Old presented position `(200, 65)` now misses `ret-box`, and new `(255, 105)` hits it.
-    assert!(rt.observe_pointer(201.0, 65.0));
-    assert_eq!(rt.core().pos_top(), None);
-    rt.frame(1.0 / 60.0);
-    assert!(rt.observe_pointer(255.0, 105.0));
-    assert_eq!(rt.core().pos_top(), Some(ret_box));
-}
-
 #[test]
 fn node_lists_hover_or_press_nodes_is_sparse_and_covers_all_predicates() {
     use crate::Anim;

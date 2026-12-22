@@ -260,8 +260,6 @@ pub mod pipelines;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "partial-damage", test)))]
 #[doc(hidden)]
 pub mod pixel_check;
-#[doc(hidden)]
-pub mod pose;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub mod precompiled_check;
@@ -682,8 +680,6 @@ macro_rules! def_renderer {
             #[doc(hidden)]
             pub damage: std::sync::Mutex<damaged::DamageState>,
             #[doc(hidden)]
-            pub pose: Option<Box<pose::PoseGpuState>>,
-            #[doc(hidden)]
             pub layer_encode_passes: std::sync::atomic::AtomicU64,
             #[doc(hidden)]
             pub gpu_timer: Option<Box<gpu_timer::GpuTimestampRing>>,
@@ -711,6 +707,12 @@ impl Renderer {
     #[inline]
     pub fn note_first_frame_submitted(&self) {
         self.first_frame_submitted.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Total offscreen layer render passes encoded by this renderer.
+    #[inline]
+    pub fn layer_encode_passes(&self) -> u64 {
+        self.layer_encode_passes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[doc(hidden)]

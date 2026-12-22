@@ -208,7 +208,6 @@ impl crate::runtime::RuntimeCore {
                     && self.pointer.hovers()
                     && !self.edit.selectable.phase.dragging()
                     && self.tree.built_matches()
-                    && !self.paint.has_active_retained_layers()
                     && self.in_viewport(x, y) =>
             {
                 let top = known_top.unwrap_or_else(|| self.pos_top());

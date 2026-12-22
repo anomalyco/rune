@@ -404,7 +404,6 @@ impl RuntimeCore {
                 }
             }
         }
-        self.sync_captured_drawn_rects_latest();
         for &i in &lists.reveal_caret {
             self.ensure_text_layouts_in_subtree(i);
             let Some(rect) = self.reveal_caret_of_node(i) else {

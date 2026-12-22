@@ -68,7 +68,7 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub fn element_at_within(&self, within: Option<&str>, x: f32, y: f32, pick: Pick) -> Option<Picked> {
         let scope = match within { Some(key) => Some(self.resolve_within(key)?), None => None };
-        if pick.interactive && !pick.drop_targets && !self.paint.has_active_retained_layers() {
+        if pick.interactive && !pick.drop_targets {
             return self.element_at_packed_interactive(x, y, scope);
         }
         let hit = if pick.interactive || pick.drop_targets {
@@ -177,8 +177,7 @@ impl RuntimeCore {
     #[inline(never)] fn picked(&self, i: usize, x: f32, y: f32) -> Picked {
         let rect = self.paint.drawn.get(i).copied().map_or_else(
             || {
-                let fb = self.target_rect_in_window(i);
-                if self.paint.has_active_retained_layers() { self.offset_xywh_for_presented(i, fb) } else { fb }
+                self.target_rect_in_window(i)
             },
             |d| self.offset_xywh_for_presented(i, d),
         );

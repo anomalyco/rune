@@ -9,10 +9,6 @@ impl Host {
         phase: winit::event::TouchPhase,
         source: winit::event::MouseScrollSource,
     ) {
-        #[cfg(target_os = "macos")]
-        if self.has_metal_pose_lease_or_undrained() || self.app.rt().has_pending_present_confirmations() {
-            self.drain_frame_presented();
-        }
         let Some(l) = self.win.as_mut() else { return };
         #[cfg(target_os = "macos")]
         let wheel_now = crate::time::now();

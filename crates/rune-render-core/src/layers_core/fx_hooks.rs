@@ -105,17 +105,6 @@ pub trait LayersFxBackend: Any + FxSend {
 
     fn has_pending_cache_renders(&self) -> bool;
 
-    fn has_ready_pose_targets(
-        &self,
-        format: rune_gpu::TextureFormat,
-        instance_count: u32,
-        require_encoded: bool,
-    ) -> bool;
-
-    fn chrome_quads_outside_isolated_layers(&self, plan: &rune_present::PosePlan) -> bool;
-
-    fn plan_disjoint_from_pose_range(&self, retained_start: usize, retained_end: usize) -> bool;
-
     fn transform_edges_to_screen(
         &self,
         start: usize,

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod scroll_chrome;
-#[doc(hidden)] pub use scroll_chrome::{ScrollChromeDriver, VerticalNativeBarSnapshot};
+#[doc(hidden)] pub use scroll_chrome::ScrollChromeDriver;
 pub use rune_present::*;
 
 impl crate::El {

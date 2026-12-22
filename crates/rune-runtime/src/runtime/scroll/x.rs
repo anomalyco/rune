@@ -575,9 +575,6 @@ impl RuntimeCore {
     fn finish_wheel(&mut self, cancelled: bool) {
         let now = self.now_clock();
         self.scroll.wheel_ended_at(now, cancelled);
-        if self.paint.has_active_retained_layers() {
-            self.finish_retained_pose_wheel_burst();
-        }
         self.finish_phased_wheel_snaps();
         if self.scroll.trackpad_momentum() && !self.wheel_queued(None) {
             if cancelled {
@@ -677,9 +674,6 @@ impl RuntimeCore {
                 log_event!(self, "wheel-x-notch {dx:.1}");
                 self.scroll_cancels_press(id);
             }
-            if self.paint.has_active_retained_layers() {
-                self.note_wheel_rejected_for_pose(crate::present::PoseRejectReason::UnsupportedSubtree);
-            }
             return;
         }
         let raw_delta = st.x.toward(f64::from(dx));
@@ -714,26 +708,9 @@ impl RuntimeCore {
             crate::runtime::hooks::paint::snap_rigid_x(&mut self.paint, id);
         }
         self.wheel_input_begins();
-        let new_offset = self
-            .scroll
-            .scrolls
-            .get(&id)
-            .map_or(rune_motion::Vec2::ZERO, |s| {
-                rune_motion::Vec2::new(s.x.offset as f32, s.offset as f32)
-            });
         log_event!(self, "wheel-x {dx:.1}");
         if moved {
             self.scroll_cancels_press(id);
-        }
-        if self.paint.has_active_retained_layers() {
-            let _ = self.route_wheel_to_retained_pose(
-                id,
-                new_offset,
-                rune_motion::Vec2::new(delta as f32, 0.0),
-                moved,
-            );
-        } else if moved && self.paint.has_presenter() {
-            self.request_lazy_pose_arm_for_passthrough_wheel(id);
         }
     }
 

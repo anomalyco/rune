@@ -555,7 +555,6 @@ impl RuntimeCore {
         let n = self.tree.nodes.len();
         let sp_nodes = self.paint.spatial.nodes();
         (self.tree.built
-            && !self.paint.has_active_retained_layers()
             && self.paint.drawn.len() == n
             && self.paint.inh_scratch.len() == n
             && (self.paint.drawn_scale.is_empty() || self.paint.drawn_scale.len() == n))

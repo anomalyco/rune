@@ -774,9 +774,6 @@ impl RuntimeCore {
                         self.note_hand_scroll_frame(id, now);
                     }
                     self.step_touch(TouchEvent::Settled { moving });
-                    if moving && self.paint.has_active_retained_layers() {
-                        self.request_lazy_pose_arm_for_touch_coast(id);
-                    }
                     active = Some(moving);
                 }
             }

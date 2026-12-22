@@ -86,9 +86,6 @@ impl Renderer {
                 }
             }
         }
-        if rebind_page0 || page_replaced {
-            self.disarm_pose();
-        }
         if rebind_page0 {
             self.rebind_all(&device);
             self.rebind_spare_targets_for_shrink(&device);
@@ -135,9 +132,6 @@ impl Renderer {
             return false;
         };
         self.submit_fills();
-        // Always disarm any armed GPU pose before dropping overflow pages or shrinking page 0 so
-        // `pose.glyph_binds` can never retain a dropped overflow page texture.
-        self.disarm_pose();
         if drop_overflow {
             self.atlas_pages.clear();
             self.uploads.atlas_external_rows.truncate(1);

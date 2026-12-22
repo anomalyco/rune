@@ -170,7 +170,6 @@ impl RuntimeCore {
         let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
         self.pointer.telemetry.last_metrics = self.pointer.telemetry.active.and_then(|t| t.metrics);
-        self.sync_presented_scroll_chrome_for_input();
         let modified_target = self.modified_press_target(x, y);
         let target = self.primary_target(x, y).filter(|&ti| {
             !(modified_target.is_none()

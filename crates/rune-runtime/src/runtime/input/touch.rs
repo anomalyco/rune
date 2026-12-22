@@ -391,15 +391,7 @@ impl RuntimeCore {
                     self.begin_touch_keyboard_dismiss(origin, horizontal, pan_id, self.pointer.touch.down_time);
                 }
                 TouchEffect::PanMove { scroll, along } => {
-                    let before_offset = self
-                        .paint
-                        .has_active_retained_layers()
-                        .then(|| self.scroll.scrolls.get(&scroll).map(|s| (s.x.offset, s.offset)))
-                        .flatten();
                     self.touch_scroll_move(scroll, along);
-                    if self.paint.has_active_retained_layers() {
-                        let _ = self.route_touch_scroll_to_retained_pose(scroll, before_offset);
-                    }
                 }
                 TouchEffect::EndScroll { scroll, velocity } => {
                     self.finish_touch_keyboard_dismiss(true);
@@ -492,7 +484,6 @@ impl RuntimeCore {
             self.pointer.clear_press_clicks(); let _ = self.disarm_space_for_pointer(None);
             let _ = self.pointer.press.take_first();
             self.host.titlebar.other_press();
-            self.sync_presented_scroll_chrome_for_input();
             let caught_vel = self.caught_finger_velocity(caught);
             (
                 Mode::Caught {

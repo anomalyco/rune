@@ -77,13 +77,6 @@ use crate::window::surface::{FrameDecision, LoopGate, PoseGate, TouchKind, decid
 ) -> FrameDecision {
     #[cfg(target_os = "macos")]
     let rt_native_materials = host.app.rt().paint.native_materials();
-    let (has_active_retained, has_busy_retained) = {
-        let rt = host.app.rt();
-        (
-            rt.has_active_retained_layers(),
-            rt.has_busy_retained_layers(),
-        )
-    };
     let (touch, first_frame_ready, live_resize, native_blocking) = match host.win.as_mut() {
         Some(l) => {
             let touch = l.loop_frame.take_touch();
@@ -130,21 +123,9 @@ use crate::window::surface::{FrameDecision, LoopGate, PoseGate, TouchKind, decid
         compositor_animating,
         compositor_draws_own,
         native_blocking,
-        has_active_retained,
-        has_busy_retained,
+        has_active_retained: false,
+        has_busy_retained: false,
     });
-    if has_active_retained && decision != FrameDecision::PoseOnly {
-        let wheel_only = touch == TouchKind::WheelOnly;
-        let other_input = touch == TouchKind::Other;
-        let runtime_pose = host.app.rt().can_pose_only_frame();
-        host.app.rt_mut().record_pose_gate_rejection(
-            wheel_only,
-            other_input,
-            runtime_pose,
-            live_resize || frame_moving,
-            compositor_draws_own,
-        );
-    }
     decision
 }
 

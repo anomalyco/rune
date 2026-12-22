@@ -60,7 +60,6 @@ impl RuntimeCore {
     /// it that scrolls an axis it asks for, clamped to its content. Axes the viewport doesn't
     /// scroll are left alone.
     #[doc(hidden)] pub fn scroll_to_offsets(&mut self, app: &mut dyn AppDriver, requests: Vec<ScrollRequest>) {
-        let commits_before = self.commit.commits;
         self.hydrate_virtual_prefixes_for_offsets(app, &requests);
         self.resolve_stale_virtuals_for_offsets(app, &requests);
         self.step_scroll(0.0);
@@ -69,7 +68,7 @@ impl RuntimeCore {
         let mut jumps = Vec::new();
         // Anchored jumps, placed again from the new layout once virtual rows land.
         let mut anchors = Vec::new();
-        let (mut any_hand, mut any_glide, mut hand_moved): (bool, bool, Vec<NodeId>) = (false, false, Vec::new());
+        let (mut any_hand, mut hand_moved): (bool, Vec<NodeId>) = (false, Vec::new());
         for r in requests {
             any_hand |= r.hand;
             if r.anchor != ScrollKeyAnchor::None {
@@ -146,7 +145,6 @@ impl RuntimeCore {
                 && let ScrollMode::Glide { to: GlideTo::Offset(y), direct: false, .. } = st.mode
                 && Some(y) == snap_y && y >= st.max
             {
-                any_glide = true;
                 continue;
             }
             let glide = r.glide.map(sanitize_glide_spring).filter(|_| animate);
@@ -193,14 +191,11 @@ impl RuntimeCore {
                     jumps.push((id, false, to, r.source, r.hand));
                 }
             }
-            any_glide |= started_glide;
             if r.hand && started_glide {
                 st.moved();
                 if !hand_moved.contains(&id) { hand_moved.push(id); }
             }
         }
-        let pose_vp = jumps.first().map(|j| j.0).filter(|&vp| anchors.is_empty() && !any_glide && jumps.iter().all(|&(id, h, ..)| !h && id == vp));
-        let prev_pose_y = pose_vp.and_then(|id| self.scroll.scrolls.get(&id).map(|st| st.offset));
         let jump_now = self.now_clock();
         self.scroll.apply_jumps(&self.tree.nodes, &self.tree.node_index, jump_now, &jumps, &mut hand_moved);
         // Landing mounts the virtual rows there, which measure and can move the end it clamped to.
@@ -241,15 +236,6 @@ impl RuntimeCore {
             for &(id, _, _, _, _) in &jumps {
                 crate::runtime::hooks::paint::snap_rigid(&mut self.paint, id);
             }
-        }
-        if let Some((id, moved, new_off)) = pose_vp.and_then(|id| {
-            let st = self.scroll.scrolls.get(&id)?;
-            Some((id, prev_pose_y.is_some_and(|y0| (st.offset - y0).abs() > 1e-6), rune_motion::Vec2::new(st.x.offset as f32, st.offset as f32)))
-        }) {
-            let clean = self.commit.commits == commits_before && !self.needs_commit() && !self.commit.relayout;
-            self.route_programmatic_scroll_to_retained_pose(id, new_off, moved, clean);
-        } else if any_glide || !jumps.is_empty() {
-            self.invalidate_pose_for_programmatic_scroll();
         }
         // Run after entering ScrollMode::Glide / XMotion::Glide so release_hover_hold sees
         // layout_moving() == true and releases hover through the glide, matching wheel_notch.

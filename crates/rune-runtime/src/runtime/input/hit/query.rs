@@ -321,10 +321,7 @@ impl RuntimeCore {
         if self.kbd.modal_scope.is_some() && self.modal_blocking_point(x, y).is_some() {
             return None;
         }
-        if !self.paint.has_active_retained_layers() {
-            return self.find_packed_flags_hit_at(x, y, HIT_LIVE_ALLOWED | HIT_HOVER_BELOW, HIT_LIVE_ALLOWED);
-        }
-        self.top_hit_where(x, y, |i| !self.tree.node(i).focus.hover_below)
+        self.find_packed_flags_hit_at(x, y, HIT_LIVE_ALLOWED | HIT_HOVER_BELOW, HIT_LIVE_ALLOWED)
     }
 
     /// Fast packed-hit query matching `(entry.flags & mask) == want` with zero `NodeIndex` or
@@ -355,30 +352,23 @@ impl RuntimeCore {
     /// occlusion; used internally by modal point queries).
     #[inline]
     fn top_hit_where(&self, x: f32, y: f32, accept: impl Fn(usize) -> bool) -> Option<usize> {
-        if !self.paint.has_active_retained_layers() {
-            let check_exit = !self.scene.exiting().is_empty();
-            let check_modal = self.kbd.modal_scope.is_some();
-            return self.find_packed_hit_at(x, y, |e, qx, qy| {
-                if (e.flags & HIT_LIVE_ALLOWED) == 0
-                    || e.node_idx == u32::MAX
-                    || !self.hit_entry_contains(e, qx, qy)
-                {
-                    return None;
-                }
-                let i = e.node_idx as usize;
-                if check_exit && self.subtree_exiting(i) {
-                    return None;
-                }
-                if check_modal && !self.kbd.modal_member(i) {
-                    return None;
-                }
-                accept(i).then_some(i)
-            });
-        }
-        self.find_hit_at(x, y, |id, r| {
-            if !self.hit_contains(id, r, x, y) { return None; }
-            let i = *self.tree.node_index.get(&id)?;
-            (!self.subtree_exiting(i) && self.allowed(i) && accept(i)).then_some(i)
+        let check_exit = !self.scene.exiting().is_empty();
+        let check_modal = self.kbd.modal_scope.is_some();
+        self.find_packed_hit_at(x, y, |e, qx, qy| {
+            if (e.flags & HIT_LIVE_ALLOWED) == 0
+                || e.node_idx == u32::MAX
+                || !self.hit_entry_contains(e, qx, qy)
+            {
+                return None;
+            }
+            let i = e.node_idx as usize;
+            if check_exit && self.subtree_exiting(i) {
+                return None;
+            }
+            if check_modal && !self.kbd.modal_member(i) {
+                return None;
+            }
+            accept(i).then_some(i)
         })
     }
 
@@ -452,14 +442,7 @@ impl RuntimeCore {
 
     #[inline]
     fn top_target_unblocked(&self, x: f32, y: f32) -> Option<usize> {
-        if !self.paint.has_active_retained_layers() {
-            return self.find_packed_primary_hit_at(x, y, false);
-        }
-        self.find_hit_at(x, y, |id, r| {
-            if !self.hit_contains(id, r, x, y) { return None; }
-            let i = *self.tree.node_index.get(&id)?;
-            self.is_primary_target_at(i, x, y).then_some(i)
-        })
+        self.find_packed_primary_hit_at(x, y, false)
     }
 
     /// The topmost element under (x, y) that takes primary input, selectable text included.
@@ -484,7 +467,7 @@ impl RuntimeCore {
         let shared_ancestor = |a: usize| primary.is_some_and(|p| self.node_holds(a, p));
         let mut hit_target = primary;
         let mut base_hit: Option<usize> = None;
-        if !self.paint.has_active_retained_layers() {
+        {
             let check_exit = !self.scene.exiting().is_empty();
             let check_modal = self.kbd.modal_scope.is_some();
             self.for_each_packed_hit_rev_at(x, y, |e, qx, qy| {
@@ -510,25 +493,6 @@ impl RuntimeCore {
                         || std::iter::successors(self.tree.node(i).parent(), |&k| self.tree.node(k).parent())
                             .take_while(|&k| !shared_ancestor(k))
                             .any(|k| self.explicit_cursor(k).is_some()))
-                {
-                    hit_target = Some(i);
-                    return ControlFlow::Break(());
-                }
-                base_hit = Some(i);
-                ControlFlow::Continue(())
-            });
-        } else {
-            self.for_each_hit_rev_at(x, y, |id, r| {
-                if !self.hit_contains(id, r, x, y) { return ControlFlow::Continue(()); }
-                let Some(&i) = self.tree.node_index.get(&id) else { return ControlFlow::Continue(()); };
-                if self.subtree_exiting(i) || !self.allowed(i) { return ControlFlow::Continue(()); }
-                if Some(i) == primary {
-                    hit_target = primary;
-                    return ControlFlow::Break(());
-                }
-                if std::iter::successors(Some(i), |&k| self.tree.node(k).parent())
-                    .take_while(|&k| !shared_ancestor(k))
-                    .any(|k| self.explicit_cursor(k).is_some())
                 {
                     hit_target = Some(i);
                     return ControlFlow::Break(());
@@ -739,14 +703,8 @@ impl RuntimeCore {
         let top = top?;
         let i = if !self.tree.node(top).focus.hover_below && self.is_primary_target_at(top, x, y) {
             top
-        } else if !self.paint.has_active_retained_layers() {
-            self.find_packed_primary_hit_at(x, y, true)?
         } else {
-            self.find_hit_at(x, y, |id, r| {
-                if !self.hit_contains(id, r, x, y) { return None; }
-                let i = *self.tree.node_index.get(&id)?;
-                (!self.tree.node(i).focus.hover_below && self.is_primary_target_at(i, x, y)).then_some(i)
-            })?
+            self.find_packed_primary_hit_at(x, y, true)?
         };
         let h = self.resolve_selectable_target(i, x, y);
         (self.node_holds(h, top) || self.node_holds(top, h)).then_some(h)

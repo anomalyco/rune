@@ -335,14 +335,9 @@ impl RuntimeCore {
     }
 
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
-    fn finish_web_wheel_phase(&mut self, ev: WheelEvent, claimed: bool) {
+    fn finish_web_wheel_phase(&mut self, ev: WheelEvent, _claimed: bool) {
         if ev.phase == GesturePhase::Ended {
             if ev.cancelled {
-                if claimed && self.paint.has_active_retained_layers() {
-                    self.note_wheel_rejected_for_pose(
-                        crate::present::PoseRejectReason::WheelHandlerOrModifier,
-                    );
-                }
                 self.wheel_cancelled();
             } else {
                 self.wheel_ended();

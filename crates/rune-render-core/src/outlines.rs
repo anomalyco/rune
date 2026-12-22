@@ -433,7 +433,6 @@ impl Renderer {
             let bind = Self::image_bind_group_mip(device, &self.bind_layout, &self.globals, &self.spatial_buf, outlines, &self.atlas, texture, &self.image_sampler, None, mip);
             if let Some(slot) = &mut self.images[page] { slot.1 = bind; }
         }
-        self.disarm_pose();
         self.rebind_layers(device);
         if self.uber.outlines().is_some()
             && let Some(h) = windfoil_hooks()

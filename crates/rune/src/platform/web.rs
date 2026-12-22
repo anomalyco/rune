@@ -38,7 +38,6 @@ mod panic_hook;
 mod pipelines;
 pub(crate) mod platform;
 mod pointer_telemetry;
-mod present;
 mod readback;
 mod ready;
 mod recovery;
@@ -571,6 +570,15 @@ impl Running {
         self.teardown_handles(mark_invisible);
     }
 
+    /// Earliest pending wake deadline in seconds since `rt.wall_start`, merging runtime timers
+    /// and in-canvas subwindows.
+    pub(in crate::platform::web) fn merged_wake_deadline(&self) -> Option<f64> {
+        [self.app.rt().wake_deadline(), self.in_canvas.earliest_deadline()]
+            .into_iter()
+            .flatten()
+            .min_by(f64::total_cmp)
+    }
+
     /// Fatal panic teardown: detaches native views, presenter, subwindows, and all DOM listener
     /// guards without invoking `App::on_quit`, then destroys any owned GPU device.
     fn panic_teardown(self) {
@@ -582,7 +590,6 @@ impl Running {
         self.quit_consent.reset();
         self.clear_gpu_residency(None);
         self.native_views.detach_all();
-        self.shutdown_retained_present();
         self.in_canvas.shutdown();
         if mark_invisible {
             self.shared.set_visible(false);

@@ -79,7 +79,7 @@ pub const fn ambient_draw_keeps_rest(
     gesture_active: bool,
     trace_frames: bool,
 ) -> (bool, bool) {
-    let moving = animating || window_moving || rt.retained_present_animating();
+    let moving = animating || window_moving;
     let idle = Presented::runtime_idle(rt, moving, next_tick);
     (idle, !idle || gesture_active || trace_frames)
 }
@@ -144,15 +144,7 @@ impl WindowFrame<'_> {
             #[cfg(target_os = "windows")]
             self.host
                 .on_resize_sync_event(crate::window::win32::resize_sync::Event::DeviceLost);
-            if let Some(fid) = self.state.encoded_present_frame_id.take() {
-                self.host.retire_failed_retained_frame(
-                    fid,
-                    self.state.frame_decision == crate::window::surface::FrameDecision::PoseOnly,
-                    crate::present::PoseRejectReason::SurfaceOrDeviceLost,
-                );
-            }
             self.host.reset_frame_presented();
-            self.host.note_retained_present_device_lost();
             self.host.cancel_window_after_presented();
             let outcome = if let Some(l) = self.host.win.as_mut() {
                 #[cfg(target_os = "windows")]
@@ -250,7 +242,7 @@ impl WindowFrame<'_> {
         };
         self.host.frame_reports.set_cache_counts(cache);
         let (exec_path, paint_passes) = resolve_stepped_exec_telemetry(
-            self.state.pose_plan.is_some(),
+            false,
             is_pose_arm,
             self.state.ran_loop_step,
             self.host.app.rt(),
@@ -271,8 +263,7 @@ impl WindowFrame<'_> {
                 .map(gpu_telemetry::WindowGpuTelemetry::damage_snapshot),
             pacing_snap,
         );
-        let present_tx = self.host.retained_present_translation(self.state.encoded_present_frame_id);
-        self.host.frame_reports.set_present_meta(self.state.encoded_present_frame_id, self.state.drawable, present_tx);
+        self.host.frame_reports.set_present_meta(None, self.state.drawable, None);
         let report_started = self.state.report_started.unwrap_or(now);
         let frame_seq = self.host.frame_reports.drawn_with_present(
             self.state.encoded,
@@ -294,12 +285,6 @@ impl WindowFrame<'_> {
         }
         self.host.app.inspect_frame();
         let drawable = self.state.drawable;
-        self.host.note_retained_frame_encoded_id(
-            self.state.encoded_present_frame_id.take(),
-            frame_seq,
-            drawable,
-            info.presents_at,
-        );
         #[cfg(all(
             unix,
             not(target_os = "macos"),
@@ -397,8 +382,7 @@ impl WindowFrame<'_> {
             let _ = (frame_seq, drawable_seq);
         }
         #[cfg(target_os = "macos")]
-        if (self.host.after_presented.has_pending_drawable()
-            || self.host.app.rt().has_pending_present_confirmations())
+        if self.host.after_presented.has_pending_drawable()
             && !self.host.frame_presented.has_pending()
         {
             self.host.drain_macos_after_presented_only();
@@ -406,7 +390,6 @@ impl WindowFrame<'_> {
         #[cfg(target_os = "windows")]
         if self.host.frame_presented.has_pending()
             || self.host.after_presented.has_pending_drawable()
-            || self.host.app.rt().has_pending_present_confirmations()
         {
             self.host.poll_dxgi_present();
         }
@@ -421,7 +404,6 @@ impl WindowFrame<'_> {
                 .host
                 .after_presented
                 .has_in_flight_wayland_presentation()
-            || self.host.app.rt().has_pending_present_confirmations()
         {
             self.host.poll_wayland_present();
         }
@@ -454,7 +436,7 @@ impl WindowFrame<'_> {
             async_pending,
             trace_frames,
             surface.swap,
-            self.state.pose_plan.is_none(),
+            true,
         );
         #[cfg(feature = "native-surface")]
         let surfaces_advanced = Presented::surface_revisions_advanced(
@@ -465,7 +447,7 @@ impl WindowFrame<'_> {
         let surfaces_advanced = false;
         let moving = info.animating
             || super::super::opacity::window_motion_keeps_pacing(self.state.hidden, window_moving, opacity_pending)
-            || self.host.app.rt().retained_present_animating() || surfaces_advanced;
+            || surfaces_advanced;
         self.host.idle = Presented::settle_with_policy(
             &mut l.presented, self.host.app.rt(), &l.config, surface, moving, next_tick,
             rests && !surfaces_advanced, self.host.app.compositor_draws_own(), record_moving,
@@ -502,7 +484,7 @@ impl WindowFrame<'_> {
             let ext = frame_moving || surfaces_advanced
                 || (info.animating && !info.runtime_animating) || self.host.app.compositor_animating();
             let geometry_moving = info.animating || frame_moving || frame_pending
-                || self.host.app.rt().retained_present_animating() || surfaces_advanced;
+                || surfaces_advanced;
             let scroll_active = scroll_promotes_drawables(self.host.app.rt(), self.host.app.rt().input_gesture_active() || gesture_active);
             let active = frame_promotes_drawables_for_geometry(self.host.app.rt(), geometry_moving, trace_frames, ext, next_tick);
             self.settle_drawable_count(active, scroll_active);
@@ -536,8 +518,6 @@ impl WindowFrame<'_> {
             self.host.latch_post_frame_requests(frame_time);
         }
         self.host.apply_post_frame_cold_trim();
-        #[cfg(target_os = "macos")]
-        self.host.maybe_grant_metal_pose_lease(self.state.corners, self.state.transactional, self.state.live_resize);
     }
 
     fn is_ambient_only_draw(
@@ -549,8 +529,7 @@ impl WindowFrame<'_> {
         trace_frames: bool,
         gesture_active: bool,
     ) -> bool {
-        if self.state.pose_plan.is_some()
-            || self.resizing
+        if self.resizing
             || self.state.live_resize
             || self.state.urgent_admitted
             || window_moving
@@ -578,7 +557,6 @@ impl WindowFrame<'_> {
             rt.anim_sources(),
             has_paced_ambient,
         ) && !rt.scene.store().running()
-            && !rt.retained_present_animating()
             && !rt.scrolling()
             && !rt.has_active_scroll_coast()
             && !rt.wheel_gesture_active()

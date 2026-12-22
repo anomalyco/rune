@@ -129,9 +129,6 @@ impl RuntimeCore {
         if self.host.sync_blur_allowed() {
             hooks::paint::invalidate_keep_and_idle(&mut self.paint, true);
             self.paint.repaint_pending = true;
-            self.invalidate_armed_pose_from_host(
-                crate::present::PoseRejectReason::CompositorOrEffectPass,
-            );
             if self.blur_allowed_read() {
                 self.commit.dirty = true;
             }

@@ -275,9 +275,7 @@ impl Host {
         let mut discarded_after_presented = Vec::new();
         self.after_presented.on_surface_replaced(&mut discarded_after_presented);
         #[cfg(target_os = "macos")]
-        if !self.app.rt().has_pending_present_confirmations()
-            && let Some(log) = w.native.present_log.as_ref()
-        {
+        if let Some(log) = w.native.present_log.as_ref() {
             log.clear_callbacks();
         }
         #[cfg(target_os = "windows")]
@@ -497,9 +495,6 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease_for_drop();
-        self.shutdown_retained_present();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.flush_wayland_external_links(None);
         self.notify_window_released();

@@ -240,11 +240,6 @@ impl RuntimeCore {
 
     #[inline(never)]
     fn find_hit_index_at_dyn(&self, x: f32, y: f32, visit: BaseHitIndexPred<'_>) -> bool {
-        if self.paint.has_active_retained_layers() {
-            return self
-                .find_hit_with_presented(x, y, |k, id, r| visit(k, id, r).then_some(()))
-                .is_some();
-        }
         self.find_base_hit_index_at_dyn(x, y, visit)
     }
 
@@ -274,10 +269,6 @@ impl RuntimeCore {
 
     #[inline(never)]
     fn for_each_hit_at_dyn(&self, x: f32, y: f32, visit: HitVisit<'_>) {
-        if self.paint.has_active_retained_layers() {
-            self.for_each_hit_with_presented(x, y, visit);
-            return;
-        }
         self.for_each_base_hit_at_dyn(x, y, visit);
     }
 
@@ -294,11 +285,6 @@ impl RuntimeCore {
 
     #[inline(never)]
     fn find_wheel_hit_at_dyn(&self, x: f32, y: f32, visit: HitPred<'_>) -> bool {
-        if self.paint.has_active_retained_layers() {
-            return self
-                .find_wheel_hit_with_presented(x, y, |id, r| visit(id, r).then_some(()))
-                .is_some();
-        }
         self.find_rev_in_grid(GridKind::Wheel, &self.hit.wheel_hits, x, y, |&e| e, |_, &(id, r)| visit(id, r))
     }
 
@@ -320,9 +306,6 @@ impl RuntimeCore {
         y: f32,
         contains: HelpPred<'_>,
     ) -> Option<(NodeId, usize, Option<usize>)> {
-        if self.paint.has_active_retained_layers() {
-            return self.top_help_with_presented(x, y, contains);
-        }
         let mut out = None;
         self.find_rev_in_grid(
             GridKind::Help,
@@ -464,7 +447,6 @@ impl RuntimeCore {
                 self.for_each_drop_hit_rev_at(x, y, push);
             }
             (true, true) => {
-                if self.paint.has_active_retained_layers() { self.collect_hits_both_with_presented(x, y, resolve, out); return; }
                 let spatial_on = self.paint.spatial.is_active();
                 let use_h = !(spatial_on && !self.hit.spatial_runs.is_empty())
                     && self.should_use_grid(self.hit.hits.len(), x, y);

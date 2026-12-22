@@ -392,7 +392,7 @@ impl Renderer {
         queue: &rune_gpu::Queue,
         atlas: &mut dyn GlyphAtlas,
         retain_cpu: bool,
-        arming_pose: bool,
+        _arming_pose: bool,
         allow_lcd_frame: bool,
     ) -> PreparePreamble {
         use std::sync::atomic::Ordering;
@@ -400,9 +400,6 @@ impl Renderer {
 
         self.uploads.bump_prepare_seq();
         let retain_cpu = retain_cpu || self.uploads.retain_cpu_for_handover;
-        if !arming_pose {
-            self.disarm_pose();
-        }
         // The pinned pipelines (`variant::start_pinned`): asked for at the first prepare, taken once their thread has them.
         if self.pinned.is_none() && !self.pinned_building.is_building() {
             self.start_pinned(device);

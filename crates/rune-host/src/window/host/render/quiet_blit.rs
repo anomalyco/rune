@@ -95,7 +95,6 @@ impl EmptyDamageBlitGate {
         && !is_compositor_active(app)
         && !gpu.is_lost()
         && (rt.has_pending_after_presented() || has_in_flight_after_presented)
-        && !rt.wants_pending_pose_arm()
         && !rt.has_pending_input()
         && !rt.keys_queued()
         && !rt.drag_ends_pending()

@@ -60,11 +60,6 @@ impl Host {
             }
             return;
         }
-        #[cfg(target_os = "macos")]
-        {
-            self.sync_metal_surface_host_occluded(true);
-            self.revoke_metal_pose_lease();
-        }
         self.reset_frame_hold();
         self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
         if let Some(w) = &mut self.win {
@@ -175,8 +170,6 @@ impl Host {
     /// Tears down a native window that the OS or window manager already destroyed
     /// (`WindowEvent::Destroyed`) without invoking live native handle calls against a dead XID/HWND.
     #[doc(hidden)] pub fn destroyed(&mut self, event_loop: &ActiveEventLoop) {
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease_for_drop();
         if self.life.finished() {
             return;
         }
@@ -243,7 +236,6 @@ impl Host {
         self.settle_trace_presents();
         self.reset_frame_presented();
         self.cancel_window_after_presented();
-        self.shutdown_retained_present();
         if crate::compose::offscreen_dialogs_suppressed() {
             self.app.driver(|rt, app| { rt.refuse_offscreen_requests(app, false); });
         }
@@ -433,11 +425,6 @@ impl Host {
     }
 
     fn hide_window(&mut self, event_loop: &ActiveEventLoop, already_hidden: bool) {
-        #[cfg(target_os = "macos")]
-        {
-            self.sync_metal_surface_host_occluded(true);
-            self.revoke_metal_pose_lease();
-        }
         if !already_hidden {
             self.record_live_window_state();
         }

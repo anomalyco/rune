@@ -36,7 +36,6 @@ use crate::windows::WindowOptions;
 #[doc(hidden)] pub mod lifecycle;
 #[doc(hidden)] pub mod minimized_gpu;
 #[doc(hidden)] pub mod opacity;
-#[doc(hidden)] pub mod present;
 #[doc(hidden)] pub mod render;
 #[doc(hidden)] pub mod shared;
 #[doc(hidden)] pub mod shell_requests;
@@ -125,9 +124,6 @@ use init::{HostInit, HostWaker};
     #[doc(hidden)] pub gpu_telemetry: Option<Box<draw::gpu_telemetry::WindowGpuTelemetry>>,
     #[doc(hidden)] pub frame_presented: crate::frame::presented::FramePresentReports,
     #[doc(hidden)] pub after_presented: crate::frame::after_presented::AfterPresentedTracker,
-    /// Exclusive revocable off-UI-thread Metal `PoseOnly` lease (dropped strictly before `app`, `win`, `gpu`).
-    #[cfg(target_os = "macos")]
-    #[doc(hidden)] pub metal_pose_lease: Option<present::lease::ActiveMetalPoseLease>,
     #[doc(hidden)] pub wake: Waker,
     #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
     #[doc(hidden)] pub pacing_config: PacingConfig,

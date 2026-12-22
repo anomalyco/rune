@@ -171,7 +171,6 @@ impl LayersRestFxExt for crate::Renderer {
     /// Drops pooled layer targets, blur pyramids, and format-dependent effect pipelines after a
     /// surface-format or `srgb_blend` switch changed `self.layer_format()` from `old_layer_fmt`.
     fn invalidate_layer_format(&mut self, old_layer_fmt: rune_gpu::TextureFormat) {
-        self.disarm_pose();
         self.layers.core_composites.clear();
         self.layers.scaled_pad = None;
         if let Some(h) = super::hooks::get() {
@@ -486,7 +485,6 @@ impl LayersRestFxExt for crate::Renderer {
         }
         self.trim_scaled_pad_scratch();
         self.shrink_idle_text_textures();
-        self.disarm_pose();
         self.uploads.trim_oversized();
         #[cfg(not(target_arch = "wasm32"))]
         let startup_settled = self.pinned.is_some()
@@ -727,7 +725,6 @@ impl LayersRestPrivFxExt for crate::Renderer {
         if !all {
             self.uploads.trim_oversized();
         }
-        self.disarm_pose();
         self.trim_unused_surfaces();
         #[cfg(not(target_arch = "wasm32"))]
         self.reap_lcd_workers();

@@ -477,8 +477,6 @@ mod motion_tests;
 #[cfg(test)]
 mod pitch_tests;
 #[cfg(test)]
-mod pose_chrome_tests;
-#[cfg(test)]
 mod style_tests;
 #[cfg(test)]
 mod tests;

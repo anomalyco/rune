@@ -144,7 +144,6 @@ impl Browser {
                 side.gpu.device.destroy();
                 drop(side);
                 r.mark_gpu_device_lost(Some(lost_epoch));
-                r.note_retained_present_device_lost();
                 r.app.release_compositor_gpu();
                 r.in_canvas.release_gpu(None);
                 let rt = r.app.rt_mut();
@@ -338,7 +337,6 @@ impl Browser {
         let window = self.window.clone();
         if let Some(r) = &mut *self.running.borrow_mut() {
             r.last_presented = None;
-            r.shutdown_retained_present();
             let lost_epoch = r.draw.gpu().map(|s| s.gpu.device_key().as_u64());
             let destroy_device = destroy_shared_device || r.owns_gpu_device;
             r.draw.enter_terminal_failed(destroy_device);

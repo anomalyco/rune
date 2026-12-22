@@ -709,8 +709,8 @@ impl RuntimeCore {
         horizontal: bool,
         before: f64,
         offset_delta: f64,
-        new_offset: rune_motion::Vec2,
-        residual: rune_motion::Vec2,
+        _new_offset: rune_motion::Vec2,
+        _residual: rune_motion::Vec2,
         moved: bool,
         interrupted: bool,
         stretched: bool,
@@ -748,15 +748,6 @@ impl RuntimeCore {
         }
         if moved {
             self.scroll_cancels_press(id);
-        }
-        if self.paint.has_active_retained_layers() {
-            if !stretched && !bounced {
-                let _ = self.route_wheel_to_retained_pose(id, new_offset, residual, moved);
-            } else {
-                self.note_wheel_rejected_for_pose(crate::present::PoseRejectReason::OutsidePaintedCoverage);
-            }
-        } else if moved && !stretched && !bounced && self.paint.has_presenter() {
-            self.request_lazy_pose_arm_for_passthrough_wheel(id);
         }
     }
 }

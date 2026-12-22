@@ -189,7 +189,6 @@ impl Host {
             self.app.set_live_visible(false);
             #[cfg(target_os = "macos")]
             {
-                self.sync_metal_surface_host_occluded(true);
                 self.shrink_macos_unseen_drawable();
             }
         }
@@ -231,8 +230,6 @@ impl Host {
     /// would have run runs without drawing (`covered_step`). It isn't live: a minimize X11
     /// reports with no event lands here first, and the frame that next draws settles.
     #[doc(hidden)] pub fn covered_frame(&mut self) {
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease();
         self.reset_frame_hold();
         let Some(l) = self.win.as_mut() else { return };
         l.timer_frame.no_longer_quiet();

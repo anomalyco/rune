@@ -12,7 +12,6 @@ use super::*;
     encoded: &mut Option<Instant>,
     drawable: &mut Option<u64>,
     present_returned: &mut Option<Instant>,
-    encoded_present_frame_id_out: &mut Option<crate::present::FrameId>,
     #[cfg(target_os = "macos")] transactional: bool,
     info: &StepInfo,
 ) -> Instant {
@@ -41,22 +40,12 @@ use super::*;
         whole_why,
         present_rect,
         mut capture,
-        encoded_present_frame_id,
-        pose_only,
         ..
     } = prepared;
     if host.poll_device_for_terminal_loss()
         || host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost())
     {
         crate::window::host::draw::gpu_telemetry::on_gpu_submit_aborted(host);
-        if let Some(fid) = encoded_present_frame_id {
-            host.retire_failed_retained_frame(
-                fid,
-                pose_only,
-                crate::present::PoseRejectReason::SurfaceOrDeviceLost,
-            );
-        }
-        *encoded_present_frame_id_out = None;
         if let Some(batch) = capture.take() {
             batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| {
                 host.frame_capture.send(id, res)
@@ -109,14 +98,6 @@ use super::*;
     let terminal_lost = host.poll_device_for_terminal_loss();
     let gpu_lost = host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost());
     if !crate::render::loss_latch::should_present_after_submit(gpu_lost, terminal_lost) {
-        if let Some(fid) = encoded_present_frame_id {
-            host.retire_failed_retained_frame(
-                fid,
-                pose_only,
-                crate::present::PoseRejectReason::SurfaceOrDeviceLost,
-            );
-        }
-        *encoded_present_frame_id_out = None;
         if let Some(batch) = capture.take() {
             batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| {
                 host.frame_capture.send(id, res)
@@ -157,7 +138,6 @@ use super::*;
         if drawable.is_none() && l.native.present.is_some() {
             let late_after = shown_frame
                 && (rt.has_pending_after_presented()
-                    || rt.wants_present_feedback()
                     || host.after_presented.has_pending_drawable());
             let late_obs = host.frame_reports.obs_fast_path_target().is_some();
             if (late_after || late_obs || host.frame_presented.wanted())
@@ -268,8 +248,7 @@ use super::*;
     if host.wayland
         && (host.frame_presented.wanted()
             || host.app.rt().has_pending_after_presented()
-            || host.after_presented.has_pending_wayland_presentation()
-            || host.app.rt().wants_present_feedback())
+            || host.after_presented.has_pending_wayland_presentation())
     {
         if l.native.wayland_present.is_none() && !l.native.wayland_present_probed {
             l.native.wayland_present_probed = true;
@@ -330,8 +309,7 @@ use super::*;
     }
     #[cfg(target_os = "windows")]
     let want_dxgi_feedback = host.frame_presented.wanted()
-        || host.app.rt().has_pending_after_presented()
-        || host.app.rt().wants_present_feedback();
+        || host.app.rt().has_pending_after_presented();
     #[cfg(target_os = "windows")]
     if l.surface.as_ref().is_some_and(rune_gpu::Surface::take_present_count_untracked) {
         l.native.dxgi_present.note_untracked_present();
@@ -530,22 +508,9 @@ use super::*;
     // any synchronous wait above; a lost frame must keep `surface_retries` moving toward GiveUp.
     let present_ok =
         finalize_present_retries(gpu.is_lost() || !l.surface_ok, &mut l.surface_retries);
-    if present_ok {
-        if pose_only && let Some(fid) = encoded_present_frame_id {
-            host.note_retained_pose_submit_succeeded(fid);
-        }
-        *encoded_present_frame_id_out = encoded_present_frame_id;
-    } else {
+    if !present_ok {
         l.window.cancel_present_notify();
         if !host.terminal_loss.is_terminal() && l.surface_retries.loss_retry(crate::time::now(), crate::render::Gpu::env_fallback_policy(), crate::gpu::fallback::software_fallback_available()).is_some() { l.window.request_redraw(); }
-        if let Some(fid) = encoded_present_frame_id {
-            host.retire_failed_retained_frame(
-                fid,
-                pose_only,
-                crate::present::PoseRejectReason::SurfaceOrDeviceLost,
-            );
-        }
-        *encoded_present_frame_id_out = None;
     }
     #[cfg(target_os = "windows")]
     if let Some(reason) = terminal_commit_error {

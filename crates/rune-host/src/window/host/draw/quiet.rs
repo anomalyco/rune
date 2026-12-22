@@ -426,7 +426,6 @@ impl WindowFrame<'_> {
             && !self.host.app.compositor_animating()
             && !self.host.app.compositor_draws_own()
             && !rt.paint.has_compositor_markers()
-            && !rt.has_uncomposited_retained_frame()
             && renderer.srgb_blend() == rt.srgb_blend()
             && !(self.host.wide_color_depth != rt.wide_color_depth()
                 && crate::window::is_wide_color_config(&l.config))
@@ -485,7 +484,7 @@ impl WindowFrame<'_> {
         let (action, settled_idle) = settle_unchanged_core_with_hold(
             &mut l.presented, &mut self.host.idle, self.host.app.rt(), info.animating,
             window_moving, next_tick, gesture_active, unphased_hold, trace_frames,
-            self.state.hidden, async_pending, surface_swap, self.state.pose_plan.is_none(), composed, quiet_tick,
+            self.state.hidden, async_pending, surface_swap, true, composed, quiet_tick,
         );
         let pacing_moving = match action {
             UnchangedPacing::KeepActive {
@@ -536,7 +535,7 @@ impl WindowFrame<'_> {
         if let Some(pacing_code) = pacing_code {
             stamp_unchanged_report(
                 &mut self.host.frame_reports,
-                self.state.pose_plan.is_some(),
+                false,
                 self.state.ran_loop_step,
                 self.host.app.rt(),
                 pacing_code,

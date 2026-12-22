@@ -129,10 +129,6 @@ impl Host {
     }
 
     fn on_cursor_moved_inner(&mut self, position: winit::dpi::PhysicalPosition<f64>, verified_mouse: bool) {
-        #[cfg(target_os = "macos")]
-        if self.has_metal_pose_lease_or_undrained() || self.app.rt().has_pending_present_confirmations() {
-            self.drain_frame_presented();
-        }
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
@@ -220,10 +216,6 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn on_touch(&mut self, touch: winit::event::Touch, event_loop: &ActiveEventLoop) {
-        #[cfg(target_os = "macos")]
-        if self.has_metal_pose_lease_or_undrained() || self.app.rt().has_pending_present_confirmations() {
-            self.drain_frame_presented();
-        }
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
@@ -300,10 +292,6 @@ impl Host {
     }
 
     fn dispatch_mouse_button(&mut self, state: ElementState, button: MouseButton, event_loop: &ActiveEventLoop) {
-        #[cfg(target_os = "macos")]
-        if self.has_metal_pose_lease_or_undrained() || self.app.rt().has_pending_present_confirmations() {
-            self.drain_frame_presented();
-        }
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
         drain_wayland_serial(self.wayland, &l.window);

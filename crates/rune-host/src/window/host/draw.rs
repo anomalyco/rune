@@ -86,8 +86,6 @@ impl Host {
     fn draw_with(&mut self, resizing: bool, from_display_tick: bool) {
         let Some(guard) = frame::DrawGuard::enter(self) else { return };
         #[cfg(target_os = "macos")]
-        guard.host.revoke_metal_pose_lease();
-        #[cfg(target_os = "macos")]
         rune_objc::autoreleasepool(|| guard.host.draw_inner(resizing, from_display_tick));
         #[cfg(not(target_os = "macos"))]
         guard.host.draw_inner(resizing, from_display_tick);
@@ -199,8 +197,6 @@ impl Host {
     #[cfg(target_os = "macos")]
     timeout_cause: Option<TimeoutCause>,
     frame_decision: crate::window::surface::FrameDecision,
-    #[doc(hidden)] pub pose_plan: Option<crate::present::PosePlan>,
-    encoded_present_frame_id: Option<crate::present::FrameId>,
     #[doc(hidden)] pub quiet_tick: QuietTick,
     ran_loop_step: bool,
     looped: Option<Vec<u32>>,
@@ -555,12 +551,8 @@ impl WindowFrame<'_> {
     fn prepare_macos_acquire(&mut self) -> bool {
         let may_restore = self.host.life.shown() && self.host.life.uncovered() || self.host.launcher();
         let rt = self.host.app.rt();
-        let want_after = !self.state.hidden
-            && (rt.has_pending_after_presented() || rt.wants_present_feedback());
-        let keep_after = want_after
-            || self.host.after_presented.has_pending_drawable()
-            || rt.has_pending_present_confirmations()
-            || self.host.has_metal_pose_lease_or_undrained();
+        let want_after = !self.state.hidden && rt.has_pending_after_presented();
+        let keep_after = want_after || self.host.after_presented.has_pending_drawable();
         let obs_on = self.host.frame_reports.obs_fast_path_target().is_some();
         if let Some(l) = self.host.win.as_mut() {
             if may_restore {

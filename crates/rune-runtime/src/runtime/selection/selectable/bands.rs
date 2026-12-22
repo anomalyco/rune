@@ -149,7 +149,6 @@ impl RuntimeCore {
     fn group_band_stamp(&self, g: usize, group_id: crate::NodeId) -> Option<GroupBandStamp> {
         if !self.tree.built
             || self.paint.inh_scratch.len() != self.tree.nodes.len()
-            || self.paint.has_active_retained_layers()
             || self.kbd.modal_scope.is_some()
             || self.scene.store().active_len() != 0
             || self.scene.has_pending_present()

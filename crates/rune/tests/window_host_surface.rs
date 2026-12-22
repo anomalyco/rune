@@ -100,8 +100,6 @@ pub mod compose {
         #[allow(unused_imports)]
         use crate::present::PoseRejectReason;
         #[allow(unused_imports)]
-        use crate::render::pose::{PoseArmInput, StagedPoseOp};
-        #[allow(unused_imports)]
         use crate::render::{Instance, LAYER_SCROLL_FADE_BLUR_PARAM, Renderer};
         #[allow(unused_imports)]
         use crate::runtime::{PreparedUiConsume, RuntimeCore};
