@@ -18,6 +18,7 @@ use std::thread::JoinHandle;
 
 use super::*;
 
+#[cfg(any(feature = "uber-shaders", test))]
 pub(crate) mod warp_spatial;
 
 /// Owned state of an in-flight native `rune-subpixel-shader` worker thread.
@@ -236,7 +237,7 @@ impl Lcd {
         }
     }
 
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(all(target_os = "windows", feature = "uber-shaders"), test))]
     #[inline]
     pub(crate) const fn warp_avoid_spatial_uber(&self) -> bool {
         matches!(self, Self::Built { warp_avoid_spatial_uber: true, .. })
@@ -563,14 +564,14 @@ impl Renderer {
     /// `uber.fs-dual`) whenever active spatial nodes or nonzero instance `spatial_id`s are present.
     #[inline]
     pub(crate) fn avoid_warp_uber_for_spatial(&self) -> bool {
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
         {
             (self.pinned_building.warp.is_dx12_warp
                 && self.is_software_adapter
                 && self.uber.outlines().is_some())
                 || self.lcd.warp_avoid_spatial_uber()
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "windows", any(feature = "uber-shaders", test))))]
         {
             false
         }
@@ -580,13 +581,13 @@ impl Renderer {
     /// `spatial_id`s on Windows DX12 WARP.
     #[inline]
     pub(crate) fn warp_frame_has_spatial(&self) -> bool {
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
         {
             !self.pinned_building.warp.flattened_current_frame
                 && (self.uploads.has_active_spatial_nodes()
                     || self.pinned_building.warp.has_nonzero_spatial_ids)
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "windows", any(feature = "uber-shaders", test))))]
         {
             false
         }

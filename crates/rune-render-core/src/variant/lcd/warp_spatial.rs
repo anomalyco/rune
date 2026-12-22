@@ -438,7 +438,6 @@ impl crate::Renderer {
     /// Prepares Windows DX12 WARP spatial-node protection for a `prepare_chunks` frame.
     /// Returns `true` when the caller should fall back to `prepare_chunks_fallback` (flat
     /// CPU-flattening to `spatial_id = 0`).
-    #[cfg(any(feature = "uber-shaders", test))]
     pub(crate) fn prepare_warp_spatial_chunks_needs_flatten(
         &mut self,
         device: &rune_gpu::Device,

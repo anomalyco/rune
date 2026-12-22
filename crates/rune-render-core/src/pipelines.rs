@@ -353,11 +353,11 @@ impl Renderer {
             lcd_draining: Default::default(),
             pinned: None,
             pinned_extra: Vec::new(),
-            #[cfg(target_os = "windows")]
+            #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
             pinned_building: variant::PinnedState::for_warp(
                 rune_gpu::present_policy::is_dx12_warp(&adapter_info),
             ),
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(not(all(target_os = "windows", any(feature = "uber-shaders", test))))]
             pinned_building: variant::PinnedState::default(),
             element_shader_worker: Default::default(),
             kinds: Vec::new(),
@@ -583,7 +583,7 @@ impl Renderer {
         } else if for_main_pass && format != self.format {
             self.ensure_compact_glyph_extra_format(device, format);
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
         if format != self.format && self.warp_needs_reflatten_on_format_change() {
             self.reflatten_warp_spatial_now(Some(device));
         }
@@ -727,7 +727,7 @@ impl Renderer {
             self.invalidate_layer_format(old_layer_fmt);
         }
         self.register_dependent_format(device, format, true);
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
         if self.warp_needs_reflatten_on_format_change() {
             self.reflatten_warp_spatial_now(Some(device));
         }

@@ -462,7 +462,7 @@ impl Renderer {
         if allocated {
             self.uploads.sync_gauge();
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
         if changed {
             self.on_warp_spatial_nodes_changed();
         }

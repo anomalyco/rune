@@ -543,9 +543,9 @@ impl Renderer {
         if atlas_reset {
             self.uploads.invalidate_chunk_arena();
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
         let warp_flat_buf = self.prepare_warp_spatial_flat(device, instances);
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
         let instances = warp_flat_buf.as_deref().unwrap_or(instances);
         let buffer_reallocated = self.instances.ensure_or_recreate(device, instances.len(), unsubmitted_flush);
         if buffer_reallocated {
@@ -688,7 +688,7 @@ impl Renderer {
         }
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
         if let Some(buf) = warp_flat_buf {
             self.pinned_building.warp.return_flat_scratch(buf);
         }
