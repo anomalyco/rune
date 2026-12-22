@@ -31,6 +31,73 @@ fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
 }
 
 #[inline]
+fn sync_busy(sync: &encode::TargetEncodeSync) -> bool {
+    sync.has_unsubmitted() || sync.has_unsubmitted_readers()
+}
+
+/// Whether `fx.plan` is active with an invalidated `plan_guard` and at least one planned offscreen
+/// or effect layer is missing its GPU target after visible idle reclamation.
+pub(super) fn has_released_plan_target(fx: &Layers) -> bool {
+    fx.plan_guard.is_none()
+        && !fx.plan.is_empty()
+        && fx.planner.dispositions.iter().take(fx.plan.len()).enumerate().any(|(i, d)| match d {
+            Disposition::Render { .. } => fx.targets.get(i).is_none_or(Option::is_none),
+            Disposition::BlurAtlas { .. } => !fx.blur_atlas.has_active(),
+            Disposition::ScrollFadeBlur { .. } => !fx.scroll_fade_blur.has_targets(),
+            _ => false,
+        })
+}
+
+/// Releases ephemeral uncached layer targets and effect scratch textures at visible idle rest
+/// while preserving active monolithic/tiled `El::cache` targets and skipping targets referenced by
+/// an unsubmitted command buffer. Returns `true` when any GPU target or blur-pool texture dropped.
+fn release_ephemeral_targets_at_rest(fx: &mut Layers) -> bool {
+    let mut dropped = false;
+    let mut any_busy_target = false;
+    for (index, slot) in fx.targets.iter_mut().enumerate() {
+        let Some(t) = slot.as_ref() else { continue };
+        if sync_busy(&t.encode_sync) {
+            any_busy_target = true;
+            continue;
+        }
+        if t.cache.is_none() {
+            *slot = None;
+            dropped = true;
+        } else if t.blur.is_some()
+            && matches!(fx.planner.dispositions.get(index), Some(Disposition::Render { .. }))
+            && let Some(t) = slot.as_mut()
+        {
+            t.blur = None;
+            dropped = true;
+        }
+    }
+    let sfb_busy = fx
+        .scroll_fade_blur
+        .active
+        .iter()
+        .flat_map(|a| a.strips.iter().flatten())
+        .any(|st| sync_busy(&st.src.encode_sync));
+    if !sfb_busy && fx.scroll_fade_blur.has_targets() {
+        fx.scroll_fade_blur.release_targets();
+        dropped = true;
+    }
+    if fx.drop_shadow.has_targets() {
+        fx.drop_shadow.release_targets();
+        dropped = true;
+    }
+    let ba_busy = fx.blur_atlas.pages.iter().any(|p| sync_busy(&p.encode_sync));
+    if !ba_busy && fx.blur_atlas.has_targets() {
+        fx.blur_atlas.release_targets();
+        dropped = true;
+    }
+    if !any_busy_target && !ba_busy && !fx.blur_pool.is_empty() {
+        fx.release_blur_pool();
+        dropped = true;
+    }
+    dropped
+}
+
+#[inline]
 fn target_cpu_heap_bytes(t: &Target) -> usize {
     vec_cap_bytes(&t.images)
         .saturating_add(vec_cap_bytes(&t.glyphs))
@@ -382,6 +449,9 @@ impl LayersRestSpare2FxExt for crate::Renderer {
             self.layers.hazards.clear();
             self.layers.top_scopes = Vec::new();
         }
+        if !all {
+            self.layers.encode_tracker.prune_finished();
+        }
         let max_targets = self.layers.spare_policy.max_targets;
         let Some(fx) = self.layers.fx.layers_mut() else {
             return;
@@ -433,6 +503,14 @@ impl LayersRestSpare2FxExt for crate::Renderer {
             fx.drop_shadow.release_targets();
             fx.blur_atlas.release_targets();
             fx.release_blur_pool();
+        } else {
+            let has_unsubmitted =
+                self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire)
+                    || self.uploads.outstanding_encoders.load(std::sync::atomic::Ordering::Acquire) > 0;
+            if !has_unsubmitted && release_ephemeral_targets_at_rest(fx) {
+                fx.plan_guard = None;
+                self.uploads.invalidate_ui_baseline();
+            }
         }
     }
 

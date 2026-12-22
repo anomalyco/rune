@@ -384,14 +384,13 @@ impl LayersRestFxExt for crate::Renderer {
     }
 
     /// What a window at rest gives back (`window::rest`): every spare target, cache textures no
-    /// layer drew last frame, GPU textures of emptied image atlas pages, the retained partial-damage
-    /// frame texture across all platforms (non-blocking — keeping blit/clear pipelines cached),
-    /// shared layer buffer slabs when zero targets remain, and idle backdrop copies, blur pyramids,
-    /// and `BackdropBlur` persistent handles. With `all`, also drops active uncached layer targets,
-    /// every image atlas texture, and glyph/instance scratch; on `wasm32`, `all` additionally evicts
-    /// every active monolithic and tiled `El::cache` target so background tabs drop GPU render
-    /// targets under iOS Safari/WebKit Jetsam ceilings. Evicted cache nodes are removed from
-    /// `resident`.
+    /// layer drew last frame, active uncached layer targets plus `ScrollFadeBlur`, `DropShadow`,
+    /// `BlurAtlas`, and shared blur-pool textures (keeping active monolithic/tiled `El::cache`
+    /// targets resident and skipping targets with unsubmitted command buffers), emptied image atlas
+    /// textures, the retained partial-damage frame texture (keeping blit/clear pipelines cached),
+    /// empty layer slabs, and backdrop copies/blur pyramids. With `all`, also drops image-backed
+    /// caches, every image atlas texture, and glyph/instance scratch; on `wasm32`, `all` evicts
+    /// every active `El::cache` target. Evicted cache nodes leave `resident`.
     fn give_back(
         &mut self,
         all: bool,
@@ -603,6 +602,9 @@ fn collect_layer_stats(renderer: &crate::Renderer, skip_confirmed: bool) -> Laye
     fx.blur_atlas.add_layer_stats(&mut stats);
     fx.scroll_fade_blur.add_layer_stats(&mut stats);
     fx.drop_shadow.add_layer_stats(&mut stats);
+    if stats.extra_passes == 0 && spare::has_released_plan_target(fx) {
+        stats.extra_passes = 1;
+    }
     stats
 }
 

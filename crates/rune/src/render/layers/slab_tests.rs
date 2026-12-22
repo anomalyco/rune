@@ -523,19 +523,25 @@ fn renderer_give_back_shrinks_oversized_layer_slabs_and_rebinds_surviving_target
     let mut atlas = crate::text::TextSystem::default().atlas;
     let images = crate::pixels::ImageAtlas::default();
 
-    // 20 isolated layers grow LayerSlabs from 16 -> 32.
+    // 2 cached layers (slots 0..2, kept across visible idle rest) + 18 uncached grow slabs 16 -> 32.
+    let mut small = Vec::with_capacity(2 * 3);
+    for i in 0..2usize {
+        let bounds = [(i as f32) * 16.0, 0.0, 12.0, 12.0];
+        let mut open = Instance::begin_layer(bounds, NO_CLIP, LayerSpec::default());
+        open.params[3] = 1.0;
+        open.radii = crate::render::pack_u64_f32(i as u64 + 1);
+        open.uv = crate::render::pack_u64_f32(1);
+        small.extend([open, solid(bounds, [0.8, 0.2, 0.2, 1.0]), Instance::end_layer()]);
+    }
     let mut burst = Vec::with_capacity(20 * 3);
-    for i in 0..20 {
+    burst.extend_from_slice(&small);
+    for i in 2..20 {
         burst.extend(isolated_group([(i as f32) * 16.0, 0.0, 12.0, 12.0], [0.2, 0.4, 0.8, 1.0]));
     }
     renderer.prepare(device, queue, &mut atlas, &burst, (400, 64));
     assert_eq!(renderer.layers_fx().slabs.capacity(), INITIAL_CAPACITY * 2);
 
-    // Drop down to 2 live layers (slots 0..2); the remaining 18 become parked spares.
-    let mut small = Vec::with_capacity(2 * 3);
-    for i in 0..2 {
-        small.extend(isolated_group([(i as f32) * 16.0, 0.0, 12.0, 12.0], [0.8, 0.2, 0.2, 1.0]));
-    }
+    // Drop down to the 2 cached live layers (slots 0..2); the remaining 18 become parked spares.
     renderer.prepare(device, queue, &mut atlas, &small, (400, 64));
     let gen_before = renderer.layers_fx().slabs.generation();
 

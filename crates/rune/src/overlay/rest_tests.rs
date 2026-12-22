@@ -492,9 +492,8 @@ fn overlay_idle_rest_after_24_resizes_retires_metal_submissions_and_releases_spa
     #[cfg(target_os = "macos")]
     assert!(retired.load(Ordering::Acquire), "macOS idle rest must poll and retire completed Metal command buffers");
     #[cfg(all(target_os = "macos", feature = "test-gpu-counters"))]
-    assert_eq!(
-        gpu.device.get_internal_counters().hal.textures.read(),
-        base_textures,
+    assert!(
+        gpu.device.get_internal_counters().hal.textures.read() <= base_textures,
         "24 resizes followed by idle rest must leave no extra live HAL textures",
     );
 }
