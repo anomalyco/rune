@@ -8,81 +8,11 @@ use super::*;
 impl PaintBuildHitGeomCoreExt for RuntimeCore {
     #[inline]
     fn node_hit_geom_same(&self, prev: &paint_keep::PrevHitGeom<'_>, i: usize, any_turned: bool) -> bool {
-        let (cur, was) = (&self.paint.inh_scratch[i], &prev.inh[i]);
-        if any_turned && (self.paint.inh_mod_of(cur).turn != 0 || prev.inh_turn_at(i) != 0) {
-            return false;
-        }
-        if (cur.opacity > 0.001) != (was.opacity > 0.001) {
-            return false;
-        }
-        if !same_f32_4(self.paint.drawn[i], prev.drawn[i])
-            || self.paint.drawn_scale_at(i).to_bits() != prev.drawn_scale_at(i).to_bits()
-        {
-            return false;
-        }
-        if let Some(p) = self.tree.node(i).parent()
-            && !same_f32_4(self.paint.inh_clip_of(&self.paint.inh_scratch[p]), prev.inh_clip_at(p))
-        {
-            return false;
-        }
-        true
+        node_hit_geom_same_inner(self, prev, i, any_turned, false, false)
     }
 
     fn hover_nodes_geom_changed(&self, prev: &paint_keep::PrevHitGeom<'_>, any_turned: bool) -> bool {
-        let n = self.tree.slot_cap();
-        let check_interaction = self.tree.has_hover_or_press_visuals || self.tree.has_hover_alone;
-        for i in iter_all_slots(&self.tree) {
-            let node = self.tree.node(i);
-            if (node.key.is_some() && !node.focus.hover_below)
-                || (check_interaction && node_tracks_interaction(node))
-                || node.vis.cold.get().is_some_and(|c| c.slant != 0.0)
-            {
-                if !self.node_hit_geom_same(prev, i, any_turned) {
-                    return true;
-                }
-            } else if node.text_spec().is_some_and(|t| !t.cold.links.is_empty() || t.cold.on_hover_offset.is_some())
-                && (!same_f32_4(self.paint.drawn[i], prev.drawn[i])
-                    || self.paint.drawn_scale_at(i).to_bits() != prev.drawn_scale_at(i).to_bits())
-            {
-                return true;
-            }
-        }
-        if let Some(cap) = self.pointer.captured_path()
-            && let Some(cap_i) = self.tree.find_path(cap, |i| !self.subtree_exiting(i) && !self.subtree_unmounted(i))
-        {
-            let mut cur = Some(cap_i);
-            while let Some(i) = cur {
-                if !self.node_hit_geom_same(prev, i, any_turned) {
-                    return true;
-                }
-                cur = self.tree.node(i).parent();
-            }
-        }
-        if let Some(scope) = self.kbd.modal_scope.as_ref() {
-            for layer in &scope.layers {
-                if layer.index >= n || !self.node_hit_geom_same(prev, layer.index, any_turned) {
-                    return true;
-                }
-                if let Some(h) = layer.host
-                    && (h >= n || !self.node_hit_geom_same(prev, h, any_turned))
-                {
-                    return true;
-                }
-                for j in iter_all_slots(&self.tree) {
-                    let node = self.tree.node(j);
-                    let check_own = layer.own.get(j).copied().unwrap_or(false)
-                        && (node.above.is_some()
-                            || node.is_portal_surface()
-                            || node.handlers.get().is_some_and(crate::el::Handlers::takes_hit)
-                            || node.focus.get().is_some_and(|f| f.enabled));
-                    let check_host = layer.host_nodes.as_ref().is_some_and(|hn| hn.get(j).copied().unwrap_or(false));
-                    if (check_own || check_host) && !self.node_hit_geom_same(prev, j, any_turned) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        hover_nodes_geom_changed_inner(self, prev, any_turned, false, false)
     }
 
     #[cfg(any(target_os = "windows", any(test, feature = "test-helpers")))]
@@ -96,20 +26,8 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
         if self.has_window_modal() && !self.has_modal_exempt() {
             return false;
         }
-        let help_same = help_hits_equal(&self.hit.help_hits, prev.help);
-        let help_has_turn = |list: &[(NodeId, [f32; 4], usize, Option<usize>)]| {
-            list.iter().any(|&(id, _, _, _)| {
-                let Some(i) = self.tree.slot_of_id(id) else { return true };
-                self.paint.inh_mod_of(&self.paint.inh_scratch[i]).turn != 0 || prev.inh_turn_at(i) != 0
-            })
-        };
-        if hits_same && help_same {
-            let slant_moved = self.hit.hits.iter().any(|&(id, _)| {
-                let Some(i) = self.tree.slot_of_id(id) else { return true };
-                self.tree.node(i).vis.cold.get().is_some_and(|c| c.slant != 0.0)
-                    && !same_f32_4(self.paint.drawn[i], prev.drawn[i])
-            });
-            return hit_has_turn || slant_moved || (any_turned && help_has_turn(&self.hit.help_hits));
+        if hits_same && help_hits_equal(&self.hit.help_hits, prev.help) {
+            return drag_hits_steady_changed(self, prev, any_turned, hit_has_turn, &mut Some(false));
         }
         let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
         let mut has_drag = false;
@@ -129,7 +47,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
         if !has_drag {
             return false;
         }
-        if any_turned && (help_has_turn(&self.hit.help_hits) || help_has_turn(prev.help)) {
+        if any_turned && (help_list_has_turn(self, prev, &self.hit.help_hits) || help_list_has_turn(self, prev, prev.help)) {
             return true;
         }
         let overlaps = |r: [f32; 4]| {
@@ -352,6 +270,10 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
 
         let spatial_active = self.paint.spatial.is_active_entries() || self.paint.spatial.prev_had_spatial;
         let spatial_geom = spatial_active && self.paint.spatial.geom_changed();
+        // Bitwise equality of `drawn` and `drawn_scale` against `prev`, computed at most once per
+        // call and shared across hover scan, Windows drag-hit slant check, and `drawn_gen`.
+        let mut drawn_same: Option<bool> = None;
+        let mut scale_same: Option<bool> = None;
         #[cfg_attr(not(any(target_os = "windows", any(test, feature = "test-helpers"))), allow(unused_variables))]
         let (hit_changed, drag_changed, carry_hits_ptr) = {
             let prev = self.paint.keep.or_init().prev_hit_geom();
@@ -386,12 +308,22 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
                     || text_rows_changed
                     || !hits_same
                     || hit_has_turn
-                    || self.hover_nodes_geom_changed(&prev, any_turned);
+                    || {
+                        let d_same = *drawn_same.get_or_insert_with(|| drawn_bits_equal(&self.paint.drawn, prev.drawn));
+                        let s_same = *scale_same
+                            .get_or_insert_with(|| drawn_scale_bits_equal(&self.paint.drawn_scale, prev.drawn_scale));
+                        hover_nodes_geom_changed_inner(self, &prev, any_turned, d_same, s_same)
+                    };
                 #[cfg(any(target_os = "windows", any(test, feature = "test-helpers")))]
                 let drag_changed = if spatial_active {
                     self.spatial_build_drag_hits_changed(&prev, any_turned)
+                } else if hits_same
+                    && (!self.has_window_modal() || self.has_modal_exempt())
+                    && help_hits_equal(&self.hit.help_hits, prev.help)
+                {
+                    drag_hits_steady_changed(self, &prev, any_turned, hit_has_turn, &mut drawn_same)
                 } else {
-                    self.drag_hits_changed(&prev, hits_same, any_turned, hit_has_turn)
+                    self.drag_hits_changed(&prev, false, any_turned, hit_has_turn)
                 };
                 #[cfg(not(any(target_os = "windows", any(test, feature = "test-helpers"))))]
                 let drag_changed = false;
@@ -414,19 +346,19 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
         if !cfg!(any(feature = "a11y-tree", test)) || self.host.a11y.is_none() {
             self.paint.bump_drawn_gen();
         } else {
-            let drawn_changed = {
-                let prev = self.paint.keep.or_init().prev_hit_geom();
-                !was_built
-                    || spatial_geom
-                    || self.paint.drawn.len() != prev.drawn.len()
-                    || !self
-                        .paint
-                        .drawn
-                        .iter()
-                        .zip(prev.drawn.iter())
-                        .all(|(&a, &b)| same_f32_4(a, b))
-                    || !drawn_scale_bits_equal(&self.paint.drawn_scale, prev.drawn_scale)
-            };
+            let drawn_changed = !was_built
+                || spatial_geom
+                || match (drawn_same, scale_same) {
+                    (Some(false), _) | (_, Some(false)) => true,
+                    (Some(true), Some(true)) => false,
+                    _ => {
+                        let prev = self.paint.keep.or_init().prev_hit_geom();
+                        !drawn_same.unwrap_or_else(|| drawn_bits_equal(&self.paint.drawn, prev.drawn))
+                            || !scale_same.unwrap_or_else(|| {
+                                drawn_scale_bits_equal(&self.paint.drawn_scale, prev.drawn_scale)
+                            })
+                    }
+                };
             if drawn_changed {
                 self.paint.bump_drawn_gen();
             }
@@ -453,6 +385,148 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
     #[cfg(any(target_os = "windows", any(test, feature = "test-helpers")))]
     fn spatial_pure_scroll_drag_changed(&self, prev_nodes: &[([f32; 2], [f32; 4])]) -> bool;
     fn update_hit_geom_gens(&mut self, was_built: bool) -> bool;
+}
+
+#[inline]
+fn node_hit_geom_same_inner(
+    rt: &RuntimeCore,
+    prev: &paint_keep::PrevHitGeom<'_>,
+    i: usize,
+    any_turned: bool,
+    drawn_same: bool,
+    scale_same: bool,
+) -> bool {
+    let (cur, was) = (&rt.paint.inh_scratch[i], &prev.inh[i]);
+    if any_turned && (rt.paint.inh_mod_of(cur).turn != 0 || prev.inh_turn_at(i) != 0) {
+        return false;
+    }
+    if (cur.opacity > 0.001) != (was.opacity > 0.001) {
+        return false;
+    }
+    if (!drawn_same && !same_f32_4(rt.paint.drawn[i], prev.drawn[i]))
+        || (!scale_same && rt.paint.drawn_scale_at(i).to_bits() != prev.drawn_scale_at(i).to_bits())
+    {
+        return false;
+    }
+    if let Some(p) = rt.tree.node(i).parent()
+        && !same_f32_4(rt.paint.inh_clip_of(&rt.paint.inh_scratch[p]), prev.inh_clip_at(p))
+    {
+        return false;
+    }
+    true
+}
+
+#[inline]
+fn modal_slot_needs_check(layers: &[crate::runtime::input::focus::ActiveModal], node: &Node, i: usize) -> bool {
+    let mut own_qualifies = None;
+    for layer in layers {
+        if layer.host_nodes.as_ref().is_some_and(|hn| hn.get(i).copied().unwrap_or(false)) {
+            return true;
+        }
+        if layer.own.get(i).copied().unwrap_or(false) {
+            let qualifies = *own_qualifies.get_or_insert_with(|| {
+                node.above.is_some()
+                    || node.is_portal_surface()
+                    || node.handlers.get().is_some_and(crate::el::Handlers::takes_hit)
+                    || node.focus.get().is_some_and(|f| f.enabled)
+            });
+            if qualifies {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn hover_nodes_geom_changed_inner(
+    rt: &RuntimeCore,
+    prev: &paint_keep::PrevHitGeom<'_>,
+    any_turned: bool,
+    drawn_same: bool,
+    scale_same: bool,
+) -> bool {
+    let n = rt.tree.slot_cap();
+    let check_interaction = rt.tree.has_hover_or_press_visuals || rt.tree.has_hover_alone;
+    let modal_layers: &[crate::runtime::input::focus::ActiveModal] =
+        rt.kbd.modal_scope.as_ref().map_or(&[], |scope| scope.layers.as_slice());
+    let all_geom_same = drawn_same && scale_same;
+    for i in iter_all_slots(&rt.tree) {
+        let node = rt.tree.node(i);
+        let needs_full = (node.key.is_some() && !node.focus.hover_below)
+            || (check_interaction && node_tracks_interaction(node))
+            || node.vis.cold.get().is_some_and(|c| c.slant != 0.0)
+            || (!modal_layers.is_empty() && modal_slot_needs_check(modal_layers, node, i));
+        if needs_full {
+            if !node_hit_geom_same_inner(rt, prev, i, any_turned, drawn_same, scale_same) {
+                return true;
+            }
+        } else if !all_geom_same
+            && node.text_spec().is_some_and(|t| !t.cold.links.is_empty() || t.cold.on_hover_offset.is_some())
+            && ((!drawn_same && !same_f32_4(rt.paint.drawn[i], prev.drawn[i]))
+                || (!scale_same && rt.paint.drawn_scale_at(i).to_bits() != prev.drawn_scale_at(i).to_bits()))
+        {
+            return true;
+        }
+    }
+    if let Some(cap) = rt.pointer.captured_path()
+        && let Some(cap_i) = rt.tree.find_path(cap, |i| !rt.subtree_exiting(i) && !rt.subtree_unmounted(i))
+    {
+        let mut cur = Some(cap_i);
+        while let Some(i) = cur {
+            if !node_hit_geom_same_inner(rt, prev, i, any_turned, drawn_same, scale_same) {
+                return true;
+            }
+            cur = rt.tree.node(i).parent();
+        }
+    }
+    for layer in modal_layers {
+        if layer.index >= n || !node_hit_geom_same_inner(rt, prev, layer.index, any_turned, drawn_same, scale_same) {
+            return true;
+        }
+        if let Some(h) = layer.host
+            && (h >= n || !node_hit_geom_same_inner(rt, prev, h, any_turned, drawn_same, scale_same))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "windows", any(test, feature = "test-helpers")))]
+#[inline]
+fn help_list_has_turn(
+    rt: &RuntimeCore,
+    prev: &paint_keep::PrevHitGeom<'_>,
+    list: &[(NodeId, [f32; 4], usize, Option<usize>)],
+) -> bool {
+    list.iter().any(|&(id, _, _, _)| {
+        let Some(i) = rt.tree.slot_of_id(id) else { return true };
+        rt.paint.inh_mod_of(&rt.paint.inh_scratch[i]).turn != 0 || prev.inh_turn_at(i) != 0
+    })
+}
+
+#[cfg(any(target_os = "windows", any(test, feature = "test-helpers")))]
+fn drag_hits_steady_changed(
+    rt: &RuntimeCore,
+    prev: &paint_keep::PrevHitGeom<'_>,
+    any_turned: bool,
+    hit_has_turn: bool,
+    drawn_same: &mut Option<bool>,
+) -> bool {
+    if hit_has_turn {
+        return true;
+    }
+    // Under `update_hit_geom_gens`'s `!base_changed` path, `was_built` holds and `drawn` matches
+    // `prev.drawn` bitwise across all `n` slots, so every painted hit ID resolves to a live slot
+    // `i < n` with unchanged `drawn[i]`.
+    let slant_moved = !rt.hit.hits.is_empty()
+        && !*drawn_same.get_or_insert_with(|| drawn_bits_equal(&rt.paint.drawn, prev.drawn))
+        && rt.hit.hits.iter().any(|&(id, _)| {
+            let Some(i) = rt.tree.slot_of_id(id) else { return true };
+            rt.tree.node(i).vis.cold.get().is_some_and(|c| c.slant != 0.0)
+                && !same_f32_4(rt.paint.drawn[i], prev.drawn[i])
+        });
+    slant_moved || (any_turned && help_list_has_turn(rt, prev, &rt.hit.help_hits))
 }
 
 #[inline]
@@ -492,6 +566,12 @@ fn text_rows_stamp(text_rows: &HashMap<NodeId, (f32, f32)>) -> u64 {
     sum.hash(&mut out);
     xor.hash(&mut out);
     out.finish().max(1)
+}
+
+#[inline]
+fn drawn_bits_equal(cur: &[[f32; 4]], prev: &[[f32; 4]]) -> bool {
+    cur.len() == prev.len()
+        && bytemuck::cast_slice::<[f32; 4], u8>(cur) == bytemuck::cast_slice::<[f32; 4], u8>(prev)
 }
 
 #[inline]
@@ -544,3 +624,7 @@ fn help_hits_equal(
             ida == idb && sa == sb && la == lb && same_f32_4(ra, rb)
         })
 }
+
+#[cfg(test)]
+#[path = "hit_geom_fast_tests.rs"]
+mod hit_geom_fast_tests;
