@@ -497,17 +497,21 @@ impl Default for InhCold {
 impl ScaleMotion {
     /// The scale text under `sc` rasterizes at. It draws at `sc`, filtered, when they differ.
     #[doc(hidden)] pub fn raster(self, sc: f32, rest: f32) -> f32 {
-        let k = match self {
-            ScaleMotion::Still => sc,
-            ScaleMotion::Live => 2.0f32.powf((sc.max(1e-4).log2() * 4.0).round() * 0.25),
-            ScaleMotion::Moving => rest,
-        };
-        if self == ScaleMotion::Still {
-            if k.is_finite() && k > 0.0 { k.clamp(1.0 / 16.0, 8.0) } else { 1.0 }
-        } else if (1.0 / 16.0..=4.0).contains(&k) {
-            k
-        } else {
-            1.0
+        match self {
+            ScaleMotion::Still => {
+                if sc.is_finite() && sc > 0.0 { sc.clamp(1.0 / 16.0, 8.0) } else { 1.0 }
+            }
+            ScaleMotion::Live => {
+                if sc.is_finite() && sc > 0.0 {
+                    2.0f32.powf((sc.clamp(1.0 / 16.0, 4.0).log2() * 4.0).round() * 0.25)
+                        .clamp(1.0 / 16.0, 4.0)
+                } else {
+                    1.0
+                }
+            }
+            ScaleMotion::Moving => {
+                if rest.is_finite() && rest > 0.0 { rest.clamp(1.0 / 16.0, 8.0) } else { 1.0 }
+            }
         }
     }
 }
@@ -795,5 +799,42 @@ mod tests {
         assert_eq!(store_inh_cold_in(&mut table, 99, &last, false), 9);
         assert_eq!(store_inh_cold_in(&mut table, 0, &first, false), 10);
         assert_eq!(table.len(), 10);
+    }
+
+    #[test]
+    fn scale_motion_raster_clamps_live_and_moving_and_guards_invalid_inputs() {
+        for sc in [0.06, 0.058, 0.057, 0.01, 1e-6, f32::MIN_POSITIVE] {
+            assert_eq!(ScaleMotion::Live.raster(sc, 1.0), 1.0 / 16.0, "live low sc={sc}");
+        }
+        for sc in [4.0, 4.3, 4.4, 8.0, 100.0, f32::MAX] {
+            assert_eq!(ScaleMotion::Live.raster(sc, 1.0), 4.0, "live high sc={sc}");
+        }
+        assert_eq!(ScaleMotion::Live.raster(0.057, 6.0), 1.0 / 16.0);
+        assert_eq!(ScaleMotion::Live.raster(0.5, 1.0), 0.5);
+        assert_eq!(ScaleMotion::Live.raster(1.0, 1.0), 1.0);
+        assert_eq!(ScaleMotion::Live.raster(2.0, 1.0), 2.0);
+
+        for (rest, expected) in [
+            (f32::MIN_POSITIVE, 1.0 / 16.0),
+            (0.01, 1.0 / 16.0),
+            (0.05, 1.0 / 16.0),
+            (1.0 / 16.0, 1.0 / 16.0),
+            (0.75, 0.75),
+            (1.0, 1.0),
+            (4.0, 4.0),
+            (6.0, 6.0),
+            (8.0, 8.0),
+            (12.0, 8.0),
+            (f32::MAX, 8.0),
+        ] {
+            assert_eq!(ScaleMotion::Moving.raster(f32::NAN, rest), expected, "moving rest={rest}");
+            assert_eq!(ScaleMotion::Still.raster(rest, f32::NAN), expected, "still sc={rest}");
+        }
+
+        for bad in [0.0, -0.0, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(ScaleMotion::Still.raster(bad, 2.0), 1.0, "still bad={bad}");
+            assert_eq!(ScaleMotion::Live.raster(bad, 2.0), 1.0, "live bad={bad}");
+            assert_eq!(ScaleMotion::Moving.raster(2.0, bad), 1.0, "moving bad={bad}");
+        }
     }
 }
