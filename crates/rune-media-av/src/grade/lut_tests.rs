@@ -308,3 +308,144 @@ fn wide_domain_and_extreme_entries_sample_without_f32_overflow() {
         }
     }
 }
+
+fn sample_lut_ref(lut: &Lut3d, rgb: [f32; 3], mode: LutInterpolation) -> [f32; 3] {
+    let n = lut.size() as usize;
+    let max_idx = n - 1;
+    let max_f = max_idx as f64;
+    let dmin = lut.domain_min();
+    let dmax = lut.domain_max();
+    let data = lut.data();
+    let mut lo = [0usize; 3];
+    let mut hi = [0usize; 3];
+    let mut f = [0.0f32; 3];
+    for c in 0..3 {
+        let min = f64::from(dmin[c]);
+        let max = f64::from(dmax[c]);
+        let denom = max - min;
+        let raw = if denom == 0.0 { 0.0 } else { (f64::from(rgb[c]) - min) / denom };
+        let norm = if raw.is_finite() {
+            raw.clamp(0.0, 1.0)
+        } else if raw > 0.0 {
+            1.0
+        } else {
+            0.0
+        };
+        let scaled = norm * max_f;
+        let idx = (scaled.floor() as usize).min(max_idx);
+        lo[c] = idx;
+        hi[c] = (idx + 1).min(max_idx);
+        f[c] = (scaled - idx as f64).clamp(0.0, 1.0) as f32;
+    }
+    let at = |r: usize, g: usize, b: usize| data[r + n * (g + n * b)];
+    let fin = |v: f64| if v.is_nan() { 0.0 } else { (v as f32).clamp(-f32::MAX, f32::MAX) };
+    let lerp = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+        let t = f64::from(t);
+        std::array::from_fn(|i| fin(f64::from(a[i]) + (f64::from(b[i]) - f64::from(a[i])) * t))
+    };
+    let tetra = |c0: [f32; 3], c1: [f32; 3], c2: [f32; 3], c3: [f32; 3], w: [f32; 3]| -> [f32; 3] {
+        let (w1, w2, w3) = (f64::from(w[0]), f64::from(w[1]), f64::from(w[2]));
+        std::array::from_fn(|i| {
+            let (v0, v1, v2, v3) = (f64::from(c0[i]), f64::from(c1[i]), f64::from(c2[i]), f64::from(c3[i]));
+            fin(v0 + w1 * (v1 - v0) + w2 * (v2 - v1) + w3 * (v3 - v2))
+        })
+    };
+    let c000 = at(lo[0], lo[1], lo[2]);
+    let c111 = at(hi[0], hi[1], hi[2]);
+    match mode {
+        LutInterpolation::Trilinear => {
+            let c00 = lerp(c000, at(hi[0], lo[1], lo[2]), f[0]);
+            let c10 = lerp(at(lo[0], hi[1], lo[2]), at(hi[0], hi[1], lo[2]), f[0]);
+            let c01 = lerp(at(lo[0], lo[1], hi[2]), at(hi[0], lo[1], hi[2]), f[0]);
+            let c11 = lerp(at(lo[0], hi[1], hi[2]), c111, f[0]);
+            lerp(lerp(c00, c10, f[1]), lerp(c01, c11, f[1]), f[2])
+        }
+        LutInterpolation::Tetrahedral => {
+            let [fr, fg, fb] = f;
+            if fr >= fg {
+                if fg >= fb {
+                    tetra(c000, at(hi[0], lo[1], lo[2]), at(hi[0], hi[1], lo[2]), c111, [fr, fg, fb])
+                } else if fr >= fb {
+                    tetra(c000, at(hi[0], lo[1], lo[2]), at(hi[0], lo[1], hi[2]), c111, [fr, fb, fg])
+                } else {
+                    tetra(c000, at(lo[0], lo[1], hi[2]), at(hi[0], lo[1], hi[2]), c111, [fb, fr, fg])
+                }
+            } else if fb > fg {
+                tetra(c000, at(lo[0], lo[1], hi[2]), at(lo[0], hi[1], hi[2]), c111, [fb, fg, fr])
+            } else if fb > fr {
+                tetra(c000, at(lo[0], hi[1], lo[2]), at(lo[0], hi[1], hi[2]), c111, [fg, fb, fr])
+            } else {
+                tetra(c000, at(lo[0], hi[1], lo[2]), at(hi[0], hi[1], lo[2]), c111, [fg, fr, fb])
+            }
+        }
+    }
+}
+
+#[test]
+fn unit_domain_fast_path_and_offset_sampling_match_reference_bit_exact() {
+    let make_lut = |size: u32, dmin: [f32; 3], dmax: [f32; 3]| {
+        let n = size as usize;
+        let mut data = Vec::with_capacity(n * n * n);
+        for b in 0..n {
+            for g in 0..n {
+                for r in 0..n {
+                    let i = (r + n * (g + n * b)) as f32;
+                    data.push([
+                        if r == 0 && g == 0 && b == 0 { -0.0 } else { (i * 0.29).sin() * 1.4 },
+                        (i * 0.53).cos() * 1.1 + 0.2,
+                        (i * 0.17).sin() * 0.8 + (r as f32 - b as f32) * 0.15,
+                    ]);
+                }
+            }
+        }
+        Lut3d::from_rgb_data(size, dmin, dmax, data).expect("lut")
+    };
+    let luts = [
+        make_lut(2, [0.0; 3], [1.0; 3]),
+        make_lut(2, [-0.0; 3], [1.0; 3]),
+        make_lut(5, [0.0; 3], [1.0; 3]),
+        make_lut(5, [-0.25, 0.0, -0.0], [1.5, 1.0, 1.0]),
+        make_lut(5, [-2.0, 0.1, 10.0], [3.0, 0.9, 50.0]),
+        make_lut(2, [-f32::MAX; 3], [f32::MAX; 3]),
+        make_lut(MAX_LUT_SIZE, [0.0; 3], [1.0; 3]),
+    ];
+    let probes = [
+        [0.0f32, 0.0, 0.0],
+        [-0.0, -0.0, -0.0],
+        [-0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 1.0, 0.5],
+        [1.0, 1.0, 1.0],
+        [f32::from_bits(1), -f32::from_bits(1), f32::MIN_POSITIVE],
+        [0.71, 0.43, 0.19],
+        [0.73, 0.17, 0.47],
+        [0.41, 0.13, 0.83],
+        [0.11, 0.37, 0.89],
+        [0.19, 0.79, 0.53],
+        [0.49, 0.81, 0.17],
+        [0.5, 0.5, 0.5],
+        [0.5, 0.5, 0.2],
+        [0.2, 0.5, 0.5],
+        [0.5, 0.2, 0.5],
+        [-10.0, 10.0, 0.25],
+        [f32::from_bits(0x3f7f_ffff); 3],
+        [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+        [f32::INFINITY, f32::NAN, -0.0],
+    ];
+    for (li, lut) in luts.iter().enumerate() {
+        for &rgb in &probes {
+            for mode in [LutInterpolation::Trilinear, LutInterpolation::Tetrahedral] {
+                let got = lut.sample(rgb, mode);
+                let exp = sample_lut_ref(lut, rgb, mode);
+                assert_eq!(
+                    got.map(f32::to_bits),
+                    exp.map(f32::to_bits),
+                    "lut[{li}] size={} mode={mode:?} rgb={rgb:?}",
+                    lut.size()
+                );
+            }
+        }
+    }
+}

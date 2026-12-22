@@ -1,10 +1,15 @@
 //! Pure-Rust CPU reference evaluator matching every built-in WGSL grading and compositing pass.
 
+mod prepared;
+#[cfg(test)]
+mod prepared_tests;
+
+use prepared::{PreparedCdl, PreparedGrain, PreparedLut, PreparedPrimary, PreparedWipe};
+
+use super::config::GradeError;
 use super::params::{
     AscCdl, FilmGrain, GradeChain, GradeStage, LutStage, PreviewBlur, PrimaryGrade, WipeComposite,
-    WipeMode, sanitize_clamped, sanitize_finite,
 };
-use super::config::GradeError;
 
 const LUMA_W: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
@@ -111,149 +116,26 @@ impl RgbaImageF32 {
 /// Evaluates [`PrimaryGrade`] on one RGB triple, matching `pass_single.wgsl::fs_primary`.
 #[must_use]
 pub fn eval_primary(rgb: [f32; 3], params: &PrimaryGrade) -> [f32; 3] {
-    if params.is_identity() {
-        return rgb;
-    }
-    let rgb = rgb.map(sanitize_sample_f32);
-    let exp_scale = sanitize_clamped(params.exposure, -16.0, 16.0, 0.0).exp2();
-    let wb = params.white_balance_rgb();
-    let lift = [
-        sanitize_finite(params.lift[0], 0.0),
-        sanitize_finite(params.lift[1], 0.0),
-        sanitize_finite(params.lift[2], 0.0),
-    ];
-    let gain = [
-        sanitize_finite(params.gain[0], 1.0),
-        sanitize_finite(params.gain[1], 1.0),
-        sanitize_finite(params.gain[2], 1.0),
-    ];
-    let inv_gamma = [
-        1.0 / sanitize_finite(params.gamma[0], 1.0).max(0.01),
-        1.0 / sanitize_finite(params.gamma[1], 1.0).max(0.01),
-        1.0 / sanitize_finite(params.gamma[2], 1.0).max(0.01),
-    ];
-    let contrast = sanitize_finite(params.contrast, 1.0);
-    let pivot = sanitize_finite(params.pivot, 0.18);
-    let sat = sanitize_finite(params.saturation, 1.0).max(0.0);
-
-    let mut c = [
-        rgb[0] * exp_scale * wb[0],
-        rgb[1] * exp_scale * wb[1],
-        rgb[2] * exp_scale * wb[2],
-    ];
-    let max_f32 = f64::from(f32::MAX);
-    for ch in 0..3 {
-        let x = f64::from(c[ch]);
-        let lg = (x * f64::from(gain[ch]) + f64::from(lift[ch]) * (1.0 - x))
-            .clamp(-max_f32, max_f32) as f32;
-        c[ch] = safe_pow_signed(lg, inv_gamma[ch]);
-    }
-    c = c.map(sanitize_sample_f32);
-    if (contrast - 1.0).abs() > 1e-6 {
-        let pivot = f64::from(pivot);
-        let contrast = f64::from(contrast);
-        for v in &mut c {
-            *v = ((f64::from(*v) - pivot) * contrast + pivot).clamp(-max_f32, max_f32) as f32;
-        }
-        c = c.map(sanitize_sample_f32);
-    }
-    if (sat - 1.0).abs() > 1e-6 {
-        let luma = dot3(c, LUMA_W);
-        for v in &mut c {
-            *v = luma + (*v - luma) * sat;
-        }
-    }
-    c.map(sanitize_sample_f32)
+    PreparedPrimary::from_params(params).eval(rgb)
 }
 
 /// Evaluates [`AscCdl`] on one RGB triple, matching `pass_single.wgsl::fs_cdl`.
 #[must_use]
 pub fn eval_cdl(rgb: [f32; 3], params: &AscCdl) -> [f32; 3] {
-    if params.is_identity() {
-        return rgb;
-    }
-    let rgb = rgb.map(sanitize_sample_f32);
-    let slope = [
-        sanitize_finite(params.slope[0], 1.0).max(0.0),
-        sanitize_finite(params.slope[1], 1.0).max(0.0),
-        sanitize_finite(params.slope[2], 1.0).max(0.0),
-    ];
-    let offset = [
-        sanitize_finite(params.offset[0], 0.0),
-        sanitize_finite(params.offset[1], 0.0),
-        sanitize_finite(params.offset[2], 0.0),
-    ];
-    let power = [
-        sanitize_finite(params.power[0], 1.0).max(0.001),
-        sanitize_finite(params.power[1], 1.0).max(0.001),
-        sanitize_finite(params.power[2], 1.0).max(0.001),
-    ];
-    let sat = sanitize_finite(params.saturation, 1.0).max(0.0);
-
-    let mut c = [0.0f32; 3];
-    let max_f32 = f64::from(f32::MAX);
-    for ch in 0..3 {
-        let v = (f64::from(rgb[ch]) * f64::from(slope[ch]) + f64::from(offset[ch]))
-            .clamp(0.0, max_f32) as f32;
-        c[ch] = safe_pow_pos(v, power[ch]);
-    }
-    c = c.map(sanitize_sample_f32);
-    if (sat - 1.0).abs() > 1e-6 {
-        let luma = dot3(c, LUMA_W);
-        for v in &mut c {
-            *v = luma + (*v - luma) * sat;
-        }
-    }
-    c.map(sanitize_sample_f32)
+    PreparedCdl::from_params(params).eval(rgb)
 }
 
 /// Evaluates [`LutStage`] on one RGB triple, matching `pass_lut.wgsl`.
 #[must_use]
 pub fn eval_lut(rgb: [f32; 3], stage: &LutStage) -> [f32; 3] {
-    if stage.is_identity() {
-        return rgb;
-    }
-    let rgb = rgb.map(sanitize_sample_f32);
-    let intensity = sanitize_clamped(stage.intensity, 0.0, 1.0, 1.0);
-    let graded = stage.lut.sample(rgb, stage.interpolation);
-    mix3(rgb, graded, intensity).map(sanitize_sample_f32)
+    PreparedLut::from_params(stage).eval(rgb)
 }
 
 /// Evaluates deterministic [`FilmGrain`] at integer pixel `(px, py)`, bit-matching
 /// `pass_single.wgsl::fs_grain`.
 #[must_use]
 pub fn eval_grain_pixel(rgb: [f32; 3], px: u32, py: u32, params: &FilmGrain) -> [f32; 3] {
-    if params.is_identity() {
-        return rgb;
-    }
-    let rgb = rgb.map(sanitize_sample_f32);
-    let amount = sanitize_clamped(params.amount, 0.0, 1.0, 0.0);
-    let inv_cell = 1.0 / sanitize_clamped(params.size, 0.5, 8.0, 1.0);
-    let roughness = sanitize_clamped(params.roughness, 0.0, 1.0, 0.5);
-
-    let cx = ((px as f32) * inv_cell).floor().max(0.0) as u32;
-    let cy = ((py as f32) * inv_cell).floor().max(0.0) as u32;
-    let noise = if params.monochrome {
-        let g = grain_sample(cx, cy, params.seed, 0);
-        [g, g, g]
-    } else {
-        [
-            grain_sample(cx, cy, params.seed, 0),
-            grain_sample(cx, cy, params.seed, 1),
-            grain_sample(cx, cy, params.seed, 2),
-        ]
-    };
-
-    let luma = dot3(rgb, LUMA_W).clamp(0.0, 1.0);
-    let midtone = 4.0 * luma * (1.0 - luma);
-    let envelope = midtone + (1.0 - midtone) * roughness;
-    let strength = amount * 0.12 * envelope;
-    [
-        rgb[0] + noise[0] * strength,
-        rgb[1] + noise[1] * strength,
-        rgb[2] + noise[2] * strength,
-    ]
-    .map(sanitize_sample_f32)
+    PreparedGrain::from_params(params).eval(rgb, px, py)
 }
 
 const MAX_BLUR_TAPS: usize = (super::params::MAX_BLUR_RADIUS as usize) * 2 + 1;
@@ -488,58 +370,7 @@ pub fn eval_wipe_pixel(
     uv: [f32; 2],
     params: &WipeComposite,
 ) -> [f32; 4] {
-    let primary = primary.map(sanitize_sample_f32);
-    let secondary = secondary.map(sanitize_sample_f32);
-    let uv = uv.map(sanitize_sample_f32);
-    let (a, b) = if params.swap_ab { (secondary, primary) } else { (primary, secondary) };
-    let position = sanitize_clamped(params.position, 0.0, 1.0, 0.5);
-    let feather = sanitize_clamped(params.feather, 0.0, 0.5, 0.0);
-    let divider_width = sanitize_clamped(params.divider_width, 0.0, 0.05, 0.0);
-    let diff_gain = sanitize_clamped(params.difference_gain, 0.0, 64.0, 1.0);
-
-    match params.mode {
-        WipeMode::Blend => mix4(a, b, position),
-        WipeMode::Difference => [
-            (a[0] - b[0]).abs() * diff_gain,
-            (a[1] - b[1]).abs() * diff_gain,
-            (a[2] - b[2]).abs() * diff_gain,
-            a[3].max(b[3]),
-        ],
-        WipeMode::Vertical | WipeMode::Horizontal | WipeMode::Diagonal { .. } => {
-            let signed_dist = match params.mode {
-                WipeMode::Vertical => uv[0] - position,
-                WipeMode::Horizontal => uv[1] - position,
-                WipeMode::Diagonal { angle_rad } => {
-                    let (sin, cos) = sanitize_finite(angle_rad, 0.0).sin_cos();
-                    (uv[0] - position) * cos + (uv[1] - 0.5) * sin
-                }
-                WipeMode::Blend | WipeMode::Difference => 0.0,
-            };
-            let t = if feather <= 1e-6 {
-                if signed_dist >= 0.0 { 1.0 } else { 0.0 }
-            } else {
-                let half_f = feather * 0.5;
-                smoothstep(-half_f, half_f, signed_dist)
-            };
-            let mut out = mix4(a, b, t);
-            if divider_width > 1e-6 && signed_dist.abs() <= divider_width * 0.5 {
-                let dcol = params.divider_color;
-                let da = sanitize_clamped(dcol[3], 0.0, 1.0, 0.85);
-                out = mix4(
-                    out,
-                    [
-                        sanitize_finite(dcol[0], 1.0),
-                        sanitize_finite(dcol[1], 1.0),
-                        sanitize_finite(dcol[2], 1.0),
-                        1.0,
-                    ],
-                    da,
-                );
-            }
-            out
-        }
-    }
-    .map(sanitize_sample_f32)
+    PreparedWipe::from_params(params).eval(primary, secondary, uv)
 }
 
 #[inline]
@@ -553,6 +384,14 @@ fn map_rgb_alloc(pixels: &[[f32; 4]], f: impl Fn([f32; 3]) -> [f32; 3]) -> Vec<[
         .collect()
 }
 
+#[inline]
+fn map_rgb_in_place(pixels: &mut [[f32; 4]], f: impl Fn([f32; 3]) -> [f32; 3]) {
+    for px in pixels {
+        let rgb = f([px[0], px[1], px[2]]);
+        *px = [rgb[0], rgb[1], rgb[2], sanitize_sample_f32(px[3])];
+    }
+}
+
 /// Fuses allocation of the working frame with the first active stage, skipping `primary.clone()`.
 fn eval_first_stage(
     primary: &RgbaImageF32,
@@ -562,41 +401,16 @@ fn eval_first_stage(
     let w = primary.width;
     let h = primary.height;
     let pixels = match stage {
-        GradeStage::Primary(p) => map_rgb_alloc(&primary.pixels, |rgb| eval_primary(rgb, p)),
-        GradeStage::Cdl(cdl) => map_rgb_alloc(&primary.pixels, |rgb| eval_cdl(rgb, cdl)),
-        GradeStage::Lut3d(lut) => map_rgb_alloc(&primary.pixels, |rgb| eval_lut(rgb, lut)),
+        GradeStage::Primary(p) => PreparedPrimary::from_params(p).eval_alloc(&primary.pixels),
+        GradeStage::Cdl(cdl) => PreparedCdl::from_params(cdl).eval_alloc(&primary.pixels),
+        GradeStage::Lut3d(lut) => PreparedLut::from_params(lut).eval_alloc(&primary.pixels),
         GradeStage::Grain(grain) => {
-            let (wu, hu) = (w as usize, h as usize);
-            let mut out = Vec::with_capacity(primary.pixels.len());
-            for (y, row) in primary.pixels.chunks_exact(wu).take(hu).enumerate() {
-                let y = y as u32;
-                for (x, &px) in row.iter().enumerate() {
-                    let rgb = eval_grain_pixel([px[0], px[1], px[2]], x as u32, y, grain);
-                    out.push([rgb[0], rgb[1], rgb[2], sanitize_sample_f32(px[3])]);
-                }
-            }
-            out
+            PreparedGrain::from_params(grain).eval_alloc(&primary.pixels, w as usize, h as usize)
         }
         GradeStage::Blur(blur) => return Ok(eval_blur_separable(primary, blur)),
         GradeStage::Wipe(wipe) => {
             let sec = secondary.ok_or(GradeError::MissingSecondaryInput)?;
-            let (wu, hu) = (w as usize, h as usize);
-            let (fw, fh) = (w as f32, h as f32);
-            let mut out = Vec::with_capacity(primary.pixels.len());
-            for (y, (src_row, sec_row)) in primary
-                .pixels
-                .chunks_exact(wu)
-                .take(hu)
-                .zip(sec.pixels.chunks_exact(wu))
-                .enumerate()
-            {
-                let v = (y as f32 + 0.5) / fh;
-                for (x, (&px, &spx)) in src_row.iter().zip(sec_row).enumerate() {
-                    let u = (x as f32 + 0.5) / fw;
-                    out.push(eval_wipe_pixel(px, spx, [u, v], wipe));
-                }
-            }
-            out
+            PreparedWipe::from_params(wipe).eval_alloc(&primary.pixels, &sec.pixels, w, h)
         }
         GradeStage::Custom(_) => {
             return Err(GradeError::UnsupportedOnCpu("custom WGSL stage"));
@@ -638,35 +452,15 @@ pub fn evaluate_chain(
 
     for stage in stages {
         match stage {
-            GradeStage::Primary(p) => {
-                for px in &mut cur.pixels {
-                    let rgb = eval_primary([px[0], px[1], px[2]], p);
-                    *px = [rgb[0], rgb[1], rgb[2], sanitize_sample_f32(px[3])];
-                }
-            }
-            GradeStage::Cdl(cdl) => {
-                for px in &mut cur.pixels {
-                    let rgb = eval_cdl([px[0], px[1], px[2]], cdl);
-                    *px = [rgb[0], rgb[1], rgb[2], sanitize_sample_f32(px[3])];
-                }
-            }
-            GradeStage::Lut3d(lut) => {
-                for px in &mut cur.pixels {
-                    let rgb = eval_lut([px[0], px[1], px[2]], lut);
-                    *px = [rgb[0], rgb[1], rgb[2], sanitize_sample_f32(px[3])];
-                }
-            }
+            GradeStage::Primary(p) => PreparedPrimary::from_params(p).eval_in_place(&mut cur.pixels),
+            GradeStage::Cdl(cdl) => PreparedCdl::from_params(cdl).eval_in_place(&mut cur.pixels),
+            GradeStage::Lut3d(lut) => PreparedLut::from_params(lut).eval_in_place(&mut cur.pixels),
             GradeStage::Grain(grain) => {
-                let (wu, hu) = (w as usize, h as usize);
-                if wu > 0 && hu > 0 {
-                    for (y, row) in cur.pixels.chunks_exact_mut(wu).take(hu).enumerate() {
-                        let y = y as u32;
-                        for (x, px) in row.iter_mut().enumerate() {
-                            let rgb = eval_grain_pixel([px[0], px[1], px[2]], x as u32, y, grain);
-                            *px = [rgb[0], rgb[1], rgb[2], sanitize_sample_f32(px[3])];
-                        }
-                    }
-                }
+                PreparedGrain::from_params(grain).eval_in_place(
+                    &mut cur.pixels,
+                    w as usize,
+                    h as usize,
+                );
             }
             GradeStage::Blur(blur) => {
                 if !blur.is_identity() {
@@ -676,23 +470,7 @@ pub fn evaluate_chain(
             }
             GradeStage::Wipe(wipe) => {
                 let sec = secondary.ok_or(GradeError::MissingSecondaryInput)?;
-                let (wu, hu) = (w as usize, h as usize);
-                if wu > 0 && hu > 0 {
-                    let (fw, fh) = (w as f32, h as f32);
-                    for (y, (cur_row, sec_row)) in cur
-                        .pixels
-                        .chunks_exact_mut(wu)
-                        .take(hu)
-                        .zip(sec.pixels.chunks_exact(wu))
-                        .enumerate()
-                    {
-                        let v = (y as f32 + 0.5) / fh;
-                        for (x, (px, &spx)) in cur_row.iter_mut().zip(sec_row).enumerate() {
-                            let u = (x as f32 + 0.5) / fw;
-                            *px = eval_wipe_pixel(*px, spx, [u, v], wipe);
-                        }
-                    }
-                }
+                PreparedWipe::from_params(wipe).eval_in_place(&mut cur.pixels, &sec.pixels, w, h);
             }
             GradeStage::Custom(_) => {
                 return Err(GradeError::UnsupportedOnCpu("custom WGSL stage"));
@@ -739,16 +517,6 @@ fn pcg_hash(v: u32) -> u32 {
 }
 
 #[inline]
-fn grain_sample(cx: u32, cy: u32, seed: u32, channel: u32) -> f32 {
-    let c_seed = seed.wrapping_add(channel.wrapping_mul(2_654_435_761));
-    let h1 = pcg_hash(cx ^ pcg_hash(cy ^ pcg_hash(c_seed)));
-    let h2 = pcg_hash(h1 ^ 0x9E37_79B9);
-    let u1 = (h1 & 0x00FF_FFFF) as f32 * (1.0 / 16_777_215.0);
-    let u2 = (h2 & 0x00FF_FFFF) as f32 * (1.0 / 16_777_215.0);
-    (u1 + u2) - 1.0
-}
-
-#[inline]
 fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     if t <= 0.0 {
         return a;
@@ -783,107 +551,4 @@ fn mix4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn eval_blur_naive_ref(src: &RgbaImageF32, params: &PreviewBlur) -> RgbaImageF32 {
-        let (sigma, k) = params.kernel_params();
-        let inv_two_sigma_sq = 0.5 / (sigma * sigma);
-        let radius = k as i32;
-        let (w, h) = (src.width as usize, src.height as usize);
-        let mut horiz = vec![[0.0f32; 4]; w * h];
-        for y in 0..h {
-            let row = y * w;
-            for x in 0..w {
-                let mut acc = [0.0f32; 4];
-                let mut wsum = 0.0f32;
-                for i in -radius..=radius {
-                    let fi = i as f32;
-                    let weight = (-(fi * fi) * inv_two_sigma_sq).exp();
-                    let sx = (x as i32 + i).clamp(0, w as i32 - 1) as usize;
-                    let p = src.pixels[row + sx];
-                    for c in 0..4 {
-                        acc[c] += p[c] * weight;
-                    }
-                    wsum += weight;
-                }
-                let inv = 1.0 / wsum.max(1e-6);
-                horiz[row + x] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
-            }
-        }
-        let mut out = vec![[0.0f32; 4]; w * h];
-        for y in 0..h {
-            let row = y * w;
-            for x in 0..w {
-                let mut acc = [0.0f32; 4];
-                let mut wsum = 0.0f32;
-                for i in -radius..=radius {
-                    let fi = i as f32;
-                    let weight = (-(fi * fi) * inv_two_sigma_sq).exp();
-                    let sy = (y as i32 + i).clamp(0, h as i32 - 1) as usize;
-                    let p = horiz[sy * w + x];
-                    for c in 0..4 {
-                        acc[c] += p[c] * weight;
-                    }
-                    wsum += weight;
-                }
-                let inv = 1.0 / wsum.max(1e-6);
-                out[row + x] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
-            }
-        }
-        RgbaImageF32 {
-            width: src.width,
-            height: src.height,
-            pixels: out,
-        }
-    }
-
-    #[test]
-    fn precomputed_blur_matches_naive_reference_within_ieee754_parity() {
-        for (w, h, sigma) in [
-            (1u32, 1u32, 2.0f32),
-            (2, 5, 4.0),
-            (7, 2, 3.5),
-            (17, 11, 6.25),
-        ] {
-            let pixels: Vec<[f32; 4]> = (0..(w * h) as usize)
-                .map(|i| {
-                    let f = i as f32;
-                    [
-                        (f * 0.37).sin() * 1.5,
-                        (f * 0.71).cos() * 0.8 + 0.4,
-                        ((i % 7) as f32) * 0.25 - 0.2,
-                        ((i % 5) as f32) * 0.2,
-                    ]
-                })
-                .collect();
-            let img = RgbaImageF32::new(w, h, pixels).unwrap();
-            let blur = PreviewBlur::new(sigma);
-            let actual = eval_blur_separable(&img, &blur);
-            let expected = eval_blur_naive_ref(&img, &blur);
-            assert_eq!(actual.pixels.len(), expected.pixels.len());
-            for (a, e) in actual.pixels.iter().zip(&expected.pixels) {
-                for c in 0..4 {
-                    assert_eq!(
-                        a[c].to_bits(),
-                        e[c].to_bits(),
-                        "mismatch at w={w} h={h} c={c}"
-                    );
-                }
-            }
-        }
-
-        let boundary = RgbaImageF32::solid(3, 3, [1e16, -1e16, 0.5, 1e16]).unwrap();
-        let blur = PreviewBlur::new(2.0);
-        let actual = eval_blur_separable(&boundary, &blur);
-        let expected = eval_blur_naive_ref(&boundary, &blur);
-        for (a, e) in actual.pixels.iter().zip(&expected.pixels) {
-            for c in 0..4 {
-                assert_eq!(a[c].to_bits(), e[c].to_bits(), "boundary mismatch c={c}");
-            }
-        }
-    }
 }

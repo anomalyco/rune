@@ -785,3 +785,101 @@ fn evaluate_chain_fused_stage_zero_and_in_place_blur_match_reference_bit_exact()
         Err(GradeError::MissingSecondaryInput)
     );
 }
+
+fn eval_blur_naive_ref(src: &RgbaImageF32, params: &PreviewBlur) -> RgbaImageF32 {
+    let (sigma, k) = params.kernel_params();
+    let inv_two_sigma_sq = 0.5 / (sigma * sigma);
+    let radius = k as i32;
+    let (w, h) = (src.width as usize, src.height as usize);
+    let mut horiz = vec![[0.0f32; 4]; w * h];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = [0.0f32; 4];
+            let mut wsum = 0.0f32;
+            for i in -radius..=radius {
+                let fi = i as f32;
+                let weight = (-(fi * fi) * inv_two_sigma_sq).exp();
+                let sx = (x as i32 + i).clamp(0, w as i32 - 1) as usize;
+                let p = src.pixels[row + sx];
+                for c in 0..4 {
+                    acc[c] += p[c] * weight;
+                }
+                wsum += weight;
+            }
+            let inv = 1.0 / wsum.max(1e-6);
+            horiz[row + x] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+        }
+    }
+    let mut out = vec![[0.0f32; 4]; w * h];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = [0.0f32; 4];
+            let mut wsum = 0.0f32;
+            for i in -radius..=radius {
+                let fi = i as f32;
+                let weight = (-(fi * fi) * inv_two_sigma_sq).exp();
+                let sy = (y as i32 + i).clamp(0, h as i32 - 1) as usize;
+                let p = horiz[sy * w + x];
+                for c in 0..4 {
+                    acc[c] += p[c] * weight;
+                }
+                wsum += weight;
+            }
+            let inv = 1.0 / wsum.max(1e-6);
+            out[row + x] = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+        }
+    }
+    RgbaImageF32 {
+        width: src.width,
+        height: src.height,
+        pixels: out,
+    }
+}
+
+#[test]
+fn precomputed_blur_matches_naive_reference_within_ieee754_parity() {
+    for (w, h, sigma) in [
+        (1u32, 1u32, 2.0f32),
+        (2, 5, 4.0),
+        (7, 2, 3.5),
+        (17, 11, 6.25),
+    ] {
+        let pixels: Vec<[f32; 4]> = (0..(w * h) as usize)
+            .map(|i| {
+                let f = i as f32;
+                [
+                    (f * 0.37).sin() * 1.5,
+                    (f * 0.71).cos() * 0.8 + 0.4,
+                    ((i % 7) as f32) * 0.25 - 0.2,
+                    ((i % 5) as f32) * 0.2,
+                ]
+            })
+            .collect();
+        let img = RgbaImageF32::new(w, h, pixels).unwrap();
+        let blur = PreviewBlur::new(sigma);
+        let actual = eval_blur_separable(&img, &blur);
+        let expected = eval_blur_naive_ref(&img, &blur);
+        assert_eq!(actual.pixels.len(), expected.pixels.len());
+        for (a, e) in actual.pixels.iter().zip(&expected.pixels) {
+            for c in 0..4 {
+                assert_eq!(
+                    a[c].to_bits(),
+                    e[c].to_bits(),
+                    "mismatch at w={w} h={h} c={c}"
+                );
+            }
+        }
+    }
+
+    let boundary = RgbaImageF32::solid(3, 3, [1e16, -1e16, 0.5, 1e16]).unwrap();
+    let blur = PreviewBlur::new(2.0);
+    let actual = eval_blur_separable(&boundary, &blur);
+    let expected = eval_blur_naive_ref(&boundary, &blur);
+    for (a, e) in actual.pixels.iter().zip(&expected.pixels) {
+        for c in 0..4 {
+            assert_eq!(a[c].to_bits(), e[c].to_bits(), "boundary mismatch c={c}");
+        }
+    }
+}
