@@ -7,7 +7,7 @@ use super::*;
 #[doc(hidden)] pub mod hold;
 #[doc(hidden)] pub mod interaction;
 #[doc(hidden)] pub use hold::{HoverHold, TextHoverState};
-use hold::{Within, sync_within_paths};
+use hold::{Within, sync_within_paths_tree};
 
 /// `inner` is `outer` or inside it.
 #[doc(hidden)] pub fn holds(outer: &str, inner: &str) -> bool {
@@ -288,7 +288,7 @@ impl RuntimeCore {
                 let path = self.tree.node(i).path.as_str();
                 if !self.pointer.hover_within.iter().any(|p| p == path) && self.tree.node(i).handlers.hover_delay == [0.0; 2] { self.frame.queue.push(Action::HoverChange(self.tree.node(i).path.clone(), true)); }
             }
-            sync_within_paths(&mut self.pointer.hover_within, &self.tree.nodes, inside);
+            sync_within_paths_tree(&mut self.pointer.hover_within, &self.tree, inside);
         } else {
             let kept: Vec<String> = self.pointer.hover_within.iter().filter(|p| self.within_stays(p, inside)).cloned().collect();
             for path in &self.pointer.hover_within {

@@ -328,7 +328,7 @@ impl RuntimeCore {
                 || self.subtree_unmounted(j)
                 || nj.hidden()
                 || nj.focus.disabled
-                || ancestor_disabled(&self.tree.nodes, j)
+                || ancestor_disabled_tree(&self.tree, j)
             {
                 continue;
             }
@@ -338,7 +338,7 @@ impl RuntimeCore {
             found = Some(j);
         }
         let vl = found?;
-        if !items.iter().all(|&j| path_inside(&self.tree.nodes, j, vl)) {
+        if !items.iter().all(|&j| path_inside(&self.tree, j, vl)) {
             return None;
         }
         Some(vl)
@@ -353,7 +353,7 @@ impl RuntimeCore {
 
     /// Returns the logical item index in `v` whose direct row child of `vl` contains `node_idx`.
     fn virtual_row_of_node(&self, vl: usize, v: &VirtualList, node_idx: usize) -> Option<usize> {
-        let row_node = ancestor_indices(&self.tree.nodes, Some(node_idx))
+        let row_node = ancestor_indices(&self.tree, Some(node_idx))
             .find(|&p| self.tree.parent_of(p) == Some(vl))?;
         let key = self.tree.node(row_node).key.as_deref()?;
         v.index_of(key)
@@ -567,7 +567,7 @@ impl RuntimeCore {
     ) -> bool {
         if let Some(target) = self.focused_index()
             && let Some(anchor) = self.live(row_path)
-            && path_inside(&self.tree.nodes, target, anchor)
+            && path_inside(&self.tree, target, anchor)
         {
             if target != anchor {
                 let target_path = self.tree.node(target).path.to_string();

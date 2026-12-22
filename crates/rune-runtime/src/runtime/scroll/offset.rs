@@ -293,11 +293,11 @@ impl RuntimeCore {
     /// First node matching `Node::named(key)` and `pred(i)`: `O(1)` via `KeyIndex` + `find_path`
     /// when `KeyIndex` describes the current tree, else a linear scan.
     #[doc(hidden)] pub fn find_named_node(&self, key: &str, pred: impl Fn(usize) -> bool) -> Option<usize> {
-        let found = if let Some(ix) = self.key_index_for(&self.tree.nodes) {
+        let found = if let Some(ix) = self.key_index() {
             let by_path = self.tree.find_path(key, &pred);
             let by_key = crate::runtime::key_index::tails(key)
                 .filter_map(|tail| {
-                    ix.keyed(&self.tree.nodes, tail).find(|&i| {
+                    ix.keyed_tree(&self.tree, tail).find(|&i| {
                         let n = self.tree.node(i);
                         crate::flight::selects(key, &n.path, n.key.as_deref()) && pred(i)
                     })

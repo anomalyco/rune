@@ -1,6 +1,6 @@
 use rune_layout::prelude::{CompactLength, CoreStyle, Display, FlexboxContainerStyle};
 #[cfg(feature = "media")] use super::super::HashMap;
-use super::super::{Color, HashSet, LayoutEngine, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore, group_paint_lit, over, paint, paint_tracks, premul, step_up, types};
+use super::super::{Color, HashSet, LayoutEngine, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore, anchor, group_paint_lit, over, paint, paint_tracks, premul, types};
 pub use rune_el::runtime::elements::inspect::{FlexAlign, FlexDirection, FlexInfo, FlexJustify, FlexWrap, FrameDamage, PresentedDamage};
 #[doc(hidden)] pub use rune_el::runtime::elements::inspect::LastDamage;
 
@@ -63,19 +63,20 @@ fn resolve_compact(raw: CompactLength, basis: f32) -> f32 {
     (margin, layout)
 }
 
-/// Walks up from `nodes[i]` to find the innermost enclosing `memo` / `region` `(path, version)`.
-#[doc(hidden)] pub fn innermost_memo(nodes: &[Node], i: usize) -> Option<(String, u64)> {
+/// Walks up from `tree.node(i)` to find the innermost enclosing `memo` / `region` `(path, version)`.
+#[doc(hidden)] pub fn innermost_memo(tree: &types::TreeState, i: usize) -> Option<(String, u64)> {
     let mut cur = i;
     let mut steps = 0usize;
+    let limit = tree.live_len();
     loop {
-        if let Some((id, version)) = nodes[cur].cold.get().and_then(|c| c.memo.as_ref()) {
+        if let Some((id, version)) = tree.node(cur).cold.get().and_then(|c| c.memo.as_ref()) {
             return Some((id.to_string(), *version));
         }
         steps += 1;
-        if steps >= nodes.len() {
+        if steps >= limit {
             return None;
         }
-        cur = step_up(nodes, cur)?;
+        cur = anchor::step_up_tree(tree, cur)?;
     }
 }
 
@@ -245,14 +246,26 @@ impl types::TreeState {
     /// by one), matching accessibility subtree suppression.
     #[inline]
     #[doc(hidden)] pub fn node_is_secure(&self, i: usize) -> bool {
-        if self.input_indices.is_fresh(self.nodes_gen(), &self.nodes) {
+        if self.fresh_input_indices().is_some() {
             return self.has_secure_nodes
-                && self
-                    .nodes
-                    .get(i)
-                    .is_some_and(|n| n.in_secure() || n.is_secure());
+                && self.get_node(i).is_some_and(|n| n.in_secure() || n.is_secure());
         }
-        Self::node_is_secure_in(&self.nodes, i)
+        self.node_is_secure_slow(i)
+    }
+
+    #[inline(never)]
+    fn node_is_secure_slow(&self, i: usize) -> bool {
+        let Some(first) = self.get_node(i) else { return false };
+        if first.in_secure() || first.is_secure() { return true; }
+        let (limit, mut cur, mut steps) = (self.live_len(), first.parent(), 1usize);
+        while let Some(j) = cur {
+            if steps >= limit { break; }
+            let Some(n) = self.get_node(j) else { break };
+            if n.in_secure() || n.is_secure() { return true; }
+            cur = n.parent();
+            steps += 1;
+        }
+        false
     }
 
     /// Whether an element path is secure itself or lies inside a secure ancestor, hidden or

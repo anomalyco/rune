@@ -293,10 +293,10 @@ impl RuntimeCore {
                 }
             }
             (None, Some(k), _) if shift => {
-                let key = tab_sort_key(&self.tree.nodes, k);
+                let key = tab_sort_key(&self.tree, k);
                 match order
                     .iter()
-                    .rposition(|&j| tab_sort_key(&self.tree.nodes, j) < key)
+                    .rposition(|&j| tab_sort_key(&self.tree, j) < key)
                 {
                     Some(pos) => Some(pos),
                     None if exit_at_boundary => None,
@@ -304,10 +304,10 @@ impl RuntimeCore {
                 }
             }
             (None, Some(k), _) => {
-                let key = tab_sort_key(&self.tree.nodes, k);
+                let key = tab_sort_key(&self.tree, k);
                 match order
                     .iter()
-                    .position(|&j| tab_sort_key(&self.tree.nodes, j) > key)
+                    .position(|&j| tab_sort_key(&self.tree, j) > key)
                 {
                     Some(pos) => Some(pos),
                     None if exit_at_boundary => None,
@@ -316,7 +316,7 @@ impl RuntimeCore {
             }
             (None, None, Some(key)) if shift => match order
                 .iter()
-                .rposition(|&j| tab_sort_key(&self.tree.nodes, j) < key)
+                .rposition(|&j| tab_sort_key(&self.tree, j) < key)
             {
                 Some(pos) => Some(pos),
                 None if exit_at_boundary => None,
@@ -324,7 +324,7 @@ impl RuntimeCore {
             },
             (None, None, Some(key)) => match order
                 .iter()
-                .position(|&j| tab_sort_key(&self.tree.nodes, j) >= key)
+                .position(|&j| tab_sort_key(&self.tree, j) >= key)
             {
                 Some(pos) => Some(pos),
                 None if exit_at_boundary => None,
@@ -367,7 +367,7 @@ impl RuntimeCore {
         let target_is_shared_input = target_is_input && !self.is_node_local_only(target);
         let (input_focus_changed, shared_input_focus_changed) = if let Some(host) = self
             .caret_row_stops_host_of(target)
-            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
+            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree, h, l)))
         {
             self.enter_caret_row_stops_host(app, host, shift, &tab_ctx, tx);
             let (after_is_input, after_is_shared_input) = match self.focused_index() {
@@ -439,7 +439,7 @@ impl RuntimeCore {
         tx.local_only = true;
         if let Some(host) = self
             .caret_row_stops_host_of(target)
-            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
+            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree, h, l)))
         {
             self.enter_caret_row_stops_host(app, host, backward, &tab_ctx, &mut tx);
         } else {
@@ -567,7 +567,7 @@ impl RuntimeCore {
         tx.local_only = true;
         if let Some(caret_host) = self
             .caret_row_stops_host_of(target)
-            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
+            .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree, h, l)))
         {
             self.enter_caret_row_stops_host(app, caret_host, back, &tab_ctx, &mut tx);
         } else {
@@ -604,7 +604,7 @@ impl RuntimeCore {
         if let Some(lp) = ctx.layer_scope_path.as_deref()
             && let Some(layer) = self.live(lp)
         {
-            order.retain(|&i| path_inside(&self.tree.nodes, i, layer));
+            order.retain(|&i| path_inside(&self.tree, i, layer));
         }
         if let Some(sp) = ctx.clamp_scope_path.as_deref() {
             if let Some(scope) = self.clamp_scope_node(sp) {

@@ -22,13 +22,18 @@ mod target;
 #[doc(hidden)] pub use keeps::{Hold, Keep, Reveal, keep_y};
 #[doc(hidden)]
 pub use target::target_shift;
-use target::{sticky_horizontal_axis, sticky_vertical_axis};
-use virtual_stack::{virtual_sticky_section, virtual_sticky_stack_inset};
+use target::{sticky_horizontal_axis_tree, sticky_vertical_axis_tree};
+use virtual_stack::{virtual_sticky_section_tree, virtual_sticky_stack_inset_tree};
 
 /// The nearest vertical scroll viewport around node `i` of `nodes`.
 #[doc(hidden)] pub fn vertical_viewport(nodes: &[Node], i: usize) -> Option<usize> {
     std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent())
         .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
+}
+/// `TreeState` counterpart of [`vertical_viewport`].
+#[doc(hidden)] pub fn vertical_viewport_tree(tree: &types::TreeState, i: usize) -> Option<usize> {
+    std::iter::successors(tree.parent_of(i), |&p| tree.parent_of(p))
+        .find(|&p| { let n = tree.node(p); n.scroll.is_some() && n.scroll_axes.y() })
 }
 
 /// Rigid-translation / stationary regime for a vertical `.sticky_top` header inside a vertical
@@ -73,18 +78,16 @@ use virtual_stack::{virtual_sticky_section, virtual_sticky_stack_inset};
 /// when node `i` sits inside a `Flow::Rtl` parent unless `El::unmirrored` keeps it physical,
 /// matching Rune's `El::pin` / child-placement mirroring rule.
 #[inline]
-#[doc(hidden)] pub fn resolve_horizontal_edge(nodes: &[Node], i: usize, edge: StickyEdge) -> StickyEdge {
-    let mirror = nodes[i].parent().is_some_and(|p| {
-        nodes[p].flow() == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing
-    });
-    if !mirror {
-        return edge;
-    }
-    match edge {
-        StickyEdge::Left => StickyEdge::Right,
-        StickyEdge::Right => StickyEdge::Left,
-        other => other,
-    }
+fn resolve_horizontal_edge_of(n: &Node, parent: Option<&Node>, edge: StickyEdge) -> StickyEdge {
+    if !parent.is_some_and(|p| p.flow() == crate::el::Flow::Rtl && n.pin() == crate::el::Pin::Flowing) { return edge; }
+    match edge { StickyEdge::Left => StickyEdge::Right, StickyEdge::Right => StickyEdge::Left, other => other }
+}
+#[inline] #[doc(hidden)] pub fn resolve_horizontal_edge(nodes: &[Node], i: usize, edge: StickyEdge) -> StickyEdge {
+    resolve_horizontal_edge_of(&nodes[i], nodes[i].parent().map(|p| &nodes[p]), edge)
+}
+#[inline] #[doc(hidden)] pub fn resolve_horizontal_edge_tree(tree: &types::TreeState, i: usize, edge: StickyEdge) -> StickyEdge {
+    let n = tree.node(i);
+    resolve_horizontal_edge_of(n, n.parent().map(|p| tree.node(p)), edge)
 }
 
 /// How far a sticky box with edges `top`, `bottom`, `left` and `right` moves from where
@@ -223,30 +226,29 @@ impl requests::ScrollTables {
                 let oh = if old_s == s { Some(h) } else { h.checked_sub(s).and_then(|d| old_s.checked_add(d)) };
                 oh.and_then(|oh| self.stuck.get(oh))
                     .is_some_and(|st| st[1] > 0.0)
-                    && self.sticky_y_of(&tree.nodes, h).is_some_and(|(edge, ..)| edge == StickyEdge::Top)
+                    && self.sticky_y_of_tree(tree, h).is_some_and(|(edge, ..)| edge == StickyEdge::Top)
             })
     }
 
     /// Node `i`'s vertical sticky constraint `(edge, inset, tail)`: a `Hold`'s, else its own.
-    #[inline]
-    #[doc(hidden)] pub fn sticky_y_of(&self, nodes: &[Node], i: usize) -> Option<(StickyEdge, f32, bool)> {
+    #[inline] #[doc(hidden)] pub fn sticky_y_of(&self, nodes: &[Node], i: usize) -> Option<(StickyEdge, f32, bool)> {
         if let Some(h) = self.hold_of(&nodes[i].path) { return Some((StickyEdge::Top, h.inset, false)); }
         nodes[i].sticky.as_deref().and_then(crate::el::Sticky::vertical)
     }
-
-    /// Node `i`'s resolved physical horizontal sticky constraint `(edge, inset)`, with
-    /// `Direction::Rtl` mirroring applied unless `El::unmirrored` opts out.
-    #[inline]
-    #[doc(hidden)] pub fn sticky_x_of(&self, nodes: &[Node], i: usize) -> Option<(StickyEdge, f32)> {
-        let (edge, inset) = nodes[i].sticky.as_deref().and_then(crate::el::Sticky::horizontal)?;
-        Some((resolve_horizontal_edge(nodes, i, edge), inset))
+    /// `TreeState` counterpart of [`Self::sticky_y_of`].
+    #[inline] #[doc(hidden)] pub fn sticky_y_of_tree(&self, tree: &types::TreeState, i: usize) -> Option<(StickyEdge, f32, bool)> {
+        let n = tree.node(i);
+        if let Some(h) = self.hold_of(&n.path) { return Some((StickyEdge::Top, h.inset, false)); }
+        n.sticky.as_deref().and_then(crate::el::Sticky::vertical)
     }
-
-    /// Node `i`'s primary sticky constraint (vertical if present, else horizontal), for callers
-    /// checking whether a node is sticky on any axis.
-    #[inline]
-    #[doc(hidden)] pub fn sticky_of(&self, nodes: &[Node], i: usize) -> Option<(StickyEdge, f32, bool)> {
-        self.sticky_y_of(nodes, i).or_else(|| self.sticky_x_of(nodes, i).map(|(e, inset)| (e, inset, false)))
+    /// Node `i`'s resolved physical horizontal sticky constraint `(edge, inset)`, with RTL mirroring.
+    #[inline] #[doc(hidden)] pub fn sticky_x_of(&self, tree: &types::TreeState, i: usize) -> Option<(StickyEdge, f32)> {
+        let (edge, inset) = tree.node(i).sticky.as_deref().and_then(crate::el::Sticky::horizontal)?;
+        Some((resolve_horizontal_edge_tree(tree, i, edge), inset))
+    }
+    /// Node `i`'s primary sticky constraint (vertical if present, else horizontal).
+    #[inline] #[doc(hidden)] pub fn sticky_of(&self, tree: &types::TreeState, i: usize) -> Option<(StickyEdge, f32, bool)> {
+        self.sticky_y_of_tree(tree, i).or_else(|| self.sticky_x_of(tree, i).map(|(e, inset)| (e, inset, false)))
     }
 }
 
@@ -287,7 +289,7 @@ impl RuntimeCore {
 
     /// The nearest vertical scroll viewport around node `i`.
     #[doc(hidden)] pub fn viewport_of(&self, i: usize) -> Option<usize> {
-        vertical_viewport(&self.tree.nodes, i)
+        vertical_viewport_tree(&self.tree, i)
     }
 
     /// Whether a `Tx::keep_on_screen` holds a stuck header (`Hold`).
@@ -299,19 +301,19 @@ impl RuntimeCore {
     /// Node `i`'s vertical sticky constraint: a `Hold`'s, else its own.
     #[inline]
     #[doc(hidden)] pub fn sticky_y_of(&self, i: usize) -> Option<(StickyEdge, f32, bool)> {
-        self.scroll.sticky_y_of(&self.tree.nodes, i)
+        self.scroll.sticky_y_of_tree(&self.tree, i)
     }
 
     /// Node `i`'s resolved physical horizontal sticky constraint.
     #[inline]
     #[doc(hidden)] pub fn sticky_x_of(&self, i: usize) -> Option<(StickyEdge, f32)> {
-        self.scroll.sticky_x_of(&self.tree.nodes, i)
+        self.scroll.sticky_x_of(&self.tree, i)
     }
 
     /// Node `i`'s primary sticky constraint (vertical if present, else horizontal).
     #[inline]
     #[doc(hidden)] pub fn sticky_of(&self, i: usize) -> Option<(StickyEdge, f32, bool)> {
-        self.scroll.sticky_of(&self.tree.nodes, i)
+        self.scroll.sticky_of(&self.tree, i)
     }
 
     /// `El::stuck_fade`: how much of node `i`'s children show, drawn with its top at `drawn`
@@ -339,7 +341,7 @@ impl RuntimeCore {
         // A sticky section header in a virtual list sticks across its section (up to the next
         // header or the list's end) rather than the list's currently mounted window box.
         if let Some(p) = n.parent()
-            && let Some((v, row_idx, depth, sec_start, sec_end)) = virtual_sticky_section(&self.tree.nodes, &self.commit.virtuals, i, p, edge)
+            && let Some((v, row_idx, depth, sec_start, sec_end)) = virtual_sticky_section_tree(&self.tree, &self.commit.virtuals, i, p, edge)
         {
             // The list's drawn content top carries `virtual_growth_origin(p)` and its Taffy spacer.
             let origin = self.virtual_growth_origin(p);
@@ -347,7 +349,7 @@ impl RuntimeCore {
             frame[2] = (base + (sec_start - origin)) as f32;
             frame[3] = (base + (sec_end - origin)) as f32;
             if depth > 0 && frame[0].is_finite() {
-                frame[0] += virtual_sticky_stack_inset(&self.tree.nodes, Some(&self.scroll), v, i, p, row_idx, depth, |an| {
+                frame[0] += virtual_sticky_stack_inset_tree(&self.tree, Some(&self.scroll), v, i, p, row_idx, depth, |an| {
                     let rh = self.paint.row_h_at(an);
                     if rh >= 0.0 { rh } else { self.scene.presented(self.tree.node(an).id).map_or_else(|| self.node_h(self.tree.node(an)), |pr| pr.rect.h) }
                 });
@@ -468,59 +470,43 @@ impl RuntimeCore {
         if !self.tree.has_sticky {
             return (0.0, 0.0);
         }
-        let nodes = &self.tree.nodes;
-        let geom = self.tree.geom(&self.commit.layout);
+        let tree = &self.tree;
+        let geom = tree.geom(&self.commit.layout);
         let scrolls = &self.scroll.scrolls;
         let virtuals = &self.commit.virtuals;
         let s = scroll_idx;
-        let list_t = geom.target(nodes, list_idx);
+        let list_t = geom.target_of(tree.node(list_idx), geom.origin(list_idx));
         let (list_cross_lo, list_cross_hi) = if horizontal { (list_t[1], list_t[3]) } else { (list_t[0], list_t[2]) };
         let check_cross = list_cross_hi > list_cross_lo;
         let (mut leading, mut trailing) = (0.0_f64, 0.0_f64);
         self.for_each_sticky_candidate(Some(s), |a| {
             if horizontal {
-                let Some((edge, inset)) = self.scroll.sticky_x_of(nodes, a) else { return };
-                if self.tree.node(a).hidden() || self.subtree_exiting(a) { return; }
-                let Some(p) = self.tree.parent_of(a) else { return };
-                let Some(vp) = std::iter::successors(Some(p), |&u| self.tree.parent_of(u))
-                    .find(|&u| self.tree.node(u).scroll.is_some() && self.tree.node(u).scroll_axes.x())
+                let Some((edge, inset)) = self.scroll.sticky_x_of(tree, a) else { return };
+                let na = tree.node(a);
+                if na.hidden() || self.subtree_exiting(a) { return; }
+                let Some(p) = tree.parent_of(a) else { return };
+                let Some(vp) = std::iter::successors(Some(p), |&u| tree.parent_of(u))
+                    .find(|&u| tree.node(u).scroll.is_some() && tree.node(u).scroll_axes.x())
                 else { return };
                 if vp != s { return; }
-                let at = geom.target(nodes, a);
-                if check_cross
-                    && at[3] > at[1]
-                    && (at[3] <= list_cross_lo || at[1] >= list_cross_hi)
-                {
-                    return;
-                }
-                let (left, right, band_w, dx) =
-                    sticky_horizontal_axis(nodes, geom, scrolls, (a, p, s), (edge, inset), 0.0);
+                let at = geom.target_of(na, geom.origin(a));
+                if check_cross && at[3] > at[1] && (at[3] <= list_cross_lo || at[1] >= list_cross_hi) { return; }
+                let (left, right, band_w, dx) = sticky_horizontal_axis_tree(tree, geom, scrolls, (a, p, s), (edge, inset), 0.0);
                 if edge == StickyEdge::Left && dx > 0.0 {
                     leading = leading.max(f64::from((right + dx).max(0.0)));
                 } else if edge == StickyEdge::Right && dx < 0.0 {
                     trailing = trailing.max(f64::from((band_w - (left + dx)).max(0.0)));
                 }
             } else {
-                let Some((edge, inset, tail)) = self.scroll.sticky_y_of(nodes, a) else { return };
-                if self.tree.node(a).hidden() || self.subtree_exiting(a) { return; }
-                let Some(p) = self.tree.parent_of(a) else { return };
-                if vertical_viewport(nodes, a) != Some(s) { return; }
-                let at = geom.target(nodes, a);
-                if check_cross
-                    && at[2] > at[0]
-                    && (at[2] <= list_cross_lo || at[0] >= list_cross_hi)
-                {
-                    return;
-                }
-                let (top, bottom, band_h, dy) = sticky_vertical_axis(
-                    nodes,
-                    geom,
-                    scrolls,
-                    virtuals,
-                    (a, p, s),
-                    (edge, inset, tail),
-                    (true, 0.0),
-                );
+                let Some((edge, inset, tail)) = self.scroll.sticky_y_of_tree(tree, a) else { return };
+                let na = tree.node(a);
+                if na.hidden() || self.subtree_exiting(a) { return; }
+                let Some(p) = tree.parent_of(a) else { return };
+                if vertical_viewport_tree(tree, a) != Some(s) { return; }
+                let at = geom.target_of(na, geom.origin(a));
+                if check_cross && at[2] > at[0] && (at[2] <= list_cross_lo || at[0] >= list_cross_hi) { return; }
+                let p_origin = if p == s { 0.0 } else { self.virtual_layout_origin_between(p, s) };
+                let (top, bottom, band_h, dy) = sticky_vertical_axis_tree(tree, geom, scrolls, virtuals, (a, p, s), (edge, inset, tail), (true, 0.0), p_origin);
                 if edge == StickyEdge::Top && dy > 0.0 {
                     leading = leading.max(f64::from((bottom + dy).max(0.0)));
                 } else if edge == StickyEdge::Bottom && dy < 0.0 {
@@ -576,7 +562,6 @@ impl RuntimeCore {
         {
             return Err(());
         }
-        let nodes = &self.tree.nodes;
         let node = self.tree.node(node_idx);
         let Some(sticky) = node.sticky.as_deref() else {
             return Err(());
@@ -596,7 +581,7 @@ impl RuntimeCore {
         };
         if super::edge::sticky_band_for(&self.scroll.sticky_bands, p)
             .is_some_and(|b| p != viewport_idx || b.left.is_some() || b.right.is_some())
-            || vertical_viewport(nodes, node_idx) != Some(viewport_idx)
+            || vertical_viewport_tree(&self.tree, node_idx) != Some(viewport_idx)
         {
             return Err(());
         }
@@ -641,7 +626,7 @@ impl RuntimeCore {
         let p_origin = if p == viewport_idx {
             0.0
         } else {
-            virtual_layout_origin_between_in(nodes, &self.commit.virtuals, p, Some(viewport_idx))
+            self.virtual_layout_origin_between(p, viewport_idx)
         };
         let origin = p_origin
             + if self.tree.node(p).virtual_list() {
@@ -661,12 +646,12 @@ impl RuntimeCore {
         let mut b0 = if p == viewport_idx {
             f64::INFINITY
         } else if let Some((v, row_idx, depth, _, sec_end)) =
-            virtual_sticky_section(nodes, &self.commit.virtuals, node_idx, p, StickyEdge::Top)
+            virtual_sticky_section_tree(&self.tree, &self.commit.virtuals, node_idx, p, StickyEdge::Top)
         {
             if depth > 0 {
                 depth_zero = false;
-                stack_inset = f64::from(virtual_sticky_stack_inset(
-                    nodes, Some(&self.scroll), v, node_idx, p, row_idx, depth, |an| self.node_h(self.tree.node(an)),
+                stack_inset = f64::from(virtual_sticky_stack_inset_tree(
+                    &self.tree, Some(&self.scroll), v, node_idx, p, row_idx, depth, |an| self.node_h(self.tree.node(an)),
                 ));
                 if !stack_inset.is_finite() { return Err(()); }
             }
@@ -693,12 +678,7 @@ impl RuntimeCore {
                 break;
             }
             if self.paint.row_h_at(a) >= 0.0 {
-                let a_origin = virtual_layout_origin_between_in(
-                    nodes,
-                    &self.commit.virtuals,
-                    a,
-                    Some(viewport_idx),
-                );
+                let a_origin = self.virtual_layout_origin_between(a, viewport_idx);
                 let a_pins = self.node_inset(self.tree.node(a));
                 let a_bot = f64::from(self.node_target(a)[3]) - st_y - f64::from(a_pins[3]) + a_origin;
                 b0 = b0.min(a_bot);

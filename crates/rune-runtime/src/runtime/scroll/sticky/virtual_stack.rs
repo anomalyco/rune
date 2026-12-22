@@ -22,6 +22,26 @@ use super::*;
     Some((v, row_idx, depth, v.item_offset(row_idx), sec_end))
 }
 
+/// `TreeState` counterpart of [`virtual_sticky_section`].
+#[inline]
+#[doc(hidden)] pub fn virtual_sticky_section_tree<'a>(
+    tree: &types::TreeState,
+    virtuals: &'a HashMap<String, crate::el::virtual_list::VirtualList>,
+    node: usize,
+    parent: usize,
+    edge: StickyEdge,
+) -> Option<(&'a crate::el::virtual_list::VirtualList, usize, u8, f64, f64)> {
+    let pn = tree.node(parent);
+    if edge != StickyEdge::Top || !pn.virtual_list() {
+        return None;
+    }
+    let key = tree.node(node).key.as_deref()?;
+    let v = virtuals.get(pn.path.as_str())?;
+    let row_idx = v.index_of(key)?;
+    let (depth, sec_end) = v.sticky_section(row_idx)?;
+    Some((v, row_idx, depth, v.item_offset(row_idx), sec_end))
+}
+
 /// Cumulative vertical sticky stacking inset (in points) contributed by active sticky ancestors
 /// (`depth < d`) strictly above `row_idx` inside virtual list `parent`, so a depth-`d` header
 /// sticks directly below its stuck ancestor stack.
@@ -78,6 +98,61 @@ use super::*;
     sum
 }
 
+/// `TreeState` counterpart of [`virtual_sticky_stack_inset`].
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn virtual_sticky_stack_inset_tree(
+    tree: &types::TreeState,
+    scroll_tables: Option<&requests::ScrollTables>,
+    v: &crate::el::virtual_list::VirtualList,
+    node: usize,
+    parent: usize,
+    row_idx: usize,
+    depth: u8,
+    mut height_of: impl FnMut(usize) -> f32,
+) -> f32 {
+    if depth == 0 { return 0.0; }
+    let ancestors = v.sticky_ancestors(row_idx);
+    if ancestors.is_empty() { return 0.0; }
+    let anc_slice = ancestors.as_slice();
+    let (mut matched, mut sum) = (0usize, 0.0f32);
+    let mut visit = |j: usize, matched: &mut usize, sum: &mut f32| {
+        let n = tree.node(j);
+        if n.sticky.is_some()
+            && let Some(key) = n.key.as_deref()
+            && let Some(rel) = anc_slice[*matched..].iter().position(|&ah| v.keys[ah].as_str() == key)
+        {
+            let target = *matched + rel;
+            for &skipped in &anc_slice[*matched..target] { *sum += v.item_extent(skipped).max(0.0); }
+            let h = height_of(j).max(0.0);
+            let own_inset = match scroll_tables
+                .and_then(|st| st.sticky_y_of_tree(tree, j))
+                .or_else(|| n.sticky.as_deref().and_then(crate::el::Sticky::vertical))
+            {
+                Some((StickyEdge::Top, ins, tail)) => if tail { ins - h } else { ins },
+                _ => 0.0,
+            };
+            *sum += h + own_inset;
+            *matched = target + 1;
+        }
+    };
+    if tree.topo_is_synced() {
+        let node_present = tree.is_present(node);
+        for j in tree.children(parent) {
+            if j == node || matched >= anc_slice.len() { break; }
+            if node_present && tree.is_exiting(j) { continue; }
+            visit(j, &mut matched, &mut sum);
+        }
+    } else {
+        let mut j = parent + 1;
+        while j < node && matched < anc_slice.len() {
+            if tree.parent_of(j) == Some(parent) { visit(j, &mut matched, &mut sum); }
+            j += 1;
+        }
+    }
+    for &rest in &anc_slice[matched..] { sum += v.item_extent(rest).max(0.0); }
+    sum
+}
+
 impl RuntimeCore {
     /// Maximum device-pixel bottom edge across mounted active sticky ancestors (`depth_an < depth`)
     /// of virtual top-sticky header `i` inside virtual list `parent`, so deeper headers pushed
@@ -92,7 +167,7 @@ impl RuntimeCore {
         scale_ratio: Option<f32>,
     ) -> Option<f32> {
         let (v, row_idx, depth, _, _) =
-            virtual_sticky_section(&self.tree.nodes, &self.commit.virtuals, i, parent, edge)?;
+            virtual_sticky_section_tree(&self.tree, &self.commit.virtuals, i, parent, edge)?;
         if depth == 0 {
             return None;
         }

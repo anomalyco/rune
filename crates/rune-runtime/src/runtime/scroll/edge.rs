@@ -222,7 +222,7 @@ impl RuntimeCore {
             }
             if !n.hidden()
                 && n.above.is_none()
-                && let Some((edge, _)) = self.scroll.sticky_x_of(&self.tree.nodes, j)
+                && let Some((edge, _)) = self.scroll.sticky_x_of(&self.tree, j)
             {
                 match edge {
                     crate::el::StickyEdge::Left => mask |= 1 << 0,

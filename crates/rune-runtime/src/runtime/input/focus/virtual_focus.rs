@@ -207,7 +207,7 @@ impl RuntimeCore {
         let vl = self.active_virtual_focus_host()?;
         (self.reachable(vl)
             && !self.tree.node(vl).focus.disabled
-            && !ancestor_disabled(&self.tree.nodes, vl))
+            && !ancestor_disabled_tree(&self.tree, vl))
         .then_some(vl)
     }
 
@@ -422,7 +422,7 @@ impl RuntimeCore {
             return None;
         }
         let vl = self.node_index(&vf.list_path)?;
-        for i in ancestor_indices(&self.tree.nodes, Some(vl)) {
+        for i in ancestor_indices(&self.tree, Some(vl)) {
             if self.tree.node(i).focus.group {
                 return Some(i);
             }

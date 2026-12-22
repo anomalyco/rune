@@ -406,8 +406,7 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub fn app_paste_handler(&self) -> Option<crate::el::PasteFn> {
         self.tree
-            .nodes
-            .get(self.modal_tab_scope().unwrap_or_else(|| self.app_root()))?
+            .get_node(self.modal_tab_scope().unwrap_or_else(|| self.app_root()))?
             .handlers
             .on_paste
             .clone()

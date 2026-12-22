@@ -686,7 +686,7 @@ impl RuntimeCore {
     /// Whether `ti` (or an enclosing control strictly inside `caught_idx`) is a direct
     /// `on_drag` or `El::touch_drags_at_once` control that should bypass `Mode::Caught`.
     pub(crate) fn has_direct_drag_in_subtree(&self, ti: usize, caught_idx: usize) -> bool {
-        focus::ancestor_indices(&self.tree.nodes, Some(ti))
+        focus::ancestor_indices(&self.tree, Some(ti))
             .take_while(|&p| p != caught_idx)
             .any(|p| {
                 let n = self.tree.node(p);

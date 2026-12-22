@@ -53,7 +53,8 @@ impl RuntimeCore {
             while let Some(cur) = row_opt {
                 row_opt = std::iter::successors(tree.next_sibling(cur), |&s| tree.next_sibling(s))
                     .find(|&s| tree.is_present(s));
-                let r_cur = tree.geom(layout).local(&tree.nodes, cur);
+                let n_cur = tree.node(cur);
+                let r_cur = tree.geom(layout).local_with_parent(n_cur, n_cur.parent().and_then(|p| tree.get_node(p)));
                 let (ry, rh) = (r_cur.y, r_cur.h);
                 let in_vis = (ry + rh) >= vis_y0 && ry <= vis_y1;
                 let seen_any = tree

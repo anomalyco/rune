@@ -496,6 +496,32 @@ impl TreeState {
         }
         self.nodes_replaced();
     }
+
+    /// Raw address of the backing node storage, used as an identity stamp for per-tree caches.
+    #[inline]
+    #[doc(hidden)]
+    pub fn storage_ptr(&self) -> usize {
+        self.nodes.as_ptr().addr()
+    }
+
+    /// Visits every live node (present and exiting) mutably.
+    #[inline]
+    #[doc(hidden)]
+    pub fn for_each_node_mut(&mut self, mut f: impl FnMut(&mut Node)) {
+        for n in &mut self.nodes {
+            f(n);
+        }
+    }
+
+    /// Visits every live node mutably alongside `aspect_snap` for split-borrowed updates.
+    #[inline]
+    #[doc(hidden)]
+    pub fn for_each_node_with_aspect_snap(&mut self, mut f: impl FnMut(&mut Node, &mut Vec<NodeId>)) {
+        let aspect_snap = &mut self.aspect_snap;
+        for n in &mut self.nodes {
+            f(n, aspect_snap);
+        }
+    }
 }
 
 #[cfg(test)]

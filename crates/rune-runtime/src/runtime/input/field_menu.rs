@@ -330,8 +330,7 @@ impl RuntimeCore {
                             point_in_range(&e, wa, wb)
                                 && !self
                                     .tree
-                                    .nodes
-                                    .get(i)
+                                    .get_node(i)
                                     .and_then(|n| n.input.as_deref())
                                     .is_some_and(|inp| inp.is_spellcheck_explicitly_skipped(wa, wb))
                                 && (e.is_plain() || !e.pills().any(|(r, _)| r.start < wb && wa < r.end))

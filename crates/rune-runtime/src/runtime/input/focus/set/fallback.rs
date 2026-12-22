@@ -45,7 +45,8 @@ pub(in crate::runtime) fn find_node_at_path(
     nodes: &[Node],
     path: &str,
 ) -> Option<usize> {
-    let unique = std::ptr::eq(nodes, tree.nodes.as_slice())
+    let unique = nodes.as_ptr().addr() == tree.storage_ptr()
+        && nodes.len() == tree.live_len()
         && tree.node_index.is_synced_len(nodes.len());
     find_node_at_path_inner(tree, nodes, path, unique)
 }
@@ -165,7 +166,7 @@ impl RuntimeCore {
         let survivor = |i: usize| {
             at_new(i).filter(|&j| {
                 self.locally_focusable(&nodes[j])
-                    && (node_sized(nodes, new_geom, j) || (unlaid(j) && node_sized(&self.tree.nodes, old_geom, i)))
+                    && (node_sized(nodes, new_geom, j) || (unlaid(j) && node_sized_tree(&self.tree, old_geom, i)))
                     && node_visible(nodes, j)
                     && !ancestor_disabled(nodes, j)
             })
@@ -185,7 +186,7 @@ impl RuntimeCore {
         };
         // Each surviving container, nearest first, with its descendants' span in the old tree.
         let mut scopes = Vec::new();
-        for s in ancestor_indices(&self.tree.nodes, self.tree.node(at).parent()) {
+        for s in ancestor_indices(&self.tree, self.tree.node(at).parent()) {
             if at_new(s).is_some() {
                 scopes.push((
                     s,
@@ -200,7 +201,7 @@ impl RuntimeCore {
         // Focus that was in a roving group (on an item, or on a control inside one: a tab's Close
         // button) goes first to another item of that group, where the keys move inside it (the
         // next tab, not the next tab's Close button).
-        let home = self.roving_home_in(&self.tree.nodes, at).and_then(at_new);
+        let home = ancestor_indices(&self.tree, self.tree.parent_of(at)).find(|&i| self.tree.node(i).focus.group).and_then(at_new);
         let item =
             |i: usize| survivor(i).filter(|&j| home.is_some() && self.group_in(nodes, j) == home);
         let tab = |i: usize| survivor(i).filter(|&j| self.tab_stop_in(nodes, j));

@@ -281,6 +281,62 @@ fn subtree_blocks_gpu_presence_scale(nodes: &[Node], present_len: usize, root: u
     false
 }
 
+fn subtree_blocks_gpu_presence_scale_tree(tree: &types::TreeState, root: usize) -> bool {
+    if node_blocks_gpu_presence_scale(tree.node(root)) {
+        return true;
+    }
+    if tree.is_present(root) {
+        if tree.topo_is_synced() {
+            if tree.walk_preorder(root).skip(1).any(|j| tree.is_present(j) && node_blocks_gpu_presence_scale(tree.node(j))) {
+                return true;
+            }
+        } else {
+            let live_end = tree.present_count();
+            for j in (root + 1)..live_end {
+                if !tree.contains_descendant(root, j) { break; }
+                if node_blocks_gpu_presence_scale(tree.node(j)) { return true; }
+            }
+        }
+    }
+    tree.exiting_slots().any(|j| j != root && node_blocks_gpu_presence_scale(tree.node(j)) && tree.contains_descendant(root, j))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn node_gpu_presence_scale(
+    n: &Node, p: &rune_motion::Presented, pinh: &Inh, pcold: &InhCold,
+    is_cpu: bool, is_snapshot: bool, isolate: bool, has_children: bool,
+    presence_scales: bool, other_scale_active: bool, dissolve: bool,
+    additive_parent: bool, is_flight: bool, has_3d_turn: bool,
+) -> Option<f32> {
+    let k = p.transform.scale.x;
+    if is_cpu || is_snapshot || !isolate || !has_children || !presence_scales || other_scale_active
+        || !k.is_finite() || k <= 0.0 || (k - 1.0).abs() <= 1e-5 || dissolve || additive_parent
+        || n.vis_flags.cache() || is_flight || pinh.in_cache() || pinh.skip_paint()
+        || !p.mask.is_none() || p.transform.rotate != 0.0 || has_3d_turn || n.vis.has_layer_affine()
+        || !n.vis.cutouts.is_empty() || !n.vis.blend_mode().is_normal()
+        || !n.vis.layer_filter().is_linear() || n.vis.layer_mips()
+        || n.vis.cold.get().is_some_and(|c| c.mask.is_some() || c.motion_blur.is_some())
+        || n.vis.resolve_screen_units(pcold.screen_units).any()
+    {
+        return None;
+    }
+    Some(k)
+}
+
+/// `TreeState` counterpart of [`gpu_presence_scale`], using `SlotTopo` when synced.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn gpu_presence_scale_tree(
+    tree: &types::TreeState, i: usize, p: &rune_motion::Presented, pinh: &Inh, pcold: &InhCold,
+    is_cpu: bool, is_snapshot: bool, isolate: bool, has_children: bool,
+    presence_scales: bool, other_scale_active: bool, dissolve: bool,
+    additive_parent: bool, is_flight: bool, has_3d_turn: bool,
+) -> Option<f32> {
+    let k = node_gpu_presence_scale(tree.node(i), p, pinh, pcold, is_cpu, is_snapshot, isolate, has_children, presence_scales, other_scale_active, dissolve, additive_parent, is_flight, has_3d_turn)?;
+    (!subtree_blocks_gpu_presence_scale_tree(tree, i)).then_some(k)
+}
+
 /// Returns the transient presence uniform scale to hoist onto a GPU `LayerTransform::Affine`
 /// composite when a multi-node isolating GPU subtree is animating `Transition::scale` without
 /// other transforms/filters. Inner instances then stay invariant at resting `1.0` (keeping crisp
@@ -288,55 +344,13 @@ fn subtree_blocks_gpu_presence_scale(nodes: &[Node], present_len: usize, root: u
 #[inline]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn gpu_presence_scale(
-    nodes: &[Node],
-    present_len: usize,
-    i: usize,
-    p: &rune_motion::Presented,
-    pinh: &Inh,
-    pcold: &InhCold,
-    is_cpu: bool,
-    is_snapshot: bool,
-    isolate: bool,
-    has_children: bool,
-    presence_scales: bool,
-    other_scale_active: bool,
-    dissolve: bool,
-    additive_parent: bool,
-    is_flight: bool,
-    has_3d_turn: bool,
+    nodes: &[Node], present_len: usize, i: usize, p: &rune_motion::Presented, pinh: &Inh, pcold: &InhCold,
+    is_cpu: bool, is_snapshot: bool, isolate: bool, has_children: bool,
+    presence_scales: bool, other_scale_active: bool, dissolve: bool,
+    additive_parent: bool, is_flight: bool, has_3d_turn: bool,
 ) -> Option<f32> {
-    let n = &nodes[i];
-    let k = p.transform.scale.x;
-    if is_cpu
-        || is_snapshot
-        || !isolate
-        || !has_children
-        || !presence_scales
-        || other_scale_active
-        || !k.is_finite()
-        || k <= 0.0
-        || (k - 1.0).abs() <= 1e-5
-        || dissolve
-        || additive_parent
-        || n.vis_flags.cache()
-        || is_flight
-        || pinh.in_cache()
-        || pinh.skip_paint()
-        || !p.mask.is_none()
-        || p.transform.rotate != 0.0
-        || has_3d_turn
-        || n.vis.has_layer_affine()
-        || !n.vis.cutouts.is_empty()
-        || !n.vis.blend_mode().is_normal()
-        || !n.vis.layer_filter().is_linear()
-        || n.vis.layer_mips()
-        || n.vis.cold.get().is_some_and(|c| c.mask.is_some() || c.motion_blur.is_some())
-        || n.vis.resolve_screen_units(pcold.screen_units).any()
-        || subtree_blocks_gpu_presence_scale(nodes, present_len, i)
-    {
-        return None;
-    }
-    Some(k)
+    let k = node_gpu_presence_scale(&nodes[i], p, pinh, pcold, is_cpu, is_snapshot, isolate, has_children, presence_scales, other_scale_active, dissolve, additive_parent, is_flight, has_3d_turn)?;
+    (!subtree_blocks_gpu_presence_scale(nodes, present_len, i)).then_some(k)
 }
 
 /// Builds a pure uniform-scale `LayerTransform::Affine` about device-pixel `pivot`.

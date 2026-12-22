@@ -37,7 +37,7 @@ impl StickyIndex {
 
     #[inline]
     #[doc(hidden)] pub fn indices_for(&self, nodes_gen: u64, tree: &types::TreeState) -> Option<&[usize]> {
-        (self.stamp == Some((nodes_gen, tree.live_len(), tree.nodes.as_ptr() as usize)))
+        (self.stamp == Some((nodes_gen, tree.live_len(), tree.storage_ptr())))
             .then_some(self.indices.as_slice())
     }
 

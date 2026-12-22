@@ -427,7 +427,7 @@ impl RuntimeCore {
         }
         active_tracks.retain(|&id| self.tree.slot_of_id(id).is_some_and(|i| {
             let ex = self.subtree_exiting(i);
-            retain_active_track(&mut self.scene, self.tree.node(i), self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i), ex, id, &mut changed)
+            { let geom = self.tree.geom(&self.commit.layout); let n = self.tree.node(i); retain_active_track(&mut self.scene, n, geom.target_of(n, geom.origin(i)), ex, id, &mut changed) }
         }));
         self.pointer.hover_hold.active_alone = if held {
             self.pointer.hover_hold.active_alone.filter(|&id| {

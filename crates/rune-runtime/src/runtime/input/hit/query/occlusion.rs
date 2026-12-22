@@ -274,6 +274,6 @@ impl RuntimeCore {
     /// Whether node `j` and every ancestor have authored `El::opacity` above the hit threshold
     /// (independent of presence entrance fades).
     fn authored_opaque(&self, j: usize) -> bool {
-        self.tree.get_node(j).is_some() && crate::runtime::input::focus::ancestor_indices(&self.tree.nodes, Some(j)).all(|k| self.tree.node(k).vis.opacity > 0.001)
+        self.tree.get_node(j).is_some() && crate::runtime::input::focus::ancestor_indices(&self.tree, Some(j)).all(|k| self.tree.node(k).vis.opacity > 0.001)
     }
 }

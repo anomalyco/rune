@@ -161,7 +161,7 @@ impl RuntimeCore {
             self.tree.spare_nodes.clear();
             dropped |= had_spare;
         }
-        let has_tree_pixels = self.tree.nodes.iter().any(node_has_pixels);
+        let has_tree_pixels = self.tree.find_slot(node_has_pixels).is_some();
         let has_memo_pixels = self.commit.memo_has_pixels();
         let has_virtual_pixels = self.commit.virtual_inputs.values().any(|i| i.has_pixel_closures())
             || self.commit.virtuals.values().any(|v| {
@@ -173,7 +173,7 @@ impl RuntimeCore {
             self.commit.clear_memo();
         }
         if has_tree_pixels {
-            for node in &mut self.tree.nodes {
+            self.tree.for_each_node_mut(|node| {
                 if node.vis.cold.get().is_some_and(|v| v.pixels.is_some() || v.image_menu.is_some())
                     && let Some(vis) = node.vis.cold.get_mut_if_some()
                 {
@@ -194,7 +194,7 @@ impl RuntimeCore {
                 if let Some(input) = node.input_mut() {
                     input.clear_pixel_closures();
                 }
-            }
+            });
             let before_gen = self.tree.nodes_gen();
             self.tree.nodes_changed();
             self.tree.on_identity_nodes_gen(before_gen, self.tree.nodes_gen());
@@ -240,19 +240,19 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn release_hidden(&mut self) {
         self.host.companion.note_rest_commits(self.commit.commits);
         self.drop_images();
-        let mut hidden_boxes = Vec::with_capacity(self.tree.nodes.len());
-        if !self.tree.nodes.is_empty() {
+        let mut hidden_boxes = Vec::with_capacity(self.tree.live_len());
+        if !self.tree.is_empty() {
             let geom = self.geom();
-            for (i, n) in self.tree.nodes.iter().enumerate() {
+            for (_, n) in self.tree.walk_nodes() {
                 if !n.geom_flags.is_exiting() {
-                    let r = geom.local(&self.tree.nodes, i);
+                    let r = geom.local_with_parent(n, n.parent().and_then(|p| self.tree.get_node(p)));
                     let inset = geom.inset(n);
                     hidden_boxes.push((n.id, rune_layout::BoxLayout { x: r.x, y: r.y, w: r.w, h: r.h, inset }));
                 }
             }
             hidden_boxes.sort_unstable_by_key(|&(id, _)| id.0);
         }
-        for node in &mut self.tree.nodes {
+        self.tree.for_each_node_mut(|node| {
             if !node.geom_flags.is_exiting() {
                 let zt = node.geom_flags.0 & types::NodeGeomFlags::ZERO_TARGET;
                 node.geom_flags = types::NodeGeomFlags(types::NodeGeomFlags::HIDDEN_BOX | zt);
@@ -261,7 +261,7 @@ impl RuntimeCore {
                 node.set_text_layout(None);
                 node.set_text_epoch(0);
             }
-        }
+        });
         self.tree.hidden_boxes = hidden_boxes;
         self.tree.local_overrides = HashMap::default();
         shrink_vec(&mut self.tree.root_origins, 64);
@@ -300,7 +300,7 @@ impl RuntimeCore {
     }
 
     fn shrink_frame_tables(&mut self, idle_rest: bool) {
-        let live_nodes = self.tree.nodes.len();
+        let live_nodes = self.tree.live_len();
         let live_inst = self.instances.len();
         let live_hits = [
             self.hit.hits.len(),
@@ -671,20 +671,21 @@ impl RuntimeCore {
     /// Shrinks oversized `Vec<Paragraph>` buffers on mounted `TextLayout::Paragraphs` nodes at
     /// idle rest without altering `Rc` identities, node epochs, `PaintKeep`, or `dirty`.
     fn trim_idle_node_paragraphs(&mut self) {
-        for node in &mut self.tree.nodes {
+        let (tree, text) = (&mut self.tree, &mut self.text);
+        tree.for_each_node_mut(|node| {
             if !matches!(
                 node.text_layout(),
                 Some(crate::text::TextLayout::Paragraphs(p)) if p.idle_trim_target().is_some()
             ) {
-                continue;
+                return;
             }
             if let Some(mut layout) = node.take_text_layout() {
                 if let crate::text::TextLayout::Paragraphs(ref mut p) = layout {
-                    let _ = self.text.trim_idle_paragraph_layout(p);
+                    let _ = text.trim_idle_paragraph_layout(p);
                 }
                 node.set_text_layout(Some(layout));
             }
-        }
+        });
     }
 }
 

@@ -117,7 +117,7 @@ impl RuntimeCore {
     /// [`Self::laid_out`], or when not `scrolled`, where it would be with every viewport
     /// scrolled to its origin and no sticky shift applied, which only a commit moves.
     #[doc(hidden)] pub fn placed(&self, nodes: &[Node], i: usize, scrolled: bool) -> [f32; 4] {
-        let has_sticky = self.tree.has_sticky || !std::ptr::eq(nodes, self.tree.nodes.as_slice());
+        let has_sticky = self.tree.has_sticky || nodes.as_ptr().addr() != self.tree.storage_ptr() || nodes.len() != self.tree.live_len();
         placed_in(nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, self.viewport, &|| self.anchor_window_bounds(false), has_sticky, i, scrolled)
     }
 
@@ -174,7 +174,7 @@ impl RuntimeCore {
             }
             None => {
                 self.tree.prepare_key_index(self.commit.commit_gen(), reads.len());
-                (self.tree.nodes.as_slice(), self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen()))
+                (self.tree.nodes.as_slice(), self.tree.key_index_at(self.commit.commit_gen()))
             }
         };
         let now: Vec<Option<[f32; 4]>> = reads.iter().map(|r| self.layout_of(nodes, index, &r.key)).collect();
@@ -307,9 +307,7 @@ impl RuntimeCore {
         }
         if len > 0 {
             self.tree.prepare_key_index(self.commit.commit_gen(), len);
-            let index = self
-                .tree
-                .key_index_for(&self.tree.nodes, self.commit.commit_gen());
+            let index = self.tree.key_index_at(self.commit.commit_gen());
             let mut rect_updates: Vec<(String, Option<[f32; 4]>)> = Vec::new();
             for (k, seen) in self.commit.layout_seen.rects.iter() {
                 if k.as_str() == SELECTION

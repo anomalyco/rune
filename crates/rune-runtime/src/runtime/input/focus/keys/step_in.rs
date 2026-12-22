@@ -28,7 +28,7 @@ impl RuntimeCore {
             std::iter::successors(Some(start).filter(|&k| k < len), |&j| {
                 crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
                     .or_else(|| self.tree.parent_of(j))
-                    .or_else(|| portal_owner_in(&self.tree.nodes, j, &is_exiting, &is_unmounted))
+                    .or_else(|| portal_owner_in(&self.tree, j, &is_exiting, &is_unmounted))
                     .filter(|&p| p < len)
             })
             .take(len)
@@ -142,7 +142,7 @@ impl RuntimeCore {
             && self.caret_row_stops_host_of(fi).is_some_and(|h| {
                 h != scope
                     && self.tree.contains_descendant(scope, h)
-                    && layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l))
+                    && layer_scope.is_none_or(|l| path_inside(&self.tree, h, l))
             })
         {
             let before_is_input = self.tree.node(fi).input.is_some();
@@ -220,23 +220,23 @@ impl RuntimeCore {
             (Some(i), _, _) if backward => i.checked_sub(1),
             (Some(i), _, _) => (i + 1 < order.len()).then_some(i + 1),
             (None, Some(k), _) if backward => {
-                let key = tab_sort_key(&self.tree.nodes, k);
+                let key = tab_sort_key(&self.tree, k);
                 order
                     .iter()
-                    .rposition(|&j| tab_sort_key(&self.tree.nodes, j) < key)
+                    .rposition(|&j| tab_sort_key(&self.tree, j) < key)
             }
             (None, Some(k), _) => {
-                let key = tab_sort_key(&self.tree.nodes, k);
+                let key = tab_sort_key(&self.tree, k);
                 order
                     .iter()
-                    .position(|&j| tab_sort_key(&self.tree.nodes, j) > key)
+                    .position(|&j| tab_sort_key(&self.tree, j) > key)
             }
             (None, None, Some(key)) if backward => order
                 .iter()
-                .rposition(|&j| tab_sort_key(&self.tree.nodes, j) < key),
+                .rposition(|&j| tab_sort_key(&self.tree, j) < key),
             (None, None, Some(key)) => order
                 .iter()
-                .position(|&j| tab_sort_key(&self.tree.nodes, j) >= key),
+                .position(|&j| tab_sort_key(&self.tree, j) >= key),
             (None, None, None) if backward => Some(order.len() - 1),
             (None, None, None) => Some(0),
         };
@@ -263,7 +263,7 @@ impl RuntimeCore {
         let cb_changed = if let Some(host) = self.caret_row_stops_host_of(target).filter(|&h| {
             h != scope
                 && self.tree.contains_descendant(scope, h)
-                && layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l))
+                && layer_scope.is_none_or(|l| path_inside(&self.tree, h, l))
         }) {
             let before_dirty = self.commit.dirty;
             self.commit.dirty = false;

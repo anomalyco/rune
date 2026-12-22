@@ -218,7 +218,7 @@ impl RuntimeCore {
     }
 
     fn has_direct_drag_inside(&self, ti: usize, caught_idx: usize) -> bool {
-        focus::ancestor_indices(&self.tree.nodes, Some(ti))
+        focus::ancestor_indices(&self.tree, Some(ti))
             .take_while(|&p| p != caught_idx)
             .any(|p| {
                 let n = self.tree.node(p);

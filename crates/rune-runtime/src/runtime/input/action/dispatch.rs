@@ -53,8 +53,7 @@ impl RuntimeCore {
                 }
                 let Some(f) = self
                     .tree
-                    .nodes
-                    .get(self.app_root())
+                    .get_node(self.app_root())
                     .and_then(|n| n.handlers.on_window_focus.clone())
                 else {
                     return cues_changed;

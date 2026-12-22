@@ -51,7 +51,7 @@ impl RuntimeCore {
         }
         let id = self.top_hit_id_at(x, y)?;
         let start = self.tree.slot_of_id(id)?;
-        for index in focus::ancestor_indices(&self.tree.nodes, Some(start)) {
+        for index in focus::ancestor_indices(&self.tree, Some(start)) {
             if self.subtree_exiting(index)
                 || self.subtree_unmounted(index)
                 || !self.allowed(index)

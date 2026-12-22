@@ -285,7 +285,7 @@ impl RuntimeCore {
             let n = self.tree.node(c);
             if !n.hidden()
                 && n.above.is_none()
-                && let Some((edge, inset)) = self.scroll.sticky_x_of(&self.tree.nodes, c)
+                && let Some((edge, inset)) = self.scroll.sticky_x_of(&self.tree, c)
                 && let Some(p) = self.scene.presented(n.id)
             {
                 let own = self
@@ -416,7 +416,7 @@ impl RuntimeCore {
             && viewport != row
             && im.turn == 0
             && first_instance < self.instances.len()
-            && self.scroll.sticky_x_of(&self.tree.nodes, row).is_none()
+            && self.scroll.sticky_x_of(&self.tree, row).is_none()
         {
             let patch_left = band_left.is_some();
             let patch_right = band_right.is_some();

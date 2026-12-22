@@ -34,7 +34,7 @@ impl RuntimeCore {
             self.tree.nodes_gen(),
             present_len,
             total_len,
-            self.tree.nodes.as_ptr() as usize,
+            self.tree.storage_ptr(),
         ) {
             return None;
         }

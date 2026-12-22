@@ -30,20 +30,12 @@ use super::*;
 /// Per host container, the last (topmost) mounted modal wins; returns `(host, modal)` pairs
 /// ordered outermost-first (ascending DFS pre-order index) so enclosing whole-window or outer-host
 /// modals take precedence over nested or occluded hosts.
-#[doc(hidden)] pub fn resolve_modals_by_host(
-    nodes: &[Node],
-    modals: &[(usize, Option<usize>)],
-    paint_pos: &impl Fn(usize) -> usize,
-    is_exiting: &impl Fn(usize) -> bool,
-    is_unmounted: &impl Fn(usize) -> bool,
-) -> Vec<(usize, usize)> {
+#[doc(hidden)] pub fn resolve_modals_by_host(tree: &types::TreeState, modals: &[(usize, Option<usize>)], paint_pos: &impl Fn(usize) -> usize, is_exiting: &impl Fn(usize) -> bool, is_unmounted: &impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
     let mut by_host: Vec<(usize, usize)> = Vec::new();
     for &(m, h) in modals {
         let Some(h) = h else { continue };
         if let Some(slot) = by_host.iter_mut().find(|(eh, _)| *eh == h) {
-            if modal_beats(nodes, m, slot.1, paint_pos, is_exiting, is_unmounted) {
-                slot.1 = m;
-            }
+            if modal_beats(tree, m, slot.1, paint_pos, is_exiting, is_unmounted) { slot.1 = m; }
         } else {
             by_host.push((h, m));
         }
@@ -52,22 +44,15 @@ use super::*;
     by_host
 }
 
-/// Resolves anchored node `overlay`'s live modal-scope target using anchor resolution
-/// (`scope_index_live_in`, falling back to `boundary_index_live` for explicit-rect anchors without
-/// a scope key), excluding exiting and unmounted matches.
-fn anchor_scope_node(
-    nodes: &[Node],
-    key_index: Option<&crate::runtime::key_index::KeyIndex>,
-    overlay: usize,
-    is_exiting: &impl Fn(usize) -> bool,
-    is_unmounted: &impl Fn(usize) -> bool,
-) -> Option<usize> {
-    let a = nodes.get(overlay)?.above.as_ref()?;
+/// Resolves anchored node `overlay`'s live modal-scope target using anchor resolution, excluding
+/// exiting and unmounted matches.
+fn anchor_scope_node(tree: &types::TreeState, key_index: Option<&crate::runtime::key_index::KeyIndex>, overlay: usize, is_exiting: &impl Fn(usize) -> bool, is_unmounted: &impl Fn(usize) -> bool) -> Option<usize> {
+    let a = tree.get_node(overlay)?.above.as_ref()?;
     let inactive = |j: usize| is_exiting(j) || is_unmounted(j);
     let found = if a.scope_key().is_some() {
-        crate::runtime::anchor::scope_index_live_in(nodes, key_index, overlay, a, inactive)
+        crate::runtime::anchor::scope_index_live_in_tree(tree, key_index, overlay, a, inactive)
     } else if a.rect.is_some() {
-        crate::runtime::anchor::boundary_index_live(nodes, key_index, overlay, inactive)
+        crate::runtime::anchor::boundary_index_live_tree(tree, key_index, overlay, inactive)
     } else {
         None
     };
@@ -75,22 +60,14 @@ fn anchor_scope_node(
 }
 
 /// Closes `mask` over live, non-hidden descendants and transitive anchored or portaled overlays.
-fn close_modal_mask(
-    nodes: &[Node],
-    mask: &mut [bool],
-    is_exiting: &impl Fn(usize) -> bool,
-    is_unmounted: &impl Fn(usize) -> bool,
-    skip: impl Fn(usize, &Node) -> bool,
-) {
+fn close_modal_mask(tree: &types::TreeState, mask: &mut [bool], is_exiting: &impl Fn(usize) -> bool, is_unmounted: &impl Fn(usize) -> bool, skip: impl Fn(usize, &Node) -> bool) {
     loop {
         let mut changed = false;
-        for (i, n) in nodes.iter().enumerate() {
+        for (i, n) in tree.walk_nodes() {
             if mask[i] || n.hidden() || is_exiting(i) || is_unmounted(i) || skip(i, n) { continue; }
             let parent_inside = n.parent().is_some_and(|p| mask[p]);
-            let anchor_inside = anchor_scope_node(nodes, None, i, is_exiting, is_unmounted)
-                .is_some_and(|j| mask[j]);
-            let portal_owner_inside = n.portal_owner_path().is_some_and(|owner| nodes.iter().enumerate()
-                .any(|(j, cand)| mask[j] && cand.path == owner));
+            let anchor_inside = anchor_scope_node(tree, None, i, is_exiting, is_unmounted).is_some_and(|j| mask[j]);
+            let portal_owner_inside = n.portal_owner_path().is_some_and(|owner| tree.walk_nodes().any(|(j, cand)| mask[j] && cand.path == owner));
             if parent_inside || anchor_inside || portal_owner_inside { mask[i] = true; changed = true; }
         }
         if !changed { break; }
@@ -99,59 +76,31 @@ fn close_modal_mask(
 
 /// Builds the exempt-chrome mask for built-in window captions and `El::modal_exempt(true)` nodes,
 /// their descendants, and transitive non-modal anchored/portaled overlays.
-pub(super) fn build_exempt_mask(
-    nodes: &[Node],
-    is_exiting: &impl Fn(usize) -> bool,
-    is_unmounted: &impl Fn(usize) -> bool,
-) -> Option<Vec<bool>> {
-    let is_root = |i: usize, n: &Node| {
-        !n.hidden() && !is_exiting(i) && !is_unmounted(i) && (n.modal_exempt() || is_window_caption(nodes, n))
-    };
-    if !nodes.iter().enumerate().any(|(i, n)| is_root(i, n)) { return None; }
-    let mut exempt: Vec<bool> = nodes.iter().enumerate().map(|(i, n)| is_root(i, n)).collect();
-    close_modal_mask(nodes, &mut exempt, is_exiting, is_unmounted, |_, n| {
-        n.handlers.get().is_some_and(|h| h.modal.is_some())
-    });
+pub(super) fn build_exempt_mask(tree: &types::TreeState, is_exiting: &impl Fn(usize) -> bool, is_unmounted: &impl Fn(usize) -> bool) -> Option<Vec<bool>> {
+    let is_root = |i: usize, n: &Node| !n.hidden() && !is_exiting(i) && !is_unmounted(i) && (n.modal_exempt() || is_window_caption(tree, n));
+    if !tree.walk_nodes().any(|(i, n)| is_root(i, n)) { return None; }
+    let mut exempt: Vec<bool> = tree.walk_nodes().map(|(i, n)| is_root(i, n)).collect();
+    close_modal_mask(tree, &mut exempt, is_exiting, is_unmounted, |_, n| n.handlers.get().is_some_and(|h| h.modal.is_some()));
     Some(exempt)
 }
 
-/// Builds the live-surface mask for modal `index`: itself, its descendants, and transitive anchored
-/// or portaled overlays (excluding `El::modal_exempt` chrome and built-in window captions so Tab
-/// trapping and initial modal focus stay inside the modal, while keeping nested modals reachable).
-pub(super) fn build_own_mask(
-    nodes: &[Node],
-    index: usize,
-    exempt: Option<&[bool]>,
-    is_exiting: &impl Fn(usize) -> bool,
-    is_unmounted: &impl Fn(usize) -> bool,
-) -> Vec<bool> {
-    let mut own = vec![false; nodes.len()];
+/// Builds the live-surface mask for modal `index` (excluding `El::modal_exempt` chrome and captions).
+pub(super) fn build_own_mask(tree: &types::TreeState, index: usize, exempt: Option<&[bool]>, is_exiting: &impl Fn(usize) -> bool, is_unmounted: &impl Fn(usize) -> bool) -> Vec<bool> {
+    let mut own = vec![false; tree.live_len()];
     own[index] = true;
-    close_modal_mask(nodes, &mut own, is_exiting, is_unmounted, |_, _| false);
+    close_modal_mask(tree, &mut own, is_exiting, is_unmounted, |_, _| false);
     if let Some(ex) = exempt {
-        for (i, slot) in own.iter_mut().enumerate() {
-            if i != index && ex[i] { *slot = false; }
-        }
+        for (i, slot) in own.iter_mut().enumerate() { if i != index && ex[i] { *slot = false; } }
     }
     own
 }
 
-/// Builds the isolated host mask for `host` excluding `own` and `exempt`: `host`, its descendants
-/// not in `own`/`exempt`, and transitive overlays anchored or portaled inside `host` outside them.
-pub(super) fn build_host_mask(
-    nodes: &[Node],
-    host: usize,
-    own: &[bool],
-    exempt: Option<&[bool]>,
-    is_exiting: &impl Fn(usize) -> bool,
-    is_unmounted: &impl Fn(usize) -> bool,
-) -> Vec<bool> {
+/// Builds the isolated host mask for `host` excluding `own` and `exempt`.
+pub(super) fn build_host_mask(tree: &types::TreeState, host: usize, own: &[bool], exempt: Option<&[bool]>, is_exiting: &impl Fn(usize) -> bool, is_unmounted: &impl Fn(usize) -> bool) -> Vec<bool> {
     let is_exempt = |i: usize| exempt.is_some_and(|e| e[i]);
-    let mut mask = vec![false; nodes.len()];
-    if !own[host] && !is_exempt(host) {
-        mask[host] = true;
-    }
-    close_modal_mask(nodes, &mut mask, is_exiting, is_unmounted, |i, _| own[i] || is_exempt(i));
+    let mut mask = vec![false; tree.live_len()];
+    if !own[host] && !is_exempt(host) { mask[host] = true; }
+    close_modal_mask(tree, &mut mask, is_exiting, is_unmounted, |i, _| own[i] || is_exempt(i));
     mask
 }
 
@@ -169,47 +118,24 @@ pub(crate) fn is_modal_exempt_surface(n: &Node) -> bool {
 /// Nodes blocked by the topmost active non-menu modal scope beneath an open menu modal
 /// (e.g. the frontmost dialog under an open menu), or `None` when no menu modal sits over a
 /// non-menu modal.
-#[doc(hidden)] pub fn outer_non_menu_blocked(
-    nodes: &[Node],
-    all: &[(usize, Option<usize>)],
-    layers: &[ActiveModal],
-    exempt: Option<&[bool]>,
-    paint_pos: &impl Fn(usize) -> usize,
-    is_exiting: &impl Fn(usize) -> bool,
-    is_unmounted: &impl Fn(usize) -> bool,
-) -> Option<Box<[bool]>> {
-    if all.len() < 2 || !layers.iter().any(|l| is_menu_modal_node(nodes, l.index)) {
-        return None;
-    }
-    let non_menu: Vec<(usize, Option<usize>)> =
-        all.iter().copied().filter(|&(m, _)| !is_menu_modal_node(nodes, m)).collect();
-    if non_menu.is_empty() {
-        return None;
-    }
-    let mut nm_members = if let Some(w) = pick_top_window_modal(
-        nodes,
-        &non_menu,
-        paint_pos,
-        is_exiting,
-        is_unmounted,
-    ) {
-        let mut m = build_own_mask(nodes, w, exempt, is_exiting, is_unmounted);
+#[doc(hidden)] pub fn outer_non_menu_blocked(tree: &types::TreeState, all: &[(usize, Option<usize>)], layers: &[ActiveModal], exempt: Option<&[bool]>, paint_pos: &impl Fn(usize) -> usize, is_exiting: &impl Fn(usize) -> bool, is_unmounted: &impl Fn(usize) -> bool) -> Option<Box<[bool]>> {
+    if all.len() < 2 || !layers.iter().any(|l| is_menu_modal_in(tree, l.index)) { return None; }
+    let non_menu: Vec<(usize, Option<usize>)> = all.iter().copied().filter(|&(m, _)| !is_menu_modal_in(tree, m)).collect();
+    if non_menu.is_empty() { return None; }
+    let mut nm_members = if let Some(w) = pick_top_window_modal(tree, &non_menu, paint_pos, is_exiting, is_unmounted) {
+        let mut m = build_own_mask(tree, w, exempt, is_exiting, is_unmounted);
         if let Some(ex) = exempt {
-            for (slot, &keep) in m.iter_mut().zip(ex.iter()) {
-                if keep { *slot = true; }
-            }
+            for (slot, &keep) in m.iter_mut().zip(ex.iter()) { if keep { *slot = true; } }
         }
         m
     } else {
-        vec![true; nodes.len()]
+        vec![true; tree.live_len()]
     };
-    for (h, m) in resolve_modals_by_host(nodes, &non_menu, paint_pos, is_exiting, is_unmounted) {
+    for (h, m) in resolve_modals_by_host(tree, &non_menu, paint_pos, is_exiting, is_unmounted) {
         if !nm_members[h] || !nm_members[m] { continue; }
-        let own = build_own_mask(nodes, m, exempt, is_exiting, is_unmounted);
-        let host_nodes = build_host_mask(nodes, h, &own, exempt, is_exiting, is_unmounted);
-        for (slot, &blocked) in nm_members.iter_mut().zip(host_nodes.iter()) {
-            if blocked { *slot = false; }
-        }
+        let own = build_own_mask(tree, m, exempt, is_exiting, is_unmounted);
+        let host_nodes = build_host_mask(tree, h, &own, exempt, is_exiting, is_unmounted);
+        for (slot, &blocked) in nm_members.iter_mut().zip(host_nodes.iter()) { if blocked { *slot = false; } }
     }
     for slot in &mut nm_members { *slot = !*slot; }
     Some(nm_members.into_boxed_slice())
@@ -391,8 +317,8 @@ impl RuntimeCore {
         let scope = self.kbd.modal_scope.as_ref()?;
         let exempt = scope.exempt.as_deref().filter(|e| e.get(f).copied().unwrap_or(false))?;
         let is_exempt = |j: usize| exempt.get(j).copied().unwrap_or(false);
-        let (nodes, len) = (&self.tree.nodes, self.tree.live_len());
-        let key_index = self.key_index_for(nodes);
+        let (tree, len) = (&self.tree, self.tree.live_len());
+        let key_index = self.key_index();
         let (exiting, unmounted) = (|i: usize| self.subtree_exiting(i), |i: usize| self.subtree_unmounted(i));
         let (mut cur, mut hops) = (f, 0usize);
         for _ in 0..len.saturating_add(crate::runtime::anchor::MAX_ANCHOR_CHAIN) {
@@ -401,13 +327,13 @@ impl RuntimeCore {
             }) {
                 return Some(m);
             }
-            let n = nodes.get(cur)?;
+            let n = tree.get_node(cur)?;
             if hops < crate::runtime::anchor::MAX_ANCHOR_CHAIN
                 && let Some(next) = n.portal_owner_path()
                     .and_then(|o| self.tree.index_of_path(o))
                     .filter(|&j| j != cur && !exiting(j) && !unmounted(j) && is_exempt(j))
                     .or_else(|| {
-                        anchor_scope_node(nodes, key_index, cur, &exiting, &unmounted)
+                        anchor_scope_node(tree, key_index, cur, &exiting, &unmounted)
                             .filter(|&j| is_exempt(j))
                     })
             {
@@ -505,7 +431,7 @@ impl RuntimeCore {
     /// hard-disabled (`El::disabled`) or marked `El::aria_disabled(true)` without opting into
     /// `El::aria_disabled_pressable(true)`.
     #[doc(hidden)] pub fn node_press_disabled(&self, i: usize) -> bool {
-        ancestor_indices(&self.tree.nodes, Some(i)).any(|k| {
+        ancestor_indices(&self.tree, Some(i)).any(|k| {
             let n = self.tree.node(k);
             n.focus.disabled || (n.a11y.disabled && !n.a11y.disabled_pressable())
         })
@@ -546,7 +472,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn can_focus(&self, i: usize) -> bool {
         self.locally_focusable(self.tree.node(i))
             && self.reachable(i)
-            && !ancestor_disabled(&self.tree.nodes, i)
+            && !ancestor_disabled_tree(&self.tree, i)
     }
 
     /// Whether `i` can take focus once any modal covering it closes (same as [`Self::can_focus`]
@@ -554,18 +480,18 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn can_focus_unblocked(&self, i: usize) -> bool {
         self.locally_focusable(self.tree.node(i))
             && !self.tree.node(i).inert()
-            && node_sized(&self.tree.nodes, self.geom(), i)
+            && node_sized_tree(&self.tree, self.geom(), i)
             && !self.subtree_exiting(i)
-            && node_visible(&self.tree.nodes, i)
-            && !ancestor_disabled(&self.tree.nodes, i)
+            && node_visible_tree(&self.tree, i)
+            && !ancestor_disabled_tree(&self.tree, i)
     }
 
     /// Shown, sized, not exiting and not behind a modal.
     #[doc(hidden)] pub fn reachable(&self, i: usize) -> bool {
         self.allowed(i)
-            && node_sized(&self.tree.nodes, self.geom(), i)
+            && node_sized_tree(&self.tree, self.geom(), i)
             && !self.subtree_exiting(i)
-            && node_visible(&self.tree.nodes, i)
+            && node_visible_tree(&self.tree, i)
     }
 
     /// Whether moving roving focus to `item` inside `focus_group` `group` also runs `item`'s
@@ -628,7 +554,7 @@ impl RuntimeCore {
         if node.focus.group_opt_out {
             return true;
         }
-        for i in ancestor_indices(nodes, node.parent()) {
+        for i in ancestor_indices_slice(nodes, node.parent()) {
             if nodes[i].focus.group {
                 return false;
             }
@@ -648,18 +574,18 @@ impl RuntimeCore {
     /// In `nodes`, the nearest roving focus group around `j`: the one it is an item of, or the one
     /// whose item holds it (a tab's Close button is in its tab strip's group).
     #[doc(hidden)] pub fn roving_home_in(&self, nodes: &[Node], j: usize) -> Option<usize> {
-        ancestor_indices(nodes, nodes.get(j)?.parent()).find(|&i| nodes[i].focus.group)
+        ancestor_indices_slice(nodes, nodes.get(j)?.parent()).find(|&i| nodes[i].focus.group)
     }
 
     /// The focus group `i` is an item of. A control inside an item (a tab's close button) is
     /// no item: it's a Tab stop of its own, as an HTML button inside a roving `tablist` is.
     #[doc(hidden)] pub fn focus_group(&self, i: usize) -> Option<usize> {
-        self.group_in(&self.tree.nodes, i)
+        node_focus_group_tree(&self.tree, i, self.commit.defaults.web_focus)
     }
 
     /// The `focus_highlight` row that `i` (a pointer target) belongs to.
     #[doc(hidden)] pub fn highlight_row(&self, i: usize) -> Option<usize> {
-        for j in ancestor_indices(&self.tree.nodes, Some(i)) {
+        for j in ancestor_indices(&self.tree, Some(i)) {
             let n = self.tree.node(j);
             if self.takes_focus(n) {
                 return (n.focus.highlight.is_some() && self.can_focus(j)).then_some(j);
@@ -717,7 +643,7 @@ impl RuntimeCore {
                 None => true,
                 Some(f) => {
                     self.tree.node(f).input.is_none()
-                        && ancestor_indices(&self.tree.nodes, Some(f))
+                        && ancestor_indices(&self.tree, Some(f))
                             .any(|a| self.tree.node(a).role() == "menu")
                 }
             };
@@ -746,18 +672,23 @@ impl RuntimeCore {
 /// focusable control such as a tab's close button).
 pub(crate) fn node_focus_group(nodes: &[Node], j: usize, web_focus: bool) -> Option<usize> {
     let node = nodes.get(j)?;
-    if node.focus.group_opt_out {
-        return None;
+    if node.focus.group_opt_out { return None; }
+    for i in ancestor_indices_slice(nodes, node.parent()) {
+        #[cfg(any(test, feature = "test-helpers"))] FOCUS_GROUP_WALKS.with(|c| c.set(c.get() + 1));
+        if nodes[i].focus.group { return Some(i); }
+        if node_takes_focus(&nodes[i], web_focus) { return None; }
     }
-    for i in ancestor_indices(nodes, node.parent()) {
-        #[cfg(any(test, feature = "test-helpers"))]
-        FOCUS_GROUP_WALKS.with(|c| c.set(c.get() + 1));
-        if nodes[i].focus.group {
-            return Some(i);
-        }
-        if node_takes_focus(&nodes[i], web_focus) {
-            return None;
-        }
+    None
+}
+
+pub(crate) fn node_focus_group_tree(tree: &types::TreeState, j: usize, web_focus: bool) -> Option<usize> {
+    let node = tree.get_node(j)?;
+    if node.focus.group_opt_out { return None; }
+    for i in ancestor_indices(tree, node.parent()) {
+        #[cfg(any(test, feature = "test-helpers"))] FOCUS_GROUP_WALKS.with(|c| c.set(c.get() + 1));
+        let pn = tree.node(i);
+        if pn.focus.group { return Some(i); }
+        if node_takes_focus(pn, web_focus) { return None; }
     }
     None
 }
