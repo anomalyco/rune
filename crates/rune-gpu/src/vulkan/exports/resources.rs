@@ -328,6 +328,9 @@ impl<'a> QueueWriteBufferView<'a> {
             return None;
         }
         let raw = buffer.raw_vulkan()?;
+        if raw.inner.is_destroyed() {
+            return None;
+        }
         let shared = &queue.0.shared;
         if shared.is_lost() || shared.error_hub.is_destroyed_or_lost() {
             super::super::sync::discard_pending_writes_shared(shared);
@@ -372,6 +375,9 @@ impl Drop for QueueWriteBufferView<'_> {
     fn drop(&mut self) {
         let Some((uref, slice)) = self.staged.take() else { return };
         let Some(raw) = self.buffer.raw_vulkan() else { return };
+        if raw.inner.is_destroyed() {
+            return;
+        }
         let shared = &self.queue.0.shared;
         if shared.is_lost() || shared.error_hub.is_destroyed_or_lost() {
             drop(slice);

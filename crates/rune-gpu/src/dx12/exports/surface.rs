@@ -87,10 +87,14 @@ impl Queue {
     }
 
     pub(super) fn commit_buffer_write(&self, buffer: &Buffer, offset: BufferAddress, slice: UploadSlice) {
-        let Some(raw) = buffer.raw_dx12() else { return };
+        let Some(raw) = buffer.raw_dx12() else {
+            self.0.sync.upload_ring.reclaim_unused_slice(slice);
+            return;
+        };
         if self.0.sync.removed.load(Ordering::Acquire)
             || self.0.sync.error_hub.is_destroyed_or_lost()
         {
+            self.0.sync.upload_ring.reclaim_unused_slice(slice);
             return;
         }
         if let Err(err) = self.0.commit_buffer_write(raw, offset, slice) {

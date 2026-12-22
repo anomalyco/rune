@@ -658,9 +658,37 @@ impl UploadRing {
         self.enqueue_checked_buffer_slice(&sync, dst, offset, slice)
     }
 
+    /// Releases an [`UploadSlice`] guaranteed never to have been referenced by any command list or
+    /// staged copy: transient slabs are removed from `active` and dropped strictly outside
+    /// `self.inner`, and tail allocations on pooled slabs rewind `cursor`.
+    pub(crate) fn reclaim_unused_slice(&self, slice: UploadSlice) {
+        let slab_arc = Arc::clone(&slice.slab);
+        let slice_offset = slice.upload_ref.offset;
+        let slice_end = slice_offset.saturating_add(slice.upload_ref.size);
+        let mut dropped: Option<UploadSlab> = None;
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // `slab_arc` keeps `UploadSlabInner` and its `ID3D12Resource` alive while `guard` is
+            // held; dropping `slice` here only decrements `active_leases` atomically.
+            drop(slice);
+            if let Some(pos) = guard.active.iter().position(|s| Arc::ptr_eq(&s.inner, &slab_arc)) {
+                let slab = &mut guard.active[pos];
+                if slab.transient && slab.inner.active_leases.load(Ordering::Acquire) == 0 {
+                    dropped = Some(guard.active.swap_remove(pos));
+                    self.sync_active_or_in_flight(&guard);
+                } else if !slab.transient && slab.cursor == slice_end {
+                    slab.cursor = slice_offset;
+                }
+            }
+        }
+        drop(dropped);
+        drop(slab_arc);
+    }
+
     /// Commits a caller-filled [`UploadSlice`] into `dst` at drop time without allocating or
     /// copying for `DEFAULT`/`READBACK` buffers. `UPLOAD`-heap destinations copy directly under
-    /// `host_write_lock` because D3D12 forbids `CopyBufferRegion` into `GENERIC_READ` upload heaps.
+    /// `host_write_lock` because D3D12 forbids `CopyBufferRegion` into `GENERIC_READ` upload heaps,
+    /// then immediately reclaim the unused staging slice.
     pub(crate) fn commit_buffer_write_slice(
         &self,
         device: &ID3D12Device,
@@ -670,19 +698,24 @@ impl UploadRing {
         slice: UploadSlice,
     ) -> Result<(), Dx12Error> {
         let size = slice.upload_ref.size;
-        let end = offset
-            .checked_add(size)
-            .ok_or_else(|| Dx12Error::InvalidArgument("write_buffer offset overflow".into()))?;
+        let Some(end) = offset.checked_add(size) else {
+            self.reclaim_unused_slice(slice);
+            return Err(Dx12Error::InvalidArgument("write_buffer offset overflow".into()));
+        };
         if end > dst.size() {
+            self.reclaim_unused_slice(slice);
             return Err(Dx12Error::InvalidArgument("write_buffer out of bounds".into()));
         }
         if dst.heap_type == D3D12_HEAP_TYPE_UPLOAD {
-            if dst.mapped_ptr.is_some() {
-                return self.stage_buffer_write(device, dst, offset, &slice);
-            }
-            return Err(Dx12Error::InvalidArgument(
-                "cannot write_buffer into an unmapped UPLOAD buffer".into(),
-            ));
+            let res = if dst.mapped_ptr.is_some() {
+                self.stage_buffer_write(device, dst, offset, &slice)
+            } else {
+                Err(Dx12Error::InvalidArgument(
+                    "cannot write_buffer into an unmapped UPLOAD buffer".into(),
+                ))
+            };
+            self.reclaim_unused_slice(slice);
+            return res;
         }
         self.enqueue_checked_buffer_slice(sync, dst, offset, slice)
     }
@@ -695,11 +728,19 @@ impl UploadRing {
         slice: UploadSlice,
     ) -> Result<(), Dx12Error> {
         let size = slice.upload_ref.size;
-        let _submit_guard = sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let upcoming = sync.fence.last_submitted().saturating_add(1);
-        ensure_buffer_submittable(dst, upcoming)?;
-        self.enqueue_staged_buffer_slice(slice, dst.clone(), offset, size);
-        Ok(())
+        let rejected = {
+            let _submit_guard = sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let upcoming = sync.fence.last_submitted().saturating_add(1);
+            match ensure_buffer_submittable(dst, upcoming) {
+                Ok(()) => {
+                    self.enqueue_staged_buffer_slice(slice, dst.clone(), offset, size);
+                    return Ok(());
+                }
+                Err(err) => err,
+            }
+        };
+        self.reclaim_unused_slice(slice);
+        Err(rejected)
     }
 
     /// Stages a texture upload for the requested `aspect` and aligns multi-layer array slice

@@ -656,11 +656,45 @@ fn write_buffer_with_staging_bounds_ordering_and_multi_view() {
         mapped_at_creation: false,
     });
     let Some(mut bv) = queue.write_buffer_with(&big, 0, sz(big_len)) else { panic!("big"); };
+    bv.fill(0x5A);
     bv[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
     bv[big_len as usize - 4..].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
     drop(bv);
     assert_eq!(read_span(&big, 0, 4), [0xDE, 0xAD, 0xBE, 0xEF]);
     assert_eq!(read_span(&big, big_len - 4, 4), [0xCA, 0xFE, 0xBA, 0xBE]);
+
+    // Repeated oversized writes to an UPLOAD-heap buffer without submit reclaim transient slabs.
+    let up_buf = device.create_buffer(&BufferDescriptor {
+        label: Some("wbw_up"),
+        size: big_len,
+        usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    assert_ne!(queue.submit(core::iter::empty()).index, 0);
+    assert!(device.poll(PollType::wait_indefinitely()).is_ok());
+    let base_active = device.0.sync.upload_ring.stats().active_slabs;
+    for tag in [0xA1u8, 0xB2, 0xC3, 0xD4] {
+        let Some(mut uv) = queue.write_buffer_with(&up_buf, 0, sz(big_len)) else { panic!("uv"); };
+        uv.fill(tag);
+        drop(uv);
+        assert_eq!(device.0.sync.upload_ring.stats().active_slabs, base_active);
+    }
+    assert_eq!(read_span(&up_buf, 0, 4), [0xD4; 4]);
+    assert_eq!(read_span(&up_buf, big_len - 4, 4), [0xD4; 4]);
+
+    // Buffer from a dropped sibling device reports Validation without marking this device lost.
+    let (other_dev, other_q) = open_warp_device();
+    let other_buf = other_dev.create_buffer(&BufferDescriptor {
+        label: Some("wbw_other"),
+        size: 16,
+        usage: BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    drop((other_dev, other_q));
+    let s = device.push_error_scope(ErrorFilter::Validation);
+    assert!(queue.write_buffer_with(&other_buf, 0, sz(4)).is_none());
+    assert!(rune_core::task::block_on(s.pop()).is_some());
+    assert!(!device.is_lost());
 
     // Destroying the target buffer rejects both held-view drop and subsequent creation.
     let doomed = device.create_buffer(&BufferDescriptor {

@@ -499,6 +499,9 @@ impl VulkanAllocator {
         }
     }
 
+    #[inline] #[must_use]
+    pub(crate) const fn non_coherent_atom_size(&self) -> u64 { self.non_coherent_atom_size }
+
     pub fn find_memory_type(&self, type_bits: u32, class: MemoryClass) -> Option<(u32, bool)> {
         let types = self.mem_props.memory_types_as_slice();
         let (none, dev, lazy) = (vk::MemoryPropertyFlags::empty(), vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::LAZILY_ALLOCATED);

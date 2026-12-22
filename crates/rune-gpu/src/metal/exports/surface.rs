@@ -22,7 +22,7 @@ use super::super::submit::Callback;
 use super::super::surface::{MetalOutput, MetalSurface};
 use super::super::write_check::{BufferSide, check_write_buffer};
 use super::command::CommandBuffer;
-use super::resources::{Buffer, QueueWriteBufferView, Texture};
+use super::resources::{Buffer, MetalMapState, QueueWriteBufferView, Texture};
 use super::{Adapter, Device};
 
 /// Stack-inline capacity for multi-CB submit batches and deferred callback lists.
@@ -30,6 +30,39 @@ pub(crate) const INLINE_SUBMIT_BATCH: usize = 4;
 
 const MAPPED_SUBMIT_ERR: &str =
     "Queue::submit: command buffer references a mapped or pending-map buffer";
+
+enum WriteCommitError {
+    Destroyed,
+    Mapped,
+}
+
+struct WriteCommitGuard<'a>(&'a MetalMapState);
+
+impl Drop for WriteCommitGuard<'_> {
+    fn drop(&mut self) {
+        let mut tracker = self.0.lock();
+        tracker.pending_commits = tracker.pending_commits.saturating_sub(1);
+    }
+}
+
+fn begin_write_commit(buffer: &Buffer) -> Result<Option<WriteCommitGuard<'_>>, WriteCommitError> {
+    let Some(map_tracker) = &buffer.map_tracker else {
+        return if buffer.raw.store.is_destroyed() {
+            Err(WriteCommitError::Destroyed)
+        } else {
+            Ok(None)
+        };
+    };
+    let mut tracker = map_tracker.lock();
+    if tracker.destroyed || buffer.raw.store.is_destroyed() {
+        return Err(WriteCommitError::Destroyed);
+    }
+    if tracker.is_mapped_or_pending() {
+        return Err(WriteCommitError::Mapped);
+    }
+    tracker.pending_commits = tracker.pending_commits.saturating_add(1);
+    Ok(Some(WriteCommitGuard(map_tracker)))
+}
 
 #[derive(Clone)]
 pub struct Queue(pub(super) Arc<MetalQueue>);
@@ -66,7 +99,7 @@ impl Queue {
             return None;
         }
         let store = &buffer.raw.store;
-        if !store.is_valid() {
+        if !store.is_valid() || store.is_destroyed() {
             return None;
         }
         let shared = &self.0.0;
@@ -80,7 +113,17 @@ impl Queue {
             );
             return None;
         }
-        if buffer.is_mapped_or_pending() {
+        let mapped = match &buffer.map_tracker {
+            Some(map_tracker) => {
+                let tracker = map_tracker.lock();
+                if tracker.destroyed {
+                    return None;
+                }
+                tracker.is_mapped_or_pending()
+            }
+            None => false,
+        };
+        if mapped {
             shared.report(
                 ErrorFilter::Validation,
                 "Queue::write_buffer_with: cannot write to a mapped or pending-map buffer".into(),
@@ -125,16 +168,20 @@ impl Queue {
         if shared.is_lost() || shared.error_hub.is_destroyed_or_lost() {
             return;
         }
-        if buffer.is_mapped_or_pending() {
-            drop(staging);
-            shared.report(
-                ErrorFilter::Validation,
-                "Queue::write_buffer_with: cannot write to a mapped or pending-map buffer".into(),
-            );
-            return;
-        }
+        let _commit_guard = match begin_write_commit(buffer) {
+            Ok(guard) => guard,
+            Err(WriteCommitError::Destroyed) => return,
+            Err(WriteCommitError::Mapped) => {
+                drop(staging);
+                shared.report(
+                    ErrorFilter::Validation,
+                    "Queue::write_buffer_with: cannot write to a mapped or pending-map buffer".into(),
+                );
+                return;
+            }
+        };
         let store = &buffer.raw.store;
-        if !store.is_valid() {
+        if !store.is_valid() || store.is_destroyed() {
             return;
         }
         let staging = if offset == 0 && len as u64 == store.size() && !store.pinned() {
@@ -147,6 +194,9 @@ impl Queue {
         } else {
             staging
         };
+        if store.is_destroyed() {
+            return;
+        }
         {
             // SAFETY: `staging` is uniquely owned (not yet published) and `at..at + len` is an
             // in-bounds range (`len <= isize::MAX`) of its shared Metal buffer storage.

@@ -30,6 +30,7 @@ pub(crate) struct Store {
     /// The GPU writes this buffer (a copy into it, a writable storage binding, a staged queue
     /// write), so its storage is never swapped: a copy of the rest would miss what is in flight.
     pinned: AtomicBool,
+    destroyed: AtomicBool,
     /// Every storage's size, which never changes.
     size: u64,
 }
@@ -222,7 +223,12 @@ impl Store {
             #[cfg(test)]
             copied: 0,
         };
-        Store { slots: Mutex::new(slots), pinned: AtomicBool::new(false), size }
+        Store {
+            slots: Mutex::new(slots),
+            pinned: AtomicBool::new(false),
+            destroyed: AtomicBool::new(false),
+            size,
+        }
     }
 
     /// An invalid store for a buffer whose Metal allocation returned `nil`.
@@ -233,7 +239,12 @@ impl Store {
             #[cfg(test)]
             copied: 0,
         };
-        Store { slots: Mutex::new(slots), pinned: AtomicBool::new(false), size }
+        Store {
+            slots: Mutex::new(slots),
+            pinned: AtomicBool::new(false),
+            destroyed: AtomicBool::new(false),
+            size,
+        }
     }
 
     /// Whether this store holds a live Metal buffer.
@@ -252,6 +263,12 @@ impl Store {
     }
 
     pub(super) fn pinned(&self) -> bool { self.pinned.load(Ordering::Relaxed) }
+
+    #[inline]
+    pub(super) fn mark_destroyed(&self) { self.destroyed.store(true, Ordering::Release); }
+
+    #[inline]
+    pub(super) fn is_destroyed(&self) -> bool { self.destroyed.load(Ordering::Acquire) }
 
     /// Writes `data` at `offset` now if no recorded or running command uses the storage, which
     /// is then exactly as if the write came ahead of every command recorded or submitted later.
@@ -326,19 +343,19 @@ impl Store {
         staging: Arc<BufferRaw>,
         may_swap: impl FnOnce() -> bool,
     ) -> Result<(), Arc<BufferRaw>> {
-        if self.pinned() || staging.size != self.size {
+        if self.pinned() || self.is_destroyed() || staging.size != self.size {
             return Err(staging);
         }
         let size = self.size;
         let mut slots = self.slots.lock();
-        if self.pinned() || slots.current.is_none() {
+        if self.pinned() || self.is_destroyed() || slots.current.is_none() {
             return Err(staging);
         }
         if !slots.current.as_ref().is_some_and(idle) {
             drop(slots);
             shared.reap();
             slots = self.slots.lock();
-            if self.pinned() || slots.current.is_none() {
+            if self.pinned() || self.is_destroyed() || slots.current.is_none() {
                 return Err(staging);
             }
         }

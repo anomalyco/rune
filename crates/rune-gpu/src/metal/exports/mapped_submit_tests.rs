@@ -820,7 +820,6 @@ fn unmappable_buffer_map_async_fails_and_mapped_at_creation_rejects_submit() {
     assert!(rune_core::task::block_on(ok_scope.pop()).is_none());
 }
 
-
 #[test]
 fn write_buffer_with_staging_bounds_ordering_and_multi_view() {
     use crate::types::BufferSize;
@@ -947,7 +946,7 @@ fn write_buffer_with_staging_bounds_ordering_and_multi_view() {
     assert_eq!(&busy_bytes[4..8], &[0x77; 4]);
     assert_eq!((&busy_bytes[0..4], &busy_bytes[8..12], &busy_bytes[12..16]), (&[0x11; 4][..], &[0x44; 4][..], &[0x11; 4][..]));
 
-    // Mapping while a view is held rejects commit on drop; destroyed device returns None.
+    // Mapping while held rejects commit; destroy keeps active-view flag and rejects writes.
     let Some(mut held) = queue.write_buffer_with(&rb, 0, sz(16)) else { panic!("held"); };
     held.fill(0x55);
     rb.slice(..).map_async(MapMode::Read, |res| assert!(res.is_ok()));
@@ -955,8 +954,35 @@ fn write_buffer_with_staging_bounds_ordering_and_multi_view() {
     drop(held);
     assert!(rune_core::task::block_on(s.pop()).is_some());
     assert!(device.poll(PollType::wait_indefinitely()).is_ok());
-    rb.unmap();
+    let Ok(rv) = rb.slice(..).get_mapped_range() else { panic!("rv"); };
+    rb.destroy();
+    assert!(rb.is_mapped_or_pending());
+    assert!(queue.write_buffer_with(&rb, 0, sz(4)).is_none());
+    drop(rv);
+    assert!(!rb.is_mapped_or_pending());
 
+    let doomed = device.create_buffer(&BufferDescriptor {
+        label: Some("wbw_doomed"), size: 16,
+        usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC, mapped_at_creation: false,
+    });
+    queue.write_buffer(&doomed, 0, &[0x22; 16]);
+    let Some(mut dv) = queue.write_buffer_with(&doomed, 0, sz(16)) else { panic!("dv"); };
+    dv.fill(0x66);
+    doomed.destroy();
+    drop(dv);
+    assert!(queue.write_buffer_with(&doomed, 0, sz(16)).is_none());
+    assert_eq!(read_buf(&doomed), [0x22; 16]);
+
+    if let Some((other_dev, other_q)) = open_metal() {
+        let ob = other_dev.create_buffer(&BufferDescriptor {
+            label: Some("wbw_other"), size: 16, usage: BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
+        drop((other_dev, other_q));
+        let s = device.push_error_scope(ErrorFilter::Validation);
+        assert!(queue.write_buffer_with(&ob, 0, sz(4)).is_none());
+        assert!(rune_core::task::block_on(s.pop()).is_some());
+        assert!(!device.is_lost());
+    }
     device.destroy();
     assert!(queue.write_buffer_with(&buf, 0, sz(4)).is_none());
     assert!(!device.is_lost());

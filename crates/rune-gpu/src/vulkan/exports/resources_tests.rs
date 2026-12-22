@@ -638,12 +638,47 @@ fn write_buffer_with_staging_bounds_ordering_and_multi_view() {
         mapped_at_creation: false,
     });
     let Some(mut bv) = queue.write_buffer_with(&big, 0, sz(big_len)) else { panic!("big"); };
+    // Initialize every byte before drop; recycled slabs hold arbitrary initialized bytes.
+    bv.fill(0x5A);
     bv[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
     bv[big_len as usize - 4..].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
     queue.write_buffer(&big, 0, &[0x99; 4]);
     drop(bv);
     assert_eq!(read_span(&big, 0, 4), [0xDE, 0xAD, 0xBE, 0xEF]);
+    assert_eq!(read_span(&big, 1024 * 1024, 4), [0x5A; 4]);
     assert_eq!(read_span(&big, big_len - 4, 4), [0xCA, 0xFE, 0xBA, 0xBE]);
+
+    // Destroyed buffer rejects new views with None and discards held-view commits.
+    let doomed = device.create_buffer(&BufferDescriptor {
+        label: Some("wbw_doomed"),
+        size: 16,
+        usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&doomed, 0, &[0x22; 16]);
+    let Some(mut doomed_view) = queue.write_buffer_with(&doomed, 0, sz(16)) else { panic!("doomed"); };
+    doomed_view.fill(0x66);
+    doomed.destroy();
+    let s = device.push_error_scope(ErrorFilter::Validation);
+    drop(doomed_view);
+    assert!(queue.write_buffer_with(&doomed, 0, sz(16)).is_none());
+    assert!(rune_core::task::block_on(s.pop()).is_none());
+    assert_eq!(read_span(&doomed, 0, 16), [0x22; 16]);
+
+    // Buffer from a dropped sibling device is rejected without marking this device lost.
+    if let Some((other_dev, other_q)) = try_create_device() {
+        let other_buf = other_dev.create_buffer(&BufferDescriptor {
+            label: Some("wbw_other"),
+            size: 16,
+            usage: BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        drop((other_dev, other_q));
+        let s = device.push_error_scope(ErrorFilter::Validation);
+        assert!(queue.write_buffer_with(&other_buf, 0, sz(4)).is_none());
+        assert!(rune_core::task::block_on(s.pop()).is_some());
+        assert!(!device.is_lost());
+    }
 
     // Mapping the target buffer while a view is held rejects the commit on drop.
     let rb = device.create_buffer(&BufferDescriptor {
@@ -666,4 +701,23 @@ fn write_buffer_with_staging_bounds_ordering_and_multi_view() {
     device.destroy();
     assert!(queue.write_buffer_with(&buf, 0, sz(4)).is_none());
     assert!(!device.is_lost());
+}
+
+#[test]
+fn non_coherent_upload_reservation_isolates_sibling_flushes() {
+    use super::super::allocator::compute_non_coherent_range;
+    use super::super::buffer::upload_ring::aligned_upload_reservation;
+
+    assert_eq!(aligned_upload_reservation(16, 4, true, 64), Some((4, 16)));
+    assert_eq!(aligned_upload_reservation(16, 4, false, 1), Some((4, 16)));
+    assert_eq!(aligned_upload_reservation(16, 4, false, 64), Some((64, 64)));
+    assert_eq!(aligned_upload_reservation(16, 256, false, 64), Some((256, 64)));
+    assert_eq!(aligned_upload_reservation(64, 4, false, 64), Some((64, 64)));
+    assert_eq!(aligned_upload_reservation(68, 4, false, 64), Some((64, 128)));
+    assert_eq!(aligned_upload_reservation(u64::MAX, 4, false, 64), None);
+
+    let (off0, len0) = compute_non_coherent_range(64, 4096, 0, 16, 64);
+    let (off1, len1) = compute_non_coherent_range(64, 4096, 64, 16, 64);
+    assert_eq!((off0, len0, off1, len1), (64, 64, 128, 64));
+    assert_eq!(off0 + len0, off1);
 }
