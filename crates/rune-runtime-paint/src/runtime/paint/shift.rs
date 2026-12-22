@@ -611,7 +611,7 @@ fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mu
 }
 
 #[inline]
-#[doc(hidden)] pub fn has_x_expanding_text(tree: &crate::runtime::types::TreeState, range: std::ops::Range<usize>) -> bool {
+#[doc(hidden)] pub fn has_x_expanding_text(tree: &crate::runtime::types::TreeState, mut range: std::ops::Range<usize>) -> bool {
     range.any(|j| {
         let n = tree.node(j);
         n.text_spec().is_some_and(|sp| {

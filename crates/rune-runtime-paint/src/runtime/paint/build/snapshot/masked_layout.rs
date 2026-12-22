@@ -27,7 +27,7 @@ use super::super::*;
 /// Whether `nodes[i]` is a non-empty unmasked `.secure()` text leaf (excluding positioned text)
 /// whose live layout depends on secret plaintext dimensions.
 #[inline]
-#[doc(hidden)] pub fn is_unmasked_secure_text(tree: &types::TreeState, i: usize) -> bool {
+#[doc(hidden)] pub fn is_unmasked_secure_text(tree: &crate::runtime::types::TreeState, i: usize) -> bool {
     let n = tree.node(i);
     tree.node_is_secure(i)
         && n.has_unmasked_text_if_secure()
@@ -39,7 +39,7 @@ use super::super::*;
 /// unmasked `.secure()` leaf or a focused / drop-caret hidden single-line secure input whose
 /// auto-sized bounds (e.g. inside `items_center()` or `items_end()`) would otherwise shift `x0`.
 #[inline]
-fn is_masked_snapshot_node(tree: &types::TreeState, i: usize, drop_path: Option<&str>, menu_held: Option<usize>) -> bool {
+fn is_masked_snapshot_node(tree: &crate::runtime::types::TreeState, i: usize, drop_path: Option<&str>, menu_held: Option<usize>) -> bool {
     if is_unmasked_secure_text(tree, i) {
         return true;
     }
@@ -52,13 +52,13 @@ fn is_masked_snapshot_node(tree: &types::TreeState, i: usize, drop_path: Option<
             .is_some_and(|t| t.positioned().is_none() && !t.display_str(Some(inp)).is_empty())
 }
 
-fn taffy_ancestors(tree: &types::TreeState, parent: Option<usize>) -> impl Iterator<Item = SlotId> + '_ {
+fn taffy_ancestors(tree: &crate::runtime::types::TreeState, parent: Option<usize>) -> impl Iterator<Item = SlotId> + '_ {
     std::iter::successors(parent, |&p| tree.parent_of(p)).map(|p| tree.node(p).taffy)
 }
 
 #[cold]
 #[inline(never)]
-fn apply_masked_span_y(tree: &mut types::TreeState, layout: &LayoutEngine, present_len: usize, i: usize) {
+fn apply_masked_span_y(tree: &mut crate::runtime::types::TreeState, layout: &LayoutEngine, present_len: usize, i: usize) {
     let Some(parent) = tree.parent_of(i) else { return };
     let Some(key) = tree.node(i).cold.get().and_then(|c| c.span_y_of.as_deref()) else { return };
     let mut found = None;
