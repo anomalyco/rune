@@ -5,6 +5,7 @@
 //! drawn once per size; the image atlas keeps it.
 
 use std::cell::{RefCell, RefMut};
+use std::ops::{Deref, DerefMut};
 
 use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
 use rune_font::{
@@ -113,7 +114,7 @@ fn trim_colr_scratch() {
 }
 
 /// Releases this thread's COLR rasterizer scratch buffers on idle rest.
-pub fn shrink_idle_scratch() {
+fn shrink_idle_scratch() {
     COLR_SCRATCH
         .try_with(|cell| {
             if let Ok(mut s) = cell.try_borrow_mut() {
@@ -204,9 +205,6 @@ pub fn rasterize_rgba(
         // Font units, y up, to image pixels, y down.
         let base = Transform { xx: scale, yx: 0.0, xy: 0.0, yy: -scale, dx: -left as f32, dy: top as f32 };
         let len = (w as usize) * (h as usize);
-        let mut root_layer = std::mem::take(&mut scratch.layer);
-        root_layer.clear();
-        root_layer.resize(len, [0.0; 4]);
         let coords: &[F2Dot14] = &scratch.coords;
         let mut painter = Painter {
             font: *font,
@@ -221,25 +219,19 @@ pub fn rasterize_rgba(
             path: &mut scratch.path,
             mask: &mut scratch.mask,
             ts: &mut scratch.ts,
-            layers: vec![(root_layer, CompositeMode::SrcOver)],
+            layers: LayerGuard::take_zeroed(&mut scratch.layer, len),
         };
-        let painted = matches!(colr.paint(gid, coords, &mut painter), Ok(true));
-        let output_layer = painter.layers.pop();
-        let result = if painted {
-            output_layer.as_ref().map(|(pixels, _)| {
-                let rgba: Vec<u8> = pixels
-                    .iter()
-                    .flat_map(|p| p.map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8))
-                    .collect();
-                (rgba, Placement { left, top, width: w, height: h })
-            })
-        } else {
-            None
-        };
-        if let Some((pixels, _)) = painter.layers.into_iter().next().or(output_layer) {
-            scratch.layer = pixels;
+        if !matches!(colr.paint(gid, coords, &mut painter), Ok(true)) {
+            return None;
         }
-        result
+        let rgba: Vec<u8> = painter
+            .layers
+            .last()?
+            .0
+            .iter()
+            .flat_map(|p| p.map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8))
+            .collect();
+        Some((rgba, Placement { left, top, width: w, height: h }))
     })
 }
 
@@ -281,6 +273,46 @@ impl Palette<'_> {
     }
 }
 
+/// Owns a glyph paint's layer stack and returns its root layer buffer (cleared and capped)
+/// to `slot` on both normal exit and unwind.
+struct LayerGuard<'s> {
+    slot: &'s mut Vec<[f32; 4]>,
+    layers: Vec<(Vec<[f32; 4]>, CompositeMode)>,
+}
+
+impl<'s> LayerGuard<'s> {
+    fn take_zeroed(slot: &'s mut Vec<[f32; 4]>, len: usize) -> Self {
+        let mut root = std::mem::take(slot);
+        root.clear();
+        root.resize(len, [0.0; 4]);
+        Self { slot, layers: vec![(root, CompositeMode::SrcOver)] }
+    }
+}
+
+impl Deref for LayerGuard<'_> {
+    type Target = Vec<(Vec<[f32; 4]>, CompositeMode)>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.layers
+    }
+}
+
+impl DerefMut for LayerGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.layers
+    }
+}
+
+impl Drop for LayerGuard<'_> {
+    fn drop(&mut self) {
+        if let Some((first, _)) = self.layers.first_mut() {
+            let mut root = std::mem::take(first);
+            shrink_vec(&mut root, MAX_LAYER_CAP);
+            *self.slot = root;
+        }
+    }
+}
+
 struct Painter<'a, 's> {
     font: FontRef<'a>,
     coords: &'s [F2Dot14],
@@ -292,7 +324,7 @@ struct Painter<'a, 's> {
     /// Each the intersection of the clips under it.
     clips: Vec<Clip>,
     /// Premultiplied RGBA layers, each with the mode it merges down with.
-    layers: Vec<(Vec<[f32; 4]>, CompositeMode)>,
+    layers: LayerGuard<'s>,
     /// Analytic mask rasterizer scratch buffers, reused across calls via `COLR_SCRATCH`.
     raster: &'s mut Scratch,
     /// Reused outline command buffer for clip and fill glyphs.

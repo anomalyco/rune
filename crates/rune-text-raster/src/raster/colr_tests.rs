@@ -216,3 +216,47 @@ fn reentrant_colr_scratch_uses_owned_fallback() {
     });
     shrink_idle_scratch();
 }
+
+#[cfg(panic = "unwind")]
+#[test]
+fn layer_guard_restores_cleared_root_buffer_on_unwind() {
+    let mut slot = Vec::with_capacity(128);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut guard = LayerGuard::take_zeroed(&mut slot, 32);
+        guard[0].0[0] = [1.0, 0.5, 0.25, 1.0];
+        guard.push((vec![[0.2; 4]; 32], CompositeMode::SrcOver));
+        panic!("simulated paint panic");
+    }));
+    assert!(res.is_err());
+    assert!(slot.is_empty());
+    assert!(slot.capacity() >= 128);
+
+    shrink_idle_scratch();
+    let tls_res = std::panic::catch_unwind(|| {
+        with_colr_scratch(|s| {
+            s.layer.reserve(256);
+            let mut guard = LayerGuard::take_zeroed(&mut s.layer, 64);
+            guard[0].0[0] = [0.75; 4];
+            guard.push((vec![[0.1; 4]; 64], CompositeMode::SrcOver));
+            panic!("simulated tls paint panic");
+        });
+    });
+    assert!(tls_res.is_err());
+    COLR_SCRATCH.with(|cell| {
+        let s = cell.borrow();
+        assert!(s.layer.is_empty());
+        assert!(s.layer.capacity() >= 256);
+    });
+
+    let mut big = Vec::with_capacity(MAX_LAYER_CAP * 4);
+    let big_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let guard = LayerGuard::take_zeroed(&mut big, 16);
+        assert_eq!(guard.len(), 1);
+        panic!("simulated oversized paint panic");
+    }));
+    assert!(big_res.is_err());
+    assert!(big.is_empty());
+    assert!(big.capacity() < MAX_LAYER_CAP * 2);
+
+    shrink_idle_scratch();
+}
