@@ -7,7 +7,7 @@ use std::hash::BuildHasher;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use crate::error::{Error, Result};
-use crate::names::{MAX_DEPTH, ObjectPath, Signature, validate_single_complete_type};
+use crate::names::{MAX_DEPTH, ObjectPath, Signature, type_alignment, validate_single_complete_type};
 #[cfg(unix)]
 use crate::value::Fd;
 use crate::value::{Value, validate_basic_dict_key};
@@ -185,6 +185,10 @@ impl Encoder {
     }
 
     pub fn write_signature(&mut self, sig: &Signature) -> Result<()> {
+        self.write_signature_str(sig.as_str())
+    }
+
+    fn write_signature_str(&mut self, sig: &str) -> Result<()> {
         let len = u8::try_from(sig.len())
             .map_err(|_| Error::Protocol("D-Bus signature exceeds 255 bytes".into()))?;
         self.buf.push(len);
@@ -271,10 +275,24 @@ impl Encoder {
         inner_sig: &Signature,
         f: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
-        validate_single_complete_type(inner_sig.as_str())?;
+        self.write_variant_str(inner_sig.as_str(), f)
+    }
+
+    /// Encodes a D-Bus variant from a borrowed signature slice without allocating a [`Signature`].
+    pub(crate) fn write_variant_str(
+        &mut self,
+        inner_sig: &str,
+        f: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        validate_single_complete_type(inner_sig)?;
+        let align = inner_sig
+            .as_bytes()
+            .first()
+            .and_then(|&b| type_alignment(b).ok())
+            .unwrap_or(1);
         self.enter_depth(|enc| {
-            enc.write_signature(inner_sig)?;
-            enc.align(inner_sig.alignment());
+            enc.write_signature_str(inner_sig)?;
+            enc.align(align);
             f(enc)
         })
     }
