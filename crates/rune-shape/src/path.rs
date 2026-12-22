@@ -195,23 +195,22 @@ impl Path {
         &mut self.subpaths[idx]
     }
 
-    pub fn move_to(mut self, p: [f32; 2]) -> Path {
+    pub(super) fn push_move_to(&mut self, p: [f32; 2]) {
         match self.subpaths.last_mut() {
             Some(s) if s.points.len() == 1 && !s.closed => s.points[0] = p,
             _ => self.subpaths.push(Subpath { points: vec![p], closed: false }),
         }
-        self
     }
 
-    pub fn line_to(mut self, p: [f32; 2]) -> Path {
+    pub(super) fn push_line_to(&mut self, p: [f32; 2]) {
         self.current().points.push(p);
-        self
     }
 
-    pub fn quad_to(mut self, c: [f32; 2], p: [f32; 2]) -> Path {
+    pub(super) fn push_quad_to(&mut self, c: [f32; 2], p: [f32; 2]) {
         let a = self.last();
         let n = segments(dist(a, c) + dist(c, p));
         let points = &mut self.current().points;
+        points.reserve(n);
         for i in 1..=n {
             let t = i as f32 / n as f32;
             let u = 1.0 - t;
@@ -220,13 +219,13 @@ impl Path {
                 u * u * a[1] + 2.0 * u * t * c[1] + t * t * p[1],
             ]);
         }
-        self
     }
 
-    pub fn cubic_to(mut self, c1: [f32; 2], c2: [f32; 2], p: [f32; 2]) -> Path {
+    pub(super) fn push_cubic_to(&mut self, c1: [f32; 2], c2: [f32; 2], p: [f32; 2]) {
         let a = self.last();
         let n = segments(dist(a, c1) + dist(c1, c2) + dist(c2, p));
         let points = &mut self.current().points;
+        points.reserve(n);
         for i in 1..=n {
             let t = i as f32 / n as f32;
             let u = 1.0 - t;
@@ -236,6 +235,31 @@ impl Path {
                 b0 * a[1] + b1 * c1[1] + b2 * c2[1] + b3 * p[1],
             ]);
         }
+    }
+
+    pub(super) fn push_close(&mut self) {
+        if let Some(s) = self.subpaths.last_mut() {
+            s.closed = true;
+        }
+    }
+
+    pub fn move_to(mut self, p: [f32; 2]) -> Path {
+        self.push_move_to(p);
+        self
+    }
+
+    pub fn line_to(mut self, p: [f32; 2]) -> Path {
+        self.push_line_to(p);
+        self
+    }
+
+    pub fn quad_to(mut self, c: [f32; 2], p: [f32; 2]) -> Path {
+        self.push_quad_to(c, p);
+        self
+    }
+
+    pub fn cubic_to(mut self, c1: [f32; 2], c2: [f32; 2], p: [f32; 2]) -> Path {
+        self.push_cubic_to(c1, c2, p);
         self
     }
 
@@ -262,9 +286,7 @@ impl Path {
     }
 
     pub fn close(mut self) -> Path {
-        if let Some(s) = self.subpaths.last_mut() {
-            s.closed = true;
-        }
+        self.push_close();
         self
     }
 
