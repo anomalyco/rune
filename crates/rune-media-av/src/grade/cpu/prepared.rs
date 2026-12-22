@@ -445,7 +445,8 @@ impl PreparedGrain {
             return;
         }
         let Some(active) = self.0 else {
-            sanitize_alpha_in_place(&mut pixels[..wu * hu.min(pixels.len() / wu)]);
+            let end = wu * hu.min(pixels.len() / wu);
+            sanitize_alpha_in_place(&mut pixels[..end]);
             return;
         };
         for (y, row) in pixels.chunks_exact_mut(wu).take(hu).enumerate() {
