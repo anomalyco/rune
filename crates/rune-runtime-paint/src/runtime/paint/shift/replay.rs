@@ -532,7 +532,7 @@ fn remap_kept_inh_cold_with_parent(
         let idx = tree.slot_of_id(id)?;
         let (n, h) = (tree.node(idx), paint.inh_scratch[idx]);
         let group_hidden = paint.inh_cold_of(&h).group_hidden;
-        if group_hidden && !(h.opacity <= 0.001) { return None; }
+        if group_hidden && (h.opacity.is_nan() || h.opacity > 0.001) { return None; }
         if for_hit
             && (has_scale_hover || n.text().is_some_and(|t| !t.cold.links.is_empty())
                 || n.has_press_scale() || n.handlers.get().is_some_and(|hd| hd.press_offset.is_some()))

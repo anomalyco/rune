@@ -470,7 +470,8 @@ impl PaintBuildCoreExt for RuntimeCore {
                 (r_paint_exact, None)
             } else if rest.is_none() && !press_gliding && frac_rest_edges.is_none() && unscaled {
                 // Resting invisible nodes outside cache capture never paint; keep `at_rest_shifted`
-                // only when downstream clip, scroll, IME, turn, loop, or growth-card logic reads `r`.
+                // when the node can supply `next_snap_parent` (`finish.rs:315-331`) or when
+                // downstream clip, scroll, IME, turn, loop, or growth-card logic reads `r`.
                 if effective_opacity <= 0.001
                     && !pinh.in_cache()
                     && !n.vis_flags.cache()
@@ -493,6 +494,8 @@ impl PaintBuildCoreExt for RuntimeCore {
                             && c.growth_card.is_none()
                     })
                     && self.paint.row_mask_at(i) < 0.0
+                    && !(pixel_snap::frames(&n.vis)
+                        && tree_has_any_child(&self.tree, &self.scene, i, None))
                 {
                     (r_paint_exact, None)
                 } else {

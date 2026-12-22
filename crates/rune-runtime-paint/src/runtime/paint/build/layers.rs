@@ -219,7 +219,10 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
             && !wants_cache
             && !is_flight
             && active_cache.is_none()
-            && !n.vis.has_surface()
+            && !(rounded.is_some() && !visible && self.paint.spatial.has_open())
+            && n.vis.cold.get().is_none_or(|vc| {
+                !vc.has_surface() && vc.clip_corners.is_none() && vc.clip_radius.is_none()
+            })
         {
             let o = (paint_own * self.paint.inh_mod_of(pinh).paint_opacity).clamp(0.0, 1.0);
             if o <= 0.001 {
@@ -227,22 +230,13 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
                 // Keep `skip_paint` inherited from `pinh` (`false` outside skipped caches) so
                 // `finish_node_paint`'s `keep_painted` gate and `Inh::flags` preserve `PaintKeep`,
                 // `PaintBank`, and `ScrollSlot` reuse on enclosing hover rows.
-                let has_own_round = n.vis.cold.get().is_some_and(|vc| {
-                    vc.clip_corners.is_some() || vc.clip_radius.is_some()
-                });
-                let snap_off = pinh.snap_off() || n.vis_flags.no_pixel_snap();
-                let mut hit_clip = intersect(pinh_clips.0, *clip);
+                let hit_clip = intersect(pinh_clips.0, *clip);
                 if let Some((mask, _)) = *rounded {
                     *clip = intersect(*clip, mask);
-                    if !(clip[2] > clip[0] && clip[3] > clip[1]) {
+                    let clip_non_empty = clip[2] > clip[0] && clip[3] > clip[1];
+                    if !clip_non_empty {
                         *rounded = None;
                     }
-                }
-                if has_own_round {
-                    let mask_r = self.clamp_to_scroll_viewport(i, r, snap_off, s);
-                    hit_clip = intersect(hit_clip, mask_r);
-                    *clip = intersect(*clip, mask_r);
-                    *rounded = None;
                 }
                 let (mut hit_fade, mut hit_origin) = {
                     let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));

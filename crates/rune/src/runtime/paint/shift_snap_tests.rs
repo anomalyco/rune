@@ -492,3 +492,108 @@ fn recompute_shifted_hit_y_clamps_hidden_group_to_parent_group_rect() {
         super::tests::assert_matches_fresh(&mut copy, &mut fresh, &format!("hidden-scroll step={step}"));
     }
 }
+
+#[test]
+fn hidden_filled_parent_preserves_centered_child_snap_and_rounded_mask_at_1_5x() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    struct State { hidden: bool, clicks: usize }
+    fn center_view(s: &State, _: &mut Cx<State>) -> El {
+        // 80 pt filled parent at 1.5x = [0, 120] px; centered 62 pt clipped child at x = 9 pt
+        // spans [13.5, 106.5] px -> [14, 106] px with `next_snap_parent` vs [14, 107] px without.
+        let mut parent = crate::row()
+            .key("parent")
+            .absolute(0.0, 0.0)
+            .size(80.0, 40.0)
+            .fill(Color::WHITE)
+            .child(
+                el().key("child")
+                    .absolute(9.0, 0.0)
+                    .size(62.0, 40.0)
+                    .clip_soft(0.0)
+                    .child(
+                        el().key("grandchild")
+                            .absolute(-10.0, 0.0)
+                            .size(100.0, 40.0)
+                            .on_press(|st: &mut State| st.clicks += 1),
+                    ),
+            );
+        if s.hidden {
+            parent = parent.group_opacity(0.0, 1.0).group_motion(crate::Anim::INSTANT, crate::Anim::INSTANT);
+        }
+        col().size(200.0, 100.0)
+            .hover_group()
+            .hover_motion(crate::Anim::INSTANT, crate::Anim::INSTANT)
+            .child(parent)
+    }
+
+    let s = 1.5_f32;
+    let mut hid = Runtime::new(State { hidden: true, clicks: 0 }, center_view, (200.0, 100.0), Env::new(true, s));
+    let mut vis = Runtime::new(State { hidden: false, clicks: 0 }, center_view, (200.0, 100.0), Env::new(true, s));
+    hid.frame(0.0);
+    vis.frame(0.0);
+
+    let slot = |rt: &Runtime<State>, key: &str| rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap();
+    let (hp, hc, hg) = (slot(&hid, "parent"), slot(&hid, "child"), slot(&hid, "grandchild"));
+    let (vc, vg) = (slot(&vis, "child"), slot(&vis, "grandchild"));
+    assert!(hid.paint.inh_cold_of(&hid.paint.inh_scratch[hp]).snap_parent.is_some());
+    let h_clip = hid.paint.inh_clip_of(&hid.paint.inh_scratch[hc]);
+    let v_clip = vis.paint.inh_clip_of(&vis.paint.inh_scratch[vc]);
+    assert_eq!([h_clip[0], h_clip[2]], [14.0, 106.0], "centered 62 pt child must snap to [14, 106] px");
+    assert_eq!(h_clip.map(f32::to_bits), v_clip.map(f32::to_bits));
+
+    let (hg_id, vg_id) = (hid.tree.node(hg).id, vis.tree.node(vg).id);
+    let h_hit = hid.hit.hits.iter().find(|&&(id, _)| id == hg_id).expect("hidden grandchild hit").1;
+    let v_hit = vis.hit.hits.iter().find(|&&(id, _)| id == vg_id).expect("visible grandchild hit").1;
+    assert_eq!(h_hit.map(f32::to_bits), v_hit.map(f32::to_bits));
+
+    // Hidden node with own rounded clip preserves inherited `rounded` mask and matches fresh on scroll.
+    fn round_scroll_view(_: &(), _: &mut Cx<()>) -> El {
+        col().key("vp")
+            .size(240.0, 180.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..16).map(|i| {
+                crate::row()
+                    .key(format!("row-{i}"))
+                    .size(220.0, 28.0)
+                    .hover_group()
+                    .hover_motion(crate::Anim::INSTANT, crate::Anim::INSTANT)
+                    .child(
+                        crate::row()
+                            .key(format!("hid-round-{i}"))
+                            .absolute(100.0, 2.0)
+                            .size(80.0, 24.0)
+                            .group_opacity(0.0, 1.0)
+                            .group_motion(crate::Anim::INSTANT, crate::Anim::INSTANT)
+                            .clip_rounded(6.0)
+                            .child(el().size(100.0, 24.0).on_press(|_: &mut ()| {})),
+                    )
+            }))
+    }
+
+    let mut strict = Runtime::new((), round_scroll_view, (240.0, 180.0), Env::new(true, s));
+    let mut copy = Runtime::new((), round_scroll_view, (240.0, 180.0), Env::new(true, s));
+    let mut fresh = Runtime::new((), round_scroll_view, (240.0, 180.0), Env::new(true, s));
+    strict.set_paint_keep_strict(true);
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.set_system_reduced_motion(false);
+        r.frame(0.0);
+    }
+    copy.paint.keep.or_insert().force_copy = true;
+    for step in 0..5 {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.wheel(230.0, 90.0, -2.0);
+        }
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.paint.keep.or_insert().off_once = true;
+        fresh.frame(1.0 / 60.0);
+        assert_eq!(strict.paint_keep_mismatches(), 0, "step={step}: strict mismatch");
+        super::tests::assert_matches_fresh(&mut copy, &mut fresh, &format!("hid-round-scroll step={step}"));
+        let ci = copy.tree.find_slot(|n| n.key.as_deref() == Some("hid-round-2")).unwrap();
+        let fi = fresh.tree.find_slot(|n| n.key.as_deref() == Some("hid-round-2")).unwrap();
+        let cr = copy.paint.inh_cold_of(&copy.paint.inh_scratch[ci]).rounded;
+        let fr = fresh.paint.inh_cold_of(&fresh.paint.inh_scratch[fi]).rounded;
+        assert!(cr.is_some(), "step={step}: hidden own clip_rounded must retain inherited rounded mask");
+        assert_eq!(cr, fr, "step={step}: rounded mask diverged from fresh paint");
+    }
+}
