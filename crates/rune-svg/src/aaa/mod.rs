@@ -85,7 +85,7 @@ pub(crate) const MAX_AAA_COORD: f32 = 8191.0;
 /// Returns `Some([x0, y0, x1, y1])` when at least one clipped pixel region was written.
 pub fn fill_bounded(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) -> Option<[u32; 4]> {
     let mut local = AaaFillScratch::default();
-    fill_bounded_impl(path, rule, w, h, &mut local, false, out)
+    fill_bounded_impl(path, rule, w, h, &mut local, false, FillOut::Strided(out))
 }
 
 /// Like [`fill_bounded`], reusing caller-owned `scratch` buffers across repeated path fills.
@@ -98,7 +98,28 @@ pub(crate) fn fill_bounded_with_scratch(
     scratch: &mut Scratch,
     out: &mut [u8],
 ) -> Option<[u32; 4]> {
-    fill_bounded_impl(path, rule, w, h, &mut scratch.aaa_fill, true, out)
+    fill_bounded_impl(path, rule, w, h, &mut scratch.aaa_fill, true, FillOut::Strided(out))
+}
+
+/// Like [`fill_bounded_with_scratch`], writing tightly packed `(x1 - x0) * (y1 - y0)` row-major
+/// coverage bytes at the start of `out` (growing `out` only when shorter than the tight rectangle).
+/// Leaves `out` untouched on `None` and overwrites every byte of `out[..cw * ch]` on `Some`.
+#[cfg(any(feature = "svg", test))]
+pub(crate) fn fill_tight_with_scratch(
+    path: &Path,
+    rule: Rule,
+    w: usize,
+    h: usize,
+    scratch: &mut Scratch,
+    out: &mut Vec<u8>,
+) -> Option<[u32; 4]> {
+    fill_bounded_impl(path, rule, w, h, &mut scratch.aaa_fill, true, FillOut::Tight(out))
+}
+
+enum FillOut<'a> {
+    Strided(&'a mut [u8]),
+    #[cfg(any(feature = "svg", test))]
+    Tight(&'a mut Vec<u8>),
 }
 
 fn fill_bounded_impl(
@@ -108,10 +129,18 @@ fn fill_bounded_impl(
     h: usize,
     scratch: &mut AaaFillScratch,
     reuse_edges: bool,
-    out: &mut [u8],
+    out: FillOut<'_>,
 ) -> Option<[u32; 4]> {
+    if w == 0 || h == 0 {
+        return None;
+    }
     let needed = w.checked_mul(h)?;
-    if w == 0 || h == 0 || out.len() < needed {
+    let short = match &out {
+        FillOut::Strided(buf) => buf.len() < needed,
+        #[cfg(any(feature = "svg", test))]
+        FillOut::Tight(_) => false,
+    };
+    if short {
         return None;
     }
     let b = path.bounds();
@@ -176,10 +205,31 @@ fn fill_bounded_impl(
         ir[2] << 16,
         skip_intersect,
     );
-    for y in clip[1]..clip[3] {
-        for x in clip[0]..clip[2] {
-            let a = mask.data[1 + ((y - ir[1]) * iw + x - ir[0]) as usize];
-            out[y as usize * w + x as usize] = if masked { a } else { snap_alpha(a) };
+    let (cw_u, ch_u, iw_u) = (cw as usize, ch as usize, iw as usize);
+    let src_x = (clip[0] - ir[0]) as usize;
+    let src_y0 = (clip[1] - ir[1]) as usize;
+    let (dst, dst_base, dst_stride) = match out {
+        FillOut::Strided(buf) => (buf, clip[1] as usize * w + clip[0] as usize, w),
+        #[cfg(any(feature = "svg", test))]
+        FillOut::Tight(buf) => {
+            let tight_len = cw_u.checked_mul(ch_u)?;
+            if buf.len() < tight_len {
+                buf.resize(tight_len, 0);
+            }
+            (&mut buf[..tight_len], 0, cw_u)
+        }
+    };
+    for row in 0..ch_u {
+        let src_start = 1 + (src_y0 + row) * iw_u + src_x;
+        let dst_start = dst_base + row * dst_stride;
+        let src_row = &mask.data[src_start..src_start + cw_u];
+        let dst_row = &mut dst[dst_start..dst_start + cw_u];
+        if masked {
+            dst_row.copy_from_slice(src_row);
+        } else {
+            for (d, &a) in dst_row.iter_mut().zip(src_row) {
+                *d = snap_alpha(a);
+            }
         }
     }
     Some([clip[0] as u32, clip[1] as u32, clip[2] as u32, clip[3] as u32])
@@ -207,6 +257,42 @@ impl AaaMask<'_> {
     pub(super) fn at(&mut self, y: i32, x: i32) -> Option<&mut u8> {
         let i = 1 + (y - self.top) as i64 * self.w as i64 + (x - self.left) as i64;
         usize::try_from(i).ok().and_then(|i| self.data.get_mut(i))
+    }
+
+    #[inline]
+    pub(super) fn span_mut(&mut self, y: i32, x: i32, len: usize) -> &mut [u8] {
+        self.span_mut_with_skip(y, x, len).1
+    }
+
+    /// Returns `(skip, slice)` matching `self.at(y, x + i)` for `i in 0..len` in flat-buffer
+    /// order (preserving Skia's leading/trailing sentinel bytes and cross-row wrap), where `skip`
+    /// counts leading negative-offset pixels omitted before `self.data[0]`.
+    #[inline]
+    pub(super) fn span_mut_with_skip(&mut self, y: i32, x: i32, len: usize) -> (usize, &mut [u8]) {
+        if len == 0 {
+            return (0, &mut []);
+        }
+        let dy = i64::from(y) - i64::from(self.top);
+        let dx = i64::from(x) - i64::from(self.left);
+        let Ok(w) = i64::try_from(self.w) else {
+            return (0, &mut []);
+        };
+        let Some(start) = dy.checked_mul(w).and_then(|row| row.checked_add(dx + 1)) else {
+            return (0, &mut []);
+        };
+        let data_len = self.data.len();
+        if start >= 0 {
+            let lo = usize::try_from(start).unwrap_or(data_len).min(data_len);
+            let hi = lo.saturating_add(len).min(data_len);
+            return (0, &mut self.data[lo..hi]);
+        }
+        let skip = start.unsigned_abs();
+        if skip >= len as u64 {
+            return (0, &mut []);
+        }
+        let skip_u = skip as usize;
+        let hi = (len - skip_u).min(data_len);
+        (skip_u, &mut self.data[..hi])
     }
 }
 

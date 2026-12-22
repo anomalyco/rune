@@ -2,17 +2,21 @@
 
 use std::sync::Arc;
 
-use crate::aaa::Scratch;
+use crate::aaa::{Rule, Scratch};
 use crate::blit::gradient::{GradientLut, GradientSampler};
 use crate::blit::layer::apply_rect_clip;
-use crate::blit::pixmap::Pixmap;
+use crate::blit::mask::{
+    apply_clip_plan, ensure_zeroed_mask, rasterize_path_mask_bounded, rasterize_path_mask_tight,
+};
+use crate::blit::pixmap::{Pixmap, premul_rgba, src_over_pixel};
 use crate::compile::defs::{
     GradientDef, GradientStop, LinearGradient, RadialGradient, SpreadMethod, Units,
 };
+use crate::compile::{ClipPlan, ClipShape};
 use crate::geom::Transform;
 use crate::path_stroke::{PathBuf, PathBuilder};
 use crate::xml::Length;
-use crate::{SvgOptions, compile_svg, render_compiled_svg_pixmap, render_svg_rgba};
+use crate::{CompileBudget, SvgOptions, compile_svg, render_compiled_svg_pixmap, render_svg_rgba};
 
 fn pixel(rgba: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
     let idx = ((y * w + x) * 4) as usize;
@@ -177,6 +181,7 @@ fn apply_rect_clip_reuses_builder_path_and_mask_without_residue() {
     pm.data_mut().fill(255);
     apply_rect_clip(&mut pm, clips[0].0, clips[0].1, &mut scratch, &mut mask_buf, &mut pb, &mut dev_path);
     let mask_snap = (mask_buf.as_ptr(), mask_buf.capacity());
+    assert!(mask_snap.1 < 32 * 32);
     let mut seen_verb_ptrs = [dev_path.verbs.as_ptr(); 2];
     let mut seen_pt_ptrs = [dev_path.points.as_ptr(); 2];
 
@@ -194,6 +199,32 @@ fn apply_rect_clip_reuses_builder_path_and_mask_without_residue() {
         assert!(seen_verb_ptrs.contains(&dev_path.verbs.as_ptr()));
         assert!(seen_pt_ptrs.contains(&dev_path.points.as_ptr()));
     }
+
+    // Tight apply_rect_clip with dirty mask_buf on entry matches full-canvas alpha mask bit-for-bit.
+    let frac_rect = [5.25f32, 6.5, 21.75, 19.25];
+    let mut pm_act = Pixmap::new(32, 32).expect("pixmap");
+    let mut pm_ref = Pixmap::new(32, 32).expect("pixmap");
+    for (i, px) in pm_act.data_mut().chunks_exact_mut(4).enumerate() {
+        px.copy_from_slice(&[((i * 13) & 0xFF) as u8, ((i * 29) & 0xFF) as u8, 180, 250]);
+    }
+    pm_ref.data_mut().copy_from_slice(pm_act.data());
+    mask_buf.resize(mask_snap.1, 0xCC);
+    apply_rect_clip(&mut pm_act, frac_rect, rotated, &mut scratch, &mut mask_buf, &mut pb, &mut dev_path);
+    assert!(mask_buf.iter().all(|&b| b == 0));
+
+    pb.clear();
+    pb.move_to(frac_rect[0], frac_rect[1]);
+    pb.line_to(frac_rect[2], frac_rect[1]);
+    pb.line_to(frac_rect[2], frac_rect[3]);
+    pb.line_to(frac_rect[0], frac_rect[3]);
+    pb.close();
+    assert!(pb.finish_into(&mut dev_path));
+    assert!(dev_path.transform_in_place(rotated));
+    let mut full = Vec::new();
+    ensure_zeroed_mask(&mut full, 32 * 32);
+    assert!(rasterize_path_mask_bounded(&dev_path, Rule::NonZero, 32, 32, false, &mut scratch, &mut full).is_some());
+    pm_ref.apply_alpha_mask(&full);
+    assert_eq!(pm_act.data(), pm_ref.data());
 }
 
 #[test]
@@ -268,4 +299,130 @@ fn multi_path_svg_and_wide_to_narrow_renders_stay_identical() {
     assert!(pixel(&wrgba, ww, 300, 3)[1] > 0);
     assert!(pixel(&wrgba, ww, 5, 6)[2] > 0);
     assert_eq!(pixel(&wrgba, ww, 500, 6), [0, 0, 0, 0]);
+}
+
+#[test]
+fn tight_mask_parity_and_dirty_mask_into_apply_clip_plan() {
+    let make_rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        let mut pb = PathBuilder::new();
+        pb.move_to(x0, y0);
+        pb.line_to(x1, y0);
+        pb.line_to(x1, y1);
+        pb.line_to(x0, y1);
+        pb.close();
+        pb.finish().expect("rect path")
+    };
+
+    let mut scratch = Scratch::new();
+    let mut tight = Vec::new();
+
+    // Small path on a 512x512 canvas never allocates a full-canvas mask.
+    let tiny = make_rect(120.0, 200.0, 130.0, 210.0);
+    assert_eq!(
+        rasterize_path_mask_tight(&tiny, Rule::NonZero, 512, 512, false, &mut scratch, &mut tight),
+        Some([120, 200, 130, 210])
+    );
+    assert!(tight.capacity() < 512 * 512);
+
+    // Parity against `rasterize_path_mask_bounded` across AAA, crispEdges, and >8191 fallback
+    // with dirty sentinel bytes pre-filled into the reused buffer.
+    let mut tri_pb = PathBuilder::new();
+    tri_pb.move_to(16.0, 12.0);
+    tri_pb.line_to(40.0, 24.0);
+    tri_pb.line_to(16.0, 36.0);
+    tri_pb.close();
+    let tri = tri_pb.finish().expect("tri");
+    let wide = make_rect(12.0, 14.0, 9000.0, 26.0);
+    let frac = make_rect(18.75, 12.25, 45.5, 44.75);
+    let full_rect = make_rect(0.0, 0.0, 64.0, 64.0);
+    let offscreen = make_rect(200.0, 200.0, 220.0, 220.0);
+
+    for (path, crisp, rule) in [
+        (&tri, false, Rule::NonZero),
+        (&tri, true, Rule::NonZero),
+        (&frac, false, Rule::EvenOdd),
+        (&frac, true, Rule::EvenOdd),
+        (&wide, false, Rule::NonZero),
+        (&wide, true, Rule::NonZero),
+        (&full_rect, false, Rule::NonZero),
+        (&offscreen, false, Rule::NonZero),
+    ] {
+        tight.fill(0xEE);
+        let mut full = vec![0u8; 64 * 64];
+        let exp = rasterize_path_mask_bounded(path, rule, 64, 64, crisp, &mut scratch, &mut full);
+        let act = rasterize_path_mask_tight(path, rule, 64, 64, crisp, &mut scratch, &mut tight);
+        assert_eq!(act, exp);
+        if let Some([x0, y0, x1, y1]) = exp {
+            let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+            let cw = x1 - x0;
+            let tight_len = cw * (y1 - y0);
+            for y in y0..y1 {
+                assert_eq!(&tight[(y - y0) * cw..(y - y0 + 1) * cw], &full[y * 64 + x0..y * 64 + x1]);
+            }
+            assert!(tight[tight_len..].iter().all(|&b| b == 0xEE));
+        }
+    }
+
+    // Dirty `mask_buf` left by a tight full-canvas fill must never leak into `apply_clip_plan`.
+    tight.fill(0xFF);
+    let clip = ClipPlan {
+        shapes: vec![
+            ClipShape { path: make_rect(8.0, 10.0, 18.0, 22.0), ctm: Transform::IDENTITY, rule: Rule::NonZero, child_clip: None },
+            ClipShape { path: make_rect(200.0, 200.0, 220.0, 220.0), ctm: Transform::IDENTITY, rule: Rule::NonZero, child_clip: None },
+            ClipShape { path: make_rect(0.0, 0.0, 12.0, 14.0), ctm: Transform::translation(40.0, 36.0), rule: Rule::NonZero, child_clip: None },
+        ],
+        units: Units::UserSpaceOnUse,
+        clip_tf: Transform::IDENTITY,
+        owner_ctm: Transform::IDENTITY,
+        owner_bbox: None,
+        parent_clip: None,
+    };
+    let mut dirty_pm = Pixmap::new(64, 64).expect("pixmap");
+    let mut clean_pm = Pixmap::new(64, 64).expect("pixmap");
+    for px in dirty_pm.data_mut().chunks_exact_mut(4) {
+        px.copy_from_slice(&[200, 100, 50, 255]);
+    }
+    clean_pm.data_mut().copy_from_slice(dirty_pm.data());
+    let (mut dev_a, mut dev_b, mut clean_buf) = (PathBuf::new(), PathBuf::new(), Vec::new());
+    let (mut budget_a, mut budget_b) = (CompileBudget::root(), CompileBudget::root());
+    apply_clip_plan(&mut dirty_pm, &clip, Transform::IDENTITY, &mut scratch, &mut dev_a, &mut tight, &mut budget_a)
+        .expect("dirty clip");
+    apply_clip_plan(&mut clean_pm, &clip, Transform::IDENTITY, &mut scratch, &mut dev_b, &mut clean_buf, &mut budget_b)
+        .expect("clean clip");
+    assert_eq!(dirty_pm.data(), clean_pm.data());
+    assert_eq!(pixel(dirty_pm.data(), 64, 12, 16), [200, 100, 50, 255]);
+    assert_eq!(pixel(dirty_pm.data(), 64, 46, 42), [200, 100, 50, 255]);
+    assert_eq!(pixel(dirty_pm.data(), 64, 30, 30), [0, 0, 0, 0]);
+
+    // End-to-end: opaque solid overwrite over non-zero background, translucent overlay, and
+    // full-canvas fill immediately followed by `<clipPath>` plus nested rotated viewport clip.
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+        <defs>
+            <clipPath id="cp">
+                <rect x="40" y="40" width="12" height="12"/>
+            </clipPath>
+        </defs>
+        <rect x="0" y="0" width="64" height="64" fill="#112233"/>
+        <rect x="4" y="4" width="20" height="20" fill="#ff0000"/>
+        <rect x="10" y="10" width="8" height="8" fill="#00ff00" fill-opacity="0.5"/>
+        <g clip-path="url(#cp)">
+            <rect x="0" y="0" width="64" height="64" fill="#ffaa00"/>
+        </g>
+        <g transform="rotate(15 16 48)">
+            <svg x="10" y="42" width="12" height="12" viewBox="0 0 12 12">
+                <rect x="0" y="0" width="12" height="12" fill="#00aaff"/>
+            </svg>
+        </g>
+    </svg>"##;
+    let opts = SvgOptions::default();
+    let compiled = compile_svg(svg, &opts).expect("compile");
+    let (_, _, _, pm) = render_compiled_svg_pixmap(&compiled, 64, &opts).expect("render");
+    assert_eq!(pixel(pm.data(), 64, 1, 1), [0x11, 0x22, 0x33, 255]);
+    assert_eq!(pixel(pm.data(), 64, 6, 6), [255, 0, 0, 255]);
+    let mut expected_blend = [255, 0, 0, 255];
+    src_over_pixel(&mut expected_blend, premul_rgba(0, 255, 0, 128));
+    assert_eq!(pixel(pm.data(), 64, 14, 14), expected_blend);
+    assert_eq!(pixel(pm.data(), 64, 46, 46), [0xff, 0xaa, 0x00, 255]);
+    assert_eq!(pixel(pm.data(), 64, 34, 46), [0x11, 0x22, 0x33, 255]);
+    assert_eq!(pixel(pm.data(), 64, 16, 48), [0x00, 0xaa, 0xff, 255]);
 }
