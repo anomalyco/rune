@@ -279,6 +279,7 @@ impl Props {
                 with(e, |e| e.dir(dir));
             }
             Atom::Cursor => with_ok(e, string(v).and_then(parse_cursor), El::cursor)?,
+            Atom::Hit => self.hit = flag(v)?,
             Atom::MaxLines => self.max_lines = Some(non_neg_int(pname, v)?),
             Atom::Matched => {
                 let s = string(v)?;

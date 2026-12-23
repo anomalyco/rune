@@ -464,3 +464,161 @@ module.exports = {
     assert_eq!(popup("host-menu"), Some(rune::a11y::HasPopup::Menu));
     assert_eq!(popup("host-plain"), None);
 }
+
+#[test]
+fn hit_prop_marks_overlay_hit_regions_across_jsx_templates_and_nodes() {
+    // 1. TSX shorthand `hit`, dynamic `hit`, `hit={false}`, `hit={null}`, and default `onPress` without `hit`.
+    let tsx = r#"
+export function pressOnly() {
+    return <col key="root" w={200} h={200}>
+        <row key="bar" w={80} h={20} onPress={() => {}} />
+        <row key="off" w={80} h={20} hit={false} />
+        <row key="nil" w={80} h={20} hit={null} />
+    </col>;
+}
+export function hitShorthand() {
+    const on = true;
+    const off = false;
+    return <col key="root" w={200} h={200}>
+        <row key="static_hit" w={80} h={20} hit />
+        <row key="dyn_on" w={60} h={16} hit={on} />
+        <row key="dyn_off" w={50} h={12} hit={off} />
+    </col>;
+}
+"#;
+    let script = Script::new("hit_tsx", Sources::new().with("init.tsx", tsx));
+    assert!(script.error().is_none(), "tsx start error: {:?}", script.error());
+
+    let mut rt_press = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.surface(cx, "pressOnly"),
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_press.frame(0.0);
+    assert!(
+        rt_press.state.log().is_empty(),
+        "unexpected logs on pressOnly: {:?}",
+        rt_press.state.log()
+    );
+    assert!(
+        rt_press.hit_regions().is_empty(),
+        "default onPress / hit=false / hit=null must not emit hit regions: {:?}",
+        rt_press.hit_regions()
+    );
+
+    let script = Script::new("hit_tsx_on", Sources::new().with("init.tsx", tsx));
+    assert!(script.error().is_none(), "tsx start error: {:?}", script.error());
+    let mut rt_hit = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.surface(cx, "hitShorthand"),
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_hit.frame(0.0);
+    assert!(
+        rt_hit.state.log().is_empty(),
+        "unexpected logs on hitShorthand: {:?}",
+        rt_hit.state.log()
+    );
+    assert_eq!(
+        rt_hit.hit_regions(),
+        &[[0.0, 0.0, 80.0, 20.0], [0.0, 20.0, 60.0, 36.0]],
+        "JSX `hit` shorthand and dynamic `hit={{true}}` must emit exact hit regions"
+    );
+
+    // 2. Frozen template Whole/Under reuse, `{ hit: false }` override, text, rich, virtualList, and HostNode.
+    let js = r#"
+const ui = require("@rune/ui");
+const HIT = Object.freeze({ w: 60, h: 10, hit: true });
+let tick = 0;
+module.exports = {
+    bump() { tick += 1; },
+    render() {
+        return ui.col({ w: 200, h: 200 }, [
+            ui.row(HIT),
+            ui.row(HIT, { key: "kept" }),
+            ui.row(HIT, { key: "cleared", hit: false }),
+            ui.text("t", { key: "txt", w: 40, h: 12, hit: true }),
+            ui.rich(["r"], { key: "rich", w: 44, h: 14, hit: true }),
+            ui.virtualList({
+                key: "vlist",
+                w: 50,
+                h: 20,
+                count: 0,
+                estimatedRowHeight: 16,
+                renderRow() { return ui.box({}); },
+                hit: true,
+            }),
+            ui.hostChip({ key: "chip_hit", w: 30, h: 8, hit: true }),
+            ui.hostChip({ key: "chip_plain", w: 30, h: 8 }),
+        ]);
+    },
+};
+"#;
+    let chip = crate::HostNode::new("hostChip", |_| Ok(rune::el())).props(|_| false);
+    let logged: Logged = Rc::default();
+    let sink = logged.clone();
+    let script = Script::with_options(
+        "hit_siblings",
+        Sources::single(js),
+        ScriptOptions::new()
+            .node(chip)
+            .on_log(move |level, msg| sink.borrow_mut().push((level, msg.to_owned()))),
+    );
+    assert!(script.error().is_none(), "js start error: {:?}", script.error());
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        logged.borrow().is_empty(),
+        "unexpected logs on sibling paths: {:?}",
+        logged.borrow()
+    );
+    // Logical view `[x0, y0, x1, y1]` bounds:
+    // 0..10:  ui.row(HIT) (Whole) -> hit [0, 0, 60, 10]
+    // 10..20: ui.row(HIT, { key: "kept" }) (Under) -> hit [0, 10, 60, 20]
+    // 20..30: ui.row(HIT, { key: "cleared", hit: false }) -> NOT hit
+    // 30..42: ui.text -> hit [0, 30, 40, 42]
+    // 42..56: ui.rich -> hit [0, 42, 44, 56]
+    // 56..76: ui.virtualList -> hit [0, 56, 50, 76]
+    // 76..84: ui.hostChip(hit: true) -> hit [0, 76, 30, 84]
+    // 84..92: ui.hostChip (plain) -> NOT hit
+    let expected_regions = [
+        [0.0, 0.0, 60.0, 10.0],
+        [0.0, 10.0, 60.0, 20.0],
+        [0.0, 30.0, 40.0, 42.0],
+        [0.0, 42.0, 44.0, 56.0],
+        [0.0, 56.0, 50.0, 76.0],
+        [0.0, 76.0, 30.0, 84.0],
+    ];
+    assert_eq!(
+        rt.hit_regions(),
+        &expected_regions,
+        "frozen templates, hit:false override, text, rich, virtualList, and HostNode hit regions"
+    );
+    // Bump script version without changing theme so the rebuild hits warm Whole/Under templates.
+    rt.state.call("bump", []).expect("bump");
+    rt.frame(0.016);
+    assert_eq!(
+        rt.hit_regions(),
+        &expected_regions,
+        "rebuilt frame preserves hit regions across warm frozen templates and sibling paths"
+    );
+
+    // 3. Non-boolean values are rejected.
+    for expr in ["1", "\"yes\""] {
+        let src = format!(
+            "const ui = require(\"@rune/ui\");\nmodule.exports = {{ render() {{ return ui.box({{ hit: {expr} }}); }} }};"
+        );
+        let errs = render_errors(&src);
+        assert!(
+            errs.iter().any(|e| e.contains("hit must be a boolean")),
+            "expected boolean error for hit={expr}, got {errs:?}"
+        );
+    }
+}
