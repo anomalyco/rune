@@ -722,15 +722,17 @@ fn append_label_part(node: &NodeRef<'_>, out: &mut String, need_space: bool) -> 
     if need_space {
         out.push(' ');
     }
+    let content_start = out.len();
     let wrote = if node.label_comes_from_value() {
         node.write_value(&mut *out)?
     } else {
         node.write_label_direct(out)
     };
-    if !wrote {
+    if !wrote || out.len() == content_start {
         out.truncate(start_len);
+        return Ok(false);
     }
-    Ok(wrote)
+    Ok(true)
 }
 
 fn descendant_label_filter(node: &NodeRef<'_>) -> FilterResult {
@@ -748,35 +750,5 @@ pub(crate) fn has_distinct_items<T: PartialEq>(mut items: impl Iterator<Item = T
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::model::{Node, NodeId, TreeId, TreeInfo, TreeUpdate, UpdateKind};
-    use crate::roles::Role;
-    use crate::tree::A11yTree;
-
-    #[test]
-    fn children_skips_missing_duplicate_and_non_canonical_edges() {
-        let mut root = Node::new(Role::Window);
-        root.set_children([NodeId(1), NodeId(99), NodeId(1), NodeId(2), NodeId(0)]);
-        let mut first = Node::new(Role::GenericContainer);
-        first.set_children([NodeId(2)]);
-        let tree = A11yTree::new(
-            TreeUpdate {
-                nodes: vec![
-                    (NodeId(0), root),
-                    (NodeId(1), first),
-                    (NodeId(2), Node::new(Role::Button)),
-                ],
-                tree: Some(TreeInfo::new(NodeId(0))),
-                tree_id: TreeId::ROOT,
-                focus: NodeId(0),
-                kind: UpdateKind::Full,
-            },
-            true,
-        );
-        let fwd: Vec<NodeId> = tree.root().children().map(|n| n.id()).collect();
-        let rev: Vec<NodeId> = tree.root().children().rev().map(|n| n.id()).collect();
-        assert_eq!(fwd, vec![NodeId(1), NodeId(2)]);
-        assert_eq!(rev, vec![NodeId(2), NodeId(1)]);
-        assert_eq!(tree.node_by_id(NodeId(1)).unwrap().children().count(), 0);
-    }
-}
+#[path = "node_ref_tests.rs"]
+mod tests;
