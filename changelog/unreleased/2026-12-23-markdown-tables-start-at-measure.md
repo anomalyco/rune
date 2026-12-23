@@ -1,0 +1,1 @@
+- `MarkdownStyle::prose_center` tables with a known `text_width` now start at the prose measure's start edge instead of centring in the column: a narrow or content-width table lines up with the paragraphs around it, a wider one breaks out past the measure's end first, and it reaches back into the start gutter only once the end gutter is full.

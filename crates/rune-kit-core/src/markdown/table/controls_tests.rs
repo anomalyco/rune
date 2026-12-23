@@ -209,6 +209,7 @@ fn centered_table_frame_keeps_card_width_for_narrow_table() {
     let inner = find_key(&rt, "inner").expect("inner");
     assert!((wrap.rect[2] - inner.rect[2]).abs() <= 1.0, "wrap={} inner={}", wrap.rect[2], inner.rect[2]);
     assert!(wrap.rect[2] < 300.0, "narrow hugged table stays compact: {}", wrap.rect[2]);
+    assert!((wrap.rect[0] - 260.0).abs() < 0.5, "it starts at the centred measure's edge, x=260: {:?}", wrap.rect);
 }
 
 #[test]

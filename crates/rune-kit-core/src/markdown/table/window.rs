@@ -797,6 +797,7 @@ mod tests {
             cols: Rc::new(Columns { natural: natural.to_vec(), min: vec![20.0; natural.len()], fit: natural.to_vec() }),
             total: widths.iter().sum(),
             center: false,
+            nudge: 0.0,
             ring: None,
             fill: None,
             inset: 0.0,

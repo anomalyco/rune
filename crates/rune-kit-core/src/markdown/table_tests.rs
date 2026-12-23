@@ -536,7 +536,7 @@ fn table_fade_softens_only_overflowing_tables_and_zero_disables_it() {
 }
 
 #[test]
-fn prose_center_centres_every_top_level_block_and_breaks_wide_tables_out_symmetrically() {
+fn prose_center_centres_prose_and_starts_tables_at_the_measure_breaking_out_rightward_first() {
     let doc = concat!(
         "Intro prose that sits in a centred 696 pt measure.\n\n",
         "| Who | Role |\n",
@@ -590,15 +590,17 @@ fn prose_center_centres_every_top_level_block_and_breaks_wide_tables_out_symmetr
     assert!((narrow[2] - 696.0).abs() < 0.5, "case 1 card is 696 pt, got {narrow:?}");
     assert!((narrow[0] - 252.0).abs() < 0.5, "case 1 centred at x=252, got {narrow:?}");
 
-    // Case 2: wider than the prose measure but narrower than the column: it breaks out evenly on
-    // both sides at its natural width, no clipping and nothing to scroll.
+    // Case 2: wider than the prose measure but narrower than the column: it keeps the measure's
+    // start edge and breaks out to the right at its natural width, reaching left only as far as
+    // the right gutter can't hold it. No clipping and nothing to scroll.
     let medium = cards[1];
     assert!(
         medium[2] > 696.0 && medium[2] <= 1200.5,
         "case 2 breaks out past 696 pt without passing the column, got {medium:?}"
     );
-    assert!((medium[0] + medium[2] / 2.0 - 600.0).abs() < 0.5, "case 2 is centred, got {medium:?}");
-    assert!((medium[0] - (1200.0 - medium[2]) / 2.0).abs() < 0.5, "case 2 is symmetric, got {medium:?}");
+    let want = 252.0f32.min(1200.0 - medium[2]);
+    assert!((medium[0] - want).abs() < 0.5, "case 2 starts at x={want}, got {medium:?}");
+    assert!(medium[0] + medium[2] <= 1200.5, "case 2 stays inside the column, got {medium:?}");
 
     // Case 3: wider than the column: the card takes the column's width and its rows scroll.
     let mega = cards[2];
@@ -733,13 +735,13 @@ fn prose_center_without_prose_width_leaves_tables_start_aligned() {
 }
 
 #[test]
-fn prose_center_with_content_width_tables_sizes_to_content_and_centres() {
+fn prose_center_with_content_width_tables_sizes_to_content_and_starts_at_the_measure() {
     let natural = table_cards(&run_table(NARROW_TABLE, MarkdownStyle::neutral(true), 4000.0, false))[0][2];
     assert!(natural < 400.0, "the narrow table's natural width {natural} fits the measure");
     let style = MarkdownStyle::neutral(true).text_width(1200.0).prose_width(696.0).prose_center(true).table_full_width(false);
     let card = table_cards(&run_table(NARROW_TABLE, style, 1200.0, true))[0];
     assert!((card[2] - natural).abs() < 0.5, "sized to content, got {card:?} vs {natural}");
-    assert!((card[0] - (1200.0 - natural) / 2.0).abs() < 0.5, "centred in the column, got {card:?}");
+    assert!((card[0] - 252.0).abs() < 0.5, "starts at the centred measure's edge, got {card:?}");
     let plain = MarkdownStyle::neutral(true).prose_width(480.0).prose_center(true).table_full_width(false);
     let card = table_cards(&run_table(NARROW_TABLE, plain, 800.0, false))[0];
     assert!((card[2] - natural).abs() < 0.5 && (card[0] - (800.0 - natural) / 2.0).abs() < 0.5, "plain path too, got {card:?}");
@@ -829,4 +831,24 @@ fn uncentred_content_width_outline_and_framed_tables_hug_content_and_clamp_when_
     let card = table_cards(&rt_no_tw)[0];
     let vp = rect_of(&rt_no_tw, "b0");
     assert!((card[2] - natural_outline).abs() < 0.5 && (vp[2] - natural_outline).abs() < 0.5, "no text_width: card={card:?} vp={vp:?}");
+}
+
+#[test]
+fn start_at_measure_keeps_the_measure_edge_then_breaks_out_right_then_left() {
+    use super::table::start_at_measure;
+    // A 1,200 pt column with a 696 pt measure centred in it, starting at x=252.
+    let left = |card: f32| 600.0 - card.min(1200.0) / 2.0 + start_at_measure(1200.0, 696.0, card);
+    // Narrower than the measure: flush with its start edge.
+    assert!((left(300.0) - 252.0).abs() < 1e-3);
+    assert!((left(696.0) - 252.0).abs() < 1e-3);
+    // Wider: still at x=252, growing into the right gutter until it reaches the column's end.
+    assert!((left(900.0) - 252.0).abs() < 1e-3);
+    assert!((left(948.0) - 252.0).abs() < 1e-3);
+    // Past that, its end stays at the column's end and it reaches back into the left gutter.
+    assert!((left(1000.0) - 200.0).abs() < 1e-3);
+    // As wide as the column or wider (it scrolls): it fills the column.
+    assert!(left(1200.0).abs() < 1e-3);
+    assert!(left(5000.0).abs() < 1e-3);
+    // A measure wider than the column leaves the table at the column start.
+    assert!((start_at_measure(500.0, 800.0, 400.0) + 50.0).abs() < 1e-3);
 }
