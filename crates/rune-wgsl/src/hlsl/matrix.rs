@@ -11,7 +11,7 @@ use super::helpers::{
     assign_op_str, assign_to_bin_op, bin_op_str, hlsl_emitted_type_size, hlsl_ident, hlsl_scalar,
     hlsl_type_from_resolved, is_abstract_literal,
 };
-use super::io::hlsl_field_io;
+use super::io::{hlsl_field_io, ordered_struct_field_indices};
 use crate::WgslError;
 use crate::ast::{AddressSpace, AssignOp, BinOp, ConstDecl, Expr, StructDecl};
 use crate::check::{Scalar, Type, ValidatedModule};
@@ -366,7 +366,8 @@ impl<'a> HlslWriter<'a> {
         writeln!(self.out, "struct {sid} {{").ok();
         let mut cursor = 0u64;
         let mut pad_idx = 0u32;
-        for (idx, f) in s.fields.iter().enumerate() {
+        for idx in ordered_struct_field_indices(s.fields.len(), is_buf, io_kind, layout) {
+            let f = &s.fields[idx];
             let fl = layout.and_then(|sl| sl.fields.get(idx));
             if is_buf && let Some(fl) = fl {
                 while cursor + 4 <= u64::from(fl.offset) {

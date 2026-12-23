@@ -6,14 +6,14 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use crate::WgslStage;
-use crate::ast::{AttrArg, Attribute, Expr, FnParam, Literal};
+use crate::ast::{AttrArg, Attribute, Expr, FnDecl, FnParam, Literal};
 use crate::check::{
     EntryPointInfo, EntryPointIo, FieldBinding, FieldLayout, InterpolationSampling,
-    InterpolationType, Type, ValidatedModule, is_integer_io_type,
+    InterpolationType, StructLayout, Type, ValidatedModule, is_integer_io_type,
 };
 
 use super::bindings::collect_stmt_local_names;
-use super::helpers::{entry_stage, hlsl_ident};
+use super::helpers::{entry_stage, hlsl_ident, hlsl_type_from_resolved};
 use super::ptr::resolve_io_struct_name;
 use super::{HlslWriter, IoKind};
 
@@ -228,6 +228,240 @@ impl HlslWriter<'_> {
                 },
             );
         }
+    }
+}
+
+/// Canonical inter-stage declaration order for HLSL SM 5.1 stage linkage.
+///
+/// D3D12 matches vertex outputs (`OSGN`) to pixel inputs (`ISGN`) by signature register, which
+/// FXC assigns in declaration order. Following Naga's HLSL backend, inter-stage `@location(N)`
+/// varyings come first in ascending `N`, followed by `@builtin(position)` (`SV_Position`),
+/// followed by other system-generated built-ins (`SV_IsFrontFace`, `SV_SampleIndex`,
+/// `SV_Coverage`, etc.) in stable declaration order.
+pub(super) fn inter_stage_order(binding: Option<&FieldBinding>) -> (u8, u32) {
+    match binding {
+        Some(FieldBinding::Location { location, .. }) => (0, *location),
+        Some(FieldBinding::Builtin(name)) if name == "position" => (1, 0),
+        Some(FieldBinding::Builtin(_)) => (2, 0),
+        None => (3, 0),
+    }
+}
+
+fn attr_inter_stage_order(attrs: &[Attribute]) -> (u8, u32) {
+    for a in attrs {
+        if a.name == "location"
+            && let Some(AttrArg::Expr(Expr::Lit(Literal::Int(loc, _)))) = a.args.first()
+        {
+            return (0, *loc as u32);
+        }
+        if a.name == "builtin"
+            && let Some(AttrArg::Ident(name) | AttrArg::Expr(Expr::Ident(name))) = a.args.first()
+        {
+            return if name == "position" { (1, 0) } else { (2, 0) };
+        }
+    }
+    (3, 0)
+}
+
+/// Returns struct field indices in HLSL emission order.
+///
+/// Inter-stage structs are ordered by [`inter_stage_order`] so vertex outputs and fragment
+/// inputs assign matching DXBC registers; buffer, vertex-input, fragment-output, and plain
+/// structs keep their WGSL declaration order.
+pub(super) fn ordered_struct_field_indices(
+    field_count: usize,
+    is_buf: bool,
+    io_kind: Option<IoKind>,
+    layout: Option<&StructLayout>,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..field_count).collect();
+    if !is_buf
+        && io_kind == Some(IoKind::InterStage)
+        && let Some(sl) = layout
+        && sl.fields.len() == field_count
+    {
+        order.sort_by_key(|&idx| inter_stage_order(sl.fields[idx].binding.as_ref()));
+    }
+    order
+}
+
+struct BoundParam {
+    idx: usize,
+    pname: String,
+    ptr_mod: &'static str,
+    base_ty: String,
+    dims: String,
+}
+
+impl HlslWriter<'_> {
+    /// Emits function parameters, binds parameter locals/renames, and returns any prologue
+    /// statements needed to reconstruct flattened fragment input structs.
+    pub(super) fn emit_fn_params(
+        &mut self,
+        f: &FnDecl,
+        stage: Option<WgslStage>,
+        ep: Option<&EntryPointInfo>,
+    ) -> Vec<String> {
+        let mut bound = Vec::with_capacity(f.params.len());
+        for (idx, p) in f.params.iter().enumerate() {
+            let (ptr_mod, base_ty, dims, arr_elem, is_ptr) =
+                if let Some((q, b, d, e)) = self.resolve_hlsl_ptr_param(&p.ty) {
+                    (q, b, d, e, true)
+                } else if let Some((b, d, e)) = self.resolve_hlsl_type_array_dims(&p.ty) {
+                    ("", b, d, Some(e), false)
+                } else {
+                    ("", self.hlsl_type_expr(&p.ty), String::new(), None, false)
+                };
+            let pname = self.alloc_local_ident(&p.name);
+            self.bind_local(&p.name, arr_elem.is_none().then(|| base_ty.clone()), arr_elem);
+            if is_ptr {
+                self.bind_ptr_param(&p.name, pname.clone());
+            }
+            bound.push(BoundParam { idx, pname, ptr_mod, base_ty, dims });
+        }
+
+        if stage != Some(WgslStage::Fragment) || bound.is_empty() {
+            for (pos, bp) in bound.iter().enumerate() {
+                if pos > 0 {
+                    self.out.push_str(", ");
+                }
+                let p = &f.params[bp.idx];
+                let (mods, sem) = if let Some(st) = stage {
+                    hlsl_param_io(ep.and_then(|e| e.inputs.get(bp.idx)), &p.attrs, st)
+                } else {
+                    ("", String::new())
+                };
+                write!(
+                    self.out,
+                    "{mods}{}{} {}{}{sem}",
+                    bp.ptr_mod, bp.base_ty, bp.pname, bp.dims
+                )
+                .ok();
+            }
+            return Vec::new();
+        }
+
+        let mut param_keys: Vec<Vec<(u8, u32)>> = Vec::with_capacity(bound.len());
+        let mut struct_params: Vec<Option<&str>> = Vec::with_capacity(bound.len());
+        for bp in &bound {
+            let p = &f.params[bp.idx];
+            if let Some(sn) = resolve_io_struct_name(self.module, &p.ty)
+                && let Some(sl) = self.module.struct_layout(sn)
+            {
+                let order = ordered_struct_field_indices(
+                    sl.fields.len(),
+                    self.buffer_structs.contains(sn),
+                    self.io_struct_kinds.get(sn).copied(),
+                    Some(sl),
+                );
+                let keys = order
+                    .into_iter()
+                    .map(|i| inter_stage_order(sl.fields[i].binding.as_ref()))
+                    .collect();
+                param_keys.push(keys);
+                struct_params.push(Some(sn));
+            } else {
+                let key = ep
+                    .and_then(|e| e.inputs.get(bp.idx))
+                    .and_then(|i| i.binding.as_ref())
+                    .map_or_else(
+                        || attr_inter_stage_order(&p.attrs),
+                        |b| inter_stage_order(Some(b)),
+                    );
+                param_keys.push(vec![key]);
+                struct_params.push(None);
+            }
+        }
+
+        let mut param_order: Vec<usize> = (0..bound.len()).collect();
+        param_order.sort_by_key(|&i| {
+            let ks = &param_keys[i];
+            (ks.first().copied().unwrap_or((3, 0)), ks.last().copied().unwrap_or((3, 0)))
+        });
+
+        let mut whole_order_valid = true;
+        let mut prev_key: Option<(u8, u32)> = None;
+        for &i in &param_order {
+            for &k in &param_keys[i] {
+                if prev_key.is_some_and(|prev| k < prev) {
+                    whole_order_valid = false;
+                    break;
+                }
+                prev_key = Some(k);
+            }
+            if !whole_order_valid {
+                break;
+            }
+        }
+
+        if whole_order_valid {
+            for (pos, &i) in param_order.iter().enumerate() {
+                if pos > 0 {
+                    self.out.push_str(", ");
+                }
+                let bp = &bound[i];
+                let p = &f.params[bp.idx];
+                let (mods, sem) = hlsl_param_io(
+                    ep.and_then(|e| e.inputs.get(bp.idx)),
+                    &p.attrs,
+                    WgslStage::Fragment,
+                );
+                write!(
+                    self.out,
+                    "{mods}{}{} {}{}{sem}",
+                    bp.ptr_mod, bp.base_ty, bp.pname, bp.dims
+                )
+                .ok();
+            }
+            return Vec::new();
+        }
+
+        // Mixed or interleaved struct + standalone parameters cannot be ordered as whole
+        // parameters: flatten into canonical linkage order and reconstruct struct locals.
+        let mut flat_params: Vec<((u8, u32), String)> = Vec::new();
+        let mut prologue: Vec<String> = Vec::new();
+        for (i, bp) in bound.iter().enumerate() {
+            let p = &f.params[bp.idx];
+            if let Some(sn) = struct_params[i]
+                && let Some(sl) = self.module.struct_layout(sn)
+            {
+                let decl = self.module.ast.structs.iter().find(|s| s.name == sn);
+                prologue.push(format!("{} {} = ({})0;", bp.base_ty, bp.pname, bp.base_ty));
+                for (fidx, fl) in sl.fields.iter().enumerate() {
+                    if fl.binding.is_none() {
+                        continue;
+                    }
+                    let key = inter_stage_order(fl.binding.as_ref());
+                    let f_ty = decl
+                        .and_then(|d| d.fields.get(fidx))
+                        .map(|df| self.hlsl_type_expr(&df.ty))
+                        .unwrap_or_else(|| hlsl_type_from_resolved(&fl.ty));
+                    let (mods, sem) = hlsl_field_io(fl, Some(IoKind::InterStage));
+                    let tmp = self.alloc_temp("_rune_in");
+                    flat_params.push((key, format!("{mods}{f_ty} {tmp}{sem}")));
+                    prologue.push(format!("{}.{} = {tmp};", bp.pname, hlsl_ident(&fl.name)));
+                }
+            } else {
+                let key = param_keys[i][0];
+                let (mods, sem) = hlsl_param_io(
+                    ep.and_then(|e| e.inputs.get(bp.idx)),
+                    &p.attrs,
+                    WgslStage::Fragment,
+                );
+                flat_params.push((
+                    key,
+                    format!("{mods}{}{} {}{}{sem}", bp.ptr_mod, bp.base_ty, bp.pname, bp.dims),
+                ));
+            }
+        }
+        flat_params.sort_by_key(|(k, _)| *k);
+        for (pos, (_, param_str)) in flat_params.iter().enumerate() {
+            if pos > 0 {
+                self.out.push_str(", ");
+            }
+            self.out.push_str(param_str);
+        }
+        prologue
     }
 }
 
