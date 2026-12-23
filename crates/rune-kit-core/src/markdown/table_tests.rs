@@ -864,3 +864,46 @@ fn table_hang_text_lines_up_a_narrow_table_s_first_column_text_with_the_prose() 
     assert!((hung[0] - want).abs() < 0.5, "the cell text lines up at x=252, so the card starts at {want}: {hung:?}");
     assert!((hung[2] - border[2]).abs() < 0.5, "hanging keeps the width: {hung:?} vs {border:?}");
 }
+
+#[test]
+fn prose_text_width_wraps_prose_from_the_start_of_the_centred_measure() {
+    const INTRO: &str = "Intro prose long enough to wrap at either width, so its rect shows which one capped it and not how wide the words happen to be.";
+    const RTL_INTRO: &str = "فقرة عربية طويلة تختبر محاذاة النص من اليمين إلى اليسار مع تحديد عرض الفقرات داخل عمود أوسع حتى يلتف النص على أكثر من سطر واحد في كل الأحوال.";
+    let style = MarkdownStyle::neutral(true)
+        .text_width(1200.0)
+        .prose_width(696.0)
+        .prose_center(true)
+        .prose_text_width(560.0);
+    // A 696 pt measure centred in 1,200 pt spans x 252..948.
+    let mut doc = format!("{INTRO}\n\n# Heading\n\n- Item\n\n> Quote\n\n```rust\nlet x = 1;\n```\n\n{NARROW_TABLE}\n{PROSE_TABLE}");
+    let rt = run_table(&doc, style.clone(), 1200.0, true);
+    let prose = by_text(&rt, INTRO).rect;
+    assert!((prose[0] - 252.0).abs() < 0.5 && (prose[2] - 560.0).abs() < 0.5, "prose wraps at 560 pt from x=252, got {prose:?}");
+    let code = rect_of(&rt, "b4");
+    assert!((code[0] - 252.0).abs() < 0.5 && (code[2] - 696.0).abs() < 0.5, "code fills the measure, got {code:?}");
+    let cards = table_cards(&rt);
+    assert!((cards[0][0] - 252.0).abs() < 0.5, "a narrow table starts with the prose, got {:?}", cards[0]);
+    assert!(cards[1][2] > 696.0, "a wide table breaks out, got {:?}", cards[1]);
+    assert!((cards[1][0] + cards[1][2] / 2.0 - 600.0).abs() < 0.5, "a wide table stays centred, got {:?}", cards[1]);
+
+    // Right to left, prose starts from the measure's right edge.
+    let rtl = by_text(&run_table(RTL_INTRO, style.clone(), 1200.0, true), RTL_INTRO).rect;
+    assert!((rtl[0] - 388.0).abs() < 0.5 && (rtl[2] - 560.0).abs() < 0.5, "RTL prose spans x 388..948, got {rtl:?}");
+
+    // A document long enough to window its blocks lays them out the same.
+    doc.push_str(&"\nMore prose.\n".repeat(40));
+    let mut windowed = Runtime::new(
+        (doc, style),
+        |(d, st): &(String, MarkdownStyle), _: &mut Cx<(String, MarkdownStyle)>| {
+            col().size(1200.0, 800.0).child(Markdown::new(d.as_str()).scroll_wide(true).windowed(true).render(st).key("md"))
+        },
+        (1200.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    windowed.frame(0.0);
+    assert!(windowed.elements().iter().any(|e| e.key.as_deref() == Some("vblocks")), "the document windows its blocks");
+    for needle in [INTRO, "Heading", "Item", "Quote", "let x = 1;", "Ada"] {
+        let (flat, win) = (by_text(&rt, needle).rect, by_text(&windowed, needle).rect);
+        assert!((flat[0] - win[0]).abs() < 0.5 && (flat[2] - win[2]).abs() < 0.5, "{needle:?}: {flat:?} vs windowed {win:?}");
+    }
+}

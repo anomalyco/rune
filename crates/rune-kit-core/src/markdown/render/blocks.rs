@@ -102,7 +102,7 @@ impl Renderer<'_> {
         let Some((_, trailing_child)) = self.trailing_last_line.borrow_mut().take() else { return done };
         let mt = if done_blocks.is_empty() { 0.0 } else { 4.0 };
         let cap = done_blocks.last().is_some_and(|b| is_prose_block(b) || (self.s.prose_center && !matches!(b, Block::Table(_))));
-        done.child(cap_prose_width(row().w_full().justify_end().child(trailing_child), self.s.prose_width.filter(|_| cap), self.s.prose_center).mt(mt))
+        done.child(cap_prose_width(row().w_full().justify_end().child(trailing_child), self.s, cap, done_blocks.last().is_some_and(is_prose_block)).mt(mt))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -211,7 +211,8 @@ impl Renderer<'_> {
         // The width a code block or equation actually gets: the text width, less the prose
         // measure where a block is capped by it (top-level under `prose_center`, or inside a
         // top-level quote or list, which `prose_width` always caps).
-        let cap_w = s.prose_width.filter(|_| s.prose_center || !top_level);
+        let cap_w = if top_level && !is_prose_block(b) { s.prose_width } else { s.prose_cap() };
+        let cap_w = cap_w.filter(|_| s.prose_center || !top_level);
         let eff_w = match (s.text_width, cap_w) {
             (Some(w), Some(pw)) => Some(w.min(pw)),
             (w, pw) => w.or(pw),
@@ -434,11 +435,24 @@ pub(super) fn is_prose_block(b: &Block) -> bool {
     matches!(b, Block::Para(_) | Block::Heading(..) | Block::List { .. } | Block::Quote(_))
 }
 
-pub(super) fn cap_prose_width(el: El, width: Option<f32>, center: bool) -> El {
-    match width {
-        Some(w) if center => el.max_w(w).self_center(),
-        Some(w) => el.max_w(w),
-        None => el,
+impl MarkdownStyle {
+    /// The width prose wraps at: `prose_width`, or `prose_text_width` where that is narrower.
+    pub(in crate::markdown) fn prose_cap(&self) -> Option<f32> {
+        let text = self.prose_text_width.filter(|_| self.prose_center);
+        self.prose_width.map(|w| text.map_or(w, |t| t.min(w)))
+    }
+}
+
+/// Caps a `capped` top-level block at the style's prose width. `prose` is whether it is a prose
+/// block, which `prose_text_width` narrows further from the start edge.
+pub(super) fn cap_prose_width(el: El, s: &MarkdownStyle, capped: bool, prose: bool) -> El {
+    let Some(w) = s.prose_width.filter(|_| capped) else { return el };
+    if !s.prose_center {
+        return el.max_w(w);
+    }
+    match s.prose_cap().filter(|t| prose && *t < w) {
+        Some(t) => col().w_full().max_w(w).self_center().child(el.max_w(t)),
+        None => el.max_w(w).self_center(),
     }
 }
 
