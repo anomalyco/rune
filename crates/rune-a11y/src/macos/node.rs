@@ -248,26 +248,31 @@ impl PlatformNode {
     }
 
     pub(super) fn role_description(&self) -> Option<NSString> {
-        self.resolve(|node| {
-            if let Some(role_description) = node
-                .role_description()
-                .or_else(|| default_role_description(node.role()))
-            {
-                Some(NSString::from_str(role_description))
-            } else {
-                // SAFETY: Forwards to `NSAccessibilityElement`'s default role description (`+0`).
-                let raw: *const AnyObject = unsafe {
-                    msg_send_super![
-                        self.as_objc_ptr(),
-                        rune_objc::class!(NSAccessibilityElement),
-                        accessibilityRoleDescription
-                    ]
-                };
-                // SAFETY: `raw` is null or a valid `+0` `NSString *`.
-                unsafe { NSString::retain_ptr(raw) }
-            }
+        self.resolve_role_description(|| {
+            // SAFETY: Forwards to `NSAccessibilityElement`'s default role description (`+0`)
+            // outside `self.resolve` so re-entrant role lookups cannot block behind a tree writer.
+            let raw: *const AnyObject = unsafe {
+                msg_send_super![
+                    self.as_objc_ptr(),
+                    rune_objc::class!(NSAccessibilityElement),
+                    accessibilityRoleDescription
+                ]
+            };
+            // SAFETY: `raw` is null or a valid `+0` `NSString *`.
+            unsafe { NSString::retain_ptr(raw) }
         })
-        .flatten()
+    }
+
+    fn resolve_role_description(
+        &self,
+        fallback: impl FnOnce() -> Option<NSString>,
+    ) -> Option<NSString> {
+        let description = self.resolve(|node| {
+            node.role_description()
+                .or_else(|| default_role_description(node.role()))
+                .map(NSString::from_str)
+        })?;
+        description.or_else(fallback)
     }
 
     pub(super) fn identifier(&self) -> Option<NSString> {
