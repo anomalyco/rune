@@ -224,8 +224,8 @@ fn progressive_row_widening_glides_outer_frame_rules_card_and_columns_in_lockste
         assert!(!rt.animating, "card table must rest at 0 Hz after settling");
     }
 
-    // 3. Breakout card table (`prose_width` + `prose_center`): it keeps the measure's start edge
-    //    (x=240) and its width glides out to the right, reaching left only past the right gutter.
+    // 3. Centered breakout card table (`prose_width` + `prose_center`): `decor.x` and `decor.w`
+    //    glide symmetrically outward while keeping the table's horizontal center locked.
     {
         let k = Kit::neutral(true);
         let style = MarkdownStyle::from_kit(&k)
@@ -245,22 +245,20 @@ fn progressive_row_widening_glides_outer_frame_rules_card_and_columns_in_lockste
             2.0,
         );
         let d0 = table_outer(&rt).rect;
-        assert!((d0[2] - 360.0).abs() < 0.5 && (d0[0] - 240.0).abs() < 0.5, "starts at 360pt at the measure's edge x=240: {d0:?}");
+        assert!((d0[2] - 360.0).abs() < 0.5 && (d0[0] - 240.0).abs() < 0.5, "starts at 360pt centered at x=240: {d0:?}");
 
         push_chunk(&mut rt, "| breakout_identifier_column_alpha_beta | breakout_description_column_gamma_delta_epsilon |\n");
         rt.frame(dt);
         let d_target = table_outer(&rt).target;
         assert!(d_target[2] > 500.0 && d_target[2] < 840.0, "breaks out past 360pt prose measure: {d_target:?}");
-        let want_left = 240.0f32.min(840.0 - d_target[2]);
-        assert!((d_target[0] - want_left).abs() < 0.5, "settles at x={want_left}: {d_target:?}");
 
         for step in 0..120 {
             let d = table_outer(&rt).rect;
             if step == 0 {
-                assert!(d[2] > 360.5 && d[2] < d_target[2] - 30.0, "width glides instead of snapping: {d:?}");
+                assert!(d[0] < 239.5 && d[0] > d_target[0] + 30.0, "centered x glides left instead of snapping: {d:?}");
             }
-            assert!(d[0] >= want_left - 0.5 && d[0] <= 240.5, "step {step}: left edge left its track: {d:?}");
-            assert!(d[0] + d[2] <= 840.5, "step {step}: right edge passed the column: {d:?}");
+            let center_x = d[0] + d[2] * 0.5;
+            assert!((center_x - 420.0).abs() < 0.5, "step {step}: symmetric breakout center drifted to {center_x} ({d:?})");
             rt.frame(dt);
         }
         assert!((table_outer(&rt).rect[2] - d_target[2]).abs() < 0.2);

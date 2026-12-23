@@ -536,7 +536,7 @@ fn table_fade_softens_only_overflowing_tables_and_zero_disables_it() {
 }
 
 #[test]
-fn prose_center_centres_prose_and_starts_tables_at_the_measure_breaking_out_rightward_first() {
+fn prose_center_centres_every_top_level_block_and_breaks_wide_tables_out_symmetrically() {
     let doc = concat!(
         "Intro prose that sits in a centred 696 pt measure.\n\n",
         "| Who | Role |\n",
@@ -590,17 +590,15 @@ fn prose_center_centres_prose_and_starts_tables_at_the_measure_breaking_out_righ
     assert!((narrow[2] - 696.0).abs() < 0.5, "case 1 card is 696 pt, got {narrow:?}");
     assert!((narrow[0] - 252.0).abs() < 0.5, "case 1 centred at x=252, got {narrow:?}");
 
-    // Case 2: wider than the prose measure but narrower than the column: it keeps the measure's
-    // start edge and breaks out to the right at its natural width, reaching left only as far as
-    // the right gutter can't hold it. No clipping and nothing to scroll.
+    // Case 2: wider than the prose measure but narrower than the column: it breaks out evenly on
+    // both sides at its natural width, no clipping and nothing to scroll.
     let medium = cards[1];
     assert!(
         medium[2] > 696.0 && medium[2] <= 1200.5,
         "case 2 breaks out past 696 pt without passing the column, got {medium:?}"
     );
-    let want = 252.0f32.min(1200.0 - medium[2]);
-    assert!((medium[0] - want).abs() < 0.5, "case 2 starts at x={want}, got {medium:?}");
-    assert!(medium[0] + medium[2] <= 1200.5, "case 2 stays inside the column, got {medium:?}");
+    assert!((medium[0] + medium[2] / 2.0 - 600.0).abs() < 0.5, "case 2 is centred, got {medium:?}");
+    assert!((medium[0] - (1200.0 - medium[2]) / 2.0).abs() < 0.5, "case 2 is symmetric, got {medium:?}");
 
     // Case 3: wider than the column: the card takes the column's width and its rows scroll.
     let mega = cards[2];
@@ -834,21 +832,19 @@ fn uncentred_content_width_outline_and_framed_tables_hug_content_and_clamp_when_
 }
 
 #[test]
-fn start_at_measure_keeps_the_measure_edge_then_breaks_out_right_then_left() {
+fn start_at_measure_hugs_the_measure_edge_while_narrower_and_centres_once_wider() {
     use super::table::start_at_measure;
     // A 1,200 pt column with a 696 pt measure centred in it, starting at x=252.
     let left = |card: f32| 600.0 - card.min(1200.0) / 2.0 + start_at_measure(1200.0, 696.0, card);
     // Narrower than the measure: flush with its start edge.
     assert!((left(300.0) - 252.0).abs() < 1e-3);
+    assert!((left(695.0) - 252.0).abs() < 1e-3);
+    // As wide or wider: centred, breaking out evenly on both sides.
     assert!((left(696.0) - 252.0).abs() < 1e-3);
-    // Wider: still at x=252, growing into the right gutter until it reaches the column's end.
-    assert!((left(900.0) - 252.0).abs() < 1e-3);
-    assert!((left(948.0) - 252.0).abs() < 1e-3);
-    // Past that, its end stays at the column's end and it reaches back into the left gutter.
-    assert!((left(1000.0) - 200.0).abs() < 1e-3);
+    assert!((left(900.0) - 150.0).abs() < 1e-3);
     // As wide as the column or wider (it scrolls): it fills the column.
     assert!(left(1200.0).abs() < 1e-3);
     assert!(left(5000.0).abs() < 1e-3);
-    // A measure wider than the column leaves the table at the column start.
+    // A measure wider than the column caps at the column.
     assert!((start_at_measure(500.0, 800.0, 400.0) + 50.0).abs() < 1e-3);
 }

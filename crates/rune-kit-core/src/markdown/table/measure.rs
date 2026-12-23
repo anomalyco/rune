@@ -583,7 +583,8 @@ pub(super) struct Geometry {
     pub(super) total: f32,
     pub(super) center: bool,
     /// How far a centred table moves off the column's middle, in points (positive toward the
-    /// right), so it starts at the prose measure's edge; see [`start_at_measure`].
+    /// right), so a table narrower than the prose measure starts at its edge; see
+    /// [`start_at_measure`].
     pub(super) nudge: f32,
     pub(super) ring: Option<Color>,
     pub(super) fill: Option<Color>,
@@ -622,9 +623,10 @@ impl Renderer<'_> {
         let fixed = s.text_width.filter(|_| self.scroll_wide).map(|w| {
             let col_w = if top_level { w } else { s.prose_width.map_or(w, |pw| pw.min(w)) };
             let text = (col_w - self.flow.get().inset).max(0.0);
-            // In a wider column, a table that fits the prose measure keeps that measure so it lines
-            // up with the text above and below; one wider than it widens toward the column before
-            // it has to scroll, placed by `start_at_measure`.
+            // In a wider column, a table that fits the prose measure keeps that measure (or hugs
+            // its content at the measure's start edge, see `start_at_measure`) so it lines up with
+            // the text above and below; one wider than it widens toward the column and breaks out
+            // evenly on both sides before it has to scroll.
             let target = match s.prose_width.filter(|_| center) {
                 Some(pw) => (total + 2.0 * inset).clamp(pw.min(text), text),
                 None => text,
@@ -649,12 +651,11 @@ impl Renderer<'_> {
     }
 }
 
-/// How far a `card`-wide table moves from the middle of a `text`-wide column toward its end so its
-/// start edge lines up with a centred `measure`: it stays at the measure's start while it fits,
-/// grows past the measure's end into the column's end gutter while it overflows, and only once
-/// that gutter is used up does it reach back into the start gutter, filling the column.
+/// How far a `card`-wide table moves from the middle of a `text`-wide column toward its end (a
+/// negative value moves it toward the start) so that, while it fits a centred `measure`, its start
+/// edge lines up with the measure's. A table wider than the measure stays centred, breaking out
+/// evenly on both sides.
 pub(in crate::markdown) fn start_at_measure(text: f32, measure: f32, card: f32) -> f32 {
-    let card = card.min(text);
-    let start = ((text - measure.min(text)) * 0.5).min(text - card);
-    start - (text - card) * 0.5
+    let measure = measure.min(text);
+    if card < measure { (card - measure) * 0.5 } else { 0.0 }
 }
