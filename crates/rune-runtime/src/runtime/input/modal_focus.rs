@@ -19,10 +19,14 @@ const MENU_ROLES: [&str; 2] = ["menu", "listbox"];
     path: types::NodePath,
     restore: Option<types::NodePath>,
     opened: Opened,
+    /// True while this modal holds focus on its own container only because nothing inside it could
+    /// take focus (without `Cx::web_focus`). Once a control inside can take focus, focus moves to
+    /// it; cleared by any focus transition or explicit focus request.
+    self_fallback: bool,
 }
 
 // 8 B `NodePath` + 16 B `Option<NodePath>` (`NodePath` wraps `Option<NonNull>`, leaving no niche)
-// + 1 B `Opened` + 7 B trailing padding = 32 B.
+// + 1 B `Opened` + 1 B `bool` + 6 B trailing padding = 32 B.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<ModalLayer>() == 32);
 
@@ -87,6 +91,28 @@ impl ModalFocus {
         matches!(self, Self::Open(layers) if layers.iter().any(|l| l.path.as_str() == path))
     }
 
+    #[doc(hidden)] pub fn self_fallback(&self, path: &str) -> bool {
+        matches!(self, Self::Open(layers) if layers.iter().any(|l| l.path.as_str() == path && l.self_fallback))
+    }
+
+    #[doc(hidden)] pub fn set_self_fallback(&mut self, path: &str, fallback: bool) {
+        if let Self::Open(layers) = self {
+            for l in layers.iter_mut() {
+                if l.path.as_str() == path {
+                    l.self_fallback = fallback;
+                }
+            }
+        }
+    }
+
+    #[doc(hidden)] pub fn clear_self_fallback(&mut self) {
+        if let Self::Open(layers) = self {
+            for l in layers.iter_mut() {
+                l.self_fallback = false;
+            }
+        }
+    }
+
     /// Restore target of the root menu modal for the submenu chain ending at `start_path` (or
     /// the top layer when `start_path` is `None`). Walks down `k -> k - 1` only while
     /// `layers[k - 1]` is also a menu modal and owns `layers[k]`'s restore target, so
@@ -136,18 +162,18 @@ impl ModalFocus {
         match (self, event) {
             (state, ModalEvent::Opened { path, .. }) if state.holds(&path) => (state, None),
             (Self::Closed, ModalEvent::Opened { path, restore, opened }) => {
-                let layer = ModalLayer { path, restore, opened };
+                let layer = ModalLayer { path, restore, opened, self_fallback: false };
                 (Self::Open(vec![layer]), Some(ModalEffect::CancelGestures))
             }
             (Self::Open(mut layers), ModalEvent::Opened { path, restore, opened }) => {
-                layers.push(ModalLayer { path, restore, opened });
+                layers.push(ModalLayer { path, restore, opened, self_fallback: false });
                 (Self::Open(layers), Some(ModalEffect::CancelGestures))
             }
             (Self::Open(mut layers), ModalEvent::Replaced { removed, path, restore, opened }) => {
                 let keep = layers.len().saturating_sub(removed);
                 layers.truncate(keep);
                 if !layers.iter().any(|l| l.path == path) {
-                    layers.push(ModalLayer { path, restore, opened });
+                    layers.push(ModalLayer { path, restore, opened, self_fallback: false });
                 }
                 (Self::Open(layers), Some(ModalEffect::CancelGestures))
             }
@@ -187,6 +213,21 @@ impl focus_machine::KeyboardState {
     #[inline]
     #[doc(hidden)] pub fn modal_holds(&self, path: &str) -> bool {
         self.modal_focus.holds(path)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn modal_self_fallback(&self, path: &str) -> bool {
+        self.modal_focus.self_fallback(path)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_modal_self_fallback(&mut self, path: &str, fallback: bool) {
+        self.modal_focus.set_self_fallback(path, fallback);
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn clear_modal_self_fallback(&mut self) {
+        self.modal_focus.clear_self_fallback();
     }
 
     #[inline]
@@ -382,6 +423,15 @@ impl RuntimeCore {
             if was_new { continue; }
             let Some(node) = self.tree.get_node(i) else { continue };
             let path = node.path.clone();
+            let handoff_ready = !self.commit.defaults.web_focus
+                && self.kbd.pending_focus_step.is_none()
+                && self.kbd.focus.is(&path)
+                && self.kbd.modal_self_fallback(&path)
+                && self.modal_child_focus(i).is_some();
+            if handoff_ready {
+                cb_dirty |= self.modal_step(app, ModalEvent::FocusLost { path });
+                continue;
+            }
             if !scoped {
                 let defer_step = self.kbd.pending_focus_step.is_some() && self.focused_or_virtual_host_index().is_none();
                 if !defer_step && !self.focused_or_virtual_host_index().is_some_and(|j| self.allowed(j)) {
@@ -436,14 +486,19 @@ impl RuntimeCore {
                 }
                 ModalEffect::FocusInitial { path } => {
                     if let Some(target) = self.modal_initial_focus(&path) {
+                        let fell_back = !self.commit.defaults.web_focus && target == path.as_str();
                         self.kbd.focus_lost_dirty = false;
                         let cb = self.set_focus_notifying_with_select(app, Some(target), self.kbd.focus.keyboard(), true).1;
+                        if fell_back && self.kbd.focus.is(&path) {
+                            self.kbd.set_modal_self_fallback(&path, true);
+                        }
                         cb_dirty |= cb || std::mem::take(&mut self.kbd.focus_lost_dirty);
                     }
                 }
                 ModalEffect::FocusLost { path } => {
                     if let Some(target) = self.modal_lost_focus(&path) {
                         let is_self = self.commit.defaults.web_focus && target == path.as_str();
+                        let fell_back = !self.commit.defaults.web_focus && target == path.as_str();
                         let saved_from = is_self
                             .then(|| self.node_index(&path).or_else(|| self.active_modal()))
                             .flatten()
@@ -461,6 +516,9 @@ impl RuntimeCore {
                             && let Some(anchor) = saved_from
                         {
                             self.kbd.focus.step(focus_machine::FocusEvent::StartAt(anchor));
+                        }
+                        if fell_back && self.kbd.focus.is(&path) {
+                            self.kbd.set_modal_self_fallback(&path, true);
                         }
                         cb_dirty |= cb || std::mem::take(&mut self.kbd.focus_lost_dirty);
                     }
@@ -485,13 +543,10 @@ impl RuntimeCore {
         cb_dirty
     }
 
-    /// What modal `modal_path` focuses: its `El::autofocus` control, else under `Cx::web_focus`
-    /// its first text field and otherwise its first Tab stop inside the modal, else the modal
-    /// itself, as a web dialog focuses its content (Kobalte's `onOpenAutoFocus` in OpenCode's
-    /// `Dialog`).
-    fn modal_initial_focus(&self, modal_path: &str) -> Option<String> {
+    /// What child inside modal `i` takes initial focus: its `El::autofocus` control, else under
+    /// `Cx::web_focus` its first text field and otherwise its first Tab stop inside the modal.
+    fn modal_child_focus(&self, i: usize) -> Option<usize> {
         use std::ops::ControlFlow;
-        let i = self.node_index(modal_path).or_else(|| self.active_modal())?;
         let autofocus = self.for_each_modal_own_present(i, |j| {
             if j != i && self.tree.node(j).focus.autofocus && self.can_focus(j) {
                 ControlFlow::Break(j)
@@ -499,9 +554,10 @@ impl RuntimeCore {
                 ControlFlow::Continue(())
             }
         });
-        let first = if autofocus.is_some() {
-            None
-        } else if self.commit.defaults.web_focus {
+        if autofocus.is_some() {
+            return autofocus;
+        }
+        if self.commit.defaults.web_focus {
             self.for_each_modal_own_present(i, |j| {
                 if j != i && self.tree.node(j).input.is_some() && self.can_focus(j) {
                     ControlFlow::Break(j)
@@ -511,21 +567,31 @@ impl RuntimeCore {
             })
         } else {
             self.tab_order_in_modal(i).into_iter().find(|&j| j != i)
-        };
-        Some(autofocus.or(first).map_or_else(|| self.tree.node(i).path.clone(), |j| self.tree.node(j).path.clone()).to_string())
+        }
+    }
+
+    /// What modal `modal_path` focuses: its `El::autofocus` control, else under `Cx::web_focus`
+    /// its first text field and otherwise its first Tab stop inside the modal, else the modal
+    /// itself, as a web dialog focuses its content (Kobalte's `onOpenAutoFocus` in OpenCode's
+    /// `Dialog`).
+    fn modal_initial_focus(&self, modal_path: &str) -> Option<String> {
+        let i = self.node_index(modal_path).or_else(|| self.active_modal())?;
+        let target = self.modal_child_focus(i).unwrap_or(i);
+        Some(self.tree.node(target).path.to_string())
     }
 
     /// What already-open modal `modal_path` focuses when focus inside it is lost: under
     /// `Cx::web_focus`, the modal container itself (keeping sequential Tab navigation anchored
-    /// without jumping to a text field or activating an adjacent control); otherwise its first
-    /// Tab stop inside the modal, else itself.
+    /// without jumping to a text field or activating an adjacent control); otherwise what
+    /// [`Self::modal_initial_focus`] picks (its `El::autofocus` control, else its first Tab stop
+    /// inside the modal, else itself).
     fn modal_lost_focus(&self, modal_path: &str) -> Option<String> {
         let i = self.node_index(modal_path).or_else(|| self.active_modal())?;
         if self.commit.defaults.web_focus {
             return Some(self.tree.node(i).path.to_string());
         }
-        let first = self.tab_order_in_modal(i).into_iter().find(|&j| j != i);
-        Some(first.map_or_else(|| self.tree.node(i).path.to_string(), |j| self.tree.node(j).path.to_string()))
+        let target = self.modal_child_focus(i).unwrap_or(i);
+        Some(self.tree.node(target).path.to_string())
     }
 }
 
@@ -652,6 +718,11 @@ mod tests {
             }),
             Some(ModalEffect::CancelGestures)
         );
+        assert!(!kbd.modal_self_fallback("root/once"));
+        kbd.set_modal_self_fallback("root/once", true);
+        assert!(kbd.modal_self_fallback("root/once"));
+        kbd.clear_modal_self_fallback();
+        assert!(!kbd.modal_self_fallback("root/once"));
         assert_eq!(kbd.step_modal(ModalEvent::TopRemoved { kept: true }), None);
         assert_eq!(kbd.modal_top(), None);
     }
