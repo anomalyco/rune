@@ -45,8 +45,8 @@ pub(crate) struct FrameState {
     /// Incremented once per frame when `latch_live` mutates an in-scene, non-secure `LiveText`
     /// in place without a commit, so accessibility stamps notice in O(1).
     pub(crate) live_text_gen: u64,
-    /// Incremented when `Property::RangeValue` (a11y-only, zero pixels painted) updates.
-    pub(crate) live_range_gen: u64,
+    /// The same for `Property::RangeValue`, which only accessibility reads: nothing paints it.
+    pub(in crate::runtime) live_range_gen: u64,
     pub(in crate::runtime) live_layout_gen: u64,
     /// True when the latest `latch_live` mutated any `LiveText` or `Live` property binding.
     pub(in crate::runtime) last_latch_mutated: bool,
@@ -82,6 +82,11 @@ pub(crate) struct FrameState {
 }
 
 impl FrameState {
+    /// Moves when a live value accessibility reads changed without a commit.
+    pub(crate) fn live_a11y_gen(&self) -> u64 {
+        self.live_text_gen.wrapping_add(self.live_range_gen)
+    }
+
     // Single-caller constructor for `RuntimeCore::new`; inlined so it stays in its caller's
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]

@@ -788,7 +788,7 @@ fn live_range_value_alongside_fixed_arity_live_rev_takes_active_shape_splice() {
     );
     rt.frame(0.0);
     let build_gen0 = rt.core().tree.build_gen;
-    let a11y_gen0 = rt.core().frame.live_text_gen.wrapping_add(rt.core().frame.live_range_gen);
+    let a11y_gen0 = rt.core().frame.live_a11y_gen();
     let splices0 = rt.core().paint.fast.active_shape_splices;
 
     // Update BOTH `live_range_value` (a11y) and `LiveRev` (fixed-arity bar): must splice in place
@@ -799,6 +799,5 @@ fn live_range_value_alongside_fixed_arity_live_rev_takes_active_shape_splice() {
     rt.frame(1.0 / 30.0);
     assert_eq!(rt.core().tree.build_gen, build_gen0, "meter update must skip full build()");
     assert_eq!(rt.core().paint.fast.active_shape_splices, splices0 + 1, "must hit active_shape_splices");
-    let a11y_gen1 = rt.core().frame.live_text_gen.wrapping_add(rt.core().frame.live_range_gen);
-    assert_ne!(a11y_gen1, a11y_gen0, "a11y range generation must still advance");
+    assert_ne!(rt.core().frame.live_a11y_gen(), a11y_gen0, "accessibility still hears it");
 }
