@@ -49,7 +49,7 @@ fn an_rgba_iosurface_is_drawn_in_place_and_released_once_the_gpu_is_done() {
         surface.clear();
         renderer.prepare(&gpu.device, &gpu.queue, &[], (8, 8));
         drop(renderer);
-        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         assert!(released.load(Ordering::SeqCst), "{backend}");
     };
     if let Some(gpu) = Gpu::headless_wgpu() {
