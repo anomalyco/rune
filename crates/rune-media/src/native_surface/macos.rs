@@ -154,6 +154,17 @@ impl PixelBuffer {
     }
     /// Tags the backing `IOSurface` with `kCGColorSpaceSRGB` so Core Animation matches `CAMetalLayer`.
     #[doc(hidden)]
+    /// Returns the kernel `IOSurfaceID` backing this buffer, if any.
+    pub fn io_surface_id(&self) -> Option<u32> {
+        #[link(name = "IOSurface", kind = "framework")]
+        unsafe extern "C" {
+            fn IOSurfaceGetID(buffer: &IOSurfaceRef) -> u32;
+        }
+        let s = self.io_surface()?;
+        // SAFETY: `s` is a live retained `IOSurfaceRef`.
+        Some(unsafe { IOSurfaceGetID(&s) })
+    }
+
     pub fn tag_io_surface_srgb(&self) {
         #[link(name = "IOSurface", kind = "framework")]
         unsafe extern "C" {

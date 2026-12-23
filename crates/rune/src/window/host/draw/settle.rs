@@ -403,11 +403,22 @@ impl WindowFrame<'_> {
         }
         #[cfg(target_os = "macos")]
         self.settle_launch_drawables(now);
+        #[cfg(all(target_os = "macos", feature = "media"))]
+        let is_tracing = self.host.is_tracing();
         let Some(l) = self.host.win.as_mut() else {
             return;
         };
+        #[cfg(all(target_os = "macos", feature = "media"))]
+        let drawn_surface_playing = {
+            l.native
+                .video_layers
+                .note_drawn_surfaces(&self.host.app.rt().surfaces, is_tracing, now);
+            l.native.video_layers.drawn_surface_playing(now)
+        };
+        #[cfg(not(all(target_os = "macos", feature = "media")))]
+        let drawn_surface_playing = false;
         #[cfg(target_os = "macos")]
-        let gesture_active = self.host.app.rt().wheel_gesture_active();
+        let gesture_active = self.host.app.rt().wheel_gesture_active() || drawn_surface_playing;
         #[cfg(not(target_os = "macos"))]
         let gesture_active = false;
         if !self.state.hidden && (!self.host.idle || gesture_active || trace_frames) {

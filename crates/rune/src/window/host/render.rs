@@ -380,6 +380,7 @@ pub(super) fn prepare_window_render(
                 let _ = rt;
                 let _ = renderer.surface_punch_ready();
                 renderer.set_punched_surfaces(l.native.video_layers.punched_keys());
+                renderer.set_skipped_surfaces(l.native.video_layers.skipped_keys());
                 layers_again = l.native.video_layers.take_again();
             }
             #[cfg(not(all(any(target_os = "windows", target_os = "macos"), feature = "media")))]

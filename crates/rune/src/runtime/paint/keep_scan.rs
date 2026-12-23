@@ -384,7 +384,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
     });
     n.input.is_none()
         && !n.ime_cursor()
-        && n.live.is_empty()
+        && n.live.iter().all(|b| b.property == crate::live::Property::RangeValue)
         && !n.vis.has_surface()
         && !n.vis_flags.cache()
         && !n.vis_flags.raise()

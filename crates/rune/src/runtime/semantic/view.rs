@@ -98,7 +98,7 @@ impl<'a> SemanticView<'a> {
 
     #[inline(always)]
     pub(crate) fn live_text_gen(self) -> u64 {
-        self.core.frame.live_text_gen
+        self.core.frame.live_text_gen.wrapping_add(self.core.frame.live_range_gen)
     }
 
     #[inline(always)]

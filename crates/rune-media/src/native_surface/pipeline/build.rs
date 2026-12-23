@@ -239,6 +239,8 @@ impl SurfaceRenderer {
             importer: SurfaceImporter::new(device),
             draws: Vec::new(),
             punched: Vec::new(),
+            #[cfg(target_os = "macos")]
+            skipped: Vec::new(),
             punch: None,
             #[cfg(target_os = "macos")]
             punch_dummy: None,
@@ -381,6 +383,14 @@ impl SurfaceRenderer {
     /// once the punch pipeline has compiled (`punch_ready`).
     pub fn set_punched(&mut self, keys: Vec<usize>) {
         self.punched = keys;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    /// Skips drawing these surfaces into `CAMetalLayer` because an unobstructed opaque `CALayer`
+    /// sits directly above `CAMetalLayer`, keeping `CAMetalLayer` opaque.
+    pub fn set_skipped(&mut self, keys: Vec<usize>) {
+        self.skipped = keys;
     }
 
     /// The punch pipeline has compiled. A renderer made without `build` starts compiling it here,

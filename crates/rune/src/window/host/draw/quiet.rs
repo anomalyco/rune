@@ -509,7 +509,13 @@ impl WindowFrame<'_> {
         }
         let next_tick = l.next_tick(now).filter(|_| !self.state.hidden);
         let surface_swap = l.swap_generation();
-        let gesture_active = self.state.quiet_tick && self.host.app.rt().wheel_gesture_active();
+        #[cfg(all(target_os = "macos", feature = "media"))]
+        let drawn_surface_playing = l.native.video_layers.drawn_surface_playing(now);
+        #[cfg(not(all(target_os = "macos", feature = "media")))]
+        let drawn_surface_playing = false;
+        let gesture_active =
+            (self.state.quiet_tick && self.host.app.rt().wheel_gesture_active())
+                || drawn_surface_playing;
         let (action, settled_idle) = settle_unchanged_core(
             &mut l.presented,
             &mut self.host.idle,

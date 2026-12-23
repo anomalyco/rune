@@ -118,7 +118,7 @@ impl RuntimeCore {
     pub(crate) fn web_a11y_focus<'a>(&self, mirror: &'a mut A11yMirror) -> Option<&'a str> {
         let at = (
             self.commit.commits,
-            self.frame.live_text_gen,
+            self.frame.live_text_gen.wrapping_add(self.frame.live_range_gen),
             self.kbd.focus.path().unwrap_or_default().to_owned(),
             self.link_focus(),
             self.web_caret_selection_digest(),

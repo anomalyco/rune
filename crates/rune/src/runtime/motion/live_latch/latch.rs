@@ -27,6 +27,7 @@ impl timer_wake::FrameState {
         let mut active = false;
         let mut mutated = false;
         let mut text_changed = false;
+        let mut range_changed = false;
         let mut inline_placed = false;
         let present_len = present_len.min(nodes.len());
         let exiting_any = !scene.exiting().is_empty();
@@ -195,7 +196,9 @@ impl timer_wake::FrameState {
             for bound in &mut rare.live {
                 let (op, active_now) = bound.read(&self.live_clock, clock);
                 active |= active_now;
-                mutated |= active_now || op.is_some();
+                if bound.property != crate::live::Property::RangeValue {
+                    mutated |= active_now || op.is_some();
+                }
                 let Some(op) = op else { continue };
                 let (enter, leave) = (bound.enter, bound.leave);
                 use crate::live::{LatchOp, LiveValue, Property};
@@ -355,7 +358,7 @@ impl timer_wake::FrameState {
                             && r.value != v
                         {
                             r.value = v;
-                            text_changed |= scene.contains(node.id);
+                            range_changed |= scene.contains(node.id);
                         }
                     }
                     Property::Width | Property::Height => {
@@ -407,6 +410,9 @@ impl timer_wake::FrameState {
         }
         if text_changed {
             self.live_text_gen = self.live_text_gen.wrapping_add(1);
+        }
+        if range_changed {
+            self.live_range_gen = self.live_range_gen.wrapping_add(1);
         }
         if inline_placed {
             self.live_layout_gen = self.live_layout_gen.wrapping_add(1);

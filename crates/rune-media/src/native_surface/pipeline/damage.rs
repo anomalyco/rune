@@ -26,6 +26,7 @@ pub(super) struct SurfaceGeomStamp {
     pub(super) color: ColorInfo,
     pub(super) hdr_peak_bits: u32,
     pub(super) punch: bool,
+    pub(super) skip: bool,
 }
 
 #[derive(Clone)]
@@ -59,6 +60,7 @@ impl TrackedSurfaceDraw {
         revision: u64,
         mirrored: bool,
         punch: bool,
+        skip: bool,
         image_rect: [f32; 4],
         exact: bool,
         viewport: (u32, u32),
@@ -103,6 +105,7 @@ impl TrackedSurfaceDraw {
                 color: f.color,
                 hdr_peak_bits: f.hdr_peak_nits.map_or(u32::MAX, f32::to_bits),
                 punch,
+                skip,
             },
             rect: d.rect,
             clip: d.clip,
@@ -369,7 +372,11 @@ impl SurfaceDamageTracker {
                 || prev.in_plain_scope != curr.in_plain_scope
                 || prev.geom != curr.geom;
 
-            if !placement_changed && (prev.revision == curr.revision || (prev.geom.punch && curr.geom.punch)) {
+            if !placement_changed
+                && (prev.revision == curr.revision
+                    || (prev.geom.punch && curr.geom.punch)
+                    || (prev.geom.skip && curr.geom.skip))
+            {
                 continue;
             }
 

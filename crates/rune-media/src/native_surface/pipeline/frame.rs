@@ -215,7 +215,11 @@ impl SurfaceRenderer {
             let key = d.surface.key();
             let punch_now = self.punch.is_some() && self.punched.contains(&key);
             #[cfg(target_os = "macos")]
-            let (imported, imported_revision, retired_tex) = if punch_now {
+            let skip_now = !punch_now && self.skipped.contains(&key);
+            #[cfg(not(target_os = "macos"))]
+            let skip_now = false;
+            #[cfg(target_os = "macos")]
+            let (imported, imported_revision, retired_tex) = if punch_now || skip_now {
                 self.importer.remove_for_draw(key);
                 if let Some(ex) = self.staging.as_deref_mut() {
                     ex.byte_rings.remove(key);
@@ -463,6 +467,7 @@ impl SurfaceRenderer {
                     filter,
                     binds: std::collections::VecDeque::new(),
                     punch: false,
+                    skip: false,
                     isolated: std::sync::atomic::AtomicBool::new(false),
                 };
                 if count < self.draws.len() {
@@ -474,6 +479,7 @@ impl SurfaceRenderer {
             let p = &mut self.draws[count];
             let punch = self.punch.is_some() && self.punched.contains(&key);
             p.punch = punch;
+            p.skip = skip_now;
             *p.isolated.get_mut() = false;
             let effective_delta = (imported_revision == revision)
                 .then_some(byte_delta)
@@ -486,6 +492,7 @@ impl SurfaceRenderer {
                 imported_revision,
                 mirrored,
                 punch,
+                skip_now,
                 image,
                 exact,
                 viewport,
@@ -613,6 +620,9 @@ impl SurfaceRenderer {
         format: wgpu::TextureFormat,
         blend: Blend,
     ) {
+        if self.draws[index].skip {
+            return;
+        }
         match (&self.punch, self.draws[index].punch) {
             (Some(punch), true) => {
                 self.draws[index]

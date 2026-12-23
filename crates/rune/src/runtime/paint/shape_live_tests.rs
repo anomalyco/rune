@@ -744,3 +744,61 @@ fn concurrent_background_writer_never_panics_keep_check_or_swallows_latest_rev()
     fresh.frame(0.0);
     assert_bit_identical(&rt, &fresh, "after concurrent writer settles");
 }
+
+#[test]
+fn live_range_value_alongside_fixed_arity_live_rev_takes_active_shape_splice() {
+    struct MeterSt {
+        rev: LiveRev,
+        rms: crate::Live<f32>,
+        level: Rc<Cell<f32>>,
+    }
+    fn view(st: &MeterSt, _: &mut Cx<MeterSt>) -> El {
+        let lvl = Rc::clone(&st.level);
+        col()
+            .key("root")
+            .size(160.0, 40.0)
+            .child(el().key("sib").size(160.0, 16.0).fill(SIBLING))
+            .child(
+                el().key("meter")
+                    .role("progressbar")
+                    .label("Mic")
+                    .range_value(-60.0, -60.0, 0.0)
+                    .live_range_value(&st.rms)
+                    .size(160.0, 8.0)
+                    .fill(BAR_A)
+                    .shape_with_live(&st.rev, move |[w, h], _, sh| {
+                        let sh = sh.with_fixed_arity();
+                        let v = ((lvl.get() + 60.0) / 60.0).clamp(0.0, 1.0) * w;
+                        if v > 0.0 && h > 0.0 {
+                            sh.rect([0.0, 0.0, v, h], BAR_B)
+                        } else {
+                            sh.hidden()
+                        }
+                    }),
+            )
+    }
+    let rev = LiveRev::new();
+    let rms = crate::Live::new(-60.0_f32);
+    let level = Rc::new(Cell::new(-60.0_f32));
+    let mut rt = Runtime::new(
+        MeterSt { rev: rev.clone(), rms: rms.clone(), level: Rc::clone(&level) },
+        view,
+        (160.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let build_gen0 = rt.core().tree.build_gen;
+    let a11y_gen0 = rt.core().frame.live_text_gen.wrapping_add(rt.core().frame.live_range_gen);
+    let splices0 = rt.core().paint.fast.active_shape_splices;
+
+    // Update BOTH `live_range_value` (a11y) and `LiveRev` (fixed-arity bar): must splice in place
+    // with ZERO `RuntimeCore::build()` while still advancing the a11y range generation.
+    level.set(-18.0);
+    rms.set(-18.0);
+    rev.bump();
+    rt.frame(1.0 / 30.0);
+    assert_eq!(rt.core().tree.build_gen, build_gen0, "meter update must skip full build()");
+    assert_eq!(rt.core().paint.fast.active_shape_splices, splices0 + 1, "must hit active_shape_splices");
+    let a11y_gen1 = rt.core().frame.live_text_gen.wrapping_add(rt.core().frame.live_range_gen);
+    assert_ne!(a11y_gen1, a11y_gen0, "a11y range generation must still advance");
+}

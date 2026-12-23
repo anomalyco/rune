@@ -293,7 +293,7 @@ impl RuntimeCore {
         let root_lang = self.web_a11y_root_lang();
         let focused = self.kbd.focus.path().unwrap_or_default();
         mirror.commits != self.commit.commits
-            || mirror.live_text_gen != self.frame.live_text_gen
+            || mirror.live_text_gen != self.frame.live_text_gen.wrapping_add(self.frame.live_range_gen)
             || mirror.live_layout_gen != self.frame.live_layout_gen
             || mirror.viewport != vp
             || mirror.zoom != zoom
@@ -382,7 +382,7 @@ impl RuntimeCore {
         mirror.built_spatial_rev = mirror.spatial_rev;
         mirror.commits = self.commit.commits;
         mirror.non_virtual_commits = self.commit.non_virtual_commits;
-        mirror.live_text_gen = self.frame.live_text_gen;
+        mirror.live_text_gen = self.frame.live_text_gen.wrapping_add(self.frame.live_range_gen);
         mirror.live_layout_gen = self.frame.live_layout_gen;
         mirror.viewport = self.mirror_viewport();
         mirror.zoom = self.zoom().to_bits();
@@ -421,7 +421,7 @@ impl RuntimeCore {
             || mirror.built_spatial_rev != mirror.spatial_rev;
         let focused = self.kbd.focus.path().unwrap_or_default();
         if mirror.commits == self.commit.commits
-            && mirror.live_text_gen == self.frame.live_text_gen
+            && mirror.live_text_gen == self.frame.live_text_gen.wrapping_add(self.frame.live_range_gen)
             && mirror.live_layout_gen == self.frame.live_layout_gen
             && mirror.viewport == vp
             && mirror.zoom == zoom
@@ -438,7 +438,7 @@ impl RuntimeCore {
         mirror.built_spatial_rev = mirror.spatial_rev;
         mirror.commits = self.commit.commits;
         mirror.non_virtual_commits = self.commit.non_virtual_commits;
-        mirror.live_text_gen = self.frame.live_text_gen;
+        mirror.live_text_gen = self.frame.live_text_gen.wrapping_add(self.frame.live_range_gen);
         mirror.live_layout_gen = self.frame.live_layout_gen;
         mirror.viewport = vp;
         mirror.zoom = zoom;

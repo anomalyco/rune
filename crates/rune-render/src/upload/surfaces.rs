@@ -271,6 +271,16 @@ impl Renderer {
         let _ = keys;
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn set_skipped_surfaces(&mut self, keys: Vec<usize>) {
+        #[cfg(feature = "media")]
+        if let Some(s) = &mut self.surfaces {
+            s.set_skipped(keys);
+        }
+        #[cfg(not(feature = "media"))]
+        let _ = keys;
+    }
+
     /// The punch pipeline has compiled (`set_punched_surfaces`).
     #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "media"))]
     pub fn surface_punch_ready(&mut self) -> bool {

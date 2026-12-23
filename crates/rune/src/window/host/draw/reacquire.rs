@@ -65,6 +65,11 @@ impl WindowFrame<'_> {
                     {
                         let premultiplied =
                             l.config.alpha_mode == wgpu::CompositeAlphaMode::PostMultiplied;
+                        let has_global_effects = !rt.element_shaders().is_empty()
+                            || !rt.layer_masks().is_empty()
+                            || !rt.layer_motion_blurs().is_empty()
+                            || !rt.layer_drop_shadows().is_empty()
+                            || !rt.backdrop_filters().is_empty();
                         reacquire |= l.native.video_layers.prepare_frame(
                             &rt.surfaces,
                             &rt.instances,
@@ -76,6 +81,7 @@ impl WindowFrame<'_> {
                             color_space,
                             capturing,
                             live_resize,
+                            has_global_effects,
                             &l.window,
                             surface,
                         );

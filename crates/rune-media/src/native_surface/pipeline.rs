@@ -305,6 +305,8 @@ struct Prepared {
     binds: std::collections::VecDeque<([wgpu::Texture; 2], ImageFilter, wgpu::BindGroup)>,
     /// Its place is punched out of the window's pixels, for the clip's own layer underneath.
     punch: bool,
+    /// Skipped in `CAMetalLayer` because an unobstructed opaque `CALayer` sits directly above it.
+    skip: bool,
     /// It was drawn inside an isolated layer, where a punch can't reach the window.
     isolated: std::sync::atomic::AtomicBool,
 }
@@ -443,6 +445,8 @@ pub struct SurfaceRenderer {
     /// Surfaces whose place is punched out (by key), and the pipeline that does it: the video's
     /// coverage, opacity and clip, writing `dst * (1 - coverage)` to colour and alpha alike.
     punched: Vec<usize>,
+    #[cfg(target_os = "macos")]
+    skipped: Vec<usize>,
     punch: Option<wgpu::RenderPipeline>,
     /// 1×1 opaque white dummy texture used by macOS punched draws so `PUNCH` never imports or
     /// pins a live `IOSurface` ring slot while Core Animation displays it underneath.
