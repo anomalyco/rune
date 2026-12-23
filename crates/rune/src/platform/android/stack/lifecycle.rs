@@ -385,4 +385,39 @@ impl PageStack {
         }
         any
     }
+
+    /// Runs a non-drawing background turn across the stack (`pump` for shared/handle updates
+    /// followed by `poll_hidden` on initialized pages) without touching any surface, renderer,
+    /// or layout.
+    ///
+    /// Returns `(dirty, wake_after_secs)` where `wake_after_secs` is the earliest finite
+    /// `poll_wake_deadline` across initialized pages (ignoring paused UI animations).
+    pub(crate) fn background_tick(&mut self) -> (bool, Option<f64>) {
+        let mut dirty = self.pump();
+        let mut wake_after_secs: Option<f64> = None;
+        for slot in 0..self.slots.len() {
+            let Some(page) = self.slots[slot].as_mut() else {
+                continue;
+            };
+            let (page_dirty, page_wake) = page.background_tick();
+            dirty |= page_dirty;
+            if let Some(secs) = page_wake.filter(|s| s.is_finite()) {
+                wake_after_secs = Some(wake_after_secs.map_or(secs, |cur| cur.min(secs)));
+            }
+        }
+        if self.pump() {
+            dirty = true;
+            wake_after_secs = None;
+            for slot in 0..self.slots.len() {
+                if let Some(secs) = self.slots[slot]
+                    .as_deref()
+                    .and_then(AndroidPage::poll_wake_after_secs)
+                    .filter(|s| s.is_finite())
+                {
+                    wake_after_secs = Some(wake_after_secs.map_or(secs, |cur| cur.min(secs)));
+                }
+            }
+        }
+        (dirty, wake_after_secs)
+    }
 }

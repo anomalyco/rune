@@ -74,6 +74,8 @@ pub(super) trait AndroidPage {
     fn set_host_focused(&mut self, focused: bool);
     fn mark_closed(&mut self);
     fn drain_shared(&mut self, env: StackEnv, wake: &Waker) -> WindowRequests;
+    fn background_tick(&mut self) -> (bool, Option<f64>);
+    fn poll_wake_after_secs(&self) -> Option<f64>;
     fn has_pending_shared_windows(&self) -> bool;
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
     fn take_shell_action(&mut self) -> PageShellAction;
@@ -257,6 +259,8 @@ impl AndroidPage for TypedPage {
     fn set_host_focused(&mut self, focused: bool) { self.set_host_focused_inner(focused); }
     fn mark_closed(&mut self) { self.mark_closed_inner(); }
     fn drain_shared(&mut self, env: StackEnv, wake: &Waker) -> WindowRequests { self.drain_shared_inner(env, wake) }
+    fn background_tick(&mut self) -> (bool, Option<f64>) { self.background_tick_inner() }
+    fn poll_wake_after_secs(&self) -> Option<f64> { self.poll_wake_after_secs_inner() }
     fn has_pending_shared_windows(&self) -> bool { self.has_pending_shared_windows_inner() }
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { self.take_pending_shared_windows_inner() }
     fn take_shell_action(&mut self) -> PageShellAction { self.take_shell_action_inner() }
