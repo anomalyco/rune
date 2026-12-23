@@ -2,7 +2,9 @@
 //! every row to mount a few, a callback that blocks the main thread, a `poll` that says it
 //! changed what shows when nothing did, a window that keeps drawing while idle, a slow first
 //! frame, something that commits the view on most frames of a scroll, an app stepping its own
-//! scroll glide, and (mistakes rather than slowness) a `memo` whose root already had another
+//! scroll glide, disabled-feature silent fallbacks (`virtual-list` off on virtualized containers
+//! or `retained-paint` off on blinking text carets), and (mistakes rather than slowness) a `memo`
+//! whose root already had another
 //! key, a `memo` id reused in the same view build, `reveal_selected` on a `virtual_rows`
 //! list, or a `live_text` binding dropped on an incompatible element. Each warns once per site,
 //! on stderr; `RUNE_PERF_WARN=0` silences them. Release builds
@@ -235,6 +237,38 @@ impl Drop for FakeStallClock {
         "virtualized list {path:?}{site} built {built} rows to mount {mounted}: build only the \
          mounted rows with `.virtual_rows(count, estimated_row_height, key, build)`"
     ));
+}
+
+/// A virtual list or `virtual_items` container at `path`, set up at `site`, ran with the
+/// `virtual-list` feature disabled (outside unit-test builds).
+#[cfg(debug_assertions)]
+#[doc(hidden)] pub fn virtual_list_feature_disabled(
+    path: &str,
+    site: Option<&std::panic::Location>,
+    lazy: bool,
+) {
+    let site = site.map_or_else(String::new, |s| format!(" (at {s})"));
+    let effect = if lazy {
+        "builds no rows or items"
+    } else {
+        "is not windowed and mounts every row"
+    };
+    warn_once(format!("virtual-list-disabled {path}"), || format!(
+        "virtual list {path:?}{site} {effect} because the `virtual-list` feature is disabled: \
+         enable `virtual-list` on `rune` (turned off by `default-features = false`)"
+    ));
+}
+
+/// A focused text field's caret blink fell back to a full paint build because the
+/// `retained-paint` feature is disabled (outside unit-test builds).
+#[cfg(debug_assertions)]
+#[doc(hidden)] pub fn retained_paint_caret_blink_fallback() {
+    warn_once("retained-paint-caret-blink".to_owned(), || {
+        "focused text caret blink triggered a full paint build because the `retained-paint` \
+         feature is disabled: enable `retained-paint` (and `partial-damage` for partial GPU \
+         redraws) on `rune` (turned off by `default-features = false`)"
+            .to_owned()
+    });
 }
 
 /// A virtual list at `path` shifted its window on a scroll-only commit (`CommitWhy::VIRTUAL`)
