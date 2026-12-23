@@ -196,7 +196,7 @@ fn build_visual_line_with(
         }
     }
     rune_core::sort::sort_by_u64_key_stable(raw_clusters, |(r, _, _, _)| r.start as u64);
-    shaped::clear_whitespace_word_starts(
+    shaped::clear_non_word_starts(
         raw_clusters,
         range.end,
         |c| &c.0,

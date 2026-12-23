@@ -74,8 +74,28 @@ fn full_stop(c: char) -> bool {
     matches!(c, '.' | '\u{2024}' | '\u{FE52}' | '\u{FF0E}')
 }
 
-/// Whether UAX #29 word-bound segment `seg` contains at least one character other than whitespace
-/// and Unicode `Word_Break=Format` characters (such as BiDi isolates).
+#[inline]
+fn is_word_char(c: char) -> bool {
+    let props = rune_unicode::lookup(c);
+    let gc = props.general_category();
+    matches!(
+        gc,
+        GeneralCategory::UppercaseLetter
+            | GeneralCategory::LowercaseLetter
+            | GeneralCategory::TitlecaseLetter
+            | GeneralCategory::ModifierLetter
+            | GeneralCategory::OtherLetter
+            | GeneralCategory::DecimalNumber
+            | GeneralCategory::LetterNumber
+            | GeneralCategory::OtherNumber
+    ) || props.is_regional_indicator()
+        || (props.is_extended_pictographic() && gc == GeneralCategory::OtherSymbol)
+}
+
+/// Whether UAX #29 word-bound segment `seg` contains at least one spoken word-bearing character
+/// (Unicode Letter `L*`, Number `N*`, Regional Indicator, or `OtherSymbol` `Extended_Pictographic`
+/// emoji), matching ICU `UBRK_WORD_NONE` / `unicode-segmentation` `unicode_words` while preserving
+/// emoji stops.
 #[doc(hidden)]
 #[inline]
 pub fn is_word_segment(seg: &str) -> bool {
@@ -83,19 +103,33 @@ pub fn is_word_segment(seg: &str) -> bool {
     for &b in seg.as_bytes() {
         if b >= 0x80 {
             ascii_only = false;
-        } else if !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+        } else if b.is_ascii_alphanumeric() {
             return true;
         }
     }
     if ascii_only {
         return false;
     }
-    seg.chars()
-        .any(|c| !c.is_whitespace() && rune_unicode::word_break(c) != rune_unicode::WordBreak::Format)
+    seg.chars().any(is_word_char)
+}
+
+/// Whether `s`'s first UAX #29 word-bound segment satisfies [`is_word_segment`] (with an `O(1)`
+/// ASCII alphanumeric fast path).
+#[doc(hidden)]
+#[inline]
+pub fn first_segment_is_word(s: &str) -> bool {
+    if let Some(&b) = s.as_bytes().first()
+        && b.is_ascii_alphanumeric()
+    {
+        return true;
+    }
+    rune_unicode::split_word_bound_indices(s)
+        .next()
+        .is_some_and(|(_, seg)| is_word_segment(seg))
 }
 
 /// Non-complex-script word starts strictly inside `words` below `256` bytes, for waiting ASCII
-/// accessibility text runs (`a11y::text`), skipping whitespace-only segments.
+/// accessibility text runs (`a11y::text`), skipping non-word segments.
 #[doc(hidden)]
 pub fn non_complex_word_starts(words: &str, max_byte: usize) -> Vec<u8> {
     rune_unicode::split_word_bound_indices(words)
@@ -105,7 +139,7 @@ pub fn non_complex_word_starts(words: &str, max_byte: usize) -> Vec<u8> {
 }
 
 /// Word start character indices (indices into `lengths`, `< 256`) for `text`, where `lengths`
-/// partitions `text` into UTF-8 chunks summing to `text.len()`, skipping whitespace-only segments.
+/// partitions `text` into UTF-8 chunks summing to `text.len()`, skipping non-word segments.
 #[doc(hidden)]
 pub fn word_starts_for_lengths(text: &str, lengths: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -250,12 +284,44 @@ mod tests {
     }
 
     #[test]
-    fn word_starts_skip_whitespace_and_format_only_segments() {
-        for ws in ["", " ", "   ", "\t", "\n", "\r\n", "\x0b", "\x0c", "\u{00A0}", " \u{2066}"] {
-            assert!(!is_word_segment(ws), "expected non-word segment for {ws:?}");
+    fn word_starts_skip_non_word_segments() {
+        // ASCII fast path matches the full Unicode predicate on every ASCII byte.
+        for b in 0u8..=0x7Fu8 {
+            assert_eq!(
+                b.is_ascii_alphanumeric(),
+                is_word_char(b as char),
+                "ASCII parity mismatch for byte 0x{b:02x} ({:?})",
+                b as char,
+            );
         }
-        for word in ["a", " \u{0300}", "\u{202f}ls", ",", ".", "(", "你", "п", "👋"] {
+
+        // Whitespace, Format, standalone Extend/ZWJ, punctuation, and non-pictographic symbols are non-words.
+        for non_word in [
+            "", " ", "   ", "\t", "\n", "\r\n", "\x0b", "\x0c", "\u{00A0}", "\u{202F}", "\u{3000}",
+            " \u{2066}", "\u{2066}", "\u{0300}", " \u{0300}", "\u{200D}",
+            ",", ".", ";", ":", "!", "?", "-", "–", "—", "/", "\\", "|", "(", ")", "[", "]", "{", "}",
+            "\"", "'", "…", "$", "+", "=", "<", ">", "~", "^", "*", "@", "#", "%", "&", "_", "___",
+            "。", "、", "！", "？", "「", "」", "『", "』", "，", "；", "：", "・",
+            "،", "؛", "؟", "‼", "⁉", "〰", "〽", "§", "•", "─",
+        ] {
+            assert!(!is_word_segment(non_word), "expected non-word segment for {non_word:?}");
+        }
+
+        // Letters, numbers, compounds/contractions, CJK/Kana/Thai, and emoji/flag sequences are words.
+        for word in [
+            "a", "0", "1,000.50", "3.14", "can't", "l'homme", "foo_bar", "\u{202f}ls",
+            "e\u{0301}", "你", "あ", "カタカナ", "ロック・ロール", "ภ", "п", "مرحبا", "שלום",
+            "👋", "🦀", "🇺🇸", "👍🏽", "❤️", "👨‍👩‍👧", ",\u{200D}👩",
+        ] {
             assert!(is_word_segment(word), "expected word segment for {word:?}");
+        }
+
+        // first_segment_is_word rejects leading whitespace, Format, and punctuation while accepting words/emoji.
+        for non_word_start in ["", " ab", ", мир", "(hello)", "---", "「東京」", "\u{2066}cd", " \u{0300}a", "___"] {
+            assert!(!first_segment_is_word(non_word_start), "expected non-word start for {non_word_start:?}");
+        }
+        for word_start in ["hello", "Привет, мир", "1,000.50", "\u{202F}ls", "👋 hi", "🇺🇸", "你好", ",\u{200D}👩"] {
+            assert!(first_segment_is_word(word_start), "expected word start for {word_start:?}");
         }
 
         let starts = |s: &str| {
@@ -267,21 +333,65 @@ mod tests {
             got
         };
 
-        assert_eq!(starts("ab cd"), vec![3]);
-        assert_eq!(starts("ab   cd"), vec![5]);
-        assert_eq!(starts("  ab  "), vec![2]);
-        assert_eq!(starts("ab\tcd"), vec![3]);
-        assert_eq!(starts("ab\u{00A0}cd"), vec![3]);
-        assert_eq!(starts(" \u{2066}"), Vec::<u8>::new());
-        assert_eq!(starts("a \u{2066}b"), vec![3]);
-        assert_eq!(starts(" \u{0300}"), Vec::<u8>::new());
-        assert_eq!(starts("a \u{0300}b"), vec![1, 3]);
-        assert_eq!(starts("hello, world!"), vec![5, 7, 12]);
-        assert_eq!(starts("foo.bar"), Vec::<u8>::new());
-        assert_eq!(starts("a(b)"), vec![1, 2, 3]);
-        assert_eq!(starts("你好世界"), vec![1, 2, 3]);
-        assert_eq!(starts("привет мир"), vec![7]);
-        assert_eq!(starts("hi 👋 bye"), vec![3, 5]);
-        assert_eq!(starts("   "), Vec::<u8>::new());
+        let cases: &[(&str, &[u8])] = &[
+            // Whitespace & Format
+            ("ab cd", &[3]),
+            ("ab   cd", &[5]),
+            ("  ab  ", &[2]),
+            ("ab\tcd", &[3]),
+            ("ab\u{00A0}cd", &[3]),
+            (" \u{2066}", &[]),
+            ("a \u{2066}b", &[3]),
+            (" \u{0300}", &[]),
+            ("a \u{0300}b", &[3]),
+            ("   ", &[]),
+            // ASCII/Latin punctuation
+            ("Привет, мир", &[8]),
+            ("hello, world!", &[7]),
+            ("a; b: c? d!", &[3, 6, 9]),
+            ("a - b – c — d", &[4, 8, 12]),
+            ("a(b)", &[2]),
+            ("(a) [b] {c}", &[1, 5, 9]),
+            ("\"hi\" 'yo' …", &[1, 6]),
+            ("a/b\\c|d", &[2, 4, 6]),
+            ("---", &[]),
+            ("...", &[]),
+            ("___", &[]),
+            // Numbers, decimals, grouping, contractions, identifiers
+            ("1,000.50", &[]),
+            ("3.14", &[]),
+            ("can't", &[]),
+            ("l'homme", &[]),
+            ("foo.bar", &[]),
+            ("foo_bar", &[]),
+            // Hyphenated / slashed compounds
+            ("well-known", &[5]),
+            ("src/main.rs", &[4]),
+            // CJK, Katakana, Arabic/Persian, Hebrew, Thai, combining marks, mixed scripts
+            ("你好世界", &[1, 2, 3]),
+            ("你好，世界。", &[1, 3, 4]),
+            ("「東京」、大阪！？『日本』", &[1, 2, 5, 6, 10, 11]),
+            ("カタカナ、テスト", &[5]),
+            ("ロック・ロール", &[4]),
+            ("مرحبا، عالم؛ كيف؟", &[7, 13]),
+            ("שלום, עולם", &[6]),
+            ("cafe\u{0301}, resume\u{0301}!", &[7]),
+            ("Hello, мир! 你好 123", &[7, 12, 13, 15]),
+            // Emoji sequences
+            ("hi 👋 bye", &[3, 5]),
+            ("a 🇺🇸 b", &[2, 5]),
+            ("a 👍🏽 b", &[2, 5]),
+            ("a ❤️ b", &[2, 5]),
+            ("a 👨‍👩‍👧 b", &[2, 8]),
+        ];
+        for &(input, want) in cases {
+            assert_eq!(starts(input), want, "word_starts mismatch for {input:?}");
+        }
+
+        // Editor word_ends (used by double-click & Ctrl+Arrow in TextEdit) stays unchanged.
+        assert_eq!(word_ends("hello, world!"), vec![5, 6, 7, 12, 13]);
+        assert_eq!(word_ends("foo.bar"), vec![3, 4, 7]);
+        assert_eq!(word_ends("1,000.50"), vec![8]);
+        assert_eq!(word_ends("can't"), vec![5]);
     }
 }
