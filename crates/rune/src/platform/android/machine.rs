@@ -68,6 +68,8 @@ pub(crate) struct State {
     pub(crate) reduced_motion: bool,
     /// System increased-contrast preference (`high_text_contrast_enabled` or API 34+ `UiModeManager.getContrast() >= 0.5`).
     pub(crate) increased_contrast: bool,
+    /// System screen-reader state (`AccessibilityManager.isTouchExplorationEnabled`, gated by `accessibility` / `RUNE_NO_A11Y`).
+    pub(crate) screen_reader: bool,
     /// System font scale factor from `Configuration.fontScale` (default `1.0`).
     pub(crate) text_scale: f32,
     /// Ordered BCP 47 language tags from Android `Configuration.locales` (`None` until synced).
@@ -108,6 +110,7 @@ impl Default for State {
             reduced_transparency: false,
             reduced_motion: false,
             increased_contrast: false,
+            screen_reader: false,
             text_scale: DEFAULT_TEXT_SCALE,
             languages: None,
             network_status: None,
@@ -200,6 +203,7 @@ pub(crate) enum Event {
     ReducedTransparencyChanged(bool),
     ReducedMotionChanged(bool),
     IncreasedContrastChanged(bool),
+    ScreenReaderChanged(bool),
     /// System font scale changed (`Configuration.fontScale`).
     TextScaleChanged(f32),
     /// Preferred locales changed (`Configuration.locales`, ordered BCP 47 tags).
@@ -266,6 +270,7 @@ pub(crate) enum Effect {
     SetReducedTransparency(bool),
     SetReducedMotion(bool),
     SetIncreasedContrast(bool),
+    SetScreenReader(bool),
     SetTextScale(f32),
     SetLanguages(Vec<String>),
     SetNetworkStatus(crate::NetworkStatus),
@@ -493,6 +498,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if state.reduced_transparency { effects.push(Effect::SetReducedTransparency(true)); }
             if state.reduced_motion { effects.push(Effect::SetReducedMotion(true)); }
             if state.increased_contrast { effects.push(Effect::SetIncreasedContrast(true)); }
+            if state.screen_reader { effects.push(Effect::SetScreenReader(true)); }
             if state.text_scale.to_bits() != DEFAULT_TEXT_SCALE.to_bits() { effects.push(Effect::SetTextScale(state.text_scale)); }
             if let Some(langs) = &state.languages { effects.push(Effect::SetLanguages(langs.clone())); }
             if let Some(status) = state.network_status { effects.push(Effect::SetNetworkStatus(status)); }
@@ -665,6 +671,11 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         Event::IncreasedContrastChanged(increased) => if state.increased_contrast != increased {
             state.increased_contrast = increased;
             effects.push(Effect::SetIncreasedContrast(increased));
+            request_frame(state, &mut effects);
+        },
+        Event::ScreenReaderChanged(active) => if state.screen_reader != active {
+            state.screen_reader = active;
+            effects.push(Effect::SetScreenReader(active));
             request_frame(state, &mut effects);
         },
         Event::TextScaleChanged(raw) => {

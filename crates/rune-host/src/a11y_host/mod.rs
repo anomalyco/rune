@@ -60,26 +60,27 @@ static WINDOWS_SCREEN_READER: std::sync::OnceLock<fn() -> bool> = std::sync::Onc
 }
 
 /// Whether the OS reports an active screen reader (VoiceOver on macOS, `SPI_GETSCREENREADER` on
-/// Windows, or AT-SPI `ScreenReaderEnabled` on Linux); Switch Control and
-/// `AXEnhancedUserInterface` / `AXManualAccessibility`-only tools return `false`.
+/// Windows, AT-SPI `ScreenReaderEnabled` on Linux, or `AccessibilityManager.isTouchExplorationEnabled`
+/// on Android); Switch Control and `AXEnhancedUserInterface` / `AXManualAccessibility`-only tools
+/// return `false`.
 #[cfg_attr(
     not(all(
         feature = "accessibility",
-        any(target_os = "windows", target_os = "macos", target_os = "linux")
+        any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android")
     )),
     allow(dead_code)
 )]
 #[doc(hidden)] pub fn system_screen_reader_active() -> bool {
     #[cfg(not(all(
         feature = "accessibility",
-        any(target_os = "windows", target_os = "macos", target_os = "linux")
+        any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android")
     )))]
     {
         false
     }
     #[cfg(all(
         feature = "accessibility",
-        any(target_os = "windows", target_os = "macos", target_os = "linux")
+        any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android")
     ))]
     {
         if crate::a11y::env_a11y_disabled() {
@@ -96,6 +97,10 @@ static WINDOWS_SCREEN_READER: std::sync::OnceLock<fn() -> bool> = std::sync::Onc
         #[cfg(target_os = "linux")]
         {
             unix::screen_reader_active()
+        }
+        #[cfg(target_os = "android")]
+        {
+            crate::platform::preferences::read_android_screen_reader()
         }
     }
 }
