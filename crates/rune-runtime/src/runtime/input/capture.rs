@@ -361,6 +361,14 @@ impl PointerState {
         self.other_buttons_down.clear();
     }
 
+    /// Clears all held buttons except the primary mouse button (used when preserving an active
+    /// compositor-driven Wayland in-app payload drag across keyboard blur or `wl_touch.cancel`).
+    #[inline]
+    #[doc(hidden)] pub fn clear_non_primary_buttons_down(&mut self) {
+        self.buttons_down &= Self::BTN_PRIMARY;
+        self.other_buttons_down.clear();
+    }
+
     #[inline]
     #[doc(hidden)] pub fn pos(&self) -> Option<(f32, f32)> {
         self.pos

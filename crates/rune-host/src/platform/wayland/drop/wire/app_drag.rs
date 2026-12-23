@@ -137,6 +137,51 @@ fn sync_app_drag_inner(display_ptr: usize, active_id: Option<AppDragId>) {
     })
 }
 
+/// Whether `window` is the origin surface of an active private Wayland `app_drag`
+/// `wl_data_source` whose compositor DnD grab owns drop/cancel delivery.
+#[doc(hidden)] pub fn owns_active_app_drag(window: &winit::window::Window) -> bool {
+    if !super::has_any_controller() {
+        return false;
+    }
+    let Some((display_ptr, surface_id)) = wayland_ids(window) else {
+        return false;
+    };
+    owns_active_app_drag_inner(display_ptr, surface_id)
+}
+
+fn owns_active_app_drag_inner(display_ptr: usize, surface_id: SurfaceId) -> bool {
+    CONTROLLERS
+        .try_with(|map| {
+            map.borrow()
+                .get(&display_ptr)
+                .filter(|c| !c.is_dead())
+                .is_some_and(|c| c.state.app_drag.state.owns_active_origin(surface_id))
+        })
+        .unwrap_or(false)
+}
+
+/// Whether an active private Wayland `app_drag` offer is currently hovering `window`'s surface.
+#[doc(hidden)] pub fn is_app_drag_hovering_window(window: &winit::window::Window) -> bool {
+    if !super::has_any_controller() {
+        return false;
+    }
+    let Some((display_ptr, surface_id)) = wayland_ids(window) else {
+        return false;
+    };
+    is_app_drag_hovering_inner(display_ptr, surface_id)
+}
+
+fn is_app_drag_hovering_inner(display_ptr: usize, surface_id: SurfaceId) -> bool {
+    CONTROLLERS
+        .try_with(|map| {
+            map.borrow()
+                .get(&display_ptr)
+                .filter(|c| !c.is_dead())
+                .is_some_and(|c| c.state.app_drag.state.is_hovering_surface(surface_id))
+        })
+        .unwrap_or(false)
+}
+
 impl Controller {
     fn begin_app_drag(
         &mut self,
@@ -482,4 +527,20 @@ impl Dispatch<WlDataSource, AppDragSource> for QueueState {
             .get(&display_ptr)
             .and_then(|c| c.state.app_drag.state.active_mime().map(str::to_owned))
     })
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)] pub fn owns_active_app_drag_for_display(
+    display_ptr: usize,
+    surface_id: SurfaceId,
+) -> bool {
+    owns_active_app_drag_inner(display_ptr, surface_id)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)] pub fn is_app_drag_hovering_for_display(
+    display_ptr: usize,
+    surface_id: SurfaceId,
+) -> bool {
+    is_app_drag_hovering_inner(display_ptr, surface_id)
 }

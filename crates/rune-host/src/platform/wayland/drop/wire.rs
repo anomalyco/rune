@@ -60,7 +60,9 @@ use crate::window::FileStep;
 mod promised;
 #[doc(hidden)] pub use promised::{has_pending_promised_feedback, next_feedback_deadline, poll_feedback_timeouts, set_feedback};
 use app_drag::AppDragWire;
-#[doc(hidden)] pub use app_drag::{begin_app_drag, sync_app_drag, take_app_drag};
+#[doc(hidden)] pub use app_drag::{
+    begin_app_drag, is_app_drag_hovering_window, owns_active_app_drag, sync_app_drag, take_app_drag,
+};
 use clipboard::{ClipboardWorker, OwnedClipboard};
 #[doc(hidden)] pub use clipboard::{
     ClipboardCmd, ClipboardHold, dispatch_pending_clipboard, ensure_clipboard_for_display_ptr, ensure_clipboard_for_event_loop,

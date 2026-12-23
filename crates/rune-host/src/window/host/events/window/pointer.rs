@@ -190,8 +190,16 @@ impl Host {
         super::super::clear_suppressed_scroll_hover(self.app.rt().residency_window_id());
         let Some(l) = self.win.as_mut() else { return };
         drain_wayland_serial(self.wayland, &l.window);
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let skip_leave = self.wayland
+            && crate::app_drag::is_globally_active()
+            && crate::platform::wayland::drop::is_app_drag_hovering_window(&l.window);
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        let skip_leave = false;
         let app = &mut *self.app;
-        app.rt_mut().pointer_leave();
+        if !skip_leave {
+            app.rt_mut().pointer_leave();
+        }
         let focused = l.window.has_focus();
         l.apply_cursor_core(app.rt(), focused);
         l.request_redraw();
@@ -236,6 +244,19 @@ impl Host {
                 | winit::event::TouchPhase::Ended
                 | winit::event::TouchPhase::Cancelled
         );
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.wayland
+            && touch.phase == winit::event::TouchPhase::Cancelled
+            && app.rt().owns_active_app_drag()
+            && crate::platform::wayland::drop::owns_active_app_drag(&l.window)
+        {
+            app.rt_mut().cancel_pointer_keep_app_drag();
+            if !(is_edge && self.dispatch_immediate_pointer(event_loop)) {
+                self.reset_frame_hold();
+                if let Some(l) = &self.win { l.request_redraw(); }
+            }
+            return;
+        }
         app.touch(&touch);
         let mut os_grab = false;
         if let Some(action) = app.rt_mut().take_titlebar_action()
