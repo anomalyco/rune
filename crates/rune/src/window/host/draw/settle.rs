@@ -415,7 +415,7 @@ impl WindowFrame<'_> {
                 .note_drawn_surfaces(&self.host.app.rt().surfaces, is_tracing, now);
             l.native.video_layers.drawn_surface_playing(now)
         };
-        #[cfg(not(all(target_os = "macos", feature = "media")))]
+        #[cfg(all(target_os = "macos", not(feature = "media")))]
         let drawn_surface_playing = false;
         #[cfg(target_os = "macos")]
         let gesture_active = self.host.app.rt().wheel_gesture_active() || drawn_surface_playing;
