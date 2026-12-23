@@ -531,10 +531,15 @@ unsafe extern "system" fn native_wake(env: *mut JNIEnv, this: jobject) {
             if host.state.is_inactive() || !host.matches_view(env, this) {
                 return false;
             }
-            host.stack.pump();
-            _ = super::inspect::pump_host(env, host);
+            let mut changed = host.stack.pump();
+            changed |= super::inspect::pump_host(env, host);
             #[cfg(feature = "accessibility")]
-            { host.stack.a11y_receive(&mut host.a11y); }
+            {
+                changed |= host.stack.a11y_receive(&mut host.a11y);
+            }
+            if !host.state.can_draw() && changed {
+                host.state.pending_wake = true;
+            }
             if !host.state.resumed {
                 let drained = host.stack.take_haptics();
                 drop(drained);

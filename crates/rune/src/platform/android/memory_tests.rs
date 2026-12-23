@@ -139,7 +139,7 @@ fn machine_routes_trim_memory_in_foreground_background_detached_and_ignores_afte
     // User presses Home: Paused -> SurfaceDestroyed -> Stopped.
     assert!(!run(&mut s, Event::Paused).is_empty());
     assert_eq!(run(&mut s, Event::SurfaceDestroyed), [Effect::DetachSurface]);
-    assert_eq!(run(&mut s, Event::Stopped), [Effect::SetVisible(false)]);
+    assert_eq!(run(&mut s, Event::Stopped), [Effect::SetVisible(false), Effect::BackgroundTick]);
     assert_eq!(s.surface, Surface::Detached);
     assert!(!s.can_draw());
 

@@ -2085,19 +2085,29 @@ open class RuneView @JvmOverloads constructor(
     /** Called by Rust (UI thread) when a redraw is needed on the next vsync. */
     fun scheduleFrame() {
         if (detached || frameScheduled) return
+        mainHandler.removeCallbacks(timerWakeRunnable)
         frameScheduled = true
         postChoreographerFrame()
     }
 
-    /** Called by Rust (UI thread) on pause, surface loss, or destroy. */
+    /**
+     * Called by Rust (UI thread) on pause, surface loss, or destroy to stop Choreographer vsync
+     * delivery. Leaves `wakeRunnable` and `timerWakeRunnable` intact so cross-thread wakes and
+     * background `AppSpec::poll` timers survive `onPause` / `surfaceDestroyed` while the process
+     * stays alive (for example under a foreground service); teardown removes all callbacks in
+     * [teardownViewCallbacks], and idle/resume paths disarm timers via [cancelWakeTimer].
+     */
     fun cancelFrame() {
         if (frameScheduled) {
             frameScheduled = false
             removeChoreographerFrame()
         }
-        mainHandler.removeCallbacks(wakeRunnable)
-        mainHandler.removeCallbacks(timerWakeRunnable)
         cancelA11yWake()
+    }
+
+    /** Called by Rust (UI thread) to cancel any pending delayed runtime wake timer. */
+    fun cancelWakeTimer() {
+        mainHandler.removeCallbacks(timerWakeRunnable)
     }
 
     /** Called by Rust (UI thread) when a runtime timer needs a wake after [delayMs] ms. */
