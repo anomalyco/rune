@@ -187,7 +187,7 @@ mod live {
             };
             let dot_cycles = crate::platform::macos::dot_cycle::DotCycleLayers::new(materials.present_flag());
             #[cfg(feature = "media")]
-            let video_layers = crate::platform::macos::video_layer::MacVideoLayers::new(materials.present_flag());
+            let video_layers = crate::platform::macos::video_layer::VideoLayers::new(materials.present_flag());
             let slot_wake = {
                 let handle = self.native_handle.clone();
                 crate::window::surface::MetalSlotWake::new(Arc::new(move |ticket| {

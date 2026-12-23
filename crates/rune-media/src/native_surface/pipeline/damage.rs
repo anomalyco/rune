@@ -26,7 +26,6 @@ pub(super) struct SurfaceGeomStamp {
     pub(super) color: ColorInfo,
     pub(super) hdr_peak_bits: u32,
     pub(super) punch: bool,
-    pub(super) skip: bool,
 }
 
 #[derive(Clone)]
@@ -60,7 +59,6 @@ impl TrackedSurfaceDraw {
         revision: u64,
         mirrored: bool,
         punch: bool,
-        skip: bool,
         image_rect: [f32; 4],
         exact: bool,
         viewport: (u32, u32),
@@ -105,7 +103,6 @@ impl TrackedSurfaceDraw {
                 color: f.color,
                 hdr_peak_bits: f.hdr_peak_nits.map_or(u32::MAX, f32::to_bits),
                 punch,
-                skip,
             },
             rect: d.rect,
             clip: d.clip,
@@ -325,9 +322,8 @@ impl SurfaceDamageTracker {
 
         let mode_changed = self.committed_mode.is_some_and(|m| m != mode)
             && (!self.committed.is_empty() || !self.latest.is_empty());
-        let any_punched_windows = cfg!(target_os = "windows")
-            && (self.latest.iter().any(|d| d.geom.punch)
-                || self.committed.iter().any(|d| d.geom.punch));
+        let any_punched = cfg!(target_os = "windows")
+            && self.latest.iter().chain(&self.committed).any(|d| d.geom.punch);
         let mut scope_forces_whole = false;
         if mode_changed {
             for p in &self.committed {
@@ -372,11 +368,9 @@ impl SurfaceDamageTracker {
                 || prev.in_plain_scope != curr.in_plain_scope
                 || prev.geom != curr.geom;
 
-            if !placement_changed
-                && (prev.revision == curr.revision
-                    || (prev.geom.punch && curr.geom.punch)
-                    || (prev.geom.skip && curr.geom.skip))
-            {
+            // A newer picture on the layer under a hole leaves the hole as it is.
+            let same_picture = prev.revision == curr.revision || (prev.geom.punch && curr.geom.punch);
+            if !placement_changed && same_picture {
                 continue;
             }
 
@@ -428,7 +422,7 @@ impl SurfaceDamageTracker {
             }
         }
 
-        self.force_whole = any_punched_windows || mode_changed || scope_forces_whole;
+        self.force_whole = any_punched || mode_changed || scope_forces_whole;
         self.changed_befores.sort_unstable();
         self.changed_befores.dedup();
 

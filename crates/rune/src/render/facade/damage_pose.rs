@@ -138,8 +138,6 @@ impl Renderer {
         core pub(crate) fn async_pipelines_pending(&self) -> bool;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         core_mut pub(crate) fn set_punched_surfaces(&mut self, keys: Vec<usize>);
-        #[cfg(target_os = "macos")]
-        core_mut pub(crate) fn set_skipped_surfaces(&mut self, keys: Vec<usize>);
         #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "media"))]
         core_mut pub(crate) fn surface_punch_ready(&mut self) -> bool;
         #[cfg(all(target_os = "windows", feature = "media"))]

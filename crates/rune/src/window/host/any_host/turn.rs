@@ -291,7 +291,7 @@ impl Host {
             w.request_redraw();
         }
         #[cfg(all(target_os = "macos", feature = "media"))]
-        if let Some(w) = &mut self.win && w.native.video_layers.opaque_due(crate::time::now()) {
+        if let Some(w) = &mut self.win && w.native.video_layers.wake(crate::time::now()) {
             w.request_redraw();
         }
         if let Some(w) = &mut self.win && let Some((retry, until)) = w.first_frame.deadline() && retry <= crate::time::now() {

@@ -44,34 +44,6 @@ pub(super) fn quiet_frame_unchanged_with(
     next_tick: Option<Instant>,
     origin: QuietOrigin,
 ) -> bool {
-    quiet_frame_unchanged_with_layered(
-        app,
-        presented,
-        config,
-        surface,
-        renderer_srgb,
-        looped,
-        animating,
-        next_tick,
-        origin,
-        |_| false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub(super) fn quiet_frame_unchanged_with_layered(
-    app: &dyn super::super::WindowApp,
-    presented: Option<&Presented>,
-    config: &wgpu::SurfaceConfiguration,
-    surface: PresentedSurface,
-    renderer_srgb: bool,
-    looped: bool,
-    animating: bool,
-    next_tick: Option<Instant>,
-    origin: QuietOrigin,
-    is_layered: impl Fn(usize) -> bool,
-) -> bool {
     let rt = app.rt();
     let origin_ok = match origin {
         QuietOrigin::Timer => true,
@@ -84,9 +56,7 @@ pub(super) fn quiet_frame_unchanged_with_layered(
         && !rt.paint.has_compositor_markers()
         && !rt.has_uncomposited_retained_frame()
         && renderer_srgb == rt.srgb_blend()
-        && presented.is_some_and(|p| {
-            p.unchanged_surface_with_layered(rt, config, surface, animating, next_tick, is_layered)
-        })
+        && presented.is_some_and(|p| p.unchanged_surface(rt, config, surface, animating, next_tick))
 }
 
 impl Host {
@@ -166,19 +136,12 @@ impl Host {
         let redraw_idle = w.redraw.get() == crate::window::surface::Redraw::Idle;
         let surface = presented_surface(w, self.corner_radius(w));
         #[cfg(target_os = "macos")]
-        let native_ok = {
-            #[cfg(feature = "media")]
-            let video_sync = w.native.video_layers.requires_sync();
-            #[cfg(not(feature = "media"))]
-            let video_sync = false;
-            !macos_native_blocking(
-                w.native.prime.presumes(),
-                w.native.materials.requires_sync()
-                    || w.native.native_views.requires_sync()
-                    || w.native.dot_cycles.requires_sync()
-                    || video_sync,
-            )
-        };
+        let native_ok = !macos_native_blocking(
+            w.native.prime.presumes(),
+            w.native.materials.requires_sync()
+                || w.native.native_views.requires_sync()
+                || w.native.dot_cycles.requires_sync(),
+        );
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let native_ok = !w.native.materials.native();
         #[cfg(not(any(
@@ -186,9 +149,9 @@ impl Host {
             all(target_os = "windows", feature = "windows-system-material")
         )))]
         let native_ok = true;
-        #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "media"))]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         let video_ok = !w.native.video_layers.needs_frame();
-        #[cfg(not(all(any(target_os = "windows", target_os = "macos"), feature = "media")))]
+        #[cfg(not(all(target_os = "windows", feature = "media")))]
         let video_ok = true;
         #[cfg(x11)]
         let resize_ok = !w.has_pending_surface_resize();
@@ -285,9 +248,9 @@ impl WindowFrame<'_> {
                 let resize_ok = !l.has_pending_surface_resize();
                 #[cfg(not(x11))]
                 let resize_ok = true;
-                #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "media"))]
+                #[cfg(all(target_os = "windows", feature = "media"))]
                 let video_ok = !l.native.video_layers.needs_frame();
-                #[cfg(not(all(any(target_os = "windows", target_os = "macos"), feature = "media")))]
+                #[cfg(not(all(target_os = "windows", feature = "media")))]
                 let video_ok = true;
                 l.surface_ok
                     && surface.swap != 0
@@ -306,15 +269,12 @@ impl WindowFrame<'_> {
     }
 
     /// Post-step unchanged check for `WindowFrame::is_unchanged`.
-    pub(super) fn quiet_is_unchanged(&mut self, info: &StepInfo) -> bool {
-        let Some((_, renderer)) = self.host.gpu.as_ref() else {
+    pub(super) fn quiet_is_unchanged(&self, info: &StepInfo) -> bool {
+        let (Some(l), Some((_, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref())
+        else {
             return false;
         };
-        let renderer_srgb = renderer.srgb_blend();
         let origin = self.state.quiet_origin.unwrap_or(QuietOrigin::Timer);
-        let Some(l) = self.host.win.as_ref() else {
-            return false;
-        };
         if !self.may_skip_native_present(l) {
             return false;
         }
@@ -331,20 +291,13 @@ impl WindowFrame<'_> {
             return false;
         }
         #[cfg(target_os = "macos")]
-        {
-            #[cfg(feature = "media")]
-            let video_sync = l.native.video_layers.requires_sync();
-            #[cfg(not(feature = "media"))]
-            let video_sync = false;
-            if macos_native_blocking(
-                self.state.shown.is_some(),
-                l.native.materials.requires_sync()
-                    || l.native.native_views.requires_sync()
-                    || l.native.dot_cycles.requires_sync()
-                    || video_sync,
-            ) {
-                return false;
-            }
+        if macos_native_blocking(
+            self.state.shown.is_some(),
+            l.native.materials.requires_sync()
+                || l.native.native_views.requires_sync()
+                || l.native.dot_cycles.requires_sync(),
+        ) {
+            return false;
         }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         if l.native.materials.native() {
@@ -364,37 +317,17 @@ impl WindowFrame<'_> {
         {
             return false;
         }
-        let unchanged = quiet_frame_unchanged_with_layered(
+        quiet_frame_unchanged_with(
             &*self.host.app,
             l.presented.as_ref(),
             &l.config,
             surface,
-            renderer_srgb,
+            renderer.srgb_blend(),
             self.state.looped.is_some(),
             info.animating,
             next_tick,
             origin,
-            |key| {
-                #[cfg(all(target_os = "macos", feature = "media"))]
-                {
-                    l.native.video_layers.is_layered(key)
-                }
-                #[cfg(not(all(target_os = "macos", feature = "media")))]
-                {
-                    let _ = key;
-                    false
-                }
-            },
-        );
-        if !unchanged {
-            return false;
-        }
-        #[cfg(all(target_os = "macos", feature = "media"))]
-        {
-            return self.try_macos_video_fast_update();
-        }
-        #[cfg(not(all(target_os = "macos", feature = "media")))]
-        true
+        )
     }
 
     /// After a `Gate::QuietTimer` frame detects a change and finishes `acquire()`, latches any

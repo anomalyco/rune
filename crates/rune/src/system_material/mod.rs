@@ -543,7 +543,7 @@ impl PresentFlag {
         self.write()
     }
 
-    /// Core Animation video layers synced with the drawable switched on or off.
+    /// A picture goes on or off its own layer with this frame. The value to write, when it changed.
     pub(crate) fn video_layers(&mut self, on: bool) -> Option<bool> {
         self.video_layers = on;
         self.write()

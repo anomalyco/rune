@@ -361,22 +361,13 @@ impl WindowFrame<'_> {
             surface.swap,
             self.state.pose_plan.is_none(),
         );
-        #[cfg(all(target_os = "macos", feature = "media"))]
-        let (surfaces_advanced, layered_advanced) = Presented::surface_revisions_advanced_split(
+        #[cfg(feature = "media")]
+        let surfaces_advanced = Presented::surface_revisions_advanced(
             self.host.app.rt(),
             &self.state.pre_prepare_surface_revs,
-            |key| l.native.video_layers.is_layered(key),
-        );
-        #[cfg(all(not(target_os = "macos"), feature = "media"))]
-        let (surfaces_advanced, layered_advanced) = (
-            Presented::surface_revisions_advanced(
-                self.host.app.rt(),
-                &self.state.pre_prepare_surface_revs,
-            ),
-            false,
         );
         #[cfg(not(feature = "media"))]
-        let (surfaces_advanced, layered_advanced) = (false, false);
+        let surfaces_advanced = false;
         self.host.idle = Presented::settle_with_policy(
             &mut l.presented,
             self.host.app.rt(),
@@ -385,13 +376,17 @@ impl WindowFrame<'_> {
             info.animating
                 || window_moving
                 || self.host.app.rt().retained_present_animating()
-                || surfaces_advanced
-                || layered_advanced,
+                || surfaces_advanced,
             next_tick,
             rests && !surfaces_advanced,
             self.host.app.compositor_draws_own(),
             record_moving,
         );
+        #[cfg(all(target_os = "macos", feature = "media"))]
+        if let Some(presented) = &mut l.presented {
+            let layers = &l.native.video_layers;
+            presented.leave_to_layers(self.host.app.rt(), |key| layers.shows(key));
+        }
         if !self.state.hidden {
             let _ = rest::step(
                 &mut self.host.rest,
@@ -403,22 +398,11 @@ impl WindowFrame<'_> {
         }
         #[cfg(target_os = "macos")]
         self.settle_launch_drawables(now);
-        #[cfg(all(target_os = "macos", feature = "media"))]
-        let is_tracing = self.host.is_tracing();
         let Some(l) = self.host.win.as_mut() else {
             return;
         };
-        #[cfg(all(target_os = "macos", feature = "media"))]
-        let drawn_surface_playing = {
-            l.native
-                .video_layers
-                .note_drawn_surfaces(&self.host.app.rt().surfaces, is_tracing, now);
-            l.native.video_layers.drawn_surface_playing(now)
-        };
-        #[cfg(all(target_os = "macos", not(feature = "media")))]
-        let drawn_surface_playing = false;
         #[cfg(target_os = "macos")]
-        let gesture_active = self.host.app.rt().wheel_gesture_active() || drawn_surface_playing;
+        let gesture_active = self.host.app.rt().wheel_gesture_active();
         #[cfg(not(target_os = "macos"))]
         let gesture_active = false;
         if !self.state.hidden && (!self.host.idle || gesture_active || trace_frames) {

@@ -26,10 +26,6 @@ impl FrameHost for WindowFrame<'_> {
                 let native = &mut w.native;
                 native.video_layers.release(native.mode.handover());
             }
-            #[cfg(all(target_os = "macos", feature = "media"))]
-            if let Some(w) = self.host.win.as_mut() {
-                w.native.video_layers.clear();
-            }
             self.state.frame_scope.end();
             self.host.covered_frame();
             return Gate::Skip;
@@ -91,17 +87,13 @@ impl FrameHost for WindowFrame<'_> {
             );
         }
         #[cfg(all(target_os = "macos", feature = "media"))]
-        if let Some(premultiplied) = self
-            .host
-            .win
-            .as_mut()
-            .and_then(|w| w.native.video_layers.take_alpha())
-            && let Err(error) = self.host.rebind_alpha_macos(premultiplied)
+        if let Some(blended) = self.host.win.as_mut().and_then(|w| w.native.video_layers.take_alpha())
+            && let Err(error) = self.host.rebind_alpha_macos(blended)
         {
             if let Some(w) = self.host.win.as_mut() {
-                w.native.video_layers.alpha_failed(premultiplied);
+                w.native.video_layers.alpha_refused();
             }
-            let msg = format!("the window's Metal layer couldn't change its alpha for a video layer: {error}");
+            let msg = format!("the window draws its pictures itself, its Metal layer couldn't change its alpha: {error}");
             eprintln!("rune: {msg}");
             rune_core::diagnostic::emit(
                 rune_core::diagnostic::DiagnosticSubsystem::Surface,
@@ -155,8 +147,14 @@ impl FrameHost for WindowFrame<'_> {
         }
         // Only a timer woke the resting window, so its frame may draw what's on screen. It
         // decides that before starting the display link, which would draw it at once anyway.
+        // So it is for a new picture on a layer: a link that starts for each and stops again
+        // would show it a tick late, and miss the ones between.
         #[cfg(target_os = "macos")]
-        let deferred = l.timer_frame.quiet()
+        let quiet = l.timer_frame.quiet();
+        #[cfg(all(target_os = "macos", feature = "media"))]
+        let quiet = quiet || l.native.video_layers.any();
+        #[cfg(target_os = "macos")]
+        let deferred = quiet
             && !hidden
             && !self.resizing
             && !l.native.prime.presumes()
@@ -197,6 +195,12 @@ impl FrameHost for WindowFrame<'_> {
                     )
                 };
                 let Some(target) = opp.target() else {
+                    // The window waits for its next refresh. A picture on a layer doesn't have to,
+                    // unless what is around it changes with it.
+                    #[cfg(feature = "media")]
+                    if !self.host.app.rt().needs_commit() {
+                        self.swap_layered_pictures();
+                    }
                     return Gate::Skip;
                 };
                 (target, opp.urgent_admitted())
@@ -285,19 +289,12 @@ impl FrameHost for WindowFrame<'_> {
                 .set_loop_why_if_none("an app wake on its way");
         }
         #[cfg(target_os = "macos")]
-        let native_blocking = {
-            #[cfg(feature = "media")]
-            let video_sync = l.native.video_layers.requires_sync();
-            #[cfg(not(feature = "media"))]
-            let video_sync = false;
-            macos_native_blocking(
-                self.state.shown.is_some(),
-                l.native.materials.requires_sync()
-                    || l.native.native_views.requires_sync()
-                    || l.native.dot_cycles.requires_sync()
-                    || video_sync,
-            )
-        };
+        let native_blocking = macos_native_blocking(
+            self.state.shown.is_some(),
+            l.native.materials.requires_sync()
+                || l.native.native_views.requires_sync()
+                || l.native.dot_cycles.requires_sync(),
+        );
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let native_blocking = l.native.materials.native();
         #[cfg(not(any(

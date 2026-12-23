@@ -149,17 +149,11 @@ impl Host {
                 &mut w.native.pacing,
                 &w.window,
             );
+            // Seen again, the window must not start with a picture from before it was covered.
             #[cfg(feature = "media")]
-            if matches!(event, WindowEvent::Occluded(true)) {
-                if w.native.video_layers.has_host_layer() {
-                    w.native.video_layers.clear();
-                    crate::window::Presented::invalidate(&mut w.presented);
-                }
-            } else if matches!(
-                event,
-                WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
-            ) {
-                w.native.video_layers.invalidate_display();
+            if matches!(event, WindowEvent::Occluded(true)) && w.native.video_layers.any() {
+                w.native.video_layers.clear();
+                crate::window::Presented::invalidate(&mut w.presented);
             }
         }
         if matches!(&event, WindowEvent::ScaleFactorChanged { .. }) {

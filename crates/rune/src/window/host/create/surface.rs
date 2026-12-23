@@ -362,44 +362,6 @@ impl Host {
     /// own layer shows under the UI, `video_layer`) or opaque (none does): a new surface on the
     /// same visual, committed once its first frame has presented (`SurfaceMode::rebind`), as for
     /// a lost device. Premultiplied costs DWM a blend of every region the UI presents, so it lasts
-    /// Switches the macOS `CAMetalLayer` between `PostMultiplied` (non-opaque, exposing punched
-    /// `CALayer` video layers underneath) and `Opaque` in place without recreating the surface.
-    #[cfg(all(target_os = "macos", feature = "media"))]
-    pub(in crate::window) fn rebind_alpha_macos(&mut self, premultiplied: bool) -> Result<bool, String> {
-        let Some((gpu, _)) = self.gpu.as_ref() else { return Ok(false) };
-        let Some(w) = self.win.as_mut() else { return Ok(false) };
-        if self.options.transparent {
-            return Ok(false);
-        }
-        let Some(surface) = w.surface.as_ref() else { return Ok(false) };
-        let alpha = if premultiplied {
-            wgpu::CompositeAlphaMode::PostMultiplied
-        } else {
-            wgpu::CompositeAlphaMode::Opaque
-        };
-        if w.config.alpha_mode == alpha {
-            return Ok(false);
-        }
-        if premultiplied
-            && !surface
-                .get_capabilities(&gpu.adapter)
-                .alpha_modes
-                .contains(&alpha)
-        {
-            return Err("this Metal surface cannot composite non-opaque layers".into());
-        }
-        let mut config = w.config.clone();
-        config.alpha_mode = alpha;
-        crate::window::surface::configure_checked(surface, gpu, &config).map_err(|e| e.message)?;
-        self.meter.configured();
-        w.config = config;
-        w.surface_ok = true;
-        w.bump_swap_generation();
-        w.presented = None;
-        w.damage.reset();
-        Ok(true)
-    }
-
     /// only while a layer shows. Ok(false) when there's nothing to do.
     #[cfg(all(target_os = "windows", feature = "media"))]
     #[allow(unsafe_code)]
@@ -443,6 +405,48 @@ impl Host {
         w.native.slot.reset();
         w.native.mode.rebind();
         Ok(true)
+    }
+
+    /// What this window's next frame is like for the pictures in it (`platform::macos::video_layer`).
+    #[cfg(all(target_os = "macos", feature = "media"))]
+    pub(in crate::window::host) fn layered_frame(&self, live_resize: bool, punch_ready: bool) -> crate::platform::macos::video_layer::Frame {
+        let rt = self.app.rt();
+        let config = self.win.as_ref().map(|w| &w.config);
+        let captured = rt.has_pending_frame_captures() || rt.has_pending_subtree_captures();
+        crate::platform::macos::video_layer::Frame {
+            scale: rt.window_scale(),
+            blended: config.is_some_and(|c| c.alpha_mode == wgpu::CompositeAlphaMode::PostMultiplied),
+            punch_ready,
+            plain: !self.options.transparent
+                && self.macos_window.color_space == crate::MacColorSpace::Srgb
+                && !config.is_some_and(crate::window::is_wide_color_config)
+                && !live_resize
+                && !captured,
+        }
+    }
+
+    /// Composites the Metal layer over what is under it, for the holes pictures on layers show
+    /// through (`platform::macos::video_layer`), or makes it opaque again.
+    #[cfg(all(target_os = "macos", feature = "media"))]
+    pub(in crate::window) fn rebind_alpha_macos(&mut self, blended: bool) -> Result<(), String> {
+        let (Some((gpu, _)), Some(w)) = (self.gpu.as_ref(), self.win.as_mut()) else { return Ok(()) };
+        let Some(surface) = w.surface.as_ref() else { return Ok(()) };
+        let alpha = if blended { wgpu::CompositeAlphaMode::PostMultiplied } else { wgpu::CompositeAlphaMode::Opaque };
+        if w.config.alpha_mode == alpha {
+            return Ok(());
+        }
+        if !surface.get_capabilities(&gpu.adapter).alpha_modes.contains(&alpha) {
+            return Err("this adapter can't composite a Metal layer that isn't opaque".into());
+        }
+        let config = wgpu::SurfaceConfiguration { alpha_mode: alpha, ..w.config.clone() };
+        crate::window::surface::configure_checked(surface, gpu, &config).map_err(|e| e.message)?;
+        self.meter.configured();
+        w.config = config;
+        w.surface_ok = true;
+        w.bump_swap_generation();
+        w.presented = None;
+        w.damage.reset();
+        Ok(())
     }
 
     /// Replaces the window's surface and device when either can't draw a frame: a device that is

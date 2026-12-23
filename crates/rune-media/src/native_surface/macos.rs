@@ -11,16 +11,15 @@ pub use objc2_io_surface::IOSurfaceRef;
 use super::*;
 use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFString, CFType};
 use objc2_core_video::*;
-use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage};
+use objc2_metal::{MTLPixelFormat, MTLTextureType};
 use std::ptr::{NonNull, null_mut};
 
-/// FourCC for 8-bit packed RGBA (`'RGBA'`, `0x52474241`), which CoreVideo rejects in
-/// `CVPixelBufferCreateWithIOSurface` (`-6680`) but Metal and QuartzCore import zero-copy.
-const IOSURFACE_FORMAT_RGBA: u32 = u32::from_be_bytes(*b"RGBA");
+mod rgba;
 
 #[derive(Clone)]
 enum Buffer {
     CoreVideo(CFRetained<CVPixelBuffer>),
+    /// `rgba::RGBA` alone.
     IoSurface(CFRetained<IOSurfaceRef>),
 }
 
@@ -55,15 +54,6 @@ unsafe impl Sync for PixelBuffer {}
 impl PixelBuffer {
     fn from_retained(buffer: CFRetained<CVPixelBuffer>) -> Self {
         Self { buffer: Buffer::CoreVideo(buffer), fence: None, color: None, hdr_peak_nits: None, release: None }
-    }
-    fn from_retained_iosurface(surface: CFRetained<IOSurfaceRef>, color: ColorInfo) -> Self {
-        Self {
-            buffer: Buffer::IoSurface(surface),
-            fence: None,
-            color: Some(color),
-            hdr_peak_nits: None,
-            release: None,
-        }
     }
     /// Safe zero-copy constructor taking ownership of an IOSurface-backed `CVPixelBuffer` (for
     /// example from VideoToolbox or GStreamer `vtdec`/`applemedia`).
@@ -107,10 +97,10 @@ impl PixelBuffer {
     /// [`ProducerFence`] is attached, and `surface` must not be overwritten until
     /// [`Self::on_release`] fires.
     pub fn from_io_surface(surface: &IOSurfaceRef, color: ColorInfo) -> Result<Self, String> {
-        if surface.pixel_format() == IOSURFACE_FORMAT_RGBA {
+        if surface.pixel_format() == rgba::RGBA {
             // SAFETY: `surface` is a live `&IOSurfaceRef`; `retain` increments its CF retain count.
-            let retained = unsafe { CFRetained::retain(NonNull::from(surface)) };
-            let buffer = Self::from_retained_iosurface(retained, color);
+            let surface = unsafe { CFRetained::retain(NonNull::from(surface)) };
+            let buffer = Self { buffer: Buffer::IoSurface(surface), fence: None, color: Some(color), hdr_peak_nits: None, release: None };
             buffer.info()?;
             return Ok(buffer);
         }
@@ -128,63 +118,6 @@ impl PixelBuffer {
         buffer.set_color(color);
         buffer.info()?;
         Ok(buffer)
-    }
-    /// Retained backing `IOSurfaceRef` for zero-copy Metal or Core Animation composition.
-    pub fn io_surface(&self) -> Option<CFRetained<IOSurfaceRef>> {
-        match &self.buffer {
-            Buffer::IoSurface(s) => Some(s.clone()),
-            Buffer::CoreVideo(cv) => CVPixelBufferGetIOSurface(Some(cv)),
-        }
-    }
-    /// Whether this buffer is backed by an `IOSurface`.
-    #[doc(hidden)]
-    pub fn has_io_surface(&self) -> bool {
-        self.io_surface().is_some()
-    }
-    /// Raw `IOSurfaceRef` pointer valid while this `PixelBuffer` is kept alive.
-    #[doc(hidden)]
-    pub fn io_surface_ptr(&self) -> Option<*const std::ffi::c_void> {
-        let s = self.io_surface()?;
-        Some(CFRetained::as_ptr(&s).as_ptr().cast())
-    }
-    /// Whether WindowServer / Core Animation still holds a read reference to the backing `IOSurface`.
-    #[doc(hidden)]
-    pub fn io_surface_is_in_use(&self) -> bool {
-        self.io_surface().is_some_and(|s| s.is_in_use())
-    }
-    /// Tags the backing `IOSurface` with `kCGColorSpaceSRGB` so Core Animation matches `CAMetalLayer`.
-    #[doc(hidden)]
-    /// Returns the kernel `IOSurfaceID` backing this buffer, if any.
-    pub fn io_surface_id(&self) -> Option<u32> {
-        #[link(name = "IOSurface", kind = "framework")]
-        unsafe extern "C" {
-            fn IOSurfaceGetID(buffer: &IOSurfaceRef) -> u32;
-        }
-        let s = self.io_surface()?;
-        // SAFETY: `s` is a live retained `IOSurfaceRef`.
-        Some(unsafe { IOSurfaceGetID(&s) })
-    }
-
-    pub fn tag_io_surface_srgb(&self) {
-        #[link(name = "IOSurface", kind = "framework")]
-        unsafe extern "C" {
-            static kIOSurfaceColorSpace: &'static objc2_core_foundation::CFString;
-            fn IOSurfaceSetValue(
-                buffer: &IOSurfaceRef,
-                key: &objc2_core_foundation::CFString,
-                value: &objc2_core_foundation::CFType,
-            );
-        }
-        #[link(name = "CoreGraphics", kind = "framework")]
-        unsafe extern "C" {
-            static kCGColorSpaceSRGB: &'static objc2_core_foundation::CFString;
-        }
-        if let Some(s) = self.io_surface() {
-            // SAFETY: `s` is a live retained `IOSurfaceRef`; keys/values are static CF constants.
-            unsafe {
-                IOSurfaceSetValue(&s, kIOSurfaceColorSpace, kCGColorSpaceSRGB.as_ref());
-            }
-        }
     }
     /// Retain a borrowed CVPixelBufferRef (does not consume the caller's retain).
     ///
@@ -358,21 +291,15 @@ impl PixelBuffer {
     }
     #[allow(non_upper_case_globals)] // CoreVideo's public fourcc names.
     pub(crate) fn info(&self) -> Result<([u32; 2], Format, ColorInfo), String> {
-        if let Buffer::IoSurface(s) = &self.buffer {
-            if s.pixel_format() != IOSURFACE_FORMAT_RGBA {
-                return Err(format!(
-                    "unsupported direct IOSurface format {:#x}; expected RGBA",
-                    s.pixel_format()
-                ));
+        let b = match &self.buffer {
+            Buffer::CoreVideo(b) => b,
+            Buffer::IoSurface(s) => {
+                let size = [s.width(), s.height()];
+                if size.iter().any(|v| !(1..=16384).contains(v)) {
+                    return Err("invalid video dimensions".into());
+                }
+                return Ok((size.map(|v| v as u32), Format::Bgra, self.color.unwrap_or_default()));
             }
-            let size = [s.width() as u32, s.height() as u32];
-            if size.contains(&0) || size.iter().any(|v| *v > 16384) {
-                return Err("invalid video dimensions".into());
-            }
-            return Ok((size, Format::Bgra, self.color.unwrap_or_default()));
-        }
-        let Buffer::CoreVideo(b) = &self.buffer else {
-            unreachable!();
         };
         let format = match CVPixelBufferGetPixelFormatType(b) {
             kCVPixelFormatType_32BGRA => Format::Bgra,
@@ -727,82 +654,22 @@ impl Importer {
                 fence::WaitStrategy::GpuWait => {}
             }
         }
-        if let Buffer::IoSurface(iosurface) = &buffer.buffer {
-            let wrap_raw = |metal: &objc2::runtime::ProtocolObject<dyn MTLDevice>| -> Result<wgpu::Texture, String> {
-                // SAFETY: `size` is validated 1..=16384 in `PixelBuffer::info`.
-                let descriptor = unsafe {
-                    MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                        MTLPixelFormat::RGBA8Unorm,
-                        size[0] as usize,
-                        size[1] as usize,
-                        false,
-                    )
-                };
-                descriptor.setUsage(MTLTextureUsage::ShaderRead);
-                let texture = metal
-                    .newTextureWithDescriptor_iosurface_plane(&descriptor, iosurface, 0)
-                    .ok_or("Metal could not wrap IOSurface as RGBA8Unorm texture")?;
-                let owner = PlaneOwner {
-                    texture: None,
-                    cache: None,
-                    _buffer: buffer.clone(),
-                    #[cfg(test)]
-                    live_planes: self.live_planes.clone(),
-                };
-                #[cfg(test)]
-                self.live_planes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let desc = pipeline::descriptor(size[0], size[1], wgpu::TextureFormat::Rgba8Unorm);
-                #[cfg(feature = "metal-backend")]
-                if self.native {
-                    return Ok(rune_gpu::metal::texture_from_raw(texture, &desc, std::sync::Arc::new(owner)));
-                }
-                // SAFETY: `texture` was created on this Metal device over `iosurface` matching `desc`,
-                // and `owner` keeps `PixelBuffer` (and its `IOSurfaceRef` + `on_release`) alive until dropped.
-                let hal = unsafe {
-                    wgpu::hal::metal::Device::texture_from_raw(
-                        texture,
-                        wgpu::TextureFormat::Rgba8Unorm,
-                        MTLTextureType::Type2D,
-                        1,
-                        1,
-                        wgpu::hal::CopyExtent { width: size[0], height: size[1], depth: 1 },
-                        Some(Box::new(move || drop(owner))),
-                    )
-                };
-                // SAFETY: the raw texture comes from this device and exactly matches `desc`.
-                Ok(unsafe {
-                    self.device.create_texture_from_hal::<wgpu::hal::api::Metal>(hal, &desc, wgpu::TextureUses::RESOURCE)
-                })
-            };
-            let tex = if self.native {
-                #[cfg(feature = "metal-backend")]
-                {
-                    let metal = rune_gpu::metal::raw_device(&self.device)
-                        .ok_or("NativeSurface needs a native Metal device")?;
-                    wrap_raw(metal)?
-                }
-                #[cfg(not(feature = "metal-backend"))]
-                return Err("NativeSurface needs Metal backend".into());
-            } else {
-                // SAFETY: borrows the underlying `MTLDevice` without mutating HAL state.
-                let metal = unsafe { self.device.as_hal::<wgpu::hal::api::Metal>() }
-                    .ok_or("NativeSurface needs a Metal device")?;
-                wrap_raw(metal.raw_device())?
-            };
-            return Ok(fence::ImportStep::Ready([tex.clone(), tex]));
-        }
-        let Buffer::CoreVideo(cv_buf) = &buffer.buffer else {
-            unreachable!();
+        let cv = match &buffer.buffer {
+            Buffer::CoreVideo(cv) => cv,
+            Buffer::IoSurface(s) => {
+                let texture = self.import_rgba(buffer, s, size)?;
+                return Ok(fence::ImportStep::Ready([texture.clone(), texture]));
+            }
         };
         let plane = |index: usize, width: u32, height: u32, metal_format, format| -> Result<wgpu::Texture, String> {
             let mut raw = null_mut();
             check(
-                // SAFETY: `self.cache` and `cv_buf` are live, `width`/`height`/`index` match `buffer.info()`, and `raw` is a valid out-pointer.
+                // SAFETY: `self.cache` and `cv` are live, `width`/`height`/`index` match `buffer.info()`, and `raw` is a valid out-pointer.
                 unsafe {
                     CVMetalTextureCache::create_texture_from_image(
                         None,
                         &self.cache,
-                        cv_buf,
+                        cv,
                         None,
                         metal_format,
                         width as usize,

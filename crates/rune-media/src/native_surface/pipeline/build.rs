@@ -109,10 +109,10 @@ impl SurfaceRenderer {
                     .collect();
                 sender.send((primary, extra)).ok();
                 done();
-                // A clip's layer (Windows / macOS) needs the punch; it compiles once the pictures can show.
-                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                // A clip's layer (Windows) needs the punch; it compiles once the pictures can show.
+                #[cfg(target_os = "windows")]
                 punch_sender.send(Self::pipeline_with(&device_for, &layout_for, format, PUNCH)).ok();
-                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                #[cfg(not(target_os = "windows"))]
                 drop(punch_sender);
             });
             let ok = spawned.is_ok();
@@ -165,7 +165,7 @@ impl SurfaceRenderer {
                 }
             };
             let mut renderer = Self::with_pipeline(device, building.format, building.layout.clone(), pipeline, extra);
-            if worker_live {
+            if worker_live && cfg!(target_os = "windows") {
                 // The punch arrives on this later.
                 renderer.punch_building = crate::lock::lock(&building.punch).take();
             }
@@ -239,11 +239,8 @@ impl SurfaceRenderer {
             importer: SurfaceImporter::new(device),
             draws: Vec::new(),
             punched: Vec::new(),
-            #[cfg(target_os = "macos")]
-            skipped: Vec::new(),
             punch: None,
-            #[cfg(target_os = "macos")]
-            punch_dummy: None,
+            stand_in: None,
             #[cfg(not(target_arch = "wasm32"))]
             punch_building: None,
             srgb_blend: matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm),
@@ -383,14 +380,6 @@ impl SurfaceRenderer {
     /// once the punch pipeline has compiled (`punch_ready`).
     pub fn set_punched(&mut self, keys: Vec<usize>) {
         self.punched = keys;
-    }
-
-    #[cfg(target_os = "macos")]
-    #[doc(hidden)]
-    /// Skips drawing these surfaces into `CAMetalLayer` because an unobstructed opaque `CALayer`
-    /// sits directly above `CAMetalLayer`, keeping `CAMetalLayer` opaque.
-    pub fn set_skipped(&mut self, keys: Vec<usize>) {
-        self.skipped = keys;
     }
 
     /// The punch pipeline has compiled. A renderer made without `build` starts compiling it here,

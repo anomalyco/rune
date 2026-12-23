@@ -599,6 +599,24 @@ impl NativeSurface {
         s.latest.clone().map(|f| (f, s.mirrored, s.revision))
     }
 
+    /// The latest frame, if it is a finished, upright 8-bit sRGB `IOSurface`: its revision, its buffer and
+    /// its size. What Core Animation can show as Rune would paint it.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    pub fn plain_io_surface(&self) -> Option<(u64, macos::PixelBuffer, [u32; 2])> {
+        let s = self.state();
+        let frame = s.latest.as_ref()?;
+        let Source::PixelBuffer(buffer) = &frame.source else { return None };
+        let plain = !s.mirrored
+            && frame.orient == Orient::UP
+            && frame.format == Format::Bgra
+            && frame.color.transfer == Transfer::Srgb
+            && frame.color.gamut == ColorGamut::Srgb
+            && !buffer.is_fenced()
+            && buffer.io_surface().is_some();
+        plain.then(|| (s.revision, buffer.clone(), frame.size))
+    }
+
     #[cfg_attr(
         all(
             target_arch = "wasm32",
@@ -607,20 +625,6 @@ impl NativeSurface {
         ),
         allow(dead_code)
     )]
-    /// Current macOS `PixelBuffer` frame metadata for zero-redraw Core Animation layer offload.
-    #[cfg(target_os = "macos")]
-    #[doc(hidden)]
-    pub fn macos_layer_frame(
-        &self,
-    ) -> Option<(u64, macos::PixelBuffer, [u32; 2], ColorInfo, Orient, bool)> {
-        let s = self.state();
-        let frame = s.latest.as_ref()?;
-        let Source::PixelBuffer(pb) = &frame.source else {
-            return None;
-        };
-        Some((frame.id, pb.clone(), frame.size, frame.color, frame.orient, s.mirrored))
-    }
-
     pub(crate) fn latest_draw_snapshot(
         &self,
     ) -> Option<(Arc<Frame>, bool, u64, Option<ByteFrameDelta>)> {

@@ -45,17 +45,17 @@ pub struct SurfaceStamp {
 }
 
 impl SurfaceStamp {
-    /// Whether `self` and `other` have identical placement, clipping, opacity and painter anchor,
-    /// ignoring the pushed frame `revision` (used when a hardware-layered video updates its
-    /// backing surface directly without redrawing the window).
-    #[inline]
-    pub fn same_ignoring_revision(&self, other: &Self) -> bool {
-        Self { revision: 0, ..*self } == Self { revision: 0, ..*other }
+    /// No surface's revision.
+    const ON_LAYER: u64 = u64::MAX;
+
+    /// The stamp of a picture on a layer of its own: a newer frame leaves the window as it is.
+    pub fn on_layer(self) -> Self {
+        Self { revision: Self::ON_LAYER, ..self }
     }
 
-    #[inline]
-    pub fn with_revision(self, revision: u64) -> Self {
-        Self { revision, ..self }
+    /// Whether the window would look the same with `now` in place of this draw.
+    pub fn stands_for(&self, now: Self) -> bool {
+        *self == if self.revision == Self::ON_LAYER { now.on_layer() } else { now }
     }
 }
 

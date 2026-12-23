@@ -166,6 +166,29 @@ fn write_uniform(
     }
 }
 
+/// One white pixel for the hole a picture on a layer of its own shows through (macOS): the hole
+/// takes the picture's place, and importing the picture too would keep its frame from its producer.
+fn stand_in(device: &wgpu::Device, queue: &wgpu::Queue) -> Arc<super::Imported> {
+    let descriptor = wgpu::TextureDescriptor {
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        ..super::descriptor(1, 1, wgpu::TextureFormat::Rgba8Unorm)
+    };
+    let texture = device.create_texture(&descriptor);
+    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: None };
+    queue.write_texture(texture.as_image_copy(), &[255; 4], layout, texture.size());
+    let (format, color) = (Format::Bgra, ColorInfo::default());
+    let white = Source::Bytes(ByteFrame::new(1, 1, format, color, [vec![255; 4], Vec::new()]));
+    let cpu = crate::frame::FrameStorageKind::Cpu;
+    Arc::new(super::Imported {
+        frame: Arc::new(Frame::from_source(0, white, [1, 1], format, color, None, Orient::UP, cpu)),
+        textures: [texture.clone(), texture],
+        reusable: false,
+        _lease: None,
+        #[cfg(target_arch = "wasm32")]
+        owned: None,
+    })
+}
+
 impl SurfaceRenderer {
     pub fn prepare(
         &mut self,
@@ -213,106 +236,27 @@ impl SurfaceRenderer {
                 continue;
             }
             let key = d.surface.key();
-            let punch_now = self.punch.is_some() && self.punched.contains(&key);
-            #[cfg(target_os = "macos")]
-            let skip_now = !punch_now && self.skipped.contains(&key);
-            #[cfg(not(target_os = "macos"))]
-            let skip_now = false;
-            #[cfg(target_os = "macos")]
-            let (imported, imported_revision, retired_tex) = if punch_now || skip_now {
+            let punched = self.punch.is_some() && self.punched.contains(&key);
+            // On Windows the clip's frame is the decoder's either way.
+            let hole = (punched && cfg!(target_os = "macos")).then(|| frame.meta.display.display_size());
+            let imported = if hole.is_some() {
                 self.importer.remove_for_draw(key);
-                if let Some(ex) = self.staging.as_deref_mut() {
-                    ex.byte_rings.remove(key);
-                }
-                let dummy = self.punch_dummy.get_or_insert_with(|| {
-                    let desc = wgpu::TextureDescriptor {
-                        label: Some("video punch dummy"),
-                        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                        view_formats: &[],
-                    };
-                    let tex = device.create_texture(&desc);
-                    queue.write_texture(
-                        tex.as_image_copy(),
-                        &[255u8, 255, 255, 255],
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(4),
-                            rows_per_image: Some(1),
-                        },
-                        desc.size,
-                    );
-                    let dummy_frame = Arc::new(Frame {
-                        id: 0,
-                        source: Source::Bytes(ByteFrame::new(
-                            1,
-                            1,
-                            Format::Bgra,
-                            ColorInfo::default(),
-                            [vec![255, 255, 255, 255], Vec::new()],
-                        )),
-                        size: [1, 1],
-                        format: Format::Bgra,
-                        color: ColorInfo::default(),
-                        hdr_peak_nits: None,
-                        orient: Orient::UP,
-                        meta: crate::frame::FrameMeta::for_source(
-                            [1, 1],
-                            Format::Bgra,
-                            Orient::UP,
-                            crate::frame::FrameStorageKind::Cpu,
-                        ),
-                        release: None,
-                    });
-                    Arc::new(super::Imported {
-                        frame: dummy_frame,
-                        textures: [tex.clone(), tex],
-                        reusable: true,
-                        _lease: None,
-                    })
-                });
-                (Arc::clone(dummy), revision, None)
+                let imported = self.stand_in.get_or_insert_with(|| stand_in(device, queue));
+                Ok(Some((Arc::clone(imported), revision, None)))
             } else {
-                let imported = {
-                    let ex = self.staging.as_deref_mut().expect("initialized");
-                    self.importer.import_for_draw_with_pool(
-                        queue,
-                        ex.staging.as_ref(),
-                        &mut ex.byte_rings,
-                        &d.surface,
-                        frame,
-                        revision,
-                        byte_delta.as_ref(),
-                    )
-                };
-                let Ok(Some(tuple)) = imported else {
-                    continue;
-                };
-                tuple
+                let ex = self.staging.as_deref_mut().expect("initialized");
+                self.importer.import_for_draw_with_pool(
+                    queue,
+                    ex.staging.as_ref(),
+                    &mut ex.byte_rings,
+                    &d.surface,
+                    frame,
+                    revision,
+                    byte_delta.as_ref(),
+                )
             };
-            #[cfg(not(target_os = "macos"))]
-            let (imported, imported_revision, retired_tex) = {
-                let _ = punch_now;
-                let imported = {
-                    let ex = self.staging.as_deref_mut().expect("initialized");
-                    self.importer.import_for_draw_with_pool(
-                        queue,
-                        ex.staging.as_ref(),
-                        &mut ex.byte_rings,
-                        &d.surface,
-                        frame,
-                        revision,
-                        byte_delta.as_ref(),
-                    )
-                };
-                let Ok(Some(tuple)) = imported else {
-                    continue;
-                };
-                tuple
+            let Ok(Some((imported, imported_revision, retired_tex))) = imported else {
+                continue;
             };
             if let Some(retired) = &retired_tex {
                 for p in &mut self.draws {
@@ -321,7 +265,7 @@ impl SurfaceRenderer {
             }
             let f = &imported.frame;
             let display = f.meta.display;
-            let upright = display.display_size();
+            let upright = hole.unwrap_or_else(|| display.display_size());
             let crop = display.crop();
             let image = super::super::place::image_rect(d.rect, upright, d.fit, d.place);
             let filter = d.filter;
@@ -467,7 +411,6 @@ impl SurfaceRenderer {
                     filter,
                     binds: std::collections::VecDeque::new(),
                     punch: false,
-                    skip: false,
                     isolated: std::sync::atomic::AtomicBool::new(false),
                 };
                 if count < self.draws.len() {
@@ -477,9 +420,7 @@ impl SurfaceRenderer {
                 }
             }
             let p = &mut self.draws[count];
-            let punch = self.punch.is_some() && self.punched.contains(&key);
-            p.punch = punch;
-            p.skip = skip_now;
+            p.punch = punched;
             *p.isolated.get_mut() = false;
             let effective_delta = (imported_revision == revision)
                 .then_some(byte_delta)
@@ -491,8 +432,7 @@ impl SurfaceRenderer {
                 &p.imported.frame,
                 imported_revision,
                 mirrored,
-                punch,
-                skip_now,
+                punched,
                 image,
                 exact,
                 viewport,
@@ -600,7 +540,7 @@ impl SurfaceRenderer {
         }
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     #[doc(hidden)]
     /// Whether the last frame drew surface `key` inside an isolated layer, where a punch
     /// can't reach the window; None when it didn't draw it.
@@ -620,9 +560,6 @@ impl SurfaceRenderer {
         format: wgpu::TextureFormat,
         blend: Blend,
     ) {
-        if self.draws[index].skip {
-            return;
-        }
         match (&self.punch, self.draws[index].punch) {
             (Some(punch), true) => {
                 self.draws[index]

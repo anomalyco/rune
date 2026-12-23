@@ -353,10 +353,8 @@ pub(super) fn prepare_window_render(
     let dirty_images = host.app.rt().images.dirty_images();
     {
         let rt = host.app.rt_mut();
-        #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "media"))]
-        let mut layers_again = false;
         #[cfg(all(target_os = "windows", feature = "media"))]
-        let fixed_alpha = host.options.transparent;
+        let (fixed_alpha, mut layers_again) = (host.options.transparent, false);
         prepare_gpu_resources_with(renderer, gpu, rt, size, true, |renderer, rt| {
             // Playing clips on their own layer (`video_layer`): the surfaces this frame punches out.
             #[cfg(all(target_os = "windows", feature = "media"))]
@@ -376,21 +374,19 @@ pub(super) fn prepare_window_render(
                 layers_again = layers.again;
             }
             #[cfg(all(target_os = "macos", feature = "media"))]
-            {
-                let _ = rt;
-                let _ = renderer.surface_punch_ready();
-                renderer.set_punched_surfaces(l.native.video_layers.punched_keys());
-                renderer.set_skipped_surfaces(l.native.video_layers.skipped_keys());
-                layers_again = l.native.video_layers.take_again();
-            }
-            #[cfg(not(all(any(target_os = "windows", target_os = "macos"), feature = "media")))]
+            renderer.set_punched_surfaces(l.native.video_layers.punched());
+            #[cfg(not(all(target_os = "windows", feature = "media")))]
             let _ = (renderer, rt);
         });
-        #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "media"))]
+        #[cfg(all(target_os = "macos", feature = "media"))]
+        {
+            info.animating |= l.native.video_layers.take_again();
+        }
+        #[cfg(all(target_os = "windows", feature = "media"))]
         {
             info.animating |= layers_again;
         }
-        #[cfg(not(all(any(target_os = "windows", target_os = "macos"), feature = "media")))]
+        #[cfg(not(all(target_os = "windows", feature = "media")))]
         let _ = info;
         // The paint the instances come from, and on a loop-only frame the only ones it changed.
         renderer.next_instances_with_prefix(
