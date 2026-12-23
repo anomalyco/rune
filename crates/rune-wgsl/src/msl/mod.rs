@@ -15,6 +15,9 @@ mod batch2_tests;
 #[cfg(test)]
 mod binding_tests;
 mod bindings;
+mod bit_builtins;
+#[cfg(test)]
+mod bit_builtins_tests;
 mod component_store;
 #[cfg(test)]
 mod component_store_tests;
@@ -169,6 +172,7 @@ pub(super) struct MslWriter<'a> {
     pub(super) need_tex_dims_helper: Cell<bool>,
     pub(super) need_ext_tex_helpers: Cell<bool>,
     pub(super) need_sample2d_clamp: Cell<bool>,
+    pub(super) need_bit_helpers: Cell<u8>,
     pub(super) has_ext_tex_param: bool,
     pub(super) names: MslHelperNames,
     pub(super) ext_global_names: HashMap<String, [String; 4]>,
@@ -277,6 +281,7 @@ impl<'a> MslWriter<'a> {
             need_tex_dims_helper: Cell::new(false),
             need_ext_tex_helpers: Cell::new(false),
             need_sample2d_clamp: Cell::new(false),
+            need_bit_helpers: Cell::new(0),
             has_ext_tex_param: false,
             names,
             ext_global_names,
@@ -383,6 +388,7 @@ impl<'a> MslWriter<'a> {
         if self.need_tex_dims_helper.get() {
             write_msl_tex_dims_helpers(&mut preamble, &self.names.tex_dims2, &self.names.tex_dims3);
         }
+        self.write_msl_bit_helpers(&mut preamble);
         if let Some(err) = self.emit_error.borrow_mut().take() {
             return Err(err);
         }
