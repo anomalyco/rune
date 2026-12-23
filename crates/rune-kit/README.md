@@ -41,7 +41,9 @@ rune_kit::root(body, layer)
 
 - **Custom palettes & metrics:** `Kit::from_palette(PaletteSeed { bg, fg, accent })` derives
   accessible semantic tokens in OKLab; `k.metrics` overrides per-component heights, padding, radii,
-  flat switch chrome, and `PopupBackdrop::frosted(sigma, alpha)` across menus and popovers.
+  flat switch chrome, and `PopupBackdrop::frosted(sigma, alpha)` across menus and popovers. See the
+  [Theming and sizing guide](../../docs/kit-theming.md) for linear `Color` constructors, `Palette`
+  roles, `k.metrics` defaults per `ControlSize`, and a full dark/light theme example.
 - **Conventions:** non-overlay builders end in `.build(&k)`; overlays take `.build(&k, &mut layer)`
   and return their trigger element. Disabled controls drop attached handlers automatically;
   `.state(State::Hover | Pressed | Focus | Disabled)` forces visual story states.
