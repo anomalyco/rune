@@ -640,7 +640,8 @@ impl Renderer<'_> {
         let dir = pre_block.map_or_else(|| bidi::table_dir(t), |pb| pb.dir);
         let nudge = match (fixed.as_ref(), s.prose_width.filter(|_| center)) {
             (Some(&(_, _, text, card)), Some(pw)) => {
-                let off = start_at_measure(text, pw, card);
+                let hang = if s.table_hang_text { inset + self.pad_left(0, s.table_pad[0]) } else { 0.0 };
+                let off = start_at_measure(text, pw, card, hang);
                 if dir == Some(rune::Direction::Rtl) { -off } else { off }
             }
             _ => 0.0,
@@ -653,9 +654,11 @@ impl Renderer<'_> {
 
 /// How far a `card`-wide table moves from the middle of a `text`-wide column toward its end (a
 /// negative value moves it toward the start) so that, while it fits a centred `measure`, its start
-/// edge lines up with the measure's. A table wider than the measure stays centred, breaking out
-/// evenly on both sides.
-pub(in crate::markdown) fn start_at_measure(text: f32, measure: f32, card: f32) -> f32 {
+/// edge lines up with the measure's, less `hang` points it reaches into the start gutter (as far as
+/// the gutter allows). A table wider than the measure stays centred, breaking out evenly on both
+/// sides.
+pub(in crate::markdown) fn start_at_measure(text: f32, measure: f32, card: f32, hang: f32) -> f32 {
     let measure = measure.min(text);
-    if card < measure { (card - measure) * 0.5 } else { 0.0 }
+    let hang = hang.clamp(0.0, (text - measure) * 0.5);
+    if card < measure { (card - measure) * 0.5 - hang } else { 0.0 }
 }

@@ -835,7 +835,7 @@ fn uncentred_content_width_outline_and_framed_tables_hug_content_and_clamp_when_
 fn start_at_measure_hugs_the_measure_edge_while_narrower_and_centres_once_wider() {
     use super::table::start_at_measure;
     // A 1,200 pt column with a 696 pt measure centred in it, starting at x=252.
-    let left = |card: f32| 600.0 - card.min(1200.0) / 2.0 + start_at_measure(1200.0, 696.0, card);
+    let left = |card: f32| 600.0 - card.min(1200.0) / 2.0 + start_at_measure(1200.0, 696.0, card, 0.0);
     // Narrower than the measure: flush with its start edge.
     assert!((left(300.0) - 252.0).abs() < 1e-3);
     assert!((left(695.0) - 252.0).abs() < 1e-3);
@@ -845,6 +845,22 @@ fn start_at_measure_hugs_the_measure_edge_while_narrower_and_centres_once_wider(
     // As wide as the column or wider (it scrolls): it fills the column.
     assert!(left(1200.0).abs() < 1e-3);
     assert!(left(5000.0).abs() < 1e-3);
+    // Hanging moves only a narrower table, and never past the column's start.
+    let hung = |card: f32, hang: f32| 600.0 - card / 2.0 + start_at_measure(1200.0, 696.0, card, hang);
+    assert!((hung(300.0, 14.0) - 238.0).abs() < 1e-3);
+    assert!(hung(300.0, 400.0).abs() < 1e-3);
+    assert!((hung(900.0, 14.0) - 150.0).abs() < 1e-3);
     // A measure wider than the column caps at the column.
-    assert!((start_at_measure(500.0, 800.0, 400.0) + 50.0).abs() < 1e-3);
+    assert!((start_at_measure(500.0, 800.0, 400.0, 0.0) + 50.0).abs() < 1e-3);
+}
+
+#[test]
+fn table_hang_text_lines_up_a_narrow_table_s_first_column_text_with_the_prose() {
+    let base = MarkdownStyle::neutral(true).text_width(1200.0).prose_width(696.0).prose_center(true).table_full_width(false);
+    let border = table_cards(&run_table(NARROW_TABLE, base.clone(), 1200.0, true))[0];
+    assert!((border[0] - 252.0).abs() < 0.5, "off by default, the border lines up: {border:?}");
+    let hung = table_cards(&run_table(NARROW_TABLE, base.clone().table_hang_text(true), 1200.0, true))[0];
+    let want = 252.0 - base.table_pad[0] - 0.5;
+    assert!((hung[0] - want).abs() < 0.5, "the cell text lines up at x=252, so the card starts at {want}: {hung:?}");
+    assert!((hung[2] - border[2]).abs() < 0.5, "hanging keeps the width: {hung:?} vs {border:?}");
 }

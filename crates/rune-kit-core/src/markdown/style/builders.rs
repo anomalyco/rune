@@ -207,6 +207,17 @@ impl MarkdownStyle {
         /// let _s = MarkdownStyle::neutral(false).prose_width(696.0).prose_center(true);
         /// ```
         [set] prose_center(on: bool) => prose_center;
+        /// Under [`Self::prose_center`] with a known [`Self::text_width`], whether a top-level table
+        /// narrower than the prose width hangs its frame and first-column padding into the start
+        /// gutter, so the text in its first column lines up with the prose above and below instead
+        /// of its border (off by default: the border lines up). Tables as wide as the prose width or
+        /// wider are centred either way.
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::MarkdownStyle;
+        /// let _s = MarkdownStyle::neutral(false).prose_width(696.0).prose_center(true).table_hang_text(true);
+        /// ```
+        [set] table_hang_text(on: bool) => table_hang_text;
         /// How far the sides of a code block that scrolls sideways ([`Markdown::scroll_wide`]) fade
         /// out, in points: 12 by default, 0 for a hard edge as a web page's `overflow: auto` clips.
         [pts] wide_fade(points: f32) => wide_fade;

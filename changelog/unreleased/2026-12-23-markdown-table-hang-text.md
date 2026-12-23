@@ -1,0 +1,1 @@
+- Add `MarkdownStyle::table_hang_text(bool)` (off by default): under `prose_center` with a known `text_width`, a top-level table narrower than the prose measure hangs its frame and first-column padding into the start gutter so its cell text lines up with the prose instead of its border.
