@@ -436,7 +436,7 @@ pub(super) fn is_prose_block(b: &Block) -> bool {
 }
 
 impl MarkdownStyle {
-    /// The width prose wraps at: `prose_width`, or `prose_text_width` where that is narrower.
+    /// The width prose wraps at: `prose_width`, or under `prose_center` a narrower `prose_text_width`.
     pub(in crate::markdown) fn prose_cap(&self) -> Option<f32> {
         let text = self.prose_text_width.filter(|_| self.prose_center);
         self.prose_width.map(|w| text.map_or(w, |t| t.min(w)))

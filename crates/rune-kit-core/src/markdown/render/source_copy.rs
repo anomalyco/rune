@@ -258,27 +258,27 @@ pub(in crate::markdown) fn source_copy(
     }
     let (first, last) = touched?;
     if first == last && !sel.texts().iter().filter(|t| block_of(t.path()) == Some(first)).all(|t| t.is_whole() || t.is_empty()) {
-        let owned_prefix;
-        let base_prefix = if chunked {
-            owned_prefix = format!(
+        let mut base_prefix = if chunked {
+            format!(
                 "g{}/c{}/b{first}",
                 first / super::GROUP_BLOCKS,
                 (first % super::GROUP_BLOCKS) / super::LEAF_SIZE,
-            );
-            owned_prefix.as_str()
+            )
         } else if windowed {
             let block_key = names.get(first).map_or_else(|| format!("b{first}"), Clone::clone);
-            let direct = format!("vblocks/{block_key}");
-            let padded = format!("{direct}/#0");
-            owned_prefix = if sel.texts().iter().filter(|t| t.is_selected()).all(|t| under_prefix(t.path(), &padded).is_some()) {
-                padded
-            } else {
-                direct
-            };
-            owned_prefix.as_str()
+            format!("vblocks/{block_key}")
         } else {
-            names.get(first)?.as_str()
+            names.get(first)?.clone()
         };
+        // A window's block spacing and `prose_text_width` each wrap the block, adding a `#0` step.
+        loop {
+            let wrapped = format!("{base_prefix}/#0");
+            if !sel.texts().iter().filter(|t| t.is_selected()).all(|t| under_prefix(t.path(), &wrapped).is_some()) {
+                break;
+            }
+            base_prefix = wrapped;
+        }
+        let base_prefix = base_prefix.as_str();
         // Fast path: only parse block source when selected texts sit under a list item (`i<n>`).
         let in_list = sel.texts().iter().filter(|t| t.is_selected()).any(|t| {
             under_prefix(t.path(), base_prefix)

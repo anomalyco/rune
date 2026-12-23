@@ -208,10 +208,10 @@ impl MarkdownStyle {
         /// ```
         [set] prose_center(on: bool) => prose_center;
         /// Under [`Self::prose_center`], caps paragraphs, headings, lists and quotes at `points` wide
-        /// from the start edge of the centred [`Self::prose_width`], while code blocks, diagrams and
-        /// tables keep using the whole `prose_width`. Does nothing without `prose_center`, or when it
-        /// is wider than `prose_width`. Non-finite or non-positive values clear the cap (off by
-        /// default).
+        /// from the start edge of the centred [`Self::prose_width`], while other top-level blocks keep
+        /// using the whole `prose_width`. Blocks inside a list or quote stay inside `points`. Does
+        /// nothing without `prose_center` and `prose_width`, or when it is wider than `prose_width`.
+        /// Non-finite or non-positive values clear the cap (off by default).
         ///
         /// ```no_run
         /// # use rune_kit_core::MarkdownStyle;

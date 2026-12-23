@@ -1,5 +1,5 @@
 use rune::runtime::ElementInfo;
-use rune::{Color, Cx, Env, Runtime, col};
+use rune::{Color, Cx, Env, Key, KeyEvent, Mods, Runtime, col};
 
 use super::table::{auto_layout, widest_first_widths};
 use super::*;
@@ -875,16 +875,27 @@ fn prose_text_width_wraps_prose_from_the_start_of_the_centred_measure() {
         .prose_center(true)
         .prose_text_width(560.0);
     // A 696 pt measure centred in 1,200 pt spans x 252..948.
-    let mut doc = format!("{INTRO}\n\n# Heading\n\n- Item\n\n> Quote\n\n```rust\nlet x = 1;\n```\n\n{NARROW_TABLE}\n{PROSE_TABLE}");
+    let [heading, item, quote] = ["Heading", "Item", "Quote"].map(|s| format!("{s}: {INTRO}"));
+    let mut doc = format!("{INTRO}\n\n# {heading}\n\n- {item}\n\n> {quote}\n\n```rust\nlet x = 1;\n```\n\n{NARROW_TABLE}\n{PROSE_TABLE}");
     let rt = run_table(&doc, style.clone(), 1200.0, true);
     let prose = by_text(&rt, INTRO).rect;
     assert!((prose[0] - 252.0).abs() < 0.5 && (prose[2] - 560.0).abs() < 0.5, "prose wraps at 560 pt from x=252, got {prose:?}");
+    for text in [&heading, &item, &quote] {
+        let r = by_text(&rt, text).rect;
+        assert!((r[0] + r[2] - 812.0).abs() < 0.5, "{text:?} wraps at x=812 like the prose, got {r:?}");
+    }
     let code = rect_of(&rt, "b4");
     assert!((code[0] - 252.0).abs() < 0.5 && (code[2] - 696.0).abs() < 0.5, "code fills the measure, got {code:?}");
     let cards = table_cards(&rt);
     assert!((cards[0][0] - 252.0).abs() < 0.5, "a narrow table starts with the prose, got {:?}", cards[0]);
     assert!(cards[1][2] > 696.0, "a wide table breaks out, got {:?}", cards[1]);
     assert!((cards[1][0] + cards[1][2] / 2.0 - 600.0).abs() < 0.5, "a wide table stays centred, got {:?}", cards[1]);
+
+    // A table inside a quote stays inside the width that caps the quote.
+    let quoted: String = PROSE_TABLE.lines().map(|l| format!("> {l}\n")).collect();
+    let note = PROSE_TABLE.lines().nth(2).and_then(|l| l.split(" | ").nth(2)).unwrap().trim_end_matches(" |");
+    let last = by_text(&run_table(&quoted, style.clone(), 1200.0, true), note).rect;
+    assert!(last[0] + last[2] < 812.5, "a quoted table's last column ends by x=812, got {last:?}");
 
     // Right to left, prose starts from the measure's right edge.
     let rtl = by_text(&run_table(RTL_INTRO, style.clone(), 1200.0, true), RTL_INTRO).rect;
@@ -902,8 +913,39 @@ fn prose_text_width_wraps_prose_from_the_start_of_the_centred_measure() {
     );
     windowed.frame(0.0);
     assert!(windowed.elements().iter().any(|e| e.key.as_deref() == Some("vblocks")), "the document windows its blocks");
-    for needle in [INTRO, "Heading", "Item", "Quote", "let x = 1;", "Ada"] {
+    for needle in [INTRO, heading.as_str(), item.as_str(), quote.as_str(), "let x = 1;", "Ada"] {
         let (flat, win) = (by_text(&rt, needle).rect, by_text(&windowed, needle).rect);
         assert!((flat[0] - win[0]).abs() < 0.5 && (flat[2] - win[2]).abs() < 0.5, "{needle:?}: {flat:?} vs windowed {win:?}");
+    }
+}
+
+#[test]
+fn prose_text_width_keeps_list_item_source_when_copied() {
+    let style = MarkdownStyle::neutral(true).text_width(1200.0).prose_width(696.0).prose_center(true).prose_text_width(560.0);
+    let mut doc = String::from("- **one**\n- **two**\n\n> - **three**\n> - **four**\n");
+    doc.push_str(&"\nMore prose.\n".repeat(40));
+    for (streaming, windowed) in [(false, false), (true, false), (false, true)] {
+        for (item, source) in [("two", "- **two**"), ("four", "> - **four**")] {
+            let mut rt = Runtime::new(
+                (doc.clone(), style.clone(), streaming, windowed),
+                |(d, st, live, win): &(String, MarkdownStyle, bool, bool), _: &mut Cx<(String, MarkdownStyle, bool, bool)>| {
+                    let md = Markdown::new(d.as_str()).selectable(true).copy_source(true).streaming(*live).windowed(*win);
+                    col().size(1200.0, 800.0).child(md.render(st).key("md"))
+                },
+                (1200.0, 800.0),
+                Env::new(true, 1.0),
+            );
+            let clipboard = rune::clipboard::memory();
+            rt.use_clipboard(&clipboard);
+            rt.frame(0.0);
+            let [x, y, w, h] = by_text(&rt, item).rect;
+            rt.pointer_down(x + 0.2, y + h / 2.0);
+            rt.pointer_move(x + w - 0.2, y + h / 2.0);
+            rt.pointer_up(x + w - 0.2, y + h / 2.0);
+            rt.frame(0.016);
+            rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
+            rt.frame(0.032);
+            assert_eq!(clipboard.text().expect("copied text").as_str(), source, "streaming={streaming} windowed={windowed}");
+        }
     }
 }
