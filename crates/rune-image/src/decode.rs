@@ -55,7 +55,10 @@ pub(crate) use raster::{StillRaster, oriented_intrinsic, swaps_axes};
 pub(crate) use raster::disabled_codec_error;
 pub use raster::{RgbaImage, RgbaPixel};
 #[cfg(feature = "png")]
-pub use raster::{png_rgba_bytes, png_rgba_bytes_srgb, png_rgba8};
+pub use raster::{
+    ColorSpaceConversion, PngDecodeOptions, png_rgba_bytes, png_rgba_bytes_srgb, png_rgba8,
+    png_rgba8_with_options,
+};
 
 use crate::image::EncodedBytes;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

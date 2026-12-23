@@ -835,3 +835,123 @@ fn png_rgba_bytes_srgb_skips_moxcms_preserves_cicp_and_png_rgba_keeps_full_icc()
     assert_eq!(png_rgba_bytes(&adobe_png), Some((2, 1, expected_srgb.clone())));
     assert_eq!(png_rgba8(&adobe_png).unwrap().into_raw(), expected_srgb);
 }
+
+#[test]
+fn png_rgba8_with_options_preserves_encoded_channels_and_keeps_default_conversion() {
+    let sample_rgba: Vec<u8> = [
+        [200u8, 120, 60, 255],
+        [200, 120, 60, 128],
+        [200, 120, 60, 64],
+        [200, 120, 60, 0],
+        [30, 200, 220, 200],
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let untagged_png = encode_png_rgba(5, 1, &sample_rgba, None);
+    let cicp_p3_png = inject_png_cicp(&untagged_png, [12, 13, 0, 1]);
+    let cicp_bt2020_png = inject_png_cicp(&untagged_png, [9, 13, 0, 1]);
+    let icc_p3_png = encode_png_rgba(5, 1, &sample_rgba, Some(display_p3_icc()));
+    let icc_adobe_png = encode_png_rgba(5, 1, &sample_rgba, Some(adobe_rgb_icc()));
+    let both_cicp_and_icc_png = inject_png_cicp(&icc_adobe_png, [12, 13, 0, 1]);
+
+    // Also cover non-RGBA PNG expansion (RGB8 -> straight RGBA8 with A = 255).
+    let sample_rgb = [200u8, 120, 60, 30, 200, 220];
+    let rgb_opts = rune_codecs::png::EncodeOptions {
+        iccp: Some(("AdobeRGB", &adobe_rgb_icc())),
+        ..rune_codecs::png::EncodeOptions::default()
+    };
+    let icc_adobe_rgb_png =
+        rune_codecs::png::encode_rgb8_with_options(2, 1, &sample_rgb, &rgb_opts)
+            .expect("encode RGB8 PNG with Adobe RGB ICC");
+    let cicp_p3_rgb_png = inject_png_cicp(
+        &rune_codecs::png::encode_rgb8(2, 1, &sample_rgb).expect("encode untagged RGB8 PNG"),
+        [12, 13, 0, 1],
+    );
+    let expected_rgb_expanded = vec![200, 120, 60, 255, 30, 200, 220, 255];
+
+    let default_opts = PngDecodeOptions::new();
+    assert_eq!(default_opts, PngDecodeOptions::default());
+    assert_eq!(default_opts.color_space_conversion(), ColorSpaceConversion::Default);
+
+    let preserve_opts =
+        PngDecodeOptions::new().with_color_space_conversion(ColorSpaceConversion::None);
+    assert_eq!(preserve_opts.color_space_conversion(), ColorSpaceConversion::None);
+
+    let untagged_decoded = png_rgba8(&untagged_png).expect("decode untagged PNG");
+    assert_eq!(untagged_decoded.as_raw(), sample_rgba.as_slice());
+
+    for (label, png) in [
+        ("untagged", untagged_png.as_slice()),
+        ("cICP Display P3", cicp_p3_png.as_slice()),
+        ("cICP BT.2020", cicp_bt2020_png.as_slice()),
+        ("iCCP Display P3", icc_p3_png.as_slice()),
+        ("iCCP Adobe RGB", icc_adobe_png.as_slice()),
+        ("cICP + iCCP", both_cicp_and_icc_png.as_slice()),
+    ] {
+        let converted =
+            png_rgba8_with_options(png, default_opts).expect("default options decode must succeed");
+        assert_eq!(
+            converted,
+            png_rgba8(png).expect("png_rgba8 decode must succeed"),
+            "{label}: Default options must match png_rgba8()"
+        );
+        if label != "untagged" {
+            assert_ne!(
+                converted.as_raw(),
+                untagged_decoded.as_raw(),
+                "{label}: default conversion must actually transform non-sRGB samples"
+            );
+        }
+
+        let preserved =
+            png_rgba8_with_options(png, preserve_opts).expect("preserve decode must succeed");
+        assert_eq!(
+            preserved, untagged_decoded,
+            "{label}: ColorSpaceConversion::None must match untagged straight RGBA8 bit-for-bit"
+        );
+    }
+
+    // Non-RGBA RGB8 expansion preserves encoded channels with straight opaque alpha.
+    for (label, png) in [
+        ("RGB8 iCCP Adobe RGB", icc_adobe_rgb_png.as_slice()),
+        ("RGB8 cICP Display P3", cicp_p3_rgb_png.as_slice()),
+    ] {
+        let converted = png_rgba8_with_options(png, default_opts).expect("default RGB8 decode");
+        assert_eq!(converted, png_rgba8(png).expect("png_rgba8 RGB8 decode"));
+        assert_ne!(converted.as_raw(), expected_rgb_expanded.as_slice(), "{label} converts by default");
+
+        let preserved = png_rgba8_with_options(png, preserve_opts).expect("preserve RGB8 decode");
+        assert_eq!(preserved.dimensions(), (2, 1));
+        assert_eq!(
+            preserved.as_raw(),
+            expected_rgb_expanded.as_slice(),
+            "{label}: RGB8 expansion in preserve mode must keep encoded channels and A = 255"
+        );
+    }
+
+    // Input validation, CRC integrity checks, and decode budgets remain enforced in preserve mode.
+    assert!(png_rgba8_with_options(b"", preserve_opts).is_err());
+    assert!(png_rgba8_with_options(&icc_adobe_png[..icc_adobe_png.len() - 8], preserve_opts).is_err());
+
+    let mut bad_crc = icc_adobe_png.clone();
+    let last_byte = bad_crc.len() - 1;
+    bad_crc[last_byte] ^= 0xff;
+    assert!(
+        png_rgba8_with_options(&bad_crc, preserve_opts).is_err(),
+        "corrupted PNG chunk CRC must fail in preserve mode"
+    );
+
+    let mut over_budget_png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&8193u32.to_be_bytes());
+    ihdr.extend_from_slice(&8192u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_png_chunk(&mut over_budget_png, b"IHDR", &ihdr);
+    push_png_chunk(&mut over_budget_png, b"IEND", &[]);
+    assert!(
+        png_rgba8_with_options(&over_budget_png, preserve_opts).is_err(),
+        "over-budget PNG header must be rejected in preserve mode"
+    );
+}

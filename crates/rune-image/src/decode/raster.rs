@@ -18,7 +18,10 @@ use super::DecodedRgba;
 use super::over_budget;
 
 #[cfg(feature = "png")]
-pub use super::png::{png_rgba_bytes, png_rgba_bytes_srgb, png_rgba8};
+pub use super::png::{
+    ColorSpaceConversion, PngDecodeOptions, png_rgba_bytes, png_rgba_bytes_srgb, png_rgba8,
+    png_rgba8_with_options,
+};
 
 /// Decoded still raster pixels in straight-alpha RGBA8 together with colour gamut and optional
 /// preserved oriented source `intrinsic` size (populated by `load_resized` / `file_resized`).
@@ -65,7 +68,13 @@ pub(crate) fn oriented_intrinsic(
     }
 }
 
-/// Straight-alpha RGBA8 pixel buffer returned by [`png_rgba8`] without exposing `image::RgbaImage`.
+/// Straight-alpha RGBA8 pixel buffer returned by `png_rgba8` and `png_rgba8_with_options` without
+/// exposing `image::RgbaImage`.
+///
+/// The buffer carries no colour-space tag: `png_rgba8` (and `png_rgba8_with_options` with
+/// `ColorSpaceConversion::Default`) converts embedded Display P3 / BT.2020 `cICP` tags and
+/// RGB/Gray ICC profiles to sRGB, whereas `ColorSpaceConversion::None` preserves the PNG's encoded
+/// channel values (which may not be sRGB).
 ///
 /// Mirrors the subset of `image::RgbaImage` methods used across Rune crates (`dimensions`, `width`,
 /// `height`, `as_raw`, `into_raw`, `get_pixel`, `pixels`, `pixels_mut`).
