@@ -1,0 +1,1 @@
+- `MarkdownStyle::prose_center` tables narrower than the prose measure (with a known `text_width`) now start at the measure's start edge instead of centring in the column, so they line up with the paragraphs around them; tables wider than the measure still centre and break out evenly on both sides.

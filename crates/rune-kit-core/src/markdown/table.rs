@@ -25,6 +25,8 @@ mod window_tests;
 use measure::Geometry;
 pub(super) use measure::{CodeCellTplCache, auto_layout};
 #[cfg(test)]
+pub(super) use measure::start_at_measure;
+#[cfg(test)]
 pub(super) use measure::widest_first_widths;
 pub use plan::TablePlan;
 pub(super) use window::{WINDOW_TABLE_MIN_ROWS, estimate_table_row_height};
@@ -398,7 +400,7 @@ impl Renderer<'_> {
         let pre = pre_block.and_then(super::memo::PreBlock::table);
         let data = Rows { t, pre_block, pre, head_maps, row_maps };
         let geom = self.table_geometry(data, top_level);
-        let Geometry { ring, fill, inset, center, total, ref fixed, .. } = geom;
+        let Geometry { ring, fill, inset, center, nudge, total, ref fixed, .. } = geom;
         // A frame's ring is `box-shadow: inset 0 0 0 0.5px`, which keeps its fractional width;
         // an outline is a border, which snaps to whole device pixels.
         let framed = s.table_frame.is_some();
@@ -548,9 +550,9 @@ impl Renderer<'_> {
                 decor = decor.max_w(card);
             }
             let inner_cap = (center && !defer_outer).then_some(card);
-            let el = self.wide_frame(decor, frame.w(rows_w), over, inner_cap, viewport_corners, live_cols);
+            let el = self.wide_frame(decor, frame.w(rows_w), over, inner_cap, nudge, viewport_corners, live_cols);
             let outer_cap = (defer_outer && (center || !s.table_full_width)).then_some(card);
-            return TableRender { el, cap: outer_cap, center: defer_outer && center, overflows: over };
+            return TableRender { el, cap: outer_cap, center: defer_outer && center, nudge, overflows: over };
         }
         let card = total + 2.0 * inset;
         let prose_cap = s.prose_width.filter(|_| center).map(|pw| if s.table_full_width { card.max(pw) } else { card });
@@ -562,16 +564,16 @@ impl Renderer<'_> {
             }
             let cap = prose_cap.or_else(|| (!s.table_full_width).then_some(card));
             let el = table_root_motion(viewport, live_cols).child(col_motion(frame, live_cols));
-            return TableRender { el, cap, center: prose_cap.is_some(), overflows: false };
+            return TableRender { el, cap, center: prose_cap.is_some(), nudge: 0.0, overflows: false };
         }
-        TableRender { el: table_root_motion(frame, live_cols), cap: prose_cap, center: prose_cap.is_some(), overflows: false }
+        TableRender { el: table_root_motion(frame, live_cols), cap: prose_cap, center: prose_cap.is_some(), nudge: 0.0, overflows: false }
     }
 
     /// `rows`, a table sized to the text width, scrolling sideways in `decor` when `over` it, with
     /// a floating overlay scroll bar over its bottom edge that adds zero layout height.
-    fn wide_frame(&self, decor: El, rows: El, over: bool, cap: Option<f32>, corners: [f32; 4], live_cols: bool) -> El {
+    fn wide_frame(&self, decor: El, rows: El, over: bool, cap: Option<f32>, nudge: f32, corners: [f32; 4], live_cols: bool) -> El {
         let decor = match cap {
-            Some(cap) => decor.max_w(cap).self_center(),
+            Some(cap) => controls::centre_nudged(decor.max_w(cap), nudge),
             None => decor,
         };
         let mut viewport = col().key("scroll").w_full().scroll_x();
@@ -599,7 +601,6 @@ impl Renderer<'_> {
         decor.child(outer_motion(crate::ScrollBar::scroll_bar_styled(viewport, bar), live_cols))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn table_row(
         &self,
         cells: &[Inline],

@@ -254,7 +254,7 @@ impl TablePlan {
             frame = frame.max_w(pw.max(self.content_width()));
         }
         if g.center {
-            frame = frame.self_center();
+            frame = super::controls::centre_nudged(frame, g.nudge);
         }
         let frame = bidi::directed(frame, p.direction);
         table_root_motion(frame, r.has_streaming_motion())
@@ -280,7 +280,7 @@ impl TablePlan {
             root = root.max_w(width);
         }
         if g.center {
-            root = root.self_center();
+            root = super::controls::centre_nudged(root, g.nudge);
         }
         root = root.child(stack.w_full());
         if p.cfg.selectable && p.cfg.copy_source {

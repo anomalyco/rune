@@ -582,6 +582,10 @@ pub(super) struct Geometry {
     pub(super) cols: Rc<Columns>,
     pub(super) total: f32,
     pub(super) center: bool,
+    /// How far a centred table moves off the column's middle, in points (positive toward the
+    /// right), so a table narrower than the prose measure starts at its edge; see
+    /// [`start_at_measure`].
+    pub(super) nudge: f32,
     pub(super) ring: Option<Color>,
     pub(super) fill: Option<Color>,
     pub(super) inset: f32,
@@ -619,9 +623,10 @@ impl Renderer<'_> {
         let fixed = s.text_width.filter(|_| self.scroll_wide).map(|w| {
             let col_w = if top_level { w } else { s.prose_width.map_or(w, |pw| pw.min(w)) };
             let text = (col_w - self.flow.get().inset).max(0.0);
-            // Centred in a wider column, a table that fits the prose measure keeps that measure so
-            // it lines up with the text above and below; one wider than it widens toward the
-            // column and breaks out evenly on both sides before it has to scroll.
+            // In a wider column, a table that fits the prose measure keeps that measure (or hugs
+            // its content at the measure's start edge, see `start_at_measure`) so it lines up with
+            // the text above and below; one wider than it widens toward the column and breaks out
+            // evenly on both sides before it has to scroll.
             let target = match s.prose_width.filter(|_| center) {
                 Some(pw) => (total + 2.0 * inset).clamp(pw.min(text), text),
                 None => text,
@@ -629,9 +634,28 @@ impl Renderer<'_> {
             let avail = (target - 2.0 * inset).max(0.0);
             let widths = auto_layout(&cols.natural, &cols.fit, avail, s.table_full_width, s.table_shrink);
             let over = widths.iter().sum::<f32>() > avail + 0.5;
-            (widths, over)
+            let card = widths.iter().sum::<f32>() + 2.0 * inset;
+            (widths, over, text, card)
         });
+        let dir = pre_block.map_or_else(|| bidi::table_dir(t), |pb| pb.dir);
+        let nudge = match (fixed.as_ref(), s.prose_width.filter(|_| center)) {
+            (Some(&(_, _, text, card)), Some(pw)) => {
+                let off = start_at_measure(text, pw, card);
+                if dir == Some(rune::Direction::Rtl) { -off } else { off }
+            }
+            _ => 0.0,
+        };
+        let fixed = fixed.map(|(widths, over, _, _)| (widths, over));
 
-        Geometry { cols, total, center, ring, fill, inset, fixed, dir: pre_block.map_or_else(|| bidi::table_dir(t), |pb| pb.dir) }
+        Geometry { cols, total, center, nudge, ring, fill, inset, fixed, dir }
     }
+}
+
+/// How far a `card`-wide table moves from the middle of a `text`-wide column toward its end (a
+/// negative value moves it toward the start) so that, while it fits a centred `measure`, its start
+/// edge lines up with the measure's. A table wider than the measure stays centred, breaking out
+/// evenly on both sides.
+pub(in crate::markdown) fn start_at_measure(text: f32, measure: f32, card: f32) -> f32 {
+    let measure = measure.min(text);
+    if card < measure { (card - measure) * 0.5 } else { 0.0 }
 }
