@@ -29,6 +29,10 @@
 //!   `output.hostTime` / `presentedTime` offset probe at most once. If a lower lag *was* seen
 //!   previously (e.g. a transient GPU blip during the probe or sustained overload), backs off
 //!   exponentially (`4 -> 8 -> 16 -> 32 -> 60` frames) until lag improves or returns on time.
+//! - When draining repeatedly relapses within [`STABLE_WINDOW`] ([`RELAPSE_LIMIT`] times) or
+//!   still fails after reaching [`MAX_COOLDOWN`], holds one refresh deeper (`floor + hw_period`,
+//!   still draining extra lag such as depth 2 -> 1) and re-probes `floor` rarely
+//!   ([`INITIAL_HOLD`] ..= [`MAX_HOLD`]) until a full [`STABLE_WINDOW`] runs cleanly.
 
 use std::time::Duration;
 
@@ -106,6 +110,46 @@ pub const MAX_COOLDOWN: u8 = 60;
 /// has ever been observed on the current display.
 const MAX_STATIC_FLOOR_PERIODS: u32 = 4;
 
+/// How long the lower queue depth (`floor`) must stay free of confirmed lag after a successful
+/// drain (or while holding) before [`PresentDrain`] returns to `Stability::Nominal`.
+pub const STABLE_WINDOW: Duration = Duration::from_secs(3);
+
+/// Confirmed relapses into sustained lag within [`STABLE_WINDOW`] of a drain before holding one
+/// refresh deeper (`floor + hw_period`) instead of skipping again.
+pub const RELAPSE_LIMIT: u8 = 2;
+
+/// Initial hold duration before re-probing whether the lower queue depth stays stable again.
+pub const INITIAL_HOLD: Duration = Duration::from_secs(15);
+
+/// Maximum exponential-backoff hold duration between stability re-probes.
+pub const MAX_HOLD: Duration = Duration::from_secs(240);
+
+/// Stability guard around [`DrainPhase`] so tight-lead displays that repeatedly slip back into a
+/// 1-refresh deeper queue hold that depth and re-probe rarely instead of oscillating forever.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Stability {
+    /// Drain normally all the way down to `floor`.
+    #[default]
+    Nominal,
+    /// Drained cleanly to `floor` at `recovered_at`; if `RELAPSE_LIMIT` relapses occur before
+    /// `STABLE_WINDOW` elapses cleanly, transition to `Holding`.
+    Watching {
+        relapses: u8,
+        recovered_at: Instant,
+        hold: Duration,
+    },
+    /// Hold at `held_lag` (at most `floor + hw_period`). Extra lag above `held_lag` (e.g.
+    /// depth 2 -> 1) still drains immediately; `floor` is re-probed once `shown >= probe_at`.
+    Holding {
+        held_lag: Duration,
+        probe_at: Instant,
+        hold: Duration,
+        clean_since: Option<Instant>,
+    },
+    /// Hold timer expired; actively draining down to `floor` once to test stability.
+    Probing { hold: Duration },
+}
+
 #[inline]
 fn late_threshold(hw_period: Duration) -> Duration {
     hw_period * 3 / 4
@@ -179,6 +223,7 @@ pub struct PresentDrain {
     phase: DrainPhase,
     min_seen_lag: Option<Duration>,
     floor: Duration,
+    stability: Stability,
 }
 
 impl Default for PresentDrain {
@@ -201,6 +246,7 @@ impl PresentDrain {
             },
             min_seen_lag: None,
             floor: Duration::ZERO,
+            stability: Stability::Nominal,
         }
     }
 
@@ -223,6 +269,11 @@ impl PresentDrain {
         self.min_seen_lag
     }
 
+    #[doc(hidden)]
+    pub const fn is_holding(&self) -> bool {
+        matches!(self.stability, Stability::Holding { .. })
+    }
+
     /// Clears in-flight correlations and active drain state while preserving the learned display
     /// `floor` / `min_seen_lag` (used on `DisplayLink::stop` and surface replacement).
     pub fn reset_queue(&mut self) {
@@ -238,6 +289,7 @@ impl PresentDrain {
         self.reset_queue();
         self.min_seen_lag = None;
         self.floor = Duration::ZERO;
+        self.stability = Stability::Nominal;
     }
 
     /// Cancels an armed skip without discarding learned display baselines (used when presenting
@@ -372,10 +424,27 @@ impl PresentDrain {
         self.min_seen_lag = Some(self.min_seen_lag.map_or(lag, |m| m.min(lag)));
         if lag < self.floor {
             self.floor = lag;
+            if let Stability::Holding { held_lag, .. } = &mut self.stability {
+                *held_lag = (*held_lag).min(self.floor.saturating_add(hw_period));
+            }
         }
 
-        let effective_lag = lag.saturating_sub(self.floor);
-        let is_late = effective_lag > threshold;
+        if let DrainPhase::AwaitingProbe { after_seq, .. } = self.phase
+            && entry.seq <= after_seq
+        {
+            return;
+        }
+
+        let floor_late = lag.saturating_sub(self.floor) > threshold;
+        self.advance_stability(shown, floor_late);
+
+        let baseline = match self.stability {
+            Stability::Holding { held_lag, .. } => held_lag.max(self.floor),
+            Stability::Nominal | Stability::Watching { .. } | Stability::Probing { .. } => {
+                self.floor
+            }
+        };
+        let is_late = lag.saturating_sub(baseline) > threshold;
 
         match self.phase {
             DrainPhase::Monitoring {
@@ -385,6 +454,15 @@ impl PresentDrain {
             } => {
                 if !is_late {
                     self.phase = DrainPhase::default();
+                    if let Stability::Probing { hold } = self.stability {
+                        // A natural gap or `reset_queue` settled the display on `floor` before the
+                        // probe skip fired; watch it cleanly before dropping back to `Nominal`.
+                        self.stability = Stability::Watching {
+                            relapses: RELAPSE_LIMIT.saturating_sub(1),
+                            recovered_at: shown,
+                            hold: next_hold(hold),
+                        };
+                    }
                     return;
                 }
                 if cooldown_left > 0 {
@@ -398,6 +476,10 @@ impl PresentDrain {
                 }
                 consecutive_late = consecutive_late.saturating_add(1);
                 if consecutive_late >= LATE_CONFIRM_FRAMES {
+                    if !self.confirm_relapse_or_hold(lag, shown, hw_period, threshold) {
+                        self.phase = DrainPhase::default();
+                        return;
+                    }
                     self.phase = DrainPhase::PendingSkip {
                         lag_before: lag,
                         next_cooldown,
@@ -412,14 +494,12 @@ impl PresentDrain {
             }
             DrainPhase::PendingSkip { .. } => {}
             DrainPhase::AwaitingProbe {
-                after_seq,
                 lag_before,
                 next_cooldown,
+                ..
             } => {
-                if entry.seq <= after_seq {
-                    return;
-                }
                 if !is_late {
+                    self.note_probe_recovered(shown);
                     self.phase = DrainPhase::default();
                     return;
                 }
@@ -432,17 +512,30 @@ impl PresentDrain {
                     };
                     return;
                 }
+                let probe_lag = lag.min(lag_before);
+                if let Stability::Probing { hold } = self.stability {
+                    let doubled = next_hold(hold);
+                    self.enter_hold(probe_lag, shown, hw_period, doubled);
+                    self.phase = DrainPhase::default();
+                    return;
+                }
                 let seen_lower = self
                     .min_seen_lag
-                    .is_some_and(|m| m.saturating_add(improve) <= lag);
+                    .is_some_and(|m| m.saturating_add(improve) <= probe_lag);
                 let max_floor = hw_period.saturating_mul(MAX_STATIC_FLOOR_PERIODS);
-                if !seen_lower && lag <= max_floor {
+                if !seen_lower && probe_lag <= max_floor {
                     // No lower lag has ever been seen on this display and skipping failed to
                     // shrink it: latch the static clock/pipeline offset so we probe only once.
-                    self.floor = lag;
+                    self.floor = probe_lag;
+                    self.stability = Stability::Nominal;
                     self.phase = DrainPhase::default();
                 } else {
                     let doubled = next_cooldown.saturating_mul(2).min(MAX_COOLDOWN);
+                    if next_cooldown >= MAX_COOLDOWN
+                        && !matches!(self.stability, Stability::Holding { .. })
+                    {
+                        self.enter_hold(probe_lag, shown, hw_period, INITIAL_HOLD);
+                    }
                     self.phase = DrainPhase::Monitoring {
                         consecutive_late: 0,
                         cooldown_left: next_cooldown,
@@ -451,6 +544,109 @@ impl PresentDrain {
                 }
             }
         }
+    }
+
+    fn advance_stability(&mut self, shown: Instant, floor_late: bool) {
+        match self.stability {
+            Stability::Nominal | Stability::Probing { .. } => {}
+            Stability::Watching { recovered_at, .. } => {
+                if !floor_late && shown.saturating_duration_since(recovered_at) >= STABLE_WINDOW {
+                    self.stability = Stability::Nominal;
+                }
+            }
+            Stability::Holding {
+                probe_at,
+                hold,
+                ref mut clean_since,
+                ..
+            } => {
+                if !floor_late {
+                    let since = *clean_since.get_or_insert(shown);
+                    if shown.saturating_duration_since(since) >= STABLE_WINDOW {
+                        self.stability = Stability::Nominal;
+                    }
+                } else {
+                    *clean_since = None;
+                    if shown >= probe_at && matches!(self.phase, DrainPhase::Monitoring { .. }) {
+                        self.stability = Stability::Probing { hold };
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if a drain skip should still be armed, or `false` if we entered `Holding`
+    /// and the current lag is already within `held_lag + threshold`.
+    fn confirm_relapse_or_hold(
+        &mut self,
+        lag: Duration,
+        shown: Instant,
+        hw_period: Duration,
+        threshold: Duration,
+    ) -> bool {
+        let Stability::Watching {
+            relapses,
+            recovered_at,
+            hold,
+        } = self.stability
+        else {
+            return true;
+        };
+        if shown.saturating_duration_since(recovered_at) >= STABLE_WINDOW {
+            self.stability = Stability::Nominal;
+            return true;
+        }
+        let next = relapses.saturating_add(1);
+        if next < RELAPSE_LIMIT {
+            self.stability = Stability::Watching {
+                relapses: next,
+                recovered_at,
+                hold,
+            };
+            return true;
+        }
+        let held_lag = self.enter_hold(lag, shown, hw_period, hold);
+        lag.saturating_sub(held_lag) > threshold
+    }
+
+    fn note_probe_recovered(&mut self, shown: Instant) {
+        self.stability = match self.stability {
+            Stability::Nominal => Stability::Watching {
+                relapses: 0,
+                recovered_at: shown,
+                hold: INITIAL_HOLD,
+            },
+            Stability::Watching { relapses, hold, .. } => Stability::Watching {
+                relapses,
+                recovered_at: shown,
+                hold,
+            },
+            Stability::Probing { hold } => Stability::Watching {
+                relapses: RELAPSE_LIMIT.saturating_sub(1),
+                recovered_at: shown,
+                hold: next_hold(hold),
+            },
+            Stability::Holding { .. } => self.stability,
+        };
+    }
+
+    fn enter_hold(
+        &mut self,
+        lag: Duration,
+        shown: Instant,
+        hw_period: Duration,
+        hold: Duration,
+    ) -> Duration {
+        let held_lag = lag
+            .min(self.floor.saturating_add(hw_period))
+            .max(self.floor);
+        self.stability = Stability::Holding {
+            held_lag,
+            probe_at: shown + hold,
+            hold,
+            clean_since: None,
+        };
+        held_lag
     }
 
     /// Credits a rested gap (`Opportunity::Now`) as having already let the display drain at least
@@ -538,6 +734,11 @@ impl PresentDrain {
             DrainPhase::AwaitingProbe { .. } => TickDecision::Draw,
         }
     }
+}
+
+#[inline]
+fn next_hold(hold: Duration) -> Duration {
+    hold.saturating_mul(2).min(MAX_HOLD)
 }
 
 #[cfg(test)]

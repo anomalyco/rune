@@ -1,0 +1,1 @@
+- macOS: hold `PresentDrain` one refresh deeper with exponential re-probe backoff (15 s to 240 s) when a tight-lead display repeatedly relapses after draining, and latch initial static display floor against `lag.min(lag_before)` when the first probe frame slips.

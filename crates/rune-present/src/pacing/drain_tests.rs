@@ -744,3 +744,186 @@ fn cpu_overrun_advances_last_target_preventing_immediate_burst_without_layer_hoo
         Opportunity::Tick(next_target)
     );
 }
+
+#[test]
+fn relapsing_tight_lead_holds_one_refresh_deeper_and_backs_off_probes() {
+    let t0 = rune_core::time::now();
+    let mut drain = PresentDrain::new();
+    let mut seq = 1u64;
+    let mut last_target = None;
+    let mut skips = 0u32;
+
+    let step = |d: &mut PresentDrain,
+                s: &mut u64,
+                lt: &mut Option<Instant>,
+                sk: &mut u32,
+                at: Instant,
+                lag: Duration| {
+        let decision = d.on_tick_opportunity(*lt, at, PERIOD_60, false, false);
+        *lt = Some(at);
+        if decision == TickDecision::Skip {
+            *sk += 1;
+            return true;
+        }
+        d.record_submitted(*s, at, Duration::from_millis(1), PERIOD_60);
+        d.record_presented(*s, Some(at + lag), PERIOD_60);
+        *s += 1;
+        false
+    };
+
+    // Two slip-then-drain cycles inside STABLE_WINDOW drain normally (relapses 0 -> 1).
+    let mut k = 1u32;
+    for expected_skips in 1..=2u32 {
+        step(&mut drain, &mut seq, &mut last_target, &mut skips, t0 + PERIOD_60 * k, PERIOD_60);
+        k += 1;
+        step(&mut drain, &mut seq, &mut last_target, &mut skips, t0 + PERIOD_60 * k, PERIOD_60);
+        k += 1;
+        assert!(step(&mut drain, &mut seq, &mut last_target, &mut skips, t0 + PERIOD_60 * k, PERIOD_60));
+        k += 1;
+        assert_eq!(skips, expected_skips);
+        assert!(!drain.is_holding());
+        // Post-skip lands back at 0 lag.
+        step(&mut drain, &mut seq, &mut last_target, &mut skips, t0 + PERIOD_60 * k, Duration::ZERO);
+        k += 1;
+    }
+
+    // Third relapse within STABLE_WINDOW enters Holding instead of skipping again.
+    step(&mut drain, &mut seq, &mut last_target, &mut skips, t0 + PERIOD_60 * k, PERIOD_60);
+    k += 1;
+    let hold_start = t0 + PERIOD_60 * k + PERIOD_60;
+    step(&mut drain, &mut seq, &mut last_target, &mut skips, t0 + PERIOD_60 * k, PERIOD_60);
+    k += 1;
+    assert!(drain.is_holding());
+    assert_eq!(skips, 2);
+
+    // Steady 1-refresh lag triggers no skips until each doubled probe deadline (15, 30, 60, 120, 240 s).
+    let mut probe_base = hold_start;
+    for expected_hold_secs in [15u64, 30, 60, 120, 240] {
+        let before_due = probe_base + Duration::from_secs(expected_hold_secs) - Duration::from_millis(50);
+        step(&mut drain, &mut seq, &mut last_target, &mut skips, before_due, PERIOD_60);
+        assert!(drain.is_holding());
+
+        let due = probe_base + Duration::from_secs(expected_hold_secs) + Duration::from_millis(5);
+        last_target = Some(due - PERIOD_60);
+        for off in 0..2u32 {
+            step(&mut drain, &mut seq, &mut last_target, &mut skips, due + PERIOD_60 * off, PERIOD_60);
+        }
+        assert!(step(&mut drain, &mut seq, &mut last_target, &mut skips, due + PERIOD_60 * 2, PERIOD_60));
+        // Probe succeeds briefly, then immediately relapses -> re-holds with doubled duration.
+        let post = due + PERIOD_60 * 3;
+        step(&mut drain, &mut seq, &mut last_target, &mut skips, post, Duration::ZERO);
+        step(&mut drain, &mut seq, &mut last_target, &mut skips, post + PERIOD_60, PERIOD_60);
+        step(&mut drain, &mut seq, &mut last_target, &mut skips, post + PERIOD_60 * 2, PERIOD_60);
+        assert!(drain.is_holding(), "must re-hold after relapse following {expected_hold_secs}s probe");
+        probe_base = post + PERIOD_60 * 3;
+        let _ = k;
+    }
+}
+
+#[test]
+fn holding_drains_depth_two_to_one_and_recovers_after_stable_window() {
+    let t0 = rune_core::time::now();
+    let mut drain = PresentDrain::new();
+    let mut seq = 1u64;
+    let mut fire = |d: &mut PresentDrain, at: Instant, lag: Duration| -> TickDecision {
+        let dec = d.on_tick_opportunity(Some(at - PERIOD_60), at, PERIOD_60, false, false);
+        if dec == TickDecision::Draw {
+            d.record_submitted(seq, at, Duration::from_millis(1), PERIOD_60);
+            d.record_presented(seq, Some(at + lag), PERIOD_60);
+            seq += 1;
+        }
+        dec
+    };
+
+    // Drive into Holding at `floor + PERIOD_60` (2 drains + 1 relapse).
+    let mut t = t0 + PERIOD_60;
+    for _ in 0..2 {
+        fire(&mut drain, t, PERIOD_60); t += PERIOD_60;
+        fire(&mut drain, t, PERIOD_60); t += PERIOD_60;
+        assert_eq!(fire(&mut drain, t, PERIOD_60), TickDecision::Skip); t += PERIOD_60;
+        fire(&mut drain, t, Duration::ZERO); t += PERIOD_60;
+    }
+    fire(&mut drain, t, PERIOD_60); t += PERIOD_60;
+    fire(&mut drain, t, PERIOD_60);
+    let hold_at = t + PERIOD_60;
+    assert!(drain.is_holding());
+
+    // Queue backup to depth 2 (`2 * PERIOD_60`) still drains 1 refresh back to `PERIOD_60`.
+    t += PERIOD_60;
+    fire(&mut drain, t, PERIOD_60 * 2); t += PERIOD_60;
+    fire(&mut drain, t, PERIOD_60 * 2); t += PERIOD_60;
+    assert_eq!(fire(&mut drain, t, PERIOD_60 * 2), TickDecision::Skip); t += PERIOD_60;
+    fire(&mut drain, t, PERIOD_60); t += PERIOD_60;
+    fire(&mut drain, t, PERIOD_60);
+    assert!(drain.is_holding());
+    assert_eq!(drain.phase(), DrainPhase::default());
+
+    // Once INITIAL_HOLD elapses, probe drains 1 -> 0 and stays clean for STABLE_WINDOW -> Nominal.
+    let mut p = hold_at + INITIAL_HOLD + PERIOD_60;
+    fire(&mut drain, p, PERIOD_60); p += PERIOD_60;
+    fire(&mut drain, p, PERIOD_60); p += PERIOD_60;
+    assert_eq!(fire(&mut drain, p, PERIOD_60), TickDecision::Skip); p += PERIOD_60;
+    fire(&mut drain, p, Duration::ZERO);
+    let clean_start = p;
+    fire(&mut drain, clean_start + STABLE_WINDOW + PERIOD_60, Duration::ZERO);
+    assert!(!drain.is_holding());
+
+    // Back in Nominal: a single new slip drains immediately rather than holding.
+    let mut r = clean_start + STABLE_WINDOW + PERIOD_60 * 2;
+    fire(&mut drain, r, PERIOD_60); r += PERIOD_60;
+    fire(&mut drain, r, PERIOD_60); r += PERIOD_60;
+    assert_eq!(fire(&mut drain, r, PERIOD_60), TickDecision::Skip);
+}
+
+#[test]
+fn stability_survives_reset_queue_and_clears_on_reset_for_display() {
+    let t0 = rune_core::time::now();
+    let mut drain = PresentDrain::new();
+    let mut seq = 1u64;
+    let mut t = t0 + PERIOD_60;
+    let mut fire = |d: &mut PresentDrain, at: Instant, lag: Duration| {
+        if d.on_tick_opportunity(Some(at - PERIOD_60), at, PERIOD_60, false, false) == TickDecision::Draw {
+            d.record_submitted(seq, at, Duration::from_millis(1), PERIOD_60);
+            d.record_presented(seq, Some(at + lag), PERIOD_60);
+            seq += 1;
+        }
+    };
+    for _ in 0..2 {
+        fire(&mut drain, t, PERIOD_60); t += PERIOD_60;
+        fire(&mut drain, t, PERIOD_60); t += PERIOD_60;
+        fire(&mut drain, t, PERIOD_60); t += PERIOD_60;
+        fire(&mut drain, t, Duration::ZERO); t += PERIOD_60;
+    }
+    fire(&mut drain, t, PERIOD_60); t += PERIOD_60;
+    fire(&mut drain, t, PERIOD_60);
+    assert!(drain.is_holding());
+
+    drain.reset_queue();
+    assert!(drain.is_holding(), "stop/surface replace must preserve learned hold");
+    drain.reset_for_display();
+    assert!(!drain.is_holding(), "display move/refresh change must clear learned hold");
+}
+
+#[test]
+fn slipped_first_probe_latches_static_floor_from_lag_before() {
+    let t0 = rune_core::time::now();
+    let mut drain = PresentDrain::new();
+    let mut seq = 1u64;
+    let mut submit = |d: &mut PresentDrain, k: u32, lag: Duration| {
+        let tgt = t0 + PERIOD_60 * k;
+        d.record_submitted(seq, tgt, Duration::from_millis(1), PERIOD_60);
+        d.record_presented(seq, Some(tgt + lag), PERIOD_60);
+        seq += 1;
+    };
+    submit(&mut drain, 1, PERIOD_60);
+    submit(&mut drain, 2, PERIOD_60);
+    assert_eq!(
+        drain.on_tick_opportunity(Some(t0 + PERIOD_60 * 2), t0 + PERIOD_60 * 3, PERIOD_60, false, false),
+        TickDecision::Skip
+    );
+    // Post-skip probe frame happens to slip an extra refresh (`2 * PERIOD_60`): must still latch
+    // `floor = PERIOD_60` (from `lag_before`), not `0` and not `2 * PERIOD_60`.
+    submit(&mut drain, 4, PERIOD_60 * 2);
+    assert_eq!(drain.floor(), PERIOD_60);
+    assert_eq!(drain.phase(), DrainPhase::default());
+}
