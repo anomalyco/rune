@@ -74,6 +74,12 @@ pub(super) fn apply_view_schedule(env: *mut JNIEnv, bridge: &Mutex<Option<ViewBr
         Effect::ScheduleFrame => unsafe { call_void_0(env, view.obj, view.schedule_frame) },
         // SAFETY: `env` is the UI thread's `JNIEnv*` and `view` is locked alive.
         Effect::CancelFrame => unsafe { call_void_0(env, view.obj, view.cancel_frame) },
+        Effect::CancelWakeTimer => {
+            if !view.cancel_wake_timer.is_null() {
+                // SAFETY: `env` is the UI thread's `JNIEnv*` and `view` is locked alive.
+                unsafe { call_void_0(env, view.obj, view.cancel_wake_timer) };
+            }
+        }
         Effect::ScheduleWakeAfter(secs) => {
             let ms = (secs * 1000.0).ceil().clamp(1.0, i64::MAX as f64) as jlong;
             // SAFETY: `env` is the UI thread's `JNIEnv*` and `view` is locked alive.
@@ -84,7 +90,9 @@ pub(super) fn apply_view_schedule(env: *mut JNIEnv, bridge: &Mutex<Option<ViewBr
 }
 
 fn apply_schedule(env: *mut JNIEnv, host: &Host, effect: Effect) {
-    if host.stack.render_fallback.is_failed() && !matches!(effect, Effect::CancelFrame) {
+    if host.stack.render_fallback.is_failed()
+        && !matches!(effect, Effect::CancelFrame | Effect::CancelWakeTimer)
+    {
         return;
     }
     apply_view_schedule(env, &host.bridge, effect);
@@ -404,6 +412,23 @@ pub(super) fn dispatch_with_target(
                 Effect::ScheduleWakeAfter(_) => {
                     apply_schedule(env, host, effect);
                 }
+                Effect::CancelWakeTimer => {
+                    apply_view_schedule(env, &host.bridge, effect);
+                }
+                Effect::BackgroundTick => {
+                    let (dirty, wake_after_secs) = host.stack.background_tick();
+                    let _ = host.stack.take_haptics();
+                    let follow = machine::step(
+                        &mut host.state,
+                        Event::BackgroundTickDone {
+                            dirty,
+                            wake_after_secs,
+                        },
+                    );
+                    for next in follow {
+                        apply_schedule(env, host, next);
+                    }
+                }
                 Effect::DrawFrame => {
                     if host.stack.render_fallback.is_failed() {
                         apply_view_schedule(env, &host.bridge, Effect::CancelFrame);
@@ -600,6 +625,7 @@ pub(super) fn dispatch_with_target(
                     // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
                     unsafe { cancel_a11y_wake(env, host) };
                     apply_view_schedule(env, &host.bridge, Effect::CancelFrame);
+                    apply_view_schedule(env, &host.bridge, Effect::CancelWakeTimer);
                     if let Some(detached) = host.take_bridge_for_detach(env) {
                         shutdown_bridge.bridge = Some(detached);
                     }

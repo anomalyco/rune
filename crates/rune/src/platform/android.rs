@@ -14,6 +14,8 @@ mod a11y;
 mod accessibility_prefs_tests;
 #[cfg(test)]
 mod back_gesture_tests;
+#[cfg(test)]
+mod background_poll_tests;
 #[cfg(target_os = "android")]
 pub(crate) mod bridge;
 #[cfg(all(test, not(target_os = "android")))]

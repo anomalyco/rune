@@ -68,6 +68,7 @@ pub(super) struct ViewBridge {
     schedule_frame: jmethodID,
     cancel_frame: jmethodID,
     schedule_wake_after: jmethodID,
+    cancel_wake_timer: jmethodID,
     post_wake: jmethodID,
     perform_haptic: jmethodID,
     set_ime_state: jmethodID,
@@ -159,6 +160,7 @@ impl ViewBridge {
             let start_photo_pick = get_method(c"startPhotoPick", c"(JII)V");
             let start_share = super::share::jni::lookup_method(env, cls);
             let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
+            let cancel_wake_timer = get_method(c"cancelWakeTimer", c"()V");
             let on_first_frame_presented = first_frame::lookup_method(env, cls);
             let on_render_error_reported = render_error::lookup_method(env, cls);
             if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
@@ -181,6 +183,7 @@ impl ViewBridge {
                 schedule_frame,
                 cancel_frame,
                 schedule_wake_after,
+                cancel_wake_timer,
                 post_wake,
                 perform_haptic,
                 set_ime_state,
