@@ -675,6 +675,9 @@ impl RuntimeCore {
             self.edit.caret_follow = true;
         }
         let shown = (self.kbd.focus.keyboard(), self.kbd.focus.shown());
+        if !keep_entry {
+            self.kbd.clear_modal_self_fallback();
+        }
         for effect in self.kbd.focus.step(focus_machine::FocusEvent::Set {
             path,
             keyboard,
