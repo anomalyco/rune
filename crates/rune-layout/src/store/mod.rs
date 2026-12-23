@@ -29,6 +29,8 @@ mod trim;
 pub(crate) mod uniform;
 
 #[doc(hidden)]
+pub use lifecycle::RehydrateSlot;
+#[doc(hidden)]
 pub use prev::PrevBoxesCursor;
 pub use slot::{BoxLayout, SlotChildIter, SlotId};
 #[cfg(test)]

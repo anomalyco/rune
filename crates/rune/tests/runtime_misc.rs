@@ -615,6 +615,8 @@ pub mod runtime {
         mod glyph_trim_tests;
         #[path = "rest/paragraph_trim_tests.rs"]
         mod paragraph_trim_tests;
+        #[path = "rest/release_hidden_tests.rs"]
+        mod release_hidden_tests;
         #[path = "rest/text_release_tests.rs"]
         mod text_release_tests;
         #[path = "rest_tests.rs"]

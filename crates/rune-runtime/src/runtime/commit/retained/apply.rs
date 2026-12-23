@@ -468,6 +468,7 @@ impl Measurement<'_> {
             kind: relayout::CommitKind::Retained,
             layout: parts.layout,
             owns_layout: true,
+            rehydrated_layout: false,
             delta: std::mem::take(&mut self.delta),
             undo: std::mem::take(&mut self.undo),
             commit_phase: measurement::LayoutCommitPhase::Partial,
