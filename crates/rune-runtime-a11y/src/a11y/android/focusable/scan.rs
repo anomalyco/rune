@@ -229,7 +229,7 @@ fn node_label<'a>(tree: &'a A11yTree, node: &'a Node) -> Option<Cow<'a, str>> {
         } else {
             other.label()
         };
-        if let Some(p) = piece {
+        if let Some(p) = piece.filter(|s| !s.is_empty()) {
             if !out.is_empty() {
                 out.push(' ');
             }
