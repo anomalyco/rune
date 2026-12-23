@@ -116,7 +116,7 @@ fn pen_pointer_down_drag_and_non_drag_skip_frame_and_cache_contract() {
                 window_id,
                 PointerFrame { infos: &info, pointers_per_frame: 1, pointer_id: 21, is_pointer_down: true },
                 wd,
-                |_| Some((PhysicalPosition::new(50.75, 20.25), None, Some(Win32PointerSample::Pen(None)))),
+                |_, _| Some((PhysicalPosition::new(50.75, 20.25), None, Some(Win32PointerSample::Pen(None)))),
                 |id| skipped.set(id),
             )
         })
@@ -152,7 +152,7 @@ fn pen_pointer_down_drag_and_non_drag_skip_frame_and_cache_contract() {
                 window_id,
                 PointerFrame { infos: &info, pointers_per_frame: 1, pointer_id: 22, is_pointer_down: true },
                 wd,
-                |_| Some((PhysicalPosition::new(50.9, 20.4), None, Some(Win32PointerSample::Pen(None)))),
+                |_, _| Some((PhysicalPosition::new(50.9, 20.4), None, Some(Win32PointerSample::Pen(None)))),
                 |id| skipped.set(id),
             )
         })
@@ -264,7 +264,7 @@ fn resize_drag_skips_promoted_lbuttondown_and_pointer_messages_forward_cleanly()
                 window_id,
                 PointerFrame { infos: &info, pointers_per_frame: 1, pointer_id: 30, is_pointer_down: true },
                 wd,
-                |_| Some((PhysicalPosition::new(199.0, 40.0), None, Some(Win32PointerSample::Pen(None)))),
+                |_, _| Some((PhysicalPosition::new(199.0, 40.0), None, Some(Win32PointerSample::Pen(None)))),
                 |_| skipped.set(true),
             );
             // Promoted `WM_LBUTTONDOWN` while `dragging == true` must return early.
@@ -417,7 +417,7 @@ fn deferred_touch_drag_on_pointer_update_does_not_misclaim_and_balances_end() {
         pointerFlags: flags,
         ..Default::default()
     };
-    let resolve = |_: &POINTER_INFO| {
+    let resolve = |_: usize, _: &POINTER_INFO| {
         Some((PhysicalPosition::new(50.0, 20.0), None, Some(Win32PointerSample::Touch(None))))
     };
 
@@ -508,7 +508,7 @@ fn mid_drag_second_finger_and_preexisting_finger_stay_balanced() {
         pointerFlags: flags,
         ..Default::default()
     };
-    let resolve = |info: &POINTER_INFO| {
+    let resolve = |_: usize, info: &POINTER_INFO| {
         let sample = if info.pointerType == PT_PEN {
             Win32PointerSample::Pen(None)
         } else {
@@ -739,7 +739,7 @@ fn buffered_event_does_not_inherit_outer_active_pointer_down() {
     let win = lp.create_window(WindowAttributes::default().with_inner_size(LogicalSize::new(200.0, 80.0)));
     let hwnd = win.hwnd();
     let window_id = hwnd_to_window_id(hwnd);
-    let resolve = |_: &POINTER_INFO| {
+    let resolve = |_: usize, _: &POINTER_INFO| {
         Some((PhysicalPosition::new(30.0, 15.0), None, Some(Win32PointerSample::Pen(None))))
     };
 
@@ -806,7 +806,7 @@ fn forwarded_mid_drag_finger_outliving_drag_stays_forwarded_until_release() {
         pointerFlags: flags,
         ..Default::default()
     };
-    let resolve = |info: &POINTER_INFO| {
+    let resolve = |_: usize, info: &POINTER_INFO| {
         let sample = if info.pointerType == PT_PEN {
             Win32PointerSample::Pen(None)
         } else {

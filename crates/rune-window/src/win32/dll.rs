@@ -61,6 +61,10 @@ pub(crate) type GetPointerDeviceRectsFn =
 pub(crate) type GetPointerTouchInfoFn =
     unsafe extern "system" fn(u32, *mut POINTER_TOUCH_INFO) -> BOOL;
 pub(crate) type GetPointerPenInfoFn = unsafe extern "system" fn(u32, *mut POINTER_PEN_INFO) -> BOOL;
+pub(crate) type GetPointerFrameTouchInfoHistoryFn =
+    unsafe extern "system" fn(u32, *mut u32, *mut u32, *mut POINTER_TOUCH_INFO) -> BOOL;
+pub(crate) type GetPointerFramePenInfoHistoryFn =
+    unsafe extern "system" fn(u32, *mut u32, *mut u32, *mut POINTER_PEN_INFO) -> BOOL;
 
 /// Loads a Windows system DLL strictly from `System32` (`LOAD_LIBRARY_SEARCH_SYSTEM32`).
 pub(crate) fn load_system32_dll(dll_name: &str) -> Option<HMODULE> {
@@ -185,6 +189,18 @@ cached_proc!(
 );
 cached_proc!(get_pointer_touch_info, user32, b"GetPointerTouchInfo\0", GetPointerTouchInfoFn);
 cached_proc!(get_pointer_pen_info, user32, b"GetPointerPenInfo\0", GetPointerPenInfoFn);
+cached_proc!(
+    get_pointer_frame_touch_info_history,
+    user32,
+    b"GetPointerFrameTouchInfoHistory\0",
+    GetPointerFrameTouchInfoHistoryFn
+);
+cached_proc!(
+    get_pointer_frame_pen_info_history,
+    user32,
+    b"GetPointerFramePenInfoHistory\0",
+    GetPointerFramePenInfoHistoryFn
+);
 
 /// Looks up `uxtheme.dll` ordinal 132 (`ShouldAppsUseDarkMode`) strictly from System32.
 pub(crate) fn should_apps_use_dark_mode_fn() -> Option<ShouldAppsUseDarkModeFn> {
