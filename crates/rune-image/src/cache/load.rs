@@ -221,6 +221,52 @@ impl ImageCache {
         self.load_keyed_limited(key, bytes, limits)
     }
 
+    /// Like [`ImageCache::rgba`], but deduplicates by a caller-supplied 32-byte `key` instead of
+    /// hashing the pixel buffer on the calling thread.
+    ///
+    /// Use this when an app decodes images itself and already knows a stable identity for the
+    /// pixels (such as the file's SHA-256/BLAKE3 digest or a path and version). The cache hashes
+    /// `key` under a dedicated domain prefix so keys never collide with [`ImageCache::rgba`],
+    /// [`ImageCache::load_keyed`], or other cache methods, and checks for a live entry before
+    /// calling `bytes.into()`: a cache hit returns in O(1) without converting or reading `bytes`.
+    /// On a miss, `bytes` are converted once and validated, premultiplied, and mipmapped just like
+    /// [`ImageCache::rgba`] (inline for small images up to 64 × 64 px and off-thread for larger
+    /// ones on native; async/sync on `wasm32`).
+    ///
+    /// Callers must ensure different pixel buffers use different keys, or drop all existing
+    /// [`Image`] handles for `key` (or call [`ImageCache::evict`]) before reusing a key.
+    ///
+    /// # Example
+    /// ```
+    /// use std::sync::Arc;
+    /// use rune_image::ImageCache;
+    ///
+    /// let cache = ImageCache::new(Arc::new(|| {}));
+    /// let key = [7u8; 32];
+    /// let first = cache.rgba_keyed(key, 4, 4, vec![200u8; 4 * 4 * 4]);
+    /// let hit = cache.rgba_keyed(key, 4, 4, Vec::new());
+    /// assert_eq!(first.id(), hit.id());
+    /// assert_eq!(first.wait(), Ok([4, 4]));
+    /// ```
+    #[inline]
+    pub fn rgba_keyed(
+        &self,
+        key: ImageId,
+        width: u32,
+        height: u32,
+        bytes: impl Into<Arc<[u8]>>,
+    ) -> Image {
+        let id = Self::rgba_keyed_id(key);
+        self.request_lazy(id, SvgFontSnapshot::empty(), || Input::Rgba(width, height, bytes.into()))
+    }
+
+    fn rgba_keyed_id(key: ImageId) -> ImageId {
+        let mut hash = rune_core::blake3::Hasher::new();
+        hash.update(b"rune-rgba8-keyed\0");
+        hash.update(&key);
+        *hash.finalize().as_bytes()
+    }
+
     /// Like [`ImageCache::load`], but downsamples raster images to fit `size_pt` points square at
     /// `scale` device pixels per point (pass the window's `Env::scale`), keeping the aspect ratio
     /// and decoding only the first frame of animations, before building mipmaps.
