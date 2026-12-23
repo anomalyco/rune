@@ -111,6 +111,10 @@ pub struct MarkdownStyle {
     pub(super) prose_width: Option<f32>,
     /// Whether top-level blocks capped by `prose_width` stay centred in a wider column.
     pub(super) prose_center: bool,
+    /// Whether a table narrower than a centred prose measure hangs its frame into the start gutter
+    /// so its cell text, not its border, lines up with the prose (see
+    /// [`MarkdownStyle::table_hang_text`]).
+    pub(super) table_hang_text: bool,
     /// How far a wide code block's sides fade while it scrolls sideways.
     pub(super) wide_fade: f32,
     /// How far a wide table's sides fade while it scrolls sideways.
@@ -303,6 +307,7 @@ impl MarkdownStyle {
             text_width: None,
             prose_width: None,
             prose_center: false,
+            table_hang_text: false,
             wide_fade: 12.0,
             table_fade: 24.0,
             math_scale: 2.0,

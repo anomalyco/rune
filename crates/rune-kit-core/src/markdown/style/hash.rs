@@ -291,6 +291,7 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
         text_width: _,
         prose_width,
         prose_center,
+        table_hang_text,
         wide_fade,
         table_fade,
         math_scale,
@@ -402,6 +403,7 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
         u8::from(*table_flush_left),
         u8::from(*table_full_width),
         u8::from(*prose_center),
+        u8::from(*table_hang_text),
         u8::from(*highlight),
         u8::from(*hover_neighbours),
     ]);
@@ -626,6 +628,7 @@ mod tests {
         assert_invalidates(&base, base_true, "table_outline", |s| s.table_outline(None));
         assert_invalidates(&base, base_true, "table_rules", |s| s.table_rules(c1));
         assert_invalidates(&base, base_true, "table_full_width", |s| s.table_full_width(true));
+        assert_invalidates(&base, base_true, "table_hang_text", |s| s.table_hang_text(true));
         assert_invalidates(&base, base_true, "table_header_weight", |s| s.table_header_weight(500.0));
         assert_invalidates(&base, base_true, "table_body", |s| s.table_body(c1, 4.0, &[]));
         assert_invalidates(&base, base_true, "table_margin", |s| s.table_margin(2.0, 4.0));
