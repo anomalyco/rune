@@ -94,7 +94,7 @@ libraries are linked (clipboard then uses Wayland data-control directly).
   and retarget spring tracks. Pointer hover and press states retarget tracks directly without
   re-running `view`.
 - **High-frequency values (`Live<T>`):** scroll offsets, zoom, audio meters, and canvas pan/scale
-  bind directly through `Live<f32>` (`El::live_opacity`, `El::live_translate`, `El::live_scale`)
+  bind directly through `Live<T>` (`El::live_opacity`, `El::live_offset`, `El::live_scale`)
   and `Tx::live_only()` with zero view commits per frame (see `examples/live-values`). Scaling
   does not clip to the element's box; clip an unscaled parent viewport (`.clip_soft(0.0)` or
   `.clip_rounded(r)`).
@@ -321,7 +321,7 @@ consumes them:
    row, or a link).
 7. **Field `on_input_key` & popovers:** runs on the focused editor; then unmodified `Escape`
    closes the topmost `El::on_escape` surface not behind a modal.
-8. **Unfocused `App::on_key`:** runs when `tx.focused()` is `None`.
+8. **Unfocused `AppSpec.on_key`:** runs when `tx.focused()` is `None`.
 9. **Built-in focus navigation:** before moving focus, an editable multi-line rich field consumes
    unmodified `Tab` in code blocks and list items (and `Shift+Tab` in nested lists above depth `0`)
    unless `.indent_with_tab(false)` is set; otherwise `Escape` dismisses the active modal
@@ -330,7 +330,7 @@ consumes them:
    keys drive sliders and `focus_group`s; `Space` activates controls; `Return` activates
    `press_on_return()` items, rows, and links.
 10. **Focused `TextEdit` editor:** handles typing, caret motion, selection, and clipboard shortcuts.
-11. **Focused `App::on_key`:** fallback with `tx.focused()` set for keys the focused control
+11. **Focused `AppSpec.on_key`:** fallback with `tx.focused()` set for keys the focused control
     passed up.
 12. **Selectable text copy:** `Cmd/Ctrl+A` and `Cmd/Ctrl+C` on active read-only selections.
 13. **Viewport paging:** `PageUp`, `PageDown`, `Home`, and `End` scroll the nearest overflowing
@@ -343,11 +343,13 @@ consumes them:
   `Tx::open_shared_window`, and `AppHandle::open_shared_window` (`SharedWindowSpec<S>`) open
   secondary windows over the primary app's shared state `S` with automatic cross-window dirty/wake
   sync; `App::keep_running` / `windowless` keep tray or background apps alive after windows
-  close; `App::single_instance` focuses an existing instance; `App::on_open_url` and
+  close; `rune::single_instance` focuses an existing instance; `App::on_open_url` and
   `App::on_open_files` handle deep links and document opens.
-- **Menus, trays, dialogs, and OS integration:** native menu bars (`App::menu`), pop-up/context
-  menus (`Tx::popup_menu`), system status/tray items (`App::tray`: macOS `NSStatusItem`, Windows
-  notification icons, Linux StatusNotifierItem), global shortcuts (`App::shortcuts`), native file
+- **Menus, trays, dialogs, and OS integration:** native menu bars (`App::menu_item`,
+  `App::standard_menus`), pop-up/context menus (`Tx::popup_menu`), system status/tray items
+  (`rune::Tray::new` / `TraySpec`: macOS `NSStatusItem`, Windows notification icons, Linux
+  StatusNotifierItem), global shortcuts (`App::global_shortcut`, `App::global_shortcut_hold`,
+  `App::global_shortcut_named`, `App::global_double_press`), native file
   dialogs (`native-file-dialog`) and modal alerts (`MessageDialog`), OS file drops (`on_drop_files`, `on_file_drag` across macOS,
   Windows, Wayland, and X11) and outbound drags (`drag_out` across macOS, Windows, Wayland, and
   X11 XDND v5), launch-at-login (`rune::login_item`), Spotlight indexing (`rune::spotlight`),
@@ -414,8 +416,8 @@ Run `scripts/app-audit <repo>` to scan an app for common startup and frame-budge
     `window.create` → `window.native` (`event_loop.create_window`), `window.frame_installed`,
     `window.framed`, `window.a11y`, and `gpu.*` / `renderer.*`.
   - *App-controlled (move slow work to `App::on_ready`):* time in `main` before `App::run`,
-    `loop.resumed` → `text.begin` (`AppSpec::init`), `text.begin` → `text.fonts` (`AppSpec::fonts`),
-    `app.setup` → `app.setup.done` (`AppSpec::setup`), `window.created` (`App::on_window` /
+    `loop.resumed` → `text.begin` (`AppSpec.init`), `text.begin` → `text.fonts` (`AppSpec.fonts`),
+    `app.setup` → `app.setup.done` (`AppSpec.setup`), `window.created` (`App::on_window` /
     `WindowSpec::on_created`), and `frame.first.build` (first `view` build and layout).
   - *First-frame completion:* `frame.first.encoded`, `frame.first.presented` (or
     `frame.first.cpu` on CPU-first), `frame.first.gpu_done`, `frame.first.on_display` (real
@@ -547,13 +549,13 @@ scripts/rune-hot --manifest ../my-app/Cargo.toml --patch 'src/ui/**/*.rs'
 
 - **What patches live vs restarts:** function-body edits (free functions excluding `main`, and
   inherent `impl` methods) plus value-only `const` edits (when not used in layout/type/discriminant,
-  `const fn`, `static`, or startup contracts) hot-patch in place while preserving `AppSpec::init`
-  state, scroll positions, and active springs; `AppSpec::setup` and `OverlaySpec::setup` also
+  `const fn`, `static`, or startup contracts) hot-patch in place while preserving `AppSpec.init`
+  state, scroll positions, and active springs; `AppSpec.setup` and `OverlaySpec::setup` also
   re-run through the patch table before the view recommits (guard one-time work on app state), and
   panicking patched `setup`, `poll`, `on_key`, or `view` callbacks fall back to startup.
   Signature, struct/type, `static`, layout-determining `const`, import, trait-impl, or dependency
   edits require a restart (`--local` and `scripts/rune-hot` rebuild and relaunch automatically,
-  starting fresh from `AppSpec::init` unless the app opts into `App::dev_state(save, restore)`).
+  starting fresh from `AppSpec.init` unless the app opts into `App::dev_state(save, restore)`).
 - **Headless live loop:** pass `-- --snap-on-patch out.png --hot-control control.json` to emit a
   fresh PNG + `.json` tree on every patch or atomic JSON control command (`tap`, `scroll`,
   `pause`, `step`).

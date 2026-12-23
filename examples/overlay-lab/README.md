@@ -71,7 +71,7 @@ does not guarantee ordering among peers. Native status/status+1 levels are macOS
 - `set_follow_pointer(bool)` enables/disables following independently of placement/input.
   An app can keep it disabled and supply its own `Rect` and `set_display` requests.
 - `OverlaySpec::poll(fn(&mut T, f64, &mut Tx) -> bool)` overrides the app's poll.
-  Overlays with the same state type inherit `AppSpec::poll`; different state types use the
+  Overlays with the same state type inherit `AppSpec.poll`; different state types use the
   builder. Return true when state changed, and use `Tx::wake_after` for the next deadline.
   Hidden deadlines poll without drawing, matching the window host.
 - `OverlaySpec::compositor(...)` takes the same `Compositor<T>` as `App::compositor`.
