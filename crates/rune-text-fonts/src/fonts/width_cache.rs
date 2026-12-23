@@ -538,6 +538,15 @@ pub(super) fn shape_with(
     measure: impl FnOnce(&str, &[u32], &[u32]) -> Vec<f64>,
     out: &mut Vec<PlatformGlyph>,
 ) {
+    debug_assert!(run.graphemes.is_sorted() && run.units.is_sorted() && run.units.last().is_none_or(|&u| u as usize <= run.text.len()));
+    if !(run.size.is_finite() && run.size > 0.0) {
+        if let Some(&first_unit) = run.units.first() {
+            let lo = run.graphemes.partition_point(|&g| g < first_unit);
+            let hi = run.graphemes.partition_point(|&g| (g as usize) < run.text.len());
+            out.extend(std::iter::repeat_n(PlatformGlyph { id: BLANK, advance: 0.0, x_offset: 0.0 }, hi.saturating_sub(lo)));
+        }
+        return;
+    }
     let weight = canvas_weight_for_run(run.weight, run.text);
     let lang = run.language.unwrap_or("");
     let run_ascii = run.text.is_ascii();
@@ -552,7 +561,6 @@ pub(super) fn shape_with(
     store.with_cache(|cache| {
         cache.sync_generation(current_gen);
         let bucket = cache.get_bucket(FontKeyRef { font: &scratch.font_buf, rtl: run.rtl, lang });
-        debug_assert!(run.graphemes.is_sorted() && run.units.is_sorted() && run.units.last().is_none_or(|&u| u as usize <= run.text.len()));
         let mut g_cursor = 0usize;
         for (u, &start) in run.units.iter().enumerate() {
             let (start, end) = (start as usize, end_of(run.text, u + 1, run.units));
