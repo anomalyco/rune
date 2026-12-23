@@ -4,15 +4,15 @@
 use super::super::{Kind, MediaSource, Meta};
 use super::abi::{GstState, GstStateChange, gst_api};
 use super::ffi::BusEvent;
+use super::lifecycle::{
+    STILL_TIMEOUT, StillPrerollEvent, drive_still_preroll, is_local_seekable_source,
+};
 use super::pipeline::{GstPipeline, POLL_NS};
 use super::state::{
     GST_SECOND, normalize_duration_ns, resolve_source_for_open, sanitize_time, secs_to_gst_ns,
 };
 use crate::native_surface::ByteFrame;
-use std::time::Duration;
 
-/// Maximum time headless `probe` / `decode` waits for GStreamer preroll or seek completion.
-const STILL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum frames scanned forward in headless `decode_at` before stopping.
 const MAX_STILL_SCAN: usize = 512;
 
@@ -31,33 +31,37 @@ impl StillDecoder {
     ) -> Result<(Option<Self>, Meta), String> {
         let api = gst_api()?;
         let resolved = resolve_source_for_open(source, headers)?;
-        let pipe = GstPipeline::build(api, &resolved, headers, kind, true)?;
-        if pipe.playbin().set_state(GstState::Paused) == GstStateChange::Failure {
-            let mut msg = "failed to open media with GStreamer".to_owned();
-            while let Some(ev) = pipe.bus().pop() {
-                if let BusEvent::Error { message, .. } = ev {
-                    msg = message;
-                    break;
+        let local_seekable = is_local_seekable_source(&resolved);
+        let (pipe, stream_has_audio) = drive_still_preroll(
+            STILL_TIMEOUT,
+            local_seekable,
+            rune_core::time::now,
+            |choice| {
+                let pipe = GstPipeline::build(api, &resolved, headers, kind, true, choice)?;
+                if pipe.playbin().set_state(GstState::Paused) == GstStateChange::Failure {
+                    let mut msg = "failed to open media with GStreamer".to_owned();
+                    while let Some(ev) = pipe.bus().pop() {
+                        if let BusEvent::Error { message, .. } = ev {
+                            msg = message;
+                            break;
+                        }
+                    }
+                    return Err(msg);
                 }
-            }
-            return Err(msg);
-        }
-
-        let start = rune_core::time::now();
-        let mut stream_has_audio = None;
-        loop {
-            if start.elapsed() > STILL_TIMEOUT {
-                return Err("timed out waiting for GStreamer preroll".into());
-            }
-            if let Some(ev) = pipe.bus().timed_pop(POLL_NS) {
-                match ev {
-                    BusEvent::AsyncDone => break,
-                    BusEvent::Error { message, .. } => return Err(message),
-                    BusEvent::StreamCollection { has_audio } => stream_has_audio = Some(has_audio),
-                    _ => {}
-                }
-            }
-        }
+                let used_playbin3 = pipe.used_playbin3;
+                Ok((pipe, used_playbin3))
+            },
+            |pipe| {
+                pipe.bus().timed_pop(POLL_NS).map(|ev| match ev {
+                    BusEvent::AsyncDone => StillPrerollEvent::AsyncDone,
+                    BusEvent::Error { message, .. } => StillPrerollEvent::Error(message),
+                    BusEvent::StreamCollection { has_audio } => {
+                        StillPrerollEvent::StreamCollection { has_audio }
+                    }
+                    _ => StillPrerollEvent::Other,
+                })
+            },
+        )?;
 
         let duration = normalize_duration_ns(pipe.playbin().query_duration_ns());
         let sound = pipe.detect_has_audio(kind, stream_has_audio);
