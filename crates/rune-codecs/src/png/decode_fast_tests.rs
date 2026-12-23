@@ -158,7 +158,7 @@ fn build_adam7_filtered(
 fn unfilter_row_and_shifted_match_scalar_reference() {
     let mut seed = 0x51a7_2026_c0de_cafeu64;
     for bpp in [1usize, 2, 3, 4, 6, 8] {
-        for len in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 12, 15, 16, 17, 31, 32, 33, 64, 97] {
+        for len in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 12, 15, 16, 17, 31, 32, 33, 64, 97, 129] {
             seed = seed.wrapping_add(1);
             let src = prng_bytes(seed, len);
             let prev = prng_bytes(seed.wrapping_mul(3), len);
@@ -171,7 +171,10 @@ fn unfilter_row_and_shifted_match_scalar_reference() {
                     unfilter_row(f, bpp, p, &src, &mut dst).unwrap();
                     assert_eq!(dst, expected, "row f={f} bpp={bpp} len={len} prev={use_prev}");
 
-                    for shift in [1usize, 2, 3, 4, 5, 7, 8, 15, 16, 17, 32, len.max(1) + 2] {
+                    for shift in [
+                        1usize, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 97,
+                        len.max(1) + 2,
+                    ] {
                         let mut buf = vec![0xaau8; shift + len];
                         buf[shift..].copy_from_slice(&src);
                         unfilter_row_shifted(f, bpp, p, &mut buf, len, shift).unwrap();
@@ -587,4 +590,106 @@ fn adam7_interlaced_and_limits_and_invalid_filters() {
         Err(CodecError::MemoryLimitExceeded { .. })
     ));
     assert!(decode_rgba8(&tight_rgba, DecodeLimits::new(16, 16, 256, 68)).is_ok());
+}
+
+#[test]
+fn multi_idat_up_heavy_rgba8_and_adler32_verification() {
+    // Verify branchless Paeth predictor parity with RFC 2083 on boundary and tie-breaking triples.
+    let vals = [0u8, 1, 2, 127, 128, 129, 254, 255];
+    for &a in &vals {
+        for &b in &vals {
+            for &c in &vals {
+                let p = i16::from(a) + i16::from(b) - i16::from(c);
+                let pa = (p - i16::from(a)).abs();
+                let pb = (p - i16::from(b)).abs();
+                let pc = (p - i16::from(c)).abs();
+                let expected = if pa <= pb && pa <= pc {
+                    a
+                } else if pb <= pc {
+                    b
+                } else {
+                    c
+                };
+                assert_eq!(paeth_predictor(a, b, c), expected, "a={a} b={b} c={c}");
+            }
+        }
+    }
+
+    // Mostly-white 160x96 RGBA8 page (row_bytes = 640 > height = 96) with mixed None/Sub/Paeth/Up
+    // rows, crossing both `shift < 64` and `shift >= 64` in `unfilter_row_shifted`, split across
+    // multiple IDAT chunks so `inflate_run` exercises incremental growth without re-zeroing.
+    let (w, h) = (160u32, 96u32);
+    let rb = (w as usize) * 4;
+    let mut pixels = vec![255u8; rb * (h as usize)];
+    for y in 12..84usize {
+        if y % 6 < 3 {
+            for x in 16..144usize {
+                if (x + y) % 5 == 0 {
+                    let i = y * rb + x * 4;
+                    let v = ((x * 13 + y * 7) & 0x7f) as u8;
+                    pixels[i] = v;
+                    pixels[i + 1] = v;
+                    pixels[i + 2] = v;
+                }
+            }
+        }
+    }
+
+    let mut filtered = Vec::with_capacity((h as usize) * (rb + 1));
+    let mut frow = vec![0u8; rb];
+    for y in 0..(h as usize) {
+        let rf = match y {
+            0..=2 => RowFilter::None,
+            3..=6 => RowFilter::Sub,
+            y if y % 11 == 0 => RowFilter::Paeth,
+            _ => RowFilter::Up,
+        };
+        let prev = if y == 0 { &[][..] } else { &pixels[(y - 1) * rb..y * rb] };
+        let cur = &pixels[y * rb..(y + 1) * rb];
+        filter_row(rf, 4, prev, cur, &mut frow);
+        filtered.push(rf as u8);
+        filtered.extend_from_slice(&frow);
+    }
+
+    let mut zlib = compress_zlib(&filtered, 6);
+    let build_multi_idat = |stream: &[u8]| {
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = ColorType::Rgba as u8;
+        let mut out = Vec::from(PNG_SIGNATURE);
+        out.extend_from_slice(&make_chunk(*b"IHDR", &ihdr));
+        let step = (stream.len() / 5).max(1);
+        for part in stream.chunks(step) {
+            out.extend_from_slice(&make_chunk(*b"IDAT", part));
+        }
+        out.extend_from_slice(&make_chunk(*b"IEND", &[]));
+        out
+    };
+
+    let limits = DecodeLimits::default();
+    let multi_png = build_multi_idat(&zlib);
+    assert_eq!(decode_rgba8(&multi_png, limits).unwrap().pixels, pixels);
+
+    // Flipping the Adler-32 trailer byte must still be rejected on both single- and multi-IDAT paths.
+    *zlib.last_mut().unwrap() ^= 0x01;
+    let bad_multi = build_multi_idat(&zlib);
+    assert_eq!(
+        decode_rgba8(&bad_multi, limits),
+        Err(CodecError::Deflate(rune_deflate::DeflateError::ChecksumMismatch))
+    );
+    let mut bad_single = Vec::from(PNG_SIGNATURE);
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = ColorType::Rgba as u8;
+    bad_single.extend_from_slice(&make_chunk(*b"IHDR", &ihdr));
+    bad_single.extend_from_slice(&make_chunk(*b"IDAT", &zlib));
+    bad_single.extend_from_slice(&make_chunk(*b"IEND", &[]));
+    assert_eq!(
+        decode_rgba8(&bad_single, limits),
+        Err(CodecError::Deflate(rune_deflate::DeflateError::ChecksumMismatch))
+    );
 }
