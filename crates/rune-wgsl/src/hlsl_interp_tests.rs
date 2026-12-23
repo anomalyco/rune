@@ -187,7 +187,7 @@ fn fs(
     for expected in [
         "precise float4 vs(uint raw_id : LOC0) : SV_Position {",
         "nointerpolation uint vs_id(uint raw_id : LOC0) : TEXCOORD0 {",
-        "uint fs(precise float4 pos : SV_Position, nointerpolation uint id : TEXCOORD0, nointerpolation int implicit_i : TEXCOORD1, noperspective centroid float2 uv : TEXCOORD2, linear sample float2 st : TEXCOORD3) : SV_Target0 {",
+        "uint fs(nointerpolation uint id : TEXCOORD0, nointerpolation int implicit_i : TEXCOORD1, noperspective centroid float2 uv : TEXCOORD2, linear sample float2 st : TEXCOORD3, precise float4 pos : SV_Position) : SV_Target0 {",
     ] {
         assert!(hlsl.source.contains(expected), "missing `{expected}` in HLSL:\n{}", hlsl.source);
     }
