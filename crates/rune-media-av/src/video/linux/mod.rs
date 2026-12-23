@@ -48,6 +48,8 @@ mod pause_tests;
 mod pipeline;
 #[cfg(test)]
 mod pool_tests;
+#[cfg(test)]
+mod preroll_tests;
 pub(crate) mod state;
 #[cfg(target_os = "linux")]
 mod still;

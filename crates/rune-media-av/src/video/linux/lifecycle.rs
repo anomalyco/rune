@@ -4,8 +4,12 @@
 //! Kept free of `unsafe` and Linux-only FFI so every unit test runs on every host OS.
 
 use super::super::MediaStream;
+use super::gpu::{RenderGpuInfo, prefers_playbin};
+use super::state::ResolvedSource;
+use rune_core::time::Instant;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Maximum consecutive preroll pull/downgrade retries before waiting for the next bus
 /// `AsyncDone` renegotiation event.
@@ -248,6 +252,221 @@ impl MediaStreamSlot {
     pub(super) fn clear(&self) {
         let prev = crate::lock::lock(&self.0).take();
         drop(prev);
+    }
+}
+
+/// Playbin factory selection policy when constructing a Linux GStreamer pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PlaybinChoice {
+    /// Default selection ([`prefers_playbin`]).
+    Default,
+    /// Prefer `playbin` (`uridecodebin`/`decodebin`) over `playbin3` (`uridecodebin3`/
+    /// `decodebin3`), falling back to `playbin3` only if `playbin` is unavailable. Used when
+    /// rebuilding a stalled local preroll to sidestep the `uridecodebin3`/`decodebin3` activation
+    /// race (GStreamer #5450).
+    PreferPlaybin,
+}
+
+/// Resolves whether pipeline construction should try `playbin` before `playbin3`.
+#[inline]
+pub(super) fn should_use_playbin(
+    choice: PlaybinChoice,
+    gpu: Option<&RenderGpuInfo>,
+    skip_audio: bool,
+) -> bool {
+    match choice {
+        PlaybinChoice::Default => prefers_playbin(gpu, skip_audio),
+        PlaybinChoice::PreferPlaybin => true,
+    }
+}
+
+/// Maximum time headless `probe` / `decode` waits for GStreamer preroll or seek completion.
+pub(super) const STILL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Quiet bus-silence duration on a local, seekable source (`file://` or `appsrc://`) before
+/// tearing down and rebuilding the pipeline once with [`PlaybinChoice::PreferPlaybin`].
+///
+/// Measured from the start of preroll and reset whenever a bus message arrives on the current
+/// pipeline (`PrerollWatch::note_bus_activity`), so a slow but actively progressing open under
+/// load is not torn down early, while a wedged `playbin3` pipeline that falls silent after
+/// `decodebin3` reaches `PAUSED` (GStreamer #5450) recovers after 4 s inside both headless
+/// `STILL_TIMEOUT` (15 s) and live `LOAD_PATIENCE` (30 s). Uses the same 4 s grace duration as
+/// `macos::playback::MAX_PREROLL_GRACE`.
+pub(super) const LOCAL_PREROLL_RETRY_AFTER: Duration = Duration::from_secs(4);
+
+/// Error reported when a GStreamer pipeline does not finish prerolling within its deadline.
+pub(super) const PREROLL_TIMEOUT_ERROR: &str = "timed out waiting for GStreamer preroll";
+
+/// Returns `true` for local, seekable sources (`appsrc://` in-memory streams and local `file://`
+/// URIs) that can safely rebuild a fresh GStreamer pipeline on a preroll stall.
+pub(super) fn is_local_seekable_source(source: &ResolvedSource) -> bool {
+    match source {
+        ResolvedSource::AppSrc(_) => true,
+        ResolvedSource::Uri(uri) => {
+            uri.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        }
+    }
+}
+
+/// Returns `true` when a stalled preroll should schedule a single `playbin` retry: only for
+/// local, seekable sources whose initial pipeline actually instantiated `playbin3` (rebuilding a
+/// pipeline that already used `playbin` cannot sidestep GStreamer #5450).
+#[inline]
+pub(super) const fn can_retry_stalled_preroll(local_seekable: bool, used_playbin3: bool) -> bool {
+    local_seekable && used_playbin3
+}
+
+/// Action returned by [`PrerollWatch::poll`] while awaiting GStreamer preroll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PrerollAction {
+    /// Continue polling the pipeline bus.
+    Wait,
+    /// Tear down the stalled pipeline and rebuild it once with [`PlaybinChoice::PreferPlaybin`].
+    RetryWithPlaybin,
+    /// Overall preroll deadline elapsed; fail cleanly.
+    TimedOut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrerollPhase {
+    /// Initial attempt on a local, seekable source: eligible to rebuild once at `retry_at`.
+    FirstRetryable { retry_at: Instant, deadline: Instant },
+    /// Initial (and only) attempt on a remote/non-local source, post-`AsyncDone` dmabuf
+    /// renegotiation, or a timeout shorter than [`LOCAL_PREROLL_RETRY_AFTER`].
+    SingleAttempt { deadline: Instant },
+    /// Rebuilt retry pipeline; fails at `deadline` with no further rebuilds.
+    Retried { deadline: Instant },
+    /// Overall deadline elapsed.
+    TimedOut,
+}
+
+/// Pure-Rust preroll deadline and single-retry state machine shared by headless `StillDecoder`
+/// and the live GStreamer playback worker (initial preroll and unpark/reopen preroll).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PrerollWatch {
+    phase: PrerollPhase,
+}
+
+impl PrerollWatch {
+    /// Starts watching preroll from `now` with overall budget `timeout`.
+    ///
+    /// Pass `retry_playbin3 = true` only when [`can_retry_stalled_preroll`] holds (a local,
+    /// seekable source whose first pipeline used `playbin3`).
+    pub(super) fn start(now: Instant, timeout: Duration, retry_playbin3: bool) -> Self {
+        let deadline = now + timeout;
+        let phase = if retry_playbin3 && LOCAL_PREROLL_RETRY_AFTER < timeout {
+            PrerollPhase::FirstRetryable { retry_at: now + LOCAL_PREROLL_RETRY_AFTER, deadline }
+        } else {
+            PrerollPhase::SingleAttempt { deadline }
+        };
+        Self { phase }
+    }
+
+    /// Returns the [`PlaybinChoice`] for the current preroll attempt.
+    pub(super) const fn playbin_choice(&self) -> PlaybinChoice {
+        match self.phase {
+            PrerollPhase::FirstRetryable { .. } | PrerollPhase::SingleAttempt { .. } => {
+                PlaybinChoice::Default
+            }
+            PrerollPhase::Retried { .. } | PrerollPhase::TimedOut => PlaybinChoice::PreferPlaybin,
+        }
+    }
+
+    /// Advances the quiet-stall retry threshold after a bus message arrives on the current
+    /// pipeline, without extending the overall `deadline`.
+    pub(super) fn note_bus_activity(&mut self, now: Instant) {
+        if let PrerollPhase::FirstRetryable { retry_at, .. } = &mut self.phase {
+            *retry_at = (*retry_at).max(now + LOCAL_PREROLL_RETRY_AFTER);
+        }
+    }
+
+    /// Prevents rebuilding the pipeline once `AsyncDone` has already arrived (for example while
+    /// awaiting a post-downgrade CPU video frame), while preserving the overall `deadline`.
+    pub(super) fn disarm_retry(&mut self) {
+        if let PrerollPhase::FirstRetryable { deadline, .. } = self.phase {
+            self.phase = PrerollPhase::SingleAttempt { deadline };
+        }
+    }
+
+    /// Evaluates the watchdog at `now`, advancing into `Retried` or `TimedOut` when due.
+    pub(super) fn poll(&mut self, now: Instant) -> PrerollAction {
+        match self.phase {
+            PrerollPhase::FirstRetryable { retry_at, deadline } => {
+                if now > deadline {
+                    self.phase = PrerollPhase::TimedOut;
+                    PrerollAction::TimedOut
+                } else if now >= retry_at {
+                    self.phase = PrerollPhase::Retried { deadline };
+                    PrerollAction::RetryWithPlaybin
+                } else {
+                    PrerollAction::Wait
+                }
+            }
+            PrerollPhase::SingleAttempt { deadline } | PrerollPhase::Retried { deadline } => {
+                if now > deadline {
+                    self.phase = PrerollPhase::TimedOut;
+                    PrerollAction::TimedOut
+                } else {
+                    PrerollAction::Wait
+                }
+            }
+            PrerollPhase::TimedOut => PrerollAction::TimedOut,
+        }
+    }
+}
+
+/// Bus events relevant to headless `StillDecoder::open` preroll.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum StillPrerollEvent {
+    AsyncDone,
+    Error(String),
+    StreamCollection { has_audio: bool },
+    Other,
+}
+
+/// Drives synchronous headless preroll (`StillDecoder::open`) with [`PrerollWatch`]:
+/// rebuilds once with [`PlaybinChoice::PreferPlaybin`] on a stalled local, seekable `playbin3`
+/// pipeline (dropping the stalled pipeline before constructing its replacement and resetting
+/// `stream_has_audio`), skips retrying if the initial pipeline already used `playbin`, fails
+/// immediately on pipeline/bus errors, and bounds total wait to `timeout`.
+pub(super) fn drive_still_preroll<P>(
+    timeout: Duration,
+    local_seekable: bool,
+    mut now: impl FnMut() -> Instant,
+    mut build_and_pause: impl FnMut(PlaybinChoice) -> Result<(P, bool), String>,
+    mut poll_bus: impl FnMut(&P) -> Option<StillPrerollEvent>,
+) -> Result<(P, Option<bool>), String> {
+    let start = now();
+    let (mut pipe, used_playbin3) = build_and_pause(PlaybinChoice::Default)?;
+    let mut watch =
+        PrerollWatch::start(start, timeout, can_retry_stalled_preroll(local_seekable, used_playbin3));
+    loop {
+        let mut stream_has_audio = None;
+        loop {
+            if let Some(ev) = poll_bus(&pipe) {
+                match ev {
+                    StillPrerollEvent::AsyncDone => return Ok((pipe, stream_has_audio)),
+                    StillPrerollEvent::Error(message) => return Err(message),
+                    StillPrerollEvent::StreamCollection { has_audio } => {
+                        stream_has_audio = Some(has_audio);
+                        watch.note_bus_activity(now());
+                    }
+                    StillPrerollEvent::Other => {
+                        watch.note_bus_activity(now());
+                    }
+                }
+            }
+            match watch.poll(now()) {
+                PrerollAction::Wait => {}
+                PrerollAction::RetryWithPlaybin => {
+                    drop(pipe);
+                    let (rebuilt, _) = build_and_pause(watch.playbin_choice())?;
+                    pipe = rebuilt;
+                    break;
+                }
+                PrerollAction::TimedOut => return Err(PREROLL_TIMEOUT_ERROR.into()),
+            }
+        }
     }
 }
 
