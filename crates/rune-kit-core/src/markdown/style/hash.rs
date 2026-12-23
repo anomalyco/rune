@@ -260,6 +260,9 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
         list_gap,
         strong_weight,
         strong_color,
+        emphasis_color,
+        list_bullet_color,
+        list_number_color,
         table_outline,
         table_rule,
         table_col_rule,
@@ -367,8 +370,8 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
     }
     for c in [
         inline_code_text, quote_text, heading_color, code_text, plain_code_text, link_hover, shortcut_border,
-        strong_color, table_outline, table_col_rule, table_row_hover, table_head_rule, highlight_fg,
-        highlight_current_fg,
+        strong_color, emphasis_color, list_bullet_color, list_number_color, table_outline, table_col_rule,
+        table_row_hover, table_head_rule, highlight_fg, highlight_current_fg,
     ] {
         hash_opt_color(c, state);
     }
@@ -585,6 +588,9 @@ mod tests {
         // One builder per `style_setters!` arm.
         assert_invalidates(&base, base_true, "text", |s| s.text(c1));
         assert_invalidates(&base, base_true, "heading_color", |s| s.heading_color(c1));
+        assert_invalidates(&base, base_true, "emphasis_color", |s| s.emphasis_color(c1));
+        assert_invalidates(&base, base_true, "list_bullet_color", |s| s.list_bullet_color(c1));
+        assert_invalidates(&base, base_true, "list_number_color", |s| s.list_number_color(c1));
         assert_invalidates(&base, base_true, "code_block_radius", |s| s.code_block_radius(2.0));
         assert_invalidates(&base, base_true, "prose_width", |s| s.prose_width(420.0));
         assert_invalidates(&base, base_true, "prose_text_width", |s| s.prose_text_width(420.0));
