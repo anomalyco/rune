@@ -1,10 +1,10 @@
 //! macOS 14+ unified `NSView` `CADisplayLink` adapter and ProMotion `CAFrameRateRange` policy.
 //!
 //! On macOS 14+ (runtime-checked via `-[NSView respondsToSelector:@selector(displayLinkWithTarget:selector:)]`),
-//! [`CaDisplayLink`] attaches a single `CADisplayLink` on `NSRunLoop.mainRunLoop` in
-//! `NSRunLoopCommonModes` to drive BOTH frame pacing (via `timestamp` / `targetTimestamp` /
-//! `duration` on the `CACurrentMediaTime` clock) AND ProMotion `preferredFrameRateRange` votes,
-//! eliminating the background `CVDisplayLink` thread and duplicate second link on 120 Hz panels.
+//! [`CaDisplayLink`] attaches a `CADisplayLink` on the shared `rune-display-link` run-loop thread
+//! in `NSRunLoopCommonModes` (avoiding AppKit's main-thread update-cycle phase shift on secondary
+//! displays) to drive BOTH frame pacing (via `timestamp` / `targetTimestamp` / `duration` on the
+//! `CACurrentMediaTime` clock) AND ProMotion `preferredFrameRateRange` votes.
 //!
 //! When an active unified link is uncapped at `<= 60.5 Hz` (60 Hz panels) or capped in the 60 Hz
 //! band (Low Power Mode, `ThermalState::Fair` unsteered, or `ThermalState::Serious` steered),
@@ -425,6 +425,8 @@ mod native;
 
 #[cfg(target_os = "macos")]
 pub(crate) use native::{CaDisplayLink, PromotionHint, current_media_time, screen_max_refresh_hz};
+#[cfg(all(target_os = "macos", test))]
+use native::run_on_bg_for_test;
 
 #[cfg(test)]
 #[path = "promotion_tests.rs"]

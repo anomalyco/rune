@@ -236,7 +236,23 @@ mod native {
     }
 
     impl DisplayWakeObserver {
-        pub(crate) fn new(signal: Arc<WakeSignal>, wake: crate::runtime::Waker) -> Option<Self> {
+        pub(crate) fn new_for_window(
+            window: &winit::window::Window,
+            signal: Arc<WakeSignal>,
+            wake: crate::runtime::Waker,
+        ) -> Option<Self> {
+            let ns_win = crate::platform::macos::ns_window(window);
+            let win_ptr = ns_win
+                .as_ref()
+                .map_or(std::ptr::null(), |w| Retained::as_ptr(w).cast::<AnyObject>());
+            Self::new_with_window(win_ptr, signal, wake)
+        }
+
+        fn new_with_window(
+            window_ptr: *const AnyObject,
+            signal: Arc<WakeSignal>,
+            wake: crate::runtime::Waker,
+        ) -> Option<Self> {
             let _mtm = MainThreadMarker::new()?;
             let workspace_center: Option<Retained<AnyObject>> =
                 AnyClass::get(c"NSWorkspace").and_then(|cls| {
@@ -255,7 +271,37 @@ mod native {
                     // SAFETY: `+[NSNotificationCenter defaultCenter]` is a Foundation singleton.
                     unsafe { msg_send![cls, defaultCenter] }
                 });
-            Self::from_centers(workspace_center, default_center, signal, wake)
+            let mut obs = Self::from_centers(
+                workspace_center,
+                default_center.clone(),
+                Arc::clone(&signal),
+                Arc::clone(&wake),
+            );
+            if let Some(center) = default_center
+                && !window_ptr.is_null()
+                && let Some(token) = add_observer_for(
+                    &center,
+                    "NSWindowDidChangeScreenNotification",
+                    window_ptr,
+                    move || {
+                        if signal.record_notice(DisplayNotice::Reconfigured) {
+                            wake();
+                        }
+                    },
+                )
+            {
+                if let Some(existing) = &mut obs {
+                    existing.default_tokens.push(token);
+                } else {
+                    obs = Some(Self {
+                        workspace_center: None,
+                        workspace_tokens: Vec::new(),
+                        default_center: Some(center),
+                        default_tokens: vec![token],
+                    });
+                }
+            }
+            obs
         }
 
         pub(crate) fn from_centers(
@@ -332,20 +378,28 @@ mod native {
         name: &str,
         handler: impl Fn() + 'static,
     ) -> Option<Retained<AnyObject>> {
+        add_observer_for(center, name, std::ptr::null(), handler)
+    }
+
+    fn add_observer_for(
+        center: &AnyObject,
+        name: &str,
+        object: *const AnyObject,
+        handler: impl Fn() + 'static,
+    ) -> Option<Retained<AnyObject>> {
         let block = block2::RcBlock::new(move |_: *mut AnyObject| {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&handler)).is_err() {
                 eprintln!("rune: display link notification callback panicked");
             }
         });
         let ns_name = NSString::from_str(name);
-        // SAFETY: `center` is a live `NSNotificationCenter`;
-        // `addObserverForName:object:queue:usingBlock:` copies `block` and returns a retained opaque
-        // observer token removed in `DisplayWakeObserver::drop`.
+        // SAFETY: `center` is a live `NSNotificationCenter`, and `object` is either null or a
+        // live `NSWindow` whose observer token is removed in `DisplayWakeObserver::drop`.
         unsafe {
             msg_send![
                 center,
                 addObserverForName: &*ns_name,
-                object: std::ptr::null::<AnyObject>(),
+                object: object,
                 queue: std::ptr::null::<AnyObject>(),
                 usingBlock: &*block
             ]

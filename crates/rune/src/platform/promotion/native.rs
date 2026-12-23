@@ -1,8 +1,10 @@
 //! The macOS 14+ `NSView` `CADisplayLink` handles: the unified [`CaDisplayLink`] that paces
 //! frames and votes ProMotion rates, and the [`PromotionHint`] beside `CVDisplayLink`.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use objc2::encode::{Encode, Encoding};
 use objc2::rc::{Retained, Weak};
@@ -24,6 +26,233 @@ unsafe extern "C" {
     // common-modes pseudo-mode; a freshly allocated `NSString` with the same text is treated
     // as an ordinary mode name and never ticks.
     static NSRunLoopCommonModes: &'static NSString;
+    // SAFETY: immutable Foundation extern static for the default run-loop mode
+    // (toll-free bridged to `kCFRunLoopDefaultMode`).
+    static NSDefaultRunLoopMode: &'static NSString;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRetain(cf: *const c_void) -> *const c_void;
+    fn CFRunLoopGetCurrent() -> *mut c_void;
+    fn CFRunLoopRunInMode(
+        mode: *const c_void,
+        seconds: f64,
+        return_after_source_handled: u8,
+    ) -> i32;
+    fn CFRunLoopSourceCreate(
+        allocator: *const c_void,
+        order: isize,
+        context: *mut CfRunLoopSourceContext,
+    ) -> *mut c_void;
+    fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+    fn CFRunLoopSourceSignal(source: *mut c_void);
+    fn CFRunLoopWakeUp(rl: *mut c_void);
+}
+
+#[repr(C)]
+struct CfRunLoopSourceContext {
+    version: isize,
+    info: *mut c_void,
+    retain: Option<extern "C" fn(*const c_void) -> *const c_void>,
+    release: Option<extern "C" fn(*const c_void)>,
+    copy_description: Option<extern "C" fn(*const c_void) -> *const c_void>,
+    equal: Option<extern "C" fn(*const c_void, *const c_void) -> u8>,
+    hash: Option<extern "C" fn(*const c_void) -> usize>,
+    schedule: Option<extern "C" fn(*mut c_void, *mut c_void, *const c_void)>,
+    cancel: Option<extern "C" fn(*mut c_void, *mut c_void, *const c_void)>,
+    perform: Option<extern "C" fn(*mut c_void)>,
+}
+
+type BgJob = Box<dyn FnOnce() + Send>;
+
+struct SendObj(Retained<AnyObject>);
+// SAFETY: Objective-C retain/release is atomic and thread-safe; callers only transfer
+// `CADisplayLink` handles between the main thread and `DisplayLinkThread` for
+// `addToRunLoop:forMode:` registration.
+unsafe impl Send for SendObj {}
+impl SendObj {
+    fn into_inner(self) -> Retained<AnyObject> {
+        self.0
+    }
+}
+
+/// Shared, lazily spawned high-priority run-loop thread hosting macOS 14+ `CADisplayLink`
+/// callbacks off `NSRunLoop.mainRunLoop`.
+///
+/// Running `CADisplayLink` on the main run loop under `[NSApp run]` causes AppKit's update cycle
+/// to deliver ticks on the primary display's phase, shifting windows on secondary displays by the
+/// inter-display phase offset. Hosting the links on a dedicated `NSRunLoop` avoids that shift
+/// while sleeping with zero wakeups whenever all attached links are paused or invalidated.
+struct DisplayLinkThread {
+    run_loop: usize,
+    source: usize,
+    queue: Arc<Mutex<VecDeque<BgJob>>>,
+}
+
+static DISPLAY_LINK_THREAD: OnceLock<Option<DisplayLinkThread>> = OnceLock::new();
+
+extern "C" fn drain_bg_jobs(info: *mut c_void) {
+    if info.is_null() {
+        return;
+    }
+    // SAFETY: `info` was produced via `Arc::into_raw` for the process-lifetime `DisplayLinkThread`
+    // queue and is never freed.
+    let queue = unsafe { &*info.cast::<Mutex<VecDeque<BgJob>>>() };
+    loop {
+        let next = crate::sync::lock_unpoisoned(queue).pop_front();
+        let Some(job) = next else { break };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            objc2::rc::autoreleasepool(|_| job());
+        }));
+    }
+}
+
+fn set_interactive_qos() {
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+    }
+    // SAFETY: sets the calling thread's own QoS class to `QOS_CLASS_USER_INTERACTIVE`.
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
+impl DisplayLinkThread {
+    fn get() -> Option<&'static Self> {
+        DISPLAY_LINK_THREAD.get_or_init(Self::spawn).as_ref()
+    }
+
+    fn existing() -> Option<&'static Self> {
+        DISPLAY_LINK_THREAD.get().and_then(Option::as_ref)
+    }
+
+    fn spawn() -> Option<Self> {
+        let (tx, rx) = mpsc::sync_channel::<Option<Self>>(0);
+        let spawned = std::thread::Builder::new()
+            .name("rune-display-link".into())
+            .spawn(move || {
+                set_interactive_qos();
+                let queue = Arc::new(Mutex::new(VecDeque::<BgJob>::new()));
+                // Keep a live reference for `drain_bg_jobs` for the lifetime of this daemon thread.
+                let info = Arc::into_raw(Arc::clone(&queue)).cast_mut().cast::<c_void>();
+                let mut ctx = CfRunLoopSourceContext {
+                    version: 0,
+                    info,
+                    retain: None,
+                    release: None,
+                    copy_description: None,
+                    equal: None,
+                    hash: None,
+                    schedule: None,
+                    cancel: None,
+                    perform: Some(drain_bg_jobs),
+                };
+                // SAFETY: `CFRunLoopGetCurrent` returns the current thread's run loop; `source`
+                // and `run_loop` are retained and kept alive for the lifetime of this thread.
+                // `NSRunLoopCommonModes` and `NSDefaultRunLoopMode` are toll-free bridged to
+                // `kCFRunLoopCommonModes` and `kCFRunLoopDefaultMode`.
+                let (cf_rl, source) = unsafe {
+                    let rl = CFRunLoopGetCurrent();
+                    let src = CFRunLoopSourceCreate(std::ptr::null(), 0, &mut ctx);
+                    if rl.is_null() || src.is_null() {
+                        drop(Arc::from_raw(info.cast::<Mutex<VecDeque<BgJob>>>()));
+                        let _ = tx.send(None);
+                        return;
+                    }
+                    let common_s: &NSString = NSRunLoopCommonModes;
+                    let common = std::ptr::from_ref(common_s).cast::<c_void>();
+                    CFRunLoopAddSource(rl, src, common);
+                    // Ensure Foundation initializes `NSRunLoop` on this thread before links attach.
+                    if let Some(rl_cls) = AnyClass::get(c"NSRunLoop") {
+                        let _: *mut AnyObject = msg_send![rl_cls, currentRunLoop];
+                    }
+                    CFRetain(rl);
+                    (rl, src)
+                };
+                let handle = Self {
+                    run_loop: cf_rl as usize,
+                    source: source as usize,
+                    queue,
+                };
+                if tx.send(Some(handle)).is_err() {
+                    return;
+                }
+                const CF_RUN_LOOP_RUN_FINISHED: i32 = 1;
+                const LONG_WAIT_SECS: f64 = 1.0e10;
+                // SAFETY: `NSDefaultRunLoopMode` is toll-free bridged to `kCFRunLoopDefaultMode`;
+                // `CFRunLoopRunInMode` blocks in the kernel with zero wakeups while all links are
+                // paused or invalidated, and returns after each handled source to drain the pool.
+                loop {
+                    let result = objc2::rc::autoreleasepool(|_| unsafe {
+                        let mode_s: &NSString = NSDefaultRunLoopMode;
+                        let mode = std::ptr::from_ref(mode_s).cast::<c_void>();
+                        CFRunLoopRunInMode(mode, LONG_WAIT_SECS, 1)
+                    });
+                    if result == CF_RUN_LOOP_RUN_FINISHED {
+                        break;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            return None;
+        }
+        rx.recv().ok().flatten()
+    }
+
+    fn run_sync(&self, f: impl FnOnce() + Send + 'static) {
+        // SAFETY: `CFRunLoopGetCurrent` is always safe and returns the calling thread's run loop.
+        if unsafe { CFRunLoopGetCurrent() } as usize == self.run_loop {
+            f();
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel::<()>(0);
+        crate::sync::lock_unpoisoned(&self.queue).push_back(Box::new(move || {
+            let _done = tx;
+            f();
+        }));
+        // SAFETY: `source` and `run_loop` are live, retained CoreFoundation objects for the
+        // process lifetime, and both `CFRunLoopSourceSignal` and `CFRunLoopWakeUp` are thread-safe.
+        unsafe {
+            CFRunLoopSourceSignal(self.source as *mut c_void);
+            CFRunLoopWakeUp(self.run_loop as *mut c_void);
+        }
+        let _ = rx.recv();
+    }
+
+    fn attach_link(&self, link: &Retained<AnyObject>) -> bool {
+        let link = SendObj(Retained::clone(link));
+        let ok = Arc::new(AtomicBool::new(false));
+        let ok_bg = Arc::clone(&ok);
+        self.run_sync(move || {
+            let link = link.into_inner();
+            let Some(rl_cls) = AnyClass::get(c"NSRunLoop") else { return };
+            // SAFETY: running on `DisplayLinkThread`; `+[NSRunLoop currentRunLoop]` is safe on its
+            // owning thread, and `NSRunLoopCommonModes` is the linked Foundation extern static.
+            unsafe {
+                let run_loop: *mut AnyObject = msg_send![rl_cls, currentRunLoop];
+                if run_loop.is_null() {
+                    return;
+                }
+                let _: () = msg_send![&*link, addToRunLoop: run_loop, forMode: NSRunLoopCommonModes];
+            }
+            ok_bg.store(true, Ordering::Release);
+        });
+        ok.load(Ordering::Acquire)
+    }
+
+    /// Waits for any currently executing tick or queued job on this thread to finish.
+    fn barrier(&self) {
+        self.run_sync(|| {});
+    }
+}
+
+#[cfg(test)]
+pub(super) fn run_on_bg_for_test(f: impl FnOnce() + Send + 'static) {
+    if let Some(thread) = DisplayLinkThread::get() {
+        thread.run_sync(f);
+    }
 }
 
 #[link(name = "QuartzCore", kind = "framework")]
@@ -53,7 +282,7 @@ fn add_link_to_main_run_loop(link: &AnyObject) -> bool {
 }
 
 fn invalidate_raw_link(link: &AnyObject) {
-    // SAFETY: invalidating detaches `CADisplayLink` from `NSRunLoop.mainRunLoop` and breaks
+    // SAFETY: invalidating detaches `CADisplayLink` from its registered run loop and breaks
     // its strong retain on its target.
     unsafe { let _: () = msg_send![link, invalidate]; }
 }
@@ -66,7 +295,7 @@ struct CaTargetIvars {
 }
 
 define_class!(
-    /// Main-run-loop `CADisplayLink` target holding only an atomic `alive` gate and lock-free
+    /// `CADisplayLink` target (invoked on [`DisplayLinkThread`]) holding only an atomic `alive` gate and lock-free
     /// tick callback (zero references to `NSView`, `NSWindow`, `CADisplayLink`, or
     /// `DisplayLink`) so `CADisplayLink`'s strong retain on its target cannot form a retain
     /// cycle and callbacks remain strictly lock-free with no re-entrant borrows.
@@ -84,7 +313,7 @@ define_class!(
             let (timestamp, target_timestamp, duration) = if link.is_null() {
                 (0.0, 0.0, 0.0)
             } else {
-                // SAFETY: `CADisplayLink` passes a live `CADisplayLink *` on the main thread;
+                // SAFETY: `CADisplayLink` passes a live `CADisplayLink *` on `DisplayLinkThread`;
                 // `timestamp`, `targetTimestamp`, and `duration` are `CFTimeInterval` (`f64`)
                 // readonly properties on macOS 14+ QuartzCore `CADisplayLink`.
                 unsafe {
@@ -114,20 +343,22 @@ impl CaDisplayLinkTarget {
     }
 }
 
-/// Unified macOS 14+ `NSView` `CADisplayLink` driving BOTH main-run-loop frame pacing AND
-/// `CAFrameRateRange` ProMotion voting without creating a background `CVDisplayLink` thread.
+/// Unified macOS 14+ `NSView` `CADisplayLink` driving BOTH frame pacing (on the shared
+/// `rune-display-link` run-loop thread, off AppKit's main-thread update cycle) AND
+/// `CAFrameRateRange` ProMotion voting.
 pub(crate) struct CaDisplayLink {
     view: Option<Weak<NSView>>,
     view_ptr: usize,
     link: Option<Retained<AnyObject>>,
     _target: Option<Retained<CaDisplayLinkTarget>>,
     alive: Arc<AtomicBool>,
+    attached_to_thread: bool,
     state: CaLinkState,
 }
 
 impl CaDisplayLink {
     /// Probes macOS 14+ `-[NSView displayLinkWithTarget:selector:]` on `window`'s content view
-    /// and registers a paused `CADisplayLink` on `NSRunLoop.mainRunLoop` in
+    /// and registers a paused `CADisplayLink` on the shared `rune-display-link` thread in
     /// `NSRunLoopCommonModes`. Returns `None` on macOS < 14, off the main thread, when no
     /// `NSView` exists, or if AppKit/Foundation cannot attach the link so `DisplayLink` falls
     /// back cleanly to `CVDisplayLink`.
@@ -146,7 +377,7 @@ impl CaDisplayLink {
         // SAFETY: `view` is a live main-thread `NSView` verified to respond to
         // `displayLinkWithTarget:selector:` above.
         let mut ca = unsafe { Self::attach_to_object(view_obj, Some(weak_view), view_ptr, on_tick)? };
-        if !ca.add_to_main_run_loop() {
+        if !ca.attach_to_thread() {
             ca.invalidate();
             return None;
         }
@@ -194,12 +425,20 @@ impl CaDisplayLink {
             link: Some(link),
             _target: Some(target),
             alive,
+            attached_to_thread: false,
             state: CaLinkState::new(supports_range),
         })
     }
 
-    fn add_to_main_run_loop(&self) -> bool {
-        self.link.as_deref().is_some_and(|link| add_link_to_main_run_loop(link))
+    pub(super) fn attach_to_thread(&mut self) -> bool {
+        let Some(link) = &self.link else { return false };
+        let Some(thread) = DisplayLinkThread::get() else { return false };
+        if thread.attach_link(link) {
+            self.attached_to_thread = true;
+            true
+        } else {
+            false
+        }
     }
 
     /// Whether `window`'s current content view is still the same live `NSView` this link was
@@ -241,13 +480,22 @@ impl CaDisplayLink {
         }
     }
 
-    /// Disarms the target, calls `-[CADisplayLink invalidate]` to detach from
-    /// `NSRunLoop.mainRunLoop` and break `CADisplayLink`'s strong retain on its target, and
-    /// releases both handles. Strictly idempotent.
+    /// Disarms the target, detaches the `CADisplayLink`, waits for any in-flight tick on
+    /// `DisplayLinkThread` to exit, and releases both handles. Strictly idempotent.
     pub(crate) fn invalidate(&mut self) {
-        self.alive.store(false, Ordering::Release);
+        self.alive.store(false, Ordering::SeqCst);
         let _ = self.state.invalidate();
-        if let Some(link) = self.link.take() { invalidate_raw_link(&link); }
+        let link = self.link.take();
+        if let Some(link) = &link {
+            invalidate_raw_link(link);
+        }
+        if self.attached_to_thread {
+            self.attached_to_thread = false;
+            if let Some(thread) = DisplayLinkThread::existing() {
+                thread.barrier();
+            }
+        }
+        drop(link);
         self._target = None;
     }
 

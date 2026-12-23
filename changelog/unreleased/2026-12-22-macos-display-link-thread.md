@@ -1,0 +1,1 @@
+- macOS: attach macOS 14+ `CADisplayLink` handles to a shared `QOS_CLASS_USER_INTERACTIVE` `rune-display-link` run-loop thread (off AppKit's main-thread update cycle) so windows on secondary displays receive ticks on their own phase with zero idle wakeups, synchronize `invalidate()` with a thread barrier, and rebuild on display changes and `NSWindowDidChangeScreenNotification`.

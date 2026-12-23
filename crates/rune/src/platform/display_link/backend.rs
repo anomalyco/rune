@@ -24,8 +24,8 @@ use crate::platform::promotion::{
 use crate::time::Instant;
 
 pub(super) enum NativeBackend {
-    /// macOS 14+: single main-run-loop `NSView` `CADisplayLink` driving frame pacing and
-    /// `CAFrameRateRange` ProMotion votes without a `CVDisplayLink` thread.
+    /// macOS 14+: `NSView` `CADisplayLink` on the shared `rune-display-link` run-loop thread
+    /// driving frame pacing and `CAFrameRateRange` ProMotion votes off AppKit's update cycle.
     Ca(CaDisplayLink),
     /// macOS 12–13 (or headless views without `NSView`): background-thread `CVDisplayLink`
     /// fallback paired with `PromotionHint`.

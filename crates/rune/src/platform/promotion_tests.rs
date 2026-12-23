@@ -672,6 +672,7 @@ mod test_mocks {
         pub(super) paused_writes: Mutex<Vec<bool>>,
         pub(super) range_writes: Mutex<Vec<FrameRateRange>>,
         pub(super) invalidations: AtomicUsize,
+        pub(super) attached_threads: Mutex<Vec<(std::thread::ThreadId, bool)>>,
         retained_target: AtomicPtr<AnyObject>,
     }
 
@@ -737,6 +738,14 @@ mod test_mocks {
             #[unsafe(method(setPreferredFrameRateRange:))]
             fn set_preferred_frame_rate_range(&self, range: FrameRateRange) {
                 crate::sync::lock_unpoisoned(&self.ivars().rec.range_writes).push(range);
+            }
+
+            #[unsafe(method(addToRunLoop:forMode:))]
+            fn add_to_run_loop(&self, rl: *mut AnyObject, mode: *const AnyObject) {
+                assert!(!rl.is_null() && !mode.is_null());
+                let is_main = objc2::MainThreadMarker::new().is_some();
+                crate::sync::lock_unpoisoned(&self.ivars().rec.attached_threads)
+                    .push((std::thread::current().id(), is_main));
             }
 
             #[unsafe(method(invalidate))]
@@ -953,4 +962,35 @@ fn macos_ca_display_link_range_updates_ticks_and_invalidate_cleanup() {
         1,
         "CaDisplayLinkTarget and closure must deallocate with zero retain cycles after invalidate",
     );
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+#[test]
+fn ca_display_link_shares_background_thread_and_barriers_on_invalidate() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use objc2::{rc::Retained, runtime::AnyObject};
+    let (r1, r2) = (Arc::new(test_mocks::MockLinkRecorder::default()), Arc::new(test_mocks::MockLinkRecorder::default()));
+    let (v1, v2) = (test_mocks::MockViewSupported::new(Arc::clone(&r1), false), test_mocks::MockViewSupported::new(Arc::clone(&r2), false));
+    let (ticks, finished, release) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (ticks_bg, fin_bg, rel_bg) = (Arc::clone(&ticks), Arc::clone(&finished), Arc::clone(&release));
+    // SAFETY: `v1` and `v2` are live mock NSObject views supporting `displayLinkWithTarget:selector:`.
+    let mut ca1 = unsafe { super::CaDisplayLink::attach_to_object(&*Retained::as_ptr(&v1).cast::<AnyObject>(), None, 0, move |_, _, _| { ticks_bg.fetch_add(1, Ordering::SeqCst); }) }.unwrap();
+    let mut ca2 = unsafe { super::CaDisplayLink::attach_to_object(&*Retained::as_ptr(&v2).cast::<AnyObject>(), None, 0, |_, _, _| {}) }.unwrap();
+    assert!(ca1.attach_to_thread() && ca2.attach_to_thread());
+    let (t1, t2) = (crate::sync::lock_unpoisoned(&r1.attached_threads).clone(), crate::sync::lock_unpoisoned(&r2.attached_threads).clone());
+    assert_eq!((t1.len(), t2.len(), t1[0].1, t1[0].0), (1, 1, false, t2[0].0));
+    let (tx, rx) = mpsc::sync_channel::<()>(0);
+    let holder = std::thread::spawn(move || super::run_on_bg_for_test(move || { let _ = tx.send(()); while !rel_bg.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(1)); } fin_bg.store(true, Ordering::SeqCst); }));
+    rx.recv().unwrap();
+    let unblocker = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(15)); release.store(true, Ordering::Release); });
+    ca1.invalidate();
+    assert!(finished.load(Ordering::SeqCst) && r1.target_ptr().is_null());
+    ca1.invalidate();
+    ca1.fire_test_tick();
+    assert_eq!(ticks.load(Ordering::SeqCst), 0);
+    ca2.invalidate();
+    holder.join().unwrap();
+    unblocker.join().unwrap();
 }

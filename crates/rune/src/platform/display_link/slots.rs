@@ -257,7 +257,7 @@ impl DisplayLink {
         }
     }
 
-    /// On macOS 14+ (`CADisplayLink` on `NSRunLoop.mainRunLoop`), pauses immediately so settling
+    /// On macOS 14+ (`CADisplayLink` on the `rune-display-link` thread), pauses immediately so settling
     /// idle produces zero main-thread coasting wakeups and drops any ProMotion vote at once
     /// (`setPaused:` is an in-process run-loop toggle without `CVDisplayLink` thread-start latency).
     ///
@@ -273,9 +273,9 @@ impl DisplayLink {
             // resuming on the next input, scroll, or animation paces cleanly on frame 0.
             for effect in self.core.coast_immediate() {
                 if effect == LinkEffect::StopLink {
+                    self.callback.pause_stopped();
                     self.stop_backend();
                     self.wake_signal.set_hw_running(false);
-                    self.callback.pause_stopped();
                 }
             }
             return;
@@ -309,6 +309,7 @@ impl DisplayLink {
         self.last_claim = None;
         for effect in self.core.stop() {
             if effect == LinkEffect::StopLink {
+                self.callback.pause_stopped();
                 self.stop_backend();
             }
         }

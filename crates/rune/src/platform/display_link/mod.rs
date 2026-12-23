@@ -3,9 +3,10 @@
 //! frame after rest, such as the first after a key press: it draws at once (`rested`).
 //!
 //! On macOS 14+ (runtime-checked via `-[NSView respondsToSelector:@selector(displayLinkWithTarget:selector:)]`),
-//! frame pacing and ProMotion `CAFrameRateRange` hints are unified onto a single main-run-loop
-//! `NSView` `CADisplayLink` (`NSRunLoopCommonModes`), avoiding both a background `CVDisplayLink`
-//! thread and a duplicate second link. On macOS 12–13 or views without an `NSView`, `CVDisplayLink`
+//! frame pacing and ProMotion `CAFrameRateRange` hints are unified onto a per-window `NSView`
+//! `CADisplayLink` hosted on the shared `rune-display-link` run-loop thread
+//! (`NSRunLoopCommonModes`), staying off AppKit's main-thread update cycle so secondary displays
+//! receive ticks on their own phase while sleeping at zero wakeups when paused. On macOS 12–13 or views without an `NSView`, `CVDisplayLink`
 //! remains the runtime fallback.
 //!
 //! When a visible window settles idle after presenting, macOS 14+ `CADisplayLink` pauses
@@ -163,7 +164,7 @@ impl DisplayLink {
             }
         };
         let wake_signal = Arc::new(WakeSignal::default());
-        let observers = DisplayWakeObserver::new(Arc::clone(&wake_signal), observer_wake);
+        let observers = DisplayWakeObserver::new_for_window(window, Arc::clone(&wake_signal), observer_wake);
         let mut pacing = Self {
             observers,
             backend: Some(backend),
@@ -199,6 +200,7 @@ impl DisplayLink {
     }
 
     fn stop_and_detach_link(&mut self) {
+        self.callback.pause_stopped();
         if let Some(backend) = self.backend.take() {
             backend.detach();
         }
@@ -319,6 +321,14 @@ impl DisplayLink {
         let monitor = window.current_monitor();
         let display = monitor.as_ref().map(|m| m.native_id());
         let changed = display != self.display;
+        if changed
+            && self.display.is_some()
+            && display.is_some()
+            && self.backend.as_ref().is_some_and(NativeBackend::is_ca)
+        {
+            let _ = self.rebuild(window);
+            return;
+        }
         let hardware_running = self.core.hardware_running();
         let nominal = self
             .backend
