@@ -21,8 +21,9 @@ pub use machine::{
     UrgentEffect, UrgentEvent, keep_alive_ticks, power_poll_due, step, step_urgent,
 };
 pub use rules::{
-    Opportunity, PacingSkip, defers_start, min_tick_lead, pacing_of, rested, tick_aim,
-    tick_is_fresh, tick_is_fresh_for_scroll,
+    AIM_RETURN_CONFIRM_TICKS, Opportunity, PacingSkip, TickAim, TickTarget, defers_start,
+    min_tick_lead, pacing_of, rested, step_tick_aim, tick_aim, tick_is_fresh,
+    tick_is_fresh_for_scroll,
 };
 #[doc(hidden)]
 pub use rules::{opportunity, permits};
@@ -33,7 +34,10 @@ pub use rules::{opportunity, permits};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClaimRollback {
     last_target: Option<Instant>,
+    last_raw_target: Option<Instant>,
     last_tick: Option<(Instant, Instant)>,
+    last_claimed_raw: Option<(Instant, Instant)>,
+    aim: TickAim,
     urgent: UrgentAdmission,
     drain_phase: DrainPhase,
 }
@@ -44,11 +48,20 @@ pub struct DisplayLinkCore {
     state: LinkState,
     last_present: Option<Instant>,
     last_target: Option<Instant>,
-    /// Prior paced `Opportunity::Tick` identity `(claimed_at, orig_target)` tracked separately
-    /// from late-submit `last_present` / bumped `last_target`; cleared on `Now`, `UrgentNow`,
-    /// drain skip, hard `stop`, or a frame whose own work (`at - claimed_at`) reached `period`,
-    /// and preserved across slight target overruns from delayed callback delivery and `Coasting`.
+    /// Unshifted hardware target of the most recent tick claim (or `now` on `Now` / `UrgentNow`,
+    /// bumped to `at` on CPU overrun `>= period`), used by spacing and `PresentDrain` so `TickAim`
+    /// shifts never drop a tick or look like extra latency.
+    last_raw_target: Option<Instant>,
+    /// Prior paced `Opportunity::Tick` identity `(claimed_at, orig_raw)` tracked separately from
+    /// late-submit `last_present` / bumped `last_target`; cleared on `Now`, `UrgentNow`, drain
+    /// skip, hard `stop`, or a frame whose own work (`at - claimed_at`) reached `period`, and
+    /// preserved across slight target overruns from delayed callback delivery and `Coasting`.
     last_tick: Option<(Instant, Instant)>,
+    /// `(aim, raw)` of the most recent `Opportunity::Tick` claim so `note_submitted` records the
+    /// unshifted hardware target even when `aim` was shifted one refresh forward.
+    last_claimed_raw: Option<(Instant, Instant)>,
+    /// Hysteretic aim mode for mapping a hardware tick's raw target to its predicted scanout.
+    aim: TickAim,
     /// Active precise trackpad scroll window (`PixelDelta` direct/momentum deltas).
     precise_scroll_until: Option<Instant>,
     period: Duration,
@@ -68,7 +81,10 @@ impl DisplayLinkCore {
             state: LinkState::Stopped,
             last_present: None,
             last_target: None,
+            last_raw_target: None,
             last_tick: None,
+            last_claimed_raw: None,
+            aim: TickAim::Current,
             precise_scroll_until: None,
             period,
             capped: false,
@@ -146,6 +162,7 @@ impl DisplayLinkCore {
         if !period.is_zero() {
             if self.period.abs_diff(period) > Duration::from_millis(1) {
                 self.drain.reset_for_display();
+                self.aim = TickAim::Current;
             }
             self.period = period;
         }
@@ -275,14 +292,19 @@ impl DisplayLinkCore {
     pub fn stop(&mut self) -> Effects<LinkEffect> {
         let _ = self.take_urgent();
         self.last_tick = None;
+        self.last_claimed_raw = None;
         self.precise_scroll_until = None;
         self.drain.reset_queue();
         step(&mut self.state, LinkEvent::Stop)
     }
 
     pub fn note_submitted(&mut self, drawable_seq: u64, target: Instant, cpu_work: Duration) {
+        let drain_target = match self.last_claimed_raw {
+            Some((aim, raw)) if aim == target => raw,
+            _ => target,
+        };
         self.drain
-            .record_submitted(drawable_seq, target, cpu_work, self.period);
+            .record_submitted(drawable_seq, drain_target, cpu_work, self.period);
     }
 
     pub fn note_presented(&mut self, drawable_seq: u64, presented_at: Option<Instant>) {
@@ -300,6 +322,27 @@ impl DisplayLinkCore {
 
     pub fn reset_display_drain(&mut self) {
         self.drain.reset_for_display();
+        self.aim = TickAim::Current;
+    }
+
+    /// Advances the hysteretic [`TickAim`] state for a resolved tick and returns its aim offset.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub fn aim_tick(
+        &mut self,
+        tick_age: Duration,
+        target_lead: Duration,
+        fresh: bool,
+        now: Instant,
+    ) -> Option<Duration> {
+        let was_rested = rested(self.last_present, self.last_target, now, self.period);
+        step_tick_aim(
+            &mut self.aim,
+            tick_age,
+            target_lead,
+            self.period,
+            fresh,
+            was_rested,
+        )
     }
 
     #[doc(hidden)]
@@ -312,10 +355,19 @@ impl DisplayLinkCore {
     pub fn rollback_snapshot(&self) -> ClaimRollback {
         ClaimRollback {
             last_target: self.last_target,
+            last_raw_target: self.last_raw_target,
             last_tick: self.last_tick,
+            last_claimed_raw: self.last_claimed_raw,
+            aim: self.aim,
             urgent: self.urgent,
             drain_phase: self.drain.phase(),
         }
+    }
+
+    /// Restores only the hysteretic [`TickAim`] mode after a duplicate or burst tick was rejected.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub fn restore_aim(&mut self, rollback: ClaimRollback) {
+        self.aim = rollback.aim;
     }
 
     /// Snapshot of pre-claim pacing state so an unchanged quiet `DisplayTick` can roll back a
@@ -335,7 +387,10 @@ impl DisplayLinkCore {
     /// claim this vsync slot.
     pub fn unclaim(&mut self, rollback: ClaimRollback) {
         self.last_target = rollback.last_target;
+        self.last_raw_target = rollback.last_raw_target;
         self.last_tick = rollback.last_tick;
+        self.last_claimed_raw = rollback.last_claimed_raw;
+        self.aim = rollback.aim;
         self.urgent = rollback.urgent;
         self.drain.restore_phase(rollback.drain_phase);
     }
@@ -352,19 +407,31 @@ impl DisplayLinkCore {
         stale_tick: bool,
         now: Instant,
     ) -> (Opportunity, Option<PacingSkip>) {
+        self.claim_tick_with_skip(tick.map(TickTarget::exact), stale_tick, now)
+    }
+
+    /// Like [`Self::claim_with_skip`], separating the unshifted hardware target (used for spacing
+    /// and `PresentDrain`) from the aimed scanout target returned in `Opportunity::Tick`.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub fn claim_tick_with_skip(
+        &mut self,
+        tick: Option<TickTarget>,
+        stale_tick: bool,
+        now: Instant,
+    ) -> (Opportunity, Option<PacingSkip>) {
         let period = self.frame_period_at(now);
         let urgent = self.take_urgent();
         let (candidate, rejected_reason) = match tick {
-            Some(target) => match rules::permits_paced_with_reason(
+            Some(resolved) => match rules::permits_paced_with_reason(
                 self.last_present,
-                self.last_target,
+                self.last_raw_target,
                 self.last_tick,
-                target,
+                resolved,
                 now,
                 period,
                 self.period,
             ) {
-                Ok(()) => (Opportunity::Tick(target), None),
+                Ok(()) => (Opportunity::Tick(resolved.aim), None),
                 Err(reason) if rested(self.last_present, self.last_target, now, period) => {
                     (Opportunity::Now, Some(reason))
                 }
@@ -376,22 +443,26 @@ impl DisplayLinkCore {
             None => (Opportunity::Wait, stale_tick.then_some(PacingSkip::Stale)),
         };
         let (next, skip) = match candidate {
-            Opportunity::Tick(target) => {
+            Opportunity::Tick(aim) => {
+                let raw = tick.map_or(aim, |resolved| resolved.raw);
                 let was_rested = rested(self.last_present, self.last_target, now, self.period);
                 match self.drain.on_tick_opportunity(
-                    self.last_target,
-                    target,
+                    self.last_raw_target,
+                    raw,
                     self.period,
                     was_rested,
                     urgent,
                 ) {
-                    TickDecision::Draw => (Opportunity::Tick(target), None),
+                    TickDecision::Draw => (Opportunity::Tick(aim), None),
                     TickDecision::Skip => {
-                        // Reserve this skipped vsync slot for the queued drawable draining out of
-                        // CAMetalLayer's FIFO so a mid-refresh wake cannot slip Opportunity::Now
-                        // into the gap before the next tick.
-                        self.last_target = Some(target);
+                        // Reserve the unshifted slot for spacing, and hold `last_target` past
+                        // this skipped refresh (even on tight-lead displays where `raw` passes a
+                        // few ms after `now`) so a mid-refresh wake cannot slip `Opportunity::Now`
+                        // in before the next tick.
+                        self.last_raw_target = Some(raw);
+                        self.last_target = Some(aim.max(now + self.period));
                         self.last_tick = None;
+                        self.last_claimed_raw = None;
                         return (Opportunity::Wait, Some(PacingSkip::Drain));
                     }
                 }
@@ -405,13 +476,18 @@ impl DisplayLinkCore {
             Opportunity::UrgentNow => (Opportunity::UrgentNow, None),
         };
         match next {
-            Opportunity::Tick(target) => {
-                self.last_target = Some(target);
-                self.last_tick = Some((now, target));
+            Opportunity::Tick(aim) => {
+                let raw = tick.map_or(aim, |resolved| resolved.raw);
+                self.last_raw_target = Some(raw);
+                self.last_target = Some(aim);
+                self.last_tick = Some((now, raw));
+                self.last_claimed_raw = Some((aim, raw));
             }
             Opportunity::Now | Opportunity::UrgentNow => {
+                self.last_raw_target = Some(now);
                 self.last_target = Some(now);
                 self.last_tick = None;
+                self.last_claimed_raw = None;
             }
             Opportunity::Wait => {}
         }
@@ -434,8 +510,27 @@ impl DisplayLinkCore {
         retry_target: Option<Instant>,
         retry_urgent: bool,
     ) -> (Opportunity, Option<PacingSkip>) {
+        self.claim_tick_slot_retry(
+            tick.map(TickTarget::exact),
+            stale_tick,
+            now,
+            retry_target,
+            retry_urgent,
+        )
+    }
+
+    /// Like [`Self::claim_slot_retry`], taking a separated [`TickTarget`].
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub fn claim_tick_slot_retry(
+        &mut self,
+        tick: Option<TickTarget>,
+        stale_tick: bool,
+        now: Instant,
+        retry_target: Option<Instant>,
+        retry_urgent: bool,
+    ) -> (Opportunity, Option<PacingSkip>) {
         if tick.is_some() {
-            let (opp, skip) = self.claim_with_skip(tick, stale_tick, now);
+            let (opp, skip) = self.claim_tick_with_skip(tick, stale_tick, now);
             if opp != Opportunity::Wait {
                 return (opp, skip);
             }
@@ -452,7 +547,7 @@ impl DisplayLinkCore {
         if retry_urgent && !self.is_urgent() {
             self.admit_once();
         }
-        self.claim_with_skip(None, stale_tick, now)
+        self.claim_tick_with_skip(None, stale_tick, now)
     }
 
     pub fn defers_start(&self, now: Instant) -> bool {
@@ -474,8 +569,8 @@ impl DisplayLinkCore {
         let period = self.frame_period_at(at);
         // Only clear `last_tick` when the frame's own elapsed work reached `period`. A delayed
         // callback that finishes within its refresh budget (e.g. +6 ms offset + 15 ms work at
-        // 60 Hz, or +4 ms offset + 7 ms work at 120 Hz) may pass `orig_target` while still
-        // advancing cleanly onto the next distinct hardware refresh tick using `orig_target`.
+        // 60 Hz, or +4 ms offset + 7 ms work at 120 Hz) may pass `orig_raw` while still advancing
+        // cleanly onto the next distinct hardware refresh tick using `orig_raw`.
         if let Some((claimed_at, _)) = self.last_tick
             && at.saturating_duration_since(claimed_at) >= period
         {
@@ -483,12 +578,18 @@ impl DisplayLinkCore {
         }
         self.last_present = Some(at);
         // A frame submitted after its target cannot scan out before `at`; advance `last_target`
-        // for `rested()` and overrun/unpaced spacing so a stale tick cannot immediately stack a
-        // second drawable behind a late frame.
+        // for `rested()` and (once the frame overran `period`) `last_raw_target` for overrun
+        // spacing so a stale tick cannot immediately stack a second drawable behind a late frame.
         if let Some(target) = &mut self.last_target
             && at > *target
         {
             *target = at;
+        }
+        if self.last_tick.is_none()
+            && let Some(raw) = &mut self.last_raw_target
+            && at > *raw
+        {
+            *raw = at;
         }
         let _ = step_steering(&mut self.steering, SteeringEvent::Presented { at });
     }

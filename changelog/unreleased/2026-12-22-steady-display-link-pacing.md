@@ -1,0 +1,1 @@
+- macOS: keep display-link spacing and presentation-queue draining anchored to each tick's unshifted hardware target with hysteresis on predicted aim, so phase drift across `min_tick_lead` no longer drops refreshes or triggers false drain skips.

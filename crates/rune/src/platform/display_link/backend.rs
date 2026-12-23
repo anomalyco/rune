@@ -16,7 +16,7 @@ use winit::window::Window;
 
 use super::callback::Callback;
 use super::timing::{cv_period_ns, nominal_period_ns, target_time};
-use crate::platform::display_link_machine::ThermalState;
+use crate::platform::display_link_machine::{ThermalState, TickTarget};
 use crate::platform::promotion::{
     CaDisplayLink, FrameRateRange, PromotionHint, ca_period_ns, current_media_time,
     media_target_time, media_tick_age, promotion_hint_range, resolve_ca_target_secs,
@@ -272,7 +272,7 @@ pub(super) fn create_backend(
 }
 
 /// The refresh a tick draws for and whether the tick was too stale to draw at all. `aim` says how
-/// far past its own target a tick of this age and lead draws (`tick_aim`).
+/// far past its own raw target a tick of this age and lead aims (`DisplayLinkCore::aim_tick`).
 pub(super) fn resolve_tick(
     backend: Option<&NativeBackend>,
     now: Instant,
@@ -280,20 +280,16 @@ pub(super) fn resolve_tick(
     raw_fired: u64,
     host_frequency: f64,
     aim: impl FnOnce(Duration, Duration) -> Option<Duration>,
-) -> (Option<Instant>, bool) {
+) -> (Option<TickTarget>, bool) {
     if raw_target == 0 {
         return (None, false);
     }
-    match backend {
+    let (raw, age, lead) = match backend {
         Some(NativeBackend::Ca(_)) => {
             let media_now = current_media_time();
             let age = media_tick_age(media_now, f64::from_bits(raw_fired));
             let target = media_target_time(now, media_now, f64::from_bits(raw_target));
-            let lead = target.saturating_duration_since(now);
-            match aim(age, lead) {
-                Some(later) => (Some(target + later), false),
-                None => (None, true),
-            }
+            (target, age, target.saturating_duration_since(now))
         }
         Some(NativeBackend::Cv { .. }) | None => {
             let host_now = CVGetCurrentHostTime();
@@ -303,11 +299,17 @@ pub(super) fn resolve_tick(
                 Duration::ZERO
             };
             let target = target_time(now, host_now, raw_target, host_frequency);
-            let lead = target.saturating_duration_since(now);
-            match aim(age, lead) {
-                Some(later) => (Some(target + later), false),
-                None => (None, true),
-            }
+            (target, age, target.saturating_duration_since(now))
         }
+    };
+    match aim(age, lead) {
+        Some(later) => (
+            Some(TickTarget {
+                raw,
+                aim: raw + later,
+            }),
+            false,
+        ),
+        None => (None, true),
     }
 }

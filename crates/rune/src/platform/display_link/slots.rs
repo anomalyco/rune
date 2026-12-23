@@ -6,7 +6,9 @@ use winit::window::Window;
 
 use super::backend::{NativeBackend, resolve_tick};
 use super::{DisplayLink, Opportunity};
-use crate::platform::display_link_machine::{LinkEffect, power_poll_due, tick_aim, tick_is_fresh_for_scroll};
+use crate::platform::display_link_machine::{
+    LinkEffect, PacingSkip, power_poll_due, tick_is_fresh_for_scroll,
+};
 use crate::time::Instant;
 
 impl DisplayLink {
@@ -205,6 +207,7 @@ impl DisplayLink {
         self.sync_period();
         let precise_scroll = self.core.is_precise_scrolling(now);
         let hw_period = self.core.hw_period();
+        let rollback = self.core.rollback_snapshot();
         let (tick, stale_tick) = resolve_tick(
             self.backend.as_ref(),
             now,
@@ -212,18 +215,24 @@ impl DisplayLink {
             raw_fired,
             self.callback.host_frequency,
             |age, lead| {
-                let fresh = tick_is_fresh_for_scroll(age, lead, hw_period, was_coasting, precise_scroll);
-                tick_aim(age, hw_period, fresh)
+                let fresh =
+                    tick_is_fresh_for_scroll(age, lead, hw_period, was_coasting, precise_scroll);
+                self.core.aim_tick(age, lead, fresh, now)
             },
         );
-        let rollback = self.core.rollback_snapshot();
         let (opportunity, skip) = match slot_retry {
             Some((retry_target, retry_urgent)) => {
                 self.core
-                    .claim_slot_retry(tick, stale_tick, now, retry_target, retry_urgent)
+                    .claim_tick_slot_retry(tick, stale_tick, now, retry_target, retry_urgent)
             }
-            None => self.core.claim_with_skip(tick, stale_tick, now),
+            None => self.core.claim_tick_with_skip(tick, stale_tick, now),
         };
+        if matches!(
+            skip,
+            Some(PacingSkip::TargetGap | PacingSkip::SubmitGap | PacingSkip::Stale)
+        ) {
+            self.core.restore_aim(rollback);
+        }
         if opportunity.target().is_some() {
             self.last_claim = Some((rollback, consumed));
         }

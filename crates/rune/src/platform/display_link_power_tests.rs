@@ -439,3 +439,151 @@ fn delayed_callbacks_at_60hz_and_120hz_avoid_half_rate_cliff_while_rejecting_ove
         "burst 1 ms after a >= period overrun must still skip as SubmitGap"
     );
 }
+
+#[test]
+fn lead_drift_across_min_tick_lead_never_drops_or_fakes_drain_lag() {
+    use rune_present::pacing::drain::DrainPhase;
+
+    for hz in [60u64, 120, 144] {
+        let period = Duration::from_nanos(1_000_000_000 / hz);
+        let min_lead = min_tick_lead(period);
+        let t0 = crate::time::now();
+        let mut core = DisplayLinkCore::new(period);
+        let _ = core.start();
+        let mut draws = 0u32;
+        let mut target_gaps = 0u32;
+        let mut seq = 0u64;
+
+        // Oscillate lead across `min_tick_lead` (+/- 150 us) with a periodic sawtooth snap-back,
+        // while Metal presents consistently one refresh after each raw hardware target.
+        for i in 0..300u32 {
+            let v_next = t0 + period * (i + 1);
+            let saw_us = (i % 60) as i64 * 4 - 120; // -120..+116 us
+            let jitter_us = if i % 2 == 0 { -30i64 } else { 30 };
+            let offset_ns = (saw_us + jitter_us) * 1_000;
+            let raw_target = if offset_ns >= 0 {
+                v_next + Duration::from_nanos(offset_ns as u64)
+            } else {
+                v_next - Duration::from_nanos((-offset_ns) as u64)
+            };
+            let now = v_next - min_lead;
+            let lead = raw_target.saturating_duration_since(now);
+            let age = Duration::from_micros(30);
+            let fresh = tick_is_fresh(age, lead, period, false);
+            let aim_offset = core.aim_tick(age, lead, fresh, now).expect("fresh-age tick");
+            let tick = TickTarget { raw: raw_target, aim: raw_target + aim_offset };
+            match core.claim_tick_with_skip(Some(tick), false, now) {
+                (Opportunity::Tick(target), None) => {
+                    draws += 1;
+                    seq += 1;
+                    core.presented(now + Duration::from_micros(400));
+                    core.note_submitted(seq, target, Duration::from_micros(400));
+                    // Always present consistently at raw_target + period (constant 1-refresh offset).
+                    core.note_presented(seq, Some(v_next + period));
+                }
+                (_, Some(PacingSkip::TargetGap)) => target_gaps += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(target_gaps, 0, "{hz} Hz: aim drift must never cause TargetGap skips");
+        // At most 1 initial probe skip to learn the constant 1-refresh display offset.
+        assert!(draws >= 299, "{hz} Hz: expected >= 299/300 draws, got {draws}");
+        assert!(matches!(core.drain().phase(), DrainPhase::Monitoring { consecutive_late: 0, .. }));
+    }
+}
+
+#[test]
+fn tick_aim_hysteresis_returns_after_high_lead_without_target_gap_or_drain_jump() {
+    use rune_present::pacing::drain::DrainPhase;
+
+    let period = Duration::from_nanos(1_000_000_000 / 60);
+    let t0 = crate::time::now();
+    let mut core = DisplayLinkCore::new(period);
+    let _ = core.start();
+
+    // Enter NextRefresh at 4 ms lead (< 4.17 ms).
+    let raw0 = t0 + period;
+    let now0 = raw0 - Duration::from_millis(4);
+    let off0 = core.aim_tick(Duration::ZERO, Duration::from_millis(4), false, now0).unwrap();
+    assert_eq!(off0, period);
+    assert_eq!(
+        core.claim_tick_with_skip(Some(TickTarget { raw: raw0, aim: raw0 + off0 }), false, now0),
+        (Opportunity::Tick(raw0 + period), None)
+    );
+    core.presented(now0 + Duration::from_millis(1));
+    core.note_submitted(1, raw0 + period, Duration::from_millis(1));
+    core.note_presented(1, Some(raw0));
+
+    // Mid-band 6 ms lead stays in NextRefresh (deadband ends at hw_period / 2 = 8.33 ms).
+    let raw1 = t0 + period * 2;
+    let now1 = raw1 - Duration::from_millis(6);
+    assert_eq!(
+        core.aim_tick(Duration::ZERO, Duration::from_millis(6), true, now1),
+        Some(period)
+    );
+    assert_eq!(
+        core.claim_tick_with_skip(Some(TickTarget { raw: raw1, aim: raw1 + period }), false, now1),
+        (Opportunity::Tick(raw1 + period), None)
+    );
+    core.presented(now1 + Duration::from_millis(1));
+    core.note_submitted(2, raw1 + period, Duration::from_millis(1));
+    core.note_presented(2, Some(raw1));
+
+    // AIM_RETURN_CONFIRM_TICKS consecutive 12 ms leads return to Current with zero TargetGap drops
+    // and zero false PresentDrain lag.
+    for k in 0..u32::from(AIM_RETURN_CONFIRM_TICKS) {
+        let raw = t0 + period * (3 + k);
+        let now = raw - Duration::from_millis(12);
+        let off = core.aim_tick(Duration::ZERO, Duration::from_millis(12), true, now).unwrap();
+        let expected_off = if k + 1 == u32::from(AIM_RETURN_CONFIRM_TICKS) { Duration::ZERO } else { period };
+        assert_eq!(off, expected_off, "step {k}");
+        assert_eq!(
+            core.claim_tick_with_skip(Some(TickTarget { raw, aim: raw + off }), false, now),
+            (Opportunity::Tick(raw + expected_off), None),
+            "step {k} must not skip as TargetGap when aim returns to Current"
+        );
+        core.presented(now + Duration::from_millis(1));
+        core.note_submitted(3 + u64::from(k), raw + expected_off, Duration::from_millis(1));
+        core.note_presented(3 + u64::from(k), Some(raw));
+    }
+    assert_eq!(core.drain().phase(), DrainPhase::default());
+}
+
+#[test]
+fn tight_lead_drain_skip_blocks_mid_refresh_rested_now() {
+    let period = Duration::from_nanos(1_000_000_000 / 60);
+    let t0 = crate::time::now();
+    let mut core = DisplayLinkCore::new(period);
+    let _ = core.start();
+
+    // Two ticks with 4.5 ms lead (> min_tick_lead so aim == raw), both presenting 1 refresh late.
+    for k in 1..=2u32 {
+        let raw = t0 + period * k;
+        let now = raw - Duration::from_micros(4_500);
+        assert_eq!(
+            core.claim_tick_with_skip(Some(TickTarget::exact(raw)), false, now),
+            (Opportunity::Tick(raw), None)
+        );
+        core.presented(now + Duration::from_micros(500));
+        core.note_submitted(u64::from(k), raw, Duration::from_micros(500));
+        core.note_presented(u64::from(k), Some(raw + period));
+    }
+
+    // Tick 3 is skipped by PresentDrain; its raw target passes 4.5 ms after now, yet a wake
+    // 10 ms after now (> 1.5 * period since tick 2) must not slip Opportunity::Now in early.
+    let raw3 = t0 + period * 3;
+    let now3 = raw3 - Duration::from_micros(4_500);
+    assert_eq!(
+        core.claim_tick_with_skip(Some(TickTarget::exact(raw3)), false, now3),
+        (Opportunity::Wait, Some(PacingSkip::Drain))
+    );
+    assert_eq!(core.claim_tick_with_skip(None, false, now3 + Duration::from_millis(10)).0, Opportunity::Wait);
+
+    // Tick 4 still draws normally against the reserved unshifted raw3 target.
+    let raw4 = t0 + period * 4;
+    let now4 = raw4 - Duration::from_micros(4_500);
+    assert_eq!(
+        core.claim_tick_with_skip(Some(TickTarget::exact(raw4)), false, now4),
+        (Opportunity::Tick(raw4), None)
+    );
+}
