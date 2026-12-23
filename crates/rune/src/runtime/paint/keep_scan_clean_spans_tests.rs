@@ -869,3 +869,67 @@ fn fast_clean_own_runs_with_sparse_active_growth_and_matches_fresh() {
         }
     }
 }
+
+/// Regression for #11903: freeing a multi-node parked memo subtree via `rest()` or
+/// `trim_after_view_close()` clears `tree.topo[slot]` without bumping `nodes_gen` or compacting
+/// a dense `TreeState`. Subsequent same-topology frames must refresh `PaintKeep::cur_topo` rather
+/// than panicking in `PendingTopo::try_patch`.
+#[test]
+fn rest_and_trim_after_parking_memo_then_same_topo_commits_stay_in_sync() {
+    struct State {
+        show_memo: bool,
+        tick: u32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col()
+            .w_full()
+            .h_full()
+            .child(text(format!("tick {}", s.tick)).key("tick"));
+        for i in 0..40 {
+            root = root.child(text(format!("live {i}")).key(format!("live-{i}")));
+        }
+        if s.show_memo {
+            root = root.child(crate::memo("parked-sub", 1u32, || {
+                col()
+                    .child(text("a").key("m-1"))
+                    .child(text("b").key("m-2"))
+                    .child(text("c").key("m-3"))
+                    .child(text("d").key("m-4"))
+                    .child(text("e").key("m-5"))
+            }));
+        }
+        root
+    }
+
+    for use_rest in [true, false] {
+        let mut rt = Runtime::new(
+            State { show_memo: true, tick: 0 },
+            view,
+            (400.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_paint_keep_strict(true);
+        rt.frame(0.0);
+
+        // Unmount the memo so its 6 slots stay parked while live/cap skips compaction.
+        rt.update(|s, _| s.show_memo = false);
+        rt.frame(DT);
+        let gen_before = rt.core().tree.parked_topo_gen();
+        let cap_before = rt.core().tree.slot_cap();
+
+        if use_rest {
+            rt.rest();
+        } else {
+            rt.core_mut().trim_after_view_close();
+        }
+        assert_eq!(rt.core().tree.slot_cap(), cap_before, "expected no compaction (use_rest={use_rest})");
+        assert_ne!(rt.core().tree.parked_topo_gen(), gen_before, "expected parked_topo_gen bump (use_rest={use_rest})");
+
+        // Two+ same-topology commits rotate the pre-free `cur_topo` back through `prev_topo`.
+        for step in 1..=4 {
+            rt.update(|s, _| s.tick = step);
+            rt.frame(DT);
+            assert_eq!(rt.paint_keep_mismatches(), 0, "use_rest={use_rest} step={step}");
+        }
+    }
+}

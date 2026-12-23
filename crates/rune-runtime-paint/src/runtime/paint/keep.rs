@@ -222,6 +222,8 @@ impl PaintRec {
     prev_topo: Vec<crate::runtime::types::SlotTopo>,
     cur_topo_gen: Option<u64>,
     prev_topo_gen: Option<u64>,
+    cur_topo_parked_gen: u64,
+    prev_topo_parked_gen: u64,
     pending_topo: topo::PendingTopo,
     cur_root_slot: Option<u32>,
     prev_root_slot: Option<u32>,

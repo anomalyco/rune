@@ -245,6 +245,13 @@ impl TreeState {
         self.topo_gen == self.nodes_gen && self.topo.len() == self.slots.len()
     }
 
+    /// Monotonic generation bumped when freeing a non-live parked slot clears a non-empty `topo` entry.
+    #[inline(always)]
+    #[doc(hidden)]
+    pub const fn parked_topo_gen(&self) -> u64 {
+        self.parked_topo_gen
+    }
+
     /// Marks the authoritatively maintained in-place [`Self::topo`] synchronized with the current
     /// `nodes_gen` without rebuilding sibling links, verifying invariants in debug builds.
     #[inline]

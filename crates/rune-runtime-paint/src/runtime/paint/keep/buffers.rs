@@ -348,6 +348,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         swap(&mut k.shift, &mut k.prev_shift);
         swap(&mut k.cur_topo, &mut k.prev_topo);
         swap(&mut k.cur_topo_gen, &mut k.prev_topo_gen);
+        swap(&mut k.cur_topo_parked_gen, &mut k.prev_topo_parked_gen);
         swap(&mut k.cur_dense_sub, &mut k.prev_dense_sub);
         k.cur_dense_sub.clear();
         k.prev_dense_preorder = k.cur_dense_preorder;
