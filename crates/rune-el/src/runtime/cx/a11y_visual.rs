@@ -26,9 +26,10 @@ impl<S> Cx<S> {
     /// probes the OS on the frame thread).
     ///
     /// Reports VoiceOver on macOS (returning `false` for Switch Control, `AXEnhancedUserInterface`,
-    /// or `AXManualAccessibility` alone), Windows `SPI_GETSCREENREADER`, and Linux AT-SPI
-    /// `org.a11y.Status.ScreenReaderEnabled` (watched off-thread when `dbus` is enabled).
-    /// Returns `false` on `wasm32`, iOS, Android, when `accessibility` is disabled, when
+    /// or `AXManualAccessibility` alone), Windows `SPI_GETSCREENREADER`, Linux AT-SPI
+    /// `org.a11y.Status.ScreenReaderEnabled` (watched off-thread when `dbus` is enabled), and
+    /// Android TalkBack / touch exploration (`AccessibilityManager.isTouchExplorationEnabled`).
+    /// Returns `false` on `wasm32`, iOS, when `accessibility` is disabled, when
     /// `RUNE_NO_A11Y` is set, and in headless runs until set via
     /// [`Runtime::set_system_screen_reader`](crate::Runtime::set_system_screen_reader). Matches
     /// [`Tx::system_screen_reader`](crate::Tx::system_screen_reader).

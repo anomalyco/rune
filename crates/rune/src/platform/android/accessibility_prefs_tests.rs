@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::{App, AppSpec, Cx, El, WindowSpec, col, el, memo, open_window};
+use crate::{App, AppSpec, Cx, El, Tx, WindowSpec, col, el, memo, open_window};
 
 use super::machine::{Effect, Event, State, step};
 use super::page::StackEnv;
@@ -43,6 +43,7 @@ fn drive(machine: &mut State, stack: &mut PageStack, event: Event) -> Vec<Effect
             Effect::SetDark(dark) => stack.set_dark(dark),
             Effect::SetReducedMotion(reduced) => stack.set_reduced_motion(reduced),
             Effect::SetIncreasedContrast(increased) => stack.set_increased_contrast(increased),
+            Effect::SetScreenReader(active) => stack.set_screen_reader(active),
             Effect::SetVisible(visible) => stack.set_host_visible(visible),
             Effect::SetActive(active) => stack.set_host_focused(active),
             _ => {}
@@ -281,7 +282,8 @@ fn kotlin_and_jni_wire_android_reduced_motion_and_increased_contrast_without_lea
         "RuneView.init must seed accessibility preferences before nativeInit and resync after",
     );
 
-    // API-guarded readers and live ContentObserver + UiModeManager.ContrastChangeListener wiring.
+    // API-guarded readers and live ContentObserver + UiModeManager.ContrastChangeListener +
+    // AccessibilityManager.TouchExplorationStateChangeListener wiring.
     assert!(
         view_src.contains("Settings.Global.ANIMATOR_DURATION_SCALE")
             && view_src.contains("ValueAnimator.areAnimatorsEnabled()")
@@ -291,9 +293,12 @@ fn kotlin_and_jni_wire_android_reduced_motion_and_increased_contrast_without_lea
             && view_src.contains("Build.VERSION.SDK_INT >= 34")
             && view_src.contains("addContrastChangeListener")
             && view_src.contains("removeContrastChangeListener")
+            && view_src.contains("isTouchExplorationEnabled")
+            && view_src.contains("addTouchExplorationStateChangeListener")
+            && view_src.contains("removeTouchExplorationStateChangeListener")
             && view_src.contains("registerContentObserver")
             && view_src.contains("unregisterContentObserver"),
-        "RuneView must read and observe reduced motion and increased contrast with API guards",
+        "RuneView must read and observe reduced motion, increased contrast, and touch exploration",
     );
 
     // Attach/resume register and detach/teardown unregister cleanly (zero leaks).
@@ -342,11 +347,149 @@ fn kotlin_and_jni_wire_android_reduced_motion_and_increased_contrast_without_lea
 
     // JNI registration, native_init seeding, and event dispatch match the Kotlin external signature.
     assert!(
-        jni_src.contains("c\"nativeSystemAccessibility\", c\"(ZFZZZZF)V\"")
+        jni_src.contains("c\"nativeSystemAccessibility\", c\"(ZFZZZZFZ)V\"")
             && jni_src.contains("set_android_reduced_motion")
             && jni_src.contains("set_android_increased_contrast")
+            && jni_src.contains("set_android_screen_reader")
+            && jni_src.contains("system_screen_reader_active")
             && jni_src.contains("Event::ReducedMotionChanged")
-            && jni_src.contains("Event::IncreasedContrastChanged"),
-        "host/jni.rs must register nativeSystemAccessibility and sync both preferences",
+            && jni_src.contains("Event::IncreasedContrastChanged")
+            && jni_src.contains("Event::ScreenReaderChanged"),
+        "host/jni.rs must register nativeSystemAccessibility and sync all accessibility preferences",
     );
+}
+
+#[test]
+fn android_screen_reader_replays_dedups_and_propagates_to_cx_tx_and_stacked_pages() {
+    drop(crate::windows::take_opened());
+    let mut machine = State::default();
+    assert!(!machine.screen_reader);
+    assert!(!StackEnv::default().screen_reader);
+
+    // Default `false` emits nothing before any change.
+    assert!(run(&mut machine, Event::ScreenReaderChanged(false)).is_empty());
+
+    #[derive(Default)]
+    struct Probe {
+        seen_cx: Rc<Cell<bool>>,
+        seen_tx: Rc<Cell<bool>>,
+        reader_builds: Rc<Cell<usize>>,
+        sibling_builds: Rc<Cell<usize>>,
+    }
+
+    let seen_cx = Rc::new(Cell::new(false));
+    let seen_tx = Rc::new(Cell::new(false));
+    let reader_builds = Rc::new(Cell::new(0));
+    let sibling_builds = Rc::new(Cell::new(0));
+    let init_cx = Rc::clone(&seen_cx);
+    let init_tx = Rc::clone(&seen_tx);
+    let init_reader = Rc::clone(&reader_builds);
+    let init_sibling = Rc::clone(&sibling_builds);
+
+    let mut spec = AppSpec::new(
+        "AndroidScreenReader",
+        (360.0, 800.0),
+        Probe::default,
+        |s: &Probe, cx: &mut Cx<Probe>| -> El {
+            let reader_cell = Rc::clone(&s.seen_cx);
+            let reader_count = Rc::clone(&s.reader_builds);
+            let sibling_count = Rc::clone(&s.sibling_builds);
+            let cx_ref = &*cx;
+            let reader_el = memo("sr-reader", 0u8, move || {
+                reader_count.set(reader_count.get() + 1);
+                reader_cell.set(cx_ref.system_screen_reader());
+                el().size(120.0, 40.0)
+            });
+            let sibling_el = memo("sr-sibling", 0u8, move || {
+                sibling_count.set(sibling_count.get() + 1);
+                el().size(120.0, 40.0)
+            });
+            col().w_full().h_full().child(reader_el).child(sibling_el)
+        },
+    );
+    spec.poll = Some(|s: &mut Probe, _: f64, tx: &mut Tx| {
+        s.seen_tx.set(tx.system_screen_reader());
+        false
+    });
+    let app = App::new(spec).init(move || Probe {
+        seen_cx: init_cx,
+        seen_tx: init_tx,
+        reader_builds: init_reader,
+        sibling_builds: init_sibling,
+    });
+
+    let mut stack = PageStack::new(Arc::new(|| {}));
+    stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
+
+    // Arrival before SurfaceCreated stores state, emits Effect, and dedups repeats.
+    assert_eq!(
+        drive(&mut machine, &mut stack, Event::ScreenReaderChanged(true)),
+        [Effect::SetScreenReader(true)],
+    );
+    assert!(drive(&mut machine, &mut stack, Event::ScreenReaderChanged(true)).is_empty());
+
+    // SurfaceCreated replays cached screen_reader state.
+    drop(drive(&mut machine, &mut stack, Event::Started));
+    drop(drive(&mut machine, &mut stack, Event::Resumed));
+    let created = drive(
+        &mut machine,
+        &mut stack,
+        Event::SurfaceCreated { width_px: 1080, height_px: 2400, scale: 3.0, dark: true },
+    );
+    assert!(has(&created, Effect::SetScreenReader(true)));
+
+    drop(drive(&mut machine, &mut stack, Event::Frame));
+    stack.step_top_frame(0.0);
+    drop(drive(&mut machine, &mut stack, frame_done()));
+
+    let core = stack.top_runtime_core().expect("root runtime initialized");
+    assert!(core.host.system_screen_reader);
+    assert!(seen_cx.get());
+    assert!(seen_tx.get());
+    assert_eq!((reader_builds.get(), sibling_builds.get()), (1, 1));
+
+    // Live toggle off schedules a frame, updates Cx and Tx, and rebuilds only the reader memo.
+    assert_eq!(
+        drive(&mut machine, &mut stack, Event::ScreenReaderChanged(false)),
+        [Effect::SetScreenReader(false), Effect::ScheduleFrame],
+    );
+    assert!(drive(&mut machine, &mut stack, Event::ScreenReaderChanged(false)).is_empty());
+    drop(drive(&mut machine, &mut stack, Event::Frame));
+    stack.step_top_frame(1.0 / 60.0);
+    drop(drive(&mut machine, &mut stack, frame_done()));
+
+    let core = stack.top_runtime_core().expect("root runtime after toggle off");
+    assert!(!core.host.system_screen_reader);
+    assert!(!seen_cx.get());
+    assert!(!seen_tx.get());
+    assert_eq!((reader_builds.get(), sibling_builds.get()), (2, 1));
+
+    // Live toggle back on propagates to newly opened stacked pages via StackEnv.
+    assert_eq!(
+        drive(&mut machine, &mut stack, Event::ScreenReaderChanged(true)),
+        [Effect::SetScreenReader(true), Effect::ScheduleFrame],
+    );
+    drop(drive(&mut machine, &mut stack, Event::Frame));
+    stack.step_top_frame(2.0 / 60.0);
+    drop(drive(&mut machine, &mut stack, frame_done()));
+    assert!(seen_cx.get());
+    assert!(seen_tx.get());
+    assert_eq!((reader_builds.get(), sibling_builds.get()), (3, 1));
+
+    let secondary = App::new(AppSpec::new(
+        "Details",
+        (360.0, 800.0),
+        || (),
+        |_, _| el().w_full().h_full(),
+    ));
+    let handle = open_window(WindowSpec::from_app("details", secondary));
+    assert!(stack.pump());
+    let detail_core = stack.top_runtime_core().expect("secondary page runtime");
+    assert!(detail_core.host.system_screen_reader);
+    handle.close();
+    assert!(stack.pump());
+
+    // After Destroy, screen-reader updates emit nothing.
+    drop(run(&mut machine, Event::Destroy));
+    assert!(run(&mut machine, Event::ScreenReaderChanged(false)).is_empty());
 }

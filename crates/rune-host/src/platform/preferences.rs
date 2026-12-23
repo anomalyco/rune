@@ -35,8 +35,8 @@ use linux_fallback::{parse_kdeglobals_double_click_ms, parse_kdeglobals_reduced_
 #[doc(hidden)] pub use windows_dark::{WindowsSystemDarkCache, apps_use_light_theme_is_dark};
 #[cfg(any(test, feature = "test-hooks", target_os = "android"))]
 #[doc(hidden)] pub use android::{
-    android_animator_scale_is_reduced, android_contrast_is_increased,
-    set_android_increased_contrast, set_android_reduced_motion,
+    android_animator_scale_is_reduced, android_contrast_is_increased, read_android_screen_reader,
+    set_android_increased_contrast, set_android_reduced_motion, set_android_screen_reader,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use android::{
