@@ -135,6 +135,23 @@ impl State {
         matches!(self, Self::Active(s) if s.offer.as_ref().is_some_and(|o| o.offer == offer))
     }
 
+    /// True while a private `app_drag` `wl_data_source` originated on `surface` is actively
+    /// dragging (not yet dropped or cancelled).
+    #[inline]
+    #[doc(hidden)] pub fn owns_active_origin(&self, surface: SurfaceId) -> bool {
+        matches!(self, Self::Active(s) if s.origin_surface == surface)
+    }
+
+    /// True while an active private `app_drag` offer is currently hovering `surface`.
+    #[inline]
+    #[doc(hidden)] pub fn is_hovering_surface(&self, surface: SurfaceId) -> bool {
+        matches!(
+            self,
+            Self::Active(s)
+                if s.offer.as_ref().is_some_and(|o| o.target.is_some_and(|(id, _, _)| id == surface))
+        )
+    }
+
     /// Returns `(origin_surface, origin_token)` if `drag_id` matches the live or dropped session.
     #[inline]
     #[doc(hidden)] pub fn origin_for(&self, drag_id: AppDragId) -> Option<(SurfaceId, WindowToken)> {

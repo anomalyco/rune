@@ -626,3 +626,78 @@ fn step_map_coalesces_hover_respects_tokens_and_reports_unconsumed_drops() {
     assert_eq!(map.unregister(10, 1), vec![d1]);
     assert!(map.take(10).is_empty());
 }
+
+#[test]
+fn state_tracks_active_origin_and_hovering_surface_across_lifecycle() {
+    let mut state = State::Idle;
+    let d1 = alloc_drag_id();
+    assert!(!state.owns_active_origin(10));
+    assert!(!state.is_hovering_surface(10));
+
+    let _ = start_v3(&mut state, d1);
+    assert!(state.owns_active_origin(10));
+    assert!(!state.owns_active_origin(20));
+    assert!(!state.is_hovering_surface(10));
+
+    // Entering origin surface marks it hovering; unregistered target does not.
+    let _ = step_vec(&mut state, Event::OfferEnter {
+        seat: 1,
+        offer: 50,
+        version: 3,
+        serial: 1,
+        surface: 10,
+        target: Some(100),
+        x: 12.0,
+        y: 14.0,
+        selected_action: SelectedAction::Move,
+    });
+    assert!(state.owns_active_origin(10));
+    assert!(state.is_hovering_surface(10));
+    assert!(!state.is_hovering_surface(20));
+
+    // Moving to a second Rune window keeps origin on surface 10 and moves hover to surface 20.
+    let _ = step_vec(&mut state, Event::OfferLeave { seat: 1 });
+    assert!(!state.is_hovering_surface(10));
+    let _ = step_vec(&mut state, Event::OfferEnter {
+        seat: 1,
+        offer: 51,
+        version: 3,
+        serial: 2,
+        surface: 20,
+        target: Some(200),
+        x: 30.0,
+        y: 40.0,
+        selected_action: SelectedAction::Move,
+    });
+    assert!(state.owns_active_origin(10));
+    assert!(!state.owns_active_origin(20));
+    assert!(!state.is_hovering_surface(10));
+    assert!(state.is_hovering_surface(20));
+
+    // Drop transitions to Dropped: neither origin ownership nor hover remains active.
+    let _ = step_vec(&mut state, Event::OfferDrop { seat: 1 });
+    assert!(!state.owns_active_origin(10));
+    assert!(!state.is_hovering_surface(20));
+    let _ = step_vec(&mut state, Event::SourceFinished { drag_id: d1 });
+    assert_eq!(state, State::Idle);
+
+    // Rejected unregistered offer (target = None) is not reported as hovering.
+    let d2 = alloc_drag_id();
+    let _ = start_v3(&mut state, d2);
+    let _ = step_vec(&mut state, Event::OfferEnter {
+        seat: 1,
+        offer: 52,
+        version: 3,
+        serial: 3,
+        surface: 10,
+        target: None,
+        x: 1.0,
+        y: 1.0,
+        selected_action: SelectedAction::None,
+    });
+    assert!(state.owns_active_origin(10));
+    assert!(!state.is_hovering_surface(10));
+    let _ = step_vec(&mut state, Event::SourceCancelled { drag_id: d2 });
+    assert!(!state.owns_active_origin(10));
+    assert!(!state.is_hovering_surface(10));
+}

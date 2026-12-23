@@ -46,6 +46,17 @@ impl RuntimeCore {
     /// matching `Began` remains in `self.frame.queue` (for example because it already moved into
     /// `pending_actions` ahead of a reentrant `Tx::cancel_pointer()`), no orphan `Ended` is queued.
     #[doc(hidden)] pub fn cancel_touch_contacts(&mut self, drain_contacts: bool) {
+        self.cancel_touch_contacts_inner(drain_contacts, false);
+    }
+
+    /// Like [`Self::cancel_touch_contacts`]`(false)`, preserving an active in-app payload drag
+    /// owned by this window (and its hover/preview) when Wayland's `wl_data_device.start_drag`
+    /// triggers `wl_keyboard.leave` or `wl_touch.cancel`.
+    #[doc(hidden)] pub fn cancel_touch_contacts_keep_app_drag(&mut self) {
+        self.cancel_touch_contacts_inner(false, true);
+    }
+
+    fn cancel_touch_contacts_inner(&mut self, drain_contacts: bool, keep_app_drag: bool) {
         if self.pointer.touch.state.is_active() {
             let drain = drain_contacts.then(|| snapshot_contacts(&self.pointer.touch.state));
             let single_id = self.pointer.touch.state.single().map(|f| f.id);
@@ -63,7 +74,7 @@ impl RuntimeCore {
             if single_id.is_some() {
                 self.pointer.touch.event_id = single_id;
             }
-            self.apply_cancel_touch_effects(effects, drain_contacts);
+            self.apply_cancel_touch_effects(effects, drain_contacts, keep_app_drag);
             (self.pointer.touch.in_touch, self.pointer.touch.event_id) = prev;
             self.pointer.touch.down_telemetry = None;
             self.pointer.touch.hold_selected_text = false;
@@ -98,7 +109,12 @@ impl RuntimeCore {
         }
     }
 
-    fn apply_cancel_touch_effects(&mut self, effects: Effects<TouchEffect>, preserve_pointer: bool) {
+    fn apply_cancel_touch_effects(
+        &mut self,
+        effects: Effects<TouchEffect>,
+        preserve_pointer: bool,
+        keep_app_drag: bool,
+    ) {
         for effect in effects {
             match effect {
                 TouchEffect::CancelHold => self.cancel_touch_hold(),
@@ -108,19 +124,23 @@ impl RuntimeCore {
                     self.touch_scroll_end(scroll, velocity);
                 }
                 TouchEffect::PointerLeave => {
-                    if !preserve_pointer {
+                    if !preserve_pointer && !keep_app_drag {
                         self.pointer_leave();
                     }
                 }
                 TouchEffect::ReleaseWithoutClick => {
                     self.pointer.note_primary_up(true);
                     self.drop_press();
-                    if !preserve_pointer {
+                    if !preserve_pointer && !keep_app_drag {
                         self.pointer_leave();
                     }
                 }
                 TouchEffect::CancelDrag => {
-                    let _ = self.cancel_drag();
+                    let _ = self.cancel_drag_inner(false, keep_app_drag);
+                }
+                TouchEffect::CancelPointer if keep_app_drag => {
+                    self.cancel_pointer_gestures_inner(true);
+                    self.pointer.note_primary_up(true);
                 }
                 TouchEffect::CancelPointer if preserve_pointer => {
                     self.cancel_pointer_gestures();
