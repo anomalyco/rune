@@ -157,6 +157,21 @@ fn feed_exposes_group_role_application_group_subrole_and_feed_role_description()
     assert_eq!(ax_role(&group_node), unsafe { NSString::read_ptr(NSAccessibilityGroupRole) });
     assert_eq!(ax_subrole(&group_node).as_deref(), Some("AXApplicationGroup"));
     assert_ne!(ax_role_description(&group_node).as_deref(), Some("feed"));
+
+    let no_fallback = || unreachable!("fallback must not run");
+    let feed_desc = feed_node.resolve_role_description(no_fallback).map(|s| s.to_string());
+    assert_eq!(feed_desc.as_deref(), Some("feed"));
+    let custom_desc = custom_node.resolve_role_description(no_fallback).map(|s| s.to_string());
+    assert_eq!(custom_desc.as_deref(), Some("news stream"));
+    let mut tree_unlocked = false;
+    let fallback_desc = group_node.resolve_role_description(|| {
+        tree_unlocked = ctx.tree.try_write().is_some();
+        Some(NSString::from_str("fallback"))
+    });
+    assert!(tree_unlocked, "role_description fallback must run outside the tree read lock");
+    assert_eq!(fallback_desc.map(|s| s.to_string()).as_deref(), Some("fallback"));
+    drop(ctx);
+    assert!(group_node.resolve_role_description(no_fallback).is_none());
 }
 
 fn ax_action_names(node: &PlatformNode) -> Vec<String> {

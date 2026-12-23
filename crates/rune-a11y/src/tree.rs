@@ -168,6 +168,12 @@ impl SharedA11yTree {
         self.0.write().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(all(test, target_os = "macos", feature = "macos"))]
+    #[inline]
+    pub(crate) fn try_write(&self) -> Option<RwLockWriteGuard<'_, A11yTree>> {
+        self.0.try_write().ok()
+    }
+
     #[inline]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
