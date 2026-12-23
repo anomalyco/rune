@@ -161,7 +161,7 @@ impl Script {
         let id = prefixed_key(&i.prefix, name, tag);
         let salt = mix_salt(i.salt.get(), dark, reduced, tag);
         rune::memo::memo_with_hash(id.as_str(), mix(i.version.get(), salt), || {
-            i.render::<S>(name, dark, reduced).key(id.as_str())
+            i.rekey_root(i.render::<S>(name, dark, reduced), id.as_str())
         })
     }
 
@@ -169,7 +169,7 @@ impl Script {
     pub fn render_uncached<S: 'static>(&self, name: &str, dark: bool) -> El {
         let i = &self.inner;
         i.dark.set(dark);
-        i.render::<S>(name, dark, i.effective_reduced_motion())
+        i.render::<S>(name, dark, i.effective_reduced_motion()).0
     }
 
     /// Recompiles `sources` and swaps the VM, carrying `saveHotState()` into `loadHotState(state)`.
@@ -649,28 +649,6 @@ impl Inner {
         if self.scroll.borrow_mut().queue(path, cb, key, at) {
             self.shared.wake();
         }
-    }
-
-    pub(crate) fn should_scroll_to(&self, list_key: &str, idx: usize) -> bool {
-        self.scroll.borrow().should_scroll_to(list_key, idx)
-    }
-
-    pub(crate) fn queue_scroll_to(
-        &self,
-        list_key: String,
-        row_key: String,
-        idx: usize,
-        inline: bool,
-    ) {
-        self.scroll
-            .borrow_mut()
-            .queue_scroll_to(list_key, row_key, idx, inline);
-        self.shared.mark();
-        self.shared.wake();
-    }
-
-    pub(crate) fn clear_scroll_to(&self, list_key: &str) {
-        self.scroll.borrow_mut().clear_scroll_to(list_key);
     }
 
     fn deliver_scroll(

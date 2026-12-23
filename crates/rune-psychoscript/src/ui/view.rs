@@ -8,7 +8,7 @@ use rune::El;
 
 use super::nodes::take_node_or_fragment;
 use super::props::{self, Value};
-use super::{top, wrap_handle};
+use super::{rekey_memo_el, top, with_memo_scope, wrap_handle};
 
 /// Maximum nesting depth for array memo version keys (also stops cyclic JS arrays).
 const MAX_VERSION_DEPTH: usize = 8;
@@ -48,15 +48,18 @@ pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<V
     };
     let memo_key = memo_key.map_err(|what| memo_key_err(ctx, what))?;
     let mut failed: Option<String> = None;
+    let mut scroll_target = None;
     let el = rune::memo::memo_with_hash(memo_key.as_str(), mix(version, salt), || {
-        build_el(ctx, build_fn, &[], &mut failed, "view.Memo build").key(memo_key.as_str())
+        let (el, target) = build_el(ctx, build_fn, &[], memo_key.as_str(), &mut failed, "view.Memo build");
+        scroll_target = target;
+        rekey_memo_el(el, target, memo_key.as_str())
     });
     if let Some(message) = failed {
         top(|f| f.env.memo_failed.set(true));
         drop(el);
         return Err(ctx.error(&message));
     }
-    let handle = top(|f| f.put(el))
+    let handle = top(|f| f.put_with_scroll_target(el, scroll_target))
         .ok_or_else(|| ctx.error("view.Memo can only be called while rendering"))?
         .map_err(|m| ctx.error(&m))?;
     Ok(wrap_handle(handle))
@@ -138,21 +141,17 @@ pub(crate) fn ui_each(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val
             .map_err(|e| each_item_err(ctx, i, &e))?;
 
         let mut failed: Option<String> = None;
+        let mut scroll_target = None;
         let el = rune::memo::memo_with_hash(id_buf.as_str(), mix(version, salt), || {
-            build_el(
-                ctx,
-                build_fn,
-                &[item, Val::from(i)],
-                &mut failed,
-                "ui.each build",
-            )
-            .key(id_buf.as_str())
+            let (el, target) = build_el(ctx, build_fn, &[item, Val::from(i)], id_buf.as_str(), &mut failed, "ui.each build");
+            scroll_target = target;
+            rekey_memo_el(el, target, id_buf.as_str())
         });
         if let Some(message) = failed {
             top(|f| f.env.memo_failed.set(true));
             return Err(ctx.error(&message));
         }
-        let handle = top(|f| f.put(el))
+        let handle = top(|f| f.put_with_scroll_target(el, scroll_target))
             .ok_or_else(|| ctx.error("ui.each can only be called while rendering"))?
             .map_err(|m| ctx.error(&m))?;
         out.push(wrap_handle(handle));
@@ -216,22 +215,23 @@ fn build_el(
     ctx: &mut HostCtx<'_>,
     build_fn: Val,
     call_args: &[Val],
+    scope: &str,
     failed: &mut Option<String>,
     what: &str,
-) -> El {
-    match ctx.call_fn_val(build_fn, Val::UNDEFINED, call_args) {
+) -> (El, Option<u64>) {
+    with_memo_scope(scope, || match ctx.call_fn_val(build_fn, Val::UNDEFINED, call_args) {
         Err(e) => {
             *failed = Some(ctx.format_val(e));
-            rune::el()
+            (rune::el(), None)
         }
         Ok(out) => match take_node_or_fragment(ctx, out, what) {
-            Ok(el) => el,
+            Ok(built) => built,
             Err(message) => {
                 *failed = Some(message);
-                rune::el()
+                (rune::el(), None)
             }
         },
-    }
+    })
 }
 
 /// Fixed-width 64-bit nonlinear mixer (identical on native and `wasm32`).
@@ -505,7 +505,7 @@ pub(crate) enum MemoKeyBuf {
 
 impl MemoKeyBuf {
     #[inline]
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self::Inline {
             buf: [0; INLINE_KEY_BYTES],
             len: 0,
@@ -543,7 +543,7 @@ impl MemoKeyBuf {
     }
 
     #[inline]
-    fn push_str(&mut self, s: &str) {
+    pub(crate) fn push_str(&mut self, s: &str) {
         let bytes = s.as_bytes();
         match self {
             Self::Inline { buf, len } if bytes.len() <= INLINE_KEY_BYTES - *len => {
@@ -601,6 +601,16 @@ impl MemoKeyBuf {
                 std::str::from_utf8(&buf[..*len]).expect("MemoKeyBuf only appends valid UTF-8")
             }
             Self::Heap(owned) => owned.as_str(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_string(self) -> String {
+        match self {
+            Self::Inline { buf, len } => std::str::from_utf8(&buf[..len])
+                .expect("MemoKeyBuf only appends valid UTF-8")
+                .to_owned(),
+            Self::Heap(owned) => owned,
         }
     }
 }

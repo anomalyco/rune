@@ -43,6 +43,7 @@ fn token_handle_47bit_packing_namespace_wrap_and_stale_rejection() {
     let mut arena = Arena {
         slots: Vec::new(),
         generation: GEN_MASK,
+        scroll_targets: Vec::new(),
     };
     let slot = arena.alloc(rune::el()).expect("alloc");
     let handle = arena.handle(slot);
@@ -67,6 +68,7 @@ fn token_handle_47bit_packing_namespace_wrap_and_stale_rejection() {
     let mut next_arena = Arena {
         slots: vec![Some(rune::el())],
         generation: next_generation(GEN_MASK),
+        scroll_targets: Vec::new(),
     };
     let stale_err = expect_take_err(next_arena.take(handle), "stale-generation token");
     assert!(stale_err.contains("earlier render"), "got {stale_err:?}");
