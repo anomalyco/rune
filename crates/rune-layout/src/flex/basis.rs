@@ -15,6 +15,14 @@ use crate::types::{
 use super::auto_height::subtree_height_monotonic;
 use super::{AlgoConstants, BaseWait, FlexResumeState, FlexStep, measure_input};
 
+/// Sub-pixel tolerance (in layout points) for flex line-breaking in [`collect_flex_lines`].
+///
+/// Matches the `1/256` slack (`FIT_SLACK`) used for text line wrapping: a wrapping flex container
+/// sized to its own max-content width computes its outer size via `items.sum() + sum_axis_gaps +
+/// inset` and is later laid out with `avail_main = outer - inset`, where `f32` rounding can leave
+/// the line length a few ULPs above `avail_main`.
+const FLEX_WRAP_SLACK: f32 = 1.0 / 256.0;
+
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) fn stretched_cross_size(
     c: &AlgoConstants,
@@ -291,14 +299,15 @@ pub(super) fn collect_flex_lines(
         AvailableSpace::Definite(avail_main) => {
             let gap = c.gap.main_axis(dir);
             let items = &scratch.flex_items;
+            let limit = avail_main + FLEX_WRAP_SLACK;
             let mut cursor = item_base;
             while cursor < item_end {
-                let mut len = 0.0;
+                let mut items_main = 0.0;
                 let mut end = item_end;
                 for idx in cursor..item_end {
-                    let g = if idx == cursor { 0.0 } else { gap };
-                    len += items[idx].hypothetical_outer_size.main_axis(dir) + g;
-                    if len > avail_main && idx != cursor {
+                    items_main += items[idx].hypothetical_outer_size.main_axis(dir);
+                    let len = items_main + sum_axis_gaps(gap, idx - cursor + 1);
+                    if len > limit && idx != cursor {
                         end = idx;
                         break;
                     }
