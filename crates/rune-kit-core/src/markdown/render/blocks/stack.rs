@@ -66,8 +66,9 @@ impl BlockKey {
 fn finish_block_el(
     child_el: El,
     dir: Option<rune::Direction>,
-    prose_width: Option<f32>,
-    prose_center: bool,
+    s: &MarkdownStyle,
+    capped: bool,
+    prose: bool,
     key: &str,
     top: f32,
 ) -> El {
@@ -77,7 +78,7 @@ fn finish_block_el(
         child_el
     };
     let drawn = bidi::directed(drawn, dir);
-    cap_prose_width(drawn, prose_width, prose_center).key(key).mt(top)
+    cap_prose_width(drawn, s, capped, prose).key(key).mt(top)
 }
 
 pub(super) enum RenderFrame<'a> {
@@ -353,8 +354,9 @@ impl Renderer<'_> {
                         let drawn = finish_block_el(
                             child_el,
                             dir,
-                            self.s.prose_width.filter(|_| cap_prose),
-                            self.s.prose_center,
+                            self.s,
+                            cap_prose,
+                            true, // only lists and quotes are ever pending
                             key_slot.as_str(&mut key_buf),
                             top,
                         );
@@ -447,8 +449,9 @@ impl Renderer<'_> {
                                     finish_block_el(
                                         child_el,
                                         dir,
-                                        self.s.prose_width.filter(|_| cap_prose),
-                                        self.s.prose_center,
+                                        self.s,
+                                        cap_prose,
+                                        is_prose_block(b),
                                         key,
                                         top,
                                     )
@@ -496,8 +499,9 @@ impl Renderer<'_> {
                                 let drawn = finish_block_el(
                                     child_el,
                                     dir,
-                                    self.s.prose_width.filter(|_| cap_prose),
-                                    self.s.prose_center,
+                                    self.s,
+                                    cap_prose,
+                                    is_prose_block(b),
                                     key,
                                     top,
                                 );

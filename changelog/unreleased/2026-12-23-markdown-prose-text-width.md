@@ -1,0 +1,1 @@
+- Add `MarkdownStyle::prose_text_width(points)` (off by default): under `prose_center`, paragraphs, headings, lists and quotes wrap at `points` from the start edge of the centred `prose_width`, while other top-level blocks keep using the whole `prose_width`.

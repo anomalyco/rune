@@ -291,6 +291,7 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
         text_width: _,
         prose_width,
         prose_center,
+        prose_text_width,
         table_hang_text,
         wide_fade,
         table_fade,
@@ -426,7 +427,7 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
     hash_f32_pairs(heading_margin, state);
     hash_f32_pairs(block_margin, state);
 
-    for v in [*list_item_line_height, *table_head_weight, *prose_width, *task_left, *task_top] {
+    for v in [*list_item_line_height, *table_head_weight, *prose_width, *prose_text_width, *task_left, *task_top] {
         hash_opt_f32(v, state);
     }
     for v in [*list_nested, *table_head_pad, *link_icon] {
@@ -586,6 +587,7 @@ mod tests {
         assert_invalidates(&base, base_true, "heading_color", |s| s.heading_color(c1));
         assert_invalidates(&base, base_true, "code_block_radius", |s| s.code_block_radius(2.0));
         assert_invalidates(&base, base_true, "prose_width", |s| s.prose_width(420.0));
+        assert_invalidates(&base, base_true, "prose_text_width", |s| s.prose_text_width(420.0));
         assert_invalidates(&base, base_true, "paragraph_margin", |s| s.paragraph_margin(4.0, 18.0));
         assert_invalidates(&base, base_true, "diff", |s| s.diff(c1, c2));
         assert_invalidates(&base, base_true, "diagram", |s| s.diagram(c1, c2, c1));

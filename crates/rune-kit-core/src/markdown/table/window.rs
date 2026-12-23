@@ -483,7 +483,7 @@ impl WindowedTable {
             None
         } else {
             r.s.text_width.or(r.s.prose_width).map(|w| {
-                let col_w = if top_level { w } else { r.s.prose_width.map_or(w, |pw| pw.min(w)) };
+                let col_w = if top_level { w } else { r.s.prose_cap().map_or(w, |pw| pw.min(w)) };
                 let avail = (col_w - r.flow.get().inset - 2.0 * geom.inset).max(0.0);
                 auto_layout(&geom.cols.natural, &geom.cols.min, avail, r.s.table_full_width, r.s.table_shrink)
                     .into_boxed_slice()

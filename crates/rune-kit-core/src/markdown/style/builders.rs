@@ -207,6 +207,17 @@ impl MarkdownStyle {
         /// let _s = MarkdownStyle::neutral(false).prose_width(696.0).prose_center(true);
         /// ```
         [set] prose_center(on: bool) => prose_center;
+        /// Under [`Self::prose_center`], caps paragraphs, headings, lists and quotes at `points` wide
+        /// from the start edge of the centred [`Self::prose_width`], while other top-level blocks keep
+        /// using the whole `prose_width`. Blocks inside a list or quote stay inside `points`. Does
+        /// nothing without `prose_center` and `prose_width`, or when it is wider than `prose_width`.
+        /// Non-finite or non-positive values clear the cap (off by default).
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::MarkdownStyle;
+        /// let _s = MarkdownStyle::neutral(false).prose_width(696.0).prose_center(true).prose_text_width(560.0);
+        /// ```
+        [pos] prose_text_width(points: f32) => prose_text_width;
         /// Under [`Self::prose_center`] with a known [`Self::text_width`], whether a top-level table
         /// narrower than the prose width hangs its frame and first-column padding into the start
         /// gutter, so the text in its first column lines up with the prose above and below instead
