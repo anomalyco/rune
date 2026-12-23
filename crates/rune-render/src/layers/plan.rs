@@ -188,8 +188,8 @@ pub fn is_scissor_clip(clip: [f32; 4], fade: [u32; 4]) -> bool {
 /// Used on Windows DirectComposition (`video_layer`) so a playing clip entering a turned or
 /// otherwise isolated layer leaves its upright hardware video layer on that very frame instead
 /// of waiting one frame for `SurfaceRenderer::drew_isolated`.
-#[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(all(feature = "media", any(target_os = "windows", target_os = "macos", test, feature = "test-hooks")))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 pub fn isolated_surfaces(
     draws: &[rune_media::native_surface::SurfaceDraw],
     instances: &[Instance],

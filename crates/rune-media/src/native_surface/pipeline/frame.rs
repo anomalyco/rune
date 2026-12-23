@@ -213,20 +213,102 @@ impl SurfaceRenderer {
                 continue;
             }
             let key = d.surface.key();
-            let imported = {
-                let ex = self.staging.as_deref_mut().expect("initialized");
-                self.importer.import_for_draw_with_pool(
-                    queue,
-                    ex.staging.as_ref(),
-                    &mut ex.byte_rings,
-                    &d.surface,
-                    frame,
-                    revision,
-                    byte_delta.as_ref(),
-                )
+            let punch_now = self.punch.is_some() && self.punched.contains(&key);
+            #[cfg(target_os = "macos")]
+            let (imported, imported_revision, retired_tex) = if punch_now {
+                self.importer.remove_for_draw(key);
+                if let Some(ex) = self.staging.as_deref_mut() {
+                    ex.byte_rings.remove(key);
+                }
+                let dummy = self.punch_dummy.get_or_insert_with(|| {
+                    let desc = wgpu::TextureDescriptor {
+                        label: Some("video punch dummy"),
+                        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    };
+                    let tex = device.create_texture(&desc);
+                    queue.write_texture(
+                        tex.as_image_copy(),
+                        &[255u8, 255, 255, 255],
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(4),
+                            rows_per_image: Some(1),
+                        },
+                        desc.size,
+                    );
+                    let dummy_frame = Arc::new(Frame {
+                        id: 0,
+                        source: Source::Bytes(ByteFrame::new(
+                            1,
+                            1,
+                            Format::Bgra,
+                            ColorInfo::default(),
+                            [vec![255, 255, 255, 255], Vec::new()],
+                        )),
+                        size: [1, 1],
+                        format: Format::Bgra,
+                        color: ColorInfo::default(),
+                        hdr_peak_nits: None,
+                        orient: Orient::UP,
+                        meta: crate::frame::FrameMeta::for_source(
+                            [1, 1],
+                            Format::Bgra,
+                            Orient::UP,
+                            crate::frame::FrameStorageKind::Cpu,
+                        ),
+                        release: None,
+                    });
+                    Arc::new(super::Imported {
+                        frame: dummy_frame,
+                        textures: [tex.clone(), tex],
+                        reusable: true,
+                        _lease: None,
+                    })
+                });
+                (Arc::clone(dummy), revision, None)
+            } else {
+                let imported = {
+                    let ex = self.staging.as_deref_mut().expect("initialized");
+                    self.importer.import_for_draw_with_pool(
+                        queue,
+                        ex.staging.as_ref(),
+                        &mut ex.byte_rings,
+                        &d.surface,
+                        frame,
+                        revision,
+                        byte_delta.as_ref(),
+                    )
+                };
+                let Ok(Some(tuple)) = imported else {
+                    continue;
+                };
+                tuple
             };
-            let Ok(Some((imported, imported_revision, retired_tex))) = imported else {
-                continue;
+            #[cfg(not(target_os = "macos"))]
+            let (imported, imported_revision, retired_tex) = {
+                let _ = punch_now;
+                let imported = {
+                    let ex = self.staging.as_deref_mut().expect("initialized");
+                    self.importer.import_for_draw_with_pool(
+                        queue,
+                        ex.staging.as_ref(),
+                        &mut ex.byte_rings,
+                        &d.surface,
+                        frame,
+                        revision,
+                        byte_delta.as_ref(),
+                    )
+                };
+                let Ok(Some(tuple)) = imported else {
+                    continue;
+                };
+                tuple
             };
             if let Some(retired) = &retired_tex {
                 for p in &mut self.draws {
@@ -511,7 +593,7 @@ impl SurfaceRenderer {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[doc(hidden)]
     /// Whether the last frame drew surface `key` inside an isolated layer, where a punch
     /// can't reach the window; None when it didn't draw it.

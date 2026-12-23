@@ -44,6 +44,21 @@ pub struct SurfaceStamp {
     opacity: u32,
 }
 
+impl SurfaceStamp {
+    /// Whether `self` and `other` have identical placement, clipping, opacity and painter anchor,
+    /// ignoring the pushed frame `revision` (used when a hardware-layered video updates its
+    /// backing surface directly without redrawing the window).
+    #[inline]
+    pub fn same_ignoring_revision(&self, other: &Self) -> bool {
+        Self { revision: 0, ..*self } == Self { revision: 0, ..*other }
+    }
+
+    #[inline]
+    pub fn with_revision(self, revision: u64) -> Self {
+        Self { revision, ..self }
+    }
+}
+
 impl SurfaceDraw {
     /// Creates a draw for `surface` covering `rect` (in device pixels) with default placement
     /// ([`SurfaceFit::Fit`], [`SurfacePlace::CENTRED`]), [`ImageFilter::Linear`] sampling,

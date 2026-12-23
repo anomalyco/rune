@@ -32,6 +32,9 @@ pub(in crate::window) struct Native {
     pub(in crate::window) native_views: crate::native_view::macos::NativeViews,
     /// Core Animation `El::dot_cycle` layers above the Metal layer and below `native_views`.
     pub(in crate::window) dot_cycles: crate::platform::macos::dot_cycle::DotCycleLayers,
+    /// Core Animation `IOSurface` video layers below the Metal layer (`zPosition = 0.5`).
+    #[cfg(feature = "media")]
+    pub(in crate::window) video_layers: crate::platform::macos::video_layer::MacVideoLayers,
     pub(in crate::window) help: crate::platform::macos::help::NativeHelp,
     /// Tracks whether a macOS cursor sync was deferred during `-[NSWindow inLiveResize]`.
     pub(in crate::window) cursor_sync: crate::window::chrome::platform_sync::MacosCursorSync,

@@ -506,6 +506,7 @@ pub(crate) struct PresentFlag {
     materials: bool,
     native_views: bool,
     dot_cycles: bool,
+    video_layers: bool,
     live: bool,
     launch: bool,
     written: bool,
@@ -542,6 +543,12 @@ impl PresentFlag {
         self.write()
     }
 
+    /// Core Animation video layers synced with the drawable switched on or off.
+    pub(crate) fn video_layers(&mut self, on: bool) -> Option<bool> {
+        self.video_layers = on;
+        self.write()
+    }
+
     /// The user started or stopped dragging the window's edge. The value to write, when it changed.
     pub(crate) fn live(&mut self, on: bool) -> Option<bool> {
         self.live = on;
@@ -556,7 +563,7 @@ impl PresentFlag {
     }
 
     fn write(&mut self) -> Option<bool> {
-        let on = self.moving || self.materials || self.native_views || self.dot_cycles || self.live || self.launch;
+        let on = self.moving || self.materials || self.native_views || self.dot_cycles || self.video_layers || self.live || self.launch;
         (on != self.written).then(|| { self.written = on; on })
     }
 }

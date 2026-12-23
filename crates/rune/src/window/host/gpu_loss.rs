@@ -175,7 +175,11 @@ impl Host {
         #[cfg(any(test, target_os = "macos"))]
         { self.app.rt_mut().paint.set_native_materials(false); self.app.rt_mut().paint.set_native_dot_cycles(false); }
         #[cfg(target_os = "macos")]
-        if let Some(w) = &mut self.win { w.native.dot_cycles.detach_all(); }
+        if let Some(w) = &mut self.win {
+            w.native.dot_cycles.detach_all();
+            #[cfg(feature = "media")]
+            w.native.video_layers.clear();
+        }
         #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);
 

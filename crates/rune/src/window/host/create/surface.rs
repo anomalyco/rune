@@ -362,6 +362,44 @@ impl Host {
     /// own layer shows under the UI, `video_layer`) or opaque (none does): a new surface on the
     /// same visual, committed once its first frame has presented (`SurfaceMode::rebind`), as for
     /// a lost device. Premultiplied costs DWM a blend of every region the UI presents, so it lasts
+    /// Switches the macOS `CAMetalLayer` between `PostMultiplied` (non-opaque, exposing punched
+    /// `CALayer` video layers underneath) and `Opaque` in place without recreating the surface.
+    #[cfg(all(target_os = "macos", feature = "media"))]
+    pub(in crate::window) fn rebind_alpha_macos(&mut self, premultiplied: bool) -> Result<bool, String> {
+        let Some((gpu, _)) = self.gpu.as_ref() else { return Ok(false) };
+        let Some(w) = self.win.as_mut() else { return Ok(false) };
+        if self.options.transparent {
+            return Ok(false);
+        }
+        let Some(surface) = w.surface.as_ref() else { return Ok(false) };
+        let alpha = if premultiplied {
+            wgpu::CompositeAlphaMode::PostMultiplied
+        } else {
+            wgpu::CompositeAlphaMode::Opaque
+        };
+        if w.config.alpha_mode == alpha {
+            return Ok(false);
+        }
+        if premultiplied
+            && !surface
+                .get_capabilities(&gpu.adapter)
+                .alpha_modes
+                .contains(&alpha)
+        {
+            return Err("this Metal surface cannot composite non-opaque layers".into());
+        }
+        let mut config = w.config.clone();
+        config.alpha_mode = alpha;
+        crate::window::surface::configure_checked(surface, gpu, &config).map_err(|e| e.message)?;
+        self.meter.configured();
+        w.config = config;
+        w.surface_ok = true;
+        w.bump_swap_generation();
+        w.presented = None;
+        w.damage.reset();
+        Ok(true)
+    }
+
     /// only while a layer shows. Ok(false) when there's nothing to do.
     #[cfg(all(target_os = "windows", feature = "media"))]
     #[allow(unsafe_code)]

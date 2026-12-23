@@ -185,8 +185,8 @@ pub(crate) use rune_render::{CopyRingTarget, ScrollBlit, damage_restore_via_copy
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub(crate) use rune_render::flush_pipeline_cache_async;
 pub(crate) use rune_render::PaintSurfaceDraw;
-#[cfg(all(feature = "media", any(target_os = "windows", test)))]
-#[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
+#[cfg(all(feature = "media", any(target_os = "windows", target_os = "macos", test)))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(unused_imports))]
 pub(crate) use rune_render::isolated_surfaces;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use rune_render::loop_pixel_check_failed;

@@ -464,6 +464,7 @@ impl Presented {
     /// (sampled right before `prepare_surfaces`), meaning a newer frame arrived while the rendered
     /// frame was in flight and settle must fail closed (`idle = false`, invalidate `Presented`).
     #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+    #[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
     #[inline]
     pub(crate) fn surface_revisions_advanced(rt: &RuntimeCore, pre_prepare_revs: &[u64]) -> bool {
         rt.surfaces.len() != pre_prepare_revs.len()
@@ -472,6 +473,38 @@ impl Presented {
                 .iter()
                 .zip(pre_prepare_revs)
                 .any(|(d, &rev)| d.surface.revision() != rev)
+    }
+
+    #[cfg(all(target_os = "macos", feature = "media"))]
+    #[inline]
+    pub(crate) fn surface_revisions_advanced_split(
+        rt: &RuntimeCore,
+        pre_prepare_revs: &[u64],
+        is_layered: impl Fn(usize) -> bool,
+    ) -> (bool, bool) {
+        if rt.surfaces.len() != pre_prepare_revs.len() {
+            return (true, false);
+        }
+        let mut non_layered = false;
+        let mut layered = false;
+        for (d, &rev) in rt.surfaces.iter().zip(pre_prepare_revs) {
+            if d.surface.revision() != rev {
+                if is_layered(d.surface.key()) {
+                    layered = true;
+                } else {
+                    non_layered = true;
+                }
+            }
+        }
+        (non_layered, layered)
+    }
+
+    #[cfg(all(target_os = "macos", feature = "media"))]
+    #[inline]
+    pub(crate) fn sync_surface_revisions(&mut self, draws: &[crate::native_surface::SurfaceDraw]) {
+        for (shown, draw) in self.surfaces.iter_mut().zip(draws) {
+            *shown = shown.with_revision(draw.surface.revision());
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -632,6 +665,18 @@ impl Presented {
         animating: bool,
         next_tick: Option<crate::time::Instant>,
     ) -> bool {
+        self.unchanged_surface_with_layered(rt, config, surface, animating, next_tick, |_| false)
+    }
+
+    pub(crate) fn unchanged_surface_with_layered(
+        &self,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        surface: PresentedSurface,
+        animating: bool,
+        next_tick: Option<crate::time::Instant>,
+        is_layered: impl Fn(usize) -> bool,
+    ) -> bool {
         self.valid
             && !animating
             && !rt.has_pending_input()
@@ -646,7 +691,7 @@ impl Presented {
             && !rt.has_pending_after_presented()
             && !rt.wants_pending_pose_arm()
             && !super::pacing::timer_wants_frame_core(rt, next_tick)
-            && self.same_surface(rt, config, surface)
+            && self.same_shown_surface_with_layered(rt, config, surface, is_layered)
     }
 
     /// Whether an active `DisplayTick` frame stepped before acquiring a drawable produced the exact
@@ -663,11 +708,23 @@ impl Presented {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn unchanged_tick_surface(
         &self,
         rt: &RuntimeCore,
         config: &wgpu::SurfaceConfiguration,
         surface: PresentedSurface,
+    ) -> bool {
+        self.unchanged_tick_surface_with_layered(rt, config, surface, |_| false)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn unchanged_tick_surface_with_layered(
+        &self,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        surface: PresentedSurface,
+        is_layered: impl Fn(usize) -> bool,
     ) -> bool {
         self.shown
             && !rt.wants_pending_pose_arm()
@@ -681,7 +738,7 @@ impl Presented {
             && !rt.has_pending_frame_captures()
             && !rt.has_pending_subtree_captures()
             && !rt.has_pending_after_presented()
-            && self.same_shown_surface(rt, config, surface)
+            && self.same_shown_surface_with_layered(rt, config, surface, is_layered)
     }
 
     /// Whether `rt`'s built frame draws what this one did: the same instances, `SurfaceDraw`
@@ -704,6 +761,7 @@ impl Presented {
         self.same_surface(rt, config, PresentedSurface::default())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn same_surface(
         &self,
@@ -714,13 +772,26 @@ impl Presented {
         self.valid && self.same_shown_surface(rt, config, surface)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn same_shown_surface(
         &self,
         rt: &RuntimeCore,
         config: &wgpu::SurfaceConfiguration,
         surface: PresentedSurface,
     ) -> bool {
+        self.same_shown_surface_with_layered(rt, config, surface, |_| false)
+    }
+
+    fn same_shown_surface_with_layered(
+        &self,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        surface: PresentedSurface,
+        is_layered: impl Fn(usize) -> bool,
+    ) -> bool {
         let atlas = &rt.text.atlas;
+        #[cfg(not(feature = "media"))]
+        let _ = &is_layered;
         self.shown
             && !self.meta.composed
             && !self.meta.has_compositor_markers
@@ -741,11 +812,13 @@ impl Presented {
                 #[cfg(feature = "media")]
                 {
                     self.surfaces.len() == rt.surfaces.len()
-                        && self
-                            .surfaces
-                            .iter()
-                            .zip(&rt.surfaces)
-                            .all(|(shown, draw)| *shown == draw.stamp())
+                        && self.surfaces.iter().zip(&rt.surfaces).all(|(shown, draw)| {
+                            if is_layered(draw.surface.key()) {
+                                shown.same_ignoring_revision(&draw.stamp())
+                            } else {
+                                *shown == draw.stamp()
+                            }
+                        })
                 }
                 #[cfg(not(feature = "media"))]
                 {

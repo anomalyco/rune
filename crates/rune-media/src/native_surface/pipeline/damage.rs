@@ -322,8 +322,9 @@ impl SurfaceDamageTracker {
 
         let mode_changed = self.committed_mode.is_some_and(|m| m != mode)
             && (!self.committed.is_empty() || !self.latest.is_empty());
-        let any_punched =
-            self.latest.iter().any(|d| d.geom.punch) || self.committed.iter().any(|d| d.geom.punch);
+        let any_punched_windows = cfg!(target_os = "windows")
+            && (self.latest.iter().any(|d| d.geom.punch)
+                || self.committed.iter().any(|d| d.geom.punch));
         let mut scope_forces_whole = false;
         if mode_changed {
             for p in &self.committed {
@@ -368,7 +369,7 @@ impl SurfaceDamageTracker {
                 || prev.in_plain_scope != curr.in_plain_scope
                 || prev.geom != curr.geom;
 
-            if !placement_changed && prev.revision == curr.revision {
+            if !placement_changed && (prev.revision == curr.revision || (prev.geom.punch && curr.geom.punch)) {
                 continue;
             }
 
@@ -420,7 +421,7 @@ impl SurfaceDamageTracker {
             }
         }
 
-        self.force_whole = any_punched || mode_changed || scope_forces_whole;
+        self.force_whole = any_punched_windows || mode_changed || scope_forces_whole;
         self.changed_befores.sort_unstable();
         self.changed_befores.dedup();
 

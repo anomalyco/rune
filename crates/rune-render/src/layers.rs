@@ -25,7 +25,7 @@ use bindings::PageBindings;
 use descriptor::DescriptorCommit;
 pub use tiles::{can_tile_cache_bounds, tiled_cache_resident};
 pub use plan::is_scissor_clip;
-#[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
+#[cfg(all(feature = "media", any(target_os = "windows", target_os = "macos", test, feature = "test-hooks")))]
 pub use plan::isolated_surfaces;
 pub use plan::{Describe, Disposition, Held, Kept, Layer, Move, Planned, Planner, Pools, hide_unclosed};
 

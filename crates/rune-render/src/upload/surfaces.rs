@@ -260,8 +260,8 @@ impl Renderer {
     }
 
     /// Punches these native surfaces' places out of the window's pixels from the next
-    /// `prepare_surfaces` on, for clips shown on their own layer underneath (Windows).
-    #[cfg(target_os = "windows")]
+    /// `prepare_surfaces` on, for clips shown on their own layer underneath (Windows / macOS).
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub fn set_punched_surfaces(&mut self, keys: Vec<usize>) {
         #[cfg(feature = "media")]
         if let Some(s) = &mut self.surfaces {
@@ -272,7 +272,7 @@ impl Renderer {
     }
 
     /// The punch pipeline has compiled (`set_punched_surfaces`).
-    #[cfg(all(target_os = "windows", feature = "media"))]
+    #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "media"))]
     pub fn surface_punch_ready(&mut self) -> bool {
         self.surfaces
             .as_mut()
@@ -281,7 +281,7 @@ impl Renderer {
 
     /// Whether the last frame drew surface `key` inside an isolated layer; None when it didn't
     /// draw it.
-    #[cfg(all(target_os = "windows", feature = "media"))]
+    #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "media"))]
     pub fn surface_drew_isolated(&self, key: usize) -> Option<bool> {
         self.surfaces.as_ref().and_then(|s| s.drew_isolated(key))
     }

@@ -148,7 +148,7 @@ pub use instance::{
 pub use instance::{LAYER_AFFINE_PARAM, LAYER_PERSPECTIVE_PARAM, translate_homography_3x3};
 #[doc(hidden)]
 pub use instance::PaintSurfaceDraw;
-#[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
+#[cfg(all(feature = "media", any(target_os = "windows", target_os = "macos", test, feature = "test-hooks")))]
 pub use layers::isolated_surfaces;
 pub use layers::drop_shadow::{DropShadowEntry, LAYER_DROP_SHADOW_PARAM, LayerDropShadowDraw, MAX_DROP_SHADOWS};
 pub use layers::mask::{LAYER_MASK_PARAM, LayerMaskDraw, MAX_MASK_STOPS};

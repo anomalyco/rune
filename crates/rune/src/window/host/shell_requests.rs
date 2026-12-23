@@ -287,6 +287,16 @@ impl Host {
         if !self.started || self.life.finished() || self.poll_gpu_loss() {
             return;
         }
+        #[cfg(all(target_os = "macos", feature = "media"))]
+        if kind == crate::ClockChangeKind::SignificantTimeChange
+            && let Some(w) = &mut self.win
+            && w.native.video_layers.has_host_layer()
+        {
+            w.native.video_layers.clear();
+            crate::window::Presented::invalidate(&mut w.presented);
+            w.damage.reset();
+            w.request_redraw();
+        }
         self.app.with_driver(&mut |core, driver| {
             core.notify_clock_change_with_driver(driver, kind);
         });

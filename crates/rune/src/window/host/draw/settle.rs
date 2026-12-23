@@ -361,13 +361,22 @@ impl WindowFrame<'_> {
             surface.swap,
             self.state.pose_plan.is_none(),
         );
-        #[cfg(feature = "media")]
-        let surfaces_advanced = Presented::surface_revisions_advanced(
+        #[cfg(all(target_os = "macos", feature = "media"))]
+        let (surfaces_advanced, layered_advanced) = Presented::surface_revisions_advanced_split(
             self.host.app.rt(),
             &self.state.pre_prepare_surface_revs,
+            |key| l.native.video_layers.is_layered(key),
+        );
+        #[cfg(all(not(target_os = "macos"), feature = "media"))]
+        let (surfaces_advanced, layered_advanced) = (
+            Presented::surface_revisions_advanced(
+                self.host.app.rt(),
+                &self.state.pre_prepare_surface_revs,
+            ),
+            false,
         );
         #[cfg(not(feature = "media"))]
-        let surfaces_advanced = false;
+        let (surfaces_advanced, layered_advanced) = (false, false);
         self.host.idle = Presented::settle_with_policy(
             &mut l.presented,
             self.host.app.rt(),
@@ -376,7 +385,8 @@ impl WindowFrame<'_> {
             info.animating
                 || window_moving
                 || self.host.app.rt().retained_present_animating()
-                || surfaces_advanced,
+                || surfaces_advanced
+                || layered_advanced,
             next_tick,
             rests && !surfaces_advanced,
             self.host.app.compositor_draws_own(),

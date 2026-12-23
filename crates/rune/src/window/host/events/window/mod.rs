@@ -149,6 +149,18 @@ impl Host {
                 &mut w.native.pacing,
                 &w.window,
             );
+            #[cfg(feature = "media")]
+            if matches!(event, WindowEvent::Occluded(true)) {
+                if w.native.video_layers.has_host_layer() {
+                    w.native.video_layers.clear();
+                    crate::window::Presented::invalidate(&mut w.presented);
+                }
+            } else if matches!(
+                event,
+                WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
+            ) {
+                w.native.video_layers.invalidate_display();
+            }
         }
         if matches!(&event, WindowEvent::ScaleFactorChanged { .. }) {
             self.apply_placement(event_loop);

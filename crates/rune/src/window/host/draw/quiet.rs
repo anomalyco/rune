@@ -174,11 +174,18 @@ impl WindowFrame<'_> {
             let virtual_clock = self.host.virtual_clock_enabled();
             if let (Some(l), Some((_, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref())
             {
+                #[cfg(all(target_os = "macos", feature = "media"))]
+                let macos_layered_fast = l.native.video_layers.has_layered()
+                    && !l.native.video_layers.needs_frame()
+                    && self.host.life.uncovered()
+                    && self.may_skip_native_present(l);
+                #[cfg(not(all(target_os = "macos", feature = "media")))]
+                let macos_layered_fast = false;
                 quiet_tick_eligible(
                     self.host.app.rt(),
                     self.state.frame_decision,
-                    untouched
-                        && !app_wake_pending
+                    (untouched || macos_layered_fast)
+                        && (!app_wake_pending || macos_layered_fast)
                         && !urgent_admitted
                         && !hidden
                         && !live_resize
@@ -193,6 +200,7 @@ impl WindowFrame<'_> {
                         && !window_frame_pending
                         && !frame_moving
                         && ((self.from_display_tick && self.may_skip_native_present(l))
+                            || macos_layered_fast
                             || (!renderer.async_pipelines_pending()
                                 && self.desktop_quiet_redraw(l)))
                         && !(self.host.wide_color_depth != self.host.app.rt().wide_color_depth()
@@ -331,12 +339,48 @@ impl WindowFrame<'_> {
         }
     }
 
-    pub(super) fn check_unchanged(&self, info: &StepInfo) -> bool {
+    #[cfg(all(target_os = "macos", feature = "media"))]
+    pub(super) fn try_macos_video_fast_update(&mut self) -> bool {
+        let rt = self.host.app.rt();
+        let scale = rt.window_scale();
+        let fixed_alpha = self.host.options.transparent;
+        let color_space = self.host.macos_window.color_space;
+        let capturing = rt.has_pending_frame_captures() || rt.has_pending_subtree_captures();
+        let Some(l) = self.host.win.as_mut() else {
+            return true;
+        };
+        if !l.native.video_layers.has_layered() {
+            return true;
+        }
+        let wide_color = crate::window::is_wide_color_config(&l.config);
+        match l.native.video_layers.try_fast_update(
+            &rt.surfaces,
+            scale,
+            fixed_alpha,
+            wide_color,
+            color_space,
+            capturing,
+        ) {
+            crate::platform::macos::video_layer::FastUpdate::NeedsDraw => false,
+            crate::platform::macos::video_layer::FastUpdate::Updated => {
+                if let Some(p) = l.presented.as_mut() {
+                    p.sync_surface_revisions(&rt.surfaces);
+                }
+                true
+            }
+            crate::platform::macos::video_layer::FastUpdate::Unchanged => true,
+        }
+    }
+
+    pub(super) fn check_unchanged(&mut self, info: &StepInfo) -> bool {
         if !self.state.quiet_tick {
             return self.quiet_is_unchanged(info);
         }
-        let (Some(l), Some((_, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref())
-        else {
+        let Some((_, renderer)) = self.host.gpu.as_ref() else {
+            return false;
+        };
+        let renderer_srgb = renderer.srgb_blend();
+        let Some(l) = self.host.win.as_ref() else {
             return false;
         };
         let surface = quiet_app::presented_surface(l, self.state.corners);
@@ -347,35 +391,61 @@ impl WindowFrame<'_> {
         if l.has_pending_surface_resize() {
             return false;
         }
-        #[cfg(all(target_os = "windows", feature = "media"))]
+        #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "media"))]
         if l.native.video_layers.needs_frame() {
             return false;
         }
         #[cfg(target_os = "macos")]
-        if macos_native_blocking(
-            self.state.shown.is_some(),
-            l.native.materials.requires_sync()
-                || l.native.native_views.requires_sync()
-                || l.native.dot_cycles.requires_sync(),
-        ) {
-            return false;
+        {
+            #[cfg(feature = "media")]
+            let video_sync = l.native.video_layers.requires_sync();
+            #[cfg(not(feature = "media"))]
+            let video_sync = false;
+            if macos_native_blocking(
+                self.state.shown.is_some(),
+                l.native.materials.requires_sync()
+                    || l.native.native_views.requires_sync()
+                    || l.native.dot_cycles.requires_sync()
+                    || video_sync,
+            ) {
+                return false;
+            }
         }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         if l.native.materials.native() {
             return false;
         }
         let rt = self.host.app.rt();
-        self.state.looped.is_none()
+        let unchanged = self.state.looped.is_none()
             && !self.host.app.compositor_animating()
             && !self.host.app.compositor_draws_own()
             && !rt.paint.has_compositor_markers()
             && !rt.has_uncomposited_retained_frame()
-            && renderer.srgb_blend() == rt.srgb_blend()
+            && renderer_srgb == rt.srgb_blend()
             && !(self.host.wide_color_depth != rt.wide_color_depth()
                 && crate::window::is_wide_color_config(&l.config))
-            && l.presented
-                .as_ref()
-                .is_some_and(|p| p.unchanged_tick_surface(rt, &l.config, surface))
+            && l.presented.as_ref().is_some_and(|p| {
+                p.unchanged_tick_surface_with_layered(rt, &l.config, surface, |key| {
+                    #[cfg(all(target_os = "macos", feature = "media"))]
+                    {
+                        l.native.video_layers.is_layered(key)
+                    }
+                    #[cfg(not(all(target_os = "macos", feature = "media")))]
+                    {
+                        let _ = key;
+                        false
+                    }
+                })
+            });
+        if !unchanged {
+            return false;
+        }
+        #[cfg(all(target_os = "macos", feature = "media"))]
+        {
+            return self.try_macos_video_fast_update();
+        }
+        #[cfg(not(all(target_os = "macos", feature = "media")))]
+        true
     }
 
     pub(super) fn handle_unchanged(&mut self, info: &StepInfo) {

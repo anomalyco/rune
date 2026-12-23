@@ -607,6 +607,20 @@ impl NativeSurface {
         ),
         allow(dead_code)
     )]
+    /// Current macOS `PixelBuffer` frame metadata for zero-redraw Core Animation layer offload.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    pub fn macos_layer_frame(
+        &self,
+    ) -> Option<(u64, macos::PixelBuffer, [u32; 2], ColorInfo, Orient, bool)> {
+        let s = self.state();
+        let frame = s.latest.as_ref()?;
+        let Source::PixelBuffer(pb) = &frame.source else {
+            return None;
+        };
+        Some((frame.id, pb.clone(), frame.size, frame.color, frame.orient, s.mirrored))
+    }
+
     pub(crate) fn latest_draw_snapshot(
         &self,
     ) -> Option<(Arc<Frame>, bool, u64, Option<ByteFrameDelta>)> {

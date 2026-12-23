@@ -444,6 +444,10 @@ pub struct SurfaceRenderer {
     /// coverage, opacity and clip, writing `dst * (1 - coverage)` to colour and alpha alike.
     punched: Vec<usize>,
     punch: Option<wgpu::RenderPipeline>,
+    /// 1×1 opaque white dummy texture used by macOS punched draws so `PUNCH` never imports or
+    /// pins a live `IOSurface` ring slot while Core Animation displays it underneath.
+    #[cfg(target_os = "macos")]
+    punch_dummy: Option<Arc<Imported>>,
     #[cfg(not(target_arch = "wasm32"))]
     punch_building: Option<std::sync::mpsc::Receiver<wgpu::RenderPipeline>>,
     srgb_blend: bool,
@@ -562,7 +566,7 @@ impl SurfaceRenderer {
     #[doc(hidden)]
     pub fn blocks_in_place(&self) -> bool {
         (self.draws.is_empty() && self.importer.has_pending_submit())
-            || self.draws.iter().any(|p| p.punch)
+            || (cfg!(target_os = "windows") && self.draws.iter().any(|p| p.punch))
             || self
                 .staging
                 .as_deref()

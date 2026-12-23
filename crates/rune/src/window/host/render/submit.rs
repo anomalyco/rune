@@ -144,14 +144,24 @@ pub(in crate::window::host) fn submit_and_present_window(
             color_space: host.macos_window.color_space,
             wide_color: crate::window::is_wide_color_config(&l.config),
         };
+        let color_space = host.macos_window.color_space;
+        let surface_ref = l.surface.as_ref();
         let native = &mut l.native;
         native
             .dot_cycles
             .present(dc_draws, scale, dc_color, rt_clock, || {
                 native.native_views.present(nv_draws, scale, || {
-                    native
-                        .materials
-                        .present(draws, scale, || gpu.queue.present(frame))
+                    native.materials.present(draws, scale, || {
+                        #[cfg(feature = "media")]
+                        native.video_layers.present(scale, color_space, surface_ref, || {
+                            gpu.queue.present(frame)
+                        });
+                        #[cfg(not(feature = "media"))]
+                        {
+                            let _ = (color_space, surface_ref);
+                            gpu.queue.present(frame);
+                        }
+                    })
                 })
             });
     }

@@ -29,19 +29,30 @@ impl WindowFrame<'_> {
         if !self.state.materials_checked {
             self.state.materials_checked = true;
             self.ensure_dot_cycles_for_capture(info);
+            #[cfg(feature = "media")]
+            let punch_ready = self
+                .host
+                .gpu
+                .as_mut()
+                .is_some_and(|(_, renderer)| renderer.surface_punch_ready());
             let rt = self.host.app.rt();
             let (draws, scale) = crate::system_material::present_draws(rt);
             let (nv_draws, _) = crate::native_view::present_draws(rt);
             let dc_draws = rt.paint.host_dot_cycles();
             let transparent = rt.transparent;
+            let fixed_alpha = self.host.options.transparent;
             let color_space = self.host.macos_window.color_space;
+            let capturing = rt.has_pending_frame_captures() || rt.has_pending_subtree_captures();
+            let live_resize = self.state.live_resize;
             if let Some(l) = self.host.win.as_mut()
                 && l.surface.as_ref().is_some_and(|surface| {
+                    let wide_color = crate::window::is_wide_color_config(&l.config);
                     let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
                         color_space,
-                        wide_color: crate::window::is_wide_color_config(&l.config),
+                        wide_color,
                     };
-                    l.native
+                    let mut reacquire = l
+                        .native
                         .materials
                         .update_draws(transparent, draws, scale, &l.window, surface)
                         | l.native
@@ -49,7 +60,28 @@ impl WindowFrame<'_> {
                             .update_draws(nv_draws, scale, &l.window, surface)
                         | l.native
                             .dot_cycles
-                            .update_draws(dc_draws, scale, dc_color, &l.window, surface)
+                            .update_draws(dc_draws, scale, dc_color, &l.window, surface);
+                    #[cfg(feature = "media")]
+                    {
+                        let premultiplied =
+                            l.config.alpha_mode == wgpu::CompositeAlphaMode::PostMultiplied;
+                        reacquire |= l.native.video_layers.prepare_frame(
+                            &rt.surfaces,
+                            &rt.instances,
+                            scale,
+                            premultiplied,
+                            punch_ready,
+                            fixed_alpha,
+                            wide_color,
+                            color_space,
+                            capturing,
+                            live_resize,
+                            &l.window,
+                            surface,
+                        );
+                    }
+                    let _ = (fixed_alpha, capturing, live_resize);
+                    reacquire
                 })
             {
                 return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);

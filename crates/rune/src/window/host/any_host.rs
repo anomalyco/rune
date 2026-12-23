@@ -134,9 +134,9 @@ impl AnyHost for Host {
         let resize_sync = win.and_then(|w| w.native.resize_sync.deadline());
         #[cfg(not(target_os = "windows"))]
         let resize_sync = None;
-        #[cfg(all(target_os = "windows", feature = "media"))]
+        #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "media"))]
         let video_opaque = win.and_then(|w| w.native.video_layers.opaque_deadline());
-        #[cfg(not(all(target_os = "windows", feature = "media")))]
+        #[cfg(not(all(any(target_os = "windows", target_os = "macos"), feature = "media")))]
         let video_opaque = None;
         runtime.into_iter()
             .chain(handover)
@@ -210,7 +210,25 @@ impl AnyHost for Host {
         self.in_turn(|h| h.reopen_hook_in_turn(event_loop, has_visible_windows))
     }
     fn has_power_hook(&self) -> bool { !self.life.finished() && self.app.has_power() }
-    fn power_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_power(event))) }
+    fn power_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) {
+        #[cfg(all(target_os = "macos", feature = "media"))]
+        if let Some(w) = &mut self.win
+            && w.native.video_layers.has_host_layer()
+        {
+            w.native.video_layers.clear();
+            crate::window::Presented::invalidate(&mut w.presented);
+            w.damage.reset();
+            if matches!(
+                event,
+                crate::PowerEvent::DidWake { .. }
+                    | crate::PowerEvent::ScreenUnlocked
+                    | crate::PowerEvent::SessionActive
+            ) {
+                w.request_redraw();
+            }
+        }
+        self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_power(event)))
+    }
     fn has_clipboard_change_hook(&self) -> bool { !self.life.finished() && self.app.has_clipboard_change() }
     fn clipboard_change_hook(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_clipboard_change())) }
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.memory_warning_in_turn(event_loop)) }

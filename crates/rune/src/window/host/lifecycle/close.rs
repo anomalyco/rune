@@ -65,7 +65,13 @@ impl Host {
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
             #[cfg(target_os = "macos")]
-            { w.native.prime.stop(); w.reset_launch_display(); w.native.dot_cycles.clear(); }
+            {
+                w.native.prime.stop();
+                w.reset_launch_display();
+                w.native.dot_cycles.clear();
+                #[cfg(feature = "media")]
+                w.native.video_layers.clear();
+            }
         }
         self.secure_input.set(false);
         self.idle_inhibit.release();
@@ -355,7 +361,13 @@ impl Host {
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
             #[cfg(target_os = "macos")]
-            { w.native.prime.stop(); w.reset_launch_display(); w.native.dot_cycles.clear(); }
+            {
+                w.native.prime.stop();
+                w.reset_launch_display();
+                w.native.dot_cycles.clear();
+                #[cfg(feature = "media")]
+                w.native.video_layers.clear();
+            }
         }
         #[cfg(target_os = "windows")]
         self.look_stale();

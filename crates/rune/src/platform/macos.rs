@@ -38,6 +38,8 @@ mod surface;
 pub(crate) mod tabbing;
 pub(crate) mod text_scale;
 pub(crate) mod traffic_lights;
+#[cfg(feature = "media")]
+pub(crate) mod video_layer;
 pub(crate) mod window_shape;
 
 pub(crate) use geometry::{backing_scale, content_origin, content_rect_for_outer, current_outer_size, display_bounds, display_wide_color, display_work_area, outer_rect_for_content, outer_size, overlay_rect, overlay_screen_area, place_window, pointer_display, primary_screen_height, screen_bounds, set_outer_frame, set_window_frame, visible_area_for_rect, window_geometry};

@@ -7,12 +7,12 @@ fn set_matrix(buffer: &PixelBuffer, value: Option<&CFString>) {
     // is an immutable static `CFString` constant.
     unsafe {
         match value {
-            Some(v) => buffer.buffer.set_attachment(
+            Some(v) => buffer.cv_pixel_buffer().set_attachment(
                 kCVImageBufferYCbCrMatrixKey,
                 v.as_ref(),
                 CVAttachmentMode::ShouldPropagate,
             ),
-            None => buffer.buffer.remove_attachment(kCVImageBufferYCbCrMatrixKey),
+            None => buffer.cv_pixel_buffer().remove_attachment(kCVImageBufferYCbCrMatrixKey),
         }
     }
 }
@@ -78,12 +78,12 @@ fn set_primaries(buffer: &PixelBuffer, value: Option<&CFString>) {
     // is an immutable static `CFString` constant.
     unsafe {
         match value {
-            Some(v) => buffer.buffer.set_attachment(
+            Some(v) => buffer.cv_pixel_buffer().set_attachment(
                 kCVImageBufferColorPrimariesKey,
                 v.as_ref(),
                 CVAttachmentMode::ShouldPropagate,
             ),
-            None => buffer.buffer.remove_attachment(kCVImageBufferColorPrimariesKey),
+            None => buffer.cv_pixel_buffer().remove_attachment(kCVImageBufferColorPrimariesKey),
         }
     }
 }
@@ -155,12 +155,12 @@ fn set_transfer(buffer: &PixelBuffer, value: Option<&CFString>) {
     // is an immutable static `CFString` constant.
     unsafe {
         match value {
-            Some(v) => buffer.buffer.set_attachment(
+            Some(v) => buffer.cv_pixel_buffer().set_attachment(
                 kCVImageBufferTransferFunctionKey,
                 v.as_ref(),
                 CVAttachmentMode::ShouldPropagate,
             ),
-            None => buffer.buffer.remove_attachment(kCVImageBufferTransferFunctionKey),
+            None => buffer.cv_pixel_buffer().remove_attachment(kCVImageBufferTransferFunctionKey),
         }
     }
 }
@@ -669,19 +669,19 @@ fn pq_hlg_and_hdr10_metadata_roundtrip_on_cvpixelbuffer() {
     // SAFETY: `pb.buffer` is uniquely owned in this test and CoreVideo attachment keys are static constants.
     unsafe {
         set_transfer(&pb, Some(kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ));
-        pb.buffer.set_attachment(
+        pb.cv_pixel_buffer().set_attachment(
             kCVImageBufferMasteringDisplayColorVolumeKey,
             mdcv_data.as_ref(),
             CVAttachmentMode::ShouldPropagate,
         );
         assert_eq!(pb.hdr_peak_nits(), Some(4000.0));
-        pb.buffer.set_attachment(
+        pb.cv_pixel_buffer().set_attachment(
             kCVImageBufferContentLightLevelInfoKey,
             zero_clli.as_ref(),
             CVAttachmentMode::ShouldPropagate,
         );
         assert_eq!(pb.hdr_peak_nits(), Some(4000.0));
-        pb.buffer.set_attachment(
+        pb.cv_pixel_buffer().set_attachment(
             kCVImageBufferContentLightLevelInfoKey,
             clli_2500.as_ref(),
             CVAttachmentMode::ShouldPropagate,
@@ -944,4 +944,103 @@ fn safe_pixel_buffer_new_p010_pq_renders_zero_copy_on_metal() {
     );
     let got = super::super::transfer_tests::pixel_f16(&px, 8, 4, 4)[0];
     assert!((got - 1.0).abs() < 0.03, "safe P010 PQ 203-nit white: got {got}");
+}
+#[test]
+fn direct_rgba_iosurface_imports_zero_copy_and_releases_after_gpu_completion() {
+    use super::super::gpu_tests::{Gpu, OFFSCREEN_FORMAT, draw, pixel, render};
+    use objc2_io_surface::{
+        kIOSurfaceBytesPerElement, kIOSurfaceBytesPerRow, kIOSurfaceHeight,
+        kIOSurfacePixelFormat, kIOSurfaceWidth,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let make_rgba_iosurface = || {
+        let (w, h) = (8usize, 8usize);
+        let bpr = IOSurfaceRef::align_property(unsafe { kIOSurfaceBytesPerRow }, w * 4);
+        let nums = [
+            objc2_core_foundation::CFNumber::new_i32(w as i32),
+            objc2_core_foundation::CFNumber::new_i32(h as i32),
+            objc2_core_foundation::CFNumber::new_i32(4),
+            objc2_core_foundation::CFNumber::new_i64(bpr as i64),
+            objc2_core_foundation::CFNumber::new_i32(IOSURFACE_FORMAT_RGBA as i32),
+        ];
+        let keys = unsafe {
+            [
+                kIOSurfaceWidth,
+                kIOSurfaceHeight,
+                kIOSurfaceBytesPerElement,
+                kIOSurfaceBytesPerRow,
+                kIOSurfacePixelFormat,
+            ]
+        };
+        let vals: Vec<&objc2_core_foundation::CFNumber> = nums.iter().map(|n| &**n).collect();
+        let props =
+            CFDictionary::<CFString, objc2_core_foundation::CFNumber>::from_slices(&keys, &vals);
+        let surf = unsafe { IOSurfaceRef::new(props.as_opaque()) }.expect("RGBA IOSurface");
+        #[link(name = "IOSurface", kind = "framework")]
+        unsafe extern "C" {
+            fn IOSurfaceLock(buffer: &IOSurfaceRef, options: u32, seed: *mut u32) -> i32;
+            fn IOSurfaceUnlock(buffer: &IOSurfaceRef, options: u32, seed: *mut u32) -> i32;
+        }
+        // SAFETY: uniquely owned fresh IOSurface locked for CPU write before handoff.
+        unsafe {
+            assert_eq!(IOSurfaceLock(&surf, 0, null_mut()), 0);
+            let base = surf.base_address().as_ptr().cast::<u8>();
+            for y in 0..h {
+                let row = base.add(y * bpr);
+                for x in 0..w {
+                    *row.add(x * 4) = 224;
+                    *row.add(x * 4 + 1) = 90;
+                    *row.add(x * 4 + 2) = 71;
+                    *row.add(x * 4 + 3) = 255;
+                }
+            }
+            assert_eq!(IOSurfaceUnlock(&surf, 0, null_mut()), 0);
+        }
+        surf
+    };
+
+    let check_on = |gpu: Gpu, label: &str| {
+        let surf = make_rgba_iosurface();
+        let released = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&released);
+        let pb = PixelBuffer::from_io_surface(&surf, ColorInfo::default())
+            .expect("RGBA IOSurface accepted")
+            .on_release(move || flag.store(true, Ordering::SeqCst));
+        assert_eq!(pb.size().unwrap(), [8, 8], "{label}");
+        assert!(pb.io_surface().is_some(), "{label}");
+
+        let surface = NativeSurface::new();
+        surface.push(pb, 1).expect("push RGBA IOSurface");
+
+        let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let pixels = render(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8));
+        assert!(!released.load(Ordering::SeqCst), "{label}: IOSurface must stay leased while shown");
+
+        // `render` reads back RGBA pixels via Offscreen::read; confirm exact (224, 90, 71, 255).
+        let got = pixel(&pixels, 8, 4, 4);
+        assert_eq!(
+            got,
+            [224, 90, 71, 255],
+            "{label}: RGBA IOSurface channels must match without R/B swap"
+        );
+
+        // Clear surface + re-prepare + drop renderer: release callback must fire once GPU finishes.
+        surface.clear();
+        renderer.prepare(&gpu.device, &gpu.queue, &[], (8, 8));
+        drop(renderer);
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        assert!(
+            released.load(Ordering::SeqCst),
+            "{label}: IOSurface release callback must fire after eviction and GPU completion"
+        );
+    };
+
+    if let Some(gpu) = Gpu::headless_wgpu() {
+        check_on(gpu, "wgpu-hal");
+    }
+    #[cfg(feature = "metal-backend")]
+    if let Some(gpu) = Gpu::try_new(rune_gpu::metal::instance()) {
+        check_on(gpu, "native-metal");
+    }
 }

@@ -268,6 +268,17 @@ impl ApplicationHandler<WakeEvent> for Windows {
                             window_host.revalidate_surface();
                         }
                     }
+                    #[cfg(all(target_os = "macos", feature = "media"))]
+                    for host in this.hosts.iter_mut().flatten() {
+                        if let Some(window_host) = host.as_inspect_host()
+                            && let Some(w) = &mut window_host.win
+                            && w.native.video_layers.has_host_layer()
+                        {
+                            w.native.video_layers.invalidate_display();
+                            crate::window::Presented::invalidate(&mut w.presented);
+                            w.request_redraw();
+                        }
+                    }
                     this.cleanup(event_loop);
                     return;
                 }

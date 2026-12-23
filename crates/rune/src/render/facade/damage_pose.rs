@@ -136,9 +136,9 @@ impl Renderer {
         #[cfg_attr(not(test), allow(dead_code))]
         core pub(crate) fn element_shaders_pending(&self) -> bool;
         core pub(crate) fn async_pipelines_pending(&self) -> bool;
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         core_mut pub(crate) fn set_punched_surfaces(&mut self, keys: Vec<usize>);
-        #[cfg(all(target_os = "windows", feature = "media"))]
+        #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "media"))]
         core_mut pub(crate) fn surface_punch_ready(&mut self) -> bool;
         #[cfg(all(target_os = "windows", feature = "media"))]
         core pub(crate) fn surface_drew_isolated(&self, key: usize) -> Option<bool>;

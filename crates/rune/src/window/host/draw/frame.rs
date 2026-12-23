@@ -26,6 +26,10 @@ impl FrameHost for WindowFrame<'_> {
                 let native = &mut w.native;
                 native.video_layers.release(native.mode.handover());
             }
+            #[cfg(all(target_os = "macos", feature = "media"))]
+            if let Some(w) = self.host.win.as_mut() {
+                w.native.video_layers.clear();
+            }
             self.state.frame_scope.end();
             self.host.covered_frame();
             return Gate::Skip;
@@ -77,6 +81,27 @@ impl FrameHost for WindowFrame<'_> {
                 w.native.video_layers.alpha_failed(premultiplied);
             }
             let msg = format!("the window's swap chain couldn't change its alpha for a clip's layer: {error}");
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                Some(self.host.native_handle.key()),
+                &msg,
+            );
+        }
+        #[cfg(all(target_os = "macos", feature = "media"))]
+        if let Some(premultiplied) = self
+            .host
+            .win
+            .as_mut()
+            .and_then(|w| w.native.video_layers.take_alpha())
+            && let Err(error) = self.host.rebind_alpha_macos(premultiplied)
+        {
+            if let Some(w) = self.host.win.as_mut() {
+                w.native.video_layers.alpha_failed(premultiplied);
+            }
+            let msg = format!("the window's Metal layer couldn't change its alpha for a video layer: {error}");
             eprintln!("rune: {msg}");
             rune_core::diagnostic::emit(
                 rune_core::diagnostic::DiagnosticSubsystem::Surface,
@@ -260,12 +285,19 @@ impl FrameHost for WindowFrame<'_> {
                 .set_loop_why_if_none("an app wake on its way");
         }
         #[cfg(target_os = "macos")]
-        let native_blocking = macos_native_blocking(
-            self.state.shown.is_some(),
-            l.native.materials.requires_sync()
-                || l.native.native_views.requires_sync()
-                || l.native.dot_cycles.requires_sync(),
-        );
+        let native_blocking = {
+            #[cfg(feature = "media")]
+            let video_sync = l.native.video_layers.requires_sync();
+            #[cfg(not(feature = "media"))]
+            let video_sync = false;
+            macos_native_blocking(
+                self.state.shown.is_some(),
+                l.native.materials.requires_sync()
+                    || l.native.native_views.requires_sync()
+                    || l.native.dot_cycles.requires_sync()
+                    || video_sync,
+            )
+        };
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let native_blocking = l.native.materials.native();
         #[cfg(not(any(
