@@ -408,6 +408,8 @@ impl SmallBuiltPrevIds {
     #[doc(hidden)] pub topo: Vec<SlotTopo>,
     /// `nodes_gen` for which `topo` was last synchronized (`0` matches an empty initial tree).
     topo_gen: u64,
+    /// Monotonic counter bumped when freeing a non-live parked slot clears a non-empty `topo` entry.
+    parked_topo_gen: u64,
     /// Bitset parallel to `slots` (`len == slots.len().div_ceil(64)`): `1` = live, `0` = tombstone.
     alive: Vec<u64>,
     /// Live exiting slots in exit order (0-cap when nothing is exiting).
@@ -649,6 +651,7 @@ impl TreeState {
             root_origins: Vec::new(),
             topo: Vec::new(),
             topo_gen: 0,
+            parked_topo_gen: 0,
             alive: Vec::new(),
             exiting_slots: Vec::new(),
             root_slot: None,
