@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::mem;
 use std::ptr;
 
+use rune_win32::core::BOOL;
 use rune_win32::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use rune_win32::Win32::Graphics::Gdi::ScreenToClient;
 use rune_win32::Win32::UI::Input::Pointer::{
@@ -16,7 +17,9 @@ use rune_win32::Win32::UI::Input::Touch::{
     CloseTouchInputHandle, GetTouchInputInfo, TOUCHEVENTF_DOWN, TOUCHEVENTF_MOVE, TOUCHEVENTF_UP,
     TOUCHINPUT,
 };
-use rune_win32::Win32::UI::WindowsAndMessaging::{PT_MOUSE, PT_PEN, PT_TOUCH, PT_TOUCHPAD};
+use rune_win32::Win32::UI::WindowsAndMessaging::{
+    POINTER_INPUT_TYPE, PT_MOUSE, PT_PEN, PT_TOUCH, PT_TOUCHPAD,
+};
 
 use crate::dpi::PhysicalPosition;
 use crate::event::{Force, Touch, TouchPhase};
@@ -129,6 +132,19 @@ pub(crate) fn classify_pointer_phase(flags: POINTER_FLAGS) -> Option<TouchPhase>
     }
 }
 
+fn originating_handled_pointer_type(
+    infos: &[POINTER_INFO],
+    pointers: usize,
+    originating_pointer_id: u32,
+) -> Option<POINTER_INPUT_TYPE> {
+    let current_frame_len = pointers.min(infos.len());
+    infos[..current_frame_len]
+        .iter()
+        .find(|info| info.pointerId == originating_pointer_id)
+        .filter(|info| classify_pointer_phase(info.pointerFlags).is_some())
+        .map(|info| info.pointerType)
+}
+
 /// Returns whether the originating `pointer_id`'s current (most recent) record in a
 /// `GetPointerFrameInfoHistory` buffer has a handled touch phase.
 ///
@@ -141,11 +157,7 @@ pub(crate) fn pointer_frame_handles_originating(
     pointers: usize,
     originating_pointer_id: u32,
 ) -> bool {
-    let current_frame_len = pointers.min(infos.len());
-    infos[..current_frame_len]
-        .iter()
-        .find(|info| info.pointerId == originating_pointer_id)
-        .is_some_and(|info| classify_pointer_phase(info.pointerFlags).is_some())
+    originating_handled_pointer_type(infos, pointers, originating_pointer_id).is_some()
 }
 
 unsafe fn pointer_info_client_location(
@@ -180,20 +192,86 @@ unsafe fn pointer_info_client_location(
     Some(PhysicalPosition::new(f64::from(pt.x) + fx, f64::from(pt.y) + fy))
 }
 
-unsafe fn resolve_pointer_sample(
-    window: HWND,
+/// Per-frame touch or pen history records retrieved via `GetPointerFrameTouchInfoHistory` or
+/// `GetPointerFramePenInfoHistory`, matching `GetPointerFrameInfoHistory`'s reverse-chronological
+/// `[entries][pointers]` layout.
+pub(super) enum PointerFrameHistory<'a> {
+    None,
+    Touch(&'a [POINTER_TOUCH_INFO]),
+    Pen(&'a [POINTER_PEN_INFO]),
+}
+
+#[inline]
+fn matches_pointer_sample(record: &POINTER_INFO, expected: &POINTER_INFO) -> bool {
+    record.pointerType == expected.pointerType
+        && record.pointerId == expected.pointerId
+        && record.frameId == expected.frameId
+        && record.PerformanceCount == expected.PerformanceCount
+}
+
+impl PointerFrameHistory<'_> {
+    pub(super) fn touch_at(&self, index: usize, info: &POINTER_INFO) -> Option<POINTER_TOUCH_INFO> {
+        let Self::Touch(records) = *self else {
+            return None;
+        };
+        records.get(index).copied().filter(|rec| matches_pointer_sample(&rec.pointerInfo, info))
+    }
+
+    pub(super) fn pen_at(&self, index: usize, info: &POINTER_INFO) -> Option<POINTER_PEN_INFO> {
+        let Self::Pen(records) = *self else {
+            return None;
+        };
+        records.get(index).copied().filter(|rec| matches_pointer_sample(&rec.pointerInfo, info))
+    }
+}
+
+/// Reads `entries * pointers` full touch or pen history records into `stack`/`heap`, returning
+/// an empty slice when the Win32 export is missing, fails, or reports different dimensions.
+pub(super) fn read_pointer_frame_history<'a, T: Copy + Default, const N: usize>(
+    get_history: Option<unsafe extern "system" fn(u32, *mut u32, *mut u32, *mut T) -> BOOL>,
+    pointer_id: u32,
+    entries: u32,
+    pointers: u32,
+    stack: &'a mut [T; N],
+    heap: &'a mut Vec<T>,
+) -> &'a [T] {
+    let Some(get_history) = get_history else {
+        return &[];
+    };
+    let Some(total) = (entries as usize).checked_mul(pointers as usize) else {
+        return &[];
+    };
+    if total == 0 {
+        return &[];
+    }
+    let buf = inline_or_heap(stack, heap, total);
+    let mut out_entries = entries;
+    let mut out_pointers = pointers;
+    // SAFETY: `buf` holds `entries * pointers` initialized `T` slots writable by `get_history`.
+    let ok = unsafe {
+        get_history(pointer_id, &mut out_entries, &mut out_pointers, buf.as_mut_ptr()) != 0
+    };
+    if ok && out_entries == entries && out_pointers == pointers {
+        &buf[..total]
+    } else {
+        &[]
+    }
+}
+
+pub(super) fn resolve_pointer_telemetry<FT, FP>(
     info: &POINTER_INFO,
-    get_rects: dll::GetPointerDeviceRectsFn,
-) -> Option<(PhysicalPosition<f64>, Option<Force>, Option<Win32PointerSample>)> {
-    // SAFETY: `window` and `info` belong to the live pointer frame being dispatched.
-    let location = unsafe { pointer_info_client_location(window, info, get_rects) }?;
-    let (force, sample) = match info.pointerType {
+    index: usize,
+    history: &PointerFrameHistory<'_>,
+    fallback_touch: FT,
+    fallback_pen: FP,
+) -> (Option<Force>, Option<Win32PointerSample>)
+where
+    FT: FnOnce(u32) -> Option<POINTER_TOUCH_INFO>,
+    FP: FnOnce(u32) -> Option<POINTER_PEN_INFO>,
+{
+    match info.pointerType {
         PT_TOUCH => {
-            let ti_opt = dll::get_pointer_touch_info().and_then(|f| {
-                let mut ti = POINTER_TOUCH_INFO::default();
-                // SAFETY: `ti` is a valid writable `POINTER_TOUCH_INFO`.
-                (unsafe { f(info.pointerId, &mut ti) } != 0).then_some(ti)
-            });
+            let ti_opt = history.touch_at(index, info).or_else(|| fallback_touch(info.pointerId));
             let force = ti_opt.and_then(|ti| normalize_pressure(ti.pressure));
             let touch_info = ti_opt.map(|ti| Win32TouchInfo {
                 pointer_id: info.pointerId,
@@ -205,11 +283,7 @@ unsafe fn resolve_pointer_sample(
             (force, Some(Win32PointerSample::Touch(touch_info)))
         }
         PT_PEN => {
-            let pi_opt = dll::get_pointer_pen_info().and_then(|f| {
-                let mut pi = POINTER_PEN_INFO::default();
-                // SAFETY: `pi` is a valid writable `POINTER_PEN_INFO`.
-                (unsafe { f(info.pointerId, &mut pi) } != 0).then_some(pi)
-            });
+            let pi_opt = history.pen_at(index, info).or_else(|| fallback_pen(info.pointerId));
             let force = pi_opt.and_then(|pi| normalize_pressure(pi.pressure));
             let pen_info = pi_opt.map(|pi| Win32PenInfo {
                 pointer_id: info.pointerId,
@@ -225,7 +299,37 @@ unsafe fn resolve_pointer_sample(
         PT_MOUSE => (None, Some(Win32PointerSample::Mouse)),
         PT_TOUCHPAD => (None, Some(Win32PointerSample::Touchpad)),
         _ => (None, None),
-    };
+    }
+}
+
+unsafe fn resolve_pointer_sample(
+    window: HWND,
+    info: &POINTER_INFO,
+    index: usize,
+    history: &PointerFrameHistory<'_>,
+    get_rects: dll::GetPointerDeviceRectsFn,
+) -> Option<(PhysicalPosition<f64>, Option<Force>, Option<Win32PointerSample>)> {
+    // SAFETY: `window` and `info` belong to the live pointer frame being dispatched.
+    let location = unsafe { pointer_info_client_location(window, info, get_rects) }?;
+    let (force, sample) = resolve_pointer_telemetry(
+        info,
+        index,
+        history,
+        |pointer_id| {
+            dll::get_pointer_touch_info().and_then(|f| {
+                let mut ti = POINTER_TOUCH_INFO::default();
+                // SAFETY: `ti` is a valid writable `POINTER_TOUCH_INFO`.
+                (unsafe { f(pointer_id, &mut ti) } != 0).then_some(ti)
+            })
+        },
+        |pointer_id| {
+            dll::get_pointer_pen_info().and_then(|f| {
+                let mut pi = POINTER_PEN_INFO::default();
+                // SAFETY: `pi` is a valid writable `POINTER_PEN_INFO`.
+                (unsafe { f(pointer_id, &mut pi) } != 0).then_some(pi)
+            })
+        },
+    );
     Some((location, force, sample))
 }
 
@@ -266,7 +370,7 @@ pub(super) fn dispatch_pointer_sample_batch<L, S>(
     mut skip_frame: S,
 ) -> bool
 where
-    L: FnMut(&POINTER_INFO) -> Option<ResolvedPointerSample>,
+    L: FnMut(usize, &POINTER_INFO) -> Option<ResolvedPointerSample>,
     S: FnMut(u32),
 {
     if !pointer_frame_handles_originating(frame.infos, frame.pointers_per_frame, frame.pointer_id) {
@@ -303,7 +407,7 @@ where
             skipped_for_drag = true;
             continue;
         }
-        let Some((location, force, sample)) = resolve(info) else {
+        let Some((location, force, sample)) = resolve(idx, info) else {
             continue;
         };
         let is_originating_down =
@@ -384,7 +488,12 @@ pub(super) unsafe fn handle_wm_pointer(
     if unsafe { get_history(pointer_id, &mut entries, &mut pointers, ptr::null_mut()) } == 0 {
         return false;
     }
-    let total = (entries as usize).saturating_mul(pointers as usize);
+    let Some(total) = (entries as usize).checked_mul(pointers as usize) else {
+        return false;
+    };
+    if total == 0 {
+        return false;
+    }
     let mut stack_infos = [POINTER_INFO::default(); INLINE_POINTER_BATCH];
     let mut heap_infos = Vec::new();
     let infos = inline_or_heap(&mut stack_infos, &mut heap_infos, total);
@@ -392,24 +501,73 @@ pub(super) unsafe fn handle_wm_pointer(
     if unsafe { get_history(pointer_id, &mut entries, &mut pointers, infos.as_mut_ptr()) } == 0 {
         return false;
     }
+    let Some(filled) = (entries as usize).checked_mul(pointers as usize) else {
+        return false;
+    };
+    if filled == 0 || filled > infos.len() {
+        return false;
+    }
+    let infos = &infos[..filled];
+    let pointers_per_frame = pointers as usize;
 
-    dispatch_pointer_sample_batch(
-        hwnd_to_window_id(window),
-        PointerFrame {
-            infos,
-            pointers_per_frame: pointers as usize,
-            pointer_id,
-            is_pointer_down,
-        },
-        userdata,
-        // SAFETY: `window` and `info` belong to the live pointer frame being dispatched.
-        |info| unsafe { resolve_pointer_sample(window, info, get_rects) },
-        |id| {
-            // SAFETY: marks pointer frame messages handled only after handling the originating
-            // pointer's current frame entry.
-            crate::win32::ignore(unsafe { skip_frame(id) });
-        },
-    )
+    // Bail out before querying touch/pen history when the originating pointer is hovering so
+    // high-frequency hover updates do not incur an extra Win32 syscall.
+    let Some(originating_type) =
+        originating_handled_pointer_type(infos, pointers_per_frame, pointer_id)
+    else {
+        return false;
+    };
+
+    let dispatch_with_history = |history: PointerFrameHistory<'_>| {
+        dispatch_pointer_sample_batch(
+            hwnd_to_window_id(window),
+            PointerFrame { infos, pointers_per_frame, pointer_id, is_pointer_down },
+            userdata,
+            // SAFETY: `window` and `info` belong to the live pointer frame being dispatched.
+            |idx, info| unsafe { resolve_pointer_sample(window, info, idx, &history, get_rects) },
+            |id| {
+                // SAFETY: marks pointer frame messages handled only after handling the originating
+                // pointer's current frame entry.
+                crate::win32::ignore(unsafe { skip_frame(id) });
+            },
+        )
+    };
+
+    // `GetPointerTouchInfo` and `GetPointerPenInfo` only return the newest sample for a pointer;
+    // when Windows coalesces multiple readings into one frame message, fetch the full history so
+    // each sample keeps its own pressure, contact area, tilt, rotation, and flags.
+    if entries > 1 {
+        match originating_type {
+            PT_TOUCH => {
+                let mut stack = [POINTER_TOUCH_INFO::default(); INLINE_POINTER_BATCH];
+                let mut heap = Vec::new();
+                let records = read_pointer_frame_history(
+                    dll::get_pointer_frame_touch_info_history(),
+                    pointer_id,
+                    entries,
+                    pointers,
+                    &mut stack,
+                    &mut heap,
+                );
+                return dispatch_with_history(PointerFrameHistory::Touch(records));
+            }
+            PT_PEN => {
+                let mut stack = [POINTER_PEN_INFO::default(); INLINE_POINTER_BATCH];
+                let mut heap = Vec::new();
+                let records = read_pointer_frame_history(
+                    dll::get_pointer_frame_pen_info_history(),
+                    pointer_id,
+                    entries,
+                    pointers,
+                    &mut stack,
+                    &mut heap,
+                );
+                return dispatch_with_history(PointerFrameHistory::Pen(records));
+            }
+            _ => {}
+        }
+    }
+    dispatch_with_history(PointerFrameHistory::None)
 }
 
 pub(super) const MAX_CACHED_POINTER_SOURCES: usize = 32;
@@ -511,3 +669,7 @@ fn resolve_pointer_capture_info(
 fn normalize_pressure(pressure: u32) -> Option<Force> {
     (1..=1024).contains(&pressure).then(|| Force::Normalized(f64::from(pressure) / 1024.0))
 }
+
+#[cfg(test)]
+#[path = "wm_pointer_tests.rs"]
+mod tests;
