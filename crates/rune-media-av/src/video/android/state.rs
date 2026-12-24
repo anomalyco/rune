@@ -660,6 +660,29 @@ pub(crate) fn run_android_turn(
     c.active() && !c.failed()
 }
 
+/// Applies an Activity `onStop` background pause to `Control` alongside pausing the native
+/// Android session (`targetRate = 0f`).
+///
+/// Mirrors `web::state::playback::apply_play_error`'s externally-triggered pause:
+/// - steps `Event::Pause` and bumps `Control.generation` when playback was active so
+///   `Shared::settle(true)` notifies the app's waker and windows;
+/// - zeroes `Stage::Ready.rate` (even if `Run` was already `Paused` before a turn reconciled
+///   `SetRate(0.0)`) so a subsequent `play()` before the next turn re-emits `Effect::SetRate`
+///   instead of leaving the native session paused at `0f`.
+///
+/// Returns `true` when playback transitioned from playing to paused.
+pub(crate) fn apply_background_pause(c: &mut Control) -> bool {
+    let was_playing = c.playing();
+    if was_playing {
+        let _ = step(c, Event::Pause);
+        c.generation = c.generation.wrapping_add(1);
+    }
+    if let Stage::Ready { rate, .. } = &mut c.stage {
+        *rate = 0.0;
+    }
+    was_playing
+}
+
 /// Computes the next wake deadline for an Android video clip so paused clips sleep indefinitely
 /// and active clips wake on a gentle heartbeat if the worker has not already woken the window.
 pub(crate) fn next_due(c: &Control, now: Instant) -> Option<Instant> {
