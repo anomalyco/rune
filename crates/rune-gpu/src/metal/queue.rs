@@ -157,6 +157,7 @@ impl QueueInterface for MetalQueue {
     }
     fn submit(&self, command_buffers: &mut dyn Iterator<Item = DispatchCommandBuffer>) -> u64 {
         let last = {
+            let _submit = self.0.submit.lock();
             let mut st = self.0.lock();
             self.0.flush_held(&mut st);
             self.0.commit_clears(&mut st);
@@ -166,7 +167,7 @@ impl QueueInterface for MetalQueue {
                 self.0.flush_held(&mut st);
                 let drawable = recorded.drawable;
                 let has_external_wait = recorded.has_external_wait;
-                self.0.prepare_pending_cpu_zeroes(&mut st, recorded.take_pending_cpu_zeroes());
+                st = self.0.prepare_pending_cpu_zeroes(st, recorded.take_pending_cpu_zeroes());
                 recorded.commit_pending_inits();
                 recorded.commit_pending_discards();
                 let (cb, keep) = recorded.close();

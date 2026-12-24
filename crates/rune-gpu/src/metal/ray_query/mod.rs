@@ -27,7 +27,7 @@ use objc2_metal::{
     MTLRenderCommandEncoder, MTLRenderStages, MTLResidencySet, MTLResidencySetDescriptor,
     MTLResource, MTLResourceUsage,
 };
-use parking_lot::Mutex;
+use crate::metal::Mutex;
 use wgpu::custom::*;
 
 use crate::ray_query::{

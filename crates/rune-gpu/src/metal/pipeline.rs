@@ -6,7 +6,7 @@
 use std::sync::{Arc, OnceLock};
 
 use objc2::rc::Retained;
-use parking_lot::Mutex;
+use crate::metal::Mutex;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSError};
 #[cfg(debug_assertions)]

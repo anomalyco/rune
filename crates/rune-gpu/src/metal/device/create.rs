@@ -11,7 +11,7 @@ use objc2_foundation::NSString;
 #[cfg(debug_assertions)]
 use objc2_metal::{MTLCommandQueue, MTLEvent};
 use objc2_metal::{MTLDevice, MTLGPUFamily};
-use parking_lot::Mutex;
+use crate::metal::Mutex;
 
 use super::super::Obj;
 use super::super::queue::MetalQueue;
@@ -134,7 +134,7 @@ pub(in crate::metal) fn new(
         default_depth_stencil: OnceLock::new(),
         builtin: Mutex::new(crate::builtin_lib::BuiltinLibState::new()),
         lost: Mutex::new(Lost::default()),
-        dispatch: Mutex::new(()),
+        submit: Mutex::new(()),
         scopes: Mutex::new(ErrorScopes::default()),
         uncaptured: Mutex::new(None),
         #[cfg(test)]

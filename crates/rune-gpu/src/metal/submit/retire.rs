@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use objc2::rc::autoreleasepool;
 use objc2_metal::{MTLCommandBuffer, MTLSharedEvent};
 use wgpu::custom::BufferMapCallback;
 
@@ -12,14 +13,20 @@ use super::super::Obj;
 use super::super::Shared;
 use super::{Callback, Keep, Pending, SPARE_KEEPS, State, completed, failed};
 
-/// Decrements `State::running` when a dispatched callback returns or unwinds.
-struct RunningCallback<'a>(&'a Shared);
+/// Clears `State::running` and `State::dispatching` if a dispatched callback unwinds.
+struct DispatchGuard<'a> {
+    shared: &'a Shared,
+    active: bool,
+}
 
-impl Drop for RunningCallback<'_> {
+impl Drop for DispatchGuard<'_> {
     fn drop(&mut self) {
-        let mut st = self.0.lock();
-        debug_assert!(st.running > 0);
-        st.running -= 1;
+        if self.active {
+            let mut st = self.shared.lock();
+            debug_assert!(st.running > 0);
+            st.running -= 1;
+            st.dispatching = false;
+        }
     }
 }
 
@@ -184,9 +191,12 @@ impl Shared {
                 ..
             } = pending;
             // Drop the completed command buffer before any object it referenced without retaining.
-            drop(cb);
-            drop(drawable);
-            keep.clear_for_reuse();
+            // Worker threads may have no outer Objective-C autorelease pool.
+            autoreleasepool(|_| {
+                drop(cb);
+                drop(drawable);
+                keep.clear_for_reuse();
+            });
             if keep.capacity() > 0 {
                 emptied = Some(keep);
             }
@@ -219,30 +229,25 @@ impl Shared {
     /// device every one runs, as WebGPU's "lose the device" completes what waits on it: work-done
     /// callbacks as done, mappings failing (their data can't be right).
     pub(in super::super) fn dispatch(&self) {
-        let Some(_turn) = self.dispatch.try_lock() else {
-            return;
+        let mut current = {
+            let mut st = self.lock();
+            if st.dispatching {
+                return;
+            }
+            let Some(next) = self.pop_ready_callback(&mut st) else {
+                return;
+            };
+            st.dispatching = true;
+            st.running += 1;
+            next
+        };
+        let mut guard = DispatchGuard {
+            shared: self,
+            active: true,
         };
         loop {
-            let (next, lost) = {
-                let mut st = self.lock();
-                let (retired, lost) = (st.retired, self.lost.lock().message.is_some());
-                let next = if st
-                    .callbacks
-                    .front()
-                    .is_some_and(|(at, _)| lost || *at <= retired)
-                {
-                    st.running += 1;
-                    st.callbacks.pop_front()
-                } else {
-                    None
-                };
-                (next, lost)
-            };
-            let Some((_, callback)) = next else {
-                break;
-            };
-            let _running = RunningCallback(self);
-            match callback {
+            let (callback, lost) = current;
+            autoreleasepool(|_| match callback {
                 Callback::Map(f) => f(if lost {
                     Err(wgpu::BufferAsyncError)
                 } else {
@@ -253,7 +258,32 @@ impl Shared {
                     super::super::ray_query::finish_prepare_compact(&blas, generation, lost, f)
                 }
                 Callback::Lost(f, reason, message) => f(reason, message),
+            });
+            let mut st = self.lock();
+            if let Some(next) = self.pop_ready_callback(&mut st) {
+                current = next;
+            } else {
+                // Clear `dispatching` under the same lock that saw no ready callback so a
+                // concurrent `retire`, `after`, or `mark_lost` cannot strand a new callback.
+                debug_assert!(st.running > 0);
+                st.running -= 1;
+                st.dispatching = false;
+                guard.active = false;
+                break;
             }
+        }
+    }
+
+    fn pop_ready_callback(&self, st: &mut State) -> Option<(Callback, bool)> {
+        let (retired, lost) = (st.retired, self.lost.lock().message.is_some());
+        if st
+            .callbacks
+            .front()
+            .is_some_and(|(at, _)| lost || *at <= retired)
+        {
+            st.callbacks.pop_front().map(|(_, cb)| (cb, lost))
+        } else {
+            None
         }
     }
 

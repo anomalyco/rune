@@ -17,7 +17,7 @@ use objc2_metal::{
     MTLBuffer, MTLComputeCommandEncoder, MTLDevice, MTLRenderCommandEncoder, MTLRenderStages,
     MTLResource, MTLResourceID, MTLResourceOptions, MTLResourceUsage, MTLSamplerState, MTLTexture,
 };
-use parking_lot::Mutex;
+use crate::metal::Mutex;
 use wgpu::naga::{
     self,
     valid::{Capabilities, ValidationFlags, Validator},

@@ -18,7 +18,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSError, NSProcessInfo, NSString, NSURL};
 use objc2_metal::{MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLDevice, MTLPipelineOption};
-use parking_lot::Mutex;
+use crate::metal::Mutex;
 use wgpu::custom::PipelineCacheInterface;
 
 use super::{Obj, send_sync};

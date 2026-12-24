@@ -869,7 +869,7 @@ fn an_empty_metallib_is_refused() {
 #[test]
 fn record_lost_is_idempotent_and_enqueues_lost_callback_ahead_of_pending_work() {
     let (device, _queue) = gpu();
-    let order = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let order = Arc::new(super::Mutex::new(Vec::<String>::new()));
     let o_lost = order.clone();
     device.set_device_lost_callback(move |reason, msg| {
         o_lost.lock().push(format!("lost:{reason:?}:{msg}"));
@@ -892,5 +892,49 @@ fn record_lost_is_idempotent_and_enqueues_lost_callback_ahead_of_pending_work() 
     let lost = sh.lost.lock();
     assert_eq!(lost.reason, wgpu::DeviceLostReason::Destroyed);
     assert_eq!(lost.message.as_deref(), Some("first-loss"));
+}
+
+#[test]
+fn dispatch_drains_concurrent_callbacks_and_recovers_after_unwind() {
+    let (device, _queue) = gpu();
+    let sh = shared(&device);
+    let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    const THREADS: usize = 4;
+    const PER_THREAD: usize = 200;
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            let sh = &sh;
+            let ran = Arc::clone(&ran);
+            scope.spawn(move || {
+                for _ in 0..PER_THREAD {
+                    let count = Arc::clone(&ran);
+                    sh.state.lock().callbacks.push_back((
+                        0,
+                        super::submit::Callback::Done(Box::new(move || {
+                            count.fetch_add(1, Ordering::Relaxed);
+                        })),
+                    ));
+                    sh.dispatch();
+                }
+            });
+        }
+    });
+    assert_eq!(ran.load(Ordering::Acquire), THREADS * PER_THREAD);
+    assert!(sh.state.lock().callbacks.is_empty());
+
+    // A panicking callback must clear `dispatching` so later callbacks still run.
+    sh.state.lock().callbacks.push_back((
+        0,
+        super::submit::Callback::Done(Box::new(|| panic!("expected dispatch unwind"))),
+    ));
+    let after = Arc::new(AtomicBool::new(false));
+    let after_cb = Arc::clone(&after);
+    sh.state.lock().callbacks.push_back((
+        0,
+        super::submit::Callback::Done(Box::new(move || after_cb.store(true, Ordering::Release))),
+    ));
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sh.dispatch())).is_err());
+    sh.dispatch();
+    assert!(after.load(Ordering::Acquire));
 }
 

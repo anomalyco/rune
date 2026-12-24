@@ -3,7 +3,7 @@
 
 use std::any::Any;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, MutexGuard, OnceLock};
 
 use objc2::rc::autoreleasepool;
 use objc2::runtime::ProtocolObject;
@@ -236,11 +236,11 @@ impl Shared {
     /// subresource. Waits for any earlier committed buffer in `st.retire` referencing `tex`
     /// before calling `replaceRegion` so GPU writes (e.g. `StoreOp::Discard`) and CPU zeroing
     /// never race.
-    pub(in super::super) fn prepare_pending_cpu_zeroes(
-        &self,
-        st: &mut State,
+    pub(in super::super) fn prepare_pending_cpu_zeroes<'a>(
+        &'a self,
+        mut st: MutexGuard<'a, State>,
         zeroes: impl IntoIterator<Item = (Arc<TextureRaw>, SubresourceRange)>,
-    ) {
+    ) -> MutexGuard<'a, State> {
         for (tex, range) in zeroes {
             if !tex.is_valid() {
                 continue;
@@ -255,14 +255,18 @@ impl Shared {
             if needed.is_empty() {
                 continue;
             }
-            let in_flight_target = tex.uses.as_ref().and_then(|uses| {
-                st.retire
-                    .iter()
-                    .rev()
-                    .find(|p| p.keep.uses_texture(uses) && !completed(&p.cb))
-                    .map(|p| p.value)
-            });
-            if let Some(target) = in_flight_target {
+            let mut cleared_on_gpu = false;
+            loop {
+                let in_flight_target = tex.uses.as_ref().and_then(|uses| {
+                    st.retire
+                        .iter()
+                        .rev()
+                        .find(|p| p.keep.uses_texture(uses) && !completed(&p.cb))
+                        .map(|p| p.value)
+                });
+                let Some(target) = in_flight_target else {
+                    break;
+                };
                 let blocked_on_external = st
                     .retire
                     .iter()
@@ -271,8 +275,10 @@ impl Shared {
                     && tex.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
                 {
                     let mut to_clear = Vec::new();
-                    for sub in needed {
-                        for effect in lazy.step(Event::Read(SubresourceRange::single(sub.mip, sub.layer))) {
+                    for sub in &needed {
+                        for effect in
+                            lazy.step(Event::Read(SubresourceRange::single(sub.mip, sub.layer)))
+                        {
                             if let Effect::ClearSubresource(s) = effect {
                                 to_clear.push(s);
                             }
@@ -281,11 +287,12 @@ impl Shared {
                     if !to_clear.is_empty() {
                         let Some(cb) = self.command_buffer() else {
                             self.record_lost(
-                                st,
+                                &mut st,
                                 wgpu::DeviceLostReason::Unknown,
                                 "Metal could not create a command buffer".to_owned(),
                             );
-                            continue;
+                            cleared_on_gpu = true;
+                            break;
                         };
                         let mut ok = true;
                         for sub in to_clear {
@@ -300,25 +307,42 @@ impl Shared {
                                 keep.use_texture(uses);
                             }
                             keep.push(tex.clone());
-                            self.commit_standalone(st, cb, keep);
+                            self.commit_standalone(&mut st, cb, keep);
                         } else {
                             drop(cb);
                             self.record_lost(
-                                st,
+                                &mut st,
                                 wgpu::DeviceLostReason::Unknown,
                                 "Metal could not create a clear render encoder".to_owned(),
                             );
                         }
                     }
-                    continue;
+                    cleared_on_gpu = true;
+                    break;
                 }
-                if !blocked_on_external {
-                    for p in &st.retire {
-                        if p.value <= target && !completed(&p.cb) {
-                            p.cb.waitUntilCompleted();
-                        }
-                    }
+                if blocked_on_external {
+                    break;
                 }
+                let cbs: Vec<Obj<dyn MTLCommandBuffer>> = st
+                    .retire
+                    .iter()
+                    .filter(|p| p.value <= target && !completed(&p.cb))
+                    .map(|p| p.cb.clone())
+                    .collect();
+                if cbs.is_empty() {
+                    break;
+                }
+                // Release `Shared::state` while waiting on the GPU; `Queue::submit` holds
+                // `Shared::submit` so submission order stays serialized, and the loop re-checks
+                // in case a standalone commit touched `tex` meanwhile.
+                drop(st);
+                for cb in cbs {
+                    cb.waitUntilCompleted();
+                }
+                st = self.lock();
+            }
+            if cleared_on_gpu {
+                continue;
             }
             for sub in needed {
                 lazy.step_with(Event::Read(SubresourceRange::single(sub.mip, sub.layer)), |effects| {
@@ -330,6 +354,7 @@ impl Shared {
                 });
             }
         }
+        st
     }
 
     /// Zeroes uninitialized `subresources` of `texture` and marks them initialized.

@@ -10,7 +10,7 @@ use objc2::{
     AnyThread, ClassType, DefinedClass, MainThreadMarker, Message, define_class, msg_send,
 };
 use objc2_quartz_core::{CALayer, CALayerDelegate, CAMetalLayer};
-use parking_lot::Mutex;
+use crate::metal::Mutex;
 
 use super::{MetalSurface, NS_WINDOW_OCCLUSION_STATE_VISIBLE};
 

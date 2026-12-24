@@ -141,6 +141,32 @@ use wgpu::custom::*;
 pub use crate::surface_hdr::EdrMetadata;
 pub(crate) use device::{MetalDevice, Shared};
 
+/// `std::sync::Mutex` recovering from poison via `into_inner`, avoiding `parking_lot`'s
+/// `sched_yield` (`swtch_pri(0)`) priority depression across Apple QoS tiers.
+#[derive(Debug, Default)]
+pub(crate) struct Mutex<T>(std::sync::Mutex<T>);
+
+impl<T> Mutex<T> {
+    #[inline]
+    pub(crate) const fn new(value: T) -> Self {
+        Self(std::sync::Mutex::new(value))
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        self.0
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 pub type Obj<P> = Retained<ProtocolObject<P>>;
 
 /// Keeps memory a texture made outside this backend reads valid, as long as the texture, its

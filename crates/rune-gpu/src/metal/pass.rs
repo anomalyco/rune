@@ -12,7 +12,7 @@ use objc2_metal::{
     MTLCommandEncoder, MTLCullMode, MTLDepthClipMode, MTLIndexType, MTLRenderCommandEncoder,
     MTLTriangleFillMode, MTLWinding,
 };
-use parking_lot::Mutex;
+use crate::metal::Mutex;
 
 use crate::bundle_check::PassContext;
 use crate::query_check::OcclusionTracker;

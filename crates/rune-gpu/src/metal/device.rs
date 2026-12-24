@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicU32;
 
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2_metal::{MTLArgumentBuffersTier, MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
-use parking_lot::Mutex;
+use crate::metal::Mutex;
 use wgpu::custom::*;
 
 use super::encode::Zeros;
@@ -120,9 +120,9 @@ pub(crate) struct Shared {
     pub(super) builtin: Mutex<crate::builtin_lib::BuiltinLibState<Obj<dyn MTLLibrary>>>,
     /// Whether the GPU stopped running this queue's work, and who hears it.
     pub(super) lost: Mutex<Lost>,
-    /// Held while one thread runs the callbacks retired work owes, so they run in order: a
-    /// loss's before the work-done callbacks of what failed (`submit::Shared::retire`).
-    pub(super) dispatch: Mutex<()>,
+    /// Serializes `Queue::submit` commit order when `prepare_pending_cpu_zeroes` drops `state`
+    /// across `waitUntilCompleted`. Always acquired before `state` and released before `retire`.
+    pub(super) submit: Mutex<()>,
     /// Active `Device::push_error_scope` stack for capturing shader and pipeline errors.
     pub(super) scopes: Mutex<ErrorScopes>,
     /// `Device::on_uncaptured_error`'s handler: errors no scope captured go to it (`report`).

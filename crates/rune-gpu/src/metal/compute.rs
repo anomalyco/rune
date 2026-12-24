@@ -12,7 +12,7 @@ use objc2::runtime::ProtocolObject;
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
 use objc2_metal::{MTLBinaryArchive, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLComputePipelineDescriptor, MTLComputePipelineState, MTLDevice, MTLSize};
-use parking_lot::Mutex;
+use crate::metal::Mutex;
 use wgpu::custom::*;
 use wgpu::naga;
 

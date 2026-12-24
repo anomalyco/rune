@@ -6,7 +6,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use crate::metal::Mutex;
 use wgpu::custom::DispatchBindGroup;
 
 use crate::lazy_init::Subresource;

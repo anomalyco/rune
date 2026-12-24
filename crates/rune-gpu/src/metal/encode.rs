@@ -16,7 +16,7 @@ use objc2_foundation::NSString;
 use objc2_metal::MTLResource;
 use objc2_metal::{MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLEvent, MTLOrigin, MTLResourceOptions, MTLSize, MTLTexture};
 use objc2::runtime::ProtocolObject;
-use parking_lot::Mutex;
+use crate::metal::Mutex;
 use wgpu::custom::*;
 
 use crate::lazy_init::{Event, Subresource, SubresourceRange};
@@ -361,6 +361,13 @@ fn layers(t: &TextureRaw, at: wgpu::Origin3d, size: wgpu::Extent3d) -> impl Iter
 
 /// Bytes of zeros a texture's first clear copies from: the widest row, 16384 texels of 16 bytes.
 pub(super) const ZEROS: usize = 256 << 10;
+
+/// Shared, lazily allocated `ZEROS`-byte slice of zeroes so CPU `replaceRegion` clears do not
+/// embed duplicate 256 KiB zero arrays in `__TEXT.__const`.
+pub(super) fn zero_bytes() -> &'static [u8] {
+    static ZERO_BYTES: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+    ZERO_BYTES.get_or_init(|| vec![0u8; ZEROS].into_boxed_slice())
+}
 
 /// A buffer of `ZEROS` zeroed bytes, outside the live buffer count.
 #[derive(Debug)]

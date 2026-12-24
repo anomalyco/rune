@@ -10,13 +10,12 @@ mod tests;
 
 use std::any::Any;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus};
 use objc2_quartz_core::CAMetalDrawable;
-use parking_lot::MutexGuard;
 use wgpu::custom::*;
 
 use self::pace::PaceWaiter;
@@ -266,6 +265,9 @@ pub(crate) struct State {
     pub(super) callbacks: VecDeque<(u64, Callback)>,
     /// Callbacks popped from `callbacks` and currently executing outside the state lock.
     running: usize,
+    /// True while one thread owns the ordered callback-dispatch loop (`Shared::dispatch`).
+    /// Cleared only under `Shared::state` when no ready callback remains (or on unwind).
+    dispatching: bool,
     pub(super) frames: VecDeque<FrameEntry>,
     pub(super) spare: Vec<Keep>,
     pace_thread: crate::pace_state::PaceThreadState<Arc<PaceWaiter>>,
@@ -341,10 +343,12 @@ fn failed(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Option<String> {
     if cb.status() != MTLCommandBufferStatus::Error {
         return None;
     }
-    Some(cb.error().map_or_else(
-        || "a Metal command buffer failed".to_owned(),
-        |e| e.localizedDescription().to_string(),
-    ))
+    Some(objc2::rc::autoreleasepool(|_| {
+        cb.error().map_or_else(
+            || "a Metal command buffer failed".to_owned(),
+            |e| e.localizedDescription().to_string(),
+        )
+    }))
 }
 
 fn completed(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> bool {

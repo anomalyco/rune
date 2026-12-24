@@ -1,15 +1,14 @@
 //! Per-surface and queue-wide in-flight frame pacing and the off-thread completion waiter.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Condvar, PoisonError, Weak};
 use std::time::Duration;
 
 use objc2_metal::MTLSharedEvent;
-use parking_lot::{Condvar, Mutex};
 
 use crate::pace_state::{self, PaceThreadEvent};
 
-use super::super::{Obj, Shared};
+use super::super::{Mutex, Obj, Shared};
 use super::value_retired;
 
 /// Frames the CPU may run ahead of the GPU by default (3-drawable triple buffering).
@@ -214,19 +213,36 @@ impl PaceWaiter {
     }
 }
 
+#[allow(unsafe_code)]
+fn set_user_interactive_qos() {
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+    }
+    // SAFETY: sets only the calling thread's own QoS class to `QOS_CLASS_USER_INTERACTIVE`.
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
 fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: Arc<PaceWaiter>) {
+    set_user_interactive_qos();
     let mut ready: Vec<ArmedPaceWake> = Vec::new();
     loop {
         let target = loop {
             let timed_out = {
-                let mut inner = waiter.inner.lock();
+                let inner = waiter.inner.lock();
                 if inner.closed {
                     return;
                 }
                 if let Some(min_val) = inner.waiters.iter().map(|w| w.value).min() {
                     break min_val;
                 }
-                waiter.ready.wait_for(&mut inner, PACE_IDLE_EXIT).timed_out()
+                let (_inner, result) = waiter
+                    .ready
+                    .wait_timeout(inner, PACE_IDLE_EXIT)
+                    .unwrap_or_else(PoisonError::into_inner);
+                result.timed_out()
             };
             if !timed_out {
                 continue;
