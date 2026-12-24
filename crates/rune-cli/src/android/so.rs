@@ -3,7 +3,7 @@
 //! Replaces `python3 scripts/check_android_so.py` with zero external runtime dependencies beyond
 //! the NDK's own `clang`, `llvm-nm`, `llvm-readelf`, and optional `llvm-strip`.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::CliError;
+pub use crate::android::jni_libs::{verify_so_set, verify_so_set_with};
 use crate::args::{error_fmt, usage_fmt};
 
 /// Native `.so` stripping mode applied to the staged APK copy.
@@ -155,24 +156,14 @@ pub fn verify_so(
     readelf: &Path,
     require_symbols: &[String],
 ) -> Result<SoCheckReport, CliError> {
-    if !so_path.is_file() {
-        return Err(error_fmt(format_args!(
-            "shared library not found: {}",
-            so_path.display()
-        )));
-    }
-    let clang_owned = clang.to_path_buf();
-    let mut tool_runner = run_tool;
-    verify_so_with(
+    verify_so_set(
         so_path,
+        &BTreeMap::new(),
+        false,
+        clang,
         nm,
         readelf,
         require_symbols,
-        &mut tool_runner,
-        &mut |lib| {
-            let mut clang_runner = run_tool;
-            resolve_ndk_lib(&clang_owned, lib, &mut clang_runner)
-        },
     )
 }
 
@@ -189,94 +180,16 @@ where
     R: FnMut(&Path, &[OsString]) -> Result<String, CliError>,
     L: FnMut(&str) -> Result<Option<PathBuf>, CliError>,
 {
-    let mut errors = Vec::new();
-    let so_name = so_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("library.so");
-
-    let defined_out = runner(
+    verify_so_set_with(
+        so_path,
+        &BTreeMap::new(),
+        false,
         nm,
-        &[
-            OsString::from("-D"),
-            OsString::from("--defined-only"),
-            so_path.as_os_str().to_os_string(),
-        ],
-    )?;
-    let defined_in_so = parse_nm_defined(&defined_out);
-
-    for req in require_symbols {
-        if !defined_in_so.contains(req) {
-            errors.push(format!(
-                "required exported symbol missing from {so_name}: {req}"
-            ));
-        }
-    }
-
-    let undef_out = runner(
-        nm,
-        &[
-            OsString::from("-D"),
-            OsString::from("--undefined-only"),
-            so_path.as_os_str().to_os_string(),
-        ],
-    )?;
-    let mut undefined = parse_nm_undefined(&undef_out);
-    for sym in &defined_in_so {
-        undefined.remove(sym);
-    }
-
-    let readelf_out = runner(
         readelf,
-        &[OsString::from("-d"), so_path.as_os_str().to_os_string()],
-    )?;
-    let mut needed_queue: VecDeque<String> = parse_dt_needed(&readelf_out).into_iter().collect();
-    let mut visited_libs: BTreeSet<String> = BTreeSet::new();
-    let mut provided: BTreeSet<String> = BTreeSet::new();
-    let mut resolved_libs = 0usize;
-
-    while let Some(lib) = needed_queue.pop_front() {
-        if !visited_libs.insert(lib.clone()) {
-            continue;
-        }
-        let Some(lib_path) = resolve_lib(&lib)? else {
-            errors.push(format!("DT_NEEDED library not found in NDK sysroot: {lib}"));
-            continue;
-        };
-        resolved_libs += 1;
-
-        let lib_defined = runner(
-            nm,
-            &[
-                OsString::from("-D"),
-                OsString::from("--defined-only"),
-                lib_path.as_os_str().to_os_string(),
-            ],
-        )?;
-        provided.extend(parse_nm_defined(&lib_defined));
-
-        let lib_needed = runner(
-            readelf,
-            &[OsString::from("-d"), lib_path.as_os_str().to_os_string()],
-        )?;
-        for transitive in parse_dt_needed(&lib_needed) {
-            if !visited_libs.contains(&transitive) {
-                needed_queue.push_back(transitive);
-            }
-        }
-    }
-
-    for sym in undefined.difference(&provided) {
-        errors.push(format!(
-            "unresolved strong undefined symbol in {so_name}: {sym}"
-        ));
-    }
-
-    Ok(SoCheckReport {
-        errors,
-        undefined_count: undefined.len(),
-        resolved_libs,
-    })
+        require_symbols,
+        runner,
+        resolve_lib,
+    )
 }
 
 /// Unstripped `.so` size threshold (250 MiB) above which `rune android` prints a Cargo profile
@@ -680,7 +593,7 @@ where
     Ok(parse_print_file_name(&out, lib_name))
 }
 
-fn run_tool(program: &Path, args: &[OsString]) -> Result<String, CliError> {
+pub(crate) fn run_tool(program: &Path, args: &[OsString]) -> Result<String, CliError> {
     let output = Command::new(program)
         .args(args)
         .stdin(Stdio::null())

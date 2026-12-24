@@ -14,6 +14,10 @@ use crate::android::manifest::{
     prepare_manifest_for_compressed_libs, resolve_activity_name, validate_android_activity_name,
 };
 use crate::android::dex::{collect_dex_files, run_dex_compiler};
+use crate::android::jni_libs::{
+    build_apk_zip_entries, collect_jni_libs, collect_jni_libs_for_abi, stage_abi_native_libs,
+    validate_jni_lib_dirs,
+};
 use crate::android::metadata::query_cargo_metadata;
 use crate::android::plan::{
     ApkOutputPlan, BuildResult, build_aapt2_compile_args, build_aapt2_link_args,
@@ -25,10 +29,10 @@ use crate::android::sign::{
     build_apksigner_invocation, diagnose_zipalign_failure, keytool_debug_keystore_args,
     zipalign_args,
 };
-use crate::android::so::{StripMode, stage_packaged_so_mode, verify_so};
+use crate::android::so::{StripMode, verify_so_set};
 use crate::android::toolchain::{AndroidToolchain, ToolEnv, discover_toolchain};
 use crate::android::zip::{
-    ApkZipEntry, StoredEntry, ZipCompression, merge_apk_zip_with_compression, write_stored_zip,
+    StoredEntry, ZipCompression, merge_apk_zip_with_compression, write_stored_zip,
 };
 use crate::android::{AndroidAbi, AndroidBuildArgs, AndroidRunArgs, HostOs};
 use crate::args::error_fmt;
@@ -149,6 +153,7 @@ fn execute_build(
             )));
         }
     }
+    validate_jni_lib_dirs(&config.jni_libs)?;
 
     let cargo = cargo_program();
     let cargo_info = query_cargo_metadata(
@@ -163,6 +168,7 @@ fn execute_build(
         .clone()
         .unwrap_or(cargo_info.lib_stem)
         .replace('-', "_");
+    let main_lib_filename = format!("lib{lib_stem}.so");
     let target_dir = config
         .target_dir
         .clone()
@@ -211,6 +217,7 @@ fn execute_build(
     );
 
     if config.dry_run {
+        let _ = collect_jni_libs(&config.jni_libs, &config.abis, &main_lib_filename)?;
         print_dry_run_plan(
             config,
             toolchain,
@@ -232,6 +239,7 @@ fn execute_build(
 
     let profile_dir = if config.release { "release" } else { "debug" };
     let mut built_sos: BTreeMap<AndroidAbi, PathBuf> = BTreeMap::new();
+    let mut extra_sos_by_abi: BTreeMap<AndroidAbi, BTreeMap<String, PathBuf>> = BTreeMap::new();
     for abi_tools in &abi_tools_list {
         let abi = abi_tools.abi;
         println!(
@@ -246,7 +254,7 @@ fn execute_build(
         let so_path = target_dir
             .join(abi.rust_target())
             .join(profile_dir)
-            .join(format!("lib{lib_stem}.so"));
+            .join(&main_lib_filename);
         if !so_path.is_file() {
             return Err(error_fmt(format_args!(
                 "expected shared library not found after cargo build: {}",
@@ -254,9 +262,13 @@ fn execute_build(
             )));
         }
 
+        let extra_sos =
+            collect_jni_libs_for_abi(&config.jni_libs, abi, &main_lib_filename)?;
         if !config.skip_so_check {
-            let report = verify_so(
+            let report = verify_so_set(
                 &so_path,
+                &extra_sos,
+                !config.jni_libs.is_empty(),
                 &abi_tools.clang,
                 &toolchain.llvm_nm,
                 &toolchain.llvm_readelf,
@@ -269,14 +281,27 @@ fn execute_build(
                     report.errors.join("\n  - ")
                 )));
             }
-            println!(
-                "Verified {}: {} strong undefined symbols resolved across {} NDK libraries",
-                so_path.display(),
-                report.undefined_count,
-                report.resolved_libs
-            );
+            if extra_sos.is_empty() {
+                println!(
+                    "Verified {}: {} strong undefined symbols resolved across {} NDK libraries",
+                    so_path.display(),
+                    report.undefined_count,
+                    report.resolved_libs
+                );
+            } else {
+                println!(
+                    "Verified {} (+ {} jni-libs): {} strong undefined symbols resolved across {} libraries",
+                    so_path.display(),
+                    extra_sos.len(),
+                    report.undefined_count,
+                    report.resolved_libs
+                );
+            }
         }
         built_sos.insert(abi, so_path);
+        if !extra_sos.is_empty() {
+            extra_sos_by_abi.insert(abi, extra_sos);
+        }
     }
 
     if work_dir.exists() {
@@ -428,45 +453,53 @@ fn execute_build(
         run_checked_command(keytool, &kt_args, &[], "keytool")?;
     }
 
-    let mut so_bytes_map: BTreeMap<AndroidAbi, Vec<u8>> = BTreeMap::new();
+    let empty_extras = BTreeMap::new();
+    let mut abi_libs_map: BTreeMap<AndroidAbi, Vec<(String, Vec<u8>)>> = BTreeMap::new();
     let mut printed_oversized_note = false;
+    let strip_what = if config.strip == StripMode::Symbols { "symbols" } else { "debug symbols" };
     for (&abi, so_path) in &built_sos {
-        let staged_path = work_dir
-            .join("stripped")
-            .join(abi.as_str())
-            .join(format!("lib{lib_stem}.so"));
-        let staged = stage_packaged_so_mode(
+        let extra_sos = extra_sos_by_abi.get(&abi).unwrap_or(&empty_extras);
+        let staged_abi = stage_abi_native_libs(
+            abi,
             so_path,
-            &staged_path,
+            &main_lib_filename,
+            extra_sos,
+            &work_dir,
             config.strip,
             toolchain.llvm_strip.as_deref(),
         )?;
-        if let Some(warning) = &staged.warning {
+        if let Some(warning) = &staged_abi.main.warning {
             eprintln!("{warning}");
         }
-        if staged.stripped {
-            let what = if config.strip == StripMode::Symbols { "symbols" } else { "debug symbols" };
+        if staged_abi.main.stripped {
             println!(
-                "Stripped {what} for {} ({:.1} MiB -> {:.1} MiB; unstripped copy kept at {})",
+                "Stripped {strip_what} for {} ({:.1} MiB -> {:.1} MiB; unstripped copy kept at {})",
                 abi,
-                staged.unstripped_bytes as f64 / (1024.0 * 1024.0),
-                staged.packaged_bytes as f64 / (1024.0 * 1024.0),
+                staged_abi.main.unstripped_bytes as f64 / (1024.0 * 1024.0),
+                staged_abi.main.packaged_bytes as f64 / (1024.0 * 1024.0),
                 so_path.display()
             );
         }
         if !printed_oversized_note
-            && let Some(note) = &staged.oversized_note
+            && let Some(note) = &staged_abi.main.oversized_note
         {
             eprintln!("{note}");
             printed_oversized_note = true;
         }
-        let bytes = fs::read(&staged.packaged_path).map_err(|err| {
-            error_fmt(format_args!(
-                "failed to read {}: {err}",
-                staged.packaged_path.display()
-            ))
-        })?;
-        so_bytes_map.insert(abi, bytes);
+        for (file_name, src_path, staged) in &staged_abi.extras {
+            if let Some(warning) = &staged.warning {
+                eprintln!("{warning}");
+            }
+            if staged.stripped {
+                println!(
+                    "Stripped {strip_what} for {abi} ({file_name}: {:.1} MiB -> {:.1} MiB; original kept at {})",
+                    staged.unstripped_bytes as f64 / (1024.0 * 1024.0),
+                    staged.packaged_bytes as f64 / (1024.0 * 1024.0),
+                    src_path.display()
+                );
+            }
+        }
+        abi_libs_map.insert(abi, staged_abi.entries);
     }
 
     let entry_compression = if config.compress_native_libs {
@@ -475,26 +508,8 @@ fn execute_build(
         ZipCompression::Stored
     };
     for plan in &apks {
-        let mut entries: Vec<ApkZipEntry<'_>> =
-            Vec::with_capacity(dex_bytes.len() + plan.abis.len());
-        for (name, bytes) in &dex_bytes {
-            entries.push(ApkZipEntry {
-                name: name.clone(),
-                data: bytes,
-                compression: entry_compression,
-            });
-        }
-        for &abi in &plan.abis {
-            let bytes = so_bytes_map.get(&abi).ok_or_else(|| {
-                error_fmt(format_args!("missing built native library for ABI {abi}"))
-            })?;
-            entries.push(ApkZipEntry {
-                name: format!("lib/{}/lib{lib_stem}.so", abi.as_str()),
-                data: bytes,
-                compression: entry_compression,
-            });
-        }
-
+        let entries =
+            build_apk_zip_entries(&dex_bytes, &abi_libs_map, &plan.abis, entry_compression)?;
         let merged = merge_apk_zip_with_compression(&base_apk_bytes, &entries)?;
         fs::write(&plan.unaligned_path, merged).map_err(|err| {
             error_fmt(format_args!(
@@ -729,6 +744,14 @@ pub(crate) fn format_dry_run_plan(
         ),
         format!("  signing:        {sign_kind}"),
     ];
+    if !config.jni_libs.is_empty() {
+        let dirs: Vec<String> = config
+            .jni_libs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        lines.insert(7, format!("  jni_libs:       {}", dirs.join(", ")));
+    }
     for apk in apks {
         let apk_abis: Vec<&str> = apk.abis.iter().map(|a| a.as_str()).collect();
         lines.push(format!(

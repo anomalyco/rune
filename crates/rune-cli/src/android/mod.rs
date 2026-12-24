@@ -15,6 +15,7 @@
 pub mod cli;
 pub mod config;
 pub mod dex;
+pub mod jni_libs;
 pub mod manifest;
 pub mod metadata;
 pub mod pipeline;
@@ -26,6 +27,8 @@ pub mod zip;
 
 #[cfg(test)]
 mod compact_tests;
+#[cfg(test)]
+mod jni_libs_tests;
 #[cfg(test)]
 mod so_tests;
 #[cfg(test)]
