@@ -1,5 +1,10 @@
 # Overlay GPU cost: Rune vs hand-written Metal
 
+> **Status: Superseded on `dev` (historical benchmark snapshot).** Rune has since retired `wgpu`,
+> `wgpu-hal`, and `naga` (`#8098`) and ships first-party direct Metal, DX12, Vulkan, WebGPU, and
+> Noop backends in `crates/rune-gpu`. `research/overlay-cpu/` is kept as a historical probe. See
+> [`research/README.md`](README.md) and [`ARCHITECTURE.md`](../ARCHITECTURE.md).
+
 Fixture: `crates/rune/examples/overlay_hud_cost.rs`, a 360×80 overlay whose compositor clears
 the drawable in one render pass at 120 Hz with an empty Rune view. The comparison is
 `research/overlay-cpu/metal_hud.swift`, the same panel cleared by hand from a CVDisplayLink

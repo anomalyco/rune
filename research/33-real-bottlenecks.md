@@ -1,5 +1,12 @@
 # 33. Real-app bottlenecks, checked against the engine plan
 
+> **Status: Historical / superseded benchmark snapshot.** Followed by
+> [`37-what-to-own-next.md`](37-what-to-own-next.md) and
+> [`38-view-rerun-and-commit-cost.md`](38-view-rerun-and-commit-cost.md); since then, glyph quad
+> replay, `PaintKeep`, `virtual_rows` partial remount, `CommitKind::Relayout`, and first-party
+> `crates/rune-layout` (`#8272`) and `crates/rune-text` (`#7854`) all landed. See
+> [`research/README.md`](README.md) and [`ARCHITECTURE.md`](../ARCHITECTURE.md).
+
 Reader: someone choosing the next frame-time work in `rune`, `rune-kit` or `rune-motion`, or
 checking whether [32](32-engine-plan.md)'s ranked plan matches what real apps spend. Re-run the
 harness below before and after a change that should move one of these numbers.

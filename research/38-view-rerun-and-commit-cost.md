@@ -1,5 +1,10 @@
 # 38. View re-run and commit cost
 
+> **Status: Shipped / historical benchmark snapshot.** The commit and view optimizations recorded
+> below landed on `dev`. References to `rune-taffy` and Parley predate `#8272` (`crates/rune-layout`)
+> and `#7854` (`crates/rune-text`). See [`research/README.md`](README.md) and
+> [`ARCHITECTURE.md`](../ARCHITECTURE.md).
+
 Follows [37](37-what-to-own-next.md) on `dev` after `43a1a469`, `154e4d33`, `9beba394`, `bdf0507d`,
 `8d3d3f72`, `fc9a3d07`, `8a14dda8` and `622890c4` had already landed (`e6371c48`). Those commits
 moved `memo`-reused slices on normal rebuilds, split cold fields out of `Node` and `Visual`, and

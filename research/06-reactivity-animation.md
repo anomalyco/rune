@@ -1,5 +1,7 @@
 # 06 — State/reactivity model and animation as a first-class primitive
 
+> **Status: Historical / partially landed (2026-10-21).** The keyed retained `El` tree, `Live<T>`, and analytic springs shipped; the general two-thread render thread remains **Target** (`ARCHITECTURE.md`, `crates/rune-present`). See [`research/README.md`](README.md) for current `dev`.
+
 Research agent notes, 2026-10-21. Sources are cited inline. Kit's own code is cited by `repo/path:line`. Numbers marked *est.* are estimates, not measurements.
 
 ## Summary

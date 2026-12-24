@@ -1,5 +1,12 @@
 # 37. What to own next
 
+> **Status: Historical / superseded benchmark snapshot.** The runtime costs ranked here (`Node`
+> packing/moves, per-frame scans, `virtual_rows` partial remount, `Markdown` caching) were
+> addressed in [`38-view-rerun-and-commit-cost.md`](38-view-rerun-and-commit-cost.md) and later
+> commits; Taffy, Parley, `winit`, AccessKit, and `wgpu` were also later replaced by first-party
+> `rune-layout`, `rune-text`, `rune-window`, `rune-a11y`, and `rune-gpu`. See
+> [`research/README.md`](README.md) and [`ARCHITECTURE.md`](../ARCHITECTURE.md).
+
 Reader: someone deciding whether Rune should replace another dependency (Taffy, Parley, winit,
 an image decoder) or put the next week into its own runtime. This note re-runs
 [33](33-real-bottlenecks.md)'s four real-app workloads on current `dev` and ranks the parts

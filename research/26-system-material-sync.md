@@ -1,5 +1,9 @@
 # 26. Native materials in step with Metal frames
 
+> **Status: Reference / shipped.** macOS native material sync now lives in
+> [`crates/rune-shell/src/system_material/macos.rs`](../crates/rune-shell/src/system_material/macos.rs).
+> See [`research/README.md`](README.md).
+
 Reader: the next agent changing `system_material/macos.rs`, frame pacing on macOS, or the
 present path. Re-run the lab below before changing either.
 
