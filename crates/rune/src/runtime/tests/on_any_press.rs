@@ -677,3 +677,226 @@ fn on_any_press_and_pressing_clean_up_across_touch_tap_and_hold() {
     rt.frame(0.0);
     assert_eq!(rt.state.observed, [PointerButton::Primary, PointerButton::Primary]);
 }
+
+#[test]
+fn on_any_press_observes_touch_catching_coasting_and_rebounding_scroll() {
+    use crate::runtime::input::touch_machine::Mode;
+    use crate::{ScrollSpec, TouchPhase, row};
+
+    const FRAME: f64 = 1.0 / 60.0;
+
+    #[derive(Default)]
+    struct CatchObsState {
+        composer: TextEdit,
+        seen: Vec<(PointerButton, PointerButton, PointerEvent)>,
+        taps: usize,
+        pressing: Vec<bool>,
+    }
+    fn view(s: &CatchObsState, _: &mut Cx<CatchObsState>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        let rows = (0..150usize).map(|i| {
+            el().key(format!("row{i}"))
+                .w_full()
+                .h(40.0)
+                .on_press(|s: &mut CatchObsState| s.taps += 1)
+                .on_pressing_change(|s: &mut CatchObsState, on, _| s.pressing.push(on))
+        });
+        col()
+            .size(240.0, 320.0)
+            .child(
+                text_input(&s.composer, style)
+                    .key("composer")
+                    .label("Composer")
+                    .w_full()
+                    .h(40.0)
+                    .on_edit(|s: &mut CatchObsState| &mut s.composer),
+            )
+            .child(
+                col()
+                    .key("list")
+                    .w_full()
+                    .h(240.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(col().w_full().children(rows)),
+            )
+            .child(
+                el().key("tip")
+                    .size(80.0, 40.0)
+                    .on_any_press(|s: &mut CatchObsState, btn, p, tx| {
+                        s.seen.push((btn, tx.button(), p));
+                    }),
+            )
+    }
+
+    let mut rt = Runtime::new(CatchObsState::default(), view, (240.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Focus the composer above the list.
+    rt.touch(1, TouchPhase::Started, 120.0, 20.0, 0.0);
+    rt.touch(1, TouchPhase::Ended, 120.0, 20.0, 0.02);
+    rt.frame(FRAME);
+    assert!(rt.state.composer.focused);
+    rt.state.seen.clear();
+
+    // Fling the vertical list so it coasts fast.
+    rt.touch(2, TouchPhase::Started, 120.0, 220.0, 0.05);
+    for i in 1..=4 {
+        let t = f64::from(i);
+        rt.touch(2, TouchPhase::Moved, 120.0, 220.0 - 25.0 * t as f32, 0.05 + 0.01 * t);
+        rt.frame(0.01);
+    }
+    rt.touch(2, TouchPhase::Ended, 120.0, 120.0, 0.095);
+    rt.frame(FRAME);
+    assert_eq!(rt.state.seen.len(), 1);
+    rt.state.taps = 0;
+    rt.state.pressing.clear();
+
+    // Catch the coasting list: enters Mode::Caught, notifies on_any_press with pressing == true,
+    // keeps any_button_down() false, neither highlights/clicks rows nor blurs the composer.
+    rt.touch(3, TouchPhase::Started, 120.0, 200.0, 0.14);
+    assert!(matches!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Caught { caught_horizontal: false, .. })));
+    assert!(!rt.core().pointer.any_button_down(), "catch must not leave primary button bit set");
+    assert!(!rt.pressing());
+    rt.frame(FRAME);
+    assert_eq!(rt.state.seen.len(), 2, "catch touch must reach on_any_press");
+    let (btn, tx_btn, ev) = rt.state.seen[1];
+    assert_eq!((btn, tx_btn), (PointerButton::Primary, PointerButton::Primary));
+    assert!(ev.pressing, "on_any_press must report pressing == true on caught touch");
+    assert!(ev.touch(), "on_any_press must report touch() == true");
+    assert_eq!(ev.pointer_id(), 3);
+    assert_eq!((ev.window_x, ev.window_y), (120.0, 200.0));
+    assert_eq!((ev.x, ev.y, ev.w, ev.h), (120.0, -80.0, 80.0, 40.0));
+
+    // A second finger landing while the caught finger is still down must not re-fire on_any_press.
+    rt.touch(4, TouchPhase::Started, 140.0, 200.0, 0.16);
+    rt.frame(FRAME);
+    assert_eq!(rt.state.seen.len(), 2, "chorded second finger during Mode::Caught must not fire on_any_press");
+    rt.touch(4, TouchPhase::Ended, 140.0, 200.0, 0.17);
+    rt.touch(3, TouchPhase::Ended, 120.0, 200.0, 0.18);
+    rt.frame(FRAME);
+    assert_eq!(rt.state.taps, 0);
+    assert!(rt.state.pressing.is_empty());
+    assert!(rt.state.composer.focused);
+
+    // Overscrolled rebounding list: catching mid-rebound also notifies on_any_press without clicking.
+    let list_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    rt.scroll.scrolls.get_mut(&list_id).unwrap().offset = 0.0;
+    rt.frame(FRAME);
+    rt.state.seen.clear();
+    rt.touch(5, TouchPhase::Started, 120.0, 100.0, 0.30);
+    rt.touch(5, TouchPhase::Moved, 120.0, 220.0, 0.32);
+    rt.frame(FRAME);
+    rt.touch(5, TouchPhase::Ended, 120.0, 220.0, 0.55);
+    rt.frame(FRAME);
+    assert!(rt.scroll.scrolls[&list_id].offset < -10.0);
+    assert_eq!(rt.state.seen.len(), 1);
+    rt.state.taps = 0;
+
+    rt.touch(6, TouchPhase::Started, 120.0, 160.0, 0.60);
+    assert!(matches!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Caught { caught_horizontal: false, .. })));
+    assert!(!rt.core().pointer.any_button_down());
+    rt.frame(FRAME);
+    assert_eq!(rt.state.seen.len(), 2, "catch on rebounding viewport must reach on_any_press");
+    assert!(rt.state.seen[1].2.pressing && rt.state.seen[1].2.touch());
+    assert_eq!(rt.state.seen[1].2.pointer_id(), 6);
+    rt.touch(6, TouchPhase::Ended, 120.0, 160.0, 0.62);
+    rt.frame(FRAME);
+    assert_eq!(rt.state.taps, 0);
+
+    // Horizontal coasting strip: catching also notifies on_any_press without clicking tiles.
+    #[derive(Default)]
+    struct HorizontalCatchState {
+        seen: Vec<PointerEvent>,
+        taps: usize,
+    }
+    fn h_view(_: &HorizontalCatchState, _: &mut Cx<HorizontalCatchState>) -> El {
+        let tiles = (0..20usize).fold(row(), |r, i| {
+            r.child(el().key(format!("t{i}")).size(100.0, 100.0).on_press(|s: &mut HorizontalCatchState| s.taps += 1))
+        });
+        col()
+            .size(300.0, 140.0)
+            .child(col().key("strip").size(300.0, 100.0).scroll_x().child(tiles))
+            .child(el().key("obs").size(80.0, 40.0).on_any_press(|s: &mut HorizontalCatchState, _, p, _| s.seen.push(p)))
+    }
+    let mut rt_x = Runtime::new(HorizontalCatchState::default(), h_view, (300.0, 140.0), Env::new(true, 1.0));
+    rt_x.frame(0.0);
+    rt_x.touch(1, TouchPhase::Started, 260.0, 50.0, 0.0);
+    for i in 1..=4 {
+        let t = f64::from(i);
+        rt_x.touch(1, TouchPhase::Moved, 260.0 - 25.0 * t as f32, 50.0, 0.01 * t);
+        rt_x.frame(0.01);
+    }
+    rt_x.touch(1, TouchPhase::Ended, 160.0, 50.0, 0.045);
+    rt_x.frame(FRAME);
+    assert_eq!(rt_x.state.seen.len(), 1);
+    rt_x.state.taps = 0;
+
+    rt_x.touch(2, TouchPhase::Started, 150.0, 50.0, 0.08);
+    assert!(matches!(rt_x.pointer.touch.single().map(|f| f.mode), Some(Mode::Caught { caught_horizontal: true, .. })));
+    assert!(!rt_x.core().pointer.any_button_down());
+    rt_x.frame(FRAME);
+    assert_eq!(rt_x.state.seen.len(), 2, "catch on horizontal coasting strip must reach on_any_press");
+    assert!(rt_x.state.seen[1].pressing && rt_x.state.seen[1].touch());
+    assert_eq!(rt_x.state.seen[1].pointer_id(), 2);
+    rt_x.touch(2, TouchPhase::Ended, 150.0, 50.0, 0.10);
+    rt_x.frame(FRAME);
+    assert_eq!(rt_x.state.taps, 0);
+}
+
+#[test]
+fn on_any_press_observes_touch_gesture_arena_immediate_accept_before_arena_output() {
+    use crate::{DoubleTapRecognizer, RecognizerOutput, TouchPhase};
+
+    #[derive(Default)]
+    struct ArenaObsState {
+        log: Vec<(&'static str, bool, bool, u64)>,
+    }
+    fn view(_: &ArenaObsState, _: &mut Cx<ArenaObsState>) -> El {
+        col()
+            .size(200.0, 200.0)
+            .on_any_press(|s: &mut ArenaObsState, _, p, _| {
+                s.log.push(("any", p.pressing, p.touch(), p.pointer_id()));
+            })
+            .child(
+                el().key("pad")
+                    .size(200.0, 200.0)
+                    .on_gesture_arena(
+                        |a| {
+                            a.add(DoubleTapRecognizer::new().with_accept_on_second_down(true));
+                        },
+                        |s: &mut ArenaObsState, out, _| {
+                            if matches!(out.output, RecognizerOutput::DoubleTap { .. }) {
+                                s.log.push(("double_tap", false, true, 0));
+                            }
+                        },
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new(ArenaObsState::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Tap 1 down + up -> on_any_press observes finger 1.
+    rt.touch(1, TouchPhase::Started, 80.0, 80.0, 0.0);
+    rt.touch(1, TouchPhase::Ended, 80.0, 80.0, 0.02);
+    rt.frame(0.02);
+    assert_eq!(rt.state.log, vec![("any", true, true, 1)]);
+
+    // Tap 2 down accepts immediately in the GestureArena: on_any_press must still observe finger 2
+    // ahead of the DoubleTap output, matching mouse dispatch.
+    rt.touch(2, TouchPhase::Started, 80.0, 80.0, 0.10);
+    rt.frame(0.02);
+    assert_eq!(
+        rt.state.log,
+        vec![
+            ("any", true, true, 1),
+            ("any", true, true, 2),
+            ("double_tap", false, true, 0),
+        ]
+    );
+
+    // Chorded finger 3 joining the active arena must not fire on_any_press.
+    rt.touch(3, TouchPhase::Started, 100.0, 80.0, 0.12);
+    rt.frame(0.02);
+    assert_eq!(rt.state.log.len(), 3);
+}
