@@ -22,8 +22,8 @@ const MAX_PENDING_SUBMIT: usize = 64;
 struct CachedImport {
     imported: Arc<Imported>,
     /// Surface revision recorded when this frame was cached (returned while a newer fenced frame
-    /// is deferred off the UI thread so compositors only rebuild views once the new frame lands).
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows"))]
+    /// is deferred off the UI thread or a web external copy fails transiently so compositors only
+    /// rebuild views once the new frame lands).
     revision: u64,
     /// True while direct [`SurfaceImporter::import`] calls are keeping this entry alive.
     direct: bool,
@@ -241,8 +241,7 @@ impl SurfaceImporter {
         if let Some(entry) = self.cache.get_mut(&key)
             && Arc::ptr_eq(&entry.imported.frame, &frame)
         {
-            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows"))]
-            { entry.revision = revision; }
+            entry.revision = revision;
             entry.direct = true;
             #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
             { entry.exported = true; }
@@ -254,7 +253,37 @@ impl SurfaceImporter {
             return Ok(Some(ImportedSurface { imported, mirrored, revision }));
         }
 
-        match self.import_frame(queue, key, frame.clone(), false) {
+        let result = self.import_frame(queue, key, frame.clone(), false);
+        self.finish_import_direct(
+            queue,
+            key,
+            surface,
+            &frame,
+            mirrored,
+            revision,
+            current_gen,
+            result,
+            #[cfg(not(target_arch = "wasm32"))]
+            completion,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_import_direct(
+        &mut self,
+        queue: &rune_gpu::Queue,
+        key: usize,
+        surface: &NativeSurface,
+        frame: &Arc<Frame>,
+        mirrored: bool,
+        revision: u64,
+        current_gen: u64,
+        result: Result<ImportResult, String>,
+        #[cfg(not(target_arch = "wasm32"))] completion: Option<&CompletionSlot>,
+    ) -> Result<Option<ImportedSurface>, String> {
+        #[cfg(target_arch = "wasm32")]
+        let _ = (queue, frame);
+        match result {
             Ok(ImportResult::Ready(imported)) => {
                 #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows", test)))]
                 self.deferred.cancel(key);
@@ -263,7 +292,6 @@ impl SurfaceImporter {
                 let imported = Arc::new(imported);
                 self.replace_cached(key, CachedImport {
                     imported: imported.clone(),
-                    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows"))]
                     revision,
                     direct: true,
                     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
@@ -278,7 +306,7 @@ impl SurfaceImporter {
             }
             #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows"))]
             Ok(ImportResult::Deferred(step)) => {
-                self.deferred.watch(key, surface.clone(), &frame, step);
+                self.deferred.watch(key, surface.clone(), frame, step);
                 if let Some(entry) = self.cache.get_mut(&key) {
                     entry.direct = true;
                     entry.last_direct_gen = current_gen;
@@ -288,6 +316,11 @@ impl SurfaceImporter {
                 } else {
                     Ok(None)
                 }
+            }
+            #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
+            Ok(ImportResult::KeepPrevious(e)) => {
+                surface.set_error(Some(e.clone()));
+                Err(e)
             }
             Err(e) => {
                 #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows", test)))]
@@ -323,13 +356,35 @@ impl SurfaceImporter {
     }
 
     #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
-    pub(super) fn import_for_draw(&mut self, queue: &rune_gpu::Queue, surface: &NativeSurface, frame: Arc<Frame>) -> Result<Option<Arc<Imported>>, String> {
+    pub(super) fn import_for_draw(
+        &mut self,
+        queue: &rune_gpu::Queue,
+        surface: &NativeSurface,
+        frame: Arc<Frame>,
+        revision: u64,
+    ) -> Result<Option<Arc<Imported>>, String> {
         let key = surface.key();
         if let Some(entry) = self.cache.get(&key) && Arc::ptr_eq(&entry.imported.frame, &frame) {
             return Ok(Some(entry.imported.clone()));
         }
         let prev = self.cache.get(&key).map(|e| (e.direct, e.last_direct_gen));
-        match self.import_frame(queue, key, frame.clone(), true) {
+        let result = self.import_frame(queue, key, frame.clone(), true);
+        self.finish_import_for_draw(key, surface, &frame, revision, prev, result)
+    }
+
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
+    fn finish_import_for_draw(
+        &mut self,
+        key: usize,
+        surface: &NativeSurface,
+        frame: &Arc<Frame>,
+        revision: u64,
+        prev: Option<(bool, u64)>,
+        result: Result<ImportResult, String>,
+    ) -> Result<Option<Arc<Imported>>, String> {
+        #[cfg(target_arch = "wasm32")]
+        let _ = frame;
+        match result {
             Ok(ImportResult::Ready(imported)) => {
                 #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows", test)))]
                 self.deferred.cancel(key);
@@ -337,8 +392,7 @@ impl SurfaceImporter {
                 let (direct, last_direct_gen) = prev.unwrap_or((false, 0));
                 self.replace_cached(key, CachedImport {
                     imported: imported.clone(),
-                    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows"))]
-                    revision: surface.revision(),
+                    revision,
                     direct,
                     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
                     exported: false,
@@ -349,7 +403,12 @@ impl SurfaceImporter {
             }
             #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows"))]
             Ok(ImportResult::Deferred(step)) => {
-                self.deferred.watch(key, surface.clone(), &frame, step);
+                self.deferred.watch(key, surface.clone(), frame, step);
+                Ok(self.cache.get(&key).map(|e| e.imported.clone()))
+            }
+            #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
+            Ok(ImportResult::KeepPrevious(e)) => {
+                surface.set_error(Some(e));
                 Ok(self.cache.get(&key).map(|e| e.imported.clone()))
             }
             Err(e) => {
@@ -583,5 +642,59 @@ impl SurfaceImporter {
         } else {
             self.completion.wake();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_keep_previous_for_draw(
+        &mut self,
+        surface: &NativeSurface,
+        frame: &Arc<Frame>,
+        revision: u64,
+        err: String,
+    ) -> Result<Option<(u64, u64)>, String> {
+        let key = surface.key();
+        let prev = self.cache.get(&key).map(|e| (e.direct, e.last_direct_gen));
+        let Some(imported) = self.finish_import_for_draw(
+            key,
+            surface,
+            frame,
+            revision,
+            prev,
+            Ok(ImportResult::KeepPrevious(err)),
+        )? else {
+            return Ok(None);
+        };
+        let actual_rev = if Arc::ptr_eq(&imported.frame, frame) {
+            revision
+        } else {
+            self.cache.get(&key).map_or(revision, |e| e.revision)
+        };
+        Ok(Some((imported.frame.id, actual_rev)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_keep_previous_direct(
+        &mut self,
+        queue: &rune_gpu::Queue,
+        surface: &NativeSurface,
+        frame: &Arc<Frame>,
+        mirrored: bool,
+        revision: u64,
+        err: String,
+    ) -> Result<Option<ImportedSurface>, String> {
+        let key = surface.key();
+        let current_gen = *self.frame_gen.get_mut();
+        self.finish_import_direct(
+            queue,
+            key,
+            surface,
+            frame,
+            mirrored,
+            revision,
+            current_gen,
+            Ok(ImportResult::KeepPrevious(err)),
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
+        )
     }
 }

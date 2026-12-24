@@ -517,3 +517,7 @@ mod media_stream_tests;
 #[cfg(test)]
 #[path = "web/custom_tests.rs"]
 mod custom_tests;
+
+#[cfg(test)]
+#[path = "web/rvfc_tests.rs"]
+mod rvfc_tests;
