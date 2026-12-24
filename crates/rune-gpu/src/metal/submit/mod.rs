@@ -234,6 +234,8 @@ pub(super) struct Held {
     pub(super) value: u64,
     pub(super) keep: Keep,
     pub(super) has_external_wait: bool,
+    /// True once `arm_retire_when_done` attached an `addCompletedHandler` to `cb`.
+    pub(super) retire_armed: bool,
 }
 
 /// Lazy render-pass clears queued since the last submit, committed before `uploads` and any

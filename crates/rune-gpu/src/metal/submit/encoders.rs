@@ -184,6 +184,7 @@ impl Shared {
             value,
             keep,
             has_external_wait,
+            retire_armed: _,
         }) = st.held.take()
         {
             self.commit_pending(

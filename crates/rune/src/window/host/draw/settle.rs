@@ -416,8 +416,12 @@ impl WindowFrame<'_> {
         } else {
             l.coast_pacing();
             self.host.meter.set_pacing(l.pacing_state(false));
-            if let Some((_, renderer)) = self.host.gpu.as_mut() {
+            if let Some((gpu, renderer)) = self.host.gpu.as_mut() {
                 renderer.core.trim_unused_surfaces();
+                #[cfg(all(target_os = "macos", feature = "metal-backend"))]
+                rune_gpu::metal::reap_completed(&gpu.device);
+                #[cfg(not(all(target_os = "macos", feature = "metal-backend")))]
+                let _ = gpu;
             }
         }
         self.state

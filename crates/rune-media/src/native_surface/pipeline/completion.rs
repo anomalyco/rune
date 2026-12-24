@@ -141,10 +141,25 @@ impl Drop for ExitGuard {
     }
 }
 
+/// Slice length for `MTLSharedEvent` waits on Rune's native Metal backend so shutdown and
+/// errored command buffers that skipped their signal are observed promptly without polling timers.
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+const METAL_WAIT_SLICE_MS: u64 = 50;
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+fn make_fallback(shared: &Arc<Shared>) -> Arc<dyn Fn() + Send + Sync> {
+    let wake = CompletionWake {
+        shared: Arc::clone(shared),
+    };
+    Arc::new(move || wake.wake())
+}
+
 /// Background thread that polls a `wgpu::Device` after video submissions so completion callbacks
 /// fire even after the window goes idle, and stops cleanly before the device is torn down.
 pub(crate) struct CompletionWorker {
     wake: CompletionWake,
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    fallback: Arc<dyn Fn() + Send + Sync>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -152,27 +167,66 @@ impl CompletionWorker {
     /// Polls `device` after each wakeup, and submits the resolves a surface configure kept
     /// back (`Parked`) once it may: while one is still parked the device counts as busy, so the
     /// worker comes back for it instead of going idle.
+    ///
+    /// On Rune's native Metal backend, waits directly on the queue's `MTLSharedEvent` (and arms
+    /// `addCompletedHandler` on any uncommitted held frame buffer) instead of `1/4/8 ms` polling.
     pub(crate) fn spawn(device: wgpu::Device, resolves: Arc<Parked<Resolve>>) -> Self {
-        Self::spawn_with(move || {
-            let submitted = resolves.submit();
-            let status = rune_gpu::health::poll(&device, wgpu::PollType::Poll)?;
-            Ok(if submitted {
-                status
-            } else {
-                wgpu::PollStatus::Poll
-            })
-        })
+        let shared = Arc::new(Shared {
+            state: Mutex::new(Signal::Idle),
+            condvar: Condvar::new(),
+        });
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+        let poll_fallback = make_fallback(&shared);
+        let poll = move || {
+            let step = || -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed> {
+                let submitted = resolves.submit();
+                #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+                if let Some(res) =
+                    rune_gpu::metal::wait_and_retire(&device, METAL_WAIT_SLICE_MS, &poll_fallback)
+                {
+                    let status = res?;
+                    return Ok(if submitted {
+                        status
+                    } else {
+                        wgpu::PollStatus::Poll
+                    });
+                }
+                let status = rune_gpu::health::poll(&device, wgpu::PollType::Poll)?;
+                Ok(if submitted {
+                    status
+                } else {
+                    wgpu::PollStatus::Poll
+                })
+            };
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            {
+                objc2::rc::autoreleasepool(|_| step())
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            {
+                step()
+            }
+        };
+        Self::spawn_with_shared(shared, poll)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn spawn_with(
-        mut poll: impl FnMut() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>
-        + Send
-        + 'static,
+        poll: impl FnMut() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed> + Send + 'static,
     ) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(Signal::Idle),
             condvar: Condvar::new(),
         });
+        Self::spawn_with_shared(shared, poll)
+    }
+
+    fn spawn_with_shared(
+        shared: Arc<Shared>,
+        mut poll: impl FnMut() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>
+        + Send
+        + 'static,
+    ) -> Self {
         let worker_shared = shared.clone();
         let spawned = std::thread::Builder::new()
             .name("rune-video-completion".into())
@@ -208,13 +262,31 @@ impl CompletionWorker {
                 None
             }
         };
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+        let fallback = make_fallback(&shared);
         Self {
             wake: CompletionWake { shared },
+            #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+            fallback,
             thread,
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn wake(&self) {
+        self.wake.wake();
+    }
+
+    /// Ensures pending work on `device` retires once the GPU finishes. On Rune's native Metal
+    /// backend, attaches `addCompletedHandler` to an uncommitted held frame buffer instead of
+    /// waking this thread before `Queue::present` commits it, and skips waking when already idle.
+    pub(crate) fn wake_for_device(&self, device: &wgpu::Device) {
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+        if rune_gpu::metal::arm_retire_when_done(device, &self.fallback) {
+            return;
+        }
+        #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+        let _ = device;
         self.wake.wake();
     }
 

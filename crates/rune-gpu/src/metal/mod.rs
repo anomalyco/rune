@@ -267,6 +267,43 @@ pub fn render_msl(wgsl: &str, entries: &[wgpu::BindGroupLayoutEntry], lang: (u8,
 #[doc(hidden)]
 pub fn builtin_misses() -> usize { builtin::misses() }
 
+/// Arms `device`'s held (uncommitted) frame command buffer to retire itself via
+/// `addCompletedHandler` once committed and completed on the GPU. Returns `true` when `device`
+/// belongs to this backend and either the held buffer is armed or no committed work/ready callback
+/// remains; returns `false` for non-native devices or when committed work needs a waiter thread.
+#[doc(hidden)]
+pub fn arm_retire_when_done(
+    device: &wgpu::Device,
+    fallback_wake: &std::sync::Arc<dyn Fn() + Send + Sync>,
+) -> bool {
+    device
+        .as_custom::<MetalDevice>()
+        .is_some_and(|d| d.shared.arm_retire_when_done(fallback_wake))
+}
+
+/// Waits on `device`'s `MTLSharedEvent` (up to `slice_ms`) for committed command buffers without
+/// flushing a held frame buffer, retires completed work, and arms any held buffer. Returns `None`
+/// when `device` is not this backend's.
+#[doc(hidden)]
+pub fn wait_and_retire(
+    device: &wgpu::Device,
+    slice_ms: u64,
+    fallback_wake: &std::sync::Arc<dyn Fn() + Send + Sync>,
+) -> Option<Result<wgpu::PollStatus, crate::health::PollFailed>> {
+    let d = device.as_custom::<MetalDevice>()?;
+    Some(d.shared.wait_and_retire(slice_ms, fallback_wake))
+}
+
+/// Releases resources and `CAMetalDrawable`s held by already-completed command buffers without
+/// running queued callbacks or blocking. No-op when `device` is not this backend's.
+#[doc(hidden)]
+pub fn reap_completed(device: &wgpu::Device) {
+    if let Some(d) = device.as_custom::<MetalDevice>() {
+        d.shared.reap();
+        d.shared.trim_spares(false);
+    }
+}
+
 /// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` on `device` when it
 /// belongs to Rune's native Metal backend (`Loaded -> Cold`), dropping the Metal object outside
 /// the mutex inside an autoreleasepool. Returns `true` if a loaded library was released.

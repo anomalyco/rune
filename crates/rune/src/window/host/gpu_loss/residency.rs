@@ -121,6 +121,8 @@ impl Host {
             return;
         }
         if let Some((gpu, renderer)) = &mut self.gpu {
+            #[cfg(all(target_os = "macos", feature = "metal-backend"))]
+            rune_gpu::metal::reap_completed(&gpu.device);
             let pools = self.retire.trim_spare_to_warm(
                 gpu,
                 renderer,

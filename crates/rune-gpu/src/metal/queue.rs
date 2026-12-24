@@ -174,7 +174,7 @@ impl QueueInterface for MetalQueue {
                 st.last += 1;
                 let value = st.last;
                 if drawable {
-                    st.held = Some(Held { cb, value, keep, has_external_wait });
+                    st.held = Some(Held { cb, value, keep, has_external_wait, retire_armed: false });
                 } else {
                     self.0.commit_pending(&mut st, Pending { value, cb, keep, drawable: None, has_external_wait });
                 }
@@ -194,7 +194,7 @@ impl QueueInterface for MetalQueue {
         let mtl_drawable = ProtocolObject::<dyn MTLDrawable>::from_ref(&**drawable);
         let wait_cb = {
             let mut st = self.0.lock();
-            let Held { cb, value, keep, has_external_wait } = match st.held.take() {
+            let Held { cb, value, keep, has_external_wait, retire_armed: _ } = match st.held.take() {
                 Some(held) => held,
                 None => {
                     let Some(cb) = self.0.command_buffer() else {
@@ -206,7 +206,7 @@ impl QueueInterface for MetalQueue {
                     #[cfg(debug_assertions)]
                     cb.setLabel(Some(&NSString::from_str("rune metal present")));
                     st.last += 1;
-                    Held { cb, value: st.last, keep: Keep::default(), has_external_wait: false }
+                    Held { cb, value: st.last, keep: Keep::default(), has_external_wait: false, retire_armed: false }
                 }
             };
             if !output.transaction {

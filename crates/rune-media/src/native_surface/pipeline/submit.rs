@@ -62,7 +62,12 @@ impl SurfaceRenderer {
         let frames: Vec<_> = self
             .draws
             .iter()
-            .filter(|p| p.drawn.load(std::sync::atomic::Ordering::Relaxed))
+            .filter(|p| {
+                // On macOS, a punched draw only samples the 1x1 `stand_in` hole texture, not the
+                // surface's frame (Core Animation shows the picture on its own `CALayer`).
+                p.drawn.load(std::sync::atomic::Ordering::Relaxed)
+                    && !(cfg!(target_os = "macos") && p.punch)
+            })
             .map(|p| {
                 (
                     p.surface.clone(),
@@ -85,7 +90,9 @@ impl SurfaceRenderer {
                 .submit_in_flight(queue, encoder, direct, Some(&self.completion));
         }
         #[cfg(target_os = "macos")]
-        self.importer.clear_pending_wake();
+        let had_pending_wake = self.importer.take_pending_wake();
+        #[cfg(not(target_os = "macos"))]
+        let had_pending_wake = false;
         #[cfg(target_os = "windows")]
         let direct_decoded: Vec<(Arc<windows::DecodedPlanes>, u64)> = direct
             .iter()
@@ -99,9 +106,32 @@ impl SurfaceRenderer {
                 _ => None,
             })
             .collect();
+        // A caller may use Renderer::draw_timed with its own query set. Never resolve our
+        // unwritten counters in that case; CPU submission/completion notifications still work.
+        let queries = self.queries.as_ref().filter(|_| {
+            self.queries_used
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+        });
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+        let native_metal = rune_gpu::metal::raw_device(&self.device).is_some();
+        #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+        let native_metal = false;
+        let any_observed = frames.iter().any(|(s, _, _)| s.observed());
+        // On Rune's native Metal backend, command-buffer `Keep` lists already retain each
+        // imported `PixelBuffer`'s `PlaneOwner` until GPU completion, so unobserved draws with no
+        // direct-import lease or `Frame::release` guard need no `on_submitted_work_done` closure.
+        let needs_callback = queries.is_some()
+            || !native_metal
+            || any_observed
+            || !direct.is_empty()
+            || frames
+                .iter()
+                .any(|(_, imp, _)| imp._lease.is_some() || imp.frame.release.is_some());
         // Notify before installing the GPU handler: completion may race queue.submit returning.
-        for (surface, _, t) in &frames {
-            surface.report(t.clone());
+        if needs_callback {
+            for (surface, _, t) in &frames {
+                surface.report(t.clone());
+            }
         }
         #[cfg(target_os = "macos")]
         super::imported::stage_wgpu_waits(
@@ -114,12 +144,7 @@ impl SurfaceRenderer {
             queue,
             frames.iter().map(|(_, imp, _)| imp).chain(direct.iter()),
         );
-        // A caller may use Renderer::draw_timed with its own query set. Never resolve our
-        // unwritten counters in that case; CPU submission/completion notifications still work.
-        if let Some(queries) = self.queries.as_ref().filter(|_| {
-            self.queries_used
-                .swap(false, std::sync::atomic::Ordering::AcqRel)
-        }) {
+        if let Some(queries) = queries {
             let seconds_per_tick = queue.get_timestamp_period() as f64 * 1e-9;
             let queries = queries.clone();
             let device = self.device.clone();
@@ -213,7 +238,7 @@ impl SurfaceRenderer {
                 resolves.submit();
                 completion.wake();
             });
-        } else {
+        } else if needs_callback {
             encoder.on_submitted_work_done(move || {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 drop(direct_sems);
@@ -235,7 +260,9 @@ impl SurfaceRenderer {
             windows::release_decoded(queue, &planes, value);
         }
         self.importer.advance_gen();
-        self.completion.wake();
+        if needs_callback || had_pending_wake {
+            self.completion.wake_for_device(&self.device);
+        }
         index
     }
 

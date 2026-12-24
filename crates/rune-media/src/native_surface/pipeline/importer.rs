@@ -435,8 +435,8 @@ impl SurfaceImporter {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn clear_pending_wake(&self) {
-        if let Some(m) = &self.macos { m.take_wake(); }
+    pub(super) fn take_pending_wake(&self) -> bool {
+        self.macos.as_ref().is_some_and(macos::Importer::take_wake)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -579,13 +579,13 @@ impl SurfaceImporter {
     #[cfg(not(target_arch = "wasm32"))]
     fn wake_completion(&self, external: Option<&CompletionWorker>) {
         if let Some(worker) = external {
-            worker.wake();
+            worker.wake_for_device(&self.device);
             return;
         }
         let mut slot = self.completion.lock().unwrap_or_else(|e| e.into_inner());
         let worker = slot.get_or_insert_with(|| {
             CompletionWorker::spawn(self.device.clone(), Arc::new(Parked::default()))
         });
-        worker.wake();
+        worker.wake_for_device(&self.device);
     }
 }

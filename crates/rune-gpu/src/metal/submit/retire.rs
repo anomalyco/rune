@@ -353,6 +353,114 @@ impl Shared {
         })
     }
 
+    /// Arms the currently held (uncommitted) frame command buffer to retire itself via
+    /// `addCompletedHandler` once `Queue::present` (or `flush_held`) commits it and the GPU
+    /// finishes, avoiding wakes or polling before `st.held` commits.
+    ///
+    /// Returns `true` when `st.held` is armed (calling `fallback_wake` only if an earlier buffer
+    /// is still running when `held` completes or a callback unwinds) or when no committed work or
+    /// undispatched ready callback remains. Returns `false` when already-committed work is pending
+    /// with no held buffer, so the caller should wake its waiter thread.
+    #[allow(unsafe_code)]
+    pub(in super::super) fn arm_retire_when_done(
+        self: &Arc<Self>,
+        fallback_wake: &Arc<dyn Fn() + Send + Sync>,
+    ) -> bool {
+        let mut st = self.lock();
+        if let Some(held) = st.held.as_mut() {
+            if !held.retire_armed {
+                held.retire_armed = true;
+                let value = held.value;
+                let weak = Arc::downgrade(self);
+                let fallback = Arc::clone(fallback_wake);
+                let block = block2::RcBlock::new(
+                    move |_cb: std::ptr::NonNull<
+                        objc2::runtime::ProtocolObject<dyn MTLCommandBuffer>,
+                    >| {
+                        let Some(shared) = weak.upgrade() else {
+                            return;
+                        };
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let done = shared.retire_inner(true, true);
+                            shared.trim_spares(false);
+                            done
+                        }));
+                        // Never block Metal's completion queue inside `Shared::drop` if the last
+                        // external handle dropped while another command buffer is still in flight.
+                        let off_thread_drop = Arc::strong_count(&shared) == 1 && {
+                            let st = shared.lock();
+                            !st.retire.is_empty() || st.held.is_some()
+                        };
+                        if off_thread_drop {
+                            drop(
+                                std::thread::Builder::new()
+                                    .name("rune-metal-drop".into())
+                                    .spawn(move || drop(shared)),
+                            );
+                        } else {
+                            drop(shared);
+                        }
+                        match res {
+                            Ok(done) if done >= value => {}
+                            _ => fallback(),
+                        }
+                    },
+                );
+                // SAFETY: `held.cb` is an uncommitted `MTLCommandBuffer`; Metal copies `block` and
+                // invokes it once after `held.cb` reaches `Completed` or `Error`.
+                unsafe { held.cb.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
+            }
+            return true;
+        }
+        let lost = self.lost.lock().message.is_some();
+        let has_ready_cb = !st.dispatching
+            && st
+                .callbacks
+                .front()
+                .is_some_and(|(at, _)| lost || *at <= st.retired);
+        st.retire.is_empty() && !has_ready_cb
+    }
+
+    /// Waits on `self.event` (up to `slice_ms`) for already-committed command buffers without
+    /// flushing `st.held`, retires completed work, and arms `st.held` if one is waiting to
+    /// present. Returns `Ok(QueueEmpty)` when the caller may park with no timer.
+    pub(in super::super) fn wait_and_retire(
+        self: &Arc<Self>,
+        slice_ms: u64,
+        fallback_wake: &Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<wgpu::PollStatus, crate::health::PollFailed> {
+        let target = {
+            let st = self.lock();
+            if self.lost.lock().message.is_some() {
+                drop(st);
+                self.retire_inner(true, true);
+                return Err(crate::health::PollFailed::Lost);
+            }
+            st.retire.back().map(|p| p.value)
+        };
+        if let Some(target) = target {
+            let signaled = self.event.signaledValue() >= target
+                || self
+                    .event
+                    .waitUntilSignaledValue_timeoutMS(target, slice_ms.max(1));
+            if signaled {
+                self.wait_cbs_through(target);
+            }
+            self.retire_inner(true, true);
+        } else {
+            self.dispatch();
+        }
+        self.trim_spares(false);
+        if self.lost.lock().message.is_some() {
+            return Err(crate::health::PollFailed::Lost);
+        }
+        Ok(if self.arm_retire_when_done(fallback_wake) {
+            wgpu::PollStatus::QueueEmpty
+        } else {
+            wgpu::PollStatus::Poll
+        })
+    }
+
     /// Waits until Metal marks every pending command buffer through `target` completed.
     pub(super) fn wait_cbs_through(&self, target: u64) {
         loop {

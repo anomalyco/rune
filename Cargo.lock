@@ -4565,6 +4565,7 @@ name = "rune-gpu"
 version = "0.0.1"
 dependencies = [
  "blake3",
+ "block2 0.6.2",
  "bytemuck",
  "libc",
  "objc2 0.6.5",
