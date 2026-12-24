@@ -77,6 +77,8 @@ class RuneMediaPlayer private constructor(
     @Volatile private var muted: Boolean = initialMuted
     @Volatile private var volume: Float = initialVolume.coerceIn(0f, 1f)
     @Volatile private var duckFactor: Float = 1f
+    @Volatile private var audioFocusState: Long = FOCUS_ACTIVE
+    private var resumeRateOnFocusGain: Float = 0f
     @Volatile private var pendingSeekUs: Long = -1L
     @Volatile private var pendingSeekExact: Boolean = true
     @Volatile private var pendingRestart: Boolean = false
@@ -87,28 +89,89 @@ class RuneMediaPlayer private constructor(
     private var focusRequest: AudioFocusRequest? = null
     private var hasAudioFocus = false
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (closed.get()) return@OnAudioFocusChangeListener
         when (change) {
-            AudioManager.AUDIOFOCUS_LOSS,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            -> {
-                stateLock.withLock {
-                    targetRate = 0f
-                    stateChanged.signalAll()
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                val shouldNotify = stateLock.withLock {
+                    if (closed.get()) {
+                        false
+                    } else {
+                        val wasPlaying = targetRate > 0f && !ended
+                        resumeRateOnFocusGain = 0f
+                        targetRate = 0f
+                        if (wasPlaying || audioFocusState == FOCUS_PAUSED_TRANSIENT) {
+                            audioFocusState = FOCUS_PAUSED_PERMANENT
+                        }
+                        audioDirty = true
+                        stateChanged.signalAll()
+                        wasPlaying
+                    }
                 }
-                notifyNative()
+                abandonAudioFocus()
+                if (shouldNotify) {
+                    notifyNative()
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                synchronized(resourceLock) {
+                    hasAudioFocus = false
+                }
+                val shouldNotify = stateLock.withLock {
+                    if (closed.get()) {
+                        false
+                    } else if (targetRate > 0f && !ended) {
+                        resumeRateOnFocusGain = targetRate
+                        targetRate = 0f
+                        audioFocusState = FOCUS_PAUSED_TRANSIENT
+                        audioDirty = true
+                        stateChanged.signalAll()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldNotify) {
+                    notifyNative()
+                }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 stateLock.withLock {
-                    duckFactor = 0.2f
-                    audioDirty = true
-                    stateChanged.signalAll()
+                    if (!closed.get()) {
+                        duckFactor = 0.2f
+                        audioDirty = true
+                        stateChanged.signalAll()
+                    }
                 }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
-                stateLock.withLock {
-                    duckFactor = 1f
-                    audioDirty = true
-                    stateChanged.signalAll()
+                synchronized(resourceLock) {
+                    if (focusRequest != null && !closed.get() && !resourcesReleased.get()) {
+                        hasAudioFocus = true
+                    }
+                }
+                val shouldNotify = stateLock.withLock {
+                    if (closed.get()) {
+                        false
+                    } else {
+                        duckFactor = 1f
+                        audioDirty = true
+                        val resumed = if (audioFocusState == FOCUS_PAUSED_TRANSIENT &&
+                            resumeRateOnFocusGain > 0f &&
+                            !ended
+                        ) {
+                            targetRate = resumeRateOnFocusGain
+                            resumeRateOnFocusGain = 0f
+                            audioFocusState = FOCUS_RESUMED
+                            true
+                        } else {
+                            false
+                        }
+                        stateChanged.signalAll()
+                        resumed
+                    }
+                }
+                if (shouldNotify) {
+                    notifyNative()
                 }
             }
         }
@@ -154,6 +217,7 @@ class RuneMediaPlayer private constructor(
         if (seeking) flags = flags or FLAG_SEEKING
         if (hasAudioTrack) flags = flags or FLAG_HAS_AUDIO
         if (errorMessage != null) flags = flags or FLAG_HAS_ERROR
+        flags = flags or (audioFocusState shl FOCUS_SHIFT)
         return longArrayOf(
             flags,
             durationUs,
@@ -175,6 +239,8 @@ class RuneMediaPlayer private constructor(
         val engine = stateLock.withLock {
             if (closed.get()) return
             targetRate = clean
+            resumeRateOnFocusGain = 0f
+            audioFocusState = FOCUS_ACTIVE
             if (clean > 0f && ended) {
                 ended = false
                 pendingSeekUs = 0L
@@ -184,6 +250,9 @@ class RuneMediaPlayer private constructor(
             audioDirty = true
             stateChanged.signalAll()
             hlsEngine
+        }
+        if (clean == 0f && engine == null) {
+            abandonAudioFocus()
         }
         engine?.setRate(rate)
     }
@@ -234,6 +303,8 @@ class RuneMediaPlayer private constructor(
             pendingSeekUs = 0L
             pendingSeekExact = true
             targetRate = clean
+            resumeRateOnFocusGain = 0f
+            audioFocusState = FOCUS_ACTIVE
             ended = false
             seeking = true
             positionUs = 0L
@@ -248,9 +319,14 @@ class RuneMediaPlayer private constructor(
         val engine = stateLock.withLock {
             if (closed.get()) return
             targetRate = 0f
+            resumeRateOnFocusGain = 0f
+            audioFocusState = FOCUS_ACTIVE
             audioDirty = true
             stateChanged.signalAll()
             hlsEngine
+        }
+        if (engine == null) {
+            abandonAudioFocus()
         }
         engine?.pauseForBackground()
     }
@@ -459,12 +535,22 @@ class RuneMediaPlayer private constructor(
     private fun requestAudioFocusIfNeeded() {
         if (closed.get() || resourcesReleased.get() || !hasAudioTrack || muted) return
         val ctx = appContext ?: return
+        var staleReq: AudioFocusRequest? = null
         val am = synchronized(resourceLock) {
             if (hasAudioFocus || closed.get() || resourcesReleased.get()) return
+            staleReq = focusRequest
+            focusRequest = null
             audioManager ?: (ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.also {
                 audioManager = it
             }
         } ?: return
+        staleReq?.let { old ->
+            try {
+                am.abandonAudioFocusRequest(old)
+            } catch (_: Throwable) {
+                // Ignore stale focus request teardown errors.
+            }
+        }
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
@@ -503,7 +589,6 @@ class RuneMediaPlayer private constructor(
         val am: AudioManager?
         val req: AudioFocusRequest?
         synchronized(resourceLock) {
-            if (!hasAudioFocus) return
             am = audioManager
             req = focusRequest
             hasAudioFocus = false
@@ -620,6 +705,7 @@ class RuneMediaPlayer private constructor(
                 var seekTarget = -1L
                 var seekExact = true
                 var needAudioSync = false
+                var keepFocusForTransientLoss = false
 
                 stateLock.withLock {
                     if (pendingSeekUs >= 0L || pendingRestart) {
@@ -631,6 +717,7 @@ class RuneMediaPlayer private constructor(
                     rateSnapshot = targetRate
                     needAudioSync = audioDirty
                     audioDirty = false
+                    keepFocusForTransientLoss = audioFocusState == FOCUS_PAUSED_TRANSIENT
                 }
 
                 if (seekTarget >= 0L) {
@@ -682,7 +769,9 @@ class RuneMediaPlayer private constructor(
                                 track.pause()
                                 audioPlaying = false
                             }
-                            abandonAudioFocus()
+                            if (!keepFocusForTransientLoss) {
+                                abandonAudioFocus()
+                            }
                         }
                     }
                     clockAnchorMediaUs = positionUs
@@ -875,6 +964,10 @@ class RuneMediaPlayer private constructor(
                         audioPlaying = false
                     }
                     abandonAudioFocus()
+                    stateLock.withLock {
+                        resumeRateOnFocusGain = 0f
+                        audioFocusState = FOCUS_ACTIVE
+                    }
                     if (durationUs > 0L) {
                         positionUs = durationUs
                     }
@@ -951,6 +1044,11 @@ class RuneMediaPlayer private constructor(
         internal const val FLAG_SEEKING = 1L shl 2
         internal const val FLAG_HAS_AUDIO = 1L shl 3
         internal const val FLAG_HAS_ERROR = 1L shl 4
+        internal const val FOCUS_SHIFT = 5
+        internal const val FOCUS_ACTIVE = 0L
+        internal const val FOCUS_PAUSED_PERMANENT = 1L
+        internal const val FOCUS_PAUSED_TRANSIENT = 2L
+        internal const val FOCUS_RESUMED = 3L
 
         private const val MAX_VIDEO_DIM = 16384
         private const val MAX_FRAME_PIXELS = 33_554_432L

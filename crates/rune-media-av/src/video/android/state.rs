@@ -4,9 +4,12 @@
 //! Free of `unsafe` and JNI calls so every unit test runs unconditionally on Linux, macOS, and
 //! Windows CI.
 
-use super::super::phases::{Effect, Event, Item, LOAD_PATIENCE, Stage, step};
+use super::super::phases::{Effect, Event, Item, LOAD_PATIENCE, Run, Stage, step};
 use super::super::{Control, Kind, MediaSource, Meta};
-use super::bridge::{AndroidDecodedFrame, AndroidFramePixels, AndroidSessionStatus, AndroidSourceSpec};
+use super::bridge::{
+    AndroidAudioFocusState, AndroidDecodedFrame, AndroidFramePixels, AndroidSessionStatus,
+    AndroidSourceSpec,
+};
 use super::yuv::{
     Yuv420Planes, rgba8_to_bgra_frame, rgba8_to_bgra_pooled, validate_frame_dimensions,
     yuv420_888_to_bgra_frame, yuv420_888_to_bgra_pooled,
@@ -521,6 +524,9 @@ pub(crate) trait AndroidMediaHost {
     fn current_time(&self) -> f64;
     fn seeking(&self) -> bool;
     fn ended(&self) -> bool;
+    fn audio_focus(&self) -> AndroidAudioFocusState {
+        AndroidAudioFocusState::Active
+    }
     fn take_frame(&mut self) -> Option<Result<(Self::Frame, Orient, f64), String>>;
     fn push_frame(&mut self, frame: Self::Frame, orient: Orient, frame_id: u64) -> Result<(), String>;
 }
@@ -553,6 +559,74 @@ fn carry_effects(
             Effect::StepBy { fallback, .. } => host.seek_to(fallback, true, c.rate),
             Effect::SetRate(rate) => host.set_rate(rate),
             Effect::Restart(rate) => host.restart(rate),
+        }
+    }
+}
+
+/// Synchronizes [`Control`] with external Android `AudioManager` focus pauses and transient
+/// focus-gain resumes reported by `RuneMediaPlayer` / `RuneHlsEngine`.
+///
+/// Follows the reconciled-rate guard from `macos::pip_state::classify_pip_playback_sync`:
+/// - An external focus pause only transitions `Control` to `Run::Paused` when `Control` is
+///   already reconciled to playing (`c.playing() && c.stage.running()`), so an unreconciled
+///   app `play()` call is never clobbered before `reconcile` sends `SetRate`.
+/// - A transient focus-gain resume only transitions `Control` back to `Run::Playing` when
+///   `Control` is paused solely because of a transient focus loss (`c.focus_interrupted`).
+///   Leaving `Stage::Ready.rate == 0.0` causes `reconcile` to immediately send `SetRate(c.rate)`,
+///   acknowledging `Resumed -> Active` on the native session and applying any rate change made
+///   while interrupted.
+/// - If the app explicitly called `pause()` while transiently interrupted (`!c.focus_interrupted`),
+///   sends `set_rate(0.0)` so the native session cancels auto-resume and abandons focus.
+fn sync_audio_focus(c: &mut Control, host: &mut impl AndroidMediaHost) {
+    if !c.stage.ready() || c.failed() || host.ended() {
+        return;
+    }
+    match host.audio_focus() {
+        AndroidAudioFocusState::Active => {}
+        AndroidAudioFocusState::PausedPermanent => {
+            if c.playing() && c.stage.running() {
+                if !host.seeking() {
+                    c.time = c.clamp_time(host.current_time());
+                }
+                let eff = step(c, Event::Pause);
+                debug_assert!(eff.is_empty());
+                if let Stage::Ready { rate, .. } = &mut c.stage {
+                    *rate = 0.0;
+                }
+                c.focus_interrupted = false;
+                c.generation = c.generation.wrapping_add(1);
+            }
+        }
+        AndroidAudioFocusState::PausedTransient => {
+            if c.playing() && c.stage.running() {
+                if !host.seeking() {
+                    c.time = c.clamp_time(host.current_time());
+                }
+                let eff = step(c, Event::Pause);
+                debug_assert!(eff.is_empty());
+                if let Stage::Ready { rate, .. } = &mut c.stage {
+                    *rate = 0.0;
+                }
+                c.focus_interrupted = true;
+                c.generation = c.generation.wrapping_add(1);
+            } else if matches!(c.run, Run::Paused) && !c.stage.running() && !c.focus_interrupted {
+                host.set_rate(0.0);
+            }
+        }
+        AndroidAudioFocusState::Resumed => {
+            if matches!(c.run, Run::Paused) && !c.stage.running() {
+                if c.focus_interrupted {
+                    if !host.seeking() {
+                        c.time = c.clamp_time(host.current_time());
+                    }
+                    let eff = step(c, Event::Play);
+                    debug_assert!(eff.is_empty());
+                    c.focus_interrupted = false;
+                    c.generation = c.generation.wrapping_add(1);
+                } else {
+                    host.set_rate(0.0);
+                }
+            }
         }
     }
 }
@@ -604,6 +678,8 @@ pub(crate) fn run_android_turn(
     {
         c.open(Ok(meta));
     }
+
+    sync_audio_focus(c, host);
 
     let eff = step(c, Event::Reconcile { now });
     carry_effects(c, host, eff);
