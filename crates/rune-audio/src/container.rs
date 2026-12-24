@@ -129,7 +129,7 @@ fn decode_mp3(
         max_frames: limits.max_frames,
         max_bytes: limits.max_bytes,
     };
-    let mp3_info = mp3::Mp3Decoder::with_limits(mp3_limits)
+    let (mp3_info, truncated_tail_frames) = mp3::Mp3Decoder::with_limits(mp3_limits)
         .decode_all_into_with_options(bytes, skip_corrupt, out)
         .map_err(|e| map_mp3_err(e, limits))?;
     let ch = usize::from(mp3_info.channels);
@@ -138,7 +138,18 @@ fn decode_mp3(
     {
         let total = (out.len() / ch) as u64;
         let delay = u64::from(mp3_info.gapless.effective_delay());
-        let padding = u64::from(mp3_info.gapless.effective_padding());
+        let missing_tail = if truncated_tail_frames > 0 {
+            mp3_info
+                .gapless
+                .total_frames
+                .map_or(truncated_tail_frames, |expected| {
+                    expected.saturating_sub(total).max(truncated_tail_frames)
+                })
+        } else {
+            0
+        };
+        let padding =
+            u64::from(mp3_info.gapless.effective_padding()).saturating_sub(missing_tail);
         if delay.saturating_add(padding) < total {
             trim_frame_range(out, ch, delay, total - padding)
         } else {
@@ -186,6 +197,9 @@ fn decode_aac_adts(
                 if tail[0] != 0xFF || (tail.len() >= 2 && (tail[1] & 0xF0) != 0xF0) {
                     return Err(AudioError::InvalidData);
                 }
+                if skip_corrupt && decoded_frames > 0 {
+                    break;
+                }
                 return Err(AudioError::UnexpectedEof);
             }
             Err(AacError::InvalidSync) => return Err(AudioError::InvalidData),
@@ -206,6 +220,9 @@ fn decode_aac_adts(
             .checked_add(frame_len)
             .ok_or(AudioError::UnexpectedEof)?;
         if end > bytes.len() {
+            if skip_corrupt && decoded_frames > 0 {
+                break;
+            }
             return Err(AudioError::UnexpectedEof);
         }
         let expected = u64::from(header.raw_data_blocks) * (aac::SAMPLES_PER_FRAME as u64);

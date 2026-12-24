@@ -820,3 +820,76 @@ fn stereo_reservoir_underflow_only_silences_missing_channel_and_preserves_scfsi(
     assert!(p0 > 1e-4 && p1 > 1e-4);
     assert!((p0 / p1 - core::f32::consts::SQRT_2).abs() < 1e-3);
 }
+
+#[test]
+fn skip_corrupt_packets_handles_truncated_trailing_mp3_and_overlapping_id3v1() {
+    let intact_raw = assert_ok(rune_audio::decode(TINY_M1_LAME));
+    let intact_trim = assert_ok(rune_audio::decode_trimmed(TINY_M1_LAME));
+
+    // Truncate 40 bytes off the final frame, then append a 128-byte ID3v1 tag overlapping it.
+    let truncated_raw = TINY_M1_LAME[..TINY_M1_LAME.len() - 40].to_vec();
+    let mut overlapping_id3v1 = truncated_raw.clone();
+    overlapping_id3v1.extend_from_slice(b"TAG");
+    overlapping_id3v1.resize(overlapping_id3v1.len() + 125, 0);
+
+    let strict_opts = rune_audio::DecodeOptions::default();
+    let tolerant_raw_opts = rune_audio::DecodeOptions {
+        apply_trim: false,
+        skip_corrupt_packets: true,
+        ..rune_audio::DecodeOptions::default()
+    };
+    let tolerant_trim_opts = rune_audio::DecodeOptions {
+        apply_trim: true,
+        skip_corrupt_packets: true,
+        ..rune_audio::DecodeOptions::default()
+    };
+
+    for input in [&overlapping_id3v1, &truncated_raw] {
+        // Strict entrypoints keep failing with UnexpectedEof.
+        let mut out = Vec::new();
+        assert_eq!(
+            decode_mp3_into(input, &Mp3Limits::default(), &mut out),
+            Err(Mp3Error::UnexpectedEof)
+        );
+        assert_eq!(rune_audio::decode(input), Err(rune_audio::AudioError::UnexpectedEof));
+        assert_eq!(
+            rune_audio::decode_trimmed(input),
+            Err(rune_audio::AudioError::UnexpectedEof)
+        );
+        assert_eq!(
+            rune_audio::decode_with_options(input, &strict_opts),
+            Err(rune_audio::AudioError::UnexpectedEof)
+        );
+
+        // Tolerant decode stops at EOS after the 3 complete audio frames (3 * 1152 = 3456).
+        let raw = assert_ok(rune_audio::decode_with_options(input, &tolerant_raw_opts));
+        assert_eq!(raw.audio.frame_count(), 3_456);
+        assert_eq!(raw.audio.samples(), &intact_raw.samples()[..3_456]);
+
+        // Gapless trim removes leading delay without over-trimming padding from the dropped frame.
+        let trimmed = assert_ok(rune_audio::decode_with_options(input, &tolerant_trim_opts));
+        assert_eq!((trimmed.leading_trimmed, trimmed.trailing_trimmed), (1_105, 0));
+        assert_eq!(trimmed.audio.frame_count(), 2_351);
+        assert_eq!(trimmed.audio.samples(), &intact_trim.audio.samples()[..2_351]);
+    }
+
+    // Zero decoded audio frames followed by a truncated frame still fails with UnexpectedEof.
+    let info_then_truncated = &TINY_M1_LAME[..182 + 40];
+    assert_eq!(
+        rune_audio::decode_with_options(info_then_truncated, &tolerant_raw_opts),
+        Err(rune_audio::AudioError::UnexpectedEof)
+    );
+
+    let bad_frame = make_m1_gr0(0, 400, 0, 0, 0);
+    let good_frame = make_silent_m1_mono(false, false, 0);
+    let mut corrupt_then_truncated = bad_frame;
+    corrupt_then_truncated.extend_from_slice(&good_frame[..100]);
+    assert_eq!(
+        rune_audio::decode_with_options(&corrupt_then_truncated, &tolerant_raw_opts),
+        Err(rune_audio::AudioError::UnexpectedEof)
+    );
+    assert_eq!(
+        rune_audio::decode_with_options(&good_frame[..100], &tolerant_raw_opts),
+        Err(rune_audio::AudioError::UnexpectedEof)
+    );
+}
