@@ -17,6 +17,8 @@ extern "C" {
     #[wasm_bindgen(js_name = wheelLineHeight)]
     fn wheel_line_height() -> f32;
     fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str, automation: bool, click_through_empty: bool, preserve_host_focus: bool, fast_callback: &js_sys::Function) -> JsValue;
+    #[wasm_bindgen(js_name = ownsFocusTarget)]
+    fn owns_focus_target(handle: &JsValue, target: &web_sys::EventTarget) -> bool;
     #[wasm_bindgen(js_name = syncClickThrough)]
     fn sync_click_through(handle: &JsValue, capture: bool, rects: &[f32]);
     #[wasm_bindgen(js_name = syncRuneFocus)]
@@ -139,6 +141,7 @@ pub(super) enum CopyStamp {
 
 pub(super) struct Bridge {
     pub(super) handle: JsValue,
+    window: Arc<Window>,
     _panic_cleanup: super::panic_hook::CleanupGuard,
     _callback: Closure<dyn FnMut(String) -> bool>,
     _fast_callback: Closure<dyn FnMut(u8, u32, f32, f32)>,
@@ -235,6 +238,8 @@ impl Bridge {
         mode: Mode<'_>) -> Self {
         let Mode { embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus } = mode;
         let device_scale = web_math::viewport_keyboard::sanitize_device_scale(window.scale_factor() as f32);
+        let bridge_window = window.clone();
+        let cleanup_window = window.clone();
         let fast_running = running.clone();
         let fast_window = window.clone();
         let fast_callback = Closure::new(move |tag: u8, arg0: u32, x: f32, y: f32| {
@@ -291,13 +296,18 @@ impl Bridge {
         let click_through_empty = web_math::click_through::resolve_click_through_empty(click_through_empty, document);
         let preserve_host_focus = web_math::focus_policy::resolve_preserve_host_focus(preserve_host_focus, document);
         let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus, fast_callback.as_ref().unchecked_ref());
+        let focus_handle = handle.clone();
+        bridge_window.set_owned_focus_target(Some(Box::new(move |target| {
+            owns_focus_target(&focus_handle, target)
+        })));
         let cleanup_viewport = dispose_viewport.clone();
         let cleanup_handle = handle.clone();
         let _panic_cleanup = super::panic_hook::register_cleanup(move || {
+            cleanup_window.set_owned_focus_target(None);
             cleanup_viewport.call0(&JsValue::NULL).ok();
             destroy(&cleanup_handle);
         });
-        Self { handle, _panic_cleanup, _callback: callback, _fast_callback: fast_callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), wheel_line_px: None, control_click: false,
+        Self { handle, window: bridge_window, _panic_cleanup, _callback: callback, _fast_callback: fast_callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), wheel_line_px: None, control_click: false,
             mirror: Default::default(), a11y: Default::default(), copy_cache: String::new(), copy_stamp: CopyStamp::Unchecked, fit_height, document, page: None, scroll_x: Vec::new(), caret: None,
             visual_viewport: None, visual_viewport_sent: None, app_handles_keyboard_sent: false, embedded_viewport: embedded || document, viewport_kb: Default::default(),
             device_scale,
@@ -356,6 +366,7 @@ impl Drop for Bridge {
         if let Some(waiter) = self.warmup_waiter.take() {
             warmup::unregister(waiter);
         }
+        self.window.set_owned_focus_target(None);
         self.dispose_viewport.call0(&JsValue::NULL).ok();
         destroy(&self.handle);
     }
