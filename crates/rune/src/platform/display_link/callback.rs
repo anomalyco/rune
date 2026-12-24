@@ -10,12 +10,18 @@ fn coast_code(ticks_left: u8) -> u8 {
 }
 
 pub(super) struct Callback {
-    /// Even-odd sequence lock protecting `(target, fired_at)` for wait-free single-writer
-    /// CoreVideo updates and coherent single-reader consumption on the main thread.
+    /// Even-odd sequence lock protecting `(target, fired_at, tick_epoch)` for wait-free
+    /// single-writer display-link updates and coherent single-reader consumption on the main
+    /// thread.
     seq: AtomicU64,
     consumed_seq: AtomicU64,
     target: AtomicU64,
     fired_at: AtomicU64,
+    /// `epoch` observed by `on_tick` when the current snapshot began (protected by `seq`).
+    tick_epoch: AtomicU64,
+    /// Incremented by `reset()` so in-flight ticks from before a stop are discarded without
+    /// racing `on_tick` on `target`, `fired_at`, or `consumed_seq`.
+    epoch: AtomicU64,
     pub(super) period_ns: AtomicU64,
     /// `MODE_ACTIVE` (0) = active wakes; `MODE_STOPPED` (1) = link stopped/paused, ignore stray
     /// callbacks; `MODE_EXPIRED` (2) = coasting expired, stop pending; `n + 2` = coasting with
@@ -34,6 +40,8 @@ impl Callback {
             consumed_seq: AtomicU64::new(0),
             target: AtomicU64::new(0),
             fired_at: AtomicU64::new(0),
+            tick_epoch: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
             period_ns: AtomicU64::new(INITIAL_PERIOD_NS),
             coast: AtomicU8::new(MODE_STOPPED),
             wake_pending: AtomicBool::new(false),
@@ -79,6 +87,7 @@ impl Callback {
     /// unchanged quiet display tick can restore the tick if no newer tick has arrived.
     pub(super) fn take_target_seq(&self) -> (u64, u64, Option<(u64, u64)>) {
         self.wake_pending.store(false, Ordering::SeqCst);
+        let epoch = self.epoch.load(Ordering::Acquire);
         loop {
             let s1 = self.seq.load(Ordering::SeqCst);
             let prev = self.consumed_seq.load(Ordering::Relaxed);
@@ -91,10 +100,14 @@ impl Callback {
             }
             let target = self.target.load(Ordering::Relaxed);
             let fired_at = self.fired_at.load(Ordering::Relaxed);
+            let tick_epoch = self.tick_epoch.load(Ordering::Relaxed);
             std::sync::atomic::fence(Ordering::Acquire);
             let s2 = self.seq.load(Ordering::Relaxed);
             if s1 == s2 {
                 self.consumed_seq.store(s1, Ordering::Relaxed);
+                if tick_epoch != epoch {
+                    return (0, 0, None);
+                }
                 return (target, fired_at, Some((s1, prev)));
             }
         }
@@ -129,10 +142,9 @@ impl Callback {
     /// no wakes and no tick target survives across stop/detach boundaries.
     pub(super) fn reset(&self) {
         self.pause_stopped();
-        let cur = self.seq.load(Ordering::Relaxed);
-        self.consumed_seq.store(cur, Ordering::Relaxed);
-        self.target.store(0, Ordering::Relaxed);
-        self.fired_at.store(0, Ordering::Relaxed);
+        // Keep `on_tick` the sole writer of `(seq, target, fired_at, tick_epoch)` so an in-flight
+        // tick on `DisplayLinkThread` cannot tear with `reset()` or leak past a stop boundary.
+        self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Sets `wake_pending` if clear, returning `true` when the caller should wake the main thread.
@@ -151,14 +163,24 @@ impl Callback {
     /// RMWs), and preserves Dekker ordering with [`Self::take_target_seq`] so no active tick can
     /// miss waking an idle event loop.
     pub(super) fn on_tick(&self, target: u64, fired_at: u64) -> bool {
-        if self.coast.load(Ordering::Acquire) == MODE_STOPPED {
+        // Load `epoch` before checking `coast`: `reset()` stores `MODE_STOPPED` before bumping
+        // `epoch`, so any tick stamped with the new epoch observes `MODE_STOPPED` until re-armed.
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        if self.coast.load(Ordering::SeqCst) == MODE_STOPPED {
             return false;
         }
         let s = self.seq.load(Ordering::Relaxed);
-        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        self.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        // Pairs with the reader's `fence(Acquire)` so the relaxed payload stores below cannot
+        // reorder above the odd `seq` store on ARM64.
+        std::sync::atomic::fence(Ordering::Release);
         self.target.store(target, Ordering::Relaxed);
         self.fired_at.store(fired_at, Ordering::Relaxed);
+        self.tick_epoch.store(epoch, Ordering::Relaxed);
         self.seq.store(s.wrapping_add(2), Ordering::SeqCst);
+        if self.epoch.load(Ordering::SeqCst) != epoch {
+            return false;
+        }
         match self.coast.load(Ordering::SeqCst) {
             MODE_ACTIVE => self.try_arm_wake(),
             MODE_STOPPED | MODE_EXPIRED => false,

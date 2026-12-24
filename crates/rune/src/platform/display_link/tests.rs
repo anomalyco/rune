@@ -143,6 +143,35 @@ fn callback_concurrent_on_tick_and_take_target_never_tears_snapshot() {
 }
 
 #[test]
+fn callback_concurrent_reset_and_on_tick_never_tears_or_leaks() {
+    let cb = Arc::new(Callback::new(Arc::new(|| {}), 1_000_000_000.0));
+    cb.arm_active();
+    let writer_cb = Arc::clone(&cb);
+    let writer = std::thread::spawn(move || {
+        for i in 1..=20_000u64 {
+            writer_cb.on_tick(i * 1000 + 24, i * 1000);
+        }
+    });
+    let mut step = 0u64;
+    while !writer.is_finished() {
+        step += 1;
+        if step % 64 == 0 {
+            cb.reset();
+            assert_eq!(cb.take_target(), (0, 0), "no tick may survive reset");
+            cb.arm_active();
+        } else {
+            let (target, fired) = cb.take_target();
+            if target != 0 || fired != 0 {
+                assert_eq!(target, fired + 24, "reset must never tear (target, fired_at)");
+            }
+        }
+    }
+    writer.join().unwrap();
+    cb.reset();
+    assert_eq!(cb.take_target_seq(), (0, 0, None));
+}
+
+#[test]
 fn failure_and_pacing_tolerate_poisoned_last_failure_mutex() {
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

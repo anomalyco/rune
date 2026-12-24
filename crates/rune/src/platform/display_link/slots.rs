@@ -294,6 +294,7 @@ impl DisplayLink {
         let mut stopped = false;
         for effect in self.core.stop_if_expired(expired) {
             if effect == LinkEffect::StopLink {
+                self.callback.pause_stopped();
                 self.stop_backend();
                 self.wake_signal.set_hw_running(false);
                 self.callback.reset();
