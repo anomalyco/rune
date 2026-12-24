@@ -518,7 +518,12 @@ fn abort_dispose_session(
 }
 
 impl Vm {
-    pub(crate) fn new(base: Base, compiled: &Compiled, clock: f64) -> (Vm, Rc<ModuleLoader>) {
+    pub(crate) fn new(
+        base: Base,
+        compiled: &Compiled,
+        clock: f64,
+        host_clock: bool,
+    ) -> (Vm, Rc<ModuleLoader>) {
         let Base {
             session,
             id,
@@ -528,7 +533,13 @@ impl Vm {
             run_task,
             dispose_abort,
         } = base;
-        session.with_user_data_mut::<Sched, _>(|s| s.set_clock(clock));
+        session.with_user_data_mut::<Sched, _>(|s| {
+            if host_clock {
+                s.set_host_clock(clock);
+            } else {
+                s.set_clock(clock);
+            }
+        });
         let loader = ModuleLoader::new(compiled.clone(), modules);
         let vm = Vm {
             session: RefCell::new(session),
