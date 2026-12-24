@@ -236,6 +236,10 @@ impl A11yTree {
     #[inline] #[doc(hidden)] pub const fn is_full_pending(&self) -> bool { self.full }
     #[inline] #[doc(hidden)] pub fn contains_sent(&self, id: AkId) -> bool { self.sent_prints.contains_key(&id) }
     #[inline] pub(crate) fn sent_text_hash(&self, id: AkId) -> Option<u64> { self.sent_text_hashes.get(&id.0).copied() }
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline] #[doc(hidden)] pub fn sticky_nodes_for_test(&self) -> &[(usize, [f64; 2])] { &self.sticky_nodes }
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline] #[doc(hidden)] pub fn has_sticky_geom_for_test(&self, id: AkId) -> bool { self.sticky_geom.contains_key(&id.0) }
 
     #[inline]
     #[doc(hidden)] pub fn prev_walk_nodes_gen(&self) -> u64 {
