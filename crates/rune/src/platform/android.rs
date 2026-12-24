@@ -36,6 +36,10 @@ pub(crate) mod dirs;
 mod dirs_tests;
 #[cfg(target_os = "android")]
 mod document;
+#[cfg(any(target_os = "android", all(test, unix)))]
+mod document_file;
+#[cfg(all(test, unix))]
+mod document_tests;
 pub(crate) mod editor;
 #[cfg(test)]
 mod editor_tests;
