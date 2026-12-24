@@ -5740,10 +5740,18 @@ index 09ee3e9..4edbf3b 100644
          let device = create_instance_device()?;
          let dc = device.dc;
 diff --git a/src/metal/adapter.rs b/src/metal/adapter.rs
-index c9c48c3..2e20933 100644
+index c9c48c3..09bb31e 100644
 --- a/src/metal/adapter.rs
 +++ b/src/metal/adapter.rs
-@@ -18,6 +18,21 @@ use crate::metal::QueueShared;
+@@ -11,13 +11,27 @@ use wgt::{AstcBlock, AstcChannel};
+
+ use alloc::{string::ToString as _, sync::Arc, vec::Vec};
+ use core::sync::atomic;
+-use parking_lot::Mutex;
+-use std::sync::OnceLock;
++use std::sync::{Mutex, OnceLock};
+
+ use crate::metal::QueueShared;
 
  use super::{OsFeatures, TimestampQuerySupport};
 
@@ -5765,7 +5773,7 @@ index c9c48c3..2e20933 100644
  /// Check if a device's class has a given method in its method table.
  ///
  /// This mirrors the check that `objc2` performs internally (in debug builds)
-@@ -729,6 +744,7 @@ impl super::CapabilitiesQuery {
+@@ -729,6 +743,7 @@ impl super::CapabilitiesQuery {
          } else {
              MTLLanguageVersion::Version1_0
          };
@@ -5774,19 +5782,18 @@ index c9c48c3..2e20933 100644
          Self {
              msl_version,
 diff --git a/src/metal/device.rs b/src/metal/device.rs
-index d7287b9..fd9428d 100644
+index d7287b9..a993473 100644
 --- a/src/metal/device.rs
 +++ b/src/metal/device.rs
-@@ -22,7 +22,7 @@ use objc2_metal::{
+@@ -22,7 +22,6 @@ use objc2_metal::{
      MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTriangleFillMode, MTLVertexDescriptor,
      MTLVertexStepFunction,
  };
 -use parking_lot::{Condvar, Mutex, RwLock};
-+use parking_lot::{Condvar, Mutex};
 
  use super::{adapter::MAX_BUFFERS, conv, PassthroughShader, ShaderModuleSource};
  use crate::{auxil::map_naga_stage, DropCallback, DropGuard, TlasInstance};
-@@ -158,6 +158,77 @@ const fn convert_vertex_format_to_naga(format: wgt::VertexFormat) -> nt::VertexF
+@@ -158,6 +157,77 @@ const fn convert_vertex_format_to_naga(format: wgt::VertexFormat) -> nt::VertexF
      }
  }
 
@@ -5864,7 +5871,7 @@ index d7287b9..fd9428d 100644
  impl super::Device {
      fn load_shader(
          &self,
-@@ -188,24 +259,9 @@ impl super::Device {
+@@ -188,24 +258,9 @@ impl super::Device {
                      naga::proc::BoundsCheckPolicy::Unchecked
                  };
 
@@ -5892,7 +5899,7 @@ index d7287b9..fd9428d 100644
                      inline_samplers: Default::default(),
                      spirv_cross_compatibility: false,
                      fake_missing_bindings: false,
-@@ -254,40 +310,93 @@ impl super::Device {
+@@ -254,40 +309,93 @@ impl super::Device {
                      binding_array_length_map: layout.binding_array_length_map.clone(),
                  };
 
@@ -6014,17 +6021,17 @@ index d7287b9..fd9428d 100644
 
                  let ep_index = module
                      .entry_points
-@@ -2001,8 +2110,7 @@ impl crate::Device for super::Device {
+@@ -2001,8 +2109,7 @@ impl crate::Device for super::Device {
              None
          };
          Ok(super::Fence {
 -            sync: Arc::new((Mutex::new(0), Condvar::new())),
 -            pending_command_buffers: RwLock::new(Vec::new()),
-+            sync: Arc::new((Mutex::new(super::FenceState::default()), Condvar::new())),
++            sync: Arc::new(super::FenceSync::default()),
              shared_event,
          })
      }
-@@ -2012,7 +2120,7 @@ impl crate::Device for super::Device {
+@@ -2012,7 +2119,7 @@ impl crate::Device for super::Device {
      }
 
      unsafe fn get_fence_value(&self, fence: &super::Fence) -> DeviceResult<crate::FenceValue> {
@@ -6033,15 +6040,16 @@ index d7287b9..fd9428d 100644
      }
      unsafe fn wait(
          &self,
-@@ -2023,30 +2131,26 @@ impl crate::Device for super::Device {
-         let (ref mutex, ref condvar) = *fence.sync;
-         let mut lock = mutex.lock();
-
+@@ -2020,34 +2127,7 @@ impl crate::Device for super::Device {
+         wait_value: crate::FenceValue,
+         timeout: Option<core::time::Duration>,
+     ) -> DeviceResult<bool> {
+-        let (ref mutex, ref condvar) = *fence.sync;
+-        let mut lock = mutex.lock();
+-
 -        if wait_value <= *lock {
 -            return Ok(true);
-+        if lock.lost {
-+            return Err(crate::DeviceError::Lost);
-         }
+-        }
 -
 -        {
 -            let pending_command_buffers = fence.pending_command_buffers.read();
@@ -6052,35 +6060,27 @@ index d7287b9..fd9428d 100644
 -                log::error!("No active command buffers for fence value {wait_value}");
 -                return Err(crate::DeviceError::Lost);
 -            }
-+        if wait_value <= lock.completed {
-+            return Ok(true);
-         }
-
-+        let pending = |state: &mut super::FenceState| state.completed < wait_value && !state.lost;
-         if let Some(timeout) = timeout {
+-        }
+-
+-        if let Some(timeout) = timeout {
 -            let result = condvar.wait_while_for(&mut lock, |value| *value < wait_value, timeout);
 -            if result.timed_out() {
 -                return Ok(*lock >= wait_value);
-+            let result = condvar.wait_while_for(&mut lock, pending, timeout);
-+            if result.timed_out() && !lock.lost {
-+                return Ok(lock.completed >= wait_value);
-             }
-         } else {
+-            }
+-        } else {
 -            condvar.wait_while(&mut lock, |value| *value < wait_value);
-+            condvar.wait_while(&mut lock, pending);
-         }
-
-+        if lock.lost {
-+            return Err(crate::DeviceError::Lost);
-+        }
-         Ok(true)
+-        }
+-
+-        Ok(true)
++        fence.wait(wait_value, timeout)
      }
 
+     unsafe fn start_graphics_debugger_capture(&self) -> bool {
 diff --git a/src/metal/mod.rs b/src/metal/mod.rs
-index e227590..f764e30 100644
+index e227590..57f9f9c 100644
 --- a/src/metal/mod.rs
 +++ b/src/metal/mod.rs
-@@ -29,6 +29,7 @@ mod surface;
+@@ -29,12 +29,13 @@ mod surface;
  mod time;
 
  use alloc::{
@@ -6088,6 +6088,22 @@ index e227590..f764e30 100644
      string::{String, ToString as _},
      sync::Arc,
      vec::Vec,
+ };
+ use core::{fmt, iter, ops, ptr::NonNull, sync::atomic};
+-use std::sync::OnceLock;
++use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+
+ use bitflags::bitflags;
+ use hashbrown::HashMap;
+@@ -56,7 +57,7 @@ use objc2_metal::{
+     MTLTriangleFillMode, MTLWinding,
+ };
+ use objc2_quartz_core::CAMetalLayer;
+-use parking_lot::{Condvar, Mutex, RwLock};
++use parking_lot::RwLock;
+
+ #[derive(Clone, Debug)]
+ pub struct Api;
 @@ -397,6 +398,10 @@ struct AdapterShared {
      device: Retained<ProtocolObject<dyn MTLDevice>>,
      disabilities: PrivateDisabilities,
@@ -6135,7 +6151,61 @@ index e227590..f764e30 100644
      fn expose(
          device: Retained<ProtocolObject<dyn MTLDevice>>,
          instance_flags: wgt::InstanceFlags,
-@@ -684,6 +708,21 @@ impl crate::Queue for Queue {
+@@ -555,14 +579,14 @@ impl Queue {
+     /// submit yourself, or another thread's submit may drain your
+     /// pending waits.
+     pub fn add_wait_event(&self, event: Retained<ProtocolObject<dyn MTLSharedEvent>>, value: u64) {
+-        self.shared.pending_waits.lock().push((event, value));
++        lock_unpoisoned(&self.shared.pending_waits).push((event, value));
+     }
+
+     /// Remove `event` from the pending wait list if it is still present.
+     /// Returns `true` if it was found and removed.
+     pub fn remove_wait_event(&self, event: &ProtocolObject<dyn MTLSharedEvent>) -> bool {
+         let target: *const ProtocolObject<dyn MTLSharedEvent> = event;
+-        let mut waits = self.shared.pending_waits.lock();
++        let mut waits = lock_unpoisoned(&self.shared.pending_waits);
+         let before = waits.len();
+         waits.retain(|(e, _)| Retained::as_ptr(e) != target);
+         waits.len() != before
+@@ -580,20 +604,25 @@ impl Queue {
+         event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+         value: u64,
+     ) {
+-        self.shared.pending_signals.lock().push((event, value));
++        lock_unpoisoned(&self.shared.pending_signals).push((event, value));
+     }
+
+     /// Remove `event` from the pending signal list if it is still present.
+     /// Returns `true` if it was found and removed.
+     pub fn remove_signal_event(&self, event: &ProtocolObject<dyn MTLSharedEvent>) -> bool {
+         let target: *const ProtocolObject<dyn MTLSharedEvent> = event;
+-        let mut signals = self.shared.pending_signals.lock();
++        let mut signals = lock_unpoisoned(&self.shared.pending_signals);
+         let before = signals.len();
+         signals.retain(|(e, _)| Retained::as_ptr(e) != target);
+         signals.len() != before
+     }
+ }
+
++#[inline]
++fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
++    mutex.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
+ type PendingEvents = Mutex<Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>>;
+
+ /// Internal relay used by [`Queue::enable_strict_event_sync`] to chain
+@@ -641,7 +670,7 @@ pub struct Device {
+
+ #[derive(Debug)]
+ pub struct Surface {
+-    render_layer: Mutex<Retained<CAMetalLayer>>,
++    render_layer: parking_lot::Mutex<Retained<CAMetalLayer>>,
+     swapchain_format: RwLock<Option<wgt::TextureFormat>>,
+     extent: RwLock<wgt::Extent3d>,
+ }
+@@ -684,6 +713,19 @@ impl crate::Queue for Queue {
          _surface_textures: &[&SurfaceTexture],
          (signal_fence, signal_value): (&Fence, crate::FenceValue),
      ) -> Result<(), crate::DeviceError> {
@@ -6144,45 +6214,66 @@ index e227590..f764e30 100644
 +        // Once registered, a failure to create a command buffer loses the
 +        // fence, as the submission can never complete.
 +        let fence_lost = || {
-+            signal_fence.sync.0.lock().lost = true;
-+            signal_fence.sync.1.notify_all();
++            signal_fence.sync.mark_lost();
 +            crate::DeviceError::Lost
 +        };
 +        signal_fence
 +            .sync
-+            .0
 +            .lock()
 +            .in_flight
 +            .push_back((signal_value, command_buffers.len().max(1)));
          autoreleasepool(|_| {
              // Drain caller-staged waits onto a dedicated command buffer
              // committed before the user CBs.
-@@ -719,8 +758,10 @@ impl crate::Queue for Queue {
+@@ -710,37 +752,37 @@ impl crate::Queue for Queue {
+             // pending waits - keeps the common-case submit overhead-free.
+             {
+                 let relay = self.shared.relay.get();
+-                let mut waits = self.shared.pending_waits.lock();
++                let mut waits = lock_unpoisoned(&self.shared.pending_waits);
+                 if relay.is_some() || !waits.is_empty() {
+-                    let _commit_guard = relay.map(|r| r.commit_lock.lock());
++                    let _commit_guard = relay.map(|r| lock_unpoisoned(&r.commit_lock));
+                     // We do not bother adjusting `command_buffer_created_not_submitted`
+                     // because we immediately commit this buffer.
+                     let wait_cb = self
                          .shared
                          .raw
                          .commandBufferWithUnretainedReferences()
 -                        .ok_or(crate::DeviceError::Lost)?;
 +                        .ok_or_else(fence_lost)?;
                      wait_cb.setLabel(Some(ns_string!("(wgpu internal) Wait")));
-+                    signal_fence.sync.0.lock().add_command_buffer(signal_value);
-+                    signal_fence.attach_completed_handler(&wait_cb, signal_value);
++                    let mut kept_waits =
++                        Vec::with_capacity(waits.len() + usize::from(relay.is_some()));
                      for (event, value) in waits.drain(..) {
                          wait_cb.encodeWaitForEvent_value(event.as_ref(), value);
++                        kept_waits.push(event);
                      }
-@@ -735,12 +776,6 @@ impl crate::Queue for Queue {
+                     if let Some(relay) = relay {
+                         let release = relay
+                             .next_release_value
+                             .fetch_add(1, atomic::Ordering::AcqRel);
+                         wait_cb.encodeSignalEvent_value(relay.event.as_ref(), release);
++                        kept_waits.push(relay.event.clone());
+                     }
++                    signal_fence.sync.lock().add_command_buffer(signal_value);
++                    signal_fence.attach_completed_handler(&wait_cb, signal_value, kept_waits);
+                     wait_cb.commit();
+                 }
              }
 
-             let extra_command_buffer = {
+-            let extra_command_buffer = {
 -                let fence_sync = Arc::clone(&signal_fence.sync);
 -                let block = block2::RcBlock::new(move |_cmd_buf| {
 -                    *fence_sync.0.lock() = signal_value;
 -                    fence_sync.1.notify_all();
 -                });
 -
++            let (extra_command_buffer, mut kept_signals) = {
                  let raw = match command_buffers.last() {
                      Some(&cmd_buf) => cmd_buf.raw.clone(),
                      None => {
-@@ -749,17 +784,10 @@ impl crate::Queue for Queue {
+@@ -749,17 +791,10 @@ impl crate::Queue for Queue {
                          self.shared
                              .raw
                              .commandBufferWithUnretainedReferences()
@@ -6201,23 +6292,55 @@ index e227590..f764e30 100644
 
                  if let Some(shared_event) = &signal_fence.shared_event {
                      raw.encodeSignalEvent_value(shared_event.as_ref(), signal_value);
-@@ -782,6 +810,7 @@ impl crate::Queue for Queue {
+@@ -767,21 +802,33 @@ impl crate::Queue for Queue {
+
+                 // Drain caller-staged signals after our own signal so each
+                 // additional event value publishes once the submit completes.
+-                {
+-                    let mut signals = self.shared.pending_signals.lock();
++                // Retain the drained handles in the completion block because
++                // command buffers use unretained references.
++                let kept_signals = {
++                    let mut signals = lock_unpoisoned(&self.shared.pending_signals);
++                    let mut kept = Vec::with_capacity(signals.len());
+                     for (event, value) in signals.drain(..) {
+                         raw.encodeSignalEvent_value(event.as_ref(), value);
++                        kept.push(event);
+                     }
+-                }
++                    kept
++                };
+
+                 // only return an extra one if it's extra
+-                match command_buffers.last() {
++                let extra = match command_buffers.last() {
+                     Some(_) => None,
+                     None => Some(raw),
+-                }
++                };
++                (extra, kept_signals)
              };
 
-             for cmd_buffer in command_buffers {
-+                signal_fence.attach_completed_handler(&cmd_buffer.raw, signal_value);
+-            for cmd_buffer in command_buffers {
++            for (i, cmd_buffer) in command_buffers.iter().enumerate() {
++                let kept = if i + 1 == command_buffers.len() {
++                    core::mem::take(&mut kept_signals)
++                } else {
++                    Vec::new()
++                };
++                signal_fence.attach_completed_handler(&cmd_buffer.raw, signal_value, kept);
                  cmd_buffer.raw.commit();
                  // One command buffer per `end_encoding` call moves from the
                  // "created but not yet submitted" bucket into the submitted
-@@ -794,6 +823,7 @@ impl crate::Queue for Queue {
+@@ -794,6 +841,7 @@ impl crate::Queue for Queue {
              }
 
              if let Some(raw) = extra_command_buffer {
-+                signal_fence.attach_completed_handler(&raw, signal_value);
++                signal_fence.attach_completed_handler(&raw, signal_value, kept_signals);
                  raw.commit();
              }
              Ok(())
-@@ -1250,18 +1280,57 @@ impl crate::DynQuerySet for QuerySet {}
+@@ -1250,18 +1298,113 @@ impl crate::DynQuerySet for QuerySet {}
  unsafe impl Send for QuerySet {}
  unsafe impl Sync for QuerySet {}
 
@@ -6231,6 +6354,8 @@ index e227590..f764e30 100644
 +    in_flight: VecDeque<(crate::FenceValue, usize)>,
 +    /// Some command buffer ended with an error.
 +    lost: bool,
++    /// Threads currently sleeping in [`Fence::wait`].
++    waiters: usize,
 +}
 +
 +impl FenceState {
@@ -6249,12 +6374,66 @@ index e227590..f764e30 100644
 +    }
 +}
 +
++#[derive(Debug, Default)]
++struct FenceSync {
++    state: Mutex<FenceState>,
++    condvar: Condvar,
++    /// Lock-free mirror of `FenceState::completed`, published only while `!lost`
++    /// so a failed submission never reads as finished (and `u64::MAX` stays valid).
++    completed: atomic::AtomicU64,
++    /// Lock-free mirror of `FenceState::lost` (monotonic `false -> true`).
++    lost: atomic::AtomicBool,
++}
++
++impl FenceSync {
++    #[inline]
++    fn lock(&self) -> MutexGuard<'_, FenceState> {
++        lock_unpoisoned(&self.state)
++    }
++
++    fn mark_lost(&self) {
++        let mut state = self.lock();
++        if state.lost {
++            return;
++        }
++        state.lost = true;
++        self.lost.store(true, atomic::Ordering::Release);
++        let notify = state.waiters > 0;
++        drop(state);
++        if notify {
++            self.condvar.notify_all();
++        }
++    }
++
++    fn complete(&self, value: crate::FenceValue, failed: bool) {
++        let mut state = self.lock();
++        let prev_completed = state.completed;
++        let was_lost = state.lost;
++        state.lost |= failed;
++        state.finish_command_buffer(value);
++        let advanced = state.completed > prev_completed;
++        let newly_lost = state.lost && !was_lost;
++        if newly_lost {
++            self.lost.store(true, atomic::Ordering::Release);
++        }
++        if advanced && !state.lost {
++            self.completed
++                .store(state.completed, atomic::Ordering::Release);
++        }
++        let notify = state.waiters > 0 && (advanced || newly_lost);
++        drop(state);
++        if notify {
++            self.condvar.notify_all();
++        }
++    }
++}
++
  #[derive(Debug)]
  pub struct Fence {
 -    sync: Arc<(Mutex<crate::FenceValue>, Condvar)>,
 -    /// The pending fence values have to be ascending.
 -    pending_command_buffers: RwLock<Vec<PendingCommandBuffer>>,
-+    sync: Arc<(Mutex<FenceState>, Condvar)>,
++    sync: Arc<FenceSync>,
      shared_event: Option<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
  }
 
@@ -6282,7 +6461,7 @@ index e227590..f764e30 100644
 
  impl crate::DynFence for Fence {}
 
-@@ -1269,25 +1338,34 @@ unsafe impl Send for Fence {}
+@@ -1269,25 +1412,88 @@ unsafe impl Send for Fence {}
  unsafe impl Sync for Fence {}
 
  impl Fence {
@@ -6297,11 +6476,13 @@ index e227590..f764e30 100644
 -                _ => {}
 -            }
 +    fn get_latest(&self) -> Result<crate::FenceValue, crate::DeviceError> {
-+        let state = self.sync.0.lock();
-+        if state.lost {
++        // Load `completed` before `lost`; `completed` is never advanced once `lost`
++        // is set, so a failed submission can never be observed as finished.
++        let completed = self.sync.completed.load(atomic::Ordering::Acquire);
++        if self.sync.lost.load(atomic::Ordering::Acquire) {
 +            Err(crate::DeviceError::Lost)
 +        } else {
-+            Ok(state.completed)
++            Ok(completed)
          }
 -        max_value
      }
@@ -6311,29 +6492,81 @@ index e227590..f764e30 100644
 -        self.pending_command_buffers
 -            .write()
 -            .retain(|&(value, _)| value > latest);
++    fn wait(
++        &self,
++        wait_value: crate::FenceValue,
++        timeout: Option<core::time::Duration>,
++    ) -> Result<bool, crate::DeviceError> {
++        if self.get_latest()? >= wait_value {
++            return Ok(true);
++        }
++
++        let mut lock = self.sync.lock();
++        if lock.lost {
++            return Err(crate::DeviceError::Lost);
++        }
++        if wait_value <= lock.completed {
++            return Ok(true);
++        }
++        if !lock.in_flight.iter().any(|&(value, _)| value >= wait_value) {
++            log::error!("No active command buffers for fence value {wait_value}");
++            return Err(crate::DeviceError::Lost);
++        }
++        if timeout == Some(core::time::Duration::ZERO) {
++            return Ok(false);
++        }
++
++        lock.waiters += 1;
++        let pending = |state: &mut FenceState| state.completed < wait_value && !state.lost;
++        let timed_out = if let Some(timeout) = timeout {
++            let (guard, result) = self
++                .sync
++                .condvar
++                .wait_timeout_while(lock, timeout, pending)
++                .unwrap_or_else(PoisonError::into_inner);
++            lock = guard;
++            result.timed_out()
++        } else {
++            lock = self
++                .sync
++                .condvar
++                .wait_while(lock, pending)
++                .unwrap_or_else(PoisonError::into_inner);
++            false
++        };
++        lock.waiters -= 1;
++
++        if lock.lost {
++            return Err(crate::DeviceError::Lost);
++        }
++        if timed_out {
++            return Ok(lock.completed >= wait_value);
++        }
++        Ok(true)
++    }
++
 +    /// Makes `cmd_buf` count towards the completion of submission `value`,
-+    /// which must be in flight.
++    /// which must be in flight, and retains `retained_events` until Metal
++    /// finishes the command buffer and releases the handler block.
 +    fn attach_completed_handler(
 +        &self,
 +        cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
 +        value: crate::FenceValue,
++        retained_events: Vec<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
 +    ) {
 +        let sync = Arc::clone(&self.sync);
 +        let block = block2::RcBlock::new(
 +            move |cmd_buf: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
++                let _ = &retained_events;
 +                let failed = command_buffer_failed(unsafe { cmd_buf.as_ref() });
-+                let mut state = sync.0.lock();
-+                state.lost |= failed;
-+                state.finish_command_buffer(value);
-+                drop(state);
-+                sync.1.notify_all();
++                sync.complete(value, failed);
 +            },
 +        );
 +        unsafe { cmd_buf.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
      }
 
      pub fn raw_shared_event(&self) -> Option<&ProtocolObject<dyn MTLSharedEvent>> {
-@@ -1408,3 +1486,133 @@ pub enum OsType {
+@@ -1408,3 +1614,157 @@ pub enum OsType {
      Tvos,
      VisionOs,
  }
@@ -6343,25 +6576,34 @@ index e227590..f764e30 100644
 +    use super::*;
 +
 +    fn fence() -> Fence {
-+        Fence { sync: Arc::new((Mutex::new(FenceState::default()), Condvar::new())), shared_event: None }
++        Fence {
++            sync: Arc::new(FenceSync::default()),
++            shared_event: None,
++        }
 +    }
 +
 +    /// What a command buffer's completion handler does (`Fence::attach_completed_handler`).
 +    fn finish(fence: &Fence, value: crate::FenceValue, failed: bool) {
-+        let mut state = fence.sync.0.lock();
-+        state.lost |= failed;
-+        state.finish_command_buffer(value);
++        fence.sync.complete(value, failed);
 +    }
 +
 +    #[test]
 +    fn a_submission_finishes_with_its_last_command_buffer_in_any_order() {
 +        let f = fence();
-+        f.sync.0.lock().in_flight.push_back((1, 2));
-+        f.sync.0.lock().in_flight.push_back((2, 1));
++        f.sync.lock().in_flight.push_back((1, 2));
++        f.sync.lock().in_flight.push_back((2, 1));
 +        finish(&f, 2, false);
-+        assert_eq!(f.get_latest().unwrap(), 0, "a later submission doesn't finish an earlier one");
++        assert_eq!(
++            f.get_latest().unwrap(),
++            0,
++            "a later submission doesn't finish an earlier one"
++        );
 +        finish(&f, 1, false);
-+        assert_eq!(f.get_latest().unwrap(), 0, "one of its two command buffers is still running");
++        assert_eq!(
++            f.get_latest().unwrap(),
++            0,
++            "one of its two command buffers is still running"
++        );
 +        finish(&f, 1, false);
 +        assert_eq!(f.get_latest().unwrap(), 2);
 +    }
@@ -6369,14 +6611,29 @@ index e227590..f764e30 100644
 +    #[test]
 +    fn a_failed_submission_never_reads_as_finished() {
 +        let f = fence();
-+        f.sync.0.lock().in_flight.push_back((1, 2));
++        f.sync.lock().in_flight.push_back((1, 2));
 +        // The last command buffer completes first; the earlier one fails after.
 +        finish(&f, 1, false);
 +        assert_eq!(f.get_latest().unwrap(), 0);
 +        finish(&f, 1, true);
 +        // The loss and the fence's advance are one change: no read sees the value without it.
 +        assert!(f.get_latest().is_err());
-+        assert_eq!(f.sync.0.lock().completed, 1);
++        assert_eq!(f.sync.lock().completed, 1);
++    }
++
++    #[test]
++    fn wait_rejects_unmatched_value_and_supports_u64_max() {
++        let f = fence();
++        assert!(matches!(f.wait(1, None), Err(crate::DeviceError::Lost)));
++        f.sync.lock().in_flight.push_back((u64::MAX, 1));
++        assert!(!f.wait(u64::MAX, Some(core::time::Duration::ZERO)).unwrap());
++        assert!(!f
++            .wait(u64::MAX, Some(core::time::Duration::from_millis(1)))
++            .unwrap());
++        assert_eq!(f.sync.lock().waiters, 0);
++        finish(&f, u64::MAX, false);
++        assert_eq!(f.get_latest().unwrap(), u64::MAX);
++        assert!(f.wait(u64::MAX, None).unwrap());
 +    }
 +}
 +

@@ -22,7 +22,6 @@ use objc2_metal::{
     MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTriangleFillMode, MTLVertexDescriptor,
     MTLVertexStepFunction,
 };
-use parking_lot::{Condvar, Mutex};
 
 use super::{adapter::MAX_BUFFERS, conv, PassthroughShader, ShaderModuleSource};
 use crate::{auxil::map_naga_stage, DropCallback, DropGuard, TlasInstance};
@@ -2110,7 +2109,7 @@ impl crate::Device for super::Device {
             None
         };
         Ok(super::Fence {
-            sync: Arc::new((Mutex::new(super::FenceState::default()), Condvar::new())),
+            sync: Arc::new(super::FenceSync::default()),
             shared_event,
         })
     }
@@ -2128,30 +2127,7 @@ impl crate::Device for super::Device {
         wait_value: crate::FenceValue,
         timeout: Option<core::time::Duration>,
     ) -> DeviceResult<bool> {
-        let (ref mutex, ref condvar) = *fence.sync;
-        let mut lock = mutex.lock();
-
-        if lock.lost {
-            return Err(crate::DeviceError::Lost);
-        }
-        if wait_value <= lock.completed {
-            return Ok(true);
-        }
-
-        let pending = |state: &mut super::FenceState| state.completed < wait_value && !state.lost;
-        if let Some(timeout) = timeout {
-            let result = condvar.wait_while_for(&mut lock, pending, timeout);
-            if result.timed_out() && !lock.lost {
-                return Ok(lock.completed >= wait_value);
-            }
-        } else {
-            condvar.wait_while(&mut lock, pending);
-        }
-
-        if lock.lost {
-            return Err(crate::DeviceError::Lost);
-        }
-        Ok(true)
+        fence.wait(wait_value, timeout)
     }
 
     unsafe fn start_graphics_debugger_capture(&self) -> bool {
