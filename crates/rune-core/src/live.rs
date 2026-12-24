@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, Weak};
 mod handles;
 mod source;
 pub use handles::{LiveRev, LiveShape};
-pub use source::{Source, Subscription, Wake};
+pub use source::{Source, Subscription, Wake, WakeSuppressGuard};
 
 /// A linear, render-time track. Keep it in app state and bind it like a `Live` value.
 /// Starts on first attachment to each runtime; rebuilds and remounts retain elapsed time.

@@ -49,6 +49,65 @@ fn subscriptions_coalesce_and_respect_visibility_and_lifetime() {
 }
 
 #[test]
+fn suppress_skips_consumed_wakes_and_flushes_unconsumed_on_drop_or_unwind() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let c = count.clone();
+    let wake = Wake::new(Arc::new(move || {
+        c.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    // Consumed before guard drops -> zero external wakes.
+    {
+        let _guard = wake.suppress();
+        wake.notify();
+        assert!(wake.visible_pending());
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(wake.take_visible());
+        assert!(!wake.visible_pending());
+        // Still suppressed after `take_visible`.
+        wake.notify();
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(wake.take_visible());
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    // Unconsumed (including nested guard) -> single wake when outermost guard drops.
+    {
+        let _outer = wake.suppress();
+        {
+            let _inner = wake.suppress();
+            wake.notify();
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert!(wake.take_visible());
+
+    // Hidden while suppressed -> no wake on drop; wakes once on show.
+    wake.visible(false);
+    {
+        let _guard = wake.suppress();
+        wake.notify();
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    wake.visible(true);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    assert!(wake.take_visible());
+
+    // Unwind restores suppression and flushes a pending wake.
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = wake.suppress();
+        wake.notify();
+        panic!("expected unwind");
+    }));
+    assert!(res.is_err());
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert!(wake.take_visible());
+    wake.notify();
+    assert_eq!(count.load(Ordering::SeqCst), 4);
+}
+
+#[test]
 fn lock_free_policy_allows_wasm_fallback_and_requires_native_lock_free() {
     assert!(supports_live_atomics(true, false));
     assert!(supports_live_atomics(true, true));

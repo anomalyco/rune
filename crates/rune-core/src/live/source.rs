@@ -19,6 +19,7 @@ pub struct Wake {
 impl Wake {
     pub(super) const PENDING: u8 = 1;
     pub(super) const HIDDEN: u8 = 2;
+    pub(super) const SUPPRESSED: u8 = 4;
 
     pub fn new(callback: Waker) -> Arc<Self> {
         Arc::new(Self {
@@ -71,26 +72,67 @@ impl Wake {
         // visible by the time it looked, so a publisher that began while hidden woke the host
         // after a show had already delivered that wake. Only a publisher that found an idle,
         // visible window, and is still visible, wakes; a hidden one leaves it to the show.
-        if old == 0 && self.flags.load(Ordering::Acquire) & Self::HIDDEN == 0 {
+        if old == 0 && self.flags.load(Ordering::Acquire) & (Self::HIDDEN | Self::SUPPRESSED) == 0 {
             (self.callback)();
+        }
+    }
+
+    /// Defers the external wake callback until the returned guard drops while still recording
+    /// `PENDING`. If `PENDING` is consumed via [`Self::take_visible`] before the guard drops, no
+    /// external wake is sent; if `PENDING` remains set on a visible window when the outermost
+    /// guard drops (including on early return or unwind), the callback fires once.
+    #[inline]
+    pub fn suppress(self: &Arc<Self>) -> WakeSuppressGuard {
+        let prev = self.flags.fetch_or(Self::SUPPRESSED, Ordering::AcqRel);
+        WakeSuppressGuard {
+            wake: Arc::clone(self),
+            owned: prev & Self::SUPPRESSED == 0,
         }
     }
 
     // Only the host changes visibility, and it checks visibility before taking a wake.
     #[inline]
     pub fn take_visible(&self) -> bool {
-        self.flags.swap(0, Ordering::AcqRel) != 0
+        self.flags.fetch_and(!Self::PENDING, Ordering::AcqRel) & Self::PENDING != 0
     }
 
     #[inline]
     pub fn visible_pending(&self) -> bool {
-        self.flags.load(Ordering::Acquire) == Self::PENDING
+        self.flags.load(Ordering::Acquire) & (Self::PENDING | Self::HIDDEN) == Self::PENDING
     }
 
     #[cfg(test)]
     pub(super) fn probe(&self) -> (bool, bool) {
         let flags = self.flags.load(Ordering::Acquire);
         (flags & Self::HIDDEN == 0, flags & Self::PENDING != 0)
+    }
+}
+
+/// RAII guard returned by [`Wake::suppress`].
+#[doc(hidden)]
+#[must_use]
+pub struct WakeSuppressGuard {
+    wake: Arc<Wake>,
+    owned: bool,
+}
+
+impl Drop for WakeSuppressGuard {
+    fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
+        let old = self
+            .wake
+            .flags
+            .fetch_and(!Wake::SUPPRESSED, Ordering::AcqRel);
+        if old == (Wake::SUPPRESSED | Wake::PENDING) {
+            if std::thread::panicking() {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.wake.callback)()))
+                    .ok();
+            } else {
+                (self.wake.callback)();
+            }
+        }
     }
 }
 

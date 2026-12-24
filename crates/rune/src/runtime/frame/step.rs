@@ -22,6 +22,10 @@ impl RuntimeCore {
         let _input = crate::input::time::scope(None);
         self.commit.panic.clear_caught_in_frame();
         self.interaction_frame_begins();
+        // Defer external `WakeEvent::Live` callbacks until the pre-latch `take_live_wake` below
+        // while still setting `PENDING`, avoiding a redundant `CFRunLoopWakeUp` when poll or
+        // input publishes a live value consumed in this same frame.
+        let live_suppress = self.frame.live.waker().suppress();
         let mut live_woke = self.take_live_wake();
         // Another window may have switched the font families since this one's last frame.
         self.follow_font_families();
@@ -648,6 +652,7 @@ impl RuntimeCore {
         if !self.tree.has_pixel_aspect && !self.text.async_fallbacks_ready() {
             live_woke |= self.take_live_wake();
         }
+        drop(live_suppress);
         let live_pending = live_woke || self.live_pending();
         let live_animating = self.latch_live(live_pending);
         let live_mutated = self.frame.last_latch_mutated;
