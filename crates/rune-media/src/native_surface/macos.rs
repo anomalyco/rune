@@ -249,6 +249,9 @@ impl PixelBuffer {
     pub(crate) fn release_probe(&self) -> Option<release::ReleaseProbe> {
         self.release.as_ref().map(release::ReleaseProbe::new)
     }
+    pub(crate) fn release_guard(&self) -> Option<Arc<release::ReleaseGuard>> {
+        self.release.clone()
+    }
     fn set_color(&self, color: ColorInfo) {
         let Buffer::CoreVideo(cv) = &self.buffer else {
             return;
@@ -294,11 +297,8 @@ impl PixelBuffer {
         let b = match &self.buffer {
             Buffer::CoreVideo(b) => b,
             Buffer::IoSurface(s) => {
-                let size = [s.width(), s.height()];
-                if size.iter().any(|v| !(1..=16384).contains(v)) {
-                    return Err("invalid video dimensions".into());
-                }
-                return Ok((size.map(|v| v as u32), Format::Bgra, self.color.unwrap_or_default()));
+                let size = rgba::validate_packed_4bpp(s, "RGBA")?;
+                return Ok((size, Format::Bgra, self.color.unwrap_or_default()));
             }
         };
         let format = match CVPixelBufferGetPixelFormatType(b) {
@@ -534,7 +534,10 @@ impl PixelBuffer {
 }
 
 pub(crate) struct Importer {
-    cache: CFRetained<CVMetalTextureCache>,
+    /// Lazily created only when a frame needs CoreVideo's texture cache (not direct RGBA/BGRA
+    /// `IOSurface` imports).
+    cache: Mutex<Option<CFRetained<CVMetalTextureCache>>>,
+    io_textures: Mutex<rgba::TextureCache>,
     device: wgpu::Device,
     /// Whether `device` is Rune's native Metal backend's rather than wgpu-hal's.
     #[cfg_attr(not(feature = "metal-backend"), allow(dead_code))]
@@ -581,32 +584,23 @@ impl Drop for PlaneOwner {
 }
 impl Importer {
     pub fn new(device: &wgpu::Device) -> Result<Self, String> {
-        let mut raw = null_mut();
-        let mut create = |metal: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>| {
-            // SAFETY: `metal` is a live `MTLDevice` and `raw` is a valid out-pointer.
-            check(unsafe { CVMetalTextureCache::create(None, None, metal, None, NonNull::from(&mut raw)) }, "CVMetalTextureCacheCreate")
-        };
-        // SAFETY: only borrows the underlying `MTLDevice` to create the `CVMetalTextureCache`; no HAL state is mutated.
-        let native = if let Some(metal) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
-            create(metal.raw_device())?;
+        // SAFETY: only checks whether `device` is backed by wgpu's Metal HAL; no state is mutated.
+        let native = if unsafe { device.as_hal::<wgpu::hal::api::Metal>() }.is_some() {
             false
         } else {
             #[cfg(feature = "metal-backend")]
-            let Some(metal) = rune_gpu::metal::raw_device(device) else {
-                return Err("NativeSurface needs a Metal device".into());
-            };
-            #[cfg(not(feature = "metal-backend"))]
-            return Err("NativeSurface needs wgpu's Metal backend".into());
-            #[cfg(feature = "metal-backend")]
             {
-                create(metal)?;
+                if rune_gpu::metal::raw_device(device).is_none() {
+                    return Err("NativeSurface needs a Metal device".into());
+                }
                 true
             }
+            #[cfg(not(feature = "metal-backend"))]
+            return Err("NativeSurface needs wgpu's Metal backend".into());
         };
-        // SAFETY: `CVMetalTextureCache::create` returned 0 and transferred ownership of a retained `CVMetalTextureCache` in `raw`.
-        let cache = unsafe { CFRetained::from_raw(NonNull::new(raw).ok_or("null texture cache")?) };
         Ok(Self {
-            cache,
+            cache: Mutex::new(None),
+            io_textures: Mutex::new(rgba::TextureCache::default()),
             device: device.clone(),
             native,
             pending_wake: std::sync::atomic::AtomicBool::new(false),
@@ -614,6 +608,42 @@ impl Importer {
             #[cfg(test)]
             live_planes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
+    }
+    fn cv_cache(&self) -> Result<CFRetained<CVMetalTextureCache>, String> {
+        let mut slot = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cache) = slot.as_ref() {
+            return Ok(cache.clone());
+        }
+        let mut raw = null_mut();
+        let mut create = |metal: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>| {
+            // SAFETY: `metal` is a live `MTLDevice` and `raw` is a valid out-pointer.
+            check(
+                unsafe { CVMetalTextureCache::create(None, None, metal, None, NonNull::from(&mut raw)) },
+                "CVMetalTextureCacheCreate",
+            )
+        };
+        #[cfg(feature = "metal-backend")]
+        if self.native {
+            let metal = rune_gpu::metal::raw_device(&self.device)
+                .ok_or("NativeSurface needs a Metal device")?;
+            create(metal)?;
+        } else {
+            // SAFETY: only borrows the underlying `MTLDevice`; no HAL state is mutated.
+            let metal = unsafe { self.device.as_hal::<wgpu::hal::api::Metal>() }
+                .ok_or("NativeSurface needs a Metal device")?;
+            create(metal.raw_device())?;
+        }
+        #[cfg(not(feature = "metal-backend"))]
+        {
+            // SAFETY: only borrows the underlying `MTLDevice`; no HAL state is mutated.
+            let metal = unsafe { self.device.as_hal::<wgpu::hal::api::Metal>() }
+                .ok_or("NativeSurface needs wgpu's Metal backend")?;
+            create(metal.raw_device())?;
+        }
+        // SAFETY: `CVMetalTextureCache::create` returned 0 and transferred ownership of a retained `CVMetalTextureCache` in `raw`.
+        let cache = unsafe { CFRetained::from_raw(NonNull::new(raw).ok_or("null texture cache")?) };
+        *slot = Some(cache.clone());
+        Ok(cache)
     }
     pub fn mark_wake(&self) {
         self.pending_wake.store(true, Ordering::Release);
@@ -629,10 +659,33 @@ impl Importer {
             self.evicted.push(p);
         }
     }
-    /// Flushes retired CoreVideo textures and reports whether any evicted `PixelBuffer` release
-    /// callback is still awaiting GPU completion.
-    pub fn flush(&mut self) -> bool {
-        self.cache.flush(0);
+    pub fn note_evicted_guard(&mut self, guard: &Arc<release::ReleaseGuard>) {
+        self.evicted.push(release::ReleaseProbe::new(guard));
+    }
+    /// Removes `guard` from the immediate eviction wake list when `SurfaceRenderer` defers its
+    /// release until the replacement frame's GPU submission completes.
+    pub fn defer_evicted(&mut self, guard: &Arc<release::ReleaseGuard>) {
+        self.evicted.retain(|p| !p.matches(guard));
+    }
+    pub fn clear(&mut self) {
+        self.io_textures.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    pub fn trim_unused(&mut self, has_live_pixel_buffers: bool) {
+        let io = self.io_textures.get_mut().unwrap_or_else(|e| e.into_inner());
+        if !has_live_pixel_buffers {
+            io.clear();
+        } else if !io.is_empty() {
+            io.prune(rune_core::time::now());
+        }
+    }
+    /// Flushes retired CoreVideo textures (only if the cache was created), prunes stale cached
+    /// `IOSurface` textures, and reports whether any evicted `PixelBuffer` release callback is
+    /// still awaiting GPU completion.
+    pub fn flush(&mut self, has_live_pixel_buffers: bool) -> bool {
+        if let Some(cache) = self.cache.get_mut().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            cache.flush(0);
+        }
+        self.trim_unused(has_live_pixel_buffers);
         self.evicted.drain(..).any(|p| p.is_pending())
     }
     pub fn import(
@@ -657,10 +710,31 @@ impl Importer {
         let cv = match &buffer.buffer {
             Buffer::CoreVideo(cv) => cv,
             Buffer::IoSurface(s) => {
-                let texture = self.import_rgba(buffer, s, size)?;
+                let texture = self.import_io_surface(
+                    buffer,
+                    s,
+                    size,
+                    MTLPixelFormat::RGBA8Unorm,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                )?;
                 return Ok(fence::ImportStep::Ready([texture.clone(), texture]));
             }
         };
+        if format == Format::Bgra
+            && let Some(s) = CVPixelBufferGetIOSurface(Some(cv))
+            && s.pixel_format() == kCVPixelFormatType_32BGRA
+            && rgba::validate_packed_4bpp(&s, "BGRA").is_ok_and(|sz| sz == size)
+            && let Ok(texture) = self.import_io_surface(
+                buffer,
+                &s,
+                size,
+                MTLPixelFormat::BGRA8Unorm,
+                wgpu::TextureFormat::Bgra8Unorm,
+            )
+        {
+            return Ok(fence::ImportStep::Ready([texture.clone(), texture]));
+        }
+        let cv_cache = self.cv_cache()?;
         let plane = |index: usize, width: u32, height: u32, metal_format, format| -> Result<wgpu::Texture, String> {
             let mut raw = null_mut();
             check(
@@ -668,7 +742,7 @@ impl Importer {
                 unsafe {
                     CVMetalTextureCache::create_texture_from_image(
                         None,
-                        &self.cache,
+                        &cv_cache,
                         cv,
                         None,
                         metal_format,
@@ -685,7 +759,7 @@ impl Importer {
             let texture = CVMetalTextureGetTexture(&cv).ok_or("null MTLTexture")?;
             let owner = PlaneOwner {
                 texture: Some(cv),
-                cache: buffer.has_release().then(|| self.cache.clone()),
+                cache: buffer.has_release().then(|| cv_cache.clone()),
                 _buffer: buffer.clone(),
                 #[cfg(test)]
                 live_planes: self.live_planes.clone(),

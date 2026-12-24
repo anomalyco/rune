@@ -384,6 +384,21 @@ impl SurfaceRenderer {
                         }
                     }
                 }
+                #[cfg(target_os = "macos")]
+                if !Arc::ptr_eq(&p.imported, &imported) {
+                    if p.surface.key() == key
+                        && *p.submitted.get_mut()
+                        && let Source::PixelBuffer(b) = &p.imported.frame.source
+                        && let Some(guard) = b.release_guard()
+                    {
+                        self.importer.defer_evicted(&guard);
+                        p.superseded
+                            .get_mut()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(guard);
+                    }
+                    *p.submitted.get_mut() = false;
+                }
                 p.imported = imported;
                 p.before = d.before_instance;
                 p.surface = d.surface.clone();
@@ -399,6 +414,10 @@ impl SurfaceRenderer {
                     drawn: std::sync::atomic::AtomicBool::new(false),
                     #[cfg(target_os = "macos")]
                     wait_encoded: std::sync::atomic::AtomicBool::new(false),
+                    #[cfg(target_os = "macos")]
+                    submitted: std::sync::atomic::AtomicBool::new(false),
+                    #[cfg(target_os = "macos")]
+                    superseded: std::sync::Mutex::new(Vec::new()),
                     before: d.before_instance,
                     bind,
                     uniform,
@@ -414,7 +433,11 @@ impl SurfaceRenderer {
                     isolated: std::sync::atomic::AtomicBool::new(false),
                 };
                 if count < self.draws.len() {
-                    self.draws[count] = p;
+                    let old = std::mem::replace(&mut self.draws[count], p);
+                    #[cfg(target_os = "macos")]
+                    release_superseded(&mut self.importer, old);
+                    #[cfg(not(target_os = "macos"))]
+                    drop(old);
                 } else {
                     self.draws.push(p);
                 }
@@ -440,6 +463,11 @@ impl SurfaceRenderer {
             ));
             count += 1;
         }
+        #[cfg(target_os = "macos")]
+        for old in self.draws.drain(count..) {
+            release_superseded(&mut self.importer, old);
+        }
+        #[cfg(not(target_os = "macos"))]
         self.draws.truncate(count);
         #[cfg(not(target_arch = "wasm32"))]
         for (key, err) in self
@@ -655,6 +683,16 @@ impl SurfaceRenderer {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn release_superseded(importer: &mut super::SurfaceImporter, mut old: Prepared) {
+    let guards = std::mem::take(old.superseded.get_mut().unwrap_or_else(|e| e.into_inner()));
+    for guard in &guards {
+        importer.note_evicted_guard(guard);
+    }
+    drop(guards);
+    drop(old);
+}
+
 fn bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -662,9 +700,8 @@ fn bind_group(
     uniform: &wgpu::Buffer,
     textures: &[wgpu::Texture; 2],
 ) -> wgpu::BindGroup {
-    let views = textures
-        .each_ref()
-        .map(|t| t.create_view(&Default::default()));
+    let view0 = textures[0].create_view(&Default::default());
+    let view1 = (textures[0] != textures[1]).then(|| textures[1].create_view(&Default::default()));
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("video frame"),
         layout,
@@ -675,11 +712,11 @@ fn bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(&views[0]),
+                resource: wgpu::BindingResource::TextureView(&view0),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: wgpu::BindingResource::TextureView(&views[1]),
+                resource: wgpu::BindingResource::TextureView(view1.as_ref().unwrap_or(&view0)),
             },
             wgpu::BindGroupEntry {
                 binding: 3,

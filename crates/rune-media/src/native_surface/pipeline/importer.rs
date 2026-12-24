@@ -135,6 +135,7 @@ impl SurfaceImporter {
         if let Some(m) = &mut self.macos {
             for e in self.cache.values() { m.note_evicted(&e.imported.frame.source); }
             m.take_wake();
+            m.clear();
         }
         #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test)))]
         self.deferred.clear();
@@ -439,6 +440,25 @@ impl SurfaceImporter {
         self.macos.as_ref().is_some_and(macos::Importer::take_wake)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn has_live_pixel_buffers(&self) -> bool {
+        self.cache.values().any(|e| matches!(e.imported.frame.source, Source::PixelBuffer(_)))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn defer_evicted(&mut self, guard: &Arc<crate::native_surface::release::ReleaseGuard>) {
+        if let Some(m) = &mut self.macos {
+            m.defer_evicted(guard);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn note_evicted_guard(&mut self, guard: &Arc<crate::native_surface::release::ReleaseGuard>) {
+        if let Some(m) = &mut self.macos {
+            m.note_evicted_guard(guard);
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn submit_in_flight(
         &self,
@@ -550,7 +570,10 @@ impl SurfaceImporter {
     #[cfg(not(target_arch = "wasm32"))]
     fn flush_platform(&mut self) -> bool {
         #[cfg(target_os = "macos")]
-        { self.macos.as_mut().is_some_and(macos::Importer::flush) }
+        {
+            let has_live = self.has_live_pixel_buffers();
+            self.macos.as_mut().is_some_and(|m| m.flush(has_live))
+        }
         #[cfg(target_os = "windows")]
         { self.windows.as_mut().is_some_and(windows::Importer::take_needs_poll) }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]

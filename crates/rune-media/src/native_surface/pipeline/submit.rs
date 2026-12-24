@@ -82,12 +82,39 @@ impl SurfaceRenderer {
                 )
             })
             .collect();
+        #[cfg(target_os = "macos")]
+        let superseded: Vec<Arc<release::ReleaseGuard>> = {
+            let mut out = Vec::new();
+            for p in &self.draws {
+                if p.drawn.load(std::sync::atomic::Ordering::Relaxed) {
+                    p.submitted
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    let mut held = p.superseded.lock().unwrap_or_else(|e| e.into_inner());
+                    if !held.is_empty() {
+                        out.append(&mut held);
+                    }
+                }
+            }
+            out
+        };
+        #[cfg(target_os = "macos")]
+        let has_superseded = !superseded.is_empty();
+        #[cfg(not(target_os = "macos"))]
+        let has_superseded = false;
         if frames.is_empty() {
             self.queries_used
                 .store(false, std::sync::atomic::Ordering::Relaxed);
-            return self
-                .importer
-                .submit_in_flight(queue, encoder, direct, Some(&self.completion));
+            #[cfg(target_os = "macos")]
+            if has_superseded {
+                encoder.on_submitted_work_done(move || drop(superseded));
+            }
+            let index =
+                self.importer
+                    .submit_in_flight(queue, encoder, direct, Some(&self.completion));
+            if has_superseded {
+                self.completion.wake_for_device(&self.device);
+            }
+            return index;
         }
         #[cfg(target_os = "macos")]
         let had_pending_wake = self.importer.take_pending_wake();
@@ -163,6 +190,8 @@ impl SurfaceRenderer {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 drop(direct_sems);
                 drop(direct);
+                #[cfg(target_os = "macos")]
+                drop(superseded);
                 let timings: Vec<_> = frames.into_iter().map(|(s, _imported, t)| (s, t)).collect();
                 // The renderer is gone (its device lost and replaced, or the app closing): nothing
                 // resolves the times.
@@ -243,12 +272,19 @@ impl SurfaceRenderer {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 drop(direct_sems);
                 drop(direct);
+                #[cfg(target_os = "macos")]
+                drop(superseded);
                 let timings: Vec<_> = frames.into_iter().map(|(s, _imported, t)| (s, t)).collect();
                 for (s, mut t) in timings {
                     t.completed_at = Some(rune_core::time::now());
                     s.report(t);
                 }
             });
+        } else {
+            #[cfg(target_os = "macos")]
+            if has_superseded {
+                encoder.on_submitted_work_done(move || drop(superseded));
+            }
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let index = super::imported::submit_with_direct_barriers(queue, encoder, direct_barriers);
@@ -260,7 +296,7 @@ impl SurfaceRenderer {
             windows::release_decoded(queue, &planes, value);
         }
         self.importer.advance_gen();
-        if needs_callback || had_pending_wake {
+        if needs_callback || has_superseded || had_pending_wake {
             self.completion.wake_for_device(&self.device);
         }
         index

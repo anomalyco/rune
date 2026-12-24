@@ -289,6 +289,14 @@ struct Prepared {
     drawn: std::sync::atomic::AtomicBool,
     #[cfg(target_os = "macos")]
     wait_encoded: std::sync::atomic::AtomicBool,
+    /// Whether the current `imported` frame has been submitted in a drawn command buffer.
+    #[cfg(target_os = "macos")]
+    submitted: std::sync::atomic::AtomicBool,
+    /// Release guards of previously submitted `PixelBuffer` frames replaced during `prepare`,
+    /// held until the replacement frame's GPU submission completes (so callers such as Cover
+    /// barriers do not observe the old frame as released before its replacement finishes).
+    #[cfg(target_os = "macos")]
+    superseded: std::sync::Mutex<Vec<Arc<release::ReleaseGuard>>>,
     before: u32,
     bind: wgpu::BindGroup,
     uniform: rune_staging::OwnedBuffer,

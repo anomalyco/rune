@@ -612,6 +612,11 @@ impl NativeSurface {
             && frame.format == Format::Bgra
             && frame.color.transfer == Transfer::Srgb
             && frame.color.gamut == ColorGamut::Srgb
+            && frame.meta.display.orient() == Orient::UP
+            && !frame.meta.display.is_cropped()
+            && frame.meta.display.sample_aspect().is_square()
+            && frame.meta.display.display_size() == frame.size
+            && buffer.is_opaque_for_layer()
             && !buffer.is_fenced()
             && buffer.io_surface().is_some();
         plain.then(|| (s.revision, buffer.clone(), frame.size))

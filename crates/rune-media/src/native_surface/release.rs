@@ -45,6 +45,11 @@ impl ReleaseProbe {
     pub(crate) fn is_pending(&self) -> bool {
         self.0.strong_count() > 0
     }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn matches(&self, guard: &Arc<ReleaseGuard>) -> bool {
+        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(guard))
+    }
 }
 
 /// Disarms and drops `arc`'s callback outside any lock without invoking it when `arc` is the

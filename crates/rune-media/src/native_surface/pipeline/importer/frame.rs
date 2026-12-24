@@ -34,6 +34,13 @@ impl SurfaceImporter {
                 self.wake_completion(completion);
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            let has_live = self.has_live_pixel_buffers();
+            if let Some(m) = &mut self.macos {
+                m.trim_unused(has_live);
+            }
+        }
         #[cfg(not(target_os = "windows"))]
         let _ = (is_shown, completion, evicted_out);
     }
