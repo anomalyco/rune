@@ -354,7 +354,9 @@ pub(super) fn find_first_frame(data: &[u8]) -> Result<(usize, FrameHeader), Mp3E
 /// Result of locating the next frame matching the active stream parameters.
 pub(super) enum NextFrame {
     Found(usize, FrameHeader),
-    Truncated,
+    /// A compatible header started at `start`, but its frame extends past `data.len()`.
+    /// Carries the truncated frame's PCM samples per channel.
+    Truncated(u16),
     EndOfStream,
 }
 
@@ -379,7 +381,7 @@ pub(super) fn find_next_frame(
         {
             if pos + hdr.frame_len > data.len() {
                 if pos == start {
-                    return NextFrame::Truncated;
+                    return NextFrame::Truncated(hdr.samples_per_frame());
                 }
                 continue;
             }

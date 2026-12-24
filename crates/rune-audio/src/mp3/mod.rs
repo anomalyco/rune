@@ -337,6 +337,7 @@ impl Mp3Decoder {
         out: &mut Vec<f32>,
     ) -> Result<Mp3Info, Mp3Error> {
         self.decode_all_into_with_options(bytes, false, out)
+            .map(|(info, _)| info)
     }
 
     pub(crate) fn decode_all_into_with_options(
@@ -344,7 +345,7 @@ impl Mp3Decoder {
         bytes: &[u8],
         skip_corrupt_frames: bool,
         out: &mut Vec<f32>,
-    ) -> Result<Mp3Info, Mp3Error> {
+    ) -> Result<(Mp3Info, u64), Mp3Error> {
         let mut staging = Self::with_limits(self.limits);
         let mut pcm = Vec::new();
         let data = strip_id3_tags(bytes)?;
@@ -362,6 +363,7 @@ impl Mp3Decoder {
         let sample_rate = first_hdr.sample_rate;
         let channels = first_hdr.channels();
         let mut saw_audio = false;
+        let mut truncated_tail_frames = 0u64;
 
         loop {
             match find_next_frame(data, pos, version, sample_rate, channels) {
@@ -382,7 +384,13 @@ impl Mp3Decoder {
                     }
                     pos = frame_pos + hdr.frame_len;
                 }
-                NextFrame::Truncated => return Err(Mp3Error::UnexpectedEof),
+                NextFrame::Truncated(truncated_samples)
+                    if skip_corrupt_frames && staging.decoded_frames > 0 =>
+                {
+                    truncated_tail_frames = u64::from(truncated_samples);
+                    break;
+                }
+                NextFrame::Truncated(_) => return Err(Mp3Error::UnexpectedEof),
                 NextFrame::EndOfStream => break,
             }
         }
@@ -398,7 +406,7 @@ impl Mp3Decoder {
         };
         *self = staging;
         *out = pcm;
-        Ok(info)
+        Ok((info, truncated_tail_frames))
     }
 
     fn decode_audio_frame(
@@ -505,7 +513,7 @@ pub fn probe_mp3(bytes: &[u8]) -> Result<Mp3Info, Mp3Error> {
             first_hdr.channels(),
         ) {
             NextFrame::Found(_, audio_hdr) => audio_hdr,
-            NextFrame::Truncated | NextFrame::EndOfStream => first_hdr,
+            NextFrame::Truncated(_) | NextFrame::EndOfStream => first_hdr,
         };
         (tag, next)
     } else {
