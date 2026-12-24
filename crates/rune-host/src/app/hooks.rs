@@ -135,6 +135,10 @@ impl<S: 'static> App<S> {
         /// CJK conversion, the emoji picker, dictation), as for `text_input`. While a composition
         /// is open, Return and Escape go to the input method, not `on_key`. Supported on native
         /// windows, mobile, and Web (through the hidden textarea proxy while `El::ime_cursor` is drawn).
+        /// Pair with [`Cx::keyboard_focus_only`](crate::Cx::keyboard_focus_only) (or
+        /// [`El::keyboard_focus_only`](crate::El::keyboard_focus_only)) and [`Tx::blur`] so
+        /// focusable toolbar controls stay reachable via `Tab` without stealing typing from
+        /// unfocused `on_key` on click.
         on_ime(f: fn(&mut S, &crate::Ime, &mut Tx) -> bool) => runtime.on_ime; crate::runtime::hooks::register_edit;
     }
     app_setters! { @opt_hook
