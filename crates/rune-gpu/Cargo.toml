@@ -33,7 +33,7 @@ bytemuck = { workspace = true }
 rune-core = { workspace = true }
 # `health::poll` lives there, below every crate that waits on the GPU.
 rune-staging = { workspace = true }
-wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+wgpu = { workspace = true, features = ["std", "wgsl"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = { workspace = true }

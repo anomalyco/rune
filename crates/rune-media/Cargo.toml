@@ -49,7 +49,7 @@ rune-core = { workspace = true }
 rune-gpu = { workspace = true }
 rune-image = { workspace = true }
 rune-staging = { workspace = true }
-wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+wgpu = { workspace = true, features = ["std", "wgsl"] }
 # Pure-Rust audio demuxers and decoders (`audio-decode` / `ogg-audio`).
 symphonia = { version = "0.5.5", optional = true, default-features = false, features = ["ogg", "vorbis", "mkv"] }
 opuscule = { version = "0.2.2", optional = true }
