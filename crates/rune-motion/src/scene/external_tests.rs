@@ -842,3 +842,77 @@ fn insert_implicit_resting_unpresented_and_empty_present_gen() {
     assert!(scene.is_presented_by_slot(1));
     assert!(scene.ancestor_pose_by_slot(1).is_some());
 }
+
+#[test]
+fn unpark_resting_under_unpresented_parent_presents_together() {
+    // 1. Active ancestor dirty + newly mounted resting holder (repro from #11935).
+    let mut scene = Scene::new();
+    let (list, row, inside, holder) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+    scene.insert(list, NodeSpec::new(Rect::new(0.0, 0.0, 200.0, 400.0)), Mount::Initial);
+    mount_resting(&mut scene, 0, row.0, Some(list), Rect::new(0.0, 0.0, 200.0, 20.0));
+    mount_resting(&mut scene, 1, inside.0, Some(row), Rect::new(4.0, 2.0, 50.0, 16.0));
+    scene.frame_at(0.0);
+    assert!(scene.park_subtree(0));
+    scene.frame_at(0.1);
+
+    mount_resting(&mut scene, 2, holder.0, Some(list), Rect::new(0.0, 100.0, 200.0, 40.0));
+    assert!(scene.unpark_subtree(0, Some(2)));
+    assert!(!scene.is_presented_by_slot(0));
+    assert!(!scene.is_presented_by_slot(1));
+    assert!(scene.resting.pending_frames.is_empty());
+    scene.set_frame(list, Rect::new(0.0, 10.0, 200.0, 400.0), LayoutAnim::INSTANT);
+    scene.frame_at(0.2);
+
+    assert_eq!(scene.exact_rect_by_slot(0), Some(Rect::new(0.0, 110.0, 200.0, 20.0)));
+    assert_eq!(scene.exact_rect_by_slot(1), Some(Rect::new(4.0, 112.0, 50.0, 16.0)));
+    assert!(scene.frame_at(0.3).changed.is_empty(), "nothing is left for the next frame");
+
+    // 2. Queued pending frames while parked + resting ancestor pending (drain_resting_batches)
+    //    and follow-up instant set_frame before the frame lands.
+    let mut scene = Scene::new();
+    let (grand, row, inside, holder) = (NodeId(10), NodeId(11), NodeId(12), NodeId(13));
+    mount_resting(&mut scene, 0, grand.0, None, Rect::new(0.0, 0.0, 300.0, 300.0));
+    mount_resting(&mut scene, 1, row.0, Some(grand), Rect::new(0.0, 0.0, 100.0, 20.0));
+    mount_resting(&mut scene, 2, inside.0, Some(row), Rect::new(2.0, 3.0, 40.0, 10.0));
+    scene.frame_at(0.0);
+    assert!(scene.park_subtree(1));
+    scene.set_frame_by_slot(1, Rect::new(5.0, 6.0, 100.0, 20.0), LayoutAnim::INSTANT);
+    scene.set_frame_by_slot(2, Rect::new(7.0, 8.0, 40.0, 10.0), LayoutAnim::INSTANT);
+    scene.frame_at(0.1);
+    assert_eq!(scene.resting.pending_frames.len(), 2);
+
+    mount_resting(&mut scene, 3, holder.0, Some(grand), Rect::new(10.0, 20.0, 200.0, 50.0));
+    assert!(scene.unpark_subtree(1, Some(3)));
+    assert!(scene.resting.pending_frames.is_empty());
+    scene.set_frame_by_slot(2, Rect::new(9.0, 10.0, 40.0, 10.0), LayoutAnim::INSTANT);
+    assert!(scene.resting.pending_frames.is_empty());
+    scene.set_frame_by_slot(0, Rect::new(100.0, 200.0, 300.0, 300.0), LayoutAnim::INSTANT);
+    scene.frame_at(0.2);
+
+    assert_eq!(scene.exact_rect_by_slot(1), Some(Rect::new(115.0, 226.0, 100.0, 20.0)));
+    assert_eq!(scene.exact_rect_by_slot(2), Some(Rect::new(124.0, 236.0, 40.0, 10.0)));
+    assert!(scene.resting.pending_frames.is_empty());
+    assert!(scene.frame_at(0.3).changed.is_empty());
+
+    // 3. Unpresented active parent + nested resting child with pending frame.
+    let mut scene = Scene::new();
+    let (row, inside, active_holder) = (NodeId(20), NodeId(21), NodeId(22));
+    mount_resting(&mut scene, 0, row.0, None, Rect::new(0.0, 0.0, 80.0, 20.0));
+    mount_resting(&mut scene, 1, inside.0, Some(row), Rect::new(3.0, 4.0, 20.0, 10.0));
+    scene.frame_at(0.0);
+    assert!(scene.park_subtree(0));
+    scene.set_frame_by_slot(1, Rect::new(6.0, 8.0, 20.0, 10.0), LayoutAnim::INSTANT);
+    scene.frame_at(0.1);
+
+    scene.insert(active_holder, NodeSpec::new(Rect::new(50.0, 60.0, 150.0, 100.0)), Mount::Initial);
+    scene.set_external_slot(active_holder, 2);
+    assert!(scene.unpark_subtree(0, Some(2)));
+    assert!(!scene.is_presented_by_slot(0));
+    assert!(!scene.is_presented_by_slot(1));
+    assert!(scene.resting.pending_frames.is_empty());
+    scene.frame_at(0.2);
+
+    assert_eq!(scene.exact_rect_by_slot(0), Some(Rect::new(50.0, 60.0, 80.0, 20.0)));
+    assert_eq!(scene.exact_rect_by_slot(1), Some(Rect::new(56.0, 68.0, 20.0, 10.0)));
+    assert!(scene.frame_at(0.3).changed.is_empty());
+}
