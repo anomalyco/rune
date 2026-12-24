@@ -131,26 +131,27 @@ impl SurfaceImporter {
         }
 
         let staging_lost = staging.map_or(0, rune_staging::Staging::lost);
-        #[allow(irrefutable_let_patterns)]
-        let staging_coherent = if let Source::Bytes(b) = &frame.source {
-            byte_rings.is_frame_valid(key, &frame, b, staging_lost)
-        } else {
-            true
-        };
-        if staging_coherent
-            && let Some(entry) = self.cache.get_mut(&key)
+        if let Some(entry) = self.cache.get_mut(&key)
             && Arc::ptr_eq(&entry.imported.frame, &frame)
         {
-            #[cfg(any(
-                target_os = "macos",
-                target_os = "linux",
-                target_os = "android",
-                target_os = "windows"
-            ))]
-            {
-                entry.revision = revision;
+            #[allow(irrefutable_let_patterns)]
+            let staging_coherent = if let Source::Bytes(b) = &frame.source {
+                !entry.via_byte_ring || byte_rings.is_frame_valid(key, &frame, b, staging_lost)
+            } else {
+                true
+            };
+            if staging_coherent {
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "windows"
+                ))]
+                {
+                    entry.revision = revision;
+                }
+                return Ok(Some((entry.imported.clone(), revision, None)));
             }
-            return Ok(Some((entry.imported.clone(), revision, None)));
         }
         let prev = self.cache.get(&key).map(|e| (e.direct, e.last_direct_gen));
         let mut retired = None;
@@ -191,6 +192,7 @@ impl SurfaceImporter {
                         ))]
                         revision,
                         direct,
+                        via_byte_ring: true,
                         #[cfg(all(
                             target_arch = "wasm32",
                             target_os = "unknown",
@@ -277,41 +279,42 @@ impl SurfaceImporter {
 
         let current_gen = *self.frame_gen.get_mut();
         let staging_lost = staging.map_or(0, rune_staging::Staging::lost);
-        #[allow(irrefutable_let_patterns)]
-        let staging_coherent = if let Source::Bytes(b) = &frame.source {
-            byte_rings.is_frame_valid(key, &frame, b, staging_lost)
-        } else {
-            true
-        };
-        if staging_coherent
-            && let Some(entry) = self.cache.get_mut(&key)
+        if let Some(entry) = self.cache.get_mut(&key)
             && Arc::ptr_eq(&entry.imported.frame, &frame)
         {
-            #[cfg(any(
-                target_os = "macos",
-                target_os = "linux",
-                target_os = "android",
-                target_os = "windows"
-            ))]
-            {
-                entry.revision = revision;
+            #[allow(irrefutable_let_patterns)]
+            let staging_coherent = if let Source::Bytes(b) = &frame.source {
+                !entry.via_byte_ring || byte_rings.is_frame_valid(key, &frame, b, staging_lost)
+            } else {
+                true
+            };
+            if staging_coherent {
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "windows"
+                ))]
+                {
+                    entry.revision = revision;
+                }
+                entry.direct = true;
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+                {
+                    entry.exported = true;
+                }
+                #[cfg(target_arch = "wasm32")]
+                entry.imported.mark_exported();
+                entry.last_direct_gen = current_gen;
+                let imported = entry.imported.clone();
+                byte_rings.mark_exported(key, &imported.textures[0]);
+                self.record_pending(&imported);
+                return Ok(Some(ImportedSurface {
+                    imported,
+                    mirrored,
+                    revision,
+                }));
             }
-            entry.direct = true;
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-            {
-                entry.exported = true;
-            }
-            #[cfg(target_arch = "wasm32")]
-            entry.imported.mark_exported();
-            entry.last_direct_gen = current_gen;
-            let imported = entry.imported.clone();
-            byte_rings.mark_exported(key, &imported.textures[0]);
-            self.record_pending(&imported);
-            return Ok(Some(ImportedSurface {
-                imported,
-                mirrored,
-                revision,
-            }));
         }
 
         if !matches!(frame.source, Source::Bytes(_)) {
@@ -355,6 +358,7 @@ impl SurfaceImporter {
                         ))]
                         revision,
                         direct: true,
+                        via_byte_ring: matches!(imported.frame.source, Source::Bytes(_)),
                         #[cfg(all(
                             target_arch = "wasm32",
                             target_os = "unknown",

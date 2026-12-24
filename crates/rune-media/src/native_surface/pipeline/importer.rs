@@ -27,6 +27,15 @@ struct CachedImport {
     revision: u64,
     /// True while direct [`SurfaceImporter::import`] calls are keeping this entry alive.
     direct: bool,
+    /// True when a `Source::Bytes` frame was uploaded through `ByteRingPool` (possibly via
+    /// `Staging`), so pooled cache hits must verify `ByteRingPool::is_frame_valid`. Standalone
+    /// `SurfaceImporter::import` uploads directly via `queue.write_texture` and stays coherent
+    /// after `SurfaceRenderer::adopt_importer` without a ring entry.
+    #[cfg_attr(
+        all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")),
+        allow(dead_code)
+    )]
+    via_byte_ring: bool,
     // Once handed to a compositor, its pixels must stay intact if the caller keeps the frame.
     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
     exported: bool,
@@ -269,6 +278,7 @@ impl SurfaceImporter {
                     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows"))]
                     revision,
                     direct: true,
+                    via_byte_ring: false,
                     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
                     exported: true,
                     last_direct_gen: current_gen,
@@ -339,6 +349,7 @@ impl SurfaceImporter {
                     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows"))]
                     revision: surface.revision(),
                     direct,
+                    via_byte_ring: false,
                     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
                     exported: false,
                     last_direct_gen,
