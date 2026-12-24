@@ -113,6 +113,7 @@ pub struct FileAndroidConfig {
     pub manifest: Option<PathBuf>,
     pub res: Option<PathBuf>,
     pub sources: Option<Vec<PathBuf>>,
+    pub jni_libs: Option<Vec<PathBuf>>,
     pub rune_kotlin_dir: Option<PathBuf>,
     pub min_sdk: Option<u32>,
     pub compile_sdk: Option<u32>,
@@ -145,6 +146,7 @@ pub struct ResolvedAndroidConfig {
     pub res_dir: Option<PathBuf>,
     pub res_explicit: bool,
     pub sources: Vec<PathBuf>,
+    pub jni_libs: Vec<PathBuf>,
     pub rune_kotlin_dir: Option<PathBuf>,
     pub min_sdk: Option<u32>,
     pub compile_sdk: Option<u32>,
@@ -262,6 +264,17 @@ pub fn resolve_android_config_with_env(
         }
     }
 
+    let mut jni_libs = merged.jni_libs.unwrap_or_default();
+    for dir in &args.jni_libs {
+        if dir.as_os_str().is_empty() {
+            return Err(CliError::usage("--jni-libs requires a directory path"));
+        }
+        let resolved = resolve_relative(cwd, dir);
+        if !jni_libs.contains(&resolved) {
+            jni_libs.push(resolved);
+        }
+    }
+
     let rune_kotlin_dir = args
         .rune_kotlin_dir
         .as_deref()
@@ -324,6 +337,7 @@ pub fn resolve_android_config_with_env(
         res_dir,
         res_explicit,
         sources,
+        jni_libs,
         rune_kotlin_dir,
         min_sdk,
         compile_sdk,
@@ -482,6 +496,20 @@ fn parse_android_table(
                 .collect(),
         );
     }
+    if let Some(item) = table.get("jni_libs") {
+        let raw = expect_string_array(item, "jni_libs", path)?;
+        let mut resolved = Vec::with_capacity(raw.len());
+        for s in raw {
+            if s.trim().is_empty() {
+                return Err(invalid_field(path, "jni_libs", "entries must not be empty"));
+            }
+            let p = resolve_relative(base_dir, Path::new(&s));
+            if !resolved.contains(&p) {
+                resolved.push(p);
+            }
+        }
+        cfg.jni_libs = Some(resolved);
+    }
     if let Some(item) = table.get("rune_kotlin_dir") {
         let raw = expect_string(item, "rune_kotlin_dir", path)?;
         cfg.rune_kotlin_dir = Some(resolve_relative(base_dir, Path::new(&raw)));
@@ -531,6 +559,7 @@ fn apply_overlay(dst: &mut FileAndroidConfig, src: FileAndroidConfig) {
     if src.manifest.is_some() { dst.manifest = src.manifest; }
     if src.res.is_some() { dst.res = src.res; }
     if src.sources.is_some() { dst.sources = src.sources; }
+    if src.jni_libs.is_some() { dst.jni_libs = src.jni_libs; }
     if src.rune_kotlin_dir.is_some() { dst.rune_kotlin_dir = src.rune_kotlin_dir; }
     if src.min_sdk.is_some() { dst.min_sdk = src.min_sdk; }
     if src.compile_sdk.is_some() { dst.compile_sdk = src.compile_sdk; }
