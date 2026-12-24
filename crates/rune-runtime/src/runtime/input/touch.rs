@@ -446,7 +446,22 @@ impl RuntimeCore {
     }
 
     fn touch_down_inner(&mut self, app: &mut dyn AppDriver, id: u64, x: f32, y: f32, time: f64) {
-        if self.arena_pointer_down(app, id, (x, y), time, true, None) { let _ = self.disarm_space_for_pointer(None); return; }
+        let starts_arena_press = !self.pointer.touch.state.is_active()
+            && !self.pointer.gesture_arena.has_touch_contact()
+            && !self.pointer.any_button_down() && !self.pointer.captured() && !self.pointer.autoscroll_active();
+        let q_before = self.frame.queue.len();
+        if self.arena_pointer_down(app, id, (x, y), time, true, None) {
+            if starts_arena_press {
+                if self.tree.has_any_press {
+                    let tail = self.frame.queue.split_off(q_before);
+                    let (px, py) = self.locked_point(x, y);
+                    self.queue_any_press(crate::PointerButton::Primary, px, py, true, None);
+                    for q in tail { self.frame.queue.push_queued(q); }
+                }
+                self.dismiss_help();
+            }
+            let _ = self.disarm_space_for_pointer(None); return;
+        }
         if self.pointer.touch.state.is_active() {
             let _ = self.disarm_space_for_pointer(None);
             let targets = self.pointer.touch.state.second_down_midpoint(id, (x, y))
@@ -480,21 +495,18 @@ impl RuntimeCore {
             };
         let (mode, start_hold) = if let Some(caught) = start.caught && !bypass_catch {
             // Landed on an actively coasting or rebounding viewport: skip `press_down` so flying
-            // content neither flashes pressed highlight nor steals/blurs focus, and never arm a hold.
+            // content neither flashes pressed highlight nor steals/blurs focus, and never arm a hold,
+            // while still notifying passive `on_any_press` observers and dismissing open tooltips.
+            self.kbd.access_keys.disarm_alt_tap();
             self.pointer.clear_press_clicks(); let _ = self.disarm_space_for_pointer(None);
             let _ = self.pointer.press.take_first();
             self.host.titlebar.other_press();
+            self.pointer.telemetry.last_metrics = self.pointer.telemetry.active.and_then(|t| t.metrics);
+            let (px, py) = self.locked_point(x, y);
+            self.queue_any_press(crate::PointerButton::Primary, px, py, true, None);
+            self.dismiss_help(); self.pointer.press_hover_delays();
             let caught_vel = self.caught_finger_velocity(caught);
-            (
-                Mode::Caught {
-                    scroll,
-                    edge,
-                    caught_id: caught.id,
-                    caught_horizontal: caught.horizontal,
-                    caught_vel,
-                },
-                false,
-            )
+            (Mode::Caught { scroll, edge, caught_id: caught.id, caught_horizontal: caught.horizontal, caught_vel }, false)
         } else {
             let tap_focus = self.press_down(app, x, y, true);
             if self.host.titlebar.resize.is_some() {
