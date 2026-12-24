@@ -1,0 +1,1 @@
+- Keep Web window focus and held modifiers active when DOM focus moves from the `<canvas>` to Rune's own companion elements (such as hidden text inputs, accessibility mirrors, popup menus, or temporary clipboard fields), clearing them only when focus leaves the window's owned targets or the browser window blurs.

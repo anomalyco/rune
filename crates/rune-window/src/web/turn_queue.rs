@@ -166,6 +166,61 @@ pub(crate) fn dedup_focus_change(has_focus: &Cell<bool>, next: bool) -> bool {
     has_focus.replace(next) != next
 }
 
+/// DOM focus transition observed for one web canvas and its owned companion elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebFocusInput {
+    /// The canvas itself received DOM `focus`.
+    CanvasFocus,
+    /// The canvas itself received DOM `blur`, carrying whether `event.relatedTarget` is owned by
+    /// this canvas's app or island (for example its hidden text input, a11y mirror, or popup menu).
+    CanvasBlur { related_owned: bool },
+    /// A `focusin` event reached the focus root, carrying whether `event.target` is owned.
+    RootFocusIn { target_owned: bool },
+    /// A `focusout` event reached the focus root, carrying whether the leaving target and
+    /// receiving `relatedTarget` are owned by this canvas's app or island.
+    RootFocusOut { target_owned: bool, related_owned: bool },
+    /// The browser `window` itself received DOM `blur`.
+    WindowBlur,
+}
+
+/// Focus-edge action produced by [`step_web_focus`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebFocusAction {
+    /// Focus state did not change (duplicate edge or focus stayed inside owned companion DOM).
+    Unchanged,
+    /// Window gained focus (`WindowEvent::Focused(true)`).
+    Gained,
+    /// Window lost focus (clear buttons and modifiers, then emit `WindowEvent::Focused(false)`).
+    Lost,
+}
+
+/// Applies one DOM focus transition to `has_focus` and returns whether window focus was gained,
+/// lost, or unchanged.
+#[inline]
+pub(crate) fn step_web_focus(has_focus: &Cell<bool>, input: WebFocusInput) -> WebFocusAction {
+    match input {
+        WebFocusInput::CanvasFocus | WebFocusInput::RootFocusIn { target_owned: true } => {
+            if dedup_focus_change(has_focus, true) {
+                WebFocusAction::Gained
+            } else {
+                WebFocusAction::Unchanged
+            }
+        }
+        WebFocusInput::CanvasBlur { related_owned: true } => WebFocusAction::Unchanged,
+        WebFocusInput::CanvasBlur { related_owned: false }
+        | WebFocusInput::RootFocusIn { target_owned: false }
+        | WebFocusInput::RootFocusOut { target_owned: true, related_owned: false }
+        | WebFocusInput::WindowBlur => {
+            if dedup_focus_change(has_focus, false) {
+                WebFocusAction::Lost
+            } else {
+                WebFocusAction::Unchanged
+            }
+        }
+        WebFocusInput::RootFocusOut { .. } => WebFocusAction::Unchanged,
+    }
+}
+
 /// Tracks `IntersectionObserver` overlap and the last emitted `WindowEvent::Occluded` edge for
 /// one web canvas.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
