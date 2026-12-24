@@ -375,3 +375,58 @@ fn prune_stale_long_field_kids_boundaries_and_parity() {
         check_prune_parity(&mut prints, &mut subs, &mut live_slots, &mut remove_stack, old_kids, &built);
     }
 }
+
+#[test]
+fn is_sticky_elem_matches_non_monotonic_slots_in_dfs_order() {
+    use super::super::update::is_sticky_elem;
+    use crate::dirty::{DfsMap, DfsMapBuilder};
+
+    // Identity DFS map: linear (<= 8) and binary-search (> 8) branches.
+    let mut d2s = Vec::new();
+    let mut s2d = Vec::new();
+    let mut b = DfsMapBuilder::start(&mut d2s, &mut s2d, 20, 20);
+    for slot in 0..20 {
+        b.push(slot);
+    }
+    let identity = b.finish();
+    assert!(identity);
+    let id_map = DfsMap::new(&d2s, &s2d, identity);
+    let small: Vec<(usize, [f64; 2])> = [2, 5, 9, 14].into_iter().map(|s| (s, [0.0, 0.0])).collect();
+    let large_id: Vec<(usize, [f64; 2])> =
+        [1, 3, 4, 6, 8, 10, 12, 13, 15, 17, 19].into_iter().map(|s| (s, [0.0, 0.0])).collect();
+    for slot in 0..24 {
+        assert_eq!(is_sticky_elem(&small, id_map, slot), small.iter().any(|&(s, _)| s == slot));
+        assert_eq!(
+            is_sticky_elem(&large_id, id_map, slot),
+            large_id.iter().any(|&(s, _)| s == slot)
+        );
+    }
+
+    // Non-identity sparse DFS map: newly inserted popover/select slots (20..30) precede
+    // existing sibling slots (16..19) in DFS order while slots 1..4 and 11..13 remain free holes.
+    let dfs_order = [0usize, 5, 10, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27, 16, 17, 18, 19];
+    let slot_cap = 32;
+    let mut b = DfsMapBuilder::start(&mut d2s, &mut s2d, slot_cap, dfs_order.len());
+    for &slot in &dfs_order {
+        b.push(slot);
+    }
+    let identity = b.finish();
+    assert!(!identity);
+    let sparse_map = DfsMap::new(&d2s, &s2d, identity);
+
+    // Sticky slice in DFS order with > 8 entries and non-monotonic slot indices.
+    let sticky: Vec<(usize, [f64; 2])> = [10, 14, 15, 20, 21, 22, 23, 24, 25, 26, 16, 17, 18]
+        .into_iter()
+        .map(|s| (s, [0.0, 0.0]))
+        .collect();
+    assert!(sticky.len() > 8);
+    assert!(!sticky.is_sorted_by_key(|&(si, _)| si));
+    for slot in 0..slot_cap + 4 {
+        let expected = sticky.iter().any(|&(s, _)| s == slot);
+        assert_eq!(
+            is_sticky_elem(&sticky, sparse_map, slot),
+            expected,
+            "slot {slot} lookup must match linear membership"
+        );
+    }
+}

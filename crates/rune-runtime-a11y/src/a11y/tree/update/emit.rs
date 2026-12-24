@@ -21,6 +21,7 @@ use super::super::{CHECK_SENT, accessibility_tree};
 use crate::a11y::actions::emitted_delegated_text_hash;
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::a11y_ext::SemanticViewA11yExt;
+use crate::dirty::DfsMap;
 use crate::runtime::HashMap;
 use crate::runtime::semantic::SemanticView;
 
@@ -148,14 +149,25 @@ fn insert_deferred_run_prints(sent_prints: &mut FxHashMap<AkId, u64>, b: &walk::
     }
 }
 
-/// Returns whether element index `i` is in `sticky`. Callers in `update` always pass
-/// `cache::walk_cached` output, which is strictly ascending by element index (unlike `walk::walk`).
+/// Returns whether element slot `i` is in `sticky`. Callers in `update` always pass
+/// `cache::walk_cached` output, which is strictly ascending by DFS preorder index (`dfs_map`).
 #[inline]
-pub(super) fn is_sticky_elem(sticky: &[(usize, [f64; 2])], i: usize) -> bool {
+pub(crate) fn is_sticky_elem(
+    sticky: &[(usize, [f64; 2])],
+    dfs_map: DfsMap<'_>,
+    i: usize,
+) -> bool {
     if sticky.len() <= 8 {
         sticky.iter().any(|&(si, _)| si == i)
-    } else {
+    } else if dfs_map.identity {
         sticky.binary_search_by_key(&i, |&(si, _)| si).is_ok()
+    } else {
+        let Some(target) = dfs_map.dfs_of(i) else {
+            return false;
+        };
+        sticky
+            .binary_search_by_key(&target, |&(si, _)| dfs_map.dfs_of(si).unwrap_or(usize::MAX))
+            .is_ok()
     }
 }
 
@@ -164,6 +176,7 @@ pub(super) fn build_full_batch(
     m: &mut MirrorState,
     view: SemanticView<'_>,
     found: WalkView<'_>,
+    dfs_map: DfsMap<'_>,
     nodes: Vec<walk::BuiltNode>,
     deferred_texts: Vec<Option<DeferredTextPayload>>,
     pass: u32,
@@ -210,7 +223,7 @@ pub(super) fn build_full_batch(
             {
                 m.sent_text_hashes.insert(b.id.0, hash);
             }
-            if is_sticky_elem(found.sticky_nodes, i) {
+            if is_sticky_elem(found.sticky_nodes, dfs_map, i) {
                 m.sticky_geom
                     .insert(b.id.0, (b.node.bounds(), b.node.transform().copied()));
             }
@@ -240,6 +253,7 @@ pub(super) fn build_delta_batch(
     m: &mut MirrorState,
     view: SemanticView<'_>,
     found: WalkView<'_>,
+    dfs_map: DfsMap<'_>,
     prev_slots: &[Slot],
     root_changed: bool,
     nodes: Vec<walk::BuiltNode>,
@@ -343,7 +357,7 @@ pub(super) fn build_delta_batch(
                 } else {
                     m.sent_text_hashes.remove(&b.id.0);
                 }
-                if is_sticky_elem(found.sticky_nodes, i) {
+                if is_sticky_elem(found.sticky_nodes, dfs_map, i) {
                     m.sticky_geom
                         .insert(b.id.0, (b.node.bounds(), b.node.transform().copied()));
                 }

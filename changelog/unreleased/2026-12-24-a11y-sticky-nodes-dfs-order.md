@@ -1,0 +1,1 @@
+- Accessibility: binary-search `walk_cached`'s `sticky_nodes` by DFS preorder index via `WalkCache::dfs_map` (instead of raw element slot index) and update its debug invariant check, fixing a debug panic and missed sticky lookups in release builds when opening nested anchored overlays such as a `Select` inside a `Popover` with sparse stable `SlotId`s (#11975).

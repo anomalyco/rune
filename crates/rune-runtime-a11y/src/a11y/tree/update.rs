@@ -30,8 +30,8 @@ mod fast;
 
 #[cfg(any(test, feature = "test-helpers"))]
 use emit::check_sent;
-pub(crate) use emit::SentSlotMeta;
-use emit::{MirrorState, build_delta_batch, build_full_batch, is_sticky_elem};
+pub(crate) use emit::{SentSlotMeta, is_sticky_elem};
+use emit::{MirrorState, build_delta_batch, build_full_batch};
 
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)]
@@ -361,9 +361,17 @@ fn prepare_full_or_incremental(
     );
     host.note_a11y_walk_gen(host.view().nodes_gen());
     let found = cache.as_view();
+    let dfs_map = cache.dfs_map();
     debug_assert!(
-        found.sticky_nodes.is_sorted_by_key(|&(si, _)| si),
-        "walk_cached sticky_nodes must stay sorted by element index"
+        found
+            .sticky_nodes
+            .iter()
+            .all(|&(si, _)| dfs_map.dfs_of(si).is_some())
+            && found
+                .sticky_nodes
+                .windows(2)
+                .all(|w| dfs_map.dfs_of(w[0].0) < dfs_map.dfs_of(w[1].0)),
+        "walk_cached sticky_nodes must stay strictly sorted by DFS index"
     );
     let hold = full && host.view().announcement().recent();
     host.a11y_mut()?.sync_modal_live(found, full, &mut build_scratch.modal_keep);
@@ -469,7 +477,7 @@ fn prepare_full_or_incremental(
         if !outcome.relations_dirty && !scroll_rels.is_empty() {
             scroll_rels.retain(|&i, rel| {
                 let keep = found.scrollers.iter().any(|&(s, _)| s == i)
-                    || is_sticky_elem(found.sticky_nodes, i);
+                    || is_sticky_elem(found.sticky_nodes, dfs_map, i);
                 if !keep {
                     scroll_rels_heap_bytes -= rel.heap_bytes();
                 }
@@ -521,6 +529,7 @@ fn prepare_full_or_incremental(
                     &mut mirror,
                     view,
                     found,
+                    dfs_map,
                     nodes,
                     deferred_texts,
                     pass,
@@ -535,6 +544,7 @@ fn prepare_full_or_incremental(
                 &mut mirror,
                 view,
                 found,
+                dfs_map,
                 cache.prev_walk_slots(),
                 root_changed,
                 nodes,

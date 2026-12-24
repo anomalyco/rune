@@ -771,3 +771,203 @@ fn range_value_only_overflow_and_ineligible_nodes_fall_back_cleanly() {
     assert_eq!(mirror.by_key("b-0").unwrap().1.numeric_value(), Some(0.875));
     assert_eq!(mirror.by_key("inert-bar").unwrap().1.numeric_value(), Some(0.875));
 }
+
+#[test]
+fn anchored_select_inside_popover_with_non_monotonic_slots_keeps_sticky_lookup_aligned() {
+    use rune_a11y::{Action, ActionData, ActionRequest, Point, TreeId};
+
+    use crate::{Align, ScrollSpec, Side};
+
+    struct App {
+        popover_open: bool,
+        select_open: bool,
+        anchor_y: f32,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut scroller = col()
+            .key("side-scroll")
+            .scroll(ScrollSpec { stick_bottom: false })
+            .size(120.0, 120.0);
+        for i in 0..8 {
+            scroller = scroller.child(el().key(format!("sc-row-{i}")).size(100.0, 40.0));
+        }
+        let mut root = col()
+            .key("root")
+            .size(500.0, 800.0)
+            .child(scroller)
+            .child(el().key("spacer").size(20.0, s.anchor_y))
+            .child(
+                el().key("pop-trigger")
+                    .role("button")
+                    .label("Open popover")
+                    .focusable(true)
+                    .size(120.0, 28.0),
+            );
+        if s.popover_open {
+            let mut select_wrap = col().key("select-wrap").size(160.0, 32.0).child(
+                el().key("select-trigger")
+                    .role("combobox")
+                    .label("Choose option")
+                    .focusable(true)
+                    .size(160.0, 28.0),
+            );
+            if s.select_open {
+                let mut list = col()
+                    .key("select-list")
+                    .role("listbox")
+                    .label("Options")
+                    .size(160.0, 200.0)
+                    .anchored("select-trigger", Side::Bottom, Align::Start, 4.0);
+                for i in 0..10 {
+                    list = list.child(
+                        el().key(format!("opt-{i}"))
+                            .role("option")
+                            .label(format!("Option {i}"))
+                            .focusable(true)
+                            .size(140.0, 20.0),
+                    );
+                }
+                select_wrap = select_wrap.child(list);
+            }
+            let mut pop = col()
+                .key("popover")
+                .role("dialog")
+                .label("Popover")
+                .size(220.0, 220.0)
+                .anchored("pop-trigger", Side::Bottom, Align::Start, 4.0)
+                .child(select_wrap);
+            for i in 0..4 {
+                pop = pop.child(
+                    el().key(format!("after-{i}"))
+                        .role("button")
+                        .label(format!("After {i}"))
+                        .focusable(true)
+                        .size(140.0, 24.0),
+                );
+            }
+            root = root.child(pop);
+        }
+        root
+    }
+
+    let assert_all_sticky_tracked = |rt: &Runtime<App>, mirror: &TreeMirror, phase: &str| {
+        let view = rt.core().semantic_view();
+        let tree = view.a11y().expect("active a11y tree");
+        let sticky = tree.sticky_nodes_for_test();
+        assert!(sticky.len() > 8, "{phase}: expected > 8 sticky nodes, got {}", sticky.len());
+        assert!(
+            !sticky.is_sorted_by_key(|&(si, _)| si),
+            "{phase}: expected non-monotonic sticky slot indices to exercise DFS binary search"
+        );
+        for i in 0..10 {
+            let key = format!("opt-{i}");
+            let id = mirror.by_key(&key).unwrap_or_else(|| panic!("{phase}: missing {key}")).0;
+            assert!(
+                tree.has_sticky_geom_for_test(id),
+                "{phase}: sticky_geom missed {key} ({id:?})"
+            );
+        }
+        for i in 0..4 {
+            let key = format!("after-{i}");
+            let id = mirror.by_key(&key).unwrap_or_else(|| panic!("{phase}: missing {key}")).0;
+            assert!(
+                tree.has_sticky_geom_for_test(id),
+                "{phase}: sticky_geom missed {key} ({id:?})"
+            );
+        }
+    };
+    let screen_y0 = |rt: &Runtime<App>, mirror: &TreeMirror, key: &str| -> f64 {
+        let id = mirror.by_key(key).unwrap().0;
+        let view = rt.core().semantic_view();
+        let shared = view.a11y().unwrap().shared.read();
+        shared.node_by_id(id).unwrap().bounding_box().unwrap().y0
+    };
+
+    let mut rt = Runtime::new(
+        App {
+            popover_open: true,
+            select_open: false,
+            anchor_y: 20.0,
+        },
+        view,
+        (500.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    // Open the anchored select inside the already-mounted anchored popover: the new listbox
+    // options allocate higher slot indices earlier in DFS preorder than the existing `after-*`
+    // sticky siblings, making `sticky_nodes` non-monotonic by slot index (> 8 sticky entries).
+    rt.update(|s, _| s.select_open = true);
+    rt.frame(1.0 / 60.0);
+    let u_open = step_and_assert(&mut rt, &mut link, &mut mirror, "open select inside popover");
+    assert!(!u_open.nodes.is_empty());
+    assert_all_sticky_tracked(&rt, &mirror, "after open");
+    let opt9_y0 = screen_y0(&rt, &mirror, "opt-9");
+    let after3_y0 = screen_y0(&rt, &mirror, "after-3");
+
+    // Scrolling an unrelated viewport runs `prepare_scroll_batch`: because every `opt-*` and
+    // `after-*` node is recorded in `sticky_geom`, none of them are spuriously re-emitted.
+    let scroller_id = mirror.by_key("side-scroll").unwrap().0;
+    rt.a11y_action(&ActionRequest {
+        action: Action::SetScrollOffset,
+        target_tree: TreeId::ROOT,
+        target_node: scroller_id,
+        data: Some(ActionData::SetScrollOffset(Point { x: 0.0, y: 32.0 })),
+    });
+    rt.frame(1.0 / 60.0);
+    let u_scroll = step_and_assert(&mut rt, &mut link, &mut mirror, "scroll unrelated viewport");
+    assert_eq!(
+        u_scroll.nodes.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![scroller_id],
+        "stationary sticky nodes must not be re-emitted on unrelated scroll"
+    );
+
+    // Shift the outer popover anchor by +40 pt to exercise bounds-only geom-patch sticky tracking
+    // on both the newly inserted listbox options and the out-of-order trailing siblings.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.anchor_y = 60.0;
+    });
+    rt.frame(1.0 / 60.0);
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "shift popover anchor");
+    assert_all_sticky_tracked(&rt, &mirror, "after anchor shift");
+    let opt9_y1 = screen_y0(&rt, &mirror, "opt-9");
+    let after3_y1 = screen_y0(&rt, &mirror, "after-3");
+    assert!(
+        ((opt9_y1 - opt9_y0) - 40.0).abs() < 1e-3,
+        "opt-9 screen y0 must shift by +40 pt: {opt9_y0} -> {opt9_y1}"
+    );
+    assert!(
+        ((after3_y1 - after3_y0) - 40.0).abs() < 1e-3,
+        "after-3 screen y0 must shift by +40 pt: {after3_y0} -> {after3_y1}"
+    );
+
+    // A second unrelated scroll confirms `collect_geom_patch_slots` kept `sticky_geom` updated.
+    rt.a11y_action(&ActionRequest {
+        action: Action::SetScrollOffset,
+        target_tree: TreeId::ROOT,
+        target_node: scroller_id,
+        data: Some(ActionData::SetScrollOffset(Point { x: 0.0, y: 64.0 })),
+    });
+    rt.frame(1.0 / 60.0);
+    let u_scroll2 = step_and_assert(&mut rt, &mut link, &mut mirror, "second unrelated scroll");
+    assert_eq!(
+        u_scroll2.nodes.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![scroller_id],
+        "sticky_geom after geom patch must prevent spurious sticky rebuilds"
+    );
+
+    // Close and reopen the select to exercise freed-slot reuse and incremental `copy_subtree`.
+    rt.update(|s, _| s.select_open = false);
+    rt.frame(1.0 / 60.0);
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "close select inside popover");
+    assert!(mirror.by_key("opt-9").is_none());
+    assert!(mirror.by_key("after-3").is_some());
+
+    rt.update(|s, _| s.select_open = true);
+    rt.frame(1.0 / 60.0);
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "reopen select inside popover");
+    assert_all_sticky_tracked(&rt, &mirror, "after reopen");
+}
