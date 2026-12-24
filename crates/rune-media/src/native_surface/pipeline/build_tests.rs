@@ -198,3 +198,35 @@ fn finish_returns_none_while_empty_and_recovers_when_worker_disconnects() {
     assert!(renderer.punch_building.is_none());
     assert!(!renderer.add_format(&gpu.device, extra));
 }
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[test]
+fn punch_state_latches_failed_on_disconnect_and_keys_by_format() {
+    let Some(gpu) = Gpu::headless_wgpu() else {
+        return;
+    };
+    let mut renderer = SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    renderer.punch_building = Some((wgpu::TextureFormat::Bgra8Unorm, rx));
+    assert_eq!(renderer.punch_state(), PunchState::Building);
+    drop(tx);
+    assert_eq!(renderer.punch_state(), PunchState::Failed);
+    assert_eq!(renderer.punch_state(), PunchState::Failed, "failure stays latched");
+    assert!(renderer.punch_building.is_none());
+
+    // Switching target format compiles independently and does not reuse the failed entry.
+    renderer.set_punch_format(wgpu::TextureFormat::Bgra8UnormSrgb);
+    let deadline = rune_core::time::now() + std::time::Duration::from_secs(10);
+    loop {
+        match renderer.punch_state() {
+            PunchState::Ready => break,
+            PunchState::Building => {
+                assert!(rune_core::time::now() < deadline, "timed out compiling sRGB punch");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            PunchState::Failed => panic!("Bgra8UnormSrgb punch failed"),
+        }
+    }
+    renderer.set_punch_format(wgpu::TextureFormat::Bgra8Unorm);
+    assert_eq!(renderer.punch_state(), PunchState::Failed);
+}

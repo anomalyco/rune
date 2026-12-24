@@ -151,9 +151,12 @@ impl Host {
             );
             // Seen again, the window must not start with a picture from before it was covered.
             #[cfg(feature = "media")]
-            if matches!(event, WindowEvent::Occluded(true)) && w.native.video_layers.any() {
+            if matches!(event, WindowEvent::Occluded(true)) {
+                let had_layers = w.native.video_layers.any();
                 w.native.video_layers.clear();
-                crate::window::Presented::invalidate(&mut w.presented);
+                if had_layers {
+                    crate::window::Presented::invalidate(&mut w.presented);
+                }
             }
         }
         if matches!(&event, WindowEvent::ScaleFactorChanged { .. }) {

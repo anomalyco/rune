@@ -519,6 +519,12 @@ impl PresentFlag {
         self.written
     }
 
+    /// Resets the cached layer state after a `CAMetalLayer` is replaced (a fresh layer starts with
+    /// `presentsWithTransaction == NO`).
+    pub(crate) fn reset_written(&mut self) {
+        self.written = false;
+    }
+
     /// A window frame animation started or stopped. The value to write, when it changed.
     pub(crate) fn moving(&mut self, on: bool) -> Option<bool> {
         self.moving = on;

@@ -29,29 +29,20 @@ impl WindowFrame<'_> {
         if !self.state.materials_checked {
             self.state.materials_checked = true;
             self.ensure_dot_cycles_for_capture(info);
-            #[cfg(feature = "media")]
-            let pictures = {
-                let gpu = self.host.gpu.as_mut();
-                let layers = self.host.win.as_ref().is_some_and(|w| w.native.video_layers.on());
-                let punch_ready = layers && gpu.is_some_and(|(_, renderer)| renderer.surface_punch_ready());
-                self.host.layered_frame(self.state.live_resize, punch_ready)
-            };
-            #[cfg(feature = "media")]
-            let pose_only = self.state.frame_decision == crate::window::surface::FrameDecision::PoseOnly;
             let rt = self.host.app.rt();
             let (draws, scale) = crate::system_material::present_draws(rt);
             let (nv_draws, _) = crate::native_view::present_draws(rt);
             let dc_draws = rt.paint.host_dot_cycles();
             let transparent = rt.transparent;
             let color_space = self.host.macos_window.color_space;
-            if let Some(l) = self.host.win.as_mut()
-                && l.surface.as_ref().is_some_and(|surface| {
+            #[cfg_attr(not(feature = "media"), allow(unused_mut))]
+            let mut reacquire = self.host.win.as_mut().is_some_and(|l| {
+                l.surface.as_ref().is_some_and(|surface| {
                     let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
                         color_space,
                         wide_color: crate::window::is_wide_color_config(&l.config),
                     };
-                    let mut reacquire = l
-                        .native
+                    l.native
                         .materials
                         .update_draws(transparent, draws, scale, &l.window, surface)
                         | l.native
@@ -59,18 +50,14 @@ impl WindowFrame<'_> {
                             .update_draws(nv_draws, scale, &l.window, surface)
                         | l.native
                             .dot_cycles
-                            .update_draws(dc_draws, scale, dc_color, &l.window, surface);
-                    // A pose-only frame moves what is painted; it can't punch or paint a picture.
-                    #[cfg(feature = "media")]
-                    if !pose_only {
-                        reacquire |= l
-                            .native
-                            .video_layers
-                            .prepare(&rt.surfaces, &rt.instances, pictures, surface);
-                    }
-                    reacquire
+                            .update_draws(dc_draws, scale, dc_color, &l.window, surface)
                 })
+            });
+            #[cfg(feature = "media")]
             {
+                reacquire |= self.prepare_video_layers();
+            }
+            if reacquire {
                 return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);
             }
         }
@@ -188,11 +175,18 @@ impl WindowFrame<'_> {
                 let more = self.host.app.frame(0.0);
                 info.runtime_animating |= more;
                 info.animating |= more;
+                #[cfg(all(target_os = "macos", feature = "media"))]
+                self.prepare_video_layers();
                 true
             }
             ReacquireReason::Reblend => {
                 let _ = info;
-                self.reblend_surface()
+                let ok = self.reblend_surface();
+                #[cfg(all(target_os = "macos", feature = "media"))]
+                if ok && self.state.materials_checked {
+                    self.prepare_video_layers();
+                }
+                ok
             }
             #[cfg(not(target_arch = "wasm32"))]
             ReacquireReason::ContentResize => true,
@@ -210,7 +204,42 @@ impl WindowFrame<'_> {
         self.host.note_frame_texture_released();
     }
 
+    #[cfg(all(target_os = "macos", feature = "media"))]
+    fn prepare_video_layers(&mut self) -> bool {
+        // A pose-only frame moves what is painted; it can't punch or paint a picture.
+        if self.state.frame_decision == crate::window::surface::FrameDecision::PoseOnly {
+            return false;
+        }
+        if !self
+            .host
+            .win
+            .as_ref()
+            .is_some_and(|w| w.native.video_layers.on())
+        {
+            return false;
+        }
+        let punch = self.host.gpu.as_mut().map_or(
+            rune_media::native_surface::PunchState::Building,
+            |(_, renderer)| renderer.surface_punch_state(),
+        );
+        let pictures = self.host.layered_frame(self.state.live_resize, punch);
+        let rt = self.host.app.rt();
+        let Some(l) = self.host.win.as_mut() else {
+            return false;
+        };
+        let Some(surface) = l.surface.as_ref() else {
+            return false;
+        };
+        l.native
+            .video_layers
+            .prepare(&rt.surfaces, &rt.instances, pictures, surface)
+    }
+
     pub(super) fn on_missed_inner(&mut self, missed: Missed, stepped: bool) {
+        #[cfg(all(target_os = "macos", feature = "media"))]
+        if let Some(l) = self.host.win.as_mut() {
+            l.native.video_layers.cancel(l.surface.as_ref());
+        }
         if let Some(fid) = self.state.encoded_present_frame_id.take() {
             let was_pose = self.state.pose_plan.take().is_some();
             self.host.retire_failed_retained_frame(

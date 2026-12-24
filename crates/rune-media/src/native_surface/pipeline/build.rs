@@ -1,4 +1,6 @@
 use super::{Blend, Building, SurfaceImporter, SurfaceRenderer, WGSL};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use super::PunchState;
 #[cfg(not(target_arch = "wasm32"))]
 use super::{TIMING_SLOTS, TimingPool, completion};
 #[cfg(not(target_arch = "wasm32"))]
@@ -167,7 +169,7 @@ impl SurfaceRenderer {
             let mut renderer = Self::with_pipeline(device, building.format, building.layout.clone(), pipeline, extra);
             if worker_live && cfg!(target_os = "windows") {
                 // The punch arrives on this later.
-                renderer.punch_building = crate::lock::lock(&building.punch).take();
+                renderer.punch_building = crate::lock::lock(&building.punch).take().map(|rx| (building.format, rx));
             }
             Some(renderer)
         }
@@ -239,10 +241,13 @@ impl SurfaceRenderer {
             importer: SurfaceImporter::new(device),
             draws: Vec::new(),
             punched: Vec::new(),
-            punch: None,
+            punch_format: format,
+            punch: Vec::new(),
             stand_in: None,
             #[cfg(not(target_arch = "wasm32"))]
             punch_building: None,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            punch_failed: Vec::new(),
             srgb_blend: matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm),
             edr_headroom: 1.0,
             staging: None,
@@ -382,29 +387,80 @@ impl SurfaceRenderer {
         self.punched = keys;
     }
 
-    /// The punch pipeline has compiled. A renderer made without `build` starts compiling it here,
-    /// on a thread of its own as `build` does.
+    /// Updates the main-pass target format used by [`Self::punch_state`] and `prepare`.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[doc(hidden)]
+    pub fn set_punch_format(&mut self, format: wgpu::TextureFormat) {
+        self.punch_format = format;
+    }
+
+    /// Compilation state of the punch pipeline for the active target format. Starts compiling on
+    /// a background thread on first query and latches [`PunchState::Failed`] if spawning fails or
+    /// the worker disconnects before sending, so callers never spin at 60 Hz.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[doc(hidden)]
+    pub fn punch_state(&mut self) -> PunchState {
+        let format = self.punch_format;
+        if self.punch.iter().any(|(f, _)| *f == format) {
+            return PunchState::Ready;
+        }
+        if self.punch_failed.contains(&format) {
+            return PunchState::Failed;
+        }
+        if let Some((building_fmt, rx)) = &self.punch_building {
+            let building_fmt = *building_fmt;
+            match rx.try_recv() {
+                Ok(p) => {
+                    self.punch_building = None;
+                    if !self.punch.iter().any(|(f, _)| *f == building_fmt) {
+                        self.punch.push((building_fmt, p));
+                    }
+                    if building_fmt == format {
+                        return PunchState::Ready;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if building_fmt == format {
+                        return PunchState::Building;
+                    }
+                    self.punch_building = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.punch_building = None;
+                    if !self.punch_failed.contains(&building_fmt) {
+                        self.punch_failed.push(building_fmt);
+                    }
+                    if building_fmt == format {
+                        return PunchState::Failed;
+                    }
+                }
+            }
+        }
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let (device, layout) = (self.device.clone(), self.layout.clone());
+        let spawned = std::thread::Builder::new()
+            .name("rune-video-punch".into())
+            .spawn(move || {
+                #[cfg(target_os = "macos")]
+                let pipeline = objc2::rc::autoreleasepool(|_| {
+                    Self::pipeline_with(&device, &layout, format, PUNCH)
+                });
+                #[cfg(not(target_os = "macos"))]
+                let pipeline = Self::pipeline_with(&device, &layout, format, PUNCH);
+                drop(sender.send(pipeline));
+            });
+        if spawned.is_err() {
+            self.punch_failed.push(format);
+            return PunchState::Failed;
+        }
+        self.punch_building = Some((format, receiver));
+        PunchState::Building
+    }
+
+    /// The punch pipeline has compiled for the active target format.
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[doc(hidden)]
     pub fn punch_ready(&mut self) -> bool {
-        if self.punch.is_some() {
-            return true;
-        }
-        if self.punch_building.is_none() {
-            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-            let (device, layout, format) = (self.device.clone(), self.layout.clone(), self.format);
-            let spawned = std::thread::Builder::new()
-                .name("rune-video-punch".into())
-                .spawn(move || drop(sender.send(Self::pipeline_with(&device, &layout, format, PUNCH))));
-            if spawned.is_err() {
-                return false;
-            }
-            self.punch_building = Some(receiver);
-        }
-        if let Some(p) = self.punch_building.as_ref().and_then(|b| b.try_recv().ok()) {
-            self.punch = Some(p);
-            self.punch_building = None;
-        }
-        self.punch.is_some()
+        self.punch_state() == PunchState::Ready
     }
 }

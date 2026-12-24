@@ -91,6 +91,9 @@ pub use hdr::{
 };
 #[doc(hidden)]
 pub use pipeline::Building;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[doc(hidden)]
+pub use pipeline::PunchState;
 pub use pipeline::{
     ExternalSurface, ExternalTextureColorSpace, ExternalTextureOptions, ImportResidency,
     ImportedSurface, SurfaceImporter, SurfaceRenderer, external_texture_descriptor,

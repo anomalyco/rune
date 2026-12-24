@@ -66,7 +66,15 @@ impl Host {
         #[cfg(target_os = "windows")]
         w.native.dxgi_present.reset();
         #[cfg(target_os = "macos")]
-        w.native.slot_wake.detach_surface(w.surface.as_ref());
+        {
+            #[cfg(feature = "media")]
+            w.native.video_layers.clear();
+            let flag_cell = w.native.materials.present_flag();
+            let mut flag = flag_cell.get();
+            flag.reset_written();
+            flag_cell.set(flag);
+            w.native.slot_wake.detach_surface(w.surface.as_ref());
+        }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(wp) = w.native.wayland_present.as_mut() {
             wp.reset();
@@ -409,14 +417,14 @@ impl Host {
 
     /// What this window's next frame is like for the pictures in it (`platform::macos::video_layer`).
     #[cfg(all(target_os = "macos", feature = "media"))]
-    pub(in crate::window::host) fn layered_frame(&self, live_resize: bool, punch_ready: bool) -> crate::platform::macos::video_layer::Frame {
+    pub(in crate::window::host) fn layered_frame(&self, live_resize: bool, punch: rune_media::native_surface::PunchState) -> crate::platform::macos::video_layer::Frame {
         let rt = self.app.rt();
         let config = self.win.as_ref().map(|w| &w.config);
         let captured = rt.has_pending_frame_captures() || rt.has_pending_subtree_captures();
         crate::platform::macos::video_layer::Frame {
             scale: rt.window_scale(),
             blended: config.is_some_and(|c| c.alpha_mode == wgpu::CompositeAlphaMode::PostMultiplied),
-            punch_ready,
+            punch,
             plain: !self.options.transparent
                 && self.macos_window.color_space == crate::MacColorSpace::Srgb
                 && !config.is_some_and(crate::window::is_wide_color_config)

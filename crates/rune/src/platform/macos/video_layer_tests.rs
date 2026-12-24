@@ -111,7 +111,7 @@ fn layers() -> (VideoLayers, Retained<AnyObject>) {
 }
 
 fn frame() -> Frame {
-    Frame { scale: 1.0, blended: true, punch_ready: true, plain: true }
+    Frame { scale: 1.0, blended: true, punch: PunchState::Ready, plain: true }
 }
 
 /// A frame the window paints and presents. Returns whether its layers present with it.
@@ -241,9 +241,12 @@ fn a_replaced_frame_is_kept_while_the_window_server_reads_it() {
     layers.wake(soon);
     assert_eq!(released.load(Ordering::SeqCst), 0, "still on screen");
     assert!(layers.deadline().is_some(), "and looked at again");
+    let later = soon + Duration::from_secs(2);
+    layers.wake(later);
+    assert_eq!(released.load(Ordering::SeqCst), 0, "never force-released while in use");
     // SAFETY: as above.
     unsafe { IOSurfaceDecrementUseCount(first) };
-    layers.wake(soon + LOOK_AGAIN);
+    layers.wake(later + LOOK_AGAIN_SLOW);
     assert_eq!(released.load(Ordering::SeqCst), 1);
     // The same when the picture leaves the window, or the window hides.
     // SAFETY: as above.
@@ -264,6 +267,77 @@ fn a_replaced_frame_is_kept_while_the_window_server_reads_it() {
     assert_eq!(left, 1);
 }
 
+#[test]
+fn a_third_unchanged_paint_does_not_pin_the_previous_frame_across_swap() {
+    let (mut layers, _root) = layers();
+    let released = Arc::new(AtomicUsize::new(0));
+    let a = NativeSurface::new();
+    let push = |pixel| {
+        let released = released.clone();
+        let buffer = rgba_buffer(64, 48, ColorInfo::default(), |_, _| pixel).on_release(move || {
+            released.fetch_add(1, Ordering::SeqCst);
+        });
+        a.push(buffer, 0).unwrap();
+    };
+    push(DIALOG);
+    let draws = [draw(&a, [20.0, 20.0, 64.0, 48.0])];
+    paint(&mut layers, &draws, &[]);
+    paint(&mut layers, &draws, &[]);
+    assert!(layers.shows(a.key()));
+    // Third paint with identical place and revision takes `present`'s early return; it must clear
+    // `entry.next` and release `PresentFlag::video_layers`.
+    let mut flag = layers.flag.get();
+    flag.video_layers(true);
+    layers.flag.set(flag);
+    assert!(!paint(&mut layers, &draws, &[]));
+    assert!(!layers.flag.get().written(), "prepared early return must reset PresentFlag");
+    assert!(layers.entries.iter().all(|e| e.next.is_none()));
+
+    push(BANNER);
+    assert!(layers.swap(&draws, frame()));
+    assert_eq!(released.load(Ordering::SeqCst), 0, "waits one post-flush tick before releasing");
+    layers.wake(crate::time::now() + LOOK_AGAIN);
+    assert_eq!(released.load(Ordering::SeqCst), 1, "entry.next must not pin the first frame");
+}
+
+#[test]
+fn cancel_clear_and_failed_punch_leave_no_stale_state() {
+    let (mut layers, _root) = layers();
+    let a = NativeSurface::new();
+    show(&a, DIALOG);
+    let draws = [draw(&a, [20.0, 20.0, 64.0, 48.0])];
+    paint(&mut layers, &draws, &[]);
+    paint(&mut layers, &draws, &[]);
+    assert!(layers.shows(a.key()));
+
+    // Plan removing `a`, then miss the drawable and cancel: `a` is still mounted and stays tracked.
+    assert!(layers.plan(&[], &[], frame()));
+    let mut flag = layers.flag.get();
+    flag.video_layers(true);
+    layers.flag.set(flag);
+    layers.cancel(None);
+    assert!(!layers.prepared && layers.leaving.is_empty());
+    assert!(layers.shows(a.key()));
+    assert_eq!(layers.punched(), [a.key()]);
+    assert!(!layers.flag.get().written());
+
+    // `clear` also clears `PresentFlag::video_layers`.
+    let mut flag = layers.flag.get();
+    flag.video_layers(true);
+    layers.flag.set(flag);
+    layers.clear();
+    assert!(!layers.flag.get().written());
+    assert!(!layers.any());
+
+    // A permanently failed punch pipeline must neither spin `again` nor request blending.
+    let (mut fresh, _root) = layers();
+    let failed = Frame { blended: false, punch: PunchState::Failed, ..frame() };
+    fresh.plan(&draws, &[], failed);
+    let _ = fresh.take_again();
+    fresh.plan(&draws, &[], failed);
+    assert!(!fresh.take_again() && !fresh.needs_frame() && fresh.punched().is_empty());
+}
+
 /// A window as Core Animation composites it: Rune's own pixels, with their holes, over the layers.
 struct Screen {
     layers: VideoLayers,
@@ -282,8 +356,12 @@ impl Screen {
         let device = MTLCreateSystemDefaultDevice()?;
         let queue = device.newCommandQueue()?;
         let mut renderer = SurfaceRenderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
-        while !renderer.punch_ready() {
-            std::thread::sleep(Duration::from_millis(2));
+        loop {
+            match renderer.punch_state() {
+                PunchState::Ready => break,
+                PunchState::Building => std::thread::sleep(Duration::from_millis(2)),
+                PunchState::Failed => panic!("punch pipeline failed to compile"),
+            }
         }
         let target = crate::render::Offscreen::new(&gpu.device, W, H);
         let (layers, root) = layers();

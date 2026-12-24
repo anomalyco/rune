@@ -236,7 +236,7 @@ impl SurfaceRenderer {
                 continue;
             }
             let key = d.surface.key();
-            let punched = self.punch.is_some() && self.punched.contains(&key);
+            let punched = self.punched.contains(&key) && self.punch.iter().any(|(f, _)| *f == self.punch_format);
             // On Windows the clip's frame is the decoder's either way.
             let hole = (punched && cfg!(target_os = "macos")).then(|| frame.meta.display.display_size());
             let imported = if hole.is_some() {
@@ -588,8 +588,12 @@ impl SurfaceRenderer {
         format: wgpu::TextureFormat,
         blend: Blend,
     ) {
-        match (&self.punch, self.draws[index].punch) {
-            (Some(punch), true) => {
+        let punch = self.draws[index]
+            .punch
+            .then(|| self.punch.iter().find(|(f, _)| *f == format).map(|(_, p)| p))
+            .flatten();
+        match punch {
+            Some(punch) => {
                 self.draws[index]
                     .drawn
                     .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -597,7 +601,7 @@ impl SurfaceRenderer {
                 pass.set_bind_group(0, &self.draws[index].bind, &[]);
                 pass.draw(0..4, 0..1);
             }
-            _ => self.draw_blended(pass, index, format, blend),
+            None => self.draw_blended(pass, index, format, blend),
         }
     }
 

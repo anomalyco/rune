@@ -138,8 +138,10 @@ impl Renderer {
         core pub(crate) fn async_pipelines_pending(&self) -> bool;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         core_mut pub(crate) fn set_punched_surfaces(&mut self, keys: Vec<usize>);
-        #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "media"))]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         core_mut pub(crate) fn surface_punch_ready(&mut self) -> bool;
+        #[cfg(all(target_os = "macos", feature = "media"))]
+        core_mut pub(crate) fn surface_punch_state(&mut self) -> rune_media::native_surface::PunchState;
         #[cfg(all(target_os = "windows", feature = "media"))]
         core pub(crate) fn surface_drew_isolated(&self, key: usize) -> Option<bool>;
         #[cfg(feature = "media")]

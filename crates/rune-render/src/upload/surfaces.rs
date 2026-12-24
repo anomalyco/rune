@@ -271,12 +271,23 @@ impl Renderer {
         let _ = keys;
     }
 
+    /// Compilation state of the punch pipeline for this renderer's current target format.
+    #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "media"))]
+    pub fn surface_punch_state(&mut self) -> rune_media::native_surface::PunchState {
+        let format = self.format;
+        match self.surfaces.as_mut() {
+            Some(s) => {
+                s.set_punch_format(format);
+                s.punch_state()
+            }
+            None => rune_media::native_surface::PunchState::Building,
+        }
+    }
+
     /// The punch pipeline has compiled (`set_punched_surfaces`).
     #[cfg(all(any(target_os = "windows", target_os = "macos"), feature = "media"))]
     pub fn surface_punch_ready(&mut self) -> bool {
-        self.surfaces
-            .as_mut()
-            .is_some_and(rune_media::native_surface::SurfaceRenderer::punch_ready)
+        self.surface_punch_state() == rune_media::native_surface::PunchState::Ready
     }
 
     /// Whether the last frame drew surface `key` inside an isolated layer; None when it didn't

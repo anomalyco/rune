@@ -269,6 +269,19 @@ pub struct Building {
     punch: std::sync::Mutex<Option<std::sync::mpsc::Receiver<wgpu::RenderPipeline>>>,
 }
 
+/// Compilation state of the window-hole punch pipeline for the active target format.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PunchState {
+    /// Compiled and ready to bind for the current target format.
+    Ready,
+    /// Compiling on a background thread (or awaiting initial `SurfaceRenderer` creation).
+    Building,
+    /// Thread spawn failed or the compiler worker exited before sending; do not spin-retry.
+    Failed,
+}
+
 #[cfg(any(
     not(all(target_arch = "wasm32", target_os = "unknown")),
     feature = "web-video"
@@ -451,11 +464,17 @@ pub struct SurfaceRenderer {
     /// Surfaces whose place is punched out (by key), and the pipeline that does it: the video's
     /// coverage, opacity and clip, writing `dst * (1 - coverage)` to colour and alpha alike.
     punched: Vec<usize>,
-    punch: Option<wgpu::RenderPipeline>,
+    /// Target format the window's main pass currently punches into (updated on live reblend).
+    punch_format: wgpu::TextureFormat,
+    /// Compiled punch pipelines keyed by target `TextureFormat`.
+    punch: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     /// What a punched draw samples on macOS (`frame::stand_in`).
     stand_in: Option<Arc<Imported>>,
     #[cfg(not(target_arch = "wasm32"))]
-    punch_building: Option<std::sync::mpsc::Receiver<wgpu::RenderPipeline>>,
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+    punch_building: Option<(wgpu::TextureFormat, std::sync::mpsc::Receiver<wgpu::RenderPipeline>)>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    punch_failed: Vec<wgpu::TextureFormat>,
     srgb_blend: bool,
     /// Current Extended Dynamic Range headroom multiplier (`>= 1.0`, default `1.0`).
     /// Applied on floating-point linear targets when tone-mapping `Transfer::Pq` and

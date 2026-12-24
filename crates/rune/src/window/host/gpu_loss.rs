@@ -255,7 +255,15 @@ impl Host {
             invalid.then(|| w.native.mode.handover().map(crate::platform::win32::dcomp_handover::Handover::topmost)).flatten()
         };
         #[cfg(target_os = "macos")]
-        w.native.slot_wake.detach_surface(w.surface.as_ref());
+        {
+            #[cfg(feature = "media")]
+            w.native.video_layers.clear();
+            let flag_cell = w.native.materials.present_flag();
+            let mut flag = flag_cell.get();
+            flag.reset_written();
+            flag_cell.set(flag);
+            w.native.slot_wake.detach_surface(w.surface.as_ref());
+        }
         drop(w.surface.take());
         #[cfg(target_os = "windows")]
         let visual_res: Result<Option<*mut std::ffi::c_void>, String> = if let Some(topmost) = lost_topmost {

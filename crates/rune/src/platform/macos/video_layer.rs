@@ -19,14 +19,15 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::time::Duration;
 
-use objc2::msg_send;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, Bool};
+use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use rune_media::native_surface::macos::PixelBuffer;
-use rune_media::native_surface::{ImageFilter, SurfaceDraw, place};
+use rune_media::native_surface::{ImageFilter, PunchState, SurfaceDraw, place};
 use rune_paint::{Blend, Instance, Kind};
 
 use crate::system_material::{CONTENT_LAYER_Z_POSITION, PresentFlag};
@@ -42,8 +43,14 @@ const OPAQUE_AFTER: Duration = Duration::from_secs(2);
 /// It keeps a replaced one until the next refresh (at most 22 ms later on a 60 Hz display).
 const LOOK_AGAIN: Duration = Duration::from_millis(25);
 
-/// A display that stopped taking frames doesn't keep its producer waiting any longer than this.
-const LET_GO: Duration = Duration::from_secs(1);
+/// Minimum delay before checking `IOSurfaceIsInUse` on a newly replaced frame, because
+/// `CATransaction::commit()` does not flush until an enclosing implicit transaction ends.
+const POST_FLUSH_WAIT: Duration = Duration::from_millis(4);
+
+/// After a retired frame stays in use this long (e.g. a sleeping display), poll less often
+/// instead of force-releasing a surface the window server may still be scanning out.
+const SLOW_AFTER: Duration = Duration::from_secs(1);
+const LOOK_AGAIN_SLOW: Duration = Duration::from_millis(250);
 
 /// What a window's frame is like for the pictures in it.
 #[derive(Clone, Copy, Debug)]
@@ -51,8 +58,8 @@ pub(crate) struct Frame {
     pub(crate) scale: f32,
     /// The Metal layer is composited over what is under it.
     pub(crate) blended: bool,
-    /// The pipeline that punches a picture's place out has compiled.
-    pub(crate) punch_ready: bool,
+    /// Compilation state of the pipeline that punches a picture's place out.
+    pub(crate) punch: PunchState,
     /// An opaque sRGB window that is neither being resized nor captured.
     pub(crate) plain: bool,
 }
@@ -110,7 +117,7 @@ pub(crate) struct VideoLayers {
     flag: Rc<Cell<PresentFlag>>,
     entries: Vec<Entry>,
     /// Pictures no longer drawn, whose layers go as this frame presents.
-    leaving: Vec<OnLayer>,
+    leaving: Vec<(usize, OnLayer)>,
     /// Replaced frames the window server may still be reading, and since when.
     retired: Vec<(PixelBuffer, Instant)>,
     look_again: Option<Instant>,
@@ -218,7 +225,13 @@ impl VideoLayers {
         if !draws.is_empty() {
             let host = crate::gpu::with_layer(surface, host_layers).flatten();
             if self.host.as_ref().map(|h| Retained::as_ptr(&h.metal)) != host.as_ref().map(|h| Retained::as_ptr(&h.metal)) {
+                let had_host = self.host.is_some();
                 self.clear();
+                if had_host {
+                    let mut flag = self.flag.get();
+                    flag.reset_written();
+                    self.flag.set(flag);
+                }
                 self.host = host;
             }
         }
@@ -250,8 +263,11 @@ impl VideoLayers {
                 self.again = true;
                 continue;
             }
+            if frame.punch == PunchState::Failed {
+                continue;
+            }
             wanted = true;
-            if frame.blended && frame.punch_ready {
+            if frame.blended && frame.punch == PunchState::Ready {
                 let layer = entry.now.as_ref().map(|now| now.layer.clone()).or_else(new_layer);
                 entry.next = layer.map(|layer| OnLayer { layer, place, picture });
             } else if !self.alpha_refused {
@@ -261,8 +277,8 @@ impl VideoLayers {
         let leaving = &mut self.leaving;
         self.entries.retain_mut(|e| {
             let drawn = draws.iter().any(|d| d.surface.key() == e.key);
-            if !drawn {
-                leaving.extend(e.now.take());
+            if !drawn && let Some(now) = e.now.take() {
+                leaving.push((e.key, now));
             }
             drawn
         });
@@ -298,12 +314,20 @@ impl VideoLayers {
             (Some(next), Some(now)) => next.place == now.place && next.picture.revision == now.picture.revision,
             _ => false,
         };
-        if !std::mem::take(&mut self.prepared) || self.leaving.is_empty() && self.entries.iter().all(same) {
-            return present();
+        let was_prepared = std::mem::take(&mut self.prepared);
+        if !was_prepared || (self.leaving.is_empty() && self.entries.iter().all(same)) {
+            for entry in &mut self.entries {
+                entry.next = None;
+            }
+            present();
+            if was_prepared {
+                self.release_present_flag(surface);
+            }
+            return;
         }
         let now = crate::time::now();
         let transaction = Transaction::begin();
-        for gone in std::mem::take(&mut self.leaving) {
+        for (_, gone) in std::mem::take(&mut self.leaving) {
             self.take_off(gone, now);
         }
         for i in 0..self.entries.len() {
@@ -326,9 +350,7 @@ impl VideoLayers {
         present();
         drop(transaction);
         self.release_unused(now);
-        if let Some(surface) = surface {
-            self.present_in_transaction(false, surface);
-        }
+        self.release_present_flag(surface);
     }
 
     /// Shows the newest frames of the pictures on layers, in a window with nothing else to
@@ -370,22 +392,57 @@ impl VideoLayers {
         true
     }
 
+    /// Discards an unpresented `prepare` plan after a missed drawable so a later pose-only frame
+    /// cannot commit stale `entry.next` / `leaving` state or keep `presentsWithTransaction` set.
+    pub(crate) fn cancel(&mut self, surface: Option<&wgpu::Surface<'_>>) {
+        self.prepared = false;
+        for entry in &mut self.entries {
+            entry.next = None;
+        }
+        // Layers moved into `leaving` during `plan` are still mounted until `present` runs.
+        for (key, gone) in std::mem::take(&mut self.leaving) {
+            if let Some(entry) = self.entries.iter_mut().find(|e| e.key == key) {
+                if entry.now.is_none() {
+                    entry.now = Some(gone);
+                } else {
+                    self.take_off(gone, crate::time::now());
+                }
+            } else {
+                self.entries.push(Entry { key, last: None, next: None, now: Some(gone) });
+            }
+        }
+        self.release_present_flag(surface);
+    }
+
     /// Takes every picture off its layer: the window hid, closes or lost its GPU.
     pub(crate) fn clear(&mut self) {
-        let now = crate::time::now();
-        let gone: Vec<_> = self.leaving.drain(..).chain(self.entries.drain(..).filter_map(|e| e.now)).collect();
-        if !gone.is_empty() {
-            let _transaction = Transaction::begin();
-            for gone in gone {
-                self.take_off(gone, now);
+        let gone: Vec<_> = self
+            .leaving
+            .drain(..)
+            .map(|(_, gone)| gone)
+            .chain(self.entries.drain(..).filter_map(|e| e.now))
+            .collect();
+        if !gone.is_empty() || !self.retired.is_empty() {
+            let now = crate::time::now();
+            if !gone.is_empty() {
+                let _transaction = Transaction::begin();
+                for gone in gone {
+                    self.take_off(gone, now);
+                }
             }
+            self.schedule_look_again(now);
+        } else {
+            self.look_again = None;
+        }
+        self.release_present_flag(None);
+        if self.on {
+            PixelBuffer::clear_tagged_io_surfaces();
         }
         self.host = None;
         self.prepared = false;
         self.again = false;
         self.pending_alpha = None;
         self.opaque = Opaque::Idle;
-        self.look_again = (!self.retired.is_empty()).then(|| now + LOOK_AGAIN);
     }
 
     fn take_off(&mut self, gone: OnLayer, now: Instant) {
@@ -396,12 +453,24 @@ impl VideoLayers {
         self.retired.push((gone.picture.buffer, now));
     }
 
-    /// Hands back the replaced frames the window server has finished with.
+    /// Hands back the replaced frames the window server has finished with. Never force-releases a
+    /// surface while `IOSurfaceIsInUse` remains true, and waits one post-flush tick before
+    /// inspecting newly replaced frames.
     fn release_unused(&mut self, now: Instant) {
         self.retired.retain(|(buffer, since)| {
-            buffer.io_surface_is_in_use() && now.saturating_duration_since(*since) < LET_GO
+            now.saturating_duration_since(*since) < POST_FLUSH_WAIT || buffer.io_surface_is_in_use()
         });
-        self.look_again = (!self.retired.is_empty()).then(|| now + LOOK_AGAIN);
+        self.schedule_look_again(now);
+    }
+
+    fn schedule_look_again(&mut self, now: Instant) {
+        self.look_again = (!self.retired.is_empty()).then(|| {
+            let all_old = self
+                .retired
+                .iter()
+                .all(|(_, since)| now.saturating_duration_since(*since) >= SLOW_AFTER);
+            now + if all_old { LOOK_AGAIN_SLOW } else { LOOK_AGAIN }
+        });
     }
 
     /// Returns whether drawables start to present in the current transaction with this call.
@@ -414,11 +483,113 @@ impl VideoLayers {
         }
         changed == Some(true)
     }
+
+    fn release_present_flag(&self, surface: Option<&wgpu::Surface<'_>>) {
+        if let Some(surface) = surface {
+            self.present_in_transaction(false, surface);
+            return;
+        }
+        let mut flag = self.flag.get();
+        let changed = flag.video_layers(false);
+        self.flag.set(flag);
+        if let Some(on) = changed
+            && let Some(host) = &self.host
+            && MainThreadMarker::new().is_some()
+        {
+            // SAFETY: `host.metal` is a live retained layer on the main thread; tests use a plain
+            // `CALayer` stand-in, so check `respondsToSelector:` before calling `CAMetalLayer`'s setter.
+            unsafe {
+                let responds: Bool =
+                    msg_send![&*host.metal, respondsToSelector: sel!(setPresentsWithTransaction:)];
+                if responds.as_bool() {
+                    let _: () = msg_send![&*host.metal, setPresentsWithTransaction: Bool::new(on)];
+                }
+            }
+        }
+    }
+}
+
+struct Orphaned {
+    buffers: Vec<PixelBuffer>,
+    running: bool,
+}
+
+static ORPHANED: Mutex<Orphaned> = Mutex::new(Orphaned {
+    buffers: Vec::new(),
+    running: false,
+});
+
+/// Holds `PixelBuffer`s still marked `IOSurfaceIsInUse` when `VideoLayers` drops on a single
+/// shared background thread until the window server releases them.
+fn retire_in_background(mut buffers: Vec<PixelBuffer>) {
+    let spawn = {
+        let mut state = ORPHANED.lock().unwrap_or_else(|e| e.into_inner());
+        state.buffers.append(&mut buffers);
+        if state.running {
+            false
+        } else {
+            state.running = true;
+            true
+        }
+    };
+    if !spawn {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("rune-video-retire".into())
+        .spawn(|| {
+            let mut ticks = 0u32;
+            loop {
+                std::thread::sleep(if ticks < 40 { LOOK_AGAIN } else { LOOK_AGAIN_SLOW });
+                ticks = ticks.saturating_add(1);
+                let mut done = Vec::new();
+                let empty = {
+                    let mut state = ORPHANED.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut i = 0;
+                    while i < state.buffers.len() {
+                        if state.buffers[i].io_surface_is_in_use() {
+                            i += 1;
+                        } else {
+                            done.push(state.buffers.swap_remove(i));
+                        }
+                    }
+                    if state.buffers.is_empty() {
+                        state.running = false;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !done.is_empty() {
+                    autoreleasepool(|_| drop(done));
+                }
+                if empty {
+                    return;
+                }
+            }
+        });
+    if spawned.is_err() {
+        let leaked = {
+            let mut state = ORPHANED.lock().unwrap_or_else(|e| e.into_inner());
+            state.running = false;
+            std::mem::take(&mut state.buffers)
+        };
+        drop(leaked);
+    }
 }
 
 impl Drop for VideoLayers {
     fn drop(&mut self) {
         self.clear();
+        let still_in_use: Vec<PixelBuffer> = self
+            .retired
+            .drain(..)
+            .map(|(buffer, _)| buffer)
+            .filter(PixelBuffer::io_surface_is_in_use)
+            .collect();
+        if !still_in_use.is_empty() {
+            retire_in_background(still_in_use);
+        }
     }
 }
 

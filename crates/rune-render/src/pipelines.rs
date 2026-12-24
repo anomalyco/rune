@@ -549,6 +549,8 @@ impl Renderer {
         #[cfg(feature = "media")]
         if let Some(s) = &mut self.surfaces {
             s.set_srgb_blend(self.srgb_blend);
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            s.set_punch_format(format);
         }
         if self.layer_format() != old_layer_fmt {
             self.invalidate_layer_format(old_layer_fmt);

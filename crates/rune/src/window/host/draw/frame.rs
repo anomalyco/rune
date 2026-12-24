@@ -26,6 +26,14 @@ impl FrameHost for WindowFrame<'_> {
                 let native = &mut w.native;
                 native.video_layers.release(native.mode.handover());
             }
+            #[cfg(all(target_os = "macos", feature = "media"))]
+            if let Some(w) = self.host.win.as_mut() {
+                let had_layers = w.native.video_layers.any();
+                w.native.video_layers.clear();
+                if had_layers {
+                    crate::window::Presented::invalidate(&mut w.presented);
+                }
+            }
             self.state.frame_scope.end();
             self.host.covered_frame();
             return Gate::Skip;
@@ -132,6 +140,14 @@ impl FrameHost for WindowFrame<'_> {
             if !l.natively_occluded() {
                 l.native.prime.stop();
             } else if !l.native.prime.presumes() {
+                #[cfg(feature = "media")]
+                {
+                    let had_layers = l.native.video_layers.any();
+                    l.native.video_layers.clear();
+                    if had_layers {
+                        crate::window::Presented::invalidate(&mut l.presented);
+                    }
+                }
                 self.host.meter.skipped();
                 self.state.frame_scope.end();
                 self.host.missed_frame(Missed::Occluded, false);
@@ -164,6 +180,12 @@ impl FrameHost for WindowFrame<'_> {
                 .is_some_and(|p| p.defers_start(crate::time::now()));
         #[cfg(not(target_os = "macos"))]
         let deferred = false;
+        #[cfg(target_os = "macos")]
+        let live_resize =
+            !hidden && (self.resizing || crate::platform::macos::in_live_resize(&l.window));
+        #[cfg(not(target_os = "macos"))]
+        let live_resize = self.resizing;
+        self.state.live_resize = live_resize;
         #[cfg(target_os = "macos")]
         let slot_retry = l.native.slot_wake.take_active_retry();
         #[cfg(target_os = "macos")]
@@ -223,6 +245,14 @@ impl FrameHost for WindowFrame<'_> {
             {
                 Some(shown)
             } else {
+                #[cfg(feature = "media")]
+                {
+                    let had_layers = l.native.video_layers.any();
+                    l.native.video_layers.clear();
+                    if had_layers {
+                        crate::window::Presented::invalidate(&mut l.presented);
+                    }
+                }
                 self.host.meter.skipped();
                 self.state.frame_scope.end();
                 self.host.missed_frame(Missed::Occluded, false);
@@ -249,13 +279,7 @@ impl FrameHost for WindowFrame<'_> {
         if !hidden {
             self.host.meter.redraw(l.paced_for_stats() || deferred);
         }
-        #[cfg(target_os = "macos")]
-        let live_resize =
-            !hidden && (self.resizing || crate::platform::macos::in_live_resize(&l.window));
-        #[cfg(not(target_os = "macos"))]
-        let live_resize = self.resizing;
         self.state.hidden = hidden;
-        self.state.live_resize = live_resize;
         self.state.target = target;
         self.state.urgent_admitted = urgent_admitted;
         #[cfg(target_os = "macos")]

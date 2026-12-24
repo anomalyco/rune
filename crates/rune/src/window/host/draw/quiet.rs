@@ -352,7 +352,7 @@ impl WindowFrame<'_> {
     /// Shows the newest pictures on layers. False when the window has to draw after all.
     #[cfg(all(target_os = "macos", feature = "media"))]
     pub(super) fn swap_layered_pictures(&mut self) -> bool {
-        let frame = self.host.layered_frame(self.state.live_resize, false);
+        let frame = self.host.layered_frame(self.state.live_resize, rune_media::native_surface::PunchState::Building);
         let rt = self.host.app.rt();
         self.host
             .win
