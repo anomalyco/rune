@@ -16,7 +16,7 @@ use crate::scroll::{PendingScroll, ScrollState};
 use crate::sources::{Compiled, Sources};
 use crate::task::{self, Sched};
 use crate::ui::host::HostNode;
-use crate::ui::view::{mix, mix_salt, prefixed_key};
+use crate::ui::view::{mix_salt, mix_version, prefixed_key};
 use crate::ui::{Callback, Event, Palette};
 use crate::vm::{Base, Vm, export_fn_in_ctx};
 use crate::workers::Shared;
@@ -150,8 +150,22 @@ impl Script {
         self.surface(cx, "render")
     }
 
+    /// Renders and memoizes the entry module's `render(view)` surface, mixing `extra_salt` into
+    /// the surface memo key.
+    pub fn view_with_salt<S: 'static>(&self, cx: &Cx<S>, extra_salt: u64) -> El {
+        self.surface_with_salt(cx, "render", extra_salt)
+    }
+
     /// Renders and memoizes the entry module's `name(view)` surface.
     pub fn surface<S: 'static>(&self, cx: &Cx<S>, name: &str) -> El {
+        self.surface_with_salt(cx, name, 0)
+    }
+
+    /// Renders and memoizes the entry module's `name(view)` surface, mixing `extra_salt` into
+    /// the surface memo key so host-owned state read by [`HostNode`]s (such as a
+    /// [`rune::TextEdit`] hash during IME preedit or caret movement) invalidates this surface
+    /// without flushing inner `view.Memo`, `ui.each`, `ui.virtualList`, or frozen template caches.
+    pub fn surface_with_salt<S: 'static>(&self, cx: &Cx<S>, name: &str, extra_salt: u64) -> El {
         let i = &self.inner;
         let dark = cx.system_dark();
         i.dark.set(dark);
@@ -160,7 +174,8 @@ impl Script {
         let tag = i.current_event_tag();
         let id = prefixed_key(&i.prefix, name, tag);
         let salt = mix_salt(i.salt.get(), dark, reduced, tag);
-        rune::memo::memo_with_hash(id.as_str(), mix(i.version.get(), salt), || {
+        let version = mix_version(i.version.get(), salt, extra_salt);
+        rune::memo::memo_with_hash(id.as_str(), version, || {
             i.render::<S>(name, dark, reduced).key(id.as_str())
         })
     }
@@ -797,3 +812,8 @@ mod router_tests;
 #[cfg(feature = "compiler")]
 #[path = "retained_tests.rs"]
 mod retained_tests;
+
+#[cfg(test)]
+#[cfg(feature = "compiler")]
+#[path = "surface_salt_tests.rs"]
+mod surface_salt_tests;
