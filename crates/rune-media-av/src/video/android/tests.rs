@@ -6,11 +6,11 @@ use super::bridge::{
 };
 use super::state::{
     AndroidMediaHost, FrameTimingDecision, JniSessionAction, JniSessionEvent, JniSessionState,
-    LATE_DROP_THRESHOLD_US, clamp_pts, compute_frame_delay_ms, decode_frame_to_byte_frame,
-    effective_gain, frame_duration_from_fps, meta_from_status, next_due, normalize_duration_us,
-    orient_from_rotation_degrees, resolve_source_for_open, run_android_turn,
-    sanitize_playback_rate, sanitize_time, secs_to_us, step_jni_session, us_to_secs,
-    validate_headers, validate_source_syntax, validate_url,
+    LATE_DROP_THRESHOLD_US, apply_background_pause, clamp_pts, compute_frame_delay_ms,
+    decode_frame_to_byte_frame, effective_gain, frame_duration_from_fps, meta_from_status,
+    next_due, normalize_duration_us, orient_from_rotation_degrees, resolve_source_for_open,
+    run_android_turn, sanitize_playback_rate, sanitize_time, secs_to_us, step_jni_session,
+    us_to_secs, validate_headers, validate_source_syntax, validate_url,
 };
 use super::yuv::{
     MAX_FRAME_PIXELS, MAX_VIDEO_DIM, Yuv420Planes, rgba8_to_bgra_frame, yuv420_888_to_bgra_frame,
@@ -835,4 +835,145 @@ fn rgba8_to_bgra_frame_odd_and_batch_boundary_dims_swizzle_exact() {
         assert_eq!(frame.planes[0], want);
         assert!(frame.planes[1].is_empty());
     }
+}
+
+fn start_playing_clip(
+    kind: Kind,
+    rate: f32,
+) -> (Control, MockAndroidHost, MediaSource, rune_core::time::Instant) {
+    let mut ctl = Control { kind, ..Control::default() };
+    let src = MediaSource::Url("https://example.com/clip.m4a".into());
+    let now = rune_core::time::now();
+    let status = match kind {
+        Kind::Audio => AndroidSessionStatus {
+            ready: true,
+            duration_us: 30_000_000,
+            has_audio: true,
+            ..AndroidSessionStatus::default()
+        },
+        Kind::Video => AndroidSessionStatus {
+            ready: true,
+            duration_us: 30_000_000,
+            width: 640,
+            height: 360,
+            fps: 30.0,
+            has_audio: true,
+            ..AndroidSessionStatus::default()
+        },
+    };
+    let mut host = MockAndroidHost {
+        item: Some(Item::Ready),
+        meta: Some(meta_from_status(&status, kind).unwrap()),
+        ..MockAndroidHost::default()
+    };
+    step(&mut ctl, Event::Rate(rate));
+    step(&mut ctl, Event::Play);
+    let push_video = kind == Kind::Video;
+    assert!(run_android_turn(&mut ctl, &src, &[], &mut host, now, push_video));
+    assert!(run_android_turn(
+        &mut ctl,
+        &src,
+        &[],
+        &mut host,
+        now + Duration::from_millis(16),
+        push_video,
+    ));
+    assert_eq!((ctl.state(), host.rate, ctl.live()), (PlayerState::Playing, rate, true));
+    (ctl, host, src, now + Duration::from_millis(32))
+}
+
+#[test]
+fn background_pause_bumps_generation_resets_rate_and_play_resumes_audio_and_video() {
+    for (kind, rate) in [(Kind::Audio, 1.0_f32), (Kind::Audio, 1.5_f32), (Kind::Video, 1.0_f32)] {
+        let (mut ctl, mut host, src, now) = start_playing_clip(kind, rate);
+        let gen_before = ctl.generation;
+
+        // Mirrors pause_all_android_players on Activity.onStop: Kotlin sets targetRate = 0f.
+        host.rate = 0.0;
+        assert!(apply_background_pause(&mut ctl));
+        assert_eq!(ctl.state(), PlayerState::Ready);
+        assert!(!ctl.playing());
+        assert!(!ctl.live());
+        assert_eq!(ctl.generation, gen_before.wrapping_add(1));
+
+        // Second background pause while already paused is a no-op with no extra generation bump.
+        assert!(!apply_background_pause(&mut ctl));
+        assert_eq!(ctl.generation, gen_before.wrapping_add(1));
+
+        // Calling play() before any intervening player turn must still re-send SetRate(rate).
+        step(&mut ctl, Event::Play);
+        assert!(run_android_turn(&mut ctl, &src, &[], &mut host, now, kind == Kind::Video));
+        assert_eq!((ctl.state(), host.rate, ctl.live()), (PlayerState::Playing, rate, true));
+    }
+}
+
+#[test]
+fn background_pause_handles_loading_unreconciled_pause_ended_and_failed_clips() {
+    let src = MediaSource::Url("https://example.com/clip.m4a".into());
+    let now = rune_core::time::now();
+
+    // 1. Playing while still Loading: pauses, bumps generation, and stays paused once Ready.
+    let mut loading_ctl = Control { kind: Kind::Audio, ..Control::default() };
+    let mut loading_host = MockAndroidHost::default();
+    step(&mut loading_ctl, Event::Play);
+    assert!(run_android_turn(&mut loading_ctl, &src, &[], &mut loading_host, now, false));
+    assert_eq!(loading_ctl.state(), PlayerState::Loading);
+    assert!(loading_ctl.playing());
+    let loading_gen = loading_ctl.generation;
+    assert!(apply_background_pause(&mut loading_ctl));
+    assert!(!loading_ctl.playing());
+    assert_eq!(loading_ctl.generation, loading_gen.wrapping_add(1));
+    let status = AndroidSessionStatus {
+        ready: true,
+        duration_us: 10_000_000,
+        has_audio: true,
+        ..AndroidSessionStatus::default()
+    };
+    loading_host.item = Some(Item::Ready);
+    loading_host.meta = Some(meta_from_status(&status, Kind::Audio).unwrap());
+    assert!(!run_android_turn(
+        &mut loading_ctl,
+        &src,
+        &[],
+        &mut loading_host,
+        now + Duration::from_millis(16),
+        false,
+    ));
+    assert_eq!((loading_ctl.state(), loading_host.rate), (PlayerState::Ready, 0.0));
+
+    // 2. Unreconciled Event::Pause (Run::Paused while Stage::Ready.rate is still 1.0) followed
+    //    by onStop: does not spuriously bump generation, yet clears Stage::Ready.rate so an
+    //    immediate play() still reconciles SetRate(1.0).
+    let (mut ctl, mut host, src, next_now) = start_playing_clip(Kind::Audio, 1.0);
+    step(&mut ctl, Event::Pause);
+    let gen_paused = ctl.generation;
+    host.rate = 0.0;
+    assert!(!apply_background_pause(&mut ctl));
+    assert_eq!(ctl.generation, gen_paused);
+    assert!(!ctl.live());
+    step(&mut ctl, Event::Play);
+    assert!(run_android_turn(&mut ctl, &src, &[], &mut host, next_now, false));
+    assert_eq!((ctl.state(), host.rate), (PlayerState::Playing, 1.0));
+
+    // 3. Ended and Failed clips are left untouched without bumping generation.
+    host.ended = true;
+    host.current_time = 30.0;
+    assert!(!run_android_turn(
+        &mut ctl,
+        &src,
+        &[],
+        &mut host,
+        next_now + Duration::from_millis(16),
+        false,
+    ));
+    assert_eq!(ctl.state(), PlayerState::Ended);
+    let ended_gen = ctl.generation;
+    assert!(!apply_background_pause(&mut ctl));
+    assert_eq!((ctl.state(), ctl.generation), (PlayerState::Ended, ended_gen));
+
+    ctl.fail("decoder error".into());
+    let failed_gen = ctl.generation;
+    assert!(!apply_background_pause(&mut ctl));
+    assert!(matches!(ctl.state(), PlayerState::Failed(_)));
+    assert_eq!(ctl.generation, failed_gen);
 }
