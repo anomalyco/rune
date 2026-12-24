@@ -6,6 +6,9 @@
 //! bounds checks, PTS sync/clamping, and lifecycle state transitions without an Android emulator.
 
 pub mod bridge;
+mod focus;
+#[cfg(test)]
+mod focus_tests;
 mod hls;
 #[cfg(test)]
 mod hls_tests;
@@ -15,7 +18,7 @@ mod tests;
 pub(crate) mod yuv;
 
 #[cfg(target_os = "android")]
-use self::bridge::{AndroidOpenSpec, AndroidPlayerSession, AndroidSourceSpec};
+use self::bridge::{AndroidAudioFocusState, AndroidOpenSpec, AndroidPlayerSession, AndroidSourceSpec};
 #[cfg(target_os = "android")]
 use self::state::{
     AndroidMediaHost, clamp_pts, decode_frame_to_byte_frame, decode_frame_to_pooled_frame,
@@ -212,6 +215,13 @@ impl AndroidMediaHost for LiveAndroidHost<'_> {
 
     fn ended(&self) -> bool {
         self.native.session.as_ref().is_some_and(|s| s.status().ended)
+    }
+
+    fn audio_focus(&self) -> AndroidAudioFocusState {
+        self.native
+            .session
+            .as_ref()
+            .map_or(AndroidAudioFocusState::Active, |s| s.status().audio_focus)
     }
 
     fn take_frame(&mut self) -> Option<Result<(PooledByteFrame, Orient, f64), String>> {
