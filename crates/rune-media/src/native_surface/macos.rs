@@ -616,8 +616,8 @@ impl Importer {
         }
         let mut raw = null_mut();
         let mut create = |metal: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>| {
-            // SAFETY: `metal` is a live `MTLDevice` and `raw` is a valid out-pointer.
             check(
+                // SAFETY: `metal` is a live `MTLDevice` and `raw` is a valid out-pointer.
                 unsafe { CVMetalTextureCache::create(None, None, metal, None, NonNull::from(&mut raw)) },
                 "CVMetalTextureCacheCreate",
             )

@@ -162,7 +162,11 @@ fn callback_concurrent_reset_and_on_tick_never_tears_or_leaks() {
         } else {
             let (target, fired) = cb.take_target();
             if target != 0 || fired != 0 {
-                assert_eq!(target, fired + 24, "reset must never tear (target, fired_at)");
+                assert_eq!(
+                    target,
+                    fired + 24,
+                    "reset must never tear (target, fired_at)"
+                );
             }
         }
     }
