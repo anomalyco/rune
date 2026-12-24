@@ -330,7 +330,7 @@ fn cancel_clear_and_failed_punch_leave_no_stale_state() {
     assert!(!layers.any());
 
     // A permanently failed punch pipeline must neither spin `again` nor request blending.
-    let (mut fresh, _root) = layers();
+    let (mut fresh, _root) = self::layers();
     let failed = Frame { blended: false, punch: PunchState::Failed, ..frame() };
     fresh.plan(&draws, &[], failed);
     let _ = fresh.take_again();
