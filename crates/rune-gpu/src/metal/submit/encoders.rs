@@ -252,7 +252,7 @@ impl Shared {
             if !lazy.has_uninit() {
                 continue;
             }
-            let needed = lazy.uninit_in(range);
+            let mut needed = lazy.uninit_in(range);
             if needed.is_empty() {
                 continue;
             }
@@ -341,6 +341,12 @@ impl Shared {
                     cb.waitUntilCompleted();
                 }
                 st = self.lock();
+                self.flush_held(&mut st);
+                needed = lazy.uninit_in(range);
+                if needed.is_empty() {
+                    cleared_on_gpu = true;
+                    break;
+                }
             }
             if cleared_on_gpu {
                 continue;

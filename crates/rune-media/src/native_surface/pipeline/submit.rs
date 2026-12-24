@@ -117,9 +117,7 @@ impl SurfaceRenderer {
             return index;
         }
         #[cfg(target_os = "macos")]
-        let had_pending_wake = self.importer.take_pending_wake();
-        #[cfg(not(target_os = "macos"))]
-        let had_pending_wake = false;
+        self.importer.take_pending_wake();
         #[cfg(target_os = "windows")]
         let direct_decoded: Vec<(Arc<windows::DecodedPlanes>, u64)> = direct
             .iter()
@@ -139,26 +137,11 @@ impl SurfaceRenderer {
             self.queries_used
                 .swap(false, std::sync::atomic::Ordering::AcqRel)
         });
-        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-        let native_metal = rune_gpu::metal::raw_device(&self.device).is_some();
-        #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
-        let native_metal = false;
-        let any_observed = frames.iter().any(|(s, _, _)| s.observed());
-        // On Rune's native Metal backend, command-buffer `Keep` lists already retain each
-        // imported `PixelBuffer`'s `PlaneOwner` until GPU completion, so unobserved draws with no
-        // direct-import lease or `Frame::release` guard need no `on_submitted_work_done` closure.
-        let needs_callback = queries.is_some()
-            || !native_metal
-            || any_observed
-            || !direct.is_empty()
-            || frames
-                .iter()
-                .any(|(_, imp, _)| imp._lease.is_some() || imp.frame.release.is_some());
         // Notify before installing the GPU handler: completion may race queue.submit returning.
-        if needs_callback {
-            for (surface, _, t) in &frames {
-                surface.report(t.clone());
-            }
+        // Kept for all real (non-punched) draws so `NativeSurface::counts()` and `timing()` stay
+        // accurate even without an observer; punched macOS `stand_in` draws were filtered above.
+        for (surface, _, t) in &frames {
+            surface.report(t.clone());
         }
         #[cfg(target_os = "macos")]
         super::imported::stage_wgpu_waits(
@@ -267,7 +250,7 @@ impl SurfaceRenderer {
                 resolves.submit();
                 completion.wake();
             });
-        } else if needs_callback {
+        } else {
             encoder.on_submitted_work_done(move || {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 drop(direct_sems);
@@ -280,11 +263,6 @@ impl SurfaceRenderer {
                     s.report(t);
                 }
             });
-        } else {
-            #[cfg(target_os = "macos")]
-            if has_superseded {
-                encoder.on_submitted_work_done(move || drop(superseded));
-            }
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let index = super::imported::submit_with_direct_barriers(queue, encoder, direct_barriers);
@@ -296,9 +274,7 @@ impl SurfaceRenderer {
             windows::release_decoded(queue, &planes, value);
         }
         self.importer.advance_gen();
-        if needs_callback || has_superseded || had_pending_wake {
-            self.completion.wake_for_device(&self.device);
-        }
+        self.completion.wake_for_device(&self.device);
         index
     }
 

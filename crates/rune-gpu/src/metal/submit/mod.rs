@@ -267,9 +267,11 @@ pub(crate) struct State {
     pub(super) callbacks: VecDeque<(u64, Callback)>,
     /// Callbacks popped from `callbacks` and currently executing outside the state lock.
     running: usize,
-    /// True while one thread owns the ordered callback-dispatch loop (`Shared::dispatch`).
+    /// Thread currently owning the ordered callback-dispatch loop (`Shared::dispatch`), if any.
     /// Cleared only under `Shared::state` when no ready callback remains (or on unwind).
-    dispatching: bool,
+    dispatching: Option<std::thread::ThreadId>,
+    /// Threads waiting on `Shared::dispatch_done` for queued callbacks to drain.
+    dispatch_waiters: usize,
     pub(super) frames: VecDeque<FrameEntry>,
     pub(super) spare: Vec<Keep>,
     pace_thread: crate::pace_state::PaceThreadState<Arc<PaceWaiter>>,

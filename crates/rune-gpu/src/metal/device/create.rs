@@ -4,7 +4,7 @@
 #[cfg(test)]
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, OnceLock};
 
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
@@ -117,6 +117,7 @@ pub(in crate::metal) fn new(
         counter_caps,
         timestamp_period,
         state: Mutex::new(State::default()),
+        dispatch_done: Condvar::new(),
         buffers: Arc::default(),
         bind_groups: Arc::default(),
         textures: Arc::default(),

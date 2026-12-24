@@ -283,8 +283,18 @@ fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: 
         if signaled {
             shared.wait_cbs_through(target);
             shared.retire_inner(true, false);
-        } else if shared.lost.lock().message.is_none() {
-            shared.reap_if_any_completed_through(target);
+            let lost = shared.lost.lock().message.is_some();
+            if lost {
+                shared.dispatch();
+            }
+        } else {
+            let was_lost = shared.lost.lock().message.is_some();
+            if !was_lost && shared.reap_if_any_completed_through(target) {
+                let lost = shared.lost.lock().message.is_some();
+                if lost {
+                    shared.dispatch();
+                }
+            }
         }
         let now_signaled = event.signaledValue();
         let (retired, oldest_pending, lost_now) = {

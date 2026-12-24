@@ -22,10 +22,16 @@ struct DispatchGuard<'a> {
 impl Drop for DispatchGuard<'_> {
     fn drop(&mut self) {
         if self.active {
-            let mut st = self.shared.lock();
-            debug_assert!(st.running > 0);
-            st.running -= 1;
-            st.dispatching = false;
+            let notify = {
+                let mut st = self.shared.lock();
+                debug_assert!(st.running > 0);
+                st.running -= 1;
+                st.dispatching = None;
+                st.dispatch_waiters > 0
+            };
+            if notify {
+                self.shared.dispatch_done.notify_all();
+            }
         }
     }
 }
@@ -231,13 +237,13 @@ impl Shared {
     pub(in super::super) fn dispatch(&self) {
         let mut current = {
             let mut st = self.lock();
-            if st.dispatching {
+            if st.dispatching.is_some() {
                 return;
             }
             let Some(next) = self.pop_ready_callback(&mut st) else {
                 return;
             };
-            st.dispatching = true;
+            st.dispatching = Some(std::thread::current().id());
             st.running += 1;
             next
         };
@@ -267,8 +273,13 @@ impl Shared {
                 // concurrent `retire`, `after`, or `mark_lost` cannot strand a new callback.
                 debug_assert!(st.running > 0);
                 st.running -= 1;
-                st.dispatching = false;
+                st.dispatching = None;
+                let notify = st.dispatch_waiters > 0;
                 guard.active = false;
+                drop(st);
+                if notify {
+                    self.dispatch_done.notify_all();
+                }
                 break;
             }
         }
@@ -287,6 +298,63 @@ impl Shared {
         }
     }
 
+    /// Waits for another thread's active `dispatch` loop to drain queued callbacks at or before
+    /// `target` (or all queued callbacks on a lost device), skipping reentrant calls from the
+    /// dispatching thread itself. Does not block solely on an already-popped callback when no
+    /// further callback `<= target` is queued, preserving
+    /// `poll_is_not_queue_empty_while_another_thread_runs_a_callback`.
+    fn wait_queued_callbacks_through(
+        &self,
+        target: u64,
+        deadline: Option<rune_core::time::Instant>,
+    ) {
+        let me = std::thread::current().id();
+        loop {
+            let mut st = self.lock();
+            let lost = self.lost.lock().message.is_some();
+            let queued = st
+                .callbacks
+                .front()
+                .is_some_and(|(at, _)| lost || (*at <= target && *at <= st.retired));
+            if !queued {
+                return;
+            }
+            match st.dispatching {
+                Some(owner) if owner == me => return,
+                None => {
+                    drop(st);
+                    self.dispatch();
+                    continue;
+                }
+                Some(_) => {}
+            }
+            st.dispatch_waiters += 1;
+            let timed_out = if let Some(end) = deadline {
+                let now = rune_core::time::now();
+                if now >= end {
+                    st.dispatch_waiters -= 1;
+                    return;
+                }
+                let (guard, res) = self
+                    .dispatch_done
+                    .wait_timeout(st, end.saturating_duration_since(now))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st = guard;
+                res.timed_out()
+            } else {
+                st = self
+                    .dispatch_done
+                    .wait(st)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                false
+            };
+            st.dispatch_waiters -= 1;
+            if timed_out {
+                return;
+            }
+        }
+    }
+
     pub(in super::super) fn poll(
         &self,
         poll: wgpu::wgt::PollType<u64>,
@@ -296,9 +364,10 @@ impl Shared {
             timeout,
         } = poll
         else {
-            // Empty only as of the value retire ran callbacks up to: work finishing after it
-            // still has callbacks to run, so the caller polls again.
-            let done = self.retire();
+            // Check unsignaled front buffers too (O(1) `status()` read) so an errored command
+            // buffer that skipped its `MTLSharedEvent` signal still retires and fires
+            // `Callback::Lost`. Empty only as of the value retire ran callbacks up to.
+            let done = self.retire_inner(true, true);
             self.trim_spares(false);
             let st = self.lock();
             let idle = done >= st.last && st.queue_empty();
@@ -317,9 +386,10 @@ impl Shared {
         if target > last {
             return Err(wgpu::PollError::WrongSubmissionIndex(target, last));
         }
+        let mut deadline = None;
         if let Some(t) = timeout {
             if t.is_zero() {
-                let done = self.retire();
+                let done = self.retire_inner(true, true);
                 if done < target {
                     self.trim_spares(false);
                     return Err(wgpu::PollError::Timeout);
@@ -332,11 +402,36 @@ impl Shared {
                     wgpu::PollStatus::WaitSucceeded
                 });
             }
-            let ms = u64::try_from(t.as_millis()).unwrap_or(u64::MAX).max(1);
-            if self.event.signaledValue() < target
-                && !self.event.waitUntilSignaledValue_timeoutMS(target, ms)
-            {
-                return Err(wgpu::PollError::Timeout);
+            const POLL_WAIT_SLICE_MS: u64 = 50;
+            deadline = rune_core::time::now().checked_add(t);
+            let mut remaining = t;
+            while self.event.signaledValue() < target {
+                let slice_ms = u64::try_from(remaining.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .clamp(1, POLL_WAIT_SLICE_MS);
+                if self
+                    .event
+                    .waitUntilSignaledValue_timeoutMS(target, slice_ms)
+                {
+                    break;
+                }
+                // An errored command buffer can skip its shared-event signal; retire it so
+                // `Callback::Lost` runs and a finished `target` succeeds instead of timing out.
+                let done = self.retire_inner(true, true);
+                if done >= target {
+                    break;
+                }
+                match deadline {
+                    Some(end) => {
+                        let now = rune_core::time::now();
+                        if now >= end {
+                            self.trim_spares(false);
+                            return Err(wgpu::PollError::Timeout);
+                        }
+                        remaining = end.saturating_duration_since(now);
+                    }
+                    None => remaining = std::time::Duration::from_millis(POLL_WAIT_SLICE_MS),
+                }
             }
         }
         // Wait until Metal marks every command buffer through `target` completed: the shared event
@@ -344,6 +439,7 @@ impl Shared {
         // dropping resources on the event alone frees them while the command buffer still tracks them.
         self.wait_cbs_through(target);
         self.retire_inner(true, true);
+        self.wait_queued_callbacks_through(target, deadline);
         self.trim_spares(submission_index.is_none());
         let st = self.lock();
         Ok(if st.queue_empty() {
@@ -413,7 +509,7 @@ impl Shared {
             return true;
         }
         let lost = self.lost.lock().message.is_some();
-        let has_ready_cb = !st.dispatching
+        let has_ready_cb = st.dispatching.is_none()
             && st
                 .callbacks
                 .front()

@@ -2,7 +2,7 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Condvar, OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicU32;
@@ -87,6 +87,8 @@ pub(crate) struct Shared {
     /// Nanoseconds per timestamp counter tick (`83.333` on Intel Macs, `1.0` elsewhere).
     pub(super) timestamp_period: f32,
     pub(super) state: Mutex<State>,
+    /// Notified when `State::dispatching` clears to `None` while `State::dispatch_waiters > 0`.
+    pub(super) dispatch_done: Condvar,
     /// Buffers alive, for `Device::get_internal_counters`.
     pub(super) buffers: Arc<AtomicIsize>,
     /// Bind groups, textures, and render pipelines alive, likewise.
