@@ -11,6 +11,7 @@ use rune_core::fx::FxHashSet;
 
 use crate::bridge::{HostCtx, Session, Val};
 use crate::functions::{DataArgs, with_data_vals};
+use crate::lifecycle::ClockSync;
 use crate::options::{EventRouter, ScriptOptions, Shadows};
 use crate::scroll::{PendingScroll, ScrollState};
 use crate::sources::{Compiled, Sources};
@@ -55,7 +56,7 @@ pub(crate) struct Inner {
     pub(crate) reduced_motion: Cell<bool>,
     pub(crate) force_reduced_motion: Cell<bool>,
     pub(crate) clock: Cell<f64>,
-    pub(crate) clock_dirty: Cell<bool>,
+    pub(crate) clock_sync: Cell<ClockSync>,
     pub(crate) deadline: Cell<f64>,
     pub(crate) metrics: Cell<Metrics>,
     pub(crate) log: RefCell<VecDeque<LogLine>>,
@@ -394,7 +395,7 @@ impl Script {
         let vm = self.inner.vm()?;
         let out = {
             let mut session = vm.session.try_borrow_mut().ok()?;
-            self.inner.sync_sched_clock(&mut session, None);
+            self.inner.sync_sched_clock(&mut session);
             f(&mut session)
         };
         self.inner.note_schedule(&vm);
@@ -406,7 +407,7 @@ impl Script {
         let vm = self.inner.vm()?;
         let out = {
             let mut session = vm.session.try_borrow_mut().ok()?;
-            self.inner.sync_sched_clock(&mut session, None);
+            self.inner.sync_sched_clock(&mut session);
             session.with_ctx(f).ok()
         };
         self.inner.note_schedule(&vm);
@@ -446,7 +447,7 @@ impl Inner {
             reduced_motion: Cell::new(false),
             force_reduced_motion: Cell::new(false),
             clock: Cell::new(0.0),
-            clock_dirty: Cell::new(false),
+            clock_sync: Cell::new(ClockSync::WallClean),
             deadline: Cell::new(f64::INFINITY),
             metrics: Cell::new(Metrics::default()),
             log: RefCell::new(VecDeque::new()),
@@ -539,16 +540,6 @@ impl Inner {
         Some(self.run_timed(vm, &mut session, f))
     }
 
-    fn sync_sched_clock(&self, session: &mut Session, at: Option<rune::time::Instant>) {
-        if self.clock_dirty.replace(false) {
-            let (clock, at) = (self.clock.get(), at.unwrap_or_else(rune::time::now));
-            session.with_user_data_mut::<Sched, _>(|s| {
-                let synced = clock.max(s.now_at(at));
-                s.set_clock_at(synced, at);
-            });
-        }
-    }
-
     fn run_timed<R>(
         &self,
         vm: &Vm,
@@ -557,7 +548,7 @@ impl Inner {
     ) -> R {
         session.collect_pins();
         let start = rune::time::now();
-        self.sync_sched_clock(session, Some(start));
+        self.sync_sched_clock(session);
         let out = f(vm, session);
         let mut m = self.metrics.get();
         m.vm_calls += 1;
@@ -705,7 +696,12 @@ impl Inner {
 
     fn poll(&self, now: f64, tx: &mut Tx) -> bool {
         self.clock.set(now);
-        self.clock_dirty.set(true);
+        self.clock_sync.set(match self.clock_sync.get() {
+            ClockSync::WallClean | ClockSync::WallDirty { .. } => {
+                ClockSync::WallDirty { at: rune::time::now() }
+            }
+            ClockSync::HostClean | ClockSync::HostDirty => ClockSync::HostDirty,
+        });
         #[cfg(all(feature = "watch", not(target_arch = "wasm32")))]
         let reloaded = crate::watch::apply(self);
         #[cfg(not(all(feature = "watch", not(target_arch = "wasm32"))))]
