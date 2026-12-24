@@ -1,8 +1,9 @@
 use super::super::phases::{Event, Item, LOAD_PATIENCE, step};
 use super::super::{Control, Kind, MediaSource, MediaStream, Meta, PlayerState};
 use super::bridge::{
-    AndroidDecodedFrame, AndroidFramePixels, AndroidSessionStatus, AndroidSourceSpec,
-    check_plane_bounds, color_info_from_media_format, validate_frame_dimensions,
+    AndroidAudioFocusState, AndroidDecodedFrame, AndroidFramePixels, AndroidSessionStatus,
+    AndroidSourceSpec, STATUS_FOCUS_SHIFT, check_plane_bounds, color_info_from_media_format,
+    validate_frame_dimensions,
 };
 use super::state::{
     AndroidMediaHost, FrameTimingDecision, JniSessionAction, JniSessionEvent, JniSessionState,
@@ -532,6 +533,8 @@ struct MockAndroidHost {
     current_time: f64,
     seeking: bool,
     ended: bool,
+    audio_focus: AndroidAudioFocusState,
+    rate_calls: Vec<f32>,
     next_frame: Option<Result<(ByteFrame, Orient, f64), String>>,
     pushed: Vec<(u64, Orient)>,
     seeks: Vec<(f64, bool)>,
@@ -592,10 +595,13 @@ impl AndroidMediaHost for MockAndroidHost {
 
     fn set_rate(&mut self, rate: f32) {
         self.rate = rate;
+        self.rate_calls.push(rate);
+        self.audio_focus = AndroidAudioFocusState::Active;
     }
 
     fn restart(&mut self, rate: f32) {
         self.restarts.push(rate);
+        self.audio_focus = AndroidAudioFocusState::Active;
     }
 
     fn current_time(&self) -> f64 {
@@ -608,6 +614,10 @@ impl AndroidMediaHost for MockAndroidHost {
 
     fn ended(&self) -> bool {
         self.ended
+    }
+
+    fn audio_focus(&self) -> AndroidAudioFocusState {
+        self.audio_focus
     }
 
     fn take_frame(&mut self) -> Option<Result<(ByteFrame, Orient, f64), String>> {
@@ -835,4 +845,156 @@ fn rgba8_to_bgra_frame_odd_and_batch_boundary_dims_swizzle_exact() {
         assert_eq!(frame.planes[0], want);
         assert!(frame.planes[1].is_empty());
     }
+}
+
+fn start_playing(kind: Kind) -> (Control, MockAndroidHost, MediaSource, rune_core::time::Instant) {
+    let mut ctl = Control { kind, muted: false, ..Control::default() };
+    let src = MediaSource::Url("https://example.com/clip.m4a".into());
+    let now = rune_core::time::now();
+    let status = AndroidSessionStatus {
+        ready: true,
+        duration_us: 60_000_000,
+        width: if kind == Kind::Video { 640 } else { 0 },
+        height: if kind == Kind::Video { 360 } else { 0 },
+        has_audio: true,
+        ..AndroidSessionStatus::default()
+    };
+    let mut host = MockAndroidHost {
+        item: Some(Item::Ready),
+        meta: Some(meta_from_status(&status, kind).unwrap()),
+        ..MockAndroidHost::default()
+    };
+    step(&mut ctl, Event::Play);
+    run_android_turn(&mut ctl, &src, &[], &mut host, now, kind == Kind::Video);
+    assert_eq!((ctl.state(), ctl.playing(), host.rate), (PlayerState::Playing, true, 1.0));
+    host.rate_calls.clear();
+    (ctl, host, src, now + Duration::from_millis(16))
+}
+
+#[test]
+fn audio_focus_status_flags_decode_all_states_and_preserve_default() {
+    assert_eq!(AndroidSessionStatus::default().audio_focus, AndroidAudioFocusState::Active);
+    assert_eq!(AndroidAudioFocusState::from_status_flags(0b1_1111), AndroidAudioFocusState::Active);
+    assert_eq!(
+        AndroidAudioFocusState::from_status_flags((1 << STATUS_FOCUS_SHIFT) | 0b0_1001),
+        AndroidAudioFocusState::PausedPermanent
+    );
+    assert_eq!(
+        AndroidAudioFocusState::from_status_flags((2 << STATUS_FOCUS_SHIFT) | 0b0_1001),
+        AndroidAudioFocusState::PausedTransient
+    );
+    assert_eq!(
+        AndroidAudioFocusState::from_status_flags((3 << STATUS_FOCUS_SHIFT) | 0b0_1001),
+        AndroidAudioFocusState::Resumed
+    );
+}
+
+#[test]
+fn permanent_audio_focus_loss_pauses_control_and_play_recovers() {
+    for kind in [Kind::Audio, Kind::Video] {
+        let (mut ctl, mut host, src, now) = start_playing(kind);
+        let gen_before = ctl.generation;
+
+        // Native focusListener handles AUDIOFOCUS_LOSS: pauses native playback and notifies Rust.
+        host.rate = 0.0;
+        host.current_time = 12.5;
+        host.audio_focus = AndroidAudioFocusState::PausedPermanent;
+        assert!(!run_android_turn(&mut ctl, &src, &[], &mut host, now, kind == Kind::Video));
+        assert_eq!(ctl.state(), PlayerState::Ready);
+        assert!(!ctl.playing());
+        assert_eq!(ctl.time, 12.5);
+        assert!(ctl.generation > gen_before);
+        assert!(host.rate_calls.is_empty());
+
+        // Repeated idle turns do not double-bump generation or send spurious set_rate calls.
+        let gen_paused = ctl.generation;
+        assert!(!run_android_turn(
+            &mut ctl,
+            &src,
+            &[],
+            &mut host,
+            now + Duration::from_millis(16),
+            kind == Kind::Video,
+        ));
+        assert_eq!(ctl.generation, gen_paused);
+        assert!(host.rate_calls.is_empty());
+
+        // App calling play() re-issues SetRate(1.0) so Kotlin re-requests focus and resumes.
+        step(&mut ctl, Event::Play);
+        assert!(run_android_turn(
+            &mut ctl,
+            &src,
+            &[],
+            &mut host,
+            now + Duration::from_millis(32),
+            kind == Kind::Video,
+        ));
+        assert_eq!(ctl.state(), PlayerState::Playing);
+        assert!(ctl.playing());
+        assert_eq!(host.rate, 1.0);
+        assert_eq!(host.rate_calls, vec![1.0]);
+        assert_eq!(host.audio_focus, AndroidAudioFocusState::Active);
+    }
+}
+
+#[test]
+fn transient_audio_focus_loss_auto_resumes_on_gain_and_respects_explicit_controls() {
+    // 1. Transient loss pauses Control; AUDIOFOCUS_GAIN resumes at the clip's current rate.
+    let (mut ctl, mut host, src, now) = start_playing(Kind::Audio);
+    host.rate = 0.0;
+    host.current_time = 8.0;
+    host.audio_focus = AndroidAudioFocusState::PausedTransient;
+    assert!(!run_android_turn(&mut ctl, &src, &[], &mut host, now, false));
+    assert_eq!(ctl.state(), PlayerState::Ready);
+    assert!(!ctl.playing());
+    assert!(ctl.focus_interrupted);
+
+    // Rate edited while paused during the interruption is applied when focus returns.
+    step(&mut ctl, Event::Rate(1.5));
+    let gen_paused = ctl.generation;
+    host.rate = 1.0;
+    host.audio_focus = AndroidAudioFocusState::Resumed;
+    assert!(run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(16), false));
+    assert_eq!(ctl.state(), PlayerState::Playing);
+    assert!(ctl.playing());
+    assert!(!ctl.focus_interrupted);
+    assert!(ctl.generation > gen_paused);
+    assert_eq!(host.rate, 1.5);
+    assert_eq!(host.rate_calls, vec![1.5]);
+    assert_eq!(host.audio_focus, AndroidAudioFocusState::Active);
+
+    // 2. Explicit play() during a transient interruption recovers immediately without clobber.
+    host.rate_calls.clear();
+    host.rate = 0.0;
+    host.audio_focus = AndroidAudioFocusState::PausedTransient;
+    assert!(!run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(32), false));
+    assert_eq!(ctl.state(), PlayerState::Ready);
+    step(&mut ctl, Event::Play);
+    assert!(run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(48), false));
+    assert_eq!(ctl.state(), PlayerState::Playing);
+    assert_eq!(host.rate, 1.5);
+    assert_eq!(host.rate_calls, vec![1.5]);
+
+    // 3. Explicit pause() during a transient interruption cancels auto-resume via set_rate(0.0).
+    host.rate_calls.clear();
+    host.rate = 0.0;
+    host.audio_focus = AndroidAudioFocusState::PausedTransient;
+    assert!(!run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(64), false));
+    assert!(ctl.focus_interrupted);
+    step(&mut ctl, Event::Pause);
+    assert!(!ctl.focus_interrupted);
+    assert!(!run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(80), false));
+    assert_eq!(ctl.state(), PlayerState::Ready);
+    assert_eq!(host.rate_calls, vec![0.0]);
+    assert_eq!(host.audio_focus, AndroidAudioFocusState::Active);
+
+    // 4. Even if AUDIOFOCUS_GAIN raced with explicit pause(), explicit pause wins.
+    host.rate_calls.clear();
+    host.rate = 1.5;
+    host.audio_focus = AndroidAudioFocusState::Resumed;
+    assert!(!run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(96), false));
+    assert_eq!(ctl.state(), PlayerState::Ready);
+    assert!(!ctl.playing());
+    assert_eq!(host.rate, 0.0);
+    assert_eq!(host.rate_calls, vec![0.0]);
 }

@@ -376,6 +376,11 @@ pub(crate) struct Control {
     /// and paused across `Loading -> Ready` if rejected before metadata arrives); cleared on
     /// `play`, `pause`, `seek`/`seek_fast`, or terminal failure. Always `false` off web.
     pub(crate) autoplay_blocked: bool,
+    /// Set on Android while playback is paused due to `AUDIOFOCUS_LOSS_TRANSIENT` so an explicit
+    /// `pause()` cancels auto-resume on `AUDIOFOCUS_GAIN`. Cleared on `play`, `pause`, `step`,
+    /// failure, release, or parking. Always `false` off Android.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) focus_interrupted: bool,
     /// A seek or frame step not yet carried out, by a player, a poster, a decoder or the headless
     /// clock.
     pub(super) pending: Option<Pending>,
@@ -419,6 +424,7 @@ impl Default for Control {
             output_generation: 0,
             preloaded: false,
             autoplay_blocked: false,
+            focus_interrupted: false,
             pending: None,
             time: 0.0,
             presented: None,

@@ -53,6 +53,39 @@ pub struct AndroidDecodedFrame {
     pub pixels: AndroidFramePixels,
 }
 
+/// Bit shift and 2-bit mask for the audio-focus state packed into
+/// `RuneMediaPlayer.getStatusLongs()[0]`.
+pub const STATUS_FOCUS_SHIFT: u32 = 5;
+pub const STATUS_FOCUS_MASK: i64 = 0b11;
+
+/// External Android `AudioManager` focus state reported by `RuneMediaPlayer` and `RuneHlsEngine`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AndroidAudioFocusState {
+    /// Normal app-controlled playback; no pending focus-driven pause or resume.
+    #[default]
+    Active,
+    /// Native session paused due to permanent `AUDIOFOCUS_LOSS` (does not auto-resume).
+    PausedPermanent,
+    /// Native session paused due to `AUDIOFOCUS_LOSS_TRANSIENT` (auto-resumes on `AUDIOFOCUS_GAIN`
+    /// unless the app explicitly pauses or plays first).
+    PausedTransient,
+    /// Native session resumed on `AUDIOFOCUS_GAIN` after `AUDIOFOCUS_LOSS_TRANSIENT`.
+    Resumed,
+}
+
+impl AndroidAudioFocusState {
+    /// Decodes the 2-bit audio-focus field from `RuneMediaPlayer.getStatusLongs()[0]`.
+    #[inline]
+    pub const fn from_status_flags(flags: i64) -> Self {
+        match (flags >> STATUS_FOCUS_SHIFT) & STATUS_FOCUS_MASK {
+            1 => Self::PausedPermanent,
+            2 => Self::PausedTransient,
+            3 => Self::Resumed,
+            _ => Self::Active,
+        }
+    }
+}
+
 /// Snapshot of a live Android `RuneMediaPlayer` session's playback state.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AndroidSessionStatus {
@@ -67,6 +100,7 @@ pub struct AndroidSessionStatus {
     pub rotation_degrees: i32,
     pub fps: f32,
     pub has_audio: bool,
+    pub audio_focus: AndroidAudioFocusState,
 }
 
 /// Resolved media source handed to the Android JNI player bridge.
@@ -169,6 +203,7 @@ pub fn pause_all_android_players() {
                 super::super::phases::step(&mut ctl, super::super::phases::Event::Pause);
                 true
             } else {
+                ctl.focus_interrupted = false;
                 false
             }
         };
