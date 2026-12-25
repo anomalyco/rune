@@ -5,6 +5,8 @@ use std::fmt::Write as _;
 
 use super::GuardError;
 
+pub(crate) const MAX_DELIM_DEPTH: usize = 128;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Delim {
     Paren,
@@ -392,6 +394,11 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, GuardError> {
             '{' => Some(Delim::Brace),
             _ => None,
         } {
+            if stack.len() > MAX_DELIM_DEPTH {
+                return Err(GuardError::depth_limit(format!(
+                    "maximum delimiter nesting depth ({MAX_DELIM_DEPTH}) exceeded"
+                )));
+            }
             stack.push((Some(delim), Vec::new()));
             pos += 1;
             continue;

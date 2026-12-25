@@ -885,3 +885,32 @@ fn sync_mirror_and_classify_change_match_between_snapshot_and_arc_snapshot() {
         fs::read(solo_ws_arc.join("Cargo.lock")).unwrap()
     );
 }
+
+#[test]
+fn classify_change_restarts_instead_of_waiting_on_deep_delimiter_nesting() {
+    let deep_a = format!("fn view() -> u32 {{{}}}", "(".repeat(128) + "1" + &")".repeat(128));
+    let deep_b = format!("fn view() -> u32 {{{}}}", "(".repeat(128) + "2" + &")".repeat(128));
+    let globs = svec(&["src/**/*.rs"]);
+    let before = snap(&[
+        ("external/src/main.rs", "fn main() {}\n"),
+        ("external/src/view.rs", &deep_a),
+    ]);
+    let after = snap(&[
+        ("external/src/main.rs", "fn main() {}\n"),
+        ("external/src/view.rs", &deep_b),
+    ]);
+    assert!(matches!(
+        classify_change("external", &globs, &before, &after),
+        Some(ChangeDecision::Restart { .. })
+    ));
+
+    // A genuine syntax error in another modified file still reports `WaitForSyntax`.
+    let after_with_syntax = snap(&[
+        ("external/src/main.rs", "fn main( {\n"),
+        ("external/src/view.rs", &deep_b),
+    ]);
+    assert!(matches!(
+        classify_change("external", &globs, &before, &after_with_syntax),
+        Some(ChangeDecision::WaitForSyntax { file, .. }) if file == "external/src/main.rs"
+    ));
+}
