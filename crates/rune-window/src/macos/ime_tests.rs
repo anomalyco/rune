@@ -82,3 +82,87 @@ fn normal_and_password_purposes_keep_routing_repeats_to_ime() {
     ime.set_purpose(ImePurpose::Normal);
     assert!(ime.should_route_key_down_to_ime(true, true, false));
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn quoted_keystroke_binding_registration_disables_default_without_clobbering_user_or_other_defaults() {
+    use rune_objc::foundation::{NSDictionary, NSNumber, NSUserDefaults};
+    use rune_objc::{AnyObject, NSString, Retained, autoreleasepool, msg_send};
+
+    use super::objc::is_kind_of;
+    use super::view_ime::{
+        QUOTED_KEYSTROKE_BINDING_KEY, disable_default_quoted_keystroke_binding_in,
+    };
+
+    struct SuiteGuard {
+        name: NSString,
+        defaults: Retained<NSUserDefaults>,
+    }
+    impl Drop for SuiteGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.defaults` and `self.name` are valid Foundation instances.
+            unsafe {
+                let (): () = msg_send![
+                    &*self.defaults,
+                    removePersistentDomainForName: self.name.as_objc_ptr()
+                ];
+            }
+        }
+    }
+
+    autoreleasepool(|| {
+        let name = NSString::from_str(&format!(
+            "co.anomaly.rune.ime-quoted-keystroke-test.{}",
+            std::process::id(),
+        ));
+        let defaults = NSUserDefaults::with_suite_name(Some(&name)).expect("initWithSuiteName:");
+        let guard = SuiteGuard { name, defaults };
+
+        // Register an unrelated default first to verify registerDefaults: merges rather than replaces.
+        let other_key = NSString::from_str("RuneQuotedKeystrokeMergeProbe");
+        let other_val = NSNumber::new_bool(true);
+        // SAFETY: `other_key` is a valid `NSString` and `other_val` is a valid `NSNumber`.
+        let other_dict = unsafe {
+            NSDictionary::from_pairs(&[other_key.as_objc_ptr()], &[other_val.as_objc_ptr().cast_const()])
+        };
+        // SAFETY: Property-list dictionary passed to `registerDefaults:`.
+        unsafe { guard.defaults.register_defaults(&other_dict) };
+
+        disable_default_quoted_keystroke_binding_in(&guard.defaults);
+
+        let key = NSString::from_str(QUOTED_KEYSTROKE_BINDING_KEY);
+        let reg_domain_name = NSString::from_str("NSRegistrationDomain");
+        // SAFETY: `volatileDomainForName:` returns a `+0` `NSDictionary *` or null.
+        let reg_raw: *mut NSDictionary = unsafe {
+            msg_send![&*guard.defaults, volatileDomainForName: reg_domain_name.as_objc_ptr()]
+        };
+        // SAFETY: Retains the `+0` dictionary returned by `volatileDomainForName:`.
+        let reg = unsafe { Retained::retain_raw(reg_raw) }
+            .expect("NSRegistrationDomain must exist after registerDefaults:");
+        let registered = reg
+            .object_for_str_key(&key)
+            .expect("NSQuotedKeystrokeBinding must be registered in NSRegistrationDomain");
+        assert!(is_kind_of(&registered, rune_objc::class!(NSString)));
+        // SAFETY: Verified `isKindOfClass: NSString` immediately above.
+        let registered_str = unsafe { NSString::read_ptr(registered.as_ptr()) };
+        assert_eq!(registered_str, "");
+        assert!(
+            guard.defaults.bool_for_key(&other_key),
+            "existing registration-domain defaults must survive registerDefaults: merge",
+        );
+
+        // An explicit user setting in the suite/app domain must win over the registered empty string.
+        let user_binding = NSString::from_str("^v");
+        // SAFETY: `user_binding` is a live toll-free bridged `NSString` property-list value.
+        let user_obj: &AnyObject = unsafe { &*user_binding.as_objc_ptr() };
+        // SAFETY: `user_obj` is a valid property-list `NSString`.
+        unsafe { guard.defaults.set_object_for_key(Some(user_obj), &key) };
+
+        disable_default_quoted_keystroke_binding_in(&guard.defaults);
+        assert_eq!(
+            guard.defaults.string_for_key(&key).map(|s| s.to_string_utf8()),
+            Some("^v".to_owned()),
+            "explicit user NSQuotedKeystrokeBinding must override registration domain",
+        );
+    });
+}
