@@ -278,7 +278,7 @@ impl Running {
         // Moves and wheels are coalesced by rAF. Only activation-sensitive input must
         // commit before the DOM handler returns (clipboard, links and keyboard focus).
         if immediate {
-            self.app.frame(0.0);
+            self.commit_event_frame();
             if let Some((suppress, was_gesture, gen_before)) = touch_end_guard {
                 activate = web_math::focus_policy::resolve_web_touch_end_activate(
                     self.app.rt(),

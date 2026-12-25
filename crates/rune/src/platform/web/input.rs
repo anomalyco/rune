@@ -208,6 +208,23 @@ pub(super) fn take_paste_content(event: &mut rune_json::Value) -> crate::Clipboa
 }
 
 impl Running {
+    /// Commits a synchronous zero-dt frame inside a DOM or window event handler, holding
+    /// [`Self::clock`] at commit completion when the event starts motion from rest so the next
+    /// `rAF` does not charge the prior idle or press-hold gap to newly started animations.
+    pub(super) fn commit_event_frame(&mut self) {
+        let was_animating = self.app.rt().animating || self.app.compositor_animating();
+        let app = &mut *self.app;
+        web_math::present::commit_web_event_frame(
+            &mut self.clock,
+            was_animating,
+            || {
+                app.frame(0.0);
+                app.rt().animating || app.compositor_animating()
+            },
+            crate::time::Instant::now,
+        );
+    }
+
     /// Routes a DOM `paste` event to the focused in-canvas window.
     ///
     /// In-canvas slots do not own a separate `clipboard::Client` reply queue yet, so text, HTML,
