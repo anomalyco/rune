@@ -11,8 +11,9 @@ use rune_win32::Win32::Foundation::HWND;
 use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayoutList, HKL, KLF_NOTELLSHELL, LoadKeyboardLayoutW, MAPVK_VK_TO_VSC_EX,
     MapVirtualKeyExW, ToUnicodeEx, UnloadKeyboardLayout, VK_A, VK_B, VK_BACK, VK_CAPITAL,
-    VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_7, VK_RCONTROL,
-    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
+    VK_CONTROL, VK_HANGUL, VK_HANJA, VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT,
+    VK_LWIN, VK_MENU, VK_OEM_7, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    VK_SPACE,
 };
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     MSG, PM_REMOVE, PeekMessageW, PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST,
@@ -27,7 +28,8 @@ use crate::keyboard::{
 
 use super::layout::{
     Layout, LayoutCache, ToUnicodeResult, WindowsModifiers, cached_alt_graph, decode_dead_key,
-    hkl_from_u64, preserves_dead_key_state, preserves_dead_key_state_for, vkey_to_non_char_key,
+    fallback_modifier_scancode, hkl_from_u64, preserves_dead_key_state,
+    preserves_dead_key_state_for, resolve_location, vkey_to_non_char_key,
 };
 use super::super::encode_wide;
 use super::super::hooks::{create_standalone_hwnd, destroy_standalone_hwnd};
@@ -707,4 +709,166 @@ fn current_mods_uses_and_invalidates_thread_local_alt_graph_cache() {
         synth.get_key(WindowsModifiers::FLAGS_END, false, VK_A, &PhysicalKey::Code(key_a)),
         Key::Unidentified(NativeKey::Windows(VK_A)),
     );
+}
+
+#[test]
+fn korean_101a_layout_preserves_right_modifiers_and_ime_locations() {
+    // Sided modifier VKs fall back to standard hardware scancodes when a layout omits them;
+    // mouse buttons and non-modifier keys stay unmapped (`0`).
+    assert_eq!(fallback_modifier_scancode(VK_LCONTROL), 0x001D);
+    assert_eq!(fallback_modifier_scancode(VK_RCONTROL), 0xE01D);
+    assert_eq!(fallback_modifier_scancode(VK_LSHIFT), 0x002A);
+    assert_eq!(fallback_modifier_scancode(VK_RSHIFT), 0x0036);
+    assert_eq!(fallback_modifier_scancode(VK_LMENU), 0x0038);
+    assert_eq!(fallback_modifier_scancode(VK_RMENU), 0xE038);
+    assert_eq!(fallback_modifier_scancode(VK_LWIN), 0xE05B);
+    assert_eq!(fallback_modifier_scancode(VK_RWIN), 0xE05C);
+    for non_mod in [VK_LBUTTON, VK_A, VK_HANJA, VK_HANGUL] {
+        assert_eq!(fallback_modifier_scancode(non_mod), 0);
+    }
+
+    // Simulated Korean `kbd101a.dll` `MAPVK_VSC_TO_VK_EX` results (`0xE01D -> VK_HANJA`,
+    // `0xE038 -> VK_HANGUL`): modifiers keep Left/Right while Hanja/Hangul stay Standard.
+    assert_eq!(resolve_location(VK_CONTROL, 0xE01D, VK_HANJA), KeyLocation::Right);
+    assert_eq!(resolve_location(VK_MENU, 0xE038, VK_HANGUL), KeyLocation::Right);
+    assert_eq!(resolve_location(VK_RCONTROL, 0xE01D, VK_HANJA), KeyLocation::Right);
+    assert_eq!(resolve_location(VK_RMENU, 0xE038, VK_HANGUL), KeyLocation::Right);
+    assert_eq!(resolve_location(VK_CONTROL, 0x001D, VK_LCONTROL), KeyLocation::Left);
+    assert_eq!(resolve_location(VK_MENU, 0x0038, VK_LMENU), KeyLocation::Left);
+    assert_eq!(resolve_location(VK_SHIFT, 0x0036, 0), KeyLocation::Right);
+    assert_eq!(resolve_location(VK_SHIFT, 0x002A, 0), KeyLocation::Left);
+    assert_eq!(resolve_location(VK_HANJA, 0xE01D, VK_HANJA), KeyLocation::Standard);
+    assert_eq!(resolve_location(VK_HANGUL, 0xE038, VK_HANGUL), KeyLocation::Standard);
+    assert_eq!(resolve_location(VK_HANJA, 0xE01D, VK_RCONTROL), KeyLocation::Standard);
+    assert_eq!(resolve_location(VK_RETURN, 0xE01C, VK_RETURN), KeyLocation::Numpad);
+    assert_eq!(resolve_location(VK_RETURN, 0x001C, VK_RETURN), KeyLocation::Standard);
+    assert_eq!(resolve_location(VK_LEFT, 0x004B, VK_LEFT), KeyLocation::Numpad);
+    assert_eq!(resolve_location(VK_LEFT, 0xE04B, VK_LEFT), KeyLocation::Standard);
+
+    // `VK_MENU` paired with `AltRight` on a Korean `kbd101a.dll`-shaped layout must stay `Alt`
+    // (not `HangulMode`), while `VK_HANGUL`/`VK_HANJA` still map to `HangulMode`/`HanjaMode`.
+    let mut kr_plain = FxHashMap::default();
+    kr_plain.insert(KeyCode::AltRight, Key::Named(NamedKey::HangulMode));
+    kr_plain.insert(KeyCode::ControlRight, Key::Named(NamedKey::HanjaMode));
+    let mut kr_keys = [const { FxHashMap::with_hasher(FxBuildHasher) }; 16];
+    kr_keys[0] = kr_plain;
+    let kr_layout = Layout {
+        hkl: 0x0412_0412,
+        numlock_on_keys: FxHashMap::default(),
+        numlock_off_keys: FxHashMap::default(),
+        keys: kr_keys,
+        has_alt_graph: false,
+    };
+    let none = WindowsModifiers::empty();
+    assert_eq!(
+        kr_layout.get_key(none, false, VK_MENU, &PhysicalKey::Code(KeyCode::AltRight)),
+        Key::Named(NamedKey::Alt),
+    );
+    assert_eq!(
+        kr_layout.get_key(none, false, VK_HANGUL, &PhysicalKey::Code(KeyCode::AltRight)),
+        Key::Named(NamedKey::HangulMode),
+    );
+    assert_eq!(
+        kr_layout.get_key(none, false, VK_HANJA, &PhysicalKey::Code(KeyCode::ControlRight)),
+        Key::Named(NamedKey::HanjaMode),
+    );
+    let altgr_layout = Layout {
+        hkl: 0x0407_0407,
+        numlock_on_keys: FxHashMap::default(),
+        numlock_off_keys: FxHashMap::default(),
+        keys: [const { FxHashMap::with_hasher(FxBuildHasher) }; 16],
+        has_alt_graph: true,
+    };
+    assert_eq!(
+        altgr_layout.get_key(none, false, VK_MENU, &PhysicalKey::Code(KeyCode::AltRight)),
+        Key::Named(NamedKey::AltGraph),
+    );
+    assert_eq!(
+        altgr_layout.get_key(none, false, VK_MENU, &PhysicalKey::Code(KeyCode::AltLeft)),
+        Key::Named(NamedKey::Alt),
+    );
+
+    // Live layout probes for US English (`00000409`) and Korean (`00000412`) when loadable.
+    let win = StandaloneHwnd::new();
+    let hwnd = win.raw();
+    let mut kbd = [0u8; 256];
+    for vk in [VK_LBUTTON, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU] {
+        kbd[usize::from(vk)] = 0x80;
+    }
+    for (klid, lang_id) in [("00000409", 0x0409u64), ("00000412", 0x0412u64)] {
+        with_probe_layout(klid, |locale_id, _hkl| {
+            if (locale_id & 0xFFFF) != lang_id {
+                return;
+            }
+            let layout = Arc::new(LayoutCache::prepare_layout(locale_id));
+            let released =
+                KeyEventBuilder::synthesize_kbd_state_with_layout(ElementState::Released, &kbd, &layout);
+            let summary: Vec<(PhysicalKey, KeyLocation)> =
+                released.iter().map(|e| (e.event.physical_key, e.event.location)).collect();
+            assert_eq!(
+                summary,
+                [
+                    (PhysicalKey::Code(KeyCode::ControlLeft), KeyLocation::Left),
+                    (PhysicalKey::Code(KeyCode::AltLeft), KeyLocation::Left),
+                    (PhysicalKey::Code(KeyCode::ControlRight), KeyLocation::Right),
+                    (PhysicalKey::Code(KeyCode::AltRight), KeyLocation::Right),
+                ]
+            );
+            let mut result = ProcResult::DefWindowProc(0);
+            let killfocus = KeyEventBuilder::default().process_message_with(
+                hwnd,
+                WM_KILLFOCUS,
+                0,
+                0,
+                false,
+                &mut result,
+                || Arc::clone(&layout),
+                || kbd,
+            );
+            assert_eq!(
+                killfocus.iter().map(|e| (e.event.physical_key, e.event.location)).collect::<Vec<_>>(),
+                summary,
+            );
+
+            let send_key = |vkey: u16, sc: u8, ext: bool| {
+                win.drain_key_messages();
+                let mut res = ProcResult::DefWindowProc(0);
+                let evs = KeyEventBuilder::default().process_message_with(
+                    hwnd,
+                    WM_KEYDOWN,
+                    usize::from(vkey),
+                    make_key_lparam(sc, ext, false),
+                    false,
+                    &mut res,
+                    || Arc::clone(&layout),
+                    || [0u8; 256],
+                );
+                assert_eq!(evs.len(), 1);
+                evs.into_iter().next().unwrap().event
+            };
+            let rctrl = send_key(VK_CONTROL, 0x1D, true);
+            assert_eq!(rctrl.physical_key, PhysicalKey::Code(KeyCode::ControlRight));
+            assert_eq!(rctrl.location, KeyLocation::Right);
+            assert_eq!(rctrl.logical_key, Key::Named(NamedKey::Control));
+            let rctrl_zero = send_key(VK_RCONTROL, 0x00, false);
+            assert_eq!(rctrl_zero.physical_key, PhysicalKey::Code(KeyCode::ControlRight));
+            assert_eq!(rctrl_zero.location, KeyLocation::Right);
+            assert_eq!(rctrl_zero.logical_key, Key::Named(NamedKey::Control));
+            let ralt = send_key(VK_MENU, 0x38, true);
+            assert_eq!(ralt.physical_key, PhysicalKey::Code(KeyCode::AltRight));
+            assert_eq!(ralt.location, KeyLocation::Right);
+            assert_eq!(
+                ralt.logical_key,
+                Key::Named(if layout.has_alt_graph { NamedKey::AltGraph } else { NamedKey::Alt }),
+            );
+            if lang_id == 0x0412 {
+                let hanja = send_key(VK_HANJA, 0x1D, true);
+                assert_eq!(hanja.location, KeyLocation::Standard);
+                assert_eq!(hanja.logical_key, Key::Named(NamedKey::HanjaMode));
+                let hangul = send_key(VK_HANGUL, 0x38, true);
+                assert_eq!(hangul.location, KeyLocation::Standard);
+                assert_eq!(hangul.logical_key, Key::Named(NamedKey::HangulMode));
+            }
+        });
+    }
 }

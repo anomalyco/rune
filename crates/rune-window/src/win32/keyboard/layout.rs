@@ -9,9 +9,9 @@ use rune_alloc::bitflags;
 use rune_core::{FxBuildHasher, FxHashMap, FxHashSet};
 use rune_win32::Win32::System::SystemServices::{LANG_JAPANESE, LANG_KOREAN};
 use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardLayout, HKL, MAPVK_VK_TO_VSC_EX, MapVirtualKeyExW, ToUnicodeEx,
-    VIRTUAL_KEY, VK_ACCEPT, VK_ADD, VK_APPS, VK_ATTN, VK_BACK, VK_BROWSER_BACK,
-    VK_BROWSER_FAVORITES, VK_BROWSER_FORWARD, VK_BROWSER_HOME, VK_BROWSER_REFRESH,
+    GetKeyState, GetKeyboardLayout, HKL, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW,
+    ToUnicodeEx, VIRTUAL_KEY, VK_ABNT_C2, VK_ACCEPT, VK_ADD, VK_APPS, VK_ATTN, VK_BACK,
+    VK_BROWSER_BACK, VK_BROWSER_FAVORITES, VK_BROWSER_FORWARD, VK_BROWSER_HOME, VK_BROWSER_REFRESH,
     VK_BROWSER_SEARCH, VK_BROWSER_STOP, VK_CANCEL, VK_CAPITAL, VK_CLEAR, VK_CONTROL, VK_CONVERT,
     VK_CRSEL, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_EREOF, VK_ESCAPE, VK_EXECUTE,
     VK_EXSEL, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11,
@@ -29,8 +29,10 @@ use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     VK_XBUTTON1, VK_XBUTTON2, VK_ZOOM,
 };
 
-use crate::keyboard::scancode::from_win32_scancode;
-use crate::keyboard::{Key, KeyCode, ModifiersState, NamedKey, NativeKey, PhysicalKey, SmolStr};
+use crate::keyboard::scancode::{from_win32_scancode, to_win32_scancode};
+use crate::keyboard::{
+    Key, KeyCode, KeyLocation, ModifiersState, NamedKey, NativeKey, PhysicalKey, SmolStr,
+};
 
 use crate::win32::{loword, primarylangid};
 
@@ -211,12 +213,20 @@ impl Layout {
         physical_key: &PhysicalKey,
     ) -> Key {
         let native_code = NativeKey::Windows(vkey);
-        if vkey != VK_MENU {
-            let non_char =
-                vkey_to_non_char_key(vkey, native_code.clone(), self.hkl, self.has_alt_graph);
-            if !matches!(non_char, Key::Unidentified(_)) {
-                return non_char;
-            }
+        if vkey == VK_MENU {
+            return Key::Named(
+                if self.has_alt_graph && matches!(physical_key, PhysicalKey::Code(KeyCode::AltRight))
+                {
+                    NamedKey::AltGraph
+                } else {
+                    NamedKey::Alt
+                },
+            );
+        }
+        let non_char =
+            vkey_to_non_char_key(vkey, native_code.clone(), self.hkl, self.has_alt_graph);
+        if !matches!(non_char, Key::Unidentified(_)) {
+            return non_char;
         }
         if num_lock_on {
             if let Some(key) = self.numlock_on_keys.get(&vkey) {
@@ -697,5 +707,75 @@ pub(super) fn vkey_to_non_char_key(
         VK_PLAY => Key::Named(NamedKey::Play),
         VK_ZOOM => Key::Named(NamedKey::ZoomToggle),
         _ => Key::Unidentified(native_code),
+    }
+}
+
+/// Standard Win32 hardware scancode fallback for sided modifier VKs when the active layout
+/// omits a reverse `MAPVK_VK_TO_VSC_EX` mapping (such as Korean `kbd101a.dll`, where `0xE01D`
+/// and `0xE038` map to `VK_HANJA`/`VK_HANGUL` so `VK_RCONTROL`/`VK_RMENU` map to `0`).
+pub(crate) fn fallback_modifier_scancode(vkey: VIRTUAL_KEY) -> u16 {
+    let code = match vkey {
+        VK_LCONTROL => KeyCode::ControlLeft,
+        VK_RCONTROL => KeyCode::ControlRight,
+        VK_LSHIFT => KeyCode::ShiftLeft,
+        VK_RSHIFT => KeyCode::ShiftRight,
+        VK_LMENU => KeyCode::AltLeft,
+        VK_RMENU => KeyCode::AltRight,
+        VK_LWIN => KeyCode::SuperLeft,
+        VK_RWIN => KeyCode::SuperRight,
+        _ => return 0,
+    };
+    to_win32_scancode(PhysicalKey::Code(code)).unwrap_or(0) as u16
+}
+
+pub(super) fn resolve_vk_scancode(vkey: VIRTUAL_KEY, hkl: HKL) -> u16 {
+    // SAFETY: valid VK, map type, and HKL handle.
+    let scancode = unsafe { MapVirtualKeyExW(u32::from(vkey), MAPVK_VK_TO_VSC_EX, hkl) as u16 };
+    if scancode != 0 { scancode } else { fallback_modifier_scancode(vkey) }
+}
+
+pub(super) fn get_location(vkey: VIRTUAL_KEY, scancode: u16, hkl: HKL) -> KeyLocation {
+    // SAFETY: valid scancode, map type, and HKL handle.
+    let mapped_vk = unsafe { MapVirtualKeyExW(u32::from(scancode), MAPVK_VSC_TO_VK_EX, hkl) } as u16;
+    resolve_location(vkey, scancode, mapped_vk)
+}
+
+pub(super) fn resolve_location(
+    vkey: VIRTUAL_KEY,
+    scancode: u16,
+    mapped_vk: VIRTUAL_KEY,
+) -> KeyLocation {
+    let extended = (scancode & 0xe000) == 0xe000;
+    match vkey {
+        VK_LSHIFT | VK_LCONTROL | VK_LMENU | VK_LWIN => return KeyLocation::Left,
+        VK_RSHIFT | VK_RCONTROL | VK_RMENU | VK_RWIN => return KeyLocation::Right,
+        VK_CONTROL | VK_MENU => {
+            return match mapped_vk {
+                VK_LCONTROL | VK_LMENU => KeyLocation::Left,
+                VK_RCONTROL | VK_RMENU => KeyLocation::Right,
+                _ if extended => KeyLocation::Right,
+                _ => KeyLocation::Left,
+            };
+        }
+        VK_SHIFT => {
+            return match mapped_vk {
+                VK_LSHIFT => KeyLocation::Left,
+                VK_RSHIFT => KeyLocation::Right,
+                _ if scancode == fallback_modifier_scancode(VK_RSHIFT) => KeyLocation::Right,
+                _ => KeyLocation::Left,
+            };
+        }
+        _ => {}
+    }
+    match mapped_vk {
+        VK_RETURN if extended => KeyLocation::Numpad,
+        VK_INSERT | VK_DELETE | VK_END | VK_DOWN | VK_NEXT | VK_LEFT | VK_CLEAR | VK_RIGHT
+        | VK_HOME | VK_UP | VK_PRIOR => {
+            if extended { KeyLocation::Standard } else { KeyLocation::Numpad }
+        }
+        VK_NUMPAD0 | VK_NUMPAD1 | VK_NUMPAD2 | VK_NUMPAD3 | VK_NUMPAD4 | VK_NUMPAD5
+        | VK_NUMPAD6 | VK_NUMPAD7 | VK_NUMPAD8 | VK_NUMPAD9 | VK_DECIMAL | VK_DIVIDE
+        | VK_MULTIPLY | VK_SUBTRACT | VK_ADD | VK_ABNT_C2 => KeyLocation::Numpad,
+        _ => KeyLocation::Standard,
     }
 }
