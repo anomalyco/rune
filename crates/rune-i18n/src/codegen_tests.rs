@@ -479,3 +479,112 @@ fn codegen_icu_and_pseudo_preserve_quoted_plural_hash_and_u64_selectors() {
 
     fs::remove_dir_all(&root).expect("cleanup");
 }
+
+#[test]
+fn pseudo_caps_icu_nesting_at_max_depth_and_handles_deep_messages() {
+    let max_depth = crate::icu::MAX_DEPTH;
+
+    // Nesting at exactly MAX_DEPTH remains valid ICU and still transforms its innermost branch.
+    let at_cap = format!(
+        "{}ok{}",
+        "{a, select, other {".repeat(max_depth),
+        "}}".repeat(max_depth)
+    );
+    assert!(crate::validate_icu(&at_cap).is_ok());
+    let at_cap_xa = super::pseudo::transform_en_xa(&at_cap);
+    assert!(crate::validate_icu(&at_cap_xa).is_ok());
+    assert!(at_cap_xa.contains("öķ"), "depth == MAX_DEPTH must still accent: {at_cap_xa}");
+    let at_cap_xb = super::pseudo::transform_ar_xb(&at_cap);
+    assert!(
+        at_cap_xb.contains("\u{202E}ok\u{202C}"),
+        "depth == MAX_DEPTH must still RLO/PDF wrap: {at_cap_xb:?}"
+    );
+
+    // One level past MAX_DEPTH falls back to verbatim copy for the deeper branch body.
+    let over_cap = format!(
+        "{}ok{}",
+        "{a, select, other {".repeat(max_depth + 1),
+        "}}".repeat(max_depth + 1)
+    );
+    assert!(crate::validate_icu(&over_cap).is_err());
+    let over_cap_xa = super::pseudo::transform_en_xa(&over_cap);
+    assert!(
+        over_cap_xa.contains("{ok}"),
+        "depth > MAX_DEPTH must copy verbatim in en-XA: {over_cap_xa}"
+    );
+    assert!(
+        !over_cap_xa.contains("öķ"),
+        "depth > MAX_DEPTH must not accent deeper branch: {over_cap_xa}"
+    );
+    assert_eq!(
+        super::pseudo::transform_ar_xb(&over_cap),
+        over_cap,
+        "depth > MAX_DEPTH must copy verbatim in ar-XB"
+    );
+
+    // Deeply nested select/plural/selectordinal messages must not overflow the stack,
+    // including via `generate_with` when `options.icu` is left at its default (`false`).
+    let deep_select = format!(
+        "{}x{}",
+        "{a,select,other{".repeat(50_000),
+        "}}".repeat(50_000)
+    );
+    let deep_plural = format!(
+        "{}#x{}",
+        "{n,plural,other{".repeat(5_000),
+        "}}".repeat(5_000)
+    );
+    let deep_ordinal = format!(
+        "{}#x{}",
+        "{r,selectordinal,other{".repeat(5_000),
+        "}}".repeat(5_000)
+    );
+
+    let plural_xa = super::pseudo::transform_en_xa(&deep_plural);
+    assert!(plural_xa.starts_with('[') && plural_xa.ends_with(']'));
+    assert!(plural_xa.contains("{#x}"));
+    assert_eq!(super::pseudo::transform_ar_xb(&deep_plural), deep_plural);
+
+    let ordinal_xa = super::pseudo::transform_en_xa(&deep_ordinal);
+    assert!(ordinal_xa.starts_with('[') && ordinal_xa.ends_with(']'));
+    assert!(ordinal_xa.contains("{#x}"));
+    assert_eq!(super::pseudo::transform_ar_xb(&deep_ordinal), deep_ordinal);
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "rune-i18n-codegen-pseudo-depth-{}-{id}",
+        std::process::id()
+    ));
+    let src_dir = root.join("src");
+    let layer_dir = src_dir.join("base");
+    let out_dir = root.join("out");
+    fs::create_dir_all(&layer_dir).expect("create layer dir");
+    fs::create_dir_all(&out_dir).expect("create out dir");
+
+    fs::write(
+        src_dir.join("locales.json"),
+        r#"{"layers":["base"],"locales":[{"id":"en","tag":"en","label":"English"}]}"#,
+    )
+    .expect("write locales.json");
+    fs::write(
+        layer_dir.join("en.json"),
+        format!(r#"{{"k":"{deep_select}"}}"#),
+    )
+    .expect("write en.json");
+
+    super::generate_with(
+        &src_dir,
+        &out_dir,
+        super::Options::new().with_pseudo(super::Pseudo::new().always()),
+    )
+    .expect("deep pseudo codegen must not overflow stack");
+
+    let en_xa_txt = fs::read_to_string(out_dir.join("i18n/en-XA.txt")).expect("read en-XA.txt");
+    assert!(en_xa_txt.starts_with('[') && en_xa_txt.ends_with(']'));
+    assert!(en_xa_txt.contains("{x}"));
+    let ar_xb_txt = fs::read_to_string(out_dir.join("i18n/ar-XB.txt")).expect("read ar-XB.txt");
+    assert_eq!(ar_xb_txt, deep_select);
+
+    fs::remove_dir_all(&root).expect("cleanup");
+}
