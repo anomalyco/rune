@@ -1,0 +1,1 @@
+- **Playground `Play::after` delay bounds:** Ignore non-finite (`NaN`, `±infinity`) and overflow-to-infinite delays in `Play::after` instead of firing immediately or queuing unreachable entries, and route `Staged::run`'s next-step wake through `Tx::wake_delay` so finite delays past `Duration`'s range cap to one year instead of panicking in `Duration::from_secs_f64`.
