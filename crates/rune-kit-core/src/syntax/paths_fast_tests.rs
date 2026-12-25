@@ -10,10 +10,10 @@ const FNV_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01B3;
 
 /// FNV-1a 64-bit digest over all 357 `(key, 0x00, value, 0x00)` pairs in `PATH_KEYS`.
-const EXPECTED_PATHS_FNV1A: u64 = 0x3F12_1281_390B_E578;
+const EXPECTED_PATHS_FNV1A: u64 = 0x348C_EA23_5746_E82A;
 
-/// FNV-1a 64-bit digest over all 187 `(ext, 0x00)` entries in `NON_CODE`.
-const EXPECTED_NON_CODE_FNV1A: u64 = 0x139E_F5AF_A7A5_4C78;
+/// FNV-1a 64-bit digest over all 186 `(ext, 0x00)` entries in `NON_CODE`.
+const EXPECTED_NON_CODE_FNV1A: u64 = 0x5998_7283_FEE3_5135;
 
 fn fnv_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
