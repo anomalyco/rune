@@ -490,6 +490,7 @@ fn bitmap_or_color_alpha(
                 skew: face.skew,
                 bold: face.bold,
                 smooth,
+                lum: crate::raster::macos::WHITE_BUCKET,
             },
         ) {
             HvglRaster::Bitmap(data, placement) => (data, placement),
