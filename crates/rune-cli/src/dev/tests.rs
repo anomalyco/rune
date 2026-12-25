@@ -917,3 +917,33 @@ fn classify_change_restarts_on_deep_delimiter_nesting_but_waits_on_real_syntax_e
         Some(ChangeDecision::WaitForSyntax { file, .. }) if file == "src/b.rs"
     ));
 }
+
+#[test]
+fn classify_change_restarts_instead_of_waiting_on_deep_delimiter_nesting() {
+    let deep_a = format!("fn view() -> u32 {{{}}}", "(".repeat(128) + "1" + &")".repeat(128));
+    let deep_b = format!("fn view() -> u32 {{{}}}", "(".repeat(128) + "2" + &")".repeat(128));
+    let globs = svec(&["src/**/*.rs"]);
+    let before = snap(&[
+        ("external/src/a_deep.rs", &deep_a),
+        ("external/src/z_main.rs", "fn main() {}\n"),
+    ]);
+    let after = snap(&[
+        ("external/src/a_deep.rs", &deep_b),
+        ("external/src/z_main.rs", "fn main() {}\n"),
+    ]);
+    assert!(matches!(
+        classify_change("external", &globs, &before, &after),
+        Some(ChangeDecision::Restart { .. })
+    ));
+
+    // A genuine syntax error in a later-sorted modified file still reports `WaitForSyntax`
+    // after the over-depth file is deferred.
+    let after_with_syntax = snap(&[
+        ("external/src/a_deep.rs", &deep_b),
+        ("external/src/z_main.rs", "fn main( {\n"),
+    ]);
+    assert!(matches!(
+        classify_change("external", &globs, &before, &after_with_syntax),
+        Some(ChangeDecision::WaitForSyntax { file, .. }) if file == "external/src/z_main.rs"
+    ));
+}
