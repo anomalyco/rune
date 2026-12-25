@@ -9,7 +9,9 @@ use std::fmt::Write as _;
 
 use super::bindings::{alloc_helper_name, collect_module_names};
 use super::helper_scope::Indent;
-use super::helpers::{bin_op_str, format_msl_float, infer_msl_elem_type, msl_ident, msl_scalar};
+use super::helpers::{
+    MSL_I32_MIN, bin_op_str, format_msl_float, infer_msl_elem_type, msl_ident, msl_scalar,
+};
 use super::ptr_ident::{emit_angle_conv, emit_fmod_binary};
 use super::MslWriter;
 use crate::ast::*;
@@ -619,6 +621,7 @@ impl<'a> MslWriter<'a> {
         match expr {
             Expr::Lit(Literal::Bool(b)) => if *b { "true" } else { "false" }.to_owned(),
             Expr::Lit(Literal::Int(v, Some('u'))) => format!("{}u", *v as u32),
+            Expr::Lit(Literal::Int(v, _)) if *v == i64::from(i32::MIN) => MSL_I32_MIN.to_owned(),
             Expr::Lit(Literal::Int(v, _)) => format!("{v}"),
             Expr::Lit(Literal::Float(v, sfx)) => format_msl_float(*v, *sfx),
             Expr::Ident(name) => self.renames.get(name).cloned().unwrap_or_else(|| {
@@ -629,6 +632,11 @@ impl<'a> MslWriter<'a> {
                     && let Some(sa) = self.emit_addr_of_storage_array(expr)
                 {
                     return sa;
+                }
+                if *op == UnOp::Neg
+                    && matches!(**expr, Expr::Lit(Literal::Int(0x8000_0000, None | Some('i'))))
+                {
+                    return MSL_I32_MIN.to_owned();
                 }
                 if *op == UnOp::Neg
                     && let Some(Type::Mat(_, _, s)) = self.resolve_msl_expr_type(expr, expected)
