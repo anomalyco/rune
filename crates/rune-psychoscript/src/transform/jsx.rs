@@ -16,7 +16,7 @@ use oxc_ast_visit::Visit;
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::UnaryOperator;
 
-use super::Collector;
+use super::{Collector, MAX_NESTING};
 use super::text::{
     apply_edits_into, is_ident_continue, is_ident_start, str_lit, write_js_string_literal,
 };
@@ -49,6 +49,11 @@ impl Collector<'_> {
         // `Emitter` writes into its own `String`. Nested JSX expressions therefore push, apply,
         // and truncate above `(mark, arena_mark)` in strict LIFO order without touching outer data.
         self.visit_expression(expr);
+        if self.error.is_some() {
+            self.edits.truncate(mark);
+            self.arena.truncate(arena_mark);
+            return;
+        }
         let slice = &self.source[base..end];
         if self.edits.len() == mark {
             self.arena.truncate(arena_mark);
@@ -69,6 +74,9 @@ fn replace_jsx(collector: &mut Collector<'_>, span: Span, lowered: &str) {
 pub(super) fn visit_element<'a>(collector: &mut Collector<'_>, el: &JSXElement<'a>) {
     let mut e = Emitter::new(collector, el.span.start as usize);
     e.emit_element(el);
+    if e.collector.error.is_some() {
+        return;
+    }
     e.sync_line(el.span.end as usize);
     let out = e.out;
     replace_jsx(collector, el.span, &out);
@@ -79,6 +87,9 @@ pub(super) fn visit_element<'a>(collector: &mut Collector<'_>, el: &JSXElement<'
 pub(super) fn visit_fragment<'a>(collector: &mut Collector<'_>, frag: &JSXFragment<'a>) {
     let mut e = Emitter::new(collector, frag.span.start as usize);
     e.emit_fragment(frag);
+    if e.collector.error.is_some() {
+        return;
+    }
     e.sync_line(frag.span.end as usize);
     let out = e.out;
     replace_jsx(collector, frag.span, &out);
@@ -135,6 +146,9 @@ impl<'c, 's> Emitter<'c, 's> {
         #[cfg(debug_assertions)]
         let out_start = self.out.len();
         self.collector.lower_expression_into(expr, &mut self.out);
+        if self.collector.error.is_some() {
+            return;
+        }
         let end = (span.end as usize).clamp(self.scanned_pos, self.collector.source.len());
         let orig_nl = self.collector.source[self.scanned_pos..end]
             .bytes()
@@ -160,9 +174,14 @@ impl<'c, 's> Emitter<'c, 's> {
     }
 
     fn emit_element(&mut self, el: &JSXElement<'_>) {
-        if self.collector.error.is_some() {
+        if !self.collector.enter_depth(el.span) {
             return;
         }
+        self.emit_element_inner(el);
+        self.collector.leave_depth();
+    }
+
+    fn emit_element_inner(&mut self, el: &JSXElement<'_>) {
         self.sync_line(el.span.start as usize);
         let attrs = &el.opening_element.attributes;
         if is_hoistable_tag(&el.opening_element.name)
@@ -172,7 +191,11 @@ impl<'c, 's> Emitter<'c, 's> {
             let id = self.collector.intern_template(&template);
             self.collector.attr_scratch.template = template;
             self.out.push_str("__rune_jsx_s(");
-            emit_element_name(&el.opening_element.name, &mut self.out);
+            self.emit_element_name(&el.opening_element.name);
+            if self.collector.error.is_some() {
+                self.collector.attr_scratch.dynamic.truncate(dyn_start);
+                return;
+            }
             self.out.push_str(", ");
             let prefix = self.collector.template_prefix();
             write!(self.out, "{prefix}{id}").ok();
@@ -182,6 +205,9 @@ impl<'c, 's> Emitter<'c, 's> {
             } else {
                 self.out.push_str(", { ");
                 for idx in dyn_start..dyn_end {
+                    if self.collector.error.is_some() {
+                        break;
+                    }
                     if idx > dyn_start {
                         self.out.push_str(", ");
                     }
@@ -192,28 +218,81 @@ impl<'c, 's> Emitter<'c, 's> {
             }
             self.collector.attr_scratch.dynamic.truncate(dyn_start);
             self.emit_children(&el.children);
-            self.sync_line(el.span.end as usize);
-            self.out.push(')');
+            if self.collector.error.is_none() {
+                self.sync_line(el.span.end as usize);
+                self.out.push(')');
+            }
             return;
         }
         self.out.push_str("__rune_jsx(");
-        emit_element_name(&el.opening_element.name, &mut self.out);
+        self.emit_element_name(&el.opening_element.name);
+        if self.collector.error.is_some() {
+            return;
+        }
         self.out.push_str(", ");
         self.emit_attributes(attrs);
         self.emit_children(&el.children);
-        self.sync_line(el.span.end as usize);
-        self.out.push(')');
+        if self.collector.error.is_none() {
+            self.sync_line(el.span.end as usize);
+            self.out.push(')');
+        }
     }
 
     fn emit_fragment(&mut self, frag: &JSXFragment<'_>) {
-        if self.collector.error.is_some() {
+        if !self.collector.enter_depth(frag.span) {
             return;
         }
         self.sync_line(frag.span.start as usize);
         self.out.push_str("__rune_jsx(__rune_frag, null");
         self.emit_children(&frag.children);
-        self.sync_line(frag.span.end as usize);
-        self.out.push(')');
+        if self.collector.error.is_none() {
+            self.sync_line(frag.span.end as usize);
+            self.out.push(')');
+        }
+        self.collector.leave_depth();
+    }
+
+    fn emit_element_name(&mut self, name: &JSXElementName<'_>) {
+        match name {
+            JSXElementName::Identifier(id) => {
+                write_js_string_literal(id.name.as_str(), &mut self.out);
+            }
+            JSXElementName::IdentifierReference(id) => {
+                self.out.push_str(id.name.as_str());
+            }
+            JSXElementName::NamespacedName(ns) => {
+                let full = [ns.namespace.name.as_str(), ":", ns.name.name.as_str()].concat();
+                write_js_string_literal(&full, &mut self.out);
+            }
+            JSXElementName::MemberExpression(mem) => {
+                self.emit_member_expr(mem);
+            }
+            JSXElementName::ThisExpression(_) => {
+                self.out.push_str("this");
+            }
+        }
+    }
+
+    fn emit_member_expr(&mut self, mem: &JSXMemberExpression<'_>) {
+        let mut props = Vec::with_capacity(4);
+        let mut cur = mem;
+        let base = loop {
+            if self.collector.depth.saturating_add(props.len() as u32) >= MAX_NESTING {
+                self.collector.reject_nesting(cur.span);
+                return;
+            }
+            props.push(cur.property.name.as_str());
+            match &cur.object {
+                JSXMemberExpressionObject::IdentifierReference(id) => break id.name.as_str(),
+                JSXMemberExpressionObject::ThisExpression(_) => break "this",
+                JSXMemberExpressionObject::MemberExpression(inner) => cur = inner,
+            }
+        };
+        self.out.push_str(base);
+        for prop in props.into_iter().rev() {
+            self.out.push('.');
+            self.out.push_str(prop);
+        }
     }
 
     fn emit_attributes(&mut self, attrs: &[JSXAttributeItem<'_>]) {
@@ -223,6 +302,9 @@ impl<'c, 's> Emitter<'c, 's> {
         }
         self.out.push_str("{ ");
         for (i, item) in attrs.iter().enumerate() {
+            if self.collector.error.is_some() {
+                break;
+            }
             if i > 0 {
                 self.out.push_str(", ");
             }
@@ -268,6 +350,9 @@ impl<'c, 's> Emitter<'c, 's> {
 
     fn emit_children(&mut self, children: &[JSXChild<'_>]) {
         for child in children {
+            if self.collector.error.is_some() {
+                break;
+            }
             match child {
                 JSXChild::Text(t) => {
                     if let Some(cleaned) = clean_jsx_text(t.value.as_str()) {
@@ -310,37 +395,6 @@ fn first_non_ws_pos(source: &str, span: Span) -> usize {
         Some(rel) => start + rel,
         None => start,
     }
-}
-
-fn emit_element_name(name: &JSXElementName<'_>, out: &mut String) {
-    match name {
-        JSXElementName::Identifier(id) => {
-            write_js_string_literal(id.name.as_str(), out);
-        }
-        JSXElementName::IdentifierReference(id) => {
-            out.push_str(id.name.as_str());
-        }
-        JSXElementName::NamespacedName(ns) => {
-            let full = [ns.namespace.name.as_str(), ":", ns.name.name.as_str()].concat();
-            write_js_string_literal(&full, out);
-        }
-        JSXElementName::MemberExpression(mem) => {
-            emit_member_expr(mem, out);
-        }
-        JSXElementName::ThisExpression(_) => {
-            out.push_str("this");
-        }
-    }
-}
-
-fn emit_member_expr(mem: &JSXMemberExpression<'_>, out: &mut String) {
-    match &mem.object {
-        JSXMemberExpressionObject::IdentifierReference(id) => out.push_str(id.name.as_str()),
-        JSXMemberExpressionObject::MemberExpression(inner) => emit_member_expr(inner, out),
-        JSXMemberExpressionObject::ThisExpression(_) => out.push_str("this"),
-    }
-    out.push('.');
-    out.push_str(mem.property.name.as_str());
 }
 
 fn emit_attr_key(name: &JSXAttributeName<'_>, out: &mut String) {
