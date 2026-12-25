@@ -95,6 +95,9 @@ fn syntax_session_auto_fallback_plain_paths_evict_and_long_line_plain() {
         ("shaders/blur.wgsl", "wgsl"),
         ("math/solve.jl", "julia"),
         ("contracts/Vault.sol", "solidity"),
+        ("refs.bib", "bibtex"),
+        ("REFS.BIB", "bibtex"),
+        ("refs.bibtex", "bibtex"),
         ("assets/icon.svg", "xml"),
         ("ASSETS/ICON.SVG", "xml"),
         ("schema/feed.xsd", "xml"),
@@ -183,6 +186,50 @@ fn syntax_session_auto_fallback_plain_paths_evict_and_long_line_plain() {
     s.evict();
     assert!(s.is_evicted());
     assert_eq!(s.memory_bytes(), 0);
+}
+
+#[test]
+fn syntax_session_for_path_highlights_bib_files_as_bibtex() {
+    let src = "@article{demo,\n  author = {Kim},\n  title = {Test},\n  year = {2026}\n}";
+    assert_eq!(lang_for_path("refs.bib"), Some("bibtex"));
+    assert_eq!(lang_for_path("refs.BIB"), Some("bibtex"));
+    assert_eq!(lang_for_path("dir\\refs.bib"), Some("bibtex"));
+    assert_eq!(lang_for_path("refs.bibtex"), Some("bibtex"));
+    assert_eq!(lang_for_path("refs.bib~"), None);
+    assert_eq!(lang_for_path(".bib"), None);
+
+    let mut by_path = SyntaxSession::for_path("refs.bib", src);
+    let mut by_alias = SyntaxSession::new(Some("bib"), src);
+    let mut by_name = SyntaxSession::new(Some("bibtex"), src);
+    assert_eq!(by_path.lang_name(), "bibtex");
+    assert_eq!(by_alias.lang_name(), "bibtex");
+    assert_eq!(by_name.lang_name(), "bibtex");
+    by_path.flush();
+    by_alias.flush();
+    by_name.flush();
+
+    let mut total_spans = 0usize;
+    for line in 0..src.lines().count() {
+        let p = by_path.line_highlights(line).unwrap();
+        let a = by_alias.line_highlights(line).unwrap();
+        let n = by_name.line_highlights(line).unwrap();
+        assert_eq!(p.status, LineStatus::Ready);
+        assert_eq!(p.highlights, a.highlights, "line {line} differs from `bib` alias");
+        assert_eq!(p.highlights, n.highlights, "line {line} differs from `bibtex` name");
+        total_spans += p.highlights.len();
+    }
+    assert!(total_spans > 0, "expected non-empty BibTeX highlight spans");
+
+    {
+        use crate::diff::{DiffState, FileDiff, LineRef, Side};
+        let bib_diff = DiffState::new(vec![FileDiff::from_texts("refs.bib", "", src)]);
+        assert!(
+            !bib_diff
+                .line_highlights(0, LineRef::new(Side::New, 1), "@article{demo,")
+                .runs
+                .is_empty()
+        );
+    }
 }
 
 #[test]

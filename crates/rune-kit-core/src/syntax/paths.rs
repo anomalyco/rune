@@ -254,8 +254,8 @@ const VAL_BLOCK_SIZE: usize = 16;
 const PATH_COUNT: usize = 357;
 const PATH_UPPER_START: usize = 1;
 const PATH_UPPER_END: usize = 23;
-const PATH_VAL_COUNT: usize = 166;
-const NON_CODE_COUNT: usize = 187;
+const PATH_VAL_COUNT: usize = 167;
+const NON_CODE_COUNT: usize = 186;
 
 struct PackedFrontCoded<const N: usize, const S: usize, const B: usize> {
     headers: [u8; N],
@@ -525,48 +525,48 @@ const PATH_KEY_OFFS: [u16; PATH_COUNT + 1] = [
 /// Deduplicated sorted language names referenced by `PATH_VAL_IDS` via [`PATH_VAL_BLOCK_OFFS`] and
 /// [`PATH_VAL_LENS`]; ID `0` is `""`. Kept contiguous so [`lang_for_path`] returns `&'static str`.
 const PATH_VALS_POOL: &str = concat!(
-    "abapadaangular-htmlangular-tsaplapplescriptasmastroawkballerinabeancountberrybicepbladebs",
-    "lccadencecairoclojurecmakecmdcobolcodeqlcoffeecommon-lispcppcsharpcsscuecypherddartdaxdif",
-    "fdockerfiledream-makerelixirelmemacs-lisperberlangf03f08f77fishfluentfortran-fixed-formfo",
-    "rtran-free-formfsharpgdresourcegdscriptgdshadergit-commitgit-rebasegleamglimmer-jsglimmer",
-    "-tsglslgnuplotgographqlgroovyhackhamlhandlebarshaskellhaxehclhjsonhlslhtmlimbajavajavascr",
-    "iptjinjajsonjson5jsoncjsonljsonnetjsxjuliakotlinktskustoleanlessliquidlispllvmlualuaumake",
-    "filemarkdownmarkomatlabmdxmermaidmovenimnixnushellobjective-cppocamlodinpascalperlphppowe",
-    "rquerypowershellprismaprotobufpugpythonqmlrrakurazorregexprubyrustsassassscalaschemescsss",
-    "dblshaderlabshellscriptsmalltalksoliditysparqlsplunksqlstylussvelteswifttalonscripttcltem",
-    "pltextftfvarstomltsxturtletwigtypescripttypstvvbverilogvhdlvimlvuewasmwgslwitwolframxmlya",
-    "mlymlzenscriptzigzsh",
+    "abapadaangular-htmlangular-tsaplapplescriptasmastroawkballerinabeancountberrybibtexbicepb",
+    "ladebslccadencecairoclojurecmakecmdcobolcodeqlcoffeecommon-lispcppcsharpcsscuecypherddart",
+    "daxdiffdockerfiledream-makerelixirelmemacs-lisperberlangf03f08f77fishfluentfortran-fixed-",
+    "formfortran-free-formfsharpgdresourcegdscriptgdshadergit-commitgit-rebasegleamglimmer-jsg",
+    "limmer-tsglslgnuplotgographqlgroovyhackhamlhandlebarshaskellhaxehclhjsonhlslhtmlimbajavaj",
+    "avascriptjinjajsonjson5jsoncjsonljsonnetjsxjuliakotlinktskustoleanlessliquidlispllvmlualu",
+    "aumakefilemarkdownmarkomatlabmdxmermaidmovenimnixnushellobjective-cppocamlodinpascalperlp",
+    "hppowerquerypowershellprismaprotobufpugpythonqmlrrakurazorregexprubyrustsassassscalaschem",
+    "escsssdblshaderlabshellscriptsmalltalksoliditysparqlsplunksqlstylussvelteswifttalonscript",
+    "tcltempltextftfvarstomltsxturtletwigtypescripttypstvvbverilogvhdlvimlvuewasmwgslwitwolfra",
+    "mxmlyamlymlzenscriptzigzsh",
 );
 
 const PATH_VAL_OFFS: [u16; PATH_VAL_COUNT + 1] = [
-    0, 0, 4, 7, 19, 29, 32, 43, 46, 51, 54, 63, 72, 77, 82, 87, 90, 91, 98, 103, 110, 115, 118,
-    123, 129, 135, 146, 149, 155, 158, 161, 167, 168, 172, 175, 179, 189, 200, 206, 209, 219, 222,
-    228, 231, 234, 237, 241, 247, 265, 282, 288, 298, 306, 314, 324, 334, 339, 349, 359, 363, 370,
-    372, 379, 385, 389, 393, 403, 410, 414, 417, 422, 426, 430, 434, 438, 448, 453, 457, 462, 467,
-    472, 479, 482, 487, 493, 496, 501, 505, 509, 515, 519, 523, 526, 530, 538, 546, 551, 557, 560,
-    567, 571, 574, 577, 584, 597, 602, 606, 612, 616, 619, 629, 639, 645, 653, 656, 662, 665, 666,
-    670, 675, 681, 685, 689, 692, 696, 701, 707, 711, 715, 724, 735, 744, 752, 758, 764, 767, 773,
-    779, 784, 795, 798, 803, 806, 808, 814, 818, 821, 827, 831, 841, 846, 847, 849, 856, 860, 864,
-    867, 871, 875, 878, 885, 888, 892, 895, 904, 907, 910,
+    0, 0, 4, 7, 19, 29, 32, 43, 46, 51, 54, 63, 72, 77, 83, 88, 93, 96, 97, 104, 109, 116, 121,
+    124, 129, 135, 141, 152, 155, 161, 164, 167, 173, 174, 178, 181, 185, 195, 206, 212, 215, 225,
+    228, 234, 237, 240, 243, 247, 253, 271, 288, 294, 304, 312, 320, 330, 340, 345, 355, 365, 369,
+    376, 378, 385, 391, 395, 399, 409, 416, 420, 423, 428, 432, 436, 440, 444, 454, 459, 463, 468,
+    473, 478, 485, 488, 493, 499, 502, 507, 511, 515, 521, 525, 529, 532, 536, 544, 552, 557, 563,
+    566, 573, 577, 580, 583, 590, 603, 608, 612, 618, 622, 625, 635, 645, 651, 659, 662, 668, 671,
+    672, 676, 681, 687, 691, 695, 698, 702, 707, 713, 717, 721, 730, 741, 750, 758, 764, 770, 773,
+    779, 785, 790, 801, 804, 809, 812, 814, 820, 824, 827, 833, 837, 847, 852, 853, 855, 862, 866,
+    870, 873, 877, 881, 884, 891, 894, 898, 901, 910, 913, 916,
 ];
 
 static PATH_VAL_IDS: [u8; PATH_COUNT] = [
-    15, 120, 114, 114, 120, 120, 20, 0, 53, 120, 120, 35, 120, 120, 93, 0, 114, 116, 120, 120,
-    114, 120, 114, 1, 2, 2, 0, 0, 2, 5, 6, 63, 120, 0, 0, 7, 8, 9, 10, 0, 165, 21, 114, 12, 11, 0,
-    13, 14, 15, 120, 114, 114, 114, 16, 18, 22, 26, 17, 0, 74, 89, 25, 19, 19, 19, 141, 20, 21,
-    22, 22, 24, 3, 4, 0, 0, 26, 30, 120, 27, 118, 28, 0, 148, 29, 26, 0, 30, 31, 32, 33, 0, 0, 34,
-    36, 0, 35, 0, 14, 39, 38, 0, 40, 41, 37, 37, 47, 42, 43, 48, 44, 48, 48, 0, 45, 19, 47, 58,
-    49, 49, 49, 46, 70, 51, 52, 120, 54, 56, 55, 58, 59, 60, 59, 61, 61, 62, 0, 57, 62, 103, 63,
-    64, 65, 65, 68, 26, 69, 70, 26, 41, 66, 0, 71, 71, 0, 67, 129, 19, 72, 0, 75, 113, 73, 120,
-    75, 75, 0, 82, 74, 76, 77, 78, 79, 80, 0, 81, 85, 83, 84, 86, 87, 66, 80, 88, 89, 148, 90, 0,
-    0, 89, 141, 91, 92, 0, 93, 94, 95, 96, 94, 0, 97, 0, 98, 7, 74, 93, 104, 104, 104, 104, 103,
-    98, 114, 99, 148, 0, 0, 62, 100, 100, 100, 101, 102, 105, 106, 117, 106, 34, 28, 108, 108, 0,
-    117, 0, 0, 107, 0, 120, 0, 0, 0, 0, 109, 0, 111, 0, 0, 112, 110, 110, 110, 113, 0, 114, 114,
-    114, 23, 115, 0, 28, 116, 120, 120, 117, 118, 120, 120, 0, 119, 0, 50, 0, 25, 25, 132, 121, 0,
-    120, 0, 122, 123, 124, 124, 125, 6, 126, 127, 0, 165, 128, 0, 114, 125, 0, 131, 0, 132, 133,
-    134, 125, 130, 114, 141, 135, 135, 152, 136, 152, 137, 107, 138, 0, 139, 140, 141, 142, 143,
-    0, 144, 50, 0, 148, 148, 0, 145, 146, 147, 149, 150, 27, 0, 151, 151, 58, 0, 153, 153, 154,
-    148, 155, 0, 114, 156, 156, 157, 0, 158, 159, 0, 160, 160, 160, 161, 162, 164, 163, 165, 114,
+    16, 121, 115, 115, 121, 121, 21, 0, 54, 121, 121, 36, 121, 121, 94, 0, 115, 117, 121, 121, 115,
+    121, 115, 1, 2, 2, 0, 0, 2, 5, 6, 64, 121, 0, 0, 7, 8, 9, 10, 0, 166, 22, 115, 12, 11, 13, 14,
+    15, 16, 121, 115, 115, 115, 17, 19, 23, 27, 18, 0, 75, 90, 26, 20, 20, 20, 142, 21, 22, 23, 23,
+    25, 3, 4, 0, 0, 27, 31, 121, 28, 119, 29, 0, 149, 30, 27, 0, 31, 32, 33, 34, 0, 0, 35, 37, 0,
+    36, 0, 15, 40, 39, 0, 41, 42, 38, 38, 48, 43, 44, 49, 45, 49, 49, 0, 46, 20, 48, 59, 50, 50,
+    50, 47, 71, 52, 53, 121, 55, 57, 56, 59, 60, 61, 60, 62, 62, 63, 0, 58, 63, 104, 64, 65, 66,
+    66, 69, 27, 70, 71, 27, 42, 67, 0, 72, 72, 0, 68, 130, 20, 73, 0, 76, 114, 74, 121, 76, 76, 0,
+    83, 75, 77, 78, 79, 80, 81, 0, 82, 86, 84, 85, 87, 88, 67, 81, 89, 90, 149, 91, 0, 0, 90, 142,
+    92, 93, 0, 94, 95, 96, 97, 95, 0, 98, 0, 99, 7, 75, 94, 105, 105, 105, 105, 104, 99, 115, 100,
+    149, 0, 0, 63, 101, 101, 101, 102, 103, 106, 107, 118, 107, 35, 29, 109, 109, 0, 118, 0, 0,
+    108, 0, 121, 0, 0, 0, 0, 110, 0, 112, 0, 0, 113, 111, 111, 111, 114, 0, 115, 115, 115, 24, 116,
+    0, 29, 117, 121, 121, 118, 119, 121, 121, 0, 120, 0, 51, 0, 26, 26, 133, 122, 0, 121, 0, 123,
+    124, 125, 125, 126, 6, 127, 128, 0, 166, 129, 0, 115, 126, 0, 132, 0, 133, 134, 135, 126, 131,
+    115, 142, 136, 136, 153, 137, 153, 138, 108, 139, 0, 140, 141, 142, 143, 144, 0, 145, 51, 0,
+    149, 149, 0, 146, 147, 148, 150, 151, 28, 0, 152, 152, 59, 0, 154, 154, 155, 149, 156, 0, 115,
+    157, 157, 158, 0, 159, 160, 0, 161, 161, 161, 162, 163, 165, 164, 166, 115,
 ];
 
 #[cfg(all(test, feature = "syntax"))]
@@ -594,28 +594,28 @@ pub(super) fn non_code_extensions() -> &'static [&'static str] {
 /// into [`NON_CODE_HEADERS`], [`NON_CODE_SUFFIXES`], and [`NON_CODE_BLOCK_OFFS`] (never referenced
 /// at runtime).
 const NON_CODE_POOL: &str = concat!(
-    "7zaaacadocaiapkarrowascasciidocaviavifavrobakbibbinbmpbz2cercfgchangelogcitationclassconf",
-    "configcopyingcrtcsvdatdbdebderdesktopdevicedistdlldmgdocdockerignoredocxds_storedtadylibe",
-    "ditorconfigemlenveotepsepuberreslintignoreexampleexefeatherfeatureflacgifgitattributesgit",
-    "ignoregitkeepgitmodulesgpggzhtaccesshttpicnsicoignoreiniipaisojarjpegjpgkeyliblicenseloca",
-    "llocklockbloglogslz4m4am4vmailmapmanmboxmdcmediawikimkvmovmp3mp4msinewsnoticenpmignoreoob",
-    "joggoldopusorcorgorigotfoutp12parquetpatentspathpdfpempfxpkgplainplistpngpopodpotpotxpptp",
-    "ptxprettierignorepropertiespspsdpsvpubpycpydpyoqmldirrarreadmeregrejrestrlibrmetarpmrstrt",
-    "fsampleservicesha256sha512sigsnapsosocketsqlitesqlite3srtssvsumswoswptartargettemptexitex",
-    "ttgztiftifftimertmptodotsvttftxtvttwarwavwebmwebpwhlwikiwoffwoff2xlsxlsxxzzipzst",
+    "7zaaacadocaiapkarrowascasciidocaviavifavrobakbinbmpbz2cercfgchangelogcitationclassconfcon",
+    "figcopyingcrtcsvdatdbdebderdesktopdevicedistdlldmgdocdockerignoredocxds_storedtadylibedit",
+    "orconfigemlenveotepsepuberreslintignoreexampleexefeatherfeatureflacgifgitattributesgitign",
+    "oregitkeepgitmodulesgpggzhtaccesshttpicnsicoignoreiniipaisojarjpegjpgkeyliblicenselocallo",
+    "cklockbloglogslz4m4am4vmailmapmanmboxmdcmediawikimkvmovmp3mp4msinewsnoticenpmignoreoobjog",
+    "goldopusorcorgorigotfoutp12parquetpatentspathpdfpempfxpkgplainplistpngpopodpotpotxpptpptx",
+    "prettierignorepropertiespspsdpsvpubpycpydpyoqmldirrarreadmeregrejrestrlibrmetarpmrstrtfsa",
+    "mpleservicesha256sha512sigsnapsosocketsqlitesqlite3srtssvsumswoswptartargettemptexitexttg",
+    "ztiftifftimertmptodotsvttftxtvttwarwavwebmwebpwhlwikiwoffwoff2xlsxlsxxzzipzst",
 );
 
 const NON_CODE_OFFS: [u16; NON_CODE_COUNT + 1] = [
-    0, 2, 3, 6, 10, 12, 15, 20, 23, 31, 34, 38, 42, 45, 48, 51, 54, 57, 60, 63, 72, 80, 85, 89,
-    95, 102, 105, 108, 111, 113, 116, 119, 126, 132, 136, 139, 142, 145, 157, 161, 169, 172, 177,
-    189, 192, 195, 198, 201, 205, 208, 220, 227, 230, 237, 244, 248, 251, 264, 273, 280, 290, 293,
-    295, 303, 307, 311, 314, 320, 323, 326, 329, 332, 336, 339, 342, 345, 352, 357, 361, 366, 369,
-    373, 376, 379, 382, 389, 392, 396, 399, 408, 411, 414, 417, 420, 423, 427, 433, 442, 443, 446,
-    449, 452, 456, 459, 462, 466, 469, 472, 475, 482, 489, 493, 496, 499, 502, 505, 510, 515, 518,
-    520, 523, 526, 530, 533, 537, 551, 561, 563, 566, 569, 572, 575, 578, 581, 587, 590, 596, 599,
-    602, 606, 610, 615, 618, 621, 624, 630, 637, 643, 649, 652, 656, 658, 664, 670, 677, 680, 683,
-    686, 689, 692, 695, 701, 705, 709, 713, 716, 719, 723, 728, 731, 735, 738, 741, 744, 747, 750,
-    753, 757, 761, 764, 768, 772, 777, 780, 784, 786, 789, 792,
+    0, 2, 3, 6, 10, 12, 15, 20, 23, 31, 34, 38, 42, 45, 48, 51, 54, 57, 60, 69, 77, 82, 86, 92, 99,
+    102, 105, 108, 110, 113, 116, 123, 129, 133, 136, 139, 142, 154, 158, 166, 169, 174, 186, 189,
+    192, 195, 198, 202, 205, 217, 224, 227, 234, 241, 245, 248, 261, 270, 277, 287, 290, 292, 300,
+    304, 308, 311, 317, 320, 323, 326, 329, 333, 336, 339, 342, 349, 354, 358, 363, 366, 370, 373,
+    376, 379, 386, 389, 393, 396, 405, 408, 411, 414, 417, 420, 424, 430, 439, 440, 443, 446, 449,
+    453, 456, 459, 463, 466, 469, 472, 479, 486, 490, 493, 496, 499, 502, 507, 512, 515, 517, 520,
+    523, 527, 530, 534, 548, 558, 560, 563, 566, 569, 572, 575, 578, 584, 587, 593, 596, 599, 603,
+    607, 612, 615, 618, 621, 627, 634, 640, 646, 649, 653, 655, 661, 667, 674, 677, 680, 683, 686,
+    689, 692, 698, 702, 706, 710, 713, 716, 720, 725, 728, 732, 735, 738, 741, 744, 747, 750, 754,
+    758, 761, 765, 769, 774, 777, 781, 783, 786, 789,
 ];
 
 #[cfg(test)]
@@ -720,6 +720,8 @@ mod tests {
         assert_eq!(lookup_name("r"), Some("r"));
         assert_eq!(lang_for_path("src/main.\u{1F525}"), Some("python"));
         assert_eq!(lang_for_path("src/file.m"), Some("auto"));
+        assert_eq!(lang_for_path("refs.bib"), Some("bibtex"));
+        assert_eq!(lang_for_path("refs.BIB"), Some("bibtex"));
         assert_eq!(lookup_name(""), None);
         assert_eq!(lookup_name("zzzzzz"), None);
 
@@ -740,6 +742,7 @@ mod tests {
             prev_ext = ext;
         }
         assert!(is_code_extension("rs"));
+        assert!(is_code_extension("bib"));
         assert!(!is_code_extension(""));
         assert!(!is_code_extension("123"));
         assert!(!is_code_extension("rs~"));

@@ -1,0 +1,1 @@
+- **Syntax path lookup (`rune-kit-core`):** `lang_for_path` now maps `.bib` (case-insensitively) to `"bibtex"` and removes `bib` from the non-code extension list, matching existing `.bibtex` and `bib` language-alias support so `SyntaxSession::for_path` and `DiffView` highlight `.bib` files as BibTeX instead of plain text.
