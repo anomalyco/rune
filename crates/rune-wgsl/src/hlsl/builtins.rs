@@ -6,7 +6,9 @@
 use std::fmt::Write as _;
 
 use super::HlslWriter;
-use super::helpers::{HLSL_SIGN_HELPERS, format_hlsl_f32, hlsl_ident, is_abstract_literal};
+use super::helpers::{
+    HLSL_I32_MIN, HLSL_SIGN_HELPERS, format_hlsl_f32, hlsl_ident, is_abstract_literal,
+};
 use super::ptr::PtrTarget;
 use super::storage::{raw_load_expr, unwrap_addr_of};
 use crate::ast::{Expr, Literal, Module, TemplateArg, TypeExpr, UnOp, visit_module_calls};
@@ -356,7 +358,7 @@ impl<'a> HlslWriter<'a> {
     fn write_int_div_mod_helpers(&mut self, has_div: bool, has_mod: bool) {
         for w in ["", "2", "3", "4"] {
             let (i, u) = (format!("int{w}"), format!("uint{w}"));
-            let si = format!("((b == ({i})0) || ((a == ({i})(-2147483647 - 1)) && (b == ({i})(-1)))) ? ({i})1 : b");
+            let si = format!("((b == ({i})0) || ((a == ({i}){HLSL_I32_MIN}) && (b == ({i})(-1)))) ? ({i})1 : b");
             let su = format!("(b == ({u})0u) ? ({u})1u : b");
             if has_div {
                 writeln!(self.out, "{i} _rune_div_int({i} a, {i} b) {{ return a / ({si}); }}").ok();
@@ -601,6 +603,7 @@ impl<'a> HlslWriter<'a> {
         match expr {
             Expr::Lit(Literal::Bool(b)) => if *b { "true" } else { "false" }.to_owned(),
             Expr::Lit(Literal::Int(v, Some('u'))) => format!("{}u", *v as u32),
+            Expr::Lit(Literal::Int(v, _)) if *v == i64::from(i32::MIN) => HLSL_I32_MIN.to_owned(),
             Expr::Lit(Literal::Int(v, _)) => format!("{v}"),
             Expr::Lit(Literal::Float(v, _)) => format_hlsl_f32(*v),
             Expr::Ident(name) => match self.ptr_lets.get(name) {
@@ -618,6 +621,11 @@ impl<'a> HlslWriter<'a> {
             },
             Expr::Unary { op, expr } => match op {
                 UnOp::AddrOf | UnOp::Deref => self.emit_expr(expr),
+                UnOp::Neg
+                    if matches!(**expr, Expr::Lit(Literal::Int(0x8000_0000, None | Some('i')))) =>
+                {
+                    HLSL_I32_MIN.to_owned()
+                }
                 UnOp::Neg => format!("(-{})", self.emit_expr(expr)),
                 UnOp::Not => format!("(!{})", self.emit_expr(expr)),
                 UnOp::BitNot => format!("(~{})", self.emit_expr(expr)),

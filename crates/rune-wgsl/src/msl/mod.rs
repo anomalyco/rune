@@ -324,7 +324,7 @@ impl<'a> MslWriter<'a> {
                 match ty_str.as_str() {
                     "bool" => if v != 0.0 { "true".to_owned() } else { "false".to_owned() },
                     "uint" => format!("{}u", v as u32),
-                    "int" => format!("{}", v as i32),
+                    "int" => format_msl_i32(if v.is_nan() { 0 } else { v as i32 }),
                     "half" => format_msl_float(v, Some('h')),
                     _ => format_msl_float(v, None),
                 }

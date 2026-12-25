@@ -879,3 +879,112 @@ fn main(
 
     verify_msl_with_xcrun("field_workgroup", &msl.source);
 }
+
+#[test]
+fn i32_min_literal_and_override_avoid_bare_2147483648_in_hlsl_and_msl() {
+    let src = r#"
+const C_DEC = -2147483648;
+const C_HEX: i32 = -0x80000000;
+const C_POS: i32 = 2147483647;
+override OV_DEF: i32 = -2147483648;
+override OV_SPEC: i32 = 0;
+override OV_NINF: i32 = 0;
+@group(0) @binding(0) var<storage, read_write> out_i: array<i32>;
+@group(0) @binding(1) var<storage, read_write> out_u: array<u32>;
+var<workgroup> wg_a: atomic<i32>;
+
+@compute @workgroup_size(1)
+fn main() {
+    let l_dec = -2147483648;
+    let l_hex: i32 = -0x80000000;
+    let l_cast = i32(-2147483648);
+    let l_max = max(out_i[0], -2147483648);
+    let l_near = -2147483647;
+    var sw_out = 0;
+    switch (out_i[0]) {
+        case -2147483648: { sw_out = 1; }
+        default: { sw_out = 2; }
+    }
+    atomicStore(&wg_a, -2147483648);
+    out_i[0] = -2147483648;
+    out_i[1] = -0x80000000;
+    out_i[2] = C_DEC + C_HEX + C_POS + OV_DEF + OV_SPEC + OV_NINF + l_dec + l_hex + l_cast + l_max + l_near + sw_out + atomicMax(&wg_a, -0x80000000);
+    out_u[0] = 0x80000000u;
+}
+"#;
+    let overrides = std::collections::BTreeMap::from([
+        ("OV_SPEC".to_owned(), -2147483648.0),
+        ("OV_NINF".to_owned(), f64::NEG_INFINITY),
+    ]);
+
+    let hlsl = compile_to_hlsl(
+        src,
+        &HlslOptions { overrides: overrides.clone(), ..Default::default() },
+    )
+    .expect("compile i32::MIN shader to HLSL");
+    assert!(
+        !hlsl.source.contains("-2147483648"),
+        "HLSL must not emit -2147483648 (FXC compiles it to 0x7fffffff):\n{}",
+        hlsl.source
+    );
+    for expected in [
+        "static const int C_DEC = (-2147483647 - 1);",
+        "static const int C_HEX = (-2147483647 - 1);",
+        "static const int C_POS = 2147483647;",
+        "static const int OV_DEF = (-2147483647 - 1);",
+        "static const int OV_SPEC = (-2147483647 - 1);",
+        "static const int OV_NINF = (-2147483647 - 1);",
+        "const int l_dec = (-2147483647 - 1);",
+        "const int l_hex = (-2147483647 - 1);",
+        "const int l_cast = ((int)((-2147483647 - 1)));",
+        "const int l_max = max(asint(out_i.Load(((uint)(0) * 4u))), (-2147483647 - 1));",
+        "const int l_near = (-2147483647);",
+        "case (-2147483647 - 1):",
+        "asuint((-2147483647 - 1))",
+        "2147483648u",
+    ] {
+        assert!(
+            hlsl.source.contains(expected),
+            "missing `{expected}` in HLSL:\n{}",
+            hlsl.source
+        );
+    }
+    verify_hlsl_with_fxc("i32_min_literal_and_override", &hlsl.source, &hlsl.entry_points);
+
+    let msl = compile_to_msl(
+        src,
+        &MslOptions { overrides: overrides.clone(), ..Default::default() },
+    )
+    .expect("compile i32::MIN shader to MSL");
+    assert!(
+        !msl.source.contains("-2147483648"),
+        "MSL must not emit -2147483648 (64-bit long in C++14):\n{}",
+        msl.source
+    );
+    for expected in [
+        "constant auto C_DEC = (-2147483647 - 1);",
+        "constant int C_HEX = (-2147483647 - 1);",
+        "constant int C_POS = 2147483647;",
+        "constant int OV_DEF = (-2147483647 - 1);",
+        "constant int OV_SPEC = (-2147483647 - 1);",
+        "constant int OV_NINF = (-2147483647 - 1);",
+        "const auto l_dec = (-2147483647 - 1);",
+        "const int l_hex = (-2147483647 - 1);",
+        "const auto l_cast = int((-2147483647 - 1));",
+        "const auto l_max = max(out_i[0], (-2147483647 - 1));",
+        "const auto l_near = (-2147483647);",
+        "case (-2147483647 - 1):",
+        "2147483648u",
+    ] {
+        assert!(
+            msl.source.contains(expected),
+            "missing `{expected}` in MSL:\n{}",
+            msl.source
+        );
+    }
+    verify_msl_with_xcrun("i32_min_literal_and_override", &msl.source);
+
+    let spv = compile_to_spv(src, &SpvOptions { overrides, ..Default::default() })
+        .expect("compile i32::MIN shader to SPIR-V");
+    verify_spirv_with_spirv_val("i32_min_literal_and_override", &spv);
+}

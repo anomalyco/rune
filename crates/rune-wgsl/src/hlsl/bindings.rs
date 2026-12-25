@@ -6,7 +6,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use super::helpers::{format_hlsl_f32, hlsl_ident, hlsl_scalar, hlsl_type_from_resolved};
+use super::helpers::{
+    format_hlsl_f32, format_hlsl_i32, hlsl_ident, hlsl_scalar, hlsl_type_from_resolved,
+};
 use super::io::{SpecialConstantsNames, needs_vertex_special_constants};
 use super::matrix::{emit_cbuffer_global, topo_sorted_consts};
 use super::ptr::{OccupiedRegisters, RegisterClass, global_register_class};
@@ -379,7 +381,7 @@ impl<'a> HlslWriter<'a> {
                 match ty_str.as_str() {
                     "bool" => if !v.is_nan() && v != 0.0 { "true".to_owned() } else { "false".to_owned() },
                     "uint" => format!("{}u", if v.is_nan() { 0 } else { v as u32 }),
-                    "int" => format!("{}", if v.is_nan() { 0 } else { v as i32 }),
+                    "int" => format_hlsl_i32(if v.is_nan() { 0 } else { v as i32 }),
                     _ => format_hlsl_f32(v),
                 }
             } else if let Some(init) = &o.init {

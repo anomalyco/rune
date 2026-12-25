@@ -402,6 +402,14 @@ pub(super) fn infer_msl_elem_type(first: Option<&Expr>) -> String {
     }
 }
 
+/// In MSL (C++14), `2147483648` promotes to 64-bit `long`, so `-2147483648` becomes `long`
+/// instead of `int`; emit `(-2147483647 - 1)` to preserve 32-bit `int` type and value.
+pub(super) const MSL_I32_MIN: &str = "(-2147483647 - 1)";
+
+pub(super) fn format_msl_i32(v: i32) -> String {
+    if v == i32::MIN { MSL_I32_MIN.to_owned() } else { v.to_string() }
+}
+
 pub(super) fn format_msl_float(v: f64, suffix: Option<char>) -> String {
     let sfx = if suffix == Some('h') { 'h' } else { 'f' };
     let s = format!("{v}");
