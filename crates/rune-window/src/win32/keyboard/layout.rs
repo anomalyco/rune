@@ -46,6 +46,7 @@ thread_local! {
 
 #[inline]
 fn thread_locale_id(thread_id: u32) -> u64 {
+    assert_layout_cache_unlocked();
     // SAFETY: `GetKeyboardLayout` accepts any thread id (or 0 for the calling thread).
     let hkl = unsafe { GetKeyboardLayout(thread_id) };
     hkl as usize as u64
@@ -57,25 +58,100 @@ pub(super) fn cached_alt_graph() -> Option<(u64, bool)> {
 }
 
 /// Returns the process-global Win32 keyboard layout cache.
-pub(crate) fn layout_cache() -> &'static Mutex<LayoutCache> {
+fn layout_cache() -> &'static Mutex<LayoutCache> {
     static CACHE: OnceLock<Mutex<LayoutCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(LayoutCache::default()))
 }
+
+#[cfg(not(test))]
+#[inline]
+fn lock_layout_cache() -> std::sync::MutexGuard<'static, LayoutCache> {
+    layout_cache().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(not(test))]
+#[inline]
+fn assert_layout_cache_unlocked() {}
+
+#[cfg(test)]
+mod lock_tracking {
+    use std::cell::Cell;
+    use std::ops::{Deref, DerefMut};
+    use std::sync::MutexGuard;
+
+    use super::{LayoutCache, layout_cache};
+
+    thread_local! {
+        static LAYOUT_CACHE_LOCK_HELD: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) struct LayoutCacheGuard {
+        guard: MutexGuard<'static, LayoutCache>,
+    }
+
+    impl Deref for LayoutCacheGuard {
+        type Target = LayoutCache;
+
+        fn deref(&self) -> &Self::Target {
+            &self.guard
+        }
+    }
+
+    impl DerefMut for LayoutCacheGuard {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.guard
+        }
+    }
+
+    impl Drop for LayoutCacheGuard {
+        fn drop(&mut self) {
+            LAYOUT_CACHE_LOCK_HELD.try_with(|held| held.set(false)).ok();
+        }
+    }
+
+    /// Returns whether the calling thread currently holds [`layout_cache`].
+    pub(crate) fn layout_cache_held_by_current_thread() -> bool {
+        LAYOUT_CACHE_LOCK_HELD.try_with(Cell::get).unwrap_or(false)
+    }
+
+    /// Acquires [`layout_cache`] while recording current-thread ownership so parallel tests can
+    /// verify the calling thread never holds the lock without racing sibling threads on `try_lock`.
+    pub(crate) fn lock_layout_cache() -> LayoutCacheGuard {
+        assert!(
+            !layout_cache_held_by_current_thread(),
+            "re-entrant lock of layout_cache on the same thread"
+        );
+        let guard = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
+        LAYOUT_CACHE_LOCK_HELD.try_with(|held| held.set(true)).ok();
+        LayoutCacheGuard { guard }
+    }
+
+    #[inline]
+    pub(super) fn assert_layout_cache_unlocked() {
+        assert!(
+            !layout_cache_held_by_current_thread(),
+            "layout_cache must never be held across Win32 calls"
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) use self::lock_tracking::{
+    layout_cache_held_by_current_thread, lock_layout_cache,
+};
+#[cfg(test)]
+use self::lock_tracking::assert_layout_cache_unlocked;
 
 /// Pre-warms the `ToUnicodeEx` 256-VK table for UI thread `thread_id` off the UI thread,
 /// avoiding an 8–10 ms stall on the first key or mouse event.
 pub(crate) fn warm_layout(thread_id: u32) {
     let hkl = thread_locale_id(thread_id);
-    let cached = layout_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .layouts
-        .contains_key(&hkl);
+    let cached = lock_layout_cache().layouts.contains_key(&hkl);
     if cached {
         return;
     }
     let layout = Arc::new(LayoutCache::prepare_layout(hkl));
-    let mut cache = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = lock_layout_cache();
     cache.layouts.entry(hkl).or_insert(layout);
 }
 
@@ -85,11 +161,13 @@ pub(crate) fn hkl_from_u64(locale_id: u64) -> HKL {
 }
 
 fn key_pressed(vkey: VIRTUAL_KEY) -> bool {
+    assert_layout_cache_unlocked();
     // SAFETY: `GetKeyState` queries the thread's synchronous key state table.
     unsafe { (GetKeyState(i32::from(vkey)) as u16 & 0x8000) != 0 }
 }
 
 fn key_toggled(vkey: VIRTUAL_KEY) -> bool {
+    assert_layout_cache_unlocked();
     // SAFETY: `GetKeyState` queries the thread's synchronous toggle bit.
     unsafe { (GetKeyState(i32::from(vkey)) & 0x01) != 0 }
 }
@@ -243,17 +321,12 @@ pub(crate) struct LayoutCache {
 
 impl LayoutCache {
     fn layout_for(locale_id: u64) -> Arc<Layout> {
-        let cached = layout_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .layouts
-            .get(&locale_id)
-            .cloned();
+        let cached = lock_layout_cache().layouts.get(&locale_id).cloned();
         if let Some(layout) = cached {
             return layout;
         }
         let prepared = Arc::new(Self::prepare_layout(locale_id));
-        let mut cache = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = lock_layout_cache();
         Arc::clone(cache.layouts.entry(locale_id).or_insert(prepared))
     }
 
@@ -293,6 +366,7 @@ impl LayoutCache {
     }
 
     pub(crate) fn prepare_layout(locale_id: u64) -> Layout {
+        assert_layout_cache_unlocked();
         LAST_ALT_GRAPH.try_with(|cell| cell.set(None)).ok();
         let hkl = hkl_from_u64(locale_id);
         let mods_end = WindowsModifiers::FLAGS_END.bits();
