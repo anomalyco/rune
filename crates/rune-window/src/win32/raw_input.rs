@@ -153,7 +153,8 @@ fn get_keyboard_physical_key(keyboard: RAWKEYBOARD) -> Option<PhysicalKey> {
     };
     let scancode = if keyboard.MakeCode == 0 {
         // SAFETY: maps virtual key to extended scancode.
-        unsafe { MapVirtualKeyW(u32::from(keyboard.VKey), MAPVK_VK_TO_VSC_EX) as u16 }
+        let mapped = unsafe { MapVirtualKeyW(u32::from(keyboard.VKey), MAPVK_VK_TO_VSC_EX) as u16 };
+        if mapped != 0 { mapped } else { super::keyboard::fallback_modifier_scancode(keyboard.VKey) }
     } else {
         keyboard.MakeCode | extension
     };
