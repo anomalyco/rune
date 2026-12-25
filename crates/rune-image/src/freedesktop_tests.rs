@@ -409,3 +409,74 @@ fn theme_cache_bounds_entries_and_bytes_with_lru_eviction_and_reuses_parsed_inde
     }
     assert!(small.len() <= 3, "byte cap bounded entry count to {}", small.len());
 }
+
+#[test]
+fn non_ascii_icon_names_do_not_panic_and_strip_ascii_extensions() {
+    let tmp = TempDir::new("utf8-names");
+    let share = tmp.path().join("share");
+    tmp.write(
+        "share/icons/Utf8Theme/index.theme",
+        b"[Icon Theme]\nName=Utf8Theme\nDirectories=48x48/apps\n[48x48/apps]\nSize=48\nType=Fixed\n",
+    );
+    let png = solid_png(48, 48, [10, 200, 120, 255]);
+    let cjk_icon = tmp.write("share/icons/Utf8Theme/48x48/apps/\u{56fe}\u{6807}.png", &png);
+    let ascii_icon = tmp.write("share/icons/Utf8Theme/48x48/apps/ascii-app.png", &png);
+    let desktop_bare = tmp.write(
+        "share/applications/cjk-bare.desktop",
+        "[Desktop Entry]\nType=Application\nName=CJK\nIcon=图标\n".as_bytes(),
+    );
+    let desktop_ext = tmp.write(
+        "share/applications/cjk-ext.desktop",
+        "[Desktop Entry]\nType=Application\nName=CJK\nIcon=图标.PNG\n".as_bytes(),
+    );
+
+    let icon_dirs = freedesktop::icon_dirs_from(std::slice::from_ref(&share), None);
+    let pixmap_dirs = freedesktop::pixmap_dirs_from(std::slice::from_ref(&share));
+    let cache = freedesktop::ThemeCache::new(16, 1024 * 1024);
+
+    // Multi-byte UTF-8 icon names whose `len() - 4` lands mid-character must not panic.
+    assert_eq!(
+        freedesktop::find_icon_in_dirs(&["图标"], Some("Utf8Theme"), 48, 1, &icon_dirs, &pixmap_dirs, &cache),
+        Some(cjk_icon.clone()),
+    );
+    for missing in ["图标-missing", "🦀a", "éaé", ".png", "..png"] {
+        assert_eq!(
+            freedesktop::find_icon_in_dirs(&[missing], Some("Utf8Theme"), 48, 1, &icon_dirs, &pixmap_dirs, &cache),
+            None,
+            "missing/unsafe name {missing:?} should return None without panicking",
+        );
+    }
+
+    // ASCII extensions (.png/.svg/.xpm, case-insensitive) still strip cleanly after UTF-8 stems.
+    for with_ext in ["图标.png", "图标.PNG", "图标.svg", "图标.SVG", "图标.xpm", "图标.XPM"] {
+        assert_eq!(
+            freedesktop::find_icon_in_dirs(&[with_ext], Some("Utf8Theme"), 48, 1, &icon_dirs, &pixmap_dirs, &cache),
+            Some(cjk_icon.clone()),
+            "extension should strip from {with_ext:?}",
+        );
+    }
+    assert_eq!(
+        freedesktop::find_icon_in_dirs(&["ascii-app.PNG"], Some("Utf8Theme"), 48, 1, &icon_dirs, &pixmap_dirs, &cache),
+        Some(ascii_icon),
+    );
+
+    // Sibling entry points: .desktop Icon=, themed_icon_rgba(_in), and ImageCache::themed_icon_in.
+    assert_eq!(
+        freedesktop::icon_file_scaled(&desktop_bare, 48, 1, Some("Utf8Theme"), std::slice::from_ref(&share), None),
+        Some(cjk_icon.clone()),
+    );
+    assert_eq!(
+        freedesktop::icon_file_scaled(&desktop_ext, 48, 1, Some("Utf8Theme"), std::slice::from_ref(&share), None),
+        Some(cjk_icon),
+    );
+    assert_eq!(themed_icon_rgba(&["图标"], Some("hicolor"), 24, 1), Ok(None));
+    let (w, h, rgba) = freedesktop::themed_icon_rgba_in(&["图标"], Some("Utf8Theme"), 48, 1, std::slice::from_ref(&share), None)
+        .unwrap()
+        .expect("non-ASCII themed icon resolves");
+    assert_eq!((w, h), (48, 48));
+    assert_eq!(&rgba[..4], &[10, 200, 120, 255]);
+
+    let img_cache = ImageCache::new(Arc::new(|| {}));
+    let img = img_cache.themed_icon_in(&["图标"], Some("Utf8Theme"), 48.0, 1.0, vec![share]);
+    assert_eq!(img.wait(), Ok([48, 48]));
+}

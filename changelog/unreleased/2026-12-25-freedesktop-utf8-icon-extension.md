@@ -1,0 +1,1 @@
+- Image / Linux freedesktop: compare ASCII icon suffixes on raw UTF-8 bytes in `strip_icon_extension` before slicing the stem, fixing panics on multi-byte non-ASCII icon names in `themed_icon_rgba`, `ImageCache::themed_icon`, and `.desktop` `Icon=` lookup (#12061).
