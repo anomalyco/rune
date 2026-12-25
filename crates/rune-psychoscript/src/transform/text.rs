@@ -197,26 +197,28 @@ pub(super) fn export_name_str<'a>(name: &'a ModuleExportName<'a>) -> Cow<'a, str
 }
 
 pub(super) fn collect_binding_names<'a>(pat: &BindingPattern<'a>, out: &mut Vec<&'a str>) {
-    match pat {
-        BindingPattern::BindingIdentifier(id) => out.push(id.name.as_str()),
-        BindingPattern::ObjectPattern(o) => {
-            o.properties
-                .iter()
-                .for_each(|p| collect_binding_names(&p.value, out));
-            if let Some(r) = &o.rest {
-                collect_binding_names(&r.argument, out);
+    let mut stack = vec![pat];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            BindingPattern::BindingIdentifier(id) => out.push(id.name.as_str()),
+            BindingPattern::ObjectPattern(o) => {
+                if let Some(r) = &o.rest {
+                    stack.push(&r.argument);
+                }
+                for p in o.properties.iter().rev() {
+                    stack.push(&p.value);
+                }
             }
-        }
-        BindingPattern::ArrayPattern(a) => {
-            a.elements
-                .iter()
-                .flatten()
-                .for_each(|e| collect_binding_names(e, out));
-            if let Some(r) = &a.rest {
-                collect_binding_names(&r.argument, out);
+            BindingPattern::ArrayPattern(a) => {
+                if let Some(r) = &a.rest {
+                    stack.push(&r.argument);
+                }
+                for e in a.elements.iter().rev().flatten() {
+                    stack.push(e);
+                }
             }
+            BindingPattern::AssignmentPattern(a) => stack.push(&a.left),
         }
-        BindingPattern::AssignmentPattern(a) => collect_binding_names(&a.left, out),
     }
 }
 

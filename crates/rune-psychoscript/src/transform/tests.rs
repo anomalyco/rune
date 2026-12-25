@@ -652,3 +652,96 @@ fn arena_ts_erasure_asi_semicolons_and_duplicate_static_attrs() {
         "{dup_js}"
     );
 }
+
+#[test]
+fn deep_jsx_member_chains_and_sibling_nesting_return_syntax_error_without_overflow() {
+    // Normal and moderately deep JSX member chains (both identifier and `this` roots) lower cleanly.
+    assert_eq!(
+        transform("ok.jsx", "<A.B.C />;").expect("A.B.C"),
+        "__rune_jsx(A.B.C, null);"
+    );
+    assert_eq!(
+        transform("this.jsx", "<this.Ui.Card.Header />;").expect("this.Ui.Card.Header"),
+        "__rune_jsx(this.Ui.Card.Header, null);"
+    );
+    let mid_chain = format!("<a{}/>;", ".b".repeat(200));
+    let mid_out = transform("mid.jsx", &mid_chain).expect("200-segment JSX member chain");
+    assert_eq!(
+        mid_out,
+        format!("__rune_jsx(a{}, null);", ".b".repeat(200))
+    );
+    assert!(
+        crate::precompile_module("mid.jsx", &mid_chain).is_ok(),
+        "200-segment JSX member chain must precompile"
+    );
+
+    // Iterative `collect_binding_names` keeps left-to-right declaration order across nested patterns.
+    let destr_out = transform(
+        "destr.ts",
+        "export const { a, b: [c, d = 1, ...e], ...f } = src;",
+    )
+    .expect("nested destructuring export");
+    assert!(
+        destr_out.contains(
+            "exports.a = a; exports.c = c; exports.d = d; exports.e = e; exports.f = f;"
+        ),
+        "{destr_out}"
+    );
+
+    // Exact issue #12059 repro (`<a.b.b...b/>` x 200_000) and `this`-rooted sibling.
+    for (path, src) in [
+        ("init.jsx", format!("<a{}/>;", ".b".repeat(200_000))),
+        ("this_deep.jsx", format!("<this{}/>;", ".b".repeat(200_000))),
+        ("member.tsx", format!("a{};", ".b".repeat(200_000))),
+        ("nonnull.ts", format!("a{};", "!".repeat(200_000))),
+        (
+            "esm_member.js",
+            format!("export const x = a{};", ".b".repeat(200_000)),
+        ),
+        ("sum.tsx", format!("1{};", "+1".repeat(10_000))),
+        ("calls.tsx", format!("f{};", "()".repeat(10_000))),
+        (
+            "multiline_jsx_expr.tsx",
+            format!("<box>{{\n  a{}\n}}</box>;", ".b".repeat(10_000)),
+        ),
+        (
+            "nested_jsx.jsx",
+            format!("{}x{};", "<a>".repeat(2_500), "</a>".repeat(2_500)),
+        ),
+        (
+            "nested_frag.jsx",
+            format!("{}x{};", "<>".repeat(2_500), "</>".repeat(2_500)),
+        ),
+    ] {
+        let err = transform(path, &src)
+            .expect_err(&format!("{path}: expected nesting Syntax error"));
+        assert_eq!(err.kind, ErrorKind::Syntax, "{path}: {err:?}");
+        assert!(
+            err.message.contains("nested more than 2000 levels deep"),
+            "{path}: unexpected message: {}",
+            err.message
+        );
+
+        let pre_err = crate::precompile_module(path, &src)
+            .expect_err(&format!("{path}: precompile_module must return Syntax error"));
+        assert_eq!(pre_err.kind, ErrorKind::Syntax, "{path}: {pre_err:?}");
+        assert!(
+            pre_err.message.contains("nested more than 2000 levels deep"),
+            "{path}: unexpected precompile message: {}",
+            pre_err.message
+        );
+    }
+
+    // `Sources::compile` path on the exact repro.
+    let deep_jsx = format!("<a{}/>;", ".b".repeat(200_000));
+    let src_err = crate::Sources::new()
+        .with("init.jsx", deep_jsx)
+        .compile()
+        .expect_err("Sources::compile must reject 200k JSX member chain");
+    assert_eq!(src_err.kind, ErrorKind::Syntax);
+    assert!(
+        src_err.message.contains("nested more than 2000 levels deep"),
+        "unexpected Sources::compile message: {}",
+        src_err.message
+    );
+}
