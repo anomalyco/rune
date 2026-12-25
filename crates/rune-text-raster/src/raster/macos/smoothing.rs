@@ -288,13 +288,13 @@ impl Smoothing {
         self.sync_gauge();
     }
 
-    /// The dilation radius of a glyph in `ink` at `ppem` device px (0 without the dilation
-    /// stage). The radius, not the bucket, keys the atlas: buckets that reach the cap share
-    /// masks.
+    /// The luminance bucket (`0..=4`) glyphs in `ink` rasterise for.
+    #[inline] pub fn bucket(&self, ink: u32) -> u8 { self.inks.get(ink as usize).or(self.inks.first()).copied().unwrap_or(0) }
+    /// The dilation radius of a glyph in `ink` at `ppem` device px (0 without dilation); the
+    /// radius, not the bucket, keys the atlas so buckets that reach the cap share masks.
     pub fn radius(&mut self, ink: u32, ppem: f32) -> f64 {
         if !self.resolve().dilate { return 0.0; }
-        let bucket = self.inks.get(ink as usize).or(self.inks.first()).copied().unwrap_or(0);
-        radius_for_bucket(ppem as f64, bucket)
+        radius_for_bucket(ppem as f64, self.bucket(ink))
     }
 
     fn face_metrics(&mut self, font: &FontRef<'_>, key: (u64, u32, u64), coords: &[i16]) -> Option<HintMetrics> {

@@ -54,6 +54,7 @@ pub(crate) struct Job<'a> {
     pub skew: u8,
     pub bold: bool,
     pub smooth: bool,
+    pub lum: u8,
 }
 
 #[cfg(not(all(target_vendor = "apple", not(target_family = "wasm"))))]
@@ -734,7 +735,8 @@ mod platform {
         let Some(len) = w.checked_mul(h) else {
             return HvglRaster::Failed;
         };
-        let mut data = vec![0u8; len];
+        let (gray, bg) = crate::raster::macos::hvgl_raster_colors(job.smooth, job.lum);
+        let mut data = vec![bg; len];
         let Some(space) = CGColorSpace::new_device_gray() else {
             return HvglRaster::Failed;
         };
@@ -757,10 +759,11 @@ mod platform {
         context.set_should_antialias(true);
         context.set_allows_font_smoothing(job.smooth);
         context.set_should_smooth_fonts(job.smooth);
-        context.set_gray_fill_color(1.0, 1.0);
+        context.set_gray_fill_color(gray as CGFloat, 1.0);
         // CoreGraphics bitmap context is y-up from bottom-left; memory row 0 is the top row (`y1`).
         ct_font.draw_glyphs(&[glyph], &[CGPoint::new(-x0 + px, -y0 + py)], &context);
         drop(context);
+        crate::raster::macos::recover_hvgl_coverage(&mut data, gray, bg);
         if bold_r > 0.0 {
             data = synthetic_bold::dilate_alpha(&data, w, h, bold_r);
         }
