@@ -257,7 +257,15 @@ impl crate::raster::RasterState {
                     .flatten();
                 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
                 let placed = crate::raster::apple_hvgl::is_hvgl_only(&font_ref).then(|| {
-                    let smooth = self.apple.resolve().dilate || run.smoothing == FontSmoothing::Windfoil;
+                    let dilate = self.apple.resolve().dilate;
+                    let smooth = dilate || run.smoothing == FontSmoothing::Windfoil;
+                    // `GlyphKey::dilation` separates luminance buckets only while `apple.radius`
+                    // dilates; when pinned unsmoothed, all inks share one key so keep white.
+                    let lum = if dilate {
+                        self.apple.bucket(ink)
+                    } else {
+                        crate::raster::macos::WHITE_BUCKET
+                    };
                     use crate::raster::apple_hvgl::{HvglRaster, Job, rasterize_alpha};
                     match rasterize_alpha(
                         &mut self.hvgl_faces,
@@ -273,6 +281,7 @@ impl crate::raster::RasterState {
                             skew,
                             bold: face.bold,
                             smooth,
+                            lum,
                         },
                     ) {
                         HvglRaster::Bitmap(data, at) => match atlas.put(at.width, at.height, &data, at.left, at.top) {

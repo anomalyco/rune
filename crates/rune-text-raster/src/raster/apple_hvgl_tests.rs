@@ -1,4 +1,5 @@
 use super::*;
+use crate::raster::macos::{WHITE_BUCKET, hvgl_raster_colors, recover_hvgl_coverage};
 
 fn sfnt(tags_list: &[[u8; 4]]) -> Vec<u8> {
     let mut sorted = tags_list.to_vec();
@@ -60,10 +61,95 @@ fn detects_hvgl_only_faces_and_fractional_bold_dilation() {
             skew: 0,
             bold: false,
             smooth: false,
+            lum: WHITE_BUCKET,
         },
     );
     assert!(matches!(res, HvglRaster::Failed));
     assert_eq!(faces.heap_bytes(), 0);
+}
+
+#[test]
+fn luminance_bucket_colors_and_coverage_recovery() {
+    use crate::raster::macos::smoothing::{Smoothing, luminance_bucket, radius_for_bucket};
+    use rune_core::color::{Color, hex};
+
+    // Unsmoothed rasters always draw white on black regardless of bucket.
+    for lum in 0..=6 {
+        assert_eq!(hvgl_raster_colors(false, lum), (1.0, 0));
+    }
+
+    // Smoothed rasters choose one representative gray per CoreGraphics luminance bucket,
+    // drawing dark buckets (0..=1) on white and lighter buckets (2..=4) on black.
+    let expected = [
+        (0u8, 0.0f64, 255u8),
+        (1, 0.5, 255),
+        (2, 0.75, 0),
+        (3, 0.875, 0),
+        (4, 1.0, 0),
+    ];
+    for (lum, want_gray, want_bg) in expected {
+        let (gray, bg) = hvgl_raster_colors(true, lum);
+        assert_eq!(gray, want_gray);
+        assert_eq!(bg, want_bg);
+
+        // Each gray maps back to its own CoreGraphics luminance bucket under sRGB and gamma 2.2.
+        let srgb_lin = if gray <= 0.04045 {
+            gray / 12.92
+        } else {
+            ((gray + 0.055) / 1.055).powf(2.4)
+        };
+        assert_eq!(luminance_bucket([srgb_lin; 3]), lum, "sRGB bucket for gray {gray}");
+        let g22_lin = gray.powf(2.2);
+        assert_eq!(luminance_bucket([g22_lin; 3]), lum, "gamma-2.2 bucket for gray {gray}");
+
+        // Endpoints: untouched background recovers 0, full fill recovers 255.
+        let fg_round = (gray * 255.0).round() as u8;
+        let fg_floor = (gray * 255.0).floor() as u8;
+        let mut endpoints = vec![bg, fg_round, fg_floor];
+        recover_hvgl_coverage(&mut endpoints, gray, bg);
+        assert_eq!(endpoints[0], 0, "bucket {lum} background");
+        assert_eq!(endpoints[1], 255, "bucket {lum} rounded fill");
+        assert_eq!(endpoints[2], 255, "bucket {lum} floored fill");
+
+        // Simulated 8-bit DeviceGray composite recovers alpha monotonically within 2/255.
+        let mut buf: Vec<u8> = (0..=255u16)
+            .map(|a| {
+                let t = f64::from(a) / 255.0;
+                ((1.0 - t) * f64::from(bg) + t * gray * 255.0).round() as u8
+            })
+            .collect();
+        recover_hvgl_coverage(&mut buf, gray, bg);
+        assert_eq!(buf[0], 0, "bucket {lum} a=0");
+        assert_eq!(buf[255], 255, "bucket {lum} a=255");
+        let mut prev = 0u8;
+        for (a, &got) in buf.iter().enumerate() {
+            assert!(got >= prev, "bucket {lum} non-monotonic at a={a}: {got} < {prev}");
+            assert!(
+                got.abs_diff(a as u8) <= 2,
+                "bucket {lum} a={a} recovered {got} (diff > 2)"
+            );
+            prev = got;
+        }
+    }
+    // Out-of-range buckets clamp to white (bucket 4).
+    assert_eq!(hvgl_raster_colors(true, 99), (1.0, 0));
+
+    // `Smoothing::bucket` tracks element and span colours and `radius_for_bucket` separates
+    // dark from white ink at typical UI sizes so atlas entries never collide.
+    let mut smoothing = Smoothing::default();
+    assert_eq!(smoothing.bucket(0), 0);
+    let spans = [
+        crate::Span::new(0, 1).color(hex("#107c10").unwrap()),
+        crate::Span::new(1, 2).color(Color::WHITE),
+    ];
+    smoothing.set_inks(hex("#1f2328").unwrap(), &spans);
+    assert_eq!(smoothing.bucket(0), 0);
+    assert_eq!(smoothing.bucket(1), 1);
+    assert_eq!(smoothing.bucket(2), 4);
+    assert_ne!(
+        (radius_for_bucket(28.0, smoothing.bucket(0)) as f32).to_bits(),
+        (radius_for_bucket(28.0, smoothing.bucket(2)) as f32).to_bits(),
+    );
 }
 
 #[cfg(all(target_os = "macos", not(target_family = "wasm")))]
@@ -132,6 +218,7 @@ fn assert_hvgl_face(
                 skew: 0,
                 bold: false,
                 smooth: false,
+                lum: WHITE_BUCKET,
             },
         ) else {
             panic!("{tier}: expected alpha mask for {ch} (gid {gid})");
@@ -174,6 +261,7 @@ fn assert_hvgl_face(
                     skew: 0,
                     bold: false,
                     smooth: false,
+                    lum: WHITE_BUCKET,
                 },
             ),
             HvglRaster::Empty
@@ -362,6 +450,7 @@ fn system_pingfang_ui_and_hidden_weights_increase_ink() {
                 skew: 0,
                 bold: false,
                 smooth: false,
+                lum: WHITE_BUCKET,
             },
         ) else {
             panic!("face {index} {ch} wght {wght}: expected alpha mask");
@@ -389,6 +478,62 @@ fn system_pingfang_ui_and_hidden_weights_increase_ink() {
             let (hid_coords, hid_ink) = ink_at(25, ch, wght).unwrap();
             assert_eq!(vis_coords, hid_coords, "{ch} wght {wght}: coords mismatch");
             assert_eq!(vis_ink, hid_ink, "{ch} wght {wght}: visible vs hidden ink mismatch");
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", not(target_family = "wasm")))]
+#[test]
+fn system_pingfang_smoothed_dark_text_is_lighter_than_white_text() {
+    let mut faces = Faces::default();
+    for path in discover_pingfang_paths() {
+        let Ok(blob) = crate::fonts::system_fonts::blobs::load_blob(&path) else {
+            continue;
+        };
+        let count = rune_font::face_count(blob.as_ref()).unwrap_or(0);
+        for index in 0..count {
+            let Ok(font) = FontRef::from_index(blob.as_ref(), index) else {
+                continue;
+            };
+            if !is_hvgl_only(&font) {
+                continue;
+            }
+            let Ok(cmap) = font.cmap() else { continue };
+            let Some(gid) = cmap.map('中').map(|g| g.to_u16()).filter(|&g| g != 0) else {
+                continue;
+            };
+            let raster = |smooth: bool, lum: u8| {
+                let HvglRaster::Bitmap(alpha, _) = rasterize_alpha(
+                    &mut faces,
+                    &Job {
+                        blob: &blob,
+                        index,
+                        font: &font,
+                        coords: &[],
+                        glyph: u32::from(gid),
+                        ppem: 28.0,
+                        phase_x: 0.0,
+                        shift_y: 0.0,
+                        skew: 0,
+                        bold: false,
+                        smooth,
+                        lum,
+                    },
+                ) else {
+                    panic!("expected alpha mask for '中' smooth={smooth} lum={lum}");
+                };
+                alpha
+            };
+            let dark_smooth = raster(true, 0);
+            let white_smooth = raster(true, WHITE_BUCKET);
+            let dark_ink: u64 = dark_smooth.iter().map(|&v| u64::from(v)).sum();
+            let white_ink: u64 = white_smooth.iter().map(|&v| u64::from(v)).sum();
+            assert!(
+                dark_ink < white_ink,
+                "smoothed PingFang dark ink ({dark_ink}) should be less than white ink ({white_ink})"
+            );
+            assert_eq!(raster(false, 0), raster(false, WHITE_BUCKET));
+            return;
         }
     }
 }
