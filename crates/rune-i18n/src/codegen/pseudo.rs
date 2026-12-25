@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::icu::{find_matching_brace, find_matching_branch_brace};
+use crate::icu::{MAX_DEPTH, find_matching_brace, find_matching_branch_brace};
 
 const RLO: char = '\u{202E}';
 const PDF: char = '\u{202C}';
@@ -135,7 +135,7 @@ pub(super) fn derive_ar_xb(
 
 pub(crate) fn transform_en_xa(src: &str) -> String {
     let mut inner = String::with_capacity(src.len() * 2 + 16);
-    let visible = transform_segment(src, false, Mode::EnXa, &mut inner);
+    let visible = transform_segment(src, false, Mode::EnXa, 0, &mut inner);
     let mut out = String::with_capacity(inner.len() + 24);
     out.push('[');
     out.push_str(&inner);
@@ -161,7 +161,7 @@ pub(crate) fn transform_en_xa(src: &str) -> String {
 
 pub(crate) fn transform_ar_xb(src: &str) -> String {
     let mut out = String::with_capacity(src.len() + 16);
-    transform_segment(src, false, Mode::ArXb, &mut out);
+    transform_segment(src, false, Mode::ArXb, 0, &mut out);
     out
 }
 
@@ -171,7 +171,17 @@ enum Mode {
     ArXb,
 }
 
-fn transform_segment(src: &str, in_plural: bool, mode: Mode, out: &mut String) -> usize {
+fn transform_segment(
+    src: &str,
+    in_plural: bool,
+    mode: Mode,
+    depth: usize,
+    out: &mut String,
+) -> usize {
+    if depth > MAX_DEPTH {
+        out.push_str(src);
+        return 0;
+    }
     let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut visible = 0usize;
@@ -207,7 +217,9 @@ fn transform_segment(src: &str, in_plural: bool, mode: Mode, out: &mut String) -
                 i = end;
                 continue;
             }
-            if let Some(end) = transform_icu_block(src, i, in_plural, mode, out, &mut visible) {
+            if let Some(end) =
+                transform_icu_block(src, i, in_plural, mode, depth, out, &mut visible)
+            {
                 i = end;
                 continue;
             }
@@ -290,6 +302,7 @@ fn transform_icu_block(
     open: usize,
     in_plural: bool,
     mode: Mode,
+    depth: usize,
     out: &mut String,
     visible: &mut usize,
 ) -> Option<usize> {
@@ -362,7 +375,13 @@ fn transform_icu_block(
             break;
         };
         out.push('{');
-        *visible += transform_segment(&body[pos + 1..b_close], child_in_plural, mode, out);
+        *visible += transform_segment(
+            &body[pos + 1..b_close],
+            child_in_plural,
+            mode,
+            depth + 1,
+            out,
+        );
         out.push('}');
         pos = b_close + 1;
     }
