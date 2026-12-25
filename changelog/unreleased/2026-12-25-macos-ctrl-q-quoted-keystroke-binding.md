@@ -1,0 +1,1 @@
+- macOS: register an empty `NSQuotedKeystrokeBinding` in `NSUserDefaults`'s registration domain when initializing the macOS event loop so AppKit's default `⌃Q` quoted-keystroke binding does not swallow `⌃Q` (or arm quoted-insert state for the next key) in `El::ime_cursor()` and `text_input` elements, while preserving explicit user `NSQuotedKeystrokeBinding` preferences (#12004).
