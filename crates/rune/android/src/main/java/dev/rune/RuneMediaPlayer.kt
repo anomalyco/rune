@@ -603,7 +603,9 @@ class RuneMediaPlayer private constructor(
             ready = true
             notifyNative()
 
-            var inputEos = false
+            var extractorEos = false
+            var videoInputEos = videoCodec == null
+            var audioInputEos = audioCodec == null
             var videoEos = videoCodec == null
             var audioEos = audioCodec == null
             var audioPlaying = false
@@ -647,7 +649,9 @@ class RuneMediaPlayer private constructor(
                     extractor.seekTo(seekTarget, mode)
                     videoCodec?.flush()
                     audioCodec?.flush()
-                    inputEos = false
+                    extractorEos = false
+                    videoInputEos = videoCodec == null
+                    audioInputEos = audioCodec == null
                     videoEos = videoCodec == null
                     audioEos = audioCodec == null
                     seekDropUntilUs = if (seekExact) seekTarget else -1L
@@ -704,13 +708,11 @@ class RuneMediaPlayer private constructor(
                     continue
                 }
 
-                if (!inputEos) {
+                if (!extractorEos) {
                     val sampleTrack = extractor.sampleTrackIndex
                     if (sampleTrack < 0) {
-                        queueEos(videoCodec)
-                        queueEos(audioCodec)
-                        inputEos = true
-                    } else if (sampleTrack == tracks.videoIndex && videoCodec != null) {
+                        extractorEos = true
+                    } else if (sampleTrack == tracks.videoIndex && videoCodec != null && !videoInputEos) {
                         val inIdx = videoCodec.dequeueInputBuffer(2_000L)
                         if (inIdx >= 0) {
                             val inBuf = videoCodec.getInputBuffer(inIdx)
@@ -723,6 +725,12 @@ class RuneMediaPlayer private constructor(
                                     0L,
                                     MediaCodec.BUFFER_FLAG_END_OF_STREAM,
                                 )
+                                videoInputEos = true
+                                if (inBuf != null) {
+                                    extractorEos = true
+                                } else {
+                                    extractor.advance()
+                                }
                             } else {
                                 videoCodec.queueInputBuffer(
                                     inIdx,
@@ -734,7 +742,7 @@ class RuneMediaPlayer private constructor(
                                 extractor.advance()
                             }
                         }
-                    } else if (sampleTrack == tracks.audioIndex && audioCodec != null) {
+                    } else if (sampleTrack == tracks.audioIndex && audioCodec != null && !audioInputEos) {
                         val inIdx = audioCodec.dequeueInputBuffer(2_000L)
                         if (inIdx >= 0) {
                             val inBuf = audioCodec.getInputBuffer(inIdx)
@@ -747,6 +755,12 @@ class RuneMediaPlayer private constructor(
                                     0L,
                                     MediaCodec.BUFFER_FLAG_END_OF_STREAM,
                                 )
+                                audioInputEos = true
+                                if (inBuf != null) {
+                                    extractorEos = true
+                                } else {
+                                    extractor.advance()
+                                }
                             } else {
                                 audioCodec.queueInputBuffer(
                                     inIdx,
@@ -760,6 +774,15 @@ class RuneMediaPlayer private constructor(
                         }
                     } else {
                         extractor.advance()
+                    }
+                }
+
+                if (extractorEos) {
+                    if (!videoInputEos) {
+                        videoInputEos = queueEos(videoCodec)
+                    }
+                    if (!audioInputEos) {
+                        audioInputEos = queueEos(audioCodec)
                     }
                 }
 
@@ -1450,16 +1473,12 @@ class RuneMediaPlayer private constructor(
             return out
         }
 
-        private fun queueEos(codec: MediaCodec?) {
-            if (codec == null) return
-            try {
-                val idx = codec.dequeueInputBuffer(5_000L)
-                if (idx >= 0) {
-                    codec.queueInputBuffer(idx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                }
-            } catch (_: Throwable) {
-                // Ignore if codec is already stopping.
-            }
+        private fun queueEos(codec: MediaCodec?): Boolean {
+            if (codec == null) return true
+            val idx = codec.dequeueInputBuffer(5_000L)
+            if (idx < 0) return false
+            codec.queueInputBuffer(idx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            return true
         }
 
         private fun safeReleaseCodec(codec: MediaCodec?) {
