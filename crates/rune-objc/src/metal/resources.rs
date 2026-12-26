@@ -62,10 +62,16 @@ impl MTLBuffer {
     }
 
     /// Notifies Metal that the CPU modified `range` of a managed buffer (macOS only).
+    ///
+    /// # Safety
+    ///
+    /// `self` must use [`MTLStorageMode::Managed`], and
+    /// `range.location + range.length` must not overflow and must be
+    /// `<= self.length()`.
     #[cfg(target_os = "macos")]
     #[inline]
-    pub fn did_modify_range(&self, range: NSRange) {
-        // SAFETY: `self` is a valid managed `MTLBuffer`.
+    pub unsafe fn did_modify_range(&self, range: NSRange) {
+        // SAFETY: Caller guarantees `self` has `MTLStorageMode::Managed` and `range` is in bounds.
         unsafe {
             let (): () = msg_send![self.as_objc_ptr(), didModifyRange: range];
         }

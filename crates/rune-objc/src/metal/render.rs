@@ -192,18 +192,29 @@ impl MTLRenderCommandEncoder {
     }
 
     /// Sets the render viewport.
+    ///
+    /// # Safety
+    ///
+    /// `viewport` must have finite coordinates with positive `width` and `height`
+    /// and `znear`/`zfar` within `0.0..=1.0`, and encoding must still be active.
     #[inline]
-    pub fn set_viewport(&self, viewport: MTLViewport) {
-        // SAFETY: `self` is a valid `MTLRenderCommandEncoder`.
+    pub unsafe fn set_viewport(&self, viewport: MTLViewport) {
+        // SAFETY: `self` is valid; caller guarantees valid `viewport` bounds and active encoding.
         unsafe {
             let (): () = msg_send![self.as_objc_ptr(), setViewport: viewport];
         }
     }
 
     /// Sets the scissor rectangle.
+    ///
+    /// # Safety
+    ///
+    /// `rect.x + rect.width` and `rect.y + rect.height` must not overflow and
+    /// must be within the render pass target dimensions, and encoding must still
+    /// be active.
     #[inline]
-    pub fn set_scissor_rect(&self, rect: MTLScissorRect) {
-        // SAFETY: `self` is a valid `MTLRenderCommandEncoder`.
+    pub unsafe fn set_scissor_rect(&self, rect: MTLScissorRect) {
+        // SAFETY: `self` is valid; caller guarantees `rect` fits within the render pass target and active encoding.
         unsafe {
             let (): () = msg_send![self.as_objc_ptr(), setScissorRect: rect];
         }
@@ -293,9 +304,19 @@ impl MTLRenderCommandEncoder {
     }
 
     /// Configures occlusion visibility query recording at byte `offset`.
+    ///
+    /// # Safety
+    ///
+    /// When `mode` is not [`MTLVisibilityResultMode::Disabled`], the render pass
+    /// must have a `visibilityResultBuffer` attached and `offset` must be 8-byte
+    /// aligned with `offset + 8 <= buffer.length()`; encoding must still be active.
     #[inline]
-    pub fn set_visibility_result_mode(&self, mode: MTLVisibilityResultMode, offset: NSUInteger) {
-        // SAFETY: `self` is a valid `MTLRenderCommandEncoder`.
+    pub unsafe fn set_visibility_result_mode(
+        &self,
+        mode: MTLVisibilityResultMode,
+        offset: NSUInteger,
+    ) {
+        // SAFETY: `self` is valid; caller guarantees visibility buffer attachment, alignment, bounds, and active encoding.
         unsafe {
             let (): () =
                 msg_send![self.as_objc_ptr(), setVisibilityResultMode: mode, offset: offset];

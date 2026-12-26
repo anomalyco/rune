@@ -384,7 +384,10 @@ impl MetalComputePass {
         if x == 0 || y == 0 || z == 0 || !self.ensure_dispatch_ready() { return }
         let (Some(enc), Some(pipeline)) = (&self.raw, &self.pipeline) else { return };
         let groups = MTLSize { width: x as usize, height: y as usize, depth: z as usize };
-        enc.dispatch_threadgroups(groups, pipeline.workgroup);
+        // SAFETY: `x`/`y`/`z` are non-zero, `ensure_dispatch_ready` verified an active compute
+        // pipeline and flushed all bound resources, and `pipeline.workgroup` is the compiled
+        // shader's validated threadgroup size.
+        unsafe { enc.dispatch_threadgroups(groups, pipeline.workgroup) };
     }
 
     pub(super) fn dispatch_workgroups_indirect_direct(&mut self, buffer: &MetalBuffer, indirect_offset: crate::types::BufferAddress) {

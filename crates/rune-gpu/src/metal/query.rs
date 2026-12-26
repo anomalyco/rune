@@ -440,7 +440,9 @@ fn step_occlusion(
         None => Err(format!("{caller}: render pass has no occlusion_query_set")),
     };
     match result {
-        Ok(offset) => enc.set_visibility_result_mode(mode, offset),
+        // SAFETY: `OcclusionTracker` is present only when `visibilityResultBuffer` was attached on
+        // the pass, and returns an 8-byte-aligned `offset` with `offset + 8 <= buffer.length()`.
+        Ok(offset) => unsafe { enc.set_visibility_result_mode(mode, offset) },
         Err(msg) => {
             let shared = rec.lock().shared_arc();
             shared.report(crate::types::ErrorFilter::Validation, msg);
@@ -475,7 +477,9 @@ pub(super) fn disable_active_occlusion(
     tracker: Option<&mut OcclusionTracker>,
 ) -> Option<u32> {
     let (index, offset) = tracker.and_then(OcclusionTracker::finish)?;
-    enc.set_visibility_result_mode(MTLVisibilityResultMode::Disabled, offset);
+    // SAFETY: `OcclusionTracker::finish` returns the in-bounds, 8-byte-aligned offset of the
+    // active query on this open render encoder.
+    unsafe { enc.set_visibility_result_mode(MTLVisibilityResultMode::Disabled, offset) };
     Some(index)
 }
 
@@ -586,7 +590,9 @@ pub(super) fn encode_write_timestamp_direct(
         blit.set_label(Some(&NSString::from_str("rune metal timestamp blit")));
         // Apple Silicon elides empty blit passes (leaving sample = 0); a 4-byte fill into our
         // tracked scratch buffer forces execution and orders consecutive `write_timestamp` calls.
-        blit.fill_buffer(&scratch.0, NSRange::new(0, 4), 1);
+        // SAFETY: `scratch.0` was allocated on `shared.device` with `TIMESTAMP_SCRATCH_BYTES` (16)
+        // bytes, `0..4` is non-empty and in bounds, and `blit` is an active encoder.
+        unsafe { blit.fill_buffer(&scratch.0, NSRange::new(0, 4), 1) };
         blit.end_encoding();
         rec.keep.push(raw_arc);
         rec.keep.push(scratch);
