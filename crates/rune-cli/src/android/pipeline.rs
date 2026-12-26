@@ -336,7 +336,7 @@ fn execute_build(
     );
     run_checked_command(&toolchain.aapt2, &link_args, &[], "aapt2 link")?;
 
-    if gen_dir.is_dir() {
+    if crate::fs_safe::is_real_dir(&gen_dir) {
         walk_jvm_sources(&gen_dir, &mut kt_files, &mut java_files)?;
         rune_core::sort::small_sort_unstable_by(&mut java_files, |a, b| a < b);
         java_files.dedup();
@@ -555,24 +555,16 @@ fn resolve_active_res_dir(config: &ResolvedAndroidConfig) -> Result<Option<PathB
     Ok(Some(res_dir.clone()))
 }
 
-fn dir_contains_any_file(dir: &Path) -> Result<bool, CliError> {
-    let entries = fs::read_dir(dir)
-        .map_err(|err| error_fmt(format_args!("failed to read {}: {err}", dir.display())))?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|err| error_fmt(format_args!("failed to read {}: {err}", dir.display())))?;
-        let path = entry.path();
-        if path.is_file() {
-            return Ok(true);
-        }
-        if path.is_dir() && dir_contains_any_file(&path)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+pub(crate) fn dir_contains_any_file(dir: &Path) -> Result<bool, CliError> {
+    let mut found = false;
+    crate::fs_safe::walk_dir_regular_files(dir, |_path, _meta| {
+        found = true;
+        Ok(std::ops::ControlFlow::Break(()))
+    })?;
+    Ok(found)
 }
 
-fn bundle_dir_to_jar(dir: &Path, jar_path: &Path) -> Result<(), CliError> {
+pub(crate) fn bundle_dir_to_jar(dir: &Path, jar_path: &Path) -> Result<(), CliError> {
     let mut files = Vec::new();
     collect_all_files(dir, &mut files)?;
     rune_core::sort::small_sort_unstable_by(&mut files, |a, b| a < b);
@@ -598,20 +590,11 @@ fn bundle_dir_to_jar(dir: &Path, jar_path: &Path) -> Result<(), CliError> {
         .map_err(|err| error_fmt(format_args!("failed to write {}: {err}", jar_path.display())))
 }
 
-fn collect_all_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CliError> {
-    for entry in fs::read_dir(dir)
-        .map_err(|err| error_fmt(format_args!("failed to read {}: {err}", dir.display())))?
-    {
-        let entry =
-            entry.map_err(|err| error_fmt(format_args!("failed to read {}: {err}", dir.display())))?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_all_files(&path, out)?;
-        } else if path.is_file() {
-            out.push(path);
-        }
-    }
-    Ok(())
+pub(crate) fn collect_all_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CliError> {
+    crate::fs_safe::walk_dir_regular_files(dir, |path, _meta| {
+        out.push(path);
+        Ok(std::ops::ControlFlow::Continue(()))
+    })
 }
 
 fn query_device_abi(adb: &Path, serial: Option<&str>) -> Result<Option<AndroidAbi>, CliError> {

@@ -1,15 +1,13 @@
 //! Revision, peer, and shallow-fetch resolution for `rune pins sync`.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{manifest_at, read_text, short_rev};
 use crate::args::{SyncArgs, error_fmt};
 use crate::config::{canonical_or_self, parse_toml};
+use crate::fs_safe::PrivateTempDir;
 use crate::git_rev;
 use crate::pins::{collect_dep_entries, required_patches_from_manifest};
 use crate::{CliError, DEFAULT_REPO_URL};
@@ -154,8 +152,9 @@ fn peer_rev_error(peer_manifest: &Path, revs: &[String]) -> CliError {
 /// without partial-clone support ignores the filter, and a fetch that fails with it is retried
 /// without it.
 pub fn fetch_manifest_at(url: &str, rev: &str) -> Result<String, CliError> {
-    let scratch = FetchScratch::new()?;
-    let dir = scratch.path.as_path();
+    let scratch = PrivateTempDir::new("rune-pin-fetch")
+        .map_err(|err| error_fmt(format_args!("failed to create temp fetch dir: {err}")))?;
+    let dir = scratch.path();
     run_git(dir, &["init", "-q"])?;
     run_git(dir, &["remote", "add", "origin", url])?;
     run_git(dir, &["config", "remote.origin.promisor", "true"])?;
@@ -253,41 +252,4 @@ fn git_failure(args: &[&str], stderr: &[u8]) -> CliError {
 fn utf8_or_lossy(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes)
         .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
-}
-
-/// A fresh temporary folder for one fetch, removed on drop.
-struct FetchScratch {
-    path: PathBuf,
-}
-
-impl FetchScratch {
-    fn new() -> Result<Self, CliError> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let base = std::env::temp_dir();
-        loop {
-            let path = base.join(format!(
-                "rune-pin-fetch-{}-{}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            // `create_dir` (not `create_dir_all`) fails on a leftover folder from an earlier
-            // process with the same id, so each fetch starts empty.
-            match fs::create_dir(&path) {
-                Ok(()) => return Ok(Self { path }),
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    return Err(error_fmt(format_args!(
-                        "failed to create {}: {err}",
-                        path.display()
-                    )));
-                }
-            }
-        }
-    }
-}
-
-impl Drop for FetchScratch {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.path).ok();
-    }
 }

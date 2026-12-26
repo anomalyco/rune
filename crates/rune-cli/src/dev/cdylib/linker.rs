@@ -9,9 +9,10 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune_toml::Value;
+
+use crate::fs_safe::PrivateTempDir;
 
 /// Host target platform category used to select fast-linker flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,20 +487,16 @@ fn probe_rustc_sysroot() -> Option<PathBuf> {
 
 /// Verifies once at startup that the host `cc` driver accepts `flag` when linking a shared library
 /// (GCC rejects Clang's `--ld-path=wild`, and older GCC rejects `-fuse-ld=mold`).
-fn probe_cc_linker_flag(flag: &str) -> bool {
-    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_out = env::temp_dir().join(format!(
-        "rune-cc-linker-probe-{}-{seq}.so",
-        std::process::id()
-    ));
-    let supported = Command::new("cc")
+pub(crate) fn probe_cc_linker_flag(flag: &str) -> bool {
+    let Ok(tmp_dir) = PrivateTempDir::new("rune-cc-linker-probe") else {
+        return false;
+    };
+    let tmp_out = tmp_dir.path().join("probe.so");
+    Command::new("cc")
         .args([flag, "-shared", "-nostdlib", "-x", "c", "/dev/null", "-o"])
         .arg(&tmp_out)
         .output()
-        .is_ok_and(|out| out.status.success());
-    fs::remove_file(&tmp_out).ok();
-    supported
+        .is_ok_and(|out| out.status.success())
 }
 
 fn env_path_dirs() -> Vec<PathBuf> {

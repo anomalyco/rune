@@ -12,6 +12,8 @@
 //! encounters DLL/PDB file locks during rebuilds, and a lightweight loopback notification wakes
 //! connected host processes immediately after the atomic rename before metadata cleanup.
 
+#[cfg(test)]
+pub(crate) use linker::probe_cc_linker_flag;
 mod linker;
 mod staging;
 
