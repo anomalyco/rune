@@ -399,16 +399,17 @@ impl XimInner {
         unsafe { (self.xlib.XFlush)(self.display) };
     }
 
-    /// Destroys `ctx`'s XIC BEFORE dropping `ctx` (and its boxed `PreeditClientData`), so Xlib
-    /// preedit callbacks invoked during `XDestroyIC` always see valid client data.
+    /// Destroys `ctx`'s XIC BEFORE dropping `ctx` (and freeing its raw `PreeditClientData`), so
+    /// Xlib preedit callbacks invoked during `XDestroyIC` always see valid client data.
     fn destroy_context(&self, ctx: ImeContext) {
         if !self.is_destroyed
             && self.im.is_some()
             && !self.cb_state.im_destroyed.load(Ordering::Acquire)
             && !ctx.ic.is_null()
         {
-            // SAFETY: `ctx.ic` is a live `XIC` owned by `self.im`, and `ctx._client_data` stays
-            // alive until `XDestroyIC` returns.
+            // SAFETY: `ctx.ic` is a live `XIC` owned by `self.im`, and `ctx`'s raw
+            // `PreeditClientData` allocation stays live (without `Box` retagging) until
+            // `XDestroyIC` returns and `ctx` drops.
             unsafe { (self.xlib.XDestroyIC)(ctx.ic) };
         }
         drop(ctx);
@@ -760,7 +761,7 @@ impl XimManager {
 impl Drop for XimManager {
     fn drop(&mut self) {
         self.inner.unregister_instantiate_cb();
-        // Retain each `ImeContext` (and its boxed `PreeditClientData`) until AFTER `XDestroyIC`
+        // Retain each `ImeContext` (and its raw `PreeditClientData`) until AFTER `XDestroyIC`
         // returns, then drop it cleanly.
         let contexts = std::mem::take(&mut self.inner.contexts);
         for (_, ctx) in contexts {
