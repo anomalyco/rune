@@ -318,7 +318,8 @@ fn validate_sample_count(
     if !fmt_flags.contains(TextureFormatFeatureFlags::MULTISAMPLE_X4) {
         return Err(VulkanError::InvalidArgument("texture format does not support multisampling"));
     }
-    let sample = super::sample_count_to_vk(desc.sample_count);
+    let sample = super::try_sample_count_to_vk(desc.sample_count)
+        .ok_or(VulkanError::InvalidArgument("texture sample_count must be 1 or 4"))?;
     if !device_supports_sample_count(shared, desc, sample) {
         return Err(VulkanError::Unsupported(
             "device does not support requested sample_count for texture",
