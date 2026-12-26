@@ -210,3 +210,110 @@ fn clip_alpha_rejects_empty_and_inverted_fractional_clips() {
     let sub = make([10.4, 20.4, 10.6, 20.6], false, false);
     assert!(sub.alpha([10.5, 20.5]) > 0.0, "non-empty subpixel clip must retain positive coverage");
 }
+
+#[test]
+fn sd_slanted_guards_non_positive_and_non_finite_dimensions() {
+    let p = [1.0, 2.0];
+    let radii = [0.0; 4];
+
+    // Degenerate, inverted, non-finite, and overflowing/underflowing aspect ratios fall back to
+    // `sd_rounded` without panicking in `f32::clamp`.
+    for half in [
+        [-0.25, 5.0],
+        [0.0, 5.0],
+        [5.0, -0.25],
+        [5.0, 0.0],
+        [-2.0, -3.0],
+        [f32::INFINITY, f32::INFINITY],
+        [f32::INFINITY, 5.0],
+        [5.0, f32::INFINITY],
+        [f32::NEG_INFINITY, 5.0],
+        [f32::NAN, 5.0],
+        [5.0, f32::NAN],
+        [f32::NAN, f32::NAN],
+        [f32::MAX, f32::MIN_POSITIVE],
+        [f32::MIN_POSITIVE, f32::MAX],
+    ] {
+        let got = sd_slanted(p, half, radii, 0.5);
+        let want = sd_rounded(p, half, radii);
+        if want.is_nan() {
+            assert!(got.is_nan(), "half={half:?}: got {got}, expected NaN");
+        } else {
+            assert_eq!(got.to_bits(), want.to_bits(), "half={half:?}: got {got}, want {want}");
+        }
+    }
+
+    // Valid slanted boxes preserve their parallelogram distance and narrow-box lean clamp.
+    // Top-left corner `[-18, -8]` is inside the upright box but cut away by a positive slant.
+    let slanted = sd_slanted([-18.0, -8.0], [20.0, 10.0], radii, 0.5);
+    let upright = sd_rounded([-18.0, -8.0], [20.0, 10.0], radii);
+    assert!(upright < 0.0 && slanted > 0.0, "valid slant must cut top-left corner: slanted={slanted}, upright={upright}");
+
+    let clamped = sd_slanted([1.0, 2.0], [5.0, 10.0], radii, 2.0);
+    let at_limit = sd_slanted([1.0, 2.0], [5.0, 10.0], radii, 0.5);
+    assert_eq!(clamped.to_bits(), at_limit.to_bits(), "narrow box slant must clamp to half[0] / half[1]");
+}
+
+#[test]
+fn paint_slanted_rect_and_radial_with_negative_or_infinite_dims_does_not_panic() {
+    use rune_image::pixels::ImageAtlas;
+    use rune_paint::{KIND_RADIAL, KIND_RECT};
+    use rune_text::Atlas;
+
+    let (w, h) = (32u32, 32u32);
+    let atlas = Atlas::new();
+    let images = ImageAtlas::default();
+    let cases = [
+        // Slanted KIND_RECT with negative width (survives pixel_bounds via grow padding).
+        Instance {
+            rect: [10.0, 10.0, -0.5, 10.0],
+            radii: [0.0; 4],
+            fill: [1.0, 0.0, 0.0, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            uv: [0.5, 0.0, 0.0, -1.0],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        },
+        // Slanted KIND_RECT with infinite dimensions (clamped to target by pixel_bounds).
+        Instance {
+            rect: [10.0, 10.0, f32::INFINITY, f32::INFINITY],
+            radii: [0.0; 4],
+            fill: [1.0, 0.0, 0.0, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            uv: [0.5, 0.0, 0.0, -1.0],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        },
+        // Slanted KIND_RADIAL (angled linear gradient) with negative width.
+        Instance {
+            rect: [10.0, 10.0, -0.5, 10.0],
+            radii: [0.0; 4],
+            fill: [1.0, 0.0, 0.0, 1.0],
+            border: [0.0, 0.0, 1.0, 1.0],
+            params: [0.0, KIND_RADIAL, 0.0, 1.0],
+            uv: [0.05, 0.0, 0.0, 0.5],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        },
+        // Slanted KIND_RADIAL (angled linear gradient) with infinite dimensions.
+        Instance {
+            rect: [10.0, 10.0, f32::INFINITY, f32::INFINITY],
+            radii: [0.0; 4],
+            fill: [1.0, 0.0, 0.0, 1.0],
+            border: [0.0, 0.0, 1.0, 1.0],
+            params: [0.0, KIND_RADIAL, 0.0, 1.0],
+            uv: [0.05, 0.0, 0.0, 0.5],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        },
+    ];
+
+    for inst in cases {
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let scene = crate::Scene::new(std::slice::from_ref(&inst), &atlas, &images, (w, h), [0.0; 4]);
+        crate::paint(&scene, &mut crate::Target::new(&mut buf, w, h), 1)
+            .expect("paint must handle degenerate slanted instances without panicking");
+    }
+}

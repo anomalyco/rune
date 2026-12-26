@@ -211,3 +211,39 @@ fn shadow_and_sd_slanted_guard_non_positive_and_non_finite_inputs() {
     // Overflowing segment length returns 0.0 instead of NaN / clamp panic.
     assert_eq!(segment([0.0, 0.0], [-f32::MAX, 0.0], [f32::MAX, 0.0], 1.0, true), 0.0);
 }
+
+#[test]
+fn sd_slanted_guards_non_positive_and_non_finite_dimensions() {
+    let p = [1.0, 2.0];
+    let radii = [0.0; 4];
+
+    for h in [
+        [-0.25, 5.0],
+        [0.0, 5.0],
+        [5.0, -0.25],
+        [5.0, 0.0],
+        [f32::INFINITY, f32::INFINITY],
+        [f32::INFINITY, 5.0],
+        [5.0, f32::INFINITY],
+        [f32::NAN, 5.0],
+        [5.0, f32::NAN],
+        [f32::MAX, f32::MIN_POSITIVE],
+        [f32::MIN_POSITIVE, f32::MAX],
+    ] {
+        let got = sd_slanted(p, h, radii, 0.5);
+        let want = sd(p, h, radii);
+        if want.is_nan() {
+            assert!(got.is_nan(), "h={h:?}: got {got}, expected NaN");
+        } else {
+            assert_eq!(got.to_bits(), want.to_bits(), "h={h:?}: got {got}, want {want}");
+        }
+    }
+
+    let slanted = sd_slanted([-18.0, -8.0], [20.0, 10.0], radii, 0.5);
+    let upright = sd([-18.0, -8.0], [20.0, 10.0], radii);
+    assert!(upright < 0.0 && slanted > 0.0, "valid slant must cut top-left corner: slanted={slanted}, upright={upright}");
+
+    let clamped = sd_slanted([1.0, 2.0], [5.0, 10.0], radii, 2.0);
+    let at_limit = sd_slanted([1.0, 2.0], [5.0, 10.0], radii, 0.5);
+    assert_eq!(clamped.to_bits(), at_limit.to_bits());
+}

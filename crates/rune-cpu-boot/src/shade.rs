@@ -71,10 +71,19 @@ pub(super) fn sd_rounded(p: [f32; 2], half: [f32; 2], radii: [f32; 4]) -> f32 {
 
 /// `sd_slanted`: matches `clip.wgsl`'s `sd_slanted`.
 pub(super) fn sd_slanted(p: [f32; 2], half: [f32; 2], radii: [f32; 4], slant: f32) -> f32 {
-    if slant == 0.0 || !slant.is_finite() || half[1] <= 0.0 {
+    if slant == 0.0
+        || !slant.is_finite()
+        || !half[0].is_finite()
+        || !half[1].is_finite()
+        || half[0] <= 0.0
+        || half[1] <= 0.0
+    {
         return sd_rounded(p, half, radii);
     }
     let max_t = half[0] / half[1];
+    if !max_t.is_finite() || max_t <= 0.0 {
+        return sd_rounded(p, half, radii);
+    }
     let t = slant.clamp(-max_t, max_t);
     let hx = (half[0] - t.abs() * half[1]).max(0.0);
     let c = 1.0 / (1.0 + t * t).sqrt();
