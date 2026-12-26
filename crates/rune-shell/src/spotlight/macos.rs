@@ -236,7 +236,7 @@ fn file_nsurl(url_or_path: &str) -> Option<Retained<NSURL>> {
         let url = NSURL::with_string(&ns)?;
         url.is_file_url().then_some(url)
     } else {
-        Some(NSURL::file_url_with_path(&NSString::from_str(url_or_path)))
+        NSURL::file_url_with_path(&NSString::from_str(url_or_path))
     }
 }
 

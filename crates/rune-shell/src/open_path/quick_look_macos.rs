@@ -381,7 +381,7 @@ fn show_on_main_thread(path_str: &str, is_dir: bool) -> Result<(), &'static str>
         Retained::retain_raw(raw)
     }
     .ok_or("QLPreviewPanel.sharedPreviewPanel returned nil")?;
-    let url = build_macos_file_url(path_str, is_dir);
+    let url = build_macos_file_url(path_str, is_dir).ok_or("path is not a valid file URL")?;
     // Stage the retained URL before negotiating control so `acceptsPreviewPanelControl:` returns
     // `YES` and any immediate item query during ordering sees the new URL.
     CURRENT_URL.with(|slot| {

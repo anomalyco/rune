@@ -336,7 +336,8 @@ mod macos_tests {
         let tmp =
             std::env::temp_dir().join(format!("rune-tray-drop-ref-{}.txt", std::process::id()));
         std::fs::write(&tmp, b"untouched").expect("create temp drop file");
-        let tmp_url = NSURL::file_url_with_path(&NSString::from_str(&tmp.to_string_lossy()));
+        let tmp_url = NSURL::file_url_with_path(&NSString::from_str(&tmp.to_string_lossy()))
+            .expect("temp file URL");
         let expected_tmp = std::fs::canonicalize(&tmp).expect("canonicalize temp drop file");
         let ref_str = tmp_url
             .file_reference_url()

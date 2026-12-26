@@ -72,7 +72,7 @@ fn worker() -> Result<&'static mpsc::Sender<MacosJob>, OpenPathError> {
 #[doc(hidden)] pub fn build_macos_file_url(
     path: &str,
     is_dir: bool,
-) -> rune_objc::Retained<rune_objc::foundation::NSURL> {
+) -> Option<rune_objc::Retained<rune_objc::foundation::NSURL>> {
     use rune_objc::NSString;
     use rune_objc::foundation::NSURL;
     // `fileURLWithPath:isDirectory:` skips the synchronous `stat()` that `fileURLWithPath:` does.
@@ -104,7 +104,10 @@ fn run_macos(request: PathRequest) -> Result<(), OpenPathError> {
     autoreleasepool(|| {
         let block = RcBlock::new(move || {
             autoreleasepool(|| {
-                let url = build_macos_file_url(&path_str, is_dir);
+                let Some(url) = build_macos_file_url(&path_str, is_dir) else {
+                    eprintln!("rune: open_path({path_str}): invalid file URL path");
+                    return;
+                };
                 let workspace = NSWorkspace::shared_workspace();
                 match action {
                     PathAction::Open => {
@@ -228,11 +231,22 @@ fn launch_macos_app_bundle(
     autoreleasepool(|| {
         let block = RcBlock::new(move || {
             autoreleasepool(|| {
-                let app_url = build_macos_file_url(&app_str, true);
-                let file_urls: Vec<_> = targets
-                    .iter()
-                    .map(|(path_str, is_dir)| build_macos_file_url(path_str, *is_dir))
-                    .collect();
+                let Some(app_url) = build_macos_file_url(&app_str, true) else {
+                    let msg = "application path is not a valid file URL".to_owned();
+                    eprintln!("rune: open_paths_with({app_str}): {msg}");
+                    finish_reply(&reply_slot, Err(OpenPathError::Failed(msg)));
+                    return;
+                };
+                let mut file_urls = Vec::with_capacity(targets.len());
+                for (path_str, is_dir) in &targets {
+                    let Some(url) = build_macos_file_url(path_str, *is_dir) else {
+                        let msg = "path is not a valid file URL".to_owned();
+                        eprintln!("rune: open_paths_with({app_str}): {msg}");
+                        finish_reply(&reply_slot, Err(OpenPathError::Failed(msg)));
+                        return;
+                    };
+                    file_urls.push(url);
+                }
                 let ptrs: Vec<*const AnyObject> =
                     file_urls.iter().map(|u| u.as_objc_ptr().cast_const()).collect();
                 // SAFETY: `file_urls` keeps every `NSURL` alive across `NSArray::from_ptrs`.

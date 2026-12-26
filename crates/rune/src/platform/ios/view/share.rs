@@ -61,7 +61,7 @@ pub(super) unsafe fn present(view: &AnyObject, shown: Shown) {
             .files
             .iter()
             .filter_map(|f| f.to_str())
-            .map(|file| NSURL::file_url_with_path(&NSString::from_str(file)))
+            .filter_map(|file| NSURL::file_url_with_path(&NSString::from_str(file)))
             .collect();
         // SAFETY: main-thread UIKit presentation. `UIActivityViewController` copies `done` and
         // invokes it on dismissal or completion. On iPad, `popoverPresentationController` is

@@ -85,11 +85,13 @@ unsafe fn register_promise_rep(
                         Ok(dest) => {
                             let ns_path = NSString::from_str(&dest.to_string_lossy());
                             let url = NSURL::file_url_with_path(&ns_path);
-                            // SAFETY: Foundation guarantees `completion` is a valid callable block.
+                            let url_ptr = url.as_ref().map_or(ptr::null_mut(), |u| u.as_ptr());
+                            // SAFETY: Foundation guarantees `completion` is a valid callable block,
+                            // and `url` stays alive across the call when non-null.
                             unsafe {
                                 completion
                                     .as_ref()
-                                    .call((url.as_ptr(), NO, ptr::null_mut()));
+                                    .call((url_ptr, NO, ptr::null_mut()));
                             }
                         }
                         Err(_) => {
@@ -200,7 +202,9 @@ pub(super) unsafe fn build_drag_items(
 
     for path in &plan.files {
         let ns_path = NSString::from_str(&path.to_string_lossy());
-        let file_url = NSURL::file_url_with_path(&ns_path);
+        let Some(file_url) = NSURL::file_url_with_path(&ns_path) else {
+            continue;
+        };
         if let Some(provider) = NSItemProvider::with_contents_of_url(Some(&file_url)) {
             providers.push(provider);
         }

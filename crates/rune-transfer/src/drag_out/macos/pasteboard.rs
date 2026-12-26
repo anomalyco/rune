@@ -35,8 +35,8 @@ pub(super) fn pasteboard_items(start: &DragOutStart) -> Vec<Retained<NSPasteboar
     for (i, path) in item.paths().iter().enumerate() {
         let text = path_text(path);
         let ns_path = NSString::from_str(&text);
-        let url = NSURL::file_url_with_path(&ns_path);
-        let Some(url) = url.absolute_string() else {
+        let Some(url) = NSURL::file_url_with_path(&ns_path).and_then(|u| u.absolute_string())
+        else {
             continue;
         };
         let p = NSPasteboardItem::new();

@@ -447,6 +447,12 @@ unsafe fn perform_drop(key: usize, view: &NSView, info: &AnyObject) -> bool {
         let receivers = receivers.to_vec();
         if receivers.is_empty() { return Err(entries); }
         let Some(dir) = drop_dir() else { return Err(entries) };
+        let Some(destination) = NSURL::file_url_with_path_is_directory(
+            &NSString::from_str(&dir.to_string_lossy()),
+            true,
+        ) else {
+            return Err(entries);
+        };
         // The sources write off the main thread; staged images run on their own worker; the drop
         // is queued back on the main queue once every piece has finished, and not before every
         // receiver has been asked (a fast source can answer while the next is still being asked).
@@ -456,7 +462,6 @@ unsafe fn perform_drop(key: usize, view: &NSView, info: &AnyObject) -> bool {
         pending.lock().unwrap_or_else(|e| e.into_inner()).add_expected(usize::from(has_staged));
         // The receivers live until the drop lands, and go on the main thread.
         let keep = Arc::new(Mutex::new(Some(Receivers { _held: receivers.clone() })));
-        let destination = NSURL::file_url_with_path_is_directory(&NSString::from_str(&dir.to_string_lossy()), true);
         for receiver in &receivers {
             let reader = make_promise_reader(key, token, at, pending.clone(), keep.clone(), |url, error| {
                 error

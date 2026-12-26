@@ -29,24 +29,31 @@ impl NSURL {
         unsafe { Retained::from_retained(raw) }
     }
 
-    /// Creates a file `NSURL` for `path` (`initFileURLWithPath:`).
+    /// Creates a file `NSURL` for `path` (`initFileURLWithPath:`), returning `None` if invalid
+    /// (for example, an empty path).
     #[inline]
-    pub fn file_url_with_path(path: &NSString) -> Retained<Self> {
+    pub fn file_url_with_path(path: &NSString) -> Option<Retained<Self>> {
         let cls = class!(NSURL);
-        // SAFETY: `alloc` + `initFileURLWithPath:` returns `+1`.
+        // SAFETY: `alloc` + `initFileURLWithPath:` returns `+1` or null (releasing the shell on null).
         let raw: *mut Self = unsafe {
             let alloc: *mut AnyObject = msg_send![cls, alloc];
             msg_send![alloc, initFileURLWithPath: path.as_objc_ptr()]
         };
-        // SAFETY: `raw` is `+1` retained per the `init` method family.
-        unsafe { Retained::from_retained(raw) }.expect("NSURL.initFileURLWithPath: failed")
+        // SAFETY: `raw` is `+1` retained per the `init` method family when non-null.
+        unsafe { Retained::from_retained(raw) }
     }
 
-    /// Creates a file `NSURL` for `path` without calling `stat` (`initFileURLWithPath:isDirectory:`).
+    /// Creates a file `NSURL` for `path` without calling `stat`
+    /// (`initFileURLWithPath:isDirectory:`), returning `None` if invalid (for example, an empty
+    /// path).
     #[inline]
-    pub fn file_url_with_path_is_directory(path: &NSString, is_directory: bool) -> Retained<Self> {
+    pub fn file_url_with_path_is_directory(
+        path: &NSString,
+        is_directory: bool,
+    ) -> Option<Retained<Self>> {
         let cls = class!(NSURL);
-        // SAFETY: `alloc` + `initFileURLWithPath:isDirectory:` returns `+1`.
+        // SAFETY: `alloc` + `initFileURLWithPath:isDirectory:` returns `+1` or null (releasing the
+        // shell on null).
         let raw: *mut Self = unsafe {
             let alloc: *mut AnyObject = msg_send![cls, alloc];
             msg_send![
@@ -55,9 +62,8 @@ impl NSURL {
                 isDirectory: objc_bool(is_directory)
             ]
         };
-        // SAFETY: `raw` is `+1` retained per the `init` method family.
+        // SAFETY: `raw` is `+1` retained per the `init` method family when non-null.
         unsafe { Retained::from_retained(raw) }
-            .expect("NSURL.initFileURLWithPath:isDirectory: failed")
     }
 
     /// Returns the absolute string representation, if available.
