@@ -237,6 +237,8 @@ fn is_blocked_hostname(host: &str) -> bool {
         || host.ends_with(".localhost")
         || host.ends_with(".local")
         || host.ends_with(".internal")
+        || host == "home.arpa"
+        || host.ends_with(".home.arpa")
         || host == "metadata.google.internal"
         || host == "metadata.goog"
         || host == "instance-data"
@@ -264,51 +266,52 @@ fn is_blocked_ipv4(v4: Ipv4Addr) -> bool {
         || o[0] >= 240 // 240.0.0.0/4 reserved
 }
 
+#[inline]
+fn ipv4_from_u16_pair(hi: u16, lo: u16) -> Ipv4Addr {
+    Ipv4Addr::new((hi >> 8) as u8, (hi & 0xff) as u8, (lo >> 8) as u8, (lo & 0xff) as u8)
+}
+
 fn is_blocked_ipv6(v6: Ipv6Addr) -> bool {
+    if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+        return true;
+    }
     if let Some(mapped) = v6.to_ipv4_mapped() {
         return is_blocked_ipv4(mapped);
     }
     let s = v6.segments();
-    // IPv4-compatible deprecated ::a.b.c.d
-    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
-        if v6.is_unspecified() || v6.is_loopback() {
-            return true;
-        }
-        let embedded = Ipv4Addr::new(
-            (s[6] >> 8) as u8,
-            (s[6] & 0xff) as u8,
-            (s[7] >> 8) as u8,
-            (s[7] & 0xff) as u8,
-        );
-        return is_blocked_ipv4(embedded);
+    // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`).
+    if s[..6] == [0; 6] {
+        return is_blocked_ipv4(ipv4_from_u16_pair(s[6], s[7]));
     }
-    // NAT64 well-known prefix 64:ff9b::/96
-    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
-        let embedded = Ipv4Addr::new(
-            (s[6] >> 8) as u8,
-            (s[6] & 0xff) as u8,
-            (s[7] >> 8) as u8,
-            (s[7] & 0xff) as u8,
-        );
-        return is_blocked_ipv4(embedded);
+    // IPv4-translated prefix (`::ffff:0:0:0/96`, RFC 2765).
+    if s[..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return is_blocked_ipv4(ipv4_from_u16_pair(s[6], s[7]));
     }
-    // 6to4 prefix 2002::/16
+    // NAT64 well-known prefix (`64:ff9b::/96`, RFC 6052).
+    if s[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        return is_blocked_ipv4(ipv4_from_u16_pair(s[6], s[7]));
+    }
+    // NAT64 local-use prefix (`64:ff9b:1::/48`, RFC 8215 — private translation block).
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 {
+        return true;
+    }
+    // 6to4 prefix (`2002::/16`).
     if s[0] == 0x2002 {
-        let embedded = Ipv4Addr::new(
-            (s[1] >> 8) as u8,
-            (s[1] & 0xff) as u8,
-            (s[2] >> 8) as u8,
-            (s[2] & 0xff) as u8,
-        );
-        return is_blocked_ipv4(embedded);
+        return is_blocked_ipv4(ipv4_from_u16_pair(s[1], s[2]));
     }
-
-    v6.is_loopback()
-        || v6.is_unspecified()
-        || v6.is_multicast()
-        || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
-        || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
-        || (s[0] & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
-        || (s[0] == 0x2001 && s[1] == 0x0000) // 2001::/32 Teredo tunneling (RFC 4380)
-        || (s[0] == 0x2001 && s[1] == 0x0db8) // 2001:db8::/32 documentation
+    // Discard-only prefix (`100::/64`, RFC 6666).
+    if s[..4] == [0x0100, 0, 0, 0] {
+        return true;
+    }
+    let s0 = s[0];
+    // Unique Local Addresses (fc00::/7), link-local (fe80::/10), site-local (fec0::/10),
+    // Teredo (2001::/32), benchmarking (2001:2::/48, RFC 5180), ORCHID/ORCHIDv2
+    // (2001:10::/28, 2001:20::/28), and documentation (2001:db8::/32).
+    (s0 & 0xfe00) == 0xfc00
+        || (s0 & 0xffc0) == 0xfe80
+        || (s0 & 0xffc0) == 0xfec0
+        || (s0 == 0x2001 && s[1] == 0x0000)
+        || (s0 == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000)
+        || (s0 == 0x2001 && matches!(s[1] & 0xfff0, 0x0010 | 0x0020))
+        || (s0 == 0x2001 && s[1] == 0x0db8)
 }
