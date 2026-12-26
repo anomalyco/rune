@@ -426,7 +426,6 @@ fn linux_preference_readers_return_defaults_without_io_when_left_to_app() {
     assert!(!read_reduced_motion_fallback());
     assert_eq!(read_double_click_fallback(), None);
     assert!(!read_increased_contrast_fallback());
-    assert!(!read_reduced_transparency_fallback());
     assert!(!reduced_transparency());
     assert_eq!(crate::platform::linux_color_scheme::read_color_scheme_fallback(), None);
     assert_eq!(crate::titlebar::linux::read_button_layout_fallback(), None);
@@ -434,24 +433,6 @@ fn linux_preference_readers_return_defaults_without_io_when_left_to_app() {
     assert_eq!(
         crate::platform::caret_blink::read_linux_fallback(),
         crate::platform::caret_blink::LinuxBlinkRaw::default(),
-    );
-}
-
-#[test]
-fn kwinrc_reduced_transparency_maps_plugins_blur_enabled() {
-    assert_eq!(parse_kwinrc_reduced_transparency(""), None);
-    assert_eq!(parse_kwinrc_reduced_transparency("[General]\nblurEnabled=false\n"), None);
-    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\n# blurEnabled=false\n; blurEnabled=0\n"), None);
-    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\nblurEnabled=false\n"), Some(true));
-    assert_eq!(parse_kwinrc_reduced_transparency("\u{feff}[Plugins]\nblurEnabled = FALSE\n"), Some(true));
-    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\nblurEnabled=0\n"), Some(true));
-    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\nblurEnabled=true\n"), Some(false));
-    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\nblurEnabled = True\n"), Some(false));
-    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\nblurEnabled=1\n"), Some(false));
-    assert_eq!(parse_kwinrc_reduced_transparency("[Plugins]\nblurEnabled=maybe\n"), None);
-    assert_eq!(
-        parse_kwinrc_reduced_transparency("[Effect-blur]\nBlurStrength=5\n[Plugins]\nblurEnabled=false\n[Windows]\nblurEnabled=true\n"),
-        Some(true),
     );
 }
 
@@ -604,4 +585,62 @@ fn windows_system_dark_cache_initializes_once_and_tracks_none_light_dark() {
     assert_eq!(fresh.refresh(Some(false)), (Some(false), false));
     assert_eq!(fresh.get_or_init(|| unreachable!()), Some(false));
     assert_eq!(fresh.refresh(Some(true)), (Some(true), true));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "invoked by linux_kde_kwinrc_blur_disabled_does_not_enable_reduced_transparency"]
+fn linux_kde_kwinrc_blur_disabled_child() {
+    match std::env::var("RUNE_TEST_KDE_BLUR_CASE").as_deref() {
+        Ok("kwinrc_off") => assert!(
+            !reduced_transparency(),
+            "KWin's blurEnabled=false in kwinrc must not enable reduced_transparency",
+        ),
+        Ok("preset_on") => assert!(
+            reduced_transparency(),
+            "RUNE_REDUCE_TRANSPARENCY=1 must still enable reduced_transparency",
+        ),
+        other => panic!("unexpected RUNE_TEST_KDE_BLUR_CASE: {other:?}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_kde_kwinrc_blur_disabled_does_not_enable_reduced_transparency() {
+    let dir = std::env::temp_dir().join(format!(
+        "rune-kwinrc-blur-test-{}",
+        std::process::id(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp XDG_CONFIG_HOME");
+    std::fs::write(dir.join("kwinrc"), "[Plugins]\nblurEnabled=false\n")
+        .expect("write kwinrc");
+
+    let exe = std::env::current_exe().expect("test binary path");
+    let module = module_path!().split_once("::").map_or("", |(_, rest)| rest);
+    let child_test = format!("{module}::linux_kde_kwinrc_blur_disabled_child");
+    let no_bus = format!("unix:path={}/no-bus", dir.display());
+
+    for (case, preset) in [("kwinrc_off", None), ("preset_on", Some("1"))] {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["--exact", &child_test, "--ignored", "--nocapture"])
+            .env("RUNE_TEST_KDE_BLUR_CASE", case)
+            .env("XDG_CURRENT_DESKTOP", "KDE")
+            .env("XDG_CONFIG_HOME", &dir)
+            .env("DBUS_SESSION_BUS_ADDRESS", &no_bus);
+        match preset {
+            Some(v) => { cmd.env("RUNE_REDUCE_TRANSPARENCY", v); }
+            None => { cmd.env_remove("RUNE_REDUCE_TRANSPARENCY"); }
+        }
+        let output = cmd.output().expect("spawn kwinrc child test");
+        if !output.status.success() {
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!(
+                "case={case} failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
