@@ -430,17 +430,17 @@ fn analyze_file(ast: &syn::File, has_crate_context: bool) -> FileAnalysis {
     out
 }
 
-fn collect_crate_pinned<'a>(other_sources: impl IntoIterator<Item = &'a str>) -> Option<HashSet<String>> {
+fn collect_crate_pinned<'a>(other_sources: impl IntoIterator<Item = &'a str>) -> Result<HashSet<String>, syn::Error> {
     let mut pinned = HashSet::new();
     let mut consts = Vec::new();
     for src in other_sources {
-        let ast = syn::parse_file(src).ok()?;
+        let ast = syn::parse_file(src)?;
         let analysis = analyze_file(&ast, true);
         pinned.extend(analysis.pinned);
         consts.extend(analysis.consts);
     }
     propagate_pinned(&mut pinned, &consts);
-    Some(pinned)
+    Ok(pinned)
 }
 
 #[derive(Default)]
@@ -523,8 +523,7 @@ impl VisitMut for Scrub {
     }
 }
 
-fn contract_with_pinned(src: &str, crate_pinned: Option<&HashSet<String>>) -> Result<String, syn::Error> {
-    let mut ast = syn::parse_file(src)?;
+fn contract_ast_with_pinned(mut ast: syn::File, crate_pinned: Option<&HashSet<String>>) -> String {
     let has_crate_context = crate_pinned.is_some();
     let mut analysis = analyze_file(&ast, has_crate_context);
     if let Some(extra) = crate_pinned {
@@ -543,9 +542,14 @@ fn contract_with_pinned(src: &str, crate_pinned: Option<&HashSet<String>>) -> Re
         has_crate_context,
     };
     scrub.visit_file_mut(&mut ast);
-    Ok(format!("{}\n{:?}", ast.to_token_stream(), scrub.contracts.items))
+    format!("{}\n{:?}", ast.to_token_stream(), scrub.contracts.items)
 }
 
+#[cfg(test)]
+fn contract_with_pinned(src: &str, crate_pinned: Option<&HashSet<String>>) -> Result<String, syn::Error> {
+    let ast = syn::parse_file(src)?;
+    Ok(contract_ast_with_pinned(ast, crate_pinned))
+}
 
 #[cfg(test)]
 fn contract(src: &str) -> Result<String, syn::Error> {
@@ -554,34 +558,123 @@ fn contract(src: &str) -> Result<String, syn::Error> {
 
 #[cfg(test)]
 fn contract_in_crate<'a>(src: &str, other_sources: impl IntoIterator<Item = &'a str>) -> Result<String, syn::Error> {
-    let crate_pinned = collect_crate_pinned(other_sources);
-    contract_with_pinned(src, crate_pinned.as_ref())
+    let crate_pinned = collect_crate_pinned(other_sources)?;
+    contract_with_pinned(src, Some(&crate_pinned))
 }
 
-fn collect_sibling_rs_files(root: &Path, edited: Option<&Path>, out: &mut Vec<String>) -> bool {
+/// Maximum directory descent depth under `--crate-dir` (matches `rune-fs-watch`'s `DEFAULT_MAX_FOLLOW_DEPTH`).
+const MAX_SIBLING_DIR_DEPTH: usize = 64;
+
+fn collect_sibling_rs_files(root: &Path, edited: Option<&Path>, out: &mut Vec<String>) -> Result<(), String> {
     // The edited file's canonical path, resolved once rather than twice per sibling file.
     let edited = edited.map(|skip| (skip, skip.canonicalize().ok()));
-    fn walk(dir: &Path, edited: Option<&(&Path, Option<PathBuf>)>, out: &mut Vec<String>) -> bool {
-        let Ok(entries) = std::fs::read_dir(dir) else { return false; };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name();
-            if name == "target" || name == ".git" || name == "node_modules" { continue; }
-            if path.is_dir() {
-                if !walk(&path, edited, out) { return false; }
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                if let Some((skip, skip_canonical)) = edited {
+    let mut visited = HashSet::new();
+    if let Ok(canon_root) = root.canonicalize() {
+        visited.insert(canon_root);
+    }
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|err| format!("read dir {}: {err}", dir.display()))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|err| format!("read dir entry in {}: {err}", dir.display()))?;
+            let ft = entry
+                .file_type()
+                .map_err(|err| format!("file type for {}: {err}", entry.path().display()))?;
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                let name = entry.file_name();
+                if name == "target" || name == ".git" || name == "node_modules" {
+                    continue;
+                }
+                let path = entry.path();
+                if depth >= MAX_SIBLING_DIR_DEPTH {
+                    return Err(format!(
+                        "directory depth limit ({MAX_SIBLING_DIR_DEPTH}) exceeded at {}",
+                        path.display()
+                    ));
+                }
+                let canon = path
+                    .canonicalize()
+                    .map_err(|err| format!("canonicalize {}: {err}", path.display()))?;
+                if visited.insert(canon) {
+                    stack.push((path, depth + 1));
+                }
+            } else if ft.is_file() {
+                let name = entry.file_name();
+                if Path::new(&name).extension().is_none_or(|ext| ext != "rs") {
+                    continue;
+                }
+                let path = entry.path();
+                if let Some((skip, skip_canonical)) = edited.as_ref() {
                     let same = path == *skip
                         || skip_canonical.as_ref().is_some_and(|s| path.canonicalize().is_ok_and(|p| p == *s));
-                    if same { continue; }
+                    if same {
+                        continue;
+                    }
                 }
-                let Ok(text) = std::fs::read_to_string(&path) else { return false; };
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|err| format!("read {}: {err}", path.display()))?;
                 out.push(text);
             }
         }
-        true
     }
-    walk(root, edited.as_ref(), out)
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GuardDecision {
+    Compatible,
+    EditNotReady(String),
+    RestartNeeded(String),
+}
+
+fn run_guard(
+    before_path: &Path,
+    after_path: &Path,
+    crate_dir: Option<&Path>,
+    edited_path: Option<&Path>,
+) -> GuardDecision {
+    let before_src = std::fs::read_to_string(before_path).expect("read source");
+    let after_src = std::fs::read_to_string(after_path).expect("read source");
+    let before_ast = match syn::parse_file(&before_src) {
+        Ok(ast) => ast,
+        Err(e) => return GuardDecision::EditNotReady(e.to_string()),
+    };
+    let after_ast = match syn::parse_file(&after_src) {
+        Ok(ast) => ast,
+        Err(e) => return GuardDecision::EditNotReady(e.to_string()),
+    };
+    let crate_pinned = match crate_dir {
+        None => None,
+        Some(dir) => {
+            let mut sibling_sources = Vec::new();
+            let skip = edited_path.or(Some(before_path));
+            if let Err(err) = collect_sibling_rs_files(dir, skip, &mut sibling_sources) {
+                return GuardDecision::RestartNeeded(format!("failed to scan crate dir: {err}"));
+            }
+            match collect_crate_pinned(sibling_sources.iter().map(String::as_str)) {
+                Ok(pinned) => Some(pinned),
+                Err(err) => {
+                    return GuardDecision::RestartNeeded(format!(
+                        "failed to parse sibling source in crate dir: {err}"
+                    ));
+                }
+            }
+        }
+    };
+    let a = contract_ast_with_pinned(before_ast, crate_pinned.as_ref());
+    let b = contract_ast_with_pinned(after_ast, crate_pinned.as_ref());
+    if a == b {
+        GuardDecision::Compatible
+    } else {
+        GuardDecision::RestartNeeded(
+            "declaration, state schema, signature, startup code or persistent macro changed".to_string(),
+        )
+    }
 }
 
 /// `unexpected argument: {arg}`: out of line, as a well-formed invocation never formats it.
@@ -604,18 +697,21 @@ fn main() {
         }
         i += 1;
     }
-    let crate_pinned = crate_dir.and_then(|dir| {
-        let mut sibling_sources = Vec::new();
-        let skip = edited_path.as_deref().or_else(|| Some(Path::new(before_path)));
-        collect_sibling_rs_files(&dir, skip, &mut sibling_sources)
-            .then(|| collect_crate_pinned(sibling_sources.iter().map(String::as_str)))
-            .flatten()
-    });
-    let read = |p: &str| contract_with_pinned(&std::fs::read_to_string(p).expect("read source"), crate_pinned.as_ref());
-    match (read(before_path), read(after_path)) {
-        (Ok(a), Ok(b)) if a == b => {}
-        (Ok(_), Ok(_)) => { eprintln!("restart needed: declaration, state schema, signature, startup code or persistent macro changed"); std::process::exit(3); }
-        (_, Err(e)) | (Err(e), _) => { eprintln!("edit not ready: {e}"); std::process::exit(2); }
+    match run_guard(
+        Path::new(before_path),
+        Path::new(after_path),
+        crate_dir.as_deref(),
+        edited_path.as_deref(),
+    ) {
+        GuardDecision::Compatible => {}
+        GuardDecision::RestartNeeded(reason) => {
+            eprintln!("restart needed: {reason}");
+            std::process::exit(3);
+        }
+        GuardDecision::EditNotReady(e) => {
+            eprintln!("edit not ready: {e}");
+            std::process::exit(2);
+        }
     }
 }
 
