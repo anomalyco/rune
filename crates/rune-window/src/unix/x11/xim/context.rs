@@ -4,7 +4,7 @@
 
 use std::ffi::{CStr, c_char, c_int, c_short, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::sync::mpsc::Sender;
 
 use super::ImeEvent;
@@ -19,12 +19,42 @@ struct PreeditClientData {
     text: Vec<char>,
 }
 
+/// Owns a heap-allocated [`PreeditClientData`] behind a raw [`NonNull`] pointer created via
+/// [`Box::into_raw`] and reclaimed via [`Box::from_raw`] on [`Drop`].
+///
+/// Storing a raw `NonNull` instead of `Box<PreeditClientData>` avoids asserting `Unique` / LLVM
+/// `noalias` ownership when [`ImeContext`] is moved (into `Option`, `FxHashMap`, or
+/// `destroy_context`) or borrowed while Xlib retains `client_data` pointers for preedit callbacks.
+struct OwnedClientData(NonNull<PreeditClientData>);
+
+impl OwnedClientData {
+    fn new(data: PreeditClientData) -> Self {
+        let raw = Box::into_raw(Box::new(data));
+        // SAFETY: `Box::into_raw` always returns a non-null, properly aligned pointer.
+        Self(unsafe { NonNull::new_unchecked(raw) })
+    }
+
+    #[inline]
+    fn as_xpointer(&self) -> XPointer {
+        self.0.as_ptr().cast()
+    }
+}
+
+impl Drop for OwnedClientData {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was allocated by `Box::into_raw` in `OwnedClientData::new` and is
+        // uniquely owned here; callers destroy the owning `XIC` via `XDestroyIC` (or observe IM
+        // server teardown) before dropping `ImeContext`, so no Xlib callback can dereference it.
+        unsafe { drop(Box::from_raw(self.0.as_ptr())) };
+    }
+}
+
 unsafe extern "C" fn preedit_start_cb(_ic: XIC, client_data: XPointer, _call_data: XPointer) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
         if client_data.is_null() {
             return;
         }
-        // SAFETY: `client_data` is the boxed `PreeditClientData` owned by `ImeContext`.
+        // SAFETY: `client_data` points to `PreeditClientData` owned via `OwnedClientData` by a live `ImeContext`.
         let data = unsafe { &mut *client_data.cast::<PreeditClientData>() };
         data.text.clear();
         data.sender.send((data.window, ImeEvent::Start)).ok();
@@ -37,7 +67,7 @@ unsafe extern "C" fn preedit_done_cb(_ic: XIC, client_data: XPointer, _call_data
         if client_data.is_null() {
             return;
         }
-        // SAFETY: `client_data` is the boxed `PreeditClientData` owned by `ImeContext`.
+        // SAFETY: `client_data` points to `PreeditClientData` owned via `OwnedClientData` by a live `ImeContext`.
         let data = unsafe { &mut *client_data.cast::<PreeditClientData>() };
         data.text.clear();
         data.sender.send((data.window, ImeEvent::End)).ok();
@@ -50,7 +80,7 @@ unsafe extern "C" fn preedit_draw_cb(_ic: XIC, client_data: XPointer, call_data:
         if client_data.is_null() || call_data.is_null() {
             return;
         }
-        // SAFETY: `client_data` and `call_data` are valid XIM callback pointers.
+        // SAFETY: `client_data` points to `PreeditClientData` owned via `OwnedClientData` by a live `ImeContext`.
         let data = unsafe { &mut *client_data.cast::<PreeditClientData>() };
         // SAFETY: `call_data` points to an `XIMPreeditDrawCallbackStruct` from Xlib.
         let draw = unsafe { &*call_data.cast::<XIMPreeditDrawCallbackStruct>() };
@@ -118,7 +148,7 @@ pub(crate) struct ImeContext {
     pub(crate) spot: XPoint,
     pub(crate) allowed: bool,
     has_preedit_style: bool,
-    _client_data: Box<PreeditClientData>,
+    _client_data: Option<OwnedClientData>,
 }
 
 impl ImeContext {
@@ -131,32 +161,42 @@ impl ImeContext {
         none_style: XIMStyle,
         sender: Sender<(u32, ImeEvent)>,
     ) -> Option<Self> {
-        let mut client_data = Box::new(PreeditClientData { window, sender, text: Vec::new() });
-        let client_ptr: XPointer = (&mut *client_data as *mut PreeditClientData).cast();
         let want_preedit = allowed && (style & XIMPreeditCallbacks) != 0;
+        let simple_style = if allowed { style } else { none_style };
 
-        let (ic, has_preedit_style) = if want_preedit {
-            let mut start_cb = XICCallback { client_data: client_ptr, callback: Some(preedit_start_cb) };
-            let mut done_cb = XICCallback { client_data: client_ptr, callback: Some(preedit_done_cb) };
-            let mut draw_cb = XICCallback { client_data: client_ptr, callback: Some(preedit_draw_cb) };
-            let mut caret_cb = XICCallback { client_data: client_ptr, callback: Some(preedit_caret_cb) };
+        Self::new_with(
+            window,
+            allowed,
+            want_preedit,
+            sender,
+            |client_ptr| {
+                let mut start_cb =
+                    XICCallback { client_data: client_ptr, callback: Some(preedit_start_cb) };
+                let mut done_cb =
+                    XICCallback { client_data: client_ptr, callback: Some(preedit_done_cb) };
+                let mut draw_cb =
+                    XICCallback { client_data: client_ptr, callback: Some(preedit_draw_cb) };
+                let mut caret_cb =
+                    XICCallback { client_data: client_ptr, callback: Some(preedit_caret_cb) };
 
-            // SAFETY: Valid C strings, callback structs, and NULL terminator for `XVaCreateNestedList`.
-            let preedit_attrs = unsafe {
-                (xlib.XVaCreateNestedList)(
-                    0,
-                    c"preeditStartCallback".as_ptr(),
-                    &mut start_cb as *mut XICCallback,
-                    c"preeditDoneCallback".as_ptr(),
-                    &mut done_cb as *mut XICCallback,
-                    c"preeditDrawCallback".as_ptr(),
-                    &mut draw_cb as *mut XICCallback,
-                    c"preeditCaretCallback".as_ptr(),
-                    &mut caret_cb as *mut XICCallback,
-                    ptr::null::<c_void>(),
-                )
-            };
-            let preedit_ic = if !preedit_attrs.is_null() {
+                // SAFETY: Valid C strings, callback structs, and NULL terminator for `XVaCreateNestedList`.
+                let preedit_attrs = unsafe {
+                    (xlib.XVaCreateNestedList)(
+                        0,
+                        c"preeditStartCallback".as_ptr(),
+                        ptr::from_mut(&mut start_cb),
+                        c"preeditDoneCallback".as_ptr(),
+                        ptr::from_mut(&mut done_cb),
+                        c"preeditDrawCallback".as_ptr(),
+                        ptr::from_mut(&mut draw_cb),
+                        c"preeditCaretCallback".as_ptr(),
+                        ptr::from_mut(&mut caret_cb),
+                        ptr::null::<c_void>(),
+                    )
+                };
+                if preedit_attrs.is_null() {
+                    return ptr::null_mut();
+                }
                 // SAFETY: Valid `im`, attribute names, window XID, non-null `preedit_attrs`, and NULL terminator.
                 let ic = unsafe {
                     (xlib.XCreateIC)(
@@ -175,22 +215,38 @@ impl ImeContext {
                 // SAFETY: `preedit_attrs` is non-null and was allocated by `XVaCreateNestedList`.
                 unsafe { (xlib.XFree)(preedit_attrs) };
                 ic
-            } else {
-                ptr::null_mut()
-            };
-            if !preedit_ic.is_null() {
-                (preedit_ic, true)
-            } else {
-                let fallback_style = XIMPreeditNothing | XIMStatusNothing;
+            },
+            |is_fallback| {
+                let target_style =
+                    if is_fallback { XIMPreeditNothing | XIMStatusNothing } else { simple_style };
                 // SAFETY: `im` is a live `XIM` handle passed by the caller.
-                let fallback_ic = unsafe { create_simple_ic(xlib, im, window, fallback_style) };
-                (fallback_ic, false)
+                unsafe { create_simple_ic(xlib, im, window, target_style) }
+            },
+        )
+    }
+
+    fn new_with(
+        window: u32,
+        allowed: bool,
+        want_preedit: bool,
+        sender: Sender<(u32, ImeEvent)>,
+        create_preedit_ic: impl FnOnce(XPointer) -> XIC,
+        create_simple: impl FnOnce(bool) -> XIC,
+    ) -> Option<Self> {
+        let (ic, has_preedit_style, client_data) = if want_preedit {
+            let client_data =
+                OwnedClientData::new(PreeditClientData { window, sender, text: Vec::new() });
+            let preedit_ic = create_preedit_ic(client_data.as_xpointer());
+            if !preedit_ic.is_null() {
+                (preedit_ic, true, Some(client_data))
+            } else {
+                drop(client_data);
+                let fallback_ic = create_simple(true);
+                (fallback_ic, false, None)
             }
         } else {
-            let simple_style = if allowed { style } else { none_style };
-            // SAFETY: `im` is a live `XIM` handle passed by the caller.
-            let simple_ic = unsafe { create_simple_ic(xlib, im, window, simple_style) };
-            (simple_ic, false)
+            let simple_ic = create_simple(false);
+            (simple_ic, false, None)
         };
 
         if ic.is_null() {
@@ -288,3 +344,7 @@ impl ImeContext {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "context_tests.rs"]
+mod tests;
