@@ -7,11 +7,14 @@ use std::borrow::Cow;
 mod scan;
 mod url;
 
-use scan::{find_closing_tag_delim, scan_tag_end, scan_tag_name_end};
+use scan::{comment_end, find_closing_tag_delim, scan_tag_end, scan_tag_name_end};
 pub(super) use scan::{
     find_closing_tag_end_ci, find_closing_tag_span_ci, find_tag_end, starts_with_tag_ci,
 };
-use url::{has_dangerous_css, is_dangerous_url, is_url_attr, sanitize_inline_style};
+use url::{
+    has_dangerous_css, has_dangerous_srcset, is_dangerous_url, is_srcset_attr, is_url_attr,
+    local_attr_name, sanitize_inline_style,
+};
 
 const MAX_SANITIZE_PASSES: usize = 16;
 
@@ -60,10 +63,11 @@ pub fn strip_script_tags(html: &str) -> String {
 /// `<iframe>`, `<object>`, `<embed>`, `<applet>`, `<template>`, `<foreignobject>`, `<noscript>`,
 /// SVG animation/use/handler elements), HTML comments, all `on*=` event handler attributes,
 /// `srcdoc` / `formaction`, and `javascript:` / `vbscript:` / `data:` URLs (including
-/// entity-encoded / whitespace-obfuscated variants). Preserves harmless inline `style="..."`
-/// declarations (such as rich-text and syntax-highlighting colors) after filtering dangerous CSS
-/// primitives (`expression(`, `url(`, `@import`, `javascript:`, `vbscript:`, `-moz-binding`,
-/// `behavior:`).
+/// namespace-prefixed URL attributes, `srcset` candidate lists, and entity-encoded /
+/// whitespace-obfuscated variants). Preserves harmless inline `style="..."` declarations (such as
+/// rich-text and syntax-highlighting colors) after filtering dangerous CSS primitives
+/// (`expression(`, `url(`, `image-set(`, `@import`, `javascript:`, `vbscript:`, `data:`,
+/// `-moz-binding`, `behavior:`, CSS comments, and backslash escapes).
 pub fn sanitize_html_fragment(raw: &str) -> String {
     sanitize_fixed_point(raw, sanitize_pass)
 }
@@ -117,10 +121,10 @@ pub fn validate_svg_still(bytes: &[u8]) -> Result<(), String> {
             continue;
         }
         if text[i..].starts_with("<!--") {
-            let Some(end) = text[i + 4..].find("-->") else {
+            let Some(end) = comment_end(&text[i..]) else {
                 return Err("SVG still contains an unclosed HTML/XML comment".to_owned());
             };
-            i += 4 + end + 3;
+            i += end;
             continue;
         }
         if raw_bytes.get(i + 1) == Some(&b'?') {
@@ -135,20 +139,31 @@ pub fn validate_svg_still(bytes: &[u8]) -> Result<(), String> {
             let Some(end_rel) = text[i + 2..].find("?>") else {
                 return Err("SVG still contains an unclosed XML declaration".to_owned());
             };
+            if text[i + 2..i + 2 + end_rel].contains(['<', '>']) {
+                return Err("SVG still contains a malformed XML declaration".to_owned());
+            }
             i += 2 + end_rel + 2;
             continue;
         }
         if raw_bytes.get(i + 1) == Some(&b'!') {
-            let Some(end) = find_tag_end(raw_bytes, i + 1) else {
-                return Err("SVG still contains an unclosed XML declaration".to_owned());
-            };
-            i = end + 1;
-            continue;
+            return Err("SVG still contains a disallowed declaration or bogus comment".to_owned());
         }
         let Some((closing, name_start, name_end)) = scan_tag_at(raw_bytes, i) else {
+            let after_lt = raw_bytes
+                .get(i + 1 + usize::from(raw_bytes.get(i + 1) == Some(&b'/')))
+                .copied();
+            if after_lt.is_some_and(|b| b >= 0x80 || matches!(b, b':' | b'_')) {
+                return Err("SVG still contains a disallowed or non-ASCII tag name".to_owned());
+            }
             i += 1;
             continue;
         };
+        if !raw_bytes
+            .get(name_end)
+            .is_none_or(|&b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>' | b'<'))
+        {
+            return Err("SVG still contains a disallowed or malformed tag name".to_owned());
+        }
         let tag = &raw_bytes[name_start..name_end];
         if is_disallowed_tag(tag) {
             let tag_name = String::from_utf8_lossy(tag);
@@ -233,9 +248,7 @@ fn sanitize_pass(html: &str) -> String {
         }
         if html[i..].starts_with("<!--") {
             out.push_str(&html[cursor..i]);
-            let next = html[i + 4..]
-                .find("-->")
-                .map_or(bytes.len(), |end| i + 4 + end + 3);
+            let next = comment_end(&html[i..]).map_or(bytes.len(), |end| i + end);
             cursor = next;
             i = next;
             continue;
@@ -331,13 +344,21 @@ fn contains_xml_decl_ci(bytes: &[u8]) -> bool {
 }
 
 fn starts_with_on_ci(name: &str) -> bool {
-    name.as_bytes()
-        .get(..2)
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"on"))
+    let check = |s: &str| {
+        s.as_bytes()
+            .get(..2)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"on"))
+    };
+    check(name) || check(local_attr_name(name))
 }
 
 fn is_disallowed_attr(name: &str) -> bool {
-    name.eq_ignore_ascii_case("srcdoc") || name.eq_ignore_ascii_case("formaction")
+    let local = local_attr_name(name);
+    local.eq_ignore_ascii_case("srcdoc") || local.eq_ignore_ascii_case("formaction")
+}
+
+fn is_style_attr(name: &str) -> bool {
+    local_attr_name(name).eq_ignore_ascii_case("style")
 }
 
 fn find_unsafe_attr(attr_slice: &str) -> Option<String> {
@@ -355,7 +376,13 @@ fn find_unsafe_attr(attr_slice: &str) -> Option<String> {
         {
             return Some(format!("disallowed URL scheme in '{name}'"));
         }
-        if name.eq_ignore_ascii_case("style")
+        if is_srcset_attr(name)
+            && let Some(val) = value
+            && has_dangerous_srcset(val)
+        {
+            return Some(format!("disallowed URL scheme in '{name}'"));
+        }
+        if is_style_attr(name)
             && let Some(val) = value
             && has_dangerous_css(val)
         {
@@ -365,12 +392,19 @@ fn find_unsafe_attr(attr_slice: &str) -> Option<String> {
     None
 }
 
+fn is_safe_attr_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'))
+}
+
 fn write_sanitized_open_tag(out: &mut String, tag: &str, attr_slice: &str) {
     let (attrs, self_closing) = parse_attrs(attr_slice);
     out.push('<');
     out.push_str(tag);
     for (name, value) in attrs {
-        if starts_with_on_ci(name) || is_disallowed_attr(name) {
+        if !is_safe_attr_name(name) || starts_with_on_ci(name) || is_disallowed_attr(name) {
             continue;
         }
         if is_url_attr(name)
@@ -379,7 +413,13 @@ fn write_sanitized_open_tag(out: &mut String, tag: &str, attr_slice: &str) {
         {
             continue;
         }
-        let sanitized = if name.eq_ignore_ascii_case("style") {
+        if is_srcset_attr(name)
+            && let Some(val) = value
+            && has_dangerous_srcset(val)
+        {
+            continue;
+        }
+        let sanitized = if is_style_attr(name) {
             let Some(val) = value else { continue };
             let cleaned = sanitize_inline_style(val);
             if cleaned.is_empty() {
@@ -464,11 +504,7 @@ fn parse_attrs(slice: &str) -> (Vec<(&str, Option<&str>)>, bool) {
         } else {
             None
         };
-        if !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
-        {
+        if !name.is_empty() {
             attrs.push((name, value));
         }
         // Guarantee strict forward progress on malformed input (for example stray `>` bytes).
