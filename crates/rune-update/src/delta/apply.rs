@@ -339,10 +339,11 @@ fn apply_patch_reader_inner(
     }
 
     // Pass 2: create symlinks only after every directory and regular file has been written.
-    for (path, target) in deferred_symlinks {
+    for &(path, target) in &deferred_symlinks {
         symlink_entry(ctx.out_dir, &mut ctx.made_dirs, path, target)?;
         stats.symlinks += 1;
     }
+    crate::path_confinement::validate_on_disk_symlinks(ctx.out_dir, &deferred_symlinks)?;
 
     Ok(stats)
 }
