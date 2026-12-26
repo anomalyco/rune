@@ -17,7 +17,27 @@ use super::store::Store;
 use super::submit::Keep;
 
 
-pub(super) const GROUPS: usize = 8;
+pub(super) const GROUPS: usize = crate::bind_check::MAX_BIND_GROUPS;
+
+/// Cached per-pass device identity and buffer offset alignment limits so `set_bind_group` and
+/// pass `flush` validate without locking `Rec` on the hot path.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct PassDeviceInfo {
+    pub(super) device_id: usize,
+    pub(super) min_uniform_align: u32,
+    pub(super) min_storage_align: u32,
+}
+
+impl PassDeviceInfo {
+    #[inline]
+    pub(super) fn from_shared(shared: &super::Shared) -> Self {
+        Self {
+            device_id: shared.device_id(),
+            min_uniform_align: shared.min_uniform_buffer_offset_alignment,
+            min_storage_align: shared.min_storage_buffer_offset_alignment,
+        }
+    }
+}
 
 /// Inline capacity for dynamic bind-group offsets and runtime-sized storage buffer lengths
 /// (WebGPU defaults cap dynamic buffers at 12 per pipeline layout).
@@ -366,11 +386,26 @@ pub(super) fn commit_bind_group_slot(
     *dirty |= 1u32 << index;
 }
 
+/// Clears bind-group slot `index` and marks it invalid so subsequent draws/dispatches fail
+/// validation instead of reusing a stale group.
+#[inline]
+fn poison_bind_group_slot(
+    groups: &mut [BoundGroup; GROUPS],
+    dirty: &mut u32,
+    invalid_mask: &mut u8,
+    index: usize,
+) {
+    groups[index].clear();
+    *dirty &= !(1u32 << index);
+    *invalid_mask |= 1u8 << index;
+}
+
 /// Stages a bind group and dynamic offsets in slot `index`, returning `true` when the slot's
 /// binding, dynamic offsets, or dirty/invalid state changed.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn bind_group_raw(
     rec: &Mutex<Rec>,
+    device: PassDeviceInfo,
     groups: &mut [BoundGroup; GROUPS],
     keep: &mut Keep,
     dirty: &mut u32,
@@ -385,6 +420,17 @@ pub(super) fn bind_group_raw(
         return false;
     }
     let Some(group) = group else {
+        if !offsets.is_empty() {
+            rec.lock().shared_arc().report(
+                crate::types::ErrorFilter::Validation,
+                format!(
+                    "set_bind_group: dynamic offsets must be empty when unbinding bind group {index} (got {})",
+                    offsets.len(),
+                ),
+            );
+            poison_bind_group_slot(groups, dirty, invalid_mask, index);
+            return true;
+        }
         return clear_bind_group_slot(groups, dirty, invalid_mask, index);
     };
     let same_group = groups[index]
@@ -393,6 +439,30 @@ pub(super) fn bind_group_raw(
         .is_some_and(|bound| Arc::ptr_eq(bound, group));
     if same_group && groups[index].offsets.as_slice() == offsets {
         return false;
+    }
+    if !group.invalid {
+        if group.device_id != device.device_id {
+            rec.lock().shared_arc().report(
+                crate::types::ErrorFilter::Validation,
+                format!("set_bind_group: bind group at index {index} belongs to a different device"),
+            );
+            poison_bind_group_slot(groups, dirty, invalid_mask, index);
+            return true;
+        }
+        if offsets.len() != group.dynamic_count || !group.dynamic_bindings.is_empty() {
+            if let Err(msg) = crate::bind_check::validate_dynamic_offsets(
+                "set_bind_group",
+                group.dynamic_count,
+                group.dynamic_bindings.as_slice(),
+                offsets,
+                device.min_uniform_align,
+                device.min_storage_align,
+            ) {
+                rec.lock().shared_arc().report(crate::types::ErrorFilter::Validation, msg);
+                poison_bind_group_slot(groups, dirty, invalid_mask, index);
+                return true;
+            }
+        }
     }
     for (tex, range) in &group.lazy_views {
         let Some(lazy) = &tex.lazy_init else { continue };

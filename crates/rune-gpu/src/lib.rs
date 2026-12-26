@@ -8,6 +8,8 @@
 mod facade_parity_tests;
 pub mod backend;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod bind_check;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod builtin_lib;
 pub mod builtin_dxbc;
 pub mod builtin_spv;

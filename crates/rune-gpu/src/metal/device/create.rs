@@ -67,6 +67,14 @@ pub(in crate::metal) fn new(
         .required_limits
         .max_color_attachment_bytes_per_sample
         .min(hw_max_bytes);
+    let min_uniform_buffer_offset_alignment = desc
+        .required_limits
+        .min_uniform_buffer_offset_alignment
+        .max(crate::bind_check::MIN_METAL_BUFFER_OFFSET_ALIGNMENT);
+    let min_storage_buffer_offset_alignment = desc
+        .required_limits
+        .min_storage_buffer_offset_alignment
+        .max(crate::bind_check::MIN_METAL_BUFFER_OFFSET_ALIGNMENT);
     let sample_counts = crate::features::SampleCounts {
         x2: device.supports_texture_sample_count(2),
         x4: device.supports_texture_sample_count(4),
@@ -86,6 +94,8 @@ pub(in crate::metal) fn new(
         shared_textures,
         max_color_attachments: max_color_attachments as usize,
         max_color_attachment_bytes_per_sample,
+        min_uniform_buffer_offset_alignment,
+        min_storage_buffer_offset_alignment,
         sample_counts,
         supports_indirect,
         supports_bgr10_xr,

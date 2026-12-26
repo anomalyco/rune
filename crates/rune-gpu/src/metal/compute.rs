@@ -17,8 +17,8 @@ use rune_core::sync::Mutex;
 #[cfg(test)]
 use super::binding::{clear_bind_group_slot, commit_bind_group_slot};
 use super::binding::{
-    BoundGroup, GROUPS, SmallU32, StageSlots, StoreCache, active_group_mask, bind_group_raw,
-    recycle_pass_keep, run_clean_check, set_immediates,
+    BoundGroup, GROUPS, PassDeviceInfo, SmallU32, StageSlots, StoreCache, active_group_mask,
+    bind_group_raw, recycle_pass_keep, run_clean_check, set_immediates,
 };
 use super::encode::Rec;
 use super::layout::{COMPUTE, Counts, GroupRaw, LayoutRaw};
@@ -139,24 +139,46 @@ impl PassBindings {
         self.immediates.clear();
         self.immediates_dirty = false;
     }
-    pub(super) fn set_bind_group_raw(&mut self, rec: &Mutex<Rec>, keep: &mut Keep, index: u32, group: Option<&Arc<GroupRaw>>, offsets: &[crate::types::DynamicOffset]) -> bool {
-        bind_group_raw(rec, &mut self.groups, keep, &mut self.dirty, &mut self.invalid_mask, index, group, offsets)
+    pub(super) fn set_bind_group_raw(&mut self, rec: &Mutex<Rec>, device: PassDeviceInfo, keep: &mut Keep, index: u32, group: Option<&Arc<GroupRaw>>, offsets: &[crate::types::DynamicOffset]) -> bool {
+        bind_group_raw(rec, device, &mut self.groups, keep, &mut self.dirty, &mut self.invalid_mask, index, group, offsets)
     }
     pub(super) fn set_immediates(&mut self, offset: u32, data: &[u8]) -> bool {
         set_immediates(&mut self.immediates, &mut self.immediates_dirty, offset, data)
     }
     pub(super) fn flush<S>(
         &mut self, layout: &LayoutRaw, keep: &mut Keep, state: &mut S,
+        mut on_error: impl FnMut(String),
         mut apply_group: impl FnMut(&mut BoundGroup, &mut StoreCache, &[Counts; 3], &mut Keep, &mut S) -> bool,
         upload_sizes: impl FnOnce(&[BoundGroup], &mut SmallU32, &mut Keep, &mut S) -> bool,
         upload_immediates: impl FnOnce(&[u8], &mut S),
     ) -> bool {
         if (self.invalid_mask & active_group_mask(layout.bases.len())) != 0 { return false }
+        let mut required = layout.required_groups_mask();
+        while required != 0 {
+            let index = required.trailing_zeros() as usize;
+            required &= required - 1;
+            let Some(group) = self.groups[index].group.as_deref() else {
+                on_error(format!("bind group at index {index} is missing for active pipeline layout"));
+                return false;
+            };
+            let Some(expected) = layout.group_entries(index) else {
+                on_error(format!("bind group at index {index} is out of range for active pipeline layout"));
+                return false;
+            };
+            if !crate::bind_check::bind_group_layout_matches(&group.layout_entries, expected) {
+                on_error(format!("bind group at index {index} does not match active pipeline layout"));
+                return false;
+            }
+        }
         while self.dirty != 0 {
             let index = self.dirty.trailing_zeros() as usize;
             let bit = 1u32 << index;
             let Some(bases) = layout.bases.get(index) else { self.dirty &= !bit; continue };
-            if self.groups[index].group.is_none() { self.dirty &= !bit; continue }
+            let Some(group) = self.groups[index].group.as_deref() else { self.dirty &= !bit; continue };
+            if !layout.group_required(index) && !group.layout_entries.is_empty() {
+                self.dirty &= !bit;
+                continue;
+            }
             if !apply_group(&mut self.groups[index], &mut self.store_cache, bases, keep, state) { return false }
             self.dirty &= !bit;
             self.sizes_dirty = true;
@@ -200,6 +222,7 @@ impl PassBindings {
 
 pub(crate) struct MetalComputePass {
     rec: Arc<Mutex<Rec>>,
+    device: PassDeviceInfo,
     /// `None` when timestamp query set was invalid or Metal returned `nil` for the encoder.
     raw: Option<Obj<MTLComputeCommandEncoder>>,
     keep: Keep,
@@ -214,9 +237,9 @@ send_sync!(MetalComputePass);
 super::shader::debug_stub!(ComputePipeline, ComputeRaw, MetalComputePass);
 
 impl MetalComputePass {
-    fn new(rec: Arc<Mutex<Rec>>, raw: Option<Obj<MTLComputeCommandEncoder>>, keep: Keep) -> Self {
+    fn new(rec: Arc<Mutex<Rec>>, device: PassDeviceInfo, raw: Option<Obj<MTLComputeCommandEncoder>>, keep: Keep) -> Self {
         MetalComputePass {
-            rec, raw, keep, pipeline: None, bindings: PassBindings::new(),
+            rec, device, raw, keep, pipeline: None, bindings: PassBindings::new(),
             slots: StageSlots::default(), compute_clean: false,
         }
     }
@@ -239,24 +262,25 @@ impl MetalComputePass {
         timestamp_writes: Option<(&query::QuerySet, Option<u32>, Option<u32>)>,
     ) -> Self {
         let shared = rec.lock().shared_arc();
+        let device = PassDeviceInfo::from_shared(&shared);
         let d = MTLComputePassDescriptor::new();
         let mut keep = shared.keep_list();
         if !query::attach_compute_timestamps_direct(&shared, &d, &mut keep, timestamp_writes) {
             shared.recycle(keep);
-            return Self::new(rec, None, Keep::default());
+            return Self::new(rec, device, None, Keep::default());
         }
         if !super::clear::flush_pass_pending_discards(&rec, |_, _| false) {
             shared.recycle(keep);
-            return Self::new(rec, None, Keep::default());
+            return Self::new(rec, device, None, Keep::default());
         }
         let Some((raw, keep)) = open_pass_encoder(&rec, &shared, keep, label, "compute", false, |cb| {
             shared.compute_encoder(cb, &d)
         }) else {
-            return Self::new(rec, None, Keep::default());
+            return Self::new(rec, device, None, Keep::default());
         };
         #[cfg(debug_assertions)]
         raw.set_label(Some(&NSString::from_str(label.unwrap_or("rune metal compute pass"))));
-        Self::new(rec, Some(raw), keep)
+        Self::new(rec, device, Some(raw), keep)
     }
 
     /// Applies what changed since the last dispatch against the bound pipeline. Returns `false`
@@ -267,30 +291,39 @@ impl MetalComputePass {
         let (Some(enc), Some(pipeline)) = (&self.raw, &self.pipeline) else { return false };
         let layout = &pipeline.layout;
         let rec = &self.rec;
+        let device = self.device;
         self.bindings.flush(
             layout,
             &mut self.keep,
             &mut self.slots,
+            |msg| {
+                rec.lock().shared_arc().report(
+                    crate::types::ErrorFilter::Validation,
+                    format!("compute pass: {msg}"),
+                );
+            },
             |bound, store_cache, bases, keep, slots| {
                 if !bound.ensure_buffers(COMPUTE..COMPUTE + 1, store_cache) { return false }
                 let Some(group) = bound.group.as_deref() else { return false };
                 let offsets = bound.offsets.as_slice();
-                if offsets.len() != group.dynamic_count {
-                    rec.lock().shared_arc().report(
-                        crate::types::ErrorFilter::Validation,
-                        format!(
-                            "compute pass: bind group expects {} dynamic offsets, got {}",
-                            group.dynamic_count,
-                            offsets.len(),
-                        ),
-                    );
-                    return false;
+                if offsets.len() != group.dynamic_count || !group.dynamic_bindings.is_empty() {
+                    if let Err(msg) = crate::bind_check::validate_dynamic_offsets(
+                        "compute pass",
+                        group.dynamic_count,
+                        group.dynamic_bindings.as_slice(),
+                        offsets,
+                        device.min_uniform_align,
+                        device.min_storage_align,
+                    ) {
+                        rec.lock().shared_arc().report(crate::types::ErrorFilter::Validation, msg);
+                        return false;
+                    }
                 }
                 let mut buffers = bound.resolved_buffers().iter();
                 let base = bases[COMPUTE];
                 let binds = &group.stages[COMPUTE];
-                // SAFETY: slots come from the pipeline layout the shader was compiled against, and the
-                // resources stay alive in the pass's keep list.
+                // SAFETY: every `at` is checked against Metal's per-stage hardware table limits,
+                // every buffer `offset` is verified `< buffer.size`, and resources stay alive in `keep`.
                 unsafe {
                     for b in &binds.buffers {
                         let Some(buffer) = buffers.next() else { return false };
@@ -298,8 +331,31 @@ impl MetalComputePass {
                             Some(i) => match offsets.get(i) { Some(&v) => u64::from(v), None => return false },
                             None => 0,
                         };
-                        let Some(offset) = b.offset.checked_add(dyn_off).and_then(|o| usize::try_from(o).ok()) else { return false };
-                        let at = usize::from(base.buffers + b.slot);
+                        let Some(offset) = crate::bind_check::checked_buffer_bind_offset(
+                            b.offset,
+                            dyn_off,
+                            b.bound_size,
+                            buffer.size,
+                        ) else {
+                            rec.lock().shared_arc().report(
+                                crate::types::ErrorFilter::Validation,
+                                format!(
+                                    "compute pass: buffer binding offset {} + dynamic offset {dyn_off} + size {} exceeds buffer length {}",
+                                    b.offset, b.bound_size, buffer.size,
+                                ),
+                            );
+                            return false;
+                        };
+                        let Some(at) = crate::bind_check::checked_buffer_slot(base.buffers, b.slot) else {
+                            rec.lock().shared_arc().report(
+                                crate::types::ErrorFilter::Validation,
+                                format!(
+                                    "compute pass: buffer slot {} + {} exceeds Metal limit ({})",
+                                    base.buffers, b.slot, crate::bind_check::MAX_STAGE_BUFFERS,
+                                ),
+                            );
+                            return false;
+                        };
                         let addr = Retained::as_ptr(&buffer.raw).cast::<()>().addr();
                         if slots.bind_buffer(at, addr, offset) {
                             enc.set_buffer(Some(&buffer.raw), offset, at);
@@ -307,21 +363,38 @@ impl MetalComputePass {
                         }
                     }
                     for (slot, texture) in &binds.textures {
-                        let at = usize::from(base.textures + slot);
+                        let Some(at) = crate::bind_check::checked_texture_slot(base.textures, *slot) else {
+                            rec.lock().shared_arc().report(
+                                crate::types::ErrorFilter::Validation,
+                                format!(
+                                    "compute pass: texture slot {} + {slot} exceeds Metal limit ({})",
+                                    base.textures, crate::bind_check::MAX_STAGE_TEXTURES,
+                                ),
+                            );
+                            return false;
+                        };
                         let addr = Retained::as_ptr(texture).cast::<()>().addr();
                         if slots.bind_texture(at, addr) {
                             enc.set_texture(Some(texture), at);
                         }
                     }
                     for (slot, sampler) in &binds.samplers {
-                        let at = usize::from(base.samplers + slot);
+                        let Some(at) = crate::bind_check::checked_sampler_slot(base.samplers, *slot) else {
+                            rec.lock().shared_arc().report(
+                                crate::types::ErrorFilter::Validation,
+                                format!(
+                                    "compute pass: sampler slot {} + {slot} exceeds Metal limit ({})",
+                                    base.samplers, crate::bind_check::MAX_STAGE_SAMPLERS,
+                                ),
+                            );
+                            return false;
+                        };
                         let addr = Retained::as_ptr(sampler).cast::<()>().addr();
                         if slots.bind_sampler(at, addr) {
                             enc.set_sampler_state(Some(sampler), at);
                         }
                     }
                 }
-                let _ = (rec, keep);
                 true
             },
             |groups, scratch, keep, slots| {
@@ -368,7 +441,7 @@ impl MetalComputePass {
 
     pub(super) fn set_bind_group_direct(&mut self, index: u32, group: Option<&Arc<GroupRaw>>, offsets: &[crate::types::DynamicOffset]) {
         if self.raw.is_some()
-            && self.bindings.set_bind_group_raw(&self.rec, &mut self.keep, index, group, offsets)
+            && self.bindings.set_bind_group_raw(&self.rec, self.device, &mut self.keep, index, group, offsets)
         {
             self.compute_clean = false;
         }

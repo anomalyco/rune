@@ -25,7 +25,7 @@ use super::shader::{CompileError, CompileErrorKind, ResourceBinding};
 use super::{Obj, Shared, send_sync};
 
 /// Metal's buffer slots per stage; vertex buffers count down from the last.
-const MAX_BUFFERS: usize = 31;
+const MAX_BUFFERS: usize = crate::bind_check::MAX_STAGE_BUFFERS as usize;
 
 #[derive(Debug)]
 pub(crate) struct RenderPipeline {
