@@ -1,0 +1,1 @@
+- Fixed `rune-gpu`'s Vulkan render pipeline validation to reject truncating/unaligned/out-of-bounds vertex strides and offsets, duplicate or out-of-range vertex attributes, unsupported `depthClamp` / `fillModeNonSolid` rasterizer modes, and invalid or hardware-unsupported `multisample.count` values.
