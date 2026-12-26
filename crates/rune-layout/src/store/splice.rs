@@ -3,11 +3,11 @@
 use crate::style::LayoutStyle;
 
 use super::commit::ReconcileMode;
-use super::slot::{COMMIT_DIRTY_BIT, DEFAULT_STYLE_FLAGS, SlotId};
+use super::slot::{CHILD_LEN_MASK, COMMIT_DIRTY_BIT, DEFAULT_STYLE_FLAGS, SlotId};
 use super::{
-    CommitPhase, LayoutStore, ParkedSlotLayout, STATE_EXITING, STATE_MOUNTED, STATE_PARKED,
-    STATE_PARKED_EXITING, STATE_PARKED_STAGED, STATE_PARKED_STAGED_EXITING, STATE_UNMOUNTED,
-    UNMOUNTED, is_mounted, is_valid_node_idx,
+    CommitPhase, LayoutStore, NODE_IDX_LIMIT, ParkedSlotLayout, STATE_EXITING, STATE_MOUNTED,
+    STATE_PARKED, STATE_PARKED_EXITING, STATE_PARKED_STAGED, STATE_PARKED_STAGED_EXITING,
+    STATE_UNMOUNTED, UNMOUNTED, is_mounted, is_valid_node_idx,
 };
 
 type RekeyItem = (u64, u64, SlotId, u32);
@@ -51,6 +51,103 @@ struct SpliceSubtree<'a> {
     child_ends: &'a [u32],
     children: &'a [u32],
     warm_layouts: Option<&'a [ParkedSlotLayout]>,
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn splice_invalid_empty() -> ! {
+    panic!("LayoutStore::splice_parked_subtree: nodes slice must be non-empty");
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn splice_invalid_len(field: &str, got: usize, expected: usize) -> ! {
+    panic!(
+        "LayoutStore::splice_parked_subtree: {field} len ({got}) does not match nodes len ({expected})"
+    );
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn splice_invalid_node_idx_range(node_idx_base: u32, len: usize) -> ! {
+    panic!(
+        "LayoutStore::splice_parked_subtree: node_idx_base ({node_idx_base}) + len ({len}) - 1 exceeds valid node index limit ({NODE_IDX_LIMIT})"
+    );
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn splice_invalid_child_ends(node: usize, prev_end: usize, end: usize, children_len: usize) -> ! {
+    panic!(
+        "LayoutStore::splice_parked_subtree: child_ends[{node}] ({end}) out of range {prev_end}..={children_len}"
+    );
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn splice_too_many_children(node: usize, count: usize) -> ! {
+    panic!(
+        "LayoutStore::splice_parked_subtree: node {node} child count ({count}) exceeds max ({CHILD_LEN_MASK})"
+    );
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn splice_invalid_child_index(node: usize, child: usize, len: usize) -> ! {
+    let min_child = node + 1;
+    panic!(
+        "LayoutStore::splice_parked_subtree: node {node} child index ({child}) must be in {min_child}..{len}"
+    );
+}
+
+#[track_caller]
+fn validate_splice_subtree(len: usize, subtree: &SpliceSubtree<'_>) {
+    if len == 0 {
+        splice_invalid_empty();
+    }
+    if subtree.styles.len() != len {
+        splice_invalid_len("styles", subtree.styles.len(), len);
+    }
+    if subtree.child_ends.len() != len {
+        splice_invalid_len("child_ends", subtree.child_ends.len(), len);
+    }
+    if let Some(warm) = subtree.warm_layouts
+        && warm.len() != len
+    {
+        splice_invalid_len("warm_layouts", warm.len(), len);
+    }
+    let valid_node_range = u32::try_from(len - 1)
+        .ok()
+        .and_then(|last| subtree.node_idx_base.checked_add(last))
+        .is_some_and(is_valid_node_idx);
+    if !valid_node_range {
+        splice_invalid_node_idx_range(subtree.node_idx_base, len);
+    }
+    let children_len = subtree.children.len();
+    let mut prev_end = 0usize;
+    for (k, &end_u32) in subtree.child_ends.iter().enumerate() {
+        let end = end_u32 as usize;
+        if end < prev_end || end > children_len {
+            splice_invalid_child_ends(k, prev_end, end, children_len);
+        }
+        let count = end - prev_end;
+        if count > CHILD_LEN_MASK as usize {
+            splice_too_many_children(k, count);
+        }
+        for &child in &subtree.children[prev_end..end] {
+            let ci = child as usize;
+            if ci <= k || ci >= len {
+                splice_invalid_child_index(k, ci, len);
+            }
+        }
+        prev_end = end;
+    }
 }
 
 impl LayoutStore {
@@ -128,7 +225,17 @@ impl LayoutStore {
         }
     }
 
+    /// Splices a pre-order parked subtree into the active commit, returning `(root_slot, dirty)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics before mutating the store if `nodes` is empty, `styles` / `child_ends` /
+    /// `warm_layouts` (when `Some`) do not match `nodes.len()`, `node_idx_base + nodes.len() - 1`
+    /// exceeds the valid node-index range, `child_ends` is non-monotonic or exceeds
+    /// `children.len()`, any node has more than `CHILD_LEN_MASK` children, or any referenced child
+    /// index for node `k` is not in `(k + 1)..nodes.len()`.
     #[inline]
+    #[track_caller]
     pub fn splice_parked_subtree<T>(
         &mut self,
         nodes: &mut [T],
@@ -142,7 +249,6 @@ impl LayoutStore {
         slot_of: impl Fn(&T) -> SlotId,
         set_slot: impl Fn(&mut T, SlotId),
     ) -> (SlotId, bool) {
-        self.clear_cull_column_caches();
         let len = nodes.len();
         let mut adapter = SpliceNodesAdapter {
             nodes,
@@ -162,13 +268,15 @@ impl LayoutStore {
     }
 
     #[inline(never)]
+    #[track_caller]
     fn splice_parked_subtree_inner(
         &mut self,
         len: usize,
         nodes: &mut dyn SpliceNodes,
         subtree: &SpliceSubtree<'_>,
     ) -> (SlotId, bool) {
-        debug_assert!(len > 0 && subtree.styles.len() == len && subtree.child_ends.len() == len);
+        validate_splice_subtree(len, subtree);
+        self.clear_cull_column_caches();
         const STACK_DIRTY_WORDS: usize = 32;
         const STACK_DIRTY_NODES: usize = STACK_DIRTY_WORDS * 64;
         let mut dirty_stack = [0u64; STACK_DIRTY_WORDS];
