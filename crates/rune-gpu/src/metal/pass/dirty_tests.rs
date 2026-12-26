@@ -57,6 +57,7 @@ fn flush_with(bindings: &mut PassBindings, layout: &LayoutRaw, keep: &mut Keep, 
         layout,
         keep,
         log,
+        |_| {},
         |bound, _, _, _, log| {
             log.applied += 1;
             log.applied_offsets.push(bound.offsets.as_slice().to_vec());
@@ -410,4 +411,54 @@ fn per_draw_and_dispatch_bounds_checks_still_run_when_clean() {
     assert!(validate_dispatch(BufferUsages::INDIRECT, 8, 16).is_err());
     assert!(validate_dispatch(BufferUsages::INDIRECT, 2, 32).is_err());
     assert_eq!(validate_dispatch(BufferUsages::INDIRECT, 4, 16), Ok(4));
+}
+
+#[test]
+fn pass_bindings_flush_enforces_required_groups_and_layout_compatibility() {
+    use crate::types::{BindGroupLayoutEntry, BindingType, SamplerBindingType, ShaderStages};
+
+    let sampler_entry = BindGroupLayoutEntry {
+        binding: 0,
+        visibility: ShaderStages::COMPUTE,
+        ty: BindingType::Sampler(SamplerBindingType::Filtering),
+        count: None,
+    };
+    let other_entry = BindGroupLayoutEntry {
+        binding: 1,
+        visibility: ShaderStages::COMPUTE,
+        ty: BindingType::Sampler(SamplerBindingType::Filtering),
+        count: None,
+    };
+    let bgl_a = BindGroupLayout::from_entries_unchecked(&[sampler_entry]);
+    let bgl_b = BindGroupLayout::from_entries_unchecked(&[other_entry]);
+    let layout = PipelineLayout::try_from_groups(&[Some(&bgl_a), None, Some(&bgl_b)], 0)
+        .expect("valid layout")
+        .raw;
+
+    let mut group_a = GroupRaw::default();
+    group_a.layout_entries = Arc::clone(&bgl_a.entries);
+    let group_a = Arc::new(group_a);
+    let mut group_b = GroupRaw::default();
+    group_b.layout_entries = Arc::clone(&bgl_b.entries);
+    let group_b = Arc::new(group_b);
+
+    let mut bindings = PassBindings::new();
+    let mut keep = Keep::default();
+    let mut log = FlushLog::default();
+
+    // Missing required group 0 fails before calling `apply_group`.
+    assert!(!flush_with(&mut bindings, &layout, &mut keep, &mut log));
+    assert_eq!(log.applied, 0);
+
+    // Mismatched layout at slot 2 (`group_a` instead of `group_b`) fails before `apply_group`.
+    assert!(bindings.stage_group_for_test(&mut keep, 0, Some(&group_a), &[]));
+    assert!(bindings.stage_group_for_test(&mut keep, 2, Some(&group_a), &[]));
+    assert!(!flush_with(&mut bindings, &layout, &mut keep, &mut log));
+    assert_eq!(log.applied, 0);
+
+    // Stale non-empty group in `None` slot 1 is skipped while valid required slots 0 and 2 apply.
+    assert!(bindings.stage_group_for_test(&mut keep, 1, Some(&group_a), &[]));
+    assert!(bindings.stage_group_for_test(&mut keep, 2, Some(&group_b), &[]));
+    assert!(flush_with(&mut bindings, &layout, &mut keep, &mut log));
+    assert_eq!(log.applied, 2);
 }
