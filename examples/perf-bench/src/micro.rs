@@ -196,6 +196,22 @@ pub(crate) fn run_micro_cold_wrap(runs: usize) -> BenchResult {
 
 // ── micro_rewrap ─────────────────────────────────────────────────────────────
 
+fn rewrap_width(step: usize) -> f32 {
+    // Alternate between well-separated narrow (320..480 px) and wide (800..960 px) bands so every
+    // consecutive op crosses multiple line-break boundaries and misses the multi-line break-width
+    // validity interval cache, while keeping every width bit-distinct across commits and staying
+    // inside realistic paragraph widths.
+    let pair = step / 2;
+    let band = ((pair * 37) % 160) as f32;
+    let sub = ((pair / 160) % 256) as f32 * 0.00390625; // exact 1/256 px shift
+    let base = if step.is_multiple_of(2) {
+        320.0
+    } else {
+        800.0
+    };
+    base + band + sub
+}
+
 pub(crate) fn run_micro_rewrap(runs: usize) -> BenchResult {
     let mut ts = warmed_text();
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
@@ -203,8 +219,8 @@ pub(crate) fn run_micro_rewrap(runs: usize) -> BenchResult {
     const OPS: usize = 32;
     let total_ops = (WARMUP + runs.max(1)) * OPS;
     // Prime the shaped run once at a width outside the measured sweep; every subsequent width is
-    // strictly distinct (and end_commit evicts stale widths between runs) so every op rebreaks
-    // without re-shaping or hitting a cached width.
+    // strictly distinct and jumps across break intervals (while end_commit evicts stale widths
+    // between runs) so every op rebreaks without re-shaping or hitting a cached width.
     let _ = ts.layout_rich(PARAGRAPH, &[], style, 2.0, Some(1600.0));
     let shaped_after_prime = ts.shaped;
     let rebroken_before = ts.rebroken;
@@ -218,12 +234,7 @@ pub(crate) fn run_micro_rewrap(runs: usize) -> BenchResult {
         OPS,
         |_| {
             for _ in 0..OPS {
-                // Monotonic sub-pixel step keeps every f32 width bit-distinct across arbitrary
-                // `--runs` values while staying inside realistic paragraph widths (~320..960 px
-                // for typical runs, and never wrapping back onto an earlier bit pattern).
-                let band = (width_step % 640) as f32;
-                let epoch = (width_step / 640) as f32;
-                let width = 320.0 + band + epoch * 0.00390625; // exact 1/256 px shift per band pass
+                let width = rewrap_width(width_step);
                 width_step += 1;
                 let layout = ts.layout_rich(PARAGRAPH, &[], style, 2.0, Some(width));
                 black_box(layout.len());
@@ -285,3 +296,7 @@ pub(crate) fn run_micro_caret_move(runs: usize) -> BenchResult {
         "vertical caret navigation across wrapped lines".into(),
     )
 }
+
+#[cfg(test)]
+#[path = "micro_tests.rs"]
+mod tests;
