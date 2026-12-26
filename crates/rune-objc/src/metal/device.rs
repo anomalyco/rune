@@ -12,9 +12,10 @@ use crate::runtime::{AnyObject, BOOL, NSUInteger, from_objc_bool};
 use crate::{msg_send, sel};
 
 use super::enums::{
-    MTLArgumentBuffersTier, MTLCounterSamplingPoint, MTLGPUFamily, MTLPipelineOption,
-    MTLResourceOptions,
+    MTLArgumentBuffersTier, MTLCPUCacheMode, MTLCounterSamplingPoint, MTLGPUFamily,
+    MTLHazardTrackingMode, MTLPipelineOption, MTLResourceOptions, MTLStorageMode,
 };
+use super::formats::MTLPixelFormat;
 use super::objects::{
     MTLArchitecture, MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLBuffer, MTLCommandQueue,
     MTLCompileOptions, MTLComputePipelineDescriptor, MTLComputePipelineState,
@@ -23,7 +24,52 @@ use super::objects::{
     MTLRenderPipelineState, MTLSamplerDescriptor, MTLSamplerState, MTLSharedEvent, MTLTexture,
     MTLTextureDescriptor, MetalResult, finish_retained_err,
 };
-use super::types::MTLSize;
+use super::types::{
+    MTLResourceCPUCacheModeMask, MTLResourceCPUCacheModeShift, MTLResourceHazardTrackingModeMask,
+    MTLResourceHazardTrackingModeShift, MTLResourceStorageModeMask, MTLResourceStorageModeShift,
+    MTLSize,
+};
+
+/// Returns `true` when `options` carries only valid buffer resource option bits.
+///
+/// Rejects `MTLStorageMode::Memoryless` (valid only for render-target textures),
+/// unknown bit patterns, `StorageModeManaged` when `allow_managed` is `false`
+/// (Apple platforms other than macOS and Mac Catalyst), and `StorageModePrivate`
+/// when `allow_private` is `false` (`newBufferWithBytes:length:options:`).
+#[inline]
+pub(super) const fn valid_buffer_resource_options(
+    options: MTLResourceOptions,
+    allow_private: bool,
+    allow_managed: bool,
+) -> bool {
+    let bits = options.bits();
+    let known_mask = MTLResourceCPUCacheModeMask
+        | MTLResourceStorageModeMask
+        | MTLResourceHazardTrackingModeMask;
+    if (bits & !known_mask) != 0 {
+        return false;
+    }
+
+    let cpu_cache = (bits & MTLResourceCPUCacheModeMask) >> MTLResourceCPUCacheModeShift;
+    if cpu_cache != MTLCPUCacheMode::DefaultCache.0
+        && cpu_cache != MTLCPUCacheMode::WriteCombined.0
+    {
+        return false;
+    }
+
+    let storage = (bits & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift;
+    let storage_ok = storage == MTLStorageMode::Shared.0
+        || (allow_managed && storage == MTLStorageMode::Managed.0)
+        || (allow_private && storage == MTLStorageMode::Private.0);
+    if !storage_ok {
+        return false;
+    }
+
+    let hazard = (bits & MTLResourceHazardTrackingModeMask) >> MTLResourceHazardTrackingModeShift;
+    hazard == MTLHazardTrackingMode::Default.0
+        || hazard == MTLHazardTrackingMode::Untracked.0
+        || hazard == MTLHazardTrackingMode::Tracked.0
+}
 
 impl MTLArchitecture {
     /// Returns the retained GPU architecture name string (macOS 13+ / iOS 16+).
@@ -242,13 +288,28 @@ impl MTLDevice {
     }
 
     /// Allocates a new zero-initialized buffer of `length` bytes.
+    ///
+    /// Returns `None` if `length` is `0`, exceeds [`MTLDevice::max_buffer_length`],
+    /// or `options` specifies an invalid buffer storage/cache/hazard-tracking mode
+    /// (such as [`MTLResourceOptions::StorageModeMemoryless`]).
     #[inline]
     pub fn new_buffer_with_length(
         &self,
         length: NSUInteger,
         options: MTLResourceOptions,
     ) -> Option<Retained<MTLBuffer>> {
-        // SAFETY: `self` is a valid `MTLDevice`; returns `+1` or null.
+        if length == 0
+            || !valid_buffer_resource_options(
+                options,
+                true,
+                cfg!(any(target_os = "macos", target_abi = "macabi")),
+            )
+            || length > self.max_buffer_length()
+        {
+            return None;
+        }
+        // SAFETY: `self` is a valid `MTLDevice`; `length` and `options` were validated
+        // above; returns `+1` or null.
         let raw: *mut MTLBuffer =
             unsafe { msg_send![self.as_objc_ptr(), newBufferWithLength: length, options: options] };
         // SAFETY: `raw` is `+1` retained per the `new` method family.
@@ -256,6 +317,11 @@ impl MTLDevice {
     }
 
     /// Allocates a new buffer initialized by copying `length` bytes from `bytes`.
+    ///
+    /// Returns `None` if `bytes` is null, `length` is `0`, exceeds
+    /// [`MTLDevice::max_buffer_length`], or `options` specifies a non-CPU-accessible
+    /// or invalid resource option (such as [`MTLResourceOptions::StorageModePrivate`]
+    /// or [`MTLResourceOptions::StorageModeMemoryless`]).
     ///
     /// # Safety
     ///
@@ -267,7 +333,19 @@ impl MTLDevice {
         length: NSUInteger,
         options: MTLResourceOptions,
     ) -> Option<Retained<MTLBuffer>> {
-        // SAFETY: `self` is valid; caller guarantees `bytes` is readable for `length` bytes.
+        if bytes.is_null()
+            || length == 0
+            || !valid_buffer_resource_options(
+                options,
+                false,
+                cfg!(any(target_os = "macos", target_abi = "macabi")),
+            )
+            || length > self.max_buffer_length()
+        {
+            return None;
+        }
+        // SAFETY: `self` is valid; `bytes`, `length`, and `options` were validated above,
+        // and caller guarantees `bytes` is readable for `length` bytes.
         let raw: *mut MTLBuffer = unsafe {
             msg_send![
                 self.as_objc_ptr(),
@@ -281,12 +359,26 @@ impl MTLDevice {
     }
 
     /// Creates a new texture matching `descriptor`.
+    ///
+    /// Returns `None` without calling Metal if `descriptor`'s pixel format is
+    /// [`MTLPixelFormat::Invalid`].
+    ///
+    /// # Safety
+    ///
+    /// `descriptor`'s pixel format, texture type, dimensions, mipmap level count,
+    /// sample count, array length, storage mode, resource options, and usage must
+    /// form a valid combination supported by `self`; otherwise Metal aborts inside
+    /// `-[MTLTextureDescriptor validateWithDevice:]`.
     #[inline]
-    pub fn new_texture_with_descriptor(
+    pub unsafe fn new_texture_with_descriptor(
         &self,
         descriptor: &MTLTextureDescriptor,
     ) -> Option<Retained<MTLTexture>> {
-        // SAFETY: `self` and `descriptor` are valid; returns `+1` or null.
+        if descriptor.pixel_format() == MTLPixelFormat::Invalid {
+            return None;
+        }
+        // SAFETY: `self` and `descriptor` are valid, and caller guarantees `descriptor`
+        // satisfies Metal's per-device validation rules; returns `+1` or null.
         let raw: *mut MTLTexture =
             unsafe { msg_send![self.as_objc_ptr(), newTextureWithDescriptor: descriptor.as_ptr()] };
         // SAFETY: `raw` is `+1` retained per the `new` method family.
@@ -295,10 +387,13 @@ impl MTLDevice {
 
     /// Creates a texture backed by a raw `IOSurfaceRef` without copying.
     ///
+    /// Returns `None` without calling Metal if `descriptor`'s pixel format is
+    /// [`MTLPixelFormat::Invalid`].
+    ///
     /// # Safety
     ///
-    /// `iosurface` must be a valid, non-null `IOSurfaceRef` compatible with
-    /// `descriptor` and `plane`.
+    /// `descriptor` must be valid for `self`, and `iosurface` must be a valid,
+    /// non-null `IOSurfaceRef` compatible with `descriptor` and `plane`.
     #[inline]
     pub unsafe fn new_texture_with_iosurface_raw(
         &self,
@@ -306,7 +401,11 @@ impl MTLDevice {
         iosurface: *mut c_void,
         plane: NSUInteger,
     ) -> Option<Retained<MTLTexture>> {
-        // SAFETY: `self` and `descriptor` are valid; caller guarantees `iosurface` validity.
+        if descriptor.pixel_format() == MTLPixelFormat::Invalid {
+            return None;
+        }
+        // SAFETY: `self` and `descriptor` are valid; caller guarantees `descriptor`
+        // and `iosurface` validity.
         let raw: *mut MTLTexture = unsafe {
             msg_send![
                 self.as_objc_ptr(),
@@ -534,3 +633,7 @@ impl MTLDevice {
         unsafe { Retained::from_retained(raw) }
     }
 }
+
+#[cfg(test)]
+#[path = "device_tests.rs"]
+mod tests;

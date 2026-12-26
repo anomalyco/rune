@@ -711,7 +711,9 @@ fn device_texture(
     d.set_usage(usage);
     let is_shared = crate::shared_texture::use_shared_texture(shared.shared_textures(), desc);
     d.set_storage_mode(if is_shared { MTLStorageMode::Shared } else { MTLStorageMode::Private });
-    let raw = shared.device.new_texture_with_descriptor(&d)?;
+    // SAFETY: `d` is populated above with validated format, texture type, dimensions,
+    // mip/sample counts, usage, and storage mode for `shared.device`.
+    let raw = unsafe { shared.device.new_texture_with_descriptor(&d) }?;
     #[cfg(debug_assertions)]
     if let Some(label) = desc.label { raw.set_label(Some(&NSString::from_str(label))); }
     Some((raw, is_shared))
