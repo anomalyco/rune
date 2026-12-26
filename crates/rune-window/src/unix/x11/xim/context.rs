@@ -2,7 +2,7 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::{CStr, c_char, c_int, c_short, c_void};
+use std::ffi::{c_char, c_int, c_short, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::mpsc::Sender;
@@ -45,6 +45,120 @@ unsafe extern "C" fn preedit_done_cb(_ic: XIC, client_data: XPointer, _call_data
     0
 }
 
+/// Decodes up to `max_chars` UTF-8 characters from a raw XIM multibyte string pointer, stopping
+/// early at the first NUL byte (`0x00`) and never reading past the `max_chars`-th character or
+/// past a NUL terminator.
+///
+/// Follows the WHATWG / Rust `String::from_utf8_lossy` maximal-subpart replacement rule for
+/// ill-formed UTF-8 sequences.
+///
+/// # Safety
+///
+/// When `max_chars > 0` and `ptr` is non-null, `ptr` must be valid for reads up to the earlier of
+/// the first NUL byte or the end of `max_chars` UTF-8 characters (at most
+/// `usize::from(max_chars) * 4` bytes).
+unsafe fn decode_xim_multibyte(ptr: *const c_char, max_chars: u16) -> Vec<char> {
+    let limit = usize::from(max_chars);
+    if ptr.is_null() || limit == 0 {
+        return Vec::new();
+    }
+    let base = ptr.cast::<u8>();
+    let mut out = Vec::with_capacity(limit.min(64));
+    let mut offset = 0usize;
+
+    while out.len() < limit {
+        // SAFETY: Caller guarantees reads are valid up to the first NUL byte or `limit` chars.
+        let b0 = unsafe { *base.add(offset) };
+        if b0 == 0 {
+            break;
+        }
+        if b0 < 0x80 {
+            out.push(char::from(b0));
+            offset += 1;
+            continue;
+        }
+        match b0 {
+            0xC2..=0xDF => {
+                // SAFETY: `b0` is a 2-byte UTF-8 lead byte and `out.len() < limit`.
+                let b1 = unsafe { *base.add(offset + 1) };
+                if (b1 & 0xC0) == 0x80 {
+                    let cp = (u32::from(b0 & 0x1F) << 6) | u32::from(b1 & 0x3F);
+                    out.push(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER));
+                    offset += 2;
+                } else {
+                    out.push(char::REPLACEMENT_CHARACTER);
+                    offset += 1;
+                }
+            }
+            0xE0..=0xEF => {
+                // SAFETY: `b0` is a 3-byte UTF-8 lead byte and `out.len() < limit`.
+                let b1 = unsafe { *base.add(offset + 1) };
+                let valid_b1 = match b0 {
+                    0xE0 => (0xA0..=0xBF).contains(&b1),
+                    0xED => (0x80..=0x9F).contains(&b1),
+                    _ => (b1 & 0xC0) == 0x80,
+                };
+                if !valid_b1 {
+                    out.push(char::REPLACEMENT_CHARACTER);
+                    offset += 1;
+                    continue;
+                }
+                // SAFETY: `b0, b1` form a valid 3-byte UTF-8 prefix and `out.len() < limit`.
+                let b2 = unsafe { *base.add(offset + 2) };
+                if (b2 & 0xC0) == 0x80 {
+                    let cp = (u32::from(b0 & 0x0F) << 12)
+                        | (u32::from(b1 & 0x3F) << 6)
+                        | u32::from(b2 & 0x3F);
+                    out.push(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER));
+                    offset += 3;
+                } else {
+                    out.push(char::REPLACEMENT_CHARACTER);
+                    offset += 2;
+                }
+            }
+            0xF0..=0xF4 => {
+                // SAFETY: `b0` is a 4-byte UTF-8 lead byte and `out.len() < limit`.
+                let b1 = unsafe { *base.add(offset + 1) };
+                let valid_b1 = match b0 {
+                    0xF0 => (0x90..=0xBF).contains(&b1),
+                    0xF4 => (0x80..=0x8F).contains(&b1),
+                    _ => (b1 & 0xC0) == 0x80,
+                };
+                if !valid_b1 {
+                    out.push(char::REPLACEMENT_CHARACTER);
+                    offset += 1;
+                    continue;
+                }
+                // SAFETY: `b0, b1` form a valid 4-byte UTF-8 prefix and `out.len() < limit`.
+                let b2 = unsafe { *base.add(offset + 2) };
+                if (b2 & 0xC0) != 0x80 {
+                    out.push(char::REPLACEMENT_CHARACTER);
+                    offset += 2;
+                    continue;
+                }
+                // SAFETY: `b0, b1, b2` form a valid 4-byte UTF-8 prefix and `out.len() < limit`.
+                let b3 = unsafe { *base.add(offset + 3) };
+                if (b3 & 0xC0) == 0x80 {
+                    let cp = (u32::from(b0 & 0x07) << 18)
+                        | (u32::from(b1 & 0x3F) << 12)
+                        | (u32::from(b2 & 0x3F) << 6)
+                        | u32::from(b3 & 0x3F);
+                    out.push(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER));
+                    offset += 4;
+                } else {
+                    out.push(char::REPLACEMENT_CHARACTER);
+                    offset += 3;
+                }
+            }
+            _ => {
+                out.push(char::REPLACEMENT_CHARACTER);
+                offset += 1;
+            }
+        }
+    }
+    out
+}
+
 unsafe extern "C" fn preedit_draw_cb(_ic: XIC, client_data: XPointer, call_data: XPointer) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
         if client_data.is_null() || call_data.is_null() {
@@ -64,10 +178,10 @@ unsafe extern "C" fn preedit_draw_cb(_ic: XIC, client_data: XPointer, call_data:
         let inserted: Vec<char> = if !draw.text.is_null() {
             // SAFETY: `draw.text` is non-null and points to an `XIMText`.
             let text = unsafe { &*draw.text };
-            if !text.string.is_null() && text.encoding_is_wchar == 0 {
-                // SAFETY: `text.string` is a NUL-terminated multibyte/UTF-8 string from Xlib.
-                let cstr = unsafe { CStr::from_ptr(text.string) };
-                cstr.to_string_lossy().chars().collect()
+            if text.length > 0 && !text.string.is_null() && text.encoding_is_wchar == 0 {
+                // SAFETY: `text.string` is a multibyte/UTF-8 string from Xlib holding up to
+                // `text.length` characters (or terminating earlier at NUL).
+                unsafe { decode_xim_multibyte(text.string, text.length) }
             } else {
                 Vec::new()
             }
@@ -288,3 +402,7 @@ impl ImeContext {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "context_tests.rs"]
+mod tests;
