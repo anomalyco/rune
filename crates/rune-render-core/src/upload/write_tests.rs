@@ -794,3 +794,65 @@ fn shadow_span_coalescing_respects_max_gap_and_wide_skipped() {
     assert!(same(&held_split, &next_2));
     assert_eq!(spans_split, vec![left..left + 1, right_2..right_2 + 1]);
 }
+
+#[test]
+fn write_patched_slots_skips_out_of_bounds_and_overflow_slots() {
+    use crate::upload::block_hash::write_patched_slots_with;
+
+    let a = patched_rect(0.0, 0.0, 20.0, 20.0, 1.0);
+    let b = patched_rect(30.0, 0.0, 20.0, 20.0, 1.0);
+    let mut scratch = Vec::new();
+    let mut writes = 0usize;
+
+    // `held` empty while `instances` is non-empty: must skip instead of panicking on `&held[0..1]`.
+    let diff = write_patched_slots_with(&mut [], &mut scratch, &[a], &[0], true, Some(&[]), |_, _| {
+        writes += 1;
+    });
+    assert_eq!(writes, 0);
+    assert_eq!(diff.uploaded_spans, 0);
+    assert_eq!(diff.uploaded_instances, 0);
+    assert_eq!(diff.first_changed, None);
+
+    // `held` shorter than `instances` for both single and coalesced spans, plus `u32::MAX` slots.
+    let mut short_held = vec![a];
+    let diff = write_patched_slots_with(
+        &mut short_held,
+        &mut scratch,
+        &[a, b],
+        &[1, u32::MAX - 1, u32::MAX],
+        true,
+        Some(&[]),
+        |_, _| writes += 1,
+    );
+    assert_eq!(writes, 0);
+    assert_eq!(diff.uploaded_spans, 0);
+    assert_eq!(diff.first_changed, None);
+
+    let diff = write_patched_slots_with(
+        &mut short_held,
+        &mut scratch,
+        &[a, b],
+        &[0, 1],
+        true,
+        Some(&[]),
+        |_, _| writes += 1,
+    );
+    assert_eq!(writes, 0);
+    assert_eq!(diff.uploaded_spans, 0);
+
+    // Valid in-bounds patched slot still uploads and updates `held`.
+    let diff = write_patched_slots_with(
+        &mut short_held,
+        &mut scratch,
+        &[b, a],
+        &[0],
+        true,
+        Some(&[]),
+        |_, _| writes += 1,
+    );
+    assert_eq!(writes, 1);
+    assert_eq!(diff.uploaded_spans, 1);
+    assert_eq!(diff.uploaded_instances, 1);
+    assert_eq!(diff.first_changed, Some(0));
+    assert!(same(&short_held, &[b]));
+}

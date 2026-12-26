@@ -373,7 +373,13 @@ pub(super) fn check_release_range_guard(
     if len == 0 {
         return (true, 0);
     }
-    let pts = [start, start + len / 2, start + len - 1];
+    let Some(end) = start.checked_add(len) else {
+        return (false, 0);
+    };
+    if end > instances.len().min(held.len()) {
+        return (false, 0);
+    }
+    let pts = [start, start + len / 2, end - 1];
     let mut compared = 0u64;
     for (k, &idx) in pts.iter().enumerate() {
         if pts[..k].contains(&idx) {
@@ -395,6 +401,12 @@ pub fn check_release_boundary_guard(
     held: &[Instance],
     prefix_len: usize,
 ) -> (bool, u64) {
+    if prefix_len == 0 {
+        return (true, 0);
+    }
+    if prefix_len > instances.len().min(held.len()) {
+        return (false, 0);
+    }
     check_release_range_guard(instances, held, 0, prefix_len)
 }
 
