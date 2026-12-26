@@ -12,9 +12,10 @@ use crate::CliError;
 use crate::config::ResolvedDevConfig;
 use crate::dev::fingerprint::{clear_manifest_fingerprints, is_manifest_change};
 use crate::dev::mirror::{
-    PendingScan, ProjectLayout, atomic_write, default_target_dir_for, discover_layout, join_posix,
-    mirror_dir_for, resolve_package_crate_key_map, scan_layout_changes,
-    sync_generated_lockfile_map, sync_mirror_map, touch_bin_entries_map,
+    PendingScan, ProjectLayout, atomic_write, default_target_dir_for, discover_layout,
+    mirror_dir_for, prepare_mirror_write_path, resolve_mirror_dir_no_symlink,
+    resolve_package_crate_key_map, scan_layout_changes, sync_generated_lockfile_map,
+    sync_mirror_map, touch_bin_entries_map,
 };
 use crate::dev::proc::ChildGuard;
 use crate::dev::state::DevStateHandoff;
@@ -581,7 +582,7 @@ fn run_hot_with_reloader_dyn(
         }
         first_run = false;
 
-        let mirror_dir = mirror_dir_for(&cfg.meta.manifest_path);
+        let mirror_dir = mirror_dir_for(&cfg.meta.manifest_path)?;
         let target_dir = cfg
             .target_dir
             .clone()
@@ -615,7 +616,7 @@ fn run_hot_with_reloader_dyn(
             cfg.bin.as_deref(),
         )?;
 
-        let dx_cwd = join_posix(&mirror_dir, &layout.crate_key);
+        let dx_cwd = resolve_mirror_dir_no_symlink(&mirror_dir, &layout.crate_key)?;
         let stdin_is_tty = std::io::stdin().is_terminal();
         let stdout_is_tty = std::io::stdout().is_terminal();
         let interactive = resolve_interactive(cfg.interactive, stdin_is_tty, stdout_is_tty);
@@ -695,7 +696,7 @@ fn run_hot_with_reloader_dyn(
                 ChangeDecision::Patch { files } => {
                     for key in &files {
                         if let Some(bytes) = snapshots.current().get(key) {
-                            let dest = join_posix(&mirror_dir, key);
+                            let dest = prepare_mirror_write_path(&mirror_dir, key)?;
                             atomic_write(&dest, bytes)?;
                         }
                     }
