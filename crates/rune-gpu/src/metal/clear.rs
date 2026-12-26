@@ -71,12 +71,15 @@ pub(super) fn clear_subresource_aspect(
         });
         color.set_store_action(MTLStoreAction::Store);
     }
-    let Some(pass) = shared.clear_encoder(cb, &d) else {
+    // SAFETY: Caller passes an uncommitted `cb` with no active encoder, and `d` targets valid
+    // subresource `(mip, layer)` of a `RenderTarget` texture on `shared`'s device.
+    let Some(pass) = (unsafe { shared.clear_encoder(cb, &d) }) else {
         return false;
     };
     #[cfg(debug_assertions)]
     pass.set_label(Some(&NSString::from_str("rune metal clear")));
-    pass.end_encoding();
+    // SAFETY: `pass` was just created above and is ended exactly once here.
+    unsafe { pass.end_encoding() };
     true
 }
 

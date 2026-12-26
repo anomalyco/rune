@@ -305,7 +305,8 @@ impl MetalPass {
     fn invalidate(&mut self) {
         if let Some(raw) = self.raw.take() {
             let _active = query::disable_active_occlusion(&raw, self.occlusion.as_deref_mut());
-            raw.end_encoding();
+            // SAFETY: `self.raw.take()` ensures this active encoder is ended at most once.
+            unsafe { raw.end_encoding() };
         }
         self.pipeline = None;
         self.index = None;
@@ -467,9 +468,10 @@ fn apply(
 impl Drop for MetalPass {
     fn drop(&mut self) {
         let had_raw = self.raw.is_some();
-        let unclosed = self.raw.as_deref().and_then(|raw| {
-            let active = query::disable_active_occlusion(raw, self.occlusion.as_deref_mut());
-            raw.end_encoding();
+        let unclosed = self.raw.take().and_then(|raw| {
+            let active = query::disable_active_occlusion(&raw, self.occlusion.as_deref_mut());
+            // SAFETY: `self.raw.take()` ensures this active encoder is ended at most once.
+            unsafe { raw.end_encoding() };
             active
         });
         let shared = {

@@ -250,7 +250,9 @@ impl MetalComputePass {
             return Self::new(rec, None, Keep::default());
         }
         let Some((raw, keep)) = open_pass_encoder(&rec, &shared, keep, label, "compute", false, |cb| {
-            shared.compute_encoder(cb, &d)
+            // SAFETY: `open_pass_encoder` yields an uncommitted `cb` with no active encoder, and
+            // `d` was validated by `attach_compute_timestamps_direct`.
+            unsafe { shared.compute_encoder(cb, &d) }
         }) else {
             return Self::new(rec, None, Keep::default());
         };
@@ -411,7 +413,10 @@ impl MetalComputePass {
 
 impl Drop for MetalComputePass {
     fn drop(&mut self) {
-        if let Some(raw) = &self.raw { raw.end_encoding(); }
+        if let Some(raw) = self.raw.take() {
+            // SAFETY: `self.raw` is owned exclusively by this pass and ended once in `Drop`.
+            unsafe { raw.end_encoding() };
+        }
         recycle_pass_keep(&self.rec, &mut self.keep);
     }
 }

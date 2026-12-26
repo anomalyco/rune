@@ -275,14 +275,87 @@ fn metal_abi_and_descriptors() {
     let _vtx = MTLVertexDescriptor::new();
 }
 
+#[cfg(feature = "metal")]
+#[test]
+fn metal_command_lifecycle_safety_signatures() {
+    use rune_objc::metal::{
+        MTLBlitCommandEncoder, MTLBlitPassDescriptor, MTLCommandBuffer, MTLCommandBufferStatus,
+        MTLCommandEncoder, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLDrawable,
+        MTLEvent, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    };
+
+    // Each call sits in its own `unsafe` block under `#[deny(unused_unsafe)]`, so
+    // reverting any lifecycle method back to safe `pub fn` fails compilation.
+    #[deny(unused_unsafe)]
+    #[allow(
+        dead_code,
+        clippy::too_many_arguments,
+        clippy::undocumented_unsafe_blocks
+    )]
+    fn assert_lifecycle_methods_are_unsafe(
+        cb: &MTLCommandBuffer,
+        enc: &MTLCommandEncoder,
+        blit: &MTLBlitCommandEncoder,
+        compute: &MTLComputeCommandEncoder,
+        render: &MTLRenderCommandEncoder,
+        render_desc: &MTLRenderPassDescriptor,
+        compute_desc: &MTLComputePassDescriptor,
+        blit_desc: &MTLBlitPassDescriptor,
+        event: &MTLEvent,
+        drawable: &MTLDrawable,
+    ) {
+        let _ = unsafe { cb.render_command_encoder(render_desc) };
+        let _ = unsafe { cb.compute_command_encoder() };
+        let _ = unsafe { cb.compute_command_encoder_with_descriptor(compute_desc) };
+        let _ = unsafe { cb.blit_command_encoder() };
+        let _ = unsafe { cb.blit_command_encoder_with_descriptor(blit_desc) };
+        unsafe { cb.encode_wait_for_event(event, 0) };
+        unsafe { cb.encode_signal_event(event, 0) };
+        unsafe { cb.present_drawable(drawable) };
+        unsafe { cb.commit() };
+        unsafe { cb.wait_until_scheduled() };
+        unsafe { cb.wait_until_completed() };
+        unsafe { enc.end_encoding() };
+        unsafe { blit.end_encoding() };
+        unsafe { compute.end_encoding() };
+        unsafe { render.end_encoding() };
+    }
+
+    // Read-only inspection methods remain safe.
+    let _: fn(&MTLCommandBuffer) -> MTLCommandBufferStatus = MTLCommandBuffer::status;
+    let _: fn(&MTLCommandBuffer) -> Option<rune_objc::Retained<rune_objc::AnyObject>> =
+        MTLCommandBuffer::error;
+    let _ = assert_lifecycle_methods_are_unsafe;
+}
+
 #[cfg(all(feature = "metal", feature = "core-graphics"))]
 #[test]
 fn metal_device_enumeration() {
-    use rune_objc::metal::{copy_all_devices, create_system_default_device};
+    use rune_objc::metal::{
+        MTLCommandBufferStatus, copy_all_devices, create_system_default_device,
+    };
 
     let all = copy_all_devices();
     if let Some(dev) = create_system_default_device() {
         assert!(!dev.name().to_string_utf8().is_empty());
         assert!(all.len() >= 1);
+
+        if let Some(queue) = dev.new_command_queue()
+            && let Some(cb) = queue.command_buffer()
+        {
+            assert_eq!(cb.status(), MTLCommandBufferStatus::NotEnqueued);
+            assert!(cb.error().is_none());
+            // SAFETY: `cb` is freshly created, uncommitted, and has no active encoder.
+            if let Some(blit) = unsafe { cb.blit_command_encoder() } {
+                // SAFETY: `blit` is active and ended once before committing `cb`.
+                unsafe { blit.end_encoding() };
+            }
+            // SAFETY: `cb` is uncommitted and has no active encoders.
+            unsafe { cb.commit() };
+            // SAFETY: `cb` was committed above.
+            unsafe { cb.wait_until_completed() };
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
+            assert!(cb.error().is_none());
+        }
     }
 }

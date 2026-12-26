@@ -285,7 +285,9 @@ impl MetalPass {
             desc.label,
             "render",
             drawable,
-            |cb| shared.render_encoder(cb, d.raw()),
+            // SAFETY: `open_pass_encoder` yields an uncommitted `cb` with no active encoder, and
+            // `d` was built from validated render-pass attachments above.
+            |cb| unsafe { shared.render_encoder(cb, d.raw()) },
         ) else {
             return Self::invalid(rec);
         };
