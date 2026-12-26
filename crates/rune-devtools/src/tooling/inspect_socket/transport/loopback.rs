@@ -19,10 +19,13 @@
 //! - TCP endpoints accept only strict literal loopback IP addresses (`127.0.0.1` or `[::1]`):
 //!   zero DNS resolution, rejecting `0.0.0.0`, `::`, LAN/WAN IPs, and hostnames.
 //! - Abstract Unix sockets validate length (`<= 106` bytes) and character set (ASCII
-//!   alphanumeric plus `._:-`), matching `adb forward tcp:<host> localabstract:<name>`.
+//!   alphanumeric plus `._:-`), matching `adb forward tcp:<host> localabstract:<name>`, and
+//!   authenticate peer UIDs via `SO_PEERCRED` (`cred.uid == geteuid()` on Linux; same-UID plus
+//!   `AID_ROOT` / `AID_SHELL` on Android for `adb forward`, rejecting all other app UIDs).
 //! - Reuses `transport::native::serve_client` for identical newline-delimited JSON-RPC 2.0
-//!   framing, `MAX_REQUEST_BYTES` (1 MiB) cap, `MAX_CLIENTS`, and per-client/global in-flight
-//!   budgets.
+//!   framing, `MAX_REQUEST_BYTES` (1 MiB) cap, `MAX_CLIENTS`, per-client/global in-flight
+//!   budgets, and immediate disconnect on lines not starting with `{` (such as HTTP requests) or
+//!   invalid UTF-8.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -404,6 +407,7 @@ impl LoopbackEndpoint {
                     req_tx,
                     wake,
                     global_inflight,
+                    crate::tooling::inspect_socket::transport::unix::PeerUidAuth::for_abstract_unix(),
                 );
             })
             .map_err(|err| format!("failed to spawn abstract inspect accept thread: {err}"))?;

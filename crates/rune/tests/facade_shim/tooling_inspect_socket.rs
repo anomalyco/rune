@@ -9,6 +9,8 @@ mod background_tests;
 mod hardening_tests;
 #[path = "../../src/tooling/inspect_socket/tests.rs"]
 mod tests;
+#[path = "../../src/tooling/inspect_socket/transport_security_tests.rs"]
+mod transport_security_tests;
 #[path = "../../src/tooling/inspect_socket/v2_tests.rs"]
 mod v2_tests;
 #[cfg(all(
