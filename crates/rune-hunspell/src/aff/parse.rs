@@ -2,6 +2,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::str::SplitAsciiWhitespace;
@@ -25,6 +26,7 @@ use super::RepRule;
 use super::RepTable;
 use super::SpecialFlags;
 use super::parse_ignore_chars;
+use super::parse_try_chars;
 use super::push_default_breaks;
 use super::strip_affix_ignores;
 use crate::condition::ConditionPool;
@@ -37,6 +39,8 @@ use crate::error::MAX_COMPOUND_RULE_ATOMS;
 use crate::error::MAX_COMPOUND_RULES;
 use crate::error::MAX_CONV_RULES;
 use crate::error::MAX_MAP_GROUPS;
+use crate::error::MAX_MAP_ITEMS;
+use crate::error::MAX_MAP_ITEMS_PER_GROUP;
 use crate::error::MAX_REP_RULES;
 use crate::flags::EMPTY_FLAG_SET;
 use crate::flags::Flag;
@@ -104,6 +108,7 @@ struct AffBuilder {
     oconv: Vec<ConvRule>,
     rep: Vec<RepRule>,
     map_groups: Vec<Box<[Box<str>]>>,
+    map_items: usize,
     strings: String,
     conditions: ConditionPool,
     prefixes: Vec<AffixRule>,
@@ -137,6 +142,7 @@ impl AffBuilder {
             oconv: Vec::new(),
             rep: Vec::new(),
             map_groups: Vec::new(),
+            map_items: 0,
             strings: String::new(),
             conditions: ConditionPool::new(),
             prefixes: Vec::new(),
@@ -355,9 +361,12 @@ fn try_consume_block(
                     let raw = parts.next().ok_or(HunspellError::InvalidDirective { line })?;
                     let group = parse_map_group(raw, line)?;
                     if group.len() >= 2 {
-                        if b.map_groups.len() >= MAX_MAP_GROUPS {
+                        if b.map_groups.len() >= MAX_MAP_GROUPS
+                            || b.map_items.saturating_add(group.len()) > MAX_MAP_ITEMS
+                        {
                             return Err(HunspellError::LimitExceeded);
                         }
+                        b.map_items += group.len();
                         b.map_groups.push(group);
                     }
                 }
@@ -437,16 +446,13 @@ fn parse_directive(
     match kw {
         "SET" | "FLAG" => {}
         "TRY" => {
-            b.try_chars.clear();
             if let Some(raw) = parts.next() {
-                for ch in raw.chars() {
-                    if !b.try_chars.contains(ch) {
-                        b.try_chars.push(ch);
-                    }
-                }
+                parse_try_chars(raw, &mut b.try_chars)?;
+            } else {
+                b.try_chars.clear();
             }
         }
-        "IGNORE" => b.ignore_chars = parse_ignore_chars(parts.next().unwrap_or("")),
+        "IGNORE" => b.ignore_chars = parse_ignore_chars(parts.next().unwrap_or(""))?,
         "KEY" => b.key_layout = Box::from(parts.next().unwrap_or("")),
         "WORDCHARS" => b.wordchars = Box::from(parts.next().unwrap_or("")),
         "NOSUGGEST" => b.special.nosuggest = Some(b.single_flag(parts.next(), line)?),
@@ -628,31 +634,27 @@ fn replace_underscore(s: &str) -> Box<str> {
 
 fn parse_map_group(raw: &str, line: usize) -> Result<Box<[Box<str>]>, HunspellError> {
     let mut items: Vec<Box<str>> = Vec::new();
-    let mut chars = raw.chars();
-    let mut buf = String::new();
-    while let Some(ch) = chars.next() {
-        if ch == '(' {
-            buf.clear();
-            let mut closed = false;
-            for inner in chars.by_ref() {
-                if inner == ')' {
-                    closed = true;
-                    break;
-                }
-                buf.push(inner);
-            }
-            if !closed {
-                return Err(HunspellError::InvalidMap { line });
-            }
-            if !buf.is_empty() && !items.iter().any(|it| &**it == buf.as_str()) {
-                items.push(Box::from(buf.as_str()));
-            }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut rest = raw;
+    while let Some(ch) = rest.chars().next() {
+        let (entry, next_rest) = if ch == '(' {
+            let after_open = &rest[1..];
+            let (inner, after_close) = after_open
+                .split_once(')')
+                .ok_or(HunspellError::InvalidMap { line })?;
+            (inner, after_close)
         } else {
-            let mut enc = [0u8; 4];
-            let s = ch.encode_utf8(&mut enc);
-            if !items.iter().any(|it| &**it == s) {
-                items.push(Box::from(s));
+            rest.split_at(ch.len_utf8())
+        };
+        rest = next_rest;
+        if entry.is_empty() {
+            continue;
+        }
+        if seen.insert(entry) {
+            if items.len() >= MAX_MAP_ITEMS_PER_GROUP {
+                return Err(HunspellError::LimitExceeded);
             }
+            items.push(Box::from(entry));
         }
     }
     Ok(items.into_boxed_slice())
@@ -729,3 +731,7 @@ fn push_compound_rule(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "parse_tests.rs"]
+mod tests;

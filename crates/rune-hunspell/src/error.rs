@@ -14,6 +14,14 @@ pub(crate) const MAX_CONV_RULES: usize = 16_384;
 pub(crate) const MAX_REP_RULES: usize = 65_536;
 /// Maximum number of `MAP` equivalence groups.
 pub(crate) const MAX_MAP_GROUPS: usize = 4_096;
+/// Maximum number of distinct entries in a single `MAP` equivalence group.
+pub(crate) const MAX_MAP_ITEMS_PER_GROUP: usize = 256;
+/// Maximum total number of entries across all `MAP` equivalence groups.
+pub(crate) const MAX_MAP_ITEMS: usize = 65_536;
+/// Maximum number of distinct characters in a `TRY` directive.
+pub(crate) const MAX_TRY_CHARS: usize = 1_024;
+/// Maximum number of distinct characters in an `IGNORE` directive.
+pub(crate) const MAX_IGNORE_CHARS: usize = 256;
 /// Maximum number of `BREAK` rules.
 pub(crate) const MAX_BREAK_RULES: usize = 1_024;
 /// Maximum number of `COMPOUNDRULE` patterns.
