@@ -18,7 +18,7 @@ pub(super) mod context;
 use context::DynamicState;
 pub(super) use context::{MAX_COLOR_ATTACHMENTS, PassContext};
 use crate::query_check::OcclusionTracker;
-use super::binding::{BoundGroup, StageSlots, StoreCache, run_clean_check};
+use super::binding::{BoundGroup, PassDeviceInfo, StageSlots, StoreCache, run_clean_check};
 use super::compute::PassBindings;
 use super::encode::Rec;
 use super::layout::{Counts, GroupRaw};
@@ -146,6 +146,7 @@ impl PassBindState {
 
 pub(crate) struct MetalPass {
     rec: Arc<Mutex<Rec>>,
+    device: PassDeviceInfo,
     /// `None` when any attachment/query set was invalid or Metal returned `nil` for the encoder.
     pub(super) raw: Option<Obj<MTLRenderCommandEncoder>>,
     context: PassContext,
@@ -184,11 +185,13 @@ pub(super) fn note_vertex_slot_clobber(metal_slot: usize, vertex_clobbered: &mut
 
 impl MetalPass {
     fn invalid(rec: Arc<Mutex<Rec>>) -> Self {
-        Self::new(rec, None, PassContext::default(), [None; MAX_COLOR_ATTACHMENTS], Keep::default(), PassBindings::new(), None)
+        Self::new(rec, PassDeviceInfo::default(), None, PassContext::default(), [None; MAX_COLOR_ATTACHMENTS], Keep::default(), PassBindings::new(), None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
         rec: Arc<Mutex<Rec>>,
+        device: PassDeviceInfo,
         raw: Option<Obj<MTLRenderCommandEncoder>>,
         context: PassContext,
         compact_xr: CompactColorTargets,
@@ -197,7 +200,7 @@ impl MetalPass {
         occlusion: Option<Box<OcclusionTracker>>,
     ) -> Self {
         MetalPass {
-            rec, raw, context, compact_xr, keep, pipeline: None, pipeline_invalid: false,
+            rec, device, raw, context, compact_xr, keep, pipeline: None, pipeline_invalid: false,
             raster: RasterState::default(), dynamic: DynamicState::default(), bindings,
             index: None, index_invalid: false, vertex: Default::default(), vertex_mask: 0, vertex_invalid: 0,
             bind_state: PassBindState::default(), graphics_clean: false, occlusion,
@@ -369,9 +372,16 @@ impl MetalPass {
         let (Some(enc), Some(pipeline)) = (&self.raw, &self.pipeline) else { return false };
         let layout = &pipeline.layout;
         let rec = &self.rec;
+        let device = self.device;
         self.bindings.flush(
             layout, &mut self.keep, &mut self.bind_state,
-            |bound, store_cache, bases, keep, state| apply(rec, enc, bound, store_cache, bases, keep, state),
+            |msg| {
+                rec.lock().shared_arc().report(
+                    crate::types::ErrorFilter::Validation,
+                    format!("render pass: {msg}"),
+                );
+            },
+            |bound, store_cache, bases, keep, state| apply(rec, device, enc, bound, store_cache, bases, keep, state),
             |groups, scratch, keep, state| pipeline.sized.iter().enumerate().all(|(s, sized)| {
                 sized.is_empty() || layout.stages[s].sizes_buffer.is_none_or(|slot| {
                     state.slots[s].invalidate_buffer(usize::from(slot));
@@ -396,8 +406,10 @@ fn try_reset_depth_stencil(rec: &Mutex<Rec>, enc: &Obj<MTLRenderCommandEncoder>)
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply(
     rec: &Mutex<Rec>,
+    device: PassDeviceInfo,
     raw: &Obj<MTLRenderCommandEncoder>,
     bound: &mut BoundGroup,
     store_cache: &mut StoreCache,
@@ -408,6 +420,19 @@ fn apply(
     if !bound.ensure_buffers(0..2, store_cache) { return false }
     let Some(group) = bound.group.as_deref() else { return false };
     let offsets = bound.offsets.as_slice();
+    if offsets.len() != group.dynamic_count || !group.dynamic_bindings.is_empty() {
+        if let Err(msg) = crate::bind_check::validate_dynamic_offsets(
+            "render pass",
+            group.dynamic_count,
+            group.dynamic_bindings.as_slice(),
+            offsets,
+            device.min_uniform_align,
+            device.min_storage_align,
+        ) {
+            rec.lock().shared_arc().report(crate::types::ErrorFilter::Validation, msg);
+            return false;
+        }
+    }
     let mut buffers = bound.resolved_buffers().iter();
     for (s, binds) in group.stages[..2].iter().enumerate() {
         let base = bases[s];
@@ -418,8 +443,31 @@ fn apply(
                 Some(i) => match offsets.get(i) { Some(&v) => u64::from(v), None => return false },
                 None => 0,
             };
-            let Some(offset) = b.offset.checked_add(dyn_off).and_then(|o| usize::try_from(o).ok()) else { return false };
-            let at = usize::from(base.buffers + b.slot);
+            let Some(offset) = crate::bind_check::checked_buffer_bind_offset(
+                b.offset,
+                dyn_off,
+                b.bound_size,
+                buffer.size,
+            ) else {
+                rec.lock().shared_arc().report(
+                    crate::types::ErrorFilter::Validation,
+                    format!(
+                        "render pass: buffer binding offset {} + dynamic offset {dyn_off} + size {} exceeds buffer length {}",
+                        b.offset, b.bound_size, buffer.size,
+                    ),
+                );
+                return false;
+            };
+            let Some(at) = crate::bind_check::checked_buffer_slot(base.buffers, b.slot) else {
+                rec.lock().shared_arc().report(
+                    crate::types::ErrorFilter::Validation,
+                    format!(
+                        "render pass: buffer slot {} + {} exceeds Metal limit ({})",
+                        base.buffers, b.slot, crate::bind_check::MAX_STAGE_BUFFERS,
+                    ),
+                );
+                return false;
+            };
             let addr = Retained::as_ptr(&buffer.raw).cast::<()>().addr();
             if stage_slots.bind_buffer(at, addr, offset) {
                 context::set_render_buffer(raw, s, &buffer.raw, offset, at, &mut state.vertex_clobbered);
@@ -428,11 +476,20 @@ fn apply(
                 keep.retain(buffer);
             }
         }
-        // SAFETY: slots come from the pipeline layout the shaders were compiled against, and the
+        // SAFETY: every `at` was checked against Metal's per-stage hardware table limits, and the
         // resources stay alive in the pass's keep list.
         unsafe {
             for (slot, texture) in &binds.textures {
-                let at = usize::from(base.textures + slot);
+                let Some(at) = crate::bind_check::checked_texture_slot(base.textures, *slot) else {
+                    rec.lock().shared_arc().report(
+                        crate::types::ErrorFilter::Validation,
+                        format!(
+                            "render pass: texture slot {} + {slot} exceeds Metal limit ({})",
+                            base.textures, crate::bind_check::MAX_STAGE_TEXTURES,
+                        ),
+                    );
+                    return false;
+                };
                 let addr = Retained::as_ptr(texture).cast::<()>().addr();
                 if stage_slots.bind_texture(at, addr) {
                     if s == 0 {
@@ -445,7 +502,16 @@ fn apply(
                 }
             }
             for (slot, sampler) in &binds.samplers {
-                let at = usize::from(base.samplers + slot);
+                let Some(at) = crate::bind_check::checked_sampler_slot(base.samplers, *slot) else {
+                    rec.lock().shared_arc().report(
+                        crate::types::ErrorFilter::Validation,
+                        format!(
+                            "render pass: sampler slot {} + {slot} exceeds Metal limit ({})",
+                            base.samplers, crate::bind_check::MAX_STAGE_SAMPLERS,
+                        ),
+                    );
+                    return false;
+                };
                 let addr = Retained::as_ptr(sampler).cast::<()>().addr();
                 if stage_slots.bind_sampler(at, addr) {
                     if s == 0 {
@@ -459,7 +525,6 @@ fn apply(
             }
         }
     }
-    let _ = (rec, keep);
     true
 }
 
@@ -551,7 +616,7 @@ impl MetalPass {
 
     pub(super) fn set_bind_group_raw(&mut self, index: u32, group: Option<&Arc<GroupRaw>>, offsets: &[crate::types::DynamicOffset]) {
         if self.raw.is_some()
-            && self.bindings.set_bind_group_raw(&self.rec, &mut self.keep, index, group, offsets)
+            && self.bindings.set_bind_group_raw(&self.rec, self.device, &mut self.keep, index, group, offsets)
         {
             self.graphics_clean = false;
         }
