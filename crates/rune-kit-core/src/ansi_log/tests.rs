@@ -881,3 +881,93 @@ fn osc8_links_levels_timestamps_paths_and_matching_lines() {
         ]
     );
 }
+
+#[test]
+fn osc8_rejects_whitespace_controls_and_invalid_schemes_while_keeping_valid_uris() {
+    let rejected = [
+        // Direct and mixed-case denylisted schemes
+        "javascript:alert(1)",
+        "JaVaScRiPt:alert(1)",
+        "data:text/html,x",
+        "vbscript:msgbox(1)",
+        // Leading ASCII space bypasses (issue #12250)
+        " javascript:alert(1)",
+        "   JaVaScRiPt:alert(1)",
+        " data:text/html,<svg onload=alert(1)>",
+        " data:text/html,x",
+        " vbscript:msgbox(1)",
+        // Leading Unicode whitespace
+        "\u{00a0}javascript:alert(1)",
+        "\u{2003}data:text/plain,x",
+        "\u{3000}vbscript:msgbox(1)",
+        "\u{00a0}https://example.com",
+        // C0, DEL, and C1 control characters
+        "\tjavascript:alert(1)",
+        "\x01javascript:alert(1)",
+        "\x7fjavascript:alert(1)",
+        "\u{0085}javascript:alert(1)",
+        "\u{009b}javascript:alert(1)",
+        "\thttps://example.com",
+        "\u{0085}https://example.com",
+        // Invisible/non-token scheme chars and embedded whitespace
+        "\u{feff}javascript:alert(1)",
+        "java\u{200b}script:alert(1)",
+        "java script:alert(1)",
+        "https://example.com/a b",
+        // Whitespace-only, scheme-less, invalid scheme, or empty body
+        "   ",
+        "//evil.example/path",
+        "/etc/passwd",
+        "relative/path",
+        ":alert(1)",
+        "1abc:foo",
+        "c:/Windows/System32",
+        "http:",
+        "javascript:",
+    ];
+
+    for uri in rejected {
+        for (term_name, term) in [("BEL", "\x07"), ("ST", "\x1b\\")] {
+            let mut log = AnsiLog::new();
+            log.push(&format!("\x1b]8;;{uri}{term}label\x1b]8;;{term}\n"));
+            log.finish();
+            let line = log.line(0).expect("line 0");
+            assert_eq!(line.text(), "label", "uri={uri:?} term={term_name}");
+            assert!(
+                line.links().is_empty(),
+                "expected rejected OSC 8 link for uri={uri:?} ({term_name}), got {:?}",
+                line.links()
+            );
+        }
+    }
+
+    // Rejected leading-space URI closes any previously open link without attaching the bad URI.
+    let closed = AnsiLog::parse(
+        "\x1b]8;;https://ok.example\x07ok\x1b]8;; javascript:alert(1)\x07nope\x1b]8;;\x07",
+    );
+    assert_eq!(
+        closed.line(0).expect("line 0").links(),
+        &[AnsiLink { start: 0, end: 2, uri: "https://ok.example".to_owned() }]
+    );
+
+    // Valid RFC 3986 URIs (including terminal file:// and editor deep links) continue to work.
+    let accepted = [
+        ("https://example.com/path?a=1&b=2#frag", "https://example.com/path?a=1&b=2#frag"),
+        ("http://example.com", "http://example.com"),
+        ("file:///repo/src/lib.rs", "file:///repo/src/lib.rs"),
+        ("mailto:user@example.com", "mailto:user@example.com"),
+        ("vscode://file/src/lib.rs:10:5", "vscode://file/src/lib.rs:10:5"),
+        ("custom+v1.0-rc:target", "custom+v1.0-rc:target"),
+        (" https://example.com/trimmed ", "https://example.com/trimmed"),
+    ];
+    for (raw, expected) in accepted {
+        for (term_name, term) in [("BEL", "\x07"), ("ST", "\x1b\\")] {
+            let log = AnsiLog::parse(&format!("\x1b]8;;{raw}{term}go\x1b]8;;{term}"));
+            assert_eq!(
+                log.line(0).expect("line 0").links(),
+                &[AnsiLink { start: 0, end: 2, uri: expected.to_owned() }],
+                "raw={raw:?} term={term_name}"
+            );
+        }
+    }
+}
