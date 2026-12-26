@@ -20,6 +20,9 @@ pub mod d3d11_interop;
 pub mod direct;
 #[cfg(target_os = "windows")]
 pub mod dx12;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "dx12/blob.rs"]
+mod dx12_blob;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use rune_win_com as win_com;
@@ -41,6 +44,13 @@ pub mod limits;
 pub mod memory;
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 pub mod metal;
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    not(all(target_vendor = "apple", feature = "metal-backend")),
+))]
+#[path = "metal/cache_temp.rs"]
+mod metal_cache_temp;
 pub mod mipmap;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod msl_version;

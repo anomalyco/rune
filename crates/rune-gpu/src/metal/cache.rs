@@ -26,6 +26,7 @@ use rune_objc::metal::{
 use rune_objc::{CFArray, NSString, Retained, autoreleasepool};
 use rune_core::sync::Mutex;
 
+use super::cache_temp::TempArchive;
 use super::{Obj, send_sync};
 
 /// Serialized bytes header: `[MAGIC | key(32) | raw_metalar]`.
@@ -78,8 +79,9 @@ fn unregister_epoch(cache_id: u64) {
 enum ArchiveBacking {
     /// Fresh in-memory archive with no backing file on disk.
     Memory,
-    /// Temporary file written from `RUNEMPC1` bytes; unlinked on `Drop`.
-    Temp(PathBuf),
+    /// Temporary archive in a private `0o700` directory written from `RUNEMPC1` bytes;
+    /// removed automatically on `Drop`.
+    Temp(TempArchive),
     /// Persisted `.metalar` opened directly from disk (`RUNEMPF1`); never unlinked on `Drop`.
     Persistent(PathBuf),
 }
@@ -88,7 +90,8 @@ impl ArchiveBacking {
     fn path(&self) -> Option<&Path> {
         match self {
             Self::Memory => None,
-            Self::Temp(path) | Self::Persistent(path) => Some(path.as_path()),
+            Self::Temp(temp) => Some(temp.path()),
+            Self::Persistent(path) => Some(path.as_path()),
         }
     }
 }
@@ -159,16 +162,6 @@ fn key(device: &MTLDevice) -> [u8; 32] {
     *rune_core::blake3::hash(format!("{}\n{os}", device.name()).as_bytes()).as_bytes()
 }
 
-/// A fresh temporary file path.
-fn temp() -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    std::env::temp_dir().join(format!(
-        "rune-pipeline-cache-{}-{}.metalar",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ))
-}
-
 fn url(path: &Path) -> Option<Retained<NSURL>> {
     Some(NSURL::file_url_with_path(&NSString::from_str(path.to_str()?)))
 }
@@ -197,22 +190,16 @@ fn load_from_path(device: &MTLDevice, path: &Path) -> Option<Obj<MTLBinaryArchiv
     device.new_binary_archive(&desc).ok()
 }
 
-/// An archive over `bytes`, through a temporary file; None if Metal refuses them.
-fn load_temp(device: &MTLDevice, bytes: &[u8]) -> Option<(Obj<MTLBinaryArchive>, PathBuf)> {
-    let path = temp();
+/// An archive over `bytes`, through a private temporary directory; None if Metal refuses them.
+fn load_temp(device: &MTLDevice, bytes: &[u8]) -> Option<(Obj<MTLBinaryArchive>, TempArchive)> {
+    let temp = TempArchive::new().ok()?;
     // No URL (a temporary folder that isn't UTF-8) would make Metal start an empty archive.
-    let url = url(&path)?;
-    std::fs::write(&path, bytes).ok()?;
+    let url = url(temp.path())?;
+    temp.write_bytes(bytes).ok()?;
     let desc = MTLBinaryArchiveDescriptor::new();
     // SAFETY: `url` is a valid non-null file `NSURL`.
     unsafe { desc.set_url(url.as_objc_ptr()) };
-    match device.new_binary_archive(&desc) {
-        Ok(archive) => Some((archive, path)),
-        Err(_) => {
-            std::fs::remove_file(&path).ok();
-            None
-        }
-    }
+    device.new_binary_archive(&desc).ok().map(|archive| (archive, temp))
 }
 
 enum DirectFileSpec<'a> {
@@ -388,21 +375,16 @@ impl PipelineCache {
                 }
             }
         }
-        let path = temp();
+        let temp = TempArchive::new().ok()?;
         let serialized = autoreleasepool(|| -> Option<()> {
-            let u = url(&path)?;
+            let u = url(temp.path())?;
             let _archive_guard = inner.archive_lock.lock();
             // SAFETY: `u` is a valid non-null file `NSURL`.
             unsafe { inner.archive.serialize_to_url(u.as_objc_ptr()) }.ok()?;
             Some(())
         });
-        if serialized.is_none() {
-            std::fs::remove_file(&path).ok();
-            return None;
-        }
-        let built = read_prefixed(&path, &self.key);
-        std::fs::remove_file(&path).ok();
-        built
+        serialized?;
+        read_prefixed(temp.path(), &self.key)
     }
 }
 
@@ -410,9 +392,6 @@ impl Drop for PipelineCache {
     fn drop(&mut self) {
         if self.registry_id != 0 {
             unregister_epoch(self.registry_id);
-        }
-        if let ArchiveBacking::Temp(file) = &self.backing {
-            std::fs::remove_file(file).ok();
         }
     }
 }
