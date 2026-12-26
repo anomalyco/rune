@@ -97,33 +97,26 @@ impl SharedTexture {
     /// `IDXGIResource1::CreateSharedHandle`, `ID3D12Device::CreateSharedHandle`, or
     /// `DuplicateHandle`), closed automatically on `Drop`.
     ///
-    /// Validates the handle (rejecting null and `INVALID_HANDLE_VALUE`) and dimensions (`1..=16384`,
-    /// even for `NV12`/`P010`). Defaults color metadata from `format` (`Transfer::Bt709` for
-    /// `NV12`/`P010`, `Transfer::Linear` for `Rgba16Float`, `Transfer::Srgb` for `Bgra`); override
-    /// with [`Self::with_color`] and [`Self::with_hdr_peak_nits`].
+    /// Validates the handle (rejecting null and `INVALID_HANDLE_VALUE`), format (rejecting
+    /// CPU-only `Rgbx` / `Bgrx`), and dimensions (`1..=16384`, even for `NV12`/`P010`). Defaults
+    /// color metadata from `format` (`Transfer::Bt709` for `NV12`/`P010`, `Transfer::Linear` for
+    /// `Rgba16Float`, `Transfer::Srgb` for `Bgra`); override with [`Self::with_color`] and
+    /// [`Self::with_hdr_peak_nits`].
     pub fn from_nt_handle(
         handle: OwnedHandle,
         width: u32,
         height: u32,
         format: Format,
     ) -> Result<Self, String> {
-        if !format::is_valid_win_handle_raw(handle.as_raw_handle()) {
-            return Err("invalid D3D12 shared texture handle".into());
-        }
-        if matches!(format, Format::Rgbx | Format::Bgrx) {
-            return Err(format!(
-                "shared texture format {} is only supported for CPU ByteFrame uploads",
-                format::dxgi_format_label(format)
-            ));
-        }
-        format::validate_dimensions([width, height], format)?;
+        format::validate_nt_handle_texture(handle.as_raw_handle(), [width, height], format)?;
         Ok(Self::from_shared_nt_handle(Arc::new(handle), [width, height], format, 0, None))
     }
 
     /// Takes ownership of a raw Windows NT shared texture `HANDLE`, closed via `CloseHandle` on
     /// `Drop`.
     ///
-    /// Returns `Err` when `handle` is null or `INVALID_HANDLE_VALUE`, or when dimensions fail
+    /// Returns `Err` without closing `handle` when `handle` is null or `INVALID_HANDLE_VALUE`,
+    /// when `format` is CPU-only (`Format::Rgbx` or `Format::Bgrx`), or when dimensions fail
     /// validation for `format`.
     ///
     /// # Safety
@@ -136,13 +129,12 @@ impl SharedTexture {
         height: u32,
         format: Format,
     ) -> Result<Self, String> {
-        if !format::is_valid_win_handle_raw(handle) {
-            return Err("invalid D3D12 shared texture handle".into());
-        }
-        format::validate_dimensions([width, height], format)?;
-        // SAFETY: caller transfers unique ownership of a valid non-null, non-invalid Win32 handle.
+        format::validate_nt_handle_texture(handle, [width, height], format)?;
+        // SAFETY: `validate_nt_handle_texture` verified `handle` is non-null and not
+        // `INVALID_HANDLE_VALUE`, and all subsequent construction is infallible so `handle` is
+        // only ever owned (and closed on `Drop`) when returning `Ok`.
         let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
-        Self::from_nt_handle(owned, width, height, format)
+        Ok(Self::from_shared_nt_handle(Arc::new(owned), [width, height], format, 0, None))
     }
 
     pub(super) fn from_shared_nt_handle(
