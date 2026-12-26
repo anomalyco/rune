@@ -887,9 +887,12 @@ fn metal_exports_texture_view_validation_oom_and_invalid_parent() {
     raw_2d_desc.set_pixel_format(MTLPixelFormat::RGBA8Unorm_sRGB);
     raw_2d_desc.set_usage(MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView);
     raw_2d_desc.set_storage_mode(MTLStorageMode::Private);
-    // SAFETY: nonzero 2D dimensions within Metal limits.
-    unsafe { raw_2d_desc.set_width(4); raw_2d_desc.set_height(4); }
-    let raw_2d = device.raw_metal_device().new_texture_with_descriptor(&raw_2d_desc).expect("raw 2d");
+    // SAFETY: nonzero 2D dimensions within Metal limits; descriptor is valid for this device.
+    let raw_2d = unsafe {
+        raw_2d_desc.set_width(4);
+        raw_2d_desc.set_height(4);
+        device.raw_metal_device().new_texture_with_descriptor(&raw_2d_desc)
+    }.expect("raw 2d");
     let imported_2d = device.texture_from_metal(raw_2d, &exports::TextureDescriptor {
         label: Some("imp_2d"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
         mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
@@ -901,9 +904,13 @@ fn metal_exports_texture_view_validation_oom_and_invalid_parent() {
     raw_3d_desc.set_pixel_format(MTLPixelFormat::RGBA8Unorm);
     raw_3d_desc.set_usage(MTLTextureUsage::ShaderRead);
     raw_3d_desc.set_storage_mode(MTLStorageMode::Private);
-    // SAFETY: nonzero 3D dimensions within Metal limits.
-    unsafe { raw_3d_desc.set_width(4); raw_3d_desc.set_height(4); raw_3d_desc.set_depth(4); }
-    let raw_3d = device.raw_metal_device().new_texture_with_descriptor(&raw_3d_desc).expect("raw 3d");
+    // SAFETY: nonzero 3D dimensions within Metal limits; descriptor is valid for this device.
+    let raw_3d = unsafe {
+        raw_3d_desc.set_width(4);
+        raw_3d_desc.set_height(4);
+        raw_3d_desc.set_depth(4);
+        device.raw_metal_device().new_texture_with_descriptor(&raw_3d_desc)
+    }.expect("raw 3d");
     let imported_3d = device.texture_from_metal(raw_3d, &exports::TextureDescriptor {
         label: Some("imp_3d"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 4 },
         mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D3,
@@ -912,7 +919,8 @@ fn metal_exports_texture_view_validation_oom_and_invalid_parent() {
     assert!(imported_3d.create_view(&TextureViewDescriptor::default()).raw.raw.raw.is_some());
     expect_validation(&imported_3d, &TextureViewDescriptor { base_array_layer: 1, ..Default::default() }, "imported 3D base_array_layer");
     // Imported textures clamp overstated mip/layer counts to the real MTLTexture (and scale TypeCube arrayLength by 6 faces).
-    let raw_1x1 = device.raw_metal_device().new_texture_with_descriptor(&raw_2d_desc).expect("raw 1x1");
+    // SAFETY: `raw_2d_desc` is a valid 4x4 2D RGBA8Unorm_sRGB descriptor for this device.
+    let raw_1x1 = unsafe { device.raw_metal_device().new_texture_with_descriptor(&raw_2d_desc) }.expect("raw 1x1");
     let clamped = device.texture_from_metal(raw_1x1, &exports::TextureDescriptor {
         label: Some("imp_clamped"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 4 },
         mip_level_count: 4, sample_count: 1, dimension: TextureDimension::D2,
@@ -926,9 +934,12 @@ fn metal_exports_texture_view_validation_oom_and_invalid_parent() {
     raw_cube_desc.set_pixel_format(MTLPixelFormat::RGBA8Unorm);
     raw_cube_desc.set_usage(MTLTextureUsage::ShaderRead);
     raw_cube_desc.set_storage_mode(MTLStorageMode::Private);
-    // SAFETY: nonzero square cube dimensions within Metal limits.
-    unsafe { raw_cube_desc.set_width(4); raw_cube_desc.set_height(4); }
-    let raw_cube = device.raw_metal_device().new_texture_with_descriptor(&raw_cube_desc).expect("raw cube");
+    // SAFETY: nonzero square cube dimensions within Metal limits; descriptor is valid for this device.
+    let raw_cube = unsafe {
+        raw_cube_desc.set_width(4);
+        raw_cube_desc.set_height(4);
+        device.raw_metal_device().new_texture_with_descriptor(&raw_cube_desc)
+    }.expect("raw cube");
     let imported_cube = device.texture_from_metal(raw_cube, &exports::TextureDescriptor {
         label: Some("imp_cube"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 6 },
         mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
