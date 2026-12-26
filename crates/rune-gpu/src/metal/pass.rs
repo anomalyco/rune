@@ -149,6 +149,8 @@ pub(crate) struct MetalPass {
     /// `None` when any attachment/query set was invalid or Metal returned `nil` for the encoder.
     pub(super) raw: Option<Obj<MTLRenderCommandEncoder>>,
     context: PassContext,
+    /// Effective render-target attachment extent `(width, height)` for scissor validation.
+    rt_extent: (u32, u32),
     compact_xr: CompactColorTargets,
     keep: Keep,
     pipeline: Option<Arc<PipelineRaw>>,
@@ -184,20 +186,22 @@ pub(super) fn note_vertex_slot_clobber(metal_slot: usize, vertex_clobbered: &mut
 
 impl MetalPass {
     fn invalid(rec: Arc<Mutex<Rec>>) -> Self {
-        Self::new(rec, None, PassContext::default(), [None; MAX_COLOR_ATTACHMENTS], Keep::default(), PassBindings::new(), None)
+        Self::new(rec, None, PassContext::default(), (0, 0), [None; MAX_COLOR_ATTACHMENTS], Keep::default(), PassBindings::new(), None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
         rec: Arc<Mutex<Rec>>,
         raw: Option<Obj<MTLRenderCommandEncoder>>,
         context: PassContext,
+        rt_extent: (u32, u32),
         compact_xr: CompactColorTargets,
         keep: Keep,
         bindings: PassBindings,
         occlusion: Option<Box<OcclusionTracker>>,
     ) -> Self {
         MetalPass {
-            rec, raw, context, compact_xr, keep, pipeline: None, pipeline_invalid: false,
+            rec, raw, context, rt_extent, compact_xr, keep, pipeline: None, pipeline_invalid: false,
             raster: RasterState::default(), dynamic: DynamicState::default(), bindings,
             index: None, index_invalid: false, vertex: Default::default(), vertex_mask: 0, vertex_invalid: 0,
             bind_state: PassBindState::default(), graphics_clean: false, occlusion,
@@ -682,6 +686,11 @@ impl MetalPass {
     }
 
     pub(super) fn set_scissor_rect_raw(&mut self, x: u32, y: u32, width: u32, height: u32) {
+        if self.raw.is_none() { return }
+        if let Err(err) = crate::pass_validate::validate_scissor_rect(x, y, width, height, self.rt_extent) {
+            self.shared_arc().report(crate::types::ErrorFilter::Validation, err);
+            return;
+        }
         let Some(enc) = &self.raw else { return };
         if self.dynamic.set_scissor(x, y, width, height) {
             enc.set_scissor_rect(MTLScissorRect { x: x as usize, y: y as usize, width: width as usize, height: height as usize });
@@ -690,6 +699,11 @@ impl MetalPass {
     }
 
     pub(super) fn set_viewport_raw(&mut self, x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32) {
+        if self.raw.is_none() { return }
+        if let Err(err) = crate::pass_validate::validate_viewport(x, y, width, height, min_depth, max_depth) {
+            self.shared_arc().report(crate::types::ErrorFilter::Validation, err);
+            return;
+        }
         let Some(enc) = &self.raw else { return };
         if self.dynamic.set_viewport(x, y, width, height, min_depth, max_depth) {
             enc.set_viewport(MTLViewport {
