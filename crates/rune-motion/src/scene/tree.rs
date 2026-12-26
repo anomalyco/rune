@@ -638,4 +638,45 @@ impl Scene {
             p.last_child = last;
         }
     }
+
+    pub(super) fn is_active_descendant_of(&self, mut cur: usize, ancestor: usize) -> bool {
+        while self.nodes[cur].parent != NONE {
+            let p = self.nodes[cur].parent as usize;
+            if p == ancestor {
+                return true;
+            }
+            cur = p;
+        }
+        false
+    }
+
+    pub(super) fn is_resting_descendant_of_active(&self, mut cur: usize, ancestor: usize) -> bool {
+        loop {
+            match decode_slot(self.resting.nodes[cur].parent) {
+                None => return false,
+                Some(SlotRef::Resting(pr)) => cur = pr,
+                Some(SlotRef::Active(ap)) => return ap == ancestor || self.is_active_descendant_of(ap, ancestor),
+            }
+        }
+    }
+
+    pub(super) fn is_resting_descendant_of_resting(&self, mut cur: usize, ancestor: usize) -> bool {
+        while let Some(SlotRef::Resting(pr)) = decode_slot(self.resting.nodes[cur].parent) {
+            if pr == ancestor {
+                return true;
+            }
+            cur = pr;
+        }
+        false
+    }
+
+    pub(super) fn is_slot_descendant_of(&self, child: SlotRef, ancestor: SlotRef) -> bool {
+        match (child, ancestor) {
+            (SlotRef::Active(c), SlotRef::Active(a)) => self.is_active_descendant_of(c, a),
+            (SlotRef::Resting(c), SlotRef::Active(a)) => self.is_resting_descendant_of_active(c, a),
+            (SlotRef::Resting(c), SlotRef::Resting(a)) => self.is_resting_descendant_of_resting(c, a),
+            // Closed active prefix invariant: an active node never has a resting ancestor.
+            (SlotRef::Active(_), SlotRef::Resting(_)) => false,
+        }
+    }
 }
