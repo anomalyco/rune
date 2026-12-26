@@ -241,11 +241,10 @@ impl D3d12Lib {
                 .as_ref()
                 .map(|b| {
                     // SAFETY: contiguous byte slice inside `ID3DBlob`.
-                    let s = unsafe {
-                        std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
-                    };
+                    let s = unsafe { crate::dx12::blob::blob_bytes(b) };
                     String::from_utf8_lossy(s).trim().to_owned()
                 })
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("HRESULT {:#010x}", hr.0 as u32));
             return Err(Dx12Error::HResult {
                 context: "D3D12SerializeRootSignature",
@@ -255,10 +254,7 @@ impl D3d12Lib {
         // SAFETY: owned `ID3DBlob` returned by `D3D12SerializeRootSignature`.
         let blob = unsafe { ID3DBlob::from_raw(blob_raw) };
         // SAFETY: contiguous byte slice inside `ID3DBlob`.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
-        }
-        .to_vec();
+        let bytes = unsafe { crate::dx12::blob::blob_bytes(&blob) }.to_vec();
         Ok(bytes)
     }
 }
