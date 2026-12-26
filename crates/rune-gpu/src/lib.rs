@@ -55,6 +55,8 @@ pub mod present_policy;
 pub mod purgeable;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod query_check;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod render_pass_check;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android", all(target_vendor = "apple", feature = "metal-backend")))]
 mod retire;
 pub mod selector;

@@ -301,21 +301,7 @@ fn map_blend_op(op: types::BlendOperation) -> MTLBlendOperation {
     }
 }
 
-/// Whether `format` is a WebGPU color-renderable target format under `features`.
-///
-/// Metal natively accepts several non-renderable WebGPU formats (such as `Rgba8Snorm`) as render
-/// target pixel formats, so validate against `TextureFormat::guaranteed_format_features` before
-/// configuring `MTLRenderPipelineDescriptor`.
-pub(super) fn is_color_renderable(format: types::TextureFormat, features: types::Features) -> bool {
-    format.has_color_aspect()
-        && !format.is_depth_stencil_format()
-        && !format.is_compressed()
-        && !format.is_multi_planar_format()
-        && format
-            .guaranteed_format_features(features)
-            .allowed_usages
-            .contains(types::TextureUsages::RENDER_ATTACHMENT)
-}
+pub(super) use crate::render_pass_check::is_color_renderable;
 
 pub(super) fn create_render_pipeline_direct(
     shared: &Arc<Shared>,

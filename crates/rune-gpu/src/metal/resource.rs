@@ -110,6 +110,8 @@ pub(crate) struct ViewRaw {
     pub(super) texture: Option<Arc<TextureRaw>>,
     /// Mip and array-layer subresources exposed by this view.
     pub(super) range: SubresourceRange,
+    /// Extent at `range.base_mip` (`depth_or_array_layers` is mip depth for 3D views, else 1).
+    pub(super) mip_extent: crate::types::Extent3d,
     /// Its texture's owner, which bind groups and passes that use the view keep.
     pub(super) owner: Option<Owner>,
 }
@@ -527,10 +529,12 @@ impl MetalTexture {
         let make = |raw, view_mtl_format, mips, layers| {
             let texture = t.needs_lazy_view().then(|| self.raw.clone());
             let range = SubresourceRange { base_mip: desc.base_mip_level, mips, base_layer: desc.base_array_layer, layers };
+            let mut mip_extent = t.size.mip_level_size(desc.base_mip_level, t.dimension);
+            if t.dimension != crate::types::TextureDimension::D3 { mip_extent.depth_or_array_layers = 1; }
             MetalView {
                 raw: super::pool::make_view_raw(self.shared.as_deref(), ViewRaw {
                     raw, format, mtl_format: view_mtl_format, aspect, dimension, sample_count: t.sample_count,
-                    usage, device_id, drawable: t.drawable, uses: t.uses.clone(), texture, range, owner: t.owner.clone(),
+                    usage, device_id, drawable: t.drawable, uses: t.uses.clone(), texture, range, mip_extent, owner: t.owner.clone(),
                 }),
                 shared: self.shared.clone(),
             }
