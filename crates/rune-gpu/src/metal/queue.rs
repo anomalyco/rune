@@ -223,11 +223,18 @@ impl MetalQueue {
                 }
             };
             let wait_cb = if !output.transaction {
+                #[allow(unsafe_code)]
                 match &output.present_gate {
                     Some((gate, acquired)) => {
-                        let _ = gate.run_if_current(*acquired, || cb.present_drawable(mtl_drawable));
+                        let _ = gate.run_if_current(*acquired, || {
+                            // SAFETY: `cb` is not yet committed and `mtl_drawable` is an unpresented drawable.
+                            unsafe { cb.present_drawable(mtl_drawable) };
+                        });
                     }
-                    None => cb.present_drawable(mtl_drawable),
+                    None => {
+                        // SAFETY: `cb` is not yet committed and `mtl_drawable` is an unpresented drawable.
+                        unsafe { cb.present_drawable(mtl_drawable) };
+                    }
                 }
                 None
             } else {
@@ -244,7 +251,11 @@ impl MetalQueue {
             wait_cb
         };
         if let Some(cb) = wait_cb {
-            cb.wait_until_scheduled();
+            #[allow(unsafe_code)]
+            // SAFETY: `cb` was just committed via `commit_pending` above.
+            unsafe {
+                cb.wait_until_scheduled();
+            }
             // Re-check under the gate lock after `wait_until_scheduled()` so a hide during the
             // wait or a full hide–restore cycle cannot present a stale drawable.
             match &output.present_gate {

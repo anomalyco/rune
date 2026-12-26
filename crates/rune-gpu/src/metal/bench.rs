@@ -142,7 +142,8 @@ pub fn pollute_subresource(tex: &crate::Texture, mip: u32, layer: u32, byte: u8)
 pub fn complete_unretired(device: &crate::Device) {
     let shared = &super::as_metal_device(device).unwrap().shared;
     for (_, cb) in shared.pending_cbs() {
-        cb.wait_until_completed();
+        // SAFETY: `pending_cbs` returns committed command buffers from `st.retire`.
+        unsafe { cb.wait_until_completed() };
     }
 }
 
@@ -200,7 +201,9 @@ pub fn dispatch_overhead() {
         color.set_load_action(MTLLoadAction::Clear);
         color.set_clear_color(MTLClearColor { red: 0.0, green: 0.0, blue: 0.2, alpha: 0.4 });
         color.set_store_action(MTLStoreAction::Store);
-        cb.render_command_encoder(&pass).unwrap().end_encoding();
+        // SAFETY: `cb` is freshly created with no active encoder, `pass` targets valid
+        // `raw_target`, and the encoder is ended once immediately.
+        unsafe { cb.render_command_encoder(&pass).unwrap().end_encoding() };
         for _ in 0..writes { raw_uniforms.write(0, bytes); }
         shared.commit(cb);
     };

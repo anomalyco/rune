@@ -100,7 +100,8 @@ impl Open {
             Open::Empty | Open::Poisoned => None,
             Open::Buffer(cb) => Some(cb),
             Open::Blit(cb, blit) => {
-                blit.end_encoding();
+                // SAFETY: `Open::Blit` owns this active blit encoder and ends it once on transition.
+                unsafe { blit.end_encoding() };
                 Some(cb)
             }
         }
@@ -314,7 +315,8 @@ impl Rec {
         if !matches!(self.open, Open::Blit(..)) {
             self.cb()?;
             let Open::Buffer(cb) = &self.open else { return None };
-            let Some(blit) = self.shared().blit_encoder(cb, reason) else {
+            // SAFETY: `self.open` is `Open::Buffer(cb)` (uncommitted with no active encoder).
+            let Some(blit) = (unsafe { self.shared().blit_encoder(cb, reason) }) else {
                 self.poison("Metal could not create a blit command encoder");
                 return None;
             };
@@ -401,7 +403,8 @@ impl MetalEncoder {
         let event = retain(event);
         self.with_rec(|rec| {
             let Some(cb) = rec.pass_buffer() else { return };
-            cb.encode_wait_for_event(&event, value);
+            // SAFETY: `pass_buffer` closes any active encoder and returns an uncommitted `cb`.
+            unsafe { cb.encode_wait_for_event(&event, value) };
             rec.has_external_wait = true;
             rec.chunk_external_wait = true;
             rec.keep([Arc::new(KeptEvent(event)) as _]);
@@ -424,7 +427,8 @@ impl MetalEncoder {
                 rec.passes_in_cb = 0;
                 rec.chunk_external_wait = false;
                 for (event, value) in rec.signals.drain(..) {
-                    cb.encode_signal_event(&event, value);
+                    // SAFETY: `Open::close` ended any active encoder and `cb` is not yet committed.
+                    unsafe { cb.encode_signal_event(&event, value) };
                     rec.keep.push(Arc::new(KeptEvent(event)) as _);
                 }
                 let pending_inits = if rec.pending_inits.is_empty() {
