@@ -317,3 +317,96 @@ fn extension_cache_snapshot_never_observes_partial_batch() {
     }
     assert_eq!(cache.snapshot(), make_batch(2000u32 as u8).1);
 }
+
+#[test]
+fn shm_put_image_returns_unchecked_void_cookie() {
+    use crate::ConnectionError;
+    use super::{UncheckedVoidCookie, XcbConn};
+
+    let _: fn(
+        &XcbConn,
+        u32,
+        u32,
+        u16,
+        u16,
+        u16,
+        u16,
+        u16,
+        u16,
+        i16,
+        i16,
+        u8,
+        u8,
+        bool,
+        u32,
+        u32,
+    ) -> Result<UncheckedVoidCookie, ConnectionError> = shm::put_image;
+
+    let cookie = UncheckedVoidCookie { seq: 0x1_0000_002a };
+    assert_eq!(cookie.sequence_number(), 0x1_0000_002a);
+}
+
+#[test]
+fn collect_reply_fds_closes_leading_and_trailing_fds_on_invalid_slot() {
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::{IntoRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+
+    use crate::ConnectionError;
+    use super::collect_reply_fds;
+
+    let make_pair = || {
+        let (reader, writer) = UnixStream::pair().expect("UnixStream::pair");
+        reader.set_nonblocking(true).expect("set_nonblocking");
+        (reader, OwnedFd::from(writer).into_raw_fd())
+    };
+    let assert_closed = |reader: &mut UnixStream, label: &str| {
+        let mut buf = [0u8; 1];
+        match reader.read(&mut buf) {
+            Ok(0) => {}
+            other => panic!("{label} was not closed (expected EOF, got {other:?})"),
+        }
+    };
+
+    // Valid FD before and after a negative slot: both must be closed on error.
+    let (mut r0, w0) = make_pair();
+    let (mut r1, w1) = make_pair();
+    // SAFETY: `w0` and `w1` are uniquely owned open FDs transferred via `into_raw_fd()`.
+    let err = unsafe { collect_reply_fds(&[w0, -1, w1]) }.unwrap_err();
+    assert!(matches!(err, ConnectionError::FdPassingFailed));
+    assert_closed(&mut r0, "leading fd before -1");
+    assert_closed(&mut r1, "trailing fd after -1");
+
+    // Negative slot at index 0 followed by a valid FD.
+    let (mut r2, w2) = make_pair();
+    // SAFETY: `w2` is a uniquely owned open FD transferred via `into_raw_fd()`.
+    let err = unsafe { collect_reply_fds(&[-1, w2]) }.unwrap_err();
+    assert!(matches!(err, ConnectionError::FdPassingFailed));
+    assert_closed(&mut r2, "trailing fd after index-0 -1");
+
+    // Multiple negative slots interspersed with valid FDs.
+    let (mut r3, w3) = make_pair();
+    let (mut r4, w4) = make_pair();
+    let (mut r5, w5) = make_pair();
+    // SAFETY: `w3`, `w4`, and `w5` are uniquely owned open FDs transferred via `into_raw_fd()`.
+    let err = unsafe { collect_reply_fds(&[w3, -1, w4, -2, w5]) }.unwrap_err();
+    assert!(matches!(err, ConnectionError::FdPassingFailed));
+    assert_closed(&mut r3, "leading fd");
+    assert_closed(&mut r4, "middle fd");
+    assert_closed(&mut r5, "final trailing fd");
+
+    // Success path: empty and all-valid slices preserve open FDs until dropped.
+    // SAFETY: Empty slice contains no raw FDs.
+    assert!(unsafe { collect_reply_fds(&[]) }.unwrap().is_empty());
+    let (mut r6, w6) = make_pair();
+    let (mut r7, w7) = make_pair();
+    // SAFETY: `w6` and `w7` are uniquely owned open FDs transferred via `into_raw_fd()`.
+    let fds = unsafe { collect_reply_fds(&[w6, w7]) }.expect("valid FDs must succeed");
+    assert_eq!(fds.len(), 2);
+    let mut byte = [0u8; 1];
+    assert_eq!(r6.read(&mut byte).unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert_eq!(r7.read(&mut byte).unwrap_err().kind(), ErrorKind::WouldBlock);
+    drop(fds);
+    assert_closed(&mut r6, "valid fd 0 after drop");
+    assert_closed(&mut r7, "valid fd 1 after drop");
+}

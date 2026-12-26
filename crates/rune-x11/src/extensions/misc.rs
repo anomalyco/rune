@@ -2,7 +2,7 @@
 
 use std::os::fd::OwnedFd;
 
-use super::super::conn::{FdReplyCookie, ReplyCookie, VoidCookie, XcbConn};
+use super::super::conn::{FdReplyCookie, ReplyCookie, UncheckedVoidCookie, VoidCookie, XcbConn};
 use super::super::errors::{ConnectionError, ParseError};
 use super::super::wire::{check_capacity, rd_u8, rd_u16, rd_u32, wr_i16, wr_i32, wr_u16, wr_u32};
 use super::super::xproto::{
@@ -379,7 +379,7 @@ pub mod shm {
         send_event: bool,
         shmseg: Seg,
         offset: u32,
-    ) -> Result<VoidCookie<'_>, ConnectionError> {
+    ) -> Result<UncheckedVoidCookie, ConnectionError> {
         let maj = conn.ext_opcode(X11_EXTENSION_NAME)?;
         let mut hdr = [0u8; 40];
         hdr[0] = maj;
