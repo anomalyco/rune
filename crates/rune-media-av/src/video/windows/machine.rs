@@ -5,6 +5,8 @@
 //! Times are unwrapped seconds: a loop keeps counting past the duration, so a clip's pictures
 //! always move forward and the clock never jumps back at the loop point.
 
+use crate::video::Kind;
+use crate::video::phases::sanitize_non_neg;
 use rune_core::machine::Effects;
 use rune_core::time::Instant;
 
@@ -63,6 +65,64 @@ impl Phase {
                 | Phase::Opening { seeking: true, .. }
                 | Phase::Buffering { seeking: true, .. }
         )
+    }
+
+    /// The phase's stored unwrapped time, for video before any picture showed or non-playing audio.
+    pub(super) fn at(self) -> f64 {
+        match self {
+            Phase::Idle { at, .. }
+            | Phase::Opening { at, .. }
+            | Phase::Buffering { at, .. }
+            | Phase::Paused { at }
+            | Phase::Ended { at } => at,
+            Phase::Playing { clock } => clock.pos,
+            Phase::Failed => 0.0,
+        }
+    }
+
+    /// Unwrapped media time where a pause (or decoder release) holds at `now`.
+    ///
+    /// Video holds at the picture on screen (`shown`, falling back to `at()` before any picture
+    /// lands). Audio has no pictures, so while playing it evaluates the live playback clock
+    /// (preferring `synced_clock` when WASAPI nudged it at the same rate) and otherwise holds at
+    /// `at()`.
+    pub(super) fn held_at(
+        self,
+        kind: Kind,
+        shown: Option<f64>,
+        synced_clock: Option<Anchor>,
+        now: Instant,
+    ) -> f64 {
+        if kind == Kind::Audio {
+            return match self {
+                Phase::Playing { clock } => {
+                    let live = synced_clock
+                        .filter(|heard| heard.rate == clock.rate)
+                        .unwrap_or(clock);
+                    sanitize_non_neg(live.position(now))
+                }
+                _ => self.at(),
+            };
+        }
+        shown.unwrap_or_else(|| self.at())
+    }
+}
+
+/// Lead added to the playback clock when resuming from pause: half a display refresh for video
+/// picture boundaries, `0.0` for audio (matching `Event::Shown` in `drive`).
+pub(super) fn play_lead(kind: Kind, vsync_lead: f64) -> f64 {
+    if kind == Kind::Audio { 0.0 } else { vsync_lead }
+}
+
+/// Maps an audio clip's unwrapped paused time `at` to its clip-relative handle time
+/// (`Control::time`). Preserves `duration` at exact end when not looping, and wraps across loops
+/// with `rem_euclid` (matching `live_time`).
+pub(super) fn audio_paused_clip_time(at: f64, duration: Option<f64>, looping: bool) -> f64 {
+    let at = sanitize_non_neg(at);
+    match duration.filter(|d| d.is_finite() && *d > 0.0) {
+        Some(duration) if !looping && at == duration => duration,
+        Some(duration) => at.rem_euclid(duration).min(duration),
+        None => at,
     }
 }
 
