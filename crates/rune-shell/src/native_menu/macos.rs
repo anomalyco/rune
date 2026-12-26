@@ -329,7 +329,8 @@ impl Native {
             .iter()
             .map(|d| {
                 // SAFETY: main thread; `new_targets` will outlive the built items.
-                let item = unsafe { build_item(d, true, &sink, &mut new_targets) };
+                // Depth 1: root (0) -> top-level menu (1) -> children (2..=MAX_SUBMENU_DEPTH).
+                let item = unsafe { build_item(d, true, 1, &sink, &mut new_targets) };
                 (d, item)
             })
             .collect();
@@ -465,6 +466,7 @@ impl Native {
 unsafe fn build_item(
     d: &Description,
     ancestors_enabled: bool,
+    depth: usize,
     sink: &Sink,
     targets: &mut Vec<Retained<MenuTarget>>,
 ) -> Retained<NSMenuItem> {
@@ -509,22 +511,24 @@ unsafe fn build_item(
             let submenu = unsafe { NSMenu::new() };
             submenu.set_title(&title);
             submenu.set_autoenables_items(false);
-            let mut placed: Vec<(&str, Retained<NSMenuItem>)> = Vec::new();
-            let mut chained: Vec<(&str, Retained<NSMenuItem>)> = Vec::new();
-            for child in children {
-                // SAFETY: caller guarantees main-thread execution.
-                let ns_child = unsafe { build_item(child, effective_enabled, sink, targets) };
-                if !insert_after_anchor(
-                    &submenu,
-                    child.meta.after.as_deref(),
-                    &ns_child,
-                    &placed,
-                    &mut chained,
-                ) {
-                    submenu.add_item(&ns_child);
-                }
-                if !matches!(child.kind, EntryKind::Separator) {
-                    placed.push((&child.meta.id, ns_child));
+            if depth < super::MAX_SUBMENU_DEPTH {
+                let mut placed: Vec<(&str, Retained<NSMenuItem>)> = Vec::new();
+                let mut chained: Vec<(&str, Retained<NSMenuItem>)> = Vec::new();
+                for child in children {
+                    // SAFETY: caller guarantees main-thread execution.
+                    let ns_child = unsafe { build_item(child, effective_enabled, depth + 1, sink, targets) };
+                    if !insert_after_anchor(
+                        &submenu,
+                        child.meta.after.as_deref(),
+                        &ns_child,
+                        &placed,
+                        &mut chained,
+                    ) {
+                        submenu.add_item(&ns_child);
+                    }
+                    if !matches!(child.kind, EntryKind::Separator) {
+                        placed.push((&child.meta.id, ns_child));
+                    }
                 }
             }
             // SAFETY: caller guarantees main-thread execution.
@@ -542,20 +546,32 @@ unsafe fn build_item(
     }
 }
 
-/// Detaches targets and actions recursively through any nested submenus before releasing
+/// Detaches targets and actions iteratively through any nested submenus before releasing
 /// `Native::targets`. Shared with `popup_menu::macos`.
 #[doc(hidden)] pub unsafe fn clear_item_targets(item: &NSMenuItem) {
     // SAFETY: main-thread AppKit items; indices are bounded by `number_of_items`.
     unsafe {
+        let mut stack = Vec::new();
         if let Some(submenu) = item.submenu() {
             for i in 0..submenu.number_of_items() {
                 if let Some(child) = submenu.item_at_index(i) {
-                    clear_item_targets(&child);
+                    stack.push(child);
                 }
             }
         }
         item.set_target(None);
         item.set_action(None);
+        while let Some(cur) = stack.pop() {
+            if let Some(submenu) = cur.submenu() {
+                for i in 0..submenu.number_of_items() {
+                    if let Some(child) = submenu.item_at_index(i) {
+                        stack.push(child);
+                    }
+                }
+            }
+            cur.set_target(None);
+            cur.set_action(None);
+        }
     }
 }
 

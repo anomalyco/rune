@@ -3,6 +3,8 @@ use crate::app::{App, AppSpec};
 
 #[doc(hidden)] pub mod display;
 mod erased;
+#[cfg(test)]
+mod erased_tests;
 #[doc(hidden)] pub mod limits;
 #[doc(hidden)] pub mod options;
 #[doc(hidden)] pub mod resize_edges;

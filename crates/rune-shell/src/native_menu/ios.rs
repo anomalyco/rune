@@ -8,6 +8,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::{Description, EntryKind, Location};
+#[doc(hidden)] pub use super::MAX_SUBMENU_DEPTH;
 #[cfg(target_os = "ios")]
 use super::MenuError;
 use crate::{PhysicalKeyCode, Shortcut};
@@ -380,6 +381,16 @@ impl MenuPlan {
     ancestors_enabled: bool,
     commands: &mut CommandTable,
 ) -> Vec<Vec<EntryPlan>> {
+    // Depth 1: root (0) -> top-level menu (1) -> children (2..=MAX_SUBMENU_DEPTH).
+    plan_sections_depth(entries, ancestors_enabled, 1, commands)
+}
+
+fn plan_sections_depth(
+    entries: &[&Description],
+    ancestors_enabled: bool,
+    depth: usize,
+    commands: &mut CommandTable,
+) -> Vec<Vec<EntryPlan>> {
     let ordered = order_entries(entries);
     let mut sections: Vec<Vec<EntryPlan>> = Vec::new();
     let mut current: Vec<EntryPlan> = Vec::new();
@@ -397,8 +408,12 @@ impl MenuPlan {
             }
             EntryKind::Submenu(children) => {
                 let effective_enabled = ancestors_enabled && d.meta.enabled;
-                let child_refs: Vec<&Description> = children.iter().collect();
-                let child_sections = plan_sections(&child_refs, effective_enabled, commands);
+                let child_sections = if depth < super::MAX_SUBMENU_DEPTH {
+                    let child_refs: Vec<&Description> = children.iter().collect();
+                    plan_sections_depth(&child_refs, effective_enabled, depth + 1, commands)
+                } else {
+                    Vec::new()
+                };
                 current.push(EntryPlan::Submenu {
                     title: d.meta.title.clone(),
                     sections: child_sections,

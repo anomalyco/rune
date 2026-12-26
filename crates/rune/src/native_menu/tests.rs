@@ -912,6 +912,44 @@ fn macos_app_menu_title_does_not_duplicate_app_menu_on_main(_mtm: crate::testing
     ns_app.set_main_menu(None);
 }
 
+#[test]
+fn deep_submenu_validates_sets_and_fires_leaf_without_stack_overflow() {
+    const DEPTH: usize = 20_000;
+
+    std::thread::Builder::new()
+        .name("deep-hub-menu-test".into())
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let app = app();
+            let _guard = MenuGuard::attach(&app.shared, true);
+            let handle = app.handle();
+
+            let mut deep = MenuItem::new("DeepLeaf", |s: &mut Vec<u32>, _| s.push(20))
+                .id("deep-leaf");
+            for level in 0..DEPTH {
+                deep = MenuItem::submenu("Sub", [deep]).id(format!("sub-{level}"));
+            }
+
+            let items = [
+                MenuItem::new("Before", |s: &mut Vec<u32>, _| s.push(10)).id("before-leaf"),
+                deep,
+                MenuItem::new("After", |s: &mut Vec<u32>, _| s.push(30)).id("after-leaf"),
+            ];
+            handle.set_menu(items).expect("deep submenu tree must validate and install");
+
+            fire(&app.shared, "before-leaf").unwrap();
+            fire(&app.shared, "deep-leaf").unwrap();
+            fire(&app.shared, "after-leaf").unwrap();
+
+            let mut state = Vec::new();
+            drain(&app, &mut state);
+            assert_eq!(state, [10, 20, 30]);
+        })
+        .expect("spawn deep-hub-menu thread")
+        .join()
+        .expect("deep hub validation and leaf walk must not overflow the stack");
+}
+
 #[cfg(target_os = "macos")]
 crate::testing::register_main_thread_tests! {
     macos_native_submenus_build_fire_and_clear => macos_native_submenus_build_fire_and_clear_on_main,

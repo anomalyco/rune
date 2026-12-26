@@ -70,17 +70,109 @@ impl ItemMeta {
     }
 }
 
-#[derive(Clone)]
 #[doc(hidden)] pub enum EntryKind {
     Action,
     Separator,
     Submenu(Vec<Description>),
 }
 
-#[derive(Clone)]
 #[doc(hidden)] pub struct Description {
     #[doc(hidden)] pub meta: ItemMeta,
     #[doc(hidden)] pub kind: EntryKind,
+}
+
+fn drop_submenu_tree<T>(
+    children: &mut Vec<T>,
+    mut submenu_children: impl FnMut(&mut T) -> Option<&mut Vec<T>>,
+) {
+    if children.is_empty() {
+        return;
+    }
+    let mut stack = Vec::new();
+    for mut node in std::mem::take(children) {
+        if submenu_children(&mut node).is_some_and(|sub| !sub.is_empty()) {
+            stack.push(node);
+        }
+    }
+    while let Some(mut node) = stack.pop() {
+        if let Some(sub) = submenu_children(&mut node) {
+            for mut child in std::mem::take(sub) {
+                if submenu_children(&mut child).is_some_and(|grand| !grand.is_empty()) {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for EntryKind {
+    fn drop(&mut self) {
+        if let Self::Submenu(children) = self {
+            drop_submenu_tree(children, |d| match &mut d.kind {
+                Self::Submenu(sub) => Some(sub),
+                _ => None,
+            });
+        }
+    }
+}
+
+impl Clone for EntryKind {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Action => Self::Action,
+            Self::Separator => Self::Separator,
+            Self::Submenu(children) => Self::Submenu(children.iter().map(Description::clone).collect()),
+        }
+    }
+}
+
+impl Clone for Description {
+    fn clone(&self) -> Self {
+        struct Frame<'a> {
+            meta: ItemMeta,
+            iter: std::slice::Iter<'a, Description>,
+            children: Vec<Description>,
+        }
+
+        let mut stack: Vec<Frame<'_>> = Vec::new();
+        let mut current = self;
+        loop {
+            let mut produced = match &current.kind {
+                EntryKind::Action => {
+                    Description { meta: current.meta.clone(), kind: EntryKind::Action }
+                }
+                EntryKind::Separator => {
+                    Description { meta: current.meta.clone(), kind: EntryKind::Separator }
+                }
+                EntryKind::Submenu(items) => {
+                    let mut iter = items.iter();
+                    if let Some(first) = iter.next() {
+                        stack.push(Frame {
+                            meta: current.meta.clone(),
+                            iter,
+                            children: Vec::with_capacity(items.len()),
+                        });
+                        current = first;
+                        continue;
+                    }
+                    Description { meta: current.meta.clone(), kind: EntryKind::Submenu(Vec::new()) }
+                }
+            };
+
+            loop {
+                let Some(top) = stack.last_mut() else {
+                    return produced;
+                };
+                top.children.push(produced);
+                if let Some(next) = top.iter.next() {
+                    current = next;
+                    break;
+                }
+                let Frame { meta, children, .. } = stack.pop().unwrap();
+                produced = Description { meta, kind: EntryKind::Submenu(children) };
+            }
+        }
+    }
 }
 
 #[doc(hidden)] pub enum MenuAction<S> {
@@ -139,12 +231,42 @@ impl<S> MenuItemAction<S> {
     Submenu(Vec<MenuItem<S>>),
 }
 
+pub(super) enum OwnedItemKind<S> {
+    Action(MenuAction<S>),
+    Separator,
+    Submenu(Vec<MenuItem<S>>),
+}
+
+impl<S> ItemKind<S> {
+    pub(super) fn take_owned(&mut self) -> OwnedItemKind<S> {
+        match self {
+            Self::Action(action) => {
+                fn noop<S>(_: &mut S, _: &mut Tx) {}
+                OwnedItemKind::Action(std::mem::replace(action, MenuAction::Fn(noop)))
+            }
+            Self::Separator => OwnedItemKind::Separator,
+            Self::Submenu(items) => OwnedItemKind::Submenu(std::mem::take(items)),
+        }
+    }
+}
+
+impl<S> Drop for ItemKind<S> {
+    fn drop(&mut self) {
+        if let Self::Submenu(children) = self {
+            drop_submenu_tree(children, |item| match &mut item.kind {
+                Self::Submenu(sub) => Some(sub),
+                _ => None,
+            });
+        }
+    }
+}
+
 impl<S> Clone for ItemKind<S> {
     fn clone(&self) -> Self {
         match self {
             Self::Action(action) => Self::Action(action.clone()),
             Self::Separator => Self::Separator,
-            Self::Submenu(children) => Self::Submenu(children.clone()),
+            Self::Submenu(children) => Self::Submenu(children.iter().map(MenuItem::clone).collect()),
         }
     }
 }
@@ -160,7 +282,50 @@ pub struct MenuItem<S> {
 
 impl<S> Clone for MenuItem<S> {
     fn clone(&self) -> Self {
-        Self { meta: self.meta.clone(), kind: self.kind.clone() }
+        struct Frame<'a, S> {
+            meta: ItemMeta,
+            iter: std::slice::Iter<'a, MenuItem<S>>,
+            children: Vec<MenuItem<S>>,
+        }
+
+        let mut stack: Vec<Frame<'_, S>> = Vec::new();
+        let mut current = self;
+        loop {
+            let mut produced = match &current.kind {
+                ItemKind::Action(action) => {
+                    MenuItem { meta: current.meta.clone(), kind: ItemKind::Action(action.clone()) }
+                }
+                ItemKind::Separator => {
+                    MenuItem { meta: current.meta.clone(), kind: ItemKind::Separator }
+                }
+                ItemKind::Submenu(items) => {
+                    let mut iter = items.iter();
+                    if let Some(first) = iter.next() {
+                        stack.push(Frame {
+                            meta: current.meta.clone(),
+                            iter,
+                            children: Vec::with_capacity(items.len()),
+                        });
+                        current = first;
+                        continue;
+                    }
+                    MenuItem { meta: current.meta.clone(), kind: ItemKind::Submenu(Vec::new()) }
+                }
+            };
+
+            loop {
+                let Some(top) = stack.last_mut() else {
+                    return produced;
+                };
+                top.children.push(produced);
+                if let Some(next) = top.iter.next() {
+                    current = next;
+                    break;
+                }
+                let Frame { meta, children, .. } = stack.pop().unwrap();
+                produced = MenuItem { meta, kind: ItemKind::Submenu(children) };
+            }
+        }
     }
 }
 
@@ -368,18 +533,51 @@ impl<S> MenuItem<S> {
     /// Splits the tree into a non-generic `Description` and pre-order leaf actions matching
     /// `native_menu::hub::walk_leaves`.
     #[doc(hidden)] pub fn split(self, actions: &mut Vec<MenuAction<S>>) -> Description {
-        let kind = match self.kind {
-            ItemKind::Action(action) => {
-                actions.push(action);
-                EntryKind::Action
+        struct Frame<S> {
+            meta: ItemMeta,
+            iter: std::vec::IntoIter<MenuItem<S>>,
+            children: Vec<Description>,
+        }
+
+        let mut stack: Vec<Frame<S>> = Vec::new();
+        let mut current = self;
+        loop {
+            let MenuItem { meta, mut kind } = current;
+            let mut produced = match kind.take_owned() {
+                OwnedItemKind::Action(action) => {
+                    actions.push(action);
+                    Description { meta, kind: EntryKind::Action }
+                }
+                OwnedItemKind::Separator => Description { meta, kind: EntryKind::Separator },
+                OwnedItemKind::Submenu(items) => {
+                    let len = items.len();
+                    let mut iter = items.into_iter();
+                    if let Some(first) = iter.next() {
+                        stack.push(Frame {
+                            meta,
+                            iter,
+                            children: Vec::with_capacity(len),
+                        });
+                        current = first;
+                        continue;
+                    }
+                    Description { meta, kind: EntryKind::Submenu(Vec::new()) }
+                }
+            };
+
+            loop {
+                let Some(top) = stack.last_mut() else {
+                    return produced;
+                };
+                top.children.push(produced);
+                if let Some(next) = top.iter.next() {
+                    current = next;
+                    break;
+                }
+                let Frame { meta, children, .. } = stack.pop().unwrap();
+                produced = Description { meta, kind: EntryKind::Submenu(children) };
             }
-            ItemKind::Separator => EntryKind::Separator,
-            ItemKind::Submenu(items) => {
-                let children = items.into_iter().map(|child| child.split(actions)).collect();
-                EntryKind::Submenu(children)
-            }
-        };
-        Description { meta: self.meta, kind }
+        }
     }
 }
 
