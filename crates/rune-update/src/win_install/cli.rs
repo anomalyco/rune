@@ -380,7 +380,7 @@ pub(crate) fn run_install_with_overlay(
 
     if !opts.no_launch {
         let installed_exe = root.join(&spec.exe);
-        let launch_cwd = folders::profile().unwrap_or_else(std::env::temp_dir);
+        let launch_cwd = folders::profile().unwrap_or_else(|| root.clone());
         Command::new(&installed_exe)
             .current_dir(&launch_cwd)
             .stdin(Stdio::null())
