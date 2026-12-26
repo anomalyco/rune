@@ -262,6 +262,9 @@ impl OutlineStore {
 
     /// The record of a CoreGraphics hint transform (`HintTransform::values`), or 0 without room.
     #[doc(hidden)] pub fn hint(&mut self, values: [f64; 11]) -> u32 {
+        if !values.iter().all(|&v| v.is_finite() && (v as f32).is_finite()) {
+            return 0;
+        }
         self.push_hint_bits(values.map(|v| (v as f32).to_bits()))
     }
 

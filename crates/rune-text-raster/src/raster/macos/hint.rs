@@ -74,10 +74,21 @@ fn eval(m: HintMetrics, scale: f64, d: f64, x_target: f64, cap_target: f64) -> H
 
 /// The transform for radius `d` at `ppem`, or None when the size or the metrics don't take it.
 pub fn autohint(m: HintMetrics, ppem: f64, d: f64) -> Option<HintTransform> {
-    if !eligible(ppem) || m.x_height == m.cap_height {
+    if !eligible(ppem)
+        || !d.is_finite()
+        || !(m.upem.is_finite() && m.upem > 0.0)
+        || !m.x_height.is_finite()
+        || !m.cap_height.is_finite()
+        || !m.max_y.is_finite()
+        || !m.stem_height.is_finite()
+        || m.x_height == m.cap_height
+    {
         return None;
     }
     let scale = ppem / m.upem;
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
     // Targets are chosen at a reference radius that doesn't depend on the ink.
     let reference = (ppem * 0.015125).min(0.3);
     let r = |v: f64| (v + 0.5).trunc();
@@ -85,6 +96,9 @@ pub fn autohint(m: HintMetrics, ppem: f64, d: f64) -> Option<HintTransform> {
     let mut ct = r(m.cap_height.mul_add(scale, 2.0 * reference));
     let plain_x = r(m.x_height * scale);
     let plain_cap = r(m.cap_height * scale);
+    if !(xt.is_finite() && ct.is_finite() && plain_x.is_finite() && plain_cap.is_finite()) {
+        return None;
+    }
     if plain_x != xt {
         let cost = |x, c| {
             [reference, 0.0].iter().map(|&d| {
@@ -98,6 +112,9 @@ pub fn autohint(m: HintMetrics, ppem: f64, d: f64) -> Option<HintTransform> {
         }
     }
     let t = eval(m, scale, d, xt, ct);
+    if !t.values.iter().all(|&v| v.is_finite() && (v as f32).is_finite()) {
+        return None;
+    }
     if m.x_height / m.cap_height > 0.85 && t.values[9] < 0.33 { None } else { Some(t) }
 }
 
@@ -106,14 +123,34 @@ pub fn autohint(m: HintMetrics, ppem: f64, d: f64) -> Option<HintTransform> {
 /// faces whose `post` table doesn't name the glyphs 'o' and 'X': CoreGraphics finds them by name,
 /// not through `cmap`, and draws a face without them (a subset with `post` format 3, PingFang)
 /// unhinted.
-struct MaxYPen(f64);
+struct MaxYPen {
+    max_y: f64,
+    non_finite: bool,
+}
+
+impl MaxYPen {
+    #[inline]
+    fn push_y(&mut self, y: f32) {
+        let y = y as f64;
+        if y.is_finite() {
+            self.max_y = self.max_y.max(y);
+        } else {
+            self.non_finite = true;
+        }
+    }
+}
 
 impl OutlineSink for MaxYPen {
-    fn move_to(&mut self, _x: f32, y: f32) { self.0 = self.0.max(y as f64); }
-    fn line_to(&mut self, _x: f32, y: f32) { self.0 = self.0.max(y as f64); }
-    fn quad_to(&mut self, _cx0: f32, cy0: f32, _x: f32, y: f32) { self.0 = self.0.max(cy0 as f64).max(y as f64); }
+    fn move_to(&mut self, _x: f32, y: f32) { self.push_y(y); }
+    fn line_to(&mut self, _x: f32, y: f32) { self.push_y(y); }
+    fn quad_to(&mut self, _cx0: f32, cy0: f32, _x: f32, y: f32) {
+        self.push_y(cy0);
+        self.push_y(y);
+    }
     fn curve_to(&mut self, _c0x: f32, c0y: f32, _c1x: f32, c1y: f32, _x: f32, y: f32) {
-        self.0 = self.0.max(c0y as f64).max(c1y as f64).max(y as f64);
+        self.push_y(c0y);
+        self.push_y(c1y);
+        self.push_y(y);
     }
     fn close(&mut self) {}
 }
@@ -121,6 +158,9 @@ impl OutlineSink for MaxYPen {
 pub fn truetype_metrics(font: &FontRef<'_>, coords: &[i16]) -> Option<HintMetrics> {
     font.table_data(tags::GLYF)?;
     let head = font.head().ok()?;
+    if head.units_per_em == 0 {
+        return None;
+    }
     let upem = head.units_per_em as f64;
     let max_y = head.y_max as f64;
     let mut stack_loc = [F2Dot14::ZERO; 16];
@@ -137,9 +177,9 @@ pub fn truetype_metrics(font: &FontRef<'_>, coords: &[i16]) -> Option<HintMetric
     let mut scratch = GlyphScratch::new();
     let mut top = |name: (u16, &[u8])| {
         let id = post_glyph(font, name)?;
-        let mut pen = MaxYPen(f64::NEG_INFINITY);
+        let mut pen = MaxYPen { max_y: f64::NEG_INFINITY, non_finite: false };
         font.outline_glyph(GlyphId::new(id), location, &mut scratch, &mut pen).ok()?;
-        Some(pen.0)
+        (!pen.non_finite && pen.max_y.is_finite()).then_some(pen.max_y)
     };
     let x_height = top(O)?;
     let cap_height = top(X)?;
