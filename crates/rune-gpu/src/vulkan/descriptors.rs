@@ -521,6 +521,9 @@ impl Drop for VulkanTextureViewInner {
             owner.last_used_serial.fetch_max(used, Ordering::AcqRel);
             return;
         }
+        if self.raw == vk::ImageView::null() {
+            return;
+        }
         if self.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
             // Enqueue and flush dependent framebuffers before retiring the `VkImageView`
             // (only `RENDER_ATTACHMENT` views can enter `FramebufferCache`).
@@ -548,6 +551,11 @@ impl VulkanTextureView {
             return Self { inner: owner };
         }
         debug_assert!(owner.owner.is_none(), "cached swapchain view owner must be root");
+        debug_assert_ne!(
+            owner.raw,
+            vk::ImageView::null(),
+            "cached swapchain view owner must have non-null VkImageView",
+        );
         Self {
             inner: Arc::new(VulkanTextureViewInner {
                 shared: Arc::clone(&owner.shared),

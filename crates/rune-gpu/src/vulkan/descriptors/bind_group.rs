@@ -329,7 +329,7 @@ impl VulkanBindGroup {
                     } else {
                         (TextureUsages::TEXTURE_BINDING, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                     };
-                    if !view.usage().contains(req_usage) {
+                    if !view.usage().contains(req_usage) || view.raw() == vk::ImageView::null() {
                         return Err(VulkanError::InvalidArgument("texture view lacks required binding usage"));
                     }
                     img_infos.push(vk::DescriptorImageInfo {
@@ -367,7 +367,7 @@ impl VulkanBindGroup {
                     };
                     for view in *views {
                         check_same_device(shared, &view.inner.shared)?;
-                        if !view.usage().contains(req_usage) {
+                        if !view.usage().contains(req_usage) || view.raw() == vk::ImageView::null() {
                             return Err(VulkanError::InvalidArgument("texture view lacks required binding usage"));
                         }
                         img_infos.push(vk::DescriptorImageInfo {
@@ -389,7 +389,9 @@ impl VulkanBindGroup {
                     check_same_device(shared, &ext.shared)?;
                     let img_start = img_infos.len();
                     for plane in ext.planes() {
-                        if !plane.usage().contains(TextureUsages::TEXTURE_BINDING) {
+                        if !plane.usage().contains(TextureUsages::TEXTURE_BINDING)
+                            || plane.raw() == vk::ImageView::null()
+                        {
                             return Err(VulkanError::InvalidArgument("external texture plane lacks TEXTURE_BINDING usage"));
                         }
                         img_infos.push(vk::DescriptorImageInfo {
