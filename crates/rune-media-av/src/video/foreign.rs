@@ -10,12 +10,21 @@ use rune_audio::{
 };
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// A WAV's sizes are 32-bit: at most this many 16-bit samples (about 6 hours of 48 kHz stereo).
 const MAX_SAMPLES: u64 = (u32::MAX as u64 - 36) / 2;
 const TOO_LONG: &str = "too long to decode (a WAV holds about 6 hours of 48 kHz stereo)";
 const NS_PER_SEC: u128 = 1_000_000_000;
+/// Prefix for per-clip private temporary directories under `std::env::temp_dir()`.
+const DIR_PREFIX: &str = "rune-audio-";
+const MAX_TEMP_ATTEMPTS: usize = 64;
+const STALE_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+#[cfg(unix)]
+type OwnerId = u32;
+#[cfg(not(unix))]
+type OwnerId = ();
 
 /// What a decode produced.
 struct Format {
@@ -463,22 +472,185 @@ fn header(rate: u32, channels: u16, samples: u64) -> Result<[u8; 44], String> {
     Ok(h)
 }
 
-/// A decoded clip on disk for AVPlayer, removed when dropped.
-pub(super) struct Wav(PathBuf);
+fn temp_base() -> PathBuf {
+    let raw = std::env::temp_dir();
+    std::fs::canonicalize(&raw).unwrap_or(raw)
+}
+
+fn random_hex(pid: u32, seq: u64, attempt: usize) -> rune_core::blake3::HexString {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher as _;
+    use std::time::UNIX_EPOCH;
+
+    let mut hasher = rune_core::blake3::Hasher::new();
+    hasher.update(&pid.to_le_bytes());
+    hasher.update(&seq.to_le_bytes());
+    hasher.update(&(attempt as u64).to_le_bytes());
+    let nanos = rune_core::time::system_now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    hasher.update(&nanos.to_le_bytes());
+    hasher.update(&RandomState::new().hash_one(seq).to_le_bytes());
+    hasher.update(&RandomState::new().hash_one(attempt).to_le_bytes());
+    hasher.finalize().to_hex()
+}
+
+/// Verifies `meta` (from `symlink_metadata`) describes a real non-symlink directory with
+/// owner-only permissions (`mode & 0o077 == 0`) on Unix, returning its owner ID.
+fn verified_private_dir_owner(meta: &std::fs::Metadata) -> Option<OwnerId> {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        if meta.permissions().mode() & 0o077 != 0 {
+            return None;
+        }
+        Some(meta.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        Some(())
+    }
+}
+
+fn is_owned_private_dir(meta: &std::fs::Metadata, expected_owner: OwnerId) -> bool {
+    verified_private_dir_owner(meta) == Some(expected_owner)
+}
+
+fn is_owned_private_file(meta: &std::fs::Metadata, expected_owner: OwnerId) -> bool {
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        meta.permissions().mode() & 0o077 == 0 && meta.uid() == expected_owner
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_owner;
+        true
+    }
+}
+
+/// A private (`0o700` on Unix) temporary directory created atomically for one decoded clip,
+/// removed on drop once empty.
+struct PrivateDir(PathBuf);
+
+impl PrivateDir {
+    fn create(base: &Path) -> std::io::Result<(Self, OwnerId)> {
+        static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+
+        for attempt in 0..MAX_TEMP_ATTEMPTS {
+            let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let hex = random_hex(pid, seq, attempt);
+            let candidate = base.join(format!("{DIR_PREFIX}{pid}-{}", &hex.as_str()[..16]));
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    let meta = match std::fs::symlink_metadata(&candidate) {
+                        Ok(meta) => meta,
+                        Err(err) => {
+                            std::fs::remove_dir(&candidate).ok();
+                            return Err(err);
+                        }
+                    };
+                    if let Some(owner) = verified_private_dir_owner(&meta) {
+                        return Ok((Self(candidate), owner));
+                    }
+                    if !meta.file_type().is_symlink() && meta.is_dir() {
+                        std::fs::remove_dir(&candidate).ok();
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "temporary audio directory is not private",
+                    ));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate unique temporary audio directory",
+        ))
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        std::fs::remove_dir(&self.0).ok();
+    }
+}
+
+fn open_new_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    // `create_new(true)` uses `O_CREAT | O_EXCL` on Unix (never follows symlinks, even dangling)
+    // and `CREATE_NEW` on Windows, failing with `AlreadyExists` on any collision.
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn create_wav_file(dir: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    static FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for attempt in 0..MAX_TEMP_ATTEMPTS {
+        let seq = FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let hex = random_hex(pid, seq, attempt);
+        let path = dir.join(format!("{}.wav", &hex.as_str()[..16]));
+        match open_new_private_file(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique temporary audio file",
+    ))
+}
+
+/// A decoded clip on disk for AVPlayer, removed (along with its private directory) when dropped.
+pub(super) struct Wav {
+    path: PathBuf,
+    _dir: PrivateDir,
+}
 
 impl Wav {
-    /// Decodes an Ogg or WebM clip into a new WAV file, streaming its samples to disk.
+    /// Decodes an Ogg or WebM clip into a new WAV file inside a private temporary directory,
+    /// streaming its samples to disk.
     pub fn decode(bytes: Vec<u8>) -> Result<Self, String> {
+        static SWEPT: AtomicBool = AtomicBool::new(false);
+        let base = temp_base();
+        Self::decode_in(&base, bytes, Some(&SWEPT))
+    }
+
+    fn decode_in(base: &Path, bytes: Vec<u8>, swept: Option<&AtomicBool>) -> Result<Self, String> {
         let io = |e: std::io::Error| format!("can't write decoded audio: {e}");
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join("rune-audio");
-        if NEXT.load(Ordering::Relaxed) == 0 {
-            sweep(&dir);
+        let (dir, owner) = PrivateDir::create(base).map_err(io)?;
+        if swept.is_none_or(|flag| !flag.swap(true, Ordering::AcqRel)) {
+            sweep_stale_dirs(base, owner, &dir.0, STALE_AGE);
         }
-        std::fs::create_dir_all(&dir).map_err(io)?;
-        // Removes the file again on any failure below.
-        let wav = Self(dir.join(format!("{}-{}.wav", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))));
-        let mut out = BufWriter::new(std::fs::File::create(&wav.0).map_err(io)?);
+        let (path, file) = create_wav_file(&dir.0).map_err(io)?;
+        // Constructed only after both `dir` and `path` were created exclusively; `out` is
+        // declared after `wav` so the handle closes before `Wav::drop` unlinks the file and dir.
+        let wav = Self { path, _dir: dir };
+        let mut out = BufWriter::new(file);
         out.write_all(&[0; 44]).map_err(io)?;
         let (mut samples, mut bytes_out) = (0u64, Vec::new());
         let format = decode(&bytes, &mut |chunk| {
@@ -498,32 +670,85 @@ impl Wav {
         let mut file = out.into_inner().map_err(|e| io(e.into_error()))?;
         file.set_len(44 + samples * 2).map_err(io)?;
         file.seek(SeekFrom::Start(0)).and_then(|_| file.write_all(&header)).map_err(io)?;
+        file.flush().map_err(io)?;
+        drop(file);
         Ok(wav)
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 }
 
 impl Drop for Wav {
     fn drop(&mut self) {
-        std::fs::remove_file(&self.0).ok();
+        std::fs::remove_file(&self.path).ok();
     }
 }
 
-/// Removes files a process that didn't exit cleanly left a day or more ago.
-fn sweep(dir: &Path) {
+/// Removes stale `.wav` files left by a process that didn't exit cleanly a day or more ago.
+/// Refuses to enter symlinks, non-directories, or directories that are not owner-only on Unix.
+fn sweep_dir(dir: &Path, expected_owner: OwnerId, max_age: std::time::Duration) {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return };
+    if !is_owned_private_dir(&meta, expected_owner) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let day = std::time::Duration::from_secs(24 * 60 * 60);
     for entry in entries.flatten() {
         if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
             continue;
         }
-        let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > day));
-        if old {
-            std::fs::remove_file(entry.path()).ok();
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("wav") {
+            continue;
         }
+        let Ok(file_meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !is_owned_private_file(&file_meta, expected_owner) {
+            continue;
+        }
+        let old = file_meta
+            .modified()
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > max_age));
+        if old {
+            std::fs::remove_file(&path).ok();
+        }
+    }
+}
+
+/// Sweeps stale per-clip `rune-audio-*` directories under `base` left by crashed processes.
+/// Never follows symlinks and never enters directories that are not owner-only on Unix.
+fn sweep_stale_dirs(
+    base: &Path,
+    expected_owner: OwnerId,
+    skip: &Path,
+    max_age: std::time::Duration,
+) {
+    let Ok(entries) = std::fs::read_dir(base) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if !name_str.starts_with(DIR_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        if path == skip {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !is_owned_private_dir(&meta, expected_owner) {
+            continue;
+        }
+        let old = meta
+            .modified()
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > max_age));
+        if !old {
+            continue;
+        }
+        sweep_dir(&path, expected_owner, max_age);
+        std::fs::remove_dir(&path).ok();
     }
 }
 
@@ -663,5 +888,275 @@ mod tests {
         buf.push_packet(&lace, 960, None, 48_000);
         buf.flush(&mut sink).unwrap();
         assert_eq!(emitted.len(), 960);
+    }
+
+    struct TestSandbox(PathBuf);
+
+    impl TestSandbox {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "rune-foreign-test-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::remove_dir_all(&dir).ok();
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestSandbox {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    #[test]
+    fn wav_decode_uses_private_random_dir_and_cleans_up_on_drop_and_error() {
+        let sandbox = TestSandbox::new("private-dir");
+        let bytes = fixture("sine-opus.ogg");
+
+        let wav1 = Wav::decode_in(sandbox.path(), bytes.clone(), None).unwrap();
+        let wav2 = Wav::decode_in(sandbox.path(), bytes, None).unwrap();
+
+        let dir1 = wav1.path().parent().unwrap().to_owned();
+        let dir2 = wav2.path().parent().unwrap().to_owned();
+        let path1 = wav1.path().to_owned();
+        let path2 = wav2.path().to_owned();
+
+        assert_ne!(dir1, sandbox.path().join("rune-audio"), "must not use shared rune-audio dir");
+        assert_ne!(dir1, dir2, "each clip gets its own private temp dir");
+        assert_ne!(path1.file_name(), path2.file_name(), "random wav filenames");
+
+        let dir1_name = dir1.file_name().unwrap().to_str().unwrap();
+        assert!(
+            dir1_name.starts_with(&format!("{DIR_PREFIX}{}-", std::process::id())),
+            "unexpected private dir name: {dir1_name}"
+        );
+        let file1_name = path1.file_name().unwrap().to_str().unwrap();
+        assert!(file1_name.ends_with(".wav"), "{file1_name}");
+        assert_ne!(file1_name, format!("{}-0.wav", std::process::id()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir_meta = std::fs::symlink_metadata(&dir1).unwrap();
+            assert!(!dir_meta.file_type().is_symlink() && dir_meta.is_dir());
+            assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+
+            let file_meta = std::fs::symlink_metadata(&path1).unwrap();
+            assert!(!file_meta.file_type().is_symlink() && file_meta.is_file());
+            assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
+        }
+
+        drop(wav1);
+        drop(wav2);
+        assert!(!path1.exists(), "wav1 removed on drop");
+        assert!(!dir1.exists(), "private dir1 removed on drop");
+        assert!(!path2.exists(), "wav2 removed on drop");
+        assert!(!dir2.exists(), "private dir2 removed on drop");
+
+        // A failed decode must not leave either the file or its private directory behind.
+        assert!(Wav::decode_in(sandbox.path(), b"OggS but not really".to_vec(), None).is_err());
+        assert_eq!(std::fs::read_dir(sandbox.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wav_decode_ignores_preexisting_symlinks_and_preserves_victim_files() {
+        use std::os::unix::fs::symlink;
+        use std::time::Duration;
+
+        let sandbox = TestSandbox::new("symlink-safe");
+        let victim = sandbox.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        let victim_wav = victim.join("important.wav");
+        let victim_txt = victim.join("notes.txt");
+        let old_time = rune_core::time::system_now() - Duration::from_secs(48 * 60 * 60);
+        for p in [&victim_wav, &victim_txt] {
+            let mut f = std::fs::File::create(p).unwrap();
+            f.write_all(b"keep-me").unwrap();
+            f.set_modified(old_time).unwrap();
+        }
+
+        let shared_link = sandbox.path().join("rune-audio");
+        let prefixed_link = sandbox.path().join("rune-audio-99999-deadbeef01234567");
+        symlink(&victim, &shared_link).unwrap();
+        symlink(&victim, &prefixed_link).unwrap();
+
+        let wav = Wav::decode_in(sandbox.path(), fixture("sine-opus.ogg"), None).unwrap();
+        assert_ne!(wav.path().parent().unwrap(), shared_link.as_path());
+        assert_ne!(wav.path().parent().unwrap(), prefixed_link.as_path());
+        assert!(std::fs::symlink_metadata(&shared_link).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&prefixed_link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&victim_wav).unwrap(), b"keep-me");
+        assert_eq!(std::fs::read(&victim_txt).unwrap(), b"keep-me");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_new_private_file_refuses_symlinks_and_existing_files_without_truncating() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let sandbox = TestSandbox::new("open-new");
+        let victim = sandbox.path().join("victim.txt");
+        std::fs::write(&victim, b"do-not-overwrite").unwrap();
+
+        let live_link = sandbox.path().join("live.wav");
+        symlink(&victim, &live_link).unwrap();
+        let err = open_new_private_file(&live_link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-overwrite");
+        assert!(std::fs::symlink_metadata(&live_link).unwrap().file_type().is_symlink());
+
+        let missing = sandbox.path().join("missing.txt");
+        let dangling_link = sandbox.path().join("dangling.wav");
+        symlink(&missing, &dangling_link).unwrap();
+        let err = open_new_private_file(&dangling_link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!missing.exists(), "dangling symlink target must not be created");
+        assert!(std::fs::symlink_metadata(&dangling_link).unwrap().file_type().is_symlink());
+
+        let err = open_new_private_file(&victim).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-overwrite");
+
+        let fresh = sandbox.path().join("fresh.wav");
+        let _file = open_new_private_file(&fresh).unwrap();
+        let mode = std::fs::symlink_metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_dir_rejects_symlinks_non_private_modes_and_wrong_owner() {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _, symlink};
+        use std::time::Duration;
+
+        let sandbox = TestSandbox::new("sweep-dir");
+        let old_time = rune_core::time::system_now() - Duration::from_secs(48 * 60 * 60);
+
+        let make_aged_file = |path: &Path, mode: u32| {
+            let mut f = open_new_private_file(path).unwrap();
+            f.write_all(b"data").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            f.set_modified(old_time).unwrap();
+        };
+
+        let victim_dir = sandbox.path().join("victim-dir");
+        std::fs::DirBuilder::new().mode(0o700).create(&victim_dir).unwrap();
+        let owner = std::fs::symlink_metadata(&victim_dir).unwrap().uid();
+        let victim_wav = victim_dir.join("aged.wav");
+        make_aged_file(&victim_wav, 0o600);
+
+        // 1. Symlink directory must never be followed.
+        let dir_link = sandbox.path().join("link-dir");
+        symlink(&victim_dir, &dir_link).unwrap();
+        sweep_dir(&dir_link, owner, STALE_AGE);
+        assert!(victim_wav.exists(), "symlink target file must not be deleted");
+
+        // 2. Wrong expected owner must be rejected.
+        sweep_dir(&victim_dir, owner.wrapping_add(1), STALE_AGE);
+        assert!(victim_wav.exists(), "dir with mismatched owner must not be swept");
+
+        // 3. Non-private (0o755) directory must be rejected.
+        let wide_dir = sandbox.path().join("wide-dir");
+        std::fs::DirBuilder::new().mode(0o755).create(&wide_dir).unwrap();
+        std::fs::set_permissions(&wide_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wide_wav = wide_dir.join("aged.wav");
+        make_aged_file(&wide_wav, 0o600);
+        sweep_dir(&wide_dir, owner, STALE_AGE);
+        assert!(wide_wav.exists(), "non-0700 directory must not be swept");
+
+        // 4. Legitimate 0o700 owned directory: delete only aged 0o600 regular .wav files.
+        let private_dir = sandbox.path().join("private-dir");
+        std::fs::DirBuilder::new().mode(0o700).create(&private_dir).unwrap();
+        let stale_wav = private_dir.join("stale.wav");
+        let fresh_wav = private_dir.join("fresh.wav");
+        let world_wav = private_dir.join("world.wav");
+        let stale_txt = private_dir.join("note.txt");
+        let link_wav = private_dir.join("link.wav");
+        make_aged_file(&stale_wav, 0o600);
+        open_new_private_file(&fresh_wav).unwrap().write_all(b"new").unwrap();
+        make_aged_file(&world_wav, 0o644);
+        make_aged_file(&stale_txt, 0o600);
+        symlink(&victim_wav, &link_wav).unwrap();
+
+        sweep_dir(&private_dir, owner, STALE_AGE);
+        assert!(!stale_wav.exists(), "aged private .wav should be swept");
+        assert!(fresh_wav.exists(), "fresh .wav must remain");
+        assert!(world_wav.exists(), "non-0600 .wav must not be swept");
+        assert!(stale_txt.exists(), "non-.wav file must not be swept");
+        assert!(std::fs::symlink_metadata(&link_wav).unwrap().file_type().is_symlink());
+        assert!(victim_wav.exists(), "symlinked .wav target must not be deleted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_stale_dirs_removes_only_aged_owned_private_prefixed_dirs() {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _, symlink};
+        use std::time::Duration;
+
+        let sandbox = TestSandbox::new("sweep-stale");
+
+        let stale_dir = sandbox.path().join("rune-audio-1-stale");
+        std::fs::DirBuilder::new().mode(0o700).create(&stale_dir).unwrap();
+        let owner = std::fs::symlink_metadata(&stale_dir).unwrap().uid();
+        open_new_private_file(&stale_dir.join("clip.wav")).unwrap().write_all(b"old").unwrap();
+
+        let wide_dir = sandbox.path().join("rune-audio-2-wide");
+        std::fs::DirBuilder::new().mode(0o755).create(&wide_dir).unwrap();
+        std::fs::set_permissions(&wide_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wide_wav = wide_dir.join("clip.wav");
+        open_new_private_file(&wide_wav).unwrap().write_all(b"keep").unwrap();
+
+        let victim_dir = sandbox.path().join("victim");
+        std::fs::DirBuilder::new().mode(0o700).create(&victim_dir).unwrap();
+        let victim_wav = victim_dir.join("clip.wav");
+        open_new_private_file(&victim_wav).unwrap().write_all(b"keep").unwrap();
+        let link_dir = sandbox.path().join("rune-audio-3-link");
+        symlink(&victim_dir, &link_dir).unwrap();
+
+        let active_dir = sandbox.path().join("rune-audio-4-active");
+        std::fs::DirBuilder::new().mode(0o700).create(&active_dir).unwrap();
+        let active_wav = active_dir.join("clip.wav");
+        open_new_private_file(&active_wav).unwrap().write_all(b"active").unwrap();
+
+        let unrelated_dir = sandbox.path().join("other-dir");
+        std::fs::DirBuilder::new().mode(0o700).create(&unrelated_dir).unwrap();
+        let unrelated_wav = unrelated_dir.join("clip.wav");
+        open_new_private_file(&unrelated_wav).unwrap().write_all(b"other").unwrap();
+
+        std::thread::sleep(Duration::from_millis(15));
+        sweep_stale_dirs(sandbox.path(), owner, &active_dir, Duration::from_millis(1));
+
+        assert!(!stale_dir.exists(), "aged private rune-audio-* dir should be removed");
+        assert!(wide_wav.exists(), "non-private dir must not be swept");
+        assert!(std::fs::symlink_metadata(&link_dir).unwrap().file_type().is_symlink());
+        assert!(victim_wav.exists(), "symlinked dir target must not be swept");
+        assert!(active_wav.exists(), "skip dir must not be swept");
+        assert!(unrelated_wav.exists(), "unrelated dir must not be swept");
+    }
+
+    #[test]
+    fn wav_decode_default_uses_private_non_shared_dir_and_cleans_up() {
+        let wav = Wav::decode(fixture("sine-opus.ogg")).unwrap();
+        let path = wav.path().to_owned();
+        let parent = path.parent().unwrap().to_owned();
+        assert_ne!(parent.file_name().and_then(|n| n.to_str()), Some("rune-audio"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::symlink_metadata(&parent).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        drop(wav);
+        assert!(!path.exists(), "wav removed on drop");
+        assert!(!parent.exists(), "private parent dir removed on drop");
     }
 }

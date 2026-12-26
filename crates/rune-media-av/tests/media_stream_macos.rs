@@ -54,11 +54,17 @@ fn main() {
         out
     }
 
-    /// Every file in the temporary folder Rune's decoded-audio path would use.
+    /// Every temporary decoded-audio directory this process's foreign-audio path would create.
     fn decoded_audio_files() -> Vec<String> {
-        let dir = std::env::temp_dir().join("rune-audio");
-        let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
-        let mut names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let prefix = format!("rune-audio-{}-", std::process::id());
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return Vec::new() };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                (name == "rune-audio" || name.starts_with(&prefix)).then_some(name)
+            })
+            .collect();
         names.sort();
         names
     }
