@@ -140,8 +140,11 @@ impl PortalPageSetup {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{build_lp_args, build_lpr_args, has_display_env};
+    use crate::open_url::instance::linux::{
+        ensure_own_private_dir, is_own_private_dir, own_temp_dir_in,
+    };
     use crate::print::{
-        PreparedSource, PrintError, PrintOptions, PrintOutcome, PrintResult, pdf,
+        PreparedSource, PrintError, PrintOptions, PrintOutcome, PrintResult, pdf, random_hex_128,
     };
 
     fn has_display() -> bool {
@@ -175,37 +178,166 @@ impl PortalPageSetup {
             .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
     }
 
-    struct TempPdfFile {
-        path: PathBuf,
-        #[cfg_attr(not(feature = "dbus"), allow(dead_code))]
-        file: File,
+    const MAX_TEMP_ATTEMPTS: usize = 64;
+
+    /// Resolves or creates a private (`0o700`, owned by this user) print directory under `base`,
+    /// reusing [`own_temp_dir_in`] (`<base>/rune-print-<uid>`). If an unsafe entry already
+    /// occupies that path (for example a symlink or directory owned by another user or with
+    /// group/world permissions), allocates an unpredictable `0o700` sibling directory marked
+    /// ephemeral (`owns_dir = true`) so `TempPdfFile` removes it on drop.
+    fn resolve_print_dir_in(base: &Path) -> Result<(PathBuf, bool), PrintError> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        if let Some(primary) = own_temp_dir_in(base, "rune-print") {
+            return Ok((primary, false));
+        }
+
+        for _ in 0..MAX_TEMP_ATTEMPTS {
+            let token = random_hex_128().map_err(|e| {
+                PrintError::Failed(format!("failed to generate temporary print directory name: {e}"))
+            })?;
+            let candidate = base.join(format!("rune-print-{token}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => {
+                    if is_own_private_dir(&candidate) {
+                        return Ok((candidate, true));
+                    }
+                    std::fs::remove_dir(&candidate).ok();
+                    return Err(PrintError::Failed(
+                        "created temporary print directory did not retain mode 0700".into(),
+                    ));
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(PrintError::Failed(format!(
+                        "failed to create temporary print directory: {e}"
+                    )));
+                }
+            }
+        }
+        Err(PrintError::Failed(
+            "could not allocate private temporary print directory".into(),
+        ))
+    }
+
+    fn private_print_dir() -> Result<(PathBuf, bool), PrintError> {
+        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|d| d.is_absolute() && is_own_private_dir(d))
+        {
+            let sub = xdg.join("rune-print");
+            if ensure_own_private_dir(&sub) {
+                return Ok((sub, false));
+            }
+        }
+        resolve_print_dir_in(&std::env::temp_dir())
+    }
+
+    fn next_random_pdf_name() -> Result<String, PrintError> {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let token = random_hex_128().map_err(|e| {
+            PrintError::Failed(format!("failed to generate temporary print PDF name: {e}"))
+        })?;
+        Ok(format!("rune-print-{pid}-{seq}-{token}.pdf"))
+    }
+
+    pub(super) struct TempPdfFile {
+        pub(super) path: PathBuf,
+        #[cfg_attr(not(any(feature = "dbus", test)), allow(dead_code))]
+        pub(super) file: File,
+        ephemeral_dir: Option<PathBuf>,
     }
 
     impl TempPdfFile {
-        fn create(bytes: &[u8]) -> Result<Self, PrintError> {
-            static SEQ: AtomicU64 = AtomicU64::new(1);
-            let pid = std::process::id();
-            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("rune-print-{pid}-{seq}.pdf"));
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(|e| {
-                    PrintError::Failed(format!("failed to create temporary print PDF: {e}"))
-                })?;
-            if let Err(e) = file.write_all(bytes).and_then(|()| file.seek(SeekFrom::Start(0))) {
-                std::fs::remove_file(&path).ok();
-                return Err(PrintError::Failed(format!("failed to write temporary print PDF: {e}")));
+        pub(super) fn create(bytes: &[u8]) -> Result<Self, PrintError> {
+            let (dir, owns_dir) = private_print_dir()?;
+            Self::create_in_resolved_dir(dir, owns_dir, bytes, next_random_pdf_name)
+        }
+
+        #[cfg(test)]
+        pub(super) fn create_in_base(base: &Path, bytes: &[u8]) -> Result<Self, PrintError> {
+            let (dir, owns_dir) = resolve_print_dir_in(base)?;
+            Self::create_in_resolved_dir(dir, owns_dir, bytes, next_random_pdf_name)
+        }
+
+        pub(super) fn create_in_resolved_dir(
+            dir: PathBuf,
+            owns_dir: bool,
+            bytes: &[u8],
+            mut next_name: impl FnMut() -> Result<String, PrintError>,
+        ) -> Result<Self, PrintError> {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let ephemeral_dir = owns_dir.then(|| dir.clone());
+            let mut opened = None;
+            for _ in 0..MAX_TEMP_ATTEMPTS {
+                let name = match next_name() {
+                    Ok(name) => name,
+                    Err(e) => {
+                        if let Some(ref d) = ephemeral_dir {
+                            std::fs::remove_dir(d).ok();
+                        }
+                        return Err(e);
+                    }
+                };
+                let path = dir.join(name);
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&path)
+                {
+                    Ok(file) => {
+                        opened = Some((path, file));
+                        break;
+                    }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        if let Some(ref d) = ephemeral_dir {
+                            std::fs::remove_dir(d).ok();
+                        }
+                        return Err(PrintError::Failed(format!(
+                            "failed to create temporary print PDF: {e}"
+                        )));
+                    }
+                }
             }
-            Ok(Self { path, file })
+            let Some((path, mut file)) = opened else {
+                if let Some(ref d) = ephemeral_dir {
+                    std::fs::remove_dir(d).ok();
+                }
+                return Err(PrintError::Failed(
+                    "failed to allocate unique temporary print PDF".into(),
+                ));
+            };
+            if let Err(e) = file
+                .write_all(bytes)
+                .and_then(|()| file.flush())
+                .and_then(|()| file.seek(SeekFrom::Start(0)))
+            {
+                drop(file);
+                std::fs::remove_file(&path).ok();
+                if let Some(ref d) = ephemeral_dir {
+                    std::fs::remove_dir(d).ok();
+                }
+                return Err(PrintError::Failed(format!(
+                    "failed to write temporary print PDF: {e}"
+                )));
+            }
+            Ok(Self { path, file, ephemeral_dir })
         }
     }
 
     impl Drop for TempPdfFile {
         fn drop(&mut self) {
             std::fs::remove_file(&self.path).ok();
+            if let Some(ref dir) = self.ephemeral_dir {
+                std::fs::remove_dir(dir).ok();
+            }
         }
     }
 
@@ -422,3 +554,7 @@ impl PortalPageSetup {
         print_with_cli(&temp.path, options)
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "linux_tests.rs"]
+mod tests;
