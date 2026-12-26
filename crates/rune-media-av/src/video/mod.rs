@@ -48,7 +48,21 @@ mod android;
 #[cfg(target_os = "android")]
 use self::android as backend;
 mod control;
-#[cfg(all(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")), feature = "ogg-audio"))]
+#[cfg(all(
+    any(
+        all(target_os = "macos", feature = "macos-media"),
+        all(target_os = "ios", feature = "ios-media"),
+        all(test, not(target_family = "wasm")),
+    ),
+    feature = "ogg-audio"
+))]
+#[cfg_attr(
+    not(any(
+        all(target_os = "macos", feature = "macos-media"),
+        all(target_os = "ios", feature = "ios-media"),
+    )),
+    allow(dead_code)
+)]
 mod foreign;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
