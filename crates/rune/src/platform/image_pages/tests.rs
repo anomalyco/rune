@@ -3,24 +3,7 @@
 use super::*;
 
 fn fake_image(page: usize, pages: u32) -> Image {
-    Image {
-        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-        base: os::ImageBase::from_ptr(std::ptr::null()),
-        page,
-        stamp: 0x1234_5678,
-        size: pages.saturating_mul(page as u32),
-        pages,
-        #[cfg(all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        exec: vec![(0, pages)],
-        #[cfg(target_os = "macos")]
-        text: vec![(0, pages)],
-        sections: vec![(0, pages)],
-        #[cfg(target_os = "macos")]
-        extra_layers: Vec::new(),
-    }
+    Image::for_test(page, pages)
 }
 
 #[test]
@@ -70,8 +53,8 @@ fn rlp2_codec_roundtrips_and_rejects_malformed_inputs() {
     // Declared count exceeding max_list_pages rejected even if length header lied.
     let mut huge_count = Vec::from([0u8; 16]);
     huge_count[0..4].copy_from_slice(&MAGIC.to_le_bytes());
-    huge_count[4..8].copy_from_slice(&img.stamp.to_le_bytes());
-    huge_count[8..12].copy_from_slice(&img.size.to_le_bytes());
+    huge_count[4..8].copy_from_slice(&img.stamp().to_le_bytes());
+    huge_count[8..12].copy_from_slice(&img.size().to_le_bytes());
     huge_count[12..16].copy_from_slice(&(img.max_list_pages() + 1).to_le_bytes());
     assert_eq!(decode(&huge_count, &img), None);
 
@@ -233,29 +216,141 @@ fn generalized_macos_bundle_local_dylib_matching() {
     assert!(!is_bundle_local_dylib("/tmp/aé.x", &utf8_roots));
 }
 
+#[test]
+fn zero_page_and_synthetic_images_fail_closed_safely() {
+    let zero_page = fake_image(0, 16);
+    assert_eq!(zero_page.max_list_pages(), 0);
+    let encoded = encode(&[(0, 4)], &zero_page);
+    assert_eq!(decode(&encoded, &zero_page), None);
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    {
+        assert_eq!(held_pages(&zero_page), None);
+        let synthetic = fake_image(4096, 16);
+        assert_eq!(
+            held_pages(&synthetic),
+            None,
+            "synthetic test Image has no live OS base and must never dereference memory"
+        );
+    }
+}
+
+#[test]
+fn pe_header_parser_validates_mz_pe_optional_header_and_checked_offsets() {
+    const PAGE: usize = 4096;
+    const RO: u32 = 0x4000_0000;
+    const RW: u32 = 0x4000_0000 | 0x8000_0000;
+    const DISCARDABLE: u32 = 0x4000_0000 | 0x0200_0000;
+
+    let build = |pe_off: usize,
+                 stamp: u32,
+                 optional_size: u16,
+                 image_size: u32,
+                 sections: &[(&[u8; 8], u32, u32, u32)]| {
+        let mut buf = vec![0u8; PAGE];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3c..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+        buf[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        buf[pe_off + 6..pe_off + 8].copy_from_slice(&(sections.len() as u16).to_le_bytes());
+        buf[pe_off + 8..pe_off + 12].copy_from_slice(&stamp.to_le_bytes());
+        buf[pe_off + 20..pe_off + 22].copy_from_slice(&optional_size.to_le_bytes());
+        let opt = pe_off + 24;
+        if usize::from(optional_size) >= 60 {
+            buf[opt + 56..opt + 60].copy_from_slice(&image_size.to_le_bytes());
+        }
+        let table = opt + usize::from(optional_size);
+        for (i, &(name, vsize, rva, flags)) in sections.iter().enumerate() {
+            let at = table + i * 40;
+            buf[at..at + 8].copy_from_slice(name);
+            buf[at + 8..at + 12].copy_from_slice(&vsize.to_le_bytes());
+            buf[at + 12..at + 16].copy_from_slice(&rva.to_le_bytes());
+            buf[at + 36..at + 40].copy_from_slice(&flags.to_le_bytes());
+        }
+        buf
+    };
+
+    let valid = build(
+        0x80,
+        0xdead_beef,
+        240,
+        64 * PAGE as u32,
+        &[
+            (b".text\0\0\0", 10 * PAGE as u32, PAGE as u32, RO),
+            (b".rdata\0\0", 5 * PAGE as u32 + 12, 16 * PAGE as u32, RO),
+            (b".rdata\0\0", PAGE as u32, 24 * PAGE as u32, RW),
+            (b".text\0\0\0", PAGE as u32, 26 * PAGE as u32, DISCARDABLE),
+            (b".data\0\0\0", PAGE as u32, 28 * PAGE as u32, RO),
+            (b".text\0\0\0", 10 * PAGE as u32, 60 * PAGE as u32, RO),
+        ],
+    );
+    assert_eq!(
+        parse_pe_header_for_test(&valid),
+        Some((0xdead_beef, 64 * PAGE as u32, 64, vec![(1, 10), (16, 6)]))
+    );
+
+    // Missing DOS "MZ" magic.
+    let mut no_mz = valid.clone();
+    no_mz[0] = b'X';
+    assert_eq!(parse_pe_header_for_test(&no_mz), None);
+
+    // Missing "PE\0\0" signature.
+    let mut no_pe = valid.clone();
+    no_pe[0x80] = b'X';
+    assert_eq!(parse_pe_header_for_test(&no_pe), None);
+
+    // Truncated optional header (< 60 bytes, cannot contain SizeOfImage at +56..+60).
+    let short_opt = build(0x80, 1, 56, 16 * PAGE as u32, &[]);
+    assert_eq!(parse_pe_header_for_test(&short_opt), None);
+
+    // Wrapping e_lfanew (`pe + 24 + 60` wraps on 32-bit usize without checked math).
+    let mut wrap_pe = vec![0u8; PAGE];
+    wrap_pe[0..2].copy_from_slice(b"MZ");
+    wrap_pe[0x3c..0x40].copy_from_slice(&(u32::MAX - 40).to_le_bytes());
+    assert_eq!(parse_pe_header_for_test(&wrap_pe), None);
+
+    // Overflowing section table (`table + count * 40`).
+    let mut wrap_table = valid;
+    wrap_table[0x86..0x88].copy_from_slice(&u16::MAX.to_le_bytes());
+    wrap_table[0x94..0x96].copy_from_slice(&u16::MAX.to_le_bytes());
+    assert_eq!(parse_pe_header_for_test(&wrap_table), None);
+
+    // Wrapping section virtual size (`rva % PAGE + vsize` overflows u32).
+    let wrap_sec = build(
+        0x80,
+        1,
+        240,
+        16 * PAGE as u32,
+        &[(b".text\0\0\0", u32::MAX, PAGE as u32 + 16, RO)],
+    );
+    assert_eq!(
+        parse_pe_header_for_test(&wrap_sec),
+        Some((1, 16 * PAGE as u32, 16, Vec::new()))
+    );
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[test]
 fn live_os_image_and_held_pages_on_current_test_binary() {
-    let img = os::image().expect("os::image() should inspect the running test binary");
-    assert!(img.page.is_power_of_two() && img.page >= 4096);
-    assert!(img.pages > 0);
-    assert!(!img.sections.is_empty());
-    assert!(img.size > 0);
+    let img = current_image().expect("current_image() should inspect the running test binary");
+    assert!(img.page().is_power_of_two() && img.page() >= 4096);
+    assert!(img.pages() > 0);
+    assert!(!img.sections().is_empty());
+    assert!(img.size() > 0);
 
-    // Every reported section must lie inside [0, img.pages).
-    for &(first, len) in &img.sections {
+    // Every reported section must lie inside [0, img.pages()).
+    for &(first, len) in img.sections() {
         assert!(len > 0);
-        assert!(first.checked_add(len).is_some_and(|end| end <= img.pages));
+        assert!(first.checked_add(len).is_some_and(|end| end <= img.pages()));
     }
 
-    if let Some(runs) = os::held(&img) {
+    if let Some(runs) = held_pages(&img) {
         assert!(
             !runs.is_empty(),
             "running binary should have resident pages"
         );
         for &(first, len) in &runs {
             assert!(len > 0);
-            assert!(first.checked_add(len).is_some_and(|end| end <= img.pages));
+            assert!(first.checked_add(len).is_some_and(|end| end <= img.pages()));
         }
     }
 }
