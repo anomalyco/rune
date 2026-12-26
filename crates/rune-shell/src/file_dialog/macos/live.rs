@@ -342,8 +342,12 @@ fn apply_common_panel_fields(
     if let Some(title) = title {
         panel.set_title(Some(&NSString::from_str(title)));
     }
-    if let Some(dir_str) = directory.and_then(|d| d.to_str()) {
-        let url = NSURL::file_url_with_path_is_directory(&NSString::from_str(dir_str), true);
+    if let Some(url) = directory
+        .and_then(|d| d.to_str())
+        .and_then(|dir_str| {
+            NSURL::file_url_with_path_is_directory(&NSString::from_str(dir_str), true)
+        })
+    {
         panel.set_directory_url(Some(&url));
     }
     if let Some(prompt) = prompt {

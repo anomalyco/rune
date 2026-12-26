@@ -170,7 +170,7 @@ fn temp() -> PathBuf {
 }
 
 fn url(path: &Path) -> Option<Retained<NSURL>> {
-    Some(NSURL::file_url_with_path(&NSString::from_str(path.to_str()?)))
+    NSURL::file_url_with_path(&NSString::from_str(path.to_str()?))
 }
 
 /// Reads `path` directly behind `[MAGIC | key]` in a single pre-reserved buffer (including 1

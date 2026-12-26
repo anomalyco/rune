@@ -112,7 +112,8 @@ fn url(source: &MediaSource) -> Result<Retained<NSURL>, String> {
                 return Err(format!("not a file: {}", path.display()));
             }
             let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
-            Ok(NSURL::file_url_with_path(&NSString::from_str(&path.to_string_lossy())))
+            NSURL::file_url_with_path(&NSString::from_str(&path.to_string_lossy()))
+                .ok_or_else(|| format!("invalid file path: {}", path.display()))
         }
         MediaSource::Stream(stream) => {
             Err(format!("in-memory {} media is opened by its stream loader", stream.ext()))
