@@ -44,6 +44,25 @@ use crate::Pixels;
 #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
 #[doc(hidden)] pub mod windows;
 
+/// Generates a 128-bit lowercase hex token from OS cryptographic entropy (`rune-rand`) for
+/// unpredictable temporary print filenames and fallback directories.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(target_os = "linux", target_os = "windows", test, feature = "test-hooks")
+))]
+pub(crate) fn random_hex_128() -> std::io::Result<String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0u8; 16];
+    rune_rand::fill_os_random(&mut bytes)
+        .map_err(|e| std::io::Error::other(format!("OS entropy unavailable: {e}")))?;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    Ok(out)
+}
+
 /// Default print job name when none is supplied or the provided name is blank.
 pub const DEFAULT_JOB_NAME: &str = "Document";
 

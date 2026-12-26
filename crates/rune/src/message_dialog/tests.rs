@@ -330,13 +330,66 @@ fn linux_display_zenity_and_kdialog_plans() {
     // kdialog fallback for 1, 2, and 3 buttons.
     let k1 = linux::build_kdialog_plan(&single);
     assert!(k1.args.iter().any(|a| a == "--error"));
+    assert!(
+        k1.args
+            .iter()
+            .any(|a| a == "<qt><div style=\"white-space:pre-wrap\">Fatal &lt;error&gt; &amp; abort</div></qt>")
+    );
+    assert!(!k1.args.iter().any(|a| a.contains("<error>")));
     assert_eq!(linux::parse_kdialog_output(Some(0), &k1), MessageResult::Clicked(0));
     assert_eq!(linux::parse_kdialog_output(Some(1), &k1), MessageResult::Dismissed);
 
     let k3 = linux::build_kdialog_plan(&three);
     assert!(k3.args.iter().any(|a| a == "--warningyesnocancel"));
+    assert!(
+        k3.args
+            .iter()
+            .any(|a| a == "<qt><div style=\"white-space:pre-wrap\">Save changes?<br><br>Unsaved edits will be lost.</div></qt>")
+    );
     assert_eq!(linux::parse_kdialog_output(Some(0), &k3), MessageResult::Clicked(0));
     assert_eq!(linux::parse_kdialog_output(Some(1), &k3), MessageResult::Clicked(1));
     assert_eq!(linux::parse_kdialog_output(Some(2), &k3), MessageResult::Clicked(2));
     assert_eq!(linux::parse_kdialog_output(Some(255), &k3), MessageResult::Dismissed);
+}
+
+#[test]
+fn linux_kdialog_escapes_qt_html_markup_and_line_breaks() {
+    // Plain ASCII without markup or newlines stays unwrapped.
+    assert_eq!(linux::escape_qt_html("Ready"), "Ready");
+    assert_eq!(linux::escape_qt_html("Null\0stripped"), "Nullstripped");
+    assert_eq!(
+        linux::escape_qt_html("a\r\nb\rc\nd"),
+        "<qt><div style=\"white-space:pre-wrap\">a<br>b<br>c<br>d</div></qt>"
+    );
+    // Indented / aligned detail text keeps runs of spaces and tabs via white-space:pre-wrap.
+    assert_eq!(
+        linux::escape_qt_html("  at foo.rs:42\n\tvalue   = 1 < 2"),
+        "<qt><div style=\"white-space:pre-wrap\">  at foo.rs:42<br>\tvalue   = 1 &lt; 2</div></qt>"
+    );
+
+    let injected = MessageDialog::new("Confirm")
+        .message("Open <a href='https://evil.example'><b>invoice</b></a>?")
+        .detail("<img src=\"http://attacker.invalid/pixel\"> & more");
+
+    // 1-button (--msgbox)
+    let p1 = linux::build_kdialog_plan(&injected);
+    let expected = "<qt><div style=\"white-space:pre-wrap\">Open &lt;a href=&#39;https://evil.example&#39;&gt;&lt;b&gt;invoice&lt;/b&gt;&lt;/a&gt;?<br><br>&lt;img src=&quot;http://attacker.invalid/pixel&quot;&gt; &amp; more</div></qt>";
+    assert_eq!(p1.args[0], "--msgbox");
+    assert_eq!(p1.args[1], expected);
+
+    // 2-button (--yesno)
+    let two = injected.clone().ok_cancel("Open", "Cancel");
+    let p2 = linux::build_kdialog_plan(&two);
+    assert_eq!(p2.args[0], "--yesno");
+    assert_eq!(p2.args[1], expected);
+
+    // 3-button (--warningyesnocancel)
+    let three = injected
+        .kind(MessageKind::Warning)
+        .button("Open")
+        .button("Inspect")
+        .button(MessageButton::cancel("Cancel"));
+    let p3 = linux::build_kdialog_plan(&three);
+    assert_eq!(p3.args[0], "--warningyesnocancel");
+    assert_eq!(p3.args[1], expected);
 }

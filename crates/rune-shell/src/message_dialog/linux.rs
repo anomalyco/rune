@@ -153,11 +153,75 @@ const _: () = assert!(std::mem::size_of::<ZenityPlan>() <= 56);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<KdialogPlan>() <= 40);
 
+/// Escapes plain text for `kdialog` message bodies so Qt's `Qt::AutoText` never interprets
+/// untrusted markup (`<a href=...>`, `<img>`, `<b>`, etc.) as rich text.
+///
+/// Strips interior NUL bytes, escapes `&`, `<`, `>`, `"`, and `'`, and maps line breaks (`\r\n`,
+/// `\n`, `\r`) to `<br>`. Whenever any escaping or line-break conversion occurs, wraps the result
+/// in `<qt><div style="white-space:pre-wrap">...</div></qt>` so `Qt::mightBeRichText` parses the
+/// entities and `<br>` breaks back into the original literal text without collapsing runs of
+/// spaces or tabs in aligned/indented detail text (paths, stack traces).
+#[doc(hidden)] pub fn escape_qt_html(s: &str) -> String {
+    const WRAP_PREFIX: &str = "<qt><div style=\"white-space:pre-wrap\">";
+    const WRAP_SUFFIX: &str = "</div></qt>";
+
+    let mut out = String::with_capacity(s.len());
+    let mut needs_qt_wrapper = false;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '&' => {
+                out.push_str("&amp;");
+                needs_qt_wrapper = true;
+            }
+            '<' => {
+                out.push_str("&lt;");
+                needs_qt_wrapper = true;
+            }
+            '>' => {
+                out.push_str("&gt;");
+                needs_qt_wrapper = true;
+            }
+            '"' => {
+                out.push_str("&quot;");
+                needs_qt_wrapper = true;
+            }
+            '\'' => {
+                out.push_str("&#39;");
+                needs_qt_wrapper = true;
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("<br>");
+                needs_qt_wrapper = true;
+            }
+            '\n' => {
+                out.push_str("<br>");
+                needs_qt_wrapper = true;
+            }
+            '\0' => {}
+            other => out.push(other),
+        }
+    }
+    if needs_qt_wrapper {
+        let mut wrapped = String::with_capacity(out.len() + WRAP_PREFIX.len() + WRAP_SUFFIX.len());
+        wrapped.push_str(WRAP_PREFIX);
+        wrapped.push_str(&out);
+        wrapped.push_str(WRAP_SUFFIX);
+        wrapped
+    } else {
+        out
+    }
+}
+
 /// Builds a `kdialog` command plan for `dialog`.
 #[doc(hidden)] pub fn build_kdialog_plan(dialog: &MessageDialog) -> KdialogPlan {
     let buttons = dialog.effective_buttons();
     let cancel_idx = resolve_cancel_button_index(&buttons);
-    let body = combined_body(dialog.message_text(), dialog.detail_text());
+    let raw_body = combined_body(dialog.message_text(), dialog.detail_text());
+    let body = escape_qt_html(&raw_body);
     let mut args = Vec::new();
 
     if !dialog.title_text().is_empty() {
