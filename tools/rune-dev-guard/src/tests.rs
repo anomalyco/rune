@@ -231,3 +231,138 @@ fn crate_context_allows_safe_pub_integer_consts_and_blocks_cross_file_layouts() 
         "pub float const used in another file's static must restart"
     );
 }
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rune-dev-guard-test-{}-{}-{id}", label, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sibling_walk_skips_symlink_cycles_and_dangling_links_without_duplicating_or_failing_open() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("symlink-cycles");
+    let crate_dir = tmp.path().join("crate");
+    std::fs::create_dir_all(&crate_dir).unwrap();
+
+    let theme_before = crate_dir.join("theme.rs");
+    let theme_after = tmp.path().join("theme_after.rs");
+    let other_rs = crate_dir.join("other.rs");
+    std::fs::write(&theme_before, "pub const PAD: f32 = 12.0;\n").unwrap();
+    std::fs::write(&theme_after, "pub const PAD: f32 = 16.0;\n").unwrap();
+    std::fs::write(&other_rs, "static DEFAULT_PAD: f32 = crate::theme::PAD;\n").unwrap();
+
+    // Two ancestor-pointing directory symlinks (would hang 2^D previously) plus a dangling .rs symlink.
+    symlink(&crate_dir, crate_dir.join("l1")).unwrap();
+    symlink(&crate_dir, crate_dir.join("l2")).unwrap();
+    symlink(tmp.path().join("nonexistent.rs"), crate_dir.join("broken.rs")).unwrap();
+    symlink(&other_rs, crate_dir.join("other_link.rs")).unwrap();
+
+    let mut siblings = Vec::new();
+    collect_sibling_rs_files(&crate_dir, Some(&theme_before), &mut siblings)
+        .expect("symlinks should be skipped cleanly");
+    assert_eq!(siblings.len(), 1, "only the real non-edited sibling .rs file should be collected once");
+
+    // Cross-file static pinning PAD must still trigger a restart (no silent fail-open).
+    assert!(matches!(
+        run_guard(&theme_before, &theme_after, Some(&crate_dir), Some(&theme_before)),
+        GuardDecision::RestartNeeded(_)
+    ));
+
+    // Unrelated compatible edit in the same symlink-cyclic crate dir still succeeds.
+    assert_eq!(
+        run_guard(&theme_before, &theme_before, Some(&crate_dir), Some(&theme_before)),
+        GuardDecision::Compatible
+    );
+}
+
+#[test]
+fn crate_dir_errors_and_depth_limit_fail_closed_while_skip_dirs_and_syntax_errors_work() {
+    let tmp = TempDir::new("fail-closed");
+    let crate_dir = tmp.path().join("crate");
+    std::fs::create_dir_all(crate_dir.join("target")).unwrap();
+
+    let theme_before = crate_dir.join("theme.rs");
+    let theme_after = tmp.path().join("theme_after.rs");
+    let invalid_after = tmp.path().join("invalid_after.rs");
+    std::fs::write(&theme_before, "pub const PAD: f32 = 12.0;\n").unwrap();
+    std::fs::write(&theme_after, "pub const PAD: f32 = 16.0;\n").unwrap();
+    std::fs::write(&invalid_after, "pub const PAD: f32 = ;\n").unwrap();
+    // Ignored directories (`target`, `.git`, `node_modules`) must still be skipped even if they hold bad syntax.
+    std::fs::write(crate_dir.join("target/generated.rs"), "fn broken( {").unwrap();
+
+    assert_eq!(
+        run_guard(&theme_before, &theme_after, Some(&crate_dir), Some(&theme_before)),
+        GuardDecision::Compatible,
+        "target/ must be skipped and unpinned pub f32 const edit should patch"
+    );
+
+    // Nonexistent --crate-dir must fail closed rather than silently dropping crate_pinned to None.
+    let missing_dir = tmp.path().join("does-not-exist");
+    assert!(matches!(
+        run_guard(&theme_before, &theme_after, Some(&missing_dir), Some(&theme_before)),
+        GuardDecision::RestartNeeded(reason) if reason.contains("failed to scan crate dir")
+    ));
+
+    // Syntax error in the edited file still reports EditNotReady even if --crate-dir is missing.
+    assert!(matches!(
+        run_guard(&theme_before, &invalid_after, Some(&missing_dir), Some(&theme_before)),
+        GuardDecision::EditNotReady(_)
+    ));
+
+    // Unparseable sibling .rs file must fail closed rather than silently falling back to single-file mode.
+    let bad_sibling_dir = tmp.path().join("bad-sibling");
+    std::fs::create_dir_all(&bad_sibling_dir).unwrap();
+    let bad_before = bad_sibling_dir.join("theme.rs");
+    std::fs::write(&bad_before, "pub const PAD: f32 = 12.0;\n").unwrap();
+    std::fs::write(bad_sibling_dir.join("broken.rs"), "fn nope( {").unwrap();
+    assert!(matches!(
+        run_guard(&bad_before, &theme_after, Some(&bad_sibling_dir), Some(&bad_before)),
+        GuardDecision::RestartNeeded(reason) if reason.contains("failed to parse sibling source")
+    ));
+
+    // Nested directory at exactly MAX_SIBLING_DIR_DEPTH succeeds; one deeper fails closed.
+    let depth_root = tmp.path().join("depth");
+    let mut deepest = depth_root.clone();
+    for _ in 0..MAX_SIBLING_DIR_DEPTH {
+        deepest = deepest.join("d");
+    }
+    std::fs::create_dir_all(&deepest).unwrap();
+    std::fs::write(deepest.join("leaf.rs"), "static X: f32 = crate::theme::PAD;\n").unwrap();
+
+    let mut siblings = Vec::new();
+    collect_sibling_rs_files(&depth_root, None, &mut siblings)
+        .expect("depth equal to MAX_SIBLING_DIR_DEPTH should succeed");
+    assert_eq!(siblings.len(), 1);
+
+    std::fs::create_dir_all(deepest.join("too_deep")).unwrap();
+    let mut overflow = Vec::new();
+    assert!(
+        collect_sibling_rs_files(&depth_root, None, &mut overflow).is_err(),
+        "depth exceeding MAX_SIBLING_DIR_DEPTH must error"
+    );
+    assert!(matches!(
+        run_guard(&theme_before, &theme_after, Some(&depth_root), Some(&theme_before)),
+        GuardDecision::RestartNeeded(reason) if reason.contains("directory depth limit")
+    ));
+}
