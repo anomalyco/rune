@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use rune_http::IoStream;
 
-use super::{is_ip_literal, map_stream_io_err, tls_error};
+use super::{is_ip_literal, map_stream_io_err, tls_error, unauthenticated_eof_error};
 
 /// Caps server-auth breaks per handshake or read so a peer cannot force unbounded renegotiation.
 const MAX_AUTH_BREAKS: usize = 4;
@@ -65,17 +65,17 @@ mod ffi {
 
     /// `SecBase.h` status codes.
     pub(super) const errSecSuccess: OSStatus = 0;
-    pub(super) const errSecIO: OSStatus = -36;
+    pub(in super::super) const errSecIO: OSStatus = -36;
     pub(super) const errSecParam: OSStatus = -50;
     pub(super) const errSecBadReq: OSStatus = -909;
 
     /// `SecureTransport.h` status codes.
     pub(super) const errSSLWouldBlock: OSStatus = -9803;
-    pub(super) const errSSLClosedGraceful: OSStatus = -9805;
-    pub(super) const errSSLClosedAbort: OSStatus = -9806;
-    pub(super) const errSSLClosedNoNotify: OSStatus = -9816;
+    pub(in super::super) const errSSLClosedGraceful: OSStatus = -9805;
+    pub(in super::super) const errSSLClosedAbort: OSStatus = -9806;
+    pub(in super::super) const errSSLClosedNoNotify: OSStatus = -9816;
     /// Also aliased as `errSSLServerAuthCompleted` (`-9841`) in `SecureTransport.h`.
-    pub(super) const errSSLPeerAuthCompleted: OSStatus = -9841;
+    pub(in super::super) const errSSLPeerAuthCompleted: OSStatus = -9841;
 
     /// `SecureTransport.h` enum constants.
     pub(super) const kSSLClientSide: SSLProtocolSide = 1;
@@ -150,6 +150,12 @@ mod ffi {
         pub(super) fn SecCopyErrorMessageString(s: OSStatus, reserved: *mut c_void) -> CFStringRef;
     }
 }
+
+#[cfg(test)]
+pub(super) use ffi::{
+    errSSLClosedAbort, errSSLClosedGraceful, errSSLClosedNoNotify, errSSLPeerAuthCompleted,
+    errSecIO,
+};
 
 /// Owned +1 `CoreFoundation` / `Security.framework` object released via `CFRelease` on drop.
 struct CfRef<T>(NonNull<T>);
@@ -297,12 +303,11 @@ impl Drop for OwnedConnection {
     }
 }
 
-/// Maps an `io::Error` kind to the `OSStatus` expected by Secure Transport, matching
-/// `security-framework`'s `translate_err` (modeled on libcurl's Secure Transport backend).
+/// Maps an `io::Error` kind to the `OSStatus` expected by Secure Transport. Never synthesizes
+/// `errSSLClosedGraceful`, which is reserved for peer-authenticated TLS `close_notify` alerts.
 #[cold]
-fn translate_err(err: &io::Error) -> ffi::OSStatus {
+pub(super) fn translate_err(err: &io::Error) -> ffi::OSStatus {
     match err.kind() {
-        io::ErrorKind::NotFound => ffi::errSSLClosedGraceful,
         io::ErrorKind::ConnectionReset => ffi::errSSLClosedAbort,
         io::ErrorKind::WouldBlock | io::ErrorKind::NotConnected => ffi::errSSLWouldBlock,
         _ => ffi::errSecIO,
@@ -666,6 +671,27 @@ impl NativeStream {
     }
 }
 
+/// Maps Secure Transport close statuses on zero-byte reads per RFC 5246 §7.2.1 / RFC 8446 §6.1.
+///
+/// Only an authenticated TLS `close_notify` (`errSSLClosedGraceful`, with no captured I/O error)
+/// returns `Ok(0)`. `errSSLClosedNoNotify` and `errSSLClosedAbort` return the captured I/O error
+/// or `ErrorKind::UnexpectedEof` so unauthenticated transport closes cannot truncate bodies.
+pub(super) fn map_read_close_status(
+    status: ffi::OSStatus,
+    take_err: impl FnOnce() -> Option<io::Error>,
+) -> Option<io::Result<usize>> {
+    match status {
+        ffi::errSSLClosedGraceful => Some(match take_err() {
+            Some(err) => Err(err),
+            None => Ok(0),
+        }),
+        ffi::errSSLClosedAbort | ffi::errSSLClosedNoNotify => Some(Err(
+            take_err().unwrap_or_else(|| unauthenticated_eof_error(false))
+        )),
+        _ => None,
+    }
+}
+
 impl Read for NativeStream {
     #[allow(unsafe_code)]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -704,10 +730,10 @@ impl Read for NativeStream {
             if nread > 0 {
                 return Ok(nread);
             }
+            if let Some(res) = map_read_close_status(status, || self.take_err()) {
+                return res;
+            }
             match status {
-                ffi::errSSLClosedGraceful | ffi::errSSLClosedAbort | ffi::errSSLClosedNoNotify => {
-                    return Ok(0);
-                }
                 ffi::errSSLPeerAuthCompleted => {
                     check_auth_break(&self.ctx, &self.host, &mut auth_breaks).map_err(|msg| {
                         map_stream_io_err(io::Error::other(msg), "TLS read failed")
