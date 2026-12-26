@@ -10,7 +10,8 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
-use std::ptr::{self, NonNull};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -60,9 +61,31 @@ pub(super) const OFF_THREAD: bool = false;
 const NOT_FOUND: usize = isize::MAX as usize;
 
 /// Completed async results from AppKit's XPC reply queue: `(generation, text_key, byte_ranges)`.
-static ASYNC_DONE: Mutex<Vec<(u64, u64, Vec<(usize, usize)>)>> = Mutex::new(Vec::new());
+/// `None` records a cancelled or failed reply so `drain_async` clears `in_flight` without caching
+/// a false clean result.
+type AsyncDoneEntry = (u64, u64, Option<Vec<(usize, usize)>>);
+static ASYNC_DONE: Mutex<Vec<AsyncDoneEntry>> = Mutex::new(Vec::new());
 static ASYNC_HAS_DONE: AtomicBool = AtomicBool::new(false);
 static LATEST_REQUEST: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn record_async_done(generation: u64, key: u64, ranges: Option<Vec<(usize, usize)>>) {
+    ASYNC_DONE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((generation, key, ranges));
+    ASYNC_HAS_DONE.store(true, Ordering::Release);
+}
+
+#[inline]
+fn catch_ffi_unwind(f: impl FnOnce()) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(f))
+        && let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload)))
+    {
+        // A panicking `Drop` on a caught `panic_any` payload must never unwind into AppKit/XPC.
+        std::mem::forget(nested);
+    }
+}
 
 struct MacAsyncState {
     generation: u64,
@@ -147,8 +170,11 @@ pub(super) fn drain_async(generation: u64, checked: &mut super::CheckedCache) {
             st.last_had_marks = false;
         }
         for (item_gen, key, ranges) in done {
+            if item_gen != generation {
+                continue;
+            }
             st.in_flight.remove(&key);
-            if item_gen == generation {
+            if let Some(ranges) = ranges {
                 checked.clear_overflow();
                 let rc: Rc<[(usize, usize)]> = Rc::from(ranges);
                 st.last_had_marks = !rc.is_empty();
@@ -158,6 +184,109 @@ pub(super) fn drain_async(generation: u64, checked: &mut super::CheckedCache) {
         }
     });
     checked.sync_gauge();
+}
+
+pub(super) fn make_completion(
+    key: u64,
+    generation: u64,
+    req_id: u64,
+    prev_had_marks: bool,
+    text: &str,
+    wake: &Arc<rune_core::live::Wake>,
+) -> RcBlock<dyn Fn(NSInteger, *mut NSArray, *mut NSOrthography, NSInteger) + 'static> {
+    let is_ascii = text.is_ascii();
+    let text_len = text.len();
+    let utf16_bytes = (!is_ascii).then(|| utf16_to_byte_map(text));
+    let weak_wake: Weak<rune_core::live::Wake> = Arc::downgrade(wake);
+
+    RcBlock::new(
+        move |_seq: NSInteger,
+              results: *mut NSArray,
+              _orthography: *mut NSOrthography,
+              _word_count: NSInteger| {
+            let mut recorded = false;
+            catch_ffi_unwind(|| {
+                // SAFETY: AppKit passes null (on XPC failure/cancellation) or a valid
+                // `NSArray<NSTextCheckingResult>` for the callback duration.
+                let Some(arr) = (unsafe { results.as_ref() }) else {
+                    record_async_done(generation, key, None);
+                    recorded = true;
+                    return;
+                };
+                let mut found = Vec::new();
+                for idx in 0..arr.count() {
+                    let Some(raw_item) = arr.object_at_index(idx) else {
+                        continue;
+                    };
+                    if !is_kind_of(&raw_item, class!(NSTextCheckingResult)) {
+                        continue;
+                    }
+                    // SAFETY: Verified above via `isKindOfClass:` that `raw_item` is an `NSTextCheckingResult`.
+                    let item: Retained<NSTextCheckingResult> = unsafe { raw_item.cast() };
+                    if item.result_type().contains(NSTextCheckingType::Spelling) {
+                        let r = item.range();
+                        if r.location == NOT_FOUND || r.length == 0 {
+                            continue;
+                        }
+                        let (u0, u1) = (r.location, r.location.saturating_add(r.length));
+                        if is_ascii {
+                            if u0 < u1 && u1 <= text_len {
+                                found.push((u0, u1));
+                            }
+                        } else if let Some(map) = utf16_bytes.as_deref()
+                            && let (Some(&a), Some(&b)) = (map.get(u0), map.get(u1))
+                            && a < b
+                        {
+                            found.push((a, b));
+                        }
+                    }
+                }
+                let has_marks = !found.is_empty();
+                record_async_done(generation, key, Some(found));
+                recorded = true;
+                if req_id == LATEST_REQUEST.load(Ordering::Acquire) && (has_marks || prev_had_marks)
+                {
+                    super::note_async_arrival();
+                    if let Some(w) = weak_wake.upgrade() {
+                        w.notify();
+                    }
+                }
+            });
+            if !recorded {
+                catch_ffi_unwind(|| record_async_done(generation, key, None));
+            }
+        },
+    )
+}
+
+#[cfg(test)]
+pub(super) fn test_next_request_id() -> u64 {
+    LATEST_REQUEST.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+#[cfg(test)]
+pub(super) fn test_reset_async_state() {
+    ASYNC_HAS_DONE.store(false, Ordering::Release);
+    ASYNC_DONE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    ASYNC_STATE.with_borrow_mut(|st| *st = MacAsyncState::default());
+}
+
+#[cfg(test)]
+pub(super) fn test_seed_in_flight(generation: u64, key: u64) {
+    ASYNC_STATE.with_borrow_mut(|st| {
+        if st.generation != generation {
+            *st = MacAsyncState {
+                generation,
+                ..MacAsyncState::default()
+            };
+        }
+        st.in_flight.insert(key);
+    });
+}
+
+#[cfg(test)]
+pub(super) fn test_is_in_flight(key: u64) -> bool {
+    ASYNC_STATE.with_borrow(|st| st.in_flight.contains(&key))
 }
 
 /// Schedules a non-blocking AppKit XPC spell check for `text` and immediately returns any
@@ -195,66 +324,12 @@ pub(super) fn request_misspelled(
     }
 
     let req_id = LATEST_REQUEST.fetch_add(1, Ordering::AcqRel) + 1;
-    let is_ascii = text.is_ascii();
-    let text_len = text.len();
-    let utf16_bytes = (!is_ascii).then(|| utf16_to_byte_map(text));
-    let weak_wake: Weak<rune_core::live::Wake> = Arc::downgrade(wake);
-
     let string = NSString::from_str(text);
     let range = NSRange::new(0, string.length());
-
-    let completion = RcBlock::new(
-        move |_seq: NSInteger,
-              results: NonNull<NSArray>,
-              _orthography: NonNull<NSOrthography>,
-              _word_count: NSInteger| {
-            // SAFETY: AppKit passes a valid `NSArray<NSTextCheckingResult>` for the callback duration.
-            let arr = unsafe { results.as_ref() };
-            let mut found = Vec::new();
-            for idx in 0..arr.count() {
-                let Some(raw_item) = arr.object_at_index(idx) else {
-                    continue;
-                };
-                if !is_kind_of(&raw_item, class!(NSTextCheckingResult)) {
-                    continue;
-                }
-                // SAFETY: Verified above via `isKindOfClass:` that `raw_item` is an `NSTextCheckingResult`.
-                let item: Retained<NSTextCheckingResult> = unsafe { raw_item.cast() };
-                if item.result_type().contains(NSTextCheckingType::Spelling) {
-                    let r = item.range();
-                    if r.location == NOT_FOUND || r.length == 0 {
-                        continue;
-                    }
-                    let (u0, u1) = (r.location, r.location.saturating_add(r.length));
-                    if is_ascii {
-                        if u0 < u1 && u1 <= text_len {
-                            found.push((u0, u1));
-                        }
-                    } else if let Some(map) = utf16_bytes.as_deref()
-                        && let (Some(&a), Some(&b)) = (map.get(u0), map.get(u1))
-                        && a < b
-                    {
-                        found.push((a, b));
-                    }
-                }
-            }
-            let has_marks = !found.is_empty();
-            ASYNC_DONE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((generation, key, found));
-            ASYNC_HAS_DONE.store(true, Ordering::Release);
-            if req_id == LATEST_REQUEST.load(Ordering::Acquire) && (has_marks || prev_had_marks) {
-                super::note_async_arrival();
-                if let Some(w) = weak_wake.upgrade() {
-                    w.notify();
-                }
-            }
-        },
-    );
+    let completion = make_completion(key, generation, req_id, prev_had_marks, text, wake);
 
     // SAFETY: `range` lies within `0..=string.length()`, `options` is `None`, and `completion` is
-    // a `'static` `RcBlock` capturing only thread-safe owned state, copied by AppKit.
+    // a `'static` `RcBlock` capturing only thread-safe owned state and catching panics, copied by AppKit.
     unsafe {
         let _ = checker.request_checking_of_string(
             &string,

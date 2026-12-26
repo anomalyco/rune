@@ -798,6 +798,8 @@ pub(crate) static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 mod android_tests;
 #[cfg(test)]
 mod linux_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests;
 #[cfg(test)]
 mod rest_tests;
 #[cfg(test)]
