@@ -654,19 +654,23 @@ impl RenderPass<'_> {
     }
 
     pub fn set_pipeline(&mut self, pipeline: &RenderPipeline) {
-        if let Some(p) = &mut self.raw { match pipeline.raw() { Some(pl) => p.set_pipeline_raw(&pl.raw), None => p.clear_pipeline_raw() } }
+        if let Some(p) = &mut self.raw { match pipeline.raw() { Some(pl) => p.set_pipeline_raw(&pl.raw), None => p.clear_pipeline_for_device(pipeline.device_id()) } }
     }
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b BindGroup>>, offsets: &[DynamicOffset]) {
         let group = bind_group.into().and_then(|b| b.raw.as_ref());
-        if let Some(g) = group { self.track_buffers(&g.bound_buffers); }
+        if let (Some(g), Some(p)) = (group, &self.raw) && g.device_id == p.device_id() {
+            self.track_buffers(&g.bound_buffers);
+        }
         if let Some(p) = &mut self.raw {
             p.set_bind_group_raw(index, group, offsets);
         }
     }
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: BufferSlice<'_>) {
-        self.track_buffer(buffer_slice.buffer);
+        if let Some(p) = &self.raw && buffer_slice.buffer.raw.shared.device_id() == p.device_id() {
+            self.track_buffer(buffer_slice.buffer);
+        }
         if let Some(p) = &mut self.raw {
-            p.set_vertex_buffer_raw(slot, Some(&buffer_slice.buffer.raw), buffer_slice.offset);
+            p.set_vertex_buffer_raw(slot, Some(&buffer_slice.buffer.raw), buffer_slice.offset, buffer_slice.size);
         }
     }
     pub fn set_index_buffer(&mut self, buffer_slice: BufferSlice<'_>, index_format: IndexFormat) {
@@ -751,11 +755,13 @@ impl ComputePass<'_> {
     }
 
     pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) {
-        if let Some(p) = &mut self.raw { match &pipeline.raw { Some(pl) => p.set_pipeline_direct(pl), None => p.clear_pipeline_direct() } }
+        if let Some(p) = &mut self.raw { match &pipeline.raw { Some(pl) => p.set_pipeline_direct(pl), None => p.clear_pipeline_for_device(pipeline.device_id) } }
     }
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b BindGroup>>, offsets: &[DynamicOffset]) {
         let group = bind_group.into().and_then(|b| b.raw.as_ref());
-        if let Some(g) = group { self.track_buffers(&g.bound_buffers); }
+        if let (Some(g), Some(p)) = (group, &self.raw) && g.device_id == p.device_id() {
+            self.track_buffers(&g.bound_buffers);
+        }
         if let Some(p) = &mut self.raw {
             p.set_bind_group_direct(index, group, offsets);
         }

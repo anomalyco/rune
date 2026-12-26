@@ -107,6 +107,9 @@ pub(crate) struct GroupRaw {
     pub(super) device_id: usize,
     /// Number of dynamic buffer offsets expected when binding this group.
     pub(super) dynamic_count: usize,
+    /// Dynamic uniform/storage buffer bindings in ascending binding order, for `set_bind_group`
+    /// alignment and bounds validation.
+    pub(super) dynamic_bindings: SmallVec<crate::pass_check::DynamicBufferBinding, 2>,
     pub(super) stages: [StageBinds; 3],
     /// Storage buffers' bound lengths by `(binding, array_index, byte_size)`, which the sizes
     /// buffer reports (`array_index == 0` for non-array storage buffers).
@@ -143,6 +146,8 @@ pub(super) struct BufferBind {
     /// Resolved to its current storage when the group is applied.
     pub(super) store: Arc<Store>,
     pub(super) offset: u64,
+    /// Bound byte length for defense-in-depth dynamic/static offset bounds checking.
+    pub(super) bound_size: u64,
     /// Its index among the group's dynamic offsets.
     pub(super) dynamic: Option<usize>,
 }

@@ -333,7 +333,8 @@ impl MetalPass {
             desc.label.unwrap_or("rune metal render pass"),
         )));
         let bindings = shared.pool.take_pass_bindings();
-        Self::new(rec, Some(raw), context, compact_xr, keep, bindings, occlusion)
+        let device_info = super::super::binding::PassDeviceInfo::from_shared(&shared);
+        Self::new(rec, device_info, Some(raw), context, compact_xr, keep, bindings, occlusion)
     }
 }
 

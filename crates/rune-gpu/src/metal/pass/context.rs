@@ -5,7 +5,10 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use rune_objc::metal::{MTLBuffer, MTLComputeCommandEncoder, MTLRenderCommandEncoder};
+use rune_objc::metal::{
+    MTLBuffer, MTLComputeCommandEncoder, MTLCullMode, MTLDepthClipMode, MTLRenderCommandEncoder,
+    MTLTriangleFillMode, MTLWinding,
+};
 use rune_core::sync::Mutex;
 
 use crate::types::{ErrorFilter, TextureFormat};
@@ -17,7 +20,7 @@ use super::super::shader::ResourceBinding;
 use super::super::submit::Keep;
 use super::super::Obj;
 
-pub(in crate::metal) const MAX_COLOR_ATTACHMENTS: usize = 8;
+pub(in crate::metal) const MAX_COLOR_ATTACHMENTS: usize = crate::pass_check::MAX_COLOR_ATTACHMENTS;
 
 /// Stack-allocated attachment compatibility signature shared by render passes and pipelines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +65,65 @@ impl PassContext {
 
     pub(in crate::metal) fn color_formats(&self) -> &[Option<TextureFormat>] {
         &self.colors[..usize::from(self.color_len)]
+    }
+
+    #[inline]
+    pub(in crate::metal) fn as_signature(&self) -> crate::pass_check::PassSignature {
+        crate::pass_check::PassSignature {
+            colors: self.colors,
+            depth_stencil: self.depth_stencil,
+            sample_count: self.sample_count,
+            multiview: self.multiview,
+            depth_read_only: self.depth_read_only,
+            stencil_read_only: self.stencil_read_only,
+        }
+    }
+}
+
+/// Hardware rasterizer state currently programmed on `MTLRenderCommandEncoder`.
+///
+/// Initialized to Metal's documented per-encoder defaults (`MTLCullMode::None`,
+/// `MTLWinding::Clockwise`, `MTLTriangleFillMode::Fill`, `MTLDepthClipMode::Clip`) and
+/// preserved across `self.pipeline = None` (bundle boundaries or broken pipelines) because Metal
+/// keeps encoder rasterizer state until explicitly overwritten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RasterState {
+    pub(super) cull: MTLCullMode,
+    pub(super) winding: MTLWinding,
+    pub(super) fill: MTLTriangleFillMode,
+    pub(super) depth_clip: MTLDepthClipMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RasterDiff {
+    pub(super) cull: Option<MTLCullMode>,
+    pub(super) winding: Option<MTLWinding>,
+    pub(super) fill: Option<MTLTriangleFillMode>,
+    pub(super) depth_clip: Option<MTLDepthClipMode>,
+}
+
+impl Default for RasterState {
+    fn default() -> Self {
+        Self {
+            cull: MTLCullMode::None,
+            winding: MTLWinding::Clockwise,
+            fill: MTLTriangleFillMode::Fill,
+            depth_clip: MTLDepthClipMode::Clip,
+        }
+    }
+}
+
+impl RasterState {
+    #[inline]
+    pub(super) fn transition(&mut self, next: Self) -> RasterDiff {
+        let diff = RasterDiff {
+            cull: (next.cull != self.cull).then_some(next.cull),
+            winding: (next.winding != self.winding).then_some(next.winding),
+            fill: (next.fill != self.fill).then_some(next.fill),
+            depth_clip: (next.depth_clip != self.depth_clip).then_some(next.depth_clip),
+        };
+        *self = next;
+        diff
     }
 }
 
