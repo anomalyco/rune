@@ -636,3 +636,56 @@ fn in_place_path_push_and_post_close_restarts_are_bit_identical() {
     assert!(pushed.eq_bits(&chained));
     assert_eq!(pushed.hash_bits(), chained.hash_bits());
 }
+
+#[test]
+fn svg_relative_and_reflection_overflow_stops_without_non_finite_vertices() {
+    // Relative lineto overflow stops cleanly and preserves only the preceding finite move.
+    let (res, cmds) = record("M 3e38 0 l 3e38 0 L 10 10");
+    assert_eq!(res, None);
+    assert_eq!(cmds, vec![Cmd::Move([3e38, 0.0])]);
+    let p = Path::from_svg("M 3e38 0 l 3e38 0");
+    assert_eq!(p.subpaths.len(), 1);
+    assert_eq!(p.subpaths[0].points, vec![[3e38, 0.0]]);
+
+    // Every relative command (m/l/h/v/c/q/a) and smooth reflection (S/s/T/t) rejects non-finite outputs.
+    let overflow_cases = [
+        "m 3e38 0 3e38 0",
+        "M 3e38 0 L 3e38 0 Z m 3e38 0",
+        "M 3e38 0 h 3e38",
+        "M 0 -3e38 v -3e38",
+        "M 3e38 0 c 3e38 0 0 0 0 0",
+        "M 3e38 0 c 0 0 3e38 0 0 0",
+        "M 3e38 0 c 0 0 0 0 3e38 0",
+        "M 3e38 0 q 3e38 0 0 0",
+        "M 3e38 0 q 0 0 3e38 0",
+        "M 3e38 0 a 10 10 0 0 1 3e38 0",
+        "M 0 0 C 0 0 0 0 3e38 0 S 10 10 20 20",
+        "M 0 0 C 0 0 0 0 3e38 0 s 10 10 20 20",
+        "M 0 0 Q 0 0 3e38 0 T 20 20",
+        "M 0 0 Q 0 0 3e38 0 t 20 20",
+        "M 0 0 C 0 0 -3e38 0 3e38 0 S 0 0 0 0 S 0 0 0 0",
+    ];
+    for d in overflow_cases {
+        let (r, _) = record(d);
+        assert_eq!(r, None, "expected overflow stop for {d:?}");
+        let path = Path::from_svg(d);
+        assert!(
+            path.subpaths
+                .iter()
+                .all(|s| s.points.iter().all(|pt| pt[0].is_finite() && pt[1].is_finite())),
+            "non-finite vertex emitted for {d:?}: {path:?}"
+        );
+    }
+
+    // Valid reflection where 2*cur overflows f32 but 2*cur - c is finite stays finite.
+    let (res, cmds) = record("M 0 0 C 0 0 3e38 0 3e38 0 S 0 0 0 0");
+    assert_eq!(res, Some(()));
+    assert_eq!(cmds[2], Cmd::Cubic([3e38, 0.0], [0.0, 0.0], [0.0, 0.0]));
+    let valid_path = Path::from_svg("M 0 0 C 0 0 3e38 0 3e38 0 S 0 0 0 0");
+    assert!(
+        valid_path
+            .subpaths
+            .iter()
+            .all(|s| s.points.iter().all(|pt| pt[0].is_finite() && pt[1].is_finite()))
+    );
+}

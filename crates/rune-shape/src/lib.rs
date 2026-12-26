@@ -609,7 +609,10 @@ impl Shape {
             Op::Segment { a, b, .. } => dist(*a, *b),
             _ => 0.0,
         }).sum();
-        let (from, at) = (start * total, t * total);
+        let (from, at) = (
+            if start <= 0.0 { 0.0 } else { start * total },
+            if t <= 0.0 { 0.0 } else { t * total },
+        );
         let mut done = 0.0;
         let mut ops = Vec::new();
         let mut gradients = Vec::new();
@@ -625,7 +628,7 @@ impl Shape {
                     let (lo, hi) = (from.max(done), at.min(done + l));
                     if lo <= done && hi >= done + l {
                         ops.push(op.clone());
-                    } else if hi > lo {
+                    } else if hi > lo && l.is_finite() {
                         // Sized for the closing point up front, so pushing it never reallocates.
                         let mut ring = Vec::with_capacity(points.len() + usize::from(closed));
                         ring.extend_from_slice(points);
@@ -666,7 +669,7 @@ impl Shape {
                     let (lo, hi) = (from.max(done), at.min(done + l));
                     if lo <= done && hi >= done + l {
                         ops.push(op.clone());
-                    } else if hi > lo && l > 0.0 {
+                    } else if hi > lo && l > 0.0 && l.is_finite() {
                         let k0 = ((lo - done) / l).clamp(0.0, 1.0);
                         let k1 = ((hi - done) / l).clamp(0.0, 1.0);
                         let lerp = |k: f32| [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k];
@@ -677,7 +680,7 @@ impl Shape {
                 Op::Hidden => ops.push(Op::Hidden),
                 _ => {
                     let a = fill_fade(total, done, at, t);
-                    if a <= 0.0 {
+                    if !a.is_finite() || a <= 0.0 {
                         continue;
                     }
                     let mut next = op.clone();
@@ -746,12 +749,14 @@ pub fn slice(points: &[[f32; 2]], from: f32, to: f32) -> Vec<[f32; 2]> {
 
 #[doc(hidden)]
 pub fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    (dx * dx + dy * dy).sqrt()
+    (b[0] - a[0]).hypot(b[1] - a[1])
 }
 
 /// Segments for a curve whose control polygon is `length` long.
 fn segments(length: f32) -> usize {
+    if !length.is_finite() || length <= 0.0 {
+        return if length == f32::INFINITY { 256 } else { 1 };
+    }
     ((length / TOLERANCE).sqrt() * 0.5).ceil().clamp(1.0, 256.0) as usize
 }
 
@@ -762,7 +767,8 @@ fn fill_fade(total: f32, done: f32, at: f32, t: f32) -> f32 {
         1.0
     } else {
         let ramp = DRAW_RAMP.min(done);
-        ((at - (done - ramp)) / ramp).clamp(0.0, 1.0)
+        let a = ((at - (done - ramp)) / ramp).clamp(0.0, 1.0);
+        if a.is_finite() { a } else { 0.0 }
     }
 }
 
