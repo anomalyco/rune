@@ -12,7 +12,9 @@ use super::super::query::{VkLive, VulkanExternalTexture};
 use super::super::sync::RetainedObject;
 use super::super::{VulkanError, check_same_device, vk_ffi as vk};
 use super::{VulkanBindGroupLayout, VulkanSampler, VulkanTextureView, binding_type_to_vk};
-use crate::types::{BindingType, BufferBindingType, TextureUsages};
+use crate::types::{
+    BindingType, BufferBindingType, BufferSize, BufferUsages, Limits, TextureUsages,
+};
 
 /// Stack-inline capacity for transient bind-group creation scratch (covers Rune's 6-7 entry uber
 /// and layer bind groups without heap allocation before spilling to `Vec`).
@@ -193,6 +195,73 @@ impl Drop for VulkanBindGroupInner {
     }
 }
 
+fn validate_buffer_binding(
+    limits: &Limits,
+    is_storage: bool,
+    min_binding_size: Option<BufferSize>,
+    buffer_usage: BufferUsages,
+    buffer_size: u64,
+    offset: u64,
+    size: Option<u64>,
+) -> Result<u64, VulkanError> {
+    let req_usage = if is_storage { BufferUsages::STORAGE } else { BufferUsages::UNIFORM };
+    if !buffer_usage.contains(req_usage) {
+        return Err(VulkanError::InvalidArgument("buffer lacks required binding usage"));
+    }
+    let min_align = u64::from(if is_storage {
+        limits.min_storage_buffer_offset_alignment
+    } else {
+        limits.min_uniform_buffer_offset_alignment
+    })
+    .max(1);
+    if !offset.is_multiple_of(min_align) {
+        return Err(VulkanError::InvalidArgument("buffer binding offset is not aligned"));
+    }
+    if offset >= buffer_size {
+        return Err(VulkanError::InvalidArgument("buffer binding offset out of bounds"));
+    }
+    let range = match size {
+        Some(sz) => {
+            if sz == 0 || offset.checked_add(sz).is_none_or(|end| end > buffer_size) {
+                return Err(VulkanError::InvalidArgument("buffer binding size out of bounds"));
+            }
+            sz
+        }
+        None => buffer_size - offset,
+    };
+    if let Some(min_size) = min_binding_size
+        && range < min_size.get()
+    {
+        return Err(VulkanError::InvalidArgument(
+            "buffer binding size is smaller than layout min_binding_size",
+        ));
+    }
+    let max_binding_size = if is_storage {
+        limits.max_storage_buffer_binding_size
+    } else {
+        limits.max_uniform_buffer_binding_size
+    };
+    if range > max_binding_size {
+        return Err(VulkanError::InvalidArgument(
+            "buffer binding size exceeds device binding size limit",
+        ));
+    }
+    Ok(range)
+}
+
+#[inline]
+const fn texture_view_layout_usage(ty: &BindingType) -> Option<(TextureUsages, vk::ImageLayout)> {
+    match ty {
+        BindingType::Texture { .. } => {
+            Some((TextureUsages::TEXTURE_BINDING, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL))
+        }
+        BindingType::StorageTexture { .. } => {
+            Some((TextureUsages::STORAGE_BINDING, vk::ImageLayout::GENERAL))
+        }
+        BindingType::Buffer { .. } | BindingType::Sampler(_) | BindingType::ExternalTexture => None,
+    }
+}
+
 /// Concrete `VkDescriptorSet` handle retaining its layout and all bound GPU resources.
 #[derive(Clone)]
 pub struct VulkanBindGroup {
@@ -244,7 +313,7 @@ impl VulkanBindGroup {
 
             match (&layout_entry.ty, &entry.resource) {
                 (
-                    BindingType::Buffer { ty, has_dynamic_offset, .. },
+                    BindingType::Buffer { ty, has_dynamic_offset, min_binding_size },
                     VulkanBindResource::Buffer { buffer, offset, size },
                 ) => {
                     check_same_device(shared, &buffer.inner.shared)?;
@@ -252,27 +321,15 @@ impl VulkanBindGroup {
                         return Err(VulkanError::InvalidArgument("buffer binding arrays are unsupported"));
                     }
                     let is_storage = matches!(ty, BufferBindingType::Storage { .. });
-                    let min_align = u64::from(if is_storage {
-                        shared.limits.min_storage_buffer_offset_alignment
-                    } else {
-                        shared.limits.min_uniform_buffer_offset_alignment
-                    })
-                    .max(1);
-                    if !offset.is_multiple_of(min_align) {
-                        return Err(VulkanError::InvalidArgument("buffer binding offset is not aligned"));
-                    }
-                    if *offset >= buffer.size() {
-                        return Err(VulkanError::InvalidArgument("buffer binding offset out of bounds"));
-                    }
-                    let range = match *size {
-                        Some(sz) => {
-                            if sz == 0 || offset.checked_add(sz).is_none_or(|end| end > buffer.size()) {
-                                return Err(VulkanError::InvalidArgument("buffer binding size out of bounds"));
-                            }
-                            sz
-                        }
-                        None => buffer.size() - *offset,
-                    };
+                    let range = validate_buffer_binding(
+                        &shared.limits,
+                        is_storage,
+                        *min_binding_size,
+                        buffer.usage(),
+                        buffer.size(),
+                        *offset,
+                        *size,
+                    )?;
                     if *has_dynamic_offset {
                         dynamic_bindings.push(DynamicBufferBinding {
                             binding: entry.binding,
@@ -315,20 +372,17 @@ impl VulkanBindGroup {
                     });
                     bound_samplers.push((*sampler).clone());
                 }
-                (
-                    BindingType::Texture { .. } | BindingType::ExternalTexture | BindingType::StorageTexture { .. },
-                    VulkanBindResource::TextureView(view),
-                ) => {
+                (ty, VulkanBindResource::TextureView(view)) => {
+                    let Some((req_usage, image_layout)) = texture_view_layout_usage(ty) else {
+                        return Err(VulkanError::InvalidArgument(
+                            "bind group resource variant does not match layout",
+                        ));
+                    };
                     check_same_device(shared, &view.inner.shared)?;
                     if layout_entry.count.is_some() {
                         return Err(VulkanError::InvalidArgument("expected TextureViewArray for binding array"));
                     }
                     let start = img_infos.len();
-                    let (req_usage, image_layout) = if desc_type == vk::DescriptorType::STORAGE_IMAGE {
-                        (TextureUsages::STORAGE_BINDING, vk::ImageLayout::GENERAL)
-                    } else {
-                        (TextureUsages::TEXTURE_BINDING, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    };
                     if !view.usage().contains(req_usage) {
                         return Err(VulkanError::InvalidArgument("texture view lacks required binding usage"));
                     }
@@ -346,10 +400,12 @@ impl VulkanBindGroup {
                     });
                     bound_view_layouts.push(((*view).clone(), image_layout));
                 }
-                (
-                    BindingType::Texture { .. } | BindingType::ExternalTexture | BindingType::StorageTexture { .. },
-                    VulkanBindResource::TextureViewArray(views),
-                ) => {
+                (ty, VulkanBindResource::TextureViewArray(views)) => {
+                    let Some((req_usage, image_layout)) = texture_view_layout_usage(ty) else {
+                        return Err(VulkanError::InvalidArgument(
+                            "bind group resource variant does not match layout",
+                        ));
+                    };
                     let Some(expected) = layout_entry.count else {
                         return Err(VulkanError::InvalidArgument("TextureViewArray supplied for non-array binding"));
                     };
@@ -360,11 +416,6 @@ impl VulkanBindGroup {
                         return Err(VulkanError::InvalidArgument("texture view array length mismatch"));
                     }
                     let start = img_infos.len();
-                    let (req_usage, image_layout) = if desc_type == vk::DescriptorType::STORAGE_IMAGE {
-                        (TextureUsages::STORAGE_BINDING, vk::ImageLayout::GENERAL)
-                    } else {
-                        (TextureUsages::TEXTURE_BINDING, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    };
                     for view in *views {
                         check_same_device(shared, &view.inner.shared)?;
                         if !view.usage().contains(req_usage) {
@@ -479,8 +530,10 @@ impl VulkanBindGroup {
 mod tests {
     use super::*;
     use crate::types::{
-        BindGroupLayoutEntry, BufferDescriptor, BufferUsages, DeviceDescriptor, InstanceFlags,
-        PowerPreference, SamplerBindingType, SamplerDescriptor, ShaderStages,
+        BindGroupLayoutEntry, BufferDescriptor, BufferSize, BufferUsages, DeviceDescriptor,
+        Extent3d, InstanceFlags, Limits, PowerPreference, SamplerBindingType, SamplerDescriptor,
+        ShaderStages, StorageTextureAccess, TextureDescriptor, TextureDimension, TextureFormat,
+        TextureSampleType, TextureUsages, TextureViewDescriptor, TextureViewDimension,
     };
     use crate::vulkan::{VulkanDevice, VulkanInstance, VulkanQueue};
 
@@ -779,5 +832,280 @@ mod tests {
         dup16_entries[15].binding = 3;
         let dup_spilled = device.create_bind_group(&bgl16_buf, &dup16_entries);
         assert!(matches!(dup_spilled, Err(VulkanError::InvalidArgument(_))));
+
+        // Layout duplicate binding and u32::MAX ExternalTexture synthetic collision rejection.
+        let dup_layout = device.create_bind_group_layout(&[
+            ubo_entry(0, ShaderStages::VERTEX, false),
+            ubo_entry(0, ShaderStages::FRAGMENT, false),
+        ]);
+        assert!(matches!(dup_layout, Err(VulkanError::InvalidArgument(_))));
+        let ext_max_layout = device.create_bind_group_layout(&[BindGroupLayoutEntry {
+            binding: u32::MAX,
+            visibility: ShaderStages::FRAGMENT,
+            ty: BindingType::ExternalTexture,
+            count: None,
+        }]);
+        assert!(matches!(ext_max_layout, Err(VulkanError::InvalidArgument(_))));
+
+        // Buffer usage mismatch, min_binding_size, and ExternalTexture single-view mismatch.
+        let bgl_min = device
+            .create_bind_group_layout(&[BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: BufferSize::new(128),
+                },
+                count: None,
+            }])
+            .expect("bgl_min");
+        assert!(matches!(
+            device.create_bind_group(
+                &bgl_min,
+                &[VulkanBindGroupEntry {
+                    binding: 0,
+                    resource: VulkanBindResource::Buffer { buffer: &storage, offset: 0, size: Some(128) },
+                }],
+            ),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+        assert!(matches!(
+            device.create_bind_group(
+                &bgl_min,
+                &[VulkanBindGroupEntry {
+                    binding: 0,
+                    resource: VulkanBindResource::Buffer { buffer: &ubo, offset: 0, size: Some(64) },
+                }],
+            ),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+        assert!(
+            device
+                .create_bind_group(
+                    &bgl_min,
+                    &[VulkanBindGroupEntry {
+                        binding: 0,
+                        resource: VulkanBindResource::Buffer { buffer: &ubo, offset: 0, size: Some(128) },
+                    }],
+                )
+                .is_ok()
+        );
+
+        let ext_bgl = device
+            .create_bind_group_layout(&[BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::ExternalTexture,
+                count: None,
+            }])
+            .expect("ext_bgl");
+        let tex = device
+            .create_texture(&TextureDescriptor {
+                label: None,
+                size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .expect("tex");
+        let view = tex.create_view(&TextureViewDescriptor::default()).expect("view");
+        assert!(matches!(
+            device.create_bind_group(
+                &ext_bgl,
+                &[VulkanBindGroupEntry { binding: 0, resource: VulkanBindResource::TextureView(&view) }],
+            ),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+        assert!(matches!(
+            device.create_bind_group(
+                &ext_bgl,
+                &[VulkanBindGroupEntry {
+                    binding: 0,
+                    resource: VulkanBindResource::TextureViewArray(&[&view]),
+                }],
+            ),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+
+        let max_ubo = device.limits().max_uniform_buffer_binding_size;
+        if max_ubo < device.limits().max_buffer_size && max_ubo <= 16 * 1024 * 1024 {
+            let oversized_ubo = device
+                .create_buffer(&BufferDescriptor {
+                    label: None,
+                    size: max_ubo + 256,
+                    usage: BufferUsages::UNIFORM,
+                    mapped_at_creation: false,
+                })
+                .expect("oversized ubo");
+            assert!(matches!(
+                device.create_bind_group(
+                    &bgl_min,
+                    &[VulkanBindGroupEntry {
+                        binding: 0,
+                        resource: VulkanBindResource::Buffer {
+                            buffer: &oversized_ubo,
+                            offset: 0,
+                            size: None,
+                        },
+                    }],
+                ),
+                Err(VulkanError::InvalidArgument(_)),
+            ));
+            assert!(
+                device
+                    .create_bind_group(
+                        &bgl_min,
+                        &[VulkanBindGroupEntry {
+                            binding: 0,
+                            resource: VulkanBindResource::Buffer {
+                                buffer: &oversized_ubo,
+                                offset: 0,
+                                size: Some(max_ubo),
+                            },
+                        }],
+                    )
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn validate_buffer_binding_enforces_usage_min_size_and_limits() {
+        let mut limits = Limits::defaults();
+        limits.min_uniform_buffer_offset_alignment = 256;
+        limits.min_storage_buffer_offset_alignment = 32;
+        limits.max_uniform_buffer_binding_size = 1024;
+        limits.max_storage_buffer_binding_size = 4096;
+
+        // Usage checks: uniform vs storage must match.
+        assert!(matches!(
+            validate_buffer_binding(&limits, false, None, BufferUsages::STORAGE, 512, 0, Some(64)),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+        assert!(matches!(
+            validate_buffer_binding(&limits, true, None, BufferUsages::UNIFORM, 512, 0, Some(64)),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+        assert_eq!(
+            validate_buffer_binding(
+                &limits,
+                false,
+                None,
+                BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                512,
+                0,
+                Some(64),
+            )
+            .expect("valid uniform"),
+            64,
+        );
+        assert_eq!(
+            validate_buffer_binding(
+                &limits,
+                true,
+                None,
+                BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+                512,
+                32,
+                None,
+            )
+            .expect("valid storage"),
+            480,
+        );
+
+        // `min_binding_size`: undersized rejected for both explicit and whole-tail bindings.
+        let min64 = BufferSize::new(64);
+        assert!(matches!(
+            validate_buffer_binding(&limits, false, min64, BufferUsages::UNIFORM, 512, 0, Some(63)),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+        assert!(matches!(
+            validate_buffer_binding(&limits, false, min64, BufferUsages::UNIFORM, 319, 256, None),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+        assert_eq!(
+            validate_buffer_binding(&limits, false, min64, BufferUsages::UNIFORM, 320, 256, None)
+                .expect("exact min_binding_size"),
+            64,
+        );
+
+        // `max_uniform_buffer_binding_size` and `max_storage_buffer_binding_size`.
+        assert_eq!(
+            validate_buffer_binding(&limits, false, None, BufferUsages::UNIFORM, 2048, 0, Some(1024))
+                .expect("exact uniform limit"),
+            1024,
+        );
+        assert!(matches!(
+            validate_buffer_binding(&limits, false, None, BufferUsages::UNIFORM, 2048, 0, Some(1025)),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+        assert!(matches!(
+            validate_buffer_binding(&limits, false, None, BufferUsages::UNIFORM, 1025, 0, None),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+        assert_eq!(
+            validate_buffer_binding(&limits, true, None, BufferUsages::STORAGE, 8192, 0, Some(4096))
+                .expect("exact storage limit"),
+            4096,
+        );
+        assert!(matches!(
+            validate_buffer_binding(&limits, true, None, BufferUsages::STORAGE, 8192, 0, Some(4097)),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+
+        // Existing alignment and bounds invariants remain intact.
+        assert!(matches!(
+            validate_buffer_binding(&limits, false, None, BufferUsages::UNIFORM, 512, 16, Some(64)),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+        assert!(matches!(
+            validate_buffer_binding(&limits, true, None, BufferUsages::STORAGE, 512, 512, None),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+        assert!(matches!(
+            validate_buffer_binding(&limits, true, None, BufferUsages::STORAGE, 512, 0, Some(0)),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+        assert!(matches!(
+            validate_buffer_binding(&limits, true, None, BufferUsages::STORAGE, 512, 256, Some(257)),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+    }
+
+    #[test]
+    fn texture_view_layout_usage_rejects_external_texture_and_non_views() {
+        assert_eq!(
+            texture_view_layout_usage(&BindingType::Texture {
+                sample_type: TextureSampleType::Float { filterable: true },
+                view_dimension: TextureViewDimension::D2,
+                multisampled: false,
+            }),
+            Some((TextureUsages::TEXTURE_BINDING, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)),
+        );
+        assert_eq!(
+            texture_view_layout_usage(&BindingType::StorageTexture {
+                access: StorageTextureAccess::WriteOnly,
+                format: TextureFormat::Rgba8Unorm,
+                view_dimension: TextureViewDimension::D2,
+            }),
+            Some((TextureUsages::STORAGE_BINDING, vk::ImageLayout::GENERAL)),
+        );
+        assert_eq!(texture_view_layout_usage(&BindingType::ExternalTexture), None);
+        assert_eq!(
+            texture_view_layout_usage(&BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            }),
+            None,
+        );
+        assert_eq!(
+            texture_view_layout_usage(&BindingType::Sampler(SamplerBindingType::Filtering)),
+            None,
+        );
     }
 }
