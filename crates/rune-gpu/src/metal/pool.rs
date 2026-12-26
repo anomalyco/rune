@@ -753,6 +753,7 @@ fn empty_view_raw() -> Arc<ViewRaw> {
                 base_layer: 0,
                 layers: 1,
             },
+            mip_extent: crate::types::Extent3d::default(),
             owner: None,
         })
     }))
