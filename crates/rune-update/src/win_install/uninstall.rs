@@ -20,32 +20,14 @@ use super::location::{checked_path, checked_path_for};
 use super::ops::{self, InstallTargets};
 use super::product::ProductSpec;
 use super::scheme::same_path;
+pub(crate) use super::uninstall_temp::validate_plain_filename;
+use super::uninstall_temp::{stage_uninstall_helper, sweep_dead_temp_uninstallers_in};
 use super::{process, ready, receipt, registry};
 
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const REPARSE_ATTR: u32 = 0x0400;
-
-/// Validates that `name` is a single plain Windows filename with no path separators, drive
-/// prefixes, traversal components, control characters, or trailing dots/spaces.
-pub(crate) fn validate_plain_filename(label: &str, name: &str) -> Result<(), String> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.ends_with(['.', ' '])
-        || name.bytes().any(|b| {
-            b < 0x20
-                || matches!(
-                    b,
-                    b'/' | b'\\' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|'
-                )
-        })
-    {
-        return Err(format!("invalid {label} filename {name:?}"));
-    }
-    Ok(())
-}
 
 struct VerifiedUninstall {
     spec: ProductSpec,
@@ -189,31 +171,22 @@ pub(crate) fn run_uninstall(
 
     let canon_self = canonical_plain(&self_exe);
     if is_inside(&self_exe, &verified.safe_root) || is_inside(&canon_self, &verified.safe_root) {
-        // Defer `unregister_in` and file removal to the detached `%TEMP%` helper so a copy or
-        // spawn failure leaves the installation intact and `run_uninstall_cleanup` can re-verify
-        // ownership before mutating anything.
-        let temp_dir = std::env::temp_dir();
+        // Defer `unregister_in` and file removal to a detached helper staged inside an exclusive,
+        // randomly named private `%TEMP%\rune-uninstall-<pid>-<random>` directory so copy/spawn
+        // failures leave the installation intact, `run_uninstall_cleanup` re-verifies ownership
+        // before mutating anything, and shared `%TEMP%` is neither the executable directory nor
+        // the working directory.
+        let temp_dir = canonical_plain(&std::env::temp_dir());
         let pid = std::process::id();
-        let helper_exe = temp_dir.join(format!("rune-uninstall-{pid}.exe"));
-        fs::copy(&self_exe, &helper_exe).map_err(|e| {
-            format!(
-                "copying uninstaller to {}: {e}",
-                helper_exe.display()
-            )
-        })?;
-        if let Some(ref dll_name) = verified.spec.companion_dll {
-            let src_dll = verified.safe_root.join(dll_name);
-            if src_dll.is_file() {
-                let helper_dll = helper_exe.with_extension("dll");
-                fs::copy(&src_dll, &helper_dll).map_err(|e| {
-                    format!(
-                        "copying companion library to {}: {e}",
-                        helper_dll.display()
-                    )
-                })?;
-            }
-        }
-        let mut cmd = Command::new(&helper_exe);
+        let (staged, mut temp_guard) = stage_uninstall_helper(
+            &temp_dir,
+            pid,
+            &canon_self,
+            &verified.spec.exe,
+            &verified.safe_root,
+            verified.spec.companion_dll.as_deref(),
+        )?;
+        let mut cmd = Command::new(&staged.exe);
         cmd.arg("--uninstall-cleanup")
             .arg("--wait")
             .arg(pid.to_string())
@@ -222,13 +195,14 @@ pub(crate) fn run_uninstall(
         if opts.purge {
             cmd.arg("--purge");
         }
-        cmd.current_dir(&temp_dir)
+        cmd.current_dir(&staged.dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
             .spawn()
             .map_err(|e| format!("spawning uninstall cleanup helper: {e}"))?;
+        temp_guard.disarm();
         return Ok(());
     }
 
@@ -259,7 +233,7 @@ pub(crate) fn run_uninstall_cleanup(
         ));
     }
     execute_verified_removal(&verified, targets, Duration::from_secs(5))?;
-    sweep_dead_temp_uninstallers();
+    sweep_dead_temp_uninstallers(&self_exe, &canon_self);
     Ok(())
 }
 
@@ -340,29 +314,31 @@ fn sweep_install_siblings(root: &Path) {
     }
 }
 
-fn sweep_dead_temp_uninstallers() {
-    let temp = std::env::temp_dir();
+fn sweep_dead_temp_uninstallers(self_exe: &Path, canon_self: &Path) {
+    let temp = canonical_plain(&std::env::temp_dir());
     let self_pid = std::process::id();
-    let Ok(entries) = fs::read_dir(&temp) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(rest) = ready::strip_prefix_ci(&name, "rune-uninstall-") else {
-            continue;
-        };
-        let pid_str = rest
-            .strip_suffix(".exe")
-            .or_else(|| rest.strip_suffix(".EXE"))
-            .or_else(|| rest.strip_suffix(".dll"))
-            .or_else(|| rest.strip_suffix(".DLL"));
-        if let Some(pid) = pid_str.and_then(|s| s.parse::<u32>().ok())
-            && pid != self_pid
-            && ready::process_gone(pid)
-        {
-            fs::remove_file(entry.path()).ok();
-        }
+    let mut skip_paths = Vec::with_capacity(4);
+    skip_paths.push(self_exe);
+    skip_paths.push(canon_self);
+    if let Some(parent) = self_exe.parent() {
+        skip_paths.push(parent);
     }
+    if let Some(parent) = canon_self.parent() {
+        skip_paths.push(parent);
+    }
+    sweep_dead_temp_uninstallers_in(
+        &temp,
+        self_pid,
+        &skip_paths,
+        &ready::process_gone,
+        &|path, is_dir| {
+            if is_dir {
+                process::running_under(path).is_empty()
+            } else {
+                process::running_exe(path).is_empty()
+            }
+        },
+    );
 }
 
 fn canonical_plain(path: &Path) -> PathBuf {
