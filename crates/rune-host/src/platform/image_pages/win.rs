@@ -1,6 +1,7 @@
-//! Windows adapter for `platform::image_pages`: PE `.text`/`.rdata` discovery (`__ImageBase`),
-//! multi-thread `PrefetchVirtualMemory`, optional soft-fault `touch()`, below-normal thread
-//! priority, `K32QueryWorkingSetEx` working-set capture, and `warm()` standby prefetcher.
+//! Windows adapter for `platform::image_pages`: PE `.text`/`.rdata` discovery via
+//! `GetModuleHandleExW`, multi-thread `PrefetchVirtualMemory`, optional soft-fault `touch()`,
+//! below-normal thread priority, `K32QueryWorkingSetEx` working-set capture, and `warm()` standby
+//! prefetcher.
 //!
 //! Environment controls (`RUNE_IMAGE_PAGES_*`, falling back to `OPENCODE_RUNE_IMAGE_PAGES_*`):
 //! - `RUNE_IMAGE_PAGES_TOUCH=off` leaves pages untouched, `=2` reads them on two threads.
@@ -8,23 +9,23 @@
 
 use std::ffi::c_void;
 
-use rune_win32::Win32::Foundation::HANDLE;
+use rune_win32::Win32::Foundation::{HANDLE, HMODULE};
+use rune_win32::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleHandleExW,
+};
 use rune_win32::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
 use rune_win32::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetThreadPriority,
     THREAD_PRIORITY_BELOW_NORMAL,
 };
 
+use super::pe::{PAGE, parse_pe_header};
 use super::{AWAY_SAMPLES, Image, Runs, SAMPLES, env_with_fallback, join, push_page, readable};
 
-const PAGE: usize = 4096;
 /// Maximum bytes issued in a single `PrefetchVirtualMemory` call (`4 MiB`), releasing the Windows
 /// address-space lock frequently so the main thread is never stalled behind a full-image prefetch.
 const PREFETCH_CHUNK_BYTES: usize = 4 * 1024 * 1024;
-/// PE/COFF section characteristic flags (`IMAGE_SECTION_HEADER::Characteristics`).
-const IMAGE_SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
-const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
-const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 const ASK_JOIN_ONE: u32 = 16;
 const ASK_JOIN_MANY: u32 = 6;
 const ASK_THREADS: usize = 4;
@@ -33,9 +34,9 @@ const AWAY_SAMPLES_NO_LIST: u32 = 4;
 
 /// Provenance-preserving base pointer of the process-lifetime mapped PE image.
 #[derive(Clone, Copy)]
-#[doc(hidden)] pub struct ImageBase(*const u8);
+pub(super) struct ImageBase(*const u8);
 
-// SAFETY: Points to the process-lifetime immutable mapped PE image (`__ImageBase`).
+// SAFETY: Points to the process-lifetime immutable mapped PE image returned by `GetModuleHandleExW`.
 #[allow(unsafe_code)]
 unsafe impl Send for ImageBase {}
 // SAFETY: Shared readers only compute byte offsets inside the process-lifetime mapped PE image.
@@ -43,23 +44,33 @@ unsafe impl Send for ImageBase {}
 unsafe impl Sync for ImageBase {}
 
 impl ImageBase {
+    /// # Safety
+    /// `ptr` must be the base address of this module's process-lifetime mapped PE image with full
+    /// image provenance (from `GetModuleHandleExW`).
     #[inline]
-    #[doc(hidden)] pub const fn from_ptr(ptr: *const u8) -> Self {
+    #[allow(unsafe_code)]
+    const unsafe fn from_ptr(ptr: *const u8) -> Self {
         Self(ptr)
     }
 
     #[inline]
-    #[doc(hidden)] pub fn at(self, byte_offset: usize) -> *const u8 {
+    fn at(self, byte_offset: usize) -> *const u8 {
         self.0.wrapping_byte_add(byte_offset)
     }
 }
 
 /// Reads one volatile byte from a verified readable page of `image`.
 #[allow(unsafe_code)]
-#[doc(hidden)] pub fn read_page_byte(image: &Image, page: u32) -> u8 {
-    // SAFETY: caller verified `page < image.pages && readable(image, page)`, which lies inside a
-    // readable, non-writable, non-discardable `.text`/`.rdata` section of `__ImageBase`.
-    unsafe { std::ptr::read_volatile(image.base.at(page as usize * image.page)) }
+pub(super) fn read_page_byte(image: &Image, page: u32) -> Option<u8> {
+    let base = image.base?;
+    if image.page != PAGE || page >= image.pages || !readable(image, page) {
+        return None;
+    }
+    let offset = (page as usize).checked_mul(image.page)?;
+    // SAFETY: `base` comes from `image()` (`GetModuleHandleExW`), and `page < image.pages &&
+    // readable(image, page)` guarantees `offset` lies inside a mapped readable, non-writable,
+    // non-discardable `.text`/`.rdata` section of this process's image.
+    Some(unsafe { std::ptr::read_volatile(base.at(offset)) })
 }
 
 /// Binary-compatible layout of Win32 `PSAPI_WORKING_SET_EX_INFORMATION` (`Valid` is bit 0 of
@@ -76,23 +87,36 @@ unsafe extern "system" {
     fn K32QueryWorkingSetEx(h_process: HANDLE, pv: *mut c_void, cb: u32) -> i32;
 }
 
+/// Resolves this module's mapped PE image base via `GetModuleHandleExW` so the returned pointer
+/// carries full OS image provenance (unlike `extern "C" { static __ImageBase: u8; }`, which gives
+/// LLVM a 1-byte allocation bound).
 #[allow(unsafe_code)]
-unsafe extern "C" {
-    /// Linker-synthesized symbol at byte 0 of the PE image this code is linked into.
-    static __ImageBase: u8;
+fn base_ptr() -> Option<*const u8> {
+    static MODULE_ANCHOR: u8 = 0;
+    let mut module: HMODULE = std::ptr::null_mut();
+    // SAFETY: `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` resolves the module containing
+    // `&raw const MODULE_ANCHOR`, `UNCHANGED_REFCOUNT` avoids incrementing the module refcount,
+    // and `module` is a valid out-pointer.
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (&raw const MODULE_ANCHOR).cast::<u16>(),
+            &raw mut module,
+        )
+    };
+    if ok == 0 || module.is_null() {
+        return None;
+    }
+    Some(module.cast::<u8>().cast_const())
 }
 
-fn base_ptr() -> *const u8 {
-    &raw const __ImageBase
-}
-
-#[doc(hidden)] pub struct Config {
+pub(super) struct Config {
     touch_threads: usize,
     ask_threads: usize,
 }
 
 impl Config {
-    #[doc(hidden)] pub fn from_env() -> Self {
+    pub(super) fn from_env() -> Self {
         let touch_threads =
             match env_with_fallback("RUNE_IMAGE_PAGES_TOUCH", "OPENCODE_RUNE_IMAGE_PAGES_TOUCH")
                 .as_deref()
@@ -116,12 +140,12 @@ impl Config {
         }
     }
 
-    #[doc(hidden)] pub fn can_touch(&self) -> bool {
+    pub(super) fn can_touch(&self) -> bool {
         self.touch_threads > 0 && processors() >= 4
     }
 }
 
-#[doc(hidden)] pub fn probe_params(has_list: bool) -> (u32, u32) {
+pub(super) fn probe_params(has_list: bool) -> (u32, u32) {
     if has_list {
         (SAMPLES, AWAY_SAMPLES)
     } else {
@@ -129,12 +153,12 @@ impl Config {
     }
 }
 
-#[doc(hidden)] pub fn cold_runs(image: &Image) -> Runs {
+pub(super) fn cold_runs(image: &Image) -> Runs {
     image.sections.clone()
 }
 
 #[allow(unsafe_code)]
-#[doc(hidden)] pub fn lower_priority() {
+pub(super) fn lower_priority() {
     // SAFETY: lowers only the calling worker thread's scheduling priority.
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -143,13 +167,16 @@ impl Config {
 
 /// Update-helper standby prefetcher: asks Windows to fault the full `.text`/`.rdata` of this
 /// image into the OS standby list in `4 MiB` chunks on a background thread (zero RSS cost).
-#[doc(hidden)] pub fn warm() {
+pub(super) fn warm() {
     if env_with_fallback("RUNE_IMAGE_PAGES", "OPENCODE_RUNE_IMAGE_PAGES")
         .is_some_and(|v| v == "off" || v == "helper-off")
     {
         return;
     }
-    if !rune_core::handoff::mark_image_base_warmed(base_ptr().addr()) {
+    let Some(base) = base_ptr() else {
+        return;
+    };
+    if !rune_core::handoff::mark_image_base_warmed(base.addr()) {
         return;
     }
     std::thread::Builder::new()
@@ -176,61 +203,27 @@ fn processors() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
-/// Discovers this module's PE `.text`/`.rdata` sections from `__ImageBase`.
+/// Discovers this module's PE `.text`/`.rdata` sections from its mapped image base.
 #[allow(unsafe_code)]
-#[doc(hidden)] pub fn image() -> Option<Image> {
-    let base = ImageBase::from_ptr(base_ptr());
-    // SAFETY: `__ImageBase` is mapped for the lifetime of the process; its first page contains
-    // the DOS/PE headers and section table (verified within `PAGE` before reading).
-    unsafe {
-        let u16_at = |at: usize| std::ptr::read_unaligned(base.at(at).cast::<u16>());
-        let u32_at = |at: usize| std::ptr::read_unaligned(base.at(at).cast::<u32>());
-        let pe = u32_at(0x3c) as usize;
-        if pe + 24 + 60 > PAGE || u32_at(pe) != u32::from_le_bytes(*b"PE\0\0") {
-            return None;
-        }
-        let (count, optional) = (u16_at(pe + 6) as usize, u16_at(pe + 20) as usize);
-        let table = pe + 24 + optional;
-        if table + count * 40 > PAGE {
-            return None;
-        }
-        let size = u32_at(pe + 24 + 56);
-        let img_pages = size / PAGE as u32;
-        let mut sections = Runs::new();
-        for i in 0..count {
-            let at = table + i * 40;
-            let name = std::slice::from_raw_parts(base.at(at), 8);
-            if !name.starts_with(b".text\0") && !name.starts_with(b".rdata\0") {
-                continue;
-            }
-            let flags = u32_at(at + 36);
-            if flags & IMAGE_SCN_MEM_READ == 0
-                || flags & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_DISCARDABLE) != 0
-            {
-                continue;
-            }
-            let rva = u32_at(at + 12);
-            let vsize = u32_at(at + 8);
-            let first = rva / PAGE as u32;
-            let pages = (rva % PAGE as u32)
-                .saturating_add(vsize)
-                .div_ceil(PAGE as u32);
-            if pages > 0 && first.checked_add(pages).is_some_and(|end| end <= img_pages) {
-                sections.push((first, pages));
-            }
-        }
-        Some(Image {
-            base,
-            page: PAGE,
-            stamp: u32_at(pe + 8),
-            size,
-            pages: img_pages,
-            sections,
-        })
-    }
+pub(super) fn image() -> Option<Image> {
+    let raw_base = base_ptr()?;
+    // SAFETY: `raw_base` is this module's process-lifetime mapped PE image base from
+    // `GetModuleHandleExW`; its first `PAGE` contains the DOS/PE headers.
+    let header = unsafe { std::slice::from_raw_parts(raw_base, PAGE) };
+    let parsed = parse_pe_header(header)?;
+    // SAFETY: `raw_base` is a process-lifetime mapped PE image base from `GetModuleHandleExW`.
+    let base = unsafe { ImageBase::from_ptr(raw_base) };
+    Some(Image {
+        base: Some(base),
+        page: PAGE,
+        stamp: parsed.stamp,
+        size: parsed.size,
+        pages: parsed.pages,
+        sections: parsed.sections,
+    })
 }
 
-#[doc(hidden)] pub fn prefetch(image: &Image, runs: &[(u32, u32)], config: &Config) {
+pub(super) fn prefetch(image: &Image, runs: &[(u32, u32)], config: &Config) {
     prefetch_with(image, runs, config.ask_threads);
 }
 
@@ -256,21 +249,30 @@ fn split_prefetch_chunks(ranges: &[(usize, usize)], chunk_bytes: usize) -> Vec<(
 
 #[allow(unsafe_code)]
 fn prefetch_with(image: &Image, runs: &[(u32, u32)], threads: usize) {
+    let Some(base) = image.base else {
+        return;
+    };
+    if image.page != PAGE {
+        return;
+    }
     let gap = if threads > 1 {
         ASK_JOIN_MANY
     } else {
         ASK_JOIN_ONE
     };
-    let base = image.base;
     let ranges: Vec<(usize, usize)> = join(runs.to_vec(), gap)
         .into_iter()
-        .filter(|&(first, pages)| {
-            u64::from(first)
-                .checked_add(u64::from(pages))
-                .and_then(|end| end.checked_mul(PAGE as u64))
-                .is_some_and(|bytes| bytes <= u64::from(image.size))
+        .filter_map(|(first, pages)| {
+            let end_bytes = u64::from(first)
+                .checked_add(u64::from(pages))?
+                .checked_mul(PAGE as u64)?;
+            if end_bytes > u64::from(image.size) {
+                return None;
+            }
+            let off = (first as usize).checked_mul(PAGE)?;
+            let len = (pages as usize).checked_mul(PAGE)?;
+            Some((off, len))
         })
-        .map(|(first, pages)| (first as usize * PAGE, pages as usize * PAGE))
         .collect();
     let chunks = split_prefetch_chunks(&ranges, PREFETCH_CHUNK_BYTES);
     for_each_chunk(&chunks, threads, move |part| {
@@ -309,36 +311,47 @@ fn for_each_chunk<T: Sync>(items: &[T], threads: usize, f: impl Fn(&[T]) + Sync)
 }
 
 #[allow(unsafe_code)]
-#[doc(hidden)] pub fn touch(image: &Image, runs: &[(u32, u32)], config: &Config) {
+pub(super) fn touch(image: &Image, runs: &[(u32, u32)], config: &Config) {
+    let Some(base) = image.base else {
+        return;
+    };
+    if image.page != PAGE {
+        return;
+    }
     let pages: Vec<u32> = runs
         .iter()
-        .flat_map(|&(first, pages)| first..first + pages)
-        .filter(|&page| readable(image, page))
+        .flat_map(|&(first, pages)| first..first.saturating_add(pages))
+        .filter(|&page| page < image.pages && readable(image, page))
         .collect();
-    let base = image.base;
     for_each_chunk(&pages, config.touch_threads, move |pages| {
         for &page in pages {
+            let Some(offset) = (page as usize).checked_mul(PAGE) else {
+                continue;
+            };
             // SAFETY: verified readable, non-writable, non-discardable `.text`/`.rdata` page of
-            // `__ImageBase`, mapped for the life of the process.
-            std::hint::black_box(unsafe { std::ptr::read_volatile(base.at(page as usize * PAGE)) });
+            // this module's mapped PE image, mapped for the life of the process.
+            std::hint::black_box(unsafe { std::ptr::read_volatile(base.at(offset)) });
         }
     });
 }
 
 /// Captures resident `.text`/`.rdata` pages via `K32QueryWorkingSetEx`, returning `None` on error.
 #[allow(unsafe_code)]
-#[doc(hidden)] pub fn held(image: &Image) -> Option<Runs> {
-    if image.sections.is_empty() {
+pub(super) fn held(image: &Image) -> Option<Runs> {
+    let base = image.base?;
+    if image.sections.is_empty() || image.page != PAGE {
         return None;
     }
     let mut runs = Runs::new();
     for &(first, pages) in &image.sections {
-        let mut info: Vec<WorkingSetExInfo> = (0..pages as usize)
-            .map(|i| WorkingSetExInfo {
-                virtual_address: image.base.at((first as usize + i) * PAGE).cast_mut().cast(),
+        let mut info = Vec::with_capacity(pages as usize);
+        for i in 0..pages as usize {
+            let off = (first as usize).checked_add(i)?.checked_mul(PAGE)?;
+            info.push(WorkingSetExInfo {
+                virtual_address: base.at(off).cast_mut().cast(),
                 flags: 0,
-            })
-            .collect();
+            });
+        }
         let cb = u32::try_from(info.len().checked_mul(size_of::<WorkingSetExInfo>())?).ok()?;
         // SAFETY: `info` is an owned contiguous `WorkingSetExInfo` slice of `cb` bytes valid for
         // the duration of `K32QueryWorkingSetEx`.

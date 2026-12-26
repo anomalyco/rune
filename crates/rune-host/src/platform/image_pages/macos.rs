@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use super::{
     AWAY_SAMPLES, Image, Runs, SAMPLES, enclosing_app_contents, is_bundle_local_dylib, join,
-    push_page,
+    push_page, readable,
 };
 
 /// Hard cap on unprofiled first-launch cold prefetch (32 MiB of `__TEXT` head).
@@ -30,7 +30,7 @@ const MINCORE_CHUNK_PAGES: usize = 4096;
 
 /// Provenance-preserving base pointer of a process-lifetime mapped Mach-O image.
 #[derive(Clone, Copy)]
-#[doc(hidden)] pub struct ImageBase(*const u8);
+pub(super) struct ImageBase(*const u8);
 
 // SAFETY: Points to a process-lifetime immutable mapped Mach-O image in this address space.
 #[allow(unsafe_code)]
@@ -40,23 +40,32 @@ unsafe impl Send for ImageBase {}
 unsafe impl Sync for ImageBase {}
 
 impl ImageBase {
+    /// # Safety
+    /// `ptr` must be the base address of a process-lifetime mapped Mach-O image in this process.
     #[inline]
-    #[doc(hidden)] pub const fn from_ptr(ptr: *const u8) -> Self {
+    #[allow(unsafe_code)]
+    const unsafe fn from_ptr(ptr: *const u8) -> Self {
         Self(ptr)
     }
 
     #[inline]
-    #[doc(hidden)] pub fn at(self, byte_offset: usize) -> *const u8 {
+    fn at(self, byte_offset: usize) -> *const u8 {
         self.0.wrapping_byte_add(byte_offset)
     }
 }
 
 /// Reads one volatile byte from a verified readable page of `image`.
 #[allow(unsafe_code)]
-#[doc(hidden)] pub fn read_page_byte(image: &Image, page: u32) -> u8 {
-    // SAFETY: caller (`away`) verified `page < image.pages && readable(image, page)`, which lies
-    // inside a process-lifetime mapped `__TEXT` or `__DATA_CONST` segment of the main executable.
-    unsafe { std::ptr::read_volatile(image.base.at(page as usize * image.page)) }
+pub(super) fn read_page_byte(image: &Image, page: u32) -> Option<u8> {
+    let base = image.base?;
+    if image.page == 0 || page >= image.pages || !readable(image, page) {
+        return None;
+    }
+    let offset = (page as usize).checked_mul(image.page)?;
+    // SAFETY: `base` comes from `image()` (`_NSGetMachExecuteHeader`), and `page < image.pages &&
+    // readable(image, page)` guarantees `offset` lies inside a process-lifetime mapped `__TEXT` or
+    // `__DATA_CONST` segment of the main executable.
+    Some(unsafe { std::ptr::read_volatile(base.at(offset)) })
 }
 
 /// 64-bit Mach-O header (`struct mach_header_64` from `<mach-o/loader.h>`).
@@ -102,39 +111,42 @@ struct UuidCommand {
 
 /// Owned immutable descriptor of a startup-loaded bundle-local `.dylib` discovered on the main
 /// thread before spawning the worker.
-#[doc(hidden)] pub struct ExtraImage {
+pub(super) struct ExtraImage {
     base: ImageBase,
     sections: Runs,
 }
 
-#[doc(hidden)] pub struct Config;
+pub(super) struct Config;
 
 impl Config {
-    #[doc(hidden)] pub fn from_env() -> Self {
+    pub(super) fn from_env() -> Self {
         Self
     }
 
-    #[doc(hidden)] pub fn can_touch(&self) -> bool {
+    pub(super) fn can_touch(&self) -> bool {
         false
     }
 }
 
-#[doc(hidden)] pub fn probe_params(_has_list: bool) -> (u32, u32) {
+pub(super) fn probe_params(_has_list: bool) -> (u32, u32) {
     (SAMPLES, AWAY_SAMPLES)
 }
 
 #[allow(unsafe_code)]
-#[doc(hidden)] pub fn lower_priority() {
+pub(super) fn lower_priority() {
     // SAFETY: lowers only the calling worker thread's QoS class; errors leave QoS unchanged.
     unsafe {
         let _ = libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
     }
 }
 
-#[doc(hidden)] pub fn touch(_image: &Image, _runs: &[(u32, u32)], _config: &Config) {}
+pub(super) fn touch(_image: &Image, _runs: &[(u32, u32)], _config: &Config) {}
 
 /// First-launch cold prefetch range: the head of `__TEXT` capped at [`MAX_COLD_BYTES`].
-#[doc(hidden)] pub fn cold_runs(image: &Image) -> Runs {
+pub(super) fn cold_runs(image: &Image) -> Runs {
+    if image.page == 0 {
+        return Runs::new();
+    }
     let source = if image.text.is_empty() {
         &image.sections
     } else {
@@ -318,7 +330,9 @@ fn parse_macho(
         None => hdr.ncmds ^ hdr.sizeofcmds.rotate_left(16),
     };
     Some(ParsedImage {
-        base: ImageBase::from_ptr(base_ptr),
+        // SAFETY: `base_ptr` is the verified non-null Mach-O image header from
+        // `_NSGetMachExecuteHeader()` or startup dyld.
+        base: unsafe { ImageBase::from_ptr(base_ptr) },
         stamp,
         max_end_bytes,
         text: join(text, 0),
@@ -330,7 +344,7 @@ fn parse_macho(
 /// startup-loaded bundle-local `.dylib` synchronously on the main thread before spawning the
 /// worker.
 #[allow(unsafe_code)]
-#[doc(hidden)] pub fn image() -> Option<Image> {
+pub(super) fn image() -> Option<Image> {
     // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and returns the kernel page size.
     let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
         .ok()
@@ -384,7 +398,7 @@ fn parse_macho(
 
     let pages = u32::try_from(main.max_end_bytes.div_ceil(page)).ok()?;
     Some(Image {
-        base: main.base,
+        base: Some(main.base),
         page,
         stamp: main.stamp ^ extra_stamp,
         size: u32::try_from(main.max_end_bytes).unwrap_or(u32::MAX),
@@ -400,7 +414,10 @@ fn within(sections: &[(u32, u32)], runs: &[(u32, u32)], gap: u32) -> Runs {
         .into_iter()
         .flat_map(|(first, pages)| {
             sections.iter().filter_map(move |&(section, len)| {
-                let (from, to) = (first.max(section), (first + pages).min(section + len));
+                let (from, to) = (
+                    first.max(section),
+                    first.saturating_add(pages).min(section.saturating_add(len)),
+                );
                 (from < to).then(|| (from, to - from))
             })
         })
@@ -414,7 +431,15 @@ fn advise_runs(base: ImageBase, page: usize, runs: &[(u32, u32)], max_bytes: Opt
         if remaining == 0 {
             break;
         }
-        let (mut off, end) = (first as usize * page, (first + pages) as usize * page);
+        let Some(end_page) = first.checked_add(pages) else {
+            continue;
+        };
+        let (Some(mut off), Some(end)) = (
+            (first as usize).checked_mul(page),
+            (end_page as usize).checked_mul(page),
+        ) else {
+            continue;
+        };
         while off < end && remaining > 0 {
             let len = ASK.min(end - off).min(remaining);
             // SAFETY: page-aligned range inside a readable mapped segment of this process's
@@ -430,10 +455,16 @@ fn advise_runs(base: ImageBase, page: usize, runs: &[(u32, u32)], max_bytes: Opt
 }
 
 /// Asks the kernel to read `runs` (and any bundle-local startup `.dylib` segments) into UBC.
-#[doc(hidden)] pub fn prefetch(image: &Image, runs: &[(u32, u32)], _config: &Config) {
+pub(super) fn prefetch(image: &Image, runs: &[(u32, u32)], _config: &Config) {
+    let Some(base) = image.base else {
+        return;
+    };
+    if image.page == 0 {
+        return;
+    }
     let gap = (ASK_JOIN_BYTES / image.page).max(1) as u32;
     let clipped = within(&image.sections, runs, gap);
-    advise_runs(image.base, image.page, &clipped, None);
+    advise_runs(base, image.page, &clipped, None);
     for layer in &image.extra_layers {
         advise_runs(
             layer.base,
@@ -447,8 +478,9 @@ fn advise_runs(base: ImageBase, page: usize, runs: &[(u32, u32)], max_bytes: Opt
 /// Captures resident pages of `__TEXT` and `__DATA_CONST` via `mincore`, preferring
 /// `MINCORE_REFERENCED` over `MINCORE_INCORE`. Returns `None` on syscall error.
 #[allow(unsafe_code)]
-#[doc(hidden)] pub fn held(image: &Image) -> Option<Runs> {
-    if image.sections.is_empty() {
+pub(super) fn held(image: &Image) -> Option<Runs> {
+    let base = image.base?;
+    if image.sections.is_empty() || image.page == 0 {
         return None;
     }
     let mut referenced = Runs::new();
@@ -459,11 +491,9 @@ fn advise_runs(base: ImageBase, page: usize, runs: &[(u32, u32)], max_bytes: Opt
         let mut done = 0u32;
         while done < pages {
             let chunk = (pages - done).min(MINCORE_CHUNK_PAGES as u32);
-            let addr = image
-                .base
-                .at((first + done) as usize * image.page)
-                .cast::<c_void>();
-            let len = chunk as usize * image.page;
+            let off = (first.checked_add(done)? as usize).checked_mul(image.page)?;
+            let len = (chunk as usize).checked_mul(image.page)?;
+            let addr = base.at(off).cast::<c_void>();
             // SAFETY: `addr` is page-aligned within a mapped segment of the main executable for
             // `len` bytes, and `vec` has capacity `>= chunk` (`len / page`).
             let rc = unsafe { libc::mincore(addr, len, vec.as_mut_ptr().cast::<c_char>()) };

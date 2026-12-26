@@ -312,15 +312,6 @@ pub mod platform {
     pub mod image_pages {
         #[allow(unused_imports, ambiguous_glob_reexports)]
         pub use rune_host::platform::image_pages::*;
-        #[cfg(target_os = "linux")]
-        #[allow(unused_imports)]
-        use linux as os;
-        #[cfg(target_os = "macos")]
-        #[allow(unused_imports)]
-        use macos as os;
-        #[cfg(target_os = "windows")]
-        #[allow(unused_imports)]
-        use win as os;
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         #[allow(unused_imports)]
         use std::io::Read;

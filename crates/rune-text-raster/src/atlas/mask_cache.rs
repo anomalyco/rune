@@ -217,25 +217,57 @@ pub fn save_with(sink: fn(Vec<u8>)) {
     let _sink = SINK.get_or_init(|| sink);
 }
 
+/// Parses the non-zero PE COFF `TimeDateStamp` from the first page of a mapped PE image.
+#[cfg(any(target_os = "windows", test))]
+fn parse_pe_build_stamp(header: &[u8]) -> Option<u64> {
+    if header.get(0..2) != Some(b"MZ") {
+        return None;
+    }
+    let u32_at = |off: usize| -> Option<u32> {
+        let end = off.checked_add(4)?;
+        let bytes: [u8; 4] = header.get(off..end)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    };
+    let pe = usize::try_from(u32_at(0x3c)?).ok()?;
+    if u32_at(pe)? != u32::from_le_bytes(*b"PE\0\0") {
+        return None;
+    }
+    let stamp = u32_at(pe.checked_add(8)?)?;
+    (stamp != 0).then_some(u64::from(stamp))
+}
+
 /// This build's identity: the link time stamp the running image's PE header carries, which every
 /// link of other code changes. None where there's no such stamp, and the cache stays off.
 #[allow(unsafe_code)]
 pub fn build_stamp() -> Option<u64> {
     #[cfg(target_os = "windows")]
     {
-        unsafe extern "C" {
-            /// The image's base, which the MSVC linker defines.
-            static __ImageBase: u8;
+        use rune_win32::Win32::Foundation::HMODULE;
+        use rune_win32::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            GetModuleHandleExW,
+        };
+
+        static MODULE_ANCHOR: u8 = 0;
+        let mut module: HMODULE = std::ptr::null_mut();
+        // SAFETY: `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` resolves the module containing
+        // `&raw const MODULE_ANCHOR`, `UNCHANGED_REFCOUNT` avoids taking an extra library
+        // reference, and `module` is a valid out-pointer.
+        let ok = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                (&raw const MODULE_ANCHOR).cast::<u16>(),
+                &raw mut module,
+            )
+        };
+        if ok == 0 || module.is_null() {
+            return None;
         }
-        // SAFETY: `__ImageBase` is the start of this module's mapped image: a DOS header whose
-        // `e_lfanew` (at 0x3c) leads to the PE signature and file header, all mapped and
-        // readable for the life of the process. Reads are unaligned.
-        unsafe {
-            let base = &raw const __ImageBase;
-            let pe = base.add(0x3c).cast::<u32>().read_unaligned() as usize;
-            let stamp = base.add(pe + 8).cast::<u32>().read_unaligned();
-            (stamp != 0).then_some(u64::from(stamp))
-        }
+        // SAFETY: `module` is this module's process-lifetime mapped PE image base from
+        // `GetModuleHandleExW`; its first 4096-byte page holds the DOS/PE headers.
+        let header = unsafe { std::slice::from_raw_parts(module.cast::<u8>().cast_const(), 4096) };
+        parse_pe_build_stamp(header)
     }
     #[cfg(not(target_os = "windows"))]
     None
@@ -452,3 +484,7 @@ fn font_identity(bytes: &[u8]) -> u64 {
     }
     h.finish()
 }
+
+#[cfg(test)]
+#[path = "mask_cache/build_stamp_tests.rs"]
+mod build_stamp_tests;
