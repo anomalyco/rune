@@ -603,19 +603,5 @@ impl Drop for CdylibControl {
 }
 
 fn create_staging_dir() -> io::Result<PathBuf> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let base = std::env::temp_dir();
-    for _ in 0..32 {
-        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!("rune-hot-cdylib-{}-{seq}", std::process::id()));
-        match fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not create unique rune-hot-cdylib directory",
-    ))
+    crate::fs_safe::create_private_temp_dir("rune-hot-cdylib")
 }
