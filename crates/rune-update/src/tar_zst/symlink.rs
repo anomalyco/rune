@@ -15,10 +15,12 @@ mod imp {
 
     use super::super::Error;
     use super::super::unpack::{Policy, create_error, make_dir, normalize_rel_path};
+    use crate::path_confinement::{
+        MAX_CHAIN_STEPS, MAX_SYMLINK_HOPS, OnDiskChainError, fold_segments,
+        validate_on_disk_symlink_chain,
+    };
 
-    const MAX_SYMLINK_HOPS: usize = 40;
     const MAX_LINK_BYTES: usize = 1024;
-    const MAX_CHAIN_STEPS: usize = 2048;
 
     fn path_segments(path: &Path) -> Vec<String> {
         path.components()
@@ -27,22 +29,32 @@ mod imp {
     }
 
     pub(crate) fn folded_key(segments: &[String]) -> String {
-        let cap =
-            segments.iter().map(String::len).sum::<usize>() + segments.len().saturating_sub(1);
-        let mut out = String::with_capacity(cap);
-        for (i, seg) in segments.iter().enumerate() {
-            if i > 0 {
-                out.push('/');
-            }
-            if seg.is_ascii() {
-                let start = out.len();
-                out.push_str(seg);
-                out[start..].make_ascii_lowercase();
-            } else {
-                out.push_str(&seg.to_lowercase());
-            }
+        fold_segments(segments)
+    }
+
+    fn map_on_disk_chain_error(
+        start_rel: &Path,
+        res: Result<(), OnDiskChainError>,
+    ) -> Result<(), Error> {
+        match res {
+            Ok(()) => Ok(()),
+            Err(OnDiskChainError::EscapesRoot) => Err(Error::format(format!(
+                "archive symlink escapes root on disk: {}",
+                start_rel.display()
+            ))),
+            Err(OnDiskChainError::TooManyHops) => Err(Error::format(format!(
+                "archive symlink chain exceeds hop limit: {}",
+                start_rel.display()
+            ))),
+            Err(OnDiskChainError::TooManySteps) => Err(Error::format(format!(
+                "archive symlink chain exceeds step limit: {}",
+                start_rel.display()
+            ))),
+            Err(OnDiskChainError::Io(e)) => Err(Error::write(
+                format!("could not inspect symlink chain {}", start_rel.display()),
+                e,
+            )),
         }
-        out
     }
 
     pub(crate) struct SymlinkTracker {
@@ -140,9 +152,9 @@ mod imp {
             Ok(())
         }
 
-        /// Resolves every packed symlink through the case-folded symlink table (and on-disk
-        /// canonicalization against `src_dir`) so `pack_dir` never emits an archive `unpack` will
-        /// reject.
+        /// Resolves every packed symlink through the case-folded + Unicode-normalized symlink
+        /// table and on disk beneath `src_dir` (including dangling targets) so `pack_dir` never
+        /// emits an archive `unpack` will reject.
         #[cfg(feature = "packaging")]
         pub(crate) fn validate_pack_chains(
             &self,
@@ -157,18 +169,19 @@ mod imp {
             for (start_rel, _) in self.links.values() {
                 self.validate_logical_chain(start_rel, required_root)?;
                 let on_disk_rel = if let Some(root) = required_root {
-                    start_rel.strip_prefix(root).unwrap_or(start_rel.as_path())
+                    start_rel.strip_prefix(root).map_err(|_| {
+                        Error::format(format!(
+                            "archive symlink escapes root on disk: {}",
+                            start_rel.display()
+                        ))
+                    })?
                 } else {
                     start_rel.as_path()
                 };
-                if let Ok(canon_target) = std::fs::canonicalize(src_dir.join(on_disk_rel))
-                    && !canon_target.starts_with(&canon_src)
-                {
-                    return Err(Error::format(format!(
-                        "archive symlink escapes root on disk: {}",
-                        start_rel.display()
-                    )));
-                }
+                map_on_disk_chain_error(
+                    start_rel,
+                    validate_on_disk_symlink_chain(&canon_src, on_disk_rel),
+                )?;
             }
             Ok(())
         }
@@ -224,9 +237,10 @@ mod imp {
             Ok(())
         }
 
-        /// Resolves every extracted symlink through the case-folded symlink table (and checks
-        /// OS-canonicalized targets on disk), rejecting cycles and multi-hop escapes on both
-        /// case-sensitive and case-insensitive (APFS) filesystems.
+        /// Resolves every extracted symlink through the case-folded + Unicode-normalized symlink
+        /// table and component-by-component on disk (including dangling targets), rejecting cycles
+        /// and multi-hop escapes on case-sensitive, case-insensitive, and normalization-insensitive
+        /// (APFS) filesystems.
         pub(crate) fn validate_chains(
             &self,
             dest: &Path,
@@ -238,20 +252,41 @@ mod imp {
             let canon_dest = std::fs::canonicalize(dest)
                 .map_err(|e| Error::write("could not canonicalize unpack root", e))?;
             let confine_root = if let Some(root) = required_root {
-                canon_dest.join(root)
+                let root_path = dest.join(root);
+                let root_meta = std::fs::symlink_metadata(&root_path)
+                    .map_err(|e| Error::write("could not inspect required archive root", e))?;
+                if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+                    return Err(Error::format(format!(
+                        "required archive root is not a real directory: {root:?}"
+                    )));
+                }
+                let canon_root = std::fs::canonicalize(&root_path)
+                    .map_err(|e| Error::write("could not canonicalize required archive root", e))?;
+                if !canon_root.starts_with(&canon_dest) {
+                    return Err(Error::format(format!(
+                        "required archive root escapes unpack directory: {root:?}"
+                    )));
+                }
+                canon_root
             } else {
                 canon_dest
             };
             for (start_rel, _) in self.links.values() {
                 self.validate_logical_chain(start_rel, required_root)?;
-                if let Ok(canon_target) = std::fs::canonicalize(dest.join(start_rel))
-                    && !canon_target.starts_with(&confine_root)
-                {
-                    return Err(Error::format(format!(
-                        "archive symlink escapes root on disk: {}",
-                        start_rel.display()
-                    )));
-                }
+                let on_disk_rel = if let Some(root) = required_root {
+                    start_rel.strip_prefix(root).map_err(|_| {
+                        Error::format(format!(
+                            "archive symlink escapes root on disk: {}",
+                            start_rel.display()
+                        ))
+                    })?
+                } else {
+                    start_rel.as_path()
+                };
+                map_on_disk_chain_error(
+                    start_rel,
+                    validate_on_disk_symlink_chain(&confine_root, on_disk_rel),
+                )?;
             }
             Ok(())
         }

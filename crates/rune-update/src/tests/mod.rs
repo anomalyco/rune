@@ -85,6 +85,12 @@ mod channel_switch_tests;
 mod service_store_torture;
 
 #[cfg(all(
+    feature = "delta",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod path_confinement_tests;
+
+#[cfg(all(
     feature = "tar-zst",
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]

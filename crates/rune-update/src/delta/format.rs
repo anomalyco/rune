@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use crate::crypto::{DigestProvider, ShaDigestProvider, hash_reader_sha256};
 use crate::model::{PatchFormat, encode_hex};
+use crate::path_confinement::{fold_rel_path, fold_rel_path_into, fold_segment_into};
 
 #[cold]
 #[inline(never)]
@@ -223,9 +224,8 @@ fn resolve_symlink_within_root(
                     if i > 0 {
                         joined_ci.push('/');
                     }
-                    joined_ci.push_str(part);
+                    fold_segment_into(part, &mut joined_ci);
                 }
-                joined_ci.make_ascii_lowercase();
                 if let Some(next_target) = symlinks_ci.get(&joined_ci) {
                     hops += 1;
                     if hops > MAX_SYMLINK_HOPS {
@@ -245,7 +245,7 @@ fn resolve_symlink_within_root(
 }
 
 fn record_ancestors_ci(path: &str, ancestors_ci: &mut HashSet<String>) {
-    let lower = path.to_ascii_lowercase();
+    let lower = fold_rel_path(path);
     let mut idx = 0;
     while let Some(slash) = lower[idx..].find('/') {
         let end = idx + slash;
@@ -303,7 +303,7 @@ pub fn validate_manifest_for(
     let mut ancestors_ci = HashSet::new();
     for dir in &manifest.dirs {
         validate_rel_path(dir, "dir")?;
-        if !seen_dirs_ci.insert(dir.to_ascii_lowercase()) {
+        if !seen_dirs_ci.insert(fold_rel_path(dir)) {
             return Err(fail(format_args!("duplicate dir in patch manifest: {dir}")));
         }
         record_ancestors_ci(dir, &mut ancestors_ci);
@@ -317,7 +317,7 @@ pub fn validate_manifest_for(
     for entry in &manifest.entries {
         let path = entry.path();
         validate_rel_path(path, "entry.path")?;
-        let lower = path.to_ascii_lowercase();
+        let lower = fold_rel_path(path);
         if !seen_paths_ci.insert(lower.clone()) {
             return Err(fail(format_args!(
                 "duplicate entry path in patch manifest: {path}"
@@ -399,9 +399,7 @@ pub fn validate_manifest_for(
 
     let mut lower = String::new();
     for entry in &manifest.entries {
-        lower.clear();
-        lower.push_str(entry.path());
-        lower.make_ascii_lowercase();
+        fold_rel_path_into(entry.path(), &mut lower);
         if ancestors_ci.contains(&lower) {
             return Err(fail(format_args!(
                 "entry path {} cannot be an ancestor of another entry or directory",

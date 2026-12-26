@@ -599,3 +599,276 @@ fn tar_zst_pack_rejects_escaping_absolute_and_cyclic_symlinks() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn tar_zst_rejects_unicode_nfc_nfd_symlink_escapes_and_collisions() {
+    let allow_sym = Policy {
+        symlinks: true,
+        ..Policy::default()
+    };
+
+    // Exact 2-entry NFC/NFD multi-hop escape from #12082 (`caf\u{00e9}` vs `cafe\u{0301}`).
+    let nfc_then_nfd = TarBuilder::new()
+        .symlink("a/caf\u{00e9}", "..")
+        .symlink("a/escape", "cafe\u{0301}/../outside_new_file")
+        .finish_zst();
+    expect_format_err(&nfc_then_nfd, Policy::default(), "NFC/NFD multi-hop escape");
+
+    // Reverse order: NFD symlink first, NFC traversal second.
+    let nfd_then_nfc = TarBuilder::new()
+        .symlink("a/cafe\u{0301}", "..")
+        .symlink("a/escape", "caf\u{00e9}/../outside_new_file")
+        .finish_zst();
+    expect_format_err(&nfd_then_nfc, allow_sym, "NFD/NFC multi-hop escape");
+
+    // Combined case-folding + NFC/NFD multi-hop escape.
+    let case_and_nfd = TarBuilder::new()
+        .symlink("A/CAF\u{00c9}", "..")
+        .symlink("a/escape", "cafe\u{0301}/../outside_new_file")
+        .finish_zst();
+    expect_format_err(
+        &case_and_nfd,
+        allow_sym,
+        "case + NFC/NFD multi-hop escape",
+    );
+
+    // NFC/NFD multi-hop escape under `Policy::required_root` (escaping both required_root and dest).
+    let root_policy = Policy {
+        symlinks: true,
+        required_root: Some("MyApp.app"),
+        ..Policy::default()
+    };
+    let escape_req_root = TarBuilder::new()
+        .symlink("MyApp.app/a/caf\u{00e9}", "..")
+        .symlink("MyApp.app/a/escape", "cafe\u{0301}/../outside_of_root")
+        .finish_zst();
+    expect_format_err(
+        &escape_req_root,
+        root_policy,
+        "NFC/NFD escape out of required_root",
+    );
+    let escape_dest_via_root = TarBuilder::new()
+        .symlink("MyApp.app/a/caf\u{00e9}", "..")
+        .symlink("MyApp.app/a/escape", "cafe\u{0301}/../../outside_dest")
+        .finish_zst();
+    expect_format_err(
+        &escape_dest_via_root,
+        root_policy,
+        "NFC/NFD escape out of dest via required_root",
+    );
+
+    // Mid-stream write and duplicate symlink colliding across NFC/NFD.
+    let midstream_nfd = TarBuilder::new()
+        .dir("real/", 0o755)
+        .symlink("caf\u{00e9}", "real")
+        .file("cafe\u{0301}/pwn.txt", 0o644, b"pwned")
+        .finish_zst();
+    expect_format_err(
+        &midstream_nfd,
+        allow_sym,
+        "NFC/NFD mid-stream symlink write",
+    );
+
+    let dup_nfd_sym = TarBuilder::new()
+        .symlink("a/caf\u{00e9}", "target1")
+        .symlink("a/cafe\u{0301}", "target2")
+        .finish_zst();
+    expect_format_err(&dup_nfd_sym, allow_sym, "NFC/NFD duplicate symlink");
+
+    // Unicode CaseFolding status `C` multi-hop escapes and mid-stream writes (`U+017F` vs `s`,
+    // `U+00B5` vs `μ`/`Μ`, and `U+0345` vs `ι`).
+    for (link_name, hop_ref, label) in [
+        ("a/\u{017F}ym", "sym/../outside_new_file", "U+017F long-s vs s"),
+        ("a/\u{00B5}link", "\u{039C}link/../outside_new_file", "U+00B5 micro vs capital mu"),
+        ("a/\u{00B5}link", "\u{03BC}link/../outside_new_file", "U+00B5 micro vs lowercase mu"),
+        ("a/\u{1FBE}ota", "\u{03B9}ota/../outside_new_file", "U+1FBE prosgegrammeni vs iota"),
+    ] {
+        let esc = TarBuilder::new()
+            .symlink(link_name, "..")
+            .symlink("a/escape", hop_ref)
+            .finish_zst();
+        expect_format_err(&esc, allow_sym, label);
+    }
+
+    let midstream_long_s = TarBuilder::new()
+        .dir("real/", 0o755)
+        .symlink("\u{017F}ym", "real")
+        .file("sym/pwn.txt", 0o644, b"pwned")
+        .finish_zst();
+    expect_format_err(
+        &midstream_long_s,
+        allow_sym,
+        "U+017F mid-stream symlink write",
+    );
+
+    let midstream_micro = TarBuilder::new()
+        .dir("real/", 0o755)
+        .symlink("\u{00B5}dir", "real")
+        .file("\u{039C}dir/pwn.txt", 0o644, b"pwned")
+        .finish_zst();
+    expect_format_err(
+        &midstream_micro,
+        allow_sym,
+        "U+00B5 vs U+039C mid-stream symlink write",
+    );
+
+    // Legitimate intra-root dangling symlinks and NFC symlinks remain accepted.
+    let valid_dangling = TarBuilder::new()
+        .file("a/real.txt", 0o644, b"ok")
+        .file("a/caf\u{00e9}", 0o644, b"coffee")
+        .symlink("a/link_nfc", "caf\u{00e9}")
+        .symlink("a/dangling_future", "../future_dir/future_file")
+        .symlink("a/through_file", "real.txt/sub")
+        .finish_zst();
+    let out = TempDir::new("tz-dangling-ok");
+    tar_zst::unpack_slice(&valid_dangling, out.path(), Policy::default()).unwrap();
+    assert_eq!(fs::read(out.join("a/link_nfc")).unwrap(), b"coffee");
+    assert_eq!(
+        fs::read_link(out.join("a/dangling_future")).unwrap(),
+        Path::new("../future_dir/future_file")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn tar_zst_validate_chains_rejects_dangling_on_disk_escapes_and_cycles() {
+    use std::collections::HashSet;
+    use crate::tar_zst::symlink::SymlinkTracker;
+
+    // 1. Dangling multi-hop escape via an on-disk symlink not present in `tracker.links`
+    //    (simulates an OS filesystem alias where `canonicalize()` returns `NotFound`).
+    let dest = TempDir::new("tz-dangling-esc");
+    fs::create_dir_all(dest.join("a")).unwrap();
+    std::os::unix::fs::symlink("..", dest.join("a/untracked_hop")).unwrap();
+    let mut tracker = SymlinkTracker::new();
+    let mut made = HashSet::from([dest.path().to_path_buf(), dest.join("a")]);
+    tracker
+        .extract(
+            dest.path(),
+            "a/escape",
+            "untracked_hop/../outside_nonexistent_file",
+            Policy::default(),
+            &mut made,
+        )
+        .unwrap();
+    let err = tracker
+        .validate_chains(dest.path(), None)
+        .expect_err("dangling on-disk escape must be rejected");
+    assert!(
+        matches!(err.kind(), ErrorKind::Format(_)),
+        "expected Format error for dangling on-disk escape, got {err:?}"
+    );
+
+    // 2. Dangling on-disk escape out of `required_root` into `dest`.
+    let dest_root = TempDir::new("tz-dangling-root-esc");
+    fs::create_dir_all(dest_root.join("MyApp.app/a")).unwrap();
+    std::os::unix::fs::symlink("..", dest_root.join("MyApp.app/a/untracked_hop")).unwrap();
+    let mut root_tracker = SymlinkTracker::new();
+    let mut root_made = HashSet::from([
+        dest_root.path().to_path_buf(),
+        dest_root.join("MyApp.app"),
+        dest_root.join("MyApp.app/a"),
+    ]);
+    let root_policy = Policy {
+        symlinks: true,
+        required_root: Some("MyApp.app"),
+        ..Policy::default()
+    };
+    root_tracker
+        .extract(
+            dest_root.path(),
+            "MyApp.app/a/escape",
+            "untracked_hop/../outside_of_app",
+            root_policy,
+            &mut root_made,
+        )
+        .unwrap();
+    let root_err = root_tracker
+        .validate_chains(dest_root.path(), Some("MyApp.app"))
+        .expect_err("dangling escape out of required_root must be rejected");
+    assert!(
+        matches!(root_err.kind(), ErrorKind::Format(_)),
+        "expected Format error for required_root dangling escape, got {root_err:?}"
+    );
+
+    // 3. On-disk symlink cycle hidden behind untracked symlinks must hit hop limit.
+    let dest_cyc = TempDir::new("tz-dangling-cycle");
+    fs::create_dir_all(dest_cyc.join("a")).unwrap();
+    std::os::unix::fs::symlink("c2", dest_cyc.join("a/c1")).unwrap();
+    std::os::unix::fs::symlink("c1", dest_cyc.join("a/c2")).unwrap();
+    let mut cyc_tracker = SymlinkTracker::new();
+    let mut cyc_made = HashSet::from([dest_cyc.path().to_path_buf(), dest_cyc.join("a")]);
+    cyc_tracker
+        .extract(
+            dest_cyc.path(),
+            "a/entry",
+            "c1",
+            Policy::default(),
+            &mut cyc_made,
+        )
+        .unwrap();
+    let cyc_err = cyc_tracker
+        .validate_chains(dest_cyc.path(), None)
+        .expect_err("on-disk cycle must be rejected");
+    assert!(
+        matches!(cyc_err.kind(), ErrorKind::Format(_)),
+        "expected Format error for on-disk cycle, got {cyc_err:?}"
+    );
+}
+
+#[cfg(all(unix, feature = "packaging"))]
+#[test]
+fn tar_zst_pack_rejects_nfc_nfd_and_dangling_on_disk_escapes() {
+    use crate::tar_zst::symlink::SymlinkTracker;
+
+    // `pack_dir_to_writer` rejects NFC/NFD and status-`C` multi-hop escapes on Linux.
+    for (link_name, hop_ref, label) in [
+        ("a/caf\u{00e9}", "cafe\u{0301}/../outside_new_file", "NFC/NFD"),
+        ("a/\u{017F}ym", "sym/../outside_new_file", "U+017F long-s vs s"),
+    ] {
+        let src = TempDir::new("tz-pack-nfd-esc");
+        fs::create_dir_all(src.join("a")).unwrap();
+        std::os::unix::fs::symlink("..", src.join(link_name)).unwrap();
+        std::os::unix::fs::symlink(hop_ref, src.join("a/escape")).unwrap();
+        let opts = tar_zst::PackOptions {
+            root_prefix: None,
+            zstd_level: 1,
+            window_log: MAX_WINDOW_LOG,
+            symlinks: true,
+            portable_names: false,
+        };
+        let mut buf = Vec::new();
+        let err = tar_zst::pack_dir_to_writer(src.path(), &mut buf, &opts)
+            .expect_err(&format!("pack_dir must reject {label} multi-hop escape"));
+        assert!(
+            matches!(err.kind(), ErrorKind::Format(_)),
+            "expected Format error from pack_dir ({label}), got {err:?}"
+        );
+    }
+
+    // `validate_pack_chains` rejects a dangling on-disk escape even if `links` missed a hop.
+    let src2 = TempDir::new("tz-pack-dangling-esc");
+    fs::create_dir_all(src2.join("a")).unwrap();
+    std::os::unix::fs::symlink("..", src2.join("a/untracked_hop")).unwrap();
+    std::os::unix::fs::symlink(
+        "untracked_hop/../outside_nonexistent_file",
+        src2.join("a/escape"),
+    )
+    .unwrap();
+    let mut tracker = SymlinkTracker::new();
+    tracker
+        .record_for_pack(
+            Path::new("MyApp.app/a/escape"),
+            "untracked_hop/../outside_nonexistent_file",
+            Some("MyApp.app"),
+        )
+        .unwrap();
+    let pack_err = tracker
+        .validate_pack_chains(src2.path(), Some("MyApp.app"))
+        .expect_err("validate_pack_chains must reject dangling on-disk escape");
+    assert!(
+        matches!(pack_err.kind(), ErrorKind::Format(_)),
+        "expected Format error from validate_pack_chains, got {pack_err:?}"
+    );
+}
