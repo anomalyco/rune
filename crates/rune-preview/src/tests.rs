@@ -950,3 +950,6 @@ fn sanitizer_and_svg_validator_block_aliased_xlink_css_escapes_srcset_and_bogus_
         .is_ok()
     );
 }
+
+#[path = "sanitize_cdata_tests.rs"]
+mod sanitize_cdata_tests;
