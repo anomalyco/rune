@@ -150,27 +150,107 @@ pub enum MarkdownInline {
 impl MarkdownInline {
     /// Extracts concatenated plain text from a slice of inline nodes (for accessible labels or
     /// fallback text rendering).
+    ///
+    /// Traverses nested inline containers iteratively on the heap so arbitrarily deep inline
+    /// trees run in `O(1)` call stack.
     pub fn plain_text(inlines: &[MarkdownInline]) -> String {
         let mut out = String::new();
-        fn push_all(nodes: &[MarkdownInline], out: &mut String) {
-            for n in nodes {
-                match n {
-                    MarkdownInline::Text { text, .. } | MarkdownInline::Code { text, .. } => {
-                        out.push_str(text);
+        let mut stack: Vec<&[MarkdownInline]> = Vec::new();
+        let mut cur = inlines;
+        loop {
+            let Some((head, tail)) = cur.split_first() else {
+                let Some(next) = stack.pop() else {
+                    break;
+                };
+                cur = next;
+                continue;
+            };
+            match head {
+                MarkdownInline::Text { text, .. } | MarkdownInline::Code { text, .. } => {
+                    out.push_str(text);
+                    cur = tail;
+                }
+                MarkdownInline::Emphasis(c)
+                | MarkdownInline::Strong(c)
+                | MarkdownInline::Strikethrough(c)
+                | MarkdownInline::Link { children: c, .. } => {
+                    if !c.is_empty() {
+                        if !tail.is_empty() {
+                            stack.push(tail);
+                        }
+                        cur = c;
+                    } else {
+                        cur = tail;
                     }
-                    MarkdownInline::Emphasis(c)
-                    | MarkdownInline::Strong(c)
-                    | MarkdownInline::Strikethrough(c)
-                    | MarkdownInline::Link { children: c, .. } => push_all(c, out),
-                    MarkdownInline::Image { alt, .. } => out.push_str(alt),
-                    MarkdownInline::InlineMath { tex, .. } => out.push_str(tex),
-                    MarkdownInline::SoftBreak => out.push(' '),
-                    MarkdownInline::HardBreak => out.push('\n'),
+                }
+                MarkdownInline::Image { alt, .. } => {
+                    out.push_str(alt);
+                    cur = tail;
+                }
+                MarkdownInline::InlineMath { tex, .. } => {
+                    out.push_str(tex);
+                    cur = tail;
+                }
+                MarkdownInline::SoftBreak => {
+                    out.push(' ');
+                    cur = tail;
+                }
+                MarkdownInline::HardBreak => {
+                    out.push('\n');
+                    cur = tail;
                 }
             }
         }
-        push_all(inlines, &mut out);
         out
+    }
+}
+
+fn inline_has_children(inline: &MarkdownInline) -> bool {
+    match inline {
+        MarkdownInline::Emphasis(c)
+        | MarkdownInline::Strong(c)
+        | MarkdownInline::Strikethrough(c)
+        | MarkdownInline::Link { children: c, .. } => !c.is_empty(),
+        MarkdownInline::Text { .. }
+        | MarkdownInline::Code { .. }
+        | MarkdownInline::Image { .. }
+        | MarkdownInline::InlineMath { .. }
+        | MarkdownInline::SoftBreak
+        | MarkdownInline::HardBreak => false,
+    }
+}
+
+fn push_inline_children(inline: &mut MarkdownInline, stack: &mut Vec<MarkdownInline>) {
+    match inline {
+        MarkdownInline::Emphasis(c)
+        | MarkdownInline::Strong(c)
+        | MarkdownInline::Strikethrough(c)
+        | MarkdownInline::Link { children: c, .. } => {
+            for child in std::mem::take(c) {
+                if inline_has_children(&child) {
+                    stack.push(child);
+                }
+            }
+        }
+        MarkdownInline::Text { .. }
+        | MarkdownInline::Code { .. }
+        | MarkdownInline::Image { .. }
+        | MarkdownInline::InlineMath { .. }
+        | MarkdownInline::SoftBreak
+        | MarkdownInline::HardBreak => {}
+    }
+}
+
+impl Drop for MarkdownInline {
+    fn drop(&mut self) {
+        if !inline_has_children(self) {
+            return;
+        }
+        let mut stack = Vec::new();
+        push_inline_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            push_inline_children(&mut node, &mut stack);
+        }
     }
 }
 
