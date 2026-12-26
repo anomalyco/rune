@@ -1,0 +1,1 @@
+- Accessibility audit: read `(r[2], r[3])` directly from `SemanticView::drawn_get` (`[x, y, w, h]`) in `audit_unkeyed_pressables` instead of subtracting origin `(r[0], r[1])`, fixing `SmallTarget` false negatives and false positives on non-AccessKit pressables at non-zero positions (reported by @Marat, #12148).

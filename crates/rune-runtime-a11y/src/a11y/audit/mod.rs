@@ -480,9 +480,8 @@ impl AuditCx<'_> {
                 return;
             }
             let Some(r) = view.drawn_get(i) else { return };
-            let w = r[2] - r[0];
-            let h = r[3] - r[1];
-            if w > 0.0 && h > 0.0 && (w < min || h < min) {
+            let (w, h) = (r[2], r[3]);
+            if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && (w < min || h < min) {
                 let role_name = node_role(view, i)
                     .map_or_else(|| n.role().to_owned(), roles::name);
                 self.push_issue(

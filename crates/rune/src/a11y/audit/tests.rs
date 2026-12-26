@@ -961,3 +961,33 @@ fn small_target_expands_for_textbox_wrapper_and_hit_box_only() {
         );
     }
 }
+
+#[test]
+fn small_target_unkeyed_pressable_uses_drawn_width_and_height_at_nonzero_origin() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().pl(20.0).pt(20.0).gap(80.0)
+            // 40x40 at (20, 20): compliant; r[2] - r[0] would be 20 < 24 (false positive).
+            .child(
+                el().key("ok-offset")
+                    .role("presentation")
+                    .size(40.0, 40.0)
+                    .on_press(|_: &mut ()| {}),
+            )
+            // 10x10 at (20, 140): too small; r[2] - r[0] and r[3] - r[1] would be negative (false negative).
+            .child(
+                el().key("tiny-offset")
+                    .role("presentation")
+                    .size(10.0, 10.0)
+                    .on_press(|_: &mut ()| {}),
+            )
+            // 24x24 at (20, 230): exact default WCAG 2.5.8 floor must pass at non-zero origin.
+            .child(el().size(24.0, 24.0).on_background_press(|_: &mut ()| {}))
+    }
+
+    let rt = run_frame(view);
+    let issues = rt.a11y_audit();
+    assert_eq!(issues.len(), 1, "expected only tiny-offset SmallTarget, got: {issues:#?}");
+    let issue = find_issue(&issues, Some("tiny-offset"), A11yAuditRule::SmallTarget)
+        .expect("expected SmallTarget on tiny-offset");
+    assert_eq!(issue.detail, "hit target 10.0x10.0 pt is smaller than 24x24 pt");
+}
