@@ -409,3 +409,126 @@ fn markdown_task_box_slot_chains_caller_press_and_key() {
     assert_eq!(rt.state.task_state, MarkdownTaskState::Open);
     assert!(!rt.state.log.contains(&"builder-toggle"));
 }
+
+#[test]
+fn markdown_inline_plain_text_and_drop_are_iterative() {
+    // Branching order preservation across every `MarkdownInline` variant and empty containers.
+    let mixed = vec![
+        MarkdownInline::Text { text: "a".into(), source: 0..1 },
+        MarkdownInline::Emphasis(vec![]),
+        MarkdownInline::Emphasis(vec![
+            MarkdownInline::Code { text: "b".into(), source: 1..2 },
+            MarkdownInline::Strong(vec![
+                MarkdownInline::Strikethrough(vec![MarkdownInline::Link {
+                    url: "https://example.com".into(),
+                    title: Some("t".into()),
+                    children: vec![
+                        MarkdownInline::Text { text: "c".into(), source: 2..3 },
+                        MarkdownInline::SoftBreak,
+                        MarkdownInline::Image {
+                            url: "https://example.com/i.png".into(),
+                            alt: "alt".into(),
+                            title: None,
+                            source: 3..4,
+                        },
+                    ],
+                    source: 2..4,
+                }]),
+                MarkdownInline::HardBreak,
+                MarkdownInline::InlineMath { tex: "x+1".into(), source: 4..7 },
+            ]),
+            MarkdownInline::Text { text: "d".into(), source: 7..8 },
+        ]),
+        MarkdownInline::Text { text: "e".into(), source: 8..9 },
+    ];
+    assert_eq!(MarkdownInline::plain_text(&mixed), "abc alt\nx+1de");
+    assert_eq!(MarkdownInline::plain_text(&[]), "");
+
+    fn wrap_inlines(depth: usize, mut inner: MarkdownInline) -> MarkdownInline {
+        for i in 0..depth {
+            inner = match i % 4 {
+                0 => MarkdownInline::Emphasis(vec![inner]),
+                1 => MarkdownInline::Strong(vec![inner]),
+                2 => MarkdownInline::Strikethrough(vec![inner]),
+                _ => MarkdownInline::Link {
+                    url: String::new(),
+                    title: None,
+                    children: vec![inner],
+                    source: 0..0,
+                },
+            };
+        }
+        inner
+    }
+
+    fn check_deep_inlines() {
+        const DEPTH: usize = 25_000;
+
+        // Standalone deep inline: both `plain_text` and `Drop` must run in O(1) call stack.
+        let deep = wrap_inlines(DEPTH, MarkdownInline::Text { text: "leaf".into(), source: 0..4 });
+        assert_eq!(MarkdownInline::plain_text(std::slice::from_ref(&deep)), "leaf");
+        drop(deep);
+
+        // Deep branching with leading and trailing siblings exercises the explicit slice stack in
+        // `plain_text` and mixed leaf/container draining in `Drop`.
+        const BRANCH_DEPTH: usize = 4_000;
+        let mut branched = MarkdownInline::Text { text: "mid".into(), source: 0..3 };
+        for _ in 0..BRANCH_DEPTH {
+            branched = MarkdownInline::Emphasis(vec![
+                MarkdownInline::Text { text: "[".into(), source: 0..1 },
+                branched,
+                MarkdownInline::Text { text: "]".into(), source: 0..1 },
+            ]);
+        }
+        let expected = format!("{}mid{}", "[".repeat(BRANCH_DEPTH), "]".repeat(BRANCH_DEPTH));
+        assert_eq!(MarkdownInline::plain_text(std::slice::from_ref(&branched)), expected);
+        drop(branched);
+
+        // Standalone drop without calling `plain_text`.
+        let drop_only =
+            wrap_inlines(DEPTH, MarkdownInline::Code { text: "code".into(), source: 0..4 });
+        drop(drop_only);
+
+        // Deeply nested inlines inside `Heading`, `Paragraph`, `Table` (head & body), and task
+        // `ListItem` must build via `MarkdownSlots::build` and drop via `MarkdownDocument::drop`
+        // without overflowing.
+        let make = |label: &str| {
+            vec![wrap_inlines(
+                DEPTH,
+                MarkdownInline::Text { text: label.into(), source: 0..label.len() },
+            )]
+        };
+        let doc = MarkdownDocument::new(vec![
+            MarkdownBlock::Heading { level: 1, inlines: make("h"), id: None, source: 0..1 },
+            MarkdownBlock::Paragraph { inlines: make("p"), source: 0..1 },
+            MarkdownBlock::Table {
+                alignments: vec![MarkdownAlignment::None],
+                head: vec![make("th")],
+                rows: vec![vec![make("td")]],
+                source: 0..2,
+            },
+            MarkdownBlock::List {
+                ordered_start: None,
+                items: vec![MarkdownListItem {
+                    task: Some((MarkdownTaskState::Open, 0)),
+                    blocks: vec![MarkdownBlock::Paragraph { inlines: make("task"), source: 0..4 }],
+                    source: 0..4,
+                }],
+                source: 0..4,
+            },
+        ]);
+        let _ = MarkdownSlots::new("doc").build(&doc);
+        drop(doc);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::Builder::new()
+        .name("markdown-inline-depth".into())
+        .stack_size(512 * 1024)
+        .spawn(check_deep_inlines)
+        .expect("spawn markdown inline depth test thread")
+        .join()
+        .expect("markdown inline depth test panicked");
+    #[cfg(target_arch = "wasm32")]
+    check_deep_inlines();
+}
