@@ -293,9 +293,22 @@ impl MTLRenderCommandEncoder {
     }
 
     /// Configures occlusion visibility query recording at byte `offset`.
+    ///
+    /// # Safety
+    ///
+    /// `mode` must be a valid [`MTLVisibilityResultMode`] (`Disabled`, `Boolean`, or `Counting`),
+    /// and `offset` must be a multiple of 8 bytes. When `mode != MTLVisibilityResultMode::Disabled`,
+    /// the [`MTLRenderPassDescriptor`](super::MTLRenderPassDescriptor) used to create this encoder
+    /// must have a valid `visibilityResultBuffer` attached and `offset + 8` must not exceed that
+    /// buffer's length.
     #[inline]
-    pub fn set_visibility_result_mode(&self, mode: MTLVisibilityResultMode, offset: NSUInteger) {
-        // SAFETY: `self` is a valid `MTLRenderCommandEncoder`.
+    pub unsafe fn set_visibility_result_mode(
+        &self,
+        mode: MTLVisibilityResultMode,
+        offset: NSUInteger,
+    ) {
+        // SAFETY: `self` is a valid `MTLRenderCommandEncoder`; caller guarantees `mode`, an
+        // 8-byte-aligned `offset`, and an attached `visibilityResultBuffer` in bounds when enabled.
         unsafe {
             let (): () =
                 msg_send![self.as_objc_ptr(), setVisibilityResultMode: mode, offset: offset];
