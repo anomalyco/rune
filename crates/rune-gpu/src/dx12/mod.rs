@@ -11,6 +11,7 @@
 
 #![allow(unsafe_code)]
 
+pub(crate) mod blob;
 pub mod command;
 pub mod dcomp;
 pub mod descriptor_heap;

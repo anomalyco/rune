@@ -9,6 +9,7 @@ mod builtin;
 #[cfg(test)]
 mod builtin_tests;
 mod cache;
+mod cache_temp;
 mod clear;
 mod compute;
 mod device;
