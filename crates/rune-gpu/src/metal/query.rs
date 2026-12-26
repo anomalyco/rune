@@ -440,7 +440,13 @@ fn step_occlusion(
         None => Err(format!("{caller}: render pass has no occlusion_query_set")),
     };
     match result {
-        Ok(offset) => enc.set_visibility_result_mode(mode, offset),
+        Ok(offset) => {
+            // SAFETY: `tracker` is `Some` only when `attach_render_occlusion_direct` attached a
+            // `visibilityResultBuffer` of `query_count * 8` bytes, `mode` is `Boolean` or
+            // `Disabled`, and `OcclusionTracker` only yields 8-byte-aligned `offset = index * 8`
+            // with `index < query_count`.
+            unsafe { enc.set_visibility_result_mode(mode, offset) };
+        }
         Err(msg) => {
             let shared = rec.lock().shared_arc();
             shared.report(crate::types::ErrorFilter::Validation, msg);
@@ -475,7 +481,10 @@ pub(super) fn disable_active_occlusion(
     tracker: Option<&mut OcclusionTracker>,
 ) -> Option<u32> {
     let (index, offset) = tracker.and_then(OcclusionTracker::finish)?;
-    enc.set_visibility_result_mode(MTLVisibilityResultMode::Disabled, offset);
+    // SAFETY: `tracker` is `Some` only when `attach_render_occlusion_direct` attached a
+    // `visibilityResultBuffer` of `query_count * 8` bytes, and `OcclusionTracker::finish` yields
+    // an 8-byte-aligned in-bounds offset (or `0`) while disabling visibility recording.
+    unsafe { enc.set_visibility_result_mode(MTLVisibilityResultMode::Disabled, offset) };
     Some(index)
 }
 
@@ -589,7 +598,9 @@ pub(super) fn encode_write_timestamp_direct(
         blit.set_label(Some(&NSString::from_str("rune metal timestamp blit")));
         // Apple Silicon elides empty blit passes (leaving sample = 0); a 4-byte fill into our
         // tracked scratch buffer forces execution and orders consecutive `write_timestamp` calls.
-        blit.fill_buffer(&scratch.0, NSRange::new(0, 4), 1);
+        // SAFETY: `scratch.0` was allocated on `shared.device` with `TIMESTAMP_SCRATCH_BYTES` (16)
+        // bytes, `0..4` is non-empty and in bounds, and `blit` is an active encoder.
+        unsafe { blit.fill_buffer(&scratch.0, NSRange::new(0, 4), 1) };
         // SAFETY: `blit` was created above and is ended once here.
         unsafe { blit.end_encoding() };
         rec.keep.push(raw_arc);

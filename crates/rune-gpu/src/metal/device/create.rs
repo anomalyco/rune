@@ -88,6 +88,10 @@ pub(in crate::metal) fn new(
         max_color_attachment_bytes_per_sample,
         sample_counts,
         supports_indirect,
+        max_compute_workgroups_per_dimension: desc
+            .required_limits
+            .max_compute_workgroups_per_dimension
+            .min(crate::types::Limits::default().max_compute_workgroups_per_dimension),
         supports_bgr10_xr,
         device_features: desc.required_features,
         counter_caps,
