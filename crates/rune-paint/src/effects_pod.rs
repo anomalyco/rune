@@ -537,9 +537,12 @@ impl LayerScrollFadeBlurDraw {
     }
 
     /// Evaluates the quadratic edge blur standard deviation `sigma(d) = sigma_edge * d²` at
-    /// window device-pixel coordinate `pos` for `edge` (`0` left, `1` top, `2` right, `3` bottom).
+    /// window device-pixel coordinate `pos` for `edge` (`0` left, `1` top, `2` right, `3` bottom),
+    /// returning `0.0` when `edge >= 4` or the edge is inactive.
     pub fn eval_sigma(&self, edge: usize, pos: [f32; 2]) -> f32 {
-        let e = self.edges[edge];
+        let Some(&e) = self.edges.get(edge) else {
+            return 0.0;
+        };
         if !e.is_active() {
             return 0.0;
         }
@@ -547,7 +550,8 @@ impl LayerScrollFadeBlurDraw {
             0 => pos[0] - self.clip_rect[0],
             1 => pos[1] - self.clip_rect[1],
             2 => self.clip_rect[2] - pos[0],
-            _ => self.clip_rect[3] - pos[1],
+            3 => self.clip_rect[3] - pos[1],
+            _ => return 0.0,
         };
         let d = (1.0 - dist_inward / e.strip_width_px).clamp(0.0, 1.0);
         e.sigma_edge_px * d * d
@@ -732,3 +736,7 @@ impl LayerDropShadowDraw {
         (sigmas, distinct, map)
     }
 }
+
+#[cfg(test)]
+#[path = "effects_pod_tests.rs"]
+mod effects_pod_tests;
