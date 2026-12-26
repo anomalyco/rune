@@ -1,4 +1,4 @@
-//! Unix domain socket accept loop and wakeup pipe for `--inspect-socket`.
+//! Unix domain socket accept loop, peer-UID verification, and wakeup pipe for `--inspect-socket`.
 
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -25,6 +25,183 @@ use crate::tooling::inspect_socket::unix::{
 const OWNER_ONLY_MODE: u32 = 0o600;
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Android `AID_ROOT` (0), used by `adbd` under `adb root`.
+#[doc(hidden)] pub const ANDROID_AID_ROOT: u32 = 0;
+/// Android `AID_SHELL` (2000), used by `adbd` for `adb forward tcp:<port> localabstract:<name>`.
+#[doc(hidden)] pub const ANDROID_AID_SHELL: u32 = 2000;
+
+/// Peer-UID authorization policy applied to accepted Unix domain socket connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum PeerUidPolicy {
+    /// Accept only peers whose effective UID equals the server process's effective UID.
+    SameUidOnly,
+    /// Accept the server process's effective UID plus Android's `AID_ROOT` (0) and `AID_SHELL`
+    /// (2000) so `adb forward tcp:<port> localabstract:<name>` works on debuggable Android builds
+    /// while rejecting all other local app and service UIDs (matching Chromium's Android DevTools
+    /// `localabstract:` authorization).
+    #[cfg_attr(
+        not(any(target_os = "android", test, feature = "test-hooks")),
+        allow(dead_code)
+    )]
+    AndroidAdbForward,
+}
+
+impl PeerUidPolicy {
+    /// Returns `true` when `peer_uid` is authorized against the server's `self_uid`.
+    #[inline]
+    #[doc(hidden)] pub const fn allows(self, peer_uid: u32, self_uid: u32) -> bool {
+        match self {
+            Self::SameUidOnly => peer_uid == self_uid,
+            Self::AndroidAdbForward => {
+                peer_uid == self_uid
+                    || peer_uid == ANDROID_AID_ROOT
+                    || peer_uid == ANDROID_AID_SHELL
+            }
+        }
+    }
+
+    /// Default policy for `localabstract:<name>` sockets (strict same-UID on Linux; same-UID plus
+    /// `AID_ROOT` / `AID_SHELL` on Android for `adb forward`).
+    #[inline]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android", test, feature = "test-hooks")),
+        allow(dead_code)
+    )]
+    #[doc(hidden)] pub const fn for_abstract_unix() -> Self {
+        #[cfg(target_os = "android")]
+        {
+            Self::AndroidAdbForward
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Self::SameUidOnly
+        }
+    }
+}
+
+/// Configured peer-UID verifier passed into [`accept_loop`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct PeerUidAuth {
+    policy: PeerUidPolicy,
+    expected_uid: u32,
+}
+
+impl PeerUidAuth {
+    /// Enforces `peer_uid == geteuid()` on accepted Unix domain sockets.
+    #[inline]
+    #[doc(hidden)] pub fn same_uid() -> Self {
+        Self {
+            policy: PeerUidPolicy::SameUidOnly,
+            expected_uid: current_euid(),
+        }
+    }
+
+    /// Enforces the platform `localabstract:` peer-UID policy against `geteuid()`.
+    #[inline]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android", test, feature = "test-hooks")),
+        allow(dead_code)
+    )]
+    #[doc(hidden)] pub fn for_abstract_unix() -> Self {
+        Self {
+            policy: PeerUidPolicy::for_abstract_unix(),
+            expected_uid: current_euid(),
+        }
+    }
+
+    /// Constructs a verifier against an explicit `expected_uid` (for deterministic tests).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[inline]
+    #[doc(hidden)] pub const fn with_expected_uid(policy: PeerUidPolicy, expected_uid: u32) -> Self {
+        Self { policy, expected_uid }
+    }
+
+    /// Returns `true` when `stream`'s kernel-reported peer UID satisfies this policy.
+    /// Fails closed if peer credentials cannot be queried.
+    #[inline]
+    fn allows_stream(self, stream: &UnixStream) -> bool {
+        peer_uid(stream).is_some_and(|uid| self.policy.allows(uid, self.expected_uid))
+    }
+}
+
+/// Returns the current process's effective UID (`geteuid(2)`).
+#[allow(unsafe_code)]
+#[doc(hidden)] pub fn current_euid() -> u32 {
+    // SAFETY: `geteuid(2)` has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Linux/Android `struct ucred` layout (`<linux/socket.h>`) used with `SO_PEERCRED`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[repr(C)]
+struct PeerCred {
+    pid: libc::pid_t,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+}
+
+#[cfg(target_os = "linux")]
+const _: () = assert!(std::mem::size_of::<PeerCred>() == std::mem::size_of::<libc::ucred>());
+
+/// Queries the kernel-verified peer UID of a connected Unix domain stream socket.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(unsafe_code)]
+#[doc(hidden)] pub fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    let mut cred = PeerCred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<PeerCred>() as libc::socklen_t;
+    // SAFETY: `stream` is an open Unix domain socket and `cred` holds `len` writable bytes.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut cred).cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 && (len as usize) >= std::mem::size_of::<PeerCred>() {
+        Some(cred.uid)
+    } else {
+        None
+    }
+}
+
+/// Queries the kernel-verified peer effective UID of a connected Unix domain stream socket.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+))]
+#[allow(unsafe_code)]
+#[doc(hidden)] pub fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    // SAFETY: `stream` is an open Unix domain socket and `euid`/`egid` are writable out-params.
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+    if rc == 0 {
+        Some(euid)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+)))]
+#[doc(hidden)] pub fn peer_uid(_stream: &UnixStream) -> Option<u32> {
+    None
+}
 
 /// `failed to {what} {path}: {err}`, outlined off the socket setup path.
 #[cold]
@@ -199,6 +376,7 @@ fn remove_owned_socket(path: &Path, dev: u64, ino: u64) {
                 req_tx,
                 wake,
                 global_inflight,
+                PeerUidAuth::same_uid(),
             );
         })
         .map_err(|err| {
@@ -241,6 +419,7 @@ impl Drop for ClientSlot {
     req_tx: mpsc::SyncSender<IncomingRequest>,
     wake: crate::runtime::Waker,
     global_inflight: Arc<AtomicUsize>,
+    peer_auth: PeerUidAuth,
 ) {
     let listener_fd = listener.as_raw_fd();
     let wake_fd = wake_rx.as_raw_fd();
@@ -266,6 +445,10 @@ impl Drop for ClientSlot {
                     break;
                 }
             };
+            if !peer_auth.allows_stream(&stream) {
+                drop(stream);
+                continue;
+            }
             stream.set_nonblocking(false).ok();
             let prev = active_clients.fetch_add(1, Ordering::AcqRel);
             if prev >= MAX_CLIENTS {
