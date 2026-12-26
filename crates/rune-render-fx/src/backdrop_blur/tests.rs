@@ -190,6 +190,9 @@ fn ref_gap_touches(
                 Some(LayerStep::Skip { end: le }) if le >= idx => idx = le.saturating_add(1),
                 Some(LayerStep::Inline) => idx += 1,
                 Some(LayerStep::Composite { end: le, bounds: lb }) if le >= idx => {
+                    if !lb.iter().all(|v| v.is_finite()) {
+                        return true;
+                    }
                     if lb[2] > lb[0] && lb[3] > lb[1] && rects_overlap(lb, region_px) {
                         return true;
                     }
@@ -887,12 +890,12 @@ fn precomputed_tile_packing_and_running_gap_union_match_reference() {
         empty_inst(),                         // 7: in[4]
         nan_clip,                             // 8: NaN clip -> barrier
         empty_inst(),                         // 9: in[5]
-        layer_inst(),                         // 10: -inf composite [-inf, 0, 80, 80]
-        empty_inst(),                         // 11: in[6] (disjoint -> merges with in[5])
-        empty_inst(),                         // 12: in[7] (hits -inf -> splits)
-        empty_inst(),                         // 13: in[8] (post-split empty -> merges with in[7])
-        layer_inst(),                         // 14: NaN composite bounds (ignored)
-        empty_inst(),                         // 15: in[9] (NaN origin -> merges)
+        layer_inst(),                         // 10: -inf composite [-inf, 0, 80, 80] -> barrier
+        empty_inst(),                         // 11: in[6] (post-barrier split)
+        empty_inst(),                         // 12: in[7] (empty gap -> merges with in[6])
+        empty_inst(),                         // 13: in[8] (empty gap -> merges with in[6..=7])
+        layer_inst(),                         // 14: NaN composite bounds -> barrier
+        empty_inst(),                         // 15: in[9] (NaN origin; post-barrier split)
         empty_inst(),                         // 16: in[10] (NaN region over empty gap -> merges)
         rect_inst([0.0, 0.0, 10.0, 10.0]),    // 17: finite write
         empty_inst(),                         // 18: in[11] (all-NaN over non-empty -> splits)
@@ -931,7 +934,7 @@ fn precomputed_tile_packing_and_running_gap_union_match_reference() {
     assert_groups_bit_eq(&s_got, &s_want);
     let groups: Vec<&[usize]> = s_got.iter().map(|g| g.members.as_slice()).collect();
     let expected: &[&[usize]] =
-        &[&[0], &[1], &[2], &[3], &[4], &[5, 6], &[7, 8, 9, 10], &[11, 12]];
+        &[&[0], &[1], &[2], &[3], &[4], &[5], &[6, 7, 8], &[9, 10], &[11, 12]];
     assert_eq!(groups.as_slice(), expected);
 }
 

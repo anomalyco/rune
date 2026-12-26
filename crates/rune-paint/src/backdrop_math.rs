@@ -348,6 +348,9 @@ fn walk_gap_writes(mut idx: u32, end: u32, reject_blur: bool, instances: &[Insta
                 Some(LayerStep::Skip { end: le }) if le >= idx => idx = le.saturating_add(1),
                 Some(LayerStep::Inline) => idx += 1,
                 Some(LayerStep::Composite { end: le, bounds: lb }) if le >= idx => {
+                    if !lb.iter().all(|v| v.is_finite()) {
+                        return true;
+                    }
                     if lb[2] > lb[0] && lb[3] > lb[1] && on_write(idx, lb) {
                         return true;
                     }
