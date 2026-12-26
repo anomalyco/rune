@@ -62,6 +62,8 @@ mod msl_version;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod pace_state;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod pass_check;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod pass_validate;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 pub(crate) mod present_gate;

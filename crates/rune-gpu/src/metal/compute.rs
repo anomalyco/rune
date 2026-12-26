@@ -34,6 +34,8 @@ pub(crate) struct ComputePipeline {
 }
 
 pub(crate) struct ComputeRaw {
+    /// Owning logical `MetalDevice` identity (`Shared::device_id`).
+    pub(super) device_id: usize,
     /// `None` when pipeline creation failed inside an active wgpu error scope: passes skip it.
     pub(super) state: Option<Obj<MTLComputePipelineState>>,
     pub(super) layout: Arc<LayoutRaw>,
@@ -245,6 +247,9 @@ impl MetalComputePass {
     }
 
     #[inline]
+    pub(super) fn device_id(&self) -> usize { self.device.device_id }
+
+    #[inline]
     fn ensure_dispatch_ready(&mut self) -> bool {
         let mut clean = self.compute_clean;
         let swaps_unchanged = self.bindings.swaps_unchanged();
@@ -421,14 +426,36 @@ impl MetalComputePass {
         self.compute_clean = false;
     }
 
+    pub(super) fn clear_pipeline_for_device(&mut self, pipeline_device_id: usize) {
+        let had_raw = self.raw.is_some();
+        self.clear_pipeline_direct();
+        if had_raw
+            && let Err(err) = crate::pass_check::validate_compute_pipeline_device(
+                self.device.device_id,
+                pipeline_device_id,
+            )
+        {
+            self.rec.lock().shared_arc().report(crate::types::ErrorFilter::Validation, err);
+        }
+    }
+
     pub(super) fn set_pipeline_direct(&mut self, pipeline: &ComputePipeline) {
-        let Some(enc) = &self.raw else { return };
+        if self.raw.is_none() { return }
         let next = &pipeline.raw;
+        if let Err(err) = crate::pass_check::validate_compute_pipeline_device(
+            self.device.device_id,
+            next.device_id,
+        ) {
+            self.clear_pipeline_direct();
+            self.rec.lock().shared_arc().report(crate::types::ErrorFilter::Validation, err);
+            return;
+        }
         if self.pipeline.as_ref().is_some_and(|p| Arc::ptr_eq(p, next)) { return }
         let Some(state) = &next.state else {
             self.clear_pipeline_direct();
             return;
         };
+        let Some(enc) = &self.raw else { return };
         let relayout = self.pipeline.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.layout, &next.layout));
         enc.set_compute_pipeline_state(state);
         for (index, &size) in next.workgroup_memory.iter().enumerate() {

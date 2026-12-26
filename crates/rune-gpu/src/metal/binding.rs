@@ -433,36 +433,42 @@ pub(super) fn bind_group_raw(
         }
         return clear_bind_group_slot(groups, dirty, invalid_mask, index);
     };
+    let bit = 1u8 << index;
     let same_group = groups[index]
         .group
         .as_ref()
         .is_some_and(|bound| Arc::ptr_eq(bound, group));
-    if same_group && groups[index].offsets.as_slice() == offsets {
+    if same_group
+        && groups[index].offsets.as_slice() == offsets
+        && ((*invalid_mask & bit) != 0) == group.invalid
+    {
         return false;
     }
-    if !group.invalid {
-        if group.device_id != device.device_id {
-            rec.lock().shared_arc().report(
-                crate::types::ErrorFilter::Validation,
-                format!("set_bind_group: bind group at index {index} belongs to a different device"),
-            );
-            poison_bind_group_slot(groups, dirty, invalid_mask, index);
-            return true;
-        }
-        if offsets.len() != group.dynamic_count || !group.dynamic_bindings.is_empty() {
-            if let Err(msg) = crate::bind_check::validate_dynamic_offsets(
-                "set_bind_group",
-                group.dynamic_count,
-                group.dynamic_bindings.as_slice(),
-                offsets,
-                device.min_uniform_align,
-                device.min_storage_align,
-            ) {
-                rec.lock().shared_arc().report(crate::types::ErrorFilter::Validation, msg);
-                poison_bind_group_slot(groups, dirty, invalid_mask, index);
-                return true;
-            }
-        }
+    // Check cross-device ownership even for already-invalid groups so foreign handles still
+    // report a validation error on this pass's device; skip redundant offset checks on
+    // same-device invalid groups.
+    if group.device_id != device.device_id {
+        rec.lock().shared_arc().report(
+            crate::types::ErrorFilter::Validation,
+            format!("set_bind_group: bind group at index {index} belongs to a different device"),
+        );
+        poison_bind_group_slot(groups, dirty, invalid_mask, index);
+        return true;
+    }
+    if !group.invalid
+        && (offsets.len() != group.dynamic_count || !group.dynamic_bindings.is_empty())
+        && let Err(msg) = crate::bind_check::validate_dynamic_offsets(
+            "set_bind_group",
+            group.dynamic_count,
+            group.dynamic_bindings.as_slice(),
+            offsets,
+            device.min_uniform_align,
+            device.min_storage_align,
+        )
+    {
+        rec.lock().shared_arc().report(crate::types::ErrorFilter::Validation, msg);
+        poison_bind_group_slot(groups, dirty, invalid_mask, index);
+        return true;
     }
     for (tex, range) in &group.lazy_views {
         let Some(lazy) = &tex.lazy_init else { continue };
