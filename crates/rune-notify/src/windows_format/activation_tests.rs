@@ -1,5 +1,5 @@
 use super::*;
-use crate::protocol::is_valid_activation_scheme;
+use crate::protocol::{is_valid_activation_scheme, valid_activation_scheme};
 
 #[test]
 fn parse_protocol_click_rejects_mismatched_and_disallowed_schemes() {
@@ -141,4 +141,45 @@ fn parse_activation_args_fails_closed_for_unadopted_or_invalid_protocol_urls() {
         .expect("query args with URL value");
     assert_eq!(q.id, "req-1");
     assert_eq!(q.get("url"), Some("https://example.com"));
+}
+
+#[test]
+fn valid_activation_scheme_rejects_disallowed_and_malformed_schemes() {
+    assert_eq!(valid_activation_scheme("opencode").as_deref(), Ok("opencode"));
+    assert_eq!(valid_activation_scheme("OpenCode").as_deref(), Ok("opencode"));
+    assert_eq!(
+        valid_activation_scheme("My-App+1.0").as_deref(),
+        Ok("my-app+1.0")
+    );
+
+    for blocked in [
+        "about",
+        "blob",
+        "data",
+        "file",
+        "FILE",
+        "ftp",
+        "http",
+        "https",
+        "HTTP",
+        "HTTPS",
+        "javascript",
+        "JavaScript",
+        "mailto",
+        "vbscript",
+        "ws",
+        "wss",
+    ] {
+        assert!(
+            valid_activation_scheme(blocked).is_err(),
+            "must reject disallowed activation scheme {blocked:?}"
+        );
+    }
+
+    for invalid in ["", "a", "1bad", "bad_scheme", "bad scheme", "opencode:"] {
+        assert!(
+            valid_activation_scheme(invalid).is_err(),
+            "must reject malformed scheme {invalid:?}"
+        );
+    }
 }

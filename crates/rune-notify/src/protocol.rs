@@ -28,7 +28,7 @@ const DISALLOWED_ACTIVATION_SCHEMES: &[&str] = &[
 ];
 
 /// Returns whether `scheme` is a valid RFC 3986 URL scheme of at least two characters.
-pub(crate) fn is_valid_scheme(scheme: &str) -> bool {
+fn is_valid_scheme(scheme: &str) -> bool {
     scheme.len() >= 2
         && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
         && scheme
@@ -36,12 +36,31 @@ pub(crate) fn is_valid_scheme(scheme: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
+fn is_disallowed_activation_scheme(scheme: &str) -> bool {
+    DISALLOWED_ACTIVATION_SCHEMES
+        .iter()
+        .any(|blocked| scheme.eq_ignore_ascii_case(blocked))
+}
+
 /// Returns whether `scheme` is a valid custom URL scheme allowed for toast protocol activation.
 pub(crate) fn is_valid_activation_scheme(scheme: &str) -> bool {
-    is_valid_scheme(scheme)
-        && !DISALLOWED_ACTIVATION_SCHEMES
-            .iter()
-            .any(|blocked| scheme.eq_ignore_ascii_case(blocked))
+    is_valid_scheme(scheme) && !is_disallowed_activation_scheme(scheme)
+}
+
+/// Validates and lowercases a Windows toast protocol-activation scheme.
+///
+/// Rejects malformed URL schemes and standard web, script, file, and messaging schemes in
+/// [`DISALLOWED_ACTIVATION_SCHEMES`] so registration and adoption never hijack system URL
+/// handlers or store a scheme that [`parse_protocol_click`] will later refuse.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn valid_activation_scheme(scheme: &str) -> Result<String, String> {
+    if !is_valid_scheme(scheme) {
+        return Err(format!("not a URL scheme: {scheme:?}"));
+    }
+    if is_disallowed_activation_scheme(scheme) {
+        return Err(format!("disallowed activation URL scheme: {scheme:?}"));
+    }
+    Ok(scheme.to_ascii_lowercase())
 }
 
 /// Decodes percent-encoded `key=value&key=value` toast launch/action arguments, sorted by pair.
