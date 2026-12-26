@@ -1,7 +1,9 @@
+use super::fetch::{FetchMethod, FetchRequest};
 use super::protocol::{
     ByteRange, ContentRange, ResourceValidators, ValidatedRangeBody, infer_mime_and_ext,
     parse_retry_after_secs, validate_range_response,
 };
+use super::url::{MAX_VALIDATOR_HEADER_BYTES, UrlPolicy, ValidatedUrl};
 use super::RemoteError;
 use std::time::Duration;
 
@@ -188,5 +190,88 @@ fn retry_after_clamping_and_mime_inference() {
     assert_eq!(
         infer_mime_and_ext(Some("audio/ogg"), Some(".OGG"), None, "/blob/hash"),
         ("audio/ogg".into(), "ogg".into())
+    );
+}
+
+#[test]
+fn validators_and_if_range_reject_control_bytes_and_oversized_values() {
+    let oversized = format!("\"{}\"", "a".repeat(MAX_VALIDATOR_HEADER_BYTES));
+    assert!(oversized.len() > MAX_VALIDATOR_HEADER_BYTES);
+
+    for bad in [
+        "\"v1\"\r\nX-Injected: pwn",
+        "\"v1\"\nX-Injected: pwn",
+        "\"v1\"\r\n",
+        "\"v1\"\0",
+        "\"v1\"\x7f",
+        "\"v1\"\x01",
+        "\"v1\"\x0b",
+        oversized.as_str(),
+    ] {
+        let headers = vec![
+            ("ETag".into(), bad.to_owned()),
+            ("Last-Modified".into(), bad.to_owned()),
+        ];
+        let parsed = ResourceValidators::from_headers(&headers);
+        assert_eq!(parsed.etag, None, "expected malformed ETag {bad:?} to be rejected");
+        assert_eq!(
+            parsed.last_modified, None,
+            "expected malformed Last-Modified {bad:?} to be rejected"
+        );
+        assert_eq!(parsed.if_range_value(), None);
+
+        // Even a manually populated ResourceValidators struct must refuse to emit unsafe values.
+        let manual = ResourceValidators {
+            etag: Some(bad.to_owned()),
+            last_modified: Some("Wed, 21 Oct 2025 07:28:00 GMT".into()),
+            accept_ranges_bytes: Some(true),
+        };
+        assert!(!manual.is_strong_etag());
+        assert_eq!(manual.if_range_value(), Some("Wed, 21 Oct 2025 07:28:00 GMT"));
+
+        // FetchRequest::to_http_headers must never emit an unsafe If-Range value.
+        let url =
+            ValidatedUrl::parse("https://cdn.example.com/clip.mp4", &UrlPolicy::strict()).unwrap();
+        let req = FetchRequest {
+            method: FetchMethod::Get,
+            url,
+            range: Some(ByteRange::new(0, 1023).unwrap()),
+            headers: Vec::new(),
+            if_range: Some(bad.to_owned()),
+            timeout: Duration::from_secs(5),
+            max_body_bytes: 1024,
+        };
+        assert_eq!(
+            req.to_http_headers(),
+            vec![("Range".to_owned(), "bytes=0-1023".to_owned())],
+            "expected unsafe If-Range {bad:?} to be omitted"
+        );
+    }
+
+    // Exact ceiling and HTAB remain accepted.
+    let at_limit = format!("\"{}\"", "x".repeat(MAX_VALIDATOR_HEADER_BYTES - 2));
+    assert_eq!(at_limit.len(), MAX_VALIDATOR_HEADER_BYTES);
+    let ok_headers = vec![("ETag".into(), format!(" \t{at_limit}\t "))];
+    let parsed_ok = ResourceValidators::from_headers(&ok_headers);
+    assert_eq!(parsed_ok.etag.as_deref(), Some(at_limit.as_str()));
+    assert_eq!(parsed_ok.if_range_value(), Some(at_limit.as_str()));
+
+    let url =
+        ValidatedUrl::parse("https://cdn.example.com/clip.mp4", &UrlPolicy::strict()).unwrap();
+    let req_ok = FetchRequest {
+        method: FetchMethod::Get,
+        url,
+        range: Some(ByteRange::new(0, 1023).unwrap()),
+        headers: Vec::new(),
+        if_range: Some("\"v1\"".into()),
+        timeout: Duration::from_secs(5),
+        max_body_bytes: 1024,
+    };
+    assert_eq!(
+        req_ok.to_http_headers(),
+        vec![
+            ("Range".to_owned(), "bytes=0-1023".to_owned()),
+            ("If-Range".to_owned(), "\"v1\"".to_owned()),
+        ]
     );
 }
