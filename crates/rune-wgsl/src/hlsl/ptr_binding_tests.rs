@@ -866,3 +866,40 @@ fn set_f(p: ptr<storage, f32, read_write>) { *p = 3.0; }
         .expect("allow non-atomic sibling field inout and direct atomic let alias");
     verify_hlsl_with_fxc("storage_ptr_mixed_atomic_sibling", &hlsl.source, &hlsl.entry_points);
 }
+
+#[test]
+fn storage_ptr_inout_struct_dag_memoizes_atomic_and_mat_walks() {
+    use std::fmt::Write as _;
+
+    fn dag_shader(leaf_fields: &str, levels: usize) -> String {
+        let mut src = format!("struct S0 {{ {leaf_fields} }};\n");
+        for i in 1..=levels {
+            let prev = i - 1;
+            writeln!(src, "struct S{i} {{ a: S{prev}, b: S{prev}, }};").ok();
+        }
+        writeln!(src, "@group(0) @binding(0) var<storage, read_write> buf: S{levels};").ok();
+        writeln!(src, "fn touch(p: ptr<storage, S{levels}, read_write>) {{}}").ok();
+        writeln!(src, "@compute @workgroup_size(1) fn cs_main() {{ touch(&buf); touch(&buf); }}").ok();
+        src
+    }
+
+    // 28-level binary struct DAG (2^28 * 8 B = 2 GiB < u32::MAX, depth 28 <= 64).
+    let plain = compile_to_hlsl(&dag_shader("a: u32, b: u32,", 28), &HlslOptions::default())
+        .expect("compile non-atomic struct DAG inout call");
+    assert!(plain.source.contains("_rune_load_rw_S28(buf, 0u)"), "HLSL:\n{}", plain.source);
+    assert!(plain.source.contains("_rune_store_S28(buf, 0u, _inout_0)"), "HLSL:\n{}", plain.source);
+
+    // Same DAG with a leaf atomic must still be rejected without exponential traversal.
+    let err = compile_to_hlsl(&dag_shader("a: u32, b: atomic<u32>,", 28), &HlslOptions::default())
+        .expect_err("reject atomic leaf in struct DAG inout call");
+    assert!(
+        err.to_string().contains("HLSL inout pointer copy-in/copy-out does not support atomic pointees"),
+        "unexpected error: {err}"
+    );
+
+    // 27-level binary struct DAG with a leaf mat2x2 (2^27 * 16 B = 2 GiB < u32::MAX) must still
+    // emit the raw-storage matrix store helper without exponential traversal.
+    let mat = compile_to_hlsl(&dag_shader("m: mat2x2<f32>,", 27), &HlslOptions::default())
+        .expect("compile mat2x2 struct DAG inout call");
+    assert!(mat.source.contains("void _rune_store_mat2x2("), "HLSL:\n{}", mat.source);
+}

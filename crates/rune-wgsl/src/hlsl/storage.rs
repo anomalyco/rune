@@ -157,6 +157,106 @@ fn check_raw_storage_type<'m>(
     }
 }
 
+/// Collects the bitmask of `matCxR<f32>` types reachable inside a raw storage buffer type,
+/// deduplicating visited structs in `visited` so struct DAGs are traversed in linear time.
+pub(super) fn collect_raw_storage_mats<'a>(
+    ty: &'a Type,
+    module: &'a ValidatedModule,
+    visited: &mut HashSet<&'a str>,
+    out: &mut u16,
+) {
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Type::Mat(c, r, Scalar::F32) => {
+                debug_assert!((2..=4).contains(c) && (2..=4).contains(r));
+                if (2..=4).contains(c) && (2..=4).contains(r) {
+                    *out |= 1u16 << ((*c - 2) * 3 + (*r - 2));
+                }
+            }
+            Type::Array { elem, .. } => stack.push(elem),
+            Type::Struct(name) => {
+                if visited.insert(name.as_str())
+                    && let Some(sl) = module.struct_layout(name)
+                {
+                    stack.extend(sl.fields.iter().map(|f| &f.ty));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Returns whether `ty` contains any `atomic<T>` field/element, memoizing per struct name in
+/// `cache` so struct DAGs are traversed in linear time.
+pub(super) fn type_contains_atomic<'a>(
+    module: &'a ValidatedModule,
+    mut ty: &Type,
+    cache: &mut HashMap<&'a str, bool>,
+) -> bool {
+    loop {
+        match ty {
+            Type::Atomic(_) => return true,
+            Type::Array { elem, .. } | Type::Ptr { inner: elem, .. } => ty = elem,
+            Type::Struct(sn) => return struct_contains_atomic(module, sn, cache),
+            _ => return false,
+        }
+    }
+}
+
+fn struct_contains_atomic<'a>(
+    module: &'a ValidatedModule,
+    root: &str,
+    cache: &mut HashMap<&'a str, bool>,
+) -> bool {
+    if let Some(&has) = cache.get(root) {
+        return has;
+    }
+    let Some((root_key, root_sl)) = module.structs().get_key_value(root) else {
+        return false;
+    };
+    let mut stack = vec![(root_key.as_str(), root_sl.fields.as_slice(), 0usize, false)];
+    let mut visiting = HashSet::from([root_key.as_str()]);
+    while let Some((name, fields, idx, has_atomic)) = stack.pop() {
+        if has_atomic || idx >= fields.len() {
+            visiting.remove(name);
+            cache.insert(name, has_atomic);
+            if let Some(parent) = stack.last_mut() {
+                parent.3 |= has_atomic;
+            }
+            continue;
+        }
+        let mut cur = &fields[idx].ty;
+        let resolved = loop {
+            match cur {
+                Type::Atomic(_) => break Some(true),
+                Type::Array { elem, .. } | Type::Ptr { inner: elem, .. } => cur = elem,
+                Type::Struct(sn) => {
+                    if let Some(&has) = cache.get(sn.as_str()) {
+                        break Some(has);
+                    }
+                    if visiting.contains(sn.as_str()) {
+                        break Some(false);
+                    }
+                    let Some((child_key, child_sl)) = module.structs().get_key_value(sn.as_str())
+                    else {
+                        break Some(false);
+                    };
+                    stack.push((name, fields, idx + 1, false));
+                    visiting.insert(child_key.as_str());
+                    stack.push((child_key.as_str(), child_sl.fields.as_slice(), 0, false));
+                    break None;
+                }
+                _ => break Some(false),
+            }
+        };
+        if let Some(has) = resolved {
+            stack.push((name, fields, idx + 1, has));
+        }
+    }
+    cache.get(root_key.as_str()).copied().unwrap_or(false)
+}
+
 fn emit_raw_storage_field_load(
     out: &mut String,
     dst: &str,

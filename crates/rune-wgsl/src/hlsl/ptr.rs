@@ -8,7 +8,10 @@ use std::fmt::Write as _;
 
 use super::bindings::Reachability;
 use super::helpers::{entry_stage, hlsl_type_from_resolved};
-use super::storage::{IndexCache, RawStoragePlace, raw_load_expr, raw_store_stmt, unwrap_addr_of};
+use super::storage::{
+    IndexCache, RawStoragePlace, raw_load_expr, raw_store_stmt, type_contains_atomic,
+    unwrap_addr_of,
+};
 use super::{HlslOptions, HlslWriter, Indent, IoKind};
 use crate::{WgslError, WgslStage};
 use crate::ast::{AccessMode, AddressSpace, BinOp, Expr, Literal, TemplateArg, TypeExpr, UnOp};
@@ -321,26 +324,19 @@ impl HlslWriter<'_> {
     }
 
     fn contains_atomic(&self, ty: &Type) -> bool {
-        match ty {
-            Type::Atomic(_) => true,
-            Type::Array { elem, .. } | Type::Ptr { inner: elem, .. } => self.contains_atomic(elem),
-            Type::Struct(sn) => self
-                .module
-                .struct_layout_for(sn, false)
-                .is_some_and(|sl| sl.fields.iter().any(|fl| self.contains_atomic(&fl.ty))),
-            _ => false,
-        }
+        let mut cache = self.struct_has_atomic.borrow_mut();
+        type_contains_atomic(self.module, ty, &mut cache)
     }
 
-    fn is_raw_storage_value_type(&self, ty: &Type) -> bool {
+    /// Returns whether a non-atomic raw storage type can be copy-in/copy-out lowered via a
+    /// temporary value. Callers must reject atomics via `contains_atomic` first.
+    fn is_non_atomic_raw_storage_value_type(&self, ty: &Type) -> bool {
         match ty {
             Type::Scalar(Scalar::U32 | Scalar::I32 | Scalar::F32)
             | Type::Vec(_, Scalar::U32 | Scalar::I32 | Scalar::F32)
             | Type::Mat(_, _, Scalar::F32) => true,
             Type::Struct(sn) => self.module.struct_layout_for(sn, false).is_some_and(|sl| {
-                !sl.fields.iter().any(|fl| {
-                    matches!(fl.ty, Type::Array { len: None, .. }) || self.contains_atomic(&fl.ty)
-                })
+                !sl.fields.iter().any(|fl| matches!(fl.ty, Type::Array { len: None, .. }))
             }),
             _ => false,
         }
@@ -416,7 +412,7 @@ impl HlslWriter<'_> {
                     emitted_args.push("0".to_owned());
                     continue;
                 }
-                if !place.is_rw || !self.is_raw_storage_value_type(&place.ty) {
+                if !place.is_rw || !self.is_non_atomic_raw_storage_value_type(&place.ty) {
                     self.record_emit_error(WgslError::msg(format!(
                         "HLSL: cannot pass raw storage place to mutable pointer parameter '{}' of '{}'",
                         param.name, callee
