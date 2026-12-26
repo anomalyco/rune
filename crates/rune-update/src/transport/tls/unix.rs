@@ -347,8 +347,16 @@ unsafe extern "C" fn bio_read(bio: *mut Bio, out: *mut c_char, len: c_int) -> c_
     unsafe { (api.bio_clear_flags)(bio, BIO_FLAGS_RWS | BIO_FLAGS_SHOULD_RETRY) };
     // SAFETY: `data` points to an initialized `BioState` with unique access during `SSL_*`.
     let state = unsafe { &mut *data };
-    // SAFETY: OpenSSL supplies `out` writable for `len > 0` bytes.
-    let buf = unsafe { slice::from_raw_parts_mut(out.cast::<u8>(), len as usize) };
+    let cap = len as usize;
+    let dst = out.cast::<u8>();
+    // SAFETY: OpenSSL supplies `out` writable for `cap` bytes (`len > 0` guarantees
+    // `cap <= isize::MAX as usize`); zero-initializing `dst` before forming `&mut [u8]`
+    // satisfies Rust's `u8` validity invariant even when OpenSSL passes an uninitialized
+    // output buffer (matching `macos.rs::read_func`).
+    let buf = unsafe {
+        ptr::write_bytes(dst, 0, cap);
+        slice::from_raw_parts_mut(dst, cap)
+    };
     let res = catch_unwind(AssertUnwindSafe(|| {
         loop {
             match state.sock.read(buf) {
@@ -359,7 +367,14 @@ unsafe extern "C" fn bio_read(bio: *mut Bio, out: *mut c_char, len: c_int) -> c_
         }
     }));
     match res {
-        Ok(Ok(n)) => n as c_int,
+        Ok(Ok(n)) if n <= cap => n as c_int,
+        Ok(Ok(_)) => {
+            state.last_err = Some(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TLS transport read exceeded buffer length",
+            ));
+            -1
+        }
         Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {
             // SAFETY: `bio` is valid for this callback.
             unsafe { (api.bio_set_flags)(bio, BIO_FLAGS_READ | BIO_FLAGS_SHOULD_RETRY) };
@@ -393,8 +408,9 @@ unsafe extern "C" fn bio_write(bio: *mut Bio, input: *const c_char, len: c_int) 
     unsafe { (api.bio_clear_flags)(bio, BIO_FLAGS_RWS | BIO_FLAGS_SHOULD_RETRY) };
     // SAFETY: `data` points to an initialized `BioState` with unique access during `SSL_*`.
     let state = unsafe { &mut *data };
-    // SAFETY: OpenSSL supplies `input` readable for `len > 0` bytes.
-    let buf = unsafe { slice::from_raw_parts(input.cast::<u8>(), len as usize) };
+    let cap = len as usize;
+    // SAFETY: OpenSSL supplies `input` readable and initialized for `cap` bytes (`len > 0`).
+    let buf = unsafe { slice::from_raw_parts(input.cast::<u8>(), cap) };
     let res = catch_unwind(AssertUnwindSafe(|| {
         loop {
             match state.sock.write(buf) {
@@ -405,7 +421,14 @@ unsafe extern "C" fn bio_write(bio: *mut Bio, input: *const c_char, len: c_int) 
         }
     }));
     match res {
-        Ok(Ok(n)) => n as c_int,
+        Ok(Ok(n)) if n <= cap => n as c_int,
+        Ok(Ok(_)) => {
+            state.last_err = Some(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TLS transport write exceeded buffer length",
+            ));
+            -1
+        }
         Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {
             // SAFETY: `bio` is valid for this callback.
             unsafe { (api.bio_set_flags)(bio, BIO_FLAGS_WRITE | BIO_FLAGS_SHOULD_RETRY) };
@@ -657,3 +680,7 @@ impl IoStream for NativeStream {
         unsafe { (&mut *self.state).sock.set_write_timeout(timeout) }
     }
 }
+
+#[cfg(test)]
+#[path = "unix_tests.rs"]
+mod tests;
