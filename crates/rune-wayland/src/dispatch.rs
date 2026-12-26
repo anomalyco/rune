@@ -122,6 +122,24 @@ pub(crate) unsafe extern "C" fn raw_dispatcher(
     }
 }
 
+/// Closes any valid (`>= 0`) file descriptors remaining in `args` when aborting event parsing.
+///
+/// # Safety
+/// `args` must point to at least `remaining.len()` `WlArgument` entries matching `remaining`.
+pub(crate) unsafe fn close_remaining_fds(remaining: &[ArgType], args: *const WlArgument) {
+    for (offset, typ) in remaining.iter().enumerate() {
+        if matches!(typ, ArgType::Fd) {
+            // SAFETY: `args` has at least `remaining.len()` entries matching `remaining`.
+            let raw_fd = unsafe { (*args.add(offset)).h };
+            if raw_fd >= 0 {
+                // SAFETY: `raw_fd >= 0` and `libwayland-client` transfers ownership of received
+                // FDs to the dispatcher; dropping `OwnedFd` closes it once.
+                drop(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+            }
+        }
+    }
+}
+
 /// # Safety
 /// Must only be called from `raw_dispatcher` with valid `libwayland-client` pointers.
 unsafe fn dispatch_inner(proxy: *mut WlProxy, opcode: u32, args: *mut WlArgument) -> c_int {
@@ -157,8 +175,16 @@ unsafe fn dispatch_inner(proxy: *mut WlProxy, opcode: u32, args: *mut WlArgument
             // SAFETY: Union field matches `desc.signature[i]`.
             ArgType::Fixed => parsed.push(Arg::Fixed(unsafe { arg.f })),
             ArgType::Fd => {
-                // SAFETY: `libwayland-client` transfers ownership of received FDs to the dispatcher.
-                parsed.push(Arg::Fd(unsafe { OwnedFd::from_raw_fd(arg.h) }));
+                // SAFETY: Union field matches `desc.signature[i]`.
+                let raw_fd = unsafe { arg.h };
+                if raw_fd < 0 {
+                    // SAFETY: `args` has at least `desc.signature.len()` entries matching `desc.signature`.
+                    unsafe { close_remaining_fds(&desc.signature[i + 1..], args.add(i + 1)) };
+                    return -1;
+                }
+                // SAFETY: `raw_fd >= 0` and `libwayland-client` transfers ownership of received
+                // FDs to the dispatcher.
+                parsed.push(Arg::Fd(unsafe { OwnedFd::from_raw_fd(raw_fd) }));
             }
             ArgType::Array(_) => {
                 // SAFETY: `arg.a` points to a valid `WlArray` (or null) provided by libwayland.
@@ -205,6 +231,8 @@ unsafe fn dispatch_inner(proxy: *mut WlProxy, opcode: u32, args: *mut WlArgument
                     backend.clone_proxy_meta(obj)
                 {
                     if !same_interface(expected, interface) {
+                        // SAFETY: `args` has at least `desc.signature.len()` entries matching `desc.signature`.
+                        unsafe { close_remaining_fds(&desc.signature[i + 1..], args.add(i + 1)) };
                         return -1;
                     }
                     ObjectId {
@@ -220,6 +248,8 @@ unsafe fn dispatch_inner(proxy: *mut WlProxy, opcode: u32, args: *mut WlArgument
                     if ptr::eq(listener, (&raw const RUNE_MANAGED).cast()) {
                         if let Some((alive, iface, version)) = lookup_live_proxy(obj) {
                             if !same_interface(expected, iface) {
+                                // SAFETY: `args` has at least `desc.signature.len()` entries matching `desc.signature`.
+                                unsafe { close_remaining_fds(&desc.signature[i + 1..], args.add(i + 1)) };
                                 return -1;
                             }
                             ObjectId {
