@@ -144,7 +144,7 @@ impl MetalPass {
         desc: &DirectRenderPassDesc<'_>,
     ) -> Self {
         let shared = rec.lock().shared_arc();
-        let max_color_attachments = shared.max_color_attachments;
+        let max_color_attachments = shared.max_color_attachments.min(MAX_COLOR_ATTACHMENTS);
         if desc.color_attachments.len() > max_color_attachments {
             shared.report(
                 crate::types::ErrorFilter::Validation,

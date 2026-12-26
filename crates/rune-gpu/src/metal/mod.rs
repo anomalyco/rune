@@ -19,6 +19,7 @@ mod format;
 mod layout;
 mod pass;
 mod pipeline;
+mod pipeline_check;
 mod pool;
 mod query;
 mod queue;
