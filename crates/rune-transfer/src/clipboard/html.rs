@@ -288,31 +288,54 @@ fn keep_attribute(name: &str, value: Option<&str>) -> bool {
     true
 }
 
-/// Validates an `img`/`source` `srcset` list, where a `data:image/…;base64,…` candidate itself
-/// contains a comma before its payload.
+/// Validates an `img`/`source` `srcset` list following the WHATWG HTML `srcset` splitting rules
+/// (used by Chromium's `HTMLSrcsetParser`): each candidate URL is a non-ASCII-whitespace token
+/// (internal commas such as `data:image/png;base64,…` stay inside the URL, while trailing commas
+/// end the candidate immediately), optionally followed by ASCII descriptors up to the next `,`.
 fn srcset_is_safe(raw: &str) -> bool {
     let decoded = decode_entities(raw);
-    let mut rest = decoded.trim();
-    if rest.is_empty() { return false; }
-    while !rest.is_empty() {
-        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
-        if rest.is_empty() { break; }
-        let url_end = if rest.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
-            // A `data:` URL ends at whitespace (before a width/density descriptor) or after its payload's comma.
-            let after_comma = rest.find(',').map_or(0, |c| c + 1);
-            after_comma + rest[after_comma..].find(|c: char| c.is_whitespace() || c == ',').unwrap_or(rest.len() - after_comma)
-        } else {
-            rest.find(|c: char| c.is_whitespace() || c == ',').unwrap_or(rest.len())
-        };
-        if !url_is_safe(&rest[..url_end], true) { return false; }
+    let mut rest = decoded.as_ref();
+    let mut saw_candidate = false;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        if rest.is_empty() {
+            return saw_candidate;
+        }
+        saw_candidate = true;
+        let url_end = rest.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rest.len());
+        let raw_url = &rest[..url_end];
         rest = &rest[url_end..];
-        if let Some(comma) = rest.find(',') {
-            rest = &rest[comma + 1..];
+        let url = raw_url.trim_end_matches(',');
+        let ended_with_comma = url.len() < raw_url.len();
+        if url.is_empty() {
+            return false;
+        }
+        match classify_url_decoded(url, true) {
+            UrlSafety::Unsafe => return false,
+            UrlSafety::Safe => {}
+            UrlSafety::SafeRasterData => {
+                // Require exactly one payload comma and no embedded whitespace/control characters
+                // inside a `data:` candidate URL.
+                let Some(comma) = url.find(',') else { return false };
+                if url[comma + 1..].contains(',') || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return false;
+                }
+            }
+        }
+        if ended_with_comma {
+            continue;
+        }
+        let desc_end = rest.find(',').unwrap_or(rest.len());
+        let desc = &rest[..desc_end];
+        if !desc.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-') || b.is_ascii_whitespace()) {
+            return false;
+        }
+        if desc_end < rest.len() {
+            rest = &rest[desc_end + 1..];
         } else {
-            break;
+            return true;
         }
     }
-    true
 }
 
 /// No imports, loads, bindings or scripts; nothing a CSS comment or escape could hide.
@@ -361,37 +384,56 @@ fn css_tokens_clean(css: &str) -> bool {
     true
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UrlSafety {
+    Unsafe,
+    Safe,
+    SafeRasterData,
+}
+
 /// A relative URL, or one whose scheme is web, mail, phone or an attachment; `image` also
 /// allows raster `data:` images.
 fn url_is_safe(raw: &str, image: bool) -> bool {
     let decoded = decode_entities(raw);
+    classify_url_decoded(&decoded, image) != UrlSafety::Unsafe
+}
+
+fn classify_url_decoded(decoded: &str, image: bool) -> UrlSafety {
     let mut chars = decoded.chars().filter(|c| !c.is_control() && !c.is_whitespace());
     let (mut prefix, mut total, mut saw_rel_delim, mut saw_colon) = ([0u8; 16], 0usize, false, false);
     for c in chars.by_ref() {
         let b = fold_ascii_byte(c);
         if b == b':' { saw_colon = true; break; }
         // Reject un-decoded `&` entities before `:`, or anywhere when there is no `:`.
-        if b == b'&' { return false; }
+        if b == b'&' { return UrlSafety::Unsafe; }
         if matches!(b, b'/' | b'?' | b'#') { saw_rel_delim = true; }
         if total < prefix.len() { prefix[total] = b; }
         total += 1;
     }
     if !saw_colon || saw_rel_delim {
-        return !(total >= 2 && matches!(&prefix[..2], b"//" | b"\\\\"));
+        return if total >= 2 && matches!(&prefix[..2], b"//" | b"\\\\") {
+            UrlSafety::Unsafe
+        } else {
+            UrlSafety::Safe
+        };
     }
-    if total > prefix.len() { return false; }
+    if total > prefix.len() { return UrlSafety::Unsafe; }
     match &prefix[..total] {
-        b"http" | b"https" | b"mailto" | b"tel" | b"cid" => true,
+        b"http" | b"https" | b"mailto" | b"tel" | b"cid" => UrlSafety::Safe,
         b"data" if image => {
             let (mut rest, mut rlen) = ([0u8; 16], 0usize);
             for c in chars.take(rest.len()) { rest[rlen] = fold_ascii_byte(c); rlen += 1; }
-            let Some(sub) = rest[..rlen].strip_prefix(b"image/") else { return false };
+            let Some(sub) = rest[..rlen].strip_prefix(b"image/") else { return UrlSafety::Unsafe };
             let after = sub.strip_prefix(b"png").or_else(|| sub.strip_prefix(b"jpg"))
                 .or_else(|| sub.strip_prefix(b"gif")).or_else(|| sub.strip_prefix(b"jpeg"))
                 .or_else(|| sub.strip_prefix(b"webp"));
-            after.is_some_and(|s| matches!(s.first(), Some(b';' | b',')))
+            if after.is_some_and(|s| matches!(s.first(), Some(b';' | b','))) {
+                UrlSafety::SafeRasterData
+            } else {
+                UrlSafety::Unsafe
+            }
         }
-        _ => false,
+        _ => UrlSafety::Unsafe,
     }
 }
 
