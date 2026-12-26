@@ -774,3 +774,212 @@ fn paint_keep_and_same_visual_track_3d_transforms_without_mismatch() {
         assert_eq!(rt.core().paint.keep_check_mismatches(), 0, "step {idx}: zero PaintKeep mismatches");
     }
 }
+
+fn project_x_eye(
+    u: f32,
+    v: f32,
+    rx: f32,
+    d: f32,
+    pivot: [f32; 2],
+    eye_rel: [f32; 2],
+) -> [f32; 2] {
+    let (sx, cx) = f64::from(rx).sin_cos();
+    let z = f64::from(v) * sx;
+    let d = f64::from(d);
+    let w = 1.0 - z / d;
+    let x = f64::from(u) - (f64::from(eye_rel[0]) / d) * z;
+    let y = f64::from(v) * cx - (f64::from(eye_rel[1]) / d) * z;
+    [(f64::from(pivot[0]) + x / w) as f32, (f64::from(pivot[1]) + y / w) as f32]
+}
+
+#[test]
+fn perspective_origin_matches_css_flap_projection_across_animation_and_hidpi() {
+    struct State {
+        angle: Live<f32>,
+        persp_origin: Option<[f32; 2]>,
+        reverse_order: bool,
+    }
+    let build_rt = |persp_origin: Option<[f32; 2]>, reverse_order: bool, scale: f32| {
+        let mut rt = Runtime::new(
+            State { angle: Live::new(-20f32.to_radians()), persp_origin, reverse_order },
+            |s, _: &mut Cx<State>| {
+                let mut flap = el()
+                    .key("flap")
+                    .absolute(100.0, 100.0)
+                    .size(100.0, 100.0)
+                    .fill(RED)
+                    .perspective(300.0)
+                    .live_rotate_x(&s.angle)
+                    .hit();
+                if s.reverse_order {
+                    if let Some([px, py]) = s.persp_origin {
+                        flap = flap.perspective_origin(px, py);
+                    }
+                    flap = flap.origin(0.5, 1.0);
+                } else {
+                    flap = flap.origin(0.5, 1.0);
+                    if let Some([px, py]) = s.persp_origin {
+                        flap = flap.perspective_origin(px, py);
+                    }
+                }
+                el().size(400.0, 400.0).child(flap)
+            },
+            (400.0, 400.0),
+            Env::new(false, scale),
+        );
+        rt.frame(0.0);
+        rt
+    };
+
+    let mut rt_css = build_rt(Some([0.5, 0.5]), false, 1.0);
+    let rt_rev = build_rt(Some([0.5, 0.5]), true, 1.0);
+    let rt_hidpi = build_rt(Some([0.5, 0.5]), false, 2.0);
+    let mut rt_default = build_rt(None, false, 1.0);
+
+    // Builder order (origin then perspective_origin vs reversed) produces identical homography.
+    let h_css = rt_css.instances.iter().find_map(|q| q.layer_transform()).expect("css layer");
+    let h_rev = rt_rev.instances.iter().find_map(|q| q.layer_transform()).expect("rev layer");
+    assert_eq!(h_css, h_rev, "origin/perspective_origin builder order must not matter");
+
+    // 2x HiDPI preserves logical projected rect identically.
+    let r1 = rt_css.elements().into_iter().find(|e| e.key.as_deref() == Some("flap")).unwrap().rect;
+    let r2 = rt_hidpi.elements().into_iter().find(|e| e.key.as_deref() == Some("flap")).unwrap().rect;
+    for k in 0..4 {
+        assert!(approx(r1[k], r2[k], 0.05), "HiDPI rect[{k}]: {r1:?} vs {r2:?}");
+    }
+
+    // Check every angle of the animation: hinge at y = 200 stays fixed, top edge matches CSS.
+    let flap_css = rt_css.core().tree.selects_index("flap").unwrap();
+    let flap_def = rt_default.core().tree.selects_index("flap").unwrap();
+    for deg in [-10.0_f32, -20.0, -40.0] {
+        let rad = deg.to_radians();
+        rt_css.state.angle.set(rad);
+        rt_css.frame(0.016);
+        rt_default.state.angle.set(rad);
+        rt_default.frame(0.016);
+
+        let Some(LayerTransform::Perspective(hom)) =
+            rt_css.instances.iter().find_map(|q| q.layer_transform())
+        else {
+            panic!("expected perspective layer at {deg} deg");
+        };
+        let bl = project_homography(hom, [100.0, 200.0]);
+        let br = project_homography(hom, [200.0, 200.0]);
+        let tl = project_homography(hom, [100.0, 100.0]);
+        let tr = project_homography(hom, [200.0, 100.0]);
+        assert!(approx(bl[0], 100.0, 0.02) && approx(bl[1], 200.0, 0.02), "bl hinge at {deg}: {bl:?}");
+        assert!(approx(br[0], 200.0, 0.02) && approx(br[1], 200.0, 0.02), "br hinge at {deg}: {br:?}");
+
+        let exp_tl = project_x_eye(-50.0, -100.0, rad, 300.0, [150.0, 200.0], [0.0, -50.0]);
+        let exp_tr = project_x_eye(50.0, -100.0, rad, 300.0, [150.0, 200.0], [0.0, -50.0]);
+        assert!(approx(tl[0], exp_tl[0], 0.02) && approx(tl[1], exp_tl[1], 0.02), "tl at {deg}: {tl:?} vs {exp_tl:?}");
+        assert!(approx(tr[0], exp_tr[0], 0.02) && approx(tr[1], exp_tr[1], 0.02), "tr at {deg}: {tr:?} vs {exp_tr:?}");
+
+        // Hit testing and to_local follow the CSS-projected trapezoid.
+        assert_eq!(rt_css.core().top_hit(tl[0] + 2.0, tl[1] + 2.0), Some(flap_css), "inside tl at {deg}");
+        assert_eq!(rt_css.core().top_hit(150.0, tl[1] - 2.0), None, "above CSS top edge at {deg}");
+        let [lx, ly] = rt_css.core().to_local(flap_css, tl[0], tl[1]);
+        assert!(approx(lx, 0.0, 0.05) && approx(ly, 0.0, 0.05), "to_local tl at {deg}: ({lx}, {ly})");
+
+        if (deg + 20.0).abs() < 1e-3 {
+            // Issue #12155 table at -20 deg: CSS top width ~112.9 pt, height above hinge ~99.6 pt;
+            // unset perspective_origin follows origin (hinge), giving ~106.1 pt height above hinge.
+            assert!(approx(tr[0] - tl[0], 112.87, 0.1), "top width: {}", tr[0] - tl[0]);
+            assert!(approx(200.0 - tl[1], 99.63, 0.1), "CSS top height above hinge: {}", 200.0 - tl[1]);
+            let def_rect = rt_default.elements().into_iter().find(|e| e.key.as_deref() == Some("flap")).unwrap().rect;
+            assert!(approx(200.0 - def_rect[1], 106.06, 0.1), "default unset must still follow origin: {def_rect:?}");
+            // y = 97.0 is above CSS top edge (~100.37) -> misses with perspective_origin(0.5, 0.5),
+            // but inside the eye-at-hinge default projection (~93.94) -> hits when unset.
+            assert_eq!(rt_css.core().top_hit(150.0, 97.0), None);
+            assert_eq!(rt_default.core().top_hit(150.0, 97.0), Some(flap_def));
+        }
+    }
+}
+
+#[test]
+fn perspective_origin_invalid_reset_zero_layer_paint_keep_and_culling() {
+    for (x, y) in [(f32::NAN, 0.5), (0.5, f32::INFINITY), (f32::NEG_INFINITY, 0.0)] {
+        let e = el().perspective_origin(x, y);
+        assert!(e.vis.cold.is_empty(), "non-finite perspective_origin({x},{y}) must stay cold-empty");
+        assert_eq!(e.vis.perspective_origin(), None);
+    }
+    let set = el().perspective_origin(0.5, 0.5);
+    assert_eq!(set.vis.perspective_origin(), Some([0.5, 0.5]));
+    assert_eq!(set.perspective_origin(f32::NAN, 0.5).vis.perspective_origin(), None);
+
+    // -0.0 canonicalizes to 0.0; same_visual distinguishes unset vs explicit values.
+    let neg0 = el().origin(0.5, 1.0).perspective_origin(-0.0, 0.5).rotate_x(-0.3);
+    let pos0 = el().origin(0.5, 1.0).perspective_origin(0.0, 0.5).rotate_x(-0.3);
+    let unset = el().origin(0.5, 1.0).rotate_x(-0.3);
+    let other = el().origin(0.5, 1.0).perspective_origin(0.5, 0.5).rotate_x(-0.3);
+    assert!(same_visual(&neg0.vis, &pos0.vis));
+    assert!(!same_visual(&other.vis, &unset.vis));
+    assert!(!same_visual(&other.vis, &pos0.vis));
+
+    // Unrotated element with perspective_origin emits zero isolated layers.
+    let mut rt_flat = Runtime::new(
+        (),
+        |(), _: &mut Cx<()>| {
+            el().size(200.0, 200.0).child(
+                el().key("flat").absolute(20.0, 20.0).size(80.0, 80.0).fill(RED)
+                    .origin(0.5, 1.0).perspective(300.0).perspective_origin(0.5, 0.5),
+            )
+        },
+        (200.0, 200.0),
+        Env::new(false, 1.0),
+    );
+    rt_flat.frame(0.0);
+    assert!(rt_flat.instances.iter().all(|q| q.kind() != Some(crate::render::Kind::Layer)));
+
+    // PaintKeep parity when toggling perspective_origin.
+    let mut rt_keep = Runtime::new(
+        None::<[f32; 2]>,
+        |po, _: &mut Cx<Option<[f32; 2]>>| {
+            let mut card = el().key("card").absolute(50.0, 50.0).size(100.0, 100.0).fill(RED)
+                .origin(0.5, 1.0).perspective(300.0).rotate_x(-20f32.to_radians()).hit();
+            if let Some([x, y]) = *po {
+                card = card.perspective_origin(x, y);
+            }
+            el().size(250.0, 250.0)
+                .child(el().key("static").absolute(0.0, 0.0).size(20.0, 20.0).fill(BLUE))
+                .child(card)
+        },
+        (250.0, 250.0),
+        Env::new(false, 1.0),
+    );
+    rt_keep.frame(0.0);
+    for (idx, next) in [Some([0.5, 0.5]), Some([0.0, 0.25]), None].into_iter().enumerate() {
+        rt_keep.update(|s, tx| { *s = next; tx.instant(); });
+        rt_keep.frame((idx + 1) as f64 * 0.016);
+        assert_eq!(rt_keep.core().paint.keep_check_mismatches(), 0, "keep step {idx}");
+    }
+
+    // Perspective-camera backface culling & text visibility: on a 100 pt flap with origin(0.5, 1.0),
+    // perspective(300.0), and perspective_origin(0.5, 0.5), eye is at (0, -50, 300) relative to
+    // hinge, so -85 deg (past -atan(300/50) ≈ -80.54 deg) faces away from the eye and culls,
+    // whereas +85 deg stays front-facing and unset perspective_origin at -85 deg stays front-facing.
+    let check_culled = |deg: f32, po: Option<[f32; 2]>| {
+        let mut rt = Runtime::new(
+            (deg, po),
+            |&(deg, po), _: &mut Cx<(f32, Option<[f32; 2]>)>| {
+                let mut flap = el().key("flap").absolute(100.0, 100.0).size(100.0, 100.0).fill(RED)
+                    .origin(0.5, 1.0).perspective(300.0).rotate_x(deg.to_radians()).hit()
+                    .child(text("hi").key("label"));
+                if let Some([x, y]) = po {
+                    flap = flap.perspective_origin(x, y);
+                }
+                el().size(400.0, 400.0).child(flap)
+            },
+            (400.0, 400.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let has_layer = rt.instances.iter().any(|q| q.is_perspective_layer());
+        let label = rt.core().tree.selects_index("label").unwrap();
+        let text_hidden = rt.core().is_text_hidden(label);
+        (has_layer, text_hidden)
+    };
+    assert_eq!(check_culled(-85.0, Some([0.5, 0.5])), (false, true), "-85 deg with centre eye must cull");
+    assert_eq!(check_culled(85.0, Some([0.5, 0.5])), (true, false), "+85 deg with centre eye stays visible");
+    assert_eq!(check_culled(-85.0, None), (true, false), "-85 deg with unset eye (at hinge) stays visible");
+}

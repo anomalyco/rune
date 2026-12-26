@@ -307,8 +307,8 @@ impl El {
 
     /// Set the perspective viewing distance in logical points for [`Self::rotate_y`],
     /// [`Self::rotate_x`], [`Self::rotate_3d`], [`Self::transform_4x4`], [`Self::live_rotate_y`],
-    /// and [`Self::live_rotate_x`] on this element, with the vanishing point at its
-    /// [`origin`](Self::origin) (default centre `(0.5, 0.5)`).
+    /// and [`Self::live_rotate_x`] on this element, with the vanishing point at
+    /// [`Self::perspective_origin`] (or [`Self::origin`], default centre `(0.5, 0.5)`, when unset).
     ///
     /// Smaller positive values strengthen foreshortening; larger values approach orthographic
     /// projection. Non-positive (`<= 0.0`) or non-finite values reset to the default `1000.0` pt.
@@ -325,6 +325,27 @@ impl El {
         }
         if d != 0.0 || self.vis.cold.perspective != 0.0 {
             self.vis.cold_mut().perspective = d;
+        }
+        self
+    }
+
+    /// Set the vanishing point (eye position) for [`Self::perspective`] and 3D transforms
+    /// ([`Self::rotate_y`], [`Self::rotate_x`], [`Self::rotate_3d`], [`Self::transform_4x4`],
+    /// [`Self::live_rotate_y`], [`Self::live_rotate_x`]), in units of this element's own size
+    /// like [`Self::origin`] (matching CSS `perspective-origin`).
+    ///
+    /// Moves only the camera's vanishing point while [`Self::origin`] stays the rotation hinge.
+    /// Unset (or reset with any non-finite coordinate), it follows [`Self::origin`]. Values
+    /// outside `0..1` place the vanishing point outside the element. Has zero overhead (no
+    /// isolated layer) when the element has no active 3D transform.
+    pub fn perspective_origin(mut self, x: f32, y: f32) -> Self {
+        let clean = |v: f32| if v == 0.0 { 0.0 } else { v };
+        if x.is_finite() && y.is_finite() {
+            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_effect_warm();
+            self.vis.cold_mut().perspective_origin = Some([clean(x), clean(y)]);
+        } else if let Some(extra) = self.vis.cold.rare_extra_get_mut_if(|e| e.perspective_origin.is_some()) {
+            extra.perspective_origin = None;
         }
         self
     }

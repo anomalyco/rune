@@ -83,7 +83,7 @@ impl VisualRareExtra {
             hover_radius, group_radius, brightness_motion, color_matrix, ignores_invert_colors,
             blend_mode, layer_filter, layer_mips, paint_contain, motion_snaps, reflow_motion,
             glide_wrap, reflow_turn, hairline, growth_card, paint_alpha, blur, rotate, rotate_y,
-            rotate_x, perspective, slant, affine, transform_3d, mask, motion_blur, mark,
+            rotate_x, perspective, perspective_origin, slant, affine, transform_3d, mask, motion_blur, mark,
             screen_units, screen_box, no_occlude,
         } = self;
         #[cfg(feature = "media")]
@@ -121,7 +121,7 @@ impl VisualRareExtra {
             && paint_contain.is_none() && !*motion_snaps && !*reflow_motion && !*glide_wrap
             && reflow_turn.is_none() && !*hairline && growth_card.is_none() && *paint_alpha == 1.0
             && *blur == 0.0 && *rotate == 0.0 && *rotate_y == 0.0 && *rotate_x == 0.0
-            && *perspective == 0.0 && *slant == 0.0 && affine.is_none() && transform_3d.is_none()
+            && *perspective == 0.0 && perspective_origin.is_none() && *slant == 0.0 && affine.is_none() && transform_3d.is_none()
             && mask.is_none() && motion_blur.is_none() && *mark == 0
             && *screen_units == crate::el::ScreenUnitOverride::INHERIT && !*screen_box
             && !*no_occlude;

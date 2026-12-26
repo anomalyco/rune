@@ -167,6 +167,7 @@ fn build_local_homography_4x4(
     rotate_y: f32,
     vis: &Visual,
     press_scale_xy: Option<[f32; 2]>,
+    size_px: [f32; 2],
     k_scale: f64,
 ) -> Option<([f64; 9], bool)> {
     let t3d = vis.transform_3d();
@@ -192,9 +193,9 @@ fn build_local_homography_4x4(
         m = mul_mat4(m, m4);
     }
 
-    // Apply perspective before local 2D affine (`P * (M * A) == (P * M) * A`) so backface culling
-    // evaluates the full composed 3D + `transform_4x4` + perspective orientation without falsely
-    // culling 2D mirroring (`scale_xy(-1, 1)`).
+    // Apply perspective `T(e) * P(d) * T(-e)` before local 2D affine (`P * (M * A) == (P * M) * A`)
+    // so backface culling evaluates the full composed 3D + `transform_4x4` + perspective
+    // orientation without falsely culling 2D mirroring (`scale_xy(-1, 1)`).
     let apply_perspective = !m_has_perspective || vis.perspective != 0.0 || !rot_3d_is_id;
     if apply_perspective {
         let d_px = f64::from(vis.perspective_pt()) * k_scale;
@@ -203,9 +204,30 @@ fn build_local_homography_4x4(
             return None;
         }
         if inv_d != 0.0 {
-            let [_, _, row2, row3] = &mut m;
-            for (w, &z) in row3.iter_mut().zip(row2.iter()) {
-                *w -= inv_d * z;
+            let [ex, ey] = match vis.perspective_origin() {
+                Some([pox, poy]) => {
+                    let [ox, oy] = vis.origin.unwrap_or([0.5, 0.5]);
+                    let w = if size_px[0].is_finite() && size_px[0] > 0.0 { f64::from(size_px[0]) } else { 0.0 };
+                    let h = if size_px[1].is_finite() && size_px[1] > 0.0 { f64::from(size_px[1]) } else { 0.0 };
+                    [(f64::from(pox) - f64::from(ox)) * w, (f64::from(poy) - f64::from(oy)) * h]
+                }
+                None => [0.0, 0.0],
+            };
+            let ex_d = ex * inv_d;
+            let ey_d = ey * inv_d;
+            if !ex_d.is_finite() || !ey_d.is_finite() {
+                return None;
+            }
+            let [row0, row1, row2, row3] = &mut m;
+            for c in 0..4 {
+                let z = row2[c];
+                if ex_d != 0.0 {
+                    row0[c] -= ex_d * z;
+                }
+                if ey_d != 0.0 {
+                    row1[c] -= ey_d * z;
+                }
+                row3[c] -= inv_d * z;
             }
         }
     }
@@ -235,11 +257,16 @@ fn build_local_homography_4x4(
 /// True when the composed 3D/4×4 projection onto `z = 0` is edge-on, back-facing, singular, or
 /// behind the camera.
 #[inline]
-#[doc(hidden)] pub fn is_3d_culled_or_singular(rotate_x: f32, rotate_y: f32, vis: &Visual) -> bool {
+#[doc(hidden)] pub fn is_3d_culled_or_singular(
+    rotate_x: f32,
+    rotate_y: f32,
+    vis: &Visual,
+    size_pt: [f32; 2],
+) -> bool {
     if rotate_x == 0.0 && rotate_y == 0.0 && !vis.has_transform_3d() {
         return false;
     }
-    let Some((l, is_2d_fallback)) = build_local_homography_4x4(0.0, rotate_x, rotate_y, vis, None, 1.0) else {
+    let Some((l, is_2d_fallback)) = build_local_homography_4x4(0.0, rotate_x, rotate_y, vis, None, size_pt, 1.0) else {
         return true;
     };
     if is_2d_fallback {
@@ -263,6 +290,7 @@ fn build_local_homography_4x4(
 
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn resolve_perspective_turn(
     angle: f32,
     rotate_x: f32,
@@ -270,10 +298,11 @@ fn build_local_homography_4x4(
     vis: &Visual,
     press_scale_xy: Option<[f32; 2]>,
     pivot: [f32; 2],
+    size_px: [f32; 2],
     px_per_pt: f32,
 ) -> Option<LayerTransform> {
     let k_scale = f64::from(if px_per_pt.is_finite() && px_per_pt > 0.0 { px_per_pt } else { 1.0 });
-    let Some((l, is_2d_fallback)) = build_local_homography_4x4(angle, rotate_x, rotate_y, vis, press_scale_xy, k_scale) else {
+    let Some((l, is_2d_fallback)) = build_local_homography_4x4(angle, rotate_x, rotate_y, vis, press_scale_xy, size_px, k_scale) else {
         return Some(LayerTransform::Perspective([0.0; 9]));
     };
     if is_2d_fallback {
