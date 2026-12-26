@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
 use crate::types::{
-    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Color,
-    ColorTargetState, ColorWrites, CommandEncoderDescriptor, DeviceDescriptor, ErrorFilter,
-    Extent3d, IndexFormat, InstanceDescriptor, LoadOp, MultisampleState, Operations,
+    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferSize,
+    BufferUsages, Color, ColorTargetState, ColorWrites, CommandEncoderDescriptor, DeviceDescriptor,
+    ErrorFilter, Extent3d, IndexFormat, InstanceDescriptor, LoadOp, MultisampleState, Operations,
     PipelineCompilationOptions, PollType, PrimitiveState, RequestAdapterOptions,
     SamplerDescriptor, ShaderStages, StoreOp, TextureDimension, TextureFormat, TextureSampleType,
-    TextureUsages, TextureViewDescriptor, TextureViewDimension,
+    TextureUsages, TextureViewDescriptor, TextureViewDimension, VertexAttribute,
+    VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 
 use super as exports;
@@ -433,4 +434,255 @@ fn unmappable_buffers_skip_tracker_and_share_layouts_and_sampler_eq() {
     assert!(Arc::ptr_eq(&rp_no_pl.0.layouts, &pl_empty.layouts));
 
     assert!(rune_core::task::block_on(scope.pop()).is_none());
+}
+
+#[test]
+fn pass_validation_wiring_reports_errors_and_accepts_valid_draw_and_dispatch() {
+    let Some((d1, q1)) = open_metal() else { return };
+    let Some((d2, _q2)) = open_metal() else { return };
+
+    let pop_validation = |dev: &exports::Device, f: &mut dyn FnMut()| {
+        let scope = dev.push_error_scope(ErrorFilter::Validation);
+        f();
+        rune_core::task::block_on(scope.pop())
+    };
+    let make_bgl = |dev: &exports::Device, visibility, min_binding_size| {
+        dev.create_bind_group_layout(&exports::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[BindGroupLayoutEntry {
+                binding: 0,
+                visibility,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size,
+                },
+                count: None,
+            }],
+        })
+    };
+    let make_buf = |dev: &exports::Device, size, usage| {
+        dev.create_buffer(&BufferDescriptor {
+            label: None,
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+
+    let rp_bgl1 = make_bgl(&d1, ShaderStages::VERTEX, BufferSize::new(64));
+    let rp_bgl2 = make_bgl(&d2, ShaderStages::VERTEX, BufferSize::new(64));
+    let cp_bgl1 = make_bgl(&d1, ShaderStages::COMPUTE, BufferSize::new(64));
+    let cp_bgl2 = make_bgl(&d2, ShaderStages::COMPUTE, BufferSize::new(64));
+
+    let ubuf1 = make_buf(&d1, 256, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
+    let ubuf2 = make_buf(&d2, 256, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
+    let vb1 = make_buf(&d1, 64, BufferUsages::VERTEX);
+    let vb2 = make_buf(&d2, 64, BufferUsages::VERTEX);
+
+    // Creation-time buffer binding validation: OOB range, offset >= size, unaligned base, < min_binding_size.
+    for (offset, size, why) in [
+        (0u64, BufferSize::new(512), "range exceeds buffer size"),
+        (256, None, "offset >= buffer size"),
+        (128, BufferSize::new(64), "unaligned base offset"),
+        (0, BufferSize::new(32), "size below min_binding_size"),
+    ] {
+        let err = pop_validation(&d1, &mut || {
+            let _bg = d1.create_bind_group(&exports::BindGroupDescriptor {
+                label: None,
+                layout: &rp_bgl1,
+                entries: &[exports::BindGroupEntry {
+                    binding: 0,
+                    resource: exports::BindingResource::Buffer(exports::BufferBinding {
+                        buffer: &ubuf1,
+                        offset,
+                        size,
+                    }),
+                }],
+            });
+        });
+        assert!(err.is_some(), "expected creation validation error for {why}");
+    }
+
+    let make_dyn_bg = |dev: &exports::Device, layout: &exports::BindGroupLayout, buf: &exports::Buffer| {
+        dev.create_bind_group(&exports::BindGroupDescriptor {
+            label: None,
+            layout,
+            entries: &[exports::BindGroupEntry {
+                binding: 0,
+                resource: exports::BindingResource::Buffer(exports::BufferBinding {
+                    buffer: buf,
+                    offset: 0,
+                    size: BufferSize::new(64),
+                }),
+            }],
+        })
+    };
+    let bg1 = make_dyn_bg(&d1, &rp_bgl1, &ubuf1);
+    let bg2 = make_dyn_bg(&d2, &rp_bgl2, &ubuf2);
+    let cbg1 = make_dyn_bg(&d1, &cp_bgl1, &ubuf1);
+    let cbg2 = make_dyn_bg(&d2, &cp_bgl2, &ubuf2);
+
+    let compile_shader = |dev: &exports::Device, src: &str, entries: Vec<(String, [u32; 3])>| {
+        let msl = rune_objc::NSString::from_str(src);
+        let lib = dev
+            .raw_metal_device()
+            .new_library_with_source(&msl, None)
+            .expect("compile test MSL shader");
+        exports::ShaderModule {
+            raw: Arc::new(super::super::shader::ShaderModule::Library {
+                library: Ok(lib),
+                entries,
+            }),
+        }
+    };
+    let render_src = concat!(
+        "#include <metal_stdlib>\nusing namespace metal;\n",
+        "struct VertIn { float2 pos [[attribute(0)]]; };\n",
+        "vertex float4 vs_main(VertIn in [[stage_in]], constant float4& u [[buffer(0)]]) {\n",
+        "  return float4(in.pos, 0.0, 1.0) + u * 0.0;\n",
+        "}\n",
+        "fragment float4 fs_main() { return float4(1.0); }\n",
+    );
+    let compute_src = concat!(
+        "#include <metal_stdlib>\nusing namespace metal;\n",
+        "kernel void cs_main(constant float4& u [[buffer(0)]]) { (void)u; }\n",
+    );
+    let rs1 = compile_shader(&d1, render_src, vec![("vs_main".into(), [1, 1, 1]), ("fs_main".into(), [1, 1, 1])]);
+    let rs2 = compile_shader(&d2, render_src, vec![("vs_main".into(), [1, 1, 1]), ("fs_main".into(), [1, 1, 1])]);
+    let cs1 = compile_shader(&d1, compute_src, vec![("cs_main".into(), [1, 1, 1])]);
+    let cs2 = compile_shader(&d2, compute_src, vec![("cs_main".into(), [1, 1, 1])]);
+
+    let rp_pl1 = d1.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&rp_bgl1)],
+        immediate_size: 0,
+    });
+    let rp_pl2 = d2.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&rp_bgl2)],
+        immediate_size: 0,
+    });
+    let cp_pl1 = d1.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&cp_bgl1)],
+        immediate_size: 0,
+    });
+    let cp_pl2 = d2.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&cp_bgl2)],
+        immediate_size: 0,
+    });
+
+    let vattrs = [VertexAttribute { format: VertexFormat::Float32x2, offset: 0, shader_location: 0 }];
+    let vbufs = [Some(VertexBufferLayout {
+        array_stride: 8,
+        step_mode: VertexStepMode::Vertex,
+        attributes: &vattrs,
+    })];
+    let make_rp = |dev: &exports::Device, pl: &exports::PipelineLayout, sh: &exports::ShaderModule, fmt, count| {
+        dev.create_render_pipeline(&exports::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(pl),
+            vertex: exports::VertexState {
+                module: sh,
+                entry_point: Some("vs_main"),
+                compilation_options: PipelineCompilationOptions::default(),
+                buffers: &vbufs,
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState { count, ..Default::default() },
+            fragment: Some(exports::FragmentState {
+                module: sh,
+                entry_point: Some("fs_main"),
+                compilation_options: PipelineCompilationOptions::default(),
+                targets: &[Some(ColorTargetState {
+                    format: fmt,
+                    blend: None,
+                    write_mask: ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let rp_ok = make_rp(&d1, &rp_pl1, &rs1, TextureFormat::Rgba8Unorm, 1);
+    let rp_wrong_fmt = make_rp(&d1, &rp_pl1, &rs1, TextureFormat::Bgra8Unorm, 1);
+    let rp_wrong_msaa = make_rp(&d1, &rp_pl1, &rs1, TextureFormat::Rgba8Unorm, 4);
+    let rp_d2 = make_rp(&d2, &rp_pl2, &rs2, TextureFormat::Rgba8Unorm, 1);
+
+    let make_cp = |dev: &exports::Device, pl: &exports::PipelineLayout, sh: &exports::ShaderModule| {
+        dev.create_compute_pipeline(&exports::ComputePipelineDescriptor {
+            label: None,
+            layout: Some(pl),
+            module: sh,
+            entry_point: Some("cs_main"),
+            compilation_options: PipelineCompilationOptions::default(),
+            cache: None,
+        })
+    };
+    let cp_ok = make_cp(&d1, &cp_pl1, &cs1);
+    let cp_d2 = make_cp(&d2, &cp_pl2, &cs2);
+
+    let rt = d1.create_texture(&exports::TextureDescriptor {
+        label: None,
+        size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let rt_view = rt.create_view(&TextureViewDescriptor::default());
+
+    let mut enc = d1.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut rp = enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &rt_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        assert!(pop_validation(&d1, &mut || rp.set_vertex_buffer(0, vb2.slice(..))).is_some());
+        assert!(pop_validation(&d1, &mut || rp.set_vertex_buffer(0, vb1.slice(1..))).is_some());
+        assert!(pop_validation(&d1, &mut || rp.set_bind_group(0, &bg1, &[0xFFFF_FFF1, 123])).is_some());
+        assert!(pop_validation(&d1, &mut || rp.set_bind_group(0, &bg1, &[0xFFFF_FFF1])).is_some());
+        assert!(pop_validation(&d1, &mut || rp.set_bind_group(0, &bg1, &[256])).is_some());
+        assert!(pop_validation(&d1, &mut || rp.set_bind_group(0, &bg2, &[0])).is_some());
+        assert!(pop_validation(&d1, &mut || rp.set_pipeline(&rp_d2)).is_some());
+        assert!(pop_validation(&d1, &mut || rp.set_pipeline(&rp_wrong_fmt)).is_some());
+        assert!(pop_validation(&d1, &mut || rp.set_pipeline(&rp_wrong_msaa)).is_some());
+
+        // Valid same-device pipeline, bind group, vertex buffer, and draw report zero errors.
+        let valid_err = pop_validation(&d1, &mut || {
+            rp.set_pipeline(&rp_ok);
+            rp.set_bind_group(0, &bg1, &[0]);
+            rp.set_vertex_buffer(0, vb1.slice(..));
+            rp.draw(0..3, 0..1);
+        });
+        assert!(valid_err.is_none(), "valid render draw errored: {valid_err:?}");
+    }
+    {
+        let mut cp = enc.begin_compute_pass(&exports::ComputePassDescriptor::default());
+        assert!(pop_validation(&d1, &mut || cp.set_pipeline(&cp_d2)).is_some());
+        assert!(pop_validation(&d1, &mut || cp.set_bind_group(0, &cbg2, &[0])).is_some());
+        assert!(pop_validation(&d1, &mut || cp.set_bind_group(0, &cbg1, &[0, 0])).is_some());
+        assert!(pop_validation(&d1, &mut || cp.set_bind_group(0, &cbg1, &[0xFFFF_FFF1])).is_some());
+        assert!(pop_validation(&d1, &mut || cp.set_bind_group(0, &cbg1, &[256])).is_some());
+
+        // Valid same-device compute pipeline, bind group, and dispatch report zero errors.
+        let valid_err = pop_validation(&d1, &mut || {
+            cp.set_pipeline(&cp_ok);
+            cp.set_bind_group(0, &cbg1, &[0]);
+            cp.dispatch_workgroups(1, 1, 1);
+        });
+        assert!(valid_err.is_none(), "valid compute dispatch errored: {valid_err:?}");
+    }
+    q1.submit([enc.finish()]);
+    d1.poll(PollType::wait_indefinitely()).expect("poll metal validation pass");
 }

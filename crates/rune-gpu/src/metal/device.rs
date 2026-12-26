@@ -63,6 +63,10 @@ pub(crate) struct Shared {
     pub(super) max_color_attachments: usize,
     /// Active per-device total color attachment bytes-per-sample limit.
     pub(super) max_color_attachment_bytes_per_sample: u32,
+    /// Active per-device minimum uniform buffer dynamic/binding offset alignment (`>= 256`).
+    pub(super) min_uniform_buffer_offset_alignment: u32,
+    /// Active per-device minimum storage buffer dynamic/binding offset alignment (`>= 256`).
+    pub(super) min_storage_buffer_offset_alignment: u32,
     /// Supported MSAA texture sample counts probed from `device`.
     pub(super) sample_counts: crate::features::SampleCounts,
     /// Whether `device` supports native indirect draw/dispatch argument buffers (`Apple3+`, `Mac2`, or `Metal3`).

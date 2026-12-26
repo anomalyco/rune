@@ -191,6 +191,8 @@ impl XrSpecializer {
 
 #[derive(Debug)]
 pub(crate) struct PipelineRaw {
+    /// Owning logical `MetalDevice` identity (`Shared::device_id`).
+    pub(super) device_id: usize,
     /// `None` when pipeline creation failed inside an active wgpu error scope.
     pub(super) state: Option<Obj<MTLRenderPipelineState>>,
     /// Present only for valid pipelines targeting `Rgba16Float` on `Apple3+` devices.

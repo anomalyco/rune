@@ -10,6 +10,7 @@ use rune_alloc::SmallBuf;
 use rune_core::sync::Mutex;
 
 use crate::lazy_init::Subresource;
+use super::Shared;
 use super::encode::Rec;
 use super::layout::GroupRaw;
 use super::resource::BufferRaw;
@@ -18,6 +19,26 @@ use super::submit::Keep;
 
 
 pub(super) const GROUPS: usize = 8;
+
+/// Cached per-pass device identity and buffer offset alignment limits, avoiding `Rec` mutex
+/// acquisition on valid pass binding calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PassDeviceInfo {
+    pub(super) device_id: usize,
+    pub(super) min_uniform_align: u32,
+    pub(super) min_storage_align: u32,
+}
+
+impl PassDeviceInfo {
+    #[inline]
+    pub(super) fn from_shared(shared: &Shared) -> Self {
+        Self {
+            device_id: shared.device_id(),
+            min_uniform_align: shared.min_uniform_buffer_offset_alignment,
+            min_storage_align: shared.min_storage_buffer_offset_alignment,
+        }
+    }
+}
 
 /// Inline capacity for dynamic bind-group offsets and runtime-sized storage buffer lengths
 /// (WebGPU defaults cap dynamic buffers at 12 per pipeline layout).
@@ -366,11 +387,26 @@ pub(super) fn commit_bind_group_slot(
     *dirty |= 1u32 << index;
 }
 
+/// Clears slot `index` and poisons its `invalid_mask` bit after a `set_bind_group` validation
+/// failure so subsequent draws/dispatches skip without applying stale or foreign resources.
+#[inline]
+fn poison_bind_group_slot(
+    groups: &mut [BoundGroup; GROUPS],
+    dirty: &mut u32,
+    invalid_mask: &mut u8,
+    index: usize,
+) {
+    groups[index].clear();
+    *dirty &= !(1u32 << index);
+    *invalid_mask |= 1u8 << index;
+}
+
 /// Stages a bind group and dynamic offsets in slot `index`, returning `true` when the slot's
 /// binding, dynamic offsets, or dirty/invalid state changed.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn bind_group_raw(
     rec: &Mutex<Rec>,
+    device_info: PassDeviceInfo,
     groups: &mut [BoundGroup; GROUPS],
     keep: &mut Keep,
     dirty: &mut u32,
@@ -385,14 +421,36 @@ pub(super) fn bind_group_raw(
         return false;
     }
     let Some(group) = group else {
+        if let Err(err) = crate::pass_check::validate_unbind_dynamic_offsets(offsets) {
+            poison_bind_group_slot(groups, dirty, invalid_mask, index);
+            rec.lock().shared_arc().report(crate::types::ErrorFilter::Validation, err);
+            return true;
+        }
         return clear_bind_group_slot(groups, dirty, invalid_mask, index);
     };
+    let bit = 1u8 << index;
     let same_group = groups[index]
         .group
         .as_ref()
         .is_some_and(|bound| Arc::ptr_eq(bound, group));
-    if same_group && groups[index].offsets.as_slice() == offsets {
+    if same_group
+        && groups[index].offsets.as_slice() == offsets
+        && ((*invalid_mask & bit) != 0) == group.invalid
+    {
         return false;
+    }
+    if let Err(err) = crate::pass_check::validate_bind_group_for_pass(
+        device_info.device_id,
+        group.device_id,
+        group.invalid,
+        &group.dynamic_bindings,
+        offsets,
+        device_info.min_uniform_align,
+        device_info.min_storage_align,
+    ) {
+        poison_bind_group_slot(groups, dirty, invalid_mask, index);
+        rec.lock().shared_arc().report(crate::types::ErrorFilter::Validation, err);
+        return true;
     }
     for (tex, range) in &group.lazy_views {
         let Some(lazy) = &tex.lazy_init else { continue };

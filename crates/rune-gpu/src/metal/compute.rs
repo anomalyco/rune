@@ -17,8 +17,8 @@ use rune_core::sync::Mutex;
 #[cfg(test)]
 use super::binding::{clear_bind_group_slot, commit_bind_group_slot};
 use super::binding::{
-    BoundGroup, GROUPS, SmallU32, StageSlots, StoreCache, active_group_mask, bind_group_raw,
-    recycle_pass_keep, run_clean_check, set_immediates,
+    BoundGroup, GROUPS, PassDeviceInfo, SmallU32, StageSlots, StoreCache, active_group_mask,
+    bind_group_raw, recycle_pass_keep, run_clean_check, set_immediates,
 };
 use super::encode::Rec;
 use super::layout::{COMPUTE, Counts, GroupRaw, LayoutRaw};
@@ -34,6 +34,8 @@ pub(crate) struct ComputePipeline {
 }
 
 pub(crate) struct ComputeRaw {
+    /// Owning logical `MetalDevice` identity (`Shared::device_id`).
+    pub(super) device_id: usize,
     /// `None` when pipeline creation failed inside an active wgpu error scope: passes skip it.
     pub(super) state: Option<Obj<MTLComputePipelineState>>,
     pub(super) layout: Arc<LayoutRaw>,
@@ -139,8 +141,16 @@ impl PassBindings {
         self.immediates.clear();
         self.immediates_dirty = false;
     }
-    pub(super) fn set_bind_group_raw(&mut self, rec: &Mutex<Rec>, keep: &mut Keep, index: u32, group: Option<&Arc<GroupRaw>>, offsets: &[crate::types::DynamicOffset]) -> bool {
-        bind_group_raw(rec, &mut self.groups, keep, &mut self.dirty, &mut self.invalid_mask, index, group, offsets)
+    pub(super) fn set_bind_group_raw(
+        &mut self,
+        rec: &Mutex<Rec>,
+        device_info: PassDeviceInfo,
+        keep: &mut Keep,
+        index: u32,
+        group: Option<&Arc<GroupRaw>>,
+        offsets: &[crate::types::DynamicOffset],
+    ) -> bool {
+        bind_group_raw(rec, device_info, &mut self.groups, keep, &mut self.dirty, &mut self.invalid_mask, index, group, offsets)
     }
     pub(super) fn set_immediates(&mut self, offset: u32, data: &[u8]) -> bool {
         set_immediates(&mut self.immediates, &mut self.immediates_dirty, offset, data)
@@ -200,6 +210,7 @@ impl PassBindings {
 
 pub(crate) struct MetalComputePass {
     rec: Arc<Mutex<Rec>>,
+    device_info: PassDeviceInfo,
     /// `None` when timestamp query set was invalid or Metal returned `nil` for the encoder.
     raw: Option<Obj<MTLComputeCommandEncoder>>,
     keep: Keep,
@@ -214,12 +225,20 @@ send_sync!(MetalComputePass);
 super::shader::debug_stub!(ComputePipeline, ComputeRaw, MetalComputePass);
 
 impl MetalComputePass {
-    fn new(rec: Arc<Mutex<Rec>>, raw: Option<Obj<MTLComputeCommandEncoder>>, keep: Keep) -> Self {
+    fn new(
+        rec: Arc<Mutex<Rec>>,
+        device_info: PassDeviceInfo,
+        raw: Option<Obj<MTLComputeCommandEncoder>>,
+        keep: Keep,
+    ) -> Self {
         MetalComputePass {
-            rec, raw, keep, pipeline: None, bindings: PassBindings::new(),
+            rec, device_info, raw, keep, pipeline: None, bindings: PassBindings::new(),
             slots: StageSlots::default(), compute_clean: false,
         }
     }
+
+    #[inline]
+    pub(super) fn device_id(&self) -> usize { self.device_info.device_id }
 
     #[inline]
     fn ensure_dispatch_ready(&mut self) -> bool {
@@ -239,24 +258,25 @@ impl MetalComputePass {
         timestamp_writes: Option<(&query::QuerySet, Option<u32>, Option<u32>)>,
     ) -> Self {
         let shared = rec.lock().shared_arc();
+        let device_info = PassDeviceInfo::from_shared(&shared);
         let d = MTLComputePassDescriptor::new();
         let mut keep = shared.keep_list();
         if !query::attach_compute_timestamps_direct(&shared, &d, &mut keep, timestamp_writes) {
             shared.recycle(keep);
-            return Self::new(rec, None, Keep::default());
+            return Self::new(rec, device_info, None, Keep::default());
         }
         if !super::clear::flush_pass_pending_discards(&rec, |_, _| false) {
             shared.recycle(keep);
-            return Self::new(rec, None, Keep::default());
+            return Self::new(rec, device_info, None, Keep::default());
         }
         let Some((raw, keep)) = open_pass_encoder(&rec, &shared, keep, label, "compute", false, |cb| {
             shared.compute_encoder(cb, &d)
         }) else {
-            return Self::new(rec, None, Keep::default());
+            return Self::new(rec, device_info, None, Keep::default());
         };
         #[cfg(debug_assertions)]
         raw.set_label(Some(&NSString::from_str(label.unwrap_or("rune metal compute pass"))));
-        Self::new(rec, Some(raw), keep)
+        Self::new(rec, device_info, Some(raw), keep)
     }
 
     /// Applies what changed since the last dispatch against the bound pipeline. Returns `false`
@@ -276,14 +296,6 @@ impl MetalComputePass {
                 let Some(group) = bound.group.as_deref() else { return false };
                 let offsets = bound.offsets.as_slice();
                 if offsets.len() != group.dynamic_count {
-                    rec.lock().shared_arc().report(
-                        crate::types::ErrorFilter::Validation,
-                        format!(
-                            "compute pass: bind group expects {} dynamic offsets, got {}",
-                            group.dynamic_count,
-                            offsets.len(),
-                        ),
-                    );
                     return false;
                 }
                 let mut buffers = bound.resolved_buffers().iter();
@@ -298,7 +310,14 @@ impl MetalComputePass {
                             Some(i) => match offsets.get(i) { Some(&v) => u64::from(v), None => return false },
                             None => 0,
                         };
-                        let Some(offset) = b.offset.checked_add(dyn_off).and_then(|o| usize::try_from(o).ok()) else { return false };
+                        let Some(offset) = crate::pass_check::checked_buffer_bind_offset(
+                            b.offset,
+                            dyn_off,
+                            b.bound_size,
+                            buffer.size,
+                        ) else {
+                            return false;
+                        };
                         let at = usize::from(base.buffers + b.slot);
                         let addr = Retained::as_ptr(&buffer.raw).cast::<()>().addr();
                         if slots.bind_buffer(at, addr, offset) {
@@ -346,14 +365,36 @@ impl MetalComputePass {
         self.compute_clean = false;
     }
 
+    pub(super) fn clear_pipeline_for_device(&mut self, pipeline_device_id: usize) {
+        let had_raw = self.raw.is_some();
+        self.clear_pipeline_direct();
+        if had_raw
+            && let Err(err) = crate::pass_check::validate_compute_pipeline_device(
+                self.device_info.device_id,
+                pipeline_device_id,
+            )
+        {
+            self.rec.lock().shared_arc().report(crate::types::ErrorFilter::Validation, err);
+        }
+    }
+
     pub(super) fn set_pipeline_direct(&mut self, pipeline: &ComputePipeline) {
-        let Some(enc) = &self.raw else { return };
+        if self.raw.is_none() { return }
         let next = &pipeline.raw;
+        if let Err(err) = crate::pass_check::validate_compute_pipeline_device(
+            self.device_info.device_id,
+            next.device_id,
+        ) {
+            self.clear_pipeline_direct();
+            self.rec.lock().shared_arc().report(crate::types::ErrorFilter::Validation, err);
+            return;
+        }
         if self.pipeline.as_ref().is_some_and(|p| Arc::ptr_eq(p, next)) { return }
         let Some(state) = &next.state else {
             self.clear_pipeline_direct();
             return;
         };
+        let Some(enc) = &self.raw else { return };
         let relayout = self.pipeline.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.layout, &next.layout));
         enc.set_compute_pipeline_state(state);
         for (index, &size) in next.workgroup_memory.iter().enumerate() {
@@ -368,7 +409,7 @@ impl MetalComputePass {
 
     pub(super) fn set_bind_group_direct(&mut self, index: u32, group: Option<&Arc<GroupRaw>>, offsets: &[crate::types::DynamicOffset]) {
         if self.raw.is_some()
-            && self.bindings.set_bind_group_raw(&self.rec, &mut self.keep, index, group, offsets)
+            && self.bindings.set_bind_group_raw(&self.rec, self.device_info, &mut self.keep, index, group, offsets)
         {
             self.compute_clean = false;
         }
