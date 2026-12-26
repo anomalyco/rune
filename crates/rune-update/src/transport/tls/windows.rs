@@ -331,9 +331,14 @@ enum State {
     Handshaking(HandshakePhase),
     /// Active TLS stream: `(stream_sizes, min_bytes_to_read)`.
     Streaming(StreamSizes, usize),
-    /// Peer sent `close_notify` (or clean EOF between records); reads return `Ok(0)`.
+    /// Peer sent authenticated `close_notify` (`SEC_I_CONTEXT_EXPIRED`); reads return `Ok(0)`.
     PeerEof(StreamSizes),
     Closed,
+}
+
+/// Rejects transport EOF in `State::Streaming` before Schannel observes `SEC_I_CONTEXT_EXPIRED`.
+pub(super) fn on_streaming_eof(enc_in_empty: bool) -> io::Result<usize> {
+    Err(super::unauthenticated_eof_error(!enc_in_empty))
 }
 
 fn step_phase(phase: HandshakePhase, rc: i32, need: usize) -> Result<HandshakePhase, i32> {
@@ -628,17 +633,14 @@ impl NativeStream {
                     let _s = self.drive_handshake()?;
                     continue;
                 }
-                State::PeerEof(_) | State::Closed => return Ok(0),
+                State::PeerEof(_) => return Ok(0),
+                State::Closed => return Err(os_err(SEC_E_EXPIRED)),
                 State::Streaming(sizes, needs_read) => (sizes, needs_read),
             };
             if (needs_read > 0 || self.enc_in.is_empty())
                 && self.read_encrypted(needs_read.max(1))? == 0
             {
-                if !self.enc_in.is_empty() {
-                    return Err(io_err(ErrorKind::UnexpectedEof, "EOF inside TLS record"));
-                }
-                self.state = State::PeerEof(sizes);
-                return Ok(0);
+                return on_streaming_eof(self.enc_in.is_empty());
             }
             let in_len = self.enc_in.len();
             let mut bufs = [

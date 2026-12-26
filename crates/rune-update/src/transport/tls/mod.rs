@@ -108,6 +108,18 @@ fn is_raw_network_io_kind(kind: io::ErrorKind) -> bool {
     )
 }
 
+/// Builds `UnexpectedEof` for transport closure before an authenticated TLS `close_notify` alert
+/// (RFC 5246 §7.2.1 / RFC 8446 §6.1).
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn unauthenticated_eof_error(mid_record: bool) -> io::Error {
+    let msg = if mid_record {
+        "EOF inside TLS record"
+    } else {
+        "TLS peer closed without close_notify"
+    };
+    io::Error::new(io::ErrorKind::UnexpectedEof, msg)
+}
+
 #[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
 pub(super) fn is_ip_literal(host: &str) -> bool {
     host.parse::<IpAddr>().is_ok()
