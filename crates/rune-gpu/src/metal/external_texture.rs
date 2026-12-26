@@ -69,7 +69,7 @@ fn view_plane_info(view: &ViewRaw) -> PlaneInfo {
 
 /// Returns `true` when `view` belongs to `shared`'s logical device (or for `texture_from_raw` /
 /// drawable views without a `MetalDevice` tag, wraps a texture on the same `MTLDevice`).
-fn view_matches_device(shared: &Shared, view: &ViewRaw) -> bool {
+pub(super) fn view_matches_device(shared: &Shared, view: &ViewRaw) -> bool {
     if let Some(id) = view.device_id {
         return id == shared.device_id();
     }
