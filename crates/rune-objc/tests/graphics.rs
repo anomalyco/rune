@@ -224,9 +224,10 @@ fn metal_abi_and_descriptors() {
         MTLClearColor, MTLColorWriteMask, MTLCommandBufferStatus, MTLCompareFunction,
         MTLCounterDontSample, MTLCounterResultTimestamp, MTLDepthStencilDescriptor, MTLDevice,
         MTLGPUFamily, MTLLanguageVersion, MTLOrigin, MTLPipelineOption, MTLPixelFormat, MTLRegion,
-        MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLResourceOptions,
-        MTLSamplerDescriptor, MTLScissorRect, MTLSize, MTLTextureDescriptor, MTLTextureUsage,
-        MTLVertexDescriptor, MTLVertexFormat, MTLViewport,
+        MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
+        MTLResourceOptions, MTLSamplerDescriptor, MTLScissorRect, MTLSize, MTLTextureDescriptor,
+        MTLTextureUsage, MTLVertexDescriptor, MTLVertexFormat, MTLViewport,
+        MTLVisibilityResultMode,
     };
 
     assert_ref_type::<MTLDevice>();
@@ -273,6 +274,13 @@ fn metal_abi_and_descriptors() {
     ds.set_depth_write_enabled(true);
     let _samp = MTLSamplerDescriptor::new();
     let _vtx = MTLVertexDescriptor::new();
+
+    #[deny(unused_unsafe)]
+    let _require_unsafe_visibility_mode =
+        |enc: &MTLRenderCommandEncoder, mode: MTLVisibilityResultMode, offset: NSUInteger| {
+            // SAFETY: Never invoked; compile-time check that `set_visibility_result_mode` is `unsafe`.
+            unsafe { enc.set_visibility_result_mode(mode, offset) };
+        };
 }
 
 #[cfg(all(feature = "metal", feature = "core-graphics"))]
