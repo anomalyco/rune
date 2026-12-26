@@ -295,6 +295,9 @@ impl RuntimeCore {
                 } else {
                     n.static_scale
                 };
+                let [wf, hf] = crate::runtime::motion::tracks::size_frac(&self.scene, n);
+                let pw = p.rect.w * wf.unwrap_or(1.0);
+                let ph = p.rect.h * hf.unwrap_or(1.0);
                 if (p.transform.scale.x * static_k).abs() <= 1e-6
                     || (p.transform.scale.y * static_k).abs() <= 1e-6
                     || n.vis
@@ -306,13 +309,11 @@ impl RuntimeCore {
                         presented_rotate_x(&self.scene, n),
                         presented_rotate_y(&self.scene, n),
                         &n.vis,
+                        [pw, ph],
                     )
                 {
                     return true;
                 }
-                let [wf, hf] = crate::runtime::motion::tracks::size_frac(&self.scene, n);
-                let pw = p.rect.w * wf.unwrap_or(1.0);
-                let ph = p.rect.h * hf.unwrap_or(1.0);
                 if !p.mask.is_none() {
                     let mw = pw - p.mask.inset.0[0] - p.mask.inset.0[2];
                     let mh = ph - p.mask.inset.0[1] - p.mask.inset.0[3];

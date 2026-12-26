@@ -107,6 +107,7 @@ use perspective::resolve_perspective_turn;
 /// past `±90°` (`cos(rotate_y) <= 1e-6`) collapse to a singular perspective transform so they
 /// neither draw nor receive pointer hits.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn resolve_own_turn(
     rotate: f32,
     rotate_x: f32,
@@ -114,13 +115,14 @@ use perspective::resolve_perspective_turn;
     vis: &Visual,
     press_scale_xy: Option<[f32; 2]>,
     pivot: [f32; 2],
+    size_px: [f32; 2],
     px_per_pt: f32,
 ) -> Option<LayerTransform> {
     let angle = if rotate.is_finite() && rotate.abs() > 1e-6 { rotate } else { 0.0 };
     let rx = if rotate_x.is_finite() && rotate_x != 0.0 { rotate_x } else { 0.0 };
     let ry = if rotate_y.is_finite() && rotate_y != 0.0 { rotate_y } else { 0.0 };
     if rx != 0.0 || ry != 0.0 || vis.has_transform_3d() {
-        return resolve_perspective_turn(angle, rx, ry, vis, press_scale_xy, pivot, px_per_pt);
+        return resolve_perspective_turn(angle, rx, ry, vis, press_scale_xy, pivot, size_px, px_per_pt);
     }
     let affine = vis.layer_affine();
     if affine.is_none() && press_scale_xy.is_none() {
