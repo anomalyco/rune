@@ -102,13 +102,20 @@ impl MTLComputeCommandEncoder {
     }
 
     /// Dispatches a grid of threadgroups.
+    ///
+    /// # Safety
+    ///
+    /// A compute pipeline state and all bound resources must be valid for the
+    /// dispatch, `threadgroups_per_grid` and `threads_per_threadgroup` must have
+    /// non-zero dimensions within device and pipeline limits, and encoding must
+    /// still be active.
     #[inline]
-    pub fn dispatch_threadgroups(
+    pub unsafe fn dispatch_threadgroups(
         &self,
         threadgroups_per_grid: MTLSize,
         threads_per_threadgroup: MTLSize,
     ) {
-        // SAFETY: `self` is a valid `MTLComputeCommandEncoder`.
+        // SAFETY: `self` is valid; caller guarantees bound pipeline/resources, valid grid sizes, and active encoding.
         unsafe {
             let (): () = msg_send![
                 self.as_objc_ptr(),

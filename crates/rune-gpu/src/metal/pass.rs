@@ -170,6 +170,8 @@ pub(crate) struct MetalPass {
     graphics_clean: bool,
     /// Per-pass occlusion query tracker, allocated only when `occlusion_query_set` is set.
     occlusion: Option<Box<OcclusionTracker>>,
+    /// Render target `(width, height)` in pixels for scissor-rect validation.
+    extent: (u32, u32),
 }
 send_sync!(MetalPass);
 super::shader::debug_stub!(MetalPass);
@@ -184,9 +186,10 @@ pub(super) fn note_vertex_slot_clobber(metal_slot: usize, vertex_clobbered: &mut
 
 impl MetalPass {
     fn invalid(rec: Arc<Mutex<Rec>>) -> Self {
-        Self::new(rec, None, PassContext::default(), [None; MAX_COLOR_ATTACHMENTS], Keep::default(), PassBindings::new(), None)
+        Self::new(rec, None, PassContext::default(), [None; MAX_COLOR_ATTACHMENTS], Keep::default(), PassBindings::new(), None, (0, 0))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
         rec: Arc<Mutex<Rec>>,
         raw: Option<Obj<MTLRenderCommandEncoder>>,
@@ -195,12 +198,13 @@ impl MetalPass {
         keep: Keep,
         bindings: PassBindings,
         occlusion: Option<Box<OcclusionTracker>>,
+        extent: (u32, u32),
     ) -> Self {
         MetalPass {
             rec, raw, context, compact_xr, keep, pipeline: None, pipeline_invalid: false,
             raster: RasterState::default(), dynamic: DynamicState::default(), bindings,
             index: None, index_invalid: false, vertex: Default::default(), vertex_mask: 0, vertex_invalid: 0,
-            bind_state: PassBindState::default(), graphics_clean: false, occlusion,
+            bind_state: PassBindState::default(), graphics_clean: false, occlusion, extent,
         }
     }
 
@@ -683,19 +687,44 @@ impl MetalPass {
 
     pub(super) fn set_scissor_rect_raw(&mut self, x: u32, y: u32, width: u32, height: u32) {
         let Some(enc) = &self.raw else { return };
+        if let Err(msg) = crate::pass_check::validate_scissor_rect(x, y, width, height, self.extent) {
+            self.shared_arc().report(crate::types::ErrorFilter::Validation, msg);
+            return;
+        }
         if self.dynamic.set_scissor(x, y, width, height) {
-            enc.set_scissor_rect(MTLScissorRect { x: x as usize, y: y as usize, width: width as usize, height: height as usize });
+            // SAFETY: `validate_scissor_rect` verified `(x + width, y + height)` does not
+            // overflow and fits within `self.extent`, and `enc` is an active render encoder.
+            unsafe {
+                enc.set_scissor_rect(MTLScissorRect {
+                    x: x as usize,
+                    y: y as usize,
+                    width: width as usize,
+                    height: height as usize,
+                });
+            }
             self.graphics_clean = false;
         }
     }
 
     pub(super) fn set_viewport_raw(&mut self, x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32) {
         let Some(enc) = &self.raw else { return };
+        if let Err(msg) = crate::pass_check::validate_viewport(x, y, width, height, min_depth, max_depth) {
+            self.shared_arc().report(crate::types::ErrorFilter::Validation, msg);
+            return;
+        }
         if self.dynamic.set_viewport(x, y, width, height, min_depth, max_depth) {
-            enc.set_viewport(MTLViewport {
-                originX: f64::from(x), originY: f64::from(y), width: f64::from(width), height: f64::from(height),
-                znear: f64::from(min_depth), zfar: f64::from(max_depth),
-            });
+            // SAFETY: `validate_viewport` verified finite coordinates, positive `width`/`height`,
+            // and `0.0 <= min_depth <= max_depth <= 1.0`, and `enc` is an active render encoder.
+            unsafe {
+                enc.set_viewport(MTLViewport {
+                    originX: f64::from(x),
+                    originY: f64::from(y),
+                    width: f64::from(width),
+                    height: f64::from(height),
+                    znear: f64::from(min_depth),
+                    zfar: f64::from(max_depth),
+                });
+            }
             self.graphics_clean = false;
         }
     }

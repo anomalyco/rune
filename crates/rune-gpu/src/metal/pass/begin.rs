@@ -198,9 +198,21 @@ impl MetalPass {
         let mut color_formats = [None; MAX_COLOR_ATTACHMENTS];
         let mut compact_xr = [None; MAX_COLOR_ATTACHMENTS];
         let mut sample_count = None;
+        let mut pass_extent: Option<(u32, u32)> = None;
+        let mut note_extent = |tex: &rune_objc::metal::MTLTexture| {
+            let w = u32::try_from(tex.width()).unwrap_or(u32::MAX);
+            let h = u32::try_from(tex.height()).unwrap_or(u32::MAX);
+            pass_extent = Some(match pass_extent {
+                Some((pw, ph)) => (pw.min(w), ph.min(h)),
+                None => (w, h),
+            });
+        };
         for (i, attachment) in desc.color_attachments.iter().enumerate() {
             let Some(attachment) = attachment else { continue };
             let target = attachment.view.raw.clone();
+            if let Some(tex) = target.raw.as_deref() {
+                note_extent(tex);
+            }
             if i < MAX_COLOR_ATTACHMENTS {
                 color_formats[i] = Some(target.format);
                 compact_xr[i] = super::super::format::compact_format_of_mtl(target.mtl_format);
@@ -244,6 +256,9 @@ impl MetalPass {
         let (mut depth_read_only, mut stencil_read_only) = (false, false);
         if let Some(ds) = &desc.depth_stencil_attachment {
             let target = ds.view.raw.clone();
+            if let Some(tex) = target.raw.as_deref() {
+                note_extent(tex);
+            }
             ds_format = Some(target.format);
             sample_count.get_or_insert(target.sample_count.max(1));
             depth_read_only = !target.format.has_depth_aspect() || ds.depth_ops.is_none();
@@ -333,7 +348,16 @@ impl MetalPass {
             desc.label.unwrap_or("rune metal render pass"),
         )));
         let bindings = shared.pool.take_pass_bindings();
-        Self::new(rec, Some(raw), context, compact_xr, keep, bindings, occlusion)
+        Self::new(
+            rec,
+            Some(raw),
+            context,
+            compact_xr,
+            keep,
+            bindings,
+            occlusion,
+            pass_extent.unwrap_or((0, 0)),
+        )
     }
 }
 

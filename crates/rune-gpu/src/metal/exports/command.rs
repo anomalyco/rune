@@ -11,7 +11,6 @@ use core::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use rune_alloc::SmallBuf;
-use rune_objc::NSRange;
 use rune_objc::metal::MTLEvent;
 
 use crate::types::{
@@ -414,20 +413,7 @@ impl CommandEncoder {
     pub fn clear_buffer(&mut self, buffer: &Buffer, offset: BufferAddress, size: Option<BufferAddress>) {
         if !self.ensure_unlocked("clear_buffer") { return; }
         self.track_buffer(buffer);
-        let len = size.unwrap_or_else(|| buffer.size().saturating_sub(offset));
-        if len == 0 {
-            return;
-        }
-        let Some(raw) = buffer.raw.store.gpu_write() else {
-            return;
-        };
-        self.raw.with_rec(|rec| {
-            let Some(blit) = rec.blit("clear_buffer") else {
-                return;
-            };
-            blit.fill_buffer(&raw.raw, NSRange::new(offset as usize, len as usize), 0);
-            rec.keep([raw as _]);
-        });
+        self.raw.clear_buffer_direct(&buffer.raw, offset, size);
     }
 
     pub fn clear_texture(&mut self, texture: &Texture, range: &ImageSubresourceRange) {

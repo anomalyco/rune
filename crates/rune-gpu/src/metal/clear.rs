@@ -532,7 +532,10 @@ pub(super) fn encode_generate_mipmaps(
             return;
         }
         let Some(blit) = rec.blit("generate_mipmaps") else { return };
-        blit.generate_mipmaps_for_texture(raw);
+        // SAFETY: `validate_metal_blit` verified a color-renderable, filterable 2D texture,
+        // `tex.mips > 1` verified multiple mip levels, same-device ownership was checked above,
+        // and `blit` is an active encoder.
+        unsafe { blit.generate_mipmaps_for_texture(raw) };
         mark_range_initialized(rec, &tex, &(1..tex.mips), &(0..tex.layers));
         rec.drawable |= tex.drawable;
         if let Some(uses) = &tex.uses {
