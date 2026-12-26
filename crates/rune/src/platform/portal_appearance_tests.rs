@@ -510,24 +510,12 @@ fn portal_rune_keys_are_disabled_when_preferences_left_to_app() {
 }
 
 #[test]
-fn portal_reduced_transparency_follows_spec_and_overrides_fallback() {
+fn portal_reduced_transparency_follows_spec_and_defaults_false_when_unanswered() {
     let slot = AtomicU8::new(0);
-    assert!(!has_portal_reduced_transparency(slot.load(Ordering::Relaxed)));
     assert!(!resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
 
-    // Fallback applies while portal has not answered.
-    assert!(record_fallback_reduced_transparency(&slot, true));
-    assert!(!has_portal_reduced_transparency(slot.load(Ordering::Relaxed)));
-    assert!(resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
-    assert!(!record_fallback_reduced_transparency(&slot, true));
-
-    // Portal 0 (no preference) overrides fallback and becomes authoritative.
-    assert!(record_reduced_transparency(&slot, 0));
-    assert!(has_portal_reduced_transparency(slot.load(Ordering::Relaxed)));
-    assert!(!resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
-
-    // Late fallback cannot overwrite an authoritative portal answer.
-    assert!(!record_fallback_reduced_transparency(&slot, true));
+    // Portal 0 (no preference) keeps reduced transparency off without redraw.
+    assert!(!record_reduced_transparency(&slot, 0));
     assert!(!resolved_reduced_transparency(slot.load(Ordering::Relaxed)));
 
     // Portal 1 enables reduced transparency; repeat is a no-op; unknown disables.

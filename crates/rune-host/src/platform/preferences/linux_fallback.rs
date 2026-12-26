@@ -4,7 +4,7 @@ use super::clamp_double_click_ms;
 #[cfg(target_os = "linux")]
 use super::left_to_app;
 #[cfg(all(target_os = "linux", not(feature = "dbus")))]
-use super::{CACHED_DARK, CACHED_DOUBLE_CLICK, CACHED_INCREASED_CONTRAST, CACHED_REDUCED_MOTION, transparency};
+use super::{CACHED_DARK, CACHED_DOUBLE_CLICK, CACHED_INCREASED_CONTRAST, CACHED_REDUCED_MOTION};
 
 #[cfg(all(target_os = "linux", not(feature = "dbus")))]
 static FALLBACK_WINDOWS: std::sync::Mutex<Vec<std::sync::Weak<winit::window::Window>>> =
@@ -30,7 +30,6 @@ static FALLBACK_WINDOWS: std::sync::Mutex<Vec<std::sync::Weak<winit::window::Win
         || crate::platform::caret_blink::linux_fallback_late_changed()
         || crate::platform::scroll_bars::linux_fallback_late_changed()
         || crate::titlebar::linux::fallback_late_changed()
-        || transparency::linux_fallback_late_changed()
     {
         window.request_redraw();
     }
