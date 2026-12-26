@@ -98,6 +98,9 @@ pub type NSWorkspaceOpenCompletion =
     Block<dyn Fn(*mut NSRunningApplication, *mut NSError) + 'static>;
 
 /// Completion block passed to `NSSpellChecker::request_checking_of_string`.
+///
+/// AppKit passes `nil` for `orthography` whenever `NSTextCheckingType::Orthography`
+/// is not requested, and may pass `nil` for `results` on XPC failure or cancellation.
 #[cfg(feature = "foundation")]
 pub type NSSpellCheckerCompletion =
-    Block<dyn Fn(NSInteger, NonNull<NSArray>, NonNull<NSOrthography>, NSInteger) + 'static>;
+    Block<dyn Fn(NSInteger, *mut NSArray, *mut NSOrthography, NSInteger) + 'static>;

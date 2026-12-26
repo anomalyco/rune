@@ -414,3 +414,30 @@ fn app_kit_foundation_bridge() {
         assert_eq!(item.types().count(), 1);
     });
 }
+
+#[cfg(all(target_os = "macos", feature = "app-kit", feature = "foundation"))]
+#[test]
+fn spell_checker_completion_accepts_nullable_results_and_orthography() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use rune_objc::app_kit::NSSpellCheckerCompletion;
+    use rune_objc::foundation::{NSArray, NSOrthography};
+    use rune_objc::{NSInteger, RcBlock};
+
+    let saw_nulls = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&saw_nulls);
+    let completion = RcBlock::new(
+        move |_seq: NSInteger,
+              results: *mut NSArray,
+              orthography: *mut NSOrthography,
+              _word_count: NSInteger| {
+            if results.is_null() && orthography.is_null() {
+                flag.store(true, Ordering::Release);
+            }
+        },
+    );
+    let block: &NSSpellCheckerCompletion = &completion;
+    block.call((1, ptr::null_mut(), ptr::null_mut(), 0));
+    assert!(saw_nulls.load(Ordering::Acquire));
+}
