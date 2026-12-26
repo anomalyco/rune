@@ -48,6 +48,17 @@ fn with_no_errors<R>(device: &exports::Device, f: impl FnOnce() -> R) -> R {
     out
 }
 
+fn with_validation_error<R>(device: &exports::Device, context: &str, f: impl FnOnce() -> R) -> R {
+    let val = device.push_error_scope(ErrorFilter::Validation);
+    let internal = device.push_error_scope(ErrorFilter::Internal);
+    let out = f();
+    let int_err = rune_core::task::block_on(internal.pop());
+    let val_err = rune_core::task::block_on(val.pop());
+    assert!(int_err.is_none(), "{context}: unexpected Metal internal error: {int_err:?}");
+    assert!(val_err.is_some(), "{context}: expected Metal validation error");
+    out
+}
+
 fn make_tex_2d(
     device: &exports::Device,
     label: &str,
@@ -528,5 +539,84 @@ fn dropped_unsubmitted_encoder_and_buffer_keep_shared_resolve_target_uninit() {
             assert_eq!(r8.raw.raw.zero_count(), 1, "subsequent load after dropped resolve (finish={finish_before_drop}) must CPU-zero");
             assert_shared_r8_in_range(&device, &queue, &r8, 0..=0, &format!("unsubmitted shared finish={finish_before_drop}"));
         }
+    });
+}
+
+#[test]
+fn render_pass_validates_scissor_rect_and_viewport_bounds() {
+    let Some((device, queue)) = open_metal() else { return };
+    let tex = make_tex_2d(
+        &device,
+        "scissor_viewport_rt",
+        64,
+        64,
+        2,
+        1,
+        1,
+        TextureFormat::Rgba8Unorm,
+        TextureUsages::RENDER_ATTACHMENT,
+    );
+    let mip0 = tex.create_view(&TextureViewDescriptor {
+        base_mip_level: 0,
+        mip_level_count: Some(1),
+        ..Default::default()
+    });
+    let mip1 = tex.create_view(&TextureViewDescriptor {
+        base_mip_level: 1,
+        mip_level_count: Some(1),
+        ..Default::default()
+    });
+    assert_eq!(mip0.raw.raw.extent, (64, 64));
+    assert_eq!(mip1.raw.raw.extent, (32, 32));
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut rp = enc.begin_render_pass(&exports::RenderPassDescriptor {
+            label: Some("scissor_viewport_mip0"),
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &mip0,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        // (a) Out-of-bounds scissor (#12174 repro) emits Validation and must not pollute DynamicState.
+        with_validation_error(&device, "scissor 32+64 > 64", || rp.set_scissor_rect(32, 32, 64, 64));
+        with_validation_error(&device, "repeated invalid scissor", || rp.set_scissor_rect(32, 32, 64, 64));
+        // (b) Full-extent and zero-sized edge scissor rects succeed.
+        with_no_errors(&device, || rp.set_scissor_rect(0, 0, 64, 64));
+        with_no_errors(&device, || rp.set_scissor_rect(64, 64, 0, 0));
+        // (d) Invalid viewports emit Validation; negative-origin and zero-sized viewports succeed.
+        with_validation_error(&device, "viewport NaN x", || {
+            rp.set_viewport(f32::NAN, 0.0, 64.0, 64.0, 0.0, 1.0);
+        });
+        with_validation_error(&device, "viewport negative width", || {
+            rp.set_viewport(0.0, 0.0, -1.0, 64.0, 0.0, 1.0);
+        });
+        with_validation_error(&device, "viewport min_depth > max_depth", || {
+            rp.set_viewport(0.0, 0.0, 64.0, 64.0, 0.8, 0.2);
+        });
+        with_no_errors(&device, || rp.set_viewport(-12.0, -20.0, 128.0, 96.0, 0.0, 1.0));
+        with_no_errors(&device, || rp.set_viewport(0.0, 0.0, 0.0, 0.0, 0.0, 1.0));
+    }
+    {
+        // (c) Mip-1 pass uses 32x32 extent, not mip-0's 64x64.
+        let mut rp = enc.begin_render_pass(&exports::RenderPassDescriptor {
+            label: Some("scissor_viewport_mip1"),
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &mip1,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        with_no_errors(&device, || rp.set_scissor_rect(0, 0, 32, 32));
+        with_validation_error(&device, "mip1 scissor 33 > 32", || rp.set_scissor_rect(0, 0, 33, 32));
+    }
+    with_no_errors(&device, || {
+        queue.submit([enc.finish()]);
+        device.poll(PollType::wait_indefinitely()).expect("poll scissor_viewport pass");
     });
 }
