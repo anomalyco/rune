@@ -7,10 +7,11 @@ use std::borrow::Cow;
 mod scan;
 mod url;
 
-use scan::{find_closing_tag_delim, scan_tag_end, scan_tag_name_end};
 pub(super) use scan::{
-    find_closing_tag_end_ci, find_closing_tag_span_ci, find_tag_end, starts_with_tag_ci,
+    find_cdata_end, find_closing_tag_end_ci, find_closing_tag_span_ci, find_tag_end,
+    starts_with_cdata_ci, starts_with_tag_ci,
 };
+use scan::{find_closing_tag_delim, scan_tag_end, scan_tag_name_end};
 use url::{has_dangerous_css, is_dangerous_url, is_url_attr, sanitize_inline_style};
 
 const MAX_SANITIZE_PASSES: usize = 16;
@@ -58,12 +59,12 @@ pub fn strip_script_tags(html: &str) -> String {
 ///
 /// Strips active/embedded elements (`<script>`, `<style>`, `<meta>`, `<base>`, `<link>`,
 /// `<iframe>`, `<object>`, `<embed>`, `<applet>`, `<template>`, `<foreignobject>`, `<noscript>`,
-/// SVG animation/use/handler elements), HTML comments, all `on*=` event handler attributes,
-/// `srcdoc` / `formaction`, and `javascript:` / `vbscript:` / `data:` URLs (including
-/// entity-encoded / whitespace-obfuscated variants). Preserves harmless inline `style="..."`
-/// declarations (such as rich-text and syntax-highlighting colors) after filtering dangerous CSS
-/// primitives (`expression(`, `url(`, `@import`, `javascript:`, `vbscript:`, `-moz-binding`,
-/// `behavior:`).
+/// SVG animation/use/handler elements), HTML comments and XML CDATA sections, all `on*=` event
+/// handler attributes, `srcdoc` / `formaction`, and `javascript:` / `vbscript:` / `data:` URLs
+/// (including entity-encoded / whitespace-obfuscated variants). Preserves harmless inline
+/// `style="..."` declarations (such as rich-text and syntax-highlighting colors) after filtering
+/// dangerous CSS primitives (`expression(`, `url(`, `@import`, `javascript:`, `vbscript:`,
+/// `-moz-binding`, `behavior:`).
 pub fn sanitize_html_fragment(raw: &str) -> String {
     sanitize_fixed_point(raw, sanitize_pass)
 }
@@ -98,8 +99,9 @@ pub fn escape_style_text(css: &str) -> String {
     out
 }
 
-/// Rejects SVG stills that are invalid UTF-8 or contain DTDs/entities, active elements, `on*=`
-/// event handlers, or dangerous URL schemes (`javascript:`, `vbscript:`, `data:`).
+/// Rejects SVG stills that are invalid UTF-8 or contain DTDs/entities, XML CDATA sections,
+/// disallowed XML declarations/processing instructions, active elements, `on*=` event handlers,
+/// or dangerous URL schemes (`javascript:`, `vbscript:`, `data:`).
 pub fn validate_svg_still(bytes: &[u8]) -> Result<(), String> {
     let text = std::str::from_utf8(bytes)
         .map_err(|e| invalid(format_args!("SVG still must be valid UTF-8: {e}")))?;
@@ -139,11 +141,10 @@ pub fn validate_svg_still(bytes: &[u8]) -> Result<(), String> {
             continue;
         }
         if raw_bytes.get(i + 1) == Some(&b'!') {
-            let Some(end) = find_tag_end(raw_bytes, i + 1) else {
-                return Err("SVG still contains an unclosed XML declaration".to_owned());
-            };
-            i = end + 1;
-            continue;
+            if starts_with_cdata_ci(raw_bytes, i) {
+                return Err("SVG still must not contain XML CDATA sections".to_owned());
+            }
+            return Err("SVG still contains a disallowed XML declaration".to_owned());
         }
         let Some((closing, name_start, name_end)) = scan_tag_at(raw_bytes, i) else {
             i += 1;
@@ -236,6 +237,13 @@ fn sanitize_pass(html: &str) -> String {
             let next = html[i + 4..]
                 .find("-->")
                 .map_or(bytes.len(), |end| i + 4 + end + 3);
+            cursor = next;
+            i = next;
+            continue;
+        }
+        if starts_with_cdata_ci(bytes, i) {
+            out.push_str(&html[cursor..i]);
+            let next = find_cdata_end(html, i).unwrap_or(bytes.len());
             cursor = next;
             i = next;
             continue;

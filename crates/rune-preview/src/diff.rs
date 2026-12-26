@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use super::manifest::{MAX_SAMPLE_CHANGES, ViewportDiffStats};
 use super::sanitize::{
-    find_closing_tag_end_ci, find_closing_tag_span_ci, find_tag_end, sanitize_html_fragment,
-    starts_with_tag_ci,
+    find_cdata_end, find_closing_tag_end_ci, find_closing_tag_span_ci, find_tag_end,
+    sanitize_html_fragment, starts_with_cdata_ci, starts_with_tag_ci,
 };
 
 pub use super::sanitize::strip_script_tags;
@@ -40,6 +40,13 @@ pub fn count_html_elements(html: &str) -> usize {
         if html[i..].starts_with("<!--") {
             if let Some(end) = html[i + 4..].find("-->") {
                 i += 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        if starts_with_cdata_ci(bytes, i) {
+            if let Some(next) = find_cdata_end(html, i) {
+                i = next;
                 continue;
             }
             break;
@@ -121,6 +128,13 @@ pub fn extract_visible_text_tokens(html: &str) -> Vec<String> {
             if cleaned[i..].starts_with("<!--") {
                 if let Some(end) = cleaned[i + 4..].find("-->") {
                     i += 4 + end + 3;
+                    continue;
+                }
+                break;
+            }
+            if starts_with_cdata_ci(bytes, i) {
+                if let Some(next) = find_cdata_end(&cleaned, i) {
+                    i = next;
                     continue;
                 }
                 break;
