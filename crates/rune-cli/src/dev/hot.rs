@@ -222,6 +222,7 @@ fn classify_change_with_diff<V: AsRef<[u8]>>(
     // Decode and syntax-check every modified file first so a mid-save syntax error in one file
     // always reports WaitForSyntax rather than degrading crate-wide const checks on another file.
     let mut parsed_edits = Vec::with_capacity(diff.modified.len());
+    let mut depth_restart: Option<String> = None;
     for key in &diff.modified {
         let old_bytes: &[u8] = before.get(key).map_or(&[], AsRef::as_ref);
         let new_bytes: &[u8] = after.get(key).map_or(&[], AsRef::as_ref);
@@ -232,19 +233,26 @@ fn classify_change_with_diff<V: AsRef<[u8]>>(
                 reason: format!("non-UTF-8 edit in {key}"),
             });
         };
-        if let Err(err) = guard::contract(new_src) {
-            return Some(ChangeDecision::WaitForSyntax {
-                file: key.clone(),
-                error: err.to_string(),
-            });
+        let mut hit_depth = false;
+        for src in [new_src, old_src] {
+            if let Err(err) = guard::contract(src) {
+                if err.is_depth_limit() {
+                    depth_restart.get_or_insert_with(|| format!("{key} ({err})"));
+                    hit_depth = true;
+                } else {
+                    return Some(ChangeDecision::WaitForSyntax {
+                        file: key.clone(),
+                        error: err.to_string(),
+                    });
+                }
+            }
         }
-        if let Err(err) = guard::contract(old_src) {
-            return Some(ChangeDecision::WaitForSyntax {
-                file: key.clone(),
-                error: err.to_string(),
-            });
+        if !hit_depth {
+            parsed_edits.push((key, old_src, new_src));
         }
-        parsed_edits.push((key, old_src, new_src));
+    }
+    if let Some(reason) = depth_restart {
+        return Some(ChangeDecision::Restart { reason });
     }
 
     for (key, old_src, new_src) in &parsed_edits {

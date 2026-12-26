@@ -1,0 +1,1 @@
+- Cap delimiter nesting depth in `rune-cli`'s hot-patch guard lexer (`MAX_DELIM_DEPTH = 128`) and drop `Token::Group` trees iteratively so deeply nested `(`, `[`, or `{` inputs return a depth-limit `GuardError` (mapped conservatively to a restart in `check_edit` and `rune dev`) instead of overflowing the stack.

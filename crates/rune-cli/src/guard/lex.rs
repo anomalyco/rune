@@ -5,6 +5,12 @@ use std::fmt::Write as _;
 
 use super::GuardError;
 
+/// Maximum balanced delimiter nesting depth (`(`, `[`, `{`) accepted by the guard lexer.
+///
+/// Matches the 128-level nesting limit used across Rune's other parsers (`rune-wgsl`, `rune-toml`,
+/// `rune-markdown`) so downstream recursive `Token::Group` walkers stay well within thread stacks.
+pub(crate) const MAX_DELIM_DEPTH: usize = 128;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Delim {
     Paren,
@@ -40,6 +46,23 @@ impl Token {
 
     pub(crate) fn is_punct(&self, expected: char) -> bool {
         matches!(self, Self::Punct(ch, _) if *ch == expected)
+    }
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        let Self::Group(_, first) = self else {
+            return;
+        };
+        if first.is_empty() {
+            return;
+        }
+        let mut work = std::mem::take(first);
+        while let Some(mut tok) = work.pop() {
+            if let Self::Group(_, ref mut inner) = tok {
+                work.append(inner);
+            }
+        }
     }
 }
 
@@ -392,6 +415,11 @@ pub(crate) fn lex(src: &str) -> Result<Vec<Token>, GuardError> {
             '{' => Some(Delim::Brace),
             _ => None,
         } {
+            if stack.len() > MAX_DELIM_DEPTH {
+                return Err(GuardError::depth_limit(format!(
+                    "delimiter nesting exceeds maximum depth ({MAX_DELIM_DEPTH})"
+                )));
+            }
             stack.push((Some(delim), Vec::new()));
             pos += 1;
             continue;

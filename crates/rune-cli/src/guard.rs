@@ -17,17 +17,36 @@ use std::fmt;
 
 /// Error returned when a Rust source file fails lexical or structural parsing during guard checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GuardError(String);
+pub struct GuardError {
+    message: String,
+    depth_limit: bool,
+}
 
 impl GuardError {
     pub(crate) fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self {
+            message: message.into(),
+            depth_limit: false,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn depth_limit(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            depth_limit: true,
+        }
+    }
+
+    pub(crate) fn is_depth_limit(&self) -> bool {
+        self.depth_limit
     }
 }
 
 impl fmt::Display for GuardError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -73,7 +92,9 @@ fn check_edit_with_pinned(
     ) {
         (Ok(a), Ok(b)) if a == b => GuardOutcome::Compatible,
         (Ok(_), Ok(_)) => GuardOutcome::RestartNeeded,
-        (_, Err(e)) | (Err(e), _) => GuardOutcome::SyntaxError(e.to_string()),
+        (_, Err(e)) if !e.is_depth_limit() => GuardOutcome::SyntaxError(e.to_string()),
+        (Err(e), _) if !e.is_depth_limit() => GuardOutcome::SyntaxError(e.to_string()),
+        _ => GuardOutcome::RestartNeeded,
     }
 }
 
