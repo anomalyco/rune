@@ -204,6 +204,7 @@ pub(super) fn permission_from_setting_error(hr: HResult) -> Permission {
 
 pub(super) fn register(identity: &Identity) -> Result<(), String> {
     check_id(&identity.id)?;
+    let scheme = identity.scheme.as_deref().map(valid_scheme).transpose()?;
     let key = CURRENT_USER
         .create(&["Software\\Classes\\AppUserModelId\\", identity.id.as_str()].concat())
         .map_err(|e| format!("AppUserModelId key: {e}"))?;
@@ -213,7 +214,7 @@ pub(super) fn register(identity: &Identity) -> Result<(), String> {
         |value_name, value| key.set_string(value_name, value),
         |value_name, e| format!("{value_name}: {e}"),
     )?;
-    if let Some(scheme) = &identity.scheme {
+    if let Some(scheme) = scheme.as_deref() {
         register_scheme(scheme, name)?;
     }
     adopt(identity)
@@ -243,12 +244,9 @@ fn check_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `scheme` lowercased, when it's a URL scheme.
-fn valid_scheme(scheme: &str) -> Result<String, String> {
-    if !crate::protocol::is_valid_scheme(scheme) {
-        return Err(format!("not a URL scheme: {scheme:?}"));
-    }
-    Ok(scheme.to_ascii_lowercase())
+/// `scheme` lowercased, when it's a valid custom activation URL scheme.
+pub(super) fn valid_scheme(scheme: &str) -> Result<String, String> {
+    crate::protocol::valid_activation_scheme(scheme)
 }
 
 /// Points `scheme` at this executable for the user: what the shell runs when a toast's link opens.

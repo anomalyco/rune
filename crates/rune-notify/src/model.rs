@@ -285,6 +285,11 @@ impl Identity {
     /// the links it receives (`rune::App::on_open_url`) to `click_from_url`. With
     /// `rune::single_instance`, a click while the app runs reaches the running process the same
     /// way. Without a scheme a click reaches only the process that posted the toast, while it runs.
+    ///
+    /// Standard schemes (`about`, `blob`, `data`, `file`, `ftp`, `http`, `https`, `javascript`,
+    /// `mailto`, `vbscript`, `ws`, `wss`) are rejected by [`register`](crate::register) and
+    /// [`adopt`](crate::adopt) as well as
+    /// [`click_from_url_with_scheme`](crate::click_from_url_with_scheme).
     pub fn activation(mut self, scheme: impl Into<String>) -> Self {
         self.scheme = Some(scheme.into());
         self
