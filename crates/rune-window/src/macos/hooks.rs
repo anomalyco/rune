@@ -283,6 +283,22 @@ pub(crate) fn detach_panel_for_source(source: &NSWindow) {
     }
 }
 
+/// Delivers a synthetic `effectiveAppearance` KVO change dictionary to `window`'s
+/// [`RuneWindowDelegate`] appearance observer.
+pub(crate) fn deliver_appearance_kvo_change(
+    window: &NSWindow,
+    change: &rune_objc::foundation::NSDictionary,
+) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    if let Some(delegate) = window.delegate()
+        && let Some(delegate) = RuneWindowDelegate::downcast_ref(&delegate)
+    {
+        delegate.deliver_appearance_change(change);
+    }
+}
+
 // --- Direct IME commit rules (non-marked `insertText:` inside `keyDown:`) ---
 
 /// IOKit device-dependent Option key masks (`NX_DEVICELALTKEYMASK`, `NX_DEVICERALTKEYMASK`).
@@ -632,8 +648,9 @@ impl super::view::RuneView {
             return;
         }
 
+        let Some(scale) = self.scale_factor() else { return };
         let position = crate::dpi::LogicalPosition::new(view_point.x, view_point.y)
-            .to_physical::<f64>(self.scale_factor());
+            .to_physical::<f64>(scale);
         if dedup
             && !super::gestures::should_emit_synthetic_mouse_motion(
                 self.view_state().last_mouse_location.get(),

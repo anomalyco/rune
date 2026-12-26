@@ -360,6 +360,8 @@ pub(crate) struct MacOsWindow {
 impl Drop for MacOsWindow {
     fn drop(&mut self) {
         self.window.get_on_main(|window| autoreleasepool(|| window.close()));
+        // Backstop for windows whose delegate never received `windowWillClose:`.
+        self.delegate.get_on_main(|delegate| autoreleasepool(|| delegate.stop_observing_appearance()));
     }
 }
 

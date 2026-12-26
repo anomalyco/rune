@@ -160,7 +160,7 @@ fn key_rune_window_id(app: &NSApplication) -> Option<WindowId> {
     let key_window = app.key_window()?;
     let content_view = key_window.content_view()?;
     let rune_view = RuneView::downcast_ref(content_view.as_any_object())?;
-    Some(rune_view.window().id())
+    Some(rune_view.window()?.id())
 }
 
 pub(super) fn is_blocked(app: &NSApplication) -> bool {
