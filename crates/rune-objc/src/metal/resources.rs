@@ -210,6 +210,9 @@ impl MTLTexture {
         levels: NSRange,
         slices: NSRange,
     ) -> Option<Retained<MTLTexture>> {
+        if pixel_format == MTLPixelFormat::Invalid {
+            return None;
+        }
         // SAFETY: Caller guarantees view compatibility and ranges; returns `+1` or null.
         let raw: *mut MTLTexture = unsafe {
             msg_send![
@@ -233,6 +236,13 @@ impl MTLTextureDescriptor {
         unsafe {
             let (): () = msg_send![self.as_objc_ptr(), setTextureType: texture_type];
         }
+    }
+
+    /// Returns `pixelFormat`.
+    #[inline]
+    pub fn pixel_format(&self) -> MTLPixelFormat {
+        // SAFETY: `self` is a valid `MTLTextureDescriptor`.
+        unsafe { msg_send![self.as_objc_ptr(), pixelFormat] }
     }
 
     /// Sets `pixelFormat`.

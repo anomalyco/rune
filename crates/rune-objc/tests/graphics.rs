@@ -266,6 +266,23 @@ fn metal_abi_and_descriptors() {
 
     let tex = MTLTextureDescriptor::new();
     tex.set_pixel_format(MTLPixelFormat::RGBA8Unorm);
+    assert_eq!(tex.pixel_format(), MTLPixelFormat::RGBA8Unorm);
+    tex.set_pixel_format(MTLPixelFormat::Invalid);
+    assert_eq!(tex.pixel_format(), MTLPixelFormat::Invalid);
+
+    // Compile-time safety contract checks for buffer/texture device constructors.
+    let _: fn(
+        &MTLDevice,
+        NSUInteger,
+        MTLResourceOptions,
+    ) -> Option<rune_objc::Retained<rune_objc::metal::MTLBuffer>> =
+        MTLDevice::new_buffer_with_length;
+    let _: unsafe fn(
+        &MTLDevice,
+        &MTLTextureDescriptor,
+    ) -> Option<rune_objc::Retained<rune_objc::metal::MTLTexture>> =
+        MTLDevice::new_texture_with_descriptor;
+
     let _rp = MTLRenderPassDescriptor::new();
     let _pipe = MTLRenderPipelineDescriptor::new();
     let ds = MTLDepthStencilDescriptor::new();
@@ -285,4 +302,65 @@ fn metal_device_enumeration() {
         assert!(!dev.name().to_string_utf8().is_empty());
         assert!(all.len() >= 1);
     }
+}
+
+#[cfg(all(feature = "metal", feature = "core-graphics"))]
+#[test]
+#[deny(unused_unsafe)]
+fn metal_device_rejects_invalid_buffer_and_texture_inputs() {
+    use rune_objc::metal::{
+        MTLPixelFormat, MTLResourceOptions, MTLResourceStorageModeShift, MTLTextureDescriptor,
+        create_system_default_device,
+    };
+
+    let Some(dev) = create_system_default_device() else {
+        return;
+    };
+
+    assert!(
+        dev.new_buffer_with_length(64, MTLResourceOptions::StorageModeMemoryless)
+            .is_none()
+    );
+    assert!(
+        dev.new_buffer_with_length(
+            64,
+            MTLResourceOptions::StorageModeMemoryless
+                | MTLResourceOptions::CPUCacheModeWriteCombined,
+        )
+        .is_none()
+    );
+    assert!(
+        dev.new_buffer_with_length(
+            64,
+            MTLResourceOptions::from_bits_retain(4 << MTLResourceStorageModeShift),
+        )
+        .is_none()
+    );
+    assert!(
+        dev.new_buffer_with_length(0, MTLResourceOptions::StorageModeShared)
+            .is_none()
+    );
+    assert!(
+        dev.new_buffer_with_length(64, MTLResourceOptions::StorageModeShared)
+            .is_some()
+    );
+    #[cfg(any(target_os = "macos", target_abi = "macabi"))]
+    assert!(
+        dev.new_buffer_with_length(64, MTLResourceOptions::StorageModeManaged)
+            .is_some()
+    );
+    #[cfg(not(any(target_os = "macos", target_abi = "macabi")))]
+    assert!(
+        dev.new_buffer_with_length(64, MTLResourceOptions::StorageModeManaged)
+            .is_none()
+    );
+
+    let td = MTLTextureDescriptor::new();
+    td.set_pixel_format(MTLPixelFormat::Invalid);
+    // SAFETY: `new_texture_with_descriptor` rejects `MTLPixelFormat::Invalid` before calling Metal.
+    assert!(unsafe { dev.new_texture_with_descriptor(&td) }.is_none());
+
+    td.set_pixel_format(MTLPixelFormat::RGBA8Unorm);
+    // SAFETY: Default 1x1 RGBA8Unorm 2D texture descriptor is valid on every Metal device.
+    assert!(unsafe { dev.new_texture_with_descriptor(&td) }.is_some());
 }
