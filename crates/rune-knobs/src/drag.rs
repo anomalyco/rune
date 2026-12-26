@@ -232,14 +232,15 @@ pub(crate) fn clamp_panel_offset(offset: [f32; 2], layer: (f32, f32), panel: (f3
         return [dx, dy];
     }
     let default_x = lw - MARGIN - pw;
-    let x = if lw >= pw + 2.0 * MARGIN {
+    let x = if default_x >= MARGIN {
         (default_x + dx).clamp(MARGIN, default_x)
     } else {
         (lw - pw).max(0.0) * 0.5
     };
     let default_y = MARGIN;
-    let y = if lh >= ph + 2.0 * MARGIN {
-        (default_y + dy).clamp(MARGIN, lh - MARGIN - ph)
+    let max_y = lh - MARGIN - ph;
+    let y = if max_y >= MARGIN {
+        (default_y + dy).clamp(MARGIN, max_y)
     } else {
         (lh - HEADER_STRIP_H).clamp(0.0, MARGIN)
     };
