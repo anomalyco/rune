@@ -4,6 +4,7 @@
 
 pub(crate) mod a11y;
 pub(crate) mod app;
+pub(crate) mod appearance_observer;
 pub(crate) mod cursor;
 pub(crate) mod event_loop;
 pub(crate) mod fullscreen;

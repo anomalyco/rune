@@ -717,6 +717,20 @@ pub fn handle_macos_ctrl_key_down(
         false
     }
 }
+/// Delivers a synthetic `effectiveAppearance` KVO change dictionary to `window`'s
+/// `RuneWindowDelegate` appearance observer.
+#[doc(hidden)]
+#[cfg(target_os = "macos")]
+pub fn deliver_appearance_kvo_change(
+    window: &rune_objc::app_kit::NSWindow,
+    change: &rune_objc::foundation::NSDictionary,
+) {
+    #[cfg(feature = "macos")]
+    crate::macos::hooks::deliver_appearance_kvo_change(window, change);
+    #[cfg(not(feature = "macos"))]
+    let _ = (window, change);
+}
+
 #[doc(hidden)]
 pub use super::macos_quit_key::{
     QuitKeyAction, QuitKeyInput, QuitKeyTracker, is_command_only, is_quit_key_chars,

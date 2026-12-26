@@ -310,8 +310,10 @@ impl RuneView {
         let win_rect = self.convert_rect_to_view(rect, None);
         if let Some(host) = NSView::window(self) {
             host.convert_rect_to_screen(win_rect)
+        } else if let Some(window) = self.window() {
+            window.convert_rect_to_screen(win_rect)
         } else {
-            self.window().convert_rect_to_screen(win_rect)
+            NSRect::default()
         }
     }
 
