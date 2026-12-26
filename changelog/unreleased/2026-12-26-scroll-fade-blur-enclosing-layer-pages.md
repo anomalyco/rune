@@ -1,0 +1,1 @@
+- Renderer / layers: descend into `Disposition::ScrollFadeBlur` children in `Layers::record_pages` so enclosing `Disposition::Render` targets bind image, secondary glyph atlas, and `InlineCutout` image pages drawn into the unblurred interior and exempt sticky ranges instead of falling back to the transparent stand-in texture (#12202).
