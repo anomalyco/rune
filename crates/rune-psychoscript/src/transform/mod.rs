@@ -136,15 +136,67 @@ pub(crate) fn transform_module<'a>(
 }
 
 fn pick_fresh_ident(source: &str, base: &str) -> String {
+    debug_assert!(!base.is_empty());
     let unescaped = source.contains("\\u").then(|| unescape_js_unicode(source));
-    let mut p = base.to_owned();
-    let mut n = 0usize;
-    while source.contains(&p) || unescaped.as_deref().is_some_and(|u| u.contains(&p)) {
-        p.clear();
-        write!(p, "{base}{n}_").ok();
-        n += 1;
+    let step = (1..base.len())
+        .find(|&k| base.as_bytes()[k..] == base.as_bytes()[..base.len() - k])
+        .unwrap_or(base.len());
+    let mut base_seen = false;
+    let mut suffixes = Vec::new();
+    let mut scan = |haystack: &str| {
+        let mut rest = haystack;
+        while let Some(pos) = rest.find(base) {
+            base_seen = true;
+            if let Some(n) = parse_fresh_suffix(&rest[pos + base.len()..]) {
+                suffixes.push(n);
+            }
+            rest = &rest[pos + step..];
+        }
+    };
+    scan(source);
+    if let Some(u) = unescaped.as_deref() {
+        scan(u);
     }
-    p
+    if !base_seen {
+        return base.to_owned();
+    }
+    // Pigeonhole principle: with `suffixes.len()` observed `{base}{n}_` tokens, at least one
+    // non-negative integer in `0..=suffixes.len()` is guaranteed absent from both scans.
+    let limit = suffixes.len();
+    let mut used = vec![false; limit + 1];
+    for n in suffixes {
+        if n <= limit {
+            used[n] = true;
+        }
+    }
+    let n = used
+        .iter()
+        .position(|&seen| !seen)
+        .expect("pigeonhole guarantees an unused suffix in 0..=limit");
+    format!("{base}{n}_")
+}
+
+/// Parses a canonical decimal `n` immediately followed by `'_'` (matching `{base}{n}_`).
+fn parse_fresh_suffix(after: &str) -> Option<usize> {
+    let bytes = after.as_bytes();
+    let &first = bytes.first()?;
+    if first == b'0' {
+        return (bytes.get(1) == Some(&b'_')).then_some(0);
+    }
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    let mut n = usize::from(first - b'0');
+    for &b in &bytes[1..] {
+        if b == b'_' {
+            return Some(n);
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
+    }
+    None
 }
 
 /// Decodes valid JS `\uXXXX` and `\u{X...}` Unicode escapes into a scratch copy so identifier

@@ -21,12 +21,25 @@ use super::text::{
     apply_edits_into, is_ident_continue, is_ident_start, str_lit, write_js_string_literal,
 };
 
+/// Sentinel `KeySpan::rank` value marking a duplicate attribute key in the active element.
+const DUP_KEY_RANK: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct KeySpan {
+    off: usize,
+    len: usize,
+    /// Dense lexicographical rank among unique keys, or [`DUP_KEY_RANK`] when duplicated.
+    rank: u32,
+}
+
 #[derive(Default)]
 pub(super) struct JsxAttrScratch {
     /// Pooled attribute keys and formatted static values for the active `split_static_attrs` call.
     buf: String,
-    /// `(off, len)` spans in `buf` for each attribute key in the active element.
-    keys: Vec<(usize, usize)>,
+    /// Key spans in `buf` plus duplicate/sort rank for each attribute in the active element.
+    keys: Vec<KeySpan>,
+    /// Pooled index permutation sorted by key slice to detect duplicates and rank keys in O(A log A).
+    key_order: Vec<usize>,
     /// `(key_idx, val_off, val_len)` spans in `buf` for hoisted static attributes.
     entries: Vec<(usize, usize, usize)>,
     /// Reused buffer holding the formatted `{ ... }` hoisted template object.
@@ -433,7 +446,34 @@ fn split_static_attrs(
         if &scratch.buf[off..off + len] == "__proto__" {
             return None;
         }
-        scratch.keys.push((off, len));
+        scratch.keys.push(KeySpan { off, len, rank: 0 });
+    }
+    if scratch.keys.len() > 1 {
+        scratch.key_order.clear();
+        scratch.key_order.extend(0..scratch.keys.len());
+        let buf = scratch.buf.as_str();
+        let keys = scratch.keys.as_slice();
+        scratch.key_order.sort_unstable_by(|&a, &b| {
+            let ka = keys[a];
+            let kb = keys[b];
+            buf[ka.off..ka.off + ka.len].cmp(&buf[kb.off..kb.off + kb.len])
+        });
+        let first = scratch.key_order[0];
+        scratch.keys[first].rank = 0;
+        for pos in 1..scratch.key_order.len() {
+            let prev = scratch.key_order[pos - 1];
+            let cur = scratch.key_order[pos];
+            let kp = scratch.keys[prev];
+            let kc = scratch.keys[cur];
+            if scratch.buf[kp.off..kp.off + kp.len] == scratch.buf[kc.off..kc.off + kc.len] {
+                scratch.keys[prev].rank = DUP_KEY_RANK;
+                scratch.keys[cur].rank = DUP_KEY_RANK;
+            } else {
+                debug_assert!(pos < DUP_KEY_RANK as usize);
+                scratch.keys[cur].rank =
+                    u32::try_from(pos).expect("JSX attribute count exceeds u32::MAX");
+            }
+        }
     }
     let mut dynamic_aliases = 0u16;
     for (i, item) in attrs.iter().enumerate() {
@@ -441,14 +481,10 @@ fn split_static_attrs(
             scratch.dynamic.truncate(dyn_start);
             return None;
         };
-        let (k_off, k_len) = scratch.keys[i];
-        let key = &scratch.buf[k_off..k_off + k_len];
+        let key_span = scratch.keys[i];
+        let key = &scratch.buf[key_span.off..key_span.off + key_span.len];
         let mask = alias_mask(key);
-        let duplicated = scratch
-            .keys
-            .iter()
-            .enumerate()
-            .any(|(j, &(o, l))| j != i && &scratch.buf[o..o + l] == key);
+        let duplicated = key_span.rank == DUP_KEY_RANK;
         if !duplicated && mask & dynamic_aliases == 0 {
             let v_off = scratch.buf.len();
             if write_static_attr_value(attr.value.as_ref(), &mut scratch.buf) {
@@ -468,8 +504,8 @@ fn split_static_attrs(
     let mut seen_aliases = 0u16;
     let mut alias_overlap = false;
     for &(k_idx, _, _) in &scratch.entries {
-        let (k_off, k_len) = scratch.keys[k_idx];
-        let mask = alias_mask(&scratch.buf[k_off..k_off + k_len]);
+        let key_span = scratch.keys[k_idx];
+        let mask = alias_mask(&scratch.buf[key_span.off..key_span.off + key_span.len]);
         if seen_aliases & mask != 0 {
             alias_overlap = true;
             break;
@@ -477,13 +513,10 @@ fn split_static_attrs(
         seen_aliases |= mask;
     }
     if !alias_overlap {
-        let buf = scratch.buf.as_str();
         let keys = scratch.keys.as_slice();
-        scratch.entries.sort_unstable_by(|a, b| {
-            let (ao, al) = keys[a.0];
-            let (bo, bl) = keys[b.0];
-            buf[ao..ao + al].cmp(&buf[bo..bo + bl])
-        });
+        scratch
+            .entries
+            .sort_unstable_by_key(|&(k_idx, _, _)| keys[k_idx].rank);
     }
     scratch.template.clear();
     scratch.template.push_str("{ ");
@@ -491,8 +524,11 @@ fn split_static_attrs(
         if i > 0 {
             scratch.template.push_str(", ");
         }
-        let (k_off, k_len) = scratch.keys[k_idx];
-        emit_key_str(&scratch.buf[k_off..k_off + k_len], &mut scratch.template);
+        let key_span = scratch.keys[k_idx];
+        emit_key_str(
+            &scratch.buf[key_span.off..key_span.off + key_span.len],
+            &mut scratch.template,
+        );
         scratch.template.push_str(": ");
         scratch
             .template
