@@ -170,3 +170,44 @@ fn deco_line_cov_renders_dotted_dashed_and_wavy_in_one_quad() {
     // Degenerate zero thickness draws nothing.
     assert_eq!(deco_line_cov([3.0, 3.0], [24.0, 6.0], 0.0, uv_wave), 0.0);
 }
+
+#[test]
+fn shadow_and_sd_slanted_guard_non_positive_and_non_finite_inputs() {
+    // Non-positive or non-finite half-extents / sigma return 0.0 instead of panicking in clamp.
+    assert_eq!(shadow([0.0, 0.0], [5.0, -1.0], 10.0, [0.0; 4]), 0.0);
+    assert_eq!(shadow([0.0, 0.0], [-5.0, 1.0], 10.0, [0.0; 4]), 0.0);
+    assert_eq!(shadow([0.0, 0.0], [5.0, 0.0], 2.0, [0.0; 4]), 0.0);
+    assert_eq!(shadow([0.0, 0.0], [0.0, 5.0], 2.0, [0.0; 4]), 0.0);
+    assert_eq!(shadow([0.0, 0.0], [5.0, 5.0], 0.0, [0.0; 4]), 0.0);
+    assert_eq!(shadow([0.0, 0.0], [5.0, 5.0], -2.0, [0.0; 4]), 0.0);
+    assert_eq!(shadow([0.0, 0.0], [5.0, f32::NAN], 2.0, [0.0; 4]), 0.0);
+    assert_eq!(shadow([0.0, 0.0], [5.0, 5.0], f32::NAN, [0.0; 4]), 0.0);
+    assert_eq!(shadow([0.0, f32::MAX], [5.0, f32::MAX], 2.0, [0.0; 4]), 0.0);
+    assert!(shadow([0.0, 0.0], [10.0, 10.0], 2.0, [0.0; 4]) > 0.9);
+
+    // Non-positive or non-finite half-extents / max_t fall back to upright sd instead of panicking.
+    for (h, slant) in [
+        ([-2.0, 5.0], 0.5),
+        ([0.0, 5.0], 0.5),
+        ([f32::NAN, 5.0], 0.5),
+        ([5.0, f32::NAN], 0.5),
+        ([f32::INFINITY, 5.0], 0.5),
+        ([f32::MAX, 1e-38], 0.5),
+    ] {
+        let got = sd_slanted([0.0, 0.0], h, [0.0; 4], slant);
+        let expected = sd([0.0, 0.0], h, [0.0; 4]);
+        assert!(
+            got == expected || (got.is_nan() && expected.is_nan()),
+            "h={h:?} slant={slant}: {got} vs {expected}"
+        );
+    }
+    // Valid slanted box keeps its negative interior distance and clamps steep slant to max_t.
+    assert!(sd_slanted([0.0, 0.0], [10.0, 5.0], [0.0; 4], 0.5) < 0.0);
+    assert_eq!(
+        sd_slanted([0.0, 0.0], [4.0, 4.0], [0.0; 4], 10.0),
+        sd_slanted([0.0, 0.0], [4.0, 4.0], [0.0; 4], 1.0)
+    );
+
+    // Overflowing segment length returns 0.0 instead of NaN / clamp panic.
+    assert_eq!(segment([0.0, 0.0], [-f32::MAX, 0.0], [f32::MAX, 0.0], 1.0, true), 0.0);
+}
