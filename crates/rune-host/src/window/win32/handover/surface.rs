@@ -19,8 +19,9 @@ use super::*;
     /// how many differ from the CPU's.
     /// `since`: when the GPU came; `nudged`: when a frame was last asked for, while none has been
     /// drawn by both (`Host::watch_handover`); `done`'s instant: when that frame was submitted.
-    /// `paused`: input came while handing over, so the CPU draws it and the hand-over waits for a
-    /// frame at rest (the visual is uncommitted: DWM goes on showing the CPU's frames).
+    /// `paused`: input or async font fallbacks interrupted an in-flight submission; the CPU draws
+    /// the pending work and then the GPU retries the updated frame (the visual stays uncommitted
+    /// until then so DWM keeps showing the CPU's frames).
     HandingOver { cpu: Cpu, handover: Handover, done: Option<(Arc<AtomicBool>, Instant)>, readback: Option<Readback>, since: Instant, nudged: Option<Instant>, tries: u8, paused: bool },
     /// The GPU draws through the committed visual, which lives as long as the window's surface.
     Handed { handover: Handover },

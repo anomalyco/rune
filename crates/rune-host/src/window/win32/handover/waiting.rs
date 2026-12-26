@@ -7,7 +7,7 @@ use crate::time::Instant;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum WaitingTurn { Fail, Resume, Nudge, Wait }
 
-/// `Host::watch_handover` for a hand-over waiting since `since` (paused: since its last input).
+/// `Host::watch_handover` for a hand-over waiting since `since` (paused: since its interruption).
 /// A paused one never fails: the CPU draws the input, and the GPU isn't late for a frame it
 /// wasn't let draw.
 #[doc(hidden)] pub fn waiting_turn(now: Instant, since: Instant, nudged: Option<Instant>, paused: bool, input_pending: bool) -> WaitingTurn {
@@ -19,21 +19,23 @@ use crate::time::Instant;
     if now < nudged.unwrap_or(since) + NUDGE_EVERY { WaitingTurn::Wait } else { WaitingTurn::Nudge }
 }
 
-/// Whether `Win32CpuFrame::gate` should pause an active DirectComposition hand-over and let the
-/// CPU draw immediately instead of blitting the previous frame.
+/// Whether `Win32CpuFrame::gate` (or `Host::run_immediate_dispatch`) should interrupt an active
+/// DirectComposition hand-over and let the CPU draw immediately instead of waiting behind an
+/// in-flight GPU submission.
 ///
-/// Pending input always pauses hand-over so typing and scrolling never wait on the GPU. Arrived
-/// async font fallbacks pause hand-over whenever an earlier GPU hand-over frame is already in
-/// flight (`done_in_flight`), so freshly arrived glyphs are not held behind a stale placeholder
-/// frame until that GPU submission completes. When no GPU frame is in flight yet, the CPU frame
-/// drains the arrived fallbacks and the GPU draws the same updated frame right away.
+/// Pending input and arrived or undrawn async font fallbacks only pause hand-over when a GPU
+/// hand-over frame is already in flight (`done_in_flight`), so input and freshly arrived glyphs
+/// never wait behind a stale submission. When no GPU frame is in flight yet, the CPU step drains
+/// the pending work and the GPU draws that same updated frame right away, preventing continuous
+/// input from starving hand-over indefinitely.
 #[doc(hidden)] pub const fn should_pause_handover(
     input_pending: bool,
     async_fallbacks_ready: bool,
     font_redraw_pending: bool,
     done_in_flight: bool,
 ) -> bool {
-    input_pending || (done_in_flight && (async_fallbacks_ready || font_redraw_pending))
+    done_in_flight
+        && handover_work_pending(input_pending, async_fallbacks_ready, font_redraw_pending)
 }
 
 /// Whether pending input or an undrawn async font fallback keeps hand-over paused.
@@ -66,14 +68,18 @@ use crate::time::Instant;
     }
 }
 
-/// Whether `Win32CpuFrame::after_submit` may unpause a hand-over paused for input or fonts.
+/// Whether `Win32CpuFrame::after_submit` may unpause a hand-over paused for interrupted input or
+/// font work.
+///
+/// Ongoing animations (such as smooth scrolling) do not keep hand-over paused: once pending input
+/// and font updates have been drawn by the CPU, the GPU mirrors that exact same coherent frame
+/// before committing the visual.
 #[doc(hidden)] pub const fn should_unpause_handover(
-    animating: bool,
     input_pending: bool,
     async_fallbacks_ready: bool,
     font_redraw_pending: bool,
 ) -> bool {
-    !animating && !handover_work_pending(input_pending, async_fallbacks_ready, font_redraw_pending)
+    !handover_work_pending(input_pending, async_fallbacks_ready, font_redraw_pending)
 }
 
 #[cfg(test)]
@@ -81,19 +87,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn handover_pauses_for_input_or_in_flight_async_fallbacks() {
-        for (input, ready, pending, done, expected) in [
-            (false, false, false, false, false),
-            (false, false, false, true, false),
-            (false, true, false, false, false),
-            (false, true, false, true, true),
-            (false, false, true, false, false),
-            (false, false, true, true, true),
-            (true, false, false, false, true),
-            (true, false, false, true, true),
-        ] {
-            assert_eq!(should_pause_handover(input, ready, pending, done), expected);
+    fn handover_pauses_only_when_work_interrupts_in_flight_submission() {
+        for input in [false, true] {
+            for ready in [false, true] {
+                for pending in [false, true] {
+                    for done in [false, true] {
+                        let expected = done && (input || ready || pending);
+                        assert_eq!(
+                            should_pause_handover(input, ready, pending, done),
+                            expected,
+                            "input={input} ready={ready} pending={pending} done={done}",
+                        );
+                    }
+                }
+            }
         }
+    }
+
+    #[test]
+    fn continuous_input_and_animation_do_not_starve_handover() {
+        let mut paused = false;
+        let mut done_in_flight = false;
+
+        // 1. No GPU frame in flight yet: incoming input must not pause handover before the CPU
+        // step drains it, so the GPU draws that same updated frame on this turn.
+        if should_pause_handover(true, false, false, done_in_flight) {
+            paused = true;
+            done_in_flight = false;
+        }
+        assert!(!paused, "input with no in-flight GPU frame must not pause handover");
+        assert!(!done_in_flight);
+        // CPU drains input and submits; GPU mirrors the frame even while scroll animation runs.
+        if should_unpause_handover(false, false, false) {
+            paused = false;
+        }
+        assert!(!paused);
+        done_in_flight = true;
+
+        // 2. Next input arrives while that GPU frame is still in flight (also matching immediate
+        // keyboard/pointer dispatch): handover pauses and discards the stale in-flight frame so
+        // the CPU draws immediately without blocking.
+        assert!(should_pause_handover(true, false, false, done_in_flight));
+        paused = true;
+        done_in_flight = false;
+        assert!(paused && !done_in_flight);
+
+        // 3. Once the CPU frame has drained the input (even with ongoing animation), after_submit
+        // unpauses BEFORE gpu_draws_same_frame so the GPU immediately retries the coherent frame.
+        if should_unpause_handover(false, false, false) {
+            paused = false;
+        }
+        assert!(!paused);
+
+        // 4. If more input or font work is still pending after the step, handover stays paused.
+        assert!(!should_unpause_handover(true, false, false));
+        assert!(!should_unpause_handover(false, true, false));
+        assert!(!should_unpause_handover(false, false, true));
     }
 
     #[test]
@@ -106,7 +155,7 @@ mod tests {
         ready = false;
         clear_font_redraw_after_step(&mut pending, false);
         assert!(!pending && !done);
-        assert!(should_unpause_handover(false, false, ready, pending));
+        assert!(should_unpause_handover(false, ready, pending));
 
         // Order B: turn.rs drains first (clearing ready), then gate runs with done still in flight.
         let (mut ready, mut pending, mut done) = (true, false, true);
@@ -119,14 +168,14 @@ mod tests {
         // Loop-only step must NOT clear pending; full step does.
         clear_font_redraw_after_step(&mut pending, true);
         assert!(pending && handover_work_pending(false, ready, pending));
-        assert!(!should_unpause_handover(false, false, ready, pending));
+        assert!(!should_unpause_handover(false, ready, pending));
         clear_font_redraw_after_step(&mut pending, false);
         assert!(!pending && !done);
-        assert!(should_unpause_handover(false, false, ready, pending));
+        assert!(should_unpause_handover(false, ready, pending));
 
         // Order C: a second fallback arriving mid-frame keeps handover paused.
         ready = true;
-        assert!(!should_unpause_handover(false, false, ready, pending));
+        assert!(!should_unpause_handover(false, ready, pending));
         assert!(handover_work_pending(false, ready, pending));
 
         // Empty drain or non-handover state leaves pending false.
