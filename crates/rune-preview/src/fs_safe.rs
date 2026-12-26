@@ -464,7 +464,42 @@ fn open_existing_regular_for_write(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn open_existing_regular_for_write(path: &Path) -> Result<File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+
+    let mut opts = OpenOptions::new();
+    opts.write(true)
+        .create(true)
+        .truncate(false)
+        .access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = opts.open(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::IsADirectory
+            || (e.kind() == io::ErrorKind::PermissionDenied
+                && fs::symlink_metadata(path)
+                    .ok()
+                    .is_some_and(|m| is_symlink_or_reparse(&m) || !m.file_type().is_file()))
+        {
+            refuse_overwrite_err_cold(path)
+        } else {
+            open_write_err_cold(path, &e)
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| io_err_cold("stat", path, &e))?;
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        return Err(refuse_overwrite_err_cold(path));
+    }
+    file.set_len(0)
+        .map_err(|e| io_err_cold("truncate", path, &e))?;
+    Ok(file)
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn open_existing_regular_for_write(path: &Path) -> Result<File, String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {

@@ -677,6 +677,53 @@ fn rejects_symlinks_on_verify_and_write() {
     symlink(&outside, link_manifest.join("manifest.json")).unwrap();
     assert!(write_bundle(&link_manifest, &bundle).is_err());
     assert!(load_manifest(&link_manifest).is_err());
+    assert_eq!(fs::read(&outside).unwrap(), b"secret");
+}
+
+#[test]
+fn write_file_no_symlink_overwrites_regular_file_and_refuses_directory() {
+    let dir = TempDir::new("write-existing");
+    let target = dir.path().join("payload.txt");
+    fs_safe::write_file_no_symlink(&target, b"longer-initial-content").unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"longer-initial-content");
+
+    // Overwriting an existing regular file must truncate to the new length.
+    fs_safe::write_file_no_symlink(&target, b"short").unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"short");
+
+    // Existing directories must be refused on the AlreadyExists fallback path.
+    let subdir = dir.path().join("subdir");
+    fs::create_dir(&subdir).unwrap();
+    let err = fs_safe::write_file_no_symlink(&subdir, b"nope").unwrap_err();
+    assert!(
+        err.contains("refusing to overwrite symlink or non-file"),
+        "unexpected error: {err}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn write_file_no_symlink_rejects_file_symlink_without_truncating_target() {
+    use std::os::windows::fs::symlink_file;
+
+    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+    let dir = TempDir::new("win-symlink");
+    let outside = dir.path().join("outside.txt");
+    fs::write(&outside, b"secret").unwrap();
+    let link = dir.path().join("manifest.json");
+    match symlink_file(&outside, &link) {
+        Ok(()) => {
+            let err = fs_safe::write_file_no_symlink(&link, b"overwritten").unwrap_err();
+            assert!(
+                err.contains("refusing to overwrite symlink or non-file"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(fs::read(&outside).unwrap(), b"secret");
+        }
+        Err(err) if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {}
+        Err(err) => panic!("unexpected symlink_file error: {err}"),
+    }
 }
 
 #[test]
