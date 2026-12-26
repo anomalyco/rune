@@ -1,10 +1,13 @@
-//! Pure-Rust validation and `vk::BufferImageCopy` construction for Vulkan buffer-image copies.
+//! Pure-Rust validation and Vulkan copy-region construction (`vk::BufferImageCopy` and
+//! `vk::ImageCopy`) for buffer-image and texture-to-texture copies.
 //!
 //! Accepts [`CopyTextureMeta`] rather than a live `VulkanTexture` so copy-bounds, aspect,
 //! buffer-offset alignment, planar subsampling, and compressed-mip-edge rules can be tested
 //! directly without a Vulkan device or `unsafe`.
 
-use crate::types::{Extent3d, Origin3d, TextureAspect, TextureDimension, TextureFormat};
+use crate::types::{
+    Extent3d, Origin3d, TextureAspect, TextureDimension, TextureFormat, TextureUsages,
+};
 
 use super::device::VulkanTexture;
 use super::vk_ffi as vk;
@@ -269,6 +272,148 @@ pub(crate) fn build_buf_img_copy_checked(
     }))
 }
 
+/// Validates `src_aspect` and `dst_aspect` for a texture-to-texture copy against their respective
+/// texture formats (`VUID-vkCmdCopyImage-aspectMask-00142` / `01551`) and requires matching
+/// Vulkan `VkImageAspectFlags` (`VUID-VkImageCopy-srcSubresource-07966`).
+pub(crate) fn validate_img_copy_aspects(
+    src_format: TextureFormat,
+    src_aspect: TextureAspect,
+    dst_format: TextureFormat,
+    dst_aspect: TextureAspect,
+) -> Result<vk::ImageAspectFlags, VulkanError> {
+    if src_format.aspect_specific_format(src_aspect).is_none() {
+        return Err(VulkanError::InvalidArgument(
+            "copy_texture_to_texture source aspect is invalid for texture format",
+        ));
+    }
+    if dst_format.aspect_specific_format(dst_aspect).is_none() {
+        return Err(VulkanError::InvalidArgument(
+            "copy_texture_to_texture destination aspect is invalid for texture format",
+        ));
+    }
+    let src_mask = texture_aspect_flags(src_format, src_aspect);
+    let dst_mask = texture_aspect_flags(dst_format, dst_aspect);
+    if src_mask != dst_mask {
+        return Err(VulkanError::InvalidArgument(
+            "copy_texture_to_texture source and destination aspect masks must match",
+        ));
+    }
+    Ok(src_mask)
+}
+
+/// Validates a texture-to-texture copy (`vkCmdCopyImage`) and builds its `vk::ImageCopy` region.
+///
+/// Checks `COPY_SRC`/`COPY_DST` usage, sample counts, format compatibility, valid per-format
+/// aspects and matching `VkImageAspectFlags`, mip bounds, block alignment, plane-adjusted bounds,
+/// and same-subresource overlap. Returns `Ok(None)` when any extent dimension is zero after
+/// validating usage, sample count, formats, aspects, and mip bounds.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_img_copy_checked(
+    src: CopyTextureMeta,
+    src_usage: TextureUsages,
+    src_mip: u32,
+    src_origin: Origin3d,
+    src_aspect: TextureAspect,
+    dst: CopyTextureMeta,
+    dst_usage: TextureUsages,
+    dst_mip: u32,
+    dst_origin: Origin3d,
+    dst_aspect: TextureAspect,
+    extent: Extent3d,
+    same_texture: bool,
+) -> Result<Option<vk::ImageCopy>, VulkanError> {
+    if !src_usage.contains(TextureUsages::COPY_SRC) {
+        return Err(VulkanError::InvalidArgument("copy_texture_to_texture source lacks COPY_SRC"));
+    }
+    if !dst_usage.contains(TextureUsages::COPY_DST) {
+        return Err(VulkanError::InvalidArgument("copy_texture_to_texture destination lacks COPY_DST"));
+    }
+    if src.sample_count != dst.sample_count {
+        return Err(VulkanError::InvalidArgument("copy_texture_to_texture sample counts differ"));
+    }
+    if src.format.remove_srgb_suffix() != dst.format.remove_srgb_suffix() {
+        return Err(VulkanError::InvalidArgument("copy_texture_to_texture formats are incompatible"));
+    }
+    let aspect_mask = validate_img_copy_aspects(src.format, src_aspect, dst.format, dst_aspect)?;
+    if src_mip >= src.mip_level_count || dst_mip >= dst.mip_level_count {
+        return Err(VulkanError::InvalidArgument("copy mip_level out of bounds"));
+    }
+    if extent.width == 0 || extent.height == 0 || extent.depth_or_array_layers == 0 {
+        return Ok(None);
+    }
+    let (bw, bh) = src.format.block_dimensions();
+    if !src_origin.x.is_multiple_of(bw)
+        || !src_origin.y.is_multiple_of(bh)
+        || !dst_origin.x.is_multiple_of(bw)
+        || !dst_origin.y.is_multiple_of(bh)
+        || !extent.width.is_multiple_of(bw)
+        || !extent.height.is_multiple_of(bh)
+    {
+        return Err(VulkanError::InvalidArgument("copy_texture_to_texture origin/extent not block-aligned"));
+    }
+    let (src_mip_w, src_mip_h, src_mip_d) = mip_level_extent(src.size, src_mip, src.dimension);
+    let (dst_mip_w, dst_mip_h, dst_mip_d) = mip_level_extent(dst.size, dst_mip, dst.dimension);
+    let (src_plane_w, src_plane_h) = plane_mip_extent(src.format, src_aspect, src_mip_w, src_mip_h)?;
+    let (dst_plane_w, dst_plane_h) = plane_mip_extent(dst.format, dst_aspect, dst_mip_w, dst_mip_h)?;
+    let src_is_3d = src.dimension == TextureDimension::D3;
+    let dst_is_3d = dst.dimension == TextureDimension::D3;
+    let slices = extent.depth_or_array_layers;
+    let src_z_limit = if src_is_3d { src_mip_d } else { src.array_layer_count };
+    let dst_z_limit = if dst_is_3d { dst_mip_d } else { dst.array_layer_count };
+    if src_origin.x.checked_add(extent.width).is_none_or(|e| e > src_plane_w)
+        || src_origin.y.checked_add(extent.height).is_none_or(|e| e > src_plane_h)
+        || src_origin.z.checked_add(slices).is_none_or(|e| e > src_z_limit)
+        || dst_origin.x.checked_add(extent.width).is_none_or(|e| e > dst_plane_w)
+        || dst_origin.y.checked_add(extent.height).is_none_or(|e| e > dst_plane_h)
+        || dst_origin.z.checked_add(slices).is_none_or(|e| e > dst_z_limit)
+    {
+        return Err(VulkanError::InvalidArgument("copy_texture_to_texture region out of bounds"));
+    }
+    if same_texture && src_mip == dst_mip {
+        let z_overlap = src_origin.z < dst_origin.z.saturating_add(slices)
+            && dst_origin.z < src_origin.z.saturating_add(slices);
+        if z_overlap {
+            return Err(VulkanError::InvalidArgument("copy_texture_to_texture overlapping copy on same subresource"));
+        }
+    }
+    let offset_i32 = |v: u32| {
+        i32::try_from(v).map_err(|_| VulkanError::InvalidArgument("copy origin out of range"))
+    };
+    let src_base_layer = if src_is_3d { 0 } else { src_origin.z };
+    let dst_base_layer = if dst_is_3d { 0 } else { dst_origin.z };
+    let src_layer_count = if src_is_3d { 1 } else { slices };
+    let dst_layer_count = if dst_is_3d { 1 } else { slices };
+    Ok(Some(vk::ImageCopy {
+        src_subresource: vk::ImageSubresourceLayers {
+            aspect_mask,
+            mip_level: src_mip,
+            base_array_layer: src_base_layer,
+            layer_count: src_layer_count,
+        },
+        src_offset: vk::Offset3D {
+            x: offset_i32(src_origin.x)?,
+            y: offset_i32(src_origin.y)?,
+            z: if src_is_3d { offset_i32(src_origin.z)? } else { 0 },
+        },
+        dst_subresource: vk::ImageSubresourceLayers {
+            aspect_mask,
+            mip_level: dst_mip,
+            base_array_layer: dst_base_layer,
+            layer_count: dst_layer_count,
+        },
+        dst_offset: vk::Offset3D {
+            x: offset_i32(dst_origin.x)?,
+            y: offset_i32(dst_origin.y)?,
+            z: if dst_is_3d { offset_i32(dst_origin.z)? } else { 0 },
+        },
+        extent: vk::Extent3D {
+            width: extent.width,
+            height: extent.height,
+            depth: if src_is_3d || dst_is_3d { slices } else { 1 },
+        },
+    }))
+}
+
 /// Maximum number of consecutive independent buffer copies/clears tracked before flushing conservatively.
 pub(crate) const MAX_PENDING_SPANS: usize = 32;
 
@@ -398,13 +543,18 @@ mod tests {
 
     use crate::types::{
         BufferDescriptor, BufferTransition, BufferUsages, BufferUses, CommandEncoderDescriptor,
-        DeviceDescriptor, InstanceDescriptor, MapMode, RequestAdapterOptions,
+        DeviceDescriptor, Extent3d, InstanceDescriptor, MapMode, Origin3d, RequestAdapterOptions,
+        TextureAspect, TextureDimension, TextureFormat, TextureUsages,
     };
 
+    use super::super::VulkanError;
     use super::super::command::VulkanCommandEncoder;
     use super::super::exports;
     use super::super::vk_ffi as vk;
-    use super::{BufferSpan, MAX_PENDING_SPANS, PendingTransferBatch};
+    use super::{
+        BufferSpan, CopyTextureMeta, MAX_PENDING_SPANS, PendingTransferBatch,
+        build_img_copy_checked,
+    };
 
     fn span(buf: u64, start: u64, end: u64) -> BufferSpan {
         BufferSpan::new(vk::Buffer::from_raw(buf), start, end)
@@ -596,5 +746,179 @@ mod tests {
             core::iter::empty(),
         );
         assert_eq!(eenc.slot().enc.lock().unwrap().as_ref().unwrap().transfer_write_barriers, 2);
+    }
+
+    #[test]
+    fn copy_texture_to_texture_validates_aspects_and_matching_masks() {
+        let meta_2d = |w, h, format| CopyTextureMeta {
+            format,
+            dimension: TextureDimension::D2,
+            size: Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            array_layer_count: 1,
+            sample_count: 1,
+        };
+        let copy = |src, src_aspect, dst, dst_aspect, extent| {
+            build_img_copy_checked(
+                src,
+                TextureUsages::COPY_SRC,
+                0,
+                Origin3d::ZERO,
+                src_aspect,
+                dst,
+                TextureUsages::COPY_DST,
+                0,
+                Origin3d::ZERO,
+                dst_aspect,
+                extent,
+                false,
+            )
+        };
+        let ext4 = Extent3d { width: 4, height: 4, depth_or_array_layers: 1 };
+        let ext2 = Extent3d { width: 2, height: 2, depth_or_array_layers: 1 };
+        let zero = Extent3d { width: 0, height: 4, depth_or_array_layers: 1 };
+
+        // Color formats accept All (including sRGB alias) and reject depth/stencil/planar aspects.
+        let rgba = meta_2d(4, 4, TextureFormat::Rgba8Unorm);
+        let rgba_srgb = meta_2d(4, 4, TextureFormat::Rgba8UnormSrgb);
+        let color_reg = copy(rgba, TextureAspect::All, rgba_srgb, TextureAspect::All, ext4)
+            .expect("Rgba8Unorm -> Rgba8UnormSrgb All")
+            .expect("non-empty");
+        assert_eq!(color_reg.src_subresource.aspect_mask, vk::ImageAspectFlags::COLOR);
+        assert_eq!(color_reg.dst_subresource.aspect_mask, vk::ImageAspectFlags::COLOR);
+        assert!(copy(rgba, TextureAspect::All, rgba, TextureAspect::All, zero).unwrap().is_none());
+
+        for bad in [
+            TextureAspect::DepthOnly,
+            TextureAspect::StencilOnly,
+            TextureAspect::Plane0,
+            TextureAspect::Plane1,
+            TextureAspect::Plane2,
+        ] {
+            assert!(matches!(
+                copy(rgba, bad, rgba, TextureAspect::All, ext4),
+                Err(VulkanError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                copy(rgba, TextureAspect::All, rgba, bad, ext4),
+                Err(VulkanError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                copy(rgba, bad, rgba, bad, ext4),
+                Err(VulkanError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                copy(rgba, bad, rgba, TextureAspect::All, zero),
+                Err(VulkanError::InvalidArgument(_))
+            ));
+        }
+
+        // Depth-only and stencil-only formats normalize All and single aspect to the same mask.
+        let d32 = meta_2d(4, 4, TextureFormat::Depth32Float);
+        for (sa, da) in [
+            (TextureAspect::All, TextureAspect::All),
+            (TextureAspect::DepthOnly, TextureAspect::DepthOnly),
+            (TextureAspect::All, TextureAspect::DepthOnly),
+            (TextureAspect::DepthOnly, TextureAspect::All),
+        ] {
+            let reg = copy(d32, sa, d32, da, ext4).expect("depth-only").expect("non-empty");
+            assert_eq!(reg.src_subresource.aspect_mask, vk::ImageAspectFlags::DEPTH);
+            assert_eq!(reg.dst_subresource.aspect_mask, vk::ImageAspectFlags::DEPTH);
+        }
+        for bad in [TextureAspect::StencilOnly, TextureAspect::Plane0] {
+            assert!(matches!(copy(d32, bad, d32, TextureAspect::DepthOnly, ext4), Err(VulkanError::InvalidArgument(_))));
+            assert!(matches!(copy(d32, TextureAspect::DepthOnly, d32, bad, ext4), Err(VulkanError::InvalidArgument(_))));
+        }
+
+        let s8 = meta_2d(4, 4, TextureFormat::Stencil8);
+        for (sa, da) in [
+            (TextureAspect::All, TextureAspect::All),
+            (TextureAspect::StencilOnly, TextureAspect::StencilOnly),
+            (TextureAspect::All, TextureAspect::StencilOnly),
+            (TextureAspect::StencilOnly, TextureAspect::All),
+        ] {
+            let reg = copy(s8, sa, s8, da, ext4).expect("stencil-only").expect("non-empty");
+            assert_eq!(reg.src_subresource.aspect_mask, vk::ImageAspectFlags::STENCIL);
+            assert_eq!(reg.dst_subresource.aspect_mask, vk::ImageAspectFlags::STENCIL);
+        }
+        assert!(matches!(
+            copy(s8, TextureAspect::DepthOnly, s8, TextureAspect::StencilOnly, ext4),
+            Err(VulkanError::InvalidArgument(_))
+        ));
+
+        // Combined depth-stencil requires matching masks (VUID-VkImageCopy-srcSubresource-07966).
+        for fmt in [TextureFormat::Depth24PlusStencil8, TextureFormat::Depth32FloatStencil8] {
+            let ds = meta_2d(4, 4, fmt);
+            let all = copy(ds, TextureAspect::All, ds, TextureAspect::All, ext4).unwrap().unwrap();
+            assert_eq!(
+                all.src_subresource.aspect_mask,
+                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+            );
+            assert_eq!(all.dst_subresource.aspect_mask, all.src_subresource.aspect_mask);
+
+            let depth = copy(ds, TextureAspect::DepthOnly, ds, TextureAspect::DepthOnly, ext4)
+                .unwrap()
+                .unwrap();
+            assert_eq!(depth.src_subresource.aspect_mask, vk::ImageAspectFlags::DEPTH);
+            assert_eq!(depth.dst_subresource.aspect_mask, vk::ImageAspectFlags::DEPTH);
+
+            let stencil = copy(ds, TextureAspect::StencilOnly, ds, TextureAspect::StencilOnly, ext4)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stencil.src_subresource.aspect_mask, vk::ImageAspectFlags::STENCIL);
+            assert_eq!(stencil.dst_subresource.aspect_mask, vk::ImageAspectFlags::STENCIL);
+
+            for (sa, da) in [
+                (TextureAspect::DepthOnly, TextureAspect::StencilOnly),
+                (TextureAspect::StencilOnly, TextureAspect::DepthOnly),
+                (TextureAspect::All, TextureAspect::DepthOnly),
+                (TextureAspect::All, TextureAspect::StencilOnly),
+                (TextureAspect::DepthOnly, TextureAspect::All),
+                (TextureAspect::StencilOnly, TextureAspect::All),
+                (TextureAspect::Plane0, TextureAspect::Plane0),
+            ] {
+                assert!(
+                    matches!(copy(ds, sa, ds, da, ext4), Err(VulkanError::InvalidArgument(_))),
+                    "combined depth-stencil {fmt:?} must reject ({sa:?}, {da:?})",
+                );
+                assert!(
+                    matches!(copy(ds, sa, ds, da, zero), Err(VulkanError::InvalidArgument(_))),
+                    "zero-extent combined depth-stencil {fmt:?} must reject ({sa:?}, {da:?})",
+                );
+            }
+        }
+
+        // Multi-planar NV12/P010 reject All/Plane2/cross-plane and enforce Plane1 2x2 subsampling.
+        for fmt in [TextureFormat::NV12, TextureFormat::P010] {
+            let mp = meta_2d(4, 4, fmt);
+            let p0 = copy(mp, TextureAspect::Plane0, mp, TextureAspect::Plane0, ext4)
+                .unwrap()
+                .unwrap();
+            assert_eq!(p0.src_subresource.aspect_mask, vk::ImageAspectFlags::PLANE_0);
+            assert_eq!(p0.dst_subresource.aspect_mask, vk::ImageAspectFlags::PLANE_0);
+
+            let p1 = copy(mp, TextureAspect::Plane1, mp, TextureAspect::Plane1, ext2)
+                .unwrap()
+                .unwrap();
+            assert_eq!(p1.src_subresource.aspect_mask, vk::ImageAspectFlags::PLANE_1);
+            assert_eq!(p1.dst_subresource.aspect_mask, vk::ImageAspectFlags::PLANE_1);
+            assert!(matches!(
+                copy(mp, TextureAspect::Plane1, mp, TextureAspect::Plane1, ext4),
+                Err(VulkanError::InvalidArgument(_))
+            ));
+
+            for (sa, da) in [
+                (TextureAspect::All, TextureAspect::All),
+                (TextureAspect::Plane0, TextureAspect::Plane1),
+                (TextureAspect::Plane1, TextureAspect::Plane0),
+                (TextureAspect::Plane2, TextureAspect::Plane2),
+                (TextureAspect::DepthOnly, TextureAspect::DepthOnly),
+            ] {
+                assert!(
+                    matches!(copy(mp, sa, mp, da, ext2), Err(VulkanError::InvalidArgument(_))),
+                    "multi-planar {fmt:?} must reject ({sa:?}, {da:?})",
+                );
+            }
+        }
     }
 }
