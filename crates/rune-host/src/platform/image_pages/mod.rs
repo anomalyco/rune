@@ -12,12 +12,22 @@
 //! - `RUNE_IMAGE_PAGES=all`: asks for all readable code/constants sections unconditionally.
 //! - `RUNE_IMAGE_PAGES=listed`: asks for the stored `RLP2` list unconditionally without probing.
 
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test, feature = "test-hooks"))]
+mod codec;
 #[cfg(target_os = "linux")]
-#[doc(hidden)] pub mod linux;
+mod linux;
 #[cfg(target_os = "macos")]
-#[doc(hidden)] pub mod macos;
+mod macos;
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+mod pe;
 #[cfg(target_os = "windows")]
-#[doc(hidden)] pub mod win;
+mod win;
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use codec::{
+    cap_runs, decode, diff_pages, encode, join, push_page, strip_isolated_samples,
+};
 
 #[cfg(target_os = "linux")]
 use linux as os;
@@ -168,30 +178,34 @@ static FIRST_FRAME: (Mutex<GateState>, Condvar) = (Mutex::new(GateState::Waiting
 }
 
 /// The loaded executable image descriptor used by the codec, sampler, and OS adapters.
+///
+/// Fields stay private so external callers cannot forge an image base pointer or section list.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test, feature = "test-hooks"))]
 #[doc(hidden)] pub struct Image {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    #[doc(hidden)] pub base: os::ImageBase,
-    #[doc(hidden)] pub page: usize,
-    #[doc(hidden)] pub stamp: u32,
-    #[doc(hidden)] pub size: u32,
-    #[doc(hidden)] pub pages: u32,
+    base: Option<os::ImageBase>,
+    page: usize,
+    stamp: u32,
+    size: u32,
+    pages: u32,
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    #[doc(hidden)] pub exec: Runs,
+    exec: Runs,
     #[cfg(target_os = "macos")]
-    #[doc(hidden)] pub text: Runs,
-    #[doc(hidden)] pub sections: Runs,
+    text: Runs,
+    sections: Runs,
     #[cfg(target_os = "macos")]
-    #[doc(hidden)] pub extra_layers: Vec<macos::ExtraImage>,
+    extra_layers: Vec<macos::ExtraImage>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test, feature = "test-hooks"))]
 impl Image {
     #[doc(hidden)] pub fn max_list_pages(&self) -> u32 {
-        (MAX_LIST_BYTES / self.page).max(1) as u32
+        MAX_LIST_BYTES
+            .checked_div(self.page)
+            .map_or(0, |pages| pages.max(1) as u32)
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -200,8 +214,53 @@ impl Image {
     }
 
     fn worth_writing_pages(&self) -> u32 {
-        (WORTH_WRITING_BYTES / self.page).max(1) as u32
+        WORTH_WRITING_BYTES
+            .checked_div(self.page)
+            .map_or(u32::MAX, |pages| pages.max(1) as u32)
     }
+
+    /// Builds a synthetic metadata-only `Image` (`base: None`) for codec and state-machine tests.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn for_test(page: usize, pages: u32) -> Self {
+        Self {
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            base: None,
+            page,
+            stamp: 0x1234_5678,
+            size: pages.saturating_mul(page as u32),
+            pages,
+            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            exec: vec![(0, pages)],
+            #[cfg(target_os = "macos")]
+            text: vec![(0, pages)],
+            sections: vec![(0, pages)],
+            #[cfg(target_os = "macos")]
+            extra_layers: Vec::new(),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn page(&self) -> usize { self.page }
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn stamp(&self) -> u32 { self.stamp }
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn size(&self) -> u32 { self.size }
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn pages(&self) -> u32 { self.pages }
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn sections(&self) -> &[(u32, u32)] { &self.sections }
+}
+
+#[cfg(all(any(test, feature = "test-hooks"), any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[doc(hidden)] pub fn current_image() -> Option<Image> { os::image() }
+
+#[cfg(all(any(test, feature = "test-hooks"), any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[doc(hidden)] pub fn held_pages(image: &Image) -> Option<Runs> { os::held(image) }
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)] pub fn parse_pe_header_for_test(header: &[u8]) -> Option<(u32, u32, u32, Runs)> {
+    let parsed = pe::parse_pe_header(header)?;
+    Some((parsed.stamp, parsed.size, parsed.pages, parsed.sections))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test, feature = "test-hooks"))]
@@ -447,7 +506,7 @@ fn wait_or_done(listed: Option<Runs>, sampled: Vec<u32>, can_save: bool) -> (Sta
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-#[doc(hidden)] pub fn run(mode: Mode, config: os::Config, image: Image, path: Option<PathBuf>) {
+fn run(mode: Mode, config: os::Config, image: Image, path: Option<PathBuf>) {
     let listed = path.as_deref().and_then(|p| read_list(p, &image));
     let can_touch = config.can_touch();
     let can_save = path.is_some();
@@ -580,6 +639,9 @@ fn readable(image: &Image, page: u32) -> bool {
 /// disk, stopping as soon as `enough` reads exceed [`AWAY`].
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn away(image: &Image, runs: &[(u32, u32)], samples: u32, enough: u32) -> (bool, Vec<u32>) {
+    if image.base.is_none() || image.page == 0 {
+        return (false, Vec::new());
+    }
     let total: u64 = runs.iter().map(|&(_, pages)| u64::from(pages)).sum();
     let count = u64::from(samples).min(total);
     if count == 0 {
@@ -604,9 +666,12 @@ fn away(image: &Image, runs: &[(u32, u32)], samples: u32, enough: u32) -> (bool,
         if page >= image.pages || !readable(image, page) {
             continue;
         }
-        sampled.push(page);
         let started = crate::time::now();
-        std::hint::black_box(os::read_page_byte(image, page));
+        let Some(byte) = os::read_page_byte(image, page) else {
+            continue;
+        };
+        std::hint::black_box(byte);
+        sampled.push(page);
         if started.elapsed() >= AWAY {
             slow += 1;
             if slow >= enough {
@@ -615,136 +680,6 @@ fn away(image: &Image, runs: &[(u32, u32)], samples: u32, enough: u32) -> (bool,
         }
     }
     (false, sampled)
-}
-
-/// Drops isolated 1-page runs that match a page probed by [`away`], keeping any sampled page
-/// whose immediate neighbor was also faulted by real launch activity. Expects `runs` to be
-/// coalesced (`join(runs, 0)`).
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test, feature = "test-hooks"))]
-#[doc(hidden)] pub fn strip_isolated_samples(runs: &mut Runs, sampled: &mut Vec<u32>) {
-    rune_core::sort::sort_u32(sampled);
-    sampled.dedup();
-    runs.retain(|&(first, len)| len > 1 || sampled.binary_search(&first).is_err());
-}
-
-/// Caps `runs` (sorted, disjoint) to at most `max_pages`, keeping the longest contiguous runs
-/// first (tie-breaking by lower address) so dense hot clusters stay and isolated cold hits drop
-/// first, then re-sorting in address order.
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test, feature = "test-hooks"))]
-#[doc(hidden)] pub fn cap_runs(mut runs: Runs, max_pages: u32) -> Runs {
-    let total: u64 = runs.iter().map(|&(_, len)| u64::from(len)).sum();
-    if total <= u64::from(max_pages) {
-        return runs;
-    }
-    // Pack `(!len, first)` in place to sort descending by `len`, ascending by `first`.
-    for run in &mut runs {
-        *run = (!run.1, run.0);
-    }
-    rune_core::sort::sort_u32_pairs(&mut runs);
-    let mut kept = Runs::new();
-    let mut rem = max_pages;
-    for (inv_len, first) in runs {
-        if rem == 0 {
-            break;
-        }
-        let take = (!inv_len).min(rem);
-        kept.push((first, take));
-        rem -= take;
-    }
-    rune_core::sort::sort_u32_pairs(&mut kept);
-    kept
-}
-
-/// Symmetric difference in pages between two sorted, disjoint run lists.
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test, feature = "test-hooks"))]
-#[doc(hidden)] pub fn diff_pages(a: &[(u32, u32)], b: &[(u32, u32)]) -> u32 {
-    let only_in = |left: &[(u32, u32)], right: &[(u32, u32)]| -> u32 {
-        left.iter()
-            .map(|&(first, pages)| {
-                (first..first + pages)
-                    .filter(|&p| !covers(right, p))
-                    .count() as u32
-            })
-            .sum()
-    };
-    only_in(a, b).saturating_add(only_in(b, a))
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test, feature = "test-hooks"))]
-fn covers(runs: &[(u32, u32)], page: u32) -> bool {
-    let i = runs.partition_point(|&(first, _)| first <= page);
-    i > 0 && page < runs[i - 1].0 + runs[i - 1].1
-}
-
-/// Appends a single resident `page` (in ascending order) to `runs`, extending the trailing run
-/// when contiguous.
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test, feature = "test-hooks"))]
-#[doc(hidden)] pub fn push_page(runs: &mut Runs, page: u32) {
-    match runs.last_mut() {
-        Some((start, len)) if *start + *len == page => *len += 1,
-        _ => runs.push((page, 1)),
-    }
-}
-
-/// `runs` sorted, with neighbours and near neighbours (at most `gap` pages apart) merged.
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test, feature = "test-hooks"))]
-#[doc(hidden)] pub fn join(mut runs: Runs, gap: u32) -> Runs {
-    rune_core::sort::sort_u32_pairs(&mut runs);
-    let mut out = Runs::with_capacity(runs.len());
-    for (first, pages) in runs {
-        match out.last_mut() {
-            Some((start, len)) if first <= start.saturating_add(*len).saturating_add(gap) => {
-                *len = (*len).max(first.saturating_add(pages) - *start);
-            }
-            _ => out.push((first, pages)),
-        }
-    }
-    out
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test, feature = "test-hooks"))]
-#[doc(hidden)] pub fn encode(runs: &[(u32, u32)], image: &Image) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 + runs.len() * 8);
-    for word in [MAGIC, image.stamp, image.size, runs.len() as u32] {
-        out.extend_from_slice(&word.to_le_bytes());
-    }
-    for &(first, pages) in runs {
-        out.extend_from_slice(&first.to_le_bytes());
-        out.extend_from_slice(&pages.to_le_bytes());
-    }
-    out
-}
-
-/// Decodes an `RLP2` list when it matches `image` (`stamp` + `size`), is non-empty, bounded, and
-/// well-formed, normalizing and capping it to `image.max_list_pages()`.
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test, feature = "test-hooks"))]
-#[doc(hidden)] pub fn decode(bytes: &[u8], image: &Image) -> Option<Runs> {
-    let word = |i: usize| {
-        bytes
-            .get(i * 4..i * 4 + 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    };
-    if word(0)? != MAGIC || word(1)? != image.stamp || word(2)? != image.size {
-        return None;
-    }
-    let max_pages = image.max_list_pages();
-    let count = word(3)? as usize;
-    if count == 0 || count > max_pages as usize {
-        return None;
-    }
-    let expected = count.checked_mul(8)?.checked_add(16)?;
-    if bytes.len() != expected {
-        return None;
-    }
-    let runs: Runs = (0..count)
-        .map(|i| Some((word(4 + i * 2)?, word(5 + i * 2)?)))
-        .map(|run| {
-            run.filter(|&(first, len)| {
-                len > 0 && first.checked_add(len).is_some_and(|end| end <= image.pages)
-            })
-        })
-        .collect::<Option<_>>()?;
-    Some(cap_runs(join(runs, 0), max_pages))
 }
 
 /// Byte-based ASCII case-insensitive suffix check requiring a non-empty stem before `suffix`.
