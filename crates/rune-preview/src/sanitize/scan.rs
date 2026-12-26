@@ -65,6 +65,18 @@ pub(super) fn find_closing_tag_delim(bytes: &[u8], i: usize) -> Option<usize> {
         .map(|rel| i + rel)
 }
 
+pub(crate) fn starts_with_cdata_ci(bytes: &[u8], i: usize) -> bool {
+    bytes
+        .get(i..)
+        .is_some_and(|rest| rest.len() >= 9 && rest[..9].eq_ignore_ascii_case(b"<![cdata["))
+}
+
+/// Scans past a `<![CDATA[...]]>` section starting at `i` without quote state, returning the
+/// byte offset immediately after `]]>` or `None` if unclosed.
+pub(crate) fn find_cdata_end(text: &str, i: usize) -> Option<usize> {
+    text.get(i + 9..)?.find("]]>").map(|end| i + 9 + end + 3)
+}
+
 pub(crate) fn find_tag_end(bytes: &[u8], i: usize) -> Option<usize> {
     scan_tag_end(bytes, i, false)
 }
