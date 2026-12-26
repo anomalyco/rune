@@ -86,6 +86,24 @@ pub use erased::{ErasedMenu, ErasedMenuItem, ErasedMenuItemAction, MenuActionHan
         all(target_os = "linux", feature = "dbus"),
     )
 ));
+
+/// Maximum submenu nesting depth enforced by native menu bar builders across platforms so
+/// deeply nested `Description` trees stay within OS menu container limits and bounded call stacks.
+#[cfg_attr(
+    not(all(
+        feature = "desktop-shell",
+        any(
+            test,
+            feature = "test-hooks",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "ios",
+            all(target_os = "linux", feature = "dbus"),
+        )
+    )),
+    allow(dead_code)
+)]
+#[doc(hidden)] pub const MAX_SUBMENU_DEPTH: usize = 16;
 #[allow(unused_imports)]
 use hub::{HubCore, MenusHubExt, Presence, enqueue_core, validate};
 #[cfg(any(test, feature = "test-hooks"))]

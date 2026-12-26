@@ -3,12 +3,13 @@ use std::sync::{Arc, Mutex};
 use crate::{KeyPlatform, MenuItem, Shortcut};
 
 use super::{
-    CommandTable, CommandToken, EntryPlan, MenuStore, Sink, UI_KEY_MODIFIER_ALTERNATE,
-    UI_KEY_MODIFIER_COMMAND, UI_KEY_MODIFIER_CONTROL, UI_KEY_MODIFIER_SHIFT,
-    UI_MENU_ELEMENT_ATTRIBUTES_DISABLED, UI_MENU_ELEMENT_STATE_OFF, UI_MENU_ELEMENT_STATE_ON,
-    UI_MENU_ID_EDIT, UI_MENU_ID_FILE, UI_MENU_ID_FORMAT, UI_MENU_ID_HELP, UI_MENU_ID_VIEW,
-    UI_MENU_ID_WINDOW, UI_MENU_OPTIONS_DISPLAY_INLINE, UiKeyEquivalent, UiKeyInput,
-    UiKeyInputSpecial, ValidationState, plan_menu, sync_store, system_menu_identifier,
+    CommandTable, CommandToken, EntryPlan, MAX_SUBMENU_DEPTH, MenuStore, Sink,
+    UI_KEY_MODIFIER_ALTERNATE, UI_KEY_MODIFIER_COMMAND, UI_KEY_MODIFIER_CONTROL,
+    UI_KEY_MODIFIER_SHIFT, UI_MENU_ELEMENT_ATTRIBUTES_DISABLED, UI_MENU_ELEMENT_STATE_OFF,
+    UI_MENU_ELEMENT_STATE_ON, UI_MENU_ID_EDIT, UI_MENU_ID_FILE, UI_MENU_ID_FORMAT,
+    UI_MENU_ID_HELP, UI_MENU_ID_VIEW, UI_MENU_ID_WINDOW, UI_MENU_OPTIONS_DISPLAY_INLINE,
+    UiKeyEquivalent, UiKeyInput, UiKeyInputSpecial, ValidationState, plan_menu, sync_store,
+    system_menu_identifier,
 };
 use crate::native_menu::Description;
 
@@ -530,4 +531,18 @@ fn validation_state_encodes_live_enabled_checked_and_preserves_other_uikit_attri
     assert_eq!(guard.validate(tok_v2), ValidationState { enabled: false, checked: true });
     assert_eq!(guard.validate(tok_v2).uikit_attributes(), UI_MENU_ELEMENT_ATTRIBUTES_DISABLED);
     assert_eq!(guard.validate(tok_v2).uikit_state(), UI_MENU_ELEMENT_STATE_ON);
+}
+
+#[test]
+fn submenu_nesting_is_bounded_by_max_depth() {
+    let mut item = MenuItem::new("DeepLeaf", |_, _| {}).id("deep-leaf");
+    for level in 0..(MAX_SUBMENU_DEPTH + 4) {
+        item = MenuItem::submenu(format!("Sub{level}"), [item]).id(format!("sub-{level}"));
+    }
+    let plan = plan_menu(&split_items(vec![item.menu("File")]), str::to_owned);
+    assert_eq!(
+        plan.commands.len(),
+        0,
+        "descendants deeper than MAX_SUBMENU_DEPTH must be omitted",
+    );
 }

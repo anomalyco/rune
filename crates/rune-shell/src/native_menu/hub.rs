@@ -239,8 +239,10 @@ fn validate_entries<'a>(
     ids: &mut rune_core::fx::FxHashSet<&'a str>,
     has_about: &mut bool,
 ) -> Result<(), MenuError> {
-    for d in descriptions {
-        if nested {
+    let mut stack: Vec<(&'a Description, bool)> =
+        descriptions.iter().rev().map(|d| (d, nested)).collect();
+    while let Some((d, is_nested)) = stack.pop() {
+        if is_nested {
             if d.meta.location != Location::App {
                 return Err(MenuError::Invalid("submenu item cannot set menu or dock".into()));
             }
@@ -281,7 +283,7 @@ fn validate_entries<'a>(
                 if d.meta.title.trim().is_empty() {
                     return Err(MenuError::Invalid("empty submenu title".into()));
                 }
-                validate_entries(children, true, ids, has_about)?;
+                stack.extend(children.iter().rev().map(|child| (child, true)));
             }
         }
     }
@@ -300,7 +302,9 @@ fn walk_leaves<'a>(
     next_index: &mut usize,
     visit: &mut impl FnMut(usize, &'a Description, bool),
 ) {
-    for d in entries {
+    let mut stack: Vec<(&'a Description, bool)> =
+        entries.iter().rev().map(|d| (d, ancestors_enabled)).collect();
+    while let Some((d, parent_enabled)) = stack.pop() {
         match &d.kind {
             EntryKind::Separator => {}
             EntryKind::Action => {
@@ -311,10 +315,11 @@ fn walk_leaves<'a>(
                     *next_index += 1;
                     index
                 };
-                visit(index, d, ancestors_enabled && d.meta.enabled);
+                visit(index, d, parent_enabled && d.meta.enabled);
             }
             EntryKind::Submenu(children) => {
-                walk_leaves(children, ancestors_enabled && d.meta.enabled, next_index, visit);
+                let child_enabled = parent_enabled && d.meta.enabled;
+                stack.extend(children.iter().rev().map(|child| (child, child_enabled)));
             }
         }
     }

@@ -26,7 +26,7 @@ use crate::Shortcut;
 
 /// Maximum submenu nesting depth for `com.canonical.dbusmenu` `(ia{sv}av)` layouts, keeping wire
 /// containers well within the D-Bus specification's nesting limits.
-#[doc(hidden)] pub const MAX_SUBMENU_DEPTH: usize = 16;
+#[doc(hidden)] pub use super::MAX_SUBMENU_DEPTH;
 
 /// Classifies an `org.freedesktop.DBus.NameOwnerChanged` `(name, old_owner, new_owner)` signal
 /// for [`REGISTRAR_BUS_NAME`]. Returns `Some(true)` when owned, `Some(false)` when unowned, or

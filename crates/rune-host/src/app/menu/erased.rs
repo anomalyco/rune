@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::states::{StateAccess, States};
 use crate::{Tx, TxHandler};
 
-use super::items::{ItemKind, ItemMeta, MenuAction, MenuItem, MenuItemAction};
+use super::items::{ItemKind, ItemMeta, MenuAction, MenuItem, MenuItemAction, OwnedItemKind};
 
 #[doc(hidden)] pub type ErasedMenuActionFn = Arc<dyn Fn(StateAccess<'_>, &mut Tx) + Send + Sync>;
 
@@ -159,14 +159,51 @@ impl ErasedMenuItem {
     ///
     /// Moves [`MenuActionHandler`] leaves in `O(1)` without extra wrapping or closure allocations.
     pub fn into_typed<S: 'static>(self) -> MenuItem<S> {
-        let kind = match self.kind {
-            ItemKind::Action(action) => ItemKind::Action(MenuAction::erased(erased_menu_action_handler(action))),
-            ItemKind::Separator => ItemKind::Separator,
-            ItemKind::Submenu(children) => {
-                ItemKind::Submenu(children.into_iter().map(Self::into_typed).collect())
+        struct Frame<S> {
+            meta: ItemMeta,
+            iter: std::vec::IntoIter<ErasedMenuItem>,
+            children: Vec<MenuItem<S>>,
+        }
+
+        let mut stack: Vec<Frame<S>> = Vec::new();
+        let mut current = self;
+        loop {
+            let MenuItem { meta, mut kind } = current;
+            let mut produced = match kind.take_owned() {
+                OwnedItemKind::Action(action) => MenuItem {
+                    meta,
+                    kind: ItemKind::Action(MenuAction::erased(erased_menu_action_handler(action))),
+                },
+                OwnedItemKind::Separator => MenuItem { meta, kind: ItemKind::Separator },
+                OwnedItemKind::Submenu(items) => {
+                    let len = items.len();
+                    let mut iter = items.into_iter();
+                    if let Some(first) = iter.next() {
+                        stack.push(Frame {
+                            meta,
+                            iter,
+                            children: Vec::with_capacity(len),
+                        });
+                        current = first;
+                        continue;
+                    }
+                    MenuItem { meta, kind: ItemKind::Submenu(Vec::new()) }
+                }
+            };
+
+            loop {
+                let Some(top) = stack.last_mut() else {
+                    return produced;
+                };
+                top.children.push(produced);
+                if let Some(next) = top.iter.next() {
+                    current = next;
+                    break;
+                }
+                let Frame { meta, children, .. } = stack.pop().unwrap();
+                produced = MenuItem { meta, kind: ItemKind::Submenu(children) };
             }
-        };
-        MenuItem { meta: self.meta, kind }
+        }
     }
 }
 
