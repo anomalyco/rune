@@ -72,7 +72,9 @@ impl Painter<'_, '_> {
         let clip = Clip::of_spatial(self.scene.spatial_nodes, sid, &shifted, self.scene.fade_stops);
         match kind {
             Kind::Glyph => self.glyph(&shifted, r, &clip),
-            Kind::Image => self.image(&shifted, r, &clip),
+            // `shifted` already includes `sn.offset` and `clip` carries the spatial chain, so clear
+            // `spatial_id` to let whole-pixel-aligned scrolled images take the 1:1 copy path.
+            Kind::Image => self.image(&shifted.with_spatial_id(0), r, &clip),
             Kind::Rect | Kind::Gradient => self.shaded(&shifted, kind, r, &clip, None),
             Kind::Shadow => self.shadow(&shifted, r, &clip),
             _ => self.draw_cold(&shifted, kind, sid, r, &clip),

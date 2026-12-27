@@ -1,0 +1,1 @@
+- `rune-cpu-boot`: clear `spatial_id` on already-translated images in `draw_spatial` and fold full-opacity, unfaded, whole-pixel spatial clip chains into plain `Clip` rectangles so pictures inside scroll areas keep the 1:1 span copy path (#12345).

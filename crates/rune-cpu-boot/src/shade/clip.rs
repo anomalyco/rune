@@ -98,16 +98,38 @@ impl Clip {
         let mut fades = [[0; 4]; 4];
         let mut len = 0u8;
         let mut cur = sid;
+        let mut fold_plain =
+            clip.plain && sn0.opacity == 1.0 && clip.rect.iter().all(|v| !v.is_nan());
         while (len as usize) < 4 {
             let sn = crate::spatial_node_at(nodes, cur);
             clips[len as usize] = sn.clip;
             fades[len as usize] = sn.fade;
+            if fold_plain
+                && (sn.fade != [0; 4]
+                    || !sn.clip.iter().all(|&v| v.is_finite() && v == v.floor()))
+            {
+                fold_plain = false;
+            }
             len += 1;
             let parent = ((sn.meta >> 8) & 0xFF) as u16;
             if parent == 0 {
                 break;
             }
             cur = parent;
+        }
+        if fold_plain {
+            // Unfaded whole-pixel spatial clips evaluate to 0 or 1 at every pixel centre
+            // (`x + 0.5, y + 0.5`), so intersecting them into a plain clip stays exact while
+            // keeping span fast paths enabled.
+            for c in &clips[..usize::from(len)] {
+                clip.rect = [
+                    clip.rect[0].max(c[0]),
+                    clip.rect[1].max(c[1]),
+                    clip.rect[2].min(c[2]),
+                    clip.rect[3].min(c[3]),
+                ];
+            }
+            return clip;
         }
         clip.spatial = Some(SpatialMask {
             clips,

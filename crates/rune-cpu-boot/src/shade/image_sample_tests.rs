@@ -566,3 +566,106 @@ fn image_under_occluder_and_inside_opacity_layer_matches_reference() {
         );
     }
 }
+
+#[test]
+fn scrolled_image_on_whole_pixels_uses_direct_1to1_and_keeps_fractional_soft() {
+    use rune_paint::SpatialNode;
+
+    let (w, h) = (80u32, 80u32);
+    let clear = [0.1, 0.12, 0.15, 1.0];
+    let atlas = Atlas::new();
+    let mut images = ImageAtlas::default();
+    let placed = place_pixels(&mut images, 64, 64, make_rgba_pattern(64, 64, |_, _| 255));
+
+    // 1. Whole-pixel scroll offset + whole-pixel unfaded spatial clip matches the 1:1 copy path.
+    let mut still = image_inst([8.0, 8.0, 64.0, 64.0], placed, 0, 0);
+    still.radii = [8.0; 4];
+    still.clip = [0.0, 12.0, 80.0, 68.0];
+    let mut still_px = vec![0u8; (w * h * 4) as usize];
+    let r_still = paint(
+        &Scene::new(&[still], &atlas, &images, (w, h), clear).srgb_blend(true),
+        &mut Target::new(&mut still_px, w, h),
+        1,
+    )
+    .expect("paints still image");
+
+    let mut scrolled = image_inst([8.0, 108.0, 64.0, 64.0], placed, 0, 0).with_spatial_id(1);
+    scrolled.radii = [8.0; 4];
+    let nodes = [
+        SpatialNode::IDENTITY,
+        SpatialNode {
+            offset: [0.0, -100.0],
+            opacity: 1.0,
+            meta: 0,
+            clip: [0.0, 12.0, 80.0, 68.0],
+            fade: [0; 4],
+        },
+    ];
+    let mut scrolled_px = vec![0u8; (w * h * 4) as usize];
+    let r_scrolled = paint(
+        &Scene::new(&[scrolled], &atlas, &images, (w, h), clear)
+            .srgb_blend(true)
+            .spatial_nodes(&nodes),
+        &mut Target::new(&mut scrolled_px, w, h),
+        1,
+    )
+    .expect("paints scrolled image");
+    assert_eq!(scrolled_px, still_px);
+    assert!(r_scrolled.span_px > 0, "whole-pixel scrolled image must take 1:1 span copy");
+    assert_eq!((r_scrolled.span_px, r_scrolled.shaded_px), (r_still.span_px, r_still.shaded_px));
+
+    // 2. Half-pixel scroll offset stays on the blended path.
+    let mut still_half = image_inst([8.0, 7.5, 64.0, 64.0], placed, 0, 0);
+    still_half.radii = [8.0; 4];
+    still_half.clip = [0.0, 12.0, 80.0, 68.0];
+    let mut still_half_px = vec![0u8; (w * h * 4) as usize];
+    paint(
+        &Scene::new(&[still_half], &atlas, &images, (w, h), clear).srgb_blend(true),
+        &mut Target::new(&mut still_half_px, w, h),
+        1,
+    )
+    .expect("paints half-pixel still image");
+    let half_nodes = [
+        SpatialNode::IDENTITY,
+        SpatialNode { offset: [0.0, -100.5], ..nodes[1] },
+    ];
+    let mut half_px = vec![0u8; (w * h * 4) as usize];
+    let r_half = paint(
+        &Scene::new(&[scrolled], &atlas, &images, (w, h), clear)
+            .srgb_blend(true)
+            .spatial_nodes(&half_nodes),
+        &mut Target::new(&mut half_px, w, h),
+        1,
+    )
+    .expect("paints half-pixel scrolled image");
+    assert_eq!(half_px, still_half_px);
+    assert_eq!(r_half.span_px, 0, "half-pixel offset must not take 1:1 span copy");
+
+    // 3. Fractional spatial clip edge stays soft and keeps its spatial mask.
+    let frac_nodes = [
+        SpatialNode::IDENTITY,
+        SpatialNode { clip: [0.0, 12.5, 80.0, 68.0], ..nodes[1] },
+    ];
+    let mut shifted = scrolled;
+    shifted.translate(0.0, -100.0);
+    assert!(Clip::of_spatial(&frac_nodes, 1, &shifted, [0.0; 2]).has_spatial());
+    let mut still_frac = still;
+    still_frac.clip = [0.0, 12.5, 80.0, 68.0];
+    let mut still_frac_px = vec![0u8; (w * h * 4) as usize];
+    paint(
+        &Scene::new(&[still_frac], &atlas, &images, (w, h), clear).srgb_blend(true),
+        &mut Target::new(&mut still_frac_px, w, h),
+        1,
+    )
+    .expect("paints fractionally clipped still image");
+    let mut frac_px = vec![0u8; (w * h * 4) as usize];
+    paint(
+        &Scene::new(&[scrolled], &atlas, &images, (w, h), clear)
+            .srgb_blend(true)
+            .spatial_nodes(&frac_nodes),
+        &mut Target::new(&mut frac_px, w, h),
+        1,
+    )
+    .expect("paints fractionally clipped scrolled image");
+    assert_eq!(frac_px, still_frac_px);
+}
