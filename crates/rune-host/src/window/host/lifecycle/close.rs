@@ -390,6 +390,7 @@ impl Host {
             crate::window::shell_hooks::taskbar_remove_window(&window);
         }
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = std::sync::Weak::new();
+        self.native_handle.clear_vanish_snapshot();
         self.native_handle.native.ready.store(false, Ordering::Release);
         self.native_handle.clear_minimized_state();
         self.native_handle.native.number.store(0, Ordering::Release);
