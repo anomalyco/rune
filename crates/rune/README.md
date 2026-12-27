@@ -365,7 +365,7 @@ consumes them:
     scroll viewport around focus, the pointer, or the tree.
 
 For a canvas or app-drawn editor (`El::ime_cursor` + `App::on_ime`) that owns typing via unfocused
-`AppSpec::on_key` alongside focusable toolbar controls, call `cx.keyboard_focus_only()` on each
+`AppSpec.on_key` alongside focusable toolbar controls, call `cx.keyboard_focus_only()` on each
 view run (or `El::keyboard_focus_only()` per control, with `El::focus_on_press()` for controls
 that should still focus on click) so pointer clicks run `on_press` without taking focus while
 `Tab` and assistive technology still reach every control; call `tx.blur()` from `on_press` when a
