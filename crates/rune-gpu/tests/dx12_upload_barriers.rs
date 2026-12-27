@@ -274,7 +274,7 @@ fn upload_slab_pinning_overlapping_submits_and_map_write_sync() {
         .create_buffer(&BufferDescriptor {
             label: Some("map_write_sync"),
             size: 256,
-            usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+            usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
             mapped_at_creation: true,
         })
         .expect("upload_buf");

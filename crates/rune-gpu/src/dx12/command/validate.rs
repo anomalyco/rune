@@ -308,3 +308,81 @@ pub(crate) fn validate_render_pass_views(
     }
     Ok(active_len)
 }
+
+/// D3D12 `D3D12_VIEWPORT_BOUNDS_MIN` (inclusive lower bound for `TopLeftX` / `TopLeftY`).
+pub(crate) const D3D12_VIEWPORT_BOUNDS_MIN: f32 = -32768.0;
+/// D3D12 `D3D12_VIEWPORT_BOUNDS_MAX` (inclusive upper bound for `TopLeftX + Width` / `TopLeftY + Height`).
+pub(crate) const D3D12_VIEWPORT_BOUNDS_MAX: f32 = 32767.0;
+
+/// Validates a viewport against D3D12 `RSSetViewports` and WebGPU depth-range rules, preserving
+/// negative `x`/`y` origins within `[-32768.0, 32767.0]` for offscreen damage/effect sub-passes.
+pub(crate) fn validate_viewport(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    min_depth: f32,
+    max_depth: f32,
+) -> Result<D3D12_VIEWPORT, Dx12Error> {
+    if !(x.is_finite()
+        && y.is_finite()
+        && w.is_finite()
+        && h.is_finite()
+        && min_depth.is_finite()
+        && max_depth.is_finite())
+    {
+        return Err(Dx12Error::InvalidArgument("viewport parameters must be finite".into()));
+    }
+    if w < 0.0 || h < 0.0 {
+        return Err(Dx12Error::InvalidArgument(
+            "viewport width and height must be non-negative".into(),
+        ));
+    }
+    let right = f64::from(x) + f64::from(w);
+    let bottom = f64::from(y) + f64::from(h);
+    if x < D3D12_VIEWPORT_BOUNDS_MIN
+        || y < D3D12_VIEWPORT_BOUNDS_MIN
+        || right > f64::from(D3D12_VIEWPORT_BOUNDS_MAX)
+        || bottom > f64::from(D3D12_VIEWPORT_BOUNDS_MAX)
+    {
+        return Err(Dx12Error::InvalidArgument(
+            "viewport rectangle exceeds D3D12 bounds [-32768, 32767]".into(),
+        ));
+    }
+    if !(0.0..=1.0).contains(&min_depth)
+        || !(0.0..=1.0).contains(&max_depth)
+        || min_depth > max_depth
+    {
+        return Err(Dx12Error::InvalidArgument(
+            "viewport depth bounds must satisfy 0.0 <= min_depth <= max_depth <= 1.0".into(),
+        ));
+    }
+    Ok(D3D12_VIEWPORT {
+        TopLeftX: x,
+        TopLeftY: y,
+        Width: w,
+        Height: h,
+        MinDepth: min_depth,
+        MaxDepth: max_depth,
+    })
+}
+
+/// Validates device ownership, `INDIRECT` usage, non-`READBACK` heap placement, 4-byte offset
+/// alignment, and bounds for an indirect draw or dispatch argument buffer.
+pub(crate) fn validate_indirect_buffer(
+    buffer: &crate::dx12::upload::Dx12Buffer,
+    expected: &Arc<crate::dx12::sync::Dx12SyncState>,
+    offset: u64,
+    stride: u32,
+) -> Result<(), Dx12Error> {
+    buffer.check_pass_input(expected, types::BufferUsages::INDIRECT, "indirect", "INDIRECT")?;
+    if !offset.is_multiple_of(4) {
+        return Err(Dx12Error::InvalidArgument(
+            "indirect buffer offset must be 4-byte aligned".into(),
+        ));
+    }
+    if offset.checked_add(u64::from(stride)).is_none_or(|end| end > buffer.size()) {
+        return Err(Dx12Error::InvalidArgument("indirect arguments exceed buffer size".into()));
+    }
+    Ok(())
+}

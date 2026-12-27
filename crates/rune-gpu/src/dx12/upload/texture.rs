@@ -18,6 +18,7 @@ use crate::dx12::command::{
 };
 use crate::dx12::descriptor_heap::{CpuHandle, DescriptorHeaps, SamplerDescKey};
 use crate::dx12::device::{Dx12Counters, Dx12Live};
+use crate::dx12::sync::Dx12SyncState;
 use crate::dx12::{
     Dx12Error, borrow_interface_temporarily, map_texture_format, map_texture_format_typeless,
     set_debug_name,
@@ -56,6 +57,7 @@ pub struct Dx12TextureInner {
     pub(crate) copy_subrects: Mutex<Vec<[u32; 4]>>,
     pub(crate) device: ID3D12Device,
     pub(crate) heaps: Arc<DescriptorHeaps>,
+    pub(crate) sync: Weak<Dx12SyncState>,
     /// Weak so `ErrorHub` callbacks capturing textures, views, or bind groups cannot form a cycle.
     pub(crate) hub: OnceLock<Weak<ErrorHub>>,
     pub(crate) counters: OnceLock<Arc<Dx12Counters>>,
@@ -138,6 +140,7 @@ impl Dx12Texture {
         device: &ID3D12Device,
         allocator: &Arc<Dx12MemoryAllocator>,
         heaps: &Arc<DescriptorHeaps>,
+        sync: &Arc<Dx12SyncState>,
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
     ) -> Result<Self, Dx12Error> {
         super::validate::validate_texture_desc(desc)?;
@@ -220,6 +223,7 @@ impl Dx12Texture {
                 copy_subrects: Mutex::new(Vec::new()),
                 device: device.clone(),
                 heaps: Arc::clone(heaps),
+                sync: Arc::downgrade(sync),
                 hub: OnceLock::new(),
                 counters: OnceLock::new(),
                 default_view: None,
@@ -233,16 +237,18 @@ impl Dx12Texture {
     pub(crate) fn from_existing(
         device: ID3D12Device,
         heaps: Arc<DescriptorHeaps>,
+        sync: &Arc<Dx12SyncState>,
         resource: ID3D12Resource,
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
         initial_state: D3D12_RESOURCE_STATES,
     ) -> Self {
-        Self::from_existing_plane(device, heaps, resource, desc, initial_state, 0)
+        Self::from_existing_plane(device, heaps, sync, resource, desc, initial_state, 0)
     }
 
     pub(crate) fn from_existing_plane(
         device: ID3D12Device,
         heaps: Arc<DescriptorHeaps>,
+        sync: &Arc<Dx12SyncState>,
         resource: ID3D12Resource,
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
         initial_state: D3D12_RESOURCE_STATES,
@@ -273,6 +279,7 @@ impl Dx12Texture {
                 copy_subrects: Mutex::new(Vec::new()),
                 device,
                 heaps,
+                sync: Arc::downgrade(sync),
                 hub: OnceLock::new(),
                 counters: OnceLock::new(),
                 default_view: None,
@@ -280,6 +287,22 @@ impl Dx12Texture {
                 _live: None,
             }),
         }
+    }
+
+    /// Validates device ownership and `COPY_DST` usage for `write_texture`.
+    #[inline]
+    pub(crate) fn check_write(&self, expected: &Arc<Dx12SyncState>) -> Result<(), Dx12Error> {
+        if !std::ptr::eq(self.sync.as_ptr(), Arc::as_ptr(expected)) {
+            return Err(Dx12Error::InvalidArgument(
+                "write_texture texture belongs to a different device".into(),
+            ));
+        }
+        if !self.usage.contains(types::TextureUsages::COPY_DST) {
+            return Err(Dx12Error::InvalidArgument(
+                "write_texture destination lacks COPY_DST".into(),
+            ));
+        }
+        Ok(())
     }
 
     #[inline] #[must_use] pub fn size(&self) -> types::Extent3d { self.size }

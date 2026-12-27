@@ -954,7 +954,7 @@ fn mapped_range_exclusivity_present_barrier_and_color_space_guards() {
         .create_buffer(&BufferDescriptor {
             label: Some("excl_upload"),
             size: 128,
-            usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+            usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
             mapped_at_creation: true,
         })
         .expect("excl_upload");

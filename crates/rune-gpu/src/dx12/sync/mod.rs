@@ -566,28 +566,13 @@ impl Dx12Queue {
     }
 
     pub fn write_buffer(&self, buffer: &Dx12Buffer, offset: u64, data: &[u8]) -> Result<(), Dx12Error> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        self.sync
-            .upload_ring
-            .stage_buffer_write(&self.sync.device, buffer, offset, data)
+        self.sync.upload_ring.stage_buffer_write(&self.sync.device, &self.sync, buffer, offset, data)
     }
 
     pub(crate) fn alloc_buffer_write(
         &self, buffer: &Dx12Buffer, offset: u64, size: u64,
     ) -> Result<UploadSlice, Dx12Error> {
-        let wrong_dev = || Dx12Error::InvalidArgument("write_buffer buffer belongs to a different device".into());
-        let sync = buffer.upgrade_sync().map_err(|_| wrong_dev())?;
-        if !Arc::ptr_eq(&sync, &self.sync) { return Err(wrong_dev()); }
-        if !buffer.usage().contains(types::BufferUsages::COPY_DST) {
-            return Err(Dx12Error::InvalidArgument("write_buffer destination lacks COPY_DST".into()));
-        }
-        if !offset.is_multiple_of(types::COPY_BUFFER_ALIGNMENT)
-            || !size.is_multiple_of(types::COPY_BUFFER_ALIGNMENT)
-        {
-            return Err(Dx12Error::InvalidArgument("write_buffer offset and size must be 4-byte aligned".into()));
-        }
+        buffer.check_write(&self.sync, offset, size)?;
         let upcoming = self.sync.fence.last_submitted().saturating_add(1);
         ensure_buffer_submittable(buffer, upcoming)?;
         if buffer.heap_type == D3D12_HEAP_TYPE_UPLOAD
@@ -617,7 +602,7 @@ impl Dx12Queue {
         size: types::Extent3d,
     ) -> Result<(), Dx12Error> {
         self.sync.upload_ring.stage_texture_write(
-            &self.sync.device, dst, mip_level, origin, aspect, data, layout, size,
+            &self.sync.device, &self.sync, dst, mip_level, origin, aspect, data, layout, size,
         )
     }
 
@@ -676,10 +661,12 @@ impl Dx12Queue {
             let upcoming_serial = self.sync.fence.last_submitted().saturating_add(1);
             for cb in user_buffers.iter().flatten() {
                 for buf in &cb.scratch.retained.buffers {
+                    buf.check_device(&self.sync, "submit")?;
                     ensure_buffer_submittable(buf, upcoming_serial)?;
                 }
                 for bg in &cb.scratch.retained.bind_groups {
                     for (buf, _) in bg.buffers_to_bind.iter() {
+                        buf.check_device(&self.sync, "submit")?;
                         ensure_buffer_submittable(buf, upcoming_serial)?;
                     }
                 }
@@ -693,6 +680,7 @@ impl Dx12Queue {
             let mut preamble = PendingPreamble::new(&self.sync);
             if self.sync.upload_ring.has_staged() {
                 self.sync.upload_ring.try_for_each_staged_buffer_destination(|buf| {
+                    buf.check_device(&self.sync, "submit")?;
                     ensure_staged_buffer_submittable(buf, upcoming_serial)
                 })?;
                 staged_uploads = self.sync.upload_ring.flush_staged_copies(

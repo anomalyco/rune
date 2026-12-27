@@ -532,3 +532,152 @@ fn dropped_staging_handle_before_submit_copies_and_recycles() {
 
     drop((rb_small, rb_large, queue, device, instance));
 }
+
+#[test]
+fn cross_device_usage_heap_and_alignment_guards_reject_invalid_ops() {
+    use std::sync::atomic::Ordering;
+    use crate::dx12::Dx12Error;
+    use crate::dx12::command::validate::validate_indirect_buffer;
+    use crate::dx12::device::CommandSignatures;
+    use crate::types::TextureDescriptor;
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })
+        .expect("select WARP adapter");
+    let (dev_a, q_a) = adapter
+        .request_device(&DeviceDescriptor { label: Some("dx12_guard_a"), ..Default::default() })
+        .expect("create WARP device A");
+    let (dev_b, q_b) = adapter
+        .request_device(&DeviceDescriptor { label: Some("dx12_guard_b"), ..Default::default() })
+        .expect("create WARP device B");
+
+    let mk_buf = |dev: &Dx12Device, size: u64, usage: BufferUsages| {
+        dev.create_buffer(&BufferDescriptor { label: None, size, usage, mapped_at_creation: false })
+            .expect("create buffer")
+    };
+    let mk_tex = |dev: &Dx12Device, usage: TextureUsages| {
+        dev.create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage,
+            view_formats: &[] as &[TextureFormat],
+        })
+        .expect("create texture")
+    };
+    let is_invalid = |r: Result<(), Dx12Error>, needle: &str| {
+        matches!(r, Err(Dx12Error::InvalidArgument(ref m)) if m.contains(needle))
+    };
+
+    let buf_a = mk_buf(&dev_a, 64, BufferUsages::COPY_SRC | BufferUsages::COPY_DST);
+    let dst_a = mk_buf(&dev_a, 64, BufferUsages::COPY_DST);
+    let src_only_a = mk_buf(&dev_a, 64, BufferUsages::COPY_SRC);
+    let buf_b = mk_buf(&dev_b, 64, BufferUsages::COPY_SRC | BufferUsages::COPY_DST);
+
+    // Queue::write_buffer: device ownership (including empty), COPY_DST, 4-byte alignment, bounds.
+    assert!(is_invalid(q_a.write_buffer(&buf_b, 0, &[1, 2, 3, 4]), "different device"));
+    assert!(is_invalid(q_a.write_buffer(&buf_b, 0, &[]), "different device"));
+    assert!(is_invalid(q_a.write_buffer(&src_only_a, 0, &[1, 2, 3, 4]), "COPY_DST"));
+    assert!(is_invalid(q_a.write_buffer(&buf_a, 2, &[1, 2, 3, 4]), "4-byte aligned"));
+    assert!(is_invalid(q_a.write_buffer(&buf_a, 0, &[1, 2, 3]), "4-byte aligned"));
+    assert!(is_invalid(q_a.write_buffer(&buf_a, 68, &[]), "out of bounds"));
+    assert!(!dev_a.sync.upload_ring.has_staged());
+
+    // Queue::write_texture: device ownership (even on singleton WARP ID3D12Device) and COPY_DST.
+    let tex_b = mk_tex(&dev_b, TextureUsages::COPY_DST);
+    let tex_no_dst_a = mk_tex(&dev_a, TextureUsages::TEXTURE_BINDING);
+    let layout = TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) };
+    let ext = Extent3d { width: 4, height: 4, depth_or_array_layers: 1 };
+    assert!(is_invalid(
+        q_a.write_texture(&tex_b, 0, Origin3d::ZERO, &[0; 64], layout, ext),
+        "different device"
+    ));
+    assert!(is_invalid(
+        q_a.write_texture(&tex_no_dst_a, 0, Origin3d::ZERO, &[0; 64], layout, ext),
+        "COPY_DST"
+    ));
+    assert!(!dev_a.sync.upload_ring.has_staged());
+
+    // CommandEncoder::copy_buffer_to_buffer and clear_buffer.
+    let mut enc_a = dev_a
+        .create_command_encoder(&CommandEncoderDescriptor::default())
+        .expect("enc_a");
+    assert!(is_invalid(enc_a.copy_buffer_to_buffer(&buf_b, 0, &dst_a, 0, 16), "different device"));
+    assert!(is_invalid(enc_a.copy_buffer_to_buffer(&buf_a, 0, &buf_b, 0, 16), "different device"));
+    assert!(is_invalid(enc_a.copy_buffer_to_buffer(&dst_a, 0, &buf_a, 0, 16), "COPY_SRC"));
+    assert!(is_invalid(enc_a.copy_buffer_to_buffer(&buf_a, 0, &src_only_a, 0, 16), "COPY_DST"));
+    assert!(is_invalid(enc_a.copy_buffer_to_buffer(&buf_a, 2, &dst_a, 0, 16), "4-byte aligned"));
+    assert!(is_invalid(enc_a.copy_buffer_to_buffer(&buf_a, 0, &dst_a, 2, 16), "4-byte aligned"));
+    assert!(is_invalid(enc_a.copy_buffer_to_buffer(&buf_a, 0, &dst_a, 0, 6), "4-byte aligned"));
+    assert!(is_invalid(enc_a.copy_buffer_to_buffer(&buf_a, 68, &dst_a, 0, 0), "out of bounds"));
+
+    assert!(is_invalid(enc_a.clear_buffer(&buf_b, 0, Some(16)), "different device"));
+    assert!(is_invalid(enc_a.clear_buffer(&src_only_a, 0, Some(16)), "COPY_DST"));
+    assert!(is_invalid(enc_a.clear_buffer(&buf_a, 2, Some(16)), "4-byte aligned"));
+    assert!(is_invalid(enc_a.clear_buffer(&buf_a, 0, Some(6)), "4-byte aligned"));
+    assert!(is_invalid(enc_a.clear_buffer(&buf_a, 68, None), "out of bounds"));
+    assert!(is_invalid(enc_a.clear_buffer(&buf_a, 68, Some(0)), "out of bounds"));
+    drop(enc_a);
+
+    // Queue::submit defense-in-depth rejects command buffers retaining foreign-device buffers.
+    let mut enc_b = dev_b
+        .create_command_encoder(&CommandEncoderDescriptor::default())
+        .expect("enc_b");
+    enc_b.clear_buffer(&buf_b, 0, Some(16)).expect("record clear on B");
+    let cb_b = enc_b.finish().expect("finish B");
+    assert!(matches!(
+        q_a.submit([cb_b]),
+        Err(Dx12Error::InvalidArgument(ref m)) if m.contains("different device")
+    ));
+    assert_eq!(buf_b.last_used_serial.load(Ordering::Acquire), 0);
+
+    // Pass index and indirect buffers: device ownership, usage, and READBACK heap rejection.
+    let rb_idx = mk_buf(&dev_a, 64, BufferUsages::MAP_READ | BufferUsages::INDEX);
+    let rb_ind = mk_buf(&dev_a, 64, BufferUsages::MAP_READ | BufferUsages::INDIRECT);
+    let idx_b = mk_buf(&dev_b, 64, BufferUsages::INDEX);
+    let ind_b = mk_buf(&dev_b, 64, BufferUsages::INDIRECT);
+    let ind_a = mk_buf(&dev_a, 64, BufferUsages::INDIRECT);
+    assert!(is_invalid(
+        idx_b.check_pass_input(&dev_a.sync, BufferUsages::INDEX, "index", "INDEX"),
+        "different device"
+    ));
+    assert!(is_invalid(
+        buf_a.check_pass_input(&dev_a.sync, BufferUsages::INDEX, "index", "INDEX"),
+        "INDEX"
+    ));
+    assert!(is_invalid(
+        rb_idx.check_pass_input(&dev_a.sync, BufferUsages::INDEX, "index", "INDEX"),
+        "READBACK"
+    ));
+    assert!(is_invalid(
+        validate_indirect_buffer(&ind_b, &dev_a.sync, 0, CommandSignatures::DRAW_STRIDE),
+        "different device"
+    ));
+    assert!(is_invalid(
+        validate_indirect_buffer(&buf_a, &dev_a.sync, 0, CommandSignatures::DRAW_STRIDE),
+        "INDIRECT"
+    ));
+    assert!(is_invalid(
+        validate_indirect_buffer(&rb_ind, &dev_a.sync, 0, CommandSignatures::DRAW_STRIDE),
+        "READBACK"
+    ));
+    assert!(validate_indirect_buffer(&ind_a, &dev_a.sync, 0, CommandSignatures::DRAW_STRIDE).is_ok());
+    assert!(is_invalid(
+        validate_indirect_buffer(&ind_a, &dev_a.sync, 2, CommandSignatures::DRAW_STRIDE),
+        "4-byte aligned"
+    ));
+    assert!(is_invalid(
+        validate_indirect_buffer(&ind_a, &dev_a.sync, 52, CommandSignatures::DRAW_STRIDE),
+        "exceed buffer size"
+    ));
+
+    drop((ind_a, ind_b, idx_b, rb_ind, rb_idx, tex_no_dst_a, tex_b, buf_b, src_only_a, dst_a, buf_a));
+    drop((q_b, dev_b, q_a, dev_a, adapter, instance));
+}
