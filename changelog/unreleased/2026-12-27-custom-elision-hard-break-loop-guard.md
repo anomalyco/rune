@@ -1,0 +1,1 @@
+- Text layout (`rune-runtime`): break out of bounded prefix-expansion loops in `clamp_middle_tail_custom` and `try_layout_custom_clamped_probe` when `hard_break_prefix_end` stops advancing the prefix end, preventing a 100% CPU hang with a custom `TextMeasurer` on early hard breaks followed by whitespace (#12313).

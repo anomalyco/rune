@@ -142,3 +142,90 @@ fn fixed_tail_middle_elision_terminates_on_whitespace_after_max_lines_newline() 
         "whitespace after max_lines newline must terminate immediately (lay={h_lay}B cut={h_cut}B)"
     );
 }
+
+#[test]
+fn custom_fixed_tail_middle_elision_terminates_on_whitespace_after_max_lines_newline() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::runtime::{Cx, Env, Runtime};
+    use crate::text::{
+        FontConfig, LineEnd, MeasuredLine, MeasuredText, TextLayout, TextMeasureRequest,
+        TextMeasurer, TextSystem,
+    };
+    use crate::{El, MiddleTruncate, TextStyle, col, text};
+
+    struct NewlineMeasurer(Rc<Cell<usize>>);
+
+    impl TextMeasurer for NewlineMeasurer {
+        fn layout(&self, req: &TextMeasureRequest<'_>) -> Option<MeasuredText> {
+            let n = self.0.get() + 1;
+            assert!(n < 128, "custom middle-elision probe loop did not terminate");
+            self.0.set(n);
+            let s = req.display;
+            let mut lines = Vec::new();
+            let mut start = 0usize;
+            let mut top = 0.0f32;
+            for (i, b) in s.bytes().enumerate() {
+                if b == b'\n' {
+                    let adv = (s[start..i].chars().count() as f32) * 8.0;
+                    lines.push(MeasuredLine {
+                        bytes: start..i,
+                        end: LineEnd::HardBreak,
+                        top,
+                        height: 16.0,
+                        baseline: top + 12.0,
+                        advance: adv,
+                        full_advance: adv,
+                        clusters: Vec::new(),
+                        carets: Vec::new(),
+                    });
+                    top += 16.0;
+                    start = i + 1;
+                }
+            }
+            let adv = (s[start..].chars().count() as f32) * 8.0;
+            lines.push(MeasuredLine {
+                bytes: start..s.len(),
+                end: LineEnd::EndOfText,
+                top,
+                height: 16.0,
+                baseline: top + 12.0,
+                advance: adv,
+                full_advance: adv,
+                clusters: Vec::new(),
+                carets: Vec::new(),
+            });
+            Some(MeasuredText { lines })
+        }
+    }
+
+    fn view(s: &String, _: &mut Cx<String>) -> El {
+        let st = TextStyle::new(13.0, 400.0).lh(16.0);
+        col().w_full().child(
+            text(s.as_str())
+                .key("t")
+                .w(360.0)
+                .font(st)
+                .max_lines(2)
+                .elide_middle_with(MiddleTruncate::tail(20).ellipsis("...")),
+        )
+    }
+
+    let tail = "final_budget_v3.xlsx";
+    let huge = format!("line0\nline1\n   {}{tail}", "padding ".repeat(600));
+    let calls = Rc::new(Cell::new(0));
+    let ts = TextSystem::with_config(
+        FontConfig::new().measurer(Rc::new(NewlineMeasurer(Rc::clone(&calls)))),
+    );
+    let mut rt = Runtime::with_text(huge, view, (400.0, 400.0), Env::new(true, 1.0), ts);
+    rt.frame(0.0);
+
+    let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let e = n.elided.expect("custom fixed-tail middle elision");
+    let spec = n.text().unwrap();
+    let line_count = n.text_layout().and_then(TextLayout::custom).unwrap().lines.len();
+    assert_eq!(e.drawn_text(spec, spec.content_str()), format!("line0\nline1...{tail}"));
+    assert_eq!(line_count, 2);
+    assert!(calls.get() > 0);
+}
