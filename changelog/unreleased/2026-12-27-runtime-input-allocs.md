@@ -1,0 +1,1 @@
+- **runtime:** Avoided boxing `TxCold` on every key/IME dispatch for `input_visual` (and skipped boxing a destination `TxCold` when merging a clean child transaction), and preserved `ActionQueue` backing capacity across timer catch-up, scroll-observer sync, deferred touch hold, and popup-release drains (#12327, #12328).

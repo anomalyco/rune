@@ -59,6 +59,29 @@ fn hot_requests_and_reads_box_nothing() {
 }
 
 #[test]
+fn scoped_input_visual_does_not_box_tx_cold() {
+    let tx = Tx::default();
+    let snap = std::rc::Rc::new(InputVisualSnapshot {
+        path: "root/field".to_owned(),
+        key: Some("field".to_owned()),
+        source: InputVisualSource::Computed(1, 3),
+        caret: 0,
+        affinity: Default::default(),
+        caret_rect: Some([4.0, 8.0, 1.5, 16.0]),
+    });
+    {
+        let _guard = Tx::scope_input_visual(Some(snap));
+        assert_eq!(tx.input_visual_line("field"), Some((1, 3)));
+        assert_eq!(tx.input_at_visual_edge("field", true), Some(false));
+        assert_eq!(tx.input_at_visual_edge("field", false), Some(false));
+        assert_eq!(tx.input_caret("field"), Some([4.0, 8.0, 1.5, 16.0]));
+        assert!(tx.cold.is_none(), "input_visual scope must not box TxCold");
+    }
+    assert_eq!(tx.input_visual_line("field"), None);
+    assert!(tx.cold.is_none());
+}
+
+#[test]
 fn drag_context_stays_inline() {
     let tx = Tx {
         drop_point: Some(Box::new({ let mut _v = PointerEvent::default(); _v.x = 1.0; _v.y = 2.0; _v.w = 3.0; _v.h = 4.0; _v.window_x = 1.0; _v.window_y = 2.0; _v })),

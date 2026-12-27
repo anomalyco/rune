@@ -347,9 +347,8 @@ impl RuntimeCore {
             // belong to prior layout, paint, scroll, or pointer state rather than input timed
             // at `target`. Deliver them first so a timer sub-step cannot queue a newer report
             // ahead of an older held one.
-            let mut input = Vec::new();
-            for q in std::mem::take(&mut self.frame.queue) {
-                if matches!(
+            let is_immediate = |q: &crate::runtime::Queued| {
+                matches!(
                     q.action,
                     Action::HoverChange(..)
                         | Action::PressingChange(..)
@@ -371,12 +370,22 @@ impl RuntimeCore {
                         | Action::SelectionChange(..)
                         | Action::AnimComplete { .. }
                 ) || (!q.input && matches!(q.action, Action::Hover(..)))
-                {
-                    self.frame.queue.push_queued(q);
-                } else {
-                    input.push(q);
+            };
+            let mut taken = self.take_action_queue().into_vec();
+            let mut input = if taken.iter().any(is_immediate) {
+                let mut held = Vec::new();
+                for q in taken.drain(..) {
+                    if is_immediate(&q) {
+                        self.frame.queue.push_queued(q);
+                    } else {
+                        held.push(q);
+                    }
                 }
-            }
+                self.recycle_action_vec(taken);
+                held
+            } else {
+                taken
+            };
             let mut catch_up = catch_up;
             while let Some(at) = self.timer_step(target) {
                 let step = at - self.clock;
@@ -384,7 +393,18 @@ impl RuntimeCore {
                 catch_up -= old;
                 self.frame_step(app, step, old, step - old);
             }
-            self.frame.queue.extend(input);
+            if !input.is_empty() {
+                if self.frame.queue.is_empty() && self.frame.queue.capacity() < input.capacity() {
+                    let prev = std::mem::replace(
+                        &mut self.frame.queue,
+                        crate::runtime::ActionQueue::from_vec(input),
+                    );
+                    self.recycle_action_queue(prev);
+                } else {
+                    self.frame.queue.extend(input.drain(..));
+                    self.recycle_action_vec(input);
+                }
+            }
             let step = target - self.clock;
             let old = step.min(catch_up);
             let animating = self.frame_step(app, step, old, step - old);

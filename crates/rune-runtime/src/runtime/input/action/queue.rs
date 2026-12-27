@@ -409,6 +409,7 @@ impl ActionQueue {
         std::collections::VecDeque::from(self.items)
     }
     #[inline] #[doc(hidden)] pub fn capacity(&self) -> usize { self.items.capacity() }
+    #[inline] #[doc(hidden)] pub fn from_vec(items: Vec<Queued>) -> Self { Self { items, paste_resolved_len: 0 } }
     #[inline] #[doc(hidden)] pub fn from_empty_vec(mut items: Vec<Queued>) -> Self { items.clear(); Self { items, paste_resolved_len: 0 } }
     #[inline] #[doc(hidden)] pub fn into_vec(self) -> Vec<Queued> { self.items }
     #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub fn items_ptr(&self) -> *const Queued { self.items.as_ptr() }
@@ -524,7 +525,9 @@ impl IntoIterator for ActionQueue {
 }
 
 #[doc(hidden)] pub fn merge(tx: &mut Tx, mut one: Tx) {
-    if let Some(one) = one.cold.take() {
+    if let Some(one) = one.cold.take()
+        && (tx.cold.is_some() || one.trace.is_some() || !one.is_clean_for_text_coalesce())
+    {
         tx.cold_mut().merge(*one);
     }
     tx.wakes.extend(one.wakes);

@@ -328,7 +328,7 @@ impl Tx {
     /// [`Runtime::input_visual_line`](crate::Runtime::input_visual_line) to query any mounted
     /// field outside a handler.
     pub fn input_visual_line(&self, key: &str) -> Option<(usize, usize)> {
-        let snap = self.cold()?.input_visual.as_deref()?;
+        let snap = current_input_visual()?;
         snap.matches(key).then(|| snap.visual_line())
     }
 
@@ -367,7 +367,7 @@ impl Tx {
     /// # assert_eq!(rt.state.history_up, 1);
     /// ```
     pub fn input_at_visual_edge(&self, key: &str, top: bool) -> Option<bool> {
-        let snap = self.cold()?.input_visual.as_deref()?;
+        let snap = current_input_visual()?;
         snap.matches(key).then(|| snap.at_visual_edge(top))
     }
 
@@ -383,19 +383,55 @@ impl Tx {
     /// [`Tx::text_offset_on_edge_line`](crate::Tx::text_offset_on_edge_line) to preserve the
     /// caret column across sibling text fields in one commit.
     pub fn input_caret(&self, key: &str) -> Option<[f32; 4]> {
-        let snap = self.cold()?.input_visual.as_deref()?;
+        let snap = current_input_visual()?;
         snap.matches(key).then_some(snap.caret_rect).flatten()
+    }
+
+    /// Scopes the focused text field's visual snapshot for the duration of a synchronous key
+    /// dispatch without boxing [`TxCold`](super::TxCold), restoring the prior snapshot on drop
+    /// (including across unwinds).
+    #[doc(hidden)] pub fn scope_input_visual(
+        snapshot: Option<std::rc::Rc<InputVisualSnapshot>>,
+    ) -> InputVisualGuard {
+        let prev = ACTIVE_INPUT_VISUAL
+            .try_with(|slot| slot.replace(snapshot))
+            .ok()
+            .flatten();
+        InputVisualGuard(prev)
     }
 
     #[doc(hidden)] pub fn replace_input_visual(
         &mut self,
         snapshot: Option<std::rc::Rc<InputVisualSnapshot>>,
     ) -> Option<std::rc::Rc<InputVisualSnapshot>> {
-        match (self.cold.as_deref_mut(), snapshot) {
-            (Some(cold), next) => std::mem::replace(&mut cold.input_visual, next),
-            (None, Some(next)) => self.cold_mut().input_visual.replace(next),
-            (None, None) => None,
-        }
+        ACTIVE_INPUT_VISUAL
+            .try_with(|slot| slot.replace(snapshot))
+            .ok()
+            .flatten()
+    }
+}
+
+rune_core::tls::thread_local! {
+    /// Active key-dispatch [`InputVisualSnapshot`], kept in TLS rather than `TxCold` so every
+    /// key/IME dispatch avoids boxing a multi-kilobyte `TxCold` and `size_of::<Tx>()` stays fixed.
+    static ACTIVE_INPUT_VISUAL: std::cell::RefCell<Option<std::rc::Rc<InputVisualSnapshot>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn current_input_visual() -> Option<std::rc::Rc<InputVisualSnapshot>> {
+    ACTIVE_INPUT_VISUAL
+        .try_with(|slot| slot.borrow().clone())
+        .ok()
+        .flatten()
+}
+
+/// RAII guard restoring the previous key-dispatch [`InputVisualSnapshot`] on drop.
+#[doc(hidden)] pub struct InputVisualGuard(Option<std::rc::Rc<InputVisualSnapshot>>);
+
+impl Drop for InputVisualGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        ACTIVE_INPUT_VISUAL.try_with(|slot| slot.replace(prev)).ok();
     }
 }
 

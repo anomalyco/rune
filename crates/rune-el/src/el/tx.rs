@@ -49,7 +49,7 @@ pub use focus::{FocusAsk, MenuReturnFocusOp, SelectRequest};
 #[doc(hidden)] pub use hover::{HoverSnapshot, innermost_key as innermost_hover_key};
 pub use keymap::{KeymapSnapshot, KeymapTxOp};
 pub use keys::InputCause;
-#[doc(hidden)] pub use keys::{InputVisualSnapshot, InputVisualSource};
+#[doc(hidden)] pub use keys::{InputVisualGuard, InputVisualSnapshot, InputVisualSource};
 pub use press::PressActivation;
 pub use scroll::{ScrollFling, ScrollGlide, WheelForward};
 pub use wake::WakeKey;
