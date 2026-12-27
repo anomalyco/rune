@@ -217,9 +217,7 @@ impl TextSystem {
         let (preferred_emoji, selected_emoji_sans, selected_emoji_mono, keyboard_families) =
             self.resolve_route_families(scratch, style.family, has_mono_span);
         let unligated: std::borrow::Cow<'_, [crate::engine::Feature]> = if mono_style && !features.is_empty() {
-            std::borrow::Cow::Owned(
-                features.iter().chain(&crate::layout::span::LIGATURES_OFF).copied().collect(),
-            )
+            std::borrow::Cow::Owned(crate::layout::span::with_ligatures_off(features))
         } else {
             std::borrow::Cow::Borrowed(&crate::layout::span::LIGATURES_OFF[..])
         };
