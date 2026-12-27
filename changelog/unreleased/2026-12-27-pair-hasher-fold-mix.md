@@ -1,0 +1,1 @@
+- **`rune-el`: replace dual SipHash-1-3 in `PairHasher` with a 128-bit folded-multiply hasher (#10386).** `PairHasher` now uses a safe, zero-dependency, process-seeded, chunk-invariant 128-bit folded-multiply compressor in `memo/pair_hasher.rs` with direct integer write fast paths and no caller-facing API changes.
