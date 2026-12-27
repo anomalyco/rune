@@ -152,8 +152,14 @@ fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize
     if !p.is_shaped() || p.is_blank() || p.extra.is_some() || !is_outside(qy, p.height, ctx.keep_rows) || overlaps_pinned(ps, pe, ctx.pinned) || (ctx.by_line && p.flow() == Flow::Rtl) {
         return None;
     }
-    if !ctx.layout_spans.is_empty() && spans_in(ctx.layout_spans, ps, pe, &[], ctx.disjoint_spans).next().is_some() {
-        return None;
+    let mut has_cell_span = false;
+    if !ctx.layout_spans.is_empty() {
+        for s in spans_in(ctx.layout_spans, ps, pe, &[], ctx.disjoint_spans) {
+            if !ctx.disjoint_spans || p.flow() != Flow::Ltr || !ctx.ascii.span_keeps_cells(&s) {
+                return None;
+            }
+            has_cell_span = true;
+        }
     }
     let words = ctx.content.get(ps..pe)?;
     if p.visual_lines() == 1 && p.y_frac == 0.0
@@ -171,7 +177,7 @@ fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize
             stats.protected_bytes += pe - ps;
             return None;
         }
-        if p.flow() == Flow::Ltr && words.len() >= GROUP_MIN_BYTES
+        if !has_cell_span && p.flow() == Flow::Ltr && words.len() >= GROUP_MIN_BYTES
             && let Some(fw) = ctx.fixed_wrap
             && !fw.wrap_anywhere
             && let Some(plan) = ctx.group_plan
@@ -184,7 +190,7 @@ fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize
         }
         return Some(([ww, ww], 1, false));
     }
-    if p.flow() == Flow::Ltr
+    if !has_cell_span && p.flow() == Flow::Ltr
         && let Some(fw) = ctx.fixed_wrap
     {
         let (widths, lines, fresh) = if let Some((w, l)) = old_wc.and_then(|(wc, s)| wc.lookup_hit(s, ps, pe - ps, fw.max_width)) {
@@ -452,6 +458,9 @@ impl TextSystem {
             if let Some(k) = laid.keyed.as_ref() { k.evict_state.set(Some((stamp, EVICT_DONE, 0, 0))); }
             return false;
         };
+        if let Some(k) = laid.keyed.as_ref() && let Some(spans) = k.spans.as_deref() {
+            self.warm_ascii_span_cells(&ascii, meta.style, laid.scale, meta.wrap_anywhere, &meta.element_features, spans, k.disjoint_spans);
+        }
         let (has_no_spans, narrow_floor) = {
             let k = laid.keyed.as_ref().expect("checked Some");
             let nf = bounded

@@ -404,7 +404,7 @@ pub struct AsciiLine {
     /// True when the style's shaped span metrics carry non-zero `letter_spacing`.
     pub(in crate::paragraphs) has_letter_spacing: bool,
     /// True when active LTR substitutions keep every printable ASCII advance unchanged (fixed-pitch).
-    pub(in crate::paragraphs) ltr_substitutions_keep_advances: bool,
+    pub(in crate::paragraphs) ltr_substitutions_keep_advances: bool, pub(in crate::paragraphs) extents: [f32; 2], pub(in crate::paragraphs) span_cells: std::cell::RefCell<super::span_cells::SpanCellCache>,
     pub(in crate::paragraphs) empty: Rc<BrokenParagraph>,
 }
 

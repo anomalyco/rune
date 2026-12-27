@@ -186,6 +186,9 @@ impl TextSystem {
         } else {
             None
         };
+        if let Some(m) = probe_ascii.as_deref() {
+            self.warm_ascii_span_cells(m, style, scale, spec.wrap_anywhere, spec.element_features, layout_spans, layout_disjoint);
+        }
         let mut wrap_stage = lazy::WrapStage::for_existing(
             prev_ref.lazy.as_deref().filter(|_| prev_ref.shaped_epoch.get() == epoch_start).and_then(|lz| lz.wrap_cache.as_ref()),
             None,

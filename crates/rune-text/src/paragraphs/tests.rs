@@ -254,7 +254,7 @@ fn interior_disjoint_overlapping_multiline_and_input_spans_keep_waiting_runs_spa
         Span::new(starts[160].0, starts[160].1).color(Color::WHITE),
         Span::new(starts[170].1, starts[170].1 + 1).underline(Color::BLACK),
         Span::new(starts[200].0, starts[200].1).bold().size(22.0),
-        Span::new(starts[280].0 + 2, starts[282].1 - 2).italic(),
+        Span::new(starts[280].0 + 2, starts[282].1 - 2).italic().underline(Color::BLACK),
     ];
     let mut ts = mono_text_system();
     let tl = ts.layout_text(&rich_input(&content, &disjoint, style, true, TextDir::Auto), false, scale, max_w, Alignment::Start, None);

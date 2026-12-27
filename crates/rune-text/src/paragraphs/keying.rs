@@ -229,20 +229,27 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
         if let Some(r) = runs.as_ref() {
             // A measure of the narrowest width is never shown: none of its lines needs shaping.
             let near = r.edit && !(!spec.wrap_anywhere && r.ascii.narrow(r.max_width)) && (j < r.eager.0 || j + r.eager.1 >= lines);
-            let has_span = if layout_spans.is_empty() {
-                false
+            let (has_span, has_cell_span) = if layout_spans.is_empty() {
+                (false, false)
             } else if disjoint_spans {
                 while span_cursor < layout_spans.len() && (layout_spans[span_cursor].end as usize) <= a {
                     span_cursor += 1;
                 }
-                layout_spans.get(span_cursor).is_some_and(|s| (s.start as usize) < b && a < s.end as usize)
+                let (mut blocked, mut cell, mut ci) = (false, false, span_cursor);
+                while let Some(s) = layout_spans.get(ci) && (s.start as usize) < b {
+                    if a < s.end as usize {
+                        if r.ascii.span_keeps_cells(s) { cell = true; } else { blocked = true; break; }
+                    }
+                    ci += 1;
+                }
+                (blocked, cell)
             } else {
-                layout_spans.iter().any(|s| (s.start as usize) < b && a < s.end as usize)
+                (layout_spans.iter().any(|s| (s.start as usize) < b && a < s.end as usize), false)
             };
             let floor = run.filter(|g| !g.7).map_or(0.0, |g| g.3[0]);
             let printable = known.map(|f| f & PRINTABLE != 0);
             let tab_ok = known.map(|f| f & (PRINTABLE | TAB_ASCII) != 0);
-            let cached_row = if !near && !has_span && !is_narrow && words.len() >= lazy::GROUP_MIN_BYTES
+            let cached_row = if !near && !has_span && !has_cell_span && !is_narrow && words.len() >= lazy::GROUP_MIN_BYTES
                 && forced.unwrap_or(last_flow) == Flow::Ltr
                 && let Some(fw) = r.fixed_wrap
                 && let Some(wl) = wrap_lookup.as_mut()
@@ -258,13 +265,13 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
             let mut row_cached = cached_row.is_some();
             let mut groups_failed = false;
             let active_pairs = if allow_pairs { r.pairs } else { None };
-            let fits = if near || has_span || words.is_empty() || (spec.by_line && flow == Flow::Rtl) {
+            let fits = if near || has_span || words.is_empty() || (spec.by_line && flow == Flow::Rtl) || (has_cell_span && flow != Flow::Ltr) {
                 None
             } else if let Some((vlines, widths, _)) = cached_row {
                 Some(grouped_row_fits(r.ascii, words.len(), floor, r.max_width, vlines, widths, line_h))
             } else if is_narrow {
                 (printable != Some(false) && spec.hanging_indent.is_none()).then(|| r.ascii.narrowest(words, floor)).flatten().map(|(h, w)| (h, [w, w], 1u32, false))
-            } else if group_first_ok && printable != Some(false) && flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
+            } else if !has_cell_span && group_first_ok && printable != Some(false) && flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
                 && let Some(fw) = r.fixed_wrap
                 && let Some(plan) = group_plan
                 && wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups)
@@ -299,14 +306,14 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
                 && lazy::AsciiRowBound::try_skip_slot(&mut row_bound, words.as_bytes(), g.3, r.max_width)
             {
                 Some((r.ascii.height, [g.3[0], g.3[0]], 1u32, false))
-            } else if overflow_first_ok && printable != Some(false) && flow == Flow::Ltr
+            } else if !has_cell_span && overflow_first_ok && printable != Some(false) && flow == Flow::Ltr
                 && let Some(fw) = r.fixed_wrap
                 && let Some((res, staged)) = lazy::WrapCacheLookup::measure_overflow_for_keying(fw, r.ascii, words.as_bytes(), floor, active_pairs)
             {
                 if let (Some(m), Some(ws)) = (staged, wrap_stage.as_deref_mut()) { ws.push_row(a, words.len(), m, letter(), words.len() < raw_len); }
                 Some(res)
             } else if printable != Some(false) && let Some((h, w)) = r.ascii.one_line_with_pairs_dir(words, r.max_width, floor, printable == Some(true), active_pairs, require_exact_width, flow == Flow::Ltr) {
-                if !groups_failed && flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
+                if !has_cell_span && !groups_failed && flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
                     && let Some(fw) = r.fixed_wrap
                     && !fw.wrap_anywhere
                     && let Some(plan) = group_plan
@@ -318,7 +325,7 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
                     row_cached = true;
                 }
                 Some((h, [w, w], 1u32, false))
-            } else if flow == Flow::Ltr && tab_ok != Some(false) && let Some(fw) = r.fixed_wrap && (!fw.proportional || printable != Some(false))
+            } else if !has_cell_span && flow == Flow::Ltr && tab_ok != Some(false) && let Some(fw) = r.fixed_wrap && (!fw.proportional || printable != Some(false))
                 && let Some((m, has_g, exact)) = fw.measure_for_keying(r.ascii, words, tab_ok == Some(true), allow_bounded, require_exact_width, active_pairs, group_plan.filter(|_| !groups_failed && wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups)), &mut group_buf, &mut mono_sums)
             {
                 has_tab = m.has_tab;
@@ -327,7 +334,7 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
                     else { ws.push_row(a, words.len(), m, letter(), words.len() < raw_len); }
                 }
                 Some((m.height, m.widths, m.lines, true))
-            } else if forced != Some(Flow::Rtl) && !words.is_ascii()
+            } else if !has_cell_span && forced != Some(Flow::Rtl) && !words.is_ascii()
                 && let Some(m) = lazy::measure_latin1_row(r.ascii, words, r.max_width, r.fixed_wrap)
             {
                 flow = Flow::Ltr;

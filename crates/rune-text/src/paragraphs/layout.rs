@@ -377,10 +377,12 @@ impl TextSystem {
         let measuring = source.prev().is_some_and(|p| p.waiting()) && max_width == Some(0.0) && !spec.wrap_anywhere;
         let mut ascii: Option<Option<Rc<AsciiLine>>> = None;
         if can_defer && (measuring || edited > LAZY_MIN && count_newlines(&bytes[at..at + edited]) >= LAZY_MIN) {
-            ascii = Some(
-                self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features)
-                    .filter(|a| !spec.by_line || a.fixed_pitch),
-            );
+            let probed = self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features)
+                .filter(|a| !spec.by_line || a.fixed_pitch);
+            if let Some(m) = probed.as_deref() {
+                self.warm_ascii_span_cells(m, style, scale, spec.wrap_anywhere, spec.element_features, &layout_spans, layout_disjoint);
+            }
+            ascii = Some(probed);
         }
         // Read-only `by_line` blocks keep only the final line eager (for streaming `stream_height_lag`),
         // deferring all earlier eligible ASCII lines until `fill_visible_by_line` shapes visible rows;
@@ -413,7 +415,11 @@ impl TextSystem {
                     source.old_slice().len() - cand_tail_start
                 } else {
                     let tail_ascii = if can_defer && (measuring || content.len().saturating_sub(t) > LAZY_MIN && count_newlines(&bytes[t..]) >= LAZY_MIN) {
-                        ascii.get_or_insert_with(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch)).as_deref()
+                        let m = ascii.get_or_insert_with(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch)).as_deref();
+                        if let Some(m) = m {
+                            self.warm_ascii_span_cells(m, style, scale, spec.wrap_anywhere, spec.element_features, &layout_spans, layout_disjoint);
+                        }
+                        m
                     } else { None };
                     let tail_runs = if let Some(m) = tail_ascii {
                         let fw = fw_cfg(m);
