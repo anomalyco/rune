@@ -627,7 +627,9 @@ mod delta_codecs {
 mod packaging_codecs {
     use rune_json::Node;
 
-    use crate::packaging::bundle_receipt::{BundleReceiptArtifact, BundleReceiptDoc};
+    use crate::packaging::bundle_receipt::{
+        BundleReceiptArtifact, BundleReceiptDoc, BundleReceiptPatch,
+    };
 
     use crate::json::{JsonDecode, Obj};
 
@@ -659,6 +661,21 @@ mod packaging_codecs {
                 sha256: obj.opt("sha256")?,
                 blake3: obj.opt("blake3")?,
                 target_key: obj.opt("target_key")?,
+                patches: obj.def("patches")?,
+            })
+        }
+    }
+
+    impl JsonDecode for BundleReceiptPatch {
+        fn decode(node: Node<'_>) -> Result<Self, String> {
+            let obj = Obj::from_node(node, "BundleReceiptPatch")?;
+            Ok(Self {
+                format: obj.req("format")?,
+                path: obj.req("path")?,
+                bytes: obj.def("bytes")?,
+                sha256: obj.opt("sha256")?,
+                from_sha256: obj.req("from_sha256")?,
+                to_sha256: obj.opt("to_sha256")?,
             })
         }
     }

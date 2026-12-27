@@ -7,9 +7,9 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use crate::model::{Checksum, UpdateError};
+use crate::model::{Checksum, PatchFormat, UpdateError};
 
-use super::manifest::{TargetArtifactInput, sha256_reader};
+use super::manifest::{DeltaArtifactInput, TargetArtifactInput, sha256_reader};
 
 /// Parsed `<stem>.bundle.json` receipt emitted by `rune bundle`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +36,20 @@ pub struct BundleReceiptArtifact {
     pub blake3: Option<String>,
     /// Optional explicit manifest target key overriding format-derived naming.
     pub target_key: Option<String>,
+    /// Optional delta patches targeting this artifact from previous release payloads.
+    pub patches: Vec<BundleReceiptPatch>,
+}
+
+/// One delta patch entry attached to a [`BundleReceiptArtifact`] inside a `<stem>.bundle.json`
+/// receipt (for example emitted by `rune-update-pack`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundleReceiptPatch {
+    pub format: String,
+    pub path: String,
+    pub bytes: u64,
+    pub sha256: Option<String>,
+    pub from_sha256: String,
+    pub to_sha256: Option<String>,
 }
 
 /// Result of ingesting one `<stem>.bundle.json` receipt.
@@ -156,18 +170,51 @@ pub fn parse_bundle_receipt_str(
         let Some(target_key) = map_artifact_target_key(art, os, arch_canon, arch_short)? else {
             continue;
         };
-        let (size, checksum) = resolve_artifact_size_and_sha256(art, artifact_base_dir)?;
-        let file_name = artifact_file_name(&art.path)?;
-        let url = match url_base.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(base) => format!("{}/{}", base.trim_end_matches('/'), file_name),
-            None => file_name,
-        };
+        let (size, checksum) = resolve_file_size_and_sha256(
+            &art.path,
+            art.bytes,
+            art.sha256.as_deref(),
+            artifact_base_dir,
+        )?;
+        let url = join_artifact_url(url_base, &art.path)?;
+        let mut patches = Vec::with_capacity(art.patches.len());
+        for patch in &art.patches {
+            let format = match patch.format.trim() {
+                "rnpatch-v1" => PatchFormat::RunePatchV1,
+                "ocpatch-v1" => PatchFormat::OcPatchV1,
+                other => {
+                    return Err(UpdateError::format(format!(
+                        "unsupported bundle receipt patch format '{other}'"
+                    )));
+                }
+            };
+            let from_sha256 = Checksum::from_hex_sha256(patch.from_sha256.trim())?.to_hex();
+            let to_sha256 = match patch.to_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(hex) => Some(Checksum::from_hex_sha256(hex)?.to_hex()),
+                None => None,
+            };
+            let (p_size, p_checksum) = resolve_file_size_and_sha256(
+                &patch.path,
+                patch.bytes,
+                patch.sha256.as_deref(),
+                artifact_base_dir,
+            )?;
+            let p_url = join_artifact_url(url_base, &patch.path)?;
+            patches.push(DeltaArtifactInput {
+                format,
+                url: p_url,
+                size: p_size,
+                checksum: p_checksum,
+                from_sha256,
+                to_sha256,
+            });
+        }
         targets.push(TargetArtifactInput {
             target_key,
             url,
             size,
             checksum,
-            patches: Vec::new(),
+            patches,
         });
     }
     if targets.is_empty() {
@@ -245,18 +292,28 @@ fn map_artifact_target_key(
     Ok(Some(key))
 }
 
-fn resolve_artifact_size_and_sha256(
-    art: &BundleReceiptArtifact,
+fn join_artifact_url(url_base: Option<&str>, raw_path: &str) -> Result<String, UpdateError> {
+    let file_name = artifact_file_name(raw_path)?;
+    Ok(match url_base.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(base) => format!("{}/{}", base.trim_end_matches('/'), file_name),
+        None => file_name,
+    })
+}
+
+fn resolve_file_size_and_sha256(
+    path: &str,
+    bytes: u64,
+    sha256: Option<&str>,
     artifact_base_dir: Option<&Path>,
 ) -> Result<(u64, Checksum), UpdateError> {
-    if art.bytes > 0
-        && let Some(ref sha_hex) = art.sha256
+    if bytes > 0
+        && let Some(sha_hex) = sha256
         && !sha_hex.trim().is_empty()
     {
         let checksum = Checksum::from_hex_sha256(sha_hex.trim())?;
-        return Ok((art.bytes, checksum));
+        return Ok((bytes, checksum));
     }
-    let raw_path = Path::new(&art.path);
+    let raw_path = Path::new(path);
     let resolved = if raw_path.is_absolute() {
         raw_path.to_path_buf()
     } else if let Some(base) = artifact_base_dir {
