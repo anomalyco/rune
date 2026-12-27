@@ -778,3 +778,52 @@ fn map_buffer_on_submit_invokes_error_callback_outside_locks_when_unavailable() 
     });
     assert_eq!(*got.lock().unwrap(), Some(Err(BufferAsyncError)));
 }
+
+#[test]
+fn validate_viewport_enforces_finiteness_bounds_and_depth_range() {
+    use crate::dx12::command::validate::{
+        D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MIN, validate_viewport,
+    };
+
+    let ok = validate_viewport(0.0, 0.0, 1280.0, 720.0, 0.0, 1.0).expect("valid viewport");
+    assert_eq!(
+        (ok.TopLeftX, ok.TopLeftY, ok.Width, ok.Height, ok.MinDepth, ok.MaxDepth),
+        (0.0, 0.0, 1280.0, 720.0, 0.0, 1.0)
+    );
+    // Negative origins (used by offscreen damage/effect sub-passes), zero extent, and exact edges.
+    assert!(validate_viewport(-12.0, -20.0, 48.0, 32.0, 0.25, 0.75).is_ok());
+    assert!(validate_viewport(0.0, 0.0, 0.0, 0.0, 0.5, 0.5).is_ok());
+    assert!(validate_viewport(
+        D3D12_VIEWPORT_BOUNDS_MIN,
+        D3D12_VIEWPORT_BOUNDS_MIN,
+        65535.0,
+        65535.0,
+        0.0,
+        1.0
+    )
+    .is_ok());
+    assert!(validate_viewport(D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX, 0.0, 0.0, 0.0, 1.0).is_ok());
+
+    for (x, y, w, h, min_d, max_d) in [
+        (f32::NAN, 0.0, 16.0, 16.0, 0.0, 1.0),
+        (0.0, f32::INFINITY, 16.0, 16.0, 0.0, 1.0),
+        (0.0, 0.0, f32::NEG_INFINITY, 16.0, 0.0, 1.0),
+        (0.0, 0.0, 16.0, f32::NAN, 0.0, 1.0),
+        (0.0, 0.0, 16.0, 16.0, f32::NAN, 1.0),
+        (0.0, 0.0, 16.0, 16.0, 0.0, f32::INFINITY),
+        (0.0, 0.0, -1.0, 16.0, 0.0, 1.0),
+        (0.0, 0.0, 16.0, -0.5, 0.0, 1.0),
+        (D3D12_VIEWPORT_BOUNDS_MIN - 1.0, 0.0, 16.0, 16.0, 0.0, 1.0),
+        (0.0, D3D12_VIEWPORT_BOUNDS_MIN - 1.0, 16.0, 16.0, 0.0, 1.0),
+        (32760.0, 0.0, 8.0, 16.0, 0.0, 1.0),
+        (0.0, 32760.0, 16.0, 8.0, 0.0, 1.0),
+        (0.0, 0.0, 16.0, 16.0, -0.1, 1.0),
+        (0.0, 0.0, 16.0, 16.0, 0.0, 1.1),
+        (0.0, 0.0, 16.0, 16.0, 0.8, 0.2),
+    ] {
+        assert!(
+            matches!(validate_viewport(x, y, w, h, min_d, max_d), Err(Dx12Error::InvalidArgument(_))),
+            "expected viewport rejection for ({x}, {y}, {w}, {h}, {min_d}, {max_d})"
+        );
+    }
+}

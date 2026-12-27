@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::win_com::d3d12::*;
-use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, DxWrapper};
 
 use super::{Dx12MemoryAllocator, HeapClass, PlacedAllocation};
 use crate::dx12::device::Dx12Live;
@@ -299,6 +299,177 @@ impl Dx12Buffer {
         self.sync
             .upgrade()
             .ok_or_else(|| Dx12Error::DeviceLost("DX12 device already dropped".into()))
+    }
+
+    /// Verifies that this buffer was created on the device owning `expected`.
+    ///
+    /// Comparing raw `Weak`/`Arc` pointers is atomic-free and ABA-safe because `self.sync` keeps
+    /// its `Arc` control block alive while `expected` holds a live strong reference.
+    #[inline]
+    pub(crate) fn check_device(
+        &self,
+        expected: &Arc<Dx12SyncState>,
+        op: &str,
+    ) -> Result<(), Dx12Error> {
+        if ptr::eq(self.sync.as_ptr(), Arc::as_ptr(expected)) {
+            Ok(())
+        } else {
+            Err(Dx12Error::InvalidArgument(format!(
+                "{op} buffer belongs to a different device"
+            )))
+        }
+    }
+
+    /// Validates device ownership, `COPY_DST` usage, 4-byte alignment, and bounds for a queue
+    /// `write_buffer` call.
+    pub(crate) fn check_write(
+        &self,
+        expected: &Arc<Dx12SyncState>,
+        offset: u64,
+        size: u64,
+    ) -> Result<(), Dx12Error> {
+        self.check_device(expected, "write_buffer")?;
+        if !self.usage.contains(types::BufferUsages::COPY_DST) {
+            return Err(Dx12Error::InvalidArgument(
+                "write_buffer destination lacks COPY_DST".into(),
+            ));
+        }
+        if !offset.is_multiple_of(types::COPY_BUFFER_ALIGNMENT)
+            || !size.is_multiple_of(types::COPY_BUFFER_ALIGNMENT)
+        {
+            return Err(Dx12Error::InvalidArgument(
+                "write_buffer offset and size must be 4-byte aligned".into(),
+            ));
+        }
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| Dx12Error::InvalidArgument("write_buffer offset overflow".into()))?;
+        if end > self.size() {
+            return Err(Dx12Error::InvalidArgument("write_buffer out of bounds".into()));
+        }
+        Ok(())
+    }
+
+    /// Validates device ownership, distinctness, heap compatibility, `COPY_SRC`/`COPY_DST` usage,
+    /// 4-byte alignment, and bounds for `copy_buffer_to_buffer`.
+    pub(crate) fn check_copy_to(
+        &self,
+        src_offset: u64,
+        dst: &Self,
+        dst_offset: u64,
+        size: u64,
+        expected: &Arc<Dx12SyncState>,
+    ) -> Result<(), Dx12Error> {
+        self.check_device(expected, "copy_buffer_to_buffer source")?;
+        dst.check_device(expected, "copy_buffer_to_buffer destination")?;
+        if self.identity() == dst.identity()
+            || (dst.heap_type != D3D12_HEAP_TYPE_UPLOAD
+                && ptr::eq(self.resource.as_raw(), dst.resource.as_raw()))
+        {
+            return Err(Dx12Error::InvalidArgument(
+                "copy_buffer_to_buffer source and destination must be distinct buffers".into(),
+            ));
+        }
+        if self.heap_type == D3D12_HEAP_TYPE_READBACK {
+            return Err(Dx12Error::InvalidArgument(
+                "copy_buffer_to_buffer source cannot reside on a READBACK heap".into(),
+            ));
+        }
+        if dst.heap_type == D3D12_HEAP_TYPE_UPLOAD {
+            return Err(Dx12Error::InvalidArgument(
+                "copy_buffer_to_buffer destination cannot reside on an UPLOAD heap".into(),
+            ));
+        }
+        if !self.usage.contains(types::BufferUsages::COPY_SRC) {
+            return Err(Dx12Error::InvalidArgument(
+                "copy_buffer_to_buffer source lacks COPY_SRC usage".into(),
+            ));
+        }
+        if !dst.usage.contains(types::BufferUsages::COPY_DST) {
+            return Err(Dx12Error::InvalidArgument(
+                "copy_buffer_to_buffer destination lacks COPY_DST usage".into(),
+            ));
+        }
+        if !src_offset.is_multiple_of(types::COPY_BUFFER_ALIGNMENT)
+            || !dst_offset.is_multiple_of(types::COPY_BUFFER_ALIGNMENT)
+            || !size.is_multiple_of(types::COPY_BUFFER_ALIGNMENT)
+        {
+            return Err(Dx12Error::InvalidArgument(
+                "copy_buffer_to_buffer offsets and size must be 4-byte aligned".into(),
+            ));
+        }
+        let src_end = src_offset
+            .checked_add(size)
+            .ok_or_else(|| Dx12Error::InvalidArgument("copy src range overflow".into()))?;
+        let dst_end = dst_offset
+            .checked_add(size)
+            .ok_or_else(|| Dx12Error::InvalidArgument("copy dst range overflow".into()))?;
+        if src_end > self.size() || dst_end > dst.size() {
+            return Err(Dx12Error::InvalidArgument("copy_buffer_to_buffer out of bounds".into()));
+        }
+        Ok(())
+    }
+
+    /// Validates device ownership, heap compatibility, `COPY_DST` usage, 4-byte alignment, and
+    /// bounds for `clear_buffer`, returning the resolved byte length to clear.
+    pub(crate) fn check_clear(
+        &self,
+        expected: &Arc<Dx12SyncState>,
+        offset: u64,
+        size: Option<u64>,
+    ) -> Result<u64, Dx12Error> {
+        self.check_device(expected, "clear_buffer")?;
+        if self.heap_type == D3D12_HEAP_TYPE_UPLOAD {
+            return Err(Dx12Error::InvalidArgument(
+                "clear_buffer destination cannot reside on an UPLOAD heap".into(),
+            ));
+        }
+        if !self.usage.contains(types::BufferUsages::COPY_DST) {
+            return Err(Dx12Error::InvalidArgument(
+                "clear_buffer destination lacks COPY_DST usage".into(),
+            ));
+        }
+        if offset > self.size() {
+            return Err(Dx12Error::InvalidArgument("clear_buffer range out of bounds".into()));
+        }
+        let len = size.unwrap_or(self.size() - offset);
+        if !offset.is_multiple_of(types::COPY_BUFFER_ALIGNMENT)
+            || !len.is_multiple_of(types::COPY_BUFFER_ALIGNMENT)
+        {
+            return Err(Dx12Error::InvalidArgument(
+                "clear_buffer offset and size must be 4-byte aligned".into(),
+            ));
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| Dx12Error::InvalidArgument("clear_buffer range overflow".into()))?;
+        if end > self.size() {
+            return Err(Dx12Error::InvalidArgument("clear_buffer range out of bounds".into()));
+        }
+        Ok(len)
+    }
+
+    /// Validates device ownership, required GPU-read `usage`, and non-`READBACK` heap placement
+    /// for pass-bound buffers (index and indirect argument buffers).
+    pub(crate) fn check_pass_input(
+        &self,
+        expected: &Arc<Dx12SyncState>,
+        required: types::BufferUsages,
+        kind: &str,
+        usage_name: &str,
+    ) -> Result<(), Dx12Error> {
+        self.check_device(expected, kind)?;
+        if !self.usage.contains(required) {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "{kind} buffer lacks {usage_name} usage"
+            )));
+        }
+        if self.heap_type == D3D12_HEAP_TYPE_READBACK {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "{kind} buffer cannot reside on a READBACK heap"
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn attach_export(&mut self, hub: &Arc<ErrorHub>, live: Dx12Live) {

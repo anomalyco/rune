@@ -619,20 +619,9 @@ impl Dx12CommandEncoder {
         offset: u64,
         size: Option<u64>,
     ) -> Result<(), Dx12Error> {
-        if buffer.heap_type == D3D12_HEAP_TYPE_UPLOAD {
-            return Err(Dx12Error::InvalidArgument(
-                "clear_buffer destination cannot reside on an UPLOAD heap".into(),
-            ));
-        }
-        let len = size.unwrap_or_else(|| buffer.size().saturating_sub(offset));
+        let len = buffer.check_clear(&self.device.sync, offset, size)?;
         if len == 0 {
             return Ok(());
-        }
-        let end = offset
-            .checked_add(len)
-            .ok_or_else(|| Dx12Error::InvalidArgument("clear_buffer range overflow".into()))?;
-        if end > buffer.size() {
-            return Err(Dx12Error::InvalidArgument("clear_buffer range out of bounds".into()));
         }
         let zero = acquire_zero_buffer(&self.device.raw, &self.device.sync.upload_ring)?;
         self.queue_buffer_overwrite_transition(buffer);

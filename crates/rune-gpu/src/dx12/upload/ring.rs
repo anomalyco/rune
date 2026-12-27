@@ -626,17 +626,15 @@ impl UploadRing {
     pub(crate) fn stage_buffer_write(
         &self,
         device: &ID3D12Device,
+        sync: &Arc<Dx12SyncState>,
         dst: &Dx12Buffer,
         offset: u64,
         data: &[u8],
     ) -> Result<(), Dx12Error> {
-        let end = offset
-            .checked_add(data.len() as u64)
-            .ok_or_else(|| Dx12Error::InvalidArgument("write_buffer offset overflow".into()))?;
-        if end > dst.size() {
-            return Err(Dx12Error::InvalidArgument("write_buffer out of bounds".into()));
+        dst.check_write(sync, offset, data.len() as u64)?;
+        if data.is_empty() {
+            return Ok(());
         }
-        let sync = dst.upgrade_sync()?;
         if dst.heap_type == D3D12_HEAP_TYPE_UPLOAD {
             // Serialize direct host writes against other `write_buffer` calls and queue submits;
             // never hold `submit_lock` across a blocking GPU fence wait.
@@ -692,7 +690,7 @@ impl UploadRing {
         }
         let mut slice = self.alloc_upload_slice(device, data.len() as u64, 4)?;
         slice.copy_from_slice(data);
-        self.enqueue_checked_buffer_slice(&sync, dst, offset, slice)
+        self.enqueue_checked_buffer_slice(sync, dst, offset, slice)
     }
 
     /// Releases an [`UploadSlice`] guaranteed never to have been referenced by any command list or
@@ -729,23 +727,19 @@ impl UploadRing {
     pub(crate) fn commit_buffer_write_slice(
         &self,
         device: &ID3D12Device,
-        sync: &Dx12SyncState,
+        sync: &Arc<Dx12SyncState>,
         dst: &Dx12Buffer,
         offset: u64,
         slice: UploadSlice,
     ) -> Result<(), Dx12Error> {
         let size = slice.upload_ref.size;
-        let Some(end) = offset.checked_add(size) else {
+        if let Err(err) = dst.check_write(sync, offset, size) {
             self.reclaim_unused_slice(slice);
-            return Err(Dx12Error::InvalidArgument("write_buffer offset overflow".into()));
-        };
-        if end > dst.size() {
-            self.reclaim_unused_slice(slice);
-            return Err(Dx12Error::InvalidArgument("write_buffer out of bounds".into()));
+            return Err(err);
         }
         if dst.heap_type == D3D12_HEAP_TYPE_UPLOAD {
             let res = if dst.mapped_ptr.is_some() {
-                self.stage_buffer_write(device, dst, offset, &slice)
+                self.stage_buffer_write(device, sync, dst, offset, &slice)
             } else {
                 Err(Dx12Error::InvalidArgument(
                     "cannot write_buffer into an unmapped UPLOAD buffer".into(),
@@ -786,6 +780,7 @@ impl UploadRing {
     pub(crate) fn stage_texture_write(
         &self,
         device: &ID3D12Device,
+        sync: &Arc<Dx12SyncState>,
         dst: &Dx12Texture,
         mip_level: u32,
         origin: types::Origin3d,
@@ -794,6 +789,7 @@ impl UploadRing {
         layout: types::TexelCopyBufferLayout,
         size: types::Extent3d,
     ) -> Result<(), Dx12Error> {
+        dst.check_write(sync)?;
         if mip_level >= dst.mip_level_count {
             return Err(Dx12Error::InvalidArgument("write_texture mip_level out of range".into()));
         }

@@ -211,6 +211,7 @@ impl Dx12Device {
         Dx12Texture::from_existing_plane(
             self.raw.clone(),
             Arc::clone(&self.heaps),
+            &self.sync,
             resource,
             desc,
             initial_state,
@@ -235,7 +236,7 @@ impl Dx12Device {
         &self,
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
     ) -> Result<Dx12Texture, Dx12Error> {
-        Dx12Texture::new(&self.raw, &self.allocator, &self.heaps, desc)
+        Dx12Texture::new(&self.raw, &self.allocator, &self.heaps, &self.sync, desc)
     }
 
     pub fn create_sampler(

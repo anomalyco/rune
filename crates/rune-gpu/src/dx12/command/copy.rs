@@ -189,34 +189,9 @@ impl Dx12CommandEncoder {
         dst_offset: u64,
         size: u64,
     ) -> Result<(), Dx12Error> {
-        if src.identity() == dst.identity()
-            || (dst.heap_type != D3D12_HEAP_TYPE_UPLOAD && ptr::eq(src.resource.as_raw(), dst.resource.as_raw()))
-        {
-            return Err(Dx12Error::InvalidArgument(
-                "copy_buffer_to_buffer source and destination must be distinct buffers".into(),
-            ));
-        }
-        if src.heap_type == D3D12_HEAP_TYPE_READBACK {
-            return Err(Dx12Error::InvalidArgument(
-                "copy_buffer_to_buffer source cannot reside on a READBACK heap".into(),
-            ));
-        }
-        if dst.heap_type == D3D12_HEAP_TYPE_UPLOAD {
-            return Err(Dx12Error::InvalidArgument(
-                "copy_buffer_to_buffer destination cannot reside on an UPLOAD heap".into(),
-            ));
-        }
+        src.check_copy_to(src_offset, dst, dst_offset, size, &self.device.sync)?;
         if size == 0 {
             return Ok(());
-        }
-        let src_end = src_offset
-            .checked_add(size)
-            .ok_or_else(|| Dx12Error::InvalidArgument("copy src range overflow".into()))?;
-        let dst_end = dst_offset
-            .checked_add(size)
-            .ok_or_else(|| Dx12Error::InvalidArgument("copy dst range overflow".into()))?;
-        if src_end > src.size() || dst_end > dst.size() {
-            return Err(Dx12Error::InvalidArgument("copy_buffer_to_buffer out of bounds".into()));
         }
         self.queue_buffer_transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
         self.queue_buffer_overwrite_transition(dst);
