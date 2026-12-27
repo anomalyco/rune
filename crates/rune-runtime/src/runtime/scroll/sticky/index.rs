@@ -32,6 +32,9 @@ impl StickyIndex {
                 self.indices.push(i);
             }
         }
+        if self.indices.len() > 1 && !self.indices.is_sorted() {
+            self.indices.sort_unstable();
+        }
         self.stamp = Some((nodes_gen, tree.slot_cap(), tree.storage_ptr()));
     }
 

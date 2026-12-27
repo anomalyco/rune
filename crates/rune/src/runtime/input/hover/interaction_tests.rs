@@ -472,3 +472,41 @@ fn empty_top_with_unhit_hover_node_does_not_short_circuit() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().scene.store().target(unhit_id, P_HOVER), Some(1.0));
 }
+
+#[test]
+fn top_has_hover_or_press_descendants_handles_non_contiguous_slots() {
+    fn view(with_children: &bool, _: &mut Cx<bool>) -> El {
+        let mut a = el().key("a").absolute(0.0, 0.0).size(100.0, 50.0).hit();
+        let mut b = el().key("b").absolute(0.0, 60.0).size(100.0, 50.0).hit();
+        if *with_children {
+            a = a.child(el().key("a-child").size(40.0, 20.0).hover(Color::WHITE));
+            b = b.child(el().key("b-child").size(40.0, 20.0).hover(Color::WHITE));
+        }
+        let plain = el()
+            .key("plain")
+            .absolute(0.0, 120.0)
+            .size(100.0, 50.0)
+            .hit()
+            .child(el().key("plain-child").size(40.0, 20.0));
+        el().key("root").size(200.0, 200.0).child(a).child(b).child(plain)
+    }
+
+    let mut rt = Runtime::new(false, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        tx.instant();
+        *s = true;
+    });
+    rt.frame(0.0);
+
+    let a = node_index_by_key(&rt, "a");
+    let b = node_index_by_key(&rt, "b");
+    let a_child = node_index_by_key(&rt, "a-child");
+    let b_child = node_index_by_key(&rt, "b-child");
+    let plain = node_index_by_key(&rt, "plain");
+    assert!(a < b && b < a_child && a_child < b_child, "expected interleaved topological slots: a={a} b={b} a_child={a_child} b_child={b_child}");
+    assert!(rt.core().tree.fresh_input_indices().is_some_and(|ix| ix.preorder));
+    assert!(rt.core().top_has_hover_or_press_descendants(a));
+    assert!(rt.core().top_has_hover_or_press_descendants(b));
+    assert!(!rt.core().top_has_hover_or_press_descendants(plain));
+}

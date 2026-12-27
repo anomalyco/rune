@@ -113,14 +113,21 @@ fn brute_modal_at_point(core: &RuntimeCore, x: f32, y: f32) -> Option<usize> {
 }
 
 fn brute_covered_by_overlay_above(core: &RuntimeCore, i: usize, x: f32, y: f32) -> bool {
-    (i + 1..core.tree.live_len()).any(|j| {
+    let covers = |j: usize| {
         core.allowed(j)
             && !core.subtree_exiting(j)
             && !core.subtree_unmounted(j)
-            && core.tree.node(j).above.as_ref().is_some_and(|a| !a.backdrop)
+            && core.tree.get_node(j).is_some_and(|n| n.above.as_ref().is_some_and(|a| !a.backdrop))
             && brute_authored_opaque(core, j)
             && core.node_contains(j, x, y)
-    })
+    };
+    let order = core.paint.layer_paint_order();
+    if !order.is_empty()
+        && let Some(pos) = order.iter().position(|&k| k as usize == i)
+    {
+        return order[pos + 1..].iter().any(|&k| covers(k as usize));
+    }
+    core.tree.walk_nodes().skip_while(|&(j, _)| j != i).skip(1).any(|(j, _)| covers(j))
 }
 
 fn brute_active_key_layer(core: &RuntimeCore) -> Option<usize> {
@@ -920,4 +927,46 @@ fn input_indices_parity_key_layers_press_modal_key_up_textbox_and_fallback() {
     assert_eq!(rt.core().active_key_layer(), brute_active_key_layer(rt.core()));
     assert_eq!(rt.core().textbox_input(single), brute_textbox_input(rt.core(), single));
     assert_eq!(rt.core().textbox_input(multi), brute_textbox_input(rt.core(), multi));
+}
+
+#[test]
+fn covered_by_overlay_above_uses_paint_and_tree_order_on_sparse_slots() {
+    fn view(with_scrim: &bool, _: &mut Cx<bool>) -> El {
+        let mut root = el()
+            .key("root")
+            .size(200.0, 200.0)
+            .child(el().key("anchor").absolute(10.0, 10.0).size(100.0, 20.0));
+        if *with_scrim {
+            root = root.child(el().key("scrim").absolute(0.0, 0.0).size(200.0, 200.0).hit());
+        }
+        root.child(
+            el().key("pop")
+                .size(100.0, 60.0)
+                .anchored("anchor", Side::Bottom, Align::Start, 0.0)
+                .hit(),
+        )
+    }
+
+    let mut rt = Runtime::new(false, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        tx.instant();
+        *s = true;
+    });
+    rt.frame(0.0);
+
+    let scrim = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("scrim")).unwrap();
+    let pop = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("pop")).unwrap();
+    assert!(pop < scrim, "overlay ({pop}) should have a lower slot than later-mounted scrim ({scrim})");
+    let r = rt.core().paint.drawn[pop];
+    let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    assert!(rt.core().covered_by_overlay_above(scrim, cx, cy));
+    assert!(!rt.core().covered_by_overlay_above(pop, cx, cy));
+
+    // Tree-order fallback when `layer_paint_order` is empty (indexed and unindexed).
+    rt.core_mut().paint.clear_layer_paint_order();
+    assert!(rt.core().covered_by_overlay_above(scrim, cx, cy));
+    rt.core_mut().tree.input_indices.clear();
+    assert!(rt.core().tree.fresh_input_indices().is_none());
+    assert!(rt.core().covered_by_overlay_above(scrim, cx, cy));
 }

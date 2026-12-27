@@ -260,13 +260,62 @@ impl RuntimeCore {
                 && self.authored_opaque(j)
                 && self.node_contains(j, x, y)
         };
+        let order = self.paint.layer_paint_order();
         if let Some(indices) = self.tree.fresh_input_indices() {
-            let start = indices.above_overlays.partition_point(|&j| j <= i);
-            return indices.above_overlays[start..].iter().copied().any(covers);
+            if indices.above_overlays.is_empty() {
+                return false;
+            }
+            let painted_after = |j: usize| {
+                if !order.is_empty() {
+                    let (mut seen_i, mut seen_j) = (false, false);
+                    for &raw in order {
+                        let k = raw as usize;
+                        if k == i {
+                            if seen_j { return false; }
+                            seen_i = true;
+                        } else if k == j {
+                            if seen_i { return true; }
+                            seen_j = true;
+                        }
+                    }
+                    if seen_i {
+                        return false;
+                    }
+                }
+                let mut seen_i = false;
+                for (k, _) in self.tree.walk_nodes() {
+                    if k == i {
+                        seen_i = true;
+                    } else if k == j {
+                        return seen_i;
+                    }
+                }
+                false
+            };
+            return indices
+                .above_overlays
+                .iter()
+                .copied()
+                .any(|j| j != i && covers(j) && painted_after(j));
         }
-        (i + 1..self.tree.slot_cap()).any(|j| {
-            self.tree.get_node(j).is_some_and(|n| n.above.as_ref().is_some_and(|a| !a.backdrop)) && covers(j)
-        })
+        let is_overlay = |j: usize| {
+            self.tree
+                .get_node(j)
+                .is_some_and(|n| n.above.as_ref().is_some_and(|a| !a.backdrop))
+        };
+        if !order.is_empty()
+            && let Some(pos) = order.iter().position(|&k| k as usize == i)
+        {
+            return order[pos + 1..].iter().any(|&k| {
+                let j = k as usize;
+                is_overlay(j) && covers(j)
+            });
+        }
+        self.tree
+            .walk_nodes()
+            .skip_while(|&(j, _)| j != i)
+            .skip(1)
+            .any(|(j, n)| n.above.as_ref().is_some_and(|a| !a.backdrop) && covers(j))
     }
 
     /// Whether node `j` and every ancestor have authored `El::opacity` above the hit threshold
