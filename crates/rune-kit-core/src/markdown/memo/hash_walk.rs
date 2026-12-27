@@ -88,6 +88,7 @@ impl Renderer<'_> {
     }
 
     pub(in crate::markdown) fn can_memo_flags(&self, flags: u8) -> bool {
+        if !self.highlights.is_empty() && !super::super::links::highlight_wire_memoable(self.on_highlight.as_ref(), self.link_keys.on_highlight) { return false; }
         if !super::super::links::wire_memoable(self.word_at.as_ref(), None) { return false; }
         if flags & HAS_MATH != 0 { return false; }
         if flags & HAS_CODE != 0

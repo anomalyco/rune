@@ -11,12 +11,13 @@ pub(in crate::markdown) struct HighlightCustom {
     pub(in crate::markdown) radius: Option<f32>,
     pub(in crate::markdown) vpad: Option<f32>,
     pub(in crate::markdown) key: Option<String>,
+    pub(in crate::markdown) strike: bool,
 }
 
 impl HighlightCustom {
     #[inline]
     fn is_empty(&self) -> bool {
-        let Self { bg, fg, ring, pad, radius, vpad, key } = self;
+        let Self { bg, fg, ring, pad, radius, vpad, key, strike } = self;
         bg.is_none()
             && fg.is_none()
             && ring.is_none()
@@ -24,6 +25,7 @@ impl HighlightCustom {
             && radius.is_none()
             && vpad.is_none()
             && key.is_none()
+            && !*strike
     }
 }
 
@@ -46,6 +48,18 @@ impl Highlight {
     #[inline]
     pub(in crate::markdown) fn custom(&self) -> Option<&HighlightCustom> {
         self.custom.as_deref()
+    }
+
+    #[inline]
+    pub(in crate::markdown) fn is_strike(&self) -> bool {
+        self.custom.as_deref().is_some_and(|c| c.strike)
+    }
+
+    pub(in crate::markdown) fn resolved_key_matches(&self, idx: usize, key: &str) -> bool {
+        match self.custom.as_deref().and_then(|c| c.key.as_deref()) {
+            Some(k) => k == key,
+            None => Markdown::highlight_key(idx) == key,
+        }
     }
 
     #[inline]
@@ -112,6 +126,11 @@ impl Highlight {
         self.custom_mut().vpad = Some(vpad.max(0.0));
         self
     }
+    /// Draws a strikethrough line through the highlighted text.
+    pub fn strike(mut self) -> Self {
+        self.custom_mut().strike = true;
+        self
+    }
     /// Sets a key for [`Tx::scroll_into_view`](rune::Tx::scroll_into_view),
     /// [`Cx::layout`](rune::Cx::layout) and [`Runtime::find`](rune::Runtime::find). When unset,
     /// the highlight is reachable under [`Markdown::highlight_key`]`(index)`.
@@ -138,9 +157,10 @@ impl std::hash::Hash for Highlight {
                 None::<u32>,
                 None::<u32>,
                 None::<&str>,
+                false,
             )
                 .hash(state),
-            Some(HighlightCustom { bg, fg, ring, pad, radius, vpad, key }) => (
+            Some(HighlightCustom { bg, fg, ring, pad, radius, vpad, key, strike }) => (
                 *bg,
                 *fg,
                 ring.map(|(c, w)| (c, if w == 0.0 { 0 } else { w.to_bits() })),
@@ -148,6 +168,7 @@ impl std::hash::Hash for Highlight {
                 bits(*radius),
                 bits(*vpad),
                 key.as_deref(),
+                *strike,
             )
                 .hash(state),
         }
@@ -238,5 +259,16 @@ mod tests {
         assert_eq!(c.radius, Some(4.0));
         assert_eq!(c.vpad, Some(1.5));
         assert_eq!(c.key.as_deref(), Some("match-0"));
+        assert!(!c.strike);
+
+        // Strike changes equality and hash (so memoised blocks redraw) without growing Highlight.
+        let struck = Highlight::new().strike();
+        assert!(struck.is_strike());
+        assert!(!plain.is_strike());
+        assert_ne!(struck, plain);
+        assert_ne!(hl_hash(&struck), hl_hash(&plain));
+        assert!(struck.resolved_key_matches(3, &Markdown::highlight_key(3)));
+        assert!(full.resolved_key_matches(3, "match-0"));
+        assert!(!full.resolved_key_matches(3, &Markdown::highlight_key(3)));
     }
 }

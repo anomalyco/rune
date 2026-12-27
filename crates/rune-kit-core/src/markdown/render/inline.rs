@@ -661,8 +661,7 @@ impl Renderer<'_> {
                 e = e.strike(a as usize, b as usize, None);
             }
         }
-        e = e.text_highlights(highlights);
-        let e = self.select(self.wire_link_resolved(self.link_icons(e, inl, link_pills), inl, code_ranges, link_pills));
+        let e = self.select(self.wire_link_resolved(self.link_icons(e, inl, link_pills), inl, code_ranges, link_pills, highlights));
         if !self.selectable { return e; }
         inl.spans.iter().filter(|s| matches!(s.2, Style::CodePad)).fold(e, |e, s| e.uncopied(s.0 as usize..s.1 as usize))
     }
