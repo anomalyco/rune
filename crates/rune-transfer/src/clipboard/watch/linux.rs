@@ -17,7 +17,7 @@ use rune_wayland::protocol::wl_seat::WlSeat;
 use rune_wayland::wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1;
 use rune_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
-use super::{EmitFn, LinuxRevisionGuard, SelectionTracker};
+use super::{ClipboardChange, ClipboardOwner, EmitFn, LinuxRevisionGuard, SelectionTracker};
 use crate::clipboard::lock;
 use crate::clipboard::offer::SelectionKind;
 use crate::clipboard::wayland::protocol::{
@@ -41,7 +41,12 @@ pub(super) fn is_focused_active() -> bool {
     FOCUSED_ACTIVE.load(Ordering::Acquire)
 }
 
-pub(super) fn notify_focused_selection(seat_id: u32, has_offer: bool) {
+pub(super) fn notify_focused_selection_detail(
+    seat_id: u32,
+    has_offer: bool,
+    is_own: bool,
+    formats: Vec<String>,
+) {
     if !is_focused_active() {
         return;
     }
@@ -56,6 +61,16 @@ pub(super) fn notify_focused_selection(seat_id: u32, has_offer: bool) {
         let rev = state.revision.bump();
         (Arc::clone(&state.emit), rev)
     };
+    if super::has_detail_subscribers() {
+        let owner = if !has_offer {
+            ClipboardOwner::Empty
+        } else if is_own {
+            ClipboardOwner::Own
+        } else {
+            ClipboardOwner::Foreign
+        };
+        super::stage_pending_detail(pending.1, ClipboardChange::new(owner, formats));
+    }
     (pending.0)(Some(pending.1));
 }
 
@@ -155,6 +170,7 @@ struct WlWatchState {
     pending_seats: Vec<(u32, u32)>,
     seats: HashMap<u32, (WlSeat, DataControlDevice)>,
     pending_offers: HashMap<u32, DataControlOffer>,
+    pending_mimes: HashMap<u32, Vec<String>>,
     tracker: SelectionTracker,
     ready: bool,
     emit: EmitFn,
@@ -170,6 +186,7 @@ impl WlWatchState {
             pending_seats: Vec::new(),
             seats: HashMap::new(),
             pending_offers: HashMap::new(),
+            pending_mimes: HashMap::new(),
             tracker: SelectionTracker::default(),
             ready: false,
             emit,
@@ -201,24 +218,36 @@ impl WlWatchState {
         true
     }
 
-    fn consume_offer(&mut self, offer: Option<DataControlOffer>) -> bool {
+    fn consume_offer(&mut self, offer: Option<DataControlOffer>) -> (bool, Vec<String>) {
         let Some(offer) = offer else {
-            return false;
+            return (false, Vec::new());
         };
         let pid = offer.protocol_id();
         self.pending_offers.remove(&pid);
+        let mimes = self.pending_mimes.remove(&pid).unwrap_or_default();
         offer.destroy();
-        true
+        (true, mimes)
     }
 
     fn on_clipboard_selection(&mut self, seat_id: u32, offer: Option<DataControlOffer>) {
-        let has_offer = self.consume_offer(offer);
+        let (has_offer, mimes) = self.consume_offer(offer);
         let changed = self.tracker.step(seat_id, has_offer);
         if self.ready
             && changed
             && let Some(revision) = &self.revision
         {
             let rev = revision.bump();
+            if super::has_detail_subscribers() {
+                let change = if !has_offer {
+                    ClipboardChange::new(ClipboardOwner::Empty, Vec::new())
+                } else {
+                    let is_own = crate::clipboard::wayland::owns_clipboard()
+                        || super::is_own_wayland_data_control();
+                    let owner = if is_own { ClipboardOwner::Own } else { ClipboardOwner::Foreign };
+                    ClipboardChange::new(owner, crate::clipboard::normalize_offered_types(mimes))
+                };
+                super::stage_pending_detail(rev, change);
+            }
             (self.emit)(Some(rev));
         }
     }
@@ -229,6 +258,7 @@ impl WlWatchState {
 
     fn teardown(&mut self) {
         self.tracker.clear();
+        self.pending_mimes.clear();
         let mut pending: Vec<_> = self.pending_offers.drain().collect();
         pending.sort_unstable_by_key(|(pid, _)| *pid);
         for (_, offer) in pending {
@@ -281,6 +311,12 @@ impl DataControlHandler for WlWatchState {
 
     fn on_data_offer(&mut self, offer: DataControlOffer) {
         self.pending_offers.insert(offer.protocol_id(), offer);
+    }
+
+    fn on_offer_mime(&mut self, offer_id: u32, mime_type: String) {
+        if super::has_detail_subscribers() {
+            self.pending_mimes.entry(offer_id).or_default().push(mime_type);
+        }
     }
 
     fn on_selection(&mut self, seat_id: u32, kind: SelectionKind, offer: Option<DataControlOffer>) {
@@ -538,6 +574,19 @@ fn start_x11(emit: EmitFn) -> Option<(ThreadWatch, u64)> {
                                 sn.owner,
                             ) {
                                 let rev = thread_rev.bump();
+                                if super::has_detail_subscribers() {
+                                    let change = if sn.owner == 0 {
+                                        ClipboardChange::new(ClipboardOwner::Empty, Vec::new())
+                                    } else if super::is_own_x11_window(sn.owner) {
+                                        ClipboardChange::new(ClipboardOwner::Own, super::own_formats())
+                                    } else {
+                                        ClipboardChange::new(
+                                            ClipboardOwner::Foreign,
+                                            crate::clipboard::native::clipboard_available_formats(),
+                                        )
+                                    };
+                                    super::stage_pending_detail(rev, change);
+                                }
                                 emit(Some(rev));
                             }
                         }

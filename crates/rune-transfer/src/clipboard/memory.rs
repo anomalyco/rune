@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use rune_core::zeroize::Zeroizing;
 
-use super::watch::{Callback, ClipboardSubscription, fan_out};
+use super::watch::{Callback, ClipboardChange, ClipboardOwner, ClipboardSubscription, DetailCallback, fan_out, fan_out_detail};
 use super::{Backend, ClipboardContent, ClipboardOffer, ClipboardWrite, Core, Purpose, Reply, Request, lock};
 
 /// An in-memory clipboard for tests, shared by its clones and by every runtime given it with
@@ -18,6 +18,7 @@ pub(super) struct Memory {
     board: Board,
     next_sub_id: u64,
     subscribers: Vec<(u64, Callback)>,
+    detail_subscribers: Vec<(u64, DetailCallback)>,
     notifying: bool,
     pending_notify: bool,
 }
@@ -26,7 +27,7 @@ impl Memory {
     /// exist. Returns `true` when the caller owns draining notifications (`notifying: false -> true`),
     /// preventing synchronous re-entrancy when a callback reads/ticks or writes this clipboard.
     fn arm_notify(&mut self, before: u64) -> bool {
-        if self.board.revision == before || self.subscribers.is_empty() {
+        if self.board.revision == before || (self.subscribers.is_empty() && self.detail_subscribers.is_empty()) {
             return false;
         }
         self.pending_notify = true;
@@ -55,6 +56,7 @@ pub(super) struct Board {
     pub(super) primary_offer: Option<ClipboardOffer>,
     pub(super) find_text: Option<String>,
     pub(super) revision: u64,
+    pub(super) own: bool,
     pub(super) fail: Option<String>,
 }
 
@@ -64,6 +66,7 @@ pub fn memory() -> MemoryClipboard {
         board: Board::default(),
         next_sub_id: 1,
         subscribers: Vec::new(),
+        detail_subscribers: Vec::new(),
         notifying: false,
         pending_notify: false,
     })))
@@ -116,6 +119,24 @@ impl MemoryClipboard {
             lock(&state).subscribers.retain(|(entry_id, _)| *entry_id != id);
         })
     }
+    /// Like [`on_changed`](Self::on_changed), delivering a [`ClipboardChange`] with ownership
+    /// (`Own` for writes via Rune's backend, `Foreign` for `set_text`/`set_content`/`set_offer`,
+    /// `Empty` when cleared) and offered format names.
+    #[must_use = "dropping the subscription stops watching clipboard changes"]
+    pub fn on_changed_detail(&self, f: impl Fn(&ClipboardChange) + Send + Sync + 'static) -> ClipboardSubscription {
+        let cb: DetailCallback = Arc::new(f);
+        let id = {
+            let mut m = lock(&self.0);
+            let id = m.next_sub_id;
+            m.next_sub_id = m.next_sub_id.wrapping_add(1);
+            m.detail_subscribers.push((id, cb));
+            id
+        };
+        let state = Arc::clone(&self.0);
+        ClipboardSubscription::new(move || {
+            lock(&state).detail_subscribers.retain(|(entry_id, _)| *entry_id != id);
+        })
+    }
     /// Changes the clipboard as another app would.
     pub fn set_text(&self, text: &str) {
         self.set_content(ClipboardContent::new(text));
@@ -129,6 +150,7 @@ impl MemoryClipboard {
             let Memory { core, board, .. } = &mut *m;
             board.offer = None;
             board.content = Some(content);
+            board.own = false;
             board.revision += 1;
             core.tick(board);
             m.arm_notify(before)
@@ -145,6 +167,7 @@ impl MemoryClipboard {
             let Memory { core, board, .. } = &mut *m;
             board.content = Some(offer.to_content());
             board.offer = Some(offer);
+            board.own = false;
             board.revision += 1;
             core.tick(board);
             m.arm_notify(before)
@@ -236,7 +259,7 @@ impl MemoryClipboard {
     fn flush_notifications(&self) {
         let mut guard = NotifyGuard { mutex: &self.0, disarmed: false };
         loop {
-            let cbs = {
+            let (cbs, detail_cbs, detail) = {
                 let mut m = lock(&self.0);
                 if !m.pending_notify {
                     m.notifying = false;
@@ -244,9 +267,22 @@ impl MemoryClipboard {
                     return;
                 }
                 m.pending_notify = false;
-                m.subscribers.iter().map(|(_, cb)| Arc::clone(cb)).collect::<Vec<_>>()
+                let cbs = m.subscribers.iter().map(|(_, cb)| Arc::clone(cb)).collect::<Vec<_>>();
+                let detail_cbs = m.detail_subscribers.iter().map(|(_, cb)| Arc::clone(cb)).collect::<Vec<_>>();
+                let detail = (!detail_cbs.is_empty()).then(|| {
+                    if m.board.content.is_none() && m.board.offer.is_none() {
+                        ClipboardChange::new(ClipboardOwner::Empty, Vec::new())
+                    } else {
+                        let owner = if m.board.own { ClipboardOwner::Own } else { ClipboardOwner::Foreign };
+                        ClipboardChange::new(owner, m.board.available_formats())
+                    }
+                });
+                (cbs, detail_cbs, detail)
             };
             fan_out(&cbs);
+            if let Some(change) = &detail {
+                fan_out_detail(&detail_cbs, change);
+            }
         }
     }
 }
@@ -260,6 +296,7 @@ impl Backend for Board {
         if let Some(error) = &self.fail { return Err(error.clone()); }
         self.offer.clone_from(&copy.offer);
         self.content = Some(copy.content.clone());
+        self.own = true;
         self.revision += 1;
         Ok(())
     }
@@ -267,6 +304,7 @@ impl Backend for Board {
         if let Some(error) = &self.fail { return Err(error.clone()); }
         self.content = Some(offer.to_content());
         self.offer = Some(offer.clone());
+        self.own = true;
         self.revision += 1;
         Ok(())
     }
@@ -303,5 +341,5 @@ impl Backend for Board {
         self.find_text = (!text.is_empty()).then(|| text.to_owned());
     }
     fn revision(&self) -> Option<u64> { Some(self.revision) }
-    fn clear(&mut self) -> Result<(), String> { self.content = None; self.offer = None; self.revision += 1; Ok(()) }
+    fn clear(&mut self) -> Result<(), String> { self.content = None; self.offer = None; self.own = false; self.revision += 1; Ok(()) }
 }

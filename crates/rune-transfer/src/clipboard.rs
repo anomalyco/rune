@@ -107,7 +107,7 @@ pub use native::{
 #[doc(hidden)]
 pub use native::{IosSyncPaste, try_read_ios_paste_sync};
 pub use secret::{SecretCopy, SecretState};
-pub use watch::{ClipboardSubscription, on_changed};
+pub use watch::{ClipboardChange, ClipboardOwner, ClipboardSubscription, on_changed, on_changed_detail};
 pub use web_file::{MAX_WEB_FILES, WebFile};
 pub use write::ClipboardWrite;
 use offer::LostNotice;

@@ -1,0 +1,1 @@
+- Add `ClipboardOwner`, `ClipboardChange`, `clipboard::on_changed_detail`, and `MemoryClipboard::on_changed_detail` to deliver metadata-only clipboard change notices reporting ownership (`Own`, `Foreign`, `Empty`) and offered format names without reading payloads (#12137).

@@ -641,7 +641,14 @@ fn run_worker<B: Backend>(
             idle_since = Some(rune_core::time::now());
             continue;
         };
+        let is_write = matches!(request, Request::Write(..) | Request::WriteDirect { .. });
+        let is_clear = matches!(request, Request::Clear(..) | Request::ClearOffer);
         core.handle(cb, request);
+        if is_write {
+            super::watch::note_own_revision(cb.revision());
+        } else if is_clear {
+            super::watch::note_own_revision(None);
+        }
         if !core.is_idle() || cb.holds_selection() {
             idle_since = None;
         } else {

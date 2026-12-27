@@ -96,6 +96,9 @@ impl X11State {
             &aux,
         )
         .ok()?;
+        if owned_kind == SelectionKind::Clipboard {
+            crate::clipboard::watch::set_own_x11_window(window);
+        }
         let intern = |name: &[u8]| conn.intern_atom(false, name).ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
         let atoms = Atoms {
             clipboard: intern(b"CLIPBOARD")?,
@@ -230,6 +233,9 @@ impl X11State {
         }
         self.clear_all_incrs();
         let selection = self.owned_selection();
+        if selection == self.atoms.clipboard {
+            crate::clipboard::watch::note_own_formats(offer.format_names());
+        }
         let ts = self.acquire_timestamp();
         self.conn
             .set_selection_owner(self.window, selection, ts)

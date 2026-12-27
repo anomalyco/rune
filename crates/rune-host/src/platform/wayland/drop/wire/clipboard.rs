@@ -445,7 +445,10 @@ impl QueueState {
         if self.clipboard.is_none() {
             rune_transfer::clipboard::wayland::notify_external_selection(has_offer);
         }
-        rune_transfer::clipboard::watch::notify_wayland_focused_selection(seat_name, has_offer);
+        if rune_transfer::clipboard::watch::is_wayland_focused_active() {
+            let fmts = if has_offer && rune_transfer::clipboard::watch::has_detail_subscribers() { self.clipboard_formats() } else { Vec::new() };
+            rune_transfer::clipboard::watch::notify_wayland_focused_selection_detail(seat_name, has_offer, self.clipboard.is_some(), fmts);
+        }
     }
 
     /// A peer asked for the selection we own in `mime`: resolved and written on a worker thread,
