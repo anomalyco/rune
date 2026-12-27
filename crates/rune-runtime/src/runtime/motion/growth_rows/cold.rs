@@ -328,8 +328,9 @@ impl RuntimeCore {
         fn visit(core: &RuntimeCore, idx: usize) -> f64 {
             let node = core.tree.node(idx);
             let non_growth_virtual = node.virtual_list()
-                && !core.commit.virtuals.get(node.path.as_str())
-                    .is_some_and(crate::el::virtual_list::VirtualList::uses_growth_rows);
+                && (node.growth.is_none()
+                    || !core.commit.virtuals.get(node.path.as_str())
+                        .is_some_and(crate::el::virtual_list::VirtualList::uses_growth_rows));
             if !node.in_flow() || node.scroll.is_some() || non_growth_virtual || core.is_exiting(node.id) {
                 return 0.0;
             }

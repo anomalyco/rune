@@ -328,6 +328,12 @@ impl VirtualList {
         {
             self.heights_cache.last_stats = ReconcileStats::default();
         }
+        let pending_splice = self.heights_cache.pending_splice.take();
+        if pending_splice.is_some()
+            && (ctx.same_keys || ctx.appended_from.is_some() || ctx.prepended > 0)
+        {
+            self.heights_cache.clear_stamp();
+        }
         let rows = self.row_count();
 
         if heights.is_none() && estimates.is_none() {
@@ -349,7 +355,7 @@ impl VirtualList {
 
         let len = self.keys.len();
         let grid_cols = self.grid_cols;
-        if !self.heights_cache.is_pending() && !self.extents.has_stale() {
+        if pending_splice.is_none() && !self.heights_cache.is_pending() && !self.extents.has_stale() {
             let known_ok = match heights {
                 None => self.known.is_empty() && !self.heights_cache.known.has_callback,
                 Some(h) => self.heights_cache.known.try_skip(
@@ -436,6 +442,19 @@ impl VirtualList {
             } else {
                 prepended.unwrap_or(0)
             };
+            let eager_spliced = if self.heights_cache.is_pending()
+                || self.extents.has_stale()
+                || grid_cols != 0
+                || ctx.same_keys
+                || ctx.appended_from.is_some()
+                || eager_prepended > 0
+            {
+                None
+            } else {
+                pending_splice.map(|(prev_len, start, end)| {
+                    (prev_len, start.saturating_sub(1)..end.saturating_add(1).min(len))
+                })
+            };
             self.materialize_pending();
             let kc = self.sync_known_heights_checked_inner(
                 heights,
@@ -444,6 +463,7 @@ impl VirtualList {
                 ctx.same_keys,
                 ctx.appended_from,
                 eager_prepended,
+                eager_spliced.clone(),
                 ctx.allow_unchanged_skip,
             );
             let ec = self.sync_row_estimates_checked_inner(
@@ -453,6 +473,7 @@ impl VirtualList {
                 ctx.same_keys,
                 ctx.appended_from,
                 eager_prepended,
+                eager_spliced,
                 ctx.allow_unchanged_skip,
             );
             debug_assert_eq!(self.extents.has_stale(), self.heights_cache.is_pending());

@@ -146,9 +146,6 @@ impl Measurement<'_> {
     #[doc(hidden)] pub fn window(&mut self, el: &El, path: &str, estimate: f32, scroll: AxisScrollCtx<'_>, el_bound_w: f32, tx: &Tx, force_all: bool, flow: crate::el::Flow) -> Window {
         let grid_spec = el.cold.virtual_grid.filter(|g| g.is_active());
         let horizontal = crate::el::virtual_list::resolve_horizontal(el, scroll.effective_axes());
-        if !horizontal && grid_spec.is_none() {
-            assert!(el.cold.growth.is_some(), "`.virtualize(..)` at {path:?} needs `.growth(GrowthSpec)` on the same element");
-        }
         let (has_scroll, scroll_ctx) = scroll.resolve_for_window(path, horizontal, self.viewport, &mut self.key_diagnostics.warnings);
         let ScrollCtx { path: scroll_path, sticky, bound_w: scroll_bound_w, bound: scroll_bound, nested, no_anchor: scroll_no_anchor, anchor_off_top: scroll_anchor_off_top, enclosing_growth, .. } = scroll_ctx;
         let old_scroll = self.tree.path_ids.get(scroll_path).and_then(|id| self.scrolls.get(id));

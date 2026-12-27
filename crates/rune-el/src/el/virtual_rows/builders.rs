@@ -18,9 +18,9 @@ impl El {
     /// handed to `virtualize` on every commit, mounted or not. Debug builds warn once per list
     /// that builds more than 200 rows and four times what it mounts.
     ///
-    /// The same element must also be a growth stack: call `.growth(GrowthSpec)` on it as well
-    /// as `.virtualize(..)`; layout panics with the element's path if `.growth(GrowthSpec)` is
-    /// missing. Put it inside a `.scroll(..)` viewport: as its content, or under or among other
+    /// `.growth(GrowthSpec)` is optional: add it for animated row growth/feathering/closing
+    /// holds, or omit it for plain, non-animated vertical stacking (for example in editable
+    /// documents). Put it inside a `.scroll(..)` viewport: as its content, or under or among other
     /// content in it, at any depth (a page whose figures sit above a long list in one scroll). It
     /// windows against the nearest enclosing scroll viewport; without one, layout warns once and
     /// falls back to the window's viewport bounds.
@@ -62,7 +62,7 @@ impl El {
     /// [`Tx::scroll_into_view_in`](crate::Tx::scroll_into_view_in) (or
     /// [`Tx::scroll_center`](crate::Tx::scroll_center) /
     /// [`Tx::scroll_key_to`](crate::Tx::scroll_key_to)). A row's key is `key(s, i)`, whatever
-    /// key its element had. The same element needs `.growth(GrowthSpec)` and must be inside a
+    /// key its element had. `.growth(GrowthSpec)` is optional; the element must be inside a
     /// `.scroll(..)` viewport (see [`El::virtualize`]), and holds no other children.
     ///
     /// A row outside the window isn't built, so it has no elements at all: the inspector,
@@ -131,7 +131,7 @@ impl El {
     ///
     /// Only items intersecting the horizontal viewport plus overscan are built and mounted,
     /// and horizontal scrolling takes the cheap `CommitKind::Remount` fast path without
-    /// re-running `view`. Unlike vertical [`El::virtual_rows`], `.growth(GrowthSpec)` is optional
+    /// re-running `view`. Like vertical [`El::virtual_rows`], `.growth(GrowthSpec)` is optional
     /// (if present, vertical growth stacking is skipped so items never stack diagonally).
     ///
     /// Works with [`El::virtual_rows_version`], [`El::virtual_rows_append_only`],

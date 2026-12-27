@@ -172,6 +172,9 @@ impl VirtualList {
         appended_from: Option<usize>,
         allow_unchanged_skip: bool,
     ) -> bool {
+        if self.heights_cache.pending_splice.is_some() {
+            self.heights_cache.clear_stamp();
+        }
         self.sync_known_heights_checked_inner(
             heights,
             state,
@@ -179,6 +182,7 @@ impl VirtualList {
             same_keys,
             appended_from,
             0,
+            None,
             allow_unchanged_skip,
         )
     }
@@ -192,6 +196,7 @@ impl VirtualList {
         same_keys: bool,
         appended_from: Option<usize>,
         prepended: usize,
+        spliced: Option<(usize, std::ops::Range<usize>)>,
         allow_unchanged_skip: bool,
     ) -> bool {
         let Some(heights) = heights else {
@@ -211,6 +216,8 @@ impl VirtualList {
                 .saturating_add(super::super::reconcile::PREPEND_SEAM_ROWS)
                 .min(len);
             Some((len - prepended, 0..end))
+        } else if let Some((prev_len, range)) = spliced {
+            Some((prev_len, range.start.min(len)..range.end.min(len)))
         } else {
             None
         };
