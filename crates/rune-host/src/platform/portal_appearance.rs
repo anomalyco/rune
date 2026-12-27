@@ -167,10 +167,8 @@ fn record_fallback_flag(slot: &AtomicU8, on: bool) -> bool {
 #[doc(hidden)] pub fn resolved_contrast(bits: u8) -> bool { resolved_flag(bits) }
 #[doc(hidden)] pub fn record_contrast(slot: &AtomicU8, value: u32) -> bool { record_flag(slot, value) }
 #[doc(hidden)] pub fn record_fallback_contrast(slot: &AtomicU8, more: bool) -> bool { record_fallback_flag(slot, more) }
-#[doc(hidden)] pub fn has_portal_reduced_transparency(bits: u8) -> bool { has_portal_flag(bits) }
 #[doc(hidden)] pub fn resolved_reduced_transparency(bits: u8) -> bool { resolved_flag(bits) }
 #[doc(hidden)] pub fn record_reduced_transparency(slot: &AtomicU8, value: u32) -> bool { record_flag(slot, value) }
-#[doc(hidden)] pub fn record_fallback_reduced_transparency(slot: &AtomicU8, reduced: bool) -> bool { record_fallback_flag(slot, reduced) }
 
 /// Stored double-click interval in an `AtomicU32`:
 /// - `0` (`DOUBLE_CLICK_UNKNOWN`) when neither the portal nor fallback has answered
@@ -454,7 +452,7 @@ fn encode_hour_cycle(cycle: crate::HourCycle) -> u8 {
     #[doc(hidden)] pub fn increased_contrast() -> bool { read_pref(false, || resolved_contrast(CONTRAST.load(Ordering::Relaxed))) }
 
     /// Whether the desktop asks to reduce transparency (`org.freedesktop.appearance`
-    /// `reduced-transparency` or off-portal KDE `kwinrc` fallback).
+    /// `reduced-transparency`), defaulting to `false` when the portal does not answer.
     #[doc(hidden)] pub fn reduced_transparency() -> bool { read_pref(false, || resolved_reduced_transparency(REDUCED_TRANSPARENCY.load(Ordering::Relaxed))) }
 
     /// The desktop's configured double-click interval in seconds, cached from the Settings portal
@@ -688,9 +686,6 @@ fn encode_hour_cycle(cycle: crate::HourCycle) -> u8 {
             { redraw_windows(); }
             if !has_portal_motion(MOTION.load(Ordering::Relaxed))
                 && record_fallback_reduced_motion(&MOTION, crate::platform::preferences::read_reduced_motion_fallback())
-            { redraw_windows(); }
-            if !has_portal_reduced_transparency(REDUCED_TRANSPARENCY.load(Ordering::Relaxed))
-                && record_fallback_reduced_transparency(&REDUCED_TRANSPARENCY, crate::platform::preferences::read_reduced_transparency_fallback())
             { redraw_windows(); }
             if !has_portal_double_click(DOUBLE_CLICK.load(Ordering::Relaxed))
                 && let Some(ms) = crate::platform::preferences::read_double_click_fallback()
