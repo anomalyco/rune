@@ -607,3 +607,144 @@ fn focus_return_prefers_inner_container_with_recycled_lower_slot() {
     settle(&mut rt);
     assert_eq!(focused_key(&rt).as_deref(), Some("inner-trigger"));
 }
+
+#[test]
+fn key_layer_and_default_button_prefer_later_sibling_with_recycled_lower_slot() {
+    #[derive(Default)]
+    struct S {
+        rows: usize,
+        first: bool,
+        second: bool,
+        layers: bool,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().size(600.0, 400.0).child(
+            col()
+                .key("list")
+                .children((0..s.rows).map(|i| el().key(format!("row-{i}")).size(40.0, 12.0))),
+        );
+        if s.first {
+            root = if s.layers {
+                root.child(el().key("first").size(80.0, 28.0).key_layer(|_: &mut S, _, _| false))
+            } else {
+                root.child(btn("first").default_button().on_press(|st: &mut S| st.log.push("first")))
+            };
+        }
+        if s.second {
+            root = if s.layers {
+                root.child(el().key("second").size(80.0, 28.0).key_layer(|_: &mut S, _, _| false))
+            } else {
+                root.child(btn("second").default_button().on_press(|st: &mut S| st.log.push("second")))
+            };
+        }
+        root
+    }
+
+    let settle = |rt: &mut Runtime<S>| {
+        for _ in 0..40 {
+            rt.frame(0.016);
+        }
+    };
+    let slot_of = |rt: &Runtime<S>, key: &str| {
+        rt.core()
+            .tree
+            .find_slot(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+    };
+
+    for layers in [true, false] {
+        let mut rt = Runtime::new(
+            S { rows: 20, layers, ..S::default() },
+            view,
+            (600.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+        rt.update(|s, _| s.first = true);
+        settle(&mut rt);
+        rt.update(|s, _| s.rows = 2);
+        settle(&mut rt);
+        rt.update(|s, _| s.second = true);
+        settle(&mut rt);
+
+        let first = slot_of(&rt, "first");
+        let second = slot_of(&rt, "second");
+        assert!(second < first, "layers={layers}: expected second ({second}) < first ({first})");
+        if layers {
+            assert_eq!(rt.core().active_key_layer(), Some(second));
+        } else {
+            rt.key(crate::KeyEvent { key: crate::Key::Enter, mods: crate::Mods::default() });
+            settle(&mut rt);
+            assert_eq!(rt.state.log, ["second"]);
+        }
+    }
+}
+
+#[test]
+fn exempt_scoped_modal_walks_parent_slot_above_live_len() {
+    #[derive(Default)]
+    struct S {
+        rows: usize,
+        open: bool,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().size(600.0, 400.0).child(
+            col()
+                .key("list")
+                .children((0..s.rows).map(|i| el().key(format!("row-{i}")).size(40.0, 12.0))),
+        );
+        if s.open {
+            root = root.child(
+                col()
+                    .key("host")
+                    .size(300.0, 200.0)
+                    .child(
+                        el().key("scoped-m")
+                            .size(100.0, 100.0)
+                            .role("dialog")
+                            .label("Scoped")
+                            .modal_trap()
+                            .modal_scope("host"),
+                    )
+                    .child(btn("exempt-btn").modal_exempt(true)),
+            );
+        }
+        root
+    }
+
+    let settle = |rt: &mut Runtime<S>| {
+        for _ in 0..40 {
+            rt.frame(0.016);
+        }
+    };
+    let slot_of = |rt: &Runtime<S>, key: &str| {
+        rt.core()
+            .tree
+            .find_slot(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+    };
+
+    let mut rt = Runtime::new(
+        S { rows: 20, open: false },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    rt.update(|s, _| s.open = true);
+    settle(&mut rt);
+    rt.update(|s, tx| {
+        s.rows = 2;
+        tx.focus("exempt-btn", true);
+    });
+    settle(&mut rt);
+
+    let host = slot_of(&rt, "host");
+    let live_len = rt.core().tree.live_len();
+    assert!(host >= live_len, "expected sparse host slot ({host}) >= live_len ({live_len})");
+    assert_eq!(focused_key(&rt).as_deref(), Some("exempt-btn"));
+    assert_eq!(rt.core().modal_tab_scope(), Some(slot_of(&rt, "scoped-m")));
+}

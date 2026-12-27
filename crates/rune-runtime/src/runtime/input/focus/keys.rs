@@ -14,7 +14,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn active_key_layer(&self) -> Option<usize> {
         let ok = |i: usize| self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i);
         if let Some(indices) = self.tree.fresh_input_indices() {
-            return indices.key_layers.iter().rev().copied().find(|&i| ok(i));
+            return indices.key_layers.iter().copied().filter(|&i| ok(i)).max_by(|&a, &b| cmp_preorder(&self.tree, a, b));
         }
         self.tree.walk_nodes_rev().find_map(|(i, n)| {
             (n.handlers
@@ -190,7 +190,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn press_default_button_in(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
         let ok = |i: usize| self.reachable(i) && !self.node_press_disabled(i) && layer_scope.is_none_or(|l| self.node_inside_layer(i, l));
         let found = match self.tree.fresh_input_indices() {
-            Some(indices) => indices.default_buttons.iter().rev().copied().find(|&i| ok(i)),
+            Some(indices) => indices.default_buttons.iter().copied().filter(|&i| ok(i)).max_by(|&a, &b| cmp_preorder(&self.tree, a, b)),
             None => self.tree.walk_nodes_rev().find_map(|(i, n)| {
                 (n.focus.default && n.handlers.on_press.is_some() && ok(i)).then_some(i)
             }),

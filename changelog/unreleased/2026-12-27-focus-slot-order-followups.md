@@ -1,0 +1,1 @@
+- Fix `active_key_layer` and `El::default_button` selection to pick the last matching node in DFS pre-order instead of ascending recycled slot ID, and fix `exempt_scoped_modal` parent traversal to check `is_alive` instead of comparing sparse slot IDs against `live_len` (#11520).
