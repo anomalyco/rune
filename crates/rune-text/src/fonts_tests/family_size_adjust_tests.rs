@@ -97,9 +97,6 @@ fn emoji_family_size_adjust_scales_draw_size_and_advance_without_changing_line_h
 
     for scale in [1.0_f32, 2.0_f32] {
         ts.clear_all_family_size_adjust();
-        let plain = ts.layout_rich("Hi", &[], style, scale, None);
-        let plain_m = plain.get(0).unwrap().metrics();
-
         let base = ts.layout_rich(text, &[], style, scale, None);
         let base_m = base.get(0).unwrap().metrics();
         let (base_latin_sz, base_latin_adv) = run_for_byte(&base, 0);
@@ -124,19 +121,21 @@ fn emoji_family_size_adjust_scales_draw_size_and_advance_without_changing_line_h
             "expected {}, got {emoji_adv}",
             base_emoji_adv * 1.2
         );
-        assert_eq!(scaled_m.line_height.to_bits(), plain_m.line_height.to_bits());
+        // Compare against the unadjusted emoji line: `make_test_font` inherits IBM Plex Mono's
+        // taller `hhea` metrics than Inter, so the routed emoji span already shifts the unadjusted
+        // 2x line box relative to plain "Hi".
         assert_eq!(scaled_m.line_height.to_bits(), base_m.line_height.to_bits());
-        assert_eq!(scaled_m.ascent.to_bits(), plain_m.ascent.to_bits());
-        assert_eq!(scaled_m.descent.to_bits(), plain_m.descent.to_bits());
-        assert_eq!(scaled_m.baseline.to_bits(), plain_m.baseline.to_bits());
+        assert_eq!(scaled_m.ascent.to_bits(), base_m.ascent.to_bits());
+        assert_eq!(scaled_m.descent.to_bits(), base_m.descent.to_bits());
+        assert_eq!(scaled_m.baseline.to_bits(), base_m.baseline.to_bits());
     }
 
     // FontMetrics line-height mode also preserves the run's own unadjusted line box.
     ts.clear_all_family_size_adjust();
-    let fm_plain = ts.layout_input(
+    let fm_base = ts.layout_input(
         &TextInput {
             line_height_mode: LineHeightMode::FontMetrics,
-            ..TextInput::plain("Hi", &[], style)
+            ..TextInput::plain(text, &[], style)
         },
         1.0,
         None,
@@ -156,7 +155,7 @@ fn emoji_family_size_adjust_scales_draw_size_and_advance_without_changing_line_h
     );
     assert_eq!(
         fm_scaled.get(0).unwrap().metrics().line_height.to_bits(),
-        fm_plain.get(0).unwrap().metrics().line_height.to_bits(),
+        fm_base.get(0).unwrap().metrics().line_height.to_bits(),
     );
 
     // Setting 1.0 (or invalid values) clears the adjustment cleanly.
