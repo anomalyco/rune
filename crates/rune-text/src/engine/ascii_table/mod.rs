@@ -87,7 +87,7 @@ static NEXT_TABLE_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_table_id() -> Option<NonZeroU64> {
     NEXT_TABLE_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1))
         .ok()
         .and_then(NonZeroU64::new)
 }

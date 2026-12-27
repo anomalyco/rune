@@ -29,7 +29,7 @@ impl NativeSurfaceId {
     #[inline]
     fn next_from(counter: &AtomicU64) -> Self {
         let id = counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 if cur < u64::MAX { Some(cur + 1) } else { None }
             })
             .expect("native surface id counter exhausted");

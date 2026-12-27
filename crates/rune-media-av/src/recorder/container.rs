@@ -127,7 +127,7 @@ fn create_unique_private_temp(path: &Path) -> io::Result<(PathBuf, File)> {
         let nonce = RandomState::new().hash_one(seq);
         let mut tmp_name = OsString::from(".");
         tmp_name.push(name);
-        drop(write!(tmp_name, ".{pid}.{seq}.{nonce:016x}.tmp"));
+        write!(tmp_name, ".{pid}.{seq}.{nonce:016x}.tmp").ok();
         let tmp = match parent {
             Some(dir) => dir.join(tmp_name),
             None => PathBuf::from(tmp_name),

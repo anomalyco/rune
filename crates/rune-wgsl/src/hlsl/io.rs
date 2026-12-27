@@ -25,7 +25,7 @@ const SPECIAL_FIRST_INSTANCE: &str = "_rune_first_instance";
 const SPECIAL_OTHER: &str = "_rune_special_other";
 
 /// Collision-free HLSL identifiers allocated for the synthesized DX12 special-constants cbuffer.
-pub(super) struct SpecialConstantsNames {
+pub(crate) struct SpecialConstantsNames {
     pub(super) cbuffer: String,
     pub(super) first_vertex: String,
     pub(super) first_instance: String,
