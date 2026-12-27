@@ -471,11 +471,11 @@ impl LayersEncodeFxExt for crate::Renderer {
                         debug_assert!(false, "prepared affine layer composite pipeline");
                     }
                 } else if !l.blend_mode.is_normal() {
-                    if blend_mode == BlendMode::Difference
+                    if blend_mode.reads_backdrop()
                         && l.turn.is_none()
-                        && super::difference::try_draw(self, fx, pass, format, target, disposition.rect(), t)
+                        && super::difference::try_draw(self, fx, pass, format, blend_mode, target, disposition.rect(), t)
                     {
-                        // Composited with exact W3C difference via backdrop copy.
+                        // Composited with exact W3C/Skia programmable blend via backdrop copy.
                     } else if let Some((_, _, pipeline)) = fx.blend_pipelines.iter().find(|(f, m, _)| *f == format && *m == blend_mode) {
                         if let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index()) {
                             pass.set_pipeline(pipeline);
