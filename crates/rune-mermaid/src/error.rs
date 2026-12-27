@@ -1,5 +1,6 @@
 //! Error reporting for Mermaid diagrams that produce no drawable scene.
 
+use std::cell::RefCell;
 use std::fmt;
 
 /// Why a Mermaid diagram source could not be parsed or laid out.
@@ -184,7 +185,51 @@ impl ParseFail {
     }
 }
 
-/// Records the first unrecognized statement encountered while leniently parsing a diagram.
+/// A statement that a lenient Mermaid parser could not read and left out of a drawn diagram.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedStatement {
+    /// 1-based line number of the statement in the original diagram source.
+    pub line: usize,
+    /// The trimmed statement text.
+    pub statement: String,
+}
+
+rune::tls::thread_local! {
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
+    static SKIPPED_COLLECTOR: RefCell<Option<Vec<SkippedStatement>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` while collecting every unrecognized statement recorded via [`Skipped::record`] on the
+/// current thread, in source order. Restores any enclosing collector on return or unwind.
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
+pub(crate) fn collect_skipped<T>(f: impl FnOnce() -> T) -> (T, Vec<SkippedStatement>) {
+    struct Guard {
+        prev: Option<Vec<SkippedStatement>>,
+        active: bool,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if self.active {
+                let prev = self.prev.take();
+                SKIPPED_COLLECTOR.with(|slot| {
+                    *slot.borrow_mut() = prev;
+                });
+            }
+        }
+    }
+    let prev = SKIPPED_COLLECTOR.with(|slot| slot.borrow_mut().replace(Vec::new()));
+    let mut guard = Guard { prev, active: true };
+    let out = f();
+    guard.active = false;
+    let prev = guard.prev.take();
+    let collected = SKIPPED_COLLECTOR
+        .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), prev))
+        .unwrap_or_default();
+    (out, collected)
+}
+
+/// Records the first unrecognized statement encountered while leniently parsing a diagram, and
+/// appends every unrecognized statement when [`collect_skipped`] is active.
 #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Skipped {
@@ -194,12 +239,21 @@ pub(crate) struct Skipped {
 #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 impl Skipped {
     pub(crate) fn record(&mut self, line: usize, stmt: &str) {
-        if self.first.is_none() {
-            let trimmed = stmt.trim();
-            if !trimmed.is_empty() {
-                self.first = Some((line, truncate_stmt(trimmed, 80)));
-            }
+        let trimmed = stmt.trim();
+        if trimmed.is_empty() {
+            return;
         }
+        if self.first.is_none() {
+            self.first = Some((line, truncate_stmt(trimmed, 80)));
+        }
+        SKIPPED_COLLECTOR.with(|slot| {
+            if let Some(list) = slot.borrow_mut().as_mut() {
+                list.push(SkippedStatement {
+                    line,
+                    statement: trimmed.to_owned(),
+                });
+            }
+        });
     }
 
     pub(crate) fn into_no_items(self) -> ParseFail {
