@@ -25,6 +25,16 @@ impl Host {
         let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
         let (phase, cancelled) = gesture_step(phase);
+        // Focus loss clears the tracked pointer; sample it once on an active wheel event (matching
+        // the button-press path) so scrolling works after switching back with the keyboard.
+        if phase != crate::GesturePhase::Ended
+            && app.rt().pointer().is_none()
+            && !(app.has_pointer_map() && app.rt().pointer_left())
+            && let Some((wx, wy)) = crate::input::drop_pointer::DropPointer::sample_window_once(&l.window)
+            && let Some((x, y)) = app.map_window_point(wx, wy)
+        {
+            app.pointer_move(x, y);
+        }
         if app.has_pointer_map() && app.rt().pointer_left() {
             match phase {
                 crate::GesturePhase::Began => app.rt_mut().wheel_began(),
