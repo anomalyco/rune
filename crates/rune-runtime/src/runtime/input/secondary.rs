@@ -381,9 +381,8 @@ impl RuntimeCore {
             self.refresh_hover(x, y);
         }
         self.secondary_region_down(x, y, self.pointer.secondary_held() || secondary_drag);
-        if let Some(control) = i.and_then(|i| self.secondary_focus_control(i)) {
-            self.frame.queue.push(Action::FocusControl(control));
-        }
+        if let Some(control) = i.and_then(|i| self.secondary_focus_control(i)) { self.frame.queue.push(Action::FocusControl(control)); }
+        self.queue_press_within(crate::PointerButton::Secondary, x, y, None, activation);
     }
 
     fn count_secondary_press(

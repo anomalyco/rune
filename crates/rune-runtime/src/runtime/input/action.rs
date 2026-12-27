@@ -83,6 +83,8 @@ use queue::{handler_name_for, stall_path};
     ModifiedPress(String, crate::Mods, bool, Option<PointerEvent>, u32),
     /// `El::on_any_press`: passive window-wide mouse button-down observer.
     AnyPress(types::NodePath, crate::PointerButton, PointerEvent),
+    /// `El::on_press_within`: container button-down observer queued after focus moves.
+    PressWithin(types::NodePath, crate::PointerButton),
     /// A text's link, the button that clicked it, whether it was a touch tap, its pointer point, and consecutive press count.
     Link(String, usize, crate::PointerButton, bool, Option<PointerEvent>, u32),
     /// `El::on_link_secondary`: the text, its link, the press, whether a real pointer triggered it, and consecutive press count.

@@ -29,7 +29,7 @@ impl RuntimeCore {
             Action::WindowFocus(false) | Action::FocusControl(_) | Action::HoverFocus(_)
                 | Action::Dismiss(_) | Action::ScrimWheelDismiss(_) | Action::PressingChange(..)
                 | Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..)
-                | Action::ModifiedPress(..) | Action::AnyPress(..) | Action::Link(..)
+                | Action::ModifiedPress(..) | Action::AnyPress(..) | Action::PressWithin(..) | Action::Link(..)
                 | Action::LinkSecondary(_, _, _, true, _) | Action::SecondaryPress(..)
                 | Action::SecondaryRepost { .. } | Action::Drag(..) | Action::DragRepeat(..)
                 | Action::EdgeDrag(..) | Action::LongPress(..) | Action::LongPressDrag(..)
@@ -332,6 +332,18 @@ impl RuntimeCore {
                 log_event!(self, "any press {path}");
                 one.button = button;
                 f(app.states(), button, point, one);
+                true
+            }
+            Action::PressWithin(path, button) => {
+                let Some(i) = self.live_index(&path).filter(|&i| self.allowed(i)) else {
+                    return false;
+                };
+                let Some(f) = self.tree.node(i).handlers.on_press_within.clone() else {
+                    return false;
+                };
+                log_event!(self, "press within {path}");
+                one.button = button;
+                f(app.states(), one);
                 true
             }
             Action::Link(path, k, button, touch, point, clicks) => {

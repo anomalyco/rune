@@ -115,6 +115,31 @@ impl El {
         self.handlers.on_double_press = Some(handler);
         self
     }
+
+    /// Runs when a pointer press of any button lands on this element or a descendant, after that
+    /// press has queued its focus or blur change and before release.
+    ///
+    /// Nested containers run innermost first, and the pressed descendant's own `on_press` still
+    /// runs on release. Presses on overlays drawn over this element (not inside it) and presses
+    /// blocked by an open modal do not trigger it. Accepts any [`IntoPressHandler`].
+    #[inline]
+    pub fn on_press_within<M>(self, handler: impl IntoPressHandler<M>) -> Self {
+        self.on_press_within_inner(handler.into_tx_handler().0)
+    }
+
+    #[inline(never)]
+    fn on_press_within_inner(mut self, handler: PressFn) -> Self {
+        self.handlers.on_press_within = Some(handler);
+        self
+    }
+
+    /// Prevents a primary press on this element's own bare surface (not on a control inside it)
+    /// from running [`El::on_press_within`] on its ancestors.
+    #[inline]
+    pub fn keeps_press_from_within(mut self) -> Self {
+        self.handlers.keeps_press_from_within = true;
+        self
+    }
     /// A middle click (a browser's `auxclick` with the wheel button): the middle button went
     /// down on this element, or one inside it that doesn't take the middle button itself, and
     /// came up over it. A tab closes this way, a row opens in the background. A press that leaves

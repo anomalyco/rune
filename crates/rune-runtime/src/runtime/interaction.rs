@@ -83,6 +83,7 @@ impl RuntimeCore {
             Action::MiddlePress(p, ..) => ("on_middle_press", 3, Some(p)),
             Action::ModifiedPress(p, ..) => ("on_press_with", 3, Some(p)),
             Action::AnyPress(p, ..) => ("on_any_press", 2, Some(p)),
+            Action::PressWithin(p, ..) => ("on_press_within", 2, Some(p)),
             Action::Link(p, ..) => ("on_link", 3, Some(p)),
             Action::LinkSecondary(p, ..) => ("on_link_secondary", 3, Some(p)),
             Action::Dismiss(p) => ("dismiss", 3, Some(p)),
