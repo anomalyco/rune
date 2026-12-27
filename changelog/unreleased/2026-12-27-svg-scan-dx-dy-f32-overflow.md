@@ -1,0 +1,1 @@
+- **`rune-svg`: guard `f64` to `f32` `dx_dy` overflow in analytic scan conversion (#12050).** Narrow edge slopes to `f32` before the finiteness check in `aaa/scan.rs` so extreme near-horizontal edges cannot overflow to `±INFINITY` and blank an entire scanline with `NaN`.
