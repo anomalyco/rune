@@ -163,19 +163,19 @@ fn live_players() -> Vec<Arc<Shared>> {
 #[cfg(target_os = "android")]
 pub fn pause_all_android_players() {
     for shared in live_players() {
-        let should_pause = {
+        let paused = {
+            let native = lock(&shared.native);
             let mut ctl = lock(&shared.ctl);
-            if ctl.playing() {
-                super::super::phases::step(&mut ctl, super::super::phases::Event::Pause);
-                true
-            } else {
-                false
-            }
+            let live_position_us = native.session.as_ref().and_then(|session| {
+                let pos = (ctl.live() && !ctl.is_seeking()).then(|| session.status()).and_then(
+                    |status| (status.ready && !status.seeking).then_some(status.position_us),
+                );
+                session.pause_for_background();
+                pos
+            });
+            super::state::apply_background_pause(&mut ctl, live_position_us)
         };
-        if let Some(session) = lock(&shared.native).session.as_ref() {
-            session.pause_for_background();
-        }
-        if should_pause {
+        if paused {
             shared.settle(true);
         }
     }
