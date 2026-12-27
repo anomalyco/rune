@@ -68,16 +68,18 @@ use crate::runtime::RuntimeCore;
         crate::platform::wayland::teardown::DisplayDeadSlot::Popup,
         mark_display_dead,
     );
+    ensure_event_hooks();
     register_shutdown();
 }
 
-/// Publishes the two host-side Wayland popup event hooks (`register_display_thread` and
-/// `consumes_parent_window_event`) into `platform::wayland::popup`.
+/// Publishes the host-side Wayland popup event hooks into `platform::wayland::popup`.
 #[doc(hidden)] pub fn ensure_event_hooks() {
     crate::platform::wayland::popup::register_event_hooks(
         crate::platform::wayland::popup::EventHooks {
             register_display_thread,
             consumes_parent_window_event,
+            destroy_for_parent_window,
+            destroy_for_parent_surface,
         },
     );
 }
@@ -636,6 +638,32 @@ thread_local! {
         return false;
     };
     consume_parent_event_inner(display_ptr, surface_id, kind)
+}
+
+/// Destroys all live Wayland `xdg_popup`s rooted at `(display_ptr, surface_id)` in strict
+/// topmost-first order before the parent surface is destroyed.
+#[doc(hidden)] pub fn destroy_for_parent_surface(display_ptr: usize, surface_id: u32) {
+    if !has_any_controller() {
+        return;
+    }
+    let (dropped_watch, wakers) = try_with_live_controller(display_ptr, |c| {
+        c.destroy_for_parent_surface(surface_id)
+    })
+    .unwrap_or((None, Vec::new()));
+    drop(dropped_watch);
+    invoke_wakers(wakers);
+}
+
+/// Destroys all live Wayland `xdg_popup`s rooted at `window` in strict topmost-first order before
+/// `window`'s `xdg_toplevel` / `xdg_surface` is destroyed.
+#[doc(hidden)] pub fn destroy_for_parent_window(window: &Window) {
+    if !has_any_controller() {
+        return;
+    }
+    let Some((display_ptr, surface_id)) = wayland_ids(window) else {
+        return;
+    };
+    destroy_for_parent_surface(display_ptr, surface_id);
 }
 
 #[doc(hidden)] pub fn drain_events(display_ptr: usize, host_id: u64) -> Vec<WirePopupEvent> {

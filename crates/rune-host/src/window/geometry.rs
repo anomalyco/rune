@@ -285,6 +285,10 @@ impl Host {
     /// before the native window is destroyed or dropped. Idempotent until the next
     /// `announce_created`.
     #[doc(hidden)] pub fn notify_window_released(&mut self) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(w) = &self.win {
+            crate::platform::wayland::popup::wire::destroy_for_parent_window(&w.window);
+        }
         if self.app.rt().panic_recovery_enabled() {
             let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.app.rt().panic_location_capture_enabled());
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
