@@ -197,6 +197,15 @@ builds, `app_bg.wasm` is compared before `--finalize-manifest` hashes `main` and
 `window.__runeSplitChunks` so chunks share `main`'s linear memory, indirect function table, and
 stack pointer without duplicating `wasm-bindgen` glue. `chunk-loader.js` fetches, verifies, and compiles a requested chunk and its declared `shared` dependency in parallel as soon as the manifest resolves (before `bindMain`), awaiting `main` readiness only right before instantiation; pass `prefetchChunks` to `createSplitLoader(options)` to warm initial chunks automatically.
 
+To also move the `[data-rune-a11y]` DOM mirror's tree builder, diffing, and patch JSON
+serialization out of `main` in an app-mode `--split` build, enable the opt-in `web-a11y-split`
+feature on `rune`. Rune emits a `rune-a11y-mirror` chunk, loads it after the first `runepresent`
+(or sooner on assistive-tech demand such as mirror `focusin`, Find, or print), and keeps
+`[data-rune-static]` in place until the mirror's first flush while leaving `WebImeTarget`, hidden
+text proxies, and focus in `main`. Leave `web-a11y-split` off for `App::web_document()` apps that
+need synchronous first-frame mirroring (if enabled anyway, document mode starts loading the chunk
+on mount and holds `[data-rune-static]` until the first flush).
+
 ### Wiring a split entrypoint with `rune::split::slot`
 
 Pair `#[rune::split("inspector")]` with `rune::split::slot` so deadlines, bounded retries,
@@ -598,7 +607,9 @@ carries your meta tags. When Rune's first frame is on screen it removes the expo
 (`[data-rune-static]`) in both `web_document` and full-window modes, keeping the section at
 the top of the window where it was, moving focus from a focused static element with a matching
 `id` to the live accessibility mirror (or canvas), and dispatching a bubbling `runepresent`
-event.
+event. Under `web-a11y-split` with `--split`, `[data-rune-static]` stays in place after
+`runepresent` until the `rune-a11y-mirror` chunk completes its first flush so assistive tech never
+sees a gap between the static export and the live mirror.
 
 For user-specific repeat-visit first frames (a signed-in dashboard or the last open document),
 capture the current laid-out frame at run time without perturbing layout, scroll, or animations

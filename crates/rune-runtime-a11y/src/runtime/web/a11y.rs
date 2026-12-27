@@ -20,6 +20,8 @@ use crate::a11y::roles;
 #[doc(hidden)] pub mod actions;
 #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
 #[doc(hidden)] pub mod focus;
+#[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
+#[doc(hidden)] pub mod hook;
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub mod patch;
 #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]

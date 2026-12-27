@@ -397,6 +397,14 @@ speech = ["dep:rune-speech"]
 # code-splitting boundaries. Off by default so default builds compile zero proc-macros;
 # `rune::split::{SplitError, SplitLoader, hook, loader}` stays available without this feature.
 split = ["dep:rune-split-macro"]
+# Opt-in Web (`wasm32-unknown-unknown`) split-chunk loading for the `[data-rune-a11y]` DOM mirror
+# when built with `scripts/web-build.sh --split` (`--cfg rune_wasm_split`). Routes mirror tree
+# building, diffing, and patch JSON through a `HookSlot` populated by a lazy `rune-a11y-mirror`
+# chunk loaded after the first `runepresent` (or sooner on assistive-tech demand), holding
+# `[data-rune-static]` in place until the mirror's first flush while keeping `WebImeTarget`,
+# hidden text proxies, and focus in `main`. Inert outside `--split` browser builds; omit for
+# `App::web_document()` apps that need synchronous first-frame mirroring.
+web-a11y-split = ["full-runtime", "rune-runtime-a11y/web-a11y-split"]
 # Linux and web (`wasm32`): spell check text fields (`El::spellcheck`) against Hunspell
 # dictionaries via `rune-hunspell` (MIT) on Linux and lazy `spell.wasm` on web, with
 # `rune-unicode` for word boundaries (installed system dictionaries on Linux, fetched

@@ -3,6 +3,8 @@
 //! `platform/web.rs`, which only builds on `wasm32`, so the tests run headless.
 #![cfg_attr(not(test), allow(dead_code))]
 
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+pub(crate) mod a11y_split;
 pub(crate) mod canvas;
 pub(crate) mod click_through;
 pub(crate) mod cpu_canvas;

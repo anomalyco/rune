@@ -40,6 +40,9 @@ test-helpers = [
 ]
 text-edit = ["rune-el/text-edit", "rune-runtime/text-edit"]
 tooling = ["devtools", "headless", "rune-el/tooling", "rune-runtime/tooling"]
+# Route `WebHooks::a11y_json` through the lazy `a11y::hook` `HookSlot` under browser
+# `wasm32` `--cfg rune_wasm_split` builds so the mirror builder and patcher stay in a split chunk.
+web-a11y-split = []
 
 [dependencies]
 procwatch = { workspace = true }

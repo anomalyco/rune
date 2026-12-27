@@ -5,6 +5,7 @@ use super::*;
 use wasm_bindgen::{JsCast, JsValue, prelude::*};
 use rune_window::keyboard::ModifiersState;
 
+mod a11y_split;
 mod dom;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod warmup;
@@ -166,6 +167,7 @@ pub(super) struct Bridge {
     /// Explicit state machine scheduling deferred/off-rAF mirror flushes.
     a11y_seq: crate::machine::Seq,
     a11y_schedule: crate::runtime::web_a11y::schedule::ScheduleState,
+    a11y_split: a11y_split::BridgeSplit,
     /// The slot families and resolved lists the mirror's text was last set in.
     families: (String, String),
     families_sent: (String, String),
@@ -257,6 +259,7 @@ impl Bridge {
         let device_scale = web_math::viewport_keyboard::sanitize_device_scale(window.scale_factor() as f32);
         let bridge_window = window.clone();
         let cleanup_window = window.clone();
+        let split_running = running.clone();
         let fast_running = running.clone();
         let fast_window = window.clone();
         let fast_callback = Closure::new(move |tag: u8, arg0: u32, x: f32, y: f32| {
@@ -322,6 +325,7 @@ impl Bridge {
         let click_through_empty = web_math::click_through::resolve_click_through_empty(click_through_empty, document);
         let preserve_host_focus = web_math::focus_policy::resolve_preserve_host_focus(preserve_host_focus, document);
         let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation, click_through_empty, preserve_host_focus, fast_callback.as_ref().unchecked_ref());
+        let a11y_split = a11y_split::BridgeSplit::new(&handle, split_running, &bridge_window, document);
         let focus_handle = handle.clone();
         bridge_window.set_owned_focus_target(Some(Box::new(move |target| {
             owns_focus_target(&focus_handle, target)
@@ -339,7 +343,7 @@ impl Bridge {
             device_scale,
             pinch_scale: web_math::viewport_keyboard::sanitize_pinch_scale(platform::visual_viewport_scale()),
             announced: 0,
-            a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), families_sent: Default::default(), families_epoch: u64::MAX, media_keys: false, autoscroll: false,
+            a11y_seq: Default::default(), a11y_schedule: Default::default(), a11y_split, families: Default::default(), families_sent: Default::default(), families_epoch: u64::MAX, media_keys: false, autoscroll: false,
             preserve_host_focus, rune_focused: false, click_through: web_math::click_through::ClickThroughSync::new(click_through_empty),
             touch_selection: Default::default(),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -356,6 +360,7 @@ impl Bridge {
     /// schedules one-shot idle warmup of the touch/press input path while any bridge stays live.
     pub(super) fn presented(&mut self, shared: &Arc<crate::app::SharedCore>) {
         presented_js(&self.handle);
+        self.a11y_split.on_presented(&self.window);
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         if self.warmup_waiter.is_none() {
             self.warmup_waiter = warmup::register_presented(shared.clone());
@@ -408,6 +413,7 @@ impl Bridge {
     }
 }
 pub(super) fn shutdown_warmup() {
+    a11y_split::shutdown();
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     warmup::shutdown();
 }
@@ -614,24 +620,49 @@ impl Running {
     }
 
     fn run_a11y_schedule(&mut self, event: crate::runtime::web_a11y::schedule::ScheduleEvent) {
-        use crate::runtime::web_a11y::schedule::{ScheduleEffect, step};
+        use crate::runtime::web_a11y::schedule::{ScheduleEffect, ScheduleEvent, step};
+        let demanded = matches!(event, ScheduleEvent::ConsumerDemand);
         let ms = |d: std::time::Duration| u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
         for effect in step(&mut self.input.a11y_seq, &mut self.input.a11y_schedule, event) {
-            let handle = &self.input.handle;
             match effect {
-                ScheduleEffect::FlushNow => {
-                    if let Some(json) = self.app.rt().web_a11y_patch(&mut self.input.a11y) {
-                        sync_a11y(handle, json);
-                    }
-                }
+                ScheduleEffect::FlushNow => self.flush_a11y_mirror(demanded),
                 ScheduleEffect::ScheduleSettle { attempt, delay } => {
-                    schedule_a11y(handle, attempt.0, ms(delay))
+                    schedule_a11y(&self.input.handle, attempt.0, ms(delay))
                 }
                 ScheduleEffect::ScheduleIdle { attempt, timeout } => {
-                    schedule_a11y_idle(handle, attempt.0, ms(timeout))
+                    schedule_a11y_idle(&self.input.handle, attempt.0, ms(timeout))
                 }
-                ScheduleEffect::CancelTimers => cancel_a11y(handle),
+                ScheduleEffect::CancelTimers => cancel_a11y(&self.input.handle),
             }
+        }
+    }
+
+    fn flush_a11y_mirror(&mut self, demanded: bool) {
+        match crate::runtime::web_a11y::hook::dispatch_patch(self.app.rt(), &mut self.input.a11y) {
+            Some(Some(json)) => {
+                sync_a11y(&self.input.handle, json);
+                self.input.a11y_split.on_flushed(&self.input.handle, true);
+            }
+            Some(None) => {
+                self.input.a11y_split.on_flushed(&self.input.handle, false);
+            }
+            None => {
+                let presented = self.presented;
+                let document = self.input.document;
+                self.input.a11y_split.on_deferred_flush(&self.input.window, presented, demanded, document);
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_os = "unknown",
+        rune_wasm_split,
+        feature = "web-a11y-split",
+    ))]
+    fn on_a11y_mirror_loaded(&mut self) {
+        if self.input.a11y_split.flush_pending || self.input.a11y_split.static_held {
+            self.flush_a11y_mirror(false);
         }
     }
 
