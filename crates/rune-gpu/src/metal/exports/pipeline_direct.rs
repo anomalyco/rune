@@ -24,9 +24,7 @@ use super::super::layout::{
     STAGES, track_view, try_target,
 };
 use super::super::pipeline::{PipelineRaw, RenderPipeline as RawRenderPipeline};
-use super::super::pipeline_check::{
-    MAX_BUFFERS, MAX_COLOR_ATTACHMENTS, try_vertex_slot, validate_render_pipeline_bounds,
-};
+use super::super::pipeline_check::{MAX_COLOR_ATTACHMENTS, validate_render_pipeline_bounds};
 use super::super::resource::Live;
 use super::super::shader::{BindSamplerTarget, Point, ShaderStage, compile_direct};
 use super::command::{
@@ -38,6 +36,7 @@ use super::resources::{BindGroup, BindGroupLayout, ComputePipeline, RenderPipeli
 fn invalid_bind_group(mut group: GroupRaw) -> BindGroup {
     group.invalid = true;
     group.bound_buffers = Default::default();
+    group.dynamic_bindings = Default::default();
     BindGroup { raw: Some(Arc::new(group)) }
 }
 
@@ -52,6 +51,18 @@ pub(super) fn create_bind_group_direct(
     if !layout.valid {
         return invalid_bind_group(group);
     }
+    group.layout_entries = Arc::clone(&layout.entries);
+    if desc.entries.len() != layout.entries.len() {
+        shared.report(
+            crate::types::ErrorFilter::Validation,
+            format!(
+                "{label}: bind group expects {} entries, got {}",
+                layout.entries.len(),
+                desc.entries.len(),
+            ),
+        );
+        return invalid_bind_group(group);
+    }
     let mut counts = [Counts::default(); 3];
     let mut dynamic = 0usize;
     for entry in layout.entries.iter() {
@@ -62,10 +73,62 @@ pub(super) fn create_bind_group_direct(
             );
             return invalid_bind_group(group);
         };
-        let dyn_idx = match entry.ty {
-            crate::types::BindingType::Buffer { has_dynamic_offset: true, .. } => {
-                dynamic += 1;
-                Some(dynamic - 1)
+        let mut validated_bound_size = 0u64;
+        let dyn_idx = match (&entry.ty, &given.resource) {
+            (
+                crate::types::BindingType::Buffer { ty, has_dynamic_offset, min_binding_size },
+                BindingResource::Buffer(b),
+            ) if entry.count.is_none() => {
+                if !b.buffer.raw.store.is_valid() {
+                    return invalid_bind_group(group);
+                }
+                if b.buffer.raw.shared.device_id() != shared.device_id() {
+                    shared.report(
+                        crate::types::ErrorFilter::Validation,
+                        format!("{label}: binding {} buffer belongs to a different device", entry.binding),
+                    );
+                    return invalid_bind_group(group);
+                }
+                let bound_size = match crate::bind_check::validate_buffer_binding(
+                    label,
+                    entry.binding,
+                    *ty,
+                    *min_binding_size,
+                    b.buffer.usage(),
+                    b.offset,
+                    b.size,
+                    b.buffer.size(),
+                    shared.min_uniform_buffer_offset_alignment,
+                    shared.min_storage_buffer_offset_alignment,
+                ) {
+                    Ok(sz) => sz,
+                    Err(msg) => {
+                        shared.report(crate::types::ErrorFilter::Validation, msg);
+                        return invalid_bind_group(group);
+                    }
+                };
+                validated_bound_size = bound_size;
+                if *has_dynamic_offset {
+                    let is_storage = matches!(ty, crate::types::BufferBindingType::Storage { .. });
+                    group.dynamic_bindings.push(crate::bind_check::DynamicBufferCheck {
+                        base_offset: b.offset,
+                        bound_size,
+                        min_binding_size: min_binding_size.map_or(0, |s| s.get()),
+                        buffer_size: b.buffer.size(),
+                        is_storage,
+                    });
+                    dynamic += 1;
+                    Some(dynamic - 1)
+                } else {
+                    None
+                }
+            }
+            (crate::types::BindingType::Buffer { .. }, _) if entry.count.is_none() => {
+                shared.report(
+                    crate::types::ErrorFilter::Validation,
+                    format!("{label}: binding {} expects a buffer resource", entry.binding),
+                );
+                return invalid_bind_group(group);
             }
             _ => None,
         };
@@ -76,15 +139,12 @@ pub(super) fn create_bind_group_direct(
         }
         if let (
             crate::types::BindingType::Buffer { ty: crate::types::BufferBindingType::Storage { .. }, .. },
-            BindingResource::Buffer(b),
+            BindingResource::Buffer(_),
         ) = (&entry.ty, &given.resource)
         {
-            let size = b
-                .size
-                .map_or_else(|| b.buffer.size().saturating_sub(b.offset), |s| s.get());
             group
                 .sizes
-                .push((entry.binding, 0, u32::try_from(size).unwrap_or(u32::MAX)));
+                .push((entry.binding, 0, u32::try_from(validated_bound_size).unwrap_or(u32::MAX)));
         }
         match &given.resource {
             BindingResource::TextureView(v) if v.raw.raw.raw.is_some() => {
@@ -123,6 +183,7 @@ pub(super) fn create_bind_group_direct(
                         slot: at,
                         store: b.buffer.raw.store.clone(),
                         offset: b.offset,
+                        bound_size: validated_bound_size,
                         dynamic: dyn_idx,
                     });
                 }
@@ -142,6 +203,7 @@ pub(super) fn create_bind_group_direct(
                             slot: ext_slot.params,
                             store: params_store,
                             offset: 0,
+                            bound_size: crate::external_texture::PARAMS_BYTES as u64,
                             dynamic: None,
                         });
                     } else {
@@ -182,6 +244,7 @@ pub(super) fn create_bind_group_direct(
                         slot: ext_slot.params,
                         store: params_store,
                         offset: 0,
+                        bound_size: crate::external_texture::PARAMS_BYTES as u64,
                         dynamic: None,
                     });
                 }
@@ -205,23 +268,25 @@ pub(super) fn create_compute_pipeline_direct(
     layouts: Arc<[Option<BindGroupLayout>]>,
 ) -> ComputePipeline {
     let label = desc.label.unwrap_or("compute pipeline");
-    let layout: Arc<LayoutRaw> = match desc.layout.and_then(|l| l.raw.as_ref()) {
-        Some(pl) if !pl.raw.invalid => Arc::clone(&pl.raw),
-        Some(_) => {
-            return ComputePipeline {
-                layouts,
-                raw: Some(Arc::new(RawComputePipeline {
-                    shared: Arc::clone(shared),
-                    raw: Arc::new(ComputeRaw {
-                        state: None,
-                        layout: RawPipelineLayout::empty(),
-                        sized: Vec::new(),
-                        workgroup_memory: Box::default(),
-                        workgroup: MTLSize { width: 1, height: 1, depth: 1 },
-                    }),
-                })),
-            };
-        }
+    let layout: Arc<LayoutRaw> = match desc.layout {
+        Some(pl) => match pl.raw.as_ref() {
+            Some(raw) if !raw.raw.invalid => Arc::clone(&raw.raw),
+            _ => {
+                return ComputePipeline {
+                    layouts,
+                    raw: Some(Arc::new(RawComputePipeline {
+                        shared: Arc::clone(shared),
+                        raw: Arc::new(ComputeRaw {
+                            state: None,
+                            layout: RawPipelineLayout::empty(),
+                            sized: Vec::new(),
+                            workgroup_memory: Box::default(),
+                            workgroup: MTLSize { width: 1, height: 1, depth: 1 },
+                        }),
+                    })),
+                };
+            }
+        },
         None => RawPipelineLayout::empty(),
     };
     let point = Point {
@@ -326,9 +391,11 @@ pub(super) fn create_render_pipeline_direct(
     layouts: Arc<[Option<BindGroupLayout>]>,
 ) -> RenderPipeline {
     let label = desc.label.unwrap_or("render pipeline");
-    let layout: Arc<LayoutRaw> = match desc.layout.and_then(|l| l.raw.as_ref()) {
-        Some(pl) if !pl.raw.invalid => Arc::clone(&pl.raw),
-        Some(_) => return RenderPipeline::new(None, layouts),
+    let layout: Arc<LayoutRaw> = match desc.layout {
+        Some(pl) => match pl.raw.as_ref() {
+            Some(raw) if !raw.raw.invalid => Arc::clone(&raw.raw),
+            _ => return RenderPipeline::new(None, layouts),
+        },
         None => RawPipelineLayout::empty(),
     };
     let color_target_count = desc.fragment.as_ref().map_or(0, |f| f.targets.len());
@@ -435,19 +502,21 @@ pub(super) fn create_render_pipeline_direct(
     }
     let mut required_vertex_slots = 0u32;
     if !desc.vertex.buffers.is_empty() {
+        let vertex_stage_buffers = layout.stage_counts()[0].buffers;
         let vd = MTLVertexDescriptor::new();
         for (i, slot) in desc.vertex.buffers.iter().enumerate() {
             let Some(vb) = slot.as_ref() else { continue; };
-            let Some(metal_slot) = try_vertex_slot(i as u32) else {
-                shared.report(
-                    crate::types::ErrorFilter::Validation,
-                    format!("{label}: vertex buffer slot {i} exceeds maximum {}", MAX_BUFFERS - 1),
-                );
-                return RenderPipeline::new(None, layouts);
+            let metal_slot = match crate::bind_check::check_vertex_buffer_slot(vertex_stage_buffers, i) {
+                Ok(s) => s,
+                Err(msg) => {
+                    shared.report(crate::types::ErrorFilter::Validation, format!("{label}: {msg}"));
+                    return RenderPipeline::new(None, layouts);
+                }
             };
             required_vertex_slots |= 1u32 << i;
-            // SAFETY: `validate_render_pipeline_bounds` and `try_vertex_slot` verified
-            // `metal_slot < MAX_BUFFERS` (31) and every `a.shader_location < MAX_BUFFERS` (31).
+            // SAFETY: `check_vertex_buffer_slot` verified `metal_slot < 31` and clear of
+            // vertex-stage buffers, and `validate_render_pipeline_bounds` verified every
+            // `a.shader_location < 31`.
             unsafe {
                 let vl = vd.layouts().object_at_indexed_subscript(metal_slot);
                 vl.set_stride(vb.array_stride as usize);
