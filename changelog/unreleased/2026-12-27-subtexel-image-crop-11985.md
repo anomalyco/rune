@@ -1,0 +1,1 @@
+- **Exact sub-texel image crops (`rune-runtime-paint`, #11985).** Route `El::pixels_fit` crops whose origin falls between texels through `IMAGE_WRAP_EXTEND` using the full image's placed rect instead of rounding the crop origin to a whole texel, eliminating up to half-a-texel shift and matching `SurfaceFit::source_point` while keeping whole-texel crops on the existing path.
