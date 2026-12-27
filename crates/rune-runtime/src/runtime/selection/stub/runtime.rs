@@ -150,7 +150,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn has_pending_clipboard(&self) -> bool {
         self.copy_request.is_some()
-            || self.edit.clear_secret_request || self.edit.clear_offer_request
+            || self.edit.clear_secret_request || !self.edit.clear_offer_request.is_empty()
             || self.edit.find_copy_request.is_some()
             || !self.edit.clipboard_read_requests.is_empty()
             || self.edit.paste_queue.has_pending()

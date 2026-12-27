@@ -90,18 +90,19 @@ pub use html::sanitize_html;
 pub use memory::{MemoryClipboard, memory};
 #[cfg(test)]
 use memory::Board;
-pub use offer::{ClipboardOffer, MAX_FORMAT_BYTES, is_valid_mime};
+pub use offer::{ClipboardOffer, ClipboardOfferToken, MAX_FORMAT_BYTES, is_valid_mime};
 pub use read_options::{ClipboardReadCancel, ClipboardReadError, ClipboardReadOptions};
 #[doc(hidden)]
-pub use offer::is_plain_text_mime;
+pub use offer::{ClearOfferRequest, is_plain_text_mime};
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 #[doc(hidden)]
 pub use offer::{MIME_PASSWORD_HINT, match_mime, normalize_offered_types};
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    clipboard_available_formats, clipboard_read_find, clipboard_read_format,
-    clipboard_read_primary, clipboard_read_primary_format, clipboard_write_find,
-    clipboard_write_formats, keep_alive, set_keep_alive,
+    clipboard_available_formats, clipboard_clear_offer_if, clipboard_read_find,
+    clipboard_read_format, clipboard_read_primary, clipboard_read_primary_format,
+    clipboard_write_find, clipboard_write_formats, clipboard_write_formats_with_token, keep_alive,
+    set_keep_alive,
 };
 #[cfg(target_os = "ios")]
 #[doc(hidden)]
@@ -114,7 +115,10 @@ use offer::LostNotice;
 use secret::{Alarm, Hold, HoldEffect, HoldEvent, Slot, step_hold};
 use backend::Backend;
 pub use request::{CopyReply, Forms, Notify, Purpose, Reply, Request, Route};
-pub use process::revision;
+pub use process::{
+    ClipboardHandoffOutcome, DEFAULT_HANDOFF_TIMEOUT, handoff_timeout, revision, save_targets,
+    set_handoff_timeout,
+};
 #[cfg(target_os = "windows")]
 pub use process::clear_secret_now;
 #[cfg(not(target_arch = "wasm32"))]
@@ -179,7 +183,7 @@ struct Core {
     alarm: Option<Alarm>,
     own_pills: Option<OwnPills>,
     last_own_revision: Option<u64>,
-    last_offer_owned: bool,
+    last_offer_token: Option<ClipboardOfferToken>,
     active_lost: Option<(Option<u64>, LostNotice)>,
     #[cfg(not(target_arch = "wasm32"))]
     mutation_gen: u64,
@@ -217,7 +221,7 @@ impl Core {
                 self.write(cb, copy, notify, &RealTime);
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Request::WriteDirect { mut offer, reply } => {
+            Request::WriteDirect { mut offer, token, reply } => {
                 self.mutation_gen = self.mutation_gen.wrapping_add(1);
                 match cb.write_offer(&offer, false) {
                     Ok(()) => {
@@ -226,7 +230,7 @@ impl Core {
                         self.apply(cb, HoldEvent::Lost);
                         let rev = cb.revision();
                         self.last_own_revision = rev;
-                        self.last_offer_owned = true;
+                        self.last_offer_token = Some(token);
                         self.own_pills = None;
                         if let Some(n) = notice { self.active_lost = Some((rev, n)); }
                         reply.send(Ok(())).ok();
@@ -244,12 +248,16 @@ impl Core {
                 }
                 self.clear(cb, which.as_ref());
             }
-            Request::ClearOffer => {
+            Request::ClearOffer(expected) => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     self.mutation_gen = self.mutation_gen.wrapping_add(1);
                 }
-                self.clear_offer(cb);
+                self.clear_offer(cb, expected);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::SaveTargets { timeout, reply } => {
+                reply.send(cb.save_targets(timeout)).ok();
             }
             #[cfg(not(target_arch = "wasm32"))]
             Request::Read { purpose, reply, wake } => {
@@ -312,7 +320,7 @@ impl Core {
                 self.mutation_gen = self.mutation_gen.wrapping_add(1);
                 self.fire_active_lost();
                 self.apply(cb, HoldEvent::Lost);
-                self.last_offer_owned = false;
+                self.last_offer_token = None;
                 self.own_pills = None;
             }
         }
@@ -414,7 +422,9 @@ impl Core {
         self.apply(cb, HoldEvent::Lost);
         let rev = cb.revision();
         self.last_own_revision = rev;
-        self.last_offer_owned = copy.clear_after.is_none() && copy.offer.is_some();
+        self.last_offer_token = (copy.clear_after.is_none() && copy.offer.is_some())
+            .then_some(copy.offer_token)
+            .flatten();
         if let Some(n) = managed_lost { self.active_lost = Some((rev, n)); }
         self.own_pills = copy
             .clear_after
@@ -459,7 +469,7 @@ impl Core {
                 HoldEffect::Wipe => {
                     let ok = cb.clear().is_ok();
                     if ok { self.last_own_revision = cb.revision(); }
-                    self.last_offer_owned = false;
+                    self.last_offer_token = None;
                     self.own_pills = None;
                     answer = Some(HoldEvent::Swept { ok });
                 }
@@ -484,11 +494,23 @@ impl Core {
         self.apply(cb, HoldEvent::Clear { ours });
     }
 
+    /// Whether a `ClearOffer(expected)` request matches the last non-secret offer written here.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn matches_offer(&self, expected: Option<ClipboardOfferToken>) -> bool {
+        match (self.last_offer_token, expected) {
+            (Some(_), None) => true,
+            (Some(current), Some(want)) => current == want,
+            (None, _) => false,
+        }
+    }
+
     /// Withdraws the last non-secret [`ClipboardOffer`] written by this process only while the
-    /// clipboard still holds it, leaving secrets and any peer's newer selection untouched.
-    fn clear_offer<B: Backend>(&mut self, cb: &mut B) {
-        if !self.last_offer_owned { return; }
-        self.last_offer_owned = false;
+    /// clipboard still holds it (and its token matches `expected`, when given), leaving newer
+    /// in-app copies, secrets, and any peer's newer selection untouched.
+    fn clear_offer<B: Backend>(&mut self, cb: &mut B, expected: Option<ClipboardOfferToken>) {
+        let Some(current) = self.last_offer_token else { return; };
+        if expected.is_some_and(|want| want != current) { return; }
+        self.last_offer_token = None;
         if cb.handles_own_lost_notice() {
             if cb.clear_if_owned().unwrap_or(false) {
                 self.last_own_revision = cb.revision();

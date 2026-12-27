@@ -29,9 +29,12 @@ use rune_core::zeroize::Zeroizing;
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub use rune_transfer::clipboard::decode_utf16_nul;
 pub use rune_transfer::clipboard::{
-    ClipboardChange, ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardOwner, ClipboardReadCancel, ClipboardReadError, ClipboardReadOptions, ClipboardSubscription, ClipboardWrite,
-    CopyError, CopyImageError, MAX_FORMAT_BYTES, MAX_IMAGE_BYTES, MAX_WEB_FILES, MemoryClipboard,
-    SecretCopy, SecretState, WebFile, is_valid_mime, sanitize_html,
+    ClipboardChange, ClipboardContent, ClipboardHandoffOutcome, ClipboardImage, ClipboardOffer,
+    ClipboardOfferToken, ClipboardOwner, ClipboardReadCancel, ClipboardReadError,
+    ClipboardReadOptions, ClipboardSubscription, ClipboardWrite, CopyError, CopyImageError,
+    DEFAULT_HANDOFF_TIMEOUT, MAX_FORMAT_BYTES, MAX_IMAGE_BYTES, MAX_WEB_FILES, MemoryClipboard,
+    SecretCopy, SecretState, WebFile, handoff_timeout, is_valid_mime, sanitize_html, save_targets,
+    set_handoff_timeout,
 };
 #[doc(hidden)] pub use rune_transfer::clipboard::{
     CopyReply, Forms, Purpose, Reply, Request, Route, is_plain_text_mime,
@@ -52,9 +55,10 @@ pub use watch::{on_changed, on_changed_detail};
 
 #[cfg(target_arch = "wasm32")]
 pub use web::{
-    clipboard_available_formats, clipboard_read_find, clipboard_read_format,
-    clipboard_read_primary, clipboard_read_primary_format, clipboard_write_find,
-    clipboard_write_formats, set_keep_alive,
+    clipboard_available_formats, clipboard_clear_offer_if, clipboard_read_find,
+    clipboard_read_format, clipboard_read_primary, clipboard_read_primary_format,
+    clipboard_write_find, clipboard_write_formats, clipboard_write_formats_with_token,
+    set_keep_alive,
 };
 
 /// Registers host-owned platform callbacks in `rune-transfer` once.
@@ -217,10 +221,24 @@ pub fn revision() -> Option<u64> {
 /// handlers so the event thread never waits on OS clipboard I/O.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn clipboard_write_formats(offer: ClipboardOffer) -> Result<(), CopyError> {
+    clipboard_write_formats_with_token(offer).map(|_| ())
+}
+
+/// Like [`clipboard_write_formats`], returning an opaque [`ClipboardOfferToken`] for conditional
+/// withdrawal via [`clipboard_clear_offer_if`] or [`Tx::clear_clipboard_offer_if`](crate::Tx::clear_clipboard_offer_if).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn clipboard_write_formats_with_token(offer: ClipboardOffer) -> Result<ClipboardOfferToken, CopyError> {
     register_clipboard();
     ensure_host_hooks();
     ensure_wayland_ready(false);
-    rune_transfer::clipboard::clipboard_write_formats(offer)
+    rune_transfer::clipboard::clipboard_write_formats_with_token(offer)
+}
+
+/// Withdraws the non-secret [`ClipboardOffer`] identified by `token` only if it is still the
+/// active owned clipboard offer. Prefer [`Tx::clear_clipboard_offer_if`](crate::Tx::clear_clipboard_offer_if) inside UI handlers.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn clipboard_clear_offer_if(token: ClipboardOfferToken) {
+    rune_transfer::clipboard::clipboard_clear_offer_if(token);
 }
 
 /// Lists the MIME types currently offered by the OS clipboard through the shared clipboard worker.
@@ -490,10 +508,10 @@ impl Client {
         if pending.clear_secret {
             rune_transfer::clipboard::native::send_if_running(Request::Clear(None));
         }
-        if pending.clear_offer {
-            rune_transfer::clipboard::native::clear_wayland_focused_offer();
-            rune_transfer::clipboard::native::send_if_running(Request::ClearOffer);
-        }
+        pending.clear_offer.for_each(|token| {
+            rune_transfer::clipboard::native::clear_wayland_focused_offer(token);
+            rune_transfer::clipboard::native::send_if_running(Request::ClearOffer(token));
+        });
         if let Some(mut copy) = rt.copy_request.take() {
             if rune_transfer::clipboard::native::try_write_wayland_focused(&copy) {
                 #[cfg(all(

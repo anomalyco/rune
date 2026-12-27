@@ -323,7 +323,7 @@ tx_cold_fields! {
 
         replace {
             /// `Tx::offer_primary_selection`.
-            primary_selection: Option<crate::clipboard::tx::PrimaryProvider>,
+            primary_selection: Option<crate::clipboard::tx::PrimaryOfferRequest>,
             /// `Tx::copy_find`: plain text for the macOS shared Find pasteboard (last call wins).
             find_copy: Option<String>,
             /// `Tx::toggle_full_screen` and `Tx::set_full_screen`; the last call in a turn wins.
@@ -405,7 +405,7 @@ tx_cold_fields! {
             /// Number of `Tx::history_back` calls queued in this transaction (saturating).
             history_backs: u32,
             clear_secret: bool,
-            clear_offer: bool,
+            clear_offer: rune_transfer::clipboard::ClearOfferRequest,
             copy: Option<crate::ClipboardWrite>,
             copy_image_callback: Option<CopyImageCallback>,
             shell: Option<Shell>,

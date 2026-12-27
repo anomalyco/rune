@@ -379,7 +379,7 @@ fn ios_privacy_never_reads_pasteboard_contents_in_background() {
         lost_tx.send(()).ok();
     });
     let (wr_tx, wr_rx) = mpsc::channel();
-    worker.sender.send(Request::WriteDirect { offer, reply: wr_tx }).unwrap();
+    worker.sender.send(Request::WriteDirect { offer, token: crate::clipboard::ClipboardOfferToken::next(), reply: wr_tx }).unwrap();
     assert_eq!(wr_rx.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 

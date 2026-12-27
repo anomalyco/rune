@@ -11,14 +11,17 @@ use std::time::Duration;
 use rune_core::zeroize::Zeroizing;
 
 use super::protocol::{READ_TIMEOUT, WIRE_READ_TIMEOUT, X11State};
-use super::{x11_display_available, x11_wait_write_reply};
+use super::{x11_display_available, x11_handoff_join_bound, x11_wait_write_reply};
 use crate::clipboard::html;
 use crate::clipboard::native::SelectionOwnership;
 use crate::clipboard::offer::{
     ClipboardOffer, MAX_FORMAT_BYTES, MIME_HTML, MIME_PNG, MIME_TEXT_UTF8, SelectionKind,
     assemble_offered_content, decode_primary_text,
 };
-use crate::clipboard::{Backend, ClipboardContent, ClipboardReadError, ClipboardReadOptions, ClipboardWrite, MAX_IMAGE_BYTES};
+use crate::clipboard::{
+    Backend, ClipboardContent, ClipboardHandoffOutcome, ClipboardReadError, ClipboardReadOptions,
+    ClipboardWrite, MAX_IMAGE_BYTES,
+};
 use crate::pipe::unix::{
     DoneFlag, SignalOnDrop, StopSignal, THREAD_JOIN_BOUND, join_bounded,
 };
@@ -44,6 +47,11 @@ struct ReadTargetCmd {
     reply: mpsc::Sender<Option<Vec<u8>>>,
 }
 
+struct SaveTargetsCmd {
+    timeout: Duration,
+    reply: mpsc::Sender<ClipboardHandoffOutcome>,
+}
+
 enum Cmd {
     WriteOffer(Box<WriteOfferCmd>),
     AvailableFormats { reply: mpsc::Sender<Vec<String>> },
@@ -51,6 +59,7 @@ enum Cmd {
     ReadTarget(Box<ReadTargetCmd>),
     Clear { reply: mpsc::Sender<Result<(), String>> },
     ClearIfOwned { reply: mpsc::Sender<Result<bool, String>> },
+    SaveTargets(Box<SaveTargetsCmd>),
     Shutdown,
 }
 
@@ -103,6 +112,12 @@ fn run_loop(
                     ownership.set_active(state.has_active_work());
                     reply.send(res).ok();
                 }
+                Cmd::SaveTargets(cmd) => {
+                    let SaveTargetsCmd { timeout, reply } = *cmd;
+                    let outcome = state.save_targets(timeout);
+                    ownership.set_active(state.has_active_work());
+                    reply.send(outcome).ok();
+                }
                 Cmd::Shutdown => {
                     should_exit = true;
                     break;
@@ -135,7 +150,7 @@ fn run_loop(
             break;
         }
     }
-    state.save_targets_on_exit();
+    let _ = state.save_targets_on_exit();
     ownership.set_active(false);
     state.conn.destroy_window(state.window).ok();
     state.conn.flush().ok();
@@ -198,7 +213,12 @@ impl X11Board {
     #[cfg(target_os = "linux")]
     pub(in crate::clipboard) fn write_primary_text(&mut self, text: String) -> Result<(), String> {
         let offer = ClipboardOffer::new().text(text);
-        self.write_offer(&offer, false)
+        self.write_primary_offer(&offer)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::clipboard) fn write_primary_offer(&mut self, offer: &ClipboardOffer) -> Result<(), String> {
+        self.write_offer(offer, false)
     }
 
     /// Performs an on-demand X11 `PRIMARY` selection read for `mime` on the caller's thread
@@ -276,7 +296,8 @@ impl Drop for X11Board {
     fn drop(&mut self) {
         let _ = self.send(Cmd::Shutdown);
         if let Some(thread) = self.thread.take() {
-            let _ = join_bounded(thread, &self.done, THREAD_JOIN_BOUND);
+            let bound = x11_handoff_join_bound(crate::clipboard::handoff_timeout(), THREAD_JOIN_BOUND);
+            let _ = join_bounded(thread, &self.done, bound);
         }
     }
 }
@@ -383,6 +404,23 @@ impl Backend for X11Board {
 
     fn set_ownership_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         self.ownership.set_wake(wake);
+    }
+
+    fn save_targets(&mut self, timeout: Duration) -> ClipboardHandoffOutcome {
+        if timeout.is_zero() {
+            return ClipboardHandoffOutcome::Skipped;
+        }
+        let (reply, rx) = mpsc::channel();
+        if !self.send(Cmd::SaveTargets(Box::new(SaveTargetsCmd { timeout, reply }))) {
+            return ClipboardHandoffOutcome::Skipped;
+        }
+        let wait = crate::clipboard::process::clamp_handoff_timeout(timeout)
+            .saturating_add(Duration::from_millis(100));
+        match rx.recv_timeout(wait) {
+            Ok(outcome) => outcome,
+            Err(mpsc::RecvTimeoutError::Timeout) => ClipboardHandoffOutcome::TimedOut,
+            Err(mpsc::RecvTimeoutError::Disconnected) => ClipboardHandoffOutcome::Skipped,
+        }
     }
 
     fn is_alive(&self) -> bool {

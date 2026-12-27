@@ -22,8 +22,9 @@ pub mod pipe;
 pub mod pipe_write;
 
 pub use clipboard::{
-    ClipboardChange, ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardOwner, ClipboardSubscription, ClipboardWrite,
-    CopyError, CopyImageError, SecretCopy, SecretState, WebFile,
+    ClipboardChange, ClipboardContent, ClipboardHandoffOutcome, ClipboardImage, ClipboardOffer,
+    ClipboardOfferToken, ClipboardOwner, ClipboardSubscription, ClipboardWrite, CopyError,
+    CopyImageError, SecretCopy, SecretState, WebFile,
 };
 pub use drag_out::{DragImage, DragItem, DragOperation, DragOperations, DragOutcome, PromisedFile};
 pub use file_handle::{FileHandle, FileHandleProvider};

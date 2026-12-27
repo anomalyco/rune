@@ -367,7 +367,7 @@ fn tracked_offer(text: &str) -> (ClipboardOffer, Arc<AtomicBool>) {
 
 fn write_slot_direct(slot: &WorkerSlot, offer: ClipboardOffer) -> Result<(), CopyError> {
     let (reply, rx) = mpsc::channel();
-    assert!(slot.send_write_direct(offer, reply));
+    assert!(slot.send_write_direct(offer, crate::clipboard::ClipboardOfferToken::next(), reply));
     rx.recv_timeout(Duration::from_secs(2)).expect("write reply")
 }
 

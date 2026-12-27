@@ -19,6 +19,7 @@ fn read(board: &mut Board) -> Option<String> { board.read() }
 
 enum Request {
     Write(String),
+    WriteOffer(ClipboardOffer),
     /// Paste it into field `target`: the answer comes back as that field's paste.
     Read { target: String, reply: mpsc::Sender<Reply>, wake: Waker },
     Wake,
@@ -29,7 +30,7 @@ fn classify_request(req: &Request) -> ControlMsg {
     match req {
         Request::Wake => ControlMsg::Wake,
         Request::Shutdown => ControlMsg::Shutdown,
-        Request::Write(_) | Request::Read { .. } => ControlMsg::Work,
+        Request::Write(_) | Request::WriteOffer(_) | Request::Read { .. } => ControlMsg::Work,
     }
 }
 
@@ -47,11 +48,15 @@ fn worker() -> &'static RetireSlot<Request> {
 }
 
 fn send(request: Request) {
-    if let Err(Request::Read { target, reply, wake }) = worker().send(request) {
-        let answer = Purpose::Paste(Some(target), Forms::Text).reply(None);
-        if let Some(answer) = answer && reply.send(answer).is_ok() {
-            wake();
+    match worker().send(request) {
+        Err(Request::Read { target, reply, wake }) => {
+            let answer = Purpose::Paste(Some(target), Forms::Text).reply(None);
+            if let Some(answer) = answer && reply.send(answer).is_ok() {
+                wake();
+            }
         }
+        Err(Request::WriteOffer(offer)) => offer.fire_lost(),
+        _ => {}
     }
 }
 
@@ -113,11 +118,13 @@ fn run(requests: mpsc::Receiver<Request>, ctx: RetireContext<Request>) {
             }
         }
         let Some(cb) = board.as_mut() else {
+            if let Request::WriteOffer(offer) = request { offer.fire_lost(); }
             idle_since = crate::time::now();
             continue;
         };
         match request {
             Request::Write(text) => write(cb, text),
+            Request::WriteOffer(offer) => cb.write_offer(&offer),
             Request::Read { target, reply, wake } => {
                 let text = read(cb);
                 let answer = Purpose::Paste(Some(target), Forms::Text).reply(text.map(|t| ClipboardContent::from(Zeroizing::new(t))));
@@ -136,6 +143,15 @@ impl Client {
     #[doc(hidden)] pub fn flush_primary(&self, rt: &mut crate::runtime::RuntimeCore) {
         use crate::platform::wayland::primary_selection::wire;
         let primary = rt.primary_selection_mut();
+        if let Some(offer) = primary.pending_offer.take() {
+            primary.source = None;
+            primary.claim = false;
+            match wire::try_claim_offer(offer) {
+                Ok(ClaimDispatch::Claimed(source)) => primary.source = Some(source),
+                Ok(ClaimDispatch::Skipped | ClaimDispatch::Fallback) => {}
+                Err(offer) => send(Request::WriteOffer(offer)),
+            }
+        }
         if std::mem::take(&mut primary.claim) {
             primary.source = None;
             match wire::try_claim() {

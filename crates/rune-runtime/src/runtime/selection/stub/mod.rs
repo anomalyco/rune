@@ -202,7 +202,7 @@ macro_rules! stub_voids {
         #[allow(clippy::type_complexity)]
         #[doc(hidden)] pub pill_copy: Option<(rune_core::zeroize::Zeroizing<String>, Vec<(std::ops::Range<usize>, String)>)>,
         #[doc(hidden)] pub next_clipboard_read: u64,
-        #[doc(hidden)] pub clear_secret_request: bool, #[doc(hidden)] pub clear_offer_request: bool,
+        #[doc(hidden)] pub clear_secret_request: bool, #[doc(hidden)] pub clear_offer_request: rune_transfer::clipboard::ClearOfferRequest,
         #[doc(hidden)] pub find_copy_request: Option<String>,
         #[doc(hidden)] pub kill_buffer: rune_core::zeroize::Zeroizing<String>,
         #[doc(hidden)] pub key_cause_override: Option<crate::InputCause>,
@@ -259,7 +259,7 @@ macro_rules! stub_voids {
                 copy_image_callbacks: Vec::new(),
                 pill_copy: None,
                 next_clipboard_read: 0,
-                clear_secret_request: false, clear_offer_request: false,
+                clear_secret_request: false, clear_offer_request: rune_transfer::clipboard::ClearOfferRequest::None,
                 find_copy_request: None,
                 kill_buffer: rune_core::zeroize::Zeroizing::new(String::new()),
                 key_cause_override: None,
@@ -352,7 +352,7 @@ macro_rules! stub_voids {
     }
 
     #[doc(hidden)] pub struct PendingClipboardRequests {
-        #[doc(hidden)] pub clear_secret: bool, #[doc(hidden)] pub clear_offer: bool,
+        #[doc(hidden)] pub clear_secret: bool, #[doc(hidden)] pub clear_offer: rune_transfer::clipboard::ClearOfferRequest,
         #[doc(hidden)] pub find_copy: Option<String>,
         #[doc(hidden)] pub pastes: Vec<PasteRequest>,
         #[doc(hidden)] pub reads: Vec<crate::ClipboardReadRequest>,

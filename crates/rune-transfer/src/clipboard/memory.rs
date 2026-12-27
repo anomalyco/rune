@@ -178,13 +178,21 @@ impl MemoryClipboard {
     }
     /// Sets the Linux PRIMARY selection text on this memory clipboard as another app would.
     pub fn set_primary_text(&self, text: &str) {
-        let mut m = lock(&self.0);
-        m.board.primary_offer = (!text.is_empty()).then(|| ClipboardOffer::new().text(text));
+        let prev = {
+            let mut m = lock(&self.0);
+            let next = (!text.is_empty()).then(|| ClipboardOffer::new().text(text));
+            std::mem::replace(&mut m.board.primary_offer, next)
+        };
+        if let Some(prev) = prev { prev.fire_lost(); }
     }
     /// Sets a multi-format Linux PRIMARY selection offer on this memory clipboard as another app would.
     pub fn set_primary_offer(&self, offer: ClipboardOffer) {
-        let mut m = lock(&self.0);
-        m.board.primary_offer = (!offer.is_empty()).then_some(offer);
+        let prev = {
+            let mut m = lock(&self.0);
+            let next = (!offer.is_empty()).then_some(offer);
+            std::mem::replace(&mut m.board.primary_offer, next)
+        };
+        if let Some(prev) = prev { prev.fire_lost(); }
     }
     /// Plain text currently held on this memory clipboard's Linux PRIMARY selection.
     pub fn primary_text(&self) -> Option<String> {

@@ -15,8 +15,10 @@ use rune_x11::{
 };
 
 use super::{
-    AtomCache, IncrSender, x11_save_targets_names, x11_selection_atom, x11_should_save_targets,
+    AtomCache, IncrSender, SaveTargetsPoll, x11_classify_save_targets_notify,
+    x11_save_targets_names, x11_selection_atom, x11_should_save_targets, x11_wait_save_targets,
 };
+use crate::clipboard::ClipboardHandoffOutcome;
 use crate::clipboard::offer::{ClipboardOffer, MIME_PASSWORD_HINT, SelectionKind};
 use crate::pipe::timeout_ms;
 
@@ -24,7 +26,6 @@ pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const INCR_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const WIRE_READ_TIMEOUT: Duration = Duration::from_secs(11);
 pub(super) const OUTGOING_INCR_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
-const SAVE_TARGETS_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_INCR_CHUNK: usize = 256 * 1024;
 const MAX_ACTIVE_INCR: usize = 8;
 
@@ -47,10 +48,18 @@ pub(super) struct Atoms {
     prop_ts: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandoffState {
+    Pending,
+    Attempted,
+    Saved,
+}
+
 struct OwnedOffer {
     offer: ClipboardOffer,
     secret: bool,
     timestamp: u32,
+    handoff: HandoffState,
 }
 
 struct ActiveIncr {
@@ -255,7 +264,7 @@ impl X11State {
                 SelectionKind::Primary => "X11 server rejected primary selection ownership".into(),
             });
         }
-        self.owned = Some(OwnedOffer { offer, secret, timestamp: ts });
+        self.owned = Some(OwnedOffer { offer, secret, timestamp: ts, handoff: HandoffState::Pending });
         Ok(())
     }
 
@@ -291,12 +300,42 @@ impl X11State {
     }
 
     /// Hands every form of a non-secret owned `CLIPBOARD` offer to `CLIPBOARD_MANAGER` via
-    /// `SAVE_TARGETS` before shutdown.
-    pub(super) fn save_targets_on_exit(&mut self) {
-        let Some(owned) = &self.owned else { return };
-        if !x11_should_save_targets(self.owned_kind, owned.secret) {
-            return;
+    /// `SAVE_TARGETS`, waiting up to `timeout`.
+    pub(super) fn save_targets(&mut self, timeout: Duration) -> ClipboardHandoffOutcome {
+        if timeout.is_zero() {
+            return ClipboardHandoffOutcome::Skipped;
         }
+        let Some(owned) = &self.owned else {
+            return ClipboardHandoffOutcome::Skipped;
+        };
+        if !x11_should_save_targets(self.owned_kind, owned.secret)
+            || owned.handoff == HandoffState::Saved
+        {
+            return ClipboardHandoffOutcome::Skipped;
+        }
+        let outcome = self.run_save_targets(timeout);
+        if let Some(owned) = &mut self.owned {
+            owned.handoff = match outcome {
+                ClipboardHandoffOutcome::Saved => HandoffState::Saved,
+                ClipboardHandoffOutcome::Skipped => owned.handoff,
+                ClipboardHandoffOutcome::TimedOut
+                | ClipboardHandoffOutcome::Rejected
+                | ClipboardHandoffOutcome::NoManager => HandoffState::Attempted,
+            };
+        }
+        outcome
+    }
+
+    /// Automatic shutdown handoff using the configured process-wide deadline; skips repeating an
+    /// explicit [`Self::save_targets`] attempt already made for the current owned offer.
+    pub(super) fn save_targets_on_exit(&mut self) -> ClipboardHandoffOutcome {
+        if self.owned.as_ref().is_none_or(|o| o.handoff != HandoffState::Pending) {
+            return ClipboardHandoffOutcome::Skipped;
+        }
+        self.save_targets(crate::clipboard::handoff_timeout())
+    }
+
+    fn run_save_targets(&mut self, timeout: Duration) -> ClipboardHandoffOutcome {
         let mgr_owner = self
             .conn
             .get_selection_owner(self.atoms.clipboard_manager)
@@ -305,8 +344,11 @@ impl X11State {
             .map(|r| r.owner)
             .unwrap_or(x11::NONE);
         if mgr_owner == x11::NONE {
-            return;
+            return ClipboardHandoffOutcome::NoManager;
         }
+        let Some(owned) = &self.owned else {
+            return ClipboardHandoffOutcome::Skipped;
+        };
         let formats = owned.offer.formats();
         let names = x11_save_targets_names(&formats);
         let mut atoms = Vec::with_capacity(names.len());
@@ -316,14 +358,14 @@ impl X11State {
             }
         }
         if atoms.is_empty() {
-            return;
+            return ClipboardHandoffOutcome::Skipped;
         }
         if self
             .conn
             .change_property32(PropMode::REPLACE, self.window, self.atoms.prop_save, AtomEnum::ATOM, &atoms)
             .is_err()
         {
-            return;
+            return ClipboardHandoffOutcome::Rejected;
         }
         if self
             .conn
@@ -336,32 +378,51 @@ impl X11State {
             )
             .is_err()
         {
-            return;
+            return ClipboardHandoffOutcome::Rejected;
         }
         self.conn.flush().ok();
-        let deadline = rune_core::time::now() + SAVE_TARGETS_TIMEOUT;
         let fd = self.conn.as_raw_fd();
-        loop {
-            while let Ok(Some(ev)) = self.conn.poll_for_event() {
-                if let XEvent::SelectionNotify(sn) = ev
-                    && sn.requestor == self.window
-                    && sn.selection == self.atoms.clipboard_manager
-                {
-                    return;
+        let our_window = self.window;
+        let clipboard_manager = self.atoms.clipboard_manager;
+        let save_targets = self.atoms.save_targets;
+        x11_wait_save_targets(
+            timeout,
+            rune_core::time::now,
+            || {
+                while let Ok(Some(ev)) = self.conn.poll_for_event() {
+                    if let XEvent::SelectionNotify(sn) = ev
+                        && let Some(outcome) = x11_classify_save_targets_notify(
+                            sn.requestor,
+                            sn.selection,
+                            sn.target,
+                            sn.property,
+                            our_window,
+                            clipboard_manager,
+                            save_targets,
+                            x11::NONE,
+                        )
+                    {
+                        return Some(outcome);
+                    }
+                    self.handle_event(ev);
                 }
-                self.handle_event(ev);
-            }
-            let rem = deadline.saturating_duration_since(rune_core::time::now());
-            if rem.is_zero() {
-                return;
-            }
-            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-            // SAFETY: `fd` is the live X11 socket owned by `self.conn`.
-            let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms(rem)) };
-            if ret <= 0 {
-                return;
-            }
-        }
+                None
+            },
+            |rem| {
+                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                // SAFETY: `fd` is the live X11 socket owned by `self.conn`.
+                let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms(rem)) };
+                if ret > 0 {
+                    SaveTargetsPoll::Ready
+                } else if ret == 0 {
+                    SaveTargetsPoll::Timeout
+                } else if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    SaveTargetsPoll::Interrupted
+                } else {
+                    SaveTargetsPoll::Error
+                }
+            },
+        )
     }
 
     pub(super) fn has_active_work(&self) -> bool {

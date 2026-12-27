@@ -211,7 +211,7 @@ fn owned_selection_keeps_worker_alive_until_ownership_lost_then_retires() {
     slot.set_keep_alive(Some(Duration::from_millis(25)));
 
     let (reply, rx) = mpsc::channel();
-    assert!(slot.send_write_direct(ClipboardOffer::new().text("owned"), reply));
+    assert!(slot.send_write_direct(ClipboardOffer::new().text("owned"), crate::clipboard::ClipboardOfferToken::next(), reply));
     rx.recv_timeout(Duration::from_secs(2)).expect("write reply").expect("write ok");
     assert!(ownership.is_active());
 

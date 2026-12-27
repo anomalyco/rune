@@ -273,15 +273,23 @@ impl<R: Send + 'static> RetireSlot<R> {
     /// Stops the active worker (if any) with `shutdown_msg`, waiting up to 250 ms for clean exit
     /// so a hung OS owner never blocks application shutdown.
     pub fn shutdown(&self, shutdown_msg: R) {
+        self.shutdown_with_timeout(shutdown_msg, Duration::from_millis(250));
+    }
+
+    /// Stops the active worker (if any) with `shutdown_msg`, waiting up to `timeout` for clean
+    /// exit so a hung OS owner never blocks application shutdown.
+    pub fn shutdown_with_timeout(&self, shutdown_msg: R, timeout: Duration) {
+        let timeout = timeout.min(Duration::from_secs(3600));
         let running = lock(&self.inner.state).worker.take();
         if let Some(worker) = running {
             worker.sender.send(shutdown_msg).ok();
-            if worker.completed.recv_timeout(Duration::from_millis(250)).is_ok() {
+            if worker.completed.recv_timeout(timeout).is_ok() {
                 worker.handle.join().ok();
             }
             return;
         }
-        let deadline = rune_core::time::now() + Duration::from_millis(250);
+        let now = rune_core::time::now();
+        let deadline = now.checked_add(timeout).unwrap_or(now);
         let mut state = lock(&self.inner.state);
         while state.active_threads > 0 {
             let remaining = deadline.saturating_duration_since(rune_core::time::now());

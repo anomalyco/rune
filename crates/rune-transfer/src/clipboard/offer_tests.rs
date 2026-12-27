@@ -679,11 +679,11 @@ fn clear_offer_withdraws_owned_offer_and_spares_peer_or_plain_or_secret() {
         .on_lost(move || { lost_cb.fetch_add(1, Ordering::SeqCst); });
     board.handle(Request::Write(ClipboardWrite::offer(offer), None));
     assert_eq!(board.text().as_deref().map(String::as_str), Some("/a"));
-    board.handle(Request::ClearOffer);
+    board.handle(Request::ClearOffer(None));
     assert!(board.content().is_none(), "withdrawn offer must leave clipboard empty");
     assert_eq!(lost.load(Ordering::SeqCst), 1);
     // Repeated withdraw is a no-op.
-    board.handle(Request::ClearOffer);
+    board.handle(Request::ClearOffer(None));
     assert_eq!(lost.load(Ordering::SeqCst), 1);
 
     // 2. Peer takeover is never cleared.
@@ -694,12 +694,70 @@ fn clear_offer_withdraws_owned_offer_and_spares_peer_or_plain_or_secret() {
         .on_lost(move || { lost2_cb.fetch_add(1, Ordering::SeqCst); });
     board.handle(Request::Write(ClipboardWrite::offer(offer2), None));
     board.set_text("peer");
-    board.handle(Request::ClearOffer);
+    board.handle(Request::ClearOffer(None));
     assert_eq!(board.text().as_deref().map(String::as_str), Some("peer"));
     assert_eq!(lost2.load(Ordering::SeqCst), 1);
 
     // 3. Plain text copy is not cleared by `ClearOffer`.
     board.handle(Request::Write(ClipboardWrite::new(ClipboardContent::new("plain")), None));
-    board.handle(Request::ClearOffer);
+    board.handle(Request::ClearOffer(None));
     assert_eq!(board.text().as_deref().map(String::as_str), Some("plain"));
+}
+
+#[test]
+fn clear_offer_by_token_withdraws_only_matching_offer() {
+    let board = memory();
+
+    // 1. Cut A, then copy B with identical MIME types (e.g. another window of the same app).
+    let lost_a = Arc::new(AtomicUsize::new(0));
+    let lost_a_cb = Arc::clone(&lost_a);
+    let (write_a, token_a) = ClipboardWrite::offer_with_token(
+        ClipboardOffer::new()
+            .mime("x-special/gnome-copied-files", b"cut\nfile:///a".to_vec())
+            .text("/a")
+            .on_lost(move || { lost_a_cb.fetch_add(1, Ordering::SeqCst); }),
+    );
+    board.handle(Request::Write(write_a, None));
+
+    let lost_b = Arc::new(AtomicUsize::new(0));
+    let lost_b_cb = Arc::clone(&lost_b);
+    let (write_b, token_b) = ClipboardWrite::offer_with_token(
+        ClipboardOffer::new()
+            .mime("x-special/gnome-copied-files", b"cut\nfile:///b".to_vec())
+            .text("/b")
+            .on_lost(move || { lost_b_cb.fetch_add(1, Ordering::SeqCst); }),
+    );
+    assert_ne!(token_a, token_b);
+    board.handle(Request::Write(write_b, None));
+    assert_eq!(lost_a.load(Ordering::SeqCst), 1);
+    assert_eq!(lost_b.load(Ordering::SeqCst), 0);
+
+    // Clearing stale token A leaves B intact and does not fire B's `on_lost`.
+    board.handle(Request::ClearOffer(Some(token_a)));
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("/b"));
+    assert_eq!(lost_b.load(Ordering::SeqCst), 0);
+
+    // Clearing matching token B withdraws B and fires `on_lost` once.
+    board.handle(Request::ClearOffer(Some(token_b)));
+    assert!(board.content().is_none());
+    assert_eq!(lost_b.load(Ordering::SeqCst), 1);
+
+    // 2. External replacement makes the token stale even without another in-app copy.
+    let (write_c, token_c) = ClipboardWrite::offer_with_token(ClipboardOffer::new().text("/c"));
+    board.handle(Request::Write(write_c, None));
+    board.set_text("external");
+    board.handle(Request::ClearOffer(Some(token_c)));
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("external"));
+
+    // 3. A failed newer write keeps the earlier offer's token active.
+    let (write_d, token_d) = ClipboardWrite::offer_with_token(ClipboardOffer::new().text("/d"));
+    board.handle(Request::Write(write_d, None));
+    board.fail_writes(Some("boom"));
+    let (write_e, token_e) = ClipboardWrite::offer_with_token(ClipboardOffer::new().text("/e"));
+    board.handle(Request::Write(write_e, None));
+    board.fail_writes(None);
+    board.handle(Request::ClearOffer(Some(token_e)));
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("/d"));
+    board.handle(Request::ClearOffer(Some(token_d)));
+    assert!(board.content().is_none());
 }

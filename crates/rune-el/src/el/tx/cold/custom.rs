@@ -83,11 +83,11 @@ impl TxCold {
         self.history_backs = self.history_backs.saturating_add(history_backs);
         if clear_secret && self.copy.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { self.copy = None; }
         self.clear_secret |= clear_secret;
-        if clear_offer && self.copy.as_ref().is_some_and(|c| !c.is_secret() && c.clipboard_offer().is_some()) {
+        if self.copy.as_ref().is_some_and(|c| !c.is_secret() && clear_offer.matches(c.offer_token())) {
             if let Some(old) = self.copy.take() { old.fire_lost(); }
             if let Some(cb) = self.copy_image_callback.take() { self.superseded_copy_images.push(cb); }
         }
-        self.clear_offer |= clear_offer;
+        self.clear_offer.merge(clear_offer);
         if copy.is_some() {
             if let Some(old_copy) = self.copy.take() { old_copy.fire_lost(); }
             if let Some(old) = self.copy_image_callback.take() { self.superseded_copy_images.push(old); }
@@ -157,7 +157,7 @@ impl TxCold {
             && *paste == 0
             && *history_backs == 0
             && !*clear_secret
-            && !*clear_offer
+            && clear_offer.is_empty()
             && copy.is_none()
             && copy_image_callback.is_none()
             && shell.is_none()

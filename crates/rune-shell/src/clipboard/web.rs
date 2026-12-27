@@ -242,9 +242,18 @@ impl Client {
 /// Synchronous multi-MIME clipboard writes are unsupported on web; use
 /// [`Tx::copy_formats`](crate::Tx::copy_formats) inside a user gesture instead.
 pub fn clipboard_write_formats(offer: ClipboardOffer) -> Result<(), CopyError> {
+    clipboard_write_formats_with_token(offer).map(|_| ())
+}
+
+/// Synchronous multi-MIME clipboard writes are unsupported on web; use
+/// [`Tx::copy_formats_with_token`](crate::Tx::copy_formats_with_token) inside a user gesture instead.
+pub fn clipboard_write_formats_with_token(offer: ClipboardOffer) -> Result<ClipboardOfferToken, CopyError> {
     offer.fire_lost();
     Err(CopyError::Failed("synchronous clipboard writes are unsupported on web; use Tx::copy_formats".into()))
 }
+
+/// Conditional clipboard offer withdrawal is a no-op on web.
+pub fn clipboard_clear_offer_if(_token: ClipboardOfferToken) {}
 
 /// Synchronous clipboard format inspection is unsupported on web; returns an empty list.
 pub fn clipboard_available_formats() -> Vec<String> { Vec::new() }
