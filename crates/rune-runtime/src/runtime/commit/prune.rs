@@ -281,6 +281,9 @@ impl RuntimeCore {
             let n = self.tree.node(node_idx);
             bits |= classify_into_indices(node_idx, n, &mut input_indices, &mut versioned_shape_nodes, |_| {});
         }
+        if versioned_shape_nodes.len() > 1 && !versioned_shape_nodes.is_sorted() {
+            versioned_shape_nodes.sort_unstable();
+        }
         self.tree.input_indices = input_indices;
         self.tree.versioned_shape_nodes = versioned_shape_nodes;
         self.apply_node_flags(bits, fade_stops)
@@ -353,6 +356,9 @@ impl RuntimeCore {
         for node_idx in self.tree.exiting_slots() {
             let n = self.tree.node(node_idx);
             bits |= classify_into_indices(node_idx, n, &mut input_indices, &mut versioned_shape_nodes, |_| {});
+        }
+        if versioned_shape_nodes.len() > 1 && !versioned_shape_nodes.is_sorted() {
+            versioned_shape_nodes.sort_unstable();
         }
         self.tree.input_indices = input_indices;
         self.tree.versioned_shape_nodes = versioned_shape_nodes;
@@ -735,6 +741,9 @@ impl RuntimeCore {
         }
         for idx in self.tree.exiting_slots() {
             fresh_bits |= classify_into_indices(idx, self.tree.node(idx), &mut fresh_ix, &mut shapes, |_| {});
+        }
+        if shapes.len() > 1 && !shapes.is_sorted() {
+            shapes.sort_unstable();
         }
         let idx = &self.tree.input_indices;
         assert_eq!(bits, fresh_bits, "incremental FlagSummary bits diverged from full scan");
