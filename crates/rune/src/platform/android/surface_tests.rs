@@ -527,6 +527,44 @@ fn android_present_offload_policy_guards_vulkan_plain_healthy_frames() {
 }
 
 #[test]
+fn android_present_offload_keeps_non_plain_submit_inline_and_offloads_present() {
+    use super::present::{PresentOffload, select_present_offload, select_present_offload_with};
+
+    assert_eq!(
+        select_present_offload_with(rune_gpu::Backend::Vulkan, true, false, true, false),
+        PresentOffload::SubmitAndPresent,
+    );
+    assert_eq!(
+        select_present_offload_with(rune_gpu::Backend::Vulkan, false, false, true, false),
+        PresentOffload::PresentOnly,
+        "imported-video frames keep submit_tracked inline and still offload vkQueuePresentKHR",
+    );
+    assert_eq!(
+        select_present_offload_with(rune_gpu::Backend::Vulkan, false, false, false, false),
+        PresentOffload::Inline,
+        "first frame on a newly attached surface stays inline",
+    );
+    assert_eq!(
+        select_present_offload_with(rune_gpu::Backend::Vulkan, false, false, true, true),
+        PresentOffload::Inline,
+        "RUNE_SYNC_PRESENT forces inline present",
+    );
+    assert_eq!(
+        select_present_offload_with(rune_gpu::Backend::Vulkan, false, true, true, false),
+        PresentOffload::Inline,
+        "lost GPU stays inline",
+    );
+    assert_eq!(
+        select_present_offload(rune_gpu::Backend::Gl, false, false, true),
+        PresentOffload::Inline,
+    );
+    assert_eq!(
+        select_present_offload(rune_gpu::Backend::Noop, false, false, true),
+        PresentOffload::Inline,
+    );
+}
+
+#[test]
 fn select_android_gpu_and_surface_configured_falls_back_to_gl_after_vulkan_configure_oom() {
     let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let active_surfaces = std::rc::Rc::new(std::cell::Cell::new(0usize));
