@@ -26,6 +26,11 @@ use text::{
     skip_ws_and_comments, str_lit, write_js_string_literal,
 };
 
+/// Deepest syntactic nesting accepted during TS/JSX/ESM transformation, matching
+/// `psychoscript::compiler::MAX_NESTING` so deeply nested chains and expressions fail cleanly
+/// with a syntax error instead of overflowing the call stack.
+pub(super) const MAX_NESTING: u32 = 2_000;
+
 /// Transforms TypeScript (`.ts`/`.tsx`), JSX (`.jsx`/`.tsx`), and ESM (`import`/`export`)
 /// modules into plain CommonJS JS while keeping line numbers identical to the input.
 ///
@@ -82,6 +87,7 @@ pub(crate) fn transform_module<'a>(
         edits: Vec::new(),
         arena: String::new(),
         error: None,
+        depth: 0,
         next_mod: 0,
         has_esm: false,
         templates: Vec::new(),
@@ -219,6 +225,7 @@ struct Collector<'s> {
     edits: Vec<Edit>,
     arena: String,
     error: Option<ScriptError>,
+    depth: u32,
     next_mod: usize,
     has_esm: bool,
     templates: Vec<Arc<str>>,
@@ -293,6 +300,39 @@ impl<'s> Collector<'s> {
 
     pub(super) fn insert_semicolon(&mut self, pos: usize) {
         self.push_edit(pos, pos, EditKind::Semicolon);
+    }
+
+    #[inline]
+    pub(super) fn enter_depth(&mut self, span: Span) -> bool {
+        if self.error.is_some() {
+            return false;
+        }
+        if self.depth >= MAX_NESTING {
+            self.reject_nesting(span);
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
+    #[inline]
+    pub(super) fn leave_depth(&mut self) {
+        self.depth -= 1;
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn reject_nesting(&mut self, span: Span) {
+        if self.error.is_none() {
+            let (line, col) = byte_to_line_col(self.source, span.start as usize);
+            let path = self.path;
+            self.error = Some(ScriptError::new(
+                ErrorKind::Syntax,
+                format!(
+                    "{path}:{line}:{col}: Program is nested more than {MAX_NESTING} levels deep."
+                ),
+            ));
+        }
     }
 
     #[cold]
