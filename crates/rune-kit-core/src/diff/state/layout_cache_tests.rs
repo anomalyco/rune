@@ -38,6 +38,7 @@ fn assert_split_matches_fresh(s: &mut DiffState) {
         DiffMode::Split,
         s.only,
         s.edit.as_ref().map(|e| (e.file, e.line, e.line_count())),
+        s.show_unknown_tail,
     );
     let mut expected_keys = expected.keys;
     if let Some(e) = &s.edit
@@ -323,7 +324,7 @@ fn build_layout_presizes_est_rows_with_expanded_folds_and_gaps() {
     s.expand(0, 1, Expand::Down);
     s.expand(0, 1, Expand::Up);
     assert_matches_full_layout(&s, "partial fold expansion");
-    let built = layout::build_layout(&s.files, &s.ui, &s.gaps, DiffMode::Unified, s.only, None);
+    let built = layout::build_layout(&s.files, &s.ui, &s.gaps, DiffMode::Unified, s.only, None, s.show_unknown_tail);
     assert_eq!(built.rows.capacity(), built.rows.len());
     assert_eq!(built.keys.capacity(), built.keys.len());
 
@@ -401,6 +402,7 @@ fn assert_matches_full_layout(s: &DiffState, label: &str) {
         s.mode,
         s.only,
         s.edit.as_ref().map(|e| (e.file, e.line, e.line_count())),
+        s.show_unknown_tail,
     );
     let mut expected_keys = expected.keys;
     if let Some(e) = &s.edit

@@ -88,6 +88,19 @@ impl GapFold {
         len.map(|n| n.saturating_sub(t.saturating_add(b)))
     }
 
+    pub(super) fn clamped(self, len: Option<u32>) -> Self {
+        let Some(n) = len else { return Self::Folded { top: 0, bottom: 0 } };
+        match self {
+            Self::Folded { top: 0, bottom: 0 } | Self::Pending { top: 0, bottom: 0, .. } => {
+                Self::Folded { top: 0, bottom: 0 }
+            }
+            Self::Folded { top, bottom } | Self::Pending { top, bottom, .. } => {
+                if top.saturating_add(bottom) >= n { Self::Expanded } else { Self::Folded { top, bottom } }
+            }
+            Self::Expanded => Self::Expanded,
+        }
+    }
+
     pub(super) fn step(self, ev: GapEvent, len: Option<u32>, has_text: bool, first: bool, last: bool) -> (Self, bool) {
         let reveal = |mut top: u32, mut bottom: u32, how: GapReveal| {
             let Some(n) = len else { return Self::Folded { top, bottom } };
@@ -292,7 +305,7 @@ impl PreparedDiff {
     pub fn with_options(files: Vec<FileDiff>, mode: DiffMode, wrap: bool, only: Option<usize>) -> Self {
         let only = only.filter(|&f| f < files.len());
         let metrics = FileMetrics::compute(&files);
-        let layout = build_layout(&files, &metrics.ui, &metrics.gaps, mode, only, None);
+        let layout = build_layout(&files, &metrics.ui, &metrics.gaps, mode, only, None, false);
         Self { files, attached_texts: HashMap::default(), metrics, mode, wrap, only, layout, visible: only.unwrap_or(0) }
     }
     pub fn attach_file_text(&mut self, file: usize, text: impl Into<Arc<str>>) -> bool {
@@ -314,7 +327,8 @@ impl PreparedDiff {
             n += 1;
         }
         if n > 0 {
-            self.layout = build_layout(&self.files, &self.metrics.ui, &self.metrics.gaps, self.mode, self.only, None);
+            self.layout =
+                build_layout(&self.files, &self.metrics.ui, &self.metrics.gaps, self.mode, self.only, None, false);
         }
         n
     }
@@ -385,6 +399,9 @@ impl DiffState {
         self.edit = None;
         self.reset_transient(prepared.visible);
         self.attached_texts = prepared.attached_texts;
+        if self.show_unknown_tail {
+            self.rebuild();
+        }
         match (discarded_prepared, discarded_old) {
             (Some(mut a), Some(b)) => {
                 a.extend(b);

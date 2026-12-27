@@ -426,7 +426,8 @@ impl DiffState {
         self.nav = None;
         let top = self.visible_anchor_key();
         let edit_info = self.edit.as_ref().map(|e| (e.file, e.line, e.line_count()));
-        let mut built = build_layout(&self.files, &self.ui, &self.gaps, self.mode, self.only, edit_info);
+        let mut built =
+            build_layout(&self.files, &self.ui, &self.gaps, self.mode, self.only, edit_info, self.show_unknown_tail);
         self.rows = built.rows;
         self.file_rows = built.file_rows;
         self.hunk_rows = built.hunk_rows;
@@ -471,7 +472,8 @@ impl DiffState {
         }
 
         let edit_info = self.edit.as_ref().map(|e| (e.file, e.line, e.line_count()));
-        let mut built = build_layout(&self.files, &self.ui, &self.gaps, self.mode, self.only, edit_info);
+        let mut built =
+            build_layout(&self.files, &self.ui, &self.gaps, self.mode, self.only, edit_info, self.show_unknown_tail);
         let prev_rows = std::mem::replace(&mut self.rows, built.rows);
         let prev_file_rows = std::mem::replace(&mut self.file_rows, built.file_rows);
         let prev_hunk_rows = std::mem::replace(&mut self.hunk_rows, built.hunk_rows);
@@ -563,8 +565,10 @@ impl DiffState {
 
     fn gap_row_in_slice(&self, file: usize, gap_u: u32, start: usize, end: usize) -> Option<usize> {
         let &g = self.gaps.get(file)?.get(gap_u as usize)?;
-        let len = g.len?;
-        let top = self.ui.get(file)?.folds.get(gap_u as usize)?.shown(Some(len)).0.min(len);
+        let top = match g.len {
+            Some(len) => self.ui.get(file)?.folds.get(gap_u as usize)?.shown(Some(len)).0.min(len),
+            None => 0,
+        };
         let split = g.old.saturating_add(top);
         let slice = self.rows.get(start..end)?;
         slice
@@ -599,6 +603,7 @@ pub(super) fn build_layout(
     mode: DiffMode,
     only: Option<usize>,
     edit: Option<(usize, u32, u32)>,
+    show_unknown_tail: bool,
 ) -> BuiltLayout {
     let (mut est_rows, mut est_hunks) = (0usize, 0usize);
     for (f, file) in files.iter().enumerate() {
@@ -606,7 +611,7 @@ pub(super) fn build_layout(
             continue;
         }
         let editing_total = edit.filter(|&(ef, _, _)| ef == f).map(|(_, _, total)| total);
-        let (r, h) = estimate_file_rows(file, &ui[f], &gaps[f], editing_total);
+        let (r, h) = estimate_file_rows(file, &ui[f], &gaps[f], editing_total, show_unknown_tail);
         est_rows += r;
         est_hunks += h;
     }
@@ -629,6 +634,7 @@ pub(super) fn build_layout(
             &gaps[f],
             mode,
             editing_total,
+            show_unknown_tail,
             base_row,
             &mut rows,
             &mut keys,

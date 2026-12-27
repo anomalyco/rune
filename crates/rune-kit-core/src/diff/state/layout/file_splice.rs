@@ -8,7 +8,15 @@ use std::hash::BuildHasherDefault;
 use super::super::prepared::row_line_in;
 use super::super::{DiffMode, DiffState, FileUi, Gap, Row};
 use super::{CompactDiffKey, DiffKeyKind, key_kind_n, next_keys_rev};
-use crate::diff::{FileDiff, Side, SplitRow};
+use crate::diff::{FileDiff, FileStatus, Side, SplitRow};
+
+#[inline]
+fn shows_gap_row(file: &FileDiff, hidden: Option<u32>, show_unknown_tail: bool) -> bool {
+    match hidden {
+        Some(n) => n > 0,
+        None => show_unknown_tail && !matches!(file.status, FileStatus::Added | FileStatus::Deleted),
+    }
+}
 
 /// Upper-bound row and hunk-anchor counts for one file (exact in unified mode).
 pub(super) fn estimate_file_rows(
@@ -16,6 +24,7 @@ pub(super) fn estimate_file_rows(
     ui: &FileUi,
     file_gaps: &[Gap],
     editing_total: Option<u32>,
+    show_unknown_tail: bool,
 ) -> (usize, usize) {
     let mut est_rows = 1usize;
     let mut est_hunks = 0usize;
@@ -38,7 +47,7 @@ pub(super) fn estimate_file_rows(
         let top = g.len.map_or(top, |n| top.min(n));
         let bottom = g.len.map_or(0, |n| bottom.min(n.saturating_sub(top)));
         let hidden = g.len.map(|n| n.saturating_sub(top.saturating_add(bottom)));
-        est_rows += top as usize + bottom as usize + usize::from(hidden.is_some_and(|n| n > 0));
+        est_rows += top as usize + bottom as usize + usize::from(shows_gap_row(file, hidden, show_unknown_tail));
         if editing_total.is_some() {
             if top > 0 {
                 last_new = last_new.max(g.new.saturating_add(top - 1));
@@ -69,6 +78,7 @@ pub(super) fn build_file_layout_into(
     file_gaps: &[Gap],
     mode: DiffMode,
     editing_total: Option<u32>,
+    show_unknown_tail: bool,
     base_row: usize,
     rows: &mut Vec<Row>,
     keys: &mut Vec<CompactDiffKey>,
@@ -96,7 +106,7 @@ pub(super) fn build_file_layout_into(
                 rows.extend((0..top).map(ctx));
                 let hidden = g.len.map(|n| n.saturating_sub(top.saturating_add(bottom)));
                 let first_rel = rows.len();
-                if hidden.is_some_and(|n| n > 0) {
+                if shows_gap_row(file, hidden, show_unknown_tail) {
                     rows.push(Row::Gap { f: fu, gap: gap as u32 });
                 }
                 if let Some(n) = g.len {
@@ -213,7 +223,8 @@ impl DiffState {
     ) -> bool {
         let editing_here = self.edit.as_ref().filter(|e| e.file == f).map(|e| (e.line, e.line_count()));
         let editing_total = editing_here.map(|(_, total)| total);
-        let (est_rows, est_hunks) = estimate_file_rows(&self.files[f], &self.ui[f], &self.gaps[f], editing_total);
+        let (est_rows, est_hunks) =
+            estimate_file_rows(&self.files[f], &self.ui[f], &self.gaps[f], editing_total, self.show_unknown_tail);
         let mut rows_f = Vec::with_capacity(est_rows);
         let mut keys_f = Vec::with_capacity(est_rows);
         let mut hunk_rows_f = Vec::with_capacity(est_hunks);
@@ -224,6 +235,7 @@ impl DiffState {
             &self.gaps[f],
             self.mode,
             editing_total,
+            self.show_unknown_tail,
             r0,
             &mut rows_f,
             &mut keys_f,
