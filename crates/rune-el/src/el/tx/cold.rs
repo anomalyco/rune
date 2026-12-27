@@ -190,6 +190,9 @@ tx_cold_fields! {
             scroll_offsets: Vec<crate::runtime::ScrollRequest>,
             /// Scroll viewports to release into decaying momentum (`Tx::fling` / `Tx::fling_with`): (key, velocity, options).
             scroll_flings: Vec<(String, [f32; 2], crate::el::ScrollFling)>,
+            /// Scroll viewports whose offset and active smooth-scroll target to shift (`Tx::shift_scroll_ends`):
+            /// `(key, offset_delta, target_delta, defer_upper_clamp)`.
+            scroll_shifts: Vec<(String, [f32; 2], [f32; 2], bool)>,
             /// Scroll viewports to halt where they stand (`Tx::stop_scroll`).
             scroll_stops: Vec<String>,
             /// `stick_bottom` viewports whose bottom-follow to release without scrolling (`Tx::release_stick_bottom`).
@@ -484,6 +487,7 @@ impl TxCold {
             || !self.scroll_pages.is_empty()
             || !self.scroll_offsets.is_empty()
             || !self.scroll_flings.is_empty()
+            || !self.scroll_shifts.is_empty()
     }
 
     /// Whether a stop, a stick-bottom release, a reveal or a destination waits for `finish_scroll_requests`.
@@ -526,6 +530,7 @@ impl TxCold {
                 }
             })
             || self.scroll_flings.iter().any(|(k, ..)| scroll_selector_targets(scroll_path, k))
+            || self.scroll_shifts.iter().any(|(k, ..)| scroll_selector_targets(scroll_path, k))
             || self.scroll_stops.iter().any(|k| scroll_selector_targets(scroll_path, k))
             || self.scroll_releases.iter().any(|k| scroll_selector_targets(scroll_path, k))
     }
@@ -536,6 +541,7 @@ impl TxCold {
             || !self.scroll_pages.is_empty()
             || !self.scroll_offsets.is_empty()
             || !self.scroll_flings.is_empty()
+            || !self.scroll_shifts.is_empty()
             || !self.scroll_stops.is_empty()
             || !self.scroll_releases.is_empty()
     }

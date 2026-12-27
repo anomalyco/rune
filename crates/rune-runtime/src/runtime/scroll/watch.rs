@@ -31,7 +31,33 @@ enum PendingTell {
     ),
 }
 
+impl ScrollState {
+    /// Destination `[x, y]` of an active glide or notched wheel ease (idle axis uses current
+    /// offset), or `None` at rest and during velocity-only momentum.
+    #[inline]
+    #[doc(hidden)] pub fn active_target(&self) -> Option<[f32; 2]> {
+        let tx = match self.x.motion {
+            XMotion::Glide { aim, .. } => Some(aim),
+            XMotion::Wheel(c) if !c.done() => Some(c.target()),
+            _ => None,
+        };
+        let ty = match self.mode {
+            ScrollMode::Glide { to, .. } => Some(to.offset().unwrap_or(self.max)),
+            ScrollMode::Wheel { curve, .. } if !curve.done() => Some(curve.target()),
+            _ => None,
+        };
+        if tx.is_none() && ty.is_none() {
+            return None;
+        }
+        Some([
+            tx.unwrap_or(self.x.offset) as f32,
+            ty.unwrap_or(self.offset + f64::from(self.slack.height())) as f32,
+        ])
+    }
+}
+
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn viewport_scroll_pos(
     tree: &types::TreeState,
     n: &Node,
@@ -40,6 +66,7 @@ fn viewport_scroll_pos(
     offset: [f32; 2],
     max: [f32; 2],
     source: crate::ScrollSource,
+    target: Option<[f32; 2]>,
 ) -> crate::ScrollPos {
     let (vw, vh) = geom.size(n); let viewport = [vw, vh];
     // The presented rect is snapped to the pixel grid; only a spring moves it further.
@@ -57,7 +84,9 @@ fn viewport_scroll_pos(
         crate::el::Flow::Ltr => crate::Direction::Ltr,
         crate::el::Flow::Rtl => crate::Direction::Rtl,
     };
-    crate::ScrollPos::from_parts(offset, max, viewport, drawn, direction, source)
+    let mut pos = crate::ScrollPos::from_parts(offset, max, viewport, drawn, direction, source);
+    pos.target = target;
+    pos
 }
 
 impl RuntimeCore {
@@ -71,7 +100,9 @@ impl RuntimeCore {
         max: [f32; 2],
         source: crate::ScrollSource,
     ) -> crate::ScrollPos {
-        viewport_scroll_pos(&self.tree, self.tree.node(i), self.geom(), &self.scene, offset, max, source)
+        let n = self.tree.node(i);
+        let target = self.scroll.scrolls.get(&n.id).and_then(ScrollState::active_target);
+        viewport_scroll_pos(&self.tree, n, self.geom(), &self.scene, offset, max, source, target)
     }
 
     /// A keep resolves against drawn geometry. Refresh just the thumb before the
@@ -88,7 +119,7 @@ impl RuntimeCore {
             let source = prev.map_or(crate::ScrollSource::None, |old| old.source);
             let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
             let max = [st.x.max as f32, st.max as f32];
-            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source);
+            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source, st.active_target());
             if prev.is_some_and(|old| same_geometry(old, at)) {
                 continue;
             }
@@ -171,7 +202,7 @@ impl RuntimeCore {
             }
             let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
             let max = [st.x.max as f32, st.max as f32];
-            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source);
+            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source, st.active_target());
             // Preserve canonical delivery order: user `on_scroll_offset` runs strictly before kit chrome.
             if let Some(f) = obs {
                 for effect in step(
@@ -327,7 +358,7 @@ impl RuntimeCore {
             };
             let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
             let max = [st.x.max as f32, st.max as f32];
-            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source);
+            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source, st.active_target());
             if let Some(at) = step_tx(&mut st.tx_watch, at, f) {
                 calls.push((f.clone(), at, node_local, node_id));
             }

@@ -275,6 +275,8 @@ impl GlideTo {
     #[doc(hidden)] pub paint_exact_y: f64,
     /// Tree node index of this viewport during the current paint walk (`None` when concealed/unpainted).
     #[doc(hidden)] pub paint_scroll_idx: Option<usize>,
+    /// Defer upper-bound clamping on `[x, y]` until the next layout commit (`Tx::shift_scroll_ends` under `live_only`).
+    #[doc(hidden)] pub defer_upper_clamp: [bool; 2],
 }
 
 impl ScrollState {

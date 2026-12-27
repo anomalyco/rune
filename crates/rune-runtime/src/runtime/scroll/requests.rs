@@ -658,6 +658,7 @@ impl RuntimeCore {
         let cold = tx.cold.as_deref_mut().expect("scrolls checked");
         let destination = !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty() || !cold.scroll_flings.is_empty();
         if !cold.scroll_stops.is_empty() { self.stop_scrolls(std::mem::take(&mut cold.scroll_stops)); }
+        if !cold.scroll_shifts.is_empty() { self.apply_scroll_shifts(std::mem::take(&mut cold.scroll_shifts)); }
         let released = if cold.scroll_releases.is_empty() {
             Vec::new()
         } else {

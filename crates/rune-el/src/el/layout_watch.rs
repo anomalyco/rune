@@ -62,6 +62,9 @@ pub struct ScrollPos {
     pub drawn: [f32; 2],
     pub direction: crate::Direction,
     pub source: ScrollSource,
+    /// Destination `[x, y]` of an active glide or notched wheel ease (idle axis uses current
+    /// offset), or `None` at rest and during velocity-only momentum.
+    pub target: Option<[f32; 2]>,
 }
 
 /// Configuration for [`El::on_intersection`] and [`El::on_intersection_any`], modeled on the web
@@ -781,7 +784,7 @@ impl El {
 impl ScrollPos {
     #[doc(hidden)]
     pub const fn from_parts(offset: [f32; 2], max: [f32; 2], viewport: [f32; 2], drawn: [f32; 2], direction: crate::Direction, source: ScrollSource) -> Self {
-        Self { offset, max, viewport, drawn, direction, source }
+        Self { offset, max, viewport, drawn, direction, source, target: None }
     }
 }
 impl IntersectionEntry {

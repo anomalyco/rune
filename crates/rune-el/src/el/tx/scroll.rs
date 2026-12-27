@@ -749,6 +749,21 @@ impl Tx {
     #[inline(never)] fn push_scroll_anchored(&mut self, key: String, at: f64, anchor: crate::runtime::ScrollKeyAnchor) {
         self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest::anchored(key, at, anchor));
     }
+    /// Atomically shifts a scroll viewport's current offset by `offset_delta` and any in-flight
+    /// smooth-scroll destination (glide or notched wheel ease) by `target_delta` (`[x, y]` in
+    /// points) without flushing layout or cancelling momentum.
+    ///
+    /// When `offset_delta != target_delta` during a notched wheel ease, the ease is retargeted to
+    /// its shifted destination without rescaling. Under [`Tx::live_only`], upper-bound clamping is
+    /// deferred until the next layout commit updates the viewport's maximum scroll offset.
+    /// Non-finite delta components are treated as `0.0`.
+    #[inline] pub fn shift_scroll_ends(&mut self, key: impl Into<String>, offset_delta: [f32; 2], target_delta: [f32; 2]) {
+        self.push_scroll_shift(key.into(), offset_delta, target_delta);
+    }
+    #[inline(never)] fn push_scroll_shift(&mut self, key: String, offset_delta: [f32; 2], target_delta: [f32; 2]) {
+        let defer = self.live_only;
+        self.cold_mut().scroll_shifts.push((key, offset_delta, target_delta, defer));
+    }
     #[inline(never)] fn push_scroll_stop(&mut self, key: String) { self.cold_mut().scroll_stops.push(key); }
     #[inline(never)] fn push_scroll_fling(&mut self, key: String, velocity: [f32; 2], options: ScrollFling) {
         self.cold_mut().scroll_flings.push((key, velocity, options));

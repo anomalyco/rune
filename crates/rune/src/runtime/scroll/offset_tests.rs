@@ -857,3 +857,53 @@ fn scroll_to_y_instant_pose_override_stays_scoped_to_jumped_list() {
         v_b.range,
     );
 }
+
+#[test]
+fn scroll_pos_target_and_shift_scroll_ends_preserve_glide_and_live_only_range() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let mut rt = Runtime::new(VState { rows: 40, stick_bottom: false }, vertical_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let read_pos = |rt: &mut Runtime<VState>| -> Option<crate::ScrollPos> {
+        let out = Rc::new(Cell::new(None));
+        let slot = out.clone();
+        rt.update_if(move |_, tx| {
+            tx.live_only();
+            tx.read_scroll_offset("scroll", move |_: &mut VState, pos, _| slot.set(pos));
+            false
+        });
+        rt.frame(0.0);
+        out.get()
+    };
+
+    // At rest: no active target.
+    assert_eq!(read_pos(&mut rt).and_then(|p| p.target), None);
+
+    // Mid-glide: target reports [0.0, 1000.0].
+    rt.update(|_, tx| tx.scroll_to_with("scroll", 0.0, 1000.0, Spring::new(0.4, 0.0)));
+    assert!(rt.frame(DT));
+    let before = scroll_state(&rt, "scroll").offset;
+    assert_eq!(read_pos(&mut rt).and_then(|p| p.target), Some([0.0, 1000.0]));
+
+    // Shift offset and target past stale max (1800.0) under live_only: clamp is deferred.
+    rt.update_if(|_, tx| {
+        tx.shift_scroll_ends("scroll", [0.0, 2000.0], [0.0, 1500.0]);
+        tx.live_only();
+        false
+    });
+    rt.frame(0.0);
+    let st = scroll_state(&rt, "scroll");
+    assert!((st.offset - (before + 2000.0)).abs() < 1.0, "offset={} before={before}", st.offset);
+    assert_eq!(st.active_target(), Some([0.0, 2500.0]));
+    assert!(st.defer_upper_clamp[1]);
+
+    // Next layout commit grows content to 80 rows (max 3800.0) and clears deferred clamp.
+    rt.update(|s, _| s.rows = 80);
+    rt.frame(0.0);
+    let st = scroll_state(&rt, "scroll");
+    assert!(!st.defer_upper_clamp[1]);
+    assert!((st.offset - (before + 2000.0)).abs() < 1.0);
+    assert_eq!(st.active_target(), Some([0.0, 2500.0]));
+}
