@@ -474,7 +474,7 @@ fn chain_holds(doc: &str, undo: &[Step], redo: &[Step]) -> bool {
                 wipe(&mut text);
                 *text = next_text;
             }
-            meta_holds(metas[to], k[to], &text)
+            text.len() == c.lens[to] && meta_holds(metas[to], k[to], &text)
         })
     })
 }
@@ -577,12 +577,16 @@ fn change_from(v: HistNode<'_>) -> Option<WipeGuard<Step>> {
         let first = iter.next()?;
         (first.at, first.removed, first.inserted, iter.collect())
     } else {
-        (
-            index(v.get("at")?)?,
-            shared(v.get("r")?.as_str()?),
-            shared(v.get("i")?.as_str()?),
-            Vec::new(),
-        )
+        let at = index(v.get("at")?)?;
+        let rem = v.get("r")?.as_str()?;
+        let ins = v.get("i")?.as_str()?;
+        if at.checked_add(rem.len())? > lens[0]
+            || at.checked_add(ins.len())? > lens[1]
+            || lens[0].checked_sub(rem.len())?.checked_add(ins.len())? != lens[1]
+        {
+            return None;
+        }
+        (at, shared(rem), shared(ins), Vec::new())
     };
     let change = Change {
         at,
@@ -1001,5 +1005,29 @@ mod tests {
         let mut target = TextEdit::new("abc");
         assert!(!target.restore_history_json_str(bad));
         assert_eq!(target.history_len(), (0, 0));
+    }
+
+    #[test]
+    fn restore_history_json_rejects_mismatched_single_hunk_lengths() {
+        let bad_undo_bl = r#"{"v":2,"d":"ab","undo":[{"at":1,"r":"","i":"b","bl":999,"al":2,"b":{"a":1,"f":1,"m":[],"k":[],"s":[]},"a":{"a":2,"f":2,"m":[],"k":[],"s":[]}}],"redo":[]}"#;
+        let bad_redo_al = r#"{"v":2,"d":"a","undo":[],"redo":[{"at":1,"r":"","i":"b","bl":1,"al":999,"b":{"a":1,"f":1,"m":[],"k":[],"s":[]},"a":{"a":2,"f":2,"m":[],"k":[],"s":[]}}]}"#;
+        let bad_at = r#"{"v":2,"d":"ab","undo":[{"at":5,"r":"","i":"b","bl":1,"al":2,"b":{"a":1,"f":1,"m":[],"k":[],"s":[]},"a":{"a":2,"f":2,"m":[],"k":[],"s":[]}}],"redo":[]}"#;
+        let mut undo_target = TextEdit::new("ab");
+        assert!(!undo_target.restore_history_json_str(bad_undo_bl));
+        assert!(!undo_target.restore_history_json_str(bad_at));
+        assert_eq!(undo_target.history_len(), (0, 0));
+
+        let mut redo_target = TextEdit::new("a");
+        assert!(!redo_target.restore_history_json_str(bad_redo_al));
+        assert_eq!(redo_target.history_len(), (0, 0));
+
+        let valid = r#"{"v":2,"d":"ab","undo":[{"at":1,"r":"","i":"b","bl":1,"al":2,"b":{"a":1,"f":1,"m":[],"k":[],"s":[]},"a":{"a":2,"f":2,"m":[],"k":[],"s":[]}}],"redo":[]}"#;
+        assert!(undo_target.restore_history_json_str(valid));
+        assert!(!undo_target.restore_history_json_str(bad_undo_bl));
+        assert_eq!(undo_target.history_len(), (1, 0));
+        undo_target.undo();
+        assert_eq!(undo_target.text, "a");
+        undo_target.redo();
+        assert_eq!(undo_target.text, "ab");
     }
 }
