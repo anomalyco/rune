@@ -33,7 +33,7 @@ pub use style::{
     TextWrap, WordBreak, parse_css_features, push_feature,
 };
 #[doc(hidden)]
-pub use style::{flatten_span_styles, merge_features};
+pub use style::{flatten_span_styles, merge_features, merge_variations, push_variation};
 
 /// Brush carried through Parley: 0 is unspanned, n is the nth layout-affecting span; glyph
 /// colour is resolved from [`TextSystem::set_glyph_inks`] at emission.

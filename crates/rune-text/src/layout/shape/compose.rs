@@ -18,7 +18,7 @@ use crate::engine::{
 };
 use crate::fonts::aliases::FamilyAliases;
 use crate::fonts::collection::FontCollection;
-use crate::fonts::locale::{FontStyle, FontWeight, Language};
+use crate::fonts::locale::{FontStyle, FontWeight, FontWidth, Language};
 use crate::layout::shape_styles::{ShapeScratch, resolve_variations};
 use crate::layout::span::{LIGATURES_OFF, LIGATURES_ON};
 use crate::{HIDDEN_SIZE, LineHeightMode, PILL_BARE, PILL_BOX, SPAN_BOX, Span};
@@ -89,6 +89,7 @@ pub(super) enum Prop {
     Families(usize),
     FontSize(f32),
     Weight(FontWeight),
+    Width(FontWidth),
     FontStyle(FontStyle),
     LineHeight(LineHeight),
     VerticalAlign(VerticalAlign),
@@ -347,6 +348,7 @@ impl SpanArena {
             Prop::Families(i) => *fam = Some(i),
             Prop::FontSize(sz) => cur.font_size = sz,
             Prop::Weight(w) => cur.weight = w,
+            Prop::Width(w) => cur.width = w,
             Prop::FontStyle(st) => cur.font_style = st,
             Prop::LineHeight(lh) => cur.line_height = lh,
             Prop::VerticalAlign(va) => cur.vertical_align = va,

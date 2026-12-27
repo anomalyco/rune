@@ -533,7 +533,7 @@ impl TextSystem {
                     element_features: spec.element_features,
                     mono_tab_columns: spec.mono_tab_columns,
                     line_height_mode: spec.line_height_mode,
-                    word_break: spec.word_break,
+                    word_break: spec.word_break, word_spacing: spec.word_spacing, font_width: spec.font_width, font_synthesis: spec.font_synthesis,
                     wrap_anywhere: spec.wrap_anywhere,
                     pretty: para_pretty,
                     dir: para_dir, language: spec.language,

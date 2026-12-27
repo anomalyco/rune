@@ -43,13 +43,7 @@ impl ShapingSpan {
 
 #[inline]
 fn same_span_style_attrs(a: &SpanStyle, b: &SpanStyle) -> bool {
-    a.span_family() == b.span_family()
-        && a.span_features() == b.span_features()
-        && a.span_baseline_offset().map(f32::to_bits) == b.span_baseline_offset().map(f32::to_bits)
-        && a.span_expand_line_height() == b.span_expand_line_height()
-        && a.span_line_height_mode() == b.span_line_height_mode()
-        && a.span_letter_spacing().map(f32::to_bits) == b.span_letter_spacing().map(f32::to_bits)
-        && a.span_lang() == b.span_lang()
+    a.same_attrs(b)
 }
 
 pub(super) fn collect_meta(

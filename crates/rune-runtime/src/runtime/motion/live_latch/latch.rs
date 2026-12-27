@@ -33,6 +33,9 @@ fn is_plain_single(spec: &TextSpec) -> bool {
         && spec.cold.line_height_mode == crate::text::LineHeightMode::Relative
         && spec.cold.word_break == crate::text::WordBreak::Normal
         && spec.cold.text_box_trim == crate::text::TextBoxTrim::None
+        && spec.cold.word_spacing == 0.0
+        && spec.cold.font_width == crate::text::FontWidth::NORMAL
+        && spec.cold.font_synthesis.is_all()
 }
 
 #[inline(never)]

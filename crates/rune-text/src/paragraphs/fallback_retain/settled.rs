@@ -57,7 +57,7 @@ impl TextSystem {
                 forced,
             )
                 .hash(&mut h);
-            hash::mix_word_break(hash::mix_language(h.finish(), spec.language), spec.word_break)
+            hash::mix_font_extras(hash::mix_word_break(hash::mix_language(h.finish(), spec.language), spec.word_break), spec.word_spacing, spec.font_width, spec.font_synthesis)
         };
         let (layout_spans, layout_disjoint, _) = span::resolve_layout_spans(spec.spans, SpanProof::UNCERTIFIED);
         let raw_hint = lookup_edit_hint(spec.content);
@@ -182,7 +182,7 @@ impl TextSystem {
                     element_features: spec.element_features,
                     mono_tab_columns: spec.mono_tab_columns,
                     line_height_mode: spec.line_height_mode,
-                    word_break: spec.word_break,
+                    word_break: spec.word_break, word_spacing: spec.word_spacing, font_width: spec.font_width, font_synthesis: spec.font_synthesis,
                     wrap_anywhere: spec.wrap_anywhere,
                     pretty: para_pretty,
                     dir: para_dir,

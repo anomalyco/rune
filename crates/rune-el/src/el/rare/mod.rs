@@ -118,6 +118,8 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub lang: Option<Option<crate::text::Language>>,
     /// `El::text_wrap`: inherited wrapping style (`None` = inherit or global default).
     #[doc(hidden)] pub text_wrap: Option<crate::text::TextWrap>,
+    /// `El::font_synthesis`: `None` = inherit, `Some(policy)` = override for this subtree.
+    #[doc(hidden)] pub font_synthesis: Option<crate::text::FontSynthesis>,
     /// `El::width_leads`: the X axis springs faster when resizing or traveling.
     #[doc(hidden)] pub width_leads: bool,
     /// `El::instant_entrances`: what this subtree gains mounts whole.

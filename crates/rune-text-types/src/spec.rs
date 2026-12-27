@@ -11,7 +11,7 @@ use rune_core::tok::TextStyle;
 use crate::block::{Block, CodeBlockLayout};
 use crate::direction::{Direction, Flow, TextDir};
 use crate::hash;
-use crate::locale::Language;
+use crate::locale::{FontSynthesis, FontWidth, Language};
 use crate::span::{
     InlineBoxRun, LineHeightMode, LineWidgetRun, PillChip, Span, SpanBoxRun, SpanProof, SpanStyle,
     TextBoxEdge, TextBoxTrim, WordBreak,
@@ -39,6 +39,9 @@ pub struct TextInput<'a, P> {
     pub word_break: WordBreak,
     pub text_box_trim: TextBoxTrim,
     pub text_box_edge: TextBoxEdge,
+    pub word_spacing: f32,
+    pub font_width: FontWidth,
+    pub font_synthesis: FontSynthesis,
     pub text_indent: f32,
     pub hanging_indent: HangingIndent,
     pub line_layouts: &'a [LineLayout],
@@ -98,6 +101,9 @@ impl<'a, P> TextInput<'a, P> {
             word_break: WordBreak::Normal,
             text_box_trim: TextBoxTrim::None,
             text_box_edge: TextBoxEdge::TEXT,
+            word_spacing: 0.0,
+            font_width: FontWidth::NORMAL,
+            font_synthesis: FontSynthesis::ALL,
             text_indent: 0.0,
             hanging_indent: HangingIndent::None,
             line_layouts: &[],
@@ -199,6 +205,15 @@ impl<P> TextInput<'_, P> {
     }
 
 
+    /// Whether `word_spacing`, `font_width`, and `font_synthesis` are all at their defaults.
+    #[inline]
+    #[doc(hidden)]
+    pub fn has_default_font_extras(&self) -> bool {
+        self.word_spacing == 0.0
+            && self.font_width == FontWidth::NORMAL
+            && self.font_synthesis.is_all()
+    }
+
     /// [`shape_key`] of this text in its direction.
     #[doc(hidden)]
     pub fn fresh_shape_key(&self, scale: f32) -> u64 {
@@ -227,6 +242,7 @@ impl<P> TextInput<'_, P> {
         let key = crate::mix_line_height_mode(key, self.line_height_mode);
         let key = crate::mix_word_break(key, self.word_break);
         let key = crate::mix_text_box_trim(key, self.text_box_trim, self.text_box_edge);
+        let key = crate::mix_font_extras(key, self.word_spacing, self.font_width, self.font_synthesis);
         let key = crate::mix_language(key, self.language);
         crate::byte_ordered(crate::directed(key, self.base()), self.is_byte_order())
     }

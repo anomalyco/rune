@@ -36,6 +36,8 @@ pub(crate) mod shaper_gauge;
 mod shaper_tests;
 pub(crate) mod span;
 #[cfg(test)]
+mod font_extras_tests;
+#[cfg(test)]
 mod span_style_tests;
 pub(crate) use rune_text_types::span::map as span_map;
 pub(crate) mod symbol_spacing;

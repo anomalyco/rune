@@ -91,8 +91,8 @@ struct AuthorCtx {
     group: Option<Rc<str>>,
     #[doc(hidden)] pub flow: Flow,
     directed: bool,
-    lang: Option<crate::text::Language>,
-    lang_set: bool,
+    lang: Option<crate::text::Language>, lang_set: bool,
+    font_synthesis: Option<crate::text::FontSynthesis>,
     #[doc(hidden)] pub instant_changes: bool,
     instant_entrances: bool,
     trace_namespace: Option<(&'static str, &'static str)>,
@@ -111,8 +111,7 @@ impl Default for AuthorCtx {
             group: None,
             flow: Flow::Ltr,
             directed: false,
-            lang: None,
-            lang_set: false,
+            lang: None, lang_set: false, font_synthesis: None,
             instant_changes: false,
             instant_entrances: false,
             trace_namespace: None,
@@ -173,7 +172,7 @@ fn collect_portals(
             flow: if meta.owner_directed() { meta.owner_flow } else { ctx.flow },
             directed: meta.owner_directed() || ctx.directed,
             lang: if meta.owner_lang_set() { meta.owner_lang } else { ctx.lang },
-            lang_set: meta.owner_lang_set() || ctx.lang_set,
+            lang_set: meta.owner_lang_set() || ctx.lang_set, font_synthesis: meta.owner_font_synthesis().or(ctx.font_synthesis),
             instant_changes: meta.owner_instant_changes() || ctx.instant_changes,
             instant_entrances: meta.owner_instant_entrances() || ctx.instant_entrances,
             trace_namespace: meta.owner_trace_namespace.as_deref().copied().or(ctx.trace_namespace),
@@ -244,8 +243,7 @@ fn collect_portals(
         group,
         flow,
         directed,
-        lang,
-        lang_set,
+        lang, lang_set, font_synthesis: el.cold.rare_get().and_then(|r| r.font_synthesis).or(base_ctx.font_synthesis),
         instant_changes,
         instant_entrances,
         trace_namespace,
@@ -462,8 +460,11 @@ fn finalize_portal_content(
     if ctx.instant_entrances {
         meta_flags |= PortalFlags::OWNER_INSTANT_ENTRANCES;
     }
-    if ctx.lang_set {
-        meta_flags |= PortalFlags::OWNER_LANG_SET;
+    if ctx.lang_set { meta_flags |= PortalFlags::OWNER_LANG_SET; }
+    if let Some(fs) = ctx.font_synthesis {
+        meta_flags |= PortalFlags::OWNER_FONT_SYNTH_SET
+            | if fs.weight { 0 } else { PortalFlags::OWNER_NO_SYNTH_WEIGHT }
+            | if fs.style { 0 } else { PortalFlags::OWNER_NO_SYNTH_STYLE };
     }
     content.cold_mut().portal_mut().meta = Some(PortalMeta {
         target,

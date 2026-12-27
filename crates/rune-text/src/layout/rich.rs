@@ -29,6 +29,9 @@ pub struct RichLayoutOptions {
     word_break: WordBreak,
     text_box_trim: TextBoxTrim,
     text_box_edge: TextBoxEdge,
+    word_spacing_bits: u32,
+    font_width_bits: u32,
+    font_synthesis: FontSynthesis,
     language: Option<Language>,
 }
 
@@ -44,6 +47,9 @@ impl Default for RichLayoutOptions {
             word_break: WordBreak::Normal,
             text_box_trim: TextBoxTrim::None,
             text_box_edge: TextBoxEdge::TEXT,
+            word_spacing_bits: 0,
+            font_width_bits: FontWidth::NORMAL.ratio().to_bits(),
+            font_synthesis: FontSynthesis::ALL,
             language: None,
         }
     }
@@ -141,6 +147,52 @@ impl RichLayoutOptions {
 
     #[inline]
     pub(crate) const fn text_box_edge_value(self) -> TextBoxEdge { self.text_box_edge }
+
+    /// Sets extra word spacing in logical points added to each word separator (default `0.0`),
+    /// matching CSS `word-spacing`. Non-finite values are treated as `0.0`.
+    pub fn word_spacing(mut self, points: f32) -> Self {
+        let v = if points.is_finite() && points != 0.0 { points } else { 0.0 };
+        self.word_spacing_bits = v.to_bits();
+        self
+    }
+
+    /// Sets the requested font width for face matching and the variable `wdth` axis (default
+    /// [`FontWidth::NORMAL`]). Non-finite or non-positive widths reset to [`FontWidth::NORMAL`].
+    pub fn font_width(mut self, width: FontWidth) -> Self {
+        self.font_width_bits = width.sanitized().ratio().to_bits();
+        self
+    }
+
+    /// Controls whether faux bold (`weight`) and faux oblique (`style`) are synthesized when a
+    /// family has no matching face (default both `true`).
+    pub const fn font_synthesis(mut self, weight: bool, style: bool) -> Self {
+        self.font_synthesis = FontSynthesis::new(weight, style);
+        self
+    }
+
+    #[doc(hidden)]
+    pub const fn with_font_synthesis(mut self, synthesis: FontSynthesis) -> Self {
+        self.font_synthesis = synthesis;
+        self
+    }
+
+    #[inline]
+    pub(crate) const fn word_spacing_value(self) -> f32 { f32::from_bits(self.word_spacing_bits) }
+
+    #[inline]
+    pub(crate) const fn font_width_value(self) -> FontWidth {
+        FontWidth::from_ratio(f32::from_bits(self.font_width_bits))
+    }
+
+    #[inline]
+    pub(crate) const fn font_synthesis_value(self) -> FontSynthesis { self.font_synthesis }
+
+    #[inline]
+    pub(crate) const fn has_default_font_extras(self) -> bool {
+        self.word_spacing_bits == 0
+            && self.font_width_bits == FontWidth::NORMAL.ratio().to_bits()
+            && self.font_synthesis.is_all()
+    }
 
     /// Overrides the content language (BCP 47 tag, e.g. `"ja"`, `"zh-Hant"`, `"fr"`).
     /// Empty or whitespace-only tags clear it; malformed tags are ignored.
@@ -349,7 +401,7 @@ impl TextSystem {
                 line_height_mode: options.line_height_mode,
                 word_break: options.word_break,
                 text_box_trim: options.text_box_trim,
-                text_box_edge: options.text_box_edge,
+                text_box_edge: options.text_box_edge, word_spacing: options.word_spacing_value(), font_width: options.font_width_value(), font_synthesis: options.font_synthesis,
                 wrap_anywhere: options.wrap_anywhere,
                 dir: options.text_dir(),
                 language: options.language,
@@ -401,6 +453,7 @@ impl TextSystem {
             && options.language.is_none()
             && options.word_break == WordBreak::Normal
             && options.text_box_trim == TextBoxTrim::None
+            && options.has_default_font_extras()
             && options.text_dir() != TextDir::Fixed(Flow::Rtl)
         {
             let wrap = if options.wrap_anywhere {
@@ -441,7 +494,7 @@ impl TextSystem {
             line_height_mode: options.line_height_mode,
             word_break: options.word_break,
             text_box_trim: options.text_box_trim,
-            text_box_edge: options.text_box_edge,
+            text_box_edge: options.text_box_edge, word_spacing: options.word_spacing_value(), font_width: options.font_width_value(), font_synthesis: options.font_synthesis,
             wrap_anywhere: options.wrap_anywhere,
             dir: options.text_dir(),
             language: options.language,
@@ -512,7 +565,7 @@ impl TextSystem {
                 line_height_mode: options.line_height_mode,
                 word_break: options.word_break,
                 text_box_trim: options.text_box_trim,
-                text_box_edge: options.text_box_edge,
+                text_box_edge: options.text_box_edge, word_spacing: options.word_spacing_value(), font_width: options.font_width_value(), font_synthesis: options.font_synthesis,
                 wrap_anywhere: options.wrap_anywhere,
                 dir: options.text_dir(),
                 language: options.language,

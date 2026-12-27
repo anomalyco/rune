@@ -399,23 +399,116 @@ impl Default for FontWeight {
 pub struct FontWidth(f32);
 
 impl FontWidth {
+    /// CSS `ultra-condensed` (`50%`).
+    pub const ULTRA_CONDENSED: Self = Self(0.5);
+    /// CSS `extra-condensed` (`62.5%`).
+    pub const EXTRA_CONDENSED: Self = Self(0.625);
+    /// CSS `condensed` (`75%`).
+    pub const CONDENSED: Self = Self(0.75);
+    /// CSS `semi-condensed` (`87.5%`).
+    pub const SEMI_CONDENSED: Self = Self(0.875);
+    /// CSS `normal` (`100%`).
     pub const NORMAL: Self = Self(1.0);
+    /// CSS `semi-expanded` (`112.5%`).
+    pub const SEMI_EXPANDED: Self = Self(1.125);
+    /// CSS `expanded` (`125%`).
+    pub const EXPANDED: Self = Self(1.25);
+    /// CSS `extra-expanded` (`150%`).
+    pub const EXTRA_EXPANDED: Self = Self(1.5);
+    /// CSS `ultra-expanded` (`200%`).
+    pub const ULTRA_EXPANDED: Self = Self(2.0);
 
+    /// Creates a font width from a ratio relative to normal (`1.0` = `100%`, `0.75` = `75%`).
     #[inline]
     pub const fn from_ratio(ratio: f32) -> Self {
         Self(ratio)
     }
 
+    /// Creates a font width from a CSS percentage (`100.0` = normal, `75.0` = condensed).
+    #[inline]
+    pub const fn from_percentage(percentage: f32) -> Self {
+        Self(percentage / 100.0)
+    }
+
+    /// Width ratio relative to normal (`1.0` = `100%`).
     #[inline]
     pub const fn ratio(self) -> f32 {
         self.0
     }
 
+    /// Width as a CSS percentage (`100.0` = normal).
     #[inline]
     pub const fn percentage(self) -> f32 {
         self.0 * 100.0
     }
 
+    /// Clamps finite positive ratios to `0.01..=100.0`, returning [`Self::NORMAL`] otherwise.
+    #[inline]
+    #[doc(hidden)]
+    pub fn sanitized(self) -> Self {
+        if self.0.is_finite() && self.0 > 0.0 {
+            Self(self.0.clamp(0.01, 100.0))
+        } else {
+            Self::NORMAL
+        }
+    }
+}
+
+/// Controls whether Rune synthesizes faux bold or faux oblique when a font family has no matching
+/// bold or italic/oblique face (matching CSS `font-synthesis`).
+///
+/// Real variable-font axes (`wght`, `ital`, `slnt`, `wdth`) are always preserved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FontSynthesis {
+    /// Allow synthetic bold (emboldening) when no matching bold face exists.
+    pub weight: bool,
+    /// Allow synthetic oblique (skewing) when no matching italic or oblique face exists.
+    pub style: bool,
+}
+
+impl FontSynthesis {
+    /// Both synthetic bold and synthetic oblique enabled (the default).
+    pub const ALL: Self = Self { weight: true, style: true };
+    /// Both synthetic bold and synthetic oblique disabled (CSS `font-synthesis: none`).
+    pub const NONE: Self = Self { weight: false, style: false };
+
+    /// Creates a synthesis policy controlling faux bold (`weight`) and faux oblique (`style`).
+    #[inline]
+    pub const fn new(weight: bool, style: bool) -> Self {
+        Self { weight, style }
+    }
+
+    /// Returns `true` when both synthetic bold and synthetic oblique are enabled.
+    #[inline]
+    pub const fn is_all(self) -> bool {
+        self.weight && self.style
+    }
+
+    /// Compact 2-bit encoding (`bit 0 = weight`, `bit 1 = style`).
+    #[inline]
+    #[doc(hidden)]
+    pub const fn bits(self) -> u8 {
+        (self.weight as u8) | ((self.style as u8) << 1)
+    }
+
+    /// Masks faux bold and/or faux oblique out of `synth` without altering variable-font axes.
+    #[inline]
+    #[doc(hidden)]
+    pub fn apply(self, synth: &mut Synthesis) {
+        if !self.weight {
+            synth.embolden = false;
+        }
+        if !self.style {
+            synth.skew = 0;
+        }
+    }
+}
+
+impl Default for FontSynthesis {
+    #[inline]
+    fn default() -> Self {
+        Self::ALL
+    }
 }
 
 impl Default for FontWidth {

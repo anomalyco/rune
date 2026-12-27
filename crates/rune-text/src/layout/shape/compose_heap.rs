@@ -8,7 +8,7 @@ use crate::engine::{FamilyStack, SpanInput};
 
 use super::{Prop, SpanArena, SpanSink};
 
-const PROP_KINDS: usize = 15;
+const PROP_KINDS: usize = 16;
 
 #[inline]
 fn prop_kind(prop: &Prop) -> usize {
@@ -28,6 +28,7 @@ fn prop_kind(prop: &Prop) -> usize {
         Prop::Features(_) => 12,
         Prop::Variations(_) => 13,
         Prop::TextWrap(_) => 14,
+        Prop::Width(_) => 15,
     }
 }
 

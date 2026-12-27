@@ -518,7 +518,7 @@ impl TextSpec {
                     out.line_height_mode = extra.line_height_mode;
                     out.word_break = extra.word_break;
                     out.text_box_trim = extra.text_box_trim;
-                    out.text_box_edge = extra.text_box_edge;
+                    out.text_box_edge = extra.text_box_edge; out.word_spacing = extra.word_spacing; out.font_width = extra.font_width; out.font_synthesis = extra.font_synthesis;
                     out.hanging_indent = extra.hanging_indent;
                     out.line_layouts = &extra.line_layouts;
                 }
@@ -703,7 +703,7 @@ impl TextSpec {
             if cold.mono_tab_columns != crate::text::DEFAULT_MONO_TAB_COLUMNS { key = crate::text::mix_mono_tab_columns(key, cold.mono_tab_columns); }
             if let Some(e) = extra && e.line_height_mode != crate::text::LineHeightMode::Relative { key = crate::text::mix_line_height_mode(key, e.line_height_mode); }
             if let Some(e) = extra && e.word_break != crate::text::WordBreak::Normal { key = crate::text::mix_word_break(key, e.word_break); }
-            if let Some(e) = extra && e.text_box_trim != crate::text::TextBoxTrim::None { key = crate::text::mix_text_box_trim(key, e.text_box_trim, e.text_box_edge); }
+            if let Some(e) = extra { if e.text_box_trim != crate::text::TextBoxTrim::None { key = crate::text::mix_text_box_trim(key, e.text_box_trim, e.text_box_edge); } key = crate::text::mix_font_extras(key, e.word_spacing, e.font_width, e.font_synthesis); }
             if cold.lang.is_some() { key = crate::text::mix_language(key, cold.lang); }
         }
         if self.total_fit() { key ^= 0x7475_7466_6974_0001; }

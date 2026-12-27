@@ -310,6 +310,7 @@ impl Place {
     #[doc(hidden)] pub motion_overflow: Option<Spring>,
     #[doc(hidden)] pub hover_within_overflow: Option<Box<(Anim, Anim)>>,
     #[doc(hidden)] pub lang_overflow: Option<crate::text::Language>,
+    #[doc(hidden)] pub font_synthesis: crate::text::FontSynthesis,
     #[doc(hidden)] pub mirror: bool,
     #[doc(hidden)] pub mirror_shadows: bool,
     #[doc(hidden)] pub pixel_aspect: Option<f32>,
