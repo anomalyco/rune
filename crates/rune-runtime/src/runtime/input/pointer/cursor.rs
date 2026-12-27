@@ -595,7 +595,9 @@ impl RuntimeCore {
         self.pointer.cursor_override = None;
         self.pointer.hook_pointer = None;
         self.pointer.long_press.disarm_mouse();
-        self.stop_drag_edge_scroll();
+        if self.pointer.file_drag_pos().is_none() {
+            self.stop_drag_edge_scroll();
+        }
         self.wheel_lost();
         self.host.titlebar.leave();
         self.pointer.hovered = None;

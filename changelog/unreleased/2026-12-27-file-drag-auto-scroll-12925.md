@@ -1,0 +1,1 @@
+- **External file drag: auto-scroll viewports at their edges (#12925).** Dragging files, text, handles, or MIME offers from another app into a scroll viewport's edge band now auto-scrolls it using the same frame-paced `DragAutoScroll` configuration as in-app payload drags, refreshing drop-target hover as rows move underneath and stopping on exit, leave, or drop.

@@ -82,10 +82,11 @@ impl El {
             e.viewport(spec, ScrollAxes::Both, rune_layout::prelude::Overflow::Scroll, rune_layout::prelude::Overflow::Scroll);
         };
         /// On a scroll viewport ([`El::scroll`], [`El::scroll_x`], or [`El::scroll_xy`]), configures
-        /// edge auto-scroll during an active in-app drag (see [`DragAutoScroll`]).
+        /// edge auto-scroll during an active in-app or external drag (see [`DragAutoScroll`]).
         ///
         /// By default every scroll viewport auto-scrolls while an in-app payload drag
-        /// ([`El::on_drag_payload`] / [`El::drag_payload`]) holds the pointer near its edges. Pass
+        /// ([`El::on_drag_payload`] / [`El::drag_payload`]) or an external OS drag (files, text,
+        /// handles, or MIME offers) holds the pointer near its edges. Pass
         /// [`DragAutoScroll::new`] to tune the edge zone and speed curve,
         /// [`DragAutoScroll::on_pointer_drag`] to also auto-scroll during held [`El::on_drag`] presses,
         /// or [`DragAutoScroll::disabled`] to turn edge auto-scroll off on this viewport.

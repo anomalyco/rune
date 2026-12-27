@@ -1,14 +1,15 @@
-//! Edge auto-scroll configuration ([`DragAutoScroll`]) for scroll viewports during in-app drags.
+//! Edge auto-scroll configuration ([`DragAutoScroll`]) for scroll viewports during drags.
 
 #[cfg(doc)]
 use super::super::El;
 
-/// Configuration for edge auto-scroll of a scroll viewport during an in-app drag
+/// Configuration for edge auto-scroll of a scroll viewport during an in-app or external drag
 /// ([`El::scroll_drag_auto_scroll`]).
 ///
 /// By default every scroll viewport ([`El::scroll`], [`El::scroll_x`], [`El::scroll_xy`])
 /// auto-scrolls while an active in-app payload drag ([`El::on_drag_payload`] /
-/// [`El::drag_payload`]) holds the pointer inside its edge band:
+/// [`El::drag_payload`]) or an external OS drag (files, text, handles, or MIME offers) holds the
+/// pointer inside its edge band:
 ///
 /// - **Edge zone**: `min(edge_zone, extent * max_zone_fraction)` points along each scroll axis
 ///   (default `48.0` points, capped at `1/3` of the viewport's visible extent so the center stays
