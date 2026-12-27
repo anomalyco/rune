@@ -6,7 +6,10 @@
 
 use super::super::phases::{Effect, Event, Item, LOAD_PATIENCE, Stage, step};
 use super::super::{Control, Kind, MediaSource, Meta};
-use super::bridge::{AndroidDecodedFrame, AndroidFramePixels, AndroidSessionStatus, AndroidSourceSpec};
+use super::bridge::{
+    AndroidAudioFocusState, AndroidDecodedFrame, AndroidFramePixels, AndroidSessionStatus,
+    AndroidSourceSpec,
+};
 use super::yuv::{
     Yuv420Planes, rgba8_to_bgra_frame, rgba8_to_bgra_pooled, validate_frame_dimensions,
     yuv420_888_to_bgra_frame, yuv420_888_to_bgra_pooled,
@@ -521,6 +524,9 @@ pub(crate) trait AndroidMediaHost {
     fn current_time(&self) -> f64;
     fn seeking(&self) -> bool;
     fn ended(&self) -> bool;
+    fn audio_focus(&self) -> AndroidAudioFocusState {
+        AndroidAudioFocusState::Active
+    }
     fn take_frame(&mut self) -> Option<Result<(Self::Frame, Orient, f64), String>>;
     fn push_frame(&mut self, frame: Self::Frame, orient: Orient, frame_id: u64) -> Result<(), String>;
 }
@@ -605,6 +611,8 @@ pub(crate) fn run_android_turn(
         c.open(Ok(meta));
     }
 
+    super::focus::sync_audio_focus(c, host);
+
     let eff = step(c, Event::Reconcile { now });
     carry_effects(c, host, eff);
 
@@ -687,6 +695,9 @@ pub(crate) fn apply_background_pause(c: &mut Control, live_position_us: Option<i
     if was_playing {
         let _ = step(c, Event::Pause);
         c.generation = c.generation.wrapping_add(1);
+    } else {
+        c.focus_interrupted = false;
+        c.play_pending_focus_sync = false;
     }
     if let Stage::Ready { rate, .. } = &mut c.stage {
         *rate = 0.0;
