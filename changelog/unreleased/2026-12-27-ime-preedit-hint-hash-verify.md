@@ -1,0 +1,1 @@
+- **Verify IME preedit hint hashes against live text (`rune-text-types`):** `hint_content_hash` now checks the cached hint hash against the live UTF-8 bytes before returning it, preventing recycled buffers with the same address and byte length from reusing stale paragraph layouts and painting old IME preedit glyphs in multiline `text_input` fields inside memoized regions.
