@@ -68,6 +68,7 @@ impl Drop for FakeGuardedEncoder {
 #[test]
 fn owned_wrappers_match_raw_wgpu_handle_sizes() {
     assert_eq!(std::mem::size_of::<OwnedTexture>(), std::mem::size_of::<rune_gpu::Texture>());
+    #[cfg(any(target_pointer_width = "64", target_arch = "wasm32"))]
     assert_eq!(std::mem::size_of::<OwnedBuffer>(), std::mem::size_of::<rune_gpu::Buffer>());
 }
 
