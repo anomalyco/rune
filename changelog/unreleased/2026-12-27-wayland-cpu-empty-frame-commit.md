@@ -1,0 +1,1 @@
+- Wayland: CPU-rendered frames with no dirty pixels now issue a bare surface commit and flush so previously acknowledged `xdg_surface.configure` events take effect immediately instead of waiting for compositor transaction timeouts (such as sway's 200 ms delay). Fixes #11899.
