@@ -111,8 +111,8 @@ fn sync_platform_core_inner(l: &mut Win, rt: &mut RuntimeCore, secure_input: &mu
                 l.request_redraw();
             } else if let Some(fb) = rt.drop_feedback() {
                 use winit::platform::x11::WindowExtX11;
-                l.window.set_x11_dnd_feedback_for_gen(
-                    !fb.accepted_operations().is_empty(),
+                l.window.set_x11_dnd_feedback_action_for_gen(
+                    x11_dnd_action_from_feedback(fb),
                     l.native.x11_dnd_gen.get(),
                 );
             }
@@ -135,6 +135,32 @@ fn sync_platform_core_inner(l: &mut Win, rt: &mut RuntimeCore, secure_input: &mu
 #[doc(hidden)]
 pub fn should_publish_drop_feedback(files_held: bool) -> bool {
     !files_held
+}
+
+/// Maps runtime [`DropFeedback`] to the X11 XDND action atom reported in `XdndStatus` and
+/// `XdndFinished` (`None` when the target rejects the drag).
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "x11"))]
+#[inline]
+pub(crate) fn x11_dnd_action_from_feedback(
+    fb: &crate::el::DropFeedback,
+) -> Option<winit::platform::x11::X11DndAction> {
+    use rune_transfer::drag_out::DragOperation;
+    use winit::platform::x11::X11DndAction;
+    let accepted = fb.accepted_operations();
+    if accepted.is_empty() {
+        return None;
+    }
+    let op = fb.operation().filter(|&op| accepted.contains(op)).or_else(|| {
+        [DragOperation::Copy, DragOperation::Move, DragOperation::Link]
+            .into_iter()
+            .find(|&op| accepted.contains(op))
+    });
+    Some(match op {
+        Some(DragOperation::Copy) => X11DndAction::Copy,
+        Some(DragOperation::Move) => X11DndAction::Move,
+        Some(DragOperation::Link) => X11DndAction::Link,
+        _ => X11DndAction::Private,
+    })
 }
 
 /// Synchronizes the Win32 layered `El::help` popup strictly when the owner `HWND` hosts actual

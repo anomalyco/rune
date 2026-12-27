@@ -170,8 +170,8 @@ impl Host {
                 #[cfg(feature = "x11")]
                 if l.native.x11_drag_window.is_some() && let Some(fb) = fb {
                     use winit::platform::x11::WindowExtX11;
-                    l.window.set_x11_dnd_feedback_for_gen(
-                        !fb.accepted_operations().is_empty(),
+                    l.window.set_x11_dnd_feedback_action_for_gen(
+                        crate::window::chrome::platform_sync::x11_dnd_action_from_feedback(fb),
                         l.native.x11_dnd_gen.get(),
                     );
                 }
@@ -269,8 +269,8 @@ impl Host {
                     #[cfg(feature = "x11")]
                     if l.native.x11_drag_window.is_some() && let Some(fb) = fb {
                         use winit::platform::x11::WindowExtX11;
-                        l.window.set_x11_dnd_feedback_for_gen(
-                            !fb.accepted_operations().is_empty(),
+                        l.window.set_x11_dnd_feedback_action_for_gen(
+                            crate::window::chrome::platform_sync::x11_dnd_action_from_feedback(fb),
                             l.native.x11_dnd_gen.get(),
                         );
                     }

@@ -171,3 +171,45 @@ fn drop_root_position_packing_preserves_origin_negative_and_extremes() {
         assert_eq!(decode_xdnd_position_root(wire), (x, y));
     }
 }
+
+#[test]
+fn feedback_state_tracks_and_resets_chosen_xdnd_action() {
+    use super::X11DndAction;
+    let state = X11DndFeedbackState::default();
+    assert_eq!(state.explicit_action(), None);
+    assert_eq!(state.on_position(77, false, true).decision, PositionDecision::Defer);
+    let g1 = state.generation();
+    assert_eq!(
+        state.set_feedback_action_for_gen(Some(g1), Some(X11DndAction::Move)),
+        Some((77, 1, Some(X11DndAction::Move))),
+    );
+    assert_eq!(state.action(), X11DndAction::Move);
+    assert_eq!(state.explicit_action(), Some(Some(X11DndAction::Move)));
+
+    // Same-position update keeps the accepted action; moving resets it to unknown/Private.
+    assert_eq!(
+        state.on_position(77, true, true).decision,
+        PositionDecision::Reply { source: 77, count: 1, accepted: true },
+    );
+    assert_eq!(state.action(), X11DndAction::Move);
+
+    assert_eq!(state.on_position(77, false, true).decision, PositionDecision::Defer);
+    assert_eq!(state.explicit_action(), None);
+    assert_eq!(state.action(), X11DndAction::Private);
+    let g2 = state.generation();
+    assert_eq!(
+        state.set_feedback_action_for_gen(Some(g2), Some(X11DndAction::Copy)),
+        Some((77, 1, Some(X11DndAction::Copy))),
+    );
+    assert_eq!(state.explicit_action(), Some(Some(X11DndAction::Copy)));
+
+    assert_eq!(state.set_feedback_action_for_gen(Some(g2), None), None);
+    assert_eq!(state.explicit_action(), Some(None));
+    assert_eq!(state.action(), X11DndAction::Private);
+
+    let _ = state.set_feedback_action_for_gen(None, Some(X11DndAction::Link));
+    assert_eq!(state.action(), X11DndAction::Link);
+    let _ = state.clear_session();
+    assert_eq!(state.explicit_action(), None);
+    assert_eq!(state.action(), X11DndAction::Private);
+}
