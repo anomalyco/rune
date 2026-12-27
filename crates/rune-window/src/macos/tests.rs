@@ -668,6 +668,31 @@ fn a11y_handler_token_clear_preserves_newer_registration() {
 }
 
 #[test]
+fn a11y_native_hit_test_guard_scopes_and_resets_on_unwind() {
+    use super::a11y::{enter_native_hit_test, in_native_hit_test};
+
+    assert!(!in_native_hit_test());
+    {
+        let _outer = enter_native_hit_test();
+        assert!(in_native_hit_test());
+        {
+            let _inner = enter_native_hit_test();
+            assert!(in_native_hit_test());
+        }
+        assert!(in_native_hit_test(), "dropping a nested guard must keep the outer guard active");
+    }
+    assert!(!in_native_hit_test());
+
+    let res = std::panic::catch_unwind(|| {
+        let _guard = enter_native_hit_test();
+        assert!(in_native_hit_test());
+        panic!("boom");
+    });
+    assert!(res.is_err());
+    assert!(!in_native_hit_test(), "guard must clear when unwinding");
+}
+
+#[test]
 fn macos_ime_multiline_dictation_commits_marked_and_direct_text() {
     let samples = [
         "first\nsecond",

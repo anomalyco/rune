@@ -1,0 +1,1 @@
+- Fix macOS `accessibilityHitTest:` returning a covered element beneath an overlay (or letting a Rune node shadow an embedded native subview) by exposing only native `NSView` children while forwarding to `[super accessibilityHitTest:]` (#11965).

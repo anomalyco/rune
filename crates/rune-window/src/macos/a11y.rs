@@ -21,6 +21,7 @@ use crate::platform::macos::{MacosA11yQuery, MacosA11yViewHandler};
 
 thread_local! {
     static IN_NATIVE_FOCUS: Cell<bool> = const { Cell::new(false) };
+    static IN_NATIVE_HIT_TEST: Cell<bool> = const { Cell::new(false) };
     static NEXT_HANDLER_TOKEN: Cell<u64> = const { Cell::new(1) };
 }
 
@@ -46,6 +47,22 @@ impl Drop for NativeFocusGuard {
     fn drop(&mut self) {
         IN_NATIVE_FOCUS.with(|flag| flag.set(false));
     }
+}
+
+pub(crate) struct NativeHitTestGuard(bool);
+
+impl Drop for NativeHitTestGuard {
+    fn drop(&mut self) {
+        IN_NATIVE_HIT_TEST.with(|flag| flag.set(self.0));
+    }
+}
+
+pub(crate) fn enter_native_hit_test() -> NativeHitTestGuard {
+    NativeHitTestGuard(IN_NATIVE_HIT_TEST.with(|flag| flag.replace(true)))
+}
+
+pub(crate) fn in_native_hit_test() -> bool {
+    IN_NATIVE_HIT_TEST.with(Cell::get)
 }
 
 /// Rejects `self` and its ancestors (such as the enclosing `NSWindow`) so unhit points fall
@@ -168,7 +185,7 @@ impl RuneView {
     }
 
     pub(crate) fn a11y_children(&self) -> *mut NSArray {
-        let Some(handler) = self.cloned_a11y_handler() else {
+        let Some(handler) = (!in_native_hit_test()).then(|| self.cloned_a11y_handler()).flatten() else {
             // SAFETY: Forwarding `accessibilityChildren` to `NSView`'s superclass implementation.
             return unsafe { msg_send_super![self, class!(NSView), accessibilityChildren] };
         };
@@ -232,9 +249,14 @@ impl RuneView {
             return unsafe { msg_send_super![self, class!(NSView), accessibilityHitTest: point] };
         };
         // Let AppKit hit-test visible native subviews first before consulting Rune's tree.
-        // SAFETY: Forwarding `accessibilityHitTest:` to `NSView`'s superclass.
-        let native_hit: *mut NSObject =
-            unsafe { msg_send_super![self, class!(NSView), accessibilityHitTest: point] };
+        // Hide Rune's own accessibility children while `super` walks `accessibilityChildren` so
+        // AppKit neither returns a covered Rune node ahead of an overlay nor lets a Rune node
+        // shadow an embedded native subview (e.g. `WKWebView`).
+        let native_hit: *mut NSObject = {
+            let _guard = enter_native_hit_test();
+            // SAFETY: Forwarding `accessibilityHitTest:` to `NSView`'s superclass.
+            unsafe { msg_send_super![self, class!(NSView), accessibilityHitTest: point] }
+        };
         if !native_hit.is_null() {
             // SAFETY: `self` is live and `native_hit` is a non-null Objective-C object.
             let self_or_anc = unsafe { is_self_or_ancestor(self, native_hit.cast::<AnyObject>()) };
