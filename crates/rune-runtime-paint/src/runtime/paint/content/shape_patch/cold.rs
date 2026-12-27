@@ -27,6 +27,16 @@ impl PaintFastState {
         if idle_rest { self.idle_stamp = None; }
         self.upload_prefix.invalidate();
         self.pending_shape_slot = None;
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        {
+            self.pending_live_text = None;
+            if idle_rest {
+                self.live_text_slots.clear();
+                crate::runtime::rest::shrink_map(&mut self.live_text_slots, 0);
+            } else {
+                self.live_text_slots.retain(|&id, _| tree.slot_of_id(id).is_some());
+            }
+        }
         self.shape_slots.retain(|&id, _| tree.slot_of_id(id).is_some());
         self.painted_revs.retain(|&id, _| tree.slot_of_id(id).is_some());
         self.staged_shape_spares.clear();
@@ -45,6 +55,8 @@ impl PaintFastState {
     pub(super) fn release_hidden_cold(&mut self) {
         self.idle_stamp = None; self.upload_prefix.invalidate(); self.pending_shape_slot = None;
         self.shape_slots = HashMap::default(); self.painted_revs = HashMap::default();
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        { self.pending_live_text = None; self.live_text_slots = HashMap::default(); }
         self.staged_shape_spares = HashMap::default(); self.splice_scratch = Vec::new();
         self.headless_pixels = Vec::new(); self.headless_shape_revs = Vec::new();
     }
@@ -62,6 +74,12 @@ impl PaintFastState {
             .saturating_add(self.staged_shape_spares.capacity().saturating_mul(std::mem::size_of::<(NodeId, std::rc::Rc<crate::Shape>)>() + 1))
             .saturating_add(spare_shapes)
             .saturating_add(self.splice_scratch.capacity().saturating_mul(std::mem::size_of::<Instance>()))
+            .saturating_add({
+                #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+                { self.live_text_slots.capacity().saturating_mul(std::mem::size_of::<(NodeId, super::super::live_text::LiveTextSlot)>() + 1) }
+                #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+                { 0 }
+            })
     }
 }
 

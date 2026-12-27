@@ -482,6 +482,8 @@ impl PaintNodeBoxInner for RuntimeCore {
             self.text.atlas.lcd_wanted = prev_lcd_wanted;
         }
         #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        if eff_smoothing.is_some() && let Some(fast) = self.paint.fast.get_mut() { fast.pending_live_text = None; }
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
         if let Some(ts) = text_start
             && eff_smoothing.is_none()
             && !recorded_plain_rect

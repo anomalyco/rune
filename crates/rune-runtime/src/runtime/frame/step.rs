@@ -590,11 +590,9 @@ impl RuntimeCore {
             && !self.needs_commit()
             && !self.commit.relayout
             && !self.text.async_fallbacks_ready();
-        self.frame.frame_direct_fill_candidate = frame_no_commit
+        let direct_live_base = frame_no_commit
             && !frame_had_input
             && live_mutated
-            && self.frame.last_latch_only_direct_fills
-            && !self.frame.last_latch_direct_fills.is_empty()
             && !self.live_pending()
             && !self.needs_commit()
             && !self.commit.relayout
@@ -602,6 +600,10 @@ impl RuntimeCore {
             && !self.frame.live_size_springs
             && self.frame.live_size_patches.is_empty()
             && self.frame.live_text_reflows.is_empty();
+        self.frame.frame_direct_fill_candidate = direct_live_base
+            && self.frame.last_latch_only_direct_fills && !self.frame.last_latch_direct_fills.is_empty();
+        self.frame.live.text_latch.candidate = direct_live_base
+            && self.frame.live.text_latch.only && !self.frame.live.text_latch.nodes.is_empty();
         self.frame.frame_quiet_track_live_candidate = base_no_commit
             && (live_animating || live_mutated)
             && self.frame.last_latch_only_quiet_tracks
@@ -625,6 +627,7 @@ impl RuntimeCore {
         let prev_non_text_fill = self.motion.non_text_fill_animating() || extra_anim;
         self.frame.frame_direct_fill_candidate = false;
         self.frame.last_latch_direct_fills.clear();
+        self.frame.live.text_latch.clear();
         self.frame.frame_quiet_track_live_candidate = false;
         self.frame.last_latch_only_quiet_tracks = false;
         self.frame.last_latch_quiet_tracks.clear();

@@ -6,6 +6,8 @@ use crate::runtime::paint::paint_ext::*;
 #[doc(hidden)] pub mod icon;
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub mod live_fill;
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+#[doc(hidden)] pub mod live_text;
 #[doc(hidden)] pub mod shader;
 #[doc(hidden)] pub mod shape;
 #[doc(hidden)] pub mod shape_patch;
@@ -145,7 +147,16 @@ impl PaintContentInner for RuntimeCore {
             Some(text_start)
         } else if self.tree.node(i).text().is_some() && self.tree.node(i).text_layout().is_some() {
             let (Some(tc), Some(lfx)) = (text_color, link_fx) else { return None };
-            text::paint_leaf_text_with(self, i, &b, group, tc, lfx, sel_ranges, mark_ranges, glyph_count)
+            #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+            let live_text_probe = self.tree.node(i).text()
+                .is_some_and(|t| t.cold.get().is_some_and(|c| c.live.is_some()))
+                .then(|| (lfx.is_empty(), self.text.atlas.missed()));
+            let ts = text::paint_leaf_text_with(self, i, &b, group, tc, lfx, sel_ranges, mark_ranges, glyph_count);
+            #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+            if let Some((lfx_empty, missed_before)) = live_text_probe {
+                live_text::maybe_record_pending_live_text(self, i, &b, group, ts, lfx_empty, missed_before, sel_ranges, mark_ranges);
+            }
+            ts
         } else {
             None
         }

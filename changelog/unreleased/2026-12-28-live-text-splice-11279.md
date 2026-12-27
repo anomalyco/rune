@@ -1,0 +1,1 @@
+- Fixed-box `El::live_text` (and non-reflowing `El::live_text_reflow`) updates on quiet frames now splice replacement glyph instances in place without running a full paint walk, falling back to a normal build on atlas eviction, reflow, or unsupported effects.

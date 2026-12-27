@@ -353,6 +353,20 @@ impl RuntimeCore {
             }
             return IdleBuildSkip::Rebuild;
         }
+        let live_text_only = !headless
+            && !headless_geom_only
+            && self.frame.live.text_latch.candidate
+            && !self.frame.live.text_latch.nodes.is_empty();
+        if live_text_only {
+            if !self.paint.has_custom_layer_draws()
+                && !self.text_epoch_behind()
+                && self.scene.changed().is_empty()
+                && self.idle_paint_eligible()
+            {
+                return self.try_skip_live_text_build(prev);
+            }
+            return IdleBuildSkip::Rebuild;
+        }
         if !self.scene.changed().is_empty() || !self.idle_paint_eligible() {
             if headless {
                 return IdleBuildSkip::Rebuild;
@@ -526,6 +540,33 @@ impl RuntimeCore {
             &self.tree,
             &self.paint,
         );
+        let next_stamp = self.compute_idle_paint_stamp_with_scroll_mix(Some(cur.scroll_mix));
+        hooks::paint::set_idle_stamp(&mut self.paint, Some(next_stamp));
+        IdleBuildSkip::Skipped { animating: false }
+    }
+
+    /// Splices fixed-box `El::live_text` (and non-reflowing `El::live_text_reflow`) glyph
+    /// instances in place when no other paint input, image, versioned shape, or scene node changed.
+    fn try_skip_live_text_build(&mut self, prev: IdlePaintStamp) -> IdleBuildSkip {
+        let mode = self.paint.passive_shape_mode;
+        if !self.images.all_shown_current()
+            || !matches!(mode, crate::el::PassiveShapeMode::Hold | crate::el::PassiveShapeMode::Live)
+            || hooks::paint::has_dirty_shape_for_mode(self)
+            || (mode == crate::el::PassiveShapeMode::Hold && hooks::paint::has_dirty_passive_shape(self))
+            || !self.idle_stamp_scalars_match_ignoring_live_text(prev)
+        {
+            return IdleBuildSkip::Rebuild;
+        }
+        let cur = self.compute_idle_paint_stamp();
+        if !cur.matches_ignoring_live_text(prev) || !hooks::paint::try_splice_live_texts(self) {
+            return IdleBuildSkip::Rebuild;
+        }
+        if let Some((_, blink_due)) = self.edit.caret_blink.due() && blink_due > self.clock {
+            self.wake_for_caret_blink(blink_due);
+        }
+        if let Some(after) = self.text.mask_cache_frame(false) { self.schedule_wakes([after]); }
+        self.motion.set_anim_sources(0);
+        self.motion.record_rewind_unchanged_tree(self.clock, self.viewport, &self.tree, &self.paint);
         let next_stamp = self.compute_idle_paint_stamp_with_scroll_mix(Some(cur.scroll_mix));
         hooks::paint::set_idle_stamp(&mut self.paint, Some(next_stamp));
         IdleBuildSkip::Skipped { animating: false }

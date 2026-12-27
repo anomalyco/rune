@@ -649,6 +649,8 @@ pub mod runtime {
             pub use rune_runtime_paint::runtime::paint::shape::*;
             #[path = "paint/shape_active_splice_isolation_tests.rs"]
             mod active_splice_isolation_tests;
+            #[path = "paint/live_text_splice_tests.rs"]
+            mod live_text_splice_tests;
             #[path = "paint/shape_active_splice_tests.rs"]
             mod active_splice_tests;
             #[path = "paint/shape/diagram_tests.rs"]

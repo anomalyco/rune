@@ -748,8 +748,8 @@ fn live_range_value_skips_idle_paint_while_delivering_a11y_updates() {
     }
 
     // 4. Simultaneous live_range_value + live_text change still repaints and delivers both.
+    let before_text = bytemuck::cast_slice::<Instance, u8>(&rt.core().instances).to_vec();
     let paints_before_text = rt.core().paint_count();
-    let build_before_text = rt.core().tree.build_gen;
     let skips_before_text = rt.core().idle_skip_counts().0;
     rt.state.progress.set(0.875);
     rt.state.caption.set("87.5%");
@@ -757,7 +757,10 @@ fn live_range_value_skips_idle_paint_while_delivering_a11y_updates() {
     assert_eq!(rt.stats.commits, commits0);
     assert_eq!(rt.core().idle_skip_counts().0, skips_before_text);
     assert!(rt.core().paint_count() > paints_before_text);
-    assert!(rt.core().tree.build_gen > build_before_text);
+    assert_ne!(
+        bytemuck::cast_slice::<Instance, u8>(&rt.core().instances),
+        before_text.as_slice(),
+    );
     assert_eq!(
         rt.core().frame.live_paint_text_gen,
         paint_text_gen0.wrapping_add(1),
