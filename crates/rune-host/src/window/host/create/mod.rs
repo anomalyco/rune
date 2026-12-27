@@ -189,7 +189,7 @@ impl Host {
             let until = crate::time::now() + win::READY_FALLBACK;
             if open_as.full_screens() { cloak.hold_fullscreen(&window, until, focus); } else if self.recreating_for_transparency { cloak.hold_without_transitions(&window, until, focus); } else { cloak.hold(&window, until, focus); }
             window.set_visible(true);
-            chrome::open_as(&window, open_as);
+            chrome::open_as_on(&window, open_as, self.reopen.full_screen_display.as_ref().and_then(|t| crate::overlay::monitor_at(event_loop, t, None)));
             if open_as != crate::windows::OpenAs::Normal {
                 crate::platform::win32::apply_window_styles(&window, &self.windows_window);
             } else {
@@ -275,7 +275,7 @@ impl Host {
                 window.set_maximized(true);
             }
             if open_as.full_screens() {
-                window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+                window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(self.reopen.full_screen_display.as_ref().and_then(|t| crate::overlay::monitor_at(event_loop, t, None)))));
             }
             if visible {
                 crate::platform::macos::order_front(&window, focus);
@@ -378,7 +378,7 @@ impl Host {
                     window.set_maximized(true);
                 }
                 if open_as.full_screens() {
-                    window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+                    window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(self.reopen.full_screen_display.as_ref().and_then(|t| crate::overlay::monitor_at(event_loop, t, None)))));
                 }
                 if open_as.maximizes() && !maximize_first {
                     window.set_maximized(true);

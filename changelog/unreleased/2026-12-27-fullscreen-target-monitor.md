@@ -1,0 +1,1 @@
+- Windows: add `App::full_screen_on`, `WindowSpec::full_screen_on`, `WindowHandle::set_full_screen`, and `WindowHandle::set_full_screen_on` taking `DisplayTarget`, and honor the target monitor when creating Wayland fullscreen windows and fullscreen Wayland toplevel overlays (#11500).

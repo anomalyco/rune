@@ -44,6 +44,7 @@ use crate::windows::{OpenAs, WindowOptions, WindowPlacement};
     _marker: std::marker::PhantomData<fn(&mut S)>,
     #[doc(hidden)] pub logical_position: Option<(f64, f64)>,
     #[doc(hidden)] pub initial_placement: Option<WindowPlacement>,
+    #[doc(hidden)] pub full_screen_display: Option<crate::DisplayTarget>,
     #[doc(hidden)] pub centered: bool,
 }
 
@@ -56,6 +57,7 @@ impl<S> Default for AppPlacement<S> {
             _marker: std::marker::PhantomData,
             logical_position: None,
             initial_placement: None,
+            full_screen_display: None,
             centered: false,
         }
     }

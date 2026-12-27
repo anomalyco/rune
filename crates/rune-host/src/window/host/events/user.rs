@@ -93,6 +93,7 @@ impl Host {
                     }
                     WakeEvent::Zoom(_) => self.zoom(),
                     WakeEvent::Place(_, place) => self.place(event_loop, *place),
+                    WakeEvent::FullScreen(_, target) => self.set_full_screen_target(event_loop, target),
                     WakeEvent::Level(_, on) => self.set_always_on_top(event_loop, on),
                     WakeEvent::ExcludeFromCapture(_, exclude) => {
                         self.set_exclude_from_capture(exclude)
@@ -254,6 +255,9 @@ impl Host {
             }
             WakeEvent::Place(_, place) => {
                 self.place(event_loop, *place);
+            }
+            WakeEvent::FullScreen(_, target) => {
+                self.set_full_screen_target(event_loop, target);
             }
             WakeEvent::Level(_, on) => self.set_always_on_top(event_loop, on),
             WakeEvent::ExcludeFromCapture(_, exclude) => self.set_exclude_from_capture(exclude),

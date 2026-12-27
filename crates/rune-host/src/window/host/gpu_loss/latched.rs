@@ -149,6 +149,7 @@ impl Host {
         | WakeEvent::OuterFrame(_, _, _)
         | WakeEvent::Zoom(_)
         | WakeEvent::Place(_, _)
+        | WakeEvent::FullScreen(_, _)
         | WakeEvent::Level(_, _)
         | WakeEvent::ExcludeFromCapture(_, _)
         | WakeEvent::ClickThrough(_, _)

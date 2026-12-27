@@ -26,7 +26,7 @@ use crate::event_loop::{
     ActiveEventLoop, ApplicationHandler, ControlFlow, EventLoopClosed, EventLoopError,
     EventLoopProxy, OsError, OwnedDisplayHandle,
 };
-use crate::monitor::MonitorHandle;
+use crate::monitor::{MonitorHandle, MonitorNativeId};
 use crate::platform::startup_notify;
 use crate::unix::QueuedEvent;
 use crate::unix::poll_loop::{TimerId, WakePipe, poll_fds};
@@ -188,8 +188,17 @@ impl ActiveLoopBackend for WaylandActiveLoop {
         if attrs.maximized {
             xdg_toplevel.set_maximized();
         }
-        if let Some(Fullscreen::Borderless(_)) | Some(Fullscreen::Exclusive(_)) = attrs.fullscreen {
-            xdg_toplevel.set_fullscreen(None);
+        match attrs.fullscreen {
+            Some(Fullscreen::Borderless(monitor)) => {
+                let output = monitor.and_then(|m| {
+                    let MonitorNativeId::Wayland(id) = *m.native_id_info() else { return None };
+                    state.monitors.lock().unwrap_or_else(|e| e.into_inner())
+                        .iter().find(|o| o.global_name == id).map(|o| o.wl_output.clone())
+                });
+                xdg_toplevel.set_fullscreen(output.as_ref());
+            }
+            Some(Fullscreen::Exclusive(_)) => xdg_toplevel.set_fullscreen(None),
+            None => {}
         }
 
         let mut win_state = WaylandWindowState {

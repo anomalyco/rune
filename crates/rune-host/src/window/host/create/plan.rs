@@ -147,6 +147,12 @@ impl Host {
         #[cfg(any(target_os = "windows", target_os = "macos", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
         let open_as = plan.open_as;
         attrs = apply_create_plan(attrs, plan, cfg!(target_os = "windows") || defer_show || x11_defer_show);
+        if attrs.fullscreen.is_some()
+            && let Some(target) = self.reopen.full_screen_display.as_ref()
+        {
+            let monitor = crate::overlay::monitor_at(event_loop, target, None);
+            attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(monitor)));
+        }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             attrs = crate::windows::apply_unix_app_id(attrs, self.app_id.as_deref(), crate::app::app_id());
