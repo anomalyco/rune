@@ -427,6 +427,65 @@ impl Renderer {
         );
     }
 
+    /// Renders an isolated [`SubtreeCapture`](super::SubtreeCapture) (including its own native
+    /// surfaces, if any) into a fresh readback buffer, lazily registering the `rune-media-surface`
+    /// backend hooks when `capture.surfaces` is non-empty.
+    #[inline]
+    pub(crate) fn render_subtree_paint_to_readback(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        images: &mut rune_image::pixels::ImageAtlas,
+        atlas: &mut dyn rune_paint::atlas::GlyphAtlas,
+        capture: &super::SubtreeCapture,
+        target_format: rune_gpu::TextureFormat,
+    ) -> rune_staging::Readback {
+        #[cfg(feature = "native-surface")]
+        {
+            if !capture.surfaces.is_empty() {
+                surface_backend::ensure_surface_backend_hooks();
+            }
+            self.core.render_subtree_to_readback_with_surfaces(
+                device, queue, images, atlas, &capture.paint, &capture.surfaces, target_format,
+            )
+        }
+        #[cfg(not(feature = "native-surface"))]
+        {
+            self.core.render_subtree_to_readback(
+                device, queue, images, atlas, &capture.paint, target_format,
+            )
+        }
+    }
+
+    /// Synchronously renders an isolated [`SubtreeCapture`](super::SubtreeCapture) (including its
+    /// own native surfaces, if any) into straight-alpha sRGB [`Pixels`](crate::Pixels).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn capture_subtree_paint_pixels(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        images: &mut rune_image::pixels::ImageAtlas,
+        atlas: &mut dyn rune_paint::atlas::GlyphAtlas,
+        capture: &super::SubtreeCapture,
+    ) -> Result<crate::Pixels, String> {
+        #[cfg(feature = "native-surface")]
+        {
+            if !capture.surfaces.is_empty() {
+                surface_backend::ensure_surface_backend_hooks();
+            }
+            self.core.capture_prepared_subtree_pixels_with_surfaces(
+                device, queue, images, atlas, &capture.paint, &capture.surfaces,
+            )
+        }
+        #[cfg(not(feature = "native-surface"))]
+        {
+            self.core.capture_prepared_subtree_pixels(
+                device, queue, images, atlas, &capture.paint,
+            )
+        }
+    }
+
     /// Makes, times and drops every built-in pass Rune ships, in milliseconds each.
     #[cfg(feature = "native-surface")]
     #[doc(hidden)]

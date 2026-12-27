@@ -249,8 +249,15 @@ impl<S> ScaledPaint<S> {
     }
 }
 
+mod subtree;
+
 #[doc(hidden)]
 pub use rune_paint::SubtreeCapture;
+#[doc(hidden)]
+pub use subtree::SubtreePaint;
+
+type PrepareSurfaces<'a> =
+    Option<&'a mut dyn FnMut(&mut Renderer, &rune_gpu::Device, &rune_gpu::Queue)>;
 
 #[derive(Clone, Copy)]
 struct PaintSlices<'a> {
@@ -273,6 +280,13 @@ macro_rules! paint_slices {
             effect_backdrops: &$src.effect_backdrops, backdrop_pad: $pad,
         }
     };
+}
+
+impl<'a> PaintSlices<'a> {
+    #[inline]
+    fn from_subtree<S>(capture: &'a SubtreeCapture<S>) -> Self {
+        paint_slices!(capture, true, [0; 4])
+    }
 }
 
 struct PaintDrawsMut<'a> {
@@ -661,15 +675,17 @@ impl Renderer {
         images: &mut ImageAtlas, atlas: &mut dyn GlyphAtlas,
         capture: &SubtreeCapture<S>, target_format: rune_gpu::TextureFormat,
     ) -> rune_staging::Readback {
-        let slices = paint_slices!(capture, true, [0; 4]);
-        self.render_subtree_to_readback_inner(device, queue, images, atlas, &slices, target_format)
+        let slices = PaintSlices::from_subtree(capture);
+        self.render_subtree_to_readback_inner(device, queue, images, atlas, &slices, target_format, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn render_subtree_to_readback_inner(
         &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
         images: &mut ImageAtlas, atlas: &mut dyn GlyphAtlas,
         slices: &PaintSlices<'_>, target_format: rune_gpu::TextureFormat,
+        prepare_surfaces: PrepareSurfaces<'_>,
     ) -> rune_staging::Readback {
         let max_dim = self.max_texture_dim().max(1);
         let (w, h) = (slices.size.0.clamp(1, max_dim), slices.size.1.clamp(1, max_dim));
@@ -695,6 +711,10 @@ impl Renderer {
         self.apply_paint_slices(slices);
         self.forget_instances();
         self.upload_images(device, queue, images);
+        #[cfg(feature = "media")]
+        let saved_surfaces = self.enter_subtree_surfaces(device, queue, prepare_surfaces);
+        #[cfg(not(feature = "media"))]
+        let _ = prepare_surfaces;
         let byte_source = is_srgb_byte_source(slices.srgb_blend, target_format);
         self.prepare_inner_impl(
             device, queue, atlas, slices.instances, (w, h),
@@ -710,6 +730,8 @@ impl Renderer {
         readback.copy_from(&mut encoder, &texture);
         self.submit(queue, encoder);
         self.set_srgb_blend(prev.srgb_blend);
+        #[cfg(feature = "media")]
+        self.leave_subtree_surfaces(saved_surfaces);
         self.restore_layer_state(prev);
         self.layers.sync_element_shaders = prev_sync;
         self.forget_instances();
@@ -725,8 +747,8 @@ impl Renderer {
         &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
         images: &mut ImageAtlas, atlas: &mut dyn GlyphAtlas, capture: &SubtreeCapture<S>,
     ) -> Result<Pixels, String> {
-        let slices = paint_slices!(capture, true, [0; 4]);
-        self.capture_prepared_subtree_pixels_inner(device, queue, images, atlas, &slices)
+        let slices = PaintSlices::from_subtree(capture);
+        self.capture_prepared_subtree_pixels_inner(device, queue, images, atlas, &slices, None)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -734,6 +756,7 @@ impl Renderer {
     fn capture_prepared_subtree_pixels_inner(
         &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue,
         images: &mut ImageAtlas, atlas: &mut dyn GlyphAtlas, slices: &PaintSlices<'_>,
+        prepare_surfaces: PrepareSurfaces<'_>,
     ) -> Result<Pixels, String> {
         let (w, h) = slices.size;
         if w == 0 || h == 0 { return Err("subtree capture has zero size".into()); }
@@ -744,7 +767,7 @@ impl Renderer {
         let target_format = self.subtree_target_format(slices.srgb_blend);
         let bgra = matches!(target_format, rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Bgra8UnormSrgb);
         let srgb_target = target_format.is_srgb();
-        let readback = self.render_subtree_to_readback_inner(device, queue, images, atlas, slices, target_format);
+        let readback = self.render_subtree_to_readback_inner(device, queue, images, atlas, slices, target_format, prepare_surfaces);
         let Some(mut rgba) = readback.try_read(device) else {
             return Err("GPU readback failed or device was lost".into());
         };

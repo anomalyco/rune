@@ -476,26 +476,30 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
         let guard = SubtreeCaptureGuard::enter(self, walk_order);
         let walk_res = guard.core.run_isolated_paint_walk(walk_order, IsolatedScaleMode::LiveNative, scope, true);
         let mut instances = std::mem::take(&mut guard.core.instances);
-        let has_surfaces = !guard.core.surfaces.is_empty();
+        let mut surfaces = std::mem::take(&mut guard.core.surfaces);
+        let has_surfaces = !surfaces.is_empty();
         drop(guard);
 
         let mut out = walk_res?;
-        out.translate_to_origin(&mut instances, &mut []);
+        out.translate_to_origin(&mut instances, &mut surfaces);
 
         Ok(SubtreeCapture {
-            instances,
-            size: out.size,
-            srgb_blend: self.paint.srgb_blend(),
-            fade_stops: self.fade_stops(),
-            font_smoothing: self.text.font_smoothing(),
-            has_surfaces,
-            element_shaders: out.element_shaders,
-            layer_masks: out.layer_masks,
-            layer_motion_blurs: out.layer_motion_blurs,
-            layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
-            layer_drop_shadows: out.layer_drop_shadows,
-            backdrop_filters: out.backdrop_filters,
-            effect_backdrops: out.effect_backdrops,
+            paint: rune_paint::SubtreeCapture {
+                instances,
+                size: out.size,
+                srgb_blend: self.paint.srgb_blend(),
+                fade_stops: self.fade_stops(),
+                font_smoothing: self.text.font_smoothing(),
+                has_surfaces,
+                element_shaders: out.element_shaders,
+                layer_masks: out.layer_masks,
+                layer_motion_blurs: out.layer_motion_blurs,
+                layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
+                layer_drop_shadows: out.layer_drop_shadows,
+                backdrop_filters: out.backdrop_filters,
+                effect_backdrops: out.effect_backdrops,
+            },
+            surfaces,
         })
     }
 
@@ -529,16 +533,16 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
             max_bytes: options.max_bytes.min(MAX_CAPTURE_BYTES),
         });
         let walk_order = WalkOrder::Subtree(&order);
-        let (walk_res, mut instances, has_surfaces, font_smoothing) = match scale_override {
+        let (walk_res, mut instances, mut surfaces, font_smoothing) = match scale_override {
             None => {
                 let scope = WalkScope::Subtree { key, root_idx, root_pinh, root_pmod, root_pcold, crop };
                 let guard = SubtreeCaptureGuard::enter(self, walk_order);
                 let walk_res = guard.core.run_isolated_paint_walk(walk_order, IsolatedScaleMode::LiveNative, scope, true);
                 let instances = std::mem::take(&mut guard.core.instances);
-                let has_surfaces = !guard.core.surfaces.is_empty();
+                let surfaces = std::mem::take(&mut guard.core.surfaces);
                 let font_smoothing = guard.core.text.font_smoothing();
                 drop(guard);
-                (walk_res, instances, has_surfaces, font_smoothing)
+                (walk_res, instances, surfaces, font_smoothing)
             }
             Some((target_scale, ratio)) => {
                 root_pmod.scale *= ratio;
@@ -556,30 +560,34 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
                 let font_smoothing = guard.core.text.font_smoothing();
                 let walk_res = guard.core.run_isolated_paint_walk(walk_order, mode, scope, write_drawn);
                 let instances = std::mem::take(&mut guard.core.instances);
-                let has_surfaces = !guard.core.surfaces.is_empty();
+                let surfaces = std::mem::take(&mut guard.core.surfaces);
                 drop(guard);
                 if !instances.is_empty() {
                     self.paint.isolated_instance_cap = instances.len();
                 }
-                (walk_res, instances, has_surfaces, font_smoothing)
+                (walk_res, instances, surfaces, font_smoothing)
             }
         };
+        let has_surfaces = !surfaces.is_empty();
         let mut out = walk_res?;
-        out.translate_to_origin(&mut instances, &mut []);
+        out.translate_to_origin(&mut instances, &mut surfaces);
         Ok(SubtreeCapture {
-            instances,
-            size: out.size,
-            srgb_blend: self.paint.srgb_blend(),
-            fade_stops: self.fade_stops(),
-            font_smoothing,
-            has_surfaces,
-            element_shaders: out.element_shaders,
-            layer_masks: out.layer_masks,
-            layer_motion_blurs: out.layer_motion_blurs,
-            layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
-            layer_drop_shadows: out.layer_drop_shadows,
-            backdrop_filters: out.backdrop_filters,
-            effect_backdrops: out.effect_backdrops,
+            paint: rune_paint::SubtreeCapture {
+                instances,
+                size: out.size,
+                srgb_blend: self.paint.srgb_blend(),
+                fade_stops: self.fade_stops(),
+                font_smoothing,
+                has_surfaces,
+                element_shaders: out.element_shaders,
+                layer_masks: out.layer_masks,
+                layer_motion_blurs: out.layer_motion_blurs,
+                layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
+                layer_drop_shadows: out.layer_drop_shadows,
+                backdrop_filters: out.backdrop_filters,
+                effect_backdrops: out.effect_backdrops,
+            },
+            surfaces,
         })
     }
 }

@@ -221,7 +221,7 @@ pub mod render {
     pub use rune_core::{Blend, BlendMode};
     pub use rune_render_core::*;
 
-    pub type SubtreeCapture = rune_render_core::SubtreeCapture<crate::text::FontSmoothing>;
+    pub type SubtreeCapture = rune_render_core::SubtreePaint<crate::text::FontSmoothing, PaintSurfaceDraw>;
 
     #[cfg(feature = "media")]
     pub type PaintSurfaceDraw = crate::native_surface::SurfaceDraw;

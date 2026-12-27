@@ -187,7 +187,7 @@ impl super::Renderer {
     ) -> Result<crate::Pixels, String> {
         crate::el::used::mark_subtree_capture();
         let capture = core.prepare_subtree_capture_bounded(key, self.max_texture_dim())?;
-        self.capture_prepared_subtree_pixels(
+        self.capture_subtree_paint_pixels(
             device,
             queue,
             &mut core.images,
