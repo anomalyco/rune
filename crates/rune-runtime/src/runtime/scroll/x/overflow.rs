@@ -232,9 +232,11 @@ impl RuntimeCore {
         highlight: Option<&str>,
         instant: bool,
         exact_virtual: Option<(&str, &str)>,
+        focus_ring: bool,
     ) {
         for pass in 0..4 {
             let mut estimated = false;
+            let mut target_idx = None;
             let geometry = exact_virtual
                 .map_or_else(
                     || self.resolve_reveal_target(scope, key, highlight),
@@ -242,6 +244,7 @@ impl RuntimeCore {
                 )
                 .map(|(i, [x0, _, x1, _], _)| (i, x0, (x1 - x0).max(0.0)))
                 .and_then(|(i, target_x, target_w)| {
+                    target_idx = Some(i);
                     let v = std::iter::successors(self.tree.node(i).parent(), |&p| {
                         self.tree.node(p).parent()
                     })
@@ -300,7 +303,12 @@ impl RuntimeCore {
                 return;
             }
             let (margin, id) = (
-                scroll_edge::reveal_margins_x(self.tree.node(v)),
+                self.apply_focus_ring_margin(
+                    scroll_edge::reveal_margins_x(self.tree.node(v)),
+                    target_idx,
+                    v,
+                    focus_ring,
+                ),
                 self.tree.node(v).id,
             );
             let max = super::super::snap::clamp_max(self.scroll_overflow_x(v));

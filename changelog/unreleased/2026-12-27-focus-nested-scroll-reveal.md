@@ -1,0 +1,1 @@
+- Focus and scroll: keyboard focus navigation (Tab, arrow keys, F6, and `Tx::focus_next_in` / `Tx::focus_previous_in`) now scrolls every enclosing ancestor scroll viewport to reveal the focused control, leaving at least the larger of `scroll_margin` and any active explicit focus ring's outward reach (`width + offset`, including ancestor `focus_within_ring`).

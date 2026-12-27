@@ -228,7 +228,7 @@ impl RuntimeCore {
                 }
             }
         }
-        self.reveal_row_x(app, scope, key, highlight, instant || glide, exact_virtual);
+        self.reveal_row_x(app, scope, key, highlight, instant || glide, exact_virtual, r.focus_ring);
         if r.all_ancestors { self.reveal_ancestor_viewports(app, r, instant || glide, released, exact_virtual); }
     }
 
@@ -475,7 +475,7 @@ impl RuntimeCore {
             }
             if self.scroll.requests.glide_reveal_is_idle() {
                 if !g.estimated {
-                    self.reveal_row_x(app, reveal.scope.as_deref(), &reveal.key, reveal.highlight.as_deref(), true, None);
+                    self.reveal_row_x(app, reveal.scope.as_deref(), &reveal.key, reveal.highlight.as_deref(), true, None, reveal.focus_ring);
                 }
                 if g.stick && !self.viewport_growing(g.s_idx) {
                     let mut pinned_now = false;
@@ -554,10 +554,10 @@ impl RuntimeCore {
         let (path, top, height, viewport, laid_top, laid_h, laid_end) = geometry?;
         // Stuck headers cover the viewport's top: land the row below them.
         let cover = self.stuck_cover_for(&path, scope, key, highlight)?;
-        let margin = self.node(&path).map_or((0.0, 0.0), scroll_edge::reveal_margins_y);
         let &id = self.tree.path_ids.get(path.as_str())?;
         let s_idx = self.tree.slot_of_id(id)?;
         if self.tree.node(s_idx).hidden() { return None; }
+        let margin = self.node(&path).map_or((0.0, 0.0), |n| self.apply_focus_ring_margin(scroll_edge::reveal_margins_y(n), target_node.map(|(i, ..)| i), s_idx, r.focus_ring));
         // Intersect the scroll viewport's vertical span with `visual_viewport_y` / `keyboard_inset`
         // so soft keyboards and shifted visual viewports do not obscure revealed targets.
         let [_, sy] = crate::runtime::motion::tracks::scrolling::scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, s_idx);
