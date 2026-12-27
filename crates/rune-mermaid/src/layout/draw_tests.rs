@@ -623,3 +623,152 @@ fn crossings_index_matches_linear_across_sizes_and_edge_cases() {
         }
     }
 }
+
+#[test]
+fn subgraph_direction_lays_out_members_in_its_own_direction() {
+    let paint = paint_at(false, 1200.0);
+    let src = "flowchart TD\n\
+      U[Client] --> API\n\
+      subgraph API[Service]\n\
+        direction LR\n\
+        A[Gateway] --> B[Router]\n\
+        B --> C[Users]\n\
+        B --> D[Orders]\n\
+        B --> E[Billing]\n\
+      end\n\
+      API --> DB[(Database)]";
+    assert!(crate::skipped(src).is_empty(), "inner direction is not reported as skipped");
+    let c = canvas(src, &paint);
+    let (u, a, b, users, orders, billing, db) = (
+        label(&c, "Client"),
+        label(&c, "Gateway"),
+        label(&c, "Router"),
+        label(&c, "Users"),
+        label(&c, "Orders"),
+        label(&c, "Billing"),
+        label(&c, "Database"),
+    );
+    // Outer chart stays top-down.
+    assert!(u.at[1] < a.at[1] && u.at[1] < b.at[1], "Client above Service");
+    assert!(db.at[1] > users.at[1] && db.at[1] > orders.at[1] && db.at[1] > billing.at[1], "Database below Service");
+    // Service runs left-to-right.
+    assert!(a.at[0] < b.at[0], "Gateway left of Router: {a:?} vs {b:?}");
+    for leaf in [users, orders, billing] {
+        assert!(b.at[0] < leaf.at[0], "Router left of {}: {b:?} vs {leaf:?}", leaf.text);
+    }
+    let mut ys = [users.at[1], orders.at[1], billing.at[1]];
+    ys.sort_by(f32::total_cmp);
+    assert!(ys[1] - ys[0] > 10.0 && ys[2] - ys[1] > 10.0, "leaves stack vertically: {ys:?}");
+
+    // RL and BT inside TD, plus TB inside LR.
+    let rl = canvas("flowchart TD\n  subgraph S\n    direction RL\n    A[First] --> B[Second]\n  end", &paint);
+    assert!(label(&rl, "First").at[0] > label(&rl, "Second").at[0], "RL puts First right of Second");
+
+    let bt = canvas("flowchart TD\n  subgraph S\n    direction BT\n    A[First] --> B[Second]\n  end", &paint);
+    assert!(label(&bt, "First").at[1] > label(&bt, "Second").at[1], "BT puts First below Second");
+
+    let tb = canvas("flowchart LR\n  subgraph S\n    direction TB\n    A[First] --> B[Second]\n  end", &paint);
+    assert!(label(&tb, "First").at[1] < label(&tb, "Second").at[1], "TB puts First above Second");
+}
+
+#[test]
+fn nested_subgraph_directions_apply_independently() {
+    let paint = paint_at(false, 1200.0);
+    let src = "flowchart TD\n\
+      Top[Top] --> Outer\n\
+      subgraph Outer\n\
+        direction LR\n\
+        P[Left] --> Inner\n\
+        subgraph Inner\n\
+          direction TD\n\
+          X[Upper] --> Y[Lower]\n\
+        end\n\
+        Inner --> Q[Right]\n\
+      end\n\
+      Outer --> Bot[Bottom]";
+    let c = canvas(src, &paint);
+    let (top, p, x, y, q, bot) = (
+        label(&c, "Top"),
+        label(&c, "Left"),
+        label(&c, "Upper"),
+        label(&c, "Lower"),
+        label(&c, "Right"),
+        label(&c, "Bottom"),
+    );
+    assert!(top.at[1] < x.at[1] && y.at[1] < bot.at[1], "root stays TD");
+    assert!(p.at[0] < x.at[0] && x.at[0] < q.at[0], "Outer runs LR");
+    assert!(x.at[1] < y.at[1], "Inner runs TD");
+
+    // A non-isolated outer subgraph linked from outside still wraps an isolated inner subgraph.
+    let wrapped = "flowchart TD\n\
+      U[Caller] --> Outer\n\
+      subgraph Outer\n\
+        subgraph Inner\n\
+          direction LR\n\
+          X[One] --> Y[Two]\n\
+        end\n\
+      end";
+    let wc = canvas(wrapped, &paint);
+    assert!(label(&wc, "Caller").at[1] < label(&wc, "One").at[1]);
+    assert!(label(&wc, "One").at[0] < label(&wc, "Two").at[0]);
+}
+
+#[test]
+fn subgraph_direction_is_ignored_when_a_member_links_outside() {
+    let paint = paint_at(false, 1200.0);
+    let with_dir = "flowchart TD\n\
+      U[Client] --> A\n\
+      subgraph API[Service]\n\
+        direction LR\n\
+        A[Gateway] --> B[Router]\n\
+      end";
+    let without_dir = "flowchart TD\n\
+      U[Client] --> A\n\
+      subgraph API[Service]\n\
+        A[Gateway] --> B[Router]\n\
+      end";
+    let (a, b) = (canvas(with_dir, &paint), canvas(without_dir, &paint));
+    assert_eq!(a.ops, b.ops, "leaking subgraph ignores its own direction");
+    assert_eq!(a.labels, b.labels);
+
+    // A leaking outer subgraph falls back while its self-contained inner subgraph keeps its own direction.
+    let partial = "flowchart TD\n\
+      U[Client] --> M[Entry]\n\
+      subgraph Outer\n\
+        direction LR\n\
+        M --> N[Exit]\n\
+        subgraph Inner\n\
+          direction LR\n\
+          X[One] --> Y[Two]\n\
+        end\n\
+      end";
+    let pc = canvas(partial, &paint);
+    assert!(label(&pc, "Entry").at[1] < label(&pc, "Exit").at[1], "Outer falls back to TD");
+    assert!(label(&pc, "One").at[0] < label(&pc, "Two").at[0], "Inner stays LR");
+
+    // A direction matching the enclosing graph also draws identically to omitting it.
+    let same = canvas("flowchart TD\n  subgraph S\n    direction TD\n    A --> B\n  end", &paint);
+    let plain = canvas("flowchart TD\n  subgraph S\n    A --> B\n  end", &paint);
+    assert_eq!(same.ops, plain.ops);
+    assert_eq!(same.labels, plain.labels);
+}
+
+#[test]
+fn subgraph_direction_preserves_piece_keys_and_hover() {
+    let paint = paint_at(false, 1200.0);
+    let src = "flowchart TD\n\
+      U[Client] --> API\n\
+      subgraph API[Service]\n\
+        direction LR\n\
+        A[Gateway] -->|ok| B[Router]\n\
+        A --> A\n\
+      end\n\
+      API --> DB[(Database)]";
+    let s = crate::scene(src, &paint, Some((crate::Hover::Edges, paint.text))).expect("scene");
+    let keys: Vec<&str> = s.pieces.iter().map(|p| p.key.as_str()).collect();
+    for want in ["n:U", "n:A", "n:B", "n:DB", "g:API", "e:A>B"] {
+        assert!(keys.contains(&want), "missing piece {want} in {keys:?}");
+    }
+    assert!(keys.iter().all(|k| !k.contains('\x01')), "no proxy key leaks: {keys:?}");
+    assert!(!s.hovers.is_empty(), "hover spots stay populated");
+}

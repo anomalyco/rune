@@ -295,7 +295,7 @@ pub(crate) fn draw(d: &C4, paint: &DiagramStyle, hover: Option<(Hover, Color)>) 
             DrawNode::Card(Box::new(CardNode { shape, lines, size: [w.max(150.0), h.max(64.0)], cluster: e.boundary, colors: [f, border, ink(f)], person }))
         })
         .collect();
-    let clusters: Vec<ClusterSpec> = d.boundaries.iter().map(|b| ClusterSpec { title: b.title.clone(), parent: b.parent }).collect();
+    let clusters: Vec<ClusterSpec> = d.boundaries.iter().map(|b| ClusterSpec { title: b.title.clone(), parent: b.parent, dir: None }).collect();
     draw_layered(Dir::Down, &nodes, &d.edges, &clusters, &SPACING, paint, hover)
 }
 

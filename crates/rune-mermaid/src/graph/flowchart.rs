@@ -64,6 +64,7 @@ pub(crate) struct Subgraph {
     pub id: Option<String>,
     pub title: String,
     pub parent: Option<usize>,
+    pub dir: Option<Dir>,
 }
 
 #[derive(Debug)]
@@ -310,7 +311,7 @@ impl<'a> Parser<'a> {
                     self.limit = Some(ParseFail::DepthLimit(MAX_DEPTH));
                     return None;
                 }
-                self.f.subgraphs.push(Subgraph { id: sg_id, title, parent: self.stack.last().copied() });
+                self.f.subgraphs.push(Subgraph { id: sg_id, title, parent: self.stack.last().copied(), dir: None });
                 self.stack.push(self.f.subgraphs.len() - 1);
             }
             "end" if s == "end" => {
@@ -323,7 +324,13 @@ impl<'a> Parser<'a> {
             }
             "direction" => {
                 let rest = s["direction".len()..].trim();
-                if self.stack.is_empty() && self.f.edges.is_empty()
+                if let Some(&sg) = self.stack.last() {
+                    if !rest.is_empty()
+                        && let Some(d) = Dir::parse(rest)
+                    {
+                        self.f.subgraphs[sg].dir = Some(d);
+                    }
+                } else if self.f.edges.is_empty()
                     && let Some(d) = Dir::parse(rest)
                 {
                     self.f.dir = d;
@@ -496,7 +503,7 @@ pub(crate) fn draw_canvas(f: &Flowchart, paint: &DiagramStyle, hover: Option<(Ho
             DrawNode::Shape { shape: n.shape, size, label, cluster: n.cluster, style: n.style }
         })
         .collect();
-    let clusters: Vec<ClusterSpec> = f.subgraphs.iter().map(|s| ClusterSpec { title: s.title.clone(), parent: s.parent }).collect();
+    let clusters: Vec<ClusterSpec> = f.subgraphs.iter().map(|s| ClusterSpec { title: s.title.clone(), parent: s.parent, dir: s.dir }).collect();
     let names = names(f);
     let spacing = Spacing { node: geom.node_spacing, rank: geom.rank_spacing, cluster: CLUSTER_SPACING };
     let mut c = layered_canvas_with_rect_radius(

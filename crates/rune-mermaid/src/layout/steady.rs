@@ -16,12 +16,32 @@ use rune_core::tls::thread_local;
 
 pub(crate) use crate::steady_mem::{SteadyMemo as Memo, SteadyMemory as Memory};
 
+/// Trailing `ids` tag prefix marking a keyed subgraph memo without changing the `MD01` wire
+/// format (Mermaid identifiers cannot contain NUL).
+const KEY_PREFIX: char = '\0';
+/// Cap on keyed memos stored in one build, leaving room for unkeyed root layouts under the wire
+/// protocol's 256-layout ceiling.
+const MAX_KEYED_LAYOUTS: usize = 250;
+
+fn memo_key(m: &Memo) -> Option<&str> {
+    m.ids.last().and_then(|s| s.strip_prefix(KEY_PREFIX))
+}
+
+fn memo_ids(m: &Memo) -> &[String] {
+    if memo_key(m).is_some() {
+        &m.ids[..m.ids.len() - 1]
+    } else {
+        &m.ids
+    }
+}
+
 impl Memo {
     /// This memo for a layout of nodes named `ids`, each where the node of its name was. The
     /// placer it goes to only reads ranks and places, so it leaves `ids` empty rather than
     /// cloning every name ([`layout`] stores the new layout's own names in the memo it keeps).
     fn renamed(&self, ids: &[String]) -> Memo {
-        if ids.is_empty() || self.ids.is_empty() {
+        let prev_ids = memo_ids(self);
+        if ids.is_empty() || prev_ids.is_empty() {
             return Memo {
                 rank: self.rank.clone(),
                 along: self.along.clone(),
@@ -29,8 +49,7 @@ impl Memo {
                 ids: Vec::new(),
             };
         }
-        let was: HashMap<&str, usize> = self
-            .ids
+        let was: HashMap<&str, usize> = prev_ids
             .iter()
             .enumerate()
             .map(|(i, id)| (id.as_str(), i))
@@ -87,21 +106,63 @@ pub(crate) fn layout<T>(
     ids: &[String],
     place: impl FnOnce(Option<&Memo>) -> Option<(T, Memo)>,
 ) -> Option<T> {
-    let Some((prev, at)) =
-        BUILD.with_borrow(|b| b.as_ref().map(|b| (b.prev.clone(), b.next.layouts.len())))
-    else {
+    layout_inner(None, ids, place)
+}
+
+/// Like [`layout`], matched against the previous build by `key` instead of call order so
+/// independently laid-out subgraphs keep their own memos as groups appear or disappear.
+pub(crate) fn layout_keyed<T>(
+    key: &str,
+    ids: &[String],
+    place: impl FnOnce(Option<&Memo>) -> Option<(T, Memo)>,
+) -> Option<T> {
+    layout_inner(Some(key), ids, place)
+}
+
+fn layout_inner<T>(
+    key: Option<&str>,
+    ids: &[String],
+    place: impl FnOnce(Option<&Memo>) -> Option<(T, Memo)>,
+) -> Option<T> {
+    let Some((prev, at)) = BUILD.with_borrow(|b| {
+        b.as_ref().map(|b| {
+            let unkeyed = if key.is_none() {
+                b.next.layouts.iter().filter(|m| memo_key(m).is_none()).count()
+            } else {
+                0
+            };
+            (b.prev.clone(), unkeyed)
+        })
+    }) else {
         return place(None).map(|p| p.0);
     };
     let held = prev
         .as_ref()
-        .and_then(|m| m.layouts.get(at))
+        .and_then(|m| match key {
+            Some(k) => m.layouts.iter().find(|entry| memo_key(entry) == Some(k)),
+            None => m.layouts.iter().filter(|entry| memo_key(entry).is_none()).nth(at),
+        })
         .map(|m| m.renamed(ids));
     let placed = place(held.as_ref());
     let (out, mut memo) = placed.map_or((None, Memo::default()), |(t, m)| (Some(t), m));
     memo.ids = ids.to_vec();
+    if let Some(k) = key {
+        let mut tag = String::with_capacity(1 + k.len());
+        tag.push(KEY_PREFIX);
+        tag.push_str(k);
+        memo.ids.push(tag);
+    }
     BUILD.with_borrow_mut(|b| {
         if let Some(b) = b {
-            b.next.layouts.push(memo);
+            if let Some(k) = key {
+                if let Some(slot) = b.next.layouts.iter_mut().find(|entry| memo_key(entry) == Some(k)) {
+                    *slot = memo;
+                } else if b.next.layouts.len() < MAX_KEYED_LAYOUTS {
+                    b.next.layouts.push(memo);
+                }
+            } else {
+                b.next.layouts.push(memo);
+            }
         }
     });
     out
