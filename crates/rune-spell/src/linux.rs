@@ -9,9 +9,9 @@
 //! `OFF_THREAD = true` ensures dictionary scanning, parsing and word checking run on the
 //! `rune-spell` background worker thread rather than doing file I/O on the UI thread.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -30,10 +30,12 @@ const MAX_DICT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_LOADED_DICTS: usize = 8;
 /// Maximum combined source bytes (`.aff` + `.dic`) across simultaneously loaded dictionaries.
 const MAX_LOADED_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum number of in-memory learned words retained for the session.
+/// Maximum number of learned words retained in memory and loaded from the personal dictionary.
 const MAX_LEARNED_WORDS: usize = 4096;
 /// Maximum byte length of a single learned word.
 const MAX_LEARNED_WORD_BYTES: usize = 256;
+/// Maximum byte size accepted for the user's personal dictionary file.
+const MAX_PERSONAL_DICT_BYTES: u64 = 2 * 1024 * 1024;
 
 /// System Hunspell dictionary directories checked after user overrides.
 const SYSTEM_DIRS: &[&str] = &[
@@ -63,11 +65,18 @@ struct LoadedState {
     rest_epoch: u64,
     dicts: Vec<LoadedDict>,
     learned: Vec<String>,
+    learned_loaded: bool,
 }
 
 impl Default for LoadedState {
     fn default() -> Self {
-        Self { generation: u64::MAX, rest_epoch: 0, dicts: Vec::new(), learned: Vec::new() }
+        Self {
+            generation: u64::MAX,
+            rest_epoch: 0,
+            dicts: Vec::new(),
+            learned: Vec::new(),
+            learned_loaded: false,
+        }
     }
 }
 
@@ -78,6 +87,7 @@ impl Default for LoadedState {
 pub(crate) struct LinuxBackend {
     dirs: Box<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
     preferred: Box<dyn Fn() -> Vec<String> + Send + Sync>,
+    personal_dict: Option<PathBuf>,
     catalog: OnceLock<Vec<DictEntry>>,
     state: Mutex<LoadedState>,
 }
@@ -88,6 +98,7 @@ impl LinuxBackend {
         Self {
             dirs: Box::new(|| search_dirs_from(rune_core::env::var_os)),
             preferred: Box::new(|| preferred_from(rune_core::env::var)),
+            personal_dict: personal_dict_path_from(rune_core::env::var_os),
             catalog: OnceLock::new(),
             state: Mutex::new(LoadedState::default()),
         }
@@ -95,11 +106,45 @@ impl LinuxBackend {
 
     #[cfg(test)]
     pub(crate) fn with_dirs(dirs: Vec<PathBuf>, preferred: Vec<String>) -> Self {
+        Self::with_dirs_and_personal_dict(dirs, preferred, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_dirs_and_personal_dict(
+        dirs: Vec<PathBuf>,
+        preferred: Vec<String>,
+        personal_dict: Option<PathBuf>,
+    ) -> Self {
         Self {
             dirs: Box::new(move || dirs.clone()),
             preferred: Box::new(move || preferred.clone()),
+            personal_dict,
             catalog: OnceLock::new(),
             state: Mutex::new(LoadedState::default()),
+        }
+    }
+
+    /// Loads persisted learned words from `personal_dict` at most once, reading outside the lock.
+    fn ensure_learned_loaded(&self) {
+        let Some(path) = self.personal_dict.as_deref() else {
+            return;
+        };
+        if self.state.lock().unwrap_or_else(|e| e.into_inner()).learned_loaded {
+            return;
+        }
+        let disk_words = load_personal_dict(path);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.learned_loaded {
+            return;
+        }
+        state.learned_loaded = true;
+        for word in disk_words {
+            if state.learned.len() >= MAX_LEARNED_WORDS {
+                break;
+            }
+            if !state.learned.iter().any(|w| w == &word) {
+                state.learned.push(word);
+            }
         }
     }
 
@@ -136,6 +181,7 @@ impl LinuxBackend {
     /// Returns the loaded dictionaries for `generation` and `active`, reading and parsing any
     /// newly active `.aff`/`.dic` pairs outside the state lock and dropping deselected ones.
     fn ensure_loaded(&self, generation: u64, active: &[String], current_generation: impl Fn() -> u64) -> Vec<Arc<RwLock<rune_hunspell::Dictionary>>> {
+        self.ensure_learned_loaded();
         let (existing, learned, rest_epoch) = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.generation == generation {
@@ -237,21 +283,26 @@ impl LinuxBackend {
     }
 
     pub(crate) fn learn(&self, word: &str) {
-        let word = word.trim();
-        if word.is_empty() || word.len() > MAX_LEARNED_WORD_BYTES {
+        let Some(word) = sanitize_learned_word(word) else {
             return;
-        }
-        let dicts: Vec<Arc<RwLock<rune_hunspell::Dictionary>>> = {
+        };
+        self.ensure_learned_loaded();
+        let (dicts, added): (Vec<Arc<RwLock<rune_hunspell::Dictionary>>>, bool) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.learned.len() < MAX_LEARNED_WORDS && !state.learned.iter().any(|w| w == word) {
+            let added = state.learned.len() < MAX_LEARNED_WORDS
+                && !state.learned.iter().any(|w| w == word);
+            if added {
                 state.learned.push(word.to_owned());
             }
-            state.dicts.iter().map(|d| Arc::clone(&d.dict)).collect()
+            (state.dicts.iter().map(|d| Arc::clone(&d.dict)).collect(), added)
         };
         let escaped = hunspell::escape_dic_word(word);
         for dict in dicts {
             let mut guard = dict.write().unwrap_or_else(|e| e.into_inner());
             guard.add(&escaped).ok();
+        }
+        if added && let Some(path) = self.personal_dict.as_deref() {
+            append_personal_dict(path, word);
         }
     }
 }
@@ -503,16 +554,105 @@ fn is_xdg_absolute(path: &Path) -> bool {
     path.is_absolute() || path.to_str().is_some_and(|s| s.starts_with('/'))
 }
 
+/// Resolves the user's persisted personal dictionary path from `XDG_DATA_HOME` (falling back to
+/// `$HOME/.local/share`), returning `None` when neither is set to an absolute path.
+pub(crate) fn personal_dict_path_from(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(mut data_home) = var("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| is_xdg_absolute(p))
+    {
+        data_home.extend(["rune", "spell", "personal.dic"]);
+        return Some(data_home);
+    }
+    let mut home = var("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| is_xdg_absolute(p))?;
+    home.extend([".local", "share", "rune", "spell", "personal.dic"]);
+    Some(home)
+}
+
+fn sanitize_learned_word(raw: &str) -> Option<&str> {
+    let word = raw.trim();
+    if word.is_empty() || word.len() > MAX_LEARNED_WORD_BYTES || word.chars().any(char::is_control) {
+        return None;
+    }
+    Some(word)
+}
+
+fn load_personal_dict(path: &Path) -> Vec<String> {
+    let Some(buf) = read_bounded_with_limit(path, MAX_PERSONAL_DICT_BYTES) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (idx, raw_line) in buf.split(|&b| b == b'\n').enumerate() {
+        if out.len() >= MAX_LEARNED_WORDS {
+            break;
+        }
+        let Ok(line) = std::str::from_utf8(raw_line) else {
+            continue;
+        };
+        let line = if idx == 0 { line.strip_prefix('\u{feff}').unwrap_or(line) } else { line };
+        let Some(word) = sanitize_learned_word(line) else {
+            continue;
+        };
+        if seen.insert(word) {
+            out.push(word.to_owned());
+        }
+    }
+    out
+}
+
+fn append_personal_dict(path: &Path, word: &str) {
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path) else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+    let needs_leading_nl = if meta.len() > 0 && file.seek(SeekFrom::End(-1)).is_ok() {
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last).is_ok() && last[0] != b'\n'
+    } else {
+        false
+    };
+    let extra = (word.len() as u64).saturating_add(if needs_leading_nl { 2 } else { 1 });
+    if meta.len().saturating_add(extra) > MAX_PERSONAL_DICT_BYTES {
+        return;
+    }
+    let mut line = Vec::with_capacity(extra as usize);
+    if needs_leading_nl {
+        line.push(b'\n');
+    }
+    line.extend_from_slice(word.as_bytes());
+    line.push(b'\n');
+    file.write_all(&line).ok();
+}
+
 fn read_bounded(path: &Path) -> Option<Vec<u8>> {
+    read_bounded_with_limit(path, MAX_DICT_FILE_BYTES)
+}
+
+fn read_bounded_with_limit(path: &Path, limit: u64) -> Option<Vec<u8>> {
     let file = std::fs::File::open(path).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_DICT_FILE_BYTES {
+    if !meta.is_file() || meta.len() > limit {
         return None;
     }
     let cap = if meta.len() > 0 { (meta.len() as usize).saturating_add(1) } else { 0 };
     let mut buf = Vec::with_capacity(cap);
-    file.take(MAX_DICT_FILE_BYTES + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > MAX_DICT_FILE_BYTES {
+    file.take(limit + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > limit {
         return None;
     }
     Some(buf)

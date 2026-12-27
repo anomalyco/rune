@@ -411,3 +411,78 @@ fn hunspell_compoundrule_ordinals_and_everyday_typo_suggestions() {
     assert!(backend.suggest(1, &active, "tommorow", || 1).iter().any(|s| s == "tomorrow"));
     assert!(backend.suggest(1, &active, "rythym", || 1).iter().any(|s| s == "rhythm"));
 }
+
+#[test]
+fn personal_dict_path_from_follows_xdg_and_ignores_relative() {
+    let xdg = linux::personal_dict_path_from(|k| match k {
+        "XDG_DATA_HOME" => Some(OsString::from("/xdg/data")),
+        "HOME" => Some(OsString::from("/home/user")),
+        _ => None,
+    });
+    assert_eq!(xdg, Some(PathBuf::from("/xdg/data").join("rune").join("spell").join("personal.dic")));
+
+    let fallback = linux::personal_dict_path_from(|k| match k {
+        "XDG_DATA_HOME" => Some(OsString::from("relative/data")),
+        "HOME" => Some(OsString::from("/home/user")),
+        _ => None,
+    });
+    assert_eq!(
+        fallback,
+        Some(PathBuf::from("/home/user").join(".local").join("share").join("rune").join("spell").join("personal.dic"))
+    );
+
+    let none = linux::personal_dict_path_from(|k| match k {
+        "HOME" => Some(OsString::from("relative/home")),
+        _ => None,
+    });
+    assert_eq!(none, None);
+}
+
+#[test]
+fn linux_backend_persists_and_reloads_learned_words_across_restarts() {
+    let dir = TempDir::new("persist-learn");
+    dir.write("en_US.aff", EN_AFF);
+    dir.write("en_US.dic", EN_DIC);
+    let personal = dir.path().join("nested").join("personal.dic");
+    let active = vec!["en-US".to_owned()];
+
+    let first = LinuxBackend::with_dirs_and_personal_dict(
+        vec![dir.path().to_path_buf()],
+        vec!["en-US".into()],
+        Some(personal.clone()),
+    );
+    assert_eq!(first.misspelled(1, &active, "helo", || 1), vec![(0, 4)]);
+    first.learn("helo");
+    first.learn("  helo  ");
+    // Control characters and overlong entries are rejected and never written.
+    first.learn("bad\nword");
+    first.learn("bad\0word");
+    first.learn(&"a".repeat(300));
+    assert!(first.misspelled(1, &active, "helo", || 1).is_empty());
+
+    let saved = std::fs::read_to_string(&personal).expect("read personal dictionary");
+    assert_eq!(saved, "helo\n");
+
+    // Simulate a restart with a fresh backend instance pointing at the same file,
+    // including a pre-existing line without a trailing newline and a corrupt UTF-8 line.
+    let raw = b"\xEF\xBB\xBFhelo\n\xFF\xFE\n   \nwrld";
+    std::fs::write(&personal, raw).expect("seed personal dictionary");
+
+    let second = LinuxBackend::with_dirs_and_personal_dict(
+        vec![dir.path().to_path_buf()],
+        vec!["en-US".into()],
+        Some(personal.clone()),
+    );
+    assert!(second.misspelled(1, &active, "hello helo wrld", || 1).is_empty());
+    assert_eq!(second.misspelled(1, &active, "zxcv", || 1), vec![(0, 4)]);
+
+    // Learning another word inserts a newline before appending and skips duplicates.
+    second.learn("helo");
+    second.learn("zxcv");
+    let third = LinuxBackend::with_dirs_and_personal_dict(
+        vec![dir.path().to_path_buf()],
+        vec!["en-US".into()],
+        Some(personal),
+    );
+    assert!(third.misspelled(1, &active, "helo wrld zxcv", || 1).is_empty());
+}
