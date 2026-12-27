@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use rune::Shape;
+use crate::compat::Shape;
 
 pub(crate) use super::model::{Kind, LabelKey, Piece};
 use super::{Canvas, Op};
@@ -225,7 +225,7 @@ impl Canvas {
 pub(crate) fn pieces(
     c: &Canvas,
     map: impl Fn([f32; 2]) -> [f32; 2],
-    analytic: Option<rune::shape::PathBudget>,
+    analytic: Option<crate::compat::shape::PathBudget>,
 ) -> (Vec<Piece>, Vec<LabelKey>) {
     pieces_inner(c, &map, analytic)
 }
@@ -234,7 +234,7 @@ pub(crate) fn pieces(
 fn pieces_inner(
     c: &Canvas,
     map: &dyn Fn([f32; 2]) -> [f32; 2],
-    analytic: Option<rune::shape::PathBudget>,
+    analytic: Option<crate::compat::shape::PathBudget>,
 ) -> (Vec<Piece>, Vec<LabelKey>) {
     let runs = c.runs();
     let mut pieces = Vec::with_capacity(runs.len());
@@ -309,7 +309,7 @@ fn piece(
     key: String,
     kind: Option<Kind>,
     map: &dyn Fn([f32; 2]) -> [f32; 2],
-    analytic: Option<rune::shape::PathBudget>,
+    analytic: Option<crate::compat::shape::PathBudget>,
     dash_budget: &mut usize,
 ) -> Option<Piece> {
     let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
@@ -416,6 +416,6 @@ fn piece(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ui"))]
 #[path = "parts_tests.rs"]
 mod tests;

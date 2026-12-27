@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use rune::{Align, Color};
+use crate::compat::{Align, Color};
 
 use super::{bold, chart_room, sanitize_fit_paint, small, soft, strong};
 use crate::canvas::{Canvas, Measured, Scene, ellipse, measure, measure_wrap, over_color};

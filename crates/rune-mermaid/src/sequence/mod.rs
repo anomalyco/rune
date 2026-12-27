@@ -4,7 +4,7 @@ mod draw;
 
 use std::collections::HashMap;
 
-use rune::Color;
+use crate::compat::Color;
 
 pub(crate) use draw::draw;
 use crate::error::{ParseFail, Skipped, SourceLine};

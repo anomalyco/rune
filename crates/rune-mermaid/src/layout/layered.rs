@@ -114,7 +114,7 @@ pub fn layout(g: &Graph, sp: &Spacing) -> Option<Placed> {
 /// their own positions independently of their parent and sibling groups.
 pub(crate) fn layout_keyed(g: &Graph, sp: &Spacing, key: Option<&str>) -> Option<Placed> {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    if rune::text::has_missing_measures() {
+    if crate::compat::text::has_missing_measures() {
         return None;
     }
     match key {

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use rune::Color;
+use crate::compat::Color;
 
 use crate::canvas::Scene;
 use crate::layout::draw::{Dir, DrawNode, Edge, Head, Line, class_box, draw_layered};

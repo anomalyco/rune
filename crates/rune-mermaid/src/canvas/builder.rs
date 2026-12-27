@@ -1,7 +1,7 @@
 //! Vector canvas, text measurement, and scene assembly used by native rendering and the
 //! `mermaid.wasm` guest (omitted from the thin browser `wasm32` host).
 
-use rune::{Align, Color, LineCap, Shape, TextStyle};
+use crate::compat::{Align, Color, LineCap, Shape, TextStyle};
 
 use super::code;
 use super::geometry::{dist, lerp};
@@ -21,7 +21,7 @@ pub(crate) const MAX_DASH_STEPS: usize = 20_000;
 /// so a small diagram with many long dashed lines cannot exhaust memory.
 pub(crate) const MAX_SCENE_DASH_STEPS: usize = 65_536;
 
-rune::tls::thread_local! {
+crate::tls::thread_local! {
     static SVG_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -173,7 +173,7 @@ pub(crate) fn measure_wrap(s: &str, font: TextStyle, max_w: f32) -> Measured {
     let spans = code.spans(font, None);
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
-        let (w, h, wrap) = rune::text::measure_wrapped(&text, &spans, font, max_w);
+        let (w, h, wrap) = crate::compat::text::measure_wrapped(&text, &spans, font, max_w);
         Measured {
             text,
             size: [w, h],
@@ -183,7 +183,7 @@ pub(crate) fn measure_wrap(s: &str, font: TextStyle, max_w: f32) -> Measured {
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        let (w, h) = rune::text::measure(&text, &spans, font, None);
+        let (w, h) = crate::compat::text::measure(&text, &spans, font, None);
         if w <= max_w {
             return Measured {
                 text,
@@ -192,7 +192,7 @@ pub(crate) fn measure_wrap(s: &str, font: TextStyle, max_w: f32) -> Measured {
                 code,
             };
         }
-        let (w, h) = rune::text::measure(&text, &spans, font, Some(max_w));
+        let (w, h) = crate::compat::text::measure(&text, &spans, font, Some(max_w));
         Measured {
             text,
             size: [w, h],
@@ -214,9 +214,9 @@ pub(crate) fn measure_balanced(s: &str, font: TextStyle) -> Measured {
         let (text, code) = code::split(s);
         let spans = code.spans(font, None);
         let (w, h, wrap) = if code.whole {
-            rune::text::measure_wrapped(&text, &spans, font, CODE_WRAP)
+            crate::compat::text::measure_wrapped(&text, &spans, font, CODE_WRAP)
         } else {
-            rune::text::measure_balanced(&text, &spans, font, WRAP)
+            crate::compat::text::measure_balanced(&text, &spans, font, WRAP)
         };
         Measured {
             text,
@@ -241,7 +241,7 @@ pub(crate) fn measure_balanced(s: &str, font: TextStyle) -> Measured {
         while hi - lo > 1.0 && iters < 32 {
             iters += 1;
             let mid = lo + (hi - lo) * 0.5;
-            let (w, h) = rune::text::measure(&m.text, &spans, font, Some(mid));
+            let (w, h) = crate::compat::text::measure(&m.text, &spans, font, Some(mid));
             if h > m.size[1] + 0.5 {
                 lo = mid;
             } else {
@@ -281,7 +281,7 @@ pub(crate) struct Canvas {
     pub(crate) routes: Vec<(usize, Option<std::ops::Range<usize>>, super::model::RouteInk)>,
     /// Preserved exact Bézier/polygon specs for opt-in analytic fills, sorted by index in `ops`
     /// (empty / 0 B unless `DiagramStyle::analytic_fills` is enabled).
-    pub(crate) op_paths: Vec<(usize, [f32; 2], rune::shape::DiagramPathSpec)>,
+    pub(crate) op_paths: Vec<(usize, [f32; 2], crate::compat::shape::DiagramPathSpec)>,
     pub(crate) labels: Vec<Label>,
     /// Per node: its outline, where hovering it lights up its traces (empty when not drawn).
     pub(crate) regions: Regions,
@@ -325,7 +325,7 @@ impl Canvas {
     pub(crate) fn fill_with_path(
         &mut self,
         points: Vec<[f32; 2]>,
-        path: Option<([f32; 2], rune::shape::DiagramPathSpec)>,
+        path: Option<([f32; 2], crate::compat::shape::DiagramPathSpec)>,
         color: Color,
     ) {
         if points.len() >= 3 {
@@ -341,7 +341,7 @@ impl Canvas {
     pub(crate) fn shape_with_path(
         &mut self,
         points: Vec<[f32; 2]>,
-        path: Option<([f32; 2], rune::shape::DiagramPathSpec)>,
+        path: Option<([f32; 2], crate::compat::shape::DiagramPathSpec)>,
         fill: Color,
         border: Color,
         width: f32,
@@ -351,7 +351,7 @@ impl Canvas {
     }
 
     /// Preserved exact curve spec attached to `self.ops[idx]`, if any.
-    pub(crate) fn op_path(&self, idx: usize) -> Option<([f32; 2], &rune::shape::DiagramPathSpec)> {
+    pub(crate) fn op_path(&self, idx: usize) -> Option<([f32; 2], &crate::compat::shape::DiagramPathSpec)> {
         let pos = self.op_paths.binary_search_by_key(&idx, |e| e.0).ok()?;
         let (_, origin, spec) = &self.op_paths[pos];
         Some((*origin, spec))

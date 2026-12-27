@@ -3,7 +3,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use rune::{Color, TextStyle};
+use crate::compat::{Color, TextStyle};
 
 /// Default item cap: diagrams bigger than this are left as source unless a caller opts in via
 /// [`DiagramStyle::max_items`].
@@ -149,7 +149,7 @@ pub struct DiagramStyle {
     /// Set with [`Self::analytic_fills`].
     pub(crate) analytic_fills: bool,
     /// Set with [`Self::path_budget`].
-    pub(crate) path_budget: rune::shape::PathBudget,
+    pub(crate) path_budget: crate::compat::shape::PathBudget,
     /// Set with [`Self::flowchart_geometry`].
     pub(crate) flowchart: FlowchartGeometry,
 }
@@ -219,7 +219,7 @@ impl DiagramStyle {
 
     /// Sets the complexity, projected-area and outline-store budget used when
     /// [`Self::analytic_fills`] is enabled.
-    pub fn path_budget(mut self, budget: rune::shape::PathBudget) -> Self {
+    pub fn path_budget(mut self, budget: crate::compat::shape::PathBudget) -> Self {
         self.path_budget = budget;
         self
     }

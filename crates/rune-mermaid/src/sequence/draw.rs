@@ -1,6 +1,6 @@
 //! Sequence diagram drawing: participants across the top, events down the page.
 
-use rune::{Align, Color, TextStyle};
+use crate::compat::{Align, Color, TextStyle};
 
 use super::{Event, Kind, NotePos, Participant, Sequence, Tip};
 use crate::canvas::model::sanitize_font;

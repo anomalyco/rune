@@ -1,7 +1,7 @@
 //! Pie charts (`pie`): slices from twelve o'clock clockwise in source order, percentages on the
 //! slices wide enough to hold them, and a legend (with values under `showData`).
 
-use rune::Align;
+use crate::compat::Align;
 
 use super::{bold, hue, ink, small, solid};
 use crate::canvas::model::sanitize_font;

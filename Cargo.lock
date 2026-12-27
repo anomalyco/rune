@@ -1936,6 +1936,7 @@ dependencies = [
  "procwatch",
  "rune",
  "rune-core",
+ "rune-shape",
  "wasm-bindgen",
  "web-sys",
 ]

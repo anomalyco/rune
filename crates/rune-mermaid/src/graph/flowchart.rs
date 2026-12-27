@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
-use rune::Color;
+use crate::compat::Color;
 
 use crate::canvas::parts::Names;
 use crate::canvas::{Canvas, Scene, measure_balanced};

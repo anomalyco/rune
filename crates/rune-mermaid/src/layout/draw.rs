@@ -1,7 +1,7 @@
 //! Shared node geometry, connector arrows and scene rendering on top of [`super::layered`] for
 //! flowcharts, state diagrams and class diagrams.
 
-use rune::{Align, Color, TextStyle};
+use crate::compat::{Align, Color, TextStyle};
 
 use super::connector::{self, label_box, title_box};
 use super::grid::Grid;

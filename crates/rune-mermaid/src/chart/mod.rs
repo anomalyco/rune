@@ -12,7 +12,7 @@ pub(crate) mod sankey;
 pub(crate) mod timeline;
 pub(crate) mod xychart;
 
-use rune::{Align, Color, TextStyle, oklch};
+use crate::compat::{Align, Color, TextStyle, oklch};
 
 use crate::DiagramStyle;
 use crate::canvas::model::sanitize_font;

@@ -2,7 +2,7 @@
 //! each top-level branch in its own colour. Node shapes are `[square]`, `(rounded)`,
 //! `((circle))`, `))bang((`, `)cloud(` and `{{hexagon}}`; a bare line is a plain node.
 
-use rune::{Align, Color, TextStyle};
+use crate::compat::{Align, Color, TextStyle};
 
 use super::{bold, hue, ink, s_curve, soft, solid, strong};
 use crate::canvas::shape::{self, NodeShape};

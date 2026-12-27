@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use rune::{Align, Color, TextStyle};
+use crate::compat::{Align, Color, TextStyle};
 
 use super::draw::{Edge, Head, Line};
 use super::grid::{Grid, overlaps};

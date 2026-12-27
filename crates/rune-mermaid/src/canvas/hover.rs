@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use rune::{Color, LineCap, Shape};
+use crate::compat::{Color, LineCap, Shape};
 
 use super::parts::{Kind, Names, Part};
 use super::{Canvas, Op, dist, lerp, rounded_rect};
@@ -695,6 +695,6 @@ pub(crate) fn cut_away(mut hits: Vec<[f32; 4]>, nodes: &[[f32; 4]]) -> Vec<[f32;
     hits
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ui"))]
 #[path = "hover_tests.rs"]
 mod tests;

@@ -5,7 +5,7 @@
 //! [`rune::shape::DiagramPathKey`] values and share one compiled outline record regardless of
 //! position or fill colour.
 
-use rune::shape::{DiagramPathSpec, PathCommand};
+use crate::compat::shape::{DiagramPathSpec, PathCommand};
 
 use super::shape::{GLYPH, NodeShape, STACK, rim};
 
@@ -252,6 +252,6 @@ pub(crate) fn node_fill_with_radius(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ui"))]
 #[path = "curves_tests.rs"]
 mod tests;

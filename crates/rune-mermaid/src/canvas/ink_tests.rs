@@ -1,4 +1,4 @@
-use rune::{Color, LineCap};
+use crate::compat::{Color, LineCap};
 
 use super::{flatten, over};
 use crate::canvas::{Canvas, Op, dist, lerp};

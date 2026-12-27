@@ -80,6 +80,7 @@ thread_local! {
 }
 
 /// Runs `f`, a scene build, holding its layouts to `prev`'s, and returns what they laid out.
+#[cfg_attr(not(feature = "ui"), allow(dead_code))]
 pub(crate) fn build<R>(prev: Option<Rc<Memory>>, f: impl FnOnce() -> R) -> (R, Memory) {
     struct Restore(Option<Build>);
     impl Drop for Restore {
@@ -204,6 +205,6 @@ pub(crate) fn origin(b: [f32; 4], turned: bool) -> [f32; 2] {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ui"))]
 #[path = "steady_tests.rs"]
 mod tests;

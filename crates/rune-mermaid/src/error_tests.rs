@@ -1,11 +1,15 @@
 use std::error::Error;
 use std::fmt::Write as _;
 
+#[cfg(feature = "ui")]
 use crate::{
-    DiagramStyle, Hover, MAX_DEPTH, MAX_ITEMS_CEILING, MermaidError, SkippedStatement,
-    prepare_drawing, render, render_drawing, render_svg, render_svg_bare, render_with_hover,
-    skipped, skipped_statements, skipped_statements_with, try_prepare_drawing,
-    try_render, try_render_drawing, try_render_svg, try_render_svg_bare, try_render_with_hover,
+    Hover, prepare_drawing, render, render_drawing, render_with_hover, try_prepare_drawing,
+    try_render, try_render_drawing, try_render_with_hover,
+};
+use crate::{
+    DiagramStyle, MAX_DEPTH, MAX_ITEMS_CEILING, MermaidError, SkippedStatement, render_svg,
+    render_svg_bare, skipped, skipped_statements, skipped_statements_with, try_render_svg,
+    try_render_svg_bare,
 };
 
 fn assert_error_trait(err: &MermaidError) -> &dyn Error {
@@ -233,22 +237,25 @@ fn all_try_entry_points_match_option_companions_and_cache_errors() {
     let bad_src = "unknownKind\n  A --> B";
     let expected = MermaidError::UnsupportedDiagram { header: "unknownKind".into() };
 
-    assert!(render(ok_src, &style).is_some());
-    assert!(try_render(ok_src, &style).is_ok());
-    assert!(render(bad_src, &style).is_none());
-    assert_eq!(try_render(bad_src, &style).err(), Some(expected.clone()));
+    #[cfg(feature = "ui")]
+    {
+        assert!(render(ok_src, &style).is_some());
+        assert!(try_render(ok_src, &style).is_ok());
+        assert!(render(bad_src, &style).is_none());
+        assert_eq!(try_render(bad_src, &style).err(), Some(expected.clone()));
 
-    assert!(render_with_hover(ok_src, &style, Hover::Edges, style.text).is_some());
-    assert!(try_render_with_hover(ok_src, &style, Hover::Edges, style.text).is_ok());
-    assert_eq!(try_render_with_hover(bad_src, &style, Hover::Edges, style.text).err(), Some(expected.clone()));
+        assert!(render_with_hover(ok_src, &style, Hover::Edges, style.text).is_some());
+        assert!(try_render_with_hover(ok_src, &style, Hover::Edges, style.text).is_ok());
+        assert_eq!(try_render_with_hover(bad_src, &style, Hover::Edges, style.text).err(), Some(expected.clone()));
 
-    assert!(render_drawing(ok_src, &style, Hover::Off, style.text).is_some());
-    assert!(try_render_drawing(ok_src, &style, Hover::Off, style.text).is_ok());
-    assert_eq!(try_render_drawing(bad_src, &style, Hover::Off, style.text).err(), Some(expected.clone()));
+        assert!(render_drawing(ok_src, &style, Hover::Off, style.text).is_some());
+        assert!(try_render_drawing(ok_src, &style, Hover::Off, style.text).is_ok());
+        assert_eq!(try_render_drawing(bad_src, &style, Hover::Off, style.text).err(), Some(expected.clone()));
 
-    assert!(prepare_drawing(ok_src, &style, Hover::Off, style.text).is_some());
-    assert!(try_prepare_drawing(ok_src, &style, Hover::Off, style.text).is_ok());
-    assert_eq!(try_prepare_drawing(bad_src, &style, Hover::Off, style.text).err(), Some(expected.clone()));
+        assert!(prepare_drawing(ok_src, &style, Hover::Off, style.text).is_some());
+        assert!(try_prepare_drawing(ok_src, &style, Hover::Off, style.text).is_ok());
+        assert_eq!(try_prepare_drawing(bad_src, &style, Hover::Off, style.text).err(), Some(expected.clone()));
+    }
 
     assert_eq!(try_render_svg(ok_src, &style).ok(), render_svg(ok_src, &style));
     assert_eq!(try_render_svg(bad_src, &style), Err(expected.clone()));

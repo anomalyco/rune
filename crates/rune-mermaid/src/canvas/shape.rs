@@ -1,7 +1,7 @@
 //! Flowchart node shapes: every Mermaid v11 shape, its size around a label, its outline (what
 //! edges meet and hovering lights up) and its drawing.
 
-use rune::{Align, Color};
+use crate::compat::{Align, Color};
 
 use super::{Canvas, Measured, arc, ellipse, rounded_rect};
 use crate::DiagramStyle;

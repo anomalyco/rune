@@ -1,8 +1,8 @@
 //! `MD01` binary wire encoders.
 
-use rune::shape::{Op as ShapeOp, PathBudget, PathCommand};
-use rune::tok::{Family, OpticalSize};
-use rune::{Align, Color, LineCap, Shape};
+use crate::compat::shape::{Op as ShapeOp, PathBudget, PathCommand};
+use crate::compat::tok::{Family, OpticalSize};
+use crate::compat::{Align, Color, LineCap, Shape};
 
 use super::{
     KIND_SCENE_RES, KIND_STYLE_REQ, KIND_SVG_RES, MAX_CODE_RANGES, MAX_HOVER_LABELS, MAX_HOVERS,

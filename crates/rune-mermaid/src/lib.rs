@@ -1,7 +1,7 @@
 //! Native ```` ```mermaid ```` diagrams: flowcharts, sequence, state, class and
 //! entity-relationship diagrams, gantt and pie charts, mindmaps, timelines, user journeys, git
 //! graphs, quadrant and XY charts, sankey, block, requirement and C4 diagrams, parsed and laid out
-//! in Rust and drawn with [`rune::Shape`]s and text, so they theme with the app and stay crisp at
+//! in Rust and drawn with Rune shapes and text, so they theme with the app and stay crisp at
 //! any scale. No JavaScript, web view or network on native targets; on browser
 //! `wasm32-unknown-unknown`, diagram parsing, layout, and SVG export run inside a lazily-fetched
 //! `mermaid.wasm` WebAssembly module so the main web bundle stays small.
@@ -112,83 +112,111 @@
 //! layouts, and a line that reads into no drawing at all leaves the last drawing that did paint
 //! in place (`held`) until a later line draws again, the fence closes ([`forget_fence`]), or
 //! the stream ends. The drawing is kept per fence, never as the answer for its failing text.
+//!
+//! **SVG-only builds.** Disable default features (`default-features = false`) to parse diagrams and
+//! export static SVG via [`try_render_svg`] and [`try_render_svg_bare`] without linking the `rune`
+//! UI runtime or `procwatch`. Without `ui`, text is measured with [`ApproxTextMeasurer`]; callers
+//! with their own font metrics can pass a [`TextMeasurer`] to [`try_render_svg_with`] or
+//! [`try_render_svg_bare_with`].
 
 #![forbid(unsafe_code)]
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(feature = "ui", target_arch = "wasm32", target_os = "unknown"))]
 mod bridge;
 mod canvas;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
 mod chart;
-#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(feature = "ui", any(test, all(target_arch = "wasm32", target_os = "unknown"))))]
 mod coalesce;
+mod compat;
 mod error;
+#[cfg(feature = "ui")]
 mod fence;
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(test, feature = "ui", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[path = "fence_tests.rs"]
 mod fence_tests;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(feature = "ui", target_arch = "wasm32", target_os = "unknown"))]
 mod fetch;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
 mod graph;
 mod header;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
 mod layout;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(feature = "ui", target_arch = "wasm32", target_os = "unknown"))]
 mod measure;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
 mod parser;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
 mod sequence;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
 mod sheet;
+#[cfg_attr(not(feature = "ui"), allow(dead_code))]
 mod steady_mem;
 mod style;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
 mod syntax;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod tests;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(feature = "ui", target_arch = "wasm32", target_os = "unknown"))]
 mod wasm_host;
+#[cfg(feature = "ui")]
 mod web_state;
-#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(any(test, all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
 mod wire;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(feature = "ui", target_arch = "wasm32", target_os = "unknown"))]
 mod worker;
 
-use rune::{Color, El, TextStyle, oklch, oklcha, tok};
+#[cfg(feature = "ui")]
+use rune::El;
+use rune_core::{oklch, oklcha, tok};
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
 use canvas::Scene;
+#[cfg(feature = "ui")]
 use canvas::scenes;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
 use parser::{Diagram, parse, parse_with, try_parse_with};
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 use parser::{Parsed, cleaned, guarded};
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use rune_core::sort;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use rune_core::tls;
+#[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use sheet::{
     EdgeStyle, NodeStyle, StyleSheet, adapt_fill, adapt_stroke, oklab_mix, parse_color_spec,
     parse_edge_style_props, parse_px, parse_style_props,
 };
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use style::MAX_DEPTH;
 pub(crate) use style::{MAX_ITEMS, MAX_ITEMS_CEILING};
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use syntax::{Cur, clean, clean_quoted, keyword, parse_title_rest, statements, word};
 
+#[cfg(feature = "ui")]
 pub use canvas::drawing::DrawingModel;
+#[cfg(feature = "ui")]
 pub use canvas::drawing::prepare_drawing;
+#[cfg(feature = "ui")]
 pub use canvas::drawing::try_prepare_drawing;
 pub use canvas::model::Hover;
+pub use compat::ApproxTextMeasurer;
+pub use compat::TextMeasurer;
 pub use error::MermaidError;
 pub use error::SkippedStatement;
+#[cfg(feature = "ui")]
 pub use fence::{FenceDrawing, FenceId, forget_fence, try_render_streaming_fence};
+pub use rune_core::Color;
+pub use rune_core::Family;
+pub use rune_core::OpticalSize;
+pub use rune_core::TextStyle;
+pub use rune_shape::PathBudget;
 pub use style::{DiagramStyle, FlowchartGeometry};
+#[cfg(feature = "ui")]
 pub use web_state::set_web_mermaid_url;
+#[cfg(feature = "ui")]
 pub use web_state::set_web_waker;
+#[cfg(feature = "ui")]
 pub use web_state::web_ready_generation;
 
 impl DiagramStyle {
@@ -211,18 +239,20 @@ impl DiagramStyle {
             min_scale: 0.75,
             max_items: MAX_ITEMS,
             analytic_fills: false,
-            path_budget: rune::shape::PathBudget::DEFAULT,
+            path_budget: PathBudget::DEFAULT,
             flowchart: FlowchartGeometry::default(),
         }
     }
 }
 
 /// `src` drawn as a diagram card in `style`, or `None` when it is outside the supported subset.
+#[cfg(feature = "ui")]
 pub fn render(src: &str, style: &DiagramStyle) -> Option<El> {
     try_render(src, style).ok()
 }
 
 /// Like [`render`], returning a [`MermaidError`] explaining why `src` produced no diagram.
+#[cfg(feature = "ui")]
 pub fn try_render(src: &str, style: &DiagramStyle) -> Result<El, MermaidError> {
     try_render_with_hover(src, style, Hover::Edges, style.text.alpha(0.9))
 }
@@ -230,6 +260,7 @@ pub fn try_render(src: &str, style: &DiagramStyle) -> Result<El, MermaidError> {
 /// [`render`], with `hover` lighting up in `color` while the pointer is over a flowchart, state
 /// or class diagram node; an edge, or its label, lights itself and its label whatever `hover` is
 /// short of [`Hover::Off`].
+#[cfg(feature = "ui")]
 pub fn render_with_hover(
     src: &str,
     style: &DiagramStyle,
@@ -241,6 +272,7 @@ pub fn render_with_hover(
 
 /// Like [`render_with_hover`], returning a [`MermaidError`] explaining why `src` produced no
 /// diagram.
+#[cfg(feature = "ui")]
 pub fn try_render_with_hover(
     src: &str,
     style: &DiagramStyle,
@@ -254,6 +286,7 @@ pub fn try_render_with_hover(
 /// edge and frame new since the last build comes in on its own, and the rest glide into place.
 /// The diagram only grows: what's drawn keeps its order and place, as far as what's new leaves
 /// room, and no gap closes.
+#[cfg(feature = "ui")]
 pub fn render_streaming(src: &str, style: &DiagramStyle, hover: Hover, color: Color) -> Option<El> {
     render_inner(src, style, hover, color, Mode::Growing).ok()
 }
@@ -261,12 +294,14 @@ pub fn render_streaming(src: &str, style: &DiagramStyle, hover: Hover, color: Co
 /// [`render_streaming`] for the whole source once it has all arrived: laid out as
 /// [`render_with_hover`] lays it out, so the diagram settles there in one glide, while what's
 /// new since the last build still comes in on its own.
+#[cfg(feature = "ui")]
 pub fn render_streamed(src: &str, style: &DiagramStyle, hover: Hover, color: Color) -> Option<El> {
     render_inner(src, style, hover, color, Mode::Settled).ok()
 }
 
 /// A diagram's title and drawing without its card, for a viewer that frames and scales it
 /// itself (a lightbox whose frame stays the card's size while the drawing grows).
+#[cfg(feature = "ui")]
 #[non_exhaustive]
 pub struct Drawing {
     pub el: El,
@@ -282,6 +317,7 @@ pub struct Drawing {
     style: DiagramStyle,
 }
 
+#[cfg(feature = "ui")]
 impl Drawing {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn new(
@@ -340,6 +376,7 @@ impl Drawing {
 
 /// [`render_with_hover`]'s title and drawing alone, laid out and fitted for `style.max_width`
 /// as its card would be.
+#[cfg(feature = "ui")]
 pub fn render_drawing(
     src: &str,
     style: &DiagramStyle,
@@ -350,6 +387,7 @@ pub fn render_drawing(
 }
 
 /// Like [`render_drawing`], returning a [`MermaidError`] explaining why `src` produced no diagram.
+#[cfg(feature = "ui")]
 pub fn try_render_drawing(
     src: &str,
     style: &DiagramStyle,
@@ -379,12 +417,16 @@ pub fn render_svg(src: &str, style: &DiagramStyle) -> Option<String> {
 
 /// Like [`render_svg`], returning a [`MermaidError`] explaining why `src` produced no diagram.
 pub fn try_render_svg(src: &str, style: &DiagramStyle) -> Result<String, MermaidError> {
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(all(feature = "ui", not(all(target_arch = "wasm32", target_os = "unknown"))))]
     {
         let scene = scenes::built_for_svg(src, style).0?;
         Ok(canvas::svg::render(&scene, style, true))
     }
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(not(feature = "ui"))]
+    {
+        render_svg_uncached(src, style, true)
+    }
+    #[cfg(all(feature = "ui", target_arch = "wasm32", target_os = "unknown"))]
     {
         render_svg_web(src, style, true)
     }
@@ -399,18 +441,73 @@ pub fn render_svg_bare(src: &str, style: &DiagramStyle) -> Option<String> {
 /// Like [`render_svg_bare`], returning a [`MermaidError`] explaining why `src` produced no
 /// diagram.
 pub fn try_render_svg_bare(src: &str, style: &DiagramStyle) -> Result<String, MermaidError> {
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(all(feature = "ui", not(all(target_arch = "wasm32", target_os = "unknown"))))]
     {
         let scene = scenes::built_for_svg(src, style).0?;
         Ok(canvas::svg::render(&scene, style, false))
     }
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(not(feature = "ui"))]
+    {
+        render_svg_uncached(src, style, false)
+    }
+    #[cfg(all(feature = "ui", target_arch = "wasm32", target_os = "unknown"))]
     {
         render_svg_web(src, style, false)
     }
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+/// Like [`try_render_svg`], measuring and wrapping text with a caller-supplied [`TextMeasurer`]
+/// instead of the default shaper or [`ApproxTextMeasurer`].
+///
+/// Bypasses the `ui` runtime scene cache so custom metrics never collide with cached UI layouts.
+/// Share a stateful measurer across calls with [`std::rc::Rc`] or [`std::sync::Arc`].
+#[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
+pub fn try_render_svg_with<M: TextMeasurer + 'static>(
+    src: &str,
+    style: &DiagramStyle,
+    measurer: M,
+) -> Result<String, MermaidError> {
+    render_svg_with_inner(src, style, true, std::rc::Rc::new(measurer))
+}
+
+/// Like [`try_render_svg_bare`], measuring and wrapping text with a caller-supplied
+/// [`TextMeasurer`] instead of the default shaper or [`ApproxTextMeasurer`].
+///
+/// Bypasses the `ui` runtime scene cache so custom metrics never collide with cached UI layouts.
+/// Share a stateful measurer across calls with [`std::rc::Rc`] or [`std::sync::Arc`].
+#[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
+pub fn try_render_svg_bare_with<M: TextMeasurer + 'static>(
+    src: &str,
+    style: &DiagramStyle,
+    measurer: M,
+) -> Result<String, MermaidError> {
+    render_svg_with_inner(src, style, false, std::rc::Rc::new(measurer))
+}
+
+#[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
+fn render_svg_with_inner(
+    src: &str,
+    style: &DiagramStyle,
+    framed: bool,
+    measurer: std::rc::Rc<dyn TextMeasurer>,
+) -> Result<String, MermaidError> {
+    compat::text::with_measurer(measurer, || render_svg_uncached(src, style, framed))
+}
+
+#[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
+fn render_svg_uncached(
+    src: &str,
+    style: &DiagramStyle,
+    framed: bool,
+) -> Result<String, MermaidError> {
+    let scene = canvas::with_svg_only(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| try_scene(src, style, None)))
+            .unwrap_or(Err(MermaidError::InternalError))
+    })?;
+    Ok(canvas::svg::render(&scene, style, framed))
+}
+
+#[cfg(all(feature = "ui", target_arch = "wasm32", target_os = "unknown"))]
 fn render_svg_web(src: &str, style: &DiagramStyle, framed: bool) -> Result<String, MermaidError> {
     match header::classify_header(src) {
         header::HeaderKind::Empty => Err(MermaidError::Empty),
@@ -421,6 +518,7 @@ fn render_svg_web(src: &str, style: &DiagramStyle, framed: bool) -> Result<Strin
     }
 }
 
+#[cfg(feature = "ui")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     /// Laid out afresh and drawn the frame it mounts.
@@ -431,6 +529,7 @@ enum Mode {
     Growing,
 }
 
+#[cfg(feature = "ui")]
 fn render_inner(
     src: &str,
     style: &DiagramStyle,
@@ -452,7 +551,7 @@ fn render_inner(
 /// this crate draws. On browser `wasm32`, returns `false` once `mermaid.wasm` fails to load so
 /// open streaming fences fall back to showing source instead of holding a blank placeholder.
 pub fn may_draw(src: &str) -> bool {
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(feature = "ui", target_arch = "wasm32", target_os = "unknown"))]
     if wasm_host::is_failed() {
         return false;
     }
@@ -461,11 +560,11 @@ pub fn may_draw(src: &str) -> bool {
 
 /// Whether `src` parses as a supported diagram under the default item limit (400).
 pub fn supported(src: &str) -> bool {
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
     {
         parse(src).is_some()
     }
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(feature = "ui", target_arch = "wasm32", target_os = "unknown"))]
     {
         matches!(
             header::classify_header(src),
@@ -483,11 +582,11 @@ pub fn supported(src: &str) -> bool {
 /// let _ok = supported_with("flowchart TD\n  A --> B", &style);
 /// ```
 pub fn supported_with(src: &str, style: &DiagramStyle) -> bool {
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
     {
         parse_with(src, style.max_items).is_some()
     }
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(feature = "ui", target_arch = "wasm32", target_os = "unknown"))]
     {
         matches!(
             header::classify_header(src),
@@ -497,7 +596,7 @@ pub fn supported_with(src: &str, style: &DiagramStyle) -> bool {
 }
 
 /// The statements a diagram that draws leaves out, in source order, under the default item limit
-/// (400). Empty when every statement reads, or when nothing draws (see [`try_render`]).
+/// (400). Empty when every statement reads, or when nothing draws (see [`try_render_svg`]).
 ///
 /// Comments, directives, front matter, and statements that are read and ignored on purpose (such
 /// as `click` or `accTitle`) are not listed. On browser `wasm32-unknown-unknown`, returns an empty
@@ -517,12 +616,12 @@ pub fn skipped_statements_with(src: &str, style: &DiagramStyle) -> Vec<SkippedSt
 }
 
 fn skipped_statements_inner(src: &str, max_items: usize) -> Vec<SkippedStatement> {
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
     {
         let (res, items) = error::collect_skipped(|| try_parse_with(src, max_items));
         if res.is_ok() { items } else { Vec::new() }
     }
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(feature = "ui", target_arch = "wasm32", target_os = "unknown"))]
     {
         let _ = (src, max_items);
         Vec::new()
@@ -538,7 +637,7 @@ pub(crate) fn scene(
     try_scene(src, paint, hover).ok()
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(feature = "ui", target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn try_scene(
     src: &str,
     paint: &DiagramStyle,

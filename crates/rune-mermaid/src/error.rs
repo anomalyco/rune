@@ -68,6 +68,7 @@ impl MermaidError {
     ///
     /// An unknown header, an empty source, an internal panic or a browser module still loading is
     /// not recoverable: those say something about the fence itself, not about one line of it.
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))]
     pub(crate) fn recoverable(&self) -> bool {
         matches!(
             self,
@@ -194,7 +195,7 @@ pub struct SkippedStatement {
     pub statement: String,
 }
 
-rune::tls::thread_local! {
+crate::tls::thread_local! {
     #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
     static SKIPPED_COLLECTOR: RefCell<Option<Vec<SkippedStatement>>> = const { RefCell::new(None) };
 }

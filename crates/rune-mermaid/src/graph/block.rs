@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use rune::Align;
+use crate::compat::Align;
 
 use super::flowchart::{ident, link, shape};
 use crate::canvas::shape as shapes;

@@ -80,7 +80,7 @@ fn reopened_child_group_enforces_max_depth() {
     let deep_repro = chained(1400);
     let high_budget = DiagramStyle::neutral(false).max_items(1500);
     assert_eq!(
-        crate::try_render(&deep_repro, &high_budget).err(),
+        crate::try_render_svg_bare(&deep_repro, &high_budget).err(),
         Some(MermaidError::DepthLimitExceeded {
             diagram: "block-beta".into(),
             limit: MAX_DEPTH,

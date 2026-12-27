@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rune::{Align, oklch};
+use crate::compat::{Align, oklch};
 
 use super::{bold, dark, hue, section_bands, small, soft, solid, strong};
 use crate::canvas::{Canvas, Measured, Scene, arc, arrowhead, ellipse, measure, measure_wrap, rounded_rect};
@@ -96,7 +96,7 @@ fn actor_hue(i: usize) -> f32 {
 }
 
 /// Green for 5 down to red for 1.
-fn mood(score: f32, paint: &DiagramStyle) -> rune::Color {
+fn mood(score: f32, paint: &DiagramStyle) -> crate::compat::Color {
     let h = 25.0 + (score - 1.0) / 4.0 * 125.0;
     if dark(paint) { oklch(0.7, 0.14, h) } else { oklch(0.8, 0.14, h) }
 }

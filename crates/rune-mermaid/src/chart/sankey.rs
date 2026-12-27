@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use rune::Align;
+use crate::compat::Align;
 
 use super::{chart_room, hue, s_curve, sanitize_fit_paint, small, solid};
 use crate::canvas::{Canvas, Scene, measure};
