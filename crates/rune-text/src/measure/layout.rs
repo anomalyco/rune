@@ -398,7 +398,7 @@ pub fn layout_styled_no_wrap(
             && t.has_measurer()
             && options.language_value().is_none()
             && options.word_break_value() == crate::WordBreak::Normal
-            && options.text_box_trim_value() == crate::TextBoxTrim::None
+            && options.text_box_trim_value() == crate::TextBoxTrim::None && options.has_default_font_extras()
             && options.text_dir_value() != crate::TextDir::Fixed(crate::Flow::Rtl)
         {
             let (width, wrap) = custom_width_wrap(max_width, options.is_wrap_anywhere());

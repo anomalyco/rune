@@ -23,7 +23,7 @@ pub(crate) use letter_spacing::SpanLetterSpacings;
 pub(crate) use spans::{ResolvedSpanStyles, resized_span_ranges};
 pub(super) use spans::{layout_has_notdef, record_layout_notdef};
 use spans::{SpanFamilyRef, engine_stack_bytes};
-pub(super) use variations::resolve_variations;
+pub(super) use variations::{resolve_span_style_variations, resolve_variations};
 
 /// The family every stack ends in: in a browser, the face the page draws (`platform_face`).
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
@@ -277,6 +277,8 @@ impl ShapeScratch {
             .saturating_add(r.features.iter().map(|(_, v)| vec_bytes(v)).sum::<usize>())
             .saturating_add(vec_bytes(&r.baselines))
             .saturating_add(vec_bytes(&r.letter_spacings))
+            .saturating_add(vec_bytes(&r.word_spacings))
+            .saturating_add(vec_bytes(&r.widths))
             .saturating_add(vec_bytes(&r.scripts))
             .saturating_add(r.scripts.iter().map(|(_, v)| stack_bytes(v)).sum::<usize>())
             .saturating_add(vec_bytes(&r.family_primary_lens)).saturating_add(vec_bytes(&r.family_style_indices))

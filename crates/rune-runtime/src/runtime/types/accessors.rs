@@ -177,6 +177,9 @@ impl Node {
             true
         }
     }
+    #[inline] #[doc(hidden)] pub fn font_synthesis(&self) -> crate::text::FontSynthesis {
+        self.cold.get().and_then(|c| c.rare.get()).map_or(crate::text::FontSynthesis::ALL, |r| r.font_synthesis)
+    }
     #[inline(always)] #[doc(hidden)] pub const fn collapsing(&self) -> bool { self.flags.has(NodeFlags::COLLAPSING) }
     /// Effective rectangular clip axes for children (`None` when neither clipped nor scrollable).
     /// Scroll viewports always clip both axes to their viewport rect.

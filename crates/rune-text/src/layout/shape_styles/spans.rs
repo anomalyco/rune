@@ -221,6 +221,8 @@ pub(crate) struct ResolvedSpanStyles {
     pub(crate) baselines: Vec<(Range<usize>, f32, bool)>,
     /// Per-`SpanStyle` letter-spacing overrides `(clamped_range, spacing_pt)`.
     pub(crate) letter_spacings: Vec<(Range<usize>, f32)>,
+    pub(crate) word_spacings: Vec<(Range<usize>, f32)>,
+    pub(crate) widths: Vec<(Range<usize>, crate::FontWidth)>,
     /// Per-`SpanStyle` content language overrides `(clamped_range, language)`.
     pub(crate) locales: Vec<(Range<usize>, crate::Language)>,
     /// Per-script fallback stacks `(subrange, stack)` with each run's own families first,
@@ -241,6 +243,8 @@ impl ResolvedSpanStyles {
         clear_vec(&mut self.features);
         clear_vec(&mut self.baselines);
         clear_vec(&mut self.letter_spacings);
+        clear_vec(&mut self.word_spacings);
+        clear_vec(&mut self.widths);
         clear_vec(&mut self.locales);
         clear_vec(&mut self.scripts);
         clear_vec(&mut self.script_primary_lens);
@@ -255,6 +259,8 @@ impl ResolvedSpanStyles {
             + self.features.capacity()
             + self.baselines.capacity()
             + self.letter_spacings.capacity()
+            + self.word_spacings.capacity()
+            + self.widths.capacity()
             + self.locales.capacity()
             + self.scripts.capacity()
             + self.script_primary_lens.capacity()
@@ -464,6 +470,8 @@ impl TextSystem {
             if let Some(ls) = s.span_letter_spacing() {
                 resolved.letter_spacings.push((range.clone(), ls));
             }
+            if let Some(ws) = s.span_word_spacing() { resolved.word_spacings.push((range.clone(), ws)); }
+            if let Some(fw) = s.span_font_width() { resolved.widths.push((range.clone(), fw)); }
             if let Some(slang) = s.span_lang() {
                 resolved.locales.push((range, slang));
             }

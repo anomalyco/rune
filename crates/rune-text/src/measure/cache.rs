@@ -764,6 +764,7 @@ pub(super) fn get_or_measure_with_scope(
     options: RichLayoutOptions,
     compute: impl FnOnce(&mut TextSystem) -> ((f32, f32), bool),
 ) -> (f32, f32) {
+    if !options.has_default_font_extras() { let (out, mutated) = compute(t); if mutated { *scope = scope_of(t); } return out; }
     let max_width_bits = normalize_max_width(max_width);
     let meta = MeasureKey {
         kind,

@@ -53,6 +53,7 @@ impl Clone for ElRare {
             unmirrored: self.unmirrored,
             lang: self.lang,
             text_wrap: self.text_wrap,
+            font_synthesis: self.font_synthesis,
             width_leads: self.width_leads,
             instant_entrances: self.instant_entrances,
             mount_whole: self.mount_whole,

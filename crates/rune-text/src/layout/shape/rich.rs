@@ -18,7 +18,7 @@ use crate::layout::shape_styles::SpanLetterSpacings;
 use crate::{BreakReason, HangingIndent, SpanStyle};
 
 use super::super::compose::{
-    ComposeScratch, InlineFeatures, Prop, SpanArena, push_inline_boxes, push_span_props,
+    ComposeScratch, InlineFeatures, Prop, ResolvedVariations, SpanArena, push_inline_boxes, push_span_props,
     resolve_default_features, resolve_family_stack, resolve_family_stack_split,
 };
 use super::super::*;
@@ -45,13 +45,7 @@ impl TrakSpacing {
 
 #[inline]
 fn same_span_style_attrs(a: &SpanStyle, b: &SpanStyle) -> bool {
-    a.span_family() == b.span_family()
-        && a.span_features() == b.span_features()
-        && a.span_baseline_offset().map(f32::to_bits) == b.span_baseline_offset().map(f32::to_bits)
-        && a.span_expand_line_height() == b.span_expand_line_height()
-        && a.span_line_height_mode() == b.span_line_height_mode()
-        && a.span_letter_spacing().map(f32::to_bits) == b.span_letter_spacing().map(f32::to_bits)
-        && a.span_lang() == b.span_lang()
+    a.same_attrs(b)
 }
 
 /// Borrows `styles` when empty, all-ineffective, or already sorted, disjoint, and non-coalescable,
@@ -246,11 +240,13 @@ pub(super) fn run_build_pass(
     };
     let mut default_span = SpanInput::plain(ctx.sans_ids.clone(), style.size * ctx.scale);
     default_span.weight = FontWeight::new(style.weight);
+    default_span.width = ctx.spec.font_width;
     default_span.font_style = if style.italic { FontStyle::Italic } else { FontStyle::Normal };
     default_span.line_height = default_lh;
     default_span.vertical_align = default_va;
     default_span.letter_spacing = ctx.base_spacing * ctx.scale;
-    default_span.word_spacing = if ctx.fit { -justify::BASE_EM * style.size * ctx.scale } else { 0.0 };
+    let base_ws = if ctx.fit { -justify::BASE_EM * style.size * ctx.scale } else { 0.0 };
+    default_span.word_spacing = if ctx.spec.word_spacing == 0.0 { base_ws } else { base_ws + ctx.spec.word_spacing * ctx.scale };
     default_span.locale = ctx.engine_lang;
     default_span.features = default_feats.as_slice();
     default_span.variations = ctx.default_vars;
@@ -312,6 +308,13 @@ pub(super) fn run_build_pass(
                 )
             },
         );
+        if !ctx.spec.font_synthesis.is_all()
+            && let Some(s) = std::sync::Arc::get_mut(&mut shaped)
+        {
+            for face in &mut s.faces {
+                ctx.spec.font_synthesis.apply(&mut face.synthesis);
+            }
+        }
         **final_certified_ascii = sys.engine_scratch.shaper.take_last_certified_ascii_table();
         if !sys.family_size_adjust.is_empty()
             && apply_family_size_adjust(
@@ -360,6 +363,18 @@ fn populate_span_arena(
         ctx.rel_ratio, mono_stack_idx, mono_feats_idx, ctx.base_axes, ctx.base_spacing,
         ctx.mono_style, corrected, ctx.scratch,
     );
+    for &(ref range, width) in &ctx.scratch.resolved_styles.widths {
+        arena.push(range.clone(), Prop::Width(width));
+    }
+    if ctx.flat_styles.iter().any(|s| !s.span_variations().is_empty()) {
+        for (range, vars) in crate::layout::shape_styles::resolve_span_style_variations(
+            ctx.text, ctx.spec.spans, ctx.flat_styles, style, ctx.base_axes,
+            &ctx.scratch.span_axes, ctx.default_vars,
+        ) {
+            let vi = arena.intern_variations(ResolvedVariations::Many(vars));
+            arena.push(range, Prop::Variations(vi));
+        }
+    }
     for ov in pass.family_overrides {
         let reenable = !ov.is_mono && style.tracking == 0.0 && corrected;
         let fi = arena.intern_features(InlineFeatures::from_slice_with_ligatures(&ov.features, reenable));
@@ -403,6 +418,7 @@ fn populate_span_arena(
     }
     for (range, v) in &ctx.span_ls.pushed { arena.push(range.clone(), Prop::LetterSpacing(*v * scale)); }
     for (range, v) in pass.exact { arena.push(range.clone(), Prop::LetterSpacing(*v * scale)); }
+    for (range, v) in &ctx.scratch.resolved_styles.word_spacings { arena.push(range.clone(), Prop::WordSpacing(*v * scale)); }
     for (range, v) in ctx.widen { arena.push(range.clone(), Prop::WordSpacing(*v * scale)); }
     let exact_map = if pass.bold.is_empty() || pass.exact.is_empty() {
         SpanMap::empty()
@@ -643,6 +659,7 @@ impl TextSystem {
             });
         }
         let bolds = corr.system
+            && ctx.spec.font_synthesis.weight
             && (style.weight >= 600.0 || spans.iter().any(|s| s.weight.is_some_and(|w| w >= 600.0)));
         let bold = if bolds {
             let wanted = |at: usize| corr.weight_map.get(at).unwrap_or(style.weight);

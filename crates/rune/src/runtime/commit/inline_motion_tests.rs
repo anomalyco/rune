@@ -86,7 +86,7 @@ fn inline_instant_motion_skips_node_cold_and_unblocks_plain_reuse() {
     let empty_meta = || source::ColdMeta {
         custom_role: None, trace_namespace: None, text_wrap: None, memo: None,
         window_drag: crate::el::WindowDrag::None, ime_purpose: crate::ImePurpose::Normal,
-        motion_overflow: None, hover_within_overflow: None, lang_overflow: None,
+        motion_overflow: None, hover_within_overflow: None, lang_overflow: None, font_synthesis: crate::text::FontSynthesis::ALL,
         mirror: false, mirror_shadows: false, pixel_aspect: None, aspect_fit: None,
         input: None, focus: crate::cold::Cold::NONE, static_scale: 1.0, time_scale: 1.0,
         scroll_chrome: None,

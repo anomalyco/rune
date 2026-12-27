@@ -166,6 +166,8 @@ impl NodeCold {
     #[doc(hidden)] pub hover_within_overflow: Option<Box<(Anim, Anim)>>,
     /// Overflow language when `Node::lang_idx == NodeTables::OVERFLOW`.
     #[doc(hidden)] pub lang_overflow: Option<crate::text::Language>,
+    /// Resolved inherited `El::font_synthesis` policy (default `FontSynthesis::ALL`).
+    #[doc(hidden)] pub font_synthesis: crate::text::FontSynthesis,
     /// Declarative native scroll-chrome driver registered via `PathBind::native_scroll_chrome`.
     #[doc(hidden)] pub scroll_chrome: Option<Rc<dyn crate::present::ScrollChromeDriver>>,
     #[cfg(debug_assertions)]
@@ -429,6 +431,7 @@ impl crate::cold::Empty for NodeRare {
         motion_overflow: None,
         hover_within_overflow: None,
         lang_overflow: None,
+        font_synthesis: crate::text::FontSynthesis::ALL,
         scroll_chrome: None,
         #[cfg(debug_assertions)]
         scroll_source: None,

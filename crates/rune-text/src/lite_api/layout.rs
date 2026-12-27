@@ -11,7 +11,7 @@ use super::engine::{Alignment, BrokenParagraph};
 use super::locales::Language;
 use super::styles::LineHeightMode;
 
-pub use rune_text_types::{TextBoxEdge, TextBoxOver, TextBoxTrim, TextBoxUnder, TextWrap, WordBreak};
+pub use rune_text_types::{FontSynthesis, FontWidth, TextBoxEdge, TextBoxOver, TextBoxTrim, TextBoxUnder, TextWrap, WordBreak};
 pub use rune_text_types::spec::{ColumnPolicy, DEFAULT_MONO_TAB_COLUMNS, Run, TextColumns};
 
 #[doc(hidden)]
@@ -48,6 +48,9 @@ pub struct RichLayoutOptions {
     word_break: WordBreak,
     text_box_trim: TextBoxTrim,
     text_box_edge: TextBoxEdge,
+    word_spacing_bits: u32,
+    font_width_bits: u32,
+    font_synthesis: FontSynthesis,
     language: Option<Language>,
 }
 
@@ -68,6 +71,9 @@ impl RichLayoutOptions {
             word_break: WordBreak::Normal,
             text_box_trim: TextBoxTrim::None,
             text_box_edge: TextBoxEdge::TEXT,
+            word_spacing_bits: 0,
+            font_width_bits: FontWidth::NORMAL.ratio().to_bits(),
+            font_synthesis: FontSynthesis::ALL,
             language: None,
         }
     }
@@ -81,6 +87,24 @@ impl RichLayoutOptions {
     pub fn word_break(mut self, mode: WordBreak) -> Self { self.word_break = mode; self }
     pub fn text_box_trim(mut self, trim: TextBoxTrim) -> Self { self.text_box_trim = trim; self }
     pub fn text_box_edge(mut self, over: TextBoxOver, under: TextBoxUnder) -> Self { self.text_box_edge = TextBoxEdge::new(over, under); self }
+    pub fn word_spacing(mut self, points: f32) -> Self {
+        let v = if points.is_finite() && points != 0.0 { points } else { 0.0 };
+        self.word_spacing_bits = v.to_bits();
+        self
+    }
+    pub fn font_width(mut self, width: FontWidth) -> Self {
+        self.font_width_bits = width.sanitized().ratio().to_bits();
+        self
+    }
+    pub const fn font_synthesis(mut self, weight: bool, style: bool) -> Self {
+        self.font_synthesis = FontSynthesis::new(weight, style);
+        self
+    }
+    #[doc(hidden)]
+    pub const fn with_font_synthesis(mut self, synthesis: FontSynthesis) -> Self {
+        self.font_synthesis = synthesis;
+        self
+    }
     pub fn language(mut self, tag: impl AsRef<str>) -> Self {
         let t = tag.as_ref().trim();
         if t.is_empty() {

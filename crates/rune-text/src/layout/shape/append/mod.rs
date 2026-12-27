@@ -199,7 +199,7 @@ fn spec_is_eligible(
         && base != BaseDirection::Rtl
         && spec.word_break == WordBreak::Normal
         && !spec.balance
-        && spec.text_box_trim == crate::TextBoxTrim::None
+        && spec.text_box_trim == crate::TextBoxTrim::None && spec.has_default_font_extras()
         && spec.inline_boxes.is_empty()
         && spec.line_layouts.is_empty()
         && spec.code_block == CodeBlockLayout::DEFAULT

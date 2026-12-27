@@ -128,6 +128,7 @@ impl TextSystem {
             && no_inline_extras
             && spans.is_empty()
             && span_styles.is_empty()
+            && spec.has_default_font_extras()
             && style.size > 0.0
             && self.font_state.script_fallbacks.is_empty()
             && (scan.is_ascii || !matches!(style.family, Family::Mono | Family::SystemMono))
@@ -288,7 +289,7 @@ impl TextSystem {
 
         let can_record_incr = keep != Keep::Secret
             && !spec.redacted
-            && spec.word_break == crate::WordBreak::Normal
+            && spec.word_break == crate::WordBreak::Normal && spec.has_default_font_extras()
             && stamp_id
             && text.len() >= incremental::MIN_INCR_TEXT_BYTES
             && text.len() <= incremental::MAX_INCR_TEXT_BYTES
@@ -329,6 +330,7 @@ impl TextSystem {
         } else {
             Vec::new()
         };
+        if !spec.font_synthesis.weight { pre_bold.clear(); }
         let mut final_default_span: Option<incremental::OwnedDefaultSpan> = None;
         let mut final_certified_ascii = None;
         let mut arena = std::mem::take(&mut scratch.arena);
@@ -368,12 +370,16 @@ impl TextSystem {
             &mut es.analysis,
         );
         prepare::ensure_pre_trak_zero_spacing(scan, text, is_secret, first_tab, spans, flat_styles, no_inline_extras, inline_boxes, system, mono_style, base_trak, &mut scratch.zero_spacing, &mut zero_spacing_ready);
-        let (pre_trak_eligible, pre_exact) = self.prepare_pre_trak(
-            scan, text, is_secret, first_tab, spans, flat_styles, no_inline_extras, inline_boxes,
-            system, mono_style, base_trak, base_spacing, style, scale, fit, wrap_anywhere,
-            engine_lang, predicted_tracked, &sans_ids, &pua_stacks, &pua_routed, &span_ls,
-            &given_map, scratch, &mut arena, |t, sz, on| trak_spacing.eval(t, sz, on),
-        );
+        let (pre_trak_eligible, pre_exact) = if spec.has_default_font_extras() {
+            self.prepare_pre_trak(
+                scan, text, is_secret, first_tab, spans, flat_styles, no_inline_extras, inline_boxes,
+                system, mono_style, base_trak, base_spacing, style, scale, fit, wrap_anywhere,
+                engine_lang, predicted_tracked, &sans_ids, &pua_stacks, &pua_routed, &span_ls,
+                &given_map, scratch, &mut arena, |t, sz, on| trak_spacing.eval(t, sz, on),
+            )
+        } else {
+            (false, Vec::new())
+        };
         let applied_pre_exact = !pre_exact.is_empty();
         let mut zero_spacing = std::mem::take(&mut scratch.zero_spacing);
         let build_ctx = rich::BuildCtx {

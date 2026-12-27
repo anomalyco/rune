@@ -158,6 +158,7 @@ impl<'a> PaddedCodeParams<'a> {
             && self.pad_letter_spacing.is_none_or(f32::is_finite)
             && self.code_weight.is_none_or(f32::is_finite)
             && self.code_size.is_none_or(|s| s.is_finite() && s > 0.0)
+            && self.options.has_default_font_extras()
     }
 
     #[inline]

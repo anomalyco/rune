@@ -19,7 +19,7 @@ pub use rune_text_types::span::{
 };
 pub(crate) use rune_text_types::span::{
     HIDDEN_SIZE, PILL_BARE, PILL_BOX, SPAN_BOX, flatten_span_styles, is_slice_sorted_disjoint,
-    layout_spans, merge_features, pill_index, resolve_layout_spans,
+    layout_spans, merge_features, merge_variations, pill_index, resolve_layout_spans,
 };
 
 /// Static OpenType ligature-enable slice used when `trak` tracking correction requires re-enabling

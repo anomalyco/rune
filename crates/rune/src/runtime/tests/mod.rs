@@ -116,6 +116,7 @@ mod stream_pace;
 mod text_align_y;
 mod text_columns;
 mod text_effects;
+mod text_font_extras;
 mod text_glide;
 mod text_gradient;
 mod text_highlight_caret;

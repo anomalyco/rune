@@ -240,6 +240,9 @@ impl PortalFlags {
     pub const OWNER_INSTANT_CHANGES: u16 = 1 << 7;
     #[doc(hidden)] pub const OWNER_INSTANT_ENTRANCES: u16 = 1 << 8;
     pub const OWNER_LANG_SET: u16 = 1 << 9;
+    #[doc(hidden)] pub const OWNER_FONT_SYNTH_SET: u16 = 1 << 10;
+    #[doc(hidden)] pub const OWNER_NO_SYNTH_WEIGHT: u16 = 1 << 11;
+    #[doc(hidden)] pub const OWNER_NO_SYNTH_STYLE: u16 = 1 << 12;
 
     #[inline]
     #[doc(hidden)] pub const fn from_bits(bits: u16) -> Self {
@@ -328,6 +331,18 @@ impl PortalMeta {
     #[inline]
     #[doc(hidden)] pub const fn owner_lang_set(&self) -> bool {
         self.flags.has(PortalFlags::OWNER_LANG_SET)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub const fn owner_font_synthesis(&self) -> Option<crate::text::FontSynthesis> {
+        if self.flags.has(PortalFlags::OWNER_FONT_SYNTH_SET) {
+            Some(crate::text::FontSynthesis::new(
+                !self.flags.has(PortalFlags::OWNER_NO_SYNTH_WEIGHT),
+                !self.flags.has(PortalFlags::OWNER_NO_SYNTH_STYLE),
+            ))
+        } else {
+            None
+        }
     }
 }
 

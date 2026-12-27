@@ -8,7 +8,8 @@ use std::fmt;
 use std::ops::Range;
 
 use rune_core::tok::Family;
-use crate::engine_types::Feature;
+use crate::engine_types::{Feature, Variation};
+use crate::locale::FontWidth;
 
 /// Finite logical-point value stored as canonical IEEE-754 bits (`-0.0` normalized to `0.0`) so
 /// [`SpanStyle`] remains `Eq + Hash` while formatting as a readable `f32`.
@@ -32,6 +33,34 @@ impl FinitePt {
 impl fmt::Debug for FinitePt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.get().fmt(f)
+    }
+}
+
+/// Deduplicated OpenType variation settings with canonical finite `f32` values (`-0.0` normalized
+/// to `0.0`) so [`SpanStyle`] stays `Eq + Hash` while [`SpanStyle::span_variations`] borrows a
+/// plain `&[([u8; 4], f32)]` slice.
+#[derive(Clone, Debug, Default)]
+struct VariationList(Vec<([u8; 4], f32)>);
+
+impl PartialEq for VariationList {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(&other.0)
+                .all(|(&(ta, va), &(tb, vb))| ta == tb && va.to_bits() == vb.to_bits())
+    }
+}
+
+impl Eq for VariationList {}
+
+impl std::hash::Hash for VariationList {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.len().hash(state);
+        for &(tag, value) in &self.0 {
+            (tag, value.to_bits()).hash(state);
+        }
     }
 }
 
@@ -280,10 +309,13 @@ pub struct SpanStyle {
     end: u32,
     family: Option<SpanFamily>,
     features: Vec<([u8; 4], u16)>,
+    variations: VariationList,
     baseline_offset: Option<FinitePt>,
     expand_line_height: Option<bool>,
     line_height_mode: Option<LineHeightMode>,
     letter_spacing: Option<FinitePt>,
+    word_spacing: Option<FinitePt>,
+    font_width: Option<FinitePt>,
     lang: Option<crate::Language>,
 }
 
@@ -295,10 +327,13 @@ impl SpanStyle {
             end: end.min(u32::MAX as usize) as u32,
             family: None,
             features: Vec::new(),
+            variations: VariationList::default(),
             baseline_offset: None,
             expand_line_height: None,
             line_height_mode: None,
             letter_spacing: None,
+            word_spacing: None,
+            font_width: None,
             lang: None,
         }
     }
@@ -349,6 +384,33 @@ impl SpanStyle {
         self
     }
 
+    /// Adds or overrides one OpenType variation axis `(tag, value)` (for example `(*b"GRAD", 50.0)`
+    /// or `(*b"slnt", -10.0)`) on top of the element's `TextStyle::variations`. Later tags win.
+    /// Non-finite values (`NaN`, `±inf`) are ignored, and `-0.0` is normalized to `0.0`.
+    pub fn variation(mut self, tag: [u8; 4], value: f32) -> Self {
+        push_variation(&mut self.variations.0, tag, value);
+        self
+    }
+
+    /// Adds or overrides multiple OpenType `(tag, value)` variation axis settings on top of the
+    /// element's `TextStyle::variations`. Later tags win; non-finite values are ignored.
+    pub fn variations(mut self, variations: impl IntoIterator<Item = ([u8; 4], f32)>) -> Self {
+        for (tag, value) in variations {
+            push_variation(&mut self.variations.0, tag, value);
+        }
+        self
+    }
+
+    /// Parses a CSS `font-variation-settings` string (for example `"'GRAD' 50, 'slnt' -10"`) and
+    /// layers its settings on top of this range's variations (and the element's
+    /// `TextStyle::variations`), with later tags winning.
+    pub fn variations_css(mut self, css: &str) -> Self {
+        for var in crate::css::parse_css_variation_list(css).flatten() {
+            push_variation(&mut self.variations.0, var.tag, var.value);
+        }
+        self
+    }
+
     /// Shifts this range's baseline by `points` logical points relative to the paragraph baseline
     /// (positive raises glyphs for superscripts; negative lowers glyphs for subscripts).
     ///
@@ -394,6 +456,31 @@ impl SpanStyle {
         self
     }
 
+    /// Overrides the element's word spacing (`El::word_spacing`) with `points` logical points
+    /// added to each word separator over this range, matching CSS `word-spacing`.
+    ///
+    /// Non-finite values (`NaN`, `±inf`) are ignored, and `-0.0` is normalized to `0.0`. Passing
+    /// `0.0` explicitly resets an earlier overlapping override or element word spacing back to
+    /// `0.0`.
+    pub fn word_spacing(mut self, points: f32) -> Self {
+        if let Some(pt) = FinitePt::new(points) {
+            self.word_spacing = Some(pt);
+        }
+        self
+    }
+
+    /// Overrides the element's font width (`El::font_width`) for face matching and the variable
+    /// `wdth` axis over this range, matching CSS `font-stretch` / `font-width`.
+    ///
+    /// Non-finite or non-positive widths are ignored; valid ratios are clamped to `0.01..=100.0`.
+    pub fn font_width(mut self, width: FontWidth) -> Self {
+        let ratio = width.ratio();
+        if ratio.is_finite() && ratio > 0.0 {
+            self.font_width = FinitePt::new(ratio.clamp(0.01, 100.0));
+        }
+        self
+    }
+
     /// Overrides the content language (BCP 47 tag, such as `"ja"`, `"zh-Hant"`, or `"fr"`) for
     /// this range. Empty or malformed tags are ignored.
     pub fn lang(mut self, tag: impl AsRef<str>) -> Self {
@@ -431,6 +518,11 @@ impl SpanStyle {
         &self.features
     }
 
+    /// The OpenType `(tag, value)` variation axis overrides for this range, in application order.
+    pub fn span_variations(&self) -> &[([u8; 4], f32)] {
+        &self.variations.0
+    }
+
     /// The inline baseline offset override in logical points (positive = raised, negative =
     /// lowered), if any.
     pub fn span_baseline_offset(&self) -> Option<f32> {
@@ -458,21 +550,33 @@ impl SpanStyle {
         self.letter_spacing.map(FinitePt::get)
     }
 
+    /// The per-range word-spacing override in logical points, if any.
+    pub fn span_word_spacing(&self) -> Option<f32> {
+        self.word_spacing.map(FinitePt::get)
+    }
+
+    /// The per-range [`FontWidth`] override, if any.
+    pub fn span_font_width(&self) -> Option<FontWidth> {
+        self.font_width.map(|pt| FontWidth::from_ratio(pt.get()))
+    }
+
     /// The canonical BCP 47 language override for this range, if any.
     pub const fn span_lang(&self) -> Option<crate::Language> {
         self.lang
     }
 
-    /// Whether this range sets a font family, at least one OpenType feature, a baseline offset,
-    /// a line-height mode override, or letter spacing.
+    /// Whether this range sets any style override on a non-empty byte range.
     pub fn has_effect(&self) -> bool {
         self.start < self.end
             && (self.family.is_some()
                 || !self.features.is_empty()
+                || !self.variations.0.is_empty()
                 || self.baseline_offset.is_some()
                 || self.expand_line_height.is_some()
                 || self.line_height_mode.is_some()
                 || self.letter_spacing.is_some()
+                || self.word_spacing.is_some()
+                || self.font_width.is_some()
                 || self.lang.is_some())
     }
 
@@ -484,18 +588,22 @@ impl SpanStyle {
             end,
             family: self.family.clone(),
             features: self.features.clone(),
+            variations: self.variations.clone(),
             baseline_offset: self.baseline_offset,
             expand_line_height: self.expand_line_height,
             line_height_mode: self.line_height_mode,
             letter_spacing: self.letter_spacing,
+            word_spacing: self.word_spacing,
+            font_width: self.font_width,
             lang: self.lang,
         }
     }
 
     /// Returns the subset of this override supported by editable `text_input` fields: preserves
-    /// `start`, `end`, `family`, `features`, and `letter_spacing`, clears vertical line-box
-    /// overrides (`baseline_offset`, `expand_line_height`, `line_height_mode`), and returns
-    /// `Some(out)` only when `out.has_effect()`.
+    /// `start`, `end`, `family`, `features`, `variations`, `letter_spacing`, `word_spacing`,
+    /// `font_width`, and `lang`, clears vertical line-box overrides (`baseline_offset`,
+    /// `expand_line_height`, `line_height_mode`), and returns `Some(out)` only when
+    /// `out.has_effect()`.
     #[doc(hidden)]
     pub fn for_text_input(&self) -> Option<Self> {
         let out = Self {
@@ -503,25 +611,32 @@ impl SpanStyle {
             end: self.end,
             family: self.family.clone(),
             features: self.features.clone(),
+            variations: self.variations.clone(),
             baseline_offset: None,
             expand_line_height: None,
             line_height_mode: None,
             letter_spacing: self.letter_spacing,
+            word_spacing: self.word_spacing,
+            font_width: self.font_width,
             lang: self.lang,
         };
         out.has_effect().then_some(out)
     }
 
-    /// Retained heap bytes owned by this override (named family buffer + OpenType features buffer).
+    /// Retained heap bytes owned by this override (named family, features, and variations buffers).
     #[doc(hidden)]
     pub fn heap_bytes(&self) -> usize {
         let family_bytes = match &self.family {
             Some(SpanFamily::Named(s)) => s.capacity(),
             _ => 0,
         };
-        family_bytes.saturating_add(
-            self.features.capacity().saturating_mul(std::mem::size_of::<([u8; 4], u16)>()),
-        )
+        family_bytes
+            .saturating_add(
+                self.features.capacity().saturating_mul(std::mem::size_of::<([u8; 4], u16)>()),
+            )
+            .saturating_add(
+                self.variations.0.capacity().saturating_mul(std::mem::size_of::<([u8; 4], f32)>()),
+            )
     }
 }
 
@@ -576,25 +691,74 @@ pub fn merge_features(
     out
 }
 
+/// Inserts or updates a finite `(tag, value)` variation axis in `list`, normalizing `-0.0` to
+/// `0.0` and letting later values win while keeping the first position of a repeated tag.
+#[doc(hidden)]
+pub fn push_variation(list: &mut Vec<([u8; 4], f32)>, tag: [u8; 4], value: f32) {
+    if !value.is_finite() {
+        return;
+    }
+    let canonical = if value == 0.0 { 0.0 } else { value };
+    if let Some(existing) = list.iter_mut().find(|(t, _)| *t == tag) {
+        existing.1 = canonical;
+    } else {
+        list.push((tag, canonical));
+    }
+}
+
+/// Layers `extra` OpenType variation axes on top of `base`. Later tags override earlier tags of
+/// the same 4-byte code.
+#[doc(hidden)]
+pub fn merge_variations(base: &[Variation], extra: &[([u8; 4], f32)]) -> Vec<Variation> {
+    let mut out = Vec::with_capacity(base.len() + extra.len());
+    for &v in base {
+        if let Some(existing) = out.iter_mut().find(|e: &&mut Variation| e.tag == v.tag) {
+            existing.value = v.value;
+        } else {
+            out.push(v);
+        }
+    }
+    for &(tag, value) in extra {
+        if !value.is_finite() {
+            continue;
+        }
+        let canonical = if value == 0.0 { 0.0 } else { value };
+        if let Some(existing) = out.iter_mut().find(|e| e.tag == tag) {
+            existing.value = canonical;
+        } else {
+            out.push(Variation::new(tag, canonical));
+        }
+    }
+    out
+}
+
 impl SpanStyle {
-    fn same_attrs(&self, other: &Self) -> bool {
+    /// Whether `self` and `other` carry identical style attributes (ignoring `start..end`).
+    #[doc(hidden)]
+    pub fn same_attrs(&self, other: &Self) -> bool {
         let Self {
             start: _,
             end: _,
             family,
             features,
+            variations,
             baseline_offset,
             expand_line_height,
             line_height_mode,
             letter_spacing,
+            word_spacing,
+            font_width,
             lang,
         } = other;
         self.family == *family
             && self.features == *features
+            && self.variations == *variations
             && self.baseline_offset == *baseline_offset
             && self.expand_line_height == *expand_line_height
             && self.line_height_mode == *line_height_mode
             && self.letter_spacing == *letter_spacing
+            && self.word_spacing == *word_spacing
+            && self.font_width == *font_width
             && self.lang == *lang
     }
 }
@@ -654,6 +818,9 @@ pub fn flatten_span_styles(styles: &[SpanStyle]) -> Vec<SpanStyle> {
             for &(tag, value) in &s.features {
                 push_feature(&mut merged.features, tag, value);
             }
+            for &(tag, value) in &s.variations.0 {
+                push_variation(&mut merged.variations.0, tag, value);
+            }
             if s.baseline_offset.is_some() {
                 merged.baseline_offset = s.baseline_offset;
             }
@@ -665,6 +832,12 @@ pub fn flatten_span_styles(styles: &[SpanStyle]) -> Vec<SpanStyle> {
             }
             if s.letter_spacing.is_some() {
                 merged.letter_spacing = s.letter_spacing;
+            }
+            if s.word_spacing.is_some() {
+                merged.word_spacing = s.word_spacing;
+            }
+            if s.font_width.is_some() {
+                merged.font_width = s.font_width;
             }
             if s.lang.is_some() {
                 merged.lang = s.lang;

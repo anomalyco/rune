@@ -668,7 +668,7 @@ impl TextSystem {
         let input = TextInput {
             mono_tab_columns: options.mono_tab_columns_value(),
             line_height_mode: options.line_height_mode_value(),
-            word_break: options.word_break_value(),
+            word_break: options.word_break_value(), word_spacing: options.word_spacing_value(), font_width: options.font_width_value(), font_synthesis: options.font_synthesis_value(),
             wrap_anywhere: options.is_wrap_anywhere(),
             dir: options.text_dir_value(),
             language: options.language_value(),

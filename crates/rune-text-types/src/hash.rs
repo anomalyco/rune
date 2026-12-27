@@ -495,6 +495,26 @@ pub fn mix_text_box_trim(key: u64, trim: TextBoxTrim, edge: TextBoxEdge) -> u64 
     h.finish()
 }
 
+/// Mixes non-default element word spacing, font width, and font-synthesis policy into a
+/// [`shape_key`]. Returns `key` unchanged when all three match their defaults, keeping plain text
+/// keys bit-identical.
+#[doc(hidden)]
+pub fn mix_font_extras(
+    key: u64,
+    word_spacing: f32,
+    font_width: crate::FontWidth,
+    font_synthesis: crate::FontSynthesis,
+) -> u64 {
+    if word_spacing == 0.0 && font_width == crate::FontWidth::NORMAL && font_synthesis.is_all() {
+        return key;
+    }
+    let ws_bits = if word_spacing == 0.0 { 0u32 } else { word_spacing.to_bits() };
+    let mut h = KeyHasher::default();
+    (key, 0x666f_6e74_6578_7401u64, ws_bits, font_width.ratio().to_bits(), font_synthesis.bits())
+        .hash(&mut h);
+    h.finish()
+}
+
 /// Mixes an explicit per-element content [`Language`] into a [`shape_key`]. Returns `key`
 /// unchanged when `language` is `None`, keeping plain text keys bit-identical.
 #[doc(hidden)]

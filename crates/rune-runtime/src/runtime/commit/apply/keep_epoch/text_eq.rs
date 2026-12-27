@@ -90,7 +90,7 @@ fn same_text_extra(a: &crate::cold::Cold<crate::el::TextExtra>, b: &crate::cold:
         hanging_indent, line_layouts, middle_truncate, middle_truncate_options, ellipsis, ellipsis_el, strikes, double_strikes,
         double_underlines, overlines, text_decorations, span_boxes, case_ranges, concealed, replacements,
         source_uncopied, a11y_replacements, source_a11y_replacements,
-        font_features, line_height_mode, word_break, text_wrap, text_box_trim, text_box_edge, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
+        font_features, line_height_mode, word_break, text_wrap, text_box_trim, text_box_edge, word_spacing, font_width, font_synthesis, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
         line_fills, blocks, soft_breaks, pills, pill_colors, rich_style,
         text_stroke, text_shadows, code_block_style, text_gradient, text_path, copy_edit, grid_cell_extras,
     } = &**b;
@@ -141,6 +141,9 @@ fn same_text_extra(a: &crate::cold::Cold<crate::el::TextExtra>, b: &crate::cold:
         && a.text_wrap == *text_wrap
         && a.text_box_trim == *text_box_trim
         && a.text_box_edge == *text_box_edge
+        && a.word_spacing.to_bits() == word_spacing.to_bits()
+        && a.font_width.ratio().to_bits() == font_width.ratio().to_bits()
+        && a.font_synthesis == *font_synthesis
         && a.text_columns.hash_bits() == text_columns.hash_bits()
         && a.inline_boxes == *inline_boxes
         && a.inline_anchors == *inline_anchors

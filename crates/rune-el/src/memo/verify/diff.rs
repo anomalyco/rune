@@ -467,6 +467,9 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         && ra.text_wrap == rb.text_wrap
         && ra.text_box_trim == rb.text_box_trim
         && ra.text_box_edge == rb.text_box_edge
+        && ra.word_spacing.to_bits() == rb.word_spacing.to_bits()
+        && ra.font_width.ratio().to_bits() == rb.font_width.ratio().to_bits()
+        && ra.font_synthesis == rb.font_synthesis
         && ra.text_columns == rb.text_columns
         && ra.inline_boxes == rb.inline_boxes
         && ra.inline_anchors == rb.inline_anchors

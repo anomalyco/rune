@@ -290,6 +290,23 @@ fn prepare_node_text(
     {
         ts.set_text_wrap_mode(mode);
     }
+    if text.as_deref().is_some_and(|t| t.cold.font_synthesis != header.font_synthesis)
+        && let Some(t) = text.as_mut()
+    {
+        if header.font_synthesis.is_all() {
+            if let Some(extra) = t
+                .cold
+                .get_mut_if_some()
+                .and_then(|c| c.rare.get_mut_if_some())
+                .and_then(|r| r.extra.get_mut_if_some())
+            {
+                extra.font_synthesis = header.font_synthesis;
+            }
+        } else {
+            t.cold.font_synthesis = header.font_synthesis;
+        }
+        t.clear_shape();
+    }
     let mut m = prepare_text(
         text,
         input,

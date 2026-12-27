@@ -375,6 +375,7 @@ impl TextSystem {
             let k = hash::mix_line_height_mode(k, spec.line_height_mode);
             let k = hash::mix_word_break(k, spec.word_break);
             let k = hash::mix_text_box_trim(k, spec.text_box_trim, spec.text_box_edge);
+            let k = hash::mix_font_extras(k, spec.word_spacing, spec.font_width, spec.font_synthesis);
             let k = hash::mix_language(k, spec.language);
             hash::byte_ordered(hash::directed(k, base), byte_order)
         });

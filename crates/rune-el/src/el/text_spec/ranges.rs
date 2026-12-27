@@ -691,6 +691,9 @@ impl TextSpec {
                 extra.text_wrap = None;
                 extra.text_box_trim = crate::text::TextBoxTrim::None;
                 extra.text_box_edge = crate::text::TextBoxEdge::TEXT;
+                extra.word_spacing = 0.0;
+                extra.font_width = crate::text::FontWidth::NORMAL;
+                extra.font_synthesis = crate::text::FontSynthesis::ALL;
             }
         }
         self.cold.secure_concealed = true;
