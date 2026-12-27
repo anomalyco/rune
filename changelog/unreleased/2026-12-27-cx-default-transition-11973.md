@@ -1,0 +1,1 @@
+- **Configurable default enter/exit transition (`Cx::default_transition`).** Views can now call `cx.default_transition(transition)` (for example `Transition::none()`) to change the default for elements without `El::transition`, keeping `Transition::opacity()` when unset or when an element sets `El::transition_motion` / `El::transition_opacity_motion` (#11973).

@@ -184,11 +184,11 @@ fn prune_hovered_unmounted_cold(
 }
 
 #[cold] #[inline(never)]
-fn apply_child_exit_transition_cold(scene: &mut Scene, old: &Node, vis: &Visual, is_exiting: bool) {
+fn apply_child_exit_transition_cold(scene: &mut Scene, old: &Node, vis: &Visual, is_exiting: bool, default_transition: Option<Transition>) {
     if let Some(t) = vis.child_exit.as_deref().copied() { scene.set_transition(old.id, t); }
     if is_exiting { return; }
     let default_enter = || {
-        let t = vis.child_exit.as_deref().copied().or_else(|| old.transition()).unwrap_or_else(Transition::opacity);
+        let t = vis.child_exit.as_deref().copied().unwrap_or_else(|| super::effective_transition(old, default_transition));
         Anim::from(t.springs.enter)
     };
     if let Some(exit) = vis.child_exit_motion.as_deref().copied() {
@@ -399,7 +399,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
     reduced_motion: bool,
     has_sticky: bool,
     tx: &Tx,
-    instant: bool,
+    instant: bool, default_transition: Option<Transition>,
     drew_nothing: &[bool],
     exit_parents: &HashSet<NodeId>,
     park_scene_roots: &[u32],
@@ -507,7 +507,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
         let mut exits = take_exits_scratch();
         plan_hold_layout_collapses(
             &old, tree, &candidates, old_geom, new_geom, scene, taffy, virtuals, flying,
-            reduced_motion, tx, instant, drew_nothing, &scratch.culled, exit_parents, &mut exits,
+            reduced_motion, tx, instant, drew_nothing, &scratch.culled, exit_parents, default_transition, &mut exits,
         );
         let ExitsScratch { plans: collapses, retiring_boxes, cut_unmounted, .. } = &mut *exits;
         for &oi in &candidates {
@@ -669,16 +669,15 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                         old_n.vis.opacity,
                         Corners(old_n.vis.radii()),
                         rune_motion::Color::TRANSPARENT,
-                        None,
-                        false,
-                        0.0,
+                        default_transition,
+                        false, 0.0,
                     );
-                }
+                } else if !is_exiting { super::sync_default_exit_transition(scene, old_n, default_transition); }
                 if let Some(vis) = parent_node.map(|p| &p.vis)
                     && (vis.child_exit.is_some()
                         || (!is_exiting && (vis.child_exit_motion.is_some() || vis.child_exit_opacity_motion.is_some())))
                 {
-                    apply_child_exit_transition_cold(scene, old_n, vis, is_exiting);
+                    apply_child_exit_transition_cold(scene, old_n, vis, is_exiting, default_transition);
                 }
                 scene.remove_delayed(old_n.id, old_n.vis.exit_delay);
                 if !scene.contains(old_n.id) {
@@ -724,7 +723,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                     old_n.vis.opacity,
                     Corners(old_n.vis.radii()),
                     rune_motion::Color::TRANSPARENT,
-                    None,
+                    default_transition,
                     false,
                     0.0,
                 );

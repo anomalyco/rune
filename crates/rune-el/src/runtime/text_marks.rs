@@ -61,6 +61,7 @@ impl Default for cx::ViewDefaults {
             keyboard_shift: Default::default(),
             force_focus_rings: false,
             marks: empty_marks(),
+            default_transition: None,
         }
     }
 }
@@ -86,5 +87,19 @@ impl<S> Cx<S> {
     #[inline(always)]
     pub fn mark_texts(&mut self, marks: impl IntoIterator<Item = TextMark>) {
         self.core.mark_texts(marks);
+    }
+
+    /// Sets the default enter/exit transition for elements in this view that do not call
+    /// [`El::transition`](crate::El::transition).
+    ///
+    /// Defaults to `Transition::opacity()` when unset. Set it on every run of the view (like
+    /// [`Cx::foreground`] and [`Cx::press_cursor`]). Elements that set
+    /// [`El::transition_motion`](crate::El::transition_motion) or
+    /// [`El::transition_opacity_motion`](crate::El::transition_opacity_motion) without an
+    /// explicit [`El::transition`](crate::El::transition) keep falling back to
+    /// `Transition::opacity()` so a `Transition::none()` default does not silently disable them.
+    #[inline(always)]
+    pub fn default_transition(&mut self, transition: rune_motion::Transition) {
+        self.core.defaults.default_transition = Some(transition);
     }
 }

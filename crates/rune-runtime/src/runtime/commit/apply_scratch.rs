@@ -114,6 +114,7 @@ use super::*;
     scene_rect: MRect,
     fit_ride: f32,
     rides_y: &[bool],
+    default_transition: Option<rune_motion::Transition>,
 ) {
     let n = tree.node(i);
     let id = n.id;
@@ -123,7 +124,7 @@ use super::*;
     let parent_id = parent_idx.map(|p| tree.node(p).id);
     let pslot = resolve_parent_slot(parent_slots, tree, scene, parent_idx);
     let rv = if fit_ride != 0.0 && rides_y.get(i).copied().unwrap_or(false) { fit_ride } else { 0.0 };
-    let tr = n.transition();
+    let tr = n.transition().or(default_transition);
     let slot = scene.insert_lazy_resting_with_slot(
         i as u32,
         id,

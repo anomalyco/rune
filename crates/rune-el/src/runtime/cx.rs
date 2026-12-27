@@ -50,7 +50,7 @@ impl Default for Env {
     #[doc(hidden)] pub no_focus_rescue: bool,
     pub keyboard_focus_only: bool, pub keyboard_shift: KeyboardShift,
     #[doc(hidden)] pub force_focus_rings: bool,
-    pub marks: Rc<[super::TextMark]>,
+    pub marks: Rc<[super::TextMark]>, #[doc(hidden)] pub default_transition: Option<rune_motion::Transition>,
 }
 
 pub use rune_core::Waker;
