@@ -1,0 +1,1 @@
+- **Opt-in non-breaking hyphens in `Markdown` inline code (`rune-kit-core`, #12942).** Add `MarkdownStyle::inline_code_keep_hyphens(bool)` (off by default) to keep hyphenated names in inline code from splitting after a hyphen across paragraphs, headings, lists, quotes, and tables, while still breaking at spaces and wrapping names wider than the line.

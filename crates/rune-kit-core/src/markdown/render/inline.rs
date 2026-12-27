@@ -812,7 +812,7 @@ impl Renderer<'_> {
         e = match effective {
             ParaJustify::TotalFit => e.justify_total_fit().no_wrap_ranges(atoms(&resolved)),
             ParaJustify::Greedy => e.justify().wrap_greedy().no_wrap_ranges(atoms(&resolved)),
-            ParaJustify::Ragged => e.wrap_greedy(),
+            ParaJustify::Ragged => super::hyphens::apply_inline_code_hyphens(e.wrap_greedy(), self.s.inline_code_keep_hyphens, &resolved, &shortcuts),
         };
         if self.wrap_anywhere {
             e = e.wrap_anywhere();

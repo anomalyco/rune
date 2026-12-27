@@ -248,3 +248,34 @@ fn single_pass_with_angle_brackets_handles_html_and_claimed_lines() {
     // Display math containing an inequality still ends unclosed at a later HTML block.
     assert!(collect_code_with_lang("$$\na < b\n<div>\n$$\n</div>\n").is_empty());
 }
+
+#[test]
+fn inline_bracket_numeric_citations_stay_text() {
+    for dialect in [Dialect::default(), Dialect::new().math_allow_suffix(true)] {
+        let src = r"The lamp stays on for 30 seconds \[1\]. Two tests cover it \[1, 2\].";
+        let (blocks, ..) = parse_doc_with(src, dialect);
+        let [Block::Para(p)] = blocks.as_slice() else { panic!("{blocks:?}") };
+        assert_eq!(p.text, "The lamp stays on for 30 seconds [1]. Two tests cover it [1, 2].");
+        assert!(p.spans.iter().all(|s| s.2 != Style::Math), "{:?}", p.spans);
+    }
+    for (src, expected) in [
+        (r"See \[x\].", r"\[x\]"),
+        (r"See \[1.5\].", r"\[1.5\]"),
+        (r"See \[x^2 + 1\].", r"\[x^2 + 1\]"),
+        (r"See \[1\] and \[x^2\].", r"\[x^2\]"),
+        (r"See \[1\,2\].", r"\[1\,2\]"),
+    ] {
+        let (blocks, ..) = parse_doc(src, true);
+        let [Block::Para(p)] = blocks.as_slice() else { panic!("{blocks:?}") };
+        let got: Vec<&str> = p
+            .spans
+            .iter()
+            .filter(|s| s.2 == Style::Math)
+            .map(|&(a, b, _)| &p.text[a as usize..b as usize])
+            .collect();
+        assert_eq!(got, [expected], "{src:?}");
+    }
+    // Standalone numeric citation stays text, while multi-line display blocks remain math.
+    assert!(collect_code_with_lang(r"\[1\]").is_empty());
+    assert_eq!(collect_code_with_lang("\\[\n1\n\\]\n"), vec![("1".into(), Some("math".into()))]);
+}

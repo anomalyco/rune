@@ -77,6 +77,8 @@ pub struct MarkdownStyle {
     pub(super) inline_code_scale: f32,
     pub(super) inline_code_weight: f32,
     pub(super) inline_code_pad: f32,
+    /// Whether hyphenated names inside inline code avoid breaking after a hyphen.
+    pub(super) inline_code_keep_hyphens: bool,
     pub(super) shortcut_keycaps: bool,
     pub(super) shortcut_border: Option<Color>,
     pub(super) code_block_pad: [f32; 2],
@@ -136,6 +138,8 @@ pub struct MarkdownStyle {
     pub(super) prose_width: Option<f32>,
     /// Whether top-level blocks capped by `prose_width` stay centred in a wider column.
     pub(super) prose_center: bool,
+    /// Under `prose_center`, whether top-level non-prose blocks keep the full column.
+    pub(super) prose_center_wide_blocks: bool,
     /// Maximum width of prose inside a centred `prose_width` (see
     /// [`MarkdownStyle::prose_text_width`]).
     pub(super) prose_text_width: Option<f32>,
@@ -292,6 +296,7 @@ impl MarkdownStyle {
             inline_code_scale: 0.9,
             inline_code_weight: 400.0,
             inline_code_pad: 3.5,
+            inline_code_keep_hyphens: false,
             shortcut_keycaps: true,
             shortcut_border: k.forced.map(|_| c.text_base),
             code_block_pad: [12.0, 12.0],
@@ -341,6 +346,7 @@ impl MarkdownStyle {
             text_width: None,
             prose_width: None,
             prose_center: false,
+            prose_center_wide_blocks: false,
             prose_text_width: None,
             table_hang_text: false,
             wide_fade: 12.0,

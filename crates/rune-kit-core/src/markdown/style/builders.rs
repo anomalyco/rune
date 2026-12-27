@@ -164,6 +164,16 @@ impl MarkdownStyle {
         /// Room in points between inline code and the edges of its chip. Up to twice a narrow
         /// space's width; what's left of it is the gap between the chip and the text around it.
         [pts] inline_code_pad(pad: f32) => inline_code_pad;
+        /// Whether hyphenated names inside inline code (such as `` `cargo-mutants` ``) stay on one
+        /// line instead of splitting after a hyphen (off by default). Spaces inside inline code
+        /// still break, and a name wider than its whole line still wraps so it does not overflow
+        /// the column. Applies in paragraphs, headings, lists, quotes and tables.
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::MarkdownStyle;
+        /// let _s = MarkdownStyle::neutral(false).inline_code_keep_hyphens(true);
+        /// ```
+        [set] inline_code_keep_hyphens(on: bool) => inline_code_keep_hyphens;
         /// Whether closed, unlinked inline code spans that name only a keyboard shortcut
         /// (`` `⌘⇧K` ``, `` `⌥⌘K` ``, `` `⌘⏎` ``, `` `Esc` ``, `` `Ctrl+Shift+P` ``) render as
         /// inline keycap chips while keeping their authored text on copy (`true` by default).
@@ -239,6 +249,18 @@ impl MarkdownStyle {
         /// let _s = MarkdownStyle::neutral(false).prose_width(696.0).prose_center(true);
         /// ```
         [set] prose_center(on: bool) => prose_center;
+        /// Under [`Self::prose_center`], whether top-level code blocks, diffs, diagrams, images and
+        /// rules keep the full column instead of being capped at [`Self::prose_width`] (off by
+        /// default). Top-level paragraphs, headings, lists and quotes remain centred at
+        /// `prose_width`, and a top-level image narrower than the column is centred in it. Blocks
+        /// inside a list or quote stay inside the prose width, and [`Self::prose_text_width`] and
+        /// tables behave as before. Does nothing without `prose_center` and `prose_width`.
+        ///
+        /// ```no_run
+        /// # use rune_kit_core::MarkdownStyle;
+        /// let _s = MarkdownStyle::neutral(false).prose_width(760.0).prose_center(true).prose_center_wide_blocks(true);
+        /// ```
+        [set] prose_center_wide_blocks(on: bool) => prose_center_wide_blocks;
         /// Under [`Self::prose_center`], caps paragraphs, headings, lists and quotes at `points` wide
         /// from the start edge of the centred [`Self::prose_width`], while other top-level blocks keep
         /// using the whole `prose_width`. Blocks inside a list or quote stay inside `points`. Does

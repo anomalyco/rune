@@ -8,7 +8,7 @@
 
 use std::hash::Hash;
 
-use super::{is_prose_block, list_item_gap};
+use super::{caps_top_level_block, is_prose_block, list_item_gap};
 use crate::markdown::memo::PairHasher;
 use crate::markdown::render::{collapsed, collapsed_bottom};
 use crate::markdown::table::estimate_table_row_height;
@@ -73,7 +73,7 @@ pub(super) fn top_level_avail_width(b: &Block, style: &MarkdownStyle) -> f32 {
         .or(style.prose_width)
         .filter(|w| w.is_finite() && *w > 0.0)
         .unwrap_or(DEFAULT_ESTIMATE_WIDTH);
-    let cap_prose = is_prose_block(b) || (style.prose_center && !matches!(b, Block::Table(_)));
+    let cap_prose = caps_top_level_block(b, style);
     let cap = if is_prose_block(b) { style.prose_cap() } else { style.prose_width };
     let w = match cap.filter(|pw| cap_prose && pw.is_finite() && *pw > 0.0) {
         Some(pw) => base.min(pw),
@@ -458,6 +458,7 @@ pub(in crate::markdown) fn style_estimates_digest(cfg: &Markdown, style: &Markdo
         style.text_width.map(f32_bits),
         style.prose_width.map(f32_bits),
         style.prose_center,
+        style.prose_center_wide_blocks,
         style.prose_text_width.map(f32_bits),
     )
         .hash(&mut h);

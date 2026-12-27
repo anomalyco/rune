@@ -102,7 +102,7 @@ impl Renderer<'_> {
     pub(super) fn append_unattached_trailing(&self, done: El, done_blocks: &[Block]) -> El {
         let Some((_, trailing_child)) = self.trailing_last_line.borrow_mut().take() else { return done };
         let mt = if done_blocks.is_empty() { 0.0 } else { 4.0 };
-        let cap = done_blocks.last().is_some_and(|b| is_prose_block(b) || (self.s.prose_center && !matches!(b, Block::Table(_))));
+        let cap = done_blocks.last().is_some_and(|b| caps_top_level_block(b, self.s));
         done.child(cap_prose_width(row().w_full().justify_end().child(trailing_child), self.s, cap, done_blocks.last().is_some_and(is_prose_block)).mt(mt))
     }
 
@@ -229,7 +229,7 @@ impl Renderer<'_> {
         // measure where a block is capped by it (top-level under `prose_center`, or inside a
         // top-level quote or list, which `prose_width` always caps).
         let cap_w = if top_level && !is_prose_block(b) { s.prose_width } else { s.prose_cap() };
-        let cap_w = cap_w.filter(|_| s.prose_center || !top_level);
+        let cap_w = cap_w.filter(|_| !top_level || caps_top_level_block(b, s));
         let eff_w = match (s.text_width, cap_w) {
             (Some(w), Some(pw)) => Some(w.min(pw)),
             (w, pw) => w.or(pw),
@@ -428,7 +428,14 @@ impl Renderer<'_> {
                 };
                 bidi::directed(self.table(t, pre, head_maps, row_maps, top_level), pre.map_or_else(|| bidi::table_dir(t), |pb| pb.dir))
             }
-            Block::Image { src, alt, title } => self.image(src, alt, title),
+            Block::Image { src, alt, title } => {
+                let img = self.image(src, alt, title);
+                if top_level && s.prose_center && s.prose_center_wide_blocks && s.prose_width.is_some() {
+                    img.self_center()
+                } else {
+                    img
+                }
+            }
             Block::Rule if s.rule.a <= 0.0 => el().w_full().h(0.0),
             Block::Rule => el().role("separator").w_full().h(0.5).fill(s.rule),
             Block::List { .. } | Block::Quote(_) => unreachable!(),
@@ -450,6 +457,11 @@ fn list_container(start: Option<u64>) -> El {
 
 pub(super) fn is_prose_block(b: &Block) -> bool {
     matches!(b, Block::Para(_) | Block::Heading(..) | Block::List { .. } | Block::Quote(_))
+}
+
+/// Whether a top-level block `b` is capped at `s.prose_width`.
+pub(super) fn caps_top_level_block(b: &Block, s: &MarkdownStyle) -> bool {
+    is_prose_block(b) || (s.prose_center && !s.prose_center_wide_blocks && !matches!(b, Block::Table(_)))
 }
 
 impl MarkdownStyle {

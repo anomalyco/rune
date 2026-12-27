@@ -21,7 +21,7 @@ use super::estimate::{
     estimate_top_block_height, estimates_version_digest, style_estimates_digest, top_level_margin_top,
 };
 use super::stack::RenderFrame;
-use super::{cap_prose_width, is_prose_block};
+use super::{cap_prose_width, caps_top_level_block, is_prose_block};
 use crate::budget::Budget;
 use crate::markdown::render::{ChunkIndex, Flow, Renderer, VerifiedStream, hash_of, rendered_keys};
 use crate::markdown::table::WINDOW_TABLE_MIN_ROWS;
@@ -606,7 +606,7 @@ impl WindowedBlocks {
         self.math.run(|| memo::with_renderer(&r, || {
             let (b, map, pb) = (&blk.block, &blk.map, blk.pre.as_deref());
             let prose = !matches!(b, Block::Code(_) | Block::Diff(_) | Block::Mermaid(_) | Block::Image { .. } | Block::Rule);
-            let cap_prose = is_prose_block(b) || (r.s.prose_center && !matches!(b, Block::Table(_)));
+            let cap_prose = caps_top_level_block(b, r.s);
             let dir = prose.then(|| blk.inherited_dir.or(r.tentative)).flatten();
             let is_last = i + 1 == self.blocks.len;
             let child_open_tail = is_last && (r.streaming || r.reveal_lines.is_some() || r.settled_greedy_tail);
@@ -675,7 +675,7 @@ impl WindowedBlocks {
         let r = self.renderer_for(blk, i);
         memo::with_renderer(&r, || {
             let (b, map, pb) = (&blk.block, &blk.map, blk.pre.as_deref());
-            let cap_prose = is_prose_block(b) || r.s.prose_center;
+            let cap_prose = caps_top_level_block(b, r.s);
             let dir = blk.inherited_dir.or(r.tentative);
             let child_el = r.leaf_block(b, pb, map, true, false, &blk.key).trailing_on_last_line(gap, trailing_child);
             finish_windowed_block_el(child_el, dir, r.s, cap_prose, is_prose_block(b), top)
