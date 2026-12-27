@@ -551,6 +551,16 @@ fn layer_host_stays_compact_and_independent_of_state_size() {
     assert!(unit <= 256, "LayerHost<()> must stay compact on 64-bit (<= 256 bytes), got {unit}");
 }
 
+/// `Renderer` boxes both `RendererCore` and `GpuHost`, keeping `Renderer` and `Option<Renderer>`
+/// two pointers wide so passing them by value across `Host::create_gpu` and surface-setup fallback
+/// branches stays within Windows' 1 MiB default main-thread stack in unoptimized builds (#11769).
+#[test]
+fn renderer_stays_two_pointers_wide() {
+    let expected = 2 * std::mem::size_of::<usize>();
+    assert_eq!(std::mem::size_of::<crate::render::Renderer>(), expected);
+    assert_eq!(std::mem::size_of::<Option<crate::render::Renderer>>(), expected);
+}
+
 /// Passing a pre-boxed 512 KiB state `Box<S>` into `runtime_for_configured` on a 1 MB thread
 /// stack must succeed even at `opt-level = 0`, proving `runtime_for_configured` + `Runtime::boxed`
 /// + `RuntimeCore::init_at` never copy `S` or `RuntimeCore` through `S`-generic stack frames.
