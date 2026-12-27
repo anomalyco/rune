@@ -318,6 +318,7 @@ fn consts1() {
     check_val!(Win32::UI::Shell::TBPF_ERROR);
     check_val!(Win32::UI::Shell::TBPF_INDETERMINATE);
     check_val!(Win32::UI::Shell::TBPF_NOPROGRESS);
+    check_val!(Win32::UI::Shell::TBPF_NORMAL);
     check_val!(Win32::UI::Shell::TBPF_PAUSED);
     check_val!(Win32::UI::Input::KeyboardAndMouse::KLF_NOTELLSHELL);
     check_val!(Win32::UI::Input::KeyboardAndMouse::VK_B);

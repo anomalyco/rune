@@ -6,18 +6,61 @@
 #![forbid(unsafe_code)]
 
 /// The bar under a window's taskbar button.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub enum TaskbarProgress {
     /// No bar.
     #[default]
     None,
     /// Work runs with no known end: Windows' indeterminate bar.
     Busy,
+    /// Work with known progress in `0.0..=1.0` (clamped; `NaN` and `-0.0` become `0.0`).
+    Value(f32),
     /// Work waits on the person: a full amber bar.
     Paused,
     /// Work failed: a full red bar.
     Error,
 }
+
+#[inline]
+fn normalize_progress_value(value: f32) -> f32 {
+    if value.is_nan() || value <= 0.0 {
+        0.0
+    } else if value >= 1.0 {
+        1.0
+    } else {
+        value
+    }
+}
+
+impl TaskbarProgress {
+    /// Returns `self` with any [`Self::Value`] clamped to `0.0..=1.0` (`NaN` and `-0.0` become
+    /// `0.0`).
+    #[inline]
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::Value(v) => Self::Value(normalize_progress_value(v)),
+            other => other,
+        }
+    }
+}
+
+impl PartialEq for TaskbarProgress {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::None, Self::None)
+            | (Self::Busy, Self::Busy)
+            | (Self::Paused, Self::Paused)
+            | (Self::Error, Self::Error) => true,
+            (Self::Value(a), Self::Value(b)) => {
+                normalize_progress_value(a).to_bits() == normalize_progress_value(b).to_bits()
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for TaskbarProgress {}
 
 /// What a badge on a window's taskbar button or the app's Dock/launcher icon displays.
 #[cfg_attr(not(feature = "desktop-shell"), allow(dead_code))]
@@ -60,7 +103,7 @@ impl Taskbar {
 
     #[cfg(feature = "desktop-shell")]
     pub fn progress(mut self, progress: TaskbarProgress) -> Self {
-        self.progress = progress;
+        self.progress = progress.normalized();
         self
     }
 

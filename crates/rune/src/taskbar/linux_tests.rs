@@ -758,3 +758,43 @@ fn dbus_update_signal_wire_encoding_and_names() {
     assert_eq!(urgent.value_signature().unwrap().as_str(), "b");
     assert!(matches!(urgent, Value::Bool(true)));
 }
+
+#[test]
+fn determinate_progress_clamps_deduplicates_encodes_and_merges() {
+    assert_eq!(TaskbarProgress::Value(f32::NAN), TaskbarProgress::Value(0.0));
+    assert_eq!(TaskbarProgress::Value(-0.0), TaskbarProgress::Value(0.0));
+    assert_eq!(TaskbarProgress::Value(-2.5), TaskbarProgress::Value(0.0));
+    assert_eq!(TaskbarProgress::Value(2.5), TaskbarProgress::Value(1.0));
+    assert_ne!(TaskbarProgress::Value(0.4), TaskbarProgress::Value(0.5));
+    assert_ne!(TaskbarProgress::Value(0.0), TaskbarProgress::Busy);
+
+    let tb = Taskbar::new().progress(TaskbarProgress::Value(0.4));
+    let props = LauncherEntryState::from_taskbar(&tb).encode_properties();
+    assert_eq!(
+        props,
+        [
+            ("count", LauncherValue::I64(0)),
+            ("count-visible", LauncherValue::Bool(false)),
+            ("progress", LauncherValue::F64(f64::from(0.4_f32))),
+            ("progress-visible", LauncherValue::Bool(true)),
+            ("urgent", LauncherValue::Bool(false)),
+        ]
+    );
+
+    let nan_state = LauncherEntryState::from_taskbar(&Taskbar::new().progress(TaskbarProgress::Value(f32::NAN)));
+    assert_eq!(nan_state.progress_fields(), (0.0, true));
+    let hi_state = LauncherEntryState::from_taskbar(&Taskbar::new().progress(TaskbarProgress::Value(3.0)));
+    assert_eq!(hi_state.progress_fields(), (1.0, true));
+
+    // `Value` ranks with `Busy` on the wire and in aggregation, preferring the higher known value.
+    let v2 = LauncherEntryState { progress: TaskbarProgress::Value(0.2), ..LauncherEntryState::EMPTY };
+    let v6 = LauncherEntryState { progress: TaskbarProgress::Value(0.6), ..LauncherEntryState::EMPTY };
+    let busy = LauncherEntryState { progress: TaskbarProgress::Busy, ..LauncherEntryState::EMPTY };
+    let paused = LauncherEntryState { progress: TaskbarProgress::Paused, ..LauncherEntryState::EMPTY };
+    assert_eq!(v2.to_wire(), (0, 1, false));
+    assert_eq!(v2.merge(v6).progress, TaskbarProgress::Value(0.6));
+    assert_eq!(v6.merge(v2).progress, TaskbarProgress::Value(0.6));
+    assert_eq!(busy.merge(v2).progress, TaskbarProgress::Value(0.2));
+    assert_eq!(v2.merge(busy).progress, TaskbarProgress::Value(0.2));
+    assert_eq!(v6.merge(paused).progress, TaskbarProgress::Paused);
+}
