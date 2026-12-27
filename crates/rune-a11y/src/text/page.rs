@@ -88,12 +88,12 @@ rune_core::tls::thread_local! {
 #[inline]
 fn record_backward_step() {
     #[cfg(test)]
-    let _ = BACKWARD_STEPS.try_with(|c| c.set(c.get().saturating_add(1)));
+    BACKWARD_STEPS.try_with(|c| c.set(c.get().saturating_add(1))).ok();
 }
 
 #[cfg(test)]
 pub(super) fn reset_backward_steps() {
-    let _ = BACKWARD_STEPS.try_with(|c| c.set(0));
+    BACKWARD_STEPS.try_with(|c| c.set(0)).ok();
 }
 
 #[cfg(test)]
