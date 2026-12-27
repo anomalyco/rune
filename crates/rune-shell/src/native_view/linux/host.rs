@@ -442,7 +442,7 @@ impl NativeViewsInner {
         }
     }
 
-    fn sync_wayland(
+    #[doc(hidden)] pub fn sync_wayland(
         &mut self,
         display: WaylandDisplayHandle,
         handle: WaylandWindowHandle,

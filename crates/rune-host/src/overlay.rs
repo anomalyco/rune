@@ -345,6 +345,13 @@ impl Backing {
         not(any(target_os = "macos", target_os = "ios", target_os = "android"))
     ))]
     #[doc(hidden)] pub wayland_present_probed: bool,
+    /// Hosted `El::native_view` Wayland subsurfaces above the overlay's surface; drops strictly
+    /// before `backing`.
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    #[doc(hidden)] pub native_views: crate::window::shell_hooks::LinuxNativeViews,
     /// Presents plain frames off the event loop's thread; joined before the surface drops.
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub present: Option<crate::frame::present_worker::PresentWorker>,
@@ -468,6 +475,14 @@ impl Backing {
         not(any(target_os = "macos", target_os = "ios", target_os = "android"))
     ))]
     #[doc(hidden)] pub wayland_globals: Option<crate::platform::layer_shell::SharedGlobalsHandle>,
+    /// Owned `winit` display handle cloned into [`Live::native_views`] so hosted Wayland
+    /// subsurfaces keep `wl_display` alive until they drop. Declared after `wayland_globals` so
+    /// globals drop first after [`OverlayCore::release`].
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    #[doc(hidden)] pub owned_display: Option<winit::event_loop::OwnedDisplayHandle>,
     /// Last `SyncKey` whose `DropInterest` was synced to this overlay's Wayland layer surface.
     #[cfg(all(
         unix,

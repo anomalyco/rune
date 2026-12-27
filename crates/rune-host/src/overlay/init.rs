@@ -103,6 +103,11 @@ impl OverlayCore {
                 unix,
                 not(any(target_os = "macos", target_os = "ios", target_os = "android"))
             ))]
+            owned_display: None,
+            #[cfg(all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            ))]
             layer_drop_sync: None,
             mods: Default::default(),
             control_click: false,

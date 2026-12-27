@@ -208,6 +208,10 @@ impl OverlayCore {
         if !surface && !parks { return; }
         self.fit_for_show_in(app, Some(event_loop));
         self.resolve_size(event_loop);
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.owned_display.is_none() {
+            self.owned_display = Some(event_loop.owned_display_handle());
+        }
         if wayland {
             match self.start_layer(event_loop, showing, app.rt()) {
                 super::layer_configure::StartLayer::Started => {

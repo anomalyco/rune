@@ -260,6 +260,16 @@
         }
 
         #[inline(always)]
+        #[doc(hidden)] pub fn sync_wayland(
+            &mut self,
+            _display: winit::raw_window_handle::WaylandDisplayHandle,
+            _handle: winit::raw_window_handle::WaylandWindowHandle,
+            _draws: &[NativeViewDraw],
+            _scale: f32,
+        ) {
+        }
+
+        #[inline(always)]
         #[doc(hidden)] pub fn after_present(&mut self) {}
 
         #[inline(always)]

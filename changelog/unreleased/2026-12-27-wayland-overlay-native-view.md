@@ -1,0 +1,1 @@
+- **Wayland overlays: host `El::native_view` subsurfaces in layer-shell and toplevel overlays (#12719).** Overlays on Wayland now attach and sync `wl_subsurface` slots before committing each frame and switch them to desynchronized mode after a committed present, matching regular windows so embedded surfaces can update independently while the overlay stays idle.

@@ -85,6 +85,7 @@
     use std::rc::Rc;
 
     use winit::event_loop::OwnedDisplayHandle;
+    use winit::raw_window_handle::{WaylandDisplayHandle, WaylandWindowHandle};
 
     use super::super::NativeViewDraw;
     use super::super::focus::{PlatformFocusEvent, ResponderCommand};
@@ -102,6 +103,7 @@
         on_host_focus_change: fn(&mut dyn Any, bool),
         poll: fn(&mut dyn Any),
         sync: fn(&mut dyn Any, &winit::window::Window, &[NativeViewDraw], f32),
+        sync_wayland: fn(&mut dyn Any, WaylandDisplayHandle, WaylandWindowHandle, &[NativeViewDraw], f32),
         after_present: fn(&mut dyn Any),
         detach_all: fn(&mut dyn Any),
         detach_destroyed: fn(&mut dyn Any),
@@ -178,6 +180,16 @@
         downcast_mut(inner).sync(window, draws, scale);
     }
 
+    fn sync_wayland_impl(
+        inner: &mut dyn Any,
+        display: WaylandDisplayHandle,
+        handle: WaylandWindowHandle,
+        draws: &[NativeViewDraw],
+        scale: f32,
+    ) {
+        downcast_mut(inner).sync_wayland(display, handle, draws, scale);
+    }
+
     fn after_present_impl(inner: &mut dyn Any) {
         downcast_mut(inner).after_present();
     }
@@ -218,6 +230,7 @@
             on_host_focus_change: on_host_focus_change_impl,
             poll: poll_impl,
             sync: sync_impl,
+            sync_wayland: sync_wayland_impl,
             after_present: after_present_impl,
             detach_all: detach_all_impl,
             detach_destroyed: detach_destroyed_impl,
@@ -331,6 +344,30 @@
                 (h.create)(self.owned_display.borrow_mut().take(), self.wake.borrow().clone())
             });
             (h.sync)(inner.as_mut(), window, draws, scale);
+        }
+
+        #[doc(hidden)] pub fn sync_wayland(
+            &mut self,
+            display: WaylandDisplayHandle,
+            handle: WaylandWindowHandle,
+            draws: &[NativeViewDraw],
+            scale: f32,
+        ) {
+            let slot = self.inner.get_mut();
+            if slot.is_none() && draws.is_empty() {
+                return;
+            }
+            let Some(h) = LINUX_NATIVE_VIEW_HOOK.get() else {
+                debug_assert!(
+                    draws.is_empty(),
+                    "NativeViews::sync_wayland dispatched without native view hook registered"
+                );
+                return;
+            };
+            let inner = slot.get_or_insert_with(|| {
+                (h.create)(self.owned_display.borrow_mut().take(), self.wake.borrow().clone())
+            });
+            (h.sync_wayland)(inner.as_mut(), display, handle, draws, scale);
         }
 
         #[doc(hidden)] pub fn after_present(&mut self) {
