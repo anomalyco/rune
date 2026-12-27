@@ -1,0 +1,1 @@
+- **Blur callbacks in inactive windows (`rune-runtime`):** Clear the window-deactivation `FocusLost` deduplication flag after the first in-window focus move so a field focused while the window is inactive still fires `El::on_focus_lost` and `TextInput::on_blur` when focus leaves it, without double-firing the field that was focused when the window deactivated (#12843).

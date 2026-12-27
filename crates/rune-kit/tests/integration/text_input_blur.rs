@@ -362,3 +362,46 @@ fn a_held_modifier_still_releases_when_the_window_loses_focus() {
         ],
     );
 }
+
+#[test]
+fn field_focused_while_window_is_inactive_still_blurs() {
+    // Nothing focused when the window deactivates: a field focused afterward still hears on_blur.
+    let mut rt = runtime();
+    rt.window_focus(false);
+    rt.frame(0.0);
+    let (ix, iy) = rt.find("input").unwrap();
+    rt.pointer_down(ix, iy);
+    rt.pointer_up(ix, iy);
+    rt.frame(0.0);
+    type_text(&mut rt, "Ada");
+    let (ox, oy) = rt.find("other").unwrap();
+    rt.pointer_down(ox, oy);
+    rt.pointer_up(ox, oy);
+    rt.frame(0.0);
+    assert_eq!(rt.state.blurred, [("input", "Ada".to_owned())]);
+    assert!(shows(&rt, "saved: Ada"));
+
+    // A field already focused at deactivation blurs once (not twice when focus moves away), while
+    // the next field focused in the still-inactive window hears its own blur on exit.
+    let mut rt = runtime();
+    focus(&mut rt, |s| &mut s.input);
+    type_text(&mut rt, "one");
+    rt.window_focus(false);
+    rt.frame(0.0);
+    assert_eq!(rt.state.blurred, [("input", "one".to_owned())]);
+    focus(&mut rt, |s| &mut s.area);
+    assert_eq!(
+        rt.state.blurred,
+        [("input", "one".to_owned())],
+        "field that already heard window-deactivation blur must not blur twice",
+    );
+    type_text(&mut rt, "two");
+    let (ox, oy) = rt.find("other").unwrap();
+    rt.pointer_down(ox, oy);
+    rt.pointer_up(ox, oy);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.blurred,
+        [("input", "one".to_owned()), ("area", "two".to_owned())],
+    );
+}

@@ -251,8 +251,9 @@ fn direct_keys_lost_observes_pre_commit_bound_edit_composition() {
     rt.core_mut().edit.ime_reset = false;
 
     // 1. Bound `TextEdit` enters composition before the next view commit: the last-committed
-    //    `InputSpec` snapshot is still idle, yet direct `keys_lost()` must inspect live bound
-    //    edit state, request IME reset, wake hidden hosts, and commit on the next frame.
+    //    `InputSpec` snapshot is still idle, and `keys_lost()` must not invoke the stale view's
+    //    `on_edit` accessor. It queues `FinishIme` to wake hidden hosts; the next frame rebuilds
+    //    the view first, commits the live composition, and requests the platform IME reset.
     rt.update(|s, _| {
         let _ = s.edit.ime(&Ime::Preedit("ni".into(), None, Vec::new()));
     });
@@ -263,20 +264,20 @@ fn direct_keys_lost_observes_pre_commit_bound_edit_composition() {
     );
     rt.keys_lost();
     assert!(
-        rt.core().edit.ime_reset,
-        "direct keys_lost must detect live pre-commit bound-edit composition"
-    );
-    assert!(
         rt.core().keys_queued(),
-        "direct keys_lost must queue FinishIme for pre-commit bound-edit composition"
+        "direct keys_lost must queue FinishIme for a stale view with a focused bound edit"
     );
     rt.frame(0.0);
+    assert!(
+        rt.core().edit.ime_reset,
+        "draining FinishIme after rebuild must request ime_reset for the live composition"
+    );
     assert_eq!(rt.state.edit.text, "ni");
     assert!(rt.state.edit.preedit().is_none());
 
     // 2. Conversely, if a committed composition is finished on the bound `TextEdit` before the
-    //    next view commit, `keys_lost()` observes the live non-composing state and queues no
-    //    spurious `FinishIme` or `ime_reset`.
+    //    next view commit, `keys_lost()` defers inspection via `FinishIme` without eagerly
+    //    requesting `ime_reset`, and draining it after rebuild emits no spurious `ime_reset`.
     rt.ime(Ime::Preedit("hao".into(), None, Vec::new()));
     rt.frame(0.0);
     assert!(rt.core().focused_input().is_some_and(|i| i.edit.is_composing()));
@@ -292,11 +293,103 @@ fn direct_keys_lost_observes_pre_commit_bound_edit_composition() {
     );
     rt.core_mut().edit.ime_reset = false;
     rt.keys_lost();
-    assert!(!rt.core().edit.ime_reset, "pre-commit cleared bound edit must not request ime_reset");
-    assert!(!rt.core().keys_queued(), "pre-commit cleared bound edit must not queue FinishIme");
+    assert!(!rt.core().edit.ime_reset, "stale view must not eagerly request ime_reset");
+    assert!(rt.core().keys_queued(), "stale view queues FinishIme to inspect after rebuild");
     rt.frame(0.0);
+    assert!(!rt.core().edit.ime_reset, "pre-commit cleared bound edit must not request ime_reset");
     assert_eq!(rt.state.edit.text, "nihao");
     assert!(rt.state.edit.preedit().is_none());
+}
+
+#[test]
+fn covered_window_focus_loss_skips_removed_field_accessor_and_rests() {
+    struct State {
+        field: Option<TextEdit>,
+        tick: u32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().size(300.0, 300.0);
+        if let Some(edit) = &s.field {
+            root = root.child(
+                text_input(edit, TextStyle::new(14.0, 400.0))
+                    .single_line()
+                    .key("field")
+                    .transition(crate::Transition::none())
+                    .size(120.0, 30.0)
+                    .on_edit(|s: &mut State| {
+                        s.field.as_mut().expect("field accessor called after state was removed")
+                    }),
+            );
+        }
+        root
+    }
+
+    // 1. Window blur while covered after the focused field's backing state was removed.
+    let mut rt = Runtime::new(
+        State { field: Some(TextEdit::default()), tick: 0 },
+        view,
+        (300.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.window_focus(true);
+    rt.update(|_, tx| tx.focus("field", false));
+    rt.frame(0.0);
+    rt.update(|s, _| s.field = None);
+    rt.covered_wake();
+    assert!(rt.core().needs_commit(), "covered wake leaves ordinary state update uncommitted");
+    rt.window_focus(false);
+    rt.covered_wake();
+    assert!(rt.elements().iter().all(|e| !e.focused));
+    assert!(!rt.core().keys_queued());
+    assert!(!rt.core().needs_commit());
+    assert!(rt.core().rests_but_motion(), "waiting: {:?}", rt.core().waiting_work());
+
+    // 2. Direct `keys_lost()` (hide / repeat blur) while covered after removing a composing field
+    //    never runs the stale accessor, still resets IME when the composing field unmounts, and
+    //    does not duplicate `FinishIme` across repeated `keys_lost()` calls.
+    rt.window_focus(true);
+    rt.update(|s, tx| {
+        s.field = Some(TextEdit::default());
+        tx.focus("field", false);
+    });
+    rt.frame(0.0);
+    rt.ime(Ime::Preedit("ni".into(), None, Vec::new()));
+    rt.frame(0.0);
+    rt.update(|s, _| s.field = None);
+    rt.covered_wake();
+    rt.core_mut().edit.ime_reset = false;
+    rt.keys_lost();
+    let queued_len = rt.core().frame.queue.len();
+    rt.keys_lost();
+    assert_eq!(rt.core().frame.queue.len(), queued_len, "repeat keys_lost must not duplicate FinishIme");
+    assert!(rt.core().keys_queued());
+    rt.covered_wake();
+    assert!(rt.elements().iter().all(|e| !e.focused));
+    assert!(rt.core().edit.ime_reset, "unmounting a composing field still requests ime_reset");
+    assert!(!rt.core().keys_queued());
+    assert!(rt.core().rests_but_motion(), "waiting: {:?}", rt.core().waiting_work());
+
+    // 3. When an unrelated update dirties a covered window and the focused field stays mounted
+    //    mid-composition, `keys_lost()` finishes the composition once the view rebuilds.
+    rt.window_focus(true);
+    rt.update(|s, tx| {
+        s.field = Some(TextEdit::default());
+        tx.focus("field", false);
+    });
+    rt.frame(0.0);
+    rt.ime(Ime::Preedit("hao".into(), None, Vec::new()));
+    rt.frame(0.0);
+    rt.update(|s, _| s.tick += 1);
+    rt.covered_wake();
+    rt.core_mut().edit.ime_reset = false;
+    rt.keys_lost();
+    rt.covered_wake();
+    let edit = rt.state.field.as_ref().expect("field remains mounted");
+    assert_eq!(edit.text, "hao");
+    assert!(edit.preedit().is_none());
+    assert!(rt.core().edit.ime_reset);
+    assert!(!rt.core().keys_queued());
+    assert!(rt.core().rests_but_motion(), "waiting: {:?}", rt.core().waiting_work());
 }
 
 #[test]
