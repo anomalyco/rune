@@ -138,18 +138,22 @@ impl AnyHost for OverlayHost {
     }
 
     fn wants_display_watch(&self) -> bool {
-        !self.core.closed && !self.core.shared.is_closed() && self.app.has_on_displays()
+        !self.core.closed && !self.core.shared.is_closed() && (self.app.has_on_displays() || cfg!(target_os = "windows"))
     }
 
     fn displays_changed(
         &mut self,
-        _event_loop: &ActiveEventLoop,
+        event_loop: &ActiveEventLoop,
         event: &crate::DisplayEvent,
         displays: &[crate::Display],
     ) {
         if self.core.closed || self.core.shared.is_closed() || self.core.poll_terminal_gpu_loss(&mut *self.app) {
             return;
         }
+        #[cfg(target_os = "windows")]
+        self.core.sync_windows_display_change(&mut *self.app, event_loop);
+        #[cfg(not(target_os = "windows"))]
+        let _ = event_loop;
         if self.app.notify_displays(event, displays) {
             finish_overlay_notify(&mut self.core, &mut *self.app);
         }
