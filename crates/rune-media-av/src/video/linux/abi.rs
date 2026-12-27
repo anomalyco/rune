@@ -40,6 +40,7 @@ pub(super) const GST_APP_STREAM_TYPE_RANDOM_ACCESS: c_int = 2;
 // `GstMessageType` bitmasks (`<gst/gstmessage.h>`).
 pub(super) const GST_MESSAGE_EOS: c_int = 1 << 0;
 pub(super) const GST_MESSAGE_ERROR: c_int = 1 << 1;
+pub(super) const GST_MESSAGE_ELEMENT: c_int = 1 << 15;
 pub(super) const GST_MESSAGE_DURATION_CHANGED: c_int = 1 << 18;
 pub(super) const GST_MESSAGE_ASYNC_DONE: c_int = 1 << 21;
 
@@ -310,6 +311,8 @@ pub(crate) struct GstApi {
     pub(super) gst_iterator_free: Option<unsafe extern "C" fn(*mut c_void)>,
     pub(super) gst_message_parse_error:
         unsafe extern "C" fn(*mut c_void, *mut *mut GError, *mut *mut c_char),
+    pub(super) gst_message_get_structure:
+        Option<unsafe extern "C" fn(*mut c_void) -> *const c_void>,
     pub(super) gst_message_type_get_name: Option<unsafe extern "C" fn(c_int) -> *const c_char>,
     pub(super) gst_message_parse_stream_collection:
         Option<unsafe extern "C" fn(*mut c_void, *mut *mut c_void)>,
@@ -541,6 +544,7 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_iterator_resync: dlsym_opt(gst, c"gst_iterator_resync"),
             gst_iterator_free: dlsym_opt(gst, c"gst_iterator_free"),
             gst_message_parse_error: dlsym_fn(gst, c"gst_message_parse_error")?,
+            gst_message_get_structure: dlsym_opt(gst, c"gst_message_get_structure"),
             gst_message_type_get_name: dlsym_opt(gst, c"gst_message_type_get_name"),
             gst_message_parse_stream_collection: dlsym_opt(gst, c"gst_message_parse_stream_collection"),
             gst_stream_collection_get_size: dlsym_opt(gst, c"gst_stream_collection_get_size"),
