@@ -813,3 +813,74 @@ fn handlerless_explicit_cursor_skips_auto_selectable_and_interactive_cursors() {
     lrt.pointer_move(8.0, 10.0);
     assert_eq!(lrt.cursor(), Cursor::Default, "plain text of linked element outside any hit target stays Default");
 }
+
+#[test]
+fn cursor_target_uses_tree_order_with_non_monotonic_slots() {
+    use crate::{Cursor, Transition};
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        DisabledUnderButton,
+        ButtonUnderDisabled,
+        GrabUnderHit,
+        HitUnderGrab,
+    }
+    struct S {
+        mode: Mode,
+        show_earlier: bool,
+    }
+    fn rect(key: &'static str) -> El {
+        el().key(key).absolute(0.0, 0.0).size(80.0, 40.0).transition(Transition::none())
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.press_cursor(Cursor::Pointer);
+        cx.disabled_cursor(Cursor::NotAllowed);
+        let (earlier, later) = match s.mode {
+            Mode::DisabledUnderButton => (
+                rect("earlier").role("button").disabled(true),
+                rect("later").role("button").on_press(|_: &mut S| {}),
+            ),
+            Mode::ButtonUnderDisabled => (
+                rect("earlier").role("button").on_press(|_: &mut S| {}),
+                rect("later").role("button").disabled(true),
+            ),
+            Mode::GrabUnderHit => (
+                rect("earlier").cursor(Cursor::Grab),
+                rect("later").hit(),
+            ),
+            Mode::HitUnderGrab => (
+                rect("earlier").hit(),
+                rect("later").cursor(Cursor::Grab),
+            ),
+        };
+        let mut root = el().size(120.0, 80.0);
+        if s.show_earlier {
+            root = root.child(earlier);
+        }
+        root.child(later)
+    }
+
+    let cases = [
+        (Mode::DisabledUnderButton, Cursor::Pointer, "enabled button over later-mounted disabled sibling"),
+        (Mode::ButtonUnderDisabled, Cursor::NotAllowed, "disabled button over later-mounted enabled sibling"),
+        (Mode::GrabUnderHit, Cursor::Default, "plain hit cover over later-mounted handler-less cursor"),
+        (Mode::HitUnderGrab, Cursor::Grab, "handler-less cursor over later-mounted plain hit cover"),
+    ];
+    for (mode, expected, label) in cases {
+        let mut rt = Runtime::new(S { mode, show_earlier: false }, view, (120.0, 80.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            s.show_earlier = true;
+            tx.instant();
+        });
+        rt.frame(0.0);
+
+        let earlier_slot = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("earlier")).expect("earlier");
+        let later_slot = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("later")).expect("later");
+        assert!(earlier_slot > later_slot, "{label}: expected earlier_slot ({earlier_slot}) > later_slot ({later_slot})");
+        assert!(rt.core().paint.layer_paint_order().is_empty(), "{label}: must exercise empty layer_paint_order");
+
+        rt.pointer_move(20.0, 20.0);
+        assert_eq!(rt.cursor(), expected, "{label}");
+    }
+}

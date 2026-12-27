@@ -278,7 +278,13 @@ impl RuntimeCore {
                 && j != i && self.tree.contains_descendant(i, j)
         };
         if let Some(indices) = self.tree.fresh_input_indices() {
-            let start = if indices.preorder { indices.inputs.partition_point(|&j| j <= i) } else { 0 };
+            // `indices.inputs` appends `exiting_slots` after ascending present slots, so it is
+            // only guaranteed sorted by `SlotId` when no exiting slots are live.
+            let start = if indices.preorder && !self.tree.has_exiting() {
+                indices.inputs.partition_point(|&j| j <= i)
+            } else {
+                0
+            };
             let mut inputs = indices.inputs[start..].iter().copied().filter(|&j| matches(j));
             let first = inputs.next()?;
             return inputs.next().is_none().then_some(first);
@@ -545,7 +551,7 @@ impl RuntimeCore {
                 }
             };
             if order.is_empty() {
-                for (i, _) in self.tree.walk_nodes() { visit(i, i); }
+                for (k, (i, _)) in self.tree.walk_nodes().enumerate() { visit(k, i); }
             } else {
                 for (k, &i) in order.iter().enumerate() { visit(k, i as usize); }
             }
@@ -559,10 +565,9 @@ impl RuntimeCore {
         for &(k, i, is_disabled) in cache.entries.iter().rev() {
             let (k, i) = (k as usize, i as usize);
             if Some(i) == hit_target { break; }
-            if order.is_empty() && hit_target.is_some_and(|ht| i <= ht) { break; }
             if !is_disabled {
                 let Some(base) = min_hit else { continue };
-                if i == base || (order.is_empty() && i <= base) { continue; }
+                if i == base { continue; }
             }
             if self.subtree_exiting(i) || !self.allowed(i) {
                 continue;
@@ -576,21 +581,25 @@ impl RuntimeCore {
                 continue;
             }
             if self.cursor_node_visible_at(i, x, y) {
-                if let Some(ht) = hit_target && !order.is_empty() {
-                    let rank = *ht_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx as usize == ht));
-                    if rank.is_some_and(|r| k <= r) {
-                        break;
+                let at_or_below = |target: usize, cached: &mut Option<Option<usize>>| {
+                    if order.is_empty() {
+                        // Stable `SlotId`s do not match DFS order; compare via `SlotTopo`.
+                        crate::runtime::input::focus::cmp_preorder(&self.tree, i, target).is_le()
+                    } else {
+                        cached
+                            .get_or_insert_with(|| order.iter().rposition(|&idx| idx as usize == target))
+                            .is_some_and(|r| k <= r)
                     }
+                };
+                if let Some(ht) = hit_target && at_or_below(ht, &mut ht_rank) {
+                    break;
                 }
                 if !is_disabled
                     && hit_target.is_none()
                     && let Some(base) = base_hit
-                    && !order.is_empty()
+                    && at_or_below(base, &mut base_rank)
                 {
-                    let rank = *base_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx as usize == base));
-                    if rank.is_some_and(|r| k <= r) {
-                        continue;
-                    }
+                    continue;
                 }
                 return Some(i);
             }
