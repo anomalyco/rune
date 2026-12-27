@@ -400,6 +400,7 @@ impl TextEdit {
 
     pub fn paragraphs(&self) -> Vec<ParagraphInfo> { Vec::new() }
     pub fn preedit(&self) -> Option<(&str, Option<(usize, usize)>)> { None }
+    pub fn text_with_preedit(&self) -> Cow<'_, str> { Cow::Borrowed(&self.text) }
     pub fn is_composing(&self) -> bool { false }
     pub fn preedit_target(&self) -> Option<(usize, usize)> { None }
     pub fn preedit_clauses(&self) -> Vec<Clause> { Vec::new() }

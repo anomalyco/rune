@@ -280,3 +280,64 @@ fn plain_text_input_sync_input_rich_leaves_text_cold_unallocated() {
     assert_eq!(rts.cold.rich_style, None);
     assert_eq!(rts.rich_style(), crate::edit::RichStyle::default());
 }
+
+#[cfg(feature = "text-edit")]
+#[test]
+fn spans_with_preedit_covers_composing_word_and_merges_edges() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+
+    // 1. `a #[né] b #c` -> `#né` and `#c` each become a single span in display coordinates.
+    let mut e1 = TextEdit::new("a # b #c");
+    e1.set_caret(3);
+    e1.ime(&Ime::Preedit("né".into(), Some((0, 3)), Vec::new()));
+    let full1 = e1.text_with_preedit();
+    assert_eq!(full1.as_ref(), "a #né b #c");
+    let tag1 = full1.find("#né").unwrap();
+    let tag2 = full1.find("#c").unwrap();
+    let f1 = text_input(&e1, style).spans_with_preedit([
+        Span::new(tag1, tag1 + "#né".len()).bold(),
+        Span::new(tag2, tag2 + "#c".len()).bold(),
+    ]);
+    let ts1 = f1.text.as_ref().unwrap();
+    let got1: Vec<(u32, u32)> = ts1.spans.iter().map(|s| (s.start, s.end)).collect();
+    assert_eq!(got1, vec![(2, 6), (9, 11)]);
+
+    // 2. Concealed `**` and composing over a selected word `old`: `**x** #[שלום] #c`.
+    let mut e2 = TextEdit::new("**x** #old #c").with_concealed([0..2, 3..5]);
+    e2.set_selection(7, 10);
+    e2.ime(&Ime::Preedit("שלום".into(), Some((0, 8)), Vec::new()));
+    let full2 = e2.text_with_preedit();
+    assert_eq!(full2.as_ref(), "**x** #שלום #c");
+    let h1 = full2.find("#שלום").unwrap();
+    let h2 = full2.find("#c").unwrap();
+    let f2 = text_input(&e2, style).spans_with_preedit([
+        Span::new(h1, h1 + "#שלום".len()).bold(),
+        Span::new(h2, h2 + "#c".len()).bold(),
+    ]);
+    let ts2 = f2.text.as_ref().unwrap();
+    let got2: Vec<(u32, u32)> = ts2.spans.iter().map(|s| (s.start, s.end)).collect();
+    assert_eq!(got2, vec![(2, 11), (12, 14)]);
+
+    // 3. Mid-character boundary inside preedit clamps safely; open end does not overflow.
+    let f3 = text_input(&e1, style).spans_with_preedit([
+        Span::new(2, 5).bold(), // 5 is inside the 2-byte `é` (4..6)
+        Span::new(9, u32::MAX as usize).color(RED),
+    ]);
+    let ts3 = f3.text.as_ref().unwrap();
+    let got3: Vec<(u32, u32)> = ts3.spans.iter().map(|s| (s.start, s.end)).collect();
+    assert_eq!(got3, vec![(2, 4), (9, 11)]);
+
+    // 4. No active preedit borrows `text` and matches `El::spans`.
+    let e4 = TextEdit::new("a #né b");
+    assert!(matches!(e4.text_with_preedit(), std::borrow::Cow::Borrowed(_)));
+    let f4 = text_input(&e4, style).spans_with_preedit([Span::new(2, 6).bold()]);
+    let ts4 = f4.text.as_ref().unwrap();
+    assert_eq!(ts4.spans.len(), 1);
+    assert_eq!((ts4.spans[0].start, ts4.spans[0].end), (2, 6));
+
+    // 5. Secure masked drops spans; revealed keeps them.
+    let sec = TextEdit::new("secret").secure();
+    assert!(text_input(&sec, style).spans_with_preedit([Span::new(0, 6).bold()]).text.as_ref().unwrap().spans.is_empty());
+    let rev = TextEdit::new("secret").secure().revealed(true);
+    assert_eq!(text_input(&rev, style).spans_with_preedit([Span::new(0, 6).bold()]).text.as_ref().unwrap().spans.len(), 1);
+}

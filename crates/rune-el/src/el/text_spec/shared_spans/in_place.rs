@@ -443,6 +443,7 @@ impl SharedSpans {
         }
         if let Some(inp) = el.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             inp.decorations = self;
+            inp.decorations_with_preedit = false;
             el.sync_input_rich();
         } else if let Some(t) = &mut el.text {
             if t.cold.pills.is_empty() {
