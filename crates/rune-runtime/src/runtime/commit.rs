@@ -132,6 +132,8 @@ macro_rules! measurement {
     #[doc(hidden)] pub commit_gen: u64,
     /// The [`crate::text::TextSystem::text_epoch`] that laid out the committed tree.
     #[doc(hidden)] pub text_epoch: u64,
+    /// The `text_epoch` for which `follow_font_families` last requested a frame.
+    #[doc(hidden)] pub asked_text_epoch: u64,
     /// The memo pass the current commit's first view build was. Memos none of its builds used
     /// go once it applies.
     memo_since: u64,
@@ -230,6 +232,7 @@ impl CommitState {
             view_commits: 0,
             commit_gen: 0,
             text_epoch: 0,
+            asked_text_epoch: 0,
             dirty: true,
             relayout: false,
             viewport_stepped: false,
