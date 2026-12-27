@@ -411,7 +411,8 @@ fn classify_url_decoded(decoded: &str, image: bool) -> UrlSafety {
         total += 1;
     }
     if !saw_colon || saw_rel_delim {
-        return if total >= 2 && matches!(&prefix[..2], b"//" | b"\\\\") {
+        let is_slash = |b: u8| matches!(b, b'/' | b'\\');
+        return if total >= 2 && is_slash(prefix[0]) && is_slash(prefix[1]) {
             UrlSafety::Unsafe
         } else {
             UrlSafety::Safe

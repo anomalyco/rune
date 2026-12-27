@@ -293,12 +293,39 @@ fn copy_fulfilled(src: &Path, dest: &Path) -> io::Result<()> {
     }
 }
 
-/// Copies a regular file from `src` to `dest`, refusing to overwrite an existing symlink or
-/// non-regular entry.
+/// Maximum directory nesting depth permitted when copying a promised directory tree.
+#[cfg_attr(not(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+const MAX_COPY_DIR_DEPTH: usize = 64;
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg_attr(not(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+fn is_regular_non_link(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    if is_reparse_point(meta) {
+        return false;
+    }
+    true
+}
+
+/// Copies a regular file from `src` to `dest` without following symlinks, refusing to read or
+/// overwrite a symlink, reparse point, or non-regular entry.
 #[cfg_attr(not(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 fn copy_file_no_symlinks(src: &Path, dest: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(dest) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+        Ok(meta) if !is_regular_non_link(&meta) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "refusing to overwrite symlink or non-regular destination",
@@ -308,8 +335,61 @@ fn copy_file_no_symlinks(src: &Path, dest: &Path) -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
-    std::fs::copy(src, dest)?;
+
+    let mut src_opts = std::fs::OpenOptions::new();
+    src_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        src_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        src_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut src_file = src_opts.open(src).map_err(map_nofollow_err)?;
+    let src_meta = src_file.metadata()?;
+    if !is_regular_non_link(&src_meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to copy symlink or non-regular source",
+        ));
+    }
+
+    let mut dest_opts = std::fs::OpenOptions::new();
+    dest_opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        dest_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        dest_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut dest_file = dest_opts.open(dest).map_err(map_nofollow_err)?;
+    let dest_meta = dest_file.metadata()?;
+    if !is_regular_non_link(&dest_meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to overwrite symlink or non-regular destination",
+        ));
+    }
+    dest_file.set_len(0)?;
+    io::copy(&mut src_file, &mut dest_file)?;
+    dest_file.set_permissions(src_meta.permissions()).ok();
     Ok(())
+}
+
+#[cfg_attr(not(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+fn map_nofollow_err(err: io::Error) -> io::Error {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return io::Error::new(io::ErrorKind::InvalidInput, "refusing to follow symlink");
+    }
+    err
 }
 
 /// Recursively copies a directory tree from `src` into `dest`, rejecting symlinks and other
@@ -340,27 +420,36 @@ fn copy_dir_no_symlinks(src: &Path, dest: &Path) -> io::Result<()> {
 
 #[cfg_attr(not(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 fn copy_dir_inner(src: &Path, dest: &Path) -> io::Result<()> {
-    ensure_dest_dir(dest)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "refusing to copy symlink inside promised directory",
-            ));
-        }
-        let from = entry.path();
-        let to = dest.join(entry.file_name());
-        if file_type.is_dir() {
-            copy_dir_inner(&from, &to)?;
-        } else if file_type.is_file() {
-            copy_file_no_symlinks(&from, &to)?;
-        } else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "refusing to copy non-regular entry inside promised directory",
-            ));
+    let mut stack = vec![(src.to_path_buf(), dest.to_path_buf(), 0usize)];
+    while let Some((cur_src, cur_dest, depth)) = stack.pop() {
+        ensure_dest_dir(&cur_dest)?;
+        for entry in std::fs::read_dir(&cur_src)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to copy symlink inside promised directory",
+                ));
+            }
+            let from = entry.path();
+            let to = cur_dest.join(entry.file_name());
+            if file_type.is_dir() {
+                if depth >= MAX_COPY_DIR_DEPTH {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "promised directory exceeds maximum nesting depth",
+                    ));
+                }
+                stack.push((from, to, depth + 1));
+            } else if file_type.is_file() {
+                copy_file_no_symlinks(&from, &to)?;
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to copy non-regular entry inside promised directory",
+                ));
+            }
         }
     }
     Ok(())
@@ -436,8 +525,86 @@ pub fn unique_promise_names(promises: &[PromisedFile]) -> Vec<String> {
     unique_sanitized_names(promises.iter().map(PromisedFile::name))
 }
 
-/// Creates a fresh private staging directory under `temp_dir()/rune-drag-promises/` for one drop,
-/// sweeping stale directories from previous runs (best-effort) on first use.
+/// Verifies that `dir` is a real (non-symlink, non-reparse-point) directory and, on Unix, is owned
+/// by the current effective UID with no group or other permissions (`0o700`-compatible).
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_private_dir(dir: &Path) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "staging directory must be a non-symlink directory",
+        ));
+    }
+    #[cfg(windows)]
+    if is_reparse_point(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "staging directory must not be a reparse point",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.uid() != super::effective_uid() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "staging directory is not owned by the current user",
+            ));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "staging directory must not be accessible to other users",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn staging_root_path() -> PathBuf {
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    if let Some(runtime_dir) = rune_core::env::var_os("XDG_RUNTIME_DIR") {
+        let runtime_path = PathBuf::from(runtime_dir);
+        if runtime_path.is_absolute() && verify_private_dir(&runtime_path).is_ok() {
+            return runtime_path.join(STAGING_ROOT_NAME);
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::env::temp_dir().join(format!("{STAGING_ROOT_NAME}-{}", super::effective_uid()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join(STAGING_ROOT_NAME)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ensure_private_staging_root(root: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    match builder.create(root) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    verify_private_dir(root)
+}
+
+/// Creates a fresh private staging directory under a per-user staging root (`$XDG_RUNTIME_DIR` on
+/// desktop Unix when private, otherwise `temp_dir()/rune-drag-promises-<uid>` on Unix or
+/// `temp_dir()/rune-drag-promises` on Windows) for one drop, sweeping stale directories from
+/// previous runs (best-effort) on first use.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(test, target_os = "ios", target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 pub fn create_staging_dir() -> io::Result<PathBuf> {
@@ -446,7 +613,8 @@ pub fn create_staging_dir() -> io::Result<PathBuf> {
     static NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
     static SWEPT: AtomicBool = AtomicBool::new(false);
 
-    let root = std::env::temp_dir().join(STAGING_ROOT_NAME);
+    let root = staging_root_path();
+    ensure_private_staging_root(&root)?;
     let now = rune_core::time::system_now();
     if !SWEPT.swap(true, Ordering::Relaxed) {
         sweep_stale_staging_dirs_in(&root, now, STALE_STAGING_AGE);
@@ -454,21 +622,31 @@ pub fn create_staging_dir() -> io::Result<PathBuf> {
 
     let stamp = now
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = root.join(format!("{}-{stamp}-{seq}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-
+        .map_or(0, |d| d.as_nanos());
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok();
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
     }
-
-    Ok(dir)
+    for _ in 0..64 {
+        let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = root.join(format!("{}-{stamp}-{seq}", std::process::id()));
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique drag-promise staging directory",
+    ))
 }
 
-/// Removes subdirectories inside `root` whose modification time is older than `now - max_age`.
+/// Removes non-symlink subdirectories inside `root` whose modification time is older than
+/// `now - max_age`, refusing to touch `root` unless it is a verified private non-symlink directory.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(test, target_os = "ios", target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 pub fn sweep_stale_staging_dirs_in(
@@ -476,19 +654,28 @@ pub fn sweep_stale_staging_dirs_in(
     now: std::time::SystemTime,
     max_age: std::time::Duration,
 ) {
+    if verify_private_dir(root).is_err() {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(root) else { return };
     for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+        let Ok(file_type) = entry.file_type() else { continue };
+        if file_type.is_symlink() || !file_type.is_dir() {
             continue;
         }
-        let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_dir() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        #[cfg(windows)]
+        if is_reparse_point(&meta) {
             continue;
         }
         let Ok(modified) = meta.modified() else { continue };
         let Ok(age) = now.duration_since(modified) else { continue };
         if age >= max_age {
-            std::fs::remove_dir_all(entry.path()).ok();
+            std::fs::remove_dir_all(path).ok();
         }
     }
 }

@@ -286,6 +286,11 @@ fn multi_file_staging_preserves_order_cleans_partials_and_drops_empty_dir_on_all
 #[test]
 fn sweep_stale_staging_dirs_only_removes_expired_directories() {
     let root = temp_test_dir("sweep");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let sub = root.join("old-drop");
     std::fs::create_dir_all(&sub).unwrap();
     std::fs::write(sub.join("a.txt"), b"x").unwrap();
@@ -595,5 +600,90 @@ fn initial_fulfill_and_staging_reject_symlinks_and_metadata_errors() {
     assert_eq!(err_calls.load(Ordering::SeqCst), 0);
     assert_eq!(std::fs::read(&target_file).unwrap(), b"untouched");
 
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn sweep_stale_staging_dirs_refuses_symlink_and_non_private_roots() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let base = temp_test_dir("sweep-hijack");
+    let victim = base.join("victim");
+    let precious = victim.join("important");
+    std::fs::create_dir_all(&precious).unwrap();
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(precious.join("data.txt"), b"keep").unwrap();
+    let modified = std::fs::metadata(&precious).unwrap().modified().unwrap();
+    let future = modified + Duration::from_secs(60);
+
+    // Symlinked staging root pointing at a private victim directory must never be swept.
+    let link_root = base.join("rune-drag-promises");
+    symlink(&victim, &link_root).unwrap();
+    super::promise::sweep_stale_staging_dirs_in(&link_root, future, Duration::ZERO);
+    assert_eq!(std::fs::read(precious.join("data.txt")).unwrap(), b"keep");
+
+    // Group/other-accessible staging root must never be swept.
+    let open_root = base.join("open-root");
+    let open_sub = open_root.join("old-drop");
+    std::fs::create_dir_all(&open_sub).unwrap();
+    std::fs::set_permissions(&open_root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let open_mod = std::fs::metadata(&open_sub).unwrap().modified().unwrap();
+    super::promise::sweep_stale_staging_dirs_in(
+        &open_root,
+        open_mod + Duration::from_secs(60),
+        Duration::ZERO,
+    );
+    assert!(open_sub.exists());
+
+    // Symlinked child inside a private staging root must be skipped without following it.
+    let private_root = base.join("private-root");
+    std::fs::create_dir(&private_root).unwrap();
+    std::fs::set_permissions(&private_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let child_link = private_root.join("link-sub");
+    symlink(&precious, &child_link).unwrap();
+    super::promise::sweep_stale_staging_dirs_in(&private_root, future, Duration::ZERO);
+    assert!(std::fs::symlink_metadata(&child_link).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(precious.join("data.txt")).unwrap(), b"keep");
+
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn create_staging_dir_is_private_and_owned_by_current_user() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let dir = super::promise::create_staging_dir().expect("create private staging dir");
+    let root = dir.parent().expect("staging root parent");
+    let uid = super::effective_uid();
+    for path in [root, dir.as_path()] {
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        assert!(!meta.file_type().is_symlink());
+        assert!(meta.is_dir());
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.mode() & 0o077, 0);
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn folder_promise_copy_rejects_excessive_nesting_depth() {
+    let dir = temp_test_dir("folder-depth");
+    let first = dir.join("src");
+    let second = dir.join("dst");
+    let promise = PromisedFile::new("src", |dest| {
+        let mut cur = dest.to_path_buf();
+        for _ in 0..66 {
+            cur.push("a");
+        }
+        std::fs::create_dir_all(&cur)
+    })
+    .mime(PromisedFile::FOLDER_MIME);
+
+    promise.fulfill_to(&first).expect("initial deep folder");
+    let err = promise.fulfill_to(&second).expect_err("deep copy must be rejected");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     std::fs::remove_dir_all(&dir).ok();
 }
