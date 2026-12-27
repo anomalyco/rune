@@ -13,6 +13,7 @@ pub mod cli;
 pub mod config;
 pub mod linux;
 pub mod macos;
+pub mod nested_sign;
 pub mod pipeline;
 pub mod windows;
 mod workspace;
@@ -23,6 +24,8 @@ mod archive_tests;
 mod linux_tests;
 #[cfg(test)]
 mod msix_tests;
+#[cfg(test)]
+mod nested_sign_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

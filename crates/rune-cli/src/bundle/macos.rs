@@ -515,7 +515,16 @@ pub fn package_macos(
             ));
         }
         // Hard rule: explicit identity MUST fail hard if codesign fails; never fall back to `-`.
-        run_command_spec(&build_codesign_command(&app_dir, mode), "codesign")?;
+        // Sign nested code inside-out without `--deep` so helpers keep their own entitlements.
+        let sign_cmds = crate::bundle::nested_sign::plan_macos_codesign_commands(
+            &app_dir,
+            &cfg.bin,
+            mode,
+            &cfg.signing,
+        )?;
+        for cmd in &sign_cmds {
+            run_command_spec(cmd, "codesign")?;
+        }
         signed = true;
     }
 

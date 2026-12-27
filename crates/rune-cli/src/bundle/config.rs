@@ -109,6 +109,7 @@ pub struct FileBundleConfig {
     pub copyright: Option<String>,
     pub min_macos: Option<String>,
     pub entitlements: Option<PathBuf>,
+    pub signing: crate::bundle::nested_sign::FileNestedSignConfig,
     pub usage_descriptions: BTreeMap<String, String>,
     pub mic: Option<bool>,
     pub camera: Option<bool>,
@@ -149,6 +150,7 @@ pub struct ResolvedBundleConfig {
     pub copyright: Option<String>,
     pub min_macos: String,
     pub entitlements: Option<PathBuf>,
+    pub signing: crate::bundle::nested_sign::NestedSignConfig,
     pub usage_descriptions: BTreeMap<String, String>,
     pub formats: Vec<BundleFormat>,
     pub sign_identity: Option<String>,
@@ -335,6 +337,7 @@ pub fn resolve_bundle_config_with_env(
         copyright: args.copyright.clone().or(merged.copyright),
         min_macos: args.min_macos.clone().or(merged.min_macos).unwrap_or_else(|| DEFAULT_MIN_MACOS.to_string()),
         entitlements: args.entitlements.as_deref().map(|p| resolve_relative(cwd, p)).or(merged.entitlements),
+        signing: merged.signing.resolve(),
         usage_descriptions,
         formats,
         sign_identity: args.sign_identity.clone().or_else(|| env.apple_sign_identity.clone()).or(merged.sign_identity),
@@ -690,6 +693,7 @@ fn parse_bundle_table(table: &Value, path: &Path, base_dir: &Path) -> Result<Fil
     cfg.copyright = get_str("copyright")?;
     cfg.min_macos = get_str("min_macos")?;
     cfg.entitlements = get_str("entitlements")?.map(|s| resolve_relative(base_dir, Path::new(&s)));
+    cfg.signing = crate::bundle::nested_sign::FileNestedSignConfig::parse(table, path, base_dir)?;
     if let Some(item) = table.get("usage") {
         let sub = item.as_table().ok_or_else(|| invalid_field(path, "usage", "must be a table of KEY = \"DESC\""))?;
         for (k, v) in sub {
@@ -722,6 +726,7 @@ fn apply_overlay(base: &mut FileBundleConfig, o: FileBundleConfig) {
     ov!(entitlements); ov!(mic); ov!(camera); ov!(formats); ov!(sign_identity); ov!(notarize);
     ov!(sign); ov!(publisher); ov!(shortcut_basename);
     for (k, v) in o.usage_descriptions { base.usage_descriptions.insert(k, v); }
+    base.signing.apply_overlay(o.signing);
 }
 
 /// Detects Unix absolute paths as well as Windows drive-letter (`C:\...`, `C:/...`) and UNC (`\\...`)
@@ -763,7 +768,7 @@ pub(crate) fn expect_string(item: &Value, key: &str, path: &Path) -> Result<Stri
     item.as_str().map(ToString::to_string).ok_or_else(|| invalid_field(path, key, "must be a string"))
 }
 
-fn expect_bool(item: &Value, key: &str, path: &Path) -> Result<bool, CliError> {
+pub(crate) fn expect_bool(item: &Value, key: &str, path: &Path) -> Result<bool, CliError> {
     item.as_bool().ok_or_else(|| invalid_field(path, key, "must be a boolean"))
 }
 
