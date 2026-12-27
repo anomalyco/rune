@@ -315,4 +315,20 @@ impl Tx {
         cold.select = Some(SelectRequest::Clear);
         cold.select_from_change = false;
     }
+
+    /// Override the active [`El::ime_cursor`] candidate-window rect in view points
+    /// (`[x, y, width, height]`), or pass `None` to return to the element's drawn bounds.
+    ///
+    /// Useful for off-screen-rendered hosts (such as an embedded browser or canvas editor) whose
+    /// real text caret lives inside a surface marked with [`El::ime_cursor`]. The override applies
+    /// only while an [`El::ime_cursor`] element is active and no built-in `text_input` has focus,
+    /// is always suppressed on [`El::secure`] focus, and clears automatically when keyboard focus
+    /// moves to another element. Non-finite rectangles clear the override, and negative widths or
+    /// heights clamp to `0.0`. When called multiple times in one turn, the last call wins.
+    pub fn set_ime_area_override(&mut self, area: Option<[f32; 4]>) {
+        if area.is_some() {
+            crate::el::used::mark_edit();
+        }
+        self.cold_mut().ime_area_override = Some(area);
+    }
 }

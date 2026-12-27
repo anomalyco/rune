@@ -748,7 +748,7 @@ impl RuntimeCore {
                         }
                     }
                     self.cancel_pending_pastes();
-                    self.ime_area = None;
+                    self.ime_area = None; self.edit.ime_area_override = None;
                     // Only ask the host to cancel/restart IME when leaving an active composition
                     // or on Android (InputMethodManager caches the prior field's buffer). On Linux
                     // (Wayland `zwp_text_input_v3` and X11 XIM), toggling disable/enable on an

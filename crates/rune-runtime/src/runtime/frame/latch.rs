@@ -110,6 +110,7 @@ impl RuntimeCore {
                 || (cold.start_drag_out.is_some() && self.has_held_primary_drag())
                 || cold.drag_window
                 || cold.cursor_override.is_some_and(|c| c != self.pointer.cursor_override)
+                || cold.ime_area_override.is_some_and(|a| self.ime_area_override_changes(a))
                 || (self.host.titlebar.caption.is_some()
                     && cold.color_scheme.is_some_and(|scheme| {
                         let app = crate::runtime::host_hooks::app_color_scheme();
@@ -498,6 +499,9 @@ impl RuntimeCore {
         }
         if let Some(cursor) = tx.take_cold(|cold| &mut cold.cursor_override) {
             self.pointer.cursor_override = cursor;
+        }
+        if let Some(area) = tx.take_cold(|cold| &mut cold.ime_area_override) {
+            self.set_ime_area_override(area);
         }
         if let Some(title) = tx.take_cold(|cold| &mut cold.title) {
             let changed = self.host.window_title.current() != Some(title.as_str());

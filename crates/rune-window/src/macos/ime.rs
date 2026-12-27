@@ -97,6 +97,21 @@ impl LazyInputContext {
             InputContextAction::None
         }
     }
+
+    /// Returns [`InputContextAction::Activate`] when the view becomes the active first responder
+    /// of a key window while IME is already allowed (for example, when `set_ime_allowed(true)`
+    /// ran before the window became key or before `RuneView` became first responder).
+    pub(crate) fn on_responder_activated(
+        &self,
+        ime_allowed: bool,
+        is_key_window: bool,
+    ) -> InputContextAction {
+        if ime_allowed && is_key_window {
+            InputContextAction::Activate
+        } else {
+            InputContextAction::None
+        }
+    }
 }
 
 /// Saved per-`keyDown:` fields restored when a (possibly nested) `keyDown:` finishes or unwinds.

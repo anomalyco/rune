@@ -650,6 +650,9 @@ fn rune_view_declares_keyboard_selectors_and_gates_private_key_down() {
 
     for (name, selector) in [
         ("acceptsFirstResponder", sel!(acceptsFirstResponder)),
+        ("becomeFirstResponder", sel!(becomeFirstResponder)),
+        ("insertText:", sel!(insertText:)),
+        ("insertText:replacementRange:", sel!(insertText:replacementRange:)),
         ("keyDown:", sel!(keyDown:)),
         ("keyUp:", sel!(keyUp:)),
         ("flagsChanged:", sel!(flagsChanged:)),

@@ -99,6 +99,8 @@ struct SingleCaretEntry {
     #[doc(hidden)] pub ime_option_as_alt: crate::OptionAsAlt,
     /// Content purpose hint advertised by the active `El::ime_cursor` (`El::ime_purpose`).
     #[doc(hidden)] pub ime_purpose: crate::ImePurpose,
+    /// App-supplied override for the active `El::ime_cursor` area in view points (`[x, y, w, h]`).
+    #[doc(hidden)] pub ime_area_override: Option<[f32; 4]>,
     /// The shell cancels native composition before enabling the new text focus.
     #[doc(hidden)] pub ime_reset: bool,
     /// The platform opened an active IME composition before its first non-empty preedit string
@@ -204,6 +206,7 @@ impl TextInputState {
             composition_gen: 0,
             ime_option_as_alt: crate::OptionAsAlt::None,
             ime_purpose: crate::ImePurpose::Normal,
+            ime_area_override: None,
             ime_reset: false,
             ime_empty_preedit: false,
             dead_key_reset: false,

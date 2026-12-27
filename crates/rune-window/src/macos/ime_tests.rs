@@ -186,3 +186,36 @@ fn quoted_keystroke_binding_registration_disables_default_without_clobbering_use
         );
     });
 }
+
+#[test]
+fn lazy_input_context_activates_when_responder_becomes_active_while_allowed() {
+    use super::ime::{InputContextAction, LazyInputContext};
+
+    let mut ctx = LazyInputContext::default();
+    // Enabling IME before the window is key / view is first responder defers activation.
+    assert_eq!(ctx.on_ime_allowed_changed(true, false), InputContextAction::None);
+    assert!(!ctx.is_created());
+
+    // Becoming first responder in a non-key window or while IME is disallowed stays deferred.
+    assert_eq!(ctx.on_responder_activated(true, false), InputContextAction::None);
+    assert_eq!(ctx.on_responder_activated(false, true), InputContextAction::None);
+
+    // Becoming active first responder in a key window while IME is allowed activates the context.
+    assert_eq!(ctx.on_responder_activated(true, true), InputContextAction::Activate);
+    ctx.mark_created();
+    assert_eq!(ctx.on_responder_activated(true, true), InputContextAction::Activate);
+    assert_eq!(ctx.on_responder_activated(false, true), InputContextAction::None);
+}
+
+#[test]
+fn standalone_character_palette_insert_text_commits_directly_without_marked_text() {
+    let mut ime = MacosIme::default();
+    assert_eq!(ime.state(), ImeState::Disabled);
+    for emoji in ["😀", "👍🏽", "❤️", "👨‍👩‍👧"] {
+        assert_eq!(ime.insert_text(false, emoji), InsertTextAction::CommitDirect);
+    }
+    assert!(ime.set_marked_text(false));
+    assert_eq!(ime.state(), ImeState::Ground);
+    assert_eq!(ime.insert_text(false, "😀"), InsertTextAction::CommitDirect);
+    assert_eq!(ime.insert_text(false, ""), InsertTextAction::None);
+}

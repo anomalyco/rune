@@ -13,8 +13,8 @@ use rune_objc::foundation::{
     NSUserDefaults,
 };
 use rune_objc::{
-    AnyObject, NSPoint, NSRange, NSRect, NSSize, NSString, NSUInteger, Retained, Sel,
-    autoreleasepool, class, msg_send, sel,
+    AnyObject, BOOL, NO, NSPoint, NSRange, NSRect, NSSize, NSString, NSUInteger, Retained, Sel,
+    autoreleasepool, class, from_objc_bool, msg_send, msg_send_super, sel,
 };
 
 use super::DEVICE_ID;
@@ -610,8 +610,37 @@ impl RuneView {
         self.with_ime(|ime| ime.set_purpose(purpose));
     }
 
+    /// Activates `RuneView`'s `NSTextInputContext` when IME is allowed and the view is the active
+    /// first responder of a key window, avoiding redundant `activate` calls if already current.
+    pub(crate) fn ime_activate_input_context(&self, is_key_window: bool) {
+        let action = self
+            .ivars()
+            .input_context
+            .get()
+            .on_responder_activated(self.ivars().ime_allowed.get(), is_key_window);
+        if action == InputContextAction::Activate
+            && let Some(ctx) = self.super_input_context()
+        {
+            // SAFETY: `RuneView` methods run on the main thread.
+            let current = unsafe { NSTextInputContext::current_input_context() };
+            if !current.is_some_and(|cur| cur.is_equal(Some(ctx.as_any_object()))) {
+                // SAFETY: `ctx` is a live `NSTextInputContext` on the main thread.
+                unsafe {
+                    let (): () = msg_send![&*ctx, activate];
+                }
+            }
+        }
+    }
+
+    pub(crate) fn ime_activate_if_active(&self) {
+        self.ime_activate_input_context(self.is_active_first_responder());
+    }
+
     pub(crate) fn ime_set_allowed(&self, ime_allowed: bool) {
         if self.ivars().ime_allowed.get() == ime_allowed {
+            if ime_allowed {
+                self.ime_activate_if_active();
+            }
             return;
         }
         self.ivars().ime_allowed.set(ime_allowed);
@@ -701,5 +730,50 @@ impl RuneView {
 impl super::window::MacOsWindow {
     pub(crate) fn take_dead_key_preedit(&self) -> Option<(String, Option<(usize, usize)>)> {
         self.on_main(|d| d.view().take_dead_key_preedit())
+    }
+}
+
+pub(super) unsafe extern "C-unwind" fn imp_become_first_responder(
+    this: *mut AnyObject,
+    _cmd: Sel,
+) -> BOOL {
+    if this.is_null() {
+        return NO;
+    }
+    // SAFETY: Forwarding `becomeFirstResponder` to `NSView`'s superclass on the main thread.
+    let ok: BOOL = unsafe { msg_send_super![this, class!(NSView), becomeFirstResponder] };
+    if from_objc_bool(ok) {
+        // SAFETY: Valid `RuneView` receiver on the main thread.
+        let v = unsafe { this.cast::<RuneView>().as_ref() };
+        if let Some(v) = v {
+            let is_key = NSView::window(v).is_some_and(|w| w.is_key_window());
+            v.ime_activate_input_context(is_key);
+        }
+    }
+    ok
+}
+
+pub(super) unsafe extern "C-unwind" fn imp_insert_text(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    string: *const AnyObject,
+    rep_range: NSRange,
+) {
+    // SAFETY: Valid `RuneView` and text object pointers from `NSTextInputClient`.
+    let (v, s) = unsafe { (this.cast::<RuneView>().as_ref(), string.as_ref()) };
+    if let (Some(v), Some(s)) = (v, s) {
+        v.ime_insert_text(s, rep_range);
+    }
+}
+
+pub(super) unsafe extern "C-unwind" fn imp_insert_text_plain(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    string: *const AnyObject,
+) {
+    // SAFETY: Valid `RuneView` and text object pointers from `-[NSResponder insertText:]`.
+    let (v, s) = unsafe { (this.cast::<RuneView>().as_ref(), string.as_ref()) };
+    if let (Some(v), Some(s)) = (v, s) {
+        v.ime_insert_text(s, NSRange::new(NSNotFound as NSUInteger, 0));
     }
 }

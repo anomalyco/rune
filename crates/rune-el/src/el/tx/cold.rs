@@ -371,6 +371,8 @@ tx_cold_fields! {
             app_hide: Option<(std::num::NonZeroU64, super::AppHideRequest)>,
             /// `Tx::set_cursor`: `Some(Some(c))` overrides the window cursor, `Some(None)` clears.
             cursor_override: Option<Option<crate::Cursor>>,
+            /// `Tx::set_ime_area_override`: `Some(Some(rect))` overrides the active `El::ime_cursor` area, `Some(None)` clears.
+            ime_area_override: Option<Option<[f32; 4]>>,
             /// `Tx::set_keymap` / `Tx::clear_keymap`; the last call in a turn wins.
             keymap_op: Option<super::KeymapTxOp>,
             /// `Tx::handoff_drag_out`: explicitly hand off the active in-app payload drag to an OS `drag_out` session.
