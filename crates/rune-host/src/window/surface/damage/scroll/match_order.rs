@@ -7,7 +7,7 @@ use crate::render::{Instance, Kind};
 
 use super::super::diff::{area_u64, bounds, hash, intersect_rect, join};
 use super::flat::{
-    hash_scroll_flat_style, is_scroll_opaque_rect, same_scroll_opaque_rect_style,
+    MIN_FLAT_PAIR_AREA, can_match_resized, hash_scroll_flat_style, same_scroll_opaque_rect_style,
     scroll_shared_opaque_interior, scroll_shared_shifted_opaque_interior,
 };
 use super::geom::{
@@ -141,7 +141,7 @@ fn match_gap_sorted(
         }
         s.by_key.push((hash_noclip(inst), i as u32));
         s.by_exact.push((hash(inst), i as u32));
-        if is_scroll_opaque_rect(inst) {
+        if can_match_resized(inst, size) {
             s.by_flat.push((hash_scroll_flat_style(inst), i as u32));
         }
     }
@@ -180,7 +180,7 @@ fn match_gap_sorted(
             find_stat().or_else(find_shift)
         }
         .or_else(|| {
-            if !is_scroll_opaque_rect(inst) || s.by_flat.is_empty() {
+            if s.by_flat.is_empty() || !can_match_resized(inst, size) {
                 return None;
             }
             let fk = hash_scroll_flat_style(inst);
@@ -199,7 +199,7 @@ fn match_gap_sorted(
                         .or_else(|| scroll_shared_opaque_interior(&old[i], inst, size))
                 {
                     let a = area_u64(inter);
-                    if a >= 1024 && best.is_none_or(|b| a > b.1) {
+                    if a >= MIN_FLAT_PAIR_AREA && best.is_none_or(|b| a > b.1) {
                         best = Some((i, a));
                     }
                 }

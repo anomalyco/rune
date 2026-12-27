@@ -14,6 +14,9 @@ use super::geom::{AA_MARGIN, all_finite, shift_rect_clamped};
 /// Maximum finite coordinate magnitude accepted for scroll opaque-rect matching.
 const MAX_SCROLL_FLAT_COORD: f32 = 1.0e6;
 
+/// Minimum shared inscribed opaque area (in device pixels) required for a `FlatResized` pair.
+pub(super) const MIN_FLAT_PAIR_AREA: u64 = 1024;
+
 /// Whether `inst` is a solid opaque `Kind::Rect` (unbordered, uniformly bordered, or per-side
 /// bordered) whose inscribed interior unconditionally shades exact opaque `fill`, failing closed
 /// on translucency, soft edges, clip fades/rounded clips, banded rings, or slanted rects.
@@ -169,6 +172,14 @@ fn pick_larger(a: Option<[u32; 4]>, b: Option<[u32; 4]>) -> Option<[u32; 4]> {
     }
 }
 
+/// Whether `inst` is a solid opaque `Kind::Rect` whose largest inscribed opaque interior can
+/// reach [`MIN_FLAT_PAIR_AREA`], so it can participate in a `FlatResized` match.
+#[inline]
+pub(super) fn can_match_resized(inst: &Instance, size: (u32, u32)) -> bool {
+    let (h, v) = scroll_inscribed_opaque_hv(inst, size);
+    pick_larger(h, v).is_some_and(|r| area_u64(r) >= MIN_FLAT_PAIR_AREA)
+}
+
 /// Shared stationary opaque interior `[x0, y0, x1, y1)` for a `FlatResized` scroll pair.
 #[inline]
 #[doc(hidden)] pub fn scroll_shared_opaque_interior(
@@ -209,3 +220,7 @@ fn pick_larger(a: Option<[u32; 4]>, b: Option<[u32; 4]>) -> Option<[u32; 4]> {
         .and_then(|a| nv.and_then(|b| intersect_rect(a, b)));
     pick_larger(ih, iv)
 }
+
+#[cfg(test)]
+#[path = "flat_tests.rs"]
+mod tests;
