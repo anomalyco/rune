@@ -880,6 +880,7 @@ fn duplicate_keys_bypass_tier1_and_use_full_fallback() {
         rev: first.rev,
         owner: first.owner,
         skip_len: first.skip_len,
+        has_lifted: first.has_lifted,
     };
     cache.cur.items.push(dup);
     cache.cur.build_id = 2;

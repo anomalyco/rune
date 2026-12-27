@@ -450,32 +450,28 @@ fn hydrate_entries(
         };
         let row_key = item.resolved_key(cur_key, i);
         let depth = prefix.len();
-        if item.auto_sub
-            && let Some((sub_entries, open)) = &mut item.sub
-        {
-            let is_open = open_path.len() > depth
-                && open_path[..depth] == prefix[..]
-                && open_path[depth] == row_key;
-            *open = is_open;
-            let user_toggle = item.sub_toggle.take();
-            let lens_cb = lens.clone();
-            let mut full_path = Vec::with_capacity(depth + 1);
-            full_path.extend(prefix.iter().cloned());
-            full_path.push(row_key.clone());
-            item.sub_toggle = Some(BoolHandler::from_erased(move |mut s, next_open, tx| {
-                let changed = lens_cb(s.reborrow()).set_submenu_open(&full_path, next_open);
-                if let Some(user) = &user_toggle {
-                    if changed {
-                        tx.chain_step(|tx| user.call(s, next_open, tx));
-                    } else {
-                        user.call(s, next_open, tx);
+        if let Some((sub_entries, open)) = &mut item.sub {
+            if item.auto_sub {
+                let is_open = open_path.len() > depth
+                    && open_path[..depth] == prefix[..]
+                    && open_path[depth] == row_key;
+                *open = is_open;
+                let user_toggle = item.sub_toggle.take();
+                let lens_cb = lens.clone();
+                let mut full_path = Vec::with_capacity(depth + 1);
+                full_path.extend(prefix.iter().cloned());
+                full_path.push(row_key.clone());
+                item.sub_toggle = Some(BoolHandler::from_erased(move |mut s, next_open, tx| {
+                    let changed = lens_cb(s.reborrow()).set_submenu_open(&full_path, next_open);
+                    if let Some(user) = &user_toggle {
+                        if changed {
+                            tx.chain_step(|tx| user.call(s, next_open, tx));
+                        } else {
+                            user.call(s, next_open, tx);
+                        }
                     }
-                }
-            }));
-            let sub_menu_key = [row_key.as_str(), "-sub"].concat();
-            prefix.push(row_key);
-            stack.push((sub_menu_key, sub_entries.iter_mut().enumerate(), true));
-        } else if let Some((sub_entries, _)) = &mut item.sub {
+                }));
+            }
             let sub_menu_key = [row_key.as_str(), "-sub"].concat();
             prefix.push(row_key);
             stack.push((sub_menu_key, sub_entries.iter_mut().enumerate(), true));

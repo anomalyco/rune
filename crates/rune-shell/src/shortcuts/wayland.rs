@@ -805,7 +805,7 @@ mod tests {
             make(3, "Activated", None),
             make(4, "Deactivated", None),
         ];
-        assert!(stream.iter().all(|m| rule.matches(m)));
+        assert!(stream.iter().all(|m| rule.matches_with_owner(m, Some(":1.7"))));
         let decoded: Vec<PortalSignal> = stream.iter().filter_map(decode_portal_signal).collect();
         assert_eq!(
             decoded,

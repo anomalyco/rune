@@ -828,3 +828,47 @@ fn deeply_nested_value_traits_are_iterative() {
     }
     drop(very_deep);
 }
+
+#[test]
+fn value_into_unwrapped_try_from_and_match_rule_object_path_work_with_drop() {
+    let mut deep = Value::Str("leaf".into());
+    for _ in 0..20_000 {
+        deep = Value::Variant(Box::new(deep));
+    }
+    assert_eq!(String::try_from(deep).unwrap(), "leaf");
+
+    let path = Value::Variant(Box::new(Value::ObjectPath(ObjectPath::from_static("/org/rune/Item"))));
+    assert_eq!(ObjectPath::try_from(path).unwrap().as_str(), "/org/rune/Item");
+
+    let sig = Value::Signature(Signature::from_static("a{sv}"));
+    assert_eq!(Signature::try_from(sig).unwrap().as_str(), "a{sv}");
+
+    let bytes = Value::Bytes(vec![1, 2, 3]);
+    assert_eq!(Vec::<u8>::try_from(bytes).unwrap(), vec![1, 2, 3]);
+
+    let strings = Value::from(vec!["a".to_owned(), "b".to_owned()]);
+    assert_eq!(Vec::<String>::try_from(strings).unwrap(), vec!["a", "b"]);
+
+    let mut dict = VarDict::new();
+    dict.insert("k".to_owned(), Value::U32(42));
+    let roundtrip = VarDict::try_from(Value::from(dict)).unwrap();
+    assert_eq!(roundtrip.get("k"), Some(&Value::U32(42)));
+
+    let mismatch = Vec::<String>::try_from(Value::U32(9)).unwrap_err();
+    assert!(matches!(mismatch, Error::Protocol(ref msg) if msg.contains("U32(9)")));
+
+    let path_rule = MatchRule::signal()
+        .interface("dev.rune.T")
+        .member("PathSig")
+        .arg(0, "/org/rune/Item");
+    let sig_msg = Message::signal(
+        1,
+        None,
+        "/p",
+        "dev.rune.T",
+        "PathSig",
+        &(ObjectPath::from_static("/org/rune/Item"),),
+    )
+    .unwrap();
+    assert!(path_rule.matches(&sig_msg));
+}

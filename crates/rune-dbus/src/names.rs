@@ -45,6 +45,12 @@ impl ObjectPath {
     pub fn into_inner(self) -> String {
         self.0
     }
+
+    /// Moves the path out, leaving an empty placeholder solely for an
+    /// immediately-dropped `Value::ObjectPath` slot.
+    pub(crate) fn take_for_drop(&mut self) -> Self {
+        Self(std::mem::take(&mut self.0))
+    }
 }
 
 impl Deref for ObjectPath {
