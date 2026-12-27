@@ -93,6 +93,20 @@ pub fn is(font: &crate::fonts::blob::FontData) -> bool {
     is_blob(font.data.id())
 }
 
+/// Measures the horizontal advance in device pixels of `text` using the browser's Canvas 2D
+/// font stack for `css_family`, without touching layout or glyph caches.
+pub fn advance(text: &str, size_px: f32, weight: f32, italic: bool, css_family: &str) -> Option<f32> {
+    if text.is_empty() || !(size_px.is_finite() && size_px > 0.0) {
+        return None;
+    }
+    let len_utf16 = u32::try_from(text.encode_utf16().count()).ok()?;
+    let canvas_weight = super::web_fallback::canvas_weight_for_run(weight, text);
+    let font = format_canvas_font(size_px, canvas_weight, italic, css_family);
+    let widths = measure_run(&font, text, false, "", &[0, len_utf16, 1], &[len_utf16]);
+    let adv = *widths.first()? as f32;
+    (adv.is_finite() && adv > 0.0).then_some(adv)
+}
+
 /// Shapes one engine run through the browser Canvas 2D platform face directly.
 pub fn shape_engine_run(
     run_text: &str,
