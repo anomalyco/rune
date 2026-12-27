@@ -284,6 +284,92 @@ impl<F: Clone, S: SampleStream<F>> SequentialDecoder<F, S> {
     }
 }
 
+/// Validated byte layout for copying a packed or strided 32-bit BGRA plane from a locked buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BgraPlaneLayout {
+    pub width: u32,
+    pub height: u32,
+    pub row_bytes: usize,
+    pub stride: usize,
+    pub total: usize,
+    /// Span in bytes from `base` through the last active pixel byte `(height - 1) * stride + row_bytes`.
+    pub active_span: usize,
+}
+
+/// Validates dimensions, stride, and base address for a 32-bit BGRA plane before slicing active
+/// rows (`[y * stride .. y * stride + row_bytes]`).
+pub(crate) fn validate_bgra_plane(
+    base_addr: usize,
+    w: usize,
+    h: usize,
+    stride: usize,
+) -> Result<BgraPlaneLayout, String> {
+    let row_bytes = w.checked_mul(4).ok_or("BGRA row width overflow")?;
+    if w == 0 || h == 0 || base_addr == 0 || stride < row_bytes {
+        return Err("decoded an empty or invalid CVPixelBuffer".into());
+    }
+    let width = u32::try_from(w).map_err(|_| "BGRA buffer size overflow".to_owned())?;
+    let height = u32::try_from(h).map_err(|_| "BGRA buffer size overflow".to_owned())?;
+    let total = row_bytes.checked_mul(h).ok_or("BGRA buffer size overflow")?;
+    let active_span = (h - 1)
+        .checked_mul(stride)
+        .and_then(|off| off.checked_add(row_bytes))
+        .filter(|&span| stride <= isize::MAX as usize && span <= isize::MAX as usize)
+        .ok_or("BGRA buffer stride overflow")?;
+    if base_addr.checked_add(active_span).is_none() {
+        return Err("BGRA buffer stride overflow".into());
+    }
+    Ok(BgraPlaneLayout {
+        width,
+        height,
+        row_bytes,
+        stride,
+        total,
+        active_span,
+    })
+}
+
+/// Copies `h` rows of `w` packed 32-bit BGRA pixels from a strided native pixel buffer at `base`
+/// into a tightly packed `Vec<u8>`, returning `(layout, pixels)`.
+///
+/// # Safety
+///
+/// If `base` is non-null and the layout is valid, `base` must remain readable for the active pixel
+/// bytes `[y * stride .. y * stride + w * 4]` of every row `y in 0..h` for the duration of this
+/// call. Inter-row padding `[y * stride + w * 4 .. (y + 1) * stride]` and trailing bytes past
+/// `(h - 1) * stride + w * 4` are never sliced or read.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn copy_strided_bgra(
+    base: *const u8,
+    w: usize,
+    h: usize,
+    stride: usize,
+) -> Result<(BgraPlaneLayout, Vec<u8>), String> {
+    let layout = validate_bgra_plane(base.addr(), w, h, stride)?;
+    debug_assert!(layout.total <= layout.active_span);
+    let mut out = Vec::new();
+    out.try_reserve_exact(layout.total)
+        .map_err(|_| "BGRA buffer allocation failed".to_owned())?;
+    let (chunk_rows, chunk_bytes) = if layout.stride == layout.row_bytes {
+        (1, layout.total)
+    } else {
+        (h, layout.row_bytes)
+    };
+    for y in 0..chunk_rows {
+        // SAFETY: `validate_bgra_plane` verified `base` is non-null, `active_span <= isize::MAX`,
+        // and `base.addr() + active_span` does not wrap; the caller guarantees active pixel bytes
+        // `[y * stride .. y * stride + row_bytes]` are initialized and readable for every row.
+        // When `stride == row_bytes`, `chunk_bytes == total == active_span` with zero padding;
+        // when `stride > row_bytes`, each slice covers only active pixels and never spans
+        // inter-row or past-last-row padding.
+        let src_row =
+            unsafe { std::slice::from_raw_parts(base.add(y * layout.stride), chunk_bytes) };
+        out.extend_from_slice(src_row);
+    }
+    debug_assert_eq!(out.len(), layout.total);
+    Ok((layout, out))
+}
+
 #[cfg(test)]
 #[path = "virtual_plan_tests.rs"]
 mod tests;
