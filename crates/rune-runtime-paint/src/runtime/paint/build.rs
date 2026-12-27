@@ -37,6 +37,10 @@ use super::*;
     #[doc(hidden)] pub use stub::open_turned_or_snapshot;
     pub(crate) use stub::paint_or_snapshot_node_box_with;
 }
+#[cfg(any(feature = "retained-paint", test, feature = "test-helpers"))]
+#[doc(hidden)] pub mod spatial_scope;
+#[cfg(not(any(feature = "retained-paint", test, feature = "test-helpers")))]
+#[path = "build/spatial_scope/stub.rs"]
 #[doc(hidden)] pub mod spatial_scope;
 #[doc(hidden)] pub mod subtree;
 

@@ -78,6 +78,10 @@ macro_rules! measurement {
 #[doc(hidden)] pub mod apply_scratch;
 #[doc(hidden)] pub mod compact;
 #[doc(hidden)] pub mod device;
+#[cfg(any(feature = "eager-scroll-cull", test, feature = "test-helpers"))]
+#[doc(hidden)] pub mod eager_scroll_cull;
+#[cfg(not(any(feature = "eager-scroll-cull", test, feature = "test-helpers")))]
+#[path = "commit/eager_scroll_cull/stub.rs"]
 #[doc(hidden)] pub mod eager_scroll_cull;
 #[doc(hidden)] pub mod fired;
 #[doc(hidden)] pub use fired::ArmedUnmount;
@@ -88,12 +92,20 @@ macro_rules! measurement {
 #[doc(hidden)] pub mod layout_diagnostics;
 #[doc(hidden)] pub mod measure;
 #[doc(hidden)] pub mod memo_reuse;
+#[cfg(any(feature = "virtual-list", test, feature = "test-helpers"))]
+#[doc(hidden)] pub mod parked_virtuals;
+#[cfg(not(any(feature = "virtual-list", test, feature = "test-helpers")))]
+#[path = "commit/parked_virtuals/stub.rs"]
 #[doc(hidden)] pub mod parked_virtuals;
 #[doc(hidden)] pub mod path;
 #[doc(hidden)] pub mod portal;
 #[doc(hidden)] pub mod prune;
 #[doc(hidden)] pub mod live_size;
 #[doc(hidden)] pub mod relayout;
+#[cfg(any(feature = "virtual-list", test, feature = "test-helpers"))]
+#[doc(hidden)] pub mod remount;
+#[cfg(not(any(feature = "virtual-list", test, feature = "test-helpers")))]
+#[path = "commit/remount/stub.rs"]
 #[doc(hidden)] pub mod remount;
 #[doc(hidden)] pub mod retained;
 #[doc(hidden)] pub mod text_layout;

@@ -19,11 +19,13 @@ default = [
     "dbus",
     "desktop-shell",
     "devtools",
+    "eager-scroll-cull",
     "headless",
     "hunspell",
     "json",
     "media",
     "retained-paint",
+    "retained-region",
     "spellcheck",
     "text-edit",
     "text-full",
@@ -36,20 +38,24 @@ accessibility = ["a11y-tree", "rune-a11y?/android", "rune-el/accessibility"]
 dbus = ["rune-el/dbus"]
 desktop-shell = ["rune-el/desktop-shell"]
 devtools = ["headless", "json", "rune-el/devtools"]
+eager-scroll-cull = []
 frame-profile = ["rune-el/frame-profile", "rune-render-core/frame-profile"]
 headless = ["static-html-snapshot", "rune-el/headless"]
-hot = ["dep:subsecond", "dep:rune-preview", "devtools", "rune-preview/hot"]
+hot = ["dep:subsecond", "dep:rune-preview", "devtools", "retained-region", "rune-preview/hot"]
 hunspell = ["spellcheck", "rune-spell?/hunspell"]
 json = ["dep:rune-json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json"]
 media = ["dep:rune-media-surface", "rune-render-core/media", "rune-el/media"]
 retained-paint = []
+retained-region = []
 spellcheck = ["dep:rune-spell", "rune-el/spellcheck"]
 static-html-snapshot = ["rune-el/static-html-snapshot"]
 test-helpers = [
     "a11y-tree",
     "devtools",
+    "eager-scroll-cull",
     "headless",
     "retained-paint",
+    "retained-region",
     "test-support",
     "text-selection",
     "virtual-list",

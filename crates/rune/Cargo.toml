@@ -8,7 +8,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, rune-lay
 autotests = false
 
 [features]
-default = ["a11y-tree", "aat", "accessibility", "animated", "animated-icons", "app-drag", "autohint", "bmp", "cpu-boot", "css-grid", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "icons", "jpeg", "json", "jspi", "kde-blur", "layer-effects", "macos-media", "macos-standard-menus", "media", "memory-inspect", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "terminal-grid", "text-edit", "text-full", "text-selection", "tt-hinting", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image?/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present?/default", "rune-render-core?/default", "rune-render-fx?/default", "rune-text/default", "rune-transfer?/default"]
+default = ["a11y-tree", "aat", "accessibility", "animated", "animated-icons", "app-drag", "autohint", "bmp", "cpu-boot", "css-grid", "dbus", "desktop-shell", "devtools", "eager-scroll-cull", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "icons", "jpeg", "json", "jspi", "kde-blur", "layer-effects", "macos-media", "macos-standard-menus", "media", "memory-inspect", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "retained-region", "spellcheck", "svg", "svg-raster", "terminal-grid", "text-edit", "text-full", "text-selection", "tt-hinting", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image?/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present?/default", "rune-render-core?/default", "rune-render-fx?/default", "rune-text/default", "rune-transfer?/default"]
 # JSON serialization and parsing via first-party `rune-json` in `rune`, `rune-core`, `rune-edit`,
 # `rune-el`, `rune-runtime`, `rune-image`, and `rune-vector` (`prefs::Prefs`,
 # `Theme::from_json` / `Theme::from_value`, Bodymovin/dotLottie JSON parsing,
@@ -28,10 +28,20 @@ cpu-boot = ["full-runtime", "dep:rune-cpu-boot", "rune-host/cpu-boot", "rune-dev
 # Cross-frame retained paint reuse (`PaintKeep`, `plan_layout_shift`, `paint::keep_scan`,
 # `paint::shift`, `paint::reclip`, `paint::slide`, `paint::cycle` loop-only `loop_step` /
 # `paint_cycle_tick` / quiet-loop patching, and `upload_prefix` certified GPU instance prefix
-# tracking). On by default (and in unit-test builds); disable with `default-features = false`
+# tracking, plus content-local spatial-node emission and draw-chunk / pure-scroll fast paths).
+# On by default (and in unit-test builds); disable with `default-features = false`
 # so lean builds omit those modules and repaint directly each frame while keeping public
 # `Runtime` APIs, `PaintState` scratch trimming, layer closing, and direct `DotCycle` painting.
 retained-paint = ["full-runtime", "rune-runtime/retained-paint", "rune-runtime-paint/retained-paint", "rune-host/retained-paint"]
+# Isolated `RetainedRegion` subtree splicing (`CommitKind::Retained`). Enabled by `default`,
+# `desktop-shell`, and `hot` (and in unit-test builds); omit under `default-features = false` so
+# lean builds drop the splice engine while `El::retained` keeps expanding and rendering identically
+# via a normal full rebuild on invalidation.
+retained-region = ["full-runtime", "rune-runtime/retained-region"]
+# Deferred layout and text shaping for offscreen rows in eager (non-virtual) definite-height
+# vertical scroll lists. Enabled by `default` and `desktop-shell` (and in unit-test builds); omit
+# under `default-features = false` so lean builds lay out and shape all eager rows directly.
+eager-scroll-cull = ["full-runtime", "rune-runtime/eager-scroll-cull"]
 # Cross-frame partial-damage diffing and scroll-blit planning (`window::surface::damage`:
 # instance diffing, primitive clustering, flat-rect/occluder subtraction, dirty image atlas
 # mapping, scroll-blit matching, Wayland `VK_KHR_incremental_present` overlay tracking, and
@@ -172,7 +182,7 @@ alloc-sites = ["procwatch?/alloc-sites", "rune-gpu/test-gpu-counters", "rune-ren
 # registration, single-instance handoff, and native file dialogs. Enabled by `default`; disable
 # with `default-features = false` so lean builds compile thin no-op stubs instead (while keeping
 # `rune-transfer`, clipboard, credentials, drag-out, and overlays intact).
-desktop-shell = ["full-runtime", "uber-shaders", "animated-icons", "app-drag", "css-grid", "terminal-grid", "memory-inspect", "rune-el/desktop-shell", "rune-runtime/desktop-shell", "rune-runtime-paint/desktop-shell", "rune-host/desktop-shell", "rune-shell/desktop-shell"]
+desktop-shell = ["full-runtime", "uber-shaders", "animated-icons", "app-drag", "css-grid", "eager-scroll-cull", "retained-region", "terminal-grid", "memory-inspect", "rune-el/desktop-shell", "rune-runtime/desktop-shell", "rune-runtime-paint/desktop-shell", "rune-host/desktop-shell", "rune-shell/desktop-shell"]
 # Native Open, Save and folder dialogs: AppKit NSOpenPanel/NSSavePanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over rune-dbus on Linux.
 native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog", "rune-host/native-file-dialog", "rune-shell/native-file-dialog"]
 hot = ["devtools", "rune-runtime/hot", "rune-runtime-paint/hot", "rune-host/hot", "rune-shell/hot", "rune-devtools/hot"]

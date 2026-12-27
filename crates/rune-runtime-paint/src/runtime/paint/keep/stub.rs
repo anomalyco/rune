@@ -15,8 +15,6 @@
 };
 use super::*;
 
-#[path = "chunks.rs"]
-#[doc(hidden)] pub mod chunks;
 #[path = "stub/cycle.rs"]
 #[doc(hidden)] pub mod cycle;
 #[path = "stub/runtime.rs"]

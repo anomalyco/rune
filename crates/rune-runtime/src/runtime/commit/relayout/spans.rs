@@ -124,6 +124,7 @@ fn cull_viewports_unchanged(
 }
 
 /// Captures runtime-level cross-boundary state before a `CommitKind::Remount` measurement starts.
+#[cfg(any(feature = "virtual-list", test, feature = "test-helpers"))]
 pub(super) fn remount_boundary_env(
     this: &mut RuntimeCore,
     selection: &[layout_read::SelectedRange],

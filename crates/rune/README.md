@@ -90,8 +90,10 @@ public APIs compiling as thin stubs so lean apps can omit code without condition
 
 | Default feature | When off (`default-features = false`) |
 | --- | --- |
-| `virtual-list` | `El::virtualize` mounts every row without windowing; `El::virtual_rows*`, `El::virtual_cols*`, `El::virtual_grid*`, and `El::virtual_items` build no rows or items. Debug builds warn once per list (`RUNE_PERF_WARN=0` silences); release builds (and debug builds without registered tooling hooks) warn once on stderr. |
-| `retained-paint` | Cross-frame `PaintKeep` reuse and quiet-loop / caret in-place patching are stubbed; every changed frame (including focused text caret blinks) runs a full paint build. Debug builds warn once on caret-blink fallback. |
+| `virtual-list` | `El::virtualize` mounts every row without windowing; `El::virtual_rows*`, `El::virtual_cols*`, `El::virtual_grid*`, and `El::virtual_items` build no rows or items, and scroll-only remount plus parked virtual-list retention are compiled out. Debug builds warn once per list (`RUNE_PERF_WARN=0` silences); release builds (and debug builds without registered tooling hooks) warn once on stderr. |
+| `retained-paint` | Cross-frame `PaintKeep` reuse, content-local spatial-node emission (and its draw-chunk / pure-scroll fast paths), and quiet-loop / caret in-place patching are stubbed; every changed frame (including focused text caret blinks) runs a full flat paint build. Debug builds warn once on caret-blink fallback. |
+| `retained-region` | Isolated `RetainedRegion` subtree splicing is skipped; `El::retained` still expands and renders identically via a normal full rebuild when invalidated. Implied by `desktop-shell` and `hot`. |
+| `eager-scroll-cull` | Deferred layout and text shaping for offscreen rows in eager (non-virtual) vertical scroll lists is stubbed; all rows lay out and shape directly. Implied by `desktop-shell`. |
 | `partial-damage` | Cross-frame partial-damage diffing and scroll-blit planning are stubbed; every presented frame redraws the whole swap-chain surface. |
 | `cpu-boot` | Omits the software `CpuPainter` rasterizer; `CpuFirst` stays public but opens windows directly on the GPU (no CPU-first startup frame or GPU-less fallback). |
 | `uber-shaders` | `Renderer` boots in `Uber::FlatCore` (`rect_fast` + `glyph_compact_unfaded`): `Kind::Shadow` lowers to a feathered rect and non-flat primitives (such as filled canvas shapes) are skipped with a one-shot warning. Implied by `desktop-shell`, `web-browser`, `headless`, and `tooling`. |
