@@ -93,6 +93,11 @@ pub fn run<S: 'static>(spec: AppSpec<S>) {
 }
 
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+compile_error!(
+    "flat-core without full-runtime only supports desktop targets (macOS, Windows, Linux/BSD); enable `full-runtime` on wasm32, iOS, and Android"
+);
+
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 fn run_erased(
     title: Cow<'static, str>,
     size: (f32, f32),
