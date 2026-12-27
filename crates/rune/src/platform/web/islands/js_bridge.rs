@@ -236,6 +236,7 @@ impl Drop for OwnedCanvas {
 #[wasm_bindgen]
 pub struct JsIslandHandle {
     name: String,
+    canvas: web_sys::HtmlCanvasElement,
     slot: RefCell<math::ActiveIslandSlot<dyn JsMountedIsland, OwnedCanvas>>,
 }
 
@@ -280,6 +281,7 @@ impl JsIslandHandle {
             .and_then(|mut slot| slot.take());
         if let Some((mounted, owned)) = taken {
             mounted.unmount();
+            super::super::platform::detach_native_views_for_canvas(self.canvas.as_ref());
             drop(owned);
         }
     }
@@ -289,6 +291,7 @@ impl Drop for JsIslandHandle {
     fn drop(&mut self) {
         if let Some((mounted, owned)) = self.slot.get_mut().take() {
             mounted.unmount();
+            super::super::platform::detach_native_views_for_canvas(self.canvas.as_ref());
             drop(owned);
         }
     }
@@ -337,6 +340,7 @@ pub fn mount_rune_island(
             "rune island host element must be an HTMLElement or HTMLCanvasElement",
         ));
     };
+    let handle_canvas = canvas.clone();
     let host = IslandHost {
         name: Rc::from(name),
         element,
@@ -347,6 +351,7 @@ pub fn mount_rune_island(
     let mounted = factory(host, props).map_err(|err| JsValue::from_str(&err))?;
     Ok(JsIslandHandle {
         name: name.to_owned(),
+        canvas: handle_canvas,
         slot: RefCell::new(math::ActiveIslandSlot::new(Rc::from(mounted), owned)),
     })
 }

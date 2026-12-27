@@ -134,6 +134,8 @@ extern "C" {
     pub(super) fn has_native_view_focus(handle: &JsValue) -> bool;
     #[wasm_bindgen(js_name = detachNativeViews)]
     pub(super) fn detach_native_views(handle: &JsValue);
+    #[wasm_bindgen(js_name = detachNativeViewsForCanvas)]
+    pub(super) fn detach_native_views_for_canvas(canvas: &JsValue);
 }
 
 /// Registers the `bridge.js` clipboard file callbacks in `rune-transfer`.

@@ -835,3 +835,135 @@ fn presented_detects_rounded_ancestor_clip_changes() {
     assert_eq!(rt.native_views()[0].rounded_clip, None);
     assert!(presented.as_ref().is_some_and(|p| !p.unchanged(&rt, &cfg, false, None)));
 }
+#[test]
+fn named_slot_and_forwards_keys_are_shared_across_clones() {
+    let unnamed = NativeView::new();
+    assert_eq!(unnamed.name(), None);
+    assert!(!unnamed.forwards_keys());
+
+    let empty = NativeView::named("");
+    assert_eq!(empty.name(), None);
+
+    let named = NativeView::named("details-pane");
+    let clone = named.clone();
+    assert_eq!(named.name(), Some("details-pane"));
+    assert_eq!(clone.name(), Some("details-pane"));
+
+    let owned = NativeView::named(String::from("inspector"));
+    assert_eq!(owned.name(), Some("inspector"));
+
+    assert!(!named.forwards_keys());
+    named.set_forwards_keys(true);
+    assert!(named.forwards_keys());
+    assert!(clone.forwards_keys());
+    clone.set_forwards_keys(false);
+    assert!(!named.forwards_keys());
+}
+
+#[test]
+fn web_key_native_view_routes_keymap_and_escape_without_stealing_typing() {
+    use crate::{ActionScope, KeyBinding, KeySequence, Keymap};
+    use rune_json::json;
+
+    struct State {
+        slot: NativeView,
+        fired: Vec<&'static str>,
+        popover_open: bool,
+        modal_open: bool,
+        app_on_key_calls: usize,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col()
+            .size(400.0, 300.0)
+            .on_action_id("palette.open", |s: &mut State, _| {
+                s.fired.push("palette.open");
+                true
+            })
+            .on_action_id("fallback.j", |s: &mut State, _| {
+                s.fired.push("fallback.j");
+                true
+            })
+            .child(el().key("nv").size(300.0, 200.0).native_view(&s.slot));
+        if s.popover_open {
+            root = root.child(
+                el().key("pop").size(100.0, 60.0).on_escape(|s: &mut State, _| {
+                    s.popover_open = false;
+                }),
+            );
+        }
+        if s.modal_open {
+            root = root.child(
+                el().key("dlg").size(120.0, 80.0).modal(true, |s: &mut State| {
+                    s.modal_open = false;
+                }),
+            );
+        }
+        root
+    }
+
+    let slot = NativeView::named("editor");
+    slot.set_occupied(true);
+    slot.set_forwards_keys(true);
+    let init = State { slot, fired: Vec::new(), popover_open: false, modal_open: false, app_on_key_calls: 0 };
+    let mut rt = Runtime::new(init, view, (400.0, 300.0), test_env(1.0));
+    rt.on_key = Some(|s, _, _| { s.app_on_key_calls += 1; true });
+    rt.frame(0.0);
+
+    let mac = cfg!(target_os = "macos");
+    let nv_key = |key: &str, code: &str, primary: bool| json!({
+        "kind": "key", "key": key, "code": code,
+        "ctrl": primary && !mac, "meta": primary && mac, "shift": false, "alt": false,
+        "native_view": true, "editable": true,
+    });
+    // Without a keymap installed, non-Escape forwarded keys do not even queue work.
+    assert!(!rt.web_key(&nv_key("k", "KeyK", true)));
+
+    rt.set_keymap(Keymap::new().bind("mod+k", "palette.open").with_binding(
+        KeyBinding::new(KeySequence::new("j"), "fallback.j").scope(ActionScope::WindowFallback),
+    ));
+    rt.frame(0.0);
+
+    // Bound chord fires once and reports consumed.
+    rt.core_mut().take_key_consumed();
+    assert!(rt.web_key(&nv_key("k", "KeyK", true)));
+    rt.frame(0.0);
+    assert!(rt.core_mut().take_key_consumed());
+    assert_eq!(rt.state.fired, vec!["palette.open"]);
+
+    // Unbound chord (e.g. Cmd/Ctrl+B) is ignored and never falls through to App::on_key.
+    assert!(rt.web_key(&nv_key("b", "KeyB", true)));
+    rt.frame(0.0);
+    assert!(!rt.core_mut().take_key_consumed());
+    assert_eq!(rt.state.app_on_key_calls, 0);
+
+    // Bare typing key from an editable hosted target does not trigger WindowFallback bindings.
+    assert!(rt.web_key(&nv_key("j", "KeyJ", false)));
+    rt.frame(0.0);
+    assert!(!rt.core_mut().take_key_consumed());
+    assert_eq!(rt.state.fired, vec!["palette.open"]);
+
+    // Escape is ignored when no popover or modal is open.
+    let esc = nv_key("Escape", "Escape", false);
+    assert!(rt.web_key(&esc));
+    rt.frame(0.0);
+    assert!(!rt.core_mut().take_key_consumed());
+
+    // Escape closes an open `El::on_escape` popover and reports consumed.
+    rt.state.popover_open = true;
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(rt.web_key(&esc));
+    rt.frame(0.0);
+    assert!(rt.core_mut().take_key_consumed());
+    assert!(!rt.state.popover_open);
+
+    // Escape dismisses an open `El::modal` and reports consumed.
+    rt.state.modal_open = true;
+    rt.invalidate();
+    rt.frame(0.0);
+    assert!(rt.web_key(&esc));
+    rt.frame(0.0);
+    assert!(rt.core_mut().take_key_consumed());
+    assert!(!rt.state.modal_open);
+}

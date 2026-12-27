@@ -18509,3 +18509,159 @@ test('ownsFocusTarget covers owned companion DOM, isolates sibling islands, and 
         bridge.destroy(hB);
     }
 });
+
+test('named NativeView slots expose globalThis.rune.slot and emit bubbling runeslotmount/runeslotunmount (#12823)', () => {
+    const savedCustomEvent = globalThis.CustomEvent;
+    Object.defineProperty(globalThis, 'CustomEvent', {
+        value: class CustomEvent {
+            constructor(type, init = {}) {
+                this.type = type;
+                this.detail = init.detail;
+                this.bubbles = !!init.bubbles;
+                this.composed = !!init.composed;
+            }
+        },
+        configurable: true,
+        writable: true,
+    });
+    const hadSlotBefore = typeof globalThis.rune?.slot === 'function';
+    const { doc, canvas, h } = setup({ embedded: true });
+    const seen = [];
+    canvas.addEventListener('runeslotmount', ev => {
+        seen.push({ type: ev.type, name: ev.detail?.name, bubbles: ev.bubbles, composed: ev.composed, live: globalThis.rune?.slot?.(ev.detail?.name) ?? null });
+    });
+    canvas.addEventListener('runeslotunmount', ev => {
+        seen.push({ type: ev.type, name: ev.detail?.name, bubbles: ev.bubbles, composed: ev.composed, live: globalThis.rune?.slot?.(ev.detail?.name) ?? null });
+    });
+    try {
+        assert.equal(typeof globalThis.rune?.slot, 'function');
+        assert.equal(globalThis.rune.slot('details-pane'), null);
+        assert.equal(globalThis.rune.slot(''), null);
+
+        const clipEl = doc.createElement('div');
+        clipEl.setAttribute('data-rune-native-view-id', '42');
+        const containerEl = doc.createElement('div');
+        containerEl.setAttribute('data-rune-native-view-container', '');
+        containerEl.setAttribute('data-rune-slot', 'details-pane');
+        clipEl.insertBefore(containerEl, null);
+
+        bridge.attachNativeView(h, '42', clipEl, containerEl, false);
+        assert.equal(globalThis.rune.slot('details-pane'), null, 'not exposed before first visible sync');
+        assert.equal(seen.length, 0);
+
+        syncNv(h, [{ id: 42, c: [10, 20, 300, 200], i: [0, 0, 300, 200] }]);
+        assert.equal(globalThis.rune.slot('details-pane'), containerEl);
+        assert.equal(seen.length, 1);
+        assert.deepEqual(seen[0], { type: 'runeslotmount', name: 'details-pane', bubbles: true, composed: true, live: containerEl });
+
+        // Moving/resizing a mounted slot does not re-emit runeslotmount.
+        syncNv(h, [{ id: 42, c: [20, 30, 320, 220], i: [0, 0, 320, 220] }]);
+        assert.equal(seen.length, 1);
+
+        // Hiding (unmounting the El) unregisters and emits runeslotunmount with rune.slot() === null.
+        syncNv(h, [{ id: 42, hide: true }]);
+        assert.equal(globalThis.rune.slot('details-pane'), null);
+        assert.equal(seen.length, 2);
+        assert.deepEqual(seen[1], { type: 'runeslotunmount', name: 'details-pane', bubbles: true, composed: true, live: null });
+
+        // Remounting emits runeslotmount again; synchronous island unmount fires runeslotunmount once.
+        syncNv(h, [{ id: 42, c: [10, 20, 300, 200], i: [0, 0, 300, 200] }]);
+        assert.equal(globalThis.rune.slot('details-pane'), containerEl);
+        assert.equal(seen.length, 3);
+
+        bridge.detachNativeViewsForCanvas(canvas);
+        assert.equal(globalThis.rune.slot('details-pane'), null);
+        assert.equal(seen.length, 4);
+        assert.equal(seen[3].type, 'runeslotunmount');
+        assert.equal(seen[3].live, null);
+
+        // Subsequent destroy() does not double-emit runeslotunmount.
+        bridge.destroy(h);
+        assert.equal(seen.length, 4);
+        assert.equal(globalThis.rune?.slot?.('details-pane') ?? null, null);
+        if (!hadSlotBefore) assert.equal(globalThis.rune?.slot, undefined);
+    } finally {
+        bridge.destroy(h);
+        Object.defineProperty(globalThis, 'CustomEvent', { value: savedCustomEvent, configurable: true, writable: true });
+    }
+});
+
+test('NativeView data-rune-forwards-keys forwards unhandled non-composing keydown and calls preventDefault only when consumed (#12824)', () => {
+    const { doc, body } = installDom({ platform: 'MacIntel' });
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    let consumeNext = false;
+    let h;
+    h = bridge.mount(canvas, raw => {
+        const msg = JSON.parse(raw);
+        events.push(msg);
+        if (msg.kind === 'key' && msg.native_view) {
+            bridge.syncKey(h, consumeNext);
+        }
+    }, false, false, false);
+    try {
+        const clipEl = doc.createElement('div');
+        clipEl.setAttribute('data-rune-native-view-id', '9');
+        const containerEl = doc.createElement('div');
+        containerEl.setAttribute('data-rune-native-view-container', '');
+        const editor = doc.createElement('div');
+        editor.setAttribute('contenteditable', 'true');
+        containerEl.append(editor);
+        clipEl.append(containerEl);
+        bridge.attachNativeView(h, '9', clipEl, containerEl, false);
+        syncNv(h, [{ id: 9, c: [0, 0, 300, 200], i: [0, 0, 300, 200] }]);
+
+        const makeKey = (overrides = {}) => ({
+            type: 'keydown',
+            target: editor,
+            key: 'k',
+            code: 'KeyK',
+            metaKey: true,
+            ctrlKey: false,
+            altKey: false,
+            shiftKey: false,
+            repeat: false,
+            isComposing: false,
+            keyCode: 75,
+            defaultPrevented: false,
+            preventDefault() { this.defaultPrevented = true; },
+            ...overrides,
+        });
+
+        // Opt-in is off by default.
+        h.nativeViews.dispatchEvent(makeKey());
+        assert.equal(events.filter(e => e.kind === 'key').length, 0);
+
+        clipEl.setAttribute('data-rune-forwards-keys', '');
+
+        // Editor-handled key (defaultPrevented) never reaches Rune.
+        h.nativeViews.dispatchEvent(makeKey({ key: 'b', code: 'KeyB', defaultPrevented: true }));
+        assert.equal(events.filter(e => e.kind === 'key').length, 0);
+
+        // IME composition keys are never forwarded.
+        h.nativeViews.dispatchEvent(makeKey({ key: 'a', code: 'KeyA', metaKey: false, isComposing: true }));
+        h.nativeViews.dispatchEvent(makeKey({ key: 'a', code: 'KeyA', metaKey: false, keyCode: 229 }));
+        assert.equal(events.filter(e => e.kind === 'key').length, 0);
+
+        // Bound chord consumed by Rune calls preventDefault() and carries editable: true.
+        consumeNext = true;
+        const boundEv = makeKey();
+        h.nativeViews.dispatchEvent(boundEv);
+        const keyEvents = events.filter(e => e.kind === 'key');
+        assert.equal(keyEvents.length, 1);
+        assert.equal(keyEvents[0].native_view, true);
+        assert.equal(keyEvents[0].editable, true);
+        assert.equal(keyEvents[0].key, 'k');
+        assert.equal(boundEv.defaultPrevented, true);
+
+        // Unconsumed key (e.g. Escape with no open popover) does not call preventDefault().
+        consumeNext = false;
+        const escEv = makeKey({ key: 'Escape', code: 'Escape', metaKey: false, keyCode: 27 });
+        h.nativeViews.dispatchEvent(escEv);
+        assert.equal(events.filter(e => e.kind === 'key').length, 2);
+        assert.equal(escEv.defaultPrevented, false);
+    } finally {
+        bridge.destroy(h);
+    }
+});

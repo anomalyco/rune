@@ -852,7 +852,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;overflow:clip;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;text-align:start;font-kerning:normal;font-synthesis:none;box-sizing:border-box;';
         canvasRootContainer(canvas).append(a11y);
     }
-    const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, focusFieldKey: '', focusMirrorEl: null, focusLastJson: null, focusLastPath: '', a11yAutoId: 0, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, a11yStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yMasked: new Set(), a11yByPath: new Map(), a11yPointers: new Map(), a11yCalibrated: new Set(), a11yRecalPending: false, a11yFontGen: 0, sansCss: 'sans-serif', monoCss: 'monospace', measureCache: null, measureCtx: undefined, forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewsUnder: null, nativeViewsShield: null, nvShieldActive: false, nvShieldClipPath: '', nvCanvasPeBefore: null, nvIsoHost: null, nvIsoBefore: '', nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
+    const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, focusFieldKey: '', focusMirrorEl: null, focusLastJson: null, focusLastPath: '', a11yAutoId: 0, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, a11yStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yMasked: new Set(), a11yByPath: new Map(), a11yPointers: new Map(), a11yCalibrated: new Set(), a11yRecalPending: false, a11yFontGen: 0, sansCss: 'sans-serif', monoCss: 'monospace', measureCache: null, measureCtx: undefined, forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewsUnder: null, nativeViewsShield: null, nvShieldActive: false, nvShieldClipPath: '', nvCanvasPeBefore: null, nvIsoHost: null, nvIsoBefore: '', nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], nvClosed: false, nvSlotHost: canvas.parentElement ?? null, pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', enterKeyHint: '', autofill: '', autocapitalize: '', autocorrect: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
         selection: null, clamped: false, copyText: '', fieldCopyText: null, composing: false, imeSoftReset: false, imeNeedsDomReset: false, imeHardResetGen: 0, imeHardResetPending: false, imeHardResetTimer: 0, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, compRange: null, preeditDomValue: null, preeditSel: null, shift: false, modBits: 0, listeners: [], syncing: false, focusingField: false, syncGen: 0, disposed: false,
@@ -873,6 +873,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         preserveHostFocus: phfEnabled, runeFocused: false, priorHostFocus: null,
         pendingHostTabDir: null, pendingHostTabGen: 0, pendingHostTabTimer: 0,
         tabExiting: false, suppressTabEnter: false, tabExitRestoreTimer: 0, tabExitSavedInert: null };
+    registerNativeViewBridge(h);
     h.live = {
         polite: createLiveRegion('polite', h.a11y),
         assertive: createLiveRegion('assertive', h.a11y),
@@ -7515,6 +7516,143 @@ const NV_FLAG_CLIP_PATH_CHANGED = 8;
 const NV_FLAG_HIDE = 16;
 const NV_FLAG_UNDER = 32;
 const NATIVE_VIEW_FOCUSABLE_TAGS = new Set(['IFRAME', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA']);
+const NATIVE_VIEW_IGNORED_KEYS = new Set(['Process', 'Dead', 'Unidentified', 'Shift', 'Control', 'Alt', 'Meta', 'AltGraph']);
+const activeNativeViewBridges = new Set();
+const nativeViewCanvasBridges = new WeakMap();
+// Maps `data-rune-slot` name -> ordered list of `{ h, slot }` currently mounted (last wins).
+const namedNativeViewSlots = new Map();
+let installedSlotLookup = null;
+
+function lookupNativeViewSlot(name) {
+    if (typeof name !== 'string' || name.length === 0) return null;
+    const list = namedNativeViewSlots.get(name);
+    if (!list || list.length === 0) return null;
+    return list[list.length - 1].slot.containerEl ?? null;
+}
+
+function ensureGlobalSlotLookup() {
+    if (!installedSlotLookup) installedSlotLookup = lookupNativeViewSlot;
+    try {
+        if (!globalThis.rune || typeof globalThis.rune !== 'object') {
+            globalThis.rune = {};
+        }
+        globalThis.rune.slot = installedSlotLookup;
+    } catch {}
+}
+
+function cleanupGlobalSlotLookupIfEmpty() {
+    if (activeNativeViewBridges.size !== 0 || namedNativeViewSlots.size !== 0 || !installedSlotLookup) return;
+    try {
+        if (globalThis.rune && globalThis.rune.slot === installedSlotLookup) {
+            delete globalThis.rune.slot;
+        }
+    } catch {}
+    installedSlotLookup = null;
+}
+
+function registerNativeViewBridge(h) {
+    activeNativeViewBridges.add(h);
+    if (h.canvas && (typeof h.canvas === 'object' || typeof h.canvas === 'function')) {
+        nativeViewCanvasBridges.set(h.canvas, h);
+    }
+    ensureGlobalSlotLookup();
+}
+
+function unregisterNativeViewBridge(h) {
+    activeNativeViewBridges.delete(h);
+    if (h.canvas && nativeViewCanvasBridges.get(h.canvas) === h) {
+        nativeViewCanvasBridges.delete(h.canvas);
+    }
+    cleanupGlobalSlotLookupIfEmpty();
+}
+
+function dispatchNativeViewSlotEvent(h, type, name) {
+    if (!name) return;
+    let target = h.canvas;
+    if (target && target.isConnected === false && h.nvSlotHost && h.nvSlotHost.isConnected !== false) {
+        target = h.nvSlotHost;
+    }
+    if (!target || typeof target.dispatchEvent !== 'function') return;
+    const EventCtor = target.ownerDocument?.defaultView?.CustomEvent ?? globalThis.CustomEvent;
+    if (typeof EventCtor !== 'function') return;
+    try {
+        const event = new EventCtor(type, { detail: { name }, bubbles: true, composed: true });
+        target.dispatchEvent(event);
+    } catch (err) {
+        globalThis.console?.error?.(err);
+    }
+}
+
+function unmountNamedNativeViewSlot(h, slot, pendingEvents) {
+    const name = slot.mountedName;
+    if (!name) return pendingEvents;
+    slot.mountedName = null;
+    const list = namedNativeViewSlots.get(name);
+    if (list) {
+        const idx = list.findIndex(entry => entry.slot === slot);
+        if (idx !== -1) list.splice(idx, 1);
+        if (list.length === 0) namedNativeViewSlots.delete(name);
+    }
+    const out = pendingEvents ?? [];
+    out.push(['runeslotunmount', name]);
+    return out;
+}
+
+function mountNamedNativeViewSlot(h, slot, pendingEvents) {
+    const raw = slot.containerEl?.getAttribute?.('data-rune-slot');
+    const name = typeof raw === 'string' && raw.length > 0 ? raw : null;
+    if (slot.mountedName === name) return pendingEvents;
+    let out = pendingEvents;
+    if (slot.mountedName) out = unmountNamedNativeViewSlot(h, slot, out);
+    if (!name) return out;
+    ensureGlobalSlotLookup();
+    let list = namedNativeViewSlots.get(name);
+    if (!list) {
+        list = [];
+        namedNativeViewSlots.set(name, list);
+    }
+    list.push({ h, slot });
+    slot.mountedName = name;
+    out = out ?? [];
+    out.push(['runeslotmount', name]);
+    return out;
+}
+
+function flushNativeViewSlotEvents(h, pendingEvents) {
+    if (!pendingEvents) return;
+    for (let i = 0; i < pendingEvents.length; i++) {
+        dispatchNativeViewSlotEvent(h, pendingEvents[i][0], pendingEvents[i][1]);
+    }
+}
+
+function isNativeViewEditableTarget(target, stopAt) {
+    let cur = target?.nodeType === 3 ? (target.parentElement ?? target.parentNode) : target;
+    if (!cur) return false;
+    const tag = cur.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    while (cur && cur !== stopAt) {
+        if (cur.isContentEditable) return true;
+        const ce = cur.getAttribute?.('contenteditable');
+        if (ce !== null && ce !== undefined) return String(ce).toLowerCase() !== 'false';
+        cur = cur.parentElement ?? cur.parentNode;
+    }
+    return false;
+}
+
+// Returns the currently mounted container `<div>` for a named `NativeView` slot, or `null`.
+export function getNativeViewSlot(name) {
+    return lookupNativeViewSlot(name);
+}
+
+// Synchronously detaches hosted native views and fires `runeslotunmount` for `canvas` before an
+// island's owned `<canvas>` is removed from its host container.
+export function detachNativeViewsForCanvas(canvas) {
+    if (!canvas) return;
+    const h = nativeViewCanvasBridges.get(canvas);
+    if (!h) return;
+    h.nvClosed = true;
+    detachNativeViews(h);
+}
 
 function isOwnedNativeViewLayer(h, node) {
     return !!node && ((h.nativeViews && node === h.nativeViews) || (h.nativeViewsUnder && node === h.nativeViewsUnder));
@@ -7792,28 +7930,53 @@ function attachNativeViewLayerListeners(h, layer) {
         });
     });
     listenLayer('keydown', event => {
-        if (h.disposed || event.key !== 'Tab' || event.isComposing || event.keyCode === 229) return;
-        if (event.ctrlKey || event.metaKey || event.altKey) return;
+        if (h.disposed || event.isComposing || event.keyCode === 229) return;
         const id = findNativeViewSlotId(h, event.target);
         if (!id) return;
         const slot = h.nativeViewSlots.get(id);
         if (!slot || !slot.visible || slot.inert || slot.fullyOccluded) return;
-        const boundary = firstNativeViewFocusable(slot.containerEl, !event.shiftKey);
-        if (!boundary) return;
-        const atBoundary = event.target === boundary || event.target === slot.containerEl;
-        if (!atBoundary) return;
-        if (!h.preserveHostFocus) event.preventDefault?.();
-        disarmNativeViewSentinels(h, id);
-        h.tabExiting = false;
-        h.send({ kind: 'native_view_focus', event: 'tabbed_out', id, backward: !!event.shiftKey });
-        if (h.preserveHostFocus) {
-            if (h.tabExiting) {
-                h.tabExiting = false;
-                handOffCanvasTabExit(h, event.target);
-            } else {
-                event.preventDefault?.();
+        if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+            const boundary = firstNativeViewFocusable(slot.containerEl, !event.shiftKey);
+            if (!boundary) return;
+            const atBoundary = event.target === boundary || event.target === slot.containerEl;
+            if (!atBoundary) return;
+            if (!h.preserveHostFocus) event.preventDefault?.();
+            disarmNativeViewSentinels(h, id);
+            h.tabExiting = false;
+            h.send({ kind: 'native_view_focus', event: 'tabbed_out', id, backward: !!event.shiftKey });
+            if (h.preserveHostFocus) {
+                if (h.tabExiting) {
+                    h.tabExiting = false;
+                    handOffCanvasTabExit(h, event.target);
+                } else {
+                    event.preventDefault?.();
+                }
             }
+            return;
         }
+        if (event.defaultPrevented) return;
+        if (!slot.clipEl.hasAttribute?.('data-rune-forwards-keys')) return;
+        if (event.target?.hasAttribute?.('data-rune-nv-sentinel')) return;
+        if (typeof event.key !== 'string' || NATIVE_VIEW_IGNORED_KEYS.has(event.key)) return;
+        if (!h.mediaKeys && MEDIA_KEYS.includes(event.key)) return;
+        h.keyUsed = false;
+        h.tabExiting = false;
+        h.send({
+            kind: 'key',
+            key: event.key,
+            code: event.code ?? '',
+            shift: !!event.shiftKey,
+            ctrl: !!event.ctrlKey,
+            alt: !!event.altKey,
+            meta: !!event.metaKey,
+            repeat: !!event.repeat,
+            native_view: true,
+            editable: isNativeViewEditableTarget(event.target, slot.clipEl),
+        });
+        const used = h.keyUsed;
+        h.keyUsed = false;
+        h.tabExiting = false;
+        if (used) event.preventDefault?.();
     });
     listenLayer('wheel', event => {
         if (h.disposed || h.forwarding || event.defaultPrevented) return;
@@ -8028,12 +8191,14 @@ function applyNativeViewsShield(h, clipPath) {
 // Attaches a Rust-owned `NativeView` slot's `(clipEl, containerEl)` pair into the canvas-aligned
 // `[data-rune-native-views]` overlay layer with Tab boundary sentinels.
 export function attachNativeView(h, id, clipEl, containerEl, under = false) {
-    if (h.disposed || !clipEl || !containerEl) return;
+    if (h.disposed || h.nvClosed || !clipEl || !containerEl) return;
     const key = String(id);
     const isUnder = !!under;
     const layer = isUnder ? ensureNativeViewsUnderLayer(h) : ensureNativeViewsLayer(h);
     const existing = h.nativeViewSlots.get(key);
+    let pendingSlotEvents = null;
     if (existing) {
+        pendingSlotEvents = unmountNamedNativeViewSlot(h, existing, pendingSlotEvents);
         existing.startSentinel.remove();
         existing.endSentinel.remove();
     }
@@ -8066,6 +8231,7 @@ export function attachNativeView(h, id, clipEl, containerEl, under = false) {
         inert: true,
         fullyOccluded: false,
         under: isUnder,
+        mountedName: null,
         cur: {
             display: 'none',
             vis: '',
@@ -8084,17 +8250,20 @@ export function attachNativeView(h, id, clipEl, containerEl, under = false) {
             r: '',
         },
     });
+    flushNativeViewSlotEvents(h, pendingSlotEvents);
 }
 
 // Synchronizes changed and hidden `El::native_view` DOM wrappers from a flat stride-14 `f64`
 // buffer (plus NUL-delimited changed `clip-path` strings) without reparenting live iframes or
 // rewriting `style.cssText`.
 export function syncNativeViews(h, scale, prune, updates, clipPaths, shieldChanged = false, shieldClipPath = '') {
-    if (h.disposed) return;
+    if (h.disposed || h.nvClosed) return;
+    let pendingSlotEvents = null;
     if (prune) {
         for (const [id, slot] of h.nativeViewSlots) {
             if (!isOwnedNativeViewLayer(h, slot.clipEl.parentElement)) {
                 if (h.nativeViewFocusedId === id) h.nativeViewFocusedId = null;
+                pendingSlotEvents = unmountNamedNativeViewSlot(h, slot, pendingSlotEvents);
                 h.nativeViewSlots.delete(id);
             }
         }
@@ -8102,6 +8271,7 @@ export function syncNativeViews(h, scale, prune, updates, clipPaths, shieldChang
     const len = updates ? updates.length : 0;
     if (len < NV_UPDATE_STRIDE || (!h.nativeViews && !h.nativeViewsUnder)) {
         if (shieldChanged) applyNativeViewsShield(h, shieldClipPath);
+        flushNativeViewSlotEvents(h, pendingSlotEvents);
         return;
     }
     const s = (scale > 0 && Number.isFinite(scale))
@@ -8135,6 +8305,7 @@ export function syncNativeViews(h, scale, prune, updates, clipPaths, shieldChang
         if (!slot) continue;
         if (!isOwnedNativeViewLayer(h, slot.clipEl.parentElement)) {
             if (h.nativeViewFocusedId === id) h.nativeViewFocusedId = null;
+            pendingSlotEvents = unmountNamedNativeViewSlot(h, slot, pendingSlotEvents);
             h.nativeViewSlots.delete(id);
             continue;
         }
@@ -8152,6 +8323,7 @@ export function syncNativeViews(h, scale, prune, updates, clipPaths, shieldChang
                 slot.inert = true;
                 slot.fullyOccluded = false;
             }
+            pendingSlotEvents = unmountNamedNativeViewSlot(h, slot, pendingSlotEvents);
             continue;
         }
 
@@ -8222,6 +8394,7 @@ export function syncNativeViews(h, scale, prune, updates, clipPaths, shieldChang
         slot.visible = true;
         slot.inert = inert;
         slot.fullyOccluded = occ;
+        pendingSlotEvents = mountNamedNativeViewSlot(h, slot, pendingSlotEvents);
     }
     if (shieldChanged) applyNativeViewsShield(h, shieldClipPath);
     else if (h.nvShieldActive && h.nativeViewsShield) {
@@ -8229,6 +8402,7 @@ export function syncNativeViews(h, scale, prune, updates, clipPaths, shieldChang
         if (h.nativeViewsShield.style.cursor !== cursor) h.nativeViewsShield.style.cursor = cursor;
     }
     if (needsReclaim) scheduleNativeViewReclaim(h, null, true);
+    flushNativeViewSlotEvents(h, pendingSlotEvents);
 }
 
 // Executes a deferred Rune -> DOM focus command (`enter` or `reclaim`) on the next microtask.
@@ -8290,7 +8464,9 @@ export function detachNativeViews(h) {
     h.nativeViewFocusedId = null;
     for (const off of h.nvListeners) off();
     h.nvListeners.length = 0;
+    let pendingSlotEvents = null;
     for (const slot of h.nativeViewSlots.values()) {
+        pendingSlotEvents = unmountNamedNativeViewSlot(h, slot, pendingSlotEvents);
         slot.startSentinel.remove();
         slot.endSentinel.remove();
         if (isOwnedNativeViewLayer(h, slot.clipEl.parentElement)) slot.clipEl.remove();
@@ -8315,6 +8491,7 @@ export function detachNativeViews(h) {
     }
     h.nativeViewStyle?.remove();
     h.nativeViewStyle = null;
+    flushNativeViewSlotEvents(h, pendingSlotEvents);
 }
 
 // Detects how this browser represents `Element.scrollLeft` on a `direction: rtl` container:
@@ -9055,6 +9232,7 @@ export function destroy(h) {
         h.docLangFallback = null;
     }
     detachNativeViews(h);
+    unregisterNativeViewBridge(h);
     h.webImageNodes.clear();
     h.webImages?.remove();
     h.webImages = null;
