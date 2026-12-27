@@ -955,7 +955,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // ModifiersChanged on pointer/wheel when the canvas lacks focus (e.g. while a text field is
     // focused or in document mode) and emits KeyboardInput before ModifiersChanged.
     for (const name of ['pointerdown', 'pointermove', 'pointerup', 'pointerover', 'pointerout', 'wheel', 'keydown']) {
-        listen(window, name, event => { if (ownsTarget(rawTarget(event))) syncMods(event); }, { capture: true, passive: true });
+        listen(window, name, event => { if (ownsFocusTarget(h, rawTarget(event))) syncMods(event); }, { capture: true, passive: true });
     }
     const clearPendingHostTab = () => {
         h.pendingHostTabDir = null;
@@ -1455,7 +1455,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     listen(window, 'pointercancel', bubblePointerEnd, { passive: true });
     listen(window, 'keyup', event => {
         const target = rawTarget(event);
-        if (ownsTarget(target) && !(target === canvas && MOD_KEYS.includes(event.key))) syncMods(event);
+        if (ownsFocusTarget(h, target) && !(target === canvas && MOD_KEYS.includes(event.key))) syncMods(event);
     }, { capture: true, passive: true });
     // Let winit deliver a modifier key's own release on the canvas before clearing its flag so
     // on_physical_input handlers see the key-up first.
@@ -1525,7 +1525,20 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         send({ kind: 'fullscreen', active });
         reconcileKeyboardLock(h);
     };
-    listen(document, 'focusout', () => { if (h.inhibitShortcutsWanted) queueMicrotask(() => { if (!h.disposed) reconcileKeyboardLock(h); }); });
+    const onOwnedFocusOut = event => {
+        if (h.disposed || h.syncing) return;
+        const leaving = rawTarget(event);
+        if (!ownsFocusTarget(h, leaving)) return;
+        if (!ownsFocusTarget(h, blurTarget(h, event, leaving))) clearMods();
+    };
+    listen(document, 'focusout', event => {
+        onOwnedFocusOut(event);
+        if (h.inhibitShortcutsWanted) queueMicrotask(() => { if (!h.disposed) reconcileKeyboardLock(h); });
+    });
+    const focusShadow = canvasShadowRoot(canvas);
+    if (focusShadow && typeof focusShadow.addEventListener === 'function' && typeof focusShadow.removeEventListener === 'function') {
+        listen(focusShadow, 'focusout', onOwnedFocusOut);
+    }
     listen(document, 'fullscreenchange', onFullScreenChange);
     listen(document, 'webkitfullscreenchange', onFullScreenChange);
     if (isHandleFullScreen(h)) {
@@ -4351,8 +4364,6 @@ export function showMenu(h, json, x, y, minWidth, dark) {
         top.menu.style.top = `${Math.min(maxT, Math.max(minT, box.top + y - dy))}px`;
     }
     if (h.preserveHostFocus) rememberHostFocus(h);
-    top.menu.focus({ preventScroll: true });
-    if (selected) top.focusRow(selected, false);
     const step = (level, by) => {
         const live = level.rows.filter(r => r.enabled);
         if (!live.length) return;
@@ -4390,6 +4401,7 @@ export function showMenu(h, json, x, y, minWidth, dark) {
                 && event.target && h.touchHandles.root.contains(event.target));
             if (outsideHost) h.priorHostFocus = null;
             answer(null, !outsideHost && !onTouchHandle);
+            if (outsideHost) h.clearMods?.();
         }
     };
     const onWindowBlur = () => answer(null, !h.preserveHostFocus);
@@ -4398,7 +4410,7 @@ export function showMenu(h, json, x, y, minWidth, dark) {
     document.addEventListener('pointerdown', onDown, true);
     window.addEventListener('blur', onWindowBlur);
     window.addEventListener('resize', onResize);
-    h.menu = { menus, done: () => {
+    const menuEntry = { menus, done: () => {
         document.removeEventListener('keydown', onKey, true);
         document.removeEventListener('pointerdown', onDown, true);
         window.removeEventListener('blur', onWindowBlur);
@@ -4406,6 +4418,10 @@ export function showMenu(h, json, x, y, minWidth, dark) {
         for (const m of menus) m.menu.remove();
         menus.length = 0;
     } };
+    // Register h.menu before focusing so synchronous blur/focusout listeners see the menu as owned.
+    h.menu = menuEntry;
+    top.menu.focus({ preventScroll: true });
+    if (selected && h.menu === menuEntry) top.focusRow(selected, false);
     if (h.clickThroughEmpty) updateClickThrough(h, false);
 }
 
@@ -7558,11 +7574,12 @@ function attachNativeViewLayerListeners(h, layer) {
         const related = event.relatedTarget;
         if (related && slot && (related === slot.clipEl || slot.clipEl.contains?.(related))) return;
         disarmNativeViewSentinels(h, id);
-        if (related && (ownsBridgeTarget(h, related) || isMenuTarget(h, related))) return;
+        if (ownsFocusTarget(h, related)) return;
+        if (!h.syncing && !ownsFocusTarget(h, blurTarget(h, event, event.target))) h.clearMods?.();
         queueMicrotask(() => {
             if (h.disposed || h.nvEntering || h.nvReclaiming) return;
             const active = activeElementIn(h);
-            if (active && (ownsBridgeTarget(h, active) || isMenuTarget(h, active))) return;
+            if (ownsFocusTarget(h, active)) return;
             if (typeof document.hasFocus === 'function' && !document.hasFocus()) return;
             h.send({ kind: 'native_view_focus', event: 'blurred', id });
         });
