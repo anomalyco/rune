@@ -1,0 +1,1 @@
+- Runtime: lazily index removed, updated, and staged-parked undo slots in `Finder::find_old` so replacing a long list stays O(n) instead of scanning the undo journal per new node (#11820).
