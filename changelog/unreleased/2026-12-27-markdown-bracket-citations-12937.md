@@ -1,0 +1,1 @@
+- **Keep escaped numeric `\[1\]` citations as text in `Markdown` (`rune-kit-core`, #12937).** With the `math` feature enabled, single-line `\[…\]` spans containing only ASCII digits, commas, and whitespace (such as `\[1\]` or `\[1, 2\]`) stay literal bracketed text instead of rendering as math, while formulas such as `\[x\]`, `\[1.5\]`, and `\[x^2 + 1\]` remain math.

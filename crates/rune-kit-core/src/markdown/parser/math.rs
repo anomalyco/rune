@@ -521,7 +521,9 @@ fn bracket_at(s: &[u8], i: usize, end: usize) -> Result<Option<usize>, usize> {
             b'\n' => return Err(j),
             b'\\' if j + 1 < end && s[j + 1] == b'\n' => return Err(j + 1),
             b'\\' if j + 1 < end && s[j + 1] == b']' => {
-                return Ok(s[i + 2..j].iter().any(|c| !c.is_ascii_whitespace()).then_some(j + 2));
+                // Escaped numeric citations such as `\[1\]` or `\[1, 2\]` stay plain text.
+                let is_math = s[i + 2..j].iter().any(|&c| !c.is_ascii_whitespace() && !c.is_ascii_digit() && c != b',');
+                return Ok(is_math.then_some(j + 2));
             }
             b'\\' => j += 2,
             _ => j += 1,

@@ -6,6 +6,7 @@ use super::*;
 mod blocks;
 mod chunks;
 mod code;
+mod hyphens;
 mod inline;
 mod source_copy;
 
@@ -19,6 +20,7 @@ pub(super) use chunks::{memo_lookups, reset_memo_lookups};
 pub(super) use code::{VerifiedCodeStream, VerifiedStream, code_overflows};
 #[cfg(test)]
 pub(super) use code::{diff_line_builds, reset_diff_line_builds};
+pub(super) use hyphens::apply_inline_code_hyphens;
 pub(super) use inline::{clear_streamed_greedy_doc, doc_tail_para_closed, greedy_doc_id, has_streamed_greedy_doc};
 #[cfg(test)]
 pub(super) use inline::{ParaJustify, atoms as atoms_of, capture_para_justifies, tail_para_closed};

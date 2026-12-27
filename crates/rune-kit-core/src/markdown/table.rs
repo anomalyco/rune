@@ -702,6 +702,7 @@ impl Renderer<'_> {
                 if self.wrap_anywhere {
                     cell_text = cell_text.wrap_anywhere();
                 }
+                let cell_text = render::apply_inline_code_hyphens(cell_text, self.s.inline_code_keep_hyphens, &resolved, &shortcuts);
                 let cell_text = links::apply_link_pills(cell_text, &link_pills);
                 let content = self.with_shortcuts(
                     self.with_emoji(self.with_math(cell_text, inl, font, color), inl, font),

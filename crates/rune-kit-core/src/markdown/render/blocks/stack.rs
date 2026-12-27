@@ -1,6 +1,6 @@
 //! Explicit stack for rendering nested blocks, block quotes and lists.
 
-use super::{cap_prose_width, is_prose_block, list_container, list_item_gap, list_real_count};
+use super::{cap_prose_width, caps_top_level_block, is_prose_block, list_container, list_item_gap, list_real_count};
 use crate::markdown::render::chunks::{BlockCursor, LEAF_SIZE, note_memo_lookup};
 use crate::markdown::render::{Flow, Lead, Renderer, collapsed, fmt_prefixed_usize};
 use crate::markdown::parser::{DetailsMeta, QuoteMeta};
@@ -442,8 +442,7 @@ impl Renderer<'_> {
                         let prose = !matches!(b, Block::Code(_) | Block::Diff(_) | Block::Mermaid(_) | Block::Image { .. } | Block::Rule);
                         // With centred prose, every top-level block but a table is capped and
                         // centred; a table sizes and centres itself (see `style::prose_center`).
-                        let cap_prose = *top_level
-                            && (is_prose_block(b) || (self.s.prose_center && !matches!(b, Block::Table(_))));
+                        let cap_prose = *top_level && caps_top_level_block(b, self.s);
                         let dir = prose.then(|| own.or(*last_dir)).flatten();
                         let child_open_tail = *open_tail && i + 1 == blocks_slice.len();
                         let is_deep_tail = matches!((b, map), (Block::Para(_), BlockMap::DeepTail { .. }));
