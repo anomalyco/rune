@@ -4,12 +4,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::bindings::{alloc_helper_name, collect_module_names};
 use super::bit_builtins::MslBitHelperNames;
-use super::helper_scope::Indent;
 use super::helpers::{
     MSL_I32_MIN, bin_op_str, format_msl_float, infer_msl_elem_type, msl_ident, msl_scalar,
 };
@@ -89,6 +88,14 @@ impl MslHelperNames {
             self.alloc(&format!("{base}_params")),
         ]
     }
+}
+
+/// Per-query memo table keyed by borrowed AST `Expr` address to keep MSL type resolution linear
+/// on deeply nested builtins (`abs`/`min`/`max`/`clamp`/`sign`, float builtins, and binary ops).
+#[derive(Default)]
+struct MslTypeMemo {
+    types: HashMap<(usize, Option<Scalar>), Option<Type>>,
+    classes: HashMap<usize, ScalarClass>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,86 +201,6 @@ impl<'a> MslWriter<'a> {
         }
     }
 
-    pub(super) fn write_workgroup_prologue(&mut self, workgroups: &[(String, Type)], li: Option<&str>) {
-        let mut targets = Vec::with_capacity(workgroups.len());
-        for (name, ty) in workgroups {
-            let ptr = self.wg_ptr_names[name.as_str()].clone();
-            let base = self.module_ident(name);
-            let msl_ty = self.msl_type_resolved(ty);
-            let target = if self.param_names.contains(&base) {
-                if !self.locals.contains_key(name) {
-                    let alias = self.alloc_numbered(&format!("_rune_wg_{name}"));
-                    self.param_names.insert(alias.clone());
-                    self.renames.insert(name.clone(), alias.clone());
-                    writeln!(self.out, "    threadgroup {msl_ty}& {alias} = *{ptr};").ok();
-                    alias
-                } else {
-                    format!("(*{ptr})")
-                }
-            } else {
-                self.param_names.insert(base.clone());
-                writeln!(self.out, "    threadgroup {msl_ty}& {base} = *{ptr};").ok();
-                base
-            };
-            self.wg_arg_names.insert(name.clone(), target.clone());
-            targets.push(target);
-        }
-        if let Some(li_name) = li {
-            writeln!(self.out, "    if ({li_name} == 0u) {{").ok();
-            for (target, (_, ty)) in targets.iter().zip(workgroups) {
-                self.write_zero_init_target(target, ty, 2);
-            }
-            writeln!(self.out, "    }}\n    threadgroup_barrier(mem_flags::mem_threadgroup);").ok();
-        }
-    }
-
-    fn write_zero_init_target(&mut self, target: &str, ty: &Type, indent: usize) {
-        let pad = Indent(indent);
-        match ty {
-            Type::Atomic(s) => {
-                let z = if *s == Scalar::I32 { "0" } else { "0u" };
-                writeln!(self.out, "{pad}atomic_store_explicit(&({target}), {z}, memory_order_relaxed);").ok();
-            }
-            Type::Scalar(s) => {
-                let z = match s {
-                    Scalar::Bool => "false",
-                    Scalar::I32 => "0",
-                    Scalar::U32 => "0u",
-                    Scalar::F16 => "0.0h",
-                    Scalar::F32 => "0.0f",
-                };
-                writeln!(self.out, "{pad}{target} = {z};").ok();
-            }
-            Type::Vec(n, Scalar::Bool) => {
-                writeln!(self.out, "{pad}{target} = bool{n}(false);").ok();
-            }
-            Type::Vec(n, s) => {
-                writeln!(self.out, "{pad}{target} = {}{n}(0);", msl_scalar(*s)).ok();
-            }
-            Type::Mat(c, r, s) => {
-                let z = if *s == Scalar::F16 { "0.0h" } else { "0.0f" };
-                writeln!(self.out, "{pad}{target} = {}{c}x{r}({z});", msl_scalar(*s)).ok();
-            }
-            Type::Array { elem, len: Some(n), .. } => {
-                let idx = self.alloc_numbered("_rune_zi");
-                writeln!(self.out, "{pad}for (uint {idx} = 0u; {idx} < {n}u; {idx}++) {{").ok();
-                self.write_zero_init_target(&format!("{target}[{idx}]"), elem, indent + 1);
-                writeln!(self.out, "{pad}}}").ok();
-            }
-            Type::Struct(sn) => {
-                let Some(fields) = self.module.struct_layout(sn).map(|sl| {
-                    sl.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect::<Vec<_>>()
-                }) else {
-                    return;
-                };
-                for (fname, fty) in &fields {
-                    self.write_zero_init_target(&format!("{target}.{}", msl_ident(fname)), fty, indent);
-                }
-            }
-            _ => {}
-        }
-    }
-
     pub(super) fn record_rta_alias(&mut self, name: &str, alias: Option<RtaAlias>) {
         self.set_rta_alias(name, alias);
     }
@@ -321,18 +248,40 @@ impl<'a> MslWriter<'a> {
     }
 
     fn args_scalar_class(&self, args: &[Expr]) -> ScalarClass {
+        self.args_scalar_class_memo(args, &mut MslTypeMemo::default())
+    }
+
+    fn args_scalar_class_memo(&self, args: &[Expr], memo: &mut MslTypeMemo) -> ScalarClass {
         args.iter().fold(ScalarClass::Unknown, |acc, a| {
-            merge_scalar_class(acc, self.msl_expr_scalar_class(a))
+            merge_scalar_class(acc, self.msl_expr_scalar_class_memo(a, memo))
         })
     }
 
     fn float_builtin_scalar(&self, args: &[Expr], expected: Option<Scalar>) -> Scalar {
+        self.float_builtin_scalar_memo(args, expected, &mut MslTypeMemo::default())
+    }
+
+    fn float_builtin_scalar_memo(&self, args: &[Expr], expected: Option<Scalar>, memo: &mut MslTypeMemo) -> Scalar {
         let has_f16 = expected == Some(Scalar::F16)
-            || args.iter().any(|a| self.msl_expr_scalar_class(a) == ScalarClass::Concrete(Scalar::F16));
+            || args.iter().any(|a| self.msl_expr_scalar_class_memo(a, memo) == ScalarClass::Concrete(Scalar::F16));
         if has_f16 { Scalar::F16 } else { Scalar::F32 }
     }
 
     pub(super) fn msl_expr_scalar_class(&self, expr: &Expr) -> ScalarClass {
+        self.msl_expr_scalar_class_memo(expr, &mut MslTypeMemo::default())
+    }
+
+    fn msl_expr_scalar_class_memo(&self, expr: &Expr, memo: &mut MslTypeMemo) -> ScalarClass {
+        let key = std::ptr::from_ref(expr).addr();
+        if let Some(&cached) = memo.classes.get(&key) {
+            return cached;
+        }
+        let cls = self.msl_expr_scalar_class_inner(expr, memo);
+        memo.classes.insert(key, cls);
+        cls
+    }
+
+    fn msl_expr_scalar_class_inner(&self, expr: &Expr, memo: &mut MslTypeMemo) -> ScalarClass {
         match expr {
             Expr::Lit(Literal::Bool(_)) => ScalarClass::Concrete(Scalar::Bool),
             Expr::Lit(Literal::Int(_, Some('u'))) => ScalarClass::Concrete(Scalar::U32),
@@ -364,17 +313,17 @@ impl<'a> MslWriter<'a> {
                 resolved_scalar_class(self.resolve_expr_type(expr))
             }
             Expr::Unary { op: UnOp::Not, .. } => ScalarClass::Concrete(Scalar::Bool),
-            Expr::Unary { op: UnOp::Neg | UnOp::BitNot, expr } => self.msl_expr_scalar_class(expr),
+            Expr::Unary { op: UnOp::Neg | UnOp::BitNot, expr } => self.msl_expr_scalar_class_memo(expr, memo),
             Expr::Unary { expr: inner, .. } => {
-                resolved_scalar_class(self.resolve_msl_expr_type(inner, None))
+                resolved_scalar_class(self.resolve_msl_expr_type_memo(inner, None, memo))
             }
             Expr::Binary { op, left, right } => match op {
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
                 | BinOp::LogAnd | BinOp::LogOr => ScalarClass::Concrete(Scalar::Bool),
-                BinOp::Shl | BinOp::Shr => self.msl_expr_scalar_class(left),
+                BinOp::Shl | BinOp::Shr => self.msl_expr_scalar_class_memo(left, memo),
                 _ => merge_scalar_class(
-                    self.msl_expr_scalar_class(left),
-                    self.msl_expr_scalar_class(right),
+                    self.msl_expr_scalar_class_memo(left, memo),
+                    self.msl_expr_scalar_class_memo(right, memo),
                 ),
             },
             Expr::Member { base, field } => {
@@ -386,44 +335,62 @@ impl<'a> MslWriter<'a> {
                         Expr::Call { callee, .. } if matches!(callee.as_str(), "vec2" | "vec3" | "vec4")
                     )
                 {
-                    return self.msl_expr_scalar_class(base);
+                    return self.msl_expr_scalar_class_memo(base, memo);
                 }
-                resolved_scalar_class(self.resolve_msl_expr_type(expr, None))
+                resolved_scalar_class(self.resolve_msl_expr_type_memo(expr, None, memo))
             }
             Expr::Call { callee, template_args, args }
                 if matches!(callee.as_str(), "vec2" | "vec3" | "vec4")
                     && template_args.is_empty() =>
             {
-                self.args_scalar_class(args)
+                self.args_scalar_class_memo(args, memo)
             }
             Expr::Call { callee, args, .. } if is_float_only_builtin(callee) => {
-                ScalarClass::Concrete(self.float_builtin_scalar(args, None))
+                ScalarClass::Concrete(self.float_builtin_scalar_memo(args, None, memo))
             }
-            _ => resolved_scalar_class(self.resolve_msl_expr_type(expr, None)),
+            _ => resolved_scalar_class(self.resolve_msl_expr_type_memo(expr, None, memo)),
         }
     }
 
     fn shared_binary_scalar(&self, left: &Expr, right: &Expr, expected: Option<Scalar>) -> Option<Scalar> {
-        let cls = merge_scalar_class(self.msl_expr_scalar_class(left), self.msl_expr_scalar_class(right));
+        self.shared_binary_scalar_memo(left, right, expected, &mut MslTypeMemo::default())
+    }
+
+    fn shared_binary_scalar_memo(&self, left: &Expr, right: &Expr, expected: Option<Scalar>, memo: &mut MslTypeMemo) -> Option<Scalar> {
+        let cls = merge_scalar_class(self.msl_expr_scalar_class_memo(left, memo), self.msl_expr_scalar_class_memo(right, memo));
         preferred_scalar(cls, expected)
     }
 
     pub(super) fn resolve_msl_expr_type(&self, expr: &Expr, expected: Option<Scalar>) -> Option<Type> {
+        self.resolve_msl_expr_type_memo(expr, expected, &mut MslTypeMemo::default())
+    }
+
+    fn resolve_msl_expr_type_memo(&self, expr: &Expr, expected: Option<Scalar>, memo: &mut MslTypeMemo) -> Option<Type> {
+        let key = (std::ptr::from_ref(expr).addr(), expected);
+        if let Some(cached) = memo.types.get(&key) {
+            return cached.clone();
+        }
+        let ty = self.resolve_msl_expr_type_inner(expr, expected, memo);
+        memo.types.insert(key, ty.clone());
+        ty
+    }
+
+    fn resolve_msl_expr_type_inner(&self, expr: &Expr, expected: Option<Scalar>, memo: &mut MslTypeMemo) -> Option<Type> {
         match expr {
             Expr::Unary { op: UnOp::Neg | UnOp::BitNot, expr } => {
-                self.resolve_msl_expr_type(expr, expected)
+                self.resolve_msl_expr_type_memo(expr, expected, memo)
             }
-            Expr::Unary { op: UnOp::Deref, expr } => match self.resolve_msl_expr_type(expr, None)? {
+            Expr::Unary { op: UnOp::Deref, expr } => match self.resolve_msl_expr_type_memo(expr, None, memo)? {
                 Type::Ptr { inner, .. } => Some(*inner),
                 other => Some(other),
             },
             Expr::Unary { op: UnOp::AddrOf, expr } => {
-                let inner = self.resolve_msl_expr_type(expr, None)?;
+                let inner = self.resolve_msl_expr_type_memo(expr, None, memo)?;
                 let (space, access) = self.resolve_place_view(expr);
                 Some(Type::Ptr { space, inner: Box::new(inner), access })
             },
             Expr::Member { base, field } => {
-                let base_ty = match self.resolve_msl_expr_type(base, None)? {
+                let base_ty = match self.resolve_msl_expr_type_memo(base, None, memo)? {
                     Type::Ptr { inner, .. } => *inner,
                     other => other,
                 };
@@ -446,25 +413,25 @@ impl<'a> MslWriter<'a> {
             Expr::Binary { op, left, right } => match op {
                 BinOp::LogAnd | BinOp::LogOr | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le
                 | BinOp::Gt | BinOp::Ge => self.resolve_expr_type(expr),
-                BinOp::Shl | BinOp::Shr => self.resolve_msl_expr_type(left, expected),
+                BinOp::Shl | BinOp::Shr => self.resolve_msl_expr_type_memo(left, expected, memo),
                 _ => {
-                    let s = self.shared_binary_scalar(left, right, expected);
-                    let lt = self.resolve_msl_expr_type(left, s);
-                    let rt = self.resolve_msl_expr_type(right, s);
+                    let s = self.shared_binary_scalar_memo(left, right, expected, memo);
+                    let lt = self.resolve_msl_expr_type_memo(left, s, memo);
+                    let rt = self.resolve_msl_expr_type_memo(right, s, memo);
                     combine_binary_types(*op, lt, rt)
                 }
             },
             Expr::Call { callee, template_args, args } => match callee.as_str() {
                 "vec2" | "vec3" | "vec4" if template_args.is_empty() => Some(Type::Vec(
                     callee.as_bytes()[3] - b'0',
-                    resolve_vec_scalar(self.args_scalar_class(args), expected),
+                    resolve_vec_scalar(self.args_scalar_class_memo(args, memo), expected),
                 )),
                 "array" => {
                     let elem = match template_args.first() {
                         Some(TemplateArg::Type(t)) => self.resolve_type_expr(t),
                         _ => {
-                            let elem_exp = preferred_scalar(self.args_scalar_class(args), expected);
-                            args.first().and_then(|a| self.resolve_msl_expr_type(a, elem_exp))
+                            let elem_exp = preferred_scalar(self.args_scalar_class_memo(args, memo), expected);
+                            args.first().and_then(|a| self.resolve_msl_expr_type_memo(a, elem_exp, memo))
                         }
                     }?;
                     let len = self.resolve_array_ctor_len(template_args, args.len());
@@ -477,32 +444,32 @@ impl<'a> MslWriter<'a> {
                     Some(Type::Vec(if self.is_texture_3d(args.first()) { 3 } else { 2 }, Scalar::U32))
                 }
                 "length" | "distance" | "textureSampleCompare" | "textureSampleCompareLevel" => {
-                    Some(Type::Scalar(self.float_builtin_scalar(args, expected)))
+                    Some(Type::Scalar(self.float_builtin_scalar_memo(args, expected, memo)))
                 }
-                "dot" => Some(Type::Scalar(resolve_vec_scalar(self.args_scalar_class(args), expected))),
+                "dot" => Some(Type::Scalar(resolve_vec_scalar(self.args_scalar_class_memo(args, memo), expected))),
                 "any" | "all" => Some(Type::Scalar(Scalar::Bool)),
                 "select" if args.len() == 3 => {
-                    let s = preferred_scalar(self.args_scalar_class(&args[..2]), expected);
-                    self.resolve_msl_expr_type(&args[0], s)
-                        .or_else(|| self.resolve_msl_expr_type(&args[1], s))
+                    let s = preferred_scalar(self.args_scalar_class_memo(&args[..2], memo), expected);
+                    self.resolve_msl_expr_type_memo(&args[0], s, memo)
+                        .or_else(|| self.resolve_msl_expr_type_memo(&args[1], s, memo))
                 }
                 "min" | "max" | "clamp" | "abs" | "sign" => {
-                    let s = preferred_scalar(self.args_scalar_class(args), expected);
-                    let width = args.iter().find_map(|a| match self.resolve_msl_expr_type(a, s) {
+                    let s = preferred_scalar(self.args_scalar_class_memo(args, memo), expected);
+                    let width = args.iter().find_map(|a| match self.resolve_msl_expr_type_memo(a, s, memo) {
                         Some(Type::Vec(n, _)) => Some(n),
                         _ => None,
                     });
                     let scalar = s.or_else(|| {
                         args.iter()
-                            .find_map(|a| self.resolve_msl_expr_type(a, None))
+                            .find_map(|a| self.resolve_msl_expr_type_memo(a, None, memo))
                             .as_ref()
                             .and_then(scalar_of_type)
                     })?;
                     Some(width.map_or(Type::Scalar(scalar), |n| Type::Vec(n, scalar)))
                 }
                 c if is_float_only_builtin(c) => {
-                    let s = self.float_builtin_scalar(args, expected);
-                    let width = args.iter().find_map(|a| match self.resolve_msl_expr_type(a, Some(s)) {
+                    let s = self.float_builtin_scalar_memo(args, expected, memo);
+                    let width = args.iter().find_map(|a| match self.resolve_msl_expr_type_memo(a, Some(s), memo) {
                         Some(Type::Vec(n, _)) => Some(n),
                         _ => None,
                     });

@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::fn_emit::{FnCtx, LocalInt, LocalSlot, OutputSink};
-use super::layout::check_composite_depth;
+use super::layout::{MAX_COMPOSITE_CONSTITUENTS, check_composite_depth, try_push_inst_parts};
 use super::texture::MAX_CONST_DEPTH;
 use super::*;
 use crate::check::{ConstValue, StructLayout, parse_mat_alias, parse_mat_dims};
@@ -90,6 +90,11 @@ impl<'a> SpvBuilder<'a> {
             .struct_layout_for(name, mode.is_uniform())
             .ok_or_else(|| WgslError::msg(format!("unknown struct '{name}'")))?
             .clone();
+        if sl.fields.len() > MAX_COMPOSITE_CONSTITUENTS as usize {
+            return Err(WgslError::msg(format!(
+                "SPIR-V: struct '{name}' exceeds maximum member count ({MAX_COMPOSITE_CONSTITUENTS})"
+            )));
+        }
         let child_mode = mode.child();
         let is_uniform = mode.is_uniform();
         let mut member_ids = Vec::with_capacity(sl.fields.len());
@@ -110,8 +115,13 @@ impl<'a> SpvBuilder<'a> {
                 member_meta.push((f.offset, Some(mt)));
             }
         }
+        if member_ids.len() > MAX_COMPOSITE_CONSTITUENTS as usize {
+            return Err(WgslError::msg(format!(
+                "SPIR-V: struct '{name}' exceeds maximum member count ({MAX_COMPOSITE_CONSTITUENTS})"
+            )));
+        }
         let id = self.alloc_id();
-        push_inst_parts(&mut self.types_consts, OP_TYPE_STRUCT, &[id], &member_ids);
+        try_push_inst_parts(&mut self.types_consts, OP_TYPE_STRUCT, &[id], &member_ids)?;
         if mode.is_top() {
             push_inst(&mut self.decorations, OP_DECORATE, &[id, DEC_BLOCK]);
         }
@@ -202,7 +212,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let v = self.emit_expr(a, Some(&col_ty))?;
                 *slot = self.convert_value(v, &col_ty)?.id;
             }
-            return Ok(Some(Val { id: self.emit_composite(mat_ty_id, &cols[..nc]), ty: target }));
+            return Ok(Some(Val { id: self.emit_composite(mat_ty_id, &cols[..nc])?, ty: target }));
         }
         if args.len() == nc * nr {
             let sc_ty = Type::Scalar(s);
@@ -633,7 +643,7 @@ pub(super) fn body_branches_to(words: &[u32], target: u32) -> bool {
     false
 }
 
-fn can_zero_init(module: &ValidatedModule, ty: &Type) -> bool {
+pub(super) fn can_zero_init(module: &ValidatedModule, ty: &Type) -> bool {
     if check_composite_depth(module, ty).is_err() {
         return false;
     }
