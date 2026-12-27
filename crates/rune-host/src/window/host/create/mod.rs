@@ -533,6 +533,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         self.native_handle.set_win32_hwnd(&window);
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = Arc::downgrade(&window);
+        self.native_handle.clear_vanish_snapshot();
         self.native_handle.set_shown(visible);
         #[cfg(target_os = "macos")]
         let miniaturize_observer = self

@@ -139,6 +139,16 @@ fn native_outer_size(window: &Window) -> Option<(f32, f32)> {
     }
 }
 
+/// Pre-hide snapshot captured when `Host::vanish` hides a window for quit, before `Win::hide` can
+/// trigger a platform transition (such as macOS exiting a native full-screen Space on
+/// `set_visible(false)`) that would clobber state read by `on_quit` or `on_close` hooks.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[doc(hidden)] pub struct VanishSnapshot {
+    #[doc(hidden)] pub placement: Option<crate::windows::WindowPlacement>,
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub restorable_state: Option<Vec<u8>>,
+}
+
 impl WindowHandle {
     /// The window's current outer frame size `(width, height)` in logical points, including native
     /// titlebar and window borders.
@@ -180,6 +190,56 @@ impl WindowHandle {
     ) {
         *crate::sync::lock_unpoisoned(&self.native.non_winit_placement) =
             placement.zip(outer_size);
+    }
+
+    /// Records the window's pre-vanish state once before `Host::vanish` hides it. Repeated
+    /// `vanish` calls during the same quit keep the first snapshot so a later call cannot
+    /// overwrite it with an already-hidden or exiting-fullscreen window.
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub fn capture_vanish_snapshot(&self, sample: impl FnOnce() -> VanishSnapshot) {
+        if crate::sync::lock_unpoisoned(&self.native.vanished).is_some() {
+            return;
+        }
+        let snapshot = sample();
+        let mut slot = crate::sync::lock_unpoisoned(&self.native.vanished);
+        if slot.is_none() {
+            *slot = Some(snapshot);
+        }
+    }
+
+    /// Clears any pre-vanish snapshot when the window is shown again, recreated, or detached.
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub fn clear_vanish_snapshot(&self) {
+        *crate::sync::lock_unpoisoned(&self.native.vanished) = None;
+    }
+
+    /// Whether `Host::vanish` has hidden this window and it has not been shown again.
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub fn is_vanished(&self) -> bool {
+        crate::sync::lock_unpoisoned(&self.native.vanished).is_some()
+    }
+
+    /// Returns the captured pre-vanish placement while vanished, or calls `sample_live` otherwise.
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub fn resolve_live_placement(
+        &self,
+        sample_live: impl FnOnce() -> Option<crate::windows::WindowPlacement>,
+    ) -> Option<crate::windows::WindowPlacement> {
+        let cached = crate::sync::lock_unpoisoned(&self.native.vanished)
+            .as_ref()
+            .and_then(|snap| snap.placement);
+        cached.or_else(sample_live)
+    }
+
+    /// Returns the captured pre-vanish macOS restorable state on the main thread, if any.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn vanished_restorable_state(&self) -> Option<Vec<u8>> {
+        if !crate::platform::macos::is_main_thread() {
+            return None;
+        }
+        crate::sync::lock_unpoisoned(&self.native.vanished)
+            .as_ref()
+            .and_then(|snap| snap.restorable_state.clone())
     }
 
     #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]

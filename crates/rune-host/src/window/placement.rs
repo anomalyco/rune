@@ -517,7 +517,7 @@ fn monitor_work_area_for(
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-fn sample_window_placement(w: &Win) -> Option<WindowPlacement> {
+pub(crate) fn sample_window_placement(w: &Win) -> Option<WindowPlacement> {
     let panel = w.is_panel();
     let flags = if panel {
         (false, false, false)
@@ -532,7 +532,7 @@ impl Host {
     /// At idle: samples and delivers `App::on_placement` when dirty and changed. Returns true
     /// when the hook finished the window (for example via `Tx::close_window`).
     #[doc(hidden)] pub fn idle_placement(&mut self, event_loop: &ActiveEventLoop) -> bool {
-        if !self.started || self.life.finished() || !self.life.shown() {
+        if !self.started || self.life.finished() || !self.life.shown() || self.native_handle.is_vanished() {
             return false;
         }
         let Some(w) = &self.win else { return false };

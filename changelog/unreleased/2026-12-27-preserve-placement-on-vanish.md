@@ -1,0 +1,1 @@
+- **Windowing (`rune-host`):** preserve the pre-hide `WindowPlacement` (and macOS `restorable_state`) when `Host::vanish` hides windows before quit hooks run, and skip `App::on_placement` polling while vanished, so quitting from native macOS full screen no longer overwrites saved `full_screen` state with `false` (cleared when re-shown, recreated, or detached).

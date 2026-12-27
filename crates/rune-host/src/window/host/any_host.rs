@@ -268,7 +268,16 @@ impl AnyHost for Host {
     fn quit_cleanup_hook(&mut self, event_loop: &ActiveEventLoop, cleanup: crate::QuitCleanup) { self.in_turn(|h| h.quit_cleanup_hook_in_turn(event_loop, cleanup)) }
     fn vanish(&mut self) {
         self.idle_inhibit.release(); self.release_shortcuts_inhibit();
-        if let Some(w) = self.shown_win() { w.hide(); }
+        if let Some(w) = self.shown_win() {
+            self.native_handle.capture_vanish_snapshot(|| {
+                crate::window::handle::frame::VanishSnapshot {
+                    placement: crate::window::placement::sample_window_placement(w),
+                    #[cfg(target_os = "macos")]
+                    restorable_state: crate::platform::macos::restorable_state::capture(&w.window),
+                }
+            });
+            w.hide();
+        }
     }
     fn release_window_hook(&mut self) { self.notify_window_released(); }
     #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
