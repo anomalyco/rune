@@ -251,3 +251,54 @@ fn keyed_images_preserve_nested_paths_narrow_prose_width_and_collapsed_margins()
     assert!(((block[1] - (before[1] + before[3])) - 18.0).abs() < 0.5, "top gap collapses to image_margin top 18 pt");
     assert!(((after[1] - (block[1] + block[3])) - 22.0).abs() < 0.5, "bottom gap collapses to image_margin bottom 22 pt");
 }
+
+#[test]
+fn image_fallback_reserves_space_until_ready_and_falls_back_on_none() {
+    struct State {
+        picture: Option<Image>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let pic = s.picture.clone();
+        col().w(480.0).child(
+            Markdown::new("Before.\n\n![Diagram](diagram.png)\n\nAfter.\n")
+                .images(move |_| pic.clone())
+                .image_fallback(|src, alt| {
+                    (src == "diagram.png" && alt == "Diagram")
+                        .then(|| el().w_full().h(80.0).key("pending-diagram"))
+                })
+                .image_frame(|img, _| img.key("ready-diagram"))
+                .build(&crate::Kit::neutral(true))
+                .key("md"),
+        )
+    }
+
+    let mut rt = Runtime::new(State { picture: None }, view, (480.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let placeholder = find_by_suffix(&rt, "md/b1/pending-diagram").rect;
+    assert!((placeholder[3] - 80.0).abs() < 0.5, "placeholder height: {placeholder:?}");
+    let after_pending = find_by_suffix(&rt, "md/b2").rect;
+
+    let ready = test_picture(160, 80);
+    rt.update(|s, _| s.picture = Some(ready.clone()));
+    rt.frame(1.0 / 60.0);
+    let shown = find_by_suffix(&rt, "md/b1/ready-diagram").rect;
+    assert!((shown[3] - 80.0).abs() < 0.5, "ready image height: {shown:?}");
+    let after_ready = find_by_suffix(&rt, "md/b2").rect;
+    assert!(
+        (after_ready[1] - after_pending[1]).abs() < 0.5,
+        "following block shifted: pending={after_pending:?}, ready={after_ready:?}"
+    );
+
+    fn none_view(_: &(), _: &mut Cx<()>) -> El {
+        Markdown::new("![Missing](other.png)")
+            .missing_image(MissingImage::AltText)
+            .image_fallback(|_, _| None)
+            .build(&crate::Kit::neutral(true))
+    }
+    let mut rt_none = Runtime::new((), none_view, (400.0, 200.0), Env::default());
+    rt_none.frame(0.0);
+    let elements = rt_none.elements();
+    assert!(elements.iter().any(|e| e.role == "image" && e.label.as_deref() == Some("Missing")));
+    assert!(elements.iter().any(|e| e.text.as_deref() == Some("Missing")));
+}

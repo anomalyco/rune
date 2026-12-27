@@ -12,8 +12,16 @@ mod tests;
 
 /// The picture an app has for an image's source.
 pub(super) type ImageWire = Rc<dyn Fn(&str) -> Option<Image>>;
-/// Wraps a shown image (see [`Markdown::image_frame`]).
-pub(super) type ImagePress = Rc<dyn Fn(El, &ImageFrame<'_>) -> El>;
+type ImageFrameFn = Rc<dyn Fn(El, &ImageFrame<'_>) -> El>;
+type ImageFallbackFn = Rc<dyn Fn(&str, &str) -> Option<El>>;
+
+/// Callbacks wrapping a shown image or replacing an unready one
+/// (see [`Markdown::image_frame`] and [`Markdown::image_fallback`]).
+#[derive(Clone, Default)]
+pub(super) struct ImagePress {
+    pub(super) frame: Option<ImageFrameFn>,
+    pub(super) fallback: Option<ImageFallbackFn>,
+}
 
 /// How [`Markdown`] draws an image (`![alt](src)`) when no ready picture is available
 /// (no [`Markdown::images`] callback, `None`, still decoding, or failed to decode).
@@ -84,7 +92,18 @@ impl Markdown {
     ///     .build(&kit);
     /// ```
     pub fn image_frame(mut self, f: impl Fn(El, &ImageFrame<'_>) -> El + 'static) -> Self {
-        self.on_image = Some(Rc::new(f));
+        self.on_image.get_or_insert_with(Default::default).frame = Some(Rc::new(f));
+        self
+    }
+
+    /// Draws a placeholder for each image (`![alt](src)`) whose picture is not ready yet
+    /// (no [`Markdown::images`] callback, `None`, still decoding, or failed to decode).
+    ///
+    /// Returning `Some(el)` draws `el` inside the image's block container and key so an app can
+    /// reserve space while a picture loads or distinguish loading from failed images. Returning
+    /// `None` falls back to [`Markdown::missing_image`].
+    pub fn image_fallback(mut self, f: impl Fn(&str, &str) -> Option<El> + 'static) -> Self {
+        self.on_image.get_or_insert_with(Default::default).fallback = Some(Rc::new(f));
         self
     }
 
@@ -110,13 +129,20 @@ impl Markdown {
 impl Renderer<'_> {
     pub(super) fn image(&self, src: &str, alt: &str, title: &str) -> El {
         let shown = self.images.as_ref().and_then(|f| f(src)).filter(|i| i.is_ready() && i.error().is_none()).and_then(|i| Some((i.size()?, i)));
-        let Some(([w, _], picture)) = shown else { return self.broken(alt) };
+        let Some(([w, _], picture)) = shown else {
+            return self
+                .on_image
+                .as_ref()
+                .and_then(|cb| cb.fallback.as_ref())
+                .and_then(|f| f(src, alt))
+                .unwrap_or_else(|| self.broken(alt));
+        };
         // Its own size in points, as a browser draws an image's pixels at 1x, up to the text's width.
         let mut e = el().role("image").label(if alt.is_empty() { "Image preview" } else { alt }).w_full().max_w(w as f32).pixels(picture.pixels()).radius(4.0).cursor(Cursor::ZoomIn);
         if !title.is_empty() {
             e = e.help(title);
         }
-        match &self.on_image {
+        match self.on_image.as_ref().and_then(|cb| cb.frame.as_ref()) {
             Some(frame) => frame(e, &ImageFrame { src, alt, image: &picture }),
             None => e,
         }

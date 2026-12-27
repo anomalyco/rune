@@ -1,0 +1,1 @@
+- **`rune-kit` `Markdown::image_fallback`:** Added `Markdown::image_fallback(|src, alt| -> Option<El>)` so apps can render a custom placeholder (such as a fixed-height loading box or error state) when an image's picture is absent, still decoding, or failed, falling back to `Markdown::missing_image` on `None` (#11284).
