@@ -509,6 +509,7 @@ pub(super) fn dock(d: &Dock, key: &str, p: Pane, leading: bool, content: Content
             .range_value(f64::from(s.width()), f64::from(s.min_width()), f64::from(s.max_width()))
             .range_step(f64::from(d.grip.fine))
             .w(GRIP)
+            .hit_slop_xy(d.grip.hit_slop, 0.0)
             .cursor(Cursor::ResizeColumn)
             .fill(Color::TRANSPARENT)
             .transition(Transition::none());

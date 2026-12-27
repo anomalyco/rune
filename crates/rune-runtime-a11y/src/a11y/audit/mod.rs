@@ -499,8 +499,10 @@ impl AuditCx<'_> {
                 return;
             }
             let Some(r) = view.drawn_get(i) else { return };
-            let (w, h) = (r[2], r[3]);
-            if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && (w < min || h < min) {
+            let (rw, rh) = (r[2], r[3]);
+            let slop = n.handlers.get().and_then(|hs| hs.rare_get()).map_or([0.0; 4], |hr| hr.hit_slop);
+            let (w, h) = (rw + slop[1] + slop[3], rh + slop[0] + slop[2]);
+            if rw.is_finite() && rh.is_finite() && rw > 0.0 && rh > 0.0 && (w < min || h < min) {
                 let role_name = node_role(view, i)
                     .map_or_else(|| n.role().to_owned(), roles::name);
                 self.push_issue(
@@ -631,7 +633,8 @@ fn expand_hit_target_size(
     let visible_anc = |anc: usize| {
         in_tree_visible(view, anc) && (!modal_active || view.modal_member(anc))
     };
-    let (mut best_w, mut best_h) = (w, h);
+    let own_slop = rn.handlers.get().and_then(|hs| hs.rare_get()).map_or([0.0; 4], |hr| hr.hit_slop);
+    let (mut best_w, mut best_h) = (w + own_slop[1] + own_slop[3], h + own_slop[0] + own_slop[2]);
     let mut consider = |r: [f32; 4]| {
         let (aw, ah) = (r[2], r[3]);
         if !aw.is_finite() || !ah.is_finite() || aw <= 0.0 || ah <= 0.0 {

@@ -345,6 +345,7 @@ fn diff_handlers_rare(
         drag_out,
         drag_threshold,
         click_slop,
+        hit_slop,
         touch_at_once,
         touch_drag_axis,
         claims_drag_axis,
@@ -392,6 +393,7 @@ fn diff_handlers_rare(
         cmp_eq!(a.keeps_press_from_within, keeps_press_from_within, "keeps_press_from_within");
         cmp_opt_eq!(a.drag_threshold, drag_threshold, "drag_threshold");
         cmp_opt_f32!(a.click_slop, click_slop, "click_slop");
+        cmp_eq!(a.hit_slop, hit_slop, "hit_slop");
         cmp_eq!(a.touch_at_once, touch_at_once, "touch_at_once");
         cmp_opt_eq!(a.touch_drag_axis, touch_drag_axis, "touch_drag_axis");
         cmp_opt_eq!(a.claims_drag_axis, claims_drag_axis, "claims_drag_axis");

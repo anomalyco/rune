@@ -529,7 +529,7 @@ pub(super) struct TableCore {
     cursor_outline: bool,
     scroll_wide: bool,
     resize_mode: ColumnResizeMode,
-    keyboard_resize: bool,
+    keyboard_resize: bool, resize_handle_hit_slop: f32,
     scroll_bar: ViewportScrollBar,
     pub(super) scroll_fade: Option<rune::ScrollFade>,
     selectable_cells: bool,
@@ -643,13 +643,13 @@ impl TableCore {
         let tree = has_nesting.then(|| {
             tree::resolve_tree_visuals(k, &layout.columns, self.tree_column.as_deref(), self.tree_indent)
         });
-        header_row(k, state, &layout, &plan, &style, self.resize_mode, self.keyboard_resize, bind, tree.as_ref(), None, overscan, custom_header)
+        header_row(k, state, &layout, &plan, &style, self.resize_mode, self.keyboard_resize, self.resize_handle_hit_slop, bind, tree.as_ref(), None, overscan, custom_header)
     }
 
     fn build(self, state: &TableState, count: usize, k: &Kit, bind: &dyn TableBind, has_nesting: bool, custom_header: &mut dyn FnMut(&str) -> Option<El>) -> El {
         let TableCore {
             columns, header_els: _, zebra, stick_bottom, cursor_outline, scroll_wide, resize_mode,
-            keyboard_resize, scroll_bar,
+            keyboard_resize, resize_handle_hit_slop, scroll_bar,
             scroll_fade, selectable_cells, virtual_columns, frozen_columns, frozen_trailing_columns,
             virtual_overscan, auto_row_height, tree_column, tree_indent, style, name, role, key,
         } = self;
@@ -688,7 +688,7 @@ impl TableCore {
         });
         let rows_path: Option<Rc<str>> = bind.needs_fit_measure().then(|| join2_rc(&viewport_path, if scroll_wide { "/content/rows" } else { "/rows" }));
         let overscan = virtual_overscan.map_or(super::fit::DEFAULT_OVERSCAN, |(o, _)| o);
-        let header = header_row(k, state, &layout, &plan, &style, resize_mode, keyboard_resize, bind, tree.as_ref(), rows_path.as_ref(), overscan, custom_header);
+        let header = header_row(k, state, &layout, &plan, &style, resize_mode, keyboard_resize, resize_handle_hit_slop, bind, tree.as_ref(), rows_path.as_ref(), overscan, custom_header);
         let Layout { columns, sizes, .. } = layout;
         let rows_base = col().key("rows").w_full().growth(GrowthSpec::default()).selection_group(selectable_cells);
         let built_gen = state.next_built_gen();

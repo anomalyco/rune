@@ -442,3 +442,67 @@ fn memo_reuse_updates_when_only_click_slop_changes() {
     rt.frame(0.05);
     assert_eq!(rt.state.presses, 1, "updated click_slop must not be dropped by memo/keep-epoch reuse");
 }
+
+#[test]
+fn hit_slop_expands_pointer_target_clips_to_ancestor_and_later_sibling_wins() {
+    assert!(el().hit_slop(0.0).handlers.get().is_none(), "zero hit_slop must not allocate");
+    assert!(el().hit_slop(-4.0).handlers.get().is_none(), "negative hit_slop must not allocate");
+    assert!(el().hit_slop(f32::NAN).handlers.get().is_none(), "NaN hit_slop must not allocate");
+    assert!(el().hit_slop(f32::INFINITY).handlers.get().is_none(), "Inf hit_slop must not allocate");
+    assert_eq!(el().hit_slop_edges(1.0, 2.0, 3.0, 4.0).handlers.hit_slop, [1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(el().hit_slop_xy(5.0, 6.0).handlers.hit_slop, [6.0, 5.0, 6.0, 5.0]);
+    assert_eq!(el().hit_slop(4.0).hit_slop(0.0).handlers.hit_slop, [0.0; 4]);
+
+    #[derive(Default)]
+    struct St {
+        hits: Vec<&'static str>,
+    }
+    fn view(_: &St, _: &mut Cx<St>) -> El {
+        el().size(120.0, 120.0).child(
+            el().absolute(10.0, 10.0).size(80.0, 80.0).clip_soft(0.0)
+                // Drawn at (12..28, 20..36) in window coords; +6 pt slop -> (6..34, 14..42),
+                // clipped on the left by parent clip at x = 10.
+                .child(
+                    el().key("a")
+                        .absolute(2.0, 10.0)
+                        .size(16.0, 16.0)
+                        .hit_slop(6.0)
+                        .on_press(|s: &mut St| s.hits.push("a")),
+                )
+                // Drawn at (32..48, 20..36); +6 pt slop -> (26..54, 14..42), overlapping "a" at x = 30.
+                .child(
+                    el().key("b")
+                        .absolute(22.0, 10.0)
+                        .size(16.0, 16.0)
+                        .hit_slop(6.0)
+                        .on_press(|s: &mut St| s.hits.push("b")),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new(St::default(), view, (120.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Drawn/layout rect of "a" is unchanged (16x16).
+    let els = rt.elements();
+    let a = els.iter().find(|e| e.key.as_deref() == Some("a")).expect("element a");
+    assert_eq!((a.rect[2], a.rect[3]), (16.0, 16.0));
+
+    // Outside ancestor clip (x = 8 < 10): does not hit "a".
+    rt.pointer_down(8.0, 28.0);
+    rt.pointer_up(8.0, 28.0);
+    rt.frame(0.016);
+    assert!(rt.state.hits.is_empty());
+
+    // Inside "a"'s top slop (y = 16, above drawn y = 20): hits "a".
+    rt.pointer_down(20.0, 16.0);
+    rt.pointer_up(20.0, 16.0);
+    rt.frame(0.016);
+    assert_eq!(rt.state.hits, ["a"]);
+
+    // Inside overlapping slop of "a" and "b" (x = 30): later sibling "b" wins.
+    rt.pointer_down(30.0, 28.0);
+    rt.pointer_up(30.0, 28.0);
+    rt.frame(0.016);
+    assert_eq!(rt.state.hits, ["a", "b"]);
+}

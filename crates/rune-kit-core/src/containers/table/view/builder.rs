@@ -23,7 +23,7 @@ fn pin_get_mut_opt<S, F: for<'a> Fn(&'a mut S) -> Option<&'a mut TableState> + '
 fn empty_table_core(role: Option<TableRole>) -> TableCore {
     TableCore {
         columns: Vec::new(), header_els: HashMap::default(), zebra: false, stick_bottom: false,
-        cursor_outline: true, scroll_wide: false, resize_mode: ColumnResizeMode::Pair, keyboard_resize: false, scroll_bar: ViewportScrollBar::None,
+        cursor_outline: true, scroll_wide: false, resize_mode: ColumnResizeMode::Pair, keyboard_resize: false, resize_handle_hit_slop: 0.0, scroll_bar: ViewportScrollBar::None,
         scroll_fade: None, selectable_cells: false, virtual_columns: false, frozen_columns: 0,
         frozen_trailing_columns: 0, virtual_overscan: None, auto_row_height: false,
         tree_column: None, tree_indent: DEFAULT_TREE_INDENT, style: None, name: None,
@@ -320,6 +320,9 @@ impl<S: 'static> Table<S> {
         /// `Escape` restores the widths from when the divider gained focus. Committed keyboard
         /// changes invoke [`Self::on_column_resize_end`] once on key release or blur.
         [set] keyboard_resize(on: bool) => core.keyboard_resize;
+        /// Optional extra pointer hit-area outset (in points) added to each column resize divider
+        /// via [`El::hit_slop`](rune::El::hit_slop) without changing layout or visuals (default `0.0`).
+        [set] resize_handle_hit_slop(points: f32) => core.resize_handle_hit_slop;
         /// Fades the table's internal scroll viewport edges where content is hidden under them,
         /// forwarding `fade` to [`El::scroll_fade`](rune::El::scroll_fade) before any scroll bars
         /// wrap it (off by default).

@@ -166,8 +166,8 @@ impl SplitPane {
             .transition(Transition::none());
         if let Some(help) = self.help { handle = handle.help(help); }
         handle = match axis {
-            SplitAxis::Horizontal => handle.pin(Some(-pad), Some(0.0), Some(-pad), Some(0.0)),
-            SplitAxis::Vertical => handle.pin(Some(0.0), Some(-pad), Some(0.0), Some(-pad)),
+            SplitAxis::Horizontal => handle.pin(Some(-pad), Some(0.0), Some(-pad), Some(0.0)).hit_slop_xy(self.handle_hit_slop, 0.0),
+            SplitAxis::Vertical => handle.pin(Some(0.0), Some(-pad), Some(0.0), Some(-pad)).hit_slop_xy(0.0, self.handle_hit_slop),
         };
         if disabled {
             handle = handle.disabled(true).focusable(false);

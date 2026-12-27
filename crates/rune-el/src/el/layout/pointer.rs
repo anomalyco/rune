@@ -188,6 +188,48 @@ impl El {
         self
     }
 
+    /// Expand this element's pointer hit-test target outward by `points` on all four sides without
+    /// changing layout, paint, or AccessKit `node.bounds()`.
+    ///
+    /// Non-finite and negative values are clamped to `0.0`, and passing `0.0` does not allocate
+    /// cold handler storage when unset. The expanded rect is still clipped by ancestor clips and
+    /// scrollports, and is counted by `a11y_audit`'s `SmallTarget` check. When two elements'
+    /// hit-slop regions overlap, the topmost target in paint order wins (later sibling over earlier
+    /// sibling, child over parent, and raised layers above lower layers).
+    pub fn hit_slop(self, points: f32) -> Self {
+        self.hit_slop_edges(points, points, points, points)
+    }
+
+    /// Expand this element's pointer hit-test target outward by `x` points horizontally and `y`
+    /// points vertically without changing layout, paint, or AccessKit `node.bounds()`.
+    ///
+    /// See [`El::hit_slop`] for clamping, clipping, audit, and overlap rules.
+    pub fn hit_slop_xy(self, x: f32, y: f32) -> Self {
+        self.hit_slop_edges(y, x, y, x)
+    }
+
+    /// Expand this element's pointer hit-test target outward by `(top, right, bottom, left)`
+    /// points without changing layout, paint, or AccessKit `node.bounds()`.
+    ///
+    /// See [`El::hit_slop`] for clamping, clipping, audit, and overlap rules.
+    pub fn hit_slop_edges(mut self, top: f32, right: f32, bottom: f32, left: f32) -> Self {
+        #[inline]
+        fn norm(v: f32) -> f32 {
+            if v.is_finite() && v > 0.0 { v } else { 0.0 }
+        }
+        let edges = [norm(top), norm(right), norm(bottom), norm(left)];
+        if edges == [0.0; 4] {
+            if self.handlers.get().and_then(|h| h.rare_get()).is_some_and(|r| r.hit_slop != [0.0; 4])
+                && let Some(r) = self.handlers.get_mut_if_some().and_then(|h| h.rare_mut_if_some())
+            {
+                r.hit_slop = [0.0; 4];
+            }
+            return self;
+        }
+        self.handlers.hit_slop = edges;
+        self
+    }
+
     /// Wheel, trackpad scroll, and canvas pinch/rotate hit-testing skips this element and falls
     /// through to whatever lies beneath it (mirroring [`El::hover_passes_below`]), while hover,
     /// secondary/extra mouse buttons, middle-click autoscroll, and edge drags remain blocked for

@@ -131,7 +131,14 @@ impl Switch {
                 .min_h(crate::tokens::metrics::TOUCH_TARGET_MIN);
             if has_visible_text { r.center_y() } else { r.center() }
         } else {
-            row().gap(8.0).center_y()
+            let (tw, th) = match (self.standard, self.web) {
+                (true, _) => { let m = k.standard_switch_metrics(); (m.track_width, m.track_height) }
+                (false, true) => (24.0, 16.0),
+                (false, false) => { let m = k.switch_metrics(self.size); (m.track_width, m.track_height) }
+            };
+            let sx = if has_visible_text { 0.0 } else { ((24.0 - tw) * 0.5).max(0.0) };
+            let sy = ((24.0 - th) * 0.5).max(0.0);
+            row().gap(8.0).center_y().hit_slop_xy(sx, sy)
         };
         if let Some(l) = visible_label {
             root = root.child(text(l).key("label").font(lf).color(lc).a11y_hidden());

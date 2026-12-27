@@ -191,6 +191,7 @@ pub struct SplitPane {
     overlay_scrim: Option<Color>,
     divider_width: f32,
     handle_size: f32,
+    handle_hit_slop: f32,
     divider_color: Option<Color>,
     hover_color: Option<Color>,
     active_color: Option<Color>,
@@ -223,6 +224,7 @@ impl SplitPane {
             overlay_scrim: None,
             divider_width: DEFAULT_DIVIDER_WIDTH,
             handle_size: DEFAULT_HANDLE_SIZE,
+            handle_hit_slop: 0.0,
             divider_color: None,
             hover_color: None,
             active_color: None,
@@ -326,6 +328,9 @@ impl SplitPane {
     pub fn divider_width(mut self, points: f32) -> Self { self.divider_width = if points.is_finite() { points.max(0.0) } else { DEFAULT_DIVIDER_WIDTH }; self }
     /// Hit-target width (horizontal) or height (vertical) of the grab handle in points (default `6.0`).
     pub fn handle_size(mut self, points: f32) -> Self { self.handle_size = if points.is_finite() && points > 0.0 { points } else { DEFAULT_HANDLE_SIZE }; self }
+    /// Optional extra pointer hit-area outset (in points) across the grab handle's resize axis via
+    /// [`El::hit_slop_xy`](rune::El::hit_slop_xy) without changing layout (default `0.0`).
+    pub fn handle_hit_slop(mut self, points: f32) -> Self { self.handle_hit_slop = points; self }
     /// Color of the divider line at rest (default `kit.c.border_muted`).
     pub fn divider_color(mut self, color: Color) -> Self { self.divider_color = Some(color); self }
     /// Color of the divider line while the handle is hovered (ignored when [`Self::disabled`]).
