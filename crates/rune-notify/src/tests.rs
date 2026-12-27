@@ -929,3 +929,24 @@ fn click_from_url_with_scheme_validates_before_adoption() {
     #[cfg(not(target_os = "windows"))]
     assert!(click_from_url("opencode://notification/1").is_none());
 }
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_register_and_adopt_reject_disallowed_activation_schemes() {
+    assert_eq!(windows::valid_scheme("OpenCode").as_deref(), Ok("opencode"));
+    for blocked in ["https", "HTTPS", "http", "file", "javascript", "mailto"] {
+        assert!(
+            windows::valid_scheme(blocked).is_err(),
+            "valid_scheme must reject {blocked:?}"
+        );
+        let identity = Identity::new("com.example.app", "Example").activation(blocked);
+        assert!(
+            register(&identity).is_err(),
+            "register must reject disallowed scheme {blocked:?}"
+        );
+        assert!(
+            adopt(&identity).is_err(),
+            "adopt must reject disallowed scheme {blocked:?}"
+        );
+    }
+}
