@@ -864,3 +864,101 @@ fn audio_lost_news_clears_has_sound_and_keeps_video_playing() {
     assert_eq!(rig.pipe.lock().sound, None);
     assert_eq!(rig.player.state(), PlayerState::Playing);
 }
+
+#[test]
+fn audio_pause_holds_clock_position_and_syncs_handle_time_across_seeks_and_loops() {
+    let player = Player::audio("missing.m4a");
+    let pipe = Pipe::new(Inbox::default());
+    let meta = Meta { duration: 8.0, size: None, frame: None, sound: true };
+    let facts = Facts {
+        meta,
+        picture: None,
+        sound: Some(mf::Sound { channels: 2, rate: 48_000 }),
+        hardware: false,
+        gpu: false,
+    };
+    player.shared.ctl.lock().unwrap().open(Ok(meta));
+    {
+        let mut native = player.shared.native.lock().unwrap();
+        native.pipe = Some(pipe.clone());
+        native.facts = Some(facts);
+        native.rate = 1.0;
+    }
+
+    let drive_at = |at: Instant| {
+        let mut native = player.shared.native.lock().unwrap();
+        let mut c = player.shared.ctl.lock().unwrap();
+        native.reconcile(&player.shared, &mut c, at, false);
+        if let Phase::Buffering { at: pts, .. } = native.phase {
+            native.event(
+                &player.shared,
+                &c,
+                Event::Shown { pts, target: at, lead: 0.0, rate: f64::from(c.rate) },
+            );
+        }
+    };
+
+    // Start playing from 0.0 at t0, then pause 0.79 s later.
+    let t0 = rune_core::time::now();
+    phases::step(&mut player.shared.ctl.lock().unwrap(), phases::Event::Play);
+    {
+        let mut native = player.shared.native.lock().unwrap();
+        native.phase = Phase::Buffering { at: 0.0, play: true, seeking: false };
+        native.playing = true;
+    }
+    drive_at(t0);
+    assert_eq!(
+        player.shared.native.lock().unwrap().phase,
+        Phase::Playing { clock: Anchor { at: t0, pos: 0.0, rate: 1.0 } }
+    );
+
+    let t1 = t0 + Duration::from_millis(790);
+    phases::step(&mut player.shared.ctl.lock().unwrap(), phases::Event::Pause);
+    drive_at(t1);
+    assert_eq!(player.shared.native.lock().unwrap().phase, Phase::Paused { at: 0.79 });
+    assert_eq!(player.shared.native.lock().unwrap().clock.get(), None);
+    assert!((player.time() - 0.79).abs() < 1e-9, "paused time={}", player.time());
+    assert_eq!(player.presented_time(), None);
+
+    // Seek to 3.0 while paused, resume, play 1.20 s, then pause at 4.20.
+    phases::step(&mut player.shared.ctl.lock().unwrap(), phases::Event::Seek { to: 3.0, exact: true });
+    drive_at(t1);
+    assert_eq!(player.shared.native.lock().unwrap().phase, Phase::Paused { at: 3.0 });
+    assert!((player.time() - 3.0).abs() < 1e-9);
+
+    let t2 = t1 + Duration::from_millis(50);
+    phases::step(&mut player.shared.ctl.lock().unwrap(), phases::Event::Play);
+    drive_at(t2);
+    assert_eq!(
+        player.shared.native.lock().unwrap().phase,
+        Phase::Playing { clock: Anchor { at: t2, pos: 3.0, rate: 1.0 } }
+    );
+
+    let t3 = t2 + Duration::from_millis(1200);
+    phases::step(&mut player.shared.ctl.lock().unwrap(), phases::Event::Pause);
+    drive_at(t3);
+    assert_eq!(player.shared.native.lock().unwrap().phase, Phase::Paused { at: 4.2 });
+    assert!((player.time() - 4.2).abs() < 1e-9, "second paused time={}", player.time());
+
+    // Resume from second pause: clock starts at 4.2 with zero vsync lead.
+    let t4 = t3 + Duration::from_millis(100);
+    phases::step(&mut player.shared.ctl.lock().unwrap(), phases::Event::Play);
+    drive_at(t4);
+    let Phase::Playing { clock } = player.shared.native.lock().unwrap().phase else {
+        panic!("expected Playing");
+    };
+    assert!((clock.pos - 4.2).abs() < 1e-9, "resumed clock={clock:?}");
+
+    // Looping past duration: pause keeps unwrapped position for queued PCM and wraps handle time.
+    player.shared.ctl.lock().unwrap().looping = true;
+    let t5 = t4 + Duration::from_millis(6300); // 4.2 + 6.3 = 10.5 (2.5 s into loop 2)
+    phases::step(&mut player.shared.ctl.lock().unwrap(), phases::Event::Pause);
+    drive_at(t5);
+    assert_eq!(player.shared.native.lock().unwrap().phase, Phase::Paused { at: 10.5 });
+    assert!((player.time() - 2.5).abs() < 1e-9, "looped paused time={}", player.time());
+
+    // A decoder release (News::Parked) on audio records clip-relative position so reopening aligns.
+    pipe.lock().news.push(News::Parked);
+    drive_at(t5);
+    assert_eq!(player.shared.native.lock().unwrap().phase, Phase::Idle { at: 2.5, seek: None });
+}

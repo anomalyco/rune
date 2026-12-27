@@ -1,0 +1,1 @@
+- **Windows media: preserve `Player::audio` playback position across pause and resume (#12159).** Compute `Native::held` from the live playback clock for `Kind::Audio` instead of the stale video `shown` field, sync the paused clip time back into `Control::time`, resume audio with zero vsync lead, and release audio decoders at their current clip-relative position.
