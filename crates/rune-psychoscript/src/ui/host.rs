@@ -540,6 +540,7 @@ pub(crate) fn ui_host(
         build_from(ctx, el, &node_args, &node, over_val.is_some())
     })();
 
+    if built.is_err() { top(|f| f.drop_taken_scrolls()); }
     let handle = built.map_err(|msg| ctx.error(&msg))?;
     Ok(wrap_handle(handle))
 }
@@ -818,8 +819,9 @@ fn build_from(
     has_override: bool,
 ) -> Result<u64, String> {
     top(|frame| {
-        let Frame { arena, attach, env, .. } = frame;
+        let Frame { arena, attach, env, staged_scrolls, .. } = frame;
         let slot = arena.alloc(el)?;
+        super::reparent_taken_scrolls(arena, staged_scrolls, slot);
         let mut p = Props::new(env);
         {
             let el = arena.get_mut(slot);

@@ -219,7 +219,8 @@ fn build_el(
     failed: &mut Option<String>,
     what: &str,
 ) -> (El, Option<u64>) {
-    with_memo_scope(scope, || match ctx.call_fn_val(build_fn, Val::UNDEFINED, call_args) {
+    let checkpoint = top(|f| f.staged_scrolls.len()).unwrap_or(0);
+    let built = with_memo_scope(scope, || match ctx.call_fn_val(build_fn, Val::UNDEFINED, call_args) {
         Err(e) => {
             *failed = Some(ctx.format_val(e));
             (rune::el(), None)
@@ -231,7 +232,14 @@ fn build_el(
                 (rune::el(), None)
             }
         },
-    })
+    });
+    if failed.is_some() {
+        top(|f| {
+            f.staged_scrolls.truncate(checkpoint);
+            f.drop_taken_scrolls();
+        });
+    }
+    built
 }
 
 /// Fixed-width 64-bit nonlinear mixer (identical on native and `wasm32`).
@@ -607,9 +615,7 @@ impl MemoKeyBuf {
     #[inline]
     pub(crate) fn into_string(self) -> String {
         match self {
-            Self::Inline { buf, len } => std::str::from_utf8(&buf[..len])
-                .expect("MemoKeyBuf only appends valid UTF-8")
-                .to_owned(),
+            Self::Inline { .. } => self.as_str().to_owned(),
             Self::Heap(owned) => owned,
         }
     }

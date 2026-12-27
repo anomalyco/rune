@@ -432,7 +432,8 @@ fn scroll_state_uses_siphash_reuses_pending_buffers_and_caps_scroll_to() {
     for i in 0..(super::SCROLL_TO_CAP + 16) {
         let key = format!("list-{i}");
         assert!(state.should_scroll_to(&key, i));
-        state.queue_scroll_to(key.clone(), key, format!("row-{i}"), i, false);
+        let id = state.alloc_scroll_to_id();
+        state.queue_scroll_to(id, key.clone(), key, format!("row-{i}"), i, false);
     }
     assert_eq!(state.last_scroll_to.len(), super::SCROLL_TO_CAP);
     assert_eq!(state.take_scroll_to().len(), super::SCROLL_TO_CAP + 16);
@@ -561,6 +562,19 @@ export const inlineMemoRoot = view => (
         }))}
     </col>
 );
+export const inlineEachRoot = () => (
+    <col key="vp" w={100} h={100} scrollY={true} onScroll={e => { y = e.y; }}>
+        {ui.each(["a"], x => x, () => 1, () => ui.virtualList({
+            key: "list",
+            scrollY: false,
+            w: 100,
+            count: 100,
+            estimatedRowHeight: 20,
+            scrollToIndex: 50,
+            renderRow() { return ui.box({ w: 100, h: 20 }); },
+        }))}
+    </col>
+);
 export const sameKeyWrapper = view => (
     <col key="root">
         {view.Memo("same-key-memo", 1, () => (
@@ -583,6 +597,7 @@ export const offset = () => y;
         "fragMemoRoot",
         "rowListRoot",
         "inlineMemoRoot",
+        "inlineEachRoot",
         "sameKeyWrapper",
     ] {
         let script = Script::new("scroll_to_root", Sources::new().with("init.tsx", src));
@@ -722,7 +737,7 @@ export const state = () => offsets;
     let s2 = rt.state.query("state", []).expect("state");
     assert!((s2.get("a").as_f64().unwrap() - 0.0).abs() < 1e-2, "s2={s2:?}");
 
-    // Clearing targetA to null then setting back to 50 scrolls list A again.
+    // Clearing targetA to null then setting back to the SAME index (80 -> null -> 80) scrolls again.
     rt.update(|s, _| {
         s.call("setTargetA", [Data::Nil]).expect("clear");
     });
@@ -730,11 +745,209 @@ export const state = () => offsets;
         rt.frame(0.016);
     }
     rt.update(|s, _| {
-        s.call("setTargetA", [Data::from(50)]).expect("re-set");
+        s.call("setTargetA", [Data::from(80)]).expect("re-set 80");
     });
     for _ in 0..10 {
         rt.frame(0.016);
     }
     let s3 = rt.state.query("state", []).expect("state");
-    assert!((s3.get("a").as_f64().unwrap() - 920.0).abs() < 1e-2, "s3={s3:?}");
+    assert!((s3.get("a").as_f64().unwrap() - 1520.0).abs() < 1e-2, "s3={s3:?}");
+
+    // Clearing a newly queued scrollToIndex before Script::poll runs cancels the pending scroll.
+    let list_a_key = format!("{}render:each:0:a", rt.state.memo_prefix());
+    rt.update(|_, tx| {
+        tx.scroll_to_y(list_a_key, 0.0);
+    });
+    for _ in 0..6 {
+        rt.frame(0.016);
+    }
+    rt.poll = None;
+    rt.update(|s, _| {
+        s.call("setTargetA", [Data::from(50)]).expect("queue 50");
+    });
+    rt.frame(0.016);
+    rt.update(|s, _| {
+        s.call("setTargetA", [Data::Nil]).expect("clear before poll");
+    });
+    rt.frame(0.016);
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    for _ in 0..10 {
+        rt.frame(0.016);
+    }
+    let s4 = rt.state.query("state", []).expect("state");
+    assert!((s4.get("a").as_f64().unwrap() - 0.0).abs() < 1e-2, "s4={s4:?}");
+}
+
+/// Failed or discarded renders must not commit `scrollToIndex` queues or clears.
+#[test]
+fn scroll_to_index_ignores_failed_and_discarded_renders() {
+    let src = r#"
+import * as ui from "@rune/ui";
+let y = 0;
+let mode = "throw";
+let ver = 1;
+const mkList = (idx) => ui.virtualList({
+    key: "list",
+    w: 100,
+    h: 100,
+    count: 100,
+    estimatedRowHeight: 20,
+    scrollToIndex: idx,
+    onScroll(e) { y = e.y; },
+    renderRow() { return ui.box({ w: 100, h: 20 }); },
+});
+export const render = view => {
+    if (mode === "throw") {
+        mkList(50);
+        throw new Error("boom");
+    }
+    if (mode === "discard") {
+        mkList(50);
+        return null;
+    }
+    if (mode === "discard-wrapped") {
+        const _unused = <col>{mkList(50)}</col>;
+        return <box w={100} h={100} />;
+    }
+    if (mode === "memo-throw") {
+        try {
+            view.Memo("m", ver, () => {
+                mkList(50);
+                throw new Error("memo boom");
+            });
+        } catch (_e) {}
+        return <box w={100} h={100} />;
+    }
+    if (mode === "memo-ok") {
+        return view.Memo("m", ver, () => mkList(50));
+    }
+    if (mode === "discard-clear") {
+        mkList(null);
+        return mkList(50);
+    }
+    return mkList(50);
+};
+export const setMode = m => { mode = m; ver += 1; };
+export const offset = () => y;
+"#;
+    for (bad, good) in [
+        ("throw", "ok"),
+        ("discard", "ok"),
+        ("discard-wrapped", "ok"),
+        ("memo-throw", "memo-ok"),
+    ] {
+        let script = Script::new("scroll_to_stage", Sources::new().with("init.tsx", src));
+        assert!(script.error().is_none(), "{bad}: {:?}", script.error());
+        script.call("setMode", [Data::from(bad)]).expect("set bad");
+        let mut rt = Runtime::new(
+            script,
+            |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+            (100.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.poll = Some(|s, now, tx| s.poll(now, tx));
+        for _ in 0..6 {
+            rt.frame(0.016);
+        }
+        rt.update(|s, _| {
+            s.call("setMode", [Data::from(good)]).expect("set good");
+        });
+        for _ in 0..10 {
+            rt.frame(0.016);
+        }
+        let y = rt.state.query("offset", []).expect("offset").as_f64().expect("f64");
+        assert!((y - 920.0).abs() < 1e-2, "{bad} -> {good}: expected y ~= 920, got {y}");
+    }
+
+    // A discarded clear (`mkList(null)`) must not forget the previously committed index 50.
+    let script = Script::new("scroll_to_discard_clear", Sources::new().with("init.tsx", src));
+    script.call("setMode", [Data::from("ok")]).expect("set ok");
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    for _ in 0..10 {
+        rt.frame(0.016);
+    }
+    let root_key = format!("{}render", rt.state.memo_prefix());
+    rt.update(|_, tx| tx.scroll_to_y(root_key, 0.0));
+    for _ in 0..6 {
+        rt.frame(0.016);
+    }
+    rt.update(|s, _| {
+        s.call("setMode", [Data::from("discard-clear")]).expect("discard-clear");
+    });
+    for _ in 0..10 {
+        rt.frame(0.016);
+    }
+    let y = rt.state.query("offset", []).expect("offset").as_f64().expect("f64");
+    assert!((y - 0.0).abs() < 1e-2, "discarded clear must not re-scroll, got {y}");
+}
+
+/// Nested lists sharing `key: "list"` across outer `renderRow` calls or `ui.each` items wrapping a
+/// same-named `view.Memo` keep independent `scrollToIndex` tracking scopes.
+#[test]
+fn scroll_to_index_isolates_nested_rows_and_nested_memos() {
+    let src = r#"
+import * as ui from "@rune/ui";
+const rowY = { r0: 0, r1: 0 };
+const memoY = { a: 0, b: 0 };
+export const rows = () => ui.virtualList({
+    key: "outer",
+    w: 100,
+    h: 200,
+    count: 2,
+    estimatedRowHeight: 100,
+    renderRow(i) {
+        return ui.virtualList({
+            key: "list",
+            w: 100,
+            h: 100,
+            count: 100,
+            estimatedRowHeight: 20,
+            scrollToIndex: i === 0 ? 50 : 80,
+            onScroll(e) { rowY["r" + i] = e.y; },
+            renderRow() { return ui.box({ w: 100, h: 20 }); },
+        });
+    },
+});
+export const memos = view => (
+    <col key="root" w={100} h={200}>
+        {ui.each(["a", "b"], x => x, () => 1, (id) =>
+            view.Memo("inner", id, () => ui.virtualList({
+                key: "list",
+                w: 100,
+                h: 100,
+                count: 100,
+                estimatedRowHeight: 20,
+                scrollToIndex: id === "a" ? 50 : 80,
+                onScroll(e) { memoY[id] = e.y; },
+                renderRow() { return ui.box({ w: 100, h: 20 }); },
+            }))
+        )}
+    </col>
+);
+export const state = () => ({ rowY, memoY });
+"#;
+    for (surface, field, k0, k1) in [("rows", "rowY", "r0", "r1"), ("memos", "memoY", "a", "b")] {
+        let script = Script::new("scroll_to_nested_scope", Sources::new().with("init.tsx", src));
+        assert!(script.error().is_none(), "{surface}: {:?}", script.error());
+        let mut rt = Runtime::new(
+            (script, surface),
+            |s: &(Script, &'static str), cx: &mut Cx<_>| s.0.surface(cx, s.1),
+            (100.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.poll = Some(|s, now, tx| s.0.poll(now, tx));
+        for _ in 0..10 {
+            rt.frame(0.016);
+        }
+        let st = rt.state.0.query("state", []).expect("state");
+        let grp = st.get(field);
+        assert!((grp.get(k0).as_f64().unwrap() - 920.0).abs() < 1e-2, "{surface}: {st:?}");
+        assert!((grp.get(k1).as_f64().unwrap() - 1520.0).abs() < 1e-2, "{surface}: {st:?}");
+    }
 }

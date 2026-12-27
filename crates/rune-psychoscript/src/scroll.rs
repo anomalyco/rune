@@ -239,14 +239,25 @@ impl ScrollState {
         self.last_scroll_to.get(track_key).copied() != Some(idx)
     }
 
+    pub(crate) fn has_scroll_to(&self, track_key: &str) -> bool {
+        self.last_scroll_to.contains_key(track_key)
+            || self.pending_scroll_to.iter().any(|p| p.track_key == track_key)
+    }
+
+    pub(crate) fn alloc_scroll_to_id(&mut self) -> u64 {
+        self.scroll_to_seq = self.scroll_to_seq.wrapping_add(1);
+        self.scroll_to_seq
+    }
+
     pub(crate) fn queue_scroll_to(
         &mut self,
+        id: u64,
         track_key: String,
         list_key: String,
         row_key: String,
         idx: usize,
         inline: bool,
-    ) -> u64 {
+    ) {
         // A list scrolled again updates its index in place; only a new list clones its track key.
         if let Some(last) = self.last_scroll_to.get_mut(track_key.as_str()) {
             *last = idx;
@@ -258,8 +269,6 @@ impl ScrollState {
             }
             self.last_scroll_to.insert(track_key.clone(), idx);
         }
-        self.scroll_to_seq = self.scroll_to_seq.wrapping_add(1);
-        let id = self.scroll_to_seq;
         self.pending_scroll_to.retain(|p| p.track_key != track_key);
         self.pending_scroll_to.push(PendingScrollTo {
             id,
@@ -268,7 +277,6 @@ impl ScrollState {
             row_key,
             inline,
         });
-        id
     }
 
     pub(crate) fn rekey_scroll_to(&mut self, id: u64, new_key: &str) {

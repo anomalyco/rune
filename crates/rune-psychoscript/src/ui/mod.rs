@@ -143,12 +143,52 @@ pub(crate) struct Arena {
     scroll_targets: Vec<(usize, u64)>,
 }
 
+/// A `virtualList` `scrollToIndex` mutation staged on a [`Frame`] until the render succeeds and
+/// the owning node is placed in the returned element tree.
+pub(crate) enum StagedScrollKind {
+    Queue {
+        id: u64,
+        track_key: String,
+        list_key: String,
+        row_key: String,
+        idx: usize,
+        inline: bool,
+    },
+    Clear {
+        track_key: String,
+    },
+}
+
+pub(crate) struct StagedScrollOp {
+    slot: usize,
+    kind: StagedScrollKind,
+}
+
+/// Moves any staged scroll ops whose owning arena slot was just taken into `parent_slot`.
+#[inline]
+pub(crate) fn reparent_taken_scrolls(
+    arena: &Arena,
+    staged: &mut [StagedScrollOp],
+    parent_slot: usize,
+) {
+    if staged.is_empty() {
+        return;
+    }
+    for op in staged {
+        if arena.is_taken(op.slot) {
+            op.slot = parent_slot;
+        }
+    }
+}
+
 pub(crate) struct Frame {
     pub(crate) arena: Arena,
     pub(crate) attach: &'static Attach,
     pub(crate) env: Rc<Env>,
-    /// Active enclosing memo key (`view.Memo` / `ui.each`) while its build closure runs.
+    /// Active enclosing memo key chain (`renderRow` / `view.Memo` / `ui.each`) joined by `\0`.
     pub(crate) memo_scope: Option<view::MemoKeyBuf>,
+    /// `scrollToIndex` ops staged during this render; committed only for placed nodes on success.
+    pub(crate) staged_scrolls: Vec<StagedScrollOp>,
 }
 
 rune_core::tls::thread_local! {
@@ -232,6 +272,7 @@ pub(crate) fn with_frame<R>(attach: &'static Attach, env: Rc<Env>, f: impl FnOnc
             attach,
             env,
             memo_scope: None,
+            staged_scrolls: Vec::new(),
         })
     });
     let _pop = Pop;
@@ -246,20 +287,42 @@ pub(crate) fn with_memo_scope<R>(scope: &str, f: impl FnOnce() -> R) -> R {
             top(|frame| frame.memo_scope = prev);
         }
     }
-    let mut next = view::MemoKeyBuf::new();
-    next.push_str(scope);
-    let prev = top(|frame| frame.memo_scope.replace(next)).flatten();
+    let prev = top(|frame| {
+        let mut next = view::MemoKeyBuf::new();
+        if let Some(parent) = frame.memo_scope.as_ref() {
+            next.push_str(parent.as_str());
+            next.push_str("\0");
+        }
+        next.push_str(scope);
+        frame.memo_scope.replace(next)
+    })
+    .flatten();
     let _restore = Restore(prev);
     f()
 }
 
 pub(crate) fn rekey_memo_el(el: El, scroll_target: Option<u64>, new_key: &str) -> El {
-    if let Some(id) = scroll_target
-        && let Some(script) = top(|f| f.env.script.upgrade()).flatten()
-    {
-        script.rekey_scroll_to(id, new_key);
+    if let Some(id) = scroll_target {
+        top(|f| f.rekey_staged_scroll(id, new_key));
     }
     el.key(new_key)
+}
+
+/// Drains staged `scrollToIndex` ops whose owning slot was placed into the returned frame root.
+pub(crate) fn take_placed_scrolls() -> Vec<StagedScrollKind> {
+    top(|frame| {
+        if frame.staged_scrolls.is_empty() {
+            return Vec::new();
+        }
+        let arena = &frame.arena;
+        frame
+            .staged_scrolls
+            .drain(..)
+            .filter(|op| arena.is_taken(op.slot))
+            .map(|op| op.kind)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 pub(crate) fn top<R>(f: impl FnOnce(&mut Frame) -> R) -> Option<R> {
@@ -267,16 +330,58 @@ pub(crate) fn top<R>(f: impl FnOnce(&mut Frame) -> R) -> Option<R> {
 }
 
 impl Frame {
+    pub(crate) fn put_with_scroll_op(
+        &mut self,
+        el: El,
+        op: Option<StagedScrollKind>,
+    ) -> Result<u64, String> {
+        let slot = self.arena.alloc(el)?;
+        if let Some(kind) = op {
+            if let StagedScrollKind::Queue { id, .. } = kind {
+                self.arena.scroll_targets.push((slot, id));
+            }
+            self.staged_scrolls.push(StagedScrollOp { slot, kind });
+        }
+        Ok(self.arena.handle(slot))
+    }
+
     pub(crate) fn put_with_scroll_target(
         &mut self,
         el: El,
         scroll_target: Option<u64>,
     ) -> Result<u64, String> {
-        let slot = self.arena.alloc(el)?;
+        let slot = match self.arena.alloc(el) {
+            Ok(slot) => slot,
+            Err(err) => {
+                self.drop_taken_scrolls();
+                return Err(err);
+            }
+        };
+        reparent_taken_scrolls(&self.arena, &mut self.staged_scrolls, slot);
         if let Some(id) = scroll_target {
             self.arena.scroll_targets.push((slot, id));
         }
         Ok(self.arena.handle(slot))
+    }
+
+    pub(crate) fn drop_taken_scrolls(&mut self) {
+        if self.staged_scrolls.is_empty() {
+            return;
+        }
+        let arena = &self.arena;
+        self.staged_scrolls.retain(|op| !arena.is_taken(op.slot));
+    }
+
+    fn rekey_staged_scroll(&mut self, id: u64, new_key: &str) {
+        for op in &mut self.staged_scrolls {
+            if let StagedScrollKind::Queue { id: op_id, list_key, .. } = &mut op.kind
+                && *op_id == id
+            {
+                list_key.clear();
+                list_key.push_str(new_key);
+                return;
+            }
+        }
     }
 
     pub(crate) fn take(&mut self, handle: u64) -> Result<El, String> {
@@ -292,6 +397,11 @@ impl Frame {
 }
 
 impl Arena {
+    #[inline]
+    pub(crate) fn is_taken(&self, slot: usize) -> bool {
+        self.slots.get(slot).is_some_and(Option::is_none)
+    }
+
     pub(crate) fn take_scroll_target(&mut self, slot: usize) -> Option<u64> {
         if self.scroll_targets.is_empty() {
             return None;

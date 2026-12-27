@@ -14,7 +14,9 @@ use crate::script::{Inner, LogLevel};
 use crate::ui::props;
 use crate::ui::rows::Spec;
 use crate::ui::view::{mix_salt, mix_version, prefixed_key};
-use crate::ui::{Callback, Event, attach, with_frame};
+use crate::ui::{
+    Callback, Event, StagedScrollKind, attach, take_placed_scrolls, with_frame, with_memo_scope,
+};
 use crate::vm::{Vm, export_fn_in_ctx};
 use crate::{ErrorKind, ScriptError};
 
@@ -147,25 +149,37 @@ impl Inner {
         self.scroll.borrow().should_scroll_to(track_key, idx)
     }
 
-    pub(crate) fn queue_scroll_to(
-        &self,
-        track_key: String,
-        list_key: String,
-        row_key: String,
-        idx: usize,
-        inline: bool,
-    ) -> u64 {
-        let id = self
-            .scroll
-            .borrow_mut()
-            .queue_scroll_to(track_key, list_key, row_key, idx, inline);
-        self.shared.mark();
-        self.shared.wake();
-        id
+    pub(crate) fn has_scroll_to(&self, track_key: &str) -> bool {
+        self.scroll.borrow().has_scroll_to(track_key)
     }
 
-    pub(crate) fn clear_scroll_to(&self, track_key: &str) {
-        self.scroll.borrow_mut().clear_scroll_to(track_key);
+    pub(crate) fn alloc_scroll_to_id(&self) -> u64 {
+        self.scroll.borrow_mut().alloc_scroll_to_id()
+    }
+
+    fn commit_scroll_ops(&self, ops: Vec<StagedScrollKind>) {
+        if ops.is_empty() {
+            return;
+        }
+        let mut queued = false;
+        {
+            let mut scroll = self.scroll.borrow_mut();
+            for op in ops {
+                match op {
+                    StagedScrollKind::Queue { id, track_key, list_key, row_key, idx, inline } => {
+                        scroll.queue_scroll_to(id, track_key, list_key, row_key, idx, inline);
+                        queued = true;
+                    }
+                    StagedScrollKind::Clear { track_key } => {
+                        scroll.clear_scroll_to(&track_key);
+                    }
+                }
+            }
+        }
+        if queued {
+            self.shared.mark();
+            self.shared.wake();
+        }
     }
 
     pub(crate) fn rekey_scroll_to(&self, id: u64, new_key: &str) {
@@ -267,7 +281,7 @@ impl Inner {
         };
         let env = self.env(vm, surface, dark, reduced_motion, event_tag);
         let built = with_frame(attach::<S>(), Rc::clone(&env), || {
-            self.timed(vm, |vm, session| -> Result<Option<(El, Option<u64>)>, ScriptError> {
+            let res = self.timed(vm, |vm, session| -> Result<Option<(El, Option<u64>)>, ScriptError> {
                 session
                     .with_ctx(|ctx| -> Result<Option<(El, Option<u64>)>, ScriptError> {
                         let view_val = ctx.get_val(view_handle);
@@ -283,7 +297,11 @@ impl Inner {
                         take_root_opt(ctx, out)
                     })
                     .map_err(ScriptError::from)?
-            })
+            });
+            if res.is_ok() {
+                self.commit_scroll_ops(take_placed_scrolls());
+            }
+            res
         });
         let memo_failed = env.memo_failed.get();
         if Rc::strong_count(&env) == 1
@@ -339,7 +357,7 @@ impl Inner {
     }
 
     /// Calls `renderRow(i)` with 0-based index `i`.
-    pub(crate) fn row<S: 'static>(&self, spec: &Spec, i: usize) -> (El, Option<u64>) {
+    pub(crate) fn row<S: 'static>(&self, spec: &Spec, i: usize, row_id: &str) -> (El, Option<u64>) {
         let Some(vm) = self.vm().filter(|vm| vm.id == spec.render.vm) else {
             return (rune::el(), None);
         };
@@ -352,8 +370,10 @@ impl Inner {
             spec.render.tag,
             true,
             |ctx, _| {
-                let func = ctx.get_fn(f_handle);
-                call_js_fn(ctx, func, &[Val::from(i)])
+                with_memo_scope(row_id, || {
+                    let func = ctx.get_fn(f_handle);
+                    call_js_fn(ctx, func, &[Val::from(i)])
+                })
             },
         )
         .map_or_else(
