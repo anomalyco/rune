@@ -302,8 +302,26 @@ impl TextSystem {
         max_width: Option<f32>,
         options: RichLayoutOptions,
     ) -> Rc<BrokenParagraph> {
+        self.layout_rich_styled_no_wrap(text, spans, span_styles, &[], style, scale, max_width, options)
+    }
+
+    /// [`layout_rich_styled`](Self::layout_rich_styled) with normalized `no_wrap_ranges` kept
+    /// whole across soft line breaks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn layout_rich_styled_no_wrap(
+        &mut self,
+        text: &str,
+        spans: &[Span],
+        span_styles: &[SpanStyle],
+        no_wrap_ranges: &[(u32, u32)],
+        style: TextStyle,
+        scale: f32,
+        max_width: Option<f32>,
+        options: RichLayoutOptions,
+    ) -> Rc<BrokenParagraph> {
         self.layout_input(
             &TextInput {
+                no_wrap_ranges,
                 span_styles,
                 mono_tab_columns: options.mono_tab_columns,
                 line_height_mode: options.line_height_mode,

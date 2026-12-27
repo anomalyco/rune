@@ -1,0 +1,1 @@
+- Text: added `MeasuredLayout::move_visually` (matching `text_input`'s per-platform word-move stops), `MeasuredLayout::is_rtl`, and `rune::text::layout_styled_no_wrap` to keep UTF-8 byte ranges whole across soft line breaks like `El::no_wrap_ranges` while keeping `RichLayoutOptions` `Copy` (#12770).

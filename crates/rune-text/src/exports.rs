@@ -334,6 +334,8 @@ pub use crate::layout::underline::underline_edges_with_end;
 pub use crate::measure::ContentWidthsBatch;
 pub use crate::measure::FamiliesGuard;
 pub use crate::measure::FontsGuard;
+pub use crate::measure::MeasuredGlyph;
+pub use crate::measure::MeasuredGlyphRun;
 pub use crate::measure::MeasuredLayout;
 pub use crate::measure::MeasuredLineMetrics;
 pub use crate::measure::MiddleFit;
@@ -354,6 +356,7 @@ pub use crate::measure::font_epoch;
 pub use crate::measure::ink;
 pub use crate::measure::layout;
 pub use crate::measure::layout_styled;
+pub use crate::measure::layout_styled_no_wrap;
 pub use crate::measure::layout_with;
 #[doc(hidden)]
 pub use crate::measure::lend;
@@ -443,6 +446,9 @@ pub use crate::raster::coretext_match;
 pub use crate::raster::coretext_match::FontSmoothing;
 #[doc(hidden)]
 pub use crate::raster::effects::GlyphEffect;
+pub use crate::raster::macos::mask::MaskPlacement;
+pub use crate::raster::macos::mask::SmoothingInk;
+pub use crate::raster::macos::mask::smoothed_glyph;
 pub use crate::raster::macos::smoothing::ApplePipeline;
 #[doc(hidden)]
 pub use crate::raster::subpixel;

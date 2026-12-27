@@ -1,0 +1,1 @@
+- Text: added `MeasuredLayout::glyph_runs` (with `MeasuredGlyphRun` and `MeasuredGlyph`) to inspect shaped glyphs, resolved fonts, and normalized variation coordinates, plus `rune::text::smoothed_glyph`, `SmoothingInk`, and `MaskPlacement` to rasterize macOS font-smoothing coverage masks matching Rune's own glyph atlas (#12771).

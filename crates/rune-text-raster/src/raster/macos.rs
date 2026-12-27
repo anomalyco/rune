@@ -1,5 +1,6 @@
 //! macOS glyph rasterization: CoreGraphics' smoothing pipeline, reproduced.
 
+pub mod mask;
 pub mod smoothing;
 
 #[cfg(test)]

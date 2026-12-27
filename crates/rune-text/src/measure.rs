@@ -36,7 +36,10 @@ mod middle;
 mod stream;
 mod widths;
 pub use ink::{TextInk, ink};
-pub use layout::{MeasuredLayout, layout, layout_styled, layout_with};
+pub use layout::{
+    MeasuredGlyph, MeasuredGlyphRun, MeasuredLayout, layout, layout_styled,
+    layout_styled_no_wrap, layout_with,
+};
 pub use middle::{MiddleFit, MiddleTruncate, MiddleTruncateOptions, fit_middle, fit_middle_with};
 pub use stream::{measure_line_heights_with, stream_line_metrics_with};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

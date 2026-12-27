@@ -354,7 +354,6 @@ impl Smoothing {
     }
 
     /// The glyph's coverage and placement (`top` is rows above the baseline).
-    #[cfg(any(test, feature = "test-hooks"))]
     pub fn mask(&mut self, job: &Job<'_>) -> Option<(Vec<u8>, Placement)> {
         let out = self.rasterize_into_scratch(job).map(|at| (self.scratch.mask_buf.clone(), at));
         self.scratch.finish_call();
@@ -531,12 +530,7 @@ pub fn srgb_to_linear(v: f64) -> f64 {
     if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
 }
 
-/// The bucket (q × 4) of a linear-sRGB colour: Rec. 709 luminance rounded to quarters, half
-/// away from zero. Alpha and the background play no part.
-pub fn luminance_bucket([r, g, b]: [f64; 3]) -> u8 {
-    let y = b.mul_add(0.0722, r.mul_add(0.2126, g * 0.7152));
-    (y * 4.0).round().clamp(0.0, 4.0) as u8
-}
+pub use rune_text_types::raster::luminance_bucket;
 
 pub fn color_bucket(c: Color) -> u8 {
     luminance_bucket([c.r, c.g, c.b].map(f64::from))
