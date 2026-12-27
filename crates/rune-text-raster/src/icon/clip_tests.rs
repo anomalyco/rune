@@ -329,3 +329,30 @@ fn non_rendering_inherited_and_clipped_icon_layers_match_expected() {
     assert_eq!(px_at(&cov, 24, 1, 13), 0);
     assert_eq!(px_at(&cov, 24, 11, 18), 0);
 }
+
+#[test]
+fn clip_path_dag_hits_total_work_budget() {
+    // 8-level DAG with fanout 16 would evaluate 16^7 = 268M masks without MAX_CLIP_OPS.
+    let mut svg = String::from("<defs>");
+    for level in 0..7 {
+        write!(svg, r#"<clipPath id="c{level}">"#).unwrap();
+        for _ in 0..16 {
+            write!(
+                svg,
+                r#"<rect x="0" y="0" width="16" height="16" clip-path="url(#c{})"/>"#,
+                level + 1
+            )
+            .unwrap();
+        }
+        svg.push_str("</clipPath>");
+    }
+    svg.push_str(r#"<clipPath id="c7"><rect x="0" y="0" width="16" height="16"/></clipPath></defs>"#);
+
+    let defs = ClipDefs::parse(&svg);
+    let mut paint_buf = Vec::new();
+    let mut scratch = ClipScratch::default();
+    let target = ClipTarget { ctm: Transform::IDENTITY, origin: Point::ZERO, px: 16 };
+    let res = defs.resolve_shape_mask_with("c0", target, &mut paint_buf, &mut scratch, || None);
+    assert!(matches!(res, ResolvedClip::Empty));
+    assert_eq!(scratch.ops, super::MAX_CLIP_OPS);
+}
