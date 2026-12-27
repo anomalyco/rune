@@ -589,6 +589,10 @@ impl Atlas {
     }
 
     #[doc(hidden)] pub fn put(&mut self, w: u32, h: u32, src: &[u8], left: i32, top: i32) -> Option<AtlasGlyph> {
+        let need = (w as usize).checked_mul(h as usize)?;
+        if src.len() < need {
+            return None;
+        }
         let (page, ax, ay) = self.alloc(w, h)?;
         let gpu = self.backing == AtlasBacking::Gpu;
         let (data, dirty, dirty_rect, sparse) = if page == 0 {
@@ -635,7 +639,11 @@ impl Atlas {
     /// Allocates a `(px + 2) × (px + 2)` icon slot with a 1-texel transparent apron around `cov`
     /// (`px × px`), returning its placement and page eviction generation for later in-place reuse.
     #[doc(hidden)] pub fn put_bordered(&mut self, px: u32, cov: &[u8]) -> Option<(AtlasGlyph, u64)> {
-        let side = px + 2;
+        let side = px.checked_add(2)?;
+        let need = (px as usize).checked_mul(px as usize)?;
+        if cov.len() < need {
+            return None;
+        }
         let (page, ax, ay) = self.alloc(side, side)?;
         let epoch = self.page_gen(page as u16);
         let slot = AtlasGlyph::new(page, ax, ay, side, side, 0, 0, false);
@@ -658,7 +666,13 @@ impl Atlas {
     /// Rewrites an existing `(px + 2) × (px + 2)` bordered icon slot in place if its page has not
     /// been evicted since allocation. Marks only the slot's row band dirty on the glyph atlas.
     #[doc(hidden)] pub fn write_bordered(&mut self, slot: AtlasGlyph, page_gen: u64, px: u32, cov: &[u8]) -> bool {
-        if u32::from(slot.w) != px + 2 || u32::from(slot.h) != px + 2 || self.page_gen(u16::from(slot.page)) != page_gen
+        let (Some(side), Some(need)) = (px.checked_add(2), (px as usize).checked_mul(px as usize)) else {
+            return false;
+        };
+        if cov.len() < need
+            || u32::from(slot.w) != side
+            || u32::from(slot.h) != side
+            || self.page_gen(u16::from(slot.page)) != page_gen
         {
             return false;
         }
@@ -724,8 +738,12 @@ impl InPlaceAtlas<'_> {
         self.0.upload_gen
     }
     #[doc(hidden)] pub fn write_bordered(&mut self, slot: AtlasGlyph, page_gen: u64, px: u32, cov: &[u8]) -> bool {
-        if u32::from(slot.w) != px + 2
-            || u32::from(slot.h) != px + 2
+        let (Some(side), Some(need)) = (px.checked_add(2), (px as usize).checked_mul(px as usize)) else {
+            return false;
+        };
+        if cov.len() < need
+            || u32::from(slot.w) != side
+            || u32::from(slot.h) != side
             || self.0.page_gen(u16::from(slot.page)) != page_gen
         {
             return false;

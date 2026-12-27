@@ -185,3 +185,55 @@ fn forget_outline_masks_records_and_refill_gpu_masks_reclaim_shelf_packed_texels
     assert_ne!(atlas.page_gen(0), gen0_c);
     assert_ne!(atlas.page_gen(1), gen1_c);
 }
+
+#[test]
+fn atlas_rejects_overflowing_dimensions_and_short_buffers() {
+    let mut atlas = Atlas::new();
+    for (w, h) in [
+        (0, 1),
+        (1, 0),
+        (u32::MAX, 1),
+        (u32::MAX - 1, 1),
+        (1, u32::MAX),
+        (1, u32::MAX - 1),
+        (u32::MAX, u32::MAX),
+        (ATLAS_SIZE - 1, 1),
+        (1, ATLAS_SIZE - 1),
+    ] {
+        assert_eq!(atlas.place(w, h), None, "place({w}, {h}) must fail");
+        assert_eq!(atlas.shelf_mut(0).alloc(w, h), None, "shelf alloc({w}, {h}) must fail");
+    }
+    // Shelf gutter invariant remains intact for the next valid insertion.
+    let ok = atlas.put(1, 1, &[0xff], 0, 0).expect("valid put after rejected overflows");
+    assert_eq!((ok.x, ok.y), (1, 1));
+
+    // Short source slice is rejected without consuming a slot.
+    assert!(atlas.put(4, 4, &[0xff; 15], 0, 0).is_none());
+    assert!(atlas.put(u32::MAX, u32::MAX, &[], 0, 0).is_none());
+
+    // Bordered icon helpers reject overflowing `px` and short coverage buffers.
+    assert!(atlas.put_bordered(u32::MAX, &[]).is_none());
+    assert!(atlas.put_bordered(u32::MAX - 1, &[]).is_none());
+    assert!(atlas.put_bordered(4, &[0u8; 15]).is_none());
+
+    let (slot, epoch) = atlas.put_bordered(2, &[0xaa; 4]).expect("valid bordered slot");
+    assert!(!atlas.write_bordered(slot, epoch, u32::MAX, &[]));
+    assert!(!atlas.write_bordered(slot, epoch, u32::MAX - 1, &[]));
+    assert!(!atlas.write_bordered(slot, epoch, 2, &[0xbb; 3]));
+    assert!(atlas.write_bordered(slot, epoch, 2, &[0xbb; 4]));
+
+    {
+        let mut ip = atlas.in_place();
+        assert!(!ip.write_bordered(slot, epoch, u32::MAX, &[]));
+        assert!(!ip.write_bordered(slot, epoch, 2, &[0xcc; 3]));
+        assert!(ip.write_bordered(slot, epoch, 2, &[0xcc; 4]));
+    }
+
+    // Direct inner write ignores overflowing sizes, short slices, and invalid coordinates.
+    atlas.write_bordered_pixels_inner(slot, u32::MAX, &[]);
+    atlas.write_bordered_pixels_inner(slot, 2, &[0; 1]);
+    let zero_slot = AtlasGlyph::new(0, 0, 1, 4, 4, 0, 0, false);
+    atlas.write_bordered_pixels_inner(zero_slot, 2, &[0; 4]);
+    let bad_page = AtlasGlyph::new(99, 1, 1, 4, 4, 0, 0, false);
+    atlas.write_bordered_pixels_inner(bad_page, 2, &[0; 4]);
+}
