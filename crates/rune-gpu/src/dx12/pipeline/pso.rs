@@ -98,13 +98,14 @@ impl Dx12RenderPipeline {
         device: &ID3D12Device,
         desc: &Dx12RenderPipelineDescriptor<'_>,
     ) -> Result<Self, Dx12Error> {
-        Self::new_with_cache(device, desc, None)
+        Self::new_with_cache(device, desc, None, &crate::Dx12Compiler::Auto)
     }
 
     pub(crate) fn new_with_cache(
         device: &ID3D12Device,
         desc: &Dx12RenderPipelineDescriptor<'_>,
         cache: Option<&Dx12PipelineCache>,
+        shader_compiler: &crate::Dx12Compiler,
     ) -> Result<Self, Dx12Error> {
         let ref_desc = Dx12RenderPipelineRef {
             label: desc.label,
@@ -125,13 +126,14 @@ impl Dx12RenderPipeline {
                 constants: f.constants,
             }),
         };
-        Self::new_with_cache_ref(device, &ref_desc, cache)
+        Self::new_with_cache_ref(device, &ref_desc, cache, shader_compiler)
     }
 
     pub(crate) fn new_with_cache_ref(
         device: &ID3D12Device,
         desc: &Dx12RenderPipelineRef<'_>,
         cache: Option<&Dx12PipelineCache>,
+        shader_compiler: &crate::Dx12Compiler,
     ) -> Result<Self, Dx12Error> {
         let vs_pre = desc.vertex.module.try_resolve_precompiled(
             desc.vertex.entry_point,
@@ -159,6 +161,7 @@ impl Dx12RenderPipeline {
                 desc.vertex.constants,
                 vs_pre.filter(|_| both_precompiled),
                 None,
+                shader_compiler,
             )
             .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?;
         let paired_vertex =
@@ -173,6 +176,7 @@ impl Dx12RenderPipeline {
                         frag.constants,
                         fs_pre.filter(|_| both_precompiled),
                         paired_vertex,
+                        shader_compiler,
                     )
                     .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?,
             ),
@@ -465,13 +469,14 @@ impl Dx12ComputePipeline {
         device: &ID3D12Device,
         desc: &Dx12ComputePipelineDescriptor<'_>,
     ) -> Result<Self, Dx12Error> {
-        Self::new_with_cache(device, desc, None)
+        Self::new_with_cache(device, desc, None, &crate::Dx12Compiler::Auto)
     }
 
     pub(crate) fn new_with_cache(
         device: &ID3D12Device,
         desc: &Dx12ComputePipelineDescriptor<'_>,
         cache: Option<&Dx12PipelineCache>,
+        shader_compiler: &crate::Dx12Compiler,
     ) -> Result<Self, Dx12Error> {
         let ref_desc = Dx12ComputePipelineRef {
             label: desc.label,
@@ -480,13 +485,14 @@ impl Dx12ComputePipeline {
             entry_point: desc.entry_point,
             constants: desc.constants,
         };
-        Self::new_with_cache_ref(device, &ref_desc, cache)
+        Self::new_with_cache_ref(device, &ref_desc, cache, shader_compiler)
     }
 
     pub(crate) fn new_with_cache_ref(
         device: &ID3D12Device,
         desc: &Dx12ComputePipelineRef<'_>,
         cache: Option<&Dx12PipelineCache>,
+        shader_compiler: &crate::Dx12Compiler,
     ) -> Result<Self, Dx12Error> {
         let cs_bytes = desc
             .module
@@ -495,6 +501,7 @@ impl Dx12ComputePipeline {
                 ShaderStageKind::Compute,
                 &desc.layout.bindings,
                 desc.constants,
+                shader_compiler,
             )
             .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?;
         let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {

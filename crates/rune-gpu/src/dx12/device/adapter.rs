@@ -115,29 +115,36 @@ pub struct Dx12Instance {
     pub(crate) factory: IDXGIFactory4,
     pub(crate) allow_tearing: bool,
     pub(crate) waitable_mode: types::Dx12UseFrameLatencyWaitableObject,
+    pub(crate) shader_compiler: types::Dx12Compiler,
 }
 
 impl Dx12Instance {
     /// Creates a DX12 instance using System32 `d3d12.dll` and `dxgi.dll` (zero compiler DLLs)
     /// with the default `Wait` frame-latency waitable-object policy.
     pub fn new(flags: types::InstanceFlags) -> Result<Self, Dx12Error> {
-        Self::new_inner(flags, types::Dx12UseFrameLatencyWaitableObject::Wait)
+        Self::new_inner(
+            flags,
+            types::Dx12UseFrameLatencyWaitableObject::Wait,
+            types::Dx12Compiler::Auto,
+        )
     }
 
     /// Creates a DX12 instance honoring `options` (applying environment overrides to instance
-    /// flags and the frame-latency waitable-object policy).
+    /// flags, shader compiler selection, and the frame-latency waitable-object policy).
     pub fn new_with_options(
         flags: types::InstanceFlags,
         options: &types::Dx12BackendOptions,
     ) -> Result<Self, Dx12Error> {
         let flags = flags.with_env();
         let waitable_mode = options.latency_waitable_object.clone().with_env();
-        Self::new_inner(flags, waitable_mode)
+        let shader_compiler = options.shader_compiler.clone().with_env();
+        Self::new_inner(flags, waitable_mode, shader_compiler)
     }
 
     fn new_inner(
         flags: types::InstanceFlags,
         waitable_mode: types::Dx12UseFrameLatencyWaitableObject,
+        shader_compiler: types::Dx12Compiler,
     ) -> Result<Self, Dx12Error> {
         let lib = D3d12Lib::load()?;
         let validation = flags.intersects(
@@ -153,6 +160,7 @@ impl Dx12Instance {
             factory,
             allow_tearing,
             waitable_mode,
+            shader_compiler,
         })
     }
 
@@ -327,6 +335,7 @@ impl Dx12Instance {
             info,
             is_software,
             lib: Arc::clone(&self.lib),
+            shader_compiler: self.shader_compiler.clone(),
             precreated: Arc::new(Mutex::new(precreated)),
         }
     }
@@ -341,6 +350,7 @@ pub struct Dx12Adapter {
     pub(crate) info: types::AdapterInfo,
     pub(crate) is_software: bool,
     pub(crate) lib: Arc<D3d12Lib>,
+    pub(crate) shader_compiler: types::Dx12Compiler,
     pub(crate) precreated: Arc<Mutex<Option<PrecreatedDevice>>>,
 }
 
@@ -531,6 +541,7 @@ impl Dx12Adapter {
             features,
             limits,
             lib: Arc::clone(&self.lib),
+            shader_compiler: self.shader_compiler.clone(),
             heaps,
             allocator,
             sync: Arc::clone(&sync),

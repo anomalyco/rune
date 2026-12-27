@@ -49,6 +49,7 @@ pub struct Dx12Device {
     pub(crate) features: types::Features,
     pub(crate) limits: types::Limits,
     pub(crate) lib: Arc<D3d12Lib>,
+    pub(crate) shader_compiler: types::Dx12Compiler,
     pub(crate) heaps: Arc<DescriptorHeaps>,
     pub(crate) allocator: Arc<Dx12MemoryAllocator>,
     pub(crate) sync: Arc<Dx12SyncState>,
@@ -352,7 +353,7 @@ impl Dx12Device {
         cache: Option<&Dx12PipelineCache>,
     ) -> Result<Dx12RenderPipeline, Dx12Error> {
         self.check_pipeline_cache_device(cache)?;
-        Dx12RenderPipeline::new_with_cache(&self.raw, desc, cache)
+        Dx12RenderPipeline::new_with_cache(&self.raw, desc, cache, &self.shader_compiler)
     }
 
     pub(crate) fn create_render_pipeline_cached_ref(
@@ -361,7 +362,7 @@ impl Dx12Device {
         cache: Option<&Dx12PipelineCache>,
     ) -> Result<Dx12RenderPipeline, Dx12Error> {
         self.check_pipeline_cache_device(cache)?;
-        Dx12RenderPipeline::new_with_cache_ref(&self.raw, desc, cache)
+        Dx12RenderPipeline::new_with_cache_ref(&self.raw, desc, cache, &self.shader_compiler)
     }
 
     pub fn create_compute_pipeline(
@@ -377,7 +378,7 @@ impl Dx12Device {
         cache: Option<&Dx12PipelineCache>,
     ) -> Result<Dx12ComputePipeline, Dx12Error> {
         self.check_pipeline_cache_device(cache)?;
-        Dx12ComputePipeline::new_with_cache(&self.raw, desc, cache)
+        Dx12ComputePipeline::new_with_cache(&self.raw, desc, cache, &self.shader_compiler)
     }
 
     pub(crate) fn create_compute_pipeline_cached_ref(
@@ -386,7 +387,7 @@ impl Dx12Device {
         cache: Option<&Dx12PipelineCache>,
     ) -> Result<Dx12ComputePipeline, Dx12Error> {
         self.check_pipeline_cache_device(cache)?;
-        Dx12ComputePipeline::new_with_cache_ref(&self.raw, desc, cache)
+        Dx12ComputePipeline::new_with_cache_ref(&self.raw, desc, cache, &self.shader_compiler)
     }
 
     pub fn create_command_encoder(
