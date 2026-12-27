@@ -1,0 +1,1 @@
+- Expose labelled non-root scroll views and container groups on iOS as nested `UIAccessibilityContainerTypeSemanticGroup` containers (`IosGroup`) over their emitted child elements, keeping empty labelled containers as leaves and leaving unlabelled containers flattened (#11979).
