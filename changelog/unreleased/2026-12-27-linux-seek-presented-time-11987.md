@@ -1,0 +1,1 @@
+- **Linux video playback (`rune-media-av`):** Recover the unclipped frame start timestamp (`(pts + duration) - frame_duration`, clamped to `>= 0`) for constant-frame-rate buffers clipped to the target of a GStreamer accurate seek, so `Player::presented_time` reports the frame's own timestamp instead of the seek target (#11987).
