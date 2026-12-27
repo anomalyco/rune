@@ -9,5 +9,6 @@
 
 #[allow(unused_imports)]
 #[doc(hidden)] pub use crate::window::taskbar_types::{
-    DISC, OverlayBadgeKind, overlay_payload, rasterize_badge_bgra,
+    BADGE_GLYPH_SUPERSAMPLE, DISC, OverlayBadgeKind, center_glyph_coverage, overlay_payload,
+    rasterize_badge_bgra, rasterize_badge_bgra_styled, rasterize_overlay_icon_bgra,
 };

@@ -397,5 +397,5 @@ fn decode_image(bytes: &[u8]) -> Option<rune_objc::Retained<rune_objc::app_kit::
 #[doc(hidden)] pub mod mac;
 #[cfg(target_os = "macos")]
 use mac::apply;
-#[cfg(any(feature = "png", test, feature = "test-hooks"))]
+#[cfg(any(feature = "png", target_os = "windows", test, feature = "test-hooks"))]
 #[doc(hidden)] pub mod resize;

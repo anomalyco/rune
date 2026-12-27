@@ -1,0 +1,1 @@
+- **Windows taskbar badge digit centering (`rune::taskbar`)**: `Taskbar::badge` now renders Segoe UI digits at 2× into an oversized scratch DIB, centers their actual ink bounding box, and box-downsamples into the `SM_CXSMICON` slot so numbers no longer drift left at 100% scale or sit low at higher DPI scales. (#12930)
