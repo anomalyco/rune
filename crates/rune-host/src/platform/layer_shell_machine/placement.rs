@@ -94,16 +94,26 @@ fn non_zero_dim(value: f32) -> u32 {
     allow(dead_code)
 )]
 #[inline]
-fn place_unbounded_axis(p: f32, d: f32, dim: f32, policy: crate::PointerEdgePolicy) -> f32 {
+fn place_unbounded_axis(
+    p: f32,
+    d: f32,
+    dim: f32,
+    start_inset: f32,
+    end_inset: f32,
+    policy: crate::PointerEdgePolicy,
+) -> f32 {
+    let s = start_inset.max(0.0).min(dim);
+    let e = end_inset.max(0.0).min(dim - s);
+    let lo = -s;
     let primary = p + d;
     match policy {
-        crate::PointerEdgePolicy::Clamp => primary.max(0.0),
+        crate::PointerEdgePolicy::Clamp => primary.max(lo),
         crate::PointerEdgePolicy::Flip => {
-            if primary >= 0.0 {
+            if primary + s >= 0.0 {
                 primary
             } else {
-                let flipped = p - d - dim;
-                if flipped >= 0.0 { flipped } else { primary.max(0.0) }
+                let flipped = p - d - dim + e - s;
+                if flipped + s >= 0.0 { flipped } else { primary.max(lo) }
             }
         }
         crate::PointerEdgePolicy::AllowOverflow => primary,
@@ -140,6 +150,22 @@ fn place_unbounded_axis(p: f32, d: f32, dim: f32, policy: crate::PointerEdgePoli
     pointer_anchor: Option<(f32, f32)>,
     policy: crate::PointerEdgePolicy,
 ) -> LayerGeometry {
+    compute_with_policy_and_insets(at, placement, layer, output_area, pointer_anchor, policy, [0.0; 4])
+}
+
+#[cfg_attr(
+    not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+#[doc(hidden)] pub fn compute_with_policy_and_insets(
+    at: Placement,
+    placement: Option<OverlayPlacement>,
+    layer: WaylandLayerConfig,
+    output_area: Option<(f32, f32)>,
+    pointer_anchor: Option<(f32, f32)>,
+    policy: crate::PointerEdgePolicy,
+    insets: [f32; 4],
+) -> LayerGeometry {
     let exclusive_zone = layer.exclusive_zone.resolve(placement);
     match placement {
         Some(OverlayPlacement::FullScreen) => LayerGeometry {
@@ -167,13 +193,14 @@ fn place_unbounded_axis(p: f32, d: f32, dim: f32, policy: crate::PointerEdgePoli
             match pointer_anchor {
                 Some((px, py)) if px.is_finite() && py.is_finite() => {
                     let (lx, ly) = match output_area {
-                        Some(area) => crate::overlay::options::place_at_pointer((w, h), offset, Some((px, py)), area, policy),
+                        Some(area) => crate::overlay::options::place_at_pointer_with_insets((w, h), offset, Some((px, py)), area, policy, insets),
                         None => {
                             let dx = if offset.0.is_finite() { offset.0 } else { 0.0 };
                             let dy = if offset.1.is_finite() { offset.1 } else { 0.0 };
+                            let [top, right, bottom, left] = crate::overlay::options::sanitize_pointer_insets(insets);
                             (
-                                place_unbounded_axis(px, dx, w, policy),
-                                place_unbounded_axis(py, dy, h, policy),
+                                place_unbounded_axis(px, dx, w, left, right, policy),
+                                place_unbounded_axis(py, dy, h, top, bottom, policy),
                             )
                         }
                     };

@@ -608,7 +608,7 @@ fn catcher_pointer_and_touch_fire_without_leaking_and_bind_release_seat_for_inpu
     host_read_once(&host);
     let changes = layer.dispatch();
     assert_eq!(changes.input.len(), 1);
-    assert!(matches!(changes.input[0], Input::OutsidePress(PointerButton::Primary)));
+    assert!(matches!(changes.input[0], Input::OutsidePress(p) if p.button == PointerButton::Primary));
 
     // 2. Drag from catcher into hole [400..720, 200..440] reports nothing.
     send_msg(&mut tx, pointer_id, 3, &down)?;
@@ -639,7 +639,7 @@ fn catcher_pointer_and_touch_fire_without_leaking_and_bind_release_seat_for_inpu
     host_read_once(&host);
     let touch_changes = layer.dispatch();
     assert_eq!(touch_changes.input.len(), 1);
-    assert!(matches!(touch_changes.input[0], Input::OutsidePress(PointerButton::Primary)));
+    assert!(matches!(touch_changes.input[0], Input::OutsidePress(p) if p.button == PointerButton::Primary));
 
     // 3b. Hole updates during an in-flight pointer press preserve it if still outside, cancel if covered.
     let mut motion_out = Vec::new();
@@ -655,7 +655,7 @@ fn catcher_pointer_and_touch_fire_without_leaking_and_bind_release_seat_for_inpu
     host_read_once(&host);
     let keep_changes = layer.dispatch();
     assert_eq!(keep_changes.input.len(), 1);
-    assert!(matches!(keep_changes.input[0], Input::OutsidePress(PointerButton::Primary)));
+    assert!(matches!(keep_changes.input[0], Input::OutsidePress(p) if p.button == PointerButton::Primary));
 
     send_msg(&mut tx, pointer_id, 3, &down)?;
     host_read_once(&host);
@@ -685,7 +685,7 @@ fn catcher_pointer_and_touch_fire_without_leaking_and_bind_release_seat_for_inpu
     host_read_once(&host);
     let touch_keep = layer.dispatch();
     assert_eq!(touch_keep.input.len(), 1);
-    assert!(matches!(touch_keep.input[0], Input::OutsidePress(PointerButton::Primary)));
+    assert!(matches!(touch_keep.input[0], Input::OutsidePress(p) if p.button == PointerButton::Primary));
 
     send_msg(&mut tx, touch_id, 0, &tdown2)?;
     host_read_once(&host);

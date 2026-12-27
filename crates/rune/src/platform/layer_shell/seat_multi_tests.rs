@@ -483,7 +483,7 @@ fn multiseat_pointer_catcher_click_stays_outside_press_while_other_seat_hovers_o
     tx.write_all(&click3)?;
     host_read_once(&host);
     let got3 = layer.dispatch().input;
-    assert!(got3.iter().any(|e| matches!(e, Input::OutsidePress(crate::PointerButton::Primary))));
+    assert!(got3.iter().any(|e| matches!(e, Input::OutsidePress(p) if p.button == crate::PointerButton::Primary)));
     assert!(got3.iter().all(|e| !matches!(e, Input::Button(_))));
 
     // Seat 4 clicks -> must produce overlay Button, never OutsidePress.

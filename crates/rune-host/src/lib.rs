@@ -284,8 +284,8 @@ pub(crate) use input::window_event::{
 #[allow(unused_imports)]
 pub(crate) use overlay::options::{
     DisplayId, DisplayTarget, KeyPolicy, NativeDisplayId, OutsideArea, OutsideHoleFrame,
-    OverlayCapabilities, OverlayCreated, OverlayInput, OverlayLevel, OverlayOptions,
-    OverlayPlacement, OverlaySupport, PointerEdgePolicy, WaylandSurface,
+    OutsidePress, OverlayCapabilities, OverlayCreated, OverlayInput, OverlayLevel, OverlayOptions,
+    OverlayPlacement, OverlaySupport, PointerEdgePolicy, ResolvedPlacement, WaylandSurface,
 };
 #[doc(hidden)]
 #[allow(unused_imports)]

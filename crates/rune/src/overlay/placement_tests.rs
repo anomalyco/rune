@@ -422,6 +422,38 @@ fn resolve_display_index_keeps_fixed_targets_pinned_and_skips_redundant_sampler(
 }
 
 #[test]
+fn pointer_insets_clamp_and_flip_inner_box_with_asymmetric_shadow() {
+    use crate::PointerEdgePolicy;
+    use crate::overlay::options::place_at_pointer_with_insets;
+    // Card is 100x100 with [top=10, right=12, bottom=20, left=12] shadow -> surface 124x130.
+    let size = (124.0, 130.0);
+    let insets = [10.0, 12.0, 20.0, 12.0];
+    let offset = (-12.0, -10.0);
+    let area = (800.0, 600.0);
+
+    // Card fits flush at bottom (y=500..600); only the 20 pt bottom shadow overflows -> no flip.
+    assert_eq!(
+        place_at_pointer_with_insets(size, offset, Some((100.0, 500.0)), area, PointerEdgePolicy::Flip, insets),
+        (88.0, 490.0),
+    );
+    // Card overflows bottom (y=550..650) -> flips so card bottom (440 + 130 - 20 = 550) sits at pointer.
+    assert_eq!(
+        place_at_pointer_with_insets(size, offset, Some((100.0, 550.0)), area, PointerEdgePolicy::Flip, insets),
+        (88.0, 440.0),
+    );
+    // Clamp keeps card flush with left/top edges, letting shadow sit at (-12, -10).
+    assert_eq!(
+        place_at_pointer_with_insets(size, offset, Some((0.0, 0.0)), area, PointerEdgePolicy::Clamp, insets),
+        (-12.0, -10.0),
+    );
+    // Inner box larger than area pins its start edge to 0 (surface at -start_inset).
+    assert_eq!(
+        place_at_pointer_with_insets((900.0, 700.0), offset, Some((400.0, 300.0)), area, PointerEdgePolicy::Clamp, insets),
+        (-12.0, -10.0),
+    );
+}
+
+#[test]
 fn pointer_edge_policy_covers_all_policies_four_corners_offsets_and_oversized_fallback() {
     use crate::PointerEdgePolicy;
     use crate::overlay::options::place_at_pointer;

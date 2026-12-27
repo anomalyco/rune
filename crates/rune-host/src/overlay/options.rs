@@ -236,6 +236,9 @@ pub struct OverlayOptions {
     /// hand keyboard focus back to another client while shown; when `false`, no watchdog thread is
     /// spawned.
     pub release_keys_on_stall: bool,
+    /// CSS-order `[top, right, bottom, left]` pointer-clamping insets (set via
+    /// `OverlaySpec::pointer_insets` / `OverlayHandle::set_pointer_insets`).
+    #[doc(hidden)] pub pointer_insets: [f32; 4],
 }
 
 impl Default for OverlayOptions {
@@ -253,6 +256,7 @@ impl Default for OverlayOptions {
             inhibit_idle: false,
             inhibit_shortcuts: false,
             release_keys_on_stall: true,
+            pointer_insets: [0.0; 4],
         }
     }
 }
@@ -325,6 +329,7 @@ pub struct OverlaySpec<T: 'static> {
     #[doc(hidden)] pub rest_after: std::time::Duration,
     #[doc(hidden)] pub renderer: crate::RendererKind,
     #[doc(hidden)] pub pointer_edge: PointerEdgePolicy,
+    #[doc(hidden)] pub pointer_insets: [f32; 4],
     #[doc(hidden)] pub sizing: crate::ContentSizing,
     #[doc(hidden)] pub min_size: Option<(f32, f32)>,
     #[doc(hidden)] pub max_size: Option<(f32, f32)>,
@@ -333,6 +338,8 @@ pub struct OverlaySpec<T: 'static> {
     #[doc(hidden)] pub outside_layer: Option<crate::WaylandLayer>,
     #[doc(hidden)] pub outside_hole_frame: OutsideHoleFrame,
     #[doc(hidden)] pub on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut crate::Tx)>,
+    #[doc(hidden)] pub on_outside_press_detail: Option<fn(&mut T, OutsidePress, &mut crate::Tx)>,
+    #[doc(hidden)] pub on_placement: Option<fn(&mut T, ResolvedPlacement, &mut crate::Tx)>,
     #[doc(hidden)] pub on_displays: Option<fn(&mut T, &crate::DisplayEvent, &[crate::Display], &mut crate::Tx)>,
     #[doc(hidden)] pub on_active_space: Option<fn(&mut T, &mut crate::Tx)>,
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
@@ -495,24 +502,72 @@ impl OverlayCapabilities {
     if v.is_finite() { v.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32 } else { 0.0 }
 }
 
+/// Details of a completed press on an overlay's outside-press catcher
+/// ([`OverlaySpec::outside_detail`]).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OutsidePress {
+    /// Pointer button that completed the press (`PointerButton::Primary` for a single-finger tap).
+    pub button: crate::PointerButton,
+    /// Catcher-local logical release position in points (clear area when `exclusive_zone` resolves
+    /// to `0`, full output when `-1`, matching [`OutsideArea::holes`]).
+    pub position: (f32, f32),
+    /// Display whose catcher surface received the press (`Some(NativeDisplayId::Wayland(output))`
+    /// on Wayland, or `None` when the host has no native display identifier).
+    pub display: Option<NativeDisplayId>,
+}
+
+/// Resolved display-local placement delivered to [`OverlaySpec::on_placement`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedPlacement {
+    /// Display-local logical origin `(x, y)` in points. On Wayland layer-shell this is in the
+    /// clear area unless `exclusive_zone` resolves to `-1`.
+    pub origin: (f32, f32),
+    /// Logical surface size `(width, height)` in points.
+    pub size: (f32, f32),
+    /// Display-local logical pointer position used to anchor the overlay, or `None` when centered
+    /// or not pointer-anchored. On Wayland this is on the full output.
+    pub pointer: Option<(f32, f32)>,
+}
+
+/// Sanitizes CSS-order `[top, right, bottom, left]` pointer-clamping insets (non-finite or
+/// negative values clamp to `0.0`).
 #[inline]
-fn place_axis(p: f32, d: f32, len: f32, area_len: f32, max_pos: f32, policy: PointerEdgePolicy) -> f32 {
-    let hi = f64::from(sanitize_coord(max_pos).max(0.0));
+#[doc(hidden)] pub fn sanitize_pointer_insets(insets: [f32; 4]) -> [f32; 4] {
+    insets.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 })
+}
+
+#[inline]
+fn place_axis_with_insets(
+    p: f32,
+    d: f32,
+    len: f32,
+    area_len: f32,
+    start_inset: f32,
+    end_inset: f32,
+    policy: PointerEdgePolicy,
+) -> f32 {
     let area = f64::from(sanitize_coord(area_len).max(0.0));
     let len = f64::from(sanitize_dim(len));
+    let s = f64::from(sanitize_coord(start_inset).max(0.0)).min(len);
+    let e = f64::from(sanitize_coord(end_inset).max(0.0)).min(len - s);
+    let inner = len - s - e;
+    let lo = -s;
+    let hi = (area - inner).max(0.0) - s;
     let (p, d) = (f64::from(sanitize_coord(p)), f64::from(sanitize_coord(d)));
     match policy {
-        PointerEdgePolicy::Clamp => (p + d).clamp(0.0, hi) as f32,
+        PointerEdgePolicy::Clamp => (p + d).clamp(lo, hi) as f32,
         PointerEdgePolicy::Flip => {
             let primary = p + d;
-            if primary >= 0.0 && primary + len <= area {
+            if primary + s >= 0.0 && primary + len - e <= area {
                 primary as f32
             } else {
-                let flipped = p - d - len;
-                if flipped >= 0.0 && flipped + len <= area {
+                let flipped = p - d - len + e - s;
+                if flipped + s >= 0.0 && flipped + len - e <= area {
                     flipped as f32
                 } else {
-                    primary.clamp(0.0, hi) as f32
+                    primary.clamp(lo, hi) as f32
                 }
             }
         }
@@ -530,6 +585,19 @@ fn place_axis(p: f32, d: f32, len: f32, area_len: f32, max_pos: f32, policy: Poi
     area: (f32, f32),
     policy: PointerEdgePolicy,
 ) -> (f32, f32) {
+    place_at_pointer_with_insets(size, offset, pointer, area, policy, [0.0; 4])
+}
+
+/// Like [`place_at_pointer`], clamping and flipping against the inner box shrunk by CSS-order
+/// `[top, right, bottom, left]` `insets` so transparent shadow margins may extend past `area`.
+#[doc(hidden)] pub fn place_at_pointer_with_insets(
+    size: (f32, f32),
+    offset: (f32, f32),
+    pointer: Option<(f32, f32)>,
+    area: (f32, f32),
+    policy: PointerEdgePolicy,
+    insets: [f32; 4],
+) -> (f32, f32) {
     let (w, h) = (sanitize_dim(size.0), sanitize_dim(size.1));
     let (aw, ah) = (sanitize_coord(area.0).max(0.0), sanitize_coord(area.1).max(0.0));
     let max_x = (aw - w).max(0.0);
@@ -537,9 +605,10 @@ fn place_axis(p: f32, d: f32, len: f32, area_len: f32, max_pos: f32, policy: Poi
     match pointer {
         Some((px, py)) if px.is_finite() && py.is_finite() => {
             let (dx, dy) = (sanitize_coord(offset.0), sanitize_coord(offset.1));
+            let [top, right, bottom, left] = sanitize_pointer_insets(insets);
             (
-                place_axis(px, dx, w, aw, max_x, policy),
-                place_axis(py, dy, h, ah, max_y, policy),
+                place_axis_with_insets(px, dx, w, aw, left, right, policy),
+                place_axis_with_insets(py, dy, h, ah, top, bottom, policy),
             )
         }
         _ => (max_x / 2.0, max_y / 2.0),
@@ -555,6 +624,19 @@ fn place_axis(p: f32, d: f32, len: f32, area_len: f32, max_pos: f32, policy: Poi
     pointer: Option<(f32, f32)>,
     policy: PointerEdgePolicy,
 ) -> [f32; 4] {
+    local_rect_with_pointer_policy_and_insets(at, placement, area, pointer, policy, [0.0; 4])
+}
+
+/// Like [`local_rect_with_pointer_policy`], applying CSS-order `[top, right, bottom, left]`
+/// `insets` to pointer-anchored clamping and flipping.
+#[doc(hidden)] pub fn local_rect_with_pointer_policy_and_insets(
+    at: crate::overlay::Placement,
+    placement: Option<OverlayPlacement>,
+    area: (f32, f32),
+    pointer: Option<(f32, f32)>,
+    policy: PointerEdgePolicy,
+    insets: [f32; 4],
+) -> [f32; 4] {
     let area = (sanitize_coord(area.0).max(0.0), sanitize_coord(area.1).max(0.0));
     let (w, h) = (sanitize_dim(at.size.0), sanitize_dim(at.size.1));
     let (edge, margin, align, inset) = match placement {
@@ -563,7 +645,7 @@ fn place_axis(p: f32, d: f32, len: f32, area_len: f32, max_pos: f32, policy: Poi
             return [sanitize_coord(x), sanitize_coord(y), sanitize_dim(width), sanitize_dim(height)];
         }
         Some(OverlayPlacement::AtPointer { offset } | OverlayPlacement::FollowPointer { offset }) => {
-            let (x, y) = place_at_pointer((w, h), offset, pointer, area, policy);
+            let (x, y) = place_at_pointer_with_insets((w, h), offset, pointer, area, policy, insets);
             return [x, y, w, h];
         }
         Some(OverlayPlacement::Edge { edge, margin, align, inset }) => (edge, margin, align, inset),

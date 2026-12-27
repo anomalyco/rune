@@ -264,8 +264,8 @@ impl OverlayCore {
                 return;
             }
             Input::Ime(_) => return,
-            Input::OutsidePress(button) => {
-                self.deliver_outside_press(app, button);
+            Input::OutsidePress(press) => {
+                self.deliver_outside_press_detail(app, press);
                 return;
             }
             Input::FileDrop(step) => {
