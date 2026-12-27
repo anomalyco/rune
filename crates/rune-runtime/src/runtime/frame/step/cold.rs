@@ -231,6 +231,7 @@ impl RuntimeCore {
             let cold_follow = tx.cold().is_some_and(|c| {
                 !c.keys.is_empty()
                     || !c.dispatch_actions.is_empty()
+                    || !c.scoped_pointers.is_empty()
                     || c.keymap_op.is_some()
                     || c.cancel_pending_key_sequence
             });

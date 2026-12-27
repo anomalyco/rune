@@ -236,6 +236,8 @@ tx_cold_fields! {
             keys: Vec<crate::KeyEvent>,
             /// `Tx::dispatch_action`, in order.
             dispatch_actions: Vec<String>,
+            /// `Tx::point_in`, `Tx::press_in`, and `Tx::drag_in`, in order.
+            scoped_pointers: Vec<super::ScopedPointer>,
             playground: Vec<crate::playground::Request>,
             open_urls: Vec<crate::open_url::Link>,
             /// `Tx::push_url` / `Tx::replace_url`, in call order.
