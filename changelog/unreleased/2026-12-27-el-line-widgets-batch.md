@@ -1,0 +1,1 @@
+- Added `El::line_widgets` to attach multiple line widgets to a `text_input` in a single pass, avoiding repeated rich-text synchronization when mounting many widgets (#11911).
