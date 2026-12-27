@@ -6,6 +6,39 @@
 use crate::runtime::paint::paint_ext::*;
 use super::*;
 
+/// Returns `Some(end)` (exclusive) for `node`'s same-band subtree only when it occupies contiguous
+/// dense pre-order slots `node..end`. Reuses `PaintKeep::cur_dense_preorder` when `keep_begin`
+/// populated it (`k.on`); on recording-only (`!k.on`) frames before `keep_end` runs, verifies
+/// contiguity via `subtree_len_and_dense` and ensures no exiting slot sits below `end` (so
+/// `CyclePaint::observe_node`'s `node >= end` check cannot miss a recycled exiting child).
+#[inline]
+pub(super) fn dense_subtree_end(rt: &RuntimeCore, node: usize) -> Option<usize> {
+    let k = rt.paint.keep.or_init();
+    if k.cur_dense_preorder {
+        return Some(super::super::slide::subtree_end(&rt.tree, node));
+    }
+    if k.on {
+        return None;
+    }
+    let (len, dense) = crate::runtime::paint::helpers::subtree_len_and_dense(&rt.tree, node);
+    if !dense || len == 0 {
+        return None;
+    }
+    let end = node.saturating_add(len);
+    (!rt.tree.has_exiting() || rt.tree.exiting_slots().all(|s| s >= end)).then_some(end)
+}
+
+/// Whether `list` contains any slot index in `[start, end)`, using binary search only when `list`
+/// is guaranteed ascending by `SlotId` (dense pre-order).
+#[inline]
+pub(super) fn list_has_in_range(list: &[usize], sorted: bool, start: usize, end: usize) -> bool {
+    if sorted {
+        sorted_has_in_range(list, start, end)
+    } else {
+        list.iter().any(|&i| (start..end).contains(&i))
+    }
+}
+
 /// Whether `base_a` stays strictly on one side of the `0.0005` primitive alpha cull across
 /// `[min_stop, max_stop]`, with a tiny `1e-6` margin for float rounding.
 #[inline]
@@ -249,7 +282,7 @@ impl PaintCycleLayersCoreExt for RuntimeCore {
         if !(info.base_opacity > 0.0 && info.base_opacity * min_stop > 0.001 && scale > 0.0 && scale * min_stop > 0.001) {
             return;
         }
-        let end = super::super::slide::subtree_end(&self.tree, info.node);
+        let Some(end) = dense_subtree_end(self, info.node) else { return };
         let cycles = &mut self.paint.keep.or_insert().cycles;
         let icon_start = cycles.icons.len();
         cycles.open_cycle = Some(OpenCycle {

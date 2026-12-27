@@ -82,12 +82,11 @@ fn prune_patched_track_moved_dyn(
     });
 }
 
-/// `last_latch_quiet_tracks` is appended while iterating ascending `NodeLists::live`, so entries
-/// are non-decreasing by node index `.0` (with at most opacity/offset in either order per node).
+/// `last_latch_quiet_tracks` is appended in DFS pre-order (`NodeLists::live`, not sorted by
+/// `SlotId` on sparse trees) and capped at `MAX_DIRECT_FILL_PATCHES` (32), so scan linearly.
 #[inline]
 fn live_list_has(live: &[(usize, NodeId, bool)], node: usize, id: NodeId, is_off: bool) -> bool {
-    let lo = live.partition_point(|&(ni, _, _)| ni < node);
-    live[lo..].iter().take_while(|&&(ni, _, _)| ni == node).any(|&(_, nid, off)| nid == id && off == is_off)
+    live.contains(&(node, id, is_off))
 }
 
 #[inline]
@@ -170,7 +169,7 @@ fn all_quiet_owned(rt: &RuntimeCore, keep: &PaintKeep, a: &[NodeId], b: &[NodeId
     if c.slides.is_empty() && !has_tracks { return false; }
     // `offsets` are always ascending/disjoint; `slides` and `track_slots` are too unless the prior
     // build walked `layer_paint_order`, in which case larger multi-query calls merge sorted spans.
-    let mode = (rt.paint.fast.get().is_some_and(|f| !f.last_build_tree_order), queries > 1);
+    let mode = (keep.cur_dense_preorder && rt.paint.fast.get().is_some_and(|f| !f.last_build_tree_order), queries > 1);
     let same_tree = keep.cur_nodes_gen == Some(rt.tree.nodes_gen()) && c.generation == rt.commit.commits;
     let live_ok = rt.frame.frame_quiet_track_live_candidate && !rt.frame.last_latch_quiet_tracks.is_empty();
     let live = &rt.frame.last_latch_quiet_tracks;
@@ -288,10 +287,11 @@ fn plan_quiet_tracks(rt: &mut RuntimeCore, opacity: &mut fast::OpacityPlan, offs
         if has_opacity && rt.tree.has_drawn_layout() {
             let lists = rt.node_lists();
             if !lists.on_visible.is_empty() {
-                let track_slots = &rt.paint.keep.or_init().cycles.track_slots;
+                let keep = rt.paint.keep.or_init();
+                let (dense, track_slots) = (keep.cur_dense_preorder, &keep.cycles.track_slots);
                 for &(idx, _) in opacity.track_updates.iter().chain(&opacity.live_updates) {
                     let s = &track_slots[idx];
-                    if sorted_has_in_range(&lists.on_visible, s.node, s.end) { return None; }
+                    if layers::list_has_in_range(&lists.on_visible, dense, s.node, s.end) { return None; }
                 }
             }
         }
@@ -367,7 +367,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         let (track_slots, offsets, fill_slots) = (&c.track_slots, &c.offsets, &c.fill_slots);
         let store = self.scene.store();
         if store.has_pending_sets() { return true; }
-        let ordered = self.paint.fast.get().is_some_and(|f| !f.last_build_tree_order);
+        let ordered = keep.cur_dense_preorder && self.paint.fast.get().is_some_and(|f| !f.last_build_tree_order);
         let same_tree = keep.cur_nodes_gen == Some(self.tree.nodes_gen()) && c.generation == self.commit.commits;
         if store.running() {
             let active_len = store.active_len();
@@ -888,5 +888,18 @@ mod tests {
             ),
             Some(2),
         );
+    }
+
+    #[test]
+    fn live_list_has_matches_unsorted_dfs_slots() {
+        use super::{NodeId, live_list_has};
+        // DFS pre-order on a sparse tree can place a higher SlotId before a lower one.
+        let live = [(5, NodeId(50), false), (2, NodeId(20), true), (2, NodeId(20), false)];
+        assert!(live_list_has(&live, 5, NodeId(50), false));
+        assert!(live_list_has(&live, 2, NodeId(20), true));
+        assert!(live_list_has(&live, 2, NodeId(20), false));
+        assert!(!live_list_has(&live, 5, NodeId(50), true));
+        assert!(!live_list_has(&live, 2, NodeId(99), false));
+        assert!(!live_list_has(&live, 3, NodeId(30), false));
     }
 }

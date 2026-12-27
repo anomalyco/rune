@@ -354,7 +354,7 @@ pub(super) fn maybe_open_layer(
     {
         return;
     }
-    let end = super::super::slide::subtree_end(&rt.tree, info.node);
+    let Some(end) = layers::dense_subtree_end(rt, info.node) else { return };
     let counts = layer_counts(&rt.paint, rt.surfaces.len());
     rt.paint.keep.or_insert().cycles.open_sequence = Some(OpenSequence {
         node: info.node,

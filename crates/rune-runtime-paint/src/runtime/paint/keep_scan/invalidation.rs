@@ -239,7 +239,7 @@ pub(super) fn mark_row_pose_ancestors(rt: &mut RuntimeCore) {
     let n = tree.slot_cap().min(scan_flags.len());
     let limit = n.min(row_dy_exact.len().max(row_phase_pt.len()));
     let mut mark_node = |j: usize| {
-        if j >= limit {
+        if j >= limit || !tree.is_alive(j) {
             return;
         }
         let has_dy = row_dy_exact.get(j).copied().unwrap_or(0.0) != 0.0;
@@ -249,7 +249,7 @@ pub(super) fn mark_row_pose_ancestors(rt: &mut RuntimeCore) {
         }
         let mut cur = tree.node(j).parent();
         while let Some(p) = cur {
-            if p >= n || tree.node(p).scroll.is_some() || (scan_flags[p] & SCAN_DYNAMIC_EXCL) != 0 {
+            if p >= n || !tree.is_alive(p) || tree.node(p).scroll.is_some() || (scan_flags[p] & SCAN_DYNAMIC_EXCL) != 0 {
                 break;
             }
             scan_flags[p] |= SCAN_DYNAMIC_EXCL;
@@ -268,21 +268,23 @@ pub(super) fn mark_row_pose_ancestors(rt: &mut RuntimeCore) {
 }
 
 /// Returns `true` when node `i` is not excluded as an ancestor of an active `row_dy_exact` /
-/// `row_phase_pt` node. Non-test builds read the precomputed `O(1)` `SCAN_DYNAMIC_EXCL` mark
-/// populated in `fill_fits` / `prepare_scan_ctx` (including recording-only `!k.on` frames); test
-/// builds evaluate the independent parent-link oracle `has_descendant_row_pose`.
+/// `row_phase_pt` node, reading the precomputed `O(1)` `SCAN_DYNAMIC_EXCL` mark populated in
+/// `fill_fits` / `prepare_scan_ctx` (including recording-only `!k.on` frames). Under `test` /
+/// `test-helpers`, also debug-asserts parity with the independent parent-link oracle
+/// `has_descendant_row_pose` (callers in `dynamic_ok` have already short-circuited all other
+/// `SCAN_DYNAMIC_EXCL` writers).
 #[inline]
 pub(super) fn row_pose_ancestor_ok(rt: &RuntimeCore, i: usize, flags: u8) -> bool {
+    let ok = (flags & SCAN_DYNAMIC_EXCL) == 0;
     #[cfg(any(test, feature = "test-helpers"))]
-    {
-        let _ = flags;
-        !has_descendant_row_pose(rt, i)
-    }
+    debug_assert_eq!(
+        ok,
+        !has_descendant_row_pose(rt, i),
+        "paint keep: node {i} SCAN_DYNAMIC_EXCL diverged from has_descendant_row_pose",
+    );
     #[cfg(not(any(test, feature = "test-helpers")))]
-    {
-        let _ = (rt, i);
-        (flags & SCAN_DYNAMIC_EXCL) == 0
-    }
+    let _ = (rt, i);
+    ok
 }
 
 /// Exact parent-link oracle mirroring [`mark_row_pose_ancestors`]: returns `true` iff `i` is not
@@ -310,7 +312,7 @@ pub(super) fn has_descendant_row_pose(rt: &RuntimeCore, i: usize) -> bool {
         }
         let mut cur = tree.node(j).parent();
         while let Some(p) = cur {
-            if p >= n || tree.node(p).scroll.is_some() {
+            if p >= n || !tree.is_alive(p) || tree.node(p).scroll.is_some() {
                 break;
             }
             if p == i {
