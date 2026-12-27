@@ -108,6 +108,17 @@ impl El {
     /// drawn rect, and hands what it composes to [`App::on_ime`](crate::App::on_ime). Put it on
     /// the caret you draw, only while the editor has the keyboard. A focused field's caret wins,
     /// and a focused secure field keeps the input method off.
+    ///
+    /// To coexist with focusable toolbar controls when the editor hears keys through unfocused
+    /// `AppSpec::on_key`, call [`Cx::keyboard_focus_only`](crate::Cx::keyboard_focus_only) on each
+    /// run of `view` (or [`El::keyboard_focus_only`] per control; opt controls that should still
+    /// take focus on click back in with [`El::focus_on_press`]). Pointer clicks then run
+    /// `on_press` without taking focus while `Tab`, modal focus,
+    /// [`Tx::focus`](crate::Tx::focus) and assistive technology still reach the toolbar; call
+    /// [`Tx::blur`](crate::Tx::blur) from a toolbar control's `on_press` (or on `Escape`) when a
+    /// keyboard-navigated press should hand typing back to the unfocused editor immediately.
+    /// Alternatively, make the editor surface itself [`El::focusable`] with [`El::on_key`] and
+    /// mark toolbar controls [`El::preserve_focus_on_press`].
     pub fn ime_cursor(mut self) -> Self {
         crate::el::used::mark_edit();
         self.flags.set(ElFlags::IME_CURSOR, true);
