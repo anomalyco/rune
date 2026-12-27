@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rune_core::{FxBuildHasher, FxHashMap};
 use rune_win32::Win32::Foundation::HWND;
@@ -363,6 +363,7 @@ fn decode_dead_key_and_live_to_unicode_preserve_state() {
     }
 
     // Probe US-International (`00020409`) without activating it; skip cleanly if unavailable.
+    let _probe_lock = PROBE_LAYOUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: queries count of currently loaded keyboard layouts.
     let count = unsafe { GetKeyboardLayoutList(0, ptr::null_mut()) };
     let existing: Vec<HKL> = if count > 0 {
@@ -579,7 +580,12 @@ fn make_key_lparam(scancode: u8, extended: bool, up: bool) -> isize {
     bits as i32 as isize
 }
 
+/// Serializes process-wide `LoadKeyboardLayoutW` / `UnloadKeyboardLayout` probes across parallel
+/// test threads so one test cannot unload a layout (such as `00000409`) while another uses it.
+static PROBE_LAYOUT_LOCK: Mutex<()> = Mutex::new(());
+
 fn with_probe_layout(klid: &str, f: impl FnOnce(u64, HKL)) {
+    let _probe_lock = PROBE_LAYOUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: queries count of currently loaded keyboard layouts.
     let count = unsafe { GetKeyboardLayoutList(0, ptr::null_mut()) };
     let existing: Vec<HKL> = if count > 0 {
