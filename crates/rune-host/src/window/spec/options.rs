@@ -405,6 +405,7 @@ pub struct MacWindowOptions {
     #[doc(hidden)] pub collection_behavior: Option<usize>,
     #[doc(hidden)] pub exclude_from_capture: Option<bool>,
     #[doc(hidden)] pub nonactivating_panel: bool,
+    #[doc(hidden)] pub panel_keys: Option<crate::KeyPolicy>,
     #[doc(hidden)] pub launcher: bool,
     #[doc(hidden)] pub corner_radius: Option<f32>,
     #[doc(hidden)] pub corner_curve_circular: bool,
@@ -420,7 +421,7 @@ pub struct MacWindowOptions {
 }
 
 impl MacWindowOptions {
-    /// Use a key-taking NSPanel. Open/focus never activates the app or its other windows.
+    /// Use a non-activating NSPanel (key-taking unless overridden via [`Self::key_policy`]).
     pub fn nonactivating_panel(mut self, enabled: bool) -> Self {
         self.nonactivating_panel = enabled;
         if !enabled { self.launcher = false; }
@@ -608,31 +609,6 @@ impl MacWindowOptions {
         next
     }
 
-    /// Effective AppKit `NSWindow.CollectionBehavior` bit mask for a non-activating panel.
-    ///
-    /// Explicit [`Self::collection_behavior`] overrides take precedence; otherwise launcher
-    /// panels (`WindowOptions::launcher_panel()`) default to `MoveToActiveSpace` (without
-    /// `CanJoinAllSpaces`) so exiting a full-screen Space cannot strand them on a stale
-    /// desktop Space, while non-launcher panels keep `CanJoinAllSpaces`.
-    #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
-    #[doc(hidden)] pub const fn panel_collection_behavior(&self) -> usize {
-        match self.collection_behavior {
-            Some(bits) => sanitize_collection_behavior(bits),
-            None if self.launcher => LAUNCHER_PANEL_COLLECTION_BEHAVIOR,
-            None => OVERLAY_PANEL_COLLECTION_BEHAVIOR,
-        }
-    }
-
-    /// Sanitized explicit AppKit `NSWindow.CollectionBehavior` override for an ordinary
-    /// window, if the caller specified one.
-    #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
-    #[doc(hidden)] pub const fn window_collection_behavior(&self) -> Option<usize> {
-        match self.collection_behavior {
-            Some(bits) => Some(sanitize_collection_behavior(bits)),
-            None => None,
-        }
-    }
-
     /// Applies macOS creation-time winit attributes (`accepts_first_mouse` for all windows, and
     /// full-size-content titlebar visibility) without changing defaults when unset.
     #[cfg(target_os = "macos")]
@@ -775,6 +751,7 @@ const _: () = {
 #[doc(hidden)] pub fn represented_path_is_dir(path: &std::path::Path) -> bool { path.to_string_lossy().ends_with('/') }
 
 #[doc(hidden)] pub mod linux;
+#[doc(hidden)] pub mod macos;
 #[doc(hidden)] pub mod windows;
 pub use linux::LinuxWindowOptions;
 pub use windows::WindowsWindowOptions;
