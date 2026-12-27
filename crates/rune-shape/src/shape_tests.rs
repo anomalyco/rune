@@ -763,3 +763,94 @@ fn gradient_side_arena_reuses_capacity_and_preserves_equality_and_live_read() {
     assert_eq!(sampled.gradients().as_ptr(), sampled_ptr);
     assert_eq!(sampled.gradients.capacity(), sampled_cap);
 }
+
+#[test]
+fn large_finite_and_non_finite_segments_never_overflow_dist_or_poison_drawn_alphas() {
+    assert_eq!(dist([0.0, 0.0], [3.0, 4.0]), 5.0);
+    assert_eq!(dist([0.0, 0.0], [1e20, 0.0]), 1e20);
+    assert_eq!(segments(0.0), 1);
+    assert_eq!(segments(-1.0), 1);
+    assert_eq!(segments(f32::NAN), 1);
+    assert_eq!(segments(f32::NEG_INFINITY), 1);
+    assert_eq!(segments(f32::INFINITY), 256);
+
+    let assert_all_alphas_finite = |sh: &Shape, label: &str| {
+        for op in &sh.ops {
+            match op {
+                Op::Fill { color, .. }
+                | Op::FillCompound { color, .. }
+                | Op::FillArea { color, .. }
+                | Op::FillDiagram { color, .. }
+                | Op::Rect { color, .. } => assert!(color.a.is_finite(), "{label}: non-finite alpha {color:?}"),
+                Op::RectCorners(rc) => assert!(rc.color.a.is_finite(), "{label}: non-finite alpha {:?}", rc.color),
+                Op::Tris(tris) => {
+                    for c in &tris.colors {
+                        assert!(c.a.is_finite(), "{label}: non-finite tri alpha {c:?}");
+                    }
+                }
+                Op::FillGradient { gradient, .. }
+                | Op::FillCompoundGradient { gradient, .. }
+                | Op::FillAreaGradient { gradient, .. }
+                | Op::RectGradient { gradient, .. } => {
+                    for &(_, c) in sh.gradient(*gradient).stops() {
+                        assert!(c.a.is_finite(), "{label}: non-finite gradient alpha {c:?}");
+                    }
+                }
+                Op::Segment { a, b, .. } => {
+                    assert!(a[0].is_finite() && a[1].is_finite() && b[0].is_finite() && b[1].is_finite(), "{label}: {a:?}..{b:?}");
+                }
+                _ => {}
+            }
+        }
+    };
+
+    // Issue #12286 repro: finite segment >= 1.84e19 followed by fills/rects/gradients.
+    let huge = Shape::new()
+        .segment([0.0, 0.0], [1e20, 0.0], 2.0, LineCap::Butt, Color::WHITE)
+        .fill([[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]], Color::WHITE)
+        .rect([0.0, 0.0, 10.0, 10.0], Color::WHITE)
+        .rect_gradient([0.0, 0.0, 10.0, 10.0], Gradient::vertical(Color::WHITE, Color::BLACK))
+        .drawn(0.5);
+    assert_all_alphas_finite(&huge, "1e20 segment drawn(0.5)");
+    assert_eq!(huge.ops.len(), 1, "fills after halfway-drawn segment must be omitted, not NaN");
+    assert_eq!(
+        huge.ops[0],
+        Op::Segment { a: [0.0, 0.0], b: [0.5e20, 0.0], width: 2.0, cap: LineCap::Butt, color: Color::WHITE }
+    );
+
+    // Finite segment whose length fits in f32 (2e38) trims cleanly.
+    let span = Shape::new()
+        .segment([-1e38, 0.0], [1e38, 0.0], 2.0, LineCap::Butt, Color::WHITE)
+        .fill([[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]], Color::WHITE)
+        .drawn(0.5);
+    assert_all_alphas_finite(&span, "2e38 span drawn(0.5)");
+    assert_eq!(span.ops.len(), 1);
+    assert_eq!(
+        span.ops[0],
+        Op::Segment { a: [-1e38, 0.0], b: [0.0, 0.0], width: 2.0, cap: LineCap::Butt, color: Color::WHITE }
+    );
+
+    // Combined length overflowing f32::MAX (+inf total): a fill after a short completed segment
+    // still shows at alpha 1.0, while fills after the overflow are omitted rather than NaN.
+    let overflow_total = Shape::new()
+        .segment([0.0, 0.0], [10.0, 0.0], 2.0, LineCap::Butt, Color::WHITE)
+        .fill([[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]], Color::WHITE)
+        .segment([0.0, 0.0], [3e38, 0.0], 2.0, LineCap::Butt, Color::WHITE)
+        .segment([0.0, 0.0], [3e38, 0.0], 2.0, LineCap::Butt, Color::WHITE)
+        .rect([0.0, 0.0, 10.0, 10.0], Color::WHITE)
+        .drawn(0.5);
+    assert_all_alphas_finite(&overflow_total, "short + two 3e38 segments drawn(0.5)");
+    assert_eq!(fill_alpha(&overflow_total), Some(1.0));
+    assert!(!overflow_total.ops.iter().any(|op| matches!(op, Op::Rect { .. })));
+
+    // Direct non-finite segment coordinates never poison subsequent fill/rect alphas with NaN.
+    for bad in [f32::INFINITY, f32::NAN] {
+        let poisoned = Shape::new()
+            .segment([0.0, 0.0], [bad, 0.0], 2.0, LineCap::Butt, Color::WHITE)
+            .fill([[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]], Color::WHITE)
+            .rect([0.0, 0.0, 10.0, 10.0], Color::WHITE)
+            .drawn(0.5);
+        assert_eq!(fill_alpha(&poisoned), None, "non-finite segment ({bad}) must not emit NaN fill");
+        assert!(!poisoned.ops.iter().any(|op| matches!(op, Op::Rect { .. })));
+    }
+}

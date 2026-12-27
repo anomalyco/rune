@@ -1,8 +1,7 @@
 use std::ops::Range;
 
 pub(crate) fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    (dx * dx + dy * dy).sqrt()
+    (b[0] - a[0]).hypot(b[1] - a[1])
 }
 
 pub(crate) fn lerp(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {

@@ -272,12 +272,22 @@ enum Curve {
     Quad,
 }
 
-fn add(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
-    [a[0] + b[0], a[1] + b[1]]
+#[inline]
+fn finite_point(p: [f32; 2]) -> Option<[f32; 2]> {
+    (p[0].is_finite() && p[1].is_finite()).then_some(p)
 }
 
-fn reflect(about: [f32; 2], of: [f32; 2]) -> [f32; 2] {
-    [2.0 * about[0] - of[0], 2.0 * about[1] - of[1]]
+#[inline]
+fn add(a: [f32; 2], b: [f32; 2]) -> Option<[f32; 2]> {
+    finite_point([a[0] + b[0], a[1] + b[1]])
+}
+
+#[inline]
+fn reflect(about: [f32; 2], of: [f32; 2]) -> Option<[f32; 2]> {
+    finite_point([
+        (2.0 * f64::from(about[0]) - f64::from(of[0])) as f32,
+        (2.0 * f64::from(about[1]) - f64::from(of[1])) as f32,
+    ])
 }
 
 /// Receiver for parsed SVG 2 path data commands.
@@ -332,7 +342,7 @@ pub fn parse_svg_path(d: &str, out: &mut impl SvgPathSink) -> Option<()> {
         let mut next_control = None;
         match cmd.to_ascii_uppercase() {
             b'M' => {
-                cur = add(p.pair()?, origin);
+                cur = add(p.pair()?, origin)?;
                 start = cur;
                 out.move_to(cur);
                 // Further coordinate pairs after a moveto are implicit linetos.
@@ -343,22 +353,30 @@ pub fn parse_svg_path(d: &str, out: &mut impl SvgPathSink) -> Option<()> {
                 cur = start;
             }
             b'L' => {
-                cur = add(p.pair()?, origin);
+                cur = add(p.pair()?, origin)?;
                 out.line_to(cur);
             }
             b'H' => {
-                cur[0] = p.number()? + origin[0];
+                let x = p.number()? + origin[0];
+                if !x.is_finite() {
+                    return None;
+                }
+                cur[0] = x;
                 out.line_to(cur);
             }
             b'V' => {
-                cur[1] = p.number()? + origin[1];
+                let y = p.number()? + origin[1];
+                if !y.is_finite() {
+                    return None;
+                }
+                cur[1] = y;
                 out.line_to(cur);
             }
             b'C' => {
                 let (c1, c2, to) = (
-                    add(p.pair()?, origin),
-                    add(p.pair()?, origin),
-                    add(p.pair()?, origin),
+                    add(p.pair()?, origin)?,
+                    add(p.pair()?, origin)?,
+                    add(p.pair()?, origin)?,
                 );
                 out.curve_to(c1, c2, to);
                 next_control = Some((Curve::Cubic, c2));
@@ -366,26 +384,26 @@ pub fn parse_svg_path(d: &str, out: &mut impl SvgPathSink) -> Option<()> {
             }
             b'S' => {
                 let c1 = match control {
-                    Some((Curve::Cubic, c)) => reflect(cur, c),
+                    Some((Curve::Cubic, c)) => reflect(cur, c)?,
                     _ => cur,
                 };
-                let (c2, to) = (add(p.pair()?, origin), add(p.pair()?, origin));
+                let (c2, to) = (add(p.pair()?, origin)?, add(p.pair()?, origin)?);
                 out.curve_to(c1, c2, to);
                 next_control = Some((Curve::Cubic, c2));
                 cur = to;
             }
             b'Q' => {
-                let (c, to) = (add(p.pair()?, origin), add(p.pair()?, origin));
+                let (c, to) = (add(p.pair()?, origin)?, add(p.pair()?, origin)?);
                 out.quad_to(c, to);
                 next_control = Some((Curve::Quad, c));
                 cur = to;
             }
             b'T' => {
                 let c = match control {
-                    Some((Curve::Quad, c)) => reflect(cur, c),
+                    Some((Curve::Quad, c)) => reflect(cur, c)?,
                     _ => cur,
                 };
-                let to = add(p.pair()?, origin);
+                let to = add(p.pair()?, origin)?;
                 out.quad_to(c, to);
                 next_control = Some((Curve::Quad, c));
                 cur = to;
@@ -393,7 +411,7 @@ pub fn parse_svg_path(d: &str, out: &mut impl SvgPathSink) -> Option<()> {
             b'A' => {
                 let (rx, ry, angle) = (p.number()?, p.number()?, p.number()?);
                 let (large, sweep) = (p.flag()?, p.flag()?);
-                let to = add(p.pair()?, origin);
+                let to = add(p.pair()?, origin)?;
                 if rx == 0.0 || ry == 0.0 {
                     out.line_to(to);
                 } else if to != cur {
