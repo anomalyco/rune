@@ -1,0 +1,1 @@
+- `rune-render-core`: skip `push_near_rect`'s linear scan in `damaged::gather_bounds` once more than 64 disjoint rectangles accumulate (and periodically flush through `prebin_grid` every 1,024 entries), keeping large damage bursts `O(N)` time and bounded memory (#12335).
