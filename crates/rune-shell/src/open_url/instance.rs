@@ -67,10 +67,57 @@
 ///
 /// macOS: true for a process started from its app bundle (Launch Services already reaches the
 /// running app). A process started from an executable outside a bundle claims the socket as Linux
-/// does (without the session bus), so a later such launch's links reach this one.
+/// does (without the session bus), so a later such launch's links reach this one. To opt a bundled
+/// macOS app into the same Unix-socket handoff for direct CLI launches (such as
+/// `Example.app/Contents/MacOS/Example --add ./notes`), call [`single_instance_with`] with
+/// [`SingleInstanceOptions::macos_bundled`].
 ///
 /// Other platforms: always true.
 pub fn single_instance(id: &str) -> bool {
+    single_instance_with(id, SingleInstanceOptions::new())
+}
+
+/// Options for [`single_instance_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SingleInstanceOptions {
+    macos_bundled: bool,
+}
+
+impl SingleInstanceOptions {
+    /// Returns the default options, matching [`single_instance`].
+    pub const fn new() -> Self {
+        Self { macos_bundled: false }
+    }
+
+    /// macOS: when `true`, a process running inside an `.app` bundle also claims the per-user Unix
+    /// socket so direct CLI launches forward their raw arguments and caller working directory to
+    /// the running instance's `App::on_open_args` (and links or reopens) instead of starting a
+    /// second process.
+    ///
+    /// Defaults to `false`, leaving bundled macOS apps to Launch Services alone (no socket or
+    /// listener thread; `open -n` and sandboxed bundles are unaffected). Has no effect on other
+    /// platforms or on unbundled macOS executables, which already claim the socket.
+    pub const fn macos_bundled(mut self, enabled: bool) -> Self {
+        self.macos_bundled = enabled;
+        self
+    }
+}
+
+/// Whether a macOS process should claim the per-user single-instance Unix socket.
+#[doc(hidden)]
+pub const fn should_claim_macos_socket(bundled: bool, options: SingleInstanceOptions) -> bool {
+    !bundled || options.macos_bundled
+}
+
+#[cfg(target_os = "macos")]
+static MACOS_SOCKET_CLAIMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Like [`single_instance`], configured with [`SingleInstanceOptions`].
+pub fn single_instance_with(id: &str, options: SingleInstanceOptions) -> bool {
+    #[cfg(not(target_os = "macos"))]
+    let _ = options;
     // Enter lazy update-handoff (`'M'` + Linux `'G'` gate) before waiting on `RUNE_RELAUNCH_AFTER`
     // or claiming/forwarding the single-instance lock so the supervisor never times out waiting for
     // `'M'` and a parked Linux replacement never touches the socket before `'G'`.
@@ -91,7 +138,15 @@ pub fn single_instance(id: &str) -> bool {
         }
         #[cfg(target_os = "macos")]
         {
-            if crate::relaunch::bundled() { true } else { linux::claim(id) }
+            if should_claim_macos_socket(crate::relaunch::bundled(), options) {
+                let claimed = linux::claim(id);
+                if claimed {
+                    MACOS_SOCKET_CLAIMED.store(true, std::sync::atomic::Ordering::Release);
+                }
+                claimed
+            } else {
+                true
+            }
         }
         #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
@@ -443,6 +498,10 @@ where
     }
 
     #[doc(hidden)] pub fn on_relaunch_boxed(relaunch: Box<dyn Fn() -> bool + Send + 'static>) {
+        #[cfg(target_os = "macos")]
+        if crate::relaunch::bundled() && !super::MACOS_SOCKET_CLAIMED.load(Ordering::Acquire) {
+            return;
+        }
         let prev = RELAUNCH.lock().unwrap_or_else(|e| e.into_inner()).replace(relaunch);
         drop(prev);
     }

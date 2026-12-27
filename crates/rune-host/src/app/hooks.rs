@@ -519,7 +519,9 @@ impl<S: 'static> App<S> {
     app_setters! { @box
         /// Runs on the UI thread with the full raw command-line arguments and caller working directory
         /// ([`crate::LaunchArgs`]) of every secondary process handed off by
-        /// [`crate::single_instance`] (Linux, Windows, and unbundled macOS executables).
+        /// [`crate::single_instance`] (Linux, Windows, unbundled macOS executables, and bundled
+        /// macOS apps that opt in with [`crate::single_instance_with`] and
+        /// [`crate::SingleInstanceOptions::macos_bundled`]).
         ///
         /// Preserves non-UTF-8 Unix filenames, arbitrary CLI flags, and relative paths alongside the
         /// invoking process's `cwd`. Deliveries that arrive before the first window starts run before

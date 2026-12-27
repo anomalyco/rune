@@ -649,7 +649,10 @@ pub use open_path::{
     open_path, open_paths_with, quick_look_path, reveal_path, trash_paths,
 };
 #[cfg(feature = "full-runtime")]
-pub use open_url::instance::{LaunchArgs, release_instance, single_instance, url_schemes};
+pub use open_url::instance::{
+    LaunchArgs, SingleInstanceOptions, release_instance, single_instance, single_instance_with,
+    url_schemes,
+};
 #[cfg(feature = "full-runtime")]
 pub use open_url::scheme::{
     ClaimUrlScheme, RegisterUrlScheme, RestoreUrlScheme, UrlSchemeError, UrlSchemeHandler,

@@ -70,13 +70,10 @@ impl Windows {
                 let proxy = this.proxy.clone();
                 crate::platform::reopen::install(move || proxy.send_event(WakeEvent::Reopen).is_ok());
             }
-            // macOS: only a process outside a bundle takes later launches (`single_instance`).
-            #[cfg(target_os = "macos")]
-            let takes_launches = !crate::relaunch::bundled();
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
-            let takes_launches = true;
+            // macOS: `instance_on_relaunch` ignores bundled apps unless they opted into the socket
+            // via `single_instance_with(..., SingleInstanceOptions::new().macos_bundled(true))`.
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-            if takes_launches {
+            {
                 let proxy = this.proxy.clone();
                 crate::window::shell_hooks::instance_on_relaunch(move || proxy.send_event(WakeEvent::Reopen).is_ok());
             }
