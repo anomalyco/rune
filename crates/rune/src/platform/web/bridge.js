@@ -852,7 +852,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;overflow:clip;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;text-align:start;font-kerning:normal;font-synthesis:none;box-sizing:border-box;';
         canvasRootContainer(canvas).append(a11y);
     }
-    const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, focusFieldKey: '', canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, a11yStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yMasked: new Set(), a11yByPath: new Map(), a11yPointers: new Map(), a11yCalibrated: new Set(), a11yRecalPending: false, a11yFontGen: 0, sansCss: 'sans-serif', monoCss: 'monospace', measureCache: null, measureCtx: undefined, forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewsUnder: null, nativeViewsShield: null, nvShieldActive: false, nvShieldClipPath: '', nvCanvasPeBefore: null, nvIsoHost: null, nvIsoBefore: '', nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
+    const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, focusFieldKey: '', focusMirrorEl: null, focusLastJson: null, focusLastPath: '', a11yAutoId: 0, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, a11yStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yMasked: new Set(), a11yByPath: new Map(), a11yPointers: new Map(), a11yCalibrated: new Set(), a11yRecalPending: false, a11yFontGen: 0, sansCss: 'sans-serif', monoCss: 'monospace', measureCache: null, measureCtx: undefined, forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewsUnder: null, nativeViewsShield: null, nvShieldActive: false, nvShieldClipPath: '', nvCanvasPeBefore: null, nvIsoHost: null, nvIsoBefore: '', nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', enterKeyHint: '', autofill: '', autocapitalize: '', autocorrect: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
         selection: null, clamped: false, copyText: '', fieldCopyText: null, composing: false, imeSoftReset: false, imeNeedsDomReset: false, imeHardResetGen: 0, imeHardResetPending: false, imeHardResetTimer: 0, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, compRange: null, preeditDomValue: null, preeditSel: null, shift: false, modBits: 0, listeners: [], syncing: false, focusingField: false, syncGen: 0, disposed: false,
@@ -5884,7 +5884,7 @@ function applyA11yItem(h, el, item, tag, origin) {
     syncScrollContent(el, item.k === 'group' ? item.sc : null, listTag);
     const semEl = listTag ? el._scrollContent : el;
     const semTag = listTag || tag;
-    if (item.i) semEl.id = item.i; else semEl.removeAttribute('id');
+    if (item.i) { semEl.id = item.i; delete semEl._autoFocusId; } else if (semEl._autoFocusId && h.focusMirrorEl === semEl) { semEl.id = semEl._autoFocusId; } else { delete semEl._autoFocusId; semEl.removeAttribute('id'); }
     if (listTag && el.getAttribute('id') !== null) el.removeAttribute('id');
     if (semTag === 'main' || item.o === 'main') {
         if (item.i) {
@@ -6275,6 +6275,7 @@ function syncA11yPatch(h, patch) {
     if (prevActivePath) focusMirrorNode(h, h.a11yByPath.get(prevActivePath));
     syncHoverLink(h);
     syncAutoTextboxHandoff(h);
+    resyncMirrorFocus(h);
 }
 
 function syncAutoTextboxHandoff(h) {
@@ -6346,6 +6347,7 @@ export function syncA11y(h, json) {
     if (prevActivePath) focusMirrorNode(h, h.a11yByPath.get(prevActivePath));
     syncHoverLink(h);
     syncAutoTextboxHandoff(h);
+    resyncMirrorFocus(h);
 }
 
 // An app's focus (`Runtime::web_a11y_focus`), for a reader: the browser's own focus stays on the
@@ -6476,6 +6478,75 @@ function syncFocusOwnership(h, owner) {
         if (target !== owner) setOwnsToken(target, id, false);
     }
     if (owner) setOwnsToken(owner, id, true);
+}
+
+function isVisibleInA11yMirror(h, el) {
+    if (!el || !h.a11y || el === h.a11y) return false;
+    let cur = el;
+    while (cur && cur !== h.a11y) {
+        if (cur.getAttribute?.('aria-hidden') === 'true' || cur.hasAttribute?.('inert')) return false;
+        cur = cur.parentNode ?? cur.parentElement ?? null;
+    }
+    return cur === h.a11y;
+}
+
+function resolveMirrorFocusTarget(h, f, fieldOwns) {
+    if (fieldOwns || !f || typeof f.p !== 'string' || !f.p || f.sec || f.sel || f.o === 'textbox') {
+        return null;
+    }
+    const raw = h.a11yByPath.get(f.p);
+    if (!raw || raw._a11yAction) return null;
+    const target = raw._scrollContent || raw;
+    return isVisibleInA11yMirror(h, target) ? target : null;
+}
+
+function setMirrorFocusOwnership(h, active) {
+    if (!h.a11y) return;
+    if (active) {
+        if (!h.a11y.id) h.a11y.id = `rune-a11y-${h.instanceId}`;
+        setOwnsToken(h.canvas, h.a11y.id, true);
+    } else if (h.a11y.id) {
+        setOwnsToken(h.canvas, h.a11y.id, false);
+    }
+}
+
+function clearMirrorFocusTarget(h) {
+    const prev = h.focusMirrorEl;
+    if (prev) {
+        h.focusMirrorEl = null;
+        if (prev._autoFocusId && prev.id === prev._autoFocusId) {
+            prev.removeAttribute('id');
+        }
+        delete prev._autoFocusId;
+    }
+    setMirrorFocusOwnership(h, false);
+}
+
+function patchMirrorFocusRect(h, el, rect) {
+    if (!el || el.parentNode !== h.a11y || !Array.isArray(rect) || rect.length < 4) return;
+    const [rawX, rawY, rawW, rawH] = rect;
+    if (!Number.isFinite(rawX) || !Number.isFinite(rawY) || !Number.isFinite(rawW) || !Number.isFinite(rawH)) return;
+    el.style.left = `${round1(rawX)}px`;
+    el.style.top = `${round1(rawY)}px`;
+    el.style.width = `${rawW > 0 ? round1(rawW) : 0}px`;
+    el.style.height = `${rawH > 0 ? round1(rawH) : 0}px`;
+    el._css = '';
+}
+
+function resyncMirrorFocus(h) {
+    if (!h.focusActive || !h.focusLastJson || !h.focusLastPath || h.focusOwner !== h.canvas) return;
+    const current = h.focusMirrorEl;
+    const mapped = h.a11yByPath.get(h.focusLastPath);
+    if (current) {
+        const stillSame = mapped === current || mapped?._scrollContent === current;
+        if (!stillSame || !isVisibleInA11yMirror(h, current)) {
+            focusA11y(h, h.focusLastJson);
+        } else if (current.id && h.canvas.getAttribute('aria-activedescendant') !== current.id) {
+            h.canvas.setAttribute('aria-activedescendant', current.id);
+        }
+    } else if (mapped) {
+        focusA11y(h, h.focusLastJson);
+    }
 }
 
 function focusSemanticSignature(f) {
@@ -6609,10 +6680,13 @@ export function focusA11y(h, json) {
         h.textarea.removeAttribute('aria-activedescendant');
         h.input.removeAttribute('aria-activedescendant');
         syncFocusOwnership(h, null);
+        clearMirrorFocusTarget(h);
         h.focusActive = false;
         h.focusSemSig = '';
         h.focusOwner = null;
         h.focusFieldKey = '';
+        h.focusLastJson = null;
+        h.focusLastPath = '';
         syncFocusWrappers(h, null);
         for (const p of h.focusProxies) clearFocusProxy(p);
         syncFieldA11y(h, h.textarea, null, h.textInputLabel);
@@ -6629,10 +6703,13 @@ export function focusA11y(h, json) {
         h.textarea.removeAttribute('aria-activedescendant');
         h.input.removeAttribute('aria-activedescendant');
         syncFocusOwnership(h, null);
+        clearMirrorFocusTarget(h);
         h.focusActive = false;
         h.focusSemSig = '';
         h.focusOwner = null;
         h.focusFieldKey = '';
+        h.focusLastJson = null;
+        h.focusLastPath = '';
         syncFocusWrappers(h, null);
         for (const p of h.focusProxies) clearFocusProxy(p);
         if (h.automation && activeAutoTextbox(h)) {
@@ -6657,11 +6734,15 @@ export function focusA11y(h, json) {
     const owner = fieldOwns ? activeText : h.canvas;
     const focusFieldKey = fieldOwns ? (h.key || '') : '';
     const nextSemSig = focusSemanticSignature(f);
-    if (h.focusActive && h.focusSemSig === nextSemSig && h.focusOwner === owner && h.focusFieldKey === focusFieldKey) {
-        // Geometry-only movement (scroll, zoom, resize, live_offset): reposition the active proxy
+    const mirrorEl = resolveMirrorFocusTarget(h, f, fieldOwns);
+    h.focusLastJson = json;
+    h.focusLastPath = !fieldOwns && typeof f.p === 'string' ? f.p : '';
+    if (h.focusActive && h.focusSemSig === nextSemSig && h.focusOwner === owner && h.focusFieldKey === focusFieldKey && h.focusMirrorEl === mirrorEl) {
+        // Geometry-only movement (scroll, zoom, resize, live_offset): reposition the active target
         // in place without flipping focusTurn or rewriting aria-activedescendant so AT does not
         // re-announce the same focused control.
-        setFocusProxyRect(h.focusProxies[h.focusTurn], f.r);
+        if (mirrorEl) patchMirrorFocusRect(h, mirrorEl, f.r);
+        else setFocusProxyRect(h.focusProxies[h.focusTurn], f.r);
         return;
     }
     const inactiveText = activeText === h.input ? h.textarea : h.input;
@@ -6689,6 +6770,30 @@ export function focusA11y(h, json) {
             testId: f.fti || undefined,
         });
     }
+    if (mirrorEl) {
+        if (h.focusMirrorEl && h.focusMirrorEl !== mirrorEl) clearMirrorFocusTarget(h);
+        syncFocusWrappers(h, null);
+        for (const p of h.focusProxies) clearFocusProxy(p);
+        if (!mirrorEl.id) {
+            const autoId = `rune-a11y-node-${h.instanceId}-${++h.a11yAutoId}`;
+            mirrorEl.id = autoId;
+            mirrorEl._autoFocusId = autoId;
+        }
+        patchMirrorFocusRect(h, mirrorEl, f.r);
+        clearMirrorSelection(h);
+        inactiveText.removeAttribute('aria-activedescendant');
+        activeText.removeAttribute('aria-activedescendant');
+        syncFocusOwnership(h, null);
+        setMirrorFocusOwnership(h, true);
+        h.canvas.setAttribute('aria-activedescendant', mirrorEl.id);
+        h.focusMirrorEl = mirrorEl;
+        h.focusActive = true;
+        h.focusSemSig = nextSemSig;
+        h.focusOwner = owner;
+        h.focusFieldKey = focusFieldKey;
+        return;
+    }
+    clearMirrorFocusTarget(h);
     syncFocusWrappers(h, f);
     clearFocusProxy(h.focusProxies[h.focusTurn]);
     h.focusTurn ^= 1;
@@ -8912,10 +9017,13 @@ export function destroy(h) {
         h.a11yStyle = null;
     }
     syncFocusOwnership(h, null);
+    clearMirrorFocusTarget(h);
     h.focusActive = false;
     h.focusSemSig = '';
     h.focusOwner = null;
     h.focusFieldKey = '';
+    h.focusLastJson = null;
+    h.focusLastPath = '';
     if (h.focusProxies) {
         for (const p of h.focusProxies) p.remove();
         h.focusProxies = null;
