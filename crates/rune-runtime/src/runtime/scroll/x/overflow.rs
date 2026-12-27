@@ -295,7 +295,7 @@ impl RuntimeCore {
                 return;
             }
             let (margin, id) = (
-                f64::from(self.tree.node(v).scroll_edges.margin),
+                scroll_edge::reveal_margins_x(self.tree.node(v)),
                 self.tree.node(v).id,
             );
             let max = super::super::snap::clamp_max(self.scroll_overflow_x(v));
@@ -307,16 +307,16 @@ impl RuntimeCore {
                 st.x.offset
             };
             let raw_offset =
-                scroll_edge::reveal(cur, left, width, viewport, margin).clamp(0.0, max);
+                scroll_edge::reveal_sides(cur, left, width, viewport, margin).clamp(0.0, max);
             let offset = if estimated {
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                     st.snap.clear_axis(true);
                 }
                 raw_offset
             } else if pass > 0 || (raw_offset - cur).abs() > 1e-6 {
-                let eff_margin = margin.min(((viewport - width) / 2.0).max(0.0));
-                let vis_lo = left + width + eff_margin - viewport;
-                let vis_hi = left - eff_margin;
+                let (ms, me) = scroll_edge::clamp_reveal_margins(margin, width, viewport);
+                let vis_lo = left + width + me - viewport;
+                let vis_hi = left - ms;
                 self.snap_reveal_target(v, true, raw_offset, (vis_lo, vis_hi), max)
             } else {
                 cur

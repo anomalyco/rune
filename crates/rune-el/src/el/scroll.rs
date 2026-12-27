@@ -185,7 +185,13 @@ impl El {
         };
         /// On a scroll viewport, the space [`Tx::scroll_into_view`] leaves between a revealed row and
         /// the edge it scrolls to, like CSS `scroll-padding`. The content's own ends still stop flush.
+        /// For independent per-edge insets, use [`El::scroll_margin_sides`] or [`El::scroll_padding_sides`].
         [el(e)] scroll_margin(pts: f32) => e.cold_mut().scroll_edges.margin = pts.max(0.0);
+        /// On a scroll viewport, per-edge reveal insets `[top, right, bottom, left]` in points for
+        /// [`Tx::scroll_into_view`], focus reveals, and caret reveals. Shares storage with
+        /// [`El::scroll_padding_sides`] (CSS `scroll-padding`) and overrides [`El::scroll_margin`].
+        /// Negative and non-finite values clamp to `0.0`; the content's own ends still stop flush.
+        [el(e)] scroll_margin_sides(sides: [f32; 4]) => e.set_scroll_padding_sides(sides);
         /// On a vertical scroll viewport, keep the row at the top of the view where it is when a
         /// commit changes the content above it (rows inserted, removed, grown or reflowed by a new
         /// width), as CSS `overflow-anchor: auto` does in a browser. The anchor is the first

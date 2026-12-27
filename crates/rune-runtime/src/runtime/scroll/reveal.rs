@@ -103,11 +103,11 @@ fn row_index(list: &VirtualList, candidate: &str) -> Option<usize> {
 
 /// The offset that centres `[top, top + height)` in the viewport, or that scrolls it into view
 /// from `offset`, before clamping.
-#[doc(hidden)] pub fn place(center: bool, offset: f64, top: f64, height: f64, viewport: f64, margin: f64) -> f64 {
+#[doc(hidden)] pub fn place(center: bool, offset: f64, top: f64, height: f64, viewport: f64, margin: (f64, f64)) -> f64 {
     if center {
         (top - ((viewport - height) * 0.5).max(0.0)).max(0.0)
     } else {
-        scroll_edge::reveal(offset, top, height, viewport, margin)
+        scroll_edge::reveal_sides(offset, top, height, viewport, margin)
     }
 }
 
@@ -554,7 +554,7 @@ impl RuntimeCore {
         let (path, top, height, viewport, laid_top, laid_h, laid_end) = geometry?;
         // Stuck headers cover the viewport's top: land the row below them.
         let cover = self.stuck_cover_for(&path, scope, key, highlight)?;
-        let margin = self.node(&path).map_or(0.0, |n| f64::from(n.scroll_edges.margin));
+        let margin = self.node(&path).map_or((0.0, 0.0), scroll_edge::reveal_margins_y);
         let &id = self.tree.path_ids.get(path.as_str())?;
         let s_idx = self.tree.slot_of_id(id)?;
         if self.tree.node(s_idx).hidden() { return None; }
@@ -601,7 +601,7 @@ impl RuntimeCore {
             // Check before interrupting coast or halting so an already-visible `unless_visible`
             // reveal never kills an active momentum coast or glide.
             if r.unless_visible && first && !g.estimated {
-                let reveal_to = scroll_edge::reveal(scroll.offset, g.top, g.height, g.vis_viewport, g.margin).clamp(0.0, scroll.max);
+                let reveal_to = scroll_edge::reveal_sides(scroll.offset, g.top, g.height, g.vis_viewport, g.margin).clamp(0.0, scroll.max);
                 if (reveal_to - scroll.offset).abs() <= 0.5 {
                     let was = Some(Was { id: g.id, offset: scroll.offset, glide: scroll.glide(), viewport: g.viewport });
                     if detach { scroll.release_pin(); }
@@ -630,9 +630,9 @@ impl RuntimeCore {
             }
             raw_offset
         } else if !first || (raw_offset - cur).abs() > 1e-6 {
-            let eff_margin = g.margin.min(((g.vis_viewport - g.height) / 2.0).max(0.0));
-            let vis_lo = g.top + g.height + eff_margin - g.vis_viewport;
-            let vis_hi = g.top - eff_margin;
+            let (ms, me) = scroll_edge::clamp_reveal_margins(g.margin, g.height, g.vis_viewport);
+            let vis_lo = g.top + g.height + me - g.vis_viewport;
+            let vis_hi = g.top - ms;
             self.snap_reveal_target(g.s_idx, false, raw_offset, (vis_lo, vis_hi), g.max)
         } else {
             cur
@@ -784,7 +784,7 @@ struct RevealGeometry {
     laid_top: f64,
     laid_h: f64,
     laid_end: f64,
-    #[doc(hidden)] pub margin: f64,
+    #[doc(hidden)] pub margin: (f64, f64),
     stick: bool,
     #[doc(hidden)] pub max: f64,
 }
