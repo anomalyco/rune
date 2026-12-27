@@ -424,6 +424,7 @@ fn sample_node_geom(view: SemanticView<'_>, i: usize, h: &mut FxHasher) {
         n.text_cut(view.geom(), view.scale()),
         { let g = view.geom(); g.target_of(n, g.origin(i)) == [0.0; 4] },
         n.hidden(),
+        n.inert(),
         is_tf,
     ])
     .hash(&mut h);

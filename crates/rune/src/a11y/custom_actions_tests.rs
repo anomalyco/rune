@@ -261,7 +261,9 @@ fn custom_actions_blocked_when_disabled_inert_or_modal_occluded_and_do_not_deleg
     assert!(ok.supports_action(Ak::CustomAction));
     let open_id = ok.custom_actions()[0].id;
 
-    for blocked in ["disabled", "aria-disabled", "inert"] {
+    assert!(!tree.nodes.iter().any(|(_, n)| n.author_id() == Some("inert")), "inert node must be omitted from a11y tree");
+    assert!(!rt.accessibility_action("inert", Ak::CustomAction, Some(ActionData::CustomAction(open_id))), "inert must refuse Action::CustomAction");
+    for blocked in ["disabled", "aria-disabled"] {
         let n = node_by_key(&tree, blocked);
         assert!(!n.supports_action(Ak::CustomAction), "{blocked} must not advertise CustomAction");
         assert!(n.custom_actions().is_empty(), "{blocked} must not publish custom_actions");

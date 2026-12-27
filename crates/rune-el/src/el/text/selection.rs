@@ -300,7 +300,8 @@ impl El {
     /// goes to whatever is under it (an ancestor or an element drawn below), along with that
     /// element's cursor. Handlers inside never run from input, nothing inside takes focus (Tab
     /// skips it, a field asking for focus doesn't get it, and focus already inside drops), and
-    /// accessibility reports it inert. `on_layout` and `Cx::layout` still see its rects. For a
+    /// the subtree is omitted from the accessibility tree on native and web. `on_layout` and
+    /// `Cx::layout` still see its rects. For a
     /// document drawn under an editor that takes its presses itself.
     pub fn inert(mut self) -> Self {
         self.flags.set(ElFlags::INERT, true);

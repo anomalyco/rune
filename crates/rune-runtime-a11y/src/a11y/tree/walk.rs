@@ -20,6 +20,7 @@ use crate::runtime::semantic::SemanticView;
 #[doc(hidden)] pub fn own_content_print(n: &Node) -> u64 {
     if n.a11y.hidden
         || n.hidden()
+        || n.inert()
         || n.role() == "list-marker"
         || n.vis.opacity <= 0.01
         || n.is_secure()
@@ -225,6 +226,7 @@ fn control_words(
     if !w.flags.has(WalkFlags::GONE)
         && (n.a11y.hidden
             || n.hidden()
+            || n.inert()
             || n.vis.opacity <= 0.01
             || (ctx.has_exiting && view.is_exiting(n.id))
             || !view.scene_contains(n.id)

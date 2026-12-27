@@ -741,7 +741,7 @@ fn range_value_only_overflow_and_ineligible_nodes_fall_back_cleanly() {
     for (name, live, must_emit) in [
         ("hidden", &hidden_bar, false),
         ("a11y-hidden", &a11y_hidden_bar, false),
-        ("inert", &inert_bar, true),
+        ("inert", &inert_bar, false),
         ("secure", &secure_bar, false),
         ("live-region", &live_bar, true),
         ("nested", &nested_bar, true),
@@ -759,6 +759,7 @@ fn range_value_only_overflow_and_ineligible_nodes_fall_back_cleanly() {
     }
     assert!(mirror.by_key("hidden-bar").is_none());
     assert!(mirror.by_key("a11y-hidden-bar").is_none());
+    assert!(mirror.by_key("inert-bar").is_none());
 
     // Mixing one eligible node with one ineligible node in the same batch falls back cleanly for both.
     bars[0].set(0.875);
@@ -769,7 +770,7 @@ fn range_value_only_overflow_and_ineligible_nodes_fall_back_cleanly() {
     mirror.apply(u_mix);
     mirror.assert_matches_full(&rt, "mixed eligible + inert");
     assert_eq!(mirror.by_key("b-0").unwrap().1.numeric_value(), Some(0.875));
-    assert_eq!(mirror.by_key("inert-bar").unwrap().1.numeric_value(), Some(0.875));
+    assert!(mirror.by_key("inert-bar").is_none());
 }
 
 #[test]
