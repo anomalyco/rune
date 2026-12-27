@@ -65,7 +65,6 @@ pub(crate) struct X11EventProcessor {
     pub(crate) xim: Option<XimManager>,
     pub(crate) xim_needs_poll: bool,
     pub(crate) ime_rx: Receiver<ImeRequest>,
-    pub(crate) pending_ime_events: VecDeque<(u32, ImeEvent, u64)>,
     pub(crate) pending_xim_drained: VecDeque<(XimDrainedEvent, u64)>,
     pub(crate) composing_windows: FxHashSet<u32>,
     pub(crate) ime_generations: FxHashMap<u32, u64>,
@@ -95,7 +94,6 @@ impl X11EventProcessor {
             xim,
             xim_needs_poll,
             ime_rx,
-            pending_ime_events: VecDeque::new(),
             pending_xim_drained: VecDeque::new(),
             composing_windows: FxHashSet::default(),
             ime_generations: FxHashMap::default(),
@@ -114,8 +112,7 @@ impl X11EventProcessor {
     }
 
     pub(crate) fn has_pending_ime_events(&self) -> bool {
-        !self.pending_ime_events.is_empty()
-            || !self.pending_xim_drained.is_empty()
+        !self.pending_xim_drained.is_empty()
             || self.xim.as_ref().is_some_and(XimManager::has_queued_events)
     }
 
@@ -140,7 +137,8 @@ impl X11EventProcessor {
         if let Some(xim) = self.xim.as_ref() {
             while let Some((win, ev)) = xim.try_recv_event() {
                 let generation = self.ime_generation(win);
-                self.pending_ime_events.push_back((win, ev, generation));
+                self.pending_xim_drained
+                    .push_back((XimDrainedEvent::Ime(win, ev), generation));
             }
         }
     }
@@ -192,7 +190,7 @@ impl X11EventProcessor {
         self.xim_needs_poll = false;
         for item in drained {
             let win = match &item {
-                XimDrainedEvent::Commit(w, _) => *w,
+                XimDrainedEvent::Ime(w, _) | XimDrainedEvent::Commit(w, _) => *w,
                 XimDrainedEvent::ReplayedKey { window, .. } => *window,
             };
             let generation = self.ime_generation(win);
@@ -214,56 +212,6 @@ impl X11EventProcessor {
             self.collect_xim_queue();
         }
 
-        let ime_count = self.pending_ime_events.len();
-        for _ in 0..ime_count {
-            self.process_ime_requests();
-            let Some((win, ev, generation)) = self.pending_ime_events.pop_front() else {
-                break;
-            };
-            let is_current = generation == self.ime_generation(win);
-            let is_focused = self.active_window == Some(win);
-            let is_allowed = self.xim.as_ref().is_some_and(|xim| xim.is_ime_allowed(win));
-            let wid = make_window_id(win);
-            let translated = match ev {
-                ImeEvent::Enabled => WindowEvent::Ime(Ime::Enabled),
-                ImeEvent::Start => {
-                    if !is_current || !is_focused || !is_allowed {
-                        self.composing_windows.remove(&win);
-                        continue;
-                    }
-                    self.composing_windows.insert(win);
-                    WindowEvent::Ime(Ime::Preedit(String::new(), Some((0, 0))))
-                }
-                ImeEvent::Update(text, pos) => {
-                    if !is_current
-                        || !is_focused
-                        || !is_allowed
-                        || !self.composing_windows.contains(&win)
-                    {
-                        continue;
-                    }
-                    WindowEvent::Ime(Ime::Preedit(text, Some((pos, pos))))
-                }
-                ImeEvent::End => {
-                    if !is_current {
-                        continue;
-                    }
-                    self.composing_windows.remove(&win);
-                    if !is_focused || !is_allowed {
-                        continue;
-                    }
-                    WindowEvent::Ime(Ime::Preedit(String::new(), None))
-                }
-                ImeEvent::Disabled => {
-                    if is_current {
-                        self.composing_windows.remove(&win);
-                    }
-                    WindowEvent::Ime(Ime::Disabled)
-                }
-            };
-            emit(wid, translated);
-        }
-
         let xim_count = self.pending_xim_drained.len();
         for _ in 0..xim_count {
             self.process_ime_requests();
@@ -271,6 +219,20 @@ impl X11EventProcessor {
                 break;
             };
             match item {
+                XimDrainedEvent::Ime(win, ev) => {
+                    let is_current = generation == self.ime_generation(win);
+                    let is_active = self.active_window == Some(win)
+                        && self.xim.as_ref().is_some_and(|xim| xim.is_ime_allowed(win));
+                    if let Some(translated) = translate_ime_event(
+                        &mut self.composing_windows,
+                        win,
+                        ev,
+                        is_current,
+                        is_active,
+                    ) {
+                        emit(make_window_id(win), translated);
+                    }
+                }
                 XimDrainedEvent::Commit(win, text) => {
                     let is_current = generation == self.ime_generation(win);
                     let is_focused = self.active_window == Some(win);
@@ -744,6 +706,57 @@ pub(crate) fn is_keymap_reload_event(event: &XrbEvent) -> bool {
         XrbEvent::XkbNewKeyboardNotify(_) | XrbEvent::XkbMapNotify(_) => true,
         XrbEvent::MappingNotify(ev) => is_keyboard_mapping_notify(ev),
         _ => false,
+    }
+}
+
+/// Translates one XIM callback [`ImeEvent`] and updates `composing_windows`.
+///
+/// `is_active` is `true` when `win` is both focused and currently allowed to use IME.
+pub(super) fn translate_ime_event(
+    composing_windows: &mut FxHashSet<u32>,
+    win: u32,
+    ev: ImeEvent,
+    is_current: bool,
+    is_active: bool,
+) -> Option<WindowEvent> {
+    match ev {
+        ImeEvent::Enabled => Some(WindowEvent::Ime(Ime::Enabled)),
+        ImeEvent::Start => {
+            if !is_current || !is_active {
+                composing_windows.remove(&win);
+                return None;
+            }
+            composing_windows.insert(win);
+            Some(WindowEvent::Ime(Ime::Preedit(String::new(), Some((0, 0)))))
+        }
+        ImeEvent::Update(text, pos) => {
+            if !is_current || !is_active {
+                return None;
+            }
+            if text.is_empty() {
+                if !composing_windows.contains(&win) {
+                    return None;
+                }
+            } else {
+                // XIM servers such as IBus Hangul can keep the preedit session open across
+                // `XIM_COMMIT` and send `XIM_PREEDIT_DRAW` without a fresh `Start`.
+                composing_windows.insert(win);
+            }
+            Some(WindowEvent::Ime(Ime::Preedit(text, Some((pos, pos)))))
+        }
+        ImeEvent::End => {
+            if !is_current {
+                return None;
+            }
+            composing_windows.remove(&win);
+            is_active.then(|| WindowEvent::Ime(Ime::Preedit(String::new(), None)))
+        }
+        ImeEvent::Disabled => {
+            if is_current {
+                composing_windows.remove(&win);
+            }
+            Some(WindowEvent::Ime(Ime::Disabled))
+        }
     }
 }
 

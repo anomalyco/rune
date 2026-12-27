@@ -1,0 +1,1 @@
+- Linux X11 IME (`rune-window`): drain XIM preedit callbacks, commits, and replayed keys in a single arrival-ordered FIFO queue and allow current non-empty preedit updates to continue composition after a commit without a fresh `Start`, preventing commits from wiping the next composing syllable (such as Korean Hangul under IBus).
