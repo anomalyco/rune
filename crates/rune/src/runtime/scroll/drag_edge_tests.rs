@@ -869,3 +869,119 @@ fn payload_drag_hover_updates_on_wheel_and_programmatic_scroll_with_still_pointe
     assert_eq!(rt.state.dropped, Some(8));
     assert_eq!(rt.state.ended, Some(PayloadDragOutcome::Dropped));
 }
+
+#[derive(Default)]
+struct FileListState {
+    config: Option<DragAutoScroll>,
+    single_zone: bool,
+    hovered: Vec<(usize, bool)>,
+    dropped: Option<usize>,
+}
+
+fn file_list_view(s: &FileListState, _: &mut Cx<FileListState>) -> El {
+    let body = if s.single_zone {
+        el().key("zone").size(220.0, 1200.0).on_drop_files(|s: &mut FileListState, _, _| s.dropped = Some(0))
+    } else {
+        col().key("list").w_full().children((0..20).map(|i| {
+            el().key(format!("r{i}"))
+                .w_full()
+                .h(40.0)
+                .on_drop_hover(move |s: &mut FileListState, over, _| s.hovered.push((i, over)))
+                .on_drop_files(move |s: &mut FileListState, _, _| s.dropped = Some(i))
+        }))
+    };
+    let mut vp = col().key("scroll").size(220.0, 240.0).scroll(ScrollSpec { stick_bottom: false });
+    if let Some(cfg) = s.config {
+        vp = vp.scroll_drag_auto_scroll(cfg);
+    }
+    vp.child(body)
+}
+
+#[test]
+fn external_file_drag_auto_scrolls_edges_and_refreshes_hover() {
+    let file = || vec![std::path::PathBuf::from("a.txt")];
+    let mut rt = Runtime::new(FileListState::default(), file_list_view, (220.0, 240.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // No prior pointer_move: OS file drags arrive without regular pointer coordinates.
+    rt.drag_files(file(), Some((100.0, 230.0)));
+    assert!(rt.core().drag_edge_scroll_active());
+    assert!(!rt.core().has_app_drag_pending());
+    // A stray OS CursorLeft during an external drag must not stop edge auto-scroll.
+    rt.pointer_leave();
+    assert!(rt.core().drag_edge_scroll_active());
+
+    let (mut prev, mut reached_end, mut hovers) = (0.0, false, Vec::new());
+    for _ in 0..240 {
+        let animating = rt.frame(1.0 / 60.0);
+        let (off, max) = scroll_y(&rt, "scroll");
+        assert!(off >= prev - 1e-6 && off <= max + 1e-6, "monotone & clamped: {off} / {max}");
+        if let Some(h) = rt.drop_hovered() && hovers.last() != Some(&h) {
+            hovers.push(h);
+        }
+        prev = off;
+        if (off - max).abs() <= 1e-3 {
+            if !animating { reached_end = true; break; }
+        } else {
+            assert!(animating || rt.wake_deadline().is_some(), "must keep waking while scrolling");
+        }
+    }
+    assert!(reached_end, "should scroll to bottom and settle idle");
+    assert!(hovers.len() >= 5, "drop hover should track scrolled rows: {hovers:?}");
+    assert_eq!(rt.drop_hovered().as_deref(), Some("r19"));
+    assert_eq!(rt.state.hovered.last(), Some(&(19, true)));
+    assert_eq!(rt.wake_deadline(), None, "no idle wake once resting at scroll limit");
+
+    // Moving to the top edge scrolls back up; moving to center stops cleanly.
+    assert!(rt.drag_files_to(Some((100.0, 10.0))));
+    for _ in 0..10 { rt.frame(1.0 / 60.0); }
+    let mid = scroll_y(&rt, "scroll").0;
+    assert!(mid < prev - 10.0, "expected upward scroll from {prev}, got {mid}");
+    let _ = rt.drag_files_to(Some((100.0, 120.0)));
+    assert!(!rt.core().drag_edge_scroll_active());
+    settle(&mut rt);
+    assert!((scroll_y(&rt, "scroll").0 - mid).abs() <= 1e-3);
+
+    // Dropping while auto-scrolling stops edge scroll and lands on the hovered row.
+    assert!(rt.drag_files_to(Some((100.0, 230.0))));
+    for _ in 0..240 {
+        let animating = rt.frame(1.0 / 60.0);
+        let (off, max) = scroll_y(&rt, "scroll");
+        if (off - max).abs() <= 1e-3 && !animating { break; }
+    }
+    rt.drop_files(file(), Some((100.0, 230.0)));
+    assert!(!rt.core().drag_edge_scroll_active());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.dropped, Some(19));
+}
+
+#[test]
+fn external_file_drag_edge_scroll_wakes_same_target_stops_on_leave_and_respects_disabled() {
+    let file = || vec![std::path::PathBuf::from("a.txt")];
+    let mut rt = Runtime::new(FileListState { single_zone: true, ..Default::default() }, file_list_view, (220.0, 240.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    rt.drag_files(file(), Some((100.0, 120.0)));
+    settle(&mut rt);
+    assert!(!rt.core().drag_edge_scroll_active());
+
+    // Entering the edge band inside one target with no on_drop_move still returns true to wake.
+    assert!(rt.drag_files_to(Some((100.0, 230.0))));
+    assert!(!rt.drag_files_to(Some((100.0, 230.0))), "stationary sample while running needs no extra wake");
+    for _ in 0..6 { rt.frame(1.0 / 60.0); }
+    assert!(scroll_y(&rt, "scroll").0 > 0.0);
+
+    // Coordinate-less update and leave both stop edge auto-scroll.
+    let _ = rt.drag_files_to(None);
+    assert!(!rt.core().drag_edge_scroll_active());
+    assert!(rt.drag_files_to(Some((100.0, 230.0))));
+    rt.drag_files_leave();
+    assert!(!rt.core().drag_edge_scroll_active());
+
+    // DragAutoScroll::disabled() opts a viewport out for external drags too.
+    let mut off_rt = Runtime::new(FileListState { config: Some(DragAutoScroll::disabled()), ..Default::default() }, file_list_view, (220.0, 240.0), Env::new(true, 1.0));
+    settle(&mut off_rt);
+    off_rt.drag_files(file(), Some((100.0, 230.0)));
+    for _ in 0..10 { off_rt.frame(1.0 / 60.0); }
+    assert!(!off_rt.core().drag_edge_scroll_active());
+    assert_eq!(scroll_y(&off_rt, "scroll").0, 0.0);
+}

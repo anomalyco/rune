@@ -166,6 +166,11 @@ impl capture::PointerState {
     #[doc(hidden)] pub fn dragging_files(&self) -> bool { self.file_drag.over.is_some() }
 
     #[inline]
+    #[doc(hidden)] pub fn file_drag_pos(&self) -> Option<(f32, f32)> {
+        self.file_drag.over.as_ref().and_then(|o| o.at)
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn files_held(&self) -> bool { matches!(self.file_drag.hold, FileHold::Released) }
 
     /// Drops the drag's target and the hover callback it would hear `false` on, unheard: their
@@ -254,13 +259,35 @@ impl RuntimeCore {
             id, payload: payload.clone(), at, meta, last_moved: None, aimed, within_aimed,
             checked_commit: self.commit.commits, move_queued: false, tx_op_override: None, tx_desc_override: None, feedback: None,
         });
+        self.sync_file_drag_edge_scroll(at);
         self.frame.queue.push(Action::Files(FileEvent::Hover(Box::new(FileHover { id, payload, at, meta }))));
+    }
+
+    /// Arms, updates, or stops viewport edge auto-scroll for the active external drag.
+    /// Returns `true` when edge auto-scroll just started running (or stopped with a pending
+    /// scroll snap) so the host schedules a frame.
+    fn sync_file_drag_edge_scroll(&mut self, at: Option<(f32, f32)>) -> bool {
+        let was_running = self.scroll.drag_edge.running();
+        let was_active = self.scroll.drag_edge.active();
+        match at {
+            Some((x, y)) => self.drag_edge_scroll_moved(x, y),
+            None => self.stop_file_drag_edge_scroll(),
+        }
+        (!was_running && self.scroll.drag_edge.running())
+            || (was_active && !self.scroll.drag_edge.active() && self.has_due_scroll_snap())
+    }
+
+    fn stop_file_drag_edge_scroll(&mut self) {
+        if !crate::app_drag::is_globally_active() && self.pointer.press.held().is_none() {
+            self.stop_drag_edge_scroll();
+        }
     }
 
     /// The file drag is at `at`, with the files it entered with. Queues a step, and returns
     /// true, only when that changes the drop target or `on_drop_hover_within` set, moves over a
     /// target or ancestor that follows it (`El::on_drop_move` / `El::on_drop_move_within`, once
-    /// a frame), or moves/commits over a hit chain with `El::accepts_drag` / `El::drop_feedback`.
+    /// a frame), moves/commits over a hit chain with `El::accepts_drag` / `El::drop_feedback`, or
+    /// starts viewport edge auto-scroll (or leaves it with a due scroll snap).
     pub fn drag_files_to(&mut self, at: Option<(f32, f32)>) -> bool {
         let Some(meta) = self.pointer.file_drag.over.as_ref().map(|o| o.meta) else { return false };
         self.drag_files_to_with(at, meta.mods, meta.allowed)
@@ -328,23 +355,28 @@ impl RuntimeCore {
         if content_moved && (need_hover || want_move) {
             over.last_moved = None;
         }
-        if need_hover || (at.is_none() && (had_external_caret || dropped_hover)) {
+        let queued = if need_hover || (at.is_none() && (had_external_caret || dropped_hover)) {
             if let Some(target) = next_aimed { over.aimed = Some(target); }
             over.within_aimed = within;
             self.frame.queue.push(Action::Files(FileEvent::Hover(Box::new(FileHover { id, payload, at, meta }))));
-            return true;
-        }
-        if want_move && !std::mem::replace(&mut over.move_queued, true) {
+            true
+        } else if want_move && !std::mem::replace(&mut over.move_queued, true) {
             self.frame.queue.push(Action::Files(FileEvent::Move));
-            return true;
-        }
-        false
+            true
+        } else {
+            false
+        };
+        let edge_woke = !content_moved
+            && (moved || !self.scroll.drag_edge.active())
+            && self.sync_file_drag_edge_scroll(at);
+        queued || edge_woke
     }
 
     /// The file drag left the window, was cancelled, or the window hid.
     pub fn drag_files_leave(&mut self) {
         self.edit.text_drag.set_external_caret(None);
         if self.pointer.file_drag.over.take().is_none() { return; }
+        self.stop_file_drag_edge_scroll();
         self.frame.queue.push(Action::Files(FileEvent::Leave));
     }
 
@@ -474,6 +506,11 @@ impl RuntimeCore {
         match event {
             FileEvent::Hover(hover) => {
                 let FileHover { id, payload, at, meta } = *hover;
+                if !self.scroll.drag_edge.active()
+                    && let Some((x, y)) = self.pointer.file_drag_pos()
+                {
+                    self.drag_edge_scroll_moved(x, y);
+                }
                 self.hover_files(app, id, &payload, at, meta, true, tx)
             }
             FileEvent::Move => {

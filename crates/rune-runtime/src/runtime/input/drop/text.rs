@@ -117,6 +117,9 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub fn take_over_for_drop(&mut self) -> (FileDragId, Option<(String, Option<DragOperation>)>) {
         let prev = self.pointer.file_drag.over.take();
+        if prev.is_some() {
+            self.stop_file_drag_edge_scroll();
+        }
         let id = prev.as_ref().map(|o| o.id).unwrap_or_else(|| self.pointer.file_drag.alloc_id());
         let prev_override = prev.and_then(|o| {
             let aim = o.aimed.flatten()?;

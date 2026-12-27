@@ -273,7 +273,11 @@ impl RuntimeCore {
     /// Reconciles cross-window drag outcomes and stale hovers at the start of a frame.
     /// Zero lock acquisition when this window is neither dragging nor hovering a drop target.
     #[doc(hidden)] pub fn sync_remote_app_drag(&mut self) {
-        if self.scroll.drag_edge.active() && !global::is_globally_active() && self.pointer.press.held().is_none() {
+        if self.scroll.drag_edge.active()
+            && !global::is_globally_active()
+            && self.pointer.file_drag_pos().is_none()
+            && self.pointer.press.held().is_none()
+        {
             self.stop_drag_edge_scroll();
         }
         if self.pointer.app_drag.is_idle() && !self.pointer.app_drag.has_hover() {
@@ -306,7 +310,10 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn has_app_drag_pending(&self) -> bool {
         if self.pointer.app_drag.preview.has_stale_drawn()
-            || (self.scroll.drag_edge.active() && !global::is_globally_active() && self.pointer.press.held().is_none())
+            || (self.scroll.drag_edge.active()
+                && !global::is_globally_active()
+                && self.pointer.file_drag_pos().is_none()
+                && self.pointer.press.held().is_none())
         {
             return true;
         }

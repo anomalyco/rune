@@ -121,7 +121,9 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn host_clear_cross_window_app_drag_hover(&mut self) {
-        if self.app.rt().has_app_drag_hover() || self.app.rt().drag_edge_scroll_active() {
+        if self.app.rt().has_app_drag_hover()
+            || (self.app.rt().drag_edge_scroll_active() && !self.app.rt().dragging_files())
+        {
             self.app.rt_mut().pointer_leave();
             if let Some(w) = self.shown_win() { w.request_redraw(); }
         }

@@ -121,12 +121,7 @@ impl RuntimeCore {
         allowed: DragOperations,
         operation: Option<DragOperation>,
     ) {
-        let prev = self.pointer.file_drag.over.take();
-        let id = prev.as_ref().map(|o| o.id).unwrap_or_else(|| self.pointer.file_drag.alloc_id());
-        let prev_override = prev.and_then(|o| {
-            let aim = o.aimed.flatten()?;
-            o.tx_op_override.map(|op| (aim.0, op))
-        });
+        let (id, prev_override) = self.take_over_for_drop();
         self.frame.queue.push(Action::Files(FileEvent::Drop(Box::new(FileDrop {
             id,
             content: DropContent::Handles(handles.into()),

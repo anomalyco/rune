@@ -505,7 +505,7 @@ impl RuntimeCore {
         let drag_edge_queued = self.laid_drag_edge_scroll();
         post_anim |= drag_edge_queued;
         let refresh_app_drag = !drag_edge_queued && crate::app_drag::is_globally_active();
-        let refresh_file_drag = self.dragging_files();
+        let refresh_file_drag = !drag_edge_queued && self.dragging_files();
         if refresh_app_drag || refresh_file_drag {
             let frame_id = self.frame.last_outer_frame_id();
             if scroll_anim

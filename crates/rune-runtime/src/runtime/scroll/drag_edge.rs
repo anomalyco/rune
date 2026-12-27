@@ -1,8 +1,9 @@
 //! Frame-paced edge auto-scroll of the scroll viewport(s) under the pointer during an active
-//! in-app drag.
+//! in-app or external drag.
 //!
-//! While an in-app payload drag (`El::on_drag_payload` / `El::drag_payload`) — or a held
-//! `El::on_drag` press over a viewport opted in with `DragAutoScroll::on_pointer_drag(true)` —
+//! While an in-app payload drag (`El::on_drag_payload` / `El::drag_payload`), an external OS drag
+//! (files, text, handles, or MIME offers), or a held `El::on_drag` press over a viewport opted in
+//! with `DragAutoScroll::on_pointer_drag(true)`
 //! holds the pointer inside a scroll viewport's edge zone, the shared edge pump
 //! ([`crate::runtime::edge_pump`]) steps the viewport by elapsed frame time (`dt`, capped at
 //! 50 ms), clamping to its scroll bounds on both vertical and horizontal axes (respecting RTL
@@ -20,11 +21,13 @@ use crate::runtime::edge_pump;
 
 use super::*;
 
-/// Which kind of in-app drag is currently driving edge auto-scroll.
+/// Which kind of drag is currently driving edge auto-scroll.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragKind {
     /// Active process-global in-app payload drag (`El::on_drag_payload` / `El::drag_payload`).
     Payload,
+    /// Active external OS drag (files, text, handles, or MIME offers) hovering this window.
+    External,
     /// Held `El::on_drag` press (only scrolls viewports opted in via `on_pointer_drag(true)`).
     PointerDrag,
 }
@@ -290,16 +293,30 @@ impl RuntimeCore {
         self.scroll.drag_edge.active()
     }
 
-    /// Whether an in-app drag (payload drag, or held `on_drag` press) is currently active in this
-    /// window.
+    /// Whether a drag (in-app payload drag, external OS drag, or held `on_drag` press) is
+    /// currently active in this window.
     fn active_drag_kind(&self) -> Option<DragKind> {
         if crate::app_drag::is_globally_active() {
             return (!self.pointer.left() && self.pointer.pos.is_some()).then_some(DragKind::Payload);
+        }
+        if self.pointer.file_drag_pos().is_some() {
+            return Some(DragKind::External);
         }
         let pointer_drag = self.pointer.press_held().is_some_and(|h| h.drag_handler.is_some())
             && !self.edit.selectable.phase.dragging()
             && !self.edit.input_click.captured();
         pointer_drag.then_some(DragKind::PointerDrag)
+    }
+
+    /// Current window-space point of the drag driving edge auto-scroll. External OS drags track
+    /// their own position independently of `pointer.pos` / `pointer.left()`.
+    fn active_drag_pos(&self) -> Option<(f32, f32)> {
+        match self.active_drag_kind()? {
+            DragKind::External => self.pointer.file_drag_pos(),
+            DragKind::Payload | DragKind::PointerDrag => {
+                self.pointer.pos.filter(|_| !self.pointer.left())
+            }
+        }
     }
 
     /// Pointer moved to `(x, y)` (or a drag started at `(x, y)`): arm, continue, or stop drag edge
@@ -326,7 +343,7 @@ impl RuntimeCore {
         let Some(attempt) = self.scroll.drag_edge.attempt() else {
             return;
         };
-        let Some((x, y)) = self.pointer.pos.filter(|_| !self.pointer.left()) else {
+        let Some((x, y)) = self.active_drag_pos() else {
             self.stop_drag_edge_scroll();
             return;
         };
@@ -376,9 +393,7 @@ impl RuntimeCore {
             return false;
         }
         let edges = self
-            .pointer
-            .pos
-            .filter(|_| !self.pointer.left())
+            .active_drag_pos()
             .map_or_default(|(px, py)| self.drag_edges_at(px, py));
         let effects = self.scroll.drag_edge.step(Event::Extent { now: self.clock, edges });
         self.carry_drag_edge_scroll(effects)
@@ -469,6 +484,9 @@ impl RuntimeCore {
     /// Re-evaluates drop-target hit-testing (or held `on_drag` local coordinates) at the
     /// stationary pointer after auto-scrolling shifted the content underneath.
     fn refresh_drag_hover_after_scroll(&mut self) -> bool {
+        if !crate::app_drag::is_globally_active() && self.pointer.file_drag_pos().is_some() {
+            return self.refresh_file_drag_hover_after_scroll();
+        }
         let Some((x, y)) = self
             .pointer
             .pos
@@ -521,7 +539,7 @@ impl RuntimeCore {
         let Some(kind) = self.active_drag_kind() else {
             return Edges::default();
         };
-        if !self.in_viewport(x, y) || self.pointer.left() {
+        if !self.in_viewport(x, y) || (kind != DragKind::External && self.pointer.left()) {
             return Edges::default();
         }
         let Some(start) = self.chain_start(x, y) else {
@@ -576,7 +594,7 @@ impl RuntimeCore {
         let config = match self.tree.node(i).scroll_edges.drag_auto_scroll {
             Some(cfg) => cfg,
             None => match kind {
-                DragKind::Payload => DragAutoScroll::default(),
+                DragKind::Payload | DragKind::External => DragAutoScroll::default(),
                 DragKind::PointerDrag => return None,
             },
         };
