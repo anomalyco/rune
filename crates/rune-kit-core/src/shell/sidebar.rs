@@ -273,7 +273,6 @@ impl SidebarHeader {
             .description(counted)
             .w_full()
             .h(k.text_size(ROW_HEIGHT))
-            .pt(4.0)
             .px(INSET)
             .center_y()
             .radius(k.radius.md)
