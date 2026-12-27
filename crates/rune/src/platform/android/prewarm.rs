@@ -24,9 +24,9 @@ pub(crate) const DEFAULT_FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureForm
 ///   (including explicit opt-out via `false` / `PrewarmEffects::NONE`) keep their explicit choice
 ///   on non-CPU adapters.
 /// - On Android hardware Vulkan (`Backend::Vulkan`, non-`Cpu`) when the app did not explicitly
-///   configure `prewarm_effects`, defaults to `PrewarmEffects::ALL.with(PrewarmEffects::SECONDARY)`
-///   so `Isolation`, `Affine`, `Mask`, `LayerBlur`, `BlurAtlas`, `ScrollFadeBlur`, and
-///   `BackdropBlur` warm off-thread after Frame 1 before startup `ShaderModule`s drop.
+///   configure `prewarm_effects`, defaults to `PrewarmEffects::ALL` so primary layer effects warm
+///   off-thread after Frame 1 while opt-in `PrewarmEffects::SECONDARY` pipelines (`Affine`,
+///   `Mask`, `ScrollFadeBlur`) stay lazy until first use to keep steady-state memory lower.
 /// - GLES fallback (`Backend::Gl`) preserves `requested` to avoid single-context EGL contention.
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 pub(crate) const fn resolve_android_prewarm_effects(
@@ -42,7 +42,7 @@ pub(crate) const fn resolve_android_prewarm_effects(
         return requested;
     }
     if matches!(backend, rune_gpu::Backend::Vulkan) {
-        crate::PrewarmEffects::ALL.with(crate::PrewarmEffects::SECONDARY)
+        crate::PrewarmEffects::ALL
     } else {
         requested
     }

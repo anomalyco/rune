@@ -724,8 +724,8 @@ fn resolve_android_prewarm_effects_defaults_hardware_vulkan_to_all_and_honors_op
     use crate::PrewarmEffects;
     use rune_gpu::{Backend, DeviceType};
 
-    // Unconfigured app defaults to ALL | SECONDARY on Android hardware Vulkan.
-    let expected_android = PrewarmEffects::ALL.with(PrewarmEffects::SECONDARY);
+    // Unconfigured app defaults to primary ALL (without SECONDARY) on Android hardware Vulkan.
+    let expected_android = PrewarmEffects::ALL;
     for dt in [
         DeviceType::IntegratedGpu,
         DeviceType::DiscreteGpu,
@@ -735,7 +735,7 @@ fn resolve_android_prewarm_effects_defaults_hardware_vulkan_to_all_and_honors_op
         assert_eq!(
             resolve_android_prewarm_effects(PrewarmEffects::NONE, false, Backend::Vulkan, dt),
             expected_android,
-            "unconfigured Android Vulkan ({dt:?}) must default to ALL | SECONDARY",
+            "unconfigured Android Vulkan ({dt:?}) must default to ALL",
         );
     }
 
