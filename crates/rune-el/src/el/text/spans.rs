@@ -702,7 +702,8 @@ impl El {
             inp.rich_style = style;
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
-            t.cold.rich_style = Some(style);
+            let next = (style != crate::edit::RichStyle::default()).then_some(style);
+            if t.cold.rich_style != next { t.cold.rich_style = next; }
         }
         self
     }

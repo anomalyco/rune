@@ -259,3 +259,24 @@ fn sync_input_rich_drops_mapped_decorations_when_masked_and_keeps_them_when_reve
     assert!(!SpanStyle::new(3, 3).family("IBM Plex Mono").has_effect());
     assert!(SpanStyle::new(3, 3).family("IBM Plex Mono").for_text_input().is_none());
 }
+
+#[test]
+fn plain_text_input_sync_input_rich_leaves_text_cold_unallocated() {
+    let edit = TextEdit::new("hello");
+    let field = text_input(&edit, TextStyle::new(14.0, 400.0))
+        .rich_style(crate::edit::RichStyle::default())
+        .code_block_style(crate::edit::CodeBlockStyle::DEFAULT);
+    let ts = field.text.as_ref().expect("text_input carries TextSpec");
+    assert!(ts.cold.is_empty(), "plain text_input should not allocate TextCold");
+    assert_eq!(ts.rich_style(), crate::edit::RichStyle::default());
+    assert_eq!(ts.cold.code_block_style, crate::edit::CodeBlockStyle::DEFAULT);
+
+    let custom = crate::edit::RichStyle { link: RED, ..crate::edit::RichStyle::default() };
+    let styled = field.rich_style(custom);
+    let sts = styled.text.as_ref().expect("text_input carries TextSpec");
+    assert_eq!(sts.rich_style(), custom);
+    let reset = styled.rich_style(crate::edit::RichStyle::default());
+    let rts = reset.text.as_ref().expect("text_input carries TextSpec");
+    assert_eq!(rts.cold.rich_style, None);
+    assert_eq!(rts.rich_style(), crate::edit::RichStyle::default());
+}

@@ -346,8 +346,13 @@ impl El {
     }
     #[doc(hidden)] pub fn sync_input_rich(&mut self) {
         let (Some(inp), Some(t)) = (&self.cold.input, &mut self.text) else { return };
-        t.cold.rich_style = Some(inp.rich_style);
-        t.cold.code_block_style = inp.code_block_style;
+        let next_rich = (inp.rich_style != crate::edit::RichStyle::default()).then_some(inp.rich_style);
+        if t.cold.rich_style != next_rich {
+            t.cold.rich_style = next_rich;
+        }
+        if t.cold.code_block_style != inp.code_block_style {
+            t.cold.code_block_style = inp.code_block_style;
+        }
         let only_decorations = inp.edit.is_plain()
             && inp.decoration_strikes.is_empty()
             && inp.decoration_double_strikes.is_empty()
@@ -376,25 +381,33 @@ impl El {
                 }
                 t.spans = SharedSpans::from_vec(flat);
             }
-            t.cold.strikes.clear();
-            t.cold.double_strikes.clear();
-            t.cold.double_underlines.clear();
-            t.cold.overlines.clear();
-            t.cold.text_decorations.clear();
-            t.cold.line_fills.clear();
-            t.cold.line_widgets.clear();
-            t.cold.line_layouts.clear();
-            if !t.cold.no_wrap_ranges.is_empty() {
-                t.cold.no_wrap_ranges.clear();
+            let mut cleared_shape = false;
+            if let Some(rare) = t.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                if !rare.no_wrap_ranges.is_empty() {
+                    rare.no_wrap_ranges.clear();
+                    cleared_shape = true;
+                }
+                if !rare.span_styles.is_empty() {
+                    rare.span_styles.clear();
+                    cleared_shape = true;
+                }
+                if let Some(extra) = rare.extra.get_mut_if_some() {
+                    extra.strikes.clear();
+                    extra.double_strikes.clear();
+                    extra.double_underlines.clear();
+                    extra.overlines.clear();
+                    extra.text_decorations.clear();
+                    extra.line_fills.clear();
+                    extra.line_widgets.clear();
+                    extra.line_layouts.clear();
+                    extra.blocks.clear();
+                    extra.soft_breaks.clear();
+                    extra.pills.clear();
+                }
+            }
+            if cleared_shape {
                 t.clear_shape();
             }
-            if t.cold.get().is_some_and(|c| !c.span_styles.is_empty()) {
-                t.cold.span_styles.clear();
-                t.clear_shape();
-            }
-            t.cold.blocks.clear();
-            t.cold.soft_breaks.clear();
-            t.cold.pills.clear();
             self.sync_input_highlights();
             return;
         }
