@@ -51,12 +51,12 @@ pub(super) fn set_parked_bit(bits: &mut Vec<u64>, slot: NodeSlot, on: bool) {
 }
 
 #[inline(always)]
-pub(crate) fn mask_tail_bits(alive: &mut [u64], slot_len: usize) {
+pub(crate) fn mask_tail_bits(bits: &mut [u64], slot_len: usize) {
     let rem = slot_len & 63;
     if rem != 0
-        && let Some(last) = alive.last_mut()
+        && let Some(tail) = bits.get_mut(slot_len >> 6)
     {
-        *last &= (1u64 << rem) - 1;
+        *tail &= (1u64 << rem) - 1;
     }
 }
 
@@ -226,7 +226,7 @@ impl<'a> AliveBitsRevIter<'a> {
         let last = words - 1;
         let mut cur_word = alive[last];
         let rem = limit & 63;
-        if rem != 0 {
+        if rem != 0 && last == (limit >> 6) {
             cur_word &= (1u64 << rem) - 1;
         }
         Self { alive: &alive[..words], word_idx: last, cur_word, started: false }

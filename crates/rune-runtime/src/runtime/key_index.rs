@@ -160,7 +160,7 @@ impl KeyIndex {
                 let words = slots.len().div_ceil(64).min(alive.len());
                 for wi in (0..words).rev() {
                     let mut w = alive[wi];
-                    if wi + 1 == words && (slots.len() & 63) != 0 {
+                    if wi == (slots.len() >> 6) && (slots.len() & 63) != 0 {
                         w &= (1u64 << (slots.len() & 63)) - 1;
                     }
                     while w != 0 {

@@ -3,7 +3,7 @@
 
 use super::super::commit_delta::{UNPARKED_LAYOUT_RELEASED_BIT, UNPARKED_ROOT_BIT};
 use super::super::topo::SlotTopo;
-use super::slots::set_parked_bit;
+use super::slots::{mask_tail_bits, set_parked_bit};
 use super::{CommitUndo, HashMap, Node, NodeFlags, NodeGeomFlags, NodeSlot, TreeState};
 
 #[inline(always)]
@@ -14,16 +14,6 @@ fn set_alive_bit(alive: &mut [u64], slot: NodeSlot, on: bool) {
         alive[word] |= mask;
     } else {
         alive[word] &= !mask;
-    }
-}
-
-#[inline(always)]
-fn mask_tail_alive_bits(alive: &mut [u64], slot_len: usize) {
-    let rem = slot_len & 63;
-    if rem != 0
-        && let Some(last) = alive.last_mut()
-    {
-        *last &= (1u64 << rem) - 1;
     }
 }
 
@@ -241,10 +231,10 @@ impl TreeState {
             self.root_origins.truncate(saved_len);
         }
         self.alive.truncate(saved_len.div_ceil(64));
-        mask_tail_alive_bits(&mut self.alive, saved_len);
+        mask_tail_bits(&mut self.alive, saved_len);
         if !self.parked_bits.is_empty() {
             self.parked_bits.truncate(saved_len.div_ceil(64));
-            mask_tail_alive_bits(&mut self.parked_bits, saved_len);
+            mask_tail_bits(&mut self.parked_bits, saved_len);
         }
         // Recompute `parked_count` from `parked_bits` (rather than restoring a saved scalar)
         // because out-of-band evictions such as `evict_memo_prefix` inside `on_focus_change`
@@ -267,3 +257,7 @@ impl TreeState {
         undo.clear();
     }
 }
+
+#[cfg(test)]
+#[path = "undo_tests.rs"]
+mod undo_tests;
