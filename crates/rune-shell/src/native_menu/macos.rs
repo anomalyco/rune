@@ -706,7 +706,7 @@ impl Drop for Native {
 }
 
 fn collect_repeats(item: &Retained<NSMenuItem>, out: &mut Vec<super::repeat_macos::Item>) {
-    if !super::repeat_macos::available(item) {
+    if !super::repeat_macos::visible(item) {
         return;
     }
     if let Some(menu) = item.submenu() {
@@ -723,9 +723,12 @@ fn collect_repeats(item: &Retained<NSMenuItem>, out: &mut Vec<super::repeat_maco
             // SAFETY: verified `RuneNativeMenuTarget` via `isKindOfClass:`.
             let target: Retained<MenuTarget> = unsafe { target.cast::<MenuTarget>() };
             let Action { id, enabled, keys_first, sink } = target.ivars();
-            if *enabled && *keys_first {
-                let (id, sink) = (id.clone(), sink.clone());
-                out.push((item.clone(), Arc::new(move || sink(&id))));
+            if *keys_first {
+                let run = enabled.then(|| {
+                    let (id, sink) = (id.clone(), sink.clone());
+                    Arc::new(move || sink(&id)) as super::repeat_macos::ActionFn
+                });
+                out.push((item.clone(), run));
             }
         }
     }
