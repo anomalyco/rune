@@ -234,12 +234,9 @@ fn cargo_target_spec_matches(spec: &str, active_triple: &str) -> bool {
     if trimmed == active_triple {
         return true;
     }
-    let Some(inner) = trimmed
-        .strip_prefix("cfg(")
-        .and_then(|s| s.strip_suffix(')'))
-    else {
+    if !trimmed.starts_with("cfg") {
         return false;
-    };
+    }
     let is_windows = active_triple.contains("-windows-");
     let os = if is_windows {
         "windows"
@@ -261,78 +258,266 @@ fn cargo_target_spec_matches(spec: &str, active_triple: &str) -> bool {
     } else {
         ""
     };
-    cfg_expr_matches(inner, os, arch, env_abi, is_unix, is_windows)
+    let target = CfgTarget {
+        os,
+        arch,
+        env_abi,
+        is_unix,
+        is_windows,
+    };
+    eval_cfg_target_spec(trimmed, &target)
 }
 
-fn cfg_expr_matches(
-    expr: &str,
-    os: &str,
-    arch: &str,
-    env_abi: &str,
+struct CfgTarget<'a> {
+    os: &'a str,
+    arch: &'a str,
+    env_abi: &'a str,
     is_unix: bool,
     is_windows: bool,
-) -> bool {
-    let e = expr.trim();
-    if e.is_empty() {
-        return true;
-    }
-    if let Some(inner) = e.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) {
-        return split_top_level_commas(inner)
-            .into_iter()
-            .all(|part| cfg_expr_matches(part, os, arch, env_abi, is_unix, is_windows));
-    }
-    if let Some(inner) = e.strip_prefix("any(").and_then(|s| s.strip_suffix(')')) {
-        return split_top_level_commas(inner)
-            .into_iter()
-            .any(|part| cfg_expr_matches(part, os, arch, env_abi, is_unix, is_windows));
-    }
-    if let Some(inner) = e.strip_prefix("not(").and_then(|s| s.strip_suffix(')')) {
-        return !cfg_expr_matches(inner, os, arch, env_abi, is_unix, is_windows);
-    }
-    match e {
-        "unix" => return is_unix,
-        "windows" => return is_windows,
-        _ => {}
-    }
-    if let Some((k, v)) = e.split_once('=') {
-        let key = k.trim();
-        let val = v.trim().trim_matches('"');
-        return match key {
-            "target_os" => val == os,
-            "target_arch" => val == arch,
-            "target_env" => val == env_abi,
-            "target_family" => (val == "unix" && is_unix) || (val == "windows" && is_windows),
-            _ => true,
-        };
-    }
-    true
 }
 
-fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut in_quotes = false;
-    let mut start = 0usize;
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            '(' if !in_quotes => depth += 1,
-            ')' if !in_quotes => depth = depth.saturating_sub(1),
-            ',' if !in_quotes && depth == 0 => {
-                let slice = s[start..i].trim();
-                if !slice.is_empty() {
-                    parts.push(slice);
-                }
-                start = i + 1;
-            }
-            _ => {}
+impl CfgTarget<'_> {
+    fn matches_ident(&self, ident: &str) -> bool {
+        match ident {
+            "unix" => self.is_unix,
+            "windows" => self.is_windows,
+            _ => true,
         }
     }
-    let tail = s[start..].trim();
-    if !tail.is_empty() {
-        parts.push(tail);
+
+    fn matches_kv(&self, key: &str, val: &str) -> bool {
+        match key {
+            "target_os" => val == self.os,
+            "target_arch" => val == self.arch,
+            "target_env" => val == self.env_abi,
+            "target_family" => {
+                (val == "unix" && self.is_unix) || (val == "windows" && self.is_windows)
+            }
+            _ => true,
+        }
     }
-    parts
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CfgToken<'a> {
+    LParen,
+    RParen,
+    Comma,
+    Equals,
+    Ident(&'a str),
+    Str(&'a str),
+}
+
+struct CfgLexer<'a> {
+    src: &'a str,
+    pos: usize,
+    peeked: Option<CfgToken<'a>>,
+}
+
+impl<'a> CfgLexer<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            pos: 0,
+            peeked: None,
+        }
+    }
+
+    fn peek(&mut self) -> Result<Option<CfgToken<'a>>, ()> {
+        if self.peeked.is_none() {
+            self.peeked = self.scan_token()?;
+        }
+        Ok(self.peeked)
+    }
+
+    fn consume_peeked(&mut self) {
+        self.peeked = None;
+    }
+
+    fn next(&mut self) -> Result<Option<CfgToken<'a>>, ()> {
+        if let Some(tok) = self.peeked.take() {
+            return Ok(Some(tok));
+        }
+        self.scan_token()
+    }
+
+    fn scan_token(&mut self) -> Result<Option<CfgToken<'a>>, ()> {
+        let bytes = self.src.as_bytes();
+        while let Some(&b) = bytes.get(self.pos) {
+            if b.is_ascii_whitespace() {
+                self.pos += 1;
+            } else if !b.is_ascii() {
+                let ch = self.src[self.pos..].chars().next().ok_or(())?;
+                if ch.is_whitespace() {
+                    self.pos += ch.len_utf8();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let Some(&b) = bytes.get(self.pos) else {
+            return Ok(None);
+        };
+        match b {
+            b'(' => {
+                self.pos += 1;
+                Ok(Some(CfgToken::LParen))
+            }
+            b')' => {
+                self.pos += 1;
+                Ok(Some(CfgToken::RParen))
+            }
+            b',' => {
+                self.pos += 1;
+                Ok(Some(CfgToken::Comma))
+            }
+            b'=' => {
+                self.pos += 1;
+                Ok(Some(CfgToken::Equals))
+            }
+            b'"' => {
+                self.pos += 1;
+                let start = self.pos;
+                while let Some(&ch) = bytes.get(self.pos) {
+                    match ch {
+                        b'\\' => {
+                            self.pos += 1;
+                            let escaped = self.src[self.pos..].chars().next().ok_or(())?;
+                            self.pos += escaped.len_utf8();
+                        }
+                        b'"' => {
+                            let val = &self.src[start..self.pos];
+                            self.pos += 1;
+                            return Ok(Some(CfgToken::Str(val)));
+                        }
+                        _ => self.pos += 1,
+                    }
+                }
+                Err(())
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                let start = self.pos;
+                self.pos += 1;
+                while let Some(&ch) = bytes.get(self.pos) {
+                    if ch.is_ascii_alphanumeric() || ch == b'_' {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Ok(Some(CfgToken::Ident(&self.src[start..self.pos])))
+            }
+            _ => Err(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CfgFrame {
+    AllTrue,
+    AllFalse,
+    AnyTrue,
+    AnyFalse,
+    Not,
+}
+
+impl CfgFrame {
+    fn fold(self, val: bool) -> Self {
+        match self {
+            Self::AllTrue if val => Self::AllTrue,
+            Self::AllTrue | Self::AllFalse => Self::AllFalse,
+            Self::AnyFalse if !val => Self::AnyFalse,
+            Self::AnyFalse | Self::AnyTrue => Self::AnyTrue,
+            Self::Not => Self::Not,
+        }
+    }
+
+    fn finish_with(self, val: bool) -> bool {
+        match self {
+            Self::AllTrue => val,
+            Self::AllFalse => false,
+            Self::AnyTrue => true,
+            Self::AnyFalse => val,
+            Self::Not => !val,
+        }
+    }
+}
+
+/// Evaluates a Cargo `cfg(...)` target specification iteratively in a single linear pass
+/// (`O(n)` time, `O(1)` call stack), matching `cargo-platform`'s `cfg(...)` grammar so nested
+/// combinators cannot overflow the stack and unbalanced or trailing tokens are rejected.
+fn eval_cfg_target_spec(spec: &str, target: &CfgTarget<'_>) -> bool {
+    let mut lexer = CfgLexer::new(spec);
+    if lexer.next() != Ok(Some(CfgToken::Ident("cfg"))) {
+        return false;
+    }
+    if lexer.next() != Ok(Some(CfgToken::LParen)) {
+        return false;
+    }
+
+    let mut stack: Vec<CfgFrame> = Vec::new();
+    'expect_expr: loop {
+        let mut val = match lexer.next() {
+            Ok(Some(CfgToken::Ident(name))) => match lexer.peek() {
+                Ok(Some(CfgToken::LParen)) => {
+                    lexer.consume_peeked();
+                    let frame = match name {
+                        "all" => CfgFrame::AllTrue,
+                        "any" => CfgFrame::AnyFalse,
+                        "not" => CfgFrame::Not,
+                        _ => return false,
+                    };
+                    stack.push(frame);
+                    continue 'expect_expr;
+                }
+                Ok(Some(CfgToken::Equals)) => {
+                    lexer.consume_peeked();
+                    let Ok(Some(CfgToken::Str(v))) = lexer.next() else {
+                        return false;
+                    };
+                    target.matches_kv(name, v)
+                }
+                Ok(_) => target.matches_ident(name),
+                Err(()) => return false,
+            },
+            // Empty `all()` / `any()` or trailing comma `all(a,)` / `any(a,)`.
+            Ok(Some(CfgToken::RParen)) => match stack.pop() {
+                Some(CfgFrame::AllTrue) => true,
+                Some(CfgFrame::AllFalse) => false,
+                Some(CfgFrame::AnyTrue) => true,
+                Some(CfgFrame::AnyFalse) => false,
+                Some(CfgFrame::Not) | None => return false,
+            },
+            _ => return false,
+        };
+
+        // Reduce completed expressions until we hit `,` inside `all`/`any` or close outer `cfg(...)`.
+        loop {
+            match lexer.next() {
+                Ok(Some(CfgToken::Comma)) => match stack.last_mut() {
+                    Some(
+                        frame @ (CfgFrame::AllTrue
+                        | CfgFrame::AllFalse
+                        | CfgFrame::AnyTrue
+                        | CfgFrame::AnyFalse),
+                    ) => {
+                        *frame = frame.fold(val);
+                        continue 'expect_expr;
+                    }
+                    Some(CfgFrame::Not) | None => return false,
+                },
+                Ok(Some(CfgToken::RParen)) => match stack.pop() {
+                    Some(frame) => {
+                        val = frame.finish_with(val);
+                    }
+                    None => return lexer.next() == Ok(None) && val,
+                },
+                _ => return false,
+            }
+        }
+    }
 }
 
 fn rustflags_item_configures_linker(item: &Value) -> bool {

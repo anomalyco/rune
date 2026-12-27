@@ -13,6 +13,8 @@
 //! connected host processes immediately after the atomic rename before metadata cleanup.
 
 mod linker;
+#[cfg(test)]
+mod linker_tests;
 mod staging;
 
 use std::ffi::OsString;
