@@ -423,6 +423,11 @@ impl Frames {
         let Some(at) = pool.painting.take() else { return false };
         if put.is_empty() {
             pool.slots.painted(at);
+            // Nothing new to draw, but a configure acknowledged since the last commit only takes
+            // effect on a commit. A bare commit attaches no buffer and lets compositors such as
+            // sway apply pending configure transactions without waiting for their timeout.
+            self.surface.commit();
+            self.conn.flush().ok();
             return false;
         }
         self.surface.attach(Some(&pool.buffers[at]), 0, 0);
