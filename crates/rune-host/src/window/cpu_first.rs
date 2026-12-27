@@ -58,8 +58,11 @@
 ///   Under [`CpuFirst::Gpu`], opaque windows still open on `CpuPainter` and start background GPU
 ///   handover on idle, but never defer software adapters (`lavapipe`/`llvmpipe`), handing over once
 ///   ready and staying gracefully on `CpuPainter` if no GPU device can be created at all.
-///   Transparent windows open on the GPU whenever a GPU surface can be made; under
-///   [`CpuFirst::Auto`], [`CpuFirst::Gpu`], or [`CpuFirst::Only`] with automatic adapter selection
+///   On Wayland, visible transparent windows also open on `CpuPainter` (with `wl_shm` ARGB8888
+///   buffers) under [`CpuFirst::Auto`] or [`CpuFirst::Gpu`] with automatic adapter selection and
+///   hand over to the GPU once ready. Other transparent windows open on the GPU whenever a GPU
+///   surface can be made; under [`CpuFirst::Auto`], [`CpuFirst::Gpu`], or [`CpuFirst::Only`] with
+///   automatic adapter selection
 ///   (`WGPU_ADAPTER_NAME` unset), if pre-swapchain GPU startup fails (for example, no Vulkan driver
 ///   is installed), a
 ///   visible transparent window falls back to `CpuPainter` with alpha buffers (`wl_shm` ARGB8888

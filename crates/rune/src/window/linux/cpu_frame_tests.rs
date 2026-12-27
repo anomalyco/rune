@@ -198,3 +198,29 @@ fn hidden_x11_cpu_open_stays_unopened_with_zero_redraw_until_reveal() {
         }
     );
 }
+
+#[test]
+fn wayland_transparent_window_opens_on_cpu_under_auto_and_gpu() {
+    use super::opens_on_cpu_with_pool;
+    use crate::gpu::fallback::Policy;
+    use crate::window::CpuFirst;
+    use rune_gpu::DeviceType::{Cpu, DiscreteGpu};
+
+    // Wayland transparent windows open on CpuPainter under Auto/Gpu + Automatic (no live hw GPU).
+    assert!(opens_on_cpu_with_pool(CpuFirst::Auto, Policy::Automatic, true, true, false, None));
+    assert!(opens_on_cpu_with_pool(CpuFirst::Auto, Policy::Automatic, true, true, false, Some(Cpu)));
+    assert!(opens_on_cpu_with_pool(CpuFirst::Gpu, Policy::Automatic, true, true, false, None));
+    assert!(!opens_on_cpu_with_pool(CpuFirst::Auto, Policy::Automatic, true, true, false, Some(DiscreteGpu)));
+    assert!(!opens_on_cpu_with_pool(CpuFirst::Auto, Policy::Automatic, true, true, true, None));
+
+    // Pinned adapter, CpuFirst::Off, CpuFirst::Only, and X11 transparent windows stay GPU-first.
+    assert!(!opens_on_cpu_with_pool(CpuFirst::Auto, Policy::Pinned, true, true, false, None));
+    assert!(!opens_on_cpu_with_pool(CpuFirst::Gpu, Policy::Pinned, true, true, false, None));
+    assert!(!opens_on_cpu_with_pool(CpuFirst::Off, Policy::Automatic, true, true, false, None));
+    assert!(!opens_on_cpu_with_pool(CpuFirst::Only, Policy::Automatic, true, true, false, None));
+    assert!(!opens_on_cpu_with_pool(CpuFirst::Auto, Policy::Automatic, false, true, false, None));
+
+    // Opaque X11 and Wayland windows remain unchanged.
+    assert!(opens_on_cpu_with_pool(CpuFirst::Auto, Policy::Automatic, false, false, false, None));
+    assert!(opens_on_cpu_with_pool(CpuFirst::Auto, Policy::Automatic, true, false, false, None));
+}
