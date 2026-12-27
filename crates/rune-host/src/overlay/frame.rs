@@ -190,6 +190,7 @@ impl LoopGate {
     } else {
         let rt = app.rt_mut();
         f.ui.set_fade_stops(rt.fade_stops());
+        f.ui.set_dither(rt.dither());
         f.ui.set_element_shaders(rt.element_shaders());
         f.ui.set_layer_masks(rt.layer_masks());
         f.ui.set_layer_motion_blurs(rt.layer_motion_blurs());

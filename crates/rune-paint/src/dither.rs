@@ -134,3 +134,156 @@ pub fn can_skip_dithered_alpha_8bit(c: [f32; 4]) -> bool {
     let m = c[0].max(c[1]).max(c[2]).max(c[3]);
     (m + SHADOW_ALPHA_DITHER * zero_gate(c[3])) * 255.0 <= 0.5
 }
+
+/// Bit 12 of `Kind::Layer` `params[0]`: composite with alpha-only dithering (`±3/255`, gated near zero).
+pub const LAYER_DITHER_ALPHA_BIT: u32 = 1 << 12;
+
+/// Bit 13 of `Kind::Layer` `params[0]`: composite with full RGB + alpha dithering (`±2/255` RGB, `±3/255` alpha).
+pub const LAYER_DITHER_FULL_BIT: u32 = 1 << 13;
+
+/// Mask covering both `Kind::Layer` `params[0]` composite-dither bits (`12..=13`).
+pub const LAYER_DITHER_MASK: u32 = LAYER_DITHER_ALPHA_BIT | LAYER_DITHER_FULL_BIT;
+
+/// Dithering mode requested when compositing an isolated layer onto an 8-bit render target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum LayerDither {
+    /// No composite dithering (flat fills, text, images, or already-dithered 8-bit content).
+    #[default]
+    None = 0,
+    /// Alpha-only TPDF dithering (`±3/255` with [`zero_gate`]) for soft shadows and soft insets.
+    Alpha = 1,
+    /// Full RGB (`±2/255`) and alpha (`±3/255` with [`zero_gate`]) TPDF dithering for gradients and blurs.
+    Full = 2,
+}
+
+impl LayerDither {
+    /// Combines two layer dither requirements, keeping the stronger mode (`Full > Alpha > None`).
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        if (self as u8) >= (other as u8) { self } else { other }
+    }
+
+    /// Encodes this mode into `Kind::Layer` `params[0]` bits `12..=13`.
+    #[inline]
+    pub const fn to_flag_bits(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Alpha => LAYER_DITHER_ALPHA_BIT,
+            Self::Full => LAYER_DITHER_FULL_BIT,
+        }
+    }
+
+    /// Decodes a mode from `Kind::Layer` `params[0]` flag bits (`Full` wins if both bits are set).
+    #[inline]
+    pub const fn from_flag_bits(flags: u32) -> Self {
+        if (flags & LAYER_DITHER_FULL_BIT) != 0 {
+            Self::Full
+        } else if (flags & LAYER_DITHER_ALPHA_BIT) != 0 {
+            Self::Alpha
+        } else {
+            Self::None
+        }
+    }
+
+    /// Returns the dithering requirement introduced by a single non-scope [`crate::Instance`].
+    #[inline]
+    pub fn of_instance(i: &crate::Instance) -> Self {
+        use crate::{Kind, shader_consts};
+        match i.kind() {
+            Some(Kind::Shadow) if i.params[2] > 0.5 && i.fill[3] > 0.0 => Self::Alpha,
+            Some(Kind::Inset)
+                if i.params[2] >= shader_consts::INSET_SHARP_SIGMA && i.fill[3] > 0.0 =>
+            {
+                Self::Alpha
+            }
+            Some(Kind::Gradient) => {
+                let differs = if i.params[0] > 0.0 { i.border != i.uv } else { i.fill != i.uv };
+                if differs { Self::Full } else { Self::None }
+            }
+            Some(Kind::Dashed)
+                if (i.uv[3] <= 0.5 || i.uv[3].is_nan()) && i.fill != i.border =>
+            {
+                Self::Full
+            }
+            Some(Kind::Radial) if i.fill != i.border => Self::Full,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Dithers a premultiplied isolated-layer composite sample `col` at layer-local coordinates `local`.
+///
+/// Keeps `a <= 0.0`, non-finite alpha, and `a >= 1.0` alpha values exact (`LayerDither::Alpha`
+/// leaves opaque pixels completely untouched; `LayerDither::Full` still dithers opaque RGB by
+/// `±2/255` while preserving `alpha == col[3]`). Translucent alpha is dithered by
+/// `±3/255 * zero_gate(a)`, preserving `rgb <= a`.
+#[inline]
+pub fn dither_layer(
+    col: [f32; 4],
+    mode: LayerDither,
+    local: [f32; 2],
+    srgb_blend: bool,
+) -> [f32; 4] {
+    let a0 = col[3];
+    if mode == LayerDither::None || a0 <= 0.0 || !a0.is_finite() {
+        return col;
+    }
+    if mode == LayerDither::Alpha {
+        return if a0 >= 1.0 { col } else { dither_alpha(col, local) };
+    }
+    let n = grain(local);
+    let alpha = if a0 >= 1.0 {
+        a0
+    } else {
+        (a0 + n * SHADOW_ALPHA_DITHER * zero_gate(a0)).clamp(0.0, 1.0)
+    };
+    if alpha <= 0.0 {
+        return [0.0; 4];
+    }
+    let dither_ch = |premul: f32| {
+        if !premul.is_finite() {
+            return 0.0;
+        }
+        let straight = (premul / a0).clamp(0.0, 1.0);
+        let encoded = if srgb_blend { straight } else { srgb_encode(straight) };
+        let nudged = (encoded + n * GRADIENT_RGB_DITHER).clamp(0.0, 1.0);
+        let rgb = if srgb_blend { nudged } else { srgb_decode(nudged) };
+        let out = rgb * alpha;
+        if out.is_finite() { out.clamp(0.0, alpha) } else { 0.0 }
+    };
+    [dither_ch(col[0]), dither_ch(col[1]), dither_ch(col[2]), alpha]
+}
+
+impl crate::Instance {
+    /// Decodes the composite [`LayerDither`] mode (`params[0]` bits `12..=13`) from a `Kind::Layer` record.
+    #[inline]
+    pub fn layer_dither(&self) -> LayerDither {
+        let p = self.params[0];
+        if matches!(self.kind(), Some(crate::Kind::Layer))
+            && p.is_finite()
+            && (0.0..=65535.0).contains(&p)
+            && p.fract() == 0.0
+        {
+            LayerDither::from_flag_bits(p as u32)
+        } else {
+            LayerDither::None
+        }
+    }
+
+    /// Sets the composite [`LayerDither`] mode (`params[0]` bits `12..=13`) on a `Kind::Layer`
+    /// record, preserving all other layer flag bits.
+    #[inline]
+    pub fn with_layer_dither(mut self, mode: LayerDither) -> Self {
+        if matches!(self.kind(), Some(crate::Kind::Layer)) {
+            let p = self.params[0];
+            let flags = if p.is_finite() && (0.0..=65535.0).contains(&p) && p.fract() == 0.0 {
+                p as u32
+            } else {
+                0
+            };
+            self.params[0] = ((flags & !LAYER_DITHER_MASK) | mode.to_flag_bits()) as f32;
+        }
+        self
+    }
+}

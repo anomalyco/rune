@@ -500,6 +500,7 @@ pub(crate) fn headless_core_ref(
             #[cfg(feature = "native-surface")]
             renderer.prepare_surfaces(&gpu.device, &gpu.queue, &core.surfaces, (w, h));
             renderer.set_fade_stops(core.fade_stops());
+            renderer.set_dither(core.dither());
             renderer.set_element_shaders(core.element_shaders());
             renderer.set_layer_masks(core.layer_masks());
             renderer.set_layer_motion_blurs(core.layer_motion_blurs());

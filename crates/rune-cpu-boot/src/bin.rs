@@ -147,6 +147,8 @@ pub struct Layer {
     pub cache_ref: Option<CacheRef>,
     /// Whether this isolated `Show::Render` layer contains a `Kind::Effect` when `scene.cpu_effects`.
     pub cpu_effect: bool,
+    /// Composite dithering requirement accumulated from this layer's contents.
+    pub dither: rune_paint::dither::LayerDither,
 }
 
 /// A layer turned a multiple of 90° (`Instance::turned`).
@@ -208,13 +210,16 @@ fn plan_layers_inner(
         match i.kind() {
             Some(Kind::Layer) => cold::open_layer(&mut state, index, i),
             Some(Kind::LayerEnd) => cold::close_layer(&mut state, index),
-            _ => if let Some(o) = state.open.last_mut() && !o.cache {
-                let (x0, y0, x1, y1) = if i.spatial_id() != 0 {
-                    bounds::spatial_layer_bounds(state.spatial_nodes, i)
-                } else {
-                    i.layer_bounds_non_scope()
-                };
-                cold::union_edges(&mut o.edges, x0, y0, x1, y1);
+            _ => if let Some(o) = state.open.last_mut() {
+                state.plans[o.at].dither = state.plans[o.at].dither.union(rune_paint::dither::LayerDither::of_instance(i));
+                if !o.cache {
+                    let (x0, y0, x1, y1) = if i.spatial_id() != 0 {
+                        bounds::spatial_layer_bounds(state.spatial_nodes, i)
+                    } else {
+                        i.layer_bounds_non_scope()
+                    };
+                    cold::union_edges(&mut o.edges, x0, y0, x1, y1);
+                }
             },
         }
     }

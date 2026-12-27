@@ -626,6 +626,7 @@ impl LayersScanPrivFxExt for crate::Renderer {
                 // A cached scope's `radii` name its node instead.
                 hole: if cache.is_some() { [0.0; 4] } else { i.radii },
                 inline_cutout: cutout::InlineCutout::None,
+                dither: if blur > 0.0 { rune_paint::dither::LayerDither::Full } else { rune_paint::dither::LayerDither::None },
             });
         } else if i.kind() == Some(Kind::LayerEnd) {
             let core = &mut self.layers;
@@ -745,12 +746,17 @@ impl LayersScanPrivFxExt for crate::Renderer {
                     edges[3] + ry + dsb,
                 ];
             }
-            if let Some(parent) = l.parent.filter(|&p| fx.plan[p].cache.is_none()) {
-                union(&mut fx.plan[parent].edges, edges);
+            let child_dither = if l.planned == Planned::Hidden { rune_paint::dither::LayerDither::None } else { l.dither };
+            if let Some(parent) = l.parent {
+                fx.plan[parent].dither = fx.plan[parent].dither.union(child_dither);
+                if fx.plan[parent].cache.is_none() {
+                    union(&mut fx.plan[parent].edges, edges);
+                }
             }
         } else if let Some(fx) = self.layers.fx.layers_mut()
             && let Some(&at) = fx.stack.last()
         {
+            fx.plan[at].dither = fx.plan[at].dither.union(rune_paint::dither::LayerDither::of_instance(i));
             if fx.plan[at].cache.is_some() {
                 return;
             }

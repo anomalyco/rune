@@ -97,7 +97,7 @@ fn ref_paint(instances: &[Instance], size: (u32, u32), clear: [f32; 4], dither: 
 }
 
 #[test]
-fn scene_defaults_to_dither_off_and_breaks_dark_translucent_plateaus() {
+fn scene_defaults_to_dither_on_and_breaks_dark_translucent_plateaus() {
     let size = (128, 64);
     let grad = Instance {
         uv: [0.07, 0.09, 0.13, 0.30],
@@ -105,14 +105,14 @@ fn scene_defaults_to_dither_off_and_breaks_dark_translucent_plateaus() {
     };
     let (atlas, images) = (Atlas::new(), ImageAtlas::default());
     let default_scene = Scene::new(std::slice::from_ref(&grad), &atlas, &images, size, DARK_CLEAR);
-    assert!(!default_scene.dither, "Scene::new must default to dither == false");
+    assert!(default_scene.dither, "Scene::new must default to dither == true");
 
     let mut default_px = vec![0u8; (size.0 * size.1 * 4) as usize];
     paint(&default_scene, &mut Target::new(&mut default_px, size.0, size.1), 1).expect("default");
     let (off_px, _) = paint_once(&[grad], size, DARK_CLEAR, false, 1);
     let (on_px, _) = paint_once(&[grad], size, DARK_CLEAR, true, 1);
 
-    assert_eq!(default_px, off_px);
+    assert_eq!(default_px, on_px);
     assert_ne!(off_px, on_px);
 
     let off_row: BTreeSet<[u8; 4]> = (16..112).map(|x| px_at(&off_px, size.0, x, 32)).collect();
@@ -293,7 +293,22 @@ fn span_fast_paths_match_reference_bit_exact_and_layers_suppress_dither() {
         }
     }
 
-    // Isolated `depth > 0` layer (`f16x4` scratch) suppresses dithering completely.
+    // Isolated `depth > 0` layer (`f16x4` scratch) keeps flat layers exact and dithers flagged
+    // layers once at the `depth == 0` composite (#10317).
+    let flat_layered = [
+        Instance::begin_layer(
+            [0.0, 0.0, 128.0, 96.0],
+            NO_CLIP,
+            LayerSpec { opacity: 0.75, ..LayerSpec::default() },
+        ),
+        make_inst(KIND_RECT, [8.0, 8.0, 64.0, 48.0], [0.2, 0.3, 0.4, 1.0]),
+        Instance::end_layer(),
+    ];
+    let (flat_off, _) = paint_once(&flat_layered, size, DARK_CLEAR, false, 1);
+    let (flat_on, flat_rep) = paint_once(&flat_layered, size, DARK_CLEAR, true, 1);
+    assert!(flat_rep.isolated_layers >= 1);
+    assert_eq!(flat_on, flat_off, "flat isolated layers must stay undithered");
+
     let layered = [
         Instance::begin_layer(
             [0.0, 0.0, 128.0, 96.0],
@@ -309,7 +324,7 @@ fn span_fast_paths_match_reference_bit_exact_and_layers_suppress_dither() {
     let (lay_off, _) = paint_once(&layered, size, DARK_CLEAR, false, 1);
     let (lay_on, lay_rep) = paint_once(&layered, size, DARK_CLEAR, true, 1);
     assert!(lay_rep.isolated_layers >= 1);
-    assert_eq!(lay_on, lay_off, "depth > 0 layers must not dither");
+    assert_ne!(lay_on, lay_off, "gradient/shadow isolated layer must dither on 8-bit composite");
 
     // Flipping `dither` on a retained `CpuPainter` repaints all tiles instead of keeping stale ones.
     let (atlas, images) = (Atlas::new(), ImageAtlas::default());

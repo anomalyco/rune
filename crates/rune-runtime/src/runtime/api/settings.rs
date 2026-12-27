@@ -133,6 +133,8 @@ impl<S: 'static> Runtime<S> {
         pub fn family_features(family: impl AsRef<str>) -> &[([u8; 4], u16)];
         /// Whether this runtime blends colours in sRGB-encoded space (`true` by default).
         pub fn srgb_blend() -> bool;
+        /// Whether element-local TPDF dithering is enabled on 8-bit render targets (`true` by default).
+        pub fn dither() -> bool;
         /// Requested wide-color drawable depth ([`crate::WideColorDepth::Float16`] by default).
         pub fn wide_color_depth() -> crate::WideColorDepth;
         /// Whether animated raster images drawn in this runtime are currently paused (`false` by
@@ -495,6 +497,8 @@ impl<S: 'static> Runtime<S> {
         /// assert!(!rt.srgb_blend());
         /// ```
         pub fn set_srgb_blend(enabled: bool);
+        /// Enables or disables element-local TPDF dithering on 8-bit render targets (`true` by default).
+        pub fn set_dither(enabled: bool);
         /// Switches the requested wide-color drawable depth, matching
         /// [`Tx::set_wide_color_depth`](crate::Tx::set_wide_color_depth).
         pub fn set_wide_color_depth(depth: crate::WideColorDepth);

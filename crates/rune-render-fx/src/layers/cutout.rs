@@ -466,7 +466,7 @@ mod tests {
             hw_bilinear: false,
             frame: [0.0, 0.0, 24.0, 24.0],
             hole,
-            inline_cutout: InlineCutout::None,
+            inline_cutout: InlineCutout::None, dither: Default::default(),
         }
     }
 

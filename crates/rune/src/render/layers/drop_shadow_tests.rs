@@ -397,6 +397,7 @@ fn gpu_disc_silhouette_matches_gaussian_reference_and_scale_settles() {
         (w as f32, h as f32),
         Env::new(true, 1.0),
     );
+    rt.set_dither(false);
     rt.frame(0.0);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let target = Offscreen::new(&gpu.device, w, h);

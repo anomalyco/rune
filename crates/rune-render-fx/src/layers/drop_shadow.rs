@@ -502,13 +502,15 @@ pub(super) fn push_blur_pass_uniforms(
     scale: [f32; 2],
     src_info: [f32; 4],
     additive: bool,
+    dither: bool,
 ) -> (bool, [usize; 3]) {
     let direct = reduced == padded;
     let add_f = if additive { 1.0 } else { 0.0 };
     let push_gauss = |dst: &mut Vec<DropShadowBlurUniforms>, sig: f32, extent: [f32; 2], mode: f32| {
         let mut u = build_gaussian_uniforms(sig);
         u.config = [extent[0], extent[1], mode, u.config[3]];
-        u.mapping = [1.0, 1.0, pad, add_f];
+        let dither_flag = if mode == 1.0 && dither { 2.0 } else { 1.0 };
+        u.mapping = [dither_flag, 1.0, pad, add_f];
         u.src_info = src_info;
         let idx = dst.len();
         dst.push(u);

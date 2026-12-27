@@ -623,6 +623,9 @@ impl LayersTilesGpuFxExt for crate::Renderer {
                     },
                 );
                 quad.fade = l.fade;
+                if !crate::layers_core::policy::is_sdr_8bit(tile.target.texture.format()) {
+                    quad = quad.with_layer_dither(l.dither);
+                }
                 fx.slabs.write_quad_cached(
                     tile.target.slab_slot.index(),
                     &quad,

@@ -680,6 +680,7 @@ pub fn paint_tooltip_surface(
     let mut scene = Scene::new(translated, &rt.text.atlas, &rt.images, bounds.size, [0.0; 4])
         .lcd(false)
         .srgb_blend(rt.srgb_blend())
+        .dither(rt.dither())
         .fade_stops(rt.fade_stops())
         .backdrop_filters(rt.backdrop_filters())
         .native_surfaces(false)

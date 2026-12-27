@@ -61,7 +61,7 @@ fn make_layer(planned: Planned, blur: f32) -> Layer {
         hw_bilinear: false,
         frame: [0.0, 0.0, 64.0, 64.0],
         hole: [0.0; 4],
-        inline_cutout: InlineCutout::None,
+        inline_cutout: InlineCutout::None, dither: Default::default(),
     }
 }
 

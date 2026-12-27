@@ -398,6 +398,7 @@ impl CpuSurface {
             )
             .lcd(!transparent && rt.text.atlas.lcd)
             .srgb_blend(rt.srgb_blend())
+            .dither(rt.dither())
             .fade_stops(rt.fade_stops())
             .backdrop_filters(rt.backdrop_filters())
             .effect_backdrops(rt.effect_backdrops())

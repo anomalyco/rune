@@ -600,6 +600,8 @@ impl Renderer {
     ) {
         self.add_format(target.device, target.format);
         let prev = self.save_layer_state();
+        let prev_dither = self.uploads.dither;
+        self.uploads.dither = prev_dither && crate::layers_core::policy::is_sdr_8bit(target.format);
         self.set_srgb_blend(slices.srgb_blend);
         self.apply_paint_slices(slices);
         self.forget_instances();
@@ -613,6 +615,7 @@ impl Renderer {
         if self.layer_stats().targets > 0 { self.add_format(target.device, target.format); }
         self.encode_layers_with_backdrop(target.encoder, hook);
         self.draw_target_range_with(target.encoder, target.view, target.format, target.load, range, hook);
+        self.uploads.dither = prev_dither;
         self.set_srgb_blend(prev.srgb_blend);
         #[cfg(feature = "media")]
         if let Some(s) = &mut self.surfaces {
@@ -707,6 +710,8 @@ impl Renderer {
         let prev = self.save_layer_state();
         let prev_sync = self.layers.sync_element_shaders;
         self.layers.sync_element_shaders = true;
+        let prev_dither = self.uploads.dither;
+        self.uploads.dither = prev_dither && crate::layers_core::policy::is_sdr_8bit(target_format);
         self.set_srgb_blend(slices.srgb_blend);
         self.apply_paint_slices(slices);
         self.forget_instances();
@@ -729,6 +734,7 @@ impl Renderer {
         );
         readback.copy_from(&mut encoder, &texture);
         self.submit(queue, encoder);
+        self.uploads.dither = prev_dither;
         self.set_srgb_blend(prev.srgb_blend);
         #[cfg(feature = "media")]
         self.leave_subtree_surfaces(saved_surfaces);

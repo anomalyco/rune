@@ -9,6 +9,7 @@
     #[doc(hidden)] pub font_smoothing: crate::FontSmoothing,
     #[doc(hidden)] pub text_tuning: crate::text::TextTuning,
     #[doc(hidden)] pub srgb_blend: bool,
+    #[doc(hidden)] pub dither: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub vsync: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -57,6 +58,7 @@ impl Default for SharedWindowDefaults {
             font_smoothing: crate::FontSmoothing::default(),
             text_tuning: crate::text::TextTuning::DEFAULT,
             srgb_blend: true,
+            dither: true,
             vsync: true,
             present_mode: None,
             retain_large_damage: false,
@@ -100,6 +102,7 @@ impl SharedWindowDefaults {
             font_smoothing: app.runtime.font_smoothing,
             text_tuning: app.runtime.text_tuning,
             srgb_blend: app.runtime.srgb_blend,
+            dither: app.runtime.dither,
             vsync: app.vsync,
             present_mode: app.present_mode,
             retain_large_damage: app.retain_large_damage,

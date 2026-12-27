@@ -74,6 +74,10 @@ pub struct Uploads {
     pub viewport: AtomicU64,
     /// Gamma-space blend, byte-source, and packed scroll-fade stops last written to globals.
     pub srgb: Option<(bool, bool, [u32; 2])>,
+    /// Whether element-local TPDF dithering is enabled on 8-bit render targets (on by default).
+    pub dither: bool,
+    /// Packed `Globals::pad.y` dither bitmask last written to globals.
+    pub dither_mask: Option<u8>,
     /// Lifecycle state of the trailing `PROJ_BYTES` (16 B) fallback projection slot in
     /// `Renderer::globals` (see `upload/write/globals.rs`): uninitialized, pending in `Staging`, or
     /// confirmed submitted/written immediately.
@@ -210,6 +214,8 @@ impl Default for Uploads {
             first_layer: None,
             viewport: AtomicU64::new(u64::MAX),
             srgb: None,
+            dither: true,
+            dither_mask: None,
             globals_fallback_state: AtomicU8::new(write::FALLBACK_UNINITIALIZED),
             globals_fallback_sync: std::sync::Arc::new(crate::layers_core::encode_tracker::TargetEncodeSync::default()),
             lost: (0, 0),

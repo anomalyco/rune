@@ -44,6 +44,7 @@ impl Tool {
         let fills = self.painter.fill_masks(&mut rt.text.atlas);
         let mut scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, rt.clear_color_for([size.0 as f32, size.1 as f32]))
             .srgb_blend(rt.srgb_blend())
+            .dither(rt.dither())
             .fade_stops(rt.fade_stops())
             .backdrop_filters(rt.backdrop_filters())
             .native_surfaces(!rt.surfaces.is_empty())

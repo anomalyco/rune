@@ -49,6 +49,7 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     #[cfg(not(feature = "hot"))]
     let _ = p.waker;
     core.set_srgb_blend(p.srgb_blend.unwrap_or(p.defaults.srgb_blend));
+    core.set_dither(p.defaults.dither);
     let smoothing = p
         .font_smoothing_override
         .or(p.font_smoothing)

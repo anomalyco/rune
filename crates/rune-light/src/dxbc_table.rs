@@ -4,6 +4,7 @@
 use rune_gpu::BuiltinDxbcEntry;
 
 #[cfg_attr(not(test), allow(dead_code))]
+#[rustfmt::skip]
 pub(crate) const ARCHIVE_BLAKE3: &str = "902e5254cbc01c599fc63972f548edc84b072a778bee8eaaa2d19805956181ba";
 
 #[rustfmt::skip]

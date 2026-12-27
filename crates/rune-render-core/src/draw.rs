@@ -560,6 +560,39 @@ impl Renderer {
     /// premultiplied values, encoded by the `*Srgb` target on write.
     pub fn srgb_blend(&self) -> bool { self.srgb_blend }
 
+    /// Whether element-local TPDF dithering is enabled for gradients, soft shadows, and flagged
+    /// isolated-layer composites on 8-bit render targets (`true` by default). Floating-point and
+    /// 10-bit targets (such as `Rgba16Float` and `Rgb10a2Unorm`) never dither.
+    #[inline]
+    pub fn dither(&self) -> bool { self.uploads.dither }
+
+    /// Enables or disables element-local TPDF dithering on 8-bit render targets.
+    pub fn set_dither(&mut self, enabled: bool) {
+        if self.uploads.dither == enabled {
+            return;
+        }
+        self.uploads.dither = enabled;
+        self.uploads.dither_mask = None;
+        self.invalidate_damage();
+        let layer_fmt = self.layer_format();
+        if crate::layers_core::policy::is_sdr_8bit(layer_fmt) {
+            self.invalidate_layer_format(layer_fmt);
+        }
+    }
+
+    /// Packed `Globals::pad.y` dither bitmask: bit 0 = main window target is 8-bit SDR,
+    /// bit 1 = offscreen layer target is 8-bit SDR; `0` when dithering is disabled.
+    #[doc(hidden)]
+    #[inline]
+    pub fn dither_mask(&self) -> u8 {
+        if !self.uploads.dither {
+            return 0;
+        }
+        let win = u8::from(crate::layers_core::policy::is_sdr_8bit(self.format));
+        let lay = u8::from(crate::layers_core::policy::is_sdr_8bit(self.layer_format())) << 1;
+        win | lay
+    }
+
     /// Creates a `wgpu::CommandEncoder` wrapped in a [`TrackedEncoder`] RAII guard scoped to this
     /// renderer's descriptor-commit registry, avoiding per-frame descriptor and staging-retirement
     /// completion callbacks while guaranteeing deterministic settlement on submit or `Drop`.

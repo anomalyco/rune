@@ -36,7 +36,7 @@ fn make_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
         hw_bilinear: false,
         frame: [0.0; 4],
         hole: [0.0; 4],
-        inline_cutout: InlineCutout::None,
+        inline_cutout: InlineCutout::None, dither: Default::default(),
     }
 }
 

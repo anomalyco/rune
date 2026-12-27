@@ -324,9 +324,10 @@ fn main() {
 
 #[cfg(target_os = "windows")]
 fn extract_const_str<'a>(src: &'a str, name: &str) -> &'a str {
-    let needle = format!("const {name}: &str = \"");
+    let needle = format!("const {name}: &str =");
     src.split_once(&needle)
-        .and_then(|(_, rest)| rest.split_once('"'))
+        .and_then(|(_, rest)| rest.trim_start().strip_prefix('"'))
+        .and_then(|rest| rest.split_once('"'))
         .map(|(val, _)| val)
         .unwrap_or_else(|| panic!("missing const {name}: &str"))
 }

@@ -247,3 +247,122 @@ fn hole_alpha(p: vec2<f32>, h: vec4<f32>) -> f32 {
     if (h.w <= 0.0) { return 1.0; }
     return clamp((length(p - h.xy) - (h.z + h.w) * 0.5) / max(h.w - h.z, 1.0) + 0.5, 0.0, 1.0);
 }
+
+// Element-local triangular-PDF (TPDF) dithering matching `crates/rune-paint/src/dither.rs`.
+// `g.pad.y` packs bit 0 (1 = dither window target, `projection.z == 0`) and bit 1
+// (2 = dither offscreen 8-bit layer targets, `projection.z > 0`).
+fn dither_target_on(pad_y: f32, proj_z: f32) -> bool {
+    let mask = u32(max(pad_y, 0.0) + 0.5);
+    let bit = select(2u, 1u, proj_z == 0.0);
+    return (mask & bit) != 0u;
+}
+
+fn dither_is_finite(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+fn dither_pcg2d(v_in: vec2<u32>) -> vec2<u32> {
+    var vx = v_in.x * 1664525u + 1013904223u;
+    var vy = v_in.y * 1664525u + 1013904223u;
+    vx = vx + vy * 1664525u;
+    vy = vy + vx * 1664525u;
+    vx = vx ^ (vx >> 16u);
+    vy = vy ^ (vy >> 16u);
+    vx = vx + vy * 1664525u;
+    vy = vy + vx * 1664525u;
+    vx = vx ^ (vx >> 16u);
+    vy = vy ^ (vy >> 16u);
+    return vec2<u32>(vx, vy);
+}
+
+fn dither_grain(local: vec2<f32>) -> f32 {
+    if (!dither_is_finite(local.x) || !dither_is_finite(local.y)) {
+        return 0.0;
+    }
+    let h = dither_pcg2d(vec2<u32>(bitcast<u32>(i32(floor(local.x))), bitcast<u32>(i32(floor(local.y)))));
+    let u0 = f32(h.x >> 8u) * (1.0 / 16777216.0);
+    let u1 = f32(h.y >> 8u) * (1.0 / 16777216.0);
+    return u0 + u1 - 1.0;
+}
+
+fn dither_zero_gate(a: f32) -> f32 {
+    if (!dither_is_finite(a)) {
+        return 0.0;
+    }
+    let t = clamp(a * (255.0 / 4.0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn dither_srgb_decode(x: vec3<f32>) -> vec3<f32> {
+    let v = clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(pow((v + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), v / 12.92, v <= vec3<f32>(0.04045));
+}
+
+fn dither_rgb_premul(premul: vec3<f32>, a0: f32, alpha: f32, n: f32, srgb_blend: bool) -> vec3<f32> {
+    let safe = vec3<f32>(
+        select(0.0, premul.r, dither_is_finite(premul.r)),
+        select(0.0, premul.g, dither_is_finite(premul.g)),
+        select(0.0, premul.b, dither_is_finite(premul.b)),
+    );
+    let straight = clamp(safe / a0, vec3<f32>(0.0), vec3<f32>(1.0));
+    var rgb: vec3<f32>;
+    if (srgb_blend) {
+        rgb = clamp(straight + vec3<f32>(n * (2.0 / 255.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+    } else {
+        let nudged = clamp(srgb_encode(straight) + vec3<f32>(n * (2.0 / 255.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+        rgb = dither_srgb_decode(nudged);
+    }
+    return clamp(rgb * alpha, vec3<f32>(0.0), vec3<f32>(alpha));
+}
+
+fn dither_gradient(col: vec4<f32>, a: vec4<f32>, b: vec4<f32>, local: vec2<f32>, srgb_blend: bool) -> vec4<f32> {
+    if (col.a <= 0.0 || !dither_is_finite(col.a) || all(a == b)) {
+        return col;
+    }
+    let n = dither_grain(local);
+    let alpha = select(clamp(col.a + n * (3.0 / 255.0), 0.0, 1.0), 1.0, a.a >= 1.0 && b.a >= 1.0);
+    if (alpha <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(dither_rgb_premul(col.rgb, col.a, alpha, n, srgb_blend), alpha);
+}
+
+fn dither_alpha(col: vec4<f32>, local: vec2<f32>) -> vec4<f32> {
+    let a0 = col.a;
+    if (a0 <= 0.0 || !dither_is_finite(a0)) {
+        return col;
+    }
+    let a = clamp(a0 + dither_grain(local) * (3.0 / 255.0) * dither_zero_gate(a0), 0.0, 1.0);
+    if (a <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let scale = a / a0;
+    let rgb = vec3<f32>(
+        select(0.0, clamp(col.r * scale, 0.0, a), dither_is_finite(col.r)),
+        select(0.0, clamp(col.g * scale, 0.0, a), dither_is_finite(col.g)),
+        select(0.0, clamp(col.b * scale, 0.0, a), dither_is_finite(col.b)),
+    );
+    return vec4<f32>(rgb, a);
+}
+
+// `flags` carries `Kind::Layer` `params.x` bits: 4096 = alpha-only (bit 12), 8192 = full (bit 13).
+fn dither_layer(col: vec4<f32>, flags: u32, local: vec2<f32>, srgb_blend: bool) -> vec4<f32> {
+    let full = (flags & 8192u) != 0u;
+    let alpha_only = (flags & 4096u) != 0u;
+    let a0 = col.a;
+    if ((!full && !alpha_only) || a0 <= 0.0 || !dither_is_finite(a0)) {
+        return col;
+    }
+    if (!full) {
+        if (a0 >= 1.0) {
+            return col;
+        }
+        return dither_alpha(col, local);
+    }
+    let n = dither_grain(local);
+    let alpha = select(clamp(a0 + n * (3.0 / 255.0) * dither_zero_gate(a0), 0.0, 1.0), a0, a0 >= 1.0);
+    if (alpha <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(dither_rgb_premul(col.rgb, a0, alpha, n, srgb_blend), alpha);
+}

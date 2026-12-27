@@ -60,7 +60,7 @@ fn test_layer(w: f32, h: f32, filter: LayerFilter, mips: bool, cache: Option<(u6
         hw_bilinear: false,
         frame: rect,
         hole: [0.0; 4],
-        inline_cutout: InlineCutout::None,
+        inline_cutout: InlineCutout::None, dither: Default::default(),
     }
 }
 
