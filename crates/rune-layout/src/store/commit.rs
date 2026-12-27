@@ -561,6 +561,21 @@ impl LayoutStore {
                 // Out-of-flow (`Position::Absolute` / `Fixed`) children cannot change an ancestor's
                 // `RunMode::ComputeSize` probe, though `PerformLayout` must still re-enter the
                 // containing block to place the child and refresh `scrollable_overflow_rect`.
+                // A leaf whose size is fully fixed by style cannot change `ComputeSize` probes when
+                // only its `leaf_hash` changes; keep `ComputeSize` caches and re-run `PerformLayout`
+                // so baselines, overflow, and caller text-layout side effects stay fresh.
+                let sized_by_style_leaf = measure_changed
+                    && had_measure
+                    && has_measure
+                    && !force_measure_dirty
+                    && !style_changed
+                    && !kids_changed
+                    && !was_exiting
+                    && !ancestors_stale
+                    && !(was_mutated && self.caches[idx].is_empty())
+                    && child_len == 0
+                    && first_visit
+                    && self.styles[idx].is_leaf_sized_by_style();
                 let oof_only_children = dirty
                     && !self_dirty
                     && first_visit
@@ -569,11 +584,18 @@ impl LayoutStore {
                     && child_len > 0
                     && child_len <= 256
                     && {
+                        use crate::types::AlignItemsKeyword::Baseline;
+                        let baseline_parent = self.styles[idx].align_items().keyword == Baseline
+                            || self.styles[idx].justify_items().keyword == Baseline;
                         let mut saw_oof = false;
                         let mut ok = true;
                         for &cs in &self.child_scratch[child_mark..] {
                             let ci = cs as usize;
                             if self.meta[ci].is_oof_only_dirty() {
+                                if baseline_parent && !self.styles[ci].position().is_out_of_flow() {
+                                    ok = false;
+                                    break;
+                                }
                                 saw_oof = true;
                             } else if self.caches[ci].is_empty() {
                                 ok = false;
@@ -582,14 +604,15 @@ impl LayoutStore {
                         }
                         ok && saw_oof
                     };
+                let keep_compute_size = oof_only_children || sized_by_style_leaf;
                 if dirty {
                     if is_preexisting_partial {
-                        if oof_only_children {
+                        if keep_compute_size {
                             self.partial_clear_cache_final(idx);
                         } else {
                             self.partial_clear_cache(idx);
                         }
-                    } else if oof_only_children {
+                    } else if keep_compute_size {
                         self.caches[idx]
                             .clear_final(&mut self.cache_overflow[idx], &mut self.cache_overflows);
                     } else {
@@ -601,7 +624,7 @@ impl LayoutStore {
                 // Do not propagate `OOF_ONLY_DIRTY` past a node that `clear_final` left empty
                 // (no retained `ComputeSize` entries): ancestors must clear fully so a later
                 // `mark_dirty_and_ancestors` cannot stop early on `ClearState::AlreadyEmpty`.
-                let kept_measure_cache = oof_only_children && !self.caches[idx].is_empty();
+                let kept_measure_cache = keep_compute_size && !self.caches[idx].is_empty();
                 let oof_only = dirty && (kept_measure_cache || stayed_oof);
                 (dirty, was_commit_dirty || (dirty && track_grids), false, oof_only)
             }

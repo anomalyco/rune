@@ -12,6 +12,8 @@
 mod commit;
 #[cfg(test)]
 mod commit_tests;
+#[cfg(test)]
+mod sized_by_style_tests;
 pub(crate) mod cull;
 #[cfg(test)]
 mod cull_tests;
