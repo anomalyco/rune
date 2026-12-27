@@ -31,6 +31,7 @@ pub struct SvgRasterOptions {
     limits: ImageLimits,
     fonts: Vec<Arc<[u8]>>,
     fallback_family: Option<Box<str>>,
+    reject_dropped_text: bool,
 }
 
 impl SvgRasterOptions {
@@ -45,6 +46,7 @@ impl SvgRasterOptions {
             limits: ImageLimits::new(),
             fonts: Vec::new(),
             fallback_family: None,
+            reject_dropped_text: false,
         }
     }
 
@@ -86,6 +88,18 @@ impl SvgRasterOptions {
     pub fn limits(mut self, limits: ImageLimits) -> Self {
         self.limits = limits;
         self
+    }
+
+    /// Returns an [`ImageError`](crate::ImageError) from [`crate::svg_rgba_with_options`] when the
+    /// SVG contains visible `<text>` or `<foreignObject>` elements that would be omitted because
+    /// `svg-text` is disabled or no font faces were supplied. Defaults to `false`.
+    pub fn reject_dropped_text(mut self, reject: bool) -> Self {
+        self.reject_dropped_text = reject;
+        self
+    }
+
+    pub(super) fn rejects_dropped_text(&self) -> bool {
+        self.reject_dropped_text
     }
 
     pub(super) fn max_side(&self) -> u32 {

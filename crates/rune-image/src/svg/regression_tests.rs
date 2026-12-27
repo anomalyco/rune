@@ -335,3 +335,14 @@ fn regression_mermaid_static_svg_and_isolated_text() {
     let err = svg_rgba_with_options(text_only, &bad_opts).unwrap_err();
     assert!(err.0.contains("incomplete or malformed"));
 }
+#[test]
+fn reject_dropped_text_flags_omitted_svg_text_without_fonts() {
+    let text_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><text x="1" y="12">X</text></svg>"#;
+    let rect_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="red"/></svg>"#;
+    // Default keeps returning Ok for compatibility with mixed vector+label SVGs.
+    assert!(super::svg_rgba_with_options(text_svg, &super::SvgRasterOptions::new(32)).is_ok());
+    // Opt-in strict mode rejects visible <text> when no fonts are supplied (or `svg-text` is off).
+    let strict = super::SvgRasterOptions::new(32).reject_dropped_text(true);
+    assert!(super::svg_rgba_with_options(text_svg, &strict).is_err());
+    assert!(super::svg_rgba_with_options(rect_svg, &strict).is_ok());
+}

@@ -40,6 +40,10 @@ pub(crate) struct ThemedIconRequest {
 ///   freedesktop icon themes are not installed).
 /// - Returns `Err(ImageError)` when `px` is outside `1..=1024`, `scale` is `0`, or a matched
 ///   icon file fails to read or decode.
+/// - SVG `<text>` elements require the opt-in `svg-text` feature and fonts registered via
+///   [`ImageCache::set_default_svg_fonts`] (or `AppSpec::fonts`). Host OS fonts are never
+///   scanned, so without them `<text>` is omitted and text-only SVG icons (such as
+///   `mini.xterm.svg`) return `Ok` with fully transparent pixels.
 ///
 /// # Example
 /// ```
@@ -75,6 +79,9 @@ impl ImageCache {
     /// `Inherits` breadth-first ending at `hicolor`, then `pixmaps`) across all theme contexts
     /// (`apps/`, `mimetypes/`, `places/`, etc.), rasterizing PNG and SVG icons off the UI thread
     /// on the cache's decoder workers. Handles are shared by `(names, theme, size_pt, scale)`.
+    /// SVG `<text>` elements require the opt-in `svg-text` feature and fonts registered via
+    /// [`ImageCache::set_default_svg_fonts`] (or `AppSpec::fonts`); host OS fonts are never
+    /// scanned, so without them `<text>` is omitted and text-only SVG icons render transparent.
     ///
     /// When no matching icon exists (including on non-Linux platforms), the returned [`Image`]
     /// settles with [`Image::is_not_found`] returning `true` and [`Image::error`] returning

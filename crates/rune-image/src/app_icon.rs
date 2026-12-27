@@ -54,7 +54,11 @@ unsafe extern "C" {}
 /// Windows: the file's first icon from `PrivateExtractIconsW` at `px` (at most 256).
 /// Linux: resolves a `.desktop` entry's `Icon=` through the active freedesktop icon theme
 /// chain (`index.theme`, `Inherits`, `hicolor`, then `pixmaps`), rasterizing PNG or SVG to
-/// fit `px`; a non-square pixmap keeps its aspect ratio.
+/// fit `px`; a non-square pixmap keeps its aspect ratio. SVG `<text>` elements require the
+/// opt-in `svg-text` feature and fonts registered via
+/// [`ImageCache::set_default_svg_fonts`](super::ImageCache::set_default_svg_fonts) (or
+/// `AppSpec::fonts`); host OS fonts are never scanned, so without them `<text>` is omitted and
+/// text-only SVG icons rasterize as transparent.
 pub fn app_icon_rgba(path: &std::path::Path, px: u32) -> Result<(u32, u32, Vec<u8>), ImageError> {
     if px == 0 || px > 1024 { return Err(ImageError("app icon size must be 1..=1024 pixels".into())); }
     #[cfg(target_os = "macos")]
