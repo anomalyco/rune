@@ -1,0 +1,1 @@
+- **Added `rune::text::set_unicode_line_breaks(bool)` and `rune::text::unicode_line_breaks()`** (off by default) to break lines strictly by Unicode UAX #14 without Chromium/Blink's ASCII override table, including on ASCII analysis, width, and lazy-wrap fast paths (#11988).

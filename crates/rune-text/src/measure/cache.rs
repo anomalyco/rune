@@ -216,6 +216,7 @@ pub(crate) struct CachedMeasureConfig {
     lazy_pua_reg_epoch: u64,
     allows_system_fonts: bool,
     has_embedded_inter: bool,
+    unicode_line_breaks: bool,
     hash: u64,
 }
 
@@ -230,11 +231,13 @@ impl TextSystem {
         let lazy_pua_reg_epoch = self.font_state.lazy_pua_reg_epoch;
         let allows_system_fonts = self.allows_system_fonts();
         let has_embedded_inter = self.font_state.has_embedded_inter;
+        let unicode_line_breaks = crate::engine::break_table::unicode_line_breaks();
         if let Some(cached) = self.measure_config.get()
             && cached.invalidation_epoch == invalidation_epoch
             && cached.lazy_pua_reg_epoch == lazy_pua_reg_epoch
             && cached.allows_system_fonts == allows_system_fonts
             && cached.has_embedded_inter == has_embedded_inter
+            && cached.unicode_line_breaks == unicode_line_breaks
         {
             return cached.hash;
         }
@@ -243,6 +246,7 @@ impl TextSystem {
             lazy_pua_reg_epoch,
             allows_system_fonts,
             has_embedded_inter,
+            unicode_line_breaks,
         )
     }
 
@@ -254,6 +258,7 @@ impl TextSystem {
         lazy_pua_reg_epoch: u64,
         allows_system_fonts: bool,
         has_embedded_inter: bool,
+        unicode_line_breaks: bool,
     ) -> u64 {
         let mut h = KeyHasher::default();
         self.font_state.families.0.hash(&mut h);
@@ -265,6 +270,7 @@ impl TextSystem {
         self.font_state.faces_taken.hash(&mut h);
         has_embedded_inter.hash(&mut h);
         allows_system_fonts.hash(&mut h);
+        unicode_line_breaks.hash(&mut h);
         lazy_pua_reg_epoch.hash(&mut h);
         self.font_state.on_demand_reg_epoch.hash(&mut h);
         self.font_state.on_demand_fallback_epoch.hash(&mut h);
@@ -276,6 +282,7 @@ impl TextSystem {
             lazy_pua_reg_epoch,
             allows_system_fonts,
             has_embedded_inter,
+            unicode_line_breaks,
             hash,
         }));
         hash

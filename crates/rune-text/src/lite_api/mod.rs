@@ -163,7 +163,8 @@ pub use dynicon::{
 };
 pub use engine::{
     Alignment, AlignmentOptions, BaseDirection, BoundingBox, BreakReason, BrokenParagraph,
-    InlineBoxKind, LineHeight, ShapedParagraph, VerticalAlign,
+    InlineBoxKind, LineHeight, ShapedParagraph, VerticalAlign, set_unicode_line_breaks,
+    unicode_line_breaks,
 };
 pub use flow::{Piece, Pieces, RangeBoundsCache, RangeEdgeBounds, TextFlow};
 pub use fontdb::blob::FontBlob;

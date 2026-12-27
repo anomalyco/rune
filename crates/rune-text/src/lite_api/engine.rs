@@ -13,6 +13,20 @@ pub use super::views::{
 
 pub use rune_text_types::engine_types::*;
 
+static UNICODE_LINE_BREAKS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enables or disables pure Unicode (UAX #14) line breaking for the whole process.
+pub fn set_unicode_line_breaks(enabled: bool) {
+    UNICODE_LINE_BREAKS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns whether pure Unicode (UAX #14) line breaking is enabled.
+#[inline]
+pub fn unicode_line_breaks() -> bool {
+    UNICODE_LINE_BREAKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Whitespace {

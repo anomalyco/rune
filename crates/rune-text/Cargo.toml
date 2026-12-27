@@ -194,5 +194,9 @@ required-features = ["text-full"]
 name = "shaper_hit_alloc"
 required-features = ["text-full"]
 
+[[test]]
+name = "unicode_line_breaks"
+required-features = ["text-full"]
+
 [lints]
 workspace = true

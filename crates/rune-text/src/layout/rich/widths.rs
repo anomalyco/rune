@@ -2,7 +2,7 @@
 //! [`TextSystem::content_widths_styled`].
 
 use crate::engine::ascii_table::AsciiShapeTable;
-use crate::engine::break_table::chromium_break_override;
+use crate::engine::break_table::{chromium_break_override, unicode_line_breaks};
 use crate::engine::shaped::{LogicalItem, ShapedParagraph};
 use crate::engine::unicode::Whitespace;
 use crate::measure::cache::{
@@ -100,6 +100,7 @@ impl AsciiWidthAcc {
         let is_space = b == b' ';
         if self.x != 0.0 && start > 0 && !is_space {
             let pp = (start >= 2).then(|| char::from(bytes[start - 2]));
+            if unicode_line_breaks() { return None; }
             let is_sw = chromium_break_override(pp, char::from(bytes[start - 1]), char::from(b))?;
             if is_sw || self.wrap_anywhere {
                 if !(self.x + adv).is_finite() {
@@ -199,7 +200,7 @@ pub(crate) fn scan_padded_code_inner(text: &str) -> Option<(&[u8], u128)> {
             } else {
                 Some('\u{2066}')
             };
-            if chromium_break_override(pp, char::from(bytes[i - 1]), char::from(b)) != Some(false) {
+            if unicode_line_breaks() || chromium_break_override(pp, char::from(bytes[i - 1]), char::from(b)) != Some(false) {
                 return None;
             }
         }
