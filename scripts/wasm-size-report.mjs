@@ -15,6 +15,19 @@ export const SECTION_NAMES = {
     6: 'global', 7: 'export', 8: 'start', 9: 'element', 10: 'code', 11: 'data',
     12: 'datacount', 13: 'tag',
 };
+// Crates that make up Rune's `text-full` shaping, font, layout, and rasterization stack.
+// Shared runtime crates (such as `rune_core`, `rune_image`, `rune_paint`, and `rune_svg`) are
+// excluded so the subtotal reflects text-stack code specifically.
+export const TEXT_FULL_CRATES = Object.freeze([
+    'rune_font',
+    'rune_justify',
+    'rune_text',
+    'rune_text_fonts',
+    'rune_text_raster',
+    'rune_text_types',
+    'rune_unicode',
+]);
+const TEXT_FULL_CRATE_SET = new Set(TEXT_FULL_CRATES);
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
 
@@ -705,6 +718,18 @@ export function analyzeWasm(shippedBytes, namedBytes = shippedBytes, options = {
             share: totalFuncCodeBytes > 0 ? fn.totalSize / totalFuncCodeBytes : 0,
         }));
 
+    const textFullCrates = allCrates.filter((c) => TEXT_FULL_CRATE_SET.has(c.crate));
+    const textFullBytes = textFullCrates.reduce((acc, c) => acc + c.bytes, 0);
+    const textFullFunctions = textFullCrates.reduce((acc, c) => acc + c.functions, 0);
+    const textFull = named.hasNameSection
+        ? {
+            bytes: textFullBytes,
+            share: totalFuncCodeBytes > 0 ? textFullBytes / totalFuncCodeBytes : 0,
+            functions: textFullFunctions,
+            crates: textFullCrates,
+        }
+        : null;
+
     return {
         file: options.file ?? 'app_bg.wasm',
         sizes: { raw: shipped.byteLength, gzip: gzipBytes, brotli: brotliBytes },
@@ -720,6 +745,7 @@ export function analyzeWasm(shippedBytes, namedBytes = shippedBytes, options = {
         total_crates: allCrates.length,
         other_crates_bytes: allCrates.slice(topCratesLimit).reduce((acc, c) => acc + c.bytes, 0),
         other_crates_functions: allCrates.slice(topCratesLimit).reduce((acc, c) => acc + c.functions, 0),
+        text_full: textFull,
         top_functions: topFunctions,
     };
 }
@@ -776,6 +802,15 @@ export function formatTextReport(report, options = {}) {
         if (remaining > 0) {
             const otherShare = report.function_code_bytes > 0 ? report.other_crates_bytes / report.function_code_bytes : 0;
             lines.push(`  ${`(${remaining} other crates)`.padEnd(28)} ${fmtInt(report.other_crates_bytes).padStart(12)} ${fmtPct(otherShare).padStart(7)} ${fmtInt(report.other_crates_functions).padStart(7)}`);
+        }
+        if (report.has_name_section && report.text_full) {
+            const tf = report.text_full;
+            const detail = tf.crates.length > 0
+                ? `; ${tf.crates.map((c) => `${c.crate} ${fmtInt(c.bytes)}`).join(', ')}`
+                : '';
+            lines.push(
+                `  text-full subtotal: ${fmtInt(tf.bytes)} bytes (${fmtPct(tf.share)} of code, ${fmtInt(tf.functions)} functions${detail})`,
+            );
         }
         if (!report.has_name_section && report.function_count > 0) {
             lines.push('  (no wasm name section present; pass --names or inspect an unstripped wasm for crate breakdown)');

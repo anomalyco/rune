@@ -146,6 +146,58 @@ class WasmSizeReportPyTests(unittest.TestCase):
             self.assertEqual(report["crates"][0]["functions"], 2)
             self.assertEqual(report["crates"][1]["functions"], 2)
             self.assertGreater(report["crates"][0]["bytes"], report["crates"][1]["bytes"])
+            self.assertEqual(report["text_full"]["bytes"], 243)
+            self.assertEqual(report["text_full"]["functions"], 2)
+            self.assertEqual([c["crate"] for c in report["text_full"]["crates"]], ["rune_text"])
+
+            text_out = io.StringIO()
+            with contextlib.redirect_stdout(text_out):
+                rc = mod.main(["--wasm", str(stripped_path), "--named", str(named_path), "--no-twiggy"])
+            self.assertEqual(rc, 0)
+            self.assertIn(
+                "  text-full subtotal: 243 bytes (36.4% of code, 2 functions; rune_text 243)",
+                text_out.getvalue(),
+            )
+
+            # Stripped wasm without a name section reports text_full as null and omits the line.
+            stripped_json = io.StringIO()
+            with contextlib.redirect_stdout(stripped_json):
+                rc = mod.main(["--wasm", str(stripped_path), "--json", "--no-twiggy"])
+            self.assertEqual(rc, 0)
+            self.assertIsNone(json.loads(stripped_json.getvalue())["text_full"])
+
+            stripped_text = io.StringIO()
+            with contextlib.redirect_stdout(stripped_text):
+                rc = mod.main(["--wasm", str(stripped_path), "--no-twiggy"])
+            self.assertEqual(rc, 0)
+            self.assertNotIn("text-full subtotal:", stripped_text.getvalue())
+
+    def test_text_full_subtotal_includes_crates_outside_top_20(self) -> None:
+        # 21 filler crates larger than rune_font and rune_justify so both fall outside crates[:20].
+        bodies = [bytes([0x01]) * 50 for _ in range(21)] + [bytes([0x01]) * 20, bytes([0x01]) * 10]
+        code = bytearray(encode_u32(len(bodies)))
+        for body in bodies:
+            code += encode_u32(len(body)) + body
+        names = [(i, f"filler_{i:02d}::run") for i in range(21)] + [
+            (21, "rune_font::shape::run"),
+            (22, "rune_justify::break_lines"),
+        ]
+        wasm = HEADER + encode_section(10, bytes(code)) + encode_name_section(names)
+        with tempfile.TemporaryDirectory() as tmp:
+            wpath = Path(tmp) / "many.wasm"
+            wpath.write_bytes(wasm)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = mod.main(["--wasm", str(wpath), "--json", "--no-twiggy"])
+            self.assertEqual(rc, 0)
+            rep = json.loads(out.getvalue())
+            self.assertEqual(len(rep["crates"]), 20)
+            self.assertEqual(rep["text_full"]["bytes"], 21 + 11)
+            self.assertEqual(rep["text_full"]["functions"], 2)
+            self.assertEqual(
+                [c["crate"] for c in rep["text_full"]["crates"]],
+                ["rune_font", "rune_justify"],
+            )
 
     def test_rejects_truncated_and_malformed_imports_without_overread(self) -> None:
         # Append a trailing custom section to every malformed import test so any missing

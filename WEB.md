@@ -43,7 +43,9 @@ A release build drops the wasm's function-name section, so a panic's stack shows
 instead of Rust names; `--names` keeps it for profiling, and `--dev` builds always keep it.
 `--size-report` (or `--report`, and `--report-json` for machine-readable output) keeps the
 function-name section on a temporary copy while still stripping the shipped `app_bg.wasm`, then
-prints raw, gzip, and Brotli sizes, a per-section breakdown, per-crate code bytes, and top
+prints raw, gzip, and Brotli sizes, a per-section breakdown, per-crate code bytes (including a
+rolled-up `text-full` subtotal across `rune_font`, `rune_justify`, `rune_text`, `rune_text_fonts`,
+`rune_text_raster`, `rune_text_types`, and `rune_unicode`, exposed as `text_full` in JSON), and top
 functions (plus `twiggy top`/`dominators` when `twiggy` is installed). Without `--size-report`,
 the script prints raw and gzip wasm sizes. Configure gzip or Brotli on the static host to get
 the corresponding transfer size.

@@ -173,7 +173,21 @@ test('parses valid synthetic wasm sections, import offset, and per-crate aggrega
     assert.match(text, /Top crates \(by code bytes\):/);
     assert.match(text, /\brune\b/);
     assert.match(text, /\brune_text\b/);
+    assert.equal(report.text_full.bytes, 243);
+    assert.equal(report.text_full.functions, 2);
+    assert.deepEqual(report.text_full.crates.map((c) => c.crate), ['rune_text']);
+    assert.ok(text.includes('  text-full subtotal: 243 bytes (36.4% of code, 2 functions; rune_text 243)'));
     assert.match(text, /Top functions \(by code bytes\):/);
+
+    // Subtotal aggregates across all crates even when truncated by topCrates.
+    const truncated = analyzeWasm(strippedWasm, namedWasm, { topCrates: 1 });
+    assert.equal(truncated.crates.length, 1);
+    assert.equal(truncated.text_full.bytes, 243);
+
+    // Stripped wasm without a name section reports text_full as null and omits the line.
+    const strippedReport = analyzeWasm(strippedWasm);
+    assert.equal(strippedReport.text_full, null);
+    assert.ok(!formatTextReport(strippedReport).includes('text-full subtotal:'));
 
     const withTwiggy = formatTextReport(report, {
         twiggy: { top: '  100  50%  rune::draw\n', dominators: '  100  50%  rune::draw\n' },
