@@ -68,6 +68,7 @@ fn keep_on_screen_holds_window_y_when_banner_shows_and_hides() {
 
     // Showing a 40 pt banner shifts the viewport top down by 40 pt; offset grows by 40 pt.
     rt.update(|s, tx| {
+        tx.instant();
         s.banner = true;
         tx.keep_on_screen("row-9");
     });
@@ -77,6 +78,7 @@ fn keep_on_screen_holds_window_y_when_banner_shows_and_hides() {
 
     // Removing the banner again restores the offset and keeps row-9 at the same window y.
     rt.update(|s, tx| {
+        tx.instant();
         s.banner = false;
         tx.keep_on_screen("row-9");
     });
@@ -96,6 +98,7 @@ fn keep_on_screen_clamps_to_new_viewport_top_and_content_bounds() {
     rt.frame(1.0 / 120.0);
     // row-7 is at layout y=210, so window y=10 (covered once the 40 pt banner appears).
     rt.update(|s, tx| {
+        tx.instant();
         s.banner = true;
         tx.keep_on_screen("row-7");
     });
@@ -110,6 +113,7 @@ fn keep_on_screen_clamps_to_new_viewport_top_and_content_bounds() {
     });
     rt.frame(1.0 / 120.0);
     rt.update(|s, tx| {
+        tx.instant();
         s.banner = false;
         tx.keep_on_screen("row-3");
     });
@@ -130,6 +134,7 @@ fn keep_on_screen_clamps_to_new_viewport_top_and_content_bounds() {
     });
     rt_max.frame(1.0 / 120.0);
     rt_max.update(|s, tx| {
+        tx.instant();
         s.banner = true;
         tx.keep_on_screen("row-25");
     });
@@ -151,7 +156,8 @@ fn scroll_anchor_stays_viewport_relative_when_viewport_top_moves() {
         tx.scroll_to_y("scroll", 200.0);
     });
     rt.frame(1.0 / 120.0);
-    rt.update(|s, _| {
+    rt.update(|s, tx| {
+        tx.instant();
         s.banner = true;
     });
     rt.frame(1.0 / 120.0);

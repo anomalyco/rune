@@ -1,6 +1,8 @@
 //! Synchronous, silent GStreamer still-frame decoder for Linux headless (`Clock::Virtual`)
 //! `probe` and `decode`.
 
+use std::time::Duration;
+
 use super::super::{Kind, MediaSource, Meta};
 use super::abi::{GstState, GstStateChange, gst_api};
 use super::ffi::BusEvent;
@@ -26,15 +28,16 @@ const AUDIO_DURATION_TIMEOUT: Duration = Duration::from_secs(1);
 /// `gstbaseparse` publishes an estimate (common for headerless MP3 and raw ADTS AAC).
 /// If still unknown after [`AUDIO_DURATION_SEEK_AFTER`], attempts a single flushing seek to zero
 /// so longer ADTS streams estimate duration, stopping immediately if the stream is not seekable.
-fn poll_audio_duration(pipe: &GstPipeline) -> Option<f64> {
+fn poll_audio_duration(pipe: &GstPipeline) -> f64 {
     let start = rune_core::time::now();
     let mut sought = false;
     while start.elapsed() < AUDIO_DURATION_TIMEOUT {
         if let Some(BusEvent::Error { .. }) = pipe.bus().timed_pop(AUDIO_DURATION_POLL_NS) {
             break;
         }
-        if let Some(d) = normalize_duration_ns(pipe.playbin().query_duration_ns()) {
-            return Some(d);
+        let d = normalize_duration_ns(pipe.playbin().query_duration_ns());
+        if d.is_finite() {
+            return d;
         }
         if !sought && start.elapsed() >= AUDIO_DURATION_SEEK_AFTER {
             sought = true;
@@ -96,7 +99,7 @@ impl StillDecoder {
         let mut duration = normalize_duration_ns(pipe.playbin().query_duration_ns());
         let sound = pipe.detect_has_audio(kind, stream_has_audio);
         if kind == Kind::Audio {
-            if duration.is_none() {
+            if !duration.is_finite() {
                 duration = poll_audio_duration(&pipe);
             }
             return Ok((None, Meta { duration, size: None, frame: None, sound: true }));

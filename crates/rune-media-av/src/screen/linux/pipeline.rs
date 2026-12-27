@@ -199,6 +199,7 @@ fn run_worker(
             &pipe.import_formats,
             &pipe.dmabuf_lifecycle,
             &pipe.plane_pool,
+            None,
         ) {
             Ok(SampleUnpack::DowngradeDmabufAndSkip) => {
                 pipe.downgrade_dmabuf();

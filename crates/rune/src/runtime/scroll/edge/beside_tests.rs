@@ -733,7 +733,8 @@ fn fade_beside_sticky_insets_scrolling_parent_row_paint_and_preserves_viewport_b
             .iter()
             .find(|i| i.kind() == Some(crate::render::Kind::Rect) && is_rgb(i, true, true, false))
             .expect("direct viewport bg");
-        assert_eq!(direct_bg.clip[0], 0.0, "viewport's own stationary fill must not be inset");
+        assert_eq!(direct_bg.clip[0], crate::render::NO_CLIP[0], "viewport's own stationary fill must not be inset");
+        assert_eq!(crate::render::unpack_fade(direct_bg.fade).0[0], 0.0, "viewport's own stationary fill must not fade");
     }
 
     let scaled = rt_1x.paint_at_scale(2.0).expect("paint_at_scale(2.0)");

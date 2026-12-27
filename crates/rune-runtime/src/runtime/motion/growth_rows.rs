@@ -556,6 +556,16 @@ impl RuntimeCore {
                 }
             }
         }
+        if !self.paint.growth_dirty_overflow
+            && self.paint.growth_dirty_nodes.is_empty()
+            && !self.paint.row_dy.is_empty()
+        {
+            self.paint.row_dy.clear();
+            self.paint.row_h.clear();
+            self.paint.row_mask.clear();
+            self.paint.row_dy_exact.clear();
+            self.paint.row_phase_pt.clear();
+        }
         if !self.motion.fold_headers.is_empty() {
             self.retain_fold_headers_cold(true);
         }
