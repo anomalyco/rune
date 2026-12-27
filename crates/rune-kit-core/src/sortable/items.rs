@@ -486,6 +486,7 @@ pub(crate) struct ItemStyleCtx<'a> {
     /// When `true` (host-owned item roles), marks the `"inner"` layout wrapper `role("none")` so
     /// AccessKit does not interpose a `Role::Group` around the host row.
     pub transparent_wrapper: bool,
+    pub horizontal: bool,
 }
 
 pub(crate) use super::ghost::SortableRowTokens;
@@ -500,7 +501,7 @@ pub(crate) fn style_item_inner_with(
     raised_shadows: &[rune::Shadow],
 ) -> El {
     let is_secondary_dragged = ctx.is_in_drag_group && !ctx.is_pointer_dragged;
-    let mut inner = el().key("inner").w_full().radius(tok.radius_sm).child(content);
+    let mut inner = (if ctx.horizontal { el().key("inner") } else { el().key("inner").w_full() }).radius(tok.radius_sm).child(content);
     if ctx.transparent_wrapper {
         inner = inner.role("none");
     }
@@ -510,9 +511,9 @@ pub(crate) fn style_item_inner_with(
             let raw_shift = if ctx.is_pointer_dragged && ctx.hide_inline_lift {
                 0.0
             } else {
-                ctx.snapshot.item_shift(ctx.group_id, ctx.index, ctx.gap)
+                ctx.snapshot.item_shift_axis(ctx.group_id, ctx.index, ctx.gap, ctx.horizontal)
             };
-            let (shift, clamp_vh) = if ctx.is_pointer_dragged && !ctx.hide_inline_lift && ctx.clamp_bounds.is_some() {
+            let (shift, clamp_vh) = if ctx.is_pointer_dragged && !ctx.hide_inline_lift && !ctx.horizontal && ctx.clamp_bounds.is_some() {
                 super::ghost::clamp_lift_shift(
                     raw_shift,
                     ctx.snapshot.dragged_rect(),
@@ -529,7 +530,7 @@ pub(crate) fn style_item_inner_with(
                 .opacity_motion(Anim::INSTANT)
                 .matched(format!("{}-fly-{}", ctx.list_key, ctx.item_id))
                 .matched_motion(ctx.list_spring)
-                .offset(0.0, shift);
+                .offset(if ctx.horizontal { shift } else { 0.0 }, if ctx.horizontal { 0.0 } else { shift });
             if ctx.is_pointer_dragged {
                 handled_drag = true;
                 if ctx.hide_inline_lift {

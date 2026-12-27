@@ -42,11 +42,11 @@ impl SortableState {
             if scroll_offset.is_finite() {
                 self.current_scroll_offset = scroll_offset;
             }
-            if self.dragged_rect.is_none_or(|r| r[3] <= 0.0) {
+            if self.dragged_rect.is_none_or(|r| if src.is_horizontal() { r[2] <= 0.0 } else { r[3] <= 0.0 }) {
                 self.dragged_rect = src.dragged_rect(from_group.as_deref(), *from_index, item_id);
             }
         }
-        if self.clear_target_if_outside_x(point[0], src.horizontal_bounds()) {
+        if !src.is_horizontal() && self.clear_target_if_outside_x(point[0], src.horizontal_bounds()) {
             return false;
         }
         let hit_policy = self.hit_policy;
@@ -58,7 +58,7 @@ impl SortableState {
             *from_index,
             item_id,
             &self.dragged_ids,
-            point[1],
+            if src.is_horizontal() { point[0] } else { point[1] },
             true,
             hit_policy,
         ) {
@@ -73,6 +73,30 @@ impl SortableState {
                 *target = resolved;
             }
         }
+        true
+    }
+
+    /// Promotes an armed `Pressed` phase straight into `PointerDragging` (used when
+    /// `SortableList::long_press_lift` fires after the long-press hold completes).
+    pub(crate) fn lift_pressed_immediately(&mut self) -> bool {
+        let SortablePhase::Pressed { item_id, item_label, from_group, from_index, start_point, grab_offset } =
+            &self.phase
+        else {
+            return false;
+        };
+        if !start_point[0].is_finite() || !start_point[1].is_finite() {
+            return false;
+        }
+        self.phase = SortablePhase::PointerDragging {
+            item_id: item_id.clone(),
+            item_label: item_label.clone(),
+            from_group: from_group.clone(),
+            from_index: *from_index,
+            start_point: *start_point,
+            pointer: *start_point,
+            grab_offset: *grab_offset,
+            target: None,
+        };
         true
     }
 
@@ -160,7 +184,7 @@ impl SortableState {
             if dx.hypot(dy) < f64::from(SLOP) {
                 return Effects::none();
             }
-            if self.dragged_rect.is_none_or(|r| r[3] <= 0.0) {
+            if self.dragged_rect.is_none_or(|r| if src.is_horizontal() { r[2] <= 0.0 } else { r[3] <= 0.0 }) {
                 self.dragged_rect = src.dragged_rect(from_group.as_deref(), *from_index, item_id);
             }
             self.phase = SortablePhase::PointerDragging {
@@ -179,6 +203,9 @@ impl SortableState {
             return Effects::none();
         }
 
+        if src.is_horizontal() {
+            return Effects::none();
+        }
         let Some(viewport_rect) = src.viewport_rect() else {
             return Effects::none();
         };
@@ -238,7 +265,7 @@ impl SortableState {
             point,
             dt_secs,
             repeat,
-            &LayoutDragSource { layout, drop_onto_flags, allowed_groups: None },
+            &LayoutDragSource { layout, drop_onto_flags, allowed_groups: None, horizontal: false, scroll_x: 0.0 },
         )
     }
 

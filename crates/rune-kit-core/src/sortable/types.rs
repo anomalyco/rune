@@ -3,6 +3,18 @@
 
 use super::layout::KeyboardStep;
 
+/// Primary layout and reorder axis of an eager [`SortableList`](super::SortableList).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SortableAxis {
+    /// Items stack top-to-bottom and reorder vertically (the default).
+    #[default]
+    Vertical,
+    /// Items sit left-to-right in a row and reorder horizontally (for example, page or tab
+    /// strips). Applies to eager flat and grouped lists; [`SortableList::virtual_rows`](super::SortableList::virtual_rows)
+    /// remains vertical.
+    Horizontal,
+}
+
 /// How keyboard reordering behaves on focused items.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]

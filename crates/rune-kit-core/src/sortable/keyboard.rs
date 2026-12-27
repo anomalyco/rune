@@ -153,11 +153,17 @@ pub(crate) enum LiftedKey {
 }
 
 pub(crate) fn decode_lifted_key(ev: &KeyEvent, key_repeat: bool) -> Option<LiftedKey> {
+    decode_lifted_key_axis(ev, key_repeat, false)
+}
+
+pub(crate) fn decode_lifted_key_axis(ev: &KeyEvent, key_repeat: bool, horizontal: bool) -> Option<LiftedKey> {
     let no_cmd_ctrl = !ev.mods.cmd && !ev.mods.ctrl;
     let is_activate = ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " ");
     match &ev.key {
-        Key::Up if no_cmd_ctrl => Some(LiftedKey::Step(KeyboardStep::Up)),
-        Key::Down if no_cmd_ctrl => Some(LiftedKey::Step(KeyboardStep::Down)),
+        Key::Left if horizontal && no_cmd_ctrl => Some(LiftedKey::Step(KeyboardStep::Up)),
+        Key::Right if horizontal && no_cmd_ctrl => Some(LiftedKey::Step(KeyboardStep::Down)),
+        Key::Up if !horizontal && no_cmd_ctrl => Some(LiftedKey::Step(KeyboardStep::Up)),
+        Key::Down if !horizontal && no_cmd_ctrl => Some(LiftedKey::Step(KeyboardStep::Down)),
         Key::PageUp if no_cmd_ctrl => Some(LiftedKey::PageUp),
         Key::PageDown if no_cmd_ctrl => Some(LiftedKey::PageDown),
         Key::Home => Some(LiftedKey::Step(KeyboardStep::Start)),
@@ -178,6 +184,22 @@ pub(crate) fn alt_arrow_step(ev: &KeyEvent) -> Option<KeyboardStep> {
 }
 
 pub(crate) fn direct_arrow_step(ev: &KeyEvent, mode: SortableKeyboardMode, self_focused: bool) -> Option<KeyboardStep> {
+    direct_arrow_step_axis(ev, mode, self_focused, false)
+}
+
+pub(crate) fn direct_arrow_step_axis(ev: &KeyEvent, mode: SortableKeyboardMode, self_focused: bool, horizontal: bool) -> Option<KeyboardStep> {
+    if horizontal {
+        let alt_only = ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl;
+        let bare = !ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.shift && !ev.mods.logo;
+        if alt_only || (mode == SortableKeyboardMode::DirectArrows && self_focused && bare) {
+            return match ev.key {
+                Key::Left => Some(KeyboardStep::Up),
+                Key::Right => Some(KeyboardStep::Down),
+                _ => None,
+            };
+        }
+        return None;
+    }
     if let Some(step) = alt_arrow_step(ev) {
         return Some(step);
     }

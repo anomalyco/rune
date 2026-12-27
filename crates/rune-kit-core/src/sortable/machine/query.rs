@@ -230,11 +230,17 @@ impl SortableState {
     /// `0.0` when idle, keyboard-lifted, targeting onto an item ([`Self::drop_onto_target`]), or
     /// cancelled outside [`Self::cancel_outside_x`].
     pub fn item_shift(&self, group: Option<&str>, index: usize, gap: f32) -> f32 {
-        let SortablePhase::PointerDragging { from_group, from_index, target, .. } = &self.phase else {
+        self.item_shift_axis(group, index, gap, false)
+    }
+
+    pub(crate) fn item_shift_axis(&self, group: Option<&str>, index: usize, gap: f32, horizontal: bool) -> f32 {
+        let SortablePhase::PointerDragging { from_group, from_index, start_point, pointer, target, .. } = &self.phase else {
             return 0.0;
         };
         if group == from_group.as_deref() && index == *from_index {
-            return self.lift_offset().unwrap_or(0.0);
+            let axis = usize::from(!horizontal);
+            let d = (pointer[axis] - start_point[axis]) + (self.current_scroll_offset - self.start_scroll_offset);
+            return if d.is_finite() { d } else { 0.0 };
         }
         if self.dragged_ids.len() > 1 {
             return 0.0;
@@ -242,7 +248,7 @@ impl SortableState {
         let Some(target) = target else {
             return 0.0;
         };
-        let dragged_h = self.dragged_rect.map_or(0.0, |r| r[3]);
+        let dragged_h = self.dragged_rect.map_or(0.0, |r| if horizontal { r[2] } else { r[3] });
         if !dragged_h.is_finite() || dragged_h <= 0.0 {
             return 0.0;
         }

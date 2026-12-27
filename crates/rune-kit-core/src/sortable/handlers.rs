@@ -12,7 +12,7 @@ use rune::{
 use super::auto_scroll::{can_auto_scroll, can_auto_scroll_axis, compute_auto_scroll_axis};
 use super::confinement::{CanMoveFn, Confinement, StateView, allowed_groups_for};
 use super::items::{SortableHandle, apply_slot_focus_ring_color, item_handle_key};
-use super::keyboard::{LiftedKey, decode_lifted_key, direct_arrow_step, is_lift_trigger};
+use super::keyboard::{LiftedKey, decode_lifted_key_axis, direct_arrow_step_axis, is_lift_trigger};
 use super::labels::{LabelsFn, SortableLabel, resolve as resolve_label};
 use super::layout::{KeyboardStep, SortableLayout, find_item_rect};
 use super::list::{SortableDragPresentation, group_key, item_key};
@@ -54,6 +54,8 @@ pub(crate) struct ItemBindCtx<'a> {
     pub scroll_key: &'a Option<String>,
     pub can_move_up: bool,
     pub can_move_down: bool,
+    pub horizontal: bool,
+    pub long_press_lift: bool,
 }
 
 /// Handles shared by every handler on one item slot or virtual list build.
@@ -71,6 +73,8 @@ pub(crate) struct DragHandlers {
     pub scroll_key: Option<String>,
     pub presentation: SortableDragPresentation,
     pub keyboard_mode: SortableKeyboardMode,
+    pub horizontal: bool,
+    pub long_press_lift: bool,
 }
 
 pub(crate) struct DragTurnOutcome {
@@ -156,8 +160,8 @@ impl DragHandlers {
             let prev_active = st.is_active();
             let prev_target = st.target().cloned();
             let prev_drop_onto = st.drop_onto_target().map(str::to_owned);
-            let outside_x = st.is_outside_cancel_x(point[0], bounds_x);
-            let in_v_edge = viewport_rect
+            let outside_x = !self.horizontal && st.is_outside_cancel_x(point[0], bounds_x);
+            let in_v_edge = !self.horizontal && viewport_rect
                 .is_some_and(|vr| can_auto_scroll(st.auto_scroll_config(), point[1], vr, scroll_offset, max_scroll));
             let in_h_edge = viewport_rect.is_some_and(|vr| {
                 can_auto_scroll_axis(st.auto_scroll_config(), point[0], vr[0], vr[2], scroll_x, max_scroll_x)
@@ -198,7 +202,7 @@ impl DragHandlers {
             }
             (was_pressed, prev_active, prev_target, prev_drop_onto, fx)
         };
-        self.apply_can_drop_onto(s.reborrow(), point[1], src);
+        self.apply_can_drop_onto(s.reborrow(), if self.horizontal { point[0] } else { point[1] }, src);
         let st = self.access(s);
         let started_drag = was_pressed && matches!(st.phase(), SortablePhase::PointerDragging { .. });
         let is_lift = matches!(self.presentation, SortableDragPresentation::Lift);
@@ -223,7 +227,7 @@ impl DragHandlers {
         let st = self.access(s.reborrow());
         if !cancelled && st.is_active() {
             st.refresh_pointer_target(point, src);
-            self.apply_can_drop_onto(s, point[1], src);
+            self.apply_can_drop_onto(s, if self.horizontal { point[0] } else { point[1] }, src);
         }
     }
 
@@ -252,7 +256,7 @@ impl DragHandlers {
             tx.live_only();
             return;
         };
-        self.apply_can_drop_onto(s.reborrow(), point[1], src);
+        self.apply_can_drop_onto(s.reborrow(), if self.horizontal { point[0] } else { point[1] }, src);
         let st = self.access(s);
         let is_lift = matches!(self.presentation, SortableDragPresentation::Lift);
         let visual_changed = prev_target.as_ref() != st.target()
@@ -421,7 +425,7 @@ pub(crate) fn wire_scroll_resync_handler(list: El, handlers: DragHandlers) -> El
         }
         ctx.measure.with_confinement_snapshot(|layout, drop_onto_flags, cross_group, group_locked| {
             let allowed = ctx.compute_allowed_groups(s.reborrow(), layout, cross_group, group_locked);
-            let src = LayoutDragSource { layout, drop_onto_flags, allowed_groups: allowed.as_deref() };
+            let src = LayoutDragSource { layout, drop_onto_flags, allowed_groups: allowed.as_deref(), horizontal: ctx.horizontal, scroll_x: ctx.measure.scroll_x_bounds().0 };
             ctx.resync_pointer_drag_on_scroll(s.reborrow(), tx, &src, false);
         });
     }))
@@ -442,6 +446,8 @@ fn build_drag_handlers(bind: &ItemBindCtx<'_>) -> Rc<DragHandlers> {
         scroll_key: bind.scroll_key.clone(),
         presentation: bind.presentation,
         keyboard_mode: bind.keyboard_mode,
+        horizontal: bind.horizontal,
+        long_press_lift: bind.long_press_lift,
     })
 }
 
@@ -461,9 +467,10 @@ fn attach_blur_cancel(target: El, ctx: &Rc<DragHandlers>, item: &Rc<ItemRef>) ->
 
 #[inline(never)]
 fn attach_drag_handler(target: El, ctx: &Rc<DragHandlers>, item: &Rc<ItemRef>, use_item_rect_grab: bool) -> El {
+    let (horizontal, long_press_lift) = (ctx.horizontal, ctx.long_press_lift);
     let ctx = ctx.clone();
     let item = item.clone();
-    target.claims_drag_axis(false).drag_threshold(SLOP).on_drag_handler(DragHandler::from_erased(
+    let handler = DragHandler::from_erased(
         move |mut s: StateAccess<'_>, d: &mut Drag, tx: &mut Tx| {
             let turn = ctx.measure.with_confinement_snapshot(|layout, drop_onto_flags, cross_group, group_locked| {
                 match d.phase {
@@ -489,21 +496,22 @@ fn attach_drag_handler(target: El, ctx: &Rc<DragHandlers>, item: &Rc<ItemRef>, u
                             wp,
                             grab_offset,
                             rect,
-                            layout.scroll_offset,
+                            if ctx.horizontal { ctx.measure.scroll_x_bounds().0 } else { layout.scroll_offset },
                         );
                         if let Some(ids) = &item.drag_ids {
                             st.set_pressed_drag_ids(ids);
                         }
-                        DragTurnOutcome::settled(Effects::none(), PointerCommit::None, !was_held)
+                        let lifted = ctx.long_press_lift && st.lift_pressed_immediately();
+                        DragTurnOutcome { effects: Effects::none(), commit: PointerCommit::None, started_drag: lifted, visual_changed: !was_held || lifted, animate_move: false }
                     }
                     Phase::Move => {
                         let allowed = ctx.compute_allowed_groups(s.reborrow(), layout, cross_group, group_locked);
-                        let src = LayoutDragSource { layout, drop_onto_flags, allowed_groups: allowed.as_deref() };
+                        let src = LayoutDragSource { layout, drop_onto_flags, allowed_groups: allowed.as_deref(), horizontal: ctx.horizontal, scroll_x: ctx.measure.scroll_x_bounds().0 };
                         ctx.step_drag_move(s.reborrow(), d.window_point(), tx, &src)
                     }
                     Phase::Up => {
                         let allowed = ctx.compute_allowed_groups(s.reborrow(), layout, cross_group, group_locked);
-                        let src = LayoutDragSource { layout, drop_onto_flags, allowed_groups: allowed.as_deref() };
+                        let src = LayoutDragSource { layout, drop_onto_flags, allowed_groups: allowed.as_deref(), horizontal: ctx.horizontal, scroll_x: ctx.measure.scroll_x_bounds().0 };
                         ctx.refresh_before_up(s.reborrow(), d.cancelled(), d.window_point(), &src);
                         let (effects, commit) = ctx.access(s.reborrow()).commit_pointer_up(d.cancelled(), layout);
                         DragTurnOutcome::settled(effects, commit, true)
@@ -512,7 +520,12 @@ fn attach_drag_handler(target: El, ctx: &Rc<DragHandlers>, item: &Rc<ItemRef>, u
             });
             ctx.finish_drag_turn(s, tx, turn, false, false);
         },
-    ))
+    );
+    if long_press_lift {
+        target.on_long_press_drag_handler(handler)
+    } else {
+        target.claims_drag_axis(horizontal).drag_threshold(SLOP).on_drag_handler(handler)
+    }
 }
 
 #[inline(never)]
@@ -537,16 +550,17 @@ fn attach_keyboard_and_a11y(
                 let effects = ctx.measure.with_confinement_snapshot(|layout, _, cross_group, group_locked| {
                     let lifted_here = ctx.access(s.reborrow()).keyboard_lifted_id() == Some(item.item_id.as_str());
                     let event = if lifted_here {
-                        match decode_lifted_key(ev, tx.key_repeat()) {
+                        match decode_lifted_key_axis(ev, tx.key_repeat(), ctx.horizontal) {
                             Some(LiftedKey::Step(step)) => Some(SortableEvent::KeyboardStep(step)),
                             Some(LiftedKey::Commit) => Some(SortableEvent::KeyboardCommit),
                             Some(LiftedKey::Cancel) => Some(SortableEvent::Cancel),
                             Some(LiftedKey::PageUp | LiftedKey::PageDown) | None => None,
                         }
-                    } else if let Some(step) = direct_arrow_step(
+                    } else if let Some(step) = direct_arrow_step_axis(
                         ev,
                         ctx.keyboard_mode,
                         tx.focused() == Some(focus_key.as_deref().unwrap_or(&item_key(&ctx.list_key, &item.item_id))),
+                        ctx.horizontal,
                     ) {
                         Some(item.direct_move(step))
                     } else if is_lift_trigger(ev, ctx.keyboard_mode, tx.key_repeat()) {

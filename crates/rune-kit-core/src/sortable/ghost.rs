@@ -396,6 +396,7 @@ pub(crate) fn build_detached_ghost(
 
 pub(crate) struct ScrollWrapOptions {
     pub inline_ghost: bool,
+    pub horizontal: bool,
     pub no_scroll_anchor: bool,
     pub transparent_wrappers: bool,
     pub on_viewport_layout: Option<LayoutHandler>,
@@ -413,7 +414,11 @@ pub(crate) fn wrap_with_scroll(
     let list = list.drawn_rect_into(measure.list_rect());
     if let Some(spec) = scroll {
         let sk = scroll_viewport_key(list_key);
-        let mut viewport = col().key(sk).w_full().h_full().min_h(0.0).scroll(spec).child(list);
+        let mut viewport = if opts.horizontal {
+            rune::row().key(sk).w_full().min_w(0.0).scroll_x().child(list)
+        } else {
+            col().key(sk).w_full().h_full().min_h(0.0).scroll(spec).child(list)
+        };
         if opts.transparent_wrappers {
             viewport = viewport.role("none");
         }

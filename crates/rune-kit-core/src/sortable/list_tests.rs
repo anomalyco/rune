@@ -878,3 +878,67 @@ fn runtime_horizontal_external_scroll_auto_scrolls_left_and_right_edges() {
         "left edge auto-scroll returned cleanly to start: before={x_before}, after={x_after_left}"
     );
 }
+
+#[test]
+fn horizontal_axis_reorders_along_x_and_long_press_lift_ignores_plain_swipe() {
+    struct StripApp {
+        ids: Vec<&'static str>,
+        sortable: SortableState,
+        long_press: bool,
+    }
+    fn view(s: &StripApp, _: &mut Cx<StripApp>) -> El {
+        let k = Kit::neutral(true);
+        let list = SortableList::new("strip")
+            .axis(SortableAxis::Horizontal)
+            .long_press_lift(s.long_press)
+            .gap(4.0)
+            .items(s.ids.iter().map(|&id| SortableItem::new(id, id, el().size(60.0, 32.0).child(text(id)))))
+            .state(&s.sortable, |s: &mut StripApp| &mut s.sortable)
+            .on_move_tx(|s: &mut StripApp, mv, tx| {
+                let item = s.ids.remove(mv.from_index);
+                s.ids.insert(mv.to_index, item);
+                tx.instant();
+            })
+            .build(&k);
+        col().w_full().h_full().child(list)
+    }
+
+    let mut rt = Runtime::new(
+        StripApp { ids: vec!["a", "b", "c"], sortable: SortableState::default(), long_press: false },
+        view,
+        (300.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let ra = rect_of(&rt, &item_key("strip", "a"));
+    let rb = rect_of(&rt, &item_key("strip", "b"));
+    let rc = rect_of(&rt, &item_key("strip", "c"));
+    assert!(ra[0] < rb[0] && rb[0] < rc[0], "items lay out horizontally: {ra:?} {rb:?} {rc:?}");
+    assert!((ra[1] - rb[1]).abs() < 0.5, "items share a row");
+
+    // Drag "a" horizontally past "c"'s midpoint -> ["b", "c", "a"].
+    let start_x = ra[0] + ra[2] * 0.5;
+    let y = ra[1] + ra[3] * 0.5;
+    let end_x = rc[0] + rc[2] * 0.8;
+    rt.pointer_move(start_x, y);
+    rt.pointer_down(start_x, y);
+    rt.pointer_move(end_x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(end_x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.ids, ["b", "c", "a"]);
+
+    // With long_press_lift(true), an immediate drag without holding does not reorder.
+    rt.update(|s, tx| {
+        s.long_press = true;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(start_x, y);
+    rt.pointer_down(start_x, y);
+    rt.pointer_move(end_x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(end_x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.ids, ["b", "c", "a"]);
+}
