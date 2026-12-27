@@ -133,6 +133,7 @@ pub struct DragItem {
     operations: u8,
     backing: Option<Color>,
     within_app: bool,
+    files_only: bool,
     on_image: ImageSink,
 }
 
@@ -150,6 +151,7 @@ impl Default for DragItem {
             operations: DragOperation::Copy.bit(),
             backing: None,
             within_app: false,
+            files_only: false,
             on_image: ImageSink::default(),
         }
     }
@@ -234,7 +236,8 @@ impl DragItem {
         }
     }
 
-    /// Plain text. Without it, a file's path or [`Self::url`] is offered as text.
+    /// Plain text. Without it, a file's path (unless [`Self::files_only`] is set) or
+    /// [`Self::url`] is offered as text.
     pub fn text(mut self, text: impl Into<String>) -> Self {
         self.text = Some(text.into());
         self
@@ -412,6 +415,24 @@ impl DragItem {
         self
     }
 
+    /// Omit Rune's synthesized plain-text path and generic URL fallbacks for files added via
+    /// [`Self::file`], so targets such as text fields do not paste a file's path on drop.
+    ///
+    /// On macOS each file is offered as `public.file-url` without `public.url` or
+    /// `public.utf8-plain-text`; on Windows as `CF_HDROP` without `CF_UNICODETEXT`; and on
+    /// Wayland and X11 as `text/uri-list` without `text/plain` or `UTF8_STRING`. Representations
+    /// added explicitly via [`Self::text`], [`Self::png`], or [`Self::data`] are still offered.
+    ///
+    /// ```
+    /// # use rune_transfer::DragItem;
+    /// assert!(!DragItem::new().file("/a.pdf").is_files_only());
+    /// assert!(DragItem::new().file("/a.pdf").files_only().is_files_only());
+    /// ```
+    pub fn files_only(mut self) -> Self {
+        self.files_only = true;
+        self
+    }
+
     pub fn paths(&self) -> &[PathBuf] { &self.files }
     /// Promised files attached via [`DragItem::promise`], [`DragItem::promise_bytes`], or
     /// [`DragItem::promised_file`], in insertion order.
@@ -453,6 +474,9 @@ impl DragItem {
     pub fn allows_move(&self) -> bool { self.offers(DragOperation::Move) }
     /// Whether the app's own windows take this drag's drop ([`DragItem::within_app`]).
     pub fn drops_within_app(&self) -> bool { self.within_app }
+    /// Whether synthesized plain-text path and generic URL fallbacks are omitted for files
+    /// ([`DragItem::files_only`]).
+    pub fn is_files_only(&self) -> bool { self.files_only }
     /// Whether the drag offers `operation` to the target.
     pub fn offers(&self, operation: DragOperation) -> bool { self.operations & operation.bit() != 0 }
     /// All operations this drag offers to the target.

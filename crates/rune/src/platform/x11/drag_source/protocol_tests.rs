@@ -5,11 +5,11 @@ use super::machine::{
     Effect, Event, STATUS_BEFORE_DROP_TIMEOUT, STATUS_TIMEOUT, State, TargetInfo, step,
 };
 use super::protocol::{
-    XDND_VERSION, XdndAction, XdndAtoms, decode_position_coords, decode_status, encode_position,
-    pack_position_coords, point_in_rect,
+    TARGET_UTF8_STRING, XDND_VERSION, XdndAction, XdndAtoms, decode_position_coords, decode_status,
+    encode_position, pack_position_coords, point_in_rect, x11_offers_from_item,
 };
 use crate::Mods;
-use crate::drag_out::{DragOperations, DragOutcome};
+use crate::drag_out::{DragItem, DragOperations, DragOutcome};
 
 fn atoms() -> XdndAtoms {
     XdndAtoms {
@@ -423,4 +423,24 @@ fn late_status_for_timed_out_position_does_not_authorize_drop() {
     assert!(step(&mut next, &a, status(500, true, XdndAction::Copy))
         .iter()
         .any(|e| matches!(e, Effect::SendDrop { target, .. } if *target == t1)));
+}
+
+#[test]
+fn x11_offers_files_only_omits_plain_text_and_utf8_string_unless_explicit() {
+    let only = DragItem::new().file("/tmp/report.pdf").files_only();
+    let only_offers = x11_offers_from_item(&only);
+    let only_mimes: Vec<&str> = only_offers.iter().map(|o| o.mime.as_str()).collect();
+    assert_eq!(only_mimes, ["text/uri-list"]);
+
+    let explicit = DragItem::new()
+        .file("/tmp/report.pdf")
+        .files_only()
+        .text("report.pdf");
+    let explicit_offers = x11_offers_from_item(&explicit);
+    let explicit_mimes: Vec<&str> = explicit_offers.iter().map(|o| o.mime.as_str()).collect();
+    assert_eq!(
+        explicit_mimes,
+        ["text/uri-list", "text/plain;charset=utf-8", "text/plain", TARGET_UTF8_STRING],
+    );
+    assert_eq!(explicit_offers[3].bytes.as_ref(), b"report.pdf");
 }

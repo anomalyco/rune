@@ -43,10 +43,10 @@ pub(super) fn pasteboard_items(start: &DragOutStart) -> Vec<Retained<NSPasteboar
         if i > 0 || !overrides(&ty_file_url) {
             p.set_string_for_type(&url, &ty_file_url);
         }
-        if i > 0 || !overrides(&ty_url) {
+        if !item.is_files_only() && (i > 0 || !overrides(&ty_url)) {
             p.set_string_for_type(&url, &ty_url);
         }
-        if item.plain_text().is_none() && (i > 0 || !overrides(&ty_string)) {
+        if !item.is_files_only() && item.plain_text().is_none() && (i > 0 || !overrides(&ty_string)) {
             p.set_string_for_type(&ns_path, &ty_string);
         }
         out.push(p);

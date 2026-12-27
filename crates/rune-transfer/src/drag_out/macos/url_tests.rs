@@ -1,9 +1,11 @@
 use super::pasteboard::pasteboard_items;
+use super::uti::mime_to_uti;
 use crate::clipboard::macos::static_nsstring;
 use crate::clipboard::mime::UTI_URL_NAME;
 use crate::drag_out::{DragItem, DragOutStart};
 use rune_objc::app_kit::{
-    NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSPasteboardTypeURL,
+    NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
+    NSPasteboardTypeURL,
 };
 use rune_objc::foundation::NSArray;
 use rune_objc::{AnyObject, NSString};
@@ -92,4 +94,47 @@ fn pasteboard_items_write_public_url_title_and_plain_fallback() {
     let invalid = DragItem::new().data("text/uri-list", "https://[bad/\r\n");
     write_drag_to_board(&pb, invalid, 1);
     assert!(pb.string_for_type(&ty_url).is_none());
+}
+
+#[test]
+fn pasteboard_items_files_only_omits_url_and_path_text_but_keeps_explicit_payloads() {
+    // SAFETY: `NSPasteboardType{FileURL,URL,PNG,String}` are immutable AppKit statics.
+    let (ty_file_url, ty_url, ty_png, ty_string) = unsafe {
+        (
+            static_nsstring(NSPasteboardTypeFileURL),
+            static_nsstring(NSPasteboardTypeURL),
+            static_nsstring(NSPasteboardTypePNG),
+            static_nsstring(NSPasteboardTypeString),
+        )
+    };
+
+    let only = DragItem::new()
+        .file("/tmp/report.pdf")
+        .file("/tmp/other.pdf")
+        .files_only();
+    let items = pasteboard_items(&start_for(only));
+    assert_eq!(items.len(), 2);
+    for entry in &items {
+        assert!(entry.string_for_type(&ty_file_url).is_some());
+        assert!(entry.string_for_type(&ty_url).is_none());
+        assert!(entry.string_for_type(&ty_string).is_none());
+    }
+
+    let explicit = DragItem::new()
+        .file("/tmp/report.pdf")
+        .files_only()
+        .text("report.pdf")
+        .png(b"PNG".as_slice())
+        .data("application/x-rune-files-only", b"ok".as_slice());
+    let items = pasteboard_items(&start_for(explicit));
+    assert_eq!(items.len(), 1);
+    let custom_uti = mime_to_uti("application/x-rune-files-only").expect("custom UTI");
+    assert!(items[0].string_for_type(&ty_file_url).is_some());
+    assert!(items[0].string_for_type(&ty_url).is_none());
+    assert_eq!(
+        items[0].string_for_type(&ty_string).map(|s| s.to_string()).as_deref(),
+        Some("report.pdf"),
+    );
+    assert_eq!(items[0].data_for_type(&ty_png).map(|d| d.to_vec()), Some(b"PNG".to_vec()));
+    assert_eq!(items[0].data_for_type(&custom_uti).map(|d| d.to_vec()), Some(b"ok".to_vec()));
 }

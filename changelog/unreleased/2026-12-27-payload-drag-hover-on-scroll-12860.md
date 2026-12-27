@@ -1,0 +1,1 @@
+- **In-app payload drag: refresh `on_payload_hover` on scroll (#12860).** While an in-app payload drag is active, scrolling content under a stationary pointer (wheel, trackpad, momentum, or programmatic scroll) now re-evaluates drop-target hover so the highlighted row stays aligned with the drop target.

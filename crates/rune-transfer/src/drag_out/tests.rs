@@ -518,3 +518,19 @@ fn promise_name_guards_unicode_whitespace_superscripts_and_post_truncation_reser
     assert_eq!(clean_sup.len(), 255);
     assert!(clean_sup.encode_utf16().count() <= 255);
 }
+
+#[test]
+fn files_only_defaults_off_and_preserves_explicit_payloads() {
+    let plain = DragItem::new().file("/tmp/report.pdf");
+    assert!(!plain.is_files_only());
+    assert!(!plain.is_empty());
+
+    let only = DragItem::new().file("/tmp/report.pdf").files_only();
+    assert!(only.is_files_only());
+    assert_ne!(plain, only);
+    assert!(DragItem::new().files_only().is_empty());
+
+    let with_text = only.text("report.pdf");
+    assert!(with_text.is_files_only());
+    assert_eq!(with_text.plain_text(), Some("report.pdf"));
+}

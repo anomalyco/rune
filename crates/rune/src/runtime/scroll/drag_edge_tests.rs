@@ -821,3 +821,51 @@ fn drag_edge_scroll_by_ignores_zero_or_non_finite_delta_and_clamps_bad_bounds() 
         assert_eq!((scroll_y(&rt, "vp").0, scroll_x_of(&rt, "vp").0), (0.0, 0.0));
     }
 }
+
+#[test]
+fn payload_drag_hover_updates_on_wheel_and_programmatic_scroll_with_still_pointer() {
+    let _guard = DragTestGuard::acquire();
+    let mut rt = Runtime::new(
+        ListState {
+            rows: 40,
+            config: Some(DragAutoScroll::disabled()),
+            ..Default::default()
+        },
+        list_view,
+        (300.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    // Rows are 40 pt tall; y = 100 sits at the center of r2 (80..120).
+    start_payload_drag(&mut rt, 180.0, 100.0);
+    assert_eq!(rt.app_drag_hovered().as_deref(), Some("r2"));
+
+    // Wheel-scroll 120 pt down without moving the pointer -> r5 (200..240).
+    rt.wheel(180.0, 100.0, -120.0);
+    settle(&mut rt);
+    let off = scroll_y(&rt, "scroll").0;
+    assert!((off - 120.0).abs() <= 1e-3, "expected scroll offset 120, got {off}");
+    assert_eq!(rt.app_drag_hovered().as_deref(), Some("r5"));
+    assert!(rt.state.hovered.contains(&(2, PayloadHoverPhase::Leave)));
+    assert_eq!(rt.state.hovered.last(), Some(&(5, PayloadHoverPhase::Enter)));
+    let after_wheel_len = rt.state.hovered.len();
+    assert!(!rt.frame(1.0 / 60.0), "should settle idle once wheel scroll finishes");
+    assert_eq!(rt.state.hovered.len(), after_wheel_len);
+
+    // Programmatic scroll to 240 pt with the pointer still -> r8 (320..360).
+    rt.update(|_, tx| tx.scroll_to_y("scroll", 240.0));
+    settle(&mut rt);
+    let off = scroll_y(&rt, "scroll").0;
+    assert!((off - 240.0).abs() <= 1e-3, "expected scroll offset 240, got {off}");
+    assert_eq!(rt.app_drag_hovered().as_deref(), Some("r8"));
+    assert!(rt.state.hovered.contains(&(5, PayloadHoverPhase::Leave)));
+    assert_eq!(rt.state.hovered.last(), Some(&(8, PayloadHoverPhase::Enter)));
+    assert!(!rt.frame(1.0 / 60.0), "should settle idle once programmatic scroll finishes");
+
+    // Dropping without moving lands on the same row that is hovered.
+    rt.pointer_up(180.0, 100.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.dropped, Some(8));
+    assert_eq!(rt.state.ended, Some(PayloadDragOutcome::Dropped));
+}

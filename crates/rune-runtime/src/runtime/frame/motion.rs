@@ -502,7 +502,18 @@ impl RuntimeCore {
             );
         }
         post_anim |= edge.queued;
-        post_anim |= self.laid_drag_edge_scroll();
+        let drag_edge_queued = self.laid_drag_edge_scroll();
+        post_anim |= drag_edge_queued;
+        if !drag_edge_queued && crate::app_drag::is_globally_active() {
+            let frame_id = self.frame.last_outer_frame_id();
+            if scroll_anim
+                || scroll_clamped
+                || snap_moved
+                || (frame_id != 0 && self.scroll.scroll_motion_frame == frame_id)
+            {
+                post_anim |= self.refresh_app_drag_hover_after_scroll();
+            }
+        }
         self.laid_autoscroll();
         post_anim |= self.has_due_scroll_snap();
         self.report_at_bottom();
