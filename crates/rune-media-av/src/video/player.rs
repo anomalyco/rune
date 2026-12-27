@@ -638,6 +638,33 @@ impl Player {
         }
     }
 
+    /// Allows an audio player ([`Player::audio`], [`Player::audio_stream`]) to keep playing when
+    /// the app moves to the background on Android (`Activity.onStop`).
+    ///
+    /// Defaults to `false`, so Android pauses active players and releases audio focus when the
+    /// activity stops. When `true` on an audio player, `onStop` leaves its playback state, rate,
+    /// and audio focus untouched; the app must still run its own `mediaPlayback` foreground
+    /// service and notification so Android does not stop the process. Permanent activity
+    /// destruction still releases the player.
+    ///
+    /// No-op for video players, which always pause on `onStop` on Android so they do not keep
+    /// decoding frames off-screen. Desktop, web, and iOS do not auto-pause players on
+    /// backgrounding, though audio players still record the setting.
+    pub fn set_background_playback(&self, allow: bool) {
+        if self.shared.kind != Kind::Audio {
+            return;
+        }
+        lock(&self.shared.ctl).background_playback = allow;
+    }
+
+    /// Whether this audio player is allowed to keep playing when the app moves to the background
+    /// on Android.
+    ///
+    /// Defaults to `false`, and is always `false` for video players.
+    pub fn background_playback(&self) -> bool {
+        self.shared.kind == Kind::Audio && lock(&self.shared.ctl).background_playback
+    }
+
     fn read(&self) -> MutexGuard<'_, Control> {
         if self.shared.kind == Kind::Audio && !playback_enabled() {
             self.shared.open_now();

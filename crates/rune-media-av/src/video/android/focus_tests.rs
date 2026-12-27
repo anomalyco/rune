@@ -238,3 +238,27 @@ fn transient_audio_focus_loss_auto_resumes_on_gain_and_respects_explicit_control
     assert_eq!((ctl.state(), ctl.playing(), host.rate), (PlayerState::Ready, false, 0.0));
     assert_eq!(host.rate_calls, vec![0.0]);
 }
+
+#[test]
+fn background_playback_opt_in_skips_pause_for_audio_only() {
+    use super::state::should_pause_for_background;
+    let mut audio = Control { kind: Kind::Audio, muted: false, ..Control::default() };
+    assert!(should_pause_for_background(&audio));
+    audio.background_playback = true;
+    assert!(!should_pause_for_background(&audio));
+
+    let mut video = Control { kind: Kind::Video, ..Control::default() };
+    assert!(should_pause_for_background(&video));
+    video.background_playback = true;
+    assert!(should_pause_for_background(&video));
+
+    let audio_player = super::super::Player::audio("https://example.com/track.m4a");
+    assert!(!audio_player.background_playback());
+    audio_player.set_background_playback(true);
+    assert!(audio_player.background_playback());
+    audio_player.set_background_playback(false);
+    assert!(!audio_player.background_playback());
+
+    video_player.set_background_playback(true);
+    assert!(!video_player.background_playback());
+}

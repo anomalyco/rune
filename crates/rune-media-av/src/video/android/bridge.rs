@@ -194,12 +194,19 @@ fn live_players() -> Vec<Arc<Shared>> {
 
 /// Pauses every active Android [`Player`](super::super::Player) when the hosting `Activity`
 /// enters `onStop`, releasing audio focus and halting decode work in the background.
+///
+/// Audio players that opted into [`Player::set_background_playback`](super::super::Player::set_background_playback)
+/// are left untouched so their playback state, rate, and audio focus continue under the app's
+/// foreground service.
 #[cfg(target_os = "android")]
 pub fn pause_all_android_players() {
     for shared in live_players() {
         let paused = {
             let native = lock(&shared.native);
             let mut ctl = lock(&shared.ctl);
+            if !super::state::should_pause_for_background(&ctl) {
+                continue;
+            }
             let live_position_us = native.session.as_ref().and_then(|session| {
                 let pos = (ctl.live() && !ctl.is_seeking()).then(|| session.status()).and_then(
                     |status| (status.ready && !status.seeking).then_some(status.position_us),
