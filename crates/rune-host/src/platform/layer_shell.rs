@@ -184,6 +184,8 @@ pub(super) type SeededKey = (u32, rune_el::shortcuts::PhysicalKeyCode, Option<cr
     #[doc(hidden)] pub last_press: Option<(u32, u32, u8)>,
     /// Per-seat pending pointer axis/scroll accumulator (flushed on that seat's `wl_pointer.frame`).
     #[doc(hidden)] pub pointer_axes: rune_core::fx::FxHashMap<u32, pointer::State>,
+    /// Per-seat Linux button codes currently held down on the overlay surface.
+    #[doc(hidden)] pub pointer_buttons: rune_core::fx::FxHashMap<u32, Vec<u32>>,
     /// Per-seat active finger state; one finger per seat acts as the primary button.
     #[doc(hidden)] pub fingers: rune_core::fx::FxHashMap<u32, touch::State>,
     #[doc(hidden)] pub pinch: pinch::State,

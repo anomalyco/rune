@@ -273,6 +273,7 @@ impl LayerSurface {
         if !self.state.want_overlay_pointer {
             self.state.pointer_over.retain(|_, o| !o.inside_overlay());
             self.state.pointer_axes.clear();
+            self.state.pointer_buttons.clear();
             if self.state.over.inside_overlay() {
                 self.state.pointer_seat = None;
                 self.state.sync_over_summary();
@@ -605,6 +606,7 @@ impl LayerSurface {
         self.state.stop_surface_repeats();
         self.state.reset_compose();
         self.state.pointer_axes.clear();
+        self.state.pointer_buttons.clear();
         self.state.step_pinch(pinch::Event::Reset);
         if !self.is_ending() && self.state.drain_text_input(&self.globals, self.seat_token) { self.flush_checked(); }
         self.state.input.clear();
@@ -758,6 +760,7 @@ impl Drop for LayerSurface {
         self.state.fingers.clear();
         self.state.pointer_over.clear();
         self.state.pointer_axes.clear();
+        self.state.pointer_buttons.clear();
         self.state.reset_text_input_gone();
         if self.globals.is_dead() {
             self.globals.unregister_seat_surface(self.seat_token);
