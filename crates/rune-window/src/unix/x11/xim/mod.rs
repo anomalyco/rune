@@ -10,7 +10,7 @@ pub(crate) mod method;
 use std::ffi::{CStr, CString, c_int, c_short, c_void};
 use std::os::fd::RawFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -88,9 +88,9 @@ struct XimInner {
     event_sender: Sender<(u32, ImeEvent)>,
     is_destroyed: bool,
     destroy_cb: XIMCallback,
-    /// Dropped AFTER `XUnregisterIMInstantiateCallback`, `XDestroyIC`, `XCloseIM`, and
-    /// `XCloseDisplay` so callback client_data pointers stay valid for every Xlib call.
-    cb_state: Box<XimCallbackState>,
+    /// Raw-owned via `Box::into_raw` (avoiding `Box` `noalias` invalidation on move) and reclaimed
+    /// after `XCloseDisplay` so callback `client_data` pointers stay valid for every Xlib call.
+    cb_state: NonNull<XimCallbackState>,
 }
 
 unsafe extern "C" fn silent_x_error_handler(_dpy: *mut Display, _ev: *mut c_void) -> c_int {
@@ -127,7 +127,13 @@ unsafe extern "C" fn im_instantiate_cb(
 
 impl XimInner {
     fn cb_state_ptr(&self) -> XPointer {
-        (&*self.cb_state as *const XimCallbackState as *mut XimCallbackState).cast()
+        self.cb_state.as_ptr().cast()
+    }
+
+    fn cb_state(&self) -> &XimCallbackState {
+        // SAFETY: `cb_state` is allocated via `Box::into_raw` in `XimManager::new`, only accessed
+        // through shared atomic fields, and reclaimed once after `XCloseDisplay` in `Drop`.
+        unsafe { self.cb_state.as_ref() }
     }
 
     fn register_instantiate_cb(&mut self) {
@@ -304,7 +310,7 @@ impl XimInner {
 
     /// Reconciles deferred IM destroy/instantiate notifications strictly outside Xlib callbacks.
     fn sync_im_lifecycle(&mut self) {
-        if self.cb_state.im_destroyed.swap(false, Ordering::AcqRel) {
+        if self.cb_state().im_destroyed.swap(false, Ordering::AcqRel) {
             self.im = None;
             self.is_destroyed = true;
             self.is_fallback = false;
@@ -316,7 +322,7 @@ impl XimInner {
             // SAFETY: `self.display` is live.
             unsafe { (self.xlib.XFlush)(self.display) };
         }
-        if self.cb_state.im_instantiate_requested.swap(false, Ordering::AcqRel)
+        if self.cb_state().im_instantiate_requested.swap(false, Ordering::AcqRel)
             && should_reconnect_on_instantiate(
                 self.im.is_some(),
                 self.is_destroyed,
@@ -338,7 +344,7 @@ impl XimInner {
         };
         let old_im = self.im;
         let old_was_live =
-            !self.is_destroyed && !self.cb_state.im_destroyed.load(Ordering::Acquire);
+            !self.is_destroyed && !self.cb_state().im_destroyed.load(Ordering::Acquire);
         // Destroy any retained XICs before installing the new XIM so `destroy_context` still
         // observes the previous IM's lifecycle state (skipping `XDestroyIC` if it died).
         let previous = std::mem::take(&mut self.contexts);
@@ -351,7 +357,7 @@ impl XimInner {
             windows.push((window, old_spot));
         }
         if let Some(prev_im) = old_im {
-            if old_was_live && !self.cb_state.im_destroyed.load(Ordering::Acquire) {
+            if old_was_live && !self.cb_state().im_destroyed.load(Ordering::Acquire) {
                 // SAFETY: `prev_im` is a live `XIM` and all of its `XIC`s were destroyed above.
                 unsafe { (self.xlib.XCloseIM)(prev_im) };
             }
@@ -360,7 +366,7 @@ impl XimInner {
             self.unregister_instantiate_cb();
         }
         // Any destroy flag raised above belonged to the retired IM; `opened.im` has no callback yet.
-        self.cb_state.im_destroyed.store(false, Ordering::Release);
+        self.cb_state().im_destroyed.store(false, Ordering::Release);
         self.install_destroy_cb(opened.im);
         self.im = Some(opened.im);
         self.preedit_style = opened.preedit_style;
@@ -404,7 +410,7 @@ impl XimInner {
     fn destroy_context(&self, ctx: ImeContext) {
         if !self.is_destroyed
             && self.im.is_some()
-            && !self.cb_state.im_destroyed.load(Ordering::Acquire)
+            && !self.cb_state().im_destroyed.load(Ordering::Acquire)
             && !ctx.ic.is_null()
         {
             // SAFETY: `ctx.ic` is a live `XIC` owned by `self.im`, and `ctx`'s raw
@@ -460,10 +466,12 @@ impl XimManager {
         let primary_modifier =
             instantiate_modifier(&candidates).and_then(|m| CString::new(m).ok());
         let (event_tx, event_rx) = mpsc::channel();
-        let cb_state = Box::new(XimCallbackState {
+        let cb_state_raw = Box::into_raw(Box::new(XimCallbackState {
             im_destroyed: AtomicBool::new(false),
             im_instantiate_requested: AtomicBool::new(false),
-        });
+        }));
+        // SAFETY: `Box::into_raw` always returns a non-null, properly aligned pointer.
+        let cb_state = unsafe { NonNull::new_unchecked(cb_state_raw) };
         let nothing = XIMPreeditNothing | XIMStatusNothing;
         let mut inner = XimInner {
             xlib,
@@ -549,7 +557,7 @@ impl XimManager {
 
     pub(crate) fn is_ime_allowed(&self, window: u32) -> bool {
         if self.inner.is_destroyed
-            || self.inner.cb_state.im_destroyed.load(Ordering::Acquire)
+            || self.inner.cb_state().im_destroyed.load(Ordering::Acquire)
             || !self.inner.allowed_windows.contains(&window)
         {
             return false;
@@ -773,7 +781,7 @@ impl Drop for XimManager {
         }
         if let Some(im) = self.inner.im.take() {
             if !self.inner.is_destroyed
-                && !self.inner.cb_state.im_destroyed.load(Ordering::Acquire)
+                && !self.inner.cb_state().im_destroyed.load(Ordering::Acquire)
             {
                 // SAFETY: `im` is live and all its XICs have been destroyed above.
                 unsafe { (self.inner.xlib.XCloseIM)(im) };
@@ -781,6 +789,8 @@ impl Drop for XimManager {
         }
         // SAFETY: `self.inner.display` is uniquely owned by `XimManager` and closed once here.
         unsafe { (self.inner.xlib.XCloseDisplay)(self.inner.display) };
-        // `self.inner.cb_state` drops last, after all Xlib handles and callbacks are gone.
+        // SAFETY: `cb_state` came from `Box::into_raw` in `XimManager::new`, is reclaimed once
+        // here, and all Xlib handles and callbacks referencing it are gone after `XCloseDisplay`.
+        unsafe { drop(Box::from_raw(self.inner.cb_state.as_ptr())) };
     }
 }
