@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod app_bar;
 pub mod color_picker;
 mod combobox;
 mod controls;
@@ -35,6 +36,7 @@ pub mod number_field;
 pub mod number_pad;
 mod overlay;
 mod popover;
+pub mod pull_to_refresh;
 mod radio;
 mod roving;
 pub mod scroll_bar;
@@ -56,6 +58,17 @@ mod tooltip;
 pub mod tree;
 pub mod zoom_pan;
 
+pub use app_bar::AppBarConfig;
+pub use app_bar::AppBarEffect;
+pub use app_bar::AppBarEvent;
+pub use app_bar::AppBarMode;
+pub use app_bar::AppBarState;
+pub use app_bar::DEFAULT_APP_BAR_HEIGHT;
+pub use app_bar::DEFAULT_HIDE_THRESHOLD;
+pub use app_bar::DEFAULT_SHOW_THRESHOLD;
+pub use app_bar::DEFAULT_SNAP_THRESHOLD;
+pub use app_bar::attach_app_bar_header;
+pub use app_bar::attach_app_bar_scroll;
 pub use color_picker::ColorFormat;
 pub use color_picker::ColorOutcome;
 pub use color_picker::ColorPicker;
@@ -316,6 +329,15 @@ pub use overlay::scrim_key;
 pub use overlay::scrim_tx;
 pub use overlay::trigger_key;
 pub use popover::Popover;
+pub use pull_to_refresh::DEFAULT_PULL_THRESHOLD;
+pub use pull_to_refresh::DEFAULT_REFRESH_ACTION_ID;
+pub use pull_to_refresh::DEFAULT_REFRESH_ACTION_LABEL;
+pub use pull_to_refresh::PullToRefreshConfig;
+pub use pull_to_refresh::PullToRefreshEffect;
+pub use pull_to_refresh::PullToRefreshEvent;
+pub use pull_to_refresh::PullToRefreshPhase;
+pub use pull_to_refresh::PullToRefreshState;
+pub use pull_to_refresh::attach_pull_to_refresh;
 pub use radio::RadioGroup;
 pub use radio::RadioItem;
 pub use radio::RadioItemState;

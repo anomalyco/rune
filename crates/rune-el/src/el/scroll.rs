@@ -665,6 +665,7 @@ mod drag_pointer_kinds;
 mod keyboard_dismiss;
 pub use keyboard_dismiss::KeyboardDismissMode;
 
+mod offset_chain;
 mod overscroll;
 pub use overscroll::OverscrollBehavior;
 
