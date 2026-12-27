@@ -72,8 +72,8 @@ pub(crate) fn is_clipped_by_scroll_parent(
 
 const MAX_ANCESTOR_DEPTH: usize = 4096;
 
-/// Clipped screen-space visibility shared by Windows UIA (`IsOffscreen`, `GetVisibleRanges`)
-/// and Linux AT-SPI2 (`State::Showing`).
+/// Clipped screen-space visibility shared by Windows UIA (`IsOffscreen`, `GetVisibleRanges`),
+/// Linux AT-SPI2 (`State::Showing`), and Android (`setBoundsInScreen`, `setVisibleToUser`).
 #[cfg_attr(not(all(target_os = "windows", feature = "windows")), allow(dead_code))]
 pub(crate) enum VisibleClip {
     Hidden,
