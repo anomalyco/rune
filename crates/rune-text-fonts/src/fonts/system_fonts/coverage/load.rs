@@ -76,7 +76,7 @@ pub(super) fn browser_fallback_needs(
             continue;
         }
         match route {
-            Some(fallback::Route::Emoji) => {
+            Some(fallback::Route::Emoji | fallback::Route::TextEmoji) => {
                 if no_font { continue; }
                 out.emoji |= need_emoji;
                 out.symbols |= need_symbols;
@@ -439,7 +439,7 @@ impl FontState {
                 continue;
             }
             // An emoji by default (✅ ⚡) wants the colour emoji family as `U+FE0F` does.
-            emoji |= (ch == '\u{FE0F}' || fallback::is_emoji(ch.encode_utf8(&mut [0; 4]))) && self.emoji.is_none() && !self.fallbacks.asked.contains(&'\u{FE0F}');
+            emoji |= (ch == '\u{FE0F}' || route == Some(fallback::Route::TextEmoji) || fallback::is_emoji(ch.encode_utf8(&mut [0; 4]))) && self.emoji.is_none() && !self.fallbacks.asked.contains(&'\u{FE0F}');
             if needs_no_font(ch) {
                 continue;
             }

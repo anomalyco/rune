@@ -60,6 +60,7 @@ pub use crate::fonts::face_weights::FaceWeights;
 pub use crate::fonts::face_weights::set_face_weights;
 #[doc(hidden)]
 pub use crate::fonts::fallback::is_keyboard_symbol;
+pub use crate::fonts::fallback::TextEmojiFallback;
 pub use crate::fonts::fallback::is_pictographic;
 #[doc(hidden)]
 pub use crate::fonts::families::choose_emoji_family;

@@ -264,6 +264,7 @@ impl TextSystem {
         self.font_state.families.0.hash(&mut h);
         self.font_state.families.1.hash(&mut h);
         self.font_state.preferred_emoji.hash(&mut h);
+        self.font_state.text_emoji_fallback.hash(&mut h);
         self.font_state.script_fallbacks.hash(&mut h);
         self.font_state.family_features_hash.hash(&mut h);
         self.font_state.language.hash(&mut h);

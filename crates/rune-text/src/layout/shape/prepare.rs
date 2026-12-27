@@ -545,7 +545,7 @@ impl TextSystem {
         for s in &mut scratch.stacks {
             s.clear();
         }
-        scratch.stack_primary_lens = [0; 6];
+        scratch.stack_primary_lens = [0; 8];
         scratch.routed.clear();
         for (range, route) in &scratch.routes {
             let mono_span = mono_spans.overlaps(range.clone());
@@ -572,7 +572,7 @@ impl TextSystem {
                     }
                     scratch.routed.push((range.clone(), stack));
                 }
-                Route::Emoji => {}
+                Route::Emoji | Route::TextEmoji => {}
                 Route::Keyboard => {
                     if keyboard_families.is_empty() {
                         continue;
@@ -697,10 +697,11 @@ impl TextSystem {
         text: &str,
         family: Family,
         allow_keyboard_route: bool,
+        text_emoji_fallback: fallback::TextEmojiFallback,
         flat_styles: &[crate::SpanStyle],
         scratch: &mut ShapeScratch,
     ) {
-        fallback::routes_into(text, &mut scratch.routes);
+        fallback::routes_into_with(text, text_emoji_fallback, &mut scratch.routes);
         if !scratch.routes.is_empty() {
             scratch.dirty |= crate::layout::shape_styles::DIRTY_ROUTES;
         }
@@ -730,7 +731,7 @@ impl TextSystem {
         if scratch.routes.is_empty() {
             return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         }
-        let has_emoji = scratch.routes.iter().any(|(_, r)| *r == Route::Emoji);
+        let has_emoji = scratch.routes.iter().any(|(_, r)| matches!(r, Route::Emoji | Route::TextEmoji));
         let preferred_emoji = if has_emoji {
             self.preferred_emoji_family_names()
         } else {

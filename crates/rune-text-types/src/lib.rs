@@ -42,6 +42,7 @@ pub use engine_types::{
     LineHeight, VerticalAlign,
 };
 pub use font_types::LazyFont;
+pub use font_types::TextEmojiFallback;
 #[doc(hidden)]
 pub use font_types::{
     FamilyFeatureMap, ScriptFallbackMap, ScriptTag, build_family_feature_map, build_script_map,

@@ -182,7 +182,7 @@ pub use fonts::system_fonts::{
     set_system_fonts, system_fonts_enabled,
 };
 pub use fonts::{
-    FamilyFeatureMap, ScriptFallbackMap, ScriptTag, ThreadLanguageGuard, build_family_feature_map,
+    FamilyFeatureMap, ScriptFallbackMap, ScriptTag, TextEmojiFallback, ThreadLanguageGuard, build_family_feature_map,
     build_script_map, choose_all_family_features, choose_emoji_family, choose_families,
     choose_family_feature_list, choose_family_features, choose_script_fallback,
     choose_script_fallbacks, clear_family_features, clear_script_fonts, compare_names,

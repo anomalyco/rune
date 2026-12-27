@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 
 pub use super::fontdb::{blob, collection, woff2};
 pub use super::locales as locale;
+pub use rune_text_types::font_types::TextEmojiFallback;
 use super::paragraphs::TextLayout;
 
 pub mod face_weights {

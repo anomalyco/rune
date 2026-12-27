@@ -9,6 +9,21 @@ use crate::hash::KeyHasher;
 use crate::locale::Script;
 use crate::span::{parse_css_features, push_feature};
 
+/// Fallback policy for emoji characters whose default presentation is text (such as `♥`, `☺`,
+/// `♠`, `✈`, `↔`, `‼`, `©`) when the active font family does not cover them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextEmojiFallback {
+    /// Fall back to a text symbol font (the default, matching CSS and native platform text).
+    #[default]
+    Text,
+    /// Try the preferred and system colour emoji fonts before the text symbol tail when the
+    /// active family lacks the glyph, while keeping explicit `U+FE0E` sequences as text.
+    Color,
+    /// Like [`Self::Color`], and also route explicit `U+FE0E` sequences to the colour emoji
+    /// fallback (matching Skia's `SkParagraph`).
+    ColorIgnoreTextSelector,
+}
+
 /// Allocates the Unicode-lowercased form of `s`, taking the fast ASCII path when `s.is_ascii()`.
 #[doc(hidden)]
 pub fn to_lowercase_owned(s: &str) -> String {

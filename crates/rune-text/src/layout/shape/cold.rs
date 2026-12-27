@@ -165,7 +165,7 @@ impl TextSystem {
         }
         let only_ext_fmt = scan.is_ascii_or_ext_punct && (scan.ext_punct_mask & !EXT_FMT_MASK) == 0;
         if !only_ext_fmt {
-            Self::populate_non_ascii_routes(text, style.family, allow_keyboard_route, flat_styles, scratch);
+            Self::populate_non_ascii_routes(text, style.family, allow_keyboard_route, self.font_state.text_emoji_fallback, flat_styles, scratch);
         }
         let language = match spec.language {
             Some(explicit) => Some(explicit),
@@ -501,7 +501,7 @@ impl TextSystem {
         selected_emoji_sans: &[String],
         selected_emoji_mono: &[String],
     ) -> (Vec<rich::ExtraEmojiStack>, Vec<(Range<usize>, usize)>) {
-        if !scratch.routes.iter().any(|(_, r)| *r == Route::Emoji) {
+        if !scratch.routes.iter().any(|(_, r)| matches!(r, Route::Emoji | Route::TextEmoji)) {
             return (Vec::new(), Vec::new());
         }
         let emoji_slot = self.font_state.fallback_emoji_families().first().copied();
@@ -510,7 +510,7 @@ impl TextSystem {
         let check_spans = !scratch.resolved_styles.families.is_empty();
         let mut extra_stacks: Vec<rich::ExtraEmojiStack> = Vec::new();
         let mut extra_routed: Vec<(Range<usize>, usize)> = Vec::new();
-        let mut span_cache: Vec<Option<Option<usize>>> = Vec::new();
+        let mut span_cache: Vec<[Option<Option<usize>>; 2]> = Vec::new();
         let mut cuts: Vec<usize> = Vec::new();
 
         let font_state = &mut self.font_state;
@@ -524,7 +524,7 @@ impl TextSystem {
         let stack_primary_lens = &mut scratch.stack_primary_lens;
         let routed = &mut scratch.routed;
 
-        let mut push_sub = |sub: Range<usize>| {
+        let mut push_sub = |sub: Range<usize>, after_primary: bool| {
             let span_hit = if !check_spans {
                 None
             } else if families_disjoint {
@@ -541,9 +541,10 @@ impl TextSystem {
             };
             if let Some((span_idx, (_, span_stack))) = span_hit {
                 if span_cache.is_empty() {
-                    span_cache.resize(resolved_families.len(), None);
+                    span_cache.resize(resolved_families.len(), [None; 2]);
                 }
-                let cached = match span_cache[span_idx] {
+                let slot_idx = usize::from(after_primary);
+                let cached = match span_cache[span_idx][slot_idx] {
                     Some(hit) => hit,
                     None => {
                         let span_fam = family_style_indices
@@ -573,6 +574,7 @@ impl TextSystem {
                                 emoji,
                                 span_stack.as_slice(),
                                 span_stack.tail_len(),
+                                after_primary,
                             );
                             let idx = extra_stacks.len();
                             extra_stacks.push(rich::ExtraEmojiStack {
@@ -584,7 +586,7 @@ impl TextSystem {
                             });
                             Some(idx)
                         };
-                        span_cache[span_idx] = Some(built);
+                        span_cache[span_idx][slot_idx] = Some(built);
                         built
                     }
                 };
@@ -598,7 +600,8 @@ impl TextSystem {
             if preferred_emoji.is_empty() && selected.is_empty() && emoji.is_empty() {
                 return;
             }
-            let stack = ROUTE_EMOJI_SANS_STACK + mono_span as usize;
+            let base_slot = if after_primary { ROUTE_TEXT_EMOJI_SANS_STACK } else { ROUTE_EMOJI_SANS_STACK };
+            let stack = base_slot + mono_span as usize;
             if stacks[stack].is_empty() {
                 let (base, base_tail) =
                     if mono_span { (mono, mono_tail_len) } else { (sans, sans_tail_len) };
@@ -609,30 +612,33 @@ impl TextSystem {
                     emoji,
                     base,
                     base_tail,
+                    after_primary,
                 );
             }
             routed.push((sub, stack));
         };
 
         for (range, route) in routes {
-            if *route != Route::Emoji {
-                continue;
-            }
+            let after_primary = match *route {
+                Route::Emoji => false,
+                Route::TextEmoji => true,
+                _ => continue,
+            };
             if !check_mono && !check_spans {
-                push_sub(range.clone());
+                push_sub(range.clone(), after_primary);
                 continue;
             }
             collect_emoji_route_cuts(text, range, mono_spans, resolved_families, families_disjoint, &mut cuts);
             if cuts.is_empty() {
-                push_sub(range.clone());
+                push_sub(range.clone(), after_primary);
                 continue;
             }
             let mut prev = range.start;
             for &cut in &cuts {
-                push_sub(prev..cut);
+                push_sub(prev..cut, after_primary);
                 prev = cut;
             }
-            push_sub(prev..range.end);
+            push_sub(prev..range.end, after_primary);
         }
         (extra_stacks, extra_routed)
     }
@@ -645,11 +651,14 @@ fn append_emoji_stack(
     emoji: &[&'static str],
     base: &[FontFamilyName<'static>],
     base_tail: usize,
+    after_primary: bool,
 ) -> usize {
+    let split = if after_primary { base.len().saturating_sub(base_tail) } else { 0 };
     out.extend(
-        preferred_emoji
+        base[..split]
             .iter()
-            .map(|name| FontFamilyName::Named(std::borrow::Cow::Owned(name.clone())))
+            .cloned()
+            .chain(preferred_emoji.iter().map(|name| FontFamilyName::Named(std::borrow::Cow::Owned(name.clone()))))
             .chain(
                 selected
                     .iter()
@@ -665,7 +674,7 @@ fn append_emoji_stack(
                     })
                     .map(|&name| FontFamilyName::Named(std::borrow::Cow::Borrowed(name))),
             )
-            .chain(base.iter().cloned()),
+            .chain(base[split..].iter().cloned()),
     );
     out.len().saturating_sub(base_tail)
 }

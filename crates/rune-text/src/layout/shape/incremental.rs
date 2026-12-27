@@ -538,7 +538,7 @@ impl TextSystem {
                     return None;
                 }
                 let mut routes = Vec::new();
-                fallback::routes_into(inserted, &mut routes);
+                fallback::routes_into_with(inserted, self.font_state.text_emoji_fallback, &mut routes);
                 if !routes.is_empty() { return None; }
             }
             let (ins_ascii, ins_bidi, ins_brack) = scan_text_flags(inserted);
