@@ -29,6 +29,7 @@ pub use labels::DiffLabel;
 pub use line_info::FoldRow;
 pub use look::DiffLook;
 pub use marks::Mark;
+pub use rows::DiffNumbers;
 pub(crate) use rows::{MAX_SHAPED_LINE_BYTES, shaped_unwrapped_line};
 #[cfg(test)]
 pub(crate) use spans::expand_tabs;
@@ -280,6 +281,8 @@ pub struct DiffView<S> {
     trailing_space_on_double_click: bool,
     touch_select_code: bool,
     select_by_numbers: bool,
+    line_numbers: DiffNumbers,
+    wrap_indent: Option<u8>,
     caret_browsing: bool,
     a11y_line_labels: bool,
     look: look::LookSpec,
@@ -304,6 +307,8 @@ impl<S: 'static> DiffView<S> {
             trailing_space_on_double_click: false,
             touch_select_code: false,
             select_by_numbers: true,
+            line_numbers: DiffNumbers::default(),
+            wrap_indent: None,
             caret_browsing: false,
             a11y_line_labels: true,
             look: look::LookSpec::default(),
@@ -406,6 +411,8 @@ impl<S: 'static> DiffView<S> {
             trailing_space_on_double_click: self.trailing_space_on_double_click,
             touch_select_code: self.touch_select_code,
             select_by_numbers: self.select_by_numbers,
+            line_numbers: self.line_numbers,
+            wrap_indent: self.wrap_indent,
             caret_browsing: self.caret_browsing,
             a11y_line_labels: self.a11y_line_labels,
             labels: self.labels,
@@ -463,6 +470,8 @@ struct View {
     trailing_space_on_double_click: bool,
     touch_select_code: bool,
     select_by_numbers: bool,
+    line_numbers: DiffNumbers,
+    wrap_indent: Option<u8>,
     caret_browsing: bool,
     a11y_line_labels: bool,
     labels: Option<labels::LabelsFn>,
@@ -595,7 +604,7 @@ impl View {
                     let col_w = if st.single_column(f).is_some() { w } else { half_w };
                     (code_w - (col_w - self.gutter_w(st, f)).max(0.0)).max(0.0)
                 } else {
-                    BAR + 2.0 * l.number_w(st.digits(f)) + code_w
+                    self.gutter_w(st, f) + code_w
                 }
             })
             .fold(0.0f32, f32::max);
@@ -615,7 +624,7 @@ impl View {
         };
         let key_buf = k.format_buf();
         let key = key_buf.as_str();
-        let base_ver = (self.look.version, st.rev, st.view_width().to_bits(), self.labels_version, self.a11y_line_labels);
+        let base_ver = ((self.look.version, st.rev, st.view_width().to_bits(), self.labels_version, self.a11y_line_labels), self.line_numbers);
         let el = match r {
             Row::File(f) => self.file_header(s, st, f as usize, false),
             Row::Note(f) => {
@@ -646,6 +655,7 @@ impl View {
                         highlights.version(),
                         st.syntax_version(r),
                     ),
+                    (self.line_numbers, self.wrap_indent),
                 );
                 memo(key, version, move || self.line(s, st, i, highlights, marked))
             }
