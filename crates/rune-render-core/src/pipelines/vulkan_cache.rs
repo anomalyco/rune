@@ -7,11 +7,19 @@
 //!
 //! - **Android:** `<Context.getCacheDir()>/rune-pipeline-cache/vk-<16 hex>.bin` (private per-app
 //!   directory; stale `vk-*.bin` files and foreign-PID `.tmp` files are pruned immediately).
-//! - **Linux desktop:** `$XDG_CACHE_HOME/rune/pipeline-cache/vk-<16 hex>.bin`, falling back to
+//! - **Linux desktop:** `$RUNE_PIPELINE_CACHE_DIR` when set to an absolute path, otherwise
+//!   `$XDG_CACHE_HOME/rune/pipeline-cache/vk-<16 hex>.bin`, falling back to
 //!   `$HOME/.cache/rune/pipeline-cache/vk-<16 hex>.bin` when `XDG_CACHE_HOME` is unset, empty,
 //!   relative, or invalid (shared across Rune apps and hybrid GPUs; keeps up to
 //!   [`LINUX_MAX_CACHE_FILES`] most-recently-modified `vk-*.bin` files and only removes
 //!   foreign-PID `.tmp` files older than [`TMP_ORPHAN_AGE`]).
+//! - **Prebuilt / appliance caches:** Set `RUNE_PIPELINE_CACHE_DIR` (absolute directory path) and
+//!   optionally `RUNE_PIPELINE_CACHE_APP_ID` (stable non-empty identifier replacing the
+//!   canonicalized executable-path hash) to seed and replay caches across relocated binaries.
+//!   Entries remain keyed on adapter/driver IDs, `pipeline_cache_uuid`, pointer width, crate
+//!   version, and shader fingerprints; on Mesa drivers (including Raspberry Pi 4 / CM4 `V3D 4.x`,
+//!   where cold builds should also set `V3D_DEBUG=opt_compile_time`), pair with Mesa's own shader
+//!   cache directory (`MESA_SHADER_CACHE_DIR`).
 //!
 //! # Memory trade-off & Linux NVIDIA default
 //!
@@ -84,6 +92,14 @@ pub use storage::{
 
 /// PCI vendor ID for NVIDIA GPUs.
 pub const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+
+/// Returns `true` for Broadcom VideoCore VI (`V3D 4.x`, e.g. Raspberry Pi 4 / CM4) Vulkan
+/// adapters whose Mesa V3DV shader compiler takes minutes per cold Windfoil or pinned variant.
+#[inline]
+#[must_use]
+pub fn is_slow_embedded_vulkan_adapter(backend: rune_gpu::Backend, name: &str) -> bool {
+    backend == rune_gpu::Backend::Vulkan && name.starts_with("V3D 4.")
+}
 
 /// Subdirectory created under the Android app's `cacheDir`.
 #[cfg(any(target_os = "android", any(test, feature = "test-hooks")))]
