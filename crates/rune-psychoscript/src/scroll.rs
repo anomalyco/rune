@@ -35,6 +35,7 @@ pub(crate) struct PendingScroll {
 /// A pending `virtualList` `scrollToIndex` instruction applied on the next `Script::poll`.
 pub(crate) struct PendingScrollTo {
     pub(crate) id: u64,
+    pub(crate) surface: Rc<str>,
     pub(crate) track_key: String,
     pub(crate) list_key: String,
     pub(crate) row_key: String,
@@ -50,6 +51,7 @@ pub(crate) struct ScrollState {
     scroll_to_seq: u64,
     last_scroll_to: HashMap<String, usize>,
     pending_scroll_to: Vec<PendingScrollTo>,
+    seen_versions: HashMap<Box<str>, u64>,
 }
 
 impl ScrollState {
@@ -61,6 +63,7 @@ impl ScrollState {
         self.scroll_to_seq = 0;
         self.last_scroll_to.clear();
         self.pending_scroll_to.clear();
+        self.seen_versions.clear();
     }
 
     pub(crate) fn trim(&mut self) {
@@ -105,6 +108,7 @@ impl ScrollState {
         shrink_deque(&mut self.order, 8);
         shrink_map(&mut self.last_scroll_to, 8);
         shrink_vec(&mut self.pending_scroll_to, 4);
+        shrink_map(&mut self.seen_versions, 8);
     }
 
     /// Approximate Rust-heap bytes owned by scroll deduplication and pending scroll-to tables.
@@ -249,9 +253,11 @@ impl ScrollState {
         self.scroll_to_seq
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn queue_scroll_to(
         &mut self,
         id: u64,
+        surface: Rc<str>,
         track_key: String,
         list_key: String,
         row_key: String,
@@ -272,6 +278,7 @@ impl ScrollState {
         self.pending_scroll_to.retain(|p| p.track_key != track_key);
         self.pending_scroll_to.push(PendingScrollTo {
             id,
+            surface,
             track_key,
             list_key,
             row_key,
@@ -296,6 +303,77 @@ impl ScrollState {
 
     pub(crate) fn take_scroll_to(&mut self) -> Vec<PendingScrollTo> {
         std::mem::take(&mut self.pending_scroll_to)
+    }
+
+    pub(crate) fn take_scroll_to_for(&mut self, surfaces: Option<&[&str]>) -> Vec<PendingScrollTo> {
+        let Some(allowed) = surfaces else {
+            return self.take_scroll_to();
+        };
+        if allowed.is_empty() || self.pending_scroll_to.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.pending_scroll_to.len() {
+            if allowed.iter().any(|&s| s == self.pending_scroll_to[i].surface.as_ref()) {
+                out.push(self.pending_scroll_to.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    pub(crate) fn take_pending_for(
+        &mut self,
+        surfaces: Option<&[&str]>,
+    ) -> Vec<(Box<str>, PendingScroll)> {
+        let Some(allowed) = surfaces else {
+            return self.take_pending();
+        };
+        if allowed.is_empty() || self.pending.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.order.len());
+        while let Some(path) = self.order.pop_front() {
+            let matches = self
+                .pending
+                .get(&path)
+                .is_some_and(|item| allowed.iter().any(|&s| s == item.cb.surface.as_ref()));
+            if matches {
+                if let Some(item) = self.pending.remove(&path) {
+                    out.push((path, item));
+                }
+            } else if self.pending.contains_key(&path) {
+                kept.push_back(path);
+            }
+        }
+        self.order = kept;
+        out
+    }
+
+    /// Records the script version seen by each surface in `surfaces`, returning `true` if any
+    /// previously polled surface saw a newer version (for example, after a sibling overlay ran a
+    /// timer or async completion).
+    pub(crate) fn note_seen_version(&mut self, surfaces: &[&str], version: u64) -> bool {
+        let mut changed = false;
+        for &name in surfaces {
+            if let Some(prev) = self.seen_versions.get_mut(name) {
+                if *prev != version {
+                    *prev = version;
+                    changed = true;
+                }
+            } else {
+                if self.seen_versions.len() >= SCROLL_TO_CAP
+                    && let Some(first) = self.seen_versions.keys().next().cloned()
+                {
+                    self.seen_versions.remove(&first);
+                }
+                self.seen_versions.insert(name.into(), version);
+            }
+        }
+        changed
     }
 
     #[cfg(test)]

@@ -70,6 +70,7 @@ pub(crate) struct Callback {
     _guard: Rc<PinGuard>,
     pub(crate) vm: u64,
     pub(crate) tag: Option<u64>,
+    pub(crate) surface: Rc<str>,
     pub(crate) script: Weak<Inner>,
 }
 
@@ -589,6 +590,7 @@ impl Env {
             _guard: PinGuard::new(Some(func.root()), self.vm, ctx.garbage()),
             vm: self.vm,
             tag: self.event_tag,
+            surface: Rc::clone(&self.surface),
             script: self.script.clone(),
         }))
     }

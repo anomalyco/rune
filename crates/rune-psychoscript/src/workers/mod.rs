@@ -76,7 +76,7 @@ pub(crate) struct Shared {
     dirty: AtomicBool,
     fast_live: AtomicU64,
     completions: Mutex<QueueState>,
-    waker: Mutex<Option<Waker>>,
+    waker: Mutex<Vec<Waker>>,
     next_job: AtomicU64,
     budget: Arc<AtomicBudget>,
 }
@@ -93,7 +93,7 @@ impl Shared {
             dirty: AtomicBool::new(false),
             fast_live: AtomicU64::new(HINT_CHECK_LOCK),
             completions: Mutex::new(QueueState::default()),
-            waker: Mutex::new(None),
+            waker: Mutex::new(Vec::new()),
             next_job: AtomicU64::new(0),
             budget: Arc::new(AtomicBudget::new(limits)),
         }
@@ -134,22 +134,41 @@ impl Shared {
         let prev = {
             let mut w = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
             if self.fast_live.load(Ordering::Acquire) == HINT_CLOSED {
-                Some(waker)
+                vec![waker]
             } else {
-                w.replace(waker)
+                std::mem::replace(&mut *w, vec![waker])
             }
         };
         drop(prev);
     }
 
+    pub(crate) fn add_waker(&self, waker: Waker) {
+        if self.fast_live.load(Ordering::Acquire) == HINT_CLOSED {
+            drop(waker);
+            return;
+        }
+        let rejected = {
+            let mut w = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.fast_live.load(Ordering::Acquire) == HINT_CLOSED {
+                Some(waker)
+            } else {
+                w.push(waker);
+                None
+            }
+        };
+        drop(rejected);
+    }
+
     /// Requests a frame so the next [`Script::poll`](crate::Script::poll) runs.
     pub(crate) fn wake(&self) {
-        let waker = self
-            .waker
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if let Some(waker) = waker {
+        let wakers = {
+            let w = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
+            if w.is_empty() {
+                return;
+            }
+            w.clone()
+        };
+        for waker in wakers {
             catch_unwind(AssertUnwindSafe(|| waker())).ok();
         }
     }
