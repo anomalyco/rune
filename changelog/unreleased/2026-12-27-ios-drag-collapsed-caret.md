@@ -1,0 +1,1 @@
+- iOS: touching and dragging a collapsed caret in a focused text field (within its 44 pt hit target, past a 4 pt slop threshold) now drags the caret with the finger, updates the loupe focal point, and requests the edit menu on release (#11871).
