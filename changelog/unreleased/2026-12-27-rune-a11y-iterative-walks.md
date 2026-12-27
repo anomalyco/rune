@@ -1,0 +1,1 @@
+- Accessibility (`rune-a11y`): replace recursive parent walking in `common_filter` with an iterative loop bounded by `MAX_ANCESTOR_DEPTH` (#12043), and convert recursive tree/table walkers across Linux AT-SPI (including `TreeAdapter::drop` and `remove_subtree`), macOS NSAccessibility, and Windows UIA to explicit-stack traversals (#12110).

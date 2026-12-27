@@ -284,10 +284,11 @@ fn record_cell_coords(index: &mut WindowsTableIndex, id: NodeId, rows: (usize, u
 }
 
 fn collect_index_nodes(node: &NodeRef<'_>, in_cell: bool, max_coords: usize, index: &mut WindowsTableIndex) {
-    for child in node.filtered_children(&filter) {
+    let mut stack: Vec<(NodeRef<'_>, bool)> = node.filtered_children(&filter).rev().map(|c| (c, in_cell)).collect();
+    while let Some((child, in_cell)) = stack.pop() {
         let role = child.role();
         if !is_cell_role(role) {
-            if !is_table_role(role) { collect_index_nodes(&child, in_cell, max_coords, index); }
+            if !is_table_role(role) { stack.extend(child.filtered_children(&filter).rev().map(|c| (c, in_cell))); }
             continue;
         }
         let (d, row) = (child.data(), cell_row(&child));
@@ -301,7 +302,7 @@ fn collect_index_nodes(node: &NodeRef<'_>, in_cell: bool, max_coords: usize, ind
             record_cell_coords(index, child.id(), (r, r.saturating_add(h)), (c, c.saturating_add(w)), max_coords);
         } else {
             // `grid_item` descends through un-indexed cell roles; `collect_table_headers` stops (`in_cell`).
-            collect_index_nodes(&child, true, max_coords, index);
+            stack.extend(child.filtered_children(&filter).rev().map(|c| (c, true)));
         }
     }
 }

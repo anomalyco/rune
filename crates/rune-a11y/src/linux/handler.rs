@@ -109,24 +109,29 @@ impl<'a> AdapterChangeHandler<'a> {
         }
     }
 
-    fn remove_subtree(&mut self, node: &NodeRef<'_>, new_tree: TreeView<'_>, defer: bool) {
-        for child in node.filtered_children(&filter) {
-            self.remove_subtree(&child, new_tree, defer);
-        }
-        let id = node.id();
-        if is_included_in(new_tree, id) || self.removed_nodes.contains(&id) {
-            return;
-        }
-        if defer {
-            let container = if node.is_selected() == Some(true) {
-                selection_container_id(node)
+    fn remove_subtree(&mut self, root: &NodeRef<'_>, new_tree: TreeView<'_>, defer: bool) {
+        let mut stack = vec![(*root, false)];
+        while let Some((node, visited)) = stack.pop() {
+            if !visited {
+                stack.push((node, true));
+                stack.extend(node.filtered_children(&filter).rev().map(|c| (c, false)));
+                continue;
+            }
+            let id = node.id();
+            if is_included_in(new_tree, id) || self.removed_nodes.contains(&id) {
+                continue;
+            }
+            if defer {
+                let container = if node.is_selected() == Some(true) {
+                    selection_container_id(&node)
+                } else {
+                    None
+                };
+                self.deferred_removals
+                    .push((id, NodeWrapper(&node).interfaces(), container));
             } else {
-                None
-            };
-            self.deferred_removals
-                .push((id, NodeWrapper(node).interfaces(), container));
-        } else {
-            self.remove_node(node);
+                self.remove_node(&node);
+            }
         }
     }
 

@@ -160,11 +160,20 @@ fn advance_past_occupied(
 
 fn scan_table_row(
     node: NodeRef<'_>,
-    row_idx: usize,
+    mut row_idx: usize,
     col_cursor: &mut usize,
     scan: &mut TableScan,
 ) {
-    for child in node.filtered_children(&filter) {
+    enum Step<'a> {
+        Visit(NodeRef<'a>),
+        Restore(usize, usize),
+    }
+    let mut stack: Vec<Step<'_>> = node.filtered_children(&filter).rev().map(Step::Visit).collect();
+    while let Some(step) = stack.pop() {
+        let child = match step {
+            Step::Visit(c) => c,
+            Step::Restore(prev_row, prev_col) => { row_idx = prev_row; *col_cursor = prev_col; continue; }
+        };
         let role = child.role();
         if is_table_role(role) {
             continue;
@@ -173,8 +182,10 @@ fn scan_table_row(
             let nested_row = child.data().row_index().unwrap_or(scan.next_row_index);
             scan.next_row_index = nested_row.saturating_add(1);
             scan.rows.push((nested_row, child.id()));
-            let mut nested_col = 0;
-            scan_table_row(child, nested_row, &mut nested_col, scan);
+            stack.push(Step::Restore(row_idx, *col_cursor));
+            row_idx = nested_row;
+            *col_cursor = 0;
+            stack.extend(child.filtered_children(&filter).rev().map(Step::Visit));
         } else if is_table_cell_role(role) {
             let d = child.data();
             let row_span = d.row_span().unwrap_or(1).max(1);
@@ -196,28 +207,38 @@ fn scan_table_row(
                 col_range: Some(col_range),
             });
         } else {
-            scan_table_row(child, row_idx, col_cursor, scan);
+            stack.extend(child.filtered_children(&filter).rev().map(Step::Visit));
         }
     }
 }
 
 fn has_explicit_row_index(node: NodeRef<'_>) -> bool {
-    node.filtered_children(&filter).any(|child| {
+    let mut stack: Vec<NodeRef<'_>> = node.filtered_children(&filter).rev().collect();
+    while let Some(child) = stack.pop() {
         let role = child.role();
         if is_table_role(role) {
-            false
-        } else if role == Role::Row || is_table_cell_role(role) {
-            child.data().row_index().is_some()
-                || (role == Role::Row && has_explicit_row_index(child))
-        } else {
-            has_explicit_row_index(child)
+            continue;
         }
-    })
+        let is_cell = is_table_cell_role(role);
+        if (role == Role::Row || is_cell) && child.data().row_index().is_some() {
+            return true;
+        }
+        if !is_cell {
+            stack.extend(child.filtered_children(&filter).rev());
+        }
+    }
+    false
 }
 
 fn scan_table_descendants(table: NodeRef<'_>, node: NodeRef<'_>, scan: &mut TableScan) {
     let is_root = node.id() == table.id();
-    for (child_pos, child) in node.filtered_children(&filter).enumerate() {
+    let mut stack: Vec<(NodeRef<'_>, Option<usize>)> = node
+        .filtered_children(&filter)
+        .enumerate()
+        .map(|(pos, c)| (c, is_root.then_some(pos)))
+        .collect();
+    stack.reverse();
+    while let Some((child, direct_pos)) = stack.pop() {
         let role = child.role();
         if is_table_role(role) {
             continue;
@@ -234,7 +255,7 @@ fn scan_table_descendants(table: NodeRef<'_>, node: NodeRef<'_>, scan: &mut Tabl
             let mut col_cursor = 0;
             scan_table_row(child, row_idx, &mut col_cursor, scan);
         } else if is_table_cell_role(role) {
-            if is_root {
+            if let Some(child_pos) = direct_pos {
                 let pos = u32::try_from(child_pos).expect("direct child count exceeds u32::MAX");
                 scan.direct_cell_at.insert(pos, child.id());
                 scan.direct_cell_pos.entry(child.id()).or_insert(pos);
@@ -256,7 +277,7 @@ fn scan_table_descendants(table: NodeRef<'_>, node: NodeRef<'_>, scan: &mut Tabl
                 col_range,
             });
         } else {
-            scan_table_descendants(table, child, scan);
+            stack.extend(child.filtered_children(&filter).rev().map(|c| (c, None)));
         }
     }
 }

@@ -155,15 +155,24 @@ pub fn common_filter(node: &NodeRef<'_>) -> FilterResult {
         return result;
     }
 
-    if let Some(parent) = node.filtered_parent(&common_filter_without_parent_checks) {
-        if common_filter(&parent) == FilterResult::ExcludeSubtree {
+    let mut cur = *node;
+    for _ in 0..MAX_ANCESTOR_DEPTH {
+        let Some(parent) = cur.filtered_parent(&common_filter_without_parent_checks) else {
+            break;
+        };
+        let parent_base = common_filter_base(&parent);
+        if parent_base == Some(FilterResult::ExcludeSubtree) {
             return FilterResult::ExcludeSubtree;
         }
-        if is_clipped_by_scroll_parent(node, &common_filter_without_parent_checks)
-            && !has_document_ancestor(node, &parent)
+        if is_clipped_by_scroll_parent(&cur, &common_filter_without_parent_checks)
+            && !has_document_ancestor(&cur, &parent)
         {
             return FilterResult::ExcludeSubtree;
         }
+        if parent_base.is_some() {
+            break;
+        }
+        cur = parent;
     }
 
     #[cfg(feature = "windows")]

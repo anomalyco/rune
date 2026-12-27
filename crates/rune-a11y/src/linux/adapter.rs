@@ -467,11 +467,16 @@ impl TreeAdapter {
 
 impl Drop for TreeAdapter {
     fn drop(&mut self) {
-        fn collect_bottom_up(node: NodeRef<'_>, out: &mut Vec<(NodeId, InterfaceSet)>) {
-            for child in node.filtered_children(&filter) {
-                collect_bottom_up(child, out);
+        fn collect_bottom_up(root: NodeRef<'_>, out: &mut Vec<(NodeId, InterfaceSet)>) {
+            let mut stack = vec![(root, false)];
+            while let Some((node, visited)) = stack.pop() {
+                if visited {
+                    out.push((node.id(), NodeWrapper(&node).interfaces()));
+                } else {
+                    stack.push((node, true));
+                    stack.extend(node.filtered_children(&filter).rev().map(|c| (c, false)));
+                }
             }
-            out.push((node.id(), NodeWrapper(&node).interfaces()));
         }
         let mut to_remove = Vec::new();
         let (root_id, is_window) = {
