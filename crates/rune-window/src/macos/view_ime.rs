@@ -183,6 +183,10 @@ impl RuneView {
         self.ivars().key_meta.borrow_mut().take_direct_commit()
     }
 
+    pub(crate) fn take_dead_key_preedit(&self) -> Option<(String, Option<(usize, usize)>)> {
+        self.ivars().key_meta.borrow_mut().take_dead_key_preedit()
+    }
+
     pub(crate) fn take_key_commands(&self) -> Vec<String> {
         self.ivars().key_meta.borrow_mut().take_key_commands()
     }
@@ -196,12 +200,15 @@ impl RuneView {
         if !self.ime_has_marked_text() {
             return false;
         }
-        if let Some(ctx) = self.existing_input_context() {
+        let discarded = if let Some(ctx) = self.existing_input_context() {
             ctx.discard_marked_text();
             true
         } else {
             false
-        }
+        };
+        self.clear_marked_text_state();
+        let _ = self.with_ime(MacosIme::unmark_text);
+        discarded
     }
 
     fn resolve_ime_replacement(&self, replacement_range: NSRange) -> Option<Range<usize>> {
@@ -286,7 +293,24 @@ impl RuneView {
             Some((byte_of(&utf8, location), byte_of(&utf8, end)))
         };
 
-        self.queue_event(WindowEvent::Ime(Ime::Preedit(utf8, cursor_range)));
+        let has_replacement = replacement_range.location != NSNotFound as NSUInteger;
+        let deferred = if !utf8.is_empty() && !has_replacement {
+            let mut stack = self.ivars().active_key_down.borrow_mut();
+            if let Some(active) = stack.last_mut().filter(|a| a.defer_dead_key_preedit) {
+                active.deferred_preedit = Some((utf8.clone(), cursor_range));
+                true
+            } else {
+                false
+            }
+        } else {
+            if let Some(active) = self.ivars().active_key_down.borrow_mut().last_mut() {
+                active.deferred_preedit = None;
+            }
+            false
+        };
+        if !deferred {
+            self.queue_event(WindowEvent::Ime(Ime::Preedit(utf8, cursor_range)));
+        }
     }
 
     pub(crate) fn ime_unmark_text(&self) {
@@ -437,6 +461,8 @@ impl RuneView {
             }
         }
         let key_down_frame = self.with_ime(MacosIme::begin_key_down);
+        let was_composing = self.ime_has_marked_text()
+            || matches!(key_down_frame.old_state(), ImeState::Preedit | ImeState::Committed);
         let prev_commands = std::mem::take(&mut *self.ivars().key_commands.borrow_mut());
         let mut guard = KeyDownGuard {
             view: self,
@@ -449,15 +475,30 @@ impl RuneView {
         if event.event_type() == NSEventType::KeyDown {
             let flags = event.modifier_flags();
             let alt = flags.contains(NSEventModifierFlags::Option);
-            self.ivars().active_key_down.borrow_mut().push(ActiveDirectKeyDown {
-                chars: event.characters().map(ns_to_smol),
-                chars_ignoring_mods: event.characters_ignoring_modifiers().map(ns_to_smol),
-                ctrl: flags.contains(NSEventModifierFlags::Control),
-                cmd: flags.contains(NSEventModifierFlags::Command),
+            let ctrl = flags.contains(NSEventModifierFlags::Control);
+            let cmd = flags.contains(NSEventModifierFlags::Command);
+            let option_as_alt = option_as_alt_matches(self.option_as_alt(), alt, flags.bits());
+            let chars = event.characters().map(ns_to_smol);
+            let defer_dead_key_preedit = should_defer_option_dead_key(
+                was_composing,
+                event.is_a_repeat().unwrap_or(false),
                 alt,
-                option_as_alt: option_as_alt_matches(self.option_as_alt(), alt, flags.bits()),
+                ctrl,
+                cmd,
+                option_as_alt,
+                chars.as_deref(),
+            );
+            self.ivars().active_key_down.borrow_mut().push(ActiveDirectKeyDown {
+                chars,
+                chars_ignoring_mods: event.characters_ignoring_modifiers().map(ns_to_smol),
+                ctrl,
+                cmd,
+                alt,
+                option_as_alt,
                 commit: None,
                 replacement: None,
+                defer_dead_key_preedit,
+                deferred_preedit: None,
             });
             guard.pushed_direct = true;
         }
@@ -484,15 +525,15 @@ impl RuneView {
             }
         }
 
-        let (direct_commit, direct_commit_replacement) = if guard.pushed_direct {
-            self.ivars().active_key_down.borrow_mut().last_mut().map_or((None, None), |active| {
+        let (direct_commit, direct_commit_replacement, deferred_preedit) = if guard.pushed_direct {
+            self.ivars().active_key_down.borrow_mut().last_mut().map_or((None, None, None), |active| {
                 let commit = active.commit.take();
                 let rep = active.replacement.take();
                 let paired = commit.as_ref().map(|_| rep);
-                (commit, paired)
+                (commit, paired, active.deferred_preedit.take())
             })
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         self.update_modifiers(&event, false);
@@ -504,7 +545,38 @@ impl RuneView {
             self.ivars().active_key_down.borrow_mut().pop();
         }
         let frame = guard.frame.take().unwrap_or(key_down_frame);
-        if self.with_ime(|ime| ime.finish_key_down(frame, handled_by_ime)) {
+        let still_preedit = self.ivars().ime.get().state() == ImeState::Preedit && self.ime_has_marked_text();
+        let forward = self.with_ime(|ime| ime.finish_key_down(frame, handled_by_ime));
+        if let Some((preedit_text, preedit_cursor)) = deferred_preedit {
+            if still_preedit
+                && direct_commit.is_none()
+                && key_commands.is_empty()
+                && let Some(accent) = single_dead_key_accent(&preedit_text)
+            {
+                let mut key_event = create_key_event(&event, true, false);
+                key_event.logical_key = crate::keyboard::Key::Dead(Some(accent));
+                key_event.text = None;
+                key_event.text_with_all_modifiers = None;
+                self.dispatch_keyboard_event(
+                    WindowEvent::KeyboardInput {
+                        device_id: DEVICE_ID,
+                        event: key_event,
+                        is_synthetic: false,
+                    },
+                    KeyEventMetadata {
+                        key_commands,
+                        direct_commit,
+                        direct_commit_replacement,
+                        dead_key_preedit: Some((preedit_text, preedit_cursor)),
+                    },
+                );
+                return;
+            }
+            if still_preedit {
+                self.queue_event(WindowEvent::Ime(Ime::Preedit(preedit_text, preedit_cursor)));
+            }
+        }
+        if forward {
             let key_event = create_key_event(&event, true, event.is_a_repeat().unwrap_or(false));
             self.dispatch_keyboard_event(
                 WindowEvent::KeyboardInput {
@@ -512,7 +584,12 @@ impl RuneView {
                     event: key_event,
                     is_synthetic: false,
                 },
-                KeyEventMetadata { key_commands, direct_commit, direct_commit_replacement },
+                KeyEventMetadata {
+                    key_commands,
+                    direct_commit,
+                    direct_commit_replacement,
+                    dead_key_preedit: None,
+                },
             );
         }
     }
@@ -618,5 +695,11 @@ impl RuneView {
                 self.queue_event(WindowEvent::Ime(Ime::Commit(fallback)));
             }
         }
+    }
+}
+
+impl super::window::MacOsWindow {
+    pub(crate) fn take_dead_key_preedit(&self) -> Option<(String, Option<(usize, usize)>)> {
+        self.on_main(|d| d.view().take_dead_key_preedit())
     }
 }

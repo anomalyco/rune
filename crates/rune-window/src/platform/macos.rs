@@ -257,6 +257,7 @@ pub trait WindowExtMacOS {
     fn take_ime_clauses(&self, preedit: &str) -> Vec<(Range<usize>, bool)>;
     fn take_ime_replacement(&self) -> Option<Range<usize>>;
     fn take_direct_commit(&self) -> Option<String>;
+    fn take_dead_key_preedit(&self) -> Option<(String, Option<(usize, usize)>)>;
     fn take_key_commands(&self) -> Vec<String>;
     fn take_quick_look(&self) -> Option<(f64, f64)>;
     fn discard_marked_text(&self) -> bool;
@@ -367,6 +368,10 @@ impl WindowExtMacOS for Window {
 
     fn take_direct_commit(&self) -> Option<String> {
         on_macos!(self.inner.take_direct_commit(), else None)
+    }
+
+    fn take_dead_key_preedit(&self) -> Option<(String, Option<(usize, usize)>)> {
+        on_macos!(self.inner.take_dead_key_preedit(), else None)
     }
 
     fn take_key_commands(&self) -> Vec<String> {

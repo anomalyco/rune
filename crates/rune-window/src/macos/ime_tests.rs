@@ -1,6 +1,6 @@
 //! Unit tests for macOS [`MacosIme`] purpose handling and auto-repeat IME routing.
 
-use super::ime::{ImeState, InsertTextAction, MacosIme};
+use super::ime::{ImeState, InsertTextAction, MacosIme, should_defer_option_dead_key, single_dead_key_accent};
 use crate::window::ImePurpose;
 
 #[test]
@@ -81,6 +81,26 @@ fn normal_and_password_purposes_keep_routing_repeats_to_ime() {
 
     ime.set_purpose(ImePurpose::Normal);
     assert!(ime.should_route_key_down_to_ime(true, true, false));
+}
+
+#[test]
+fn option_dead_key_deferral_matches_only_fresh_unmapped_option_dead_keys() {
+    assert!(should_defer_option_dead_key(false, false, true, false, false, false, Some("")));
+    assert!(should_defer_option_dead_key(false, false, true, false, false, false, None));
+    // Already composing, repeat, non-Option, Ctrl/Cmd, OptionAsAlt, or printable Option+O stay as-is.
+    assert!(!should_defer_option_dead_key(true, false, true, false, false, false, Some("")));
+    assert!(!should_defer_option_dead_key(false, true, true, false, false, false, Some("")));
+    assert!(!should_defer_option_dead_key(false, false, false, false, false, false, Some("")));
+    assert!(!should_defer_option_dead_key(false, false, true, true, false, false, Some("")));
+    assert!(!should_defer_option_dead_key(false, false, true, false, true, false, Some("")));
+    assert!(!should_defer_option_dead_key(false, false, true, false, false, true, Some("")));
+    assert!(!should_defer_option_dead_key(false, false, true, false, false, false, Some("ø")));
+
+    assert_eq!(single_dead_key_accent("´"), Some('´'));
+    assert_eq!(single_dead_key_accent("˜"), Some('˜'));
+    assert_eq!(single_dead_key_accent(""), None);
+    assert_eq!(single_dead_key_accent("ab"), None);
+    assert_eq!(single_dead_key_accent("\n"), None);
 }
 
 #[test]

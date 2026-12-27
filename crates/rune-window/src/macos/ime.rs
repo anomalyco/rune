@@ -108,6 +108,39 @@ pub(crate) struct KeyDownFrame {
     prev_saw_callback: bool,
 }
 
+impl KeyDownFrame {
+    pub(crate) fn old_state(&self) -> ImeState {
+        self.old_state
+    }
+}
+
+/// Whether a `keyDown:` is an Option dead-key candidate whose initial `setMarkedText:` preedit
+/// should be held and paired with a `Key::Dead` press so key handlers get first refusal.
+pub(crate) fn should_defer_option_dead_key(
+    was_composing: bool,
+    is_repeat: bool,
+    alt: bool,
+    ctrl: bool,
+    cmd: bool,
+    option_as_alt: bool,
+    chars: Option<&str>,
+) -> bool {
+    !was_composing
+        && !is_repeat
+        && alt
+        && !ctrl
+        && !cmd
+        && !option_as_alt
+        && chars.is_none_or(str::is_empty)
+}
+
+/// Returns the single non-control accent scalar of a dead-key preedit string, if any.
+pub(crate) fn single_dead_key_accent(preedit: &str) -> Option<char> {
+    let mut chars = preedit.chars();
+    let ch = chars.next()?;
+    (chars.next().is_none() && !ch.is_control()).then_some(ch)
+}
+
 /// Explicit macOS `NSTextInputClient` / `keyDown:` IME state machine.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct MacosIme {

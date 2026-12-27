@@ -12,7 +12,7 @@
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub mod windows;
 #[cfg(target_os = "macos")]
-#[doc(hidden)] pub use macos::{sync, take_clauses, take_direct_commit, take_select};
+#[doc(hidden)] pub use macos::{sync, take_clauses, take_dead_key_preedit, take_direct_commit, take_select};
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub use windows::{
     install, sync, sync_cursor_area, take_clauses, take_composition, take_layout_changed,
@@ -30,6 +30,12 @@
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[doc(hidden)] pub fn take_direct_commit(_window: &winit::window::Window) -> Option<String> { None }
+
+/// Deferred IME preedit paired with a macOS Option dead-key press so key handlers can claim the
+/// press before composition begins. Always `None` off macOS.
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[doc(hidden)] pub fn take_dead_key_preedit(_window: &winit::window::Window) -> Option<crate::edit::Ime> { None }
 
 /// Non-`noop:` AppKit `doCommandBySelector:` selector names recorded during the current
 /// `keyDown:`'s `interpretKeyEvents:` pass for `window`, once. Empty off macOS.

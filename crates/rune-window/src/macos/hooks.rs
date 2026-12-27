@@ -385,6 +385,8 @@ pub(crate) struct ActiveDirectKeyDown {
     pub(crate) option_as_alt: bool,
     pub(crate) commit: Option<String>,
     pub(crate) replacement: Option<Range<usize>>,
+    pub(crate) defer_dead_key_preedit: bool,
+    pub(crate) deferred_preedit: Option<(String, Option<(usize, usize)>)>,
 }
 
 /// Decides whether an `insertText:replacementRange:` call without marked text during `keyDown:`
@@ -430,6 +432,7 @@ pub(crate) struct KeyEventMetadata {
     pub(crate) key_commands: Vec<String>,
     pub(crate) direct_commit: Option<String>,
     pub(crate) direct_commit_replacement: Option<Option<Range<usize>>>,
+    pub(crate) dead_key_preedit: Option<(String, Option<(usize, usize)>)>,
 }
 
 /// FIFO queue + active dispatch slot ensuring reentrant deferred keyboard events never overwrite
@@ -462,6 +465,7 @@ impl KeyMetadataQueue {
         self.active.key_commands.clear();
         self.active.direct_commit = None;
         self.active.direct_commit_replacement = None;
+        self.active.dead_key_preedit = None;
     }
 
     pub(crate) fn take_key_commands(&mut self) -> Vec<String> {
@@ -474,6 +478,10 @@ impl KeyMetadataQueue {
 
     pub(crate) fn take_direct_commit_replacement(&mut self) -> Option<Option<Range<usize>>> {
         self.active.direct_commit_replacement.take()
+    }
+
+    pub(crate) fn take_dead_key_preedit(&mut self) -> Option<(String, Option<(usize, usize)>)> {
+        self.active.dead_key_preedit.take()
     }
 }
 

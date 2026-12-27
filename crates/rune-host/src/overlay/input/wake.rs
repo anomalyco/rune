@@ -86,7 +86,7 @@ impl OverlayCore {
         self.pointer_dispatch.effective().is_immediate() && self.run_immediate_dispatch(app)
     }
 
-    fn run_immediate_dispatch(&mut self, app: &mut dyn OverlayApp) -> bool {
+    pub(crate) fn run_immediate_dispatch(&mut self, app: &mut dyn OverlayApp) -> bool {
         if !app.rt().has_input_waiting() {
             return false;
         }

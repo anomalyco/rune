@@ -26,6 +26,7 @@ fn map_key_with_mods(windows: bool, key: &WKey, mods: Mods) -> Option<KeyEvent> 
             Key::Command(c.chars().next()?.to_ascii_lowercase())
         }
         WKey::Character(c) => Key::Text(c.as_str().to_owned()),
+        WKey::Dead(Some(c)) if !c.is_control() => Key::Dead(*c),
         _ => return None,
     };
     Some(KeyEvent { key, mods })
@@ -198,6 +199,7 @@ const NO_KEY: PhysicalKey = PhysicalKey::Unidentified(NativeKeyCode::Unidentifie
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn map_parts_with_mods(windows: bool, physical: PhysicalKey, logical: &WKey, text: Option<&str>, mods: Mods, super_key: bool) -> Option<KeyEvent> {
+    let raw_has_control = text.is_some_and(|t| t.chars().any(char::is_control));
     let text = text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control));
     if windows
         && physical == NO_KEY
@@ -206,12 +208,19 @@ fn map_parts_with_mods(windows: bool, physical: PhysicalKey, logical: &WKey, tex
     {
         return Some(KeyEvent { key: Key::Text(text.to_owned()), mods: Mods::default() });
     }
-    if matches!(logical, WKey::Dead(_))
-        && !super_key
-        && let Some(text) = text
-    {
-        let ev = KeyEvent { key: Key::Text(text.to_owned()), mods };
-        return (!ev.is_command_chord()).then_some(ev);
+    if matches!(logical, WKey::Dead(_)) {
+        if let Some(text) = text {
+            if super_key {
+                return None;
+            }
+            let ev = KeyEvent { key: Key::Text(text.to_owned()), mods };
+            return (!ev.is_command_chord()).then_some(ev);
+        }
+        // Only Option/Alt dead keys without control text are offered as `Key::Dead` so plain
+        // dead-key composition on Windows/Linux stays silent until its follow-up key arrives.
+        if raw_has_control || !mods.alt || mods.ctrl || mods.cmd || super_key {
+            return None;
+        }
     }
     if !super_key
         && !(KeyEvent { key: Key::Text(String::new()), mods }).is_command_chord()

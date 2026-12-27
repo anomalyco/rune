@@ -332,6 +332,16 @@ impl Host {
             }
             return;
         }
+        if pressed && let Some(preedit) = host_events::ime_take_dead_key_preedit(&l.window) {
+            host_events::dead_key_with_preedit(app.rt_mut(), &event, self.mods, preedit);
+            // Drain immediately so a handler claiming the dead key discards AppKit's marked text
+            // before the next `keyDown:` reaches `NSTextInputContext`.
+            if !self.run_immediate_dispatch(event_loop) {
+                self.reset_frame_hold();
+                if let Some(l) = &self.win { l.request_redraw(); }
+            }
+            return;
+        }
         // A menu item handing Rune its key: it acts after, if no handler takes it. So do
         // Windows' Alt+F4 close shortcut and the window menu's Alt+Space.
         let suppress = self.ime.step_dead_key(&event);

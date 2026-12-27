@@ -27,7 +27,7 @@ use crate::window::{
 #[doc(hidden)] pub mod ime_hooks;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[allow(unused_imports)]
-#[doc(hidden)] pub use ime_hooks::{ime_blur_cleanup, ime_take_direct_commit, ime_take_key_commands};
+#[doc(hidden)] pub use ime_hooks::{ime_blur_cleanup, ime_take_dead_key_preedit, ime_take_direct_commit, ime_take_key_commands};
 #[cfg(target_os = "windows")]
 #[allow(unused_imports)]
 #[doc(hidden)] pub use ime_hooks::{ime_install, ime_take_layout_changed};
@@ -471,6 +471,31 @@ const _: () = assert!(std::mem::size_of::<WheelInput>() <= 36);
         logical_modifier,
         commands,
     )
+}
+
+/// Queues a macOS Option dead-key press paired with its deferred IME preedit so key handlers get
+/// first refusal before composition begins.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[doc(hidden)] pub fn dead_key_with_preedit(
+    rt: &mut RuntimeCore,
+    event: &winit::event::KeyEvent,
+    mods: ModifiersState,
+    preedit: crate::edit::Ime,
+) {
+    rt.set_key_modifier_state(map_key_modifier_state(mods));
+    let mapped_mods = map_mods(mods);
+    let logical = map_key_event_with_mods(event, mods, mapped_mods);
+    let physical = match event.physical_key {
+        PhysicalKey::Code(key) => Some(key),
+        PhysicalKey::Unidentified(_) => None,
+    };
+    let base = key_base_from(event, key_without_modifiers_ref(event), mapped_mods);
+    if let Some(ev) = logical {
+        rt.dead_key(ev, physical, base, preedit);
+    } else {
+        rt.ime(preedit);
+    }
 }
 
 /// Releases held keys, cancels active pointer/drag capture, finishes open IME composition,

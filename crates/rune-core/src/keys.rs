@@ -379,6 +379,10 @@ pub enum Key {
     /// `"BrowserForward"`). Text fields ignore it; apps can bind it in `on_key`, `El::on_key`,
     /// `El::on_key_preview`, `El::on_key_up`, and `Chord`.
     BrowserForward,
+    /// A dead key, by the accent character it starts (for example `'´'` for Option+E on a US
+    /// layout). Text fields ignore it; `Chord::matches_tx` matches it by the character the key
+    /// types without modifiers.
+    Dead(char),
 }
 
 /// A hardware media transport key carried by [`Key::Media`].
