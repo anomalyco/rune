@@ -58,6 +58,7 @@ impl Default for cx::ViewDefaults {
             option_tab: false,
             no_focus_rescue: false,
             keyboard_focus_only: false,
+            controls_preserve_focus_on_press: false,
             keyboard_shift: Default::default(),
             force_focus_rings: false,
             marks: empty_marks(),
@@ -101,5 +102,24 @@ impl<S> Cx<S> {
     #[inline(always)]
     pub fn default_transition(&mut self, transition: rune_motion::Transition) {
         self.core.defaults.default_transition = Some(transition);
+    }
+
+    /// Keep the current focus when a pointer press lands on a control in this window (an element
+    /// with `on_press` whose role is `button`, `checkbox`, `combobox`, `gridcell`, `link`,
+    /// `radio`, `switch`, `tab`, or `treeitem`). Useful for composer-centred windows where
+    /// clicking a toolbar button, tab, or checkbox should leave the caret in the focused text
+    /// field.
+    ///
+    /// Unlike [`Self::keyboard_focus_only`], pressing a matching control does not blur a focused
+    /// field; pressing plain content still blurs, and pressing a text field still focuses it. A
+    /// control with [`El::focus_on_press`](crate::El::focus_on_press), its own `on_key`, or
+    /// `on_physical_input` still takes focus on press, and pressing a control inside a focusable
+    /// `on_key` ancestor focuses that ancestor (unlike
+    /// [`El::preserve_focus_on_press`](crate::El::preserve_focus_on_press)). Tab,
+    /// [`Tx::focus`](crate::Tx::focus), and modal/menu focus restoration are unchanged. Off by
+    /// default; set it on every run of the view.
+    #[inline(always)]
+    pub fn controls_preserve_focus_on_press(&mut self) {
+        self.core.defaults.controls_preserve_focus_on_press = true;
     }
 }

@@ -39,7 +39,7 @@ const CLAMPED_ROLES: [&str; 3] = ["list", "tree", "grid"];
 /// Roles F6 cycles between, as a browser's and Windows' pane navigation does.
 const LANDMARK_ROLES: [&str; 6] = ["banner", "complementary", "form", "main", "navigation", "search"];
 
-const PRESSABLE_ROLES: [&str; 9] = [
+pub(crate) const PRESSABLE_ROLES: [&str; 9] = [
     "button", "checkbox", "combobox", "gridcell", "link", "radio", "switch", "tab", "treeitem",
 ];
 

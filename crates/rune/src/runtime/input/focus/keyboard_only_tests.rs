@@ -615,3 +615,103 @@ fn cx_keyboard_focus_only_toggles_dynamically_and_is_per_window() {
         .flatten();
     assert_eq!(canvas_focused, None, "secondary window with Cx::keyboard_focus_only skips click-focus");
 }
+
+#[test]
+fn cx_controls_preserve_focus_on_press_keeps_field_focus_and_respects_exceptions() {
+    struct State {
+        preserve: bool,
+        field: TextEdit,
+        pressed: Vec<&'static str>,
+    }
+
+    fn ctrl(key: &'static str, role: &'static str) -> El {
+        el().key(key)
+            .role(role)
+            .label(key)
+            .size(100.0, 24.0)
+            .focusable(true)
+            .on_press(move |s: &mut State| s.pressed.push(key))
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        if s.preserve {
+            cx.controls_preserve_focus_on_press();
+        }
+        col().size(240.0, 260.0)
+            .child(
+                text_input(&s.field, TextStyle::new(14.0, 400.0))
+                    .key("field")
+                    .size(120.0, 24.0)
+                    .on_edit(|s: &mut State| &mut s.field),
+            )
+            .child(ctrl("toolbar", "button"))
+            .child(ctrl("check", "checkbox"))
+            .child(ctrl("opt-out", "button").focus_on_press())
+            .child(ctrl("keyed-btn", "button").on_key(|_: &mut State, _, _| true))
+            .child(
+                col().key("pane")
+                    .size(120.0, 30.0)
+                    .focusable(true)
+                    .on_key(|_: &mut State, _, _| true)
+                    .child(ctrl("pane-btn", "button")),
+            )
+            .child(el().key("plain").size(100.0, 24.0).hit())
+    }
+
+    let mut rt = Runtime::new(
+        State { preserve: true, field: TextEdit::default(), pressed: Vec::new() },
+        view,
+        (240.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Pressing a control with nothing focused leaves nothing focused.
+    click_key(&mut rt, "toolbar");
+    assert_eq!(rt.state.pressed, ["toolbar"]);
+    assert_eq!(focused_key(&rt), None);
+
+    // Pressing a button or checkbox while a field is focused runs on_press and keeps field focus.
+    click_key(&mut rt, "field");
+    assert_eq!(focused_key(&rt).as_deref(), Some("field"));
+    assert!(rt.state.field.focused);
+
+    click_key(&mut rt, "toolbar");
+    click_key(&mut rt, "check");
+    assert_eq!(rt.state.pressed, ["toolbar", "toolbar", "check"]);
+    assert_eq!(focused_key(&rt).as_deref(), Some("field"));
+    assert!(rt.state.field.focused);
+
+    // El::focus_on_press opts a control out.
+    click_key(&mut rt, "opt-out");
+    assert_eq!(focused_key(&rt).as_deref(), Some("opt-out"));
+
+    // A control with its own on_key still takes focus on press.
+    click_key(&mut rt, "field");
+    click_key(&mut rt, "keyed-btn");
+    assert_eq!(focused_key(&rt).as_deref(), Some("keyed-btn"));
+
+    // A button inside a focusable on_key pane focuses the pane.
+    click_key(&mut rt, "field");
+    click_key(&mut rt, "pane-btn");
+    assert_eq!(focused_key(&rt).as_deref(), Some("pane"));
+
+    // Plain content still blurs.
+    click_key(&mut rt, "field");
+    click_key(&mut rt, "plain");
+    assert_eq!(focused_key(&rt), None);
+
+    // Tx::focus and Tab still reach controls.
+    rt.update(|_, tx| tx.focus("toolbar"));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("toolbar"));
+    send_key(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("check"));
+
+    // Without the flag, clicking a button focuses it as before.
+    rt.update(|s, _| s.preserve = false);
+    rt.frame(0.0);
+    click_key(&mut rt, "field");
+    click_key(&mut rt, "toolbar");
+    assert_eq!(focused_key(&rt).as_deref(), Some("toolbar"));
+}

@@ -78,15 +78,22 @@ impl RuntimeCore {
             }
         }
         let (preserve_focus, keeps) = (self.press_keeps_focus(ti), self.press_keeps_selection(ti));
-        let takes_focus = self.allows_press_focus(n)
+        let control_preserves = self.commit.defaults.controls_preserve_focus_on_press
+            && n.focus.press_focus != crate::el::PressFocus::OnPress
+            && n.handlers.on_press.is_some()
+            && n.focus.key.is_none()
+            && n.focus.physical.is_none()
+            && focus::PRESSABLE_ROLES.binary_search(&n.role()).is_ok();
+        let takes_focus = !control_preserves
+            && self.allows_press_focus(n)
             && ((n.focus.enabled && !n.focus.preserve_on_press.focus) || (self.takes_focus(n) && !preserve_focus))
             && !focus::ancestor_disabled_tree(&self.tree, ti);
         let keyed = (!takes_focus && !self.is_selectable(ti) && !preserve_focus).then(|| std::iter::successors(n.parent(), |&p| self.tree.node(p).parent())
             .take_while(|&p| self.allowed(p))
-            .find(|&p| (self.tree.node(p).focus.key.is_some() || self.focuses_on_click(p)) && self.can_focus(p) && self.allows_press_focus(self.tree.node(p)))).flatten();
+            .find(|&p| (self.tree.node(p).focus.key.is_some() || (!control_preserves && self.focuses_on_click(p))) && self.can_focus(p) && self.allows_press_focus(self.tree.node(p)))).flatten();
         let in_textbox = std::iter::successors(n.parent(), |&p| self.tree.node(p).parent()).any(|p| self.textbox_input(p).is_some());
         let below = n.focus.below;
-        let caret_host = (!below && !on_link && !keeps && !preserve_focus)
+        let caret_host = (!below && !on_link && !keeps && !preserve_focus && !control_preserves)
             .then(|| self.selectable_at(x, y).and_then(|s| self.caret_browsing_host_of(s)))
             .flatten()
             .filter(|&h| self.can_focus(h) && self.allows_press_focus(self.tree.node(h)));
@@ -96,7 +103,7 @@ impl RuntimeCore {
             self.frame.queue.push(Action::FocusControl(self.tree.node(host).path.to_string()));
         } else if !below && !on_link && !keeps && let Some(p) = keyed {
             self.frame.queue.push(Action::FocusControl(self.tree.node(p).path.to_string()));
-        } else if !below && !on_link && !in_textbox && !preserve_focus {
+        } else if !below && !on_link && !in_textbox && !preserve_focus && !control_preserves {
             // Tab goes on from here, as from a browser's click on plain content.
             if self.commit.defaults.web_focus { self.kbd.focus.step(focus_machine::FocusEvent::StartAt(n.path.to_string())); }
             if self.kbd.focus.path().is_some() { self.frame.queue.push(Action::Blur); }
