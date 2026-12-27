@@ -7,6 +7,8 @@ use super::*;
 
 mod ascii;
 #[cfg(test)]
+mod ascii_ligature_tests;
+#[cfg(test)]
 mod ascii_tests;
 mod content;
 mod evict;
@@ -395,22 +397,16 @@ impl TextSystem {
                 } else {
                     AsciiFastBreak::Ineligible
                 };
+                let ltr_substitutions_keep_advances = fixed_pitch
+                    && matches!(fast_break, AsciiFastBreak::Guarded(_))
+                    && plan.as_ref().is_some_and(AsciiShapePlan::substitutions_keep_advances);
                 let shape_plan = plan.filter(|p| (!fixed_pitch || kern.is_some()) && p.all_advances_positive());
                 Rc::new(AsciiLine {
-                    advance,
-                    widest,
-                    height: l.height(),
-                    line_height,
-                    over,
-                    empty_line_height,
-                    box_bounds,
-                    caret_bounds,
-                    kern,
-                    shape_plan,
-                    fast_break,
-                    fixed_pitch,
+                    advance, widest, height: l.height(), line_height, over, empty_line_height,
+                    box_bounds, caret_bounds, kern, shape_plan, fast_break, fixed_pitch,
                     all_positive: narrowest > 0.0,
                     has_letter_spacing: l.shaped.span_metrics.first().is_some_and(|sm| sm.letter_spacing != 0.0),
+                    ltr_substitutions_keep_advances,
                     empty,
                 })
             })

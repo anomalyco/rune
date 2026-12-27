@@ -264,6 +264,17 @@ impl AsciiShapePlan {
         self.advance_bounds().map(|b| &b.max)
     }
 
+    /// Whether no active LTR substitution or positioning can alter any printable ASCII advance
+    /// (every byte's narrowest and widest reachable advance equals its own, with no ligature merge).
+    pub(super) fn substitutions_keep_advances(&self) -> bool {
+        self.letter_spacing == 0.0 && !self.has_kern && self.advance_bounds().is_some_and(|b| {
+            b.ligature_mask == 0 && !b.has_pair_value2 && (0..95u8).all(|s| {
+                let (i, own) = (usize::from(s), self.table.base_x_advance(0x20 + s));
+                b.min[i] != UNBOUNDED_ADVANCE && b.min[i] == own && b.max[i] == own
+            })
+        })
+    }
+
     pub(super) fn latin1(&self) -> Option<&crate::engine::ascii_table::Latin1Table> {
         self.latin1
             .get_or_init(|| super::latin1::build_verified_latin1(self).map(Box::new))
@@ -392,6 +403,8 @@ pub struct AsciiLine {
     pub(in crate::paragraphs) all_positive: bool,
     /// True when the style's shaped span metrics carry non-zero `letter_spacing`.
     pub(in crate::paragraphs) has_letter_spacing: bool,
+    /// True when active LTR substitutions keep every printable ASCII advance unchanged (fixed-pitch).
+    pub(in crate::paragraphs) ltr_substitutions_keep_advances: bool,
     pub(in crate::paragraphs) empty: Rc<BrokenParagraph>,
 }
 
@@ -644,42 +657,28 @@ impl AsciiLine {
     /// Like [`Self::one_line`], reusing a pass-scoped `95 x 95` ASCII pair-advance table from
     /// `pairs` once cumulative scanned bytes reach [`PAIR_TABLE_MIN_BYTES`]. Rows rejected by an
     /// audited `AsciiShapeTable` (`!can_shape`) use its static upper bound (or fail closed `None`).
-    pub(in crate::paragraphs) fn one_line_with_pairs(
-        &self,
-        words: &str,
-        max_width: Option<f32>,
-        floor: f32,
-        printable_known: bool,
-        pairs: Option<&AsciiPairCache>,
-    ) -> Option<(f32, f32)> {
-        self.one_line_with_pairs_inner(words, max_width, floor, printable_known, pairs, false)
+    pub(in crate::paragraphs) fn one_line_with_pairs(&self, words: &str, max_width: Option<f32>, floor: f32, printable_known: bool, pairs: Option<&AsciiPairCache>) -> Option<(f32, f32)> {
+        self.one_line_with_pairs_dir(words, max_width, floor, printable_known, pairs, false, true)
     }
 
     /// Like [`Self::one_line_with_pairs`], failing closed (`None`) for rows rejected by
     /// `AsciiShapeTable::can_shape` instead of returning the conservative `max_x_advance` upper
     /// bound, so width rebreaks preserve exact `width` and `full_width` parity.
-    pub(in crate::paragraphs) fn one_line_with_pairs_exact(
-        &self,
-        words: &str,
-        max_width: Option<f32>,
-        floor: f32,
-        printable_known: bool,
-        pairs: Option<&AsciiPairCache>,
-    ) -> Option<(f32, f32)> {
-        self.one_line_with_pairs_inner(words, max_width, floor, printable_known, pairs, true)
+    #[cfg(test)]
+    pub(in crate::paragraphs) fn one_line_with_pairs_exact(&self, words: &str, max_width: Option<f32>, floor: f32, printable_known: bool, pairs: Option<&AsciiPairCache>) -> Option<(f32, f32)> {
+        self.one_line_with_pairs_dir(words, max_width, floor, printable_known, pairs, true, true)
     }
 
-    fn one_line_with_pairs_inner(
-        &self,
-        words: &str,
-        max_width: Option<f32>,
-        floor: f32,
-        printable_known: bool,
-        pairs: Option<&AsciiPairCache>,
-        require_exact_width: bool,
+    /// Direction-aware single-line width probe. Skips `can_shape` for LTR lines on guarded
+    /// fixed-pitch faces whose active LTR substitutions keep every printable ASCII advance; RTL
+    /// lines still check `can_shape` because `rtla`/`rtlm` are outside LTR `AdvanceBounds`.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::paragraphs) fn one_line_with_pairs_dir(
+        &self, words: &str, max_width: Option<f32>, floor: f32, printable_known: bool,
+        pairs: Option<&AsciiPairCache>, require_exact_width: bool, ltr: bool,
     ) -> Option<(f32, f32)> {
         let bytes = words.as_bytes();
-        let table = self.shape_table();
+        let table = if ltr && self.ltr_substitutions_keep_advances { None } else { self.shape_table() };
         let unkerned_fixed = self.fixed_pitch && self.kern.is_none() && self.all_positive;
         if table.is_none() && !matches!(self.fast_break, AsciiFastBreak::Unconditional) && !unkerned_fixed { return None; }
         let bound = words.len() as f32 * self.widest;

@@ -157,7 +157,7 @@ fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize
     }
     let words = ctx.content.get(ps..pe)?;
     if p.visual_lines() == 1 && p.y_frac == 0.0
-        && let Some((wh, ww)) = ctx.ascii.one_line(words, ctx.max_width, 0.0, false)
+        && let Some((wh, ww)) = ctx.ascii.one_line_with_pairs_dir(words, ctx.max_width, 0.0, false, None, false, p.flow() == Flow::Ltr)
         && wh == p.height
     {
         if ctx.bounded

@@ -707,7 +707,7 @@ fn with_shape_table(base: &AsciiLine, table: Arc<AsciiShapeTable>) -> AsciiLine 
         box_bounds: base.box_bounds, caret_bounds: base.caret_bounds, kern: None,
         shape_plan: Some(AsciiShapePlan { table, px_scale: sp.px_scale, letter_spacing: 0.0, word_spacing: 0.0, has_kern, face: None, latin1: std::cell::OnceCell::new() }),
         fast_break: AsciiFastBreak::Ineligible, fixed_pitch: base.fixed_pitch,
-        all_positive: base.all_positive, has_letter_spacing: base.has_letter_spacing,
+        all_positive: base.all_positive, has_letter_spacing: base.has_letter_spacing, ltr_substitutions_keep_advances: false,
         empty: Rc::clone(&base.empty),
     }
 }
