@@ -112,13 +112,25 @@ pub(crate) fn rasterize_path_mask_bounded(
     if out.len() < needed {
         return None;
     }
+    if rule.is_inverse() {
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let buf = &mut out[..needed];
+        buf.fill(0);
+        let _ = rasterize_path_mask_bounded(path, rule.non_inverse(), w, h, crisp_edges, scratch, buf);
+        for px in buf.iter_mut() {
+            *px = 255 - *px;
+        }
+        return Some([0, 0, u32::try_from(w).ok()?, u32::try_from(h).ok()?]);
+    }
     let ([x0, y0, x1, y1], use_aaa) = clipped_mask_bounds(path, w, h, crisp_edges)?;
     if use_aaa {
         return aaa::fill_bounded_with_scratch(path, rule, w, h, scratch, &mut out[..needed]);
     }
-    let style = match rule {
-        Rule::NonZero => Fill::NonZero,
+    let style = match rule.non_inverse() {
         Rule::EvenOdd => Fill::EvenOdd,
+        _ => Fill::NonZero,
     };
     let placed = Mask::from_path(path, scratch)
         .style(style)
@@ -151,6 +163,14 @@ pub(crate) fn rasterize_path_mask_tight(
     if w.checked_mul(h).is_none() {
         return None;
     }
+    if rule.is_inverse() {
+        let needed = w.checked_mul(h)?;
+        if needed == 0 {
+            return None;
+        }
+        ensure_mask_len(out, needed);
+        return rasterize_path_mask_bounded(path, rule, w, h, crisp_edges, scratch, &mut out[..needed]);
+    }
     let ([x0, y0, x1, y1], use_aaa) = clipped_mask_bounds(path, w, h, crisp_edges)?;
     if use_aaa {
         return aaa::fill_tight_with_scratch(path, rule, w, h, scratch, out);
@@ -159,9 +179,9 @@ pub(crate) fn rasterize_path_mask_tight(
     let ch = y1 - y0;
     let tight_len = cw.checked_mul(ch)?;
     ensure_mask_len(out, tight_len);
-    let style = match rule {
-        Rule::NonZero => Fill::NonZero,
+    let style = match rule.non_inverse() {
         Rule::EvenOdd => Fill::EvenOdd,
+        _ => Fill::NonZero,
     };
     let placed = Mask::from_path(path, scratch)
         .style(style)

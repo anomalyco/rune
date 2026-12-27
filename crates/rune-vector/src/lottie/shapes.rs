@@ -55,8 +55,8 @@ impl AreaCache {
         build: impl FnOnce() -> Area,
     ) -> Result<Area, LottieError> {
         let slot = match rule {
-            FillRule::NonZero => &mut self.non_zero,
-            FillRule::EvenOdd => &mut self.even_odd,
+            FillRule::NonZero | FillRule::InverseNonZero => &mut self.non_zero,
+            FillRule::EvenOdd | FillRule::InverseEvenOdd => &mut self.even_odd,
         };
         if let Some(area) = slot {
             return Ok(area.clone());

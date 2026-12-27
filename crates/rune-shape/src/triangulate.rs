@@ -7,6 +7,7 @@
 
 mod bvh;
 mod fallback;
+mod inverse;
 mod ring;
 
 use std::cell::{Cell, RefCell, RefMut};
@@ -448,8 +449,29 @@ type Triangles = (Vec<[f32; 2]>, Vec<([usize; 3], u32)>);
 /// diagonals are always unmarked (`0`) so adjacent triangles share hard edges without seams.
 #[doc(hidden)]
 pub fn triangulate_compound(contours: &[Vec<[f32; 2]>], rule: FillRule) -> Triangles {
+    triangulate_compound_impl(contours, rule.non_inverse(), None)
+}
+
+/// Like [`triangulate_compound`], bounding inverse fill rules (`InverseNonZero`, `InverseEvenOdd`)
+/// to a rectangle strictly enclosing `bounds = [x0, y0, x1, y1]` and all contours (callers clip
+/// the emitted triangles to `bounds`).
+#[doc(hidden)]
+pub fn triangulate_compound_in_bounds(
+    contours: &[Vec<[f32; 2]>],
+    rule: FillRule,
+    bounds: [f32; 4],
+) -> Triangles {
+    let inv = rule.is_inverse().then_some(bounds);
+    triangulate_compound_impl(contours, rule.non_inverse(), inv)
+}
+
+fn triangulate_compound_impl(
+    contours: &[Vec<[f32; 2]>],
+    rule: FillRule,
+    inverse_bounds: Option<[f32; 4]>,
+) -> Triangles {
     if contours.is_empty() {
-        return (Vec::new(), Vec::new());
+        return inverse_bounds.map_or_else(|| (Vec::new(), Vec::new()), inverse::rect_triangles);
     }
     with_triangulate_scratch(|scratch| {
         let TriangulateScratch {
@@ -465,13 +487,13 @@ pub fn triangulate_compound(contours: &[Vec<[f32; 2]>], rule: FillRule) -> Trian
         } = scratch;
         sanitize_contours(contours, &mut compound.clean);
         if compound.clean.is_empty() {
-            return (Vec::new(), Vec::new());
+            return inverse_bounds.map_or_else(|| (Vec::new(), Vec::new()), inverse::rect_triangles);
         }
         let eps = scale_eps(&compound.clean.pts);
         let eps2 = eps * eps;
         if !has_intersections_or_touches(&compound.clean.pts, &compound.clean.ranges, eps) {
             // Fast path: single simple contour with no self-intersections.
-            if compound.clean.len() == 1 {
+            if inverse_bounds.is_none() && compound.clean.len() == 1 {
                 let c = compound.clean.get(0);
                 if signed_area2(c).abs() <= eps2 {
                     return (Vec::new(), Vec::new());
@@ -489,6 +511,11 @@ pub fn triangulate_compound(contours: &[Vec<[f32; 2]>], rule: FillRule) -> Trian
                 eps,
                 &mut compound.loops,
             );
+        }
+        if let Some(bounds) = inverse_bounds
+            && !inverse::invert_loops_in_bounds(&mut compound.loops, bounds)
+        {
+            return (Vec::new(), Vec::new());
         }
 
         let loops = &compound.loops;

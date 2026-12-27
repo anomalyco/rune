@@ -106,6 +106,10 @@ macro_rules! render_plan_on {
                                     &clip_path,
                                     web_sys::CanvasWindingRule::Evenodd,
                                 ),
+                                Rule::InverseNonZero | Rule::InverseEvenOdd => {
+                                    clipped_ok = false;
+                                    break;
+                                }
                             }
                         } else {
                             clipped_ok = false;
@@ -151,6 +155,7 @@ macro_rules! render_plan_on {
                                 &path,
                                 web_sys::CanvasWindingRule::Evenodd,
                             ),
+                            Rule::InverseNonZero | Rule::InverseEvenOdd => {}
                         }
                     }
                 }

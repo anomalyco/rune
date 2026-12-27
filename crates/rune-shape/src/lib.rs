@@ -14,6 +14,7 @@
 
 mod area;
 mod diagram;
+mod fill_rule;
 mod gradient;
 mod live;
 mod path;
@@ -28,6 +29,7 @@ pub use diagram::{
     DiagramPathTransform, MAX_RECORD_OFFSET_TEXELS, PathBackendChoice, PathBudget, PathCommand,
     PathFallbackReason,
 };
+pub use fill_rule::{ClipOp, FillRule};
 pub use gradient::{Gradient, GradientKind, RadialRadius, rounded_rect_points};
 pub use live::LiveShape;
 pub use path::{Path, PathSample};
@@ -47,7 +49,7 @@ pub use stroke::{
 #[doc(hidden)]
 pub use svg_path::{SvgPathSink, parse_svg_path};
 #[doc(hidden)]
-pub use triangulate::{triangulate, triangulate_compound};
+pub use triangulate::{triangulate, triangulate_compound, triangulate_compound_in_bounds};
 
 use rune_core::color::Color;
 
@@ -62,29 +64,7 @@ pub enum LineCap {
     Square,
 }
 
-/// Determines which regions of a compound or self-intersecting [`Path`] are filled, following the
-/// SVG 2 / CSS `fill-rule` and HTML Canvas `CanvasFillRule` conventions.
-///
-/// ```
-/// use rune_core::Color;
-/// use rune_shape::{FillRule, Path, Shape};
-///
-/// let ring = Path::new()
-///     .move_to([0.0, 0.0]).line_to([40.0, 0.0]).line_to([40.0, 40.0]).line_to([0.0, 40.0]).close()
-///     .move_to([10.0, 10.0]).line_to([30.0, 10.0]).line_to([30.0, 30.0]).line_to([10.0, 30.0]).close();
-/// let shape = Shape::new().fill_path_with(&ring, FillRule::EvenOdd, Color::WHITE);
-/// assert!(!shape.is_empty());
-/// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum FillRule {
-    /// A point is inside when its signed winding number across all contours is non-zero
-    /// (CSS/SVG `nonzero`, the default).
-    #[default]
-    NonZero,
-    /// A point is inside when a ray from the point crosses an odd number of contour edges
-    /// (CSS/SVG `evenodd`).
-    EvenOdd,
-}
+
 
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq)]
@@ -290,14 +270,14 @@ impl Shape {
             .filter(|sub| sub.points.len() >= 3)
             .map(|sub| sub.points.clone())
             .collect();
-        if !contours.is_empty() {
+        if !contours.is_empty() || rule.is_inverse() {
             self.ops.push(Op::FillCompound { contours, rule, color, anti_alias });
         }
         self
     }
 
     fn push_fill_area(mut self, area: &Area, color: Color, anti_alias: bool) -> Shape {
-        if !area.is_empty() {
+        if !area.is_empty() || area.rule().is_inverse() {
             self.ops.push(Op::FillArea { area: area.clone(), color, anti_alias });
         }
         self
@@ -775,3 +755,5 @@ fn fill_fade(total: f32, done: f32, at: f32, t: f32) -> f32 {
 #[cfg(test)]
 #[path = "shape_tests.rs"]
 mod tests;
+#[cfg(test)]
+mod inverse_hairline_tests;

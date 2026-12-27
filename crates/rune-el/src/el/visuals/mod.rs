@@ -4,6 +4,7 @@
 use super::*;
 
 mod blend_mode;
+mod clip_path;
 mod color_filter;
 #[doc(hidden)] pub mod dot_cycle;
 mod font_smoothing;

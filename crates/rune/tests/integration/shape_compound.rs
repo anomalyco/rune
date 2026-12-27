@@ -294,3 +294,64 @@ fn fill_svg_crisp_renders_binary_pixels_on_cpu_and_gpu_at_2x() {
         assert_eq!(gpu_buf, cpu, "GPU and CPU crisp fills match byte-for-byte");
     }
 }
+
+#[test]
+fn inverse_fill_hairline_and_clip_path_render_on_cpu_and_gpu() {
+    use rune::ClipOp;
+
+    // 1. Inverse fill (NonZero and EvenOdd) inside a 64x64 clipped canvas.
+    fn inv_view(rule: &FillRule, _: &mut Cx<FillRule>) -> El {
+        let p = Path::new()
+            .polygon([[12.0, 12.0], [52.0, 12.0], [52.0, 52.0], [12.0, 52.0]])
+            .polygon([[24.0, 24.0], [40.0, 24.0], [40.0, 40.0], [24.0, 40.0]]);
+        el().size(64.0, 64.0).child(canvas(Shape::new().fill_path_with(&p, *rule, RED)).size(64.0, 64.0))
+    }
+    let gpu = Gpu::test_headless();
+    for (rule, expect_center_opaque) in [(FillRule::InverseNonZero, false), (FillRule::InverseEvenOdd, true)] {
+        let mut rt = Runtime::new(rule, inv_view, (64.0, 64.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let check = |buf: &[u8], tag: &str| {
+            assert_eq!(px(buf, 64, 4, 4)[3], 255, "{tag} {rule:?}: outside must be filled");
+            assert_eq!(px(buf, 64, 18, 18)[3], 0, "{tag} {rule:?}: ring must be empty");
+            let want = if expect_center_opaque { 255 } else { 0 };
+            assert_eq!(px(buf, 64, 32, 32)[3], want, "{tag} {rule:?}: center");
+        };
+        check(&render_cpu(&rt, 64, 64), "cpu");
+        if let Some(g) = &gpu {
+            check(&render_gpu(g, &mut rt, 64, 64), "gpu");
+        }
+    }
+
+    // 2. Hairline stays ~1 device pixel wide at 2x scale.
+    fn hair_view(_: &(), _: &mut Cx<()>) -> El {
+        let s = Shape::new().hairline([[4.0, 10.25], [28.0, 10.25]], false, Color::WHITE);
+        el().size(32.0, 20.0).child(canvas(s).size(32.0, 20.0))
+    }
+    let mut hrt = Runtime::new((), hair_view, (32.0, 20.0), Env::new(true, 2.0));
+    hrt.frame(0.0);
+    let hbuf = render_cpu(&hrt, 64, 40);
+    let col_sum: u32 = (0..40).map(|y| u32::from(px(&hbuf, 64, 32, y)[3])).sum();
+    assert!((180..=340).contains(&col_sum), "2x hairline column alpha sum should be ~255, got {col_sum}");
+
+    // 3. Arbitrary El::clip_path_with (Intersect via DstIn, Difference via DstOut).
+    fn clip_view(op: &ClipOp, _: &mut Cx<ClipOp>) -> El {
+        let hole = Path::new().polygon([[16.0, 16.0], [48.0, 16.0], [48.0, 48.0], [16.0, 48.0]]);
+        el().size(64.0, 64.0).child(
+            el().size(64.0, 64.0)
+                .fill(RED)
+                .clip_path_with(&hole, FillRule::NonZero, *op, true),
+        )
+    }
+    for (op, want_in, want_out) in [(ClipOp::Intersect, 255u8, 0u8), (ClipOp::Difference, 0u8, 255u8)] {
+        let mut crt = Runtime::new(op, clip_view, (64.0, 64.0), Env::new(true, 1.0));
+        crt.frame(0.0);
+        let check = |buf: &[u8], tag: &str| {
+            assert_eq!(px(buf, 64, 32, 32)[3], want_in, "{tag} {op:?}: inside");
+            assert_eq!(px(buf, 64, 4, 4)[3], want_out, "{tag} {op:?}: outside");
+        };
+        check(&render_cpu(&crt, 64, 64), "cpu");
+        if let Some(g) = &gpu {
+            check(&render_gpu(g, &mut crt, 64, 64), "gpu");
+        }
+    }
+}

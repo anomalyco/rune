@@ -66,6 +66,38 @@ impl AaaFillScratch {
 pub enum Rule {
     NonZero,
     EvenOdd,
+    /// Complement of [`Self::NonZero`] (Skia `kInverseWinding`).
+    InverseNonZero,
+    /// Complement of [`Self::EvenOdd`] (Skia `kInverseEvenOdd`).
+    InverseEvenOdd,
+}
+
+impl Rule {
+    /// Returns `true` for [`Self::InverseNonZero`] and [`Self::InverseEvenOdd`].
+    #[inline]
+    pub const fn is_inverse(self) -> bool {
+        matches!(self, Self::InverseNonZero | Self::InverseEvenOdd)
+    }
+
+    /// Strips the inverse bit, returning [`Self::NonZero`] or [`Self::EvenOdd`].
+    #[inline]
+    pub const fn non_inverse(self) -> Self {
+        match self {
+            Self::NonZero | Self::InverseNonZero => Self::NonZero,
+            Self::EvenOdd | Self::InverseEvenOdd => Self::EvenOdd,
+        }
+    }
+
+    /// Toggles between normal and inverse forms of the same winding rule.
+    #[inline]
+    pub const fn inverted(self) -> Self {
+        match self {
+            Self::NonZero => Self::InverseNonZero,
+            Self::EvenOdd => Self::InverseEvenOdd,
+            Self::InverseNonZero => Self::NonZero,
+            Self::InverseEvenOdd => Self::EvenOdd,
+        }
+    }
 }
 
 /// Covers `out` (`w` × `h`, row-major, cleared first) with `path` in device pixels.
@@ -153,6 +185,26 @@ fn fill_bounded_impl(
             .all(|p| p.x.abs() <= MAX_AAA_COORD && p.y.abs() <= MAX_AAA_COORD)
     {
         return None;
+    }
+    if rule.is_inverse() {
+        let w_u32 = u32::try_from(w).ok()?;
+        let h_u32 = u32::try_from(h).ok()?;
+        let buf: &mut [u8] = match out {
+            FillOut::Strided(buf) => &mut buf[..needed],
+            #[cfg(any(feature = "svg", test))]
+            FillOut::Tight(buf) => {
+                if buf.len() < needed {
+                    buf.resize(needed, 0);
+                }
+                &mut buf[..needed]
+            }
+        };
+        buf.fill(0);
+        let _ = fill_bounded_impl(path, rule.non_inverse(), w, h, scratch, reuse_edges, FillOut::Strided(buf));
+        for px in buf.iter_mut() {
+            *px = 255 - *px;
+        }
+        return Some([0, 0, w_u32, h_u32]);
     }
     let ir = [b.left().floor() as i32, b.top().floor() as i32, b.right().ceil() as i32, b.bottom().ceil() as i32];
     let w_i32 = w.min(i32::MAX as usize) as i32;
