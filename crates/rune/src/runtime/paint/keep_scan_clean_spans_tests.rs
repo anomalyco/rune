@@ -940,6 +940,7 @@ fn rest_and_trim_after_parking_memo_then_same_topo_commits_stay_in_sync() {
 #[test]
 fn fast_clean_own_stops_at_virtual_lists_with_non_monotonic_slots() {
     use crate::{GrowthSpec, ScrollSpec, row};
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
 
     struct State {
         show_first: bool,

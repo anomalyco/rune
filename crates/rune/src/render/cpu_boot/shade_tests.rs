@@ -196,33 +196,43 @@ fn sub_texel_and_degenerate_image_never_panics() {
         assert_eq!(image(&inst, &img, [8.5, 8.5]), [0.0; 4], "shade::image rect={rect:?} uv={uv:?}");
     }
 
-    // End-to-end: SurfaceFit::Fill (or unscaled in a sub-pixel box) emits a sub-texel KIND_IMAGE
-    // crop and paints through cpu_boot without panicking.
+    // End-to-end: SurfaceFit::Fill (or unscaled in a sub-pixel box) emits a direct sub-texel
+    // KIND_IMAGE uv span when anchored at a whole-texel origin (Start), and routes fractional
+    // crop origins (Center) through IMAGE_WRAP_EXTEND; both must paint through cpu_boot cleanly.
     for (bw, bh, unscaled) in [(0.4f32, 24.0f32, false), (24.0, 0.4, false), (0.4, 0.4, true)] {
-        let img = crate::pixels::Pixels::new();
-        img.set(8, 8, [20, 120, 220, 255].repeat(8 * 8));
-        let mut rt = Runtime::new(
-            (img, bw, bh, unscaled),
-            |(img, bw, bh, unscaled), _| {
-                el().size(32.0, 32.0).child(
-                    el().absolute(4.0, 4.0)
-                        .size(*bw, *bh)
-                        .pixels_fit(img, crate::SurfaceFit::Fill)
-                        .surface_unscaled(*unscaled),
-                )
-            },
-            (32.0, 32.0),
-            Env { scale: 1.0, system_dark: false },
-        );
-        rt.set_srgb_blend(true);
-        rt.frame(0.0);
-        assert!(
-            rt.instances.iter().any(|i| i.kind() == Some(Kind::Image) && (i.uv[2] < 1.0 || i.uv[3] < 1.0)),
-            "expected a sub-texel KIND_IMAGE crop for ({bw}, {bh})",
-        );
-        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), clear).srgb_blend(true);
-        let mut buf = vec![0u8; (w * h * 4) as usize];
-        paint(&scene, &mut Target::new(&mut buf, w, h), 1).expect("CPU paints sub-pixel SurfaceFit::Fill");
+        for anchor in [crate::Align::Start, crate::Align::Center] {
+            let img = crate::pixels::Pixels::new();
+            img.set(8, 8, [20, 120, 220, 255].repeat(8 * 8));
+            let mut rt = Runtime::new(
+                (img, bw, bh, unscaled, anchor),
+                |(img, bw, bh, unscaled, anchor), _| {
+                    el().size(32.0, 32.0).child(
+                        el().absolute(4.0, 4.0)
+                            .size(*bw, *bh)
+                            .pixels_fit(img, crate::SurfaceFit::Fill)
+                            .surface_anchor(*anchor, *anchor)
+                            .surface_unscaled(*unscaled),
+                    )
+                },
+                (32.0, 32.0),
+                Env { scale: 1.0, system_dark: false },
+            );
+            rt.set_srgb_blend(true);
+            rt.frame(0.0);
+            let wrap_extend = crate::render::shader_consts::IMAGE_WRAP_EXTEND as f32;
+            let matched = rt.instances.iter().any(|i| {
+                i.kind() == Some(Kind::Image)
+                    && if anchor == crate::Align::Start {
+                        i.uv[2] < 1.0 || i.uv[3] < 1.0
+                    } else {
+                        i.params[3] == wrap_extend && (i.rect[2] < i.border[2] || i.rect[3] < i.border[3])
+                    }
+            });
+            assert!(matched, "expected a sub-texel KIND_IMAGE crop for ({bw}, {bh}, {anchor:?})");
+            let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), clear).srgb_blend(true);
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            paint(&scene, &mut Target::new(&mut buf, w, h), 1).expect("CPU paints sub-pixel SurfaceFit::Fill");
+        }
     }
 
     // Degenerate shadow, inset shadow and round-cap segment clamps must never panic either.

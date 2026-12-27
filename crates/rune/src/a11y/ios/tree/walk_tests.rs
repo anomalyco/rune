@@ -716,19 +716,20 @@ fn named_scrollers_and_groups_become_nested_groups_over_their_elements() {
 
 #[test]
 fn equal_range_nested_groups_stay_outer_first_and_delta_updates_rebuild() {
+    let (outer_id, inner_id, btn_id) = (NodeId(10), NodeId(11), NodeId(12));
     let mut root = Node::new(Role::Window);
     root.set_label("Window");
-    root.set_children(vec![NodeId(1)]);
+    root.set_children(vec![outer_id]);
 
     let mut outer = Node::new(Role::ScrollView);
     outer.set_label("Outer");
     outer.set_bounds(Rect::new(0.0, 10.0, 200.0, 110.0));
-    outer.set_children(vec![NodeId(2)]);
+    outer.set_children(vec![inner_id]);
 
     let mut inner = Node::new(Role::GenericContainer);
     inner.set_label("Inner");
     inner.set_bounds(Rect::new(0.0, 20.0, 200.0, 80.0));
-    inner.set_children(vec![NodeId(3)]);
+    inner.set_children(vec![btn_id]);
 
     let mut btn = Node::new(Role::Button);
     btn.set_label("Go");
@@ -739,9 +740,9 @@ fn equal_range_nested_groups_stay_outer_first_and_delta_updates_rebuild() {
     let initial = TreeUpdate {
         nodes: vec![
             (ROOT, root),
-            (NodeId(1), outer.clone()),
-            (NodeId(2), inner),
-            (NodeId(3), btn),
+            (outer_id, outer.clone()),
+            (inner_id, inner),
+            (btn_id, btn),
         ],
         tree: Some(TreeInfo::new(ROOT)),
         tree_id: TreeId::ROOT,
@@ -755,7 +756,7 @@ fn equal_range_nested_groups_stay_outer_first_and_delta_updates_rebuild() {
     // Renaming a group node (reachable, non-element) triggers a full rebuild and reports changed.
     outer.set_label("Renamed");
     let delta = TreeUpdate {
-        nodes: vec![(NodeId(1), outer)],
+        nodes: vec![(outer_id, outer)],
         tree: None,
         tree_id: TreeId::ROOT,
         focus: ROOT,
