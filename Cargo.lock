@@ -2378,6 +2378,7 @@ dependencies = [
  "rune-patch",
  "rune-rand",
  "rune-sha",
+ "rune-unicode",
  "rune-win32",
  "rune-zstd",
  "zstd",

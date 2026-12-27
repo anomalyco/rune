@@ -20,8 +20,8 @@ runtime = ["dep:rune-json", "sha"]
 sha = ["dep:rune-sha"]
 in-app = ["runtime", "sha", "dep:rune-core", "local-tx"]
 net = ["runtime", "dep:rune-http", "dep:libc"]
-tar-zst = ["runtime", "dep:rune-zstd"]
-delta = ["runtime", "sha", "dep:rune-patch", "dep:rune-zstd"]
+tar-zst = ["runtime", "dep:rune-unicode", "dep:rune-zstd"]
+delta = ["runtime", "sha", "dep:rune-patch", "dep:rune-unicode", "dep:rune-zstd"]
 diff = ["delta"]
 # Opt-in parallel diff generator (`bidiff` + multithreaded `zstd`) for release CI tools;
 # `default`, `delta`, `tar-zst`, `diff`, and `delta::apply` stay pure-Rust zero-dep.
@@ -70,6 +70,7 @@ rune-http = { workspace = true, optional = true }
 rune-patch = { workspace = true, optional = true }
 rune-rand = { workspace = true, default-features = false, optional = true }
 rune-sha = { workspace = true, default-features = false, features = ["std"], optional = true }
+rune-unicode = { workspace = true, optional = true }
 rune-zstd = { workspace = true, optional = true }
 zstd = { version = "0.13", default-features = false, optional = true }
 

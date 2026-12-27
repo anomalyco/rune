@@ -80,6 +80,12 @@ pub mod dialog;
 pub mod tx;
 
 #[cfg(all(
+    any(feature = "tar-zst", feature = "delta"),
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+pub(crate) mod path_confinement;
+
+#[cfg(all(
     feature = "tar-zst",
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
