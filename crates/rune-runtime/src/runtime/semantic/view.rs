@@ -284,6 +284,8 @@ impl<'a> SemanticView<'a> {
     #[doc(hidden)] pub fn web_focus(self) -> bool {
         self.core.commit.defaults.web_focus
     }
+    #[inline(always)]
+    #[doc(hidden)] pub fn labelled_buttons_keep_text(self) -> bool { self.core.commit.defaults.labelled_buttons_keep_text }
 
     #[inline(always)]
     #[doc(hidden)] pub fn a11y_view_seen(self) -> Option<bool> {

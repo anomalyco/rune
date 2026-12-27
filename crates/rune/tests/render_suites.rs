@@ -55,6 +55,7 @@ pub mod a11y {
     mod dump_tests;
     mod help_name_tests;
     mod ios_tests;
+    mod labelled_button_tests;
     mod lang_tests;
     mod macos_tests;
     mod perf_tests;

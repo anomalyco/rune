@@ -163,6 +163,7 @@ use crate::tok::TextStyle;
     #[doc(hidden)] pub is_page: bool,
     #[doc(hidden)] pub web_automation: bool,
     #[doc(hidden)] pub web_focus_default: bool,
+    #[doc(hidden)] pub labelled_buttons_keep_text: bool,
     #[doc(hidden)] pub has_portal: bool,
 }
 

@@ -68,6 +68,7 @@ struct FrameStamp {
     is_page: bool,
     #[doc(hidden)] pub web_automation: bool,
     web_focus_default: bool,
+    labelled_buttons_keep_text: bool,
     #[doc(hidden)] pub has_portal: bool,
     scroll_digest: u64,
     positioned_digest: u64,

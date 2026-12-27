@@ -59,6 +59,7 @@ impl Default for cx::ViewDefaults {
             no_focus_rescue: false,
             keyboard_focus_only: false,
             controls_preserve_focus_on_press: false,
+            labelled_buttons_keep_text: false,
             keyboard_shift: Default::default(),
             force_focus_rings: false,
             marks: empty_marks(),
@@ -121,5 +122,21 @@ impl<S> Cx<S> {
     #[inline(always)]
     pub fn controls_preserve_focus_on_press(&mut self) {
         self.core.defaults.controls_preserve_focus_on_press = true;
+    }
+
+    /// A labelled button in this window keeps, as children, the texts its label does not already
+    /// say.
+    ///
+    /// By default, a `button` (or default button) with an explicit [`El::label`](crate::El::label)
+    /// or [`El::labelled_by`](crate::El::labelled_by) drops plain text descendants from the
+    /// accessibility tree so the author's label stands alone. With this opt-in, the button's name
+    /// stays its label, text already contained in that label is still omitted, and remaining
+    /// visible, non-hidden text (such as a row's relative timestamp) stays exposed: as text
+    /// children under the button in the native accessibility tree, and appended to the button's
+    /// `aria-description` in the web DOM mirror (where HTML `<button>` children are
+    /// presentational). Off by default; set it on every run of the view.
+    #[inline(always)]
+    pub fn labelled_buttons_keep_text(&mut self) {
+        self.core.defaults.labelled_buttons_keep_text = true;
     }
 }

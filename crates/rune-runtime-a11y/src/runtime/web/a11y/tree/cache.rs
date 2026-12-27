@@ -75,7 +75,8 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             zoom_bits: zoom.to_bits(), env_scale_bits: self.env.scale.to_bits(),
             page_offset_bits: self.page_offset().to_bits(), labels_epoch: crate::labels::epoch(),
             root_flow, root_lang, is_page, web_automation: self.host.web_automation,
-            web_focus_default: self.commit.defaults.web_focus, has_portal,
+            web_focus_default: self.commit.defaults.web_focus,
+            labelled_buttons_keep_text: self.commit.defaults.labelled_buttons_keep_text, has_portal,
         };
         let prev_build_id = cache.cur.build_id;
         let prev_has_dup_keys = cache.cur.has_dup_keys;
