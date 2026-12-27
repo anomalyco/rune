@@ -586,6 +586,28 @@ pub(super) fn superseded(pos: f64, pts: f64, frame: f64, since: Option<Duration>
     pos >= pts + frame && since.is_some_and(|since| since < LAYER_STARVED)
 }
 
+/// Margin before a known clip end where seeking may legitimately return immediate EOS with no
+/// decoded audio sample (for example, within the final compressed AAC frame).
+const EMPTY_AUDIO_EOS_MARGIN: f64 = 0.1;
+
+/// Whether an audio stream reaching `MF_SOURCE_READERF_ENDOFSTREAM` should fail playback instead
+/// of ending silently. Media Foundation returns immediate EOS with zero samples on fragmented MP4
+/// audio clips that carry a non-zero `elst` edit list without an `mfra` trailer; reporting an
+/// error on audio-only clips lets callers detect the failure and fall back.
+pub(super) fn empty_audio_eos(audio_only: bool, saw_sample: bool, start: f64, duration: f64) -> bool {
+    if !audio_only || saw_sample {
+        return false;
+    }
+    let start = if start.is_finite() { start.max(0.0) } else { 0.0 };
+    if start <= 0.0 || !duration.is_finite() {
+        return true;
+    }
+    if duration <= 0.0 {
+        return false;
+    }
+    start + EMPTY_AUDIO_EOS_MARGIN < duration
+}
+
 #[cfg(test)]
 #[path = "state_tests.rs"]
 mod tests;
