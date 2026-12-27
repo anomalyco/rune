@@ -70,6 +70,9 @@ use queue::{handler_name_for, stall_path};
     DrawnLayout(types::NodePath, [f32; 4], bool),
     /// `El::on_visible`: the element came on screen or left it.
     Visible(types::NodePath, bool),
+    /// `El::on_visible`: a previously visible element left the observer set (removed, exiting,
+    /// undrawn, or lost its handler), carrying its latest handler to report `false`.
+    VisibleGone(types::NodePath, crate::el::WindowFocusFn),
     /// `El::on_intersection`: the element crossed a configured ratio threshold.
     Intersection(types::NodePath, crate::IntersectionEntry),
     Press(String, crate::PointerButton, bool, Option<PointerEvent>, u32), // true for a touch tap, consecutive press count

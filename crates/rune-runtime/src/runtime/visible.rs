@@ -483,7 +483,7 @@ impl RuntimeCore {
     /// threshold bucket changed since the last frame. True when it queued any.
     #[inline]
     #[doc(hidden)] pub fn report_visible(&mut self) -> bool {
-        if (!self.tree.has_drawn_layout() || self.node_lists().on_visible.is_empty()) && self.commit.visible_fired_empty() { return false; }
+        if (!self.tree.has_drawn_layout() || self.node_lists().on_visible.is_empty()) && self.commit.visible_fired_empty() && self.commit.visible_on.is_empty() { return false; }
         self.report_visible_active()
     }
 
@@ -581,6 +581,21 @@ impl RuntimeCore {
                 self.tree.report_gates.visible.meta_rebuilds += 1;
             }
             if changed.is_empty() {
+                let mut gone_queued = false;
+                if (retained_hit || same_topo_hit) && !self.commit.visible_on.is_empty() {
+                    for &i in &observers.on_visible {
+                        let n = self.tree.node(i);
+                        if !self.commit.visible_on.contains_key(&n.id) {
+                            continue;
+                        }
+                        if let Some(f) = n.handlers.get().and_then(|h| h.on_visible.clone()) {
+                            self.commit.visible_on.insert(n.id, (n.path.clone(), f));
+                        } else if let Some((path, f)) = self.commit.visible_on.remove(&n.id) {
+                            self.frame.queue.push(Action::VisibleGone(path, f));
+                            gone_queued = true;
+                        }
+                    }
+                }
                 let gate = &mut self.tree.report_gates.visible;
                 if retained_hit || same_topo_hit {
                     gate.commit_gen = commit_gen;
@@ -593,7 +608,7 @@ impl RuntimeCore {
                 gate.entries = entries;
                 gate.meta = meta;
                 gate.changed = changed;
-                return false;
+                return gone_queued;
             }
             if exact_tree {
                 #[cfg(any(test, feature = "test-helpers"))]
@@ -618,8 +633,24 @@ impl RuntimeCore {
                         prev,
                         &mut queued,
                     ) {
-                        Some(next) => self.commit.visible_fired_insert(id, next),
-                        None => self.commit.visible_fired_remove(id),
+                        Some(next) => {
+                            self.commit.visible_fired_insert(id, next);
+                            if next.visible {
+                                let n = self.tree.node(i);
+                                if let Some(f) = n.handlers.get().and_then(|h| h.on_visible.clone()) {
+                                    self.commit.visible_on.insert(id, (n.path.clone(), f));
+                                }
+                            } else {
+                                self.commit.visible_on.remove(&id);
+                            }
+                        }
+                        None => {
+                            self.commit.visible_fired_remove(id);
+                            if let Some((path, f)) = self.commit.visible_on.remove(&id) {
+                                self.frame.queue.push(Action::VisibleGone(path, f));
+                                queued = true;
+                            }
+                        }
                     }
                 }
                 batch.finish(&mut self.frame.queue);
@@ -653,12 +684,33 @@ impl RuntimeCore {
         #[cfg(any(test, feature = "test-helpers"))]
         { self.tree.report_gates.visible_passes += 1; }
         let (last, mut seen) = self.commit.take_visible_fired();
+        let mut queued = false;
+        if !self.commit.visible_on.is_empty() {
+            let mut prev_on = std::mem::take(&mut self.commit.visible_on);
+            for (&i, &inp) in observers.on_visible.iter().zip(&entries) {
+                if self.subtree_exiting(i) || inp.drawn().is_none() {
+                    continue;
+                }
+                let n = self.tree.node(i);
+                if n.handlers.get().is_some_and(|h| h.on_visible.is_some()) {
+                    prev_on.remove(&n.id);
+                }
+            }
+            if !prev_on.is_empty() {
+                let mut gone: Vec<_> = prev_on.drain().map(|(_, v)| v).collect();
+                gone.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+                for (path, handler) in gone {
+                    self.frame.queue.push(Action::VisibleGone(path, handler));
+                }
+                queued = true;
+            }
+            self.commit.visible_on = prev_on;
+        }
         let batch = ObserverBatch::begin(
             &self.frame.queue,
             self.tree.node_index.is_synced_len(self.tree.live_len()),
             ObserverScope::Visible,
         );
-        let mut queued = false;
         for (&i, &inp) in observers.on_visible.iter().zip(&entries) {
             let id = self.tree.node(i).id;
             let prev = last.get(&id).copied().unwrap_or_default();
@@ -666,6 +718,12 @@ impl RuntimeCore {
                 self.eval_visible_observer(i, inp, top, view, s, prev, &mut queued)
             {
                 seen.insert(id, next);
+                if next.visible {
+                    let n = self.tree.node(i);
+                    if let Some(f) = n.handlers.get().and_then(|h| h.on_visible.clone()) {
+                        self.commit.visible_on.insert(id, (n.path.clone(), f));
+                    }
+                }
             }
         }
         batch.finish(&mut self.frame.queue);

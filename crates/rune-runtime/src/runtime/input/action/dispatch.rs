@@ -153,6 +153,10 @@ impl RuntimeCore {
             Action::ScreenLayout(path, rect) => node_tx!(path, on_screen_layout, rect),
             Action::DrawnLayout(path, rect, _) => node_tx!(path, on_drawn_layout, rect),
             Action::Visible(path, on) => node_tx!(path, on_visible, on),
+            Action::VisibleGone(_, f) => {
+                f(app.states(), false, one);
+                true
+            }
             Action::Intersection(path, entry) => {
                 let Some(f) = self.node(&path).and_then(|n| {
                     n.handlers

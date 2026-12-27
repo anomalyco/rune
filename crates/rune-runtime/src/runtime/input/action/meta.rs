@@ -17,7 +17,7 @@ use super::*;
         Action::WindowFocus(_) => "on_window_focus",
         Action::AnimComplete { .. } => "on_anim_complete",
         Action::DrawnLayout(..) => "on_drawn_layout_tx",
-        Action::Visible(..) => "on_visible",
+        Action::Visible(..) | Action::VisibleGone(..) => "on_visible",
         Action::Intersection(..) => "on_intersection",
         Action::Layout(..) => "on_layout_tx",
         Action::ScreenLayout(..) => "on_screen_layout",
@@ -91,7 +91,7 @@ use super::*;
         | Action::HoverChange(path, _)
         | Action::LinkHover(path, ..)
         | Action::TextHoverOffset(path, ..)
-        | Action::Visible(path, _)
+        | Action::Visible(path, _) | Action::VisibleGone(path, _)
         | Action::Intersection(path, _)
         | Action::PressingChange(path, ..)
         | Action::Drag(path, ..)
@@ -174,7 +174,7 @@ use super::*;
         Action::A11y(..) => "an accessibility action",
         Action::WindowFocus(_)
         | Action::DrawnLayout(..)
-        | Action::Visible(..)
+        | Action::Visible(..) | Action::VisibleGone(..)
         | Action::Intersection(..)
         | Action::Layout(..)
         | Action::ScreenLayout(..)

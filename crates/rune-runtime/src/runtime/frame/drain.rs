@@ -312,7 +312,7 @@ impl RuntimeCore {
                 action,
                 Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
                     | Action::VisibleRows(..) | Action::FullyVisibleRows(..)
-                    | Action::VisibleRowsDetail(..) | Action::Visible(..) | Action::Intersection(..)
+                    | Action::VisibleRowsDetail(..) | Action::Visible(..) | Action::VisibleGone(..) | Action::Intersection(..)
                     | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::GrowthSettled(..)
                     | Action::FarFromBottom(..) | Action::NearTop(..)
             ) {
