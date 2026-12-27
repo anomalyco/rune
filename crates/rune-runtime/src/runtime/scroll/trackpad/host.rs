@@ -93,6 +93,16 @@ impl HostOverscroll {
     }
 
     #[inline]
+    pub(super) fn active_id(&self) -> Option<NodeId> {
+        match *self {
+            Self::Panning { id, .. }
+            | Self::Momentum { id, .. }
+            | Self::MomentumAnimated { id, .. } => Some(id),
+            Self::Idle | Self::Armed { .. } | Self::AwaitingMomentum { .. } => None,
+        }
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn on_interrupted(&mut self, id: NodeId, horizontal: bool) {
         match *self {
             Self::Panning { id: hid, horizontal: hh, .. } if hid == id && hh == horizontal => {
@@ -137,8 +147,10 @@ fn apply_pan_delta(
     delta: f64,
     allow_rubber: bool,
     edge_excess: &mut f64,
+    stretcher: &super::super::physics::Stretcher,
 ) -> (f64, f64) {
     let max = clamp_max(max);
+    let dead_zone = stretcher.host_dead_zone(DEAD_ZONE);
     if !offset.is_finite() || !delta.is_finite() {
         *edge_excess = 0.0;
         let clamped = clamp_0_max(offset, max);
@@ -154,18 +166,18 @@ fn apply_pan_delta(
     }
     if offset < 0.0 || offset > max {
         *edge_excess = 0.0;
-        let raw = StretchCurve::HostTrackpad.inv_stretch(offset, max) + delta;
+        let raw = stretcher.inv_stretch(offset, max) + delta;
         if raw < 0.0 {
-            if offset < 0.0 || raw.abs() >= DEAD_ZONE {
-                return (StretchCurve::HostTrackpad.stretch(raw, max), raw);
+            if offset < 0.0 || raw.abs() >= dead_zone {
+                return (stretcher.stretch(raw, max), raw);
             }
             *edge_excess = raw;
             return (0.0, 0.0);
         }
         if raw > max {
             let over = raw - max;
-            if offset > max || over >= DEAD_ZONE {
-                return (StretchCurve::HostTrackpad.stretch(raw, max), raw);
+            if offset > max || over >= dead_zone {
+                return (stretcher.stretch(raw, max), raw);
             }
             *edge_excess = over;
             return (max, max);
@@ -176,20 +188,20 @@ fn apply_pan_delta(
     if candidate < 0.0 {
         if *edge_excess > 0.0 { *edge_excess = 0.0; }
         *edge_excess += candidate;
-        if edge_excess.abs() >= DEAD_ZONE {
+        if edge_excess.abs() >= dead_zone {
             let raw = *edge_excess;
             *edge_excess = 0.0;
-            (StretchCurve::HostTrackpad.stretch(raw, max), raw)
+            (stretcher.stretch(raw, max), raw)
         } else {
             (0.0, 0.0)
         }
     } else if candidate > max {
         if *edge_excess < 0.0 { *edge_excess = 0.0; }
         *edge_excess += candidate - max;
-        if *edge_excess >= DEAD_ZONE {
+        if *edge_excess >= dead_zone {
             let raw = max + *edge_excess;
             *edge_excess = 0.0;
-            (StretchCurve::HostTrackpad.stretch(raw, max), raw)
+            (stretcher.stretch(raw, max), raw)
         } else {
             (max, max)
         }
@@ -280,6 +292,8 @@ impl RuntimeCore {
     }
 
     fn catch_host_overscroll(&mut self, id: NodeId, horizontal: bool, curve: StretchCurve) {
+        self.scroll.physics.clear_for(id, horizontal);
+        let stretcher = self.stretcher_for(id, horizontal, curve);
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
             let (offset, max) = if horizontal {
                 st.x.motion = XMotion::Rest;
@@ -290,7 +304,7 @@ impl RuntimeCore {
                 (st.offset, st.max)
             };
             *self.pointer.touch_scroll_mut() = (offset < 0.0 || offset > max).then(|| {
-                TouchScroll::Held { id, origin: curve.inv_stretch(offset, max), horizontal, curve }
+                TouchScroll::Held { id, origin: stretcher.inv_stretch(offset, max), horizontal, curve }
             });
         } else {
             *self.pointer.touch_scroll_mut() = None;
@@ -302,12 +316,14 @@ impl RuntimeCore {
             self.pointer.touch_scroll()
             && (id != target_id || horizontal != target_h)
         {
-            let s0 = self.scroll.scrolls.get(&id).map_or(0.0, |st| {
+            let (off, max, s0) = self.scroll.scrolls.get(&id).map_or((0.0, 0.0, 0.0), |st| {
                 let (off, max) = if horizontal { (st.x.offset, st.x.max) } else { (st.offset, st.max) };
-                if off.is_finite() { off - clamp_0_max(off, max) } else { 0.0 }
+                (off, max, if off.is_finite() { off - clamp_0_max(off, max) } else { 0.0 })
             });
             if s0 != 0.0 && !self.reduced_motion && !self.settled && self.allows_rubber_band(id, horizontal) {
-                self.launch_host_rebound(id, horizontal, (-HOST_REBOUND_OMEGA * s0) as f32);
+                if !self.try_launch_host_physics_rebound(id, horizontal, off, 0.0, max) {
+                    self.launch_host_rebound(id, horizontal, (-HOST_REBOUND_OMEGA * s0) as f32);
+                }
             } else {
                 self.interrupt_scroll_coast(Some((id, horizontal)));
             }
@@ -400,9 +416,9 @@ impl RuntimeCore {
     }
 
     fn finish_host_finger_phase(&mut self, id: NodeId, horizontal: bool, lift_velocity: f32, cancelled: bool) {
-        let s0 = self.scroll.scrolls.get(&id).map_or(0.0, |st| {
+        let (off, max, s0) = self.scroll.scrolls.get(&id).map_or((0.0, 0.0, 0.0), |st| {
             let (off, max) = if horizontal { (st.x.offset, st.x.max) } else { (st.offset, st.max) };
-            if off.is_finite() { off - clamp_0_max(off, max) } else { 0.0 }
+            (off, max, if off.is_finite() { off - clamp_0_max(off, max) } else { 0.0 })
         });
         if s0 != 0.0 {
             if self.reduced_motion || self.settled || !self.allows_rubber_band(id, horizontal) {
@@ -410,8 +426,10 @@ impl RuntimeCore {
                 *self.scroll.trackpad_mut().host_mut() = HostOverscroll::Idle;
                 self.snap_at_rest(id, horizontal);
             } else {
-                let v0 = (IMPACT_SCALE * f64::from(lift_velocity) - HOST_REBOUND_OMEGA * s0) as f32;
-                self.launch_host_rebound(id, horizontal, v0);
+                if !self.try_launch_host_physics_rebound(id, horizontal, off, lift_velocity, max) {
+                    let v0 = (IMPACT_SCALE * f64::from(lift_velocity) - HOST_REBOUND_OMEGA * s0) as f32;
+                    self.launch_host_rebound(id, horizontal, v0);
+                }
                 *self.scroll.trackpad_mut().host_mut() = if cancelled {
                     HostOverscroll::Idle
                 } else {
@@ -645,6 +663,7 @@ impl RuntimeCore {
             let edge = clamp_0_max(before, max);
             return (edge, false, false, edge);
         }
+        let stretcher = self.stretcher_for(id, horizontal, StretchCurve::HostTrackpad);
         if !momentum {
             let mut edge_excess = advance_pan_state(
                 self.scroll.trackpad_mut().host_mut(),
@@ -653,7 +672,7 @@ impl RuntimeCore {
                 offset_delta as f32,
                 input_now,
             );
-            let (next, raw) = apply_pan_delta(before, max, offset_delta, allow_rubber, &mut edge_excess);
+            let (next, raw) = apply_pan_delta(before, max, offset_delta, allow_rubber, &mut edge_excess, &stretcher);
             if let HostOverscroll::Panning { edge_excess: slot, .. } = self.scroll.trackpad_mut().host_mut() {
                 *slot = edge_excess;
             }
@@ -689,11 +708,13 @@ impl RuntimeCore {
         let excess = candidate - edge;
         if excess * edge_excess < 0.0 { edge_excess = 0.0; }
         edge_excess += excess;
-        if edge_excess.abs() >= DEAD_ZONE {
+        if edge_excess.abs() >= stretcher.host_dead_zone(DEAD_ZONE) {
             let v_impact = momentum_impact_velocity(offset_delta, dt, lift_velocity);
             if v_impact != 0.0 {
                 *self.scroll.trackpad_mut().host_mut() = HostOverscroll::MomentumAnimated { id, horizontal };
-                self.launch_host_rebound(id, horizontal, (IMPACT_SCALE * f64::from(v_impact)) as f32);
+                if !self.try_launch_host_physics_rebound(id, horizontal, edge, v_impact, max) {
+                    self.launch_host_rebound(id, horizontal, (IMPACT_SCALE * f64::from(v_impact)) as f32);
+                }
                 return (edge, true, false, edge);
             }
         }

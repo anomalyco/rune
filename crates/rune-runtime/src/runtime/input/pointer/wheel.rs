@@ -619,7 +619,8 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn set_trackpad_momentum(&mut self, on: bool) {
         let was = self.scroll.trackpad_momentum();
         self.scroll.set_trackpad_momentum(on);
-        if !on && was {
+        self.scroll.physics.set_trackpad_disabled(!on);
+        if !on && (was || self.scroll.trackpad_state().is_active()) {
             self.cancel_trackpad_pan_clamped();
         }
     }

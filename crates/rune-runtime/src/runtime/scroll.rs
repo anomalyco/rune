@@ -11,6 +11,7 @@ use super::*;
 #[doc(hidden)] pub mod mode;
 #[doc(hidden)] pub mod nudge;
 #[doc(hidden)] pub mod offset;
+#[doc(hidden)] pub mod physics;
 #[doc(hidden)] pub mod requests;
 #[doc(hidden)] pub mod reveal;
 #[doc(hidden)] pub mod snap;

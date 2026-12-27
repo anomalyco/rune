@@ -69,6 +69,7 @@ impl Clone for ElRare {
             stick_bottom_stop: self.stick_bottom_stop.clone(),
             maintain_visible: self.maintain_visible,
             scroll_snap: self.scroll_snap.clone(),
+            scroll_physics: self.scroll_physics.clone(),
             on_path: self.on_path.clone(),
             sticky: self.sticky.clone(),
             scroll_edges: self.scroll_edges,

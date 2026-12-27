@@ -65,7 +65,7 @@ fn same_node_rare(
         tabular_layout, live_text_seen, live_placeholder, looping, loop_times, frame_motion,
         opacity_motion, lead, transition_motion, transition_opacity_motion, enter_in_instant, opacity_in_unprompted, mount_whole, modal_exempt,
         matched, matched_motion, above, above_boundary, portal, span_y_of, resolved_anchor,
-        scroll_edges, wheel_scrolls, stick_bottom_stop, maintain_visible, scroll_snap, sticky, growth, glide,
+        scroll_edges, wheel_scrolls, stick_bottom_stop, maintain_visible, scroll_snap, scroll_physics, sticky, growth, glide,
         pixel_aspect, aspect_fit, material, native_view, help_icons, help_cut_target,
         help_cut_rest, help_delay, help_anchor, large_content, data, window_drag, ime_purpose,
         motion_overflow: _, hover_within_overflow: _, lang_overflow: _, scroll_chrome,
@@ -111,6 +111,7 @@ fn same_node_rare(
         && a.stick_bottom_stop == *stick_bottom_stop
         && a.maintain_visible == *maintain_visible
         && opt_box_eq(&a.scroll_snap, scroll_snap)
+        && a.scroll_physics == *scroll_physics
         && opt_box_eq(&a.sticky, sticky)
         && opt_box_eq(&a.growth, growth)
         && a.glide == *glide
