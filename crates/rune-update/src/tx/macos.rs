@@ -114,7 +114,7 @@ pub fn ls_register_url(dest: &Path) -> i32 {
         return -50;
     };
     autoreleasepool(|| {
-        let url = NSURL::file_url_with_path_is_directory(&NSString::from_str(path_str), true);
+        let Some(url) = NSURL::file_url_with_path_is_directory(&NSString::from_str(path_str), true) else { return -50 };
         // SAFETY: `NSURL` is toll-free bridged to `CFURLRef`; `in_update = 1` forces Launch
         // Services to re-index the swapped bundle immediately.
         unsafe { LSRegisterURL(url.as_ptr().cast_const().cast::<c_void>(), 1) }

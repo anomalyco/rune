@@ -399,10 +399,15 @@ use std::path::Path;
                         )));
                         return;
                     }
-                    let target_url = NSURL::file_url_with_path_is_directory(
+                    let Some(target_url) = NSURL::file_url_with_path_is_directory(
                         &NSString::from_str(&prev_path),
                         true,
-                    );
+                    ) else {
+                        reply.send(Err(UrlSchemeError::Failed(
+                            "previous handler path is not a valid file URL".into(),
+                        )));
+                        return;
+                    };
                     let ns_scheme = NSString::from_str(&scheme);
                     let answer = reply.clone();
                     let done = RcBlock::new(move |error: *mut NSError| {

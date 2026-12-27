@@ -492,7 +492,8 @@ fn av_foundation_cross_feature_bridges() {
     autoreleasepool(|| {
         let url = NSURL::file_url_with_path(&NSString::from_str(
             "/nonexistent/rune-objc-av-media-test.mp4",
-        ));
+        ))
+        .expect("NSURL::file_url_with_path");
         let restrict = NSNumber::new_usize(AVAssetReferenceRestrictions::ForbidAll.bits());
         // SAFETY: `AVURLAssetReferenceRestrictionsKey` is a static `NSString *`; `restrict` is an `NSNumber`.
         let opts = unsafe {

@@ -40,7 +40,7 @@ impl DocumentTarget for NSWindow {
     }
     let raw = path.to_string_lossy();
     let ns_path = NSString::from_str(&raw);
-    Some(NSURL::file_url_with_path_is_directory(&ns_path, represented_path_is_dir(path)))
+    NSURL::file_url_with_path_is_directory(&ns_path, represented_path_is_dir(path))
 }
 
 #[doc(hidden)] pub fn apply_represented_file_to(

@@ -357,7 +357,8 @@ fn open_documents_extracts_file_paths_and_skips_non_file_urls() {
         assert_eq!(super::mac::files_of(single_event.as_ref().unwrap()), [PathBuf::from("/tmp/solo.torrent")]);
 
         // Coercion from typeBookmarkData ('bmrk'), which Finder/NSWorkspace send in real 'odoc' events.
-        let root_url = NSURL::file_url_with_path(&NSString::from_str("/"));
+        let root_url =
+            NSURL::file_url_with_path(&NSString::from_str("/")).expect("file URL for /");
         let bmrk_data: *mut NSData = msg_send![root_url.as_objc_ptr(),
             bookmarkDataWithOptions: 0usize,
             includingResourceValuesForKeys: std::ptr::null_mut::<AnyObject>(),

@@ -388,8 +388,9 @@ fn open_bundle_once(
     let reply = Arc::new(Mutex::new(Some(tx)));
     let wake_rl = Arc::new(WakeRunLoop::current());
 
-    autoreleasepool(|| {
-        let url = NSURL::file_url_with_path_is_directory(&NSString::from_str(path_str), true);
+    autoreleasepool(|| -> Result<(), OpenError> {
+        let url = NSURL::file_url_with_path_is_directory(&NSString::from_str(path_str), true)
+            .ok_or_else(|| OpenError::Failed("bundle path is not a valid file URL".to_owned()))?;
         let workspace = NSWorkspace::shared_workspace();
         let config = NSWorkspaceOpenConfiguration::configuration();
         config.set_creates_new_application_instance(create_new);
@@ -459,7 +460,8 @@ fn open_bundle_once(
         unsafe {
             workspace.open_application_at_url(&url, &config, Some(&*done));
         }
-    });
+        Ok(())
+    })?;
 
     let start = now();
     loop {

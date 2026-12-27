@@ -339,7 +339,7 @@ fn escape(window: Retained<NSWindow>, pressed: bool, repeat: bool) -> bool {
             .files
             .iter()
             .filter_map(|f| f.to_str())
-            .map(|file| NSURL::file_url_with_path(&NSString::from_str(file)))
+            .filter_map(|file| NSURL::file_url_with_path(&NSString::from_str(file)))
             .collect();
         let cap = usize::from(ns_text.is_some()) + usize::from(ns_url.is_some()) + ns_files.len();
         let items = NSMutableArray::with_capacity(cap);

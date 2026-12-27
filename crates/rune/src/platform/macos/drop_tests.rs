@@ -499,7 +499,7 @@ fn ephemeral_file_snapshot_survives_immediate_source_deletion_and_strips_leading
     assert!(is_ephemeral_drop_path(&ephemeral));
 
     let url = NSURL::file_url_with_path(&NSString::from_str(&ephemeral.to_string_lossy()))
-        .absolute_string()
+        .and_then(|u| u.absolute_string())
         .expect("file URL string")
         .to_string_utf8();
     let Some(pb) = board(&[&[(FILE_URL, url.as_bytes())]]) else {

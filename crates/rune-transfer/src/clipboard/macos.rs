@@ -93,7 +93,8 @@ fn array_nsstrings(arr: &NSArray) -> Vec<NSString> {
 
 fn file_url_string(path: &Path) -> Option<NSString> {
     path.to_str()
-        .and_then(|p| NSURL::file_url_with_path(&NSString::from_str(p)).absolute_string())
+        .and_then(|p| NSURL::file_url_with_path(&NSString::from_str(p)))
+        .and_then(|url| url.absolute_string())
 }
 
 /// Validates a non-file URL through [`uri_list::sanitize_url`] and Foundation's

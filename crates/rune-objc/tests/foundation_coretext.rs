@@ -79,7 +79,7 @@ fn foundation_abi_and_core_objects() {
         NSProcessInfoThermalState, NSRectEdge, NSSet, NSString, NSThread, NSURL, NSURLComponents,
         NSUTF8StringEncoding, NSUserDefaults, NSValue,
     };
-    use rune_objc::{CGFloat, NSInteger, NSRange, RcBlock, autoreleasepool, class};
+    use rune_objc::{CGFloat, NSInteger, NSRange, RcBlock, Retained, autoreleasepool, class};
 
     assert_ref_type::<NSObject>();
     assert_ref_type::<NSNull>();
@@ -252,8 +252,22 @@ fn foundation_abi_and_core_objects() {
             Some("example.com")
         );
 
-        let file_url = NSURL::file_url_with_path_is_directory(&NSString::from_str("/tmp"), true);
+        let _: fn(&NSString) -> Option<Retained<NSURL>> = NSURL::file_url_with_path;
+        let _: fn(&NSString, bool) -> Option<Retained<NSURL>> =
+            NSURL::file_url_with_path_is_directory;
+
+        let empty = NSString::from_str("");
+        assert!(NSURL::file_url_with_path(&empty).is_none());
+        assert!(NSURL::file_url_with_path_is_directory(&empty, false).is_none());
+        assert!(NSURL::file_url_with_path_is_directory(&empty, true).is_none());
+
+        let file_url = NSURL::file_url_with_path(&NSString::from_str("/tmp"))
+            .expect("NSURL::file_url_with_path");
         assert!(file_url.is_file_url());
+
+        let dir_url = NSURL::file_url_with_path_is_directory(&NSString::from_str("/tmp"), true)
+            .expect("NSURL::file_url_with_path_is_directory");
+        assert!(dir_url.is_file_url());
 
         let center = NSNotificationCenter::new();
         let note_name = NSString::from_str("RuneObjcTestNote");

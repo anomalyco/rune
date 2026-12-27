@@ -61,10 +61,10 @@ fn objc_service_callback_copies_pasteboard_synchronously_and_clears_error() {
     let file_a = temp_dir.join("rune-service-alpha.txt");
     let file_b = temp_dir.join("rune-service-beta.txt");
     let url_a = NSURL::file_url_with_path(&NSString::from_str(&file_a.to_string_lossy()))
-        .absolute_string()
+        .and_then(|u| u.absolute_string())
         .expect("file url a");
     let url_b = NSURL::file_url_with_path(&NSString::from_str(&file_b.to_string_lossy()))
-        .absolute_string()
+        .and_then(|u| u.absolute_string())
         .expect("file url b");
     let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
 
@@ -199,7 +199,7 @@ fn finder_duplicate_file_url_in_public_url_is_not_duplicated() {
     let pb: &NSPasteboard = &pb_guard;
     let path = std::env::temp_dir().join("rune-service-finder.txt");
     let file_url = NSURL::file_url_with_path(&NSString::from_str(&path.to_string_lossy()))
-        .absolute_string()
+        .and_then(|u| u.absolute_string())
         .expect("file url");
     // SAFETY: `NSPasteboardType*` constants are immutable AppKit statics.
     let (t_file, t_url) = unsafe { (pb_type(NSPasteboardTypeFileURL), pb_type(NSPasteboardTypeURL)) };

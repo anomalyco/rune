@@ -152,7 +152,10 @@ pub(super) fn make_recorder(path: &Path, opts: &Options) -> Result<Retained<AVAu
         return Err(RecorderError::Unsupported("the system recorder (AVAudioRecorder) is unavailable".into()));
     }
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let url = NSURL::file_url_with_path(&NSString::from_str(&path.to_string_lossy()));
+    let url = NSURL::file_url_with_path(&NSString::from_str(&path.to_string_lossy()))
+        .ok_or_else(|| {
+            RecorderError::Io(format!("couldn't record to {}: invalid file path", path.display()))
+        })?;
     // SAFETY: `AVSampleRateKey` and `AVNumberOfChannelsKey` are immutable static `NSString *` constants exported by AVFoundation.
     let mut entries: Vec<(*const AnyObject, Retained<NSNumber>)> = unsafe {
         vec![

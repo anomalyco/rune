@@ -57,8 +57,11 @@ fn trash_one(path: &Path) -> Result<(), String> {
         let path_str = resolved
             .to_str()
             .ok_or_else(|| "path is not valid UTF-8".to_owned())?;
-        let url =
-            NSURL::file_url_with_path_is_directory(&NSString::from_str(path_str), meta.is_dir());
+        let url = NSURL::file_url_with_path_is_directory(
+            &NSString::from_str(path_str),
+            meta.is_dir(),
+        )
+        .ok_or_else(|| "path is not a valid file URL".to_owned())?;
         let cls = class!(NSFileManager);
         // SAFETY: `defaultManager` is thread-safe when no delegate is attached.
         let fm: *mut AnyObject = unsafe { msg_send![cls, defaultManager] };
