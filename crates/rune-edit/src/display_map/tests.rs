@@ -954,3 +954,27 @@ fn a_warm_display_map_does_not_change_equality() {
     assert!(!warm.display_map_plain().is_identity(), "the pill's map is warm");
     assert_eq!(cold, warm, "the cached map is derived state, not part of the field's value");
 }
+
+#[test]
+fn sorted_concealed_and_preedit_fast_paths_match_unsorted() {
+    let text = "a**b**".repeat(32);
+    let sorted: Vec<Range<usize>> = (0..32)
+        .flat_map(|i| [i * 6 + 1..i * 6 + 3, i * 6 + 4..i * 6 + 6])
+        .collect();
+    let mut reversed = sorted.clone();
+    reversed.reverse();
+    assert_eq!(canonicalize_concealed(&text, sorted.iter().cloned()), sorted);
+    assert_eq!(canonicalize_concealed(&text, reversed.iter().cloned()), sorted);
+
+    // Already sorted by `(start, end)` but touching/overlapping still merges.
+    assert_eq!(canonicalize_concealed("abcdef", [0..2, 2..3, 2..5]), vec![0..5]);
+
+    // Preedit inserted in the middle of >20 already-sorted replacements matches unsorted build.
+    let pairs_sorted: Vec<(Range<usize>, usize)> = sorted.iter().cloned().map(|r| (r, 0)).collect();
+    let pairs_rev: Vec<(Range<usize>, usize)> = reversed.iter().cloned().map(|r| (r, 0)).collect();
+    let preedit = Some((60..60, 4));
+    assert_eq!(
+        DisplayMap::from_replacements_with_preedit(text.len(), &pairs_sorted, preedit.clone()),
+        DisplayMap::from_replacements_with_preedit(text.len(), &pairs_rev, preedit),
+    );
+}

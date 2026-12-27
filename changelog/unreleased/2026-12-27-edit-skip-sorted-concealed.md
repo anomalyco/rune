@@ -1,0 +1,1 @@
+- **`rune-edit`: skip sorting already-ordered concealed and replacement ranges (#11697).** `canonicalize_concealed` returns early in one linear pass when ranges are already strictly disjoint and skips sorting when already ordered; `DisplayMap::build` also skips sorting ordered replacements and inserts an active IME preedit span at its sorted position.

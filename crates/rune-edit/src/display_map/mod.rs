@@ -231,19 +231,25 @@ impl DisplayMap {
             }
             sorted.push((s..e, *dlen, false));
         }
+        fn sort_key((r, d, p): &(Range<usize>, usize, bool)) -> (usize, usize, bool, bool) {
+            (r.start, r.end, *p, *d > 0)
+        }
+        if !sorted.is_sorted_by_key(sort_key) {
+            rune_core::sort::small_sort_unstable_by(&mut sorted, |a, b| sort_key(a) < sort_key(b));
+        }
         if let Some((r, dlen)) = preedit {
             let s = r.start.min(model_len);
             let e = r.end.min(model_len);
             if s < e || dlen > 0 {
-                sorted.push((s..e, dlen, true));
+                let entry = (s..e, dlen, true);
+                let entry_key = sort_key(&entry);
+                let pos = sorted.partition_point(|item| sort_key(item) < entry_key);
+                sorted.insert(pos, entry);
             }
         }
         if sorted.is_empty() {
             return Self::identity(model_len);
         }
-        rune_core::sort::small_sort_unstable_by(&mut sorted, |(ra, da, pa), (rb, db, pb)| {
-            (ra.start, ra.end, *pa, *da > 0) < (rb.start, rb.end, *pb, *db > 0)
-        });
         let mut spans: Vec<DisplaySpan> = Vec::with_capacity(sorted.len());
         let mut preedit_span = None;
         let mut model_pos = 0usize;
@@ -351,10 +357,12 @@ pub(crate) fn canonicalize_concealed(
             (s < e).then_some(s..e)
         })
         .collect();
-    if out.len() <= 1 {
+    if out.len() <= 1 || out.windows(2).all(|w| w[0].end < w[1].start) {
         return out;
     }
-    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| (a.start, a.end) < (b.start, b.end));
+    if !out.is_sorted_by_key(|r| (r.start, r.end)) {
+        rune_core::sort::small_sort_unstable_by(&mut out, |a, b| (a.start, a.end) < (b.start, b.end));
+    }
     let mut merged: Vec<Range<usize>> = Vec::with_capacity(out.len());
     for r in out {
         if let Some(last) = merged.last_mut()
