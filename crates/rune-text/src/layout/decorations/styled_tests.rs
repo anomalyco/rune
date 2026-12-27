@@ -154,9 +154,9 @@ fn styled_decorations_order_overline_above_strike_above_underline_and_wrap() {
         [0.0, 0.0],
         &mut out,
     );
-    assert_eq!(out.len(), 3);
+    assert!(out.len() >= 3, "expected overline, strike, and >=1 underline segment, got {}", out.len());
     assert!(out[0].rect[1] < out[1].rect[1], "overline above strike");
-    assert!(out[1].rect[1] < out[2].rect[1], "strike above underline");
+    assert!(out[2..].iter().all(|d| d.color == BLUE && out[1].rect[1] < d.rect[1]), "strike above underline");
 
     let mut wrapped = Vec::new();
     ts.styled_decorations(&layout, &[], &[TextDecoration::underline(0..src.len()).wavy()], Color::WHITE, 1.0, [0.0, 0.0], &mut wrapped);

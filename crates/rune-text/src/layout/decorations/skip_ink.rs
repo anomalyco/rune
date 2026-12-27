@@ -567,7 +567,7 @@ fn collect_gaps(
             continue;
         }
 
-        let sf = run.face();
+        let Some(sf) = run.try_face() else { continue };
         let font_id = sf.blob.id();
         let font_index = sf.index;
         let data = sf.blob.data();

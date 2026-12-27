@@ -726,8 +726,12 @@ fn double_underline_and_double_strike_emit_crisp_parallel_pairs_across_scales() 
     let mut wrap_ds = Vec::new();
     ts.double_underline_decorations(&wrap_layout, &[], &[(0, wrap_src.len() as u32, Some(UNDER_C))], Color::BLACK, 2.0, origin, &mut wrap_du);
     ts.double_strike_decorations(&wrap_layout, &[], &[(0, wrap_src.len() as u32, Some(STRIKE_C))], Color::BLACK, 2.0, origin, &mut wrap_ds);
-    assert!(wrap_du.len() >= 4 && wrap_du.len().is_multiple_of(2), "expected >=2 wrapped pairs, got {}", wrap_du.len());
-    assert_eq!(wrap_du.len(), wrap_ds.len());
+    let mut du_rows: Vec<u32> = wrap_du.iter().map(|d| d.rect[1].to_bits()).collect();
+    du_rows.sort_unstable();
+    du_rows.dedup();
+    assert!(du_rows.len() >= 4 && du_rows.len().is_multiple_of(2), "expected >=2 wrapped row pairs, got {}", du_rows.len());
+    assert_eq!(du_rows.len(), wrap_ds.len(), "each wrapped line emits 2 double-underline rows matching double-strike");
+    assert!(wrap_du.len() >= wrap_ds.len(), "skip-ink may split double-underline rows around descenders");
 
     let mixed = "BIG small";
     let m_spans = vec![Span::new(0, 3).size(32.0)];
