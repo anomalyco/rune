@@ -503,6 +503,7 @@ impl StageAccumulator {
     read: rune_gpu::Buffer,
     period_ns: f32,
     inside_encoders: bool,
+    deferred_resolve: bool,
 }
 
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")))]
@@ -528,7 +529,8 @@ impl GpuTimer {
         });
         let read = create_timestamp_read_buffer(&gpu.device);
         let period_ns = gpu.queue.get_timestamp_period();
-        Some(Self { queries, resolve, read, period_ns, inside_encoders })
+        let deferred_resolve = gpu.backend == rune_gpu::Backend::Metal;
+        Some(Self { queries, resolve, read, period_ns, inside_encoders, deferred_resolve })
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -562,10 +564,36 @@ impl GpuTimer {
         encoder.write_timestamp(&self.queries, 1);
     }
 
+    /// Returns `true` when query resolution must run on a follow-up command buffer after the
+    /// render submission completes (Apple Silicon Metal).
+    #[doc(hidden)] pub fn needs_deferred_resolve(&self) -> bool {
+        self.deferred_resolve
+    }
+
     /// Resolves query slots `0..2` and copies the 16-byte result into the mappable staging buffer.
     #[doc(hidden)] pub fn resolve_into(&self, encoder: &mut rune_gpu::CommandEncoder) {
         encoder.resolve_query_set(&self.queries, 0..2, &self.resolve, 0);
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 0, 16);
+    }
+
+    /// Waits for the render submission and submits a deferred resolve pass on Metal, then reads
+    /// back the elapsed GPU time in milliseconds.
+    #[doc(hidden)] pub fn resolve_and_read_ms(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+    ) -> Option<f64> {
+        if self.deferred_resolve {
+            if rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).is_err() {
+                return None;
+            }
+            let mut encoder = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
+                label: Some("rune-headless-pass-timestamps-resolve"),
+            });
+            self.resolve_into(&mut encoder);
+            queue.submit([encoder.finish()]);
+        }
+        self.read_ms(device)
     }
 
     /// Blocks until the submitted frame finishes and returns the elapsed GPU time in milliseconds,

@@ -396,6 +396,7 @@ impl Dx12Adapter {
         let mut features = types::Features::DUAL_SOURCE_BLENDING
             | types::Features::TEXTURE_COMPRESSION_BC
             | types::Features::TIMESTAMP_QUERY
+            | types::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
             | types::Features::IMMEDIATES;
         if !self.is_software
             && supports_d3d12_pipeline_library_driver(
@@ -519,6 +520,7 @@ impl Dx12Adapter {
         let mut features = types::Features::DUAL_SOURCE_BLENDING
             | types::Features::TEXTURE_COMPRESSION_BC
             | types::Features::TIMESTAMP_QUERY
+            | types::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
             | types::Features::IMMEDIATES
             | desc.required_features;
         if supports_pipeline_library {

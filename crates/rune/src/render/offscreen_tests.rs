@@ -273,3 +273,47 @@ fn from_texture_without_copy_src_rejects_frame_capture_without_wgpu_error() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state, Some(true));
 }
+
+#[test]
+fn decode_offscreen_timestamp_ms_validates_ticks() {
+    assert_eq!(decode_offscreen_timestamp_ms(1_000, 1_501_000, 1.0), Some(1.5));
+    assert_eq!(decode_offscreen_timestamp_ms(42, 42, 1.0), Some(0.0));
+    assert_eq!(decode_offscreen_timestamp_ms(0, 0, 1.0), None);
+    assert_eq!(decode_offscreen_timestamp_ms(100, 99, 1.0), None);
+    assert_eq!(decode_offscreen_timestamp_ms(u64::MAX, u64::MAX, 1.0), None);
+    assert_eq!(decode_offscreen_timestamp_ms(10, u64::MAX, 1.0), None);
+    assert_eq!(decode_offscreen_timestamp_ms(10, 20, 0.0), None);
+    assert_eq!(decode_offscreen_timestamp_ms(10, 20, f32::NAN), None);
+}
+
+#[test]
+fn render_instances_to_offscreen_timed_reads_back_and_reports_timing() {
+    let Some(gpu) = Gpu::test_headless() else {
+        return;
+    };
+    let target = Offscreen::new(&gpu.device, 8, 6);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _| el(),
+        (8.0, 6.0),
+        Env::new(true, 1.0),
+    );
+    let mut timer = OffscreenTimer::new(&gpu.device, &gpu.queue);
+    let frame = renderer.render_instances_to_offscreen_timed(
+        &gpu.device,
+        &gpu.queue,
+        &target,
+        &mut rt.core_mut().text.atlas,
+        &[],
+        [1.0, 0.0, 0.0, 1.0],
+        timer.as_mut(),
+    );
+    assert_eq!(frame.report.width, 8);
+    assert_eq!(frame.report.height, 6);
+    assert!(frame.report.cpu_record_ms.is_finite() && frame.report.cpu_record_ms >= 0.0);
+    if let Some(gpu_ms) = frame.report.gpu_ms {
+        assert!(gpu_ms.is_finite() && gpu_ms >= 0.0);
+    }
+    assert_eq!(frame.pixels.len(), 8 * 6 * 4);
+}
