@@ -45,7 +45,7 @@ mod native {
         install_wgsl_hooks,
     };
     #[cfg(target_os = "windows")]
-    use rune_wgsl::{HlslOptions, compile_to_hlsl};
+    use rune_wgsl::{HlslOptions, WgslCapabilities, hlsl, parse_and_validate_with_caps};
     #[cfg(target_vendor = "apple")]
     use rune_wgsl::{
         MslBindTarget, MslOptions, ValidatedModule, WgslCapabilities, WgslStage, msl,
@@ -141,10 +141,24 @@ mod native {
 
     #[cfg(target_os = "windows")]
     fn emit_hlsl(req: &HlslEmitRequest<'_>) -> Result<HlslEmitResponse, String> {
+        let module = parse_and_validate_with_caps(req.source, WgslCapabilities::all())
+            .map_err(|e| e.to_string())?;
+        let vertex_outputs = match req.paired_vertex {
+            Some((vs_src, vs_ep)) if vs_src == req.source => {
+                hlsl::vertex_output_signature(&module, vs_ep)
+            }
+            Some((vs_src, vs_ep)) => {
+                let vs_mod = parse_and_validate_with_caps(vs_src, WgslCapabilities::all())
+                    .map_err(|e| e.to_string())?;
+                hlsl::vertex_output_signature(&vs_mod, vs_ep)
+            }
+            None => None,
+        };
         let mut opts = HlslOptions {
             entry_point: req.entry_point.map(str::to_owned),
             immediates_register: req.immediates_register,
             special_constants_register: req.special_constants_register,
+            vertex_outputs,
             ..Default::default()
         };
         for &(k, v) in req.constants {
@@ -156,7 +170,7 @@ mod native {
         for &(g, sr) in req.sampler_index_buffers {
             opts.sampler_index_buffers.insert(g, sr);
         }
-        compile_to_hlsl(req.source, &opts)
+        hlsl::emit_hlsl(&module, &opts)
             .map(|out| HlslEmitResponse { source: out.source })
             .map_err(|e| e.to_string())
     }

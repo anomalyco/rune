@@ -85,6 +85,7 @@ pub struct Dx12WgslCompilerHooks {
         stage: ShaderStageKind,
         bindings: &RootSignatureBindings,
         constants: &[(&str, f64)],
+        paired_vertex: Option<(&str, &str)>,
     ) -> Result<Vec<u8>, String>,
 }
 
@@ -125,6 +126,7 @@ fn compile_dx12_via_hooks(
     stage: ShaderStageKind,
     bindings: &RootSignatureBindings,
     constants: &[(&str, f64)],
+    paired_vertex: Option<(&str, &str)>,
 ) -> Result<Vec<u8>, String> {
     let table = crate::wgsl_hooks::get()
         .ok_or_else(|| ShaderError::NoWgslCompiler.to_string())?;
@@ -136,6 +138,7 @@ fn compile_dx12_via_hooks(
         immediates_register: bindings.immediates.map(|(sp, reg, _)| (sp, reg)),
         special_constants_register: bindings.special_constants,
         constants,
+        paired_vertex,
     };
     let hlsl = (table.emit_hlsl)(&req)?;
     let profile = match stage {
@@ -247,7 +250,7 @@ impl Dx12ShaderModule {
         constants: &[(&str, f64)],
     ) -> Result<std::borrow::Cow<'a, [u8]>, ShaderError> {
         let precompiled = self.try_resolve_precompiled(entry_point, bindings, constants);
-        self.resolve_bytecode_with_precompiled(entry_point, stage, bindings, constants, precompiled)
+        self.resolve_bytecode_with_precompiled(entry_point, stage, bindings, constants, precompiled, None)
     }
 
     /// Like [`Self::resolve_bytecode`], reusing caller-validated `precompiled` bytes when
@@ -259,6 +262,7 @@ impl Dx12ShaderModule {
         bindings: &RootSignatureBindings,
         constants: &[(&str, f64)],
         precompiled: Option<&'a [u8]>,
+        paired_vertex: Option<(&str, &str)>,
     ) -> Result<std::borrow::Cow<'a, [u8]>, ShaderError> {
         match &self.binary {
             Dx12ShaderBinary::Dxbc(bytes) | Dx12ShaderBinary::Dxil(bytes) => {
@@ -269,7 +273,7 @@ impl Dx12ShaderModule {
                     return Ok(std::borrow::Cow::Borrowed(bytes));
                 }
                 let hook = wgsl_compiler().ok_or(ShaderError::NoWgslCompiler)?;
-                let compiled = (hook.compile)(src, entry_point, stage, bindings, constants)
+                let compiled = (hook.compile)(src, entry_point, stage, bindings, constants, paired_vertex)
                     .map_err(ShaderError::CompileFailed)?;
                 validate_dxbc_container(&compiled)?;
                 Ok(std::borrow::Cow::Owned(compiled))
@@ -288,6 +292,13 @@ pub(crate) enum Dx12ShaderRef<'a> {
 }
 
 impl<'a> Dx12ShaderRef<'a> {
+    pub(crate) fn wgsl_source(self) -> Option<&'a str> {
+        match self {
+            Self::Module(Dx12ShaderModule { binary: Dx12ShaderBinary::Wgsl(src), .. }) => Some(src.as_str()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn try_resolve_precompiled(
         self,
         entry_point: &str,
@@ -320,6 +331,7 @@ impl<'a> Dx12ShaderRef<'a> {
         bindings: &RootSignatureBindings,
         constants: &[(&str, f64)],
         precompiled: Option<&'a [u8]>,
+        paired_vertex: Option<(&str, &str)>,
     ) -> Result<std::borrow::Cow<'a, [u8]>, ShaderError> {
         match self {
             Self::Module(module) => module.resolve_bytecode_with_precompiled(
@@ -328,6 +340,7 @@ impl<'a> Dx12ShaderRef<'a> {
                 bindings,
                 constants,
                 precompiled,
+                paired_vertex,
             ),
             Self::StaticDxbc(bytes) => Ok(std::borrow::Cow::Borrowed(bytes)),
         }
@@ -720,7 +733,7 @@ mod tests {
         assert_eq!(dxbc_mod.try_resolve_precompiled("fs", &bindings, &[]), Some(windfoil.as_slice()));
         let wgsl_mod = Dx12ShaderModule::from_wgsl(None, "");
         assert!(matches!(
-            wgsl_mod.resolve_bytecode_with_precompiled("fs", ShaderStageKind::Fragment, &bindings, &[], Some(&windfoil)),
+            wgsl_mod.resolve_bytecode_with_precompiled("fs", ShaderStageKind::Fragment, &bindings, &[], Some(&windfoil), None),
             Ok(std::borrow::Cow::Borrowed(b)) if b == windfoil.as_slice(),
         ));
     }
@@ -762,7 +775,7 @@ mod tests {
             Ok(std::borrow::Cow::Borrowed(b)) if b.as_ptr() == VALID.as_ptr() && b.len() == VALID.len()
         ));
         assert!(matches!(
-            static_ref.resolve_bytecode_with_precompiled("vs", ShaderStageKind::Vertex, &bindings, &[], None),
+            static_ref.resolve_bytecode_with_precompiled("vs", ShaderStageKind::Vertex, &bindings, &[], None, None),
             Ok(std::borrow::Cow::Borrowed(b)) if b.as_ptr() == VALID.as_ptr() && b.len() == VALID.len()
         ));
 
