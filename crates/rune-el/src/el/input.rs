@@ -270,11 +270,6 @@ impl El {
         /// Select all text on keyboard focus (`Tab`), `autofocus`, or programmatic focus; off by default.
         /// Pointer clicks still place the caret where clicked.
         [input(i)] select_all_on_focus(on: bool) => i.select_all_on_focus = on;
-        /// Whether pressing inside an existing non-empty selection and dragging past the drag
-        /// threshold starts a text drag to move or copy text within this field, into another
-        /// editable text field, or out to another application. On by default (`true`); secure
-        /// fields never drag selected text, and read-only fields only copy/drag out.
-        [input(i)] drag_selection(on: bool) => i.drag_selection = on;
         /// Whether dropping plain text from another editable field or external application inserts
         /// it at the drop caret in this field. On by default (`true`) for editable fields; read-only
         /// and disabled fields never accept text drops. An explicit [`El::on_drop_text`] handler

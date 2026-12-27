@@ -923,3 +923,61 @@ fn bounded_copy_extraction_caps_single_piece_and_stops_when_full() {
     assert_eq!((utf8_stop.0.as_str(), utf8_stop.1, seen), ("ab", true, 1));
     assert_eq!(u_rt.core().join_mounted_ranges(&[(u1, 2, 6)], 1, |_, _, _| {}), (String::new(), true));
 }
+
+#[test]
+fn selectable_text_drag_selection_false_opts_out_per_element() {
+    // Default `true` on a plain text element must not allocate `TextCold`.
+    let plain = text("hello").selectable(true).drag_selection(true);
+    assert!(plain.text.as_deref().unwrap().cold.get().is_none());
+
+    let mut rt = Runtime::new(
+        false,
+        |allow: &bool, _: &mut Cx<bool>| {
+            col()
+                .size(260.0, 100.0)
+                .padding(16.0)
+                .gap(6.0)
+                .child(
+                    text("no drag here")
+                        .key("page")
+                        .font(style())
+                        .selectable(true)
+                        .drag_selection(*allow)
+                        .size(220.0, 22.0),
+                )
+                .child(
+                    text("drag me")
+                        .key("other")
+                        .font(style())
+                        .selectable(true)
+                        .size(220.0, 22.0),
+                )
+        },
+        (260.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.window_focus(true);
+    rt.set_os_drag(true);
+    rt.frame(0.0);
+
+    let page_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("page")).unwrap();
+    let other_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("other")).unwrap();
+    assert!(!rt.core().can_drag_selection_out(page_i));
+    assert!(rt.core().can_drag_selection_out(other_i));
+
+    rt.update(|_, tx| tx.select_text("page", 0..7));
+    rt.frame(1.0);
+    let pt = text_point_at(&rt, "page", 3, 0.5);
+    rt.pointer_move(pt.0, pt.1);
+    assert_eq!(rt.cursor(), Cursor::Text);
+    rt.pointer_down(pt.0, pt.1);
+    assert!(!rt.core().edit.text_drag.is_engaged());
+    rt.pointer_move(-15.0, pt.1);
+    assert!(rt.take_drag_out().is_none());
+    rt.pointer_up(-15.0, pt.1);
+
+    rt.update(|allow, _| *allow = true);
+    rt.frame(1.0);
+    let page_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("page")).unwrap();
+    assert!(rt.core().can_drag_selection_out(page_i));
+}

@@ -345,6 +345,29 @@ impl El {
         if let Some(t) = &mut self.text { t.cold.selection_style = Some(style); }
         self
     }
+    /// Whether pressing inside an existing non-empty selection and dragging past the drag
+    /// threshold starts a text drag to move or copy text within a text field, into another
+    /// editable text field, or out to another application. Works on both
+    /// [`text_input`](crate::text_input) fields and read-only [`El::selectable`] text (including
+    /// [`positioned_text`](crate::positioned_text)).
+    ///
+    /// On by default (`true`); pass `false` on a selectable text element so pressing inside its
+    /// selection starts a new selection (and keeps the I-beam cursor) without turning off
+    /// `App::text_drag_and_drop` for text fields in the same window. Secure text never drags, and
+    /// read-only text only copies/drags out.
+    #[inline]
+    pub fn drag_selection(mut self, on: bool) -> Self {
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            i.drag_selection = on;
+        } else if let Some(t) = &mut self.text {
+            if !on {
+                t.cold.no_drag_selection = true;
+            } else if let Some(cold) = t.cold.get_mut_if_some() {
+                cold.no_drag_selection = false;
+            }
+        }
+        self
+    }
     /// The selection highlight of [`El::selectable`] text or a text field, drawn alike for both.
     pub fn selection_color(mut self, color: Color) -> Self {
         if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {

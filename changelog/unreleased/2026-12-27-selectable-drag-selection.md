@@ -1,0 +1,1 @@
+- **`El::drag_selection(bool)` now applies to read-only `El::selectable` text** (including `positioned_text`), so a single text element can opt out of dragging its selection—keeping the I-beam cursor and starting a new selection on press—without disabling `text_drag_and_drop` for text fields in the same window (#11976).
