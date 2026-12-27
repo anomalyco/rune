@@ -313,7 +313,7 @@ impl XkbKeymap {
     }
 
     pub(crate) fn first_keysym_by_level(
-        &mut self,
+        &self,
         layout: xkb_layout_index_t,
         keycode: xkb_keycode_t,
     ) -> xkb_keysym_t {

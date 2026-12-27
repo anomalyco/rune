@@ -416,9 +416,11 @@ impl X11EventProcessor {
                         u32::from(ev.latched_group.max(0) as u16),
                         u32::from(ev.locked_group),
                     );
+                    let mods = st.modifiers();
+                    self.xkb.sync_active_layout();
                     if let Some(active) = self.active_window {
                         self.events_sink.push_window_event(
-                            WindowEvent::ModifiersChanged(Modifiers::from(st.modifiers())),
+                            WindowEvent::ModifiersChanged(Modifiers::from(mods)),
                             make_window_id(active),
                         );
                     }

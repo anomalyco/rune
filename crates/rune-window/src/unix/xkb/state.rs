@@ -206,7 +206,6 @@ impl XkbState {
     }
 
     /// Serializes the layout index matching `components`.
-    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     pub(crate) fn serialize_layout(&self, components: xkb_state_component) -> u32 {
         // SAFETY: `self.state` is a live `xkb_state`.
         unsafe { (xkbh().xkb_state_serialize_layout)(self.state.as_ptr(), components) }

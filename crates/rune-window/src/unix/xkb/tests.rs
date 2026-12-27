@@ -626,3 +626,113 @@ fn read_keysym_utf8_with_grows_on_too_small_caps_retries_and_rejects_out_of_boun
         None,
     );
 }
+
+#[test]
+fn active_key_label_tracks_keymap_groups_dead_keys_and_generation() {
+    use super::{
+        active_key_label, active_layout_generation, clear_active_layout, publish_keymap_layout,
+    };
+    use crate::keyboard::KeyCode;
+
+    const US_FR_KEYMAP: &str = r#"xkb_keymap {
+        xkb_keycodes "us_fr" {
+            minimum = 8; maximum = 255;
+            <ESC> = 9;
+            <AE01> = 10;
+            <AE02> = 11;
+            <AD01> = 24;
+            <AD11> = 34;
+            <LCTL> = 37;
+            <AC01> = 38;
+            <LFSH> = 50;
+            <SPCE> = 65;
+        };
+        xkb_types "us_fr" {
+            type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+            type "TWO_LEVEL" {
+                modifiers = Shift;
+                map[Shift] = Level2;
+                level_name[Level1] = "Base";
+                level_name[Level2] = "Shift";
+            };
+        };
+        xkb_compat "us_fr" {};
+        xkb_symbols "us_fr" {
+            name[group1] = "US";
+            name[group2] = "FR";
+            key <ESC>  { type = "ONE_LEVEL", [ Escape ] };
+            key <LCTL> { type = "ONE_LEVEL", [ Control_L ] };
+            key <LFSH> { type = "ONE_LEVEL", [ Shift_L ] };
+            key <SPCE> { type = "ONE_LEVEL", [ space ] };
+            key <AE01> { type = "TWO_LEVEL", [ 1, exclam ], [ ampersand, 1 ] };
+            key <AE02> { type = "TWO_LEVEL", [ 2, at ], [ eacute, 2 ] };
+            key <AD01> { type = "TWO_LEVEL", [ q, Q ], [ a, A ] };
+            key <AD11> { type = "TWO_LEVEL", [ bracketleft, braceleft ], [ dead_circumflex, dead_diaeresis ] };
+            key <AC01> { type = "TWO_LEVEL", [ a, A ], [ q, Q ] };
+            modifier_map Control { <LCTL> };
+            modifier_map Shift { <LFSH> };
+        };
+    };"#;
+
+    struct ClearGuard;
+    impl Drop for ClearGuard {
+        fn drop(&mut self) {
+            clear_active_layout();
+        }
+    }
+
+    if XkbContext::new().is_none() {
+        assert!(std::env::var_os("CI").is_none(), "libxkbcommon.so must be loadable on Linux CI");
+        return;
+    }
+
+    clear_active_layout();
+    let _clear = ClearGuard;
+    let gen0 = active_layout_generation();
+    assert_eq!(active_key_label(KeyCode::Digit1), None);
+
+    let mut ctx = KeyboardContext::from_in_memory(US_FR_KEYMAP, ABNT2_COMPOSE, "en_US.UTF-8")
+        .expect("compile US/FR keymap");
+    assert!(ctx.sync_active_layout());
+    let gen1 = active_layout_generation();
+    assert_eq!(gen1, gen0 + 1);
+    assert_eq!(active_key_label(KeyCode::Digit1).as_deref(), Some("1"));
+    assert_eq!(active_key_label(KeyCode::KeyQ).as_deref(), Some("q"));
+    assert_eq!(active_key_label(KeyCode::BracketLeft).as_deref(), Some("["));
+    // Non-printable and whitespace keys are excluded so callers keep named labels.
+    assert_eq!(active_key_label(KeyCode::Escape), None);
+    assert_eq!(active_key_label(KeyCode::Space), None);
+    assert_eq!(active_key_label(KeyCode::ControlLeft), None);
+    // Unmapped keys return None so callers fall back to US labels.
+    assert_eq!(active_key_label(KeyCode::KeyK), None);
+
+    // Modifier-only updates keep the same effective layout and must not bump generation.
+    let shift_bit = 1u32 << ctx.state_mut().expect("xkb state").keymap().mod_get_index("Shift");
+    ctx.state_mut().expect("xkb state").update_mask(shift_bit, 0, 0, 0, 0, 0);
+    assert!(!ctx.sync_active_layout());
+    assert_eq!(active_layout_generation(), gen1);
+    assert_eq!(active_key_label(KeyCode::Digit1).as_deref(), Some("1"));
+
+    // Switching to group 1 (FR AZERTY) updates labels (including dead keys) and bumps generation.
+    ctx.state_mut().expect("xkb state").update_mask(shift_bit, 0, 0, 0, 0, 1);
+    assert!(ctx.sync_active_layout());
+    let gen2 = active_layout_generation();
+    assert_eq!(gen2, gen1 + 1);
+    assert_eq!(active_key_label(KeyCode::Digit1).as_deref(), Some("&"));
+    assert_eq!(active_key_label(KeyCode::Digit2).as_deref(), Some("é"));
+    assert_eq!(active_key_label(KeyCode::KeyQ).as_deref(), Some("a"));
+    assert_eq!(active_key_label(KeyCode::KeyA).as_deref(), Some("q"));
+    assert_eq!(active_key_label(KeyCode::BracketLeft).as_deref(), Some("^"));
+
+    // Republishing an identical label table under a new keymap id does not bump generation.
+    let st = ctx.state_mut().expect("xkb state");
+    assert!(!publish_keymap_layout(st.keymap(), st));
+    assert_eq!(active_layout_generation(), gen2);
+
+    // Clearing removes labels and bumps generation once.
+    clear_active_layout();
+    assert_eq!(active_layout_generation(), gen2 + 1);
+    assert_eq!(active_key_label(KeyCode::Digit1), None);
+    clear_active_layout();
+    assert_eq!(active_layout_generation(), gen2 + 1);
+}

@@ -269,9 +269,12 @@ impl Shortcut {
     /// Human-facing keycaps, ending in the key: a capital letter or symbol ("K", "/"), or a
     /// name ("Space", "F5"; glyphs such as ↩ ⇥ ⎋ ⌫ on macOS). macOS translates the physical key
     /// using the current keyboard layout on the UI thread, under the chord's ⌘ and ⌃ (some
-    /// layouts change while they're held); elsewhere (or when layout data is unavailable)
-    /// these are US labels. Persist Display/FromStr, not these labels. A menu shows
-    /// `menu_keycaps` instead.
+    /// layouts change while they're held); Linux/BSD (Wayland and X11) uses the active XKB
+    /// keymap's unshifted symbol on the UI thread once loaded; Windows uses `MapVirtualKeyExW`
+    /// for the calling thread's active layout. Elsewhere (or when layout data is unavailable)
+    /// these are US labels. Calling this inside a `memo` or `region` tracks
+    /// [`keyboard_layout_generation`] so labels refresh when the layout changes. Persist
+    /// Display/FromStr, not these labels. A menu shows `menu_keycaps` instead.
     pub fn keycaps(&self) -> Vec<String> {
         let mut labels = modifier_keycaps(self.modifiers());
         labels.push(self.key_label());
@@ -335,12 +338,60 @@ impl Shortcut {
     fn key_label(&self) -> String {
         let name = self.key_name();
         if let Some(label) = crate::input::key_table::shortcut_named_label(name) { return label; }
-        #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
-        if let Some(label) = crate::hooks::macos_shortcut_label(self, name) {
+        let _ = keyboard_layout_generation();
+        if let Some(label) = crate::hooks::shortcut_label(self, name) {
             return crate::input::key_table::capital_keycap(&label);
         }
         crate::input::key_table::capital_keycap(us_label(name))
     }
+}
+
+thread_local! {
+    static LAYOUT_GEN_CELL: std::rc::Rc<std::cell::Cell<u64>> =
+        std::rc::Rc::new(std::cell::Cell::new(0));
+    static LAYOUT_GEN_OBSERVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Monotonic counter incremented on the current thread when the active keyboard layout changes.
+///
+/// Advances on Linux/BSD (Wayland and X11) when a new XKB keymap loads with different labels or
+/// the effective layout group switches, and on Windows when the calling thread's active `HKL`
+/// changes. Returns `0` on platforms without layout-change tracking. Reading this function (or
+/// calling [`Shortcut::keycaps`]) inside a `memo` or `region` records a dependency so cached
+/// keycap labels rebuild automatically when the layout changes, and open windows refresh without
+/// polling.
+pub fn keyboard_layout_generation() -> u64 {
+    let current = crate::hooks::keyboard_layout_generation();
+    LAYOUT_GEN_OBSERVED.set(true);
+    LAYOUT_GEN_CELL.with(|cell| {
+        if cell.get() != current {
+            cell.set(current);
+        }
+        crate::memo::track_generation(cell);
+    });
+    current
+}
+
+/// Advances the thread-local memo-tracking cell when the active keyboard layout has changed since
+/// `seen`, returning `true` once a caller on this thread has observed layout-dependent keycaps and
+/// the window should rebuild.
+#[doc(hidden)]
+pub fn poll_keyboard_layout_change(seen: &mut Option<u64>) -> bool {
+    if !LAYOUT_GEN_OBSERVED.get() {
+        return false;
+    }
+    let prev = *seen.get_or_insert_with(|| LAYOUT_GEN_CELL.with(|cell| cell.get()));
+    let current = crate::hooks::keyboard_layout_generation();
+    if current == prev {
+        return false;
+    }
+    *seen = Some(current);
+    LAYOUT_GEN_CELL.with(|cell| {
+        if cell.get() != current {
+            cell.set(current);
+        }
+    });
+    true
 }
 
 /// Keycaps for a chord being held, before a non-modifier key has been pressed.

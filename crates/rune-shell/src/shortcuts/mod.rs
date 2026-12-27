@@ -8,7 +8,9 @@
 #[doc(hidden)] pub mod layout_macos;
 #[cfg(all(feature = "desktop-shell", any(test, feature = "test-hooks"), target_os = "macos"))]
 #[doc(hidden)] pub use layout_macos::force as force_layout;
-pub use keys::{PhysicalKeyCode, modifier_keycaps};
+#[cfg(target_os = "windows")]
+#[doc(hidden)] pub mod layout_windows;
+pub use keys::{PhysicalKeyCode, keyboard_layout_generation, modifier_keycaps};
 #[cfg(any(test, feature = "test-hooks", target_arch = "wasm32", all(target_os = "windows", feature = "desktop-shell"), all(unix, not(target_os = "android"))))] #[doc(hidden)] pub use keys::us_char;
 #[doc(hidden)] pub mod service;
 #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
@@ -358,4 +360,29 @@ impl LinuxEnv<'_> {
 #[doc(hidden)] pub fn macos_shortcut_label(shortcut: &Shortcut, name: &str) -> Option<String> {
     rune_host::app::ensure_host_hooks();
     macos::keycode(name).and_then(|key| layout_macos::label(key, macos::carbon_mods(shortcut)))
+}
+
+/// Registers platform keyboard-layout translation and change-counter hooks with `rune-el`.
+#[doc(hidden)] pub fn register_layout_hooks() {
+    #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
+    rune_el::hooks::register_shortcut_label(macos_shortcut_label);
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")),
+    ))]
+    {
+        rune_el::hooks::register_shortcut_label(|shortcut, _| {
+            winit::unix::xkb::active_key_label(shortcut.physical_key())
+        });
+        rune_el::hooks::register_keyboard_layout_generation(
+            winit::unix::xkb::active_layout_generation,
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        rune_el::hooks::register_shortcut_label(|shortcut, _| {
+            layout_windows::label(shortcut.physical_key())
+        });
+        rune_el::hooks::register_keyboard_layout_generation(layout_windows::generation);
+    }
 }
