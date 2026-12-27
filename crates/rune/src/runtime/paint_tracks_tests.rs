@@ -589,3 +589,71 @@ fn inset_shadow_fade_swap_and_retreating_cull_bounds() {
     assert!(shadow_instances(&cull_rt, KIND_SHADOW).is_empty());
     assert!(cull_rt.motion.retreating_shadows.is_empty());
 }
+
+#[test]
+fn text_color_motion_uses_full_curve_duration_reverses_and_respects_reduced_motion() {
+    struct TcState {
+        lit: bool,
+        duration: f32,
+        reduced_motion: bool,
+    }
+    fn tc_view(s: &TcState, cx: &mut Cx<TcState>) -> El {
+        cx.reduced_motion(s.reduced_motion);
+        let fg = if s.lit { Color::WHITE } else { Color::BLACK };
+        col().w_full().h_full().child(
+            text("label")
+                .key("lbl")
+                .color(fg)
+                .text_color_motion(rune_motion::Curve::tween(
+                    s.duration,
+                    rune_motion::Easing::LINEAR,
+                )),
+        )
+    }
+    let read_color = |rt: &Runtime<TcState>| {
+        let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("lbl")).unwrap();
+        rt.color(n.id, P_TEXT, n.text().unwrap().color)
+    };
+
+    let mut rt = Runtime::new(
+        TcState { lit: false, duration: 0.4, reduced_motion: false },
+        tc_view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|s, _| s.lit = true);
+    // 30 frames at 120 Hz = 0.25 s: past the 0.20 s halved duration, still short of 0.40 s.
+    for _ in 0..30 {
+        rt.frame(1.0 / 120.0);
+    }
+    let mid = read_color(&rt);
+    assert!(mid.r > 0.0 && mid.r < 1.0, "expected full-duration tween still in flight at 0.25 s: {mid:?}");
+
+    // Reverse mid-flight and confirm smooth retreat back to black.
+    rt.update(|s, _| s.lit = false);
+    for _ in 0..24 {
+        rt.frame(1.0 / 120.0);
+    }
+    let rev = read_color(&rt);
+    assert!(rev.r < mid.r && rev.r > 0.0, "expected mid-flight reversal from {mid:?}, got {rev:?}");
+    let mut k = 0;
+    while k < 240 && rt.frame(1.0 / 120.0) {
+        k += 1;
+    }
+    assert_eq!(read_color(&rt), Color::BLACK);
+
+    // Under Reduce Motion, a 1.0 s colour tween is capped to the reduced fade duration (0.18 s).
+    let mut rm = Runtime::new(
+        TcState { lit: false, duration: 1.0, reduced_motion: true },
+        tc_view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rm.frame(0.0);
+    rm.update(|s, _| s.lit = true);
+    for _ in 0..36 {
+        rm.frame(1.0 / 120.0);
+    }
+    assert_eq!(read_color(&rm), Color::WHITE);
+}

@@ -339,6 +339,38 @@ impl LiveColors {
     }
 }
 
+/// Like [`commit_paint`], driving the change with an explicit [`rune_motion::Anim`] (such as a
+/// timed [`rune_motion::Curve`]).
+#[inline]
+#[doc(hidden)] pub fn commit_paint_anim<T: rune_motion::Animatable + PartialEq>(
+    scene: &mut Scene,
+    id: NodeId,
+    p: Prop<T>,
+    from: Option<T>,
+    to: T,
+    anim: rune_motion::Anim,
+    instant: bool,
+) {
+    if !instant && from == Some(to) {
+        return;
+    }
+    let tracked = scene.store().has(id, p);
+    if from == Some(to) && !tracked {
+        return;
+    }
+    if !tracked {
+        match from {
+            Some(from) if !instant => scene_access::set_mounted(scene, id, p, from),
+            _ => return,
+        }
+    }
+    if instant {
+        scene_access::set_mounted(scene, id, p, to);
+    } else {
+        scene_access::animate_mounted(scene, id, p, to, anim);
+    }
+}
+
 /// [`commit_cold_paint`] variant reading the pre-commit [`Visual`] from [`types::OldTreeView`].
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn commit_cold_paint_old(

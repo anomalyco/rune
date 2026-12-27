@@ -76,6 +76,7 @@ impl VisualRareExtra {
             pixels, pixels_fit, pixels_wrap, pixels_tint, web_image, image_filter, image_menu,
             effect, shader, backdrop_blur, backdrop_color_matrix, hover_within, group_fill,
             group_border, hover_share, group_focus, group_motion, cache_key, scale_motion,
+            text_color_motion,
             rotate_motion, rotate_y_motion, rotate_x_motion, child_exit, child_exit_motion,
             child_exit_opacity_motion, enter_delay, exit_delay, flight_fit, flight_in_place,
             launch_fill, hold_landing, row_face, adaptive_stream, press_color, hover_border,
@@ -106,6 +107,7 @@ impl VisualRareExtra {
             && backdrop_color_matrix.is_none() && hover_within.is_none() && group_fill.is_none()
             && group_border.is_none() && hover_share.is_none() && group_focus.is_none()
             && group_motion.is_none() && cache_key.is_none() && scale_motion.is_none()
+            && text_color_motion.is_none()
             && rotate_motion.is_none() && rotate_y_motion.is_none() && rotate_x_motion.is_none()
             && child_exit.is_none() && child_exit_motion.is_none()
             && child_exit_opacity_motion.is_none() && *enter_delay == 0.0 && *exit_delay == 0.0
@@ -163,6 +165,7 @@ impl VisualRareExtra {
             .saturating_add(opt_box_bytes(&self.dot_cycle))
             .saturating_add(opt_box_bytes(&self.reflow_turn))
             .saturating_add(opt_box_bytes(&self.scale_motion))
+            .saturating_add(opt_box_bytes(&self.text_color_motion))
             .saturating_add(opt_box_bytes(&self.rotate_motion))
             .saturating_add(opt_box_bytes(&self.rotate_y_motion))
             .saturating_add(opt_box_bytes(&self.rotate_x_motion))

@@ -169,6 +169,7 @@ fn diff_visual_rare_extra(
         group_motion,
         cache_key,
         scale_motion,
+        text_color_motion,
         rotate_motion,
         rotate_y_motion,
         rotate_x_motion,
@@ -298,6 +299,7 @@ fn diff_visual_rare_extra(
     cmp_opt_rc_eq!(a.group_motion, group_motion, "group_motion");
     cmp_opt_eq!(a.cache_key, cache_key, "cache_key", is_secure);
     cmp_opt_box!(a.scale_motion, scale_motion, "scale_motion");
+    cmp_opt_box!(a.text_color_motion, text_color_motion, "text_color_motion");
     cmp_opt_box!(a.rotate_motion, rotate_motion, "rotate_motion");
     cmp_opt_box!(a.rotate_y_motion, rotate_y_motion, "rotate_y_motion");
     cmp_opt_box!(a.rotate_x_motion, rotate_x_motion, "rotate_x_motion");
