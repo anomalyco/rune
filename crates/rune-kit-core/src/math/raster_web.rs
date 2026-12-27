@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use rune_font::{FontRef, GlyphId, GlyphScratch, OutlineSink};
 use wasm_bindgen::{JsCast, JsValue};
 
-use super::raster::{FontFaces, RasterBackend, walk_display_list};
+use super::raster::{FontFaces, PreparedFallbacks, RasterBackend, walk_display_list};
 use super::wire::{DisplayList, PathCmd};
 
 struct WebPen {
@@ -62,6 +62,7 @@ trait Canvas2d {
     fn set_stroke_style(&self, css: &str);
     fn fill_path_nonzero(&self, path: &web_sys::Path2d);
     fn fill_box(&self, x: f64, y: f64, w: f64, h: f64);
+    fn draw_text(&self, font_css: &str, text: &str, x: f64, y: f64) -> bool;
     fn configure_stroke(&self, width: f64);
     fn stroke_path(&self, path: &web_sys::Path2d);
     fn read_image_data(&self, w: f64, h: f64) -> Option<web_sys::ImageData>;
@@ -96,6 +97,13 @@ macro_rules! impl_canvas_2d {
 
             fn fill_box(&self, x: f64, y: f64, w: f64, h: f64) {
                 self.fill_rect(x, y, w, h);
+            }
+
+            fn draw_text(&self, font_css: &str, text: &str, x: f64, y: f64) -> bool {
+                self.set_font(font_css);
+                self.set_text_align("left");
+                self.set_text_baseline("alphabetic");
+                self.fill_text(text, x, y).is_ok()
             }
 
             fn configure_stroke(&self, width: f64) {
@@ -256,6 +264,15 @@ impl RasterBackend for WebBackend<'_> {
         Some(())
     }
 
+    fn draw_fallback_char(&mut self, ch: char, font_px: f32, ox: f32, oy: f32, rgba: [u8; 4]) -> Option<()> {
+        self.paint.set_fill(self.ctx, rgba);
+        let mut font_css = String::with_capacity(24);
+        write!(font_css, "{font_px:.2}px sans-serif").ok()?;
+        let mut buf = [0u8; 4];
+        let text = ch.encode_utf8(&mut buf);
+        self.ctx.draw_text(&font_css, text, f64::from(ox), f64::from(oy)).then_some(())
+    }
+
     fn fill_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgba: [u8; 4]) {
         self.paint.set_fill(self.ctx, rgba);
         self.ctx.fill_box(f64::from(x0), f64::from(y0), f64::from(x1 - x0), f64::from(y1 - y0));
@@ -339,14 +356,17 @@ impl RasterBackend for WebBackend<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_display_list(
     ctx: &dyn Canvas2d,
     dl: &DisplayList<'_>,
     faces: &FontFaces<'_>,
+    fallbacks: &PreparedFallbacks,
     px_w: u32,
     px_h: u32,
     em_px: f32,
     margin_px: f32,
+    top_px: f32,
     default_rgba: [u8; 4],
 ) -> Option<Vec<u8>> {
     let canvas_w_f64 = f64::from(px_w);
@@ -358,7 +378,7 @@ fn render_display_list(
     ctx.clear(canvas_w_f64, canvas_h_f64);
 
     let mut backend = WebBackend { ctx, paint: PaintState::new() };
-    walk_display_list(&mut backend, dl, faces, px_w, px_h, em_px, margin_px, default_rgba)?;
+    walk_display_list(&mut backend, dl, faces, fallbacks, px_w, px_h, em_px, margin_px, top_px, default_rgba)?;
 
     // Canvas 2D `getImageData` already yields straight (non-premultiplied) sRGB RGBA8 bytes,
     // matching `rune::Pixels` directly.
@@ -370,15 +390,18 @@ fn render_display_list(
 
 /// Rasterises a validated `DisplayList` onto a transient Canvas 2D surface and returns straight
 /// RGBA8 pixels (`px_w * px_h * 4` bytes).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rasterize_rgba(
     dl: &DisplayList<'_>,
     faces: &FontFaces<'_>,
+    fallbacks: &PreparedFallbacks,
     px_w: u32,
     px_h: u32,
     em_px: f32,
     margin_px: f32,
+    top_px: f32,
     default_rgba: [u8; 4],
 ) -> Option<Vec<u8>> {
     let surface = CanvasSurface::new(px_w, px_h)?;
-    render_display_list(surface.as_ctx(), dl, faces, px_w, px_h, em_px, margin_px, default_rgba)
+    render_display_list(surface.as_ctx(), dl, faces, fallbacks, px_w, px_h, em_px, margin_px, top_px, default_rgba)
 }
