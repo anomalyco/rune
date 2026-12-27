@@ -12,7 +12,7 @@ use rune_motion::NodeId;
 
 use super::super::key_index::NodeIx;
 use super::{Walk, WalkView, mix};
-use crate::dirty::A11yDirtyTracker;
+use crate::dirty::{A11yDirtyTracker, DfsMap};
 use crate::runtime::semantic::SemanticView;
 use crate::runtime::{HashMap, Node};
 
@@ -370,6 +370,11 @@ impl WalkCache {
         let od = self.prev.dfs_map().dfs_of(oi)?;
         let r = self.prev.nodes.get(od)?;
         (r.id == n.id && r.epoch == n.epoch()).then_some(r.own_content)
+    }
+
+    #[inline(always)]
+    pub(crate) fn dfs_map(&self) -> DfsMap<'_> {
+        self.prev.dfs_map()
     }
 
     #[doc(hidden)] pub fn as_view(&self) -> WalkView<'_> {

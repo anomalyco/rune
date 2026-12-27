@@ -619,6 +619,7 @@ pub(super) fn collect_geom_patch_slots(
     elem_kids: &mut Vec<(u64, u32)>,
     recycled_patches: &mut Vec<BatchGeomPatch>,
 ) -> (Vec<BatchGeomPatch>, Vec<u32>) {
+    let dfs_map = cache.dfs_map();
     let mut kids_ready = false;
     let mut patches = Vec::new();
     let mut sticky_indices = Vec::new();
@@ -642,7 +643,7 @@ pub(super) fn collect_geom_patch_slots(
             patches = std::mem::take(recycled_patches);
             patches.clear();
         }
-        if s.element.is_some_and(|i| is_sticky_elem(found.sticky_nodes, i)) {
+        if s.element.is_some_and(|i| is_sticky_elem(found.sticky_nodes, dfs_map, i)) {
             sticky_indices.push(patches.len() as u32);
         }
         patches.push(BatchGeomPatch {
