@@ -1,16 +1,20 @@
-//! Graphics and compute PSO creation with process-wide `DX12_PSO_LOCK` serialization
-//! (preventing `dxilconv.dll+0xB28E5` concurrent LLVM `DenseMap` crash), dual-source blending,
-//! `LOC` vertex semantics, and immediate shader-IR drop.
+//! Graphics and compute PSO creation with process-wide `DX12_PSO_LOCK` serialization for DXBC
+//! shaders (preventing `dxilconv.dll+0xB28E5` concurrent LLVM `DenseMap` crash) while allowing
+//! pure-DXIL pipelines to compile concurrently, dual-source blending, `LOC` vertex semantics, and
+//! immediate shader-IR drop.
 
 #![allow(unsafe_code)]
 
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::win_com::d3d12::*;
 use crate::win_com::{D3D_PRIMITIVE_TOPOLOGY, DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::cache::{Dx12PipelineCache, format_pso_name, hash_compute_pso, hash_graphics_pso};
+use super::pso_lock::{
+    compute_pipeline_needs_pso_lock, graphics_pipeline_needs_pso_lock, with_pso_lock,
+};
 use super::Dx12PipelineLayout;
 use crate::dx12::command::pass_state::MAX_VERTEX_BUFFERS;
 use crate::dx12::shader::{Dx12ShaderModule, Dx12ShaderRef, ShaderStageKind};
@@ -21,13 +25,6 @@ use crate::dx12::{
 use crate::types;
 
 const MAX_COLOR_TARGETS: usize = 8;
-
-/// Process-wide serialization lock around raw `ID3D12Device::CreateGraphicsPipelineState` and
-/// `CreateComputePipelineState` FFI calls.
-///
-/// Prevents the `dxilconv.dll+0xB28E5` LLVM `ManagedStatic<PassRegistry>` `DenseMap` concurrent
-/// initialization crash when multiple threads compile DXBC pipelines simultaneously.
-pub static DX12_PSO_LOCK: Mutex<()> = Mutex::new(());
 
 /// Vertex stage descriptor for [`Dx12RenderPipelineDescriptor`].
 pub struct Dx12VertexState<'a> {
@@ -407,9 +404,10 @@ impl Dx12RenderPipeline {
             format_pso_name(&digest)
         });
 
-        // Serialize raw PSO creation process-wide to prevent `dxilconv.dll+0xB28E5` crash!
-        let raw: ID3D12PipelineState = {
-            let _pso_guard = DX12_PSO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Serialize DXBC PSO creation process-wide to prevent `dxilconv.dll+0xB28E5` crash;
+        // pure-DXIL pipelines bypass `dxilconv.dll` and compile concurrently.
+        let needs_pso_lock = graphics_pipeline_needs_pso_lock(&vs_bytes, fs_bytes.as_deref());
+        let raw: ID3D12PipelineState = with_pso_lock(needs_pso_lock, || {
             let cached = match (cache, cache_name.as_ref()) {
                 (Some(c), Some(name)) => {
                     // SAFETY: `name` is NUL-terminated and all pointers inside `pso_desc` remain
@@ -428,7 +426,7 @@ impl Dx12RenderPipeline {
                 }
                 created
             }
-        }
+        })
         .map_err(|e| Dx12Error::from_win("CreateGraphicsPipelineState", &e))?;
         set_debug_name(&raw, desc.label);
 
@@ -525,8 +523,8 @@ impl Dx12ComputePipeline {
             let digest = hash_compute_pso(&desc.layout.root_signature_hash, &cs_bytes, &pso_desc);
             format_pso_name(&digest)
         });
-        let raw: ID3D12PipelineState = {
-            let _pso_guard = DX12_PSO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_pso_lock = compute_pipeline_needs_pso_lock(&cs_bytes);
+        let raw: ID3D12PipelineState = with_pso_lock(needs_pso_lock, || {
             let cached = match (cache, cache_name.as_ref()) {
                 (Some(c), Some(name)) => {
                     // SAFETY: `name` is NUL-terminated and all pointers inside `pso_desc` remain
@@ -545,7 +543,7 @@ impl Dx12ComputePipeline {
                 }
                 created
             }
-        }
+        })
         .map_err(|e| Dx12Error::from_win("CreateComputePipelineState", &e))?;
         set_debug_name(&raw, desc.label);
 

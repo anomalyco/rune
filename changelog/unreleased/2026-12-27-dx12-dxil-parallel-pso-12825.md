@@ -1,0 +1,1 @@
+- `rune-gpu` (Windows DX12): skip process-wide `DX12_PSO_LOCK` serialization when creating graphics or compute pipelines whose resolved shader bytecode stages are all pure DXIL (SM 6.x), allowing concurrent multi-threaded PSO creation while keeping DXBC (SM 4.x/5.x) pipelines serialized against the `dxilconv.dll` `PassRegistry` race (#12825).

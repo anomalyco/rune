@@ -6,6 +6,7 @@
 mod bind_group;
 mod cache;
 mod pso;
+mod pso_lock;
 #[cfg(test)]
 mod tests;
 
@@ -23,9 +24,10 @@ pub(crate) use pso::{
     Dx12ComputePipelineRef, Dx12FragmentStageRef, Dx12RenderPipelineRef, Dx12VertexStageRef,
 };
 pub use pso::{
-    DX12_PSO_LOCK, Dx12ComputePipeline, Dx12ComputePipelineDescriptor, Dx12FragmentState,
-    Dx12RenderPipeline, Dx12RenderPipelineDescriptor, Dx12VertexState,
+    Dx12ComputePipeline, Dx12ComputePipelineDescriptor, Dx12FragmentState, Dx12RenderPipeline,
+    Dx12RenderPipelineDescriptor, Dx12VertexState,
 };
+pub use pso_lock::DX12_PSO_LOCK;
 
 use std::num::NonZeroU32;
 use std::ptr;

@@ -30,6 +30,9 @@ mod dx12_blob;
 pub use rune_win_com as win_com;
 #[cfg(any(target_os = "windows", all(test, not(target_arch = "wasm32"))))]
 pub mod dx12_compiler;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "dx12/pipeline/pso_lock.rs"]
+mod dx12_pso_lock;
 pub mod error_hub;
 pub mod experimental;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
