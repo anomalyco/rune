@@ -92,7 +92,48 @@ impl Look {
     if defer { asked.step(super::covered_draw::CoveredDrawEvent::Defer) } else { asked }
 }
 
+/// Whether `CoveredDraw` should defer repainting instead of arming a wake timer (OS-notified
+/// `Cover::System`, cached shell occlusion, or an inactive desktop session).
+pub(crate) fn covered_draw_deferred(life: Life, w: &crate::window::surface::Win) -> bool {
+    life.covered_by(crate::window::state::Cover::System)
+        || crate::platform::win32::hwnd(&w.window)
+            .is_some_and(crate::platform::win32::dpi_drag::cached_system_occluded)
+        || crate::platform::win32::occlusion::is_session_inactive_for_desktop()
+}
+
+/// Whether a shown, covered Windows window still draws settled updates via `CoveredDraw`
+/// (covered only by other windows, not minimized, not OS-notified shell-hidden, and not in an
+/// inactive desktop session).
+#[doc(hidden)] pub fn draws_while_covered(life: Life, minimized: bool, defer: bool) -> bool {
+    use crate::window::state::Cover;
+    life.shown()
+        && life.covered_by(Cover::Windows)
+        && !life.covered_by(Cover::System)
+        && !life.covered_by(Cover::Surface)
+        && !minimized
+        && !defer
+}
+
+/// Evaluates [`draws_while_covered`] for a live Windows [`Win`](crate::window::surface::Win).
+pub(crate) fn win_draws_while_covered(
+    life: Life,
+    w: &crate::window::surface::Win,
+    minimized: bool,
+) -> bool {
+    draws_while_covered(life, minimized, false) && !covered_draw_deferred(life, w)
+}
+
 impl crate::window::host::Host {
+    /// Syncs whether the runtime keeps committed image handles across state changes while
+    /// `!live_visible()` because `CoveredDraw` will redraw the settled view.
+    #[doc(hidden)] pub fn sync_draws_while_covered(&mut self) {
+        let draws = self
+            .win
+            .as_ref()
+            .is_some_and(|w| win_draws_while_covered(self.life, w, w.minimized()));
+        self.app.rt_mut().set_draws_while_covered(draws);
+    }
+
     /// Before a frame draws: looks whether other windows cover the window when the last look is
     /// stale, and covers or uncovers it (`Cover::Windows`).
     #[doc(hidden)] pub fn look(&mut self) {
@@ -147,6 +188,7 @@ impl crate::window::host::Host {
                 w.covered_draw = w.covered_draw.step(super::covered_draw::CoveredDrawEvent::Resume(now));
             }
         }
+        self.sync_draws_while_covered();
     }
 
     /// The window's own event: its next frame looks.
@@ -168,7 +210,10 @@ impl crate::window::host::Host {
         } else if !seen && !shell_hidden && self.life.covered() && !w.minimized() {
             w.covered_draw = w.covered_draw.step(super::covered_draw::CoveredDrawEvent::Resume(now));
         }
-        if self.life.covered_by(crate::window::state::Cover::Windows) != seen { return; }
+        if self.life.covered_by(crate::window::state::Cover::Windows) != seen {
+            self.sync_draws_while_covered();
+            return;
+        }
         // Covered mid-move: land, so the window comes back at its new place.
         if !seen { self.land_frame(); self.land_opacity_if_occluded(); }
         self.set_cover(crate::window::state::Cover::Windows, !seen);

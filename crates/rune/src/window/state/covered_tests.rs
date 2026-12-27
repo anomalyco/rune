@@ -748,3 +748,92 @@ fn uncover_then_immediate_recover_before_commit_does_not_resurrect_stale_deadlin
         "re-armed deadline must count from re-cover (first_due={first_due}, fresh_due={fresh_due})"
     );
 }
+
+/// Regression test for #12918: a covered window whose host still draws settled updates (Windows
+/// `CoveredDraw`) keeps `ImageCache` entries held only by the committed view alive across
+/// repeated state changes instead of dropping and re-decoding them before each covered redraw.
+#[test]
+fn covered_window_that_draws_keeps_cached_images_across_state_changes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::ImageCache;
+
+    struct CountedRgba(Arc<AtomicUsize>);
+    impl From<CountedRgba> for Arc<[u8]> {
+        fn from(c: CountedRgba) -> Self {
+            c.0.fetch_add(1, Ordering::SeqCst);
+            Arc::from(vec![200u8; 4 * 4 * 4])
+        }
+    }
+
+    struct Photo {
+        cache: ImageCache,
+        loads: Arc<AtomicUsize>,
+        tick: u32,
+        poll_bump: bool,
+    }
+
+    fn photo_view(s: &Photo, _: &mut Cx<Photo>) -> El {
+        let img = s.cache.rgba_keyed([0x42; 32], 4, 4, CountedRgba(Arc::clone(&s.loads)));
+        el()
+            .key("root")
+            .size(100.0, 100.0)
+            .child(el().key("photo").size(32.0, 32.0).pixels(img.pixels()))
+            .child(text(format!("{}", s.tick)).key("tick"))
+    }
+
+    let loads = Arc::new(AtomicUsize::new(0));
+    let state = Photo {
+        cache: ImageCache::new(Arc::new(|| {})),
+        loads: Arc::clone(&loads),
+        tick: 0,
+        poll_bump: false,
+    };
+    let mut rt = Runtime::new(state, photo_view, (100.0, 100.0), Env { system_dark: true, scale: 1.0 });
+    rt.poll = Some(|s, _, _| {
+        if s.poll_bump {
+            s.poll_bump = false;
+            s.tick += 1;
+            return true;
+        }
+        false
+    });
+    rt.frame(0.0);
+    assert_eq!(loads.load(Ordering::SeqCst), 1, "initial visible frame loads once");
+
+    // Default hidden/minimized behavior drops retained image handles immediately on state change.
+    rt.set_live_visible(false);
+    assert!(rt.core().drops_images_on_state_change());
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(0.0);
+    assert_eq!(loads.load(Ordering::SeqCst), 2, "hidden update drops unpinned cached image");
+
+    // While the host draws settled covered frames, repeated updates, retained updates, and polls
+    // keep the committed view's image handle alive until the covered redraw reuses it.
+    rt.set_live_visible(false);
+    rt.core_mut().set_draws_while_covered(true);
+    assert!(!rt.core().drops_images_on_state_change());
+    for _ in 0..6 {
+        rt.update(|s, _| s.tick += 1);
+        rt.core_mut().settle_reveal();
+        rt.frame(0.0);
+    }
+    assert_eq!(loads.load(Ordering::SeqCst), 2, "covered updates must not re-decode the image");
+
+    rt.update_retained(|s, _| s.tick += 1);
+    rt.frame(0.0);
+    assert_eq!(loads.load(Ordering::SeqCst), 2, "covered update_retained must not re-decode");
+
+    rt.state.poll_bump = true;
+    covered_step(&mut rt);
+    assert!(!rt.state.poll_bump, "covered_step ran poll");
+    rt.frame(0.0);
+    assert_eq!(loads.load(Ordering::SeqCst), 2, "covered poll must not re-decode");
+
+    // Calling `set_live_visible` (e.g. hide, minimize, or close) clears `draws_while_covered`.
+    rt.set_live_visible(false);
+    assert!(rt.core().drops_images_on_state_change());
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(0.0);
+    assert_eq!(loads.load(Ordering::SeqCst), 3, "hiding again resumes dropping images on update");
+}

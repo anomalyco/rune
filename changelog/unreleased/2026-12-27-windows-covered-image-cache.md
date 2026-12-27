@@ -1,0 +1,1 @@
+- Keep `ImageCache` images held only by the committed view alive across state changes on Windows while a shown, unminimized window is covered by other windows and still redraws settled updates, avoiding repeated re-decodes on every update (#12918).

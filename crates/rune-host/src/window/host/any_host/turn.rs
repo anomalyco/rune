@@ -433,6 +433,8 @@ impl Host {
                     || self.win.as_ref().is_some_and(Win::minimized)
                 {
                     self.app.set_live_visible(false);
+                    #[cfg(target_os = "windows")]
+                    self.sync_draws_while_covered();
                 }
                 self.app.covered_wake();
                 self.clipboard.flush_core(self.app.rt_mut());

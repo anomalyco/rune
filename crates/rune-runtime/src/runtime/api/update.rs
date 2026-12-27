@@ -175,7 +175,7 @@ impl<S: 'static> Runtime<S> {
                 if !local_only {
                     app.notify_state_changed();
                 }
-                if !core.live_visible() {
+                if core.drops_images_on_state_change() {
                     core.drop_images();
                 }
             });

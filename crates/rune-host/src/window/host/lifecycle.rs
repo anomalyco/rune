@@ -616,6 +616,8 @@ impl Host {
             {
                 self.app.rt_mut().drop_images();
             }
+            #[cfg(target_os = "windows")]
+            self.sync_draws_while_covered();
             return;
         }
         // Its first frame uncovered draws what a covered one owed.

@@ -424,6 +424,13 @@ impl Host {
         let was_live = app.rt().live_visible();
         let now_live = self.life.uncovered() && size.width > 0 && size.height > 0 && !minimized;
         app.set_live_visible(now_live);
+        #[cfg(target_os = "windows")]
+        if !now_live {
+            let hidden_size = minimized || size.width == 0 || size.height == 0;
+            app.rt_mut().set_draws_while_covered(
+                crate::window::win32::look::win_draws_while_covered(self.life, l, hidden_size),
+            );
+        }
         // Restored where no occlusion event says so (Windows): as uncovering does, the
         // first frame paints the settled state of what changed meanwhile.
         let restored = !was_live && app.rt().live_visible();
