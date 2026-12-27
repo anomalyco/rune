@@ -530,3 +530,27 @@ fn popup_item_shortcut_hint_is_independent_and_serializes_when_nonempty() {
     assert_eq!(items[2]["shortcutHint"], "Ctrl+Shift+P / F1");
     assert!(items[2]["keyEquivalent"].is_string());
 }
+
+#[test]
+fn popup_submenu_and_native_menu_item_badges_normalize_and_serialize() {
+    let sub = PopupMenu::new()
+        .badge("offline")
+        .item(PopupItem::new("reconnect", "Reconnect"));
+    assert_eq!(sub.badge_text(), Some("offline"));
+    assert_eq!(sub.clone().badge("").badge_text(), None);
+
+    let json = PopupMenu::new()
+        .submenu("plain", PopupMenu::new().item(PopupItem::new("a", "A")))
+        .submenu("empty", PopupMenu::new().badge("").item(PopupItem::new("b", "B")))
+        .submenu("prod-db", sub)
+        .to_json();
+    let items = json["items"].as_array().expect("items array");
+    assert_eq!(items[0].get("badge"), None);
+    assert_eq!(items[1].get("badge"), None);
+    assert_eq!(items[2]["badge"], "offline");
+
+    fn noop(_: &mut (), _: &mut crate::Tx) {}
+    let leaf = crate::MenuItem::new("prod-db", noop).badge("unreachable");
+    assert_eq!(leaf.badge_text(), Some("unreachable"));
+    assert_eq!(leaf.badge("").badge_text(), None);
+}

@@ -203,7 +203,10 @@ use crate::platform::win32::frame::menu::{enter_menu_loop, set_turn_waker};
                 PopupEntry::Submenu { title, menu, enabled } => {
                     let Some(submenu) = build(menu, ids) else { continue };
                     let flags = MF_STRING | MF_POPUP | if *enabled { 0 } else { MF_GRAYED };
-                    let label = format_title_with_access_key(title, menu.access_key);
+                    let mut label = format_title_with_access_key(title, menu.access_key);
+                    if let Some(badge) = menu.badge_text() {
+                        label.push_str(&format!(" ({})", escape_title(badge)));
+                    }
                     if AppendMenuW(hmenu.0, flags, submenu.0 as usize, wide(&label).as_ptr()) != 0 {
                         std::mem::forget(submenu);
                     }

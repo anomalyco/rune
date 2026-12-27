@@ -38,6 +38,7 @@ pub enum MenuLocation {
     #[doc(hidden)] pub after: Option<String>,
     #[doc(hidden)] pub equivalent: Option<Shortcut>,
     #[doc(hidden)] pub shortcut_hint: Option<String>,
+    #[doc(hidden)] pub badge: Option<String>,
     #[doc(hidden)] pub access_key: Option<char>,
     #[doc(hidden)] pub menu_access_key: Option<char>,
     #[doc(hidden)] pub keys_first: bool,
@@ -59,6 +60,7 @@ impl ItemMeta {
             after: None,
             equivalent: None,
             shortcut_hint: None,
+            badge: None,
             access_key: None,
             menu_access_key: None,
             keys_first: false,
@@ -500,6 +502,17 @@ impl<S> MenuItem<S> {
     pub fn key_equivalent_shortcut(&self) -> Option<&Shortcut> { self.meta.equivalent.as_ref() }
     /// Display-only shortcut hint set via [`Self::shortcut_hint`], if any.
     pub fn shortcut_hint_text(&self) -> Option<&str> { self.meta.shortcut_hint.as_deref().filter(|h| !h.is_empty()) }
+    /// Short plain-text status badge shown on this item or submenu row (for example `"offline"`).
+    /// Empty strings clear the badge. Uses `NSMenuItemBadge` on macOS 14+, a trailing chip in
+    /// in-window `rune-kit` menubars, and a `" (badge)"` title suffix on older macOS, Windows,
+    /// Linux `dbusmenu`, and iOS.
+    pub fn badge(mut self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        self.meta.badge = (!text.is_empty()).then_some(text);
+        self
+    }
+    /// Non-empty status badge text set via [`Self::badge`], if any.
+    pub fn badge_text(&self) -> Option<&str> { self.meta.badge.as_deref().filter(|b| !b.is_empty()) }
     /// Explicit item mnemonic access key set via [`Self::access_key`], if any.
     pub fn access_key_char(&self) -> Option<char> { self.meta.access_key }
     /// Explicit top-level menu mnemonic access key set via [`Self::menu_access_key`], if any.

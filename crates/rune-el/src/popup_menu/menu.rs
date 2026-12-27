@@ -167,6 +167,7 @@ pub struct PopupMenu {
     pub selected: Option<String>,
     #[doc(hidden)] pub style: Option<PopupMenuStyle>,
     pub access_key: Option<char>,
+    #[doc(hidden)] pub badge: Option<String>,
 }
 
 impl Default for PopupMenu {
@@ -177,6 +178,7 @@ impl Default for PopupMenu {
             selected: None,
             style: None,
             access_key: None,
+            badge: None,
         }
     }
 }
@@ -230,6 +232,20 @@ impl PopupMenu {
 
     /// The explicit submenu mnemonic access key set with [`PopupMenu::access_key`], if any.
     pub fn access_key_char(&self) -> Option<char> { self.access_key }
+
+    /// Short plain-text status badge shown on this menu's row when mounted as a submenu (for
+    /// example `"offline"`). Empty strings clear the badge.
+    ///
+    /// Drawn with `NSMenuItemBadge` on macOS 14+, as a trailing chip on web and in-window
+    /// `rune-kit` menus, and appended as `" (badge)"` on older macOS, Windows, and iOS.
+    pub fn badge(mut self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        self.badge = (!text.is_empty()).then_some(text);
+        self
+    }
+
+    /// The non-empty submenu badge text set with [`PopupMenu::badge`], if any.
+    pub fn badge_text(&self) -> Option<&str> { self.badge.as_deref().filter(|b| !b.is_empty()) }
 
     /// The style set with [`PopupMenu::style`], if any.
     pub fn menu_style(&self) -> Option<&PopupMenuStyle> { self.style.as_ref() }
@@ -313,6 +329,7 @@ impl PopupMenu {
                 let mut v = json!({ "submenu": title, "menu": menu.entries_json() });
                 if !enabled { v["enabled"] = false.into(); }
                 if let Some(key) = menu.access_key { v["accessKey"] = key.to_string().into(); }
+                if let Some(badge) = menu.badge_text() { v["badge"] = badge.to_owned().into(); }
                 v
             }
         }).collect();

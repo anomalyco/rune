@@ -364,7 +364,7 @@ impl MenuPlan {
     let key = d.meta.equivalent.as_ref().and_then(UiKeyEquivalent::from_shortcut);
     Some(EntryPlan::Command {
         command_id,
-        title: d.meta.title.clone(),
+        title: crate::popup_menu::format_title_with_badge(&d.meta.title, d.meta.badge.as_deref()).into_owned(),
         key,
         wants_priority_over_system: !d.meta.keys_first,
         validation: ValidationState {
@@ -415,7 +415,7 @@ fn plan_sections_depth(
                     Vec::new()
                 };
                 current.push(EntryPlan::Submenu {
-                    title: d.meta.title.clone(),
+                    title: crate::popup_menu::format_title_with_badge(&d.meta.title, d.meta.badge.as_deref()).into_owned(),
                     sections: child_sections,
                 });
             }

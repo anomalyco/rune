@@ -652,14 +652,20 @@ impl Drop for OwnedMenu {
                 ns_menu.add_item(&sep);
             }
             PopupEntry::Submenu { title, menu, enabled } => {
-                let title = NSString::from_str(title);
+                let ns_title = NSString::from_str(title);
                 let submenu = build(menu, target, tag, None, found);
-                submenu.set_title(&title);
+                submenu.set_title(&ns_title);
                 // SAFETY: caller guarantees main-thread execution.
                 let ns_item = unsafe { NSMenuItem::new() };
-                ns_item.set_title(&title);
+                ns_item.set_title(&ns_title);
                 ns_item.set_submenu(Some(&submenu));
                 ns_item.set_enabled(*enabled);
+                if let Some(badge) = menu.badge_text()
+                    && !set_badge(&ns_item, badge)
+                {
+                    let fallback = format_title_with_badge(title, Some(badge));
+                    ns_item.set_title(&NSString::from_str(&fallback));
+                }
                 ns_menu.add_item(&ns_item);
             }
             _ => {}
