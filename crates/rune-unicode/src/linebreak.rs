@@ -1,4 +1,4 @@
-//! Zero-allocation UAX #14 (Unicode 17.0.0) + CSS Text 3 rule-based line breaking.
+//! Zero-allocation UAX #14 (Unicode 18.0.0) + CSS Text 3 rule-based line breaking.
 
 use crate::grapheme::{GraphemeBoundaries, grapheme_boundaries};
 use crate::tables::lb::LB_PAIR_TABLE;
@@ -285,7 +285,7 @@ fn allows_css_tailored_break(
     let r = right.lb;
     let loose = opts.strictness == LineBreakStrictness::Loose;
     let relax_ns = r == Lb::NS && is_tailored_ns(right.ch, opts);
-    let relax_hh = loose && l == Lb::ID && matches!(right.ch, '\u{2010}' | '\u{2013}');
+    let relax_hyphen = loose && l == Lb::ID && matches!(right.ch, '\u{2010}' | '\u{2013}');
     let relax_in = loose && l == Lb::IN && r == Lb::IN;
     let relax_ex = loose && opts.ja_zh && r == Lb::EX && matches!(right.ch, '\u{FF01}' | '\u{FF1F}');
     let relax_po = loose
@@ -302,13 +302,13 @@ fn allows_css_tailored_break(
         && l == Lb::PR
         && (left.is_ea || matches!(left.ch, '\u{00A4}' | '\u{00B1}' | '\u{20AC}' | '\u{2116}'));
 
-    if !(relax_ns || relax_hh || relax_in || relax_ex || relax_po || relax_pr) {
+    if !(relax_ns || relax_hyphen || relax_in || relax_ex || relax_po || relax_pr) {
         return false;
     }
 
-    // LB12 (GL ×), LB12a ([^SP BA HY HH] × GL), LB13 (× [CL CP EX SY], except tailored EX).
+    // LB12 (GL ×), LB12a ([^SP HY HH] × GL), LB13 (× [CL CP EX SY], except tailored EX).
     if l == Lb::GL
-        || (r == Lb::GL && !matches!(l, Lb::SP | Lb::BA | Lb::HY | Lb::HH))
+        || (r == Lb::GL && !matches!(l, Lb::SP | Lb::HY | Lb::HH))
         || matches!(r, Lb::CL | Lb::CP | Lb::SY)
         || (r == Lb::EX && !relax_ex)
     {
@@ -361,10 +361,10 @@ fn allows_css_tailored_break(
     if l == Lb::CB || r == Lb::CB {
         return true;
     }
-    // LB21 (× [BA HH HY NS], BB ×, except tailored HH/NS), LB21a (HL (HY|HH) × [^HL]),
+    // LB21 (× [BA HH HY NS], BB ×, except tailored hyphens/NS), LB21a (HL (HY|HH) × [^HL]),
     // LB22 (× IN, except tailored IN ÷ IN).
-    if matches!(r, Lb::BA | Lb::HY)
-        || (r == Lb::HH && !relax_hh)
+    if r == Lb::HY
+        || (matches!(r, Lb::BA | Lb::HH) && !relax_hyphen)
         || (r == Lb::NS && !relax_ns)
         || l == Lb::BB
         || (st.hl_hy && r != Lb::HL)
