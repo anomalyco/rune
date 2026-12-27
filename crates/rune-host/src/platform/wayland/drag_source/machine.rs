@@ -56,7 +56,8 @@ impl SourceAction {
     /// If a compositor emits `dnd_finished` while `self` is still `None` (notably Hyprland <=
     /// v0.57.2) or unresolved `Ask`, fall back to `Copied` whenever `Copy` was offered
     /// (including `Copy | Move`, so a caller never deletes its original on an ambiguous move),
-    /// to `Moved` when only `Move` was offered, and to `Cancelled` otherwise.
+    /// to `MovedInferred` when only `Move` was offered (so callers do not treat an unconfirmed
+    /// fallback as permission to delete originals), and to `Cancelled` otherwise.
     #[inline]
     #[doc(hidden)] pub const fn finished_outcome(self, offered_actions: u32) -> DragOutcome {
         match self {
@@ -66,7 +67,7 @@ impl SourceAction {
                 if offered_actions & DND_ACTION_COPY != 0 {
                     DragOutcome::Copied
                 } else if offered_actions & DND_ACTION_MOVE != 0 {
-                    DragOutcome::Moved
+                    DragOutcome::MovedInferred
                 } else {
                     DragOutcome::Cancelled
                 }

@@ -78,7 +78,7 @@ fn operations_map_to_outcomes() {
     assert_eq!(outcome(NSDragOperation::Copy), DragOutcome::Copied);
     assert_eq!(outcome(NSDragOperation::Move), DragOutcome::Moved);
     assert_eq!(outcome(NSDragOperation::Delete), DragOutcome::Moved);
-    assert_eq!(outcome(NSDragOperation::Generic), DragOutcome::Moved);
+    assert_eq!(outcome(NSDragOperation::Generic), DragOutcome::MovedInferred);
     assert_eq!(outcome(NSDragOperation::Link), DragOutcome::Linked);
     assert_eq!(outcome(NSDragOperation::None), DragOutcome::Cancelled);
 }
