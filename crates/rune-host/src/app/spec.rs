@@ -47,6 +47,14 @@ pub struct AppSpec<S: 'static> {
     /// Keys unhandled by the focused control, or every key while nothing has focus
     /// (`Tx::focused` tells which); true consumes the key. The rune README's "Key routing"
     /// lists the whole order.
+    ///
+    /// When an unfocused surface such as an app-drawn editor ([`El::ime_cursor`]) or canvas owns
+    /// the keyboard while nothing has focus, call [`Cx::keyboard_focus_only`] on each run of
+    /// `view` (or [`El::keyboard_focus_only`] per control; opt controls back in with
+    /// [`El::focus_on_press`]) so pointer clicks on toolbar controls run `on_press` without taking
+    /// focus while keeping them in `Tab` order. Call [`Tx::blur`] from a toolbar control's
+    /// `on_press` when a keyboard-navigated activation should also return typing to `on_key` with
+    /// `tx.focused().is_none()`.
     pub on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
 }
 
