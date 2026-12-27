@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use rune::{
     Anim, BoolHandler, Color, Curve, Cursor, Drag, DragHandler, Easing, El, Key, KeyEvent,
-    KeyHandler, Phase, PointerEvent, PointerHandler, Spring, StateAccess, StepHandler, Transition,
+    KeyHandler, Orientation, Phase, PointerEvent, PointerHandler, Spring, StateAccess, StepHandler,
+    Transition,
     Tx, TxHandler, ValueHandler, col, el,
 };
 use rune_headless::split_drag::{SplitKeyConfig, SplitKeyOutcome, step_key};
@@ -502,6 +503,7 @@ pub(super) fn dock(d: &Dock, key: &str, p: Pane, leading: bool, content: Content
         let mut grip = el()
             .key(grip_key)
             .role("separator")
+            .orientation(Orientation::Vertical)
             .label(grip_label)
             // Its value is the pane's width; a reader's increment and decrement step it.
             .range_value(f64::from(s.width()), f64::from(s.min_width()), f64::from(s.max_width()))
