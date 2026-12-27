@@ -21,7 +21,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use crate::types::{BufferUsages, Extent3d, Origin3d, TextureAspect, TextureUsages};
+use crate::types::{BufferUsages, COPY_BUFFER_ALIGNMENT, Extent3d, Origin3d, TextureAspect, TextureUsages};
 use crate::vulkan::buffer::upload_ring::validate_upload_slice_request;
 use crate::vulkan::buffer::{UploadRef, UploadSliceGuard, VulkanBuffer};
 use crate::vulkan::command::{VulkanCommandBuffer, VulkanCommandEncoder};
@@ -716,20 +716,16 @@ pub(super) fn write_buffer(
     data: &[u8],
 ) -> Result<u64, VulkanError> {
     check_same_device(shared, &buffer.inner.shared)?;
-    if data.is_empty() {
-        return Ok(shared.sync.last_submitted_serial());
-    }
-    if is_device_lost(shared) {
-        pw.discard_and_run(shared);
-        return Err(VulkanError::DeviceLost);
-    }
+    if is_device_lost(shared) { pw.discard_and_run(shared); return Err(VulkanError::DeviceLost); }
     if !buffer.usage().contains(BufferUsages::COPY_DST) {
         return Err(VulkanError::InvalidArgument("write_buffer destination lacks COPY_DST"));
     }
-    validate_buffer_span(buffer.size(), offset, data.len() as u64)?;
-    if buffer.inner.is_mapped_or_pending() {
-        return Err(VulkanError::BufferMapped);
+    if !offset.is_multiple_of(COPY_BUFFER_ALIGNMENT) || !(data.len() as u64).is_multiple_of(COPY_BUFFER_ALIGNMENT) {
+        return Err(VulkanError::InvalidArgument("write_buffer offset and size must be 4-byte aligned"));
     }
+    validate_buffer_span(buffer.size(), offset, data.len() as u64)?;
+    if buffer.inner.is_mapped_or_pending() { return Err(VulkanError::BufferMapped); }
+    if data.is_empty() { return Ok(shared.sync.last_submitted_serial()); }
     record_pending_write(
         shared, pw, data, 4, None,
         || buffer.inner.is_mapped_or_pending().then_some(VulkanError::BufferMapped),
@@ -737,43 +733,30 @@ pub(super) fn write_buffer(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write_texture(
-    shared: &Arc<VulkanDeviceShared>,
-    pw: &PendingWrites,
-    dst: &VulkanTexture,
-    mip_level: u32,
-    origin: Origin3d,
-    data: &[u8],
-    bytes_per_row: u32,
-    rows_per_image: u32,
-    extent: Extent3d,
+    shared: &Arc<VulkanDeviceShared>, pw: &PendingWrites, dst: &VulkanTexture,
+    mip_level: u32, origin: Origin3d, aspect: TextureAspect, data: &[u8],
+    bytes_per_row: u32, rows_per_image: u32, extent: Extent3d,
 ) -> Result<u64, VulkanError> {
     check_same_device(shared, &dst.inner.shared)?;
-    if data.is_empty() {
-        return Ok(shared.sync.last_submitted_serial());
-    }
-    if is_device_lost(shared) {
-        pw.discard_and_run(shared);
-        return Err(VulkanError::DeviceLost);
-    }
+    if is_device_lost(shared) { pw.discard_and_run(shared); return Err(VulkanError::DeviceLost); }
     if !dst.usage().contains(TextureUsages::COPY_DST) {
         return Err(VulkanError::InvalidArgument("copy_upload_to_texture destination lacks COPY_DST"));
     }
     let meta = CopyTextureMeta::from_texture(dst);
     let region = build_buf_img_copy_checked(
         data.len() as u64, 0, bytes_per_row, rows_per_image, meta,
-        mip_level, origin, extent, TextureAspect::All,
+        mip_level, origin, extent, aspect,
     )?;
-    if region.is_none() {
-        return Ok(shared.sync.last_submitted_serial());
-    }
     let frame_live = dst.inner.swapchain_frame.as_ref().map(|(_, live)| live.as_ref());
     if frame_live.is_some_and(|live| !live.load(Ordering::Acquire)) {
         return Err(VulkanError::InvalidArgument("write_texture target swapchain frame is no longer active"));
     }
+    if region.is_none() || data.is_empty() { return Ok(shared.sync.last_submitted_serial()); }
     let swapchain_image = matches!(dst.inner.memory, TextureMemoryKind::Swapchain).then(|| (dst.raw(), frame_live));
     record_pending_write(shared, pw, data, 16, swapchain_image, || None, |enc, uref| {
-        enc.copy_upload_to_texture(uref, bytes_per_row, rows_per_image, dst, mip_level, origin, extent)
+        enc.copy_upload_to_texture(uref, bytes_per_row, rows_per_image, dst, mip_level, origin, extent, aspect)
     })
 }
 

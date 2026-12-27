@@ -76,16 +76,13 @@ impl Queue {
         size: Extent3d,
     ) {
         let Some(tex) = texture.texture.raw_vulkan() else { return };
-        let start = usize::try_from(layout.offset).unwrap_or(data.len());
-        let slice = data.get(start..).unwrap_or(&[]);
-        if let Err(err) = self.0.write_texture(
-            tex,
-            texture.mip_level,
-            texture.origin,
-            slice,
-            layout.bytes_per_row.unwrap_or(0),
-            layout.rows_per_image.unwrap_or(0),
-            size,
+        let Some(slice) = usize::try_from(layout.offset).ok().and_then(|s| data.get(s..)) else {
+            resources::report_vk_error(&self.0.shared.error_hub, &super::super::VulkanError::InvalidArgument("write_texture data layout offset exceeds data length"));
+            return;
+        };
+        if let Err(err) = self.0.write_texture_aspect(
+            tex, texture.mip_level, texture.origin, texture.aspect, slice,
+            layout.bytes_per_row.unwrap_or(0), layout.rows_per_image.unwrap_or(0), size,
         ) {
             resources::report_vk_error(&self.0.shared.error_hub, &err);
         }
