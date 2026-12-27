@@ -324,6 +324,7 @@ fn parse_segmap<'a>(
     }
 
     let enable_strike = ctx.options.contains(Options::ENABLE_STRIKETHROUGH);
+    let double_tilde_only = ctx.options.contains(Options::STRIKETHROUGH_DOUBLE_TILDE);
     let enable_math = ctx.options.contains(Options::ENABLE_MATH);
     let enable_smart = ctx.options.contains(Options::ENABLE_SMART_PUNCTUATION);
 
@@ -397,7 +398,7 @@ fn parse_segmap<'a>(
                     i += 1;
                 }
                 let run_len = i - run_start;
-                if ch == b'~' && run_len > 2 {
+                if ch == b'~' && (run_len > 2 || (double_tilde_only && run_len != 2)) {
                     continue;
                 }
                 let (can_open, can_close) = flanking_flags(&buf[..end], ch, run_start, i);

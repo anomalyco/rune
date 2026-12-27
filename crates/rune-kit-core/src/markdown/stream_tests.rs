@@ -112,6 +112,34 @@ fn markers_at_the_very_end_wait_for_the_next_character() {
 }
 
 #[test]
+fn single_tildes_stay_literal_and_double_tildes_strike() {
+    let cases: [(&str, &str, &[&str], &[&str]); 5] = [
+        (
+            "Items 1~5 are fine. Check **real footage 1~2 clips** before release.",
+            "Items 1~5 are fine. Check real footage 1~2 clips before release.",
+            &["real footage 1~2 clips"],
+            &[],
+        ),
+        ("~one~", "~one~", &[], &[]),
+        ("~~two~~", "two", &[], &["two"]),
+        ("a ~~~three~~~ b", "a ~~~three~~~ b", &[], &[]),
+        ("**real ~~1~2~~ clips**", "real 1~2 clips", &["real 1~2 clips"], &["1~2"]),
+    ];
+    for (src, want_text, want_strong, want_strike) in cases {
+        for blocks in [parse(src), stream(src)] {
+            assert_eq!(shown(&blocks), want_text, "{src:?}");
+            assert_eq!(styled(&blocks, Style::Strong), want_strong, "{src:?}");
+            assert_eq!(styled(&blocks, Style::Strike), want_strike, "{src:?}");
+        }
+    }
+
+    let partial = stream("Items 1~5 are fine. Check **real footage 1~2");
+    assert_eq!(shown(&partial), "Items 1~5 are fine. Check real footage 1~2");
+    assert_eq!(styled(&partial, Style::Strong), ["real footage 1~2"]);
+    assert!(styled(&partial, Style::Strike).is_empty());
+}
+
+#[test]
 fn a_lone_star_becomes_a_bullet_without_showing() {
     assert_eq!(shown(&stream("Steps:\n\n*")), "Steps:");
     assert!(matches!(&stream("Steps:\n\n* one")[1], Block::List { .. }));

@@ -38,6 +38,10 @@ impl Options {
     /// contains an unescaped `|` and matches the delimiter row's column count. Intentionally
     /// excluded from [`Self::all`] so extension-only callers preserve `pulldown-cmark` 0.13 parity.
     pub const TABLES_INTERRUPT_PARAGRAPH: Self = Self(1 << 14);
+    /// Restricts GFM strikethrough (when [`Self::ENABLE_STRIKETHROUGH`] is also set) to
+    /// double-tilde runs (`~~text~~`), keeping single tildes (`~`) literal. Intentionally excluded
+    /// from [`Self::all`] so extension-only callers preserve `pulldown-cmark` 0.13 parity.
+    pub const STRIKETHROUGH_DOUBLE_TILDE: Self = Self(1 << 15);
 
     const ALL_BITS: u32 = Self::ENABLE_TABLES.0
         | Self::ENABLE_FOOTNOTES.0
@@ -50,8 +54,10 @@ impl Options {
         | Self::ENABLE_AUTOLINKS.0;
 
     /// All recognized option bits, including opt-in behavior flags excluded from [`Self::all`].
-    const KNOWN_BITS: u32 =
-        Self::ALL_BITS | Self::NO_TABLE_CELL_PADDING.0 | Self::TABLES_INTERRUPT_PARAGRAPH.0;
+    const KNOWN_BITS: u32 = Self::ALL_BITS
+        | Self::NO_TABLE_CELL_PADDING.0
+        | Self::TABLES_INTERRUPT_PARAGRAPH.0
+        | Self::STRIKETHROUGH_DOUBLE_TILDE.0;
 
     /// Returns an empty set of options (strict CommonMark).
     #[must_use]
@@ -60,7 +66,8 @@ impl Options {
     }
 
     /// Returns a set containing every supported syntax extension (excluding opt-in modifiers such
-    /// as [`Self::NO_TABLE_CELL_PADDING`] and [`Self::TABLES_INTERRUPT_PARAGRAPH`]).
+    /// as [`Self::NO_TABLE_CELL_PADDING`], [`Self::TABLES_INTERRUPT_PARAGRAPH`], and
+    /// [`Self::STRIKETHROUGH_DOUBLE_TILDE`]).
     #[must_use]
     pub const fn all() -> Self {
         Self(Self::ALL_BITS)
@@ -229,5 +236,21 @@ mod tests {
         );
         let both = combined | Options::TABLES_INTERRUPT_PARAGRAPH;
         assert_eq!(Options::from_bits_truncate(both.bits() | (1 << 31)), both);
+        assert!(!Options::all().contains(Options::STRIKETHROUGH_DOUBLE_TILDE));
+        assert_ne!(
+            Options::TABLES_INTERRUPT_PARAGRAPH,
+            Options::STRIKETHROUGH_DOUBLE_TILDE
+        );
+        assert_ne!(
+            Options::NO_TABLE_CELL_PADDING,
+            Options::STRIKETHROUGH_DOUBLE_TILDE
+        );
+        assert_eq!(
+            Options::from_bits_truncate(Options::STRIKETHROUGH_DOUBLE_TILDE.bits()),
+            Options::STRIKETHROUGH_DOUBLE_TILDE,
+        );
+        let all_mods = both | Options::STRIKETHROUGH_DOUBLE_TILDE;
+        assert_eq!(Options::from_bits_truncate(all_mods.bits() | (1 << 31)), all_mods);
+        assert_eq!(all_mods & !Options::ENABLE_MATH, all_mods);
     }
 }

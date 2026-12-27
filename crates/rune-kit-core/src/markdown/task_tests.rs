@@ -106,7 +106,7 @@ fn the_box_leaves_the_items_text_and_styles_whole() {
     assert_eq!(styled(&first, Style::Code), ["libs/tear"]);
     assert_eq!(styled(&first, Style::Em), ["em"]);
     assert_eq!(styled(&para(1), Style::Code), ["W1A"], "code right after the box");
-    assert_eq!(unpadded(&para(2).text), "a", "a `~` pairing with the box's strikes nothing");
+    assert_eq!(unpadded(&para(2).text), "a~", "a `~` after the box stays literal and strikes nothing");
     assert!(styled(&para(2), Style::Strike).is_empty());
     assert_eq!(styled(&para(3), Style::Strike), ["gone"], "strikethrough after the box still strikes");
     assert!(tasks.iter().all(|t| matches!(t, Some((TaskState::Active, _)))), "{tasks:?}");
