@@ -1,0 +1,1 @@
+- Added `TextEdit::history_group_id` so callers can detect in O(1) when an edit starts a new undo step, including after undo history reaches `MAX_HISTORY_STEPS` or its byte limit (#11912).

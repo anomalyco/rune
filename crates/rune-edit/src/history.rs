@@ -421,10 +421,12 @@ pub(super) fn push_change(history: &mut Arc<History>, rich: bool, change: Change
     let into_empty = rich && prior.empty;
     let h = Arc::make_mut(history);
     if !prior.leads {
+        let prev_group_id = h.group_id;
         for mut c in h.undo.drain(..).chain(h.redo.drain(..)) {
             c.wipe_unique_marks();
         }
         *h = History::default();
+        h.group_id = prev_group_id;
     }
     let redo_bytes: usize = h.redo.iter().map(Change::bytes).sum();
     h.sub_bytes(redo_bytes);
@@ -448,6 +450,7 @@ pub(super) fn push_change(history: &mut Arc<History>, rich: bool, change: Change
     } else {
         h.add_bytes(change.bytes());
         h.undo.push_back(change);
+        h.group_id = h.group_id.wrapping_add(1);
     }
     h.trim();
 }
@@ -477,6 +480,8 @@ pub struct History {
     pub(super) bytes: usize,
     /// Upper watermark on `bytes` guaranteeing `unique_bytes() <= HISTORY_BYTES` without rescanning.
     pub(super) trim_after_bytes: usize,
+    /// Monotonic counter incremented each time a new undo step is pushed (not when coalesced).
+    pub(super) group_id: u64,
     pub(super) run: Run,
 }
 

@@ -1,4 +1,4 @@
-use crate::TextEdit;
+use crate::{Key, KeyEvent, Mods, TextEdit};
 
 #[test]
 fn max_history_steps_and_capacity_match_undo_cap() {
@@ -19,6 +19,47 @@ fn max_history_steps_and_capacity_match_undo_cap() {
     edit.undo();
     assert_eq!(edit.history_len(), (TextEdit::MAX_HISTORY_STEPS - 1, 1));
     assert_eq!(edit.history_capacity(), TextEdit::MAX_HISTORY_STEPS);
+}
+
+#[test]
+fn history_group_id_tracks_new_steps_past_trim_and_stays_flat_on_coalesce() {
+    let mut edit = TextEdit::new("");
+    edit.focused = true;
+    assert_eq!(edit.history_group_id(), 0);
+
+    let type_str = |e: &mut TextEdit, s: &str| {
+        e.key(&KeyEvent { key: Key::Text(s.into()), mods: Mods::default() }, None);
+    };
+    type_str(&mut edit, "a");
+    let first = edit.history_group_id();
+    assert_eq!(first, 1);
+    type_str(&mut edit, "b");
+    assert_eq!(edit.history_group_id(), first, "coalesced typing keeps the same group id");
+    assert_eq!(edit.history_len(), (1, 0));
+
+    for i in 0..TextEdit::MAX_HISTORY_STEPS + 4 {
+        let prev = edit.history_group_id();
+        edit.break_history_group();
+        edit.insert(if i % 2 == 0 { "x" } else { "y" });
+        assert_eq!(edit.history_group_id(), prev + 1);
+    }
+    assert_eq!(edit.history_len(), (TextEdit::MAX_HISTORY_STEPS, 0));
+
+    let before_undo = edit.history_group_id();
+    edit.undo();
+    assert_eq!(edit.history_group_id(), before_undo);
+    edit.insert("z");
+    assert_eq!(edit.history_group_id(), before_undo + 1);
+
+    let before_replace = edit.history_group_id();
+    edit.text = "external".to_owned();
+    edit.set_caret(8);
+    edit.insert("!");
+    assert_eq!(edit.history_len(), (1, 0));
+    assert_eq!(edit.history_group_id(), before_replace + 1);
+
+    edit.clear_history();
+    assert_eq!(edit.history_group_id(), 0);
 }
 
 mod disjoint_hunk_tests {
