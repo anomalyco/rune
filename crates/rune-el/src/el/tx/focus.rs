@@ -29,6 +29,12 @@ use crate::Tx;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum SelectRequest {
     Range(String, std::ops::Range<usize>),
+    Span {
+        anchor_key: String,
+        anchor_byte: usize,
+        focus_key: String,
+        focus_byte: usize,
+    },
     All(String),
     Clear,
 }
@@ -233,6 +239,44 @@ impl Tx {
         crate::el::used::mark_selection();
         let cold = self.cold_mut();
         cold.select = Some(SelectRequest::Range(key.into(), range));
+        cold.select_from_change = false;
+    }
+
+    /// Select from byte `anchor_byte` of the [`El::selectable`] text named `anchor_key` to byte
+    /// `focus_byte` of the selectable text named `focus_key`, preserving forward or backward
+    /// direction, after this handler's commit.
+    ///
+    /// Both endpoints may name the same selectable text (including with `focus_byte < anchor_byte`
+    /// for a backward selection) or two selectable texts in the same [`El::selection_group`],
+    /// whether mounted or in unbuilt [`El::virtual_rows`] or [`El::virtualize`] rows (which are
+    /// built and pinned without scrolling). Offsets are clamped to each text and its UTF-8
+    /// character boundaries. Nothing happens when either endpoint names no selectable text or when
+    /// two distinct endpoints do not share an [`El::selection_group`].
+    pub fn select_text_span(
+        &mut self,
+        anchor_key: impl Into<String>,
+        anchor_byte: usize,
+        focus_key: impl Into<String>,
+        focus_byte: usize,
+    ) {
+        self.select_text_span_inner(anchor_key.into(), anchor_byte, focus_key.into(), focus_byte);
+    }
+
+    fn select_text_span_inner(
+        &mut self,
+        anchor_key: String,
+        anchor_byte: usize,
+        focus_key: String,
+        focus_byte: usize,
+    ) {
+        crate::el::used::mark_selection();
+        let cold = self.cold_mut();
+        cold.select = Some(SelectRequest::Span {
+            anchor_key,
+            anchor_byte,
+            focus_key,
+            focus_byte,
+        });
         cold.select_from_change = false;
     }
 
