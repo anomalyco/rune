@@ -37,6 +37,7 @@ impl BufferSizing {
 #[derive(Clone)]
 pub struct AudioInputConfig {
     device_id: Option<String>,
+    loopback: bool,
     sample_rate: u32,
     channels: u16,
     buffer_sizing: BufferSizing,
@@ -55,6 +56,7 @@ impl fmt::Debug for AudioInputConfig {
         let resolved_samples = self.buffer_sizing.resolve(self.sample_rate, self.channels);
         f.debug_struct("AudioInputConfig")
             .field("device_id", &self.device_id)
+            .field("loopback", &self.loopback)
             .field("sample_rate", &self.sample_rate)
             .field("channels", &self.channels)
             .field("buffer_capacity_samples", &resolved_samples)
@@ -70,6 +72,7 @@ impl AudioInputConfig {
     pub fn new(sample_rate: u32, channels: u16) -> Self {
         Self {
             device_id: None,
+            loopback: false,
             sample_rate,
             channels,
             buffer_sizing: BufferSizing::Samples(DEFAULT_INPUT_BUFFER_SAMPLES),
@@ -83,6 +86,18 @@ impl AudioInputConfig {
     pub fn device_id(mut self, id: impl Into<String>) -> Self {
         let cleaned = clean_device_string(&id.into());
         self.device_id = (!cleaned.is_empty()).then_some(cleaned);
+        self
+    }
+
+    /// Captures system/output-device loopback audio instead of a microphone (`false` by default).
+    ///
+    /// [`list_audio_input_devices`](super::list_audio_input_devices) stays microphone-only. When
+    /// enabled, omitting [`device_id`](Self::device_id) captures the default system output; passing
+    /// an ID targets a specific render endpoint (Windows WASAPI) or sink / `.monitor` source (Linux
+    /// PulseAudio / PipeWire). Platforms without a native loopback backend yet (including macOS and
+    /// web) return [`AudioInputError::Unsupported`].
+    pub fn loopback(mut self, enabled: bool) -> Self {
+        self.loopback = enabled;
         self
     }
 
@@ -147,6 +162,7 @@ impl AudioInputConfig {
         }
         Ok(ValidatedInputConfig {
             device_id: self.device_id,
+            loopback: self.loopback,
             sample_rate: self.sample_rate,
             channels: self.channels,
             buffer_capacity_samples,
@@ -158,6 +174,7 @@ impl AudioInputConfig {
 
 pub(crate) struct ValidatedInputConfig {
     pub(crate) device_id: Option<String>,
+    pub(crate) loopback: bool,
     pub(crate) sample_rate: u32,
     pub(crate) channels: u16,
     pub(crate) buffer_capacity_samples: usize,

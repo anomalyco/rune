@@ -6,6 +6,59 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[test]
+fn loopback_config_defaults_false_and_resolves_pulse_monitor_sources() {
+    use super::linux_sources::{
+        PA_INVALID_INDEX, PulseQuery, PulseSourceRecord, resolve_pulse_loopback_source,
+    };
+
+    assert!(!AudioInputConfig::default().validate().unwrap().loopback);
+    assert!(AudioInputConfig::default().loopback(true).validate().unwrap().loopback);
+
+    let query = PulseQuery {
+        default_source: Some("mic.0".into()),
+        sources: vec![
+            PulseSourceRecord {
+                name: "mic.0".into(),
+                description: None,
+                channels: 1,
+                sample_rate: 48_000,
+                monitor_of_sink: PA_INVALID_INDEX,
+                monitor_of_sink_name: None,
+            },
+            PulseSourceRecord {
+                name: "speakers.custom_mon".into(),
+                description: None,
+                channels: 2,
+                sample_rate: 48_000,
+                monitor_of_sink: 1,
+                monitor_of_sink_name: Some("speakers".into()),
+            },
+        ],
+    };
+
+    assert_eq!(
+        resolve_pulse_loopback_source(None, Some("speakers"), Some(&query)).as_deref(),
+        Some("speakers.custom_mon")
+    );
+    assert_eq!(
+        resolve_pulse_loopback_source(None, Some("hdmi"), Some(&query)).as_deref(),
+        Some("hdmi.monitor")
+    );
+    assert_eq!(
+        resolve_pulse_loopback_source(None, None, Some(&query)).as_deref(),
+        Some("speakers.custom_mon")
+    );
+    assert_eq!(
+        resolve_pulse_loopback_source(Some("speakers"), None, Some(&query)).as_deref(),
+        Some("speakers.custom_mon")
+    );
+    assert_eq!(
+        resolve_pulse_loopback_source(Some("speakers.custom_mon"), None, Some(&query)).as_deref(),
+        Some("speakers.custom_mon")
+    );
+    assert_eq!(resolve_pulse_loopback_source(None, None, None), None);
+}
+#[test]
 fn device_normalization_cleans_dedupes_and_sorts_default_first() {
     let raw = vec![
         AudioInputDevice {
