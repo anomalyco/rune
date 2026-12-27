@@ -1,0 +1,1 @@
+- **Deferred shaping for unwrapped fixed-pitch ASCII lines without an `AsciiShapeTable`:** fonts with AAT tables such as `morx` (including Menlo, Monaco, and Courier on macOS) now defer off-screen unwrapped plain-ASCII lines using their measured fixed-pitch advances, matching `FixedWrapCfg::from_ascii` instead of shaping the entire document on the first frame (#12013).
