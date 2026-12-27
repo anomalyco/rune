@@ -1,0 +1,1 @@
+- Replace recursive `MarkdownInline::plain_text` traversal with an explicit heap slice stack and implement iterative `Drop` for `MarkdownInline` in `rune-headless` so deeply nested inline spans extract plain text and drop in `O(1)` call stack without stack overflow (callers matching `MarkdownInline` by value should borrow or use `std::mem::take`).
