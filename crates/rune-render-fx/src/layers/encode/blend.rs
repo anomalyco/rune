@@ -6,8 +6,8 @@ use super::super::*;
 /// Ensures lazy fixed-function composite pipelines exist for every non-`Normal` [`BlendMode`]
 /// used by visible standard layers this frame, across all active target formats.
 pub(super) fn ensure_blend_mode_pipelines(renderer: &mut crate::Renderer, device: &rune_gpu::Device) {
-    const _: () = assert!(BlendMode::COUNT <= 16);
-    let mut mode_bits = 0u16;
+    const _: () = assert!(BlendMode::COUNT <= 32);
+    let mut mode_bits = 0u32;
     let Some(fx) = renderer.layers.fx.layers_ref() else { return };
     for l in &fx.plan {
         if l.planned == Planned::Hidden || l.blend_mode.is_normal() {
@@ -20,7 +20,7 @@ pub(super) fn ensure_blend_mode_pipelines(renderer: &mut crate::Renderer, device
         {
             continue;
         }
-        mode_bits |= 1u16 << l.blend_mode.as_u8();
+        mode_bits |= 1u32 << l.blend_mode.as_u8();
     }
     if mode_bits == 0 {
         return;
@@ -37,7 +37,7 @@ pub(super) fn ensure_blend_mode_pipelines(renderer: &mut crate::Renderer, device
         }
     }
     for mode in BlendMode::ALL {
-        if (mode_bits & (1u16 << mode.as_u8())) == 0 {
+        if (mode_bits & (1u32 << mode.as_u8())) == 0 {
             continue;
         }
         for &fmt in &formats {
@@ -52,16 +52,16 @@ pub(super) fn ensure_blend_modes_for_format(
     device: &rune_gpu::Device,
     format: rune_gpu::TextureFormat,
 ) {
-    let mut mode_bits = 0u16;
+    let mut mode_bits = 0u32;
     let Some(fx) = renderer.layers.fx.layers_ref() else { return };
     for &(_, mode, _) in &fx.blend_pipelines {
-        mode_bits |= 1u16 << mode.as_u8();
+        mode_bits |= 1u32 << mode.as_u8();
     }
     if mode_bits == 0 {
         return;
     }
     for mode in BlendMode::ALL {
-        if (mode_bits & (1u16 << mode.as_u8())) != 0 {
+        if (mode_bits & (1u32 << mode.as_u8())) != 0 {
             ensure_blend_mode_pipeline(renderer, device, format, mode);
         }
     }

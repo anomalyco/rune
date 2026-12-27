@@ -313,22 +313,22 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
         device: &rune_gpu::Device,
         plus_lighter: bool,
     ) {
-        const _: () = assert!(BlendMode::COUNT <= 16);
-        let mut mode_bits = 0u16;
+        const _: () = assert!(BlendMode::COUNT <= 32);
+        let mut mode_bits = 0u32;
         let Some(fx) = self.layers.fx.layers_ref() else {
             return;
         };
         for l in &fx.plan {
             if l.planned != Planned::Hidden && l.scroll_fade_blur.is_some() {
-                mode_bits |= 1u16 << l.blend_mode.as_u8();
+                mode_bits |= 1u32 << l.blend_mode.as_u8();
             }
         }
         if mode_bits == 0 {
             return;
         }
-        mode_bits |= 1u16 << BlendMode::Normal.as_u8();
+        mode_bits |= 1u32 << BlendMode::Normal.as_u8();
         if plus_lighter {
-            mode_bits |= 1u16 << BlendMode::PlusLighter.as_u8();
+            mode_bits |= 1u32 << BlendMode::PlusLighter.as_u8();
         }
         let layer_fmt = self.layer_format();
         let main_fmt = self.format;
@@ -352,7 +352,7 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
             });
         cache.ensure_pass1(device, layer_fmt);
         for mode in BlendMode::ALL {
-            if (mode_bits & (1u16 << mode.as_u8())) == 0 {
+            if (mode_bits & (1u32 << mode.as_u8())) == 0 {
                 continue;
             }
             cache.ensure_pass2(device, main_fmt, mode);
