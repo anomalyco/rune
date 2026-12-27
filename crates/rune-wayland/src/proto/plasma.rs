@@ -48,6 +48,7 @@ pub mod org_kde_kwin_appmenu {
     }
 }
 
+#[cfg(feature = "kde-blur")]
 pub mod org_kde_kwin_blur_manager {
     use super::*;
     pub const REQ_CREATE_OPCODE: u16 = 0; pub const REQ_CREATE_SINCE: u32 = 1;
@@ -67,6 +68,7 @@ pub mod org_kde_kwin_blur_manager {
     }
 }
 
+#[cfg(feature = "kde-blur")]
 pub mod org_kde_kwin_blur {
     use super::*;
     pub const REQ_COMMIT_OPCODE: u16 = 0; pub const REQ_COMMIT_SINCE: u32 = 1;

@@ -8,7 +8,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["a11y-tree", "aat", "accessibility", "animated", "animated-icons", "app-drag", "autohint", "bmp", "cpu-boot", "css-grid", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "icons", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "memory-inspect", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "terminal-grid", "text-edit", "text-full", "text-selection", "tt-hinting", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image?/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present?/default", "rune-render-core?/default", "rune-render-fx?/default", "rune-text/default", "rune-transfer?/default"]
+default = ["a11y-tree", "aat", "accessibility", "animated", "animated-icons", "app-drag", "autohint", "bmp", "cpu-boot", "css-grid", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "icons", "jpeg", "json", "jspi", "kde-blur", "layer-effects", "macos-media", "macos-standard-menus", "media", "memory-inspect", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "terminal-grid", "text-edit", "text-full", "text-selection", "tt-hinting", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image?/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present?/default", "rune-render-core?/default", "rune-render-fx?/default", "rune-text/default", "rune-transfer?/default"]
 # JSON serialization and parsing via first-party `rune-json` in `rune`, `rune-core`, `rune-edit`,
 # `rune-el`, `rune-runtime`, `rune-image`, and `rune-vector` (`prefs::Prefs`,
 # `Theme::from_json` / `Theme::from_value`, Bodymovin/dotLottie JSON parsing,
@@ -429,6 +429,11 @@ wayland-csd-frame = []
 # Linux/Wayland compatibility feature (no-op, implies `wayland-csd-frame`). Rune's GPU Linux
 # system headerbar always renders the window title without `sctk-adwaita` or `ab_glyph`.
 wayland-csd-title = ["wayland-csd-frame"]
+# Linux/Wayland: legacy KDE KWin behind-window blur fallback (`org_kde_kwin_blur_manager` /
+# `org_kde_kwin_blur`, used on KDE Plasma 5.x–6.6.x when `ext_background_effect_v1` is absent).
+# On by default; disable with `default-features = false` to omit the KDE blur protocol bindings
+# and fallback wiring while keeping `ext_background_effect_v1`. No effect on other platforms.
+kde-blur = ["rune-wayland/kde-blur", "rune-host?/kde-blur"]
 # Linux/Wayland: opt-in automatic same-window SDR <-> HDR10 swap-chain switching when a visible
 # PQ or HLG native-surface video is drawn. Promotes the Vulkan Wayland surface to `Rgb10a2Unorm`
 # with `SurfaceColorSpace::Bt2100Pq` when advertised, composes UI and video in linear

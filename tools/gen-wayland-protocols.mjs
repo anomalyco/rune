@@ -89,6 +89,8 @@ const CORE_PROTOCOLS = new Set([
   "fractional-scale-v1.xml",
 ]);
 const EXTENDED_CFG = '#[cfg(feature = "wayland")]';
+const KDE_BLUR_INTERFACES = new Set(["org_kde_kwin_blur_manager", "org_kde_kwin_blur"]);
+const KDE_BLUR_CFG = '#[cfg(feature = "kde-blur")]';
 
 const TARGET_XMLS = [
   "wayland.xml",
@@ -563,6 +565,7 @@ function main() {
       if (!iface) throw new Error(`missing interface ${n} for bucket ${bucket}`);
       assigned.add(n);
       const code = emitInterface(iface);
+      if (KDE_BLUR_INTERFACES.has(n)) return `${KDE_BLUR_CFG}\n${code}`;
       return isMixed && !coreInterfaces.has(n) ? `${EXTENDED_CFG}\n${code}` : code;
     }).join("\n\n");
     const content = (isMixed ? mixedHeader : header) + body + "\n";
@@ -581,12 +584,17 @@ function main() {
   const allReexports = Object.entries(BUCKETS)
     .flatMap(([b, names]) => {
       const coreNames = names.filter((n) => coreInterfaces.has(n));
-      const extNames = names.filter((n) => !coreInterfaces.has(n));
+      const extNames = names.filter((n) => !coreInterfaces.has(n) && !KDE_BLUR_INTERFACES.has(n));
+      const kdeBlurNames = names.filter((n) => KDE_BLUR_INTERFACES.has(n));
       const lines = [];
       if (coreNames.length > 0) lines.push(`    pub use super::${b}::{${coreNames.join(", ")}};`);
       if (extNames.length > 0) {
         lines.push(`    ${EXTENDED_CFG}`);
         lines.push(`    pub use super::${b}::{${extNames.join(", ")}};`);
+      }
+      if (kdeBlurNames.length > 0) {
+        lines.push(`    ${KDE_BLUR_CFG}`);
+        lines.push(`    pub use super::${b}::{${kdeBlurNames.join(", ")}};`);
       }
       return lines;
     })
@@ -595,7 +603,7 @@ function main() {
     .map((n) =>
       coreInterfaces.has(n)
         ? `    &all::${n}::${upper(n)}_DESC,`
-        : `    ${EXTENDED_CFG}\n    &all::${n}::${upper(n)}_DESC,`,
+        : `    ${KDE_BLUR_INTERFACES.has(n) ? KDE_BLUR_CFG : EXTENDED_CFG}\n    &all::${n}::${upper(n)}_DESC,`,
     )
     .join("\n");
   const coreIfaceCount = [...assigned].filter((n) => coreInterfaces.has(n)).length;

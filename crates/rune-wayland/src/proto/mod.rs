@@ -46,7 +46,9 @@ pub(crate) mod all {
     #[cfg(feature = "wayland")]
     pub use super::wlr::{zwlr_layer_shell_v1, zwlr_layer_surface_v1, zwlr_data_control_manager_v1, zwlr_data_control_device_v1, zwlr_data_control_source_v1, zwlr_data_control_offer_v1, zwlr_virtual_pointer_v1, zwlr_virtual_pointer_manager_v1};
     #[cfg(feature = "wayland")]
-    pub use super::plasma::{org_kde_kwin_appmenu_manager, org_kde_kwin_appmenu, org_kde_kwin_blur_manager, org_kde_kwin_blur};
+    pub use super::plasma::{org_kde_kwin_appmenu_manager, org_kde_kwin_appmenu};
+    #[cfg(feature = "kde-blur")]
+    pub use super::plasma::{org_kde_kwin_blur_manager, org_kde_kwin_blur};
 }
 
 #[cfg(test)]
@@ -195,8 +197,8 @@ pub(crate) static ALL_INTERFACES: &[&crate::types::Interface] = &[
     &all::org_kde_kwin_appmenu_manager::ORG_KDE_KWIN_APPMENU_MANAGER_DESC,
     #[cfg(feature = "wayland")]
     &all::org_kde_kwin_appmenu::ORG_KDE_KWIN_APPMENU_DESC,
-    #[cfg(feature = "wayland")]
+    #[cfg(feature = "kde-blur")]
     &all::org_kde_kwin_blur_manager::ORG_KDE_KWIN_BLUR_MANAGER_DESC,
-    #[cfg(feature = "wayland")]
+    #[cfg(feature = "kde-blur")]
     &all::org_kde_kwin_blur::ORG_KDE_KWIN_BLUR_DESC,
 ];

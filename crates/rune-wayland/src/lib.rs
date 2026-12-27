@@ -335,7 +335,7 @@ pub mod wlr {
     }
 }
 
-/// KDE Plasma protocol family (2 protocols; requires `wayland`).
+/// KDE Plasma protocol family (`appmenu` requires `wayland`; `blur` requires `kde-blur`).
 #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm")), feature = "wayland"))]
 pub mod plasma {
     pub mod appmenu {
@@ -345,6 +345,7 @@ pub mod plasma {
             };
         }
     }
+    #[cfg(feature = "kde-blur")]
     pub mod blur {
         pub mod client {
             pub use crate::proto::all::{
