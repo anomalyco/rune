@@ -115,11 +115,9 @@ impl RuntimeCore {
             && self.allowed(i)
             && let Some(inp) = self.tree.node(i).input.as_deref()
             && inp.access.is_some()
-            && inp.edit.focused
-            && inp.edit.preedit().is_none()
+            && let Some((a, b)) = super::field_touch_range(&inp.edit)
         {
             let read_only = self.is_node_read_only(i);
-            let (a, b) = inp.edit.range();
             let path = self.tree.node(i).path.clone();
             match handle {
                 Handle::Caret if !read_only => {
@@ -298,11 +296,25 @@ impl RuntimeCore {
         if geom_point.is_none() && layout_point.is_none() {
             return false;
         }
+        // Dragging the caret handle mid-composition commits the preedit first, just like a tap in
+        // the field; the layout being hit already shows the composed text in place.
+        let mut finished_ime = false;
+        if handle == Handle::Caret && self.composing(app) {
+            let mut one = self.transaction(app);
+            one.commit = one.commit.instant();
+            self.finish_ime_before_edit(app, &mut one);
+            self.latch_requests(app, &mut one);
+            merge(&mut self.frame.pending, one);
+            finished_ime = !self.composing(app);
+            if finished_ime {
+                self.commit.dirty = true;
+            }
+        }
         let s = self.env.scale;
         let (changed, has_sel) = {
             let Some(e) = access(app.states()) else {
                 self.touch_handle_release();
-                return false;
+                return finished_ime;
             };
             e.set_single_line(single);
             if inp_secure && !e.is_secure() {
@@ -312,7 +324,7 @@ impl RuntimeCore {
                 e.set_revealed(rev);
             }
             if e.preedit().is_some() {
-                return false;
+                return finished_ime;
             }
             let mut e = input_click::EditOverrideGuard::new(e, overrides);
             let Some(h) = input_click::resolve_input_hit(
@@ -322,7 +334,7 @@ impl RuntimeCore {
                 s,
                 single,
             ) else {
-                return false;
+                return finished_ime;
             };
             let at = input_click::unit_at(&e, h, Unit::Char).0;
             let before = (e.anchor, e.focus);
@@ -370,7 +382,7 @@ impl RuntimeCore {
         }
         #[cfg(not(any(target_os = "linux", any(test, feature = "test-helpers"))))]
         let _ = (node_secure, has_sel);
-        changed
+        changed || finished_ime
     }
 
     /// Moves a grabbed `El::selectable` handle to view point `(x, y)`, stopping short of the

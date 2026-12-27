@@ -8,10 +8,14 @@ use crate::{Cx, El, Env, Key, KeyEvent, Runtime, TextStyle, col, text_input};
 
 use super::editor;
 use super::ime_window::{
-    ImeEdit, ImeWindow, SelectionState, WindowSync, apply_ime_edit, byte_to_utf16, utf16_len,
-    utf16_to_byte_ceil, utf16_to_byte_floor,
+    ImeEdit, ImeWindow, SelectionState, WindowSync, apply_ime_edit, byte_to_utf16,
+    finish_before_text_input, utf16_len, utf16_to_byte_ceil, utf16_to_byte_floor,
 };
-use super::input::{KEYCODE_ENTER, TextInputAction, apply_text_input, map_key_event};
+use super::input::{
+    KEYCODE_DPAD_DOWN, KEYCODE_DPAD_LEFT, KEYCODE_DPAD_RIGHT, KEYCODE_DPAD_UP, KEYCODE_ENTER,
+    KEYCODE_MOVE_END, KEYCODE_MOVE_HOME, TextInputAction, apply_text_input,
+    apply_text_input_with_driver, map_key, map_key_event,
+};
 use super::machine::{self, Effect, Event, State};
 
 #[test]
@@ -811,5 +815,91 @@ fn huge_document_stays_bounded_and_oversized_selection_degrades_cleanly() {
     let _ = h.step_frame();
     assert_eq!(h.rt.state.edit.text, "fresh");
     assert_eq!(h.ime_window.window_text().as_deref(), Some("fresh"));
+}
+
+#[test]
+fn navigation_keys_finish_composing_region_at_visible_cursor() {
+    fn send_key(h: &mut TestHost, code: i32) {
+        let mapped = map_key(code, 0, 0, 0).expect("mapped key");
+        let action = TextInputAction::mapped_key_down(mapped, false);
+        let ime_window = &mut h.ime_window;
+        let accepted = h.rt.with_scoped_driver(|core, app| {
+            let mut ok = finish_before_text_input(core, ime_window, &action);
+            ok |= apply_text_input_with_driver(core, app, action);
+            ok
+        });
+        assert!(accepted);
+    }
+
+    fn compose_at(h: &mut TestHost, caret: i32, start: i32, end: i32) {
+        assert!(h.ime_edit(ImeEdit::SetSelection { start: caret, end: caret }));
+        let _ = h.step_frame();
+        assert!(h.ime_edit(ImeEdit::SetComposingRegion { start, end }));
+        let _ = h.step_frame();
+        assert!(h.ime_window.is_composing());
+    }
+
+    let text = "hello wonderful world of cursors";
+    let mut h = TestHost::new(text);
+    let _ = h.focus_at(20.0);
+
+    // Three Left presses from "hello w|onderful" cross out of the composed word without
+    // duplicating or misplacing "wonderful".
+    compose_at(&mut h, 7, 6, 15);
+    assert_eq!(h.rt.state.edit.preedit(), Some(("wonderful", Some((1, 1)))));
+    let non_nav = TextInputAction::key_down(KeyEvent::from(Key::Text("x".into())), false);
+    assert!(!finish_before_text_input(h.rt.core_mut(), &mut h.ime_window, &non_nav));
+    assert!(h.ime_window.is_composing());
+
+    for _ in 0..3 {
+        send_key(&mut h, KEYCODE_DPAD_LEFT);
+    }
+    let (_, sync) = h.step_frame();
+    assert_eq!(h.rt.state.edit.text, text);
+    assert!(h.rt.state.edit.preedit().is_none());
+    assert_eq!(h.rt.state.edit.range(), (4, 4));
+    assert!(!h.ime_window.is_composing());
+    assert!(!sync.restart_input);
+    assert_eq!(
+        sync.update_selection,
+        Some(SelectionState { sel_start: 4, sel_end: 4, composing_start: -1, composing_end: -1 }),
+    );
+
+    // Right, Home, and End commit at the visible cursor before moving (single line so Home/End
+    // agree across host key platforms).
+    let single = "hello wonderful";
+    let mut s = TestHost::new(single);
+    let _ = s.focus_at(20.0);
+    for (code, expected) in [
+        (KEYCODE_DPAD_RIGHT, 10),
+        (KEYCODE_MOVE_HOME, 0),
+        (KEYCODE_MOVE_END, 15),
+    ] {
+        compose_at(&mut s, 9, 6, 15);
+        send_key(&mut s, code);
+        let _ = s.step_frame();
+        assert_eq!(s.rt.state.edit.text, single);
+        assert!(s.rt.state.edit.preedit().is_none());
+        assert_eq!(s.rt.state.edit.range(), (expected, expected));
+    }
+
+    // Down and Up likewise commit at the visible cursor before moving between lines.
+    let multi = "hello wonderful\nsecond line";
+    let mut m = TestHost::new(multi);
+    let _ = m.focus_at(20.0);
+
+    compose_at(&mut m, 9, 6, 15);
+    send_key(&mut m, KEYCODE_DPAD_DOWN);
+    let _ = m.step_frame();
+    assert_eq!(m.rt.state.edit.text, multi);
+    assert!(m.rt.state.edit.preedit().is_none());
+    assert!(m.rt.state.edit.range().0 >= 16);
+
+    compose_at(&mut m, 19, 16, 22);
+    send_key(&mut m, KEYCODE_DPAD_UP);
+    let _ = m.step_frame();
+    assert_eq!(m.rt.state.edit.text, multi);
+    assert!(m.rt.state.edit.preedit().is_none());
+    assert!(m.rt.state.edit.range().0 <= 15);
 }
 

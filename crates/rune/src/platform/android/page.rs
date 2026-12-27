@@ -552,9 +552,11 @@ impl AndroidPage for TypedPage {
         }
         let mut action = Some(action);
         let mut accepted = false;
+        let window = &mut self.ime_window;
         self.state.with_driver(&mut |core, app| {
             if let Some(action) = action.take() {
-                accepted = input::apply_text_input_with_driver(core, app, action);
+                accepted = ime_window::finish_before_text_input(core, window, &action);
+                accepted |= input::apply_text_input_with_driver(core, app, action);
             }
         });
         accepted
