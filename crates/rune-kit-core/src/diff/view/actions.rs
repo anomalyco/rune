@@ -51,6 +51,18 @@ impl<S: 'static> DiffView<S> {
         self
     }
 
+    /// Hashes `version` into every memoised row's version (lines, notes, and hidden-lines gaps)
+    /// so rows rebuild when values captured by closures passed to `DiffView` change, while keeping
+    /// element identity, scroll position, and keyboard focus intact.
+    pub fn handlers_version(mut self, version: impl std::hash::Hash) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        1u8.hash(&mut h);
+        version.hash(&mut h);
+        self.handlers_version = h.finish();
+        self
+    }
+
     /// Called when a click, shift-click or drag on the line numbers ends, with the selection.
     pub fn on_select(mut self, f: impl Fn(&mut S, Option<LineRange>, &mut Tx) + 'static) -> Self {
         self.handlers.on_select = Some(Rc::new(f));

@@ -692,3 +692,122 @@ fn wrapped_long_unbroken_string_continues_on_next_row() {
         );
     }
 }
+
+#[test]
+fn handlers_version_rebuilds_memoised_rows_keeping_focus_and_scroll() {
+    struct App {
+        panes: [DiffState; 2],
+        pane: usize,
+        use_version: bool,
+        fetches: Vec<(usize, usize)>,
+        comments: Vec<usize>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let pane = s.pane;
+        let mut dv = DiffView::new(move |a: &App| &a.panes[pane], move |a: &mut App| &mut a.panes[pane])
+            .focusable(true)
+            .on_fetch_text(move |a: &mut App, f, _| a.fetches.push((pane, f)))
+            .on_comment(move |a: &mut App, _, _| a.comments.push(pane));
+        if s.use_version {
+            dv = dv.handlers_version(pane);
+        }
+        col().w_full().h_full().child(dv.build(s, &k))
+    }
+
+    let old: String = (1..=60).map(|i| format!("line {i}\n")).collect();
+    let mut new_lines: Vec<String> = (1..=60).map(|i| format!("line {i}\n")).collect();
+    new_lines[9] = "changed 10\n".into();
+    for (i, line) in new_lines.iter_mut().enumerate().take(50).skip(20) {
+        *line = format!("changed {}\n", i + 1);
+    }
+    let patch = FileDiff::from_texts("src/a.rs", &old, &new_lines.concat()).patch();
+    let files = crate::diff::parse(&patch);
+
+    // Without handlers_version, moving DiffState to pane 1 leaves the memoised gap row bound to pane 0.
+    let mut stale = Runtime::new(
+        App {
+            panes: [DiffState::new(files.clone()), DiffState::default()],
+            pane: 0,
+            use_version: false,
+            fetches: Vec::new(),
+            comments: Vec::new(),
+        },
+        view,
+        (720.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    stale.frame(0.0);
+    settle(&mut stale);
+    stale.update(|s, _| {
+        s.panes[1] = std::mem::take(&mut s.panes[0]);
+        s.pane = 1;
+    });
+    stale.frame(0.0);
+    settle(&mut stale);
+    assert!(stale.find("diff/scroll/rows/df0.g0/inner/all").is_some());
+    stale.click("diff/scroll/rows/df0.g0/inner/all");
+    assert!(stale.state.fetches.is_empty(), "without handlers_version, stale pane-0 closure sees no diff");
+
+    // With handlers_version, gap and line rows pick up pane 1's closures while focus and scroll stay.
+    let mut rt = Runtime::new(
+        App {
+            panes: [DiffState::new(files), DiffState::default()],
+            pane: 0,
+            use_version: true,
+            fetches: Vec::new(),
+            comments: Vec::new(),
+        },
+        view,
+        (720.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_tab_visits_controls(true);
+    rt.frame(0.0);
+    settle(&mut rt);
+    rt.key(rune::KeyEvent::from(rune::Key::Tab));
+    settle(&mut rt);
+    let diff_focused = |rt: &Runtime<App>| rt.elements().into_iter().any(|e| e.key.as_deref() == Some("diff") && e.focused);
+    assert!(diff_focused(&rt), "diff root should take focus");
+
+    rt.update(|s, _| {
+        s.panes[1] = std::mem::take(&mut s.panes[0]);
+        s.pane = 1;
+    });
+    rt.frame(0.0);
+    settle(&mut rt);
+    assert!(diff_focused(&rt), "changing handlers_version must keep focus");
+
+    rt.click("diff/scroll/rows/df0.g0/inner/all");
+    assert_eq!(rt.state.fetches, vec![(1, 0)], "gap row must invoke pane 1's on_fetch_text");
+
+    let plus = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.ends_with("/plus") && e.rect[1] > 40.0 && e.rect[1] + e.rect[3] < 280.0)
+        .expect("visible line comment button");
+    let (px, py) = (plus.rect[0] + plus.rect[2] * 0.5, plus.rect[1] + plus.rect[3] * 0.5);
+    rt.pointer_move(px, py);
+    settle(&mut rt);
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    settle(&mut rt);
+    assert_eq!(rt.state.comments, vec![1], "line row must invoke pane 1's on_comment");
+
+    rt.wheel(300.0, 150.0, -160.0);
+    settle(&mut rt);
+    let rows_top = |rt: &Runtime<App>| rt.elements().into_iter().find(|e| !e.exiting && e.path.ends_with("diff/scroll/rows")).expect("rows element").rect[1];
+    let rows_y = rows_top(&rt);
+    assert!(rows_y < -20.0, "expected diff to scroll down, got rows_y={rows_y}");
+    rt.update(|s, _| {
+        s.panes[0] = std::mem::take(&mut s.panes[1]);
+        s.pane = 0;
+    });
+    rt.frame(0.0);
+    settle(&mut rt);
+    let rows_y_after = rows_top(&rt);
+    assert!(
+        (rows_y_after - rows_y).abs() < 0.5,
+        "changing handlers_version must keep scroll position: before={rows_y}, after={rows_y_after}"
+    );
+}

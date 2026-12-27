@@ -1,0 +1,1 @@
+- **`rune-kit` `DiffView::handlers_version`:** Added `DiffView::handlers_version(impl Hash)` to fold caller-supplied closure capture dependencies into memoised line, note, and hidden-lines gap row versions without resetting element identity, scroll position, or keyboard focus (#12926).

@@ -298,6 +298,7 @@ pub struct DiffView<S> {
     a11y_line_labels: bool,
     look: look::LookSpec,
     labels: Option<labels::LabelsFn>,
+    handlers_version: u64,
     scroll_bar: DiffScrollBar,
     scroll_offset: Option<Rc<dyn Fn(ScrollPos)>>,
     handlers: DiffHandlers<S>,
@@ -325,6 +326,7 @@ impl<S: 'static> DiffView<S> {
             a11y_line_labels: true,
             look: look::LookSpec::default(),
             labels: None,
+            handlers_version: 0,
             scroll_bar: DiffScrollBar::None,
             scroll_offset: None,
             handlers: DiffHandlers::new(Rc::new(get), Rc::new(get_mut)),
@@ -430,6 +432,7 @@ impl<S: 'static> DiffView<S> {
             a11y_line_labels: self.a11y_line_labels,
             labels: self.labels,
             labels_version,
+            handlers_version: self.handlers_version,
             scroll_bar,
             scroll_offset: self.scroll_offset,
             find_colors,
@@ -490,6 +493,7 @@ struct View {
     a11y_line_labels: bool,
     labels: Option<labels::LabelsFn>,
     labels_version: u64,
+    handlers_version: u64,
     scroll_bar: Option<ScrollBarStyle>,
     scroll_offset: Option<Rc<dyn Fn(ScrollPos)>>,
     find_colors: Option<FindHighlightColors>,
@@ -638,7 +642,7 @@ impl View {
         };
         let key_buf = k.format_buf();
         let key = key_buf.as_str();
-        let base_ver = ((self.look.version, st.rev, st.view_width().to_bits(), self.labels_version, self.a11y_line_labels), self.line_numbers);
+        let base_ver = ((self.look.version, st.rev, st.view_width().to_bits(), self.labels_version, self.a11y_line_labels), self.line_numbers, self.handlers_version);
         let el = match r {
             Row::File(f) => self.file_header(s, st, f as usize, false),
             Row::Note(f) => {
@@ -669,7 +673,7 @@ impl View {
                         highlights.version(),
                         st.syntax_version(r),
                     ),
-                    (self.line_numbers, self.wrap_indent, self.word_break),
+                    (self.line_numbers, self.wrap_indent, self.word_break, self.handlers_version),
                 );
                 memo(key, version, move || self.line(s, st, i, highlights, marked))
             }
