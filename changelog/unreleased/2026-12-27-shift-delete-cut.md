@@ -1,0 +1,1 @@
+- Text input and editable grids: recognize `Shift+Delete` (with Shift alone) as clipboard cut on Windows and Linux via `KeyEvent::edit_command_on`, matching `Ctrl+X` (including empty-selection, read-only, secure-field, and extended-modifier behavior) and leaving macOS, bare `Delete`, and extra-modifier chords unchanged.

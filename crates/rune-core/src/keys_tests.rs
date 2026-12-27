@@ -238,6 +238,36 @@ fn edit_command_recognizes_shift_and_ctrl_insert_off_macos_only() {
 }
 
 #[test]
+fn edit_command_recognizes_shift_delete_off_macos_only() {
+    let del = |mods: Mods| KeyEvent { key: Key::Delete, mods };
+    let cases = [
+        // Shift+Delete cuts on Windows and Linux, never on macOS.
+        (del(Mods { shift: true, ..Mods::default() }), [None, Some('x'), Some('x')]),
+        // Bare Delete is not a cut shortcut on any platform.
+        (del(Mods::default()), [None, None, None]),
+        // Extra or non-Shift modifiers leave Delete out of edit_command.
+        (del(Mods { shift: true, ctrl: true, cmd: true, ..Mods::default() }), [None, None, None]),
+        (del(Mods { shift: true, ctrl: true, ..Mods::default() }), [None, None, None]),
+        (del(Mods { shift: true, cmd: true, ..Mods::default() }), [None, None, None]),
+        (del(Mods { shift: true, alt: true, ..Mods::default() }), [None, None, None]),
+        (del(Mods { shift: true, logo: true, ..Mods::default() }), [None, None, None]),
+        (del(Mods { ctrl: true, ..Mods::default() }), [None, None, None]),
+        (del(Mods { alt: true, ..Mods::default() }), [None, None, None]),
+        (del(Mods { logo: true, ..Mods::default() }), [None, None, None]),
+    ];
+    for (ev, want) in cases {
+        for (idx, platform) in PLATFORMS.into_iter().enumerate() {
+            assert_eq!(
+                ev.edit_command_on(platform),
+                want[idx],
+                "{ev:?} on {platform:?}"
+            );
+        }
+        assert_eq!(ev.edit_command(), ev.edit_command_on(KeyPlatform::current()), "{ev:?}");
+    }
+}
+
+#[test]
 fn browser_platform_detects_windows_mac_and_linux_with_uad_precedence() {
     let cases = [
         // Windows: userAgentData.platform and navigator.platform variants.

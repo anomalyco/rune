@@ -521,15 +521,8 @@ impl GridEditState {
             Some((cur, cur))
         };
 
-        // Delete / Backspace clear editable cells in the intersected selection range.
-        if no_cmd && matches!(ev.key, Key::Delete | Key::Backspace) {
-            return match target_range {
-                Some((lo, hi)) => GridEditKeyAction::ClearRange(lo, hi),
-                None => GridEditKeyAction::Ignored,
-            };
-        }
-
-        // Clipboard shortcuts: Copy (Cmd/Ctrl+C / Ctrl+Insert), Cut (Cmd/Ctrl+X), Paste (Cmd/Ctrl+V / Shift+Insert).
+        // Clipboard shortcuts: Copy (Cmd/Ctrl+C / Ctrl+Insert), Cut (Cmd/Ctrl+X / Shift+Delete),
+        // Paste (Cmd/Ctrl+V / Shift+Insert). Checked before Delete so Shift+Delete cuts off macOS.
         let ext_mod = { let ms = tx.key_modifier_state(); ms.hyper() || ms.xkb_meta() };
         if (ev.is_command('c') && !ev.mods.shift && !ev.mods.alt)
             || (!ext_mod && ev.edit_command_on(tx.key_platform()) == Some('c'))
@@ -539,12 +532,15 @@ impl GridEditState {
                 None => GridEditKeyAction::Ignored,
             };
         }
-        if ev.is_command('x') && !ev.mods.shift && !ev.mods.alt {
+        if (ev.is_command('x') && !ev.mods.shift && !ev.mods.alt)
+            || (!ext_mod && ev.edit_command_on(tx.key_platform()) == Some('x'))
+        {
             return match target_range {
                 Some((lo, hi)) => GridEditKeyAction::CutRange(lo, hi),
                 None => GridEditKeyAction::Ignored,
             };
         }
+
         if (ev.is_command('v') && !ev.mods.shift && !ev.mods.alt)
             || (ev.key == Key::Insert && ev.mods.shift && no_cmd)
         {
@@ -553,6 +549,14 @@ impl GridEditState {
                     origin: lo,
                     range: Some((lo, hi)),
                 },
+                None => GridEditKeyAction::Ignored,
+            };
+        }
+
+        // Delete / Backspace clear editable cells in the intersected selection range.
+        if no_cmd && matches!(ev.key, Key::Delete | Key::Backspace) {
+            return match target_range {
+                Some((lo, hi)) => GridEditKeyAction::ClearRange(lo, hi),
                 None => GridEditKeyAction::Ignored,
             };
         }
