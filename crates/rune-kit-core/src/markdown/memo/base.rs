@@ -54,7 +54,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
         stable_block_paths: _, on_visible_blocks: _, on_visible_blocks_key: _,
         src: _, key: _, stream_key: _, style: _, block_keys: _, highlights, dialect, input_transform: _, reveal, reveal_unit, reveal_caret: _, streaming, streaming_motion, windowed,
         on_link: _, on_link_secondary: _, on_link_hover: _, link_keys: _, link_menu, link_look: _, link_help: _,
-        on_task: _, tasks_read_only, link_ring: _, link_targets: _, code_link: _, text_links: _, inline_text, inline_text_key: _, selectable, word_at, copy_source: _, copy_html: _, mono_tab_columns,
+        on_task: _, tasks_read_only, link_ring: _, link_targets: _, code_link: _, text_links: _, inline_text, inline_text_key: _, selectable, word_at, copy_source: _, copy_source_with: _, copy_html: _, mono_tab_columns,
         scroll_wide, wrap_code: _, wrap_anywhere, tentative: _, highlighter: _,
         renderers: _, diagram_frame: _, diagram_frame_key: _,
         code_frame: _, code_frame_key: _, diff_frame: _, code_wrap: _, code_wrap_key: _,
