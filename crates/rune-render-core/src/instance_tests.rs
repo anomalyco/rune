@@ -176,13 +176,27 @@ fn disjoint_fold_fails_closed_on_translucent_lcd_overlap_count_rounded_rot_and_n
         assert_eq!(marks.len(), list.len(), "{label}: marks alignment");
     };
 
-    // 1. Translucent scope (`scope.fill[3] < 1.0`) stays isolated (0-LSB SDR quantization parity).
+    // 1. Translucent scope (`scope.fill[3] < 1.0`) folds pairwise-disjoint non-LCD leaves inline
+    //    via `scale_opacity`, while overlapping translucent leaves stay isolated.
     let mut faded = base_scope;
     faded.fill[3] = 0.65;
+    {
+        let r0 = rect(10.0, 10.0, 16.0, 16.0);
+        let r1 = rect(60.0, 10.0, 16.0, 16.0);
+        let mut list = vec![faded, r0, r1];
+        let mut marks = vec![10, 20, 30];
+        end_layer(&mut list, &mut [], &mut marks, 0, 0);
+        assert_eq!(list.len(), 2, "disjoint translucent scope must fold inline");
+        assert_eq!(marks, vec![20, 30]);
+        let mut want0 = r0;
+        want0.clip = faded.clip;
+        want0.scale_opacity(0.65);
+        assert_eq!(bytemuck::bytes_of(&list[0]), bytemuck::bytes_of(&want0));
+    }
     assert_stays_open(
-        "translucent_scope",
+        "translucent_overlapping",
         faded,
-        &[rect(10.0, 10.0, 16.0, 16.0), rect(60.0, 10.0, 16.0, 16.0)],
+        &[rect(10.0, 10.0, 20.0, 16.0), rect(20.0, 10.0, 20.0, 16.0)],
     );
 
     // 2. Atlas LCD glyph (`radii[0] > 0.5`) and Windfoil outline LCD glyph stay isolated.
