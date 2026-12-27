@@ -395,7 +395,7 @@ impl RuneApplicationDelegate {
 
         if self.ivars().activate_ignoring_other_apps {
             window_activation_hack(&app);
-            app.activate_ignoring_other_apps(true);
+            app.activate();
         }
 
         if !self.ivars().init_dispatched.get() {

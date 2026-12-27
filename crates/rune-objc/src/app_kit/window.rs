@@ -310,6 +310,14 @@ impl NSWindow {
         from_objc_bool(ok)
     }
 
+    /// Returns `true` if the window is on the currently active Space (`isOnActiveSpace`).
+    #[inline]
+    pub fn is_on_active_space(&self) -> bool {
+        // SAFETY: `self` is a valid `NSWindow`.
+        let ok: BOOL = unsafe { msg_send![self.as_objc_ptr(), isOnActiveSpace] };
+        from_objc_bool(ok)
+    }
+
     /// Returns `true` if the window is the key window (`isKeyWindow`).
     #[inline]
     pub fn is_key_window(&self) -> bool {
