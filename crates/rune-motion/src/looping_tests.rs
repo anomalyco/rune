@@ -701,6 +701,28 @@ fn slide_piecewise_dwell_remaining_handles_lead_mid_wrap_delay_retime_and_coolin
 }
 
 #[test]
+fn slide_steps_dwell_remaining_wakes_on_step_boundaries() {
+    use crate::StepPosition;
+    let spec = LoopSpec::slide(1.0, [0.0, 0.0], [-1.0, 0.0]).easing(Easing::Steps(8, StepPosition::End));
+    let mut track = LoopTrack::new(spec, 0.0);
+    assert!((track.dwell_remaining(0.0).unwrap() - 0.125).abs() < 1e-9);
+    assert!((track.dwell_remaining(0.05).unwrap() - 0.075).abs() < 1e-9);
+    assert!((track.dwell_remaining(0.125).unwrap() - 0.125).abs() < 1e-9);
+    assert!((track.dwell_remaining(0.9).unwrap() - 0.1).abs() < 1e-9);
+    assert!((track.dwell_remaining(1.0).unwrap() - 0.125).abs() < 1e-9);
+    assert_eq!(track.dwell_remaining(1.0 - 1e-12), None);
+    let paced = LoopTrack::new(spec.fps(8.0), 0.0);
+    assert!((paced.dwell_remaining(0.05).unwrap() - 0.075).abs() < 1e-9);
+    let fin = LoopTrack::with_times(spec, 2, 0.0);
+    assert!((fin.dwell_remaining(1.9).unwrap() - 0.1).abs() < 1e-9);
+    assert_eq!(fin.dwell_remaining(2.0), None);
+    let one = LoopTrack::new(LoopSpec::slide(2.0, [0.0, 0.0], [-1.0, 0.0]).easing(Easing::Steps(1, StepPosition::Start)), 0.0);
+    assert!((one.dwell_remaining(0.0).unwrap() - 2.0).abs() < 1e-9);
+    track.enabled(false, 0.2);
+    assert_eq!(track.dwell_remaining(0.25), None);
+}
+
+#[test]
 fn essential_builder_defaults_off_and_survives_fps_and_easing() {
     const BEATS: &[Beat] = &[Beat::new(0.0).opacity(0.2), Beat::new(1.0).opacity(1.0)];
     const SHADOWS: &[ShadowBeat] = &[ShadowBeat::new(0.0), ShadowBeat::new(1.0)];
