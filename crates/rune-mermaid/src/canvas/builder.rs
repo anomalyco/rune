@@ -21,7 +21,7 @@ pub(crate) const MAX_DASH_STEPS: usize = 20_000;
 /// so a small diagram with many long dashed lines cannot exhaust memory.
 pub(crate) const MAX_SCENE_DASH_STEPS: usize = 65_536;
 
-thread_local! {
+rune_core::tls::thread_local! {
     static SVG_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
