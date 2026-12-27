@@ -453,6 +453,7 @@ pub mod memo {
     mod deferred_tests;
     mod regression_tests;
     mod key_digest_tests;
+    mod retained_erased_tests;
     mod retained_move_tests;
     mod retained_regression_tests;
     mod retained_tests;
