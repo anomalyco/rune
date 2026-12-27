@@ -387,7 +387,7 @@ test('generated index.html in --watch mode starts wasm without navigator.gpu', a
         // reload.js must call window.__runeDevSave() right before location.reload(), and still
         // reload when __runeDevSave is absent or throws.
         const reloadJs = readFileSync(join(ws.out, 'reload.js'), 'utf8');
-        const runReload = async (makeDevSave) => {
+        const runReload = async (makeDevSave, makeDevReload) => {
             const events = [];
             let tick = null;
             let cleared = false;
@@ -402,10 +402,14 @@ test('generated index.html in --watch mode starts wasm without navigator.gpu', a
                 reloadJs,
             );
             const devSave = makeDevSave ? makeDevSave(events) : undefined;
+            const devReload = makeDevReload ? makeDevReload(events) : undefined;
+            const win = {};
+            if (devSave !== undefined) win.__runeDevSave = devSave;
+            if (devReload !== undefined) win.__runeDevReload = devReload;
             fn(
                 { currentScript: { src: 'http://localhost:8000/reload.js' } },
                 { href: 'http://localhost:8000/', reload() { events.push('reload'); } },
-                devSave === undefined ? {} : { __runeDevSave: devSave },
+                win,
                 async () => ({ text: async () => stamps.shift() ?? '101-2' }),
                 (cb) => { tick = cb; return 42; },
                 (id) => { if (id === 42) cleared = true; },
@@ -430,6 +434,32 @@ test('generated index.html in --watch mode starts wasm without navigator.gpu', a
         });
         assert.deepEqual(throwingHook.events, ['save-throw', 'reload']);
 
+        // In-page swap keeps the polling timer alive and skips location.reload() when it returns true.
+        const swapped = await runReload(
+            (events) => () => { events.push('save'); },
+            (events) => async (stamp) => { events.push(`swap:${stamp}`); return true; },
+        );
+        assert.deepEqual(swapped.events, ['save', 'swap:101-2']);
+        assert.equal(swapped.cleared, false);
+
+        // Returning false or throwing from __runeDevReload falls back to location.reload().
+        const swapFallback = await runReload(
+            (events) => () => { events.push('save'); },
+            (events) => async () => { events.push('swap-false'); return false; },
+        );
+        assert.deepEqual(swapFallback.events, ['save', 'swap-false', 'reload']);
+        assert.equal(swapFallback.cleared, true);
+
+        const swapThrow = await runReload(
+            (events) => () => { events.push('save'); },
+            (events) => async () => { events.push('swap-throw'); throw new Error('init failed'); },
+        );
+        assert.deepEqual(swapThrow.events, ['save', 'swap-throw', 'reload']);
+        assert.equal(swapThrow.cleared, true);
+
+        const prevDevReload = globalThis.__runeDevReload;
+        const prevDevTeardown = globalThis.__runeDevTeardown;
+        const prevDevSave = globalThis.__runeDevSave;
         const imported = [];
         const initArgs = [];
         const result = await runGeneratedScript(html, {
@@ -449,6 +479,22 @@ test('generated index.html in --watch mode starts wasm without navigator.gpu', a
         assert.match(initArgs[0].module_or_path, /^\.\/app_bg\.wasm\?v=\d+$/);
         assert.equal(result.removed, true);
         assert.deepEqual(result.errors, []);
+        try {
+            assert.equal(typeof globalThis.__runeDevReload, 'function');
+            delete globalThis.__runeDevTeardown;
+            assert.equal(await globalThis.__runeDevReload('102-3'), false);
+            const swapOrder = [];
+            globalThis.__runeDevSave = () => { swapOrder.push('save'); };
+            globalThis.__runeDevTeardown = async () => { swapOrder.push('teardown'); return true; };
+            assert.equal(await globalThis.__runeDevReload('102-3\n'), true);
+            assert.deepEqual(swapOrder, ['save', 'teardown']);
+            assert.equal(imported[1], './app.js?v=102-3');
+            assert.equal(initArgs[1].module_or_path, './app_bg.wasm?v=102-3');
+        } finally {
+            if (prevDevReload === undefined) delete globalThis.__runeDevReload; else globalThis.__runeDevReload = prevDevReload;
+            if (prevDevTeardown === undefined) delete globalThis.__runeDevTeardown; else globalThis.__runeDevTeardown = prevDevTeardown;
+            if (prevDevSave === undefined) delete globalThis.__runeDevSave; else globalThis.__runeDevSave = prevDevSave;
+        }
     } finally {
         if (child && child.pid) {
             if (process.platform === 'win32') {

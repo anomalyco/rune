@@ -16,6 +16,8 @@ extern "C" {
     fn clear_dev_state(key: &str);
     #[wasm_bindgen(js_name = installDevStateSave)]
     fn install_dev_state_save(callback: &js_sys::Function) -> js_sys::Function;
+    #[wasm_bindgen(js_name = installDevTeardown)]
+    fn install_dev_teardown(request_exit: &js_sys::Function) -> js_sys::Function;
 }
 
 /// App-scoped `sessionStorage` key for this web page, app title, and optional canvas id.
@@ -73,4 +75,46 @@ pub(super) fn install(key: String, running: Weak<RefCell<Option<super::Running>>
         cleanup_dispose.call0(&JsValue::UNDEFINED).ok();
     });
     Guard { dispose, _panic_cleanup, _closure: closure }
+}
+
+/// Unregisters `window.__runeDevTeardown` when `Browser` exits or panics, resolving any in-flight
+/// in-page dev-swap teardown promise once `Browser::exiting` finishes releasing DOM and GPU state.
+pub(super) struct TeardownGuard {
+    finish: js_sys::Function,
+    done: bool,
+    _panic_cleanup: super::panic_hook::CleanupGuard,
+    _closure: Closure<dyn Fn() -> bool>,
+}
+
+impl TeardownGuard {
+    /// Signals that `Browser::exiting` completed cleanly so `reload.js` can start the new module.
+    pub(super) fn complete(mut self) {
+        self.done = true;
+        self.finish.call1(&JsValue::UNDEFINED, &JsValue::TRUE).ok();
+    }
+}
+
+impl Drop for TeardownGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            self.finish.call1(&JsValue::UNDEFINED, &JsValue::FALSE).ok();
+        }
+    }
+}
+
+/// Installs `window.__runeDevTeardown` for a primary web app so `--dev --watch` can request a
+/// clean event-loop exit and swap the Wasm module in place without reloading the page.
+pub(super) fn install_teardown(proxy: rune_window::event_loop::EventLoopProxy<super::Wake>) -> TeardownGuard {
+    let closure = Closure::<dyn Fn() -> bool>::new(move || {
+        if super::panic_hook::is_panicked() {
+            return false;
+        }
+        proxy.send_event(super::Wake::DevTeardown).is_ok()
+    });
+    let finish = install_dev_teardown(closure.as_ref().unchecked_ref());
+    let cleanup_finish = finish.clone();
+    let _panic_cleanup = super::panic_hook::register_cleanup(move || {
+        cleanup_finish.call1(&JsValue::UNDEFINED, &JsValue::FALSE).ok();
+    });
+    TeardownGuard { finish, done: false, _panic_cleanup, _closure: closure }
 }

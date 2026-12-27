@@ -165,9 +165,15 @@ when a build changes it, and the generated page dynamically cache-busts `app.js`
 instead). A failed build leaves the page as it was. Each build stages its files in `.next`,
 renames them into place, and prunes stale build-managed artifacts while preserving custom files
 (such as an unmarked `index.html`, `favicon.ico`, or `_headers`), so a page loading mid-build
-gets one build's `app.js` and `app_bg.wasm`. Reloading resets the app's state unless the app
-opts in with `App::dev_state(save, restore)`, which carries opaque bytes across `--dev --watch`
-reloads via `sessionStorage` (no-op in release builds).
+gets one build's `app.js` and `app_bg.wasm`. Under `--dev --watch` (single-module builds), the
+generated page swaps the rebuilt Wasm module in place without calling `location.reload()`: it
+pre-fetches `app.js` and streams/compiles `app_bg.wasm` while the current frame stays visible,
+saves `App::dev_state`, cleanly exits the running instance through `window.__runeDevTeardown`,
+and boots the new module while keeping the document and loaded `document.fonts` intact (falling
+back to a full page reload if teardown or startup fails). Swapping still resets app state unless
+the app opts in with `App::dev_state(save, restore)`, which carries opaque bytes across
+`--dev --watch` swaps and reloads via `sessionStorage` (no-op in release builds; see
+`examples/web-hello`).
 
 ## Dual-variant compatibility builds (`--dual-gpu`, deprecated)
 

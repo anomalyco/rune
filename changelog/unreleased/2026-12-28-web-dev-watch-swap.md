@@ -1,0 +1,1 @@
+- Web: `scripts/web-build.sh --dev --watch` now swaps rebuilt single-module Wasm builds in place without a full page reload (pre-compiling the new module, saving `App::dev_state`, and cleanly tearing down the previous instance via `window.__runeDevTeardown`, with full-reload fallback), and `examples/web-hello` opts into `App::dev_state`.

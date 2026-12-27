@@ -104,3 +104,52 @@ export function installDevStateSave(callback) {
         }
     };
 }
+
+// Registers `requestExit` as `window.__runeDevTeardown(timeoutMs = 2000) -> Promise<boolean>`
+// so `scripts/web-build.sh --dev --watch` can cleanly shut down and swap the running Wasm module
+// in place without calling `location.reload()`. Returns a scoped `finish(ok)` function: passing
+// `true` detaches the hook and resolves any in-flight teardown with `true`; passing `false`
+// detaches and resolves with `false` (for drop or panic cleanup).
+export function installDevTeardown(requestExit) {
+    let active = true;
+    let pending = null;
+    let timer = null;
+    const settle = (ok) => {
+        if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+        }
+        const resolve = pending;
+        pending = null;
+        if (resolve) resolve(Boolean(ok));
+    };
+    const hook = (timeoutMs = 2000) => {
+        if (!active || pending) return Promise.resolve(false);
+        return new Promise((resolve) => {
+            pending = resolve;
+            const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 2000;
+            timer = setTimeout(() => settle(false), ms);
+            let accepted = false;
+            try {
+                accepted = requestExit() === true;
+            } catch {
+                accepted = false;
+            }
+            if (!accepted) settle(false);
+        });
+    };
+    try {
+        globalThis.__runeDevTeardown = hook;
+    } catch {}
+    return (ok = false) => {
+        if (active) {
+            active = false;
+            try {
+                if (globalThis.__runeDevTeardown === hook) {
+                    delete globalThis.__runeDevTeardown;
+                }
+            } catch {}
+        }
+        settle(ok);
+    };
+}

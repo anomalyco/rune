@@ -40,6 +40,48 @@ impl Default for State {
     }
 }
 
+fn save_dev_state(state: &State) -> Vec<u8> {
+    let mut out = Vec::new();
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        let Ok(len) = u32::try_from(s.len()) else { return };
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    push_str(&mut out, &state.draft.text);
+    let Ok(count) = u32::try_from(state.messages.len()) else { return Vec::new() };
+    out.extend_from_slice(&count.to_le_bytes());
+    for message in &state.messages {
+        push_str(&mut out, message);
+    }
+    out
+}
+
+fn restore_dev_state(state: &mut State, bytes: Vec<u8>) {
+    fn read_u32(slice: &mut &[u8]) -> Option<u32> {
+        let (head, tail) = slice.split_first_chunk::<4>()?;
+        *slice = tail;
+        Some(u32::from_le_bytes(*head))
+    }
+    fn read_string(slice: &mut &[u8]) -> Option<String> {
+        let len = usize::try_from(read_u32(slice)?).ok()?;
+        let (head, tail) = slice.split_at_checked(len)?;
+        *slice = tail;
+        std::str::from_utf8(head).ok().map(str::to_owned)
+    }
+    let mut cursor = bytes.as_slice();
+    let Some(draft) = read_string(&mut cursor) else { return };
+    let Some(count) = read_u32(&mut cursor).and_then(|n| usize::try_from(n).ok()) else { return };
+    if count > 4096 { return; }
+    let mut messages = Vec::with_capacity(count.min(cursor.len() / 4));
+    for _ in 0..count {
+        let Some(message) = read_string(&mut cursor) else { return };
+        messages.push(message);
+    }
+    if !cursor.is_empty() { return; }
+    state.draft = TextEdit::new(draft);
+    state.messages = messages;
+}
+
 fn send(state: &mut State, tx: &mut Tx) {
     if state.draft.text.trim().is_empty() { return; }
     state.messages.push(state.draft.text.clone());
@@ -117,7 +159,8 @@ pub fn start() {
     if image_proof::enabled() { image_proof::run(); return; }
     #[cfg(target_arch = "wasm32")]
     if image_proof::scaled_enabled() { image_proof::run_scaled(); return; }
-    let app = rune::App::new(AppSpec::new("Messages", (390.0, 760.0), State::default, view));
+    let app = rune::App::new(AppSpec::new("Messages", (390.0, 760.0), State::default, view))
+        .dev_state(save_dev_state, restore_dev_state);
     #[cfg(target_arch = "wasm32")]
     let app = app.on_frame_drawn(|rt| {
         record_frame_drawn(rt.state.messages.len(), rt.elements().len());
