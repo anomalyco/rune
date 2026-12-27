@@ -1,0 +1,1 @@
+- **Keep `trailing_on_last_line` inside `max_lines` text (`rune-runtime`, #12019).** Measure wrapped `max_lines` text leaves that carry `trailing_on_last_line` against their clamped, elided layout (via `layout_clamped_final`) and drawn text so the measured height includes an overflow line whenever the ellipsis-filled last line no longer fits the trailing child.
