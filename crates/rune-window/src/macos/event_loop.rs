@@ -667,6 +667,7 @@ impl<T: Send + 'static> MacOsEventLoop<T> {
             EventLoopError::Os(OsError::new("on macOS, EventLoop must be created on the main thread"))
         })?;
         try_claim_event_loop(&EVENT_LOOP_CREATED)?;
+        super::view_ime::disable_default_quoted_keystroke_binding();
 
         // SAFETY: `mtm` proves main-thread execution.
         let app = unsafe { NSApplication::shared_application() };

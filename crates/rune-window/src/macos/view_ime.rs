@@ -9,11 +9,12 @@ use rune_objc::app_kit::{
     NSEvent, NSEventModifierFlags, NSEventType, NSTextInputContext, NSView,
 };
 use rune_objc::foundation::{
-    NSArray, NSAttributedString, NSMutableAttributedString, NSNotFound, NSNumber,
+    NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString, NSNotFound, NSNumber,
+    NSUserDefaults,
 };
 use rune_objc::{
-    AnyObject, NSPoint, NSRange, NSRect, NSSize, NSString, NSUInteger, Retained, Sel, class,
-    msg_send, sel,
+    AnyObject, NSPoint, NSRange, NSRect, NSSize, NSString, NSUInteger, Retained, Sel,
+    autoreleasepool, class, msg_send, sel,
 };
 
 use super::DEVICE_ID;
@@ -29,6 +30,30 @@ use crate::platform::macos::MacosImeDocument;
 use crate::window::ImePurpose;
 
 pub(crate) use super::ime::*;
+
+/// User-default key AppKit's `NSKeyBindingManager` reads for its quoted-keystroke prefix
+/// (defaulting to `"^q"` when unset).
+pub(crate) const QUOTED_KEYSTROKE_BINDING_KEY: &str = "NSQuotedKeystrokeBinding";
+
+/// Registers an empty [`QUOTED_KEYSTROKE_BINDING_KEY`] in `defaults`'s registration domain so
+/// AppKit's built-in `^q` quoted-keystroke binding does not swallow `⌃Q` in `NSTextInputContext`,
+/// while keeping any explicit user preference in the application or global domain intact.
+pub(crate) fn disable_default_quoted_keystroke_binding_in(defaults: &NSUserDefaults) {
+    autoreleasepool(|| {
+        let key = NSString::from_str(QUOTED_KEYSTROKE_BINDING_KEY);
+        let empty = NSString::from_str("");
+        // SAFETY: Both `key` and `empty` are live non-null `NSString` pointers (`NSCopying`).
+        let values = unsafe { NSDictionary::from_pairs(&[key.as_objc_ptr()], &[empty.as_objc_ptr()]) };
+        // SAFETY: `values` maps an `NSString` key to an `NSString` value (property-list types);
+        // `registerDefaults:` updates only the volatile in-memory registration domain.
+        unsafe { defaults.register_defaults(&values) };
+    });
+}
+
+/// Disables AppKit's built-in `^q` quoted-keystroke binding in `NSUserDefaults.standardUserDefaults`.
+pub(crate) fn disable_default_quoted_keystroke_binding() {
+    disable_default_quoted_keystroke_binding_in(&NSUserDefaults::standard_user_defaults());
+}
 
 /// Converts UTF-16 code unit offset `utf16` into a UTF-8 byte offset within `text`.
 pub(crate) fn byte_of(text: &str, utf16: usize) -> usize {
