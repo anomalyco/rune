@@ -199,6 +199,7 @@ fn diff_visual_rare_extra(
         blend_mode,
         layer_filter,
         layer_mips,
+        layer_isolated,
         paint_contain,
         motion_snaps,
         reflow_motion,
@@ -333,6 +334,7 @@ fn diff_visual_rare_extra(
     cmp_eq!(a.blend_mode, blend_mode, "blend_mode");
     cmp_eq!(a.layer_filter, layer_filter, "layer_filter");
     cmp_eq!(a.layer_mips, layer_mips, "layer_mips");
+    cmp_eq!(a.layer_isolated, layer_isolated, "layer_isolated");
     cmp_opt_eq!(a.paint_contain, paint_contain, "paint_contain");
     cmp_eq!(a.motion_snaps, motion_snaps, "motion_snaps");
     cmp_eq!(a.reflow_motion, reflow_motion, "reflow_motion");

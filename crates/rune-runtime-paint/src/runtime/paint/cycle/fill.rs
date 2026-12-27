@@ -98,6 +98,7 @@ fn ancestors_plain(rt: &RuntimeCore, parent: Option<usize>) -> bool {
             || !an.vis.blend_mode().is_normal()
             || !an.vis.layer_filter().is_linear()
             || an.vis.layer_mips()
+            || an.vis.layer_isolated()
             || !an.vis.cutouts.is_empty()
             || an.vis.cold.get().is_some_and(|vc| {
                 vc.shader.is_some()
@@ -142,6 +143,7 @@ fn node_is_plain_fill_leaf(rt: &RuntimeCore, n: &Node, node_id: NodeId) -> bool 
         && n.vis.blend_mode().is_normal()
         && n.vis.layer_filter().is_linear()
         && !n.vis.layer_mips()
+        && !n.vis.layer_isolated()
         && n.vis.cutouts.is_empty()
         && n.vis.gradient.is_none()
         && n.vis.radial.is_none()

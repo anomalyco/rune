@@ -265,6 +265,12 @@ impl Visual {
         self.cold.rare_get().is_some_and(|r| r.layer_mips)
     }
 
+    /// Whether this element explicitly isolates its subtree offscreen ([`El::layer_isolated`](crate::El::layer_isolated), default `false`).
+    #[inline]
+    #[doc(hidden)] pub fn layer_isolated(&self) -> bool {
+        self.cold.rare_get().is_some_and(|r| r.layer_isolated)
+    }
+
     /// Resolves the composed 5×4 sRGB colour matrix for this element (`own` applied first, then
     /// `inherited`), returning `None` when the result is identity.
     #[inline]

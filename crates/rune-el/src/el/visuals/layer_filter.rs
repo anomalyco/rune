@@ -83,4 +83,32 @@ impl El {
         self.vis.cold_mut().layer_mips = true;
         self
     }
+
+    /// Group this element and its subtree into an isolated offscreen layer composited normally
+    /// onto its parent (equivalent to CSS `isolation: isolate`, default `false`).
+    ///
+    /// Blend modes and Porter-Duff operations inside the subtree (such as
+    /// [`BlendMode::DstOut`](crate::BlendMode::DstOut)) act only on this group's own pixels
+    /// instead of reading or erasing the backdrop behind it, without changing opacity or adding
+    /// a filter. Passing `false` leaves cold visual storage unallocated when unset.
+    ///
+    /// ```
+    /// use rune::el;
+    ///
+    /// let group = el().size(120.0, 60.0).layer_isolated(true);
+    /// drop(group);
+    /// ```
+    pub fn layer_isolated(mut self, isolated: bool) -> Self {
+        if !isolated {
+            if self.vis.cold.rare_get().is_some_and(|r| r.layer_isolated)
+                && let Some(r) = self.vis.cold.rare_get_mut_if_some()
+            {
+                r.layer_isolated = false;
+            }
+            return self;
+        }
+        rune_core::render_used::mark_layer_isolation();
+        self.vis.cold_mut().layer_isolated = true;
+        self
+    }
 }

@@ -1,0 +1,1 @@
+- Added `El::layer_isolated(bool)` to group an element's subtree into an isolated offscreen layer composited normally (CSS `isolation: isolate`) without changing opacity or adding a filter, stored in `VisualRareExtra` with zero hot-struct growth (Closes #11005).
