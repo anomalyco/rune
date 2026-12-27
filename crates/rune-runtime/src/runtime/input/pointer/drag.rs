@@ -14,6 +14,27 @@ impl RuntimeCore {
         let _ = self.cancel_pointer_unended_with(true);
     }
 
+    /// Like [`Self::cancel_pointer`], preserving an active in-app payload drag owned by this
+    /// window (along with its hover/preview and held primary mouse button) while cancelling any
+    /// unrelated pointer/touch captures. Used on Wayland when `wl_data_device.start_drag` causes
+    /// the compositor to emit `wl_keyboard.leave` or `wl_touch.cancel` while its DnD grab owns
+    /// drop and cancellation.
+    #[doc(hidden)] pub fn cancel_pointer_keep_app_drag(&mut self) {
+        if !self.owns_active_app_drag() {
+            self.cancel_pointer();
+            return;
+        }
+        self.cancel_touch_contacts_keep_app_drag();
+        self.cancel_raw_touches();
+        self.cancel_gesture_arena();
+        self.clear_observed_pointer_down();
+        self.release_pointer_lock();
+        self.cancel_pointer_gestures_inner(true);
+        self.pointer.clear_non_primary_buttons_down();
+        self.pointer.gesture_owners.clear();
+        self.drag_files_leave();
+    }
+
     /// Like [`Self::cancel_pointer`], returning any phased gesture owners left `Owned` after
     /// `cancel_touch_contacts(false)` (no `Ended` was synthesized because the touch contacts had
     /// already lifted or the gesture came from a trackpad).
@@ -60,13 +81,17 @@ impl RuntimeCore {
     /// tint capture without clearing `buttons_down`, `gesture_owners`, `pointer.pos`, pointer
     /// lock, or file-drag hover (used when cancelling touch contacts for a modal opening).
     #[doc(hidden)] pub fn cancel_pointer_gestures(&mut self) {
+        self.cancel_pointer_gestures_inner(false);
+    }
+
+    #[doc(hidden)] pub fn cancel_pointer_gestures_inner(&mut self, keep_app_drag: bool) {
         // differs from dev: a cancelled press cannot pair with a click after refocusing.
         self.cancel_touch_hold();
         self.cancel_long_press();
         let _ = self.cancel_mouse_scroll_drag();
         self.host.titlebar.clear();
         self.pointer.autoscroll_cancel();
-        self.cancel_drag();
+        let _ = self.cancel_drag_inner(false, keep_app_drag);
         self.drop_drag_out_request();
         self.release_handle_drag();
         self.edit.clear_input_click();
@@ -113,7 +138,13 @@ impl RuntimeCore {
     }
 
     fn cancel_drag_with(&mut self, escaped: bool) -> bool {
-        if self.cancel_app_drag_with(escaped) { return true; }
+        self.cancel_drag_inner(escaped, false)
+    }
+
+    #[doc(hidden)] pub fn cancel_drag_inner(&mut self, escaped: bool, keep_app_drag: bool) -> bool {
+        if !(keep_app_drag && self.owns_active_app_drag()) && self.cancel_app_drag_with(escaped) {
+            return true;
+        }
         if self.cancel_edge_drag_with(escaped) { return true; }
         if self.cancel_long_press_drag_with(escaped) { return true; }
         if self.cancel_mouse_scroll_drag().is_some() { return true; }
