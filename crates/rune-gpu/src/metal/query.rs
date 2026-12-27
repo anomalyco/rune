@@ -578,7 +578,10 @@ pub(super) fn encode_write_timestamp_direct(
             attachment.set_start_of_encoder_sample_index(MTLCounterDontSample);
             attachment.set_end_of_encoder_sample_index(query_index as usize);
         }
-        let Some(blit) = shared.blit_encoder_with_descriptor(cb, &d, "write_timestamp") else {
+        // SAFETY: `rec.pass_buffer()` closed any active encoder on uncommitted `cb`, and `d`
+        // references validated `sample_buf` and `query_index`.
+        let Some(blit) = (unsafe { shared.blit_encoder_with_descriptor(cb, &d, "write_timestamp") })
+        else {
             rec.poison("Metal could not create a timestamp blit command encoder");
             return;
         };
@@ -587,7 +590,8 @@ pub(super) fn encode_write_timestamp_direct(
         // Apple Silicon elides empty blit passes (leaving sample = 0); a 4-byte fill into our
         // tracked scratch buffer forces execution and orders consecutive `write_timestamp` calls.
         blit.fill_buffer(&scratch.0, NSRange::new(0, 4), 1);
-        blit.end_encoding();
+        // SAFETY: `blit` was created above and is ended once here.
+        unsafe { blit.end_encoding() };
         rec.keep.push(raw_arc);
         rec.keep.push(scratch);
     });
