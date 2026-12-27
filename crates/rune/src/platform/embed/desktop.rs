@@ -353,7 +353,7 @@ impl<S: 'static> LayerHost<S> {
         core.configure_runtime(rt.core_mut(), now);
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(host_wake.clone());
-        Ok(Self { core, compositor: None, clipboard: None, frame_capture, observability: Default::default(), stage_seq: 0, wake: host_wake, rt })
+        Ok(Self { core, compositor: None, clipboard: None, frame_capture, observability: Default::default(), wake: host_wake, rt })
     }
 
     /// Attaches a configured [`App`](crate::App) and GPU surface to a desktop native window handle
@@ -453,7 +453,7 @@ impl<S: 'static> LayerHost<S> {
         core.configure_runtime(rt.core_mut(), now);
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(host_wake.clone());
-        let mut host = Self { core, compositor: None, clipboard: None, frame_capture, observability: Default::default(), stage_seq: 0, wake: host_wake, rt };
+        let mut host = Self { core, compositor: None, clipboard: None, frame_capture, observability: Default::default(), wake: host_wake, rt };
         host.set_observability(observability, None);
         if let Some(compositor) = compositor {
             host.set_boxed_compositor(compositor);

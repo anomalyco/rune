@@ -474,8 +474,7 @@ pub struct LayerHost<S: 'static> {
     compositor: Option<Box<dyn Compositor<S>>>,
     clipboard: Option<crate::clipboard::Client>,
     frame_capture: crate::frame::capture::CaptureClient,
-    observability: crate::frame::stage::HostObservability,
-    stage_seq: u64,
+    observability: embed_frame::EmbedObservability,
     wake: Waker,
     rt: Box<Runtime<S>>,
 }
@@ -519,7 +518,7 @@ impl<S: 'static> LayerHost<S> {
         obs: crate::frame::stage::WindowObservability,
         window: Option<&str>,
     ) {
-        self.observability = crate::frame::stage::new_host_observability(obs, window);
+        self.observability.set(obs, window);
     }
 
     pub(crate) fn enable_system_clipboard(&mut self) {
@@ -631,7 +630,9 @@ impl<S: 'static> LayerHost<S> {
         }
         _ = self.receive_clipboard();
         _ = self.receive_frame_captures();
-        let out = embed_frame::run_embed_frame_at(self, target);
+        let obs = self.observability.begin(self.suspended());
+        let out = embed_frame::run_embed_frame_in_scope(self, target);
+        self.observability.finish(obs, &out, target, self.rt.core());
         self.flush_clipboard();
         out
     }
@@ -656,14 +657,6 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
     #[cfg(target_vendor = "apple")]
     fn steps_before_acquire(&self) -> bool {
         self.core.gpu.backend() == rune_gpu::Backend::Metal && !self.core.gpu.is_lost()
-    }
-    fn scope_frame_stages(&mut self) -> crate::frame::stage::StageScopeGuard {
-        let seq = (!self.suspended() && self.observability.wants_stages()).then(|| {
-            let seq = self.stage_seq;
-            self.stage_seq = self.stage_seq.wrapping_add(1);
-            seq
-        });
-        self.observability.scope_stages(seq)
     }
     fn surface_health_mut(&mut self) -> &mut EmbedSurfaceHealth { &mut self.core.surface_health }
     fn renderer_srgb_blend(&self) -> bool { self.core.renderer.srgb_blend() }
