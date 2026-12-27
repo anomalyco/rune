@@ -489,39 +489,8 @@ pub(crate) fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
         || matches!(ip, std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()))
 }
 
-/// Answers every request on `addr` (keep it loopback) with a fresh [`snapshot`] as JSON.
-pub fn serve(addr: std::net::SocketAddr) -> std::io::Result<std::net::SocketAddr> {
-    use std::io::{ErrorKind, Read, Write};
-    let listener = std::net::TcpListener::bind(addr)?;
-    let bound = listener.local_addr()?;
-    std::thread::Builder::new().name("procwatch-http".into()).spawn(move || {
-        for stream in listener.incoming() {
-            let mut stream = match stream {
-                Ok(stream) => stream,
-                Err(err) => {
-                    if err.kind() != ErrorKind::Interrupted {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    continue;
-                }
-            };
-            if !stream.peer_addr().is_ok_and(|p| is_loopback_ip(p.ip())) {
-                continue;
-            }
-            stream.set_read_timeout(Some(Duration::from_secs(1))).ok();
-            stream.set_write_timeout(Some(Duration::from_secs(1))).ok();
-            let _bytes = stream.read(&mut [0; 1024]).unwrap_or(0);
-            let json = snapshot().map(|s| s.to_json());
-            let body = json.as_deref().unwrap_or("null");
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            ).ok();
-        }
-    })?;
-    Ok(bound)
-}
+mod serve;
+pub use serve::serve;
 
 #[cfg(test)]
 mod tests;

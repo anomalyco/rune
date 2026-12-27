@@ -1,0 +1,1 @@
+- `procwatch`: harden `serve()` to reject non-loopback bind addresses, parse bounded HTTP headers (requiring `GET`/`HEAD`, a matching loopback `Host`, and rejecting cross-origin `Origin`/`Sec-Fetch-Site`), and handle up to 8 concurrent clients with short timeouts.
