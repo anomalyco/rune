@@ -46,7 +46,7 @@ impl RuntimeCore {
         let key = look.key;
         let [pad_x, pad_y] = look.padding;
         let (vw, vh) = self.viewport;
-        let margin = look.margin;
+        let margin = if look.margin.is_finite() { look.margin.max(0.0) } else { 0.0 };
         let wrap = look.max_w.unwrap_or(vw - 2.0 * margin - 2.0 * pad_x).max(1.0);
         // Each row (`El::help_row`) is its words, then its keycaps.
         let mut rows = Vec::new();
@@ -118,9 +118,14 @@ impl RuntimeCore {
                 ((e[0] + e[2] - w) * 0.5, y, placed)
             }
         };
-        let x = x.clamp(margin, (vw - w - margin).max(margin));
-        let y = y.clamp(margin, (vh - h - margin).max(margin));
+        let max_x = (vw - w - margin).max(margin);
+        let max_y = (vh - h - margin).max(margin);
+        let x = if x.is_finite() { x.clamp(margin, max_x) } else { margin };
+        let y = if y.is_finite() { y.clamp(margin, max_y) } else { margin };
         let full = [x * s, y * s, w * s, h * s].map(|v| v.round());
+        if !full.iter().all(|v| v.is_finite()) || full[2] < 0.0 || full[3] < 0.0 {
+            return [0.0; 4];
+        }
         // Scales about the middle of the edge facing the element (Kobalte's transform origin).
         let k = scale;
         let pivot = if x >= e[2] {
@@ -174,7 +179,7 @@ impl RuntimeCore {
                     let hb = (look.arrow * s).min((hi - lo).max(0.0) * 0.5);
                     (hb > 0.0).then(|| {
                         let (cmin, cmax) = (lo + hb, hi - hb);
-                        let cx = if cmin >= cmax { (lo + hi) * 0.5 } else { ((e[0] + e[2]) * 0.5 * s).clamp(cmin, cmax) };
+                        let cx = if cmin < cmax { ((e[0] + e[2]) * 0.5 * s).clamp(cmin, cmax) } else { (lo + hi) * 0.5 };
                         let (base_y, tip_y) = if placed == crate::Side::Top {
                             (full[1] + full[3], full[1] + full[3] + hb)
                         } else {
@@ -188,7 +193,7 @@ impl RuntimeCore {
                     let hb = (look.arrow * s).min((hi - lo).max(0.0) * 0.5);
                     (hb > 0.0).then(|| {
                         let (cmin, cmax) = (lo + hb, hi - hb);
-                        let cy = if cmin >= cmax { (lo + hi) * 0.5 } else { ((e[1] + e[3]) * 0.5 * s).clamp(cmin, cmax) };
+                        let cy = if cmin < cmax { ((e[1] + e[3]) * 0.5 * s).clamp(cmin, cmax) } else { (lo + hi) * 0.5 };
                         let (base_x, tip_x) = if placed == crate::Side::Left {
                             (full[0] + full[2], full[0] + full[2] + hb)
                         } else {

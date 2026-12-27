@@ -1,0 +1,1 @@
+- **Guard tooltip placement and brightness filtering against non-finite floats (`rune-el`, `rune-runtime`):** Sanitize non-finite `HelpLook::gap` and `HelpLook::margin` values to `0.0`, guard tooltip box and arrow bounds before clamping in `draw_tooltip_pose`, and skip non-finite alpha or brightness values in `scale_premul_brightness` (closes #12323, #12314).

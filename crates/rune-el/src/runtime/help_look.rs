@@ -210,12 +210,13 @@ impl HelpLook {
     }
     /// Points between the element and its tooltip, under it or over it (Kobalte's `gutter`).
     pub fn gap(mut self, g: f32) -> Self {
+        let g = if g.is_finite() { g } else { 0.0 };
         self.gap = [g, g];
         self
     }
     /// How far the tooltip keeps inside the window's edges (a popper's overflow padding).
     pub fn margin(mut self, m: f32) -> Self {
-        self.margin = m.max(0.0);
+        self.margin = if m.is_finite() { m.max(0.0) } else { 0.0 };
         self
     }
     /// Seconds the pointer rests on an element before its tooltip shows, in place of the
@@ -322,5 +323,22 @@ mod tests {
         assert_eq!(light.key.ink, light.ink.alpha(0.7));
         let light_ratio = contrast(light.ink, light.fill);
         assert!(light_ratio > 16.0, "expected light contrast > 16.0, got {light_ratio:.2}");
+    }
+}
+
+#[cfg(test)]
+mod nan_guard_tests {
+    use super::HelpLook;
+
+    #[test]
+    fn gap_and_margin_sanitize_non_finite_values() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let look = HelpLook::system(true).gap(bad).margin(bad);
+            assert_eq!(look.gap, [0.0, 0.0]);
+            assert_eq!(look.margin, 0.0);
+        }
+        let ok = HelpLook::system(true).gap(-2.0).margin(6.0);
+        assert_eq!(ok.gap, [-2.0, -2.0]);
+        assert_eq!(ok.margin, 6.0);
     }
 }
