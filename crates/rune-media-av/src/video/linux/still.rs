@@ -15,6 +15,36 @@ use crate::native_surface::ByteFrame;
 
 /// Maximum frames scanned forward in headless `decode_at` before stopping.
 const MAX_STILL_SCAN: usize = 512;
+/// Poll interval while waiting for `gstbaseparse` to estimate a headerless audio duration.
+const AUDIO_DURATION_POLL_NS: u64 = 2_000_000;
+/// Delay before issuing one flushing seek to zero to nudge longer headerless streams (e.g. ADTS AAC).
+const AUDIO_DURATION_SEEK_AFTER: Duration = Duration::from_millis(50);
+/// Upper bound on retrying an unknown duration before dropping a headless audio pipeline.
+const AUDIO_DURATION_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Briefly retries `query_duration_ns` for headless audio when preroll finishes before
+/// `gstbaseparse` publishes an estimate (common for headerless MP3 and raw ADTS AAC).
+/// If still unknown after [`AUDIO_DURATION_SEEK_AFTER`], attempts a single flushing seek to zero
+/// so longer ADTS streams estimate duration, stopping immediately if the stream is not seekable.
+fn poll_audio_duration(pipe: &GstPipeline) -> Option<f64> {
+    let start = rune_core::time::now();
+    let mut sought = false;
+    while start.elapsed() < AUDIO_DURATION_TIMEOUT {
+        if let Some(BusEvent::Error { .. }) = pipe.bus().timed_pop(AUDIO_DURATION_POLL_NS) {
+            break;
+        }
+        if let Some(d) = normalize_duration_ns(pipe.playbin().query_duration_ns()) {
+            return Some(d);
+        }
+        if !sought && start.elapsed() >= AUDIO_DURATION_SEEK_AFTER {
+            sought = true;
+            if !pipe.playbin().seek(1.0, 0, true) {
+                break;
+            }
+        }
+    }
+    normalize_duration_ns(pipe.playbin().query_duration_ns())
+}
 
 /// Synchronous, silent GStreamer decoder for headless (`Clock::Virtual`) runs.
 pub(super) struct StillDecoder {
@@ -63,9 +93,12 @@ impl StillDecoder {
             },
         )?;
 
-        let duration = normalize_duration_ns(pipe.playbin().query_duration_ns());
+        let mut duration = normalize_duration_ns(pipe.playbin().query_duration_ns());
         let sound = pipe.detect_has_audio(kind, stream_has_audio);
         if kind == Kind::Audio {
+            if duration.is_none() {
+                duration = poll_audio_duration(&pipe);
+            }
             return Ok((None, Meta { duration, size: None, frame: None, sound: true }));
         }
 
