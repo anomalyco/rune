@@ -1,0 +1,1 @@
+- **Wayland (`rune-host`): wait for the first `wl_output.done` before reporting `Added` displays (#11906).** Skip Wayland monitors missing from `OutputWatch::committed_map` in `read_from_wayland_watch` so hotplugged outputs are reported once with their name and size instead of first appearing unnamed at `0×0`.
