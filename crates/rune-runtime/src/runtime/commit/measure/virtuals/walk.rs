@@ -4,9 +4,40 @@ use std::rc::Rc;
 
 use super::*;
 
+use crate::runtime::commit::measure::scratch::{
+    ScratchBuf, ScratchGuard, ScratchSlot, clear_shrink_string, rest_slot, take_slot, trim_slot,
+    vec_cap_bytes,
+};
+
+#[derive(Default)]
+struct WalkPathScratch {
+    path: String,
+    flags: Vec<ElFlags>,
+}
+
+impl ScratchBuf for WalkPathScratch {
+    fn clear(&mut self) { self.path.clear(); self.flags.clear(); }
+    fn cap(&mut self) { clear_shrink_string(&mut self.path, 512); crate::runtime::rest::shrink_clear(&mut self.flags, 64); }
+    fn trim(&mut self) { clear_shrink_string(&mut self.path, 128); crate::runtime::rest::shrink_clear(&mut self.flags, 16); }
+    fn retained_bytes(&self) -> usize { self.path.capacity().saturating_add(vec_cap_bytes(&self.flags)) }
+}
+
+rune_core::tls::thread_local! {
+    static WALK_PATH_SCRATCH: std::cell::RefCell<ScratchSlot<WalkPathScratch>> =
+        const { std::cell::RefCell::new(ScratchSlot::new()) };
+}
+
+fn rest_walk_path_scratch() { rest_slot(&WALK_PATH_SCRATCH); }
+fn trim_walk_path_scratch() { trim_slot(&WALK_PATH_SCRATCH); }
+
+#[inline]
+fn take_walk_path_scratch() -> ScratchGuard<WalkPathScratch> {
+    take_slot(&WALK_PATH_SCRATCH, rest_walk_path_scratch, trim_walk_path_scratch)
+}
+
 struct Pending<'a> {
     el: &'a mut El,
-    parent: Rc<str>,
+    parent_len: usize,
     index: usize,
     scroll: OwnedAxisScrollCtx,
     bounds_xy: (f32, f32),
@@ -52,9 +83,12 @@ impl Measurement<'_> {
         if !root.flags.has(ElFlags::HAS_VIRTUAL) {
             return;
         }
+        let mut walk_scratch = take_walk_path_scratch();
+        let WalkPathScratch { path: path_buf, flags: flags_stack } = &mut *walk_scratch;
+        path_buf.push_str(parent);
         let mut stack = vec![Step::Enter(Pending {
             el: root,
-            parent: Rc::from(parent),
+            parent_len: path_buf.len(),
             index,
             scroll: OwnedAxisScrollCtx::from_ctx(scroll),
             bounds_xy,
@@ -67,7 +101,6 @@ impl Measurement<'_> {
             in_region,
             parent_flow,
         })];
-        let mut flags_stack: Vec<ElFlags> = Vec::new();
 
         while let Some(step) = stack.pop() {
             let pending = match step {
@@ -87,10 +120,12 @@ impl Measurement<'_> {
             }
             self.windowed_pass = true;
             let (flow, _) = crate::el::step_direction(pending.parent_flow, crate::el::DirEvent::of(el));
-            let path = node_path(&pending.parent, el.key.as_deref(), pending.index);
+            path_buf.truncate(pending.parent_len);
+            crate::runtime::commit::path::push_segment(path_buf, el.key.as_deref(), pending.index);
+            let path = path_buf.as_str();
             let scroll_in = pending.scroll.as_ref();
             let el_instant = scroll_in.el_instant(el);
-            let growth_link = scroll_in.pending_link(el, path.as_str());
+            let growth_link = scroll_in.pending_link(el, path);
             let scroll = scroll_in.enter_el(el, growth_link.as_ref(), el_instant);
             let group_ref = pending.group.as_deref();
             // A memo reused whole (live or warm-parked) whose lists mount what the last commit did
@@ -165,9 +200,9 @@ impl Measurement<'_> {
                 let record_list_id = (can_flat_list && crate::memo::el_flatten_reusable(el))
                     .then(|| el.cold.virtual_rows.as_ref().map(|r| r.id))
                     .flatten();
-                let w = match self.windowed.remove(&path) {
+                let w = match self.windowed.remove(path) {
                     Some(w) => w,
-                    None => self.window(el, &path, estimate, scroll, bound_w, tx, force_all, flow),
+                    None => self.window(el, path, estimate, scroll, bound_w, tx, force_all, flow),
                 };
                 let source = el.cold.rare_get_mut_if_some().and_then(|r| r.virtual_rows.take());
                 for (i, key) in w.renamed {
@@ -176,10 +211,10 @@ impl Measurement<'_> {
                 if (cfg!(feature = "hot") || crate::el::used::virtual_grid_used())
                     && let Some((cols, cell_w)) = w.grid_columns
                 {
-                    if let Some(v) = self.virtuals.get_mut(&path) {
+                    if let Some(v) = self.virtuals.get_mut(path) {
                         v.apply_grid_style(&mut el.style, cols, cell_w, w.pad_start, w.pad_end);
                         let same_grid = (w.same && !v.keys.is_empty() && !v.shown.is_empty())
-                            .then(|| self.tree.path_ids.get(path.as_str()).copied())
+                            .then(|| self.tree.path_ids.get(path).copied())
                             .flatten();
                         self.tree.node_index.record_same_grid(same_grid);
                     }
@@ -244,7 +279,7 @@ impl Measurement<'_> {
             // A virtual stack windows against the nearest scroll viewport around it, its rows' lists
             // included: a list in a row windows against the same viewport (`VirtualList::nested`).
             let (scroll, sole_in_flow_idx) = scroll.step_for_children(
-                path.as_str(),
+                path,
                 el,
                 &el.children,
                 scrolls_y,
@@ -253,9 +288,9 @@ impl Measurement<'_> {
                 bound,
                 flow,
             );
-            let path_rc: Rc<str> = Rc::from(path.as_str());
+            let parent_len = path.len();
             let child_group = if el.flags.has(ElFlags::SELECTION_GROUP) {
-                Some(Rc::clone(&path_rc))
+                Some(Rc::from(path))
             } else {
                 pending.group
             };
@@ -272,7 +307,7 @@ impl Measurement<'_> {
                 let cb = (bounds_x.of(child), bounds.of(child));
                 stack.push(Step::Enter(Pending {
                     el: child,
-                    parent: Rc::clone(&path_rc),
+                    parent_len,
                     index: i,
                     scroll: child_scroll,
                     bounds_xy: cb,

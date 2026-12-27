@@ -15,6 +15,10 @@ use std::collections::VecDeque;
 
 use crate::el::virtual_list::{RowKey, VirtualList, VirtualParkEnv};
 use crate::memo::retention::vrow::MAX_DROPPED_VIRTUAL_TAGS;
+use crate::runtime::commit::measure::scratch::{
+    ScratchBuf, ScratchGuard, ScratchSlot, clear_shrink_map, clear_shrink_set, clear_shrink_string,
+    map_cap_bytes, rest_slot, set_cap_bytes, take_slot, trim_slot, vec_cap_bytes,
+};
 use crate::runtime::{HashMap, HashSet};
 
 /// Maximum number of recently-unmounted virtual tables retained across tabs.
@@ -64,6 +68,86 @@ struct StagedVirtualDrops {
     total_keys: usize,
 }
 
+#[derive(Default)]
+struct StagedDropsPool {
+    maps: Vec<HashMap<String, StagedListDrops>>,
+    sets: Vec<HashSet<RowKey>>,
+    keys: Vec<String>,
+}
+
+impl ScratchBuf for StagedDropsPool {
+    // Entries are cleared before entering the pool, so `take_slot` preserves pooled buffers.
+    fn clear(&mut self) {}
+    fn cap(&mut self) {
+        self.maps.truncate(2);
+        for m in &mut self.maps { clear_shrink_map(m, 16); }
+        self.sets.truncate(4);
+        for s in &mut self.sets { clear_shrink_set(s, 64); }
+        self.keys.truncate(4);
+        for k in &mut self.keys { clear_shrink_string(k, 128); }
+    }
+    fn trim(&mut self) {
+        self.maps.clear();
+        self.maps.shrink_to_fit();
+        self.sets.clear();
+        self.sets.shrink_to_fit();
+        self.keys.clear();
+        self.keys.shrink_to_fit();
+    }
+    fn retained_bytes(&self) -> usize {
+        let m: usize = self.maps.iter().map(map_cap_bytes).sum();
+        let s: usize = self.sets.iter().map(set_cap_bytes).sum();
+        let k: usize = self.keys.iter().map(String::capacity).sum();
+        vec_cap_bytes(&self.maps)
+            .saturating_add(vec_cap_bytes(&self.sets))
+            .saturating_add(vec_cap_bytes(&self.keys))
+            .saturating_add(m).saturating_add(s).saturating_add(k)
+    }
+}
+
+rune_core::tls::thread_local! {
+    static STAGED_DROPS_POOL: std::cell::RefCell<ScratchSlot<StagedDropsPool>> =
+        const { std::cell::RefCell::new(ScratchSlot::new()) };
+}
+
+fn rest_staged_drops_pool() { rest_slot(&STAGED_DROPS_POOL); }
+fn trim_staged_drops_pool() { trim_slot(&STAGED_DROPS_POOL); }
+
+#[inline]
+fn take_staged_drops_pool() -> ScratchGuard<StagedDropsPool> {
+    take_slot(&STAGED_DROPS_POOL, rest_staged_drops_pool, trim_staged_drops_pool)
+}
+
+#[inline]
+fn take_staged_map() -> HashMap<String, StagedListDrops> {
+    take_staged_drops_pool().maps.pop().unwrap_or_default()
+}
+
+#[inline]
+fn take_staged_key(list_path: &str) -> String {
+    let mut s = take_staged_drops_pool().keys.pop().unwrap_or_default();
+    s.clear();
+    s.push_str(list_path);
+    s
+}
+
+#[inline]
+fn take_staged_set() -> HashSet<RowKey> {
+    take_staged_drops_pool().sets.pop().unwrap_or_default()
+}
+
+fn recycle_staged_drops(mut drops: StagedVirtualDrops) {
+    if drops.by_list.capacity() == 0 { return; }
+    let mut pool = take_staged_drops_pool();
+    for (mut path, mut entry) in drops.by_list.drain() {
+        path.clear();
+        if path.capacity() > 0 && pool.keys.len() < 4 { pool.keys.push(path); }
+        entry.keys.clear();
+        if entry.keys.capacity() > 0 && pool.sets.len() < 4 { pool.sets.push(entry.keys); }
+    }
+    if pool.maps.len() < 2 { pool.maps.push(drops.by_list); }
+}
+
 impl StagedVirtualDrops {
     #[inline]
     fn contains_or_overflowed(&self, list_path: &str, key: &str) -> bool {
@@ -80,7 +164,7 @@ impl StagedVirtualDrops {
     #[inline]
     fn clear_if_allocated(&mut self) {
         if !self.by_list.is_empty() || self.by_list.capacity() > 0 {
-            *self = Self::default();
+            recycle_staged_drops(std::mem::take(self));
         }
     }
 
@@ -341,9 +425,15 @@ impl RecentVirtuals {
             .pending_drops
             .total_keys
             .saturating_add(self.confirmed_drops.total_keys);
+        if self.pending_drops.by_list.capacity() == 0 {
+            self.pending_drops.by_list = take_staged_map();
+        }
         let entry = match self.pending_drops.by_list.get_mut(list_path) {
             Some(entry) => entry,
-            None => self.pending_drops.by_list.entry(list_path.to_owned()).or_default(),
+            None => self.pending_drops.by_list.entry(take_staged_key(list_path)).or_insert_with(|| StagedListDrops {
+                keys: take_staged_set(),
+                overflowed: false,
+            }),
         };
         if entry.overflowed || entry.keys.contains(key) {
             return;
@@ -364,9 +454,12 @@ impl RecentVirtuals {
         if self.confirmed_drops.is_overflowed(list_path) {
             return;
         }
+        if self.pending_drops.by_list.capacity() == 0 {
+            self.pending_drops.by_list = take_staged_map();
+        }
         let entry = match self.pending_drops.by_list.get_mut(list_path) {
             Some(entry) => entry,
-            None => self.pending_drops.by_list.entry(list_path.to_owned()).or_default(),
+            None => self.pending_drops.by_list.entry(take_staged_key(list_path)).or_default(),
         };
         self.pending_drops.total_keys =
             self.pending_drops.total_keys.saturating_sub(entry.keys.len());
@@ -390,7 +483,7 @@ impl RecentVirtuals {
             }
         });
         if self.pending_drops.by_list.is_empty() {
-            self.pending_drops = StagedVirtualDrops::default();
+            self.pending_drops.clear_if_allocated();
         }
     }
 
@@ -430,8 +523,11 @@ impl RecentVirtuals {
                 !entry.keys.is_empty()
             });
         }
-        let pending = std::mem::take(&mut self.pending_drops);
-        for (path, mut entry) in pending.by_list {
+        let mut pending = std::mem::take(&mut self.pending_drops);
+        if self.confirmed_drops.by_list.capacity() == 0 && !pending.by_list.is_empty() {
+            self.confirmed_drops.by_list = take_staged_map();
+        }
+        for (path, mut entry) in pending.by_list.drain() {
             let Some(v) = live_virtuals.get(path.as_str()) else {
                 continue;
             };
@@ -459,8 +555,9 @@ impl RecentVirtuals {
                 }
             }
         }
+        recycle_staged_drops(pending);
         if self.confirmed_drops.by_list.is_empty() {
-            self.confirmed_drops = StagedVirtualDrops::default();
+            self.confirmed_drops.clear_if_allocated();
         }
     }
 
@@ -505,8 +602,10 @@ impl RecentVirtuals {
                     }
                 }
             }
+            recycle_staged_drops(confirmed);
             return;
         }
+        recycle_staged_drops(confirmed);
         let mut surviving = 0usize;
         for v in live_virtuals.values() {
             surviving = surviving.saturating_add(v.keys.len());

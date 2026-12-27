@@ -4,9 +4,42 @@ const INLINE_DEP_CAP: usize = 8;
 const POOLED_DEP_CAP: usize = 64;
 const MAX_POOLED_DEP_VECS: usize = 4;
 
+const MAX_POOLED_SCOPE_READS: usize = 4;
+const MAX_SCOPE_READS_CAP: usize = 32;
+
 rune_core::tls::thread_local! {
     static DEP_SCRATCH_POOL: std::cell::RefCell<Vec<Vec<crate::tracked::RecordedDep>>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static SCOPE_READS_POOL: std::cell::RefCell<Vec<Vec<super::Reads>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Pops a cleared `Scope::reads` stack vector from the bounded thread-local pool.
+#[inline]
+pub(in crate::memo) fn take_scope_reads() -> Vec<super::Reads> {
+    SCOPE_READS_POOL
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Clears and returns a `Scope::reads` stack vector to the bounded thread-local pool.
+#[inline]
+pub(in crate::memo) fn recycle_scope_reads(mut reads: Vec<super::Reads>) {
+    for r in reads.drain(..) {
+        super::recycle_reads(r);
+    }
+    if reads.capacity() == 0 || reads.capacity() > MAX_SCOPE_READS_CAP {
+        return;
+    }
+    SCOPE_READS_POOL
+        .try_with(|pool| {
+            if let Ok(mut p) = pool.try_borrow_mut() && p.len() < MAX_POOLED_SCOPE_READS {
+                p.push(reads);
+            }
+        })
+        .ok();
 }
 
 /// Drops any pooled overflow validation buffers when a window enters idle rest.
@@ -19,6 +52,15 @@ rune_core::tls::thread_local! {
             }
         })
         .ok();
+    SCOPE_READS_POOL
+        .try_with(|pool| {
+            if let Ok(mut pool) = pool.try_borrow_mut() {
+                pool.clear();
+                pool.shrink_to_fit();
+            }
+        })
+        .ok();
+    crate::el::virtual_rows::RowSource::trim_rc_pool();
 }
 
 fn take_pooled_dep_vec(needed: usize) -> Vec<crate::tracked::RecordedDep> {

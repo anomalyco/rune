@@ -8,12 +8,81 @@ use super::{ErasedRowSource, PlainRowText, RowHeights, RowLabels, RowSource, pla
 use crate::El;
 use crate::states::StateRef;
 
+const MAX_POOLED_ROW_SOURCES: usize = 8;
+
+struct EmptyRowSource;
+
+impl ErasedRowSource for EmptyRowSource {
+    fn build_row(&self, _: crate::states::StatesRef<'_>, _: usize) -> El { crate::el::el() }
+    fn common_prefix(&self, _: crate::states::StatesRef<'_>, _: &std::collections::VecDeque<crate::el::virtual_list::RowKey>, _: usize) -> usize { 0 }
+    fn common_suffix(&self, _: crate::states::StatesRef<'_>, _: &std::collections::VecDeque<crate::el::virtual_list::RowKey>, _: usize, _: usize) -> usize { 0 }
+    fn key_mismatch(&self, _: crate::states::StatesRef<'_>, _: usize, _: &str) -> Option<String> { None }
+    fn collect_range(&self, _: crate::states::StatesRef<'_>, _: std::ops::Range<usize>, _: &mut Vec<crate::el::virtual_list::RowKey>) {}
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn cow_key<'a>(&self, _: crate::states::StatesRef<'a>, _: usize) -> Cow<'a, str> { Cow::Borrowed("") }
+}
+
+rune_core::tls::thread_local! {
+    static ROW_SOURCE_POOL: std::cell::RefCell<Vec<Rc<RowSource>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl RowSource {
+    /// Wraps `self` in an `Rc`, reusing a previously recycled `Rc<RowSource>` allocation when one
+    /// is available on this thread.
+    #[inline]
+    #[doc(hidden)] pub fn into_rc(self) -> Rc<Self> {
+        let pooled = ROW_SOURCE_POOL
+            .try_with(|p| p.try_borrow_mut().ok().and_then(|mut v| v.pop()))
+            .ok()
+            .flatten();
+        if let Some(mut rc) = pooled && let Some(slot) = Rc::get_mut(&mut rc) {
+            *slot = self;
+            return rc;
+        }
+        Rc::new(self)
+    }
+
+    /// Clears captured closures and metadata from a uniquely owned `Rc<RowSource>` and returns its
+    /// `RcBox` allocation to the bounded thread-local pool.
+    #[doc(hidden)] pub fn recycle_rc(mut rc: Rc<Self>) {
+        let Some(slot) = Rc::get_mut(&mut rc) else { return };
+        // Drop user closures and `Rc` handles outside the pool borrow so nested drops cannot re-enter.
+        slot.ops = Box::new(EmptyRowSource);
+        slot.deps = None;
+        slot.provided = None;
+        slot.plain_text = None;
+        slot.count = 0;
+        slot.tracked = false;
+        slot.evicted = None;
+        ROW_SOURCE_POOL
+            .try_with(|p| {
+                if let Ok(mut v) = p.try_borrow_mut() && v.len() < MAX_POOLED_ROW_SOURCES {
+                    v.push(rc);
+                }
+            })
+            .ok();
+    }
+
+    /// Releases pooled `Rc<RowSource>` allocations on idle rest.
+    #[doc(hidden)] pub fn trim_rc_pool() {
+        ROW_SOURCE_POOL
+            .try_with(|p| {
+                if let Ok(mut v) = p.try_borrow_mut() {
+                    v.clear();
+                    v.shrink_to_fit();
+                }
+            })
+            .ok();
+    }
+}
+
 impl El {
     #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn set_virtual_rows(mut self, source: RowSource, estimated_row_height: f32) -> Self {
         let cold = self.cold_mut();
         cold.virtual_axis = Some(crate::el::virtual_list::VirtualAxis::Vertical);
-        cold.virtual_rows = Some(Rc::new(source));
+        cold.virtual_rows = Some(source.into_rc());
         self.virtualize(estimated_row_height)
     }
 
@@ -27,7 +96,7 @@ impl El {
         }
         let cold = self.cold_mut();
         cold.virtual_axis = Some(crate::el::virtual_list::VirtualAxis::Horizontal);
-        cold.virtual_rows = Some(Rc::new(source));
+        cold.virtual_rows = Some(source.into_rc());
         self.virtualize(estimated_col_width)
     }
 
@@ -40,7 +109,7 @@ impl El {
         let cold = self.cold_mut();
         cold.virtual_axis = Some(crate::el::virtual_list::VirtualAxis::Vertical);
         cold.virtual_grid = Some(crate::el::virtual_list::VirtualGridSpec { cell_w, cols: prev_cols });
-        cold.virtual_rows = Some(Rc::new(source));
+        cold.virtual_rows = Some(source.into_rc());
         self.virtualize(cell_h)
     }
 

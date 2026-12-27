@@ -310,7 +310,7 @@ impl Measurement<'_> {
                 UNIFORM_GRID_CELL_H.set(None);
             }
             v.reanchor_if_excluded();
-            v.row_reads = reads;
+            rune_el::memo::reads::recycle_reads(std::mem::replace(&mut v.row_reads, reads));
             // Rows a pass that doesn't commit built aren't the nodes a memo would keep.
             if !self.committing { v.mounted = None; }
             v.selection.pins.set_source(selectable::virtual_selection::Source::Rebuild(rows));
