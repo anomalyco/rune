@@ -1,0 +1,1 @@
+- **Rescale and re-place idle Windows overlays on display scaling changes (`rune-host`).** Keep the display watch active for live overlays on Windows even without an `on_displays` callback, and on display changes resize visible overlays in physical pixels using the target monitor's current scale factor, re-apply placement, and rescale the CPU or GPU backing surface (#11882).

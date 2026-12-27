@@ -681,4 +681,70 @@ impl OverlayCore {
         self.options.display = DisplayTarget::UnderPointer;
         true
     }
+
+    /// Re-applies physical size, placement, and backing scale for a visible Windows overlay after a
+    /// display topology or scaling change. Windows can leave an idle overlay's `GetDpiForWindow`
+    /// stale until its physical geometry changes, so size from the target monitor's current scale
+    /// factor rather than the window's stale logical-to-physical conversion.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn sync_windows_display_change(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        event_loop: &ActiveEventLoop,
+    ) {
+        if !self.presence.shown() {
+            return;
+        }
+        let Some(window) = self.live_window().cloned() else {
+            return;
+        };
+        let monitor = self
+            .pinned_monitor
+            .as_ref()
+            .and_then(|p| event_loop.available_monitors().find(|m| crate::overlay::options::same_monitor(m, p)))
+            .or_else(|| window.current_monitor())
+            .or_else(|| placement::monitor(event_loop, &self.options.display));
+        if self.pinned_monitor.is_some()
+            && let Some(ref m) = monitor
+        {
+            self.pinned_monitor = Some(m.clone());
+        }
+        let target_scale = monitor
+            .as_ref()
+            .map(|m| m.scale_factor() as f32)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or_else(|| crate::window::backing_scale(&window));
+        let old_size = self.at.size;
+        if self.sizing.mode.fits_any() {
+            let (area, _) = self.target_metrics(event_loop);
+            if area.is_some() {
+                self.last_work_area = area;
+            }
+        }
+        self.resolve_size(event_loop);
+        let phys_w = (f64::from(self.at.size.0) * f64::from(target_scale)).round().max(1.0) as u32;
+        let phys_h = (f64::from(self.at.size.1) * f64::from(target_scale)).round().max(1.0) as u32;
+        let cur_inner = window.inner_size();
+        let scale_changed = self
+            .live_scale()
+            .is_none_or(|s| (s - target_scale).abs() > f32::EPSILON);
+        let size_changed =
+            self.at.size != old_size || cur_inner.width != phys_w || cur_inner.height != phys_h;
+        if size_changed || scale_changed {
+            self.release_frame_hold();
+            let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(phys_w, phys_h));
+        }
+        let prev_origin = self.origin;
+        self.place_or_sync_window(app.rt_mut(), event_loop, &window);
+        if self.has_cpu() {
+            self.rescale_cpu(app, target_scale);
+        } else if let Some(gpu) = self.gpu.clone() {
+            self.rescale(app, &gpu, target_scale);
+        }
+        if size_changed || scale_changed || self.origin != prev_origin {
+            self.dirty = true;
+            window.request_redraw();
+        }
+    }
 }
