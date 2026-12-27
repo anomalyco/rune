@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use super::bindings::{alloc_helper_name, collect_module_names};
+use super::bit_builtins::MslBitHelperNames;
 use super::helper_scope::Indent;
 use super::helpers::{
     MSL_I32_MIN, bin_op_str, format_msl_float, infer_msl_elem_type, msl_ident, msl_scalar,
@@ -38,6 +39,7 @@ pub(super) struct MslHelperNames {
     pub(super) sample2d_clamp: String,
     pub(super) sizes_struct: String,
     pub(super) sizes_param: String,
+    pub(super) bit: MslBitHelperNames,
 }
 
 impl MslHelperNames {
@@ -60,11 +62,12 @@ impl MslHelperNames {
         let sample2d_clamp = alloc_helper_name(&mut used, "_rune_sample2d_clamp_to_edge");
         let sizes_struct = alloc_helper_name(&mut used, "_mslBufferSizes");
         let sizes_param = alloc_helper_name(&mut used, "_buffer_sizes");
+        let bit = MslBitHelperNames::allocate(&mut used);
         (
             Self {
                 used, mat_mul_assign, fmod_assign, tex_dims2, tex_dims3, ext_transfer, ext_params,
                 ext_convert, ext_dims, ext_sample, ext_load, sample2d_clamp, sizes_struct,
-                sizes_param,
+                sizes_param, bit,
             },
             calls_sign,
         )
@@ -89,7 +92,7 @@ impl MslHelperNames {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScalarClass {
+pub(super) enum ScalarClass {
     Concrete(Scalar),
     AbstractFloat,
     AbstractInt,
@@ -108,7 +111,7 @@ fn resolved_scalar_class(ty: Option<Type>) -> ScalarClass {
     ty.as_ref().and_then(scalar_of_type).map_or(ScalarClass::Unknown, ScalarClass::Concrete)
 }
 
-fn merge_scalar_class(a: ScalarClass, b: ScalarClass) -> ScalarClass {
+pub(super) fn merge_scalar_class(a: ScalarClass, b: ScalarClass) -> ScalarClass {
     match (a, b) {
         (ScalarClass::Concrete(s), _) | (_, ScalarClass::Concrete(s)) => ScalarClass::Concrete(s),
         (ScalarClass::AbstractFloat, _) | (_, ScalarClass::AbstractFloat) => {
@@ -119,7 +122,7 @@ fn merge_scalar_class(a: ScalarClass, b: ScalarClass) -> ScalarClass {
     }
 }
 
-fn preferred_scalar(cls: ScalarClass, expected: Option<Scalar>) -> Option<Scalar> {
+pub(super) fn preferred_scalar(cls: ScalarClass, expected: Option<Scalar>) -> Option<Scalar> {
     match cls {
         ScalarClass::Concrete(s) => Some(s),
         ScalarClass::AbstractFloat => {
@@ -329,7 +332,7 @@ impl<'a> MslWriter<'a> {
         if has_f16 { Scalar::F16 } else { Scalar::F32 }
     }
 
-    fn msl_expr_scalar_class(&self, expr: &Expr) -> ScalarClass {
+    pub(super) fn msl_expr_scalar_class(&self, expr: &Expr) -> ScalarClass {
         match expr {
             Expr::Lit(Literal::Bool(_)) => ScalarClass::Concrete(Scalar::Bool),
             Expr::Lit(Literal::Int(_, Some('u'))) => ScalarClass::Concrete(Scalar::U32),
@@ -522,7 +525,9 @@ impl<'a> MslWriter<'a> {
                         .unwrap_or(Scalar::U32);
                     Some(Type::Scalar(s))
                 }
-                _ => self.resolve_expr_type(expr),
+                _ => self
+                    .resolve_bit_builtin_type(callee, args, expected)
+                    .or_else(|| self.resolve_expr_type(expr)),
             },
             _ => self.resolve_expr_type(expr),
         }
@@ -555,6 +560,9 @@ impl<'a> MslWriter<'a> {
         idx: usize,
         expected: Option<Scalar>,
     ) -> Option<Scalar> {
+        if let Some(exp) = self.bit_builtin_arg_expected(callee, args, idx, expected) {
+            return exp;
+        }
         match callee {
             "bitcast" => None,
             "select" if idx == 2 => Some(Scalar::Bool),
@@ -745,6 +753,9 @@ impl<'a> MslWriter<'a> {
             .collect();
         if let Some(tex) = self.emit_msl_texture_call(callee, args, &a) {
             return tex;
+        }
+        if let Some(bit) = self.emit_msl_bit_builtin_call(callee, args, &a, expected) {
+            return bit;
         }
         match callee {
             "bitcast" if a.len() == 1 => {
