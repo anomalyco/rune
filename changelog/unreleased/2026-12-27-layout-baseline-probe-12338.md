@@ -1,0 +1,1 @@
+- **Keep baseline size probes from overwriting published layout boxes (`rune-layout`).** Suppress descendant box writes, hidden-subtree clears, out-of-flow placement, scroll-cull and uniform-grid cache mutations, and final `PerformLayout` cache writes while `step_children_baselines` probes a child inside a `RunMode::ComputeSize` query (#12338).

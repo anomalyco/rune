@@ -392,6 +392,10 @@ pub(super) fn try_enter_uniform_grid(
         return UniformAttempt::Fallback { has_oof: false };
     }
     let node_key = node.0 as u64;
+    if solver.store.scratch.baseline_probe_depth != 0 {
+        let has_oof = scan_cached_oof_children(solver.store, node_key, c_start_us, count, false);
+        return UniformAttempt::Fallback { has_oof };
+    }
     let is_compute = inputs.run_mode == RunMode::ComputeSize;
     let Some(hdr) = resolve_uniform_header(&solver.store.styles[idx], inputs, count) else {
         let has_oof = scan_cached_oof_children(solver.store, node_key, c_start_us, count, !is_compute);

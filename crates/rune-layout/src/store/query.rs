@@ -128,6 +128,7 @@ impl LayoutStore {
 
     #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
     pub(crate) fn clear_box_layout(&mut self, idx: usize) {
+        if self.scratch.baseline_probe_depth != 0 { return; }
         if !self.boxes[idx].bit_eq(&BoxLayout::ZERO) {
             self.mark_box_written(idx);
             self.boxes[idx] = BoxLayout::ZERO;
@@ -144,6 +145,7 @@ impl LayoutStore {
 
     #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
     pub(crate) fn set_box_x(&mut self, idx: usize, next_x: f32) {
+        if self.scratch.baseline_probe_depth != 0 { return; }
         if self.boxes[idx].x.to_bits() != next_x.to_bits() {
             self.mark_box_written(idx);
             self.boxes[idx].x = next_x;

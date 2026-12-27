@@ -333,7 +333,7 @@ pub(crate) fn enter_flex(
     };
 
     let mut is_cull_target = false;
-    if !solver.store.scroll_cull_targets.is_empty() {
+    if !solver.store.scroll_cull_targets.is_empty() && solver.store.scratch.baseline_probe_depth == 0 {
         if inputs.run_mode == RunMode::PerformLayout && let Some(vp_h) = styled_known.height {
             cull::note_viewport_height(
                 &mut solver.store.scroll_cull_targets,
@@ -736,3 +736,6 @@ pub(super) fn sort_flex_items_by_keys(items: &mut [FlexItem], keys: &mut [(u64, 
         }
     }
 }
+
+#[cfg(test)]
+mod baseline_probe_tests;

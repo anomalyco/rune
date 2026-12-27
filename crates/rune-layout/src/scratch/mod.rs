@@ -323,6 +323,9 @@ impl GridItemState {
 /// Stack-indexed scratch arenas shared across iterative layout passes.
 pub(crate) struct SolverScratch {
     pub(crate) frames: FrameStacks,
+    /// Nesting depth of baseline probes running inside a `RunMode::ComputeSize` query.
+    /// While non-zero, temporary `PerformLayout` passes must not publish boxes or final cache entries.
+    pub(crate) baseline_probe_depth: u32,
     pub(crate) hidden_stack: Vec<u32>,
     pub(crate) flex_items: Vec<FlexItem>,
     pub(crate) flex_lines: Vec<FlexLineRange>,
@@ -476,6 +479,7 @@ impl SolverScratch {
     pub(crate) const fn new() -> Self {
         Self {
             frames: FrameStacks::new(),
+            baseline_probe_depth: 0,
             hidden_stack: Vec::new(),
             flex_items: Vec::new(),
             flex_lines: Vec::new(),
@@ -539,6 +543,7 @@ impl SolverScratch {
     #[inline]
     pub(crate) fn clear_transient(&mut self) {
         self.frames.clear();
+        self.baseline_probe_depth = 0;
         self.hidden_stack.clear();
         self.flex_items.clear();
         self.flex_lines.clear();

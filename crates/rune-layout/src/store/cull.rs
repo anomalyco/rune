@@ -222,6 +222,7 @@ pub(crate) fn first_overflow_row_y(
 impl LayoutStore {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn set_box_layout_precomputed(&mut self, idx: usize, next: BoxLayout) {
+        if self.scratch.baseline_probe_depth != 0 { return; }
         if !self.boxes[idx].bit_eq(&next) {
             self.mark_box_written(idx);
             self.boxes[idx] = next;
