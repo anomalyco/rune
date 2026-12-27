@@ -13,6 +13,9 @@ pub const MAX_REDIRECTS_CAP: usize = 16;
 /// Default maximum length of a remote media URL in bytes.
 pub const DEFAULT_MAX_URL_BYTES: usize = 8 * 1024;
 
+/// Maximum accepted length in bytes for an `ETag`, `Last-Modified`, or `If-Range` validator value.
+pub(crate) const MAX_VALIDATOR_HEADER_BYTES: usize = 1024;
+
 /// Allowed URL scheme for remote HTTP range streaming.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UrlScheme {
@@ -313,15 +316,37 @@ impl RedirectGuard {
     }
 }
 
-/// Validates a caller-supplied HTTP request header name and value against CRLF injection and
-/// reserved framing/range headers.
+/// Returns `true` when `value` contains an ASCII control character forbidden in HTTP field values
+/// (RFC 9110 §5.5: any byte `< 0x20` other than HTAB, or `0x7f` DEL).
+#[must_use]
+pub(crate) fn has_invalid_header_value_bytes(value: &str) -> bool {
+    value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
+/// Sanitizes an `ETag`, `Last-Modified`, or `If-Range` header value, returning `None` if it
+/// contains forbidden ASCII control characters, is empty after trimming, or exceeds
+/// [`MAX_VALIDATOR_HEADER_BYTES`].
+#[must_use]
+pub(crate) fn sanitize_validator_value(raw: &str) -> Option<&str> {
+    if has_invalid_header_value_bytes(raw) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_VALIDATOR_HEADER_BYTES {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Validates a caller-supplied HTTP request header name and value against CRLF/control-byte
+/// injection and reserved framing/range headers.
 pub(crate) fn validate_custom_header(name: &str, value: &str) -> Result<(), RemoteError> {
     if name.is_empty() || !name.bytes().all(is_http_token_byte) {
         return Err(RemoteError::InvalidHeader(format!("invalid header name '{name}'")));
     }
-    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+    if has_invalid_header_value_bytes(value) {
         return Err(RemoteError::InvalidHeader(format!(
-            "header '{name}' value contains CR, LF, or NUL"
+            "header '{name}' value contains forbidden ASCII control characters"
         )));
     }
     if is_reserved_transport_header(name) {

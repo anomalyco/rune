@@ -67,6 +67,7 @@ fn blocks_ssrf_loopback_private_link_local_metadata_and_obfuscated_ips() {
         "http://sub.localhost/clip.mp4",
         "http://localhost./clip.mp4",
         "http://printer.local/clip.mp4",
+        "http://nas.home.arpa/clip.mp4",
         "http://metadata.google.internal/computeMetadata/v1/",
         "http://127.0.0.1/clip.mp4",
         "http://127.255.0.1/clip.mp4",
@@ -83,11 +84,18 @@ fn blocks_ssrf_loopback_private_link_local_metadata_and_obfuscated_ips() {
         "http://[fd12:3456::1]/clip.mp4",
         "http://[::ffff:127.0.0.1]/clip.mp4",
         "http://[::ffff:169.254.169.254]/clip.mp4",
+        "https://[::ffff:0:169.254.169.254]/clip.mp4",
+        "https://[::ffff:0:127.0.0.1]/clip.mp4",
         "http://[64:ff9b::169.254.169.254]/clip.mp4",
+        "https://[64:ff9b:1::127.0.0.1]/clip.mp4",
+        "https://[100::1]/clip.mp4",
         "http://[2002:7f00:0001::1]/clip.mp4",
         "http://[2001::1]/clip.mp4",
         "http://[2001::4136:e378:8000:63bf:5601:5601]/clip.mp4",
         "http://[2001:0:4136:e378:8000:63bf:80ff:fffe]/clip.mp4",
+        "https://[2001:2::1]/clip.mp4",
+        "https://[2001:10::1]/clip.mp4",
+        "https://[2001:20::1]/clip.mp4",
         "http://2130706433/clip.mp4",
         "http://0x7f000001/clip.mp4",
         "http://0177.0.0.1/clip.mp4",
@@ -96,6 +104,19 @@ fn blocks_ssrf_loopback_private_link_local_metadata_and_obfuscated_ips() {
         assert!(
             matches!(ValidatedUrl::parse(url, &policy), Err(RemoteError::BlockedHost(_))),
             "expected SSRF target '{url}' to return BlockedHost"
+        );
+    }
+
+    // Adjacent public IPv6 ranges outside the reserved blocks remain permitted.
+    for allowed in [
+        "https://[::ffff:0:93.184.216.34]/clip.mp4",
+        "https://[100:0:0:1::1]/clip.mp4",
+        "https://[2001:2:1::1]/clip.mp4",
+        "https://[2001:30::1]/clip.mp4",
+    ] {
+        assert!(
+            ValidatedUrl::parse(allowed, &policy).is_ok(),
+            "expected public IPv6 target '{allowed}' to be allowed"
         );
     }
 
@@ -114,6 +135,19 @@ fn blocks_ssrf_loopback_private_link_local_metadata_and_obfuscated_ips() {
             )))
             .is_err()
     );
+    for ip in [
+        Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0xa9fe, 0xa9fe),
+        Ipv6Addr::new(0x0064, 0xff9b, 0x0001, 0, 0, 0, 0x7f00, 0x0001),
+        Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0x2001, 0x0002, 0, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0x2001, 0x0010, 0, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0x2001, 0x0020, 0, 0, 0, 0, 0, 1),
+    ] {
+        assert!(
+            matches!(policy.validate_ip(IpAddr::V6(ip)), Err(RemoteError::BlockedHost(_))),
+            "expected IPv6 {ip} to be blocked"
+        );
+    }
 }
 
 #[test]
@@ -187,8 +221,10 @@ fn redirect_guard_enforces_hops_loops_downgrade_ssrf_and_credential_stripping() 
 #[test]
 fn header_validation_blocks_crlf_and_reserved_headers_and_debug_redacts_secrets() {
     assert!(validate_custom_header("Authorization", "Bearer secret-token-123").is_ok());
-    assert!(validate_custom_header("X-Custom-Id", "abc-123").is_ok());
+    assert!(validate_custom_header("X-Custom-Id", "abc\t123").is_ok());
     assert!(validate_custom_header("Authorization", "Bearer ok\r\nX-Evil: 1").is_err());
+    assert!(validate_custom_header("X-Custom-Id", "bad\x7fvalue").is_err());
+    assert!(validate_custom_header("X-Custom-Id", "bad\x01value").is_err());
     assert!(validate_custom_header("Bad Name", "value").is_err());
     assert!(validate_custom_header("Range", "bytes=0-10").is_err());
     assert!(validate_custom_header("Host", "evil.example.com").is_err());

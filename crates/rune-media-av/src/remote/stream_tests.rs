@@ -568,3 +568,299 @@ fn fetch_request_sets_max_body_bytes_cap_for_head_and_range_gets() {
     assert_eq!(reqs2[0].max_body_bytes, 0);
     assert_eq!(reqs2[1].max_body_bytes, 8192);
 }
+
+struct MultiHopRedirectFetcher {
+    data: Arc<[u8]>,
+    hops: Vec<(String, String, u16)>,
+    etag: Option<String>,
+    requests: Mutex<Vec<FetchRequest>>,
+}
+
+impl MultiHopRedirectFetcher {
+    fn new(data: Vec<u8>, hops: Vec<(&str, &str, u16)>, etag: Option<&str>) -> Self {
+        Self {
+            data: Arc::from(data),
+            hops: hops.into_iter().map(|(a, b, s)| (a.into(), b.into(), s)).collect(),
+            etag: etag.map(str::to_owned),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn requests(&self) -> Vec<FetchRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl RangeFetcher for MultiHopRedirectFetcher {
+    fn fetch(&self, request: &FetchRequest) -> Result<FetchResponse, FetchError> {
+        self.requests.lock().unwrap().push(request.clone());
+        if let Some((_, to, status)) =
+            self.hops.iter().find(|(from, _, _)| from == request.url.as_str())
+        {
+            return Ok(FetchResponse::redirect(*status, to.clone()));
+        }
+        match request.method {
+            FetchMethod::Head => {
+                let mut resp =
+                    FetchResponse::head_ok(self.data.len() as u64).with_content_type("video/mp4");
+                if let Some(tag) = &self.etag {
+                    resp = resp.with_etag(tag.clone());
+                }
+                Ok(resp)
+            }
+            FetchMethod::Get => {
+                let range = request.range.unwrap();
+                let end = range.end().min(self.data.len() as u64 - 1);
+                let served = ByteRange::new(range.start(), end).unwrap();
+                let body = self.data[served.start() as usize..=served.end() as usize].to_vec();
+                let mut resp = FetchResponse::partial(served, self.data.len() as u64, body)
+                    .with_content_type("video/mp4");
+                if let Some(tag) = &self.etag {
+                    resp = resp.with_etag(tag.clone());
+                }
+                Ok(resp)
+            }
+        }
+    }
+}
+
+#[test]
+fn builder_etag_and_response_etag_reject_crlf_and_oversized_values() {
+    let data = synthetic_media(1024);
+    let clock = Arc::new(ManualClock::new());
+    let fetcher = Arc::new(MockRangeFetcher::new(data.clone(), Arc::clone(&clock)));
+
+    for bad_etag in [
+        "\"v1\"\r\nX-Injected: pwn".to_owned(),
+        "\"v1\"\r\n".to_owned(),
+        "\"v1\"\0".to_owned(),
+        "\"v1\"\x7f".to_owned(),
+        format!("\"{}\"", "a".repeat(1025)),
+    ] {
+        let res = HttpRangeStream::builder("https://cdn.example.com/clip.mp4", fetcher.clone())
+            .etag(bad_etag.clone())
+            .config(small_config())
+            .clock(clock.clone())
+            .open();
+        assert!(
+            matches!(res, Err(RemoteError::InvalidHeader(_))),
+            "expected builder.etag({bad_etag:?}) to fail with InvalidHeader"
+        );
+    }
+
+    // A hostile origin returning a CRLF-injected ETag must never reflect it into If-Range.
+    let hostile = Arc::new(MockRangeFetcher::new(data, Arc::clone(&clock)));
+    hostile.behavior.lock().unwrap().etag = Some("\"v1\"\r\nX-Injected: pwn".into());
+    let stream = HttpRangeStream::builder("https://cdn.example.com/clip.mp4", hostile.clone())
+        .config(small_config())
+        .clock(clock)
+        .open()
+        .unwrap();
+    assert_eq!(stream.validators().etag, None);
+
+    let mut buf = [0u8; 64];
+    assert_eq!(stream.read_at(0, &mut buf).unwrap(), 64);
+    for req in hostile.requests() {
+        assert_eq!(req.if_range, None);
+        assert!(!req.to_http_headers().iter().any(|(k, _)| k.eq_ignore_ascii_case("if-range")));
+    }
+}
+
+#[test]
+fn redirect_chain_preserves_if_range_and_pins_only_contiguous_permanent_hops() {
+    let data = synthetic_media(2048);
+    let clock = Arc::new(ManualClock::new());
+
+    // 1) Cross-origin 301 -> cross-origin 302 -> 206:
+    //    - Authorization is stripped on cross-origin hops while sanitized If-Range is preserved
+    //      (matching Chrome / Fetch spec so RFC 9110 §13.1.5 stays active on signed CDN 302s).
+    //    - Permanent pinning stops at cdn-router (the last contiguous 301), never pinning
+    //      ephemeral-node (behind the 302).
+    let fetcher = Arc::new(MultiHopRedirectFetcher::new(
+        data.clone(),
+        vec![
+            (
+                "https://origin.example/media.mp4",
+                "https://cdn-router.example/media.mp4",
+                301,
+            ),
+            (
+                "https://cdn-router.example/media.mp4",
+                "https://ephemeral-node.example/signed-token-1",
+                302,
+            ),
+        ],
+        Some("\"pinned\""),
+    ));
+
+    let mut cfg = small_config();
+    cfg.probe_on_open = false;
+
+    let stream = HttpRangeStream::builder("https://origin.example/media.mp4", fetcher.clone())
+        .total_len(data.len() as u64)
+        .etag("\"pinned\"")
+        .header("Authorization", "Bearer top-secret")
+        .config(cfg.clone())
+        .clock(clock.clone())
+        .open()
+        .unwrap();
+
+    let mut first = [0u8; 64];
+    assert_eq!(stream.read_at(0, &mut first).unwrap(), 64);
+    assert_eq!(&first[..], &data[0..64]);
+
+    let first_reqs = fetcher.requests();
+    assert_eq!(first_reqs.len(), 3);
+    assert_eq!(first_reqs[0].url.as_str(), "https://origin.example/media.mp4");
+    assert_eq!(first_reqs[0].if_range.as_deref(), Some("\"pinned\""));
+    assert_eq!(first_reqs[1].url.as_str(), "https://cdn-router.example/media.mp4");
+    assert_eq!(first_reqs[1].if_range.as_deref(), Some("\"pinned\""));
+    assert!(!first_reqs[1].headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+    assert_eq!(first_reqs[2].url.as_str(), "https://ephemeral-node.example/signed-token-1");
+    assert_eq!(first_reqs[2].if_range.as_deref(), Some("\"pinned\""));
+    assert!(!first_reqs[2].headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+
+    // Second uncached read must start at cdn-router (pinned by 301), NOT origin and NOT
+    // ephemeral-node (which was behind 302).
+    let mut second = [0u8; 64];
+    assert_eq!(stream.read_at(1024, &mut second).unwrap(), 64);
+    assert_eq!(&second[..], &data[1024..1088]);
+
+    let all_reqs = fetcher.requests();
+    assert_eq!(all_reqs.len(), 5);
+    assert_eq!(all_reqs[3].url.as_str(), "https://cdn-router.example/media.mp4");
+    assert_eq!(all_reqs[4].url.as_str(), "https://ephemeral-node.example/signed-token-1");
+    assert_eq!(all_reqs[4].if_range.as_deref(), Some("\"pinned\""));
+
+    // 2) Same-origin 301 -> cross-origin 302:
+    //    Authorization must remain on the pinned same-origin 301 target while still being stripped
+    //    on the cross-origin 302 target, and If-Range stays intact across both hops.
+    let same_origin_fetcher = Arc::new(MultiHopRedirectFetcher::new(
+        data.clone(),
+        vec![
+            (
+                "https://origin.example/v1/media.mp4",
+                "https://origin.example/v2/media.mp4",
+                301,
+            ),
+            (
+                "https://origin.example/v2/media.mp4",
+                "https://ephemeral-node.example/signed-token-2",
+                302,
+            ),
+        ],
+        Some("\"pinned\""),
+    ));
+
+    let stream2 =
+        HttpRangeStream::builder("https://origin.example/v1/media.mp4", same_origin_fetcher.clone())
+            .total_len(data.len() as u64)
+            .etag("\"pinned\"")
+            .header("Authorization", "Bearer origin-token")
+            .config(cfg.clone())
+            .clock(clock.clone())
+            .open()
+            .unwrap();
+
+    assert_eq!(stream2.read_at(0, &mut first).unwrap(), 64);
+    assert_eq!(stream2.read_at(1024, &mut second).unwrap(), 64);
+
+    let reqs2 = same_origin_fetcher.requests();
+    assert_eq!(reqs2.len(), 5);
+    // Hop 1 (same-origin 301) kept Authorization & If-Range; Hop 2 (cross-origin 302) stripped
+    // Authorization while keeping If-Range.
+    assert!(reqs2[1].headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+    assert_eq!(reqs2[1].if_range.as_deref(), Some("\"pinned\""));
+    assert!(!reqs2[2].headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+    assert_eq!(reqs2[2].if_range.as_deref(), Some("\"pinned\""));
+    // Second read starts at same-origin v2 with Authorization preserved, then strips on 302.
+    assert_eq!(reqs2[3].url.as_str(), "https://origin.example/v2/media.mp4");
+    assert!(reqs2[3].headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+    assert_eq!(reqs2[4].url.as_str(), "https://ephemeral-node.example/signed-token-2");
+    assert!(!reqs2[4].headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+    assert_eq!(reqs2[4].if_range.as_deref(), Some("\"pinned\""));
+
+    // 3) 302 -> 301 must not pin anything because the leading redirect is temporary.
+    let temp_first_fetcher = Arc::new(MultiHopRedirectFetcher::new(
+        data.clone(),
+        vec![
+            (
+                "https://origin.example/entry.mp4",
+                "https://router.example/temp",
+                302,
+            ),
+            (
+                "https://router.example/temp",
+                "https://router.example/temp/",
+                301,
+            ),
+        ],
+        Some("\"pinned\""),
+    ));
+
+    let stream3 =
+        HttpRangeStream::builder("https://origin.example/entry.mp4", temp_first_fetcher.clone())
+            .total_len(data.len() as u64)
+            .config(cfg)
+            .clock(clock)
+            .open()
+            .unwrap();
+
+    assert_eq!(stream3.read_at(0, &mut first).unwrap(), 64);
+    assert_eq!(stream3.read_at(1024, &mut second).unwrap(), 64);
+
+    let reqs3 = temp_first_fetcher.requests();
+    assert_eq!(reqs3.len(), 6);
+    assert_eq!(reqs3[0].url.as_str(), "https://origin.example/entry.mp4");
+    assert_eq!(reqs3[3].url.as_str(), "https://origin.example/entry.mp4");
+}
+
+#[test]
+fn probe_reconnect_pins_contiguous_permanent_redirect_and_headers() {
+    let data = synthetic_media(2048);
+    let clock = Arc::new(ManualClock::new());
+    let fetcher = Arc::new(MockRangeFetcher::new(data.clone(), Arc::clone(&clock)));
+
+    let mut cfg = small_config();
+    cfg.reconnect.offline_threshold = Duration::from_millis(200);
+    cfg.reconnect.max_retry_window = Duration::from_secs(2);
+
+    let stream = HttpRangeStream::builder("https://origin.example/v1/clip.mp4", fetcher.clone())
+        .header("Authorization", "Bearer origin-secret")
+        .header("X-Client", "rune-test")
+        .config(cfg)
+        .clock(clock.clone())
+        .open()
+        .unwrap();
+
+    // Force an outage so the stream enters Offline.
+    fetcher.behavior.lock().unwrap().outage_window_ms = Some((0, 30_000));
+    let mut buf = [0u8; 64];
+    let err = stream.read_at(0, &mut buf).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(stream.transport_state().is_offline());
+
+    // Origin recovers with a permanent cross-origin 301 redirect.
+    clock.advance_ms(30_000);
+    fetcher.behavior.lock().unwrap().redirect_from_to = Some((
+        "https://origin.example/v1/clip.mp4".into(),
+        "https://cdn.example.net/v2/clip.mp4".into(),
+        301,
+    ));
+
+    let before_reconnect = fetcher.request_count();
+    let recovered = stream.probe_reconnect().unwrap();
+    assert!(recovered.is_connected());
+
+    // Subsequent read must start directly at the pinned 301 target with stripped credentials.
+    let before_read = fetcher.request_count();
+    assert_eq!(stream.read_at(512, &mut buf).unwrap(), 64);
+    assert_eq!(&buf[..], &data[512..576]);
+
+    let reqs = fetcher.requests();
+    assert_eq!(reqs[before_reconnect].url.as_str(), "https://origin.example/v1/clip.mp4");
+    assert_eq!(reqs[before_reconnect + 1].url.as_str(), "https://cdn.example.net/v2/clip.mp4");
+    assert_eq!(reqs[before_read].url.as_str(), "https://cdn.example.net/v2/clip.mp4");
+    assert!(!reqs[before_read].headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+    assert!(reqs[before_read].headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-client")));
+}

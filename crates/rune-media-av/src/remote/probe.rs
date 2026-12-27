@@ -17,7 +17,10 @@ use super::state::{
     sleep_with_cancel,
 };
 use super::stream::{HttpRangeStream, populate_cache_from_span};
-use super::url::{UrlPolicy, ValidatedUrl, validate_custom_header};
+use super::url::{
+    MAX_VALIDATOR_HEADER_BYTES, UrlPolicy, ValidatedUrl, has_invalid_header_value_bytes,
+    validate_custom_header,
+};
 use std::fmt;
 use std::sync::Arc;
 
@@ -163,12 +166,28 @@ impl HttpRangeStreamBuilder {
             validate_custom_header(name, value)?;
         }
 
+        let expected_etag = match self.expected_etag {
+            Some(raw) => {
+                if has_invalid_header_value_bytes(&raw) {
+                    return Err(RemoteError::InvalidHeader(
+                        "ETag value contains forbidden ASCII control characters".into(),
+                    ));
+                }
+                let trimmed = raw.trim();
+                if trimmed.len() > MAX_VALIDATOR_HEADER_BYTES {
+                    return Err(RemoteError::InvalidHeader(format!(
+                        "ETag length {} exceeds {MAX_VALIDATOR_HEADER_BYTES}-byte limit",
+                        trimmed.len()
+                    )));
+                }
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            None => None,
+        };
+
         let clock = self.clock.unwrap_or_else(|| Arc::new(SystemClock::new()));
         let mut validators = ResourceValidators {
-            etag: self
-                .expected_etag
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty()),
+            etag: expected_etag,
             last_modified: None,
             accept_ranges_bytes: None,
         };
