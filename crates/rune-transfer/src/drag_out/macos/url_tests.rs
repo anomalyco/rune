@@ -93,3 +93,69 @@ fn pasteboard_items_write_public_url_title_and_plain_fallback() {
     write_drag_to_board(&pb, invalid, 1);
     assert!(pb.string_for_type(&ty_url).is_none());
 }
+
+#[test]
+fn pasteboard_items_files_only_omits_public_url_and_path_text_fallbacks() {
+    use crate::clipboard::macos::array_pasteboard_items;
+    use rune_objc::app_kit::NSPasteboardTypePNG;
+
+    let Some(pb) = crate::clipboard::macos::test_pasteboard::unique() else {
+        return;
+    };
+    // SAFETY: `NSPasteboardType{FileURL,URL,String,PNG}` are immutable AppKit statics.
+    let (ty_file_url, ty_url, ty_string, ty_png) = unsafe {
+        (
+            static_nsstring(NSPasteboardTypeFileURL),
+            static_nsstring(NSPasteboardTypeURL),
+            static_nsstring(NSPasteboardTypeString),
+            static_nsstring(NSPasteboardTypePNG),
+        )
+    };
+
+    // Default file drag still writes public.file-url, public.url, and path text.
+    write_drag_to_board(&pb, DragItem::new().file("/tmp/report.pdf"), 1);
+    assert!(pb.string_for_type(&ty_file_url).is_some());
+    assert!(pb.string_for_type(&ty_url).is_some());
+    assert_eq!(
+        pb.string_for_type(&ty_string).map(|s| s.to_string()),
+        Some("/tmp/report.pdf".to_owned()),
+    );
+
+    // files_only writes public.file-url only across single and multiple files.
+    let multi = DragItem::new()
+        .file("/tmp/first.pdf")
+        .file("/tmp/second.pdf")
+        .files_only();
+    write_drag_to_board(&pb, multi, 2);
+    let written = array_pasteboard_items(&pb);
+    assert_eq!(written.len(), 2);
+    for entry in &written {
+        assert!(entry.string_for_type(&ty_file_url).is_some());
+        assert!(entry.string_for_type(&ty_url).is_none());
+        assert!(entry.string_for_type(&ty_string).is_none());
+    }
+
+    // Explicit .text(..), .png(..), and .data(..) remain offered without synthesized public.url.
+    let with_extras = DragItem::new()
+        .file("/tmp/report.pdf")
+        .text("report.pdf")
+        .png(b"PNG".as_slice())
+        .data("application/x-rune-test", b"42".as_slice())
+        .files_only();
+    write_drag_to_board(&pb, with_extras, 1);
+    assert!(pb.string_for_type(&ty_file_url).is_some());
+    assert!(pb.string_for_type(&ty_url).is_none());
+    assert_eq!(
+        pb.string_for_type(&ty_string).map(|s| s.to_string()),
+        Some("report.pdf".to_owned()),
+    );
+    assert_eq!(
+        pb.data_for_type(&ty_png).map(|d| d.to_vec()),
+        Some(b"PNG".to_vec()),
+    );
+    let custom_uti = super::uti::mime_to_uti("application/x-rune-test").expect("custom UTI");
+    assert_eq!(
+        pb.data_for_type(&custom_uti).map(|d| d.to_vec()),
+        Some(b"42".to_vec()),
+    );
+}

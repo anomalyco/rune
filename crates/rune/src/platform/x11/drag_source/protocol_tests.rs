@@ -424,3 +424,69 @@ fn late_status_for_timed_out_position_does_not_authorize_drop() {
         .iter()
         .any(|e| matches!(e, Effect::SendDrop { target, .. } if *target == t1)));
 }
+
+#[test]
+fn x11_offers_files_only_omits_text_and_utf8_string_fallbacks() {
+    use super::protocol::{TARGET_UTF8_STRING, x11_offers_from_item};
+    use crate::drag_out::DragItem;
+    use crate::platform::wayland::drag_source::mime::{
+        MIME_PNG, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, MIME_URI_LIST,
+    };
+
+    // Default file drag still offers text/uri-list, text/plain*, and UTF8_STRING.
+    let default_item = DragItem::new().file("/tmp/report.pdf");
+    let default_mimes: Vec<String> = x11_offers_from_item(&default_item)
+        .into_iter()
+        .map(|o| o.mime)
+        .collect();
+    assert_eq!(
+        default_mimes,
+        vec![MIME_URI_LIST, MIME_TEXT_UTF8, MIME_TEXT_PLAIN, TARGET_UTF8_STRING],
+    );
+
+    // files_only emits only text/uri-list (no text/plain* or UTF8_STRING).
+    let files_only = DragItem::new().file("/tmp/report.pdf").files_only();
+    let fo_mimes: Vec<String> = x11_offers_from_item(&files_only)
+        .into_iter()
+        .map(|o| o.mime)
+        .collect();
+    assert_eq!(fo_mimes, vec![MIME_URI_LIST]);
+
+    // Explicit .text(..) still emits text/plain* and UTF8_STRING; .png/.data stay without text.
+    let with_text = DragItem::new()
+        .file("/tmp/report.pdf")
+        .text("report.pdf")
+        .files_only();
+    let wt_offers = x11_offers_from_item(&with_text);
+    assert_eq!(
+        wt_offers.iter().map(|o| o.mime.as_str()).collect::<Vec<_>>(),
+        vec![MIME_URI_LIST, MIME_TEXT_UTF8, MIME_TEXT_PLAIN, TARGET_UTF8_STRING],
+    );
+    assert_eq!(wt_offers[3].bytes.as_ref(), b"report.pdf");
+
+    let with_extra = DragItem::new()
+        .file("/tmp/report.pdf")
+        .png(b"PNG".as_slice())
+        .data("application/x-rune-custom", b"1".as_slice())
+        .files_only();
+    assert_eq!(
+        x11_offers_from_item(&with_extra)
+            .iter()
+            .map(|o| o.mime.as_str())
+            .collect::<Vec<_>>(),
+        vec!["application/x-rune-custom", MIME_URI_LIST, MIME_PNG],
+    );
+
+    // Mixed local + promised file drag with files_only omits path text and UTF8_STRING.
+    let mixed = DragItem::new()
+        .file("/tmp/report.pdf")
+        .promise_bytes("extra.txt", || Ok(b"hi".to_vec()))
+        .files_only();
+    assert_eq!(
+        x11_offers_from_item(&mixed)
+            .iter()
+            .map(|o| o.mime.as_str())
+            .collect::<Vec<_>>(),
+        vec![MIME_URI_LIST],
+    );
+}

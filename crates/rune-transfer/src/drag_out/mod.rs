@@ -133,6 +133,7 @@ pub struct DragItem {
     operations: u8,
     backing: Option<Color>,
     within_app: bool,
+    files_only: bool,
     on_image: ImageSink,
 }
 
@@ -150,6 +151,7 @@ impl Default for DragItem {
             operations: DragOperation::Copy.bit(),
             backing: None,
             within_app: false,
+            files_only: false,
             on_image: ImageSink::default(),
         }
     }
@@ -234,7 +236,8 @@ impl DragItem {
         }
     }
 
-    /// Plain text. Without it, a file's path or [`Self::url`] is offered as text.
+    /// Plain text. Without it, a file's path (unless [`Self::files_only`] is set) or
+    /// [`Self::url`] is offered as text.
     pub fn text(mut self, text: impl Into<String>) -> Self {
         self.text = Some(text.into());
         self
@@ -412,6 +415,29 @@ impl DragItem {
         self
     }
 
+    /// Suppress the synthesized non-file fallback representations Rune otherwise adds for paths
+    /// attached via [`DragItem::file`], so targets that only accept plain text or generic URLs do
+    /// not accept the drop:
+    ///
+    /// - **macOS:** writes `public.file-url` only (without `public.url` or
+    ///   `public.utf8-plain-text`).
+    /// - **Windows:** writes `CF_HDROP` / shell item formats only (without `CF_UNICODETEXT`).
+    /// - **Wayland and X11:** writes `text/uri-list` (and the Documents portal offer on Wayland
+    ///   when available) without `text/plain;charset=utf-8`, `text/plain`, or `UTF8_STRING`.
+    ///
+    /// Anything added explicitly with [`DragItem::text`], [`DragItem::png`], or
+    /// [`DragItem::data`] is still offered.
+    ///
+    /// ```
+    /// # use rune_transfer::DragItem;
+    /// assert!(DragItem::new().file("/a.pdf").files_only().is_files_only());
+    /// assert!(!DragItem::new().file("/a.pdf").is_files_only());
+    /// ```
+    pub fn files_only(mut self) -> Self {
+        self.files_only = true;
+        self
+    }
+
     pub fn paths(&self) -> &[PathBuf] { &self.files }
     /// Promised files attached via [`DragItem::promise`], [`DragItem::promise_bytes`], or
     /// [`DragItem::promised_file`], in insertion order.
@@ -453,6 +479,9 @@ impl DragItem {
     pub fn allows_move(&self) -> bool { self.offers(DragOperation::Move) }
     /// Whether the app's own windows take this drag's drop ([`DragItem::within_app`]).
     pub fn drops_within_app(&self) -> bool { self.within_app }
+    /// Whether synthesized non-file fallback representations are suppressed for file drags
+    /// ([`DragItem::files_only`]).
+    pub fn is_files_only(&self) -> bool { self.files_only }
     /// Whether the drag offers `operation` to the target.
     pub fn offers(&self, operation: DragOperation) -> bool { self.operations & operation.bit() != 0 }
     /// All operations this drag offers to the target.

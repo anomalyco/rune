@@ -363,7 +363,9 @@ pub unsafe fn populate_data_object(item: &DragItem) -> Option<ComPtr<IDataObject
         }
         if !has_text {
             if let Some(first) = paths.first() {
-                set(&data, CF_UNICODETEXT, hglobal(&encode_utf16_nul(first))?);
+                if !item.is_files_only() {
+                    set(&data, CF_UNICODETEXT, hglobal(&encode_utf16_nul(first))?);
+                }
             } else if let Some(url) = &fallback_url {
                 set(&data, CF_UNICODETEXT, hglobal(&encode_utf16_nul(url))?);
             }

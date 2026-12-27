@@ -31,6 +31,7 @@ pub(super) fn pasteboard_items(start: &DragOutStart) -> Vec<Retained<NSPasteboar
         .filter_map(|(mime, bytes)| Some((mime_to_uti(mime)?, bytes)))
         .collect();
     let overrides = |builtin: &NSPasteboardType| custom.iter().any(|(uti, _)| uti == builtin);
+    let files_only = item.is_files_only();
     let mut out = Vec::with_capacity(item.paths().len());
     for (i, path) in item.paths().iter().enumerate() {
         let text = path_text(path);
@@ -43,10 +44,10 @@ pub(super) fn pasteboard_items(start: &DragOutStart) -> Vec<Retained<NSPasteboar
         if i > 0 || !overrides(&ty_file_url) {
             p.set_string_for_type(&url, &ty_file_url);
         }
-        if i > 0 || !overrides(&ty_url) {
+        if !files_only && (i > 0 || !overrides(&ty_url)) {
             p.set_string_for_type(&url, &ty_url);
         }
-        if item.plain_text().is_none() && (i > 0 || !overrides(&ty_string)) {
+        if !files_only && item.plain_text().is_none() && (i > 0 || !overrides(&ty_string)) {
             p.set_string_for_type(&ns_path, &ty_string);
         }
         out.push(p);

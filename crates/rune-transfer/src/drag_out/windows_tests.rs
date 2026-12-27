@@ -553,3 +553,59 @@ fn drag_image_dib_layout_validates_dimensions_scale_and_hotspot() {
         Some((48, 32, -32, 48 * 32 * 4, (0, 0))),
     );
 }
+
+#[test]
+fn populate_data_object_files_only_omits_path_text_and_keeps_explicit_forms() {
+    // SAFETY: in-process COM/OLE data object test (no window, no DoDragDrop, no clipboard).
+    unsafe {
+        let _ole = OleGuard::init().expect("OleInitialize");
+
+        // Default file drag still writes both CF_HDROP and CF_UNICODETEXT.
+        let default_item = DragItem::new().file(r"C:\nonexistent-rune-test\report.pdf");
+        let default_data = populate_data_object(&default_item).expect("default IDataObject");
+        let default_fmts = enumerated_formats(&default_data);
+        assert!(default_fmts.contains(&CF_HDROP));
+        assert!(default_fmts.contains(&CF_UNICODETEXT));
+
+        // files_only writes CF_HDROP without CF_UNICODETEXT.
+        let files_only = DragItem::new()
+            .file(r"C:\nonexistent-rune-test\report.pdf")
+            .files_only();
+        let fo_data = populate_data_object(&files_only).expect("files_only IDataObject");
+        let fo_fmts = enumerated_formats(&fo_data);
+        assert!(fo_fmts.contains(&CF_HDROP));
+        assert!(!fo_fmts.contains(&CF_UNICODETEXT));
+
+        // Explicit .text(..) still writes CF_UNICODETEXT alongside CF_HDROP.
+        let with_text = DragItem::new()
+            .file(r"C:\nonexistent-rune-test\report.pdf")
+            .text("report.pdf")
+            .files_only();
+        let wt_data = populate_data_object(&with_text).expect("with_text IDataObject");
+        let wt_fmts = enumerated_formats(&wt_data);
+        assert!(wt_fmts.contains(&CF_HDROP));
+        assert!(wt_fmts.contains(&CF_UNICODETEXT));
+        assert_eq!(
+            crate::clipboard::windows::decode_utf16_nul(&read_data_object_format(
+                &wt_data,
+                CF_UNICODETEXT,
+            ))
+            .as_deref(),
+            Some("report.pdf"),
+        );
+
+        // Explicit .png(..) and .data(..) stay offered without synthesized CF_UNICODETEXT.
+        let with_extras = DragItem::new()
+            .file(r"C:\nonexistent-rune-test\report.pdf")
+            .png(b"PNG".as_slice())
+            .data("application/x-rune-files-only", b"ok".as_slice())
+            .files_only();
+        let ex_data = populate_data_object(&with_extras).expect("with_extras IDataObject");
+        let ex_fmts = enumerated_formats(&ex_data);
+        let custom_fmt = custom_format("application/x-rune-files-only").expect("custom format");
+        assert!(ex_fmts.contains(&CF_HDROP));
+        assert!(ex_fmts.contains(&png_format()));
+        assert!(ex_fmts.contains(&custom_fmt));
+        assert!(!ex_fmts.contains(&CF_UNICODETEXT));
+    }
+}

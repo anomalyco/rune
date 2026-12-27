@@ -492,3 +492,82 @@ fn offers_from_item_formats_url_as_crlf_uri_list_with_plain_text_fallback() {
     );
     assert_eq!(overridden_offers[0].bytes.as_ref(), b"https://example.com/override\r\n");
 }
+
+#[test]
+fn offers_from_item_files_only_omits_path_text_fallback_and_keeps_explicit_forms() {
+    use super::mime::{MIME_PORTAL_FILETRANSFER, offers_from_item_with_portal};
+
+    // Default remains unchanged: file drag offers text/uri-list plus path text fallbacks.
+    let default_item = DragItem::new().file("/tmp/report.pdf");
+    let default_mimes: Vec<String> = offers_from_item_with_portal(&default_item, false)
+        .into_iter()
+        .map(|o| o.mime)
+        .collect();
+    assert_eq!(default_mimes, vec![MIME_URI_LIST, MIME_TEXT_UTF8, MIME_TEXT_PLAIN]);
+
+    // files_only suppresses synthesized text/plain* while keeping text/uri-list (and portal offer).
+    let files_only = DragItem::new()
+        .file("/tmp/report.pdf")
+        .file("/tmp/second.pdf")
+        .files_only();
+    let without_portal = offers_from_item_with_portal(&files_only, false);
+    assert_eq!(
+        without_portal.iter().map(|o| o.mime.as_str()).collect::<Vec<_>>(),
+        vec![MIME_URI_LIST],
+    );
+    assert_eq!(
+        without_portal[0].bytes.as_ref(),
+        b"file:///tmp/report.pdf\r\nfile:///tmp/second.pdf\r\n",
+    );
+    let with_portal = offers_from_item_with_portal(&files_only, true);
+    assert_eq!(
+        with_portal.iter().map(|o| o.mime.as_str()).collect::<Vec<_>>(),
+        vec![MIME_URI_LIST, MIME_PORTAL_FILETRANSFER],
+    );
+
+    // Explicit .text(..), .png(..), and .data(..) are still offered alongside files_only.
+    let explicit_text = DragItem::new()
+        .file("/tmp/report.pdf")
+        .text("report.pdf")
+        .files_only();
+    let text_offers = offers_from_item_with_portal(&explicit_text, false);
+    assert_eq!(
+        text_offers.iter().map(|o| o.mime.as_str()).collect::<Vec<_>>(),
+        vec![MIME_URI_LIST, MIME_TEXT_UTF8, MIME_TEXT_PLAIN],
+    );
+    assert_eq!(text_offers[1].bytes.as_ref(), b"report.pdf");
+
+    let explicit_extra = DragItem::new()
+        .file("/tmp/report.pdf")
+        .png(b"PNG".as_slice())
+        .data("application/x-rune-test", b"ok".as_slice())
+        .files_only();
+    let extra_offers = offers_from_item_with_portal(&explicit_extra, false);
+    assert_eq!(
+        extra_offers.iter().map(|o| o.mime.as_str()).collect::<Vec<_>>(),
+        vec!["application/x-rune-test", MIME_URI_LIST, MIME_PNG],
+    );
+
+    // Mixed local + promised file drag also suppresses path text fallback when files_only is set.
+    let mixed_default = DragItem::new()
+        .file("/tmp/report.pdf")
+        .promise_bytes("extra.txt", || Ok(b"hi".to_vec()));
+    assert_eq!(
+        offers_from_item_with_portal(&mixed_default, false)
+            .iter()
+            .map(|o| o.mime.as_str())
+            .collect::<Vec<_>>(),
+        vec![MIME_URI_LIST, MIME_TEXT_UTF8, MIME_TEXT_PLAIN],
+    );
+    let mixed_files_only = DragItem::new()
+        .file("/tmp/report.pdf")
+        .promise_bytes("extra.txt", || Ok(b"hi".to_vec()))
+        .files_only();
+    assert_eq!(
+        offers_from_item_with_portal(&mixed_files_only, false)
+            .iter()
+            .map(|o| o.mime.as_str())
+            .collect::<Vec<_>>(),
+        vec![MIME_URI_LIST],
+    );
+}
