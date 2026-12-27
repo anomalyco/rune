@@ -31,6 +31,13 @@ const ACTIVE_TS_CAP: usize = 256;
 const ACTIVE_LAYER_CAP: usize = 4_096;
 const ACTIVE_COORDS_CAP: usize = 16;
 
+/// Maximum simultaneous live layers (including the root layer) for one COLR glyph.
+const MAX_COLR_LAYERS: usize = 16;
+/// Maximum simultaneous live layer and clip buffer bytes for one COLR glyph (64 MiB).
+const MAX_COLR_LIVE_BYTES: usize = 64 << 20;
+/// Maximum cumulative layer and clip pixels allocated or cleared for one COLR glyph (16M px).
+const MAX_COLR_PIXEL_BUDGET: usize = 16 << 20;
+
 #[derive(Default)]
 struct ColrScratch {
     glyph: GlyphScratch,
@@ -220,8 +227,12 @@ pub fn rasterize_rgba(
             mask: &mut scratch.mask,
             ts: &mut scratch.ts,
             layers: LayerGuard::take_zeroed(&mut scratch.layer, len),
+            layer_pool: Vec::new(),
+            live_bytes: len * std::mem::size_of::<[f32; 4]>(),
+            pixels_used: len,
+            aborted: false,
         };
-        if !matches!(colr.paint(gid, coords, &mut painter), Ok(true)) {
+        if !matches!(colr.paint(gid, coords, &mut painter), Ok(true)) || painter.aborted {
             return None;
         }
         let rgba: Vec<u8> = painter
@@ -333,6 +344,14 @@ struct Painter<'a, 's> {
     mask: &'s mut Vec<u8>,
     /// Reused per-row gradient parameter buffer.
     ts: &'s mut Vec<f32>,
+    /// Pooled popped layer buffers, counted in `live_bytes` and evicted before aborting.
+    layer_pool: Vec<Vec<[f32; 4]>>,
+    /// Live bytes held by `layers`, `layer_pool`, and `clips`.
+    live_bytes: usize,
+    /// Cumulative layer and clip pixels charged against `MAX_COLR_PIXEL_BUDGET`.
+    pixels_used: usize,
+    /// Set once a depth, memory, or pixel budget is exceeded so remaining paint ops are skipped.
+    aborted: bool,
 }
 
 /// Coverage 0..1 over the box (x0, y0, x1, y1) where it may be non-zero, row by row: a fill
@@ -401,6 +420,42 @@ impl Painter<'_, '_> {
         self.path.clear();
         let mut pen = Pen { t: &t, path: self.path };
         self.font.outline_glyph(glyph, self.coords, self.glyph_scratch, &mut pen).ok();
+    }
+
+    fn abort(&mut self) {
+        self.aborted = true;
+        self.layer_pool.clear();
+    }
+
+    fn charge_pixels(&mut self, px: usize) -> bool {
+        let next = self.pixels_used.saturating_add(px);
+        if next > MAX_COLR_PIXEL_BUDGET {
+            self.abort();
+            return false;
+        }
+        self.pixels_used = next;
+        true
+    }
+
+    fn reserve_live_bytes(&mut self, bytes: usize) -> bool {
+        while self.live_bytes.saturating_add(bytes) > MAX_COLR_LIVE_BYTES {
+            let Some(buf) = self.layer_pool.pop() else {
+                self.abort();
+                return false;
+            };
+            self.live_bytes = self.live_bytes.saturating_sub(buf.len() * std::mem::size_of::<[f32; 4]>());
+        }
+        self.live_bytes += bytes;
+        true
+    }
+
+    fn push_clip_from_path(&mut self) {
+        let clip = mask_path(self.path, self.clips.last(), self.raster, self.mask);
+        let px = clip.cover.len();
+        if !self.charge_pixels(px) || !self.reserve_live_bytes(px * std::mem::size_of::<f32>()) {
+            return;
+        }
+        self.clips.push(clip);
     }
 }
 
@@ -634,21 +689,23 @@ fn composite(mode: CompositeMode, src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
 
 impl ColorPainter for Painter<'_, '_> {
     fn push_transform(&mut self, transform: Transform) {
+        if self.aborted { return; }
         let t = concat(&self.transform(), &transform);
         self.transforms.push(t);
     }
 
     fn pop_transform(&mut self) {
-        if self.transforms.len() > 1 { self.transforms.pop(); }
+        if !self.aborted && self.transforms.len() > 1 { self.transforms.pop(); }
     }
 
     fn push_clip_glyph(&mut self, glyph_id: GlyphId) {
+        if self.aborted { return; }
         self.fill_glyph_path(glyph_id);
-        let clip = mask_path(self.path, self.clips.last(), self.raster, self.mask);
-        self.clips.push(clip);
+        self.push_clip_from_path();
     }
 
     fn push_clip_box(&mut self, b: ClipBox) {
+        if self.aborted { return; }
         let t = self.transform();
         let corners = [(b.x_min, b.y_min), (b.x_max, b.y_min), (b.x_max, b.y_max), (b.x_min, b.y_max)];
         self.path.clear();
@@ -661,15 +718,19 @@ impl ColorPainter for Painter<'_, '_> {
             });
         }
         self.path.push(Command::Close);
-        let clip = mask_path(self.path, self.clips.last(), self.raster, self.mask);
-        self.clips.push(clip);
+        self.push_clip_from_path();
     }
 
     fn pop_clip(&mut self) {
-        if self.clips.len() > 1 { self.clips.pop(); }
+        if !self.aborted && self.clips.len() > 1
+            && let Some(clip) = self.clips.pop()
+        {
+            self.live_bytes = self.live_bytes.saturating_sub(clip.cover.len() * std::mem::size_of::<f32>());
+        }
     }
 
     fn fill(&mut self, brush: Brush<'_>) {
+        if self.aborted { return; }
         let Some(inv) = invert(&self.transform()) else { return };
         let w = self.w as usize;
         let (Some(clip), Some((layer, _))) = (self.clips.last(), self.layers.last_mut()) else { return };
@@ -678,6 +739,7 @@ impl ColorPainter for Painter<'_, '_> {
 
     /// Most of an emoji's paints: a glyph's shape filled, its mask used once and not kept as a clip.
     fn fill_glyph(&mut self, glyph_id: GlyphId, brush_transform: Option<Transform>, brush: Brush<'_>) {
+        if self.aborted { return; }
         self.fill_glyph_path(glyph_id);
         let clip = mask_path(self.path, self.clips.last(), self.raster, self.mask);
         let t = brush_transform.map_or(self.transform(), |b| concat(&self.transform(), &b));
@@ -688,16 +750,44 @@ impl ColorPainter for Painter<'_, '_> {
     }
 
     fn push_layer(&mut self, composite_mode: CompositeMode) {
-        self.layers.push((vec![[0.0; 4]; (self.w * self.h) as usize], composite_mode));
+        if self.aborted { return; }
+        let len = (self.w as usize) * (self.h as usize);
+        if self.layers.len() >= MAX_COLR_LAYERS || !self.charge_pixels(len) {
+            self.abort();
+            return;
+        }
+        let buf = if let Some(mut reused) = self.layer_pool.pop() {
+            reused.fill([0.0; 4]);
+            reused
+        } else {
+            let bytes = len * std::mem::size_of::<[f32; 4]>();
+            if !self.reserve_live_bytes(bytes) { return; }
+            let mut fresh = Vec::new();
+            if fresh.try_reserve_exact(len).is_err() {
+                self.live_bytes = self.live_bytes.saturating_sub(bytes);
+                self.abort();
+                return;
+            }
+            fresh.resize(len, [0.0; 4]);
+            fresh
+        };
+        self.layers.push((buf, composite_mode));
     }
 
     fn pop_layer(&mut self) {
-        if self.layers.len() < 2 { return; }
+        if self.aborted || self.layers.len() < 2 { return; }
         let Some((top, mode)) = self.layers.pop() else { return };
-        let Some((under, _)) = self.layers.last_mut() else { return };
-        for (d, s) in under.iter_mut().zip(&top) {
-            *d = composite(mode, *s, *d);
+        let (w, h) = (self.w as usize, self.h as usize);
+        let [x0, y0, x1, y1] = self.clips.last().map_or([0, 0, w, h], |c| c.bounds);
+        if let Some((under, _)) = self.layers.last_mut() {
+            for y in y0..y1 {
+                let row = y * w;
+                for (d, s) in under[row + x0..row + x1].iter_mut().zip(&top[row + x0..row + x1]) {
+                    *d = composite(mode, *s, *d);
+                }
+            }
         }
+        self.layer_pool.push(top);
     }
 }
 

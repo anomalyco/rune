@@ -17,7 +17,7 @@ use rune_win32::Win32::Foundation::RECT;
 
 use super::{owner, skia_gamma};
 use crate::dwrite_com::*;
-use crate::{Atlas, AtlasGlyph, Rasterized};
+use crate::{ATLAS_SIZE, Atlas, AtlasGlyph, Rasterized};
 
 /// Faces (a font at one set of variation coordinates), and font sources, kept before the cache
 /// starts over.
@@ -152,40 +152,63 @@ impl DirectWrite {
                 // Its unshifted mask keeps that row, empty, so a gliding glyph's quad keeps one
                 // size across its y phases and moves rather than growing and shrinking.
                 if job.shift_y == 0.0 && mode == DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC && bounds.bottom > bounds.top {
-                    bounds.bottom += 1;
+                    bounds.bottom = bounds.bottom.saturating_add(1);
                 }
-                let (w, h) = ((bounds.right - bounds.left).max(0) as u32, (bounds.bottom - bounds.top).max(0) as u32);
-                self.scratch.clear();
-                self.scratch.resize((w * h * 3) as usize, 0);
-                let ok = if w > 0 && h > 0 {
-                    // SAFETY: `self.scratch` holds `w * h * 3` writable bytes for `CLEARTYPE_3x1`.
-                    unsafe {
-                        (a.vtbl().CreateAlphaTexture)(
-                            a.as_raw(),
-                            DWRITE_TEXTURE_CLEARTYPE_3x1,
-                            &bounds,
-                            self.scratch.as_mut_ptr(),
-                            self.scratch.len() as u32,
-                        )
-                    }
-                    .is_ok()
-                } else {
-                    true
+                let w64 = (i64::from(bounds.right) - i64::from(bounds.left)).max(0);
+                let h64 = (i64::from(bounds.bottom) - i64::from(bounds.top)).max(0);
+                if w64 == 0 || h64 == 0 {
+                    return Some(Rasterized::Empty);
+                }
+                let max_dim = ATLAS_SIZE.saturating_sub(2);
+                if w64 > i64::from(max_dim) || h64 > i64::from(max_dim) {
+                    return Some(Rasterized::Unplaced);
+                }
+                let (w, h) = (w64 as u32, h64 as u32);
+                let texels = if job.lcd { 3u32 } else { 1u32 };
+                let Some(raw_w) = w.checked_mul(texels) else {
+                    return Some(Rasterized::Unplaced);
                 };
+                let Some(pixels) = w.checked_mul(h) else {
+                    return Some(Rasterized::Unplaced);
+                };
+                let Some(scratch_len) = pixels.checked_mul(3) else {
+                    return Some(Rasterized::Unplaced);
+                };
+                if raw_w > max_dim {
+                    return Some(Rasterized::Unplaced);
+                }
+                self.scratch.clear();
+                let scratch_bytes = scratch_len as usize;
+                if self.scratch.try_reserve_exact(scratch_bytes).is_err() {
+                    return Some(Rasterized::Unplaced);
+                }
+                self.scratch.resize(scratch_bytes, 0);
+                // SAFETY: `self.scratch` holds `w * h * 3` writable bytes for `CLEARTYPE_3x1`.
+                let ok = unsafe {
+                    (a.vtbl().CreateAlphaTexture)(
+                        a.as_raw(),
+                        DWRITE_TEXTURE_CLEARTYPE_3x1,
+                        &bounds,
+                        self.scratch.as_mut_ptr(),
+                        scratch_len,
+                    )
+                }
+                .is_ok();
                 if ok {
                     // Skia's A8 from LCD (`RGBToA8`): each pixel's three subpixel coverages, averaged.
                     if !job.lcd {
-                        for i in 0..(w * h) as usize {
+                        let px_count = pixels as usize;
+                        for i in 0..px_count {
                             let rgb = &self.scratch[i * 3..i * 3 + 3];
                             self.scratch[i] = ((rgb[0] as u32 + rgb[1] as u32 + rgb[2] as u32) / 3) as u8;
                         }
-                        self.scratch.truncate((w * h) as usize);
+                        self.scratch.truncate(px_count);
                     } else if job.bgr {
                         // DirectWrite `CLEARTYPE_3x1` emits spatial left-to-right coverages; swap outer
                         // R/B channels so the shared RGB `lcd_mask` shader drives BGR panels accurately.
                         crate::raster::subpixel::swap_lcd_bgr(&mut self.scratch);
                     }
-                    Some((bounds, w, h))
+                    Some((bounds, raw_w, h))
                 } else {
                     None
                 }
@@ -196,16 +219,15 @@ impl DirectWrite {
             None
         };
         drop(face);
-        let (bounds, w, h) = made?;
-        if w == 0 || h == 0 || !self.scratch.iter().any(|&c| c != 0) {
+        let (bounds, raw_w, h) = made?;
+        if !self.scratch.iter().any(|&c| c != 0) {
             return Some(Rasterized::Empty);
         }
         let table = self.tables[job.lum as usize & 7].get_or_insert_with(|| Box::new(skia_gamma::table(job.lum)));
         for c in &mut self.scratch {
             *c = table[*c as usize];
         }
-        let texels = if job.lcd { 3 } else { 1 };
-        Some(match atlas.put(w * texels, h, &self.scratch, bounds.left, -bounds.top) {
+        Some(match atlas.put(raw_w, h, &self.scratch, bounds.left, bounds.top.saturating_neg()) {
             Some(g) => Rasterized::Placed(AtlasGlyph { lcd: job.lcd, ..g }),
             None => Rasterized::Unplaced,
         })

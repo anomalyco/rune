@@ -260,3 +260,62 @@ fn layer_guard_restores_cleared_root_buffer_on_unwind() {
 
     shrink_idle_scratch();
 }
+
+fn with_test_painter(w: u32, h: u32, f: impl FnOnce(&mut Painter<'_, '_>)) {
+    let font = FontRef::from_data(&EMPTY_SFNT).unwrap();
+    let mut scratch = ColrScratch::default();
+    let len = (w as usize) * (h as usize);
+    let mut painter = Painter {
+        font,
+        coords: &[],
+        palette: Palette { records: &[] },
+        w,
+        h,
+        transforms: vec![Transform::default()],
+        glyph_scratch: &mut scratch.glyph,
+        clips: vec![Clip { cover: Vec::new(), bounds: [0, 0, w as usize, h as usize], full: true }],
+        layers: LayerGuard::take_zeroed(&mut scratch.layer, len),
+        raster: &mut scratch.raster,
+        path: &mut scratch.path,
+        mask: &mut scratch.mask,
+        ts: &mut scratch.ts,
+        layer_pool: Vec::new(),
+        live_bytes: len * std::mem::size_of::<[f32; 4]>(),
+        pixels_used: len,
+        aborted: false,
+    };
+    f(&mut painter);
+}
+
+#[test]
+fn painter_enforces_layer_depth_live_bytes_and_pixel_budget() {
+    // Small canvas hits MAX_COLR_LAYERS.
+    with_test_painter(16, 16, |p| {
+        for _ in 0..MAX_COLR_LAYERS + 4 {
+            p.push_layer(CompositeMode::SrcOver);
+        }
+        assert!(p.aborted);
+        assert_eq!(p.layers.len(), MAX_COLR_LAYERS);
+    });
+
+    // 1024x1024 canvas (16 MiB/layer) hits MAX_COLR_LIVE_BYTES (64 MiB -> 4 live layers).
+    with_test_painter(1024, 1024, |p| {
+        for _ in 0..8 {
+            p.push_layer(CompositeMode::SrcOver);
+        }
+        assert!(p.aborted);
+        assert_eq!(p.layers.len(), 4);
+        assert!(p.live_bytes <= MAX_COLR_LIVE_BYTES);
+    });
+
+    // Repeated push/pop reuses pooled layer buffers and stops at MAX_COLR_PIXEL_BUDGET.
+    with_test_painter(1024, 1024, |p| {
+        for _ in 0..32 {
+            p.push_layer(CompositeMode::SrcOver);
+            p.pop_layer();
+        }
+        assert!(p.aborted);
+        assert!(p.live_bytes <= 2 * 1024 * 1024 * std::mem::size_of::<[f32; 4]>());
+        assert!(p.pixels_used <= MAX_COLR_PIXEL_BUDGET);
+    });
+}

@@ -34,6 +34,8 @@ const MAX_CLIP_PATHS: usize = 64;
 const MAX_CLIP_SHAPES: usize = 64;
 /// Maximum nested `clip-path` reference depth (e.g. `<clipPath clip-path="url(#...)">`).
 const MAX_CLIP_DEPTH: usize = 8;
+/// Maximum total `<clipPath>` definition and child-shape evaluations per icon render.
+const MAX_CLIP_OPS: usize = 512;
 /// Maximum tags scanned when collecting `<clipPath>` definitions or computing a group bbox.
 const MAX_SCAN_ELEMENTS: usize = 1024;
 /// Maximum element nesting depth tracked during scans.
@@ -104,9 +106,19 @@ struct PooledMask {
 #[derive(Default)]
 pub(super) struct ClipScratch {
     pool: Vec<PooledMask>,
+    ops: usize,
 }
 
 impl ClipScratch {
+    #[inline]
+    fn charge_op(&mut self) -> bool {
+        if self.ops >= MAX_CLIP_OPS {
+            return false;
+        }
+        self.ops += 1;
+        true
+    }
+
     /// Returns a zero-filled `Vec<u8>` of length `len`, reusing a pooled allocation when available.
     pub(super) fn take_zeroed(&mut self, len: usize) -> Vec<u8> {
         match self.pool.pop() {
@@ -558,6 +570,9 @@ impl<'a> ClipDefs<'a> {
         if visiting.len() >= MAX_CLIP_DEPTH || visiting.contains(&addr) {
             return ResolvedClip::Unclipped;
         }
+        if !scratch.charge_op() {
+            return ResolvedClip::Empty;
+        }
         visiting.push(addr);
 
         let px = target.px;
@@ -583,6 +598,13 @@ impl<'a> ClipDefs<'a> {
         let mut mask: Option<Vec<u8>> = None;
         let mut mask_dirty: Option<[u32; 4]> = None;
         for cs in &def.shapes {
+            if !scratch.charge_op() {
+                if let Some(m) = mask {
+                    scratch.recycle(m, stride, mask_dirty);
+                }
+                visiting.pop();
+                return ResolvedClip::Empty;
+            }
             if is_degenerate_shape(cs.el) {
                 continue;
             }
