@@ -120,6 +120,27 @@ use super::*;
 #[doc(hidden)] pub const P_DASH_PHASE: Prop<f32> = Prop::custom(111, PropClass::Spatial);
 /// A linked shape's keyed pose, in fractions of the route to its goal.
 #[doc(hidden)] pub const P_SHAPE_MIX: Prop<f32> = Prop::custom(113, PropClass::Scale);
+/// Smoothed `ElementShader` `live_f32` uniform slot (`offset` in `0..64`). Uses `PropClass::Scale`
+/// (like `P_SHAPE_MIX`) for tight `1e-5` settling and instant landing under Reduce Motion.
+#[inline]
+#[doc(hidden)] pub const fn p_shader_f32(offset: u8) -> Prop<f32> {
+    Prop::custom(128 + (offset & 63) as u16, PropClass::Scale)
+}
+/// Smoothed `ElementShader` `live_vec2` uniform slot (`offset` in `0..64`).
+#[inline]
+#[doc(hidden)] pub const fn p_shader_vec2(offset: u8) -> Prop<rune_motion::Vec2> {
+    Prop::custom(192 + (offset & 63) as u16, PropClass::Scale)
+}
+/// Smoothed `ElementShader` `live_vec4` uniform slot (`offset` in `0..64`).
+#[inline]
+#[doc(hidden)] pub const fn p_shader_vec4(offset: u8) -> Prop<rune_motion::Corners> {
+    Prop::custom(256 + (offset & 63) as u16, PropClass::Scale)
+}
+/// Smoothed `ElementShader` `live_color` uniform slot (`offset` in `0..64`).
+#[inline]
+#[doc(hidden)] pub const fn p_shader_color(offset: u8) -> Prop<Color> {
+    Prop::custom(320 + (offset & 63) as u16, PropClass::Color)
+}
 /// The first four shadows' geometry: x, y, blur and spread in a rect's lanes.
 #[doc(hidden)] pub const P_SHADOW_GEO: [Prop<rune_motion::Rect>; 4] = [
     Prop::custom(90, PropClass::Shape),

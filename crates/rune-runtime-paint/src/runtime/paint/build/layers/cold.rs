@@ -622,7 +622,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
                 self,
                 shader,
                 crate::runtime::paint::content::shader::ShaderLayerArgs {
-                    start_idx,
+                    node_id, start_idx,
                     rect: [a.r[0], a.r[1], a.w, a.h],
                     r_exact: a.r_exact,
                     eff_scale: (a.sc * a.s).max(1e-4),

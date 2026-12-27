@@ -200,6 +200,10 @@ impl timer_wake::FrameState {
                 apply_op(scene, target.id, p, anim, decode_op(op, vec2_decode), no_leave);
             }
             Property::MotionBlurAffine => apply_op(scene, target.id, P_MOTION_BLUR_AFFINE, anim, decode_op(op, corners_decode), no_leave),
+            Property::ShaderF32(off) => apply_op(scene, target.id, crate::runtime::motion::props::p_shader_f32(off), anim, decode_op(op, f32_finite), f32_lower),
+            Property::ShaderVec2(off) => apply_op(scene, target.id, crate::runtime::motion::props::p_shader_vec2(off), anim, decode_op(op, vec2_decode), no_leave),
+            Property::ShaderVec4(off) => apply_op(scene, target.id, crate::runtime::motion::props::p_shader_vec4(off), anim, decode_op(op, corners_decode), no_leave),
+            Property::ShaderColor(off) => apply_color_op(scene, target.id, crate::runtime::motion::props::p_shader_color(off), anim, op),
             Property::Fill | Property::TextColor | Property::Border | Property::Shadow | Property::GradientTop | Property::GradientBottom => {
                 apply_color_bound(bound.property, target, scene, anim, op);
             }
