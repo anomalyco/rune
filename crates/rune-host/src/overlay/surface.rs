@@ -540,6 +540,11 @@ impl OverlayCore {
             Some(SurfaceEffect::Parked(backing)) => Some(backing),
             None => None,
         };
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let window = backing.as_ref().and_then(Backing::window).map(std::sync::Arc::as_ref);
+            self.drop_target.clear(window);
+        }
         #[cfg(target_os = "macos")]
         self.panel.take();
         #[cfg(target_os = "windows")]

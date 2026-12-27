@@ -324,6 +324,14 @@ pub mod input {
     mod tests;
     #[doc(hidden)]
     #[path = "."]
+    pub mod drop_target {
+        #[allow(unused_imports, ambiguous_glob_reexports)]
+        pub use rune_host::overlay::input::drop_target::*;
+        #[path = "input/drop_target_tests.rs"]
+        mod tests;
+    }
+    #[doc(hidden)]
+    #[path = "."]
     pub mod native {
         #[allow(unused_imports, ambiguous_glob_reexports)]
         pub use rune_host::overlay::input::native::*;

@@ -635,6 +635,8 @@ impl AnyHost for OverlayHost {
             crate::platform::wayland::drop::ensure_clipboard_for_event_loop(_event_loop);
         }
         core.poll_activation_tokens(crate::time::now());
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let more = more | core.sync_native_drop_target(app.rt_mut());
         core.apply_cursor(app.rt());
         let a11y = core.a11y_turn(app.rt_mut());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

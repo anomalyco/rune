@@ -452,6 +452,10 @@ impl Backing {
     #[doc(hidden)] pub dialog_suspend: file_dialog::DialogSuspend,
     /// Last reconciled app-wide file-dialog activity state from the event loop.
     #[doc(hidden)] pub dialogs_active: bool,
+    /// Native AppKit / OLE drop target for window-backed overlays, declared before `panel`,
+    /// `native`, `surface`, and `cpu` so it unregisters before the native window goes.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[doc(hidden)] pub drop_target: input::drop_target::NativeDropTarget,
     /// The non-activating panel holding winit's view (macOS), kept with the window. Declared
     /// before the window so the view goes back to it first.
     #[cfg(target_os = "macos")]

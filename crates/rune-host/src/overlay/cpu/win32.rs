@@ -93,7 +93,8 @@ impl OverlayCore {
             .with_visible(false)
             .with_skip_taskbar(true)
             .with_undecorated_shadow(false)
-            .with_no_redirection_bitmap(flags.no_redirection_bitmap);
+            .with_no_redirection_bitmap(flags.no_redirection_bitmap)
+            .with_drag_and_drop(false);
         if let Some(p) = placement::position(event_loop, self.at, &self.options, self.pointer_edge) {
             attrs = attrs.with_position(p);
         }
@@ -391,6 +392,7 @@ impl OverlayCore {
         if let Some(CpuOverlay { a11y, engine, window, .. }) = cpu {
             drop(a11y);
             drop(engine);
+            self.drop_target.clear(Some(&window));
             self.native.take();
             self.backdrop_tracker = Default::default();
             drop(window);
@@ -405,6 +407,7 @@ impl OverlayCore {
         }
         self.take_window_requests(app.rt_mut());
         self.begin_drag_out(app.rt_mut());
+        self.sync_drop_feedback(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         if self.options.keys.takes_keys() && let Some(window) = self.cpu.as_ref().map(|c| c.window.clone()) {
             let focused = window.has_focus();

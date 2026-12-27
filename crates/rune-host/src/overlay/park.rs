@@ -36,7 +36,7 @@ impl OverlayCore {
             use winit::platform::windows::WindowAttributesExtWindows;
             // DirectComposition draws the overlay (`Gpu::instance`); without a redirection bitmap
             // nothing under it paints the window black.
-            attrs = attrs.with_skip_taskbar(true).with_undecorated_shadow(false).with_no_redirection_bitmap(true);
+            attrs = attrs.with_skip_taskbar(true).with_undecorated_shadow(false).with_no_redirection_bitmap(true).with_drag_and_drop(false);
         }
         #[cfg(target_os = "macos")]
         {

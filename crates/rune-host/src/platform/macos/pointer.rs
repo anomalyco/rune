@@ -434,6 +434,13 @@ impl Panel {
         }
         if was.is_some() != cursor.is_some() { self.refresh_monitors(); }
     }
+    /// Stops reapplying the overlay's cursor without resetting `NSCursor`, leaving AppKit's
+    /// drag-operation badge intact while an external drag hovers the panel.
+    pub fn yield_cursor(&self) {
+        if self.pointer.cursor.replace(None).is_some() {
+            self.refresh_monitors();
+        }
+    }
     pub fn set_follow_mode(&self, follow: FollowMode, track: Option<FollowTrack>) {
         self.follow_mode.set(follow);
         self.pointer.follow.set(follow);
