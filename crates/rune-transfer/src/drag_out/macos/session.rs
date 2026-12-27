@@ -317,11 +317,10 @@ thread_local! {
 pub(super) fn outcome(operation: NSDragOperation) -> DragOutcome {
     if operation.contains(NSDragOperation::Copy) {
         DragOutcome::Copied
-    } else if !(operation
-        & (NSDragOperation::Move | NSDragOperation::Delete | NSDragOperation::Generic))
-        .is_empty()
-    {
+    } else if !(operation & (NSDragOperation::Move | NSDragOperation::Delete)).is_empty() {
         DragOutcome::Moved
+    } else if operation.contains(NSDragOperation::Generic) {
+        DragOutcome::MovedInferred
     } else if operation.contains(NSDragOperation::Link) {
         DragOutcome::Linked
     } else {

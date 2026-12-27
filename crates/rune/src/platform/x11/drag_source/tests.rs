@@ -179,8 +179,16 @@ fn action_atoms_modifiers_action_list_and_finished_outcomes_map_cleanly() {
         DragOutcome::Copied,
     );
     assert_eq!(
-        XdndAction::finished_outcome(true, XdndAction::Private, XdndAction::Private, DragOperations::MOVE, 5),
+        XdndAction::finished_outcome(true, XdndAction::Move, XdndAction::Copy, all, 5),
         DragOutcome::Moved,
+    );
+    assert_eq!(
+        XdndAction::finished_outcome(true, XdndAction::None, XdndAction::Move, all, 5),
+        DragOutcome::MovedInferred,
+    );
+    assert_eq!(
+        XdndAction::finished_outcome(true, XdndAction::Private, XdndAction::Private, DragOperations::MOVE, 5),
+        DragOutcome::MovedInferred,
     );
     assert_eq!(
         XdndAction::finished_outcome(true, XdndAction::Private, XdndAction::Private, DragOperations::LINK, 5),

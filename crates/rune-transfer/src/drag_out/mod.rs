@@ -478,10 +478,18 @@ pub(super) fn valid_mime(mime: &str) -> bool {
 pub enum DragOutcome {
     /// The target copied the data.
     Copied,
-    /// The target moved the files (only offered after [`DragItem::allow_move`] or
-    /// [`DragOperation::Move`]), or the drop
-    /// asked the source to delete them (the Trash).
+    /// The target explicitly confirmed a move (only offered after [`DragItem::allow_move`] or
+    /// [`DragOperation::Move`]), or the drop asked the source to delete them (the Trash). Under
+    /// XDND v3–v4, where `XdndFinished` carries no action, the last accepted `XdndStatus` action
+    /// counts as confirmed.
     Moved,
+    /// The drop completed and Rune inferred a move without an explicit final move confirmation
+    /// from the target (for example, Wayland `dnd_finished` with no selected action on a
+    /// move-only offer, XDND v5 `XdndFinished` omitting the final action and falling back to an
+    /// earlier `XdndStatus` or move-only offer, or macOS `NSDragOperation::Generic`).
+    ///
+    /// Callers must not delete source originals based on this outcome alone.
+    MovedInferred,
     /// The target made a link or alias to the files.
     Linked,
     /// The user released the drag where no target accepted it.

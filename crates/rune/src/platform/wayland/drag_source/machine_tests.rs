@@ -124,7 +124,7 @@ fn dnd_action_mask_maps_copy_move_and_ask_ignoring_link() {
         SourceAction::None.finished_outcome(DND_ACTION_COPY | DND_ACTION_MOVE),
         DragOutcome::Copied,
     );
-    assert_eq!(SourceAction::None.finished_outcome(DND_ACTION_MOVE), DragOutcome::Moved);
+    assert_eq!(SourceAction::None.finished_outcome(DND_ACTION_MOVE), DragOutcome::MovedInferred);
     assert_eq!(SourceAction::None.finished_outcome(DND_ACTION_NONE), DragOutcome::Cancelled);
     assert_eq!(
         SourceAction::Ask.finished_outcome(DND_ACTION_COPY | DND_ACTION_MOVE | DND_ACTION_ASK),
@@ -132,7 +132,7 @@ fn dnd_action_mask_maps_copy_move_and_ask_ignoring_link() {
     );
     assert_eq!(
         SourceAction::Ask.finished_outcome(DND_ACTION_MOVE | DND_ACTION_ASK),
-        DragOutcome::Moved,
+        DragOutcome::MovedInferred,
     );
     assert_eq!(SourceAction::Ask.finished_outcome(DND_ACTION_ASK), DragOutcome::Cancelled);
 }
@@ -333,7 +333,7 @@ fn v3_dnd_finished_without_action_falls_back_safely_to_offered_action() {
     });
     let _ = step(&mut state, Event::DropPerformed { drag_id: 32 });
     let fx = step(&mut state, Event::Finished { drag_id: 32 });
-    assert!(fx.contains(&Effect::Complete { drag_id: 32, outcome: DragOutcome::Moved }));
+    assert!(fx.contains(&Effect::Complete { drag_id: 32, outcome: DragOutcome::MovedInferred }));
     assert_eq!(state, State::Idle);
 
     // 4. Drag offering neither Copy nor Move (e.g. Link-only on Wayland) without Action => Cancelled.
