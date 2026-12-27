@@ -331,9 +331,7 @@ impl Scene {
             let r = s.rect;
             let mut glow = el()
                 .absolute(-r[0] * scale, -r[1] * scale)
-                .size(w, h)
-                .origin(0.0, 0.0)
-                .scale(scale)
+                .size(self.size[0], self.size[1])
                 .group_opacity(0.0, 1.0)
                 .instant_changes()
                 .transition(Transition::none())
@@ -342,6 +340,8 @@ impl Scene {
                         .key("lit")
                         .absolute(0.0, 0.0)
                         .size(w, h)
+                        .origin(0.0, 0.0)
+                        .scale(scale)
                         .transition(Transition::none()),
                 );
             let mut hover_key_buf = [0u8; 24];
@@ -349,7 +349,10 @@ impl Scene {
                 if let Some(l) = self.labels.get(i) {
                     let t = marked(label(l, self.lit), &self.label_keys[i].0, marks);
                     glow = glow.child(
-                        t.absolute(l.at[0] - 1.0, l.at[1])
+                        t.absolute(0.0, 0.0)
+                            .offset((l.at[0] - 1.0) * scale, l.at[1] * scale)
+                            .origin(0.0, 0.0)
+                            .scale(scale)
                             .key(fmt_hover_label_key(i, &mut hover_key_buf))
                             .transition(Transition::none()),
                     );

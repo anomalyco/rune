@@ -1,0 +1,1 @@
+- **`rune-mermaid`: keep hover edge labels aligned in scaled diagrams (#11861).** Position and scale hover overlay labels directly with the same scaled offset and top-left origin scale as base labels instead of nesting them unscaled inside a scaled hover container.
