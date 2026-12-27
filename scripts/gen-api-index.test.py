@@ -763,5 +763,26 @@ class GenKitApiIndexTests(unittest.TestCase):
         self.assertEqual(split_rendered("a < 1, b"), ["a<1", "b"])
 
 
+    def test_json_index_includes_a11y_semantics(self) -> None:
+        import json
+
+        raw, _ = gen_api_index.generate_index_json(REPO_ROOT)
+        data = json.loads(raw)
+        self.assertEqual(data["schema"], 1)
+        el_by_name = {entry["name"]: entry for entry in data["types"]["El"] if entry["kind"] != "field"}
+        self.assertEqual(el_by_name["label"]["a11y"], {"sets_name": True})
+        self.assertEqual(el_by_name["a11y_hidden"]["a11y"], {"hides": True})
+        self.assertEqual(el_by_name["on_press"]["a11y"], {"pressable": True, "default_role": "button"})
+        self.assertEqual(el_by_name["role"]["a11y"], {"sets_role": True, "role_from_arg": 0})
+        self.assertEqual(data["kit_components"]["IconButton"]["name_methods"], ["label", "help"])
+        self.assertTrue(data["kit_components"]["CopyButton"]["self_named"])
+
+        kit_raw, _ = gen_api_index.generate_kit_index_json(REPO_ROOT)
+        kit_data = json.loads(kit_raw)
+        self.assertEqual(kit_data["schema"], 1)
+        self.assertIn("rune-kit-core", kit_data["crates"])
+        self.assertIn("IconButton", kit_data["components_a11y"])
+
+
 if __name__ == "__main__":
     unittest.main()

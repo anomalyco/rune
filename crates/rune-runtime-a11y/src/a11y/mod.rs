@@ -12,7 +12,7 @@
 #[cfg(any(target_os = "android", target_os = "ios", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub mod android;
 #[doc(hidden)] pub mod audit;
-pub use audit::{A11yAuditOptions, A11yAuditRule, A11yIssue};
+pub use audit::{A11yAuditOptions, A11yAuditRule, A11yIssue, A11ySourceLocation};
 #[doc(hidden)] pub mod config;
 #[doc(hidden)]
 pub use config::env_a11y_disabled;

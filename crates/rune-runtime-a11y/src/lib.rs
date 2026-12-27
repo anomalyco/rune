@@ -30,7 +30,7 @@ pub mod runtime;
 
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub use a11y::{A11yAuditOptions, A11yAuditRule, A11yIssue, AccessibilityLink};
+pub use a11y::{A11yAuditOptions, A11yAuditRule, A11yIssue, A11ySourceLocation, AccessibilityLink};
 
 /// Extension traits exposing typed `A11yTree` downcasts over `rune-runtime`'s type-erased
 /// [`A11yTreeSlot`](rune_runtime::runtime::semantic::A11yTreeSlot) without introducing `E0116`

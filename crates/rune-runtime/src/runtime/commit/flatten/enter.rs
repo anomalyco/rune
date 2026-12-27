@@ -289,6 +289,10 @@ pub(super) fn enter_node_prefix(
     let slot = t.taffy.alloc_slot_for_key(id.0);
     let me = slot.0 as usize;
     t.tree.ensure_slot_len(t.taffy.slot_len());
+    #[cfg(debug_assertions)]
+    if t.memo_ctx.committing {
+        t.tree.key_index.record_source(id.0, el_ref.key.source());
+    }
     debug_assert!(old_slot.is_none_or(|os| os == me));
     let had_old = old_slot.is_some();
     let motion = el_ref

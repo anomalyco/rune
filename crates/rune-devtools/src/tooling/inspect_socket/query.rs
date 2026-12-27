@@ -663,11 +663,19 @@ fn parse_audit_rules(params: &Value, field: &str) -> Result<Vec<crate::a11y::A11
     let items: Vec<Value> = issues
         .into_iter()
         .map(|issue| {
+            let location = issue.location.map_or(Value::Null, |loc| {
+                json!({
+                    "file": loc.file,
+                    "line": loc.line,
+                    "column": loc.column,
+                })
+            });
             json!({
                 "key": issue.key,
                 "role": issue.role,
                 "rule": issue.rule.as_str(),
                 "detail": issue.detail,
+                "location": location,
             })
         })
         .collect();

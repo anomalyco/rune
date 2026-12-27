@@ -194,7 +194,7 @@ pub use stub_types::*;
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub use crate::runtime::semantic::hooks::{
-    A11yAuditOptions, A11yAuditRule, A11yIssue, SemanticActionFence, SemanticActionRejection,
+    A11yAuditOptions, A11yAuditRule, A11yIssue, A11ySourceLocation, SemanticActionFence, SemanticActionRejection,
     SemanticRevision,
 };
 

@@ -68,6 +68,7 @@ impl AuditCx<'_> {
                     A11yAuditRule::LowTextContrast,
                     format!("text contrast {ratio:.2}:1 is below {threshold:.1}:1"),
                     view.node_is_secure(i),
+                    Some(i),
                 );
             }
         });

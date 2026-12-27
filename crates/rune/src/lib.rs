@@ -276,6 +276,8 @@ pub use a11y::A11yAuditRule;
 #[cfg(feature = "full-runtime")]
 pub use a11y::A11yIssue;
 #[cfg(feature = "full-runtime")]
+pub use a11y::A11ySourceLocation;
+#[cfg(feature = "full-runtime")]
 pub use a11y::AccessibilityLink;
 #[cfg(feature = "full-runtime")]
 pub use app::{

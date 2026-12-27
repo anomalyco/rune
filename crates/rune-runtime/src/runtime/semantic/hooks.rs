@@ -286,76 +286,7 @@ impl A11yModalMask {
     pub lang: Option<crate::text::Language>,
 }
 
-/// Accessibility audit rule checked by [`Runtime::a11y_audit`](crate::Runtime::a11y_audit) and
-/// [`Runtime::a11y_audit_with`](crate::Runtime::a11y_audit_with).
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum A11yAuditRule {
-    /// Interactive control role with no computed accessible name (WCAG 4.1.2).
-    UnnamedControl,
-    /// Focusable node with a non-interactive role, or interactive control role that cannot take focus.
-    FocusRoleMismatch,
-    /// Enabled visible focusable or pressable hit box smaller than the minimum target size (WCAG 2.5.8).
-    SmallTarget,
-    /// Visible `Image` node in the accessibility tree with no computed accessible name (WCAG 1.1.1).
-    UnnamedImage,
-    /// Control whose explicit `.label()` does not contain its visible label words (WCAG 2.5.3).
-    LabelInNameMismatch,
-    /// Duplicate computed accessible names among focusable siblings in a list or toolbar.
-    DuplicateSiblingName,
-    /// Text contrast below threshold against the composited solid fill behind it (WCAG 1.4.3, opt-in).
-    LowTextContrast,
-    /// Control or disclosure whose `El::controls` (`aria-controls`) key does not resolve to a mounted node (opt-in).
-    DanglingControls,
-}
-
-impl A11yAuditRule {
-    const fn bit(self) -> u8 {
-        match self {
-            Self::UnnamedControl => 1 << 0,
-            Self::FocusRoleMismatch => 1 << 1,
-            Self::SmallTarget => 1 << 2,
-            Self::UnnamedImage => 1 << 3,
-            Self::LabelInNameMismatch => 1 << 4,
-            Self::DuplicateSiblingName => 1 << 5,
-            Self::LowTextContrast => 1 << 6,
-            Self::DanglingControls => 1 << 7,
-        }
-    }
-
-    /// Stable kebab-case rule slug used in JSON-RPC responses and `rune inspect a11y-audit`.
-    #[inline] pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::UnnamedControl => "unnamed-control",
-            Self::FocusRoleMismatch => "focus-role-mismatch",
-            Self::SmallTarget => "small-target",
-            Self::UnnamedImage => "unnamed-image",
-            Self::LabelInNameMismatch => "label-in-name-mismatch",
-            Self::DuplicateSiblingName => "duplicate-sibling-name",
-            Self::LowTextContrast => "low-text-contrast",
-            Self::DanglingControls => "dangling-controls",
-        }
-    }
-
-    /// Parses a kebab-case rule slug returned by [`Self::as_str`].
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "unnamed-control" => Some(Self::UnnamedControl),
-            "focus-role-mismatch" => Some(Self::FocusRoleMismatch),
-            "small-target" => Some(Self::SmallTarget),
-            "unnamed-image" => Some(Self::UnnamedImage),
-            "label-in-name-mismatch" => Some(Self::LabelInNameMismatch),
-            "duplicate-sibling-name" => Some(Self::DuplicateSiblingName),
-            "low-text-contrast" => Some(Self::LowTextContrast),
-            "dangling-controls" => Some(Self::DanglingControls),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for A11yAuditRule {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
-}
+pub use rune_core::a11y_audit::{A11yAuditRule, A11ySourceLocation};
 
 const DEFAULT_AUDIT_RULES: u8 = A11yAuditRule::UnnamedControl.bit()
     | A11yAuditRule::FocusRoleMismatch.bit()
@@ -367,6 +298,7 @@ const DEFAULT_AUDIT_RULES: u8 = A11yAuditRule::UnnamedControl.bit()
 const ALL_AUDIT_RULES: u8 = DEFAULT_AUDIT_RULES | A11yAuditRule::LowTextContrast.bit() | A11yAuditRule::DanglingControls.bit();
 
 /// One accessibility problem reported by [`Runtime::a11y_audit`](crate::Runtime::a11y_audit).
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct A11yIssue {
     /// Authored element key (`El::key`), when the offending node has one.
@@ -377,6 +309,24 @@ pub struct A11yIssue {
     pub rule: A11yAuditRule,
     /// Human-readable explanation of the failure.
     pub detail: String,
+    /// Call site of the offending node's `El::key` / `El::set_key` in debug-assertion builds, or
+    /// `None` for unkeyed nodes and release builds.
+    pub location: Option<A11ySourceLocation>,
+}
+
+impl A11yIssue {
+    /// Internal constructor used across the `rune-runtime` / `rune-runtime-a11y` crate boundary.
+    #[doc(hidden)]
+    #[inline]
+    pub fn from_parts(
+        key: Option<String>,
+        role: String,
+        rule: A11yAuditRule,
+        detail: String,
+        location: Option<A11ySourceLocation>,
+    ) -> Self {
+        Self { key, role, rule, detail, location }
+    }
 }
 
 /// Configuration for [`Runtime::a11y_audit_with`](crate::Runtime::a11y_audit_with).
