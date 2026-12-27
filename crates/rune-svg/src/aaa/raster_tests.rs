@@ -910,3 +910,17 @@ fn aaa_mask_span_mut_and_blit_full_alpha_match_at_on_sentinels_and_overflow() {
     extreme.top = i32::MIN;
     assert!(extreme.span_mut(i32::MAX, i32::MAX, 16).is_empty());
 }
+
+#[test]
+fn dx_dy_f32_overflow_does_not_poison_scanline() {
+    let cmds = [
+        Command::MoveTo(Point::new(2e38, 0.0)),
+        Command::LineTo(Point::new(-2e38, 0.5)),
+        Command::LineTo(Point::new(-2e38, 8.0)),
+        Command::LineTo(Point::new(2e38, 8.0)),
+        Command::Close,
+    ];
+    let (pixels, _placement) = Mask::new(&cmds).size(8, 8).render();
+    assert!(pixels[32..40].iter().all(|&v| v == 255));
+    assert!(pixels[0..8].iter().all(|&v| v > 0), "row 0 was blanked: {:?}", &pixels[0..8]);
+}

@@ -292,7 +292,8 @@ pub(super) fn rasterize_segments(
             bx = (f64::from(ax) + (f64::from(h_f) - f64::from(ay)) * dx_dy) as f32;
             by = h_f;
         }
-        if !(ax.is_finite() && bx.is_finite() && dx_dy.is_finite() && by > ay) {
+        let dx_dy_f32 = dx_dy as f32;
+        if !(ax.is_finite() && bx.is_finite() && dx_dy_f32.is_finite() && by > ay) {
             continue;
         }
         let row_start = (ay.floor() as usize).min(h - 1);
@@ -301,7 +302,7 @@ pub(super) fn rasterize_segments(
             ay,
             by,
             ax,
-            dx_dy: dx_dy as f32,
+            dx_dy: dx_dy_f32,
             dir,
         });
         scan.edge_next.push(scan.bucket_heads[row_start]);
