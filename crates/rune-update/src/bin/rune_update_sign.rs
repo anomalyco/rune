@@ -30,6 +30,7 @@ Usage: rune-update-sign <command> [options]
 Commands:
   keygen    Generate an Ed25519 signing seed and print its public key
   manifest  Hash release artifacts and build a signed schema: 1 manifest
+  publish   Upload release files first, verify them, and switch the manifest last
 
 Run `rune-update-sign <command> --help` for subcommand options.
 ";
@@ -126,9 +127,7 @@ fn run_cli(
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
     let Some((cmd, rest)) = args.split_first() else {
-        return Err(CliError::Usage(
-            "missing subcommand (expected 'keygen' or 'manifest')".to_owned(),
-        ));
+        return Err(CliError::Usage("missing subcommand (expected 'keygen', 'manifest', or 'publish')".to_owned()));
     };
     match cmd.as_str() {
         "-h" | "--help" => write_out(out, TOP_HELP),
@@ -136,15 +135,13 @@ fn run_cli(
             None => write_out(out, TOP_HELP),
             Some("keygen") => write_out(out, KEYGEN_HELP),
             Some("manifest") => write_out(out, MANIFEST_HELP),
-            Some(other) => Err(CliError::Usage(format!(
-                "unknown subcommand '{other}' (expected 'keygen' or 'manifest')"
-            ))),
+            Some("publish") => write_out(out, publish::PUBLISH_HELP),
+            Some(other) => Err(CliError::Usage(format!("unknown subcommand '{other}' (expected 'keygen', 'manifest', or 'publish')"))),
         },
         "keygen" => run_keygen(rest, out),
         "manifest" => run_manifest(rest, env_lookup, out),
-        other => Err(CliError::Usage(format!(
-            "unknown subcommand '{other}' (expected 'keygen' or 'manifest')"
-        ))),
+        "publish" => publish::run_publish(rest, out),
+        other => Err(CliError::Usage(format!("unknown subcommand '{other}' (expected 'keygen', 'manifest', or 'publish')"))),
     }
 }
 
@@ -792,6 +789,8 @@ fn write_atomic_file(dest: &Path, bytes: &[u8], restricted: bool, label: &str) -
     })
 }
 
+#[path = "rune_update_sign_publish.rs"]
+mod publish;
 #[cfg(test)]
 #[path = "rune_update_sign_tests.rs"]
 mod tests;
