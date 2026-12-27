@@ -141,8 +141,12 @@ pub(crate) fn teardown_seat_pointer(
         for win in windows.values() {
             win.lock().unwrap().pointer_left(&ptr.pointer);
         }
+        let lost_capture = ptr.take_held_buttons();
         if let Some(window_id) = ptr.clear_surface_focus() {
             if windows.contains_key(&window_id) {
+                if lost_capture {
+                    events_sink.push_window_event(WindowEvent::CaptureLost, window_id);
+                }
                 events_sink.push_window_event(
                     WindowEvent::CursorLeft { device_id: WAYLAND_DEVICE_ID },
                     window_id,
