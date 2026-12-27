@@ -442,6 +442,7 @@ pub(super) fn wrapped_plain_eligible(spec: &TextSpec) -> bool {
                 e.live.is_none()
                     && !e.text_columns.is_active()
                     && e.trailing_last_line.is_none()
+                    && e.ellipsis_el.is_none()
                     && e.line_widgets.is_empty()
             })
 }

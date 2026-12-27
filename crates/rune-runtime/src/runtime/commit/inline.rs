@@ -16,6 +16,7 @@ use super::*;
 use crate::el::{Flow, Pin};
 use crate::text::{INLINE_BOX, InlineBoxRun, TextFlow};
 
+mod ellipsis;
 #[doc(hidden)] pub mod line_widgets;
 #[doc(hidden)] pub mod trailing;
 #[doc(hidden)] pub use line_widgets::{
@@ -56,7 +57,7 @@ use crate::text::{INLINE_BOX, InlineBoxRun, TextFlow};
             nodes[p]
                 .text()
                 .as_ref()
-                .is_some_and(|t| !t.cold.inline_boxes.is_empty() || !t.cold.line_widgets.is_empty())
+                .is_some_and(|t| !t.cold.inline_boxes.is_empty() || !t.cold.line_widgets.is_empty() || t.cold.ellipsis_el.is_some())
         })
 }
 
@@ -69,7 +70,7 @@ use crate::text::{INLINE_BOX, InlineBoxRun, TextFlow};
             tree.node(p)
                 .text()
                 .as_ref()
-                .is_some_and(|t| !t.cold.inline_boxes.is_empty() || !t.cold.line_widgets.is_empty())
+                .is_some_and(|t| !t.cold.inline_boxes.is_empty() || !t.cold.line_widgets.is_empty() || t.cold.ellipsis_el.is_some())
         })
 }
 
@@ -197,31 +198,59 @@ fn place_inline_children_inner(
     mut released: Option<&mut super::text_layout::ReleasedTextMap>,
     mut departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>,
 ) {
-    let Some(spec) = nodes[parent_idx].text_spec() else { return };
-    let has_inline = !spec.cold.inline_boxes.is_empty();
-    let trailing = spec.cold.trailing_last_line;
-    let has_widgets = !spec.cold.line_widgets.is_empty();
-    if !has_inline && trailing.is_none() && !has_widgets {
+    let (has_inline, trailing, ellipsis_ord, has_widgets) = {
+        let Some(spec) = nodes[parent_idx].text_spec() else { return };
+        (
+            !spec.cold.inline_boxes.is_empty(),
+            spec.cold.trailing_last_line,
+            spec.cold.ellipsis_el.map(|c| c as usize),
+            !spec.cold.line_widgets.is_empty(),
+        )
+    };
+    if !has_inline && trailing.is_none() && ellipsis_ord.is_none() && !has_widgets {
         return;
     }
     if has_widgets {
         place_line_widgets(taffy, text, nodes, topo, tables, overrides, origins, parent_idx, scale, released, departing_glides);
         return;
     }
+    if nodes[parent_idx].text_layout().is_none() {
+        return;
+    }
+    let (x0, x1, y0, y1) = {
+        let pgeom = types::NodeGeom::with_overrides(taffy, overrides);
+        let pins = pgeom.inset(&nodes[parent_idx]);
+        let (pw_p, ph_p) = pgeom.size(&nodes[parent_idx]);
+        (pins[0], (pw_p - pins[2]).max(pins[0]), pins[1], (ph_p - pins[3]).max(pins[1]))
+    };
+
+    // Collect direct present children of `parent_idx` in `SlotTopo` sibling order.
+    let mut scratch = take_inline_scratch();
+    let InlineScratch { direct, placed, .. } = &mut *scratch;
+    collect_present_children(nodes, topo, parent_idx, direct);
+    if direct.is_empty() {
+        return;
+    }
+
+    // Measure `El::ellipsis_el` and trim the parent's end-elided layout before reading `laid` so
+    // any inline boxes and the ellipsis element itself are placed against the final cut.
+    let ellipsis_size = ellipsis_ord
+        .and_then(|ord| direct.get(ord).copied())
+        .and_then(|child_idx| {
+            ellipsis::measure_and_trim_ellipsis_el(
+                taffy, text, nodes, topo, tables, overrides, parent_idx, child_idx,
+                (x1 - x0).max(0.0), scale, released.as_deref_mut(), departing_glides.as_deref_mut(),
+            )
+        });
+
+    let Some(spec) = nodes[parent_idx].text_spec() else { return };
     let Some(laid) = nodes[parent_idx].text_layout().cloned() else {
         return;
     };
     let flow = laid.view();
-    if matches!(flow, TextFlow::Paragraphs(_)) && trailing.is_none() {
+    if matches!(flow, TextFlow::Paragraphs(_)) && trailing.is_none() && ellipsis_ord.is_none() {
         return;
     }
-    let pgeom = types::NodeGeom::with_overrides(taffy, overrides);
-    let pins = pgeom.inset(&nodes[parent_idx]);
-    let (pw_p, ph_p) = pgeom.size(&nodes[parent_idx]);
-    let x0 = pins[0];
-    let x1 = (pw_p - pins[2]).max(x0);
-    let y0 = pins[1];
-    let y1 = (ph_p - pins[3]).max(y0);
     let ox = text_x_flow(spec, x0, x1, text_width(flow.full_width()) / scale, flow, 1.0 / scale);
     let oy = text_y(spec, y0, y1, text_height(spec, flow, scale) / scale);
     let parent_target = origins[parent_idx];
@@ -234,14 +263,6 @@ fn place_inline_children_inner(
     } else {
         Cow::Borrowed(&[])
     };
-
-    // Collect direct present children of `parent_idx` in `SlotTopo` sibling order.
-    let mut scratch = take_inline_scratch();
-    let InlineScratch { direct, placed, .. } = &mut *scratch;
-    collect_present_children(nodes, topo, parent_idx, direct);
-    if direct.is_empty() {
-        return;
-    }
 
     // Map direct child ordinal -> placed `[x, y, w, h]` in parent-local points.
     placed.clear();
@@ -269,6 +290,13 @@ fn place_inline_children_inner(
                 }
             }
         }
+    }
+
+    if let (Some(ord), Some([cw, ch])) = (ellipsis_ord, ellipsis_size)
+        && let Some(slot) = placed.get_mut(ord)
+        && let Some(spec) = nodes[parent_idx].text_spec()
+    {
+        *slot = Some(ellipsis::ellipsis_el_rect(flow, spec, nodes[parent_idx].flow(), x0, x1, ox, oy, cw, ch, scale));
     }
 
     let trailing_ord = trailing.map(|tr| tr.child as usize);
@@ -306,7 +334,7 @@ fn place_inline_children_inner(
     // Solve Taffy layout for each placed inline-box child at its fixed `(w, h)` before mutating `nodes`.
     // The trailing child was already solved at its intrinsic (or clamped) width above.
     for (ord, (&child_idx, rect)) in direct.iter().zip(placed.iter()).enumerate() {
-        if trailing_ord == Some(ord) {
+        if trailing_ord == Some(ord) || ellipsis_ord == Some(ord) {
             continue;
         }
         let Some([_, _, w, h]) = *rect else { continue };

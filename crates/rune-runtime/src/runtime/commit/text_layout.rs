@@ -341,6 +341,7 @@ impl Node {
     spec.cold.get().is_some_and(|c| {
         !c.inline_boxes.is_empty()
             || c.trailing_last_line.is_some()
+            || c.ellipsis_el.is_some()
             || !c.line_widgets.is_empty()
     })
 }
@@ -443,6 +444,8 @@ fn same_single_line_cold_attrs(was: &TextSpec, now: &TextSpec) -> bool {
             .all(|(a, b)| a.hash_bits() == b.hash_bits())
         && was.cold.middle_truncate == now.cold.middle_truncate
         && was.cold.middle_truncate_options == now.cold.middle_truncate_options
+        && was.cold.ellipsis == now.cold.ellipsis
+        && was.cold.ellipsis_el == now.cold.ellipsis_el
 }
 
 /// Whether an unchanged un-elided `!spec.wrap` layout on `old` can be carried onto rebuilt

@@ -129,10 +129,8 @@ impl Elision {
             ""
         } else if self.ascii_ellipsis {
             Self::ASCII_ELLIPSIS
-        } else if let Some(mt) = spec_middle_truncate(spec) {
-            mt.ellipsis_str()
         } else {
-            Self::ELLIPSIS
+            spec_ellipsis_str(spec)
         }
     }
 
@@ -415,6 +413,28 @@ impl Elision {
     }
 }
 
+/// Primary ellipsis string configured on `spec` before any custom-measurer ASCII fallback.
+#[inline]
+#[doc(hidden)] pub fn spec_ellipsis_str(spec: &TextSpec) -> &str {
+    if let Some(ex) = spec.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.extra.get()) {
+        if let Some(s) = ex.ellipsis.as_deref() {
+            return s;
+        }
+        if ex.ellipsis_el.is_some() && spec.elide() == crate::el::Elide::End {
+            return "";
+        }
+    }
+    if let Some(mt) = spec_middle_truncate(spec) {
+        return mt.ellipsis_str();
+    }
+    if spec.elide() == crate::el::Elide::Middle
+        && let Some(opts) = spec.cold.get().and_then(|c| c.middle_truncate_options.as_deref())
+    {
+        return opts.ellipsis_str();
+    }
+    Elision::ELLIPSIS
+}
+
 #[doc(hidden)] pub fn spec_middle_truncate(spec: &TextSpec) -> Option<&crate::text::MiddleTruncate> {
     (spec.elide() == crate::el::Elide::Middle)
         .then(|| spec.cold.get().and_then(|c| c.middle_truncate.as_ref()))
@@ -458,6 +478,15 @@ impl Elision {
         let mut h = rune_core::fx::FxHasher::default();
         std::hash::Hash::hash(&(key, 0x6d69_645f_7472_756eu64, mt), &mut h);
         key = std::hash::Hasher::finish(&h);
+    }
+    if let Some(ex) = spec.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.extra.get()) {
+        if let Some(ell) = ex.ellipsis.as_deref() {
+            let mut h = rune_core::fx::FxHasher::default();
+            std::hash::Hash::hash(&(key, 0x656c_6c69_7073_6973u64, ell), &mut h);
+            key = std::hash::Hasher::finish(&h);
+        } else if ex.ellipsis_el.is_some() && spec.elide() == crate::el::Elide::End {
+            key ^= 0x656c_6c5f_656c_0001u64;
+        }
     }
     Some((shape, key))
 }

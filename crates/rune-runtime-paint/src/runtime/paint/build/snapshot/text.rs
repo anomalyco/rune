@@ -89,17 +89,7 @@ pub(super) fn clamp_utf8_range(s: &str, start: usize, end: usize) -> std::ops::R
 
 fn build_whole_display(spec: &TextSpec, content: &str, elided: Option<Elision>) -> Arc<str> {
     if let Some(e) = elided {
-        let ellipsis = if e.ellipsis_len == 0 {
-            ""
-        } else if e.ascii_ellipsis {
-            Elision::ASCII_ELLIPSIS
-        } else if spec.elide() == crate::el::Elide::Middle
-            && let Some(mt) = spec.cold.get().and_then(|c| c.middle_truncate.as_ref())
-        {
-            mt.ellipsis_str()
-        } else {
-            Elision::ELLIPSIS
-        };
+        let ellipsis = e.ellipsis_str(spec);
         let head = content.floor_char_boundary(e.head.min(content.len()));
         let tail = content.ceil_char_boundary(e.tail.min(content.len())).max(head);
         let mut out = String::with_capacity(head + ellipsis.len() + (content.len() - tail));

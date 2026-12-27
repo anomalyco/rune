@@ -122,6 +122,8 @@ impl std::ops::DerefMut for TextRare {
     #[doc(hidden)] pub line_layouts: Vec<crate::text::LineLayout>,
     pub middle_truncate: Option<crate::text::MiddleTruncate>,
     pub middle_truncate_options: Option<Box<crate::text::MiddleTruncateOptions>>,
+    #[doc(hidden)] pub ellipsis: Option<Box<str>>,
+    #[doc(hidden)] pub ellipsis_el: Option<u32>,
     #[doc(hidden)] pub strikes: Vec<(u32, u32, Option<Color>)>,
     pub double_strikes: Vec<(u32, u32, Option<Color>)>,
     #[doc(hidden)] pub double_underlines: Vec<(u32, u32, Option<Color>)>,
@@ -226,6 +228,8 @@ impl Clone for TextExtra {
             line_layouts: self.line_layouts.clone(),
             middle_truncate: self.middle_truncate.clone(),
             middle_truncate_options: self.middle_truncate_options.clone(),
+            ellipsis: self.ellipsis.clone(),
+            ellipsis_el: self.ellipsis_el,
             strikes: self.strikes.clone(),
             double_strikes: self.double_strikes.clone(),
             double_underlines: self.double_underlines.clone(),
@@ -371,7 +375,7 @@ impl Empty for TextExtra {
         advance_in: None, caret: None, caret_style: None, selection_style: None,
         rings: Vec::new(),
         hanging_indent: crate::text::HangingIndent::None, line_layouts: Vec::new(),
-        middle_truncate: None, middle_truncate_options: None, strikes: Vec::new(), double_strikes: Vec::new(),
+        middle_truncate: None, middle_truncate_options: None, ellipsis: None, ellipsis_el: None, strikes: Vec::new(), double_strikes: Vec::new(),
         double_underlines: Vec::new(), overlines: Vec::new(), text_decorations: Vec::new(), span_boxes: Vec::new(),
         case_ranges: Vec::new(), concealed: Vec::new(),
         replacements: Vec::new(), source_uncopied: Vec::new(),
@@ -468,6 +472,7 @@ impl TextExtra {
             + self.middle_truncate.as_ref().map_or(0, |m| cow_cap_bytes(&m.ellipsis))
             + opt_box_bytes(&self.middle_truncate_options)
             + self.middle_truncate_options.as_deref().map_or(0, crate::text::MiddleTruncateOptions::retained_bytes)
+            + self.ellipsis.as_deref().map_or(0, str::len)
             + opt_box_bytes(&self.text_gradient)
             + opt_box_bytes(&self.text_path)
             + self.text_path.as_deref().map_or(0, super::TextPath::retained_bytes)

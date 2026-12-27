@@ -72,6 +72,7 @@ fn take_subtree_epoch_bump(expected: u8) -> bool {
             != (new_h_raw - new_inset[1] - new_inset[3]).max(0.0);
     let needs_inline = !spec.cold.inline_boxes.is_empty()
         || spec.cold.trailing_last_line.is_some()
+        || spec.cold.ellipsis_el.is_some()
         || !spec.cold.line_widgets.is_empty();
     let released_prior = released_text
         .as_deref_mut()

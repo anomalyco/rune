@@ -94,6 +94,7 @@ use crate::runtime::paint::PaintSlotExt;
             || tc.text_columns.is_active()
             || tc.text_indent < 0.0
             || tc.trailing_last_line.is_some()
+            || tc.ellipsis_el.is_some()
             || tc.positioned.is_some()
             || !tc.inline_boxes.is_empty()
             || !tc.inline_anchors.is_empty()

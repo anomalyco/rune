@@ -390,6 +390,7 @@ fn has_plain_paragraph_bytes(spec: &TextSpec) -> bool {
         && rare.inline_boxes.is_empty()
         && rare.inline_anchors.is_empty()
         && rare.trailing_last_line.is_none()
+        && rare.ellipsis_el.is_none()
         && rare.line_widgets.is_empty()
         && rare.case_ranges.is_empty()
         && rare.concealed.is_empty()

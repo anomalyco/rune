@@ -731,6 +731,7 @@ pub(super) fn push_flattened_node(
     let attach_taffy = node.text().is_none_or(|t| {
         t.cold.inline_boxes.is_empty()
             && t.cold.trailing_last_line.is_none()
+            && t.cold.ellipsis_el.is_none()
             && t.cold.line_widgets.is_empty()
     });
     if t.tree.is_exiting(me) {
