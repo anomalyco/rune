@@ -1,0 +1,1 @@
+- Set `Orientation::Vertical` on `SplitView` sidebar and inspector resize grips and implement macOS `accessibilityPreviousContents` / `accessibilityNextContents` for `Role::Splitter` (covering both sibling and edge-pinned splitters, including RTL) so VoiceOver announces open vertical dividers accurately instead of horizontal and collapsed (#11763).
