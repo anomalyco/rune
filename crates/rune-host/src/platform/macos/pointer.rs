@@ -162,8 +162,10 @@ impl PointerState {
     /// winit's view was out of the panel, so the clicks recorded meanwhile never reached it.
     #[doc(hidden)] pub fn view_lost(&self) { self.step(Event::ViewLost { last: self.last.get() }); }
     /// Sets the cursor again after a mouse event, which may have let another window's cursor
-    /// rects replace it. The arrow once the pointer is off the hit area.
-    fn reapply_cursor(&self, panel: &NSPanel) {
+    /// rects replace it. The arrow once the pointer is off the hit area. Skips while an external
+    /// drag is over the panel's view so AppKit's drag badge stays intact.
+    fn reapply_cursor(&self, panel: &NSPanel, view_key: usize) {
+        if super::drop::over(view_key) { return; }
         let Some(cursor) = self.cursor.get() else { return };
         let pointer = NSEvent::mouse_location();
         let frame = panel.frame();
@@ -434,6 +436,13 @@ impl Panel {
         }
         if was.is_some() != cursor.is_some() { self.refresh_monitors(); }
     }
+    /// Clears any tracked cursor without calling `-[NSCursor set]`, leaving AppKit's system drag
+    /// cursor (copy/move/link badge) intact while an external drag is over the panel.
+    pub fn suspend_cursor(&self) {
+        if self.pointer.cursor.replace(None).is_some() {
+            self.refresh_monitors();
+        }
+    }
     pub fn set_follow_mode(&self, follow: FollowMode, track: Option<FollowTrack>) {
         self.follow_mode.set(follow);
         self.pointer.follow.set(follow);
@@ -467,6 +476,7 @@ impl Panel {
             | NSEventMask::RightMouseDragged
             | NSEventMask::OtherMouseDragged;
         let mask = movement | NSEventMask::LeftMouseDown | NSEventMask::LeftMouseUp;
+        let view_key = Retained::as_ptr(&self.view).addr();
         let (pointer, panel, window, wake) = (
             self.pointer.clone(),
             self.panel.clone(),
@@ -475,7 +485,7 @@ impl Panel {
         );
         let global = move |ev: &NSEvent| {
             pointer.trace(&panel, "global", Some(ev));
-            pointer.reapply_cursor(&panel);
+            pointer.reapply_cursor(&panel, view_key);
             pointer.follow_event(&panel, &window, ev);
             if let Some(wake) = &wake { wake(); }
         };
@@ -487,7 +497,7 @@ impl Panel {
         );
         let local = move |ev: &NSEvent| {
             pointer.trace(&panel, "local", Some(ev));
-            pointer.reapply_cursor(&panel);
+            pointer.reapply_cursor(&panel, view_key);
             pointer.follow_event(&panel, &window, ev);
             let kind = ev.event_type();
             let is_down = kind == NSEventType::LeftMouseDown;

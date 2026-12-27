@@ -181,6 +181,18 @@ impl MacosDragDestination for MacDropDestination {
     Some(register(key))
 }
 
+/// Unregisters `window`'s content view from AppKit drags and removes its `DESTS` entry so drags
+/// pass through to whatever sits underneath.
+#[doc(hidden)] pub fn uninstall(window: &winit::window::Window, target: DropTarget) {
+    let _ = window.set_drag_destination(&[], None);
+    drop(target);
+}
+
+/// Whether an external drag is currently over `window`'s content view.
+#[doc(hidden)] pub fn is_over(window: &winit::window::Window) -> bool {
+    super::geometry::rune_content_view(window).is_some_and(|v| over(Retained::as_ptr(&v).addr()))
+}
+
 /// The steps of drags over `window` since the last call.
 #[doc(hidden)] pub fn take(window: &winit::window::Window) -> Vec<FileStep> {
     super::geometry::rune_content_view(window).map_or_else(Vec::new, |v| take_key(Retained::as_ptr(&v) as usize))

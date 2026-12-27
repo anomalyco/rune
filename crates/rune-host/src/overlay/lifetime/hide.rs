@@ -198,6 +198,8 @@ impl OverlayCore {
         self.control_click = false;
         self.ime.clear();
         self.files = Default::default();
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.uninstall_native_drop_target();
         self.pointer_owner.step(pointer_inject::OwnershipEvent::Reset);
         self.drop_injected_pointers();
         self.publish_screen_transform(app.rt());

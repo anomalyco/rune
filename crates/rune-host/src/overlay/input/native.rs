@@ -71,6 +71,11 @@ impl OverlayCore {
             return;
         }
         let Some(window) = self.live_window().cloned() else { return };
+        #[cfg(target_os = "macos")]
+        if crate::platform::macos::drop::is_over(&window) || rt.dragging_files() {
+            if let Some(panel) = &self.panel { panel.suspend_cursor(); }
+            return;
+        }
         let Some(cursor) = &mut self.cursor else { return };
         cursor.apply(&window, want, active);
         #[cfg(target_os = "macos")]
@@ -154,13 +159,54 @@ impl OverlayCore {
         self.apply_cursor(rt);
     }
 
-    /// Dispatches file-drop steps gathered from winit `HoveredFile` / `DroppedFile` events on a
-    /// window-backed overlay, sampling the system pointer while a drag hovers over it.
+    /// Dispatches native drop steps (macOS AppKit, Win32 OLE) gathered for a window-backed
+    /// overlay, discarding steps and clearing active drag hover when input is `OverlayInput::None`.
+    #[doc(hidden)] pub fn flush_native_files(
+        &mut self,
+        app: &mut dyn OverlayApp,
+        native: Vec<crate::window::FileStep>,
+    ) -> bool {
+        if self.options.input.resolved(self.interactive) == OverlayInput::None {
+            self.files = Default::default();
+            if app.rt().dragging_files() {
+                app.rt_mut().drag_files_leave();
+                self.dirty = true;
+                self.release_frame_hold();
+                return true;
+            }
+            return false;
+        }
+        let steps: Vec<_> = native.into_iter().chain(std::mem::take(&mut self.files.steps)).collect();
+        let queued = self.files.dispatch_steps(app.rt_mut(), steps, |_| None, |_| None);
+        if queued {
+            self.dirty = true;
+            self.release_frame_hold();
+        }
+        queued
+    }
+
+    /// Dispatches file-drop steps gathered from native drop targets (macOS AppKit, Win32 OLE) and
+    /// winit `HoveredFile` / `DroppedFile` events on a window-backed overlay, sampling the system
+    /// pointer while a fallback drag hovers over it.
     #[doc(hidden)] pub fn flush_files(&mut self, app: &mut dyn OverlayApp) {
         let Some(window) = self.live_window().cloned() else {
             self.files = Default::default();
             return;
         };
+        #[cfg(target_os = "macos")]
+        {
+            let native = crate::platform::macos::drop::take(&window);
+            let _ = self.flush_native_files(app, native);
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let native = crate::platform::win32::drop_target::take(&window);
+            let _ = self.flush_native_files(app, native);
+            return;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         let x11_gen = if self.x11_drag_window.is_some() {
             winit::platform::x11::WindowExtX11::x11_dnd_feedback_gen(window.as_ref())
@@ -200,6 +246,7 @@ impl OverlayCore {
         if queued || x11_gen_changed {
             self.dirty = true;
             self.release_frame_hold();
+        }
         }
     }
 
@@ -468,8 +515,66 @@ impl OverlayCore {
         false
     }
 
-    /// Syncs hovered `DropFeedback` and pending `Tx::finish_drop` resolutions to Wayland layer-shell.
+    /// Whether the overlay's live window has already presented at least one visible frame (so
+    /// Windows OLE `RegisterDragDrop` and macOS AppKit drop-target installation wait until first
+    /// pixels have shown).
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn has_presented_for_drop_target(&self) -> bool {
+        if self.surface.live().is_some_and(|l| l.presented_once) {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if self.surface.live().is_some()
+            && (self.drop_target.is_registered()
+                || crate::overlay::frame::retained_reveal_presents(self.retained(), self.dirty, true))
+        {
+            return true;
+        }
+        #[cfg(target_os = "windows")]
+        if self.cpu.as_ref().is_some_and(|c| c.engine.presenter.has_presented()) {
+            return true;
+        }
+        false
+    }
+
+    /// Registers or unregisters the overlay's native drop target on macOS and Windows based on
+    /// whether the shown, presented, interactive view currently mounts any drop target.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[doc(hidden)] pub fn sync_native_drop_target(&mut self, rt: &mut RuntimeCore) {
+        let window = self.live_window().cloned();
+        let takes_input = self.options.input.resolved(self.interactive) != OverlayInput::None;
+        let presented = self.has_presented_for_drop_target();
+        let leave_drag = self.drop_target.sync(window.as_deref(), rt, self.presence.shown(), presented, takes_input);
+        if leave_drag && rt.dragging_files() {
+            rt.drag_files_leave();
+            self.dirty = true;
+            self.release_frame_hold();
+        }
+    }
+
+    /// Unregisters any active macOS/Windows native drop target while the overlay's window is
+    /// still alive.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[doc(hidden)] pub fn uninstall_native_drop_target(&mut self) {
+        let window = self.live_window().cloned();
+        self.drop_target.uninstall(window.as_deref());
+    }
+
+    /// Syncs hovered `DropFeedback` and pending `Tx::finish_drop` resolutions to the overlay's
+    /// native platform backend.
     #[doc(hidden)] pub fn sync_drop_feedback(&mut self, rt: &mut RuntimeCore) {
+        #[cfg(target_os = "macos")]
+        if self.drop_target.is_registered()
+            && let Some(window) = self.live_window()
+        {
+            crate::platform::macos::drop::set_feedback(window, rt.drop_feedback());
+        }
+        #[cfg(target_os = "windows")]
+        if self.drop_target.is_registered()
+            && let Some(window) = self.live_window()
+        {
+            crate::platform::win32::drop_target::set_feedback(window, rt.drop_feedback());
+        }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.sync_layer_drop_interest(rt);

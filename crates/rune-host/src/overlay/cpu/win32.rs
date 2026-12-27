@@ -386,6 +386,7 @@ impl OverlayCore {
 
     /// Releases the CPU overlay's DIB, a11y adapter, Win32 subclass, and window in safe order.
     #[doc(hidden)] pub fn release_cpu(&mut self) {
+        self.drop_target.uninstall(self.cpu.as_ref().map(|c| c.window.as_ref()));
         let cpu = self.cpu.take();
         self.clear_screen_transform();
         if let Some(CpuOverlay { a11y, engine, window, .. }) = cpu {
@@ -405,6 +406,7 @@ impl OverlayCore {
         }
         self.take_window_requests(app.rt_mut());
         self.begin_drag_out(app.rt_mut());
+        self.sync_drop_feedback(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         if self.options.keys.takes_keys() && let Some(window) = self.cpu.as_ref().map(|c| c.window.clone()) {
             let focused = window.has_focus();

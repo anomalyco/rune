@@ -4,6 +4,7 @@
 use super::*;
 use crate::window::DriverBridge;
 
+#[doc(hidden)] pub mod drop_target;
 #[doc(hidden)] pub mod hold;
 #[doc(hidden)] pub mod native;
 #[doc(hidden)] pub mod wake;
