@@ -23,6 +23,23 @@ impl<S: 'static> Runtime<S> {
     /// assert_eq!(rt.take_copy_request().as_deref(), Some("hello"));
     /// assert!(rt.take_copy_request().is_none());
     /// ```
+    /// Sets whether `Shift+Insert` triggers Rune's built-in paste request (and its async paste
+    /// ordering barrier) off macOS. Defaults to `true`.
+    ///
+    /// Terminal/TUI hosts that handle `Shift+Insert` themselves can pass `false` so the key
+    /// passes through without queueing a paste request, leaving [`KeyEvent::edit_command`]
+    /// unchanged.
+    #[inline]
+    pub fn set_shift_insert_pastes(&mut self, on: bool) {
+        self.core_mut().kbd.shift_insert_pastes = on;
+    }
+
+    /// Returns whether `Shift+Insert` triggers Rune's built-in paste request off macOS.
+    #[inline]
+    pub fn shift_insert_pastes(&self) -> bool {
+        self.core().kbd.shift_insert_pastes
+    }
+
     #[inline(always)]
     pub fn take_copy_request(&mut self) -> Option<crate::ClipboardWrite> {
         self.core_mut().take_copy_request()

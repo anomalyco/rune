@@ -279,7 +279,7 @@ impl RuntimeCore {
                 focus::FocusKeyOutcome::Ignored => {}
             }
         }
-        if !ext_mod && ev.edit_command_on(key_platform) == Some('v') && let Some(target) = self.paste_target() {
+        if !ext_mod && ev.edit_command_on(key_platform) == Some('v') && (self.kbd.shift_insert_pastes || !matches!(ev.key, crate::edit::Key::Insert)) && let Some(target) = self.paste_target() {
             // Capture the target in event order, before another queued click can
             // change focus. An empty/image clipboard still consumes the command.
             self.queue_paste_request(Some(target));
@@ -332,7 +332,7 @@ impl RuntimeCore {
         }
         if !repeat && !self.composing(app) && !app.playground_typing() && self.dispatch_fallback_menu_shortcut(app, ev, one) { return Handled; }
         one.physical_key = None;
-        if !ext_mod && ev.edit_command_on(key_platform) == Some('v') && self.app_paste_handler().is_some() {
+        if !ext_mod && ev.edit_command_on(key_platform) == Some('v') && (self.kbd.shift_insert_pastes || !matches!(ev.key, crate::edit::Key::Insert)) && self.app_paste_handler().is_some() {
             self.queue_paste_request(None);
             one.local_only = true;
             return Handled;

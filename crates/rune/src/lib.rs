@@ -222,6 +222,8 @@ pub mod tray;
 #[allow(unused_imports)]
 pub(crate) use rune_shell::tray;
 #[cfg(feature = "full-runtime")]
+pub use text::unicode;
+#[cfg(feature = "full-runtime")]
 pub mod user_presence;
 
 #[cfg(feature = "full-runtime")]
