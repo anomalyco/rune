@@ -6,6 +6,7 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.media.Image
 import android.media.ImageReader
@@ -59,6 +60,8 @@ class RuneMediaPlayer private constructor(
     private var activeAudioCodec: MediaCodec? = null
     private var activeImageReader: ImageReader? = null
     private var activeAudioTrack: AudioTrack? = null
+    private val audioTimestamp = AudioTimestamp()
+    private val audioClock = AudioPlaybackClock()
 
     @Volatile private var ready = false
     @Volatile private var ended = false
@@ -94,11 +97,13 @@ class RuneMediaPlayer private constructor(
         if (closed.get()) return@OnAudioFocusChangeListener
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS -> {
+                val pauseSnap = sampleLiveAudioIfActive()
                 val shouldNotify = stateLock.withLock {
                     if (closed.get()) {
                         false
                     } else {
                         val wasPlaying = targetRate > 0f && !ended
+                        snapshotLiveAudioLocked(pauseSnap)
                         resumeRateOnFocusGain = 0f
                         targetRate = 0f
                         if (wasPlaying || audioFocusState == FOCUS_PAUSED_TRANSIENT) {
@@ -115,6 +120,7 @@ class RuneMediaPlayer private constructor(
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                val pauseSnap = sampleLiveAudioIfActive()
                 synchronized(resourceLock) {
                     hasAudioFocus = false
                 }
@@ -122,6 +128,7 @@ class RuneMediaPlayer private constructor(
                     if (closed.get()) {
                         false
                     } else if (targetRate > 0f && !ended) {
+                        snapshotLiveAudioLocked(pauseSnap)
                         resumeRateOnFocusGain = targetRate
                         targetRate = 0f
                         audioFocusState = FOCUS_PAUSED_TRANSIENT
@@ -213,22 +220,122 @@ class RuneMediaPlayer private constructor(
 
     fun getStatusLongs(): LongArray {
         hlsEngine?.let { return it.getStatusLongs() }
+        var clockGen = 0L
+        val fastStatus = stateLock.withLock {
+            if (!liveAudioClockLocked()) {
+                buildStatusLongsLocked(positionUs)
+            } else {
+                val nowNs = System.nanoTime()
+                if (!audioClock.needsTrackSample(nowNs)) {
+                    val computed = audioClock.computePositionUs(null, nowNs, durationUs)
+                    positionUs = computed
+                    buildStatusLongsLocked(computed)
+                } else {
+                    clockGen = audioClock.generation
+                    null
+                }
+            }
+        }
+        if (fastStatus != null) {
+            return fastStatus
+        }
+        val sample = sampleAudioTrack()
         return stateLock.withLock {
-            var flags = 0L
-            if (ready) flags = flags or FLAG_READY
-            if (ended) flags = flags or FLAG_ENDED
-            if (seeking) flags = flags or FLAG_SEEKING
-            if (hasAudioTrack) flags = flags or FLAG_HAS_AUDIO
-            if (errorMessage != null) flags = flags or FLAG_HAS_ERROR
-            flags = flags or (audioFocusState shl FOCUS_SHIFT)
-            longArrayOf(
-                flags,
+            val reportedPositionUs = if (liveAudioClockLocked() && audioClock.generation == clockGen) {
+                val computed = audioClock.computePositionUs(
+                    sample,
+                    sample?.nowNs ?: System.nanoTime(),
+                    durationUs,
+                )
+                positionUs = computed
+                computed
+            } else {
+                positionUs
+            }
+            buildStatusLongsLocked(reportedPositionUs)
+        }
+    }
+
+    private fun canUpdateAudioPositionLocked(): Boolean =
+        !videoEnabled && !ended && !seeking && pendingSeekUs < 0L && !pendingRestart
+
+    private fun liveAudioClockLocked(): Boolean =
+        canUpdateAudioPositionLocked() && targetRate > 0f && audioClock.canComputeLivePosition()
+
+    private fun buildStatusLongsLocked(reportedPositionUs: Long): LongArray {
+        var flags = 0L
+        if (ready) flags = flags or FLAG_READY
+        if (ended) flags = flags or FLAG_ENDED
+        if (seeking) flags = flags or FLAG_SEEKING
+        if (hasAudioTrack) flags = flags or FLAG_HAS_AUDIO
+        if (errorMessage != null) flags = flags or FLAG_HAS_ERROR
+        flags = flags or (audioFocusState shl FOCUS_SHIFT)
+        return longArrayOf(
+            flags,
+            durationUs,
+            reportedPositionUs,
+            videoWidth.toLong(),
+            videoHeight.toLong(),
+            rotationDegrees.toLong(),
+            fps.toRawBits().toLong() and 0xFFFF_FFFFL,
+        )
+    }
+
+    private fun sampleAudioTrack(): AudioTrackSample? {
+        if (videoEnabled || closed.get() || resourcesReleased.get()) return null
+        return synchronized(resourceLock) {
+            val track = if (closed.get() || resourcesReleased.get()) null else activeAudioTrack
+            if (track == null) {
+                null
+            } else {
+                val nowNs = System.nanoTime()
+                val rawHead = try {
+                    track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
+                } catch (_: Throwable) {
+                    -1L
+                }
+                if (rawHead < 0L) {
+                    null
+                } else {
+                    val hasTs = try {
+                        track.getTimestamp(audioTimestamp)
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    AudioTrackSample(
+                        nowNs = nowNs,
+                        rawHead = rawHead,
+                        hasTimestamp = hasTs,
+                        tsFramePosition = if (hasTs) audioTimestamp.framePosition else 0L,
+                        tsNanoTime = if (hasTs) audioTimestamp.nanoTime else 0L,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun sampleLiveAudioIfActive(): Pair<Long, AudioTrackSample?>? {
+        if (videoEnabled) return null
+        var needTrackRead = false
+        val gen = stateLock.withLock {
+            if (!closed.get() && liveAudioClockLocked()) {
+                needTrackRead = !audioClock.isDraining()
+                audioClock.generation
+            } else {
+                -1L
+            }
+        }
+        if (gen < 0L) return null
+        return Pair(gen, if (needTrackRead) sampleAudioTrack() else null)
+    }
+
+    private fun snapshotLiveAudioLocked(pauseSnap: Pair<Long, AudioTrackSample?>?) {
+        if (pauseSnap == null) return
+        if (liveAudioClockLocked() && audioClock.generation == pauseSnap.first) {
+            positionUs = audioClock.computePositionUs(
+                pauseSnap.second,
+                pauseSnap.second?.nowNs ?: System.nanoTime(),
                 durationUs,
-                positionUs,
-                videoWidth.toLong(),
-                videoHeight.toLong(),
-                rotationDegrees.toLong(),
-                fps.toRawBits().toLong() and 0xFFFF_FFFFL,
             )
         }
     }
@@ -240,8 +347,12 @@ class RuneMediaPlayer private constructor(
 
     fun setRate(rate: Float) {
         val clean = if (rate.isFinite() && rate > 0f) rate.coerceIn(0.01f, 64f) else 0f
+        val pauseSnap = if (clean == 0f) sampleLiveAudioIfActive() else null
         val engine = stateLock.withLock {
             if (closed.get()) return
+            if (clean == 0f) {
+                snapshotLiveAudioLocked(pauseSnap)
+            }
             targetRate = clean
             resumeRateOnFocusGain = 0f
             audioFocusState = FOCUS_ACTIVE
@@ -251,6 +362,7 @@ class RuneMediaPlayer private constructor(
                 pendingSeekExact = true
                 seeking = true
                 positionUs = 0L
+                audioClock.bumpGeneration()
             }
             audioDirty = true
             stateChanged.signalAll()
@@ -294,6 +406,7 @@ class RuneMediaPlayer private constructor(
             ended = false
             seeking = true
             positionUs = clamped
+            audioClock.bumpGeneration()
             stateChanged.signalAll()
             hlsEngine
         }
@@ -313,6 +426,7 @@ class RuneMediaPlayer private constructor(
             ended = false
             seeking = true
             positionUs = 0L
+            audioClock.bumpGeneration()
             audioDirty = true
             stateChanged.signalAll()
             hlsEngine
@@ -321,8 +435,10 @@ class RuneMediaPlayer private constructor(
     }
 
     fun pauseForBackground() {
+        val pauseSnap = sampleLiveAudioIfActive()
         val engine = stateLock.withLock {
             if (closed.get()) return
+            snapshotLiveAudioLocked(pauseSnap)
             targetRate = 0f
             resumeRateOnFocusGain = 0f
             audioFocusState = FOCUS_ACTIVE
@@ -352,6 +468,7 @@ class RuneMediaPlayer private constructor(
         val engine = stateLock.withLock {
             latestFrame = null
             targetRate = 0f
+            audioClock.reset()
             stateChanged.signalAll()
             val current = hlsEngine
             hlsEngine = null
@@ -724,6 +841,7 @@ class RuneMediaPlayer private constructor(
             var audioPlaying = false
             var framesWritten = 0L
             var appliedSpeed = 1f
+            var effectiveAudioSpeed = 1f
             var clockAnchorWallMs = SystemClock.elapsedRealtime()
             var clockAnchorMediaUs = 0L
             var seekDropUntilUs = -1L
@@ -781,6 +899,7 @@ class RuneMediaPlayer private constructor(
                     clockAnchorWallMs = SystemClock.elapsedRealtime()
                     deliveredInitialFrame = videoCodec == null
                     val seekSuperseded = stateLock.withLock {
+                        audioClock.reset()
                         val waiting = pendingSeekUs >= 0L || pendingRestart
                         if (!waiting) {
                             positionUs = seekTarget
@@ -806,17 +925,38 @@ class RuneMediaPlayer private constructor(
                         if (isPlaying) {
                             requestAudioFocusIfNeeded()
                             if (appliedSpeed != rateSnapshot) {
-                                applyAudioSpeed(track, rateSnapshot)
+                                effectiveAudioSpeed = applyAudioSpeed(track, rateSnapshot, effectiveAudioSpeed)
                                 appliedSpeed = rateSnapshot
+                                if (videoCodec == null && audioPlaying) {
+                                    val nowNs = System.nanoTime()
+                                    stateLock.withLock {
+                                        audioClock.onSpeedChanged(effectiveAudioSpeed, nowNs)
+                                    }
+                                }
                             }
                             if (!audioPlaying) {
                                 track.play()
                                 audioPlaying = true
+                                if (videoCodec == null) {
+                                    val nowNs = System.nanoTime()
+                                    stateLock.withLock {
+                                        audioClock.onPlay(effectiveAudioSpeed, nowNs)
+                                    }
+                                }
                             }
                         } else {
                             if (audioPlaying) {
+                                val pauseSample = if (videoCodec == null) sampleAudioTrack() else null
                                 track.pause()
                                 audioPlaying = false
+                                if (videoCodec == null) {
+                                    stateLock.withLock {
+                                        val snap = audioClock.onPause(pauseSample, durationUs)
+                                        if (snap != null && targetRate <= 0f && canUpdateAudioPositionLocked()) {
+                                            positionUs = snap
+                                        }
+                                    }
+                                }
                             }
                             if (!keepFocusForTransientLoss) {
                                 abandonAudioFocus()
@@ -924,10 +1064,22 @@ class RuneMediaPlayer private constructor(
                     val outIdx = audioCodec.dequeueOutputBuffer(audioInfo, 2_000L)
                     if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         val newFmt = audioCodec.outputFormat
+                        if (videoCodec == null) {
+                            val fmtSample = sampleAudioTrack()
+                            stateLock.withLock {
+                                val snap = audioClock.onPause(fmtSample, durationUs)
+                                if (snap != null && pendingSeekUs < 0L && !pendingRestart && !ended) {
+                                    positionUs = snap
+                                }
+                                audioClock.reset()
+                            }
+                        }
                         replaceAudioTrack(null)
                         audioTrack = replaceAudioTrack(buildAudioTrack(newFmt))
                         framesWritten = 0L
                         audioPlaying = false
+                        appliedSpeed = 1f
+                        effectiveAudioSpeed = 1f
                         stateLock.withLock {
                             audioDirty = true
                         }
@@ -950,11 +1102,13 @@ class RuneMediaPlayer private constructor(
                                     else -> 2
                                 }
                                 val frameSize = (track.channelCount.coerceAtLeast(1) * bytesPerSample).coerceAtLeast(1)
-                                framesWritten += wrote / frameSize
-                                if (videoCodec == null) {
+                                val chunkFrames = (wrote / frameSize).toLong()
+                                framesWritten += chunkFrames
+                                if (videoCodec == null && chunkFrames > 0L) {
+                                    val sr = track.sampleRate
                                     stateLock.withLock {
                                         if (pendingSeekUs < 0L && !pendingRestart) {
-                                            positionUs = pts
+                                            audioClock.onFramesWritten(pts, chunkFrames, sr)
                                         }
                                     }
                                 }
@@ -1054,11 +1208,27 @@ class RuneMediaPlayer private constructor(
                     val track = audioTrack
                     if (audioPlaying && track != null) {
                         // pause() drops buffered PCM not yet played; stop() lets the tail drain.
-                        val played = track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
-                        val left = (framesWritten - played).coerceAtLeast(0L)
+                        val left = if (videoCodec == null) {
+                            val drainSample = sampleAudioTrack()
+                            val drainNowNs = drainSample?.nowNs ?: System.nanoTime()
+                            stateLock.withLock {
+                                val (startPos, remaining) = audioClock.onDrainStart(
+                                    drainSample,
+                                    drainNowNs,
+                                    durationUs,
+                                )
+                                if (pendingSeekUs < 0L && !pendingRestart && !ended) {
+                                    positionUs = startPos
+                                }
+                                remaining
+                            }
+                        } else {
+                            val played = track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
+                            (framesWritten - played).coerceAtLeast(0L)
+                        }
                         track.stop()
                         audioPlaying = false
-                        val rate = track.sampleRate.coerceAtLeast(1) * appliedSpeed.coerceIn(0.25f, 4f)
+                        val rate = track.sampleRate.coerceAtLeast(1) * effectiveAudioSpeed.coerceIn(0.25f, 4f)
                         var waitNs = ((left * 1_000_000_000.0) / rate).toLong().coerceIn(0L, 2_000_000_000L)
                         var interrupted = false
                         stateLock.withLock {
@@ -1090,7 +1260,10 @@ class RuneMediaPlayer private constructor(
                         if (!waiting) {
                             if (durationUs > 0L) {
                                 positionUs = durationUs
+                            } else if (videoCodec == null && audioClock.hasWrittenSamples()) {
+                                positionUs = audioClock.writtenEndUs().coerceAtLeast(positionUs)
                             }
+                            audioClock.reset()
                             targetRate = 0f
                             resumeRateOnFocusGain = 0f
                             audioFocusState = FOCUS_ACTIVE
@@ -1634,13 +1807,16 @@ class RuneMediaPlayer private constructor(
             )
         }
 
-        private fun applyAudioSpeed(track: AudioTrack, speed: Float) {
-            if (Build.VERSION.SDK_INT < 23) return
-            try {
-                val params = PlaybackParams().setSpeed(speed.coerceIn(0.25f, 4.0f))
+        private fun applyAudioSpeed(track: AudioTrack, speed: Float, previousSpeed: Float): Float {
+            if (Build.VERSION.SDK_INT < 23) return previousSpeed
+            val clamped = speed.coerceIn(0.25f, 4.0f)
+            return try {
+                val params = PlaybackParams().setSpeed(clamped)
                 track.playbackParams = params
+                clamped
             } catch (_: Throwable) {
                 // Some devices reject extreme AudioTrack speeds; keep audio running cleanly.
+                previousSpeed
             }
         }
 

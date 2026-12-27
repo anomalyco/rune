@@ -1,0 +1,1 @@
+- **Android: smooth, audible `Player::audio` `time()` (`rune`, #12708).** On Android, `Player::audio` `time()` no longer jumps in ~100 ms steps or runs ahead of what is heard; `RuneMediaPlayer` now derives audio position from played `AudioTrack` frames (`getTimestamp()` with `playbackHeadPosition` fallback and rate-limited polling).
