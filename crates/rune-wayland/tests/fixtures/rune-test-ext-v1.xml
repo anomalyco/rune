@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="rune_test_ext_v1">
+  <interface name="rune_test_manager_v1" version="2">
+    <enum name="error">
+      <entry name="invalid_surface" value="0"/>
+      <entry name="already_bound" value="1"/>
+    </enum>
+    <enum name="capability" bitfield="true">
+      <entry name="track" value="1"/>
+      <entry name="notify" value="2"/>
+    </enum>
+    <request name="destroy" type="destructor"/>
+    <request name="get_item">
+      <arg name="id" type="new_id" interface="rune_test_item_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="output" type="object" interface="wl_output" allow-null="true"/>
+      <arg name="label" type="string"/>
+      <arg name="object_id" type="uint"/>
+    </request>
+    <event name="capabilities">
+      <arg name="flags" type="uint" enum="capability"/>
+    </event>
+    <event name="item_added" since="2">
+      <arg name="item" type="new_id" interface="rune_test_item_v1"/>
+      <arg name="seat" type="object" interface="wl_seat" allow-null="true"/>
+    </event>
+  </interface>
+
+  <interface name="rune_test_item_v1" version="2">
+    <request name="destroy" type="destructor"/>
+    <request name="set_transform">
+      <arg name="transform" type="int" enum="wl_output.transform"/>
+      <arg name="scale" type="fixed"/>
+      <arg name="payload" type="array"/>
+      <arg name="note" type="string" allow-null="true"/>
+    </request>
+    <event name="updated">
+      <arg name="transform" type="int" enum="wl_output.transform"/>
+      <arg name="scale" type="fixed"/>
+      <arg name="label" type="string"/>
+      <arg name="note" type="string" allow-null="true"/>
+      <arg name="payload" type="array"/>
+    </event>
+    <event name="closed" type="destructor"/>
+  </interface>
+</protocol>

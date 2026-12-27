@@ -1,0 +1,1 @@
+- Wayland (`rune-wayland`): expose `#[doc(hidden)] pub mod __bindings` and add `--external` (with `--out`, `--crate-path`, and repeatable `--import`) to `tools/gen-wayland-protocols.mjs` so downstream crates can generate their own Wayland protocol bindings referencing Rune's built-in interfaces and sharing its `Connection` and `EventQueue` (#12802).

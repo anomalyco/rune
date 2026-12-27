@@ -38,6 +38,12 @@ jobs:
         run: |
           node scripts/check-android-tls.mjs --self-test
           node scripts/check-android-tls.mjs
+      - name: Check Wayland external protocol generator
+        run: |
+          tmp="$(mktemp)"
+          node tools/gen-wayland-protocols.mjs --external --out "$tmp" crates/rune-wayland/tests/fixtures/rune-test-ext-v1.xml
+          diff -u crates/rune-wayland/tests/fixtures/rune_test_ext_v1.rs "$tmp"
+          rm -f "$tmp"
       - name: Check motion-audit tests and shell script syntax
         run: |
           python3 scripts/motion-audit/test_analyze.py
