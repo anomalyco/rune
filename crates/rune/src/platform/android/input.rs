@@ -23,6 +23,8 @@ pub(crate) enum TextInputAction {
     Ime(Ime),
     FinishCompositionFromIme,
     DeleteSurrounding { before: usize, after: usize },
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    EditorAction(KeyEvent),
     KeyDown {
         event: KeyEvent,
         physical: Option<PhysicalKeyCode>,
@@ -63,6 +65,19 @@ pub(crate) fn clamp_delete_count(count: i32) -> usize {
     count.clamp(0, MAX_DELETE_SURROUNDING as i32) as usize
 }
 
+fn finish_active_composition(rt: &mut RuntimeCore, app: Option<&mut dyn AppDriver>) {
+    if rt.has_secure_focus() {
+        return;
+    }
+    let composing = match app {
+        Some(app) => rt.has_active_or_queued_ime_composition_for(app),
+        None => rt.has_active_or_queued_ime_composition(),
+    };
+    if composing {
+        rt.finish_composition();
+    }
+}
+
 fn apply_text_input_inner(rt: &mut RuntimeCore, app: Option<&mut dyn AppDriver>, action: TextInputAction) -> bool {
     match action {
         TextInputAction::Ime(mut ev) => {
@@ -94,19 +109,35 @@ fn apply_text_input_inner(rt: &mut RuntimeCore, app: Option<&mut dyn AppDriver>,
             }
             true
         }
+        TextInputAction::EditorAction(event) => {
+            finish_active_composition(rt, app);
+            rt.key(event);
+            true
+        }
         TextInputAction::KeyDown { event, physical, base, repeat } => {
             if matches!(event.key, Key::Media(_)) && !rt.media_keys() {
                 return false;
             }
-            if let (Some(app), Some(key)) = (app, physical) {
-                let text = match &event.key { Key::Text(t) => Some(t.clone()), _ => None };
-                let base_str = base.map(String::from);
-                let consumed_mods = crate::window::consumed_from(false, event.mods, text.as_deref(), base_str.as_deref());
-                let input = PhysicalInput::Key { key, mods: event.mods, pressed: true, repeat, text, consumed_mods };
-                return rt.physical_then(app, input, Some(event), base, None);
+            let is_enter = matches!(event.key, Key::Enter);
+            match (app, physical) {
+                (Some(app), Some(key)) => {
+                    if is_enter && !rt.has_secure_focus() && rt.has_active_or_queued_ime_composition_for(app) {
+                        rt.finish_composition();
+                    }
+                    let text = match &event.key { Key::Text(t) => Some(t.clone()), _ => None };
+                    let base_str = base.map(String::from);
+                    let consumed_mods = crate::window::consumed_from(false, event.mods, text.as_deref(), base_str.as_deref());
+                    let input = PhysicalInput::Key { key, mods: event.mods, pressed: true, repeat, text, consumed_mods };
+                    rt.physical_then(app, input, Some(event), base, None)
+                }
+                (app, _) => {
+                    if is_enter {
+                        finish_active_composition(rt, app);
+                    }
+                    if repeat { rt.repeat_key(event); } else { rt.key(event); }
+                    true
+                }
             }
-            if repeat { rt.repeat_key(event); } else { rt.key(event); }
-            true
         }
     }
 }
@@ -449,7 +480,7 @@ pub(super) mod jni {
             let Some(event) = map_editor_action(action_code) else {
                 return JNI_FALSE;
             };
-            if host::deliver_text_input(env, TextInputAction::key_down(event, false)) {
+            if host::deliver_text_input(env, TextInputAction::EditorAction(event)) {
                 JNI_TRUE
             } else {
                 JNI_FALSE
