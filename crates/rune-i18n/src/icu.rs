@@ -25,7 +25,7 @@ use decimal_offset::subtract_decimal_offset;
 use crate::format::{Formats, PluralCategory};
 
 /// Maximum nesting depth for ICU `{...}` blocks.
-const MAX_DEPTH: usize = 32;
+pub(crate) const MAX_DEPTH: usize = 32;
 
 /// A typed argument passed to [`crate::I18n::format_args`] or [`crate::LocaleFormats::format_icu`].
 #[cfg(feature = "runtime")]
