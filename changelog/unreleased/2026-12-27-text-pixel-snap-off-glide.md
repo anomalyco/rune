@@ -1,0 +1,1 @@
+- **Text painting: glide sub-pixel when `El::pixel_snap(false)` is set (#11913).** Enable the existing sub-pixel text glide path when a text leaf or an ancestor disables pixel snapping, so text whose offset an app animates frame by frame moves smoothly instead of stepping whole device pixels.
