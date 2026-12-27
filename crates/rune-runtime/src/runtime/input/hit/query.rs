@@ -35,12 +35,15 @@ impl RuntimeCore {
             return [x - t[0], y - t[1]];
         };
         let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
-        if self.paint.turn_scratch.is_empty() || self.turn_of(i).is_none() {
+        let [lx, ly] = if self.paint.turn_scratch.is_empty() || self.turn_of(i).is_none() {
             let [ox, oy] = self.presented_origin_for(i, d[0], d[1]);
-            return if k == 1.0 { [x - ox, y - oy] } else { [(x - ox) / k, (y - oy) / k] };
-        }
-        let (b, ux, uy) = self.unturned_box_and_point(i, x, y);
-        [(ux - b[0]) / k, (uy - b[1]) / k]
+            if k == 1.0 { [x - ox, y - oy] } else { [(x - ox) / k, (y - oy) / k] }
+        } else {
+            let (b, ux, uy) = self.unturned_box_and_point(i, x, y);
+            [(ux - b[0]) / k, (uy - b[1]) / k]
+        };
+        let origin = self.virtual_growth_origin(i);
+        if origin == 0.0 { [lx, ly] } else { [lx, (f64::from(ly) + origin) as f32] }
     }
 
     /// The turn node `i` draws inside (`Inh::turn` is 1-based, 0 for none).

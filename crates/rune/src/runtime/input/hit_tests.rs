@@ -884,3 +884,44 @@ fn cursor_target_uses_tree_order_with_non_monotonic_slots() {
         assert_eq!(rt.cursor(), expected, "{label}");
     }
 }
+
+#[test]
+fn virtual_rows_local_pointer_y_does_not_wrap_past_scene_origin_span() {
+    use std::borrow::Cow;
+    use crate::{GrowthSpec, PointerEvent, Tx, row, text};
+
+    fn view(_: &f32, _: &mut Cx<f32>) -> El {
+        let rows = col()
+            .key("rows")
+            .growth(GrowthSpec::default())
+            .w_full()
+            .virtual_rows(
+                500,
+                40.0,
+                |_: &f32, i| Cow::Owned(i.to_string()),
+                |_: &f32, i| row().h(40.0).child(text(format!("row {i}"))),
+            )
+            .on_pointer_move_local(|local_y: &mut f32, ev: PointerEvent, _: &mut Tx| *local_y = ev.y);
+        col()
+            .key("scroll")
+            .w_full()
+            .h_full()
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(rows)
+    }
+
+    let mut rt = Runtime::new(0.0f32, view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut scrolled = 0.0f32;
+    for step in 0..20 {
+        rt.pointer_move(200.0 + (step % 2) as f32, 100.0);
+        rt.frame(1.0 / 60.0);
+        let expected = scrolled + 100.0;
+        assert!((rt.state - expected).abs() < 1.0, "step={step}: expected {expected}, got {}", rt.state);
+        rt.wheel(200.0, 100.0, -500.0);
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        scrolled += 500.0;
+    }
+}
