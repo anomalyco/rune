@@ -1,0 +1,1 @@
+- Partial damage now skips scroll-blit pre-planning and periodic `vote_axis` / LIS scroll voting when no scrollport moved on the frame, and uses the stack Bloom filter on equal-length frames exceeding `FAST_DIFF_MAX` to skip `Scratch::counts` `HashMap` diffing on dense updates (Closes #10718).
