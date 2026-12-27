@@ -99,6 +99,16 @@ impl Tx {
     /// ```
     pub fn key_fallback(&self) -> Option<crate::KeyFallback> { self.key_fallback }
 
+    /// In a focused [`El::on_physical_input`](crate::El::on_physical_input) or
+    /// [`El::on_key`](crate::El::on_key) handler that returns `false`, release this key straight
+    /// to the menu bar (in-window [`El::on_menu_shortcut`](crate::El::on_menu_shortcut) /
+    /// [`El::on_menu_shortcut_fallback`](crate::El::on_menu_shortcut_fallback) or a pending native
+    /// [`KeyFallback::Menu`](crate::KeyFallback::Menu) accelerator), skipping outer `El::on_key`
+    /// and `App::on_key` handlers.
+    pub fn defer_to_menu(&mut self) {
+        self.cold_mut().defer_to_menu = true;
+    }
+
     /// In an [`El::on_key`](crate::El::on_key) handler, the layout direction of the focused
     /// element the key arrived at ([`El::dir`](crate::El::dir), inherited), so a handler maps
     /// Left and Right to start and end as Rune's own focus navigation does: in `Rtl`, Right moves

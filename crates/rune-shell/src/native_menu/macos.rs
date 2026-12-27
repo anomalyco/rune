@@ -123,7 +123,8 @@ unsafe extern "C-unwind" fn menu_target_perform(
         && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let (id, sink) = (id.clone(), sink.clone());
             let run: Arc<dyn Fn() + Send + Sync> = Arc::new(move || sink(&id));
-            if !*keys_first || !super::standard_macos::defer_key(run.clone()) {
+            let defer = *keys_first || rune_el::hooks::focus_claims_menu_keys();
+            if !defer || !super::standard_macos::defer_key(run.clone()) {
                 run();
             }
         }))

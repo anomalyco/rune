@@ -210,3 +210,18 @@ pub fn register_macos_shortcut_label(hook: fn(&crate::Shortcut, &str) -> Option<
 pub fn macos_shortcut_label(shortcut: &crate::Shortcut, name: &str) -> Option<String> {
     MACOS_SHORTCUT_LABEL.get().and_then(|h| h(shortcut, name))
 }
+
+static FOCUS_CLAIMS_MENU_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the currently focused window's focused element opted into
+/// [`crate::El::claims_menu_keys`], read synchronously by native menu-equivalent dispatch.
+#[inline]
+pub fn set_focus_claims_menu_keys(claims: bool) {
+    FOCUS_CLAIMS_MENU_KEYS.store(claims, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns whether the focused window's focused element opted into [`crate::El::claims_menu_keys`].
+#[inline]
+pub fn focus_claims_menu_keys() -> bool {
+    FOCUS_CLAIMS_MENU_KEYS.load(std::sync::atomic::Ordering::Relaxed)
+}

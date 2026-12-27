@@ -18,7 +18,7 @@ use super::*;
         press_focus,
         autofocus,
         landmark_entry,
-        tab_always,
+        tab_always, claims_menu_keys,
         order,
         group,
         group_opt_out,
@@ -68,7 +68,7 @@ use super::*;
         && a.press_focus == *press_focus
         && a.autofocus == *autofocus
         && a.landmark_entry == *landmark_entry
-        && a.tab_always == *tab_always
+        && a.tab_always == *tab_always && a.claims_menu_keys == *claims_menu_keys
         && a.order == *order
         && a.group == *group
         && a.group_opt_out == *group_opt_out

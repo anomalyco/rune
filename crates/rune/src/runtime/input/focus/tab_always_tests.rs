@@ -439,3 +439,80 @@ fn tab_always_avoids_on_key_click_capture_and_preserves_el_and_tx_sizes() {
     assert_eq!(focused_key(&rt), None, "tab_always must not trigger on_key's ancestor click-focus capture");
     assert_eq!(rt.state.child_clicks, 2);
 }
+
+#[test]
+fn claims_menu_keys_and_defer_to_menu_negotiate_with_menu_shortcuts() {
+    assert!(el().claims_menu_keys(false).cold.focus.is_empty());
+
+    #[derive(Clone, Copy)]
+    enum Mode { Claim, Pass, Defer }
+    struct S {
+        claims: bool,
+        mode: Mode,
+        log: Vec<&'static str>,
+    }
+    fn view(s: &S, _: &mut crate::Cx<S>) -> crate::El {
+        col()
+            .size(300.0, 200.0)
+            .on_menu_shortcut(|s: &mut S, _, _| {
+                s.log.push("menu");
+                true
+            })
+            .on_key(|s: &mut S, _, _| {
+                s.log.push("outer");
+                true
+            })
+            .child(
+                el().key("term")
+                    .size(200.0, 100.0)
+                    .focusable(true)
+                    .claims_menu_keys(s.claims)
+                    .on_key(|s: &mut S, _, tx| {
+                        s.log.push("term");
+                        match s.mode {
+                            Mode::Claim => true,
+                            Mode::Pass => false,
+                            Mode::Defer => {
+                                tx.defer_to_menu();
+                                false
+                            }
+                        }
+                    }),
+            )
+    }
+
+    let mut rt = crate::Runtime::new(
+        S { claims: false, mode: Mode::Claim, log: Vec::new() },
+        view,
+        (300.0, 200.0),
+        crate::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("term"));
+    rt.frame(0.0);
+
+    let send = |rt: &mut crate::Runtime<S>| {
+        rt.state.log.clear();
+        rt.key(crate::KeyEvent { key: crate::Key::Command('k'), mods: crate::Mods::default() });
+        rt.frame(0.0);
+        rt.state.log.clone()
+    };
+
+    // Default (false): eager menu shortcut wins before focused view.
+    assert_eq!(send(&mut rt), vec!["menu"]);
+
+    // claims_menu_keys(true) + Claim: focused view consumes before menu.
+    rt.update(|s, _| { s.claims = true; s.mode = Mode::Claim; });
+    rt.frame(0.0);
+    assert_eq!(send(&mut rt), vec!["term"]);
+
+    // claims_menu_keys(true) + Pass: bubbles to outer on_key normally.
+    rt.update(|s, _| s.mode = Mode::Pass);
+    rt.frame(0.0);
+    assert_eq!(send(&mut rt), vec!["term", "outer"]);
+
+    // claims_menu_keys(true) + Defer: skips outer on_key and goes straight to menu.
+    rt.update(|s, _| s.mode = Mode::Defer);
+    rt.frame(0.0);
+    assert_eq!(send(&mut rt), vec!["term", "menu"]);
+}

@@ -1,0 +1,1 @@
+- Added `El::claims_menu_keys(bool)` (default `false`) and `Tx::defer_to_menu()` so focused terminal and editor views receive menu shortcuts ahead of in-window and native menu accelerators (Windows, Linux, and macOS `MenuItem` equivalents) and can release specific chords straight to the menu bar (#12002).

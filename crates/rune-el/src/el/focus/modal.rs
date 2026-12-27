@@ -219,6 +219,25 @@ impl El {
         if let Some(m) = self.modal_mut() { m.primary_repost = repost; }
         self
     }
+    /// Lets this element (when focused, or when a descendant inside the same active modal is
+    /// focused) receive menu shortcuts before OS and in-window menu accelerators run (`false` by
+    /// default).
+    ///
+    /// Useful for terminal emulators and modal editors that bind chords such as `Ctrl+W`,
+    /// `Ctrl+N`, or `Cmd+K` without inhibiting shortcuts across the whole window. Returning `true`
+    /// from [`El::on_physical_input`] or [`El::on_key`] claims the key; returning `false` lets
+    /// normal routing continue and falls back to the menu (with
+    /// [`Tx::key_fallback`](crate::Tx::key_fallback) reporting `Some(KeyFallback::Menu)` for
+    /// native menu accelerators). Call [`Tx::defer_to_menu`](crate::Tx::defer_to_menu) and return
+    /// `false` to release an unclaimed key straight to the menu ahead of outer `El::on_key` and
+    /// `App::on_key` handlers.
+    #[inline]
+    pub fn claims_menu_keys(mut self, enabled: bool) -> Self {
+        if self.cold.focus.claims_menu_keys != enabled {
+            self.cold_mut().focus.claims_menu_keys = enabled;
+        }
+        self
+    }
     /// Override whether a secondary press (right-click) outside this dismissible modal reposts
     /// to what lies beneath once the modal closes.
     ///

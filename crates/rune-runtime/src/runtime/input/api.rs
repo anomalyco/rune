@@ -361,6 +361,7 @@ impl<S: 'static> Runtime<S> {
         core pub fn focused_preedit(&self) -> Option<(&str, Option<(usize, usize)>)>;
         core pub fn has_secure_focus(&self) -> bool;
         core pub fn has_focus(&self) -> bool;
+        core #[doc(hidden)] pub fn focus_claims_menu_keys(&self) -> bool;
         core_mut pub fn set_modifier_keys(&mut self, enabled: bool);
         core pub fn modifier_keys(&self) -> bool;
         core_mut #[doc(hidden)] pub fn seed_held_modifiers(&mut self, keys: &[(crate::PhysicalKeyCode, Option<crate::Modifier>)]);

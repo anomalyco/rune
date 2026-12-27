@@ -175,7 +175,7 @@ impl TxCold {
             link_rect, shortcut_activation_token,
             // Read-only context snapshots populated by dispatch / transaction construction.
             app_drag_pointer: _, virtual_selection: _, keymap_snapshot: _,
-            retained_only, copy_writes,
+            retained_only, defer_to_menu, copy_writes,
         } = local;
         drop_op_set.is_none()
             && drop_desc_set.is_none()
@@ -188,6 +188,7 @@ impl TxCold {
             && link_rect.is_none()
             && shortcut_activation_token.is_none()
             && !*retained_only
+            && !*defer_to_menu
             && *copy_writes == 0
     }
 }

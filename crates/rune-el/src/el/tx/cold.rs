@@ -452,6 +452,9 @@ tx_cold_fields! {
             keymap_snapshot: Option<Rc<super::KeymapSnapshot>>,
             /// `Tx::retained_only`: this handler only mutated state read by queued retained regions.
             retained_only: bool,
+            /// `Tx::defer_to_menu`: release an unclaimed key straight to the menu bar, skipping
+            /// outer `El::on_key` and `App::on_key` handlers.
+            defer_to_menu: bool,
             /// Number of clipboard writes queued on this `Tx` via `Tx::set_copy`.
             copy_writes: u32,
         }

@@ -413,7 +413,7 @@ impl RuntimeCore {
             fold_local(&mut local, true, &chord_tx);
         }
         merge(tx, chord_tx);
-        let consumed = self.offer_physical(app, &event, pending_fallback, tx, &mut live, &mut local, &mut retained);
+        let (consumed, defer_to_menu) = self.offer_physical(app, &event, pending_fallback, tx, &mut live, &mut local, &mut retained);
         let observed = matches!(event, PhysicalInput::FocusLost) && self.observe_focus_lost(app, tx, &mut live, &mut local, &mut retained);
         let modifier = self.modifier_dispatch(app, &event, logical_modifier, consumed, tx, &mut live, &mut local, &mut retained);
         let (access_consumed, access_cues) = self.handle_physical_access_keys(app, &event, logical_modifier, consumed || modifier, tx, &mut live, &mut local, &mut retained);
@@ -464,7 +464,11 @@ impl RuntimeCore {
                         key_fallback: pending_fallback,
                         ..self.transaction(app)
                     };
-                    let outcome = self.route_key_with_commands(app, &key, repeat, &commands, &mut one);
+                    let outcome = if defer_to_menu {
+                        self.finish_deferred_menu_key(app, &key, repeat, &mut one)
+                    } else {
+                        self.route_key_with_commands(app, &key, repeat, &commands, &mut one)
+                    };
                     let took = outcome.consumed();
                     let unhandled = unhandled.filter(|u| !took && u.fires_on(repeat));
                     let fell = unhandled.is_some();
@@ -536,9 +540,9 @@ impl RuntimeCore {
     }
     /// The focused element's `on_physical_input` handler; true if it consumed `event`.
     #[allow(clippy::too_many_arguments)]
-    fn offer_physical(&mut self, app: &mut dyn AppDriver, event: &PhysicalInput, key_fallback: Option<crate::KeyFallback>, tx: &mut Tx, live: &mut Option<bool>, local: &mut Option<bool>, retained: &mut Option<bool>) -> bool {
-        let Some(i) = self.kbd.focus.path().and_then(|p| self.node_index(p)) else { return false };
-        let Some(handler) = self.tree.node(i).focus.physical.clone() else { return false };
+    fn offer_physical(&mut self, app: &mut dyn AppDriver, event: &PhysicalInput, key_fallback: Option<crate::KeyFallback>, tx: &mut Tx, live: &mut Option<bool>, local: &mut Option<bool>, retained: &mut Option<bool>) -> (bool, bool) {
+        let Some(i) = self.kbd.focus.path().and_then(|p| self.node_index(p)) else { return (false, false) };
+        let Some(handler) = self.tree.node(i).focus.physical.clone() else { return (false, false) };
         let node_local = self.is_node_local_only(i);
         let mut one = Tx {
             key_repeat: matches!(event, PhysicalInput::Key { repeat: true, .. }),
@@ -546,13 +550,14 @@ impl RuntimeCore {
             ..self.transaction(app)
         };
         let consumed = Tx::took(handler(app.states(), event, &mut one), &mut one);
+        let deferred = one.take_cold(|c| &mut c.defer_to_menu) && !consumed;
         if consumed && node_local { one.local_only = true; }
         fold_live(live, consumed, &one);
         fold_local(local, consumed, &one);
         fold_retained(retained, consumed, &one);
         if consumed && one.live_only { one.strip_live_only_motion(); }
         merge(tx, one);
-        consumed
+        (consumed, deferred)
     }
     /// The focused element's `on_focus_lost`; true if it ran. It never takes the event.
     fn observe_focus_lost(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, live: &mut Option<bool>, local: &mut Option<bool>, retained: &mut Option<bool>) -> bool {
@@ -582,7 +587,7 @@ impl RuntimeCore {
         let (consumed, observed) = if self.panic_recovery_enabled() {
             let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let consumed = self.offer_physical(app, &PhysicalInput::FocusLost, None, &mut tx, &mut live, &mut local, &mut retained);
+                let (consumed, _) = self.offer_physical(app, &PhysicalInput::FocusLost, None, &mut tx, &mut live, &mut local, &mut retained);
                 let observed = self.observe_focus_lost(app, &mut tx, &mut live, &mut local, &mut retained);
                 (consumed, observed)
             })) {
@@ -595,7 +600,7 @@ impl RuntimeCore {
             }
         } else {
             (
-                self.offer_physical(app, &PhysicalInput::FocusLost, None, &mut tx, &mut live, &mut local, &mut retained),
+                self.offer_physical(app, &PhysicalInput::FocusLost, None, &mut tx, &mut live, &mut local, &mut retained).0,
                 self.observe_focus_lost(app, &mut tx, &mut live, &mut local, &mut retained),
             )
         };
