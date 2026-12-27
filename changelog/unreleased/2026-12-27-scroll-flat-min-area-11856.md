@@ -1,0 +1,1 @@
+- **Faster scroll-blit matching on dense thin rectangles.** The GPU scroll matcher now skips indexing and probing `FlatResized` candidates whose inscribed opaque interior is below the 1,024 px minimum shared area, avoiding wasted probes on narrow waveform-style columns while keeping exact and translated matching unchanged (#11856).
