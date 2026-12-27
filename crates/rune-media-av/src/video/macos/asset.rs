@@ -9,6 +9,7 @@ use super::{Decoded, Native};
 use crate::native_surface::{ByteFrame, ColorInfo, Format, Orient};
 #[cfg(feature = "ogg-audio")]
 use crate::video::foreign;
+use crate::video::source::looks_like_hls_url;
 use crate::video::thumbnails::{DecodedFrame, ThumbnailPrecision};
 use crate::video::{DEFAULT_FRAME, Kind, MediaSource, Meta, VirtualFrameRequest, VirtualPicture};
 #[cfg(target_os = "macos")]
@@ -193,10 +194,22 @@ pub(super) fn asset(source: &MediaSource, headers: &[(String, String)]) -> Resul
     Ok(StreamAsset::plain(unsafe { AVURLAsset::with_url_options(&url, Some(&options)) }))
 }
 
+/// Whether `source` is an HLS playlist URL whose tracks AVFoundation populates only once an
+/// `AVPlayerItem` loads it.
+pub(super) fn is_hls_source(source: &MediaSource) -> bool {
+    matches!(source, MediaSource::Url(url) if looks_like_hls_url(url))
+}
+
 /// Opens a clip and reads its facts, blocking. Audio AVFoundation can't read plays from a WAV
 /// decoded from it: up front for a foreign extension, or when its own asset has no audio track
 /// and its bytes are Ogg or WebM.
 pub(super) fn open(source: &MediaSource, headers: &[(String, String)], kind: Kind, decoded: &Decoded) -> Result<(StreamAsset, Meta), String> {
+    // AVFoundation lists an HLS playlist's tracks only after an AVPlayerItem loads it, so skip the
+    // eager track check and let the ready player item report duration, size, or the load error.
+    if is_hls_source(source) {
+        let meta = Meta { duration: f64::NAN, size: None, frame: None, sound: kind == Kind::Audio };
+        return Ok((asset(source, headers)?, meta));
+    }
     let opened = |asset: StreamAsset| meta(&asset, kind).map(|meta| (asset, meta));
     #[cfg(feature = "ogg-audio")]
     {

@@ -252,3 +252,26 @@ fn late_poster_answers_in_any_order_match_the_fenced_flags() {
         6,
     );
 }
+
+#[test]
+fn placeholder_playlist_open_reads_facts_once_item_is_ready() {
+    for kind in [Kind::Audio, Kind::Video] {
+        let mut c = Control { kind, ..Control::default() };
+        let placeholder = Meta { duration: f64::NAN, size: None, frame: None, sound: kind == Kind::Audio };
+        c.open(Ok(placeholder));
+        assert!(c.opened());
+        assert_eq!(c.duration, None);
+        assert_eq!(c.size, None);
+
+        let now = rune_core::time::now();
+        step(&mut c, Event::Play);
+        step(&mut c, Event::PlayerMade { created: now });
+        let effects = step(&mut c, Event::Item { item: Item::Ready, now });
+        assert!(effects.into_iter().any(|e| e == Effect::ReadFacts), "{kind:?} must read facts on ready");
+
+        let size = (kind == Kind::Video).then_some((1280, 720));
+        c.open(Ok(Meta { duration: 12.0, size, frame: None, sound: true }));
+        assert_eq!(c.duration, Some(12.0));
+        assert_eq!(c.size, size);
+    }
+}

@@ -484,7 +484,8 @@ fn item_reports(c: &mut Control, item: Item, now: Instant) -> Effects<Effect> {
             cursor: FrameCursor::OffBoundary,
         };
         let mut effects = Effects::one(Effect::Orient);
-        if !c.opened() {
+        // A playlist opens before its tracks are known; the ready item supplies duration and size.
+        if !c.opened() || c.duration.is_none() || (c.kind == Kind::Video && c.size.is_none()) {
             effects.push(Effect::ReadFacts);
         }
         return effects;

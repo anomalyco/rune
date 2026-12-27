@@ -158,7 +158,8 @@ impl Port for Av<'_> {
             pip.update_bounds(size);
         }
         let frame = (self.shared.kind == Kind::Video).then(|| asset::frame_duration(&asset)).flatten();
-        Meta { duration, size, frame, sound: asset::has_sound(&asset) }
+        let sound = self.shared.kind == Kind::Audio || asset::has_sound(&asset);
+        Meta { duration, size, frame, sound }
     }
 
     fn alive(&self) -> bool {
