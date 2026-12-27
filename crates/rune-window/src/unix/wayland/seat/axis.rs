@@ -72,8 +72,10 @@ pub(crate) fn translate_axis_frame(
     framed: bool,
     stored_phase: &mut TouchPhase,
 ) -> Option<(MouseScrollDelta, TouchPhase, MouseScrollSource)> {
-    // Chromium 152 (`wayland_pointer.cc`): finger and continuous sources apply a 12.0 gain.
-    const FINGER_POINTS_PER_AXIS_UNIT: f64 = 120.0 / 10.0;
+    // Match GTK4 (`MAGIC_SCROLL_FACTOR`) and Chromium's `WaylandUnscaledTouchpadScrolling` (2.5)
+    // instead of the legacy 120/10 (12.0) wheel-tick multiplier, which made two-finger touchpad
+    // scrolling far too fast and pegged coast velocity on modest flicks.
+    const FINGER_POINTS_PER_AXIS_UNIT: f64 = 2.5;
 
     let clean = |v: f32| if v == 0.0 { 0.0 } else { v };
     let (h, v) = (frame.horizontal, frame.vertical);

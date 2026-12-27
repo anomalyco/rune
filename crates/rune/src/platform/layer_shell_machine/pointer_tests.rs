@@ -101,7 +101,7 @@ fn pointer_touchpad_axis_frames_apply_finger_gain_and_track_phases() {
     let mut state = State::default();
     let plain = Mods::default();
 
-    // First finger frame begins a phased gesture with 120/10 gain and diagonal accumulation.
+    // First finger frame begins a phased gesture with 2.5x finger gain and diagonal accumulation.
     step(&mut state, Event::AxisSource(AxisSource::Finger));
     step(&mut state, Event::Axis { axis: Axis::Vertical, value: 2.5 });
     step(&mut state, Event::Axis { axis: Axis::Horizontal, value: -1.0 });
@@ -280,7 +280,7 @@ fn layer_shell_apply_wheel_line_scales_detents_and_keeps_touchpad_points() {
     assert!(!rt.frame(1.0 / 60.0));
     assert_eq!(offset(&rt), (75.0, 60.0));
 
-    // 4. Touchpad finger delta keeps exact FINGER_POINTS_PER_AXIS_UNIT (12.0 * 2.5 = 30.0 pt).
+    // 4. Touchpad finger delta keeps exact FINGER_POINTS_PER_AXIS_UNIT (2.5 * 2.5 = 6.25 pt).
     step(&mut ptr, Event::AxisSource(AxisSource::Finger));
     step(&mut ptr, Event::Axis { axis: Axis::Vertical, value: 2.5 });
     for Effect::Wheel(wheel) in step(&mut ptr, Event::Frame { mods: plain, framed: true }) {

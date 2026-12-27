@@ -159,10 +159,10 @@ fn axis_frame_saturates_drops_non_finite_and_sanitizes_scale_factor() {
         vertical: AxisFrame { absolute: 1.0, ..AxisFrame::default() },
         source: Some(AxisSource::Continuous),
     };
-    assert_eq!(
-        translate_axis_frame(cont, 1.0, true, &mut cont_phase).unwrap().2,
-        MouseScrollSource::Touchpad,
-    );
+    let (cont_delta, _, cont_src) =
+        translate_axis_frame(cont, 1.0, true, &mut cont_phase).unwrap();
+    assert_eq!(cont_delta, MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -2.5)));
+    assert_eq!(cont_src, MouseScrollSource::Touchpad);
 
     let mut finger_v120_phase = TouchPhase::Ended;
     let finger_v120 = PendingAxisFrame {
