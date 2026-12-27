@@ -108,11 +108,7 @@ fn scroll_back_survives_catch_up_whole_draw_and_35_non_blit_frames_then_releases
         Retained, RetainedDamagePolicy, RetainedEffect, RetainedEvent, RetainedSpec, RetainedState,
     };
 
-    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())).ok();
-    let Some((device, queue)) = adapter.and_then(|a| {
-        rune_core::task::block_on(a.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
-    }) else {
+    let Some((device, queue)) = crate::test_gpu::real_device_and_queue() else {
         return;
     };
 
@@ -286,18 +282,10 @@ fn pack_render_pass_offset_packs_signed_src_minus_dst_and_rejects_overflow() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn scroll_back_render_pass_matches_fail_closed_and_retires_2_to_1_on_copy_dst_false() {
-    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) =
-        rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
-    else {
+    let Some((device, queue)) = crate::test_gpu::real_device_and_queue() else {
         return;
     };
     let has_base_vertex = true;
-    let Ok((device, queue)) =
-        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
-    else {
-        return;
-    };
 
     let size = (64u32, 64u32);
     let tex_fmt = rune_gpu::TextureFormat::Rgba8UnormSrgb;
@@ -444,18 +432,10 @@ fn scroll_back_render_pass_matches_fail_closed_and_retires_2_to_1_on_copy_dst_fa
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn scroll_blit_copy_dst_false_to_true_transition_reallocates_and_runs_copy_path() {
-    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) =
-        rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
-    else {
+    let Some((device, queue)) = crate::test_gpu::real_device_and_queue() else {
         return;
     };
     let has_base_vertex = true;
-    let Ok((device, queue)) =
-        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
-    else {
-        return;
-    };
 
     let size = (64u32, 64u32);
     let format = rune_gpu::TextureFormat::Rgba8Unorm;
@@ -580,11 +560,7 @@ fn scroll_blit_copy_dst_false_to_true_transition_reallocates_and_runs_copy_path(
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn unarmed_spatial_update_and_prepare_chunks_preserve_scroll_back() {
-    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())).ok();
-    let Some((device, queue)) = adapter.and_then(|a| {
-        rune_core::task::block_on(a.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
-    }) else { return };
+    let Some((device, queue)) = crate::test_gpu::real_device_and_queue() else { return };
     let (size, format, clear) = ((64u32, 64u32), rune_gpu::TextureFormat::Rgba8Unorm, [0.1, 0.1, 0.12, 1.0]);
     let mut renderer = crate::Renderer::new(&device, format);
     let mut atlas = rune_text::Atlas::new();

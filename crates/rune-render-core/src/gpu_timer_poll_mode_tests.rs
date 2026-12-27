@@ -3,37 +3,7 @@ use super::*;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn test_timestamp_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
-    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-    if let Ok(adapter) =
-        rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
-        && adapter.features().contains(rune_gpu::Features::TIMESTAMP_QUERY)
-        && let Ok(pair) = rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor {
-            required_features: rune_gpu::Features::TIMESTAMP_QUERY,
-            ..Default::default()
-        }))
-    {
-        return Some(pair);
-    }
-    #[cfg(feature = "test-gpu-noop")]
-    {
-        let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = rune_gpu::Backends::NOOP;
-        descriptor.backend_options.noop.enable = true;
-        let instance = rune_gpu::Instance::new(descriptor);
-        let adapter = rune_core::task::block_on(
-            instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
-        )
-        .ok()?;
-        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor {
-            required_features: rune_gpu::Features::TIMESTAMP_QUERY,
-            ..Default::default()
-        }))
-        .ok()
-    }
-    #[cfg(not(feature = "test-gpu-noop"))]
-    {
-        None
-    }
+    crate::test_gpu::device_with_features(rune_gpu::Features::TIMESTAMP_QUERY, false)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -239,38 +209,7 @@ fn has_idle_slot_tracks_ring_occupancy_through_saturation() {
 fn test_device_with_features(
     required_features: rune_gpu::Features,
 ) -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
-    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-    if let Ok(adapter) =
-        rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
-        && adapter.features().contains(required_features)
-        && let Ok(pair) = rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor {
-            required_features,
-            ..Default::default()
-        }))
-    {
-        return Some(pair);
-    }
-    #[cfg(feature = "test-gpu-noop")]
-    {
-        let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = rune_gpu::Backends::NOOP;
-        descriptor.backend_options.noop.enable = true;
-        descriptor.backend_options.noop.features = Some(required_features);
-        let instance = rune_gpu::Instance::new(descriptor);
-        let adapter = rune_core::task::block_on(
-            instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
-        )
-        .ok()?;
-        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor {
-            required_features,
-            ..Default::default()
-        }))
-        .ok()
-    }
-    #[cfg(not(feature = "test-gpu-noop"))]
-    {
-        None
-    }
+    crate::test_gpu::device_with_features(required_features, true)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -219,31 +219,7 @@ fn tbdr_gate_rejects_short_streaks_and_large_areas_on_3x_iphone_and_admits_susta
 
 #[cfg(not(target_arch = "wasm32"))]
 fn test_device() -> Option<rune_gpu::Device> {
-    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-    if let Ok(adapter) =
-        rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
-        && let Ok((device, _queue)) =
-            rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
-    {
-        return Some(device);
-    }
-    #[cfg(feature = "test-gpu-noop")]
-    {
-        let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = rune_gpu::Backends::NOOP;
-        descriptor.backend_options.noop.enable = true;
-        let instance = rune_gpu::Instance::new(descriptor);
-        let adapter =
-            rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
-                .ok()?;
-        let (device, _queue) =
-            rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).ok()?;
-        Some(device)
-    }
-    #[cfg(not(feature = "test-gpu-noop"))]
-    {
-        None
-    }
+    crate::test_gpu::default_device()
 }
 
 #[cfg(not(target_arch = "wasm32"))]

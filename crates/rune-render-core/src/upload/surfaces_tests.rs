@@ -526,33 +526,7 @@ fn edr_headroom_for_target_clamps_sdr_and_srgb_blend_destinations() {
 }
 
 fn scaled_test_device() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
-    let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
-    #[cfg(target_os = "windows")]
-    {
-        desc.backends = rune_gpu::Backends::DX12;
-    }
-    desc.flags &= !rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
-    let instance = rune_gpu::Instance::new(desc);
-    let pick = match rune_gpu::pick::pick(&instance, None, false) {
-        Ok(pick) => pick,
-        Err(err) => {
-            rune_gpu::skip_test_without_gpu(&err);
-            return None;
-        }
-    };
-    let limits = rune_gpu::Limits::downlevel_defaults()
-        .using_resolution(pick.adapter.limits())
-        .using_alignment(pick.adapter.limits());
-    Some(
-        rune_core::task::block_on(pick.adapter.request_device(&rune_gpu::DeviceDescriptor {
-            label: Some("rune-render-surfaces-scaled-test"),
-            required_features: rune_gpu::backend::free_features(&pick.adapter),
-            required_limits: limits,
-            memory_hints: rune_gpu::MemoryHints::MemoryUsage,
-            ..Default::default()
-        }))
-        .expect("request_device failed for selected adapter"),
-    )
+    crate::test_gpu::picked_device_and_queue()
 }
 
 fn make_scaled_paint(mock: &MockSurface, srgb_blend: bool) -> crate::ScaledPaint {

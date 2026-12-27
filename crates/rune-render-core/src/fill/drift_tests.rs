@@ -79,15 +79,7 @@ fn zero_masks_and_unavailable_are_distinguishable_from_exact_agreement() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn real_test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
-    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = rune_core::task::block_on(
-        instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
-    )
-    .ok()?;
-    if adapter.get_info().backend == rune_gpu::Backend::Noop {
-        return None;
-    }
-    rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
+    crate::test_gpu::real_device_and_queue()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
