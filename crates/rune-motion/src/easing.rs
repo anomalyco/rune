@@ -83,14 +83,16 @@ impl Easing {
         }
     }
 
-    /// When this timing function is [`Easing::Piecewise`] and progress `x` in `[0, 1)` sits
-    /// inside a constant-value span (including clamped leading/trailing spans or consecutive flat
-    /// stops with equal `y`), returns the phase `end` in `(x, 1.0]` where that span ends.
+    /// When this timing function is [`Easing::Piecewise`] or [`Easing::Steps`] and progress `x`
+    /// in `[0, 1)` sits inside a constant-value span (including clamped leading/trailing spans,
+    /// consecutive flat stops with equal `y`, or a discrete step), returns the phase `end` in
+    /// `(x, 1.0]` where that span ends.
     ///
-    /// Returns `None` for non-piecewise easings, non-finite or out-of-range `x`, empty or
-    /// malformed stop tables (non-finite or unsorted `x`), and non-flat segments.
+    /// Returns `None` for other easings, non-finite or out-of-range `x`, empty or malformed stop
+    /// tables (non-finite or unsorted `x`), and non-flat segments.
     pub fn flat_segment_end(&self, x: f64) -> Option<f64> {
         match self {
+            Easing::Steps(n, _) => steps_flat_end(x, *n),
             Easing::Piecewise(stops) => piecewise_flat_end(x, stops),
             _ => None,
         }
@@ -328,6 +330,31 @@ fn piecewise(x: f32, stops: &[[f32; 2]]) -> (f32, f32) {
     }
 }
 
+fn steps_flat_end(x: f64, n: u16) -> Option<f64> {
+    if !x.is_finite() || !(0.0..1.0).contains(&x) {
+        return None;
+    }
+    let n = n.max(1);
+    let nf = f64::from(n);
+    let n32 = f32::from(n);
+    let xf = x as f32;
+    if xf >= 1.0 {
+        return Some(1.0);
+    }
+    // Match `steps(x as f32, n, _)` so rounding `x` down to `f32` at a `k / n` boundary never
+    // sleeps through a full step while still displaying the previous step's value.
+    let step = f64::from((xf.max(0.0) * n32).floor());
+    let next = step + 1.0;
+    if next >= nf {
+        return Some(1.0);
+    }
+    let mut end = (next / nf).min(1.0);
+    if ((end as f32) * n32).floor() < next as f32 {
+        end = f64::from((end as f32).next_up()).min(1.0);
+    }
+    (end > x).then_some(end)
+}
+
 fn piecewise_flat_end(x: f64, stops: &[[f32; 2]]) -> Option<f64> {
     if !x.is_finite() || !(0.0..1.0).contains(&x) || stops.is_empty() {
         return None;
@@ -538,5 +565,30 @@ mod tests {
         assert_eq!(Easing::Piecewise(&[[0.0, f32::NAN], [1.0, 0.0]]).flat_segment_end(0.1), None);
         assert_eq!(Easing::LINEAR.flat_segment_end(0.0), None);
         assert_eq!(Easing::EASE_IN_OUT.flat_segment_end(0.0), None);
+    }
+
+    #[test]
+    fn steps_flat_segment_end_cases() {
+        for pos in [StepPosition::Start, StepPosition::End, StepPosition::None, StepPosition::Both] {
+            let e = Easing::Steps(8, pos);
+            assert_eq!(e.flat_segment_end(0.0), Some(0.125));
+            assert_eq!(e.flat_segment_end(0.05), Some(0.125));
+            assert_eq!(e.flat_segment_end(0.125), Some(0.25));
+            assert_eq!(e.flat_segment_end(0.9), Some(1.0));
+            assert_eq!(e.flat_segment_end(1.0), None);
+            assert_eq!(e.flat_segment_end(-0.1), None);
+            assert_eq!(e.flat_segment_end(f64::NAN), None);
+            assert_eq!(Easing::Steps(0, pos).flat_segment_end(0.25), Some(1.0));
+            assert_eq!(Easing::Steps(1, pos).flat_segment_end(0.25), Some(1.0));
+        }
+        // 13 / 22 rounds down in f32 so (f32(13/22) * 22.0).floor() == 12; the wake boundary
+        // must land on an f32 that already evaluates to step 13.
+        let e22 = Easing::Steps(22, StepPosition::End);
+        let end = e22.flat_segment_end(12.0 / 22.0).unwrap();
+        assert!(end > 12.0 / 22.0);
+        assert_eq!(e22.eval(end as f32), 13.0 / 22.0);
+        let at_edge = e22.flat_segment_end(13.0 / 22.0).unwrap();
+        assert!(at_edge > 13.0 / 22.0 && at_edge < 14.0 / 22.0);
+        assert_eq!(e22.eval(at_edge as f32), 13.0 / 22.0);
     }
 }

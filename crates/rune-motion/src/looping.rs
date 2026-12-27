@@ -551,7 +551,7 @@ impl LoopTrack {
         }
     }
     /// Remaining track-clock seconds while an active `SlideEased` or `SlidePaced` track sits
-    /// inside a flat [`Easing::Piecewise`] dwell segment (extending across `1.0 -> 0.0` when
+    /// inside a flat [`Easing::Piecewise`] or [`Easing::Steps`] dwell segment (extending across `1.0 -> 0.0` when
     /// another period follows at the same eased value). Returns `None` while delayed, finished,
     /// cooling its amplitude envelope, moving, or within floating-point epsilon of the segment's
     /// end so callers never arm a zero-duration busy wake.
@@ -560,7 +560,7 @@ impl LoopTrack {
             LoopKind::SlideEased { easing, .. } | LoopKind::SlidePaced { easing, .. } => easing,
             _ => return None,
         };
-        if !matches!(easing, Easing::Piecewise(_)) {
+        if !matches!(easing, Easing::Piecewise(_) | Easing::Steps(_, _)) {
             return None;
         }
         if !now.is_finite() || !self.active(now) || !self.amplitude.is_settled(now) {
