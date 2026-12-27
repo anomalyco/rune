@@ -1,0 +1,1 @@
+- Linux (Wayland): add `PopupHost::bind_overlay` so `zwlr_layer_surface_v1` overlays can open native `xdg_popup` menus via `zwlr_layer_surface_v1.get_popup`, with pointer, touch, and keyboard grab serials and automatic topmost-first teardown when the layer surface drops (#12027).

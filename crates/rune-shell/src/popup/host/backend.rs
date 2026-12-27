@@ -221,6 +221,8 @@ const _: () = assert!(std::mem::size_of::<BackendEvent>() <= 56);
     /// the caller has not yet attached custom `El` content.
     fn needs_runtime(&self) -> bool;
     fn attach_parent(&mut self, parent: &WindowHandle);
+    /// Binds an overlay (such as a Wayland `zwlr_layer_surface_v1`) as the popup parent.
+    fn attach_overlay(&mut self, _overlay: std::sync::Arc<rune_host::overlay::SharedCore>) {}
     /// Immediately releases any held parent-window serial listener guard (for example on parent
     /// close) instead of retaining it until rebind or host drop.
     fn release_serial_guard(&mut self);

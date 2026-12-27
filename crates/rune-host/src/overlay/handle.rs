@@ -38,6 +38,9 @@ use super::*;
     /// `OverlayHandle::set_pointer_edge`), readable immediately before the event loop applies it.
     #[doc(hidden)] pub pointer_edge: AtomicU8,
     /// `OverlayHandle::close` was called; further calls on this handle neither queue nor wake.
+    /// Live Wayland `zwlr_layer_surface_v1` popup-parent snapshot for `PopupHost::bind_overlay`.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub wayland_layer_popup: crate::platform::layer_shell::role::LayerPopupSlot,
     #[doc(hidden)] pub closed: AtomicBool,
 }
 

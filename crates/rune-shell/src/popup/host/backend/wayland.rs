@@ -13,6 +13,7 @@ use crate::runtime::RuntimeCore;
     display_ptr: Option<usize>,
     serial_surface: Option<(usize, u32)>,
     serial_guard: Option<crate::platform::wayland::serial::wire::SerialGuard>,
+    overlay: Option<std::sync::Arc<rune_host::overlay::SharedCore>>,
     custom_waker: Option<Rc<dyn Fn()>>,
 }
 
@@ -23,8 +24,27 @@ impl WaylandBackend {
             display_ptr: None,
             serial_surface: None,
             serial_guard: None,
+            overlay: None,
             custom_waker: None,
         }
+    }
+
+    fn overlay_parent(&self) -> Option<rune_host::platform::layer_shell::role::LayerPopupParent> {
+        let core = self.overlay.as_ref()?;
+        if core.is_closed() {
+            return None;
+        }
+        *crate::sync::lock_unpoisoned(&core.wayland_layer_popup)
+    }
+
+    fn overlay_press_serial(&self) -> Option<(u32, u32, PopupInputKind)> {
+        let (seat, serial, kind) = self.overlay_parent()?.last_press?;
+        let kind = match kind {
+            0 => PopupInputKind::Pointer,
+            1 => PopupInputKind::Touch,
+            _ => PopupInputKind::Keyboard,
+        };
+        Some((seat, serial, kind))
     }
 
     fn key(&self, id: PopupId) -> crate::popup::wayland::wire::WirePopupKey {
@@ -38,9 +58,12 @@ impl WaylandBackend {
         if let Some(w) = &self.custom_waker {
             return Some(Rc::clone(w));
         }
-        let handle = parent?.clone();
-        let waker: Rc<dyn Fn()> = Rc::new(move || handle.wake_app());
-        Some(waker)
+        if let Some(handle) = parent {
+            let handle = handle.clone();
+            return Some(Rc::new(move || handle.wake_app()));
+        }
+        let core = std::sync::Arc::clone(self.overlay.as_ref()?);
+        Some(Rc::new(move || core.wake()))
     }
 
     fn ensure_serial_guard(&mut self, window: &winit::window::Window) {
@@ -61,6 +84,12 @@ impl WaylandBackend {
 
 impl PopupBackend for WaylandBackend {
     fn is_supported(&self, parent: Option<&WindowHandle>, scale_factor: f32) -> bool {
+        if parent.is_none()
+            && let Some(layer) = self.overlay_parent()
+        {
+            return crate::popup::wayland::wire::verify_display_thread(layer.display_ptr, true).is_ok()
+                && crate::popup::wayland::wire::is_surface_renderer_ready(layer.display_ptr, scale_factor);
+        }
         let Some(window) = parent.and_then(WindowHandle::native_window) else {
             return false;
         };
@@ -78,6 +107,7 @@ impl PopupBackend for WaylandBackend {
     fn attach_parent(&mut self, parent: &WindowHandle) {
         // Always release any prior window's serial guard on rebind; attach lazily only when a
         // grabbing popup is opened so idle windows never pay a blocking `wl_seat` roundtrip.
+        self.overlay = None;
         self.release_serial_guard();
         let next_display = parent
             .native_window()
@@ -92,6 +122,23 @@ impl PopupBackend for WaylandBackend {
         if let Some(ptr) = next_display {
             self.display_ptr = Some(ptr);
             let waker = self.effective_waker(Some(parent));
+            crate::popup::wayland::wire::set_host_waker(ptr, self.host_id, waker);
+        }
+    }
+
+    fn attach_overlay(&mut self, overlay: std::sync::Arc<rune_host::overlay::SharedCore>) {
+        self.release_serial_guard();
+        self.overlay = Some(overlay);
+        let next_display = self.overlay_parent().map(|p| p.display_ptr);
+        if let Some(old_ptr) = self.display_ptr
+            && Some(old_ptr) != next_display
+        {
+            crate::popup::wayland::wire::forget_host(old_ptr, self.host_id);
+            self.display_ptr = None;
+        }
+        if let Some(ptr) = next_display {
+            self.display_ptr = Some(ptr);
+            let waker = self.effective_waker(None);
             crate::popup::wayland::wire::set_host_waker(ptr, self.host_id, waker);
         }
     }
@@ -113,6 +160,9 @@ impl PopupBackend for WaylandBackend {
         &self,
         parent: Option<&WindowHandle>,
     ) -> Option<(u32, u32, PopupInputKind)> {
+        if parent.is_none() && self.overlay.is_some() {
+            return self.overlay_press_serial();
+        }
         if !crate::popup::wayland::wire::has_serial_listeners() {
             return None;
         }
@@ -124,6 +174,9 @@ impl PopupBackend for WaylandBackend {
         &mut self,
         parent: Option<&WindowHandle>,
     ) -> Option<(u32, u32, PopupInputKind)> {
+        if parent.is_none() && self.overlay.is_some() {
+            return self.overlay_press_serial();
+        }
         let window = parent?.native_window()?;
         if crate::popup::wayland::wire::check_wayland_window(&window).is_err() {
             return None;
@@ -137,6 +190,30 @@ impl PopupBackend for WaylandBackend {
         parent: Option<&WindowHandle>,
         req: BackendOpenRequest<'_>,
     ) -> Result<bool, PopupFallbackReason> {
+        if parent.is_none()
+            && self.overlay.is_some()
+        {
+            let layer = self.overlay_parent().ok_or(PopupFallbackReason::ParentNotAvailable)?;
+            let waker = self.effective_waker(None);
+            crate::popup::wayland::wire::set_host_waker(layer.display_ptr, self.host_id, waker);
+            let grab = req.grab.map(|(seat, serial)| crate::popup::wayland::wire::WireGrabRequest {
+                seat,
+                serial,
+                required: req.grab_required,
+            });
+            let opened = crate::popup::wayland::wire::open_for_layer_surface(
+                self.key(req.id),
+                layer,
+                req.parent_popup,
+                req.placement,
+                req.scale_factor,
+                grab,
+                req.passive,
+                req.shadow_insets,
+            )?;
+            self.display_ptr = Some(opened.display_ptr);
+            return Ok(opened.grab_attached);
+        }
         let handle = parent.ok_or(PopupFallbackReason::ParentNotAvailable)?;
         let window = handle
             .native_window()
@@ -220,7 +297,14 @@ impl PopupBackend for WaylandBackend {
         let ptr = self.display_ptr.ok_or(PopupFallbackReason::BackendError)?;
         let geom = parent
             .and_then(WindowHandle::native_window)
-            .and_then(|w| crate::popup::wayland::wire::parent_window_geometry(&w));
+            .and_then(|w| crate::popup::wayland::wire::parent_window_geometry(&w))
+            .or_else(|| {
+                let layer = self.overlay_parent()?;
+                Some(crate::popup::wayland::positioner::ParentGeometry::zero_origin(
+                    layer.logical_size.0,
+                    layer.logical_size.1,
+                ))
+            });
         crate::popup::wayland::wire::reposition(
             ptr,
             self.key(id),
@@ -383,6 +467,7 @@ impl PopupBackend for WaylandBackend {
             crate::popup::wayland::wire::forget_host(ptr, self.host_id);
         }
         self.release_serial_guard();
+        self.overlay = None;
         self.custom_waker = None;
     }
 }

@@ -13,6 +13,7 @@ use rune_wayland::protocol::wl_compositor::WlCompositor;
 use rune_wayland::{Connection, EventQueue, Proxy};
 use rune_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use rune_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
+use rune_wayland::wlr::layer_shell::v1::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use rune_wayland::xdg::shell::client::xdg_surface::XdgSurface;
 use rune_wayland::xdg::shell::client::xdg_wm_base::XdgWmBase;
 
@@ -210,12 +211,24 @@ impl DisplayPopups {
     }
 
     /// # Safety
-    /// If `req.parent_popup` is `None`, `req.parent_xdg_surface` (when `Some`) must be a valid,
-    /// live `xdg_surface*` belonging to `self.conn`.
+    /// `ptr` must be a live `zwlr_layer_surface_v1*` on `self.conn` owned by the same UI thread.
+    #[allow(unsafe_code)]
+    unsafe fn wrap_parent_layer_surface(&self, ptr: NonNull<c_void>) -> Option<ZwlrLayerSurfaceV1> {
+        // SAFETY: caller guarantees `ptr` is a live `zwlr_layer_surface_v1*` on this display for
+        // the duration of this synchronous call; dropping the Rust proxy does not send `.destroy()`.
+        let id = unsafe { ObjectId::from_ptr(ZwlrLayerSurfaceV1::interface(), ptr.as_ptr().cast()) }.ok()?;
+        ZwlrLayerSurfaceV1::from_id(&self.conn, id).ok()
+    }
+
+    /// # Safety
+    /// If `req.parent_popup` is `None`, `parent_layer_surface` (when `Some`) must be a live
+    /// `zwlr_layer_surface_v1*` and `req.parent_xdg_surface` (when `Some`) must be a live
+    /// `xdg_surface*`, each belonging to `self.conn`.
     #[allow(unsafe_code)]
     #[doc(hidden)] pub unsafe fn open_popup(
         &mut self,
         req: RawOpenParams<'_>,
+        parent_layer_surface: Option<NonNull<c_void>>,
         parent_surface_id: Option<u32>,
         surface_mode: SurfaceMode,
     ) -> (
@@ -225,7 +238,7 @@ impl DisplayPopups {
         // Drain pending seat removals / capability updates before choosing the grab seat.
         let mut wakers = self.drain_pending();
         // SAFETY: caller contract forwarded directly to `open_popup_inner`.
-        let res = unsafe { self.open_popup_inner(req, parent_surface_id, surface_mode) };
+        let res = unsafe { self.open_popup_inner(req, parent_layer_surface, parent_surface_id, surface_mode) };
         wakers.extend(self.state.take_wakers_to_fire());
         (res, wakers)
     }
@@ -236,14 +249,19 @@ impl DisplayPopups {
     unsafe fn open_popup_inner(
         &mut self,
         req: RawOpenParams<'_>,
+        parent_layer_surface: Option<NonNull<c_void>>,
         parent_surface_id: Option<u32>,
         surface_mode: SurfaceMode,
     ) -> Result<OpenWireResult, PopupFallbackReason> {
+        enum ParentRole {
+            Xdg(XdgSurface),
+            Layer(ZwlrLayerSurfaceV1),
+        }
         if self.is_dead() {
             return Err(PopupFallbackReason::BackendError);
         }
 
-        let (parent_xdg, effective_parent_geom, effective_root_surface_id) =
+        let (parent_role, effective_parent_geom, effective_root_surface_id) =
             if let Some(parent_id) = req.parent_popup {
                 let parent_key = WirePopupKey {
                     host_id: req.key.host_id,
@@ -260,10 +278,15 @@ impl DisplayPopups {
                     .get(&parent_key)
                     .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
                 (
-                    proxies.xdg_surface.clone(),
+                    ParentRole::Xdg(proxies.xdg_surface.clone()),
                     Some(ParentGeometry::zero_origin(pw, ph)),
                     inherited_root,
                 )
+            } else if let Some(layer_ptr) = parent_layer_surface {
+                // SAFETY: guaranteed by `open_popup` caller contract.
+                let layer = unsafe { self.wrap_parent_layer_surface(layer_ptr) }
+                    .ok_or(PopupFallbackReason::ParentNotAvailable)?;
+                (ParentRole::Layer(layer), req.parent_geometry, parent_surface_id)
             } else {
                 let ptr = req
                     .parent_xdg_surface
@@ -271,7 +294,7 @@ impl DisplayPopups {
                 // SAFETY: guaranteed by `open_popup` caller contract.
                 let xdg = unsafe { self.wrap_parent_xdg_surface(ptr) }
                     .ok_or(PopupFallbackReason::ParentNotAvailable)?;
-                (xdg, req.parent_geometry, parent_surface_id)
+                (ParentRole::Xdg(xdg), req.parent_geometry, parent_surface_id)
             };
 
         let version = self.wm_base.version();
@@ -355,7 +378,16 @@ impl DisplayPopups {
 
         let xdg_surface = self.wm_base.get_xdg_surface(&wl_surface, &qh, req.key);
         let positioner = build_positioner(&self.wm_base, &self.queue.handle(), &params);
-        let xdg_popup = xdg_surface.get_popup(Some(&parent_xdg), &positioner, &qh, req.key);
+        let xdg_popup = match &parent_role {
+            ParentRole::Xdg(parent_xdg) => {
+                xdg_surface.get_popup(Some(parent_xdg), &positioner, &qh, req.key)
+            }
+            ParentRole::Layer(parent_layer) => {
+                let popup = xdg_surface.get_popup(None, &positioner, &qh, req.key);
+                parent_layer.get_popup(&popup);
+                popup
+            }
+        };
         positioner.destroy();
 
         // Explicit grab MUST precede the initial `wl_surface.commit()` (`invalid_grab`).

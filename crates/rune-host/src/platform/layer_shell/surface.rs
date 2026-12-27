@@ -133,6 +133,7 @@ impl LayerSurface {
             close_reason: None,
             wake: None,
             secure_focus: false,
+            popup_parent: None,
             key_watchdog: None,
             #[cfg(any(test, feature = "test-hooks"))]
             key_watchdog_stall: key_watchdog::STALL_TIMEOUT,
@@ -669,6 +670,7 @@ impl LayerSurface {
             }
             connection::TurnAction::FailAndClose => self.fail_connection(reason),
         }
+        self.publish_popup_parent();
     }
 
     #[doc(hidden)] pub fn flush_checked(&mut self) {
@@ -740,6 +742,8 @@ impl Drop for LayerSurface {
         // about to destroy and releases its cloned proxy handles beforehand.
         self.key_watchdog = None;
         let surface_proto_id = self.surface.id().protocol_id();
+        self.clear_popup_parent();
+        crate::platform::wayland::popup::wire::destroy_for_parent_surface(self.globals.display, surface_proto_id);
         self.state.want_overlay_pointer = false;
         self.state.want_catcher_pointer = false;
         self.state.want_keys = false;

@@ -180,6 +180,8 @@ pub(super) type SeededKey = (u32, rune_el::shortcuts::PhysicalKeyCode, Option<cr
     #[doc(hidden)] pub text_input_seat: Option<u32>,
     /// Registry global name of the shared `wl_seat` that produced `input_serial`.
     #[doc(hidden)] pub input_serial_seat: Option<u32>,
+    /// Latest `(seat, serial, kind_tag)` press (`0` pointer, `1` touch, `2` keyboard) for popup grabs.
+    #[doc(hidden)] pub last_press: Option<(u32, u32, u8)>,
     /// Per-seat pending pointer axis/scroll accumulator (flushed on that seat's `wl_pointer.frame`).
     #[doc(hidden)] pub pointer_axes: rune_core::fx::FxHashMap<u32, pointer::State>,
     /// Per-seat active finger state; one finger per seat acts as the primary button.
@@ -706,6 +708,8 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
     #[doc(hidden)] pub wake: Option<Waker>,
     /// Whether keyboard focus in the overlay is currently inside a secure (password) field.
     #[doc(hidden)] pub secure_focus: bool,
+    /// Shared overlay slot receiving live [`role::LayerPopupParent`] snapshots, if attached.
+    #[doc(hidden)] pub popup_parent: Option<(role::LayerPopupSlot, (i32, i32))>,
     /// Monitors event-loop liveness while holding `KeyboardInteractivity::Exclusive`, spawned
     /// lazily on the first exclusive hold. Declared before `globals` (and cleared first in
     /// `Drop`) so the watchdog thread stops before any Wayland proxy or connection is destroyed.

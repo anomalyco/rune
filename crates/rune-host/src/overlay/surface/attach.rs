@@ -11,7 +11,7 @@ use crate::window::slot::Slot;
 impl OverlayCore {
     /// Creates the wgpu surface (and the GPU device, if this is the first surface).
     #[allow(unsafe_code)]
-    #[doc(hidden)] pub fn attach(&mut self, app: &mut dyn OverlayApp, backing: Backing, scale: f32) -> Option<Live> {
+    #[doc(hidden)] pub fn attach(&mut self, app: &mut dyn OverlayApp, #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(unused_mut))] mut backing: Backing, scale: f32) -> Option<Live> {
         if self.poll_terminal_gpu_loss(app) { return None; }
         app.rt_mut().a11y_deactivate();
         // First, before the surface binds the view (macOS may observe it).
@@ -423,6 +423,10 @@ impl OverlayCore {
         let materials = crate::window::shell_hooks::MacosMaterials::new();
         #[cfg(target_os = "macos")]
         let native_views = crate::window::shell_hooks::MacosNativeViews::new(materials.present_flag());
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Backing::Layer(layer) = &mut backing {
+            layer.set_popup_parent_slot(Arc::clone(&self.shared.wayland_layer_popup), self.at.size);
+        }
         Some(Live {
             #[cfg(target_os = "macos")]
             pacing,
