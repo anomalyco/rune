@@ -45,7 +45,7 @@ use super::{
 #[cfg(any(target_os = "android", target_os = "linux"))]
 use super::{
     PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_IMAGE, PINNED_SLOT_LAYER,
-    PINNED_SLOT_RECT, PINNED_SLOT_SHADOW, pinned_classic_wgsl, pinned_wgsl,
+    PINNED_SLOT_RECT, PINNED_SLOT_SHADOW, PINNED_SLOT_TRIANGLE, pinned_classic_wgsl, pinned_wgsl,
     should_build_vulkan_pinned,
 };
 
@@ -714,7 +714,7 @@ fn builds_vulkan_pinned(device: &rune_gpu::Device) -> bool {
 }
 
 /// Builds Vulkan pinned pipelines (`Rect`, `Shadow`, Windfoil `Glyph`, `Image`, `image_fast`,
-/// outline-free `GlyphAtlas`, outline-free `Layer`) on a background thread using
+/// outline-free `GlyphAtlas`, outline-free `Layer`, Windfoil `Triangle`) on a background thread using
 /// `wgpu::PipelineCache`, aborting immediately between slots if `cancel` is set.
 #[cfg(any(target_os = "android", target_os = "linux"))]
 fn make_pinned_vulkan(
@@ -738,6 +738,7 @@ fn make_pinned_vulkan(
         PINNED_SLOT_IMAGE_FAST => slot(image_fast_wgsl(), "uber pinned image fast"),
         PINNED_SLOT_GLYPH_ATLAS => pinned_classic_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph atlas")),
         PINNED_SLOT_LAYER => pinned_classic_wgsl(Kind::Layer.as_u32()).and_then(|w| slot(&w, "uber pinned layer")),
+        PINNED_SLOT_TRIANGLE => pinned_wgsl(Kind::Triangle.as_u32()).and_then(|w| slot(&w, "uber pinned triangle")),
         PINNED_SLOT_RECT_OPAQUE => compile(device, rect_opaque_wgsl(), |s| {
             Renderer::pipeline_with_aux_blend(device, layout, s, format, "vs", "uber pinned rect opaque", None)
         })

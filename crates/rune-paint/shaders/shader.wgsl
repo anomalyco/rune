@@ -69,6 +69,40 @@ fn vs(i: In) -> Out {
     return base_vs(i);
 }
 
+// A triangle's oriented box along its longest edge: `len` along `dir` from `origin`, `lo..hi` across.
+struct TriangleBox {
+    origin: vec2<f32>,
+    dir: vec2<f32>,
+    len: f32,
+    lo: f32,
+    hi: f32,
+};
+
+fn triangle_box(a: vec2<f32>, b: vec2<f32>, c: vec2<f32>) -> TriangleBox {
+    let ab = length(b - a);
+    let bc = length(c - b);
+    let ca = length(a - c);
+    var o = a;
+    var e = b;
+    var q = c;
+    if (bc >= ab && bc >= ca) {
+        o = b;
+        e = c;
+        q = a;
+    } else if (ca >= ab) {
+        o = c;
+        e = a;
+        q = b;
+    }
+    let len = max(max(ab, bc), ca);
+    if (!(len > 1e-6)) {
+        return TriangleBox(o, vec2<f32>(1.0, 0.0), 0.0, 0.0, 0.0);
+    }
+    let dir = (e - o) / len;
+    let h = dot(q - o, vec2<f32>(-dir.y, dir.x));
+    return TriangleBox(o, dir, len, min(h, 0.0), max(h, 0.0));
+}
+
 fn base_vs(i: In) -> Out {
     let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
     let pb = bitcast<u32>(i.params.y);
@@ -136,7 +170,17 @@ fn base_vs(i: In) -> Out {
             }
         }
     }
-    let p = select(lo, hi, corner > vec2<f32>(0.5));
+    var p = select(lo, hi, corner > vec2<f32>(0.5));
+    // A thin slanted triangle covers little of its upright box. Along its longest edge the box is
+    // at most twice the triangle's area, and AA coverage ends 0.5 px past each edge, so a 1 px
+    // margin contains every shaded fragment.
+    if (kind > 5.5 && kind < 6.5 && hi.x > lo.x && hi.y > lo.y) {
+        let t = triangle_box(i.radii.xy, i.radii.zw, i.uv.xy);
+        if (t.len > 1e-6 && (t.len + 2.0) * (t.hi - t.lo + 2.0) < (hi.x - lo.x) * (hi.y - lo.y)) {
+            p = t.origin + t.dir * mix(-1.0, t.len + 1.0, corner.x)
+                + vec2<f32>(-t.dir.y, t.dir.x) * mix(t.lo - 1.0, t.hi + 1.0, corner.y);
+        }
+    }
     var screen = p;
     // Icon loops rotate the quad, not its atlas allocation. Local p still samples the glyph.
     if (kind > 1.5 && kind < 2.5 && i.params.x != 0.0) {
@@ -760,7 +804,11 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 if (nearest) {
                     let b = vec2<i32>(floor(uv_pos));
                     let t = lo + vec2<i32>(wrap_texel(b.x, dim.x, wrap), wrap_texel(b.y, dim.y, wrap));
-                    c = image_texel(t, premultiplied, gamut, linear);
+                    if (tinted) {
+                        c = vec4<f32>(0.0, 0.0, 0.0, textureLoad(images, t, 0).a);
+                    } else {
+                        c = image_texel(t, premultiplied, gamut, linear);
+                    }
                 } else if (wrap < 3u && hw_bilinear) {
                     c = image_sample_clamped(uv_pos, lo, hi, false);
                 } else {
@@ -779,8 +827,19 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                         let ty0 = lo.y + wrap_texel(b.y, dim.y, wrap);
                         let tx1 = lo.x + wrap_texel(b.x + 1, dim.x, wrap);
                         let ty1 = lo.y + wrap_texel(b.y + 1, dim.y, wrap);
-                        c = mix(mix(image_texel(vec2<i32>(tx0, ty0), premultiplied, gamut, linear), image_texel(vec2<i32>(tx1, ty0), premultiplied, gamut, linear), f.x),
-                                mix(image_texel(vec2<i32>(tx0, ty1), premultiplied, gamut, linear), image_texel(vec2<i32>(tx1, ty1), premultiplied, gamut, linear), f.x), f.y);
+                        if (hw_bilinear && tx1 == tx0 + 1 && ty1 == ty0 + 1) {
+                            // Tile interior: one hardware bilinear tap stays strictly within [lo, hi].
+                            let inner_uv = vec2<f32>(f32(tx0 - lo.x), f32(ty0 - lo.y)) + vec2<f32>(0.5) + f;
+                            c = image_sample_clamped(inner_uv, lo, hi, false);
+                        } else if (tinted) {
+                            // Tinted images consume only alpha; skip RGB sRGB/gamut work on wrap seams.
+                            let a0 = mix(textureLoad(images, vec2<i32>(tx0, ty0), 0).a, textureLoad(images, vec2<i32>(tx1, ty0), 0).a, f.x);
+                            let a1 = mix(textureLoad(images, vec2<i32>(tx0, ty1), 0).a, textureLoad(images, vec2<i32>(tx1, ty1), 0).a, f.x);
+                            c = vec4<f32>(0.0, 0.0, 0.0, mix(a0, a1, f.y));
+                        } else {
+                            c = mix(mix(image_texel(vec2<i32>(tx0, ty0), premultiplied, gamut, linear), image_texel(vec2<i32>(tx1, ty0), premultiplied, gamut, linear), f.x),
+                                    mix(image_texel(vec2<i32>(tx0, ty1), premultiplied, gamut, linear), image_texel(vec2<i32>(tx1, ty1), premultiplied, gamut, linear), f.x), f.y);
+                        }
                     }
                 }
             } else {

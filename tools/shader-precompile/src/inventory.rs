@@ -219,20 +219,8 @@ fn with_layout(
     }
 }
 
-fn dxbc_only_with_layout(
-    bucket: Bucket,
-    label: &'static str,
-    wgsl: String,
-    dxbc_layout: DxbcLayoutKind,
-) -> ShaderSpec {
-    ShaderSpec {
-        dxbc_only: true,
-        ..with_layout(bucket, label, wgsl, dxbc_layout)
-    }
-}
-
-/// Loads every built-in WGSL shader from `root` (67 distinct shaders + 5 `layer_blur` override
-/// variants = 72 lookup entries / 71 unique SPIR-V 1.3 modules).
+/// Loads every built-in WGSL shader from `root` (68 distinct shaders + 5 `layer_blur` override
+/// variants = 73 lookup entries / 72 unique SPIR-V 1.3 modules).
 pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
     let clip = read_lf(root, "crates/rune-render-core/src/shaders/clip.wgsl");
     let shader = read_lf(root, "crates/rune-render-core/src/shaders/shader.wgsl");
@@ -344,7 +332,7 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
             pinned_wgsl(&windfoil, 2),
             DxbcLayoutKind::WindfoilGroup0,
         ),
-        dxbc_only_with_layout(
+        with_layout(
             Bucket::Uber,
             "rune/pinned_windfoil (k6 triangle)",
             pinned_wgsl(&windfoil, 6),

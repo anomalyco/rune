@@ -1,0 +1,1 @@
+- Fit filled-path triangle quads along each triangle's longest edge (with a 1 px AA margin) when smaller than the clipped axis-aligned box, and build the precompiled pinned triangle pipeline on Vulkan (#12034).

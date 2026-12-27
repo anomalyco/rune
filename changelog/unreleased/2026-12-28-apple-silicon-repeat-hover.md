@@ -1,0 +1,1 @@
+- Sample tiled-repeat image interiors with a single hardware bilinear tap and skip unused RGB/sRGB work for tinted images, and drop unpresented macOS Metal drawables when a frame step produces no visual change (#11957).

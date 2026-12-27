@@ -108,8 +108,8 @@ impl Gate {
     #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     Hold,
     /// Drop the current drawable without presenting and settle as unchanged (acquire-first
-    /// Windows DX12 frames whose step produced no visual change).
-    #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+    /// Windows DX12 and macOS Metal frames whose step produced no visual change).
+    #[cfg(any(test, feature = "test-hooks", target_os = "windows", target_os = "macos"))]
     Unchanged,
 }
 
@@ -186,7 +186,7 @@ impl Phase {
     PostStepMissed(Missed),
     #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     PostStepHold,
-    #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+    #[cfg(any(test, feature = "test-hooks", target_os = "windows", target_os = "macos"))]
     PostStepUnchanged,
     Reacquired,
     ReacquireMissed(Missed),
@@ -216,7 +216,7 @@ impl Phase {
     DropAndMiss(Missed),
     #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     DropAndHold,
-    #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+    #[cfg(any(test, feature = "test-hooks", target_os = "windows", target_os = "macos"))]
     DropAndUnchanged,
     Missed { missed: Missed, stepped: bool },
     Sync,
@@ -313,7 +313,7 @@ impl Phase {
             *phase = Phase::Done(Outcome::Skipped);
             Effects::one(Effect::DropAndHold)
         }
-        #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+        #[cfg(any(test, feature = "test-hooks", target_os = "windows", target_os = "macos"))]
         (Phase::PostStepChecking { .. }, Event::PostStepUnchanged) => {
             *phase = Phase::Done(Outcome::Unchanged);
             Effects::one(Effect::DropAndUnchanged)
