@@ -1,0 +1,1 @@
+- `rune-runtime`: replace recursive `visit_tree`/`combine_children_tree` with an iterative post-order walk, memoize per-slot growth deficits across `mark_growth_shifted_siblings`, and deduplicate visited ancestors with a `HashSet` to eliminate `O(D²)` commit work and unbounded recursion.
