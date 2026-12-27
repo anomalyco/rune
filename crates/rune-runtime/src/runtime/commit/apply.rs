@@ -637,7 +637,7 @@ impl RuntimeCore {
                                 &mut self.tree, &mut self.scene, &taffy, &old_scratch, &undo, p, true,
                             );
                         }
-                        apply_scratch::mount_resting_child(&mut self.scene, &mut parent_slots, &self.tree, i, scene_rect, fit_ride, &rides_y);
+                        apply_scratch::mount_resting_child(&mut self.scene, &mut parent_slots, &self.tree, i, scene_rect, fit_ride, &rides_y, self.commit.defaults.default_transition);
                         if join_edge { self.join_reflow_edge(&taffy, &old_scratch, &undo, i); }
                         if parent_slid { slid[i] = true; }
                         continue;
@@ -656,7 +656,7 @@ impl RuntimeCore {
                     && !enters_at_once && !instant_entrances && !mount_whole_now && !virtual_mount
                     && !self.mounts_unseen_at(&mut unseen, self.tree.old_tree_view(&old_scratch, &undo), self.tree.prev_geom(&taffy), apply_geom(&self.tree, &taffy), &delta, i, old)
                 {
-                    self.scene.reenter(id);
+                    exits::sync_default_exit_transition(&mut self.scene, self.tree.node(i), self.commit.defaults.default_transition); self.scene.reenter(id);
                     if self.scene.phase(id) != Some(PresencePhase::Present) { entering_ids.insert(id); }
                 }
                 if self.tree.first_present_child(i).is_some()
@@ -675,9 +675,9 @@ impl RuntimeCore {
                 let mut land_reflow = !can_reflow || !was_present || was_exiting;
                 if was_present {
                     if !was_exiting {
-                        let Self { tree, scene, .. } = self;
+                        let Self { tree, scene, commit, .. } = self;
                         let n = tree.node(i);
-                        scene.set_transition(id, n.transition().unwrap_or_else(Transition::opacity));
+                        scene.set_transition(id, exits::effective_transition(n, commit.defaults.default_transition));
                         exits::sync_transition_motion(scene, id, n);
                     }
                     let stack_row = (in_growth && parent_uses_growth)

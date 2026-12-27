@@ -435,7 +435,7 @@ impl El {
         /// roots whose initial page should appear whole without silencing in-page entrances later.
         [cold(mount_whole)] mount_whole() => true;
         /// How this element enters and exits when mounted or removed after the first frame
-        /// (default: [`Transition::opacity()`] — `SETTLE`: a 0.3 s enter and 0.24 s exit fade). Because
+        /// (default: [`Transition::opacity()`] — `SETTLE`: a 0.3 s enter and 0.24 s exit fade, or the view's [`Cx::default_transition`](crate::Cx::default_transition)). Because
         /// every element has this default fade, removing an element in an animated commit
         /// (`AppSpec::on_key`, `El::on_key`, `on_submit`, `on_press`) fades it out over 0.24 s,
         /// whereas commits that set [`Tx::instant`] or [`Tx::settle`] (such as typing in a

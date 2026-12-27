@@ -12,7 +12,7 @@ use crate::runtime::rest::shrink_clear;
 #[doc(hidden)] pub mod handoff;
 #[doc(hidden)] pub mod retire;
 
-#[doc(hidden)] pub use handoff::{cancel_origin_springs, carry_live_bindings, sync_transition_motion};
+#[doc(hidden)] pub use handoff::{cancel_origin_springs, carry_live_bindings, effective_transition, sync_default_exit_transition, sync_transition_motion};
 #[doc(hidden)] pub use retire::retire_removed_nodes;
 
 #[derive(Clone, Copy)]
@@ -265,6 +265,7 @@ fn plan_hold_layout_collapses(
     drew_nothing: &[bool],
     culled: &[bool],
     exit_parents: &HashSet<NodeId>,
+    default_transition: Option<Transition>,
     exits: &mut ExitsScratch,
 ) {
     let ExitsScratch { plans, siblings_by_parent, sibling_ords, sibling_bufs, .. } = exits;
@@ -311,8 +312,7 @@ fn plan_hold_layout_collapses(
                 .child_exit
                 .as_deref()
                 .copied()
-                .or_else(|| old_n.transition())
-                .unwrap_or_else(Transition::opacity);
+                .unwrap_or_else(|| effective_transition(old_n, default_transition));
             !tr.pop_layout
         };
         if !holds {
