@@ -431,6 +431,16 @@ pub fn write_file_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
             open_existing_regular_for_write(path)?
         }
+        #[cfg(windows)]
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            if fs::symlink_metadata(path)
+                .ok()
+                .is_some_and(|m| is_symlink_or_reparse(&m) || !m.file_type().is_file())
+            {
+                return Err(refuse_overwrite_err_cold(path));
+            }
+            return Err(open_write_err_cold(path, &err));
+        }
         Err(err) => return Err(open_write_err_cold(path, &err)),
     };
     file.write_all(bytes)
