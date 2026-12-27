@@ -68,6 +68,19 @@ fn single_instance_dbus_gating_respects_opt_out_claim_and_release() {
 }
 
 #[test]
+fn macos_bundled_single_instance_is_opt_in() {
+    use super::{SingleInstanceOptions, should_claim_macos_socket};
+    let defaults = SingleInstanceOptions::new();
+    assert_eq!(defaults, SingleInstanceOptions::default());
+    assert!(should_claim_macos_socket(false, defaults), "unbundled macOS claims by default");
+    assert!(!should_claim_macos_socket(true, defaults), "bundled macOS skips socket by default");
+    let opted_in = SingleInstanceOptions::new().macos_bundled(true);
+    assert!(should_claim_macos_socket(true, opted_in), "bundled macOS claims when opted in");
+    assert!(should_claim_macos_socket(false, opted_in));
+    assert!(!should_claim_macos_socket(true, opted_in.macos_bundled(false)));
+}
+
+#[test]
 fn sort_with_skips_non_utf8_os_args_without_panicking() {
     use std::ffi::OsString;
     let mut args = vec![OsString::from("myapp://open?id=1"), OsString::from("--new-window")];
