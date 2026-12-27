@@ -704,3 +704,62 @@ fn from_popup_menu_forwards_badge_and_leaves_plain_items_unchanged() {
         None,
     );
 }
+
+#[test]
+fn from_popup_menu_forwards_destructive_to_danger_ink() {
+    for dark in [true, false] {
+        let mut rt = App::new(AppSpec::new("kit-popup-destructive", (480.0, 320.0), Demo::default, view))
+            .in_window_popup_menus(true)
+            .on_popup_menu(|s: &mut Demo, req: PopupMenuRequest, _| s.popup = Some(req))
+            .headless_runtime((480.0, 320.0), Env::new(dark, 1.0));
+        rt.frame(0.0);
+
+        let menu = PopupMenu::new()
+            .item(PopupItem::new("copy", "Copy"))
+            .item(PopupItem::new("delete", "Delete").destructive(true))
+            .item(PopupItem::new("destroy", "Destroy").destructive(true).enabled(false))
+            .submenu(
+                "More",
+                PopupMenu::new()
+                    .item(PopupItem::new("export", "Export"))
+                    .item(PopupItem::new("reset", "Reset").destructive(true)),
+            );
+        rt.update(move |_, tx| {
+            tx.popup_menu(menu.clone(), (24.0, 24.0), |s: &mut Demo, p, _| {
+                s.picks.push(p.map(str::to_owned));
+            });
+        });
+        for _ in 0..4 {
+            rt.frame(0.0);
+        }
+
+        // Open the "More" submenu via a real pointer click so nested destructive items mount too.
+        let (sx, sy) = rt.find("pm-sub-3").expect("More submenu trigger mounted");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        for _ in 0..4 {
+            rt.frame(0.0);
+        }
+
+        let kit = Kit::neutral(dark);
+        assert_ne!(kit.c.danger.fg, kit.c.text_base, "danger ink must differ from default text ink");
+        let els = rt.elements();
+        let label_color = |id: &str| {
+            let row_key = format!("pm-item-{id}");
+            let row = els
+                .iter()
+                .find(|e| e.key.as_deref() == Some(row_key.as_str()))
+                .unwrap_or_else(|| panic!("missing row `{row_key}`"));
+            els.iter()
+                .find(|e| e.key.as_deref() == Some("label") && e.path.starts_with(&row.path))
+                .unwrap_or_else(|| panic!("missing label under `{row_key}`"))
+                .text_color
+        };
+
+        assert_eq!(label_color("copy"), Some(kit.c.text_base), "dark={dark}: plain item keeps default ink");
+        assert_eq!(label_color("delete"), Some(kit.c.danger.fg), "dark={dark}: destructive item uses danger ink");
+        assert_eq!(label_color("destroy"), Some(kit.c.text_base), "dark={dark}: disabled destructive item stays muted");
+        assert_eq!(label_color("export"), Some(kit.c.text_base), "dark={dark}: plain submenu item keeps default ink");
+        assert_eq!(label_color("reset"), Some(kit.c.danger.fg), "dark={dark}: destructive submenu item uses danger ink");
+    }
+}

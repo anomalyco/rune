@@ -43,7 +43,8 @@ fn map_entries<S: 'static>(
                 let id = item.id().to_owned();
                 let mut row = MenuItem::new(item.title())
                     .key(format!("{menu_key}-item-{id}"))
-                    .disabled(!item.is_enabled());
+                    .disabled(!item.is_enabled())
+                    .danger(item.is_destructive());
                 if let Some(key) = item.access_key_char() {
                     row = row.access_key(key);
                 }
@@ -100,8 +101,8 @@ impl Menu {
     /// Builds an in-window [`Menu`] from a [`rune::PopupMenuRequest`] handed to
     /// [`rune::App::on_popup_menu`], ready to mount into `layer` with [`.build(&kit, &mut layer)`](Self::build).
     ///
-    /// Maps every [`rune::PopupEntry`] (items, separators, disabled and checked states,
-    /// shortcut hints, badges, and arbitrarily nested submenus), anchors at `request.anchor_rect()`
+    /// Maps every [`rune::PopupEntry`] (items, separators, disabled, checked, and destructive
+    /// states, shortcut hints, badges, and arbitrarily nested submenus), anchors at `request.anchor_rect()`
     /// (dropping below the element, or covering it when `request.positioned()` is set) or at
     /// `request.point()`, flips/clamps and scrolls inside small windows via `El::anchored_fit`,
     /// invokes `on_resolve(state, Some(id), tx)` on pick or `on_resolve(state, None, tx)` on

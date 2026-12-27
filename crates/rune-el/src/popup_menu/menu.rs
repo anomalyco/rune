@@ -27,8 +27,8 @@ impl PopupItem {
     pub fn enabled(mut self, enabled: bool) -> Self { self.enabled = enabled; self }
     /// A checkmark beside the title, as a picker shows its current value.
     pub fn checked(mut self, checked: bool) -> Self { self.checked = checked; self }
-    /// Marks this action as destructive (rendered in red via `UIMenuElementAttributesDestructive`
-    /// on iOS native context menus).
+    /// Marks this action as destructive (rendered in danger ink by `Menu::from_popup_menu`, and
+    /// in red via `UIMenuElementAttributesDestructive` on iOS native context and edit menus).
     pub fn destructive(mut self, destructive: bool) -> Self { self.destructive = destructive; self }
     /// The shortcut shown beside the title. It is a hint: the menu doesn't register it.
     pub fn key_equivalent(mut self, shortcut: Shortcut) -> Self { self.key_equivalent = Some(shortcut); self }

@@ -1,0 +1,1 @@
+- **Forward `PopupItem::destructive` to `MenuItem::danger` in `Menu::from_popup_menu` (`rune-kit-core`):** Items marked `PopupItem::destructive(true)` now render in danger ink in `Menu::from_popup_menu` (both top-level and inside submenus) while disabled destructive items stay muted (#12099).
