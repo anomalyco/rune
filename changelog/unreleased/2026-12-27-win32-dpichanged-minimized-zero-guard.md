@@ -1,0 +1,1 @@
+- Windows (`rune-window`): skip resizing via `SetWindowPos` during `WM_DPICHANGED` when the window is minimized (`IsIconic`) or either the previous or chosen client size has a zero dimension, preventing display-sleep and monitor-disconnect DPI transitions from collapsing the window to a tiny frame-only rect.

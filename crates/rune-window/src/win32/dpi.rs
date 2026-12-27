@@ -33,7 +33,7 @@ use super::event_loop::InternalEvent;
 use super::monitor::get_monitor_info;
 use super::state::{WindowFlags, WindowState, clamp_u32_to_i32};
 use super::wndproc::{ProcResult, WindowData, should_refit_maximized_on_dpi_change};
-use super::{WindowArea, is_maximized, loword};
+use super::{WindowArea, is_maximized, is_minimized, loword};
 
 /// Standard Windows 100% scale DPI (`96`).
 pub(crate) const BASE_DPI: u32 = 96;
@@ -148,6 +148,24 @@ pub(crate) fn maximized_outer_rect(rc_work: RECT, frame_x: i32, frame_y: i32) ->
     }
 }
 
+/// Returns whether `WM_DPICHANGED` may apply resized bounds via `SetWindowPos`.
+///
+/// Minimized (`IsIconic`) windows and windows reporting a zero-sized client area (such as during
+/// display sleep or monitor-disconnect transitions) keep their existing placement instead of being
+/// resized to a degenerate frame-only rect.
+#[inline]
+pub(crate) fn should_apply_dpichanged_rect(
+    minimized: bool,
+    old_inner: PhysicalSize<u32>,
+    chosen_inner: PhysicalSize<u32>,
+) -> bool {
+    !minimized
+        && old_inner.width > 0
+        && old_inner.height > 0
+        && chosen_inner.width > 0
+        && chosen_inner.height > 0
+}
+
 /// Handles `WM_DPICHANGED`, refitting maximized windows to the target monitor's `rcWork` plus
 /// DPI-scaled frame overhang and preserving logical inner size on normal windows.
 pub(crate) unsafe fn handle_dpichanged(
@@ -167,6 +185,7 @@ pub(crate) unsafe fn handle_dpichanged(
     let new_scale = dpi_to_scale_factor(new_dpi);
     // SAFETY: queries Win32 maximized state BEFORE acquiring `window_state_lock()`.
     let zoomed_before = unsafe { IsZoomed(window) } != 0;
+    let minimized_before = is_minimized(window);
     let (old_scale, allow_resize, flags) = {
         let mut state = userdata.window_state_lock();
         let old = state.scale_factor;
@@ -176,7 +195,8 @@ pub(crate) unsafe fn handle_dpichanged(
         }
         let allow = state.fullscreen.is_none()
             && !state.window_flags().contains(WindowFlags::MAXIMIZED)
-            && !zoomed_before;
+            && !zoomed_before
+            && !minimized_before;
         (old, allow, state.window_flags)
     };
 
@@ -209,6 +229,14 @@ pub(crate) unsafe fn handle_dpichanged(
     });
     let chosen_inner = *cell.lock().unwrap_or_else(|e| e.into_inner());
     drop(cell);
+
+    if !should_apply_dpichanged_rect(
+        minimized_before || is_minimized(window),
+        old_inner,
+        chosen_inner,
+    ) {
+        return;
+    }
 
     let (dragging_window, mut cur_flags, in_fs) = {
         let state = userdata.window_state_lock();
