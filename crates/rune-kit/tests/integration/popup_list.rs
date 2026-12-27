@@ -656,3 +656,218 @@ fn virtual_row_heights_with_from_count_scrolls_active_row_and_skips_steady_resca
         vp.rect,
     );
 }
+
+#[test]
+fn popup_content_wrapper_is_a_group_with_no_click_action_and_still_blocks_passthrough() {
+    use rune::a11y::Action;
+    use rune::rune_json::Value;
+    use rune::{PointerButton, TouchPhase, el};
+
+    fn find_a11y<'a>(tree: &'a Value, key: &str) -> Option<&'a Value> {
+        if tree["key"] == key {
+            return Some(tree);
+        }
+        tree["children"].as_array()?.iter().find_map(|child| find_a11y(child, key))
+    }
+
+    struct Local {
+        zone: TextEdit,
+        open: bool,
+        non_blocking: bool,
+        with_chrome: bool,
+        web_focus: bool,
+        closes: usize,
+        behind_clicks: usize,
+        behind_secondary: usize,
+        header_clicks: usize,
+        chosen: Vec<String>,
+    }
+
+    fn view(s: &Local, cx: &mut Cx<Local>) -> El {
+        if s.web_focus {
+            cx.web_focus();
+        }
+        let k = Kit::neutral(true);
+        let mut layers = Vec::new();
+        let behind = el()
+            .key("behind")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .role("button")
+            .label("Behind")
+            .on_press(|s: &mut Local| s.behind_clicks += 1)
+            .on_secondary_press(|s: &mut Local, _, _| s.behind_secondary += 1);
+        let field = TextInput::new(&s.zone)
+            .label("Time zone")
+            .on_edit(|s: &mut Local| &mut s.zone)
+            .build(&k)
+            .key("zone");
+        let mut popup = PopupList::new("zones", "zone")
+            .anchored("zone", Side::Bottom, Align::Start, 4.0)
+            .padding(8.0)
+            .open(s.open)
+            .non_blocking_dismiss(s.non_blocking)
+            .label("Time zones")
+            .items([
+                PopupItem::new("utc", "UTC"),
+                PopupItem::divider("sep"),
+                PopupItem::new("gmt", "GMT"),
+            ])
+            .on_choose(|s: &mut Local, id, _| s.chosen.push(id.to_owned()))
+            .on_close(|s: &mut Local| {
+                s.open = false;
+                s.closes += 1;
+            });
+        if s.with_chrome {
+            popup = popup.header(
+                rune_kit::Button::new("Clear")
+                    .on_press(|s: &mut Local| s.header_clicks += 1)
+                    .build(&k)
+                    .key("header-clear"),
+            );
+        }
+        popup.build(&k, &mut layers);
+        root(col().w_full().h_full().child(behind).child(col().padding(16.0).child(field)), layers)
+    }
+
+    for (non_blocking, with_chrome, web_focus) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let mut zone = TextEdit::new("");
+        zone.focused = true;
+        let mut rt = Runtime::new(
+            Local {
+                zone,
+                open: true,
+                non_blocking,
+                with_chrome,
+                web_focus,
+                closes: 0,
+                behind_clicks: 0,
+                behind_secondary: 0,
+                header_clicks: 0,
+                chosen: Vec::new(),
+            },
+            view,
+            (400.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        settle(&mut rt, 1.0 / 60.0, 30);
+
+        let tree = rt.accessibility_json();
+        let content = find_a11y(&tree, "zones-content").expect("zones-content in a11y tree");
+        assert_eq!(content["role"], "group", "wrapper must read as a group, got {content}");
+        assert!(
+            content.get("actions").is_none() || content["actions"].is_null(),
+            "wrapper must offer no click or focus actions, got {content}",
+        );
+        assert!(
+            find_a11y(&tree, "surface-shield").is_none(),
+            "internal surface shield must stay hidden from accessibility",
+        );
+        assert!(
+            !rt.accessibility_action("zones-content", Action::Click, None),
+            "assistive Click on wrapper must be refused",
+        );
+
+        let mirror: Vec<Value> = rune::rune_json::parse_owned(&rt.a11y_json())
+            .expect("valid web mirror json")
+            .into_array()
+            .expect("web mirror array");
+        assert!(
+            !mirror.iter().any(|v| v["k"] == "button" && v["t"].as_str().unwrap_or("").is_empty()),
+            "web mirror must not emit an unnamed button for PopupList wrapper: {mirror:?}",
+        );
+        assert!(
+            !rt.a11y_json().contains("surface-shield"),
+            "surface shield must stay hidden from web mirror",
+        );
+
+        let listbox = find_a11y(&tree, "viewport").expect("listbox viewport");
+        assert_eq!(listbox["role"], "list-box");
+        assert_eq!(listbox["name"], "Time zones");
+
+        let content_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("zones-content"))
+            .expect("zones-content element")
+            .rect;
+        let pad_rect = if with_chrome {
+            rt.elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("list"))
+                .expect("list element")
+                .rect
+        } else {
+            content_rect
+        };
+        let sep_pt = rt.find("zones-divider-sep").expect("divider between rows");
+        let pad_pt = (pad_rect[0] + 2.0, pad_rect[1] + 2.0);
+        let border_pt = if with_chrome {
+            (content_rect[0] + 0.5, pad_rect[1] + 2.0)
+        } else {
+            (content_rect[0] + 0.5, content_rect[1] + 0.5)
+        };
+
+        // Primary mouse clicks on padding, border, and between rows keep list open and focused,
+        // without reaching the button beneath.
+        for (label, (x, y)) in [("padding", pad_pt), ("border", border_pt), ("divider", sep_pt)] {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            assert!(rt.state.open, "{label} click closed popup (nb={non_blocking}, chrome={with_chrome})");
+            assert_eq!(rt.state.closes, 0, "{label} click fired on_close");
+            assert_eq!(rt.state.behind_clicks, 0, "{label} click reached underlying button");
+            assert!(rt.state.zone.focused, "{label} click blurred anchor input");
+        }
+
+        // Secondary mouse click (right-click) on padding and between rows stays inside.
+        for (label, (x, y)) in [("padding", pad_pt), ("divider", sep_pt)] {
+            rt.button_down(x, y, PointerButton::Secondary);
+            rt.button_up(x, y, PointerButton::Secondary);
+            rt.frame(0.0);
+            assert!(rt.state.open, "secondary {label} click closed popup");
+            assert_eq!(rt.state.behind_secondary, 0, "secondary {label} click reached behind");
+        }
+
+        // Touch tap on padding and between rows stays inside and does not reach behind.
+        for (id, (x, y)) in [(1u64, pad_pt), (2u64, sep_pt)] {
+            rt.touch(id, TouchPhase::Started, x, y, 0.0);
+            rt.touch(id, TouchPhase::Ended, x, y, 0.02);
+            rt.frame(0.0);
+            assert!(rt.state.open, "touch tap {id} closed popup");
+            assert_eq!(rt.state.closes, 0);
+            assert_eq!(rt.state.behind_clicks, 0, "touch tap {id} reached behind");
+        }
+
+        // Interactive header button (when present) and option rows still work above the shield.
+        if with_chrome {
+            let (hx, hy) = rt.find("header-clear").expect("header button");
+            rt.pointer_down(hx, hy);
+            rt.pointer_up(hx, hy);
+            rt.frame(0.0);
+            assert_eq!(rt.state.header_clicks, 1);
+            assert!(rt.state.open);
+        }
+
+        let (ox, oy) = rt.find("zones-option-gmt").expect("gmt option");
+        rt.pointer_down(ox, oy);
+        rt.pointer_up(ox, oy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.chosen, ["gmt"]);
+        assert!(rt.state.open);
+
+        // Clicking outside still closes the list.
+        rt.pointer_down(390.0, 390.0);
+        rt.pointer_up(390.0, 390.0);
+        rt.frame(0.0);
+        assert!(!rt.state.open, "outside click must close popup");
+        assert_eq!(rt.state.closes, 1);
+    }
+}
