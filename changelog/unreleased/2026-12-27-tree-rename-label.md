@@ -1,0 +1,1 @@
+- `rune-kit`: added `Tree::rename_label` so apps can localize the inline-rename text field's accessible name (defaulting to `"Rename {label}"`) (#11659).

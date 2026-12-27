@@ -38,6 +38,7 @@ type BackgroundMenuFn<S> = Rc<dyn Fn(&mut S, PointerPress, &mut Tx)>;
 type DragPayloadFn<S> = Rc<dyn Fn(&S, &str) -> Option<DragPayload>>;
 type DragOutFn<S> = Rc<dyn Fn(&S, &str) -> Option<DragItem>>;
 pub(super) type RenameFn<S> = Rc<dyn Fn(&mut S, &str, &str, &mut Tx)>;
+pub(super) type RenameLabelFn = Rc<dyn Fn(&str) -> String>;
 type CheckGetFn<S> = Rc<dyn Fn(&S, &str) -> Option<bool>>;
 type CheckSetFn<S> = Rc<dyn Fn(&mut S, &str, bool, &mut Tx)>;
 
@@ -76,6 +77,7 @@ struct TreeHandlers<S, T> {
     drag_out: Option<DragOutFn<S>>,
     on_rename: Option<RenameFn<S>>,
     on_rename_cancel: Option<IdFn<S>>,
+    rename_label: Option<RenameLabelFn>,
     checkboxes: Option<(CheckGetFn<S>, CheckSetFn<S>)>,
 }
 
@@ -95,6 +97,7 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
             get_mut: self.get_mut.clone(),
             on_rename: self.on_rename.clone(),
             on_rename_cancel: self.on_rename_cancel.clone(),
+            rename_label: self.rename_label.clone(),
         };
         let ops: Rc<dyn TreeRowOps> = Rc::new(TypedTreeRows {
             get: self.get.clone(), get_mut: self.get_mut.clone(), label: self.label.clone(),
@@ -594,7 +597,7 @@ impl<S: 'static, T: 'static> Tree<S, T> {
                 row: None, row_el: None, on_select: None, on_select_with: None, on_open: None,
                 open_on_click: false, on_toggle: None, on_menu: None, on_background_menu: None,
                 on_drag_payload: None, drag_out: None, on_rename: None, on_rename_cancel: None,
-                checkboxes: None,
+                rename_label: None, checkboxes: None,
             },
         }
     }
@@ -676,6 +679,9 @@ impl<S: 'static, T: 'static> Tree<S, T> {
         /// An inline rename was cancelled via plain `Escape`. Receives `(state, id, tx)` and never
         /// invokes [`Self::on_rename`].
         [rc] on_rename_cancel(f: impl Fn(&mut S, &str, &mut Tx) + 'static) => handlers.on_rename_cancel;
+        /// Formats the accessible name of the inline-rename text field from the row's label.
+        /// Defaults to `"Rename {label}"`.
+        [rc] rename_label(f: impl Fn(&str) -> String + 'static) => handlers.rename_label;
         [some] style(s: TreeStyle) => core.style;
         /// The tree's accessibility label ("Files").
         [some_into] name(n: impl Into<String>) => core.name;

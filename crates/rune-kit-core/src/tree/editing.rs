@@ -4,13 +4,14 @@ use rune_headless::tree::TreeState;
 use crate::{Kit, TextInput};
 
 use super::item::TreeStyle;
-use super::view::{GetMutFn, IdFn, RenameFn};
+use super::view::{GetMutFn, IdFn, RenameFn, RenameLabelFn};
 
 pub(super) struct EditHooks<S, T> {
     pub(super) tree_key: String,
     pub(super) get_mut: GetMutFn<S, T>,
     pub(super) on_rename: Option<RenameFn<S>>,
     pub(super) on_rename_cancel: Option<IdFn<S>>,
+    pub(super) rename_label: Option<RenameLabelFn>,
 }
 
 impl<S, T> Clone for EditHooks<S, T> {
@@ -20,6 +21,7 @@ impl<S, T> Clone for EditHooks<S, T> {
             get_mut: self.get_mut.clone(),
             on_rename: self.on_rename.clone(),
             on_rename_cancel: self.on_rename_cancel.clone(),
+            rename_label: self.rename_label.clone(),
         }
     }
 }
@@ -73,13 +75,13 @@ fn sync_post_edit_focus(meta: &mut TreeState, tree_key: &str, ed_key: &str, retu
 }
 
 #[inline(never)]
-fn new_inline_input(edit_snapshot: &TextEdit, item_label: &str, style: &TreeStyle) -> TextInput {
+fn new_inline_input(edit_snapshot: &TextEdit, accessible_label: String, style: &TreeStyle) -> TextInput {
     TextInput::new(edit_snapshot)
         .plain()
         .width(None)
         .height((style.row_height - 2.0).max(1.0))
         .text_style(style.label)
-        .label(format!("Rename {item_label}"))
+        .label(accessible_label)
 }
 
 #[inline(never)]
@@ -174,7 +176,11 @@ pub(super) fn build_inline_editor<S: 'static, T: 'static>(
     let (get_mut_edit, edit_id) = (hooks.get_mut.clone(), row_id.to_owned());
     let (kp_hooks, kp_row_id, kp_ed_key) = (hooks.clone(), row_id.to_owned(), ed_key.clone());
     let (blur_hooks, blur_row_id, blur_ed_key) = (hooks.clone(), row_id.to_owned(), ed_key.clone());
-    let input = new_inline_input(edit_snapshot, item_label, style)
+    let accessible_label = match &hooks.rename_label {
+        Some(f) => f(item_label),
+        None => format!("Rename {item_label}"),
+    };
+    let input = new_inline_input(edit_snapshot, accessible_label, style)
         .on_edit_opt(move |s: &mut S| active_editor_mut(&mut get_mut_edit(s).meta, &edit_id))
         .on_key_preview(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
             handle_editor_key(&mut DirectEdit { hooks: &kp_hooks, state: s }, &kp_row_id, &kp_hooks.tree_key, &kp_ed_key, ev, tx)
