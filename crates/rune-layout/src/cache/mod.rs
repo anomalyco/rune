@@ -414,6 +414,11 @@ impl CompactCache {
     }
 
     #[inline]
+    pub(crate) fn has_final(&self) -> bool {
+        (self.final_entry.meta & FINAL_VALID_BIT) != 0
+    }
+
+    #[inline]
     pub(crate) fn clear_final(&mut self, overflow: &mut u32, pool: &mut CacheOverflowPool) {
         self.final_entry.meta &= !FINAL_VALID_BIT;
         if *overflow != NO_OVERFLOW {

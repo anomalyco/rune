@@ -396,8 +396,8 @@ impl RuntimeCore {
                 };
                 let old_drawn = old;
                 if can_skip_apply
-                    && slid.is_empty()
-                    && top_moved.is_empty()
+                    && !parent_slid
+                    && !parent_top_moved
                     && {
                         let old_view = self.tree.old_tree_view(&old_scratch, &undo);
                         paint_tracks::unchanged_node_resting(
