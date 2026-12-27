@@ -1,0 +1,1 @@
+- Android: skipped redundant `rebuild_renderer_core` and full `StackEnv` re-sync on warm resume when reattaching a swapchain on the same GPU with unchanged target format, `srgb_blend`, viewport size, and scale (#10304).
