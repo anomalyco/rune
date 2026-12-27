@@ -23,7 +23,8 @@ use crate::window::WindowAttributes;
 
 use super::cursor::clamp_point_to_points;
 use super::dpi::{
-    apply_autohide_taskbar_insets, autohide_candidate_edges, maximized_outer_rect, snap_sizing_rect,
+    apply_autohide_taskbar_insets, autohide_candidate_edges, maximized_outer_rect,
+    should_apply_dpichanged_rect, snap_sizing_rect,
 };
 use super::event_loop::{
     EventLoopRunner, Win32ActiveLoop, close_exec_queue, create_event_target_window,
@@ -599,4 +600,18 @@ fn snap_sizing_rect_and_windowpos_and_cursor_points_never_overflow_or_invert() {
         let clamped = clamp_point_to_points(POINT { x: raw_x, y: raw_y });
         assert_eq!((clamped.x, clamped.y), want, "raw=({raw_x}, {raw_y})");
     }
+}
+
+#[test]
+fn dpichanged_skips_set_window_pos_when_minimized_or_zero_sized() {
+    let normal = PhysicalSize::new(800, 600);
+    let scaled = PhysicalSize::new(1000, 750);
+    assert!(should_apply_dpichanged_rect(false, normal, scaled));
+    assert!(!should_apply_dpichanged_rect(true, normal, scaled));
+    assert!(!should_apply_dpichanged_rect(true, PhysicalSize::new(0, 0), PhysicalSize::new(0, 0)));
+    assert!(!should_apply_dpichanged_rect(false, PhysicalSize::new(0, 0), scaled));
+    assert!(!should_apply_dpichanged_rect(false, PhysicalSize::new(0, 600), scaled));
+    assert!(!should_apply_dpichanged_rect(false, PhysicalSize::new(800, 0), scaled));
+    assert!(!should_apply_dpichanged_rect(false, normal, PhysicalSize::new(0, 750)));
+    assert!(!should_apply_dpichanged_rect(false, normal, PhysicalSize::new(1000, 0)));
 }
