@@ -192,8 +192,8 @@ enum Expr {
     Eq(String, String),
     NotEq(String, String),
     Not(Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
 }
 
 impl Expr {
@@ -204,8 +204,8 @@ impl Expr {
             Self::Eq(key, val) => ctx.get(key) == Some(val.as_str()),
             Self::NotEq(key, val) => ctx.get(key) != Some(val.as_str()),
             Self::Not(inner) => !inner.eval(ctx),
-            Self::And(a, b) => a.eval(ctx) && b.eval(ctx),
-            Self::Or(a, b) => a.eval(ctx) || b.eval(ctx),
+            Self::And(items) => items.iter().all(|e| e.eval(ctx)),
+            Self::Or(items) => items.iter().any(|e| e.eval(ctx)),
         }
     }
 
@@ -214,7 +214,7 @@ impl Expr {
             Self::Bool(_) => 0,
             Self::Ident(_) | Self::Eq(_, _) | Self::NotEq(_, _) => 1,
             Self::Not(inner) => inner.specificity(),
-            Self::And(a, b) | Self::Or(a, b) => a.specificity() + b.specificity(),
+            Self::And(items) | Self::Or(items) => items.iter().map(Self::specificity).sum(),
         }
     }
 
@@ -223,9 +223,10 @@ impl Expr {
             Self::Bool(_) => {}
             Self::Ident(name) | Self::Eq(name, _) | Self::NotEq(name, _) => f(name),
             Self::Not(inner) => inner.visit_names(f),
-            Self::And(a, b) | Self::Or(a, b) => {
-                a.visit_names(f);
-                b.visit_names(f);
+            Self::And(items) | Self::Or(items) => {
+                for item in items {
+                    item.visit_names(f);
+                }
             }
         }
     }
@@ -248,19 +249,21 @@ impl Expr {
                 f.write_str("!")?;
                 inner.fmt_prec(f, 3)
             }
-            Self::And(a, b) => {
+            Self::And(items) => {
                 if parent_prec > 2 { f.write_str("(")?; }
-                a.fmt_prec(f, 2)?;
-                f.write_str(" && ")?;
-                b.fmt_prec(f, 2)?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 { f.write_str(" && ")?; }
+                    item.fmt_prec(f, 2)?;
+                }
                 if parent_prec > 2 { f.write_str(")")?; }
                 Ok(())
             }
-            Self::Or(a, b) => {
+            Self::Or(items) => {
                 if parent_prec > 1 { f.write_str("(")?; }
-                a.fmt_prec(f, 1)?;
-                f.write_str(" || ")?;
-                b.fmt_prec(f, 1)?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 { f.write_str(" || ")?; }
+                    item.fmt_prec(f, 1)?;
+                }
                 if parent_prec > 1 { f.write_str(")")?; }
                 Ok(())
             }
@@ -403,21 +406,27 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_or(&mut self) -> Result<Expr, KeymapError> {
-        let mut lhs = self.parse_and()?;
-        while self.eat("||") {
-            let rhs = self.parse_and()?;
-            lhs = Expr::Or(Box::new(lhs), Box::new(rhs));
+        let first = self.parse_and()?;
+        if !self.eat("||") {
+            return Ok(first);
         }
-        Ok(lhs)
+        let mut items = vec![first, self.parse_and()?];
+        while self.eat("||") {
+            items.push(self.parse_and()?);
+        }
+        Ok(Expr::Or(items))
     }
 
     fn parse_and(&mut self) -> Result<Expr, KeymapError> {
-        let mut lhs = self.parse_unary()?;
-        while self.eat("&&") {
-            let rhs = self.parse_unary()?;
-            lhs = Expr::And(Box::new(lhs), Box::new(rhs));
+        let first = self.parse_unary()?;
+        if !self.eat("&&") {
+            return Ok(first);
         }
-        Ok(lhs)
+        let mut items = vec![first, self.parse_unary()?];
+        while self.eat("&&") {
+            items.push(self.parse_unary()?);
+        }
+        Ok(Expr::And(items))
     }
 
     fn parse_unary(&mut self) -> Result<Expr, KeymapError> {

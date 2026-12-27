@@ -1,0 +1,1 @@
+- Elements & keymaps (`rune-el`): eliminate stack overflows on deep trees and long predicate chains by making `El::highlight_texts` iterative (#12315), flattening `KeyPredicate` `&&`/`||` chains into `Vec<Expr>` (#12060), and replacing recursive `count_inputs` rescanning in `El::append_control_description` with a single-pass iterative path search (#12042).
