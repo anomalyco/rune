@@ -375,17 +375,18 @@ fn flatten_spans_into(
     rune_core::sort::small_sort_unstable_by(&mut scratch.events, |&(sa, _, ia), &(sb, _, ib)| (sa, ia) < (sb, ib));
     if fill_csi { scratch.char_style_indices.reserve(char_count); }
     scratch.active.clear();
+    let mut active = std::collections::BinaryHeap::from(std::mem::take(&mut scratch.active));
     let (mut ev_cursor, mut char_cursor, bytes) = (0_usize, 0_usize, text.as_bytes());
     for win in scratch.boundaries.windows(2) {
         let (seg_s, seg_e) = (win[0], win[1]);
         if seg_s >= seg_e { continue; }
-        scratch.active.retain(|&(_, e)| e > seg_s);
         while ev_cursor < scratch.events.len() && scratch.events[ev_cursor].0 <= seg_s {
             let (_, e, id) = scratch.events[ev_cursor];
             ev_cursor += 1;
-            if e > seg_s { scratch.active.push((id, e)); }
+            if e > seg_s { active.push((id, e)); }
         }
-        let chosen = scratch.active.iter().map(|&(id, _)| id).max().unwrap_or(0);
+        while active.peek().is_some_and(|&(_, e)| e <= seg_s) { active.pop(); }
+        let chosen = active.peek().map_or(0, |&(id, _)| id);
         let next_char = char_cursor + if is_ascii { seg_e - seg_s } else { count_utf8_chars(&bytes[seg_s..seg_e]) };
         if fill_csi { scratch.char_style_indices.resize(next_char, chosen); }
         let span_id = if chosen == 0 { default_span.span_id } else { override_spans[chosen as usize - 1].span_id };
@@ -395,6 +396,8 @@ fn flatten_spans_into(
         }
         char_cursor = next_char;
     }
+    scratch.active = active.into_vec();
+    scratch.active.clear();
     true
 }
 

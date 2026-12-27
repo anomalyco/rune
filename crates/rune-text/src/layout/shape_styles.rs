@@ -279,7 +279,7 @@ impl ShapeScratch {
             .saturating_add(vec_bytes(&r.letter_spacings))
             .saturating_add(vec_bytes(&r.scripts))
             .saturating_add(r.scripts.iter().map(|(_, v)| stack_bytes(v)).sum::<usize>())
-            .saturating_add(vec_bytes(&r.family_primary_lens))
+            .saturating_add(vec_bytes(&r.family_primary_lens)).saturating_add(vec_bytes(&r.family_style_indices))
             .saturating_add(vec_bytes(&r.script_primary_lens))
             .saturating_add(fam_bytes(&r.math_script));
         [

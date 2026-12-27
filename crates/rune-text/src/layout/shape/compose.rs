@@ -4,6 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "compose_heap.rs"]
+mod heap;
+
 use std::ops::Range;
 
 use crate::fonts::css::FontFamilyName;
@@ -319,6 +322,7 @@ impl SpanArena {
             }
             return;
         }
+        if events.len() > 32 { return self.emit_composed_heap(events, cuts, default_span, sink); }
         let mut ev_cursor = 0usize;
         for w in cuts.windows(2) {
             let (a, b) = (w[0], w[1]);

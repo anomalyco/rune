@@ -8,6 +8,7 @@ pub mod align;
 pub mod glyph_masks;
 pub(crate) mod glyph_pool;
 pub(crate) mod splice;
+mod overlay;
 mod step;
 
 use std::cell::{Cell, RefCell};
@@ -585,57 +586,7 @@ impl<'a> LineSink<'a> {
             }
         }
         if !self.shaped.runs.is_empty() && self.overlay_cursor < self.shaped.inline_boxes.len() {
-            let text_items_end = self.items.len();
-            while self.overlay_cursor < self.shaped.inline_boxes.len() {
-                let bi = self.overlay_cursor;
-                let sb = self.shaped.inline_boxes[bi];
-                if !sb.inline_box.is_transparent_overlay() {
-                    self.overlay_cursor += 1;
-                    continue;
-                }
-                let at = sb.inline_box.index;
-                let line_items = &self.items[vis_start as usize..text_items_end];
-                let prev_same_byte_box = (0..bi)
-                    .rev()
-                    .take_while(|&j| self.shaped.inline_boxes[j].inline_box.index == at)
-                    .find(|&j| {
-                        let oib = self.shaped.inline_boxes[j].inline_box;
-                        oib.kind != InlineBoxKind::OutOfFlow && !oib.is_transparent_overlay()
-                    });
-                let next_same_byte_box = ((bi + 1)..self.shaped.inline_boxes.len())
-                    .take_while(|&j| self.shaped.inline_boxes[j].inline_box.index == at)
-                    .find(|&j| {
-                        let oib = self.shaped.inline_boxes[j].inline_box;
-                        oib.kind != InlineBoxKind::OutOfFlow && !oib.is_transparent_overlay()
-                    });
-                let due = if let Some(target_box) = prev_same_byte_box.or(next_same_byte_box) {
-                    is_last_commit
-                        || line_items
-                            .iter()
-                            .any(|&it| it.is_inline_box() && it.index as usize == target_box)
-                } else {
-                    is_last_commit || (has_text && at < hi_byte as usize)
-                };
-                if !due {
-                    break;
-                }
-                let (box_x, box_lvl) = resolve_overlay_x(
-                    self.shaped,
-                    line_items,
-                    self.glyph_slices,
-                    bi,
-                    at,
-                    vis_x,
-                    para_level,
-                );
-                self.items.push(VisualItem::inline_box(box_x, 0.0, bi as u32, sb.span_id, box_lvl));
-                cur.flags |= BC_HAS_CONTENT;
-                cur.max_over = cur.max_over.max(sb.ascent + sb.baseline_offset);
-                cur.max_under = cur.max_under.max(sb.descent - sb.baseline_offset);
-                cur.content_over = cur.content_over.max(sb.ascent + sb.baseline_offset);
-                cur.content_under = cur.content_under.max(sb.descent - sb.baseline_offset);
-                self.overlay_cursor += 1;
-            }
+            self.commit_overlays(cur, vis_start, vis_x, para_level, has_text, hi_byte, is_last_commit);
         }
         let line_idx = self.lines.len();
         let full_vis_len = self.items.len() as u32 - vis_start;
@@ -692,114 +643,4 @@ impl<'a> LineSink<'a> {
         *start_item = cur.item_idx;
         cur.reset_for_line(self.shaped);
     }
-}
-
-/// Resolves `(x, bidi_level)` for a zero-width transparent overlay box at UTF-8 byte `at`
-/// against a line's already-positioned visual items (before justification).
-#[allow(clippy::too_many_arguments)]
-fn resolve_overlay_x(
-    shaped: &ShapedParagraph,
-    line_items: &[VisualItem],
-    glyph_slices: &[GlyphSliceRecord],
-    target_bi: usize,
-    at: usize,
-    fallback_x: f32,
-    para_level: BidiLevel,
-) -> (f32, BidiLevel) {
-    let mut best_prev_box: Option<(usize, f32, BidiLevel)> = None;
-    let mut best_next_box: Option<(usize, f32, BidiLevel)> = None;
-    for &it in line_items {
-        if !it.is_inline_box() {
-            continue;
-        }
-        let obi = it.index as usize;
-        let oib = shaped.inline_boxes[obi].inline_box;
-        if oib.is_transparent_overlay() || oib.index != at {
-            continue;
-        }
-        let lvl = it.bidi_level();
-        let rtl = lvl.is_rtl();
-        if obi < target_bi && best_prev_box.is_none_or(|(p, _, _)| obi > p) {
-            let trail_x = if rtl { it.x } else { it.x + it.advance };
-            best_prev_box = Some((obi, trail_x, lvl));
-        } else if obi > target_bi && best_next_box.is_none_or(|(n, _, _)| obi < n) {
-            let lead_x = if rtl { it.x + it.advance } else { it.x };
-            best_next_box = Some((obi, lead_x, lvl));
-        }
-    }
-    if let Some((_, x, lvl)) = best_prev_box {
-        return (x, lvl);
-    }
-    if let Some((_, x, lvl)) = best_next_box {
-        return (x, lvl);
-    }
-
-    let total_clusters = shaped.clusters.len();
-    let mut best_after: Option<(usize, f32, BidiLevel)> = None;
-    for &it in line_items {
-        if it.is_inline_box() {
-            let obi = it.index as usize;
-            let oib = shaped.inline_boxes[obi].inline_box;
-            if !oib.is_transparent_overlay()
-                && oib.index <= at
-                && best_after.is_none_or(|(prev_end, _, _)| oib.index >= prev_end)
-            {
-                let lvl = it.bidi_level();
-                let end_x = if lvl.is_rtl() { it.x } else { it.x + it.advance };
-                best_after = Some((oib.index, end_x, lvl));
-            }
-            continue;
-        }
-        let sl = glyph_slices[it.index as usize];
-        let sl_start = sl.cluster_start as usize;
-        let sl_end = sl.cluster_end as usize;
-        if sl_start >= sl_end {
-            continue;
-        }
-        let lvl = it.bidi_level();
-        let rtl = lvl.is_rtl();
-        let mut local_x = 0.0_f32;
-        let mut ci = sl_start;
-        while ci < sl_end {
-            let cr = shaped.cluster_byte_range(ci);
-            if at >= cr.start && at < cr.end {
-                let x = if rtl { it.x + it.advance - local_x } else { it.x + local_x };
-                return (x, lvl);
-            }
-            if shaped.clusters[ci].is_ligature_cont() {
-                local_x += shaped.clusters[ci].advance;
-                ci += 1;
-                continue;
-            }
-            let mut atom_end = ci + 1;
-            while atom_end < total_clusters && shaped.clusters[atom_end].is_ligature_cont() {
-                atom_end += 1;
-            }
-            if atom_end <= sl_end {
-                let atom_adv = shaped.atom_raw_advance(ci, atom_end);
-                if atom_end > ci + 1 {
-                    let mut sub_x = local_x + shaped.clusters[ci].advance;
-                    for cj in (ci + 1)..atom_end {
-                        let cjr = shaped.cluster_byte_range(cj);
-                        if at >= cjr.start && at < cjr.end {
-                            let x = if rtl { it.x + it.advance - sub_x } else { it.x + sub_x };
-                            return (x, lvl);
-                        }
-                        sub_x += shaped.clusters[cj].advance;
-                    }
-                }
-                local_x += atom_adv;
-                ci = atom_end;
-            } else {
-                local_x += shaped.clusters[ci].advance;
-                ci += 1;
-            }
-        }
-        let last_end = shaped.cluster_byte_range(sl_end - 1).end;
-        if last_end <= at && best_after.is_none_or(|(prev_end, _, _)| last_end >= prev_end) {
-            let end_x = if rtl { it.x } else { it.x + it.advance };
-            best_after = Some((last_end, end_x, lvl));
-        }
-    }
-    best_after.map_or((fallback_x, para_level), |(_, x, lvl)| (x, lvl))
 }
