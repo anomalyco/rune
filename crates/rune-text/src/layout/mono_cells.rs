@@ -334,12 +334,39 @@ impl TextSystem {
         italic: bool,
     ) -> Option<f32> {
         let font = self.primary_font(family, weight, italic)?;
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+        if crate::fonts::platform_face::is_blob(font.face.blob().id()) {
+            return self.platform_mono_cell_px(family, font_px, weight, italic);
+        }
         let face = FontRef::from_index(font.face.blob().as_ref(), font.face.index()).ok()?;
         let cmap = face.cmap().ok()?;
         let gid = ['0', ' ', 'M', 'A'].into_iter().find_map(|c| cmap.map(c).filter(|&g| g != GlyphId::NOTDEF))?;
         let adv =
             advance_width_with_vars(&face, gid, font_px, font.synthesis.variation_settings())?;
         (adv.is_finite() && adv > 0.0).then_some(adv)
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+    fn platform_mono_cell_px(
+        &mut self,
+        family: Family,
+        font_px: f32,
+        weight: f32,
+        italic: bool,
+    ) -> Option<f32> {
+        let _ = self.system_mono();
+        let system = self.font_state.system_mono.as_deref().unwrap_or(&[]);
+        let mono_list = crate::family_list(&self.mono, system, &self.sans);
+        let stack = match family {
+            Family::SystemMono => system
+                .iter()
+                .map(|n| crate::fonts::css::FontFamilyName::named(n.as_str()))
+                .chain(mono_list)
+                .collect(),
+            _ => mono_list,
+        };
+        let css = crate::fonts::web_fallback::format_css_family_stack(&stack, true);
+        crate::fonts::platform_face::advance("0", font_px, weight, italic, &css)
     }
 
     /// Computes per-range `LetterSpacing` and centering-brush overrides so non-ASCII monospace

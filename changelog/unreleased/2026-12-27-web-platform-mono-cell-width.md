@@ -1,0 +1,1 @@
+- **Web (`rune-text`, `rune-text-fonts`): measure monospace cell width in the browser for `Rune Platform` (#11918).** When a monospace family's primary face is the synthetic web platform face, measure `"0"` through the browser's CSS monospace stack instead of reading its 1 em `hmtx` advance so non-ASCII letters and box-drawing glyphs stay on the monospace grid.
