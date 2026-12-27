@@ -1,0 +1,1 @@
+- **Linux spellcheck: persist learned words across restarts (#12055).** Save words added via `rune_spell::learn` to a bounded, sanitized personal dictionary under `$XDG_DATA_HOME/rune/spell/personal.dic` (falling back to `$HOME/.local/share/rune/spell/personal.dic`) and reload them lazily when the Linux Hunspell backend first checks or learns a word.
