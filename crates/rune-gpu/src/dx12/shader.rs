@@ -598,9 +598,7 @@ pub fn compile_hlsl_fxc(
             .as_ref()
             .map(|b| {
                 // SAFETY: `ID3DBlob` exposes a contiguous buffer of `GetBufferSize()` bytes.
-                let slice = unsafe {
-                    std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
-                };
+                let slice = unsafe { crate::dx12::blob::blob_bytes(b) };
                 String::from_utf8_lossy(slice).trim().to_owned()
             })
             .filter(|s| !s.is_empty())
@@ -610,13 +608,7 @@ pub fn compile_hlsl_fxc(
     // SAFETY: `code_raw` is a non-null owned `ID3DBlob` returned by `D3DCompile`.
     let code_blob = unsafe { ID3DBlob::from_raw(code_raw) };
     // SAFETY: `code_blob` owns a contiguous buffer of `GetBufferSize()` bytes.
-    let bytes = unsafe {
-        std::slice::from_raw_parts(
-            code_blob.GetBufferPointer().cast::<u8>(),
-            code_blob.GetBufferSize(),
-        )
-    }
-    .to_vec();
+    let bytes = unsafe { crate::dx12::blob::blob_bytes(&code_blob) }.to_vec();
     validate_dxbc_container(&bytes)?;
     Ok(bytes)
 }
