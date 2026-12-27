@@ -196,7 +196,7 @@ impl ImageAtlas {
                     Some(_) => (true, false),
                 },
                 SlotExposure::Cold | SlotExposure::OffscreenTouched | SlotExposure::VisibleTouched => {
-                    (false, true)
+                    (false, !crate::pixels::gpu_only_notify_suppressed())
                 }
             };
             if !keep {

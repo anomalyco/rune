@@ -145,7 +145,11 @@ impl RuntimeCore {
     /// window. Does nothing (and leaves memos and `dirty` untouched) when the runtime holds no
     /// image pages or `Pixels` references.
     #[doc(hidden)] pub fn drop_images(&mut self) {
-        let mut dropped = self.images.clear();
+        self.drop_images_inner(false);
+    }
+
+    fn drop_images_inner(&mut self, notify_reloads: bool) {
+        let mut dropped = if notify_reloads { self.images.clear() } else { self.images.clear_defer_reloads() };
         let has_tree_pixels = self.tree.find_slot(node_has_pixels).is_some();
         let has_memo_pixels = self.commit.memo_has_pixels();
         let has_virtual_pixels = self.commit.virtual_inputs.values().any(|i| i.has_pixel_closures())
@@ -224,7 +228,7 @@ impl RuntimeCore {
     /// frame rebuilds and re-uploads cleanly on reopen.
     #[doc(hidden)] pub fn release_hidden(&mut self) {
         self.host.companion.note_rest_commits(self.commit.commits);
-        self.drop_images();
+        self.drop_images_inner(true);
         let mut hidden_boxes = Vec::with_capacity(self.tree.live_len());
         if !self.tree.is_empty() {
             let geom = self.geom();
@@ -568,7 +572,7 @@ impl RuntimeCore {
         if unseen_budgeted { self.images.rest_unseen(); return; }
         self.classify_settled_image_visibility();
         let pinned = self.element_shader_pinned_rects();
-        let moved = self.images.rest_with_moves_pinned(|p, r| slot_overlaps_pinned(p, r, &pinned));
+        let moved = self.images.rest_with_moves_pinned_quiet(|p, r| slot_overlaps_pinned(p, r, &pinned));
         self.finish_compacted_image_moves(&moved);
     }
 

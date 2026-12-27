@@ -250,16 +250,31 @@ impl ImageAtlas {
             self.full_sync_epoch = self.full_sync_epoch.wrapping_add(1).max(1);
             return false;
         }
-        self.clear_impl()
+        self.clear_impl(true)
+    }
+
+    /// Like [`Self::clear`], deferring GPU-only reload requests until each dropped image is next
+    /// placed so unseen or covered windows do not trigger a reload loop at rest.
+    #[doc(hidden)]
+    #[inline]
+    pub fn clear_defer_reloads(&mut self) -> bool {
+        if !rune_core::render_used::image_used() {
+            self.dirty_epoch = self.dirty_epoch.wrapping_add(1).max(1);
+            self.full_sync_epoch = self.full_sync_epoch.wrapping_add(1).max(1);
+            return false;
+        }
+        self.clear_impl(false)
     }
 
     #[cold]
     #[inline(never)]
-    fn clear_impl(&mut self) -> bool {
+    fn clear_impl(&mut self, notify_reloads: bool) -> bool {
         let had = !self.pages.is_empty() || !self.slots.is_empty() || !self.starts.is_empty();
         let mut reloads = Vec::new();
-        for slot in self.slots.values() {
-            Self::collect_gpu_only_reload(slot, &mut reloads);
+        if notify_reloads {
+            for slot in self.slots.values() {
+                Self::collect_gpu_only_reload(slot, &mut reloads);
+            }
         }
         for (_, track) in self.starts.drain() {
             track.trim();

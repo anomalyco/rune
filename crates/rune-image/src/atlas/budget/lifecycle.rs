@@ -548,7 +548,7 @@ impl ImageAtlas {
         if !self.gpu_budget_active() {
             let mut saved = std::mem::take(&mut self.shown_cached);
             saved.retain(|e| e.2.strong_count() > 0);
-            let _cleared = self.clear();
+            let _cleared = self.clear_defer_reloads();
             self.shown_cached = saved;
             self.shrink_sparse_tables();
             return;
@@ -653,7 +653,10 @@ impl ImageAtlas {
             };
             if !keep {
                 pages[s.page].free_rect(s.x, s.y, s.w);
-                if !matches!(s.exposure, crate::slots::SlotExposure::Settled { on_screen: false }) {
+                if !drop_all_unmanaged
+                    && !crate::pixels::gpu_only_notify_suppressed()
+                    && !matches!(s.exposure, crate::slots::SlotExposure::Settled { on_screen: false })
+                {
                     Self::collect_gpu_only_reload(s, &mut reloads);
                 }
             }
