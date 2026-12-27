@@ -6,7 +6,7 @@ An early development build of **Rune**, a GPU-rendered UI framework for Rust (ma
 
 ## Development snapshot notice
 
-This is a pre-release 30-crate development snapshot (`{{VERSION}}`, commit `{{REV}}`). Public APIs change without notice. Pin the exact version with `=`.
+This is a pre-release 73-crate development snapshot (`{{VERSION}}`, commit `{{REV}}`). Public APIs change without notice. Pin the exact version with `=`.
 
 **The supported way to use Rune today is still pinning a git revision of `dev`** (see [the repository README](https://github.com/anomalyco/rune)). That gives you daily fixes and keeps Rune and its patches on the same revision.
 
@@ -35,7 +35,7 @@ fn main() {
 
 ### Companion crates
 
-Six public companion crates ship alongside `rune-ui` in the same 30-crate snapshot, each keeping its workspace `[lib]` import name so Rust code matches git-pinned checkouts:
+Eight public companion crates ship alongside `rune-ui` in the same 73-crate snapshot, each keeping its workspace `[lib]` import name so Rust code matches git-pinned checkouts:
 
 | crates.io package | Rust import (`[lib] name`) | Purpose |
 |---|---|---|
@@ -45,6 +45,8 @@ Six public companion crates ship alongside `rune-ui` in the same 30-crate snapsh
 | `rune-ui-highlights` | `rune_highlights` | 80-language syntax highlighting lexers |
 | `rune-ui-mermaid` | `rune_mermaid` | Native Mermaid diagrams (17 diagram types) |
 | `rune-ui-register` | `rune_register` | Distributed self-registration slices for stories, scenes, and knob groups |
+| `rune-ui-i18n` | `rune_i18n` | Compile-time checked message catalogs (`codegen`), CLDR plurals/formatting, and OS locale detection |
+| `rune-ui-notify` | `rune_notify` | Cross-platform system notifications (macOS, iOS, Windows, Linux, Android, and web) |
 
 On Linux, builds require no `-dev` headers (`libxkbcommon.so.0` and `libwayland-client.so.0` are loaded at runtime via `dlopen`); install `libxkbcommon0` and `libwayland-client0` (or distro equivalents) to open windows. On Windows, the MSVC toolchain (`x86_64-pc-windows-msvc`) is recommended.
 

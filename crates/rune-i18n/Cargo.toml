@@ -2,7 +2,7 @@
 name = "rune-i18n"
 version = "0.1.0"
 edition.workspace = true
-license.workspace = true
+license = "MIT AND Unicode-3.0"
 description = "Message catalogs for Rune apps: keys checked at compile time, catalogs generated from JSON at build time, CLDR plurals, numbers and lists, and the system's preferred languages."
 publish = false
 autotests = false
