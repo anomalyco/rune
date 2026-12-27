@@ -247,7 +247,9 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
         shell,
         link_hover,
         list_outside,
+        list_marker_shapes,
         list_nested,
+        list_nested_margin,
         table_align,
         inline_code_scale,
         inline_code_weight,
@@ -411,6 +413,7 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
         u8::from(*highlight),
         u8::from(*hover_neighbours),
     ]);
+    list_marker_shapes.hash(state);
     table_shrink.hash(state);
     shell.hash(state);
     syntax.hash(state);
@@ -426,7 +429,7 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
         ],
         state,
     );
-    hash_f32_pairs(&[*paragraph_margin, *image_margin, *table_margin, *code_margin], state);
+    hash_f32_pairs(&[*paragraph_margin, *image_margin, *table_margin, *code_margin, *list_nested_margin], state);
     hash_f32_pairs(heading_margin, state);
     hash_f32_pairs(block_margin, state);
 
@@ -631,6 +634,11 @@ mod tests {
         // Sibling-module builders (`link_icon`, `margin`, `table`, `task`).
         assert_invalidates(&base, base_true, "link_icons", |s| s.link_icons(14.0, 4.0));
         assert_invalidates(&base, base_true, "list_margin", |s| s.list_margin(10.0, 20.0));
+        assert_invalidates(&base, base_true, "list_nested_margin", |s| s.list_nested_margin(2.0, 10.0));
+        assert_invalidates(&base, base_true, "list_marker_shapes", |s| {
+            use crate::markdown::ListMarker::{Circle, Disc, Square};
+            s.list_marker_shapes([Disc, Circle, Square])
+        });
         assert_invalidates(&base, base_true, "quote_margin", |s| s.quote_margin(10.0, 20.0));
         assert_invalidates(&base, base_true, "rule_margin", |s| s.rule_margin(10.0, 20.0));
         assert_invalidates(&base, base_true, "table_outline", |s| s.table_outline(None));

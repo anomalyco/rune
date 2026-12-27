@@ -1,0 +1,1 @@
+- `rune-kit` Markdown: added `ListMarker::{Disc, Circle, Square}`, `MarkdownStyle::list_marker_shapes([ListMarker; 3])` for nesting levels 1, 2 and 3+, and `MarkdownStyle::list_nested_margin(top, bottom)` for spacing around nested lists (#11646).

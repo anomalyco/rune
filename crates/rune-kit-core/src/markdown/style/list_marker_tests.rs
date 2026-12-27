@@ -268,3 +268,38 @@ fn ordered_list_column_updates_when_kit_text_scale_changes() {
     rt.frame(2.0 / 60.0);
     assert!((marker_by_text(&rt.elements(), "10.").rect[2] - 32.0).abs() < 0.01);
 }
+
+#[test]
+fn list_nested_margin_and_marker_shapes_apply_by_depth() {
+    use crate::markdown::ListMarker::{Circle, Disc, Square};
+
+    let base = MarkdownStyle::neutral(true);
+    assert_eq!(base.list_marker_shapes, [Disc; 3]);
+    assert_eq!(base.list_nested_margin, [4.0, 4.0]);
+    let sanitized = base.clone().list_nested_margin(-5.0, f32::NAN);
+    assert_eq!(sanitized.list_nested_margin, [0.0, 0.0]);
+
+    let doc = "- One\n  - Nested\n    - Deeper\n- Two\n";
+    let measure_nested_gap = |top: f32, bottom: f32| {
+        let mut rt = Runtime::new(
+            (top, bottom),
+            move |&(t, b), _| {
+                let s = MarkdownStyle::neutral(true)
+                    .list_markers_outside(true)
+                    .list_marker_shapes([Disc, Circle, Square])
+                    .list_nested_margin(t, b);
+                col().w(400.0).child(Markdown::new(doc).render(&s))
+            },
+            (400.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let els = rt.elements();
+        let one = text_by_content(&els, "One").rect;
+        let nested = text_by_content(&els, "Nested").rect;
+        nested[1] - (one[1] + one[3])
+    };
+    let tight = measure_nested_gap(0.0, 0.0);
+    let loose = measure_nested_gap(18.0, 12.0);
+    assert!((loose - tight - 18.0).abs() < 0.5, "expected +18pt nested top margin, got tight={tight} loose={loose}");
+}

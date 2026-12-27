@@ -110,6 +110,9 @@ impl MarkdownStyle {
         /// List markers end where the item's text starts, numbers and bullets alike, as CSS's
         /// `list-style-position: outside` puts them, rather than centred in the marker column.
         [set] list_markers_outside(on: bool) => list_outside;
+        /// Bullet shapes for unordered lists at nesting levels 1, 2 and 3+
+        /// (`[ListMarker::Disc; 3]` by default).
+        [set] list_marker_shapes(shapes: [ListMarker; 3]) => list_marker_shapes;
         /// The marker column of a list inside a list item: `bullets` for bulleted lists and
         /// `numbers` for numbered ones (the top level's [`Self::list`] indent by default).
         [val] list_nested_indent(bullets: f32, numbers: f32) => list_nested = Some([crate::markdown::table::pts(bullets), crate::markdown::table::pts(numbers)]);

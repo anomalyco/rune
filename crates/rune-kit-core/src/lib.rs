@@ -214,7 +214,7 @@ pub use image_zoom::StageZoom;
 pub use markdown::{
     Case, CodeFrame, DiagramFrame, DiagramPaint, DiffFrame, FenceContext, Highlight, ImageFrame,
     InlineBlockKind, InlineBoxItem, InlineBoxPlacement, InlineDecorations, InlineMathContext,
-    InlineTextCtx, InputEdit, InputTransform, Markdown, MarkdownRenderers, MarkdownStyle,
+    InlineTextCtx, InputEdit, InputTransform, ListMarker, Markdown, MarkdownRenderers, MarkdownStyle,
     MissingImage, QuoteFrame, TableFrame, TableHeaderCell, TableShrink, TaskActiveMark, TextLink,
 };
 #[cfg(feature = "media-viewer")]
