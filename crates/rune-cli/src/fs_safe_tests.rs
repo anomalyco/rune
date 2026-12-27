@@ -1,11 +1,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 use crate::android::dex::collect_dex_files;
-use crate::android::pipeline::{bundle_dir_to_jar, collect_all_files, dir_contains_any_file};
+#[cfg(unix)]
+use crate::android::pipeline::{bundle_dir_to_jar, resolve_active_res_dir_path};
+use crate::android::pipeline::{collect_all_files, dir_contains_any_file};
 use crate::android::plan::collect_source_files;
 use crate::bundle::windows::sign::collect_win_dir_sign_targets;
 use crate::dev::cdylib::probe_cc_linker_flag;
+#[cfg(unix)]
 use crate::dev::fingerprint::clear_manifest_fingerprints;
 use crate::fs_safe::{MAX_WALK_DEPTH, PrivateTempDir};
 
@@ -115,8 +119,20 @@ fn clear_manifest_fingerprints_skips_symlinks_and_preserves_external_dirs() {
     let victim_build_fp = victim_build.join("demo-app/aaaa/fingerprint");
     write_file(&victim_build_fp.join("x"), b"keep");
     symlink(&victim_build, sym_profile.join("build")).unwrap();
+    let victim_legacy_root = root.join("victim-legacy-root");
+    let victim_legacy_entry = victim_legacy_root.join("demo_app-0123456789abcdef");
+    write_file(&victim_legacy_entry.join("dep-lib"), b"keep");
+    symlink(&victim_legacy_root, sym_profile.join(".fingerprint")).unwrap();
     assert_eq!(clear_manifest_fingerprints(&sym_target, "debug", "demo-app"), 0);
     assert!(victim_build_fp.exists());
+    assert!(victim_legacy_entry.exists());
+
+    let victim_profile = root.join("victim-profile");
+    let victim_profile_fp = victim_profile.join("build/demo-app/bbbb/fingerprint");
+    write_file(&victim_profile_fp.join("x"), b"keep");
+    symlink(&victim_profile, sym_target.join("release")).unwrap();
+    assert_eq!(clear_manifest_fingerprints(&sym_target, "release", "demo-app"), 0);
+    assert!(victim_profile_fp.exists());
 }
 
 #[cfg(unix)]
@@ -178,6 +194,29 @@ fn android_walkers_reject_symlinks_dags_and_preserve_regular_files() {
     fs::create_dir_all(&res_sym).unwrap();
     symlink(&secret_kt, res_sym.join("leak.xml")).unwrap();
     assert!(dir_contains_any_file(&res_sym).unwrap_err().message.contains("symlink"));
+
+    // A regular file sorting before a symlink must not short-circuit validation, and explicit
+    // resource directories must still be validated before invoking aapt2.
+    let res_mixed = root.join("res-mixed");
+    write_file(&res_mixed.join("values/a.xml"), b"<resources/>");
+    symlink(&secret_kt, res_mixed.join("values/z_leak.xml")).unwrap();
+    assert!(dir_contains_any_file(&res_mixed).unwrap_err().message.contains("symlink"));
+    for explicit in [false, true] {
+        assert!(
+            resolve_active_res_dir_path(Some(&res_mixed), explicit)
+                .unwrap_err()
+                .message
+                .contains("symlink")
+        );
+    }
+    assert_eq!(
+        resolve_active_res_dir_path(Some(&root.join("res-empty")), false).unwrap(),
+        None
+    );
+    assert_eq!(
+        resolve_active_res_dir_path(Some(&root.join("res-empty")), true).unwrap(),
+        Some(root.join("res-empty"))
+    );
 
     let dag_res = build_symlink_dag(&root.join("dag-res"), 10, "strings.xml", b"<resources/>");
     assert!(dir_contains_any_file(&dag_res).unwrap_err().message.contains("symlink"));

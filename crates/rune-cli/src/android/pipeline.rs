@@ -540,7 +540,14 @@ fn execute_build(
 }
 
 fn resolve_active_res_dir(config: &ResolvedAndroidConfig) -> Result<Option<PathBuf>, CliError> {
-    let Some(res_dir) = &config.res_dir else {
+    resolve_active_res_dir_path(config.res_dir.as_deref(), config.res_explicit)
+}
+
+pub(crate) fn resolve_active_res_dir_path(
+    res_dir: Option<&Path>,
+    res_explicit: bool,
+) -> Result<Option<PathBuf>, CliError> {
+    let Some(res_dir) = res_dir else {
         return Ok(None);
     };
     if !res_dir.is_dir() {
@@ -549,17 +556,20 @@ fn resolve_active_res_dir(config: &ResolvedAndroidConfig) -> Result<Option<PathB
             res_dir.display()
         )));
     }
-    if !config.res_explicit && !dir_contains_any_file(res_dir)? {
+    // Always walk the full tree, even when explicit, so in-tree symlinks and over-deep subtrees
+    // are rejected before handing `res_dir` to `aapt2 compile`.
+    let has_files = dir_contains_any_file(res_dir)?;
+    if !res_explicit && !has_files {
         return Ok(None);
     }
-    Ok(Some(res_dir.clone()))
+    Ok(Some(res_dir.to_path_buf()))
 }
 
 pub(crate) fn dir_contains_any_file(dir: &Path) -> Result<bool, CliError> {
     let mut found = false;
     crate::fs_safe::walk_dir_regular_files(dir, |_path, _meta| {
         found = true;
-        Ok(std::ops::ControlFlow::Break(()))
+        Ok(std::ops::ControlFlow::Continue(()))
     })?;
     Ok(found)
 }
