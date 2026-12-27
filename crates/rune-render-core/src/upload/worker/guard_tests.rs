@@ -105,11 +105,15 @@ fn concurrent_activation_waits_until_workers_are_published() {
     reg.evict_pending_by_key(999);
     assert!(reg.has_pending());
 
+    let waiter_started = Arc::new(Barrier::new(2));
     let reg2 = Arc::clone(&reg);
     let done2 = Arc::clone(&waiter_done);
     let pub2 = Arc::clone(&published_flag);
+    let b_started = Arc::clone(&waiter_started);
     let t2 = std::thread::spawn(move || {
-        assert!(reg2.has_pending());
+        let saw_pending = reg2.has_pending();
+        b_started.wait();
+        assert!(saw_pending);
         reg2.activate_all(|_, _| Some((0, Vec::<()>::new(), None::<u64>)), |_| false, |_| {});
         assert!(
             pub2.load(Ordering::Acquire),
@@ -119,6 +123,7 @@ fn concurrent_activation_waits_until_workers_are_published() {
         done2.store(true, Ordering::Release);
     });
 
+    waiter_started.wait();
     std::thread::sleep(Duration::from_millis(20));
     assert!(!waiter_done.load(Ordering::Acquire));
 

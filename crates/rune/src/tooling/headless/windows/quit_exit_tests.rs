@@ -436,24 +436,34 @@ fn headless_hung_cleanup_times_out_and_returns_original_error() {
     let script = dir.join("script.json");
     std::fs::write(&script, r#"[{"t": 0.0, "type": "tap", "key": "missing"}]"#).unwrap();
 
+    struct HungState {
+        order: OrderState,
+        started: Arc<Mutex<Option<crate::time::Instant>>>,
+    }
     let log = Arc::new(Mutex::new(Vec::new()));
     let held = Arc::new(Mutex::new(None));
-    let (l, h) = (Arc::clone(&log), Arc::clone(&held));
-    let app = App::new(AppSpec::new("hung", (100.0, 60.0), || unreachable!(), root_view))
-        .init(move || OrderState { log: l, held: h, worker: Arc::new(Mutex::new(None)) })
-        .on_quit(|s, _| s.log.lock().unwrap().push("on_quit"))
+    let cleanup_started = Arc::new(Mutex::new(None));
+    let (l, h, cs) = (Arc::clone(&log), Arc::clone(&held), Arc::clone(&cleanup_started));
+    let app = App::new(AppSpec::new("hung", (100.0, 60.0), || unreachable!(), |_: &HungState, _: &mut Cx<HungState>| {
+        el().w_full().h_full()
+    }))
+        .init(move || HungState {
+            order: OrderState { log: l, held: h, worker: Arc::new(Mutex::new(None)) },
+            started: cs,
+        })
+        .on_quit(|s, _| s.order.log.lock().unwrap().push("on_quit"))
         .on_quit_cleanup(Duration::from_millis(50), |s, tok, _| {
-            s.log.lock().unwrap().push("cleanup_hung");
-            *s.held.lock().unwrap() = Some(tok);
+            *s.started.lock().unwrap() = Some(crate::time::now());
+            s.order.log.lock().unwrap().push("cleanup_hung");
+            *s.order.held.lock().unwrap() = Some(tok);
         });
     let args = Args::parse_from(
         ["--script", script.to_str().unwrap(), "--frames", "2", "--scale", "1"]
             .map(String::from)
             .into(),
     );
-    let started = crate::time::now();
     let err = try_headless(app, args).expect_err("original script error must be returned");
-    let elapsed = started.elapsed();
+    let elapsed = cleanup_started.lock().unwrap().expect("cleanup must run").elapsed();
     assert!(
         matches!(err, crate::app::StartError::Headless(ref msg) if msg.contains("missing")),
         "expected StartError::Headless mentioning missing key, got {}",

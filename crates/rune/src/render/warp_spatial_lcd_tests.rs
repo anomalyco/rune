@@ -764,6 +764,7 @@ fn warp_skips_precompiled_uber_and_keeps_other_dxbc_enabled() {
     let gpu = open_warp();
     assert!(dxbc::skips_precompiled_uber(&gpu.device), "WARP must skip precompiled uber");
     assert!(dxbc::uber(&gpu.device, |_| ()).is_none(), "dxbc::uber must return None on WARP");
+    assert!(dxbc::uber_dual(&gpu.device, |_| ()).is_none(), "dxbc::uber_dual must return None on WARP");
     assert!(
         dxbc::uber_pinned_slot(&gpu.device, variant::DXBC_PINNED[0].slot, |_| ()).is_some(),
         "pinned DXBC fragments must stay enabled on WARP",
