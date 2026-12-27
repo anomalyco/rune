@@ -60,6 +60,11 @@ impl Browser {
                     web_sys::console::warn_1(&format!("rune: the page draws on the CPU ({why})").into());
                     crate::marks::mark("web.gpu.failed");
                     let stage = r.draw.on_pending_gpu_failed(restoring);
+                    if let Some(window) = &self.window && r.sync_surface_scale(window) {
+                        r.frame_touch.mark_full();
+                        r.app.rt_mut().invalidate();
+                        upgrade_redraw = true;
+                    }
                     let (native_scale, paint_native) = {
                         let rt = r.app.rt();
                         (rt.env.scale, web_math::cpu_canvas::cpu_effective_native_size(r.size, rt.viewport, rt.env.scale))
@@ -67,7 +72,7 @@ impl Browser {
                     let allow_scaled = !(r.app.has_compositor() && r.app.compositor_supports_cpu()) && !r.in_canvas.manager.has_visible();
                     if let Some(cpu) = r.draw.cpu_mut() {
                         cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
-                        upgrade_redraw = web_math::cpu_canvas::cpu_needs_backing_resize(cpu.size(), paint_native, native_scale, cpu.cap().effective(allow_scaled));
+                        upgrade_redraw |= web_math::cpu_canvas::cpu_needs_backing_resize(cpu.size(), paint_native, native_scale, cpu.cap().effective(allow_scaled));
                     }
                     let tier = r.draw.cpu_render_tier();
                     upgrade_redraw |= r.app.rt_mut().set_render_tier(tier) | r.in_canvas.set_cpu_render_tier(tier);
