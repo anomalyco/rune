@@ -15,6 +15,19 @@ SECTION_NAMES = {
     12: "datacount", 13: "tag",
 }
 
+# Crates that make up Rune's `text-full` shaping, font, layout, and rasterization stack.
+# Shared runtime crates (such as `rune_core`, `rune_image`, `rune_paint`, and `rune_svg`) are
+# excluded so the subtotal reflects text-stack code specifically.
+TEXT_FULL_CRATES = frozenset({
+    "rune_font",
+    "rune_justify",
+    "rune_text",
+    "rune_text_fonts",
+    "rune_text_raster",
+    "rune_text_types",
+    "rune_unicode",
+})
+
 
 def read_u32(buf: bytes, pos: int, end: int) -> tuple[int, int]:
     val = shift = 0
@@ -826,6 +839,23 @@ def main(argv: list[str]) -> int:
             shipped_funcs.append((idx, nm, cr, sz))
         shipped_sorted = sorted(shipped_funcs, key=lambda x: (-x[3], x[0]))
         max_fn = shipped_sorted[0][3] if shipped_sorted else 0
+        text_full_crates = [
+            {"crate": k, "bytes": b, "share": b / fcode if fcode else 0, "functions": f}
+            for k, b, f in crates
+            if k in TEXT_FULL_CRATES
+        ]
+        text_full_bytes = sum(c["bytes"] for c in text_full_crates)
+        text_full_funcs = sum(c["functions"] for c in text_full_crates)
+        text_full = (
+            {
+                "bytes": text_full_bytes,
+                "share": text_full_bytes / fcode if fcode else 0,
+                "functions": text_full_funcs,
+                "crates": text_full_crates,
+            }
+            if named["has_name"]
+            else None
+        )
         rep = {
             "file": v_wasm,
             "sizes": {"raw": len(sb), "gzip": gz, "brotli": br},
@@ -838,6 +868,7 @@ def main(argv: list[str]) -> int:
             "has_name_section": named["has_name"],
             "sections": sections,
             "crates": [{"crate": k, "bytes": b, "share": b / fcode if fcode else 0, "functions": f} for k, b, f in crates[:20]],
+            "text_full": text_full,
             "top_functions": [{"index": idx, "name": nm, "crate": cr, "bytes": b, "share": b / fcode if fcode else 0} for idx, nm, cr, b in topf],
         }
         if max_fn_bytes is not None:
@@ -887,6 +918,17 @@ def main(argv: list[str]) -> int:
             print(f"\nTop crates (by code bytes):\n  {'Crate':<28} {'Bytes':>12} {'Share':>7} {'Funcs':>7}")
             for c in rep["crates"]:
                 print(f"  {c['crate']:<28} {c['bytes']:>12,} {c['share'] * 100:>6.1f}% {c['functions']:>7,}")
+            if rep.get("has_name_section") and rep.get("text_full") is not None:
+                tf = rep["text_full"]
+                detail = (
+                    "; " + ", ".join(f"{c['crate']} {c['bytes']:,}" for c in tf["crates"])
+                    if tf["crates"]
+                    else ""
+                )
+                print(
+                    f"  text-full subtotal: {tf['bytes']:,} bytes "
+                    f"({tf['share'] * 100:.1f}% of code, {tf['functions']:,} functions{detail})"
+                )
         twiggy_printed = False
         if allow_twiggy and eff_named_path and shutil.which("twiggy"):
             for cmd, label in (("top", "Twiggy top (shallow size):"), ("dominators", "Twiggy dominators (retained size):")):
