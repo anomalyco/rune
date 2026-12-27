@@ -23,6 +23,17 @@ pub mod raster;
 pub mod segmenter;
 pub mod span;
 pub mod spec;
+/// Focused Unicode segmentation (UAX #29) and monospace display-width (UAX #11) helpers backed by
+/// `rune-unicode`.
+pub mod unicode {
+    pub use rune_unicode::{
+        EastAsianWidth, GraphemeBoundaries, GraphemeIndices, Graphemes, WordBoundIndices,
+        WordBoundaries, ceil_grapheme_boundary, char_width, char_width_cjk, east_asian_width,
+        floor_grapheme_boundary, grapheme_boundaries, grapheme_indices, graphemes,
+        next_grapheme_boundary, prev_grapheme_boundary, split_word_bound_indices, str_width,
+        str_width_cjk, word_break_boundaries,
+    };
+}
 
 pub use block::{Block, MAX_HEADING_LEVEL, MAX_LIST_LEVEL};
 #[doc(hidden)]

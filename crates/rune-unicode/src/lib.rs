@@ -35,6 +35,7 @@ mod props;
 mod script;
 mod script_ext;
 mod tables;
+mod width;
 mod word;
 
 pub use bidi_data::{
@@ -61,6 +62,7 @@ pub use props::{
 };
 pub use script::Script;
 pub use script_ext::{has_script_extension, script_extensions};
+pub use width::{char_width, char_width_cjk, str_width, str_width_cjk};
 pub use word::{WordBoundIndices, WordBoundaries, split_word_bound_indices, word_break_boundaries};
 
 /// Alias for [`LineBreakClass`].

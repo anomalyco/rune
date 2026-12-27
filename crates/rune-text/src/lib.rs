@@ -83,6 +83,8 @@ pub use exports::*;
 #[cfg(any(feature = "text-full", feature = "lite-api"))]
 pub use external_run::ExternalGlyph;
 #[cfg(any(feature = "text-full", feature = "lite-api"))]
+pub use rune_text_types::unicode;
+#[cfg(any(feature = "text-full", feature = "lite-api"))]
 pub use external_run::ExternalGlyphRun;
 #[cfg(all(not(feature = "text-full"), feature = "lite-api"))]
 pub use lite_api::*;

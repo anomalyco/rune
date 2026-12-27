@@ -1,0 +1,1 @@
+- Expose `rune::unicode` (and `rune::text::unicode`) with UAX #29 grapheme/word segmentation plus `char_width`, `char_width_cjk`, `str_width`, and `str_width_cjk` display-width helpers, and add `Runtime::set_shift_insert_pastes` / `Runtime::shift_insert_pastes` so TUI hosts can opt out of built-in `Shift+Insert` paste off macOS (#9397).
