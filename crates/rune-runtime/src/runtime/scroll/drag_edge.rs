@@ -448,6 +448,24 @@ impl RuntimeCore {
         }
     }
 
+    /// Re-evaluates in-app payload drop-target hover at the stationary pointer after a scroll
+    /// (wheel, trackpad, momentum, or programmatic) shifted the content underneath.
+    #[doc(hidden)]
+    pub fn refresh_app_drag_hover_after_scroll(&mut self) -> bool {
+        let Some((x, y)) = self.pointer.pos.filter(|&(x, y)| {
+            !self.pointer.left()
+                && !self.pointer.app_drag.preview.pointer_left()
+                && self.in_viewport(x, y)
+        }) else {
+            return false;
+        };
+        let Some(active) = crate::app_drag::peek_global() else {
+            return false;
+        };
+        self.queue_app_drag_hover_move(active.id, active.payload, (x, y));
+        true
+    }
+
     /// Re-evaluates drop-target hit-testing (or held `on_drag` local coordinates) at the
     /// stationary pointer after auto-scrolling shifted the content underneath.
     fn refresh_drag_hover_after_scroll(&mut self) -> bool {

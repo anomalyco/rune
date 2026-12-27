@@ -4,7 +4,7 @@ use super::machine::{Effect, Event, MAX_CONCURRENT_WRITERS, SourceAction, State,
 use super::mime::{
     DND_ACTION_ASK, DND_ACTION_COPY, DND_ACTION_MOVE, DND_ACTION_NONE, MIME_PNG, MIME_TEXT_PLAIN,
     MIME_TEXT_UTF8, MIME_URI_LIST, assemble_offers, dnd_action_mask, encode_uri_list,
-    offers_from_item,
+    offers_from_item, offers_from_item_with_portal,
 };
 use crate::drag_out::{DragItem, DragOperations, DragOutcome};
 
@@ -491,4 +491,48 @@ fn offers_from_item_formats_url_as_crlf_uri_list_with_plain_text_fallback() {
         1,
     );
     assert_eq!(overridden_offers[0].bytes.as_ref(), b"https://example.com/override\r\n");
+}
+
+#[test]
+fn offers_from_item_files_only_omits_path_text_but_keeps_explicit_payloads() {
+    let default_item = DragItem::new().file("/tmp/report.pdf");
+    let default_mimes: Vec<String> = offers_from_item_with_portal(&default_item, false)
+        .into_iter()
+        .map(|o| o.mime)
+        .collect();
+    assert_eq!(default_mimes, [MIME_URI_LIST, MIME_TEXT_UTF8, MIME_TEXT_PLAIN]);
+
+    let only = DragItem::new()
+        .file("/tmp/report.pdf")
+        .file("/tmp/other.pdf")
+        .files_only();
+    let only_offers = offers_from_item_with_portal(&only, false);
+    let only_mimes: Vec<&str> = only_offers.iter().map(|o| o.mime.as_str()).collect();
+    assert_eq!(only_mimes, [MIME_URI_LIST]);
+
+    let explicit = DragItem::new()
+        .file("/tmp/report.pdf")
+        .files_only()
+        .text("report.pdf")
+        .png(b"PNG".as_slice())
+        .data("application/x-rune-files-only", b"ok".as_slice());
+    let explicit_offers = offers_from_item_with_portal(&explicit, false);
+    let explicit_mimes: Vec<&str> = explicit_offers.iter().map(|o| o.mime.as_str()).collect();
+    assert_eq!(
+        explicit_mimes,
+        ["application/x-rune-files-only", MIME_URI_LIST, MIME_PNG, MIME_TEXT_UTF8, MIME_TEXT_PLAIN],
+    );
+    assert_eq!(explicit_offers[3].bytes.as_ref(), b"report.pdf");
+    assert_eq!(explicit_offers[4].bytes.as_ref(), b"report.pdf");
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mixed = DragItem::new()
+            .file("/tmp/report.pdf")
+            .promise_bytes("extra.txt", || Ok(b"hi".to_vec()))
+            .files_only();
+        let mixed_offers = offers_from_item_with_portal(&mixed, false);
+        let mixed_mimes: Vec<&str> = mixed_offers.iter().map(|o| o.mime.as_str()).collect();
+        assert_eq!(mixed_mimes, [MIME_URI_LIST]);
+    }
 }

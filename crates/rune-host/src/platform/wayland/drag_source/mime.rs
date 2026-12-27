@@ -137,6 +137,16 @@ impl OfferedMime {
     png: Option<&[u8]>,
     plain_text: Option<&str>,
 ) -> Vec<OfferedMime> {
+    assemble_offers_inner(custom, paths, png, plain_text, true)
+}
+
+fn assemble_offers_inner<'a>(
+    custom: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    paths: &[PathBuf],
+    png: Option<&[u8]>,
+    plain_text: Option<&str>,
+    path_text_fallback: bool,
+) -> Vec<OfferedMime> {
     let mut offers: Vec<OfferedMime> = Vec::new();
     for (mime, bytes) in custom {
         if let Some(existing) = offers.iter_mut().find(|o| o.mime == mime) {
@@ -164,7 +174,7 @@ impl OfferedMime {
     let needs_utf8 = !has(&offers, MIME_TEXT_UTF8);
     let needs_plain = !has(&offers, MIME_TEXT_PLAIN);
     if needs_utf8 || needs_plain {
-        let fallback_text = if plain_text.is_none() && !paths.is_empty() {
+        let fallback_text = if path_text_fallback && plain_text.is_none() && !paths.is_empty() {
             Some(join_paths_newline(paths))
         } else {
             None
@@ -295,9 +305,15 @@ fn stage_selection(
 
     let url = item.paths().is_empty().then(|| item.url_str()).flatten();
     let effective_text = item.plain_text().or(url);
+    let path_text_fallback = !item.is_files_only();
     if item.promises().is_empty() {
-        let mut offers =
-            assemble_offers(item.custom_data(), item.paths(), item.png_data(), effective_text);
+        let mut offers = assemble_offers_inner(
+            item.custom_data(),
+            item.paths(),
+            item.png_data(),
+            effective_text,
+            path_text_fallback,
+        );
         if let Some(url) = url
             && !offers.iter().any(|o| o.mime == MIME_URI_LIST)
             && let Some(uri_list) = rune_transfer::clipboard::uri_list::encode_url(url)
@@ -319,11 +335,12 @@ fn stage_selection(
         return offers;
     }
 
-    let mut offers = assemble_offers(
+    let mut offers = assemble_offers_inner(
         item.custom_data(),
         if has_custom_uri_list { item.paths() } else { &[] },
         item.png_data(),
         item.plain_text(),
+        path_text_fallback,
     );
     #[cfg(not(target_arch = "wasm32"))]
     if !has_custom_uri_list {
@@ -372,7 +389,7 @@ fn stage_selection(
             );
         }
     }
-    if item.plain_text().is_none() && !item.paths().is_empty() {
+    if path_text_fallback && item.plain_text().is_none() && !item.paths().is_empty() {
         let needs_utf8 = !offers.iter().any(|o| o.mime == MIME_TEXT_UTF8);
         let needs_plain = !offers.iter().any(|o| o.mime == MIME_TEXT_PLAIN);
         if needs_utf8 || needs_plain {

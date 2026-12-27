@@ -553,3 +553,48 @@ fn drag_image_dib_layout_validates_dimensions_scale_and_hotspot() {
         Some((48, 32, -32, 48 * 32 * 4, (0, 0))),
     );
 }
+
+#[test]
+fn populate_data_object_files_only_omits_path_text_but_keeps_explicit_payloads() {
+    let path = r"C:\nonexistent-rune-test-a\report.pdf";
+    let only = DragItem::new().file(path).files_only();
+    let explicit = DragItem::new()
+        .file(path)
+        .files_only()
+        .text("report.pdf")
+        .png(b"PNG".as_slice())
+        .data("application/x-rune-files-only", b"ok".as_slice());
+
+    // SAFETY: in-process COM/OLE data object test (no window, no DoDragDrop, no clipboard).
+    unsafe {
+        let _ole = OleGuard::init().expect("OleInitialize");
+
+        let data_only = populate_data_object(&only).expect("IDataObject");
+        let fmts_only = enumerated_formats(&data_only);
+        assert!(fmts_only.contains(&CF_HDROP));
+        assert!(!fmts_only.contains(&CF_UNICODETEXT));
+        assert_eq!(
+            decode_hdrop(&read_data_object_format(&data_only, CF_HDROP)),
+            vec![path.to_owned()],
+        );
+
+        let data_explicit = populate_data_object(&explicit).expect("IDataObject");
+        let fmts_explicit = enumerated_formats(&data_explicit);
+        assert!(fmts_explicit.contains(&CF_HDROP));
+        assert!(fmts_explicit.contains(&CF_UNICODETEXT));
+        assert_eq!(
+            crate::clipboard::windows::decode_utf16_nul(&read_data_object_format(
+                &data_explicit,
+                CF_UNICODETEXT,
+            ))
+            .as_deref(),
+            Some("report.pdf"),
+        );
+        let png_fmt = png_format();
+        if png_fmt != 0 {
+            assert_eq!(read_data_object_format(&data_explicit, png_fmt), b"PNG");
+        }
+        let custom_fmt = custom_format("application/x-rune-files-only").expect("custom format");
+        assert_eq!(read_data_object_format(&data_explicit, custom_fmt), b"ok");
+    }
+}
