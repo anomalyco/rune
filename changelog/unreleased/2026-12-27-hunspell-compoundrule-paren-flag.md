@@ -1,0 +1,1 @@
+- **`rune-hunspell`: treat `)` as a literal flag in `COMPOUNDRULE` without `(` (#11877).** Match Hunspell's `parse_defcpdtable` so dictionaries using `)` as an ordinary flag character (such as Swedish `sv_SE` and `sv_FI` with `COMPOUNDRULE )k`) load cleanly while keeping `*` and `?` as quantifiers and still rejecting unmatched parentheses in grouped rules.
