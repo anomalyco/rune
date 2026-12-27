@@ -55,8 +55,8 @@ fn parse_dx12_driver_version_accepts_four_part_versions_and_rejects_malformed() 
 }
 
 #[test]
-fn legacy_intel_driver_classifier_targets_pre_dch_only() {
-    assert_eq!(MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, 26);
+fn legacy_intel_driver_classifier_targets_pre_31_only() {
+    assert_eq!(MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, 31);
 
     for legacy in [
         "1.0.0.0",
@@ -68,6 +68,12 @@ fn legacy_intel_driver_classifier_targets_pre_dch_only() {
         "21.20.16.4550",
         "25.20.100.6519",
         "25.99.99.9999",
+        "26.0.0.0",
+        "26.20.100.8141",
+        "27.20.100.9664",
+        "30.0.101.1660",
+        "30.0.101.1934",
+        "30.99.99.9999",
     ] {
         assert!(is_legacy_intel_dx12_driver(legacy), "expected legacy for {legacy:?}");
     }
@@ -76,10 +82,7 @@ fn legacy_intel_driver_classifier_targets_pre_dch_only() {
         "",
         "0.0.0.0",
         "Mesa 20.3.4",
-        "26.0.0.0",
-        "26.20.100.8141",
-        "27.20.100.9664",
-        "30.0.101.1660",
+        "31.0.0.0",
         "31.0.101.5590",
         "32.0.101.6078",
     ] {
@@ -183,20 +186,19 @@ fn whole_frames_policy_catches_haswell_and_warp_while_leaving_modern_hardware_un
     );
     assert_eq!(whole_frames_reason(&warp_headless), Some("dx12 warp"));
 
-    // Skylake on pre-DCH WDDM 2.1 driver 21.20.16.4550 is guarded by the DCH major-26 baseline.
-    let skylake_pre_dch = adapter(
-        Backend::Dx12,
-        DeviceType::IntegratedGpu,
-        INTEL_VENDOR_ID,
-        0x1916,
-        "Intel(R) HD Graphics 520",
-        "21.20.16.4550",
-    );
-    assert_eq!(whole_frames_reason(&skylake_pre_dch), Some("legacy intel dx12"));
+    // Pre-31 Intel DX12 drivers (including Skylake 21.x/26.x and Iris Xe 30.0.101.1934) are guarded.
+    for (device, name, driver) in [
+        (0x1916, "Intel(R) HD Graphics 520", "21.20.16.4550"),
+        (0x1912, "Intel(R) HD Graphics 530", "26.20.100.8141"),
+        (0x9A49, "Intel(R) Iris(R) Xe Graphics", "30.0.101.1934"),
+    ] {
+        let pre_31 = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, device, name, driver);
+        assert_eq!(whole_frames_reason(&pre_31), Some("legacy intel dx12"), "expected whole frames for {name} ({driver})");
+    }
 
     // Modern Intel, NVIDIA, AMD on DX12 and all non-DX12 adapters stay on partial frames.
     let untouched = [
-        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1912, "Intel(R) HD Graphics 530", "26.20.100.8141"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1912, "Intel(R) HD Graphics 530", "31.0.101.2125"),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9A49, "Intel(R) Iris(R) Xe Graphics", "31.0.101.5590"),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9A49, "Intel(R) Iris(R) Xe Graphics", "0.0.0.0"),
         adapter(Backend::Dx12, DeviceType::DiscreteGpu, INTEL_VENDOR_ID, 0x56A0, "Intel(R) Arc(TM) A770 Graphics", "32.0.101.6078"),
@@ -431,9 +433,13 @@ fn legacy_intel_dx12_glyph_atlas_and_compact_policies_match_driver_and_device_ma
     let haswell_unknown = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x0412, "Intel(R) HD Graphics 4600", "0.0.0.0");
     assert_eq!(flags(&haswell_unknown), (true, true, true, true));
 
-    // Skylake on 26.20.100.x DCH allows partial present while keeping CPU fills and disabling T2T copy and compact glyphs.
+    // Skylake on 26.20.100.x DCH is below the major-31 partial-present floor and triggers all four.
     let hd520_dch26 = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1916, "Intel(R) HD Graphics 520", "26.20.100.8141");
-    assert_eq!(flags(&hd520_dch26), (false, true, true, true));
+    assert_eq!(flags(&hd520_dch26), (true, true, true, true));
+
+    // Iris Xe on 30.0.101.1934 forces whole frames and disables sub-4-byte T2T copy, keeping GPU fills and compact glyphs.
+    let iris_xe_30 = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9A49, "Intel(R) Iris(R) Xe Graphics", "30.0.101.1934");
+    assert_eq!(flags(&iris_xe_30), (true, true, false, false));
 
     // Skylake on modern 31.0.101.2125 triggers ONLY sub-4-byte T2T copy disablement.
     let hd520_31 = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1916, "Intel(R) HD Graphics 520", "31.0.101.2125");
@@ -496,9 +502,9 @@ fn direct_dx12_driver_info_adapter_shape_matches_wgpu_driver_shape() {
     assert_eq!(dx12_driver_version(&hd520_31), Some([31, 0, 101, 2125]));
     assert_eq!(flags(&hd520_31), (false, true, false, false));
 
-    // Skylake on direct_dx12 driver_info "26.20.100.8141" allows partial present, keeps CPU fills/no T2T/no compact.
+    // Skylake on direct_dx12 driver_info "26.20.100.8141" forces whole frames and keeps CPU fills/no T2T/no compact.
     let hd520_26 = direct(DeviceType::IntegratedGpu, 0x1916, "Intel(R) HD Graphics 520", "", "26.20.100.8141");
-    assert_eq!(flags(&hd520_26), (false, true, true, true));
+    assert_eq!(flags(&hd520_26), (true, true, true, true));
 
     // Non-zero driver_info wins over a placeholder "0.0.0.0" driver string.
     let zero_driver_real_info = direct(DeviceType::IntegratedGpu, 0x1916, "Intel(R) HD Graphics 520", "0.0.0.0", "21.20.16.4550");
