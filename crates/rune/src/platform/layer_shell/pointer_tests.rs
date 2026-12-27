@@ -58,6 +58,14 @@ fn send_pointer_enter(
     send_msg(tx, pointer_id, 5, &[])
 }
 
+fn send_pointer_leave(tx: &mut UnixStream, pointer_id: u32, serial: u32, surface_id: u32) -> std::io::Result<()> {
+    let mut payload = Vec::new();
+    push_u32(&mut payload, serial);
+    push_u32(&mut payload, surface_id);
+    send_msg(tx, pointer_id, 1, &payload)?;
+    send_msg(tx, pointer_id, 5, &[])
+}
+
 fn send_pointer_motion(tx: &mut UnixStream, pointer_id: u32, time: u32, x: i32, y: i32) -> std::io::Result<()> {
     let mut payload = Vec::new();
     push_u32(&mut payload, time);
@@ -366,6 +374,76 @@ fn held_press_across_keyboard_leave_emits_release_without_move_then_move_on_next
         describe(&h.drain_input()),
         vec!["move(140,60)", "button(true)", "button(false)"]
     );
+
+    h.finish();
+    Ok(())
+}
+
+#[test]
+fn pointer_leave_with_held_button_emits_cancel_and_clears_held_state() -> std::io::Result<()> {
+    let Some(mut h) = WireHarness::start("test-ptr-leave-cancel")? else {
+        return Ok(());
+    };
+
+    // 1. Leaving with no button held emits Leave, never Cancel.
+    send_pointer_enter(&mut h.server_tx, h.pointer_id, 1, h.surface_id, 10, 20)?;
+    assert_eq!(describe(&h.drain_input()), vec!["move(10,20)"]);
+    send_pointer_leave(&mut h.server_tx, h.pointer_id, 2, h.surface_id)?;
+    assert_eq!(describe(&h.drain_input()), vec!["leave"]);
+
+    // 2. Leaving after a completed press + release also emits Leave.
+    send_pointer_enter(&mut h.server_tx, h.pointer_id, 3, h.surface_id, 10, 20)?;
+    send_pointer_button(&mut h.server_tx, h.pointer_id, 4, 100, BTN_LEFT, PRESSED)?;
+    send_pointer_button(&mut h.server_tx, h.pointer_id, 5, 120, BTN_LEFT, RELEASED)?;
+    assert_eq!(
+        describe(&h.drain_input()),
+        vec!["move(10,20)", "move(10,20)", "button(true)", "button(false)"]
+    );
+    assert!(h.layer.state.pointer_buttons.is_empty());
+    send_pointer_leave(&mut h.server_tx, h.pointer_id, 6, h.surface_id)?;
+    assert_eq!(describe(&h.drain_input()), vec!["leave"]);
+
+    // 3. Leaving mid-drag with BTN_LEFT still held emits Cancel and clears held buttons.
+    send_pointer_enter(&mut h.server_tx, h.pointer_id, 7, h.surface_id, 20, 30)?;
+    send_pointer_button(&mut h.server_tx, h.pointer_id, 8, 200, BTN_LEFT, PRESSED)?;
+    send_pointer_motion(&mut h.server_tx, h.pointer_id, 210, 80, 30)?;
+    assert_eq!(
+        describe(&h.drain_input()),
+        vec!["move(20,30)", "move(20,30)", "button(true)", "move(80,30)"]
+    );
+    send_pointer_leave(&mut h.server_tx, h.pointer_id, 9, h.surface_id)?;
+    assert_eq!(
+        describe(&h.drain_input()),
+        vec!["cancel"],
+        "wl_pointer.leave with a button held must cancel the active gesture"
+    );
+    assert!(h.layer.state.pointer_buttons.is_empty());
+
+    // 4. A subsequent hover enter + leave must not emit a stale Cancel.
+    send_pointer_enter(&mut h.server_tx, h.pointer_id, 10, h.surface_id, 30, 40)?;
+    assert_eq!(describe(&h.drain_input()), vec!["move(30,40)"]);
+    send_pointer_leave(&mut h.server_tx, h.pointer_id, 11, h.surface_id)?;
+    assert_eq!(describe(&h.drain_input()), vec!["leave"]);
+
+    // 5. Releasing one of two held buttons still cancels if the other remains down on leave.
+    send_pointer_enter(&mut h.server_tx, h.pointer_id, 12, h.surface_id, 40, 50)?;
+    send_pointer_button(&mut h.server_tx, h.pointer_id, 13, 300, BTN_LEFT, PRESSED)?;
+    send_pointer_button(&mut h.server_tx, h.pointer_id, 14, 310, BTN_RIGHT, PRESSED)?;
+    send_pointer_button(&mut h.server_tx, h.pointer_id, 15, 320, BTN_LEFT, RELEASED)?;
+    let _ = h.drain_input();
+    send_pointer_leave(&mut h.server_tx, h.pointer_id, 16, h.surface_id)?;
+    assert_eq!(describe(&h.drain_input()), vec!["cancel"]);
+    assert!(h.layer.state.pointer_buttons.is_empty());
+
+    // 6. Dropping the seat's pointer capability while a button is held also emits Cancel.
+    let seat_id = h.layer.globals.seat_device_ids(3).expect("bound wl_seat").seat;
+    send_pointer_enter(&mut h.server_tx, h.pointer_id, 17, h.surface_id, 50, 60)?;
+    send_pointer_button(&mut h.server_tx, h.pointer_id, 18, 400, BTN_LEFT, PRESSED)?;
+    let _ = h.drain_input();
+    // Keyboard (2) | Touch (4), dropping Pointer (1).
+    send_msg(&mut h.server_tx, seat_id, 0, &6u32.to_ne_bytes())?;
+    assert_eq!(describe(&h.drain_input()), vec!["cancel"]);
+    assert!(h.layer.state.pointer_buttons.is_empty());
 
     h.finish();
     Ok(())

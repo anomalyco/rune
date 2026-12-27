@@ -1,0 +1,1 @@
+- Wayland layer surfaces: losing pointer focus (`wl_pointer.leave`, an unannounced focus switch on `enter`, or seat pointer teardown) while a mouse button is held now clears tracked per-seat buttons and emits `Input::Cancel` so active drags end as cancelled instead of staying stuck open. Fixes #12738.
