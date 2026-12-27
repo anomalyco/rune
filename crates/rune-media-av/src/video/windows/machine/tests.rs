@@ -282,8 +282,10 @@ fn audio_pause_seek_resume_sequence_holds_positions_with_zero_lead() {
     assert!((clock.pos - 4.2).abs() < 1e-9);
     assert!((clock.position(t4 + Duration::from_millis(600)) - 4.8).abs() < 1e-9);
 
-    // Clip-time mapping edge cases: non-looping exact end stays at duration; looping wraps.
+    // Clip-time mapping edge cases: non-looping clamps at/past duration; looping wraps.
     assert_eq!(audio_paused_clip_time(8.0, Some(8.0), false), 8.0);
+    assert_eq!(audio_paused_clip_time(8.05, Some(8.0), false), 8.0);
+    assert_eq!(audio_paused_clip_time(16.5, Some(8.0), false), 8.0);
     assert_eq!(audio_paused_clip_time(8.0, Some(8.0), true), 0.0);
     assert!((audio_paused_clip_time(10.5, Some(8.0), true) - 2.5).abs() < 1e-9);
     assert_eq!(audio_paused_clip_time(4.5, None, false), 4.5);

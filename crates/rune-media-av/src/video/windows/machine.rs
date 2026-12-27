@@ -115,12 +115,12 @@ pub(super) fn play_lead(kind: Kind, vsync_lead: f64) -> f64 {
 }
 
 /// Maps an audio clip's unwrapped paused time `at` to its clip-relative handle time
-/// (`Control::time`). Preserves `duration` at exact end when not looping, and wraps across loops
-/// with `rem_euclid` (matching `live_time`).
+/// (`Control::time`). Clamps to `duration` when not looping, and wraps across loops with
+/// `rem_euclid` (matching `live_time`).
 pub(super) fn audio_paused_clip_time(at: f64, duration: Option<f64>, looping: bool) -> f64 {
     let at = sanitize_non_neg(at);
     match duration.filter(|d| d.is_finite() && *d > 0.0) {
-        Some(duration) if !looping && at == duration => duration,
+        Some(duration) if !looping => at.min(duration),
         Some(duration) => at.rem_euclid(duration).min(duration),
         None => at,
     }
