@@ -109,6 +109,8 @@ pub(crate) struct WaylandState {
     pub(crate) xdg_activation: Option<XdgActivationV1>,
     #[cfg(feature = "wayland-full")]
     pub(crate) toplevel_icon_manager: Option<XdgToplevelIconManagerV1>,
+    #[cfg(feature = "wayland-full")]
+    pub(crate) color: Arc<Mutex<super::color::ColorManagerShared>>,
     pub(crate) xdg_output_manager: Option<(u32, ZxdgOutputManagerV1)>,
 
     pub(crate) monitors: Arc<Mutex<Vec<OutputInfo>>>,
@@ -152,6 +154,8 @@ impl WaylandState {
             xdg_activation: None,
             #[cfg(feature = "wayland-full")]
             toplevel_icon_manager: None,
+            #[cfg(feature = "wayland-full")]
+            color: Arc::new(Mutex::new(super::color::ColorManagerShared::default())),
             xdg_output_manager: None,
             monitors: Arc::new(Mutex::new(Vec::new())),
             outputs_generation: Arc::new(AtomicU64::new(1)),
@@ -524,6 +528,11 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 "xdg_toplevel_icon_manager_v1" => {
                     state.toplevel_icon_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 }
+                #[cfg(feature = "wayland-full")]
+                "wp_color_manager_v1" => {
+                    let mgr = registry.bind(name, version.min(1), qh, ());
+                    state.color.lock().unwrap_or_else(std::sync::PoisonError::into_inner).bind(name, mgr);
+                }
                 "zxdg_output_manager_v1" => {
                     let mgr: ZxdgOutputManagerV1 = registry.bind(name, version.min(3), qh, ());
                     {
@@ -568,6 +577,8 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
+                #[cfg(feature = "wayland-full")]
+                state.color.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_if_matching(name);
                 if state.xdg_output_manager.as_ref().is_some_and(|(mname, _)| *mname == name) {
                     if let Some((_, mgr)) = state.xdg_output_manager.take() {
                         mgr.destroy();

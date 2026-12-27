@@ -3,6 +3,7 @@
 //! Every surface creation path returns a typed `Result<VulkanSurface, CreateSurfaceError>` —
 //! Wayland surface creation never `.expect()` panics when `vkCreateWaylandSurfaceKHR` fails.
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -13,9 +14,9 @@ use super::{VulkanError, lock_unpoison};
 use super::device::{VulkanDevice, VulkanDeviceShared};
 use super::sync::VulkanQueue;
 use super::instance::{VulkanAdapter, VulkanInstance, VulkanInstanceShared};
-use super::swapchain::{AcquireOutcome, ActiveSwapchainConfig, VulkanSurfaceTexture, VulkanSwapchain, acquire_requires_recreate, present_requires_recreate};
+use super::swapchain::{AcquireOutcome, ActiveSwapchainConfig, VulkanSurfaceTexture, VulkanSwapchain, acquire_requires_recreate, present_requires_recreate, uses_pass_through_color_space, vk_color_space_to_flags};
 use crate::types::{
-    CompositeAlphaMode, CreateSurfaceError, PastPresentationTiming, PresentMode, SurfaceCapabilities, SurfaceColorSpaces,
+    CompositeAlphaMode, CreateSurfaceError, PastPresentationTiming, PresentMode, SurfaceCapabilities,
     SurfaceConfiguration, SurfaceFormatCapabilities, SurfaceStatus, TextureFormat, TextureUsages,
 };
 
@@ -36,12 +37,13 @@ enum SurfaceDestroyer {
 pub(crate) struct VulkanSurfaceHandle {
     pub(crate) raw: vk::SurfaceKHR,
     pub(crate) is_wayland: bool,
+    pub(crate) pass_through_color_space: AtomicBool,
     destroy: SurfaceDestroyer,
 }
 
 impl VulkanSurfaceHandle {
     pub(crate) fn new(instance: Arc<VulkanInstanceShared>, raw: vk::SurfaceKHR, is_wayland: bool) -> Self {
-        Self { raw, is_wayland, destroy: SurfaceDestroyer::Live { instance } }
+        Self { raw, is_wayland, pass_through_color_space: AtomicBool::new(false), destroy: SurfaceDestroyer::Live { instance } }
     }
 
     #[cfg(test)]
@@ -49,7 +51,7 @@ impl VulkanSurfaceHandle {
         raw: vk::SurfaceKHR,
         on_drop: impl FnOnce(vk::SurfaceKHR) + Send + Sync + 'static,
     ) -> Self {
-        Self { raw, is_wayland: false, destroy: SurfaceDestroyer::Hook(Some(Box::new(on_drop))) }
+        Self { raw, is_wayland: false, pass_through_color_space: AtomicBool::new(false), destroy: SurfaceDestroyer::Hook(Some(Box::new(on_drop))) }
     }
 }
 
@@ -441,17 +443,35 @@ impl VulkanSurface {
         device: &VulkanDevice,
         config: &SurfaceConfiguration,
     ) -> Result<(), VulkanError> {
-        {
+        let pass_through = self.surface_handle.pass_through_color_space.load(Ordering::Acquire);
+        let next_pt = uses_pass_through_color_space(config.color_space, pass_through);
+        let needs_handoff = {
             let _cfg = lock_unpoison(&self.config_lock);
-            if let SurfaceState::Active { swapchain, configured } = &*lock_unpoison(&self.state)
-                && configured.can_reuse(swapchain, &device.shared, config)
-            {
-                return Ok(());
+            if let SurfaceState::Active { swapchain, configured } = &*lock_unpoison(&self.state) {
+                if configured.can_reuse(swapchain, &device.shared, config, pass_through) {
+                    return Ok(());
+                }
+                self.surface_handle.is_wayland && configured.needs_wayland_color_handoff(next_pt)
+            } else {
+                false
             }
-        }
-        self.configure_with(&device.shared, config, |dev, cfg, old| {
+        };
+        let res = self.configure_with(&device.shared, config, |dev, cfg, old| {
             VulkanSwapchain::create(dev, &self.surface_handle, cfg, old)
-        })
+        });
+        // Synchronously drain a driver-tagged Wayland HDR swapchain before returning so WSI
+        // releases its `wp_color_management_surface_v1` before the host claims one.
+        if needs_handoff && res.is_ok() && wait_graphics_queue_idle(&device.shared) {
+            device.shared.sync.poll_completed(&device.shared).ok();
+            device.shared.sync.drain_surface_swapchains(&device.shared, self.surface_handle.raw);
+        }
+        res
+    }
+
+    /// Opts extended-range sRGB swapchains into `VK_COLOR_SPACE_PASS_THROUGH_EXT` on configure.
+    #[inline]
+    pub fn set_pass_through_color_space(&self, enabled: bool) {
+        self.surface_handle.pass_through_color_space.store(enabled, Ordering::Release);
     }
 
     pub(crate) fn configure_with<F>(
@@ -485,7 +505,7 @@ impl VulkanSurface {
             res
         };
         let (result, next) = match create_res {
-            Ok(Some(sc)) => (Ok(()), SurfaceState::Active { swapchain: Arc::new(sc), configured: ActiveSwapchainConfig::new(device.key, config.clone()) }),
+            Ok(Some(sc)) => (Ok(()), SurfaceState::Active { swapchain: Arc::new(sc), configured: ActiveSwapchainConfig::new(device.key, config.clone(), self.surface_handle.pass_through_color_space.load(Ordering::Acquire)) }),
             Ok(None) => (
                 Ok(()),
                 SurfaceState::Occluded {
@@ -592,7 +612,7 @@ impl VulkanSurface {
                     return Ok(Err(SurfaceStatus::Occluded));
                 };
                 let arc = Arc::new(created);
-                *lock_unpoison(&self.state) = SurfaceState::Active { swapchain: Arc::clone(&arc), configured: ActiveSwapchainConfig::new(device.key, config) };
+                *lock_unpoison(&self.state) = SurfaceState::Active { swapchain: Arc::clone(&arc), configured: ActiveSwapchainConfig::new(device.key, config, self.surface_handle.pass_through_color_space.load(Ordering::Acquire)) };
                 Ok(Ok(arc))
             }
         }
@@ -781,17 +801,5 @@ impl Drop for VulkanSurface {
             dev.sync.poll_completed(&dev).ok();
             dev.sync.drain_surface_swapchains(&dev, raw);
         }
-    }
-}
-
-fn vk_color_space_to_flags(cs: vk::ColorSpaceKHR) -> SurfaceColorSpaces {
-    match cs {
-        vk::ColorSpaceKHR::SRGB_NONLINEAR => SurfaceColorSpaces::SRGB,
-        vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT => SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
-        vk::ColorSpaceKHR::EXTENDED_SRGB_NONLINEAR_EXT => SurfaceColorSpaces::EXTENDED_SRGB,
-        vk::ColorSpaceKHR::DISPLAY_P3_NONLINEAR_EXT => SurfaceColorSpaces::DISPLAY_P3,
-        vk::ColorSpaceKHR::HDR10_ST2084_EXT => SurfaceColorSpaces::BT2100_PQ,
-        vk::ColorSpaceKHR::HDR10_HLG_EXT => SurfaceColorSpaces::BT2100_HLG,
-        _ => SurfaceColorSpaces::empty(),
     }
 }

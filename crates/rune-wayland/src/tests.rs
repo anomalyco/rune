@@ -74,9 +74,9 @@ fn wl_argument_and_array_abi_layout() {
 #[test]
 fn all_static_wl_interface_tables_are_consistent() {
     #[cfg(all(feature = "wayland", feature = "kde-blur"))]
-    assert_eq!(ALL_INTERFACES.len(), 93);
+    assert_eq!(ALL_INTERFACES.len(), 101);
     #[cfg(all(feature = "wayland", not(feature = "kde-blur")))]
-    assert_eq!(ALL_INTERFACES.len(), 91);
+    assert_eq!(ALL_INTERFACES.len(), 99);
     #[cfg(not(feature = "wayland"))]
     assert_eq!(ALL_INTERFACES.len(), 38);
     for iface in ALL_INTERFACES {
@@ -201,6 +201,19 @@ fn opcodes_signatures_and_destructors_match_spec() {
 
         let lock = ExtSessionLockV1::interface();
         assert!(lock.requests.iter().any(|r| r.name == "unlock_and_destroy" && r.is_destructor));
+
+        use super::wp::color_management::v1::client::{
+            wp_image_description_creator_params_v1::{self, WpImageDescriptionCreatorParamsV1},
+            wp_image_description_info_v1::{self, WpImageDescriptionInfoV1},
+        };
+        let creator = WpImageDescriptionCreatorParamsV1::interface();
+        let create_req = &creator.requests[wp_image_description_creator_params_v1::REQ_CREATE_OPCODE as usize];
+        assert_eq!(create_req.name, "create");
+        assert!(create_req.is_destructor);
+        let info = WpImageDescriptionInfoV1::interface();
+        let done_evt = &info.events[wp_image_description_info_v1::EVT_DONE_OPCODE as usize];
+        assert_eq!(done_evt.name, "done");
+        assert!(done_evt.is_destructor);
     }
 
     let dd = WlDataDevice::interface();

@@ -273,12 +273,18 @@ fn query_window_edr(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = allow_main_fallback;
-        let sample =
+        #[cfg(all(unix, not(any(target_os = "ios", target_os = "android"))))]
+        let wayland_sample =
+            win.and_then(|w| crate::window::surface::wayland_color::window_edr_headroom(&w.window));
+        #[cfg(not(all(unix, not(any(target_os = "ios", target_os = "android")))))]
+        let wayland_sample: Option<EdrHeadroom> = None;
+        let sample = wayland_sample.or_else(|| {
             win.and_then(|w| w.surface.as_ref())
                 .zip(gpu)
                 .and_then(|(surface, (gpu, _))| {
                     from_display_hdr_info(&surface.display_hdr_info(&gpu.adapter))
-                });
+                })
+        });
         EdrSample::from_query(has_surface && gpu.is_some(), sample)
     }
 }

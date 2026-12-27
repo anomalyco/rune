@@ -222,6 +222,8 @@ impl ActiveLoopBackend for WaylandActiveLoop {
             icon_manager: state.toplevel_icon_manager.clone(),
             #[cfg(feature = "wayland-full")]
             toplevel_icon: None,
+            #[cfg(feature = "wayland-full")]
+            color: super::color::WindowColorState::new(Arc::clone(&state.color), window_id, &wl_surface, &self.qh),
             size: initial_size,
             floating_size: initial_size,
             min_inner_size: attrs.min_inner_size.map(|s| s.to_logical::<u32>(1.0)),

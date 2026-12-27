@@ -52,6 +52,12 @@ const BUCKETS = {
     "zwp_keyboard_shortcuts_inhibit_manager_v1", "zwp_keyboard_shortcuts_inhibitor_v1",
   ],
   dmabuf: ["zwp_linux_dmabuf_v1", "zwp_linux_buffer_params_v1", "zwp_linux_dmabuf_feedback_v1"],
+  color: [
+    "wp_color_manager_v1", "wp_color_management_output_v1",
+    "wp_color_management_surface_v1", "wp_color_management_surface_feedback_v1",
+    "wp_image_description_creator_icc_v1", "wp_image_description_creator_params_v1",
+    "wp_image_description_v1", "wp_image_description_info_v1",
+  ],
   cursor: ["wp_cursor_shape_manager_v1", "wp_cursor_shape_device_v1"],
   pointer: [
     "wp_pointer_warp_v1",
@@ -83,7 +89,7 @@ const BUCKETS = {
 };
 
 // 8 core desktop protocols (38 interfaces) enabled by `rune-wayland`'s `wayland-core` feature.
-// The remaining 22 protocols (55 interfaces) in `TARGET_XMLS` are gated behind `wayland`.
+// The remaining 23 protocols (63 interfaces) in `TARGET_XMLS` are gated behind `wayland`.
 const CORE_PROTOCOLS = new Set([
   "wayland.xml",
   "xdg-shell.xml",
@@ -107,6 +113,7 @@ const TARGET_XMLS = [
   "xdg-activation-v1.xml",
   "xdg-dialog-v1.xml",
   "xdg-toplevel-icon-v1.xml",
+  "color-management-v1.xml",
   "cursor-shape-v1.xml",
   "fractional-scale-v1.xml",
   "pointer-warp-v1.xml",
@@ -611,6 +618,7 @@ function printUsage() {
 function main() {
   const args = process.argv.slice(2);
   let outArg = null;
+  let onlyBucket = null;
   let external = false;
   let cratePath = "rune_wayland";
   const imports = [];
@@ -626,6 +634,7 @@ function main() {
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--out") outArg = resolve(needValue(a, ++i));
+    else if (a === "--only") onlyBucket = needValue(a, ++i);
     else if (a === "--external") external = true;
     else if (a === "--crate-path") cratePath = needValue(a, ++i);
     else if (a === "--import") imports.push(needValue(a, ++i));
@@ -654,11 +663,17 @@ function main() {
   for (const name of CORE_PROTOCOLS) {
     if (!TARGET_XMLS.includes(name)) throw new Error(`unknown core protocol XML: ${name}`);
   }
+  if (onlyBucket !== null && !Object.hasOwn(BUCKETS, onlyBucket)) {
+    throw new Error(`unknown bucket: ${onlyBucket}`);
+  }
   const ifaceMap = new Map();
   const coreInterfaces = new Set();
   for (const name of TARGET_XMLS) {
     const p = xmlMap.get(name);
-    if (!p) throw new Error(`missing XML: ${name}`);
+    if (!p) {
+      if (onlyBucket !== null) continue;
+      throw new Error(`missing XML: ${name}`);
+    }
     const isCoreProtocol = CORE_PROTOCOLS.has(name);
     for (const iface of parseProtocolInterfaces(p, { skipCore: name === "wayland.xml" })) {
       if (isCoreProtocol) coreInterfaces.add(iface.name);
@@ -694,7 +709,10 @@ function main() {
   ].join("\n");
 
   const stats = {};
-  for (const [bucket, names] of Object.entries(BUCKETS)) {
+  const bucketEntries = onlyBucket !== null
+    ? [[onlyBucket, BUCKETS[onlyBucket]]]
+    : Object.entries(BUCKETS);
+  for (const [bucket, names] of bucketEntries) {
     const isMixed =
       names.some((n) => coreInterfaces.has(n)) && names.some((n) => !coreInterfaces.has(n));
     const body = names.map((n) => {
@@ -708,6 +726,11 @@ function main() {
     const content = (isMixed ? mixedHeader : header) + body + "\n";
     writeFileSync(join(outDir, `${bucket}.rs`), content);
     stats[`${bucket}.rs`] = content.split("\n").length - 1;
+  }
+
+  if (onlyBucket !== null) {
+    console.log(JSON.stringify({ onlyBucket, totalInterfaces: assigned.size, stats }, null, 2));
+    return;
   }
 
   const unassigned = [...ifaceMap.keys()].filter((k) => !assigned.has(k));

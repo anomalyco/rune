@@ -2,8 +2,8 @@
 //! directly by `dlopen("libwayland-client.so.0")`.
 //!
 //! Enabling `wayland-core` compiles the client runtime and the 8 core desktop protocols (38
-//! interfaces); enabling `wayland` (which implies `wayland-core`) adds the remaining 22 extended
-//! protocols (55 interfaces, for 30 protocols / 93 interfaces total).
+//! interfaces); enabling `wayland` (which implies `wayland-core`) adds the remaining 23 extended
+//! protocols (63 interfaces, for 31 protocols / 101 interfaces total).
 //!
 //! Replaces `wayland-client`, `wayland-backend`, `wayland-scanner`, `wayland-protocols*`,
 //! `wayland-sys`, `quick-xml`, `scoped-tls`, and `downcast-rs` while preserving genuine
@@ -197,9 +197,22 @@ pub mod xdg {
 }
 
 /// `wp` / `zwp` protocol family (3 protocols in `wayland-core`: `viewporter`, `cursor-shape`,
-/// `fractional-scale`; 11 extended protocols behind `wayland`).
+/// `fractional-scale`; 12 extended protocols behind `wayland`).
 #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm")), any(feature = "wayland", feature = "wayland-core")))]
 pub mod wp {
+    #[cfg(feature = "wayland")]
+    pub mod color_management {
+        pub mod v1 {
+            pub mod client {
+                pub use crate::proto::all::{
+                    wp_color_management_output_v1, wp_color_management_surface_feedback_v1,
+                    wp_color_management_surface_v1, wp_color_manager_v1,
+                    wp_image_description_creator_icc_v1, wp_image_description_creator_params_v1,
+                    wp_image_description_info_v1, wp_image_description_v1,
+                };
+            }
+        }
+    }
     pub mod viewporter {
         pub mod client {
             pub use crate::proto::all::{wp_viewport, wp_viewporter};

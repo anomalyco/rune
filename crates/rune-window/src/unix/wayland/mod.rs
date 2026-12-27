@@ -2,6 +2,8 @@
 //!
 //! Zero `smithay-client-toolkit`, zero `calloop`, zero `wayland-cursor`, zero `xcursor`.
 
+#[cfg(feature = "wayland-full")]
+pub(crate) mod color;
 pub(crate) mod cursor;
 pub(crate) mod dispatch;
 pub(crate) mod event_loop;
@@ -70,6 +72,8 @@ impl DisplayBackend for WaylandOwnedDisplay {
     }
 }
 
+#[cfg(all(test, feature = "wayland-full"))]
+mod color_tests;
 #[cfg(test)]
 mod event_loop_tests;
 #[cfg(test)]
