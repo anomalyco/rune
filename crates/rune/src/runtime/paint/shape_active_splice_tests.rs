@@ -192,14 +192,14 @@ fn active_shape_only_splice_skips_build_for_fixed_len_live_shape_and_live_rev_wi
     assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 4);
     assert_bit_identical(&rt, &make_fresh(next_ls5, 3, 2), "Live fallback with dirty passive");
 
-    // 4. Variable-length active update (4 -> 6 bars) fails closed BEFORE mutating anything.
+    // 4. Variable-length active update (4 -> 6 bars) splices in place with bit parity.
     let grown_ls = fixed_bars(6, 6, 180.0, 28.0, BAR_A, Shape::new());
     assert!(ls.set(grown_ls.clone()));
     let build_before_varlen = rt.core().tree.build_gen;
     assert!(!rt.frame(1.0 / 60.0));
-    assert_eq!(rt.core().tree.build_gen, build_before_varlen + 1, "length delta must fail closed");
-    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 4);
-    assert_bit_identical(&rt, &make_fresh(grown_ls, 3, 2), "variable-length fallback");
+    assert_eq!(rt.core().tree.build_gen, build_before_varlen, "length delta should splice in place");
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 5);
+    assert_bit_identical(&rt, &make_fresh(grown_ls, 3, 2), "variable-length active splice");
 
     // 5. Subsequent PaintKeep strict_check verifies zero bookkeeping drift after splices.
     #[cfg(debug_assertions)]

@@ -1,0 +1,1 @@
+- **Broader in-place splicing for live shapes (`LiveShape` / `LiveRev`).** Active shape updates now share `splice_versioned_leaves`, supporting changed instance counts, plain faded-parent layers, and resting spatial scopes (such as stationary scroll views) without falling back to a full-window paint walk (#11929).

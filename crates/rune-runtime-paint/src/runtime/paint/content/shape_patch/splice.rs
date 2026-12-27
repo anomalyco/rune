@@ -14,6 +14,7 @@ use super::*;
 #[doc(hidden)] pub enum SplicePass {
     PromoteHeldPaint,
     PassiveFrame,
+    ActiveFrame,
 }
 
 struct PreparedSplice {
@@ -112,6 +113,12 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
     }
 
     fn splice_versioned_leaves(&mut self, pass: SplicePass) -> bool {
+        let active_pass = pass == SplicePass::ActiveFrame;
+        let mode = if active_pass {
+            self.paint.passive_shape_mode
+        } else {
+            crate::el::PassiveShapeMode::Live
+        };
         let has_loops = self.paint.fast.get().is_some_and(|fast| fast.had_painted_loop) || self.paint.animated_icons_shown();
         if !self.quiet_splice_frame_preconditions() {
             return false;
@@ -129,6 +136,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
         let mut patches: Vec<PreparedSplice> =
             Vec::with_capacity(self.tree.versioned_shape_nodes.len());
         let mut ok = true;
+        let mut any_spatial = false;
 
         for &i in &self.tree.versioned_shape_nodes {
             let Some(n) = self.tree.get_node(i) else {
@@ -139,13 +147,32 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 ok = false;
                 break;
             };
-            if self.shape_painted_rev(n.id, n.epoch) == Some(sb.current_rev()) {
-                continue;
-            }
-            if pass == SplicePass::PassiveFrame && sb.is_active() {
-                ok = false;
-                break;
-            }
+            let target_rev = if active_pass {
+                if !sb.is_active() {
+                    if mode == crate::el::PassiveShapeMode::Live
+                        && self.shape_painted_rev(n.id, n.epoch) != Some(sb.current_rev())
+                    {
+                        ok = false;
+                        break;
+                    }
+                    continue;
+                }
+                let snapped = sb.frame_rev().unwrap_or_else(|| sb.current_rev());
+                if self.shape_painted_rev(n.id, n.epoch) == Some(snapped) {
+                    continue;
+                }
+                snapped
+            } else {
+                let cur = sb.current_rev();
+                if self.shape_painted_rev(n.id, n.epoch) == Some(cur) {
+                    continue;
+                }
+                if pass == SplicePass::PassiveFrame && sb.is_active() {
+                    ok = false;
+                    break;
+                }
+                cur
+            };
             let Some((rec_id, rec_len, rec_inst, rec_inh, rec_keep)) =
                 self.paint.keep.or_init().leaf_splice_info(i)
             else {
@@ -156,6 +183,29 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 ok = false;
                 break;
             };
+            let (Some(pres), Some(inh)) = (
+                self.scene_presented_at(i, n.id),
+                self.paint.inh_scratch.get(i).copied(),
+            ) else {
+                ok = false;
+                break;
+            };
+            let in_cached_subtree = active_pass
+                && self.tree.has_cache
+                && self.paint.cache_inside_scratch.get(i).copied().unwrap_or(true);
+            let ancestor_blurred = active_pass && slot.in_open_layer && {
+                let mut cur = n.parent();
+                let mut blurred = false;
+                while let Some(p) = cur {
+                    let Some(pn) = self.tree.get_node(p) else { blurred = true; break; };
+                    if pn.vis.cold.get().and_then(|vc| vc.rare.get()).is_some_and(|vr| vr.blur != 0.0) {
+                        blurred = true;
+                        break;
+                    }
+                    cur = pn.parent();
+                }
+                blurred
+            };
             if rec_id != n.id
                 || rec_len != 1
                 || slot.epoch != n.epoch
@@ -164,12 +214,18 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 || slot.srgb != srgb
                 || slot.in_open_cycle
                 || slot.in_retained_capture
-                || self.scene_presented_at(i, n.id).is_none()
-                || self
-                    .paint
-                    .inh_scratch
-                    .get(i)
-                    .is_none_or(|inh| inh.in_cache() || inh.skip_paint() || inh.anchor_hidden())
+                || inh.in_cache()
+                || inh.skip_paint()
+                || inh.anchor_hidden()
+                || (active_pass
+                    && (slot.isolate_sensitive
+                        || slot.emit.direct_turn.is_some()
+                        || !slot.emit.cover_is_none
+                        || self.paint.inh_mod_of(&inh).turn != 0
+                        || self.paint.inh_cold_of(&inh).blur != 0.0
+                        || in_cached_subtree
+                        || ancestor_blurred
+                        || pres.draw.to_bits() != slot.emit.draw.to_bits()))
             {
                 ok = false;
                 break;
@@ -186,7 +242,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                     i,
                     n.id,
                     n.epoch,
-                    sb.current_rev(),
+                    target_rev,
                     sb.is_active(),
                 ));
                 continue;
@@ -206,8 +262,8 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             }
             let old_len = base_end - base_start;
             let (abs_start, abs_end) = (base_start, base_end);
-            // Freshly emitted scratch instances are untagged; fall back when inside a spatial scope.
-            if self.paint.spatial.cur_sid_of(i) != 0
+            let cur_sid = self.paint.spatial.cur_sid_of(i);
+            if (cur_sid != 0 && (slot.in_open_layer || self.paint.spatial.has_chained_fade(cur_sid)))
                 || (has_loops
                     && self
                         .paint
@@ -219,9 +275,14 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 ok = false;
                 break;
             }
-            sb.clear_frame_rev();
-            let new_shape = sb.resolve(slot.emit.shape_size, s, crate::el::PassiveShapeMode::Live);
-            let spliced_rev = sb.take_resolved_rev().unwrap_or_else(|| sb.current_rev());
+            let (new_shape, spliced_rev) = if active_pass {
+                let sh = sb.resolve(slot.emit.shape_size, s, mode);
+                (sh, sb.resolved_rev().unwrap_or(target_rev))
+            } else {
+                sb.clear_frame_rev();
+                let sh = sb.resolve(slot.emit.shape_size, s, crate::el::PassiveShapeMode::Live);
+                (sh, sb.take_resolved_rev().unwrap_or_else(|| sb.current_rev()))
+            };
             let new_overlaps = new_shape.as_deref().is_some_and(crate::Shape::overlaps);
             if slot.isolate_sensitive && new_overlaps != slot.had_overlaps {
                 ok = false;
@@ -324,13 +385,34 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 break;
             }
             apply_shape_post(&mut scratch[scratch_start..scratch_end], &slot.post, srgb);
-            if slice_overlaps_host_dot_cycles(
-                &scratch[scratch_start..scratch_end],
-                self.paint.host_dot_cycles(),
-            ) || slice_overlaps_host_carets(
-                &scratch[scratch_start..scratch_end],
-                self.paint.host_carets(),
-            ) {
+            if cur_sid != 0 {
+                if wrapped_in_layer {
+                    ok = false;
+                    break;
+                }
+                for inst in &mut scratch[scratch_start..scratch_end] {
+                    match inst.kind() {
+                        Some(Kind::Layer | Kind::LayerEnd | Kind::BackdropBlur | Kind::Effect) => {
+                            ok = false;
+                            break;
+                        }
+                        Some(k) => inst.params[1] = rune_paint::pack_kind_spatial(k, cur_sid),
+                        None => {}
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                any_spatial = true;
+            }
+            let host_dots = self.paint.host_dot_cycles();
+            let host_carets = self.paint.host_carets();
+            if slice_overlaps_host_dot_cycles(&scratch[scratch_start..scratch_end], host_dots)
+                || slice_overlaps_host_carets(&scratch[scratch_start..scratch_end], host_carets)
+                || (active_pass
+                    && (slice_overlaps_host_dot_cycles(&base_insts[abs_start..abs_end], host_dots)
+                        || slice_overlaps_host_carets(&base_insts[abs_start..abs_end], host_carets)))
+            {
                 ok = false;
                 break;
             }
@@ -353,14 +435,16 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             });
         }
 
-        if !ok {
+        if !ok || (active_pass && (patches.is_empty() || !self.images.all_shown_current())) {
             scratch.clear();
             if scratch.capacity() > 0 { self.paint.fast.or_insert().splice_scratch = scratch; }
             return false;
         }
 
         let (pre_paint, pre_len) = (self.paint_count(), self.instances.len());
-        self.paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
+        if !active_pass {
+            self.paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
+        }
         // Apply highest instance offset first so earlier `abs_start..abs_end` and
         // `base_start..base_end` spans stay valid even under `last_build_tree_order`.
         rune_core::sort::small_sort_unstable_by(&mut patches, |a, b| {
@@ -570,8 +654,11 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 }
             }
         }
-        if any_active {
+        if any_active && !active_pass {
             if let Some(fast) = self.paint.fast.get_mut() { fast.clear_idle_stamp(); }
+        }
+        if any_spatial || (any_delta && !self.paint.spatial.draw_chunks.is_empty()) {
+            self.paint.spatial.clear_draw_chunks(true);
         }
         // Advance `cycles.paint` so web `arm_cycle` / renderer `held_paint` never reuse a
         // pre-splice paint id; preserve `CyclePaint` slots when zero-shift spliced beside loops.
@@ -587,7 +674,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             false,
             pass == SplicePass::PromoteHeldPaint,
         );
-        if pass == SplicePass::PassiveFrame {
+        if matches!(pass, SplicePass::PassiveFrame | SplicePass::ActiveFrame) {
             let total = self.tree.live_len();
             let misses = patches.len().min(total);
             self.paint.keep.or_insert().frame_hits = (total - misses).min(u32::MAX as usize) as u32;
@@ -596,7 +683,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
         scratch.clear();
         if scratch.capacity() > 0 { self.paint.fast.or_insert().splice_scratch = scratch; }
         #[cfg(any(test, feature = "test-helpers"))]
-        {
+        if !active_pass {
             self.paint.fast.or_insert().last_repaint_spliced = true;
         }
         true
