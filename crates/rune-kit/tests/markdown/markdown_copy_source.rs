@@ -185,8 +185,9 @@ fn copy_source_with_and_source_map_resolve_partial_and_cross_block_offsets() {
     let clipboard = rune::clipboard::memory();
     rt.use_clipboard(&clipboard);
 
+    let item0 = rt.elements().into_iter().find(|e| e.path.ends_with("note/b1/i0/#1/b0")).expect("item 0").path;
     let got = copy(&mut rt, &clipboard, |tx| {
-        tx.select_text_span("note/b0", 5, "note/b1/i0/#1/b0", 15);
+        tx.select_text_span("note/b0", 5, item0, 15);
     });
     assert_eq!(got, "steps\n\n- Land **#276** first");
 }

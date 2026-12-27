@@ -19,6 +19,7 @@ use crate::android::zip::{
 };
 use crate::android::{AndroidAbi, AndroidBuildArgs, AndroidCommand, HostOs};
 use crate::args::{Command, parse};
+use crate::config::strip_windows_verbatim;
 
 static JNI_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -33,7 +34,7 @@ impl TempDir {
         ));
         fs::remove_dir_all(&dir).ok();
         fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(strip_windows_verbatim(fs::canonicalize(&dir).unwrap_or(dir)))
     }
 
     fn path(&self) -> &Path {
@@ -252,8 +253,6 @@ fn jni_libs_discovery_validates_layout_collisions_and_deduplicates_same_dir() {
 #[cfg(unix)]
 #[test]
 fn jni_libs_rejects_broken_symlinks_invalid_filenames_and_non_utf8_so_entries() {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;
 
     let tmp = TempDir::new("unix-hardening");
@@ -360,19 +359,26 @@ fn jni_libs_rejects_broken_symlinks_invalid_filenames_and_non_utf8_so_entries() 
     }
 
     // 8. Non-UTF-8 `.so` filenames inside `<dir>/<abi>` and at top-level `<dir>` fail fast.
-    let non_utf8_name = OsStr::from_bytes(b"lib\xff.so");
-    let non_utf8_abi = root.join("non-utf8-abi");
-    fs::create_dir_all(non_utf8_abi.join("arm64-v8a")).unwrap();
-    fs::write(non_utf8_abi.join("arm64-v8a").join(non_utf8_name), b"\x7fELF").unwrap();
-    let err = collect_jni_libs_for_abi(&[non_utf8_abi], AndroidAbi::Arm64V8a, "libdemo.so")
-        .unwrap_err();
-    assert!(err.message.contains("non-UTF-8"), "got: {}", err.message);
+    // Apple filesystems (APFS/HFS+) reject non-UTF-8 filenames with EILSEQ at creation time.
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
 
-    let non_utf8_top = root.join("non-utf8-top");
-    fs::create_dir_all(&non_utf8_top).unwrap();
-    fs::write(non_utf8_top.join(non_utf8_name), b"\x7fELF").unwrap();
-    let err = validate_jni_lib_dirs(&[non_utf8_top]).unwrap_err();
-    assert!(err.message.contains("non-UTF-8"), "got: {}", err.message);
+        let non_utf8_name = OsStr::from_bytes(b"lib\xff.so");
+        let non_utf8_abi = root.join("non-utf8-abi");
+        fs::create_dir_all(non_utf8_abi.join("arm64-v8a")).unwrap();
+        fs::write(non_utf8_abi.join("arm64-v8a").join(non_utf8_name), b"\x7fELF").unwrap();
+        let err = collect_jni_libs_for_abi(&[non_utf8_abi], AndroidAbi::Arm64V8a, "libdemo.so")
+            .unwrap_err();
+        assert!(err.message.contains("non-UTF-8"), "got: {}", err.message);
+
+        let non_utf8_top = root.join("non-utf8-top");
+        fs::create_dir_all(&non_utf8_top).unwrap();
+        fs::write(non_utf8_top.join(non_utf8_name), b"\x7fELF").unwrap();
+        let err = validate_jni_lib_dirs(&[non_utf8_top]).unwrap_err();
+        assert!(err.message.contains("non-UTF-8"), "got: {}", err.message);
+    }
 }
 
 #[test]

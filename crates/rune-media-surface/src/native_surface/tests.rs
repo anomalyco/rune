@@ -161,9 +161,22 @@ impl Offscreen {
     }
 
     pub(super) fn read(&self, device: &rune_gpu::Device) -> Vec<u8> {
+        self.read_inner(device, None)
+    }
+
+    fn read_inner(&self, device: &rune_gpu::Device, gpu: Option<&Gpu>) -> Vec<u8> {
         let slice = self.buffer.slice(..);
-        slice.map_async(rune_gpu::MapMode::Read, |_| {});
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(rune_gpu::MapMode::Read, move |res| {
+            tx.send(res).ok();
+        });
         device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
+        if let Some(gpu) = gpu {
+            gpu.assert_alive();
+        }
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("map_async callback did not run")
+            .expect("map_async readback");
         let row = (self.width * 4) as usize;
         let stride = self.padded_row as usize;
         let out = {
@@ -239,7 +252,7 @@ pub(super) fn render(gpu: &Gpu, renderer: &mut SurfaceRenderer, draws: &[Surface
     }
     target.copy(&mut encoder);
     renderer.submit(&gpu.queue, encoder);
-    let pixels = target.read(&gpu.device);
+    let pixels = target.read_inner(&gpu.device, Some(gpu));
     for _ in draws {
         gpu.wait(&completion, std::time::Duration::from_secs(10)).expect("frame completion");
     }
