@@ -265,6 +265,8 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
             s.case,
             Case::FoldedSingleOpacity | Case::WrappedSingleCutout
         );
+        // Overlap the two bars in OpacityDirectMulti so disjoint translucent folding keeps KIND_LAYER.
+        let second_x = if matches!(s.case, Case::OpacityDirectMulti) { 10.0 } else { 44.0 };
         let chart = el().key("chart").size(100.0, 24.0).shape_with_rev(
             Rc::clone(&s.rev),
             move |[_w, h], _, sh| {
@@ -273,7 +275,7 @@ fn loop_step_zero_shift_shape_splice_inside_open_layer_and_rejects_hazards() {
                 if single_bar {
                     sh
                 } else {
-                    sh.rect([44.0, 2.0, 12.0 + r * 4.0, h - 4.0], BAR_B)
+                    sh.rect([second_x, 2.0, 12.0 + r * 4.0, h - 4.0], BAR_B)
                 }
             },
         );

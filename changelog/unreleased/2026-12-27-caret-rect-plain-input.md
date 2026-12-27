@@ -1,0 +1,1 @@
+- Fix a debug panic (and missing grapheme-cluster lookup for block/underline carets) when computing drop, highlight, and paint-snapshot caret rectangles on plain `text_input` fields by passing the sibling `InputSpec` display text (or masked snapshot text for secure inputs) to `caret_rect_for_content`.

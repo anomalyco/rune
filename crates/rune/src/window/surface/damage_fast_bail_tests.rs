@@ -76,7 +76,8 @@ fn complete_pane_swap_bails_early_and_matches_middle_union() {
     let size = (1200u32, 900u32);
     let n = 2000usize;
 
-    // Localized disjoint 2000 -> 2000 swap (< MOST): matches middle_union and hashes only ~MANY + 1 per side.
+    // Localized disjoint 2000 -> 2000 swap (< MOST): equal-length Bloom fast-bail matches
+    // middle_union without populating Scratch's hash vectors or counts map.
     let old_local: Vec<Instance> = (0..n)
         .map(|i| mk_glyph(20.0 + (i % 40) as f32 * 7.0, 20.0 + (i / 40) as f32 * 9.0, i as f32))
         .collect();
@@ -89,11 +90,9 @@ fn complete_pane_swap_bails_early_and_matches_middle_union() {
 
     let mut s = Scratch::default();
     assert_eq!(changed(&old_local, &new_local, size, &mut s), expected);
-    assert_eq!(s.old.len(), MANY + 1);
-    assert_eq!(s.new.len(), MANY);
-    assert_eq!(s.counts_len(), 2 * MANY + 1);
+    assert_eq!((s.old.len(), s.new.len(), s.counts_len()), (0, 0, 0));
 
-    // Window-spanning disjoint 2000 -> 2000 swap (> MOST): returns Area::Many after ~MANY + 1 hashes.
+    // Window-spanning disjoint 2000 -> 2000 swap (> MOST): Bloom-bails directly to Area::Many.
     let old_full: Vec<Instance> = (0..n)
         .map(|i| mk_glyph((i % 60) as f32 * 19.0, (i / 60) as f32 * 25.0, i as f32))
         .collect();
@@ -101,8 +100,16 @@ fn complete_pane_swap_bails_early_and_matches_middle_union() {
         .map(|i| mk_glyph((i % 60) as f32 * 19.0 + 1.0, (i / 60) as f32 * 25.0 + 1.0, (i + n) as f32))
         .collect();
     assert_eq!(changed(&old_full, &new_full, size, &mut s), Area::Many);
-    assert_eq!(s.old.len(), MANY + 1);
-    assert_eq!(s.new.len(), MANY);
+    assert_eq!((s.old.len(), s.new.len(), s.counts_len()), (0, 0, 0));
+
+    // Unequal-length disjoint 1999 -> 2000 swap skips the equal-length Bloom path and exercises
+    // the general streaming early bail (~MANY + 1 hashes per side).
+    let expected_unequal = middle_union(&old_local[..n - 1], &new_local, 0, 0, size, &mut clip, Area::Many);
+    let mut s_gen = Scratch::default();
+    assert_eq!(changed(&old_local[..n - 1], &new_local, size, &mut s_gen), expected_unequal);
+    assert_eq!(s_gen.old.len(), MANY + 1);
+    assert_eq!(s_gen.new.len(), MANY);
+    assert_eq!(s_gen.counts_len(), 2 * MANY + 1);
 
     // Interleaved identical chrome dividers inside the first `MANY` slots still bail early.
     let mut old_div = old_local.clone();

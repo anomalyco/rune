@@ -463,7 +463,13 @@ fn fade_keep_rejects_sensitive_and_threshold_cases() {
                 .gap(4.0)
                 .opacity(*alpha)
                 .child(row().key("hov").size(60.0, 32.0).fill(rgb(0.2, 0.2, 0.2)).hover(rgb(0.8, 0.2, 0.2)))
-                .child(col().key("plain").size(60.0, 24.0).fill(rgb(0.2, 0.4, 0.6))),
+                .child(
+                    col()
+                        .key("plain")
+                        .size(60.0, 24.0)
+                        .fill(rgb(0.2, 0.4, 0.6))
+                        .child(el().key("plain-child").size(20.0, 10.0).fill(Color::WHITE)),
+                ),
         )
     }
     let (mut strict, mut copy, mut fresh) = new_triple(0.3_f32, hover_view, (240.0, 160.0));
