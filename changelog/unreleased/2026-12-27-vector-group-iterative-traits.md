@@ -1,0 +1,1 @@
+- **Vector: make `VectorGroup` and `VectorNode` `Drop`, `Clone`, `PartialEq`, and `Debug` iterative (#12129).** Replace recursive derives and drop glue with explicit-stack implementations in `crates/rune-vector/src/scene/iter_traits.rs` so deeply nested vector trees cannot overflow the call stack.
