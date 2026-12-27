@@ -39,8 +39,17 @@ const built = readFileSync(join(dir, "index.html"), "utf8")
 
 // Build the interactive rune-kit component gallery directly into assets/components/ so it stays
 // out of the home page's bundle while deploying under /rune/components/.
-const gallerySize = values["no-opt"] ? {} : { CARGO_PROFILE_RELEASE_OPT_LEVEL: "s", CARGO_PROFILE_RELEASE_LTO: "thin" }
-await $`scripts/web-build.sh kit-gallery --out ${join(dir, "components")} --no-html ${opt}`
+// Cloudflare Workers enforces a 25 MiB raw asset limit, so optimize the gallery for raw wasm size.
+const gallerySize = values["no-opt"]
+  ? {}
+  : {
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "z",
+      CARGO_PROFILE_RELEASE_LTO: "fat",
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1",
+      CARGO_PROFILE_RELEASE_PANIC: "abort",
+    }
+const galleryOpt = values["no-opt"] ? [] : ["--opt", "--opt-by", "raw"]
+await $`scripts/web-build.sh kit-gallery --out ${join(dir, "components")} --no-html ${galleryOpt}`
   .cwd(repo)
   .env({ ...env, ...gallerySize })
 const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;")

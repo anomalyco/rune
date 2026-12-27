@@ -94,7 +94,7 @@ rune bundle
 
 See [`crates/rune-cli/README.md`](crates/rune-cli/README.md) for `rune new`, `rune dev`, `rune bundle`, `rune check`, `rune doctor`, and `rune.toml` / `[package.metadata.rune.*]` options.
 
-[Docs](crates/rune/README.md) · [Migrating from React](REACT.md) · [Moving from Electron](ELECTRON.md) · [CLI](crates/rune-cli/README.md) · [Components](crates/rune-kit/README.md) · [Live Component Gallery](https://anoma.ly/rune/components/) · [Examples](examples) · [Changelog](CHANGELOG.md)
+[Docs](crates/rune/README.md) · [API Index](docs/api-index.md) · [Architecture](ARCHITECTURE.md) · [Components](crates/rune-kit/README.md) · [Component Gallery](examples/kit-gallery) · [CLI](crates/rune-cli/README.md) · [Web](WEB.md) · [iOS](IOS.md) · [Android](ANDROID.md) · [Migrating from React](REACT.md) · [Moving from Electron](ELECTRON.md) · [Examples](examples) · [Changelog](CHANGELOG.md)
 
 ## Contributing
 
