@@ -938,3 +938,56 @@ fn loop_spatial_patch_handles_scrolled_empty_revert_and_fail_closed() {
         assert_eq!(rt.core().paint.spatial.last_damage_gen, 0);
     });
 }
+
+#[test]
+fn full_build_scroll_with_dirty_sibling_emits_scroll_blit_and_guards_bg() {
+    fn sibling_view(tick: &u32, _: &mut Cx<u32>) -> El {
+        let color = if *tick % 2 == 0 { rgb(0.2, 0.4, 0.8) } else { rgb(0.85, 0.3, 0.2) };
+        col()
+            .size(200.0, 200.0)
+            .child(rows_el(200.0, 160.0, 24))
+            .child(el().key("dot").size(2.0, 2.0).shrink_by(0.0).fill(color))
+    }
+    fn bg_change_view(tick: &u32, _: &mut Cx<u32>) -> El {
+        let bg = if *tick % 2 == 0 { rgb(0.1, 0.1, 0.15) } else { rgb(0.3, 0.15, 0.1) };
+        col().size(200.0, 200.0).fill(bg).child(rows_el(200.0, 160.0, 24))
+    }
+    with_spatial_nodes_enabled(true, || {
+        for (scale, px, dy) in [(1.0_f32, 200_u32, 16.0_f64), (1.75_f32, 350_u32, 12.0_f64)] {
+            let mut rt = Runtime::new(0u32, sibling_view, (200.0, 200.0), Env::new(true, scale));
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            let mut damage = Damage::default();
+            let _ = plan_rt(&mut damage, &rt, px, px, true);
+            let mut retained = render_cpu(&rt, px, px);
+            for (step, y) in [dy, dy * 2.0, dy].into_iter().enumerate() {
+                rt.state = (step as u32) + 1;
+                rt.invalidate();
+                set_scroll_y(&mut rt, "vp", y);
+                rt.frame(1.0 / 60.0);
+                let hints = *rt.damage_hints().expect("full-build scroll hints");
+                assert!(hints.scroll_blit.is_some(), "scale={scale} step={step}: {hints:?}");
+                let fresh = render_cpu(&rt, px, px);
+                assert_hints_oracle(&retained, &fresh, px, px, &hints, "full-build scroll");
+                let plan = plan_rt(&mut damage, &rt, px, px, true);
+                assert!(matches!(plan, Plan::ScrollBlit { .. }), "scale={scale} got {plan:?}");
+                apply_plan_and_assert(&mut retained, &fresh, px, px, &plan, "full-build scroll");
+            }
+        }
+        let mut rt = Runtime::new(0u32, bg_change_view, (200.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let mut damage = Damage::default();
+        let _ = plan_rt(&mut damage, &rt, 200, 200, true);
+        let mut retained = render_cpu(&rt, 200, 200);
+        rt.state = 1;
+        rt.invalidate();
+        set_scroll_y(&mut rt, "vp", 16.0);
+        rt.frame(1.0 / 60.0);
+        let hints = *rt.damage_hints().expect("bg-change hints");
+        assert!(hints.scroll_blit.is_none(), "changed bg must not ScrollBlit: {hints:?}");
+        let fresh = render_cpu(&rt, 200, 200);
+        let plan = plan_rt(&mut damage, &rt, 200, 200, true);
+        apply_plan_and_assert(&mut retained, &fresh, 200, 200, &plan, "bg-change scroll");
+    });
+}
