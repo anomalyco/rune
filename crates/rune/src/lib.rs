@@ -654,6 +654,10 @@ pub use open_url::instance::{LaunchArgs, release_instance, single_instance, url_
 pub use open_url::scheme::{
     ClaimUrlScheme, RegisterUrlScheme, RestoreUrlScheme, UrlSchemeError, UrlSchemeHandler,
     UrlSchemeRestore, UrlSchemeRestoreToken, UrlSchemeStatus, UrlSchemeStatusFuture,
+    claim_url_scheme, claim_url_scheme_blocking, register_url_scheme,
+    register_url_scheme_blocking, restore_url_scheme, restore_url_scheme_blocking,
+    unregister_url_scheme, unregister_url_scheme_blocking, url_scheme_status,
+    url_scheme_status_blocking,
 };
 #[cfg(feature = "full-runtime")]
 pub use open_url::{HistoryAction, HistoryRequest, OpenUrlError};

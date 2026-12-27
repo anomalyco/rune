@@ -1,0 +1,1 @@
+- **Standalone URL scheme helpers**: Added top-level `url_scheme_status`, `register_url_scheme`, `claim_url_scheme`, `restore_url_scheme`, and `unregister_url_scheme` free functions (plus `*_blocking` variants) so uninstall hooks and CLI helpers can inspect, register, or safely remove their URL scheme handler without starting an `App` or event loop.
