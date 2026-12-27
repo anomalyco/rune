@@ -82,15 +82,22 @@ impl NSArray {
     }
 }
 
+/// Upper bound passed to Foundation's `initWithCapacity:` hint.
+///
+/// Foundation raises an uncaught `NSInvalidArgumentException` for huge hints (e.g. `1 << 62`),
+/// while mutable collections treat the value solely as an initial hint and grow dynamically.
+const MAX_CAPACITY_HINT: NSUInteger = 1 << 24;
+
 impl NSMutableArray {
-    /// Creates an empty `NSMutableArray` with an initial capacity hint.
+    /// Creates an empty `NSMutableArray` with an initial capacity hint (clamped to avoid
+    /// Foundation's oversized-capacity `NSInvalidArgumentException`).
     #[inline]
     pub fn with_capacity(capacity: NSUInteger) -> Retained<Self> {
         let cls = class!(NSMutableArray);
         // SAFETY: `alloc` + `initWithCapacity:` returns a `+1` instance.
         let raw: *mut Self = unsafe {
             let alloc: *mut AnyObject = msg_send![cls, alloc];
-            msg_send![alloc, initWithCapacity: capacity]
+            msg_send![alloc, initWithCapacity: capacity.min(MAX_CAPACITY_HINT)]
         };
         // SAFETY: `raw` is `+1` retained per the `init` method family.
         unsafe { Retained::from_retained(raw) }.expect("NSMutableArray.initWithCapacity: failed")
@@ -259,7 +266,7 @@ impl NSMutableDictionary {
         // SAFETY: `alloc` + `initWithCapacity:` returns a `+1` instance.
         let raw: *mut Self = unsafe {
             let alloc: *mut AnyObject = msg_send![cls, alloc];
-            msg_send![alloc, initWithCapacity: capacity]
+            msg_send![alloc, initWithCapacity: capacity.min(MAX_CAPACITY_HINT)]
         };
         // SAFETY: `raw` is `+1` retained per the `init` method family.
         unsafe { Retained::from_retained(raw) }
@@ -360,7 +367,7 @@ impl NSMutableSet {
         // SAFETY: `alloc` + `initWithCapacity:` returns a `+1` instance.
         let raw: *mut Self = unsafe {
             let alloc: *mut AnyObject = msg_send![cls, alloc];
-            msg_send![alloc, initWithCapacity: capacity]
+            msg_send![alloc, initWithCapacity: capacity.min(MAX_CAPACITY_HINT)]
         };
         // SAFETY: `raw` is `+1` retained per the `init` method family.
         unsafe { Retained::from_retained(raw) }.expect("NSMutableSet.initWithCapacity: failed")
