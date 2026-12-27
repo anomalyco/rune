@@ -2,8 +2,8 @@ use crate::{Key, KeyEvent, KeyPlatform, MenuItem, Mods, PhysicalKeyCode, Shortcu
 
 use super::{
     COMMAND_BASE, COMMAND_MAX, CommandTable, EntryPlan, FLAG_CHECKED, FLAG_GRAYED, FLAG_POPUP,
-    FLAG_STRING, action_flags, escape_title, find_accelerator, format_item_label, menu_command_id,
-    plan_menu_bar, submenu_flags, top_menu_flags,
+    FLAG_STRING, MAX_SUBMENU_DEPTH, action_flags, escape_title, find_accelerator, format_item_label,
+    menu_command_id, plan_menu_bar, submenu_flags, top_menu_flags,
 };
 use crate::native_menu::Description;
 
@@ -522,4 +522,17 @@ fn plan_menu_bar_app_menu_title_places_app_items_at_slot_zero() {
     assert!(matches!(&plan.tops[0].entries[0], EntryPlan::Action { label, .. } if label == "About App"));
     assert_eq!(plan.accelerators.len(), 1);
     assert_eq!(plan.accelerators[0].id, "settings");
+}
+
+#[test]
+fn submenu_nesting_is_bounded_by_max_depth() {
+    let mut item = MenuItem::new("DeepLeaf", |_, _| {})
+        .id("deep-leaf")
+        .key_equivalent(win_shortcut("ctrl+d"));
+    for level in 0..(MAX_SUBMENU_DEPTH + 4) {
+        item = MenuItem::submenu(format!("Sub{level}"), [item]).id(format!("sub-{level}"));
+    }
+    let plan = plan_menu_bar(&split_items(vec![item.menu("File")]), None, str::to_owned);
+    assert!(plan.accelerators.is_empty(), "descendants deeper than MAX_SUBMENU_DEPTH must be omitted");
+    assert_eq!(plan.commands.lookup(1), None);
 }

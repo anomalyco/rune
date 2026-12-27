@@ -94,6 +94,8 @@ impl<S: 'static> AppHandle<S> {
 mod edit_actions;
 mod erased;
 mod items;
+#[cfg(test)]
+mod items_tests;
 
 pub use edit_actions::StandardEditAction;
 pub use erased::{ErasedMenu, ErasedMenuItem, ErasedMenuItemAction, MenuActionHandler};

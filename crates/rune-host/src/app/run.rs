@@ -232,18 +232,25 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Whether this app itself (ignoring attached secondary windows) opens or prewarms a native
+    /// surface at launch.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    pub(crate) fn opens_at_launch_self(&self) -> bool {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let has_launch_overlay = self.overlays.iter().any(|o| o.opens_at_launch());
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let has_launch_overlay = false;
+        self.open || has_launch_overlay
+    }
+
     /// Whether this app (or any secondary window / overlay registered on it) opens or prewarms a
     /// native surface at launch rather than starting completely windowless.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     #[doc(hidden)] pub fn opens_at_launch(&self) -> bool {
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        let has_launch_overlay = self.overlays.iter().any(|o| o.opens_at_launch());
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        let has_launch_overlay = false;
-        self.open
+        self.opens_at_launch_self()
             || self.windows.iter().any(crate::AnyWindowSpec::opens_at_launch)
-            || has_launch_overlay
     }
 
     /// Closing the window, or a failed window creation, keeps the app and event loop running

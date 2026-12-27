@@ -14,6 +14,7 @@ use super::plan::{chars_match_ci, group_named_menus, order_entries};
 #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
 #[doc(hidden)] pub use super::plan::{AcceleratorEntry, find_accelerator};
 use super::{Description, EntryKind};
+#[doc(hidden)] pub use super::MAX_SUBMENU_DEPTH;
 use crate::Shortcut;
 
 /// Win32 `MF_*` flag values, kept in plain `u32` so planning tests run on every OS and
@@ -256,6 +257,17 @@ impl CommandTable {
     commands: &mut CommandTable,
     accelerators: &mut Vec<AcceleratorEntry>,
 ) -> Vec<EntryPlan> {
+    // Depth 1: root (0) -> top-level menu (1) -> children (2..=MAX_SUBMENU_DEPTH).
+    plan_entries_depth(entries, ancestors_enabled, 1, commands, accelerators)
+}
+
+fn plan_entries_depth(
+    entries: &[&Description],
+    ancestors_enabled: bool,
+    depth: usize,
+    commands: &mut CommandTable,
+    accelerators: &mut Vec<AcceleratorEntry>,
+) -> Vec<EntryPlan> {
     let ordered = order_entries(entries);
     let mut out = Vec::with_capacity(ordered.len());
     for d in ordered {
@@ -281,8 +293,12 @@ impl CommandTable {
             }
             EntryKind::Submenu(children) => {
                 let effective_enabled = ancestors_enabled && d.meta.enabled;
-                let child_refs: Vec<&Description> = children.iter().collect();
-                let planned_children = plan_entries(&child_refs, effective_enabled, commands, accelerators);
+                let planned_children = if depth < super::MAX_SUBMENU_DEPTH {
+                    let child_refs: Vec<&Description> = children.iter().collect();
+                    plan_entries_depth(&child_refs, effective_enabled, depth + 1, commands, accelerators)
+                } else {
+                    Vec::new()
+                };
                 out.push(EntryPlan::Submenu {
                     label: format_title_with_access_key(&d.meta.title, d.meta.access_key),
                     flags: submenu_flags(effective_enabled, d.meta.checked),

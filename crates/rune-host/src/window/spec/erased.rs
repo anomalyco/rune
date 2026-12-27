@@ -2,6 +2,13 @@
 
 use super::WindowSpec;
 
+mod walk;
+
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+#[doc(hidden)] pub use walk::flatten;
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(unused_imports))]
+#[doc(hidden)] pub use walk::flatten_with_overlays;
+
 rune_core::tls::thread_local! {
     /// Windows [`open_window`] asked for, which the event loop starts at the end of its turn.
     static OPENED: std::cell::RefCell<Vec<AnyWindowSpec>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -23,7 +30,7 @@ rune_core::tls::thread_local! {
 #[inline]
 pub fn open_window<S: 'static>(spec: WindowSpec<S>) -> crate::WindowHandle {
     let handle = crate::WindowHandle::new(&spec.key);
-    push_opened(AnyWindowSpec(Box::new(Erased { spec, handle: Some(handle.clone()), secondary: false })));
+    push_opened(AnyWindowSpec::new_erased(Box::new(Erased { spec, handle: Some(handle.clone()), secondary: false })));
     handle
 }
 
@@ -49,44 +56,66 @@ fn push_opened(opened: AnyWindowSpec) {
 
 /// A `WindowSpec` of any state type, for factories that mix them:
 /// `vec![review.boxed(), settings.into()]`.
-pub struct AnyWindowSpec(Box<dyn ErasedWindow>);
+pub struct AnyWindowSpec(Option<Box<dyn ErasedWindow>>);
+
+const _: () = assert!(
+    std::mem::size_of::<AnyWindowSpec>() == std::mem::size_of::<Box<dyn ErasedWindow>>()
+);
 
 impl AnyWindowSpec {
-    pub fn key(&self) -> &str { self.0.key() }
+    #[inline]
+    fn new_erased(window: Box<dyn ErasedWindow>) -> Self { Self(Some(window)) }
+
+    #[inline]
+    fn inner(&self) -> &dyn ErasedWindow {
+        self.0.as_deref().expect("AnyWindowSpec already consumed")
+    }
+
+    #[inline]
+    fn inner_mut(&mut self) -> &mut dyn ErasedWindow {
+        self.0.as_deref_mut().expect("AnyWindowSpec already consumed")
+    }
+
+    #[inline]
+    fn into_inner(mut self) -> Box<dyn ErasedWindow> {
+        self.0.take().expect("AnyWindowSpec already consumed")
+    }
+
+    pub fn key(&self) -> &str { self.inner().key() }
 
     /// Rejects this unstarted window spec (for example due to an empty or duplicate key),
     /// permanently closing its returned [`WindowHandle`](crate::WindowHandle) with `reason` and
     /// closing any independent [`AppHandle`](crate::AppHandle) queues.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn reject(self, reason: String) { self.0.reject(reason); }
+    #[doc(hidden)] pub fn reject(self, reason: String) { self.into_inner().reject(reason); }
 
     /// Whether this window shares app state `S` with a primary window
     /// (`App::shared_window`, `Tx::open_shared_window`, or `AppHandle::open_shared_window`).
     #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
-    #[doc(hidden)] pub fn is_shared(&self) -> bool { self.0.is_shared() }
+    #[doc(hidden)] pub fn is_shared(&self) -> bool { self.inner().is_shared() }
 
     /// Whether this entry hosts a native overlay (`App::overlay` or `AppHandle::overlay`) in a
     /// headless run.
     #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
-    #[doc(hidden)] pub fn is_overlay(&self) -> bool { self.0.is_overlay() }
+    #[doc(hidden)] pub fn is_overlay(&self) -> bool { self.inner().is_overlay() }
 
     /// Whether this window (or any attached secondary window/overlay) creates or prewarms a
     /// native surface at launch rather than starting completely windowless.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
-    #[doc(hidden)] pub fn opens_at_launch(&self) -> bool { self.0.opens_at_launch() }
+    #[doc(hidden)] pub fn opens_at_launch(&self) -> bool { walk::opens_at_launch_iter(self) }
 
     /// Wraps a native [`OverlayHost`](crate::overlay::OverlayHost) for headless hosting.
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
     #[doc(hidden)] pub fn overlay(host: crate::overlay::OverlayHost) -> Self {
-        Self(Box::new(ErasedOverlay(host)))
+        Self::new_erased(Box::new(ErasedOverlay(host)))
     }
 
     /// A window `App::window` added: it closes by hiding and never keeps the loop running alone.
     #[doc(hidden)] pub fn secondary<T: 'static>(mut spec: WindowSpec<T>, handle: crate::WindowHandle) -> Self {
         spec.app.keep_running = true;
-        Self(Box::new(Erased { spec, handle: Some(handle), secondary: true }))
+        Self::new_erased(Box::new(Erased { spec, handle: Some(handle), secondary: true }))
     }
 
     /// A secondary window sharing `shared_state` with its primary window; never keeps the loop
@@ -96,7 +125,7 @@ impl AnyWindowSpec {
         shared_state: std::rc::Rc<crate::runtime::SharedState<S>>,
         handle: crate::WindowHandle,
     ) -> Self {
-        Self(Box::new(ErasedShared { spec, shared_state, handle }))
+        Self::new_erased(Box::new(ErasedShared { spec, shared_state, handle }))
     }
 
     /// Extracts the typed `(SharedWindowSpec<S>, WindowHandle)` when this spec is a shared
@@ -105,18 +134,18 @@ impl AnyWindowSpec {
     #[doc(hidden)] pub fn into_shared_spec<S: 'static>(
         self,
     ) -> Result<(super::SharedWindowSpec<S>, crate::WindowHandle), Self> {
-        match self.0.into_shared_any() {
+        match self.into_inner().into_shared_any() {
             Ok(boxed) => match boxed.downcast::<(super::SharedWindowSpec<S>, crate::WindowHandle)>() {
                 Ok(pair) => Ok(*pair),
                 Err(_) => shared_spec_type_mismatch(),
             },
-            Err(erased) => Err(Self(erased)),
+            Err(erased) => Err(Self::new_erased(erased)),
         }
     }
 
     #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn try_resolve_args(&mut self, inherited: crate::app::Args) -> Result<crate::app::Args, crate::app::StartError> {
-        self.0.try_resolve_args(inherited)
+        self.inner_mut().try_resolve_args(inherited)
     }
 
     /// Unpacks this spec into a non-generic descriptor so headless and virtual-desktop
@@ -124,57 +153,59 @@ impl AnyWindowSpec {
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks"))]
     #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks")), allow(dead_code))]
     #[doc(hidden)] pub fn into_headless_spec(self) -> crate::window::tooling_hooks::ErasedHeadlessSpec {
-        self.0.into_headless_spec()
+        self.into_inner().into_headless_spec()
     }
 
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
     #[doc(hidden)] pub fn has_dev_state(&self) -> bool {
-        self.0.has_dev_state()
+        self.inner().has_dev_state()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     #[doc(hidden)] pub fn collect_service_messages(&self, out: &mut Vec<String>) {
-        self.0.collect_service_messages(out);
+        walk::collect_service_messages_iter(self, out);
     }
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     #[doc(hidden)] pub fn start(self, inherited: crate::app::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>> {
-        self.0.start(inherited, cx)
+        self.into_inner().start(inherited, cx)
     }
 
     #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn wants_mobile_prewarm(&self, env_cpu_first: Option<&str>) -> bool {
-        self.0.wants_mobile_prewarm(env_cpu_first)
+        self.inner().wants_mobile_prewarm(env_cpu_first)
     }
     #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn android_render_policy(&self) -> crate::platform::target_hooks::AndroidRenderPolicy {
-        self.0.android_render_policy()
+        self.inner().android_render_policy()
     }
 
     #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn into_android_page(self, subscribe: &mut dyn FnMut(crate::platform::target_hooks::MobileIncomingSinks)) -> crate::platform::target_hooks::ErasedAndroidPage {
-        self.0.into_android_page(subscribe)
+        self.into_inner().into_android_page(subscribe)
     }
 
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)] pub fn has_canvas_id(&self) -> bool {
-        self.0.has_canvas_id()
+        self.inner().has_canvas_id()
     }
 
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)] pub fn into_web_island(self) -> Result<crate::platform::target_hooks::ErasedWebIsland, String> {
-        self.0.into_web_island()
+        self.into_inner().into_web_island()
     }
 
     #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn into_web_in_canvas(self) -> Result<crate::platform::target_hooks::PendingInCanvasWindow, String> {
-        self.0.into_web_in_canvas()
+        self.into_inner().into_web_in_canvas()
     }
 }
 
 impl<S: 'static> From<WindowSpec<S>> for AnyWindowSpec {
-    fn from(spec: WindowSpec<S>) -> Self { Self(Box::new(Erased { spec, handle: None, secondary: false })) }
+    fn from(spec: WindowSpec<S>) -> Self {
+        Self::new_erased(Box::new(Erased { spec, handle: None, secondary: false }))
+    }
 }
 
 trait ErasedWindow {
@@ -185,6 +216,9 @@ trait ErasedWindow {
     fn is_overlay(&self) -> bool { false }
     fn into_shared_any(self: Box<Self>) -> Result<Box<dyn std::any::Any>, Box<dyn ErasedWindow>>;
     fn take_windows(&mut self) -> Vec<AnyWindowSpec>;
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    fn child_windows(&self) -> &[AnyWindowSpec] { &[] }
     #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
     fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }
     #[cfg_attr(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks")), allow(dead_code))]
@@ -194,10 +228,11 @@ trait ErasedWindow {
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
     fn has_dev_state(&self) -> bool;
     #[cfg(not(target_arch = "wasm32"))]
-    fn collect_service_messages(&self, _out: &mut Vec<String>) {}
+    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+    fn collect_own_service_messages(&self, _out: &mut Vec<String>) {}
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
-    fn opens_at_launch(&self) -> bool;
+    fn opens_at_launch_self(&self) -> bool;
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     fn start(self: Box<Self>, inherited: crate::app::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>>;
     #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
@@ -229,14 +264,6 @@ fn reject_erased_core(handle: Option<&crate::WindowHandle>, core: &crate::app::S
         handle.mark_closed(Some(reason.clone()));
     }
     core.set_window_error(Some(reason));
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[inline(never)]
-fn collect_child_service_messages(windows: &[AnyWindowSpec], out: &mut Vec<String>) {
-    for win in windows {
-        win.collect_service_messages(out);
-    }
 }
 
 #[cfg(all(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks")))]
@@ -311,12 +338,13 @@ impl<S: 'static> ErasedWindow for Erased<S> {
         self.spec.app.shared.close_host();
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn collect_service_messages(&self, out: &mut Vec<String>) {
+    fn child_windows(&self) -> &[AnyWindowSpec] { &self.spec.app.windows }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn collect_own_service_messages(&self, out: &mut Vec<String>) {
         self.spec.app.on_services.collect_messages(out);
-        collect_child_service_messages(&self.spec.app.windows, out);
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn opens_at_launch(&self) -> bool { self.spec.app.opens_at_launch() }
+    fn opens_at_launch_self(&self) -> bool { self.spec.app.opens_at_launch_self() }
     fn into_shared_any(self: Box<Self>) -> Result<Box<dyn std::any::Any>, Box<dyn ErasedWindow>> { Err(self) }
     fn take_windows(&mut self) -> Vec<AnyWindowSpec> { std::mem::take(&mut self.spec.app.windows) }
     // Kept empty without `tooling` so `Erased<S>`'s vtable never instantiates `ErasedOverlay` or
@@ -393,7 +421,7 @@ struct ErasedShared<S: 'static> {
 impl<S: 'static> ErasedWindow for ErasedShared<S> {
     fn key(&self) -> &str { &self.spec.key }
     #[cfg(not(target_arch = "wasm32"))]
-    fn opens_at_launch(&self) -> bool { self.spec.options.visible }
+    fn opens_at_launch_self(&self) -> bool { self.spec.options.visible }
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn reject(self: Box<Self>, reason: String) {
         self.handle.mark_closed(Some(reason));
@@ -456,7 +484,7 @@ struct ErasedOverlay(crate::overlay::OverlayHost);
 impl ErasedWindow for ErasedOverlay {
     fn key(&self) -> &str { self.0.name() }
     #[cfg(not(target_arch = "wasm32"))]
-    fn opens_at_launch(&self) -> bool { crate::overlay::PendingOverlay::opens_at_launch(&self.0) }
+    fn opens_at_launch_self(&self) -> bool { crate::overlay::PendingOverlay::opens_at_launch(&self.0) }
     fn reject(self: Box<Self>, reason: String) { self.0.reject_headless(reason); }
     fn is_overlay(&self) -> bool { true }
     fn into_shared_any(self: Box<Self>) -> Result<Box<dyn std::any::Any>, Box<dyn ErasedWindow>> { Err(self) }
@@ -485,43 +513,6 @@ impl ErasedWindow for ErasedOverlay {
         self.0.reject_headless(reason.clone());
         Err(reason)
     }
-}
-
-/// Each window followed by those its app added with `App::window`, depth first.
-#[inline]
-#[doc(hidden)] pub fn flatten(windows: impl IntoIterator<Item = AnyWindowSpec>) -> Vec<AnyWindowSpec> {
-    flatten_iter(&mut windows.into_iter())
-}
-
-#[inline(never)]
-fn flatten_iter(windows: &mut dyn Iterator<Item = AnyWindowSpec>) -> Vec<AnyWindowSpec> {
-    let mut out = Vec::new();
-    for mut window in windows {
-        let children = window.0.take_windows();
-        out.push(window);
-        out.extend(flatten_iter(&mut children.into_iter()));
-    }
-    out
-}
-
-/// Like [`flatten`], then appends every window's registered and queued overlays after all windows
-/// (for headless `--list-windows`, `--window`, scripting, and `--desktop`).
-#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
-#[inline]
-#[doc(hidden)] pub fn flatten_with_overlays(windows: impl IntoIterator<Item = AnyWindowSpec>) -> Vec<AnyWindowSpec> {
-    flatten_with_overlays_iter(&mut windows.into_iter())
-}
-
-#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
-#[inline(never)]
-fn flatten_with_overlays_iter(windows: &mut dyn Iterator<Item = AnyWindowSpec>) -> Vec<AnyWindowSpec> {
-    let mut out = flatten_iter(windows);
-    let mut overlays = Vec::new();
-    for window in &mut out {
-        overlays.extend(window.0.take_overlays());
-    }
-    out.extend(overlays);
-    out
 }
 
 #[doc(hidden)] pub fn validate(windows: &[AnyWindowSpec]) -> Result<(), String> {
