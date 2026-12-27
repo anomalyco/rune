@@ -142,9 +142,9 @@ open class RuneView @JvmOverloads constructor(
         }
     }
     private var a11yWakeRunnable: Runnable? = null
-    private val clipboard: RuneClipboard by lazy { RuneClipboard.getOrCreate(context) }
-    private val credentials: RuneCredentials by lazy { RuneCredentials.getOrCreate(context) }
-    private val appWidget: RuneAppWidget by lazy { RuneAppWidget.getOrCreate(context) }
+    private val clipboardBridge: RuneClipboard by lazy { RuneClipboard.getOrCreate(context) }
+    private val credentialsBridge: RuneCredentials by lazy { RuneCredentials.getOrCreate(context) }
+    private val appWidgetBridge: RuneAppWidget by lazy { RuneAppWidget.getOrCreate(context) }
     private var spellChecker: RuneSpellChecker? = null
     private var pendingSpellLocale: String = ""
     private var selectionOverlay: RuneSelectionOverlay? = null
@@ -2246,13 +2246,13 @@ open class RuneView @JvmOverloads constructor(
     }
 
     /** Called by Rust during [nativeInit] to bind the process-wide clipboard wrapper. */
-    fun getClipboard(): RuneClipboard = clipboard
+    fun getClipboard(): RuneClipboard = clipboardBridge
 
     /** Called by Rust during [nativeInit] to bind the process-wide Keystore credential store. */
-    fun getCredentials(): RuneCredentials = credentials
+    fun getCredentials(): RuneCredentials = credentialsBridge
 
     /** Called by Rust during [nativeInit] to bind the process-wide AppWidget refresh bridge. */
-    fun getAppWidget(): RuneAppWidget = appWidget
+    fun getAppWidget(): RuneAppWidget = appWidgetBridge
 
     /**
      * Called by Rust (`rune-spell` Android backend) to dispatch an asynchronous
