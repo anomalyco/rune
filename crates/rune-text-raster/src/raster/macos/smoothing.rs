@@ -364,7 +364,9 @@ impl Smoothing {
 
     fn rasterize_into_scratch(&mut self, job: &Job<'_>) -> Option<Placement> {
         let pipeline = self.resolve();
-        if !self.scratch.glyph.with_font_id(job.key.0, job.key.1, |g| design_outline_into(job.font, job.coords, job.glyph, job.ppem as f64, g, &mut self.scratch.path_a)) {
+        if !(job.phase_x.is_finite() && job.shift_y.is_finite() && job.radius.is_finite())
+            || !self.scratch.glyph.with_font_id(job.key.0, job.key.1, |g| design_outline_into(job.font, job.coords, job.glyph, job.ppem as f64, g, &mut self.scratch.path_a))
+        {
             return None;
         }
         if job.skew != 0 {
@@ -377,14 +379,7 @@ impl Smoothing {
         } else {
             None
         };
-        prepare_outline_into(
-            &mut self.scratch,
-            pipeline,
-            job.ppem as f64,
-            job.radius,
-            [job.phase_x as f64, 0.0],
-            metrics,
-        );
+        prepare_outline_into(&mut self.scratch, pipeline, job.ppem as f64, job.radius, [job.phase_x as f64, 0.0], metrics);
         if job.shift_y != 0.0 {
             let dy = -job.shift_y as f64;
             map_path_in_place(&mut self.scratch.path_a, |v| [v[0], v[1] + dy]);
@@ -434,8 +429,10 @@ fn design_outline_into(
     out: &mut Path,
 ) -> bool {
     out.clear();
+    if !(ppem.is_finite() && ppem > 0.0) { return false; }
     let Ok(head) = font.head() else { return false };
     let upem = head.units_per_em;
+    if upem == 0 { return false; }
     let mut stack_loc = [F2Dot14::ZERO; 16];
     let heap_loc: Vec<F2Dot14>;
     let location: &[F2Dot14] = if coords.len() <= stack_loc.len() {
