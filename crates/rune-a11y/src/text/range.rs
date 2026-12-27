@@ -41,7 +41,7 @@ pub struct TextRange<'a> {
 
 impl<'a> TextRange<'a> {
     pub(super) fn new(node: NodeRef<'a>, mut start: InnerPosition<'a>, mut end: InnerPosition<'a>) -> Self {
-        match start.comparable(&node).cmp(&end.comparable(&node)) {
+        match start.cmp_in(&end, &node) {
             Ordering::Greater => core::mem::swap(&mut start, &mut end),
             Ordering::Equal => end = start,
             Ordering::Less => {}
@@ -72,7 +72,7 @@ impl<'a> TextRange<'a> {
 
     #[inline]
     pub fn is_degenerate(&self) -> bool {
-        self.start.comparable(&self.node) == self.end.comparable(&self.node)
+        self.start.cmp_in(&self.end, &self.node) == Ordering::Equal
     }
 
     fn walk<F, T>(&self, mut f: F) -> Option<T>
@@ -293,7 +293,7 @@ impl<'a> TextRange<'a> {
             return;
         }
         self.start = pos.inner;
-        if self.start.comparable(&self.node) >= self.end.comparable(&self.node) {
+        if self.start.cmp_in(&self.end, &self.node) != Ordering::Less {
             self.end = self.start;
         }
         self.fix_start_bias();
@@ -304,7 +304,7 @@ impl<'a> TextRange<'a> {
             return;
         }
         self.end = pos.inner;
-        if self.start.comparable(&self.node) >= self.end.comparable(&self.node) {
+        if self.start.cmp_in(&self.end, &self.node) != Ordering::Less {
             self.start = self.end;
         }
         self.fix_start_bias();
@@ -386,7 +386,7 @@ impl WeakRange {
         let view = TreeView::Live(tree);
         let start = reanchor_position(view, root, self.start, &self.start_comparable);
         let mut end = reanchor_position(view, root, self.end, &self.end_comparable);
-        if start.comparable(&root) > end.comparable(&root) {
+        if start.cmp_in(&end, &root) == Ordering::Greater {
             end = start;
         }
         Some(TextRange::new(root, start, end))

@@ -144,6 +144,46 @@ impl<'a> NodeRef<'a> {
         path
     }
 
+    /// Compares `self` and `other` in document order relative to `ancestor_id`, matching
+    /// `self.relative_index_path(ancestor_id).cmp(&other.relative_index_path(ancestor_id))`
+    /// without allocating.
+    pub fn cmp_relative_order(&self, other: &NodeRef<'_>, ancestor_id: NodeId) -> core::cmp::Ordering {
+        use core::cmp::Ordering;
+        fn depth_to(mut cur: NodeRef<'_>, ancestor_id: NodeId) -> usize {
+            let mut d = 0usize;
+            while cur.id != ancestor_id {
+                let Some((p, _)) = cur.parent_and_index() else { break };
+                d += 1;
+                cur = p;
+            }
+            d
+        }
+        if self.id == other.id { return Ordering::Equal; }
+        if self.id == ancestor_id {
+            return if other.parent_and_index().is_some() { Ordering::Less } else { Ordering::Equal };
+        }
+        if other.id == ancestor_id {
+            return if self.parent_and_index().is_some() { Ordering::Greater } else { Ordering::Equal };
+        }
+        if let (Some((pa, ia)), Some((pb, ib))) = (self.parent, other.parent) && pa == pb {
+            return ia.cmp(&ib);
+        }
+        let (da, db) = (depth_to(*self, ancestor_id), depth_to(*other, ancestor_id));
+        let (mut a, mut b) = (*self, *other);
+        for _ in db..da { let Some((p, _)) = a.parent_and_index() else { break }; a = p; }
+        for _ in da..db { let Some((p, _)) = b.parent_and_index() else { break }; b = p; }
+        if a.id == b.id { return da.cmp(&db); }
+        let mut top_diff = Ordering::Equal;
+        for _ in 0..da.min(db) {
+            let (Some((pa, ia)), Some((pb, ib))) = (a.parent_and_index(), b.parent_and_index()) else { break };
+            if pa.id == pb.id { return ia.cmp(&ib); }
+            let ord = ia.cmp(&ib);
+            if ord != Ordering::Equal { top_diff = ord; }
+            (a, b) = (pa, pb);
+        }
+        if top_diff != Ordering::Equal { top_diff } else { da.cmp(&db) }
+    }
+
     #[inline] pub fn direct_transform(&self) -> Affine { self.node.transform().copied().unwrap_or(Affine::IDENTITY) }
 
     pub fn transform(&self) -> Affine {

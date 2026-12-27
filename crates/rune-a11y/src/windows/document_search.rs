@@ -249,7 +249,7 @@ fn find_doc_style_span<'a>(
     backward: bool,
 ) -> ComResult<Option<super::text_move::State>> {
     use super::doc_unit::enclosing_heading;
-    use super::embedded::{DocEndpoint, ResolvedEp, ep_key, normalize_state};
+    use super::embedded::{DocEndpoint, RelNode, ResolvedEp, ep_key, normalize_state};
     use super::embedded_move::{Atom, as_text_ep, make_pos, next_atom};
 
     let root_id = root.id();
@@ -286,7 +286,7 @@ fn find_doc_style_span<'a>(
             Atom::Emb(node) => {
                 let mut stop = false;
                 if ek.0 == 0 {
-                    let np = node.relative_index_path(root_id);
+                    let np = RelNode(root_id, Some(node));
                     if np > ek.1 || (np == ek.1 && ek.2 == 0 && ek.3 == 0) {
                         break;
                     }
@@ -297,11 +297,7 @@ fn find_doc_style_span<'a>(
                 (node, true, Some((s, e)), stop)
             }
             Atom::Run(node, len) => {
-                let np = if sk.0 == 0 || ek.0 == 0 {
-                    node.relative_index_path(root_id)
-                } else {
-                    Vec::new()
-                };
+                let np = RelNode(root_id, (sk.0 == 0 || ek.0 == 0).then_some(node));
                 let start_idx = if sk.0 == 0 && np == sk.1 { sk.2.min(len) } else { 0 };
                 let (end_idx, stop) = if ek.0 == 0 {
                     if np > ek.1 {

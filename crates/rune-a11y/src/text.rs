@@ -175,6 +175,14 @@ impl<'a> InnerPosition<'a> {
         (norm.node.relative_index_path(root_node.id()), norm.character_index)
     }
 
+    pub(super) fn cmp_in(&self, other: &Self, root_node: &NodeRef<'_>) -> Ordering {
+        let a = self.biased_to_start(root_node);
+        let b = other.biased_to_start(root_node);
+        a.node
+            .cmp_relative_order(&b.node, root_node.id())
+            .then_with(|| a.character_index.cmp(&b.character_index))
+    }
+
     fn line_start(&self, root_node: &NodeRef<'_>) -> Self {
         let root_id = root_node.id();
         if self.node.id() == root_id {
@@ -711,11 +719,7 @@ impl PartialOrd for TextPosition<'_> {
         if self.root_node.id() != other.root_node.id() {
             return None;
         }
-        Some(
-            self.inner
-                .comparable(&self.root_node)
-                .cmp(&other.inner.comparable(&self.root_node)),
-        )
+        Some(self.inner.cmp_in(&other.inner, &self.root_node))
     }
 }
 
