@@ -384,3 +384,42 @@ fn collect_keyed_descendants_large_bfs_falls_back_cleanly() {
     rt.core().collect_keyed_descendants(branch, 20.0, 20.0, &mut paths);
     assert_eq!(paths, vec![leaf_path]);
 }
+
+#[test]
+fn collect_keyed_descendants_large_sparse_late_child_uses_dfs_fallback() {
+    fn view(show_leaf: &bool, _: &mut Cx<bool>) -> El {
+        let mut branch = el().key("branch").absolute(0.0, 0.0).size(100.0, 60.0);
+        if *show_leaf {
+            branch = branch.child(el().key("leaf").size(80.0, 40.0));
+        }
+        let mut root = el()
+            .key("root")
+            .size(120.0, 80.0)
+            .child(branch)
+            .child(el().key("sibling").absolute(0.0, 0.0).size(100.0, 60.0));
+        for i in 0..70 {
+            root = root.child(el().key(format!("s-{i}")).absolute(110.0, 70.0).size(1.0, 1.0));
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(false, view, (120.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|show, tx| {
+        tx.instant();
+        *show = true;
+    });
+    rt.frame(0.0);
+
+    assert!(rt.core().tree.live_len() > 64);
+    assert!(rt.core().tree.topo_is_synced());
+    let branch = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("branch")).unwrap();
+    let leaf = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("leaf")).unwrap();
+    let sibling = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("sibling")).unwrap();
+    assert!(leaf > sibling, "late-mounted leaf ({leaf}) should sit past sibling ({sibling})");
+    let leaf_path = rt.core().tree.node(leaf).path.to_string();
+
+    let mut paths = Vec::new();
+    rt.core().collect_keyed_descendants(branch, 20.0, 20.0, &mut paths);
+    assert_eq!(paths, vec![leaf_path]);
+}

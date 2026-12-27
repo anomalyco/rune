@@ -74,3 +74,45 @@ fn sticky_index_shrink_to_fit_reclaims_peak_capacity() {
     assert!(ix.indices.capacity() <= 16);
     assert!(ix.painted.capacity() <= 16);
 }
+
+#[test]
+fn sticky_index_stays_sorted_while_older_sticky_exits() {
+    fn view(second: &bool, _: &mut Cx<bool>) -> El {
+        let hdr = if *second {
+            el().key("hdr-b").w_full().h(32.0).sticky_top(0.0)
+        } else {
+            el().key("hdr-a").w_full().h(32.0).sticky_top(0.0)
+        };
+        let mut list = col().w_full().child(hdr);
+        for i in 0..8 {
+            list = list.child(el().key(format!("row-{i}")).w_full().h(40.0));
+        }
+        col()
+            .key("vp")
+            .size(200.0, 160.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(list)
+    }
+
+    let mut rt = Runtime::new(false, view, (200.0, 160.0), Env::default());
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.update(|s, _| *s = true);
+    rt.frame(1.0 / 60.0);
+
+    let core = rt.core();
+    let hdr_a = core.tree.find_slot(|n| n.key.as_deref() == Some("hdr-a")).unwrap();
+    let hdr_b = core.tree.find_present_slot(|n| n.key.as_deref() == Some("hdr-b")).unwrap();
+    assert!(hdr_a < hdr_b, "exiting hdr-a ({hdr_a}) should precede incoming hdr-b ({hdr_b})");
+    let indices = core
+        .scroll
+        .sticky_nodes
+        .indices_for(core.tree.nodes_gen(), &core.tree)
+        .expect("sticky index must be fresh");
+    assert_eq!(indices, &[hdr_a, hdr_b]);
+
+    let mut seen = Vec::new();
+    core.for_each_sticky_candidate(Some(hdr_a), |j| seen.push(j));
+    assert!(seen.contains(&hdr_b), "candidate scan past {hdr_a} missed {hdr_b}: {seen:?}");
+}

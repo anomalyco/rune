@@ -46,7 +46,7 @@ use super::*;
     /// `hover_border`, `hover_radius`, `hover_brightness`, `hover_group`, `hover_alone`,
     /// `hover_group_shared`, `hover_scale`, `group_scale`, `group_motion`, `press`, `press_color`,
     /// `press_fill`, `press_border`, `press_brightness`, `press_scale`, `press_scale_inset`, or
-    /// `press_offset`), in ascending node-index order.
+    /// `press_offset`), in tree pre-order.
     #[doc(hidden)] pub hover_or_press_nodes: Vec<usize>,
 }
 
@@ -210,6 +210,18 @@ impl NodeLists {
                 is_target.then_some(i)
             })
             .collect()
+    }
+
+    /// Whether `n` participates in [`Self::hover_or_press_nodes`].
+    #[inline]
+    pub(crate) fn is_hover_or_press(n: &Node) -> bool {
+        let mut hit = false;
+        Self::sort_node(0, n, |k, _| {
+            if k == 15 {
+                hit = true;
+            }
+        });
+        hit
     }
 
     /// Classifies a single node into the lists it belongs in, in the order of [`Self::lists`].

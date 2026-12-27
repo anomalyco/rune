@@ -87,10 +87,10 @@ fn next_skip_all_ascend(
             steps += 1;
         }
         cur = nodes[cur].parent()?;
-        if cur == root {
+        if cur == root || cur >= nodes.len() {
             return None;
         }
-        let sib = topo[cur].next_sibling;
+        let sib = topo.get(cur)?.next_sibling;
         if sib != TOPO_NONE {
             return Some(sib as NodeSlot);
         }
@@ -857,5 +857,15 @@ mod tests {
         assert_eq!(kids_rev(&topo, 7), vec![2]);
         assert_eq!(unlink_slot(&mut topo, &mut nodes, 2), Some(7));
         assert_eq!(topo[7], SlotTopo::EMPTY);
+    }
+
+    #[test]
+    fn next_skip_all_ascend_stops_on_oob_parent() {
+        let mut nodes: Vec<Node> = (0..3).map(|_| Node::tombstone()).collect();
+        let topo = vec![SlotTopo::EMPTY; 3];
+        nodes[2].set_parent(Some(13));
+        assert_eq!(next_skip_all_ascend(&nodes, &topo, 0, 2), None);
+        nodes[1].set_parent(Some(2));
+        assert_eq!(next_skip_all_ascend(&nodes, &topo[..2], 0, 1), None);
     }
 }

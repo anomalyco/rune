@@ -112,10 +112,7 @@ impl crate::runtime::RuntimeCore {
         let Some(indices) = self.tree.fresh_input_indices() else {
             return true;
         };
-        if !indices.preorder || self.tree.has_portal {
-            return true;
-        }
-        if !self.tree.is_present(root) {
+        if self.tree.has_portal || !self.tree.is_present(root) || !self.tree.topo_is_synced() {
             return true;
         }
         if self.tree.children(root).all(|c| self.tree.is_exiting(c)) {
@@ -124,16 +121,31 @@ impl crate::runtime::RuntimeCore {
         let Some(lists) = self.tree.fresh_node_lists(self.commit.commit_gen()) else {
             return true;
         };
-        let lo = lists.hover_or_press_nodes.partition_point(|&i| i <= root);
-        let Some(&cand) = lists.hover_or_press_nodes.get(lo) else {
-            return false;
-        };
-        if !self.tree.is_present(cand) {
+        let cands = &lists.hover_or_press_nodes;
+        if cands.is_empty() {
             return false;
         }
-        // Because `root`'s subtree is contiguous in DFS pre-order, the first candidate strictly
-        // after `root` is a descendant iff any candidate in `hover_or_press_nodes` is.
-        self.tree.contains_descendant(root, cand)
+        // `InputIndices::preorder` only guarantees `parent < idx` (topological order), not
+        // contiguous DFS pre-order, and `hover_or_press_nodes` is stored in DFS pre-order rather
+        // than sorted by `SlotId`. Walk a bounded prefix of `root`'s present subtree when the
+        // global candidate list is large, and otherwise check `cands` directly.
+        const MAX_SCAN: usize = 64;
+        if cands.len() > MAX_SCAN {
+            for (seen, j) in self.tree.walk_present_from(root).skip(1).enumerate() {
+                if seen >= MAX_SCAN
+                    || crate::runtime::node_lists::NodeLists::is_hover_or_press(self.tree.node(j))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        cands.iter().copied().any(|cand| {
+            cand != root
+                && (!indices.preorder || cand > root)
+                && self.tree.is_present(cand)
+                && self.tree.contains_descendant(root, cand)
+        })
     }
 
     #[inline]
