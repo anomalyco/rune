@@ -124,7 +124,7 @@ fn brute_covered_by_overlay_above(core: &RuntimeCore, i: usize, x: f32, y: f32) 
 }
 
 fn brute_active_key_layer(core: &RuntimeCore) -> Option<usize> {
-    core.tree.iter_slot_nodes().filter(|&(i, n)| {
+    core.tree.walk_nodes().filter(|&(i, n)| {
         n.handlers
             .get()
             .is_some_and(|h| h.key_layer.is_some() || h.key_layer_up.is_some())

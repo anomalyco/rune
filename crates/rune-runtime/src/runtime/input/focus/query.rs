@@ -298,7 +298,7 @@ impl RuntimeCore {
                 cur = next;
                 continue;
             }
-            cur = n.parent().filter(|&p| p < len)?;
+            cur = n.parent().filter(|&p| tree.is_alive(p))?;
         }
         None
     }
