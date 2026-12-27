@@ -1,0 +1,1 @@
+- Windows (DX12 WARP): pass `D3DCOMPILE_SKIP_OPTIMIZATION` to FXC when compiling runtime WGSL shaders on software DX12 adapters (keeping `D3DCOMPILE_OPTIMIZATION_LEVEL3` on hardware GPUs), cutting Windfoil `uber` fragment compilation from multi-minute stalls to a few seconds (#12343).

@@ -144,10 +144,12 @@ fn compile_dx12_via_hooks(
         constants,
         paired_vertex,
         &crate::Dx12Compiler::Auto,
+        false,
     )
 }
 
 #[cfg(feature = "wgsl-compiler")]
+#[allow(clippy::too_many_arguments)]
 fn compile_dx12_via_hooks_with(
     source: &str,
     entry_point: &str,
@@ -156,6 +158,7 @@ fn compile_dx12_via_hooks_with(
     constants: &[(&str, f64)],
     paired_vertex: Option<(&str, &str)>,
     shader_compiler: &crate::Dx12Compiler,
+    is_software: bool,
 ) -> Result<Vec<u8>, String> {
     let table = crate::wgsl_hooks::get()
         .ok_or_else(|| ShaderError::NoWgslCompiler.to_string())?;
@@ -170,8 +173,14 @@ fn compile_dx12_via_hooks_with(
         paired_vertex,
     };
     let hlsl = (table.emit_hlsl)(&req)?;
-    super::dxc::compile_hlsl_for_stage(&hlsl.source, entry_point, stage, shader_compiler)
-        .map_err(|e| e.to_string())
+    super::dxc::compile_hlsl_for_stage(
+        &hlsl.source,
+        entry_point,
+        stage,
+        shader_compiler,
+        is_software,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Backing shader payload inside a [`Dx12ShaderModule`].
@@ -274,6 +283,7 @@ impl Dx12ShaderModule {
         bindings: &RootSignatureBindings,
         constants: &[(&str, f64)],
         shader_compiler: &crate::Dx12Compiler,
+        is_software: bool,
     ) -> Result<std::borrow::Cow<'a, [u8]>, ShaderError> {
         let precompiled = self.try_resolve_precompiled(entry_point, bindings, constants);
         self.resolve_bytecode_with_precompiled(
@@ -284,6 +294,7 @@ impl Dx12ShaderModule {
             precompiled,
             None,
             shader_compiler,
+            is_software,
         )
     }
 
@@ -300,6 +311,7 @@ impl Dx12ShaderModule {
         precompiled: Option<&'a [u8]>,
         paired_vertex: Option<(&str, &str)>,
         shader_compiler: &crate::Dx12Compiler,
+        is_software: bool,
     ) -> Result<std::borrow::Cow<'a, [u8]>, ShaderError> {
         match &self.binary {
             Dx12ShaderBinary::Dxbc(bytes) | Dx12ShaderBinary::Dxil(bytes) => {
@@ -320,6 +332,7 @@ impl Dx12ShaderModule {
                         constants,
                         paired_vertex,
                         shader_compiler,
+                        is_software,
                     )
                 } else {
                     (hook.compile)(src, entry_point, stage, bindings, constants, paired_vertex)
@@ -371,11 +384,17 @@ impl<'a> Dx12ShaderRef<'a> {
         bindings: &RootSignatureBindings,
         constants: &[(&str, f64)],
         shader_compiler: &crate::Dx12Compiler,
+        is_software: bool,
     ) -> Result<std::borrow::Cow<'a, [u8]>, ShaderError> {
         match self {
-            Self::Module(module) => {
-                module.resolve_bytecode(entry_point, stage, bindings, constants, shader_compiler)
-            }
+            Self::Module(module) => module.resolve_bytecode(
+                entry_point,
+                stage,
+                bindings,
+                constants,
+                shader_compiler,
+                is_software,
+            ),
             Self::StaticDxbc(bytes) => Ok(std::borrow::Cow::Borrowed(bytes)),
         }
     }
@@ -390,6 +409,7 @@ impl<'a> Dx12ShaderRef<'a> {
         precompiled: Option<&'a [u8]>,
         paired_vertex: Option<(&str, &str)>,
         shader_compiler: &crate::Dx12Compiler,
+        is_software: bool,
     ) -> Result<std::borrow::Cow<'a, [u8]>, ShaderError> {
         match self {
             Self::Module(module) => module.resolve_bytecode_with_precompiled(
@@ -400,6 +420,7 @@ impl<'a> Dx12ShaderRef<'a> {
                 precompiled,
                 paired_vertex,
                 shader_compiler,
+                is_software,
             ),
             Self::StaticDxbc(bytes) => Ok(std::borrow::Cow::Borrowed(bytes)),
         }
@@ -619,6 +640,28 @@ fn load_fxc_compile() -> Result<D3DCompileFn, ShaderError> {
     Ok(func)
 }
 
+/// `D3DCOMPILE_SKIP_OPTIMIZATION` from `d3dcompiler.h`.
+#[cfg_attr(not(feature = "wgsl-compiler"), allow(dead_code))]
+pub(crate) const D3DCOMPILE_SKIP_OPTIMIZATION: u32 = 1 << 2;
+/// `D3DCOMPILE_OPTIMIZATION_LEVEL3` from `d3dcompiler.h`.
+pub(crate) const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
+
+/// Selects FXC `Flags1` for runtime WGSL-to-DXBC compilation.
+///
+/// Software adapters (DX12 WARP) skip FXC's `-O3` optimization passes because `d3dcompiler_47.dll`
+/// spends minutes per compile optimizing large loop-heavy shaders (such as the Windfoil uber
+/// fragment shader, which WARP compiles at runtime to avoid the precompiled DXBC JIT overflow).
+/// Hardware DX12 adapters keep `D3DCOMPILE_OPTIMIZATION_LEVEL3`.
+#[cfg_attr(not(feature = "wgsl-compiler"), allow(dead_code))]
+#[inline]
+pub(crate) const fn fxc_compile_flags(is_software: bool) -> u32 {
+    if is_software {
+        D3DCOMPILE_SKIP_OPTIMIZATION
+    } else {
+        D3DCOMPILE_OPTIMIZATION_LEVEL3
+    }
+}
+
 /// Compiles HLSL source into DXBC bytecode via lazily loaded System32 `d3dcompiler_47.dll`.
 ///
 /// Only invoked when a caller explicitly requests HLSL compilation; precompiled `.dxbc` paths
@@ -628,6 +671,16 @@ pub fn compile_hlsl_fxc(
     entry_point: &str,
     target_profile: &str,
 ) -> Result<Vec<u8>, ShaderError> {
+    compile_hlsl_fxc_with_flags(hlsl, entry_point, target_profile, D3DCOMPILE_OPTIMIZATION_LEVEL3)
+}
+
+/// Like [`compile_hlsl_fxc`], passing explicit `D3DCOMPILE_*` `flags1` to `D3DCompile`.
+pub(crate) fn compile_hlsl_fxc_with_flags(
+    hlsl: &str,
+    entry_point: &str,
+    target_profile: &str,
+    flags1: u32,
+) -> Result<Vec<u8>, ShaderError> {
     let compile = load_fxc_compile()?;
     let entry_c = CString::new(entry_point)
         .map_err(|_| ShaderError::CompileFailed("entry point contains interior NUL".into()))?;
@@ -636,8 +689,6 @@ pub fn compile_hlsl_fxc(
 
     let mut code_raw: *mut c_void = ptr::null_mut();
     let mut err_raw: *mut c_void = ptr::null_mut();
-    // D3DCOMPILE_OPTIMIZATION_LEVEL3 = (1 << 15)
-    const D3DCOMPILE_OPT3: u32 = 1 << 15;
     // SAFETY: `hlsl` slice, NUL-terminated `entry_c` and `target_c`, and out pointers are valid
     // for the duration of the synchronous `D3DCompile` call.
     let hr = unsafe {
@@ -649,7 +700,7 @@ pub fn compile_hlsl_fxc(
             ptr::null(),
             entry_c.as_ptr().cast(),
             target_c.as_ptr().cast(),
-            D3DCOMPILE_OPT3,
+            flags1,
             0,
             &mut code_raw,
             &mut err_raw,

@@ -21,6 +21,12 @@ final-status-level = "flaky"
 filter = 'binary(macos_harness)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Compiles and WARP-JITs 9 full uber, classic, and dual-source pipelines across 2 WARP devices.
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "windows")'
+filter = 'binary(render_core) & test(warp_spatial_lcd_mixed_rows_paint_non_blank)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # Serialize macOS GPU tests in one group so concurrent Metal submissions do not hit watchdog hangs.
 # Listed before `heavy-gpu-burst` so macOS burst tests share `macos-gpu` instead of running in a
 # separate 1-thread group alongside other macOS GPU tests.
@@ -42,6 +48,11 @@ slow-timeout = { period = "30s", terminate-after = 2 }
 leak-timeout = "1s"
 status-level = "skip"
 final-status-level = "slow"
+
+[[profile.ci.overrides]]
+platform = 'cfg(target_os = "windows")'
+filter = 'binary(render_core) & test(warp_spatial_lcd_mixed_rows_paint_non_blank)'
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.ci.overrides]]
 platform = 'cfg(target_os = "macos")'

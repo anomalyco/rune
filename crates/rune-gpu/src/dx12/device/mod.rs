@@ -353,7 +353,13 @@ impl Dx12Device {
         cache: Option<&Dx12PipelineCache>,
     ) -> Result<Dx12RenderPipeline, Dx12Error> {
         self.check_pipeline_cache_device(cache)?;
-        Dx12RenderPipeline::new_with_cache(&self.raw, desc, cache, &self.shader_compiler)
+        Dx12RenderPipeline::new_with_cache(
+            &self.raw,
+            desc,
+            cache,
+            &self.shader_compiler,
+            self.is_software,
+        )
     }
 
     pub(crate) fn create_render_pipeline_cached_ref(
@@ -362,7 +368,13 @@ impl Dx12Device {
         cache: Option<&Dx12PipelineCache>,
     ) -> Result<Dx12RenderPipeline, Dx12Error> {
         self.check_pipeline_cache_device(cache)?;
-        Dx12RenderPipeline::new_with_cache_ref(&self.raw, desc, cache, &self.shader_compiler)
+        Dx12RenderPipeline::new_with_cache_ref(
+            &self.raw,
+            desc,
+            cache,
+            &self.shader_compiler,
+            self.is_software,
+        )
     }
 
     pub fn create_compute_pipeline(
@@ -378,7 +390,13 @@ impl Dx12Device {
         cache: Option<&Dx12PipelineCache>,
     ) -> Result<Dx12ComputePipeline, Dx12Error> {
         self.check_pipeline_cache_device(cache)?;
-        Dx12ComputePipeline::new_with_cache(&self.raw, desc, cache, &self.shader_compiler)
+        Dx12ComputePipeline::new_with_cache(
+            &self.raw,
+            desc,
+            cache,
+            &self.shader_compiler,
+            self.is_software,
+        )
     }
 
     pub(crate) fn create_compute_pipeline_cached_ref(
@@ -387,7 +405,13 @@ impl Dx12Device {
         cache: Option<&Dx12PipelineCache>,
     ) -> Result<Dx12ComputePipeline, Dx12Error> {
         self.check_pipeline_cache_device(cache)?;
-        Dx12ComputePipeline::new_with_cache_ref(&self.raw, desc, cache, &self.shader_compiler)
+        Dx12ComputePipeline::new_with_cache_ref(
+            &self.raw,
+            desc,
+            cache,
+            &self.shader_compiler,
+            self.is_software,
+        )
     }
 
     pub fn create_command_encoder(
