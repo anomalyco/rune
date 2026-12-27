@@ -201,7 +201,7 @@ impl OverlayCore {
             WindowEvent::CaptureLost => {
                 core.dispatch_pointer(app, super::super::pointer_inject::InputSource::Native, crate::PointerInput::Cancel);
             }
-            WindowEvent::MouseWheel { delta, phase, source, inverted, .. } if input_enabled => {
+            WindowEvent::MouseWheel { delta, phase, source, inverted, momentum, .. } if input_enabled => {
                 #[cfg(target_os = "macos")]
                 if matches!(delta, winit::event::MouseScrollDelta::PixelDelta(_))
                     && let Some(pacing) = core.surface.live_mut().and_then(|l| l.pacing.as_mut())
@@ -209,7 +209,7 @@ impl OverlayCore {
                     let active = matches!(phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved);
                     pacing.note_precise_scroll(crate::time::now(), active);
                 }
-                core.native_mouse_wheel(app, delta, phase, source, inverted);
+                core.native_mouse_wheel(app, delta, phase, source, inverted, momentum);
             }
             WindowEvent::PinchGesture { delta, phase, .. } if input_enabled => {
                 let (phase, cancelled) = host_events::gesture_step(phase);

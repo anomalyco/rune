@@ -259,6 +259,53 @@ fn an_ended_gestures_momentum_has_the_gap_its_end_time_measures() {
     assert_ne!(lock.gesture, gesture, "after the gap it is its own gesture");
 }
 
+#[test]
+fn explicit_momentum_overrides_gap_and_controls_axis_lock() {
+    let plain = crate::Mods::default();
+
+    // Late explicit momentum keeps the ended gesture and its axis owner past MOMENTUM_GAP.
+    let mut lock = WheelLock::default();
+    lock.delta(0.0, 0.0, -10.0, plain, None);
+    lock.set_owner(lock.gesture, WheelOwner::Vertical);
+    lock.ended_at(1.0, false);
+    let first = lock.gesture;
+    let late = 1.0 + MOMENTUM_GAP + 0.2;
+    lock.began_with_momentum(late, true, false, None, true, Some(true));
+    assert_eq!(lock.phase, WheelPhase::Momentum { at: late });
+    assert_eq!(lock.gesture, first);
+    assert_eq!(lock.owner(), &WheelOwner::Vertical);
+
+    // Quick explicit non-momentum restarts the gesture and clears the axis lock within MOMENTUM_GAP.
+    let mut lock = WheelLock::default();
+    lock.delta(0.0, 0.0, -10.0, plain, None);
+    lock.set_owner(lock.gesture, WheelOwner::Vertical);
+    lock.ended_at(1.0, false);
+    let first = lock.gesture;
+    let soon = 1.0 + MOMENTUM_GAP * 0.2;
+    lock.began_with_momentum(soon, true, false, None, true, Some(false));
+    assert_eq!(lock.phase, WheelPhase::Phased { at: soon });
+    assert_ne!(lock.gesture, first);
+    assert_eq!(lock.owner(), &WheelOwner::default());
+
+    // Explicit momentum after a cancelled gesture still reports momentum, on a fresh run.
+    let mut lock = WheelLock::default();
+    lock.delta(0.0, 0.0, -10.0, plain, None);
+    lock.set_owner(lock.gesture, WheelOwner::Vertical);
+    lock.ended_at(1.0, true);
+    let first = lock.gesture;
+    lock.began_with_momentum(soon, true, false, None, true, Some(true));
+    assert_eq!(lock.phase, WheelPhase::Momentum { at: soon });
+    assert_ne!(lock.gesture, first);
+    assert_eq!(lock.owner(), &WheelOwner::default());
+
+    // Standalone explicit momentum with no prior ended gesture starts a fresh momentum run.
+    let mut lock = WheelLock::default();
+    let initial = lock.gesture;
+    lock.began_with_momentum(1.0, false, false, None, true, Some(true));
+    assert_eq!(lock.phase, WheelPhase::Momentum { at: 1.0 });
+    assert_ne!(lock.gesture, initial);
+}
+
 /// The queued deltas of an unphased gesture that ended before the frame drained them still
 /// pick each axis as they arrive: the end doesn't make the gesture phased.
 #[test]

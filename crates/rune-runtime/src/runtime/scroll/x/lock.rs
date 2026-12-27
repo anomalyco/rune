@@ -673,31 +673,28 @@ impl WheelLock {
     /// The platform began a gesture at `now`: its first delta picks the axis afresh, unless it
     /// is the momentum of one that just ended (`os_momentum`: macOS sends its own momentum phase;
     /// hosts with synthesized momentum start a fresh gesture on every `Began`).
-    #[doc(hidden)] pub fn began(
-        &mut self,
-        now: f64,
-        active: bool,
-        queued: bool,
-        pending: Option<Attempt>,
-        os_momentum: bool,
-    ) {
-        let momentum = os_momentum
-            && !self.phase.momentum()
-            && (active || queued)
-            && self
-                .phase
-                .ended_for_momentum()
-                .is_some_and(|e| now - e <= MOMENTUM_GAP);
-        // A new touch is a new run; its momentum keeps the one it has.
-        if !momentum {
+    #[doc(hidden)] pub fn began(&mut self, now: f64, active: bool, queued: bool, pending: Option<Attempt>, os_momentum: bool) {
+        self.began_with_momentum(now, active, queued, pending, os_momentum, None);
+    }
+
+    /// Variant of [`Self::began`] honoring an explicit momentum flag (`None` infers via [`MOMENTUM_GAP`]).
+    #[doc(hidden)] pub fn began_with_momentum(&mut self, now: f64, active: bool, queued: bool, pending: Option<Attempt>, os_momentum: bool, explicit: Option<bool>) {
+        let can_continue = !self.phase.momentum() && (active || queued);
+        let ended = self.phase.ended_for_momentum();
+        let (momentum, keep_run) = match explicit {
+            Some(true) => (true, can_continue && ended.is_some()),
+            Some(false) => (false, false),
+            None => {
+                let m = os_momentum && can_continue && ended.is_some_and(|e| now - e <= MOMENTUM_GAP);
+                (m, m)
+            }
+        };
+        // A new touch (or standalone momentum) is a new run; continuing momentum keeps its run.
+        if !keep_run {
             self.restart(pending);
             self.vertical = None;
         }
-        self.phase = if momentum {
-            WheelPhase::Momentum { at: now }
-        } else {
-            WheelPhase::Phased { at: now }
-        };
+        self.phase = if momentum { WheelPhase::Momentum { at: now } } else { WheelPhase::Phased { at: now } };
     }
 
     /// The platform ended (or cancelled) the gesture at `now`, keeping the phase it had.

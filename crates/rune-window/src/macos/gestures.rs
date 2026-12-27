@@ -118,6 +118,20 @@ pub(crate) fn scroll_wheel_phase(momentum_phase: NSEventPhase, phase: NSEventPha
     }
 }
 
+/// Maps AppKit's `NSEvent.momentumPhase` and `NSEvent.phase` to a [`TouchPhase`] and an explicit
+/// momentum flag (`Some(true)` while coasting, `Some(false)` for direct contact or unphased wheel
+/// ticks, `None` when `momentumPhase` is unavailable).
+pub(crate) fn scroll_wheel_step(
+    momentum_phase: Option<NSEventPhase>,
+    phase: Option<NSEventPhase>,
+) -> (TouchPhase, Option<bool>) {
+    let touch_phase = scroll_wheel_phase(
+        momentum_phase.unwrap_or(NSEventPhase::None),
+        phase.unwrap_or(NSEventPhase::None),
+    );
+    (touch_phase, momentum_phase.map(|m| m != NSEventPhase::None))
+}
+
 pub(crate) fn gesture_phase(phase: NSEventPhase) -> Option<TouchPhase> {
     match phase {
         NSEventPhase::Began => Some(TouchPhase::Started),

@@ -275,11 +275,11 @@ impl requests::ScrollTables {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn wheel_began_at(&mut self, now: f64, queued: bool, pending: Option<Attempt>) {
+    #[doc(hidden)] pub fn wheel_began_at(&mut self, now: f64, queued: bool, pending: Option<Attempt>, explicit_momentum: Option<bool>) {
         let active = !matches!(self.wheel_lock.owner(), WheelOwner::Unpicked { .. });
         let os_momentum = !self.trackpad_momentum() || self.host_trackpad_momentum();
         self.wheel_lock
-            .began(now, active, queued, pending, os_momentum);
+            .began_with_momentum(now, active, queued, pending, os_momentum, explicit_momentum);
     }
 
     #[inline]
@@ -557,12 +557,18 @@ impl RuntimeCore {
     /// The platform began a trackpad gesture (winit's `TouchPhase::Started` on a wheel event):
     /// its first delta picks the axis afresh, unless it is the momentum of one that just ended.
     pub fn wheel_began(&mut self) {
+        self.wheel_began_with_momentum(None);
+    }
+
+    /// Variant of [`Self::wheel_began`] carrying an explicit platform/caller momentum flag
+    /// (`None` falls back to the timing heuristic in `WheelLock`).
+    #[doc(hidden)] pub fn wheel_began_with_momentum(&mut self, explicit_momentum: Option<bool>) {
         let now = self.now_clock();
         let gesture = self.scroll.wheel_lock.gesture;
         // A delta queued for `on_wheel` handlers hasn't picked who has the gesture yet.
         let queued = self.wheel_queued(Some(gesture));
         let pending = self.wheel_pending();
-        self.scroll.wheel_began_at(now, queued, pending);
+        self.scroll.wheel_began_at(now, queued, pending, explicit_momentum);
         if self.scroll.trackpad_momentum() || (self.scroll.physics.has_active() && !self.scroll.wheel_momentum()) {
             self.trackpad_began(now);
         }

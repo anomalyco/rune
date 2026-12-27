@@ -14,7 +14,7 @@ use super::fullscreen::{
 use super::gestures::{
     CursorRectKind, PHASE_BEGAN, PHASE_CANCELLED, PHASE_CHANGED, PHASE_ENDED, PHASE_MAY_BEGIN,
     PHASE_NONE, PHASE_STATIONARY, cursor_rect_action, cursor_rect_inset_flags,
-    mouse_moved_tracking_options, physical_position_key, scroll_wheel_phase,
+    mouse_moved_tracking_options, physical_position_key, scroll_wheel_phase, scroll_wheel_step,
     should_emit_synthetic_mouse_motion, swipe_button,
 };
 use super::view_ime::{
@@ -224,6 +224,15 @@ fn scroll_wheel_phase_and_synthetic_motion_dedup() {
         scroll_wheel_phase(NSEventPhase::Cancelled, NSEventPhase::Ended),
         TouchPhase::Cancelled
     );
+    assert_eq!(scroll_wheel_step(Some(NSEventPhase::None), Some(NSEventPhase::Began)), (TouchPhase::Started, Some(false)));
+    assert_eq!(scroll_wheel_step(Some(NSEventPhase::None), Some(NSEventPhase::Changed)), (TouchPhase::Moved, Some(false)));
+    assert_eq!(scroll_wheel_step(Some(NSEventPhase::None), Some(NSEventPhase::Ended)), (TouchPhase::Ended, Some(false)));
+    assert_eq!(scroll_wheel_step(Some(NSEventPhase::None), Some(NSEventPhase::None)), (TouchPhase::Moved, Some(false)));
+    assert_eq!(scroll_wheel_step(Some(NSEventPhase::Began), Some(NSEventPhase::None)), (TouchPhase::Started, Some(true)));
+    assert_eq!(scroll_wheel_step(Some(NSEventPhase::Changed), Some(NSEventPhase::None)), (TouchPhase::Moved, Some(true)));
+    assert_eq!(scroll_wheel_step(Some(NSEventPhase::Ended), Some(NSEventPhase::None)), (TouchPhase::Ended, Some(true)));
+    assert_eq!(scroll_wheel_step(Some(NSEventPhase::Cancelled), Some(NSEventPhase::None)), (TouchPhase::Cancelled, Some(true)));
+    assert_eq!(scroll_wheel_step(None, Some(NSEventPhase::Began)), (TouchPhase::Started, None));
 
     let p0 = PhysicalPosition::new(100.0, 200.0);
     let p1 = PhysicalPosition::new(101.0, 200.0);

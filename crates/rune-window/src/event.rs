@@ -255,6 +255,9 @@ pub enum WindowEvent {
         /// Whether the OS inverted this event's scroll direction from the device's movement
         /// (natural scrolling), or `None` when the platform does not report it.
         inverted: Option<bool>,
+        /// Whether this event is post-lift OS inertial momentum (for example AppKit's
+        /// `NSEvent.momentumPhase`), or `None` when the platform does not report it.
+        momentum: Option<bool>,
     },
     /// Mouse button pressed or released.
     MouseInput { device_id: DeviceId, state: ElementState, button: MouseButton },

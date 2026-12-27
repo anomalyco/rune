@@ -168,7 +168,7 @@ impl RuntimeCore {
         }
         let ev = self.infer_web_wheel_phase(ev, self.now_clock(), source_known);
         if ev.phase == GesturePhase::Began {
-            self.wheel_began();
+            self.wheel_began_with_momentum(ev.explicit_momentum());
         }
         let moved = ev.dx != 0.0 || ev.dy != 0.0;
         if !moved {
@@ -179,7 +179,7 @@ impl RuntimeCore {
                 None => self.active_modal().is_some() || self.pointer_locked(),
             };
             let redraw = if claimed && ev.phase != GesturePhase::Moved {
-                let ev = { let mut _ev = ev; _ev.momentum = ev.momentum || self.scroll.wheel_momentum(); _ev };
+                let ev = { let mut _ev = ev; _ev.momentum = ev.explicit_momentum().unwrap_or_else(|| self.scroll.wheel_momentum()); _ev };
                 let phased = self.scroll.wheel_phased();
                 if let Some(start) = self.offer_wheel(gesture, ev, sub_detent) {
                     self.wheel_scroll_for(gesture, ev, phased, start, sub_detent);
@@ -279,7 +279,7 @@ impl RuntimeCore {
         } else {
             { let mut _ev = ev; _ev.notch = would_notch; _ev }
         };
-        let check_ev = { let mut _ev = check_ev; _ev.momentum = check_ev.momentum || self.scroll.wheel_momentum(); _ev };
+        let check_ev = { let mut _ev = check_ev; _ev.momentum = check_ev.explicit_momentum().unwrap_or_else(|| self.scroll.wheel_momentum()); _ev };
         if self.modal_wheel_dismiss_target(gesture, check_ev, phased).is_some()
             || matches!(self.scroll.wheel_owner(), WheelOwner::Handler(_))
             || self.scroll.wheel_forward_of(gesture).is_some()
@@ -326,7 +326,7 @@ impl RuntimeCore {
         } else {
             { let mut _ev = ev; _ev.notch = notched; _ev }
         };
-        let ev = { let mut _ev = ev; _ev.momentum = ev.momentum || self.scroll.wheel_momentum(); _ev };
+        let ev = { let mut _ev = ev; _ev.momentum = ev.explicit_momentum().unwrap_or_else(|| self.scroll.wheel_momentum()); _ev };
         if !self.dismiss_modal_on_wheel(gesture, ev, phased, sub_detent)
             && let Some(start) = self.offer_wheel(gesture, ev, sub_detent)
         {

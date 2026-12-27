@@ -375,3 +375,66 @@ fn cancelled_synthesized_trackpad_scroll_stops_without_momentum_fling() {
         "normal trackpad lift should still coast with momentum (at_end={lift_at_end}, after={lift_after})"
     );
 }
+
+#[test]
+fn wheel_step_with_meta_forwards_explicit_momentum_and_pointerless_began() {
+    fn view(_: &Vec<(GesturePhase, bool)>, _: &mut Cx<Vec<(GesturePhase, bool)>>) -> El {
+        el().size(200.0, 200.0).hit().on_wheel(|seen: &mut Vec<(GesturePhase, bool)>, ev, _| {
+            seen.push((ev.phase, ev.momentum));
+            true
+        })
+    }
+
+    let send = |rt: &mut Runtime<Vec<(GesturePhase, bool)>>, dx: f64, phase: GesturePhase, momentum: Option<bool>| {
+        wheel_step_with_meta(
+            rt.core_mut(),
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(dx, 0.0)),
+            winit::event::MouseScrollSource::Unknown,
+            phase,
+            false,
+            1.0,
+            ModifiersState::empty(),
+            None,
+            momentum,
+        );
+    };
+
+    let mut rt = Runtime::new(Vec::new(), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.set_trackpad_momentum(false);
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 100.0);
+
+    // First swipe ends; quick explicit non-momentum (10 ms) starts a fresh finger run.
+    send(&mut rt, -20.0, GesturePhase::Began, Some(false));
+    send(&mut rt, 0.0, GesturePhase::Ended, Some(false));
+    rt.frame(0.01);
+    rt.state.clear();
+    send(&mut rt, -20.0, GesturePhase::Began, Some(false));
+    send(&mut rt, 0.0, GesturePhase::Ended, Some(false));
+    rt.frame(0.01);
+    assert_eq!(rt.state, vec![(GesturePhase::Began, false), (GesturePhase::Ended, false)]);
+
+    // Late explicit momentum (150 ms) stays momentum and preserves the run.
+    rt.frame(0.15);
+    rt.state.clear();
+    send(&mut rt, -12.0, GesturePhase::Began, Some(true));
+    send(&mut rt, -6.0, GesturePhase::Moved, Some(true));
+    send(&mut rt, 0.0, GesturePhase::Ended, Some(true));
+    rt.frame(0.01);
+    assert_eq!(
+        rt.state,
+        vec![(GesturePhase::Began, true), (GesturePhase::Moved, true), (GesturePhase::Ended, true)]
+    );
+
+    // Pointer-less Began honors explicit momentum instead of the 50 ms gap.
+    send(&mut rt, -20.0, GesturePhase::Began, Some(false));
+    send(&mut rt, 0.0, GesturePhase::Ended, Some(false));
+    rt.frame(0.01);
+    rt.pointer_leave();
+    send(&mut rt, 0.0, GesturePhase::Began, Some(false));
+    assert!(!rt.scroll.wheel_momentum());
+    send(&mut rt, 0.0, GesturePhase::Ended, Some(false));
+    rt.frame(0.15);
+    send(&mut rt, 0.0, GesturePhase::Began, Some(true));
+    assert!(rt.scroll.wheel_momentum());
+}
