@@ -1,0 +1,1 @@
+- `rune-paint`, `rune-el`: replace vector `select` with per-component `if` branches in `ELEMENT_SHADER_PRELUDE_WGSL`'s `rune_srgb_to_linear` and `rune_linear_to_srgb` helpers (and document the quirk on `El::shader`) so constant colors do not render near-black on NVIDIA Tegra X1 Vulkan drivers (#11552).
