@@ -337,6 +337,11 @@ fn status_and_progress_read_their_text_and_fraction() {
     let count = node(&tree, "count");
     assert_eq!(said(count), ("label", "0 files"));
     assert!(count["children"].is_null(), "a rolling label reads whole, not a glyph at a time");
+    // Platform adapters read a Role::Label's accessible name from its value (#12040).
+    let raw = rt.accessibility_tree();
+    let (_, raw_count) = raw.nodes.iter().find(|(_, n)| n.author_id() == Some("count")).expect("count node");
+    assert_eq!(raw_count.role(), rune::rune_a11y::Role::Label);
+    assert_eq!(raw_count.value(), Some("0 files"));
     golden("status", &tree);
 
     rt.update(|s, _| { s.presses = 12; s.level = 1.0; });
@@ -344,6 +349,20 @@ fn status_and_progress_read_their_text_and_fraction() {
     let tree = rt.accessibility_json();
     assert_eq!(node(&tree, "count")["name"], "12 files");
     assert_eq!(node(&tree, "upload")["value"], "100%");
+    let raw = rt.accessibility_tree();
+    let (_, raw_count) = raw.nodes.iter().find(|(_, n)| n.author_id() == Some("count")).expect("count node");
+    assert_eq!(raw_count.value(), Some("12 files"));
+}
+
+#[test]
+fn role_text_with_author_label_populates_value() {
+    let mut rt = mount(App::default(), |_: &App, _: &mut Cx<App>| {
+        col().child(rune::el().key("drawn").role("text").label("Ready"))
+    });
+    let raw = rt.accessibility_tree();
+    let (_, drawn) = raw.nodes.iter().find(|(_, n)| n.author_id() == Some("drawn")).expect("drawn node");
+    assert_eq!(drawn.role(), rune::rune_a11y::Role::Label);
+    assert_eq!(drawn.value(), Some("Ready"));
 }
 
 fn sliders(s: &App, _: &mut Cx<App>) -> El {

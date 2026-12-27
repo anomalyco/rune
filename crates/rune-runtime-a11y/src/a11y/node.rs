@@ -519,6 +519,9 @@ fn role_with_text(
     // A secret's text never reaches the tree; its label must describe it instead.
     match (spoken.as_deref(), resolved_role) {
         (Some(s), Role::Label) => node.set_value(s),
+        (None, Role::Label) => {
+            if let Some(label) = author.as_deref() { node.set_value(label); }
+        }
         (Some(s), _) if author.is_none() => node.set_label(s),
         _ => {}
     }
