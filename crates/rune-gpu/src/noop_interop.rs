@@ -19,7 +19,9 @@ mod vulkan_stubs {
     use crate::noop::{NoopAdapter, NoopDevice, NoopInstance, NoopQueue};
     use crate::noop::exports::{CommandBuffer, Texture, TextureDescriptor};
     use crate::types::SubmissionIndex;
-    use crate::vulkan::exports::{VkExternalSignal, VkExternalWait, VkSubmitError};
+    use crate::vulkan::exports::{
+        ExternalBarrierOp, VkExternalSignal, VkExternalWait, VkSubmitError,
+    };
 
     impl NoopInstance {
         #[must_use]
@@ -126,6 +128,15 @@ mod vulkan_stubs {
             _f: impl FnOnce(&vk::Device, vk::CommandBuffer) -> R,
         ) -> Option<R> {
             None
+        }
+
+        /// # Safety
+        /// No-op stub; no Vulkan command buffer exists on the noop backend.
+        pub unsafe fn record_external_image_barrier(
+            &mut self,
+            _texture: &Texture,
+            _op: ExternalBarrierOp,
+        ) {
         }
     }
 }

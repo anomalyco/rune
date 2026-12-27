@@ -48,7 +48,7 @@ pub struct CommandEncoder {
     id: u64,
     slot: Option<SharedEncoder>,
     pool: Option<Arc<ExportsScratchPool>>,
-    hub: Arc<ErrorHub>,
+    pub(super) hub: Arc<ErrorHub>,
 }
 
 impl Drop for CommandEncoder {

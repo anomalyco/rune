@@ -9,7 +9,9 @@ pub(crate) mod scratch;
 mod shader;
 pub mod surface;
 
-pub use external_sync::{VkExternalSignal, VkExternalWait, VkSubmitError};
+pub use external_sync::{
+    ExternalBarrierOp, ExternalQueueFamily, VkExternalSignal, VkExternalWait, VkSubmitError,
+};
 pub use surface::{CurrentSurfaceTexture, Queue, Surface, SurfaceTexture, util};
 
 use core::fmt;

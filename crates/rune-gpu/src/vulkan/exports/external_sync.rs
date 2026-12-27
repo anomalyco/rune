@@ -10,7 +10,12 @@ use crate::vulkan::sync::VulkanQueue;
 
 pub use crate::vulkan::sync::{VkExternalSignal, VkExternalWait, VkSubmitError};
 
-use super::command::CommandBuffer;
+pub use crate::vulkan::external_barrier::{ExternalBarrierOp, ExternalQueueFamily};
+
+use core::sync::atomic::Ordering;
+use crate::vulkan::lock_unpoison;
+use super::command::{CommandBuffer, CommandEncoder};
+use super::resources::{Texture, report_vk_error};
 use super::surface::{Queue, peek_matching_active_surfaces};
 
 impl Queue {
@@ -144,5 +149,41 @@ impl Queue {
     #[must_use]
     pub fn submitted_batch_count(&self) -> u64 {
         self.0.shared.sync.last_submitted_serial()
+    }
+}
+
+impl CommandEncoder {
+    /// Records an external/foreign queue-family ownership transfer and layout barrier for `texture`
+    /// (mip 0, layer 0, color aspect), keeping Rune's Vulkan layout tracker and texture lifetime
+    /// retention synchronized.
+    ///
+    /// # Safety
+    /// `texture` must be a live single-mip, single-layer color [`Texture`] on this device (and
+    /// external when [`ExternalQueueFamily::Foreign`] or [`ExternalQueueFamily::External`] is
+    /// requested), and `op` must match actual queue-family ownership and valid Vulkan
+    /// layout/stage/access masks.
+    pub unsafe fn record_external_image_barrier(
+        &mut self,
+        texture: &Texture,
+        op: ExternalBarrierOp,
+    ) {
+        let Some(raw) = texture.raw_vulkan() else {
+            return;
+        };
+        let slot = self.slot();
+        if slot.active_pass.load(Ordering::Acquire) {
+            self.hub.report_validation(
+                "CommandEncoder::record_external_image_barrier: cannot record commands while a pass is active",
+            );
+            return;
+        }
+        let mut guard = lock_unpoison(&slot.enc);
+        let Some(enc) = guard.as_mut() else {
+            return;
+        };
+        // SAFETY: caller upholds texture ownership and Vulkan layout/stage/access invariants.
+        if let Err(err) = unsafe { enc.record_external_image_barrier(raw, op) } {
+            report_vk_error(&self.hub, &err);
+        }
     }
 }

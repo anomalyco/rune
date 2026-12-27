@@ -50,6 +50,7 @@ pub(crate) struct SubresourceTransition {
     pub(crate) final_state: ImageAccessState,
     pub(crate) first_use_barrier: bool,
     pub(crate) first_use_full_overwrite: bool,
+    pub(crate) skip_preamble_fixup: bool,
     pub(crate) required_aspects: vk::ImageAspectFlags,
     pub(crate) final_valid_aspects: Option<vk::ImageAspectFlags>,
 }
@@ -63,13 +64,14 @@ pub(crate) type DeferredMapEntry = (
 );
 
 /// Local per-`(tex_ptr, mip, layer)` transition tracker map:
-/// `(texture, assumed_initial, final_state, first_use_barrier, first_use_full_overwrite)`.
+/// `(texture, assumed_initial, final_state, first_use_barrier, first_use_full_overwrite, skip_preamble_fixup)`.
 pub(crate) type LocalImagesMap = FxHashMap<
     (usize, u32, u32),
     (
         VulkanTexture,
         ImageAccessState,
         ImageAccessState,
+        bool,
         bool,
         bool,
     ),

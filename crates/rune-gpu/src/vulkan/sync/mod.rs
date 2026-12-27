@@ -17,7 +17,7 @@ use super::command::VulkanCommandPool;
 use super::device::VulkanDeviceShared;
 use super::swapchain::SwapchainRetired;
 
-mod fixup;
+pub(crate) mod fixup;
 pub(crate) mod pending_init;
 #[cfg(test)]
 mod pending_init_tests;
