@@ -1,0 +1,1 @@
+- Runtime / input: compare `disabled_cursor_cache` entries against `hit_target` and `base_hit` in `SlotTopo` DFS preorder (`focus::cmp_preorder`) instead of raw `SlotId` when `layer_paint_order` is empty, and skip the `InputIndices::inputs` binary-search shortcut in `textbox_input` while exiting slots are live (#11520).
