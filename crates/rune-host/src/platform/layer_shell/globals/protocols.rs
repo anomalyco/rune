@@ -529,6 +529,7 @@ impl SharedGlobals {
         if let Some((_, p)) = &inner.state.ext_blur && let Some(d) = p.object_data() {
             out.push(("ext_background_effect_manager_v1", Arc::downgrade(d)));
         }
+        #[cfg(feature = "kde-blur")]
         if let Some((_, p)) = &inner.state.kde_blur && let Some(d) = p.object_data() {
             out.push(("org_kde_kwin_blur_manager", Arc::downgrade(d)));
         }

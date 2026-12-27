@@ -21,6 +21,7 @@ default = [
     "devtools",
     "headless",
     "json",
+    "kde-blur",
     "layer-effects",
     "macos-standard-menus",
     "media",
@@ -54,6 +55,7 @@ frame-profile = ["dep:rune-json", "rune-el/frame-profile", "rune-render-core/fra
 headless = ["rune-el/headless", "rune-runtime/headless"]
 hot = ["devtools", "rune-runtime/hot"]
 json = ["dep:rune-json", "rune-core/json", "rune-el/json", "rune-image/json", "rune-runtime/json"]
+kde-blur = ["rune-wayland/kde-blur"]
 keys-overlay = ["tooling"]
 layer-effects = ["rune-cpu-boot?/layer-effects", "rune-gpu/effects-shaders", "dep:rune-render-fx", "rune-render-core/uber-shaders", "rune-render-fx/uber-shaders"]
 macos-background-cursor = ["desktop-shell"]

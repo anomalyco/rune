@@ -89,6 +89,7 @@ impl WireState {
         }).collect()
     }
 
+    #[cfg(feature = "kde-blur")]
     fn kde_creates_for(&self, surface_id: u32) -> Vec<u32> {
         self.events.iter().filter_map(|e| match *e {
             WireEvent::KdeCreate { blur_id, surface_id: s } if s == surface_id => Some(blur_id),
@@ -96,6 +97,7 @@ impl WireState {
         }).collect()
     }
 
+    #[cfg(feature = "kde-blur")]
     fn kde_region_sets_for(&self, surface_id: u32) -> Vec<(u32, BlurRegionPayload)> {
         self.events.iter().filter_map(|e| match e {
             WireEvent::KdeSetRegion { blur_id, surface_id: s, region } if *s == surface_id => {
@@ -105,6 +107,7 @@ impl WireState {
         }).collect()
     }
 
+    #[cfg(feature = "kde-blur")]
     fn kde_commits_for(&self, surface_id: u32) -> Vec<u32> {
         self.events.iter().filter_map(|e| match *e {
             WireEvent::KdeCommit { blur_id, surface_id: s } if s == surface_id => Some(blur_id),
@@ -112,10 +115,12 @@ impl WireState {
         }).collect()
     }
 
+    #[cfg(feature = "kde-blur")]
     fn kde_unsets_for(&self, surface_id: u32) -> usize {
         self.events.iter().filter(|e| matches!(e, WireEvent::KdeUnset { surface_id: s } if *s == surface_id)).count()
     }
 
+    #[cfg(feature = "kde-blur")]
     fn kde_releases_for(&self, surface_id: u32) -> Vec<u32> {
         self.events.iter().filter_map(|e| match *e {
             WireEvent::KdeRelease { blur_id, surface_id: s } if s == surface_id => Some(blur_id),
@@ -774,6 +779,7 @@ fn ext_blur_hidden_build_then_drop_material_sends_no_effect_at_configure_or_fram
     Ok(())
 }
 
+#[cfg(feature = "kde-blur")]
 #[test]
 fn kde_blur_material_release_and_next_surface_reuse_on_wire() -> std::io::Result<()> {
     let (client, server) = UnixStream::pair()?;

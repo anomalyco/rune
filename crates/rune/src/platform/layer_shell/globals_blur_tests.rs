@@ -21,7 +21,10 @@ fn a_translucent_overlay_shown_again_binds_nothing_for_its_blur() -> std::io::Re
     for (label, blur_mode, expected_mgr_binds, expected_active) in [
         ("none", MockBlur::None, 0usize, WindowBackdrop::None),
         ("ext", MockBlur::Ext { initial_caps: 1 }, 1usize, WindowBackdrop::Blur),
+        #[cfg(feature = "kde-blur")]
         ("kde", MockBlur::Kde, 1usize, WindowBackdrop::Blur),
+        #[cfg(not(feature = "kde-blur"))]
+        ("kde", MockBlur::Kde, 0usize, WindowBackdrop::None),
     ] {
         let (client, server) = UnixStream::pair()?;
         let (counts, server_thread) = spawn_counting_compositor_with(server, false, true, blur_mode);
@@ -86,8 +89,9 @@ fn a_translucent_overlay_shown_again_binds_nothing_for_its_blur() -> std::io::Re
             assert_eq!(c.ext_blur_surfaces_created, 6);
             assert_eq!(c.ext_blur_surfaces_destroyed, 6);
         } else if matches!(blur_mode, MockBlur::Kde) {
-            assert_eq!(c.kde_blur_created, 6);
-            assert_eq!(c.kde_blur_unset, 6);
+            let expected = if cfg!(feature = "kde-blur") { 6 } else { 0 };
+            assert_eq!(c.kde_blur_created, expected);
+            assert_eq!(c.kde_blur_unset, expected);
         }
     }
     Ok(())

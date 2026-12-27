@@ -59,3 +59,48 @@ fn x11_feature_is_default_on_and_opt_out_drops_rune_window_x11_and_rune_core_x11
         "rune-transfer must use its first-party Wayland data-control and X11 libxcb backends without arboard or wl-clipboard-rs"
     );
 }
+
+#[test]
+fn kde_blur_feature_is_default_on_and_opt_out_drops_rune_wayland_kde_blur() {
+    let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("read crates/rune/Cargo.toml");
+    let host_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-host/Cargo.toml"
+    ))
+    .expect("read crates/rune-host/Cargo.toml");
+    let wayland_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-wayland/Cargo.toml"
+    ))
+    .expect("read crates/rune-wayland/Cargo.toml");
+
+    assert!(
+        wayland_manifest.contains(r#"default = ["wayland", "kde-blur"]"#),
+        "rune-wayland must enable kde-blur by default"
+    );
+    assert!(
+        wayland_manifest.contains(r#"wayland = ["wayland-core"]"#),
+        "rune-wayland's wayland feature must not imply kde-blur"
+    );
+    assert!(
+        wayland_manifest.contains(r#"kde-blur = ["wayland"]"#),
+        "rune-wayland must define kde-blur implying wayland"
+    );
+    assert!(
+        host_manifest.contains(r#"kde-blur = ["rune-wayland/kde-blur"]"#),
+        "rune-host must forward kde-blur to rune-wayland/kde-blur"
+    );
+    assert!(
+        rune_manifest.contains(r#"kde-blur = ["rune-wayland/kde-blur", "rune-host?/kde-blur"]"#),
+        "rune must define kde-blur forwarding to rune-wayland and weak rune-host"
+    );
+    let default_line = rune_manifest
+        .lines()
+        .find(|line| line.trim_start().starts_with("default = ["))
+        .expect("crates/rune/Cargo.toml must define default features");
+    assert!(
+        default_line.contains(r#""kde-blur""#),
+        "kde-blur must be enabled by default in rune"
+    );
+}
