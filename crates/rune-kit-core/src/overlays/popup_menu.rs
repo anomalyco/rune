@@ -106,6 +106,9 @@ fn map_entries<S: 'static>(
                 if let Some(shortcut) = item.key_equivalent_shortcut() {
                     row = row.shortcut(shortcut.menu_keycaps().join(if cfg!(target_os = "macos") { "" } else { "+" }));
                 }
+                if let Some(hint) = item.shortcut_hint_text() {
+                    row = row.with_shortcut_hint(hint);
+                }
                 if let Some(badge) = item.badge_text() {
                     row = row.badge(badge);
                 }

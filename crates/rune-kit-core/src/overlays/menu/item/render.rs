@@ -151,10 +151,22 @@ impl MenuItem {
             h_item = h_item.help(h);
         }
         let a11y_desc = self.a11y_description.as_deref().or(self.description.as_deref());
-        match (a11y_desc, self.badge.as_deref()) {
-            (Some(d), Some(b)) => h_item = h_item.description([d, ", ", b].concat()),
-            (Some(d), None) | (None, Some(d)) => h_item = h_item.description(d),
-            (None, None) => {}
+        let mut desc_parts = [a11y_desc, self.display_shortcut.as_deref(), self.badge.as_deref()]
+            .into_iter()
+            .flatten();
+        if let Some(first) = desc_parts.next() {
+            if let Some(second) = desc_parts.next() {
+                let mut joined = String::from(first);
+                joined.push_str(", ");
+                joined.push_str(second);
+                for rest in desc_parts {
+                    joined.push_str(", ");
+                    joined.push_str(rest);
+                }
+                h_item = h_item.description(joined);
+            } else {
+                h_item = h_item.description(first);
+            }
         }
         if let Some((_, open)) = &self.sub {
             h_item = h_item.expanded(*open);
@@ -201,7 +213,7 @@ impl MenuItem {
         }
         let has_trailing_check = !leading_check && self.checked.is_some();
         let has_sub = self.sub.is_some();
-        let has_shortcut = self.shortcut.is_some() || self.shortcut_keybind.is_some();
+        let has_shortcut = self.display_shortcut.is_some() || self.shortcut.is_some() || self.shortcut_keybind.is_some();
         let slot = k.text_size(TRAILING_SLOT);
         if leading_check {
             if let Some(on) = self.checked {
@@ -214,7 +226,10 @@ impl MenuItem {
         if has_shortcut || self.badge.is_some() || has_trailing_check || has_sub || trailing_slots > 0 {
             e = e.child(spacer().a11y_hidden());
         }
-        if let Some(kb) = self.shortcut_keybind.take() {
+        if let Some(s) = self.display_shortcut.take() {
+            let st = TextStyle { line_height: k.text_size(11.0), ..k.ty.small_medium };
+            e = e.child(text(s).key("shortcut").font(st).color(c.text_faint).dir(Direction::Ltr).a11y_hidden());
+        } else if let Some(kb) = self.shortcut_keybind.take() {
             e = e.child(kb.build(k).key("shortcut").a11y_hidden());
         } else if let Some(s) = self.shortcut.take() {
             if look.keybind_shortcuts.unwrap_or(false) {

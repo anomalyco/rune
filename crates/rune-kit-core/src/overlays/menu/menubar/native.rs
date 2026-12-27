@@ -80,6 +80,7 @@ struct MenuNodeInfo<'a> {
     menu_access_key: Option<char>,
     checked: Option<bool>,
     shortcut: Option<&'a Shortcut>,
+    shortcut_hint: Option<&'a str>,
     is_keys_first: bool,
 }
 
@@ -105,6 +106,7 @@ impl<S: 'static> MenuNode for rune::MenuItem<S> {
             menu_access_key: rune::MenuItem::menu_access_key_char(self),
             checked: rune::MenuItem::checked_state(self),
             shortcut: rune::MenuItem::key_equivalent_shortcut(self),
+            shortcut_hint: rune::MenuItem::shortcut_hint_text(self),
             is_keys_first: rune::MenuItem::is_keys_first(self),
         }
     }
@@ -373,6 +375,9 @@ fn map_entries<'a>(
         }
         if let Some(shortcut) = info.shortcut {
             row = row.shortcut(shortcut.menu_display()).with_auto_keycaps(shortcut.menu_keycaps());
+        }
+        if let Some(hint) = info.shortcut_hint {
+            row = row.with_shortcut_hint(hint);
         }
         if effective_enabled
             && let Some(action) = item.action_erased()
