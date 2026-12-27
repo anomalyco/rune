@@ -199,7 +199,7 @@ impl Script {
                 }
                 tx.send(()).ok();
             },
-            WatchConfig::new().follow_symlinks(true),
+            WatchConfig::new().follow_symlinks(false),
         )?;
         watcher.watch(dir, RecursiveMode::Recursive)?;
         *self.inner().watch.borrow_mut() = Some(Watch {
