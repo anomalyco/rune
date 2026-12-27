@@ -545,3 +545,55 @@ fn tx_focus_and_reveal_in_popover_scrolls_only_popover_list() {
     assert!((rt.scroll_offset_f64("pop_list").unwrap().1 - 120.0).abs() < 0.5);
     assert_inside_y("p5", rect, rect_of(&rt, "pop_list"), 0.0);
 }
+
+#[test]
+fn focusing_element_taller_than_viewport_keeps_nearest_edge_in_view() {
+    fn view(lead: &f32, _: &mut Cx<f32>) -> El {
+        col()
+            .key("page")
+            .size(200.0, 300.0)
+            .scroll(SCROLL)
+            .child(el().size(200.0, *lead))
+            .child(button("editor", 1500.0))
+            .child(el().size(200.0, 400.0))
+    }
+
+    let run = |lead: f32, start_y: f64, focus: fn(&mut Runtime<f32>)| -> (f64, f32) {
+        let mut rt = Runtime::new(lead, view, (200.0, 300.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        if start_y > 0.0 {
+            rt.update(|_, tx| tx.scroll_to_y("page", start_y as f32));
+            rt.frame(1.0 / 60.0);
+        }
+        focus(&mut rt);
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        (rt.scroll_offset_f64("page").unwrap().1, rect_of(&rt, "editor")[1])
+    };
+
+    let via_tx = |rt: &mut Runtime<f32>| {
+        rt.update(|_, tx| tx.focus_and_reveal("editor", true));
+    };
+    let via_tab = |rt: &mut Runtime<f32>| {
+        rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    };
+
+    // Start already in view at y=20: both Tx::focus_and_reveal and Tab keep the start in view.
+    for (label, focus) in [("tx", via_tx as fn(&mut Runtime<f32>)), ("tab", via_tab)] {
+        let (offset, top) = run(20.0, 0.0, focus);
+        assert!((0.0..=20.0).contains(&top), "{label}: expected start in view, got top={top} offset={offset}");
+    }
+
+    // Completely below the viewport: aligns start to the viewport top instead of jumping to end.
+    let (offset, top) = run(400.0, 0.0, via_tx);
+    assert!((offset - 400.0).abs() < 0.5 && top.abs() < 0.5, "below: top={top} offset={offset}");
+
+    // Already covering the viewport: does not scroll.
+    let (offset, _) = run(20.0, 500.0, via_tx);
+    assert!((offset - 500.0).abs() < 0.5, "covering: offset={offset}");
+
+    // End in view while start is far above: aligns end to the viewport bottom.
+    let (offset, top) = run(20.0, 1400.0, via_tx);
+    assert!((offset - 1220.0).abs() < 0.5 && (top + 1500.0 - 300.0).abs() < 0.5, "end in view: top={top} offset={offset}");
+}

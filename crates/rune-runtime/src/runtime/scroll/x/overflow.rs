@@ -319,8 +319,11 @@ impl RuntimeCore {
                 st.x.max = max;
                 st.x.offset
             };
-            let raw_offset =
-                scroll_edge::reveal_sides(cur, left, width, viewport, margin).clamp(0.0, max);
+            let raw_offset = if focus_ring {
+                scroll_edge::reveal_focus_sides(cur, left, width, viewport, margin)
+            } else {
+                scroll_edge::reveal_sides(cur, left, width, viewport, margin)
+            }.clamp(0.0, max);
             let offset = if estimated {
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                     st.snap.clear_axis(true);

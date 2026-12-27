@@ -87,6 +87,20 @@ fn partial(width: f32, strength: f32) -> (f32, f32) {
     else { offset }
 }
 
+/// Like [`reveal_sides`], for focus navigation (`Tab`, `Tx::focus_and_reveal`): when an element is
+/// larger than `viewport`, aligns its nearest edge (matching `scrollIntoView({ block: "nearest" })`)
+/// instead of jumping past its start to its end (or past its end to its start).
+#[doc(hidden)] pub fn reveal_focus_sides(offset: f64, top: f64, height: f64, viewport: f64, margins: (f64, f64)) -> f64 {
+    if height > viewport {
+        let end = top + height;
+        if top <= offset && end >= offset + viewport { offset }
+        else if top > offset { top }
+        else { end - viewport }
+    } else {
+        reveal_sides(offset, top, height, viewport, margins)
+    }
+}
+
 /// The scroll offset that shows `[top, top + height)` with `margin` to spare, moving as little
 /// as possible from `offset` (unclamped). A row taller than the viewport that already fills it
 /// stays put, so placing it again doesn't flip it from its end to its start.
@@ -474,6 +488,17 @@ mod tests {
         assert_eq!(reveal_sides(100.0, 240.0, 20.0, 200.0, (0.0, 48.0)), 108.0, "inside bottom inset moves up");
         assert_eq!(reveal_sides(100.0, 300.0, 180.0, 200.0, (0.0, 48.0)), 300.0, "tall row gives all spare room to bottom");
         assert_eq!(reveal_sides(100.0, 300.0, 180.0, 200.0, (10.0, 30.0)), 295.0, "tall row splits spare room proportionally");
+    }
+
+    #[test]
+    fn reveal_focus_sides_aligns_nearest_edge_when_larger_than_viewport() {
+        assert_eq!(reveal_focus_sides(0.0, 20.0, 1500.0, 300.0, (0.0, 0.0)), 20.0, "start in view: align start");
+        assert_eq!(reveal_focus_sides(100.0, 300.0, 500.0, 200.0, (24.0, 24.0)), 300.0, "below viewport: align start");
+        assert_eq!(reveal_focus_sides(300.0, 300.0, 500.0, 200.0, (24.0, 24.0)), 300.0, "aligned at start: no move");
+        assert_eq!(reveal_focus_sides(400.0, 300.0, 500.0, 200.0, (24.0, 24.0)), 400.0, "covering viewport: no move");
+        assert_eq!(reveal_focus_sides(700.0, 300.0, 500.0, 200.0, (24.0, 24.0)), 600.0, "end in view: align end");
+        assert_eq!(reveal_focus_sides(900.0, 300.0, 500.0, 200.0, (24.0, 24.0)), 600.0, "above viewport: align end");
+        assert_eq!(reveal_focus_sides(100.0, 300.0, 20.0, 200.0, (24.0, 24.0)), 144.0, "fitting element: matches reveal_sides");
     }
 
 }
