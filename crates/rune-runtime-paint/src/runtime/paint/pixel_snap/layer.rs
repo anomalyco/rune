@@ -71,7 +71,7 @@ impl LayerSnap {
 
     #[inline]
     #[doc(hidden)] pub fn hash_base_bits(&self, h: &mut impl std::hash::Hasher) {
-        for v in [self.to, self.near, self.rigid[1], self.shift[1], self.shift_y] {
+        for v in [self.to, self.near, self.shift_y] {
             h.write_u32(v.to_bits());
         }
         for (map, w) in self.outs {
@@ -82,12 +82,31 @@ impl LayerSnap {
         }
     }
 
+    /// Order-independent 64-bit XOR mask for this layer's vertical `[rigid[1], shift[1]]`,
+    /// mixed into `inh_base` after `fold_layer_snap` / `fold_sticky_band` so `shift::plan`
+    /// can unmask a settled vertical scroll of a scaled layer while all other consumers still
+    /// observe every change.
+    #[inline(always)]
+    #[doc(hidden)] pub fn y_mix(&self) -> u64 {
+        use std::hash::Hasher;
+        let (r1, s1) = (self.rigid[1].to_bits(), self.shift[1].to_bits());
+        if (r1 | s1) == 0 {
+            return 0;
+        }
+        let mut h = rune_motion::Fx::default();
+        h.write_u8(0x64);
+        h.write_u64(u64::from(r1) | (u64::from(s1) << 32));
+        let m = h.finish();
+        if m == 0 { 1 } else { m }
+    }
+
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
     #[doc(hidden)] pub fn hash_bits(&self, h: &mut impl std::hash::Hasher) {
         self.hash_base_bits(h);
-        h.write_u32(self.rigid[0].to_bits());
-        h.write_u32(self.shift[0].to_bits());
+        for v in [self.rigid[0], self.shift[0], self.rigid[1], self.shift[1]] {
+            h.write_u32(v.to_bits());
+        }
     }
 
     /// True when both `self` (current) and `prev` are settled with identical non-X snap state and
@@ -106,6 +125,25 @@ impl LayerSnap {
                 && self.shift[0].to_bits() == prev.shift[0].to_bits())
                 || (self.rigid[0] == prev.rigid[0] + ddx_px
                     && self.shift[0] == prev.shift[0] + ddx_px))
+    }
+
+    /// True when both `self` (current) and `prev` are settled without partial `near` blending,
+    /// share identical non-Y snap state, track the subtree's `old_ry` / `new_ry` rigid vertical
+    /// translation, and stepped `shift[1]` by exact integer `shift_y`.
+    #[inline]
+    #[doc(hidden)] pub fn vertical_shift_ok(&self, prev: &Self, old_ry: f32, new_ry: f32, shift_y: f32) -> bool {
+        self.is_settled()
+            && prev.is_settled()
+            && (self.near == 0.0 || self.near == 1.0)
+            && self.near.to_bits() == prev.near.to_bits()
+            && self.shift_y.to_bits() == prev.shift_y.to_bits()
+            && self.rigid[0].to_bits() == prev.rigid[0].to_bits()
+            && self.shift[0].to_bits() == prev.shift[0].to_bits()
+            && (self.shift[1] - round(self.rigid[1])).abs() <= RIGID_EPS
+            && (prev.shift[1] - round(prev.rigid[1])).abs() <= RIGID_EPS
+            && self.rigid[1] == new_ry
+            && prev.rigid[1] == old_ry
+            && self.shift[1] - prev.shift[1] == shift_y
     }
 }
 

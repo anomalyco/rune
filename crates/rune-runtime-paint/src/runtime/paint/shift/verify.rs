@@ -98,7 +98,13 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
         if sticky_differ { differ.push("sticky frames"); }
     }
     if plan.mode == ShiftMode::Visible && (plan.clip_changed || (plan.flags & (INNER_CLIP | HAS_LAYER)) != 0) && layers::visible_inh_clips_differ((&rt.paint.inh_scratch[r..r + len], &rt.paint.inh_clips, &rt.paint.inh_cold), (&k.inh[o..o + len], &k.inh_clips, &k.inh_cold), &k.prev[o..o + len], &k.prev_shift[o..o + len], o, &plan) { differ.push("inh clips"); }
-    if plan.mode == ShiftMode::Visible && (plan.flags & (INNER_ROUND | INNER_CLIP)) != 0 && layers::visible_rounded_differ(&rt.tree, r, &rt.paint.inh_scratch[r..r + len], &rt.paint.inh_cold, &k.inh[o..o + len], &k.inh_cold, &k.prev[o..o + len], o, plan.shift_x, plan.shift_y) { differ.push("rounded clips"); }
+    if plan.mode == ShiftMode::Visible && (plan.moving.rounded_changed || (plan.flags & (INNER_ROUND | INNER_CLIP)) != 0) && layers::visible_rounded_differ(&rt.tree, r, &rt.paint.inh_scratch[r..r + len], &rt.paint.inh_cold, &k.inh[o..o + len], &k.inh_cold, &k.prev[o..o + len], o, &plan) { differ.push("rounded clips"); }
+    if plan.moving.anchors_changed {
+        let cur_pc = rt.tree.node(r).parent().map_or(&InhCold::DEFAULT, |pr| rt.paint.inh_cold_of(&rt.paint.inh_scratch[pr]));
+        if (0..len).any(|d| !moving_inh::scale_anchors_bits_eq(rt.paint.inh_cold_of(&rt.paint.inh_scratch[r + d]), cur_pc)) {
+            differ.push("scale anchors");
+        }
+    }
     if layers::shifted_inh_cold_differ(&rt.tree, r, (&rt.paint.inh_scratch[r..r + len], &rt.paint.inh_cold), (&k.inh[o..o + len], &k.inh_cold), &k.prev[o..o + len], o, s, &plan, exact_y) { differ.push("inh cold"); }
     if plan.mode == ShiftMode::Visible && layers::overlay_hits_differ(&rt.hit.overlay_hits[range(now.overlay(&k.rec_extras))], prev_paint_slices(&rt.paint, was).overlay, &plan, exact_y) { differ.push("overlay hits"); }
     if plan.eff_opacity_base_xor != 0 {

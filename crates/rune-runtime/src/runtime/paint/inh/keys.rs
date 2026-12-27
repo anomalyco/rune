@@ -137,6 +137,52 @@ fn hash_f32s(h: &mut rune_motion::Fx, v: &[f32]) {
     if m == 0 { 1 } else { m }
 }
 
+/// Deterministic, order-independent 64-bit XOR mask for `InhCold::rounded` folded into `inh_base`.
+/// Returns `0` for `None`; `Some((mask, radii))` hashes with domain tag `0x62` and clamps `0 -> 1`
+/// so `shift::plan` can unmask a moving or resizing ancestor rounded clip after verifying safety.
+#[inline(always)]
+#[doc(hidden)] pub fn mix_round_mask(rounded: Option<([f32; 4], [f32; 4])>) -> u64 {
+    let Some((mask, radii)) = rounded else { return 0 };
+    let mut h = rune_motion::Fx::default();
+    h.write_u8(0x62);
+    hash_f32s(&mut h, &mask);
+    hash_f32s(&mut h, &radii);
+    let m = h.finish();
+    if m == 0 { 1 } else { m }
+}
+
+/// Deterministic, order-independent 64-bit XOR mask for the window-coordinate scale anchor
+/// positions on `InhCold` (`anchor`, `anchor_to`, `still.{1,2}`, `held.{1,2}`, `exact_anchor_y`,
+/// `exact_anchor_to_y`). Scale factors (`still.0`, `held.0`) and `has_exact_anchor` stay hashed
+/// directly in `inh_base_key`. Returns `0` when every anchor position is at the default zero.
+#[inline(always)]
+#[doc(hidden)] pub fn mix_scale_anchors(c: &InhCold) -> u64 {
+    let f2_bits = |a: [f32; 2]| a[0].to_bits() | a[1].to_bits();
+    let ea = if c.exact_anchor_y == 0.0 { 0 } else { c.exact_anchor_y.to_bits() };
+    let eat = if c.exact_anchor_to_y == 0.0 { 0 } else { c.exact_anchor_to_y.to_bits() };
+    let any_f32 = f2_bits(c.anchor)
+        | f2_bits(c.anchor_to)
+        | f2_bits(c.still.1)
+        | f2_bits(c.still.2)
+        | f2_bits(c.held.1)
+        | f2_bits(c.held.2);
+    if any_f32 == 0 && (ea | eat) == 0 {
+        return 0;
+    }
+    let mut h = rune_motion::Fx::default();
+    h.write_u8(0x63);
+    hash_f32s(&mut h, &c.anchor);
+    hash_f32s(&mut h, &c.anchor_to);
+    hash_f32s(&mut h, &c.still.1);
+    hash_f32s(&mut h, &c.still.2);
+    hash_f32s(&mut h, &c.held.1);
+    hash_f32s(&mut h, &c.held.2);
+    h.write_u64(ea);
+    h.write_u64(eat);
+    let m = h.finish();
+    if m == 0 { 1 } else { m }
+}
+
 /// The translation-invariant base bits of what a node inherits (the second element of
 /// [`inh_keys`]). Hashes `cold` and `m` by value (never by handle index) and skips cold hashing
 /// when `is_default_cold`.
@@ -169,8 +215,6 @@ fn hash_f32s(h: &mut rune_motion::Fx, v: &[f32]) {
                 | (u8::from(c.screen_units.non_scaling_strokes) << 4)
                 | (u8::from(c.screen_units.screen_text) << 5),
         );
-        hash_f32s(&mut h, &c.anchor);
-        hash_f32s(&mut h, &c.anchor_to);
         hash_f32s(&mut h, &c.cover);
         hash_f32s(&mut h, &c.press_off_by);
         hash_f32s(&mut h, &[c.snap_steady[1], c.snap_contain[1]]);
@@ -195,12 +239,8 @@ fn hash_f32s(h: &mut rune_motion::Fx, v: &[f32]) {
                 h.write_u64(if v == 0.0 { 0 } else { v.to_bits() });
             }
         }
-        for v in [c.snap_phase_err, c.snap_phase_exact, c.exact_anchor_y, c.exact_anchor_to_y] {
+        for v in [c.snap_phase_err, c.snap_phase_exact] {
             h.write_u64(if v == 0.0 { 0 } else { v.to_bits() });
-        }
-        match c.rounded {
-            Some((a, b)) => { h.write_u8(1); hash_f32s(&mut h, &a); hash_f32s(&mut h, &b); }
-            None => h.write_u8(0),
         }
         match c.outer {
             Some(o) => { h.write_u8(1); for a in o { hash_f32s(&mut h, &a); } }
@@ -219,19 +259,18 @@ fn hash_f32s(h: &mut rune_motion::Fx, v: &[f32]) {
             Some(mode) => { h.write_u8(1); std::hash::Hash::hash(&mode, &mut h); }
             None => h.write_u8(0),
         }
-        hash_f32s(&mut h, &[c.still.0]);
-        hash_f32s(&mut h, &c.still.1);
-        hash_f32s(&mut h, &c.still.2);
-        hash_f32s(&mut h, &[c.held.0]);
-        hash_f32s(&mut h, &c.held.1);
-        hash_f32s(&mut h, &c.held.2);
+        hash_f32s(&mut h, &[c.still.0, c.held.0]);
         h.write_u32(c.snap_layer);
         match &c.snap_parent {
             Some(sp) => { h.write_u8(1); sp.hash_bits(&mut h); }
             None => h.write_u8(0),
         }
     }
-    let base_no_rigid = h.finish() ^ mix_growth_bottom(c.growth_bottom) ^ mix_eff_opacity(p.opacity, m.hit_opacity);
+    let base_no_rigid = h.finish()
+        ^ mix_growth_bottom(c.growth_bottom)
+        ^ mix_eff_opacity(p.opacity, m.hit_opacity)
+        ^ mix_round_mask(c.rounded)
+        ^ mix_scale_anchors(c);
     mix_rigid_glide(base_no_rigid, c.rigid_gliding, c.rigid_corr)
 }
 

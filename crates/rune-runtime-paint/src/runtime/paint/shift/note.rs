@@ -161,17 +161,18 @@ fn bump_atlas_page(
             .iter()
             .filter_map(|sp| sp.size)
             .fold(spec.style.size.max(spec.style.line_px()), f32::max);
-        let bleed = spec.paint_bleed_pt() * s;
+        let sc = if info.sc.is_finite() && info.sc > 0.0 { info.sc } else { 1.0 };
+        let bleed = spec.paint_bleed_pt() * sc * s;
         let pad_x = 2.0 + bleed;
-        let pad_y = 2.0 * em * s + 2.0 + bleed;
+        let pad_y = 2.0 * em * sc * s + 2.0 + bleed;
         let flow = laid.view();
-        let full_w = flow.full_width();
-        let full_h = text_height(spec, flow, s);
+        let full_w = flow.full_width() * sc;
+        let full_h = text_height(spec, flow, s) * sc;
         let er = crate::runtime::paint::content::clip::expand_text_line_layout_x(
             n,
             rt.node_inset(n),
             info.r,
-            1.0,
+            sc,
             s,
         );
         let tb = [
