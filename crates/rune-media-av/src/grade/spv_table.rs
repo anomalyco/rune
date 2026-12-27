@@ -4,6 +4,7 @@
 use rune_gpu::BuiltinSpvEntry;
 
 #[cfg_attr(not(test), allow(dead_code))]
+#[rustfmt::skip]
 pub(crate) const ARCHIVE_BLAKE3: &str = "76c22e1411c3b0f1485bf538d904edf1f108ebaa052a1bd267b8a1f2a58d7795";
 
 #[rustfmt::skip]

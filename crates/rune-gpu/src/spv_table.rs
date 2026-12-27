@@ -3,12 +3,15 @@
 
 use crate::builtin_spv::BuiltinSpvEntry;
 
+#[rustfmt::skip]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const FLAT_ARCHIVE_BLAKE3: &str = "3d65f2caf32183f8bc33c3260f337aa35c4935d45cd4b6efb2184029523770e4";
+#[rustfmt::skip]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const UBER_ARCHIVE_BLAKE3: &str = "77ac96fb8c3de413716f7fa253ad837b55aee9fa00bd231fc2e9fbf5cbeba9ac";
+pub(crate) const UBER_ARCHIVE_BLAKE3: &str = "193c2e264b5cd4a5515f03a876cedbe78274a60ebb9c7b49d95c7167863883c7";
+#[rustfmt::skip]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const EFFECTS_ARCHIVE_BLAKE3: &str = "563da0d1bb3af3eb80446f5fd6326d6233343dc0063c45d0b9ed4e9427ef7eef";
+pub(crate) const EFFECTS_ARCHIVE_BLAKE3: &str = "b9770ccfc88023d0f00a5f26f4848a722d3fa4e7ca4cd1d0e324033484d07780";
 
 #[rustfmt::skip]
 pub(crate) const FLAT_ENTRIES: &[BuiltinSpvEntry] = &[
@@ -20,51 +23,51 @@ pub(crate) const FLAT_ENTRIES: &[BuiltinSpvEntry] = &[
 #[rustfmt::skip]
 pub(crate) const UBER_ENTRIES: &[BuiltinSpvEntry] = &[
     BuiltinSpvEntry { key: "0db2cd3fcd505962ac3541b87738ce99", word_offset: 0, word_len: 517 },
-    BuiltinSpvEntry { key: "4343fbf90cafa0aa851a1d93985def8f", word_offset: 517, word_len: 390 },
-    BuiltinSpvEntry { key: "44818e7ba6cffa9a1da972daed23b7c0", word_offset: 907, word_len: 34274 },
-    BuiltinSpvEntry { key: "4a755cb374eedcabbe6c3b70200ab869", word_offset: 35181, word_len: 34274 },
-    BuiltinSpvEntry { key: "5a5c19095cfb20f0b1281ffe424e89fe", word_offset: 69455, word_len: 438 },
-    BuiltinSpvEntry { key: "5a9dbb1f1bad536ca4eb3e38fbdc0430", word_offset: 69893, word_len: 2966 },
-    BuiltinSpvEntry { key: "60016c78acebe57411e93847fe8bc29d", word_offset: 72859, word_len: 34619 },
-    BuiltinSpvEntry { key: "65b8c7fed0ce8e0236289a4f8da8fe5d", word_offset: 107478, word_len: 1750 },
-    BuiltinSpvEntry { key: "67391cfbd11969e949f7e40a835ddaa8", word_offset: 109228, word_len: 24978 },
-    BuiltinSpvEntry { key: "6bfec99058f5855c300fb7e5bcb33660", word_offset: 134206, word_len: 34274 },
-    BuiltinSpvEntry { key: "6f09134d5b165ae8bcdbd3f7de07ca7c", word_offset: 168480, word_len: 8890 },
-    BuiltinSpvEntry { key: "7bd3810494609add4a3e964cb892db2c", word_offset: 177370, word_len: 24978 },
-    BuiltinSpvEntry { key: "9948f2f741705cc7073bd2a2f6a8ebdd", word_offset: 202348, word_len: 8531 },
-    BuiltinSpvEntry { key: "996ec2c78b1646da65ff510bfb5b8f54", word_offset: 210879, word_len: 5400 },
-    BuiltinSpvEntry { key: "a3c2789dbc2215e43d58d189cb9445d9", word_offset: 216279, word_len: 24982 },
-    BuiltinSpvEntry { key: "aa4861cafe28fa3564152bf40dea2d11", word_offset: 241261, word_len: 24978 },
-    BuiltinSpvEntry { key: "bd04b45414260c72d17ec83a0e7fc062", word_offset: 266239, word_len: 8491 },
-    BuiltinSpvEntry { key: "bfceb57627bba0e6ddde02cc807e40d4", word_offset: 274730, word_len: 24978 },
-    BuiltinSpvEntry { key: "d1ad2f6c84f6297579ce059b8c4cf90c", word_offset: 299708, word_len: 24978 },
-    BuiltinSpvEntry { key: "e3bfeb2fd0c9fa777694f5686c6903e1", word_offset: 324686, word_len: 366 },
-    BuiltinSpvEntry { key: "f7a0aa1e99089f11f0fcd0a634ecbbf0", word_offset: 325052, word_len: 227 },
+    BuiltinSpvEntry { key: "145ec77142e91214d7fa0b6a6310f201", word_offset: 517, word_len: 27491 },
+    BuiltinSpvEntry { key: "1a7e7a33bad1d4565317904147f72637", word_offset: 28008, word_len: 36783 },
+    BuiltinSpvEntry { key: "2828ba21e80a6d910900c32ad8ec77c0", word_offset: 64791, word_len: 10385 },
+    BuiltinSpvEntry { key: "2c0b85398c782270a4585b9e35808ae6", word_offset: 75176, word_len: 27491 },
+    BuiltinSpvEntry { key: "39dbf6715fff5b2555c4a73a57dbf224", word_offset: 102667, word_len: 37126 },
+    BuiltinSpvEntry { key: "4343fbf90cafa0aa851a1d93985def8f", word_offset: 139793, word_len: 390 },
+    BuiltinSpvEntry { key: "5839fb7a533342aa8fbe3c843efb02c9", word_offset: 140183, word_len: 27491 },
+    BuiltinSpvEntry { key: "5a5c19095cfb20f0b1281ffe424e89fe", word_offset: 167674, word_len: 438 },
+    BuiltinSpvEntry { key: "5a9dbb1f1bad536ca4eb3e38fbdc0430", word_offset: 168112, word_len: 2966 },
+    BuiltinSpvEntry { key: "65b8c7fed0ce8e0236289a4f8da8fe5d", word_offset: 171078, word_len: 1750 },
+    BuiltinSpvEntry { key: "69450975e83ca5e97a69702b32e6bba2", word_offset: 172828, word_len: 27491 },
+    BuiltinSpvEntry { key: "6adf89182c4df756c19b511a9b0a767e", word_offset: 200319, word_len: 10788 },
+    BuiltinSpvEntry { key: "7b22d381badef0de1b8da4df85add9eb", word_offset: 211107, word_len: 10425 },
+    BuiltinSpvEntry { key: "996ec2c78b1646da65ff510bfb5b8f54", word_offset: 221532, word_len: 5400 },
+    BuiltinSpvEntry { key: "c86f0c49a4dc3a13758203b935c86ca3", word_offset: 226932, word_len: 36783 },
+    BuiltinSpvEntry { key: "d5a85c58fefe19f540f3e8f2415a846a", word_offset: 263715, word_len: 27491 },
+    BuiltinSpvEntry { key: "e3bfeb2fd0c9fa777694f5686c6903e1", word_offset: 291206, word_len: 366 },
+    BuiltinSpvEntry { key: "f7a0aa1e99089f11f0fcd0a634ecbbf0", word_offset: 291572, word_len: 227 },
+    BuiltinSpvEntry { key: "fd7fee28e15af723fed4a2053e929fde", word_offset: 291799, word_len: 36783 },
+    BuiltinSpvEntry { key: "fe5786c43b86b64e32e4149a42ec1913", word_offset: 328582, word_len: 27495 },
 ];
 
 #[cfg(any(feature = "effects-shaders", test))]
 #[rustfmt::skip]
 pub(crate) const EFFECTS_ENTRIES: &[BuiltinSpvEntry] = &[
-    BuiltinSpvEntry { key: "01cdc66592d6430dbc4ec44d19f07afc", word_offset: 0, word_len: 7455 },
-    BuiltinSpvEntry { key: "108a239706554ec9f7700541bc8ab807", word_offset: 7455, word_len: 3626 },
-    BuiltinSpvEntry { key: "35d0fe70e83af17397e65bb9e4002b19", word_offset: 11081, word_len: 2724 },
-    BuiltinSpvEntry { key: "45958fda20c2194944535aa44101a1d0", word_offset: 13805, word_len: 2865 },
-    BuiltinSpvEntry { key: "475be2c12e573a96ceee2aab14c0ba42", word_offset: 16670, word_len: 420 },
-    BuiltinSpvEntry { key: "5d77ef4c1db2dc04af6ff164dee258a4", word_offset: 17090, word_len: 6175 },
-    BuiltinSpvEntry { key: "6d3e40ba3f6551aeeaf1beee848935f1", word_offset: 23265, word_len: 1374 },
-    BuiltinSpvEntry { key: "71d5e66fff21415bedc5d5bbc68554e2", word_offset: 24639, word_len: 1513 },
-    BuiltinSpvEntry { key: "7211b9b0e7f7da9fc3a59acf3ea8904c", word_offset: 26152, word_len: 8459 },
-    BuiltinSpvEntry { key: "7c8e9e24bdb506405eac43c8f775146a", word_offset: 34611, word_len: 8772 },
-    BuiltinSpvEntry { key: "828b7d9936fb989d00b9d6aa33f6aefe", word_offset: 43383, word_len: 1169 },
-    BuiltinSpvEntry { key: "a8d87a331b2771be2309bdb3576af345", word_offset: 44552, word_len: 7029 },
-    BuiltinSpvEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e", word_offset: 51581, word_len: 2026 },
-    BuiltinSpvEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=0,MODE=0", word_offset: 51581, word_len: 2026 },
-    BuiltinSpvEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=0,MODE=2", word_offset: 53607, word_len: 2026 },
-    BuiltinSpvEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=0,MODE=3", word_offset: 55633, word_len: 2026 },
-    BuiltinSpvEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=1,MODE=0", word_offset: 57659, word_len: 2026 },
-    BuiltinSpvEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=1,MODE=2", word_offset: 59685, word_len: 2026 },
-    BuiltinSpvEntry { key: "b5fc51ba84ddea67a405c0945419fb70", word_offset: 61711, word_len: 11363 },
-    BuiltinSpvEntry { key: "bcc5cd32fca4d503d52d60d13fbe3f5e", word_offset: 73074, word_len: 6713 },
-    BuiltinSpvEntry { key: "f1d9486cd283335752d2aca27a3545d7", word_offset: 79787, word_len: 7327 },
-    BuiltinSpvEntry { key: "f26fb8d826a5b3b5d399532c0824c5f5", word_offset: 87114, word_len: 6074 },
+    BuiltinSpvEntry { key: "108a239706554ec9f7700541bc8ab807", word_offset: 0, word_len: 3626 },
+    BuiltinSpvEntry { key: "2340d42cc16c164b4be4a31d11e51eeb", word_offset: 3626, word_len: 9667 },
+    BuiltinSpvEntry { key: "35d0fe70e83af17397e65bb9e4002b19", word_offset: 13293, word_len: 2724 },
+    BuiltinSpvEntry { key: "3b44b99eab003d58373bb2124139a0e8", word_offset: 16017, word_len: 13261 },
+    BuiltinSpvEntry { key: "475be2c12e573a96ceee2aab14c0ba42", word_offset: 29278, word_len: 420 },
+    BuiltinSpvEntry { key: "4c0952ac224cf3dae267bbebcacb3601", word_offset: 29698, word_len: 3497 },
+    BuiltinSpvEntry { key: "6d3e40ba3f6551aeeaf1beee848935f1", word_offset: 33195, word_len: 1374 },
+    BuiltinSpvEntry { key: "71d5e66fff21415bedc5d5bbc68554e2", word_offset: 34569, word_len: 1513 },
+    BuiltinSpvEntry { key: "828b7d9936fb989d00b9d6aa33f6aefe", word_offset: 36082, word_len: 1169 },
+    BuiltinSpvEntry { key: "82ff97bbcdfebaeefdd23a150550b429", word_offset: 37251, word_len: 8587 },
+    BuiltinSpvEntry { key: "9bc33acc008e98dc32256261eb1bc158", word_offset: 45838, word_len: 10762 },
+    BuiltinSpvEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e", word_offset: 56600, word_len: 2026 },
+    BuiltinSpvEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=0,MODE=0", word_offset: 56600, word_len: 2026 },
+    BuiltinSpvEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=0,MODE=2", word_offset: 58626, word_len: 2026 },
+    BuiltinSpvEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=0,MODE=3", word_offset: 60652, word_len: 2026 },
+    BuiltinSpvEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=1,MODE=0", word_offset: 62678, word_len: 2026 },
+    BuiltinSpvEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=1,MODE=2", word_offset: 64704, word_len: 2026 },
+    BuiltinSpvEntry { key: "bb04eb6a415e96b5fd57d7f34bf1d42f", word_offset: 66730, word_len: 8258 },
+    BuiltinSpvEntry { key: "c5a1b951a340197d245b416fa7c2e325", word_offset: 74988, word_len: 7980 },
+    BuiltinSpvEntry { key: "dda59f42c3078eab48009eb8a180d222", word_offset: 82968, word_len: 9015 },
+    BuiltinSpvEntry { key: "dde7be36ad5ba2dd394c2280d2aa3256", word_offset: 91983, word_len: 9478 },
+    BuiltinSpvEntry { key: "e8dce4ae43494c4645735c835a22643d", word_offset: 101461, word_len: 10768 },
 ];
