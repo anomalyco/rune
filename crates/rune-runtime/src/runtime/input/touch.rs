@@ -490,7 +490,7 @@ impl RuntimeCore {
             || self.modal_blocking_point(x, y).is_some()
             || match (target, start.caught) {
                 (None, _) => self.host.titlebar.in_native_band(y),
-                (Some(ti), Some(caught)) => self.touch_target_bypasses_catch(ti, caught.id),
+                (Some(ti), Some(caught)) => self.touch_target_bypasses_catch(ti, caught.id, caught.horizontal),
                 (Some(_), None) => false,
             };
         let (mode, start_hold) = if let Some(caught) = start.caught && !bypass_catch {
@@ -697,14 +697,14 @@ impl RuntimeCore {
 
     /// Whether `ti` (or an enclosing control strictly inside `caught_idx`) is a direct
     /// `on_drag` or `El::touch_drags_at_once` control that should bypass `Mode::Caught`.
-    pub(crate) fn has_direct_drag_in_subtree(&self, ti: usize, caught_idx: usize) -> bool {
+    pub(crate) fn has_direct_drag_in_subtree(&self, ti: usize, caught_idx: usize, horizontal: bool) -> bool {
         focus::ancestor_indices(&self.tree, Some(ti))
             .take_while(|&p| p != caught_idx)
             .any(|p| {
                 let n = self.tree.node(p);
                 let h = &*n.handlers;
                 let has_payload = h.app_drag.as_ref().is_some_and(|s| s.payload.is_some());
-                let has_drag = !self.drags_out(n) && h.on_drag.is_some();
+                let has_drag = !self.drags_out(n) && h.on_drag.is_some() && (h.touch_at_once || h.touch_drag_axis.is_none_or(|axis| axis == horizontal));
                 has_drag || (h.touch_at_once && has_payload)
             })
     }
