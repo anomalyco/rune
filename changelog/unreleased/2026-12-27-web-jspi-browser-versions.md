@@ -1,0 +1,1 @@
+- **Docs (`WEB.md`): update WebAssembly JSPI browser support versions (#12763).** Document that JSPI and `exnref` ship in Chrome/Edge 137+, Firefox 153+ (`exnref` since 131), and Safari/iOS Safari 27+ (`exnref` since 18.4), matching `rune_preview::JSPI_MIN_BROWSERS`, instead of describing the default `jspi` feature as Chromium-only.
