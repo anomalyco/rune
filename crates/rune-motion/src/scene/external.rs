@@ -416,13 +416,13 @@ impl Scene {
                 if !self.resting.nodes[r].is_alive() || !self.resting.nodes[r].is_parked() {
                     return false;
                 }
-                let parent_handle = match parent_slot.and_then(|ps| self.slot_ref_by_ext(ps)) {
-                    None => NONE,
+                let (parent_handle, parent_presented) = match parent_slot.and_then(|ps| self.slot_ref_by_ext(ps)) {
+                    None => (NONE, true),
                     Some(SlotRef::Active(ap)) => {
                         if !self.nodes[ap].is_alive() {
                             return false;
                         }
-                        ap as u32
+                        (ap as u32, self.nodes[ap].last.is_presented())
                     }
                     Some(SlotRef::Resting(pr)) => {
                         if !self.resting.nodes[pr].is_alive()
@@ -431,7 +431,7 @@ impl Scene {
                         {
                             return false;
                         }
-                        encode_resting(pr)
+                        (encode_resting(pr), self.resting_is_presented(pr))
                     }
                 };
                 let rn = &mut self.resting.nodes[r];
@@ -442,11 +442,15 @@ impl Scene {
                 self.parked_resting_count -= 1;
                 self.link_resting_child(r as u32, parent_handle);
                 self.resting.slots_reordered = true;
-                if self.resting.is_presented(&self.resting.nodes[r])
-                    && !self.resting.nodes[r].has_pending_frame()
-                {
-                    let frame = self.resting.nodes[r].frame;
-                    self.resting.queue_pending_frame(r, frame);
+                if parent_presented {
+                    if self.resting.is_presented(&self.resting.nodes[r])
+                        && !self.resting.nodes[r].has_pending_frame()
+                    {
+                        let frame = self.resting.nodes[r].frame;
+                        self.resting.queue_pending_frame(r, frame);
+                    }
+                } else {
+                    self.land_resting_subtree_unpresented(r);
                 }
                 true
             }
@@ -870,6 +874,39 @@ impl Scene {
             cur = pr;
         }
         false
+    }
+
+    fn land_resting_subtree_unpresented(&mut self, root: usize) {
+        let current_epoch = self.resting.current_epoch;
+        debug_assert_ne!(current_epoch, 0);
+        let mut stack: SmallVec<u32, 32> = SmallVec::new();
+        stack.push(root as u32);
+        let mut changed = false;
+        while let Some(slot) = stack.pop() {
+            let ri = slot as usize;
+            if self.resting.nodes[ri].has_pending_frame() {
+                if let Some(pf) = self.resting.pending_frames.remove(&slot) {
+                    let rn = &mut self.resting.nodes[ri];
+                    changed |= rn.frame != pf;
+                    rn.frame = pf;
+                    rn.set_edge_frame(!rect_edges_roundtrip_exact(pf));
+                }
+                self.resting.nodes[ri].set_pending_frame(false);
+            }
+            let rn = &mut self.resting.nodes[ri];
+            rn.set_subtree_pending(false);
+            rn.set_ancestor_presented(true);
+            rn.unpresented_epoch = current_epoch;
+            let mut c = rn.first_child;
+            while c != NONE {
+                stack.push(c);
+                c = self.resting.nodes[c as usize].next_sibling;
+            }
+        }
+        self.resting.has_unpresented = true;
+        if changed {
+            self.bump_frame_land_gen();
+        }
     }
 }
 
