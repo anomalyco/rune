@@ -30,11 +30,48 @@ impl TextMark {
     pub fn text(&self) -> &str { &self.text }
 }
 
+rune_core::tls::thread_local! {
+    static EMPTY_MARKS: std::rc::Rc<[TextMark]> = std::rc::Rc::from([]);
+}
+
+/// Shared empty `Rc<[TextMark]>` so `ViewDefaults::default()` avoids allocating a 16-byte `Rc`
+/// header on every view rebuild.
+#[inline]
+fn empty_marks() -> std::rc::Rc<[TextMark]> {
+    EMPTY_MARKS.try_with(std::rc::Rc::clone).unwrap_or_else(|_| std::rc::Rc::from([]))
+}
+
+impl Default for cx::ViewDefaults {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            foreground: None,
+            focus_ring: None,
+            help: None,
+            press_cursor: None,
+            disabled_cursor: None,
+            web_focus: false,
+            press_on_return: false,
+            press_on_space_release: false,
+            tab_into_view: false,
+            focus_into_popovers: false,
+            option_tab: false,
+            no_focus_rescue: false,
+            keyboard_focus_only: false,
+            keyboard_shift: Default::default(),
+            force_focus_rings: false,
+            marks: empty_marks(),
+        }
+    }
+}
+
 impl cx::CxCore {
     #[doc(hidden)] pub fn mark_texts(&mut self, marks: impl IntoIterator<Item = TextMark>) {
         let mut all = self.defaults.marks.to_vec();
         all.extend(marks);
-        self.defaults.marks = all.into();
+        if !all.is_empty() {
+            self.defaults.marks = all.into();
+        }
     }
 }
 

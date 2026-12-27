@@ -1,0 +1,1 @@
+- **Eliminate 16 B per-frame empty `Rc` allocations in settle and `fresh_cx`:** `LayoutSeen::finish_settle` skips resetting an already-empty `selection` slice (and skips empty retention tables), and `ViewDefaults::default()` reuses a thread-local empty `Rc<[TextMark]>` (#12333).
