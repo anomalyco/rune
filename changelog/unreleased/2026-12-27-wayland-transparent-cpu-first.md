@@ -1,0 +1,1 @@
+- Linux (Wayland): visible transparent windows now paint their first frame on `CpuPainter` (`wl_shm` `ARGB8888`) under `CpuFirst::Auto` and `CpuFirst::Gpu` when `WGPU_ADAPTER_NAME` is unset, then hand over to the GPU once ready (#11920).
