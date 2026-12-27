@@ -128,6 +128,39 @@ fn clamp_panel_offset_keeps_panel_in_margins_and_header_reachable() {
 }
 
 #[test]
+fn clamp_panel_offset_handles_binade_rounding_and_large_finite_bounds_without_panicking() {
+    // Binade boundary where `layer >= panel + 2.0 * MARGIN` is true in f32,
+    // while `layer - MARGIN - panel < MARGIN`.
+    let panel_edge = f32::from_bits(0x436f_ff39);
+    let layer_edge = f32::from_bits(0x4383_ff9c);
+    assert!(layer_edge >= panel_edge + 2.0 * MARGIN);
+    assert!(layer_edge - MARGIN - panel_edge < MARGIN);
+
+    // Y axis binade witness falls back to the short-window branch (`y = MARGIN`, `dy = 0`).
+    let y_edge = clamp_panel_offset([0.0, 40.0], (1000.0, layer_edge), (300.0, panel_edge));
+    assert_eq!(y_edge, [0.0, 0.0]);
+
+    // X axis binade witness falls back to horizontal centering (`x = (lw - pw) * 0.5`).
+    let x_edge = clamp_panel_offset([-40.0, 0.0], (layer_edge, 700.0), (panel_edge, 200.0));
+    let default_x = layer_edge - MARGIN - panel_edge;
+    let expected_x = (layer_edge - panel_edge).max(0.0) * 0.5 - default_x;
+    assert_eq!(x_edge, [expected_x, 0.0]);
+
+    // Both axes simultaneously at the binade witness.
+    let both_edge = clamp_panel_offset([-40.0, 40.0], (layer_edge, layer_edge), (panel_edge, panel_edge));
+    assert_eq!(both_edge, [expected_x, 0.0]);
+
+    // Large finite equal bounds where `dim + 2.0 * MARGIN == dim` and `dim - MARGIN - dim == 0.0`.
+    for dim in [1e9_f32, f32::MAX] {
+        let out = clamp_panel_offset([-50.0, 50.0], (dim, dim), (dim, dim));
+        assert_eq!(out, [0.0, 0.0], "dim={dim}");
+    }
+
+    // Exact fit (`max_x == MARGIN`, `max_y == MARGIN`) stays pinned at `[0.0, 0.0]`.
+    assert_eq!(clamp_panel_offset([-50.0, 50.0], (324.0, 224.0), (300.0, 200.0)), [0.0, 0.0]);
+}
+
+#[test]
 fn header_drag_waits_for_4pt_slop_moves_panel_and_keeps_hit_targets_and_menus_aligned() {
     let mut s = D::default();
     s.knobs.show();
