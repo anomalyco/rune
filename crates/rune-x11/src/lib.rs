@@ -40,7 +40,10 @@ pub mod wire;
 pub mod xproto;
 
 #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm"))))]
-pub use conn::{ExtensionInformation, ExtensionSet, FdReplyCookie, ReplyCookie, VoidCookie, XcbConn};
+pub use conn::{
+    ExtensionInformation, ExtensionSet, FdReplyCookie, ReplyCookie, UncheckedVoidCookie,
+    VoidCookie, XcbConn,
+};
 #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "redox", target_family = "wasm"))))]
 pub use errors::{
     ConnectError, ConnectionError, ErrorKind, ParseError, ReplyError, ReplyOrIdError, X11Error,

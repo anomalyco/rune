@@ -1,0 +1,1 @@
+- `rune-x11`: return `UncheckedVoidCookie` (without `.check()`) from `shm::put_image` so unchecked requests can never reach `xcb_request_check`, and close all valid received file descriptors across `0..nfd` when `FdReplyCookie::reply` encounters an invalid FD slot (#12193).
