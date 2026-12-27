@@ -77,6 +77,8 @@ pub fn leave_preferences_to_app() {
     LEAVE_TO_APP.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub use rune_core::runtime_pods::caret_blink::set_caret_blink_timeout;
+
 /// Whether the app called [`leave_preferences_to_app`] (or set the thread-local test override).
 #[cfg(any(test, feature = "test-hooks", target_os = "linux"))]
 #[doc(hidden)] pub fn left_to_app() -> bool {

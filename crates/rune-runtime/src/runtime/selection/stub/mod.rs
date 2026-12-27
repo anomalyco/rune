@@ -31,7 +31,7 @@ macro_rules! stub_voids {
 #[doc(hidden)] pub mod runtime;
 
 #[doc(hidden)] pub mod blink {
-    #[doc(hidden)] pub const IDLE_TIMEOUT_SECS: f64 = 60.0;
+    #[doc(hidden)] pub use rune_core::runtime_pods::caret_blink::{DEFAULT_IDLE_TIMEOUT_SECS as IDLE_TIMEOUT_SECS, idle_timeout_secs};
     use rune_core::machine::{Attempt, Effects};
 
     use crate::NodeId;

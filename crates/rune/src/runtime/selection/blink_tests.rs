@@ -45,13 +45,14 @@ fn blink_cycle_alternates_visible_and_hidden_and_rests_after_idle_timeout() {
     assert_eq!(blink.alpha(), 1.0);
     assert_eq!(eff, Effects::one(BlinkEffect::WakeAt(1.5)));
 
-    // t = 59.5: hidden, wake capped at idle cutoff (60.0).
-    let eff = blink.step(BlinkEvent::Observe { target, mode, now: 59.5 });
+    // Just before idle cutoff: hidden, wake capped at IDLE_TIMEOUT_SECS (10 s on Linux, 60 s elsewhere).
+    let cutoff = IDLE_TIMEOUT_SECS;
+    let eff = blink.step(BlinkEvent::Observe { target, mode, now: cutoff - 0.5 });
     assert!(!blink.is_visible());
-    assert_eq!(eff, Effects::one(BlinkEffect::WakeAt(60.0)));
+    assert_eq!(eff, Effects::one(BlinkEffect::WakeAt(cutoff)));
 
-    // t = 60.0: rests solid with ZERO wakes.
-    let eff = blink.step(BlinkEvent::Observe { target, mode, now: 60.0 });
+    // At idle cutoff: rests solid with ZERO wakes.
+    let eff = blink.step(BlinkEvent::Observe { target, mode, now: cutoff });
     assert!(blink.is_visible());
     assert_eq!(blink.alpha(), 1.0);
     assert_eq!(eff, Effects::none());
@@ -249,15 +250,53 @@ fn hard_state_and_peek_hard_step_track_visible_hidden_resting_and_reject_mismatc
         None
     );
 
-    // Tick into Resting: hard_state becomes None while peek_hard_step still resolves Resting >= 60s.
+    // Tick into Resting: hard_state becomes None while peek_hard_step still resolves Resting >= cutoff.
+    let cutoff = IDLE_TIMEOUT_SECS;
     let (attempt, _) = blink.due().unwrap();
-    let _ = blink.step(BlinkEvent::Tick { attempt, now: 61.0, timing });
+    let _ = blink.step(BlinkEvent::Tick { attempt, now: 1.0 + cutoff, timing });
     assert_eq!(blink.hard_state(), None);
     assert!(matches!(blink.state(), BlinkState::Resting { .. }));
-    assert_eq!(blink.peek_hard_step(target, 1.0, timing, 61.0), Some((1.0, None)));
-    assert_eq!(blink.peek_hard_step(target, 1.0, timing, 60.0), None);
+    assert_eq!(blink.peek_hard_step(target, 1.0, timing, 1.0 + cutoff), Some((1.0, None)));
+    assert_eq!(blink.peek_hard_step(target, 1.0, timing, cutoff), None);
 
     // Activity resets cleanly and fails closed.
     blink.activity();
-    assert_eq!(blink.peek_hard_step(target, 1.0, timing, 61.0), None);
+    assert_eq!(blink.peek_hard_step(target, 1.0, timing, 1.0 + cutoff), None);
+}
+
+#[test]
+fn custom_idle_timeout_supports_zero_short_and_infinite() {
+    use rune_core::runtime_pods::caret_blink::duration_to_timeout_secs;
+    use std::time::Duration;
+
+    let _: fn(Duration) = crate::set_caret_blink_timeout;
+    assert_eq!(duration_to_timeout_secs(Duration::ZERO), 0.0);
+    assert_eq!(duration_to_timeout_secs(Duration::from_secs(10)), 10.0);
+    assert!(duration_to_timeout_secs(Duration::MAX).is_infinite());
+
+    let target = fp(3, 0, 4);
+    let hard = BlinkMode::Hard(CaretBlinkTiming { on: 0.5, off: 0.5 });
+
+    // Zero timeout rests immediately with zero wakes for both hard blink and pulse.
+    let mut blink = CaretBlink::default();
+    assert_eq!(blink.step_with_timeout(BlinkEvent::Observe { target, mode: hard, now: 0.0 }, 0.0), Effects::none());
+    assert!(matches!(blink.state(), BlinkState::Resting { .. }));
+    assert_eq!(blink.due(), None);
+
+    let mut pulse = CaretBlink::default();
+    assert_eq!(pulse.step_with_timeout(BlinkEvent::Observe { target, mode: BlinkMode::Pulse { period: 1.0 }, now: 0.0 }, 0.0), Effects::none());
+    assert!(matches!(pulse.state(), BlinkState::Resting { .. }));
+
+    // Custom 10 s timeout caps the last wake and rests at 10.0.
+    let mut ten = CaretBlink::default();
+    assert_eq!(ten.step_with_timeout(BlinkEvent::Observe { target, mode: hard, now: 0.0 }, 10.0), Effects::one(BlinkEffect::WakeAt(0.5)));
+    assert_eq!(ten.step_with_timeout(BlinkEvent::Observe { target, mode: hard, now: 9.5 }, 10.0), Effects::one(BlinkEffect::WakeAt(10.0)));
+    assert_eq!(ten.step_with_timeout(BlinkEvent::Observe { target, mode: hard, now: 10.0 }, 10.0), Effects::none());
+    assert!(matches!(ten.state(), BlinkState::Resting { .. }));
+
+    // Infinite timeout keeps blinking past 1,000 s.
+    let mut forever = CaretBlink::default();
+    assert_eq!(forever.step_with_timeout(BlinkEvent::Observe { target, mode: hard, now: 0.0 }, f64::INFINITY), Effects::one(BlinkEffect::WakeAt(0.5)));
+    assert_eq!(forever.step_with_timeout(BlinkEvent::Observe { target, mode: hard, now: 1000.5 }, f64::INFINITY), Effects::one(BlinkEffect::WakeAt(1001.0)));
+    assert!(!forever.is_visible());
 }

@@ -550,7 +550,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
                 && (on_secs + off_secs).is_finite()
                 && started.is_finite()
                 && self.clock.is_finite()
-                && self.clock < started + crate::runtime::selection::blink::IDLE_TIMEOUT_SECS
+                && self.clock < started + crate::runtime::selection::blink::idle_timeout_secs()
             {
                 let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
                 let clip_vp = intersect(clip, vp);
