@@ -217,6 +217,308 @@ fn bplist00_reads_default_cfbundle_version_and_custom_keys() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+fn push_bplist_count(out: &mut Vec<u8>, high_nibble: u8, count: usize) {
+    if count < 0x0f {
+        out.push(high_nibble | (count as u8));
+    } else if count <= u8::MAX as usize {
+        out.push(high_nibble | 0x0f);
+        out.push(0x10);
+        out.push(count as u8);
+    } else if count <= u16::MAX as usize {
+        out.push(high_nibble | 0x0f);
+        out.push(0x11);
+        out.extend_from_slice(&(count as u16).to_be_bytes());
+    } else {
+        out.push(high_nibble | 0x0f);
+        out.push(0x12);
+        out.extend_from_slice(&(u32::try_from(count).expect("count fits u32")).to_be_bytes());
+    }
+}
+
+fn push_bplist_ascii(out: &mut Vec<u8>, s: &str) {
+    push_bplist_count(out, 0x50, s.len());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn push_bplist_utf16_units(out: &mut Vec<u8>, units: &[u16]) {
+    push_bplist_count(out, 0x60, units.len());
+    for &u in units {
+        out.extend_from_slice(&u.to_be_bytes());
+    }
+}
+
+/// Builds a `bplist00` whose root dict repeats a single large key object `repeat_pairs` times
+/// (optionally via distinct aliased offset-table slots) before appending `trailing` entries.
+fn encode_bplist00_shared_key_dos(
+    shared_key_utf16: bool,
+    shared_key_units: usize,
+    repeat_pairs: usize,
+    alias_offset_table: bool,
+    trailing: &[(&str, &str)],
+) -> Vec<u8> {
+    let total_pairs = repeat_pairs + trailing.len();
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"bplist00");
+
+    // Object 0: root dict. Object 1: shared key. Object 2: dummy value.
+    // Trailing entries use 2 objects each. If `alias_offset_table`, add `repeat_pairs` extra
+    // offset-table entries that all alias object 1's byte offset.
+    let trailing_base = 3usize;
+    let alias_base = trailing_base + trailing.len() * 2;
+    let num_objects = alias_base + if alias_offset_table { repeat_pairs } else { 0 };
+    let ref_size: usize = if num_objects <= u8::MAX as usize {
+        1
+    } else {
+        2
+    };
+
+    let mut offsets = Vec::with_capacity(num_objects);
+    offsets.push(buf.len());
+    push_bplist_count(&mut buf, 0xd0, total_pairs);
+    let push_ref = |out: &mut Vec<u8>, idx: usize| {
+        if ref_size == 1 {
+            out.push(idx as u8);
+        } else {
+            out.extend_from_slice(&(u16::try_from(idx).expect("ref fits u16")).to_be_bytes());
+        }
+    };
+
+    // Keys
+    for i in 0..repeat_pairs {
+        let key_ref = if alias_offset_table {
+            alias_base + i
+        } else {
+            1
+        };
+        push_ref(&mut buf, key_ref);
+    }
+    for i in 0..trailing.len() {
+        push_ref(&mut buf, trailing_base + i * 2);
+    }
+    // Values
+    for _ in 0..repeat_pairs {
+        push_ref(&mut buf, 2);
+    }
+    for i in 0..trailing.len() {
+        push_ref(&mut buf, trailing_base + i * 2 + 1);
+    }
+
+    // Object 1: shared large string key
+    let shared_off = buf.len();
+    offsets.push(shared_off);
+    if shared_key_utf16 {
+        let units = vec![u16::from(b'A'); shared_key_units];
+        push_bplist_utf16_units(&mut buf, &units);
+    } else {
+        push_bplist_count(&mut buf, 0x50, shared_key_units);
+        buf.resize(buf.len() + shared_key_units, b'A');
+    }
+
+    // Object 2: dummy value
+    offsets.push(buf.len());
+    push_bplist_ascii(&mut buf, "x");
+
+    // Trailing entries
+    for &(k, v) in trailing {
+        offsets.push(buf.len());
+        push_bplist_ascii(&mut buf, k);
+        offsets.push(buf.len());
+        push_bplist_ascii(&mut buf, v);
+    }
+
+    if alias_offset_table {
+        offsets.resize(num_objects, shared_off);
+    }
+
+    let offset_table_off = buf.len();
+    for off in offsets {
+        buf.extend_from_slice(&(u32::try_from(off).expect("offset fits u32")).to_be_bytes());
+    }
+
+    buf.extend_from_slice(&[0u8; 6]);
+    buf.push(4); // off_size
+    buf.push(ref_size as u8);
+    buf.extend_from_slice(&(num_objects as u64).to_be_bytes());
+    buf.extend_from_slice(&0u64.to_be_bytes()); // top_object = 0
+    buf.extend_from_slice(&(offset_table_off as u64).to_be_bytes());
+    buf
+}
+
+#[allow(clippy::disallowed_methods)] // `runtime`-only tests do not depend on `rune-core`
+fn monotonic_now() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
+#[test]
+fn bplist00_dag_shared_keys_do_not_cause_quadratic_blowup() {
+    use std::time::Duration;
+
+    let root = tmp_dir("bplist-dag-dos");
+    let app = root.join("Dag.app");
+    let contents = app.join("Contents");
+    std::fs::create_dir_all(&contents).unwrap();
+    let plist = contents.join("Info.plist");
+
+    // 1. UTF-16BE DAG-shared key (65,536 code units × 32,768 pairs ≈ 2.15B units if decoded per entry).
+    let utf16_dos = encode_bplist00_shared_key_dos(
+        true,
+        65_536,
+        32_768,
+        false,
+        &[
+            ("CFBundleIdentifier", "com.example.dag"),
+            ("CFBundleShortVersionString", "9.8.7"),
+        ],
+    );
+    assert!(utf16_dos.len() < 2 * 1024 * 1024);
+    std::fs::write(&plist, &utf16_dos).unwrap();
+
+    let t0 = monotonic_now();
+    assert_eq!(
+        read_plist_identity(&app).unwrap(),
+        ("com.example.dag".to_owned(), "9.8.7".to_owned())
+    );
+    assert!(read_plist_string(&plist, "MissingKey").is_err());
+    let utf16_elapsed = t0.elapsed();
+    assert!(
+        utf16_elapsed < Duration::from_secs(1),
+        "UTF-16BE DAG-shared bplist00 took too long: {utf16_elapsed:?}"
+    );
+
+    // 2. ASCII DAG-shared key (131,072 bytes × 32,768 pairs ≈ 4.3B bytes if copied per entry).
+    let ascii_dos = encode_bplist00_shared_key_dos(
+        false,
+        131_072,
+        32_768,
+        false,
+        &[
+            ("CFBundleIdentifier", "com.example.ascii"),
+            ("CFBundleShortVersionString", "2.3.4"),
+        ],
+    );
+    assert!(ascii_dos.len() < 2 * 1024 * 1024);
+    std::fs::write(&plist, &ascii_dos).unwrap();
+
+    let t1 = monotonic_now();
+    assert_eq!(
+        read_plist_identity(&app).unwrap(),
+        ("com.example.ascii".to_owned(), "2.3.4".to_owned())
+    );
+    let ascii_elapsed = t1.elapsed();
+    assert!(
+        ascii_elapsed < Duration::from_secs(1),
+        "ASCII DAG-shared bplist00 took too long: {ascii_elapsed:?}"
+    );
+
+    // 3. Offset-table aliasing: distinct key_refs all pointing to the same byte offset.
+    let aliased = encode_bplist00_shared_key_dos(
+        true,
+        26, // matches CFBundleShortVersionString.len()
+        16_384,
+        true,
+        &[
+            ("CFBundleIdentifier", "com.example.alias"),
+            ("CFBundleShortVersionString", "4.5.6"),
+        ],
+    );
+    assert!(aliased.len() < 2 * 1024 * 1024);
+    std::fs::write(&plist, &aliased).unwrap();
+
+    let t2 = monotonic_now();
+    assert_eq!(
+        read_plist_identity(&app).unwrap(),
+        ("com.example.alias".to_owned(), "4.5.6".to_owned())
+    );
+    let alias_elapsed = t2.elapsed();
+    assert!(
+        alias_elapsed < Duration::from_secs(1),
+        "aliased offset-table bplist00 took too long: {alias_elapsed:?}"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn bplist00_matches_utf16_keys_and_rejects_invalid_utf16_values() {
+    let root = tmp_dir("bplist-utf16");
+    let plist = root.join("Info.plist");
+
+    // Encode all keys as UTF-16BE (0x60), including an ASCII key, a BMP non-ASCII key,
+    // an astral-plane surrogate-pair key, and a key whose value contains an unpaired surrogate.
+    let key_ascii = "CFBundleIdentifier";
+    let key_bmp = "Key-\u{03b2}";
+    let key_astral = "Key-\u{1f680}";
+    let key_bad_val = "BadUtf16Value";
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"bplist00");
+    let num_objects = 1 + 4 * 2;
+    let mut offsets = Vec::with_capacity(num_objects);
+    offsets.push(buf.len());
+    buf.push(0xd0 | 4);
+    for i in 0..4u8 {
+        buf.push(1 + i * 2);
+    }
+    for i in 0..4u8 {
+        buf.push(2 + i * 2);
+    }
+
+    let pairs: &[(&str, Vec<u16>)] = &[
+        (key_ascii, "com.example.utf16".encode_utf16().collect()),
+        (key_bmp, "1.0-\u{03b2}".encode_utf16().collect()),
+        (key_astral, "2.0-\u{1f680}".encode_utf16().collect()),
+        (
+            key_bad_val,
+            vec![0x0041, 0xD800], // unpaired high surrogate
+        ),
+    ];
+    for (k, v_units) in pairs {
+        offsets.push(buf.len());
+        let k_units: Vec<u16> = k.encode_utf16().collect();
+        push_bplist_utf16_units(&mut buf, &k_units);
+        offsets.push(buf.len());
+        push_bplist_utf16_units(&mut buf, v_units);
+    }
+
+    let offset_table_off = buf.len();
+    for off in offsets {
+        buf.extend_from_slice(&(u16::try_from(off).expect("offset fits u16")).to_be_bytes());
+    }
+    buf.extend_from_slice(&[0u8; 6]);
+    buf.push(2); // off_size
+    buf.push(1); // ref_size
+    buf.extend_from_slice(&(num_objects as u64).to_be_bytes());
+    buf.extend_from_slice(&0u64.to_be_bytes());
+    buf.extend_from_slice(&(offset_table_off as u64).to_be_bytes());
+
+    std::fs::write(&plist, &buf).unwrap();
+
+    assert_eq!(
+        read_plist_string(&plist, key_ascii).unwrap(),
+        "com.example.utf16"
+    );
+    assert_eq!(read_plist_string(&plist, key_bmp).unwrap(), "1.0-\u{03b2}");
+    assert_eq!(
+        read_plist_string(&plist, key_astral).unwrap(),
+        "2.0-\u{1f680}"
+    );
+    let err = read_plist_string(&plist, key_bad_val).unwrap_err();
+    assert!(
+        err.contains("utf16 string invalid"),
+        "expected invalid UTF-16 value error, got: {err}"
+    );
+
+    // Oversized plist (> 2 MiB) is rejected without reading unbounded bytes.
+    std::fs::write(&plist, vec![b' '; 2 * 1024 * 1024 + 16]).unwrap();
+    let size_err = read_plist_string(&plist, key_ascii).unwrap_err();
+    assert!(
+        size_err.contains("2 MiB"),
+        "expected 2 MiB safety limit error, got: {size_err}"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[test]
 fn validate_plist_key_rejects_malformed_and_injection_keys() {
     for valid in [
