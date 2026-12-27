@@ -382,6 +382,7 @@ impl HostedWindow {
         for event in queued {
             match event {
                 WakeEvent::Window(_, req) => self.request(req, &mut changes, quitting),
+                WakeEvent::FullScreen(_, _) => {}
                 WakeEvent::Place(_, place) => {
                     if is_capture {
                         changes.place = Some(*place);

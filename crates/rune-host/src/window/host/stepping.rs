@@ -474,6 +474,33 @@ impl Host {
         }
     }
 
+    #[doc(hidden)] pub fn set_full_screen_target(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        target: crate::window::wake::FullScreenTarget,
+    ) {
+        match target {
+            crate::window::wake::FullScreenTarget::Exit => {
+                self.reopen.open_as = self.reopen.open_as.full_screen(false);
+                self.reopen.full_screen_display = None;
+                if let Some(w) = &self.win {
+                    w.set_full_screen(false);
+                }
+            }
+            crate::window::wake::FullScreenTarget::Enter(display) => {
+                let display = display.map(|d| *d);
+                self.reopen.open_as = self.reopen.open_as.full_screen(true);
+                self.reopen.full_screen_display = display.clone();
+                let monitor = display
+                    .as_ref()
+                    .and_then(|d| crate::overlay::monitor_at(event_loop, d, None));
+                if let Some(w) = &self.win {
+                    w.set_full_screen_on(monitor);
+                }
+            }
+        }
+    }
+
     #[doc(hidden)] pub fn place(&mut self, event_loop: &ActiveEventLoop, request: crate::windows::PlaceRequest) {
         self.options.position = None;
         self.logical_position = None;

@@ -386,6 +386,23 @@ impl WindowHandle {
         let place = crate::windows::PlaceRequest::new(display, placement);
         self.send(move |slot| WakeEvent::Place(slot, Box::new(place)));
     }
+    /// Enters (`true`) or exits (`false`) borderless full screen on the window's current display.
+    /// Retained across native window recreation. Adopted macOS panels ignore it.
+    pub fn set_full_screen(&self, full_screen: bool) {
+        let target = if full_screen {
+            crate::window::wake::FullScreenTarget::Enter(None)
+        } else {
+            crate::window::wake::FullScreenTarget::Exit
+        };
+        self.send(move |slot| WakeEvent::FullScreen(slot, target));
+    }
+    /// Enters borderless full screen on `display`. If `display` is disconnected or unknown when
+    /// applied, falls back to the primary or compositor-chosen display (matching
+    /// [`DisplayTarget`](crate::DisplayTarget)). Retained across native window recreation.
+    pub fn set_full_screen_on(&self, display: crate::DisplayTarget) {
+        let target = crate::window::wake::FullScreenTarget::Enter(Some(Box::new(display)));
+        self.send(move |slot| WakeEvent::FullScreen(slot, target));
+    }
     /// Sets which edge or corner of this window stays fixed when Rune resizes it
     /// ([`App::resize_anchor`](crate::App::resize_anchor),
     /// [`Tx::set_resize_anchor`](crate::Tx::set_resize_anchor)). Retained across native window

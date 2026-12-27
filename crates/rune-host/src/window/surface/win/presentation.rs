@@ -571,4 +571,25 @@ impl Win {
     #[doc(hidden)] pub fn set_sync_resize_transaction(&mut self, on: bool) {
         self.native.materials.set_sync_resize(self.surface.as_ref(), on);
     }
+
+    /// Enters borderless full screen on `monitor` (or the current/compositor-chosen display when
+    /// `None`). Adopted macOS panels ignore it.
+    #[doc(hidden)] pub fn set_full_screen_on(&self, monitor: Option<winit::monitor::MonitorHandle>) {
+        if self.is_panel() {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        let changing = !self.is_full_screen() || monitor.is_some();
+        #[cfg(target_os = "windows")]
+        if changing {
+            self.native
+                .cloak
+                .hold_transition(&self.window, crate::time::now() + READY_FALLBACK);
+        }
+        crate::window::chrome::set_full_screen_on(&self.window, monitor);
+        #[cfg(target_os = "windows")]
+        if changing {
+            self.request_redraw();
+        }
+    }
 }

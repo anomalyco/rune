@@ -16,6 +16,10 @@ impl OverlayCore {
         if let Some(id) = crate::app::app_id() {
             attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, id, id);
         }
+        if matches!(self.options.placement, Some(OverlayPlacement::FullScreen)) {
+            let monitor = crate::overlay::monitor_at(event_loop, &self.options.display, None);
+            attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(monitor)));
+        }
         let window = match event_loop.create_window(attrs) {
             Ok(window) => Arc::new(window),
             Err(error) => {

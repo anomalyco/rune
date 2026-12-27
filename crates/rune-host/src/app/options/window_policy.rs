@@ -304,6 +304,19 @@ impl<S: 'static> App<S> {
     /// Leaving full screen returns to the frame it opened at, maximized if `maximized` is on too.
     pub fn full_screen(mut self, full_screen: bool) -> Self {
         self.open_as = self.open_as.full_screen(full_screen);
+        if !full_screen {
+            self.placement.full_screen_display = None;
+        }
+        self
+    }
+
+    /// Open the window full screen on `display`. If `display` is disconnected or unknown when the
+    /// window opens, falls back to the primary or compositor-chosen display (matching
+    /// [`DisplayTarget`](crate::DisplayTarget)). Leaving full screen returns to the frame it
+    /// opened at, maximized if `maximized` is on too.
+    pub fn full_screen_on(mut self, display: crate::DisplayTarget) -> Self {
+        self.open_as = self.open_as.full_screen(true);
+        self.placement.full_screen_display = Some(display);
         self
     }
 

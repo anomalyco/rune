@@ -321,3 +321,12 @@ impl OpenAs {
         matches!(self, OpenAs::FullScreen { .. })
     }
 }
+
+impl<S: 'static> super::WindowSpec<S> {
+    /// Open this window full screen on `display`, like
+    /// [`App::full_screen_on`](crate::App::full_screen_on).
+    pub fn full_screen_on(mut self, display: crate::DisplayTarget) -> Self {
+        self.app = self.app.full_screen_on(display);
+        self
+    }
+}

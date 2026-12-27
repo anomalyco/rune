@@ -551,7 +551,7 @@ impl Host {
                 cloak.hold(&window, until, focus);
             }
             window.set_visible(true);
-            chrome::open_as(&window, open_as);
+            chrome::open_as_on(&window, open_as, self.reopen.full_screen_display.as_ref().and_then(|t| crate::overlay::monitor_at(event_loop, t, None)));
             crate::platform::win32::apply_window_styles(&window, &self.windows_window);
         }
         let phys = window.inner_size();
