@@ -2,6 +2,7 @@
 
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
+pub(crate) mod caret_shape;
 #[doc(hidden)] pub mod deco;
 #[doc(hidden)] pub mod effects;
 #[doc(hidden)] pub mod field;
@@ -297,6 +298,7 @@ impl PaintLeafTextInner for RuntimeCore {
                 super::SelRanges::Unsorted(r) => self.paint_selectable_text(&mut leaf, r, mark_ranges),
                 super::SelRanges::Sorted(r) => self.paint_selectable_text_sorted(&mut leaf, r, mark_ranges),
             }
+            caret_shape::paint_block_caret_underlay(self, &mut leaf);
             self.paint_text_glyphs(&leaf, &link_fx, opening.as_mut(), glyph_count);
             if let (Some(base), Some(open)) = (deco, &opening) {
                 // Only the glyph pass knows each word's ink. Keep the foreground

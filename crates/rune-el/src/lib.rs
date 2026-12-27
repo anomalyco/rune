@@ -231,7 +231,7 @@ pub use el::motion::{MotionBlur, MotionIntent};
 pub use el::{
     A11yActionHandler, A11yTextAction, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, AdaptiveGlyph, Align,
     AlignContent, Anchor, AnyPressHandler, AppHideRequest, AsHostedNativeView, AutoComplete, Autocapitalize, Autofill,
-    BackGestureHandler, BackdropBlur, BoolHandler, ButtonHandler, CaretStyle, Current, Cursor,
+    BackGestureHandler, BackdropBlur, BoolHandler, ButtonHandler, CaretShape, CaretStyle, Current, Cursor,
     CursorImage, Cycle, Direction, DotCycle, DotCycleDot, Drag, DragAutoScroll, DragEndHandler,
     DragHandler, DragPayloadHandler, DragPreviewHandler, DropDescription, DropDescriptionKind,
     DropFeedback, DropFileHandlesHandler, DropFilesHandler, DropInfo, DropTextHandler, EditLens,
