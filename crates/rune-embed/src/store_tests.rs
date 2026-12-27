@@ -731,3 +731,55 @@ fn clear_drops_want_rects_and_controlled_input_syncs_max_len() {
     assert!(store.apply_op(&TreeOp::Clear).unwrap());
     assert!(!store.wants_rect(n(1)));
 }
+
+#[test]
+fn deep_tree_spec_clone_eq_debug_and_drop_do_not_overflow_stack() {
+    use std::fmt::Write as _;
+
+    struct CountSink(usize);
+    impl std::fmt::Write for CountSink {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 += s.len();
+            Ok(())
+        }
+    }
+
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let depth = 10_000u32;
+            let mut spec = TreeSpec::new(n(0), NodeKind::Box).key("leaf");
+            for i in 1..=depth {
+                spec = TreeSpec::new(n(i), NodeKind::Box).child(spec);
+            }
+            let cloned = spec.clone();
+            assert_eq!(spec, cloned);
+
+            let mut other = TreeSpec::new(n(0), NodeKind::Box).key("other");
+            for i in 1..=depth {
+                other = TreeSpec::new(n(i), NodeKind::Box).child(other);
+            }
+            assert_ne!(spec, other);
+
+            let mut sink = CountSink(0);
+            write!(&mut sink, "{spec:?}").unwrap();
+            assert!(sink.0 > depth as usize);
+
+            drop(cloned);
+            drop(other);
+            drop(spec);
+        })
+        .unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
+fn embed_view_caps_uncapped_caller_max_depth() {
+    let limits = crate::Limits { max_depth: 5_000, ..crate::Limits::default() };
+    let mut host = crate::HeadlessEmbed::with_limits((200.0, 200.0), rune::Env::new(true, 1.0), limits);
+    let mut spec = TreeSpec::new(n(0), NodeKind::Box);
+    for i in 1..=2_000u32 {
+        spec = TreeSpec::new(n(i), NodeKind::Box).child(spec);
+    }
+    host.replace_tree(spec).expect("store accepts tree within configured max_depth");
+}

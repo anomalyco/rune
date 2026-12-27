@@ -180,7 +180,6 @@ wire_enum! {
 }
 
 /// Recursive full-tree snapshot used for initial mounts or full-tree replacement.
-#[derive(Clone, Debug, PartialEq)]
 pub struct TreeSpec {
     pub id: NodeId,
     pub kind: NodeKind,
@@ -226,6 +225,91 @@ impl TreeSpec {
     }
 }
 
+fn clone_tree_spec_shell(spec: &TreeSpec) -> TreeSpec {
+    TreeSpec {
+        id: spec.id,
+        kind: spec.kind,
+        key: spec.key.clone(),
+        props: spec.props.clone(),
+        children: Vec::with_capacity(spec.children.len()),
+    }
+}
+
+impl Clone for TreeSpec {
+    fn clone(&self) -> Self {
+        let mut stack = vec![(clone_tree_spec_shell(self), self.children.iter())];
+        loop {
+            let next = stack.last_mut().and_then(|(_, it)| it.next());
+            match next {
+                Some(child) => stack.push((clone_tree_spec_shell(child), child.children.iter())),
+                None => {
+                    let Some((done, _)) = stack.pop() else {
+                        return TreeSpec::new(self.id, self.kind);
+                    };
+                    if let Some((parent, _)) = stack.last_mut() {
+                        parent.children.push(done);
+                    } else {
+                        return done;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl PartialEq for TreeSpec {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            if a.id != b.id
+                || a.kind != b.kind
+                || a.key != b.key
+                || a.props != b.props
+                || a.children.len() != b.children.len()
+            {
+                return false;
+            }
+            for pair in a.children.iter().zip(&b.children) {
+                stack.push(pair);
+            }
+        }
+        true
+    }
+}
+
+impl fmt::Debug for TreeSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        enum Step<'a> {
+            Node(&'a TreeSpec),
+            Children { iter: std::slice::Iter<'a, TreeSpec>, first: bool },
+        }
+        let mut stack = vec![Step::Node(self)];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Node(node) => {
+                    write!(
+                        f,
+                        "TreeSpec {{ id: {:?}, kind: {:?}, key: {:?}, props: {:?}, children: [",
+                        node.id, node.kind, node.key, node.props,
+                    )?;
+                    stack.push(Step::Children { iter: node.children.iter(), first: true });
+                }
+                Step::Children { mut iter, first } => {
+                    if let Some(child) = iter.next() {
+                        if !first {
+                            f.write_str(", ")?;
+                        }
+                        stack.push(Step::Children { iter, first: false });
+                        stack.push(Step::Node(child));
+                    } else {
+                        f.write_str("] }")?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
 impl Drop for TreeSpec {
     fn drop(&mut self) {
         if self.children.is_empty() {
