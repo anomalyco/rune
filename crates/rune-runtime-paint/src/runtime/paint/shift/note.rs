@@ -285,6 +285,20 @@ fn bump_atlas_page(
                 }
             } else if kind == Some(Kind::BackdropBlur) {
                 inst_keep_ok = false;
+            } else if kind == Some(Kind::Shadow)
+                && q.uv[2] >= 96.0
+                && q.uv[3] >= 96.0
+                && q.fade == [0; 4]
+                && (q.clip[0] > info.r[0] - 1.0
+                    || q.clip[1] > info.r[1] - 1.0
+                    || q.clip[2] < info.r[2] + 1.0
+                    || q.clip[3] < info.r[3] + 1.0)
+            {
+                // Clip-framed cutout shadows (`bands::push_shadow_hole`) encode whole-pixel frame
+                // edges in `q.clip`; repaint on shift so those edges stay aligned with `q.rect`.
+                has_clipped_shadow = true;
+                shift_vis = false;
+                layout_vis = false;
             } else if (kind == Some(Kind::Shadow)
                 || (has_outer_shadow
                     && kind == Some(Kind::Rect)

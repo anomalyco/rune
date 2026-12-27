@@ -585,5 +585,121 @@ fn opaque_gradient_boxes_emit_banded_outer_shadows() {
             .opacity(0.5)
             .box_shadow(DROP)
     });
-    assert_eq!(dimmed.len(), 1, "dimmed opaque gradient stays unbanded");
+    assert_eq!(dimmed.len(), 4, "large dimmed opaque gradient frames its cutout hole");
+    assert!(
+        dimmed.iter().all(|s| s.uv == [0.0, -8.0, 400.0, 260.0] && s.radii[3] == 12.0),
+        "dimmed opaque gradient keeps its cutout hole instead of opaque uv bands",
+    );
+}
+
+#[test]
+fn backdrop_blur_panel_frames_outer_shadow_around_hole() {
+    let (w, h) = (400u32, 300u32);
+    for continuous in [false, true] {
+        let mut rt = Runtime::new(
+            continuous,
+            |&cont, _: &mut Cx<bool>| {
+                let mut panel = el()
+                    .absolute(40.0, 40.0)
+                    .size(320.0, 220.0)
+                    .radius(20.0)
+                    .backdrop_blur(12.0)
+                    .fill(WHITE.alpha(0.2))
+                    .box_shadow(DROP);
+                if cont {
+                    panel = panel.continuous_corners();
+                }
+                el().size(400.0, 300.0).fill(WHITE).child(panel)
+            },
+            (400.0, 300.0),
+            Env::new(false, 1.0),
+        );
+        rt.set_srgb_blend(true);
+        rt.frame(0.0);
+
+        let shadows: Vec<Instance> = rt
+            .instances
+            .iter()
+            .copied()
+            .filter(|i| i.kind() == Some(crate::render::Kind::Shadow))
+            .collect();
+        assert_eq!(shadows.len(), 4, "continuous={continuous}: large backdrop-blur panel emits 4 frame bands");
+        let want_r = if continuous { -20.0 } else { 20.0 };
+        for s in &shadows {
+            assert_eq!(s.uv, [0.0, -8.0, 320.0, 220.0], "continuous={continuous}: hole uv preserved");
+            assert_eq!(s.radii[3], want_r, "continuous={continuous}: hole radius preserved");
+            let covers_center = s.clip[0] < 200.0 && s.clip[2] > 200.0 && s.clip[1] < 150.0 && s.clip[3] > 150.0;
+            assert!(!covers_center, "continuous={continuous}: panel center must be excluded from shadow clip {:?}", s.clip);
+        }
+
+        let whole = [Instance { clip: crate::render::NO_CLIP, ..shadows[0] }];
+        let paint_cpu = |insts: &[Instance]| {
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            let scene = Scene::new(insts, &rt.text.atlas, &rt.images, (w, h), [1.0; 4]);
+            cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
+            px
+        };
+        assert_eq!(
+            paint_cpu(&shadows),
+            paint_cpu(&whole),
+            "continuous={continuous}: cpu_boot framed shadow must match single quad byte-for-byte",
+        );
+
+        if let Some(gpu) = Gpu::test_headless() {
+            let mut paint_gpu = |insts: &[Instance]| {
+                let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+                renderer.set_srgb_blend(true);
+                let target = Offscreen::with_format(&gpu.device, w, h, OFFSCREEN_FORMAT);
+                renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, insts, (w, h));
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                renderer.draw(&mut enc, &target.view, [1.0; 4]);
+                target.copy(&mut enc);
+                renderer.submit(&gpu.queue, enc);
+                target.read(&gpu.device)
+            };
+            assert_eq!(
+                paint_gpu(&shadows),
+                paint_gpu(&whole),
+                "continuous={continuous}: GPU framed shadow must match single quad byte-for-byte",
+            );
+        }
+    }
+
+    // An ancestor rounded clip stamps `fade[3]` against `inst.clip`, so keep a single shadow quad.
+    let mut rt_round = Runtime::new(
+        (),
+        |_, _: &mut Cx<()>| {
+            col().size(400.0, 300.0).clip_rounded(24.0).child(
+                el().absolute(40.0, 40.0)
+                    .size(320.0, 220.0)
+                    .radius(20.0)
+                    .backdrop_blur(12.0)
+                    .box_shadow(DROP),
+            )
+        },
+        (400.0, 300.0),
+        Env::new(false, 1.0),
+    );
+    rt_round.frame(0.0);
+    let round_sh = rt_round.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Shadow)).count();
+    assert_eq!(round_sh, 1, "backdrop-blur panel under ancestor rounded clip stays a single shadow quad");
+
+    // A small backdrop-blur panel stays a single shadow quad.
+    let mut rt_small = Runtime::new(
+        (),
+        |_, _: &mut Cx<()>| {
+            el().size(200.0, 160.0).child(
+                el().absolute(20.0, 20.0)
+                    .size(100.0, 80.0)
+                    .radius(12.0)
+                    .backdrop_blur(12.0)
+                    .box_shadow(DROP),
+            )
+        },
+        (200.0, 160.0),
+        Env::new(false, 1.0),
+    );
+    rt_small.frame(0.0);
+    let small_sh = rt_small.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Shadow)).count();
+    assert_eq!(small_sh, 1, "small backdrop-blur panel stays a single shadow quad");
 }

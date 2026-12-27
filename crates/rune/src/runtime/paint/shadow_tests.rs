@@ -45,7 +45,8 @@ fn static_scale_scales_outer_and_inset_shadow_blur_with_offset_and_spread() {
         rt.frame(0.0);
         let out_sh = shadows_of(&rt.instances, KIND_SHADOW);
         let in_sh = shadows_of(&rt.instances, KIND_INSET);
-        assert_eq!(out_sh.len(), 1, "expected 1 outer shadow");
+        assert!(!out_sh.is_empty(), "expected outer shadow");
+        assert!(out_sh.iter().all(|s| s.rect == out_sh[0].rect && s.params == out_sh[0].params));
         assert_eq!(in_sh.len(), 1, "expected 1 inset shadow");
         (*out_sh[0], *in_sh[0])
     };
@@ -149,7 +150,7 @@ fn live_scale_keeps_world_shadow_blur_constant_and_updates_without_view_rebuild(
         rt.frame(0.0);
         let out_sh = shadows_of(&rt.instances, KIND_SHADOW);
         let in_sh = shadows_of(&rt.instances, KIND_INSET);
-        assert_eq!(out_sh.len(), 1, "z={z}: expected 1 outer shadow");
+        assert!(!out_sh.is_empty(), "z={z}: expected outer shadow");
         assert_eq!(in_sh.len(), 1, "z={z}: expected 1 inset shadow");
         assert!(
             approx(out_sh[0].params[2], expected_sigma_px, 0.5),
@@ -191,7 +192,7 @@ fn live_scale_keeps_world_shadow_blur_constant_and_updates_without_view_rebuild(
         let want = (20.0 * z * DISPLAY_SCALE * 0.5).max(0.5);
         let out_sh = shadows_of(&rt.instances, KIND_SHADOW);
         let in_sh = shadows_of(&rt.instances, KIND_INSET);
-        assert_eq!(out_sh.len(), 1, "z={z}: expected outer shadow");
+        assert!(!out_sh.is_empty(), "z={z}: expected outer shadow");
         assert_eq!(in_sh.len(), 1, "z={z}: expected inset shadow");
         assert!(approx(out_sh[0].params[2], want, 1e-3), "z={z}: outer sigma={}, want={want}", out_sh[0].params[2]);
         assert!(approx(in_sh[0].params[2], want, 1e-3), "z={z}: inset sigma={}, want={want}", in_sh[0].params[2]);
@@ -228,10 +229,10 @@ fn scaled_shadow_culling_covers_drawn_blur_at_viewport_edge() {
     // blur reaches x = 600 - 240 = 360 px into viewport, so node must NOT be culled.
     let big = run(300.0, 2.0);
     let big_sh = shadows_of(&big, KIND_SHADOW);
-    assert_eq!(big_sh.len(), 1, "scaled-up offscreen box whose blur reaches viewport must draw");
-    assert_eq!(big_sh[0].params[2], 80.0);
-    let bounds = big_sh[0].damage_quad_bounds().expect("shadow has damage bounds");
-    assert!(bounds.0 < 400.0, "drawn shadow quad reaches into viewport: {bounds:?}");
+    assert!(!big_sh.is_empty(), "scaled-up offscreen box whose blur reaches viewport must draw");
+    assert!(big_sh.iter().all(|s| s.params[2] == 80.0));
+    let min_x = big_sh.iter().map(|s| s.damage_quad_bounds().expect("shadow has damage bounds").0).fold(f32::INFINITY, f32::min);
+    assert!(min_x < 400.0, "drawn shadow quad reaches into viewport: min_x={min_x}");
 
     // Scale 0.25 at 2x display: sigma = 10 px, 3*sigma = 30 px.
     // Box left edge at x = 210 pt = 420 px (20 px past 400 px): reaches to 390 px, must draw.
@@ -273,7 +274,7 @@ fn non_uniform_scale_xy_under_scaled_ancestor_scales_blur_consistently() {
     assert!(rt.instances.iter().any(|i| i.is_affine_layer()), "non-uniform scale_xy opens an affine layer");
     let out_sh = shadows_of(&rt.instances, KIND_SHADOW);
     let in_sh = shadows_of(&rt.instances, KIND_INSET);
-    assert_eq!(out_sh.len(), 1);
+    assert!(!out_sh.is_empty());
     assert_eq!(in_sh.len(), 1);
     // Ancestor scale 0.5 * display scale 2.0 -> k_px = 1.0 inside the affine layer before
     // the layer matrix stretches X by 2.0 and Y by 0.5.
@@ -635,7 +636,7 @@ fn crisp_ring_and_opaque_offset_shadows_band_disjointly_and_fall_back_safely() {
     let top_edge_sh = Shadow { x: 0.0, y: -0.5, blur: 0.0, spread: 0.0, color: Color::WHITE.alpha(0.06), inset: false };
     let clip = [300.0, 60.0, 1200.0, 780.0];
     let make_cast = |rect: [f32; 4], r: f32, clip: [f32; 4], hole: Option<f32>, opaque: bool| super::Caster {
-        rect, radii: [r; 4], shape: [r; 4], k_px: 1.0, opacity: 1.0, srgb: true, clip, fade: [0.0; 4], hole, opaque,
+        rect, radii: [r; 4], shape: [r; 4], k_px: 1.0, opacity: 1.0, srgb: true, clip, fade: [0.0; 4], hole, frame_hole: true, opaque,
     };
 
     // (a) Crisp 0.5 px translucent ring with r=10.0 (-> sradii=10.5) emits 4 disjoint bands for
