@@ -128,6 +128,58 @@ export function measureRun(font, text, rtl, lang, spans, ends) {
     return out;
 }
 
+const GLYPH_EMPTY = 0;
+const GLYPH_MONO = 1;
+const GLYPH_SUSPECT = 2;
+
+// Scans a glyph rectangle from a `fillStyle = '#fff'` pass. Returns `GLYPH_SUSPECT` when any
+// meaningfully covered pixel has a channel below 200 — either a genuine colour glyph or a
+// monochrome glyph whose edges carry unequal RGB channels from browser subpixel antialiasing.
+function scanWhitePass(rgba, stride, gx, w, h) {
+    let any = false;
+    const xOff = gx * 4;
+    for (let row = 0; row < h; row++) {
+        const rowBase = row * stride + xOff;
+        for (let col = 0; col < w; col++) {
+            const p = rowBase + col * 4;
+            const a = rgba[p + 3];
+            if (a === 0) continue;
+            any = true;
+            if (a > 48 && Math.min(rgba[p], rgba[p + 1], rgba[p + 2]) < 200) {
+                return GLYPH_SUSPECT;
+            }
+        }
+    }
+    return any ? GLYPH_MONO : GLYPH_EMPTY;
+}
+
+// Confirms whether a `GLYPH_SUSPECT` glyph is genuinely a colour glyph (emoji, COLR/CPAL, CBDT,
+// sbix) by comparing its `#fff` pass against a `fillStyle = '#000'` pass on a cleared transparent
+// canvas. Monochrome glyphs follow `fillStyle` and drop to black (even with subpixel AA), whereas
+// colour glyphs keep their own RGB — including dark/black emoji that were already near-black on
+// the `#fff` pass.
+function confirmsColorGlyph(white, whiteStride, whiteGx, black, blackStride, blackGx, w, h) {
+    const wOff = whiteGx * 4;
+    const bOff = blackGx * 4;
+    for (let row = 0; row < h; row++) {
+        const wRow = row * whiteStride + wOff;
+        const bRow = row * blackStride + bOff;
+        for (let col = 0; col < w; col++) {
+            const wp = wRow + col * 4;
+            const wa = white[wp + 3];
+            if (wa <= 48) continue;
+            const bp = bRow + col * 4;
+            const ba = black[bp + 3];
+            if (ba <= 48) continue;
+            if (black[bp] > 32 || black[bp + 1] > 32 || black[bp + 2] > 32) return true;
+            if (wa > 128 && white[wp] <= 32 && white[wp + 1] <= 32 && white[wp + 2] <= 32) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // `text` drawn with its pen at x = `phase` (0 to 1 px) on the baseline: a 20-byte header of
 // little-endian i32s (width, height, left of the pen, top above the baseline, 1 for a colour
 // image) and the pixels, one coverage byte each, or premultiplied RGBA for a colour image
@@ -154,14 +206,17 @@ export function rasterize(font, text, rtl, lang, phase) {
     c.fillStyle = '#fff';
     c.fillText(text, phase - left, top);
     const rgba = c.getImageData(0, 0, w, h).data;
-    let color = false, any = false;
-    for (let i = 0; i < rgba.length; i += 4) {
-        const a = rgba[i + 3];
-        if (a === 0) continue;
-        any = true;
-        if (a > 48 && Math.min(rgba[i], rgba[i + 1], rgba[i + 2]) < 200) { color = true; break; }
+    const stride = w * 4;
+    const state = scanWhitePass(rgba, stride, 0, w, h);
+    if (state === GLYPH_EMPTY) return new Uint8Array(0);
+    let color = false;
+    if (state === GLYPH_SUSPECT) {
+        c.clearRect(0, 0, w, h);
+        c.fillStyle = '#000';
+        c.fillText(text, phase - left, top);
+        const black = c.getImageData(0, 0, w, h).data;
+        color = confirmsColorGlyph(rgba, stride, 0, black, stride, 0, w, h);
     }
-    if (!any) return new Uint8Array(0);
     const out = new Uint8Array(20 + (color ? w * h * 4 : w * h));
     const head = new DataView(out.buffer);
     [w, h, left, top, color ? 1 : 0].forEach((v, i) => head.setInt32(i * 4, v, true));
@@ -203,7 +258,7 @@ export function rasterizeBatch(font, rtl, lang, texts, textEnds, phases) {
         const bottom = Math.ceil(m.actualBoundingBoxDescent) + 1;
         const w = right - left, h = top + bottom;
         const valid = (w > 2 && h > 2) && w <= 4096 && h <= 4096;
-        items[i] = { slice, phase, left, top, w: valid ? w : 0, h: valid ? h : 0, gx: 0, color: false, data: null };
+        items[i] = { slice, phase, left, top, w: valid ? w : 0, h: valid ? h : 0, gx: 0, bx: 0, color: false, data: null };
     }
 
     // Partition valid glyphs into horizontal strips bounded by `STRIP_MAX_W` and
@@ -265,29 +320,41 @@ export function rasterizeBatch(font, rtl, lang, texts, textEnds, phases) {
             }
             const rgba = c.getImageData(0, 0, strip.w, strip.h).data;
             const stride = strip.w * 4;
+            const suspects = [];
+            let probeW = 0, probeH = 0;
             for (let k = 0; k < strip.items.length; k++) {
                 const it = strip.items[k];
-                let color = false, any = false;
-                for (let row = 0; row < it.h; row++) {
-                    const rowBase = row * stride + it.gx * 4;
-                    for (let col = 0; col < it.w; col++) {
-                        const p = rowBase + col * 4;
-                        const a = rgba[p + 3];
-                        if (a === 0) continue;
-                        any = true;
-                        if (a > 48 && Math.min(rgba[p], rgba[p + 1], rgba[p + 2]) < 200) {
-                            color = true;
-                            break;
-                        }
-                    }
-                    if (color) break;
-                }
-                if (!any) {
+                const state = scanWhitePass(rgba, stride, it.gx, it.w, it.h);
+                if (state === GLYPH_EMPTY) {
                     it.w = 0;
                     it.h = 0;
                     continue;
                 }
-                it.color = color;
+                if (state === GLYPH_SUSPECT) {
+                    it.bx = probeW;
+                    probeW += it.w;
+                    if (it.h > probeH) probeH = it.h;
+                    suspects.push(it);
+                }
+            }
+            if (suspects.length > 0) {
+                c.clearRect(0, 0, probeW, probeH);
+                c.fillStyle = '#000';
+                for (let k = 0; k < suspects.length; k++) {
+                    const it = suspects[k];
+                    c.fillText(it.slice, it.bx + it.phase - it.left, it.top);
+                }
+                const black = c.getImageData(0, 0, probeW, probeH).data;
+                const blackStride = probeW * 4;
+                for (let k = 0; k < suspects.length; k++) {
+                    const it = suspects[k];
+                    it.color = confirmsColorGlyph(rgba, stride, it.gx, black, blackStride, it.bx, it.w, it.h);
+                }
+            }
+            for (let k = 0; k < strip.items.length; k++) {
+                const it = strip.items[k];
+                if (it.w === 0) continue;
+                const color = it.color;
                 const payload = new Uint8Array(color ? it.w * it.h * 4 : it.w * it.h);
                 if (color) {
                     let dst = 0;

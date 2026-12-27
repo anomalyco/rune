@@ -282,12 +282,24 @@ test('rasterizeBatch packs multiple glyphs onto one canvas strip with a single g
             writable: true,
         });
 
+        // Pure monochrome strip completes in a single getImageData readback (no #000 probe).
+        rasterizeBatch(
+            '400 14px system-ui, sans-serif',
+            false,
+            '',
+            'A B',
+            new Uint32Array([1, 2, 3]),
+            new Float64Array([0.0, 0.0, 0.5]),
+        );
+        assert.equal(readbacks, 1, 'monochrome strip must complete in one getImageData call');
+        readbacks = 0;
+
         // Mix mono ('A'), colour emoji ('🔥' = 2 UTF-16 units), oversized ('HUGE'), empty (' '), mono ('B').
         const texts = 'A🔥HUGE B';
         const textEnds = new Uint32Array([1, 3, 7, 8, 9]);
         const phases = new Float64Array([0.0, 0.25, 0.0, 0.0, 0.5]);
         const packed = rasterizeBatch('400 14px system-ui, sans-serif', false, '', texts, textEnds, phases);
-        assert.equal(readbacks, 1, 'entire strip must complete in one getImageData call');
+        assert.equal(readbacks, 2, 'strip with a suspect glyph uses one #fff readback plus one batched #000 probe');
 
         const view = new DataView(packed.buffer);
         const records = [];
@@ -640,6 +652,130 @@ test('measureRun with 1-grapheme spans matches isolated rasterizeBatch widths un
             assert.equal(left, -1);
             assert.equal(w - 2, isoWidths[i], `glyph ${i} isolated raster width matches advance`);
             off += w * h;
+        }
+        assert.equal(off, packed.length);
+    } finally {
+        _resetCanvasForTests();
+        if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);
+        else delete globalThis.OffscreenCanvas;
+    }
+});
+
+test('rasterize and rasterizeBatch keep subpixel-AA monochrome text as alpha masks while preserving colour emoji', () => {
+    const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    const glyphs = new Map([
+        // Plain grayscale-AA monochrome glyph.
+        ['a', { mono: true, pixels: [[255, 255, 255, 210]] }],
+        // Subpixel-AA monochrome glyphs with unequal RGB edge fringes on the #fff pass.
+        ['n', { mono: true, pixels: [[255, 255, 255, 255], [255, 80, 255, 110], [117, 47, 117, 180]] }],
+        ['r', { mono: true, pixels: [[57, 142, 255, 230], [255, 255, 255, 240]] }],
+        ['@', { mono: true, pixels: [[255, 120, 40, 200], [15, 0, 0, 60]] }],
+        // Genuine colour glyphs ignore fillStyle (chromatic, greyscale, and pure black).
+        ['🔥', { mono: false, pixels: [[255, 100, 0, 128]] }],
+        ['⚙', { mono: false, pixels: [[140, 140, 140, 255]] }],
+        ['🖤', { mono: false, pixels: [[0, 0, 0, 255]] }],
+    ]);
+    const readbackDims = [];
+    const draws = [];
+    const probeDraws = [];
+    const canvas = { width: 64, height: 64 };
+    const ctx = {
+        canvas,
+        font: '',
+        direction: 'ltr',
+        lang: 'inherit',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        fontKerning: 'normal',
+        fillStyle: '',
+        measureText(text) {
+            const w = text === '🔥' || text === '🖤' ? 12 : 8;
+            return { width: w, actualBoundingBoxLeft: 0, actualBoundingBoxRight: w, actualBoundingBoxAscent: 10, actualBoundingBoxDescent: 3 };
+        },
+        clearRect() { draws.length = 0; },
+        fillText(text, x, y) {
+            draws.push({ text, x, y, fillStyle: this.fillStyle });
+            if (this.fillStyle === '#000') probeDraws.push({ text, x });
+        },
+        getImageData(_x, _y, w, h) {
+            readbackDims.push([w, h]);
+            const data = new Uint8ClampedArray(w * h * 4);
+            for (const d of draws) {
+                const spec = glyphs.get(d.text);
+                if (!spec) continue;
+                const baseX = Math.max(0, Math.floor(d.x));
+                for (let i = 0; i < spec.pixels.length && baseX + i < w; i++) {
+                    const [r, g, b, a] = spec.pixels[i];
+                    const off = (baseX + i) * 4;
+                    if (spec.mono && d.fillStyle === '#000') {
+                        data[off] = 0;
+                        data[off + 1] = 0;
+                        data[off + 2] = 0;
+                        data[off + 3] = a;
+                    } else {
+                        data[off] = r;
+                        data[off + 1] = g;
+                        data[off + 2] = b;
+                        data[off + 3] = a;
+                    }
+                }
+            }
+            return { data };
+        },
+    };
+    try {
+        _resetCanvasForTests();
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class MockOffscreen { getContext() { return ctx; } },
+            configurable: true,
+            writable: true,
+        });
+
+        const font = '400 14px Roboto, sans-serif';
+        for (const [ch, expectedColor] of [['a', 0], ['n', 0], ['r', 0], ['@', 0], ['🔥', 1], ['⚙', 1], ['🖤', 1]]) {
+            const out = rasterize(font, ch, false, '', 0.25);
+            const head = new DataView(out.buffer);
+            const w = head.getInt32(0, true);
+            const h = head.getInt32(4, true);
+            const color = head.getInt32(16, true);
+            assert.equal(color, expectedColor, `rasterize('${ch}') color flag`);
+            assert.equal(out.length, 20 + w * h * (expectedColor ? 4 : 1));
+            if (ch === 'n') {
+                assert.ok(out.slice(20).includes(180), 'alpha mask retains fringe pixel coverage');
+            }
+        }
+
+        // Batched strip packs all suspect glyphs into one #000 confirmation readback.
+        readbackDims.length = 0;
+        probeDraws.length = 0;
+        const seq = ['a', 'n', 'r', '@', '🔥', '⚙', '🖤'];
+        const phases = new Float64Array([0, 0.25, 0.5, 0.75, 0.25, 0, 0.5]);
+        let texts = '';
+        const ends = [];
+        for (const ch of seq) {
+            texts += ch;
+            ends.push(texts.length);
+        }
+        const packed = rasterizeBatch(font, false, '', texts, new Uint32Array(ends), phases);
+        assert.equal(readbackDims.length, 2, 'one #fff strip readback plus one batched #000 probe');
+        assert.ok(readbackDims[1][0] < readbackDims[0][0], 'probe strip excludes non-suspect glyph a');
+        assert.deepEqual(probeDraws.map((d) => d.text), ['n', 'r', '@', '🔥', '⚙', '🖤']);
+        for (let i = 0; i < probeDraws.length; i++) {
+            const expectedPhase = phases[i + 1];
+            const actualFrac = probeDraws[i].x - Math.floor(probeDraws[i].x);
+            assert.ok(Math.abs(actualFrac - expectedPhase) < 1e-9, `probe preserves phase for ${probeDraws[i].text}`);
+        }
+
+        const view = new DataView(packed.buffer);
+        const expected = [0, 0, 0, 0, 1, 1, 1];
+        let off = 0;
+        for (let i = 0; i < seq.length; i++) {
+            const w = view.getInt32(off, true);
+            const h = view.getInt32(off + 4, true);
+            const color = view.getInt32(off + 16, true);
+            off += 20;
+            assert.equal(color, expected[i], `rasterizeBatch('${seq[i]}') color flag`);
+            off += w * h * (color ? 4 : 1);
         }
         assert.equal(off, packed.length);
     } finally {
