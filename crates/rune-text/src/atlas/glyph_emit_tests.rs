@@ -337,3 +337,51 @@ fn external_glyph_run_builder_and_invalid_input_guards() {
     ts.glyphs_for_external_run(&run, [0.0, 0.0], &mut out);
     assert!(out.is_empty());
 }
+
+#[test]
+fn external_glyph_run_unhinted_subpixel_y_skew_x_and_fake_bold() {
+    const PLEX: &[u8] = include_bytes!("../../../rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
+    let blob = FontBlob::from_static(PLEX);
+    let fr = rune_font::FontRef::from_index(PLEX, 0).expect("parse bundled font");
+    let gid = fr.cmap().expect("cmap").map('H').expect("glyph H").to_u16();
+    let mut ts = TextSystem::default();
+
+    let emit = |ts: &mut TextSystem, pos: [f32; 2], skew_x: f32, bold: bool, sub_y: bool| {
+        let g = [ExternalGlyph { glyph_id: gid, pos }];
+        let run = ExternalGlyphRun::new(&blob, 24.0, &g)
+            .unhinted(true)
+            .subpixel_y(sub_y)
+            .skew_x(skew_x)
+            .fake_bold(bold);
+        let mut out = Vec::new();
+        ts.glyphs_for_external_run(&run, [0.0, 0.0], &mut out);
+        assert_eq!(out.len(), 1, "expected 1 quad for H");
+        out[0]
+    };
+
+    // Quarter-pixel Y produces distinct atlas entries when subpixel_y is true, and hits cache on repeat.
+    let q0 = emit(&mut ts, [10.0, 30.0], 0.0, false, true);
+    let q0_again = emit(&mut ts, [10.0, 30.0], 0.0, false, true);
+    let q_half_y = emit(&mut ts, [10.0, 30.5], 0.0, false, true);
+    assert_eq!(q0.uv, q0_again.uv, "reusing FontBlob must hit glyph atlas cache");
+    assert_ne!(q0.uv, q_half_y.uv, "quarter-px Y phase 0.5 must get its own atlas mask");
+
+    // Signed float skew_x distinguishes -0.25 (right lean) from +0.25 (left lean) and 0.0.
+    let q_neg = emit(&mut ts, [10.0, 30.0], -0.25, false, true);
+    let q_pos = emit(&mut ts, [10.0, 30.0], 0.25, false, true);
+    assert_ne!(q_neg.uv, q_pos.uv);
+    assert_ne!(q_neg.uv, q0.uv);
+    assert!(q_neg.rect[0] > q_pos.rect[0], "negative skew_x must lean right: neg={:?} pos={:?}", q_neg.rect, q_pos.rect);
+
+    // Symmetric fake bold widens the glyph mask compared to regular.
+    let q_bold = emit(&mut ts, [10.0, 30.0], 0.0, true, true);
+    assert_ne!(q_bold.uv, q0.uv);
+    assert!(q_bold.rect[2] >= q0.rect[2], "fake bold must not narrow glyph");
+
+    // Out-of-range face_index (> u16::MAX) is ignored cleanly without tripping GlyphKey debug_assert.
+    let mut bad = Vec::new();
+    let g = [ExternalGlyph { glyph_id: gid, pos: [0.0, 20.0] }];
+    ts.glyphs_for_external_run(&ExternalGlyphRun::new(&blob, 24.0, &g).face_index(u32::MAX), [0.0, 0.0], &mut bad);
+    assert!(bad.is_empty());
+    assert_eq!(std::mem::size_of::<crate::atlas::GlyphKey>(), 32);
+}

@@ -160,6 +160,7 @@ fn same_visual_rare_extra(
         grid_caret_color,
         grid_color,
         dot_cycle,
+        glyph_run,
         pixels,
         pixels_fit,
         pixels_wrap,
@@ -270,6 +271,7 @@ fn same_visual_rare_extra(
             _ => false,
         }
         && opt_box_eq(&a.dot_cycle, dot_cycle)
+        && opt_box_eq(&a.glyph_run, glyph_run)
         && a.pixels_fit == *pixels_fit && a.pixels_wrap == *pixels_wrap && a.pixels_tint == *pixels_tint && opt_rc_eq(&a.web_image, web_image) && a.image_filter == *image_filter && opt_rc_eq(&a.image_menu, image_menu) && a.effect == *effect && a.backdrop_blur == *backdrop_blur && opt_box_eq(&a.backdrop_color_matrix, backdrop_color_matrix)
         && match (&a.hover_within, hover_within) {
             (None, None) => true,

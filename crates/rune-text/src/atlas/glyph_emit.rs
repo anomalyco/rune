@@ -142,6 +142,7 @@ impl TextSystem {
             || run.size_px <= 0.0
             || !origin[0].is_finite()
             || !origin[1].is_finite()
+            || run.face_index > u32::from(u16::MAX)
             || run.font.is_empty()
             || run.glyphs.is_empty()
         {
@@ -151,29 +152,48 @@ impl TextSystem {
             .normalized_coords
             .iter()
             .fold(0u64, |h, &c| h.wrapping_mul(31).wrapping_add(c as u16 as u64));
+        let skew_deg = run.skew_degrees.min(crate::external_run::MAX_EXTERNAL_SKEW_DEGREES);
         let face = Face {
             font: crate::fonts::blob::FontData::new(run.font.clone(), run.face_index),
             size: run.size_px,
             coords_key,
-            skew: run.skew_degrees.min(crate::external_run::MAX_EXTERNAL_SKEW_DEGREES),
+            skew: skew_deg,
             bold: run.fake_bold,
             baseline: 0.0,
         };
+        let use_unhinted = run.unhinted || run.subpixel_y || run.skew_x.is_some();
+        let skew_x = run.skew_x.unwrap_or_else(|| {
+            if skew_deg == 0 { 0.0 } else { -(f32::from(skew_deg)).to_radians().tan() }
+        });
         for g in run.glyphs {
             let at = [origin[0] + g.pos[0], origin[1] + g.pos[1]];
             if !at[0].is_finite() || !at[1].is_finite() {
                 continue;
             }
-            self.push_glyph(
-                &face,
-                run.normalized_coords,
-                u32::from(g.glyph_id),
-                at,
-                1.0,
-                0,
-                0,
-                out,
-            );
+            if use_unhinted {
+                self.raster.push_external_unhinted_glyph(
+                    &mut self.atlas,
+                    self.smoothing,
+                    &face,
+                    run.normalized_coords,
+                    g.glyph_id,
+                    at,
+                    skew_x,
+                    run.subpixel_y,
+                    out,
+                );
+            } else {
+                self.push_glyph(
+                    &face,
+                    run.normalized_coords,
+                    u32::from(g.glyph_id),
+                    at,
+                    1.0,
+                    0,
+                    0,
+                    out,
+                );
+            }
         }
     }
 }

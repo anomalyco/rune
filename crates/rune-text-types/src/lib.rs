@@ -12,6 +12,7 @@ pub mod css;
 pub mod direction;
 pub mod edit;
 pub mod engine_types;
+pub mod external_glyph;
 pub mod font_types;
 pub mod hash;
 pub mod icon;
@@ -52,6 +53,7 @@ pub use engine_types::{
     Alignment, AlignmentOptions, BaseDirection, BoundingBox, BreakReason, InlineBoxKind,
     LineHeight, VerticalAlign,
 };
+pub use external_glyph::{ExternalFont, ExternalGlyph};
 pub use font_types::FontFace;
 pub use font_types::LazyFont;
 pub use font_types::TextEmojiFallback;

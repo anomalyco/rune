@@ -170,18 +170,17 @@ fn rasterize_into(
     ppem: f32,
     phase_x: f32,
     shift_y: f32,
-    skew: u8,
+    lean: f32,
+    embolden: bool,
 ) -> Option<Placement> {
     let upem = font.head().ok()?.units_per_em;
+    if upem == 0 {
+        return None;
+    }
     scratch.location.clear();
     scratch
         .location
         .extend(coords.iter().map(|&c| F2Dot14::from_raw(c)));
-    let lean = if skew == 0 {
-        0.0
-    } else {
-        (skew as f32).to_radians().tan()
-    };
     scratch.path.clear();
     let mut pen = BoldPen {
         lean,
@@ -200,14 +199,49 @@ fn rasterize_into(
     if scratch.path.is_empty() {
         return None;
     }
-    let mut style = Stroke::new(stroke(ppem));
-    style.join(Join::Miter).miter_limit(4.0);
+    let paint_style = if embolden {
+        let mut style = Stroke::new(stroke(ppem));
+        style.join(Join::Miter).miter_limit(4.0);
+        Style::Embolden(style)
+    } else {
+        Style::Fill(rune_svg::Fill::NonZero)
+    };
     let at = Mask::with_scratch(&scratch.path[..], &mut scratch.raster)
-        .style(Style::Embolden(style))
+        .style(paint_style)
         .format(Format::Alpha)
         .origin(Origin::BottomLeft)
         .render_into_vec(&mut scratch.mask);
     Some(at)
+}
+
+/// Rasterizes `glyph`'s unhinted analytic-AA coverage (with optional signed horizontal `lean`
+/// tangent in Y-up font coordinates, i.e. `-skew_x` in Skia's Y-down convention, and optional
+/// symmetric Skia `kStdFakeBoldInterpKeys` `embolden`) into thread-local reusable scratch buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn with_unhinted_mask<R>(
+    font: &FontRef<'_>,
+    coords: &[i16],
+    glyph: u16,
+    ppem: f32,
+    phase_x: f32,
+    shift_y: f32,
+    lean: f32,
+    embolden: bool,
+    f: impl FnOnce(Option<(&mut [u8], Placement)>) -> R,
+) -> R {
+    BOLD_SCRATCH.with(|cell| {
+        if let Ok(scratch) = cell.try_borrow_mut() {
+            let mut guard = BoldScratchGuard(scratch);
+            let at = rasterize_into(&mut guard.0, font, coords, glyph, ppem, phase_x, shift_y, lean, embolden);
+            let arg = at.map(|p| (&mut guard.0.mask[..], p));
+            f(arg)
+        } else {
+            let mut local = BoldScratch::default();
+            let at = rasterize_into(&mut local, font, coords, glyph, ppem, phase_x, shift_y, lean, embolden);
+            let arg = at.map(|p| (&mut local.mask[..], p));
+            f(arg)
+        }
+    })
 }
 
 /// Rasterizes `glyph`'s emboldened coverage into thread-local reusable scratch buffers and passes
@@ -223,17 +257,6 @@ pub fn with_mask<R>(
     skew: u8,
     f: impl FnOnce(Option<(&mut [u8], Placement)>) -> R,
 ) -> R {
-    BOLD_SCRATCH.with(|cell| {
-        if let Ok(scratch) = cell.try_borrow_mut() {
-            let mut guard = BoldScratchGuard(scratch);
-            let at = rasterize_into(&mut guard.0, font, coords, glyph, ppem, phase_x, shift_y, skew);
-            let arg = at.map(|p| (&mut guard.0.mask[..], p));
-            f(arg)
-        } else {
-            let mut local = BoldScratch::default();
-            let at = rasterize_into(&mut local, font, coords, glyph, ppem, phase_x, shift_y, skew);
-            let arg = at.map(|p| (&mut local.mask[..], p));
-            f(arg)
-        }
-    })
+    let lean = if skew == 0 { 0.0 } else { (skew as f32).to_radians().tan() };
+    with_unhinted_mask(font, coords, glyph, ppem, phase_x, shift_y, lean, true, f)
 }

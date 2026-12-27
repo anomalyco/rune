@@ -3,6 +3,7 @@
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
 #[doc(hidden)] pub mod clip;
+mod glyph_run;
 #[doc(hidden)] pub mod icon;
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub mod live_fill;
@@ -135,6 +136,10 @@ impl PaintContentInner for RuntimeCore {
         );
         let group = group_lit(&self.scene, self.tree.node(i), b.group);
         self.paint_box_shape_and_pixels(i, &b);
+        if self.tree.node(i).vis.cold.rare_extra_get().is_some_and(|e| e.glyph_run.is_some()) {
+            let run_s = if b.sc == 1.0 { s } else { s * b.sc };
+            glyph_run::paint_glyph_run_cold(self, i, &b, run_s, glyph_count);
+        }
         if let (Some((ic, _)), Some(tc)) = (self.tree.node(i).vis.icon.clone(), text_color) {
             crate::runtime::hooks::paint_leaf_icon(self, i, &b, &ic, group, tc);
             None

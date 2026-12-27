@@ -197,6 +197,8 @@ pub struct VisualRareExtra {
     #[doc(hidden)] pub grid_color: Option<Color>,
     /// Single-element wall-clock dot-cycle grid (`El::dot_cycle`).
     #[doc(hidden)] pub dot_cycle: Option<Box<crate::el::DotCycle>>,
+    /// Externally shaped, positioned glyph run (`El::glyph_run`).
+    #[doc(hidden)] pub glyph_run: Option<Box<crate::el::GlyphRun>>,
     /// An RGBA image scaled into the element's rect, over the fill and shape.
     pub pixels: Option<crate::pixels::Pixels>,
     /// How `pixels` keeps its aspect ratio; `None` stretches it to the rect.
@@ -569,6 +571,7 @@ impl Empty for VisualRareExtra {
         grid_caret_color: None,
         grid_color: None,
         dot_cycle: None,
+        glyph_run: None,
         pixels: None,
         pixels_fit: None,
         pixels_wrap: None,
