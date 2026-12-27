@@ -42,7 +42,7 @@ pub(super) fn strip_trailing_line_break(mut range: Range<usize>, bytes: &[u8]) -
     range
 }
 
-fn collect_layout_line_metrics(
+pub(super) fn collect_layout_line_metrics(
     layout: &crate::BrokenParagraph,
     bytes: &[u8],
 ) -> Vec<MeasuredLineMetrics> {
