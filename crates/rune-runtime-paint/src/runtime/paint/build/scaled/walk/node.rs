@@ -246,6 +246,12 @@ impl PaintIsolatedNodeWith for RuntimeCore {
         if row_h >= 0.0 {
             raw_edges[3] = raw_edges[1] + row_h;
         }
+        // Scaled anchored overlays rebase `pinh.dx`/`pinh.dy` around their scaled pivot
+        // (`anchored_inh_at` with `k != 1`), so refresh `sticky_frame` in this pass's `raw_edges`
+        // space rather than reading the live pass's bands (restored by `ScaledGuard::drop`).
+        if !mode.is_live() && self.tree.has_sticky && self.scroll.sticky_frame.len() == self.tree.slot_cap() {
+            pose::update_sticky_frame(&mut self.scroll.sticky_frame, i, n, self.tree.geom(&self.commit.layout).inset(n), raw_edges);
+        }
         raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
         let mut rect_pt = if let Some(dest) = flight_dest {
             pose::flight_frame(&self.scene, n, &p, own_sc, row_h, dest, None).map(|edge| edge * crop_ratio)
