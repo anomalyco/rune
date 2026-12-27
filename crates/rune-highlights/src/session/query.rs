@@ -59,6 +59,7 @@ impl HighlightSession {
         self.maybe_upgrade_web_engine();
         out.clear();
         let max_bytes = self.config.max_line_bytes;
+        let lang = self.lang;
         match &mut self.engine {
             Engine::Plain(doc) => (line < doc.lines.len()).then_some(LineStatus::Plain),
             Engine::Auto(doc) => doc.line_tokens_into(line, max_bytes, out),
@@ -93,6 +94,7 @@ impl HighlightSession {
                     return Some(if is_pending { LineStatus::Pending } else { LineStatus::Plain });
                 };
                 decode_line_tokens(out, line_text, utf16_len, tok_bytes, wide);
+                crate::fix_runs_for_lang(lang, line_text, out);
                 Some(status)
             }
             Engine::Compact(doc) => {
@@ -127,6 +129,7 @@ impl HighlightSession {
             return out;
         }
         let max_bytes = self.config.max_line_bytes;
+        let lang = self.lang;
         match &mut self.engine {
             Engine::Compact(doc) => doc.append_doc_tokens(start, end, max_bytes, &mut out),
             Engine::Auto(doc) => {
@@ -166,6 +169,7 @@ impl HighlightSession {
                             {
                                 out.reserve(tok_count);
                                 for_each_line_token(line_text, utf16_len, tok_bytes, wide, |s, e, ty| {
+                                    let ty = crate::fix_token_for_lang(lang, &line_text[s..e], ty);
                                     out.push((offset + s..offset + e, Token(ty)));
                                 });
                             }
