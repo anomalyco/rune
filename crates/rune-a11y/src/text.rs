@@ -344,7 +344,10 @@ impl<'a> TextPosition<'a> {
         self.is_document_start()
             || (self.is_line_start()
                 && !self.is_document_end()
-                && self.line_index().is_multiple_of(self.page_lines()))
+                && {
+                    let (idx, page) = page::line_index_and_page_lines(self);
+                    idx.is_multiple_of(page)
+                })
     }
 
     #[inline]
@@ -414,23 +417,7 @@ impl<'a> TextPosition<'a> {
     }
 
     pub fn to_line_index(&self) -> usize {
-        let mut pos = *self;
-        if !pos.is_line_start() {
-            pos = pos.backward_to_line_start();
-        }
-        let mut lines = 0usize;
-        for _ in 0..tree_node_cap(self.root_node.tree) {
-            if pos.is_document_start() {
-                break;
-            }
-            let next = pos.backward_to_line_start();
-            if next == pos {
-                break;
-            }
-            pos = next;
-            lines += 1;
-        }
-        lines
+        page::line_index(self)
     }
 
     #[inline]
@@ -662,34 +649,12 @@ impl<'a> TextPosition<'a> {
         cur
     }
 
-    fn line_index(&self) -> usize {
-        let mut cur = if self.is_line_start() { *self } else { self.backward_to_line_start() };
-        let mut idx = 0usize;
-        for _ in 0..tree_node_cap(self.root_node.tree) {
-            if cur.is_document_start() { break; }
-            let prev = cur.backward_to_line_start();
-            if prev == cur { break; }
-            cur = prev;
-            idx += 1;
-        }
-        idx
-    }
-
-    fn page_lines(&self) -> usize {
-        let lh = self
-            .root_node
-            .text_runs()
-            .find_map(|r| (run_character_len(&r) > 0).then(|| node::positive_finite_height(&r)).flatten())
-            .or_else(|| self.root_node.text_runs().find_map(|r| node::positive_finite_height(&r)));
-        node::page_lines_from_bounds(&self.root_node, lh)
-    }
-
     pub fn forward_to_page_start(&self) -> Self {
         let start = self.biased_to_start();
         if start.is_document_end() { return start; }
-        let page = start.page_lines();
         let line_start = if start.is_line_start() { start } else { start.backward_to_line_start() };
-        let steps = (page - (line_start.line_index() % page)).min(tree_node_cap(self.root_node.tree));
+        let (idx, page) = page::line_index_and_page_lines(&line_start);
+        let steps = (page - (idx % page)).min(tree_node_cap(self.root_node.tree));
         let mut cur = line_start;
         for _ in 0..steps {
             let next = cur.forward_to_line_start();
@@ -707,9 +672,9 @@ impl<'a> TextPosition<'a> {
 
     pub fn backward_to_page_start(&self) -> Self {
         if self.is_document_start() { return *self; }
-        let page = self.page_lines();
         let line_start = if self.is_line_start() { *self } else { self.backward_to_line_start() };
-        let rem = line_start.line_index() % page;
+        let (idx, page) = page::line_index_and_page_lines(&line_start);
+        let rem = idx % page;
         let steps = if self.is_line_start() && rem == 0 { page } else { rem }
             .min(tree_node_cap(self.root_node.tree));
         let mut cur = line_start;
@@ -755,6 +720,7 @@ impl PartialOrd for TextPosition<'_> {
 }
 
 mod node;
+mod page;
 mod range;
 
 #[cfg_attr(not(any(windows, test)), allow(unused_imports))]

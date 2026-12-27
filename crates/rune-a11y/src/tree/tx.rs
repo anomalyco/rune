@@ -34,24 +34,34 @@ pub struct UpsertOutcome {
     pub moved: bool,
 }
 
-#[cfg(any(all(target_os = "macos", feature = "macos"), all(target_os = "windows", feature = "windows"), all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "linux")))]
+#[cfg(target_has_atomic = "64")]
 mod rev {
     use core::sync::atomic::{AtomicU64, Ordering};
-    use super::{NodeId, NodeRef, TreeView};
+    use super::{NodeRef, TreeView};
     #[derive(Debug)] pub(super) struct StructuralRev(u64);
     fn next() -> u64 { static NEXT: AtomicU64 = AtomicU64::new(1); NEXT.fetch_add(1, Ordering::Relaxed) }
     impl Default for StructuralRev { fn default() -> Self { Self(next()) } }
     impl StructuralRev { pub(super) fn bump(&mut self) { self.0 = next(); } }
     impl NodeRef<'_> {
-        #[inline] pub(crate) fn table_cache_key(&self) -> Option<(u64, NodeId, bool)> {
+        #[inline] pub(crate) fn live_rev(&self) -> Option<u64> {
+            match self.tree { TreeView::Live(t) => Some(t.tx.structural_rev.0), TreeView::Delta { .. } => None }
+        }
+        #[cfg(any(all(target_os = "macos", feature = "macos"), all(target_os = "windows", feature = "windows"), all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "linux")))]
+        #[inline] pub(crate) fn table_cache_key(&self) -> Option<(u64, super::NodeId, bool)> {
             match self.tree { TreeView::Live(t) => Some((t.tx.structural_rev.0, t.focus_id, t.is_host_focused)), TreeView::Delta { .. } => None }
         }
     }
 }
-#[cfg(not(any(all(target_os = "macos", feature = "macos"), all(target_os = "windows", feature = "windows"), all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "linux"))))]
+#[cfg(not(target_has_atomic = "64"))]
 mod rev {
+    use super::NodeRef;
     #[derive(Default, Debug)] pub(super) struct StructuralRev;
     impl StructuralRev { pub(super) fn bump(&mut self) {} }
+    impl NodeRef<'_> {
+        #[inline] pub(crate) fn live_rev(&self) -> Option<u64> { None }
+        #[cfg(any(all(target_os = "macos", feature = "macos"), all(target_os = "windows", feature = "windows"), all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "linux")))]
+        #[inline] pub(crate) fn table_cache_key(&self) -> Option<(u64, super::NodeId, bool)> { None }
+    }
 }
 
 /// Persistent reusable transaction buffers stored on [`A11yTree`] so steady-state incremental

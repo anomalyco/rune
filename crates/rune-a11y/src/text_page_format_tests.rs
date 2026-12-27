@@ -424,3 +424,59 @@ fn format_identity_distinguishes_link_none_vs_empty_and_heading_level_around_cod
     }
     assert_eq!(spans, ["none", "empty", "url", "c1", "c2"]);
 }
+
+#[test]
+fn page_navigation_scales_linearly_and_invalidates_on_update() {
+    const LINES: usize = 2_000;
+    let mut tree = line_doc(LINES, Some(200.0), Some(20.0), None);
+    let doc = tree.node_by_id(NodeId(2)).unwrap();
+
+    super::page::reset_backward_steps();
+    let mut cur = doc.document_start();
+    let mut forward_pages = 0usize;
+    while !cur.is_document_end() {
+        assert!(cur.is_page_start());
+        let next = cur.forward_to_page_start();
+        assert_ne!(next, cur);
+        cur = next;
+        forward_pages += 1;
+    }
+    assert_eq!(forward_pages, LINES / 10);
+
+    let mut backward_pages = 0usize;
+    while !cur.is_document_start() {
+        let prev = cur.backward_to_page_start();
+        assert_ne!(prev, cur);
+        cur = prev;
+        assert!(cur.is_page_start());
+        backward_pages += 1;
+    }
+    assert_eq!(backward_pages, LINES / 10);
+
+    let steps = super::page::backward_steps();
+    assert!(
+        steps <= LINES * 2,
+        "expected linear backward line-index steps across {LINES} lines, got {steps}"
+    );
+
+    // Shrinking the document viewport height from 200 to 100 invalidates cached page size (10 -> 5).
+    let mut updated_doc = wrap(
+        Role::Document,
+        (0..LINES).map(|i| NodeId(10 + i as u64)).collect(),
+    );
+    updated_doc.set_bounds(Rect::new(0.0, 0.0, 100.0, 100.0));
+    tree.apply_update(
+        TreeUpdate {
+            nodes: vec![(NodeId(2), updated_doc)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Full,
+        },
+        &mut crate::tree::NoopChangeHandler,
+    );
+    let doc = tree.node_by_id(NodeId(2)).unwrap();
+    let first_page = doc.document_start().forward_to_page_start();
+    assert_eq!(first_page.inner.node.id(), NodeId(15));
+    assert!(first_page.is_page_start());
+}
