@@ -59,6 +59,7 @@ use crate::runtime::layout_read::LayoutRects;
 
 #[doc(hidden)] pub mod built;
 mod cached;
+mod pair_hasher;
 #[doc(hidden)] pub mod cold_age;
 #[doc(hidden)] pub mod deferred;
 pub mod provided;
