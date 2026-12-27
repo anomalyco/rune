@@ -327,6 +327,8 @@ pub struct VisualRareExtra {
     #[doc(hidden)] pub rotate_x: f32,
     /// `El::perspective` distance in logical points (`0.0` means default `1000.0` pt).
     #[doc(hidden)] pub perspective: f32,
+    /// `El::perspective_origin`: vanishing point in normalized element-size units; `None` follows `origin`.
+    #[doc(hidden)] pub perspective_origin: Option<[f32; 2]>,
     /// Tangent of `El::slant`'s horizontal box lean (`tan(radians)`), positive leaning the top
     /// edge right; `0.0` is upright.
     #[doc(hidden)] pub slant: f32,
@@ -621,6 +623,7 @@ impl Empty for VisualRareExtra {
         rotate_y: 0.0,
         rotate_x: 0.0,
         perspective: 0.0,
+        perspective_origin: None,
         slant: 0.0,
         affine: None,
         transform_3d: None,
@@ -1065,6 +1068,7 @@ mod pool_tests {
         reject("rotate_x", |c| c.rotate_x = 0.1);
         reject("rotate_y", |c| c.rotate_y = 0.1);
         reject("perspective", |c| c.perspective = 500.0);
+        reject("perspective_origin", |c| c.perspective_origin = Some([0.5, 0.5]));
         reject("slant", |c| c.slant = 0.1);
         reject("paint_contain", |c| c.paint_contain = Some(PaintContain::SelfOrigin));
         reject("blend_mode", |c| c.blend_mode = crate::blend_mode::BlendMode::Multiply);

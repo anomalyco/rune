@@ -22,7 +22,7 @@ impl types::TreeState {
                     });
                     r3 + m4
                 });
-                let persp = self.node(p).vis.rotate_y * 19.0 + self.node(p).vis.rotate_x * 23.0 + self.node(p).vis.perspective * 0.001 + t3d;
+                let persp = self.node(p).vis.rotate_y * 19.0 + self.node(p).vis.rotate_x * 23.0 + self.node(p).vis.perspective * 0.001 + self.node(p).vis.perspective_origin().map_or(0.0, |[x, y]| x * 43.0 + y * 47.0) + t3d;
                 (k * self.node(p).static_scale * self.node(p).vis.uniform_scale_xy(), a + self.node(p).vis.rotate + af + persp + (ox - 0.5) + (oy - 0.5))
             });
         [t[0] * k + turn, t[1] * k + turn, (t[2] - t[0]) * k, (t[3] - t[1]) * k]

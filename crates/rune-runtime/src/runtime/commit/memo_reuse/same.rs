@@ -222,6 +222,7 @@ fn same_visual_rare_extra(
         rotate_y,
         rotate_x,
         perspective,
+        perspective_origin,
         slant,
         affine,
         transform_3d,
@@ -296,7 +297,7 @@ fn same_visual_rare_extra(
         && a.paint_contain == *paint_contain && a.motion_snaps == *motion_snaps && a.reflow_motion == *reflow_motion && opt_box_eq(&a.reflow_turn, reflow_turn) && a.glide_wrap == *glide_wrap && a.hairline == *hairline && a.growth_card == *growth_card
         && a.paint_alpha == *paint_alpha
         && (opt_rc_eq(&a.shader, shader) || a.shader == *shader)
-        && a.blur == *blur && a.rotate == *rotate && a.rotate_y == *rotate_y && a.rotate_x == *rotate_x && a.perspective == *perspective && a.slant == *slant && opt_box_eq(&a.affine, affine) && opt_box_eq(&a.transform_3d, transform_3d) && opt_box_eq(&a.mask, mask) && opt_box_eq(&a.motion_blur, motion_blur) && a.mark == *mark && a.screen_units == *screen_units && a.screen_box == *screen_box && a.no_occlude == *no_occlude
+        && a.blur == *blur && a.rotate == *rotate && a.rotate_y == *rotate_y && a.rotate_x == *rotate_x && a.perspective == *perspective && a.perspective_origin == *perspective_origin && a.slant == *slant && opt_box_eq(&a.affine, affine) && opt_box_eq(&a.transform_3d, transform_3d) && opt_box_eq(&a.mask, mask) && opt_box_eq(&a.motion_blur, motion_blur) && a.mark == *mark && a.screen_units == *screen_units && a.screen_box == *screen_box && a.no_occlude == *no_occlude
 }
 
 #[doc(hidden)] pub fn same_visual(a: &Visual, b: &Visual) -> bool {

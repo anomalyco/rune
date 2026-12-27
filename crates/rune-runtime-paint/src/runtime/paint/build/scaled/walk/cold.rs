@@ -468,8 +468,9 @@ pub(super) fn resolve_and_open_isolated_turn_cold(
     };
     let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
     let turn_pivot = pose::turn_pivot(ctx.flight_dest, origin, ctx.rect_pt, ctx.centre_to, s);
+    let size_px = [((ctx.rect_pt[2] - ctx.rect_pt[0]) * s).max(0.0), ((ctx.rect_pt[3] - ctx.rect_pt[1]) * s).max(0.0)];
     let own_turn = resolve_own_turn(
-        ctx.rotate, own_rotate_x, own_rotate_y, &core.tree.node(ctx.i).vis, ctx.press_xy, turn_pivot, ctx.sc * s,
+        ctx.rotate, own_rotate_x, own_rotate_y, &core.tree.node(ctx.i).vis, ctx.press_xy, turn_pivot, size_px, ctx.sc * s,
     );
     let (node_turn, turn_index) = if ctx.parent_turn == 0 && own_turn.is_none() {
         (None, 0)

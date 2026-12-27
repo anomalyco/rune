@@ -145,6 +145,7 @@ impl Clone for VisualRareExtra {
             rotate_y: self.rotate_y,
             rotate_x: self.rotate_x,
             perspective: self.perspective,
+            perspective_origin: self.perspective_origin,
             slant: self.slant,
             affine: self.affine.clone(),
             transform_3d: self.transform_3d.clone(),
