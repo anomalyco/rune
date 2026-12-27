@@ -329,3 +329,28 @@ fn linux_focused_watcher_is_inactive_by_default() {
     super::notify_wayland_focused_selection(1, true);
     assert_eq!(super::linux_revision(), None);
 }
+
+#[test]
+fn memory_clipboard_on_changed_detail_reports_own_foreign_and_empty() {
+    use crate::clipboard::{ClipboardChange, ClipboardContent, ClipboardOffer, ClipboardOwner, ClipboardWrite, Request, memory};
+
+    let board = memory();
+    let seen: Arc<Mutex<Vec<ClipboardChange>>> = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let _sub = board.on_changed_detail(move |change| {
+        log.lock().unwrap().push(change.clone());
+    });
+
+    // Own write through the clipboard backend.
+    board.handle(Request::Write(ClipboardWrite::new(ClipboardContent::new("ours")), None));
+    // Foreign multi-format offer from another app.
+    let offer = ClipboardOffer::new().text("theirs").mime("image/png", vec![1, 2, 3]);
+    board.set_offer(offer);
+
+    let events = seen.lock().unwrap().clone();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].owner, ClipboardOwner::Own);
+    assert!(!events[0].formats.is_empty());
+    assert_eq!(events[1].owner, ClipboardOwner::Foreign);
+    assert!(events[1].formats.iter().any(|f| f == "image/png"));
+}

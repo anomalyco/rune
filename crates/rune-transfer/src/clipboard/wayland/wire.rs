@@ -231,6 +231,7 @@ impl WlState {
     }
 
     fn sync_ownership(&self) {
+        crate::clipboard::watch::set_own_wayland_data_control(self.owned.is_some());
         self.ownership.set_active(
             self.owned.is_some() || self.owned_primary.is_some() || !self.writers.is_empty(),
         );

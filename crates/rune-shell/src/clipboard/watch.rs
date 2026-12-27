@@ -1,7 +1,7 @@
 //! Host event-loop integration for [`on_changed`], [`App::on_clipboard_change`](crate::App::on_clipboard_change),
 //! and [`WindowSpec::on_clipboard_change`](crate::WindowSpec::on_clipboard_change).
 
-pub use rune_transfer::clipboard::ClipboardSubscription;
+pub use rune_transfer::clipboard::{ClipboardChange, ClipboardOwner, ClipboardSubscription};
 #[cfg(target_os = "android")]
 #[doc(hidden)] pub use rune_transfer::clipboard::watch::notify_external_revision;
 #[cfg(all(
@@ -60,4 +60,16 @@ pub fn on_changed(callback: impl Fn() + Send + Sync + 'static) -> ClipboardSubsc
     super::register_clipboard();
     super::ensure_host_hooks();
     rune_transfer::clipboard::on_changed(callback)
+}
+
+/// Subscribes to metadata-only OS clipboard change notifications carrying ownership and formats.
+#[must_use = "dropping the subscription stops watching clipboard changes"]
+pub fn on_changed_detail(
+    callback: impl Fn(&ClipboardChange) + Send + Sync + 'static,
+) -> ClipboardSubscription {
+    #[cfg(not(target_arch = "wasm32"))]
+    register_clipboard_watch();
+    super::register_clipboard();
+    super::ensure_host_hooks();
+    rune_transfer::clipboard::on_changed_detail(callback)
 }

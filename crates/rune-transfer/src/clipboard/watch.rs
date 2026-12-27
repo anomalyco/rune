@@ -22,7 +22,154 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod win32;
 
+/// Who owns the clipboard contents reported by [`ClipboardChange`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ClipboardOwner {
+    /// The clipboard is empty (no active offer).
+    #[default]
+    Empty,
+    /// The clipboard holds an offer written by this process.
+    Own,
+    /// The clipboard holds an offer written by another client or process.
+    Foreign,
+}
+
+/// Metadata-only description of a clipboard change delivered to [`on_changed_detail`] and
+/// [`MemoryClipboard::on_changed_detail`](super::MemoryClipboard::on_changed_detail).
+///
+/// Never reads clipboard payloads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ClipboardChange {
+    /// Whether the clipboard is empty, owned by this process, or owned by another client.
+    pub owner: ClipboardOwner,
+    /// Offered MIME / format names (empty when [`ClipboardOwner::Empty`] or when a platform or
+    /// peer does not expose them).
+    pub formats: Vec<String>,
+}
+
+impl ClipboardChange {
+    /// Constructs a [`ClipboardChange`] from an owner classification and format list.
+    pub fn new(owner: ClipboardOwner, formats: Vec<String>) -> Self {
+        Self { owner, formats }
+    }
+}
+
 pub(super) type Callback = Arc<dyn Fn() + Send + Sync>;
+pub(super) type DetailCallback = Arc<dyn Fn(&ClipboardChange) + Send + Sync>;
+
+static OWN_REVISION: Mutex<Option<u64>> = Mutex::new(None);
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+static OWN_WL_DATA_CONTROL: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+static OWN_X11_WINDOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+static OWN_FORMATS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+static PENDING_DETAIL: Mutex<Option<(u64, ClipboardChange)>> = Mutex::new(None);
+
+#[allow(dead_code)]
+pub(crate) fn note_own_revision(revision: Option<u64>) {
+    *lock(&OWN_REVISION) = revision;
+}
+
+#[allow(dead_code)]
+fn is_own_revision(revision: Option<u64>) -> bool {
+    revision.is_some() && *lock(&OWN_REVISION) == revision
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+pub(crate) fn set_own_wayland_data_control(owned: bool) {
+    OWN_WL_DATA_CONTROL.store(owned, Ordering::Release);
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+pub(super) fn is_own_wayland_data_control() -> bool {
+    OWN_WL_DATA_CONTROL.load(Ordering::Acquire)
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+pub(crate) fn set_own_x11_window(window: u32) {
+    OWN_X11_WINDOW.store(window, Ordering::Release);
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+pub(super) fn is_own_x11_window(owner: u32) -> bool {
+    owner != 0 && OWN_X11_WINDOW.load(Ordering::Acquire) == owner
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+pub(crate) fn note_own_formats(formats: Vec<String>) {
+    *lock(&OWN_FORMATS) = formats;
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+pub(super) fn own_formats() -> Vec<String> {
+    lock(&OWN_FORMATS).clone()
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+pub(super) fn stage_pending_detail(revision: u64, change: ClipboardChange) {
+    *lock(&PENDING_DETAIL) = Some((revision, change));
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+fn take_pending_detail(revision: Option<u64>) -> Option<ClipboardChange> {
+    let mut guard = lock(&PENDING_DETAIL);
+    if guard.as_ref().is_some_and(|(r, _)| Some(*r) == revision) {
+        return guard.take().map(|(_, c)| c);
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn resolve_detail(revision: Option<u64>) -> ClipboardChange {
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    {
+        if let Some(detail) = take_pending_detail(revision) {
+            return detail;
+        }
+        let formats = super::native::clipboard_available_formats();
+        let owner = if formats.is_empty() { ClipboardOwner::Empty } else { ClipboardOwner::Foreign };
+        return ClipboardChange::new(owner, formats);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let formats = super::windows::win32::available_formats();
+        let owner = if formats.is_empty() {
+            ClipboardOwner::Empty
+        } else if is_own_revision(revision) {
+            ClipboardOwner::Own
+        } else {
+            ClipboardOwner::Foreign
+        };
+        return ClipboardChange::new(owner, formats);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let formats = super::native::general_pasteboard()
+            .map(|pb| super::macos::available_formats(&pb))
+            .unwrap_or_default();
+        let owner = if formats.is_empty() {
+            ClipboardOwner::Empty
+        } else if is_own_revision(revision) {
+            ClipboardOwner::Own
+        } else {
+            ClipboardOwner::Foreign
+        };
+        return ClipboardChange::new(owner, formats);
+    }
+    #[allow(unreachable_code)]
+    {
+        let owner = if is_own_revision(revision) { ClipboardOwner::Own } else { ClipboardOwner::Foreign };
+        ClipboardChange::new(owner, Vec::new())
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
@@ -288,7 +435,15 @@ pub(crate) fn step_xfixes_selection(
 struct SlotTable {
     next_id: u64,
     entries: Vec<(u64, Callback)>,
+    detail_entries: Vec<(u64, DetailCallback)>,
     tracker: RevisionTracker,
+}
+
+impl SlotTable {
+    #[inline]
+    fn total(&self) -> usize {
+        self.entries.len() + self.detail_entries.len()
+    }
 }
 
 pub(crate) struct WatchHub<B> {
@@ -296,6 +451,7 @@ pub(crate) struct WatchHub<B> {
     backend: Mutex<Option<B>>,
     started: AtomicBool,
     subscriber_count: AtomicUsize,
+    detail_count: AtomicUsize,
 }
 
 impl<B> Default for WatchHub<B> {
@@ -310,11 +466,13 @@ impl<B> WatchHub<B> {
             slots: Mutex::new(SlotTable {
                 next_id: 1,
                 entries: Vec::new(),
+                detail_entries: Vec::new(),
                 tracker: RevisionTracker::default(),
             }),
             backend: Mutex::new(None),
             started: AtomicBool::new(false),
             subscriber_count: AtomicUsize::new(0),
+            detail_count: AtomicUsize::new(0),
         }
     }
 
@@ -338,12 +496,47 @@ impl<B> WatchHub<B> {
             let id = slots.next_id;
             slots.next_id = slots.next_id.wrapping_add(1);
             slots.entries.push((id, callback));
-            self.subscriber_count.store(slots.entries.len(), Ordering::Release);
-            (id, slots.entries.len() == 1)
+            let total = slots.total();
+            self.subscriber_count.store(total, Ordering::Release);
+            (id, total == 1)
         };
+        self.ensure_started(first, start);
+        let hub = Arc::clone(self);
+        ClipboardSubscription::new(move || hub.unsubscribe(id))
+    }
+
+    /// Registers a detailed `callback`, sharing the same lazily started platform backend.
+    pub(crate) fn subscribe_detail(
+        self: &Arc<Self>,
+        callback: DetailCallback,
+        start: impl FnOnce(&Arc<Self>) -> Option<(B, Option<u64>)>,
+    ) -> ClipboardSubscription
+    where
+        B: Send + 'static,
+    {
+        let (id, first) = {
+            let mut slots = lock(&self.slots);
+            let id = slots.next_id;
+            slots.next_id = slots.next_id.wrapping_add(1);
+            slots.detail_entries.push((id, callback));
+            let total = slots.total();
+            self.detail_count.store(slots.detail_entries.len(), Ordering::Release);
+            self.subscriber_count.store(total, Ordering::Release);
+            (id, total == 1)
+        };
+        self.ensure_started(first, start);
+        let hub = Arc::clone(self);
+        ClipboardSubscription::new(move || hub.unsubscribe(id))
+    }
+
+    fn ensure_started(
+        self: &Arc<Self>,
+        first: bool,
+        start: impl FnOnce(&Arc<Self>) -> Option<(B, Option<u64>)>,
+    ) {
         if first || !self.started.load(Ordering::Acquire) {
             let mut backend = lock(&self.backend);
-            let still_needed = !lock(&self.slots).entries.is_empty();
+            let still_needed = lock(&self.slots).total() > 0;
             if still_needed && backend.is_none() {
                 if let Some((handle, initial_rev)) = start(self) {
                     lock(&self.slots).tracker.seed(initial_rev);
@@ -352,22 +545,23 @@ impl<B> WatchHub<B> {
                 self.started.store(true, Ordering::Release);
             }
         }
-        let hub = Arc::clone(self);
-        ClipboardSubscription::new(move || hub.unsubscribe(id))
     }
 
     fn unsubscribe(&self, id: u64) {
         let empty = {
             let mut slots = lock(&self.slots);
             slots.entries.retain(|(entry_id, _)| *entry_id != id);
-            self.subscriber_count.store(slots.entries.len(), Ordering::Release);
-            slots.entries.is_empty()
+            slots.detail_entries.retain(|(entry_id, _)| *entry_id != id);
+            let total = slots.total();
+            self.detail_count.store(slots.detail_entries.len(), Ordering::Release);
+            self.subscriber_count.store(total, Ordering::Release);
+            total == 0
         };
         if empty {
             let stopped = {
                 let mut backend = lock(&self.backend);
                 let mut slots = lock(&self.slots);
-                if slots.entries.is_empty() {
+                if slots.total() == 0 {
                     slots.tracker.reset();
                     self.started.store(false, Ordering::Release);
                     backend.take()
@@ -385,14 +579,21 @@ impl<B> WatchHub<B> {
         if self.subscriber_count() == 0 {
             return;
         }
-        let callbacks: Vec<Callback> = {
+        let (callbacks, details) = {
             let mut slots = lock(&self.slots);
-            if slots.entries.is_empty() || !slots.tracker.observe_push(revision) {
+            if slots.total() == 0 || !slots.tracker.observe_push(revision) {
                 return;
             }
-            slots.entries.iter().map(|(_, cb)| Arc::clone(cb)).collect()
+            (
+                slots.entries.iter().map(|(_, cb)| Arc::clone(cb)).collect::<Vec<_>>(),
+                slots.detail_entries.iter().map(|(_, cb)| Arc::clone(cb)).collect::<Vec<_>>(),
+            )
         };
         fan_out(&callbacks);
+        if !details.is_empty() {
+            let change = resolve_detail(revision);
+            fan_out_detail(&details, &change);
+        }
     }
 
     /// Delivers a polled revision sample, seeding on first sample and suppressing duplicates.
@@ -401,20 +602,35 @@ impl<B> WatchHub<B> {
         if self.subscriber_count() == 0 {
             return;
         }
-        let callbacks: Vec<Callback> = {
+        let (callbacks, details) = {
             let mut slots = lock(&self.slots);
-            if slots.entries.is_empty() || !slots.tracker.observe_poll(revision) {
+            if slots.total() == 0 || !slots.tracker.observe_poll(revision) {
                 return;
             }
-            slots.entries.iter().map(|(_, cb)| Arc::clone(cb)).collect()
+            (
+                slots.entries.iter().map(|(_, cb)| Arc::clone(cb)).collect::<Vec<_>>(),
+                slots.detail_entries.iter().map(|(_, cb)| Arc::clone(cb)).collect::<Vec<_>>(),
+            )
         };
         fan_out(&callbacks);
+        if !details.is_empty() {
+            let change = resolve_detail(revision);
+            fan_out_detail(&details, &change);
+        }
     }
 }
 
 pub(super) fn fan_out(callbacks: &[Callback]) {
     for cb in callbacks {
         if catch_unwind(AssertUnwindSafe(|| cb())).is_err() {
+            eprintln!("rune: clipboard change callback panicked");
+        }
+    }
+}
+
+pub(super) fn fan_out_detail(callbacks: &[DetailCallback], change: &ClipboardChange) {
+    for cb in callbacks {
+        if catch_unwind(AssertUnwindSafe(|| cb(change))).is_err() {
             eprintln!("rune: clipboard change callback panicked");
         }
     }
@@ -514,6 +730,23 @@ pub fn on_changed(callback: impl Fn() + Send + Sync + 'static) -> ClipboardSubsc
     system_hub().subscribe(Arc::new(callback), start_platform)
 }
 
+/// Like [`on_changed`], but delivers a metadata-only [`ClipboardChange`] reporting whether the
+/// clipboard is empty, owned by this process, or owned by another client, together with its
+/// offered format names (never reading payloads).
+#[must_use = "dropping the subscription stops watching clipboard changes"]
+pub fn on_changed_detail(
+    callback: impl Fn(&ClipboardChange) + Send + Sync + 'static,
+) -> ClipboardSubscription {
+    system_hub().subscribe_detail(Arc::new(callback), start_platform)
+}
+
+/// Whether at least one [`on_changed_detail`] subscriber is currently live.
+#[inline]
+#[doc(hidden)]
+pub fn has_detail_subscribers() -> bool {
+    SYSTEM_HUB.get().is_some_and(|h| h.detail_count.load(Ordering::Acquire) > 0)
+}
+
 /// Called from Android's `native_on_revision_changed` JNI callback. Zero-cost single atomic load
 /// when no subscriber is registered.
 #[cfg(target_os = "android")]
@@ -537,7 +770,20 @@ pub fn is_wayland_focused_active() -> bool {
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 #[doc(hidden)]
 pub fn notify_wayland_focused_selection(seat_id: u32, has_offer: bool) {
-    linux::notify_focused_selection(seat_id, has_offer);
+    linux::notify_focused_selection_detail(seat_id, has_offer, false, Vec::new());
+}
+
+/// Like [`notify_wayland_focused_selection`], also supplying ownership and offered MIME types for
+/// [`on_changed_detail`] subscribers.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[doc(hidden)]
+pub fn notify_wayland_focused_selection_detail(
+    seat_id: u32,
+    has_offer: bool,
+    is_own: bool,
+    formats: Vec<String>,
+) {
+    linux::notify_focused_selection_detail(seat_id, has_offer, is_own, formats);
 }
 
 #[cfg(test)]

@@ -29,7 +29,7 @@ use rune_core::zeroize::Zeroizing;
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub use rune_transfer::clipboard::decode_utf16_nul;
 pub use rune_transfer::clipboard::{
-    ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardReadCancel, ClipboardReadError, ClipboardReadOptions, ClipboardSubscription, ClipboardWrite,
+    ClipboardChange, ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardOwner, ClipboardReadCancel, ClipboardReadError, ClipboardReadOptions, ClipboardSubscription, ClipboardWrite,
     CopyError, CopyImageError, MAX_FORMAT_BYTES, MAX_IMAGE_BYTES, MAX_WEB_FILES, MemoryClipboard,
     SecretCopy, SecretState, WebFile, is_valid_mime, sanitize_html,
 };
@@ -48,7 +48,7 @@ pub use rune_transfer::clipboard::{
 #[allow(unused_imports)]
 #[doc(hidden)] pub use rune_transfer::clipboard::{mime, uri_list};
 pub use requests::{ClipboardReadKind, ClipboardReadRequest};
-pub use watch::on_changed;
+pub use watch::{on_changed, on_changed_detail};
 
 #[cfg(target_arch = "wasm32")]
 pub use web::{
