@@ -930,3 +930,20 @@ fn verify_damage_skip_ranges_strict_panics_on_interior_span_mismatch() {
     proof.span_count = 1;
     let _ = verify_damage_skip_ranges(Some(proof), Some((&held, Some(7))), Some(&stamp), &live, true);
 }
+
+#[test]
+fn check_release_boundary_guard_and_range_guard_fail_closed_when_out_of_bounds() {
+    use super::{check_release_boundary_guard, check_release_range_guard, check_release_suffix_guard};
+
+    let inst = rect_inst(0.0, 0.0, 0.25);
+
+    assert_eq!(check_release_boundary_guard(&[], &[], 0), (true, 0));
+    assert_eq!(check_release_boundary_guard(&[], &[], 1), (false, 0));
+    assert_eq!(check_release_boundary_guard(&[inst], &[], 1), (false, 0));
+    assert_eq!(check_release_boundary_guard(&[], &[inst], 1), (false, 0));
+    assert_eq!(check_release_boundary_guard(&[inst], &[inst], 2), (false, 0));
+    assert_eq!(check_release_boundary_guard(&[inst], &[inst], 1), (true, 1));
+    assert_eq!(check_release_range_guard(&[inst], &[inst], usize::MAX, 1), (false, 0));
+    assert_eq!(check_release_suffix_guard(&[], &[], 1), (false, 0));
+    assert_eq!(check_release_span_guard(&[], &[], UploadCleanSpan::new(0, 1)), (false, 0));
+}

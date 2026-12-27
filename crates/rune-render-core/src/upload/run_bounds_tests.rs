@@ -457,3 +457,52 @@ fn sync_run_bounds_skips_trivial_runs_and_rebuilds_on_transition() {
     assert!(!uploads.run_bounds_trivial);
     assert!(!uploads.run_bounds_valid_for(barriers.len()));
 }
+
+#[test]
+fn build_run_bounds_from_falls_back_on_malformed_run_bounds() {
+    let instances = vec![
+        rect_opaque(0.0, 0.0, 20.0, 10.0),
+        rect_opaque(30.0, 0.0, 20.0, 10.0),
+        rect_opaque(60.0, 0.0, 20.0, 10.0),
+    ];
+    let kinds = kinds_of(&instances);
+    let mut expected_two = Vec::new();
+    build_run_bounds(&kinds[..2], &instances[..2], &mut expected_two);
+    let mut expected_three = Vec::new();
+    build_run_bounds(&kinds, &instances, &mut expected_three);
+
+    // Leading zero-length `RunBound { start: 0, end: 0 }` followed by `[0..2)`: previously
+    // underflowed `kinds[i - 1]` with `i == 0`.
+    let mut out = vec![
+        RunBound { start: 0, end: 0, bounds: [0.0; 4] },
+        RunBound { start: 0, end: 2, bounds: [0.0; 4] },
+    ];
+    build_run_bounds_from(&kinds[..2], &instances[..2], 1, 2, &mut out);
+    assert_run_bounds_eq(&out, &expected_two, "empty leading run bound");
+
+    // Empty interior `RunBound { start: 1, end: 1 }`, inverted `RunBound { start: 2, end: 1 }`,
+    // and overlapping runs `[0..2), [1..3)` all fall back cleanly to `build_run_bounds`.
+    for (label, mut malformed, fc) in [
+        (
+            "empty interior run bound",
+            vec![RunBound { start: 1, end: 1, bounds: [0.0; 4] }],
+            1,
+        ),
+        (
+            "inverted run bound",
+            vec![RunBound { start: 2, end: 1, bounds: [0.0; 4] }],
+            1,
+        ),
+        (
+            "overlapping run bounds",
+            vec![
+                RunBound { start: 0, end: 2, bounds: [0.0; 4] },
+                RunBound { start: 1, end: 3, bounds: [0.0; 4] },
+            ],
+            2,
+        ),
+    ] {
+        build_run_bounds_from(&kinds, &instances, fc, instances.len(), &mut malformed);
+        assert_run_bounds_eq(&malformed, &expected_three, label);
+    }
+}

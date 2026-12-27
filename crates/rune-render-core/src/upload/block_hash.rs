@@ -616,13 +616,28 @@ fn write_patched_slots_dyn(
         first_changed: None,
     };
     let scopes = layer_scopes.unwrap_or(&[]);
+    let shared = instances.len().min(held.len());
     let mut k = 0;
     while k < patched.len() {
         let start = patched[k] as usize;
-        let mut end = start + 1;
-        while k + 1 < patched.len() && patched[k + 1] as usize == end { k += 1; end += 1; }
+        let Some(mut end) = start.checked_add(1) else {
+            k += 1;
+            continue;
+        };
+        let mut overflow = false;
+        while k + 1 < patched.len() && patched[k + 1] as usize == end {
+            k += 1;
+            if let Some(next_end) = end.checked_add(1) {
+                end = next_end;
+            } else {
+                overflow = true;
+                break;
+            }
+        }
         k += 1;
-        if end > instances.len() || same(&instances[start..end], &held[start..end]) { continue; }
+        if overflow || end > shared || same(&instances[start..end], &held[start..end]) {
+            continue;
+        }
         outcome.first_changed = Some(outcome.first_changed.map_or(start, |prev| prev.min(start)));
         let scan = classify_patched_span_tracked(held, instances, start, end, scopes, &mut outcome, tracked.as_deref_mut());
         held[start..end].copy_from_slice(&instances[start..end]);
