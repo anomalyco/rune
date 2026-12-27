@@ -745,3 +745,114 @@ fn deep_jsx_member_chains_and_sibling_nesting_return_syntax_error_without_overfl
         src_err.message
     );
 }
+
+#[test]
+fn pick_fresh_ident_handles_gaps_overflows_overlaps_and_large_collision_runs() {
+    assert_eq!(
+        pick_fresh_ident("const x = 1;", "__rune_freeze"),
+        "__rune_freeze"
+    );
+    assert_eq!(
+        pick_fresh_ident("const __rune_freeze = 1;", "__rune_freeze"),
+        "__rune_freeze0_"
+    );
+    assert_eq!(
+        pick_fresh_ident(
+            "// __rune_freeze __rune_freeze0_ __rune_freeze2_",
+            "__rune_freeze"
+        ),
+        "__rune_freeze1_"
+    );
+    assert_eq!(
+        pick_fresh_ident(
+            "// __rune_freeze __rune_freeze00_ __rune_freeze0x __rune_freeze0",
+            "__rune_freeze"
+        ),
+        "__rune_freeze0_"
+    );
+    assert_eq!(
+        pick_fresh_ident(
+            "// __rune_freeze __rune_freeze99999999999999999999999999999_ __rune_freeze18446744073709551615_",
+            "__rune_freeze"
+        ),
+        "__rune_freeze0_"
+    );
+    assert_eq!(
+        pick_fresh_ident("// __rune_t __rune_t0_0", "__rune_t"),
+        "__rune_t1_"
+    );
+    assert_eq!(pick_fresh_ident("aaa0_", "aa"), "aa1_");
+    assert_eq!(
+        pick_fresh_ident(
+            "const __rune_\\u0066reeze0_ = 1; const __rune_\\u{66}reeze1_ = 2;",
+            "__rune_freeze"
+        ),
+        "__rune_freeze2_"
+    );
+
+    const N: usize = 20_000;
+    let mut src = String::with_capacity(N * 38 + 64);
+    src.push_str("// __rune_freeze __rune_t");
+    for i in 0..N {
+        write!(src, " __rune_freeze{i}_ __rune_t{i}_").ok();
+    }
+    src.push_str("\nconst el = <box a=\"1\" />;\n");
+
+    let start = rune::time::now();
+    let (out, freeze) = transform_module("fresh_large.jsx", &src).expect("transform_module");
+    let elapsed = start.elapsed();
+
+    assert_eq!(freeze.as_deref(), Some("__rune_freeze20000_"));
+    assert!(
+        out.contains("const __rune_t20000_0 = __rune_freeze20000_({ a: \"1\" });"),
+        "unexpected hoisted preamble"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "pick_fresh_ident took {elapsed:?} for {N} collision tokens (expected linear time)"
+    );
+}
+
+#[test]
+fn split_static_attrs_deduplicates_multi_duplicates_and_scales_to_large_attr_lists() {
+    let multi = "const el = [<box z={1} dup={10} a={2} dup={20} m={3} dup={30} />, <box px={1} w={2} px={3} pl={4} />];";
+    let multi_js = transform("multi_dup.tsx", multi).expect("multi dup attrs");
+    assert!(
+        multi_js.contains("__rune_freeze({ a: 2, m: 3, z: 1 })"),
+        "{multi_js}"
+    );
+    assert!(
+        multi_js.contains("__rune_jsx_s(\"box\", __rune_t0, { dup: 10, dup: 20, dup: 30 })"),
+        "{multi_js}"
+    );
+    assert!(multi_js.contains("__rune_freeze({ w: 2 })"), "{multi_js}");
+    assert!(
+        multi_js.contains("__rune_jsx_s(\"box\", __rune_t1, { px: 1, px: 3, pl: 4 })"),
+        "{multi_js}"
+    );
+
+    const N: usize = 20_000;
+    let mut src = String::with_capacity(N * 8 + 64);
+    src.push_str("const el = <box dup={1}");
+    for i in 0..N {
+        write!(src, " a{i}").ok();
+    }
+    src.push_str(" dup={2} />;\n");
+
+    let start = rune::time::now();
+    let out = transform("many_attrs.jsx", &src).expect("transform many attrs");
+    let elapsed = start.elapsed();
+
+    assert!(
+        out.contains("__rune_jsx_s(\"box\", __rune_t0, { dup: 1, dup: 2 })"),
+        "duplicate attrs at opposite ends must stay dynamic"
+    );
+    assert!(
+        out.contains("a0: true, a1: true, a10: true") && out.contains("a19999: true"),
+        "unique static attrs must hoist in deterministic sorted order"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "split_static_attrs took {elapsed:?} for {N} attrs (expected O(A log A))"
+    );
+}
