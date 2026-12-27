@@ -16,7 +16,7 @@ mod fallback;
 mod fixed_wrap;
 mod fixed_wrap_bounds;
 mod latin1;
-mod row_bound;
+mod row_bound; mod span_cells;
 mod split;
 pub(super) use split::split_waiting_run_in_layout;
 mod wrap_cache;
@@ -316,7 +316,7 @@ impl TextSystem {
             let empty_line_height = empty
                 .get(0)
                 .map_or_else(|| style.line_px() * scale, |ln| ln.metrics().line_height);
-            let box_bounds = [m.block_min_coord, m.block_max_coord];
+            let (box_bounds, extents) = ([m.block_min_coord, m.block_max_coord], [m.ascent, m.descent]);
             let caret_bounds = [m.block_min_coord.min(m.content_block_min_coord), m.block_max_coord.max(m.content_block_max_coord)];
             let mut runs = line.runs();
             let run = runs.next().filter(|_| runs.next().is_none())?;
@@ -406,7 +406,7 @@ impl TextSystem {
                     box_bounds, caret_bounds, kern, shape_plan, fast_break, fixed_pitch,
                     all_positive: narrowest > 0.0,
                     has_letter_spacing: l.shaped.span_metrics.first().is_some_and(|sm| sm.letter_spacing != 0.0),
-                    ltr_substitutions_keep_advances,
+                    ltr_substitutions_keep_advances, extents, span_cells: Default::default(),
                     empty,
                 })
             })

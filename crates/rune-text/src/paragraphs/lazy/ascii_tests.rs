@@ -178,7 +178,7 @@ fn exhaustive_pair_matrix_and_negative_zero_match_zero_ulp() {
             fast_break: AsciiFastBreak::Ineligible,
             fixed_pitch: false,
             all_positive: false,
-            has_letter_spacing: base_ascii.has_letter_spacing, ltr_substitutions_keep_advances: false,
+            has_letter_spacing: base_ascii.has_letter_spacing, ltr_substitutions_keep_advances: false, extents: base_ascii.extents, span_cells: Default::default(),
             empty: Rc::clone(&base_ascii.empty),
         };
         let cache = warm_pair_cache(PAIR_TABLE_MIN_BYTES);
@@ -697,7 +697,7 @@ fn deferred_contextual_ascii_wrap_resize_hit_and_distinct_control() {
             fast_break: AsciiFastBreak::Ineligible,
             fixed_pitch: false,
             all_positive: true,
-            has_letter_spacing: false, ltr_substitutions_keep_advances: false,
+            has_letter_spacing: false, ltr_substitutions_keep_advances: false, extents: base_rc.extents, span_cells: Default::default(),
             empty: Rc::clone(&base_rc.empty),
         };
         assert!(synth.one_line("a->b", Some(1_000.0), 500.0, true).is_none(), "unbounded !can_shape must fail closed even under floor shortcut");
@@ -855,7 +855,7 @@ fn deferred_distinct_selection_is_bounded_and_cached_and_missing_table_rejects()
         fast_break: AsciiFastBreak::Ineligible,
         fixed_pitch: false,
         all_positive: true,
-        has_letter_spacing: false, ltr_substitutions_keep_advances: false,
+        has_letter_spacing: false, ltr_substitutions_keep_advances: false, extents: base.extents, span_cells: Default::default(),
         empty: Rc::clone(&base.empty),
     };
     assert!(no_table.one_line("hello", Some(1_000.0), 0.0, false).is_none());

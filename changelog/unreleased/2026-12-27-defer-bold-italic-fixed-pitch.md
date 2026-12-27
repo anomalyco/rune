@@ -1,0 +1,1 @@
+- **Defer bold and italic lines in fixed-pitch fonts:** `El::by_line` and lazy paragraph eviction now let LTR single-line printable-ASCII lines with disjoint weight/slant-only spans wait when the span's face matches the base `AsciiLine`'s exact cell advances, line metrics, and unrounded ascent/descent (cached for up to 16 styles per `AsciiLine`) (#12340).
