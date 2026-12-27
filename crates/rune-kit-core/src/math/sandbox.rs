@@ -214,11 +214,16 @@ impl Sandbox {
             return None;
         }
         let dl = wire::decode(&bytes)?;
-        if started.elapsed() > WALL_DEADLINE {
+        let before_fonts = rune::time::now();
+        if before_fonts.saturating_duration_since(started) > WALL_DEADLINE {
             return None;
         }
+        // Exclude one-time cold OS fallback-font discovery (fontconfig / CoreText / DirectWrite)
+        // from the per-formula deadline so the first CJK equation is not negatively cached.
+        raster::warm_fallback_fonts(&dl);
+        let font_wait = before_fonts.elapsed();
         let rast = rasterize(&dl)?;
-        if started.elapsed() > WALL_DEADLINE {
+        if started.elapsed().saturating_sub(font_wait) > WALL_DEADLINE {
             return None;
         }
         Some(rast)

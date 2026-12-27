@@ -557,6 +557,17 @@ pub fn installed_family_files(name: &str) -> Vec<std::path::PathBuf> {
     platform::family_files(&[name])
 }
 
+/// The files of the fonts the platform falls back to for `chars` in `locale` (a BCP 47 tag),
+/// using CoreText on Apple platforms, DirectWrite on Windows, fontconfig on Linux/BSD, and
+/// `font_fallback.xml` / `fonts.xml` on Android. Returns an empty `Vec` when system fonts are
+/// disabled (`RUNE_SYSTEM_FONTS=off` or [`set_system_fonts`]`(false)`) or on `wasm32`.
+pub fn fallback_family_files(chars: &[char], locale: Option<&str>) -> Vec<std::path::PathBuf> {
+    if !system_fonts_enabled() || chars.is_empty() {
+        return Vec::new();
+    }
+    platform::fallback_family_files(chars, locale)
+}
+
 pub use loaded_files::LoadedFiles;
 
 pub fn register_blob(
