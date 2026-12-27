@@ -128,6 +128,8 @@ mod widget_tests;
 #[cfg(target_os = "android")]
 pub(crate) use bridge::open_url;
 #[cfg(target_os = "android")]
+pub use bridge::{application_context, java_vm};
+#[cfg(target_os = "android")]
 pub use dirs::{cache_dir, files_dir, set_app_dirs, set_cache_dir, set_files_dir};
 #[cfg(target_os = "android")]
 pub use widget::{notify_widget_view_data_changed, request_widget_update};
