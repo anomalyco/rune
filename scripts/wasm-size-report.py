@@ -109,7 +109,7 @@ def strip_name_section(buf: bytes) -> bytes:
 
 def parse_wasm(buf: bytes) -> dict:
     validate_header(buf)
-    sections, bodies, func_names = [], [], {}
+    sections, bodies, func_names, data_ranges = [], [], {}, []
     imported_funcs = data_bytes = code_bytes = 0
     has_name = False
     pos, n = 8, len(buf)
@@ -190,13 +190,14 @@ def parse_wasm(buf: bytes) -> dict:
                 bodies.append((i, q - es))
         elif sid == 11:
             data_bytes += pe - start
+            data_ranges.append((ps, pe))
         sec_name = f"custom:{cname}" if cname is not None else SECTION_NAMES.get(sid, f"section_{sid}")
         sections.append((sid, sec_name, pe - start))
         pos = pe
     return {
         "sections": sections, "imported": imported_funcs, "bodies": bodies,
-        "func_names": func_names, "data_bytes": data_bytes, "code_bytes": code_bytes,
-        "has_name": has_name,
+        "func_names": func_names, "data_bytes": data_bytes, "data_ranges": data_ranges,
+        "code_bytes": code_bytes, "has_name": has_name,
     }
 
 
@@ -511,6 +512,146 @@ def crate_of(sym: str) -> str:
     return "<extern>"
 
 
+_PANIC_SYMBOL_PREFIXES = (
+    "core::panicking::",
+    "core::panic::",
+    "std::panicking::",
+    "std::panic::",
+    "std::sys::backtrace::",
+    "std::backtrace::",
+    "panic_abort::",
+    "panic_unwind::",
+    "core::option::expect_failed",
+    "core::result::unwrap_failed",
+    "core::slice::index::slice_index_",
+    "core::slice::index::slice_start_index_",
+    "core::slice::index::slice_end_index_",
+    "core::cell::panic_already_",
+    "alloc::raw_vec::handle_error",
+    "alloc::alloc::handle_alloc_error",
+    "rust_begin_unwind",
+    "rust_panic",
+    "__rust_start_panic",
+    "__rust_panic_cleanup",
+)
+_PANIC_SYMBOL_SUBSTRINGS = (
+    "::panic_hook::",
+    "::panic_fmt",
+    "::panic_display",
+    "::panic_bounds_check",
+    "::panic_const::",
+)
+_DEBUG_FMT_SUBSTRINGS = (
+    " as core::fmt::Debug>::",
+    " as std::fmt::Debug>::",
+    "core::fmt::builders::Debug",
+    "core::fmt::Formatter::debug_",
+)
+_FMT_SYMBOL_PREFIXES = ("core::fmt::", "alloc::fmt::", "std::fmt::")
+_FMT_SYMBOL_SUBSTRINGS = (
+    " as core::fmt::",
+    " as std::fmt::",
+    " as alloc::fmt::",
+    "<core::fmt::",
+    "<alloc::fmt::",
+    "<std::fmt::",
+)
+_SOURCE_PATH_ROOT_PREFIXES = (
+    "/rustc/", "/cargo/", "/rune/", "/home/",
+    "crates/", "examples/", "tools/", "library/",
+)
+
+
+def classify_panic_fmt_symbol(name: str) -> str | None:
+    if not name or name == "<unnamed>":
+        return None
+    if name.startswith(_PANIC_SYMBOL_PREFIXES):
+        return "panic"
+    if any(s in name for s in _PANIC_SYMBOL_SUBSTRINGS):
+        return "panic"
+    if any(s in name for s in _DEBUG_FMT_SUBSTRINGS):
+        return "debug_fmt"
+    if name.startswith(_FMT_SYMBOL_PREFIXES):
+        return "fmt"
+    if any(s in name for s in _FMT_SYMBOL_SUBSTRINGS):
+        return "fmt"
+    return None
+
+
+def _is_path_byte(b: int) -> bool:
+    return (
+        (65 <= b <= 90)
+        or (97 <= b <= 122)
+        or (48 <= b <= 57)
+        or b in (95, 45, 46, 47, 92, 43)
+    )
+
+
+def _is_file_stem_byte(b: int) -> bool:
+    return (65 <= b <= 90) or (97 <= b <= 122) or (48 <= b <= 57) or b in (95, 45)
+
+
+def _is_rune_source_path(norm: str) -> bool:
+    return (
+        norm.startswith("crates/rune")
+        or "/crates/rune" in norm
+        or norm.startswith(("/rune/", "rune/", "rune-"))
+    )
+
+
+def scan_source_paths(data_payloads: list[bytes], data_bytes: int = 0) -> dict:
+    count = total_bytes = rune_count = rune_bytes = 0
+    unique: set[str] = set()
+    for chunk in data_payloads:
+        prev_end = 0
+        pos = 0
+        while True:
+            i = chunk.find(b".rs", pos)
+            if i < 0:
+                break
+            if i <= prev_end or not _is_file_stem_byte(chunk[i - 1]):
+                pos = i + 1
+                continue
+            start = i
+            has_sep = False
+            while start > prev_end and (i - start) < 256 and _is_path_byte(chunk[start - 1]):
+                start -= 1
+                if chunk[start] in (47, 92):
+                    has_sep = True
+            if not has_sep:
+                pos = i + 1
+                continue
+            end = i + 3
+            cand = chunk[start:end].decode("ascii", "replace")
+            norm = cand.replace("\\", "/") if "\\" in cand else cand
+            if not norm.startswith(("/", "./", "../")) and not norm.startswith(_SOURCE_PATH_ROOT_PREFIXES):
+                first_slash = norm.find("/")
+                trim_at = -1
+                for prefix in _SOURCE_PATH_ROOT_PREFIXES:
+                    idx = norm.find(prefix)
+                    if 0 < idx <= first_slash and (trim_at < 0 or idx < trim_at):
+                        trim_at = idx
+                if trim_at > 0:
+                    cand = cand[trim_at:]
+                    norm = norm[trim_at:]
+            count += 1
+            total_bytes += len(cand)
+            unique.add(cand)
+            if _is_rune_source_path(norm):
+                rune_count += 1
+                rune_bytes += len(cand)
+            prev_end = end
+            pos = end
+    return {
+        "count": count,
+        "unique_count": len(unique),
+        "bytes": total_bytes,
+        "rune_count": rune_count,
+        "rune_bytes": rune_bytes,
+        "share": total_bytes / data_bytes if data_bytes else 0,
+    }
+
+
 def brotli_size(data: bytes) -> int | None:
     try:
         import brotli  # type: ignore
@@ -805,17 +946,45 @@ def main(argv: list[str]) -> int:
 
         cmap: dict[str, list[int]] = {}
         funcs, fcode = [], 0
+        panic_b = panic_f = fmt_b = fmt_f = dbg_b = dbg_f = 0
         for local_i, sz in named["bodies"]:
             idx = named["imported"] + local_i
             raw = named["func_names"].get(idx)
             nm = demangle(raw) if raw else f"<unnamed#{idx}>"
             cr = crate_of(raw) if raw else "<unnamed>"
             fcode += sz
+            if raw is not None:
+                bucket = classify_panic_fmt_symbol(nm)
+                if bucket == "panic":
+                    panic_b += sz
+                    panic_f += 1
+                elif bucket == "debug_fmt":
+                    dbg_b += sz
+                    dbg_f += 1
+                    fmt_b += sz
+                    fmt_f += 1
+                elif bucket == "fmt":
+                    fmt_b += sz
+                    fmt_f += 1
             funcs.append((idx, nm, cr, sz))
             c = cmap.setdefault(cr, [0, 0])
             c[0] += sz
             c[1] += 1
-        crates = sorted(((k, v[0], v[1]) for k, v in cmap.items()), key=lambda x: (-x[1], x[0]))
+        all_crates_rows = [
+            {"crate": k, "bytes": b, "share": b / fcode if fcode else 0, "functions": f}
+            for k, b, f in sorted(((k, v[0], v[1]) for k, v in cmap.items()), key=lambda x: (-x[1], x[0]))
+        ]
+        panic_fmt = {
+            "panic": {"bytes": panic_b, "functions": panic_f, "share": panic_b / fcode if fcode else 0},
+            "fmt": {"bytes": fmt_b, "functions": fmt_f, "share": fmt_b / fcode if fcode else 0},
+            "debug_fmt": {"bytes": dbg_b, "functions": dbg_f, "share": dbg_b / fcode if fcode else 0},
+            "total": {
+                "bytes": panic_b + fmt_b,
+                "functions": panic_f + fmt_f,
+                "share": (panic_b + fmt_b) / fcode if fcode else 0,
+            },
+        }
+        source_paths = scan_source_paths([sb[ps:pe] for ps, pe in shipped["data_ranges"]], shipped["data_bytes"])
         sorted_funcs = sorted(funcs, key=lambda x: (-x[3], x[0]))
         topf = sorted_funcs[:15]
         named_indices_match = (
@@ -839,11 +1008,7 @@ def main(argv: list[str]) -> int:
             shipped_funcs.append((idx, nm, cr, sz))
         shipped_sorted = sorted(shipped_funcs, key=lambda x: (-x[3], x[0]))
         max_fn = shipped_sorted[0][3] if shipped_sorted else 0
-        text_full_crates = [
-            {"crate": k, "bytes": b, "share": b / fcode if fcode else 0, "functions": f}
-            for k, b, f in crates
-            if k in TEXT_FULL_CRATES
-        ]
+        text_full_crates = [dict(row) for row in all_crates_rows if row["crate"] in TEXT_FULL_CRATES]
         text_full_bytes = sum(c["bytes"] for c in text_full_crates)
         text_full_funcs = sum(c["functions"] for c in text_full_crates)
         text_full = (
@@ -866,8 +1031,11 @@ def main(argv: list[str]) -> int:
             "max_function_bytes": max_fn,
             "imported_function_count": named["imported"],
             "has_name_section": named["has_name"],
+            "panic_fmt": panic_fmt,
+            "source_paths": source_paths,
             "sections": sections,
-            "crates": [{"crate": k, "bytes": b, "share": b / fcode if fcode else 0, "functions": f} for k, b, f in crates[:20]],
+            "crates": all_crates_rows[:20],
+            "all_crates": all_crates_rows,
             "text_full": text_full,
             "top_functions": [{"index": idx, "name": nm, "crate": cr, "bytes": b, "share": b / fcode if fcode else 0} for idx, nm, cr, b in topf],
         }
@@ -897,6 +1065,18 @@ def main(argv: list[str]) -> int:
         print(f"Total:  {raw_len:,} bytes raw | {gz_val:,} bytes gzip | {br_s}")
         print(f"Data:   {rep['data_bytes']:,} bytes ({(rep['data_bytes'] / raw_len * 100 if raw_len else 0):.1f}% of raw)")
         print(f"Code:   {rep['code_bytes']:,} bytes ({(rep['code_bytes'] / raw_len * 100 if raw_len else 0):.1f}% of raw, {rep['function_count']:,} functions)")
+        if rep.get("panic_fmt") and rep.get("has_name_section"):
+            pf = rep["panic_fmt"]
+            print(
+                f"Panic/fmt: {pf['total']['bytes']:,} bytes ({pf['total']['share'] * 100:.1f}% of fn code, shallow; "
+                f"panic {pf['panic']['bytes']:,} B, fmt {pf['fmt']['bytes']:,} B incl. Debug {pf['debug_fmt']['bytes']:,} B)"
+            )
+        if rep.get("source_paths"):
+            sp = rep["source_paths"]
+            print(
+                f"Paths:  {sp['bytes']:,} bytes in {sp['count']:,} .rs paths "
+                f"({sp['share'] * 100:.1f}% of data; {sp['rune_count']:,} Rune, {sp['rune_bytes']:,} B)"
+            )
         if "split" in rep:
             sp = rep["split"]
             build_tag = f" (build {sp['build_id']})" if sp.get("build_id") else ""

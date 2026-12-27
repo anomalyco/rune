@@ -903,3 +903,68 @@ test('CLI supports --transfer-size and --raw-size with --strip and --metric', as
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('emits uncapped all_crates, shallow panic_fmt buckets, and packed .rs source_paths', async () => {
+    const { classifyPanicFmtSymbol, scanSourcePaths } = await import('./wasm-size-report.mjs');
+    assert.equal(classifyPanicFmtSymbol('core::panicking::panic_fmt'), 'panic');
+    assert.equal(classifyPanicFmtSymbol('core::result::unwrap_failed'), 'panic');
+    assert.equal(classifyPanicFmtSymbol('rune::platform::web::panic_hook::install'), 'panic');
+    assert.equal(classifyPanicFmtSymbol('<rune_text::Layout as core::fmt::Debug>::fmt'), 'debug_fmt');
+    assert.equal(classifyPanicFmtSymbol('core::fmt::builders::DebugStruct::field'), 'debug_fmt');
+    assert.equal(classifyPanicFmtSymbol('core::fmt::write'), 'fmt');
+    assert.equal(classifyPanicFmtSymbol('<alloc::string::String as core::fmt::Write>::write_str'), 'fmt');
+    assert.equal(classifyPanicFmtSymbol('rune::runtime::paint::draw'), null);
+
+    const p1 = 'crates/rune/src/lib.rs';
+    const p2 = 'crates/rune-runtime/src/paint.rs';
+    const p3 = '/rustc/abc/library/core/src/panicking.rs';
+    const p4 = 'my_app/src/main.rs';
+    const packed = new TextEncoder().encode(`value${p1}${p2}\0${p3}\0${p4}\0bare.rs\0${p1}`);
+    const scanned = scanSourcePaths([packed], packed.length);
+    assert.equal(scanned.count, 5);
+    assert.equal(scanned.unique_count, 4);
+    assert.equal(scanned.bytes, p1.length * 2 + p2.length + p3.length + p4.length);
+    assert.equal(scanned.rune_count, 3);
+    assert.equal(scanned.rune_bytes, p1.length * 2 + p2.length);
+
+    // 25 distinct crates plus panic/fmt symbols.
+    const names = [
+        'core::panicking::panic_fmt',
+        'rune::platform::web::panic_hook::install',
+        '<rune_text::Layout as core::fmt::Debug>::fmt',
+        'core::fmt::write',
+    ];
+    const bodySizes = [50, 30, 40, 60];
+    for (let i = 0; i < 22; i++) {
+        names.push(`extra_${String(i).padStart(2, '0')}::run`);
+        bodySizes.push(10);
+    }
+    const codePayload = [...encodeU32(bodySizes.length)];
+    for (const sz of bodySizes) {
+        codePayload.push(...encodeU32(sz), ...new Array(sz).fill(0x01));
+    }
+    const wasm = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        ...encodeSection(10, codePayload),
+        ...encodeSection(11, [...packed]),
+        ...encodeNameSection(names.map((n, idx) => [idx, n])),
+    ]);
+    const report = analyzeWasm(wasm, wasm, { file: 'app_bg.wasm' });
+    assert.equal(report.crates.length, 20);
+    assert.equal(report.all_crates.length, 25);
+    assert.equal(report.total_crates, 25);
+    assert.equal(report.panic_fmt.panic.bytes, 51 + 31);
+    assert.equal(report.panic_fmt.panic.functions, 2);
+    assert.equal(report.panic_fmt.debug_fmt.bytes, 41);
+    assert.equal(report.panic_fmt.debug_fmt.functions, 1);
+    assert.equal(report.panic_fmt.fmt.bytes, 41 + 61);
+    assert.equal(report.panic_fmt.fmt.functions, 2);
+    assert.equal(report.panic_fmt.total.bytes, 51 + 31 + 41 + 61);
+    assert.equal(report.panic_fmt.total.functions, 4);
+    assert.equal(report.source_paths.count, 5);
+    assert.equal(report.source_paths.rune_count, 3);
+
+    const text = formatTextReport(report);
+    assert.match(text, /Panic\/fmt: 184 bytes/);
+    assert.match(text, /Paths:\s+\d+ bytes in 5 \.rs paths .*3 Rune/);
+});
