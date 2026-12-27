@@ -122,13 +122,16 @@ pub(crate) fn rebreak_incremental_from(
     {
         return None;
     }
+    let is_tail_edit = diff.diff_end_old_byte == old.shaped.text_len as usize
+        && diff.diff_end_new_byte == new_shaped.text_len as usize;
+    let has_isolates =
+        !old.shaped.isolate_events.is_empty() || !new_shaped.isolate_events.is_empty();
     if old.lines.is_empty()
         || old.items.len() != old.glyph_slices.len()
         || !old.large_line_item_lens.is_empty()
         || !old.shaped.inline_boxes.is_empty()
         || !new_shaped.inline_boxes.is_empty()
-        || !old.shaped.isolate_events.is_empty()
-        || !new_shaped.isolate_events.is_empty()
+        || (has_isolates && !is_tail_edit)
         || !old.shaped.para_base_levels.is_empty()
         || !new_shaped.para_base_levels.is_empty()
         || old.shaped.logical_item_count() != old.shaped.runs.len()

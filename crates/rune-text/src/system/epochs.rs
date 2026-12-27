@@ -33,6 +33,7 @@ impl TextSystem {
         self.ascii.clear();
         self.tabular.clear();
         self.incremental_edit.clear();
+        self.stream_append.clear();
         self.last_paragraphs = None;
     }
 
