@@ -297,6 +297,8 @@ impl State {
     #[inline] #[doc(hidden)] pub fn set_host_momentum(&mut self, yes: bool) { self.host_momentum = yes; }
     #[inline] fn host(&self) -> &host::HostOverscroll { &self.host }
     #[inline] fn host_mut(&mut self) -> &mut host::HostOverscroll { &mut self.host }
+    #[inline] pub(super) fn host_active_id(&self) -> Option<NodeId> { self.host.active_id() }
+    #[inline] pub(super) fn clear_host(&mut self) { self.host = host::HostOverscroll::IDLE; }
     #[inline]
     #[doc(hidden)] pub fn holds_viewport(&self, id: NodeId, horizontal: bool, touch: Option<scroll_touch::TouchScroll>) -> bool {
         let synth = match self.pan {
@@ -423,31 +425,39 @@ impl RuntimeCore {
         self.scroll.trackpad_momentum() && self.host_trackpad_momentum()
     }
 
-    #[doc(hidden)] pub fn trackpad_began(&mut self, now: f64) {
-        if self.host_trackpad_momentum() {
-            self.host_trackpad_began(self.input_clock(), self.scroll.wheel_momentum());
-            return;
-        }
+    pub(super) fn trackpad_began_synth(&mut self, now: f64) {
+        self.scroll.trackpad_mut().clear_host();
         let effects = step(self.scroll.trackpad_mut(), Event::Began { now });
         self.apply_trackpad_effects(effects);
     }
-
-    #[doc(hidden)] pub fn trackpad_ended(&mut self, now: f64) {
-        if self.scroll.host_trackpad_momentum() {
-            self.host_trackpad_ended(self.input_clock(), false, self.scroll.wheel_momentum());
-            return;
-        }
+    pub(super) fn trackpad_ended_synth(&mut self, now: f64) {
         let effects = step(self.scroll.trackpad_mut(), Event::Ended { now });
         self.apply_trackpad_effects(effects);
     }
-
-    #[doc(hidden)] pub fn trackpad_lost(&mut self) {
-        if self.scroll.host_trackpad_momentum() {
-            self.host_trackpad_lost();
-            return;
-        }
+    pub(super) fn trackpad_lost_synth(&mut self) {
         let effects = step(self.scroll.trackpad_mut(), Event::Lost);
         self.apply_trackpad_effects(effects);
+    }
+
+    #[doc(hidden)] pub fn trackpad_began(&mut self, now: f64) {
+        if self.host_trackpad_momentum() {
+            self.host_trackpad_began(self.input_clock(), self.scroll.wheel_momentum());
+        } else {
+            self.trackpad_began_synth(now);
+        }
+    }
+
+    #[doc(hidden)] pub fn trackpad_ended(&mut self, now: f64) {
+        if !self.scroll.trackpad_state().is_pan_idle() {
+            self.trackpad_ended_synth(now);
+        } else if self.scroll.host_trackpad_momentum() {
+            self.host_trackpad_ended(self.input_clock(), false, self.scroll.wheel_momentum());
+        }
+    }
+
+    #[doc(hidden)] pub fn trackpad_lost(&mut self) {
+        if !self.scroll.trackpad_state().is_pan_idle() { self.trackpad_lost_synth(); }
+        if self.scroll.host_trackpad_momentum() { self.host_trackpad_lost(); }
     }
 
     #[inline]
@@ -484,6 +494,7 @@ impl RuntimeCore {
                     && matches!(current, scroll_touch::TouchScroll::Coasting { .. })
                 {
                     let (id, horizontal) = (current.id(), current.horizontal());
+                    self.scroll.physics.clear_for(id, horizontal);
                     let in_bounds = if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                         if horizontal {
                             st.x.motion = XMotion::Rest;
@@ -544,6 +555,7 @@ impl RuntimeCore {
                 }
             }
             Some((id, horizontal)) => {
+                self.scroll.physics.clear_for(id, horizontal);
                 self.pointer.scroll_drag.cancel_for(id, horizontal);
                 let mut interrupted = false;
                 if let Some(current) = self.pointer.touch_scroll()
@@ -668,14 +680,16 @@ impl RuntimeCore {
 
     fn trackpad_catch(&mut self) {
         if let Some(scroll_touch::TouchScroll::Coasting { id, horizontal, .. }) = self.pointer.touch_scroll() {
+            self.scroll.physics.clear_for(id, horizontal);
+            let stretcher = self.stretcher_for(id, horizontal, scroll_touch::StretchCurve::Touch);
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                 let origin = if horizontal {
                     st.x.motion = XMotion::Rest;
-                    inv_rubber_band(st.x.offset, st.x.max)
+                    stretcher.inv_stretch(st.x.offset, st.x.max)
                 } else {
                     st.fold_slack();
                     st.halt();
-                    inv_rubber_band(st.offset, st.max)
+                    stretcher.inv_stretch(st.offset, st.max)
                 };
                 *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Held { id, origin, horizontal, curve: scroll_touch::StretchCurve::Touch });
             } else {
@@ -694,7 +708,7 @@ impl RuntimeCore {
                 }
             });
             if overscrolled
-                && self.scroll.trackpad_momentum()
+                && (self.scroll.trackpad_momentum() || self.scroll_physics_for(id).is_some())
                 && self.allows_rubber_band(id, horizontal)
                 && !self.reduced_motion
                 && !self.settled
@@ -729,17 +743,20 @@ impl RuntimeCore {
                 st.halt();
             }
         }
+        if let Some(prev) = self.pointer.touch_scroll() { self.scroll.physics.clear_for(prev.id(), prev.horizontal()); }
+        self.scroll.physics.clear_for(id, horizontal);
+        let stretcher = self.stretcher_for(id, horizontal, scroll_touch::StretchCurve::Touch);
         let Some(st) = self.scroll.scrolls.get_mut(&id) else {
             *self.pointer.touch_scroll_mut() = None;
             return;
         };
         let origin = if horizontal {
             st.x.motion = XMotion::Rest;
-            inv_rubber_band(st.x.offset, st.x.max)
+            stretcher.inv_stretch(st.x.offset, st.x.max)
         } else {
             st.fold_slack();
             st.mode = st.mode.to_rest();
-            inv_rubber_band(st.offset, st.max)
+            stretcher.inv_stretch(st.offset, st.max)
         };
         *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Dragging { id, origin, horizontal, curve: scroll_touch::StretchCurve::Touch });
     }

@@ -114,9 +114,7 @@ pub(in crate::window::host) fn configure_runtime_core_common(
     trackpad_momentum: Option<bool>,
 ) {
     core.set_resize_edges_config(resize_edges, borderless);
-    core.set_trackpad_momentum(
-        trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM),
-    );
+    core.apply_trackpad_momentum(trackpad_momentum, crate::runtime::NATIVE_TRACKPAD_MOMENTUM);
 }
 
 #[inline(never)]

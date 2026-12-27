@@ -685,6 +685,12 @@ mod offset_chain;
 mod overscroll;
 pub use overscroll::OverscrollBehavior;
 
+mod physics;
+pub use physics::{
+    HostMomentum, HostTrackpadScrollPhysics, ScrollMotion, ScrollPhysics, ScrollPhysicsBounds,
+    SharedScrollPhysics, TouchScrollPhysics, TrackpadScrollPhysics,
+};
+
 mod snap;
 pub use snap::*;
 

@@ -434,6 +434,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         stick_bottom_stop,
         maintain_visible,
         scroll_snap,
+        scroll_physics,
         on_path,
         data,
         expanded_memo: _,
@@ -538,6 +539,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.stick_bottom_stop == *stick_bottom_stop
         && a.maintain_visible == *maintain_visible
         && a.scroll_snap == *scroll_snap
+        && a.scroll_physics == *scroll_physics
         && opt_rc_eq(&a.on_path, on_path)
         && crate::el::data::same_el_data(&a.data, data)
 }

@@ -126,6 +126,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         stick_bottom_stop,
         maintain_visible,
         scroll_snap,
+        scroll_physics,
         on_path,
         data,
         expanded_memo: _,
@@ -250,6 +251,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
     cmp_opt_eq!(a.stick_bottom_stop, stick_bottom_stop, "stick_bottom_stop", is_secure);
     cmp_opt_eq!(a.maintain_visible, maintain_visible, "maintain_visible");
     cmp_opt_box!(a.scroll_snap, scroll_snap, "scroll_snap");
+    cmp_opt_presence!(a.scroll_physics, scroll_physics, "scroll_physics");
     cmp_opt_presence!(a.on_path, on_path, "on_path");
     if !crate::el::data::same_internal_el_data(&a.data, data) {
         return Some("data changed".to_owned());

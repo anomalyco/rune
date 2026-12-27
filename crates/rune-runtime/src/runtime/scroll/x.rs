@@ -400,20 +400,25 @@ impl RuntimeCore {
             && !self.wheel_queued(Some(gesture)))
         .then(|| self.scroll.wheel_lock.ended_state())
         .flatten();
-        let synth_trackpad = self.scroll.trackpad_momentum()
-            && !self.scroll.host_trackpad_momentum()
-            && phased
-            && ev.precise
-            && !ev.notch
-            && !ev.momentum;
+        let physics_mode = ((phased || ev.momentum) && ev.precise && !ev.notch)
+            .then(|| self.wheel_physics_mode(gesture, x, y, dx, dy, start))
+            .flatten();
+        if ev.momentum && physics_mode == Some(crate::HostMomentum::Ignore) {
+            return;
+        }
+        let synth_trackpad = phased && ev.precise && !ev.notch && !ev.momentum && match physics_mode {
+            Some(crate::HostMomentum::Ignore) => true,
+            Some(crate::HostMomentum::Follow) => !self.scroll.host_trackpad_momentum(),
+            None => self.scroll.trackpad_momentum() && !self.scroll.host_trackpad_momentum(),
+        };
         if synth_trackpad {
             if ev.phase == crate::GesturePhase::Began && self.scroll.trackpad_state().is_pan_idle() {
-                self.trackpad_began(self.now_clock());
+                self.trackpad_began_synth(self.now_clock());
             }
             if apply_delta {
                 if self.reduced_motion || self.settled {
                     self.cancel_trackpad_pan_clamped();
-                    self.wheel_scroll_axes(gesture, x, y, ev, phased, start, sub_detent);
+                    self.wheel_scroll_axes(gesture, x, y, ev, phased, false, start, sub_detent);
                 } else {
                     self.scroll.wheel_lock.sync_gesture(gesture);
                     if let Some((horizontal, dx, dy)) =
@@ -424,16 +429,21 @@ impl RuntimeCore {
                 }
             }
             if ev.phase == crate::GesturePhase::Ended {
-                if ev.cancelled { self.trackpad_lost(); } else { self.trackpad_ended(self.now_clock()); }
+                if ev.cancelled { self.trackpad_lost_synth(); } else { self.trackpad_ended_synth(self.now_clock()); }
             } else if let Some((ended_at, cancelled)) = deferred_end {
-                if cancelled { self.trackpad_lost(); } else { self.trackpad_ended(ended_at); }
+                if cancelled { self.trackpad_lost_synth(); } else { self.trackpad_ended_synth(ended_at); }
             }
             return;
         }
-        if apply_delta {
-            self.wheel_scroll_axes(gesture, x, y, ev, phased, start, sub_detent);
+        let use_host = self.uses_host_trackpad()
+            || (physics_mode == Some(crate::HostMomentum::Follow) && self.scroll.host_trackpad_momentum());
+        if phased && use_host && !self.scroll.trackpad_momentum() && ev.phase == crate::GesturePhase::Began {
+            self.host_trackpad_began(self.input_clock(), ev.momentum);
         }
-        if phased && self.uses_host_trackpad() {
+        if apply_delta {
+            self.wheel_scroll_axes(gesture, x, y, ev, phased, use_host, start, sub_detent);
+        }
+        if phased && use_host {
             if ev.phase == crate::GesturePhase::Ended {
                 self.host_trackpad_ended(self.input_clock(), ev.cancelled, ev.momentum);
             } else if let Some((_, cancelled)) = deferred_end {
@@ -450,29 +460,25 @@ impl RuntimeCore {
         y: f32,
         ev: crate::WheelEvent,
         phased: bool,
+        use_host: bool,
         start: crate::runtime::gesture_dispatch::WheelStart, sub_detent: bool,
     ) {
         self.scroll.wheel_lock.sync_gesture(gesture);
         // Without phases, a delta wholly on the other axis is another wheel turning (Shift let
         // go, a tilt, a second device), so it picks afresh rather than being dropped.
-        let host_rubber = self.uses_host_trackpad()
-            && phased
-            && ev.precise
-            && !ev.notch
-            && !self.reduced_motion
-            && !self.settled;
+        let host_rubber = use_host && phased && ev.precise && !ev.notch && !self.reduced_motion && !self.settled;
         let Some((horizontal, dx, dy)) = self.wheel_scroll_pick(gesture, ev, phased, host_rubber, start)
         else {
             return;
         };
         if horizontal {
-            if dx != 0.0 {
+            if dx != 0.0 && !(host_rubber && self.host_trackpad_wheel_x(gesture, x, y, dx, ev.momentum, start)) {
                 self.wheel_x(gesture, x, y, dx, ev.notch, ev.momentum, phased, start, sub_detent.then(|| ev.ticks_x.filter(|&t| t != 0.0).or(ev.ticks)).flatten());
             }
         } else if dy != 0.0 {
             if ev.notch {
                 self.wheel_notch_with(x, y, dy, ev.mods, phased, start, self.wheel_curve_for(gesture), if sub_detent { ev.ticks } else { None })
-            } else {
+            } else if !(host_rubber && self.host_trackpad_wheel_y(x, y, dy, ev.mods, ev.momentum, start)) {
                 self.wheel_from(x, y, dy, ev.mods, phased, ev.momentum, start)
             }
         }
@@ -557,7 +563,7 @@ impl RuntimeCore {
         let queued = self.wheel_queued(Some(gesture));
         let pending = self.wheel_pending();
         self.scroll.wheel_began_at(now, queued, pending);
-        if self.scroll.trackpad_momentum() {
+        if self.scroll.trackpad_momentum() || (self.scroll.physics.has_active() && !self.scroll.wheel_momentum()) {
             self.trackpad_began(now);
         }
     }
@@ -576,7 +582,7 @@ impl RuntimeCore {
         let now = self.now_clock();
         self.scroll.wheel_ended_at(now, cancelled);
         self.finish_phased_wheel_snaps();
-        if self.scroll.trackpad_momentum() && !self.wheel_queued(None) {
+        if (self.scroll.trackpad_momentum() || self.scroll.trackpad_state().is_active()) && !self.wheel_queued(None) {
             if cancelled {
                 self.trackpad_lost();
             } else {

@@ -571,7 +571,7 @@ impl RuntimeCore {
     }
 
     fn finish_taken_wheel_momentum(&mut self, ev: WheelEvent) {
-        if ev.phase == GesturePhase::Ended && self.scroll.trackpad_momentum() {
+        if ev.phase == GesturePhase::Ended && (self.scroll.trackpad_momentum() || self.scroll.trackpad_state().is_active()) {
             if ev.cancelled {
                 self.trackpad_lost();
             } else {

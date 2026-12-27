@@ -64,6 +64,7 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     if let Some(on) = p.defaults.trackpad_momentum {
         core.set_trackpad_momentum(on);
     }
+    core.set_scroll_physics(p.defaults.scroll_physics.clone());
     core.set_in_window_popup_menus(p.defaults.in_window_popup_menus);
     core.set_tab_visits_controls(p.defaults.tab_visits_controls);
     core.set_max_native_materials(p.defaults.max_native_materials);

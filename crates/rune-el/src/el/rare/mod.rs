@@ -146,6 +146,8 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub maintain_visible: Option<crate::el::MaintainVisibleContentPosition>,
     /// Cold CSS Scroll Snap viewport and/or child configuration (`El::scroll_snap_*`, `scroll_padding*`).
     #[doc(hidden)] pub scroll_snap: Option<Box<crate::el::ScrollSnapSpec>>,
+    /// `El::scroll_physics`: per-viewport touch and phased-trackpad physics override.
+    #[doc(hidden)] pub scroll_physics: Option<crate::el::SharedScrollPhysics>,
     /// `El::bind_path`: runs during flattening once this element's full tree path is known.
     #[allow(clippy::type_complexity)]
     #[doc(hidden)] pub on_path: Option<Rc<dyn Fn(&str, &mut crate::el::PathBind)>>,

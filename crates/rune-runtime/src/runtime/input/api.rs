@@ -170,6 +170,10 @@ impl<S: 'static> Runtime<S> {
         core pub fn trackpad_momentum(&self) -> bool;
         /// Turns synthesized trackpad rubber-band and release momentum on or off for this runtime.
         core_mut pub fn set_trackpad_momentum(&mut self, on: bool);
+        /// Default [`ScrollPhysics`](crate::ScrollPhysics) configured for this runtime, if any.
+        core pub fn scroll_physics(&self) -> Option<crate::SharedScrollPhysics>;
+        /// Sets or clears the default [`ScrollPhysics`](crate::ScrollPhysics) for this runtime.
+        core_mut pub fn set_scroll_physics(&mut self, physics: Option<crate::SharedScrollPhysics>);
         /// Easing curve used for whole mouse-wheel notches when wheel glide is enabled
         /// (default [`WheelCurve::Chromium`], configured by
         /// [`App::wheel_curve`](crate::App::wheel_curve) or
