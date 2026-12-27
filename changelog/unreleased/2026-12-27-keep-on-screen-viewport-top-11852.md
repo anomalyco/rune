@@ -1,0 +1,1 @@
+- **Scroll anchoring (`rune-runtime`):** `Tx::keep_on_screen` now compensates when the scroll viewport's own window-space top moves in the same commit (such as a banner appearing or disappearing above a scroll view), clamping to the viewport's new top when covered and to content bounds, while leaving `El::scroll_anchor` viewport-relative (#11852).

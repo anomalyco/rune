@@ -886,6 +886,7 @@ fn scoped_reveal_and_request_pin_merging_stay_isolated() {
             KeepCandidate { path: format!("{vp_a_path}/rows/row-9999").into(), was: 0.0, virtual_row: None },
         ],
         explicit: true,
+        viewport_was: None,
     });
     let mk_rev = |scope: Option<&str>, key: &str, vp: &str| Reveal {
         scope: scope.map(str::to_owned), key: key.into(), highlight: None,

@@ -108,7 +108,7 @@ impl Old {
 
 fn drive(requests: &mut Requests, input: Input) -> Placement {
     let anchor = |v: &str, p: &str, header: Option<&str>| Keep { path: p.into(), viewport: v.into(), was: 7.0, virtual_row: None,
-        hold: header.map(|h| Hold { path: h.into(), inset: 1.0, just_finished_give: false, just_finished_shut_frames: 0 }), fallbacks: Vec::new(), explicit: false };
+        hold: header.map(|h| Hold { path: h.into(), inset: 1.0, just_finished_give: false, just_finished_shut_frames: 0 }), fallbacks: Vec::new(), explicit: false, viewport_was: None };
     let effects = match input {
         CaptureKey { viewport, virtualized, header } => requests.step(Event::Arrive(Request::Capture(Keep { virtual_row:
             virtualized.then(|| ("list".into(), "row".into(), 3.0)), ..anchor(viewport, "item", header) }))),
@@ -192,7 +192,7 @@ fn every_keep_release_matches_the_old_conditions() {
 #[test]
 fn stop_drops_only_the_target_viewports_reveals_and_keeps_holds() {
     let mut reqs = Requests::default();
-    let anchor = |v: &str| Keep { path: "item".into(), viewport: v.into(), was: 7.0, virtual_row: None, hold: None, fallbacks: Vec::new(), explicit: true };
+    let anchor = |v: &str| Keep { path: "item".into(), viewport: v.into(), was: 7.0, virtual_row: None, hold: None, fallbacks: Vec::new(), explicit: true, viewport_was: None };
     reqs.step(Event::Arrive(Request::Capture(anchor("a"))));
     reqs.step(Event::Arrive(Request::Capture(anchor("b"))));
     reqs.step(Event::Place { first: true, scope: None, key: "r1", highlight: None, viewport: "a", center: true, detach: false, at_end: false, from: 0.0, to: 100.0 });
@@ -781,6 +781,7 @@ fn cancel_viewport_already_visible_reveal_and_caret_follow_preserve_sibling_hold
         hold: None,
         fallbacks: Vec::new(),
         explicit: true,
+        viewport_was: None,
     };
     reqs.step(Event::Arrive(Request::Capture(anchor("left"))));
     reqs.step(Event::Arrive(Request::Capture(anchor("right"))));

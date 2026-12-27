@@ -478,7 +478,7 @@ impl RuntimeCore {
                     path: self.tree.node(bs).path.clone(),
                     viewport: self.tree.node(s).path.clone(),
                     was: sticky::keeps::keep_y_at(&self.paint, self.env.scale, i, v),
-                    virtual_row: None, hold: None, fallbacks: Vec::new(), explicit: false,
+                    virtual_row: None, hold: None, fallbacks: Vec::new(), explicit: false, viewport_was: None,
                 })
             } else { None };
             let raw_row_y = drawn_matches.then(|| {
