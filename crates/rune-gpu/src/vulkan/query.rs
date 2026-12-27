@@ -16,7 +16,6 @@ use crate::types::{
     BufferDescriptor, BufferUsages, ExternalTextureDescriptor, ExternalTextureParams, Extent3d,
     ImageSubresourceRange, InternalCounters, Label, MapMode, Origin3d,
     QUERY_RESOLVE_BUFFER_ALIGNMENT, QuerySetDescriptor, QueryType, TextureAspect, TextureDimension,
-    TextureUsages,
 };
 
 use super::command::{VulkanCommandEncoder, VulkanComputePass, VulkanRenderPass};
@@ -252,62 +251,30 @@ impl VulkanCommandEncoder {
     ) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &src.inner.shared)?;
         check_same_device(&self.shared, &dst.inner.shared)?;
-        if !src.usage().contains(TextureUsages::COPY_SRC) {
-            return Err(VulkanError::InvalidArgument("copy_texture_to_texture source lacks COPY_SRC"));
-        }
-        if !dst.usage().contains(TextureUsages::COPY_DST) {
-            return Err(VulkanError::InvalidArgument("copy_texture_to_texture destination lacks COPY_DST"));
-        }
-        if src.sample_count() != dst.sample_count() {
-            return Err(VulkanError::InvalidArgument("copy_texture_to_texture sample counts differ"));
-        }
-        if src.format().remove_srgb_suffix() != dst.format().remove_srgb_suffix() {
-            return Err(VulkanError::InvalidArgument("copy_texture_to_texture formats are incompatible"));
-        }
-        if src_mip >= src.mip_level_count() || dst_mip >= dst.mip_level_count() {
-            return Err(VulkanError::InvalidArgument("copy mip_level out of bounds"));
-        }
-        if extent.width == 0 || extent.height == 0 || extent.depth_or_array_layers == 0 {
+        let same_texture = Arc::ptr_eq(&src.inner, &dst.inner);
+        let dst_meta = CopyTextureMeta::from_texture(dst);
+        let Some(region) = super::copy_check::build_img_copy_checked(
+            CopyTextureMeta::from_texture(src),
+            src.usage(),
+            src_mip,
+            src_origin,
+            src_aspect,
+            dst_meta,
+            dst.usage(),
+            dst_mip,
+            dst_origin,
+            dst_aspect,
+            extent,
+            same_texture,
+        )? else {
             return Ok(());
-        }
-        let (bw, bh) = src.format().block_dimensions();
-        if !src_origin.x.is_multiple_of(bw)
-            || !src_origin.y.is_multiple_of(bh)
-            || !dst_origin.x.is_multiple_of(bw)
-            || !dst_origin.y.is_multiple_of(bh)
-            || !extent.width.is_multiple_of(bw)
-            || !extent.height.is_multiple_of(bh)
-        {
-            return Err(VulkanError::InvalidArgument("copy_texture_to_texture origin/extent not block-aligned"));
-        }
-        let src_mip_ext = src.extent().mip_level_size(src_mip, src.inner.dimension);
-        let dst_mip_ext = dst.extent().mip_level_size(dst_mip, dst.inner.dimension);
-        let src_is_3d = src.inner.dimension == TextureDimension::D3;
-        let dst_is_3d = dst.inner.dimension == TextureDimension::D3;
-        let slices = extent.depth_or_array_layers;
-        let src_z_limit = if src_is_3d { src_mip_ext.depth_or_array_layers } else { src.array_layer_count() };
-        let dst_z_limit = if dst_is_3d { dst_mip_ext.depth_or_array_layers } else { dst.array_layer_count() };
-        if src_origin.x.checked_add(extent.width).is_none_or(|e| e > src_mip_ext.width)
-            || src_origin.y.checked_add(extent.height).is_none_or(|e| e > src_mip_ext.height)
-            || src_origin.z.checked_add(slices).is_none_or(|e| e > src_z_limit)
-            || dst_origin.x.checked_add(extent.width).is_none_or(|e| e > dst_mip_ext.width)
-            || dst_origin.y.checked_add(extent.height).is_none_or(|e| e > dst_mip_ext.height)
-            || dst_origin.z.checked_add(slices).is_none_or(|e| e > dst_z_limit)
-        {
-            return Err(VulkanError::InvalidArgument("copy_texture_to_texture region out of bounds"));
-        }
-        if Arc::ptr_eq(&src.inner, &dst.inner) && src_mip == dst_mip {
-            let z_overlap = src_origin.z < dst_origin.z.saturating_add(slices)
-                && dst_origin.z < src_origin.z.saturating_add(slices);
-            if z_overlap {
-                return Err(VulkanError::InvalidArgument("copy_texture_to_texture overlapping copy on same subresource"));
-            }
-        }
-        let same_3d_subresource = Arc::ptr_eq(&src.inner, &dst.inner) && src_mip == dst_mip && src_is_3d;
-        let src_base_layer = if src_is_3d { 0 } else { src_origin.z };
-        let dst_base_layer = if dst_is_3d { 0 } else { dst_origin.z };
-        let src_layer_count = if src_is_3d { 1 } else { slices };
-        let dst_layer_count = if dst_is_3d { 1 } else { slices };
+        };
+        let src_base_layer = region.src_subresource.base_array_layer;
+        let dst_base_layer = region.dst_subresource.base_array_layer;
+        let src_layer_count = region.src_subresource.layer_count;
+        let dst_layer_count = region.dst_subresource.layer_count;
+        let same_3d_subresource =
+            same_texture && src_mip == dst_mip && src.inner.dimension == TextureDimension::D3;
         self.flush_pending_transfer_barrier();
 
         let (src_layout, dst_layout) = if same_3d_subresource {
@@ -318,43 +285,13 @@ impl VulkanCommandEncoder {
                 src, src_mip, 1, src_base_layer, src_layer_count,
                 state_for_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
             );
-            let full_dst = !Arc::ptr_eq(&src.inner, &dst.inner)
-                && is_full_texture_copy_overwrite(src.format(), src_aspect, CopyTextureMeta::from_texture(dst), dst_mip, dst_origin, extent, dst_aspect);
+            let full_dst = !same_texture
+                && is_full_texture_copy_overwrite(src.format(), src_aspect, dst_meta, dst_mip, dst_origin, extent, dst_aspect);
             self.transition_subresources_overwrite(
                 dst, dst_mip, 1, dst_base_layer, dst_layer_count,
                 state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL), full_dst,
             );
             (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-        };
-
-        let region = vk::ImageCopy {
-            src_subresource: vk::ImageSubresourceLayers {
-                aspect_mask: super::texture_aspect_flags(src.format(), src_aspect),
-                mip_level: src_mip,
-                base_array_layer: src_base_layer,
-                layer_count: src_layer_count,
-            },
-            src_offset: vk::Offset3D {
-                x: src_origin.x as i32,
-                y: src_origin.y as i32,
-                z: if src_is_3d { src_origin.z as i32 } else { 0 },
-            },
-            dst_subresource: vk::ImageSubresourceLayers {
-                aspect_mask: super::texture_aspect_flags(dst.format(), dst_aspect),
-                mip_level: dst_mip,
-                base_array_layer: dst_base_layer,
-                layer_count: dst_layer_count,
-            },
-            dst_offset: vk::Offset3D {
-                x: dst_origin.x as i32,
-                y: dst_origin.y as i32,
-                z: if dst_is_3d { dst_origin.z as i32 } else { 0 },
-            },
-            extent: vk::Extent3D {
-                width: extent.width,
-                height: extent.height,
-                depth: if src_is_3d || dst_is_3d { slices } else { 1 },
-            },
         };
 
         // SAFETY: `src` and `dst` are validated, transitioned, and retained in `self.uses`.
