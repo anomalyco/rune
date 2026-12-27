@@ -302,8 +302,8 @@ mod wayland_tests {
             source: Some(AxisSource::Finger),
         };
         let (delta, out_phase, source) = translate_axis_frame(finger, 2.0, true, &mut phase).unwrap();
-        // -2.0 * 12.0 * scale(2.0) = -48.0 physical px
-        assert_eq!(delta, MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -48.0)));
+        // -2.0 * 2.5 * scale(2.0) = -10.0 physical px
+        assert_eq!(delta, MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -10.0)));
         assert_eq!((out_phase, source), (TouchPhase::Started, MouseScrollSource::Touchpad));
         assert_eq!(phase, TouchPhase::Started);
 

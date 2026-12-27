@@ -828,6 +828,14 @@ mod tests {
                             None,
                             EncodedBody::encode(&()).unwrap(),
                         ),
+                        ("org.freedesktop.DBus", "GetNameOwner") => {
+                            Message::method_return_encoded(
+                                take_serial(),
+                                req.header.serial,
+                                None,
+                                EncodedBody::encode(&(":1.99",)).unwrap(),
+                            )
+                        }
                         ("org.freedesktop.DBus", "RemoveMatch") => continue,
                         _ => Message::error_reply(
                             take_serial(),

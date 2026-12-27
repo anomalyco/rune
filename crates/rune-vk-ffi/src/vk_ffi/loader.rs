@@ -249,6 +249,11 @@ impl Entry {
     /// # Safety
     /// Loading the system Vulkan loader shared library must be sound in this process.
     pub unsafe fn load() -> core::result::Result<Self, String> {
+        // Keep `libvulkan` mapped on Linux so `dlclose` cannot unmap loader/ICD code ahead of
+        // process-exit `atexit` or TLS destructors (matching direct-driver loading).
+        #[cfg(target_os = "linux")]
+        let flags = libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE;
+        #[cfg(not(target_os = "linux"))]
         let flags = libc::RTLD_NOW | libc::RTLD_LOCAL;
         // SAFETY: standard system Vulkan loader library names.
         let lib = unsafe { DynLib::open(c"libvulkan.so.1", flags) }

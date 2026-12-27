@@ -278,8 +278,15 @@ impl VulkanBuffer {
             Ok(g) => g,
             Err(_) => return Err(Box::new(move || callback(Err(BufferAsyncError)))),
         };
-        let inner = Arc::clone(&self.inner);
+        // Hold a weak buffer reference so an unpolled deferred map cannot form a
+        // `VulkanDeviceShared -> sync.retained -> Callback -> VulkanBufferInner -> VulkanDeviceShared`
+        // cycle (P1-4) and leak the live `VkDevice` (and driver worker threads) past drop.
+        let inner = Arc::downgrade(&self.inner);
         Ok(RetainedObject::Callback(Box::new(move || {
+            let Some(inner) = inner.upgrade() else {
+                callback(Err(BufferAsyncError));
+                return;
+            };
             let completed = inner.shared.sync.last_completed_serial();
             let res = {
                 let mut state = lock_unpoison(&inner.map_state);
@@ -524,6 +531,7 @@ mod atomic_map_flag_tests {
 
         let failed_res: Arc<Mutex<Option<Result<(), BufferAsyncError>>>> = Arc::new(Mutex::new(None));
         let failed_res_c = Arc::clone(&failed_res);
+        let strong_before = Arc::strong_count(&rb.inner);
         let scheduled = {
             let _submit = lock_unpoison(&device.shared.submit_lock);
             rb.schedule_map_at_locked(
@@ -533,6 +541,7 @@ mod atomic_map_flag_tests {
                 Box::new(move |res| *lock_unpoison(&failed_res_c) = Some(res)),
             )
         };
+        assert_eq!(Arc::strong_count(&rb.inner), strong_before, "deferred map must not retain VulkanBufferInner");
         let Ok(RetainedObject::Callback(run_cb)) = scheduled else {
             panic!("expected scheduled map callback");
         };

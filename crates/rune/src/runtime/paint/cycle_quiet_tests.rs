@@ -413,10 +413,11 @@ fn hard_caret_blink_steps_visible_hidden_visible_resting_in_place_with_exact_dam
     step_and_verify(&mut fast, &mut ordinary, 2.0, 0.5, base_fill, "loop_step Hidden->Visible");
     assert!((fast.core().edit.caret_blink.due().expect("Visible arms next wake").1 - 2.5).abs() < 1e-6);
 
-    step_and_verify(&mut fast, &mut ordinary, 60.5, 58.5, [0.0; 4], "loop_step pre-rest Hidden");
-    assert!((fast.core().edit.caret_blink.due().expect("caps wake at idle timeout").1 - 61.0).abs() < 1e-6);
+    let idle = crate::runtime::selection::blink::IDLE_TIMEOUT_SECS;
+    step_and_verify(&mut fast, &mut ordinary, 1.0 + idle - 0.5, idle - 1.5, [0.0; 4], "loop_step pre-rest Hidden");
+    assert!((fast.core().edit.caret_blink.due().expect("caps wake at idle timeout").1 - (1.0 + idle)).abs() < 1e-6);
 
-    step_and_verify(&mut fast, &mut ordinary, 61.0, 0.5, base_fill, "loop_step Hidden->Resting");
+    step_and_verify(&mut fast, &mut ordinary, 1.0 + idle, 0.5, base_fill, "loop_step Hidden->Resting");
     assert_eq!(fast.core().edit.caret_blink.due(), None, "Resting clears blink due");
     assert_eq!(fast.wake_deadline(), None, "Resting schedules zero future wakes");
 
@@ -431,7 +432,7 @@ fn hard_caret_blink_steps_visible_hidden_visible_resting_in_place_with_exact_dam
     for (dt, want_fill, expect_wake, label) in [
         (0.5, [0.0; 4], Some(1.0), "quiet Visible->Hidden"),
         (0.5, q_base_fill, Some(1.5), "quiet Hidden->Visible"),
-        (58.5, [0.0; 4], Some(60.0), "quiet pre-rest Hidden"),
+        (idle - 1.5, [0.0; 4], Some(idle), "quiet pre-rest Hidden"),
         (0.5, q_base_fill, None, "quiet Hidden->Resting"),
     ] {
         if let Some(fast) = ref_rt.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
