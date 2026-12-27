@@ -110,7 +110,7 @@ fn wayland_pointer_position(window: &Window) -> Option<Option<(f32, f32)>> {
 /// A screen point in physical pixels, in `window`'s content in points. `None` when the window
 /// can't say where it is (Wayland, including an X11 connection under XWayland).
 #[cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
-fn screen_to_window(window: &Window, (x, y): (i32, i32)) -> Option<(f32, f32)> {
+pub(crate) fn screen_to_window(window: &Window, (x, y): (i32, i32)) -> Option<(f32, f32)> {
     let origin = window.inner_position().ok()?;
     let scale = window.scale_factor() as f32;
     Some(((x - origin.x) as f32 / scale, (y - origin.y) as f32 / scale))

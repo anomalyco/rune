@@ -380,6 +380,7 @@ impl HandlersRare {
             add_opt_rc(&d.on_drop, seen, &mut unsealed_bytes);
             add_opt_rc(&d.on_drop_handles, seen, &mut unsealed_bytes);
             add_opt_rc(&d.on_drop_text, seen, &mut unsealed_bytes);
+            add_opt_rc(&d.on_drop_offer, seen, &mut unsealed_bytes);
             add_opt_rc(&d.accepts, seen, &mut unsealed_bytes);
             add_opt_rc(&d.accepts_drag, seen, &mut unsealed_bytes);
             add_opt_rc(&d.feedback, seen, &mut unsealed_bytes);

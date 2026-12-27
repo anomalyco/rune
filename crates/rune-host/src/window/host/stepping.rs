@@ -378,14 +378,14 @@ impl Host {
         if !self.win.as_ref().is_some_and(|w| w.native.drop_binding.needs_sync(key)) {
             return;
         }
-        let (files, text, has_drag_out) = {
+        let (files, text, mimes, has_drag_out) = {
             let rt = self.app.rt();
-            let (files, text) = rt.drop_target_kinds();
-            (files, text, rt.has_drag_out())
+            let (files, text, mimes) = rt.drop_target_kinds_all();
+            (files, text, mimes, rt.has_drag_out())
         };
-        let interest = crate::platform::wayland::drop::types::DropInterest { files, text };
+        let interest = crate::platform::wayland::drop::types::DropInterest { files, text, mimes };
         let active_drag = key.active_drag;
-        let has_targets = files || text || has_drag_out || active_drag;
+        let has_targets = files || text || mimes || has_drag_out || active_drag;
         self.step_wayland_drop_binding(crate::platform::wayland::drop::binding::Event::TreeSynced {
             key,
             has_targets,
@@ -438,10 +438,10 @@ impl Host {
                         );
                         if target.is_some() {
                             w.native.drop_target = target;
-                            let (files, text) = self.app.rt().drop_target_kinds();
+                            let (files, text, mimes) = self.app.rt().drop_target_kinds_all();
                             crate::platform::wayland::drop::set_interest(
                                 &w.window,
-                                crate::platform::wayland::drop::types::DropInterest { files, text },
+                                crate::platform::wayland::drop::types::DropInterest { files, text, mimes },
                             );
                             if w.native.drag_serial.is_none()
                                 && (self.app.rt().has_drag_out() || self.app.rt().has_active_drag_out())

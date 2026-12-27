@@ -174,6 +174,7 @@ fn same_drop(a: &Option<Box<crate::el::DropSpec>>, b: &Option<Box<crate::el::Dro
                 on_drop,
                 on_drop_handles,
                 on_drop_text,
+                on_drop_offer,
                 accepts,
                 accepts_drag,
                 feedback,
@@ -188,6 +189,7 @@ fn same_drop(a: &Option<Box<crate::el::DropSpec>>, b: &Option<Box<crate::el::Dro
             x.on_drop.is_some() == on_drop.is_some()
                 && x.on_drop_handles.is_some() == on_drop_handles.is_some()
                 && x.on_drop_text.is_some() == on_drop_text.is_some()
+                && x.on_drop_offer.is_some() == on_drop_offer.is_some()
                 && x.accepts.is_some() == accepts.is_some()
                 && x.accepts_drag.is_some() == accepts_drag.is_some()
                 && x.feedback.is_some() == feedback.is_some()

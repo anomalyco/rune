@@ -46,6 +46,7 @@ pub struct X11Window {
 
 impl Drop for X11Window {
     fn drop(&mut self) {
+        self.inner.finish_dnd_offer(None);
         self.inner.destroy_sync_counter();
         if let Some(c) = self.inner.state.lock().unwrap().transient_cursor.take() {
             free_cursor(self.inner.xconn.xcb(), c);

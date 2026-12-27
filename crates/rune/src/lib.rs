@@ -347,7 +347,7 @@ pub use el::{
     ButtonHandler, CaretShape, CaretStyle, Current, Cursor, CursorImage, Cycle, Direction, DotCycle,
     DotCycleDot, Drag, DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler,
     DragPreviewHandler, DropDescription, DropDescriptionKind, DropFeedback, DropFileHandlesHandler,
-    DropFilesHandler, DropInfo, DropTextHandler, EditLens, El, ElementShader, EnterKeyHint,
+    DropFilesHandler, DropInfo, DropOffer, DropReadError, DropReadRequest, DropTextHandler, EditLens, El, ElementShader, EnterKeyHint,
     EscapeBand, FieldMenuBuildHandler, FieldMenuPickHandler, FileDragId, FocusGroupAxis,
     FocusGroupMove, GestureArenaHandler, GridAutoFlow, GridRow, GridSection, GridSectionItem,
     GridTrack, GrowthSpec, HasPopup, HelpKey, HostMomentum, HostTrackpadScrollPhysics, HoverOffsetHandler,

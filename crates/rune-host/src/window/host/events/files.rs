@@ -73,16 +73,23 @@ impl Host {
         let native = {
             let live_mods = crate::window::map_mods(self.mods);
             let mut steps = native;
+            #[cfg(feature = "x11")]
+            if l.native.x11_drag_window.is_some() {
+                crate::window::chrome::platform_sync::sync_x11_dnd_interest(l, rt);
+                steps.extend(take_x11_offer_steps(&l.window));
+            }
             if live_mods != crate::Mods::default() {
                 for step in &mut steps {
                     match step {
                         FileStep::EnterWith { mods, .. }
                         | FileStep::EnterTextWith { mods, .. }
                         | FileStep::EnterFilesAndTextWith { mods, .. }
+                        | FileStep::EnterOfferWith { mods, .. }
                         | FileStep::MoveWith { mods, .. }
                         | FileStep::DropWith { mods, .. }
                         | FileStep::DropTextWith { mods, .. }
                         | FileStep::DropFilesAndTextWith { mods, .. }
+                        | FileStep::DropOfferWith { mods, .. }
                             if *mods == crate::Mods::default() => { *mods = live_mods; }
                         _ => {}
                     }
@@ -122,7 +129,8 @@ impl Host {
             queued = rt.drag_files_to(Some(at));
             if queued { crate::input::time::record_last(now); }
         }
-        let queued = queued || app_drag_queued;
+        let offer_flushed = crate::window::chrome::platform_sync::flush_drop_offer_requests(l, rt);
+        let queued = queued || app_drag_queued || offer_flushed;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let needs_promised_redraw = {
             let wl = self.wayland
@@ -238,4 +246,83 @@ impl Host {
     #[doc(hidden)] pub fn on_dropped_file(&mut self, path: std::path::PathBuf) { self.files.file(path, true); }
 
     #[doc(hidden)] pub fn on_hovered_file_cancelled(&mut self) { self.files.steps.push(FileStep::Leave); }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+fn x11_offer_action_meta(
+    action: Option<winit::platform::x11::X11DndAction>,
+) -> (rune_transfer::drag_out::DragOperations, Option<rune_transfer::drag_out::DragOperation>) {
+    use rune_transfer::drag_out::{DragOperation, DragOperations};
+    use winit::platform::x11::X11DndAction;
+    match action {
+        Some(X11DndAction::Copy) => (DragOperations::COPY, Some(DragOperation::Copy)),
+        Some(X11DndAction::Move) => {
+            (DragOperations::COPY | DragOperations::MOVE, Some(DragOperation::Move))
+        }
+        Some(X11DndAction::Link) => {
+            (DragOperations::COPY | DragOperations::LINK, Some(DragOperation::Link))
+        }
+        Some(X11DndAction::Ask) => (
+            DragOperations::COPY | DragOperations::MOVE | DragOperations::LINK | DragOperations::ASK,
+            Some(DragOperation::Ask),
+        ),
+        Some(X11DndAction::Private) | None => (DragOperations::COPY, None),
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+fn take_x11_offer_steps(window: &winit::window::Window) -> Vec<FileStep> {
+    use winit::platform::x11::{WindowExtX11, X11DndOfferEvent, X11DndReadError};
+    let events = window.take_x11_dnd_offer_events();
+    if events.is_empty() {
+        return Vec::new();
+    }
+    let to_pt = |pos| crate::input::drop_pointer::screen_to_window(window, pos).unwrap_or((0.0, 0.0));
+    let mut out = Vec::with_capacity(events.len());
+    for ev in events {
+        match ev {
+            X11DndOfferEvent::Enter { mimes, root_pos, action } => {
+                let (allowed, operation) = x11_offer_action_meta(action);
+                out.push(FileStep::EnterOfferWith {
+                    mimes,
+                    at: to_pt(root_pos),
+                    mods: crate::Mods::default(),
+                    allowed,
+                    operation,
+                });
+            }
+            X11DndOfferEvent::Move { root_pos, action } => {
+                let (allowed, operation) = x11_offer_action_meta(action);
+                out.push(FileStep::MoveWith {
+                    at: to_pt(root_pos),
+                    mods: crate::Mods::default(),
+                    allowed,
+                    operation,
+                });
+            }
+            X11DndOfferEvent::Drop { mimes, root_pos, action } => {
+                let (allowed, operation) = x11_offer_action_meta(action);
+                out.push(FileStep::DropOfferWith {
+                    mimes,
+                    at: to_pt(root_pos),
+                    mods: crate::Mods::default(),
+                    allowed,
+                    operation,
+                });
+            }
+            X11DndOfferEvent::Leave => out.push(FileStep::Leave),
+            X11DndOfferEvent::ReadResult { read_id, result } => {
+                let result = result.map_err(|err| match err {
+                    X11DndReadError::Unavailable => crate::el::DropReadError::Unavailable,
+                    X11DndReadError::TooLarge => crate::el::DropReadError::TooLarge,
+                    X11DndReadError::TimedOut => crate::el::DropReadError::TimedOut,
+                    X11DndReadError::Cancelled => crate::el::DropReadError::Cancelled,
+                    _ => crate::el::DropReadError::Failed,
+                });
+                out.push(FileStep::DropReadResult { read_id, result });
+            }
+            _ => {}
+        }
+    }
+    out
 }

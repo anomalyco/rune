@@ -17,11 +17,16 @@ macro_rules! if_x11 {
     }};
 }
 
-pub use super::x11_dnd::{X11DndAction, X11PromisedDragGuard};
+pub use super::x11_dnd::{
+    X11_DND_READ_IDLE_TIMEOUT, X11DndAction, X11DndOfferEvent, X11DndReadError,
+    X11PromisedDragGuard,
+};
 #[allow(unused_imports)]
 pub(crate) use super::x11_dnd::{
-    PositionDecision, X11DndFeedbackState, decode_xdnd_position_root, lookup_x11_promised_drag,
-    pack_dnd_drop_root, plan_dnd_enter_cleanup, unpack_dnd_drop_root,
+    ActiveX11Read, ActiveX11ReadPhase, OpenX11Offer, PositionDecision, X11_DND_MAX_MIME_LEN,
+    X11_DND_MAX_OFFER_MIMES, X11DndFeedbackState, X11DndOfferChannel, X11IncrReceiver,
+    X11IncrStep, decode_xdnd_position_root, lookup_x11_promised_drag, matches_x11_offer_notify,
+    pack_dnd_drop_root, plan_dnd_enter_cleanup, unpack_dnd_drop_root, x11_dnd_long_length,
 };
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "x11"))]
@@ -228,6 +233,17 @@ pub trait WindowExtX11 {
     fn x11_dnd_hover_root_position(&self) -> Option<(i32, i32)>;
     /// Returns the latched root-window coordinates `(x, y)` of an accepted promised XDND drop.
     fn x11_dnd_drop_root_position(&self) -> Option<(i32, i32)>;
+    /// Configures whether this window inspects local-file (`text/uri-list`) and/or arbitrary
+    /// external MIME-offer XDND drags.
+    fn set_x11_dnd_offer_interest(&self, files: bool, mimes: bool);
+    /// Drains queued [`X11DndOfferEvent`]s for this window.
+    fn take_x11_dnd_offer_events(&self) -> Vec<X11DndOfferEvent>;
+    /// Starts a bounded, `INCR`-capable `XdndSelection` read for `mime` on the open drop offer.
+    fn request_x11_dnd_offer_read(&self, read_id: u64, mime: &str, max_bytes: usize);
+    /// Cancels any in-flight `XdndSelection` MIME-offer read on this window.
+    fn cancel_x11_dnd_offer_read(&self);
+    /// Finishes (with `Some(action)`) or rejects (`None`) the open XDND MIME-offer drop.
+    fn finish_x11_dnd_offer(&self, action: Option<X11DndAction>);
 }
 
 impl WindowExtX11 for Window {
@@ -334,6 +350,21 @@ impl WindowExtX11 for Window {
     }
     fn x11_dnd_drop_root_position(&self) -> Option<(i32, i32)> {
         if_x11!(as_x11_window(self).and_then(|w| w.inner.dnd_drop_root_position()), else None)
+    }
+    fn set_x11_dnd_offer_interest(&self, files: bool, mimes: bool) {
+        if_x11!(if let Some(w) = as_x11_window(self) { w.inner.set_dnd_offer_interest(files, mimes); }, else { let _ = (files, mimes); })
+    }
+    fn take_x11_dnd_offer_events(&self) -> Vec<X11DndOfferEvent> {
+        if_x11!(as_x11_window(self).map_or_else(Vec::new, |w| w.inner.take_dnd_offer_events()), else Vec::new())
+    }
+    fn request_x11_dnd_offer_read(&self, read_id: u64, mime: &str, max_bytes: usize) {
+        if_x11!(if let Some(w) = as_x11_window(self) { w.inner.request_dnd_offer_read(read_id, mime, max_bytes); }, else { let _ = (read_id, mime, max_bytes); })
+    }
+    fn cancel_x11_dnd_offer_read(&self) {
+        if_x11!(if let Some(w) = as_x11_window(self) { w.inner.cancel_dnd_offer_read(); }, else ())
+    }
+    fn finish_x11_dnd_offer(&self, action: Option<X11DndAction>) {
+        if_x11!(if let Some(w) = as_x11_window(self) { w.inner.finish_dnd_offer(action); }, else { let _ = action; })
     }
 }
 

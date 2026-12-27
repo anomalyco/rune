@@ -28,6 +28,12 @@ use crate::window::FileStep;
 #[doc(hidden)] pub const PROMISED_FEEDBACK_TIMEOUT: Duration = Duration::from_secs(2);
 /// Cap on unclaimed `wl_data_offer` proxies retained between `data_offer` and `enter`/`selection`.
 #[doc(hidden)] pub const MAX_PENDING_OFFERS: usize = 16;
+/// Per-chunk idle timeout for an external MIME-offer `wl_data_offer.receive` read.
+#[doc(hidden)] pub const OFFER_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum number of distinct MIME types retained per `wl_data_offer`.
+#[doc(hidden)] pub const MAX_OFFER_MIMES: usize = 128;
+/// Maximum byte length of a single advertised `wl_data_offer` MIME string.
+#[doc(hidden)] pub const MAX_OFFER_MIME_LEN: usize = 256;
 
 /// Wayland wire object ID of a `wl_data_offer`.
 #[doc(hidden)] pub type OfferId = u32;
@@ -45,6 +51,8 @@ use crate::window::FileStep;
     Enter,
     Drop,
     PromisedDrop,
+    /// App-requested bounded MIME-offer read using a per-chunk idle timeout.
+    Offer,
 }
 
 impl ReadPhase {
@@ -53,7 +61,14 @@ impl ReadPhase {
             Self::Enter => ENTER_READ_TIMEOUT,
             Self::Drop => DROP_READ_TIMEOUT,
             Self::PromisedDrop => PROMISED_DROP_READ_TIMEOUT,
+            Self::Offer => OFFER_READ_IDLE_TIMEOUT,
         }
+    }
+
+    /// Whether [`Self::timeout`] resets on every non-empty read chunk.
+    #[inline]
+    #[doc(hidden)] pub fn is_idle(self) -> bool {
+        matches!(self, Self::Offer)
     }
 }
 
@@ -175,6 +190,22 @@ impl SelectedAction {
     #[doc(hidden)] pub promised_hover_paths: Option<Vec<PathBuf>>,
     #[doc(hidden)] pub source_actions: Option<DragOperations>,
     #[doc(hidden)] pub selected_action: SelectedAction,
+    #[doc(hidden)] pub mimes: Vec<String>,
+    #[doc(hidden)] pub wants_mimes: bool,
+}
+
+/// An accepted, dropped `wl_data_offer` kept alive for one or more `Tx::read_drop_format` calls
+/// until `Tx::finish_drop` (or replacement / window close / seat removal).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct OpenOffer {
+    #[doc(hidden)] pub offer: OfferId,
+    #[doc(hidden)] pub version: u32,
+    #[doc(hidden)] pub source_actions: Option<DragOperations>,
+    #[doc(hidden)] pub selected_action: SelectedAction,
+    #[doc(hidden)] pub surface: SurfaceId,
+    #[doc(hidden)] pub token: WindowToken,
+    #[doc(hidden)] pub mimes: Vec<String>,
+    #[doc(hidden)] pub active_read: Option<(u64, crate::machine::Attempt)>,
 }
 
 /// Payload held while hovering over a registered Wayland surface.
@@ -188,6 +219,8 @@ impl SelectedAction {
     /// registry on `enter` and `text/uri-list` is read only after `drop` and host feedback.
     /// `fallback_text` is boxed to keep `machine::State` compact (`<= 56` bytes on 64-bit).
     Promised { fallback_text: Option<Box<TextMime>>, feedback_ready: bool },
+    /// External MIME-offer drag; no payload bytes are read until the app requests a format on drop.
+    Offer(Vec<String>),
 }
 
 impl HoverPayload {
@@ -195,6 +228,7 @@ impl HoverPayload {
         match self {
             Self::Files(_) | Self::Promised { .. } => Cow::Borrowed(URI_LIST_MIME),
             Self::Text(t) => Cow::Owned(t.mime.clone()),
+            Self::Offer(mimes) => Cow::Owned(mimes.first().cloned().unwrap_or_default()),
         }
     }
 }
@@ -262,6 +296,8 @@ impl OfferSet {
             promised_hover_paths: None,
             source_actions: None,
             selected_action: SelectedAction::None,
+            mimes: Vec::new(),
+            wants_mimes: false,
         });
         evicted
     }
@@ -275,8 +311,16 @@ impl OfferSet {
             if entry.promised_hover_paths.is_none() {
                 entry.promised_hover_paths = lookup_promised_hover_paths(mime);
             }
+            return;
         } else {
             record_text_mime(&mut entry.text_mime, mime);
+        }
+        if !mime.is_empty()
+            && mime.len() <= MAX_OFFER_MIME_LEN
+            && entry.mimes.len() < MAX_OFFER_MIMES
+            && !entry.mimes.iter().any(|m| m == mime)
+        {
+            entry.mimes.push(mime.to_owned());
         }
     }
 
@@ -325,14 +369,19 @@ impl OfferSet {
 #[doc(hidden)] pub struct DropInterest {
     #[doc(hidden)] pub files: bool,
     #[doc(hidden)] pub text: bool,
+    /// Whether the surface mounts an `El::on_drop_offer` target (opt-in; `false` in [`Self::ALL`]).
+    #[doc(hidden)] pub mimes: bool,
 }
 
 impl DropInterest {
-    #[doc(hidden)] pub const NONE: Self = Self { files: false, text: false };
-    #[doc(hidden)] pub const ALL: Self = Self { files: true, text: true };
+    #[doc(hidden)] pub const NONE: Self = Self { files: false, text: false, mimes: false };
+    #[doc(hidden)] pub const ALL: Self = Self { files: true, text: true, mimes: false };
 
     /// Whether `offer` carries a payload class this surface should inspect.
     #[doc(hidden)] pub fn accepts_offer(self, offer: &OfferInfo) -> bool {
+        if self.mimes && !offer.mimes.is_empty() {
+            return true;
+        }
         match (self.files, self.text) {
             (true, true) => true,
             (true, false) => offer.has_uri_list,

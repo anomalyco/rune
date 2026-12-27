@@ -83,6 +83,27 @@ use rune_transfer::drag_out::{DragOperation, DragOperations};
         allowed: DragOperations,
         operation: Option<DragOperation>,
     },
+    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    EnterOfferWith {
+        mimes: Vec<String>,
+        at: (f32, f32),
+        mods: crate::Mods,
+        allowed: DragOperations,
+        operation: Option<DragOperation>,
+    },
+    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    DropOfferWith {
+        mimes: Vec<String>,
+        at: (f32, f32),
+        mods: crate::Mods,
+        allowed: DragOperations,
+        operation: Option<DragOperation>,
+    },
+    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    DropReadResult {
+        read_id: u64,
+        result: Result<Vec<u8>, crate::el::DropReadError>,
+    },
     Leave,
 }
 
@@ -162,6 +183,18 @@ impl FileDrop {
                     crate::marks::first_input("drop");
                     rt.drop_files_and_text_with(paths, text, Some(view_at(at)), mods, allowed, operation);
                     true
+                }
+                FileStep::EnterOfferWith { mimes, at, mods, allowed, operation } => {
+                    rt.drag_offer_with_selected(mimes, Some(view_at(at)), mods, allowed, operation);
+                    true
+                }
+                FileStep::DropOfferWith { mimes, at, mods, allowed, operation } => {
+                    crate::marks::first_input("drop");
+                    rt.drop_offer_with(mimes, Some(view_at(at)), mods, allowed, operation);
+                    true
+                }
+                FileStep::DropReadResult { read_id, result } => {
+                    rt.complete_drop_read(read_id, result)
                 }
                 FileStep::Leave => {
                     self.pointer = None;

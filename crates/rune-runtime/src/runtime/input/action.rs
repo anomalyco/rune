@@ -168,6 +168,8 @@ use queue::{handler_name_for, stall_path};
     ClipboardFormats(u64, Vec<String>),
     /// A `Tx::read_clipboard_format` callback's id and the raw format bytes.
     ClipboardFormatRead(u64, Result<Vec<u8>, crate::ClipboardReadError>),
+    /// A `Tx::read_drop_format` callback and its bounded payload result.
+    DropFormatRead(crate::el::drop::DropReadFn, Result<Vec<u8>, crate::el::DropReadError>),
     /// A `Tx::copy_then`, `Tx::copy_rich_then`, `Tx::copy_formats_then`, or
     /// `Tx::copy_image_then` callback and what came of the copy.
     CopyImageDone(crate::el::CopyImageFn, Result<(), crate::CopyImageError>),

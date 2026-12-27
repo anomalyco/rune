@@ -371,7 +371,7 @@ fn text_drag_and_drop_false_prevents_lazy_wayland_binding_for_text_input() {
             return;
         }
         let (files, text) = rt.core().drop_target_kinds();
-        *interest = DropInterest { files, text };
+        *interest = DropInterest { files, text, mimes: false };
         let has = files || text || rt.core().has_drag_out() || k.active_drag;
         h.sync_frame(k, has);
     };
@@ -389,7 +389,7 @@ fn text_drag_and_drop_false_prevents_lazy_wayland_binding_for_text_input() {
     assert_eq!(h.scans, 2);
     assert_eq!(h.binds, 1, "re-enabling text_drag_and_drop binds without a tree commit");
     assert_eq!(h.active_bindings, 1);
-    assert_eq!(interest, DropInterest { files: false, text: true });
+    assert_eq!(interest, DropInterest { files: false, text: true, mimes: false });
 
     // Steady frame with unchanged SyncKey skips scanning.
     sync(&rt, &mut h, &mut interest);

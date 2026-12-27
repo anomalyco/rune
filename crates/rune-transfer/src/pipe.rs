@@ -560,6 +560,37 @@ pub mod unix {
             })
         }
 
+        /// Like [`Self::spawn`], resetting `idle_timeout` on every non-empty read so a slow but
+        /// active peer is not cut off prematurely.
+        pub fn spawn_idle(
+            name: &str,
+            read_fd: OwnedFd,
+            cancel: Arc<CancelToken>,
+            max_bytes: usize,
+            idle_timeout: Duration,
+            on_complete: impl FnOnce(ReadOutcome) + Send + 'static,
+        ) -> Option<Self> {
+            let (done, signal_done) = DoneFlag::new();
+            let worker_cancel = Arc::clone(&cancel);
+            let thread = std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    let outcome = {
+                        let _signal = SignalOnDrop(signal_done);
+                        read_fd_bounded_idle(read_fd, &worker_cancel, max_bytes, idle_timeout, None)
+                    };
+                    if let Some(outcome) = outcome {
+                        on_complete(outcome);
+                    }
+                })
+                .ok()?;
+            Some(Self {
+                cancel,
+                done,
+                thread: Some(thread),
+            })
+        }
+
         pub fn cancel(&self) {
             self.cancel.cancel();
         }

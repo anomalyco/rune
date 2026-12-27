@@ -12,6 +12,7 @@ use std::rc::Rc;
 #[doc(hidden)] pub mod handles;
 #[doc(hidden)] pub mod hold;
 #[doc(hidden)] pub mod hover;
+#[doc(hidden)] pub mod offer;
 #[doc(hidden)] pub mod text;
 use handles::DragPayload;
 use hold::{FileHold, HoldEffect, HoldEvent, step_hold};
@@ -45,6 +46,7 @@ impl DragMeta {
     Handles(Rc<[crate::FileHandle]>),
     Text(Rc<str>),
     FilesAndText { paths: Rc<[PathBuf]>, text: Rc<str> },
+    Offer(Rc<[String]>),
 }
 
 /// Boxed drop payload for [`FileEvent::Drop`].
@@ -101,6 +103,8 @@ const _: () = assert!(std::mem::size_of::<FileEvent>() <= 16);
     pending_ask_id: Option<FileDragId>,
     /// Resolved `(id, action)` pairs queued for the host to commit on `wl_data_offer`.
     pending_drop_finishes: Vec<(FileDragId, Option<DragOperation>)>,
+    /// Open external MIME-offer drop and its bounded read queue.
+    offer: offer::DropOfferState,
 }
 
 impl FileDrag {
@@ -275,8 +279,14 @@ impl RuntimeCore {
         let chain = self.drop_hit_chain(at);
         let within = self.chain_within_hover_paths(&chain, &payload);
         let within_same = within == over.within_aimed;
-        let over_input_text = matches!(payload, DragPayload::Text | DragPayload::PathsAndText(_))
-            && self.input_text_drop_target_in_chain(&chain).is_some();
+        let over_input_text = match &payload {
+            DragPayload::Text | DragPayload::PathsAndText(_) => true,
+            DragPayload::Offer(mimes) => {
+                self.offer_target_in_chain(&chain).is_none()
+                    && offer::pick_plain_text_mime(mimes).is_some()
+            }
+            _ => false,
+        } && self.input_text_drop_target_in_chain(&chain).is_some();
         let had_external_caret = self.edit.text_drag.drop_caret().is_some();
         let (next_aimed, need_hover, want_move) = if self.chain_is_stateful(&chain, &payload) {
             (None, !within_same, moved || meta_changed || self.commit.commits != over.checked_commit)
@@ -371,11 +381,12 @@ impl RuntimeCore {
         }
         let chain = self.drop_hit_chain(over.at);
         let target = self.drop_target_in_chain(&chain, Some(app.states_ref()), &over.payload);
-        let fb = self.evaluate_target_feedback(
+        let fb = self.evaluate_target_feedback_with_mimes(
             app.states_ref(),
             target.as_ref(),
             over.id,
             over.payload.paths_slice(),
+            over.payload.mimes_slice(),
             over.at,
             over.meta,
         );
@@ -403,11 +414,13 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn set_has_on_file_drag(&mut self, on: bool) { self.pointer.file_drag.has_window_hook = on; }
 
-    /// Returns `(has_file_targets, has_text_targets)` for the live, allowed view tree.
+    /// Returns `(has_file_targets, has_text_targets, has_mime_offer_targets)` for the live,
+    /// allowed view tree.
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), target_os = "ios", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-    #[doc(hidden)] pub fn drop_target_kinds(&self) -> (bool, bool) {
+    #[doc(hidden)] pub fn drop_target_kinds_all(&self) -> (bool, bool, bool) {
         let mut files = self.pointer.file_drag.has_window_hook;
         let mut text = false;
+        let mut mimes = false;
         for i in self.tree.walk_present() {
             if self.subtree_exiting(i) || !self.allowed(i) {
                 continue;
@@ -415,19 +428,27 @@ impl RuntimeCore {
             if let Some(d) = self.drop_spec(i) {
                 files |= d.takes_drop() || d.claims_rejects() || d.observes_within();
                 text |= d.takes_text_drop();
+                mimes |= d.takes_offer_drop();
             }
             text |= self.can_drop_text_into_input(i);
-            if files && text {
+            if files && text && mimes {
                 break;
             }
         }
+        (files, text, mimes)
+    }
+
+    /// Returns `(has_file_targets, has_text_targets)` for the live, allowed view tree.
+    #[cfg_attr(not(any(any(test, feature = "test-helpers"), target_os = "ios", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[doc(hidden)] pub fn drop_target_kinds(&self) -> (bool, bool) {
+        let (files, text, _) = self.drop_target_kinds_all();
         (files, text)
     }
 
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), target_os = "ios", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     #[doc(hidden)] pub fn has_drop_targets(&self) -> bool {
-        let (files, text) = self.drop_target_kinds();
-        files || text
+        let (files, text, mimes) = self.drop_target_kinds_all();
+        files || text || mimes
     }
 
     #[doc(hidden)] pub fn run_files(&mut self, app: &mut dyn AppDriver, event: FileEvent, tx: &mut Tx) -> bool {
@@ -458,6 +479,9 @@ impl RuntimeCore {
                     }
                     DropContent::Text(text) => {
                         self.run_drop_text(app, id, text, at, meta, operation, prev_override, tx)
+                    }
+                    DropContent::Offer(mimes) => {
+                        self.run_drop_offer(app, id, mimes, at, meta, operation, prev_override, tx)
                     }
                     DropContent::FilesAndText { paths, text } => {
                         let chain = self.drop_hit_chain(at);

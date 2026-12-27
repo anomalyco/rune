@@ -547,7 +547,7 @@ fn layer_shell_overlay_drop_interest_matches_targets_and_updates_on_sync_key_cha
     );
     rt.frame(0.0);
     let initial_interest = OverlayCore::layer_drop_interest(rt.core());
-    assert_eq!(initial_interest, DropInterest { files: false, text: true });
+    assert_eq!(initial_interest, DropInterest { files: false, text: true, mimes: false });
 
     let (client, server) = UnixStream::pair().expect("socketpair");
     let (log, mut tx, handle) =
@@ -662,7 +662,7 @@ fn layer_shell_overlay_drop_interest_matches_targets_and_updates_on_sync_key_cha
     rt.update(|s, _| s.allow_files = true);
     rt.frame(1.0 / 60.0);
     host.core.sync_layer_drop_interest(rt.core());
-    let files_only = DropInterest { files: true, text: false };
+    let files_only = DropInterest { files: true, text: false, mimes: false };
     assert_eq!(host.core.active_layer().unwrap().drop_interest(), files_only);
     {
         let layer = host.core.active_layer_mut().unwrap();

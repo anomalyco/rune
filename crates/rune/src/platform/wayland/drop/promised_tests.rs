@@ -477,7 +477,7 @@ fn promised_fallback_text_propagates_hover_emitted_and_text_only_window_skips_ur
 
     // Text-only registered window strips URI/promised fields in `route_enter`.
     let mut windows = WindowMap::default();
-    let tok = windows.register_with_interest(9, DropInterest { files: false, text: true });
+    let tok = windows.register_with_interest(9, DropInterest { files: false, text: true, mimes: false });
     let dual = make_offer(51, 3, &[URI_LIST_MIME, guard.mime(), "text/plain"]);
     let ev = route_enter(4, 9, (2.0, 3.0), windows.entry_info(9), false, Some(dual));
     let fx = step_vec(&mut seq, &mut state, ev);

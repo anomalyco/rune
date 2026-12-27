@@ -254,6 +254,7 @@ tx_cold_fields! {
             /// `AppHandle::*_url_scheme`: URL scheme status, claim, register, and restore requests.
             url_schemes: Vec<crate::open_url::scheme::Request>,
             drop_finishes: Vec<(crate::FileDragId, Option<crate::DragOperation>)>,
+            drop_read_ops: Vec<crate::el::drop::PendingDropReadOp>,
             /// Secondary windows sharing this runtime's `S` queued by [`Tx::open_shared_window`].
             shared_windows: Vec<SharedWindowRequest>,
             /// [`Tx::recheck_held_drag`]: element selectors whose active held drag should hear a
@@ -582,6 +583,7 @@ impl TxCold {
             || self.field_menu_resolution.is_some()
             || self.popup_menu_resolution.is_some()
             || !self.drop_finishes.is_empty()
+            || !self.drop_read_ops.is_empty()
             || self.recover_panic
             || !self.recover_panic_at.is_empty()
             || !self.retained_invalidations.is_empty()

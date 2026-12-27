@@ -10,14 +10,16 @@ use rune_x11::{self as x11, xproto::{self, EventMask}};
 
 use crate::event::WindowEvent;
 use crate::platform::x11::{
-    PositionDecision, X11DndAction, decode_xdnd_position_root, lookup_x11_promised_drag,
-    pack_dnd_drop_root, plan_dnd_enter_cleanup, unpack_dnd_drop_root,
+    PositionDecision, X11DndAction, X11DndOfferEvent, decode_xdnd_position_root,
+    lookup_x11_promised_drag, pack_dnd_drop_root, plan_dnd_enter_cleanup,
 };
 
 use super::connection::XConnection;
 use super::events::{PendingDndRequest, X11EventProcessor};
 use super::make_window_id;
 use super::window::X11WindowInner;
+
+mod offer;
 
 /// Maximum `text/uri-list` payload size read from `XdndSelection` (`1 MiB`).
 pub(crate) const MAX_DND_URI_LIST_BYTES: usize = 1024 * 1024;
@@ -35,6 +37,7 @@ pub(crate) fn xdnd_action_atom(atoms: &super::atoms::Atoms, action: X11DndAction
         X11DndAction::Copy => atoms.XdndActionCopy,
         X11DndAction::Move => atoms.XdndActionMove,
         X11DndAction::Link => atoms.XdndActionLink,
+        X11DndAction::Ask => atoms.XdndActionAsk,
         X11DndAction::Private => atoms.XdndActionPrivate,
     }
 }
@@ -100,6 +103,10 @@ pub(crate) struct Dnd {
     pub(crate) promised: Option<(Vec<PathBuf>, Arc<AtomicBool>)>,
     pub(crate) hover_emitted: bool,
     pub(crate) last_root_pos: Option<(i16, i16)>,
+    pub(crate) mime_names: Option<Vec<(String, xproto::Atom)>>,
+    pub(crate) offer_mode: bool,
+    pub(crate) offer_hover_emitted: bool,
+    pub(crate) last_action: Option<X11DndAction>,
 }
 
 impl Dnd {
@@ -114,6 +121,10 @@ impl Dnd {
             promised: None,
             hover_emitted: false,
             last_root_pos: None,
+            mime_names: None,
+            offer_mode: false,
+            offer_hover_emitted: false,
+            last_action: None,
         }
     }
 
@@ -126,6 +137,10 @@ impl Dnd {
         self.promised = None;
         self.hover_emitted = false;
         self.last_root_pos = None;
+        self.mime_names = None;
+        self.offer_mode = false;
+        self.offer_hover_emitted = false;
+        self.last_action = None;
     }
 
     pub(crate) fn selection_owner(&self) -> Option<xproto::Window> {
@@ -155,18 +170,7 @@ impl Dnd {
         target_window: xproto::Window,
         state: DndState,
     ) {
-        let atoms = self.xconn.atoms();
-        let (flags, action) = match state {
-            DndState::Accepted(act) => (1u32, xdnd_action_atom(atoms, act)),
-            DndState::Rejected => (0u32, x11::NONE),
-        };
-        self.xconn.send_client_msg(
-            target_window,
-            target_window,
-            atoms.XdndFinished,
-            EventMask::NO_EVENT,
-            [this_window, flags, action, 0, 0],
-        );
+        offer::send_xdnd_finished(&self.xconn, this_window, target_window, state);
     }
 
     pub(crate) fn get_type_list(&self, source_window: xproto::Window) -> Vec<xproto::Atom> {
@@ -312,54 +316,7 @@ fn decode_percent_utf8(input: &[u8]) -> Result<String, Utf8Error> {
     let s = std::str::from_utf8(&out)?;
     Ok(s.to_owned())
 }
-impl X11WindowInner {
-    pub(crate) fn clear_dnd_session(&self) {
-        self.dnd_hover_root.store(0, Ordering::Release);
-        self.dnd_drop_root.store(0, Ordering::Release);
-        if let Some((source, count)) = self.dnd_feedback.clear_session() {
-            send_xdnd_status_count(&self.xconn, self.xwindow, source, DndState::Rejected, count);
-            self.xconn.xcb().flush().ok();
-        }
-    }
 
-    pub(crate) fn set_dnd_feedback_managed(&self, managed: bool) {
-        self.dnd_feedback_managed.store(managed, Ordering::Release);
-        if !managed && let Some((source, count)) = self.dnd_feedback.take_pending() {
-            send_xdnd_status_count(&self.xconn, self.xwindow, source, DndState::Rejected, count);
-            self.xconn.xcb().flush().ok();
-        }
-    }
-
-    pub(crate) fn set_dnd_feedback(&self, accepted: bool, expected_gen: Option<u64>) {
-        self.set_dnd_feedback_action(accepted.then_some(X11DndAction::Private), expected_gen);
-    }
-
-    pub(crate) fn set_dnd_feedback_action(
-        &self,
-        action: Option<X11DndAction>,
-        expected_gen: Option<u64>,
-    ) {
-        if let Some((source, count, action)) =
-            self.dnd_feedback.set_feedback_action_for_gen(expected_gen, action)
-        {
-            let state = action.map_or(DndState::Rejected, DndState::Accepted);
-            send_xdnd_status_count(&self.xconn, self.xwindow, source, state, count);
-            self.xconn.xcb().flush().ok();
-        }
-    }
-
-    pub(crate) fn dnd_feedback_gen(&self) -> u64 {
-        self.dnd_feedback.generation()
-    }
-
-    pub(crate) fn dnd_hover_root_position(&self) -> Option<(i32, i32)> {
-        unpack_dnd_drop_root(self.dnd_hover_root.load(Ordering::Acquire))
-    }
-
-    pub(crate) fn dnd_drop_root_position(&self) -> Option<(i32, i32)> {
-        unpack_dnd_drop_root(self.dnd_drop_root.load(Ordering::Acquire))
-    }
-}
 
 impl X11EventProcessor {
     pub(crate) fn reset_dnd(&mut self) {
@@ -367,7 +324,14 @@ impl X11EventProcessor {
         self.pending_dnd_request = None;
     }
 
-    pub(crate) fn on_dnd_window_destroyed(&mut self, window: xproto::Window) {
+    pub(crate) fn on_dnd_window_destroyed(
+        &mut self,
+        window: xproto::Window,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
+    ) {
+        for w in windows.values().filter_map(Weak::upgrade) {
+            w.on_dnd_offer_source_destroyed(window);
+        }
         if let Some(req) = self.pending_dnd_request
             && (req.requestor == window || req.source == window)
         {
@@ -412,6 +376,12 @@ impl X11EventProcessor {
                 self.events_sink
                     .push_window_event(WindowEvent::HoveredFileCancelled, make_window_id(prev));
             }
+            if self.dnd.offer_hover_emitted
+                && let Some(prev) = prev_target
+                && let Some(prev_win) = windows.get(&prev).and_then(Weak::upgrade)
+            {
+                prev_win.push_dnd_offer_event(X11DndOfferEvent::Leave);
+            }
             if let Some(prev) = prev_target
                 && prev != ev.window
                 && let Some(prev_win) = windows.get(&prev).and_then(Weak::upgrade)
@@ -421,6 +391,7 @@ impl X11EventProcessor {
             self.reset_dnd();
             if let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) {
                 win.clear_dnd_session();
+                win.finish_dnd_offer(None);
             }
             self.dnd.version = Some(version);
             self.dnd.target_window = Some(ev.window);
@@ -444,9 +415,13 @@ impl X11EventProcessor {
         } else if ev.type_ == atoms.XdndLeave {
             let source = data[0];
             if self.dnd.source_window == Some(source) {
-                let emit_cancel = self.dnd.promised.is_none() || self.dnd.hover_emitted;
+                let emit_cancel = !self.dnd.offer_mode
+                    && (self.dnd.promised.is_none() || self.dnd.hover_emitted);
                 if let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) {
                     win.clear_dnd_session();
+                    if self.dnd.offer_hover_emitted {
+                        win.push_dnd_offer_event(X11DndOfferEvent::Leave);
+                    }
                 }
                 if let Some(req) = self.pending_dnd_request.filter(|r| r.for_drop) {
                     self.dnd.send_finished(req.requestor, req.source, DndState::Rejected);
@@ -481,16 +456,28 @@ impl X11EventProcessor {
         let pos_changed = self.dnd.last_root_pos != Some(pos);
         self.dnd.last_root_pos = Some(pos);
         let atoms = self.xconn.atoms();
-        let wants_uri = self
+        let has_uri = self
             .dnd
             .type_list
             .as_ref()
             .is_some_and(|list| list.contains(&atoms.TextUriList));
-        if !wants_uri {
+        let win = windows.get(&ev.window).and_then(Weak::upgrade);
+        let (wants_files, wants_mimes) =
+            win.as_ref().map_or((true, false), |w| w.dnd_offer_interest());
+        let action = offer::decode_xdnd_action(atoms, self.dnd.version.unwrap_or(0), data[4]);
+        let use_offer_mode = self.dnd.promised.is_none()
+            && wants_mimes
+            && (self.dnd.offer_mode || !has_uri || !wants_files);
+        if use_offer_mode && let Some(win) = win.as_ref() {
+            self.on_xdnd_offer_position(ev.window, source, pos, pos_changed, action, win);
+            return;
+        }
+        if !has_uri {
             self.dnd.send_status(ev.window, source, DndState::Rejected);
             self.xconn.xcb().flush().ok();
             return;
         }
+        self.dnd.last_action = action;
         if let Some((ref paths, _)) = self.dnd.promised {
             if !self.dnd.hover_emitted {
                 let wid = make_window_id(ev.window);
@@ -574,6 +561,13 @@ impl X11EventProcessor {
             }
             return;
         }
+        if self.dnd.offer_mode {
+            let drop_time =
+                if self.dnd.version.unwrap_or(0) >= 1 { data[2] } else { x11::CURRENT_TIME };
+            let win = windows.get(&ev.window).and_then(Weak::upgrade);
+            self.on_xdnd_offer_drop(ev.window, source, drop_time, win.as_deref());
+            return;
+        }
         if let Some((_, ref drop_released)) = self.dnd.promised {
             if self.pending_dnd_request.is_some_and(|req| req.for_drop) {
                 return;
@@ -653,6 +647,11 @@ impl X11EventProcessor {
         ev: &xproto::SelectionNotifyEvent,
         windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
+        if let Some(win) = windows.get(&ev.requestor).and_then(Weak::upgrade)
+            && win.on_dnd_offer_selection_notify(ev)
+        {
+            return;
+        }
         let Some(req) = self.pending_dnd_request else {
             return;
         };
@@ -725,6 +724,18 @@ impl X11EventProcessor {
             }
             None => Err(DndDataParseError::EmptyData),
         };
+        if matches!(
+            parsed,
+            Err(DndDataParseError::UnexpectedProtocol(_) | DndDataParseError::HostnameSpecified(_))
+        ) && let Some(win) = windows.get(&ev.requestor).and_then(Weak::upgrade)
+            && win.dnd_offer_interest().1
+            && let Some(pos) = self.dnd.last_root_pos
+        {
+            self.dnd.result = Some(parsed);
+            let action = self.dnd.last_action;
+            self.on_xdnd_offer_position(ev.requestor, req.source, pos, false, action, &win);
+            return;
+        }
         self.dnd.result = Some(parsed);
     }
 }

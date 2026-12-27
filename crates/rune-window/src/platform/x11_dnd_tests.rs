@@ -7,7 +7,9 @@ use super::{
     PendingStatus, PositionDecision, PositionOutcome, PromisedPositionStatus, X11DndFeedbackState,
     X11PromisedDragGuard, decode_xdnd_position_root, lookup_x11_promised_drag, pack_dnd_drop_root,
     plan_dnd_enter_cleanup, unpack_dnd_drop_root, x11_promised_drop_accepted,
-    x11_promised_position_status,
+    x11_promised_position_status, ActiveX11Read, ActiveX11ReadPhase, OpenX11Offer,
+    X11_DND_READ_IDLE_TIMEOUT, X11DndAction, X11DndOfferChannel, X11DndOfferEvent,
+    X11DndReadError, X11IncrReceiver, X11IncrStep, matches_x11_offer_notify, x11_dnd_long_length,
 };
 
 #[test]
@@ -212,4 +214,77 @@ fn feedback_state_tracks_and_resets_chosen_xdnd_action() {
     let _ = state.clear_session();
     assert_eq!(state.explicit_action(), None);
     assert_eq!(state.action(), X11DndAction::Private);
+}
+
+#[test]
+fn incr_receiver_enforces_byte_cap_and_reassembles_chunks() {
+    let mut rx = X11IncrReceiver::new(5);
+    assert_eq!(rx.push_chunk(b"ab"), X11IncrStep::NeedMore);
+    assert_eq!(rx.push_chunk(b"cde"), X11IncrStep::NeedMore);
+    assert_eq!(rx.push_chunk(b""), X11IncrStep::Complete);
+    assert_eq!(rx.into_bytes(), b"abcde");
+
+    let mut over = X11IncrReceiver::new(4);
+    assert_eq!(over.push_chunk(b"abc"), X11IncrStep::NeedMore);
+    assert_eq!(over.push_chunk(b"de"), X11IncrStep::TooLarge);
+    assert!(over.into_bytes().is_empty());
+
+    let mut empty = X11IncrReceiver::new(0);
+    assert_eq!(empty.push_chunk(b""), X11IncrStep::Complete);
+    assert!(empty.into_bytes().is_empty());
+
+    assert_eq!(x11_dnd_long_length(0), 1);
+    assert_eq!(x11_dnd_long_length(4), 2);
+    assert_eq!(x11_dnd_long_length(5), 3);
+    assert!(matches_x11_offer_notify(10, 20, 0, 10, 20, 999));
+    assert!(matches_x11_offer_notify(10, 20, 50, 10, 0, 50));
+    assert!(!matches_x11_offer_notify(10, 20, 50, 10, 21, 50));
+    assert!(!matches_x11_offer_notify(10, 20, 50, 10, 20, 51));
+}
+
+#[test]
+fn offer_channel_coalesces_moves_cancels_and_expires_idle_reads() {
+    let mut ch = X11DndOfferChannel::default();
+    assert!(ch.wants_files && !ch.wants_mimes);
+    ch.push_event(X11DndOfferEvent::Move { root_pos: (1, 2), action: Some(X11DndAction::Copy) });
+    ch.push_event(X11DndOfferEvent::Move { root_pos: (3, 4), action: Some(X11DndAction::Ask) });
+    assert_eq!(
+        ch.events,
+        vec![X11DndOfferEvent::Move { root_pos: (3, 4), action: Some(X11DndAction::Ask) }]
+    );
+    ch.events.clear();
+
+    let now = rune_core::time::now();
+    ch.open = Some(OpenX11Offer { source: 42, time: 7, mimes: vec![("image/png".into(), 99)] });
+    ch.active_read = Some(ActiveX11Read {
+        read_id: 1,
+        target: 99,
+        prop: 123,
+        time: 7,
+        max_bytes: 16,
+        phase: ActiveX11ReadPhase::WaitingNotify,
+        deadline: now + X11_DND_READ_IDLE_TIMEOUT,
+    });
+    assert_eq!(ch.poll_timeout(now), None);
+    assert_eq!(ch.poll_timeout(now + X11_DND_READ_IDLE_TIMEOUT), Some(123));
+    assert!(ch.open.is_some(), "timeout leaves offer open for fallback MIME reads");
+    assert_eq!(
+        ch.events.pop(),
+        Some(X11DndOfferEvent::ReadResult { read_id: 1, result: Err(X11DndReadError::TimedOut) })
+    );
+
+    ch.active_read = Some(ActiveX11Read {
+        read_id: 2,
+        target: 99,
+        prop: 124,
+        time: 7,
+        max_bytes: 16,
+        phase: ActiveX11ReadPhase::Incr(X11IncrReceiver::new(16)),
+        deadline: now + X11_DND_READ_IDLE_TIMEOUT,
+    });
+    assert_eq!(ch.take_open(), (Some(42), Some(124)));
+    assert_eq!(
+        ch.events.pop(),
+        Some(X11DndOfferEvent::ReadResult { read_id: 2, result: Err(X11DndReadError::Cancelled) })
+    );
 }

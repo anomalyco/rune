@@ -571,6 +571,10 @@ impl RuntimeCore {
                 edit_cb!(take_clipboard_formats_read, id, formats)
             }
             Action::ClipboardFormatRead(id, data) => edit_cb!(take_clipboard_format_read, id, data),
+            Action::DropFormatRead(f, result) => {
+                f(app.states(), result, one);
+                true
+            }
             Action::FileDialog(id, result) => self.run_file_dialog(app, id, result, one),
             Action::UserPresence(id, result) => self.run_user_presence(app, id, result, one),
             Action::SubtreeCapture(id, result) => self.run_subtree_capture(app, id, result, one),

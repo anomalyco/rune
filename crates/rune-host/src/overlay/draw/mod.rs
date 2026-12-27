@@ -341,7 +341,7 @@ impl OverlayCore {
         rt: &RuntimeCore,
     ) -> crate::platform::wayland::drop::types::DropInterest {
         let (files, text) = rt.drop_target_kinds();
-        crate::platform::wayland::drop::types::DropInterest { files, text }
+        crate::platform::wayland::drop::types::DropInterest { files, text, mimes: false }
     }
 
     /// Syncs the overlay's computed `DropInterest` to its live or pending Wayland layer surface

@@ -88,7 +88,7 @@ pub use direction::Direction;
 #[doc(hidden)] pub use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_shadows, mirror_side, mirror_visual, step as step_direction};
 #[cfg(any(feature = "a11y-tree", feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use direction::flatten_lang_ranges;
-pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};
+pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, DropOffer, DropReadError, DropReadRequest, FileDragId};
 #[doc(hidden)] pub use drop::{DropHoverFn, DropSpec};
 pub use focus::{FocusGroupAxis, FocusGroupMove};
 #[doc(hidden)] pub use focus::{FocusFollows, FocusSpec, ModalSpec, PressFocus};
