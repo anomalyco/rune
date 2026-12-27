@@ -1,0 +1,1 @@
+- **Encapsulate `image_pages` internals and replace Windows `__ImageBase` with `GetModuleHandleExW` (`rune-host`, `rune-update`).** Keep `Image` fields, OS adapter submodules, and `run` private inside `rune_host::platform::image_pages`, and use `GetModuleHandleExW` with validated PE header parsing on Windows instead of `__ImageBase` (#12124).

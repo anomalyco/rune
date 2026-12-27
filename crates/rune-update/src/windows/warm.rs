@@ -20,12 +20,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-use rune_win32::Win32::Foundation::{CloseHandle, HANDLE};
+use rune_win32::Win32::Foundation::{CloseHandle, HANDLE, HMODULE};
 use rune_win32::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE,
 };
-use rune_win32::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+use rune_win32::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW,
+};
 use rune_win32::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
@@ -76,11 +79,28 @@ unsafe extern "system" {
     fn UnmapViewOfFile(base: *const c_void) -> i32;
 }
 
+/// Resolves the mapped PE image base of the module this code is compiled into (either the `.exe`
+/// in a single-binary build or the companion `.dll` in a thin-launcher build) via
+/// `GetModuleHandleExW` so the returned pointer carries full OS image provenance instead of a
+/// 1-byte `static __ImageBase: u8` bound.
 #[allow(unsafe_code)]
-unsafe extern "C" {
-    /// Linker-synthesized symbol at byte 0 of the PE image this code is compiled into (either the
-    /// `.exe` in a single-binary build or the companion `.dll` in a thin-launcher build).
-    static __ImageBase: u8;
+fn current_module_base() -> Option<*const u8> {
+    static MODULE_ANCHOR: u8 = 0;
+    let mut module: HMODULE = core::ptr::null_mut();
+    // SAFETY: `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` resolves the module containing
+    // `&raw const MODULE_ANCHOR`, `UNCHANGED_REFCOUNT` avoids incrementing the module refcount,
+    // and `module` is a valid out-pointer.
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (&raw const MODULE_ANCHOR).cast::<u16>(),
+            &raw mut module,
+        )
+    };
+    if ok == 0 || module.is_null() {
+        return None;
+    }
+    Some(module.cast::<u8>().cast_const())
 }
 
 /// RAII wrapper for a Win32 file-mapping kernel handle (`CreateFileMappingW`).
@@ -116,7 +136,7 @@ impl Drop for MapViewGuard {
 #[derive(Clone, Copy)]
 struct MappedBase(*const u8);
 
-// SAFETY: Points to a process-lifetime mapped PE module (`__ImageBase` or `GetModuleHandleW(null)`).
+// SAFETY: Points to a process-lifetime mapped PE module (`GetModuleHandleW` / `GetModuleHandleExW`).
 #[allow(unsafe_code)]
 unsafe impl Send for MappedBase {}
 
@@ -273,8 +293,9 @@ fn current_loaded_modules() -> Vec<(MappedBase, Option<String>)> {
     if !exe_base.is_null() {
         bases.push(exe_base);
     }
-    let self_base = &raw const __ImageBase;
-    if !self_base.is_null() && !bases.contains(&self_base) {
+    if let Some(self_base) = current_module_base()
+        && !bases.contains(&self_base)
+    {
         bases.push(self_base);
     }
     bases
@@ -289,7 +310,7 @@ fn current_loaded_modules() -> Vec<(MappedBase, Option<String>)> {
 #[allow(unsafe_code)]
 fn module_path(base: *const u8) -> Option<PathBuf> {
     let mut buf = [0u16; 1024];
-    // SAFETY: `base` is a valid module handle from `GetModuleHandleW` / `__ImageBase`.
+    // SAFETY: `base` is a valid module handle from `GetModuleHandleW` / `GetModuleHandleExW`.
     let len =
         unsafe { GetModuleFileNameW(base.cast_mut().cast(), buf.as_mut_ptr(), buf.len() as u32) }
             as usize;
@@ -308,6 +329,9 @@ fn parse_pe_ro_section_ranges(
     total_len: usize,
     virtual_layout: bool,
 ) -> Option<Vec<(usize, usize)>> {
+    if header.get(0..2) != Some(b"MZ") {
+        return None;
+    }
     let u16_at = |off: usize| -> Option<u16> {
         let end = off.checked_add(2)?;
         let bytes: [u8; 2] = header.get(off..end)?.try_into().ok()?;
@@ -320,12 +344,16 @@ fn parse_pe_ro_section_ranges(
     };
 
     let pe = usize::try_from(u32_at(0x3c)?).ok()?;
-    if pe.checked_add(24 + 60)? > header.len() || u32_at(pe)? != u32::from_le_bytes(*b"PE\0\0") {
+    let opt_start = pe.checked_add(24)?;
+    if opt_start.checked_add(60)? > header.len() || u32_at(pe)? != u32::from_le_bytes(*b"PE\0\0") {
         return None;
     }
     let count = usize::from(u16_at(pe.checked_add(6)?)?);
     let optional = usize::from(u16_at(pe.checked_add(20)?)?);
-    let table = pe.checked_add(24)?.checked_add(optional)?;
+    if virtual_layout && optional < 60 {
+        return None;
+    }
+    let table = opt_start.checked_add(optional)?;
     let table_bytes = count.checked_mul(40)?;
     if table.checked_add(table_bytes)? > header.len() {
         return None;
@@ -491,11 +519,17 @@ mod tests {
     #[test]
     fn crafted_overflowing_pe_headers_return_none_without_panic() {
         let mut buf = vec![0u8; 4096];
+        buf[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        // Missing DOS "MZ" magic rejected.
+        assert!(parse_pe_ro_section_ranges(&buf, buf.len(), false).is_none());
+
+        buf[0..2].copy_from_slice(b"MZ");
         buf[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(parse_pe_ro_section_ranges(&buf, buf.len(), false).is_none());
         assert!(parse_pe_ro_section_ranges(&buf, 0, true).is_none());
 
-        // Valid PE signature at 0x80 but overflowing section table count/optional size.
+        // Valid MZ + PE signature at 0x80 but overflowing section table count/optional size.
         buf[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
         buf[0x80..0x84].copy_from_slice(b"PE\0\0");
         buf[0x86..0x88].copy_from_slice(&u16::MAX.to_le_bytes());
