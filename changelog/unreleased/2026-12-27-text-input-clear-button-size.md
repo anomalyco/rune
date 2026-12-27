@@ -1,0 +1,1 @@
+- `TextInput::clear_button` now uses customized `Metrics::icon_button` regular size and radius and clamps its side to the field's height instead of always drawing 28 pt square. Fixes #11980.

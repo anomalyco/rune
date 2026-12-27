@@ -1,6 +1,6 @@
 use rune::{Color, El, Icon, RichStyle, Span, TextEdit, TextStyle, Tx, el, icon, row};
 
-use crate::{Acts, FocusRingMetrics, Kit, State, headless};
+use crate::{Acts, ControlSize, FocusRingMetrics, Kit, State, headless};
 
 use super::{ActionButton, EditActs, action_button, editor_input_spec, field_shell, trailing_slot};
 
@@ -289,7 +289,24 @@ impl TextInput {
                     Some(label) => (label.clone(), Some(label)),
                     None => (rune::labels::label(rune::Label::Clear), None),
                 };
-                (label, help, k.glyph.clear, 28.0, k.radius.md)
+                let glyph_delta = k.text_size(16.0) - 16.0;
+                let custom_ib = k.metrics.icon_button.is_some_and(|ib| {
+                    let scale = k.text_scale();
+                    let def = crate::IconButtonMetrics::kit(k).regular;
+                    let expected_icon = (def.icon as f64 * scale as f64) as f32;
+                    let expected_size = (def.size as f64 + (expected_icon as f64 - def.icon as f64)) as f32;
+                    (ib.regular.size - expected_size).abs() > 1e-3
+                        || (ib.regular.icon - expected_icon).abs() > 1e-3
+                        || (ib.regular.radius - def.radius).abs() > 1e-3
+                });
+                let (raw_side, radius) = if custom_ib {
+                    let ib = k.raw_icon_button_metrics(ControlSize::Regular);
+                    (ib.size, ib.radius)
+                } else {
+                    (28.0 + glyph_delta, k.radius.md)
+                };
+                let side = raw_side.min(height.max(0.0)) - glyph_delta;
+                (label, help, k.glyph.clear, side, radius)
             } else {
                 (rune::labels::label(rune::Label::Copy), None, k.glyph.copy, 20.0, k.radius.sm)
             };
