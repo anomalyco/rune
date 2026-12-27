@@ -22,7 +22,7 @@ use crate::window::{CursorGrabMode, Fullscreen, WindowButtons, WindowLevel};
 use super::connection::{bounded_property_long_length, take_bounded_property_bytes};
 use super::cursor::plan_put_image_row_band;
 use super::dnd::MAX_DND_URI_LIST_BYTES;
-use super::event_loop::{restore_scratch, should_drain_ime};
+use super::event_loop::{restore_scratch, root_xinput_event_mask, should_drain_ime};
 use super::events::{
     MAP_CLEAR_OCCLUSION_MASK, VISIBILITY_FULLY_OBSCURED, apply_configure_notify_state,
     apply_map_notify_state, apply_reparent_notify_state, apply_unmap_notify_state,
@@ -581,4 +581,22 @@ fn visibility_notify_obscured_tracks_occlusion_separately_from_minimized_and_cle
     assert_eq!(hidden.load(Ordering::Acquire) & (HIDDEN_MASK | OCCLUDED_OBSCURED), 0);
     assert_eq!(update_hidden_flag(&hidden, MAP_CLEAR_OCCLUSION_MASK, false), Some(false));
     assert_eq!(hidden.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn root_xinput_event_mask_always_tracks_hierarchy_and_device_changes() {
+    use rune_x11::xinput::XIEventMask;
+
+    let base = XIEventMask::HIERARCHY | XIEventMask::DEVICE_CHANGED;
+    assert_eq!(root_xinput_event_mask(false), base);
+
+    let with_raw = root_xinput_event_mask(true);
+    assert_eq!(
+        with_raw,
+        base | XIEventMask::RAW_MOTION
+            | XIEventMask::RAW_BUTTON_PRESS
+            | XIEventMask::RAW_BUTTON_RELEASE
+            | XIEventMask::RAW_KEY_PRESS
+            | XIEventMask::RAW_KEY_RELEASE,
+    );
 }
