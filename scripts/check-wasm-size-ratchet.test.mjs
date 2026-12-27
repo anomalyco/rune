@@ -7,6 +7,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+    BASELINE_SCHEMA,
+    DEFAULT_BASELINE_PATH,
     allowedDelta,
     buildBaseline,
     compareAgainstBaseline,
@@ -15,6 +17,7 @@ import {
 } from './check-wasm-size-ratchet.mjs';
 
 const CLI = resolve(fileURLToPath(new URL('./check-wasm-size-ratchet.mjs', import.meta.url)));
+const REPO_BASELINE = resolve(fileURLToPath(new URL(`../${DEFAULT_BASELINE_PATH}`, import.meta.url)));
 
 function makeReport({
     raw = 5_000_000,
@@ -204,4 +207,36 @@ test('CLI supports --allow-missing-baseline, --write-candidate, --update, --summ
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
+});
+
+test('checked-in perf/wasm-size-baseline.json is valid and catches +100 KiB in rune_runtime_paint', () => {
+    assert.equal(existsSync(REPO_BASELINE), true, `missing ${DEFAULT_BASELINE_PATH}`);
+    const baseline = JSON.parse(readFileSync(REPO_BASELINE, 'utf8'));
+    assert.equal(baseline.schema, BASELINE_SCHEMA);
+    assert.equal(baseline.package, 'kit-gallery');
+    assert.ok(baseline.modules?.main?.raw > 0);
+    assert.ok(baseline.modules?.main?.brotli > 0);
+    const crateNames = Object.keys(baseline.crates ?? {});
+    assert.ok(crateNames.length > 20, 'expected uncapped per-crate baseline');
+    assert.deepEqual(
+        crateNames,
+        [...crateNames].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+        'expected baseline crates to stay sorted',
+    );
+    assert.ok(baseline.crates.rune_runtime > 0);
+    assert.ok(baseline.crates.rune_runtime_paint > 0);
+
+    const makeFromBaseline = (paintDelta = 0) => makeReport({
+        raw: baseline.modules.main.raw + paintDelta,
+        brotli: baseline.modules.main.brotli,
+        crates: crateNames.map((crate) => ({
+            crate,
+            bytes: baseline.crates[crate] + (crate === 'rune_runtime_paint' ? paintDelta : 0),
+        })),
+    });
+
+    assert.equal(compareAgainstBaseline(makeFromBaseline(0), baseline).ok, true);
+    const grown = compareAgainstBaseline(makeFromBaseline(100 * 1024), baseline);
+    assert.equal(grown.ok, false);
+    assert.ok(grown.regressions.some((r) => r.kind === 'crate' && r.name === 'rune_runtime_paint' && r.delta === 102_400));
 });

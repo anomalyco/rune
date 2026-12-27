@@ -3,11 +3,11 @@ name: wasm size
 # Per-crate and per-module WebAssembly size ratchet on `examples/kit-gallery`
 # (`scripts/web-build.sh kit-gallery --size --no-html --report-json`).
 #
-# Because fat-LTO `codegen-units=1` + `wasm-opt` is much heavier than the fast PR compile checks
-# in `check.yml`, this workflow runs on a SHA-gated 6-hourly schedule on `dev`, on manual
-# `workflow_dispatch`, and on pull requests carrying the `wasm-size` label. When
-# `perf/wasm-size-baseline.json` is not yet committed, it skips enforcement cleanly and uploads
-# `wasm-size-baseline.candidate.json` as an artifact so the baseline can be seeded from CI.
+# Because fat-LTO `codegen-units=1` + `wasm-opt` (~9 min) is roughly twice as slow as the fast PR
+# compile checks in `check.yml`, this workflow runs on a SHA-gated 6-hourly schedule on `dev`, on
+# manual `workflow_dispatch`, and on pull requests carrying the `wasm-size` label. It enforces
+# `perf/wasm-size-baseline.json` (failing closed if missing or over threshold) and uploads
+# `wasm-size-baseline.candidate.json` as an artifact so PRs can refresh or tighten the baseline.
 on:
   schedule:
     - cron: "30 */6 * * *"
@@ -101,7 +101,6 @@ jobs:
             --report "$RUNNER_TEMP/wasm-size/kit-gallery-report.json" \
             --baseline perf/wasm-size-baseline.json \
             --package kit-gallery \
-            --allow-missing-baseline \
             --write-candidate "$RUNNER_TEMP/wasm-size/wasm-size-baseline.candidate.json" \
             --summary "$GITHUB_STEP_SUMMARY"
       - name: Upload wasm size report and candidate baseline

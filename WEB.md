@@ -83,11 +83,13 @@ node scripts/check-wasm-size-ratchet.mjs --report target/kit-gallery-report.json
 node scripts/check-wasm-size-ratchet.mjs --report target/kit-gallery-report.json --baseline perf/wasm-size-baseline.json --package kit-gallery --update
 ```
 
-In CI, `.github/workflows/wasm-size.yml` runs this check on `examples/kit-gallery` on a SHA-gated
-6-hourly schedule on `dev`, on manual `workflow_dispatch`, and on pull requests labeled
-`wasm-size` (keeping fat-LTO builds off ordinary PR checks). Each run uploads the JSON report and
-`wasm-size-baseline.candidate.json` as the `wasm-size-kit-gallery` artifact, and passes
-`--allow-missing-baseline` until `perf/wasm-size-baseline.json` is seeded.
+In CI, `.github/workflows/wasm-size.yml` enforces `perf/wasm-size-baseline.json` on
+`examples/kit-gallery` on a SHA-gated 6-hourly schedule on `dev`, on manual `workflow_dispatch`,
+and on pull requests labeled `wasm-size` (keeping the ~9-minute fat-LTO build off ordinary PR
+checks). The check fails closed if the baseline is missing or any module or crate exceeds the
+threshold, and reports shrinks past threshold without blocking. Each run uploads the JSON report
+and `wasm-size-baseline.candidate.json` as the `wasm-size-kit-gallery` artifact so you can copy
+the candidate into `perf/wasm-size-baseline.json` when intentionally growing or tightening it.
 
 ### Panic strings and formatting code (stable vs nightly)
 
