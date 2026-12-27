@@ -539,7 +539,7 @@ impl DevicePipelineCache {
                 let shader = built.shader.clone().unwrap_or_else(|| {
                     crate::dxbc::Shaders::from_windfoil_wgsl(&device, super::windfoil_wgsl())
                 });
-                #[cfg(any(target_os = "linux", target_os = "android"))]
+                #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
                 {
                     c.submit_fill_pipeline_warmup(uber_key, device.clone(), built.layout.clone(), shader);
                     if c.join_fill_pipeline(uber_key).is_none() || cancel.load(Ordering::Acquire) {
@@ -547,7 +547,7 @@ impl DevicePipelineCache {
                         return WarmWorkResult::Failed;
                     }
                 }
-                #[cfg(all(any(test, feature = "test-hooks"), not(any(target_os = "linux", target_os = "android"))))]
+                #[cfg(all(any(test, feature = "test-hooks"), not(any(target_os = "linux", target_os = "android", target_os = "windows"))))]
                 {
                     let Ok(fill_pipe) = crate::shader_check::checked_sync(&device, || {
                         crate::fill::FillPass::build_pipeline(&device, &built.layout, &shader)

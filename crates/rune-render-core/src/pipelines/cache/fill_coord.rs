@@ -751,6 +751,8 @@ mod native {
     any(target_os = "linux", target_os = "android", test)
 ))]
 pub(crate) use approval::FillApprovalGuard;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+pub(crate) use approval::should_warm_fill_pipeline;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use native::*;
 
