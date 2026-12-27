@@ -10,7 +10,9 @@
 #![allow(non_upper_case_globals)]
 #![forbid(unsafe_code)]
 
-use rune_core::com::ComResult;
+use core::fmt::Write;
+
+use rune_core::com::{BStr, ComResult};
 use rune_win32::Win32::UI::Accessibility::*;
 
 use crate::text::TextPosition;
@@ -22,7 +24,7 @@ use super::embedded::{
 };
 use super::embedded_move::{Atom, as_text_ep, finish_run_move, make_pos, next_atom, prev_atom, signed_moved};
 use super::text_move::{State, back_to_unit_start, move_backward, move_forward_to_end, move_forward_to_start};
-use super::util::element_not_available;
+use super::util::{StringBuffer, WideString, element_not_available};
 
 #[derive(Clone, Copy)]
 pub(super) enum UnitPos<'a> {
@@ -59,6 +61,52 @@ pub(super) fn is_value_embedded(node: &NodeRef<'_>) -> bool {
                 | Role::SpinButton
                 | Role::ComboBox
         )
+}
+
+/// Nearest enclosing `Role::Heading` strictly below `root_id`, if any.
+pub(super) fn enclosing_heading<'a>(node: &NodeRef<'a>, root_id: NodeId) -> Option<NodeRef<'a>> {
+    let mut cur = node.parent();
+    while let Some(anc) = cur {
+        if anc.id() == root_id {
+            return None;
+        }
+        if anc.role() == Role::Heading {
+            return Some(anc);
+        }
+        cur = anc.parent();
+    }
+    None
+}
+
+/// Text returned by `ITextRangeProvider::GetText` for a single embedded control range.
+///
+/// Non-heading and value-bearing controls return `""` (while keeping `offset 0 < 1` non-collapsed)
+/// so NVDA's Elements List and `UIAWebTextInfo` fall back to `obj.name` / `obj.value` without
+/// literal `U+FFFC` or double-speaking. Non-value controls inside a `Role::Heading` (such as an
+/// accordion trigger button) return their accessible label (falling back to the heading's label)
+/// because NVDA's Elements List reads `textInfo.text.strip()` for headings without falling back to
+/// `obj.name`.
+pub(super) fn single_embedded_text(
+    node: &NodeRef<'_>,
+    root_id: NodeId,
+    non_collapsed: bool,
+    max_length: i32,
+) -> ComResult<BStr> {
+    if non_collapsed
+        && max_length != 0
+        && !is_value_embedded(node)
+        && let Some(heading) = enclosing_heading(node, root_id)
+        && let Some(text) = node
+            .label()
+            .filter(|s| !s.is_empty())
+            .or_else(|| heading.label().filter(|s| !s.is_empty()))
+    {
+        let mut buffer = StringBuffer::acquire();
+        let mut result = WideString::new(&mut buffer);
+        result.write_str(&text).ok();
+        return result.to_bstr_max(max_length);
+    }
+    BStr::from_wide(&[])
 }
 
 pub(super) fn container_range_state(

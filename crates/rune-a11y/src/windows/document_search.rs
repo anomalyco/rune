@@ -233,6 +233,133 @@ fn find_subslice(
     last_match
 }
 
+/// Finds the first (or last when `backward`) `UIA_StyleIdAttributeId` span matching `want` across
+/// both `Role::TextRun`s and textless embedded controls inside `[rs, re)`.
+///
+/// Contiguous matching text runs still merge across empty intermediate runs, while embedded
+/// controls inside distinct `Role::Heading` ancestors stay separate so callers can step through
+/// adjacent button-wrapped headings (such as collapsed accordion items) one by one.
+fn find_doc_style_span<'a>(
+    tree: &'a crate::A11yTree,
+    root: NodeRef<'a>,
+    rs: &super::embedded::ResolvedEp<'a>,
+    re: &super::embedded::ResolvedEp<'a>,
+    empty_runs: bool,
+    want: i32,
+    backward: bool,
+) -> ComResult<Option<super::text_move::State>> {
+    use super::doc_unit::enclosing_heading;
+    use super::embedded::{DocEndpoint, ResolvedEp, ep_key, normalize_state};
+    use super::embedded_move::{Atom, as_text_ep, make_pos, next_atom};
+
+    let root_id = root.id();
+    let (sk, ek) = (ep_key(tree, &root, rs), ep_key(tree, &root, re));
+    if sk >= ek {
+        return Ok(None);
+    }
+    let mut cur = match rs {
+        ResolvedEp::DocStart(_) => next_atom(tree, &root, root, true),
+        ResolvedEp::DocEnd(_) => return Ok(None),
+        ResolvedEp::Embedded { child, offset, .. } => {
+            if *offset == 0 {
+                Some(Atom::Emb(*child))
+            } else {
+                next_atom(tree, &root, *child, false)
+            }
+        }
+        ResolvedEp::Text(p) => {
+            let n = p.inner.node;
+            let len = n.data().character_lengths().len();
+            if n.id() == root_id {
+                next_atom(tree, &root, root, true)
+            } else if n.role() == Role::TextRun && p.inner.character_index < len {
+                Some(Atom::Run(n, len))
+            } else {
+                next_atom(tree, &root, n, false)
+            }
+        }
+    };
+    let mut current: Option<(DocEndpoint, DocEndpoint, bool, Option<NodeId>)> = None;
+    let mut last_done: Option<(DocEndpoint, DocEndpoint)> = None;
+    while let Some(atom) = cur {
+        let (node, is_emb, seg, stop_after) = match atom {
+            Atom::Emb(node) => {
+                let mut stop = false;
+                if ek.0 == 0 {
+                    let np = node.relative_index_path(root_id);
+                    if np > ek.1 || (np == ek.1 && ek.2 == 0 && ek.3 == 0) {
+                        break;
+                    }
+                    stop = np == ek.1;
+                }
+                let s = DocEndpoint::Embedded { child: node.id(), offset: 0 };
+                let e = DocEndpoint::Embedded { child: node.id(), offset: 1 };
+                (node, true, Some((s, e)), stop)
+            }
+            Atom::Run(node, len) => {
+                let np = if sk.0 == 0 || ek.0 == 0 {
+                    node.relative_index_path(root_id)
+                } else {
+                    Vec::new()
+                };
+                let start_idx = if sk.0 == 0 && np == sk.1 { sk.2.min(len) } else { 0 };
+                let (end_idx, stop) = if ek.0 == 0 {
+                    if np > ek.1 {
+                        break;
+                    } else if np == ek.1 {
+                        (ek.2.min(len), true)
+                    } else {
+                        (len, false)
+                    }
+                } else {
+                    (len, false)
+                };
+                let seg = (start_idx < end_idx).then(|| {
+                    (
+                        as_text_ep(make_pos(root, node, start_idx)),
+                        as_text_ep(make_pos(root, node, end_idx)),
+                    )
+                });
+                (node, false, seg, stop)
+            }
+        };
+        if let Some((s_ep, e_ep)) = seg {
+            if style_id_for_node(&node, root_id) == want {
+                let heading = enclosing_heading(&node, root_id).map(|h| h.id());
+                let can_merge = current.as_ref().is_some_and(|&(_, _, prev_emb, prev_h)| {
+                    (!prev_emb && !is_emb) || prev_h == heading
+                });
+                if can_merge && let Some(open) = &mut current {
+                    open.1 = e_ep;
+                    open.2 |= is_emb;
+                } else {
+                    if let Some((ds, de, _, _)) = current.take() {
+                        if !backward {
+                            return normalize_state(tree, root_id, ds, de, empty_runs).map(Some);
+                        }
+                        last_done = Some((ds, de));
+                    }
+                    current = Some((s_ep, e_ep, is_emb, heading));
+                }
+            } else if let Some((ds, de, _, _)) = current.take() {
+                if !backward {
+                    return normalize_state(tree, root_id, ds, de, empty_runs).map(Some);
+                }
+                last_done = Some((ds, de));
+            }
+        }
+        if stop_after {
+            break;
+        }
+        cur = next_atom(tree, &root, node, false);
+    }
+    current
+        .map(|(s, e, _, _)| (s, e))
+        .or(last_done)
+        .map(|(s, e)| normalize_state(tree, root_id, s, e, empty_runs))
+        .transpose()
+}
+
 impl PlatformRange {
     pub(super) fn find_attribute(
         &self,
@@ -254,6 +381,18 @@ impl PlatformRange {
                         _ => false,
                     };
                 let out = if matched { self.clone().into_com().into_raw() } else { ptr::null_mut() };
+                return Ok(Ok(out));
+            }
+            if id == UIA_StyleIdAttributeId {
+                let Some(want) = variant_i32(value) else {
+                    return Ok(Ok(ptr::null_mut()));
+                };
+                let rs = super::embedded::resolve_ep(tree, root, start)?;
+                let re = super::embedded::resolve_ep(tree, root, end)?;
+                let out = match find_doc_style_span(tree, root, &rs, &re, empty_runs, want, backward)? {
+                    Some(st) => PlatformRange::new_state(&self.context, st).into_com().into_raw(),
+                    None => ptr::null_mut(),
+                };
                 return Ok(Ok(out));
             }
             if empty_runs {
@@ -291,21 +430,40 @@ impl PlatformRange {
                 })
             });
         }
+        if id == UIA_StyleIdAttributeId {
+            let Some(want) = variant_i32(value) else {
+                return Ok(ptr::null_mut());
+            };
+            return self.with_tree(|tree| {
+                let range = self.upgrade_for_read(tree)?;
+                let root = *range.node();
+                if matches!(root.role(), Role::Document | Role::RootWebArea) {
+                    let rs = super::embedded::ResolvedEp::Text(range.start());
+                    let re = super::embedded::ResolvedEp::Text(range.end());
+                    let out = match find_doc_style_span(tree, root, &rs, &re, false, want, backward)? {
+                        Some(st) => PlatformRange::new_state(&self.context, st).into_com().into_raw(),
+                        None => ptr::null_mut(),
+                    };
+                    return Ok(out);
+                }
+                let root_id = root.id();
+                let found = find_matching_attr_span(
+                    &range,
+                    |run| style_id_for_node(run, root_id) == want,
+                    backward,
+                );
+                Ok(match found {
+                    Some(sub) => PlatformRange::new(&self.context, sub).into_com().into_raw(),
+                    None => ptr::null_mut(),
+                })
+            });
+        }
         self.read(|range| {
             let found = match id {
                 UIA_IsReadOnlyAttributeId => {
                     let Some(want) = variant_bool(value) else { return Ok(ptr::null_mut()) };
                     (!range.is_degenerate() && range.node().is_read_only() == want)
                         .then_some(range)
-                }
-                UIA_StyleIdAttributeId => {
-                    let Some(want) = variant_i32(value) else { return Ok(ptr::null_mut()) };
-                    let root_id = range.node().id();
-                    find_matching_attr_span(
-                        &range,
-                        |run| style_id_for_node(run, root_id) == want,
-                        backward,
-                    )
                 }
                 UIA_CultureAttributeId => {
                     let Some(want) = variant_i32(value) else { return Ok(ptr::null_mut()) };

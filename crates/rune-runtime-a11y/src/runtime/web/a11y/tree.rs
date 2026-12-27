@@ -123,6 +123,17 @@ fn test_id_div(path: &str, rect: [f32; 4], busy: bool, test_id: String) -> A11yI
     item
 }
 
+fn heading_tag(level: Option<u32>) -> &'static str {
+    match level.unwrap_or(2).clamp(1, 6) {
+        1 => "h1",
+        2 => "h2",
+        3 => "h3",
+        4 => "h4",
+        5 => "h5",
+        _ => "h6",
+    }
+}
+
 fn is_mergeable_text(it: &A11yItem) -> bool {
     it.kind == "text" && it.role.is_none() && it.live.is_none() && !it.busy && it.aria.current.is_none() && it.test_id.is_none()
 }
@@ -214,11 +225,61 @@ impl WebA11yTreeCoreExt for RuntimeCore {
 
 trait WebA11yTreeHelpers {
     fn fill_dfs_ends(&self, dfs_to_slot: &[u32], ends: &mut Vec<usize>, open: &mut Vec<usize>);
+    fn has_descendant_control(&self, i: usize, dfs: usize, end: usize, map: crate::dirty::DfsMap<'_>, include_links_and_inputs: bool) -> bool;
     fn stamp_mirror_state(&self, i: usize, item: &mut A11yItem, default_pressed: bool);
     fn emit_web_a11y_node(&self, i: usize, dfs: usize, rect: [f32; 4], state: &mut WalkState<'_>, sink: &mut dyn MirrorSink) -> usize;
 }
 
 impl WebA11yTreeHelpers for RuntimeCore {
+    fn has_descendant_control(
+        &self,
+        i: usize,
+        dfs: usize,
+        end: usize,
+        map: crate::dirty::DfsMap<'_>,
+        include_links_and_inputs: bool,
+    ) -> bool {
+        if end <= dfs.saturating_add(1) {
+            return false;
+        }
+        let is_hidden = |nj: &crate::runtime::Node| {
+            nj.inert() || nj.hidden() || nj.a11y.hidden || nj.vis.opacity <= 0.01
+        };
+        let is_ctrl = |j: usize| {
+            let nj = self.tree.node(j);
+            !matches!(nj.role(), "none" | "presentation")
+                && !(include_links_and_inputs && is_hidden(nj))
+                && (nj.handlers.on_press.is_some()
+                    || nj.role() == "button"
+                    || roles::web_control_role(nj.role()).is_some()
+                    || (include_links_and_inputs
+                        && (nj.input.is_some()
+                            || nj.a11y.more.as_ref().is_some_and(|m| m.href.is_some()))))
+        };
+        if self.tree.topo_is_synced() {
+            let rp = self.tree.is_present(i);
+            let mut cur = self.tree.walk_preorder_skip(i);
+            cur.next();
+            while let Some(j) = cur.next() {
+                if rp && self.tree.is_exiting(j) { cur.skip_subtree(j); continue; }
+                if map.dfs_of(j).is_none_or(|jd| jd >= end) { break; }
+                let nj = self.tree.node(j);
+                if self.is_exiting(nj.id) || !self.scene_contains_at(j, nj.id) {
+                    cur.skip_subtree(j);
+                    continue;
+                }
+                if include_links_and_inputs && is_hidden(nj) {
+                    cur.skip_subtree(j);
+                    continue;
+                }
+                if is_ctrl(j) { return true; }
+            }
+            false
+        } else {
+            (dfs + 1..end).any(|jd| is_ctrl(map.slot(jd)))
+        }
+    }
+
     /// Every live node's contiguous exclusive DFS end, in one pass over `dfs_to_slot`. Exiting
     /// nodes sit after the present tree with `parent` pointing back into it, so they must not
     /// stretch a live ancestor's span past its later live siblings.
@@ -426,9 +487,16 @@ impl WebA11yTreeHelpers for RuntimeCore {
             && raw_href.is_none() && live.is_some())
             || keep_pres_live_box;
         let ordered_list = n.role() == "list" && n.a11y.more.as_deref().is_some_and(|m| m.list_start.is_some());
+        let heading_container = !in_control
+            && n.role() == "heading"
+            && n.text_spec().is_none()
+            && raw_href.is_none()
+            && n.handlers.on_press.is_none()
+            && self.has_descendant_control(i, dfs, end, state.dfs, true);
         let container_tag = (n.text().is_none() || (live_role.is_none() && text_aria.is_none()))
             .then(|| if ordered_list { Some("ol") } else { roles::container_tag(n.role()) })
             .flatten()
+            .or_else(|| heading_container.then(|| heading_tag(n.a11y.level)))
             .or((labelled_group || live_group).then_some("div"));
         let app_scroll = self.is_mirrored_scroller(i, self.host.page.is_some(), in_control, state.modal_mask);
         if !in_control && (container_tag.is_some() || app_scroll) {
@@ -436,7 +504,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
             item.tag = Some(container_tag.unwrap_or("div"));
             item.role = roles::container_aria(n.role()).or(labelled_group.then_some("group"));
             item.live = live;
-            item.level = n.a11y.level;
+            item.level = if heading_container { None } else { n.a11y.level };
             item.expanded = n.a11y.expanded;
             item.id = self.mirror_node_id_with(i, state.id_counts);
             item.set = self.mirror_set_pos(i);
@@ -515,33 +583,9 @@ impl WebA11yTreeHelpers for RuntimeCore {
         // multi-block section with independent buttons inside, unless it has an explicit
         // control role (such as a closable tab or treeitem with row actions, whose child
         // controls mirror as siblings).
-        let nested_press = !presentational && button_like && {
-            let is_ctrl = |j: usize| {
-                let nj = self.tree.node(j);
-                !matches!(nj.role(), "none" | "presentation")
-                    && (nj.handlers.on_press.is_some() || nj.role() == "button" || roles::web_control_role(nj.role()).is_some())
-            };
-            if self.tree.topo_is_synced() {
-                if end <= dfs.saturating_add(1) {
-                    false
-                } else {
-                    let rp = self.tree.is_present(i);
-                    let mut cur = self.tree.walk_preorder_skip(i);
-                    cur.next();
-                    let mut found = false;
-                    while let Some(j) = cur.next() {
-                        if rp && self.tree.is_exiting(j) { cur.skip_subtree(j); continue; }
-                        if state.dfs.dfs_of(j).is_none_or(|jd| jd >= end) { break; }
-                        let jid = self.tree.node(j).id;
-                        if self.is_exiting(jid) || !self.scene_contains_at(j, jid) { cur.skip_subtree(j); continue; }
-                        if is_ctrl(j) { found = true; break; }
-                    }
-                    found
-                }
-            } else {
-                (dfs + 1..end).any(|jd| is_ctrl(state.dfs.slot(jd)))
-            }
-        };
+        let nested_press = !presentational
+            && button_like
+            && self.has_descendant_control(i, dfs, end, state.dfs, false);
         if !presentational && button_like && (!nested_press || control_role.is_some()) && rect[2] > 0.0 && rect[3] > 0.0 {
             let desc = super::helpers::descendant_label_dfs(self, i, end, state.dfs, state.modal_mask);
             let (named, help_as_name) = self.mirror_name_with_help(i, (!desc.is_empty()).then_some(desc));

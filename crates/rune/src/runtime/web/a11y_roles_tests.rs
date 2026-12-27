@@ -877,3 +877,78 @@ fn web_a11y_focus_does_not_dedup_identical_payload_across_different_owner_fields
         "subsequent idle frame on field-b must dedup again"
     );
 }
+
+#[test]
+fn web_a11y_wraps_child_controls_in_heading_container_without_duplicate_leaf() {
+    fn view(show_btn: &bool, _: &mut Cx<bool>) -> El {
+        let mut dyn_h = crate::col().key("dyn-h").role("heading").level(3).label("Dynamic").size(200.0, 28.0);
+        if *show_btn {
+            dyn_h = dyn_h.child(
+                crate::row().key("dyn-btn").role("button").label("Open").on_press(|_: &mut bool| {}).size(120.0, 24.0),
+            );
+        }
+        crate::col().w_full().h_full().gap(4.0)
+            .child(
+                crate::col().key("acc-h").role("heading").level(3).size(200.0, 28.0)
+                    .child(crate::row().key("acc-btn").role("button").label("Details").on_press(|_: &mut bool| {}).size(120.0, 24.0)),
+            )
+            .child(
+                crate::col().key("def-h").role("heading").size(200.0, 28.0)
+                    .child(crate::row().key("def-lnk").href("https://example.com").label("Docs").size(120.0, 24.0)),
+            )
+            .child(
+                crate::col().key("clamp-h").role("heading").level(9).size(200.0, 28.0)
+                    .child(crate::row().key("clamp-btn").role("button").label("Deep").on_press(|_: &mut bool| {}).size(120.0, 24.0)),
+            )
+            .child(dyn_h)
+            .child(
+                crate::col().key("hid-h").role("heading").level(3).label("Only label").size(200.0, 28.0)
+                    .child(crate::row().key("hid-btn").role("button").label("Hidden").a11y_hidden().on_press(|_: &mut bool| {}).size(120.0, 24.0)),
+            )
+            .child(crate::el().key("leaf-h").role("heading").level(3).label("Plain").size(200.0, 28.0))
+            .child(crate::text("Title").key("txt-h").role("heading").level(1).size(200.0, 28.0))
+    }
+    let idx_of = |items: &[A11yItem], key: &str| {
+        let suffix = format!("/{key}");
+        items.iter().position(|it| it.path.ends_with(&suffix)).unwrap_or_else(|| panic!("missing {key}: {items:?}"))
+    };
+    let mut rt = Runtime::new(true, view, (400.0, 400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let items = rt.web_a11y_items();
+
+    let acc_h = idx_of(&items, "acc-h");
+    assert_eq!((items[acc_h].kind, items[acc_h].tag, items[acc_h].role, items[acc_h].level), ("group", Some("h3"), None, None));
+    assert_eq!(items[acc_h].text, "");
+    assert_eq!(items[acc_h].id.as_deref(), Some("acc-h"));
+    assert_eq!(items[idx_of(&items, "acc-btn")].parent, Some(acc_h));
+
+    let def_h = idx_of(&items, "def-h");
+    assert_eq!((items[def_h].kind, items[def_h].tag), ("group", Some("h2")));
+    assert_eq!(items[idx_of(&items, "def-lnk")].parent, Some(def_h));
+
+    let clamp_h = idx_of(&items, "clamp-h");
+    assert_eq!((items[clamp_h].kind, items[clamp_h].tag, items[clamp_h].level), ("group", Some("h6"), None));
+
+    let dyn_h = idx_of(&items, "dyn-h");
+    assert_eq!((items[dyn_h].kind, items[dyn_h].tag, items[dyn_h].text.as_str()), ("group", Some("h3"), "Dynamic"));
+    assert_eq!(items[idx_of(&items, "dyn-btn")].parent, Some(dyn_h));
+    assert_eq!(items.iter().filter(|it| it.path.ends_with("/dyn-h")).count(), 1);
+
+    let hid_h = &items[idx_of(&items, "hid-h")];
+    assert_eq!((hid_h.kind, hid_h.level, hid_h.text.as_str()), ("heading", Some(3), "Only label"));
+    let leaf_h = &items[idx_of(&items, "leaf-h")];
+    assert_eq!((leaf_h.kind, leaf_h.level, leaf_h.text.as_str()), ("heading", Some(3), "Plain"));
+    let txt_h = &items[idx_of(&items, "txt-h")];
+    assert_eq!((txt_h.kind, txt_h.level, txt_h.text.as_str()), ("heading", Some(1), "Title"));
+
+    // Incremental mirror cache updates when the wrapped control is removed.
+    let mut mirror = A11yMirror::default();
+    let _ = rt.core().web_a11y_patch(&mut mirror).expect("initial patch");
+    rt.update(|show, _| *show = false);
+    rt.frame(0.0);
+    let patch = rt.core().web_a11y_patch(&mut mirror).expect("removal patch");
+    assert!(patch.contains("\"k\":\"heading\""), "expected leaf heading after removing button: {patch}");
+    let after = rt.web_a11y_items();
+    let dyn_after = &after[idx_of(&after, "dyn-h")];
+    assert_eq!((dyn_after.kind, dyn_after.level, dyn_after.text.as_str()), ("heading", Some(3), "Dynamic"));
+}

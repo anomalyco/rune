@@ -703,12 +703,9 @@ impl PlatformRange {
 
     pub(super) fn mixed_get_text(&self, max_length: i32) -> Option<ComResult<BStr>> {
         self.read_mixed(|tree, root, start, end, empty_runs, _| {
-            if let Some((child, _, _)) = single_embedded(start, end) {
-                let _ = (max_length, resolve_child(tree, root.id(), child)?);
-                // Return empty text (while keeping `offset 0 < 1` non-collapsed) so NVDA's Elements
-                // List and browse-mode `UIAWebTextInfo` fall back to `obj.name` / `obj.value`
-                // instead of displaying literal `U+FFFC`.
-                return BStr::from_wide(&[]);
+            if let Some((child, s, e)) = single_embedded(start, end) {
+                let node = resolve_child(tree, root.id(), child)?;
+                return super::doc_unit::single_embedded_text(&node, root.id(), s < e, max_length);
             }
             if empty_runs {
                 return BStr::from_wide(&[]);
