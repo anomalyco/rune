@@ -102,6 +102,7 @@
         on_host_focus_change: fn(&mut dyn Any, bool),
         poll: fn(&mut dyn Any),
         sync: fn(&mut dyn Any, &winit::window::Window, &[NativeViewDraw], f32),
+        after_present: fn(&mut dyn Any),
         detach_all: fn(&mut dyn Any),
         detach_destroyed: fn(&mut dyn Any),
         drop_inner: fn(Box<dyn Any>),
@@ -177,6 +178,10 @@
         downcast_mut(inner).sync(window, draws, scale);
     }
 
+    fn after_present_impl(inner: &mut dyn Any) {
+        downcast_mut(inner).after_present();
+    }
+
     fn detach_all_impl(inner: &mut dyn Any) {
         downcast_mut(inner).detach_all();
     }
@@ -213,6 +218,7 @@
             on_host_focus_change: on_host_focus_change_impl,
             poll: poll_impl,
             sync: sync_impl,
+            after_present: after_present_impl,
             detach_all: detach_all_impl,
             detach_destroyed: detach_destroyed_impl,
             drop_inner: drop_inner_impl,
@@ -325,6 +331,14 @@
                 (h.create)(self.owned_display.borrow_mut().take(), self.wake.borrow().clone())
             });
             (h.sync)(inner.as_mut(), window, draws, scale);
+        }
+
+        #[doc(hidden)] pub fn after_present(&mut self) {
+            if let Some(inner) = self.inner.get_mut().as_deref_mut()
+                && let Some(h) = LINUX_NATIVE_VIEW_HOOK.get()
+            {
+                (h.after_present)(inner);
+            }
         }
 
         #[doc(hidden)] pub fn detach_all(&mut self) {

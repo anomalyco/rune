@@ -369,8 +369,11 @@ use super::*;
     let present_uncommitted = l.surface.as_ref().is_some_and(rune_gpu::Surface::take_present_uncommitted);
     if present_uncommitted { l.window.cancel_present_notify(); l.window.request_redraw(); renderer.core.disarm_damage(); }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    if !present_uncommitted && std::mem::take(&mut l.native.wayland_pending_transparent) {
-        l.window.set_transparent(true); l.damage.reset(); l.presented = None; host.app.rt_mut().commit.dirty = true; l.window.request_redraw();
+    if !present_uncommitted {
+        l.native.native_views.after_present();
+        if std::mem::take(&mut l.native.wayland_pending_transparent) {
+            l.window.set_transparent(true); l.damage.reset(); l.presented = None; host.app.rt_mut().commit.dirty = true; l.window.request_redraw();
+        }
     }
     present_stage.end(); drop(present_wd);
     // `frame` has been consumed by `queue.present`: mark released before any post-present polls.

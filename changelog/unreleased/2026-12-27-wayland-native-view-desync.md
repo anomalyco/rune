@@ -1,0 +1,1 @@
+- **Wayland `NativeView`: automatically desynchronize subsurfaces after parent commit (#11379).** Hosted `wl_subsurface` slots stay in `set_sync()` across mount, position, input-region, and stacking updates, then switch to `set_desync()` and flush once the parent frame commits on both GPU and CPU-first paths so embedded surfaces can present independently while Rune is idle.

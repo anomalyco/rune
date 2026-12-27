@@ -78,6 +78,7 @@ enum InputRegion {
     parent_ptr: usize,
     surface: Option<WlSurface>,
     subsurface: Option<WlSubsurface>,
+    synced: bool,
     last_pos: Option<(i32, i32)>,
     last_input: Option<InputRegion>,
     // Declared last so `subsurface`, `surface`, and `globals` drop strictly before winit's owned
@@ -103,6 +104,7 @@ impl WaylandSlot {
             parent_ptr,
             surface: Some(surface),
             subsurface: None,
+            synced: false,
             last_pos: None,
             last_input: Some(InputRegion::Empty),
             owned_display,
@@ -159,16 +161,12 @@ impl WaylandSlot {
                 return false;
             };
             self.subsurface = Some(sub);
+            // `SharedGlobals::attach_subsurface` puts the new subsurface in `set_sync()`.
+            self.synced = true;
             true
         } else {
             false
         };
-        if newly_attached || self.last_pos != Some((next.x, next.y)) {
-            if let Some(sub) = self.subsurface.as_ref() {
-                sub.set_position(next.x, next.y);
-            }
-            self.last_pos = Some((next.x, next.y));
-        }
         let next_input = if !next.hit_enabled {
             InputRegion::Empty
         } else if let Some((w, h)) = next.input_clip {
@@ -176,16 +174,59 @@ impl WaylandSlot {
         } else {
             InputRegion::Full
         };
-        if newly_attached || self.last_input != Some(next_input) {
+        let pos_changed = newly_attached || self.last_pos != Some((next.x, next.y));
+        let input_changed = newly_attached || self.last_input != Some(next_input);
+        if (pos_changed || input_changed)
+            && !self.synced
+            && let Some(sub) = self.subsurface.as_ref()
+        {
+            sub.set_sync();
+            self.synced = true;
+        }
+        if pos_changed {
+            if let Some(sub) = self.subsurface.as_ref() {
+                sub.set_position(next.x, next.y);
+            }
+            self.last_pos = Some((next.x, next.y));
+        }
+        if input_changed {
             apply_input_region(&self.globals, surface, next_input);
             self.last_input = Some(next_input);
         }
         true
     }
 
+    /// Switches an active subsurface back to synchronized mode (`wl_subsurface.set_sync`) before
+    /// staging stacking or geometry changes so they apply atomically with the parent commit.
+    #[doc(hidden)] pub fn ensure_sync(&mut self) {
+        if !self.synced
+            && !self.globals.is_dead()
+            && let Some(sub) = self.subsurface.as_ref()
+        {
+            sub.set_sync();
+            self.synced = true;
+        }
+    }
+
+    /// Switches an active synchronized subsurface to desynchronized mode
+    /// (`wl_subsurface.set_desync`) after the parent surface commits, letting the embedder present
+    /// independently while Rune is idle. Returns `true` when the request was sent.
+    #[doc(hidden)] pub fn set_desync_if_synced(&mut self) -> bool {
+        if self.synced
+            && !self.globals.is_dead()
+            && let Some(sub) = self.subsurface.as_ref()
+        {
+            sub.set_desync();
+            self.synced = false;
+            return true;
+        }
+        false
+    }
+
     /// Unmaps the subsurface by destroying `wl_subsurface` and applying an empty input region
     /// while keeping `wl_surface` live (`in_window()` remains `true`).
     #[doc(hidden)] pub fn hide(&mut self) {
+        self.synced = false;
         if self.globals.is_dead() {
             if let Some(sub) = self.subsurface.take() {
                 std::mem::forget(sub);
@@ -226,6 +267,7 @@ impl WaylandSlot {
     #[doc(hidden)] pub fn destroy_now(&mut self) {
         let sub = self.subsurface.take();
         let surf = self.surface.take();
+        self.synced = false;
         self.last_pos = None;
         self.last_input = None;
         if self.globals.is_dead() {
@@ -313,4 +355,31 @@ fn apply_input_region(globals: &SharedGlobals, surface: &WlSurface, region: Inpu
     };
     inner.backend.replace_state(super::backend::BackendState::Wayland(created));
     true
+}
+
+/// Switches visible Wayland subsurfaces owned by `parent_ptr` to desynchronized mode after the
+/// parent surface commits, flushing the shared connection only when at least one slot changed.
+pub(super) fn desync_wayland_slots<'a>(
+    globals: &SharedGlobals,
+    parent_ptr: usize,
+    slots: impl Iterator<Item = &'a std::rc::Weak<super::super::NativeViewInner>>,
+) {
+    if globals.is_dead() {
+        return;
+    }
+    let mut changed = false;
+    for weak in slots {
+        let Some(inner) = weak.upgrade() else {
+            continue;
+        };
+        changed |= inner.backend.with_state_mut(|st| match st {
+            super::backend::BackendState::Wayland(slot) if slot.is_in_parent(parent_ptr) => {
+                slot.set_desync_if_synced()
+            }
+            _ => false,
+        });
+    }
+    if changed {
+        globals.conn().flush().ok();
+    }
 }

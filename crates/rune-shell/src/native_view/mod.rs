@@ -729,6 +729,10 @@ impl crate::window::shell_hooks::NativeViewsHost for linux::NativeViews {
         linux::NativeViews::sync(self, window, draws, scale);
     }
 
+    fn after_present(&mut self) {
+        linux::NativeViews::after_present(self);
+    }
+
     fn detach_all(&mut self) {
         linux::NativeViews::detach_all(self);
     }
