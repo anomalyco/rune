@@ -66,7 +66,7 @@ use super::hooks::{WindowHooks, register_live_window};
 use super::icon::{IconType, WinIcon, unset_for_window};
 use super::ime::ImeContext;
 use super::keyboard::KeyEventBuilder;
-use super::monitor::{available_monitors, current_monitor, primary_monitor};
+use super::monitor::{available_monitors, current_monitor, primary_monitor, scale_factor_at};
 #[cfg(test)]
 pub(crate) use super::os_drag::{normalize_drag_threshold, system_drag_threshold};
 use super::state::{CursorFlags, MouseProperties, WindowAtomics, WindowFlags, WindowState};
@@ -128,6 +128,16 @@ impl Win32Window {
         // Fast launch & multi-DPI accuracy: spawn directly at physical `(x, y, w, h)` when provided.
         let (x, y, width, height) = match (attributes.position, attributes.inner_size) {
             (Some(Position::Physical(p)), Some(Size::Physical(s))) => (p.x, p.y, s.width as i32, s.height as i32),
+            (Some(Position::Physical(p)), Some(Size::Logical(s))) => {
+                // Scale at the target monitor's DPI before CreateWindowExW so CW_USEDEFAULT cannot
+                // straddle a higher-DPI primary monitor and lock the HWND to the primary scale.
+                let phys: PhysicalSize<u32> = s.to_physical(scale_factor_at(p));
+                if phys.width > 0 && phys.height > 0 {
+                    (p.x, p.y, phys.width.min(i32::MAX as u32) as i32, phys.height.min(i32::MAX as u32) as i32)
+                } else {
+                    (p.x, p.y, CW_USEDEFAULT, CW_USEDEFAULT)
+                }
+            }
             (Some(Position::Physical(p)), _) => (p.x, p.y, CW_USEDEFAULT, CW_USEDEFAULT),
             _ => (CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT),
         };
