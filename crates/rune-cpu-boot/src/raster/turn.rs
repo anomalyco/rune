@@ -65,6 +65,9 @@ pub(super) fn prerender_one(
         effect_hook,
     };
     super::run_with_cache(&part, &part_bins, &mut Target::new(&mut px, w, h), &all, exec, wide, ctx);
+    if scene.sw_fx.enabled {
+        crate::software_fx::apply_layer_fx(scene, l.begin, t, &mut px);
+    }
     Some(Turned { target: t, px })
 }
 
@@ -126,6 +129,14 @@ impl Painter<'_, '_> {
         if w <= 0 || h <= 0 { return; }
         let clip = Clip::of_spatial_layer(self.scene.spatial_nodes, begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
         let ([c, s], pivot, sp_off) = (turn.cs, turn.pivot, turn.offset);
+        let inv_xf = match turn.xform {
+            Some(xf) => {
+                let Some(inv) = crate::software_fx::InverseTransform::from_layer(xf) else { return };
+                Some(inv)
+            }
+            None => None,
+        };
+        let nearest = begin.layer_filter() == rune_paint::LayerFilter::Nearest;
         let texel = |x: i32, y: i32| -> [f32; 4] {
             if x < 0 || y < 0 || x >= w || y >= h { return [0.0; 4]; }
             let at = (y as usize * w as usize + x as usize) * 4;
@@ -133,6 +144,24 @@ impl Painter<'_, '_> {
             [p[2] as f32 / 255.0, p[1] as f32 / 255.0, p[0] as f32 / 255.0, p[3] as f32 / 255.0]
         };
         let mix = |a: [f32; 4], b: [f32; 4], f: f32| -> [f32; 4] { std::array::from_fn(|k| a[k] * (1.0 - f) + b[k] * f) };
+        let sample_at = |u: [f32; 2]| -> [f32; 4] {
+            if nearest {
+                let lx = u[0] - t.target[0] as f32;
+                let ly = u[1] - t.target[1] as f32;
+                if lx.is_finite() && ly.is_finite() { texel(lx.floor() as i32, ly.floor() as i32) } else { [0.0; 4] }
+            } else {
+                let local = [u[0] - t.target[0] as f32 - 0.5, u[1] - t.target[1] as f32 - 0.5];
+                if local[0].is_finite() && local[1].is_finite() {
+                    let base = [local[0].floor(), local[1].floor()];
+                    let f = [local[0] - base[0], local[1] - base[1]];
+                    let (bx, by) = (base[0] as i32, base[1] as i32);
+                    let (bx1, by1) = (bx.saturating_add(1), by.saturating_add(1));
+                    mix(mix(texel(bx, by), texel(bx1, by), f[0]), mix(texel(bx, by1), texel(bx1, by1), f[0]), f[1])
+                } else {
+                    [0.0; 4]
+                }
+            }
+        };
         for y in r[1]..r[3] {
             for x in r[0]..r[2] {
                 let p = [x as f32 + 0.5, y as f32 + 0.5];
@@ -144,18 +173,11 @@ impl Painter<'_, '_> {
                     } else {
                         [0.0; 4]
                     }
+                } else if let Some(inv) = inv_xf {
+                    inv.map(sc).map_or([0.0; 4], sample_at)
                 } else {
                     let q = [sc[0] - pivot[0], sc[1] - pivot[1]];
-                    let local = [pivot[0] + c * q[0] + s * q[1] - t.target[0] as f32 - 0.5, pivot[1] + c * q[1] - s * q[0] - t.target[1] as f32 - 0.5];
-                    if local[0].is_finite() && local[1].is_finite() {
-                        let base = [local[0].floor(), local[1].floor()];
-                        let f = [local[0] - base[0], local[1] - base[1]];
-                        let (bx, by) = (base[0] as i32, base[1] as i32);
-                        let (bx1, by1) = (bx.saturating_add(1), by.saturating_add(1));
-                        mix(mix(texel(bx, by), texel(bx1, by), f[0]), mix(texel(bx, by1), texel(bx1, by1), f[0]), f[1])
-                    } else {
-                        [0.0; 4]
-                    }
+                    sample_at([pivot[0] + c * q[0] + s * q[1], pivot[1] + c * q[1] - s * q[0]])
                 };
                 if skip_zero && color == [0.0; 4] { continue; }
                 let a = opacity * clip.alpha(p) * hole_alpha(p, l.hole);
