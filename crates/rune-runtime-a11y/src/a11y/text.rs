@@ -428,21 +428,27 @@ fn in_document_text_scope(view: SemanticView<'_>, i: usize) -> bool {
         let (mut text, mut places) = row.reading();
         let mut read = places.len();
         let y = k as f32 * ch;
-        // A row's line ends in a line break, as a text field's does, so a reader's text
-        // calls (and braille, and say-all) keep rows apart; a wrapped row runs on into the
-        // next. The break takes no room, at the row's end.
-        let end = places.iter().rev().find(|&&(_, w)| w != 0).map_or(0, |&(c, w)| c.saturating_add(w));
+        let caret_col = g.caret.filter(|c| usize::from(c.1) == k).map(|c| c.0);
+        let mut end = places.iter().rev().find(|&&(_, w)| w != 0).map_or(0, |&(c, w)| c.saturating_add(w));
+        // A wrapped row keeps its trailing spaces (stopping before a wrap spacer); an unwrapped
+        // row with a `reading_line` keeps the spaces leading up to its caret.
+        let pad_end = if row.wraps {
+            g.cols.saturating_sub(u16::from(row.wrap_spacer))
+        } else if row.reading_line.is_some() {
+            caret_col.map_or(end, |col| col.min(g.cols))
+        } else {
+            end
+        };
+        if pad_end > end {
+            text.extend((end..pad_end).map(|_| ' '));
+            places.extend((end..pad_end).map(|col| (col, 1)));
+            end = pad_end;
+            read = places.len();
+        }
+        // Unwrapped rows end in a zero-width line break so readers keep rows apart.
         if !row.wraps && k + 1 < shown {
             text.push('\n');
             places.push((end, 0));
-        }
-        // A wrapped row keeps the spaces at its end: they are the line's, between its words
-        // ("echo" at the edge, "ab" on the next row), stopping before a wrap spacer if set.
-        if row.wraps {
-            let pad_end = g.cols.saturating_sub(u16::from(row.wrap_spacer));
-            text.extend((end..pad_end).map(|_| ' '));
-            places.extend((end..pad_end).map(|col| (col, 1)));
-            read = places.len();
         }
         let lengths: Vec<u8> = text.chars().map(|ch| ch.len_utf8() as u8).collect();
         let positions: Vec<f32> = places.iter().map(|&(col, _)| f32::from(col) * cw).collect();
@@ -503,7 +509,7 @@ fn in_document_text_scope(view: SemanticView<'_>, i: usize) -> bool {
             out.push((id, run));
         }
         // The cursor's cell is the caret, so a reader follows typing and output.
-        if emit_len > 0 && let Some((col, _)) = g.caret.filter(|c| usize::from(c.1) == k) {
+        if emit_len > 0 && let Some(col) = caret_col {
             // Past the text, the caret sits before the line break, at the row's end.
             let target = crate::el::GridRow::char_at(&places[..read], col);
             let mut off = 0usize;
