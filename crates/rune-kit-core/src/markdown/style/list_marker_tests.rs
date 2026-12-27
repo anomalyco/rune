@@ -303,3 +303,36 @@ fn list_nested_margin_and_marker_shapes_apply_by_depth() {
     let loose = measure_nested_gap(18.0, 12.0);
     assert!((loose - tight - 18.0).abs() < 0.5, "expected +18pt nested top margin, got tight={tight} loose={loose}");
 }
+
+#[test]
+fn preserve_list_numbers_keeps_written_ordinals_and_defaults_to_commonmark() {
+    let doc = "1. Yes\n3. Yes, dark mode too\n5. No\n";
+    let render = |preserve: bool, src: &'static str| {
+        let mut rt = Runtime::new(
+            preserve,
+            move |&on, _| {
+                let s = MarkdownStyle::neutral(true);
+                col().w(400.0).child(Markdown::new(src).preserve_list_numbers(on).render(&s))
+            },
+            (400.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.elements()
+    };
+    let default_els = render(false, doc);
+    let _ = marker_by_text(&default_els, "1.");
+    let _ = marker_by_text(&default_els, "2.");
+    let _ = marker_by_text(&default_els, "3.");
+
+    let kept_els = render(true, doc);
+    let _ = marker_by_text(&kept_els, "1.");
+    let _ = marker_by_text(&kept_els, "3.");
+    let _ = marker_by_text(&kept_els, "5.");
+
+    // Repeated/non-monotonic numbers and wider written markers both render cleanly.
+    let wide_els = render(true, "1. First\n100. Hundredth\n2. Second\n");
+    let m100 = marker_by_text(&wide_els, "100.");
+    let _ = marker_by_text(&wide_els, "2.");
+    assert_marker_clears_item("preserved-100", m100, text_by_content(&wide_els, "Hundredth"), &MarkdownStyle::neutral(true));
+}

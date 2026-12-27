@@ -89,6 +89,9 @@ pub(super) struct Renderer<'a> {
     pub(super) task_base: usize,
     /// The next of `tasks`, advanced at each list item in document order.
     pub(super) next_task: Cell<usize>,
+    /// Written ordered-list item numbers indexed by document-wide `task_idx`, populated only when
+    /// [`Markdown::preserve_list_numbers`] is enabled and an ordered list is present.
+    pub(super) list_numbers: Option<Rc<Vec<Option<u64>>>>,
     pub(super) current_block_key: RefCell<Rc<str>>,
     /// Current top-level block index being rendered (used to key streaming tail paragraphs).
     pub(super) current_top_block: Cell<usize>,
@@ -136,6 +139,17 @@ impl Renderer<'_> {
     #[inline]
     pub(super) fn task_at(&self, n: usize) -> Option<Option<(TaskState, usize)>> {
         self.tasks.get(n.checked_sub(self.task_base)?).copied()
+    }
+
+    #[inline]
+    pub(super) fn list_item_number(&self, start: Option<u64>, k: usize, task_idx: usize) -> Option<u64> {
+        let base = start?;
+        if let Some(nums) = &self.list_numbers
+            && let Some(Some(written)) = nums.get(task_idx)
+        {
+            return Some(*written);
+        }
+        Some(base.saturating_add(k as u64))
     }
 
     #[inline]
@@ -425,6 +439,7 @@ pub(super) fn test_renderer<'a>(
         tasks,
         task_base: 0,
         next_task: Cell::new(0),
+        list_numbers: None,
         current_block_key: RefCell::new("b0".into()),
         current_top_block: Cell::new(0),
         doc_id: None,

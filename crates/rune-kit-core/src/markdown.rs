@@ -285,6 +285,7 @@ pub struct Markdown {
     justify: bool,
     reveal_lines: Option<f32>,
     heading_level_offset: u8,
+    preserve_list_numbers: bool,
 }
 
 #[cfg(test)]
@@ -470,6 +471,7 @@ impl Markdown {
             | (tentative << 19)
             | (u32::from(has_extras) << 21)
             | (u32::from(include_text_width) << 22)
+            | (u32::from(self.preserve_list_numbers) << 23)
             | (u32::from(self.heading_level_offset) << 24);
         let words: [u64; 7] = [
             src_len as u64,
@@ -567,6 +569,12 @@ impl Markdown {
                 dialect: self.dialect,
                 streaming: self.streaming,
             });
+        let list_numbers = if self.preserve_list_numbers && !tasks.is_empty() && parser::has_ordered_list(&blocks) {
+            let nums = parser::written_list_numbers(src_ref, self.dialect);
+            (nums.len() == tasks.len()).then(|| Rc::new(nums))
+        } else {
+            None
+        };
         let copy_src = if self.selectable && self.copy_source {
             let owned_src = std::mem::take(&mut self.src);
             Some(Rc::new(match (borrowed_src, copy_snap) {
@@ -586,6 +594,7 @@ impl Markdown {
             settled_greedy_tail,
             allow_inner_memo,
             tail_para_closed,
+            list_numbers,
             ..self.renderer(style, sources, tasks)
         };
         let windowed_blocks = self.windowed && blocks.len() > render::WINDOW_BLOCKS_MIN;
@@ -595,7 +604,7 @@ impl Markdown {
         // The settled parser needs no incremental summaries. An empty index renders the
         // same ranges without claiming any cached groups.
         let empty;
-        let render_chunks = if chunked && chunks.is_none() {
+        let render_chunks = if chunked && (chunks.is_none() || r.list_numbers.is_some()) {
             empty = render::ChunkIndex::default();
             Some(&empty)
         } else if chunked || windowed_blocks {

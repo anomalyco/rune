@@ -386,6 +386,9 @@ impl Renderer<'_> {
             return None;
         }
         tasks.hash(&mut h);
+        if let Some(nums) = &self.list_numbers {
+            nums.get(task_at..task_at.saturating_add(task_n)).hash(&mut h);
+        }
         highlights(&mut h);
         Some(h.finish128())
     }

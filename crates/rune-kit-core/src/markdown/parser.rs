@@ -509,6 +509,62 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
     ((blocks, b.sources, b.tasks, b.cuts, b.block_starts, maps), b.tail, has_ref_def)
 }
 
+/// Returns `true` if `blocks` contains at least one ordered list at any nesting depth.
+pub(super) fn has_ordered_list(blocks: &[Block]) -> bool {
+    let mut stack: Vec<&Block> = blocks.iter().collect();
+    while let Some(b) = stack.pop() {
+        match b {
+            Block::List { start: Some(_), .. } => return true,
+            Block::List { items, .. } => stack.extend(items.iter().flatten()),
+            Block::Quote(inner) => stack.extend(inner.iter()),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Parses the written ordinal of each list item in `src` in document order, matching the `tasks`
+/// slot ordering of [`parse_doc_tail`] when no past-bound flattening occurred.
+pub(super) fn written_list_numbers(src: &str, dialect: Dialect) -> Vec<Option<u64>> {
+    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let (parse_src, _math) = math::Math::prepare(src, opts, dialect.math_allow_suffix);
+    let parse_src: &str = &parse_src;
+    let parser = parser_ext(parse_src, opts);
+    let events = super::interrupt::list_interrupts(parse_src, parser.into_offset_iter());
+    let mut out = Vec::new();
+    let mut list_ordered: Vec<bool> = Vec::new();
+    for (ev, range) in events {
+        match ev {
+            Event::Start(Tag::List(start)) => list_ordered.push(start.is_some()),
+            Event::End(TagEnd::List(_)) => {
+                list_ordered.pop();
+            }
+            Event::Start(Tag::Item) => {
+                let num = if list_ordered.last().copied().unwrap_or(false) {
+                    parse_written_list_number(parse_src, range.start)
+                } else {
+                    None
+                };
+                out.push(num);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_written_list_number(src: &str, at: usize) -> Option<u64> {
+    let trimmed = src.get(at..)?.trim_start_matches([' ', '\t']);
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || digits > 9 {
+        return None;
+    }
+    if !matches!(trimmed.as_bytes().get(digits), Some(b'.' | b')')) {
+        return None;
+    }
+    trimmed[..digits].parse::<u64>().ok()
+}
+
 #[cfg(test)]
 thread_local! {
     pub(in crate::markdown) static PARSED_BYTES: Cell<usize> = const { Cell::new(0) };

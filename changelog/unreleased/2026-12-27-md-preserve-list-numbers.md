@@ -1,0 +1,1 @@
+- `rune-kit` Markdown: added opt-in `Markdown::preserve_list_numbers(bool)` (default `false`) to render each ordered list item's written number instead of renumbering sequentially from the first item (#12009).

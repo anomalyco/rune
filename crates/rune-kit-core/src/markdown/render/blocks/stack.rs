@@ -8,7 +8,7 @@ use rune::{El, col, el, row};
 use std::borrow::Cow;
 use std::rc::Rc;
 
-type PendingItem = (usize, f32, Option<(TaskState, usize)>, bool);
+type PendingItem = (usize, f32, Option<(TaskState, usize)>, bool, Option<u64>);
 
 /// Static item keys `"i0"`..`"i63"` to avoid `format!("i{k}")` heap allocations for unmemoised
 /// list items and memo cache misses.
@@ -201,11 +201,29 @@ impl<'a> RenderFrame<'a> {
 }
 
 impl Renderer<'_> {
+    fn max_written_list_number(
+        &self,
+        items: &[Vec<Block>],
+        pre_items: Option<&[memo::PreItem]>,
+        mut cur: usize,
+    ) -> Option<u64> {
+        let nums = self.list_numbers.as_deref()?;
+        let mut best: Option<u64> = None;
+        for (k, item) in items.iter().enumerate() {
+            if let Some(Some(n)) = nums.get(cur) {
+                best = Some(best.map_or(*n, |b| b.max(*n)));
+            }
+            let ipre = pre_items.and_then(|ps| ps.get(k));
+            cur = cur.saturating_add(1).saturating_add(item_counts(item, ipre).2);
+        }
+        best
+    }
+
     pub(super) fn list_item_flow(
         &self,
         sf: Flow,
         indent: f32,
-        start: Option<u64>,
+        number: Option<u64>,
         k: usize,
         task: Option<(TaskState, usize)>,
         is_deep_tail: bool,
@@ -213,9 +231,9 @@ impl Renderer<'_> {
         if is_deep_tail {
             return Flow { lists: sf.lists + 1, inset: sf.inset + indent, cols: sf.cols, lead: None, ..sf };
         }
-        let lead = match (task, start) {
+        let lead = match (task, number) {
             (Some((state, _)), _) => Lead::Task(state),
-            (None, Some(num)) => Lead::Number(num.saturating_add(k as u64)),
+            (None, Some(num)) => Lead::Number(num),
             (None, None) => Lead::Bullet,
         };
         let item_inset = if task.is_some() { self.s.task_inset(indent) } else { indent };
@@ -278,7 +296,7 @@ impl Renderer<'_> {
         } else if let Some((state, marker_offset)) = task {
             self.task_item_body((k, set_size), indent, item, item_body, marker_offset, state).mt(gap_mt)
         } else {
-            let marker = self.with_reveal(self.list_marker(start, k, indent, space));
+            let marker = self.with_reveal(self.list_marker(start, indent, space));
             let marker = if start.is_some() { marker.role("list-marker") } else { marker.a11y_hidden() };
             let mut r = row().key(item_key(k)).role("listitem").w_full().mt(gap_mt)
                 .child(marker)
@@ -546,6 +564,15 @@ impl Renderer<'_> {
                     let n = items.len();
                     if *idx == 0
                         && pending_item.is_none()
+                        && start.is_some()
+                        && let Some(max_num) = self.max_written_list_number(items, *pre_items, self.next_task.get())
+                    {
+                        let (w, sp) = self.s.list_column(Some(max_num), 1, saved_flow.lists > 0);
+                        if w > *indent { *indent = w; }
+                        if space.is_none() { *space = sp; }
+                    }
+                    if *idx == 0
+                        && pending_item.is_none()
                         && self.streaming
                         && *allow_memo
                         && saved_flow.lists == 0
@@ -565,12 +592,12 @@ impl Renderer<'_> {
                     let real_n = list_real_count(n, item_maps);
                     let set_size = (!(self.streaming && *open_tail)).then_some(real_n);
                     if let Some(item_body) = ret.take() {
-                        let (k, gap_mt, task, is_deep_tail) = pending_item.take().unwrap();
+                        let (k, gap_mt, task, is_deep_tail, item_num) = pending_item.take().unwrap();
                         let item_dir = (*pre_items)
                             .and_then(|ps| ps.get(k))
                             .map_or_else(|| dirs.of_slice(&items[k]), memo::PreItem::dir);
                         let item_el = self.finish_list_item(
-                            *start, k, *indent, space, gap_mt, &items[k], item_body, item_dir, task, is_deep_tail, set_size,
+                            item_num, k, *indent, space, gap_mt, &items[k], item_body, item_dir, task, is_deep_tail, set_size,
                         );
                         push_child_hinted(list_col, item_el, n - k);
                         continue;
@@ -592,11 +619,11 @@ impl Renderer<'_> {
                         self.next_task.set(task_idx + 1);
                         let sf = *saved_flow;
                         let ind = *indent;
-                        let st = *start;
+                        let st = if is_deep_tail { None } else { self.list_item_number(*start, k, task_idx) };
                         let task = if is_deep_tail { None } else { self.task_at(task_idx).flatten() };
                         self.flow.set(self.list_item_flow(sf, ind, st, k, task, is_deep_tail));
                         if is_deep_tail {
-                            *pending_item = Some((k, gap_mt, None, true));
+                            *pending_item = Some((k, gap_mt, None, true, None));
                             stack.push(RenderFrame::blocks(item, ipre.map(|p| &*p.inner), imap, false, true, item_open_tail, false, col().w_full()));
                         } else {
                             let task_memo_ok = task.is_none() || self.on_task.is_none() || self.tasks_read_only;
@@ -635,7 +662,7 @@ impl Renderer<'_> {
                                     continue;
                                 }
                             }
-                            *pending_item = Some((k, gap_mt, task, false));
+                            *pending_item = Some((k, gap_mt, task, false, st));
                             stack.push(RenderFrame::blocks(item, ipre.map(|p| &*p.inner), imap, false, true, item_open_tail, am, col().w_full()));
                         }
                     } else {

@@ -45,7 +45,7 @@ pub(in crate::markdown) fn with_renderer<R>(r: &Renderer<'_>, f: impl FnOnce() -
 /// to compile here until it is either hashed in the base or guarded per block/link below.
 fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
     let Renderer {
-        cfg, tail_para_closed: _, s, sources: _, source_base: _, next_source: _, next_diff: _, tasks: _, task_base: _, next_task: _,
+        cfg, tail_para_closed: _, s, sources: _, source_base: _, next_source: _, next_diff: _, tasks: _, task_base: _, next_task: _, list_numbers: _,
         current_block_key: _, current_top_block: _, doc_id, fence_doc: _, verified_stream: _, code_frame: _, block_tables: _, table_wire: _, active_table: _, trailing_last_line: _, flow: _,
         settled_greedy_tail: _, allow_inner_memo: _, pad_cache: _, code_cell_tpl: _,
     } = r;
@@ -59,7 +59,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
         renderers: _, diagram_frame: _, diagram_frame_key: _,
         code_frame: _, code_frame_key: _, diff_frame: _, code_wrap: _, code_wrap_key: _,
         quote_frame: _, table_frame: _, table_header_cell: _, table_frame_key: _, table_collapsed: _, table_column_hidden: _, table_state_key: _, link_favicon: _, link_pill: _, emoji: _, images: _, on_image: _, missing_image,
-        trailing_last_line: _, justify, reveal_lines, heading_level_offset,
+        trailing_last_line: _, justify, reveal_lines, heading_level_offset, preserve_list_numbers,
     } = *cfg;
     let mut h = PairHasher::new();
     // `InlineTextCtx::style()` exposes `text_width` to memoizable `on_inline_text` callbacks.
@@ -69,7 +69,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
         reveal.to_bits(),
         *reveal_unit,
         *dialect,
-        [*streaming, *streaming_motion, *windowed, *tasks_read_only, *selectable, *scroll_wide, *wrap_anywhere, *link_menu, *justify],
+        [*streaming, *streaming_motion, *windowed, *tasks_read_only, *selectable, *scroll_wide, *wrap_anywhere, *link_menu, *justify, *preserve_list_numbers],
         if *windowed { *doc_id } else { None },
         reveal_lines.map(f32::to_bits),
         *missing_image,

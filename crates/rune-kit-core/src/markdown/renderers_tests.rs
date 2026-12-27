@@ -530,6 +530,7 @@ fn packed_memo_digest_changes_for_every_field_and_defers_view_doc_hash() {
     flip("heading_offset.1", |m| m.heading_level_offset = 1);
     flip("heading_offset.128", |m| m.heading_level_offset = 0x80);
     flip("heading_offset.255", |m| m.heading_level_offset = 0xff);
+    flip("preserve_list_numbers", |m| m.preserve_list_numbers = true);
 
     push("src_len", digest_of(&base_md, &style, 6, src_d, false, None, None, false, 0));
     push("src_digest.0", digest_of(&base_md, &style, 5, (src_d.0 ^ 1, src_d.1), false, None, None, false, 0));
