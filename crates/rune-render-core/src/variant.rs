@@ -80,7 +80,7 @@ pub const PINNED: [u32; 3] = [Kind::Rect.as_u32(), Kind::Shadow.as_u32(), Kind::
 
 /// Runtime pinned pipeline slots: 0=Rect, 1=Shadow, 2=Glyph (Windfoil), 3=Image,
 /// 4=ImageFast, 5=GlyphAtlas (outline-free Classic), 6=Layer (outline-free Classic composite),
-/// 7=Triangle (Windfoil DX12), 8=RectOpaque (write-only `blend: None`), 9=RectFast (blended
+/// 7=Triangle (Windfoil DX12/Vulkan), 8=RectOpaque (write-only `blend: None`), 9=RectFast (blended
 /// plain/circular-rounded rect).
 pub const PINNED_SLOTS: usize = 10;
 pub const PINNED_SLOT_RECT: usize = 0;

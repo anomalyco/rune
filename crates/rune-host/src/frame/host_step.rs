@@ -130,7 +130,7 @@ enum PostStepDrop {
     Miss(Missed, Outcome),
     #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     Hold(Outcome),
-    #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+    #[cfg(any(test, feature = "test-hooks", target_os = "windows", target_os = "macos"))]
     Unchanged(Outcome),
 }
 
@@ -197,7 +197,7 @@ fn advance_post_step(phase: &mut Phase, check: PostStepCheck) -> Option<PostStep
         PostStepCheck::Missed(missed) => Event::PostStepMissed(missed),
         #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         PostStepCheck::Hold => Event::PostStepHold,
-        #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+        #[cfg(any(test, feature = "test-hooks", target_os = "windows", target_os = "macos"))]
         PostStepCheck::Unchanged => Event::PostStepUnchanged,
     };
     match step(phase, event) {
@@ -207,7 +207,7 @@ fn advance_post_step(phase: &mut Phase, check: PostStepCheck) -> Option<PostStep
         Effects::One(Effect::DropAndMiss(missed)) => Some(PostStepDrop::Miss(missed, phase.outcome())),
         #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         Effects::One(Effect::DropAndHold) => Some(PostStepDrop::Hold(phase.outcome())),
-        #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+        #[cfg(any(test, feature = "test-hooks", target_os = "windows", target_os = "macos"))]
         Effects::One(Effect::DropAndUnchanged) => Some(PostStepDrop::Unchanged(phase.outcome())),
         _ => invalid_transition(),
     }
@@ -288,7 +288,7 @@ fn handle_post_step_drop<H: FrameHost>(
         }
         #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         PostStepDrop::Hold(outcome) => Err(outcome),
-        #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+        #[cfg(any(test, feature = "test-hooks", target_os = "windows", target_os = "macos"))]
         PostStepDrop::Unchanged(outcome) => {
             host.on_unchanged(info);
             Err(outcome)
