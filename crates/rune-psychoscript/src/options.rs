@@ -229,7 +229,9 @@ impl ScriptOptions {
         poll_budget(budget: PollBudget) => poll_budget = budget;
         /// Receives `console.{log,warn,error}` and script error lines as they occur.
         on_log(f: impl Fn(LogLevel, &str) + 'static) => on_log = Some(Rc::new(f));
-        /// Whether unknown `ui.*` props throw a runtime error (`true`) or log a one-time warning (`false`).
+        /// Whether unknown `ui.*` props—and standard handler props (`onPress`, `onHover`,
+        /// `onMiddlePress`, `onDrag`, `onLink`, `onScroll`) left unread by a [`HostNode`] without
+        /// a `.props(...)` list—throw a runtime error (`true`) or log a one-time warning (`false`).
         ///
         /// Defaults to `true` in debug builds and `false` in release builds.
         strict_props(strict: bool) => strict_props = strict;
