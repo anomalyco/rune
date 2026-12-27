@@ -193,6 +193,8 @@ impl Inh {
     #[doc(hidden)] pub color_matrix: Option<crate::color_matrix::ColorMatrix>,
     /// Whether this subtree is currently pre-inverted for Smart Invert exemption.
     #[doc(hidden)] pub smart_invert_exempt: bool,
+    /// Inherited per-subtree font-smoothing override (`El::font_smoothing`; `None` = window mode).
+    #[doc(hidden)] pub font_smoothing: Option<crate::text::FontSmoothing>,
     /// The part of `dx`/`dy` from flights' covers above.
     #[doc(hidden)] pub cover: [f32; 2],
     /// The nearest `El::press_color` above or here, and how far a press on it is held (0-1).
@@ -269,6 +271,7 @@ impl InhCold {
         brightness: 1.0,
         color_matrix: None,
         smart_invert_exempt: false,
+        font_smoothing: None,
         cover: [0.0; 2],
         pressed: 0.0,
         press_to: None,
@@ -368,7 +371,7 @@ impl InhCold {
         let f4_zero = |a: [f32; 4]| (a[0].to_bits() | a[1].to_bits() | a[2].to_bits() | a[3].to_bits()) == 0;
         let Self {
             first_fade, fade, fade_origin: _, paint_fade, paint_fade_origin: _, rounded, outer,
-            anchor, anchor_to, blur, brightness, color_matrix, smart_invert_exempt, cover,
+            anchor, anchor_to, blur, brightness, color_matrix, smart_invert_exempt, font_smoothing, cover,
             pressed, press_to, group_rect: _, group_hidden, still, held, scale_target,
             scale_lands_at_one, press_off_by, snap_steady, snap_contain, snap_offset,
             snap_phase, snap_phase_err, snap_phase_exact, snap_shift_int: _, scroll_dy_err,
@@ -383,6 +386,7 @@ impl InhCold {
             && !*has_exact_anchor
             && !*in_scroll
             && !*smart_invert_exempt
+            && font_smoothing.is_none()
             && *screen_units == crate::el::ScreenScale::NONE
             && color_matrix.is_none()
             && rounded.is_none()
@@ -432,7 +436,7 @@ impl InhCold {
         self.snap_layer == other.snap_layer && self.snap_shift_int == other.snap_shift_int
             && self.group_hidden == other.group_hidden && self.scale_lands_at_one == other.scale_lands_at_one
             && self.has_exact_anchor == other.has_exact_anchor && self.in_scroll == other.in_scroll
-            && self.smart_invert_exempt == other.smart_invert_exempt && self.rigid_gliding == other.rigid_gliding
+            && self.smart_invert_exempt == other.smart_invert_exempt && self.font_smoothing == other.font_smoothing && self.rigid_gliding == other.rigid_gliding
             && self.screen_units == other.screen_units && self.color_matrix == other.color_matrix
             && f32_eq(self.first_fade, other.first_fade) && f32_eq(self.blur, other.blur)
             && f32_eq(self.brightness, other.brightness) && f32_eq(self.pressed, other.pressed)

@@ -699,6 +699,7 @@ impl crate::raster::RasterState {
             atlas.lcd,
             self.subpixel_order(),
             self.outline_gliding,
+            self.tuning.key_bits(),
         )
             .hash(&mut h);
         self.glide.map(f32::to_bits).hash(&mut h);
@@ -717,6 +718,7 @@ impl crate::raster::RasterState {
             atlas.lcd,
             self.subpixel_order(),
             self.outline_gliding,
+            self.tuning.key_bits(),
         )
             .hash(&mut h);
         self.glide.map(f32::to_bits).hash(&mut h);

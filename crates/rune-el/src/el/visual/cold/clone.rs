@@ -130,6 +130,7 @@ impl Clone for VisualRareExtra {
             brightness_motion: self.brightness_motion.clone(),
             color_matrix: self.color_matrix.clone(),
             ignores_invert_colors: self.ignores_invert_colors,
+            font_smoothing: self.font_smoothing,
             blend_mode: self.blend_mode,
             layer_filter: self.layer_filter,
             layer_mips: self.layer_mips,

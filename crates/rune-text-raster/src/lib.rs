@@ -42,7 +42,7 @@ use {
     },
     outline::Outline,
     raster::{
-        coretext_match::{self, FontSmoothing},
+        coretext_match::{self, FontSmoothing, TextTuning},
         effects::GlyphEffect,
         macos::{self, smoothing::ApplePipeline},
         subpixel::SubpixelOrder,

@@ -287,6 +287,114 @@ fn unbake_platform_mask_inverts_windows_skia_bucket_7_and_linux_gamma() {
     }
 }
 
+#[test]
+fn text_tuning_gamma_contrast_and_sanitization() {
+    use crate::raster::windows::skia_gamma;
+
+    assert!(TextTuning::DEFAULT.is_default());
+    assert_eq!(TextTuning::DEFAULT.contrast_key(), 0);
+    assert_eq!(TextTuning::new().contrast(1.0).contrast_key(), 0);
+    assert_ne!(TextTuning::new().contrast(0.5).contrast_key(), 0);
+    assert_ne!(
+        TextTuning::new().contrast(0.5).contrast_key(),
+        TextTuning::new().contrast(1.5).contrast_key(),
+    );
+
+    // Non-finite values are ignored; -0.0 normalizes to +0.0.
+    let nan = TextTuning::new()
+        .dilation_weight(f32::NAN)
+        .gamma(1.0, f32::INFINITY)
+        .contrast(f32::NEG_INFINITY);
+    assert!(nan.is_default());
+    assert_eq!(
+        TextTuning::new().dilation_weight(-0.0).key_bits(),
+        TextTuning::new().dilation_weight(0.0).key_bits(),
+    );
+
+    // Default gamma leaves coverage_exponent bit-for-bit unchanged; explicit gamma overrides it.
+    let mid = [92.0 / 255.0, 92.0 / 255.0, 92.0 / 255.0, 1.0];
+    assert_eq!(
+        coverage_exponent_with_gamma(FontSmoothing::WindfoilChromium, mid, false, true, None).to_bits(),
+        coverage_exponent(FontSmoothing::WindfoilChromium, mid, false, true).to_bits(),
+    );
+    let custom_black = coverage_exponent_with_gamma(
+        FontSmoothing::WindfoilChromium,
+        [0.0, 0.0, 0.0, 1.0],
+        false,
+        true,
+        Some([1.4, 0.8]),
+    );
+    let custom_white = coverage_exponent_with_gamma(
+        FontSmoothing::WindfoilChromium,
+        [1.0, 1.0, 1.0, 1.0],
+        false,
+        true,
+        Some([1.4, 0.8]),
+    );
+    assert!((custom_black - 1.4).abs() < 1e-6);
+    assert!((custom_white - 0.8).abs() < 1e-6);
+    assert!(
+        (coverage_exponent_with_gamma(FontSmoothing::WindfoilChromium, mid, false, true, Some([1.0, 1.0])) - 1.0).abs()
+            < 1e-6,
+        "explicit gamma skips the built-in Windows mid-grey correction",
+    );
+
+    // Skia contrast table stays bit-identical at default 1.0 and shifts dark-text coverage otherwise.
+    assert_eq!(skia_gamma::table(0), skia_gamma::table_with_contrast(0, skia_gamma::DEFAULT_CONTRAST));
+    let low = skia_gamma::table_with_contrast(0, 0.0);
+    let def = skia_gamma::table(0);
+    let high = skia_gamma::table_with_contrast(0, 2.0);
+    assert!(low[128] < def[128] && def[128] < high[128], "low={} def={} high={}", low[128], def[128], high[128]);
+
+    // Changing mask-affecting knobs bumps the atlas global clock; gamma-only does not.
+    let mut ts = TextSystem::default();
+    ts.set_respect_user_font_smoothing(false);
+    let c0 = ts.atlas.global_clock();
+    let k0 = ts.emit_key();
+    assert!(!ts.set_text_tuning(TextTuning::DEFAULT));
+    assert!(ts.set_text_tuning(TextTuning::new().gamma(1.3, 0.7)));
+    assert_eq!(ts.atlas.global_clock(), c0);
+    assert_ne!(ts.emit_key(), k0);
+    assert!(ts.set_text_tuning(TextTuning::new().gamma(1.3, 0.7).dilation_weight(0.5)));
+    assert_ne!(ts.atlas.global_clock(), c0);
+    let c1 = ts.atlas.global_clock();
+    assert!(ts.set_text_tuning(TextTuning::new().gamma(1.3, 0.7).dilation_weight(0.5).contrast(0.5)));
+    assert_ne!(ts.atlas.global_clock(), c1);
+}
+
+#[test]
+fn system_font_smoothing_mapping_and_resolution() {
+    use crate::raster::subpixel::{
+        WINDOWS_SMOOTHING_CLEARTYPE, from_windows_font_smoothing,
+        notify_system_font_smoothing_change, system_font_smoothing, system_font_smoothing_gen,
+    };
+
+    assert_eq!(from_windows_font_smoothing(true, WINDOWS_SMOOTHING_CLEARTYPE), FontSmoothing::ClearType);
+    assert_eq!(from_windows_font_smoothing(true, 1), FontSmoothing::DirectWrite);
+    assert_eq!(from_windows_font_smoothing(false, WINDOWS_SMOOTHING_CLEARTYPE), FontSmoothing::DirectWrite);
+    assert_eq!(from_windows_font_smoothing(false, 0), FontSmoothing::DirectWrite);
+    assert_ne!(system_font_smoothing(), FontSmoothing::System);
+
+    let mut ts = TextSystem::default();
+    ts.set_respect_user_font_smoothing(false);
+    ts.set_font_smoothing(FontSmoothing::System);
+    assert_eq!(ts.font_smoothing(), FontSmoothing::System);
+    assert_ne!(ts.smoothing, FontSmoothing::System);
+    let expected = if cfg!(target_os = "windows") {
+        FontSmoothing::DirectWrite
+    } else {
+        FontSmoothing::default()
+    };
+    assert_eq!(ts.smoothing, expected);
+
+    let before = system_font_smoothing_gen();
+    notify_system_font_smoothing_change();
+    assert!(system_font_smoothing_gen() > before);
+    let (gen_changed, _) = ts.sync_system_font_smoothing_if_changed();
+    assert!(gen_changed);
+    assert_eq!(ts.sync_system_font_smoothing_if_changed(), (false, false));
+}
+
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[test]
 fn hinted_modes_report_fallback_on_wasm32() {

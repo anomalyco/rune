@@ -7,6 +7,7 @@
     #[doc(hidden)] pub families: (&'static str, &'static str),
     #[doc(hidden)] pub emoji_family: Option<String>,
     #[doc(hidden)] pub font_smoothing: crate::FontSmoothing,
+    #[doc(hidden)] pub text_tuning: crate::text::TextTuning,
     #[doc(hidden)] pub srgb_blend: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub vsync: bool,
@@ -53,6 +54,7 @@ impl Default for SharedWindowDefaults {
             families: ("", ""),
             emoji_family: None,
             font_smoothing: crate::FontSmoothing::default(),
+            text_tuning: crate::text::TextTuning::DEFAULT,
             srgb_blend: true,
             vsync: true,
             present_mode: None,
@@ -94,6 +96,7 @@ impl SharedWindowDefaults {
             families: app.spec.families,
             emoji_family: app.runtime.emoji_family.clone(),
             font_smoothing: app.runtime.font_smoothing,
+            text_tuning: app.runtime.text_tuning,
             srgb_blend: app.runtime.srgb_blend,
             vsync: app.vsync,
             present_mode: app.present_mode,

@@ -64,6 +64,7 @@ pub struct DirectWrite {
     factory2: ComPtr<IDWriteFactory2>,
     factory: ComPtr<IDWriteFactory6>,
     tables: [Option<Box<[u8; 256]>>; 8],
+    contrast_bits: u32,
     pub scratch: Vec<u8>,
 }
 
@@ -103,7 +104,26 @@ impl DirectWrite {
         let factory = create_factory::<IDWriteFactory6>(DWRITE_FACTORY_TYPE_SHARED)?;
         let factory2 = factory.query_interface::<IDWriteFactory2>().ok()?;
         let loader = Self::create_and_register_loader(&factory)?;
-        Some(DirectWrite { faces: HashMap::default(), sources: HashMap::default(), loader: Some(loader), factory2, factory, tables: Default::default(), scratch: Vec::new() })
+        Some(DirectWrite {
+            faces: HashMap::default(),
+            sources: HashMap::default(),
+            loader: Some(loader),
+            factory2,
+            factory,
+            tables: Default::default(),
+            contrast_bits: skia_gamma::DEFAULT_CONTRAST.to_bits(),
+            scratch: Vec::new(),
+        })
+    }
+
+    /// Updates the Skia mask contrast baked into newly rasterised masks, dropping cached LUTs
+    /// when the value changes.
+    pub fn set_contrast(&mut self, contrast: f32) {
+        let bits = (contrast + 0.0).to_bits();
+        if self.contrast_bits != bits {
+            self.contrast_bits = bits;
+            self.tables = Default::default();
+        }
     }
 
     /// Rasterises `job` into `atlas` with Skia's gamma table for its luminance; None when
@@ -223,7 +243,9 @@ impl DirectWrite {
         if !self.scratch.iter().any(|&c| c != 0) {
             return Some(Rasterized::Empty);
         }
-        let table = self.tables[job.lum as usize & 7].get_or_insert_with(|| Box::new(skia_gamma::table(job.lum)));
+        let contrast = f32::from_bits(self.contrast_bits);
+        let table = self.tables[job.lum as usize & 7]
+            .get_or_insert_with(|| Box::new(skia_gamma::table_with_contrast(job.lum, contrast)));
         for c in &mut self.scratch {
             *c = table[*c as usize];
         }

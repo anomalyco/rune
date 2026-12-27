@@ -1024,7 +1024,7 @@ pub use text::{
     DynamicIconId, DynamicIconLimits, FontSmoothing, Icon, IconSource, InlineAlign, InlineBox,
     LazyFont, LineHeightMode, LineLayout, LineWidgetHeight, Link, LinkPaint, MiddleFit, MiddleTruncate, MiddleTruncateOptions, OwnedIcon,
     PositionedText, ScriptTag, SmoothingSupport, Span, SpanBox, SpanFamily, SpanStyle,
-    SubpixelOrder, TextCase, TextColumns, TextDecoration, TextHighlight, WordBreak,
+    SubpixelOrder, TextCase, TextColumns, TextDecoration, TextHighlight, TextTuning, WordBreak,
 };
 #[cfg(feature = "full-runtime")]
 pub use theme::Theme;

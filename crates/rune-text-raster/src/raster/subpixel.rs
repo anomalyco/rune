@@ -11,8 +11,9 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
+use crate::FontSmoothing;
 pub use rune_text_types::raster::SubpixelOrder;
 
 /// Per-`TextSystem` subpixel order resolution state.
@@ -59,6 +60,12 @@ impl SubpixelState {
 
 /// Process-wide cached host subpixel order (`0` = unprobed, `1` = RGB, `2` = BGR, `3` = Flat).
 static SYSTEM_ORDER: AtomicU8 = AtomicU8::new(0);
+/// Process-wide cached Windows system font smoothing (`0` = unprobed, `1` = DirectWrite, `2` = ClearType).
+#[cfg(target_os = "windows")]
+static SYSTEM_SMOOTHING: AtomicU8 = AtomicU8::new(0);
+/// Monotonic generation bumped when the host broadcasts a font-smoothing settings change
+/// (Windows `WM_SETTINGCHANGE`).
+static SYSTEM_SMOOTHING_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Returns the cached host subpixel order if already probed, without issuing any OS call.
 #[inline]
@@ -79,6 +86,63 @@ pub fn refresh_system_order() -> SubpixelOrder {
     let order = detect_system();
     SYSTEM_ORDER.store(order.to_tag(), Ordering::Relaxed);
     order
+}
+
+/// Returns the concrete [`FontSmoothing`] mode matching the host operating system's current
+/// font-smoothing preference.
+///
+/// On Windows this reads `SPI_GETFONTSMOOTHING` and `SPI_GETFONTSMOOTHINGTYPE` (cached until
+/// `WM_SETTINGCHANGE` invalidates it), returning [`FontSmoothing::ClearType`] for
+/// `FE_FONTSMOOTHINGCLEARTYPE` and [`FontSmoothing::DirectWrite`] for standard smoothing or when
+/// smoothing is disabled. On macOS and in a Mac's browser it returns [`FontSmoothing::On`];
+/// elsewhere it returns [`FontSmoothing::WindfoilChromium`].
+pub fn system_font_smoothing() -> FontSmoothing {
+    #[cfg(target_os = "windows")]
+    {
+        match SYSTEM_SMOOTHING.load(Ordering::Relaxed) {
+            1 => FontSmoothing::DirectWrite,
+            2 => FontSmoothing::ClearType,
+            _ => refresh_system_font_smoothing(),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        FontSmoothing::default()
+    }
+}
+
+/// Re-queries the host system's font-smoothing preference and updates the process-wide cache.
+pub fn refresh_system_font_smoothing() -> FontSmoothing {
+    #[cfg(target_os = "windows")]
+    {
+        let mode = match windows_platform::detect_cleartype_enabled() {
+            Some(true) => FontSmoothing::ClearType,
+            Some(false) | None => FontSmoothing::DirectWrite,
+        };
+        let tag = if mode == FontSmoothing::ClearType { 2 } else { 1 };
+        SYSTEM_SMOOTHING.store(tag, Ordering::Relaxed);
+        mode
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        FontSmoothing::default()
+    }
+}
+
+/// Invalidates cached host font-smoothing and subpixel-order state and bumps the change
+/// generation (called on Windows `WM_SETTINGCHANGE`).
+#[inline]
+pub fn notify_system_font_smoothing_change() {
+    SYSTEM_ORDER.store(0, Ordering::Relaxed);
+    #[cfg(target_os = "windows")]
+    SYSTEM_SMOOTHING.store(0, Ordering::Relaxed);
+    SYSTEM_SMOOTHING_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// Current host font-smoothing change generation.
+#[inline]
+pub fn system_font_smoothing_gen() -> u64 {
+    SYSTEM_SMOOTHING_GEN.load(Ordering::Acquire)
 }
 
 /// Swaps the red and blue subpixel coverages (`[r, g, b]` <-> `[b, g, r]`) of every 3-texel
@@ -121,6 +185,17 @@ pub const fn from_windows_orientation(orientation: u32) -> Option<SubpixelOrder>
         WINDOWS_ORIENTATION_BGR => Some(SubpixelOrder::Bgr),
         WINDOWS_ORIENTATION_RGB => Some(SubpixelOrder::Rgb),
         _ => None,
+    }
+}
+
+/// Maps Windows `SPI_GETFONTSMOOTHING` and `SPI_GETFONTSMOOTHINGTYPE` results to the concrete
+/// [`FontSmoothing`] mode chosen by [`FontSmoothing::System`].
+#[inline]
+pub const fn from_windows_font_smoothing(enabled: bool, smoothing_type: u32) -> FontSmoothing {
+    if enabled && smoothing_type == WINDOWS_SMOOTHING_CLEARTYPE {
+        FontSmoothing::ClearType
+    } else {
+        FontSmoothing::DirectWrite
     }
 }
 
@@ -305,7 +380,31 @@ mod windows_platform {
         SystemParametersInfoW,
     };
 
+    /// Queries `SPI_GETFONTSMOOTHING` and `SPI_GETFONTSMOOTHINGTYPE` to determine whether the
+    /// user has ClearType enabled. Returns `None` if `SystemParametersInfoW` fails.
+    pub(super) fn detect_cleartype_enabled() -> Option<bool> {
+        let mut enabled: i32 = 0;
+        let mut smoothing_type: u32 = 0;
+        // SAFETY: each output pointer refers to an aligned stack local of the exact size expected
+        // by `SystemParametersInfoW` for its `SPI_GETFONTSMOOTHING*` action.
+        unsafe {
+            if SystemParametersInfoW(SPI_GETFONTSMOOTHING, 0, (&raw mut enabled).cast(), 0) == 0 {
+                return None;
+            }
+            if enabled == 0 {
+                return Some(false);
+            }
+            if SystemParametersInfoW(SPI_GETFONTSMOOTHINGTYPE, 0, (&raw mut smoothing_type).cast(), 0) == 0 {
+                return None;
+            }
+        }
+        Some(from_windows_font_smoothing(true, smoothing_type) == FontSmoothing::ClearType)
+    }
+
     #[doc(hidden)] pub fn detect_default() -> SubpixelOrder {
+        if detect_cleartype_enabled() == Some(false) {
+            return SubpixelOrder::Flat;
+        }
         let dwrite = create_factory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED).and_then(|factory| {
             let mut raw = std::ptr::null_mut();
             // SAFETY: `factory` is a live `IDWriteFactory`; `CreateRenderingParams` writes an owned ref.
@@ -324,6 +423,9 @@ mod windows_platform {
     #[doc(hidden)] pub fn detect_monitor(hmonitor: isize) -> Option<SubpixelOrder> {
         if hmonitor == 0 {
             return None;
+        }
+        if detect_cleartype_enabled() == Some(false) {
+            return Some(SubpixelOrder::Flat);
         }
         let hm = std::ptr::with_exposed_provenance_mut::<std::ffi::c_void>(hmonitor as usize);
         let factory = create_factory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)?;

@@ -12,6 +12,7 @@ pub fn install_raster_type_hooks() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         rune_text_types::raster::register_dual_source_hook(dual_source_state);
+        rune_text_types::raster::register_system_smoothing_hook(super::subpixel::system_font_smoothing);
     });
 }
 

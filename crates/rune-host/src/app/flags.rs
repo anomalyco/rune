@@ -290,7 +290,7 @@ define_flags! {
     FontSmoothing => {
         name: "--font-smoothing",
         value: FlagValue::Required("MODE"),
-        description: "font smoothing mode: on, off, windfoil, windfoil-chromium, windfoil-rgb, slug, hinted-gpu, hinted, direct-write, or clear-type",
+        description: "font smoothing mode: system, on, off, windfoil, windfoil-chromium, windfoil-rgb, slug, hinted-gpu, hinted, direct-write, or clear-type",
     },
     Script => {
         name: "--script",

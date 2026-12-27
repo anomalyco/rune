@@ -55,6 +55,7 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
         .unwrap_or(p.defaults.font_smoothing);
     core.set_respect_user_font_smoothing(p.respect_user_font_smoothing);
     core.set_font_smoothing(smoothing);
+    core.set_text_tuning(p.defaults.text_tuning);
     if let Some(emoji) = p.defaults.emoji_family.as_deref() {
         core.set_emoji_family(Some(emoji));
     }

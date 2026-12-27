@@ -197,6 +197,7 @@ fn diff_visual_rare_extra(
         brightness_motion,
         color_matrix,
         ignores_invert_colors,
+        font_smoothing,
         blend_mode,
         layer_filter,
         layer_mips,
@@ -333,6 +334,7 @@ fn diff_visual_rare_extra(
     cmp_opt_box!(a.brightness_motion, brightness_motion, "brightness_motion");
     cmp_opt_box!(a.color_matrix, color_matrix, "color_matrix");
     cmp_opt_eq!(a.ignores_invert_colors, ignores_invert_colors, "ignores_invert_colors");
+    cmp_opt_eq!(a.font_smoothing, font_smoothing, "font_smoothing");
     cmp_eq!(a.blend_mode, blend_mode, "blend_mode");
     cmp_eq!(a.layer_filter, layer_filter, "layer_filter");
     cmp_eq!(a.layer_mips, layer_mips, "layer_mips");

@@ -162,6 +162,28 @@ impl TextSystem {
         self.raster.set_font_smoothing(&mut self.atlas, &mut self.smoothing, mode);
     }
 
+    /// Active numeric text raster tuning overrides layered on top of [`Self::font_smoothing`].
+    #[inline]
+    pub fn text_tuning(&self) -> TextTuning {
+        self.raster.text_tuning()
+    }
+
+    /// Updates numeric text raster tuning overrides (dilation weight, coverage gamma, and
+    /// DirectWrite contrast). Returns `true` when any sanitized value changed.
+    #[inline]
+    pub fn set_text_tuning(&mut self, tuning: TextTuning) -> bool {
+        self.raster.set_text_tuning(&mut self.atlas, tuning)
+    }
+
+    /// Re-resolves [`FontSmoothing::System`] when the host font-smoothing generation changed.
+    /// Returns `(gen_changed, mode_changed)`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn sync_system_font_smoothing_if_changed(&mut self) -> (bool, bool) {
+        self.raster
+            .sync_system_font_smoothing_if_changed(&mut self.atlas, &mut self.smoothing)
+    }
+
     /// Effective horizontal LCD subpixel order (without triggering a lazy OS probe).
     #[inline]
     pub fn subpixel_order(&self) -> SubpixelOrder {

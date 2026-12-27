@@ -101,6 +101,7 @@ impl RuntimeCore {
                 || cold.wide_color_depth.is_some_and(|d| d != self.paint.wide_color_depth())
                 || cold.animated_images_paused.is_some_and(|p| p != self.images.animated_images_paused())
                 || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing())
+                || cold.text_tuning.is_some_and(|t| t.key_bits() != self.text.text_tuning().key_bits())
                 || (cold.wheel_glide == Some(false) && self.scroll.has_active_wheel_ease())
                 || (cold.trackpad_momentum == Some(false) && self.scroll.trackpad_momentum() && self.has_active_trackpad_scroll())
                 || self.changes_families(&one)
@@ -443,6 +444,7 @@ impl RuntimeCore {
             self.host.companion.push_prewarm_shaders(prewarm_shaders);
         }
         if let Some(mode) = tx.take_cold(|cold| &mut cold.font_smoothing) { self.set_font_smoothing(mode); }
+        if let Some(tuning) = tx.take_cold(|cold| &mut cold.text_tuning) { self.set_text_tuning(tuning); }
         if tx.take_cold(|cold| &mut cold.fonts_added) { self.follow_font_families(); }
         if let Some((sans, mono)) = tx.take_cold(|cold| &mut cold.font_families) { self.set_font_families(&sans, &mono); }
         if let Some(emoji) = tx.take_cold(|cold| &mut cold.emoji_family) { self.set_emoji_family(emoji.as_deref()); }

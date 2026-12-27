@@ -67,6 +67,133 @@ fn a_handler_switches_font_smoothing_at_run_time() {
     assert_eq!(rt.srgb_blend(), srgb, "blending is separate from the mode");
 }
 
+fn glyph_masks_in_band(rt: &crate::Runtime<()>, y_min: f32, y_max: f32) -> Vec<(u32, u32, Vec<u8>)> {
+    let mut out = Vec::new();
+    for inst in &rt.instances {
+        if inst.kind() != Some(crate::render::Kind::Glyph) {
+            continue;
+        }
+        if inst.rect[1] < y_min || inst.rect[1] >= y_max {
+            continue;
+        }
+        let page = rt.text.atlas.page_data(inst.params[2] as usize).expect("glyph atlas page");
+        let (ux, uy) = (inst.uv[0] as u32, inst.uv[1] as u32);
+        let (w, h) = (inst.rect[2] as u32, inst.rect[3] as u32);
+        let mut bytes = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            let row = ((uy + y) * crate::text::ATLAS_SIZE + ux) as usize;
+            bytes.extend_from_slice(&page[row..row + w as usize]);
+        }
+        out.push((w, h, bytes));
+    }
+    out
+}
+
+/// `El::font_smoothing` overrides a subtree and inherits to descendants until a nested element
+/// sets another mode, matching standalone windows configured with each mode.
+#[test]
+fn el_font_smoothing_inherits_and_matches_window_mode() {
+    use crate::{Cx, El, Env, Runtime, col};
+    fn mixed(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .child(crate::el::text("Hamburgefonstiv").color(Color::WHITE).h(30.0))
+            .child(
+                col()
+                    .font_smoothing(FontSmoothing::Off)
+                    .child(crate::el::text("Hamburgefonstiv").color(Color::WHITE).h(30.0))
+                    .child(
+                        crate::el::text("Hamburgefonstiv")
+                            .color(Color::WHITE)
+                            .h(30.0)
+                            .font_smoothing(FontSmoothing::On),
+                    ),
+            )
+    }
+    fn single(_: &(), _: &mut Cx<()>) -> El {
+        col().child(crate::el::text("Hamburgefonstiv").color(Color::WHITE).h(30.0))
+    }
+
+    assert_eq!(col().font_smoothing_value(), None);
+    assert_eq!(col().font_smoothing(FontSmoothing::Off).font_smoothing_value(), Some(FontSmoothing::Off));
+
+    let mut rt = Runtime::new((), mixed, (320.0, 120.0), Env::new(true, 2.0));
+    rt.set_font_smoothing(FontSmoothing::On);
+    rt.frame(0.0);
+    assert_eq!(rt.font_smoothing(), FontSmoothing::On, "window mode is restored after paint");
+
+    let mut on_rt = Runtime::new((), single, (320.0, 120.0), Env::new(true, 2.0));
+    on_rt.set_font_smoothing(FontSmoothing::On);
+    on_rt.frame(0.0);
+
+    let mut off_rt = Runtime::new((), single, (320.0, 120.0), Env::new(true, 2.0));
+    off_rt.set_font_smoothing(FontSmoothing::Off);
+    off_rt.frame(0.0);
+
+    let row_on = glyph_masks_in_band(&rt, 0.0, 60.0);
+    let row_off = glyph_masks_in_band(&rt, 60.0, 120.0);
+    let row_nested_on = glyph_masks_in_band(&rt, 120.0, 180.0);
+    let want_on = glyph_masks_in_band(&on_rt, 0.0, 60.0);
+    let want_off = glyph_masks_in_band(&off_rt, 0.0, 60.0);
+
+    assert!(!want_on.is_empty() && !want_off.is_empty());
+    assert_ne!(want_on, want_off, "On and Off must produce distinct glyph masks");
+    assert_eq!(row_on, want_on, "unset sibling inherits window On");
+    assert_eq!(row_off, want_off, "child inherits container Off");
+    assert_eq!(row_nested_on, want_on, "nested override restores On");
+}
+
+/// `Tx::set_text_tuning` updates shader gamma and outline dilation weight from the next frame,
+/// leaving defaults unchanged when reset.
+#[test]
+fn tx_set_text_tuning_updates_gamma_and_dilation_next_frame() {
+    use crate::text::TextTuning;
+    use crate::{Cx, El, Env, Runtime};
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::el::text("Hamburgefonstiv").color(Color::WHITE).h(30.0)
+    }
+    let exps = |rt: &Runtime<()>| -> Vec<f32> {
+        rt.instances
+            .iter()
+            .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
+            .map(|i| i.params[3])
+            .collect()
+    };
+    let ink = |rt: &Runtime<()>| -> u64 {
+        glyph_masks_in_band(rt, 0.0, 100.0)
+            .into_iter()
+            .flat_map(|(_, _, b)| b)
+            .map(u64::from)
+            .sum()
+    };
+
+    // 1. Gamma override on WindfoilChromium updates coverage exponent on the next frame.
+    let mut wf = Runtime::new((), view, (320.0, 80.0), Env::new(true, 2.0));
+    wf.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    wf.frame(0.0);
+    let base_exps = exps(&wf);
+    assert!(!base_exps.is_empty());
+    assert!(!wf.update_if(|_, tx| { tx.set_text_tuning(TextTuning::DEFAULT); false }));
+    let tuned = TextTuning::new().gamma(1.4, 1.25);
+    assert!(wf.update_if(|_, tx| { tx.set_text_tuning(tuned); false }));
+    wf.frame(1.0 / 60.0);
+    let next_exps = exps(&wf);
+    assert_ne!(next_exps, base_exps);
+    assert!(next_exps.iter().all(|&e| (e - 1.25).abs() < 1e-4), "got {next_exps:?}");
+
+    // 2. Dilation weight override on On lowers glyph mask ink and resets cleanly.
+    let mut on = Runtime::new((), view, (320.0, 80.0), Env::new(true, 2.0));
+    on.set_font_smoothing(FontSmoothing::On);
+    on.frame(0.0);
+    let base_ink = ink(&on);
+    assert!(on.update_if(|_, tx| { tx.set_text_tuning(TextTuning::new().dilation_weight(0.0)); false }));
+    on.frame(1.0 / 60.0);
+    let light_ink = ink(&on);
+    assert!(light_ink < base_ink, "expected lighter ink: {light_ink} < {base_ink}");
+    assert!(on.update_if(|_, tx| { tx.set_text_tuning(TextTuning::DEFAULT); false }));
+    on.frame(1.0 / 60.0);
+    assert_eq!(ink(&on), base_ink, "default tuning restores original mask ink");
+}
+
 /// Glyph extents per drawn line, in device pixels, for one text element 300 pt wide at 2×.
 fn line_spans(content: &str, align: crate::Align, justify: bool) -> Vec<(f32, f32)> {
     use crate::{Cx, El, Env, Runtime};

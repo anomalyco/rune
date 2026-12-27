@@ -191,7 +191,13 @@ impl RasterState {
         if self.direct_write(smoothing) {
             return (0.0, None);
         }
-        let weight = if smoothing != FontSmoothing::Windfoil { 1.0 } else if tt_hinted { CJK_WEIGHT } else { outline::TEXT_WEIGHT };
+        let weight = if smoothing != FontSmoothing::Windfoil {
+            self.dilation_weight(false)
+        } else if tt_hinted {
+            self.tuning.dilation_weight.map_or(CJK_WEIGHT, |w| f64::from(w) * (CJK_WEIGHT / outline::TEXT_WEIGHT))
+        } else {
+            self.dilation_weight(true)
+        };
         // Synthetic bold grows the outline by half Skia's stroke on every side (`synthetic_bold`).
         let bold = if face.bold { f64::from(synthetic_bold::stroke(ppem)) / 2.0 } else { 0.0 };
         let radius = self.apple.radius(ink, ppem) * weight + bold;

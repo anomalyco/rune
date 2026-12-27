@@ -140,6 +140,7 @@ pub(super) struct IsolatedInhColdCtx<'a> {
     pub(super) eff_brightness: f32,
     pub(super) eff_color_matrix: Option<crate::color_matrix::ColorMatrix>,
     pub(super) smart_invert_exempt: bool,
+    pub(super) eff_font_smoothing: Option<crate::text::FontSmoothing>,
     pub(super) cover_offset: [f32; 2],
     pub(super) pressed: f32,
     pub(super) press_to: Option<crate::color::Color>,
@@ -703,6 +704,7 @@ pub(super) fn store_non_default_isolated_inh_cold(
         (ctx.kids_fade, ctx.hit_fade, ctx.hit_origin, ctx.fade, ctx.fade_origin);
     (next_cold.rounded, next_cold.outer, next_cold.anchor, next_cold.anchor_to, next_cold.blur, next_cold.brightness, next_cold.color_matrix, next_cold.smart_invert_exempt) =
         (ctx.rounded, ctx.outer, ctx.anchor, ctx.anchor_to, ctx.blur, ctx.eff_brightness, ctx.eff_color_matrix, ctx.smart_invert_exempt);
+    next_cold.font_smoothing = ctx.eff_font_smoothing;
     (next_cold.cover, next_cold.pressed, next_cold.press_to, next_cold.snap_parent, next_cold.screen_units) =
         (ctx.cover_offset, ctx.pressed, ctx.press_to, None, ctx.screen_units);
     let clip_id = paint.store_inh_clips(ctx.base_clip_id, ctx.full_clip, ctx.clip, &mut next_cold);

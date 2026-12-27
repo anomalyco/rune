@@ -1,5 +1,8 @@
 //! Rasterization mode, subpixel order, glyph effect, and Apple pipeline PODs.
 
+mod tuning;
+pub use tuning::TextTuning;
+
 #[cfg(feature = "full-raster")]
 use std::sync::OnceLock;
 #[cfg(feature = "full-raster")]
@@ -17,6 +20,8 @@ pub const SHADOW_KEY: u8 = 0x21;
 
 #[cfg(feature = "full-raster")]
 static DUAL_SOURCE_HOOK: OnceLock<fn() -> Option<bool>> = OnceLock::new();
+#[cfg(feature = "full-raster")]
+static SYSTEM_SMOOTHING_HOOK: OnceLock<fn() -> FontSmoothing> = OnceLock::new();
 /// What the last renderer said about outline glyphs: 0 nothing yet, 1 drawn, 2 unavailable.
 #[cfg(feature = "full-raster")]
 static OUTLINES: AtomicU8 = AtomicU8::new(0);
@@ -30,6 +35,13 @@ static USER_SMOOTHING_QUERIED: AtomicBool = AtomicBool::new(false);
 pub fn register_dual_source_hook(_hook: fn() -> Option<bool>) {
     #[cfg(feature = "full-raster")]
     DUAL_SOURCE_HOOK.set(_hook).ok();
+}
+
+/// Registers the host OS font-smoothing resolver backing [`FontSmoothing::System`].
+#[doc(hidden)]
+pub fn register_system_smoothing_hook(_hook: fn() -> FontSmoothing) {
+    #[cfg(feature = "full-raster")]
+    SYSTEM_SMOOTHING_HOOK.set(_hook).ok();
 }
 
 /// Updates the outline-shader availability code (`0` untried, `1` drawn, `2` unavailable)
@@ -271,6 +283,15 @@ pub enum FontSmoothing {
     /// blended channel by channel, as Chromium draws text on an opaque background. Inside layers,
     /// and where the GPU can't blend that way, it draws as `DirectWrite`.
     ClearType,
+    /// Follows the host operating system's font-smoothing preference.
+    ///
+    /// On Windows this reads `SPI_GETFONTSMOOTHING` and `SPI_GETFONTSMOOTHINGTYPE`, drawing
+    /// [`Self::ClearType`] when ClearType (`FE_FONTSMOOTHINGCLEARTYPE`) is enabled and
+    /// [`Self::DirectWrite`] for standard smoothing or when smoothing is disabled, refreshing
+    /// live on `WM_SETTINGCHANGE`. On macOS and in a Mac's browser it resolves to [`Self::On`]
+    /// (which honours `AppleFontSmoothing = 0`); elsewhere it resolves to
+    /// [`Self::WindfoilChromium`].
+    System,
 }
 
 impl Default for FontSmoothing {
@@ -320,21 +341,50 @@ impl FontSmoothing {
 }
 
 impl FontSmoothing {
+    /// Resolves [`FontSmoothing::System`] to a concrete mode using the registered host hook on
+    /// Windows, or the platform default elsewhere. Concrete modes return `self`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn resolve_system(self) -> FontSmoothing {
+        if self != FontSmoothing::System {
+            return self;
+        }
+        #[cfg(feature = "full-raster")]
+        {
+            if let Some(hook) = SYSTEM_SMOOTHING_HOOK.get() {
+                let resolved = hook();
+                if resolved != FontSmoothing::System {
+                    return resolved;
+                }
+            }
+            if cfg!(target_os = "windows") {
+                FontSmoothing::ClearType
+            } else {
+                FontSmoothing::default()
+            }
+        }
+        #[cfg(not(feature = "full-raster"))]
+        {
+            FontSmoothing::Off
+        }
+    }
+
     /// The CoreGraphics stages glyphs rasterise with: all of them for `On`, all but the
     /// dilation for `Off` (and for `DirectWrite` where DirectWrite can't draw a glyph). On macOS
     /// `On` draws as `Off` when the user turned smoothing off (`AppleFontSmoothing` 0), as AppKit
     /// and SwiftUI then do.
     pub fn pipeline(self) -> ApplePipeline {
+        let mode = self.resolve_system();
         #[cfg(feature = "full-raster")]
         {
-            match self {
-                FontSmoothing::On => self.pipeline_with_user_smoothing(smoothing_allowed_by_user()),
-                _ => self.pipeline_with_user_smoothing(true),
+            match mode {
+                FontSmoothing::On => mode.pipeline_with_user_smoothing(smoothing_allowed_by_user()),
+                _ => mode.pipeline_with_user_smoothing(true),
             }
         }
         #[cfg(not(feature = "full-raster"))]
         {
-            if matches!(self, FontSmoothing::On) {
+            if matches!(mode, FontSmoothing::On) {
                 ApplePipeline::SMOOTHED
             } else {
                 ApplePipeline::UNSMOOTHED
@@ -346,7 +396,7 @@ impl FontSmoothing {
     /// (`true` ignores a host `AppleFontSmoothing = 0`, as deterministic headless snapshots do).
     #[doc(hidden)]
     pub fn pipeline_with_user_smoothing(self, user_smoothing_allowed: bool) -> ApplePipeline {
-        match self {
+        match self.resolve_system() {
             FontSmoothing::On if !user_smoothing_allowed => ApplePipeline::UNSMOOTHED,
             FontSmoothing::On | FontSmoothing::Windfoil => ApplePipeline::SMOOTHED,
             _ => ApplePipeline::UNSMOOTHED,
@@ -357,28 +407,36 @@ impl FontSmoothing {
     #[doc(hidden)]
     pub fn look(self) -> Option<Look> {
         let chromium = |coverage, hint, whole_pens| Look { macos_weight: false, coverage, hint, whole_pens };
-        Some(match self {
+        Some(match self.resolve_system() {
             FontSmoothing::Windfoil => Look { macos_weight: true, coverage: Coverage::Box, hint: OutlineHint::CoreGraphics, whole_pens: false },
             FontSmoothing::WindfoilChromium => chromium(Coverage::Box, OutlineHint::DirectWrite, false),
             FontSmoothing::Slug => chromium(Coverage::Slug, OutlineHint::None, false),
             FontSmoothing::HintedGpu => chromium(Coverage::Box, OutlineHint::Auto, false),
             FontSmoothing::Hinted => chromium(Coverage::Box, OutlineHint::Auto, true),
             FontSmoothing::WindfoilRgb => chromium(Coverage::Rgb, OutlineHint::DirectWrite, false),
-            FontSmoothing::On | FontSmoothing::Off | FontSmoothing::DirectWrite | FontSmoothing::ClearType => return None,
+            FontSmoothing::On
+            | FontSmoothing::Off
+            | FontSmoothing::DirectWrite
+            | FontSmoothing::ClearType
+            | FontSmoothing::System => return None,
         })
     }
 
     /// The glyph key tag of an outline-drawn mode's masks: one per mode, so none share masks.
     #[doc(hidden)]
     pub fn outline_key(self) -> Option<u8> {
-        let n = match self {
+        let n = match self.resolve_system() {
             FontSmoothing::Windfoil => 0,
             FontSmoothing::WindfoilChromium => 1,
             FontSmoothing::Slug => 2,
             FontSmoothing::HintedGpu => 3,
             FontSmoothing::Hinted => 4,
             FontSmoothing::WindfoilRgb => 5,
-            FontSmoothing::On | FontSmoothing::Off | FontSmoothing::DirectWrite | FontSmoothing::ClearType => return None,
+            FontSmoothing::On
+            | FontSmoothing::Off
+            | FontSmoothing::DirectWrite
+            | FontSmoothing::ClearType
+            | FontSmoothing::System => return None,
         };
         Some(WINDFOIL_KEY | n)
     }
@@ -386,14 +444,14 @@ impl FontSmoothing {
     /// Whether it draws subpixel masks, three coverages a pixel.
     #[doc(hidden)]
     pub fn lcd(self) -> bool {
-        matches!(self, FontSmoothing::WindfoilRgb | FontSmoothing::ClearType)
+        matches!(self.resolve_system(), FontSmoothing::WindfoilRgb | FontSmoothing::ClearType)
     }
 
     /// What a subpixel mode draws as while subpixel text can't draw here (`lcd_ok` false): its
     /// grayscale twin. Every other mode draws as itself.
     #[doc(hidden)]
     pub fn drawn(self, lcd_ok: bool) -> FontSmoothing {
-        match self {
+        match self.resolve_system() {
             FontSmoothing::WindfoilRgb if !lcd_ok => FontSmoothing::WindfoilChromium,
             FontSmoothing::ClearType if !lcd_ok => FontSmoothing::DirectWrite,
             mode => mode,
@@ -457,7 +515,8 @@ pub enum SmoothingSupport {
 
 impl FontSmoothing {
     /// Every mode, in the order a setting lists them.
-    pub const ALL: [FontSmoothing; 10] = [
+    pub const ALL: [FontSmoothing; 11] = [
+        FontSmoothing::System,
         FontSmoothing::Windfoil,
         FontSmoothing::WindfoilChromium,
         FontSmoothing::Slug,
@@ -474,9 +533,10 @@ impl FontSmoothing {
     pub fn support(self) -> SmoothingSupport {
         #[cfg(feature = "full-raster")]
         {
+            let mode = self.resolve_system();
             let outlines_out = OUTLINES.load(Ordering::Relaxed) == 2;
             let no_dual = DUAL_SOURCE_HOOK.get().and_then(|f| f()) == Some(false);
-            match self {
+            match mode {
                 FontSmoothing::DirectWrite if !cfg!(target_os = "windows") => SmoothingSupport::No("DirectWrite is Windows only"),
                 FontSmoothing::ClearType if !cfg!(target_os = "windows") => SmoothingSupport::No("ClearType is Windows only"),
                 FontSmoothing::WindfoilRgb | FontSmoothing::ClearType if no_dual || outlines_out => {
@@ -486,7 +546,7 @@ impl FontSmoothing {
                 FontSmoothing::Hinted | FontSmoothing::HintedGpu if cfg!(all(target_arch = "wasm32", target_os = "unknown")) => {
                     SmoothingSupport::Fallback("Autohinting is unavailable on web; using grayscale")
                 }
-                _ if outlines_out && self.look().is_some() => {
+                _ if outlines_out && mode.look().is_some() => {
                     SmoothingSupport::Fallback("This renderer can't build the outline shader: the CPU fills the same coverage, and moving text scales its masks")
                 }
                 _ => SmoothingSupport::Yes,
@@ -494,7 +554,7 @@ impl FontSmoothing {
         }
         #[cfg(not(feature = "full-raster"))]
         {
-            if matches!(self, FontSmoothing::Off | FontSmoothing::On) {
+            if matches!(self, FontSmoothing::Off | FontSmoothing::On | FontSmoothing::System) {
                 SmoothingSupport::Yes
             } else {
                 SmoothingSupport::No("requires text-full")

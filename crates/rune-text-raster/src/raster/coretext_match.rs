@@ -1,6 +1,6 @@
 //! How Rune's glyphs approach CoreText's: the [`FontSmoothing`] modes and what each changes.
 
-pub use rune_text_types::raster::{FontSmoothing, user_font_smoothing_queried};
+pub use rune_text_types::raster::{FontSmoothing, TextTuning, user_font_smoothing_queried};
 #[doc(hidden)] pub use rune_text_types::raster::{
     Coverage, OutlineHint, cached_smoothing_allowed_by_user,
 };
@@ -112,6 +112,19 @@ pub const LINUX_GAMMA: [f32; 2] = [1.02, 0.83];
 /// heavier). With smoothing on, CoreText's dilation does that job, and with DirectWrite on
 /// Windows Skia's gamma tables do; coverage is drawn as is.
 #[doc(hidden)] pub fn coverage_exponent(mode: FontSmoothing, fill: [f32; 4], apple: bool, windows: bool) -> f32 {
+    coverage_exponent_with_gamma(mode, fill, apple, windows, None)
+}
+
+/// Like [`coverage_exponent`], optionally replacing the built-in `[black, white]` exponent pair
+/// (and skipping the built-in Windows mid-grey correction when an explicit override is supplied).
+#[doc(hidden)] pub fn coverage_exponent_with_gamma(
+    mode: FontSmoothing,
+    fill: [f32; 4],
+    apple: bool,
+    windows: bool,
+    gamma: Option<[f32; 2]>,
+) -> f32 {
+    let mode = mode.resolve_system();
     // DirectWrite masks already carry Skia's gamma for their text's luminance.
     let direct_write = matches!(mode, FontSmoothing::DirectWrite | FontSmoothing::ClearType) && windows;
     // Outline modes with Chromium's weight take its gamma on every OS, as the lab drew them.
@@ -122,10 +135,10 @@ pub const LINUX_GAMMA: [f32; 2] = [1.02, 0.83];
     // Chromium-weight outline modes on Apple platforms keep Windows' curve (as the lab drew them);
     // Linux (and other non-Windows, non-Apple targets) takes Linux Chromium's gamma across `Off`
     // and every Chromium-weight outline mode.
-    let [black, white] = if windows || apple { WINDOWS_GAMMA } else { LINUX_GAMMA };
+    let [black, white] = gamma.unwrap_or(if windows || apple { WINDOWS_GAMMA } else { LINUX_GAMMA });
     let luma = ((0.2126 * fill[0] + 0.7152 * fill[1] + 0.0722 * fill[2]) / fill[3]).clamp(0.0, 1.0);
     let line = black + (white - black) * luma;
-    if windows { line + windows_correction(luma * 255.0) } else { line }
+    if windows && gamma.is_none() { line + windows_correction(luma * 255.0) } else { line }
 }
 
 /// What Chromium's grayscale text on Windows adds to `WINDOWS_GAMMA`'s straight line, by the

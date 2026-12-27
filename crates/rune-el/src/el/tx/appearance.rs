@@ -66,6 +66,14 @@ impl Tx {
         self.cold_mut().font_smoothing = Some(mode);
     }
 
+    /// Overrides the numeric text raster tuning (dilation weight, coverage gamma, and DirectWrite
+    /// contrast) layered on top of this window's [`FontSmoothing`](crate::text::FontSmoothing)
+    /// mode from the next frame. Pass [`TextTuning::DEFAULT`](crate::text::TextTuning::DEFAULT)
+    /// to restore the mode's built-in values.
+    pub fn set_text_tuning(&mut self, tuning: crate::text::TextTuning) {
+        self.cold_mut().text_tuning = Some(tuning);
+    }
+
     /// Put `sans` and `mono` (CSS family lists, as `App::families` takes them) behind the
     /// `Family::Sans` and `Family::Mono` slots of every window and overlay, from the next
     /// frame, and of those opened later: a font picker. Each window drops what it shaped and measured in the old families

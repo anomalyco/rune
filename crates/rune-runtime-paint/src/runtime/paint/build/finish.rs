@@ -156,7 +156,12 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
             open_cache, skip_paint, is_flight, raised, own_scale_moving, scale_motion, cover,
             own_turn, node_turn, turn_index, growth_bottom, unclamped_r3, in_open_layer, own_faded, loop_drawn, layers,
         } = d;
-            let (eff_brightness, smart_invert_exempt, eff_color_matrix) = self.node_eff_color_filters(i, pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)));
+            let (eff_brightness, smart_invert_exempt, eff_color_matrix, eff_font_smoothing) = {
+                let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
+                let (b, si, cm) = self.node_eff_color_filters(i, pc);
+                let fs = self.tree.node(i).vis.cold.rare_extra_get().and_then(|e| e.font_smoothing).or(pc.font_smoothing);
+                (b, si, cm, fs)
+            };
             if (eff_brightness - 1.0).abs() > 1e-6 || eff_color_matrix.is_some() {
                 self.apply_node_color_filters_cold(i, first_instance, eff_brightness, eff_color_matrix);
             }
@@ -346,6 +351,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 && eff_brightness == 1.0
                 && eff_color_matrix.is_none()
                 && !smart_invert_exempt
+                && eff_font_smoothing.is_none()
                 && pressed == 0.0
                 && press_to.is_none()
                 && group_rect == inh::DEFAULT_GROUP_RECT
@@ -380,6 +386,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 && eff_brightness == pcold.brightness
                 && eff_color_matrix == pcold.color_matrix
                 && smart_invert_exempt == pcold.smart_invert_exempt
+                && eff_font_smoothing == pcold.font_smoothing
                 && pressed == pcold.pressed
                 && press_to == pcold.press_to
                 && group_rect == pc_group_rect
@@ -441,6 +448,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                     eff_brightness,
                     eff_color_matrix,
                     smart_invert_exempt,
+                    eff_font_smoothing,
                     cover_offset,
                     pressed,
                     press_to,

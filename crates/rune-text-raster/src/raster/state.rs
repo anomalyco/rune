@@ -18,7 +18,7 @@ use crate::atlas::{self, Atlas, ColorGlyph, GlyphMap, mask_cache};
 use crate::fonts::collection::FontCollection;
 use crate::icon::{DynamicIconCache, anim::AnimatedIcons, color::ColorIcons};
 use crate::outline;
-use crate::{ApplePipeline, ColorSpan, FontSmoothing, GlyphEffect, Span, SubpixelOrder};
+use crate::{ApplePipeline, ColorSpan, FontSmoothing, GlyphEffect, Span, SubpixelOrder, TextTuning};
 
 /// Owned rasterization, smoothing, colour-glyph, icon, and mask-cache state.
 ///
@@ -54,7 +54,11 @@ pub struct RasterState {
     pub ink_spans: Vec<(u32, u32, u32)>,
     /// The mode the app asked for (`set_font_smoothing`).
     pub requested: FontSmoothing,
-    /// Whether `FontSmoothing::On` honours the host macOS `AppleFontSmoothing` user setting
+    /// Optional numeric overrides layered on top of `requested` (`set_text_tuning`).
+    pub tuning: TextTuning,
+    /// Last observed [`super::subpixel::system_font_smoothing_gen`].
+    pub system_smoothing_gen: u64,
+    /// Whether `FontSmoothing::On` and `FontSmoothing::System` honour host OS preferences
     /// (`true` for live windows; `false` for deterministic headless runs and explicit overrides).
     pub respect_user_smoothing: bool,
     /// Active horizontal LCD subpixel order (lazy host detection or explicit override).
@@ -87,6 +91,7 @@ pub struct RasterState {
 impl RasterState {
     /// Builds an unallocated placeholder [`RasterState`] matching `TextSystem::empty()`.
     pub fn empty() -> Self {
+        support::install_raster_type_hooks();
         Self {
             color_glyphs: GlyphMap::default(),
             color_faces: Default::default(),
@@ -106,6 +111,8 @@ impl RasterState {
             dynamic_icons: DynamicIconCache::default(),
             ink_spans: Vec::new(),
             requested: FontSmoothing::default(),
+            tuning: TextTuning::DEFAULT,
+            system_smoothing_gen: super::subpixel::system_font_smoothing_gen(),
             respect_user_smoothing: true,
             subpixel: SubpixelState::Auto,
             apple: Default::default(),
@@ -282,13 +289,90 @@ impl RasterState {
         self.outline_gliding && self.draws_outlines(atlas, smoothing)
     }
 
+    /// Resolves [`FontSmoothing::System`] to a concrete mode, avoiding host OS probes when
+    /// `respect_user_smoothing` is `false` (deterministic headless runs).
+    #[inline]
+    pub fn resolve_requested(&self, mode: FontSmoothing) -> FontSmoothing {
+        if mode != FontSmoothing::System {
+            return mode;
+        }
+        if self.respect_user_smoothing {
+            super::subpixel::system_font_smoothing()
+        } else if cfg!(target_os = "windows") {
+            FontSmoothing::DirectWrite
+        } else {
+            FontSmoothing::default()
+        }
+    }
+
+    #[inline]
+    pub fn text_tuning(&self) -> TextTuning {
+        self.tuning
+    }
+
+    /// Updates the numeric text raster tuning overrides. Returns `true` when any sanitized value
+    /// changed; bumps `atlas`'s global clock when mask-affecting knobs (dilation weight or
+    /// DirectWrite contrast) change so inline paragraph masks re-resolve against `atlas.map`.
+    pub fn set_text_tuning(&mut self, atlas: &mut Atlas, tuning: TextTuning) -> bool {
+        let next = tuning.sanitized();
+        if self.tuning.key_bits() == next.key_bits() {
+            return false;
+        }
+        let mask_changed = self.tuning.dilation_weight.map(f32::to_bits)
+            != next.dilation_weight.map(f32::to_bits)
+            || self.tuning.contrast_key() != next.contrast_key();
+        self.tuning = next;
+        self.windows
+            .set_contrast(next.contrast.unwrap_or(windows::skia_gamma::DEFAULT_CONTRAST));
+        if mask_changed {
+            atlas.bump_global_clock();
+        }
+        true
+    }
+
+    /// Effective CoreText dilation radius multiplier for `Windfoil` (`windfoil == true`) or
+    /// `On` (`windfoil == false`).
+    #[inline]
+    pub fn dilation_weight(&self, windfoil: bool) -> f64 {
+        match self.tuning.dilation_weight {
+            Some(w) => f64::from(w),
+            None if windfoil => outline::TEXT_WEIGHT,
+            None => 1.0,
+        }
+    }
+
+    /// Re-resolves [`FontSmoothing::System`] when [`super::subpixel::system_font_smoothing_gen`]
+    /// has advanced. Returns `(gen_changed, mode_changed)`.
+    pub fn sync_system_font_smoothing_if_changed(
+        &mut self,
+        atlas: &mut Atlas,
+        smoothing: &mut FontSmoothing,
+    ) -> (bool, bool) {
+        let current = super::subpixel::system_font_smoothing_gen();
+        if current == self.system_smoothing_gen {
+            return (false, false);
+        }
+        self.system_smoothing_gen = current;
+        if !self.respect_user_smoothing || self.requested != FontSmoothing::System {
+            return (true, false);
+        }
+        let prev = (*smoothing, atlas.lcd, atlas.lcd_wanted);
+        self.set_font_smoothing(atlas, smoothing, FontSmoothing::System);
+        (true, (*smoothing, atlas.lcd, atlas.lcd_wanted) != prev)
+    }
+
     #[inline]
     pub fn has_pending_smoothing_change(
         &mut self,
         atlas: &Atlas,
         smoothing: FontSmoothing,
     ) -> bool {
-        self.requested.lcd() && self.requested.drawn(self.lcd_ok(atlas)) != smoothing
+        let target = self.resolve_requested(self.requested);
+        if target.lcd() {
+            target.drawn(self.lcd_ok_for(atlas, target)) != smoothing
+        } else {
+            target != smoothing
+        }
     }
 
     pub fn emit_key(
@@ -308,6 +392,7 @@ impl RasterState {
             atlas.lcd,
             self.subpixel_order(),
             self.outline_gliding,
+            self.tuning.key_bits(),
         )
             .hash(&mut h);
         self.glide.map(f32::to_bits).hash(&mut h);
@@ -337,7 +422,13 @@ impl RasterState {
 
     pub fn coverage_exponent(&self, smoothing: FontSmoothing, fill: [f32; 4]) -> f32 {
         let apple = coretext_match::apple_coverage();
-        coretext_match::coverage_exponent(smoothing, fill, apple, coretext_match::windows_gamma())
+        coretext_match::coverage_exponent_with_gamma(
+            smoothing,
+            fill,
+            apple,
+            coretext_match::windows_gamma(),
+            self.tuning.gamma,
+        )
     }
 
     pub fn set_font_smoothing(
@@ -347,10 +438,11 @@ impl RasterState {
         mode: FontSmoothing,
     ) {
         self.requested = mode;
-        *smoothing = if mode.lcd() {
-            mode.drawn(self.lcd_ok(atlas))
+        let target = self.resolve_requested(mode);
+        *smoothing = if target.lcd() {
+            target.drawn(self.lcd_ok_for(atlas, target))
         } else {
-            mode
+            target
         };
         self.apple
             .set_state(macos::smoothing::PipelineState::from_mode(
@@ -358,7 +450,7 @@ impl RasterState {
                 self.respect_user_smoothing,
             ));
         atlas.lcd = smoothing.lcd();
-        atlas.lcd_wanted = mode.lcd();
+        atlas.lcd_wanted = target.lcd();
     }
 
     pub fn subpixel_order(&self) -> SubpixelOrder {
@@ -402,12 +494,18 @@ impl RasterState {
     }
 
     fn sync_lcd_smoothing(&mut self, atlas: &mut Atlas, smoothing: &mut FontSmoothing) {
-        if self.requested.lcd() {
+        let target = self.resolve_requested(self.requested);
+        if target.lcd() {
             let ok = support::lcd_ok(atlas.outlines.support())
                 && self.subpixel_order().allows_lcd()
-                && (self.requested != FontSmoothing::ClearType || self.windows.available());
-            *smoothing = self.requested.drawn(ok);
+                && (target != FontSmoothing::ClearType || self.windows.available());
+            *smoothing = target.drawn(ok);
             atlas.lcd = smoothing.lcd();
+            atlas.lcd_wanted = true;
+        } else if self.requested == FontSmoothing::System {
+            *smoothing = target;
+            atlas.lcd = false;
+            atlas.lcd_wanted = false;
         }
     }
 
@@ -466,12 +564,17 @@ impl RasterState {
     }
 
     pub fn lcd_ok(&mut self, atlas: &Atlas) -> bool {
+        let target = self.resolve_requested(self.requested);
+        self.lcd_ok_for(atlas, target)
+    }
+
+    fn lcd_ok_for(&mut self, atlas: &Atlas, target: FontSmoothing) -> bool {
         support::lcd_ok(atlas.outlines.support())
             && self
                 .subpixel
                 .resolve(self.respect_user_smoothing)
                 .allows_lcd()
-            && (self.requested != FontSmoothing::ClearType || self.windows.available())
+            && (target != FontSmoothing::ClearType || self.windows.available())
     }
 
     #[inline]

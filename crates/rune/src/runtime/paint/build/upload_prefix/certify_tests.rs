@@ -227,6 +227,7 @@ fn inh_cold_eq_sans_clip_spill_matches_inh_keys_and_handles_signed_zero_nan_and_
         brightness: 0.9,
         color_matrix: Some(ColorMatrix::invert(0.5)),
         smart_invert_exempt: true,
+        font_smoothing: Some(crate::text::FontSmoothing::Off),
         cover: [2.0, -3.0],
         pressed: 0.25,
         press_to: Some(Color { r: 0.2, g: 0.4, b: 0.6, a: 0.8 }),
@@ -307,6 +308,14 @@ fn inh_cold_eq_sans_clip_spill_matches_inh_keys_and_handles_signed_zero_nan_and_
     let mut diff_screen = rich;
     diff_screen.screen_units = ScreenScale::NONE;
     assert!(!rich.eq_sans_clip_spill(&diff_screen));
+
+    let mut diff_fs = rich;
+    diff_fs.font_smoothing = Some(crate::text::FontSmoothing::On);
+    assert!(!rich.eq_sans_clip_spill(&diff_fs));
+    assert_ne!(
+        inh_keys(&base_inh, &InhMod::DEFAULT, &rich, false, (NO_CLIP, NO_CLIP)),
+        inh_keys(&base_inh, &InhMod::DEFAULT, &diff_fs, false, (NO_CLIP, NO_CLIP)),
+    );
 
     let mut diff_glide = rich;
     diff_glide.rigid_gliding = [false, false];

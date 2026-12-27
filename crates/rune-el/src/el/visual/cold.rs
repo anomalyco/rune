@@ -296,6 +296,8 @@ pub struct VisualRareExtra {
     /// Explicit Smart Invert exemption (`El::ignores_invert_colors`); `None` exempts untinted
     /// raster images, video/native surfaces, and hosted native views automatically.
     #[doc(hidden)] pub ignores_invert_colors: Option<bool>,
+    /// Inherited per-subtree font-smoothing override (`El::font_smoothing`); `None` inherits.
+    #[doc(hidden)] pub font_smoothing: Option<crate::text::FontSmoothing>,
     /// `El::blend_mode`: hardware-expressible composite blend mode (`Normal` adds zero layer cost).
     #[doc(hidden)] pub blend_mode: crate::blend_mode::BlendMode,
     /// `El::layer_filter`: sampling filter for transformed or isolated layer composites (`Linear` by default).
@@ -612,6 +614,7 @@ impl Empty for VisualRareExtra {
         brightness_motion: None,
         color_matrix: None,
         ignores_invert_colors: None,
+        font_smoothing: None,
         blend_mode: crate::blend_mode::BlendMode::Normal,
         layer_filter: crate::LayerFilter::Linear,
         layer_mips: false,
@@ -1093,6 +1096,7 @@ mod pool_tests {
         reject("no_occlude", |c| c.no_occlude = true);
         reject("cache_key", |c| c.cache_key = Some(1));
         reject("ignores_invert_colors", |c| c.ignores_invert_colors = Some(true));
+        reject("font_smoothing", |c| c.font_smoothing = Some(crate::text::FontSmoothing::Off));
         reject("border_bottom", |c| c.border_bottom = Some(Color::WHITE));
         reject("border_dash", |c| c.border_dash = Some([2.0, 2.0]));
         reject("border_dash_phase", |c| c.border_dash_phase = 1.0);

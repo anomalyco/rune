@@ -26,22 +26,58 @@ pub fn glyph_x(x: f32) -> (f32, u8) {
 }
 
 /// The rasteriser and the luminance bucket of each ink of the glyphs placed next.
-#[derive(Default)]
 pub struct Rasterizer {
     /// The DirectWrite factory, made at the first glyph; `Some(None)` where it can't be.
     #[cfg(target_os = "windows")]
     direct_write: Option<Option<direct_write::DirectWrite>>,
     /// Skia's luminance bucket per `Ink`: 0 is the element's colour, n is `spans[n - 1]`'s.
     inks: Vec<u8>,
+    /// Skia mask contrast baked into DirectWrite / ClearType masks.
+    contrast: f32,
+}
+
+impl Default for Rasterizer {
+    fn default() -> Self {
+        Self {
+            #[cfg(target_os = "windows")]
+            direct_write: None,
+            inks: Vec::new(),
+            contrast: skia_gamma::DEFAULT_CONTRAST,
+        }
+    }
 }
 
 impl Rasterizer {
     /// Whether DirectWrite rasterises here: on Windows, once its factory exists.
     pub fn available(&mut self) -> bool {
         #[cfg(target_os = "windows")]
-        return self.direct_write.get_or_insert_with(direct_write::DirectWrite::new).is_some();
+        {
+            let contrast = self.contrast;
+            self.direct_write
+                .get_or_insert_with(|| {
+                    let mut dw = direct_write::DirectWrite::new()?;
+                    dw.set_contrast(contrast);
+                    Some(dw)
+                })
+                .is_some()
+        }
         #[cfg(not(target_os = "windows"))]
         false
+    }
+
+    /// Active Skia mask contrast for DirectWrite / ClearType masks.
+    #[inline]
+    pub fn contrast(&self) -> f32 {
+        self.contrast
+    }
+
+    /// Updates the Skia mask contrast for DirectWrite / ClearType masks.
+    pub fn set_contrast(&mut self, contrast: f32) {
+        self.contrast = contrast;
+        #[cfg(target_os = "windows")]
+        if let Some(Some(dw)) = self.direct_write.as_mut() {
+            dw.set_contrast(contrast);
+        }
     }
 
     pub fn set_inks(&mut self, element: Color, spans: &[Span]) {
