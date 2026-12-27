@@ -31,6 +31,26 @@ type Scrolls = HashMap<NodeId, ScrollState>;
 type PathIds = HashMap<NodePath, NodeId>;
 type VL = VirtualList;
 
+/// Warns when a virtualized container is flattened with the `virtual-list` feature disabled.
+#[cold]
+#[inline(never)]
+pub(crate) fn warn_feature_disabled(path: &str, el: &El, virtual_items: bool) {
+    let lazy = virtual_items || el.cold.virtual_rows.is_some();
+    #[cfg(debug_assertions)]
+    {
+        let site = if virtual_items {
+            el.cold.virtual_items_source
+        } else {
+            el.cold.virtual_source
+        };
+        crate::runtime::tooling_hooks::virtual_list_feature_disabled(path, site, lazy);
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        crate::runtime::tooling_hooks::warn_virtual_list_disabled_once(path, lazy);
+    }
+}
+
 #[doc(hidden)] pub mod enclosing_growth {
     use super::{MotionState, Node, Tx, VL, types};
 

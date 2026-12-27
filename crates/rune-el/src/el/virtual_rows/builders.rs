@@ -23,7 +23,8 @@ impl El {
     /// documents). Put it inside a `.scroll(..)` viewport: as its content, or under or among other
     /// content in it, at any depth (a page whose figures sit above a long list in one scroll). It
     /// windows against the nearest enclosing scroll viewport; without one, layout warns once and
-    /// falls back to the window's viewport bounds.
+    /// falls back to the window's viewport bounds. Requires the default-on `virtual-list` feature
+    /// on `rune`; under `default-features = false` without it, every row mounts without windowing.
     ///
     /// ```
     /// # use rune::{El, GrowthSpec, ScrollSpec, col};
@@ -99,6 +100,10 @@ impl El {
     ///
     /// Tracked values read by the lazy row builder invalidate any enclosing region, even
     /// though rows build later during layout or a scroll-only remount.
+    ///
+    /// Requires the default-on `virtual-list` feature on `rune`; under `default-features = false`
+    /// without it, no rows are built and the container lays out 0 px tall (with a one-time stderr
+    /// warning).
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn virtual_rows<S: 'static>(
         self,
@@ -135,7 +140,9 @@ impl El {
     /// (if present, vertical growth stacking is skipped so items never stack diagonally).
     ///
     /// Works with [`El::virtual_rows_version`], [`El::virtual_rows_append_only`],
-    /// [`El::virtual_overscan`] and [`El::on_visible_rows`].
+    /// [`El::virtual_overscan`] and [`El::on_visible_rows`]. Requires the default-on
+    /// `virtual-list` feature on `rune`; under `default-features = false` without it, no columns
+    /// are built (with a one-time stderr warning).
     ///
     /// ```
     /// # use rune::{El, el, row};
@@ -174,6 +181,9 @@ impl El {
     ///
     /// Only tiles belonging to grid rows in the vertical viewport plus overscan are built and
     /// mounted, and scrolling takes the `CommitKind::Remount` fast path without re-running `view`.
+    /// Requires the default-on `virtual-list` feature on `rune` (which also enables `css-grid`);
+    /// under `default-features = false` without it, no tiles are built (with a one-time stderr
+    /// warning).
     ///
     /// ```
     /// # use rune::{El, ScrollSpec, col, el};

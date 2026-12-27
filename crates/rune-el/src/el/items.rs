@@ -106,6 +106,9 @@ impl El {
     ///     .live_offset(&cam)
     ///     .virtual_items(items);
     /// ```
+    ///
+    /// Requires the default-on `virtual-list` feature on `rune`; under `default-features = false`
+    /// without it, no items are built and the container stays empty (with a one-time stderr warning).
     #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn virtual_items(mut self, source: Rc<dyn VirtualItems>) -> Self {
         crate::el::used::mark_virtual();

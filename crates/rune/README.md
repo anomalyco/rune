@@ -90,7 +90,7 @@ public APIs compiling as thin stubs so lean apps can omit code without condition
 
 | Default feature | When off (`default-features = false`) |
 | --- | --- |
-| `virtual-list` | `El::virtualize` mounts every row without windowing; `El::virtual_rows*`, `El::virtual_cols*`, `El::virtual_grid*`, and `El::virtual_items` build no rows or items. Debug builds warn once per list (`RUNE_PERF_WARN=0` silences). |
+| `virtual-list` | `El::virtualize` mounts every row without windowing; `El::virtual_rows*`, `El::virtual_cols*`, `El::virtual_grid*`, and `El::virtual_items` build no rows or items. Debug builds warn once per list (`RUNE_PERF_WARN=0` silences); release builds (and debug builds without registered tooling hooks) warn once on stderr. |
 | `retained-paint` | Cross-frame `PaintKeep` reuse and quiet-loop / caret in-place patching are stubbed; every changed frame (including focused text caret blinks) runs a full paint build. Debug builds warn once on caret-blink fallback. |
 | `partial-damage` | Cross-frame partial-damage diffing and scroll-blit planning are stubbed; every presented frame redraws the whole swap-chain surface. |
 | `cpu-boot` | Omits the software `CpuPainter` rasterizer; `CpuFirst` stays public but opens windows directly on the GPU (no CPU-first startup frame or GPU-less fallback). |
