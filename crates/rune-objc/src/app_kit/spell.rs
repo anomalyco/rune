@@ -86,7 +86,8 @@ impl NSSpellChecker {
     /// its keys and values must match `NSTextCheckingOptionKey` expectations.
     /// If `completion_handler` is `Some`, AppKit copies and invokes it
     /// asynchronously on an XPC reply queue; captured state must be `'static`
-    /// and thread-safe.
+    /// and thread-safe, `results` and `orthography` may be null, and the
+    /// handler must not unwind across Objective-C/XPC.
     #[cfg(feature = "foundation")]
     #[inline]
     pub unsafe fn request_checking_of_string(
