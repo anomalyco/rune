@@ -118,6 +118,7 @@ impl TextSystem {
     pub fn sync_external_fonts(&mut self) {
         self.font_state.sync_external_fonts();
         self.flush_font_effects();
+        self.follow_unicode_line_breaks();
     }
 
     /// Single-load check across all global font/language/feature/fallback epochs and active TLS
@@ -132,6 +133,7 @@ impl TextSystem {
             self.layouts.set_last_global_epoch(next);
             self.flush_font_effects();
         }
+        self.follow_unicode_line_breaks();
     }
 
     /// Whether families, the emoji family, or runtime faces changed since this text system last

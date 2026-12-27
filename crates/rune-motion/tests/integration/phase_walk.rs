@@ -79,8 +79,39 @@ fn lanes(e: &Effect) -> [f32; 9] {
     [e.opacity, e.scale, e.offset.x, e.offset.y, e.offset_fraction.x, e.offset_fraction.y, e.blur, hidden, e.draw]
 }
 
+const SPATIAL_LANES: [usize; 7] = [1, 2, 3, 4, 5, 7, 8];
+const EFFECTS_LANES: [usize; 2] = [0, 6];
+
 fn lerp(a: &[f32; 9], b: &[f32; 9], p: f32) -> [f32; 9] {
     core::array::from_fn(|k| a[k] * (1.0 - p) + b[k] * p)
+}
+
+fn velocity_scale_lanes(old0: &[f32; 9], old1: &[f32; 9], new0: &[f32; 9], new1: &[f32; 9], lanes: &[usize]) -> Option<f32> {
+    let mut best: Option<f32> = None;
+    for &k in lanes {
+        let d_new = new1[k] - new0[k];
+        if !d_new.is_finite() || d_new.abs() <= 1e-6 {
+            continue;
+        }
+        let r = (old1[k] - old0[k]) / d_new;
+        if !r.is_finite() {
+            return Some(0.0);
+        }
+        let r = r.clamp(-1.0, 1.0);
+        best = Some(match best {
+            None => r,
+            Some(prev) if prev * r < 0.0 => 0.0,
+            Some(prev) if r.abs() < prev.abs() => r,
+            Some(prev) => prev,
+        });
+    }
+    best
+}
+
+fn spatial_velocity_scale(old0: &[f32; 9], old1: &[f32; 9], new0: &[f32; 9], new1: &[f32; 9]) -> f32 {
+    velocity_scale_lanes(old0, old1, new0, new1, &SPATIAL_LANES)
+        .or_else(|| velocity_scale_lanes(old0, old1, new0, new1, &EFFECTS_LANES))
+        .unwrap_or(1.0)
 }
 
 /// The presence value at the scene's clock, which is what dev read with `presence_now`.
@@ -179,6 +210,7 @@ impl Dev {
             self.retire();
             return;
         }
+        let (old_a, old_b) = (self.fx_a, self.fx_b);
         let rem = self.transition.removal.kit_rules(true);
         let target = lanes(&rem);
         self.generation += 1;
@@ -205,8 +237,11 @@ impl Dev {
         }
         if unplayed {
             self.land(1.0);
+            self.run(0.0, Anim::from(self.springs.exit));
+        } else {
+            let scale = spatial_velocity_scale(&old_a, &old_b, &self.fx_a, &self.fx_b);
+            self.run_scaled(0.0, Anim::from(self.springs.exit), scale);
         }
-        self.run(0.0, Anim::from(self.springs.exit));
     }
 
     fn unmount(&mut self) {
@@ -236,6 +271,7 @@ impl Dev {
     }
 
     fn revive(&mut self, p: f32) {
+        let (old_a, old_b) = (self.fx_a, self.fx_b);
         self.generation += 1;
         self.phase = DevPhase::Entering;
         if p <= 0.001 {
@@ -251,8 +287,13 @@ impl Dev {
             }
         }
         self.fx_b = IDENTITY;
+        let scale = if p > 0.001 {
+            spatial_velocity_scale(&old_a, &old_b, &self.fx_a, &self.fx_b)
+        } else {
+            1.0
+        };
         // A revive runs the entrance with no delay, whatever the mount was held for.
-        self.run(1.0, Anim::from(self.springs.enter));
+        self.run_scaled(1.0, Anim::from(self.springs.enter), scale);
     }
 
     fn present_now(&mut self) {
@@ -274,6 +315,20 @@ impl Dev {
     /// The reference's `Run`: presence animates from where the reference's own track is.
     fn run(&mut self, target: f32, anim: Anim) {
         self.ref_store.animate(ID, prop::PRESENCE, target, anim);
+    }
+
+    /// The reference's `RunScaled`: rescales inherited velocity after re-solving `(fx_a, fx_b)`.
+    fn run_scaled(&mut self, target: f32, mut anim: Anim, scale: f32) {
+        if scale != 1.0 && anim.velocity == Velocity::Inherit {
+            let v = self.ref_store.sample_velocity(ID, prop::PRESENCE).unwrap_or(0.0);
+            let scaled = v * scale;
+            anim.velocity = if scaled == 0.0 || !scaled.is_finite() {
+                Velocity::Zero
+            } else {
+                Velocity::Uniform(scaled)
+            };
+        }
+        self.run(target, anim);
     }
 
     /// Moves the reference's store to `t` and samples it: the presence and the settle event the

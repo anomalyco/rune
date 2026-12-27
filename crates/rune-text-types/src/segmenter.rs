@@ -154,6 +154,31 @@ pub fn non_complex_word_starts(words: &str, max_byte: usize) -> Vec<u8> {
         .collect()
 }
 
+/// Byte length of leading ASCII whitespace or UAX #29 `WSegSpace` in `seg` (excluding
+/// `ExtendNumLet` spaces such as `U+202F` so `\u{202F}ls` stays anchored at the segment start).
+#[inline]
+fn leading_word_space_len(seg: &str) -> usize {
+    if let Some(&b) = seg.as_bytes().first()
+        && b < 0x80
+        && !b.is_ascii_whitespace()
+    {
+        return 0;
+    }
+    let mut off = 0usize;
+    for c in seg.chars() {
+        let is_space = if c.is_ascii() {
+            c.is_ascii_whitespace()
+        } else {
+            rune_unicode::lookup(c).word_break() == rune_unicode::WordBreak::WSegSpace
+        };
+        if !is_space {
+            break;
+        }
+        off += c.len_utf8();
+    }
+    off
+}
+
 /// Word start character indices (indices into `lengths`, `< 256`) for `text`, where `lengths`
 /// partitions `text` into UTF-8 chunks summing to `text.len()`, skipping non-word segments.
 #[doc(hidden)]
@@ -162,17 +187,36 @@ pub fn word_starts_for_lengths(text: &str, lengths: &[u8]) -> Vec<u8> {
     let mut byte_pos = 0usize;
     let mut char_idx = 0usize;
     for (w, seg) in rune_unicode::split_word_bound_indices(text) {
-        if w == 0 || w >= text.len() || !is_word_segment(seg) {
+        if w >= text.len() || !is_word_segment(seg) {
+            continue;
+        }
+        // UAX #29 WB4 attaches trailing Extend/ZWJ scalars (such as a standalone skin-tone
+        // modifier) onto a preceding space; skip that leading space when `lengths` splits it.
+        let start = w + leading_word_space_len(seg);
+        if start == 0 || start >= text.len() {
             continue;
         }
         while char_idx < lengths.len() && byte_pos < w {
             byte_pos += usize::from(lengths[char_idx]);
             char_idx += 1;
         }
+        let seg_aligned = byte_pos == w;
+        if start > w {
+            while char_idx < lengths.len()
+                && byte_pos < start
+                && byte_pos + usize::from(lengths[char_idx]) <= start
+            {
+                byte_pos += usize::from(lengths[char_idx]);
+                char_idx += 1;
+            }
+        }
         if char_idx >= 256 {
             break;
         }
-        if byte_pos == w && char_idx < lengths.len() {
+        if char_idx > 0
+            && char_idx < lengths.len()
+            && (byte_pos == start || (start > w && seg_aligned))
+        {
             out.push(char_idx as u8);
         }
     }

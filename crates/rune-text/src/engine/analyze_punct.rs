@@ -327,13 +327,14 @@ const FLB_GL: u8 = 3;
 const FLB_AL_NU: u8 = 4;
 const FLB_OP: u8 = 5;
 const FLB_QU: u8 = 6;
-const FLB_BA_HY: u8 = 7;
+const FLB_HY: u8 = 7;
 const FLB_IN: u8 = 8;
 const FLB_B2: u8 = 9;
 const FLB_CLOSE: u8 = 10;
 const FLB_CM: u8 = 11;
 const FLB_PR_PO: u8 = 12;
-pub(super) const FLB_COUNT: usize = 13;
+const FLB_BA: u8 = 13;
+pub(super) const FLB_COUNT: usize = 14;
 
 const FLB_RES_NO: u8 = 0;
 const FLB_RES_YES: u8 = 1;
@@ -347,15 +348,17 @@ const fn set_all(mut t: [u8; 128], bs: &[u8], v: u8) -> [u8; 128] {
 }
 const ASCII_FLB: [u8; 128] = {
     let t = set_all([FLB_AL_NU; 128], b" \r\n", FLB_BARRIER);
-    let t = set_all(set_all(set_all(t, b"([{", FLB_OP), b"\"'", FLB_QU), b"-|", FLB_BA_HY);
+    let t = set_all(set_all(set_all(t, b"([{", FLB_OP), b"\"'", FLB_QU), b"-", FLB_HY);
+    let t = set_all(t, b"|", FLB_BA);
     set_all(set_all(t, b"!?)]},.:;/", FLB_CLOSE), b"$+\\%", FLB_PR_PO)
 };
 
 #[inline]
 const fn punct_flb(slot: usize) -> u8 {
     match slot {
-        0..=2 => FLB_AL_NU,            // · (AI->AL), • (AL), × (AI->AL)
-        3 => FLB_BA_HY,                // – (HH)
+        0 => FLB_CLOSE,                // · (IS in Unicode 18)
+        1..=2 => FLB_AL_NU,            // • (AL), × (AI->AL)
+        3 => FLB_BA,                   // – (BA in Unicode 18)
         4 => FLB_B2,                   // — (B2)
         5 => FLB_IN,                   // … (IN)
         6..=9 => FLB_QU,               // ‘, ’, “, ” (QU)
@@ -372,8 +375,8 @@ const fn compute_fast_ext_lb(eff_lb: u8, cur_lb: u8) -> u8 {
         _ if eff_lb == FLB_ZW => FLB_RES_YES,                          // LB8 (ZW ÷)
         FLB_CM => FLB_RES_NO,                                          // LB9 (absorbed)
         _ if matches!(eff_lb, FLB_GL | FLB_OP | FLB_QU) => FLB_RES_NO, // LB12, LB14, LB19/19a (!is_ea)
-        FLB_GL if eff_lb == FLB_BA_HY => FLB_RES_YES,                  // LB12a (BA|HY|HH ÷ GL)
-        FLB_GL | FLB_QU | FLB_CLOSE | FLB_BA_HY => FLB_RES_NO,         // LB12a, LB13, LB15d, LB19/19a, LB21
+        FLB_GL if eff_lb == FLB_HY => FLB_RES_YES,                     // LB12a (HY ÷ GL; BA × GL in Unicode 18)
+        FLB_GL | FLB_QU | FLB_CLOSE | FLB_HY | FLB_BA => FLB_RES_NO,   // LB12a, LB13, LB15d, LB19/19a, LB21
         FLB_IN if eff_lb == FLB_IN => FLB_RES_LOOSE,                   // LB22 + CSS Loose relax_in
         FLB_IN => FLB_RES_NO,                                          // LB22
         FLB_B2 if eff_lb != FLB_B2 => FLB_RES_YES,                     // LB31
