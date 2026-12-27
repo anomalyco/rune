@@ -219,6 +219,7 @@ pub(super) struct ScaledGuard<'a> {
     caret_blink_wake_due: Option<f64>,
     input_scroll: Option<HashMap<String, f32>>,
     stuck: Option<Vec<[f32; 2]>>,
+    sticky_frame: Option<inh::StickyFrameTable>,
     #[doc(hidden)] pub nodes: Option<SavedNodeScratch>,
     smoothing: (crate::text::FontSmoothing, bool, bool),
     switched_smoothing: bool,
@@ -300,6 +301,8 @@ impl<'a> ScaledGuard<'a> {
             };
         let input_scroll = has_inputs.then(|| core.edit.input_scroll.clone());
         let stuck = core.tree.has_sticky.then(|| core.scroll.stuck.clone());
+        let sticky_frame = (core.tree.has_sticky && core.scroll.sticky_frame.len() == core.tree.slot_cap())
+            .then(|| core.scroll.sticky_frame.clone());
         let prev_req = core.text.font_smoothing();
         let prev_lcd = core.text.atlas.lcd;
         let prev_lcd_wanted = core.text.atlas.lcd_wanted;
@@ -350,6 +353,7 @@ impl<'a> ScaledGuard<'a> {
             caret_blink_wake_due,
             input_scroll,
             stuck,
+            sticky_frame,
             nodes: None,
             smoothing: (prev_req, prev_lcd, prev_lcd_wanted),
             switched_smoothing: false,

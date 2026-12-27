@@ -156,6 +156,9 @@ impl ScaledGuard<'_> {
         if let Some(stuck) = self.stuck.take() {
             self.core.scroll.stuck = stuck;
         }
+        if let Some(sticky_frame) = self.sticky_frame.take() {
+            self.core.scroll.sticky_frame = sticky_frame;
+        }
         self.core.paint.inh_clips.truncate(self.side_lens.0);
         self.core.paint.inh_cold.truncate(self.side_lens.1);
         self.core.paint.inh_mods.truncate(self.side_lens.2);
