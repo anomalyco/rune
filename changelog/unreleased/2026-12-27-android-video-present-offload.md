@@ -1,0 +1,1 @@
+- Android: offload `queue.present()` to `PresentWorker` on steady-state Vulkan frames even when `submit_tracked` must run inline for imported native video surfaces (`AHardwareBuffer`), so a blocking `vkQueuePresentKHR` no longer stalls the UI/Choreographer thread during video playback (#9816).

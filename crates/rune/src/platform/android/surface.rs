@@ -28,6 +28,8 @@ pub(crate) mod cpu;
 #[cfg(target_os = "android")]
 mod draw;
 #[cfg(any(target_os = "android", test))]
+mod present;
+#[cfg(any(target_os = "android", test))]
 pub(crate) mod telemetry;
 #[cfg(target_os = "android")]
 pub(crate) use telemetry::AndroidGpuTelemetry;
@@ -221,7 +223,7 @@ pub(super) const ANDROID_FRAME_CALLBACK_PACED: bool = true;
 /// Restricted to Vulkan (where `wgpu::Queue` submit/present is thread-safe by spec), plain
 /// submissions without pending native-video waits, healthy devices, and `!sync_env_forced`
 /// (`RUNE_SYNC_PRESENT=1` opt-out); GLES stays inline to avoid thread-bound EGL context contention.
-#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn can_offload_present_with(
     backend: rune_gpu::Backend,
     submits_plainly: bool,
@@ -247,7 +249,7 @@ pub(super) fn can_offload_present(
 /// SurfaceFlinger before `on_ready` fires and before background `warm_effects()` shader compiles
 /// contend for the device. Steady-state frames (`surface_presented == true`) keep offloading
 /// unless `RUNE_SYNC_PRESENT=1` forces inline submit/present on Android (matching Windows).
-#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn can_offload_surface_present(
     backend: rune_gpu::Backend,
     submits_plainly: bool,

@@ -2,8 +2,6 @@
 //! acquisition, damage preparation, rendering, inline or `PresentWorker` submit and present, and
 //! desktop-equivalent frame stage / encoded / GPU telemetry hook delivery.
 
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::frame::clock::FrameClock;
@@ -26,25 +24,24 @@ use crate::window::{Missed, Presented, PresentedSurface};
 use super::choreographer::choreographer_wake_after_secs;
 use super::telemetry::{
     AcquireSample, AndroidGpuTelemetry, ImageAcquireTimer, PresentWaitRecord, begin_observed_draw,
-    can_record_android_presented, can_time_android_gpu, capture_worker_origin, clear_touch_latency,
+    can_record_android_presented, can_time_android_gpu, clear_touch_latency,
     compositor_state_blocks_unchanged_skip, compute_report_started, deliver_acquire_timing,
     deliver_sync_touch_present, deliver_touch_skipped, deliver_touch_unchanged,
     harvest_and_deliver_display_timings, harvest_pending_display_timings, latch_touch_latency,
-    record_offloaded_present_timing,
-    stage_touch_drawn, store_submit_nanos, use_encoder_gpu_timer,
+    stage_touch_drawn, use_encoder_gpu_timer,
 };
 use super::{
     AcquireOutcome, AndroidSurface, ChoreographerTarget, acquire_guarded,
-    android_frame_is_unchanged, can_offload_surface_present, can_skip_unchanged_before_acquire,
+    android_frame_is_unchanged, can_skip_unchanged_before_acquire,
 };
 
-struct PreparedPageFrame {
-    frame: rune_gpu::SurfaceTexture,
+pub(super) struct PreparedPageFrame {
+    pub(super) frame: rune_gpu::SurfaceTexture,
     target: rune_gpu::TextureView,
-    encoder: rune_render_core::draw::TrackedEncoder,
+    pub(super) encoder: rune_render_core::draw::TrackedEncoder,
     size: (u32, u32),
     format: rune_gpu::TextureFormat,
-    capture: Option<crate::frame::capture::GpuCaptureBatch>,
+    pub(super) capture: Option<crate::frame::capture::GpuCaptureBatch>,
     armed_timer_seq: Option<u64>,
     armed_present_id: Option<u32>,
     obs_seq: Option<u64>,
@@ -292,80 +289,6 @@ impl AndroidSurface {
             frame, target, encoder, size, format: target_format, capture: None, armed_timer_seq, armed_present_id, obs_seq,
             #[cfg(feature = "native-surface")] pre_surface_revs,
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn submit_and_present(
-        &mut self, renderer: &mut Renderer, prepared: PreparedPageFrame,
-        capture_sink: crate::frame::capture::ReplySink,
-        frame_reports: &FrameReports,
-        encoded: &mut Option<Instant>,
-        present_returned: &mut Option<Instant>, force_inline: bool,
-    ) -> (Instant, bool) {
-        let offload = !force_inline && prepared.capture.is_none()
-            && can_offload_surface_present(
-                if self.is_vulkan { rune_gpu::Backend::Vulkan } else { rune_gpu::Backend::Noop },
-                renderer.submits_plainly(),
-                self.gpu.is_lost(),
-                self.surface_presented,
-            );
-        if offload && self.present.is_none() {
-            self.present = crate::frame::present_worker::PresentWorker::spawn();
-        }
-        let mut offloaded = false;
-        if offload && let Some(worker) = &mut self.present {
-            offloaded = true;
-            {
-                let _submit = StageGuard::enter(FrameStage::Submit);
-                let mut encoder = prepared.encoder;
-                renderer.before_submit(&mut encoder);
-                let submit_pins = renderer.note_plain_submit();
-                let queue = self.gpu.queue.clone();
-                let frame = prepared.frame;
-                let submit_nanos = Arc::clone(&self.last_submit_nanos);
-                let worker_origin = capture_worker_origin(worker.is_inline(), frame_reports);
-                worker.run(move || {
-                    let t0 = crate::time::now();
-                    encoder.submit_on(&queue);
-                    drop(submit_pins);
-                    let t1 = crate::time::now();
-                    store_submit_nanos(&submit_nanos, t0, t1);
-                    queue.present(frame);
-                    record_offloaded_present_timing(worker_origin, t0, t1);
-                });
-                self.in_flight_present = worker_origin.filter(|_| worker.is_busy()).map(|o| o.0);
-            }
-            // `queue.present(frame)` runs asynchronously on `PresentWorker`, so only `encoded`
-            // is stamped on handoff; `present_returned` stays `None` rather than fabricating a
-            // completion timestamp before presentation runs.
-            *encoded = frame_reports.stamp();
-            *present_returned = None;
-        } else {
-            self.in_flight_present = None;
-            self.last_submit_nanos.store(0, Ordering::Release);
-            {
-                let _submit = StageGuard::enter(FrameStage::Submit);
-                renderer.core.submit_tracked(&self.gpu.queue, prepared.encoder);
-                renderer.finish_gpu_timer_submit(&self.gpu.queue);
-            }
-            if let Some(batch) = prepared.capture {
-                batch.spawn_native(Arc::clone(&self.gpu), capture_sink);
-            }
-            *encoded = frame_reports.stamp();
-            {
-                let _present = StageGuard::enter(FrameStage::Present);
-                self.gpu.queue.present(prepared.frame);
-            }
-            *present_returned = frame_reports.stamp();
-        }
-        crate::render::gpu_events::presented();
-        if !self.gpu.is_lost() {
-            self.has_presented = true;
-            self.surface_presented = true;
-            renderer.warm_effects(&self.gpu.device);
-            crate::render::flush_pipeline_cache_async(&self.gpu.device);
-        }
-        (crate::time::now(), offloaded)
     }
 }
 

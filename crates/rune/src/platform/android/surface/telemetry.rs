@@ -228,6 +228,30 @@ pub(crate) fn record_offloaded_present_timing(
     }
 }
 
+/// Queues a session-tagged [`crate::PresentWorkerTiming`] for a present-only offloaded frame
+/// (`[t1, t2]`, when `submit_tracked` already ran inline on the UI thread) only when `origin` is
+/// `Some` and execution occurred off `ui_thread`.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[inline]
+pub(crate) fn record_offloaded_present_only_timing(
+    origin: Option<(PresentWorkerOrigin, std::thread::ThreadId)>,
+    t1: Instant,
+) {
+    if let Some((origin, ui_thread)) = origin
+        && std::thread::current().id() != ui_thread
+    {
+        let t2 = crate::time::now();
+        crate::frame::stage::push_background_present_worker(
+            origin.session,
+            crate::PresentWorkerTiming {
+                seq: origin.seq,
+                submit: None,
+                present: Some(span_between(t1, t2)),
+            },
+        );
+    }
+}
 /// Returns whether Android should arm asynchronous GPU timestamp queries for this frame:
 /// enabled whenever API 35+ ADPF `reportActualWorkDuration2` OR a gated `FrameObservation`
 /// consumer is active.
