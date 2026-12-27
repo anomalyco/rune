@@ -93,13 +93,9 @@ fn run_overlapped_swap(
     cfg: &LinuxUpdateConfig,
 ) {
     let pb = probe_bin();
-    let mut old_p = Command::new(&pb)
-        .args(["--grandchild-sleep", "5000"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut old_cmd = Command::new(&pb);
+    old_cmd.args(["--grandchild-sleep", "5000"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut old_p = support::retry_on_text_busy(|| old_cmd.spawn()).unwrap();
     let timeouts = Timeouts {
         exit_wait_ms: 2000,
         main_timeout_ms: 2000,
@@ -215,7 +211,7 @@ fn v1_supervisor_to_v2_child_overlapped_and_abort_eof() {
                 Ok(())
             });
         }
-        let child = cmd.spawn().expect("spawn v2 child");
+        let child = support::retry_on_text_busy(|| cmd.spawn()).expect("spawn v2 child");
         // SAFETY: closing child's ends in parent.
         unsafe {
             libc::close(rw);
@@ -986,10 +982,7 @@ fn linux_unpacked_tar_zst_relative_symlinks_delta_progress_and_overlapped_swap()
         fs::read_link(live.join("lib/libfoo.so.1")).unwrap(),
         PathBuf::from("libfoo.so.1.2.4")
     );
-    let out = Command::new(live.join("bin/acme-app"))
-        .arg("--version")
-        .output()
-        .unwrap();
+    let out = support::retry_on_text_busy(|| Command::new(live.join("bin/acme-app")).arg("--version").output()).unwrap();
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
         "acme-app 3.0.0 (dev)"

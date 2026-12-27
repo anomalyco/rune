@@ -377,11 +377,13 @@ fn beta_build_channel_uses_release_refresh_and_dev_feed_and_probe_version_banner
         )
         .expect("stamp probe");
 
-        let out = std::process::Command::new(&stamped)
-            .arg("--version")
-            .env("RUNE_STAGE_WARM", "1")
-            .output()
-            .expect("run stamped probe --version");
+        let out = support::retry_on_text_busy(|| {
+            std::process::Command::new(&stamped)
+                .arg("--version")
+                .env("RUNE_STAGE_WARM", "1")
+                .output()
+        })
+        .expect("run stamped probe --version");
         assert!(out.status.success());
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),

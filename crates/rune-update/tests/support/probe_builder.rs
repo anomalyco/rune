@@ -44,13 +44,24 @@ pub fn stamp_probe_binary(
     if let Some(parent) = dest_bin.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(dest_bin, &bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mut perms = std::fs::metadata(dest_bin)?.permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(dest_bin, perms)?;
+    static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = dest_bin.file_name().and_then(|n| n.to_str()).unwrap_or("probe");
+    let tmp_bin = dest_bin.with_file_name(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
+    let publish = (|| -> io::Result<()> {
+        std::fs::write(&tmp_bin, &bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut perms = std::fs::metadata(&tmp_bin)?.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&tmp_bin, perms)?;
+        }
+        std::fs::rename(&tmp_bin, dest_bin)
+    })();
+    if let Err(err) = publish {
+        std::fs::remove_file(&tmp_bin).ok();
+        return Err(err);
     }
     #[cfg(target_os = "macos")]
     {

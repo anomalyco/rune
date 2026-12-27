@@ -122,7 +122,7 @@ fn spawn_exe_sleeper(exe: &Path, ms: u64) -> Child {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    c.spawn().unwrap()
+    support::retry_on_text_busy(|| c.spawn()).unwrap()
 }
 
 fn wait_timing(updates: &Path, timeout: Duration) -> rune_json::Value {
@@ -140,7 +140,7 @@ fn wait_timing(updates: &Path, timeout: Duration) -> rune_json::Value {
 }
 
 fn ver_of(bin: &Path) -> String {
-    let out = Command::new(bin).arg("--version").output().unwrap();
+    let out = support::retry_on_text_busy(|| Command::new(bin).arg("--version").output()).unwrap();
     assert!(out.status.success());
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
@@ -446,7 +446,7 @@ fn linux_parent_ctrl_pipe_early_drop_completes_rollback_cleanly() {
             Ok(())
         });
     }
-    let mut sup = cmd.spawn().unwrap();
+    let mut sup = support::retry_on_text_busy(|| cmd.spawn()).unwrap();
     // SAFETY: closing ctrl_w then ctrl_r signals POLLHUP to supervisor.
     unsafe {
         libc::close(ctrl_w);
