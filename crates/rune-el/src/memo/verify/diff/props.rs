@@ -72,6 +72,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         animated_changes,
         unmirrored,
         lang,
+        text_wrap,
         width_leads,
         instant_entrances,
         mount_whole,
@@ -157,6 +158,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
     cmp_eq!(a.animated_changes, animated_changes, "animated_changes");
     cmp_eq!(a.unmirrored, unmirrored, "unmirrored");
     cmp_opt_eq!(a.lang, lang, "lang", is_secure);
+    cmp_opt_eq!(a.text_wrap, text_wrap, "text_wrap");
     cmp_eq!(a.width_leads, width_leads, "width_leads");
     cmp_eq!(a.instant_entrances, instant_entrances, "instant_entrances");
     cmp_eq!(a.mount_whole, mount_whole, "mount_whole");

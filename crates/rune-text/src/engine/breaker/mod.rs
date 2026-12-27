@@ -288,6 +288,9 @@ pub struct BrokenParagraph {
     pub(crate) redacted: Cell<bool>,
     /// `true` when admission rejected inline glyph storage (`> MAX_INLINE_GLYPHS` or `> u16::MAX` runs).
     pub(crate) inline_glyphs_oversized: Cell<bool>,
+    /// `true` when `text-box-trim` trimmed this paragraph's first/last line edges, so height
+    /// queries skip the `style.line_px()` minimum floor.
+    pub(crate) text_box_trimmed: bool,
     pub max_width: Option<f32>,
 }
 
@@ -317,6 +320,7 @@ impl Clone for BrokenParagraph {
             alignment: self.alignment,
             redacted: Cell::new(self.redacted.get()),
             inline_glyphs_oversized: Cell::new(self.inline_glyphs_oversized.get()),
+            text_box_trimmed: self.text_box_trimmed,
             max_width: self.max_width,
         }
     }
@@ -368,6 +372,7 @@ impl BrokenParagraph {
         self.layout_id.set(0);
         self.cache_shape_key.set(0);
         self.cache_key.set(0);
+        self.text_box_trimmed = false;
         self.shaped = shaped;
         self.lines.clear();
         self.items.clear();

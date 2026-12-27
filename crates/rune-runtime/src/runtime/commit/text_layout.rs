@@ -728,7 +728,7 @@ fn measures_placeholder(inp: &crate::el::InputSpec) -> bool {
     }
     .align(pl_align)
     .mono_tab_columns(spec.cold.mono_tab_columns)
-    .line_height_mode(spec.cold.line_height_mode).word_break(spec.cold.word_break).with_language(spec.cold.lang)
+    .line_height_mode(spec.cold.line_height_mode).word_break(spec.cold.word_break).text_box_trim(spec.cold.text_box_trim).text_box_edge(spec.cold.text_box_edge.over, spec.cold.text_box_edge.under).with_language(spec.cold.lang)
 }
 
 /// Cache key contribution for an empty multi-line field's placeholder so changing its text,
@@ -751,7 +751,7 @@ fn measures_placeholder(inp: &crate::el::InputSpec) -> bool {
     bits(placeholder_indent(spec, scale)).hash(&mut h);
     bits(placeholder_vgap(spec, scale)).hash(&mut h);
     spec.exact_lines.hash(&mut h);
-    (std::mem::discriminant(&spec.dir()), spec.cold.lang).hash(&mut h);
+    (std::mem::discriminant(&spec.dir()), spec.cold.lang, spec.cold.text_box_trim, spec.cold.text_box_edge).hash(&mut h);
     h.finish() | 1
 }
 

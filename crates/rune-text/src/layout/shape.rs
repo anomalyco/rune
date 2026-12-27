@@ -21,7 +21,7 @@ use crate::{
 
 use super::shape_styles::ShapeScratch;
 use super::span_map::SpanMap;
-use super::{hash, inline_fit, justify, line_break};
+use super::{hash, inline_fit, justify, line_break, line_metrics};
 
 /// How strictly Japanese and Chinese lines break, one switch (`Strict` matches JIS X 4051).
 const LINE_BREAK_CONFIG: LineBreakConfig = LineBreakConfig {
@@ -44,6 +44,8 @@ const fn line_break_config(word_break: crate::WordBreak) -> LineBreakConfig {
 
 /// Cache key discriminator mixed in when `text-wrap: pretty` is active.
 const PRETTY_KEY_MASK: u64 = 0x7072_6574_7479_0001;
+/// Cache key discriminator mixed in when `text-wrap: balance` is active.
+const BALANCE_KEY_MASK: u64 = 0x6261_6c61_6e63_0001;
 
 /// Indices of the sans and mono `Route::Emoji` stacks in [`ShapeScratch::stacks`].
 const ROUTE_EMOJI_SANS_STACK: usize = 2;
@@ -344,6 +346,11 @@ impl TextSystem {
         (has_indented_blocks, fit, pretty)
     }
 
+    #[inline]
+    pub(super) fn balance_active(spec: &TextInput<'_>, max_width: Option<f32>, align: Alignment) -> bool {
+        spec.balance && !spec.pretty && align != Alignment::Justify && max_width.is_some_and(|w| w.is_finite() && w > 0.0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compute_layout_keys(
         &self,
@@ -367,6 +374,7 @@ impl TextSystem {
             let k = hash::mix_mono_tab_columns(k, spec.mono_tab_columns);
             let k = hash::mix_line_height_mode(k, spec.line_height_mode);
             let k = hash::mix_word_break(k, spec.word_break);
+            let k = hash::mix_text_box_trim(k, spec.text_box_trim, spec.text_box_edge);
             let k = hash::mix_language(k, spec.language);
             hash::byte_ordered(hash::directed(k, base), byte_order)
         });
@@ -386,7 +394,8 @@ impl TextSystem {
                 has_indented_blocks.then_some(spec.blocks),
             ),
             spec.line_layouts,
-        ) ^ if pretty { PRETTY_KEY_MASK } else { 0 };
+        ) ^ if pretty { PRETTY_KEY_MASK } else { 0 }
+            ^ if Self::balance_active(spec, max_width, align) { BALANCE_KEY_MASK } else { 0 };
         (sk, k)
     }
 
@@ -528,6 +537,7 @@ impl TextSystem {
             Pooled(bool, usize, usize),
         }
         // 1. Check plain single-line width-widening reuse and existing Stage-1 `Arc<ShapedParagraph>` via `shape_index`.
+        let balance = Self::balance_active(spec, max_width, align);
         let mut removed = None;
         let (shaped, mut l, source) = if let Some(&prev) = self.shape_index.get(&shape_key)
             && let Some((entry, intervals)) = self.layouts.get_mut_with_intervals(&prev)
@@ -538,6 +548,7 @@ impl TextSystem {
             if plain_single
                 && (entry.fits_single_line(max_width)
                     || (!pretty
+                        && !balance
                         && entry.value.alignment == Alignment::Start
                         && max_width.is_some_and(|mw| {
                             mw.is_finite()
@@ -566,7 +577,7 @@ impl TextSystem {
                     && spec.hanging_indent == crate::HangingIndent::None
                     && {
                         let min_key = hash::break_key(shape_key, Some(0.0), align, None, 0.0, crate::HangingIndent::None);
-                        prev == min_key || prev == (min_key ^ PRETTY_KEY_MASK)
+                        prev == min_key || prev == (min_key ^ PRETTY_KEY_MASK) || prev == (min_key ^ BALANCE_KEY_MASK)
                     }
             });
             let promoted_prev = entry.is_promoted() || entry.used != g;
@@ -652,6 +663,8 @@ impl TextSystem {
         }
         let eligible_for_rebreak = !fit
             && !pretty
+            && !balance
+            && spec.text_box_trim == crate::TextBoxTrim::None
             && !indented
             && !has_indented_blocks
             && spec.line_layouts.is_empty()
@@ -692,6 +705,12 @@ impl TextSystem {
                 fit.then_some(-justify::BASE_EM * spec.style.size * scale),
                 align,
             );
+            if balance && let Some(width) = max_width {
+                line_break::apply_balance(&mut self.engine_scratch, target, spec, scale, width, indented, align);
+            }
+            if spec.text_box_trim != crate::TextBoxTrim::None {
+                line_metrics::apply_text_box_trim(target, spec.text_box_trim, spec.text_box_edge, spec.style.size * scale);
+            }
         } else {
             drop(shaped);
         }
@@ -723,7 +742,7 @@ impl TextSystem {
             .with_owned_stage1(cap, owned_s1),
         };
         self.layouts.insert(key, entry);
-        if plain_single && !pretty && max_width.is_some_and(|w| w.is_finite() && w > 0.0) {
+        if plain_single && !pretty && !balance && max_width.is_some_and(|w| w.is_finite() && w > 0.0) {
             self.layouts.record_break_interval(key, &l, spec.content, spec.wrap_anywhere);
         }
         self.layouts.prime_l1(key, g, &l);

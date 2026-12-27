@@ -1,7 +1,8 @@
 //! Heights and line fill read from a finished layout.
 
-use crate::{BrokenParagraph, LineHeightMode, LineMetrics};
+use crate::{BrokenParagraph, LineHeightMode, LineMetrics, TextBoxEdge, TextBoxOver, TextBoxTrim, TextBoxUnder};
 use rune_core::tok::TextStyle;
+use rune_text_types::engine_types::FontMetrics;
 
 /// `px` device pixels rounded up to a 64th of one, the unit Chromium's layout keeps a text
 /// run's width in (`LayoutUnit`): a label is as wide as its glyphs, so what follows it sits
@@ -19,7 +20,7 @@ pub(crate) fn layout_has_content(l: &BrokenParagraph) -> bool {
 }
 
 fn raw_height(l: &BrokenParagraph, style: TextStyle, scale: f32, mode: LineHeightMode) -> f32 {
-    if mode.skips_height_floor() && layout_has_content(l) && l.height() > 0.0 {
+    if (l.text_box_trimmed || (mode.skips_height_floor() && layout_has_content(l))) && l.height() > 0.0 {
         l.height()
     } else {
         l.height().max(style.line_px() * scale)
@@ -73,4 +74,139 @@ pub(crate) fn line_height_lag(m: &LineMetrics, width: f32, scale: f32, multi: bo
 pub fn stream_height_lag(l: &BrokenParagraph, width: f32, scale: f32) -> f32 {
     let Some(line) = l.lines().next_back() else { return 0.0 };
     line_height_lag(&line.metrics(), width, scale, l.len() > 1)
+}
+
+/// Resolves the primary font metrics and scaled font size (device px) for `line_idx`.
+///
+/// Prefers the logically first non-emoji run with the root style (`style_index == 0`), falling
+/// back to the first non-emoji run, the first run on the line, the paragraph's first run/metrics,
+/// and finally [`FontMetrics::fallback`].
+fn line_primary_metrics(
+    target: &BrokenParagraph,
+    line_idx: usize,
+    fallback_font_size_px: f32,
+) -> (FontMetrics, f32) {
+    let shaped = &target.shaped;
+    let mut best_root: Option<(u32, usize)> = None;
+    let mut best_non_emoji: Option<(u32, usize)> = None;
+    let mut best_any: Option<(u32, usize)> = None;
+    let keep_min = |slot: &mut Option<(u32, usize)>, byte_start: u32, ri: usize| {
+        if slot.is_none_or(|(cur, _)| byte_start < cur) {
+            *slot = Some((byte_start, ri));
+        }
+    };
+    for item_idx in target.line_item_range(line_idx) {
+        let item = target.items[item_idx];
+        if item.is_inline_box() {
+            continue;
+        }
+        let Some(slice) = target.glyph_slices.get(item.index as usize) else {
+            continue;
+        };
+        let ri = slice.run_index as usize;
+        let Some(run) = shaped.runs.get(ri) else {
+            continue;
+        };
+        let is_emoji = (run.flags & crate::engine::shaped::RUN_FLAG_IS_EMOJI) != 0;
+        let is_root = shaped.run_style_indices.get(ri).copied() == Some(0);
+        keep_min(&mut best_any, run.byte_start, ri);
+        if !is_emoji {
+            keep_min(&mut best_non_emoji, run.byte_start, ri);
+            if is_root {
+                keep_min(&mut best_root, run.byte_start, ri);
+            }
+        }
+    }
+    let chosen = best_root
+        .or(best_non_emoji)
+        .or(best_any)
+        .and_then(|(_, ri)| shaped.runs.get(ri))
+        .or_else(|| shaped.runs.first());
+    if let Some(run) = chosen {
+        let fm = shaped
+            .font_metrics
+            .get(run.metrics_index as usize)
+            .copied()
+            .unwrap_or_else(|| FontMetrics::fallback(run.font_size));
+        return (fm, run.font_size);
+    }
+    if let Some(&fm) = shaped.font_metrics.first() {
+        return (fm, fallback_font_size_px);
+    }
+    (FontMetrics::fallback(fallback_font_size_px), fallback_font_size_px)
+}
+
+/// Trims space above the first line and/or below the last line of `target` in place according to
+/// `trim` and `edge` (CSS `text-box-trim` / `text-box-edge`).
+///
+/// Shifts every line's coordinates up by the trimmed top amount so measured height,
+/// `first_baseline`, painting, and hit testing all follow the trimmed box while glyphs extending
+/// past the trimmed edges remain unclipped.
+pub(crate) fn apply_text_box_trim(
+    target: &mut BrokenParagraph,
+    trim: TextBoxTrim,
+    edge: TextBoxEdge,
+    fallback_font_size_px: f32,
+) {
+    let n = target.lines.len();
+    if trim == TextBoxTrim::None || n == 0 {
+        return;
+    }
+    let (first_fm, first_sz) = line_primary_metrics(target, 0, fallback_font_size_px);
+    let last_fm = if n == 1 {
+        first_fm
+    } else {
+        line_primary_metrics(target, n - 1, fallback_font_size_px).0
+    };
+    let over_px = match edge.over {
+        TextBoxOver::Text => first_fm.ascent.max(0.0),
+        TextBoxOver::Cap => first_fm
+            .cap_height
+            .filter(|&v| v.is_finite() && v > 0.0)
+            .unwrap_or(first_sz * 0.7),
+        TextBoxOver::Ex => first_fm
+            .x_height
+            .filter(|&v| v.is_finite() && v > 0.0)
+            .unwrap_or(first_fm.ascent.max(0.0) * 0.56),
+    };
+    let under_px = match edge.under {
+        TextBoxUnder::Text => last_fm.descent.abs(),
+        TextBoxUnder::Alphabetic => 0.0,
+    };
+    let first = target.lines[0];
+    let last = target.lines[n - 1];
+    let top_trim = if trim.trims_start() {
+        (first.baseline - over_px - first.top).max(0.0)
+    } else {
+        0.0
+    };
+    let bottom_trim = if trim.trims_end() {
+        (last.bottom - (last.baseline + under_px)).max(0.0)
+    } else {
+        0.0
+    };
+    if top_trim <= 0.0 && bottom_trim <= 0.0 {
+        return;
+    }
+    if top_trim > 0.0 {
+        for rec in &mut target.lines {
+            rec.top -= top_trim;
+            rec.baseline -= top_trim;
+            rec.bottom -= top_trim;
+        }
+        target.lines[0].top = first.top;
+        for ex in &mut target.line_extras {
+            ex.content_top -= top_trim;
+            ex.content_bottom -= top_trim;
+        }
+    }
+    if bottom_trim > 0.0 {
+        let last_rec = &mut target.lines[n - 1];
+        last_rec.bottom = (last_rec.bottom - bottom_trim).max(last_rec.top);
+    }
+    let total_trim = f64::from(top_trim) + f64::from(bottom_trim);
+    target.height_f64 = (target.height_f64 - total_trim).max(0.0);
+    target.height = (target.height - top_trim - bottom_trim).max(0.0);
+    target.text_box_trimmed = true;
+    target.invalidate_inline_glyphs();
 }

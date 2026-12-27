@@ -137,7 +137,7 @@ impl TextSystem {
             let flow = forced.or_else(|| flow_of(spec.content, &[])).unwrap_or(spec.plaintext_flow());
             let shape = spec.shape_key.map(|k| hash::directed(k, flow.base()));
             let single_spans = if effective_proof.is_paint_only() { &[][..] } else { spec.spans };
-            let single = TextInput { spans: single_spans, shape_key: shape, pills: &[], span_boxes: &[], inline_boxes: &[], pretty: false, dir: TextDir::Fixed(flow), ..*spec };
+            let single = TextInput { spans: single_spans, shape_key: shape, pills: &[], span_boxes: &[], inline_boxes: &[], pretty: false, balance: false, dir: TextDir::Fixed(flow), ..*spec };
             match prev {
                 PrevLayout::Owned(TextLayout::Single(rc)) if !spec.redacted && rc.has_styles_or_lines() => self.layouts.recycle_owned_layout(rc),
                 PrevLayout::Owned(TextLayout::Paragraphs(pl)) => self.retire_paragraph_layout(pl),

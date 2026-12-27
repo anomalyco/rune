@@ -404,6 +404,7 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
                     ^ u64::from(tr.child).rotate_left(13)
             }) ^ if e.line_widgets.is_empty() { 0 } else { crate::text::mix_line_widgets(0, &e.line_widgets) }
                 ^ if e.line_layouts.is_empty() { 0 } else { crate::text::mix_line_layouts(0, &e.line_layouts) }
+                ^ e.text_wrap.map_or(0, |w| (w as u64 + 1).wrapping_mul(0x7477_7261_7000_0001))
                 ^ e.text_path.as_deref().map_or(0, |tp| tp.hash_bits() ^ 0x7465_7874_7061_7468)
                 ^ match e.text_columns.hash_bits() {
                     (1, 0, 0, 1, 1) => 0,

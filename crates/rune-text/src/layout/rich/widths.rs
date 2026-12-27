@@ -417,6 +417,7 @@ impl TextSystem {
             && self.font_state.language.is_none()
             && options.align == Alignment::Start
             && options.line_height_mode == LineHeightMode::Relative
+            && options.text_box_trim == crate::TextBoxTrim::None
             && matches!(
                 options.text_dir(),
                 TextDir::Auto | TextDir::Fixed(Flow::Ltr) | TextDir::ByteOrder

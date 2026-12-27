@@ -34,7 +34,7 @@ fn by_line_input<'a>(content: &'a str, spans: &'a [Span], style: TextStyle) -> T
         wrap_anywhere: true,
         pretty: false,
         total_fit: false,
-        redacted: false, masked_display: false, word_break: crate::WordBreak::Normal,
+        redacted: false, masked_display: false, word_break: crate::WordBreak::Normal, text_box_trim: crate::TextBoxTrim::None, text_box_edge: crate::TextBoxEdge::TEXT, balance: false,
         by_line: true,
         by_paragraph: true,
         dir: TextDir::Fixed(Flow::Ltr), language: None,

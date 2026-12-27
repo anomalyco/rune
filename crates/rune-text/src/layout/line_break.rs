@@ -10,7 +10,10 @@ use crate::engine::{
 };
 use crate::*;
 
+mod balance;
 mod pills;
+
+pub(crate) use balance::apply_balance;
 
 #[cfg(test)]
 thread_local! { static LINE_BREAK_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }

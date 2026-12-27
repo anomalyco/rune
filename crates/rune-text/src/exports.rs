@@ -232,6 +232,8 @@ pub use crate::layout::hash::mix_language;
 #[doc(hidden)]
 pub use crate::layout::hash::mix_line_height_mode;
 #[doc(hidden)]
+pub use crate::layout::hash::mix_text_box_trim;
+#[doc(hidden)]
 pub use crate::layout::hash::mix_word_break;
 #[doc(hidden)]
 pub use crate::layout::hash::mix_line_layouts;
@@ -279,7 +281,7 @@ pub use crate::layout::pretty::pretty_wrap;
 pub use crate::layout::pretty::set_pretty_wrap;
 pub use crate::layout::rich::DEFAULT_MONO_TAB_COLUMNS;
 pub use crate::layout::rich::RichLayoutOptions;
-pub use crate::layout::rich::WordBreak;
+pub use crate::layout::rich::{TextBoxEdge, TextBoxOver, TextBoxTrim, TextBoxUnder, TextWrap, WordBreak};
 #[doc(hidden)]
 pub use crate::layout::rich::TextInput;
 pub use crate::layout::run::Run;

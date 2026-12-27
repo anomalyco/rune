@@ -381,6 +381,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         animated_changes,
         unmirrored,
         lang,
+        text_wrap,
         width_leads,
         instant_entrances,
         mount_whole,
@@ -469,6 +470,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.animated_changes == *animated_changes
         && a.unmirrored == *unmirrored
         && a.lang == *lang
+        && a.text_wrap == *text_wrap
         && a.width_leads == *width_leads
         && a.instant_entrances == *instant_entrances
         && a.mount_whole == *mount_whole

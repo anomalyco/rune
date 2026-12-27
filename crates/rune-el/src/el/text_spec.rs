@@ -492,6 +492,7 @@ impl TextSpec {
             shape_key,
             wrap_anywhere: self.wrap_anywhere(),
             pretty: self.pretty(),
+            balance: !input && self.balance(),
             total_fit: self.total_fit(),
             redacted: self.redacted,
             by_line: self.by_line,
@@ -516,6 +517,8 @@ impl TextSpec {
                     out.element_features = &extra.font_features;
                     out.line_height_mode = extra.line_height_mode;
                     out.word_break = extra.word_break;
+                    out.text_box_trim = extra.text_box_trim;
+                    out.text_box_edge = extra.text_box_edge;
                     out.hanging_indent = extra.hanging_indent;
                     out.line_layouts = &extra.line_layouts;
                 }
@@ -609,9 +612,49 @@ impl TextSpec {
         Some(key)
     }
 
-    /// Whether its lines break as Chromium's `text-wrap-style: pretty` does ([`crate::text::set_pretty_wrap`]).
+    /// Explicit or inherited [`TextWrap`](crate::text::TextWrap), or `None` to follow the global
+    /// [`crate::text::set_pretty_wrap`] default.
+    #[inline]
+    #[doc(hidden)] pub fn explicit_text_wrap(&self) -> Option<crate::text::TextWrap> {
+        if self.flags.has(TextFlags::GREEDY) {
+            return Some(crate::text::TextWrap::Greedy);
+        }
+        self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.extra.get()).and_then(|e| e.text_wrap)
+    }
+
+    /// Sets this text's explicit [`TextWrap`](crate::text::TextWrap) mode without allocating cold
+    /// storage for [`TextWrap::Greedy`](crate::text::TextWrap::Greedy).
+    #[doc(hidden)] pub fn set_text_wrap_mode(&mut self, mode: crate::text::TextWrap) {
+        match mode {
+            crate::text::TextWrap::Greedy => {
+                self.flags.set(TextFlags::GREEDY, true);
+                if let Some(extra) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()).and_then(|r| r.extra.get_mut_if_some()) {
+                    extra.text_wrap = None;
+                }
+            }
+            crate::text::TextWrap::Pretty | crate::text::TextWrap::Balance => {
+                self.flags.set(TextFlags::GREEDY, false);
+                self.cold.text_wrap = Some(mode);
+            }
+        }
+    }
+
+    /// Resolved [`TextWrap`](crate::text::TextWrap), falling back to [`crate::text::pretty_wrap`].
+    #[inline]
+    #[doc(hidden)] pub fn resolved_text_wrap(&self) -> crate::text::TextWrap {
+        self.explicit_text_wrap().unwrap_or_else(|| {
+            if crate::text::pretty_wrap() { crate::text::TextWrap::Pretty } else { crate::text::TextWrap::Greedy }
+        })
+    }
+
+    /// Whether its lines break as Chromium's `text-wrap-style: pretty` does.
     #[doc(hidden)] pub fn pretty(&self) -> bool {
-        crate::text::pretty_wrap() && !self.flags.has(TextFlags::GREEDY) && !self.redacted && !self.justify
+        !self.redacted && !self.justify && self.resolved_text_wrap() == crate::text::TextWrap::Pretty
+    }
+
+    /// Whether its lines break as CSS `text-wrap: balance` does.
+    #[doc(hidden)] pub fn balance(&self) -> bool {
+        !self.redacted && !self.justify && self.resolved_text_wrap() == crate::text::TextWrap::Balance
     }
 
     /// Whether its justified lines break total-fit ([`El::justify_total_fit`](crate::El::justify_total_fit)).
@@ -660,6 +703,7 @@ impl TextSpec {
             if cold.mono_tab_columns != crate::text::DEFAULT_MONO_TAB_COLUMNS { key = crate::text::mix_mono_tab_columns(key, cold.mono_tab_columns); }
             if let Some(e) = extra && e.line_height_mode != crate::text::LineHeightMode::Relative { key = crate::text::mix_line_height_mode(key, e.line_height_mode); }
             if let Some(e) = extra && e.word_break != crate::text::WordBreak::Normal { key = crate::text::mix_word_break(key, e.word_break); }
+            if let Some(e) = extra && e.text_box_trim != crate::text::TextBoxTrim::None { key = crate::text::mix_text_box_trim(key, e.text_box_trim, e.text_box_edge); }
             if cold.lang.is_some() { key = crate::text::mix_language(key, cold.lang); }
         }
         if self.total_fit() { key ^= 0x7475_7466_6974_0001; }
@@ -696,6 +740,8 @@ impl TextSpec {
             Some(e) => {
                 e.live.is_none() && e.advance_in.is_none() && e.text_path.is_none()
                     && e.inline_boxes.is_empty() && !e.text_columns.is_active()
+                    && e.text_box_trim == crate::text::TextBoxTrim::None
+                    && (input || e.text_wrap != Some(crate::text::TextWrap::Balance))
                     && (self.by_line
                         || (input && (!e.line_widgets.is_empty() || !e.line_layouts.is_empty()))
                         || matches!(self.dir(), TextDir::Plaintext(_))

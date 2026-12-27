@@ -340,7 +340,8 @@ fn encode_options(options: RichLayoutOptions) -> u32 {
     let tab_bits = u32::from(options.mono_tab_columns_value().get());
     let lh_bits = u32::from(options.line_height_mode_value() as u8);
     let wb_bits = u32::from(options.word_break_value() as u8);
-    align_bits | (wrap_bit << 3) | (dir_bits << 4) | (tab_bits << 8) | (lh_bits << 16) | (wb_bits << 20)
+    let (trim, edge) = (options.text_box_trim_value(), options.text_box_edge_value()); let trim_bits = if trim == crate::TextBoxTrim::None { 0 } else { u32::from(trim as u8) | (u32::from(edge.over as u8) << 2) | (u32::from(edge.under as u8) << 4) };
+    align_bits | (wrap_bit << 3) | (dir_bits << 4) | (tab_bits << 8) | (lh_bits << 16) | (wb_bits << 20) | (trim_bits << 24)
 }
 
 #[inline]

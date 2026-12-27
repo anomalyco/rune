@@ -115,11 +115,14 @@ impl TextSystem {
         ) {
             return l;
         }
+        let balance = Self::balance_active(spec, max_width, align);
+        let trimmed = spec.text_box_trim != crate::TextBoxTrim::None;
         let scan = prepare::TextScanFlags::scan(text);
         if scan.is_ascii_or_ui_punct
             && !scan.has_ctrl
             && scan.first_tab.is_none()
             && (!scan.has_newline || !pretty)
+            && !balance && !trimmed
             && !text.is_empty()
             && plain_single
             && no_inline_extras
@@ -300,7 +303,7 @@ impl TextSystem {
             && inline_boxes.is_empty()
             && !fit
             && !has_indented_blocks
-            && !pretty
+            && !pretty && !balance && !trimmed
             && spec.line_layouts.is_empty()
             && spec.code_block == crate::CodeBlockLayout::DEFAULT
             && style.size > 0.0
@@ -422,6 +425,12 @@ impl TextSystem {
             self.engine_scratch.shaper.put_pre_trak_scratch(pre_exact);
         }
         self.finish_post_shape_fallbacks(&build_ctx, layout);
+        if balance && let Some(width) = max_width {
+            line_break::apply_balance(&mut self.engine_scratch, layout, spec, scale, width, indented, align);
+        }
+        if trimmed {
+            line_metrics::apply_text_box_trim(layout, spec.text_box_trim, spec.text_box_edge, style.size * scale);
+        }
         if !pre_bold.is_empty() { scratch.dirty |= crate::layout::shape_styles::DIRTY_ROUTES; }
         if pre_bold.capacity() > 0 { scratch.named_excluded = pre_bold; }
         scratch.arena = arena;
@@ -432,7 +441,7 @@ impl TextSystem {
         scratch.dirty |= crate::layout::shape_styles::DIRTY_ARENA;
         let finished = self.finish_cold_layout(
             layout_rc, recycled_cap, text, max_width, keep, stamp_id,
-            plain_single && !scan.has_newline, plain_single && !scan.has_newline && !pretty,
+            plain_single && !scan.has_newline, plain_single && !scan.has_newline && !pretty && !balance,
             wrap_anywhere, cache, shape_key, key, g,
         );
         if let Some(owned_span) = final_default_span
@@ -448,7 +457,7 @@ impl TextSystem {
                 no_wrap_analysis, allow_keyboard_route, shape_key, key, &finished, owned_span, cert,
             );
         }
-        if !pretty && !fit && !has_indented_blocks && no_inline_extras {
+        if !pretty && !balance && !trimmed && !fit && !has_indented_blocks && no_inline_extras {
             self.record_stream_append_slot(
                 spec, scan, scale, max_width, keep, stamp_id, base, byte_order,
                 no_wrap_analysis, allow_keyboard_route, shape_key, key, &finished,

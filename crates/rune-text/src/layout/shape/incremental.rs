@@ -498,7 +498,7 @@ impl TextSystem {
             || self.incremental_edit.slots.iter().all(Option::is_none)
             || !spec.spans.is_empty()
             || !spec.span_styles.is_empty() || !no_inline_extras || !spec.inline_boxes.is_empty()
-            || fit || has_indented_blocks || pretty || !spec.line_layouts.is_empty()
+            || fit || has_indented_blocks || pretty || spec.balance || spec.text_box_trim != crate::TextBoxTrim::None || !spec.line_layouts.is_empty()
             || spec.code_block != CodeBlockLayout::DEFAULT || spec.word_break != crate::WordBreak::Normal || spec.style.size <= 0.0
             || !self.font_state.script_fallbacks.is_empty()
             || !self.font_state.family_size_adjust.is_empty()

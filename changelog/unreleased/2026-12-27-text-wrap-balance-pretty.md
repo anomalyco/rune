@@ -1,0 +1,1 @@
+- Added `TextWrap::{Greedy, Pretty, Balance}` (with `TextWrap::BALANCE_MAX_LINES = 6`) and subtree-inherited `El::text_wrap` / `El::set_text_wrap` so elements can opt into `pretty` or balanced line wrapping independently of the global `text::set_pretty_wrap` default (#12797).

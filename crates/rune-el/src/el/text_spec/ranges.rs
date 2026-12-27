@@ -688,6 +688,9 @@ impl TextSpec {
                 extra.line_layouts.clear();
                 extra.line_height_mode = crate::text::LineHeightMode::Relative;
                 extra.word_break = crate::text::WordBreak::Normal;
+                extra.text_wrap = None;
+                extra.text_box_trim = crate::text::TextBoxTrim::None;
+                extra.text_box_edge = crate::text::TextBoxEdge::TEXT;
             }
         }
         self.cold.secure_concealed = true;

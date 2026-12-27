@@ -47,6 +47,7 @@ pub(super) struct NodeHeader {
     pub(super) pin: crate::el::Pin,
     pub(super) frozen_before: usize,
     pub(super) trace_namespace: Option<(&'static str, &'static str)>,
+    pub(super) text_wrap: Option<crate::text::TextWrap>,
     pub(super) memo: Option<(Rc<str>, u64)>,
     pub(super) lang_overflow: Option<crate::text::Language>,
     pub(super) mirror: bool,
@@ -338,6 +339,7 @@ pub(super) fn enter_node_prefix(
         .trace_namespace
         .or_else(|| portal_meta.and_then(|m| m.owner_trace_namespace.as_deref().copied()))
         .or_else(|| parent.and_then(|p| t.tree.node(p).trace_namespace));
+    let text_wrap = el_ref.cold.rare_get().and_then(|r| r.text_wrap).or_else(|| parent.and_then(|p| t.tree.node(p).text_wrap));
     let memo = el_ref
         .cold
         .memo_ref()
@@ -464,7 +466,7 @@ pub(super) fn enter_node_prefix(
             inherited_whole_rows,
             pin,
             frozen_before,
-            trace_namespace,
+            trace_namespace, text_wrap,
             memo,
             lang_overflow,
             mirror,
@@ -545,7 +547,7 @@ pub(super) fn push_flattened_node(
         inherited_whole_rows,
         pin,
         frozen_before,
-        trace_namespace,
+        trace_namespace, text_wrap,
         memo,
         lang_overflow,
         mirror,
@@ -582,7 +584,7 @@ pub(super) fn push_flattened_node(
     let (motion_idx, motion_overflow) = t.tree.tables.intern_motion(motion);
     let mut cold = if cold_is_empty
         && custom_role.is_none()
-        && trace_namespace.is_none()
+        && trace_namespace.is_none() && text_wrap.is_none()
         && memo.is_none()
         && window_drag == crate::el::WindowDrag::None
         && ime_purpose == crate::ImePurpose::Normal
@@ -609,7 +611,7 @@ pub(super) fn push_flattened_node(
         pack_cold(
             ColdMeta {
                 custom_role,
-                trace_namespace,
+                trace_namespace, text_wrap,
                 memo,
                 window_drag,
                 ime_purpose,
