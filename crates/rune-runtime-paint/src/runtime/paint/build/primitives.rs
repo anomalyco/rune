@@ -175,7 +175,7 @@ impl PaintNodeBoxInner for RuntimeCore {
         if has_any_shadow {
             self.paint_node_outer_shadows_cold(
                 i, r, w, h, radii, o, srgb, k_px, slant, clip, fade, rounded, pinh, pcold_buf,
-                resolved_fill, stuck_k, focus_flat, native_material, wayland_blur_hole, windows_blur_hole, blur_hole,
+                resolved_fill, fill_replace_w, stuck_k, focus_flat, native_material, wayland_blur_hole, windows_blur_hole, blur_hole,
             );
         }
         let n = self.tree.node(i);
