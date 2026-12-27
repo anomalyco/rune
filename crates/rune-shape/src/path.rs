@@ -9,6 +9,67 @@ const MAX_ARC_STEP: f64 = std::f64::consts::PI / 36.0;
 const MAX_ARC_SEGMENTS: usize = 4096;
 /// Chord-error tolerance (in path units) when flattening circular arcs in [`Path::arc`].
 const ARC_CHORD_TOLERANCE: f64 = 0.25;
+/// Maximum recursive midpoint-chop depth for [`Path::conic_to`] (at most 1,024 segments).
+const MAX_CONIC_DEPTH: u32 = 10;
+/// Minimum chord-error tolerance accepted by [`Path::conic_to_with_tolerance`].
+const MIN_CONIC_TOLERANCE: f64 = 1e-4;
+
+#[inline]
+fn point_to_segment_dist_sq(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let apx = p[0] - a[0];
+    let apy = p[1] - a[1];
+    let ab_len_sq = abx * abx + aby * aby;
+    let t = if ab_len_sq > 0.0 {
+        ((apx * abx + apy * aby) / ab_len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = apx - abx * t;
+    let dy = apy - aby * t;
+    dx * dx + dy * dy
+}
+
+fn flatten_conic(
+    a: [f64; 2],
+    c: [f64; 2],
+    p: [f64; 2],
+    w: f64,
+    tol_sq: f64,
+    depth: u32,
+    out: &mut Vec<[f32; 2]>,
+) {
+    // By AM-GM, the rational quadratic's control-point weight `2*w*u*t / (u^2 + 2*w*u*t + t^2)`
+    // is bounded above by `w / (1 + w)` for all `t` in `[0, 1]` and `w >= 0`, bounding the curve's
+    // maximum deviation from the chord segment `a..p`.
+    let k = w / (1.0 + w);
+    if depth == 0 || k * k * point_to_segment_dist_sq(c, a, p) <= tol_sq {
+        out.push([p[0] as f32, p[1] as f32]);
+        return;
+    }
+    let inv = 1.0 / (1.0 + w);
+    let c0 = [(a[0] + w * c[0]) * inv, (a[1] + w * c[1]) * inv];
+    let c1 = [(w * c[0] + p[0]) * inv, (w * c[1] + p[1]) * inv];
+    let mid = [
+        (a[0] + 2.0 * w * c[0] + p[0]) * (0.5 * inv),
+        (a[1] + 2.0 * w * c[1] + p[1]) * (0.5 * inv),
+    ];
+    let w_new = ((1.0 + w) * 0.5).sqrt();
+    if !c0[0].is_finite()
+        || !c0[1].is_finite()
+        || !c1[0].is_finite()
+        || !c1[1].is_finite()
+        || !mid[0].is_finite()
+        || !mid[1].is_finite()
+        || !w_new.is_finite()
+    {
+        out.push([p[0] as f32, p[1] as f32]);
+        return;
+    }
+    flatten_conic(a, c0, mid, w_new, tol_sq, depth - 1, out);
+    flatten_conic(mid, c1, p, w_new, tol_sq, depth - 1, out);
+}
 
 #[doc(hidden)]
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -253,8 +314,71 @@ impl Path {
         self
     }
 
+    pub(super) fn push_conic_to(&mut self, c: [f32; 2], p: [f32; 2], weight: f32, tolerance: f32) {
+        let a = self.last();
+        if !a[0].is_finite()
+            || !a[1].is_finite()
+            || !c[0].is_finite()
+            || !c[1].is_finite()
+            || !p[0].is_finite()
+            || !p[1].is_finite()
+        {
+            return;
+        }
+        if weight.is_infinite() && weight.is_sign_positive() {
+            self.push_line_to(c);
+            self.push_line_to(p);
+            return;
+        }
+        if !weight.is_finite() || weight <= 0.0 {
+            self.push_line_to(p);
+            return;
+        }
+        let tol = if tolerance.is_finite() && tolerance > 0.0 {
+            f64::from(tolerance).max(MIN_CONIC_TOLERANCE)
+        } else {
+            ARC_CHORD_TOLERANCE
+        };
+        let points = &mut self.current().points;
+        flatten_conic(
+            [f64::from(a[0]), f64::from(a[1])],
+            [f64::from(c[0]), f64::from(c[1])],
+            [f64::from(p[0]), f64::from(p[1])],
+            f64::from(weight),
+            tol * tol,
+            MAX_CONIC_DEPTH,
+            points,
+        );
+    }
+
     pub fn quad_to(mut self, c: [f32; 2], p: [f32; 2]) -> Path {
         self.push_quad_to(c, p);
+        self
+    }
+
+    /// Appends a weighted rational quadratic Bézier (conic) curve from the current point through
+    /// control point `c` to `p` with `weight`, flattened to the default `0.25` chord-error
+    /// tolerance.
+    ///
+    /// `weight < 1` traces an elliptical arc (for example `FRAC_1_SQRT_2` for a quarter circle),
+    /// `weight == 1` traces a parabola, and `weight > 1` traces a hyperbola. Following Skia's
+    /// `conicTo`, non-positive or `NaN` weights collapse to a straight line to `p`, and
+    /// `f32::INFINITY` emits lines through `c` to `p`. Non-finite coordinates are ignored.
+    pub fn conic_to(mut self, c: [f32; 2], p: [f32; 2], weight: f32) -> Path {
+        self.push_conic_to(c, p, weight, ARC_CHORD_TOLERANCE as f32);
+        self
+    }
+
+    /// Like [`Self::conic_to`], flattening to a caller-supplied chord-error `tolerance` (in path
+    /// units). Non-finite or non-positive tolerances fall back to the default `0.25`.
+    pub fn conic_to_with_tolerance(
+        mut self,
+        c: [f32; 2],
+        p: [f32; 2],
+        weight: f32,
+        tolerance: f32,
+    ) -> Path {
+        self.push_conic_to(c, p, weight, tolerance);
         self
     }
 

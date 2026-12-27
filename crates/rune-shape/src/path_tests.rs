@@ -144,3 +144,50 @@ fn svg_path_length_and_hash_eq_bits() {
     assert_eq!(p.hash_bits(), p2.hash_bits());
     assert!(p.retained_bytes() > 0);
 }
+
+#[test]
+fn conic_to_quarter_circle_and_weight_edge_cases() {
+    // Exact quarter circle of radius 100 centered at the origin: weight = cos(pi/4) = sqrt(2)/2.
+    let r = 100.0f32;
+    let w = std::f32::consts::FRAC_1_SQRT_2;
+    let q = Path::new().move_to([r, 0.0]).conic_to([r, r], [0.0, r], w);
+    let pts = &q.subpaths[0].points;
+    assert!(pts.len() >= 4 && pts.len() <= (1 << MAX_CONIC_DEPTH) + 1);
+    for &pt in pts {
+        approx(pt[0].hypot(pt[1]), r, 1e-3);
+    }
+    approx(q.length(), r * FRAC_PI_2, 0.5);
+    assert_eq!(*pts.last().unwrap(), [0.0, r]);
+
+    // Tighter tolerance produces at least as many segments.
+    let fine = Path::new()
+        .move_to([r, 0.0])
+        .conic_to_with_tolerance([r, r], [0.0, r], w, 0.02);
+    assert!(fine.subpaths[0].points.len() > pts.len());
+    approx(fine.length(), r * FRAC_PI_2, 0.05);
+
+    // Non-positive or NaN weight collapses to a straight line to `p` (matching Skia).
+    for bad_w in [0.0, -1.0, f32::NAN, f32::NEG_INFINITY] {
+        let line = Path::new().move_to([0.0, 0.0]).conic_to([50.0, 50.0], [100.0, 0.0], bad_w);
+        assert_eq!(line.subpaths[0].points, vec![[0.0, 0.0], [100.0, 0.0]]);
+    }
+
+    // +inf weight becomes the two-segment corner through `c`.
+    let corner = Path::new()
+        .move_to([0.0, 0.0])
+        .conic_to([50.0, 50.0], [100.0, 0.0], f32::INFINITY);
+    assert_eq!(
+        corner.subpaths[0].points,
+        vec![[0.0, 0.0], [50.0, 50.0], [100.0, 0.0]]
+    );
+
+    // Very large finite weight pulls the midpoint close to the control point and stays bounded.
+    let sharp = Path::new().move_to([0.0, 0.0]).conic_to([50.0, 50.0], [100.0, 0.0], 1000.0);
+    assert!(sharp.subpaths[0].points.len() <= (1 << MAX_CONIC_DEPTH) + 1);
+    let max_y = sharp.subpaths[0].points.iter().map(|p| p[1]).fold(0.0f32, f32::max);
+    assert!(max_y > 49.5, "expected sharp conic peak near 50, got {max_y}");
+
+    // Non-finite coordinates are ignored cleanly.
+    let untouched = Path::new().move_to([1.0, 2.0]).conic_to([f32::NAN, 0.0], [3.0, 4.0], 0.5);
+    assert_eq!(untouched.subpaths[0].points, vec![[1.0, 2.0]]);
+}
