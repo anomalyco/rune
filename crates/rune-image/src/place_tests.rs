@@ -692,3 +692,79 @@ fn fit_in_exact_eliminates_snap_slivers_and_jitter() {
         );
     }
 }
+
+#[test]
+fn image_rect_guards_zero_source_non_positive_non_finite_and_overflow() {
+    let places = [
+        SurfacePlace::CENTRED,
+        SurfacePlace::anchored(Align::Start, Align::Start),
+        SurfacePlace::anchored(Align::End, Align::End),
+        SurfacePlace::CENTRED.with_unscaled(true),
+        SurfacePlace::anchored(Align::Start, Align::Start).with_unscaled(true),
+    ];
+    let fits = [SurfaceFit::Fit, SurfaceFit::Fill, SurfaceFit::Stretch];
+
+    // Zero source dimensions never divide by zero or return NaN/±inf.
+    let node = [12.0, 34.0, 100.0, 80.0];
+    for source in [[0, 100], [100, 0], [0, 0]] {
+        for fit in fits {
+            for place in places {
+                let r = image_rect(node, source, fit, place);
+                assert_eq!(r, [12.0, 34.0, 0.0, 0.0], "source={source:?} fit={fit:?} place={place:?}");
+            }
+        }
+    }
+
+    // Non-positive or non-finite node extents return an empty rect at the node's origin.
+    for bad_node in [
+        [12.0, 34.0, 0.0, 80.0],
+        [12.0, 34.0, 100.0, 0.0],
+        [12.0, 34.0, -50.0, 80.0],
+        [12.0, 34.0, 100.0, -50.0],
+        [12.0, 34.0, f32::NAN, 80.0],
+        [12.0, 34.0, 100.0, f32::NAN],
+        [12.0, 34.0, f32::INFINITY, 80.0],
+        [12.0, 34.0, 100.0, f32::NEG_INFINITY],
+    ] {
+        for fit in fits {
+            for place in places {
+                let r = image_rect(bad_node, [100, 50], fit, place);
+                assert_eq!(r, [12.0, 34.0, 0.0, 0.0], "node={bad_node:?} fit={fit:?} place={place:?}");
+            }
+        }
+    }
+
+    // Non-finite node origin returns an all-zero finite rect.
+    for bad_origin in [
+        [f32::NAN, 34.0, 100.0, 80.0],
+        [12.0, f32::INFINITY, 100.0, 80.0],
+        [f32::NEG_INFINITY, f32::NAN, 100.0, 80.0],
+    ] {
+        for fit in fits {
+            for place in places {
+                let r = image_rect(bad_origin, [100, 50], fit, place);
+                assert_eq!(r, [0.0, 0.0, 0.0, 0.0], "origin={bad_origin:?} fit={fit:?} place={place:?}");
+            }
+        }
+    }
+
+    // Extreme aspect ratio where Fill scaling overflows f32 stays finite and empty.
+    for place in [SurfacePlace::CENTRED, SurfacePlace::anchored(Align::Start, Align::Start)] {
+        let r = image_rect([12.0, 34.0, 1e38, 1.0], [1, 100], SurfaceFit::Fill, place);
+        assert_eq!(r, [12.0, 34.0, 0.0, 0.0], "overflow Fill place={place:?}");
+    }
+
+    // Valid defaults are unchanged.
+    assert_eq!(
+        image_rect([0.0, 0.0, 120.0, 50.0], [100, 50], SurfaceFit::Fit, SurfacePlace::CENTRED),
+        [10.0, 0.0, 100.0, 50.0],
+    );
+    assert_eq!(
+        image_rect([7.0, 9.0, 120.0, 50.0], [300, 100], SurfaceFit::Stretch, SurfacePlace::CENTRED),
+        [7.0, 9.0, 120.0, 50.0],
+    );
+    assert_eq!(
+        image_rect([0.2, 0.4, 120.0, 50.0], [100, 50], SurfaceFit::Fit, SurfacePlace::CENTRED.with_unscaled(true)),
+        [10.0, 0.0, 100.0, 50.0],
+    );
+}
