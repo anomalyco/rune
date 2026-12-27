@@ -296,37 +296,38 @@ impl requests::ScrollTables {
 
 impl RuntimeCore {
     /// Replay just one inherited fade edge without the nearest viewport's content-aware
-    /// fade. Explicit clips inside it and fades outside it still apply. Recursion follows
-    /// parents already painted this frame and needs no scratch allocation.
+    /// fade. Explicit clips inside it and fades outside it still apply.
     #[doc(hidden)] pub fn sticky_fade(&self, i: usize, viewport: usize, slot: usize, paint: bool) -> (f32, f32) {
-        if i == viewport {
-            let up = self.tree.node(i).parent().map_or(&InhCold::DEFAULT, |p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]));
-            return if paint { (up.paint_fade[slot], up.paint_fade_origin[slot]) }
-                else { (up.fade[slot], up.fade_origin[slot]) };
+        let (mut chain, mut cur) = (Vec::new(), i);
+        while cur != viewport {
+            let Some(p) = self.tree.node(cur).parent() else { break };
+            chain.push(cur);
+            cur = p;
         }
-        let n = self.tree.node(i);
-        let (width, origin) = self.sticky_fade(n.parent().unwrap(), viewport, slot, paint);
-        let mut widths = [0.0; 4];
-        let mut origins = NO_CLIP;
-        widths[slot] = width;
-        origins[slot] = origin;
-        let inh = &self.paint.inh_scratch[i];
-        let active_clip = if paint { self.paint.inh_paint_clip_of(inh) } else { self.paint.inh_clip_of(inh) };
-        let r = self.paint.drawn[i].map(|v| v * self.env.scale);
-        let r = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
-        if let Some(clip) = n.vis.clip {
-            let inh_scale = self.paint.inh_mod_of(inh).scale;
-            let clip = self.motion_fade(i, clip, r, inh_scale * self.env.scale);
-            let masked = n.clip_axes().unwrap_or(crate::el::ClipAxes::Both).mask_fade(clip);
-            inherit_fade(&mut widths, &mut origins, active_clip, r, masked.map(|v| (v * inh_scale * self.env.scale).clamp(-65504.0, 65504.0)));
+        let up = self.tree.node(cur).parent().map_or(&InhCold::DEFAULT, |p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]));
+        let (mut width, mut origin) = if paint { (up.paint_fade[slot], up.paint_fade_origin[slot]) } else { (up.fade[slot], up.fade_origin[slot]) };
+        for &node in chain.iter().rev() {
+            let n = self.tree.node(node);
+            let (mut widths, mut origins) = ([0.0; 4], NO_CLIP);
+            widths[slot] = width;
+            origins[slot] = origin;
+            let inh = &self.paint.inh_scratch[node];
+            let active_clip = if paint { self.paint.inh_paint_clip_of(inh) } else { self.paint.inh_clip_of(inh) };
+            let r = self.paint.drawn[node].map(|v| v * self.env.scale);
+            let r = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+            if let Some(clip) = n.vis.clip {
+                let inh_scale = self.paint.inh_mod_of(inh).scale;
+                let clip = self.motion_fade(node, clip, r, inh_scale * self.env.scale);
+                let masked = n.clip_axes().unwrap_or(crate::el::ClipAxes::Both).mask_fade(clip);
+                inherit_fade(&mut widths, &mut origins, active_clip, r, masked.map(|v| (v * inh_scale * self.env.scale).clamp(-65504.0, 65504.0)));
+            }
+            if self.paint.row_mask_at(node) >= 0.0 {
+                inherit_fade(&mut widths, &mut origins, active_clip, r, [0.0, 0.0, 0.0, self.growth_feather(node)]);
+            }
+            // An isolation layer already consumed the parent's paint fade; don't apply it twice.
+            (width, origin) = if paint && self.paint.inh_cold_of(inh).paint_fade[slot] == 0.0 { (0.0, NO_CLIP[slot]) } else { (widths[slot], origins[slot]) };
         }
-        if self.paint.row_mask_at(i) >= 0.0 {
-            inherit_fade(&mut widths, &mut origins, active_clip, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
-        }
-        // An isolation layer already consumed the parent's paint fade. Its descendants
-        // must not apply that same fade a second time.
-        if paint && self.paint.inh_cold_of(inh).paint_fade[slot] == 0.0 { return (0.0, NO_CLIP[slot]); }
-        (widths[slot], origins[slot])
+        (width, origin)
     }
 
     /// The nearest vertical scroll viewport around node `i`.
