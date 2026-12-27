@@ -207,9 +207,12 @@ fn match_rule_formatting_and_client_side_matching() {
         &("org.a11y.Status", VarDict::new(), Vec::<String>::new()),
     )
     .unwrap();
-    // Bus daemon delivers well-known sender signals stamped with the owner's unique name.
+    // Bus daemon delivers well-known sender signals stamped with the owner's unique name;
+    // client-side matching requires the resolved owner instead of accepting any `:...` peer.
     sig.header.sender = Some(":1.15".to_owned());
-    assert!(rule.matches(&sig));
+    assert!(!rule.matches(&sig));
+    assert!(!rule.matches_with_owner(&sig, Some(":1.99")));
+    assert!(rule.matches_with_owner(&sig, Some(":1.15")));
 
     // Unique-name sender rules enforce exact match.
     let unique_rule = MatchRule::signal().sender(":1.99");
@@ -804,4 +807,24 @@ fn frame_header_rejects_code_zero_duplicate_fields_zero_reply_serial_and_nested_
         write_field(e, 200, &Value::U32(1))
     });
     assert_eq!(parse_wire(&valid).unwrap().header.reply_serial, Some(7));
+}
+
+#[test]
+fn deeply_nested_value_traits_are_iterative() {
+    let mut deep = Value::U8(7);
+    for _ in 0..20_000 {
+        deep = Value::Variant(Box::new(deep));
+    }
+    let cloned = deep.clone();
+    assert_eq!(deep, cloned);
+    let dbg = format!("{deep:?}");
+    assert!(dbg.starts_with("Variant(") && dbg.contains("U8(7)"));
+    drop(cloned);
+    drop(deep);
+
+    let mut very_deep = Value::U8(0);
+    for _ in 0..200_000 {
+        very_deep = Value::Variant(Box::new(very_deep));
+    }
+    drop(very_deep);
 }

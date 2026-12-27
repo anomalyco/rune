@@ -54,6 +54,10 @@ struct ReaderState {
     in_flight: HashSet<u32>,
     pending_replies: HashMap<u32, Message>,
     subscriptions: HashMap<u64, SubscriptionEntry>,
+    /// Resolved unique-name owner for each subscribed well-known `sender` (`None` while unowned).
+    name_owners: HashMap<String, Option<String>>,
+    /// Active subscription count referencing each tracked well-known `sender`.
+    name_owner_refs: HashMap<String, usize>,
     next_sub_id: u64,
 }
 
@@ -65,9 +69,39 @@ impl ReaderState {
             in_flight: HashSet::new(),
             pending_replies: HashMap::new(),
             subscriptions: HashMap::new(),
+            name_owners: HashMap::new(),
+            name_owner_refs: HashMap::new(),
             next_sub_id: 1,
         }
     }
+
+    /// Decrements the watch count for `name`, returning `true` when the last watcher was removed.
+    fn release_name_owner(&mut self, name: &str) -> bool {
+        let Some(count) = self.name_owner_refs.get_mut(name) else {
+            return false;
+        };
+        if *count > 1 {
+            *count -= 1;
+            return false;
+        }
+        self.name_owner_refs.remove(name);
+        self.name_owners.remove(name);
+        true
+    }
+}
+
+fn is_tracked_well_known_sender(sender: &str) -> bool {
+    !sender.is_empty() && !sender.starts_with(':') && sender != DBUS_DEST
+}
+
+fn name_owner_match_rule(name: &str) -> String {
+    MatchRule::signal()
+        .sender(DBUS_DEST)
+        .path(DBUS_PATH)
+        .interface(DBUS_IFACE)
+        .member("NameOwnerChanged")
+        .arg(0, name)
+        .to_rule_string()
 }
 
 struct ConnectionInner {
@@ -493,34 +527,128 @@ impl Connection {
     }
 
     /// Subscribes to signals matching `rule`, calling `AddMatch` on bus daemon connections.
+    ///
+    /// When `rule.sender` is a well-known bus name (other than `org.freedesktop.DBus`), bus
+    /// connections also watch `NameOwnerChanged` and resolve the current unique owner via
+    /// `GetNameOwner` so client-side routing cannot be spoofed by unrelated peers.
     pub fn subscribe(&self, rule: MatchRule, timeout: Duration) -> Result<SubscriptionId> {
         let rule_str = rule.to_rule_string();
-        let id = {
-            let mut reader = self.inner.reader.lock().unwrap();
+        let tracked_sender = rule
+            .sender
+            .as_deref()
+            .filter(|s| is_tracked_well_known_sender(s))
+            .map(str::to_owned);
+        let (id, need_owner_watch) = {
+            let mut reader = self.inner.reader.lock().unwrap_or_else(|e| e.into_inner());
             let id = reader.next_sub_id;
             reader.next_sub_id += 1;
             reader.subscriptions.insert(id, SubscriptionEntry { rule, queue: VecDeque::new() });
-            id
+            let first = if let Some(name) = &tracked_sender {
+                let count = reader.name_owner_refs.entry(name.clone()).or_insert(0);
+                let is_first = *count == 0;
+                *count += 1;
+                if is_first {
+                    reader.name_owners.insert(name.clone(), None);
+                }
+                is_first
+            } else {
+                false
+            };
+            (id, first)
         };
-        if self.inner.unique_name.is_some()
-            && let Err(err) = self.call::<_, ()>(
+        if self.inner.unique_name.is_some() {
+            let mut owner_match_added = false;
+            if let Some(name) = &tracked_sender
+                && need_owner_watch
+            {
+                let owner_rule = name_owner_match_rule(name);
+                if let Err(err) = self.call::<_, ()>(
+                    Some(DBUS_DEST),
+                    DBUS_PATH,
+                    Some(DBUS_IFACE),
+                    "AddMatch",
+                    &(owner_rule,),
+                    timeout,
+                ) {
+                    self.rollback_subscription(id, tracked_sender.as_deref(), false);
+                    return Err(err);
+                }
+                owner_match_added = true;
+                match self.call::<_, String>(
+                    Some(DBUS_DEST),
+                    DBUS_PATH,
+                    Some(DBUS_IFACE),
+                    "GetNameOwner",
+                    &(name.as_str(),),
+                    timeout,
+                ) {
+                    Ok(owner) => {
+                        let mut reader =
+                            self.inner.reader.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(slot) = reader.name_owners.get_mut(name) {
+                            *slot = (!owner.is_empty()).then_some(owner);
+                        }
+                    }
+                    Err(err)
+                        if err.error_name() == Some(crate::error::fdo::ERR_NAME_HAS_NO_OWNER) => {}
+                    Err(err) => {
+                        self.rollback_subscription(id, tracked_sender.as_deref(), true);
+                        return Err(err);
+                    }
+                }
+            }
+            if let Err(err) = self.call::<_, ()>(
                 Some(DBUS_DEST),
                 DBUS_PATH,
                 Some(DBUS_IFACE),
                 "AddMatch",
                 &(rule_str,),
                 timeout,
-            )
-        {
-            self.inner.reader.lock().unwrap().subscriptions.remove(&id);
-            return Err(err);
+            ) {
+                self.rollback_subscription(
+                    id,
+                    tracked_sender.as_deref(),
+                    owner_match_added || !need_owner_watch,
+                );
+                return Err(err);
+            }
         }
         Ok(SubscriptionId(id))
     }
 
+    fn rollback_subscription(&self, id: u64, tracked_sender: Option<&str>, remove_owner_rule: bool) {
+        let drop_watch = {
+            let mut reader = self.inner.reader.lock().unwrap_or_else(|e| e.into_inner());
+            reader.subscriptions.remove(&id);
+            tracked_sender.is_some_and(|name| reader.release_name_owner(name))
+        };
+        if drop_watch
+            && remove_owner_rule
+            && let Some(name) = tracked_sender
+        {
+            drop(self.call_noreply(
+                Some(DBUS_DEST),
+                DBUS_PATH,
+                Some(DBUS_IFACE),
+                "RemoveMatch",
+                &(name_owner_match_rule(name),),
+            ));
+        }
+    }
+
     /// Removes a signal subscription and sends best-effort `RemoveMatch` on bus connections.
     pub fn unsubscribe(&self, id: SubscriptionId) {
-        let removed = self.inner.reader.lock().unwrap().subscriptions.remove(&id.0);
+        let (removed, drop_owner_name) = {
+            let mut reader = self.inner.reader.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = reader.subscriptions.remove(&id.0);
+            let drop_name = removed
+                .as_ref()
+                .and_then(|e| e.rule.sender.as_deref())
+                .filter(|s| is_tracked_well_known_sender(s))
+                .filter(|s| reader.release_name_owner(s))
+                .map(str::to_owned);
+            (removed, drop_name)
+        };
         if let Some(entry) = removed && self.inner.unique_name.is_some() {
             drop(self.call_noreply(
                 Some(DBUS_DEST),
@@ -529,6 +657,15 @@ impl Connection {
                 "RemoveMatch",
                 &(entry.rule.to_rule_string(),),
             ));
+            if let Some(name) = drop_owner_name {
+                drop(self.call_noreply(
+                    Some(DBUS_DEST),
+                    DBUS_PATH,
+                    Some(DBUS_IFACE),
+                    "RemoveMatch",
+                    &(name_owner_match_rule(&name),),
+                ));
+            }
         }
     }
 

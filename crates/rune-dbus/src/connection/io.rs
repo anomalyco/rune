@@ -7,8 +7,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use rune_core::time::Instant;
 
 use super::{
-    Connection, FrameReadState, MAX_METHOD_CALL_BATCH, MAX_SUBSCRIPTION_QUEUE, ReaderState,
-    SubscriptionEntry,
+    Connection, DBUS_DEST, DBUS_IFACE, DBUS_PATH, FrameReadState, MAX_METHOD_CALL_BATCH,
+    MAX_SUBSCRIPTION_QUEUE, ReaderState, SubscriptionEntry,
 };
 use crate::encode::wipe_bytes;
 use crate::error::{Error, Result};
@@ -169,7 +169,11 @@ impl Connection {
                         }
                     }
                 }
-                MessageType::Signal => route_signal(&mut reader.subscriptions, msg),
+                MessageType::Signal => {
+                    let reader = &mut *reader;
+                    update_name_owner(&mut reader.name_owners, &msg);
+                    route_signal(&mut reader.subscriptions, &reader.name_owners, msg);
+                }
             }
         }
         drop(reader);
@@ -274,10 +278,36 @@ fn ingest_fds(
     Ok(())
 }
 
-fn route_signal(subs: &mut HashMap<u64, SubscriptionEntry>, msg: Message) {
+fn update_name_owner(name_owners: &mut HashMap<String, Option<String>>, msg: &Message) {
+    if name_owners.is_empty()
+        || msg.header.sender.as_deref() != Some(DBUS_DEST)
+        || msg.header.path.as_deref() != Some(DBUS_PATH)
+        || msg.header.interface.as_deref() != Some(DBUS_IFACE)
+        || msg.header.member.as_deref() != Some("NameOwnerChanged")
+    {
+        return;
+    }
+    if let Ok((name, _old_owner, new_owner)) = msg.decode_body::<(String, String, String)>()
+        && let Some(slot) = name_owners.get_mut(&name)
+    {
+        *slot = (!new_owner.is_empty()).then_some(new_owner);
+    }
+}
+
+fn route_signal(
+    subs: &mut HashMap<u64, SubscriptionEntry>,
+    name_owners: &HashMap<String, Option<String>>,
+    msg: Message,
+) {
     let mut matching_ids = Vec::new();
     for (&id, entry) in subs.iter() {
-        if entry.rule.matches(&msg) {
+        let owner = entry
+            .rule
+            .sender
+            .as_deref()
+            .and_then(|s| name_owners.get(s))
+            .and_then(Option::as_deref);
+        if entry.rule.matches_with_owner(&msg, owner) {
             matching_ids.push(id);
         }
     }
