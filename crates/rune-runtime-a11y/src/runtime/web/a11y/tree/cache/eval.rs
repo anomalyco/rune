@@ -128,7 +128,8 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
         if n.a11y.disabled { bits |= INH_A11Y_DISABLED; }
         if n.focus.disabled { bits |= INH_FOCUS_DISABLED; }
         if n.focus.disabled || (n.a11y.disabled && !n.a11y.disabled_pressable()) { bits |= INH_PRESS_DISABLED; }
-        if n.a11y.more.as_ref().is_some_and(|m| m.read_only()) { bits |= INH_READ_ONLY; }
+        let has_line_widgets = n.text().is_some_and(|t| !t.cold.line_widgets.is_empty());
+        if !has_line_widgets && n.a11y.more.as_ref().is_some_and(|m| m.read_only()) { bits |= INH_READ_ONLY; }
         if n.is_secure() { bits |= INH_SECURE; }
         if !n.a11y.disabled && n.handlers.get().is_some_and(|h| h.on_a11y_action.is_some()) { bits |= INH_DELEGATED_A11Y; }
         if n.selection_group() {

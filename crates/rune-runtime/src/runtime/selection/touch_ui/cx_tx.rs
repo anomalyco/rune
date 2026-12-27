@@ -22,8 +22,16 @@ fn node_disabled_in(nodes: &[Node], i: usize) -> bool {
 }
 
 fn node_read_only_in(nodes: &[Node], i: usize) -> bool {
+    let next = |&p: &usize| {
+        let parent = nodes[p].parent()?;
+        if nodes[parent].text().is_some_and(|t| !t.cold.line_widgets.is_empty()) {
+            nodes[parent].parent()
+        } else {
+            Some(parent)
+        }
+    };
     nodes[i].input.as_deref().is_some_and(|inp| inp.read_only)
-        || std::iter::successors(Some(i), |&p| nodes[p].parent())
+        || std::iter::successors(Some(i), next)
             .any(|k| nodes[k].a11y.more.as_ref().is_some_and(|m| m.read_only()))
 }
 

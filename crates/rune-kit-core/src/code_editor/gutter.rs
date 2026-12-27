@@ -24,8 +24,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune::{
-    Align, Color, Cursor, Direction, Drag, DragHandler, EditLens, El, Mods, MotionIntent, Phase, Spring, StateAccess,
-    TextEdit, TextStyle, Tx, TxHandler, col, el, text,
+    Color, Cursor, Direction, Drag, DragHandler, EditLens, El, Mods, MotionIntent, Phase, Spring, StateAccess,
+    TextEdit, TextStyle, Tx, TxHandler, col, el,
 };
 
 pub(crate) use self::caches::{GutterCaches, gutter_caches_slot};
@@ -418,6 +418,7 @@ pub(super) fn build_gutter(
     markers_cfg: GutterMarkersConfig<'_>,
     on_gutter_press: Option<&GutterPressFn>,
     editor_select: Option<EditorGutterSelect>,
+    overlays: super::rooms::GutterOverlays,
     disabled: bool,
 ) -> El {
     let marker_lanes = markers_cfg.lane_count();
@@ -425,30 +426,14 @@ pub(super) fn build_gutter(
         plan.gutter_width += (marker_lanes as f32) * MARKER_LANE_WIDTH;
     }
     let placed_markers = resolve_visible_markers(&plan, markers_cfg.markers);
-    let has_a11y_children = plan.has_folds || !placed_markers.is_empty();
+    let (pad_l, pad_r) = gutter_horizontal_padding(plan.gutter_width, marker_lanes, plan.has_folds);
+    let placed_buttons = super::rooms::build_line_buttons(&plan, overlays.buttons, pad_y, pad_r);
+    let has_a11y_children = plan.has_folds || !placed_markers.is_empty() || !placed_buttons.is_empty();
     let has_aligned = !plan.aligned_lines.is_empty();
     let active_vis = active_bg.is_some().then_some(plan.active_vis).flatten();
     let number_colors = resolve_gutter_number_colors(&plan, active_vis, k.c.text_base, gutter_fills);
-    let number_spans = if has_aligned { Vec::new() } else { build_gutter_number_spans(&plan, &number_colors) };
-    let gutter_text = std::mem::take(&mut plan.gutter_text);
-    let mut numbers = text(gutter_text)
-        .key("gutter-numbers")
-        .dir(Direction::Ltr)
-        .font(style)
-        .align(Align::End)
-        .color(if has_aligned { Color::TRANSPARENT } else { k.c.text_faint })
-        .w_full()
-        .by_line()
-        .motion(Spring::NONE)
-        .motion_intent(MotionIntent::STEP);
-    if has_aligned && plan.total_height > 0.0 {
-        numbers = numbers.h(plan.total_height);
-    } else if plan.total_height > 0.0 {
-        numbers = numbers.min_h(plan.total_height);
-    }
-    if !number_spans.is_empty() {
-        numbers = numbers.spans(number_spans);
-    }
+    let number_spans = if has_aligned || !overlays.room_gaps.is_empty() { Vec::new() } else { build_gutter_number_spans(&plan, &number_colors) };
+    let mut numbers = super::rooms::build_gutter_numbers(&mut plan, &overlays.room_gaps, &number_colors, number_spans, style, k.c.text_faint, has_aligned);
 
     let mut gutter = col()
         .key("gutter")
@@ -460,7 +445,6 @@ pub(super) fn build_gutter(
         .fill(k.c.layer_01)
         .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted);
 
-    let (pad_l, pad_r) = gutter_horizontal_padding(plan.gutter_width, marker_lanes, plan.has_folds);
     gutter = gutter.pl(pad_l).pr(pad_r);
     if has_a11y_children {
         numbers = numbers.a11y_hidden();
@@ -516,6 +500,9 @@ pub(super) fn build_gutter(
         for btn in build_fold_controls(k, &plan.fold_markers, style, pad_y, on_fold_toggle, fold_labels, interactive, disabled) {
             gutter = gutter.child(btn);
         }
+    }
+    for btn in placed_buttons {
+        gutter = gutter.child(btn);
     }
     if interactive {
         let slot = gutter_caches_slot();
@@ -786,6 +773,7 @@ impl<'a> LineNumberGutter<'a> {
             self.markers.config(self.width.is_some()),
             self.on_gutter_press.as_ref(),
             None,
+            super::rooms::GutterOverlays::default(),
             false,
         )
     }

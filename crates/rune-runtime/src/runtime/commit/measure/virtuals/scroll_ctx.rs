@@ -68,7 +68,9 @@ fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, r
     // `El::disabled` gates focus like an inert subtree, so a field it holds is collected as
     // unfocused, never as a request that would bypass the gate in `sync_requested_focus`.
     let inert = inert || el.style.is_hidden() || el.flags.has(ElFlags::INERT) || el.cold.focus.disabled;
+    let parent_read_only = read_only;
     let read_only = read_only || el.cold.a11y.more.as_ref().is_some_and(|m| m.read_only());
+    let child_read_only = if el.text.as_deref().is_some_and(|t| !t.cold.line_widgets.is_empty()) { parent_read_only } else { read_only };
     let local_only = el.handlers.get().and_then(|h| h.local_only).unwrap_or(local_only);
     let secure = secure || el.cold.a11y.secure;
     let input = el.cold.input.as_ref().filter(|i| i.edit.focused && i.access.is_some());
@@ -91,7 +93,7 @@ fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, r
         inputs.insert(path.clone(), input);
     }
     for (i, child) in el.all_children().enumerate().skip(skip) {
-        collect_virtual_inputs_in(child, &path, i, inert, read_only, local_only, secure, inputs);
+        collect_virtual_inputs_in(child, &path, i, inert, child_read_only, local_only, secure, inputs);
     }
 }
 

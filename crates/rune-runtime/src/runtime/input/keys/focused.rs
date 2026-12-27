@@ -81,20 +81,20 @@ impl RuntimeCore {
     /// Whether node `i` or any of its ancestors marks it read-only (`El::read_only(true)`),
     /// or its `InputSpec` carries `read_only`.
     #[doc(hidden)] pub fn is_node_read_only(&self, i: usize) -> bool {
-        if self.tree.node(i)
-            .input
-            .as_ref()
-            .is_some_and(|inp| inp.read_only)
-        {
+        if self.tree.node(i).input.as_ref().is_some_and(|inp| inp.read_only) {
             return true;
         }
-        std::iter::successors(Some(i), |&p| self.tree.node(p).parent()).any(|k| {
-            self.tree.node(k)
-                .a11y
-                .more
-                .as_ref()
-                .is_some_and(|m| m.read_only())
-        })
+        // Embedded `El::line_widget` subtrees do not inherit the host field's own `read_only`.
+        let next = |&p: &usize| {
+            let parent = self.tree.node(p).parent()?;
+            if self.tree.node(parent).text().is_some_and(|t| !t.cold.line_widgets.is_empty()) {
+                self.tree.node(parent).parent()
+            } else {
+                Some(parent)
+            }
+        };
+        std::iter::successors(Some(i), next)
+            .any(|k| self.tree.node(k).a11y.more.as_ref().is_some_and(|m| m.read_only()))
     }
 
     /// Whether the currently focused text input is read-only (`El::read_only(true)` on the field
