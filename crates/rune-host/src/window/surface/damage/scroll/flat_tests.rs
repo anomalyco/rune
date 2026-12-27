@@ -17,6 +17,39 @@ fn run(old: &[Instance], new: &[Instance], s: &mut ScrollScratch) {
 }
 
 #[test]
+fn single_page_sized_image_qualifies_for_scroll_blit() {
+    let size = (1600u32, 1200u32);
+    let clip = [0.0, 0.0, 1600.0, 1200.0];
+    let page = |y: f32, w: f32, h: f32| Instance {
+        rect: [80.0, y, w, h],
+        fill: [1.0, 1.0, 1.0, 1.0],
+        params: [0.0, crate::render::KIND_IMAGE, 0.0, 0.0],
+        uv: [0.0, 0.0, w, h],
+        clip,
+        ..Instance::zeroed()
+    };
+    let mut pulse0 = rect(0.0, 4.0, 4.0);
+    pulse0.fill = [1.0, 0.0, 0.0, 1.0];
+    let mut pulse1 = rect(0.0, 4.0, 4.0);
+    pulse1.fill = [0.0, 1.0, 0.0, 1.0];
+
+    let old = [page(0.0, 1428.0, 1848.0), pulse0];
+    let new = [page(-24.0, 1428.0, 1848.0), pulse1];
+    let mut s = ScrollScratch::default();
+    let plan = super::super::plan_scroll(&old, &new, size, &[], 0, None, &mut s)
+        .expect("single page-sized Kind::Image should qualify for ScrollBlit");
+    assert_eq!(plan.blit.delta(), (0, -24));
+    assert!(plan.blit.is_valid_for(size));
+
+    let hinted = super::super::plan_scroll_hinted(&old, &new, 0, 0, 0, -24, size, &[], &mut s);
+    assert!(matches!(hinted, super::super::HintedScrollOutcome::Planned(_)));
+
+    // A single small image (< 1/6 of the viewport) still stays below the scroll-blit threshold.
+    let small_old = [page(100.0, 128.0, 128.0)];
+    let small_new = [page(76.0, 128.0, 128.0)];
+    assert!(super::super::plan_scroll(&small_old, &small_new, size, &[], 0, None, &mut s).is_none());
+}
+#[test]
 fn thin_columns_still_match_exact_and_shifted() {
     let mut s = ScrollScratch::default();
     run(
