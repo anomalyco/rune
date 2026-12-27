@@ -282,6 +282,14 @@ fn prepare_node_text(
     let defer_shape = t.memo_ctx.committing
         && old_node.is_some_and(Node::deferred_offscreen)
         && t.memo_ctx.frozen_texts.is_none_or(|m| m.is_empty());
+    if let Some(mode) = header.text_wrap
+        && !header.in_secure
+        && let Some(ts) = text.as_mut()
+        && !ts.redacted
+        && ts.explicit_text_wrap().is_none()
+    {
+        ts.set_text_wrap_mode(mode);
+    }
     let mut m = prepare_text(
         text,
         input,

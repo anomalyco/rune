@@ -81,6 +81,7 @@ impl NodeCold {
     #[doc(hidden)] pub input: Option<Box<InputSpec>>,
     pub trace_name: Option<&'static str>,
     pub trace_namespace: Option<(&'static str, &'static str)>,
+    #[doc(hidden)] pub text_wrap: Option<crate::text::TextWrap>,
     #[doc(hidden)] pub ride_bottom: Option<crate::el::RowBottom>,
     #[doc(hidden)] pub live: Vec<crate::live::Bound>,
     /// Bitmask of `live_w_frac` / `live_h_frac` tracks kept readable after `retire_removed_nodes`
@@ -361,6 +362,7 @@ impl crate::cold::Empty for NodeRare {
         input: None,
         trace_name: None,
         trace_namespace: None,
+        text_wrap: None,
         ride_bottom: None,
         live: Vec::new(),
         retired_size_frac: 0,

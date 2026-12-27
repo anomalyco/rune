@@ -456,6 +456,59 @@ impl El {
                 t.clear_shape();
             }
         };
+        /// Trims the space above the first line and/or below the last line of this text element or
+        /// [`text_input`] (default [`TextBoxTrim::None`](crate::text::TextBoxTrim::None)), matching
+        /// CSS `text-box-trim`.
+        ///
+        /// Pair with [`El::text_box_edge`] to choose which font metrics define the trimmed edges
+        /// (defaults to `Text` / `Text`, removing only half-leading). Measured height, baseline
+        /// alignment (`items_baseline`), painting, and hit testing follow the trimmed box; glyphs
+        /// extending past it (accents, descenders) stay unclipped. Passing `None` avoids allocating
+        /// cold text state on plain text.
+        [fn(e)] text_box_trim / set_text_box_trim(trim: crate::text::TextBoxTrim) => {
+            if let Some(t) = &mut e.text && t.cold.text_box_trim != trim {
+                if trim == crate::text::TextBoxTrim::None {
+                    if let Some(extra) = t
+                        .cold
+                        .get_mut_if_some()
+                        .and_then(|c| c.rare.get_mut_if_some())
+                        .and_then(|r| r.extra.get_mut_if_some())
+                    {
+                        extra.text_box_trim = trim;
+                    }
+                } else {
+                    t.cold.text_box_trim = trim;
+                }
+                t.clear_shape();
+            }
+        };
+        /// Sets the over (top) and under (bottom) font-metric edges used when
+        /// [`El::text_box_trim`] trims the first and/or last line, matching CSS `text-box-edge`.
+        ///
+        /// `over` chooses [`TextBoxOver::Text`](crate::text::TextBoxOver::Text) (ascent),
+        /// [`Cap`](crate::text::TextBoxOver::Cap) (cap height), or
+        /// [`Ex`](crate::text::TextBoxOver::Ex) (x-height); `under` chooses
+        /// [`TextBoxUnder::Text`](crate::text::TextBoxUnder::Text) (descent) or
+        /// [`Alphabetic`](crate::text::TextBoxUnder::Alphabetic) (baseline). Passing
+        /// `(Text, Text)` avoids allocating cold text state on plain text.
+        [fn(e)] text_box_edge / set_text_box_edge(over: crate::text::TextBoxOver, under: crate::text::TextBoxUnder) => {
+            let edge = crate::text::TextBoxEdge::new(over, under);
+            if let Some(t) = &mut e.text && t.cold.text_box_edge != edge {
+                if edge == crate::text::TextBoxEdge::TEXT {
+                    if let Some(extra) = t
+                        .cold
+                        .get_mut_if_some()
+                        .and_then(|c| c.rare.get_mut_if_some())
+                        .and_then(|r| r.extra.get_mut_if_some())
+                    {
+                        extra.text_box_edge = edge;
+                    }
+                } else {
+                    t.cold.text_box_edge = edge;
+                }
+                t.clear_shape();
+            }
+        };
         /// Outlines each glyph by `width` points outside its contour in `color`, drawn behind the
         /// glyph fills (matching CSS `paint-order: stroke fill`) so neighbouring glyphs never cover
         /// each other's fills and thin strokes stay crisp.

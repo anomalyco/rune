@@ -84,7 +84,7 @@ fn inline_instant_motion_skips_node_cold_and_unblocks_plain_reuse() {
 
     // Shared instant-motion `ElRare` borrows instead of cloning when `NodeRare` is needed.
     let empty_meta = || source::ColdMeta {
-        custom_role: None, trace_namespace: None, memo: None,
+        custom_role: None, trace_namespace: None, text_wrap: None, memo: None,
         window_drag: crate::el::WindowDrag::None, ime_purpose: crate::ImePurpose::Normal,
         motion_overflow: None, hover_within_overflow: None, lang_overflow: None,
         mirror: false, mirror_shadows: false, pixel_aspect: None, aspect_fit: None,

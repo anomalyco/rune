@@ -5,7 +5,8 @@
 use std::hash::{Hash, Hasher};
 
 use crate::{
-    CertifiedSpans, InlineBoxRun, LineHeightMode, PillChip, Span, SpanBoxRun, SpanProof, SpanStyle, WordBreak,
+    CertifiedSpans, InlineBoxRun, LineHeightMode, PillChip, Span, SpanBoxRun, SpanProof, SpanStyle,
+    TextBoxEdge, TextBoxTrim, WordBreak,
 };
 use rune_core::tok::{OpticalSize, TextStyle};
 
@@ -478,6 +479,19 @@ pub fn mix_word_break(key: u64, mode: WordBreak) -> u64 {
     }
     let mut h = KeyHasher::default();
     (key, 0x776f_7264_6272_6b01u64, mode as u8).hash(&mut h);
+    h.finish()
+}
+
+/// Mixes a non-default [`TextBoxTrim`] and [`TextBoxEdge`] into a [`shape_key`]. Returns `key`
+/// unchanged when `trim` is [`TextBoxTrim::None`], keeping untrimmed text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_text_box_trim(key: u64, trim: TextBoxTrim, edge: TextBoxEdge) -> u64 {
+    if trim == TextBoxTrim::None {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    let tag = (trim as u8) | ((edge.over as u8) << 2) | ((edge.under as u8) << 4);
+    (key, 0x7462_6f78_7472_696du64, tag).hash(&mut h);
     h.finish()
 }
 

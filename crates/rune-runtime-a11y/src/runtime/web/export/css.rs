@@ -592,7 +592,7 @@ fn family(f: crate::tok::Family) -> Cow<'static, str> {
     } else {
         push_b(d, "white-space", if spec.wrap { "pre-wrap" } else { "pre" });
         if spec.wrap_anywhere() { push_b(d, "overflow-wrap", "anywhere"); }
-        if spec.pretty() { push_b(d, "text-wrap-style", "pretty"); }
+        if spec.pretty() { push_b(d, "text-wrap-style", "pretty"); } else if spec.balance() { push_b(d, "text-wrap-style", "balance"); }
     }
     if spec.cold.mono_tab_columns != crate::text::DEFAULT_MONO_TAB_COLUMNS
         && (matches!(spec.style.family, crate::tok::Family::Mono | crate::tok::Family::SystemMono) || spec.spans.iter().any(|s| s.mono))

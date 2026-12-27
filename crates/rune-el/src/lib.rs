@@ -209,7 +209,8 @@ pub use text::{
     IconSource,
     InlineAlign, InlineBox, LazyFont, LineHeightMode, LineLayout, LineWidgetHeight, Link,
     LinkPaint, MiddleFit, MiddleTruncate, MiddleTruncateOptions, OwnedIcon, PositionedText, ScriptTag, Span, SpanBox,
-    SpanFamily, SpanStyle, SubpixelOrder, TextCase, TextColumns, TextDecoration, TextHighlight, TextTuning, WordBreak,
+    SpanFamily, SpanStyle, SubpixelOrder, TextBoxEdge, TextBoxOver, TextBoxTrim, TextBoxUnder,
+    TextCase, TextColumns, TextDecoration, TextHighlight, TextTuning, TextWrap, WordBreak,
 };
 pub use shape::{Area, FillRule, LineCap, LineJoin, Path, PathCommand, Shape, StrokeStyle};
 pub use theme::Theme;

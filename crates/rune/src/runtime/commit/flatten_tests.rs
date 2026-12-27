@@ -1095,6 +1095,7 @@ fn inline_transition_presets_skip_node_cold_and_preserve_semantics() {
     let empty_meta = || source::ColdMeta {
         custom_role: None,
         trace_namespace: None,
+        text_wrap: None,
         memo: None,
         window_drag: crate::el::WindowDrag::None,
         ime_purpose: crate::ImePurpose::Normal,

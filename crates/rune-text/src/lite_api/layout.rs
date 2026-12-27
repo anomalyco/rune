@@ -11,7 +11,7 @@ use super::engine::{Alignment, BrokenParagraph};
 use super::locales::Language;
 use super::styles::LineHeightMode;
 
-pub use rune_text_types::WordBreak;
+pub use rune_text_types::{TextBoxEdge, TextBoxOver, TextBoxTrim, TextBoxUnder, TextWrap, WordBreak};
 pub use rune_text_types::spec::{ColumnPolicy, DEFAULT_MONO_TAB_COLUMNS, Run, TextColumns};
 
 #[doc(hidden)]
@@ -46,6 +46,8 @@ pub struct RichLayoutOptions {
     mono_tab_columns: NonZeroU8,
     line_height_mode: LineHeightMode,
     word_break: WordBreak,
+    text_box_trim: TextBoxTrim,
+    text_box_edge: TextBoxEdge,
     language: Option<Language>,
 }
 
@@ -64,6 +66,8 @@ impl RichLayoutOptions {
             mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS,
             line_height_mode: LineHeightMode::Relative,
             word_break: WordBreak::Normal,
+            text_box_trim: TextBoxTrim::None,
+            text_box_edge: TextBoxEdge::TEXT,
             language: None,
         }
     }
@@ -75,6 +79,8 @@ impl RichLayoutOptions {
     pub fn mono_tab_columns(mut self, columns: NonZeroU8) -> Self { self.mono_tab_columns = columns; self }
     pub fn line_height_mode(mut self, mode: LineHeightMode) -> Self { self.line_height_mode = mode; self }
     pub fn word_break(mut self, mode: WordBreak) -> Self { self.word_break = mode; self }
+    pub fn text_box_trim(mut self, trim: TextBoxTrim) -> Self { self.text_box_trim = trim; self }
+    pub fn text_box_edge(mut self, over: TextBoxOver, under: TextBoxUnder) -> Self { self.text_box_edge = TextBoxEdge::new(over, under); self }
     pub fn language(mut self, tag: impl AsRef<str>) -> Self {
         let t = tag.as_ref().trim();
         if t.is_empty() {

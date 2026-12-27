@@ -32,6 +32,7 @@ fn is_plain_single(spec: &TextSpec) -> bool {
         && spec.cold.mono_tab_columns == crate::text::DEFAULT_MONO_TAB_COLUMNS
         && spec.cold.line_height_mode == crate::text::LineHeightMode::Relative
         && spec.cold.word_break == crate::text::WordBreak::Normal
+        && spec.cold.text_box_trim == crate::text::TextBoxTrim::None
 }
 
 #[inline(never)]

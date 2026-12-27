@@ -73,6 +73,7 @@ impl ScrollXRootExpect {
     #[doc(hidden)] pub lang: Option<crate::text::Language>,
     #[doc(hidden)] pub in_whole_rows: bool,
     #[doc(hidden)] pub trace_namespace: Option<(&'static str, &'static str)>,
+    #[doc(hidden)] pub text_wrap: Option<crate::text::TextWrap>,
     #[doc(hidden)] pub scale_bits: u32,
     /// The window's foreground (`Cx::foreground`), which a memo's uncoloured text took.
     #[doc(hidden)] pub foreground: Option<Color>,
@@ -227,6 +228,7 @@ impl FlattenedMemo {
             lang: parent.and_then(|p| tables.node_lang(&nodes[p])),
             in_whole_rows: parent.is_some_and(|p| nodes[p].in_whole_rows()),
             trace_namespace,
+            text_wrap: parent.and_then(|p| nodes[p].text_wrap),
             scale_bits: scale.to_bits(),
             foreground,
         },

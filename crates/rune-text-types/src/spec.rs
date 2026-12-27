@@ -13,7 +13,8 @@ use crate::direction::{Direction, Flow, TextDir};
 use crate::hash;
 use crate::locale::Language;
 use crate::span::{
-    InlineBoxRun, LineHeightMode, LineWidgetRun, PillChip, Span, SpanBoxRun, SpanProof, SpanStyle, WordBreak,
+    InlineBoxRun, LineHeightMode, LineWidgetRun, PillChip, Span, SpanBoxRun, SpanProof, SpanStyle,
+    TextBoxEdge, TextBoxTrim, WordBreak,
 };
 
 /// Default monospace tab stop interval in space columns (`4`), matching CSS `tab-size: 4`.
@@ -36,6 +37,8 @@ pub struct TextInput<'a, P> {
     pub mono_tab_columns: NonZeroU8,
     pub line_height_mode: LineHeightMode,
     pub word_break: WordBreak,
+    pub text_box_trim: TextBoxTrim,
+    pub text_box_edge: TextBoxEdge,
     pub text_indent: f32,
     pub hanging_indent: HangingIndent,
     pub line_layouts: &'a [LineLayout],
@@ -43,6 +46,7 @@ pub struct TextInput<'a, P> {
     pub shape_key: Option<u64>,
     pub wrap_anywhere: bool,
     pub pretty: bool,
+    pub balance: bool,
     /// Break and space justified lines total-fit (see `justify`), when the text is aligned
     /// [`Alignment::Justify`] and can be.
     pub total_fit: bool,
@@ -92,6 +96,8 @@ impl<'a, P> TextInput<'a, P> {
             mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS,
             line_height_mode: LineHeightMode::Relative,
             word_break: WordBreak::Normal,
+            text_box_trim: TextBoxTrim::None,
+            text_box_edge: TextBoxEdge::TEXT,
             text_indent: 0.0,
             hanging_indent: HangingIndent::None,
             line_layouts: &[],
@@ -99,6 +105,7 @@ impl<'a, P> TextInput<'a, P> {
             shape_key: None,
             wrap_anywhere: false,
             pretty: false,
+            balance: false,
             total_fit: false,
             redacted: false,
             masked_display: false,
@@ -130,6 +137,7 @@ impl<'a, P> TextInput<'a, P> {
             span_styles,
             shape_key: None,
             pretty: false,
+            balance: false,
             dir: if spec.is_byte_order() {
                 TextDir::ByteOrder
             } else {
@@ -218,6 +226,7 @@ impl<P> TextInput<'_, P> {
         let key = crate::mix_mono_tab_columns(key, self.mono_tab_columns);
         let key = crate::mix_line_height_mode(key, self.line_height_mode);
         let key = crate::mix_word_break(key, self.word_break);
+        let key = crate::mix_text_box_trim(key, self.text_box_trim, self.text_box_edge);
         let key = crate::mix_language(key, self.language);
         crate::byte_ordered(crate::directed(key, self.base()), self.is_byte_order())
     }
@@ -804,9 +813,10 @@ static PRETTY: AtomicBool = AtomicBool::new(false);
 /// Wraps the app's text as `text-wrap-style: pretty` does in Chromium: a paragraph that would end
 /// on a lone short word takes a word or more down with it, pills and inline boxes included. Text
 /// in a monospace family, justified, in an editor, cut to a number of lines or opted out with
-/// `El::wrap_greedy` keeps greedy lines, as does, as in Chromium, a
+/// `El::wrap_greedy` keeps greedy lines; `El::text_wrap` overrides this default per element or
+/// subtree (including opting in to `Pretty` or `Balance` while the global default stays off). As in Chromium, a
 /// paragraph whose last line holds an isolated run (inline code), one with a word broken inside to
-/// fit (`wrap_anywhere`), and one in an indented block (a list item, a quote). Call it before any text is laid
+/// fit (`wrap_anywhere`), and one in an indented block (a list item, a quote) also stay greedy. Call it before any text is laid
 /// out: layouts are cached.
 pub fn set_pretty_wrap(on: bool) {
     PRETTY.store(on, Ordering::Relaxed);

@@ -5,7 +5,7 @@ use std::num::NonZeroU8;
 
 use crate::*;
 
-pub use rune_text_types::WordBreak;
+pub use rune_text_types::{TextBoxEdge, TextBoxOver, TextBoxTrim, TextBoxUnder, TextWrap, WordBreak};
 pub use rune_text_types::spec::DEFAULT_MONO_TAB_COLUMNS;
 pub(crate) use rune_text_types::spec::text_dir_of;
 
@@ -27,6 +27,8 @@ pub struct RichLayoutOptions {
     mono_tab_columns: NonZeroU8,
     line_height_mode: LineHeightMode,
     word_break: WordBreak,
+    text_box_trim: TextBoxTrim,
+    text_box_edge: TextBoxEdge,
     language: Option<Language>,
 }
 
@@ -40,6 +42,8 @@ impl Default for RichLayoutOptions {
             mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS,
             line_height_mode: LineHeightMode::Relative,
             word_break: WordBreak::Normal,
+            text_box_trim: TextBoxTrim::None,
+            text_box_edge: TextBoxEdge::TEXT,
             language: None,
         }
     }
@@ -119,6 +123,24 @@ impl RichLayoutOptions {
 
     #[inline]
     pub(crate) const fn word_break_value(self) -> WordBreak { self.word_break }
+
+    /// Sets which block edges of this paragraph to trim (default [`TextBoxTrim::None`]).
+    pub fn text_box_trim(mut self, trim: TextBoxTrim) -> Self {
+        self.text_box_trim = trim;
+        self
+    }
+
+    /// Sets the over and under font-metric edges used when [`Self::text_box_trim`] is active.
+    pub fn text_box_edge(mut self, over: TextBoxOver, under: TextBoxUnder) -> Self {
+        self.text_box_edge = TextBoxEdge::new(over, under);
+        self
+    }
+
+    #[inline]
+    pub(crate) const fn text_box_trim_value(self) -> TextBoxTrim { self.text_box_trim }
+
+    #[inline]
+    pub(crate) const fn text_box_edge_value(self) -> TextBoxEdge { self.text_box_edge }
 
     /// Overrides the content language (BCP 47 tag, e.g. `"ja"`, `"zh-Hant"`, `"fr"`).
     /// Empty or whitespace-only tags clear it; malformed tags are ignored.
@@ -326,6 +348,8 @@ impl TextSystem {
                 mono_tab_columns: options.mono_tab_columns,
                 line_height_mode: options.line_height_mode,
                 word_break: options.word_break,
+                text_box_trim: options.text_box_trim,
+                text_box_edge: options.text_box_edge,
                 wrap_anywhere: options.wrap_anywhere,
                 dir: options.text_dir(),
                 language: options.language,
@@ -376,6 +400,7 @@ impl TextSystem {
             && span_styles.is_empty()
             && options.language.is_none()
             && options.word_break == WordBreak::Normal
+            && options.text_box_trim == TextBoxTrim::None
             && options.text_dir() != TextDir::Fixed(Flow::Rtl)
         {
             let wrap = if options.wrap_anywhere {
@@ -415,6 +440,8 @@ impl TextSystem {
             mono_tab_columns: options.mono_tab_columns,
             line_height_mode: options.line_height_mode,
             word_break: options.word_break,
+            text_box_trim: options.text_box_trim,
+            text_box_edge: options.text_box_edge,
             wrap_anywhere: options.wrap_anywhere,
             dir: options.text_dir(),
             language: options.language,
@@ -484,6 +511,8 @@ impl TextSystem {
                 mono_tab_columns: options.mono_tab_columns,
                 line_height_mode: options.line_height_mode,
                 word_break: options.word_break,
+                text_box_trim: options.text_box_trim,
+                text_box_edge: options.text_box_edge,
                 wrap_anywhere: options.wrap_anywhere,
                 dir: options.text_dir(),
                 language: options.language,

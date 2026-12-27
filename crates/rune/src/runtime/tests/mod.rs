@@ -131,6 +131,7 @@ mod text_quads;
 mod text_range_projection;
 mod text_rebreak;
 mod text_tab_size;
+mod text_wrap_and_trim;
 mod thought_sticky;
 mod tier1_accessors;
 mod titlebar_press;

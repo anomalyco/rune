@@ -88,6 +88,22 @@ impl El {
                 t.set_wrap_anywhere(false);
             }
         };
+        /// Sets the line-wrapping style for this element and its descendants
+        /// ([`TextWrap::Greedy`](crate::text::TextWrap::Greedy),
+        /// [`TextWrap::Pretty`](crate::text::TextWrap::Pretty), or
+        /// [`TextWrap::Balance`](crate::text::TextWrap::Balance)), matching CSS `text-wrap-style`.
+        ///
+        /// Overrides the process-wide [`crate::text::set_pretty_wrap`] default and any ancestor's
+        /// `text_wrap`. A descendant can override it again with `text_wrap` or opt out with
+        /// [`El::wrap_greedy`]. `Balance` applies to short paragraphs (up to
+        /// [`TextWrap::BALANCE_MAX_LINES`](crate::text::TextWrap::BALANCE_MAX_LINES) lines) and
+        /// falls back to greedy wrapping on longer ones.
+        [fn(e)] text_wrap / set_text_wrap(mode: crate::text::TextWrap) => {
+            if let Some(t) = &mut e.text {
+                t.set_text_wrap_mode(mode);
+            }
+            e.cold_mut().text_wrap = Some(mode);
+        };
         /// One line, cut with "…" when wider than the element. Sets `flex-shrink: 1` and lowers an
         /// automatic `min-width` to `0` while preserving any explicit [`El::min_w`] and leaving
         /// `min-height` untouched (override an earlier explicit minimum with `.min_w(0.0)`). A
@@ -137,7 +153,7 @@ impl El {
         /// Break this text's lines greedily when the app wraps text prettily
         /// ([`crate::text::set_pretty_wrap`]): text that grows while it's read, such as a reply
         /// still streaming in, whose last lines would move as each word arrives.
-        [text(t)] wrap_greedy() => t.flags.set(crate::el::text_spec::TextFlags::GREEDY, true);
+        [text(t)] wrap_greedy() => t.set_text_wrap_mode(crate::text::TextWrap::Greedy);
         /// [`El::truncate`] keeping both ends: "…" replaces the middle, as AppKit's
         /// `NSLineBreakByTruncatingMiddle` does for paths and file names. Cuts fall between
         /// graphemes and refit when the element resizes; copying and the accessibility text keep

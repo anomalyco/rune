@@ -148,6 +148,7 @@ impl FixedWrapCfg {
                 && spec.paragraphs_flow().unwrap_or(spec.plaintext_flow()) == Flow::Ltr
                 && spec.wrap_anywhere
                 && !spec.pretty
+                && !spec.balance
                 && !spec.redacted
                 && spec.style.tracking == 0.0);
         let hang_ok = match spec.hanging_indent {

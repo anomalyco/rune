@@ -315,6 +315,7 @@ impl BrokenParagraph {
             alignment: Alignment::Start,
             redacted: Cell::new(false),
             inline_glyphs_oversized: Cell::new(false),
+            text_box_trimmed: false,
             max_width: None,
         }
     }
@@ -343,6 +344,7 @@ impl BrokenParagraph {
         self.height_f64 = 0.0;
         self.alignment = Alignment::Start;
         self.redacted.set(false);
+        self.text_box_trimmed = false;
         self.max_width = None;
         prev
     }
@@ -356,7 +358,7 @@ impl BrokenParagraph {
 
     /// Parks cached inline glyph storage (when not redacted) and resets the slot to `None` in `O(1)`.
     #[inline]
-    pub(super) fn invalidate_inline_glyphs(&mut self) {
+    pub(crate) fn invalidate_inline_glyphs(&mut self) {
         super::glyph_pool::park_opt(self.inline_glyphs.get_mut().take(), self.redacted.get());
         self.inline_glyphs_oversized.set(false);
     }

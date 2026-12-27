@@ -9,6 +9,7 @@ use crate::runtime::types::{NodeLayoutFlags, NodeRare};
 fn needs_node_rare_meta(meta: &ColdMeta) -> bool {
     meta.custom_role.is_some()
         || meta.trace_namespace.is_some()
+        || meta.text_wrap.is_some()
         || meta.window_drag != crate::el::WindowDrag::None
         || meta.ime_purpose != crate::ImePurpose::Normal
         || meta.motion_overflow.is_some()
@@ -97,6 +98,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             input: meta.input,
             trace_name: None,
             trace_namespace: meta.trace_namespace,
+            text_wrap: meta.text_wrap,
             ride_bottom: None,
             live: Vec::new(),
             retired_size_frac: 0,
@@ -232,6 +234,7 @@ macro_rules! build_node_rare {
             input: $m.input,
             trace_name: $trace_name,
             trace_namespace: $m.trace_namespace,
+            text_wrap: $m.text_wrap,
             ride_bottom: $r.ride_bottom,
             live: take_field!($mode, $r.live),
             retired_size_frac: 0,

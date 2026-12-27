@@ -234,7 +234,7 @@ fn range_box_cache_and_styled_line_are_linear_and_bit_exact_across_bidi_images_a
             span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS,
             line_height_mode: crate::LineHeightMode::Relative, text_indent: 0.0,
             hanging_indent: crate::HangingIndent::None, line_layouts: &[], style, shape_key: None,
-            wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, masked_display: false, word_break: crate::WordBreak::Normal,
+            wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, masked_display: false, word_break: crate::WordBreak::Normal, text_box_trim: crate::TextBoxTrim::None, text_box_edge: crate::TextBoxEdge::TEXT, balance: false,
             by_line: false, by_paragraph: false, dir, language: None,
         };
         let layout = ts.layout_for_spec(&input, scale, Some(180.0), Alignment::Start);
@@ -271,7 +271,7 @@ fn range_box_cache_and_styled_line_are_linear_and_bit_exact_across_bidi_images_a
             span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS,
             line_height_mode: crate::LineHeightMode::Relative, text_indent: 0.0,
             hanging_indent: crate::HangingIndent::None, line_layouts: &[], style, shape_key: None,
-            wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, masked_display: false, word_break: crate::WordBreak::Normal,
+            wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, masked_display: false, word_break: crate::WordBreak::Normal, text_box_trim: crate::TextBoxTrim::None, text_box_edge: crate::TextBoxEdge::TEXT, balance: false,
             by_line: false, by_paragraph: true, dir: TextDir::Fixed(Flow::Ltr), language: None,
         },
         true, scale, None, Alignment::Start, None,

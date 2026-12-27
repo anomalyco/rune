@@ -519,6 +519,8 @@ fn merge_guarded_symbol_spacing(
         && ctx.spec.hanging_indent == HangingIndent::None
         && !ctx.fit
         && !ctx.pretty
+        && !ctx.spec.balance
+        && ctx.spec.text_box_trim == crate::TextBoxTrim::None
         && ctx.align == Alignment::Start
         && (ctx.max_width.is_none()
             || (!layout.is_rtl()
