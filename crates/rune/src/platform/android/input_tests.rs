@@ -665,3 +665,49 @@ fn ctrl_shift_punctuation_through_driver_does_not_match_unshifted_bindings() {
         vec![(Key::Command('<'), Some(PhysicalKeyCode::Comma), Some(','))],
     );
 }
+#[test]
+fn editor_action_and_hardware_enter_finish_active_composition_before_submit() {
+    let mut rt = make_form_runtime();
+    rt.pointer_down(20.0, 18.0);
+    rt.pointer_up(20.0, 18.0);
+    rt.frame(0.016);
+
+    // Active composition is committed before IME_ACTION_DONE submits.
+    assert!(apply_text_input(
+        rt.core_mut(),
+        TextInputAction::Ime(composing_text_event("adele".into(), 1)),
+    ));
+    rt.frame(0.016);
+    assert_eq!(rt.state.first.text, "");
+    let done = map_editor_action(IME_ACTION_DONE).unwrap();
+    assert!(apply_text_input(rt.core_mut(), TextInputAction::EditorAction(done)));
+    rt.frame(0.016);
+    assert_eq!(rt.state.first.text, "adele");
+    assert_eq!(rt.state.submitted, ["adele"]);
+    assert!(!rt.state.first.is_composing());
+    assert!(sample_editor(rt.core_mut()).reset);
+
+    // A composition queued in the same turn is also committed before hardware Enter submits.
+    assert!(apply_text_input(
+        rt.core_mut(),
+        TextInputAction::Ime(composing_text_event(" live".into(), 1)),
+    ));
+    let enter = map_key_event(KEYCODE_ENTER, 0, 0, 0).unwrap();
+    assert!(apply_text_input(rt.core_mut(), TextInputAction::key_down(enter, false)));
+    rt.frame(0.016);
+    assert_eq!(rt.state.first.text, "adele live");
+    assert_eq!(rt.state.submitted, ["adele", "adele live"]);
+    assert!(!rt.state.first.is_composing());
+
+    // IME_ACTION_NEXT commits the composing text and advances focus to the second field.
+    assert!(apply_text_input(
+        rt.core_mut(),
+        TextInputAction::Ime(composing_text_event("!".into(), 1)),
+    ));
+    rt.frame(0.016);
+    let next = map_editor_action(IME_ACTION_NEXT).unwrap();
+    assert!(apply_text_input(rt.core_mut(), TextInputAction::EditorAction(next)));
+    rt.frame(0.016);
+    assert_eq!(rt.state.first.text, "adele live!");
+    assert!(rt.state.second.focused);
+}

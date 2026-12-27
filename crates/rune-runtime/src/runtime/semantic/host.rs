@@ -116,6 +116,7 @@ impl<'a> SemanticHost<'a> {
 
     #[inline(always)]
     #[doc(hidden)] pub fn queue_a11y_press(&mut self, path: String, fence: QueuedActionFence) {
+        self.core.queue_press_finish_ime();
         self.core.queue_a11y_press_fenced(path, fence);
     }
 
@@ -131,6 +132,7 @@ impl<'a> SemanticHost<'a> {
 
     #[inline(always)]
     #[doc(hidden)] pub fn queue_a11y_link(&mut self, path: String, link: usize, fence: QueuedActionFence) {
+        self.core.queue_press_finish_ime();
         self.core.queue_a11y_link_fenced(path, link, fence);
     }
 

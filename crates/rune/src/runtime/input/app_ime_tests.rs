@@ -818,3 +818,70 @@ fn app_ime_folds_retained_only_across_clear_preedit_and_keyboard_closed() {
         assert_eq!(res.ran, !want_ret);
     }
 }
+#[test]
+fn touch_tap_on_button_finishes_field_composition_before_on_press() {
+    struct TapState {
+        field: TextEdit,
+        seen: Vec<String>,
+    }
+
+    fn view(s: &TapState, _: &mut Cx<TapState>) -> El {
+        col()
+            .size(320.0, 200.0)
+            .child(
+                text_input(&s.field, TextStyle::new(14.0, 400.0))
+                    .key("field")
+                    .size(240.0, 36.0)
+                    .on_edit(|st: &mut TapState| &mut st.field),
+            )
+            .child(
+                el().key("keep")
+                    .size(80.0, 36.0)
+                    .preserve_focus_on_press(true)
+                    .on_press(|st: &mut TapState| st.seen.push(st.field.text.clone())),
+            )
+            .child(
+                el().key("send")
+                    .size(80.0, 36.0)
+                    .on_press(|st: &mut TapState| st.seen.push(st.field.text.clone())),
+            )
+    }
+
+    let mut field = TextEdit::new("");
+    field.focused = true;
+    let mut rt = Runtime::new(
+        TapState { field, seen: Vec::new() },
+        view,
+        (320.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    rt.ime(Ime::Preedit("hello".into(), Some((5, 5)), Vec::new()));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.field.text, "");
+
+    // Touch-down alone keeps composition open; lifting as a tap commits before on_press runs.
+    let (kx, ky) = rt.find("keep").expect("keep button");
+    rt.touch(1, TouchPhase::Started, kx, ky, 0.10);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.field.is_composing());
+    rt.touch(1, TouchPhase::Ended, kx, ky, 0.13);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.seen, ["hello"]);
+    assert_eq!(rt.state.field.text, "hello");
+    assert!(!rt.state.field.is_composing());
+    assert!(rt.state.field.focused);
+    assert!(rt.core().edit.ime_reset);
+
+    // A regular button tap also commits the composing word before reading the field.
+    rt.ime(Ime::Preedit(" world".into(), Some((6, 6)), Vec::new()));
+    rt.frame(1.0 / 60.0);
+    let (sx, sy) = rt.find("send").expect("send button");
+    rt.touch(2, TouchPhase::Started, sx, sy, 0.20);
+    rt.touch(2, TouchPhase::Ended, sx, sy, 0.23);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.seen, ["hello", "hello world"]);
+    assert_eq!(rt.state.field.text, "hello world");
+    assert!(!rt.state.field.is_composing());
+}
