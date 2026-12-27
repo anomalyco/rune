@@ -1,0 +1,1 @@
+- **Linux: skip GPU dmabuf probe when `WAYLAND_SOCKET` is set (`rune-gpu`):** The startup Wayland dmabuf main-device probe now returns `None` whenever `WAYLAND_SOCKET` is set and non-empty instead of calling `Connection::connect_to_env()`, preventing the warm-up thread from consuming and closing an inherited socket meant for the main window (such as embedded panel applets).
