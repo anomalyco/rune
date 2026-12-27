@@ -260,6 +260,9 @@
         }
 
         #[inline(always)]
+        #[doc(hidden)] pub fn after_present(&mut self) {}
+
+        #[inline(always)]
         #[doc(hidden)] pub fn detach_all(&mut self) {}
 
         #[inline(always)]

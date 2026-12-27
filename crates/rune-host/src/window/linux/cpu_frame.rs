@@ -390,6 +390,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
         let armed = owed || !plan.is_empty();
         if armed { l.window.pre_present_notify(); }
         let sent = cpu.frames.present(put);
+        if sent { l.native.native_views.after_present(); }
         if armed && !sent { l.window.cancel_present_notify(); l.window.request_redraw(); }
         state.presented = sent && visible;
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]

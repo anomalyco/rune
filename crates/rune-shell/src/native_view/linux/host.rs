@@ -19,7 +19,7 @@ use super::backend::BackendState;
 use super::plan::{
     WaylandAppliedState, WaylandSlotPlan, plan_wayland_slot, shown_matches_wayland_draws,
 };
-use super::wayland::{borrow_parent_surface, ensure_wayland_slot};
+use super::wayland::{borrow_parent_surface, desync_wayland_slots, ensure_wayland_slot};
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 use super::plan::{
     X11AppliedState, X11SlotDiff, X11SlotPlan, clip_and_inner_physical, plan_x11_slot,
@@ -66,6 +66,7 @@ struct WaylandHost {
     parent_surface: WlSurface,
     tracked: Vec<WaylandTracked>,
     shown: Vec<WaylandAppliedState>,
+    pending_desync: bool,
 }
 
 #[derive(Default)]
@@ -475,6 +476,7 @@ impl NativeViewsInner {
                 parent_surface,
                 tracked: Vec::new(),
                 shown: Vec::new(),
+                pending_desync: false,
             });
         }
         let ActiveHost::Wayland(wl) = &mut self.host else {
@@ -514,6 +516,7 @@ impl NativeViewsInner {
                 }
             }
             wl.shown.clear();
+            wl.pending_desync = false;
             wl.globals.conn().flush().ok();
             return;
         }
@@ -602,23 +605,30 @@ impl NativeViewsInner {
         // Stack visible subsurfaces in back-to-front paint order above the host window surface.
         let mut prev_surface: &WlSurface = &wl.parent_surface;
         for (inner, surf) in &visible_surfaces {
-            inner.backend.with_state(|st| {
-                if let BackendState::Wayland(slot) = st
-                    && let Some(sub) = slot.subsurface()
-                {
-                    sub.place_above(prev_surface);
+            inner.backend.with_state_mut(|st| {
+                if let BackendState::Wayland(slot) = st {
+                    slot.ensure_sync();
+                    if let Some(sub) = slot.subsurface() { sub.place_above(prev_surface); }
                 }
             });
             prev_surface = surf;
         }
 
         wl.shown = next_shown;
+        wl.pending_desync = !wl.shown.is_empty();
         wl.globals.conn().flush().ok();
     }
 
     /// Detaches and destroys every hosted container attached to this window without destroying
     /// live [`NativeView`](super::super::NativeView) handles (returning them to the unbacked
     /// state so they can lazily back again if mounted in a new window).
+    /// Switches staged Wayland subsurfaces to desynchronized mode after a parent commit.
+    #[doc(hidden)] pub fn after_present(&mut self) {
+        if let ActiveHost::Wayland(wl) = &mut self.host && std::mem::take(&mut wl.pending_desync) {
+            desync_wayland_slots(&wl.globals, wl.parent_ptr, wl.tracked.iter().filter(|t| t.applied.is_some()).map(|t| &t.weak));
+        }
+    }
+
     #[doc(hidden)] pub fn detach_all(&mut self) { self.detach_inner(false); }
 
     /// Detaches every hosted container whose host window was already destroyed externally,
