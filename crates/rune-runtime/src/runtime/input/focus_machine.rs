@@ -381,6 +381,11 @@ impl TypeSelect {
         }
     }
 
+    /// Whether a typed prefix is still active at `now` (has not timed out).
+    #[doc(hidden)] pub fn is_active(&self, now: f64) -> bool {
+        matches!(self, Self::Typing { at, .. } if now - at <= TYPE_SELECT_PAUSE)
+    }
+
     /// A key that moves by position (an arrow, Home, End) ends the prefix.
     #[doc(hidden)] pub fn reset(&mut self) {
         *self = Self::Idle;

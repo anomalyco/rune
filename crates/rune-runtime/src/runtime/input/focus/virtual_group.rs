@@ -132,7 +132,7 @@ impl RuntimeCore {
         if !(backward || forward || page || matches!(ev.key, Key::Home | Key::End)) {
             if let Key::Text(t) = &ev.key
                 && TYPE_SELECT_ROLES.contains(&role)
-                && !t.trim().is_empty()
+                && (!t.trim().is_empty() || (t == " " && self.kbd.type_select.is_active(self.now_clock())))
             {
                 let labels = row_labels?;
                 let matched = self.virtual_type_select(
@@ -146,6 +146,10 @@ impl RuntimeCore {
                     physical_key,
                     tx,
                 );
+                if matched.is_none() && t == " " {
+                    tx.local_only = true;
+                    return Some(FocusKeyOutcome::Local);
+                }
                 return Some(matched.map_or(FocusKeyOutcome::Ignored, outcome));
             }
             return Some(FocusKeyOutcome::Ignored);
