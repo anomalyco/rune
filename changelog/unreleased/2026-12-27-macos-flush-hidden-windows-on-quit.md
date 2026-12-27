@@ -1,0 +1,1 @@
+- **macOS (`rune-host`): flush Core Animation after hiding windows on quit (#11968).** Flush the pending `CATransaction` after vanishing hosts in the quit and quit-cleanup paths so windows disappear before blocking `App::on_quit` or `on_quit_cleanup` hooks run on the UI thread.

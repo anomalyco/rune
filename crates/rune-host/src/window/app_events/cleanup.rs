@@ -150,9 +150,12 @@ fn finish_cleanup_effects(
         // Either skipped (0 hooks / SessionEnd), coalesced into an active quit, or cut short by
         // a mid-cleanup SessionEnd.
         if immediate_exit.is_some() && hide_early {
+            let mut hid = false;
             for host in hosts.iter_mut().flatten() {
                 host.vanish();
+                hid = true;
             }
+            if hid { super::exit::flush_hidden_windows(); }
             crate::marks::mark("quit.hidden");
         }
         for effect in send(Event::Start { ending: false, after, reason }) {
@@ -170,13 +173,16 @@ fn finish_cleanup_effects(
         };
     };
 
+    let mut hid = false;
     for host in hosts.iter_mut().flatten() {
         host.cancel_menus();
         if hide_early && !host.keep_visible_during_quit_cleanup() {
             host.vanish();
+            hid = true;
         }
     }
     if hide_early {
+        if hid { super::exit::flush_hidden_windows(); }
         crate::marks::mark("quit.hidden");
     }
     for effect in send(Event::Start { ending: false, after, reason }) {
