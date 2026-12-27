@@ -238,6 +238,8 @@ pub struct VisualRareExtra {
     #[doc(hidden)] pub cache_key: Option<u64>,
     /// The curve `El::scale` changes on.
     #[doc(hidden)] pub scale_motion: Option<Box<Anim>>,
+    /// The curve this element's text and icon colour changes on (`El::text_color_motion`).
+    #[doc(hidden)] pub text_color_motion: Option<Box<Anim>>,
     /// The curve `El::rotate` changes on.
     #[doc(hidden)] pub rotate_motion: Option<Box<Anim>>,
     /// The curve `El::rotate_y` changes on.
@@ -582,6 +584,7 @@ impl Empty for VisualRareExtra {
         group_motion: None,
         cache_key: None,
         scale_motion: None,
+        text_color_motion: None,
         rotate_motion: None,
         rotate_y_motion: None,
         rotate_x_motion: None,

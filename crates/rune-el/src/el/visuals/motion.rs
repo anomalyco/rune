@@ -33,6 +33,18 @@ impl El {
         self
     }
 
+    /// The curve this element's text or icon colour changes on, overriding the default
+    /// halved-duration (100 ms floor) colour spring without affecting other elements or
+    /// properties in the same commit.
+    ///
+    /// Accepts a [`Spring`], a timed [`Curve`] (for example `Curve::tween(0.14, Easing::EASE)`),
+    /// or an [`Anim`], and runs at its full duration. Under Reduce Motion, colour-fade reduction
+    /// still applies; instant transactions land at once.
+    pub fn text_color_motion(mut self, anim: impl Into<Anim>) -> Self {
+        self.vis.cold_mut().text_color_motion = Some(Box::new(anim.into()));
+        self
+    }
+
     /// Scale this element and its entire subtree independently along X and Y by `(sx, sy)` about
     /// its [`origin`](Self::origin) (default centre `(0.5, 0.5)`).
     ///

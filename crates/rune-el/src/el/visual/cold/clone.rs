@@ -102,6 +102,7 @@ impl Clone for VisualRareExtra {
             group_motion: self.group_motion.clone(),
             cache_key: self.cache_key,
             scale_motion: self.scale_motion.clone(),
+            text_color_motion: self.text_color_motion.clone(),
             rotate_motion: self.rotate_motion.clone(),
             rotate_y_motion: self.rotate_y_motion.clone(),
             rotate_x_motion: self.rotate_x_motion.clone(),

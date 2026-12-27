@@ -179,6 +179,7 @@ fn same_visual_rare_extra(
         group_motion,
         cache_key,
         scale_motion,
+        text_color_motion,
         rotate_motion,
         rotate_y_motion,
         rotate_x_motion,
@@ -282,6 +283,7 @@ fn same_visual_rare_extra(
         }
         && a.cache_key == *cache_key
         && opt_box_eq(&a.scale_motion, scale_motion)
+        && opt_box_eq(&a.text_color_motion, text_color_motion)
         && opt_box_eq(&a.rotate_motion, rotate_motion) && opt_box_eq(&a.rotate_y_motion, rotate_y_motion) && opt_box_eq(&a.rotate_x_motion, rotate_x_motion)
         && opt_box_eq(&a.child_exit, child_exit) && opt_box_eq(&a.child_exit_motion, child_exit_motion) && opt_box_eq(&a.child_exit_opacity_motion, child_exit_opacity_motion) && a.enter_delay == *enter_delay && a.exit_delay == *exit_delay
         && a.flight_fit == *flight_fit
