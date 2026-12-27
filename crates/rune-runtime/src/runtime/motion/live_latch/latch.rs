@@ -240,6 +240,7 @@ impl timer_wake::FrameState {
             let Some(nc) = ex.cold.get_mut_if_some() else { continue };
             let Some(rare) = nc.rare.get_mut_if_some() else { continue };
             let mut want_collapse: Option<bool> = None;
+            let mut bump_epoch = false;
             for bound in &mut rare.live {
                 let (op, active_now) = bound.read(&self.live_clock, clock);
                 let is_range = bound.property == Property::RangeValue;
@@ -265,6 +266,7 @@ impl timer_wake::FrameState {
                 }
                 let Some(op) = op else { continue };
                 let no_anim = bound.enter.is_none() && bound.leave.is_none();
+                let mut is_direct_fill = false;
                 if bound.property == Property::Fill {
                     let is_direct = only_direct_fills && is_present && no_anim && !active_now
                         && matches!(op, LatchOp::Set(_) | LatchOp::Snap(_))
@@ -275,9 +277,12 @@ impl timer_wake::FrameState {
                         if !self.last_latch_direct_fills.iter().any(|&(_, id)| id == node_id) {
                             if self.last_latch_direct_fills.len() < timer_wake::MAX_DIRECT_FILL_PATCHES {
                                 self.last_latch_direct_fills.push((i, node_id));
+                                is_direct_fill = true;
                             } else {
                                 only_direct_fills = false;
                             }
+                        } else {
+                            is_direct_fill = true;
                         }
                     } else {
                         only_direct_fills = false;
@@ -295,10 +300,24 @@ impl timer_wake::FrameState {
                     }
                     (Property::Fill, LatchOp::Snap(b) | LatchOp::Set(b)) if no_anim => {
                         let c = Color::decode(b);
+                        if !is_direct_fill || c.a <= 0.0005 {
+                            bump_epoch = true;
+                        }
                         vis.fill = c;
                         apply_direct(scene, node_id, P_FILL, c, matches!(op, LatchOp::Snap(_)));
                     }
                     _ => {
+                        if matches!(
+                            bound.property,
+                            Property::Fill
+                                | Property::TextColor
+                                | Property::Border
+                                | Property::Shadow
+                                | Property::GradientTop
+                                | Property::GradientBottom
+                        ) {
+                            bump_epoch = true;
+                        }
                         let target = cold::BoundTarget {
                             id: node_id, vis: &mut *vis, text: &mut ex.text, a11y: &mut nc.a11y,
                             size: node_size, text_changed: &mut text_changed, a11y_active,
@@ -310,6 +329,7 @@ impl timer_wake::FrameState {
                 }
             }
             if let Some(c) = want_collapse { node.set_collapsing(c); }
+            if bump_epoch { node.epoch = crate::runtime::paint::state::next_epoch(); }
         }
         if text_changed { self.live_text_gen = self.live_text_gen.wrapping_add(1); }
         if paint_text_changed { self.live_paint_text_gen = self.live_paint_text_gen.wrapping_add(1); }
@@ -318,7 +338,12 @@ impl timer_wake::FrameState {
         self.last_latch_mutated = mutated || !self.live_text_reflows.is_empty();
         self.last_latch_only_direct_fills = only_direct_fills && !active && !paint_text_changed
             && !inline_placed && no_reflow_or_size && !self.last_latch_direct_fills.is_empty();
-        if !self.last_latch_only_direct_fills { self.last_latch_direct_fills.clear(); }
+        if !self.last_latch_only_direct_fills {
+            for &(slot, _) in &self.last_latch_direct_fills {
+                nodes[slot].epoch = crate::runtime::paint::state::next_epoch();
+            }
+            self.last_latch_direct_fills.clear();
+        }
         self.last_latch_only_quiet_tracks = only_quiet_tracks && (active || mutated)
             && !paint_text_changed && !inline_placed && no_reflow_or_size;
         if !self.last_latch_only_quiet_tracks { self.last_latch_quiet_tracks.clear(); }

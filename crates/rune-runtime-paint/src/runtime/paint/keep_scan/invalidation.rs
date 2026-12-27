@@ -3,6 +3,29 @@
 use super::{NodeId, PaintKeep, RuntimeCore, SCAN_DYNAMIC_EXCL, SCAN_LAYOUT_CAND, SCAN_LIFTED_EXCL, SCAN_MOVED, state};
 use crate::runtime::paint::PaintSlotExt;
 
+/// Whether `n`'s `Live` bindings are all unsmoothed, non-tween colour bindings whose updates
+/// latch through `scene` (and bump `node.epoch` outside the direct-fill patch path), so settled
+/// unmutated bindings do not disqualify `n` or its ancestors from `PaintKeep` subtree reuse.
+#[inline]
+pub(super) fn live_bindings_static_ok(n: &super::Node) -> bool {
+    use crate::live::Property;
+    n.live.is_empty()
+        || n.live.iter().all(|b| {
+            b.enter.is_none()
+                && b.leave.is_none()
+                && !b.is_tween()
+                && matches!(
+                    b.property,
+                    Property::Fill
+                        | Property::TextColor
+                        | Property::Border
+                        | Property::Shadow
+                        | Property::GradientTop
+                        | Property::GradientBottom
+                )
+        })
+}
+
 /// Updates the stored focus stamp in place without reallocating `prev_focus` when possible.
 #[doc(hidden)] pub fn sync_focus_stamp(
     k: &mut PaintKeep,

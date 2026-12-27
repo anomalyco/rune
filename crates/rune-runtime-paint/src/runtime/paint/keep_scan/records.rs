@@ -14,7 +14,7 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
 #[inline(never)]
 #[doc(hidden)] pub fn classify_unfit_node(n: &Node) -> crate::frame::stage::PaintKeepMissReason {
     use crate::frame::stage::PaintKeepMissReason;
-    if !n.live.is_empty() {
+    if !super::invalidation::live_bindings_static_ok(n) {
         return PaintKeepMissReason::LiveBinding;
     }
     if n.vis.has_surface()

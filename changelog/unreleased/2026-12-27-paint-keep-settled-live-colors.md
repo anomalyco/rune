@@ -1,0 +1,1 @@
+- Paint: allow unsmoothed, non-tween `Live<Color>` bindings (`Fill`, `TextColor`, `Border`, `Shadow`, `GradientTop`, `GradientBottom`) to pass `PaintKeep::static_ok` so settled shared palette bindings no longer disable ancestor subtree reuse (#11788).
