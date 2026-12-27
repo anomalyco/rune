@@ -1,0 +1,1 @@
+- Runtime / paint: sort `PaintKeep::virtual_list_nodes` in ascending slot order after the preorder `iter_all_slots` walk in `fill_fits`, and keep it updated in sorted order when a dirty node toggles `virtual_list()` during `reuse_dirty_fits`, preventing `fast_clean_own` from sweeping past virtual-list slots (#11867).

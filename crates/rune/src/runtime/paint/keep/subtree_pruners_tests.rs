@@ -670,3 +670,67 @@ fn origin_stack_truncate_on_offscreen_bailout_and_fast_rect_parity() {
         }
     }
 }
+
+/// Regression for #11867: toggling `virtual_list()` on a dirty node during a same-topology commit
+/// (`reuse_dirty_fits`) must keep `virtual_list_nodes` updated and sorted so subsequent
+/// `fast_clean_own` repaints stop at newly virtualized slots and stay clean after reverting.
+#[test]
+fn fast_clean_own_tracks_virtual_list_toggle_on_dirty_fits() {
+    struct State {
+        virtualized: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut inner = col().key("toggle").w_full().growth(GrowthSpec::default());
+        if s.virtualized {
+            inner = inner.virtual_rows(
+                0,
+                20.0,
+                |_: &State, at| format!("r-{at}").into(),
+                |_: &State, _| el().w_full().h(20.0),
+            );
+        }
+        let anchor = col().key("anchor").w_full().growth(GrowthSpec::default()).virtual_rows(
+            0,
+            20.0,
+            |_: &State, at| format!("a-{at}").into(),
+            |_: &State, _| el().w_full().h(20.0),
+        );
+        row()
+            .w_full()
+            .h_full()
+            .child(col().key("vp-a").w(180.0).h_full().scroll(ScrollSpec { stick_bottom: false }).child(inner))
+            .child(col().key("vp-b").w(180.0).h_full().scroll(ScrollSpec { stick_bottom: false }).child(anchor))
+    }
+
+    let dt = 1.0 / 120.0;
+    let mut rt = Runtime::new(State { virtualized: false }, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    rt.clock += dt;
+    rt.paint.keep.or_insert().frame += 1;
+    let _ = rt.build();
+    let toggle_slot = key_idx(&rt, "toggle");
+    assert!(!rt.core().tree.node(toggle_slot).virtual_list());
+
+    for want in [true, false] {
+        rt.update(|s, tx| { tx.instant(); s.virtualized = want; });
+        rt.frame(dt);
+        assert_eq!(key_idx(&rt, "toggle"), toggle_slot);
+        assert_eq!(rt.core().tree.node(toggle_slot).virtual_list(), want);
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+
+        let mut hit_fast = false;
+        for _ in 0..8 {
+            rt.clock += dt;
+            rt.paint.keep.or_insert().frame += 1;
+            let _ = rt.build();
+            assert_eq!(rt.paint_keep_mismatches(), 0);
+            let k = rt.core().paint.keep.or_init();
+            if k.on && k.last_same_topo_fast && k.last_clean_span_fast {
+                hit_fast = true;
+                break;
+            }
+        }
+        assert!(hit_fast, "expected fast_clean_own after toggling virtualized={want}");
+    }
+}
