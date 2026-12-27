@@ -401,6 +401,34 @@ fn encode_png_rgba8_roundtrips_straight_alpha_when_png_enabled() {
     assert_eq!(decoded.into_raw(), rgba);
 }
 
+#[cfg(feature = "png")]
+#[test]
+fn png_rgba8_with_options_skips_cicp_even_without_icc_feature() {
+    let raw = [200u8, 120, 60, 255, 200, 120, 60, 0];
+    let opts = rune_codecs::png::EncodeOptions {
+        cicp: Some(rune_codecs::png::Cicp {
+            color_primaries: 12,
+            transfer_characteristics: 13,
+            matrix_coefficients: 0,
+            video_full_range: true,
+        }),
+        ..rune_codecs::png::EncodeOptions::default()
+    };
+    let cicp_p3_png = rune_codecs::png::encode_rgba8_with_options(2, 1, &raw, &opts)
+        .expect("encode Display P3 cICP PNG");
+
+    let converted = crate::png_rgba8_with_options(&cicp_p3_png, crate::PngDecodeOptions::new())
+        .expect("default cICP decode");
+    assert_eq!(converted.as_raw(), &[213, 115, 42, 255, 213, 115, 42, 0]);
+
+    let preserved = crate::png_rgba8_with_options(
+        &cicp_p3_png,
+        crate::PngDecodeOptions::new().with_color_space_conversion(crate::ColorSpaceConversion::None),
+    )
+    .expect("preserve cICP decode");
+    assert_eq!(preserved.as_raw(), &raw);
+}
+
 #[cfg(not(feature = "png"))]
 #[test]
 fn disabled_png_encode_reports_feature_name() {
