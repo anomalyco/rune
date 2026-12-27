@@ -8,7 +8,7 @@ pub mod manifest;
 pub mod plist;
 
 pub use bundle_receipt::{
-    BundleReceiptArtifact, BundleReceiptDoc, FromBundleSpec, IngestedBundleReceipt,
+    BundleReceiptArtifact, BundleReceiptDoc, BundleReceiptPatch, FromBundleSpec, IngestedBundleReceipt,
     ingest_bundle_specs, load_bundle_receipt, parse_bundle_receipt_str, parse_from_bundle_spec,
 };
 pub use manifest::{

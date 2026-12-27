@@ -58,6 +58,11 @@ name = "rune-update-sign"
 path = "src/bin/rune_update_sign.rs"
 required-features = ["manifest-sign"]
 
+[[bin]]
+name = "rune-update-pack"
+path = "src/bin/rune_update_pack.rs"
+required-features = ["packaging"]
+
 [dependencies]
 rune-core = { workspace = true, optional = true }
 rune-json = { workspace = true, optional = true }
