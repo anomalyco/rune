@@ -443,26 +443,34 @@ impl CompileEngine {
                     budget,
                 )?;
                 #[cfg(feature = "text")]
-                if style.visible
-                    && let Some(ref fonts) = options.fonts
-                {
-                    let glyphs = crate::text::layout::compile_text_element(
-                        &self.docs[doc_idx].doc,
-                        &self.docs[doc_idx].sheet,
-                        &self.docs[doc_idx].defs,
-                        node,
-                        &self.ancestors,
-                        &style,
-                        vp,
-                        fonts,
-                        &mut self.text_scratch,
-                        budget,
-                    )?;
-                    for gp in glyphs {
-                        self.emit_shape_nonrecursive(
-                            doc_idx, gp.path, ctm, vp, &gp.style, &local, sub_depth, budget,
+                if style.visible {
+                    if let Some(ref fonts) = options.fonts
+                        && !fonts.is_empty()
+                    {
+                        let glyphs = crate::text::layout::compile_text_element(
+                            &self.docs[doc_idx].doc,
+                            &self.docs[doc_idx].sheet,
+                            &self.docs[doc_idx].defs,
+                            node,
+                            &self.ancestors,
+                            &style,
+                            vp,
+                            fonts,
+                            &mut self.text_scratch,
+                            budget,
                         )?;
+                        for gp in glyphs {
+                            self.emit_shape_nonrecursive(
+                                doc_idx, gp.path, ctm, vp, &gp.style, &local, sub_depth, budget,
+                            )?;
+                        }
+                    } else {
+                        self.dropped_text = true;
                     }
+                }
+                #[cfg(not(feature = "text"))]
+                if style.visible {
+                    self.dropped_text = true;
                 }
             }
             SvgTag::Other => {}

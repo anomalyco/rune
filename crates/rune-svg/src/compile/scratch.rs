@@ -273,12 +273,12 @@ pub(super) fn compile_doc(
     };
     let root_vb_tf = vb.map_or(Transform::IDENTITY, |v| view_box_transform(v, 0.0, 0.0, intrinsic[0], intrinsic[1], par));
     let viewport_size = vb.map_or(intrinsic, |v| [v.w, v.h]);
-    let cmds = compile_tree_with(owned, scratch, Transform::IDENTITY, viewport_size, options, budget)?;
+    let (cmds, dropped_text) = compile_tree_with(owned, scratch, Transform::IDENTITY, viewport_size, options, budget)?;
     let default_stroke_scale = if options.stroke_scale.is_finite() && options.stroke_scale > 0.0 { options.stroke_scale } else { 1.0 };
     Ok(CompiledSvg {
         intrinsic, viewport_size, root_vb_tf, root_view_box: vb, root_par: par,
         default_current_color: options.current_color, default_stroke_scale,
-        cmds, budget_snapshot: budget.clone(),
+        cmds, budget_snapshot: budget.clone(), dropped_text,
     })
 }
 

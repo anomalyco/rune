@@ -211,7 +211,7 @@ mod svg {
         max_side: u32,
         limits: ImageLimits,
         fonts: Vec<Arc<[u8]>>,
-        fallback_family: Option<Box<str>>,
+        fallback_family: Option<Box<str>>, reject_dropped_text: bool,
     }
 
     impl SvgRasterOptions {
@@ -220,7 +220,7 @@ mod svg {
                 max_side,
                 limits: ImageLimits::new(),
                 fonts: Vec::new(),
-                fallback_family: None,
+                fallback_family: None, reject_dropped_text: false,
             }
         }
 
@@ -237,10 +237,8 @@ mod svg {
             self
         }
 
-        pub fn limits(mut self, limits: ImageLimits) -> Self {
-            self.limits = limits;
-            self
-        }
+        pub fn limits(mut self, limits: ImageLimits) -> Self { self.limits = limits; self }
+        pub fn reject_dropped_text(mut self, reject: bool) -> Self { self.reject_dropped_text = reject; self }
     }
 
     #[cold]

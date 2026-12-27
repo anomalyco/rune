@@ -270,6 +270,16 @@ pub(crate) fn svg_pixmap_with_fonts(
     limits: ImageLimits,
     fonts: &crate::cache::SvgFontSnapshot,
 ) -> Result<(u32, u32, [f32; 2], rune_svg::Pixmap), ImageError> {
+    svg_pixmap_checked(bytes, px, limits, fonts, false)
+}
+
+fn svg_pixmap_checked(
+    bytes: &[u8],
+    px: u32,
+    limits: ImageLimits,
+    fonts: &crate::cache::SvgFontSnapshot,
+    reject_dropped_text: bool,
+) -> Result<(u32, u32, [f32; 2], rune_svg::Pixmap), ImageError> {
     #[cfg(feature = "svg-text")]
     let (fonts_hash, font_set) = unpack_snapshot(fonts);
     #[cfg(not(feature = "svg-text"))]
@@ -284,7 +294,19 @@ pub(crate) fn svg_pixmap_with_fonts(
         font_set,
     );
     let compiled = compiled_svg_cached(bytes, fonts_hash, limits, true, &opts)?;
+    if reject_dropped_text && compiled.has_dropped_text() {
+        return Err(dropped_text_error());
+    }
     rune_svg::render_compiled_svg_pixmap(&compiled, px, &opts).map_err(map_err)
+}
+
+#[cold]
+#[inline(never)]
+fn dropped_text_error() -> ImageError {
+    ImageError(
+        "SVG contains visible <text> or <foreignObject> content omitted because `svg-text` is disabled or no SVG fonts were supplied"
+            .into(),
+    )
 }
 
 /// Rasterizes an SVG or SVGZ directly into a linear-premultiplied `Decoded` mip chain using the
@@ -339,6 +361,13 @@ pub fn svg_rgba_with_size_and_limits(
     )
 }
 
+/// Rasterizes an SVG or SVGZ to straight-alpha sRGB RGBA8 fitting `px`.
+///
+/// `<text>` and `<foreignObject>` elements require the opt-in `svg-text` feature and fonts
+/// registered via [`crate::ImageCache::set_default_svg_fonts`] (or `AppSpec::fonts`); host OS
+/// fonts are never scanned. Without them, text is omitted and a text-only SVG returns `Ok` with
+/// transparent pixels. Use [`svg_rgba_with_options`] with
+/// [`SvgRasterOptions::reject_dropped_text`] to return an error instead.
 #[doc(hidden)]
 pub fn svg_rgba(bytes: &[u8], px: u32) -> Result<(u32, u32, Vec<u8>), ImageError> {
     let (w, h, _, rgba) = svg_rgba_with_size(bytes, px)?;
@@ -346,7 +375,9 @@ pub fn svg_rgba(bytes: &[u8], px: u32) -> Result<(u32, u32, Vec<u8>), ImageError
 }
 
 /// An SVG centre-cropped to fill `px` square (`object-fit: cover`), as straight-alpha sRGB RGBA8,
-/// decoded through the same sandboxed options as [`crate::ImageCache`].
+/// decoded through the same sandboxed options as [`crate::ImageCache`]. `<text>` elements require
+/// `svg-text` and fonts registered via [`crate::ImageCache::set_default_svg_fonts`]; without them
+/// text is omitted.
 pub fn svg_rgba_cover(bytes: &[u8], px: u32) -> Result<Vec<u8>, ImageError> {
     let limits = ImageLimits::new();
     #[cfg(feature = "svg-text")]
@@ -398,6 +429,11 @@ fn needs_svg_text_feature() -> ImageError {
 /// and fallback family names are loaded into an isolated font set with zero host OS fonts;
 /// when built with `svg` alone, vector-only options succeed and any text font options return an
 /// [`ImageError`] naming `svg-text`.
+///
+/// Without `svg-text` and at least one supplied font face, visible `<text>` and `<foreignObject>`
+/// elements are omitted (so a text-only SVG rasterizes as fully transparent) unless
+/// [`SvgRasterOptions::reject_dropped_text`] is enabled, in which case an [`ImageError`] is
+/// returned.
 pub fn svg_rgba_with_options(
     bytes: &[u8],
     options: &SvgRasterOptions,
@@ -407,24 +443,40 @@ pub fn svg_rgba_with_options(
         if options.has_text_options() {
             return Err(needs_svg_text_feature());
         }
-        let (w, h, _, rgba) =
-            svg_rgba_with_size_and_limits(bytes, options.max_side(), options.limits_value())?;
-        Ok((w, h, rgba))
+        let (w, h, _, pm) = svg_pixmap_checked(
+            bytes,
+            options.max_side(),
+            options.limits_value(),
+            &crate::cache::SvgFontSnapshot::capture(),
+            options.rejects_dropped_text(),
+        )?;
+        Ok((w, h, pm.into_straight_rgba()))
     }
 
     #[cfg(feature = "svg-text")]
     {
         let fonts = options.build_font_set()?;
         if fonts.is_none() {
-            let (w, h, _, pm) = svg_pixmap_with_fonts(
+            let (w, h, _, pm) = svg_pixmap_checked(
                 bytes,
                 options.max_side(),
                 options.limits_value(),
                 &crate::cache::SvgFontSnapshot::empty(),
+                options.rejects_dropped_text(),
             )?;
             return Ok((w, h, pm.into_straight_rgba()));
         }
         let opts = build_options(options.limits_value(), true, fonts);
+        if options.rejects_dropped_text() {
+            let compiled = rune_svg::compile_svg(bytes, &opts).map_err(map_err)?;
+            if compiled.has_dropped_text() {
+                return Err(dropped_text_error());
+            }
+            let (w, h, _, pm) =
+                rune_svg::render_compiled_svg_pixmap(&compiled, options.max_side(), &opts)
+                    .map_err(map_err)?;
+            return Ok((w, h, pm.into_straight_rgba()));
+        }
         let (w, h, _, rgba) =
             rune_svg::render_svg_rgba(bytes, options.max_side(), &opts).map_err(map_err)?;
         Ok((w, h, rgba))
