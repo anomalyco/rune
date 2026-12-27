@@ -404,7 +404,7 @@ impl TextureRaw {
 }
 
 impl MetalTexture {
-    pub(crate) fn new(shared: &Arc<Shared>, device_features: crate::types::Features, desc: &crate::TextureDescriptor<'_>) -> Self {
+    pub(crate) fn new(shared: &Arc<Shared>, device_features: crate::types::Features, limits: &crate::types::Limits, desc: &crate::TextureDescriptor<'_>) -> Self {
         if let Err(message) = crate::features::validate_compressed_texture(desc, device_features) {
             shared.report(crate::types::ErrorFilter::Validation, message);
             return Self::invalid(shared, desc);
@@ -423,15 +423,13 @@ impl MetalTexture {
             );
             return Self::invalid(shared, desc);
         }
-        let sample_count = desc.sample_count.max(1);
-        if sample_count > 1 {
-            if desc.dimension != crate::types::TextureDimension::D2 {
-                super::unsupported!("multisampled {:?} textures", desc.dimension);
+        let sample_count = match super::resource_check::validate_texture_descriptor(desc, limits, |n| shared.device.supports_texture_sample_count(n)) {
+            Ok(n) => n,
+            Err(message) => {
+                shared.report(crate::types::ErrorFilter::Validation, message);
+                return Self::invalid(shared, desc);
             }
-            if !shared.device.supports_texture_sample_count(sample_count as usize) {
-                super::unsupported!("sample count {sample_count}");
-            }
-        }
+        };
         let layers = if desc.dimension == crate::types::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers };
         let raw_type = descriptor_texture_type(desc.dimension, layers, sample_count);
         let Some((mtl, is_shared)) = device_texture(shared, desc, mtl_format, layers, raw_type, sample_count) else {
@@ -465,13 +463,15 @@ impl MetalTexture {
     /// devices matching `desc` (`desc.format` must be `Rgba16Float`).
     pub(crate) fn new_compact(
         shared: &Arc<Shared>,
+        limits: &crate::types::Limits,
         desc: &crate::TextureDescriptor<'_>,
         compact: crate::CompactWideColorFormat,
     ) -> Option<Self> {
         if !shared.supports_bgr10_xr
             || desc.format != crate::types::TextureFormat::Rgba16Float
             || desc.dimension != crate::types::TextureDimension::D2
-            || desc.sample_count.max(1) != 1
+            || desc.sample_count != 1
+            || super::resource_check::validate_texture_descriptor(desc, limits, |_| false).is_err()
         {
             return None;
         }
@@ -726,7 +726,6 @@ fn device_texture(
     if let Some(label) = desc.label { raw.set_label(Some(&NSString::from_str(label))); }
     Some((raw, is_shared))
 }
-
 
 fn address(mode: crate::types::AddressMode) -> MTLSamplerAddressMode {
     match mode {

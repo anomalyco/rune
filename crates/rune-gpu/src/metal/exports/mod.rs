@@ -532,7 +532,7 @@ impl Device {
             );
             return Texture::new(MetalTexture::invalid(&self.0.shared, desc));
         }
-        let texture = MetalTexture::new(&self.0.shared, self.0.features, desc);
+        let texture = MetalTexture::new(&self.0.shared, self.0.features, &self.0.limits, desc);
         let raw = texture.raw.clone();
         if !raw.is_valid() || raw.is_shared() || raw.is_lazy() {
             return Texture::new(texture);

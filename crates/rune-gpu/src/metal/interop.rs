@@ -558,7 +558,7 @@ pub fn create_compact_wide_color_texture(
     let dev = as_metal_device(device)?;
     #[cfg(not(feature = "test-gpu-noop"))]
     {
-        let tex = resource::MetalTexture::new_compact(&dev.shared, desc, compact)?;
+        let tex = resource::MetalTexture::new_compact(&dev.shared, &dev.limits, desc, compact)?;
         Some(exports::Texture::new(tex))
     }
     #[cfg(feature = "test-gpu-noop")]
