@@ -391,6 +391,7 @@ impl WebA11yFocusHelpers for RuntimeCore {
         }
         let in_secure = std::iter::successors(Some(i), |&j| self.tree.node(j).parent())
             .any(|j| self.tree.node(j).is_secure());
+        if !in_secure && !n.path.is_empty() { o["p"] = json!(n.path.as_str()); }
         if let Some(s) = selected { o["s"] = json!(s); }
         if !in_secure && let Some(open) = n.a11y.expanded { o["x"] = json!(open); }
         if let Some(c) = container {
