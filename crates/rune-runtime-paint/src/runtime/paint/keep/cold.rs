@@ -187,7 +187,8 @@ pub(super) fn debug_verify_preserved_lifted(rt: &RuntimeCore, n: usize, tree_ord
     if has_sticky && k.sticky_frame.len() != k.prev.len() {
         k.sticky_frame.prepare_reusing_ancestors(k.prev.len(), None);
     }
-    // `update_layer_paint_order` gives modal/portal nodes rank 257 only while `has_sticky`.
+    // `update_layer_paint_order` gives modal/portal nodes rank 257 only beside a sticky sibling
+    // (while `has_sticky`).
     for (i, node) in tree.walk_nodes() {
         if node.handlers.get().is_some_and(|h| h.modal.is_some())
             || (tree.has_portal && node.portal_meta().is_some())

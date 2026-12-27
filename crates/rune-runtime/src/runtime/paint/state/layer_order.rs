@@ -115,18 +115,51 @@ impl PaintState {
         self.order_first.resize(n + 1, NONE);
         self.order_next.clear();
         self.order_next.resize(n, NONE);
-        // Siblings paint by `El::paint_order`, then (with sticky elements about) sticky ones over
-        // the rows they're stuck over and anchored overlays and modals over both.
+        // Reuse `lifted_anchors` (cleared before the lifted-pass section below) to hold one sticky
+        // slot per `(parent_bucket, paint_order)` that has a sticky direct child, sorted by that
+        // key. Overlay siblings only lift to rank 257 over a sticky sibling in the same parent and
+        // `paint_order` band, so a sticky node elsewhere never reorders unrelated siblings.
+        let sticky_key = |i: usize| -> (usize, i32) {
+            let parent = tree.parent_of(i).map_or(0, |p| p + 1);
+            let paint_order = if tree.has_paint_order { i32::from(tree.node(i).vis.paint_order) } else { 0 };
+            (parent, paint_order)
+        };
+        self.lifted_anchors.clear();
+        if tree.has_sticky {
+            for (i, _) in tree.walk_nodes() {
+                if sticky_of(i) {
+                    self.lifted_anchors.push(i as u32);
+                }
+            }
+            if self.lifted_anchors.len() > 1 {
+                rune_core::sort::small_sort_unstable_by(&mut self.lifted_anchors, |&a, &b| {
+                    sticky_key(a as usize) < sticky_key(b as usize)
+                });
+                self.lifted_anchors.dedup_by_key(|s| sticky_key(*s as usize));
+            }
+        }
+        let sticky_bands: &[u32] = &self.lifted_anchors;
+        // Siblings paint by `El::paint_order`, then (within a parent and `paint_order` band with a
+        // sticky child) sticky ones over the rows they're stuck over and anchored overlays, modals,
+        // and portals over both.
         let rank = |i: usize| {
             let nd = tree.node(i);
             let paint_order = if tree.has_paint_order { i32::from(nd.vis.paint_order) } else { 0 };
-            let place: u16 = if !tree.has_sticky {
+            let place: u16 = if sticky_bands.is_empty() {
                 0
             } else if (tree.has_above && nd.above.is_some())
                 || nd.handlers.get().is_some_and(|h| h.modal.is_some())
                 || (tree.has_portal && nd.portal_meta().is_some())
             {
-                257
+                let parent = tree.parent_of(i).map_or(0, |p| p + 1);
+                if sticky_bands
+                    .binary_search_by_key(&(parent, paint_order), |&s| sticky_key(s as usize))
+                    .is_ok()
+                {
+                    257
+                } else {
+                    0
+                }
             } else if sticky_of(i) {
                 let depth = nd.sticky.as_deref().map_or(0, crate::el::Sticky::depth);
                 256 - u16::from(depth)

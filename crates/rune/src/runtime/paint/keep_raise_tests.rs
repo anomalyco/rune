@@ -639,8 +639,9 @@ fn mounting_and_unmounting_sticky_keeps_unbounded_background_and_reorders_modal(
                     .child(el().key(format!("sr-c-{i}")).size(10.0, 10.0).fill(Color::WHITE))
             }))
         }));
-        // Modal sits before `plain-sib` in storage order: `update_layer_paint_order` raises its
-        // rank to 257 only while `has_sticky` is true, flipping their paint order across sticky flips.
+        // Modal sits before `plain-sib` in storage order inside a separate parent without a sticky
+        // sibling, so its paint order stays unchanged across `has_sticky` flips while `PaintKeep`
+        // matches a fresh paint.
         let modal_host = crate::memo("modal-host", 0u32, || {
             col()
                 .key("modal-host")

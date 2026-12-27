@@ -13,19 +13,29 @@ fn reference_order(
     let n = tree.live_len();
     let mut first = vec![u32::MAX; n + 1];
     let mut next = vec![u32::MAX; n];
+    let has_sticky_sibling = |parent: usize, paint_order: i32| {
+        tree.has_sticky
+            && (0..n).any(|j| {
+                sticky_of(j)
+                    && tree.node(j).parent().map_or(0, |p| p + 1) == parent
+                    && i32::from(tree.node(j).vis.paint_order) == paint_order
+            })
+    };
     let mut ranks: Vec<((i32, u8), usize)> = (0..n)
         .map(|i| {
             let nd = tree.node(i);
+            let parent = nd.parent().map_or(0, |p| p + 1);
+            let paint_order = i32::from(nd.vis.paint_order);
             let place = if !tree.has_sticky {
                 0
             } else if nd.above.is_some() || nd.handlers.modal.is_some() {
-                2
+                if has_sticky_sibling(parent, paint_order) { 2 } else { 0 }
             } else if sticky_of(i) {
                 1
             } else {
                 0
             };
-            ((i32::from(nd.vis.paint_order), place), i)
+            ((paint_order, place), i)
         })
         .collect();
     ranks.sort_unstable();
