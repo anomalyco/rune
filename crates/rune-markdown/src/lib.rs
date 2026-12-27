@@ -40,6 +40,7 @@ pub use event::ReferenceDefinitions;
 pub use event::Tag;
 pub use event::TagEnd;
 pub use options::Options;
+pub use util::normalize_label;
 
 use alloc::vec::IntoIter;
 use core::iter::FusedIterator;

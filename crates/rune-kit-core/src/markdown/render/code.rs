@@ -275,15 +275,20 @@ impl Renderer<'_> {
         if e.out_start != 0 || e.out_end as usize != code.len() || e.src_len() != e.out_len() {
             return None;
         }
-        let Dialect { autolink, autolink_code, hard_breaks, html_as_text, math_allow_suffix, alerts, details } = stream.dialect;
-        let flags = u8::from(autolink)
-            | (u8::from(autolink_code) << 1)
-            | (u8::from(hard_breaks) << 2)
-            | (u8::from(html_as_text) << 3)
-            | (u8::from(math_allow_suffix) << 4)
-            | (u8::from(stream.streaming) << 5)
-            | (u8::from(alerts) << 6)
-            | (u8::from(details) << 7);
+        let Dialect {
+            autolink, autolink_code, hard_breaks, html_as_text, html_breaks,
+            math_allow_suffix, alerts, details, footnotes,
+        } = stream.dialect;
+        let flags = u16::from(autolink)
+            | (u16::from(autolink_code) << 1)
+            | (u16::from(hard_breaks) << 2)
+            | (u16::from(html_as_text) << 3)
+            | (u16::from(math_allow_suffix) << 4)
+            | (u16::from(stream.streaming) << 5)
+            | (u16::from(alerts) << 6)
+            | (u16::from(details) << 7)
+            | (u16::from(html_breaks) << 8)
+            | (u16::from(footnotes) << 9);
         Some(crate::syntax::VerifiedSyntaxStream {
             source_id: stream.source_id,
             epoch: stream.epoch,

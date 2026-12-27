@@ -271,7 +271,7 @@ pub(crate) fn normalize_label_into(raw: &str, out: &mut String) -> bool {
 /// Normalizes a CommonMark §4.7 link label: trims ASCII whitespace, collapses internal
 /// whitespace runs to a single `' '`, checks the 999-character bound and non-emptiness,
 /// and applies Unicode case folding.
-pub(crate) fn normalize_label(raw: &str) -> Option<String> {
+pub fn normalize_label(raw: &str) -> Option<String> {
     let mut out = String::new();
     normalize_label_into(raw, &mut out).then_some(out)
 }

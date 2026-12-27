@@ -52,6 +52,21 @@ pub(super) fn push_plain_inline_text(b: &mut Builder, raw: &str, t: &str, range:
     inl.3.push_checked(range, start..inl.1.text.len(), raw.as_bytes(), inl.1.text.as_bytes());
 }
 
+/// Returns `true` for an HTML line-break tag (`<br>`, `<br/>`, `<br />`) in any ASCII case.
+#[inline]
+pub(super) fn is_html_break(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    if bytes.len() < 4 || bytes[0] != b'<' || bytes[bytes.len() - 1] != b'>' {
+        return false;
+    }
+    let inner = &bytes[1..bytes.len() - 1];
+    if inner.len() < 2 || !inner[..2].eq_ignore_ascii_case(b"br") {
+        return false;
+    }
+    let rest = inner[2..].trim_ascii_start();
+    rest.is_empty() || rest == b"/"
+}
+
 /// Appends `Event::InlineHtml` as inline text, turning internal line breaks into `' '` or `'\n'`
 /// according to `hard_breaks` (matching `Event::SoftBreak`).
 pub(super) fn push_inline_html(b: &mut Builder, raw: &str, t: &str, range: Range<usize>, hard_breaks: bool) {
