@@ -94,7 +94,13 @@ impl OverlayCore {
 
     #[doc(hidden)] pub fn show_fading(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop, fade: Duration) {
         if self.poll_terminal_gpu_loss(app) { return; }
-        if self.presence.shown() { return; }
+        if self.presence.shown() {
+            #[cfg(target_os = "macos")]
+            if self.panel.as_ref().is_some_and(|panel| panel.rejoin_if_stranded()) {
+                self.refresh_macos_occlusion_after_order_in(app);
+            }
+            return;
+        }
         self.last_pointer = None;
         self.refresh_preferences_for_show(app.rt_mut());
         if !self.presence.fading() { self.fit_for_show_in(app, Some(event_loop)); }
@@ -175,15 +181,18 @@ impl OverlayCore {
         self.backoff_step(crate::window::BackoffEvent::Revealed);
         // Shown onto sleeping displays or under another window, the panel stays occluded.
         #[cfg(target_os = "macos")]
-        {
-            self.occlusion_read = false;
-            // AppKit updates `occlusionState` some milliseconds after the order-in.
-            if self.panel.is_some() { self.prime.arm(); }
-            self.sync_occlusion(app);
-            if !self.presence.occluded() { self.ensure_pacing(); }
-        }
+        self.refresh_macos_occlusion_after_order_in(app);
         if !self.retained() || app.rt().has_pending_after_presented() { self.dirty = true; }
         self.idle &= !(app.rt().animating || app.compositor_animating());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn refresh_macos_occlusion_after_order_in(&mut self, app: &mut dyn OverlayApp) {
+        self.occlusion_read = false;
+        // AppKit updates `occlusionState` some milliseconds after the order-in.
+        if self.panel.is_some() { self.prime.arm(); }
+        self.sync_occlusion(app);
+        if !self.presence.occluded() { self.ensure_pacing(); }
     }
 
     /// Makes the overlay's native window and GPU surface: at startup for a prewarmed overlay

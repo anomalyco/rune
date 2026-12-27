@@ -197,6 +197,85 @@ fn rejoin_spaces_action_handles_all_spaces_and_move_to_active_space_panels() {
 }
 
 #[test]
+fn rejoin_spaces_steps_flushes_transaction_between_clear_and_restore() {
+    assert_eq!(rejoin_spaces_steps(RejoinAction::None), &[]);
+    assert_eq!(rejoin_spaces_steps(RejoinAction::OrderOut), &[RejoinStep::OrderOut]);
+    assert_eq!(
+        rejoin_spaces_steps(rejoin_spaces_action(OVERLAY_PANEL_COLLECTION_BEHAVIOR, false, false)),
+        &[RejoinStep::ClearBehavior, RejoinStep::FlushTransaction, RejoinStep::RestoreBehavior],
+    );
+    assert_eq!(
+        rejoin_spaces_steps(rejoin_spaces_action(OVERLAY_PANEL_COLLECTION_BEHAVIOR, true, false)),
+        &[
+            RejoinStep::OrderOut,
+            RejoinStep::ClearBehavior,
+            RejoinStep::FlushTransaction,
+            RejoinStep::RestoreBehavior,
+        ],
+    );
+    assert_eq!(
+        rejoin_spaces_steps(rejoin_spaces_action(OVERLAY_PANEL_COLLECTION_BEHAVIOR, true, true)),
+        &[],
+    );
+    assert_eq!(
+        rejoin_spaces_steps(rejoin_spaces_action(LAUNCHER_PANEL_COLLECTION_BEHAVIOR, true, false)),
+        &[RejoinStep::OrderOut],
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn macos_overlay_rejoin_wiring_flushes_and_recovers_shown_overlay() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let presentation = std::fs::read_to_string(
+        manifest.join("../rune-host/src/platform/macos/presentation.rs"),
+    )
+    .expect("read presentation.rs");
+    let rejoin_body = presentation
+        .split("fn rejoin_spaces(panel: &NSPanel) -> bool {")
+        .nth(1)
+        .and_then(|s| s.split("fn fade(").next())
+        .expect("rejoin_spaces body");
+    assert!(
+        rejoin_body.contains("rejoin_spaces_steps(action)"),
+        "rejoin_spaces must drive AppKit calls from rejoin_spaces_steps",
+    );
+    assert!(
+        rejoin_body.contains("RejoinStep::FlushTransaction => super::flush_present_transaction()"),
+        "rejoin_spaces must flush the Core Animation transaction between clearing and restoring collectionBehavior",
+    );
+    let stranded_body = presentation
+        .split("pub fn rejoin_if_stranded(&self) -> bool {")
+        .nth(1)
+        .and_then(|s| s.split("pub fn prewarm(").next())
+        .expect("Panel::rejoin_if_stranded body");
+    assert!(
+        stranded_body.contains("!self.presence.get().visible() || !rejoin_spaces(&self.panel)")
+            && stranded_body.contains("self.panel.order_front_regardless();"),
+        "rejoin_if_stranded must rejoin a shown stranded panel and order it back in",
+    );
+
+    let lifetime = std::fs::read_to_string(manifest.join("../rune-host/src/overlay/lifetime.rs"))
+        .expect("read lifetime.rs");
+    let shown_guard = lifetime
+        .split("if self.presence.shown() {")
+        .nth(1)
+        .and_then(|s| s.split("self.last_pointer = None;").next())
+        .expect("show_fading already-shown guard");
+    let rejoin_pos = shown_guard
+        .find("panel.rejoin_if_stranded()")
+        .expect("rejoin_if_stranded call in show_fading");
+    let refresh_pos = shown_guard
+        .find("self.refresh_macos_occlusion_after_order_in(app);")
+        .expect("occlusion refresh after rejoin_if_stranded");
+    let return_pos = shown_guard.find("return;").expect("early return in show_fading");
+    assert!(
+        rejoin_pos < refresh_pos && refresh_pos < return_pos,
+        "show_fading must rejoin a stranded shown macOS overlay and refresh occlusion before returning",
+    );
+}
+
+#[test]
 fn app_and_window_spec_app_id_default_override_and_clear() {
     let spec = || crate::AppSpec::new("Chooser", (640.0, 480.0), || (), |_, _| crate::el());
     assert_eq!(crate::App::new(spec()).app_id, None);
