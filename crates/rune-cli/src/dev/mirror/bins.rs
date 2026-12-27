@@ -13,7 +13,11 @@ use crate::args::error_fmt;
 use crate::glob;
 use crate::watch::Snapshot;
 
-use super::{atomic_write, is_missing_or_dir, join_posix};
+use super::fs_safe::{
+    is_symlink_open_error, is_symlink_or_reparse, open_read_no_follow,
+    resolve_mirror_existing_file_no_symlink,
+};
+use super::{atomic_write, is_missing_or_dir};
 
 /// Finds the mirrored crate key owning `package`, falling back to `default_crate_key`.
 pub fn resolve_package_crate_key(
@@ -187,7 +191,9 @@ pub(crate) fn touch_bin_entries_map<V: AsRef<[u8]>>(
     let keys = resolve_bin_entry_keys_map(&target_crate, snapshot, bin);
     let mut touched = Vec::with_capacity(keys.len());
     for key in keys {
-        let dest = join_posix(mirror_dir, &key);
+        let Some(dest) = resolve_mirror_existing_file_no_symlink(mirror_dir, &key)? else {
+            continue;
+        };
         if touch_mirror_file(&dest)? {
             touched.push(dest);
         }
@@ -196,8 +202,14 @@ pub(crate) fn touch_bin_entries_map<V: AsRef<[u8]>>(
 }
 
 fn touch_mirror_file(path: &Path) -> Result<bool, CliError> {
-    let mut file = match fs::File::open(path) {
+    let mut file = match open_read_no_follow(path) {
         Ok(file) => file,
+        Err(err) if is_symlink_open_error(&err) => {
+            return Err(error_fmt(format_args!(
+                "refusing to touch symlink {}",
+                path.display()
+            )));
+        }
         Err(err) if is_missing_or_dir(&err, path) => return Ok(false),
         Err(err) => {
             return Err(error_fmt(format_args!(
@@ -207,6 +219,12 @@ fn touch_mirror_file(path: &Path) -> Result<bool, CliError> {
         }
     };
     let meta = file.metadata().ok();
+    if meta.as_ref().is_some_and(is_symlink_or_reparse) {
+        return Err(error_fmt(format_args!(
+            "refusing to touch symlink {}",
+            path.display()
+        )));
+    }
     if meta.as_ref().is_some_and(|m| !m.is_file()) {
         return Ok(false);
     }
@@ -221,21 +239,41 @@ fn touch_mirror_file(path: &Path) -> Result<bool, CliError> {
     // Close the read handle before replacing the file via rename on Windows.
     drop(file);
     atomic_write(path, &bytes)?;
-    let new_mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    let new_mtime = fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| !is_symlink_or_reparse(m))
+        .and_then(|m| m.modified().ok());
     if let (Some(old), Some(new)) = (old_mtime, new_mtime)
         && new <= old
     {
         for bump in [Duration::from_millis(10), Duration::from_secs(1)] {
-            if let Some(target) = old.checked_add(bump)
-                && let Ok(file) = fs::OpenOptions::new().write(true).open(path)
-                && file.set_modified(target).is_ok()
-                && file
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .is_some_and(|m| m > old)
-            {
-                break;
+            if let Some(target) = old.checked_add(bump) {
+                let mut opts = fs::OpenOptions::new();
+                opts.write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.custom_flags(libc::O_NOFOLLOW);
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    opts.custom_flags(super::fs_safe::FILE_FLAG_OPEN_REPARSE_POINT);
+                }
+                if let Ok(file) = opts.open(path)
+                    && file
+                        .metadata()
+                        .ok()
+                        .is_some_and(|m| !is_symlink_or_reparse(&m) && m.file_type().is_file())
+                    && file.set_modified(target).is_ok()
+                    && file
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .is_some_and(|m| m > old)
+                {
+                    break;
+                }
             }
         }
     }
