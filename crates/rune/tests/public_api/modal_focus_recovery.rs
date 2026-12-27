@@ -317,3 +317,82 @@ fn a_modal_focused_on_purpose_by_the_app_keeps_focus() {
     rt.frame(0.0);
     assert_eq!(focused(&rt).as_deref(), Some("sheet"));
 }
+
+#[test]
+fn nested_modal_return_preserves_outer_fallback_focus_but_not_explicit_focus() {
+    struct State {
+        saving: bool,
+        inner: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().key("root").size(300.0, 300.0).child(
+            sheet()
+                .focusable(true)
+                .modal(true, |_: &mut State| ())
+                .child(button("save").disabled(s.saving)),
+        );
+        if s.inner {
+            root = root.child(
+                col()
+                    .key("inner")
+                    .role("dialog")
+                    .label("Inner")
+                    .absolute(110.0, 110.0)
+                    .size(120.0, 80.0)
+                    .modal(true, |s: &mut State| s.inner = false)
+                    .child(button("ok")),
+            );
+        }
+        root
+    }
+
+    // 1. Automatic fallback on the focusable outer container survives opening and closing a nested
+    //    modal, so enabling the outer dialog's only button hands focus off to it.
+    let mut rt = Runtime::new(
+        State { saving: true, inner: false },
+        view,
+        (300.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some("sheet"));
+
+    rt.update(|s, _| s.inner = true);
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some("ok"));
+
+    rt.update(|s, _| s.inner = false);
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some("sheet"));
+
+    rt.update(|s, _| s.saving = false);
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some("save"));
+
+    // 2. Explicit app focus on the outer container stays on the container after the nested modal
+    //    closes and the button is enabled.
+    let mut rt = Runtime::new(
+        State { saving: true, inner: false },
+        view,
+        (300.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some("sheet"));
+
+    rt.update(|_, tx| tx.focus("sheet", true));
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some("sheet"));
+
+    rt.update(|s, _| s.inner = true);
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some("ok"));
+
+    rt.update(|s, _| s.inner = false);
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some("sheet"));
+
+    rt.update(|s, _| s.saving = false);
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some("sheet"));
+}

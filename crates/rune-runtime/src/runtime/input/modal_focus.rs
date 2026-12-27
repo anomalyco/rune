@@ -23,10 +23,13 @@ const MENU_ROLES: [&str; 2] = ["menu", "listbox"];
     /// take focus (without `Cx::web_focus`). Once a control inside can take focus, focus moves to
     /// it; cleared by any focus transition or explicit focus request.
     self_fallback: bool,
+    /// True when `restore` points to an enclosing modal container holding focus only as an
+    /// automatic `self_fallback` when this layer opened, so automatic `Return` reinstates it.
+    restore_self_fallback: bool,
 }
 
 // 8 B `NodePath` + 16 B `Option<NodePath>` (`NodePath` wraps `Option<NonNull>`, leaving no niche)
-// + 1 B `Opened` + 1 B `bool` + 6 B trailing padding = 32 B.
+// + 1 B `Opened` + 2 B `bool` + 5 B trailing padding = 32 B.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<ModalLayer>() == 32);
 
@@ -76,7 +79,7 @@ const _: () = assert!(std::mem::size_of::<ModalLayer>() == 32);
     FocusLost { path: types::NodePath },
     /// Focus returns where it was before the closed modal opened; `ring` false keeps it from
     /// showing whatever the keys did.
-    Return { restore: Option<types::NodePath>, ring: bool },
+    Return { restore: Option<types::NodePath>, ring: bool, restore_self_fallback: bool },
 }
 
 impl ModalFocus {
@@ -162,18 +165,46 @@ impl ModalFocus {
         match (self, event) {
             (state, ModalEvent::Opened { path, .. }) if state.holds(&path) => (state, None),
             (Self::Closed, ModalEvent::Opened { path, restore, opened }) => {
-                let layer = ModalLayer { path, restore, opened, self_fallback: false };
+                let layer = ModalLayer {
+                    path,
+                    restore,
+                    opened,
+                    self_fallback: false,
+                    restore_self_fallback: false,
+                };
                 (Self::Open(vec![layer]), Some(ModalEffect::CancelGestures))
             }
             (Self::Open(mut layers), ModalEvent::Opened { path, restore, opened }) => {
-                layers.push(ModalLayer { path, restore, opened, self_fallback: false });
+                let restore_self_fallback = restore.as_deref().is_some_and(|r| {
+                    layers.iter().any(|l| l.path.as_str() == r && l.self_fallback)
+                });
+                layers.push(ModalLayer {
+                    path,
+                    restore,
+                    opened,
+                    self_fallback: false,
+                    restore_self_fallback,
+                });
                 (Self::Open(layers), Some(ModalEffect::CancelGestures))
             }
             (Self::Open(mut layers), ModalEvent::Replaced { removed, path, restore, opened }) => {
                 let keep = layers.len().saturating_sub(removed);
+                let carried_fallback = layers.get(keep).is_some_and(|outer| {
+                    outer.restore_self_fallback && outer.restore == restore
+                });
                 layers.truncate(keep);
+                let restore_self_fallback = carried_fallback
+                    || restore.as_deref().is_some_and(|r| {
+                        layers.iter().any(|l| l.path.as_str() == r && l.self_fallback)
+                    });
                 if !layers.iter().any(|l| l.path == path) {
-                    layers.push(ModalLayer { path, restore, opened, self_fallback: false });
+                    layers.push(ModalLayer {
+                        path,
+                        restore,
+                        opened,
+                        self_fallback: false,
+                        restore_self_fallback,
+                    });
                 }
                 (Self::Open(layers), Some(ModalEffect::CancelGestures))
             }
@@ -184,6 +215,7 @@ impl ModalFocus {
                     .map(|l| ModalEffect::Return {
                         restore: l.restore,
                         ring: l.opened == Opened::Dialog,
+                        restore_self_fallback: l.restore_self_fallback,
                     });
                 (state, effect)
             }
@@ -194,6 +226,7 @@ impl ModalFocus {
                     .map(|l| ModalEffect::Return {
                         restore: l.restore,
                         ring: l.opened == Opened::Dialog,
+                        restore_self_fallback: l.restore_self_fallback,
                     });
                 (state, effect)
             }
@@ -536,12 +569,18 @@ impl RuntimeCore {
                         cb_dirty |= cb || std::mem::take(&mut self.kbd.focus_lost_dirty);
                     }
                 }
-                ModalEffect::Return { restore, ring } => {
+                ModalEffect::Return { restore, ring, restore_self_fallback } => {
                     let restore = restore
                         .filter(|p| self.node_index(p).is_some_and(|i| self.can_focus(i)))
                         .map(String::from);
+                    let fallback_path = restore_self_fallback.then(|| restore.clone()).flatten();
                     self.kbd.focus_lost_dirty = false;
                     let cb = self.set_focus_notifying(app, restore, ring && self.kbd.focus.keyboard()).1;
+                    if let Some(path) = fallback_path
+                        && self.kbd.focus.is(&path)
+                    {
+                        self.kbd.set_modal_self_fallback(&path, true);
+                    }
                     if self.kbd.focus.path().is_none() {
                         // Returning focus to nowhere settles the blur and drops handoff, matching
                         // `Tx::blur`, so an exiting field from the closed modal cannot trigger
@@ -687,7 +726,7 @@ mod tests {
         });
         assert!(matches!(
             &eff,
-            Some(ModalEffect::Return { restore: Some(r), ring: true })
+            Some(ModalEffect::Return { restore: Some(r), ring: true, restore_self_fallback: false })
                 if r.as_str().as_ptr() == trigger_ptr
         ));
 
@@ -721,7 +760,7 @@ mod tests {
         assert_eq!(state, ModalFocus::Closed);
         assert!(matches!(
             &eff,
-            Some(ModalEffect::Return { restore: Some(r), ring: false })
+            Some(ModalEffect::Return { restore: Some(r), ring: false, restore_self_fallback: false })
                 if r.as_str().as_ptr() == menu_btn_ptr
         ));
 
