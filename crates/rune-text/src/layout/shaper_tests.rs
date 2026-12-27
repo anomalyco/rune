@@ -72,6 +72,38 @@ fn feature_cache_stops_at_first_malformed_css_error_and_caps_oversized_entries()
 }
 
 #[test]
+fn mono_ligature_defaults_yield_to_explicit_features_and_last_duplicate_wins() {
+    let mut cache = super::span::FeatureCache::default();
+    let dup = cache.resolve("'liga' 0, 'liga' 1", &[(*b"liga", 0)]);
+    assert_eq!(dup.features().last().copied(), Some(Feature::new(*b"liga", 0)));
+
+    let explicit = [Feature::new(*b"liga", 1), Feature::new(*b"calt", 1)];
+    let with_off = super::span::with_ligatures_off(&explicit);
+    assert_eq!(
+        with_off,
+        vec![
+            Feature::new(*b"liga", 1),
+            Feature::new(*b"calt", 1),
+            Feature::new(*b"clig", 0),
+            Feature::new(*b"dlig", 0),
+        ],
+    );
+
+    let merged = crate::fonts::family_features::merge_family_features(
+        &[(*b"liga", 1), (*b"clig", 1), (*b"ss01", 1)],
+        &[Feature::new(*b"liga", 1)],
+        None,
+        Some(&super::span::LIGATURES_OFF),
+        &[],
+    );
+    assert_eq!(merged.iter().find(|f| f.tag == *b"liga").map(|f| f.value), Some(1));
+    assert_eq!(merged.iter().find(|f| f.tag == *b"clig").map(|f| f.value), Some(0));
+    assert_eq!(merged.iter().find(|f| f.tag == *b"calt").map(|f| f.value), Some(0));
+    assert_eq!(merged.iter().find(|f| f.tag == *b"dlig").map(|f| f.value), Some(0));
+    assert_eq!(merged.iter().find(|f| f.tag == *b"ss01").map(|f| f.value), Some(1));
+}
+
+#[test]
 fn shape_scratch_reuses_buffers_and_drops_to_zero_on_trim_and_rest() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
