@@ -5,7 +5,7 @@
 #![allow(unsafe_code)]
 
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::win_com::d3d12::*;
 use crate::win_com::{D3D_PRIMITIVE_TOPOLOGY, DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
@@ -13,7 +13,7 @@ use crate::win_com::{D3D_PRIMITIVE_TOPOLOGY, DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, D
 use super::cache::{Dx12PipelineCache, format_pso_name, hash_compute_pso, hash_graphics_pso};
 use super::Dx12PipelineLayout;
 use crate::dx12::command::pass_state::MAX_VERTEX_BUFFERS;
-use crate::dx12::shader::{Dx12ShaderModule, Dx12ShaderRef, ShaderStageKind};
+use crate::dx12::shader::{Dx12ShaderModule, Dx12ShaderRef, ShaderStageKind, is_dxil_container};
 use crate::dx12::{
     Dx12Error, borrow_interface_temporarily, map_blend_factor, map_blend_op, map_compare_function,
     map_stencil_op, map_texture_format, map_topology, map_vertex_format, set_debug_name,
@@ -23,11 +23,39 @@ use crate::types;
 const MAX_COLOR_TARGETS: usize = 8;
 
 /// Process-wide serialization lock around raw `ID3D12Device::CreateGraphicsPipelineState` and
-/// `CreateComputePipelineState` FFI calls.
+/// `CreateComputePipelineState` FFI calls that may enter `dxilconv.dll` or run on legacy/software
+/// drivers.
 ///
 /// Prevents the `dxilconv.dll+0xB28E5` LLVM `ManagedStatic<PassRegistry>` `DenseMap` concurrent
-/// initialization crash when multiple threads compile DXBC pipelines simultaneously.
+/// initialization crash when multiple threads compile DXBC pipelines simultaneously. Verified
+/// DXIL-only pipelines on supported hardware adapters bypass `dxilconv.dll` and skip this lock.
 pub static DX12_PSO_LOCK: Mutex<()> = Mutex::new(());
+
+/// Returns `true` when creating a PSO from `stage_bytecodes` must hold [`DX12_PSO_LOCK`].
+///
+/// Verified DXIL-only pipelines on adapters with `allow_parallel_dxil_pso` bypass `dxilconv.dll`
+/// and may call `Create*PipelineState` concurrently across threads. DXBC, mixed, empty, or
+/// malformed containers, as well as software adapters and pre-31 Intel drivers, stay serialized.
+#[inline]
+#[must_use]
+pub(crate) fn should_lock_pso_creation(
+    allow_parallel_dxil_pso: bool,
+    stage_bytecodes: &[&[u8]],
+) -> bool {
+    !allow_parallel_dxil_pso
+        || stage_bytecodes.is_empty()
+        || !stage_bytecodes.iter().all(|bytes| is_dxil_container(bytes))
+}
+
+/// Acquires [`DX12_PSO_LOCK`] when [`should_lock_pso_creation`] requires serialization.
+#[inline]
+fn lock_pso_creation_if_needed(
+    allow_parallel_dxil_pso: bool,
+    stage_bytecodes: &[&[u8]],
+) -> Option<MutexGuard<'static, ()>> {
+    should_lock_pso_creation(allow_parallel_dxil_pso, stage_bytecodes)
+        .then(|| DX12_PSO_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+}
 
 /// Vertex stage descriptor for [`Dx12RenderPipelineDescriptor`].
 pub struct Dx12VertexState<'a> {
@@ -98,7 +126,7 @@ impl Dx12RenderPipeline {
         device: &ID3D12Device,
         desc: &Dx12RenderPipelineDescriptor<'_>,
     ) -> Result<Self, Dx12Error> {
-        Self::new_with_cache(device, desc, None, &crate::Dx12Compiler::Auto, false)
+        Self::new_with_cache(device, desc, None, &crate::Dx12Compiler::Auto, false, false)
     }
 
     pub(crate) fn new_with_cache(
@@ -107,6 +135,7 @@ impl Dx12RenderPipeline {
         cache: Option<&Dx12PipelineCache>,
         shader_compiler: &crate::Dx12Compiler,
         is_software: bool,
+        allow_parallel_dxil_pso: bool,
     ) -> Result<Self, Dx12Error> {
         let ref_desc = Dx12RenderPipelineRef {
             label: desc.label,
@@ -127,7 +156,14 @@ impl Dx12RenderPipeline {
                 constants: f.constants,
             }),
         };
-        Self::new_with_cache_ref(device, &ref_desc, cache, shader_compiler, is_software)
+        Self::new_with_cache_ref(
+            device,
+            &ref_desc,
+            cache,
+            shader_compiler,
+            is_software,
+            allow_parallel_dxil_pso,
+        )
     }
 
     pub(crate) fn new_with_cache_ref(
@@ -136,6 +172,7 @@ impl Dx12RenderPipeline {
         cache: Option<&Dx12PipelineCache>,
         shader_compiler: &crate::Dx12Compiler,
         is_software: bool,
+        allow_parallel_dxil_pso: bool,
     ) -> Result<Self, Dx12Error> {
         let vs_pre = desc.vertex.module.try_resolve_precompiled(
             desc.vertex.entry_point,
@@ -407,9 +444,16 @@ impl Dx12RenderPipeline {
             format_pso_name(&digest)
         });
 
-        // Serialize raw PSO creation process-wide to prevent `dxilconv.dll+0xB28E5` crash!
+        // Serialize non-DXIL (and software / pre-31 Intel) PSO creation process-wide to prevent
+        // the `dxilconv.dll+0xB28E5` crash. Verified DXIL-only pipelines run in parallel;
+        // `Dx12PipelineCache` serializes its own `ID3D12PipelineLibrary` load/store calls.
         let raw: ID3D12PipelineState = {
-            let _pso_guard = DX12_PSO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _pso_guard = match fs_bytes.as_deref() {
+                Some(fs) => {
+                    lock_pso_creation_if_needed(allow_parallel_dxil_pso, &[&*vs_bytes, fs])
+                }
+                None => lock_pso_creation_if_needed(allow_parallel_dxil_pso, &[&*vs_bytes]),
+            };
             let cached = match (cache, cache_name.as_ref()) {
                 (Some(c), Some(name)) => {
                     // SAFETY: `name` is NUL-terminated and all pointers inside `pso_desc` remain
@@ -473,7 +517,7 @@ impl Dx12ComputePipeline {
         device: &ID3D12Device,
         desc: &Dx12ComputePipelineDescriptor<'_>,
     ) -> Result<Self, Dx12Error> {
-        Self::new_with_cache(device, desc, None, &crate::Dx12Compiler::Auto, false)
+        Self::new_with_cache(device, desc, None, &crate::Dx12Compiler::Auto, false, false)
     }
 
     pub(crate) fn new_with_cache(
@@ -482,6 +526,7 @@ impl Dx12ComputePipeline {
         cache: Option<&Dx12PipelineCache>,
         shader_compiler: &crate::Dx12Compiler,
         is_software: bool,
+        allow_parallel_dxil_pso: bool,
     ) -> Result<Self, Dx12Error> {
         let ref_desc = Dx12ComputePipelineRef {
             label: desc.label,
@@ -490,7 +535,14 @@ impl Dx12ComputePipeline {
             entry_point: desc.entry_point,
             constants: desc.constants,
         };
-        Self::new_with_cache_ref(device, &ref_desc, cache, shader_compiler, is_software)
+        Self::new_with_cache_ref(
+            device,
+            &ref_desc,
+            cache,
+            shader_compiler,
+            is_software,
+            allow_parallel_dxil_pso,
+        )
     }
 
     pub(crate) fn new_with_cache_ref(
@@ -499,6 +551,7 @@ impl Dx12ComputePipeline {
         cache: Option<&Dx12PipelineCache>,
         shader_compiler: &crate::Dx12Compiler,
         is_software: bool,
+        allow_parallel_dxil_pso: bool,
     ) -> Result<Self, Dx12Error> {
         let cs_bytes = desc
             .module
@@ -526,7 +579,8 @@ impl Dx12ComputePipeline {
             format_pso_name(&digest)
         });
         let raw: ID3D12PipelineState = {
-            let _pso_guard = DX12_PSO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _pso_guard =
+                lock_pso_creation_if_needed(allow_parallel_dxil_pso, &[&*cs_bytes]);
             let cached = match (cache, cache_name.as_ref()) {
                 (Some(c), Some(name)) => {
                     // SAFETY: `name` is NUL-terminated and all pointers inside `pso_desc` remain
@@ -555,3 +609,7 @@ impl Dx12ComputePipeline {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "pso_tests.rs"]
+mod tests;
