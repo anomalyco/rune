@@ -4305,21 +4305,60 @@ export function showMenu(h, json, x, y, minWidth, dark) {
                 tick.style.cssText = 'position:absolute;left:9px';
                 row.append(tick);
             }
-            if ((entry.keyEquivalent && !isTouch) || sub) {
+            const isMac = typeof navigator !== 'undefined' && typeof navigator.platform === 'string' && navigator.platform.startsWith('Mac');
+            const rawKeyEq = !sub && typeof entry.keyEquivalent === 'string' && entry.keyEquivalent.length > 0 ? entry.keyEquivalent : null;
+            const rawHint = !sub && typeof entry.shortcutHint === 'string' && entry.shortcutHint.length > 0 ? entry.shortcutHint : null;
+            if (rawKeyEq) {
+                const ariaMap = {
+                    ctrl: 'Control', alt: 'Alt', shift: 'Shift', super: 'Meta',
+                    mod: isMac ? 'Meta' : 'Control',
+                    escape: 'Escape', enter: 'Enter', tab: 'Tab', backspace: 'Backspace',
+                    delete: 'Delete', insert: 'Insert', home: 'Home', end: 'End',
+                    pageup: 'PageUp', pagedown: 'PageDown', space: 'Space',
+                    left: 'ArrowLeft', right: 'ArrowRight', up: 'ArrowUp', down: 'ArrowDown',
+                    printscreen: 'PrintScreen',
+                };
+                const ariaTokens = rawKeyEq.split('+').filter(Boolean).map(tok => {
+                    const low = tok.toLowerCase();
+                    if (ariaMap[low]) return ariaMap[low];
+                    if (low.length === 1 || /^f\d+$/.test(low)) return low.toUpperCase();
+                    return tok;
+                });
+                if (ariaTokens.length > 0) row.setAttribute('aria-keyshortcuts', ariaTokens.join('+'));
+            }
+            let displayShortcut = rawHint;
+            if (!displayShortcut && rawKeyEq) {
+                const keyMap = isMac
+                    ? { ctrl: '⌃', alt: '⌥', shift: '⇧', super: '⌘', mod: '⌘', escape: '⎋', enter: '↩', tab: '⇥', backspace: '⌫', delete: '⌦', space: 'Space', left: '←', right: '→', up: '↑', down: '↓', pageup: '⇞', pagedown: '⇟', home: '↖', end: '↘' }
+                    : { ctrl: 'Ctrl', alt: 'Alt', shift: 'Shift', super: 'Super', mod: 'Ctrl', escape: 'Esc', enter: 'Enter', tab: 'Tab', backspace: 'Backspace', delete: 'Del', insert: 'Ins', space: 'Space', left: 'Left', right: 'Right', up: 'Up', down: 'Down', pageup: 'PageUp', pagedown: 'PageDown', home: 'Home', end: 'End', printscreen: 'PrtSc' };
+                const parts = rawKeyEq.split('+').filter(Boolean).map(tok => {
+                    const low = tok.toLowerCase();
+                    if (keyMap[low]) return keyMap[low];
+                    if (low.length === 1 || /^f\d+$/.test(low)) return low.toUpperCase();
+                    return tok.charAt(0).toUpperCase() + tok.slice(1);
+                });
+                displayShortcut = parts.join(isMac ? '' : '+');
+            }
+            if ((displayShortcut && !isTouch) || sub) {
                 const hint = document.createElement('span');
                 hint.setAttribute('aria-hidden', 'true');
-                hint.textContent = sub ? '›' : entry.keyEquivalent.replace(/^mod\+/i, navigator.platform.startsWith('Mac') ? '⌘' : 'Ctrl+');
+                hint.textContent = sub ? '›' : displayShortcut;
                 hint.style.color = colors.muted;
                 row.append(hint);
             }
+            const descParts = [];
+            if (rawHint) descParts.push(rawHint);
             if (!sub && typeof entry.badge === 'string' && entry.badge.length > 0) {
                 const badge = document.createElement('span');
                 badge.setAttribute('data-rune-menu-badge', '');
                 badge.setAttribute('aria-hidden', 'true');
                 badge.textContent = entry.badge;
                 badge.style.cssText = `font-size:11px;line-height:14px;padding:1px 5px;border-radius:3px;color:${badgeFg};background:${colors.hover};border:1px solid ${colors.line}`;
-                row.setAttribute('aria-description', entry.badge);
+                descParts.push(entry.badge);
                 row.append(badge);
+            }
+            if (descParts.length > 0) {
+                row.setAttribute('aria-description', descParts.join(', '));
             }
             const item = { row, enabled, sub, id: entry.id };
             rows.push(item);

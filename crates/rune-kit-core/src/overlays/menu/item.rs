@@ -22,6 +22,7 @@ pub struct MenuItem {
     icon: Option<&'static Icon>,
     lead: Option<El>,
     shortcut: Option<String>,
+    display_shortcut: Option<String>,
     shortcut_keybind: Option<Keybind>,
     auto_keycaps: Option<Vec<String>>,
     badge: Option<String>,
@@ -66,6 +67,7 @@ impl MenuItem {
             icon: None,
             lead: None,
             shortcut: None,
+            display_shortcut: None,
             shortcut_keybind: None,
             auto_keycaps: None,
             badge: None,
@@ -145,6 +147,10 @@ impl MenuItem {
     /// joined keycap text via `aria-keyshortcuts` unless [`Self::shortcut`] is also set).
     pub fn shortcut_keybind(mut self, keybind: Keybind) -> Self {
         self.shortcut_keybind = Some(keybind);
+        self
+    }
+    pub(crate) fn with_shortcut_hint(mut self, hint: &str) -> Self {
+        self.display_shortcut = (!hint.is_empty()).then(|| hint.to_owned());
         self
     }
     pub(super) fn with_auto_keycaps(mut self, keycaps: Vec<String>) -> Self {

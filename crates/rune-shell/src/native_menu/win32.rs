@@ -138,6 +138,23 @@ const COMMAND_SPAN: usize = (COMMAND_MAX - COMMAND_BASE) as usize + 1;
     title
 }
 
+/// Formats a menu item's title with an optional mnemonic `access_key` and right-aligned shortcut
+/// column after a tab, preferring a non-empty display-only `shortcut_hint` over `equivalent`.
+#[doc(hidden)] pub fn format_item_label_with_hint(
+    title: &str,
+    access_key: Option<char>,
+    equivalent: Option<&Shortcut>,
+    shortcut_hint: Option<&str>,
+) -> String {
+    if let Some(hint) = shortcut_hint.filter(|h| !h.is_empty()) {
+        let mut out = format_title_with_access_key(title, access_key);
+        out.push('\t');
+        out.push_str(&escape_title(hint));
+        return out;
+    }
+    format_item_label_with_access_key(title, access_key, equivalent)
+}
+
 /// Formats a menu item's title with its right-aligned shortcut hint after a tab, as Windows menus
 /// draw it. Shared with `popup_menu::win32`.
 #[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
@@ -314,7 +331,7 @@ fn plan_entries_depth(
                 }
                 out.push(EntryPlan::Action {
                     command_id,
-                    label: format_item_label_with_access_key(&d.meta.title, d.meta.access_key, d.meta.equivalent.as_ref()),
+                    label: format_item_label_with_hint(&d.meta.title, d.meta.access_key, d.meta.equivalent.as_ref(), d.meta.shortcut_hint.as_deref()),
                     flags: action_flags(effective_enabled, d.meta.checked),
                 });
             }

@@ -579,3 +579,32 @@ fn command_table_rotates_and_wraps_without_colliding_with_previous_bar() {
     assert!(!wrapped.has_enabled("disabled"));
     assert_eq!(wrapped.next_start(), 2);
 }
+
+#[test]
+fn shortcut_hint_overrides_display_without_registering_accelerator() {
+    use super::format_item_label_with_hint;
+
+    let ctrl_s = win_shortcut("mod+s");
+    assert_eq!(
+        format_item_label_with_hint("Palette", Some('p'), None, Some("Ctrl+Shift+P / F1")),
+        "&Palette\tCtrl+Shift+P / F1",
+    );
+    assert_eq!(
+        format_item_label_with_hint("Save", None, Some(&ctrl_s), Some("Ctrl+S & F2\tAlt")),
+        "Save\tCtrl+S && F2 Alt",
+    );
+    assert_eq!(
+        format_item_label_with_hint("Save", None, Some(&ctrl_s), Some("")),
+        format!("Save\t{}", ctrl_s.menu_keycaps().join("+")),
+    );
+
+    let item: MenuItem<()> = MenuItem::new("Palette", |_, _| {})
+        .menu("View")
+        .shortcut_hint("Ctrl+Shift+P / F1");
+    assert_eq!(item.shortcut_hint_text(), Some("Ctrl+Shift+P / F1"));
+    assert_eq!(item.key_equivalent_shortcut(), None);
+    assert_eq!(item.clone().shortcut_hint("").shortcut_hint_text(), None);
+
+    let plan = plan_menu_bar(&split_items(vec![item]), None, str::to_owned);
+    assert!(plan.accelerators.is_empty(), "display-only shortcut_hint must not register accelerators");
+}

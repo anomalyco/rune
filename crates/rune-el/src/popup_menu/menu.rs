@@ -15,6 +15,7 @@ pub struct PopupItem {
     pub checked: bool,
     #[doc(hidden)] pub destructive: bool,
     pub key_equivalent: Option<Shortcut>,
+    #[doc(hidden)] pub shortcut_hint: Option<String>,
     #[doc(hidden)] pub symbol: Option<String>,
     pub access_key: Option<char>,
     #[doc(hidden)] pub badge: Option<String>,
@@ -22,7 +23,7 @@ pub struct PopupItem {
 
 impl PopupItem {
     pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
-        Self { id: id.into(), title: title.into(), enabled: true, checked: false, destructive: false, key_equivalent: None, symbol: None, access_key: None, badge: None }
+        Self { id: id.into(), title: title.into(), enabled: true, checked: false, destructive: false, key_equivalent: None, shortcut_hint: None, symbol: None, access_key: None, badge: None }
     }
     pub fn enabled(mut self, enabled: bool) -> Self { self.enabled = enabled; self }
     /// A checkmark beside the title, as a picker shows its current value.
@@ -32,6 +33,22 @@ impl PopupItem {
     pub fn destructive(mut self, destructive: bool) -> Self { self.destructive = destructive; self }
     /// The shortcut shown beside the title. It is a hint: the menu doesn't register it.
     pub fn key_equivalent(mut self, shortcut: Shortcut) -> Self { self.key_equivalent = Some(shortcut); self }
+    /// A display-only shortcut hint string shown beside the title (for example
+    /// `"Ctrl+Shift+P / F1"` or a non-US layout key) without registering or intercepting any key.
+    ///
+    /// Independent of [`Self::key_equivalent`] regardless of setter order: when both are set, a
+    /// non-empty hint overrides the displayed text on platforms that support passive shortcut
+    /// columns while keeping `key_equivalent` intact. Passing `""` clears the hint and restores
+    /// the `key_equivalent` display.
+    ///
+    /// Rendered on Windows (after `\t`), Web (also exposed via `aria-description`, never
+    /// `aria-keyshortcuts`), and `rune-kit` (`Menu::from_popup_menu`). Omitted on native macOS
+    /// `NSMenuItem` and iOS menus, which have no native passive free-form shortcut column.
+    pub fn shortcut_hint(mut self, hint: impl Into<String>) -> Self {
+        let hint = hint.into();
+        self.shortcut_hint = (!hint.is_empty()).then_some(hint);
+        self
+    }
     /// An SF Symbol shown before the title on macOS 11 and later, e.g. `"moon"`. Windows shows
     /// no symbol.
     pub fn symbol(mut self, name: impl Into<String>) -> Self { self.symbol = Some(name.into()); self }
@@ -75,6 +92,9 @@ impl PopupItem {
     /// assert_eq!(PopupItem::new("plain", "Plain").key_equivalent_shortcut(), None);
     /// ```
     pub fn key_equivalent_shortcut(&self) -> Option<&Shortcut> { self.key_equivalent.as_ref() }
+
+    /// The display-only shortcut hint set with [`PopupItem::shortcut_hint`], if any.
+    pub fn shortcut_hint_text(&self) -> Option<&str> { self.shortcut_hint.as_deref().filter(|h| !h.is_empty()) }
 
     /// The macOS SF Symbol name set with [`PopupItem::symbol`], if any.
     ///
@@ -282,6 +302,7 @@ impl PopupMenu {
                 let mut v = json!({ "id": &item.id, "title": &item.title, "enabled": item.enabled, "checked": item.checked });
                 if item.destructive { v["destructive"] = true.into(); }
                 if let Some(shortcut) = &item.key_equivalent { v["keyEquivalent"] = shortcut.to_string().into(); }
+                if let Some(hint) = item.shortcut_hint_text() { v["shortcutHint"] = hint.to_owned().into(); }
                 if let Some(symbol) = &item.symbol { v["symbol"] = symbol.clone().into(); }
                 if let Some(key) = item.access_key { v["accessKey"] = key.to_string().into(); }
                 if let Some(badge) = item.badge_text() { v["badge"] = badge.to_owned().into(); }
