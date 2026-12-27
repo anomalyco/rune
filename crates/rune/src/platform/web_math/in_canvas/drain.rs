@@ -281,7 +281,7 @@ impl InCanvasManager {
                                 let _ = rt.host.window_backdrop_request.take();
                                 let _ = rt.host.window_color_scheme.take();
                                 let _ = rt.host.represented_file.take_change();
-                                let _ = rt.host.document_edited.take_change();
+                                let _ = rt.host.document_edited.take_change(); let _ = rt.host.standard_undo_state.take_change();
                                 rt.host.confirm_leave.take_change();
                                 let _ = rt.host.system_chrome.take_change();
                                 let _ = rt.host.window_keep_awake.take();

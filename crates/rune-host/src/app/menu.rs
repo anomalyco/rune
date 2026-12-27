@@ -85,6 +85,15 @@ impl<S: 'static> AppHandle<S> {
         }
     }
 
+    /// Sets (or clears when `None`) the app-wide fallback state for the standard macOS
+    /// `Edit > Undo` and `Edit > Redo` menu items when no editable text field is focused and the
+    /// key window has no per-window `Tx::set_standard_undo_state` override. Safe to call from any
+    /// thread; no-op off macOS.
+    pub fn set_standard_undo_state(&self, state: Option<StandardUndoState>) {
+        undo::set_app_standard_undo_state(state);
+        self.shared.core.wake();
+    }
+
     #[inline]
     pub fn take_menu_errors(&self) -> Vec<MenuError> {
         super::shell_hooks::menu_errors(&self.shared.menus)
@@ -97,7 +106,10 @@ mod items;
 #[cfg(test)]
 mod items_tests;
 
+#[doc(hidden)] pub mod undo;
+
 pub use edit_actions::StandardEditAction;
+pub use rune_el::{StandardUndoItem, StandardUndoState};
 pub use erased::{ErasedMenu, ErasedMenuItem, ErasedMenuItemAction, MenuActionHandler};
 pub use items::{MenuItem, MenuItemAction, MenuLocation};
 #[doc(hidden)] pub use items::{

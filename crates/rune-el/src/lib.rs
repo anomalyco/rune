@@ -251,7 +251,7 @@ pub use el::{
     ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop, ScrollSnapType, ScrollSpec,
     SecretEditLens, SelectionChangeHandler, SelectionMenuBuildHandler, SelectionMenuPickHandler,
     SelectionStyle, ShaderUniforms, Shadow, SharedSpans, Shell, Side, SmartMagnifyHandler,
-    DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, SpellcheckLanguagesHandler, StepHandler,
+    DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, SpellcheckLanguagesHandler, StandardUndoItem, StandardUndoState, StepHandler,
     SubtreeCaptureOptions, SwipeEdge, SystemContextMenuActionHandler,
     SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine, TextHelp, TextPath, TextShadow,
     TextStr, TextStroke, TouchHandler, Tx, TxHandler, ValueHandler, VirtualFill, VirtualItems,
