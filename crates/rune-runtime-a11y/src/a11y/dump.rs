@@ -449,12 +449,12 @@ fn collect_descendant_labels(
         if secure.is_some_and(|s| s.contains(&cid)) { continue; }
         let Some(&c) = nodes.get(&cid) else { continue };
         match c.role() {
-            Role::Label => if let Some(v) = c.value() {
+            Role::Label => if let Some(v) = c.value().filter(|s| !s.is_empty()) {
                 if *count > 0 { out.push(' '); }
                 out.push_str(v);
                 *count += 1;
             },
-            Role::Image => if let Some(l) = c.label() {
+            Role::Image => if let Some(l) = c.label().filter(|s| !s.is_empty()) {
                 if *count > 0 { out.push(' '); }
                 out.push_str(l);
                 *count += 1;

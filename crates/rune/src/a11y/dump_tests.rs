@@ -596,3 +596,42 @@ fn json_redacted_strips_sensitive_fields_and_keeps_structural_identifiers_and_si
         assert!(!encoded.contains(needle), "redacted JSON leaked {needle:?}: {encoded}");
     }
 }
+
+#[test]
+fn computed_name_and_visible_descendant_text_skip_empty_parts() {
+    let mut btn = Node::new(Role::Button);
+    btn.set_children(vec![NodeId(2), NodeId(3), NodeId(4), NodeId(5), NodeId(6)]);
+    let mut empty_lbl = Node::new(Role::Label);
+    empty_lbl.set_value("");
+    let mut name = Node::new(Role::Label);
+    name.set_value("lovervoid888");
+    let mut empty_img = Node::new(Role::Image);
+    empty_img.set_label("");
+    let mut drops = Node::new(Role::Label);
+    drops.set_value("3 Drops");
+    let mut trailing_empty = Node::new(Role::Label);
+    trailing_empty.set_value("");
+
+    let mut map: FxMap<u64, &Node> = FxMap::default();
+    map.insert(1, &btn);
+    map.insert(2, &empty_lbl);
+    map.insert(3, &name);
+    map.insert(4, &empty_img);
+    map.insert(5, &drops);
+    map.insert(6, &trailing_empty);
+
+    assert_eq!(
+        dump::visible_descendant_text(&map, &btn, None).as_deref(),
+        Some("lovervoid888 3 Drops"),
+    );
+    assert_eq!(
+        dump::computed_name(&map, &btn, None).as_deref(),
+        Some("lovervoid888 3 Drops"),
+    );
+
+    let mut all_empty = Node::new(Role::Button);
+    all_empty.set_children(vec![NodeId(2), NodeId(4)]);
+    map.insert(7, &all_empty);
+    assert_eq!(dump::visible_descendant_text(&map, &all_empty, None), None);
+    assert_eq!(dump::computed_name(&map, &all_empty, None), None);
+}

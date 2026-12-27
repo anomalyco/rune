@@ -663,3 +663,51 @@ fn scrolled_only_labelled_by_change_and_max_ordinal_saturate() {
     assert_eq!(ev[0].title, "Sheet");
     assert_parity(&mut idx, &shared, &[root, lbl, dlg, list, i1, i2], "scrolled_only_labelled_by");
 }
+
+#[test]
+fn android_scan_labelled_by_skips_empty_parts() {
+    let root = NodeId(1);
+    let grp = NodeId(2);
+    let empty_lbl = NodeId(3);
+    let first = NodeId(4);
+    let empty_img = NodeId(5);
+    let second = NodeId(6);
+    let trailing_empty = NodeId(7);
+
+    let mut r = Node::new(Role::Window);
+    r.set_children(vec![grp, empty_lbl, first, empty_img, second, trailing_empty]);
+    let mut g = Node::new(Role::Group);
+    g.set_labelled_by(vec![empty_lbl, first, empty_img, second, trailing_empty]);
+    let mut l0 = Node::new(Role::Label);
+    l0.set_value("");
+    let mut l1 = Node::new(Role::Label);
+    l1.set_value("lovervoid888");
+    let mut i0 = Node::new(Role::Image);
+    i0.set_label("");
+    let mut l2 = Node::new(Role::Label);
+    l2.set_value("3 Drops");
+    let mut l3 = Node::new(Role::Label);
+    l3.set_value("");
+
+    let tree = A11yTree::new(
+        full_tree(
+            root,
+            root,
+            vec![
+                (root, r),
+                (grp, g),
+                (empty_lbl, l0),
+                (first, l1),
+                (empty_img, i0),
+                (second, l2),
+                (trailing_empty, l3),
+            ],
+        ),
+        true,
+    );
+    let node = &tree.entry(grp).unwrap().node;
+    assert_eq!(
+        super::scan::android_content_description(&tree, node).as_deref(),
+        Some("lovervoid888 3 Drops"),
+    );
+}
