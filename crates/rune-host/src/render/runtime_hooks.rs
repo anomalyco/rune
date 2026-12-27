@@ -432,4 +432,16 @@ impl CpuPainter {
         let capture = rt.prepare_subtree_capture_with(key, options)?;
         self.capture_prepared_subtree(&capture, key, &mut rt.text.atlas, &rt.images)
     }
+
+    #[doc(hidden)] pub fn capture_el_with_core(
+        &mut self,
+        rt: &mut RuntimeCore,
+        root: crate::El,
+        size: (f32, f32),
+        options: crate::el::SubtreeCaptureOptions,
+    ) -> Result<crate::Pixels, String> {
+        debug_assert!(cfg!(feature = "hot") || crate::el::used::subtree_capture_used());
+        let capture = rt.prepare_detached_capture(root, size, options)?;
+        self.capture_prepared_subtree(&capture, "detached", &mut rt.text.atlas, &rt.images)
+    }
 }

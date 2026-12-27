@@ -37,7 +37,7 @@ mod window;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use appearance::PreparedRequest;
 pub use app_hide::AppHideRequest;
-pub use capture::{DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, SubtreeCaptureFn, SubtreeCaptureOptions, SubtreeCaptureRequest};
+pub use capture::{DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, SubtreeCaptureFn, SubtreeCaptureOptions, SubtreeCaptureRequest, SubtreeCaptureTarget};
 #[doc(hidden)]
 pub use cold::SharedWindowRequest;
 #[doc(hidden)] pub use cold::{TraceCalls, TxCold, TxColdSlot};

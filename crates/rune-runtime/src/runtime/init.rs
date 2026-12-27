@@ -29,7 +29,6 @@ impl RuntimeCore {
     /// Creates an isolated scratch runtime for idle-time input warmup: sets `wall_start` so
     /// time-based input paths match live hosts, omits global media `headless_reset()`, and
     /// leaves `HeadlessForegroundLease` unarmed.
-    #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub fn new_scratch(viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
         Self::new_inner(viewport, env, text, true)
     }

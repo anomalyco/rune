@@ -613,3 +613,63 @@ fn gpu_tiled_readback_matches_untiled_capture() {
     assert_eq!((w, h), (40, 30));
     assert_eq!(rgba, expected, "tiled GPU readback must match untiled capture byte-for-byte");
 }
+
+#[test]
+fn tx_and_runtime_capture_el_render_detached_tree_with_transparent_alpha() {
+    #[derive(Default)]
+    struct App {
+        typed: Option<Result<Pixels, String>>,
+        erased: Option<Result<Pixels, String>>,
+        bad_size: Option<Result<Pixels, String>>,
+        bad_scale: Option<Result<Pixels, String>>,
+    }
+    let badge = || {
+        el().w_full()
+            .h_full()
+            .child(el().absolute(10.0, 8.0).size(20.0, 12.0).fill(RED))
+            .child(text("Hi").color(BLUE).absolute(10.0, 22.0))
+    };
+    let mut rt = Runtime::new(
+        App::default(),
+        |_, _: &mut Cx<App>| el().w_full().h_full().fill(GREEN),
+        (100.0, 80.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let live_before = rt.instances.clone();
+
+    let sync_px = rt.capture_el_pixels(badge(), (60.0, 40.0), 2.0).expect("sync capture_el_pixels");
+    let (sw, sh, srgba) = sync_px.to_rgba().expect("rgba");
+    assert_eq!((sw, sh), (120, 80));
+    assert_eq!(pixel_at(&srgba, sw, 2, 2)[3], 0, "untouched corner must be transparent (alpha 0)");
+    assert_eq!(pixel_at(&srgba, sw, 118, 78)[3], 0, "far corner must be transparent (alpha 0)");
+    assert_eq!(pixel_at(&srgba, sw, 30, 24), [255, 0, 0, 255], "red box must render at 2x scale");
+    assert_eq!(
+        bytemuck::cast_slice::<crate::render::Instance, u32>(&rt.instances),
+        bytemuck::cast_slice::<crate::render::Instance, u32>(&live_before),
+        "detached capture must not alter the live window's instances",
+    );
+
+    rt.update(|_, tx| {
+        tx.capture_el(badge(), (60.0, 40.0), 2.0, |s: &mut App, res, _| s.typed = Some(res));
+        tx.capture_el_erased(el().size(10.0, 10.0).fill(BLUE), (20.0, 20.0), 1.0, |s, res, _| {
+            if let Some(app) = s.cast::<App>() {
+                app.erased = Some(res);
+            }
+        });
+        tx.capture_el(el(), (0.0, 20.0), 1.0, |s: &mut App, res, _| s.bad_size = Some(res));
+        tx.capture_el(el(), (20.0, 20.0), f32::NAN, |s: &mut App, res, _| s.bad_scale = Some(res));
+    });
+    rt.frame(0.0);
+    rt.frame(0.0);
+
+    let (tw, th, trgba) = rt.state.typed.take().expect("typed delivered").expect("typed ok").to_rgba().unwrap();
+    assert_eq!((tw, th), (120, 80));
+    assert_eq!(trgba, srgba);
+    let (ew, eh, ergba) = rt.state.erased.take().expect("erased delivered").expect("erased ok").to_rgba().unwrap();
+    assert_eq!((ew, eh), (20, 20));
+    assert_eq!(pixel_at(&ergba, ew, 18, 18)[3], 0);
+    assert_eq!(pixel_at(&ergba, ew, 4, 4), [0, 0, 255, 255]);
+    assert!(rt.state.bad_size.take().expect("bad_size delivered").is_err());
+    assert!(rt.state.bad_scale.take().expect("bad_scale delivered").is_err());
+}

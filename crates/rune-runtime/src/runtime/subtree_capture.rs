@@ -8,7 +8,7 @@
 use super::*;
 use crate::el::{
     DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, SubtreeCaptureFn, SubtreeCaptureOptions,
-    SubtreeCaptureRequest,
+    SubtreeCaptureRequest, SubtreeCaptureTarget,
 };
 use crate::render::SubtreeCapture;
 
@@ -23,6 +23,7 @@ const _: () = assert!(DEFAULT_SUBTREE_CAPTURE_MAX_BYTES == rune_paint::MAX_SUBTR
     hosted: bool,
     next_id: u64,
     pending: Vec<(u64, String, Option<SubtreeCaptureOptions>)>,
+    pending_detached: Vec<(u64, Box<El>, (f32, f32), SubtreeCaptureOptions)>,
     callbacks: Vec<(u64, SubtreeCaptureFn)>,
 }
 
@@ -45,25 +46,38 @@ impl RuntimeCore {
         if !cfg!(feature = "hot") && !crate::el::used::subtree_capture_used() {
             return;
         }
-        let Some((key, options, cb)) = request.take() else { return };
+        let Some((target, options, cb)) = request.take() else { return };
         let sc = &mut self.host.subtree_captures;
         sc.next_id += 1;
         let id = sc.next_id;
         sc.callbacks.push((id, cb));
-        sc.pending.push((id, key, options));
+        match target {
+            SubtreeCaptureTarget::Key(key) => sc.pending.push((id, key, options)),
+            SubtreeCaptureTarget::Detached { root, size } => {
+                sc.pending_detached.push((id, root, size, options.unwrap_or_default()));
+            }
+        }
     }
 
-    /// Whether any [`Tx::capture_subtree`] request is waiting to be captured after this frame.
+    /// Whether any [`Tx::capture_subtree`] or [`Tx::capture_el`] request is waiting to be
+    /// captured after this frame.
     #[inline]
     #[doc(hidden)] pub fn has_pending_subtree_captures(&self) -> bool {
         // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
         (cfg!(feature = "hot") || crate::el::used::subtree_capture_used())
-            && !self.host.subtree_captures.pending.is_empty()
+            && (!self.host.subtree_captures.pending.is_empty()
+                || !self.host.subtree_captures.pending_detached.is_empty())
     }
 
     /// Takes all pending `(id, key, options)` capture requests for a live host to execute.
     #[doc(hidden)] pub fn take_subtree_captures(&mut self) -> Vec<(u64, String, Option<SubtreeCaptureOptions>)> {
         std::mem::take(&mut self.host.subtree_captures.pending)
+    }
+
+    /// Takes all pending detached `(id, root, size, options)` [`Tx::capture_el`] requests for a
+    /// live host to execute.
+    #[doc(hidden)] pub fn take_detached_captures(&mut self) -> Vec<(u64, Box<El>, (f32, f32), SubtreeCaptureOptions)> {
+        std::mem::take(&mut self.host.subtree_captures.pending_detached)
     }
 
     /// Validates and extracts an isolated [`SubtreeCapture`] for `key`, rejecting targets whose
@@ -107,7 +121,8 @@ impl RuntimeCore {
         max_dim: u32,
     ) -> (Vec<(u64, SubtreeCapture, u64, bool)>, bool) {
         let requests = self.take_subtree_captures();
-        let mut prepared = Vec::with_capacity(requests.len());
+        let detached = self.take_detached_captures();
+        let mut prepared = Vec::with_capacity(requests.len() + detached.len());
         let mut resolved_now = false;
         let max_dim = max_dim.max(1);
         for (id, key, options) in requests {
@@ -124,6 +139,25 @@ impl RuntimeCore {
                     Ok((cap, max_bytes, true))
                 }),
             };
+            match res {
+                Ok((capture, max_bytes, allow_tiling)) => {
+                    prepared.push((id, capture, max_bytes, allow_tiling));
+                }
+                Err(err) => {
+                    self.resolve_subtree_capture(id, Err(err));
+                    resolved_now = true;
+                }
+            }
+        }
+        for (id, root, size, opts) in detached {
+            let res = self.prepare_detached_capture(*root, size, opts).and_then(|cap| {
+                let (w, h) = cap.size;
+                let max_bytes = opts.max_bytes.min(rune_paint::MAX_SUBTREE_CAPTURE_BYTES);
+                if w > max_dim || h > max_dim {
+                    let _ = rune_paint::plan_capture_tiles(w, h, max_dim, max_bytes)?;
+                }
+                Ok((cap, max_bytes, true))
+            });
             match res {
                 Ok((capture, max_bytes, allow_tiling)) => {
                     prepared.push((id, capture, max_bytes, allow_tiling));
@@ -179,7 +213,8 @@ impl RuntimeCore {
         // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
         if (!cfg!(feature = "hot") && !crate::el::used::subtree_capture_used())
             || self.host.subtree_captures.hosted
-            || self.host.subtree_captures.pending.is_empty()
+            || (self.host.subtree_captures.pending.is_empty()
+                && self.host.subtree_captures.pending_detached.is_empty())
         {
             return;
         }
@@ -197,14 +232,23 @@ impl RuntimeCore {
             };
             self.resolve_subtree_capture(id, result);
         }
+        let detached = self.take_detached_captures();
+        for (id, root, size, opts) in detached {
+            let result = self.capture_el_pixels_with_core(*root, size, opts);
+            self.resolve_subtree_capture(id, result);
+        }
     }
 
     /// Cancels all pending unstarted capture requests with `reason` (e.g. device loss or host
     /// teardown). Returns `true` if at least one request was cancelled.
     #[doc(hidden)] pub fn cancel_pending_subtree_captures(&mut self, reason: &str) -> bool {
         let pending = self.take_subtree_captures();
-        let had_any = !pending.is_empty();
+        let detached = self.take_detached_captures();
+        let had_any = !pending.is_empty() || !detached.is_empty();
         for (id, _, _) in pending {
+            self.resolve_subtree_capture(id, Err(reason.to_owned()));
+        }
+        for (id, _, _, _) in detached {
             self.resolve_subtree_capture(id, Err(reason.to_owned()));
         }
         had_any
@@ -237,6 +281,96 @@ impl RuntimeCore {
         crate::runtime::host_hooks::paint_prepared_subtree_pixels(
             &capture,
             key,
+            &mut self.text.atlas,
+            &self.images,
+        )
+    }
+
+    /// Lays out and paints a detached [`El`] tree at logical `size` into an isolated
+    /// [`SubtreeCapture`] over a transparent background, borrowing this runtime's `TextSystem`
+    /// (registered fonts and glyph atlas) and `ImageAtlas` without disturbing the live tree or
+    /// clearing the live window's shown-image set.
+    #[doc(hidden)] pub fn prepare_detached_capture(
+        &mut self,
+        root: El,
+        size: (f32, f32),
+        options: SubtreeCaptureOptions,
+    ) -> Result<SubtreeCapture, String> {
+        const DETACHED_ROOT_KEY: &str = "__rune_capture_el_root";
+        type Slot = std::cell::Cell<Option<El>>;
+        fn detached_view(slot: &Slot, _: &mut Cx<Slot>) -> El {
+            let child = slot.take().unwrap_or_else(crate::el::el);
+            crate::el::el().key(DETACHED_ROOT_KEY).w_full().h_full().child(child)
+        }
+        struct BorrowGuard<'a> {
+            host: &'a mut RuntimeCore,
+            scratch: Runtime<Slot>,
+            images_swapped: bool,
+        }
+        impl Drop for BorrowGuard<'_> {
+            fn drop(&mut self) {
+                if self.images_swapped {
+                    std::mem::swap(&mut self.host.images, &mut self.scratch.core_mut().images);
+                    self.host.images.end_overlay_frame();
+                }
+                std::mem::swap(&mut self.host.text, &mut self.scratch.core_mut().text);
+            }
+        }
+
+        let (w, h) = size;
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            return Err(format!("capture size must be finite and positive, got ({w}, {h})"));
+        }
+        let scale = options.scale.unwrap_or(self.env.scale);
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(format!("capture scale must be finite and positive, got {scale}"));
+        }
+        if options.rect.is_none() {
+            let (pw, ph) = ((w * scale).round(), (h * scale).round());
+            if !pw.is_finite() || !ph.is_finite() || pw < 1.0 || ph < 1.0 || pw > u32::MAX as f32 || ph > u32::MAX as f32 {
+                return Err(format!("capture pixel size is out of range ({pw}x{ph})"));
+            }
+            let max_bytes = options.max_bytes.min(rune_paint::MAX_SUBTREE_CAPTURE_BYTES);
+            if rune_paint::checked_capture_bytes(pw as u32, ph as u32, max_bytes).is_none() {
+                return Err(format!("capture ({}x{}) exceeds max_bytes budget ({max_bytes})", pw as u32, ph as u32));
+            }
+        }
+
+        let mut placeholder = TextSystem::with_config(
+            crate::text::FontConfig::new().bundled_fonts(false).system_fonts(false),
+        );
+        placeholder.set_respect_user_font_smoothing(false);
+        let borrowed_text = std::mem::replace(&mut self.text, placeholder);
+        let mut scratch_core = RuntimeCore::new_scratch((w, h), Env::new(self.env.system_dark, scale), borrowed_text);
+        scratch_core.set_transparent(true);
+        scratch_core.set_srgb_blend(self.paint.srgb_blend);
+        scratch_core.reduced_motion = self.reduced_motion;
+        scratch_core.commit.defaults = self.commit.defaults.clone();
+        let scratch = Runtime::from_core(scratch_core, std::cell::Cell::new(Some(root)), detached_view);
+        let mut guard = BorrowGuard { host: self, scratch, images_swapped: false };
+        // Build the scratch frame with its own empty ImageAtlas so `end_frame()` does not clear
+        // the live window's shown images; then borrow `host.images` for the isolated capture walk.
+        guard.scratch.frame(0.0);
+        std::mem::swap(&mut guard.host.images, &mut guard.scratch.core_mut().images);
+        guard.images_swapped = true;
+        let mut opts = options;
+        opts.scale = Some(scale);
+        guard.scratch.core_mut().prepare_subtree_capture_with(DETACHED_ROOT_KEY, opts)
+    }
+
+    /// Synchronously renders a detached [`El`] tree at logical `size` using `options` via Rune's
+    /// CPU painter into straight-alpha sRGB [`Pixels`](crate::Pixels).
+    #[doc(hidden)] pub fn capture_el_pixels_with_core(
+        &mut self,
+        root: El,
+        size: (f32, f32),
+        options: SubtreeCaptureOptions,
+    ) -> Result<crate::Pixels, String> {
+        debug_assert!(cfg!(feature = "hot") || crate::el::used::subtree_capture_used());
+        let capture = self.prepare_detached_capture(root, size, options)?;
+        crate::runtime::host_hooks::paint_prepared_subtree_pixels(
+            &capture,
+            "detached",
             &mut self.text.atlas,
             &self.images,
         )
@@ -276,5 +410,15 @@ impl<S: 'static> Runtime<S> {
     pub fn capture_subtree_pixels(&mut self, key: &str) -> Result<crate::Pixels, String> {
         crate::el::used::mark_subtree_capture();
         self.core_mut().capture_subtree_pixels_core(key)
+    }
+
+    /// Renders a detached [`El`] tree offscreen at logical `size` (`(width, height)` in view
+    /// points) and `scale` (device pixels per point) over a transparent background into
+    /// straight-alpha sRGB [`Pixels`](crate::Pixels) via Rune's CPU painter, reusing this
+    /// runtime's registered fonts, `Env::system_dark`, and blend mode.
+    #[inline]
+    pub fn capture_el_pixels(&mut self, root: El, size: (f32, f32), scale: f32) -> Result<crate::Pixels, String> {
+        crate::el::used::mark_subtree_capture();
+        self.core_mut().capture_el_pixels_with_core(root, size, SubtreeCaptureOptions::new().scale(scale))
     }
 }
