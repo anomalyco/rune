@@ -482,6 +482,7 @@ pub struct VulkanAdapter {
     pub(crate) shader_f16_support: super::shader_f16::VulkanShaderF16Support,
     pub(crate) supported_extensions: Vec<CString>,
     pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
+    pub(crate) drm_node_ids: Option<crate::types::DrmNodeIds>,
 }
 
 /// Whether a Vulkan graphics queue family advertises usable GPU timestamp queries.
@@ -567,6 +568,7 @@ impl VulkanAdapter {
             }),
         );
 
+        let drm_node_ids = super::drm::query_drm_node_ids(&instance, physical_device, device_api_version, &supported_extensions);
         let physical_properties = VulkanPhysicalProperties {
             api_version: props.api_version,
             driver_version: props.driver_version,
@@ -651,6 +653,7 @@ impl VulkanAdapter {
             shader_f16_support,
             supported_extensions,
             memory_properties,
+            drm_node_ids,
         }))
     }
 

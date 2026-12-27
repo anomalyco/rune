@@ -241,6 +241,7 @@ impl WebGpuAdapter {
         PresentationTimestamp::INVALID_TIMESTAMP
     }
     #[must_use] pub fn is_surface_supported(&self, _surface: &WebGpuSurface<'_>) -> bool { true }
+    #[must_use] pub const fn drm_node_ids(&self) -> Option<crate::types::DrmNodeIds> { None }
 
     /// Requests a logical [`WebGpuDevice`] and [`WebGpuQueue`], rejecting unsupported required
     /// features or limits cleanly instead of silently downgrading required capabilities.

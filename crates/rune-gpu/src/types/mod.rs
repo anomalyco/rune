@@ -405,6 +405,16 @@ pub struct PastPresentationTiming {
     pub present_margin_ns: u64,
 }
 
+/// Primary and render Linux DRM device node `(major, minor)` numbers from
+/// `VK_EXT_physical_device_drm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DrmNodeIds {
+    /// Primary (`/dev/dri/cardN`) node `(major, minor)`, when reported by the driver.
+    pub primary: Option<(i64, i64)>,
+    /// Render (`/dev/dri/renderDN`) node `(major, minor)`, when reported by the driver.
+    pub render: Option<(i64, i64)>,
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub enum PowerPreference {
