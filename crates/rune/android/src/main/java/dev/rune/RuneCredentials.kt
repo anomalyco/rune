@@ -33,8 +33,9 @@ import javax.crypto.spec.GCMParameterSpec
  */
 class RuneCredentials private constructor(appContext: Context) {
 
-    private val prefs: SharedPreferences =
+    private val prefs: SharedPreferences by lazy {
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
     private val lock = Any()
 
     /**

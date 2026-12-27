@@ -139,11 +139,12 @@ open class RuneView @JvmOverloads constructor(
         }
     }
     private var a11yWakeRunnable: Runnable? = null
-    private val clipboard: RuneClipboard
-    private val credentials: RuneCredentials
-    private val appWidget: RuneAppWidget
-    private val spellChecker: RuneSpellChecker
-    private val selectionOverlay: RuneSelectionOverlay
+    private val clipboard: RuneClipboard by lazy { RuneClipboard.getOrCreate(context) }
+    private val credentials: RuneCredentials by lazy { RuneCredentials.getOrCreate(context) }
+    private val appWidget: RuneAppWidget by lazy { RuneAppWidget.getOrCreate(context) }
+    private var spellChecker: RuneSpellChecker? = null
+    private var pendingSpellLocale: String = ""
+    private var selectionOverlay: RuneSelectionOverlay? = null
     private val accessibilityManager: AccessibilityManager? =
         context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
     @Volatile
@@ -432,31 +433,6 @@ open class RuneView @JvmOverloads constructor(
     init {
         System.loadLibrary(libName)
         RuneMediaPlayer.init(context)
-        clipboard = RuneClipboard.getOrCreate(context)
-        credentials = RuneCredentials.getOrCreate(context)
-        appWidget = RuneAppWidget.getOrCreate(context)
-        spellChecker = RuneSpellChecker(
-            context = context,
-            onResult = { requestId, offsetsUtf16, lengthsUtf16, suggestionCounts, flatSuggestions ->
-                if (!detached) {
-                    nativeSpellCheckResult(
-                        requestId,
-                        offsetsUtf16,
-                        lengthsUtf16,
-                        suggestionCounts,
-                        flatSuggestions,
-                    )
-                }
-            },
-        )
-        selectionOverlay = RuneSelectionOverlay(
-            hostView = this,
-            onHandleGrab = { kind, xPx, yPx -> if (!detached) nativeSelectionHandleGrab(kind, xPx, yPx) },
-            onHandleMove = { xPx, yPx -> if (!detached) nativeSelectionHandleMove(xPx, yPx) },
-            onHandleRelease = { if (!detached) nativeSelectionHandleRelease() },
-            onCaretTap = { if (!detached) nativeSelectionCaretTap() },
-            onToolbarAction = { action -> if (!detached) nativeSelectionToolbarAction(action) },
-        )
         holder.addCallback(this)
         isFocusable = true
         isFocusableInTouchMode = true
@@ -471,7 +447,7 @@ open class RuneView @JvmOverloads constructor(
         val pendingSavedState = takeStagedSavedState()
         val launchRecreated = takeStagedNotificationLaunch()
         hostActivity()?.let { nativeNotifyAttachActivity(it, launchRecreated) }
-        spellChecker.updateLocale(initialLocales)
+        pendingSpellLocale = initialLocales
         if (retainedHostToken != 0L && nativeReattach(retainedHostToken)) {
             cancelParkedHostWatchdog(retainedHostToken)
             nativeSetLocales(initialLocales)
@@ -531,8 +507,8 @@ open class RuneView @JvmOverloads constructor(
         unregisterAccessibilityObservers()
         unregisterCrossWindowBlurListener()
         exitAutofillSession()
-        selectionOverlay.dismissAll()
-        spellChecker.releaseSession()
+        selectionOverlay?.dismissAll()
+        spellChecker?.releaseSession()
         super.onDetachedFromWindow()
     }
 
@@ -1106,7 +1082,8 @@ open class RuneView @JvmOverloads constructor(
     private fun syncLocales(config: Configuration = resources.configuration) {
         if (!detached) {
             val tags = localeTags(config)
-            spellChecker.updateLocale(tags)
+            pendingSpellLocale = tags
+            spellChecker?.updateLocale(tags)
             nativeSetLocales(tags)
         }
     }
@@ -2075,7 +2052,7 @@ open class RuneView @JvmOverloads constructor(
         surfaceAttached = false
         mousePrimaryPressed = false
         votedRefreshHz = 0f
-        selectionOverlay.dismissAll()
+        selectionOverlay?.dismissAll()
         cancelFrame()
         if (!detached) {
             nativeSurfaceDestroyed()
@@ -2222,6 +2199,43 @@ open class RuneView @JvmOverloads constructor(
         performHapticFeedback(feedbackConstant)
     }
 
+    private fun getOrCreateSpellChecker(): RuneSpellChecker {
+        spellChecker?.let { return it }
+        val created = RuneSpellChecker(
+            context = context,
+            onResult = { requestId, offsetsUtf16, lengthsUtf16, suggestionCounts, flatSuggestions ->
+                if (!detached) {
+                    nativeSpellCheckResult(
+                        requestId,
+                        offsetsUtf16,
+                        lengthsUtf16,
+                        suggestionCounts,
+                        flatSuggestions,
+                    )
+                }
+            },
+        )
+        if (pendingSpellLocale.isNotEmpty()) {
+            created.updateLocale(pendingSpellLocale)
+        }
+        spellChecker = created
+        return created
+    }
+
+    private fun getOrCreateSelectionOverlay(): RuneSelectionOverlay {
+        selectionOverlay?.let { return it }
+        val created = RuneSelectionOverlay(
+            hostView = this,
+            onHandleGrab = { kind, xPx, yPx -> if (!detached) nativeSelectionHandleGrab(kind, xPx, yPx) },
+            onHandleMove = { xPx, yPx -> if (!detached) nativeSelectionHandleMove(xPx, yPx) },
+            onHandleRelease = { if (!detached) nativeSelectionHandleRelease() },
+            onCaretTap = { if (!detached) nativeSelectionCaretTap() },
+            onToolbarAction = { action -> if (!detached) nativeSelectionToolbarAction(action) },
+        )
+        selectionOverlay = created
+        return created
+    }
+
     /** Called by Rust during [nativeInit] to bind the process-wide clipboard wrapper. */
     fun getClipboard(): RuneClipboard = clipboard
 
@@ -2238,7 +2252,7 @@ open class RuneView @JvmOverloads constructor(
      */
     fun requestSpellCheck(requestId: Long, text: String, maxSuggestions: Int): Boolean {
         if (detached) return false
-        return spellChecker.check(requestId, text, maxSuggestions)
+        return getOrCreateSpellChecker().check(requestId, text, maxSuggestions)
     }
 
     /**
@@ -2949,7 +2963,7 @@ open class RuneView @JvmOverloads constructor(
 
     fun onResume() {
         if (detached) return
-        spellChecker.onResume()
+        spellChecker?.onResume()
         voteHighRefreshRate(holder.surface)
         registerAccessibilityObservers()
         registerTimeFormatReceiver()
@@ -2968,7 +2982,7 @@ open class RuneView @JvmOverloads constructor(
     fun onPause() {
         mousePrimaryPressed = false
         clearRefreshRateVote(holder.surface)
-        selectionOverlay.dismissAll()
+        selectionOverlay?.dismissAll()
         cancelFrame()
         if (!detached) nativePause()
     }
@@ -3032,7 +3046,8 @@ open class RuneView @JvmOverloads constructor(
     fun onLocalesChanged(languageTags: String) {
         if (!detached) {
             val merged = mergeLocaleTags(applicationLocaleTags(context), languageTags)
-            spellChecker.updateLocale(merged)
+            pendingSpellLocale = merged
+            spellChecker?.updateLocale(merged)
             nativeSetLocales(merged)
             syncHourCycle()
         }
@@ -3220,7 +3235,10 @@ open class RuneView @JvmOverloads constructor(
         learnSpellingLabel: String?,
         rectLeft: Float, rectTop: Float, rectRight: Float, rectBottom: Float,
     ) {
-        selectionOverlay.update(
+        val hasAny = hasStart || hasEnd || hasCaret || hasMagnifier ||
+            toolbarActions != 0 || spellSuggestions.isNotEmpty() || learnSpellingLabel != null
+        val overlay = if (hasAny) getOrCreateSelectionOverlay() else selectionOverlay ?: return
+        overlay.update(
             hasStart, startX, startTop, startBottom,
             hasEnd, endX, endTop, endBottom,
             hasCaret, caretX, caretTop, caretBottom,
@@ -3267,8 +3285,8 @@ open class RuneView @JvmOverloads constructor(
         unregisterAccessibilityObservers()
         unregisterCrossWindowBlurListener()
         exitAutofillSession()
-        selectionOverlay.dismissAll()
-        spellChecker.close()
+        selectionOverlay?.dismissAll()
+        spellChecker?.close()
         clearRefreshRateVote(holder.surface)
         votedRefreshHz = 0f
         cancelFrame()
