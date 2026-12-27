@@ -404,7 +404,7 @@ fn lines_whose_characters_merge_into_one_cell_do_not_wait_on_their_count() {
     let eq = gid_of(PLEX, '=');
     let x = gid_of(PLEX, 'X');
     let font = patch_sfnt_table(PLEX, *b"GSUB", &build_single_ligature_gsub(&[eq, eq], x));
-    let style = TextStyle { family: Family::Named("IBM Plex Mono"), ..TextStyle::new(14.0, 400.0) };
+    let style = TextStyle { family: rune_core::tok::Family::Named("IBM Plex Mono"), ..TextStyle::new(14.0, 400.0) };
     for (line, max_width) in [
         ("====", 480.0),
         ("==== ==== ==== ==== ====", 100.0),
