@@ -68,6 +68,34 @@ impl Script {
         }
         self.inner.set_frame_clock(now);
     }
+
+    /// The most recent compile, swap, or dry-render error from a manual or watched reload, or
+    /// `None` if no reload has failed since the last successful reload.
+    ///
+    /// Unlike [`Script::error`], this stays populated while the previous healthy VM continues
+    /// running so hosts can render a non-blocking reload-error banner.
+    #[must_use]
+    pub fn last_reload_error(&self) -> Option<ScriptError> {
+        self.inner.last_reload_error.borrow().clone()
+    }
+
+    /// Recompiles `sources` and swaps the VM without running `saveHotState()` or
+    /// `loadHotState(state)`, allowing recovery from incompatible hot state.
+    pub fn reload_cold(&self, sources: crate::sources::Sources) -> Result<Reload, ScriptError> {
+        let start = rune::time::now();
+        let compiled = sources
+            .compile()
+            .inspect_err(|e| self.inner.note_reload_error(e))?;
+        let compile = start.elapsed();
+        let mut report = self
+            .inner
+            .swap_private_with(compiled, false)
+            .inspect_err(|e| self.inner.note_reload_error(e))?;
+        report.compile = compile;
+        *self.inner.sources.borrow_mut() = sources;
+        self.inner.note_reload(report);
+        Ok(report)
+    }
 }
 
 impl Inner {
@@ -225,16 +253,44 @@ impl Inner {
 
     /// Swaps in a freshly compiled, unshared bundle and immediately releases any unused `.psbc`
     /// slots (including when `swap` fails).
+    pub(crate) fn record_reload_error(&self, err: &ScriptError) {
+        *self.last_reload_error.borrow_mut() = Some(err.clone());
+        if let Some(f) = &self.options.on_reload_error {
+            f(err);
+        }
+    }
+
+    pub(crate) fn note_reload_error(&self, err: &ScriptError) {
+        self.record_reload_error(err);
+        self.log(LogLevel::Error, &err.message);
+    }
+
     pub(crate) fn swap_private(&self, compiled: Compiled) -> Result<Reload, ScriptError> {
-        let res = self.swap(compiled.clone());
+        self.swap_private_with(compiled, true)
+    }
+
+    pub(crate) fn swap_private_with(
+        &self,
+        compiled: Compiled,
+        preserve_hot_state: bool,
+    ) -> Result<Reload, ScriptError> {
+        let res = self.swap_with(compiled.clone(), preserve_hot_state);
         compiled.release_compiled();
         res
     }
 
     pub(crate) fn swap(&self, compiled: Compiled) -> Result<Reload, ScriptError> {
+        self.swap_with(compiled, true)
+    }
+
+    pub(crate) fn swap_with(
+        &self,
+        compiled: Compiled,
+        preserve_hot_state: bool,
+    ) -> Result<Reload, ScriptError> {
         let start = rune::time::now();
         let old = self.vm();
-        let saved = old.as_ref().and_then(|vm| {
+        let saved = old.as_ref().filter(|_| preserve_hot_state).and_then(|vm| {
             let module = vm.module_handle();
             let res = self.timed(vm, |_, session| {
                 session.with_ctx(|ctx| -> Result<Option<Data>, String> {
@@ -327,6 +383,18 @@ impl Inner {
 
             mark_host_dirty();
             self.timed(&vm, |_, session| task::drain_defers(session));
+            if old.is_some() && !self.options.dry_render_surfaces.is_empty() {
+                let entry_path = compiled.entry();
+                for surface in &self.options.dry_render_surfaces {
+                    mark_host_dirty();
+                    if let Err(err) = self.dry_render_surface(&vm, entry_path, surface) {
+                        for dispose_err in vm.abort_dispose("reload-rejected") {
+                            self.log(LogLevel::Error, &dispose_err.message);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
             *self.vm.borrow_mut() = Some(vm);
             // Re-sync the committed VM if startup called set_frame_clock while self.vm still
             // pointed at the previous VM (which would have synced old and cleared HostDirty).
@@ -350,8 +418,14 @@ impl Inner {
         }
         *self.compiled.borrow_mut() = Some(compiled);
         *self.failed.borrow_mut() = None;
+        *self.last_reload_error.borrow_mut() = None;
         self.warned.borrow_mut().clear();
         self.scroll.borrow_mut().clear();
+        if old.is_some() && !self.options.dry_render_surfaces.is_empty() {
+            // Skip the temporary salt used by dry-render validation so no `()`-typed memo entry
+            // can ever be reused by the committed VM.
+            self.salt.set(self.salt.get().wrapping_add(1));
+        }
         self.bump_salt();
         if let Some(vm) = self.vm() {
             self.settle(&vm, None, true);
@@ -511,6 +585,11 @@ impl Inner {
         {
             bytes = bytes.saturating_add(err.message.capacity());
         }
+        if let Ok(reload_err) = self.last_reload_error.try_borrow()
+            && let Some(err) = reload_err.as_ref()
+        {
+            bytes = bytes.saturating_add(err.message.capacity());
+        }
         if let Ok(log) = self.log.try_borrow() {
             bytes = bytes
                 .saturating_add(
@@ -609,3 +688,8 @@ impl Inner {
         bytes
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "compiler")]
+#[path = "reload_tests.rs"]
+mod reload_tests;

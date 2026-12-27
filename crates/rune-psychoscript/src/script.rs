@@ -49,6 +49,7 @@ pub(crate) struct Inner {
     pub(crate) compiled: RefCell<Option<Compiled>>,
     pub(crate) sources: RefCell<Sources>,
     pub(crate) failed: RefCell<Option<ScriptError>>,
+    pub(crate) last_reload_error: RefCell<Option<ScriptError>>,
     pub(crate) version: Cell<u64>,
     pub(crate) salt: Cell<u64>,
     pub(crate) absent_renders: RefCell<crate::absent::AbsentCache>,
@@ -193,12 +194,12 @@ impl Script {
         let start = rune::time::now();
         let compiled = sources
             .compile()
-            .inspect_err(|e| self.inner.log(LogLevel::Error, &e.message))?;
+            .inspect_err(|e| self.inner.note_reload_error(e))?;
         let compile = start.elapsed();
         let mut report = self
             .inner
             .swap_private(compiled)
-            .inspect_err(|e| self.inner.log(LogLevel::Error, &e.message))?;
+            .inspect_err(|e| self.inner.note_reload_error(e))?;
         report.compile = compile;
         *self.inner.sources.borrow_mut() = sources;
         self.inner.note_reload(report);
@@ -455,6 +456,7 @@ impl Inner {
             compiled: RefCell::new(None),
             sources: RefCell::new(sources),
             failed: RefCell::new(None),
+            last_reload_error: RefCell::new(None),
             version: Cell::new(1),
             salt: Cell::new(1),
             absent_renders: RefCell::default(),
@@ -742,7 +744,7 @@ impl Inner {
         });
         match swapped {
             Ok(report) => self.note_reload(report),
-            Err(err) => self.fail(err),
+            Err(err) => { self.record_reload_error(&err); self.fail(err); }
         }
     }
 
@@ -752,6 +754,7 @@ impl Inner {
     }
 
     pub(crate) fn note_reload(&self, report: Reload) {
+        *self.last_reload_error.borrow_mut() = None;
         let mut m = self.metrics.get();
         m.reloads += 1;
         m.last_reload = Some(report);

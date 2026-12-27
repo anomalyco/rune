@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::bridge::{HostCtx, Val};
 use rune::{Shadow, TextStyle, Tx};
 
-use crate::error::JsResult;
+use crate::error::{JsResult, ScriptError};
 use crate::ui::host::HostNode;
 use crate::ui::{Palette, default_palette};
 use crate::vm::Host;
@@ -47,6 +47,7 @@ pub struct Reload {
 }
 
 pub(crate) type LogFn = dyn Fn(LogLevel, &str);
+pub(crate) type ReloadErrorFn = dyn Fn(&ScriptError);
 pub(crate) type SetupFn = dyn Fn(&mut Host<'_>) -> JsResult<()>;
 pub(crate) type StartFn = dyn Fn(&mut HostCtx<'_>, Val, u64) -> JsResult<()>;
 pub(crate) type AroundFn = dyn Fn(&mut dyn Any, Option<&mut Tx>, &mut dyn FnMut(Option<&mut Tx>));
@@ -161,6 +162,8 @@ pub struct ScriptOptions {
     pub(crate) completion_limits: CompletionLimits,
     pub(crate) poll_budget: PollBudget,
     pub(crate) on_log: Option<Rc<LogFn>>,
+    pub(crate) on_reload_error: Option<Rc<ReloadErrorFn>>,
+    pub(crate) dry_render_surfaces: Vec<Box<str>>,
     pub(crate) text: TextStyle,
     pub(crate) weights: [f32; 4],
     pub(crate) strict_props: bool,
@@ -183,6 +186,8 @@ impl Default for ScriptOptions {
             completion_limits: CompletionLimits::DEFAULT,
             poll_budget: PollBudget::DEFAULT,
             on_log: None,
+            on_reload_error: None,
+            dry_render_surfaces: Vec::new(),
             text: TextStyle::new(13.0, 400.0),
             weights: [400.0, 500.0, 600.0, 700.0],
             strict_props: cfg!(debug_assertions),
@@ -229,6 +234,8 @@ impl ScriptOptions {
         poll_budget(budget: PollBudget) => poll_budget = budget;
         /// Receives `console.{log,warn,error}` and script error lines as they occur.
         on_log(f: impl Fn(LogLevel, &str) + 'static) => on_log = Some(Rc::new(f));
+        /// Receives compile, swap, and dry-render errors from manual and watched reloads.
+        on_reload_error(f: impl Fn(&ScriptError) + 'static) => on_reload_error = Some(Rc::new(f));
         /// Whether unknown `ui.*` props—and standard handler props (`onPress`, `onHover`,
         /// `onMiddlePress`, `onDrag`, `onLink`, `onScroll`) left unread by a [`HostNode`] without
         /// a `.props(...)` list—throw a runtime error (`true`) or log a one-time warning (`false`).
@@ -253,6 +260,21 @@ impl ScriptOptions {
     pub fn text(mut self, base: TextStyle, weights: [f32; 4]) -> Self {
         self.text = base;
         self.weights = weights;
+        self
+    }
+
+    /// Surfaces (for example `&["render"]`) to dry-render on a candidate VM during hot reload
+    /// before aborting and disposing the previous live VM.
+    ///
+    /// Runs after entry load, [`ScriptOptions::start`], and `loadHotState` only when a previous
+    /// VM is already running. If any listed surface is missing, throws, fails `strict_props`, or
+    /// exceeds `time_limit`, the candidate VM is aborted and dropped and the previous VM stays
+    /// live. Event handlers are bound with a discarded `()` state type, staged `scrollToIndex`
+    /// operations are dropped, and the memo salt is isolated from the live VM; custom
+    /// [`HostNode`]s invoked during dry render must not require an active `Runtime::view`
+    /// context, and hosts using [`ScriptOptions::start`] should key registrations by `vm_id`.
+    pub fn dry_render_surfaces(mut self, surfaces: &[&str]) -> Self {
+        self.dry_render_surfaces = surfaces.iter().map(|&s| Box::<str>::from(s)).collect();
         self
     }
 }
