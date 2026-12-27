@@ -6,7 +6,7 @@ An early development build of **Rune**, a GPU-rendered UI framework for Rust (ma
 
 ## Development snapshot notice
 
-This is a pre-release 73-crate development snapshot (`{{VERSION}}`, commit `{{REV}}`). Public APIs change without notice. Pin the exact version with `=`.
+This is a pre-release 74-crate development snapshot (`{{VERSION}}`, commit `{{REV}}`). Public APIs change without notice. Pin the exact version with `=`.
 
 **The supported way to use Rune today is still pinning a git revision of `dev`** (see [the repository README](https://github.com/anomalyco/rune)). That gives you daily fixes and keeps Rune and its patches on the same revision.
 
@@ -35,7 +35,7 @@ fn main() {
 
 ### Companion crates
 
-Eight public companion crates ship alongside `rune-ui` in the same 73-crate snapshot, each keeping its workspace `[lib]` import name so Rust code matches git-pinned checkouts:
+Eight public companion crates ship alongside `rune-ui` in the same 74-crate snapshot, each keeping its workspace `[lib]` import name so Rust code matches git-pinned checkouts:
 
 | crates.io package | Rust import (`[lib] name`) | Purpose |
 |---|---|---|
