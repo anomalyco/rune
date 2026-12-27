@@ -61,7 +61,7 @@ text-edit = ["text-selection", "dep:rune-edit", "rune-el/text-edit"]
 text-full = ["rune-text/text-full"]
 text-selection = []
 tooling = ["devtools", "headless", "rune-el/tooling"]
-virtual-list = []
+virtual-list = ["rune-layout/css-grid"]
 web-video = ["media", "rune-media-surface?/web-video"]
 windows-system-material = ["desktop-shell"]
 

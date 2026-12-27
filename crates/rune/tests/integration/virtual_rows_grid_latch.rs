@@ -206,10 +206,15 @@ fn optional_subsystem_features_stay_default_and_desktop_shell_on() {
     let full_runtime = feature_entries(&rune_manifest, "full-runtime");
     let web_browser = feature_entries(&rune_manifest, "web-browser");
     let icons = feature_entries(&rune_manifest, "icons");
+    let virtual_list = feature_entries(&rune_manifest, "virtual-list");
 
     assert!(
         icons.iter().any(|f| f == "rune-runtime-paint/icons"),
         "`icons` must forward `rune-runtime-paint/icons`: {icons:?}"
+    );
+    assert!(
+        virtual_list.iter().any(|f| f == "css-grid"),
+        "`virtual-list` must imply `css-grid` for `El::virtual_grid*`: {virtual_list:?}"
     );
     for feat in [
         "animated-icons",
