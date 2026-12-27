@@ -1,0 +1,1 @@
+- **Text selection: keep highlights inside the text box of filled containers (#12891).** Stop expanding the first selection highlight on a line to match a preceding filled rectangle's left, top, and bottom edges, so selecting text inside small `.fill(...)` boxes (such as chat bubbles) highlights only the selected text and matches `.gradient(...)`.
