@@ -289,6 +289,7 @@ impl View {
             let other = if side == Side::Old { Side::New } else { Side::Old };
             unified.then(|| st.row_line(st.rows[i], other).map(|n| LineRef::new(other, n))).flatten()
         });
+        if !self.select_by_numbers { return c; }
         let Some(at) = at else { return c };
         self.bind.bind_number_drag(c.cursor(Cursor::Pointer), GutterDrag { file: f, at, side, unified, row_at: i as u32 })
     }

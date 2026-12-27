@@ -66,6 +66,12 @@ impl<S: 'static> DiffView<S> {
         self.touch_select_code = on;
         self
     }
+    /// Allow selecting lines by pressing or dragging the line-number gutter (`true` by default).
+    /// Pass `false` to omit the line-number drag handler and pointer cursor.
+    pub fn select_by_numbers(mut self, on: bool) -> Self {
+        self.select_by_numbers = on;
+        self
+    }
 
     /// Show a "+" by the line numbers of the hovered line, and call `f` with the lines it
     /// stands for when pressed: the selection when the line is in it, else that line.
@@ -194,7 +200,7 @@ impl View {
 
 pub(super) fn bind_number_drag<S: 'static>(h: &DiffHandlers<S>, el: El, drag: GutterDrag) -> El {
     let (get, cbs) = (h.get_mut.clone(), (h.on_select.clone(), h.on_select_event.clone()));
-    el.on_drag(move |s: &mut S, d: &mut Drag, tx| {
+    el.touch_drag_axis(true).on_drag(move |s: &mut S, d: &mut Drag, tx| {
         let out = number_drag(get(s), d, tx, drag);
         emit_select(s, tx, drag.file, (&cbs.0, &cbs.1), out);
     })
@@ -265,9 +271,36 @@ fn emit_select<S>(s: &mut S, tx: &mut Tx, file: usize, cbs: SelCbs<'_, S>, out: 
         cb(s, DiffSelectEvent { file: f, phase }, tx);
     }
 }
-fn number_drag(st: &mut DiffState, d: &Drag, tx: &Tx, drag: GutterDrag) -> SelectOut {
+fn number_drag(st: &mut DiffState, d: &mut Drag, tx: &Tx, drag: GutterDrag) -> SelectOut {
     let GutterDrag { file: f, at, side, unified, row_at } = drag;
     let ((before, unselect), (mut legacy, mut ended)) = ((st.selection(), st.unselecting()), (None, None));
+    if d.touch() {
+        // Vertical touch swipes pan the diff (via `touch_drag_axis(true)`) and deliver a cancelled
+        // `Phase::Up`. Defer selection until a non-cancelled tap release within the 8 pt slop.
+        const TAP_SLOP_SQ: f32 = 64.0;
+        let moved = d.dx * d.dx + d.dy * d.dy > TAP_SLOP_SQ;
+        match d.phase {
+            Phase::Down => {
+                d.data = 0.0;
+                return (None, None, None);
+            }
+            Phase::Move => {
+                if moved {
+                    d.data = 1.0;
+                }
+                return (None, None, None);
+            }
+            Phase::Up if d.cancelled() || d.data != 0.0 || moved => return (None, None, None),
+            Phase::Up => {
+                st.press_line(f, at, tx.mods().shift);
+                let unselect = st.unselecting();
+                let sel = st.release_line();
+                let ph = unselect.map_or(DiffSelectPhase::Ended(sel), DiffSelectPhase::SingleLineReclick);
+                let active = (!matches!(ph, DiffSelectPhase::SingleLineReclick(_)) && before != sel).then_some(sel);
+                return (Some(sel), active, Some(ph));
+            }
+        }
+    }
     match d.phase {
         Phase::Down => st.press_line(f, at, tx.mods().shift),
         Phase::Move => {

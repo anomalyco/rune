@@ -427,3 +427,42 @@ fn split_hover_tracking_distinguishes_sides_and_rows_with_compact_keys() {
     assert!(st.hover_text(Side::New, k6, true));
     assert_eq!(st.copy_side(), Side::New);
 }
+
+#[test]
+fn line_numbers_yield_vertical_touch_and_respect_select_by_numbers() {
+    struct App {
+        diff: DiffState,
+        selectable: bool,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
+            .select_by_numbers(s.selectable)
+            .build(s, &k)
+    }
+
+    let diff = DiffState::new(vec![FileDiff::from_texts("a.rs", "old\n", "new\n")]);
+    let mut rt = Runtime::new(App { diff, selectable: true }, view, (800.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    settle(&mut rt);
+
+    let drag_axes: Vec<Option<bool>> = rt
+        .core()
+        .tree
+        .iter_nodes()
+        .filter(|n| n.path.contains("/gutter/") && n.handlers.on_drag.is_some())
+        .map(|n| n.handlers.touch_drag_axis)
+        .collect();
+    assert!(!drag_axes.is_empty(), "expected line-number drag handlers by default");
+    assert!(drag_axes.iter().all(|&a| a == Some(true)), "line numbers must yield vertical touch swipes");
+
+    rt.update(|s, _| s.selectable = false);
+    rt.frame(0.0);
+    settle(&mut rt);
+    let any_drag = rt
+        .core()
+        .tree
+        .iter_nodes()
+        .any(|n| n.path.contains("/gutter/") && n.handlers.on_drag.is_some());
+    assert!(!any_drag, "select_by_numbers(false) must omit line-number drag handlers");
+}

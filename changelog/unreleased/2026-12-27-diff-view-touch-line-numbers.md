@@ -1,0 +1,1 @@
+- `DiffView`: vertical touch swipes starting on line numbers now scroll the diff instead of drag-selecting lines (touch selects only on a tap; mouse drag selection is unchanged). Added `DiffView::select_by_numbers(bool)` (default `true`) to disable line-number selection and its pointer cursor. Fixes #12172.
