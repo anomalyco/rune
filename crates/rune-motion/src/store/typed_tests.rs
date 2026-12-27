@@ -897,3 +897,87 @@ fn is_node_animating_and_fused_fingerprint_match_across_active_counts() {
     store.remove(frame_only, prop::FRAME);
     assert_eq!(store.node_animating_and_fingerprint_except(frame_only, prop::FRAME.id), (false, fp));
 }
+
+#[test]
+fn pending_tail_keeps_keyframes_linear_and_preserves_order_drain_cancel_and_compact() {
+    use crate::keyframes::Keyframes;
+    use crate::value::Rect;
+
+    let mut store = AnimationStore::new();
+    let n = NodeId(1);
+    let end_rect = Rect::new(10.0, 20.0, 30.0, 40.0);
+    let kf = Keyframes::new()
+        .linear(Rect::new(1.0, 2.0, 3.0, 4.0), 0.01)
+        .linear(end_rect, 0.01)
+        .repeat(2_048);
+
+    lanes::reset_pending_push_hops();
+    let id = store.play_keyframes(n, prop::FRAME, &kf).unwrap();
+    assert_eq!(lanes::pending_push_hops(), 0, "monotonic keyframe scheduling must append at tail in O(K)");
+    assert_eq!(store.target(n, prop::FRAME), Some(end_rect));
+    let l0 = store.t_lane0[id.index_usize()] as usize;
+    for l in l0..l0 + 4 {
+        let tail = store.l_pending_tail[l];
+        assert_ne!(tail, NONE);
+        assert_eq!(store.pending[tail as usize].next, NONE);
+    }
+    let pool_len = store.pending.len();
+    assert_eq!(pool_len, 4_096 * 4);
+
+    // Re-scheduling splices all 4_096 * 4 nodes back onto `pending_free` and reuses them in place.
+    let kf2 = Keyframes::new().linear(Rect::new(5.0, 6.0, 7.0, 8.0), 0.01).repeat(4_096);
+    lanes::reset_pending_push_hops();
+    store.play_keyframes(n, prop::FRAME, &kf2).unwrap();
+    assert_eq!(lanes::pending_push_hops(), 0);
+    assert_eq!(store.pending.len(), pool_len, "cancel_pending must recycle all spliced nodes");
+    assert_eq!(store.target(n, prop::FRAME), Some(Rect::new(5.0, 6.0, 7.0, 8.0)));
+    store.tick_at(100.0);
+    assert!(store.is_settled(id));
+    assert_eq!(store.get(n, prop::FRAME), Some(Rect::new(5.0, 6.0, 7.0, 8.0)));
+    for l in l0..l0 + 4 {
+        assert_eq!(store.l_pending[l], NONE);
+        assert_eq!(store.l_pending_tail[l], NONE);
+    }
+
+    // Out-of-order insertion (head, middle, equal-time tie, tail), partial/full drain, and active compact.
+    let mut store = AnimationStore::new();
+    let n2 = NodeId(2);
+    let id2 = store.set(n2, TEST_X, 0.0);
+    let t2 = id2.index_usize();
+    store.schedule(t2, 0, 2.0, 20.0, Curve::Instant, Blend::Merge, None);
+    store.schedule(t2, 0, 5.0, 50.0, Curve::Instant, Blend::Merge, None);
+    store.schedule(t2, 0, 5.0, 55.0, Curve::Instant, Blend::Merge, None); // equal-time tie stays after 50.0
+    store.schedule(t2, 0, 1.0, 10.0, Curve::Instant, Blend::Merge, None); // head insert
+    store.schedule(t2, 0, 3.0, 30.0, Curve::Instant, Blend::Merge, None); // middle insert
+    store.schedule(t2, 0, 6.0, 60.0, Curve::Instant, Blend::Merge, None); // tail append after out-of-order
+    store.commit_scheduled(t2, 6.0, 0);
+    assert_eq!(store.target(n2, TEST_X), Some(60.0));
+
+    // Trigger active-lane compaction (`compact_active_lanes`) while pending nodes are live.
+    for k in 10..200_u64 {
+        store.set(NodeId(k), TEST_X, k as f32);
+    }
+    for k in 10..200_u64 {
+        store.remove_node(NodeId(k));
+    }
+    assert_eq!(store.compact_with_remap(), None);
+    let l = store.t_lane0[t2] as usize;
+    let tail = store.l_pending_tail[l];
+    assert_ne!(tail, NONE);
+    assert_eq!(store.pending[tail as usize].next, NONE);
+    assert_eq!(store.target(n2, TEST_X), Some(60.0));
+
+    // Partial drains preserve tail; final drain clears both head and tail.
+    for (at, expected) in [(1.0, 10.0), (2.0, 20.0), (3.0, 30.0), (5.0, 55.0)] {
+        store.tick_at(at);
+        assert_eq!(store.get(n2, TEST_X), Some(expected));
+        assert_ne!(store.l_pending[l], NONE);
+        assert_ne!(store.l_pending_tail[l], NONE);
+        assert_eq!(store.target(n2, TEST_X), Some(60.0));
+    }
+    store.tick_at(6.0);
+    assert_eq!(store.get(n2, TEST_X), Some(60.0));
+    assert!(store.is_settled(id2));
+    assert_eq!(store.l_pending[l], NONE);
+    assert_eq!(store.l_pending_tail[l], NONE);
+}

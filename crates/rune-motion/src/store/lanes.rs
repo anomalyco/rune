@@ -1,5 +1,8 @@
 //! Lane segments, additive layer stacks, delayed pending queues, settling and track lifecycle.
 
+#[cfg(test)]
+use std::cell::Cell;
+
 use super::{AnimationStore, Extra, META_REFLOW, MotionEvent, NONE, Pending};
 use crate::curve::{Blend, Curve};
 use crate::layer::{Eps, Kind, Layer, proportional_tween};
@@ -7,6 +10,21 @@ use crate::props::NodeId;
 
 /// Most additive layers a lane keeps before it collapses them into one merged segment.
 const MAX_ADDITIVE: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    static PENDING_PUSH_HOPS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_pending_push_hops() {
+    PENDING_PUSH_HOPS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn pending_push_hops() -> usize {
+    PENDING_PUSH_HOPS.with(Cell::get)
+}
 
 impl AnimationStore {
     /// Starts a new segment on lane `l` at time `at` from its exact state there, returning its
@@ -159,13 +177,12 @@ impl AnimationStore {
     }
 
     pub(super) fn final_target(&self, l: usize) -> f32 {
-        let mut p = self.l_pending[l];
-        let mut target = self.l_target[l];
-        while p != NONE {
-            target = self.pending[p as usize].target;
-            p = self.pending[p as usize].next;
+        let tail = self.l_pending_tail[l];
+        if tail != NONE {
+            self.pending[tail as usize].target
+        } else {
+            self.l_target[l]
         }
-        target
     }
 
     pub(super) fn apply_due(&mut self, t: usize, now: f64) {
@@ -180,6 +197,9 @@ impl AnimationStore {
                 }
                 let ev = self.pending[p as usize];
                 self.l_pending[l] = ev.next;
+                if ev.next == NONE {
+                    self.l_pending_tail[l] = NONE;
+                }
                 self.pending[p as usize].next = self.pending_free;
                 self.pending_free = p;
                 let vel = if ev.velocity.is_nan() { None } else { Some(ev.velocity) };
@@ -262,16 +282,8 @@ impl AnimationStore {
         self.record_touch(m.node, m.prop, m.class);
     }
 
-    pub(super) fn push_pending(&mut self, l: usize, mut ev: Pending) {
-        // Keep the lane's list sorted by time.
-        let mut prev = NONE;
-        let mut cur = self.l_pending[l];
-        while cur != NONE && self.pending[cur as usize].at <= ev.at {
-            prev = cur;
-            cur = self.pending[cur as usize].next;
-        }
-        ev.next = cur;
-        let idx = if self.pending_free != NONE {
+    fn alloc_pending(&mut self, ev: Pending) -> u32 {
+        if self.pending_free != NONE {
             let i = self.pending_free;
             self.pending_free = self.pending[i as usize].next;
             self.pending[i as usize] = ev;
@@ -279,11 +291,44 @@ impl AnimationStore {
         } else {
             self.pending.push(ev);
             (self.pending.len() - 1) as u32
-        };
+        }
+    }
+
+    pub(super) fn push_pending(&mut self, l: usize, mut ev: Pending) {
+        // Keep the lane's list sorted by time; fast-path monotonic appends in O(1) via the tail.
+        let tail = self.l_pending_tail[l];
+        if tail == NONE {
+            debug_assert_eq!(self.l_pending[l], NONE);
+            ev.next = NONE;
+            let idx = self.alloc_pending(ev);
+            self.l_pending[l] = idx;
+            self.l_pending_tail[l] = idx;
+            return;
+        }
+        if self.pending[tail as usize].at <= ev.at {
+            ev.next = NONE;
+            let idx = self.alloc_pending(ev);
+            self.pending[tail as usize].next = idx;
+            self.l_pending_tail[l] = idx;
+            return;
+        }
+        let mut prev = NONE;
+        let mut cur = self.l_pending[l];
+        while cur != NONE && self.pending[cur as usize].at <= ev.at {
+            #[cfg(test)]
+            PENDING_PUSH_HOPS.with(|c| c.set(c.get() + 1));
+            prev = cur;
+            cur = self.pending[cur as usize].next;
+        }
+        ev.next = cur;
+        let idx = self.alloc_pending(ev);
         if prev == NONE {
             self.l_pending[l] = idx;
         } else {
             self.pending[prev as usize].next = idx;
+        }
+        if cur == NONE {
+            self.l_pending_tail[l] = idx;
         }
     }
 
@@ -326,14 +371,16 @@ impl AnimationStore {
     }
 
     pub(super) fn cancel_pending(&mut self, l: usize) {
-        let mut p = self.l_pending[l];
-        while p != NONE {
-            let next = self.pending[p as usize].next;
-            self.pending[p as usize].next = self.pending_free;
-            self.pending_free = p;
-            p = next;
+        let head = self.l_pending[l];
+        if head != NONE {
+            let tail = self.l_pending_tail[l];
+            debug_assert_ne!(tail, NONE);
+            debug_assert_eq!(self.pending[tail as usize].next, NONE);
+            self.pending[tail as usize].next = self.pending_free;
+            self.pending_free = head;
+            self.l_pending[l] = NONE;
+            self.l_pending_tail[l] = NONE;
         }
-        self.l_pending[l] = NONE;
     }
 
     fn alloc_extra(&mut self, e: Extra) -> u32 {
