@@ -566,6 +566,17 @@ pub fn set_standard_menu_action_handler(
     let _ = handler;
 }
 
+/// Registers the `validateMenuItem:` callback handled natively by `RuneView`.
+#[cfg(target_os = "macos")]
+pub fn set_standard_menu_validator(
+    validator: Option<fn(&rune_objc::app_kit::NSView, &rune_objc::app_kit::NSMenuItem) -> bool>,
+) {
+    #[cfg(feature = "macos")]
+    crate::macos::hooks::set_standard_menu_validator(validator);
+    #[cfg(not(feature = "macos"))]
+    let _ = validator;
+}
+
 /// Registers the Dock menu provider invoked by `RuneApplicationDelegate::applicationDockMenu:`.
 #[cfg(target_os = "macos")]
 pub fn set_dock_menu_provider(

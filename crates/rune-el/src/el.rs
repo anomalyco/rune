@@ -144,7 +144,7 @@ pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpan
 #[doc(hidden)]
 pub use tx::{SharedWindowOpen, SharedWindowRequest};
 #[doc(hidden)] pub use tx::{Commit, ElementsReadFn, FocusAsk, FrameDamageReadFn, GpuResourcesRead, LayoutReadFn, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualGuard, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, PickRead, PresentedReadFn, SelectRequest, SubtreeCaptureFn, SubtreeCaptureRequest, SubtreeCaptureTarget, TraceCalls, innermost_hover_key, normalize_wake_deadline};
-pub use tx::{AppHideRequest, DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, InputCause, PressActivation, ScrollFling, ScrollGlide, Shell, SubtreeCaptureOptions, Tx, WakeKey, WheelForward};
+pub use tx::{AppHideRequest, DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, InputCause, PressActivation, ScrollFling, ScrollGlide, Shell, StandardUndoItem, StandardUndoState, SubtreeCaptureOptions, Tx, WakeKey, WheelForward};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use virtual_list::{ScrollAnchor, VirtualFill};

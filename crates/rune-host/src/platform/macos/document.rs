@@ -99,3 +99,16 @@ impl DocumentTarget for NSWindow {
         apply_document_edited_to(&*window, edited);
     }
 }
+
+/// Syncs the focused editable text field's `(can_undo, can_redo)` state and the window's
+/// `Tx::set_standard_undo_state` override for `RuneView::validateMenuItem:`.
+#[doc(hidden)] pub fn sync_standard_undo_state(
+    window: &winit::window::Window,
+    text_history: Option<(bool, bool)>,
+    window_override: Option<&rune_el::StandardUndoState>,
+) {
+    if let Some(view) = super::geometry::rune_content_view(window) {
+        let addr = std::ptr::from_ref::<rune_objc::app_kit::NSView>(&*view).addr();
+        crate::app::menu::undo::set_view_standard_undo_state(addr, text_history, window_override);
+    }
+}

@@ -576,12 +576,10 @@ impl RuneView {
                     add_m!(b, sel!(mouseDownCanMoveWindow), imp_mouse_down_can_move, FnB0, ENC_BOOL_0);
                     add_m!(b, sel!(hitTest:), imp_hit_test, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, NSPoint) -> *mut NSView, ENC_OBJ_PT);
                     add_m!(b, sel!(respondsToSelector:), imp_responds_to, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, Sel) -> BOOL, ENC_BOOL_SEL);
-                    for s in [
-                        sel!(undo:), sel!(redo:), sel!(cut:), sel!(copy:),
-                        sel!(paste:), sel!(selectAll:), sel!(performMiniaturize:), sel!(performClose:),
-                    ] {
+                    for s in [sel!(undo:), sel!(redo:), sel!(cut:), sel!(copy:), sel!(paste:), sel!(selectAll:), sel!(performMiniaturize:), sel!(performClose:)] {
                         add_m!(b, s, imp_menu_action, FnVObj, ENC_VOID_1);
                     }
+                    add_m!(b, sel!(validateMenuItem:), super::hooks::imp_validate_menu_item, FnDragB, ENC_BOOL_OBJ);
                     add_m!(b, sel!(draggingEntered:), imp_drag_entered, FnDrag, ENC_USIZE_OBJ);
                     add_m!(b, sel!(draggingUpdated:), imp_drag_updated, FnDrag, ENC_USIZE_OBJ);
                     add_m!(b, sel!(draggingExited:), imp_drag_exited, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject), ENC_VOID_1);

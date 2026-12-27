@@ -31,6 +31,7 @@ mod scoped_pointer;
 mod scroll;
 #[cfg(any(test, feature = "test-support"))]
 mod test_support;
+mod undo;
 mod wake;
 mod window;
 
@@ -55,6 +56,7 @@ pub use keys::InputCause;
 #[doc(hidden)] pub use keys::{InputVisualGuard, InputVisualSnapshot, InputVisualSource};
 pub use press::PressActivation;
 pub use scroll::{ScrollFling, ScrollGlide, WheelForward};
+pub use undo::{StandardUndoItem, StandardUndoState};
 pub use wake::WakeKey;
 #[doc(hidden)] pub use wake::{KeyedWake, KeyedWakeOp, normalize_wake_deadline};
 pub use window::FullScreenRequest;

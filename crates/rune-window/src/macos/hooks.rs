@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use rune_objc::app_kit::{
-    NSApplication, NSCursor, NSEvent, NSEventModifierFlags, NSMenu, NSView, NSWindow,
+    NSApplication, NSCursor, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSView, NSWindow,
 };
 use rune_objc::foundation::NSArray;
 use rune_objc::{AnyObject, Block, NSPoint, NSString, Retained, Sel, msg_send, sel};
@@ -45,9 +45,11 @@ pub(crate) type WillTerminateDeferHandler = fn() -> bool;
 pub(crate) type ContinueUserActivityHandler = fn(&AnyObject) -> bool;
 pub(crate) type RemoteNotificationHandler = fn(Option<&AnyObject>);
 pub(crate) type StandardMenuActionHandler = fn(&NSView, Sel);
+pub(crate) type StandardMenuValidator = fn(&NSView, &NSMenuItem) -> bool;
 
 thread_local! {
     static STANDARD_MENU_HANDLER: Cell<Option<StandardMenuActionHandler>> = const { Cell::new(None) };
+    static STANDARD_MENU_VALIDATOR: Cell<Option<StandardMenuValidator>> = const { Cell::new(None) };
     static DOCK_MENU_PROVIDER: RefCell<Option<DockMenuProvider>> = const { RefCell::new(None) };
     static REOPEN_HANDLER: RefCell<Option<ReopenHandler>> = const { RefCell::new(None) };
     static SHOULD_TERMINATE_HANDLER: Cell<Option<ShouldTerminateHandler>> = const { Cell::new(None) };
@@ -102,6 +104,33 @@ pub(crate) fn has_standard_menu_handler() -> bool {
 pub(crate) fn invoke_standard_menu_handler(view: &NSView, selector: Sel) {
     if let Some(handler) = STANDARD_MENU_HANDLER.get() {
         handler(view, selector);
+    }
+}
+
+pub(crate) fn set_standard_menu_validator(validator: Option<StandardMenuValidator>) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    STANDARD_MENU_VALIDATOR.set(validator);
+}
+
+/// `-[RuneView validateMenuItem:]` (`NSMenuItemValidation`).
+///
+/// # Safety
+/// Called by AppKit on the main thread with a live `RuneView` receiver and `NSMenuItem` argument.
+pub(crate) unsafe extern "C-unwind" fn imp_validate_menu_item(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    item: *const AnyObject,
+) -> rune_objc::BOOL {
+    let Some(validator) = STANDARD_MENU_VALIDATOR.get() else {
+        return rune_objc::YES;
+    };
+    // SAFETY: AppKit passes a live `RuneView` (`NSView` subclass) and `NSMenuItem` on the main thread.
+    let (view, item) = unsafe { (this.cast::<NSView>().as_ref(), item.cast::<NSMenuItem>().as_ref()) };
+    match (view, item) {
+        (Some(v), Some(i)) => rune_objc::objc_bool(validator(v, i)),
+        _ => rune_objc::YES,
     }
 }
 

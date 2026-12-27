@@ -53,6 +53,7 @@ thread_local! {
     default_macos::add_standard_objc(&app);
     SETTLES.with(|s| s.set(crate::platform::macos::launching()));
     winit::platform::macos::set_standard_menu_action_handler(Some(handle_standard_action));
+    winit::platform::macos::set_standard_menu_validator(Some(validate_standard_item));
 }
 
 /// Each turn of the event loop. The standard items made while AppKit still launched the app
@@ -149,6 +150,31 @@ fn handle_standard_action(view: &NSView, selector: Sel) {
     {
         eprintln!("rune: standard menu action panicked");
     }
+}
+
+fn validate_standard_item(view: &NSView, item: &rune_objc::app_kit::NSMenuItem) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: AppKit invokes `validateMenuItem:` on the main thread with a live `NSMenuItem`.
+        let action: Option<Sel> = unsafe { msg_send![item, action] };
+        let Some(std_item) = action
+            .and_then(|s| s.name().to_str().ok())
+            .and_then(standard::by_action)
+        else {
+            return true;
+        };
+        let is_redo = match std_item.role {
+            standard::Role::Undo => false,
+            standard::Role::Redo => true,
+            _ => return true,
+        };
+        let default_title = crate::labels::label(std_item.label());
+        let view_addr = ptr::from_ref(view).addr();
+        let (enabled, title) =
+            crate::app::menu::undo::resolve_for_view(view_addr, is_redo, &default_title);
+        item.set_title(&NSString::from_str(&title));
+        enabled
+    }))
+    .unwrap_or(true)
 }
 
 unsafe fn perform(view: &NSView, item: &Standard) {

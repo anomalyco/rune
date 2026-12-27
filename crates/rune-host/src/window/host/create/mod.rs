@@ -289,6 +289,9 @@ impl Host {
             let rt = self.app.rt_mut();
             rt.host.represented_file.mark_applied();
             rt.host.document_edited.mark_applied();
+            rt.host.standard_undo_state.mark_applied();
+            let win_undo = rt.host.standard_undo_state.current().and_then(Option::as_ref);
+            crate::platform::macos::document::sync_standard_undo_state(&window, None, win_undo);
         }
         window.set_ime_allowed(false);
         self.ime.clear();

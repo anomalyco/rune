@@ -43,7 +43,7 @@ impl RuntimeCore {
 
     /// Inspects `(can_undo, can_redo)` on the live focused editable `TextEdit`.
     /// Returns `None` when no editable non-secure field is focused.
-    fn focused_edit_history(&self, app: &mut dyn AppDriver) -> Option<(bool, bool)> {
+    #[doc(hidden)] pub fn focused_edit_history(&self, app: &mut dyn AppDriver) -> Option<(bool, bool)> {
         if self.focused_input_disabled() || self.focused_input_read_only() {
             return None;
         }

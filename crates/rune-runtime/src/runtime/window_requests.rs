@@ -159,7 +159,7 @@ use presentation::FitHold;
     /// macOS document path (`MacWindowOptions::represented_file`, `Tx::set_represented_file`).
     #[doc(hidden)] pub represented_file: Latched<Option<std::path::PathBuf>>,
     /// macOS document edited dot (`MacWindowOptions::document_edited`, `Tx::set_document_edited`).
-    #[doc(hidden)] pub document_edited: Latched<bool>,
+    #[doc(hidden)] pub document_edited: Latched<bool>, #[doc(hidden)] pub standard_undo_state: Latched<Option<rune_el::StandardUndoState>>,
     /// Web `beforeunload` dirty-state guard (`App::confirm_leave`, `Tx::set_confirm_leave`).
     #[doc(hidden)] pub confirm_leave: Latched<bool>,
     /// Per-screen mobile system chrome (`App::system_chrome`, `Tx::set_system_chrome`, `WindowHandle::set_system_chrome`).
@@ -463,7 +463,7 @@ impl HostState {
             has_on_frame_landed: false,
 
             represented_file: Default::default(),
-            document_edited: Default::default(),
+            document_edited: Default::default(), standard_undo_state: Default::default(),
             confirm_leave: Default::default(),
             system_chrome: Default::default(),
             system_chrome_cell: Rc::new(std::cell::Cell::new(crate::SystemChrome::default())),
