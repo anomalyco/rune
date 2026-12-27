@@ -194,7 +194,7 @@ pub struct SkippedStatement {
     pub statement: String,
 }
 
-thread_local! {
+rune::tls::thread_local! {
     #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
     static SKIPPED_COLLECTOR: RefCell<Option<Vec<SkippedStatement>>> = const { RefCell::new(None) };
 }
