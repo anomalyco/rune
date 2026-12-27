@@ -506,21 +506,33 @@ impl RenderPass<'_> {
     }
 
     fn with_raw_pass(&mut self, f: impl FnOnce(&mut super::super::command::VulkanRenderPass<'_>, &ErrorHub)) {
+        // Restores occlusion-query state on return or unwind without running `VulkanRenderPass::drop`.
+        struct Restore<'a, 'e> {
+            temp: core::mem::ManuallyDrop<super::super::command::VulkanRenderPass<'e>>,
+            qs: &'a mut Option<VulkanQuerySet>,
+            active: &'a mut Option<u32>,
+        }
+        impl Drop for Restore<'_, '_> {
+            fn drop(&mut self) {
+                *self.qs = self.temp.occlusion_query_set.take();
+                *self.active = self.temp.active_occlusion_query.take();
+            }
+        }
         if !self.active { return; }
         let Some(slot) = self.slot.as_ref() else { return };
         let mut guard = lock_unpoison(&slot.enc);
         let Some(enc) = guard.as_mut() else { return };
-        let mut temp = super::super::command::VulkanRenderPass {
-            encoder: enc,
-            occlusion_query_set: self.occlusion_query_set.take(),
-            active_occlusion_query: self.active_occlusion_query.take(),
-            end_timestamp: None,
+        let mut restore = Restore {
+            temp: core::mem::ManuallyDrop::new(super::super::command::VulkanRenderPass {
+                encoder: enc,
+                occlusion_query_set: self.occlusion_query_set.take(),
+                active_occlusion_query: self.active_occlusion_query.take(),
+                end_timestamp: None,
+            }),
+            qs: &mut self.occlusion_query_set,
+            active: &mut self.active_occlusion_query,
         };
-        f(&mut temp, &self.hub);
-        self.occlusion_query_set = temp.occlusion_query_set.take();
-        self.active_occlusion_query = temp.active_occlusion_query.take();
-        // Do not run `VulkanRenderPass::drop` (which ends the render pass); `exports::RenderPass::drop` ends it.
-        core::mem::forget(temp);
+        f(&mut restore.temp, &self.hub);
     }
 
     pub fn set_pipeline(&mut self, pipeline: &RenderPipeline) {
@@ -638,6 +650,7 @@ impl Drop for RenderPass<'_> {
         if !self.active { return; }
         self.active = false;
         let Some(slot) = self.slot.take() else { return };
+        let (mut unclosed_query, mut ts_err) = (false, None);
         let had_enc = {
             let mut guard = lock_unpoison(&slot.enc);
             if let Some(enc) = guard.as_mut() {
@@ -645,7 +658,7 @@ impl Drop for RenderPass<'_> {
                     // SAFETY: closes an unclosed occlusion query before ending the render pass (VUID-07004).
                     unsafe { enc.shared.raw.cmd_end_query(enc.active, qs.raw(), index) };
                     enc.record_cmd(1);
-                    self.hub.report_validation("RenderPass ended with an active occlusion query (missing end_occlusion_query)");
+                    unclosed_query = true;
                 }
                 // SAFETY: closes the render pass opened by `CommandEncoder::begin_render_pass`.
                 unsafe { enc.shared.raw.cmd_end_render_pass(enc.active) };
@@ -653,12 +666,16 @@ impl Drop for RenderPass<'_> {
                 enc.pass_binds.reset();
                 enc.flush_post_pass_transitions();
                 if let Some((qs, idx)) = self.end_timestamp.take() {
-                    if let Err(err) = enc.write_timestamp(&qs, idx) { report_vk_error(&self.hub, &err); }
+                    ts_err = enc.write_timestamp(&qs, idx).err();
                 }
                 true
             } else { false }
         };
         if had_enc { slot.active_pass.store(false, Ordering::Release); }
+        if unclosed_query {
+            self.hub.report_validation("RenderPass ended with an active occlusion query (missing end_occlusion_query)");
+        }
+        if let Some(err) = ts_err { report_vk_error(&self.hub, &err); }
     }
 }
 
@@ -693,12 +710,11 @@ impl ComputePass<'_> {
         let Some(slot) = self.slot.as_ref() else { return };
         let mut guard = lock_unpoison(&slot.enc);
         let Some(enc) = guard.as_mut() else { return };
-        let mut temp = super::super::command::VulkanComputePass {
+        let mut temp = core::mem::ManuallyDrop::new(super::super::command::VulkanComputePass {
             encoder: enc,
             end_timestamp: None,
-        };
+        });
         f(&mut temp, &self.hub);
-        core::mem::forget(temp);
     }
 
     pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) {
@@ -756,18 +772,20 @@ impl Drop for ComputePass<'_> {
         if !self.active { return; }
         self.active = false;
         let Some(slot) = self.slot.take() else { return };
+        let mut ts_err = None;
         let had_enc = {
             let mut guard = lock_unpoison(&slot.enc);
             if let Some(enc) = guard.as_mut() {
                 enc.pass_binds.reset();
                 enc.flush_post_pass_transitions();
                 if let Some((qs, idx)) = self.end_timestamp.take() {
-                    if let Err(err) = enc.write_timestamp(&qs, idx) { report_vk_error(&self.hub, &err); }
+                    ts_err = enc.write_timestamp(&qs, idx).err();
                 }
                 true
             } else { false }
         };
         if had_enc { slot.active_pass.store(false, Ordering::Release); }
+        if let Some(err) = ts_err { report_vk_error(&self.hub, &err); }
     }
 }
 
