@@ -11,6 +11,7 @@ fn discriminants_aliases_names_and_blend_conversion_roundtrip() {
     assert_eq!(BlendMode::default(), BlendMode::Normal);
     assert_eq!(BlendMode::SRC_OVER, BlendMode::Normal);
     assert_eq!(BlendMode::ADD, BlendMode::PlusLighter);
+    assert_eq!(BlendMode::PLUS, BlendMode::PlusLighter);
     assert_eq!(BlendMode::from(Blend::SourceOver), BlendMode::Normal);
     assert_eq!(BlendMode::from(Blend::PlusLighter), BlendMode::PlusLighter);
     assert_eq!(BlendMode::from_u8(BlendMode::COUNT as u8), None);
@@ -110,7 +111,52 @@ fn premul_float_equations_match_exact_math_for_every_mode() {
     assert!(approx4(BlendMode::DstAtop.blend_premul_unorm(s_op, d_op), d_op, 1e-6));
     assert!(approx4(BlendMode::Modulate.blend_premul_unorm(s_op, d_op), [0.30, 0.10, 0.40, 1.0], 1e-6));
     assert!(approx4(BlendMode::Difference.blend_premul_unorm(s_op, d_op), [0.10, 0.30, 0.30, 1.0], 1e-6));
+    assert!(approx4(BlendMode::Exclusion.blend_premul_f32(s, d), [0.44, 0.44, 0.58, 0.90], 1e-6));
+    assert!(approx4(BlendMode::Exclusion.blend_premul_unorm(s_op, d_op), [0.50, 0.50, 0.50, 1.0], 1e-6));
+    assert!(approx4(BlendMode::Overlay.blend_premul_unorm(s_op, d_op), [0.60, 0.20, 0.80, 1.0], 1e-6));
+    assert!(approx4(BlendMode::HardLight.blend_premul_unorm(s_op, d_op), [0.60, 0.20, 0.80, 1.0], 1e-6));
+    assert!(approx4(BlendMode::ColorDodge.blend_premul_unorm([0.5, 0.0, 1.0, 1.0], [0.25, 0.4, 0.0, 1.0]), [0.5, 0.4, 0.0, 1.0], 1e-6));
+    assert!(approx4(BlendMode::ColorDodge.blend_premul_unorm([1.0, 0.8, 0.2, 1.0], [0.5, 0.5, 0.4, 1.0]), [1.0, 1.0, 0.5, 1.0], 1e-6));
+    assert!(approx4(BlendMode::ColorBurn.blend_premul_unorm([0.5, 0.0, 0.0, 1.0], [0.75, 0.4, 1.0, 1.0]), [0.5, 0.0, 1.0, 1.0], 1e-6));
+    assert!(approx4(BlendMode::SoftLight.blend_premul_unorm([0.5, 0.25, 0.75, 1.0], [0.4, 0.5, 0.25, 1.0]), [0.4, 0.375, 0.375, 1.0], 1e-6));
+    // SoftLight low-backdrop branch (cd <= 0.25) matches W3C polynomial and is continuous at 0.25.
+    let sl_low = BlendMode::SoftLight.blend_premul_unorm([1.0, 1.0, 1.0, 1.0], [0.1, 0.25, 0.64, 1.0]);
+    assert!(approx4(sl_low, [0.296, 0.5, 0.8, 1.0], 1e-6));
+    // Non-separable HSL modes preserve expected luminance / saturation / hue invariants.
+    let lum = |c: [f32; 4]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+    let hsl_s = [0.8f32, 0.2, 0.4, 1.0];
+    let hsl_d = [0.2f32, 0.6, 0.9, 1.0];
+    assert!((lum(BlendMode::Hue.blend_premul_unorm(hsl_s, hsl_d)) - lum(hsl_d)).abs() <= 1e-5);
+    assert!((lum(BlendMode::Saturation.blend_premul_unorm(hsl_s, hsl_d)) - lum(hsl_d)).abs() <= 1e-5);
+    assert!((lum(BlendMode::Color.blend_premul_unorm(hsl_s, hsl_d)) - lum(hsl_d)).abs() <= 1e-5);
+    assert!((lum(BlendMode::Luminosity.blend_premul_unorm(hsl_s, hsl_d)) - lum(hsl_s)).abs() <= 1e-5);
+    // Zero-saturation source yields achromatic gray at dst luminance for Saturation and Color.
+    let gray_d = lum(hsl_d);
+    assert!(approx4(BlendMode::Saturation.blend_premul_unorm([0.5, 0.5, 0.5, 1.0], hsl_d), [gray_d, gray_d, gray_d, 1.0], 1e-5));
+    assert!(approx4(BlendMode::Color.blend_premul_unorm([0.5, 0.5, 0.5, 1.0], hsl_d), [gray_d, gray_d, gray_d, 1.0], 1e-5));
+    // Translucent non-separable and separable modes stay in [0, out_a] and match source-over alpha.
+    for mode in [
+        BlendMode::Overlay,
+        BlendMode::ColorDodge,
+        BlendMode::ColorBurn,
+        BlendMode::HardLight,
+        BlendMode::SoftLight,
+        BlendMode::Hue,
+        BlendMode::Saturation,
+        BlendMode::Color,
+        BlendMode::Luminosity,
+    ] {
+        assert!(mode.reads_backdrop(), "{mode:?} must read backdrop");
+        let out = mode.blend_premul_unorm(s, d);
+        assert!((out[3] - 0.90).abs() <= 1e-6, "{mode:?} alpha");
+        for ch in 0..3 {
+            assert!(out[ch] >= 0.0 && out[ch] <= out[3] + 1e-6, "{mode:?} premul bound ch={ch}: {out:?}");
+        }
+        // Transparent destination yields source unchanged.
+        assert!(approx4(mode.blend_premul_unorm(s, [0.0; 4]), s, 1e-6), "{mode:?} over empty dst");
+    }
     assert!(BlendMode::Difference.reads_backdrop());
+    assert!(!BlendMode::Exclusion.reads_backdrop());
     assert!(!BlendMode::Normal.reads_backdrop());
 
     // Semi-transparent gradient stop over solid white mask glyph: SrcIn produces exact src * mask.a

@@ -189,7 +189,7 @@ fn wgpu_blend_state_presets_match_exact_math_and_webgpu_rules() {
             rune_gpu::BlendFactor::SrcAlpha,
             "{mode:?} alpha must use premultiplied One, not BlendComponent::OVER"
         );
-        if mode.reads_backdrop() {
+        if mode == BlendMode::Difference {
             // Fixed-function fallback is exclusion (S + D - 2*S*D), exact on black/white endpoints.
             for &(src, dst) in &[
                 ([1.0, 1.0, 1.0, 1.0], [0.2, 0.5, 0.8, 1.0]),
@@ -202,6 +202,12 @@ fn wgpu_blend_state_presets_match_exact_math_and_webgpu_rules() {
                     assert!((gpu_eval[ch] - cpu_eval[ch]).abs() <= 1e-6, "{mode:?} fallback ch={ch}");
                 }
             }
+            continue;
+        }
+        if mode.reads_backdrop() {
+            // Remaining programmable modes fall back to premultiplied source-over when a pass
+            // cannot split or runtime WGSL is unavailable; splittable plain layers run exact WGSL.
+            assert_eq!(state, rune_gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING, "{mode:?} fallback");
             continue;
         }
         for &(src, dst) in test_pairs {

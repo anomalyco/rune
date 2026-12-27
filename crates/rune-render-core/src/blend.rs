@@ -163,10 +163,11 @@ pub fn blend_mode_state(mode: BlendMode) -> rune_gpu::BlendState {
                 operation: rune_gpu::BlendOperation::Add,
             },
         },
-        // Fixed-function exclusion fallback (`S + D - 2 * S * D`) used when a pass cannot split,
-        // runtime WGSL is unavailable, or a layer uses a specialized composite pipeline. Exact
-        // wherever either side is black or white; splittable plain layers use `layers::difference`.
-        BlendMode::Difference => rune_gpu::BlendState {
+        // Exact for `Exclusion` (`S * (1 - D) + D * (1 - S) = S + D - 2 * S * D` for all `Sa, Da`).
+        // Also serves as the fixed-function fallback for `Difference` when a pass cannot split,
+        // runtime WGSL is unavailable, or a layer uses a specialized composite pipeline (exact
+        // wherever either side is black or white; splittable plain layers use `layers::difference`).
+        BlendMode::Difference | BlendMode::Exclusion => rune_gpu::BlendState {
             color: rune_gpu::BlendComponent {
                 src_factor: rune_gpu::BlendFactor::OneMinusDst,
                 dst_factor: rune_gpu::BlendFactor::OneMinusSrc,
@@ -174,6 +175,18 @@ pub fn blend_mode_state(mode: BlendMode) -> rune_gpu::BlendState {
             },
             alpha: PREMUL_ALPHA_OVER,
         },
+        // Programmable W3C/Skia modes: splittable plain layers execute exact math via
+        // `layers::difference`; borrowed passes, builds without runtime WGSL, and specialized
+        // composite pipelines fall back to premultiplied source-over.
+        BlendMode::Overlay
+        | BlendMode::ColorDodge
+        | BlendMode::ColorBurn
+        | BlendMode::HardLight
+        | BlendMode::SoftLight
+        | BlendMode::Hue
+        | BlendMode::Saturation
+        | BlendMode::Color
+        | BlendMode::Luminosity => rune_gpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
     }
 }
 
