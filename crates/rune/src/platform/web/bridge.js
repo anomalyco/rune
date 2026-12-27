@@ -1257,7 +1257,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         if (typeof event.pointerId === 'number') {
             h.activePointerIds.add(event.pointerId);
         }
-        if (ownsTarget(event.target)) clearImeHardReset(h);
+        if (ownsTarget(event.target)) {
+            clearImeHardReset(h);
+            if (event.pointerType) h.lastPointerType = event.pointerType;
+        }
         if (ownsTarget(event.target) && typeof event.pointerId === 'number') {
             clearPointerEndTimer(event.pointerId);
             h.pressedPointers.set(event.pointerId, ++h.pointerGen);
@@ -4207,6 +4210,18 @@ export function showMenu(h, json, x, y, minWidth, dark) {
     closeMenu(h, false);
     const spec = JSON.parse(json);
     const box = h.canvas.getBoundingClientRect();
+    const isTextMenu = Boolean(spec.textMenu);
+    const isTouch = Boolean(spec.touch) || h.lastPointerType === 'touch';
+    const isTouchTextMenu = isTextMenu && isTouch;
+    const activeEl = activeElementIn(h);
+    const keepInputFocus = isTouchTextMenu && Boolean(
+        h.key || h.appIme || (activeEl && (activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT'))
+    );
+    const hasAnchorRect = isTouchTextMenu
+        && Number.isFinite(spec.anchorX) && Number.isFinite(spec.anchorY)
+        && Number.isFinite(spec.anchorW) && Number.isFinite(spec.anchorH);
+    // Matches the 28 px vertical reach of the start/end touch-handle hit boxes in syncTouchHandles.
+    const TOUCH_HANDLE_CLEARANCE = 28;
     const style = spec.style || {};
     const overrides = Object.fromEntries(['bg', 'fg', 'muted', 'line', 'hover'].filter(k => /^#[0-9a-f]{8}$/i.test(style[k])).map(k => [k, style[k]]));
     const colors = Object.assign(dark
@@ -4278,7 +4293,7 @@ export function showMenu(h, json, x, y, minWidth, dark) {
                 tick.style.cssText = 'position:absolute;left:9px';
                 row.append(tick);
             }
-            if (entry.keyEquivalent || sub) {
+            if ((entry.keyEquivalent && !isTouch) || sub) {
                 const hint = document.createElement('span');
                 hint.setAttribute('aria-hidden', 'true');
                 hint.textContent = sub ? '›' : entry.keyEquivalent.replace(/^mod\+/i, navigator.platform.startsWith('Mac') ? '⌘' : 'Ctrl+');
@@ -4297,6 +4312,7 @@ export function showMenu(h, json, x, y, minWidth, dark) {
             const item = { row, enabled, sub, id: entry.id };
             rows.push(item);
             row.addEventListener('pointerenter', () => focusRow(item, true));
+            row.addEventListener('mousedown', (event) => { if (keepInputFocus) event.preventDefault(); });
             row.addEventListener('click', (event) => {
                 event.preventDefault();
                 if (!enabled) return;
@@ -4313,10 +4329,24 @@ export function showMenu(h, json, x, y, minWidth, dark) {
         const minL = vp.left + 4, maxR = vp.right - 4;
         const minT = vp.top + 4, maxB = vp.bottom - 4;
         let l = left, t = top;
-        if (l + r.width > maxR) l = parentItem ? parentItem.row.getBoundingClientRect().left - r.width + 4 : maxR - r.width;
-        // A menu at a point opens upward from it where it would run off the bottom, as a context
-        // menu does; a submenu moves up.
-        if (t + r.height > maxB) t = Math.max(minT, parentItem || top - r.height < minT ? maxB - r.height : top - r.height);
+        if (!parentItem && isTouchTextMenu) {
+            const ax = box.left + (hasAnchorRect ? spec.anchorX : x);
+            const ay = box.top + (hasAnchorRect ? spec.anchorY : y);
+            const aw = hasAnchorRect ? Math.max(0, spec.anchorW) : 0;
+            const ah = hasAnchorRect ? Math.max(0, spec.anchorH) : 0;
+            l = aw > 0 ? ax + (aw - r.width) * 0.5 : ax;
+            if (l + r.width > maxR) l = maxR - r.width;
+            const above = ay - r.height - TOUCH_HANDLE_CLEARANCE;
+            const below = ay + ah + TOUCH_HANDLE_CLEARANCE;
+            if (above >= minT) t = above;
+            else if (below + r.height <= maxB) t = below;
+            else t = (ay - minT >= maxB - (ay + ah)) ? minT : Math.max(minT, maxB - r.height);
+        } else {
+            if (l + r.width > maxR) l = parentItem ? parentItem.row.getBoundingClientRect().left - r.width + 4 : maxR - r.width;
+            // A menu at a point opens upward from it where it would run off the bottom, as a context
+            // menu does; a submenu moves up.
+            if (t + r.height > maxB) t = Math.max(minT, parentItem || top - r.height < minT ? maxB - r.height : top - r.height);
+        }
         menu.style.left = `${Math.max(minL, l)}px`;
         menu.style.top = `${Math.max(minT, t)}px`;
         const level = { menu, rows, active: null, child: null, parentItem };
@@ -4326,7 +4356,7 @@ export function showMenu(h, json, x, y, minWidth, dark) {
                 if (m.active) m.active.row.style.background = '';
                 m.active = item;
                 if (item.enabled) item.row.style.background = colors.hover;
-                item.row.focus({ preventScroll: true });
+                if (!(keepInputFocus && fromPointer)) item.row.focus({ preventScroll: true });
                 // Leaving a submenu's item for another closes the submenu.
                 if (m.child && m.child.parentItem !== item) closeFrom(menus.indexOf(m) + 1);
                 if (fromPointer && item.sub && item.enabled) openSub(item);
@@ -4373,6 +4403,11 @@ export function showMenu(h, json, x, y, minWidth, dark) {
     const onKey = (event) => {
         const level = menus[menus.length - 1];
         const k = event.key;
+        if (keepInputFocus && !event.ctrlKey && !event.metaKey && !event.altKey
+            && (k.length === 1 || k === 'Backspace' || k === 'Delete' || (k === 'Enter' && !level.active))) {
+            answer(null, false);
+            return;
+        }
         if (k === 'Escape' || k === 'Tab') {
             if (menus.length > 1 && k === 'Escape') { closeFrom(menus.length - 1); menus[menus.length - 1].active?.row.focus(); }
             else answer(null);
@@ -4420,8 +4455,10 @@ export function showMenu(h, json, x, y, minWidth, dark) {
     } };
     // Register h.menu before focusing so synchronous blur/focusout listeners see the menu as owned.
     h.menu = menuEntry;
-    top.menu.focus({ preventScroll: true });
-    if (selected && h.menu === menuEntry) top.focusRow(selected, false);
+    if (!keepInputFocus) {
+        top.menu.focus({ preventScroll: true });
+        if (selected && h.menu === menuEntry) top.focusRow(selected, false);
+    }
     if (h.clickThroughEmpty) updateClickThrough(h, false);
 }
 

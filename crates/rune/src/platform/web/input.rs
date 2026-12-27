@@ -355,9 +355,35 @@ impl Bridge {
         let _ = shared;
     }
 
-    /// Opens `show` as the page's own menu, its top-left at its window point.
-    pub(super) fn show_menu(&self, show: &crate::popup_menu::Show, dark: bool) {
-        show_menu(&self.handle, &show.menu.to_json().to_string(), show.at.0, show.at.1, show.min_width, dark);
+    /// Opens `show` as the page's own menu, its top-left at its window point (or above/below
+    /// `anchor_rect` clear of touch selection handles for touch text menus).
+    pub(super) fn show_menu(
+        &self,
+        show: &crate::popup_menu::Show,
+        dark: bool,
+        text_menu: bool,
+        touch: bool,
+        anchor_rect: Option<[f32; 4]>,
+    ) {
+        let mut spec = show.menu.to_json();
+        if text_menu {
+            spec["textMenu"] = true.into();
+        }
+        if touch {
+            spec["touch"] = true.into();
+        }
+        if let Some([ax, ay, aw, ah]) = anchor_rect
+            && ax.is_finite()
+            && ay.is_finite()
+            && aw.is_finite()
+            && ah.is_finite()
+        {
+            spec["anchorX"] = ax.into();
+            spec["anchorY"] = ay.into();
+            spec["anchorW"] = aw.into();
+            spec["anchorH"] = ah.into();
+        }
+        show_menu(&self.handle, &spec.to_string(), show.at.0, show.at.1, show.min_width, dark);
     }
 
     pub(super) fn sync_mirror(&self) {

@@ -273,10 +273,21 @@ impl FrameHost for WebFrameHost<'_> {
         // A menu asked for opens as the page's own elements (bridge.js `showMenu`), once the frame
         // that asked has laid out what it anchors to.
         if !self.r.app.rt().popup_waits_for_layout() {
+            let is_text_menu = self.r.app.rt().front_popup_is_text_menu();
             match self.r.app.rt_mut().take_popup() {
                 Some(Some(show)) => {
                     let rt = self.r.app.rt();
-                    self.r.input.show_menu(&show, rt.surface_dark());
+                    let touch = is_text_menu && self.r.input.touch_selection.is_touch_owned();
+                    let anchor_rect = is_text_menu.then(|| {
+                        if let Some(snap) = rt.touch_selection_snapshot() {
+                            let [l, t, r, b] = snap.content_rect;
+                            if r > l && b > t {
+                                return [l, t, r - l, b - t];
+                            }
+                        }
+                        rt.selection_anchor_rect(show.at)
+                    });
+                    self.r.input.show_menu(&show, rt.surface_dark(), is_text_menu, touch, anchor_rect);
                 }
                 Some(None) => { self.r.app.resolve_popup(None).ok(); }
                 None => {}

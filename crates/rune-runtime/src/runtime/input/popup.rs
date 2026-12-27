@@ -113,6 +113,12 @@ impl RuntimeCore {
         self.host.text_menus && self.host.popups.front().is_some_and(|r| r.text_menu)
     }
 
+    /// Whether the front queued or open pop-up is marked `Request::text_menu`, regardless of
+    /// whether `host.text_menus` is enabled (used by the web host to place touch text menus).
+    #[doc(hidden)] pub fn front_popup_is_text_menu(&self) -> bool {
+        self.host.popups.front().is_some_and(|r| r.text_menu)
+    }
+
     /// Dismisses the front text menu (queued or open) without invoking a pick, used when a touch
     /// hold transitions into selection dragging or a web selection handle grab begins.
     #[doc(hidden)] pub fn dismiss_front_text_menu(&mut self) -> bool {
