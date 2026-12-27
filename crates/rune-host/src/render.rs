@@ -243,7 +243,7 @@ pub use rune_render_core::uber_shader_identity;
 pub use rune_render_core::{
     COMPACT_GLYPH_BYTES, COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_MAX_STYLES,
     COMPACT_STYLE_BLOCK_BYTES, COMPACT_STYLE_ENTRY_BYTES, ClipCurve, CompactGlyphInstance,
-    CompactGlyphRun, CompactGlyphStyle, GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket,
+    CompactGlyphRun, CompactGlyphStyle, ExternalSubmitGuard, GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket,
     GlyphPackRejectReasons, GlyphPackStats, GpuResourceBytes, GpuResourceClass, GpuResourceKind,
     GpuResourceUsage, Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT, KIND_GLYPH,
     KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_LAYER, KIND_LAYER_END, KIND_RADIAL, KIND_RECT,

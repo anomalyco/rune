@@ -116,3 +116,64 @@ impl Drop for TrackedEncoder {
         rune_staging::flush_retired_for_encoder(self.key);
     }
 }
+
+/// Owned, `'static` post-submit settlement guard returned by
+/// [`Renderer::prepare_external_submit`](crate::Renderer::prepare_external_submit).
+///
+/// Unlike [`TrackedEncoder`], this guard borrows the [`rune_gpu::CommandEncoder`] only while
+/// preparing submission, so multiple `Renderer` instances can share one encoder submitted via a
+/// caller-controlled queue submission. Call [`Self::settle_submitted`] strictly after submission
+/// succeeds; dropping an unsettled guard (for example on submit error or unwind) leaves tracked
+/// layer descriptors unconfirmed and `first_frame_submitted` unchanged while still unpinning
+/// budgeted image atlas heads.
+#[must_use = "call settle_submitted() after queue submission succeeds, or drop on submit error"]
+pub struct ExternalSubmitGuard {
+    staging_key: u64,
+    descriptor_scope: Option<(
+        crate::layers_core::descriptor::TrackedDescriptorTable,
+        crate::layers_core::encode_tracker::EncoderKey,
+    )>,
+    first_frame_submitted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _pin_guard: crate::PlainSubmitPinGuard,
+}
+
+impl ExternalSubmitGuard {
+    #[inline]
+    pub(super) fn new(
+        staging_key: u64,
+        table: crate::layers_core::descriptor::TrackedDescriptorTable,
+        encoder_key: crate::layers_core::encode_tracker::EncoderKey,
+        first_frame_submitted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        pin_guard: crate::PlainSubmitPinGuard,
+    ) -> Self {
+        Self {
+            staging_key,
+            descriptor_scope: Some((table, encoder_key)),
+            first_frame_submitted,
+            _pin_guard: pin_guard,
+        }
+    }
+
+    /// Settles tracked layer descriptors, flushes retired staging resources for the encoder, marks
+    /// the renderer's first frame as submitted, and unpins budgeted image atlas heads.
+    ///
+    /// Call strictly after the command buffer submission succeeds.
+    #[inline]
+    pub fn settle_submitted(mut self) {
+        if let Some((table, dk)) = self.descriptor_scope.take() {
+            crate::layers_core::descriptor::confirm_tracked_encoder(&table, &dk);
+        }
+        rune_staging::flush_retired_for_encoder(self.staging_key);
+        self.first_frame_submitted
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for ExternalSubmitGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some((table, dk)) = self.descriptor_scope.take() {
+            crate::layers_core::descriptor::drop_tracked_encoder(&table, &dk);
+        }
+    }
+}
