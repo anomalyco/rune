@@ -78,7 +78,7 @@ impl<S: 'static> Table<S> {
             core: empty_table_core(role),
             handlers: TableHandlers {
                 get, get_mut, len, row_id,
-                cell: None, fit_measure: None, header_cell: None, row: None, row_heights: None, row_heights_version: None, row_nesting: None,
+                cell: None, fit_measure: None, header_cell: None, row: None, rows_version: None, row_heights: None, row_heights_version: None, row_nesting: None,
                 on_sort: None, on_select: None, on_open: None, on_toggle: None,
                 on_header_secondary_press: None, on_column_fit: None, on_column_fit_with: None,
                 on_column_resize_end: None, fit_on_double_click: false, on_reorder: None,

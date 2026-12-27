@@ -1,0 +1,1 @@
+- `rune-kit`: added `Table::version(u64)` forwarding to `El::virtual_rows_version`, so large tables skip scanning every row key after unrelated state changes (#11857).
