@@ -1,0 +1,1 @@
+- Cap TrueType Collection (`.ttc`) face counts at 1,024, deduplicate repeated `tableDirectoryOffset` entries during font scanning and probing, cap `fvar` axis counts at 256, and reject decoded family names longer than 256 bytes to prevent memory amplification from crafted font collections.

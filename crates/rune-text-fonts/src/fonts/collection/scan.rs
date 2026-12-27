@@ -32,6 +32,36 @@ fn has_unsupported_hvgl(font: &FontRef<'_>) -> bool {
 }
 const MAC_STYLE_BOLD: u16 = 1 << 0;
 const MAC_STYLE_ITALIC: u16 = 1 << 1;
+const MAX_TTC_FACES: u32 = 1024;
+const MAX_FVAR_AXES: usize = 256;
+const MAX_FAMILY_NAME_BYTES: usize = 256;
+
+/// Iterates over face indices in `data` up to `MAX_TTC_FACES`, skipping duplicate `.ttc`
+/// `tableDirectoryOffset` entries so crafted collections cannot amplify one embedded face.
+pub(crate) fn unique_face_indices(data: &[u8], count: u32) -> impl Iterator<Item = u32> + '_ {
+    let is_ttc = data.starts_with(b"ttcf");
+    let capped = count.min(MAX_TTC_FACES);
+    let mut seen: Vec<u32> = Vec::new();
+    (0..capped).filter(move |&i| {
+        if !is_ttc {
+            return i == 0;
+        }
+        let Some(off) = 12usize
+            .checked_add((i as usize) * 4)
+            .and_then(|pos| data.get(pos..pos + 4))
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        else {
+            return false;
+        };
+        match seen.binary_search(&off) {
+            Ok(_) => false,
+            Err(pos) => {
+                seen.insert(pos, off);
+                true
+            }
+        }
+    })
+}
 
 /// Precomputed `cmap` subtable offset and encoding flags for fast codepoint-to-glyph lookups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -162,10 +192,13 @@ fn pick_english_or_first(names: &Name<'_>, id: u16) -> NameLookup {
     let Some(record) = best_record else {
         return NameLookup::Absent;
     };
+    if record.length as usize > MAX_FAMILY_NAME_BYTES * 2 {
+        return NameLookup::EmptyOrInvalid;
+    }
     let Some(s) = names.decode_record(&record) else {
         return NameLookup::EmptyOrInvalid;
     };
-    if s.is_empty() {
+    if s.is_empty() || s.len() > MAX_FAMILY_NAME_BYTES {
         NameLookup::EmptyOrInvalid
     } else {
         NameLookup::Found(s)
@@ -230,6 +263,7 @@ fn read_axes(font: &FontRef<'_>) -> Option<Arc<[AxisInfo]>> {
     }
     let out: Vec<AxisInfo> = fvar
         .axes()
+        .take(MAX_FVAR_AXES)
         .map(|a| AxisInfo {
             tag: a.tag.to_bytes(),
             min: (a.min_value.to_raw() as f64 / 65536.0) as f32,
@@ -346,7 +380,7 @@ pub fn scan_blob(
         return Vec::new();
     };
     let mut out = Vec::new();
-    for i in 0..count {
+    for i in unique_face_indices(data, count) {
         if let Ok(font) = FontRef::from_index(data, i)
             && let Some(scanned) = scan_single_face(&font, blob, i, source_id, override_info)
         {
@@ -360,7 +394,7 @@ pub fn scan_blob(
 pub fn probe_faces_meta(data: &[u8]) -> Option<Vec<(String, FontWidth, FontStyle, FontWeight)>> {
     let count = face_count(data).ok()?;
     let mut out = Vec::new();
-    for i in 0..count {
+    for i in unique_face_indices(data, count) {
         let Ok(face) = FontRef::from_index(data, i) else {
             continue;
         };
@@ -385,7 +419,7 @@ pub fn probe_faces_meta(data: &[u8]) -> Option<Vec<(String, FontWidth, FontStyle
 pub fn probe_single_face_meta(data: &[u8]) -> Option<Option<(String, FontWeight)>> {
     let count = face_count(data).ok()?;
     let mut first: Option<(String, FontWeight)> = None;
-    for i in 0..count {
+    for i in unique_face_indices(data, count) {
         let Ok(face) = FontRef::from_index(data, i) else {
             continue;
         };
@@ -419,7 +453,7 @@ pub fn peek_family_names(data: &[u8]) -> Vec<String> {
     };
     let mut out: Vec<String> = Vec::new();
     let mut scratch = String::new();
-    for i in 0..count {
+    for i in unique_face_indices(data, count) {
         let Ok(face) = FontRef::from_index(data, i) else {
             continue;
         };
@@ -438,6 +472,9 @@ pub fn peek_family_names(data: &[u8]) -> Vec<String> {
             &canonical_lower,
             &mut scratch,
             |alias| {
+                if alias.len() > MAX_FAMILY_NAME_BYTES {
+                    return;
+                }
                 crate::fonts::aliases::with_lowercase(alias, |lower| {
                     if !out.iter().any(|existing| existing.as_str() == lower) {
                         out.push(lower.to_owned());
@@ -451,3 +488,7 @@ pub fn peek_family_names(data: &[u8]) -> Vec<String> {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "scan_tests.rs"]
+mod scan_tests;
