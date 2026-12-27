@@ -70,6 +70,7 @@ pub(super) struct PendingApp {
     pub(super) font_urls: Vec<String>,
     pub(super) late_font_urls: Vec<String>,
     pub(super) on_demand_fonts: Vec<crate::text::LazyFont>,
+    pub(super) css_font_urls: Vec<(String, String, String, String)>,
     pub(super) on_ready: Option<OnWindow>,
     /// `App::on_frame_encoded`, told about each frame the page draws.
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
@@ -123,6 +124,7 @@ impl PendingApp {
             font_urls,
             late_font_urls,
             on_demand_fonts,
+            css_font_urls,
             on_ready,
             on_frame_encoded,
             same_tab_router,
@@ -217,6 +219,7 @@ impl PendingApp {
             font_urls,
             late_font_urls,
             on_demand_fonts,
+            css_font_urls,
             on_ready,
             on_frame_encoded,
             same_tab_router,

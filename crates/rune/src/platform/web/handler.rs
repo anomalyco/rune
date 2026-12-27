@@ -195,6 +195,7 @@ impl ApplicationHandler<Wake> for Browser {
         // The fonts download while the GPU starts; the CPU's first frame needs only them. When no
         // font URLs were requested, mark fonts ready synchronously to avoid an extra microtask and
         // `Wake::Start` event-loop turn before Frame 1.
+        super::page_fonts::register_css_font_urls(&app.css_font_urls);
         let fonts_empty = app.font_urls.is_empty();
         let fonts = (!fonts_empty)
             .then(|| app.font_urls.iter().map(|url| (url.clone(), platform::fetch_bytes(url))).collect::<Vec<_>>());

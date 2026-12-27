@@ -564,6 +564,7 @@ impl OutlineSink for Pen<'_> {
 /// clears cached thread-local hinting instances. Production idle-rest callers clear `measure::ink`
 /// separately.
 #[doc(hidden)] pub fn trim_thread_scratch(idle_rest: bool) {
+    if crate::fonts::WEB_PLATFORM_TEXT { return; }
     fill::trim_scratch(idle_rest);
     EXTRACT_SCRATCH
         .try_with(|cell| {

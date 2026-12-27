@@ -128,6 +128,9 @@ fn lookup_face_size_adjust(
             return Some(factor);
         }
     }
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        return None;
+    }
     let face = FontRef::from_index(blob.blob_bytes(), index).ok()?;
     let names = face.name().ok()?;
     let ids = [name_id::TYPO_FAMILY, name_id::WWS_FAMILY, name_id::FAMILY];

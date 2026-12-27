@@ -1,0 +1,1 @@
+- Web: add the opt-in `web-platform-text` feature (drawing every run through the browser's Canvas 2D platform face so `rune-font`, OpenType shaping, hinting, Windfoil outlines, and bundled web fonts stay out of the linked `.wasm`) plus `App::css_font_url` and `App::css_font_url_with` to register CSS `FontFace` URLs directly in `document.fonts`.

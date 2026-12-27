@@ -377,6 +377,7 @@ impl AsciiFallbackFace {
         if let Some(cached) = table.advance_bounds_state() {
             return cached;
         }
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         let font_ref = rune_font::FontRef::from_index(self.blob.data(), self.index).ok()?;
         table.advance_bounds_with(&font_ref)
     }
@@ -388,6 +389,7 @@ impl AsciiFallbackFace {
         if let Some(cached) = table.advance_bounds().and_then(crate::engine::ascii_table::AdvanceBounds::exact_masks_if_init) {
             return Some(cached);
         }
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         let font_ref = rune_font::FontRef::from_index(self.blob.data(), self.index).ok()?;
         let out = table.exact_masks(&font_ref, &self.features);
         if out.is_some() {
@@ -400,6 +402,7 @@ impl AsciiFallbackFace {
         &self,
         plan: &AsciiShapePlan,
     ) -> Option<crate::engine::ascii_table::Latin1Table> {
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         let font_ref = rune_font::FontRef::from_index(self.blob.data(), self.index).ok()?;
         let data = self
             .shaper_data
@@ -440,6 +443,7 @@ impl AsciiFallbackFace {
         }
         #[cfg(test)]
         FALLBACK_SHAPE_CALLS.with(|c| c.set(c.get() + 1));
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         let font_ref = rune_font::FontRef::from_index(self.blob.data(), self.index).ok()?;
         let gbuf = self.shape_cached(&font_ref, plan.table.normalized_coords(), bytes, &[], &[]);
         let (infos, positions) = (gbuf.glyph_infos(), gbuf.glyph_positions());
@@ -514,6 +518,7 @@ impl AsciiFallbackFace {
         if let Some(hit) = self.atom_cache.borrow().get(slice, &pre_buf, pre_len, &post_buf, post_len) {
             return Some(hit);
         }
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         let font_ref = rune_font::FontRef::from_index(self.blob.data(), self.index).ok()?;
         let pre_cp = pre_buf.map(u32::from);
         let post_cp = post_buf.map(u32::from);

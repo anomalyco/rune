@@ -76,7 +76,7 @@ impl ColrScratch {
         shrink_vec(&mut self.ts, ts_cap);
         shrink_vec(&mut self.layer, layer_cap);
         shrink_vec(&mut self.coords, coords_cap);
-        if self.glyph.allocated_bytes() > glyph_bytes {
+        if !crate::fonts::WEB_PLATFORM_TEXT && self.glyph.allocated_bytes() > glyph_bytes {
             self.glyph = GlyphScratch::new();
         }
     }

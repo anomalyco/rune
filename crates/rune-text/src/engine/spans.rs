@@ -744,6 +744,9 @@ fn first_available_font_metrics(
             return Some(builder.font_metrics[run.metrics_index as usize]);
         }
     }
+    if crate::fonts::WEB_PLATFORM_TEXT {
+        return Some(super::platform_font_metrics(style.font_size));
+    }
     let font_ref = FontRef::from_index(matched.face.blob().data(), matched.face.index()).ok()?;
     let synth_vars = matched.synthesis.variation_settings();
     let mut coords = Vec::new();

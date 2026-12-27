@@ -235,6 +235,7 @@ impl RasterState {
     /// fonts or [`FaceKind::Color`] / [`FaceKind::Platform`] faces, keeping the atlas fallback unchanged.
     #[doc(hidden)]
     pub fn prepare_outline_run(&mut self, smoothing: FontSmoothing, face: &Face, coords: &[i16], k: f32, ink: u32) -> Option<ResolvedOutlineRun> {
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         let (font, skew) = (&face.font, face.skew);
         let face_key = (font.data.id(), font.index);
         let ppem = face.size * k;
@@ -276,6 +277,7 @@ impl RasterState {
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn push_outline_run(&mut self, atlas: &mut Atlas, run: &mut ResolvedOutlineRun, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Option<Placed> {
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         let key = outline::Key { font: run.font_id, index: run.index, glyph, coords: run.coords_key, skew: run.skew, hinted: run.hinted_key };
         let found = match atlas.outlines.cached_glyph(&key) {
             Some(found) => found,
@@ -340,6 +342,7 @@ impl RasterState {
     /// takes the atlas.
     #[allow(clippy::too_many_arguments)]
     pub fn push_outline(&mut self, atlas: &mut Atlas, smoothing: FontSmoothing, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], k: f32, ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Option<Placed> {
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         let ppem = face.size * k;
         let (g, tt_hinted) = match self.find_outline(atlas, smoothing, face, coords, glyph, ppem).0 {
             Found::Draws(g, tt_hinted) => (g, tt_hinted),
@@ -358,6 +361,7 @@ impl RasterState {
     /// coverage. Its box doesn't move with the y phase, which moves the ink down inside it. None
     /// for a glyph outlines can't draw.
     pub fn windfoil_mask(&mut self, atlas: &mut Atlas, smoothing: FontSmoothing, key: GlyphKey, face: &Face, coords: &[i16], ppem: f32, ink: u32, phase: [u8; 2]) -> Option<Rasterized> {
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         let (found, hinting) = self.find_outline(atlas, smoothing, face, coords, key.glyph(), ppem);
         let (g, tt_hinted) = match found {
             Found::Draws(g, tt_hinted) => (g, tt_hinted),
@@ -436,6 +440,7 @@ impl RasterState {
     /// Re-extracts a single outline record (plus optional hint transform) into a temporary
     /// [`outline::OutlineStore`] when [`outline::OutlineBacking::Gpu`] has dropped CPU texels.
     pub fn rebuild_outline_fill(&self, atlas: &Atlas, fonts: &Collection, fill: &Fill) -> Option<(outline::OutlineStore, Fill)> {
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         cold::rebuild_outline_fill(self, atlas, fonts, fill)
     }
 
@@ -447,6 +452,7 @@ impl RasterState {
     }
 
     pub fn reconstruct_gpu_mask_at(&self, atlas: &Atlas, fonts: &Collection, key: &GlyphKey, g: crate::atlas::AtlasGlyph, at: [u32; 2]) -> Option<Vec<u8>> {
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         cold::reconstruct_gpu_mask_at(self, atlas, fonts, key, g, at)
     }
 
@@ -459,6 +465,7 @@ impl RasterState {
         if let Some(dims) = atlas.copy_glyph_mask(quad, out) {
             return Some(dims);
         }
+        if crate::fonts::WEB_PLATFORM_TEXT { return None; }
         cold::copy_glyph_mask_slow(self, atlas, fonts, quad, out)
     }
 }

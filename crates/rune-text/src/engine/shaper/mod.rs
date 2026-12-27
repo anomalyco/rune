@@ -426,7 +426,7 @@ impl Shaper {
         let sel = selected.as_ref(self.face_buckets.first_face());
         let blob = sel.face.blob();
         build_shaper_features(style, !is_cursive_script(script), blob.data(), face_index, &mut self.features_scratch);
-        let font_ref = (!synth.is_empty() || !style.variations.is_empty())
+        let font_ref = (!crate::fonts::WEB_PLATFORM_TEXT && (!synth.is_empty() || !style.variations.is_empty()))
             .then(|| FontRef::from_index(blob.data(), face_index).ok())
             .flatten();
         let norm_coords = NormalizedCoords::resolve(font_ref.as_ref(), synth, style.variations);
@@ -541,6 +541,7 @@ fn capture_ascii_hit(
 
 #[inline]
 fn face_has_stat_trak(blob_data: &[u8], face_index: u32) -> bool {
+    if crate::fonts::WEB_PLATFORM_TEXT { return false; }
     FontRef::from_index(blob_data, face_index).is_ok_and(|f| {
         f.table_record(tags::STAT).is_some() && f.table_record(Tag::new(*b"trak")).is_some()
     })

@@ -42,6 +42,7 @@ pub(crate) struct PendingIsland {
     pub(super) font_urls: Vec<String>,
     pub(super) late_font_urls: Vec<String>,
     pub(super) on_demand_fonts: Vec<crate::text::LazyFont>,
+    pub(super) css_font_urls: Vec<(String, String, String, String)>,
     pub(super) on_ready: Option<OnWindow>,
     /// `App::on_frame_encoded` (independent `App` island) or `WebIsland::on_frame_encoded`
     /// (shared-state sibling island).
@@ -95,6 +96,7 @@ impl PendingIsland {
             font_urls: Vec::new(),
             late_font_urls: Vec::new(),
             on_demand_fonts: Vec::new(),
+            css_font_urls: Vec::new(),
             on_ready: q.on_ready,
             on_frame_encoded: q.on_frame_encoded,
             on_gpu_fallback: None,
@@ -197,6 +199,7 @@ pub(crate) fn pending_from_erased(
         font_urls,
         late_font_urls,
         on_demand_fonts,
+        css_font_urls,
         on_ready,
         on_frame_encoded,
         on_gpu_fallback,
@@ -261,6 +264,7 @@ pub(crate) fn pending_from_erased(
         font_urls,
         late_font_urls,
         on_demand_fonts,
+        css_font_urls,
         on_ready,
         on_frame_encoded,
         on_gpu_fallback,

@@ -4946,3 +4946,72 @@ test('addFontFace deduplicates identical faces per FontFaceSet while allowing di
         else delete globalThis.FontFace;
     }
 });
+
+test('addFontFaceUrl registers deduplicated url() FontFace and notifies watchDocumentFonts on load', async () => {
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const origFontFaceDesc = Object.getOwnPropertyDescriptor(globalThis, 'FontFace');
+    try {
+        const added = new Set();
+        const listeners = new Set();
+        let shouldFail = false;
+        class MockFontFace {
+            constructor(family, source, descriptors) {
+                this.family = family;
+                this.source = source;
+                this.descriptors = descriptors;
+            }
+            load() {
+                if (shouldFail) return Promise.reject(new Error('network error'));
+                return Promise.resolve(this).then((face) => {
+                    for (const fn of [...listeners]) fn({ fontfaces: [face] });
+                    return face;
+                });
+            }
+        }
+        const mockFonts = {
+            status: 'loaded',
+            add(face) { added.add(face); },
+            has(face) { return added.has(face); },
+            delete(face) { added.delete(face); },
+            addEventListener(type, fn) { if (type === 'loadingdone') listeners.add(fn); },
+            removeEventListener(type, fn) { if (type === 'loadingdone') listeners.delete(fn); },
+        };
+        Object.defineProperty(globalThis, 'FontFace', { value: MockFontFace, configurable: true, writable: true });
+        Object.defineProperty(globalThis, 'document', { value: { fonts: mockFonts }, configurable: true, writable: true });
+
+        let changes = 0;
+        const dispose = platform.watchDocumentFonts(() => { changes += 1; });
+
+        platform.addFontFaceUrl('Brand', 'fonts/brand "v1".woff2', '100 900', 'normal');
+        platform.addFontFaceUrl('Brand', 'fonts/brand "v1".woff2', '100 900', 'normal');
+        assert.equal(added.size, 1, 'duplicate CSS FontFace URL must be deduplicated');
+        const [first] = [...added];
+        assert.equal(first.source, 'url("fonts/brand \\"v1\\".woff2")');
+        assert.deepEqual(first.descriptors, { weight: '100 900', style: 'normal' });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(changes, 1, 'addFontFaceUrl must notify watchDocumentFonts');
+
+        // addFontFace with notify=true also notifies watchDocumentFonts (web-platform-text).
+        platform.addFontFace('BrandBytes', new Uint8Array([1, 2, 3]), '400', 'normal', true);
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(changes, 2, 'addFontFace(..., notify=true) must notify watchDocumentFonts');
+
+        // Failed URL load removes the face and allows retry.
+        shouldFail = true;
+        platform.addFontFaceUrl('RetryUrl', 'fonts/missing.woff2', '', '');
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(added.size, 2);
+        shouldFail = false;
+        platform.addFontFaceUrl('RetryUrl', 'fonts/missing.woff2', '', '');
+        assert.equal(added.size, 3);
+        dispose();
+    } finally {
+        if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
+        else delete globalThis.document;
+        if (origFontFaceDesc) Object.defineProperty(globalThis, 'FontFace', origFontFaceDesc);
+        else delete globalThis.FontFace;
+    }
+});

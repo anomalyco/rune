@@ -269,6 +269,13 @@ woff2 = ["text-full", "rune-text/woff2"]
 # `default-features = false`), those companion crates emit no `wasm-bindgen` JS snippets. No
 # effect on native or WASI targets.
 web-browser = ["text-full", "icons", "uber-shaders", "rune-image/web-browser", "rune-text/web-browser"]
+# Web (`wasm32-unknown-unknown`): opt-in browser-only text mode that draws every text run through
+# the browser's Canvas 2D platform face (`"Rune Platform"`) so `rune-font`, OpenType shaping,
+# hinting, Windfoil outlines, and bundled web fonts stay out of the linked `.wasm`. App fonts come
+# from host-page `@font-face` or `App::css_font_url` (and `App::font_url` registers a CSS
+# `FontFace` instead of loading into `rune-text`). Text follows the browser and will not match
+# native or headless output identically. No effect on native or WASI targets.
+web-platform-text = ["web-browser", "rune-text/web-platform-text"]
 # Web (`wasm32`): play audio (`Player::audio`, `Player::audio_stream`) through hidden `<audio>`
 # elements and capture live PCM microphone input (`AudioInputStream::open_async`,
 # `list_audio_input_devices_async`) via `AudioWorkletNode` without enabling `rune-media-surface/web-video` (browser `<video>` and DOM external-image bindings),

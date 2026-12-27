@@ -206,6 +206,7 @@ pub(crate) fn cache_len_for_test() -> usize {
 /// Cached per text and style for the thread's active measurement scope; the first call for each
 /// costs one shaping pass and a raster of each glyph at 8× size.
 pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
+    if crate::fonts::WEB_PLATFORM_TEXT { return None; }
     let style_key = StyleKey::from(style);
     let key = Cache::key(text, style_key);
     with_text(|t| {
@@ -236,6 +237,7 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
             for item in line.items() {
                 let PositionedItem::GlyphRun(run) = item else { continue };
                 let face = crate::atlas::glyph_emit::face_of(&run, &mut coords);
+                if crate::fonts::WEB_PLATFORM_TEXT { continue; }
                 let shift_x = run.mono_shift_px();
                 let Ok(font) = FontRef::from_index(face.font.data.as_ref(), face.font.index) else { continue };
                 let Ok(head) = font.head() else { continue };

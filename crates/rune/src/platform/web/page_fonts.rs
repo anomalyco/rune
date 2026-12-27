@@ -87,7 +87,9 @@ fn take_eager_shared() -> Vec<(usize, [u8; 32])> {
 #[wasm_bindgen(module = "/src/platform/web/platform.js")]
 extern "C" {
     #[wasm_bindgen(catch, js_name = addFontFace)]
-    fn add_font_face(family: &str, bytes: &[u8], weight: &str, style: &str) -> Result<(), JsValue>;
+    fn add_font_face(family: &str, bytes: &[u8], weight: &str, style: &str, notify: bool) -> Result<(), JsValue>;
+    #[wasm_bindgen(catch, js_name = addFontFaceUrl)]
+    fn add_font_face_url(family: &str, url: &str, weight: &str, style: &str) -> Result<(), JsValue>;
 }
 
 /// A validated fetched font keeping its compact wire bytes (original WOFF2 when fetched as
@@ -139,7 +141,11 @@ pub(super) fn decode_fetched_font_keep_wire(
         match crate::text::decode_woff2(&bytes) {
             Ok(sfnt) => Some(DecodedFetchedFont { wire: Some(bytes), sfnt }),
             Err(err) => {
-                let msg = format!("font {url} failed to decode WOFF2: {err}");
+                let msg = if cfg!(feature = "web-platform-text") {
+                    format!("font {url} failed to decode WOFF2 ({err}); under web-platform-text, use App::css_font_url(family, url) or a page @font-face rule")
+                } else {
+                    format!("font {url} failed to decode WOFF2: {err}")
+                };
                 web_sys::console::warn_1(&format!("rune: {msg}").into());
                 rune_core::diagnostic::emit(
                     rune_core::diagnostic::DiagnosticSubsystem::Image,
@@ -231,10 +237,16 @@ pub(super) async fn load_eager_fonts(
                         clear_eager_batch(generation);
                         return None;
                     }
-                    if share && share_with_meta(decoded.wire_bytes(), &decoded.sfnt) {
+                    let platform_only = cfg!(feature = "web-platform-text");
+                    if (share || platform_only)
+                        && share_with_meta(decoded.wire_bytes(), &decoded.sfnt)
+                        && !platform_only
+                    {
                         record_eager_shared(generation, &decoded.sfnt);
                     }
-                    loaded.push(decoded.into_sfnt());
+                    if !platform_only {
+                        loaded.push(decoded.into_sfnt());
+                    }
                 }
                 turn_work_ms += (super::input::performance_now() - decode_start).max(0.0);
                 if idx + 1 < total && turn_work_ms > EAGER_DECODE_YIELD_BUDGET_MS {
@@ -304,7 +316,7 @@ pub(super) fn share_with_meta(wire_bytes: &[u8], sfnt: &[u8]) -> bool {
     let declared = crate::text::face_weights::declared(&meta.family, meta.weight);
     let mut weight_buf = String::with_capacity(16);
     write_weight_descriptor(&mut weight_buf, meta.weight, meta.wght_axis, declared);
-    add_font_face(&meta.family, wire_bytes, &weight_buf, meta.style.as_css()).is_ok()
+    add_font_face(&meta.family, wire_bytes, &weight_buf, meta.style.as_css(), cfg!(feature = "web-platform-text")).is_ok()
 }
 
 /// Adds each font file's face 0 to the page under the family name Rune knows it by, dropping any
@@ -328,6 +340,54 @@ pub(super) fn share<'a>(fonts: impl IntoIterator<Item = &'a [u8]>) {
         write_weight_descriptor(&mut weight_buf, meta.weight, meta.wght_axis, declared);
         // Drop the temporary uncompressed SFNT buffer before JS copies `bytes` for `FontFace`.
         drop(sfnt);
-        add_font_face(&meta.family, bytes, &weight_buf, meta.style.as_css()).ok();
+        add_font_face(&meta.family, bytes, &weight_buf, meta.style.as_css(), cfg!(feature = "web-platform-text")).ok();
     }
+}
+
+/// Registers a CSS `FontFace` by URL in `document.fonts` without downloading or decoding bytes in
+/// Wasm (`App::css_font_url` and `web-platform-text`).
+pub(super) fn register_css_font_url(family: &str, url: &str, weight: &str, style: &str) {
+    if let Err(err) = add_font_face_url(family, url, weight, style) {
+        web_sys::console::warn_2(
+            &format!("rune: CSS font {family} ({url}) could not be registered:").into(),
+            &err,
+        );
+    }
+}
+
+/// Registers every `(family, url, weight, style)` entry from `App::css_font_url` /
+/// `App::css_font_url_with` with `document.fonts`.
+pub(super) fn register_css_font_urls(entries: &[(String, String, String, String)]) {
+    for (family, url, weight, style) in entries {
+        register_css_font_url(family, url, weight, style);
+    }
+}
+
+/// Registers a [`LazyFont`](crate::LazyFont) with `document.fonts` when it carries a family name
+/// (used under `web-platform-text` so WOFF2/SFNT files load directly through the browser).
+#[cfg(feature = "web-platform-text")]
+pub(super) fn register_lazy_as_css_font(font: &crate::text::LazyFont) -> bool {
+    let Some(family) = font.family.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let url = font.url.trim();
+    if url.is_empty() {
+        return true;
+    }
+    let mut weight = String::new();
+    if let Some(range) = &font.weight {
+        use std::fmt::Write as _;
+        if (range.start() - range.end()).abs() < f32::EPSILON {
+            write!(weight, "{}", range.start()).ok();
+        } else {
+            write!(weight, "{} {}", range.start(), range.end()).ok();
+        }
+    }
+    let style = match font.italic {
+        Some(true) => "italic",
+        Some(false) => "normal",
+        None => "",
+    };
+    register_css_font_url(family, url, &weight, style);
+    true
 }

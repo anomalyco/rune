@@ -232,6 +232,9 @@ impl FamilyAliases {
         canonical_lower: &str,
         scratch: &mut String,
     ) {
+        if crate::fonts::WEB_PLATFORM_TEXT {
+            return;
+        }
         let Ok(face) = FontRef::from_index(data, index) else {
             return;
         };

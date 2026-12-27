@@ -104,6 +104,7 @@ fn with_effect_scratch<R>(f: impl FnOnce(&mut EffectScratch) -> R) -> R {
 
 /// Releases this thread's glyph-effect stroker and rasterizer scratch buffers on idle rest.
 pub fn shrink_idle_scratch() {
+    if crate::fonts::WEB_PLATFORM_TEXT { return; }
     EFFECT_STROKER
         .try_with(|cell| {
             if let Ok(mut s) = cell.try_borrow_mut() {
@@ -530,6 +531,10 @@ impl RasterState {
         effect: GlyphEffect,
         out: &mut Vec<GlyphQuad>,
     ) -> Placed {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+        if crate::fonts::WEB_PLATFORM_TEXT {
+            return self.push_platform_effect_glyph(atlas, face, glyph, at, k, ink, byte, effect, out);
+        }
         let (font, font_size, skew) = (&face.font, face.size * k, face.skew);
         let (apple_tag, dilation) = effect.key_bits();
         let soft_blur = matches!(effect, GlyphEffect::Shadow { blur_px, .. } if blur_px >= 2.0);

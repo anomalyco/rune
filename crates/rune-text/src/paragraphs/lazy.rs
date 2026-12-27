@@ -321,7 +321,7 @@ impl TextSystem {
             let mut runs = line.runs();
             let run = runs.next().filter(|_| runs.next().is_none())?;
             #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-            let is_platform_face = crate::fonts::platform_face::is_blob(run.font().blob.id());
+            let is_platform_face = crate::fonts::WEB_PLATFORM_TEXT || crate::fonts::platform_face::is_blob(run.font().blob.id());
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
             let is_platform_face = false;
             let fast_table = raw_table.as_ref().map(|(table, _)| std::sync::Arc::clone(table));

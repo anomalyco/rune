@@ -57,6 +57,10 @@ web-browser = [
 # out of `web-browser` so lean browser builds without `svg` omit `rune-svg`'s SVG/CSS/XML stack.
 # No effect when `svg` is enabled or on native or WASI targets.
 web-color-icons = ["web-browser", "rune-svg/svg"]
+# Web (`wasm32-unknown-unknown`): opt-in browser-only text mode that rasterizes every glyph run
+# through the browser's Canvas 2D platform face instead of `rune-font` / Windfoil outlines.
+# No effect on native or WASI targets.
+web-platform-text = ["web-browser", "rune-text-fonts/web-platform-text"]
 # Internal test hooks consumed by `rune-text`'s `[dev-dependencies]` integration tests. Implies
 # `icons` so `rune-text`'s icon, atlas, cache-gauge, and quality tests keep running the real
 # icon module even under `--no-default-features --features text-full`.

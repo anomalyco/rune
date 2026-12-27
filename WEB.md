@@ -918,6 +918,30 @@ Glyphs uncovered by bundled or fetched fonts (such as emoji, CJK, and other scri
 to the browser-drawn platform face (`"Rune Platform"`) on an offscreen 2D canvas using the resolved
 CSS family stack rather than triggering font downloads.
 
+### Browser-only text mode (`web-platform-text`)
+
+Apps that want the smallest possible WebAssembly bundle and do not need pixel-identical text
+against native or headless builds can opt into `rune`'s `web-platform-text` feature (no effect on
+native or WASI targets):
+
+- **What it does:** On `wasm32-unknown-unknown`, every family resolves to the browser-drawn
+  `"Rune Platform"` face (Canvas 2D `measureText` and `fillText` into Rune's glyph atlas using the
+  run's resolved CSS family stack). The full layout stack stays active — rich spans, bidi, joining
+  scripts such as Arabic, CJK, colour emoji, icons, and `rune-kit` continue to work — while
+  `rune-font`, OpenType shaping, hinting, Windfoil outline extraction, and bundled web font bytes
+  (cut Inter and IBM Plex Mono) are kept out of the linked `.wasm`.
+- **Loading app fonts:** Supply fonts via host-page `@font-face` rules or
+  `App::css_font_url("Brand", "fonts/brand.woff2")` (and `App::css_font_url_with(family, url,
+  weight, style)`), which registers `new FontFace(family, "url(...)")` directly in `document.fonts`
+  without fetching or decoding bytes in Wasm (so WOFF2 works without enabling `woff2`). Under
+  `web-platform-text`, `App::font_url_on_demand` with a family name also registers a CSS
+  `FontFace` directly, and `App::font_url` / `App::font_url_later` register a CSS `FontFace` from
+  extracted SFNT face-0 metadata instead of loading bytes into `rune-text` (WOFF2 passed to
+  `App::font_url` without the `woff2` feature warns and points to `App::css_font_url`).
+- **Trade-off:** Shaping, hinting, subpixel/grayscale rasterization, and fallback fonts follow the
+  user's browser and OS, so rendered text and line breaks will not match native or headless output
+  identically.
+
 The embedded Inter is cut to Latin, Greek and Cyrillic text (Latin-1, Latin Extended-A, modern
 Greek, Cyrillic, punctuation, arrows and the Mac's key symbols), under half its size. Once the
 first frame is up the app fetches the full faces, `Inter-Regular.ttf`, `Inter-Medium.ttf` and

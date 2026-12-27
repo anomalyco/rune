@@ -15,6 +15,26 @@ use crate::fonts::system_fonts::is_cjk;
 #[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
 pub const PLATFORM_FAMILY_NAME: &str = "Rune Platform";
 
+/// Unicode scalar ranges covered by the synthetic `"Rune Platform"` face (matching
+/// `platform_face::font`'s `cmap` format-12 table).
+pub const PLATFORM_COVERED_RANGES: &[(u32, u32)] = &[
+    (0x20, 0x7E),
+    (0xA0, 0x200A),
+    (0x2010, 0x2027),
+    (0x202F, 0x205F),
+    (0x2070, 0xD7FF),
+    (0xF900, 0xFDFF),
+    (0xFE10, 0xFEFE),
+    (0xFF00, 0xFFFD),
+    (0x10000, 0xDFFFF),
+];
+
+/// Whether the synthetic `"Rune Platform"` face covers Unicode scalar `cp`.
+#[inline]
+pub fn platform_covers_codepoint(cp: u32) -> bool {
+    PLATFORM_COVERED_RANGES.iter().any(|&(start, end)| cp >= start && cp <= end)
+}
+
 /// Default browser/system sans-serif fallback stack used on web when bundled fonts are omitted.
 #[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
 pub const DEFAULT_WEB_SANS: &str = "system-ui, sans-serif";

@@ -7,6 +7,9 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+web-platform-text = ["rune/web-platform-text"]
+
 [dependencies]
 rune = { workspace = true, default-features = true, features = ["keys-overlay"] }
 
