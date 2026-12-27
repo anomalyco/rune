@@ -27,7 +27,7 @@ three desktops.
 | Text editing / IME | **Built:** `TextEdit` (`rune-edit`: rich marks, blocks, pills, multi-caret, undo) + native IME bridges (macOS, Windows, Wayland, Android `InputConnection`, iOS `UITextInput` + selection handles/edit menu, web `<textarea>`). **Target:** rope/`sum_tree` backing, iOS magnifying loupe UI, and Writing Tools | Unpatched `winit` IME, hidden native fields |
 | Layout | Taffy (flex, grid, block) over `rune-taffy::LayoutStore` plus `virtual_rows` virtualization | Custom flexbox solver, SwiftUI proposals |
 | State | Plain Rust `S`, keyed retained `El` tree, queued `&mut S` handlers, `Live<T>` bindings, explicit `rune::machine` state machines | Signals, `Rc<RefCell>` entities, immediate mode |
-| Animation | Analytic spring tracks (`Spring::new(duration, bounce)`) sampled on the UI thread by default today (with opt-in retained-layer worker presentation in `rune-present`; see `ARCHITECTURE.md`); a general dedicated display-link render thread over a command channel is **Target** | Animating by re-running views |
+| Animation | Analytic spring tracks (`Spring::new(duration, bounce)`) sampled on the UI thread today (see `ARCHITECTURE.md`); keeping animations moving off the app thread (compositor offload / dedicated render thread over a command channel) is **Target** | Animating by re-running views |
 | Accessibility | AccessKit (NSAccessibility, UI Automation, AT-SPI, Android TalkBack via `accesskit_android`, iOS VoiceOver via `UIAccessibilityElement`) + web DOM mirror, shared with headless agent `--tree` inspection | Custom per-OS a11y trees |
 | Shells | Vendored `winit` + native per-platform bridges (`platform/macos`, `win32`, `wayland`/`layer_shell`, `android`, `ios` UIKit / `ios/RuneView` + `LayerHost`, web `<canvas>`) | Unpatched `winit` alone, SDL3 |
 | Hot reload | **Built:** `rune dev` / `hot` feature via `subsecond::HotFn` on desktop, plus `rune-psychoscript`. **Target:** ≤ 100 ms live token/literal reload without recompile and iPhone split-process dev mode | View DSL interpreters |
@@ -96,12 +96,8 @@ UI stacks ([01](research/01-gpui-zed-warp.md), [02](research/02-rust-ui-ecosyste
 
 Today commit, layout, default motion sampling, paint, and GPU submission run on one UI thread
 while tasks, `Latest<T>`, image decoding, media pipelines, and GPU prewarming run on background
-pools, and three narrower paths offload to workers: Android Vulkan submit/present, plain macOS
-wgpu overlay submit/present, opt-in retained-layer sampling on `ThreadedPresenter`, and on
-macOS direct Metal an opt-in single-direct-layer `PoseOnly` presentation lease
-(`RetainedLayerSpec::with_independent_present`) that keeps one opaque moving direct layer
-acquiring, encoding, and presenting while the app thread is busy (bounded to 16 pending reports
-with confirmed-only hit-testing and lock-free revocation; see [`ARCHITECTURE.md`](ARCHITECTURE.md)).
+pools, and two narrower paths offload to workers: Android Vulkan submit/present and plain macOS
+wgpu overlay submit/present (see [`ARCHITECTURE.md`](ARCHITECTURE.md)).
 Splitting the general presented tree onto a dedicated
 display-link render thread over a serializable command channel remains **Target**
 ([06](research/06-reactivity-animation.md)):
@@ -233,4 +229,4 @@ Reserved-hardware wall-clock gates remain **Target**:
 | **M5** Web (`wasm32`) | WebGPU + WebGL2 canvas host, DOM a11y mirror, sliding `<textarea>` IME, `CpuFirst`, static `--html` export ([`WEB.md`](WEB.md)) | **Built** |
 | **M6** iOS | UIKit `RuneView` shell (`platform/ios`, `ios/RuneView`, [`IOS.md`](IOS.md)), `LayerHost` `CAMetalLayer`, precompiled iOS `.metallib`, `UITextInput` + selection handles/edit menu, VoiceOver, clipboard/haptics built; magnifying loupe UI, Writing Tools, and split-process dev mode **Target** | **In progress** |
 | **M7** Android | Native `RuneView` JNI host, touch/IME/clipboard, APK tooling and CI ([`ANDROID.md`](ANDROID.md)) | **Built** |
-| **M8** Render thread & inspector | Dedicated render thread over serializable command channel (§3; opt-in macOS direct-Metal single-direct-layer `PoseOnly` presentation lease built), rope `TextEdit`, CI perf/fuzz gates (`--inspect-socket` built in tooling builds) | **Target** |
+| **M8** Render thread & inspector | Dedicated render thread / compositor animation offload over serializable command channel (§3), rope `TextEdit`, CI perf/fuzz gates (`--inspect-socket` built in tooling builds) | **Target** |
