@@ -371,3 +371,46 @@ fn sync_cjk_fallback_during_live_text_latch_schedules_relayout_for_earlier_nodes
     assert_ne!(node(&rt, "sidebar_title").epoch, sidebar_paint0);
     assert!(rt.core().rests());
 }
+
+#[test]
+fn follow_font_families_requests_redraw_once_per_uncommitted_text_epoch() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().h_full().child(text("hello").key("label"))
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core_mut().follow_font_families());
+
+    let epoch0 = rt.text.text_epoch();
+    let ja = crate::text::Language::parse("ja").ok();
+    assert!(rt.core_mut().text.set_language(ja));
+    let epoch1 = rt.text.text_epoch();
+    assert_ne!(epoch1, epoch0);
+
+    // Covered/hidden turns poll follow_font_families without committing: only the first asks for a
+    // redraw, while relayout stays armed for when the window becomes visible again.
+    assert!(rt.core_mut().follow_font_families());
+    assert!(rt.core().commit.relayout);
+    assert!(!rt.core_mut().follow_font_families());
+    assert!(!rt.core_mut().follow_font_families());
+    assert!(rt.core().commit.relayout);
+    assert!(rt.core().text_epoch_behind());
+
+    // A newer epoch while still uncommitted requests one more redraw, then settles again.
+    assert!(rt.core_mut().text.set_language(None));
+    let epoch2 = rt.text.text_epoch();
+    assert_ne!(epoch2, epoch1);
+    assert!(rt.core_mut().follow_font_families());
+    assert!(!rt.core_mut().follow_font_families());
+    assert!(rt.core().commit.relayout);
+
+    // Once uncovered, the next frame relayouts to the latest epoch and clears the lag.
+    let relayouts0 = rt.stats.relayouts;
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.stats.relayouts, relayouts0 + 1);
+    assert!(!rt.core().text_epoch_behind());
+    assert_eq!(node(&rt, "label").text_epoch(), rt.text.text_epoch());
+    assert!(!rt.core_mut().follow_font_families());
+}

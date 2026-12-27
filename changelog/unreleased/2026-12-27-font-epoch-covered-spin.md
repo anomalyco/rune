@@ -1,0 +1,1 @@
+- Runtime: stopped covered and hidden windows from spinning in a redraw loop after a font or `text_epoch` change by having `follow_font_families` request a frame at most once per uncommitted `text_epoch` while keeping `relayout` armed until the window next commits (#12008).
