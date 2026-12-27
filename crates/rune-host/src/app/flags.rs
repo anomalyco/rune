@@ -483,9 +483,16 @@ define_flags! {
 
 #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 #[doc(hidden)] pub fn lookup_flag(arg: &str) -> Option<FlagId> {
-    FLAG_NAMES
+    if let Some((id, _, _)) = FLAG_NAMES
         .iter()
         .find(|(_, name, short)| *name == arg || *short == Some(arg))
+    {
+        return Some(*id);
+    }
+    let unprefixed = arg.strip_prefix("--rune-")?;
+    FLAG_NAMES
+        .iter()
+        .find(|(_, name, _)| name.strip_prefix("--") == Some(unprefixed))
         .map(|(id, _, _)| *id)
 }
 
@@ -513,7 +520,8 @@ define_flags! {
         push_help_line(out, spec);
     }
     regular.push_str(&experimental);
-    regular.push_str("\n  other arguments are passed to the app (rune::tooling::extra_args)\n");
+    regular.push_str("\n  every flag above also accepts a --rune- prefix (for example --rune-out)\n");
+    regular.push_str("  other arguments, and everything after --, are passed to the app (rune::tooling::extra_args)\n");
     regular
 }
 
