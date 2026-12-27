@@ -504,3 +504,86 @@ fn crisp_offset_inset_gradient_opaque_slant_and_stuck_shadow_edges() {
         "sticky stuck_shadow honors shadow_outside",
     );
 }
+
+#[test]
+fn opaque_gradient_boxes_emit_banded_outer_shadows() {
+    let shadows = |build: fn() -> El| -> Vec<Instance> {
+        let mut rt = Runtime::new(
+            build,
+            |f, _: &mut Cx<fn() -> El>| el().size(480.0, 340.0).child(f()),
+            (480.0, 340.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.instances
+            .iter()
+            .copied()
+            .filter(|i| i.kind() == Some(crate::render::Kind::Shadow))
+            .collect()
+    };
+
+    let vert = shadows(|| {
+        el().absolute(20.0, 20.0)
+            .size(400.0, 260.0)
+            .radius(22.0)
+            .continuous_corners()
+            .gradient(WHITE, INK)
+            .box_shadow(DROP)
+    });
+    assert!(vert.len() > 1, "opaque vertical gradient must emit shadow bands");
+    assert!(vert.iter().all(|s| s.uv[2] < 0.0), "each shadow band marks negative uv.z");
+
+    let vert_outside = shadows(|| {
+        el().absolute(20.0, 20.0)
+            .size(400.0, 260.0)
+            .radius(22.0)
+            .continuous_corners()
+            .gradient(WHITE, INK)
+            .shadow_outside()
+            .box_shadow(DROP)
+    });
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u32>(&vert),
+        bytemuck::cast_slice::<Instance, u32>(&vert_outside),
+        "opaque gradient keeps its banded fast path with shadow_outside",
+    );
+
+    let linear = shadows(|| {
+        el().absolute(20.0, 20.0)
+            .size(400.0, 260.0)
+            .radius(12.0)
+            .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, WHITE), (0.5, INK), (1.0, WHITE)])
+            .box_shadow(DROP)
+    });
+    assert!(linear.len() > 1, "opaque multi-stop linear gradient must emit shadow bands");
+
+    let over_solid = shadows(|| {
+        el().absolute(20.0, 20.0)
+            .size(400.0, 260.0)
+            .radius(12.0)
+            .fill(WHITE)
+            .gradient(INK.alpha(0.3), Color::TRANSPARENT)
+            .box_shadow(DROP)
+    });
+    assert!(over_solid.len() > 1, "translucent gradient over opaque fill must emit shadow bands");
+
+    let translucent = shadows(|| {
+        el().absolute(20.0, 20.0)
+            .size(400.0, 260.0)
+            .radius(12.0)
+            .gradient(WHITE, INK.alpha(0.5))
+            .box_shadow(DROP)
+    });
+    assert_eq!(translucent.len(), 1, "translucent gradient without opaque fill stays unbanded");
+    assert_eq!(translucent[0].uv, [0.0; 4]);
+
+    let dimmed = shadows(|| {
+        el().absolute(20.0, 20.0)
+            .size(400.0, 260.0)
+            .radius(12.0)
+            .gradient(WHITE, INK)
+            .opacity(0.5)
+            .box_shadow(DROP)
+    });
+    assert_eq!(dimmed.len(), 1, "dimmed opaque gradient stays unbanded");
+}

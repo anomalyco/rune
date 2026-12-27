@@ -1,0 +1,1 @@
+- **Paint (`rune-runtime-paint`):** Outer box shadows under opaque gradient boxes (vertical, linear, radial, and conic gradients whose resolved stops all have alpha `>= 1.0`, or any gradient over an opaque base fill) now emit exterior shadow bands instead of shading the hidden interior, matching solid-fill boxes (#12030).
