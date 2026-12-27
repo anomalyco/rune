@@ -7673,7 +7673,9 @@ function attachNativeViewLayerListeners(h, layer) {
     });
     listenLayer('wheel', event => {
         if (h.disposed || h.forwarding || event.defaultPrevented) return;
-        if (canScrollNativeViewAncestors(event.target, layer, event.deltaX ?? 0, event.deltaY ?? 0)) return;
+        const targetEl = event.target?.nodeType === 1 ? event.target : event.target?.parentElement;
+        const passesScroll = !!(targetEl?.closest?.('[data-rune-passes-scroll]'));
+        if (!passesScroll && canScrollNativeViewAncestors(event.target, layer, event.deltaX ?? 0, event.deltaY ?? 0)) return;
         forwardWheelToCanvas(h, event);
     }, { passive: false });
 }

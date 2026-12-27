@@ -143,6 +143,7 @@ pub use rune_el::runtime_pods::native_view::{
     #[doc(hidden)] pub inbox: RefCell<Option<Weak<FocusInbox>>>,
     #[doc(hidden)] pub occupied: Cell<bool>,
     #[doc(hidden)] pub self_clipped: Cell<bool>,
+    #[doc(hidden)] pub passes_scroll: Cell<bool>,
 }
 
 impl crate::el::HostedNativeViewSlot for NativeViewInner {
@@ -219,6 +220,7 @@ impl NativeView {
                 inbox: RefCell::new(None),
                 occupied: Cell::new(false),
                 self_clipped: Cell::new(false),
+                passes_scroll: Cell::new(false),
             }),
             placement: NativeViewPlacement::Above,
         }
@@ -324,6 +326,37 @@ impl NativeView {
     #[inline]
     pub fn is_self_clipped(&self) -> bool {
         self.inner.self_clipped.get()
+    }
+
+    /// Controls whether wheel and trackpad scroll events over this slot pass through to Rune
+    /// instead of being handled by the hosted view (default `false`).
+    ///
+    /// Useful for content-sized hosted views inside a Rune `scroll` (such as a full-height
+    /// `WKWebView` with `overflow: hidden`) that would otherwise swallow wheel and trackpad
+    /// scrolls without scrolling themselves. Clicks, hovers, gestures, and keyboard events still
+    /// reach the hosted view, and the setting is shared across clones without rebuilding the tree.
+    ///
+    /// - **macOS:** skips the hosted view in `hitTest:` strictly while `-[NSApplication sendEvent:]`
+    ///   is dispatching a `ScrollWheel` event, so cursor and tracking-area hit-tests between events
+    ///   still reach the hosted view.
+    /// - **Web (`wasm32`):** forwards `wheel` events from same-origin DOM children directly to
+    ///   Rune's canvas even when an ancestor inside the slot is scrollable (cross-origin
+    ///   `<iframe>` elements cannot be intercepted).
+    /// - **Other platforms:** records the flag and leaves scrolling to the hosted view where
+    ///   windowing cannot filter wheel-only hit-testing (Windows child `HWND`, Linux X11/Wayland,
+    ///   iOS). On Windows, [`El::native_view_under`](crate::El::native_view_under) already delivers
+    ///   wheel events to Rune.
+    #[inline]
+    pub fn set_passes_scroll(&self, passes_scroll: bool) {
+        self.inner.passes_scroll.set(passes_scroll);
+        #[cfg(all(feature = "desktop-shell", any(target_os = "macos", target_arch = "wasm32")))]
+        self.inner.backend.set_passes_scroll(passes_scroll);
+    }
+
+    /// Whether scroll events over this slot pass through to Rune (see [`Self::set_passes_scroll`]).
+    #[inline]
+    pub fn passes_scroll(&self) -> bool {
+        self.inner.passes_scroll.get()
     }
 
     /// Whether the app has attached content to this container (either detected from platform child
