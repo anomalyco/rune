@@ -430,6 +430,7 @@ fn arm_window_part_damage(
                     });
                 if let Some((present, synthetic_present)) = armed {
                     l.damage.synthetic_present = synthetic_present;
+                    l.damage.note_partial_present(gpu, present.as_slice(), size, l.config.format);
                     (Some(present), None)
                 } else {
                     let most_pct = l.damage.most_pct_for_gpu(gpu);
@@ -483,6 +484,7 @@ fn arm_window_part_damage(
                     };
                     match planned.plan {
                         damage::InlinePlan::All(why) => {
+                            l.damage.note_whole_damage();
                             let r = whole.unwrap_or(why);
                             profile.set_whole_why(r);
                             (None, Some(r))
@@ -492,6 +494,7 @@ fn arm_window_part_damage(
                                 && !(allow_unfocused_quiet_blit && l.damage.synthetic_present)
                                 && !(allow_unfocused_partial && !l.damage.synthetic_present) =>
                         {
+                            l.damage.note_whole_damage();
                             profile.set_whole_why("unfocused");
                             (None, Some("unfocused"))
                         }
@@ -499,6 +502,13 @@ fn arm_window_part_damage(
                         plan @ (damage::InlinePlan::Part { .. } | damage::InlinePlan::ScrollBlit { .. })
                             if spatial_hints_usable =>
                         {
+                            match &plan {
+                                damage::InlinePlan::Part { draw, .. } => {
+                                    l.damage.note_partial_draw(draw.as_slice(), size, l.config.format);
+                                }
+                                damage::InlinePlan::ScrollBlit { .. } => l.damage.note_scroll_damage(),
+                                damage::InlinePlan::All(_) => {}
+                            }
                             // Defer arming until after `prepare_chunks` / `set_spatial_nodes` finish.
                             pending_spatial_arm = Some(PendingSpatialArm {
                                 plan, copy_target, clear, copy_dst, suppressed_unfocused,
@@ -507,6 +517,7 @@ fn arm_window_part_damage(
                             (None, None)
                         }
                         damage::InlinePlan::Part { draw, present } => {
+                            l.damage.note_partial_draw(draw.as_slice(), size, l.config.format);
                             let (p, w) = arm_window_part_damage(
                                 l, gpu, renderer, &rt.instances, &draw, present,
                                 planned.first_dirty_image, clear, size, copy_dst,
@@ -516,6 +527,7 @@ fn arm_window_part_damage(
                             (p, w)
                         }
                         damage::InlinePlan::ScrollBlit { blit, draw, present } => {
+                            l.damage.note_scroll_damage();
                             if !compositor_active && renderer.arm_damage_scroll_culled(
                                 &gpu.device, &gpu.queue, &rt.instances, blit, &draw,
                                 clear, size, l.config.format, copy_dst,

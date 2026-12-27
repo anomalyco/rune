@@ -8,7 +8,11 @@ use crate::runtime::paint::damage_emit::FrameDamageHints;
 #[doc(hidden)] pub mod continuity;
 mod spatial;
 #[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub mod sustained;
+#[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use continuity::ScrollContinuity;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub use sustained::AdapterDamageCap;
 
 /// Resolves [`images::collect_image_damage`] at most once per `plan_inline_inner` call.
 #[inline]
@@ -74,6 +78,10 @@ impl Damage {
     ) -> Result<(), &'static str> {
         if whole_frames {
             return Err("whole frames");
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.most_pct_cache.prefers_whole() {
+            return Err("sustained area");
         }
         if !self.current(size, clear, swap) {
             return Err("a new swap chain");
@@ -236,26 +244,6 @@ impl Damage {
             allow_scroll,
             false,
         )
-    }
-
-    /// Resolves and caches the adapter-aware partial-damage integer percentage cap
-    /// ([`LOW_UMA_MOST_PCT`] on `LowFillRateUma`, else [`MOST_PCT`]), keyed by `gpu.device_key()`
-    /// so per-frame checks avoid `wgpu::Adapter::get_info()` heap allocations.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
-    #[inline]
-    #[doc(hidden)] pub fn most_pct_for_gpu(&mut self, gpu: &crate::render::Gpu) -> u32 {
-        let key = gpu.device_key();
-        if let Some((cached_key, pct)) = self.most_pct_cache
-            && cached_key == key
-        {
-            return pct;
-        }
-        let pct = most_pct_for_policy(
-            rune_render_core::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter)),
-        );
-        self.most_pct_cache = Some((key, pct));
-        pct
     }
 
     /// Like [`Self::plan_with_images_and_surfaces_inline`], also accepting a runtime
@@ -756,6 +744,7 @@ impl Damage {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.scroll_continuity.clear();
+            self.most_pct_cache.reset_gate();
             self.synthetic_present = false;
         }
         self.shape = None;
