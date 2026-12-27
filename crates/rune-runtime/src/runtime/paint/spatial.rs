@@ -261,7 +261,7 @@ struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fa
     #[doc(hidden)] pub prev_draw_chunks_scratch: Vec<PrevDrawChunk>,
     #[doc(hidden)] pub draw_chunks_stamp: (u64, u64, u64, usize), #[doc(hidden)] pub prev_draw_chunks_stamp: (u64, u64, u64, usize), #[doc(hidden)] pub next_chunk_rev: u64,
     #[doc(hidden)] pub has_layer_effects_in_chunks: bool,
-    #[doc(hidden)] pub frame_vp: [f32; 4], #[doc(hidden)] pub frame_enabled: bool,
+    #[doc(hidden)] pub frame_vp: [f32; 4], #[doc(hidden)] pub frame_enabled: bool, #[doc(hidden)] pub disabled: bool,
     #[doc(hidden)] pub prev_had_spatial: bool, #[doc(hidden)] pub live_resize_x: bool,
     #[doc(hidden)] pub needs_retry: bool, #[doc(hidden)] pub retry_count: u8, prev_live_layout_gen: u64,
     #[doc(hidden)] pub pretagged: (u16, Range<usize>),

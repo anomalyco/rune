@@ -60,7 +60,7 @@ const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
     #[inline]
     fn begin_spatial_frame(&mut self, retry: bool, vp: [f32; 4]) {
-        if !spatial::spatial_nodes_enabled() {
+        if self.paint.spatial.disabled || !spatial::spatial_nodes_enabled() {
             if !self.paint.spatial.is_empty() || self.paint.spatial.prev_had_spatial {
                 self.paint.spatial.clear();
                 self.paint.keep.or_insert().off_once = true;

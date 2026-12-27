@@ -1,0 +1,1 @@
+- **Public `SpatialNode` forwarding and per-`Runtime` opt-out.** Re-exported `SpatialNode` and `MAX_SPATIAL_NODES` from `rune::render`, unhid `Runtime::spatial_nodes` and `Renderer::set_spatial_nodes`, and added `Runtime::set_spatial_nodes_enabled` / `Runtime::spatial_nodes_enabled` for out-of-process or headless `Instance` stream consumers (#10401).
