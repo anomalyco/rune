@@ -34,6 +34,27 @@ pub struct Pipeline {
     pub sampler: rune_gpu::Sampler,
 }
 
+/// Allocates a single-mip 2D renderable+sampleable scratch texture and its default view.
+pub(crate) fn make_scratch_texture(
+    device: &rune_gpu::Device,
+    format: rune_gpu::TextureFormat,
+    label: &'static str,
+    size: [u32; 2],
+) -> (rune_staging::OwnedTexture, rune_gpu::TextureView) {
+    let texture = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some(label),
+        size: rune_gpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: rune_gpu::TextureDimension::D2,
+        format,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    }));
+    let view = texture.create_view(&Default::default());
+    (texture, view)
+}
+
 /// Bucket granularity for layer-blur intermediate textures (matches `layers::plan::BUCKET`).
 const WORK_BUCKET: u32 = 64;
 
@@ -204,22 +225,44 @@ impl ScratchPool {
         primary_cap: [u32; 2],
         work_need: Option<([f32; 2], [u32; 2])>,
     ) -> (u32, bool) {
+        self.prepare_for_format(device, pipeline.format, primary_need, primary_cap, work_need)
+    }
+
+    /// Like [`Self::prepare`], accepting `format` directly so sibling passes (such as
+    /// [`crate::render_effect::RenderEffectPass`]) can share this pool without building a
+    /// `layer_blur::Pipeline`. Reallocates and bumps the generation if `format` changes.
+    pub fn prepare_for_format(
+        &mut self,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+        primary_need: [f32; 2],
+        primary_cap: [u32; 2],
+        work_need: Option<([f32; 2], [u32; 2])>,
+    ) -> (u32, bool) {
         let mut allocations = 0u32;
         let mut invalidated = false;
-        let primary_have = self.primary.as_ref().map(|(t, _)| [t.width(), t.height()]);
+        let primary_have = self
+            .primary
+            .as_ref()
+            .filter(|(t, _)| t.format() == format)
+            .map(|(t, _)| [t.width(), t.height()]);
         let primary_want = work_target_size(primary_have, primary_need, primary_cap);
         if primary_have != Some(primary_want) {
-            self.primary = Some(pipeline.make_texture(device, "layer gaussian scratch", primary_want));
+            self.primary = Some(make_scratch_texture(device, format, "layer gaussian scratch", primary_want));
             bump_gen(&mut self.primary_gen);
             allocations += 1;
             invalidated = true;
         }
         match work_need {
             Some((need, cap)) => {
-                let work_have = self.work.as_ref().map(|(t, _)| [t.width(), t.height()]);
+                let work_have = self
+                    .work
+                    .as_ref()
+                    .filter(|(t, _)| t.format() == format)
+                    .map(|(t, _)| [t.width(), t.height()]);
                 let work_want = work_target_size(work_have, need, cap);
                 if work_have != Some(work_want) {
-                    self.work = Some(pipeline.make_texture(device, "gaussian reduced work", work_want));
+                    self.work = Some(make_scratch_texture(device, format, "gaussian reduced work", work_want));
                     bump_gen(&mut self.work_gen);
                     allocations += 1;
                     invalidated = true;
@@ -405,20 +448,7 @@ impl Pipeline {
         Self { format, pipelines, layout, sampler }
     }
 
-    fn make_texture(&self, device: &rune_gpu::Device, label: &'static str, size: [u32; 2]) -> (rune_staging::OwnedTexture, rune_gpu::TextureView) {
-        let texture = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
-            label: Some(label),
-            size: rune_gpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: rune_gpu::TextureDimension::D2,
-            format: self.format,
-            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        }));
-        let view = texture.create_view(&Default::default());
-        (texture, view)
-    }
+    // Scratch allocation is shared via `make_scratch_texture`.
 
     fn bind_input(
         &self,

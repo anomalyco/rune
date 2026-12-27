@@ -203,6 +203,7 @@ impl Recording {
             degraded: false,
             dither: false,
             spatial_nodes: &[SpatialNode::IDENTITY],
+            sw_fx: crate::software_fx::SoftwareFx::default(),
         }
     }
 

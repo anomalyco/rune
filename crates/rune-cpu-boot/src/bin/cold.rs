@@ -51,6 +51,8 @@ pub(crate) fn turn_rect(r: [f32; 4], cs: [f32; 2], p: [f32; 2]) -> [f32; 4] {
 pub(super) struct PlanState<'a> {
     pub(super) spatial_nodes: &'a [SpatialNode],
     pub(super) viewport: (u32, u32),
+    pub(super) sw_fx: crate::software_fx::SoftwareFx<'a>,
+    pub(super) root_offset: u32,
     pub(super) plans: &'a mut Vec<Layer>,
     pub(super) open: &'a mut Vec<OpenLayer>,
     pub(super) marks: &'a mut Vec<(u32, u32)>,
@@ -65,6 +67,7 @@ pub(super) fn union_edges(e: &mut [f32; 4], x0: f32, y0: f32, x1: f32, y1: f32) 
     e[3] = e[3].max(y1);
 }
 
+#[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
 fn turned_frame(
@@ -74,6 +77,8 @@ fn turned_frame(
     eff_clip: [f32; 4],
     sp_off: [f32; 2],
     turn: Option<([f32; 2], [f32; 2])>,
+    xform: Option<rune_paint::LayerTransform>,
+    fx_pad: [f32; 4],
 ) -> [f32; 4] {
     let outer = match open.last() {
         Some(p) if parent_free => p.frame,
@@ -81,11 +86,20 @@ fn turned_frame(
     };
     let shown = [outer[0].max(eff_clip[0]), outer[1].max(eff_clip[1]), outer[2].min(eff_clip[2]), outer[3].min(eff_clip[3])];
     let local_shown = [shown[0] - sp_off[0], shown[1] - sp_off[1], shown[2] - sp_off[0], shown[3] - sp_off[1]];
-    match turn {
-        _ if !(local_shown[2] > local_shown[0] && local_shown[3] > local_shown[1]) => [0.0; 4],
-        Some((cs, pivot)) => turn_rect(local_shown, [cs[0], -cs[1]], pivot),
-        None => local_shown,
+    if !(local_shown[2] > local_shown[0] && local_shown[3] > local_shown[1]) {
+        return [0.0; 4];
     }
+    let base = if let Some(xf) = xform {
+        match xf.inverse_bounds(local_shown) {
+            Some(b) => [b[0] - 1.0, b[1] - 1.0, b[2] + 1.0, b[3] + 1.0],
+            None => return [0.0; 4],
+        }
+    } else if let Some((cs, pivot)) = turn {
+        turn_rect(local_shown, [cs[0], -cs[1]], pivot)
+    } else {
+        local_shown
+    };
+    [base[0] - fx_pad[2], base[1] - fx_pad[3], base[2] + fx_pad[0], base[3] + fx_pad[1]]
 }
 
 // `free`: the scope is turned or inside one that is, so the window doesn't bound its contents
@@ -119,12 +133,29 @@ pub(super) fn open_layer(state: &mut PlanState<'_>, index: usize, i: &Instance) 
     let flat = sid == 0 && !cache && i.layer_fade_stops().is_none() && opacity == 1.0 && !additive && !additive_parent && blend_mode.is_normal() && !isolated && i.fade[3] == 0
         && is_scissor_clip(i.clip, i.fade) && hole[3] == 0.0;
     let raw_turn = if hidden || i.border[1] == 0.0 { None } else { quarter(i) };
+    let sw_ok = state.sw_fx.enabled && !hidden && !cache && !additive;
+    let xform = if sw_ok && raw_turn.is_none() {
+        i.layer_transform().filter(|t| !t.is_singular())
+    } else {
+        None
+    };
+    let fx_pad_opt = if sw_ok {
+        crate::software_fx::layer_fx_pad(state.sw_fx, state.root_offset, index as u32, i)
+    } else {
+        None
+    };
+    let fx_pad = fx_pad_opt.unwrap_or([0.0; 4]);
     let sp_moved = sp.sp_off[0] != 0.0 || sp.sp_off[1] != 0.0;
-    let sp_unrotated = !hidden && !cache && sp_moved && raw_turn.is_none() && !additive;
-    let turn = if sp_unrotated { Some(([1.0, 0.0], [0.0, 0.0])) } else { raw_turn };
+    let sp_unrotated = !hidden && !cache && !additive && raw_turn.is_none() && xform.is_none()
+        && (sp_moved || fx_pad_opt.is_some());
+    let turn = if sp_unrotated || xform.is_some() {
+        Some(([1.0, 0.0], [0.0, 0.0]))
+    } else {
+        raw_turn
+    };
     let free = turn.is_some() || parent_free;
     let frame = if free {
-        turned_frame(state.open.as_slice(), parent_free, state.viewport, sp.eff_clip, sp.sp_off, turn)
+        turned_frame(state.open.as_slice(), parent_free, state.viewport, sp.eff_clip, sp.sp_off, turn, xform, fx_pad)
     } else {
         NO_CLIP
     };
@@ -133,21 +164,32 @@ pub(super) fn open_layer(state: &mut PlanState<'_>, index: usize, i: &Instance) 
     let cache_key = cache.then(|| (unpack_u64_f32(i.radii), unpack_u64_f32(i.uv)));
     let plan_id = state.plans.len() as u32;
     state.marks.push((index as u32, plan_id));
-    state.open.push(OpenLayer { at: state.plans.len(), edges: [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]], clip: sp.eff_clip, limit, cache, turn, free, frame, sp_off: sp.sp_off, sp_unrotated });
+    state.open.push(OpenLayer { at: state.plans.len(), edges: [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]], clip: sp.eff_clip, limit, cache, turn, xform, fx_pad, free, frame, sp_off: sp.sp_off, sp_unrotated });
     state.plans.push(Layer { begin: index as u32, end: 0, show, bounds: [0; 4], vis: [0; 4], edges: [0; 4], additive, blend_mode, hole, turn: None, cache: cache_key, cache_ref: None, cpu_effect: false });
 }
 
 #[cold]
 #[inline(never)]
 fn close_turned_layer(state: &mut PlanState<'_>, index: usize, o: OpenLayer, cs: [f32; 2], pivot: [f32; 2]) {
-    let (e, f, viewport) = (o.edges, o.frame, state.viewport);
+    let (f, viewport, pad) = (o.frame, state.viewport, o.fx_pad);
+    let e = [o.edges[0] - pad[0], o.edges[1] - pad[1], o.edges[2] + pad[2], o.edges[3] + pad[3]];
     let raw_t = [e[0].max(f[0]), e[1].max(f[1]), e[2].min(f[2]), e[3].min(f[3])];
     let l = &mut state.plans[o.at];
     l.end = index as u32;
     if !(raw_t[2] > raw_t[0] && raw_t[3] > raw_t[1]) { l.show = Show::Hidden; return; }
     let t = [raw_t[0].floor(), raw_t[1].floor(), raw_t[2].ceil(), raw_t[3].ceil()];
     if !t.iter().all(|v| v.is_finite() && v.abs() <= MAX_LAYER_COORD) { l.show = Show::Hidden; return; }
-    let turned_local = turn_rect(t, cs, pivot);
+    if (o.xform.is_some() || pad != [0.0; 4])
+        && ((t[2] - t[0]) > crate::software_fx::MAX_SW_FX_DIM as f32
+            || (t[3] - t[1]) > crate::software_fx::MAX_SW_FX_DIM as f32)
+    {
+        l.show = Show::Hidden;
+        return;
+    }
+    let turned_local = match o.xform {
+        Some(xf) => xf.forward_bounds([t[0] - 1.0, t[1] - 1.0, t[2] + 1.0, t[3] + 1.0]),
+        None => turn_rect(t, cs, pivot),
+    };
     let turned = [turned_local[0] + o.sp_off[0], turned_local[1] + o.sp_off[1], turned_local[2] + o.sp_off[0], turned_local[3] + o.sp_off[1]];
     let (c, raw_s) = if let Some(p) = state.open.last().filter(|p| p.free) {
         let c = [o.clip[0].max(p.frame[0]), o.clip[1].max(p.frame[1]), o.clip[2].min(p.frame[2]), o.clip[3].min(p.frame[3])];
@@ -162,7 +204,7 @@ fn close_turned_layer(state: &mut PlanState<'_>, index: usize, o: OpenLayer, cs:
     let shown = [raw_s[0].floor(), raw_s[1].floor(), raw_s[2].ceil(), raw_s[3].ceil()];
     if !shown.iter().all(|v| v.is_finite() && v.abs() <= MAX_LAYER_COORD) { l.show = Show::Hidden; return; }
     l.bounds = [shown[0] as i32, shown[1] as i32, shown[2] as i32, shown[3] as i32];
-    l.turn = Some(Turn { cs, pivot, target: [t[0] as i32, t[1] as i32, t[2] as i32, t[3] as i32], offset: o.sp_off, unrotated: o.sp_unrotated });
+    l.turn = Some(Turn { cs, pivot, target: [t[0] as i32, t[1] as i32, t[2] as i32, t[3] as i32], offset: o.sp_off, unrotated: o.sp_unrotated, xform: o.xform });
     let child_blends = !l.blend_mode.is_normal();
     if let Some(p) = state.open.last_mut() {
         if !p.cache { union_edges(&mut p.edges, turned[0], turned[1], turned[2], turned[3]); }

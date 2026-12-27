@@ -47,6 +47,8 @@ pub mod fx_wgsl;
 pub mod layer_blur;
 #[doc(hidden)]
 pub mod layers;
+pub mod paint_shader;
+pub mod render_effect;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod draw_frame_fx_tests;

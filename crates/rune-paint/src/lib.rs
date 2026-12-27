@@ -22,7 +22,9 @@ mod instance;
 mod layer;
 #[doc(hidden)]
 pub mod needs_gpu;
+pub mod paint_shader;
 mod place;
+pub mod render_effect;
 pub mod shader_consts;
 pub mod shader_spec;
 mod spatial;
@@ -69,7 +71,18 @@ pub use instance::{
     unpack_fade, unpack_u64_f32, word,
 };
 pub use layer::{ClipCurve, LayerFilter, LayerSpec, MAX_LAYER_BLUR_SIGMA, layer_blur_sigma, layer_mip_level_count};
+pub use paint_shader::{
+    ColorFilter, ColorFilterStep, GradientInterpolation, GradientKind, GradientStop, LocalMatrix,
+    MAX_INLINE_WGSL_BLEND_MODE, MAX_PAINT_SHADER_STOPS, PaintShader, ShaderImage, ShaderSampling,
+    TileMode, normalize_gradient_stops, sample_gradient_stops,
+};
 pub use place::Points;
+pub use render_effect::{
+    BLUR_DOWNSAMPLE_SIGMA, BLUR_SIGMA_SCALE, BlurKernel, BlurPlan, BlurStyle,
+    MAX_BLUR_DOWNSAMPLE_STEPS, MAX_BLUR_KERNEL_RADIUS, MAX_BLUR_KERNEL_TAPS,
+    MAX_RENDER_EFFECT_SIGMA, RenderEffect, RenderEffectChain, blur_premul_f32, blur_support_radius,
+    plan_blur, radius_to_sigma, sanitize_effect_sigma, sigma_to_radius,
+};
 pub use rune_core::{Blend, BlendMode, Color};
 pub use shader_spec::{
     ELEMENT_SHADER_PRELUDE_WGSL, MAX_MASK_STOPS, MAX_MOTION_BLUR_RADIUS, MAX_SHADER_TEXTURES,
