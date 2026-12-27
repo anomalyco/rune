@@ -616,6 +616,12 @@ use super::topo::FIT_MASK;
                     };
                     if fits { k.scan_flags[i] |= SCAN_FITS; } else { k.scan_flags[i] &= !SCAN_FITS; }
                     if node.vis.screen_box() { k.prev_any_screen_box = true; }
+                    let slot = i as u32;
+                    match (node.virtual_list(), k.virtual_list_nodes.binary_search(&slot)) {
+                        (true, Err(pos)) => k.virtual_list_nodes.insert(pos, slot),
+                        (false, Ok(pos)) => { k.virtual_list_nodes.remove(pos); }
+                        _ => {}
+                    }
                 }
             }
         }
