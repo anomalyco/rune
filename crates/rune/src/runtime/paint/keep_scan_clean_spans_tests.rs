@@ -966,7 +966,7 @@ fn fast_clean_own_stops_at_virtual_lists_with_non_monotonic_slots() {
     rt.set_paint_keep_strict(true);
     rt.frame(0.0);
     rt.update(|s, tx| { tx.instant(); s.show_first = true; });
-    rt.frame(DT);
+    for _ in 0..4 { rt.frame(DT); }
 
     let first_slot = node_idx(&rt, "first-rows");
     let second_slot = node_idx(&rt, "second-rows");
@@ -977,8 +977,9 @@ fn fast_clean_own_stops_at_virtual_lists_with_non_monotonic_slots() {
     // Non-commit repaints exercise `fast_clean_own` with `stop_vlists = true`.
     let mut hit_fast = false;
     for _ in 0..8 {
-        rt.core_mut().clear_idle_stamp_for_test();
-        rt.frame(DT);
+        rt.clock += DT;
+        rt.paint.keep.or_insert().frame += 1;
+        let _ = rt.build();
         assert_eq!(rt.paint_keep_mismatches(), 0);
         let k = rt.core().paint.keep.or_init();
         if k.on && k.last_same_topo_fast && k.last_clean_span_fast {

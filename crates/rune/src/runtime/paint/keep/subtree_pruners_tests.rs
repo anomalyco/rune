@@ -706,8 +706,9 @@ fn fast_clean_own_tracks_virtual_list_toggle_on_dirty_fits() {
     let mut rt = Runtime::new(State { virtualized: false }, view, (400.0, 300.0), Env::new(true, 1.0));
     rt.set_paint_keep_strict(true);
     rt.frame(0.0);
-    rt.core_mut().clear_idle_stamp_for_test();
-    rt.frame(dt);
+    rt.clock += dt;
+    rt.paint.keep.or_insert().frame += 1;
+    let _ = rt.build();
     let toggle_slot = key_idx(&rt, "toggle");
     assert!(!rt.core().tree.node(toggle_slot).virtual_list());
 
@@ -720,8 +721,9 @@ fn fast_clean_own_tracks_virtual_list_toggle_on_dirty_fits() {
 
         let mut hit_fast = false;
         for _ in 0..8 {
-            rt.core_mut().clear_idle_stamp_for_test();
-            rt.frame(dt);
+            rt.clock += dt;
+            rt.paint.keep.or_insert().frame += 1;
+            let _ = rt.build();
             assert_eq!(rt.paint_keep_mismatches(), 0);
             let k = rt.core().paint.keep.or_init();
             if k.on && k.last_same_topo_fast && k.last_clean_span_fast {
