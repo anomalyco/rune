@@ -443,7 +443,12 @@ impl RuntimeCore {
                 }
                 ModalEffect::FocusLost { path } => {
                     if let Some(target) = self.modal_lost_focus(&path) {
-                        let is_self = self.commit.defaults.web_focus && target == path.as_str();
+                        let self_autofocus = self
+                            .node_index(&path)
+                            .or_else(|| self.active_modal())
+                            .is_some_and(|i| self.tree.node(i).focus.autofocus);
+                        let is_self = (self.commit.defaults.web_focus || self_autofocus)
+                            && target == path.as_str();
                         let saved_from = is_self
                             .then(|| self.node_index(&path).or_else(|| self.active_modal()))
                             .flatten()
@@ -485,10 +490,10 @@ impl RuntimeCore {
         cb_dirty
     }
 
-    /// What modal `modal_path` focuses: its `El::autofocus` control, else under `Cx::web_focus`
-    /// its first text field and otherwise its first Tab stop inside the modal, else the modal
-    /// itself, as a web dialog focuses its content (Kobalte's `onOpenAutoFocus` in OpenCode's
-    /// `Dialog`).
+    /// What modal `modal_path` focuses: its `El::autofocus` descendant, else the modal itself
+    /// when marked `El::autofocus`, else under `Cx::web_focus` its first text field and otherwise
+    /// its first Tab stop inside the modal, else the modal itself, as a web dialog focuses its
+    /// content (Kobalte's `onOpenAutoFocus` in OpenCode's `Dialog`).
     fn modal_initial_focus(&self, modal_path: &str) -> Option<String> {
         use std::ops::ControlFlow;
         let i = self.node_index(modal_path).or_else(|| self.active_modal())?;
@@ -499,7 +504,7 @@ impl RuntimeCore {
                 ControlFlow::Continue(())
             }
         });
-        let first = if autofocus.is_some() {
+        let first = if autofocus.is_some() || self.tree.node(i).focus.autofocus {
             None
         } else if self.commit.defaults.web_focus {
             self.for_each_modal_own_present(i, |j| {
@@ -516,12 +521,12 @@ impl RuntimeCore {
     }
 
     /// What already-open modal `modal_path` focuses when focus inside it is lost: under
-    /// `Cx::web_focus`, the modal container itself (keeping sequential Tab navigation anchored
-    /// without jumping to a text field or activating an adjacent control); otherwise its first
-    /// Tab stop inside the modal, else itself.
+    /// `Cx::web_focus` or when the modal itself is marked `El::autofocus`, the modal container
+    /// itself (keeping sequential Tab navigation anchored without jumping to a text field or
+    /// activating an adjacent control); otherwise its first Tab stop inside the modal, else itself.
     fn modal_lost_focus(&self, modal_path: &str) -> Option<String> {
         let i = self.node_index(modal_path).or_else(|| self.active_modal())?;
-        if self.commit.defaults.web_focus {
+        if self.commit.defaults.web_focus || self.tree.node(i).focus.autofocus {
             return Some(self.tree.node(i).path.to_string());
         }
         let first = self.tab_order_in_modal(i).into_iter().find(|&j| j != i);

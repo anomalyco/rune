@@ -15,3 +15,4 @@ mod process_command;
 mod retained_region_latch;
 mod hosted_native_view;
 mod wrap_zoom;
+mod modal_autofocus;
