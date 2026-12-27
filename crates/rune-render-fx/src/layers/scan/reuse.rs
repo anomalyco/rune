@@ -13,6 +13,7 @@ use crate::hash_bits;
 use crate::layers::cutout::InlineCutout;
 use crate::layers::plan::{Layer, bucket_of, rect_of};
 
+mod relative;
 mod spatial;
 pub(crate) use spatial::target_spatial_stale;
 
@@ -104,9 +105,8 @@ pub(crate) fn render_target_confirmed_unchanged(
     let core = &renderer.layers;
     let expected_img = core.page_bindings.image_content_hash(t.rendered_image_mask, core.image_content_gen);
     let expected_spatial = spatial::hash_slot_gens(&t.rendered_spatial_mask, renderer.spatial_slot_gens());
-    let rect_bits = hash_bits::f32x4_bits(rect);
     let valid = t.rendered_sig.is_some_and(|sig| {
-        sig.rect_bits == rect_bits
+        sig.matches_rect(rect)
             && sig.blur_bits == hash_bits::f32_bits(0.0)
             && sig.matches_format_and_srgb(format, renderer.srgb_blend)
             && sig.fade_stops == fade_stops
@@ -601,10 +601,12 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
             return None;
         }
         let (mut child_h1, mut child_h2) = (0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15u64);
+        let mut has_child_layer = false;
         for (child_idx, child) in fx.plan.iter().enumerate().skip(index + 1) {
             if child.begin >= l.end {
                 break;
             }
+            has_child_layer = true;
             if child.cache.is_some()
                 || !child.blur.is_finite()
                 || child.shader.is_some()
@@ -656,6 +658,7 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
         let slice = &instances[start..end];
         let mut image_mask = 0u64;
         let mut has_glyph = false;
+        let mut has_screen_dep = false;
         for inst in slice {
             let sid = inst.spatial_id();
             if sid != 0 && !spatial::record_chain(sid, active_spatial, &mut spatial_mask) {
@@ -665,13 +668,29 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
                 Some(Kind::Image) => {
                     image_mask |= 1u64 << (inst.params[0] as usize).min(63);
                 }
-                Some(Kind::Glyph) | None => {
+                Some(Kind::Glyph) => {
                     has_glyph = true;
+                }
+                Some(Kind::BackdropBlur | Kind::Effect | Kind::Layer | Kind::LayerEnd) => {
+                    has_screen_dep = true;
+                }
+                None => {
+                    has_glyph = true;
+                    has_screen_dep = true;
                 }
                 _ => {}
             }
         }
-        let (mut h1, mut h2) = hash_bits::hash_instances(slice);
+        let relative = !has_child_layer
+            && !has_screen_dep
+            && spatial::is_empty(&spatial_mask)
+            && rect[0].fract() == 0.0
+            && rect[1].fract() == 0.0;
+        let (mut h1, mut h2) = if relative {
+            relative::hash_instances_relative(slice, rect)
+        } else {
+            hash_bits::hash_instances(slice)
+        };
         hash_bits::mix_words(&mut h1, &mut h2, &[child_h1 as u32, (child_h1 >> 32) as u32, child_h2 as u32, (child_h2 >> 32) as u32]);
         let spatial_hash = if spatial::is_empty(&spatial_mask) {
             0
@@ -681,12 +700,14 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
         let flags = NonZeroU8::new(
             0x80 | u8::from(l.blend == Blend::PlusLighter)
                 | LayerRenderSig::format_and_srgb_bits(self.layer_format(), self.srgb_blend)
-                | (u8::from(l.mips) << 5),
+                | (u8::from(l.mips) << 5)
+                | if relative { LayerRenderSig::RELATIVE_BIT } else { 0 },
         )
         .expect("0x80 sentinel is non-zero");
+        let sig_rect = if relative { [0.0, 0.0, rect[2], rect[3]] } else { rect };
         Some((
             LayerRenderSig {
-                rect_bits: hash_bits::f32x4_bits(rect),
+                rect_bits: hash_bits::f32x4_bits(sig_rect),
                 blur_bits: hash_bits::f32_bits(l.blur),
                 flags,
                 fade_stops: [

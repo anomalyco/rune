@@ -241,7 +241,6 @@ fn try_fold_disjoint_layer(
         || scope.params[2] != 0.0
         || scope.params[3] != 0.0
         || scope.fade[3] != 0
-        || scope.fill[3] != 1.0
         || !scope.clip.iter().all(|v| v.is_finite())
     {
         return false;
@@ -277,6 +276,11 @@ fn try_fold_disjoint_layer(
         }
         bounds[idx] = b;
     }
+    let opacity = if scope.fill[3].is_finite() && scope.fill[3] > 0.0 {
+        scope.fill[3].min(1.0)
+    } else {
+        0.0
+    };
     for (c, &clip) in instances[start + 1..start + 1 + primitives]
         .iter_mut()
         .zip(&clips[..primitives])
@@ -284,6 +288,9 @@ fn try_fold_disjoint_layer(
         c.clip = clip;
         if scope_has_fade {
             c.fade = scope.fade;
+        }
+        if opacity != 1.0 {
+            c.scale_opacity(opacity);
         }
     }
     instances.remove(start);
@@ -293,8 +300,8 @@ fn try_fold_disjoint_layer(
     true
 }
 
-/// Close a runtime scope, folding empty, single-draw, or small (`2..=8`) pairwise-disjoint pure
-/// opaque (`opacity == 1.0`) clip/fade non-LCD leaf groups back into the direct path. Only the
+/// Close a runtime scope, folding empty, single-draw, or small (`2..=8`) pairwise-disjoint
+/// clip/fade/opacity non-LCD leaf groups back into the direct path. Only the
 /// trailing scope records move, so video insertions before this scope keep their indices.
 #[inline]
 pub fn end_layer(
