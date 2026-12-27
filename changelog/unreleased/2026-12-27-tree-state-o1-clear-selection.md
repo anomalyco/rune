@@ -1,0 +1,1 @@
+- `rune-headless`: replaced per-node `selected: bool` scans in `TreeState::clear_selection`, `select`, `click`, and `select_range` with an `O(1)` `u32` selection generation stamp (resetting cleanly on `u32::MAX` rollover) (Refs #10366).
