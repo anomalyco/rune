@@ -3,6 +3,8 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use crate::CliError;
@@ -10,6 +12,7 @@ use crate::args::{error_fmt, usage_fmt};
 use crate::bundle::config::{DEFAULT_TIMESTAMP_URL, ResolvedBundleConfig};
 use crate::bundle::pipeline::{run_command_spec, run_command_spec_with_env};
 use crate::bundle::{BundleTargetOs, CommandSpec};
+use crate::fs_safe::{non_symlink_metadata, walk_dir_regular_files};
 
 /// Authenticode signing tool selected via `WINDOWS_SIGN_TOOL` (defaults to `signtool`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,10 +392,31 @@ pub fn collect_win_dir_sign_targets(
     win_dir: &Path,
     exe_name: &str,
 ) -> Result<Vec<PathBuf>, CliError> {
+    let win_meta = fs::metadata(win_dir).map_err(|err| {
+        error_fmt(format_args!("failed to stat {}: {err}", win_dir.display()))
+    })?;
+    if !win_meta.is_dir() {
+        return Err(error_fmt(format_args!(
+            "Windows bundle directory is not a directory: {}",
+            win_dir.display()
+        )));
+    }
     let mut targets = Vec::new();
     let primary = win_dir.join(exe_name);
-    if primary.is_file() {
-        targets.push(primary);
+    match fs::symlink_metadata(&primary) {
+        Ok(_) => {
+            let meta = non_symlink_metadata(&primary)?;
+            if meta.is_file() {
+                targets.push(primary);
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(error_fmt(format_args!(
+                "failed to stat {}: {err}",
+                primary.display()
+            )));
+        }
     }
     let mut dlls = Vec::new();
     collect_dlls_recursive(win_dir, &mut dlls)?;
@@ -402,30 +426,16 @@ pub fn collect_win_dir_sign_targets(
 }
 
 fn collect_dlls_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CliError> {
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(dir)
-        .map_err(|err| error_fmt(format_args!("failed to read {}: {err}", dir.display())))?
-    {
-        let entry = entry
-            .map_err(|err| error_fmt(format_args!("failed to enumerate {}: {err}", dir.display())))?;
-        entries.push(entry.path());
-    }
-    rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| a < b);
-    for path in entries {
-        let meta = fs::metadata(&path)
-            .map_err(|err| error_fmt(format_args!("failed to stat {}: {err}", path.display())))?;
-        if meta.is_dir() {
-            collect_dlls_recursive(&path, out)?;
-        } else if meta.is_file()
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+    walk_dir_regular_files(dir, |path, _meta| {
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
         {
             out.push(path);
         }
-    }
-    Ok(())
+        Ok(ControlFlow::Continue(()))
+    })
 }
 
 /// Signs `target_path` using `method` and `tool`.

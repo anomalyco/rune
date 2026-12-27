@@ -4,16 +4,14 @@
 //! `rune preview`.
 
 use std::collections::BTreeMap;
-use std::collections::hash_map::RandomState;
-use std::fs::{self, DirBuilder};
-use std::hash::BuildHasher;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::CliError;
 use crate::args::PreviewArgs;
+use crate::fs_safe::PrivateTempDir;
 
 use super::bundle::{NamedBytes, load_manifest, parse_action_script_json, verify_bundle_assets};
 use super::diff::split_exported_html;
@@ -27,9 +25,6 @@ use super::manifest::{
     is_safe_relative_asset_path,
 };
 use super::{DEFAULT_WIDTH_PX, ValidatedInputs};
-
-static TEMP_CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
-const MAX_TEMP_DIR_ATTEMPTS: u32 = 32;
 
 pub(super) struct LoadedViewport {
     pub(super) height_px: u32,
@@ -91,60 +86,6 @@ pub(super) fn acquire_head(
     ))
 }
 
-struct TempCaptureDir(PathBuf);
-
-impl TempCaptureDir {
-    /// Creates an unpredictable private temporary directory atomically (`create_dir`, mode
-    /// `0o700` on Unix) so a pre-created symlink or directory cannot be hijacked.
-    fn new() -> Result<Self, CliError> {
-        let base = std::env::temp_dir();
-        let pid = std::process::id();
-        for attempt in 0..MAX_TEMP_DIR_ATTEMPTS {
-            let seq = TEMP_CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let mut hasher = rune_core::blake3::Hasher::new();
-            hasher.update(&pid.to_le_bytes());
-            hasher.update(&seq.to_le_bytes());
-            hasher.update(&attempt.to_le_bytes());
-            hasher.update(&RandomState::new().hash_one(seq).to_le_bytes());
-            hasher.update(&RandomState::new().hash_one(attempt).to_le_bytes());
-            let hex = hasher.finalize().to_hex();
-            let suffix = &hex.as_str()[..16];
-            let dir = base.join(format!("rune-preview-cap-{pid}-{suffix}"));
-
-            #[cfg_attr(not(unix), allow(unused_mut))]
-            let mut builder = DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            match builder.create(&dir) {
-                Ok(()) => return Ok(Self(dir)),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    return Err(CliError::new(format!(
-                        "failed to create temp capture dir {}: {err}",
-                        dir.display()
-                    )));
-                }
-            }
-        }
-        Err(CliError::new(
-            "failed to allocate a unique temporary capture directory after repeated collisions",
-        ))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempCaptureDir {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).ok();
-    }
-}
-
 /// Runs `command` once per width to export static HTML into a private temporary directory,
 /// then loads the exported files as a live head capture. `messages` prefixes the spawn and
 /// non-zero exit errors.
@@ -156,7 +97,8 @@ fn capture_widths(
     (spawn_failed, export_failed): (String, String),
     command: impl Fn() -> Command,
 ) -> Result<LoadedSide, CliError> {
-    let tmp = TempCaptureDir::new()?;
+    let tmp = PrivateTempDir::new("rune-preview-cap")
+        .map_err(|err| CliError::new(format!("failed to create temp capture dir: {err}")))?;
     for &w in widths {
         let out_file = tmp.path().join(format!("w{w}.html"));
         let output = command()

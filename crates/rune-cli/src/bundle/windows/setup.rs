@@ -20,9 +20,7 @@ use rune_json::Value;
 use crate::CliError;
 use crate::args::error_fmt;
 use crate::bundle::BundleFormat;
-use crate::bundle::archive::{
-    collect_dir_entries, non_symlink_metadata, sha256, write_bundle_zip,
-};
+use crate::bundle::archive::{collect_dir_entries, sha256, write_bundle_zip};
 use crate::bundle::config::ResolvedBundleConfig;
 use crate::json::{json, parse_slice, sorted_object};
 
@@ -619,45 +617,16 @@ fn is_reserved_windows_device_name(seg: &str) -> bool {
 
 fn validate_win_dir_limits(root: &Path) -> Result<(), CliError> {
     let mut sizes = Vec::new();
-    collect_file_sizes_recursive(root, root, &mut sizes)?;
+    crate::fs_safe::walk_dir_non_reparse_files(root, |path, meta| {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        sizes.push((rel, meta.len()));
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
     validate_setup_archive_limits(sizes.iter().map(|(rel, sz)| (rel.as_str(), *sz)))
-}
-
-fn collect_file_sizes_recursive(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<(String, u64)>,
-) -> Result<(), CliError> {
-    let mut children = Vec::new();
-    for entry in fs::read_dir(dir).map_err(|err| {
-        error_fmt(format_args!(
-            "failed to read directory {}: {err}",
-            dir.display()
-        ))
-    })? {
-        let entry = entry.map_err(|err| {
-            error_fmt(format_args!(
-                "failed to enumerate {}: {err}",
-                dir.display()
-            ))
-        })?;
-        children.push(entry.path());
-    }
-    rune_core::sort::small_sort_unstable_by(&mut children, |a, b| a < b);
-    for path in children {
-        let meta = non_symlink_metadata(&path)?;
-        if meta.is_dir() {
-            collect_file_sizes_recursive(root, &path, out)?;
-        } else {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            out.push((rel, meta.len()));
-        }
-    }
-    Ok(())
 }
 
 /// Validates that a serialized overlay payload archive stays within `rune-update`'s

@@ -6,7 +6,6 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::CliError;
 use crate::args::error_fmt;
@@ -16,6 +15,7 @@ use crate::bundle::archive::{
 use crate::bundle::config::{BundleEnv, ResolvedBundleConfig, validate_xml_text};
 use crate::bundle::pipeline::run_command_spec;
 use crate::bundle::{BundleFormat, BundleTargetOs, CommandSpec};
+use crate::fs_safe::PrivateTempDir;
 
 /// macOS codesigning mode resolved from explicit identity, `--sign`, `--notarize`, and host OS.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,8 +39,6 @@ pub enum NotaryAuth {
         issuer_id: String,
     },
 }
-
-static ACTOOL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Returns the icon stem when `path` points to an Apple Icon Composer `.icon` bundle.
 pub fn icon_composer_stem(path: &Path) -> Option<&str> {
@@ -408,15 +406,14 @@ fn compile_icon_composer_bundle(
         ));
     }
 
-    let seq = ACTOOL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let partial_plist = std::env::temp_dir().join(format!(
-        "rune-actool-partial-{}-{seq}.plist",
-        std::process::id()
-    ));
+    let tmp_dir = PrivateTempDir::new("rune-actool-partial").map_err(|err| {
+        error_fmt(format_args!(
+            "failed to create temp directory for `xcrun actool`: {err}"
+        ))
+    })?;
+    let partial_plist = tmp_dir.path().join("partial.plist");
     let spec = build_actool_command(icon, res_dir, stem, &cfg.min_macos, &partial_plist);
-    let result = run_command_spec(&spec, "xcrun actool");
-    fs::remove_file(&partial_plist).ok();
-    result?;
+    run_command_spec(&spec, "xcrun actool")?;
 
     let assets_car = res_dir.join("Assets.car");
     if !assets_car.is_file() {

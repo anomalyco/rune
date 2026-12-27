@@ -150,6 +150,10 @@ pub(crate) fn collect_dex_files(dex_dir: &Path, dex_tool: &str) -> Result<Vec<Pa
             .strip_prefix("classes")
             .and_then(|s| s.strip_suffix(".dex"))
         {
+            let meta = crate::fs_safe::non_symlink_metadata(&path)?;
+            if !meta.is_file() {
+                continue;
+            }
             let order = if mid.is_empty() {
                 1
             } else {

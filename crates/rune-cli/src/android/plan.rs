@@ -1,7 +1,6 @@
 //! Pure Android APK build planning and external tool command-argument builders.
 
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::CliError;
@@ -457,24 +456,12 @@ pub(crate) fn walk_jvm_sources(
     kt_files: &mut Vec<PathBuf>,
     java_files: &mut Vec<PathBuf>,
 ) -> Result<(), CliError> {
-    if path.is_file() {
-        match path.extension().and_then(|e| e.to_str()) {
-            Some("kt") => kt_files.push(path.to_path_buf()),
-            Some("java") => java_files.push(path.to_path_buf()),
+    crate::fs_safe::walk_regular_files(path, |file_path, _meta| {
+        match file_path.extension().and_then(|e| e.to_str()) {
+            Some("kt") => kt_files.push(file_path),
+            Some("java") => java_files.push(file_path),
             _ => {}
         }
-        return Ok(());
-    }
-    if !path.is_dir() {
-        return Ok(());
-    }
-    let mut entries: Vec<PathBuf> = fs::read_dir(path)
-        .map_err(|err| error_fmt(format_args!("failed to read {}: {err}", path.display())))?
-        .filter_map(|e| e.ok().map(|ent| ent.path()))
-        .collect();
-    rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| a < b);
-    for entry in entries {
-        walk_jvm_sources(&entry, kt_files, java_files)?;
-    }
-    Ok(())
+        Ok(std::ops::ControlFlow::Continue(()))
+    })
 }

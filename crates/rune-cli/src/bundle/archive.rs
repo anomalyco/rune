@@ -552,93 +552,32 @@ pub fn collect_dir_entries(
     exec_rel_paths: &BTreeSet<String>,
 ) -> Result<Vec<ArchiveEntry>, CliError> {
     let mut entries = Vec::new();
-    collect_dir_recursive(root, root, archive_prefix, exec_rel_paths, &mut entries)?;
+    crate::fs_safe::walk_dir_non_reparse_files(root, |path, meta| {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let full = if archive_prefix.is_empty() {
+            rel.clone()
+        } else {
+            format!("{archive_prefix}/{rel}")
+        };
+        let data = fs::read(&path)
+            .map_err(|err| error_fmt(format_args!("failed to read {}: {err}", path.display())))?;
+        let executable = exec_rel_paths.contains(&rel) || is_unix_executable(meta);
+        entries.push(ArchiveEntry {
+            path: full,
+            data,
+            executable,
+        });
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
     rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| a.path < b.path);
     Ok(entries)
 }
 
-/// Returns symlink-free metadata for `path`, rejecting symlinks, Windows reparse points, and
-/// special entries that are neither regular files nor directories.
-pub(crate) fn non_symlink_metadata(path: &Path) -> Result<fs::Metadata, CliError> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|err| error_fmt(format_args!("failed to stat {}: {err}", path.display())))?;
-    if meta.file_type().is_symlink() {
-        return Err(error_fmt(format_args!(
-            "refusing symlink at {}",
-            path.display()
-        )));
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        if meta.file_attributes() & 0x0400 != 0 {
-            return Err(error_fmt(format_args!(
-                "refusing reparse point at {}",
-                path.display()
-            )));
-        }
-    }
-    if !meta.is_file() && !meta.is_dir() {
-        return Err(error_fmt(format_args!(
-            "refusing unsupported special file at {} (expected regular file or directory)",
-            path.display()
-        )));
-    }
-    Ok(meta)
-}
-
-fn collect_dir_recursive(
-    root: &Path,
-    dir: &Path,
-    archive_prefix: &str,
-    exec_rel_paths: &BTreeSet<String>,
-    out: &mut Vec<ArchiveEntry>,
-) -> Result<(), CliError> {
-    let mut children = Vec::new();
-    for entry in fs::read_dir(dir).map_err(|err| {
-        error_fmt(format_args!(
-            "failed to read directory {}: {err}",
-            dir.display()
-        ))
-    })? {
-        let entry = entry.map_err(|err| {
-            error_fmt(format_args!(
-                "failed to enumerate {}: {err}",
-                dir.display()
-            ))
-        })?;
-        children.push(entry.path());
-    }
-    rune_core::sort::small_sort_unstable_by(&mut children, |a, b| a < b);
-
-    for path in children {
-        let meta = non_symlink_metadata(&path)?;
-        if meta.is_dir() {
-            collect_dir_recursive(root, &path, archive_prefix, exec_rel_paths, out)?;
-        } else {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let full = if archive_prefix.is_empty() {
-                rel.clone()
-            } else {
-                format!("{archive_prefix}/{rel}")
-            };
-            let data = fs::read(&path).map_err(|err| {
-                error_fmt(format_args!("failed to read {}: {err}", path.display()))
-            })?;
-            let executable = exec_rel_paths.contains(&rel) || is_unix_executable(&meta);
-            out.push(ArchiveEntry {
-                path: full,
-                data,
-                executable,
-            });
-        }
-    }
-    Ok(())
-}
+pub(crate) use crate::fs_safe::non_reparse_metadata as non_symlink_metadata;
 
 #[cfg(unix)]
 fn is_unix_executable(meta: &fs::Metadata) -> bool {
@@ -653,48 +592,59 @@ fn is_unix_executable(_meta: &fs::Metadata) -> bool {
 
 /// Copies a file or directory recursively from `src` into `dst`.
 pub fn copy_path_recursive(src: &Path, dst: &Path) -> Result<(), CliError> {
-    let meta = non_symlink_metadata(src)?;
-    if meta.is_dir() {
-        fs::create_dir_all(dst).map_err(|err| {
-            error_fmt(format_args!(
-                "failed to create directory {}: {err}",
-                dst.display()
-            ))
-        })?;
-        let mut children = Vec::new();
-        for entry in fs::read_dir(src).map_err(|err| {
-            error_fmt(format_args!(
-                "failed to read directory {}: {err}",
-                src.display()
-            ))
-        })? {
-            let entry = entry.map_err(|err| {
-                error_fmt(format_args!("failed to read dir entry: {err}"))
-            })?;
-            children.push(entry.path());
-        }
-        rune_core::sort::small_sort_unstable_by(&mut children, |a, b| a < b);
-        for child in children {
-            if let Some(name) = child.file_name() {
-                copy_path_recursive(&child, &dst.join(name))?;
+    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf(), 0usize)];
+    while let Some((cur_src, cur_dst, depth)) = stack.pop() {
+        let meta = non_symlink_metadata(&cur_src)?;
+        if meta.is_dir() {
+            if depth > crate::fs_safe::MAX_WALK_DEPTH {
+                return Err(error_fmt(format_args!(
+                    "directory nesting exceeds maximum depth {} at {}",
+                    crate::fs_safe::MAX_WALK_DEPTH,
+                    cur_src.display()
+                )));
             }
-        }
-    } else {
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
+            fs::create_dir_all(&cur_dst).map_err(|err| {
                 error_fmt(format_args!(
-                    "failed to create parent directory {}: {err}",
-                    parent.display()
+                    "failed to create directory {}: {err}",
+                    cur_dst.display()
+                ))
+            })?;
+            let mut children = Vec::new();
+            for entry in fs::read_dir(&cur_src).map_err(|err| {
+                error_fmt(format_args!(
+                    "failed to read directory {}: {err}",
+                    cur_src.display()
+                ))
+            })? {
+                let entry = entry.map_err(|err| {
+                    error_fmt(format_args!("failed to read dir entry: {err}"))
+                })?;
+                children.push(entry.path());
+            }
+            rune_core::sort::small_sort_unstable_by(&mut children, |a, b| a < b);
+            for child in children.into_iter().rev() {
+                if let Some(name) = child.file_name() {
+                    let next_dst = cur_dst.join(name);
+                    stack.push((child, next_dst, depth + 1));
+                }
+            }
+        } else {
+            if let Some(parent) = cur_dst.parent() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    error_fmt(format_args!(
+                        "failed to create parent directory {}: {err}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            fs::copy(&cur_src, &cur_dst).map_err(|err| {
+                error_fmt(format_args!(
+                    "failed to copy {} -> {}: {err}",
+                    cur_src.display(),
+                    cur_dst.display()
                 ))
             })?;
         }
-        fs::copy(src, dst).map_err(|err| {
-            error_fmt(format_args!(
-                "failed to copy {} -> {}: {err}",
-                src.display(),
-                dst.display()
-            ))
-        })?;
     }
     Ok(())
 }

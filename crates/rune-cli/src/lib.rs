@@ -16,6 +16,9 @@ pub mod dx;
 pub mod external;
 #[cfg(test)]
 mod external_tests;
+pub(crate) mod fs_safe;
+#[cfg(test)]
+mod fs_safe_tests;
 pub mod git_rev;
 pub mod glob;
 pub mod guard;
