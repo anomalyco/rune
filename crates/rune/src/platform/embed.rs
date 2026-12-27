@@ -78,6 +78,7 @@ struct LayerHostCore {
     gpu: Arc<Gpu>,
     surface: Option<AttachedSurface>,
     renderer: Renderer,
+    subtree_readbacks: crate::render::subtree_readback::SubtreeReadbackQueue,
     damage: EmbedDamage,
     clock: FrameClock,
     suspended: bool,
@@ -164,6 +165,7 @@ impl LayerHostCore {
             gpu,
             surface: Some(AttachedSurface { surface, config, pending_resize_px: None, #[cfg(target_vendor = "apple")] copy_src: Default::default(), #[cfg(target_vendor = "apple")] layer }),
             renderer,
+            subtree_readbacks: Default::default(),
             damage: EmbedDamage::default(),
             clock: FrameClock::new(now),
             suspended: vp.suspended,
@@ -224,6 +226,7 @@ impl LayerHostCore {
     fn configure_runtime(&mut self, rt: &mut RuntimeCore, now: Instant) {
         rt.set_os_drag(false);
         rt.set_pointer_lock_supported(false);
+        rt.set_subtree_capture_hosted(true);
         rt.set_outline_gliding(self.gpu.outline_gliding());
         rt.set_transparent(self.transparent);
         if self.transparent {
@@ -630,9 +633,11 @@ impl<S: 'static> LayerHost<S> {
         }
         _ = self.receive_clipboard();
         _ = self.receive_frame_captures();
+        { let c = &mut *self.core; _ = embed_frame::subtree::poll(self.rt.core_mut(), &mut c.subtree_readbacks, Some(&c.gpu)); }
         let obs = self.observability.begin(self.suspended());
-        let out = embed_frame::run_embed_frame_in_scope(self, target);
+        let mut out = embed_frame::run_embed_frame_in_scope(self, target);
         self.observability.finish(obs, &out, target, self.rt.core());
+        { let can_submit = !self.suspended(); let c = &mut *self.core; embed_frame::subtree::after_frame(self.rt.core_mut(), &mut c.subtree_readbacks, &c.gpu, &mut c.renderer, &self.wake, can_submit, &mut out.animating); }
         self.flush_clipboard();
         out
     }

@@ -124,6 +124,8 @@ impl PageEntry {
             clipboard: crate::clipboard::Client::default(),
             #[cfg(target_os = "android")]
             frame_capture: crate::frame::capture::CaptureClient::default(),
+            #[cfg(target_os = "android")]
+            subtree_readbacks: Default::default(),
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             presented_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(target_os = "android")]
@@ -211,6 +213,8 @@ pub(super) struct TypedPage {
     pub(super) clipboard: crate::clipboard::Client,
     #[cfg(target_os = "android")]
     pub(super) frame_capture: crate::frame::capture::CaptureClient,
+    #[cfg(target_os = "android")]
+    pub(super) subtree_readbacks: crate::render::subtree_readback::SubtreeReadbackQueue,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(super) presented_frames: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(target_os = "android")]

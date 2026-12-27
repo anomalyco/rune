@@ -237,6 +237,7 @@ impl LayerHostCore {
         context: &str,
         on_release_gpu: &mut dyn FnMut(),
     ) -> bool {
+        crate::platform::embed_frame::subtree::fail(rt, &mut self.subtree_readbacks, "GPU device lost");
         match self.recover_lost_gpu(rt, target_px, on_release_gpu) {
             Ok(()) => true,
             Err(error) => {
