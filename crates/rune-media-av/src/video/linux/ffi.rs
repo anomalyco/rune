@@ -27,7 +27,7 @@ use super::lifecycle::DmabufLifecycle;
 use crate::frame::plane_pool::{PlaneBufferPool, PooledByteFrame};
 use super::diagnostics::{format_gst_error_with_missing, record_missing_plugin};
 use super::state::{DecodedFrame, gst_ns_to_secs, is_gst_not_negotiated};
-use crate::native_surface::ByteFrame;
+use crate::native_surface::{ByteFrame, MappedByteFrame, MappedBytes};
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
@@ -366,8 +366,12 @@ impl GstSampleRef {
             return Ok(SampleUnpack::DowngradeDmabufAndSkip);
         }
 
-        let frame = unpack_mapped_bytes_pooled(self.api, buf_ptr, &caps, plane_pool)?;
-        Ok(SampleUnpack::Frame { frame: DecodedFrame::PooledBytes(frame), caps, pts })
+        let frame = if !has_dmabuf {
+            unpack_sample_zero_copy_or_pooled(self, buf_ptr, &caps, plane_pool)?
+        } else {
+            DecodedFrame::PooledBytes(unpack_mapped_bytes_pooled(self.api, buf_ptr, &caps, plane_pool)?)
+        };
+        Ok(SampleUnpack::Frame { frame, caps, pts })
     }
 
     /// Extracts the decoded video frame into CPU system memory (`ByteFrame`), used by headless
@@ -438,6 +442,77 @@ fn with_mapped_bytes<T>(
     let data = unsafe { std::slice::from_raw_parts(guard.info.data, guard.info.size) };
     let (planes, n_planes) = read_plane_layouts(api, buf_ptr, caps, data.len())?;
     f(data, &planes[..n_planes])
+}
+
+/// Read-mapped `GstBuffer` paired with its owning [`GstSampleRef`] so `NativeSurface` can upload
+/// plane rows directly into GPU staging memory without an intermediate CPU copy on the worker.
+///
+/// `Drop` unmaps `buf` before `_sample` drops and returns the buffer to its upstream
+/// `GstBufferPool`.
+struct MappedGstSample {
+    api: GstApi,
+    buf: *mut c_void,
+    info: GstMapInfo,
+    _sample: GstSampleRef,
+}
+
+// SAFETY: `GstSample` and `GstBuffer` are atomically refcounted `GstMiniObject`s, and
+// `gst_buffer_unmap` / `gst_mini_object_unref` are safe to call from any thread.
+unsafe impl Send for MappedGstSample {}
+
+// SAFETY: `GST_MAP_READ` locks the underlying `GstMemory` read-only for the lifetime of the map,
+// so `info.data..info.data + info.size` is immutable until `Drop` calls `gst_buffer_unmap`.
+unsafe impl Sync for MappedGstSample {}
+
+impl Drop for MappedGstSample {
+    fn drop(&mut self) {
+        // SAFETY: `self.buf` was mapped into `self.info` via `gst_buffer_map` and remains alive
+        // because `self._sample` is dropped after `Drop::drop` returns.
+        unsafe { (self.api.gst_buffer_unmap)(self.buf, &mut self.info) };
+    }
+}
+
+impl MappedBytes for MappedGstSample {
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `info.data` is verified non-null and valid for `info.size` immutable bytes until
+        // `self` drops and unmaps `self.buf`.
+        unsafe { std::slice::from_raw_parts(self.info.data, self.info.size) }
+    }
+}
+
+fn unpack_sample_zero_copy_or_pooled(
+    sample: GstSampleRef,
+    buf_ptr: *mut c_void,
+    caps: &NegotiatedCaps,
+    pool: &PlaneBufferPool,
+) -> Result<DecodedFrame, String> {
+    let api = sample.api;
+    let mut map_info = GstMapInfo::zeroed();
+    // SAFETY: `buf_ptr` is a live `GstBuffer*` owned by `sample` and `map_info` is zeroed.
+    if unsafe { (api.gst_buffer_map)(buf_ptr, &mut map_info, GST_MAP_READ) } == 0 {
+        return Err("failed to map GStreamer video buffer for reading".into());
+    }
+    let mapped = MappedGstSample { api, buf: buf_ptr, info: map_info, _sample: sample };
+    if mapped.info.data.is_null() || mapped.info.size == 0 {
+        return Err("mapped GStreamer video buffer is empty".into());
+    }
+    let (planes, n_planes) = read_plane_layouts(api, buf_ptr, caps, mapped.info.size)?;
+    if let Some((format, mapped_planes)) =
+        super::mapped::mapped_frame_spec(caps, mapped.info.size, &planes[..n_planes])?
+    {
+        let frame = MappedByteFrame::new(
+            caps.width,
+            caps.height,
+            format,
+            caps.color,
+            mapped_planes,
+            Arc::new(mapped),
+        )?;
+        pool.on_external_frame();
+        return Ok(DecodedFrame::MappedBytes(frame));
+    }
+    let pooled = unpack_video_frame_pooled(caps, mapped.as_bytes(), &planes[..n_planes], pool)?;
+    Ok(DecodedFrame::PooledBytes(pooled))
 }
 
 fn unpack_mapped_bytes(

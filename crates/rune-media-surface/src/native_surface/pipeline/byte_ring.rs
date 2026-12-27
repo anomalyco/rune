@@ -4,15 +4,17 @@
 
 mod upload;
 
-use super::super::{ByteFrame, ByteFrameDelta, Format, Frame};
+use super::super::{ByteFrameDelta, BytePlanesRef, Format, Frame};
 use super::supports_16bit_unorm;
 use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) use upload::can_use_direct_pitch;
 use upload::{UploadPlan, byte_slot_residency, plan_subrect_upload};
+#[cfg(test)]
+pub(in crate::native_surface::pipeline) use upload::write_byte_frame_rect;
 pub(in crate::native_surface::pipeline) use upload::{
-    byte_plane_formats, clamp_dirty_rect, create_byte_textures, write_byte_frame_rect,
+    byte_plane_formats, clamp_dirty_rect, create_byte_textures, write_byte_planes_rect,
 };
 
 const MAX_BYTE_RING_SLOTS: usize = 3;
@@ -40,7 +42,7 @@ struct ByteSlot {
 
 impl ByteSlot {
     #[inline]
-    fn matches_frame(&self, frame: &Arc<Frame>, b: &ByteFrame, staging_lost: u64) -> bool {
+    fn matches_frame(&self, frame: &Arc<Frame>, b: BytePlanesRef<'_>, staging_lost: u64) -> bool {
         self.staging_lost == staging_lost
             && self.plane_ptrs == [b.planes[0].as_ptr().addr(), b.planes[1].as_ptr().addr()]
             && self.plane_lens == [b.planes[0].len(), b.planes[1].len()]
@@ -122,7 +124,7 @@ impl ByteRingPool {
         &self,
         surface: usize,
         frame: &Arc<Frame>,
-        b: &ByteFrame,
+        b: BytePlanesRef<'_>,
         staging_lost: u64,
     ) -> bool {
         self.rings
@@ -244,7 +246,7 @@ impl ByteRingPool {
         current_frame_gen: u64,
         surface: usize,
         frame: &Arc<Frame>,
-        b: &ByteFrame,
+        b: BytePlanesRef<'_>,
         delta: Option<&ByteFrameDelta>,
         for_export: bool,
     ) -> Result<UploadedByteSlot, String> {
@@ -259,7 +261,6 @@ impl ByteRingPool {
         let frame_id = frame.id;
         let layout = byte_plane_formats(b.format);
         let (formats, biplanar, transform) = (layout.formats, layout.biplanar, layout.transform);
-        let plane0_stride = frame.plane0_stride_bytes();
         let staging_lost = staging.map_or(0, rune_staging::Staging::lost);
         let plane_ptrs = [b.planes[0].as_ptr().addr(), b.planes[1].as_ptr().addr()];
         let plane_lens = [b.planes[0].len(), b.planes[1].len()];
@@ -349,13 +350,12 @@ impl ByteRingPool {
             {
                 self.allocated_textures += _created;
             }
-            let _texels = write_byte_frame_rect(
+            let _texels = write_byte_planes_rect(
                 queue,
                 staging,
                 &mut self.scratch,
                 &textures,
                 b,
-                plane0_stride,
                 transform,
                 [0, 0, b.width, b.height],
             );
@@ -411,13 +411,12 @@ impl ByteRingPool {
         ) {
             UploadPlan::None => {}
             UploadPlan::Full => {
-                let _texels = write_byte_frame_rect(
+                let _texels = write_byte_planes_rect(
                     queue,
                     staging,
                     &mut self.scratch,
                     &textures,
                     b,
-                    plane0_stride,
                     transform,
                     [0, 0, b.width, b.height],
                 );
@@ -434,13 +433,12 @@ impl ByteRingPool {
             } => {
                 let mut _texels = 0u64;
                 for &r in first.iter().chain(second.iter()).chain(third.iter()) {
-                    _texels += write_byte_frame_rect(
+                    _texels += write_byte_planes_rect(
                         queue,
                         staging,
                         &mut self.scratch,
                         &textures,
                         b,
-                        plane0_stride,
                         transform,
                         r,
                     );

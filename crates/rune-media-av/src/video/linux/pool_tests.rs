@@ -422,3 +422,36 @@ fn external_frame_transition_bumps_generation_drains_idle_and_discards_stale_fra
     assert_eq!(pool.pooled_planes(), 0);
     assert_eq!(pool.pooled_bytes(), 0);
 }
+
+#[test]
+fn mapped_frame_spec_accepts_direct_formats_and_falls_back_for_swizzle_or_odd_nv12() {
+    use super::mapped::mapped_frame_spec;
+    use crate::native_surface::MappedPlane;
+
+    // Even strided NV12 (video & full range).
+    let nv12 = [PlaneLayout { offset: 8, stride: 16 }, PlaneLayout { offset: 80, stride: 16 }];
+    let (fmt, planes) = mapped_frame_spec(&nv12_caps(8, 4), 128, &nv12).unwrap().unwrap();
+    assert_eq!(fmt, Format::Nv12Video);
+    assert_eq!(planes, [MappedPlane { offset: 8, stride: 16 }, MappedPlane { offset: 80, stride: 16 }]);
+    let mut full = nv12_caps(8, 4);
+    full.full_range = true;
+    assert_eq!(mapped_frame_spec(&full, 128, &nv12).unwrap().unwrap().0, Format::Nv12Full);
+
+    // Odd NV12 falls back to pooled BGRA conversion; RGBA falls back to pooled R/B swap.
+    assert!(mapped_frame_spec(&nv12_caps(7, 4), 128, &nv12).unwrap().is_none());
+    let packed = [PlaneLayout { offset: 0, stride: 32 }];
+    assert!(mapped_frame_spec(&bgra_caps(4, 2, GstPixelFormat::Rgba), 64, &packed).unwrap().is_none());
+
+    // BGRA, BGRx, RGBx upload directly with native stride.
+    assert_eq!(mapped_frame_spec(&bgra_caps(4, 2, GstPixelFormat::Bgra), 64, &packed).unwrap().unwrap().0, Format::Bgra);
+    assert_eq!(mapped_frame_spec(&bgra_caps(4, 2, GstPixelFormat::Bgrx), 64, &packed).unwrap().unwrap().0, Format::Bgrx);
+    assert_eq!(mapped_frame_spec(&bgra_caps(4, 2, GstPixelFormat::Rgbx), 64, &packed).unwrap().unwrap().0, Format::Rgbx);
+
+    // P010 even succeeds; odd P010 and truncated/undersized NV12 return errors.
+    let mut p010 = nv12_caps(4, 2);
+    p010.format = GstPixelFormat::P010;
+    assert_eq!(mapped_frame_spec(&p010, 128, &nv12).unwrap().unwrap().0, Format::P010Video);
+    p010.width = 3;
+    assert!(mapped_frame_spec(&p010, 128, &nv12).is_err());
+    assert!(mapped_frame_spec(&nv12_caps(8, 4), 90, &nv12).is_err());
+}

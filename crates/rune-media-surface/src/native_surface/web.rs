@@ -577,7 +577,7 @@ impl NativeSurface {
                     })
                 }
             }
-            Source::Bytes(_) => {
+            Source::Bytes(_) | Source::MappedBytes(_) => {
                 Err("CPU ByteFrame native surfaces require the GPU renderer on web".into())
             }
         };

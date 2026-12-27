@@ -221,7 +221,7 @@ pub(super) fn classify_dmabuf_fallback(
 
 /// Maximum accepted frame side when unpacking untrusted decoder caps, guarding against huge
 /// allocations from malformed streams.
-const MAX_VIDEO_DIM: u32 = 16_384;
+pub(super) const MAX_VIDEO_DIM: u32 = 16_384;
 
 /// Negotiated `video/x-raw` pixel format accepted by our `appsink`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -633,7 +633,7 @@ fn unpack_video_frame_inner(
     Ok((ByteFrame { width: caps.width, height: caps.height, format, color, planes: out_planes }, recycler))
 }
 
-fn check_plane_bounds(
+pub(super) fn check_plane_bounds(
     buf_len: usize,
     plane: &PlaneLayout,
     row_bytes: usize,

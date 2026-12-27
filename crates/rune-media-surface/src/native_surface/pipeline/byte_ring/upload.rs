@@ -1,7 +1,9 @@
 //! Plane format mapping, 4:2:0 dirty-rectangle alignment, texture creation, and staged / direct
 //! sub-rectangle uploads for [`super::ByteRingPool`].
 
-use super::super::super::{ByteFrame, ByteFrameDelta, Format};
+#[cfg(test)]
+use super::super::super::ByteFrame;
+use super::super::super::{ByteFrameDelta, BytePlanesRef, Format};
 use super::super::descriptor;
 use super::FrameDelta;
 use std::collections::VecDeque;
@@ -322,6 +324,7 @@ fn write_plane_rect(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::native_surface::pipeline) fn write_byte_frame_rect(
     queue: &rune_gpu::Queue,
@@ -333,19 +336,39 @@ pub(in crate::native_surface::pipeline) fn write_byte_frame_rect(
     transform: rune_staging::RowTransform,
     rect: [u32; 4],
 ) -> u64 {
+    write_byte_planes_rect(
+        queue,
+        staging,
+        scratch,
+        textures,
+        BytePlanesRef::from_byte_frame(b, plane0_stride),
+        transform,
+        rect,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::native_surface::pipeline) fn write_byte_planes_rect(
+    queue: &rune_gpu::Queue,
+    staging: Option<&rune_staging::Staging>,
+    scratch: &mut Vec<u8>,
+    textures: &[rune_gpu::Texture; 2],
+    b: BytePlanesRef<'_>,
+    transform: rune_staging::RowTransform,
+    rect: [u32; 4],
+) -> u64 {
     let biplanar = b.format.biplanar_bpc().is_some();
     let Some([x0, y0, w, h]) = clamp_dirty_rect(rect, b.width, b.height, biplanar) else {
         return 0;
     };
     if let Some(bpp) = b.format.packed_bpp() {
-        let src_stride = plane0_stride.unwrap_or_else(|| (b.width as usize) * bpp);
         write_plane_rect(
             queue,
             staging,
             scratch,
             &textures[0],
-            &b.planes[0],
-            src_stride,
+            b.planes[0],
+            b.strides[0],
             bpp,
             transform,
             [x0, y0, w, h],
@@ -356,8 +379,8 @@ pub(in crate::native_surface::pipeline) fn write_byte_frame_rect(
             staging,
             scratch,
             &textures[0],
-            &b.planes[0],
-            (b.width as usize) * bpc,
+            b.planes[0],
+            b.strides[0],
             bpc,
             rune_staging::RowTransform::Copy,
             [x0, y0, w, h],
@@ -374,8 +397,8 @@ pub(in crate::native_surface::pipeline) fn write_byte_frame_rect(
                 staging,
                 scratch,
                 &textures[1],
-                &b.planes[1],
-                (cw as usize) * (bpc * 2),
+                b.planes[1],
+                b.strides[1],
                 bpc * 2,
                 rune_staging::RowTransform::Copy,
                 [cx0, cy0, cx1 - cx0, cy1 - cy0],

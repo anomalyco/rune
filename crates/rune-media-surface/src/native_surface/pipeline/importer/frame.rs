@@ -3,7 +3,7 @@
 //! fence.
 
 use super::super::byte_ring::{
-    ByteRingPool, byte_plane_formats, create_byte_textures, write_byte_frame_rect,
+    ByteRingPool, byte_plane_formats, create_byte_textures, write_byte_planes_rect,
 };
 use super::super::supports_16bit_unorm;
 use super::*;
@@ -97,7 +97,7 @@ impl SurfaceImporter {
         byte_delta: Option<&ByteFrameDelta>,
     ) -> Result<Option<(Arc<Imported>, u64, Option<rune_gpu::Texture>)>, String> {
         let key = surface.key();
-        if !matches!(frame.source, Source::Bytes(_)) {
+        if !frame.is_byte_source() {
             byte_rings.remove(key);
             let Some(imported) = self.import_for_draw(queue, surface, frame.clone(), revision)?
             else {
@@ -115,8 +115,7 @@ impl SurfaceImporter {
         }
 
         let staging_lost = staging.map_or(0, rune_staging::Staging::lost);
-        #[allow(irrefutable_let_patterns)]
-        let staging_coherent = if let Source::Bytes(b) = &frame.source {
+        let staging_coherent = if let Some(b) = frame.byte_planes() {
             if byte_rings.contains(key) {
                 byte_rings.is_frame_valid(key, &frame, b, staging_lost)
             } else {
@@ -263,8 +262,7 @@ impl SurfaceImporter {
 
         let current_gen = *self.frame_gen.get_mut();
         let staging_lost = staging.map_or(0, rune_staging::Staging::lost);
-        #[allow(irrefutable_let_patterns)]
-        let staging_coherent = if let Source::Bytes(b) = &frame.source {
+        let staging_coherent = if let Some(b) = frame.byte_planes() {
             if byte_rings.contains(key) {
                 byte_rings.is_frame_valid(key, &frame, b, staging_lost)
             } else {
@@ -296,7 +294,7 @@ impl SurfaceImporter {
             }));
         }
 
-        if !matches!(frame.source, Source::Bytes(_)) {
+        if !frame.is_byte_source() {
             byte_rings.remove(key);
         }
         match self.import_frame_inner(
@@ -476,7 +474,10 @@ impl SurfaceImporter {
             _ if frame.size.iter().any(|v| *v > max_dim) => {
                 return Err("video dimensions exceed this GPU device's texture limit".into());
             }
-            Source::Bytes(b) => {
+            Source::Bytes(_) | Source::MappedBytes(_) => {
+                let Some(b) = frame.byte_planes() else {
+                    return Err("unexpected non-byte video frame source".into());
+                };
                 if let Some(pool) = byte_rings {
                     let uploaded = pool.upload_frame(
                         device,
@@ -512,13 +513,12 @@ impl SurfaceImporter {
                         device, b.width, b.height, layout.formats, layout.biplanar,
                     );
                     let mut scratch = Vec::new();
-                    write_byte_frame_rect(
+                    write_byte_planes_rect(
                         queue,
                         staging,
                         &mut scratch,
                         &textures,
                         b,
-                        frame.plane0_stride_bytes(),
                         layout.transform,
                         [0, 0, b.width, b.height],
                     );

@@ -348,6 +348,7 @@ impl WebVideoFrame {
 
 pub(crate) enum Source {
     Bytes(ByteFrame),
+    MappedBytes(super::mapped::MappedByteFrame),
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     PixelBuffer(macos::PixelBuffer),
     #[cfg(target_os = "windows")]
@@ -402,6 +403,28 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Returns `true` when this frame wraps CPU-readable bytes (`Source::Bytes` or
+    /// `Source::MappedBytes`).
+    #[inline]
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-surface")), allow(dead_code))]
+    pub(crate) fn is_byte_source(&self) -> bool {
+        matches!(self.source, Source::Bytes(_) | Source::MappedBytes(_))
+    }
+
+    /// Borrows plane slices and per-plane row strides for CPU-backed frames.
+    #[inline]
+    pub(crate) fn byte_planes(&self) -> Option<super::mapped::BytePlanesRef<'_>> {
+        match &self.source {
+            Source::Bytes(b) => Some(super::mapped::BytePlanesRef::from_byte_frame(
+                b,
+                self.plane0_stride_bytes(),
+            )),
+            Source::MappedBytes(m) => Some(m.as_planes_ref()),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
     /// Returns the explicit plane 0 row stride in bytes, or `None` for tightly packed frames.
     #[inline]
     pub(crate) fn plane0_stride_bytes(&self) -> Option<usize> {
