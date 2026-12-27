@@ -441,21 +441,23 @@ export function variantPaths(variant, { baseUrl = '.', cacheBust, versions = BUI
     const versionEntry = versions && typeof versions === 'object' ? versions[key] : null;
     const entry = !hasCacheBust ? versionEntry : null;
     const isSplit = Boolean(split || versionEntry?.manifest);
+    const immutable = !hasCacheBust && Boolean(versions && typeof versions === 'object' && versions.immutable === true);
     const jsVersion = hasCacheBust ? cacheBust : entry?.js;
     const wasmVersion = hasCacheBust ? cacheBust : entry?.wasm;
+    const assetUrl = (name, ext, ver) => (immutable && ver ? `${base}/${name}.${ver}.${ext}` : `${base}/${name}.${ext}${versionSuffix(ver)}`);
     const out = {
         variant: key,
-        js: `${base}/${stem}.js${versionSuffix(jsVersion)}`,
-        wasm: `${base}/${stem}_bg.wasm${versionSuffix(wasmVersion)}`,
+        js: assetUrl(stem, 'js', jsVersion),
+        wasm: assetUrl(`${stem}_bg`, 'wasm', wasmVersion),
     };
     if (isSplit) {
-        const manifestFile = key === 'webgl' ? 'split-manifest-webgl.json' : 'split-manifest.json';
+        const manifestStem = key === 'webgl' ? 'split-manifest-webgl' : 'split-manifest';
         const manifestVersion = hasCacheBust ? cacheBust : entry?.manifest;
         const chunkLoaderVersion = hasCacheBust
             ? cacheBust
             : (entry?.chunkLoader ?? (!hasCacheBust && versions && typeof versions === 'object' ? versions.chunkLoader : null));
-        out.manifest = `${base}/${manifestFile}${versionSuffix(manifestVersion)}`;
-        out.chunkLoader = `${base}/chunk-loader.js${versionSuffix(chunkLoaderVersion)}`;
+        out.manifest = assetUrl(manifestStem, 'json', manifestVersion);
+        out.chunkLoader = assetUrl('chunk-loader', 'js', chunkLoaderVersion);
     }
     return out;
 }
