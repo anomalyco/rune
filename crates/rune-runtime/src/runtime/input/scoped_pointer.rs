@@ -1,6 +1,8 @@
 //! Execution of synthetic subtree-scoped pointer gestures queued by [`Tx::point_in`],
 //! [`Tx::press_in`], and [`Tx::drag_in`].
 
+use std::rc::Rc;
+
 use crate::el::tx::ScopedPointer;
 
 use super::*;
@@ -36,6 +38,14 @@ impl RuntimeCore {
             }
             Some(i)
         })
+    }
+
+    fn scoped_transaction(&mut self, app: &mut dyn AppDriver, tag: Option<&Rc<str>>) -> Tx {
+        let mut one = self.transaction(app);
+        if let Some(tag) = tag {
+            one.cold_mut().input_tag = Some(Rc::clone(tag));
+        }
+        one
     }
 
     /// Strips native dialog, menu, URL, and external-open requests produced by a synthetic handler
@@ -82,7 +92,7 @@ impl RuntimeCore {
                 break;
             }
             match req {
-                ScopedPointer::Point { within, at: [x, y] } => {
+                ScopedPointer::Point { within, at: [x, y], tag } => {
                     let Some(root) = self.resolve_scoped_root(&within) else { continue };
                     let Some(top) = self.top_hit_within(root, x, y) else { continue };
                     let mut targets = Vec::new();
@@ -100,13 +110,13 @@ impl RuntimeCore {
                         cur = self.tree.node(i).parent();
                     }
                     for (f, ev) in targets {
-                        let mut one = self.transaction(app);
+                        let mut one = self.scoped_transaction(app, tag.as_ref());
                         f(app.states(), ev, &mut one);
                         ran = true;
                         shared |= self.finish_scoped_tx(tx, one);
                     }
                 }
-                ScopedPointer::Press { within, at: [x, y] } => {
+                ScopedPointer::Press { within, at: [x, y], tag } => {
                     let Some(root) = self.resolve_scoped_root(&within) else { continue };
                     let Some(top) = self.top_hit_within(root, x, y) else { continue };
                     let mut found = None;
@@ -137,21 +147,21 @@ impl RuntimeCore {
                     };
                     if let Some(df) = drag_fn {
                         let mut d = self.down_drag(i, x, y, 1, false);
-                        let mut one = self.transaction(app);
+                        let mut one = self.scoped_transaction(app, tag.as_ref());
                         d.frame_id = one.frame_id;
                         df(app.states(), &mut d, &mut one);
                         ran = true;
                         shared |= self.finish_scoped_tx(tx, one);
 
                         d.phase = Phase::Up;
-                        let mut one = self.transaction(app);
+                        let mut one = self.scoped_transaction(app, tag.as_ref());
                         d.frame_id = one.frame_id;
                         df(app.states(), &mut d, &mut one);
                         shared |= self.finish_scoped_tx(tx, one);
                     }
                     if let Some(pf) = press_fn {
                         let point = self.pointer_event(i, x, y).with_touch(false);
-                        let mut one = self.transaction(app);
+                        let mut one = self.scoped_transaction(app, tag.as_ref());
                         one.button = crate::PointerButton::Primary;
                         one.touch_tap = false;
                         one.press_point = Some(Box::new(point));
@@ -161,7 +171,7 @@ impl RuntimeCore {
                         shared |= self.finish_scoped_tx(tx, one);
                     }
                 }
-                ScopedPointer::Drag { within, from: [fx, fy], to: [tx_p, ty_p] } => {
+                ScopedPointer::Drag { within, from: [fx, fy], to: [tx_p, ty_p], tag } => {
                     if !tx_p.is_finite() || !ty_p.is_finite() {
                         continue;
                     }
@@ -196,7 +206,7 @@ impl RuntimeCore {
                     let [lx, ly] = self.to_local(i, tx_p, ty_p);
                     let to_screen = self.screen_at(tx_p, ty_p);
 
-                    let mut one = self.transaction(app);
+                    let mut one = self.scoped_transaction(app, tag.as_ref());
                     d.frame_id = one.frame_id;
                     df(app.states(), &mut d, &mut one);
                     ran = true;
@@ -209,14 +219,14 @@ impl RuntimeCore {
                     d.dy = ly - d.start_y;
                     d.window = [tx_p, ty_p];
                     d.screen = to_screen;
-                    let mut one = self.transaction(app);
+                    let mut one = self.scoped_transaction(app, tag.as_ref());
                     one.commit = one.commit.instant();
                     d.frame_id = one.frame_id;
                     df(app.states(), &mut d, &mut one);
                     shared |= self.finish_scoped_tx(tx, one);
 
                     d.phase = Phase::Up;
-                    let mut one = self.transaction(app);
+                    let mut one = self.scoped_transaction(app, tag.as_ref());
                     d.frame_id = one.frame_id;
                     df(app.states(), &mut d, &mut one);
                     shared |= self.finish_scoped_tx(tx, one);

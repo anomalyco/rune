@@ -178,6 +178,7 @@ impl TxCold {
             link_rect, shortcut_activation_token,
             // Read-only context snapshots populated by dispatch / transaction construction.
             app_drag_pointer: _, virtual_selection: _, keymap_snapshot: _,
+            input_tag: _, outgoing_input_tag: _,
             retained_only, defer_to_menu, copy_writes,
         } = local;
         drop_op_set.is_none()
