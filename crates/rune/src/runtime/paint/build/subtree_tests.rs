@@ -780,3 +780,162 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     let after_live = redraw_live_without_resetting_layers(&gpu, &mut renderer, &target, &mut rt);
     assert_eq!(after_live, full_rgba, "live frame pending shaders/masks must be restored");
 }
+#[cfg(feature = "native-surface")]
+fn blue_test_surface() -> crate::native_surface::NativeSurface {
+    use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface};
+    let surface = NativeSurface::new();
+    let planes = [[255u8, 0, 0, 255].repeat(16 * 16), vec![]];
+    surface
+        .push_bytes(
+            ByteFrame { width: 16, height: 16, format: Format::Bgra, color: ColorInfo::default(), planes },
+            1,
+        )
+        .expect("push BGRA test frame");
+    surface
+}
+
+#[cfg(feature = "native-surface")]
+fn surface_capture_view(
+    state: &(crate::native_surface::NativeSurface, bool),
+    _: &mut Cx<(crate::native_surface::NativeSurface, bool)>,
+) -> El {
+    let (film, card_first) = state;
+    let red = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    let green = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+    let card = crate::col().key("card").size(64.0, 64.0).child(
+        el().size(64.0, 64.0)
+            .native_surface(film, crate::SurfaceFit::Fill)
+            .child(el().size(8.0, 8.0).fill(red)),
+    );
+    let row = crate::col()
+        .key("row")
+        .size(64.0, 32.0)
+        .children((0..4).map(|_| el().size(64.0, 8.0).fill(green)));
+    let root = crate::col().size(64.0, 96.0).fill(Color::BLACK);
+    if *card_first { root.child(card).child(row) } else { root.child(row).child(card) }
+}
+
+#[cfg(feature = "native-surface")]
+#[test]
+fn prepare_subtree_capture_carries_and_translates_native_surfaces() {
+    let mut rt = Runtime::new(
+        (blue_test_surface(), false),
+        surface_capture_view,
+        (64.0, 96.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.core().surfaces.len(), 1);
+    let live_rect = rt.core().surfaces[0].rect;
+    assert_eq!(live_rect, [0.0, 32.0, 64.0, 64.0]);
+
+    let card = rt.core_mut().prepare_subtree_capture("card").expect("prepare card");
+    assert!(card.has_surfaces);
+    assert_eq!(card.surfaces.len(), 1);
+    assert_eq!(card.surfaces[0].rect, [0.0, 0.0, 64.0, 64.0]);
+    assert!(card.surfaces[0].before_instance as usize <= card.instances.len());
+
+    let row = rt.core_mut().prepare_subtree_capture("row").expect("prepare row");
+    assert!(!row.has_surfaces);
+    assert!(row.surfaces.is_empty());
+
+    let scaled = rt
+        .core_mut()
+        .prepare_subtree_capture_with("card", crate::SubtreeCaptureOptions::new().scale(2.0))
+        .expect("prepare scaled card");
+    assert!(scaled.has_surfaces);
+    assert_eq!(scaled.surfaces.len(), 1);
+    assert_eq!(scaled.surfaces[0].rect, [0.0, 0.0, 128.0, 128.0]);
+
+    assert_eq!(rt.core().surfaces.len(), 1, "live surfaces preserved");
+    assert_eq!(rt.core().surfaces[0].rect, live_rect, "live surface rect untouched");
+}
+
+#[cfg(all(feature = "native-surface", not(target_arch = "wasm32")))]
+#[test]
+fn gpu_subtree_capture_includes_own_surface_and_excludes_window_surface() {
+    use crate::render::subtree_readback::SubtreeReadbackQueue;
+    use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let assert_near = |actual: [u8; 4], expected: [u8; 4], label: &str| {
+        assert!(
+            actual.iter().zip(expected).all(|(&a, e)| a.abs_diff(e) <= 1),
+            "{label}: got {actual:?}, expected {expected:?}"
+        );
+    };
+    let check_card = |pixels: &Pixels, label: &str| {
+        let (w, _, rgba) = pixels.to_rgba().expect("card rgba");
+        assert_near(pixel_at(&rgba, w, 40, 40), [0, 0, 255, 255], &format!("{label} surface"));
+        assert_near(pixel_at(&rgba, w, 4, 4), [255, 0, 0, 255], &format!("{label} overlay"));
+    };
+    let check_row = |pixels: &Pixels, label: &str| {
+        let (w, _, rgba) = pixels.to_rgba().expect("row rgba");
+        for y in [4, 12, 20, 28] {
+            assert_near(pixel_at(&rgba, w, 40, y), [0, 255, 0, 255], &format!("{label} y={y}"));
+        }
+    };
+
+    let mut rt = Runtime::new(
+        (blue_test_surface(), true),
+        surface_capture_view,
+        (64.0, 96.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+
+    // Fresh renderer before any window draw registers surface hooks and draws in painter order.
+    let card = renderer
+        .capture_subtree_pixels(&gpu.device, &gpu.queue, &mut rt, "card")
+        .expect("capture card");
+    check_card(&card, "fresh card");
+
+    // After drawing the full window, capturing a surface-free sibling must not leak the surface.
+    let target = Offscreen::new(&gpu.device, 64, 96);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    let before_window = target.read(&gpu.device);
+
+    let row = renderer
+        .capture_subtree_pixels(&gpu.device, &gpu.queue, &mut rt, "row")
+        .expect("capture row");
+    check_row(&row, "sync row");
+
+    // Async live-window readback queue behaves identically for both captures.
+    let max_dim = renderer.max_texture_dim();
+    let prep_row = rt.core_mut().prepare_subtree_capture_bounded("row", max_dim).unwrap();
+    let prep_card = rt.core_mut().prepare_subtree_capture_bounded("card", max_dim).unwrap();
+    let mut queue = SubtreeReadbackQueue::default();
+    let core = rt.core_mut();
+    let immediate = queue.submit(
+        &gpu,
+        &mut renderer,
+        &mut core.images,
+        &mut core.text.atlas,
+        &[(1, prep_row), (2, prep_card)],
+        || {},
+    );
+    assert!(immediate.is_empty());
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
+    let done = queue.poll(Some(&gpu.device), false);
+    assert_eq!(done.len(), 2);
+    for (id, res) in &done {
+        let pixels = res.as_ref().expect("async capture result");
+        if *id == 1 { check_row(pixels, "async row"); } else { check_card(pixels, "async card"); }
+    }
+
+    // Subsequent window frame renders identically.
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    assert_eq!(target.read(&gpu.device), before_window, "window redraw unchanged after captures");
+
+    // A surface-bearing subtree at a non-zero offset is translated to the capture origin.
+    rt.update(|s, tx| {
+        s.1 = false;
+        tx.instant();
+    });
+    rt.frame(0.0);
+    let offset_card = renderer
+        .capture_subtree_pixels(&gpu.device, &gpu.queue, &mut rt, "card")
+        .expect("capture offset card");
+    check_card(&offset_card, "offset card");
+}

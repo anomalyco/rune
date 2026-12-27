@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-#[doc(hidden)] pub type SubtreeCapture = rune_render_core::SubtreeCapture<crate::text::FontSmoothing>;
+#[doc(hidden)] pub type SubtreeCapture = rune_runtime::render::SubtreeCapture;
 
 use super::{Gpu, Renderer};
 
@@ -20,6 +20,52 @@ type MapStatus = Arc<Mutex<Option<Result<(), String>>>>;
 #[inline(never)]
 fn oversize(args: std::fmt::Arguments<'_>) -> String {
     std::fmt::format(args)
+}
+
+/// Shifts a `SubtreeCapture` containing native surfaces onto `tile` without culling instances so
+/// every `SurfaceDraw::before_instance` index stays aligned with the instance stream.
+#[cfg(feature = "native-surface")]
+fn shifted_tile_with_surfaces(
+    capture: &SubtreeCapture,
+    tile: rune_paint::CaptureTile,
+) -> SubtreeCapture {
+    let mut out = capture.clone();
+    out.paint.size = (tile.width, tile.height);
+    if tile.x == 0 && tile.y == 0 {
+        return out;
+    }
+    let (dx, dy) = (-(tile.x as f32), -(tile.y as f32));
+    for inst in &mut out.paint.instances {
+        inst.translate(dx, dy);
+    }
+    for surf in &mut out.surfaces {
+        surf.rect[0] += dx;
+        surf.rect[1] += dy;
+        for (edge, d) in surf.clip.iter_mut().zip([dx, dy, dx, dy]) {
+            if edge.is_finite() {
+                *edge += d;
+            }
+        }
+    }
+    macro_rules! shift_draws {
+        ($draws:expr) => {
+            for d in &mut $draws {
+                d.translate(dx, dy);
+                if let Some(inst) = out.paint.instances.get_mut(d.layer_instance as usize) {
+                    inst.uv = rune_render_core::pack_u64_f32(d.state_hash);
+                }
+            }
+        };
+    }
+    shift_draws!(out.paint.element_shaders);
+    shift_draws!(out.paint.layer_masks);
+    shift_draws!(out.paint.layer_motion_blurs);
+    shift_draws!(out.paint.layer_scroll_fade_blurs);
+    shift_draws!(out.paint.layer_drop_shadows);
+    for d in &mut out.paint.effect_backdrops {
+        d.translate(dx, dy);
+    }
+    out
 }
 
 /// Resolves a pending `map_async` slot with `Err` and wakes the host if the GPU backend drops the
@@ -278,7 +324,7 @@ impl SubtreeReadbackQueue {
         let srgb_target = target_format.is_srgb();
 
         if w <= req.max_dim && h <= req.max_dim {
-            let readback = target.renderer.render_subtree_to_readback(
+            let readback = target.renderer.render_subtree_paint_to_readback(
                 &target.gpu.device,
                 &target.gpu.queue,
                 target.images,
@@ -313,21 +359,49 @@ impl SubtreeReadbackQueue {
             Ok(buf) => buf,
             Err(err) => return Some(err),
         };
+        #[cfg(feature = "native-surface")]
+        let culler = req.capture.surfaces.is_empty().then(|| req.capture.tile_culler());
+        #[cfg(not(feature = "native-surface"))]
         let culler = req.capture.tile_culler();
         let mut tiles = Vec::with_capacity(planned.len());
         for tile in planned {
             if target.gpu.is_lost() {
                 return Some("GPU device lost".into());
             }
-            let tile_capture = culler.shifted_tile(tile.x, tile.y, tile.width, tile.height);
-            let readback = target.renderer.render_subtree_to_readback(
-                &target.gpu.device,
-                &target.gpu.queue,
-                target.images,
-                target.atlas,
-                &tile_capture,
-                target_format,
-            );
+            #[cfg(feature = "native-surface")]
+            let readback = if let Some(culler) = &culler {
+                let tile_capture = culler.shifted_tile(tile.x, tile.y, tile.width, tile.height);
+                target.renderer.render_subtree_to_readback(
+                    &target.gpu.device,
+                    &target.gpu.queue,
+                    target.images,
+                    target.atlas,
+                    &tile_capture,
+                    target_format,
+                )
+            } else {
+                let tile_capture = shifted_tile_with_surfaces(req.capture, tile);
+                target.renderer.render_subtree_paint_to_readback(
+                    &target.gpu.device,
+                    &target.gpu.queue,
+                    target.images,
+                    target.atlas,
+                    &tile_capture,
+                    target_format,
+                )
+            };
+            #[cfg(not(feature = "native-surface"))]
+            let readback = {
+                let tile_capture = culler.shifted_tile(tile.x, tile.y, tile.width, tile.height);
+                target.renderer.render_subtree_to_readback(
+                    &target.gpu.device,
+                    &target.gpu.queue,
+                    target.images,
+                    target.atlas,
+                    &tile_capture,
+                    target_format,
+                )
+            };
             let status = (hooks.enqueue_map)(&readback);
             tiles.push(Some(InFlightTile { tile, readback, status }));
         }

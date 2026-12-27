@@ -405,7 +405,7 @@ pub use residency::{
     residency_tracking_enabled, set_residency_tracking, texture_logical_bytes,
     window_residency_snapshot,
 };
-pub use scaled::{EffectSlot, ScaledPaint, ScaledPaintParts, SubtreeCapture, effect_slots_in};
+pub use scaled::{EffectSlot, ScaledPaint, ScaledPaintParts, SubtreeCapture, SubtreePaint, effect_slots_in};
 pub use rune_paint::{
     MAX_SPATIAL_NODES, SPATIAL_FLAG_EXEMPT_FADE, SPATIAL_FLAG_FRAC_CLIP, SPATIAL_FLAG_FRAC_OFFSET,
     SPATIAL_FLAG_HAS_FADE, SPATIAL_FLAG_HAS_OPACITY, SPATIAL_FLAG_HAS_ROUND_CLIP,
