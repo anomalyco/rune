@@ -105,7 +105,12 @@ pub use device::{
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use gpu_loss::RecoverWake;
 pub use loss_latch::GpuLossPolicy;
-pub use offscreen::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, write_png};
+pub use offscreen::{
+    OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, OffscreenFrame, OffscreenFrameReport,
+    write_png,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use offscreen::OffscreenTimer;
 #[doc(hidden)] pub use subtree_readback::SubtreeCapture;
 #[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 #[doc(hidden)] pub use surface_setup::SurfaceSetupError;
