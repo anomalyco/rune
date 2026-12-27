@@ -47,7 +47,18 @@ fn a_pair_fails_on_windows_when_either_side_is_not_an_image() {
 #[cfg(all(target_os = "windows", feature = "png"))]
 #[test]
 fn windows_set_app_icon_populates_small_and_big_buffers_for_large_png() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _guard = {
+        let seen = seen.clone();
+        install_waker(std::sync::Arc::new(move || {
+            let has = WINDOWS.lock().unwrap().is_some();
+            seen.lock().unwrap().push(has);
+        }))
+    };
+    assert!(set_app_icon(b"not an image".to_vec()).is_err());
+    assert!(seen.lock().unwrap().is_empty(), "failed decode must not wake");
     assert!(set_app_icon(crate::tooling::test_png::encode_solid_rgba(512, 512, [40, 120, 220, 255])).is_ok());
+    assert_eq!(*seen.lock().unwrap(), vec![true]);
     let guard = WINDOWS.lock().unwrap();
     match guard.as_ref() {
         Some(WindowsIcon::Pixels { small, big }) => {
@@ -60,6 +71,7 @@ fn windows_set_app_icon_populates_small_and_big_buffers_for_large_png() {
     }
     drop(guard);
     assert!(set_app_icon_choice(AppIcon::Bundle).is_ok());
+    assert_eq!(*seen.lock().unwrap(), vec![true, false]);
 }
 
 fn synthetic_icon(w: u32, h: u32) -> Vec<u8> {
@@ -262,20 +274,32 @@ mod linux {
     // One test, since both steps share the process's icon.
     #[test]
     fn an_icon_must_be_an_image_and_reaches_each_new_window() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _guard = {
+            let seen = seen.clone();
+            install_waker(std::sync::Arc::new(move || {
+                let has = LINUX.lock().unwrap().is_some();
+                seen.lock().unwrap().push(has);
+            }))
+        };
         assert!(set_app_icon(b"not an image".to_vec()).is_err());
         assert!(set_app_icon_choice(AppIcon::Pair { light: png(16), dark: b"not an image".to_vec() }).is_err());
+        assert!(seen.lock().unwrap().is_empty(), "failed decode must not wake");
         #[cfg(feature = "png")]
         {
             assert!(set_app_icon(png(16)).is_ok());
             assert_eq!(LINUX.lock().unwrap().as_ref().map(Vec::len), Some((LINUX_SIZE * LINUX_SIZE * 4) as usize));
             assert!(with_icon(winit::window::WindowAttributes::default()).window_icon.is_some());
+            assert_eq!(*seen.lock().unwrap(), vec![true]);
         }
         #[cfg(not(feature = "png"))]
         {
             let err = set_app_icon(png(16)).expect_err("set_app_icon requires `png`");
             assert!(err.contains("`png`"), "unexpected error: {err}");
+            assert!(seen.lock().unwrap().is_empty());
         }
         assert!(set_app_icon_choice(AppIcon::Bundle).is_ok());
         assert!(with_icon(winit::window::WindowAttributes::default()).window_icon.is_none());
+        assert_eq!(seen.lock().unwrap().last().copied(), Some(false));
     }
 }

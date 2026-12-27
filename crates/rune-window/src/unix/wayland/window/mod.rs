@@ -397,6 +397,11 @@ impl WindowBackend for WaylandWindow {
         {
             let mut st = self.state.lock().unwrap();
             st.set_window_icon(window_icon);
+            // xdg-toplevel-icon-v1 state is double-buffered; commit once configured so idle
+            // windows apply runtime icon updates without waiting for the next drawn frame.
+            if st.initial_configure_done {
+                st.wl_surface.commit();
+            }
             st.conn.flush().ok();
         }
         #[cfg(not(feature = "wayland-full"))]

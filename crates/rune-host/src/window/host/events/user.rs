@@ -373,6 +373,8 @@ impl Host {
             WakeEvent::MaterialPolicyChanged => {}
             #[cfg(target_os = "windows")]
             WakeEvent::SessionRevalidate => {}
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+            WakeEvent::AppIconChanged => {}
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             WakeEvent::SaveDevState(_) | WakeEvent::SaveDevStateAndExit => {}
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]

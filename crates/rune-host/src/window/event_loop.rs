@@ -324,6 +324,13 @@ fn run_configured(
     #[cfg(target_os = "macos")]
     crate::platform::app_icon::launched();
     let proxy = event_loop.create_proxy();
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    let _app_icon_guard = {
+        let icon_proxy = proxy.clone();
+        crate::platform::app_icon::install_waker(std::sync::Arc::new(move || {
+            icon_proxy.send_event(WakeEvent::AppIconChanged).ok();
+        }))
+    };
     let turn = proxy.clone();
     crate::overlay::runtime_hooks::shell_presenters::popup_menu_start(std::sync::Arc::new(move || {
         // Coalesce pending turns while a modal loop's timer fires so at most one `WakeEvent::Turn`
@@ -433,6 +440,8 @@ fn run_configured(
     drop(stall_watchdog);
     crate::marks::mark("loop.exited");
     drop(_desktop_pointer_guard);
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    drop(_app_icon_guard);
     #[cfg(target_os = "macos")]
     drop(_remote_notifications_guard);
     // Mark every surviving Wayland helper dead, detach any surviving `SessionLockWire`, and shut
