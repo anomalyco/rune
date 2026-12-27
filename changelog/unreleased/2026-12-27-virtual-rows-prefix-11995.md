@@ -1,0 +1,1 @@
+- **Virtual rows: keep prefix bootstrap on same-key `virtual_rows_version` bumps (#11995).** When `virtual_rows_version` changes without changing row count, `virtual_rows` now verifies only the currently hydrated prefix keys (and refreshes `append_only` tail probes) instead of enumerating all `N` row keys, falling back to full hydration if any prefix key changed.
