@@ -2,7 +2,7 @@
 # Run from the app's Cargo workspace. Produces a static, HTTPS-hostable folder.
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-usage="usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--opt-level z|s|3|none] [--opt-by brotli|raw] [--size] [--build-std] [--split] [--keep-chunks N] [--immutable] [--keep-releases N] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE] [--webgl-lto fat|thin]"
+usage="usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--opt-level z|s|3|none] [--opt-by brotli|raw] [--size] [--build-std] [--split] [--fast] [--instrument] [--profile FILE] [--keep GLOB] [--no-default-keep] [--max-chunk-bytes N] [--keep-chunks N] [--immutable] [--keep-releases N] [--precompress[=br,gz]] [--sw] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE] [--webgl-lto fat|thin]"
 print_help() {
     cat <<EOF
 $usage
@@ -30,6 +30,18 @@ Options:
                          -Z location-detail=none (requires nightly rustc + rust-src)
   --split                Release-only code-split build: --size preset + relocs, rune split,
                          main-only wasm-bindgen, shared chunk-loader.js, and split-manifest.json
+  --fast                 Fast --split preset for checking chunk boundaries and loading: uses a
+                         separate web-split-fast Cargo profile (opt-level=1, thin LTO,
+                         codegen-units=16, panic=abort) and skips wasm-opt, esbuild, and
+                         manifest Brotli-11 measurement by default (requires --split)
+  --instrument           With --split, emit a servable single-module instrumented build using
+                         the same relocs Cargo build as --split --profile; generated index.html
+                         exposes window.__runeSplitProfile() returning RPROF v1 bytes
+  --profile FILE         With --split, pass a recorded startup profile to rune split (repeatable;
+                         RPROF v1 binary or text; unions multiple runs)
+  --keep GLOB            With --split --profile, keep matching function names in main (repeatable)
+  --no-default-keep      With --split --profile, disable built-in idle/cleanup keep rules
+  --max-chunk-bytes N    With --split --profile, target max bytes per cold chunk (positive int)
   --keep-chunks N        Keep up to N previous split builds' content-addressed chunks on disk
                          when publishing over an existing folder (default: 0; split builds only)
   --immutable            Emit flat content-hashed entry/loader/manifest copies (for example
@@ -37,8 +49,15 @@ Options:
                          at them so in-flight loads never mix JS and Wasm across deploys; implies
                          --keep-releases 1 unless --keep-releases is given (not with --watch)
   --keep-releases N      Keep up to N previous builds' content-addressed assets (hashed entries,
-                         split chunks, side modules, snippets/, math/, i18n/) on disk when
-                         publishing over an existing folder (default: 1 with --immutable, else 0)
+                         split chunks, side modules, snippets/, math/, i18n/, and their .br/.gz
+                         siblings) on disk when publishing over an existing folder (default: 1
+                         with --immutable, else 0)
+  --precompress[=LIST]   Write .br (Brotli quality 11) and/or .gz (gzip level 9) siblings beside
+                         every non-empty .wasm and every .js/.json asset >= 1024 bytes, and list
+                         them under each entry's encodings in assets.json (default: br,gz)
+  --sw                   Generate a precache service worker (sw.js) from assets.json and the
+                         split manifest and register it from generated index.html (not with
+                         --watch or --instrument)
   --size-report, --report
                          Print per-section and per-crate wasm byte breakdown (raw, gzip,
                          and brotli), using twiggy when installed or the built-in parser
@@ -75,10 +94,21 @@ opt_by=
 size=false
 build_std=false
 split=false
+split_fast=false
+split_instrument=false
+split_profiles=()
+split_keeps=()
+split_no_default_keep=false
+split_max_chunk_bytes=
+split_max_chunk_bytes_explicit=false
 keep_chunks=0
 immutable=false
 keep_releases=0
 keep_releases_explicit=false
+precompress=false
+precompress_br=false
+precompress_gz=false
+sw=false
 size_report=false
 report_format=text
 dev=false
@@ -105,11 +135,46 @@ while (($#)); do
         --size) size=true; shift ;;
         --build-std) build_std=true; shift ;;
         --split) split=true; shift ;;
+        --fast) split_fast=true; shift ;;
+        --instrument) split_instrument=true; shift ;;
+        --profile) split_profiles+=("${2:?--profile needs a file path}"); shift 2 ;;
+        --profile=*) split_profiles+=("${1#--profile=}"); shift ;;
+        --keep) split_keeps+=("${2:?--keep needs a glob pattern}"); shift 2 ;;
+        --keep=*) split_keeps+=("${1#--keep=}"); shift ;;
+        --no-default-keep) split_no_default_keep=true; shift ;;
+        --max-chunk-bytes) split_max_chunk_bytes=${2:?--max-chunk-bytes needs a positive integer}; split_max_chunk_bytes_explicit=true; shift 2 ;;
+        --max-chunk-bytes=*) split_max_chunk_bytes=${1#--max-chunk-bytes=}; split_max_chunk_bytes_explicit=true; shift ;;
         --keep-chunks) keep_chunks=${2:?--keep-chunks needs a non-negative integer}; shift 2 ;;
         --keep-chunks=*) keep_chunks=${1#--keep-chunks=}; shift ;;
         --immutable) immutable=true; shift ;;
         --keep-releases) keep_releases=${2:?--keep-releases needs a non-negative integer}; keep_releases_explicit=true; shift 2 ;;
         --keep-releases=*) keep_releases=${1#--keep-releases=}; keep_releases_explicit=true; shift ;;
+        --precompress) precompress=true; precompress_br=true; precompress_gz=true; shift ;;
+        --precompress=*)
+            pc_spec=${1#--precompress=}
+            if [[ -z $pc_spec || $pc_spec == ,* || $pc_spec == *, || $pc_spec == *,,* ]]; then
+                echo "invalid --precompress: $pc_spec (expected br, gz, or br,gz)" >&2
+                exit 2
+            fi
+            precompress=true
+            precompress_br=false
+            precompress_gz=false
+            pc_items=()
+            IFS=',' read -r -a pc_items <<< "$pc_spec"
+            for pc_item in ${pc_items[@]+"${pc_items[@]}"}; do
+                case "$pc_item" in
+                    br) precompress_br=true ;;
+                    gz) precompress_gz=true ;;
+                    *) echo "invalid --precompress format: $pc_item (expected br, gz, or br,gz)" >&2; exit 2 ;;
+                esac
+            done
+            if ! $precompress_br && ! $precompress_gz; then
+                echo "invalid --precompress: $pc_spec (expected br, gz, or br,gz)" >&2
+                exit 2
+            fi
+            shift
+            ;;
+        --sw) sw=true; shift ;;
         --size-report|--report|--size-report=text|--report=text) size_report=true; shift ;;
         --size-report=json|--report=json|--report-json) size_report=true; report_format=json; shift ;;
         --dev) dev=true; shift ;;
@@ -159,6 +224,62 @@ if $immutable && ! $keep_releases_explicit; then
 fi
 if $split && $dev; then
     echo "--split is release-only and cannot be combined with --dev" >&2
+    exit 2
+fi
+if $split_fast && ! $split; then
+    echo "--fast requires --split" >&2
+    exit 2
+fi
+if $split_fast && $size; then
+    echo "--fast cannot be combined with --size" >&2
+    exit 2
+fi
+has_profile_opts=false
+if (( ${#split_profiles[@]} > 0 || ${#split_keeps[@]} > 0 )) || $split_no_default_keep || $split_max_chunk_bytes_explicit; then
+    has_profile_opts=true
+fi
+if $split_instrument && ! $split; then
+    echo "--instrument requires --split" >&2
+    exit 2
+fi
+if $has_profile_opts && ! $split; then
+    echo "--profile, --keep, --no-default-keep, and --max-chunk-bytes require --split" >&2
+    exit 2
+fi
+if $split_instrument && $has_profile_opts; then
+    echo "--instrument cannot be combined with --profile, --keep, --no-default-keep, or --max-chunk-bytes" >&2
+    exit 2
+fi
+if $split_instrument && $dual_gpu; then
+    echo "--instrument cannot be combined with --dual-gpu" >&2
+    exit 2
+fi
+if (( ${#split_profiles[@]} == 0 )) && $has_profile_opts; then
+    echo "--keep, --no-default-keep, and --max-chunk-bytes require --profile <file>" >&2
+    exit 2
+fi
+if $split_max_chunk_bytes_explicit && [[ ! $split_max_chunk_bytes =~ ^[1-9][0-9]*$ ]]; then
+    echo "invalid --max-chunk-bytes: $split_max_chunk_bytes (expected positive integer)" >&2
+    exit 2
+fi
+for keep_pat in ${split_keeps[@]+"${split_keeps[@]}"}; do
+    if [[ -z $keep_pat ]]; then
+        echo "--keep needs a non-empty glob pattern" >&2
+        exit 2
+    fi
+done
+for prof_path in ${split_profiles[@]+"${split_profiles[@]}"}; do
+    if [[ -z $prof_path || ! -f $prof_path ]]; then
+        echo "split profile not found: $prof_path" >&2
+        exit 2
+    fi
+done
+if $sw && $watch; then
+    echo "--sw cannot be combined with --watch" >&2
+    exit 2
+fi
+if $sw && $split_instrument; then
+    echo "--sw cannot be combined with --instrument" >&2
     exit 2
 fi
 if $build_std && $dev; then
@@ -262,6 +383,21 @@ print("\n".join(sorted(seen - {sys.argv[1]})))
         opt_level_explicit=false
         opt_by=
     fi
+elif $split_fast; then
+    # Separate release-derived profile for fast --split chunk checks without thrashing the
+    # release cache or paying for fat LTO / single-CGU codegen.
+    profile=web-split-fast
+    build=(
+        --profile web-split-fast
+        --config 'profile.web-split-fast.inherits="release"'
+        --config 'profile.web-split-fast.opt-level=1'
+        --config 'profile.web-split-fast.lto="thin"'
+        --config 'profile.web-split-fast.codegen-units=16'
+        --config 'profile.web-split-fast.panic="abort"'
+        --config 'profile.web-split-fast.debug=0'
+        --config 'profile.web-split-fast.strip="debuginfo"'
+    )
+    export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 else
     profile=release
     build=(--release)
@@ -345,13 +481,18 @@ entry_url() {
 }
 
 stage_immutable_entries() {
-    local dir=$1 name stem ext hash
+    local dir=$1 name stem ext hash enc
     for name in app.js app_bg.wasm app-webgl.js app-webgl_bg.wasm loader.js chunk-loader.js split-manifest.json split-manifest-webgl.json; do
         [[ -f "$dir/$name" ]] || continue
         stem=${name%.*}
         ext=${name##*.}
         hash=$(file_sha256_16 "$dir/$name") || return 1
         cp "$dir/$name" "$dir/${stem}.${hash}.${ext}" || return 1
+        for enc in br gz; do
+            if [[ -f "$dir/${name}.${enc}" ]]; then
+                cp "$dir/${name}.${enc}" "$dir/${stem}.${hash}.${ext}.${enc}" || return 1
+            fi
+        done
     done
 }
 
@@ -399,6 +540,33 @@ write_html() {
 ${preload_script}"
             import="import { bootRune } from '${loader_url}';"
             load="await bootRune();"
+        fi
+    elif $split && $split_instrument; then
+        if $watch; then
+            reload='<script src="reload.js"></script>'
+            load="const v = Date.now(); const [{ default: init }, { captureSplitProfile }] = await Promise.all([import('./app.js?v=' + v), import('./chunk-loader.js?v=' + v)]); let resolveMain; const mainReady = new Promise((r) => { resolveMain = r; }); window.__runeSplitChunks ??= () => []; window.__runeSplitPrefetch ??= () => Promise.resolve(); window.__runeSplitLoad ??= async () => ({ exports: await mainReady, buildId: '0000000000000000' }); const mainExports = await init({ module_or_path: './app_bg.wasm?v=' + v }); resolveMain(mainExports); window.__runeSplitProfile = () => captureSplitProfile(mainExports);"
+        else
+            local js_hash wasm_hash chunk_loader_hash
+            local js_url wasm_url chunk_loader_url
+            js_hash=$(file_sha256_16 "$out/app.js") || return 1
+            wasm_hash=$(file_sha256_16 "$out/app_bg.wasm") || return 1
+            chunk_loader_hash=$(file_sha256_16 "$out/chunk-loader.js") || return 1
+            js_url=$(entry_url app js "$js_hash")
+            wasm_url=$(entry_url app_bg wasm "$wasm_hash")
+            chunk_loader_url=$(entry_url chunk-loader js "$chunk_loader_hash")
+            preload="<link rel=\"modulepreload\" href=\"${js_url}\">
+<link rel=\"modulepreload\" href=\"${chunk_loader_url}\">
+<link rel=\"preload\" as=\"fetch\" href=\"${wasm_url}\" crossorigin>"
+            import="import init from '${js_url}';
+import { captureSplitProfile } from '${chunk_loader_url}';"
+            load="let resolveMain;
+    const mainReady = new Promise((r) => { resolveMain = r; });
+    window.__runeSplitChunks ??= () => [];
+    window.__runeSplitPrefetch ??= () => Promise.resolve();
+    window.__runeSplitLoad ??= async () => ({ exports: await mainReady, buildId: '${wasm_hash}' });
+    const mainExports = await init({ module_or_path: '${wasm_url}' });
+    resolveMain(mainExports);
+    window.__runeSplitProfile = () => captureSplitProfile(mainExports);"
         fi
     elif $split; then
         if $watch; then
@@ -467,6 +635,15 @@ try {
     document.querySelector('#status').textContent = String(error);
     console.error(error);
 }
+HTML
+        if $sw; then
+            cat <<'HTML'
+if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch((error) => console.warn('Service worker registration failed:', error));
+}
+HTML
+        fi
+        cat <<HTML
 </script>
 </html>
 HTML
@@ -2096,14 +2273,16 @@ PY
     # brotli_bytes populated for every artifact.
     local helper="$script_dir/wasm-size-report.mjs" py_helper="$script_dir/wasm-size-report.py"
     local br_runner=()
-    if [[ -f $helper ]] && command -v node >/dev/null 2>&1; then
-        br_runner=(node "$helper")
-    elif [[ -f $helper ]] && command -v bun >/dev/null 2>&1; then
-        br_runner=(bun "$helper")
-    else
-        br_runner=(python3 "$py_helper")
+    if ! ($split_fast && ! $size_report && ! $precompress_br); then
+        if [[ -f $helper ]] && command -v node >/dev/null 2>&1; then
+            br_runner=(node "$helper")
+        elif [[ -f $helper ]] && command -v bun >/dev/null 2>&1; then
+            br_runner=(bun "$helper")
+        else
+            br_runner=(python3 "$py_helper")
+        fi
     fi
-    python3 - "$split_stage/split-manifest.json" "$next_dir" "${out_name}_bg.wasm" "$manifest_name" "${br_runner[@]}" <<'PY'
+    python3 - "$split_stage/split-manifest.json" "$next_dir" "${out_name}_bg.wasm" "$manifest_name" ${br_runner[@]+"${br_runner[@]}"} <<'PY'
 import hashlib, json, pathlib, subprocess, sys
 
 src_manifest = pathlib.Path(sys.argv[1])
@@ -2114,6 +2293,8 @@ br_cmd = sys.argv[5:]
 manifest = json.loads(src_manifest.read_text(encoding="utf-8"))
 
 def measure_br(path: pathlib.Path):
+    if not br_cmd:
+        return None
     r = subprocess.run([*br_cmd, "--brotli-size", str(path)], capture_output=True, text=True)
     if r.returncode == 0:
         try:
@@ -2320,9 +2501,76 @@ build_split_wasm() {
     local split_stage="$next_dir/.split-$out_name"
     rm -rf "$split_stage" || return 1
     mkdir -p "$split_stage" || return 1
-    local -a tag_args=()
+    if $split_instrument; then
+        local inst_wasm="$split_stage/instrumented.wasm"
+        run_rune_split --instrument "$artifact" -o "$inst_wasm" || { rm -rf "$split_stage"; return 1; }
+        if [[ ! -f "$inst_wasm" ]]; then
+            echo "rune split --instrument finished but $inst_wasm is missing" >&2
+            rm -rf "$split_stage"
+            return 1
+        fi
+        local keep_names=false need_named_copy=false
+        ($dev || $names) && keep_names=true
+        [[ -n $named_copy ]] && need_named_copy=true
+        local bindgen_dir="$next_dir/.bindgen-$out_name"
+        rm -rf "$bindgen_dir" || { rm -rf "$split_stage"; return 1; }
+        mkdir -p "$bindgen_dir" || { rm -rf "$split_stage"; return 1; }
+        # --keep-lld-exports preserves __rune_profile_* (and any #[rune::split] entrypoints) on init()'s exports.
+        local bindgen=(--target web --keep-lld-exports --out-dir "$bindgen_dir" --out-name "$out_name")
+        ($keep_names || $need_named_copy) || bindgen+=(--remove-name-section)
+        wasm-bindgen "${bindgen[@]}" "$inst_wasm" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+        patch_wasm_bindgen_release "$bindgen_dir/${out_name}.js" "$bindgen_dir/${out_name}.d.ts" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+        if $run_esbuild; then
+            minify_bindgen_js "$bindgen_dir" "$out_name" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+        fi
+        content_address_snippets "$bindgen_dir" "$out_name" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+        if [[ -d "$bindgen_dir/snippets" ]]; then
+            local snip snip_name
+            for snip in "$bindgen_dir/snippets"/*; do
+                [[ -e $snip ]] || continue
+                mkdir -p "$next_dir/snippets" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+                snip_name=$(basename "$snip") || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+                if [[ ! -e "$next_dir/snippets/$snip_name" ]]; then
+                    mv "$snip" "$next_dir/snippets/$snip_name" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+                fi
+            done
+            rm -rf "$bindgen_dir/snippets" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+        fi
+        local item
+        for item in "$bindgen_dir"/*; do
+            [[ -e $item ]] || continue
+            mv -f "$item" "$next_dir/" || { rm -rf "$bindgen_dir" "$split_stage"; return 1; }
+        done
+        rm -rf "$bindgen_dir" || { rm -rf "$split_stage"; return 1; }
+        if $run_wasm_opt; then
+            local opt_keep_names=false strip_for_measure=false
+            ($keep_names || $need_named_copy) && opt_keep_names=true
+            ($need_named_copy && ! $keep_names) && strip_for_measure=true
+            optimize_wasm_file "$next_dir/${out_name}_bg.wasm" "$opt_keep_names" "$strip_for_measure" true || { rm -rf "$split_stage"; return 1; }
+        fi
+        if $need_named_copy; then
+            cp "$next_dir/${out_name}_bg.wasm" "$named_copy" || { rm -f "$named_copy"; rm -rf "$split_stage"; return 1; }
+            strip_wasm_name_section "$named_copy" "$next_dir/${out_name}_bg.wasm" || { rm -f "$named_copy"; rm -rf "$split_stage"; return 1; }
+        fi
+        rm -rf "$split_stage" || return 1
+        return 0
+    fi
+    local -a tag_args=() profile_args=()
     [[ -n $chunk_tag ]] && tag_args=(--chunk-tag "$chunk_tag")
-    run_rune_split "$artifact" --out-dir "$split_stage" --pre-opt ${tag_args[@]+"${tag_args[@]}"} || { rm -rf "$split_stage"; return 1; }
+    local prof_item
+    for prof_item in ${split_profiles[@]+"${split_profiles[@]}"}; do
+        profile_args+=(--profile "$prof_item")
+    done
+    for prof_item in ${split_keeps[@]+"${split_keeps[@]}"}; do
+        profile_args+=(--keep "$prof_item")
+    done
+    if $split_no_default_keep; then
+        profile_args+=(--no-default-keep)
+    fi
+    if [[ -n $split_max_chunk_bytes ]]; then
+        profile_args+=(--max-chunk-bytes "$split_max_chunk_bytes")
+    fi
+    run_rune_split "$artifact" --out-dir "$split_stage" --pre-opt ${tag_args[@]+"${tag_args[@]}"} ${profile_args[@]+"${profile_args[@]}"} || { rm -rf "$split_stage"; return 1; }
     if [[ ! -f "$split_stage/split-manifest.json" ]]; then
         echo "rune split finished but $split_stage/split-manifest.json is missing" >&2
         rm -rf "$split_stage"
@@ -2486,6 +2734,101 @@ for js_name in ("app.js", "app-webgl.js"):
 PY
 }
 
+# Writes deterministic `.br` (Brotli quality 11) and/or `.gz` (gzip level 9, mtime=0) siblings
+# beside every non-empty `.wasm` and every `.js`/`.json` asset >= 1024 bytes in `$next_dir`.
+# Uses the same Brotli encoder priority as `run_wasm_size_helper` (node -> bun -> Python brotli ->
+# brotli CLI) so `.wasm.br` sizes match `split-manifest.json` and `--size-report` identically.
+precompress_staged_assets() {
+    local next_dir=$1 do_br=$2 do_gz=$3
+    local br_backend="none"
+    if [[ $do_br == true ]]; then
+        if command -v node >/dev/null 2>&1; then
+            br_backend="node"
+        elif command -v bun >/dev/null 2>&1; then
+            br_backend="bun"
+        elif python3 -c 'import brotli' >/dev/null 2>&1; then
+            br_backend="py-brotli"
+        elif command -v brotli >/dev/null 2>&1; then
+            br_backend="cli-brotli"
+        else
+            echo "error: --precompress (br) requires node, bun, Python's brotli module, or the brotli CLI on PATH (or pass --precompress=gz)" >&2
+            return 1
+        fi
+    fi
+    python3 - "$next_dir" "$do_br" "$do_gz" "$br_backend" <<'PY'
+import gzip, json, os, pathlib, subprocess, sys
+
+next_dir = pathlib.Path(sys.argv[1])
+do_br = sys.argv[2] == "true"
+do_gz = sys.argv[3] == "true"
+br_backend = sys.argv[4]
+MIN_TEXT_BYTES = 1024
+SKIP_REL = {"assets.json", "index.html", "reload.js", "sw.js"}
+
+targets = []
+for dirpath, dirnames, filenames in os.walk(next_dir, followlinks=False):
+    dirnames.sort()
+    filenames.sort()
+    for name in filenames:
+        if name.startswith("."):
+            continue
+        p = pathlib.Path(dirpath) / name
+        if p.is_symlink() or not p.is_file():
+            continue
+        rel = p.relative_to(next_dir).as_posix()
+        if rel in SKIP_REL or rel.endswith(".d.ts"):
+            continue
+        ext = p.suffix.lower()
+        if ext not in (".wasm", ".js", ".json"):
+            continue
+        size = p.stat().st_size
+        if size == 0:
+            continue
+        if ext != ".wasm" and size < MIN_TEXT_BYTES:
+            continue
+        targets.append(p)
+
+if do_gz:
+    for p in targets:
+        data = p.read_bytes()
+        gz_path = pathlib.Path(str(p) + ".gz")
+        gz_path.write_bytes(gzip.compress(data, compresslevel=9, mtime=0))
+
+if do_br and targets:
+    if br_backend in ("node", "bun"):
+        js = (
+            "const fs = require('node:fs');"
+            "const zlib = require('node:zlib');"
+            "const files = JSON.parse(fs.readFileSync(0, 'utf8'));"
+            "for (const f of files) {"
+            "  const data = fs.readFileSync(f);"
+            "  const out = zlib.brotliCompressSync(data, {"
+            "    params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },"
+            "  });"
+            "  fs.writeFileSync(f + '.br', out);"
+            "}"
+        )
+        payload = json.dumps([str(p) for p in targets]).encode("utf-8")
+        r = subprocess.run([br_backend, "-e", js], input=payload, capture_output=True)
+        if r.returncode != 0:
+            err = r.stderr.decode("utf-8", "replace").strip()
+            sys.exit(f"brotli precompression failed via {br_backend}: {err}")
+    elif br_backend == "py-brotli":
+        import brotli  # type: ignore
+        for p in targets:
+            pathlib.Path(str(p) + ".br").write_bytes(brotli.compress(p.read_bytes(), quality=11))
+    elif br_backend == "cli-brotli":
+        for p in targets:
+            r = subprocess.run(["brotli", "-q", "11", "-c"], input=p.read_bytes(), capture_output=True)
+            if r.returncode != 0:
+                err = r.stderr.decode("utf-8", "replace").strip()
+                sys.exit(f"brotli precompression failed for {p}: {err}")
+            pathlib.Path(str(p) + ".br").write_bytes(r.stdout)
+    else:
+        sys.exit(f"unsupported brotli backend: {br_backend}")
+PY
+}
+
 # Writes `assets.json` (`schema: "rune-web-assets-v1"`) listing every runtime asset in `$next_dir`
 # with deterministic size and SHA-256 digests for service-worker precaching and CDN warm-up.
 write_assets_manifest() {
@@ -2519,6 +2862,7 @@ for mname in ("split-manifest.json", "split-manifest-webgl.json"):
                 split_chunk_files.add(ch["file"])
 
 side_assets = {}
+encodings_by_parent = {}
 files = []
 for dirpath, dirnames, filenames in os.walk(next_dir, followlinks=False):
     dirnames.sort()
@@ -2528,12 +2872,22 @@ for dirpath, dirnames, filenames in os.walk(next_dir, followlinks=False):
             continue
         p = pathlib.Path(dirpath) / name
         rel = p.relative_to(next_dir).as_posix()
-        if rel in ("assets.json", "index.html", "reload.js") or rel.endswith(".d.ts"):
+        if rel in ("assets.json", "index.html", "reload.js", "sw.js") or rel.endswith(".d.ts"):
             continue
         if p.is_symlink():
             continue
         data = p.read_bytes()
         sha = hashlib.sha256(data).hexdigest()
+        if rel.endswith(".br") or rel.endswith(".gz"):
+            enc = rel[-2:]
+            parent_rel = rel[:-3]
+            if (next_dir / parent_rel).is_file():
+                encodings_by_parent.setdefault(parent_rel, {})[enc] = {
+                    "path": rel,
+                    "bytes": len(data),
+                    "sha256": sha,
+                }
+                continue
         logical = None
         kind = "asset"
         if rel in split_chunk_files:
@@ -2565,6 +2919,11 @@ for dirpath, dirnames, filenames in os.walk(next_dir, followlinks=False):
             entry["logical"] = logical
         files.append(entry)
 
+for entry in files:
+    encs = encodings_by_parent.get(entry["path"])
+    if encs:
+        entry["encodings"] = dict(sorted(encs.items()))
+
 files.sort(key=lambda e: e["path"])
 doc = {
     "schema": "rune-web-assets-v1",
@@ -2577,6 +2936,222 @@ doc = {
     encoding="utf-8",
     newline="\n",
 )
+PY
+}
+
+# Generates a precache service worker (`sw.js`) from `$next_dir/assets.json` and any split
+# manifest (`split-manifest.json`, `split-manifest-webgl.json`). Precaches main entries, loaders,
+# snippets, and manifests; caches split chunks and content-hashed side assets on fetch
+# (cache-first); always revalidates `index.html`, navigations, and manifests (network-first with
+# offline cache fallback); drops older `rune-web-*` caches on activate; and waits for a
+# `SKIP_WAITING` message so `watchServiceWorkerUpdate` / `applyServiceWorkerUpdate` work unchanged.
+write_service_worker() {
+    local next_dir=$1 is_immutable=$2
+    python3 - "$next_dir" "$is_immutable" <<'PY'
+import hashlib, json, pathlib, sys
+
+next_dir = pathlib.Path(sys.argv[1])
+immutable = sys.argv[2] == "true"
+assets_path = next_dir / "assets.json"
+if not assets_path.is_file():
+    sys.exit(f"missing {assets_path} while generating sw.js")
+doc = json.loads(assets_path.read_text(encoding="utf-8"))
+files = doc.get("files") or []
+
+def entry_rel(path: str, sha256: str) -> str:
+    h16 = sha256[:16]
+    if immutable and "." in path and "/" not in path:
+        stem, ext = path.rsplit(".", 1)
+        return f"{stem}.{h16}.{ext}"
+    return f"{path}?v={h16}"
+
+precache_urls = []
+precache_cache_first_urls = []
+optional_precache_urls = ["./index.html", "./assets.json"]
+revalidate_paths = {"", "index.html", "assets.json"}
+cache_first_paths = set()
+
+hasher = hashlib.sha256()
+hasher.update(f"rune-sw-v1:immutable={int(immutable)}\n".encode("utf-8"))
+
+for item in sorted(files, key=lambda e: e.get("path", "")):
+    path = item.get("path")
+    kind = item.get("kind")
+    sha = item.get("sha256")
+    if not isinstance(path, str) or not isinstance(sha, str):
+        continue
+    hasher.update(f"{path}\t{sha}\n".encode("utf-8"))
+    if kind in ("entry", "loader"):
+        rel_url = "./" + entry_rel(path, sha)
+        precache_urls.append(rel_url)
+        precache_cache_first_urls.append(rel_url)
+        if immutable:
+            cache_first_paths.add(entry_rel(path, sha))
+    elif kind == "snippet":
+        rel_url = "./" + path
+        precache_urls.append(rel_url)
+        precache_cache_first_urls.append(rel_url)
+        cache_first_paths.add(path)
+    elif kind == "manifest":
+        rel_url = "./" + entry_rel(path, sha)
+        precache_urls.append(rel_url)
+        revalidate_paths.add(path)
+        optional_precache_urls.append("./" + path)
+        if immutable:
+            revalidate_paths.add(entry_rel(path, sha))
+    elif kind in ("chunk", "side_module", "math", "i18n", "font"):
+        cache_first_paths.add(path)
+
+for mname in ("split-manifest.json", "split-manifest-webgl.json"):
+    mp = next_dir / mname
+    if not mp.is_file():
+        continue
+    revalidate_paths.add(mname)
+    mdata = json.loads(mp.read_text(encoding="utf-8"))
+    sh = mdata.get("shared")
+    if isinstance(sh, dict) and isinstance(sh.get("file"), str):
+        cache_first_paths.add(sh["file"])
+    for ch in mdata.get("chunks") or []:
+        if isinstance(ch, dict) and isinstance(ch.get("file"), str):
+            cache_first_paths.add(ch["file"])
+
+version = hasher.hexdigest()[:16]
+precache_urls = sorted(set(precache_urls))
+precache_cache_first_urls = sorted(set(precache_cache_first_urls))
+optional_precache_urls = sorted(set(optional_precache_urls) - set(precache_urls))
+revalidate_list = sorted(revalidate_paths)
+cache_first_list = sorted(cache_first_paths)
+
+sw_src = f"""// Generated precache service worker for `scripts/web-build.sh --sw`.
+// Do not edit by hand; regenerated on each `web-build.sh --sw` run.
+'use strict';
+
+const CACHE_PREFIX = 'rune-web-';
+const BUILD_VERSION = {json.dumps(version)};
+const CACHE_NAME = CACHE_PREFIX + BUILD_VERSION;
+const PRECACHE_URLS = {json.dumps(precache_urls, indent=2)};
+const PRECACHE_CACHE_FIRST_URLS = {json.dumps(precache_cache_first_urls, indent=2)};
+const OPTIONAL_PRECACHE_URLS = {json.dumps(optional_precache_urls, indent=2)};
+const REVALIDATE_PATHS = new Set({json.dumps(revalidate_list)});
+const CACHE_FIRST_PATHS = new Set({json.dumps(cache_first_list)});
+
+const SCOPE_URL = new URL(
+    self.registration && self.registration.scope ? self.registration.scope : './',
+    self.location.href,
+);
+const SCOPE_PATH = SCOPE_URL.pathname.endsWith('/') ? SCOPE_URL.pathname : SCOPE_URL.pathname + '/';
+const ROOT_URL = new URL('./', SCOPE_URL).href;
+const INDEX_URL = new URL('./index.html', SCOPE_URL).href;
+const PRECACHE_EXACT = new Set(PRECACHE_CACHE_FIRST_URLS.map((rel) => new URL(rel, SCOPE_URL).href));
+
+self.addEventListener('install', (event) => {{
+    event.waitUntil((async () => {{
+        const cache = await caches.open(CACHE_NAME);
+        await Promise.all(PRECACHE_URLS.map(async (rel) => {{
+            const url = new URL(rel, SCOPE_URL).href;
+            const response = await fetch(url, {{ cache: 'reload' }});
+            if (!response || !response.ok) {{
+                throw new Error(`Failed to precache ${{rel}}: HTTP ${{response ? response.status : 0}}`);
+            }}
+            await cache.put(url, response);
+        }}));
+        await Promise.all(OPTIONAL_PRECACHE_URLS.map(async (rel) => {{
+            const url = new URL(rel, SCOPE_URL).href;
+            try {{
+                const response = await fetch(url, {{ cache: 'reload' }});
+                if (response && response.ok) {{
+                    if (rel === './index.html') {{
+                        await cache.put(ROOT_URL, response.clone());
+                    }}
+                    await cache.put(url, response);
+                }}
+            }} catch {{
+                // Optional shell/manifest entry (for example index.html under --no-html).
+            }}
+        }}));
+    }})());
+}});
+
+self.addEventListener('message', (event) => {{
+    const data = event && event.data;
+    if (data === 'SKIP_WAITING' || (data && typeof data === 'object' && data.type === 'SKIP_WAITING')) {{
+        self.skipWaiting();
+    }}
+}});
+
+self.addEventListener('activate', (event) => {{
+    event.waitUntil((async () => {{
+        const keys = await caches.keys();
+        await Promise.all(
+            keys
+                .filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME)
+                .map((key) => caches.delete(key)),
+        );
+        if (self.clients && typeof self.clients.claim === 'function') {{
+            await self.clients.claim();
+        }}
+    }})());
+}});
+
+async function networkFirst(request, isDocument) {{
+    const cache = await caches.open(CACHE_NAME);
+    try {{
+        const response = isDocument
+            ? await fetch(request.url, {{ cache: 'no-cache', credentials: 'same-origin' }})
+            : await fetch(request, {{ cache: 'no-cache' }});
+        if (response && response.ok) {{
+            await cache.put(request, response.clone());
+            if (isDocument) {{
+                await cache.put(INDEX_URL, response.clone());
+            }}
+        }}
+        return response;
+    }} catch (error) {{
+        const cached = await cache.match(request);
+        if (cached) return cached;
+        if (isDocument) {{
+            const indexCached = (await cache.match(INDEX_URL)) || (await cache.match(ROOT_URL));
+            if (indexCached) return indexCached;
+        }}
+        throw error;
+    }}
+}}
+
+async function cacheFirst(request) {{
+    const cache = await caches.open(CACHE_NAME);
+    const cached = await cache.match(request);
+    if (cached) return cached;
+    const response = await fetch(request);
+    if (response && response.ok) {{
+        await cache.put(request, response.clone());
+    }}
+    return response;
+}}
+
+self.addEventListener('fetch', (event) => {{
+    const request = event.request;
+    if (!request || request.method !== 'GET') return;
+    let url;
+    try {{
+        url = new URL(request.url);
+    }} catch {{
+        return;
+    }}
+    if (url.origin !== SCOPE_URL.origin || !url.pathname.startsWith(SCOPE_PATH)) return;
+    const relPath = url.pathname.slice(SCOPE_PATH.length);
+    if (relPath === 'sw.js') return;
+    const isDocument = request.mode === 'navigate' || relPath === '' || relPath === 'index.html';
+    if (isDocument || REVALIDATE_PATHS.has(relPath)) {{
+        event.respondWith(networkFirst(request, isDocument));
+        return;
+    }}
+    if (PRECACHE_EXACT.has(url.href) || CACHE_FIRST_PATHS.has(relPath)) {{
+        event.respondWith(cacheFirst(request));
+    }}
+}});
+"""
+
+(next_dir / "sw.js").write_text(sw_src, encoding="utf-8", newline="\n")
 PY
 }
 
@@ -3124,6 +3699,7 @@ MANAGED_FILES = {
     "split-manifest.json",
     "split-manifest-webgl.json",
     "assets.json",
+    "sw.js",
     "Inter-Regular.ttf",
     "Inter-Medium.ttf",
     "Inter-SemiBold.ttf",
@@ -3141,13 +3717,22 @@ HASHED_ENTRY_RE = re.compile(
 )
 
 
+def strip_encoding_suffix(rel: str) -> str:
+    if rel.endswith(".br") or rel.endswith(".gz"):
+        return rel[:-3]
+    return rel
+
+
 def is_immutable_release_asset(rel: str) -> bool:
-    if "/" in rel:
-        return rel.split("/", 1)[0] in MANAGED_DIRS
+    base = strip_encoding_suffix(rel)
+    if base != rel and (base.endswith(".br") or base.endswith(".gz")):
+        return False
+    if "/" in base:
+        return base.split("/", 1)[0] in MANAGED_DIRS
     return (
-        HASHED_ENTRY_RE.fullmatch(rel) is not None
-        or SPLIT_CHUNK_RE.fullmatch(rel) is not None
-        or SIDE_WASM_RE.fullmatch(rel) is not None
+        HASHED_ENTRY_RE.fullmatch(base) is not None
+        or SPLIT_CHUNK_RE.fullmatch(base) is not None
+        or SIDE_WASM_RE.fullmatch(base) is not None
     )
 
 
@@ -3159,13 +3744,17 @@ def is_allowed_manifest_path(rel: str) -> bool:
         return False
     if rel in (manifest_name, history_name, release_history_name, "index.html"):
         return False
-    if len(parts) == 1:
+    base = strip_encoding_suffix(rel)
+    if base != rel and (base.endswith(".br") or base.endswith(".gz")):
+        return False
+    base_parts = base.split("/")
+    if len(base_parts) == 1:
         return (
-            parts[0] in MANAGED_FILES
-            or SPLIT_CHUNK_RE.fullmatch(parts[0]) is not None
-            or HASHED_ENTRY_RE.fullmatch(parts[0]) is not None
+            base_parts[0] in MANAGED_FILES
+            or SPLIT_CHUNK_RE.fullmatch(base_parts[0]) is not None
+            or HASHED_ENTRY_RE.fullmatch(base_parts[0]) is not None
         )
-    return parts[0] in MANAGED_DIRS
+    return base_parts[0] in MANAGED_DIRS
 
 
 def read_split_chunks_from_dir(d: pathlib.Path) -> list[str]:
@@ -3214,6 +3803,7 @@ for guarded_name, marker_text, label in (
     ("loader.js", "// Runtime GPU variant loader for `scripts/web-build.sh --dual-gpu`.", "Rune web-loader marker"),
     ("chunk-loader.js", "// Runtime split-chunk loader for `scripts/web-build.sh --split`.", "Rune chunk-loader marker"),
     ("assets.json", '"rune-web-assets-v1"', "Rune assets manifest schema"),
+    ("sw.js", "// Generated precache service worker for `scripts/web-build.sh --sw`.", "Rune service worker marker"),
 ):
     if guarded_name in new_set and guarded_name not in prev_entries:
         existing_file = out_dir / guarded_name
@@ -3263,7 +3853,13 @@ if keep_n > 0:
         live = [f for f in gen if f in prev_entries and (out_dir / f).is_file()]
         if live:
             cleaned_gens.append(live)
-            retained_set.update(f for f in live if f not in new_set)
+            for f in live:
+                if f not in new_set:
+                    retained_set.add(f)
+                    for enc in (".br", ".gz"):
+                        sib = f + enc
+                        if sib not in new_set and sib in prev_entries and (out_dir / sib).is_file():
+                            retained_set.add(sib)
     updated_history = {"current": current_chunks, "retained": cleaned_gens}
 
 updated_release_history = None
@@ -3380,7 +3976,7 @@ build_once() {
         fi
     elif $opt; then
         run_wasm_opt=true
-    elif $size || $split; then
+    elif $size || ($split && ! $split_fast && ! $split_instrument); then
         if command -v wasm-opt >/dev/null 2>&1; then
             run_wasm_opt=true
         else
@@ -3388,7 +3984,7 @@ build_once() {
         fi
     fi
     local run_esbuild=false
-    if $size || $split; then
+    if $size || ($split && ! $split_fast && ! $split_instrument); then
         if command -v esbuild >/dev/null 2>&1; then
             run_esbuild=true
         else
@@ -3438,11 +4034,21 @@ build_once() {
         cp "$script_dir/web-loader.mjs" "$next/loader.js" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
         stamp_loader_versions "$next" "$build_wasm_features" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     fi
+    if $precompress; then
+        precompress_staged_assets "$next" "$precompress_br" "$precompress_gz" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    fi
     write_assets_manifest "$next" "$build_wasm_features" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     if $immutable; then
         stage_immutable_entries "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     fi
-    publish_staged_output "$next" "$out" "$split" "$keep_chunks" "$keep_releases" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    if $sw; then
+        write_service_worker "$next" "$immutable" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    fi
+    local publish_split_active=false
+    if $split && ! $split_instrument; then
+        publish_split_active=true
+    fi
+    publish_staged_output "$next" "$out" "$publish_split_active" "$keep_chunks" "$keep_releases" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     if $html; then
         if [[ ! -e $out/index.html ]] || grep -qF "$marker" "$out/index.html"; then
             write_html "$build_wasm_features" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
