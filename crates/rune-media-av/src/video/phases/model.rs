@@ -143,6 +143,15 @@ impl Settle {
         }
     }
 
+    /// Keeps an in-flight seek alive while a non-local source is still waiting for the target's
+    /// bytes, resetting its [`SEEK_PATIENCE`] window so the decoder still has time to emit the
+    /// frame once the bytes arrive.
+    pub(in crate::video) fn hold(&mut self, now: Instant) {
+        if let Settle::Seeking { since, .. } = self {
+            *since = now;
+        }
+    }
+
     /// A seek that hasn't landed by `now` stops being waited for.
     pub(in crate::video) fn expire(&mut self, now: Instant) {
         match *self {
@@ -217,6 +226,9 @@ pub(in crate::video) enum Event {
     /// A browser media element reports its position after any in-flight DOM seek.
     #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio")))]
     WebFollow { current: f64, ended: bool, now: Instant },
+    /// A non-local seek is still waiting for target bytes; refresh its settle timer without
+    /// clearing it.
+    HoldSeek { now: Instant },
     /// The turn is over.
     Finish { now: Instant },
     /// The player goes because the clip failed.

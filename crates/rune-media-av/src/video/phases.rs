@@ -104,7 +104,9 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
             }
             c.focus_interrupted = false;
             c.play_pending_focus_sync = false;
-            c.buffering = false;
+            if std::mem::take(&mut c.buffering) {
+                c.generation = c.generation.wrapping_add(1);
+            }
             let was_playing = c.playing();
             if matches!(c.run, Run::Playing { .. } | Run::Ended) {
                 c.run = Run::Paused;
@@ -270,6 +272,11 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
                     let restart = c.observe(current, ended);
                     return after_observe(c, restart, now);
                 }
+            }
+        }
+        Event::HoldSeek { now } => {
+            if let Stage::Ready { settle, .. } = &mut c.stage {
+                settle.hold(now);
             }
         }
         Event::Finish { now } => {

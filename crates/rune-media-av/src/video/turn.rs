@@ -54,6 +54,11 @@ pub(super) trait Port {
     fn current(&self) -> f64;
     /// Whether the player has stopped at the end of its item. Asked only of one told to run.
     fn stopped(&mut self) -> bool;
+    /// Whether a non-local seek is still waiting on its completion handler or target bytes and
+    /// must not expire at `SEEK_PATIENCE`.
+    fn hold_seek(&self) -> bool { false }
+    /// Whether the native player is currently loading or waiting for buffered media to play.
+    fn buffering(&self) -> bool { false }
 }
 
 /// How a turn ended.
@@ -113,6 +118,16 @@ pub(super) fn carry(c: &mut Control, port: &mut impl Port, effects: Effects<Effe
 fn send(c: &mut Control, port: &mut impl Port, event: Event) {
     let effects = step(c, event);
     carry(c, port, effects);
+}
+
+/// Mirrors the native player's buffering state into `Control`, bumping `generation` on a change
+/// so `set_waker` and views drawing the clip wake while `state()` stays `Playing`.
+pub(super) fn sync_buffering(c: &mut Control, port: &impl Port) {
+    let next = c.playing() && !c.failed() && !c.ended() && port.buffering();
+    if c.buffering != next {
+        c.buffering = next;
+        c.generation = c.generation.wrapping_add(1);
+    }
 }
 
 /// Bring the player in line with the handle.
@@ -205,9 +220,16 @@ pub(super) fn turn(c: &mut Control, port: &mut impl Port, now: Instant) -> Turn 
             }
         }
         (Kind::Video, false) => {}
-        (Kind::Audio, false) => return Turn::Loading,
+        (Kind::Audio, false) => {
+            sync_buffering(c, port);
+            return Turn::Loading;
+        }
         (Kind::Audio, true) => follow(c, port, None, now),
     }
+    if c.is_seeking_stage() && port.hold_seek() {
+        step(c, Event::HoldSeek { now });
+    }
     step(c, Event::Finish { now });
+    sync_buffering(c, port);
     Turn::Finished
 }

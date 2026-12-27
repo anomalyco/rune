@@ -116,6 +116,15 @@ impl AVPlayerItem {
         unsafe { msg_send![self.as_objc_ptr(), presentationSize] }
     }
 
+    /// Returns `true` if playback has consumed all buffered media and will stall
+    /// or end (`-[AVPlayerItem isPlaybackBufferEmpty]`).
+    #[inline]
+    pub fn is_playback_buffer_empty(&self) -> bool {
+        // SAFETY: `self` is a valid `AVPlayerItem`.
+        let ok: BOOL = unsafe { msg_send![self.as_objc_ptr(), isPlaybackBufferEmpty] };
+        from_objc_bool(ok)
+    }
+
     /// Returns `true` if stepping forward is supported (`-[AVPlayerItem canStepForward]`).
     #[inline]
     pub fn can_step_forward(&self) -> bool {
