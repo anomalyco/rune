@@ -329,6 +329,7 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn selected_by_drag(&self) -> bool = false;
         #[doc(hidden)] pub fn selected_text(&self, _app: &dyn ViewDriver) -> Option<String> = None;
         #[doc(hidden)] pub fn selection(&self, _app: &dyn ViewDriver) -> Option<TextSelection> = None;
+        #[doc(hidden)] pub fn selection_anchor_rect(&self, fallback: (f32, f32)) -> [f32; 4] = [fallback.0, fallback.1, 0.0, 0.0];
         #[doc(hidden)] pub fn selection_boxes(&self) -> Vec<[f32; 4]> = Vec::new();
         #[doc(hidden)] pub fn selection_boxes_in(&self, _n: &[Node], _r: &[SelectedRange]) -> Vec<[f32; 4]> = Vec::new();
         #[doc(hidden)] pub fn selection_boxes_in_tree(&self, _r: &[SelectedRange]) -> Vec<[f32; 4]> = Vec::new();

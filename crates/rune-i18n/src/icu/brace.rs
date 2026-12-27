@@ -62,7 +62,7 @@ enum BraceKind {
     Arg { child_in_plural: Option<bool> },
 }
 
-fn parse_block_header(src: &str, open_brace: usize) -> Option<(BlockKind, usize)> {
+pub(super) fn parse_block_header(src: &str, open_brace: usize) -> Option<(BlockKind, usize)> {
     let bytes = src.as_bytes();
     if bytes.get(open_brace) != Some(&b'{') || bytes.get(open_brace + 1) == Some(&b'{') {
         return None;

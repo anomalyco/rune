@@ -99,7 +99,7 @@ impl RuntimeCore {
                 && j != i && self.tree.contains_descendant(i, j)
         };
         if let Some(indices) = self.tree.fresh_input_indices() {
-            let start = if indices.preorder { indices.inputs.partition_point(|&j| j <= i) } else { 0 };
+            let start = if indices.preorder && !self.tree.has_exiting() { indices.inputs.partition_point(|&j| j <= i) } else { 0 };
             let mut inputs = indices.inputs[start..].iter().copied().filter(|&j| matches(j));
             let first = inputs.next()?;
             return inputs.next().is_none().then_some(first);

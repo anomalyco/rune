@@ -333,15 +333,15 @@ fn nested_plural_and_selectordinal_quote_hash_with_braces() {
         "x"
     );
 
-    assert!(matches!(super::parse_block_header("{n, plural, other {#}}", 0), Some((super::BlockKind::Plural, _))));
-    assert!(matches!(super::parse_block_header("{ n , selectordinal , other {#}}", 0), Some((super::BlockKind::SelectOrdinal, _))));
-    assert!(matches!(super::parse_block_header("{café, plural, other {#}}", 0), Some((super::BlockKind::Plural, _))));
-    assert!(matches!(super::parse_block_header("{n, select, other {x}}", 0), Some((super::BlockKind::Select, _))));
-    assert!(super::parse_block_header("{{n, plural, other {#}}}", 0).is_none());
-    assert!(super::parse_block_header("{, plural, other {#}}", 0).is_none());
-    assert!(super::parse_block_header("{n, plural}", 0).is_none());
-    assert!(super::parse_block_header("plain", 0).is_none());
-    assert!(super::parse_block_header("{", 1).is_none());
+    assert!(matches!(super::brace::parse_block_header("{n, plural, other {#}}", 0), Some((super::BlockKind::Plural, _))));
+    assert!(matches!(super::brace::parse_block_header("{ n , selectordinal , other {#}}", 0), Some((super::BlockKind::SelectOrdinal, _))));
+    assert!(matches!(super::brace::parse_block_header("{café, plural, other {#}}", 0), Some((super::BlockKind::Plural, _))));
+    assert!(matches!(super::brace::parse_block_header("{n, select, other {x}}", 0), Some((super::BlockKind::Select, _))));
+    assert!(super::brace::parse_block_header("{{n, plural, other {#}}}", 0).is_none());
+    assert!(super::brace::parse_block_header("{, plural, other {#}}", 0).is_none());
+    assert!(super::brace::parse_block_header("{n, plural}", 0).is_none());
+    assert!(super::brace::parse_block_header("plain", 0).is_none());
+    assert!(super::brace::parse_block_header("{", 1).is_none());
     assert_eq!(super::find_matching_branch_brace(" other {x, select, a {'#}}", 7, true), Some(25));
     assert_eq!(super::find_matching_brace("{'#}", 0, true), Some(3));
     assert!(super::find_matching_brace("{", usize::MAX, false).is_none());

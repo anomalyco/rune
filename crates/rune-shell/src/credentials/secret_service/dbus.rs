@@ -153,8 +153,9 @@ impl SecretOps for Session<'_> {
 
     async fn prompt_unlock(&self, prompt: &str) -> Result<Vec<String>, CredentialError> {
         let Some(result) = self.prompt(prompt)? else { return Ok(Vec::new()) };
-        match result.into_unwrapped() {
-            Value::Array(sig, items) if sig.as_str() == "o" => items
+        let mut result = result.into_unwrapped();
+        match &mut result {
+            Value::Array(sig, items) if sig.as_str() == "o" => core::mem::take(items)
                 .into_iter()
                 .map(|item| {
                     ObjectPath::try_from(item).map(ObjectPath::into_inner).map_err(|e| {
@@ -253,7 +254,7 @@ impl SecretOps for Session<'_> {
             .conn
             .get_property(DEST, item, ITEM, "Attributes", RPC)
             .map_err(map_dbus)?;
-        match raw.into_unwrapped() {
+        match raw.unwrap_variants() {
             Value::Dict(k, v, entries) if k.as_str() == "s" && v.as_str() == "s" => {
                 for (key, val) in entries {
                     if key.as_str() == Some("account") {

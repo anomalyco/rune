@@ -213,10 +213,12 @@ fn decode_leading_args(msg: &Message, count: usize) -> Option<Vec<Option<String>
     let mut dec = msg.decoder();
     let mut out = Vec::with_capacity(count);
     for ty in msg.header.signature.complete_types().take(count) {
-        let val = dec.decode_value_with_sig(ty).ok()?;
-        let as_str = match val {
-            crate::Value::Str(s) => Some(s),
-            crate::Value::ObjectPath(p) => Some(p.into_inner()),
+        let mut val = dec.decode_value_with_sig(ty).ok()?;
+        let as_str = match &mut val {
+            crate::Value::Str(s) => Some(core::mem::take(s)),
+            crate::Value::ObjectPath(p) => {
+                Some(core::mem::replace(p, crate::names::ObjectPath::from_static("/")).into_inner())
+            }
             _ => None,
         };
         out.push(as_str);
