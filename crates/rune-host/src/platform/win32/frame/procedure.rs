@@ -40,6 +40,7 @@ const MK_LBUTTON: WPARAM = 0x0001;
     // place reads and writes), so no reference to an OS buffer crosses `next`.
     unsafe {
         match message {
+            WM_NCCALCSIZE if lparam == 0 => return 0,
             WM_NCCALCSIZE if wparam != 0 => {
                 let params = nccalcsize::NcCalcSize::from_lparam(lparam);
                 let (outer, old_client) = (params.rect(0), params.rect(2));
@@ -161,6 +162,7 @@ const MK_LBUTTON: WPARAM = 0x0001;
             // The default would repaint a title bar this window doesn't have.
             WM_NCACTIVATE => return next.call_suppress_nc_paint(),
             WM_GETMINMAXINFO => {
+                if lparam == 0 { return 0; }
                 let info = minmaxinfo::MinMaxInfo::from_lparam(lparam);
                 let (min, max) = info.track_heights();
                 let result = next.call();
@@ -170,6 +172,7 @@ const MK_LBUTTON: WPARAM = 0x0001;
                 return result;
             }
             WM_GETDPISCALEDSIZE if IsZoomed(hwnd) == 0 => {
+                if lparam == 0 { return 0; }
                 let dpi = wparam as u32;
                 let (w, h) = client_size(hwnd);
                 std::ptr::with_exposed_provenance_mut::<SIZE>(lparam as usize).write(dpi_scaled_outer_size(w, h, GetDpiForWindow(hwnd), dpi, borders(hwnd, dpi)));
@@ -178,12 +181,14 @@ const MK_LBUTTON: WPARAM = 0x0001;
             // winit sizes the window for a title bar; Windows' rect (from WM_GETDPISCALEDSIZE)
             // is right. A maximized window keeps its size.
             WM_DPICHANGED => {
+                if lparam == 0 { return 0; }
                 if IsZoomed(hwnd) == 0 { state.dpi_rect.set(Some(std::ptr::with_exposed_provenance::<RECT>(lparam as usize).read())); }
                 let result = next.call();
                 state.dpi_rect.set(None);
                 return result;
             }
             WM_WINDOWPOSCHANGING if let Some(r) = state.dpi_rect.get() => {
+                if lparam == 0 { return 0; }
                 let pos = std::ptr::with_exposed_provenance_mut::<WINDOWPOS>(lparam as usize);
                 if (*pos).flags & SWP_NOMOVE == 0 { ((*pos).x, (*pos).y) = (r.left, r.top); }
                 if (*pos).flags & SWP_NOSIZE == 0 { ((*pos).cx, (*pos).cy) = (r.right - r.left, r.bottom - r.top); }

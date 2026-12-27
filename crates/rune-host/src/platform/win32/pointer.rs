@@ -215,7 +215,7 @@ thread_local! {
 
 #[doc(hidden)] pub unsafe extern "system" fn hook(code: i32, kind: WPARAM, data: LPARAM) -> LRESULT {
     let message = kind as u32;
-    if code >= 0 && crate::window::desktop_pointer_types::is_win32_pointer_message(message) {
+    if code >= 0 && data != 0 && crate::window::desktop_pointer_types::is_win32_pointer_message(message) {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let ms = std::ptr::with_exposed_provenance::<MSLLHOOKSTRUCT>(data as usize);
             // SAFETY: for `WH_MOUSE_LL` with `code >= 0`, Windows passes a valid
