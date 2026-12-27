@@ -1,4 +1,7 @@
-use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, ScrollSpec, col, el};
+use rune::{
+    Align, Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, ScrollSpec, Side, TextEdit,
+    TextStyle, col, el, row, text_input,
+};
 
 const SCROLL: ScrollSpec = ScrollSpec {
     stick_bottom: false,
@@ -206,4 +209,339 @@ fn tab_leaves_room_for_focus_ring_and_ancestor_focus_within_ring() {
     assert_eq!(key, "w3");
     assert_inside_y(&key, rect, rect_of(&rt_within, "vp"), 5.0);
     assert!((rt_within.scroll_offset_f64("vp").unwrap().1 - 25.0).abs() < 0.5);
+}
+
+fn hbutton(key: impl Into<String>, w: f32) -> El {
+    let key = key.into();
+    el().key(key.clone())
+        .label(key)
+        .size(w, 30.0)
+        .focusable(true)
+        .role("button")
+}
+
+fn assert_inside_x(label: &str, child: [f32; 4], container: [f32; 4], margin: f32) {
+    assert!(
+        child[0] >= container[0] + margin - 0.5
+            && child[0] + child[2] <= container[0] + container[2] - margin + 0.5,
+        "{label} at {child:?} is not inside {container:?} with horizontal margin {margin}",
+    );
+}
+
+#[test]
+fn tab_reveals_whole_ring_of_padded_focus_within_ring_box() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 100.0)
+            .scroll(SCROLL)
+            .children((0..5).map(|i| button(format!("row{i}"), 30.0)))
+            .child(
+                col()
+                    .key("box")
+                    .padding(8.0)
+                    .focus_within_ring(2.0, 2.0, Color::WHITE)
+                    .child(button("field", 30.0).no_focus_ring()),
+            )
+            .children((0..5).map(|i| button(format!("after{i}"), 30.0)))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for _ in 0..6 {
+        press(&mut rt, Key::Tab);
+    }
+    assert_eq!(focused_of(&rt).0, "field");
+    assert_inside_y("box", rect_of(&rt, "box"), rect_of(&rt, "vp"), 4.0);
+
+    // Scroll past the box, then Shift+Tab back so the top padding and ring must also clear.
+    for _ in 0..5 {
+        press(&mut rt, Key::Tab);
+    }
+    for _ in 0..5 {
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.0);
+    }
+    assert_eq!(focused_of(&rt).0, "field");
+    assert_inside_y("box", rect_of(&rt, "box"), rect_of(&rt, "vp"), 4.0);
+
+    // Horizontal axis: padded focus_within_ring box inside scroll_x.
+    fn hview(_: &(), _: &mut Cx<()>) -> El {
+        row()
+            .key("hvp")
+            .size(100.0, 60.0)
+            .scroll_x()
+            .children((0..4).map(|i| hbutton(format!("h{i}"), 40.0)))
+            .child(
+                row()
+                    .key("hbox")
+                    .padding(8.0)
+                    .focus_within_ring(2.0, 2.0, Color::WHITE)
+                    .child(hbutton("hfield", 40.0).no_focus_ring()),
+            )
+            .child(hbutton("hafter", 40.0))
+    }
+
+    let mut hrt = Runtime::new((), hview, (100.0, 60.0), Env::new(true, 1.0));
+    hrt.frame(0.0);
+    hrt.update(|_, tx| tx.focus_and_reveal("hfield", true));
+    hrt.frame(0.0);
+    assert_eq!(focused_of(&hrt).0, "hfield");
+    assert_inside_x("hbox", rect_of(&hrt, "hbox"), rect_of(&hrt, "hvp"), 4.0);
+}
+
+#[test]
+fn focus_within_ring_larger_than_viewport_prioritizes_control_and_ignores_outer_ring() {
+    fn tall_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 100.0)
+            .scroll(SCROLL)
+            .child(el().size(200.0, 40.0))
+            .child(
+                col()
+                    .key("tall")
+                    .padding(8.0)
+                    .focus_within_ring(2.0, 2.0, Color::WHITE)
+                    .child(button("top_btn", 30.0).no_focus_ring())
+                    .child(el().size(200.0, 120.0))
+                    .child(button("mid_btn", 30.0).no_focus_ring())
+                    .child(el().size(200.0, 120.0))
+                    .child(button("bot_btn", 30.0).no_focus_ring()),
+            )
+            .child(el().size(200.0, 40.0))
+    }
+
+    let mut rt = Runtime::new((), tall_view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Top control and top ring edge (40 - 4 = 36) are already visible: no scroll.
+    rt.update(|_, tx| tx.focus_and_reveal("top_btn", true));
+    rt.frame(0.0);
+    assert_eq!(rt.scroll_offset_f64("vp").unwrap().1, 0.0);
+    assert_inside_y("top_btn", rect_of(&rt, "top_btn"), rect_of(&rt, "vp"), 0.0);
+
+    // Middle control cannot fit with either ring edge: the control itself stays fully visible.
+    rt.update(|_, tx| tx.focus_and_reveal("mid_btn", true));
+    rt.frame(0.0);
+    assert_inside_y("mid_btn", rect_of(&rt, "mid_btn"), rect_of(&rt, "vp"), 0.0);
+
+    // Bottom control fits with the bottom ring edge: both the control and bottom ring edge show.
+    rt.update(|_, tx| tx.focus_and_reveal("bot_btn", true));
+    rt.frame(0.0);
+    let vp = rect_of(&rt, "vp");
+    assert_inside_y("bot_btn", rect_of(&rt, "bot_btn"), vp, 0.0);
+    let tall = rect_of(&rt, "tall");
+    assert!(
+        tall[1] + tall[3] + 4.0 <= vp[1] + vp[3] + 0.5,
+        "bottom ring of tall box {tall:?} should clear viewport {vp:?}",
+    );
+
+    // A focus_within_ring drawn outside the viewport adds no margin inside it.
+    fn outer_ring_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .padding(20.0)
+            .focus_within_ring(4.0, 4.0, Color::WHITE)
+            .child(
+                col()
+                    .key("vp")
+                    .size(200.0, 100.0)
+                    .scroll(SCROLL)
+                    .children((0..6).map(|i| button(format!("r{i}"), 30.0).no_focus_ring())),
+            )
+    }
+
+    let mut ort = Runtime::new((), outer_ring_view, (240.0, 140.0), Env::new(true, 1.0));
+    ort.frame(0.0);
+    ort.update(|_, tx| tx.focus_and_reveal("r3", true));
+    ort.frame(0.0);
+    assert!((ort.scroll_offset_f64("vp").unwrap().1 - 20.0).abs() < 0.5);
+}
+
+#[test]
+fn tx_focus_and_reveal_scrolls_nested_viewports_on_both_axes_and_scopes() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let strip = row()
+            .key("inner_x")
+            .size(120.0, 40.0)
+            .scroll_x()
+            .children((0..6).map(|i| {
+                hbutton(format!("cell{i}"), 50.0).focus_ring(2.0, 2.0, Color::WHITE)
+            }));
+        let inner_y = col()
+            .key("inner_y")
+            .size(200.0, 60.0)
+            .scroll(SCROLL)
+            .child(el().size(200.0, 120.0))
+            .child(strip)
+            .child(el().size(200.0, 40.0));
+        let outer_y = col()
+            .key("outer_y")
+            .size(200.0, 100.0)
+            .scroll(SCROLL)
+            .child(el().size(200.0, 150.0))
+            .child(inner_y)
+            .child(el().size(200.0, 40.0));
+        col().size(200.0, 200.0).child(outer_y)
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus_and_reveal("cell4", true));
+    rt.frame(0.0);
+    let (key, rect) = focused_of(&rt);
+    assert_eq!(key, "cell4");
+    assert_inside_x(&key, rect, rect_of(&rt, "inner_x"), 4.0);
+    assert_inside_y(&key, rect, rect_of(&rt, "inner_y"), 4.0);
+    assert_inside_y(&key, rect, rect_of(&rt, "outer_y"), 4.0);
+
+    // Scoped `Tx::focus_in_and_reveal` targets the matching ancestor's repeated key.
+    fn scoped_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 100.0)
+            .scroll(SCROLL)
+            .child(col().key("sec_a").child(button("pick", 30.0)))
+            .child(el().size(200.0, 150.0))
+            .child(col().key("sec_b").child(button("pick", 30.0)))
+    }
+
+    let mut srt = Runtime::new((), scoped_view, (200.0, 100.0), Env::new(true, 1.0));
+    srt.frame(0.0);
+    srt.update(|_, tx| tx.focus_in_and_reveal("sec_b", "pick", true));
+    srt.frame(0.0);
+    let (key, rect) = focused_of(&srt);
+    assert_eq!(key, "pick");
+    assert_inside_y("sec_b/pick", rect, rect_of(&srt, "sec_b"), 0.0);
+    assert_inside_y("sec_b/pick", rect, rect_of(&srt, "vp"), 0.0);
+}
+
+#[test]
+fn tx_focus_and_reveal_skips_visible_and_focused_and_yields_to_handler_scroll() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 100.0)
+            .scroll(SCROLL)
+            .children((0..10).map(|i| button(format!("r{i}"), 30.0).no_focus_ring()))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Already in view: scrolls nothing.
+    rt.update(|_, tx| tx.focus_and_reveal("r1", true));
+    rt.frame(0.0);
+    assert_eq!(focused_of(&rt).0, "r1");
+    assert_eq!(rt.scroll_offset_f64("vp").unwrap().1, 0.0);
+
+    // Already focused, even after scrolling off screen: scrolls nothing.
+    rt.update(|_, tx| tx.scroll_to_y("vp", 180.0));
+    rt.frame(0.0);
+    assert!((rt.scroll_offset_f64("vp").unwrap().1 - 180.0).abs() < 0.5);
+    rt.update(|_, tx| tx.focus_and_reveal("r1", true));
+    rt.frame(0.0);
+    assert!((rt.scroll_offset_f64("vp").unwrap().1 - 180.0).abs() < 0.5);
+
+    // Same-handler `scroll_to_y` wins over `focus_and_reveal`.
+    rt.update(|_, tx| {
+        tx.scroll_to_y("vp", 12.0);
+        tx.focus_and_reveal("r9", true);
+    });
+    rt.frame(0.0);
+    assert_eq!(focused_of(&rt).0, "r9");
+    assert!((rt.scroll_offset_f64("vp").unwrap().1 - 12.0).abs() < 0.5);
+
+    // Same-handler `scroll_into_view` also wins over `focus_and_reveal`.
+    rt.update(|_, tx| {
+        tx.scroll_into_view("r0");
+        tx.focus_and_reveal("r8", true);
+    });
+    rt.frame(0.0);
+    assert_eq!(focused_of(&rt).0, "r8");
+    assert_eq!(rt.scroll_offset_f64("vp").unwrap().1, 0.0);
+}
+
+#[test]
+fn tx_focus_and_reveal_defers_to_reveal_caret_on_focus() {
+    struct State {
+        edit: TextEdit,
+    }
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        cx.reduced_motion(true);
+        col()
+            .key("vp")
+            .size(300.0, 160.0)
+            .scroll(SCROLL)
+            .child(
+                text_input(&s.edit, TextStyle::new(13.0, 400.0).lh(20.0))
+                    .key("field")
+                    .label("Notes")
+                    .w_full()
+                    .on_edit(|s: &mut State| &mut s.edit)
+                    .reveal_caret_on_focus(true),
+            )
+    }
+
+    let text = (0..40).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+    let mut rt = Runtime::new(State { edit: TextEdit::new(text) }, view, (300.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.scroll_offset_f64("vp").unwrap().1, 0.0);
+
+    // Caret starts at the end of the 40-line field: reveals the caret near the bottom.
+    rt.update(|_, tx| tx.focus_and_reveal("field", true));
+    rt.frame(1.0 / 120.0);
+    assert!(rt.scroll_offset_f64("vp").unwrap().1 > 500.0);
+
+    // Move caret to line 0 while scrolled to the bottom: reveals line 0 back at the top.
+    rt.update(|s, tx| {
+        s.edit.set_caret(0);
+        tx.blur();
+        tx.scroll_to_y("vp", 9999.0);
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(rt.scroll_offset_f64("vp").unwrap().1 > 500.0);
+    rt.update(|_, tx| tx.focus_and_reveal("field", true));
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.scroll_offset_f64("vp").unwrap().1, 0.0);
+}
+
+#[test]
+fn tx_focus_and_reveal_in_popover_scrolls_only_popover_list() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let pop_list = col()
+            .key("pop_list")
+            .size(150.0, 60.0)
+            .scroll(SCROLL)
+            .children((0..6).map(|i| button(format!("p{i}"), 30.0).no_focus_ring()));
+        let pop = col()
+            .key("pop")
+            .anchored("trigger", Side::Bottom, Align::Start, 4.0)
+            .child(pop_list);
+        let doc = col()
+            .key("doc")
+            .size(200.0, 100.0)
+            .scroll(SCROLL)
+            .child(el().size(200.0, 60.0))
+            .child(button("trigger", 30.0))
+            .child(pop)
+            .child(el().size(200.0, 300.0));
+        col().size(200.0, 300.0).child(doc)
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus_and_reveal("p5", true));
+    rt.frame(0.0);
+    let (key, rect) = focused_of(&rt);
+    assert_eq!(key, "p5");
+    assert_eq!(rt.scroll_offset_f64("doc").unwrap().1, 0.0);
+    assert!((rt.scroll_offset_f64("pop_list").unwrap().1 - 120.0).abs() < 0.5);
+    assert_inside_y("p5", rect, rect_of(&rt, "pop_list"), 0.0);
 }

@@ -8,23 +8,138 @@ use crate::runtime::motion::tracks::scrolling::scrolled_delta_f64_tree;
 use crate::runtime::types::XMotion;
 
 impl RuntimeCore {
-    /// Expands `margin` to at least the outward reach (`width + offset`) of any active explicit
-    /// focus ring on `target` or an ancestor strictly inside `viewport` (including
-    /// `Cx::focus_ring`, `El::focus_ring`, `El::focus_within_ring`,
-    /// `El::focus_visible_within_ring`, and `El::focus_ring_for`).
+    /// Parent of `i` in scroll-coordinate space, stopping at out-of-flow anchored overlays
+    /// (`El::anchored` / `El::above`) so revealing inside a popover never scrolls the document
+    /// underneath it.
+    #[inline]
+    pub(crate) fn scroll_parent(&self, i: usize) -> Option<usize> {
+        let n = self.tree.node(i);
+        n.parent().filter(|_| n.above.is_none())
+    }
+
+    /// Nearest enclosing vertical scroll viewport that actually translates node `i`.
+    #[inline]
+    pub(crate) fn scroll_viewport_y(&self, i: usize) -> Option<usize> {
+        std::iter::successors(self.scroll_parent(i), |&p| self.scroll_parent(p))
+            .find(|&p| {
+                let n = self.tree.node(p);
+                n.scroll.is_some() && n.scroll_axes.y()
+            })
+    }
+
+    /// Nearest enclosing horizontal scroll viewport that actually translates node `i`.
+    #[inline]
+    pub(crate) fn scroll_viewport_x(&self, i: usize) -> Option<usize> {
+        std::iter::successors(self.scroll_parent(i), |&p| self.scroll_parent(p))
+            .find(|&p| {
+                let n = self.tree.node(p);
+                n.scroll.is_some() && n.scroll_axes.x()
+            })
+    }
+
+    /// Clips a scrolled window-space span `[lo, hi]` to every scroll viewport strictly between
+    /// `node` and `viewport` along `horizontal`, so already-clipped overflow never pulls an outer
+    /// viewport.
+    fn clip_span_to_inner_viewports(
+        &self,
+        node: usize,
+        viewport: usize,
+        horizontal: bool,
+        mut lo: f64,
+        mut hi: f64,
+    ) -> (f64, f64) {
+        let next = |i| if horizontal { self.scroll_viewport_x(i) } else { self.scroll_viewport_y(i) };
+        let mut inner = next(node);
+        while let Some(iv) = inner.filter(|&iv| iv != viewport) {
+            let d = scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, iv);
+            let t = self.node_target(iv);
+            let n = self.tree.node(iv);
+            let (iv_lo, iv_hi) = if horizontal {
+                let start = f64::from(t[0]) + d[0];
+                (start, start + f64::from(self.node_w(n)))
+            } else {
+                let start = f64::from(t[1]) + d[1];
+                (start, start + f64::from(self.node_h(n)))
+            };
+            let (clo, chi) = (lo.max(iv_lo), hi.min(iv_hi));
+            if clo < chi {
+                (lo, hi) = (clo, chi);
+            }
+            inner = next(iv);
+        }
+        (lo, hi)
+    }
+
+    /// Moves reveals queued on `self.frame.pending` (from `Tx::focus_and_reveal`,
+    /// `Tx::focus_next_in`, or focus callbacks) into `tx`. Explicit reveals land first so a
+    /// scroll requested by the same handler or an `on_focus_change` callback wins over an
+    /// automatic focus reveal; focus reveals are also skipped when focus moved elsewhere or the
+    /// target reveals its own caret (`El::reveal_caret_on_focus`).
+    pub(crate) fn take_pending_reveals(&mut self, tx: &mut Tx) {
+        let pending = self.frame.pending.take_cold(|c| &mut c.scroll_to);
+        if pending.is_empty() {
+            return;
+        }
+        let (focus, explicit): (Vec<_>, Vec<_>) = pending.into_iter().partition(|r| r.focus_ring);
+        if !explicit.is_empty() {
+            tx.cold_mut().scroll_to.extend(explicit);
+        }
+        if focus.is_empty() {
+            return;
+        }
+        let mut kept = Vec::with_capacity(focus.len());
+        for r in focus {
+            if !self.kbd.focus.is(&r.key) {
+                continue;
+            }
+            if let Some(target) = self.live(&r.key) {
+                let reveal_caret = self.tree.node(target).input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
+                if reveal_caret
+                    || self.scroll_overrides_target(tx, target)
+                    || self.scroll_overrides_target(&self.frame.pending, target)
+                {
+                    continue;
+                }
+            }
+            kept.push(r);
+        }
+        if !kept.is_empty() {
+            tx.cold_mut().scroll_to.extend(kept);
+        }
+    }
+
+    /// Expands logical `(start, end)` `margin` around `target` to clear any active explicit focus
+    /// ring on `target` or an ancestor strictly inside `viewport` (including `Cx::focus_ring`,
+    /// `El::focus_ring`, `El::focus_within_ring`, `El::focus_visible_within_ring`, and
+    /// `El::focus_ring_for`), measured from the box of the element that draws the ring. When an
+    /// ancestor's ring and `target` cannot both fit in `spare` (`viewport - target_len`), `target`
+    /// comes first and only a single fitting ring edge (if uniquely within `spare`) is kept.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_focus_ring_margin(
         &self,
         margin: (f64, f64),
         target: Option<usize>,
         viewport: usize,
+        horizontal: bool,
+        spare: f64,
         focus_ring: bool,
     ) -> (f64, f64) {
         let Some(target) = target.filter(|_| focus_ring) else {
             return margin;
         };
         let default_ring = self.commit.defaults.focus_ring.and_then(|_| self.default_ring_owner());
-        let mut reach = 0.0_f64;
-        for j in std::iter::successors(Some(target), |&p| self.tree.node(p).parent())
+        let tt = self.node_target(target);
+        let td = scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, target);
+        let (raw_lo, raw_hi) = if horizontal {
+            (f64::from(tt[0]) + td[0], f64::from(tt[2].max(tt[0])) + td[0])
+        } else {
+            (f64::from(tt[1]) + td[1], f64::from(tt[3].max(tt[1])) + td[1])
+        };
+        let (t_lo, t_hi) = self.clip_span_to_inner_viewports(target, viewport, horizontal, raw_lo, raw_hi);
+        let rtl = horizontal && matches!(self.tree.node(viewport).flow(), crate::el::Flow::Rtl);
+        let spare = spare.max(0.0);
+        let (mut start, mut end) = margin;
+        for j in std::iter::successors(Some(target), |&p| self.scroll_parent(p))
             .take_while(|&p| p != viewport)
         {
             if let Some(ol) = self.node_focus_ring(j, default_ring)
@@ -33,10 +148,37 @@ impl RuntimeCore {
                 && ol.offset.is_finite()
                 && ol.color.a > 0.0
             {
-                reach = reach.max(f64::from((ol.width + ol.offset).max(0.0)));
+                let reach = f64::from(ol.width + ol.offset);
+                let (j_lo, j_hi) = if j == target {
+                    (raw_lo - reach, raw_hi + reach)
+                } else {
+                    let jt = self.node_target(j);
+                    let jd = scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, j);
+                    if horizontal {
+                        (f64::from(jt[0]) + jd[0] - reach, f64::from(jt[2].max(jt[0])) + jd[0] + reach)
+                    } else {
+                        (f64::from(jt[1]) + jd[1] - reach, f64::from(jt[3].max(jt[1])) + jd[1] + reach)
+                    }
+                };
+                let (r_lo, r_hi) = self.clip_span_to_inner_viewports(j, viewport, horizontal, j_lo, j_hi);
+                let (ext_lo, ext_hi) = ((t_lo - r_lo).max(0.0), (r_hi - t_hi).max(0.0));
+                let (es, ee) = if rtl { (ext_hi, ext_lo) } else { (ext_lo, ext_hi) };
+                if j == target {
+                    start = start.max(es);
+                    end = end.max(ee);
+                } else {
+                    let (ns, ne) = (start.max(es), end.max(ee));
+                    if ns + ne <= spare {
+                        (start, end) = (ns, ne);
+                    } else if ns + end <= spare && start + ne > spare {
+                        start = ns;
+                    } else if start + ne <= spare && ns + end > spare {
+                        end = ne;
+                    }
+                }
             }
         }
-        (margin.0.max(reach), margin.1.max(reach))
+        (start, end)
     }
 
     /// Scrolls every enclosing vertical and horizontal scroll viewport outside the innermost one
@@ -55,7 +197,7 @@ impl RuntimeCore {
             return;
         };
 
-        let outer_y: Vec<NodeId> = std::iter::successors(self.viewport_of(target_idx), |&s| self.viewport_of(s))
+        let outer_y: Vec<NodeId> = std::iter::successors(self.scroll_viewport_y(target_idx), |&s| self.scroll_viewport_y(s))
             .take_while(|&s| in_scope(&self.tree.node(s).path, scope))
             .skip(1)
             .map(|s| self.tree.node(s).id)
@@ -68,14 +210,11 @@ impl RuntimeCore {
         let Some((target_idx, _, _)) = self.resolve_ancestor_target(scope, key, highlight, exact_virtual) else {
             return;
         };
-        let outer_x: Vec<NodeId> = std::iter::successors(self.tree.node(target_idx).parent(), |&p| {
-            self.tree.node(p).parent()
-        })
-        .take_while(|&p| in_scope(&self.tree.node(p).path, scope))
-        .filter(|&p| self.tree.node(p).scroll.is_some() && self.tree.node(p).scroll_axes.x())
-        .skip(1)
-        .map(|v| self.tree.node(v).id)
-        .collect();
+        let outer_x: Vec<NodeId> = std::iter::successors(self.scroll_viewport_x(target_idx), |&v| self.scroll_viewport_x(v))
+            .take_while(|&v| in_scope(&self.tree.node(v).path, scope))
+            .skip(1)
+            .map(|v| self.tree.node(v).id)
+            .collect();
         for id in outer_x {
             self.reveal_outer_x(app, r, id, instant, exact_virtual);
         }
@@ -114,25 +253,18 @@ impl RuntimeCore {
             return;
         }
         let [_, target_dy] = scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, i);
-        let mut lo = f64::from(y0) + target_dy;
-        let mut hi = f64::from(y1.max(y0)) + target_dy;
         // Clip the target's span to each inner vertical viewport so an oversized child does not
         // pull an outer viewport to reveal already-clipped overflow.
-        let mut inner = self.viewport_of(i);
-        while let Some(iv) = inner.filter(|&iv| iv != s) {
-            let [_, iv_dy] = scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, iv);
-            let iv_top = f64::from(self.node_target(iv)[1]) + iv_dy;
-            let iv_bot = iv_top + f64::from(self.node_h(self.tree.node(iv)));
-            let (clo, chi) = (lo.max(iv_top), hi.min(iv_bot));
-            if clo < chi {
-                (lo, hi) = (clo, chi);
-            }
-            inner = self.viewport_of(iv);
-        }
+        let (lo, hi) = self.clip_span_to_inner_viewports(
+            i,
+            s,
+            false,
+            f64::from(y0) + target_dy,
+            f64::from(y1.max(y0)) + target_dy,
+        );
 
         let path = self.tree.node(s).path.to_string();
         let viewport = f64::from(self.node_h(self.tree.node(s)));
-        let margin = self.apply_focus_ring_margin(scroll_edge::reveal_margins_y(self.tree.node(s)), Some(i), s, r.focus_ring);
         let stick = self.tree.node(s).scroll.is_some_and(|sp| sp.stick_bottom);
         let detach = stick && released.contains(&id);
         let max = super::super::snap::clamp_max(self.scroll_overflow(s));
@@ -147,6 +279,15 @@ impl RuntimeCore {
         };
         let vis_cover = (cover - top_inset).max(0.0);
         let top_shift = top_inset + vis_cover;
+        let height = (hi - lo).max(0.0) + vis_cover;
+        let margin = self.apply_focus_ring_margin(
+            scroll_edge::reveal_margins_y(self.tree.node(s)),
+            Some(i),
+            s,
+            false,
+            vis_viewport - height,
+            r.focus_ring,
+        );
 
         let cur = {
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
@@ -154,7 +295,6 @@ impl RuntimeCore {
             st.offset
         };
         let top = (lo - vp_start) + cur - top_shift;
-        let height = (hi - lo).max(0.0) + vis_cover;
         let raw_offset = scroll_edge::reveal_sides(cur, top, height, vis_viewport, margin).clamp(0.0, max);
         let offset = if (raw_offset - cur).abs() > 1e-6 {
             let (ms, me) = scroll_edge::clamp_reveal_margins(margin, height, vis_viewport);
@@ -217,27 +357,27 @@ impl RuntimeCore {
             return;
         }
         let [target_dx, _] = scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, i);
-        let mut lo = f64::from(x0) + target_dx;
-        let mut hi = f64::from(x1.max(x0)) + target_dx;
-        let mut up = self.tree.node(i).parent();
-        while let Some(p) = up.filter(|&p| p != v) {
-            let pn = self.tree.node(p);
-            if pn.scroll.is_some() && pn.scroll_axes.x() {
-                let [p_dx, _] = scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, p);
-                let p_left = f64::from(self.node_target(p)[0]) + p_dx;
-                let p_right = p_left + f64::from(self.node_w(pn));
-                let (clo, chi) = (lo.max(p_left), hi.min(p_right));
-                if clo < chi {
-                    (lo, hi) = (clo, chi);
-                }
-            }
-            up = pn.parent();
-        }
+        let (lo, hi) = self.clip_span_to_inner_viewports(
+            i,
+            v,
+            true,
+            f64::from(x0) + target_dx,
+            f64::from(x1.max(x0)) + target_dx,
+        );
+        let width = (hi - lo).max(0.0);
 
         let (flow, margin, viewport) = {
             let view = self.tree.node(v);
-            let m = self.apply_focus_ring_margin(scroll_edge::reveal_margins_x(view), Some(i), v, r.focus_ring);
-            (view.flow(), m, f64::from(self.node_w(view)))
+            let vp = f64::from(self.node_w(view));
+            let m = self.apply_focus_ring_margin(
+                scroll_edge::reveal_margins_x(view),
+                Some(i),
+                v,
+                true,
+                vp - width,
+                r.focus_ring,
+            );
+            (view.flow(), m, vp)
         };
         let vt = self.node_target(v);
         let [v_dx, _] = scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, v);
@@ -253,7 +393,6 @@ impl RuntimeCore {
             crate::el::Flow::Ltr => unscrolled_lo - vp_x0,
             crate::el::Flow::Rtl => vp_x1 - unscrolled_hi,
         };
-        let width = (hi - lo).max(0.0);
         let raw_offset = scroll_edge::reveal_sides(cur, left, width, viewport, margin).clamp(0.0, max);
         let offset = if (raw_offset - cur).abs() > 1e-6 {
             let (ms, me) = scroll_edge::clamp_reveal_margins(margin, width, viewport);

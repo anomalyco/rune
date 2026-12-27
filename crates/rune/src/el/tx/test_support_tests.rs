@@ -159,6 +159,18 @@ fn focus_kind_precedence_and_blur() {
         Some(FocusRequest::from_parts(Some("row-2"), "grip", true, FocusKind::Focus)),
     );
 
+    tx.focus_and_reveal("first-error", true);
+    assert_eq!(
+        tx.requested().focus(),
+        Some(FocusRequest::from_parts(None, "first-error", true, FocusKind::FocusAndReveal)),
+    );
+
+    tx.focus_in_and_reveal("row-2", "grip", false);
+    assert_eq!(
+        tx.requested().focus(),
+        Some(FocusRequest::from_parts(Some("row-2"), "grip", false, FocusKind::FocusAndReveal)),
+    );
+
     tx.focus_when_shown_in("row-3", "grip", false);
     assert_eq!(
         tx.requested().focus(),

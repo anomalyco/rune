@@ -1,0 +1,1 @@
+- Focus and scroll: focus reveal now measures ancestor focus rings (such as `El::focus_within_ring`) from the box of the element drawing the ring instead of the focused child, keeping padded wrapper rings unclipped when they fit and prioritizing the focused control when they do not.

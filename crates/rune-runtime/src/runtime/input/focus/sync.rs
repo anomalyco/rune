@@ -287,8 +287,8 @@ impl RuntimeCore {
                 .map(|p| (p.to_owned(), true))
                 .or_else(|| asked.as_ref().map(|(p, _, ring, ask)| {
                     let sel = match ask {
-                        crate::el::FocusAsk::Focus | crate::el::FocusAsk::FocusPath | crate::el::FocusAsk::WhenShown
-                        | crate::el::FocusAsk::NextIn | crate::el::FocusAsk::PreviousIn => true,
+                        crate::el::FocusAsk::Focus | crate::el::FocusAsk::FocusReveal | crate::el::FocusAsk::FocusPath
+                        | crate::el::FocusAsk::WhenShown | crate::el::FocusAsk::NextIn | crate::el::FocusAsk::PreviousIn => true,
                         crate::el::FocusAsk::Return => *ring || kbd_active,
                     };
                     (p.clone(), sel)
@@ -369,6 +369,9 @@ impl RuntimeCore {
             self.tree.built = was_built;
             if cb.is_some() || space_cb.is_some() || link_cb.is_some() {
                 changed |= self.finish_focus_callbacks(app, [cb, space_cb, link_cb]);
+            }
+            if moved && let Some((path, _, _, crate::el::FocusAsk::FocusReveal)) = explicit {
+                self.frame.pending.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::for_focus(None, path.clone()));
             }
         }
         if changed { self.kbd.focus_cb_dirty = true; }

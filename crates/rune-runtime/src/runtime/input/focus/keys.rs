@@ -274,7 +274,7 @@ impl RuntimeCore {
     }
 
     /// Whether `cb_tx` asks to scroll (or halt) any ancestor scroll viewport of `target`.
-    fn scroll_overrides_target(&self, cb_tx: &Tx, target: usize) -> bool {
+    pub(crate) fn scroll_overrides_target(&self, cb_tx: &Tx, target: usize) -> bool {
         let Some(cold) = cb_tx.cold() else { return false };
         if !cold.scrolls() { return false; }
         let hits_ancestor_viewport = |selector: &str| {

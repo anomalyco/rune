@@ -490,7 +490,7 @@ impl RuntimeCore {
             .map(|(i, [_, y0, _, y1], is_whole_node)| (i, y0, (y1 - y0).max(0.0), is_whole_node));
         let mut estimated = false;
         let geometry = target_node.and_then(|(i, target_top, target_h, is_whole_node)| {
-            let s = self.viewport_of(i).filter(|&s| in_scope(&self.tree.node(s).path, scope))?;
+            let s = self.scroll_viewport_y(i).filter(|&s| in_scope(&self.tree.node(s).path, scope))?;
             let parent = self.tree.node(s);
             let parent_top = self.node_target(s)[1];
             let (laid_top, laid_h) = (target_top - parent_top, target_h);
@@ -538,7 +538,6 @@ impl RuntimeCore {
         let &id = self.tree.path_ids.get(path.as_str())?;
         let s_idx = self.tree.slot_of_id(id)?;
         if self.tree.node(s_idx).hidden() { return None; }
-        let margin = self.node(&path).map_or((0.0, 0.0), |n| self.apply_focus_ring_margin(scroll_edge::reveal_margins_y(n), target_node.map(|(i, ..)| i), s_idx, r.focus_ring));
         // Intersect the scroll viewport's vertical span with `visual_viewport_y` / `keyboard_inset`
         // so soft keyboards and shifted visual viewports do not obscure revealed targets.
         let [_, sy] = crate::runtime::motion::tracks::scrolling::scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, s_idx);
@@ -546,6 +545,7 @@ impl RuntimeCore {
         let (top_inset, vis_viewport) = self.visible_viewport_band(vp_start, viewport);
         let vis_cover = (cover - top_inset).max(0.0);
         let top_shift = top_inset + vis_cover;
+        let margin = self.node(&path).map_or((0.0, 0.0), |n| self.apply_focus_ring_margin(scroll_edge::reveal_margins_y(n), target_node.map(|(i, ..)| i), s_idx, false, vis_viewport - (height + vis_cover), r.focus_ring));
         let stick = self.tree.node(s_idx).scroll.is_some_and(|s| s.stick_bottom);
         let max = super::snap::clamp_max(self.scroll_overflow(s_idx));
         Some(RevealGeometry {

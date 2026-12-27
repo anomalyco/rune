@@ -649,10 +649,7 @@ where G: Fn(&str) -> bool, A: Fn(&str) -> bool, M: Fn(&Reveal) -> bool {
 impl RuntimeCore {
     /// Resolve stops, reveals and destinations against the tree from the update that requested them.
     #[doc(hidden)] pub fn finish_scroll_requests(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, follow: bool) {
-        let pending_reveals = self.frame.pending.take_cold(|c| &mut c.scroll_to);
-        if !pending_reveals.is_empty() {
-            tx.cold_mut().scroll_to.extend(pending_reveals);
-        }
+        self.take_pending_reveals(tx);
         let snaps = tx.commit.snaps();
         if !tx.cold().is_some_and(|cold| cold.scrolls()) {
             self.finish_caret_scroll(app, follow, None);
