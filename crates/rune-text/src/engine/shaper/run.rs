@@ -148,7 +148,7 @@ impl Shaper {
     ) -> bool {
         let blob = ctx.selected.as_ref(self.face_buckets.first_face()).face.blob();
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-        if crate::fonts::WEB_PLATFORM_TEXT || crate::fonts::platform_face::is_blob(blob.id()) {
+        if cfg!(feature = "web-platform-text") || crate::fonts::platform_face::is_blob(blob.id()) {
             let (_, metrics, _) = resolve_metrics_in(
                 &mut self.metrics_cache, &mut self.ascii_hot, blob, ctx.face_index,
                 ctx.style.font_size, &[], grew,

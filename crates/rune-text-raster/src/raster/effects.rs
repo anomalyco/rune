@@ -104,6 +104,7 @@ fn with_effect_scratch<R>(f: impl FnOnce(&mut EffectScratch) -> R) -> R {
 
 /// Releases this thread's glyph-effect stroker and rasterizer scratch buffers on idle rest.
 pub fn shrink_idle_scratch() {
+    if crate::fonts::WEB_PLATFORM_TEXT { return; }
     EFFECT_STROKER
         .try_with(|cell| {
             if let Ok(mut s) = cell.try_borrow_mut() {

@@ -206,6 +206,7 @@ pub(crate) fn cache_len_for_test() -> usize {
 /// Cached per text and style for the thread's active measurement scope; the first call for each
 /// costs one shaping pass and a raster of each glyph at 8× size.
 pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
+    if crate::fonts::WEB_PLATFORM_TEXT { return None; }
     let style_key = StyleKey::from(style);
     let key = Cache::key(text, style_key);
     with_text(|t| {
