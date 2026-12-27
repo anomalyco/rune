@@ -10,7 +10,8 @@ macro_rules! facade_parity_suite {
             use $exports as api;
             use crate::types::{
                 BufferDescriptor, BufferUsages, CommandEncoderDescriptor, DeviceDescriptor,
-                ErrorFilter, MapMode, PollType, RequestAdapterOptions,
+                ErrorFilter, Extent3d, MapMode, PollType, RequestAdapterOptions, TextureDimension,
+                TextureFormat, TextureUsages, TextureViewDescriptor,
             };
 
             #[test]
@@ -140,6 +141,61 @@ macro_rules! facade_parity_suite {
                 assert!(
                     rune_core::task::block_on(scope.pop()).is_none(),
                     "record-while-mapped -> unmap -> submit must not emit a validation error"
+                );
+            }
+
+            #[test]
+            fn facade_contract_copy_only_texture_view_reports_no_validation_error() {
+                let instance: api::Instance = $make_instance;
+                let Ok(adapter) = rune_core::task::block_on(
+                    instance.request_adapter(&RequestAdapterOptions::default()),
+                ) else {
+                    return;
+                };
+                let Ok((device, _queue)) =
+                    rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+                else {
+                    return;
+                };
+
+                let scope = device.push_error_scope(ErrorFilter::Validation);
+                let copy_only = device.create_texture(&api::TextureDescriptor {
+                    label: Some("parity_copy_only"),
+                    size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let _default_view = copy_only.create_view(&TextureViewDescriptor::default());
+                let _narrow_view = copy_only.create_view(&TextureViewDescriptor {
+                    usage: Some(TextureUsages::COPY_SRC),
+                    ..Default::default()
+                });
+
+                let sampled_copy = device.create_texture(&api::TextureDescriptor {
+                    label: Some("parity_sampled_copy"),
+                    size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let _copy_override = sampled_copy.create_view(&TextureViewDescriptor {
+                    usage: Some(TextureUsages::COPY_SRC),
+                    ..Default::default()
+                });
+                let _sampled_override = sampled_copy.create_view(&TextureViewDescriptor {
+                    usage: Some(TextureUsages::TEXTURE_BINDING),
+                    ..Default::default()
+                });
+                assert!(
+                    rune_core::task::block_on(scope.pop()).is_none(),
+                    "copy-only texture views must not emit a validation error"
                 );
             }
         }

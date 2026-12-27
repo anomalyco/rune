@@ -533,7 +533,9 @@ fn check_attachment_view(
     view: &VulkanTextureView,
 ) -> Result<(), VulkanError> {
     check_same_device(shared, &view.inner.shared)?;
-    if !view.usage().contains(TextureUsages::RENDER_ATTACHMENT) {
+    if !view.usage().contains(TextureUsages::RENDER_ATTACHMENT)
+        || view.raw() == vk::ImageView::null()
+    {
         return Err(VulkanError::InvalidArgument(
             "render pass attachment view lacks RENDER_ATTACHMENT usage",
         ));
