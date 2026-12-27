@@ -502,6 +502,34 @@ impl LayoutStyle {
             && matches!(self.flex_direction(), FlexDirection::Column)
             && ((self.box_flags >> 2) & 0b11) == 0
     }
+
+    /// Whether a leaf's `ComputeSize` probes are fully determined by style so a `leaf_hash` change
+    /// only needs to clear `PerformLayout` (`clear_final`) and keep ancestor `ComputeSize` caches.
+    #[inline]
+    pub(crate) fn is_leaf_sized_by_style(&self) -> bool {
+        use crate::length::ExpandedDimension;
+        use crate::types::AlignItemsKeyword;
+        let sz = self.size();
+        let def_w = matches!(sz.width.expand(), ExpandedDimension::Length(v) if v.is_finite() && v > 0.0);
+        let def_h = matches!(sz.height.expand(), ExpandedDimension::Length(v) if v.is_finite() && v > 0.0);
+        if !def_w || !def_h || self.is_table() || self.is_replaced() || self.aspect_ratio().is_some() {
+            return false;
+        }
+        let basis_ok = match self.flex_basis().expand() {
+            ExpandedDimension::Auto => true,
+            ExpandedDimension::Length(v) => v.is_finite(),
+            _ => false,
+        };
+        if !basis_ok
+            || self.align_self().is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
+            || self.justify_self().is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
+        {
+            return false;
+        }
+        let (min, ov) = (self.min_size(), self.overflow());
+        (!min.width.is_auto() || ov.x.is_scroll_container())
+            && (!min.height.is_auto() || ov.y.is_scroll_container())
+    }
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_inline_only(&self) -> bool { self.extra.is_none() }
 
