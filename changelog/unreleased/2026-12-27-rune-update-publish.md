@@ -1,0 +1,1 @@
+- Add `rune-update-sign publish` and `rune_update::packaging::publish_release` to publish `schema: 1` releases via a host-agnostic upload hook (credentials from env only), enforcing version/sequence monotonicity, artifact immutability, post-upload size/SHA-256 verification, idempotent resume, and manifest-last switching (#11892).
