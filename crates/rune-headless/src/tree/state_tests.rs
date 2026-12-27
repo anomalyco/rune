@@ -949,3 +949,23 @@ fn with_capacity_insert_under_index_and_row_is_branch_parity() {
     assert!(!TreeRow::new("x", 0).is_branch());
     assert!(TreeRow::new("x", 0).expanded(Some(false)).is_branch());
 }
+
+#[test]
+fn selection_generation_clears_in_o1_and_handles_rollover() {
+    let mut st = TreeState::new();
+    assert!(st.insert(None, "a".into(), false));
+    assert!(st.insert(None, "b".into(), false));
+    assert!(st.insert(None, "c".into(), false));
+    st.select("a");
+    assert!(st.is_selected("a"));
+    // Leave a stale stamp of 1 on "a", jump to u32::MAX, select "b", then clear to force rollover.
+    st.sel_gen = u32::MAX;
+    st.nodes[0].selected_gen = 1;
+    st.nodes[1].selected_gen = u32::MAX;
+    assert!(st.is_selected("b") && !st.is_selected("a"));
+    st.clear_selection();
+    assert_eq!(st.sel_gen, 1);
+    assert!(!st.is_selected("a") && !st.is_selected("b") && !st.is_selected("c"));
+    st.select("c");
+    assert!(st.is_selected("c") && !st.is_selected("a") && !st.is_selected("b"));
+}
