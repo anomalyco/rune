@@ -1,0 +1,1 @@
+- macOS: detached Rune's `RuneMetalObserverLayer` sublayer on `MetalSurface` drop (releasing its retained `CAImageQueue` and last presented drawable when a surface is dropped, such as under `App::release_gpu_when_minimized`) and kept shrunk hidden/minimised surfaces at `1×1` when a resize lands while hidden, applying the new size on restore (#11441).
