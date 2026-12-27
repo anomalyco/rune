@@ -603,9 +603,9 @@ impl ArmedSpace {
     #[doc(hidden)] pub key_platform: crate::KeyPlatform,
     /// Whether `Shift+Insert` triggers built-in paste off macOS (`Runtime::set_shift_insert_pastes`).
     #[doc(hidden)] pub shift_insert_pastes: bool,
-    /// This commit's focus is a `Tx::return_focus` hand-back, which a modal opening in it
-    /// doesn't take as where focus was.
-    focus_returned: bool,
+    /// This commit's focus is a `Tx::return_focus` hand-back (ignored as a new modal's restore
+    /// target), or an explicit `Tx::blur` (which keeps a closing modal from restoring its opener).
+    focus_returned: bool, pub(crate) focus_blurred: bool,
     /// Whether `App::preserve_host_focus` / `WebIsland::preserve_host_focus` is active for this
     /// surface (resolved false in `web_document` mode and on native targets by default).
     #[doc(hidden)] pub preserve_host_focus: bool,
@@ -662,7 +662,7 @@ impl KeyboardState {
             focus_owed: None,
             pending_virtual_focus: None,
             pending_focus_step: None,
-            focus_returned: false,
+            focus_returned: false, focus_blurred: false,
             preserve_host_focus: false,
             last_tab_exit: None,
             last_key_consumed: false,
