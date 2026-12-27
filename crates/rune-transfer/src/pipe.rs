@@ -128,6 +128,84 @@ pub fn read_bounded<D: Driver>(
     }
 }
 
+/// Like [`read_bounded`], except `idle_timeout` resets whenever at least one byte arrives (so a
+/// slow-but-active peer is not cut off prematurely) and an optional `ext_cancel` flag stops the
+/// read early (polling in at most 50 ms slices when attached).
+pub fn read_bounded_idle<D: Driver>(
+    driver: &mut D,
+    max_bytes: usize,
+    idle_timeout: Duration,
+    ext_cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<ReadOutcome> {
+    let is_cancelled = |d: &D| {
+        d.cancelled() || ext_cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+    };
+    if idle_timeout.is_zero() {
+        return if is_cancelled(driver) { None } else { Some(ReadOutcome::TimedOut) };
+    }
+    let mut deadline = driver.now().checked_add(idle_timeout);
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if is_cancelled(driver) {
+            return None;
+        }
+        let mut poll_ms = match deadline {
+            Some(dl) => {
+                let remaining = dl.saturating_duration_since(driver.now());
+                if remaining.is_zero() {
+                    return Some(ReadOutcome::TimedOut);
+                }
+                timeout_ms(remaining)
+            }
+            None => i32::MAX,
+        };
+        if ext_cancel.is_some() {
+            poll_ms = poll_ms.min(50);
+        }
+        match driver.poll(poll_ms) {
+            Poll::Cancelled => return None,
+            Poll::Interrupted => continue,
+            Poll::TimedOut => {
+                if is_cancelled(driver) {
+                    return None;
+                }
+                if deadline.is_some_and(|dl| driver.now() >= dl) {
+                    return Some(ReadOutcome::TimedOut);
+                }
+                continue;
+            }
+            Poll::Error => return Some(ReadOutcome::Error),
+            Poll::Readable => loop {
+                if is_cancelled(driver) {
+                    return None;
+                }
+                if deadline.is_some_and(|dl| driver.now() >= dl) {
+                    return Some(ReadOutcome::TimedOut);
+                }
+                let budget = max_bytes - out.len();
+                let cap = budget.saturating_add(1).min(chunk.len());
+                match driver.read(&mut chunk[..cap]) {
+                    Read::Bytes(0) | Read::Eof => return Some(ReadOutcome::Bytes(out)),
+                    Read::Bytes(n) => {
+                        if n > cap {
+                            return Some(ReadOutcome::Error);
+                        }
+                        if n > budget {
+                            return Some(ReadOutcome::TooLarge);
+                        }
+                        out.extend_from_slice(&chunk[..n]);
+                        deadline = driver.now().checked_add(idle_timeout);
+                    }
+                    Read::WouldBlock => break,
+                    Read::Interrupted => continue,
+                    Read::Error => return Some(ReadOutcome::Error),
+                }
+            },
+        }
+    }
+}
+
 #[cfg(unix)]
 pub mod unix {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -384,6 +462,19 @@ pub mod unix {
     ) -> Option<ReadOutcome> {
         let mut driver = FdPipeDriver { fd: fd.as_raw_fd(), cancel };
         read_bounded(&mut driver, max_bytes, timeout)
+    }
+
+    /// Like [`read_fd_bounded`], resetting `idle_timeout` on every non-empty read and checking an
+    /// optional external cancellation flag.
+    pub fn read_fd_bounded_idle(
+        fd: OwnedFd,
+        cancel: &CancelToken,
+        max_bytes: usize,
+        idle_timeout: Duration,
+        ext_cancel: Option<&AtomicBool>,
+    ) -> Option<ReadOutcome> {
+        let mut driver = FdPipeDriver { fd: fd.as_raw_fd(), cancel };
+        super::read_bounded_idle(&mut driver, max_bytes, idle_timeout, ext_cancel)
     }
 
     /// Creates a close-on-exec pipe whose read end is non-blocking and whose write end stays

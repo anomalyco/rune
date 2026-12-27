@@ -66,6 +66,64 @@ fn tx_copy_formats_available_formats_typed_read_and_on_lost_end_to_end() {
     assert_eq!(lost_count.load(Ordering::SeqCst), 1, "on_lost must fire at most once");
 }
 
+
+#[test]
+fn tx_read_clipboard_format_with_reports_too_large_unavailable_and_cancelled() {
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct State {
+        probe: Option<Result<Vec<u8>, ClipboardReadError>>,
+        full: Option<Result<Vec<u8>, ClipboardReadError>>,
+        missing: Option<Result<Vec<u8>, ClipboardReadError>>,
+        cancelled: Option<Result<Vec<u8>, ClipboardReadError>>,
+    }
+    fn view(_: &State, _: &mut crate::Cx<State>) -> El { el() }
+
+    let board = memory();
+    let mut rt = Runtime::new(State::default(), view, (200.0, 200.0), Env::default());
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+
+    let payload = vec![0xABu8; 128];
+    let payload_copy = payload.clone();
+    rt.update(move |_, tx| {
+        tx.copy_formats(ClipboardOffer::new().mime("application/x-probe", payload_copy));
+    });
+    rt.frame(0.0);
+
+    let cancel = ClipboardReadCancel::new();
+    cancel.cancel();
+    rt.update(move |_, tx| {
+        tx.read_clipboard_format_with(
+            "application/x-probe",
+            ClipboardReadOptions::new().max_bytes(64).idle_timeout(Duration::from_secs(2)),
+            |s: &mut State, res, _| s.probe = Some(res),
+        );
+        tx.read_clipboard_format_with(
+            "application/x-probe",
+            ClipboardReadOptions::new().max_bytes(256),
+            |s: &mut State, res, _| s.full = Some(res),
+        );
+        tx.read_clipboard_format_with(
+            "application/x-missing",
+            ClipboardReadOptions::new().max_bytes(64),
+            |s: &mut State, res, _| s.missing = Some(res),
+        );
+        tx.read_clipboard_format_with(
+            "application/x-probe",
+            ClipboardReadOptions::new().cancel_token(cancel),
+            |s: &mut State, res, _| s.cancelled = Some(res),
+        );
+    });
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.probe, Some(Err(ClipboardReadError::TooLarge)));
+    assert_eq!(rt.state.full, Some(Ok(payload)));
+    assert_eq!(rt.state.missing, Some(Err(ClipboardReadError::Unavailable)));
+    assert_eq!(rt.state.cancelled, Some(Err(ClipboardReadError::Cancelled)));
+}
+
 #[test]
 fn on_lost_fires_on_superseded_or_failed_copy() {
     let board = memory();

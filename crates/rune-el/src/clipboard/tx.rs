@@ -6,7 +6,7 @@ use crate::Tx;
 #[doc(hidden)] pub type ReadFn = Box<dyn FnOnce(crate::states::States<'_>, &crate::ClipboardContent, &mut Tx)>;
 pub type PrimaryReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<String>, &mut Tx)>;
 #[doc(hidden)] pub type FormatsFn = Box<dyn FnOnce(crate::states::States<'_>, Vec<String>, &mut Tx)>;
-pub type FormatReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<Vec<u8>>, &mut Tx)>;
+pub type FormatReadFn = Box<dyn FnOnce(crate::states::States<'_>, Result<Vec<u8>, crate::ClipboardReadError>, &mut Tx)>;
 #[doc(hidden)] pub type CopyImageFn = Box<dyn FnOnce(crate::states::States<'_>, Result<(), crate::CopyImageError>, &mut Tx)>;
 /// A `Tx::offer_primary_selection` text, read when something asks for the primary selection.
 #[derive(Clone)]
@@ -65,9 +65,9 @@ impl std::fmt::Debug for ClipboardFormatRead {
 #[doc(hidden)] pub enum PendingClipboardRead {
     Content(ClipboardRead),
     Formats(ClipboardFormatsRead),
-    Format { mime: String, cb: ClipboardFormatRead },
+    Format { mime: String, options: Option<crate::ClipboardReadOptions>, cb: ClipboardFormatRead },
     PrimarySelection(PrimarySelectionRead),
-    PrimarySelectionFormat { mime: String, cb: ClipboardFormatRead },
+    PrimarySelectionFormat { mime: String, options: Option<crate::ClipboardReadOptions>, cb: ClipboardFormatRead },
     Find(PrimarySelectionRead),
 }
 
@@ -458,9 +458,10 @@ impl Tx {
     }
 
     #[inline(never)]
-    fn push_read_format(&mut self, mime: String, f: FormatReadFn) {
+    fn push_read_format(&mut self, mime: String, options: Option<crate::ClipboardReadOptions>, f: FormatReadFn) {
         self.push_clipboard_read(PendingClipboardRead::Format {
             mime,
+            options,
             cb: ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
         });
     }
@@ -473,9 +474,10 @@ impl Tx {
     }
 
     #[inline(never)]
-    fn push_read_primary_format(&mut self, mime: String, f: FormatReadFn) {
+    fn push_read_primary_format(&mut self, mime: String, options: Option<crate::ClipboardReadOptions>, f: FormatReadFn) {
         self.push_clipboard_read(PendingClipboardRead::PrimarySelectionFormat {
             mime,
+            options,
             cb: ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
         });
     }
@@ -548,8 +550,8 @@ impl Tx {
         mime: impl Into<String>,
         f: impl FnOnce(&mut S, Option<Vec<u8>>, &mut Tx) + 'static,
     ) {
-        self.push_read_format(mime.into(), Box::new(move |s, data, tx| {
-            if let Some(s) = s.cast::<S>() { f(s, data, tx); }
+        self.push_read_format(mime.into(), None, Box::new(move |s, res, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, res.ok(), tx); }
         }));
     }
 
@@ -562,7 +564,32 @@ impl Tx {
         mime: impl Into<String>,
         f: impl FnOnce(StateAccess<'_>, Option<Vec<u8>>, &mut Tx) + 'static,
     ) {
-        self.push_read_format(mime.into(), Box::new(move |s, data, tx| f(StateAccess::new(s), data, tx)));
+        self.push_read_format(mime.into(), None, Box::new(move |s, res, tx| f(StateAccess::new(s), res.ok(), tx)));
+    }
+
+    /// Reads raw bytes for a specific `mime` type from the OS clipboard off the event thread with
+    /// caller-selected byte limits, idle timeout, and optional cancellation
+    /// ([`ClipboardReadOptions`](crate::ClipboardReadOptions)), delivering a typed
+    /// `Result<Vec<u8>, ClipboardReadError>` to `f` on a later frame.
+    pub fn read_clipboard_format_with<S: 'static>(
+        &mut self,
+        mime: impl Into<String>,
+        options: crate::ClipboardReadOptions,
+        f: impl FnOnce(&mut S, Result<Vec<u8>, crate::ClipboardReadError>, &mut Tx) + 'static,
+    ) {
+        self.push_read_format(mime.into(), Some(options), Box::new(move |s, res, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, res, tx); }
+        }));
+    }
+
+    /// [`Self::read_clipboard_format_with`] delivering the active state via [`StateAccess`].
+    pub fn read_clipboard_format_with_erased(
+        &mut self,
+        mime: impl Into<String>,
+        options: crate::ClipboardReadOptions,
+        f: impl FnOnce(StateAccess<'_>, Result<Vec<u8>, crate::ClipboardReadError>, &mut Tx) + 'static,
+    ) {
+        self.push_read_format(mime.into(), Some(options), Box::new(move |s, res, tx| f(StateAccess::new(s), res, tx)));
     }
 
     /// Reads the Linux primary selection (Wayland's `PRIMARY` / X11's `PRIMARY`) off the event
@@ -618,8 +645,8 @@ impl Tx {
         mime: impl Into<String>,
         f: impl FnOnce(&mut S, Option<Vec<u8>>, &mut Tx) + 'static,
     ) {
-        self.push_read_primary_format(mime.into(), Box::new(move |s, data, tx| {
-            if let Some(s) = s.cast::<S>() { f(s, data, tx); }
+        self.push_read_primary_format(mime.into(), None, Box::new(move |s, res, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, res.ok(), tx); }
         }));
     }
 
@@ -632,7 +659,33 @@ impl Tx {
         mime: impl Into<String>,
         f: impl FnOnce(StateAccess<'_>, Option<Vec<u8>>, &mut Tx) + 'static,
     ) {
-        self.push_read_primary_format(mime.into(), Box::new(move |s, data, tx| f(StateAccess::new(s), data, tx)));
+        self.push_read_primary_format(mime.into(), None, Box::new(move |s, res, tx| f(StateAccess::new(s), res.ok(), tx)));
+    }
+
+    /// Reads raw bytes for a specific `mime` type from the Linux primary selection off the event
+    /// thread with caller-selected byte limits, idle timeout, and optional cancellation
+    /// ([`ClipboardReadOptions`](crate::ClipboardReadOptions)), delivering a typed
+    /// `Result<Vec<u8>, ClipboardReadError>` to `f` on a later frame.
+    pub fn read_primary_selection_format_with<S: 'static>(
+        &mut self,
+        mime: impl Into<String>,
+        options: crate::ClipboardReadOptions,
+        f: impl FnOnce(&mut S, Result<Vec<u8>, crate::ClipboardReadError>, &mut Tx) + 'static,
+    ) {
+        self.push_read_primary_format(mime.into(), Some(options), Box::new(move |s, res, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, res, tx); }
+        }));
+    }
+
+    /// [`Self::read_primary_selection_format_with`] delivering the active state via
+    /// [`StateAccess`].
+    pub fn read_primary_selection_format_with_erased(
+        &mut self,
+        mime: impl Into<String>,
+        options: crate::ClipboardReadOptions,
+        f: impl FnOnce(StateAccess<'_>, Result<Vec<u8>, crate::ClipboardReadError>, &mut Tx) + 'static,
+    ) {
+        self.push_read_primary_format(mime.into(), Some(options), Box::new(move |s, res, tx| f(StateAccess::new(s), res, tx)));
     }
 
     /// Writes plain UTF-8 text to the macOS shared Find pasteboard (`NSPasteboardNameFind`, used

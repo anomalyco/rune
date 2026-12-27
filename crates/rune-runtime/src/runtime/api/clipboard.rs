@@ -227,6 +227,19 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().complete_clipboard_format_read(id, data)
     }
 
+    /// Resolves a drained [`ClipboardReadKind::Format`](crate::ClipboardReadKind::Format) or
+    /// [`ClipboardReadKind::PrimarySelectionFormat`](crate::ClipboardReadKind::PrimarySelectionFormat)
+    /// request with a typed [`ClipboardReadError`](crate::ClipboardReadError) result (for
+    /// [`Tx::read_clipboard_format_with`](crate::Tx::read_clipboard_format_with) and
+    /// [`Tx::read_primary_selection_format_with`](crate::Tx::read_primary_selection_format_with)).
+    pub fn complete_clipboard_format_result(
+        &mut self,
+        id: u64,
+        result: Result<Vec<u8>, crate::ClipboardReadError>,
+    ) -> bool {
+        self.core_mut().format_read_result_typed(id, result)
+    }
+
     /// Resolves a drained
     /// [`ClipboardReadKind::PrimarySelection`](crate::ClipboardReadKind::PrimarySelection)
     /// request from [`Self::take_clipboard_read_requests`], queueing its
@@ -339,6 +352,7 @@ pub mod memory {
             Reply::CopyImage { id, result } => rt.copy_image_result(id, result),
             Reply::Formats { id, formats } => rt.formats_result(id, formats),
             Reply::FormatData { id, data } => rt.format_read_result(id, data),
+            Reply::FormatResult { id, result } => rt.format_read_result_typed(id, result),
         }
     }
 
@@ -400,13 +414,11 @@ pub mod memory {
                     );
                 }
                 ClipboardReadKind::Format { mime } => {
-                    let _ = deliver(
-                        rt,
-                        Reply::FormatData {
-                            id: req.id,
-                            data: m.read_format(&mime),
-                        },
-                    );
+                    let reply = match req.options.as_ref() {
+                        Some(opts) => Reply::FormatResult { id: req.id, result: m.read_format_with(&mime, opts) },
+                        None => Reply::FormatData { id: req.id, data: m.read_format(&mime) },
+                    };
+                    let _ = deliver(rt, reply);
                 }
                 ClipboardReadKind::PrimarySelection => {
                     let _ = deliver(
@@ -418,13 +430,11 @@ pub mod memory {
                     );
                 }
                 ClipboardReadKind::PrimarySelectionFormat { mime } => {
-                    let _ = deliver(
-                        rt,
-                        Reply::FormatData {
-                            id: req.id,
-                            data: m.read_primary_format(&mime),
-                        },
-                    );
+                    let reply = match req.options.as_ref() {
+                        Some(opts) => Reply::FormatResult { id: req.id, result: m.read_primary_format_with(&mime, opts) },
+                        None => Reply::FormatData { id: req.id, data: m.read_primary_format(&mime) },
+                    };
+                    let _ = deliver(rt, reply);
                 }
                 ClipboardReadKind::Find => {
                     let _ = deliver(
@@ -475,12 +485,12 @@ impl crate::runtime::RuntimeCore {
                         self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts(id, crate::ClipboardReadKind::Formats));
                     }
                 }
-                crate::el::PendingClipboardRead::Format { mime, cb } => {
+                crate::el::PendingClipboardRead::Format { mime, options, cb } => {
                     if let Some(read) = cb.take() {
                         self.edit.next_clipboard_read += 1;
                         let id = self.edit.next_clipboard_read;
                         self.edit.clipboard_format_reads.push((id, false, read));
-                        self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts(id, crate::ClipboardReadKind::Format { mime }));
+                        self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts_with(id, crate::ClipboardReadKind::Format { mime }, options));
                     }
                 }
                 crate::el::PendingClipboardRead::PrimarySelection(read) => {
@@ -501,7 +511,7 @@ impl crate::runtime::RuntimeCore {
                         }
                     }
                 }
-                crate::el::PendingClipboardRead::PrimarySelectionFormat { mime, cb } => {
+                crate::el::PendingClipboardRead::PrimarySelectionFormat { mime, options, cb } => {
                     if let Some(read) = cb.take() {
                         self.edit.next_clipboard_read += 1;
                         let id = self.edit.next_clipboard_read;
@@ -517,9 +527,13 @@ impl crate::runtime::RuntimeCore {
                                 && crate::clipboard::is_plain_text_mime(&mime))
                                 .then(|| text.as_ref().map(|t| t.as_bytes().to_vec()))
                                 .flatten();
-                            let _ = self.format_read_result(id, bytes);
+                            let res = match options.as_ref() {
+                                Some(opts) => opts.apply_to_bytes(bytes),
+                                None => bytes.ok_or(crate::ClipboardReadError::Unavailable),
+                            };
+                            let _ = self.format_read_result_typed(id, res);
                         } else {
-                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts(id, crate::ClipboardReadKind::PrimarySelectionFormat { mime }));
+                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts_with(id, crate::ClipboardReadKind::PrimarySelectionFormat { mime }, options));
                         }
                     }
                 }

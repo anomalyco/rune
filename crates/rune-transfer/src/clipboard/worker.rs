@@ -456,10 +456,17 @@ fn reply_no_clipboard(request: Request) {
         Request::ReadFormat { id, reply, wake, .. } => {
             if reply.send(Reply::FormatData { id, data: None }).is_ok() { wake(); }
         }
+        Request::ReadFormatWith { id, reply, wake, .. } => {
+            if reply.send(Reply::FormatResult { id, result: Err(super::ClipboardReadError::Unavailable) }).is_ok() { wake(); }
+        }
         Request::ReadFormatDirect { reply, .. } => { reply.send(None).ok(); }
         #[cfg(any(target_os = "linux", test))]
         Request::ReadPrimaryFormat { id, reply, wake, .. } => {
             if reply.send(Reply::FormatData { id, data: None }).is_ok() { wake(); }
+        }
+        #[cfg(any(target_os = "linux", test))]
+        Request::ReadPrimaryFormatWith { id, reply, wake, .. } => {
+            if reply.send(Reply::FormatResult { id, result: Err(super::ClipboardReadError::Unavailable) }).is_ok() { wake(); }
         }
         #[cfg(any(target_os = "linux", test))]
         Request::ReadPrimaryFormatDirect { reply, .. } => { reply.send(None).ok(); }

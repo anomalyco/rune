@@ -25,10 +25,10 @@ use rune_wayland::protocol::wl_data_source::{self, WlDataSource};
 use rune_wayland::protocol::wl_registry::{self, WlRegistry};
 use rune_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
-use super::super::machine::{ReadOutcome, WindowToken};
+use super::super::machine::WindowToken;
 use super::super::watch::{WakePool, destroy_globals, wayland_ids};
 use super::{CONTROLLERS, Controller, QueueState};
-use rune_transfer::clipboard::{ClipboardOffer, MIME_PASSWORD_HINT, match_mime, normalize_offered_types};
+use rune_transfer::clipboard::{ClipboardOffer, ClipboardReadError, ClipboardReadOptions, MIME_PASSWORD_HINT, match_mime, normalize_offered_types};
 use crate::platform::wayland::{drain_queue, foreign_connection_is_dead, forget_foreign_connection};
 use crate::platform::wayland::pipe::unix::{CancelToken, DoneFlag, SignalOnDrop, THREAD_JOIN_BOUND, join_bounded, make_pipe, read_fd_bounded};
 use crate::platform::wayland::pipe_write::{MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIMEOUT};
@@ -487,35 +487,30 @@ impl QueueState {
         }
     }
 
-    fn read_clipboard(&mut self, mime: &str, max_bytes: usize, reply: mpsc::Sender<Option<Vec<u8>>>) {
+    fn read_clipboard_with(&mut self, mime: &str, opts: ClipboardReadOptions, send: impl FnOnce(Result<Vec<u8>, ClipboardReadError>) + Send + 'static) {
+        if opts.is_cancelled() { send(Err(ClipboardReadError::Cancelled)); return; }
         if let Some(owned) = self.own_selection() {
             let (offer, mime) = (owned.offer.clone(), mime.to_owned());
-            let resolve = move || {
-                reply.send(offer.resolve(&mime).filter(|bytes| bytes.len() <= max_bytes)).ok();
-            };
+            let resolve = move || send(opts.apply_to_bytes(offer.resolve(&mime)));
             if let Some(worker) = ClipboardWorker::spawn("rune-wayland-clip-read", Box::new(|| {}), resolve) {
                 self.clipboard_workers.push(worker);
             }
             return;
         }
-        let Some((offer, matched)) = self.selection_offer().and_then(|(offer, mimes)| Some((offer, match_mime(mimes, mime)?))) else {
-            reply.send(None).ok();
-            return;
-        };
-        let (Some((read_fd, write_fd)), Some(cancel)) = (make_pipe(), CancelToken::new().map(Arc::new)) else {
-            reply.send(None).ok();
-            return;
-        };
+        let Some((offer, matched)) = self.selection_offer().and_then(|(offer, mimes)| Some((offer, match_mime(mimes, mime)?))) else { send(Err(ClipboardReadError::Unavailable)); return; };
+        let (Some((read_fd, write_fd)), Some(cancel)) = (make_pipe(), CancelToken::new().map(Arc::new)) else { send(Err(ClipboardReadError::Failed)); return; };
         offer.receive(matched.to_owned(), write_fd.as_fd());
         drop(write_fd);
         self.needs_flush = true;
         let worker_cancel = cancel.clone();
         let read = move || {
-            let bytes = match read_fd_bounded(read_fd, &worker_cancel, max_bytes, CLIPBOARD_READ_TIMEOUT) {
-                Some(ReadOutcome::Bytes(bytes)) => Some(bytes),
-                _ => None,
+            let max_bytes = opts.effective_max_bytes();
+            let outcome = if opts.idle_timeout.is_some() || opts.cancel_flag().is_some() {
+                rune_transfer::pipe::unix::read_fd_bounded_idle(read_fd, &worker_cancel, max_bytes, opts.idle_timeout.unwrap_or(CLIPBOARD_READ_TIMEOUT), opts.cancel_flag())
+            } else {
+                read_fd_bounded(read_fd, &worker_cancel, max_bytes, CLIPBOARD_READ_TIMEOUT)
             };
-            reply.send(bytes).ok();
+            send(ClipboardReadError::from_pipe_outcome(outcome));
         };
         if let Some(worker) = ClipboardWorker::spawn("rune-wayland-clip-read", Box::new(move || cancel.cancel()), read) {
             self.clipboard_workers.push(worker);
@@ -679,7 +674,7 @@ impl Controller {
         }
         let needs_read = cmds
             .iter()
-            .any(|c| matches!(c, ClipboardCmd::Formats { .. } | ClipboardCmd::Read { .. }));
+            .any(|c| matches!(c, ClipboardCmd::Formats { .. } | ClipboardCmd::Read { .. } | ClipboardCmd::ReadWith { .. }));
         if needs_read {
             read_socket_nonblocking(&self.queue);
             if !drain_queue(&mut self.queue, &mut self.state) || foreign_connection_is_dead(&self.conn) {
@@ -785,7 +780,8 @@ impl Controller {
             ClipboardCmd::Formats { reply } => {
                 reply.send(self.state.clipboard_formats()).ok();
             }
-            ClipboardCmd::Read { mime, max_bytes, reply } => self.state.read_clipboard(&mime, max_bytes, reply),
+            ClipboardCmd::Read { mime, max_bytes, reply } => self.state.read_clipboard_with(&mime, ClipboardReadOptions::new().max_bytes(max_bytes), move |r| { reply.send(r.ok()).ok(); }),
+            ClipboardCmd::ReadWith { mime, options, reply } => self.state.read_clipboard_with(&mime, options, move |r| { reply.send(r).ok(); }),
             ClipboardCmd::Clear { reply } => {
                 self.state.drop_clipboard(true);
                 reply.send(Ok(())).ok();

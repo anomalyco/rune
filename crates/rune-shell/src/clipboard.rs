@@ -29,7 +29,7 @@ use rune_core::zeroize::Zeroizing;
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub use rune_transfer::clipboard::decode_utf16_nul;
 pub use rune_transfer::clipboard::{
-    ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardSubscription, ClipboardWrite,
+    ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardReadCancel, ClipboardReadError, ClipboardReadOptions, ClipboardSubscription, ClipboardWrite,
     CopyError, CopyImageError, MAX_FORMAT_BYTES, MAX_IMAGE_BYTES, MAX_WEB_FILES, MemoryClipboard,
     SecretCopy, SecretState, WebFile, is_valid_mime, sanitize_html,
 };
@@ -551,12 +551,22 @@ impl Client {
                 }
                 ClipboardReadKind::Format { mime } => {
                     let inner = self.inner();
-                    rune_transfer::clipboard::native::send_request(Request::ReadFormat {
-                        id: req.id,
-                        mime,
-                        reply: inner.sender.clone(),
-                        wake: self.wake_clone(),
-                    });
+                    let msg = match req.options {
+                        Some(options) => Request::ReadFormatWith {
+                            id: req.id,
+                            mime,
+                            options,
+                            reply: inner.sender.clone(),
+                            wake: self.wake_clone(),
+                        },
+                        None => Request::ReadFormat {
+                            id: req.id,
+                            mime,
+                            reply: inner.sender.clone(),
+                            wake: self.wake_clone(),
+                        },
+                    };
+                    rune_transfer::clipboard::native::send_request(msg);
                 }
                 #[cfg(target_os = "linux")]
                 ClipboardReadKind::PrimarySelection => {
@@ -596,14 +606,22 @@ impl Client {
                             self.fire_wake();
                         }
                     } else {
-                        rune_transfer::clipboard::native::send_request(
-                            Request::ReadPrimaryFormat {
+                        let msg = match req.options {
+                            Some(options) => Request::ReadPrimaryFormatWith {
+                                id: req.id,
+                                mime,
+                                options,
+                                reply: inner.sender.clone(),
+                                wake: self.wake_clone(),
+                            },
+                            None => Request::ReadPrimaryFormat {
                                 id: req.id,
                                 mime,
                                 reply: inner.sender.clone(),
                                 wake: self.wake_clone(),
                             },
-                        );
+                        };
+                        rune_transfer::clipboard::native::send_request(msg);
                     }
                 }
                 #[cfg(not(target_os = "linux"))]

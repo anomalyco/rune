@@ -186,6 +186,30 @@ impl Backend for LinuxBoard {
         }
     }
 
+    fn read_format_with(&mut self, mime: &str, opts: &crate::clipboard::ClipboardReadOptions) -> Result<Vec<u8>, crate::clipboard::ClipboardReadError> {
+        match self {
+            Self::Wayland(b) => b.read_format_with(mime, opts),
+            #[cfg(feature = "x11")]
+            Self::X11(b) => b.read_format_with(mime, opts),
+        }
+    }
+
+    fn read_primary_format_with(&mut self, mime: &str, opts: &crate::clipboard::ClipboardReadOptions) -> Result<Vec<u8>, crate::clipboard::ClipboardReadError> {
+        match self {
+            #[cfg(feature = "x11")]
+            Self::Wayland(b) => match b.read_primary_format_with(mime, opts) {
+                Err(crate::clipboard::ClipboardReadError::Unavailable) if b.is_window_device() => {
+                    X11Board::read_primary_format_once_with(mime, opts)
+                }
+                other => other,
+            },
+            #[cfg(not(feature = "x11"))]
+            Self::Wayland(b) => b.read_primary_format_with(mime, opts),
+            #[cfg(feature = "x11")]
+            Self::X11(b) => b.read_primary_format_with(mime, opts),
+        }
+    }
+
     fn primary_text(&mut self) -> Option<String> {
         match self {
             #[cfg(feature = "x11")]

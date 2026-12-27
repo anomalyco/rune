@@ -16,7 +16,7 @@ use super::offer::{
     ClipboardOffer, MAX_FORMAT_BYTES, MIME_TEXT_UTF8, SelectionKind, assemble_offered_content,
     decode_primary_text,
 };
-use super::{Backend, ClipboardContent, ClipboardWrite};
+use super::{Backend, ClipboardContent, ClipboardReadError, ClipboardReadOptions, ClipboardWrite};
 use WaylandClipboardCmd as ClipboardCmd;
 use crate::pipe::unix::{
     DoneFlag, SignalOnDrop, StopSignal, THREAD_JOIN_BOUND, join_bounded,
@@ -37,6 +37,8 @@ pub enum WaylandClipboardCmd {
     Formats { reply: mpsc::Sender<Vec<String>> },
     /// The selection in `mime`, read on a worker thread.
     Read { mime: String, max_bytes: usize, reply: mpsc::Sender<Option<Vec<u8>>> },
+    /// The selection in `mime` with caller-selected limits, idle timeout, and cancellation.
+    ReadWith { mime: String, options: ClipboardReadOptions, reply: mpsc::Sender<Result<Vec<u8>, ClipboardReadError>> },
     /// Gives up the selection (a secret's time ran out).
     Clear { reply: mpsc::Sender<Result<(), String>> },
     /// Gives up the selection only if this window currently owns a non-secret offer.
@@ -301,11 +303,30 @@ impl DataControlBoard {
                 .flatten()
                 .flatten();
         }
-        let (reply, rx) = mpsc::channel();
-        if !self.send(Cmd::ReadFormat { kind, mime: mime.to_owned(), max_bytes: MAX_FORMAT_BYTES, reply }) {
-            return None;
+        self.read_kind_with(kind, mime, &ClipboardReadOptions::new()).ok()
+    }
+
+    fn read_kind_with(&self, kind: SelectionKind, mime: &str, opts: &ClipboardReadOptions) -> Result<Vec<u8>, ClipboardReadError> {
+        if opts.is_cancelled() {
+            return Err(ClipboardReadError::Cancelled);
         }
-        rx.recv_timeout(READ_TIMEOUT).ok().flatten()
+        let wait_cap = opts
+            .idle_timeout
+            .map_or(READ_TIMEOUT, |d| d.max(READ_TIMEOUT).saturating_add(Duration::from_secs(10)));
+        let (reply, rx) = mpsc::channel();
+        if self.worker.is_none() {
+            if kind != SelectionKind::Clipboard {
+                return Err(ClipboardReadError::Unavailable);
+            }
+            if !send_clipboard(ClipboardCmd::ReadWith { mime: mime.to_owned(), options: opts.clone(), reply }) {
+                return Err(ClipboardReadError::Failed);
+            }
+            return opts.recv_cancellable(&rx, wait_cap);
+        }
+        if !self.send(Cmd::ReadFormat { kind, mime: mime.to_owned(), options: opts.clone(), reply }) {
+            return Err(ClipboardReadError::Failed);
+        }
+        opts.recv_cancellable(&rx, wait_cap)
     }
 }
 
@@ -368,8 +389,16 @@ impl Backend for DataControlBoard {
             .and_then(decode_primary_text)
     }
 
+    fn read_format_with(&mut self, mime: &str, opts: &ClipboardReadOptions) -> Result<Vec<u8>, ClipboardReadError> {
+        self.read_kind_with(SelectionKind::Clipboard, mime, opts)
+    }
+
     fn read_primary_format(&mut self, mime: &str) -> Option<Vec<u8>> {
         self.read_kind(SelectionKind::Primary, mime)
+    }
+
+    fn read_primary_format_with(&mut self, mime: &str, opts: &ClipboardReadOptions) -> Result<Vec<u8>, ClipboardReadError> {
+        self.read_kind_with(SelectionKind::Primary, mime, opts)
     }
 
     fn revision(&self) -> Option<u64> {

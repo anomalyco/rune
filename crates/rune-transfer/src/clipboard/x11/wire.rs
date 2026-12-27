@@ -18,7 +18,7 @@ use crate::clipboard::offer::{
     ClipboardOffer, MAX_FORMAT_BYTES, MIME_HTML, MIME_PNG, MIME_TEXT_UTF8, SelectionKind,
     assemble_offered_content, decode_primary_text,
 };
-use crate::clipboard::{Backend, ClipboardContent, ClipboardWrite, MAX_IMAGE_BYTES};
+use crate::clipboard::{Backend, ClipboardContent, ClipboardReadError, ClipboardReadOptions, ClipboardWrite, MAX_IMAGE_BYTES};
 use crate::pipe::unix::{
     DoneFlag, SignalOnDrop, StopSignal, THREAD_JOIN_BOUND, join_bounded,
 };
@@ -33,8 +33,8 @@ struct WriteOfferCmd {
 struct ReadFormatCmd {
     kind: SelectionKind,
     mime: String,
-    max_bytes: usize,
-    reply: mpsc::Sender<Option<Vec<u8>>>,
+    options: ClipboardReadOptions,
+    reply: mpsc::Sender<Result<Vec<u8>, ClipboardReadError>>,
 }
 
 struct ReadTargetCmd {
@@ -86,8 +86,8 @@ fn run_loop(
                     reply.send(state.available_formats_for(state.atoms.clipboard)).ok();
                 }
                 Cmd::ReadFormat(cmd) => {
-                    let ReadFormatCmd { kind, mime, max_bytes, reply } = *cmd;
-                    reply.send(state.read_format_for(kind, &mime, max_bytes)).ok();
+                    let ReadFormatCmd { kind, mime, options, reply } = *cmd;
+                    reply.send(state.read_format_for_with(kind, &mime, &options)).ok();
                 }
                 Cmd::ReadTarget(cmd) => {
                     let ReadTargetCmd { requested, target, max_bytes, reply } = *cmd;
@@ -205,14 +205,24 @@ impl X11Board {
     /// without starting a persistent X11 worker thread (used when GNOME's `wl_data_device`
     /// window backend handles `CLIPBOARD` while XWayland still exposes `PRIMARY`).
     pub(in crate::clipboard) fn read_primary_format_once(mime: &str) -> Option<Vec<u8>> {
-        if !x11_display_available(std::env::var_os("DISPLAY").as_deref()) {
-            return None;
+        Self::read_primary_format_once_with(mime, &ClipboardReadOptions::new()).ok()
+    }
+
+    pub(in crate::clipboard) fn read_primary_format_once_with(
+        mime: &str,
+        opts: &ClipboardReadOptions,
+    ) -> Result<Vec<u8>, ClipboardReadError> {
+        if opts.is_cancelled() {
+            return Err(ClipboardReadError::Cancelled);
         }
-        let mut state = X11State::connect()?;
-        let bytes = state.read_format_for(SelectionKind::Primary, mime, MAX_FORMAT_BYTES);
+        if !x11_display_available(std::env::var_os("DISPLAY").as_deref()) {
+            return Err(ClipboardReadError::Unavailable);
+        }
+        let mut state = X11State::connect().ok_or(ClipboardReadError::Unavailable)?;
+        let res = state.read_format_for_with(SelectionKind::Primary, mime, opts);
         state.conn.destroy_window(state.window).ok();
         state.conn.flush().ok();
-        bytes
+        res
     }
 
     /// Performs an on-demand X11 `PRIMARY` selection plain-text read on the caller's thread.
@@ -229,16 +239,23 @@ impl X11Board {
     }
 
     fn read_kind(&self, kind: SelectionKind, mime: &str) -> Option<Vec<u8>> {
+        self.read_kind_with(kind, mime, &ClipboardReadOptions::new()).ok()
+    }
+
+    fn read_kind_with(&self, kind: SelectionKind, mime: &str, opts: &ClipboardReadOptions) -> Result<Vec<u8>, ClipboardReadError> {
+        if opts.is_cancelled() {
+            return Err(ClipboardReadError::Cancelled);
+        }
         let (reply, rx) = mpsc::channel();
         if !self.send(Cmd::ReadFormat(Box::new(ReadFormatCmd {
             kind,
             mime: mime.to_owned(),
-            max_bytes: MAX_FORMAT_BYTES,
+            options: opts.clone(),
             reply,
         }))) {
-            return None;
+            return Err(ClipboardReadError::Failed);
         }
-        rx.recv_timeout(WIRE_READ_TIMEOUT).ok().flatten()
+        opts.recv_cancellable(&rx, WIRE_READ_TIMEOUT)
     }
 
     fn read_target(&self, requested: &str, target: &str, max_bytes: usize) -> Option<Vec<u8>> {
@@ -324,8 +341,16 @@ impl Backend for X11Board {
             .and_then(decode_primary_text)
     }
 
+    fn read_format_with(&mut self, mime: &str, opts: &ClipboardReadOptions) -> Result<Vec<u8>, ClipboardReadError> {
+        self.read_kind_with(SelectionKind::Clipboard, mime, opts)
+    }
+
     fn read_primary_format(&mut self, mime: &str) -> Option<Vec<u8>> {
         self.read_kind(SelectionKind::Primary, mime)
+    }
+
+    fn read_primary_format_with(&mut self, mime: &str, opts: &ClipboardReadOptions) -> Result<Vec<u8>, ClipboardReadError> {
+        self.read_kind_with(SelectionKind::Primary, mime, opts)
     }
 
     fn revision(&self) -> Option<u64> {

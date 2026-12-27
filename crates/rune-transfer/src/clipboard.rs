@@ -29,6 +29,7 @@ use rune_core::zeroize::Zeroizing;
 
 mod backend;
 mod process;
+mod read_options;
 mod request;
 
 #[cfg(any(target_os = "android", test))]
@@ -90,6 +91,7 @@ pub use memory::{MemoryClipboard, memory};
 #[cfg(test)]
 use memory::Board;
 pub use offer::{ClipboardOffer, MAX_FORMAT_BYTES, is_valid_mime};
+pub use read_options::{ClipboardReadCancel, ClipboardReadError, ClipboardReadOptions};
 #[doc(hidden)]
 pub use offer::is_plain_text_mime;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
@@ -272,6 +274,10 @@ impl Core {
                 if reply.send(Reply::FormatData { id, data: cb.read_format(&mime) }).is_ok() { wake(); }
             }
             #[cfg(not(target_arch = "wasm32"))]
+            Request::ReadFormatWith { id, mime, options, reply, wake } => {
+                if reply.send(Reply::FormatResult { id, result: cb.read_format_with(&mime, &options) }).is_ok() { wake(); }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             Request::ReadFormatDirect { mime, reply } => { reply.send(cb.read_format(&mime)).ok(); }
             #[cfg(any(target_os = "linux", test))]
             Request::ReadPrimary { id, reply, wake } => {
@@ -282,6 +288,10 @@ impl Core {
             #[cfg(any(target_os = "linux", test))]
             Request::ReadPrimaryFormat { id, mime, reply, wake } => {
                 if reply.send(Reply::FormatData { id, data: cb.read_primary_format(&mime) }).is_ok() { wake(); }
+            }
+            #[cfg(any(target_os = "linux", test))]
+            Request::ReadPrimaryFormatWith { id, mime, options, reply, wake } => {
+                if reply.send(Reply::FormatResult { id, result: cb.read_primary_format_with(&mime, &options) }).is_ok() { wake(); }
             }
             #[cfg(any(target_os = "linux", test))]
             Request::ReadPrimaryFormatDirect { mime, reply } => { reply.send(cb.read_primary_format(&mime)).ok(); }

@@ -27,9 +27,10 @@ use super::protocol::{
 };
 use crate::pipe::unix::{
     CancelToken, DoneFlag, SignalOnDrop, StopSignal, THREAD_JOIN_BOUND, join_bounded, make_pipe,
-    read_fd_bounded,
+    read_fd_bounded, read_fd_bounded_idle,
 };
-use crate::pipe::{ReadOutcome, drain_queue};
+use super::super::{ClipboardReadError, ClipboardReadOptions};
+use crate::pipe::drain_queue;
 use crate::pipe_write::unix::{WriteCancel, write_fd_bounded};
 use crate::pipe_write::{MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIMEOUT};
 
@@ -516,8 +517,8 @@ pub(super) enum Cmd {
     ReadFormat {
         kind: SelectionKind,
         mime: String,
-        max_bytes: usize,
-        reply: mpsc::Sender<Option<Vec<u8>>>,
+        options: ClipboardReadOptions,
+        reply: mpsc::Sender<Result<Vec<u8>, ClipboardReadError>>,
     },
     Clear {
         reply: mpsc::Sender<Result<(), String>>,
@@ -560,27 +561,34 @@ fn read_offer_bytes(
     state: &mut WlState,
     kind: SelectionKind,
     mime: &str,
-    max_bytes: usize,
-) -> Option<Vec<u8>> {
+    opts: &ClipboardReadOptions,
+) -> Result<Vec<u8>, ClipboardReadError> {
+    if opts.is_cancelled() {
+        return Err(ClipboardReadError::Cancelled);
+    }
     if let Some(owned) = state.owned_slot(kind) {
-        return owned.offer.resolve(mime).filter(|b| b.len() <= max_bytes);
+        return opts.apply_to_bytes(owned.offer.resolve(mime));
     }
-    if !roundtrip_bounded(conn, queue, state, READ_TIMEOUT) {
-        return None;
+    let rt_timeout = opts.idle_timeout.map_or(READ_TIMEOUT, |d| d.min(READ_TIMEOUT));
+    if !roundtrip_bounded(conn, queue, state, rt_timeout) {
+        return Err(ClipboardReadError::TimedOut);
     }
-    let (read_fd, write_fd) = make_pipe()?;
+    let (read_fd, write_fd) = make_pipe().ok_or(ClipboardReadError::Failed)?;
     {
-        let (offer, mimes) = state.current_offer(kind)?;
-        let matched = match_mime(mimes, mime)?;
+        let (offer, mimes) = state.current_offer(kind).ok_or(ClipboardReadError::Unavailable)?;
+        let matched = match_mime(mimes, mime).ok_or(ClipboardReadError::Unavailable)?;
         offer.receive(matched.to_owned(), write_fd.as_fd());
     }
     drop(write_fd);
-    queue.flush().ok()?;
-    let cancel = CancelToken::new()?;
-    match read_fd_bounded(read_fd, &cancel, max_bytes, READ_TIMEOUT) {
-        Some(ReadOutcome::Bytes(bytes)) => Some(bytes),
-        _ => None,
-    }
+    queue.flush().map_err(|_| ClipboardReadError::Failed)?;
+    let cancel = CancelToken::new().ok_or(ClipboardReadError::Failed)?;
+    let max_bytes = opts.effective_max_bytes();
+    let outcome = if opts.idle_timeout.is_some() || opts.cancel_flag().is_some() {
+        read_fd_bounded_idle(read_fd, &cancel, max_bytes, opts.idle_timeout.unwrap_or(READ_TIMEOUT), opts.cancel_flag())
+    } else {
+        read_fd_bounded(read_fd, &cancel, max_bytes, READ_TIMEOUT)
+    };
+    ClipboardReadError::from_pipe_outcome(outcome)
 }
 
 pub(super) fn run_loop(
@@ -629,12 +637,12 @@ pub(super) fn run_loop(
                 Cmd::ReadFormat {
                     kind,
                     mime,
-                    max_bytes,
+                    options,
                     reply,
                 } => {
-                    let bytes =
-                        read_offer_bytes(&conn, &mut queue, &mut state, kind, &mime, max_bytes);
-                    reply.send(bytes).ok();
+                    let res =
+                        read_offer_bytes(&conn, &mut queue, &mut state, kind, &mime, &options);
+                    reply.send(res).ok();
                 }
                 Cmd::Clear { reply } => {
                     state.clear();
