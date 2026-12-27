@@ -44,9 +44,13 @@ pub struct Play<'a, X> {
 impl<X> Play<'_, X> {
     /// Runs `step` `secs` after this one, on the runtime's logical clock. Times count from when
     /// this step was due, not from the frame that ran it, so a replay runs the same every time,
-    /// headless runs included.
+    /// headless runs included. Non-finite delays (`NaN`, `±infinity`) never run; negative finite
+    /// delays run at once.
     pub fn after(&mut self, secs: f64, step: impl FnOnce(&mut X, &mut Play<'_, X>) + 'static) {
-        self.script.push((self.now + secs.max(0.0), Box::new(step)));
+        if !secs.is_finite() { return; }
+        let at = self.now + secs.max(0.0);
+        if !at.is_finite() { return; }
+        self.script.push((at, Box::new(step)));
     }
 
     /// Drops every step still queued on this stage, a loop's next one included, so a trigger
@@ -188,15 +192,17 @@ impl<X> Staged<X> {
         let mut ran = false;
         // Bounded, in case steps keep queueing more with no delay.
         for _ in 0..64 {
-            let due = self.script.iter().enumerate().filter(|(_, (at, _))| *at <= t).min_by(|a, b| a.1.0.total_cmp(&b.1.0)).map(|(i, _)| i);
+            let due = self.script.iter().enumerate().filter(|(_, (at, _))| at.is_finite() && *at <= t).min_by(|a, b| a.1.0.total_cmp(&b.1.0)).map(|(i, _)| i);
             let Some(i) = due else { break };
             let (at, step) = self.script.remove(i);
             tx.asked_motion = true;
             step(&mut self.state, &mut Play { tx: &mut *tx, script: &mut self.script, pressed: &mut *pressed, now: at });
             ran = true;
         }
-        if let Some(next) = self.script.iter().map(|(at, _)| *at).min_by(f64::total_cmp) {
-            tx.wake_after(Duration::from_secs_f64((next - t).max(0.0)));
+        if let Some(next) = self.script.iter().map(|(at, _)| *at).filter(|at| at.is_finite()).min_by(f64::total_cmp)
+            && let Some(wait) = Tx::wake_delay(next, t)
+        {
+            tx.wake_after(wait);
         }
         ran
     }
@@ -288,3 +294,7 @@ impl<S: 'static> Live<S> {
         self.core.poll_own(t, tx)
     }
 }
+
+#[cfg(test)]
+#[path = "stage_tests.rs"]
+mod stage_tests;

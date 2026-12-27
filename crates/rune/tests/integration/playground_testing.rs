@@ -247,3 +247,68 @@ fn an_unknown_trigger_panics_with_the_keys() {
     rt.open_playground("Progress/Upload", None);
     rt.playground_trigger('z');
 }
+
+#[derive(Default)]
+struct Bounds {
+    immediate: bool,
+    scheduled: bool,
+    bad: bool,
+}
+
+#[test]
+fn play_after_non_finite_and_huge_delays_do_not_panic_in_stories_or_scenes() {
+    let story = Story::new("Bounds/Demo", Bounds::default, |_, _| el())
+        .trigger('r', "Run", |_, play: &mut Play<'_, Bounds>| {
+            play.after(f64::INFINITY, |b, _| b.bad = true);
+            play.after(f64::NEG_INFINITY, |b, _| b.bad = true);
+            play.after(f64::NAN, |b, _| b.bad = true);
+            play.after(1e20, |b, _| b.bad = true);
+            play.after(f64::MAX, |b, _| b.bad = true);
+            play.after(-0.5, |b, _| b.immediate = true);
+            play.after(0.25, |b, _| b.scheduled = true);
+        });
+    let inf_only = Story::new("Bounds/InfOnly", Bounds::default, |_, _| el())
+        .trigger('r', "Run", |_, play: &mut Play<'_, Bounds>| {
+            play.after(f64::INFINITY, |b, _| b.bad = true);
+        });
+    let huge_only = Story::new("Bounds/HugeOnly", Bounds::default, |_, _| el())
+        .trigger('r', "Run", |_, play: &mut Play<'_, Bounds>| {
+            play.after(1e20, |b, _| b.bad = true);
+        });
+    let pg = playground()
+        .story(story)
+        .story(inf_only)
+        .story(huge_only)
+        .trigger("Pad/Empty", 'b', "Bad delays", |_, play| {
+            play.after(f64::INFINITY, |s, _| s.count = 999);
+            play.after(f64::NAN, |s, _| s.count = 999);
+            play.after(1e20, |s, _| s.count = 999);
+            play.after(0.25, |s, _| s.count = 7);
+        });
+    let mut rt = runtime(pg);
+
+    // Direct issue repros: +inf alone and 1e20 alone must not panic in Staged::run.
+    rt.open_playground("Bounds/InfOnly", None);
+    advance(&mut rt, 0.1);
+    assert!(!rt.playground_state::<Bounds>().expect("inf story state").bad);
+    rt.open_playground("Bounds/HugeOnly", None);
+    advance(&mut rt, 0.1);
+    assert!(!rt.playground_state::<Bounds>().expect("huge story state").bad);
+
+    // Own-state story with an 'r' trigger (runs during Staged::start and subsequent frames).
+    rt.open_playground("Bounds/Demo", None);
+    let state = rt.playground_state::<Bounds>().expect("bounds story state");
+    assert!(state.immediate, "negative finite delay runs immediately");
+    assert!(!state.scheduled);
+    assert!(!state.bad, "non-finite and huge delays must not run");
+    advance(&mut rt, 0.3);
+    let state = rt.playground_state::<Bounds>().expect("bounds story state");
+    assert!(state.scheduled, "normal finite delay still runs when due");
+    assert!(!state.bad);
+
+    // Scene trigger sibling path.
+    rt.open_playground("Pad/Empty", None);
+    rt.playground_trigger('b');
+    advance(&mut rt, 0.3);
+    assert_eq!(rt.playground_state::<Pad>().map(|s| s.count), Some(7));
+}
