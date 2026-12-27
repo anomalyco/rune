@@ -206,6 +206,8 @@ Options:
   --rune-manifest <Cargo.toml>  Rune root Cargo.toml to read required [patch.crates-io] from
   --wasm-bindgen-cli <version>  Verify Cargo.lock's wasm-bindgen matches this CLI version
   --pins-only                   Validate Rune pins only; skip `cargo check`
+  --a11y                        Check Rust view sources for accessibility issues without building
+  --base <rev>                  With --a11y, report only issues added or changed since <rev>
   -h, --help                    Show this help message
 ",
         Some("preview") => crate::preview::PREVIEW_HELP,
