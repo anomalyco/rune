@@ -274,13 +274,14 @@ impl Renderer<'_> {
         if e.out_start != 0 || e.out_end as usize != code.len() || e.src_len() != e.out_len() {
             return None;
         }
-        let Dialect { autolink, autolink_code, hard_breaks, html_as_text, math_allow_suffix } = stream.dialect;
+        let Dialect { autolink, autolink_code, hard_breaks, html_as_text, math_allow_suffix, alerts } = stream.dialect;
         let flags = u8::from(autolink)
             | (u8::from(autolink_code) << 1)
             | (u8::from(hard_breaks) << 2)
             | (u8::from(html_as_text) << 3)
             | (u8::from(math_allow_suffix) << 4)
-            | (u8::from(stream.streaming) << 5);
+            | (u8::from(stream.streaming) << 5)
+            | (u8::from(alerts) << 6);
         Some(crate::syntax::VerifiedSyntaxStream {
             source_id: stream.source_id,
             epoch: stream.epoch,

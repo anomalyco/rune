@@ -218,7 +218,7 @@ fn each_text<'a>(
                     each_text(item, sources, next_source, imap, f);
                 }
             }
-            (Block::Quote(inner), BlockMap::Quote(inner_maps)) => each_text(inner, sources, next_source, inner_maps, f),
+            (Block::Quote(inner), BlockMap::Quote(inner_maps, _)) => each_text(inner, sources, next_source, inner_maps, f),
             (Block::Code(_) | Block::Mermaid(_), _) => {
                 *next_source += 1;
             }

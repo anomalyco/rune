@@ -101,7 +101,7 @@ pub use bidi::{block_dir, inline_dir, prose_dir, table_dir};
 pub use dialect::Dialect;
 pub use source_map::MarkdownSourceMap;
 pub use find::{Case, Rendered, find, find_with, find_with_transform};
-pub use frames::{CodeFrame, DiagramFrame, DiffFrame, QuoteFrame, TableFrame, TableHeaderCell};
+pub use frames::{AlertKind, CodeFrame, DiagramFrame, DiffFrame, QuoteFrame, TableFrame, TableHeaderCell};
 pub use image::{ImageFrame, MissingImage};
 pub use inline_text::{InlineBlockKind, InlineBoxItem, InlineBoxPlacement, InlineDecorations, InlineTextCtx};
 pub use renderers::{
@@ -450,7 +450,7 @@ impl Markdown {
             || self.link_help.is_some()
             || self.link_favicon.is_some()
             || self.word_at.is_some();
-        let Dialect { autolink, autolink_code, hard_breaks, html_as_text, math_allow_suffix } = self.dialect;
+        let Dialect { autolink, autolink_code, hard_breaks, html_as_text, math_allow_suffix, alerts } = self.dialect;
         let reveal_unit = match self.reveal_unit {
             rune::RevealUnit::Word => 0u32,
             rune::RevealUnit::Grapheme => 1u32,
@@ -489,7 +489,7 @@ impl Markdown {
             | (u32::from(include_text_width) << 22)
             | (u32::from(self.preserve_list_numbers) << 23)
             | (u32::from(self.heading_level_offset) << 24);
-        let words: [u64; 7] = [
+        let words: [u64; 8] = [
             src_len as u64,
             src_digest.0,
             src_digest.1,
@@ -497,8 +497,9 @@ impl Markdown {
             style_digest.1,
             renderer_gen,
             (u64::from(self.reveal.to_bits()) << 32) | u64::from(flags),
+            u64::from(alerts),
         ];
-        let mut buf = [0u8; 56];
+        let mut buf = [0u8; 64];
         for (chunk, word) in buf.chunks_exact_mut(8).zip(words) {
             chunk.copy_from_slice(&word.to_ne_bytes());
         }

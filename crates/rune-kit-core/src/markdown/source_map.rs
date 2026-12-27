@@ -160,7 +160,7 @@ fn resolve_block_map<'a>(mut cur: &'a BlockMap, rest: &str) -> Option<&'a SpanMa
             | BlockMap::Code(m)
             | BlockMap::Diff { map: m, .. }
             | BlockMap::DeepTail { map: m, .. } => return Some(m),
-            BlockMap::Quote(children) => {
+            BlockMap::Quote(children, _) => {
                 let idx = segs.find_map(|s| parse_prefixed_index(s, 'b'))?;
                 cur = children.get(idx)?;
             }

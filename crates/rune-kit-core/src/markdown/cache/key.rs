@@ -219,12 +219,13 @@ impl FxStreamHasher {
         tail_block[..tail_len].copy_from_slice(&self.tail[..tail_len]);
         tail_block[tail_len] = 0xff;
         state = fx_mix_word(state, u64::from_le_bytes(tail_block));
-        let Dialect { autolink, autolink_code, hard_breaks, html_as_text, math_allow_suffix } = dialect;
+        let Dialect { autolink, autolink_code, hard_breaks, html_as_text, math_allow_suffix, alerts } = dialect;
         let dialect_bits = u64::from(autolink)
             | (u64::from(autolink_code) << 1)
             | (u64::from(hard_breaks) << 2)
             | (u64::from(html_as_text) << 3)
-            | (u64::from(math_allow_suffix) << 4);
+            | (u64::from(math_allow_suffix) << 4)
+            | (u64::from(alerts) << 5);
         let meta = u64::from(self.tail_len) | (dialect_bits << 8) | (u64::from(transform_id.is_some()) << 16);
         state = fx_mix_word(state, meta);
         if let Some((lo, hi)) = transform_id {

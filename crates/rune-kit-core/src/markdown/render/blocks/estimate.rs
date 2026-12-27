@@ -348,7 +348,7 @@ fn estimate_block_content_height(
                 }
                 (Block::Quote(inner), map) => {
                     let inner_maps = match map {
-                        BlockMap::Quote(m) => m.as_slice(),
+                        BlockMap::Quote(m, _) => m.as_slice(),
                         _ => &[],
                     };
                     let inner_w = (avail_w - style.quote.width - style.quote.pad).max(40.0);

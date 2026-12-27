@@ -231,6 +231,7 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
         code_block_fill,
         code_block_border,
         quote_rule,
+        alert_colors,
         quote,
         rule,
         body,
@@ -364,7 +365,7 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
     for c in [
         text, muted, accent, link_underline, code_bg, code_block_fill, code_block_border, quote_rule, rule,
         table_rule, table_head_fill, table_head_text, diff_add, diff_remove, diff_add_text, diff_remove_text,
-        &diff_hues[0], &diff_hues[1], diff_hunk, selection, highlight_bg, highlight_current_bg, fill_on, border_on,
+        &diff_hues[0], &diff_hues[1], &alert_colors[0], &alert_colors[1], &alert_colors[2], &alert_colors[3], &alert_colors[4], diff_hunk, selection, highlight_bg, highlight_current_bg, fill_on, border_on,
         border_off, fill_off, task_hover, focus_ring, mark, diag_text, diag_muted, surface, surface_border, node_fill,
         node_border, line, cluster_fill, note_fill, note_border, diag_hover,
     ] {

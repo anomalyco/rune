@@ -396,7 +396,7 @@ fn remap_block_map_in_place(
                     }
                 }
             }
-            BlockMap::Quote(inner) => {
+            BlockMap::Quote(inner, _) => {
                 for child in inner {
                     stack.push(child);
                 }

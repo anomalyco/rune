@@ -95,7 +95,7 @@ fn replace_eof_deep_tail_last_meta(base_meta: &Meta, blocks: &[Block], maps: &[B
                 m = item_maps.last()?;
                 pb = item_pb.inner.last()?.as_ref();
             }
-            (Block::Quote(inner), BlockMap::Quote(imaps)) => {
+            (Block::Quote(inner), BlockMap::Quote(imaps, _)) => {
                 let pb_inner = pb.inner();
                 if pb_inner.len() != inner.len() { return None; }
                 spine.push(Spine::Quote(pb));
@@ -152,7 +152,7 @@ fn can_extend_eof_deep_tail(base: &Parsed, base_len: usize, src: &str) -> Option
     loop {
         match (b, m) {
             (Block::List { items, .. }, BlockMap::List(imaps)) => { b = items.last()?.last()?; m = imaps.last()?.last()?; }
-            (Block::Quote(inner), BlockMap::Quote(imaps)) => { b = inner.last()?; m = imaps.last()?; }
+            (Block::Quote(inner), BlockMap::Quote(imaps, _)) => { b = inner.last()?; m = imaps.last()?; }
             (Block::Para(_), BlockMap::DeepTail { .. }) => return Some((cut_start, min_cols)),
             _ => return None,
         }

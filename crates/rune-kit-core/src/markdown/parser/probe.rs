@@ -175,7 +175,8 @@ fn fallback_probe_doc_tail(src: &str, dialect: Dialect) -> (Tail, bool, usize, O
 /// only when a fallback full parse ran (math or deep nesting) so callers reuse it without reparsing.
 pub(in crate::markdown) fn probe_doc_tail(src: &str, dialect: Dialect) -> (Tail, bool, usize, Option<ParsedDoc>) {
     if super::super::renderers::may_have_inline_math(src) { return fallback_probe_doc_tail(src, dialect); }
-    let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let mut opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    if dialect.alerts { opts |= Options::ENABLE_ALERTS; }
     let parser = parser_ext(src, opts);
     let has_ref_def = parser.reference_definitions().iter().next().is_some();
     let probed = with_probe_scratch(|scratch| {

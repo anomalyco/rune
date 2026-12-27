@@ -23,6 +23,7 @@ pub struct Dialect {
     pub(super) hard_breaks: bool,
     pub(super) html_as_text: bool,
     pub(super) math_allow_suffix: bool,
+    pub(super) alerts: bool,
 }
 
 impl Default for Dialect {
@@ -41,6 +42,7 @@ impl Dialect {
             hard_breaks: false,
             html_as_text: false,
             math_allow_suffix: false,
+            alerts: false,
         }
     }
 
@@ -76,6 +78,14 @@ impl Dialect {
     /// `$(2+1)$D` or `$n$th` (`false` by default; see [`Markdown::math_allow_suffix`]).
     pub const fn math_allow_suffix(mut self, on: bool) -> Self {
         self.math_allow_suffix = on;
+        self
+    }
+
+    /// Whether GitHub-style block-quote alerts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`,
+    /// `> [!WARNING]`, `> [!CAUTION]`) are parsed and drawn with a title and per-kind colour
+    /// (`false` by default; see [`Markdown::alerts`]).
+    pub const fn alerts(mut self, on: bool) -> Self {
+        self.alerts = on;
         self
     }
 }
@@ -171,6 +181,14 @@ impl Markdown {
     /// ```
     pub fn math_allow_suffix(mut self, on: bool) -> Self {
         self.dialect.math_allow_suffix = on;
+        self
+    }
+
+    /// Parses and draws GitHub-style block-quote alerts (`> [!NOTE]`, `> [!TIP]`,
+    /// `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`) with a title and per-kind rule/title
+    /// colour (`false` by default; see [`MarkdownStyle::alert_colors`](super::MarkdownStyle::alert_colors)).
+    pub fn alerts(mut self, on: bool) -> Self {
+        self.dialect.alerts = on;
         self
     }
 }

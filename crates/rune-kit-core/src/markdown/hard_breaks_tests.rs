@@ -358,3 +358,57 @@ fn streaming_cache_reparses_same_blocks_on_append_and_fresh_parses_on_toggle() {
         assert!(c.peek("Live para one\nline two.\n\nLive tail line 1\nLive tail line 2\n", Dialect { hard_breaks: true, ..Dialect::default() }).is_some());
     });
 }
+
+#[test]
+fn github_alerts_are_opt_in_and_render_titles_roles_and_quote_frame_kind() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const SRC: &str = "> [!NOTE]\n> One\n\n> [!TIP]\n> Two\n\n> [!IMPORTANT]\n> Three\n\n> [!WARNING]\n> Four\n\n> [!CAUTION]\n> Five\n\n> [!FOO]\n> Plain";
+
+    // Off by default: marker remains literal and no alert title is emitted.
+    fn off_view(_: &(), _: &mut Cx<()>) -> El {
+        let k = crate::Kit::neutral(true);
+        col().w(400.0).child(Markdown::new(SRC).build(&k).key("md"))
+    }
+    let mut off = Runtime::new((), off_view, (400.0, 400.0), Env::new(true, 1.0));
+    off.frame(0.0);
+    assert!(off.elements().iter().all(|e| e.key.as_deref() != Some("alert-title")));
+
+    // On: all five alert kinds render titles and expose role="note" + label, while [!FOO] stays plain.
+    struct St { seen: Rc<RefCell<Vec<Option<AlertKind>>>> }
+    fn on_view(s: &St, _: &mut Cx<St>) -> El {
+        let k = crate::Kit::neutral(false);
+        let seen_q = Rc::clone(&s.seen);
+        col().w(400.0).child(
+            Markdown::new(SRC)
+                .alerts(true)
+                .quote_frame(move |el, qf| {
+                    seen_q.borrow_mut().push(qf.alert);
+                    el
+                })
+                .build(&k)
+                .key("md"),
+        )
+    }
+    let mut on = Runtime::new(St { seen: Rc::default() }, on_view, (400.0, 600.0), Env::new(false, 1.0));
+    on.frame(0.0);
+    assert_eq!(
+        *on.state.seen.borrow(),
+        vec![
+            Some(AlertKind::Note),
+            Some(AlertKind::Tip),
+            Some(AlertKind::Important),
+            Some(AlertKind::Warning),
+            Some(AlertKind::Caution),
+            None,
+        ],
+    );
+    let titles: Vec<String> = on
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref() == Some("alert-title"))
+        .filter_map(|e| e.text)
+        .collect();
+    assert_eq!(titles, ["Note", "Tip", "Important", "Warning", "Caution"]);
+}

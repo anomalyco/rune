@@ -32,7 +32,7 @@ fn height(src: String, justify: bool, reveal: Option<f32>) -> f32 {
 fn last_inline_map(map: &BlockMap) -> Option<&SpanMap> {
     match map {
         BlockMap::Inline(m) => Some(m),
-        BlockMap::Quote(inner) => inner.last().and_then(last_inline_map),
+        BlockMap::Quote(inner, _) => inner.last().and_then(last_inline_map),
         BlockMap::List(items) => items.last().and_then(|item| item.last()).and_then(last_inline_map),
         _ => None,
     }

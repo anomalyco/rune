@@ -349,7 +349,7 @@ fn remap_block_map(root: &mut BlockMap, prefix_len: usize, tail_start: usize) ->
                     }
                 }
             }
-            BlockMap::Quote(inner) => {
+            BlockMap::Quote(inner, _) => {
                 for child in inner {
                     stack.push(child);
                 }

@@ -264,7 +264,7 @@ fn remap_row_maps(cells: &[SpanMap], edits: &[Edits]) -> Vec<SpanMap> {
 pub(super) fn remap_block_map(root_map: &BlockMap, root_edits: &BlockEdits) -> BlockMap {
     enum MStep<'a> {
         Enter(&'a BlockMap, &'a BlockEdits),
-        FinishQuote(usize),
+        FinishQuote(usize, Option<crate::markdown::AlertKind>),
         FinishItem(usize),
         FinishList(usize),
     }
@@ -278,8 +278,8 @@ pub(super) fn remap_block_map(root_map: &BlockMap, root_edits: &BlockEdits) -> B
                 (BlockMap::Inline(sm), BlockEdits::Inline(edits)) => {
                     vals.push(BlockMap::Inline(remap_span_map(sm, edits)));
                 }
-                (BlockMap::Quote(inner), BlockEdits::Quote(edits)) => {
-                    stack.push(MStep::FinishQuote(inner.len()));
+                (BlockMap::Quote(inner, alert), BlockEdits::Quote(edits)) => {
+                    stack.push(MStep::FinishQuote(inner.len(), *alert));
                     for (i, child) in inner.iter().enumerate().rev() {
                         stack.push(MStep::Enter(child, edits.get(i).unwrap_or(&BlockEdits::None)));
                     }
@@ -306,9 +306,9 @@ pub(super) fn remap_block_map(root_map: &BlockMap, root_edits: &BlockEdits) -> B
                 }
                 _ => vals.push(m.clone()),
             },
-            MStep::FinishQuote(n) => {
+            MStep::FinishQuote(n, alert) => {
                 let inner = vals.split_off(vals.len() - n);
-                vals.push(BlockMap::Quote(inner));
+                vals.push(BlockMap::Quote(inner, alert));
             }
             MStep::FinishItem(n) => {
                 let item = vals.split_off(vals.len() - n);

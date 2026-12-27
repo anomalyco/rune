@@ -3,7 +3,7 @@
 use super::{cap_prose_width, is_prose_block, list_container, list_item_gap, list_real_count};
 use crate::markdown::render::chunks::{BlockCursor, LEAF_SIZE, note_memo_lookup};
 use crate::markdown::render::{Flow, Lead, Renderer, collapsed, fmt_prefixed_usize};
-use crate::markdown::{Block, BlockMap, MarkdownStyle, QuoteFrame, TaskState, bidi, memo, plain};
+use crate::markdown::{AlertKind, Block, BlockMap, MarkdownStyle, QuoteFrame, TaskState, bidi, memo, plain};
 use rune::{El, col, el, row};
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -106,6 +106,7 @@ pub(super) enum RenderFrame<'a> {
         quote_dir: Option<rune::Direction>,
         inner: &'a [Block],
         inner_maps: &'a [BlockMap],
+        alert: Option<AlertKind>,
         saved_flow: Flow,
         first_task: usize,
     },
@@ -164,10 +165,11 @@ impl<'a> RenderFrame<'a> {
         quote_dir: Option<rune::Direction>,
         inner: &'a [Block],
         inner_maps: &'a [BlockMap],
+        alert: Option<AlertKind>,
         saved_flow: Flow,
         first_task: usize,
     ) -> Self {
-        RenderFrame::Quote { quote_block, quote_dir, inner, inner_maps, saved_flow, first_task }
+        RenderFrame::Quote { quote_block, quote_dir, inner, inner_maps, alert, saved_flow, first_task }
     }
 
     pub(super) fn list(
@@ -320,7 +322,7 @@ impl Renderer<'_> {
     ) -> El {
         match b {
             Block::Quote(inner) => {
-                let inner_maps = match map { BlockMap::Quote(m) => m.as_slice(), _ => &[][..] };
+                let (inner_maps, alert) = match map { BlockMap::Quote(m, a) => (m.as_slice(), *a), _ => (&[][..], None) };
                 let q = self.s.quote;
                 let saved = self.flow.get();
                 let first_task = self.next_task.get();
@@ -328,7 +330,7 @@ impl Renderer<'_> {
                 self.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, quoted: true, ..saved });
                 self.run_frames(
                     vec![
-                        RenderFrame::quote(b, quote_dir, inner, inner_maps, saved, first_task),
+                        RenderFrame::quote(b, quote_dir, inner, inner_maps, alert, saved, first_task),
                         RenderFrame::blocks(inner, pb.map(memo::PreBlock::inner), inner_maps, false, false, false, false, col().w_full()),
                     ],
                     dirs,
@@ -486,12 +488,12 @@ impl Renderer<'_> {
                         match b {
                             Block::Quote(inner) => {
                                 *pending = Some((key_slot, top, prose, cap_prose, own));
-                                let inner_maps = match map { BlockMap::Quote(m) => m.as_slice(), _ => &[][..] };
+                                let (inner_maps, alert) = match map { BlockMap::Quote(m, a) => (m.as_slice(), *a), _ => (&[][..], None) };
                                 let q = self.s.quote;
                                 let saved = self.flow.get();
                                 let first_task = self.next_task.get();
                                 self.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, quoted: true, ..saved });
-                                stack.push(RenderFrame::quote(b, own, inner, inner_maps, saved, first_task));
+                                stack.push(RenderFrame::quote(b, own, inner, inner_maps, alert, saved, first_task));
                                 stack.push(RenderFrame::blocks(inner, pb.map(memo::PreBlock::inner), inner_maps, false, false, child_open_tail, am, col().w_full()));
                                 descended = true;
                                 break;
@@ -542,20 +544,33 @@ impl Renderer<'_> {
                     }
                 }
                 RenderFrame::Quote { .. } => {
-                    let Some(RenderFrame::Quote { quote_block, quote_dir, inner, inner_maps, saved_flow, first_task }) = stack.pop() else { unreachable!() };
+                    let Some(RenderFrame::Quote { quote_block, quote_dir, inner, inner_maps, alert, saved_flow, first_task }) = stack.pop() else { unreachable!() };
                     let drawn = ret.take().unwrap();
                     self.flow.set(saved_flow);
                     let q = self.s.quote;
-                    let quote = bidi::directed(
-                        row().role("blockquote").w_full()
-                            .child(el().w(q.width).h_full().radius((q.width / 2.0).min(1.0)).fill(self.s.quote_rule))
-                            .child(drawn.shrink().pl(q.pad)),
-                        quote_dir,
-                    );
+                    let rule_color = alert.map_or(self.s.quote_rule, |a| self.s.alert_colors[a.index()]);
+                    let body_el = match alert {
+                        Some(kind) => {
+                            let title_style = rune::TextStyle { weight: self.s.strong_weight, ..self.s.body };
+                            col().w_full().shrink().pl(q.pad).gap(4.0)
+                                .child(rune::text(kind.title()).key("alert-title").font(title_style).color(rule_color))
+                                .child(drawn)
+                        }
+                        None => drawn.shrink().pl(q.pad),
+                    };
+                    let mut quote_row = row()
+                        .role(if alert.is_some() { "note" } else { "blockquote" })
+                        .w_full()
+                        .child(el().w(q.width).h_full().radius((q.width / 2.0).min(1.0)).fill(rule_color))
+                        .child(body_el);
+                    if let Some(kind) = alert {
+                        quote_row = quote_row.label(kind.title());
+                    }
+                    let quote = bidi::directed(quote_row, quote_dir);
                     ret = Some(match &self.quote_frame {
                         Some(f) => {
                             let txt = self.plain_text_rc(quote_block, inner, inner_maps, first_task, Flow { lead: None, ..saved_flow }, quote_plain_cache);
-                            f(quote, &QuoteFrame { text: &txt })
+                            f(quote, &QuoteFrame { text: &txt, alert })
                         }
                         None => quote,
                     });
