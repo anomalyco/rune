@@ -1,0 +1,2 @@
+- **`rune-image`: guard IndexedDB `wasm_bindgen` module import with `web-browser`.** Add the explicit `wasm32-unknown-unknown` + `web-browser` `cfg` gate directly above the `/src/persistent/idb.js` import in `persistent/web.rs` to match the crate's other JS module bindings and feature-gate check.
+- **`rune-a11y`: clear denied `clippy::let_underscore_must_use` on Windows (#11073).** Discard the best-effort `compare_exchange` result in `windows::context` via `.ok()` so Windows clippy builds do not abort on `rune-a11y`.

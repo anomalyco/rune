@@ -212,7 +212,7 @@ fn dot_cycle_coalesce_barrier() -> El {
 }
 
 fn step_triple_with_skips<S: 'static>(
-    rts: &mut [crate::Runtime<S>; 3],
+    rts: &mut [Box<crate::Runtime<S>>; 3],
     dt: f64,
 ) -> Vec<(usize, usize)> {
     rts[0].frame(dt);

@@ -16,6 +16,7 @@ use super::{
     now_unix_secs,
 };
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
 #[wasm_bindgen::prelude::wasm_bindgen(module = "/src/persistent/idb.js")]
 extern "C" {
     #[wasm_bindgen(js_name = idbGet)]

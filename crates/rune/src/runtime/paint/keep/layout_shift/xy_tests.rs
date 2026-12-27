@@ -24,7 +24,7 @@ fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
-fn assert_xy_parity<S: 'static>(rts: &[Runtime<S>; 3], label: &str) {
+fn assert_xy_parity<S: 'static>(rts: &[Box<Runtime<S>>; 3], label: &str) {
     assert_triple_parity(rts, label);
     #[cfg(debug_assertions)]
     {
@@ -51,7 +51,7 @@ fn assert_xy_parity<S: 'static>(rts: &[Runtime<S>; 3], label: &str) {
     }
 }
 
-fn click_node<S: 'static>(rts: &mut [Runtime<S>; 3], key: &str, label: &str) {
+fn click_node<S: 'static>(rts: &mut [Box<Runtime<S>>; 3], key: &str, label: &str) {
     let idx = node_idx(&rts[1], key);
     let r = rts[1].paint.drawn[idx];
     let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
@@ -563,7 +563,7 @@ fn fractional_subpixel_y_and_active_y_spring_glide_fail_closed() {
     assert_eq!(oc[1].paint.keep.or_init().stats.shifted_hits, 0);
 }
 
-fn assert_contain_parity<S: 'static>(rts: &[Runtime<S>; 3], label: &str) {
+fn assert_contain_parity<S: 'static>(rts: &[Box<Runtime<S>>; 3], label: &str) {
     assert_xy_parity(rts, label);
     let [_, copied, fresh] = rts;
     for idx in 0..copied.paint.inh_scratch.len() {
