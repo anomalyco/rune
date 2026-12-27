@@ -3,8 +3,6 @@
 //! Shared across all three icon paths (static monochrome, animated monochrome, and multi-colour
 //! `rune-svg`) so non-square and non-zero-origin viewBoxes centre identically everywhere.
 
-const MAX_VIEW_DIM: f32 = rune_core::svg_sanitize::SvgLimits::MAX_VIEW_DIM;
-
 const MAX_ROOT_ATTRS: usize = 64;
 
 /// Parsed opening tag of a single root `<svg ...>` wrapper in an icon body.
@@ -28,7 +26,7 @@ pub fn resolve(body: &str, view: f32) -> Option<[f32; 4]> {
     {
         return parse_view_box_attr(attr.value);
     }
-    if view.is_finite() && view > 0.0 && view <= MAX_VIEW_DIM {
+    if view.is_finite() && view > 0.0 {
         Some([0.0, 0.0, view, view])
     } else {
         None
@@ -37,7 +35,7 @@ pub fn resolve(body: &str, view: f32) -> Option<[f32; 4]> {
 
 /// Parses an SVG `viewBox` attribute value: four finite numbers `min-x min-y width height`
 /// separated by whitespace and/or at most one comma between adjacent numbers, with positive
-/// `width` and `height` within `MAX_VIEW_DIM`.
+/// `width` and `height`.
 pub fn parse_view_box_attr(raw: &str) -> Option<[f32; 4]> {
     let bytes = raw.as_bytes();
     let mut i = 0;
@@ -72,7 +70,7 @@ pub fn parse_view_box_attr(raw: &str) -> Option<[f32; 4]> {
         return None;
     }
     let [vx, vy, vw, vh] = nums;
-    if vw <= 0.0 || vh <= 0.0 || vw > MAX_VIEW_DIM || vh > MAX_VIEW_DIM {
+    if vw <= 0.0 || vh <= 0.0 {
         return None;
     }
     Some([vx, vy, vw, vh])
