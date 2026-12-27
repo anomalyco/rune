@@ -12,7 +12,7 @@ fn active_lane_compaction_preserves_external_choreography_and_track_ids() {
     for i in 0..500u64 {
         let id = NodeId(5000 + i);
         scene.insert(id, NodeSpec::new(Rect::new(0.0, i as f32 * 4.0, 40.0, 4.0)), Mount::Initial);
-        scene.set(id, prop::OPACITY, 0.5);
+        scene.seed_track(id, prop::OPACITY, 0.5);
         scene.set(id, prop::SCALE, 1.1);
         scene.set_frame(id, Rect::new(4.0, i as f32 * 4.0, 40.0, 4.0), LayoutAnim::INSTANT);
     }
@@ -83,15 +83,15 @@ fn dead_settled_event_never_aliases_compacted_or_reallocated_track() {
     let mut scene = Scene::new();
     let done_node = NodeId(1);
     scene.insert(done_node, NodeSpec::new(Rect::new(0.0, 0.0, 20.0, 20.0)), Mount::Initial);
-    scene.set(done_node, prop::OPACITY, 0.9);
+    scene.seed_track(done_node, prop::OPACITY, 0.9);
     for i in 0..200u64 {
         let id = NodeId(100 + i);
         scene.insert(id, NodeSpec::new(Rect::new(0.0, i as f32 * 4.0, 20.0, 4.0)), Mount::Initial);
-        scene.set(id, prop::OPACITY, 0.8);
+        scene.seed_track(id, prop::OPACITY, 0.8);
     }
     let survivor = NodeId(999);
     scene.insert(survivor, NodeSpec::new(Rect::new(0.0, 0.0, 20.0, 20.0)), Mount::Initial);
-    scene.set(survivor, prop::OPACITY, 0.7);
+    scene.seed_track(survivor, prop::OPACITY, 0.7);
     scene.frame_at(0.0);
 
     scene.animate(done_node, prop::OPACITY, 0.3, Curve::linear(0.05));
@@ -123,11 +123,11 @@ fn dead_settled_event_never_aliases_compacted_or_reallocated_track() {
     let mut empty_scene = Scene::new();
     let dying = NodeId(1);
     empty_scene.insert(dying, NodeSpec::new(Rect::new(0.0, 0.0, 20.0, 20.0)), Mount::Initial);
-    empty_scene.set(dying, prop::OPACITY, 0.9);
+    empty_scene.seed_track(dying, prop::OPACITY, 0.9);
     for i in 0..200u64 {
         let id = NodeId(100 + i);
         empty_scene.insert(id, NodeSpec::new(Rect::new(0.0, 0.0, 20.0, 4.0)), Mount::Initial);
-        empty_scene.set(id, prop::OPACITY, 0.6);
+        empty_scene.seed_track(id, prop::OPACITY, 0.6);
     }
     empty_scene.frame_at(0.0);
     empty_scene.animate(dying, prop::OPACITY, 0.4, Curve::linear(0.05));
@@ -140,7 +140,7 @@ fn dead_settled_event_never_aliases_compacted_or_reallocated_track() {
 
     let fresh = NodeId(42);
     empty_scene.insert(fresh, NodeSpec::new(Rect::new(0.0, 0.0, 20.0, 20.0)), Mount::Initial);
-    empty_scene.set(fresh, prop::OPACITY, 0.25);
+    empty_scene.seed_track(fresh, prop::OPACITY, 0.25);
     let settled_empty = empty_scene
         .store()
         .events()
@@ -278,7 +278,7 @@ fn transparent_red_fill_guard_prevents_drift_and_dead_set_touched_keeps_compact_
     // Must NOT retire `FILL` because `Color::read_lanes` does not bit-match `transparent_red`.
     scene.shrink_to_live();
     assert!(scene.store().has(id, prop::FILL), "non-round-tripping FILL must not retire");
-    scene.set(id, prop::OPACITY, 0.85);
+    scene.seed_track(id, prop::OPACITY, 0.85);
     scene.frame_at(2.1);
     assert_eq!(
         scene.presented(id).unwrap().fill,
@@ -295,7 +295,7 @@ fn transparent_red_fill_guard_prevents_drift_and_dead_set_touched_keeps_compact_
     scene.frame_at(5.0);
     let temp = NodeId(9999);
     scene.insert(temp, NodeSpec::new(Rect::new(0.0, 0.0, 10.0, 10.0)), Mount::Initial);
-    scene.set(temp, prop::OPACITY, 0.5);
+    scene.seed_track(temp, prop::OPACITY, 0.5);
     scene.unmount(temp);
 
     scene.shrink_to_live();
@@ -387,7 +387,7 @@ fn hot_track_slab_alloc_retire_and_live_compact_parity() {
     for i in 0..300u64 {
         let id = NodeId(4000 + i);
         compacted.insert(id, NodeSpec::new(Rect::new(0.0, i as f32 * 4.0, 40.0, 4.0)).parent(root), Mount::Initial);
-        compacted.set(id, prop::OPACITY, 0.7);
+        compacted.seed_track(id, prop::OPACITY, 0.7);
         compacted.set_frame(id, Rect::new(8.0, i as f32 * 4.0, 40.0, 4.0), LayoutAnim::new(fast));
     }
     compacted.frame_at(0.0);
@@ -607,12 +607,12 @@ fn direct_store_mut_remove_prunes_stale_hot_slot_while_animating() {
     for i in 0..200u64 {
         let id = NodeId(7000 + i);
         scene.insert(id, NodeSpec::new(Rect::new(0.0, i as f32 * 4.0, 40.0, 4.0)).parent(root), Mount::Initial);
-        scene.set(id, prop::OPACITY, 0.8);
+        scene.seed_track(id, prop::OPACITY, 0.8);
     }
     scene.insert(victim, NodeSpec::new(Rect::new(10.0, 10.0, 80.0, 24.0)).parent(root), Mount::Initial);
     scene.insert(runner, NodeSpec::new(Rect::new(10.0, 40.0, 80.0, 24.0)).parent(root), Mount::Initial);
     scene.insert(reuser, NodeSpec::new(Rect::new(10.0, 70.0, 80.0, 24.0)).parent(root), Mount::Initial);
-    scene.set(victim, prop::OPACITY, 0.5);
+    scene.seed_track(victim, prop::OPACITY, 0.5);
     scene.animate(runner, prop::OPACITY, 0.25, Spring::new(0.6, 0.0));
     scene.frame_at(0.05);
     for i in 0..200u64 {
@@ -765,7 +765,7 @@ fn idle_compaction_prunes_stale_cold_and_presence_opacity_handles_after_slot_reu
     for i in 0..200u64 {
         let id = NodeId(9000 + i);
         scene.insert(id, NodeSpec::new(box_rect), Mount::Initial);
-        scene.set(id, prop::OPACITY, 0.5);
+        scene.seed_track(id, prop::OPACITY, 0.5);
     }
 
     scene.insert(
@@ -777,9 +777,9 @@ fn idle_compaction_prunes_stale_cold_and_presence_opacity_handles_after_slot_reu
     scene.insert(node_b_presence, NodeSpec::new(box_rect), Mount::Initial);
     scene.insert(survivor, NodeSpec::new(box_rect), Mount::Initial);
 
-    scene.set(node_a, prop::RADIUS, Corners::all(12.0));
+    scene.seed_track(node_a, prop::RADIUS, Corners::all(12.0));
     scene.set(node_a, prop::PRESENCE_OPACITY, 0.4);
-    scene.set(survivor, prop::OPACITY, 0.8);
+    scene.seed_track(survivor, prop::OPACITY, 0.8);
     scene.frame_at(0.0);
 
     let old_radius = scene.store().track_id(node_a, prop::RADIUS).expect("node_a radius track");
@@ -798,8 +798,8 @@ fn idle_compaction_prunes_stale_cold_and_presence_opacity_handles_after_slot_reu
     scene.store_mut().remove(node_a, prop::PRESENCE_OPACITY);
 
     // Reuse both freed slots with scene-owned 1-lane `OPACITY` tracks (LIFO order).
-    scene.set(node_b_presence, prop::OPACITY, 0.25);
-    scene.set(node_b_radius, prop::OPACITY, 0.35);
+    scene.seed_track(node_b_presence, prop::OPACITY, 0.25);
+    scene.seed_track(node_b_radius, prop::OPACITY, 0.35);
     let b_presence_id = scene.store().track_id(node_b_presence, prop::OPACITY).expect("b_presence track");
     let b_radius_id = scene.store().track_id(node_b_radius, prop::OPACITY).expect("b_radius track");
     assert_eq!(b_presence_id.index_usize(), old_presence_opacity.index_usize());
@@ -851,8 +851,8 @@ fn idle_compaction_prunes_stale_cold_and_presence_opacity_handles_after_slot_reu
     let mut replaced = Scene::new();
     replaced.insert(node_a, NodeSpec::new(box_rect).radius(base_radius), Mount::Initial);
     replaced.insert(node_b_radius, NodeSpec::new(box_rect), Mount::Initial);
-    replaced.set(node_a, prop::RADIUS, Corners::all(16.0));
-    replaced.set(node_a, prop::OPACITY, 0.6);
+    replaced.seed_track(node_a, prop::RADIUS, Corners::all(16.0));
+    replaced.seed_track(node_a, prop::OPACITY, 0.6);
     replaced.set(node_a, prop::PRESENCE_OPACITY, 0.5);
     replaced.frame_at(0.0);
     let prev_r = replaced.store().track_id(node_a, prop::RADIUS).unwrap();

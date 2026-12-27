@@ -114,16 +114,16 @@ fn pre_compaction_dead_track_ids_never_alias_survivors_or_fresh_allocations() {
     let survivor = NodeId(500);
     let box_rect = Rect::new(0.0, 0.0, 20.0, 20.0);
     scene.insert(stay, NodeSpec::new(box_rect), Mount::Initial);
-    scene.set(stay, prop::OPACITY, 0.25);
+    scene.seed_track(stay, prop::OPACITY, 0.25);
     scene.insert(dead, NodeSpec::new(box_rect), Mount::Initial);
-    scene.set(dead, prop::OPACITY, 0.35);
+    scene.seed_track(dead, prop::OPACITY, 0.35);
     for i in 10..210u64 {
         let id = NodeId(i);
         scene.insert(id, NodeSpec::new(box_rect), Mount::Initial);
-        scene.set(id, prop::OPACITY, 0.5);
+        scene.seed_track(id, prop::OPACITY, 0.5);
     }
     scene.insert(survivor, NodeSpec::new(box_rect), Mount::Initial);
-    scene.set(survivor, prop::OPACITY, 0.75);
+    scene.seed_track(survivor, prop::OPACITY, 0.75);
     scene.set(survivor, prop::SCALE, 1.25);
     scene.frame_at(0.0);
 
@@ -230,7 +230,7 @@ fn idle_shrink_to_live_preserves_live_external_and_phase_animator_track_ids() {
     for i in 1000..1200u64 {
         let id = NodeId(i);
         scene.insert(id, NodeSpec::new(box_rect), Mount::Initial);
-        scene.set(id, prop::OPACITY, 0.5);
+        scene.seed_track(id, prop::OPACITY, 0.5);
     }
 
     let ext_node = NodeId(1);
@@ -261,7 +261,7 @@ fn idle_shrink_to_live_preserves_live_external_and_phase_animator_track_ids() {
     for i in 2000..2200u64 {
         let id = NodeId(i);
         scene.insert(id, NodeSpec::new(box_rect), Mount::Initial);
-        scene.set(id, prop::OPACITY, 0.5);
+        scene.seed_track(id, prop::OPACITY, 0.5);
     }
     let trailing_dead = scene.store().track_id(NodeId(2199), prop::OPACITY).expect("trailing track");
 
@@ -585,7 +585,7 @@ fn release_flushes_due_sanitizes_bounds_sets_logical_end_and_clears_scene_owned(
     let mut scene = Scene::new();
     let sn = NodeId(30);
     scene.insert(sn, NodeSpec::new(Rect::new(0.0, 0.0, 10.0, 10.0)), Mount::Initial);
-    scene.set(sn, prop::OPACITY, 0.5);
+    scene.seed_track(sn, prop::OPACITY, 0.5);
     let stid = scene.store().track_id(sn, prop::OPACITY).unwrap();
     assert!(scene.store().is_scene_owned(stid));
     let rtid = scene.store_mut().release(sn, prop::OPACITY, 0.0, Release::Decay(Decay::IOS_NORMAL));

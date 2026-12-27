@@ -229,16 +229,94 @@ impl Scene {
         match slot {
             TargetSlot::Active(i) => {
                 let has_live = self.sync_node_track_raw(i, prop).is_some();
-                if has_live || !self.is_base_lanes(i, prop, value) {
+                if has_live {
+                    self.track_set_lanes(i, prop, class, value);
+                } else if !self.is_base_lanes(i, prop, value)
+                    && !self.try_set_base_lanes(i, prop, value)
+                {
                     self.track_set_lanes(i, prop, class, value);
                 }
             }
             TargetSlot::Resting { idx, at_base } => {
                 if !at_base {
+                    let id = self.resting.nodes[idx].id;
+                    if !self.resting.is_presented(&self.resting.nodes[idx])
+                        && !self.store.has_raw(id, prop)
+                        && self.try_set_resting_base_lanes(idx, prop, value)
+                    {
+                        return;
+                    }
                     let i = self.promote_resting(idx);
-                    self.track_set_lanes(i, prop, class, value);
+                    if self.sync_node_track_raw(i, prop).is_some()
+                        || !self.try_set_base_lanes(i, prop, value)
+                    {
+                        self.track_set_lanes(i, prop, class, value);
+                    }
                 }
             }
+        }
+    }
+
+    /// Writes `OPACITY`, `RADIUS`, or `FILL` directly to active node `i`'s base storage without
+    /// allocating an `AnimationStore` track. Snapshots any already-presented base visual so
+    /// `presented()` stays isolated until the next `frame_at` and `paint_changed` still fires.
+    fn try_set_base_lanes(&mut self, i: usize, prop: PropId, value: &[f32]) -> bool {
+        if prop == prop::OPACITY.id {
+            self.nodes[i].opacity = value[0];
+            self.mark_changed(i, prop);
+            return true;
+        }
+        if prop == prop::RADIUS.id || prop == prop::FILL.id {
+            let (cur_radius, cur_fill) = self.node_visual(i);
+            let (next_radius, next_fill) = if prop == prop::RADIUS.id {
+                (Corners::read_lanes(&value[..4]), cur_fill)
+            } else {
+                (cur_radius, Color::read_lanes(&value[..4]))
+            };
+            self.snapshot_visual_before_change(i, next_radius, next_fill);
+            let id = self.nodes[i].id;
+            let old_vis = self.nodes[i].visual;
+            let new_vis = self.visuals.intern(id, next_radius, next_fill);
+            if old_vis != new_vis {
+                self.visuals.release(old_vis, id);
+                self.nodes[i].visual = new_vis;
+            }
+            self.mark_changed(i, prop);
+            return true;
+        }
+        false
+    }
+
+    fn try_set_resting_base_lanes(&mut self, idx: usize, prop: PropId, value: &[f32]) -> bool {
+        if prop == prop::OPACITY.id {
+            self.resting.nodes[idx].opacity = value[0];
+            return true;
+        }
+        if prop == prop::RADIUS.id || prop == prop::FILL.id {
+            let id = self.resting.nodes[idx].id;
+            let old_vis = self.resting.nodes[idx].visual;
+            let (cur_radius, cur_fill) = self.visuals.get(old_vis, id);
+            let (next_radius, next_fill) = if prop == prop::RADIUS.id {
+                (Corners::read_lanes(&value[..4]), cur_fill)
+            } else {
+                (cur_radius, Color::read_lanes(&value[..4]))
+            };
+            let new_vis = self.visuals.intern(id, next_radius, next_fill);
+            if old_vis != new_vis {
+                self.visuals.release(old_vis, id);
+                self.resting.nodes[idx].visual = new_vis;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Allocates a scene-owned `AnimationStore` track directly, bypassing the base-write fast path
+    /// in [`Self::snap`] for tests that exercise track storage and compaction.
+    #[cfg(test)]
+    pub(crate) fn seed_track<T: Animatable>(&mut self, id: NodeId, prop: Prop<T>, value: T) {
+        if let Some(i) = self.active_or_promote(id) {
+            self.track_set(i, prop, value);
         }
     }
 
@@ -540,6 +618,50 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snap_visual_props_updates_base_without_allocating_tracks() {
+        let mut s = Scene::new();
+        let id = NodeId(10);
+        let rest_id = NodeId(11);
+        let r = Rect::new(0.0, 0.0, 40.0, 20.0);
+        s.insert(id, NodeSpec::new(r), Mount::Initial);
+        s.insert_lazy_resting(rest_id, None, None, r, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0);
+
+        // Unpresented resting node updates in place without promoting or creating a track.
+        s.snap(rest_id, prop::OPACITY, 0.6);
+        s.snap(rest_id, prop::RADIUS, Corners::all(6.0));
+        s.snap(rest_id, prop::FILL, Color::rgba(0.2, 0.4, 0.8, 1.0));
+        assert!(s.is_resting(rest_id));
+        assert_eq!(s.store().track_len(), 0);
+
+        s.frame_at(0.0);
+        let before = s.presented(id).unwrap();
+        let red = Color::rgba(0.9, 0.1, 0.2, 1.0);
+        s.snap(id, prop::OPACITY, 0.5);
+        s.snap(id, prop::RADIUS, Corners::all(8.0));
+        s.snap(id, prop::FILL, red);
+        assert_eq!(s.store().track_len(), 0);
+        // Pre-frame `presented()` remains isolated at the prior snapshot.
+        assert_eq!(s.presented(id).unwrap().fill, before.fill);
+        assert_eq!(s.presented(id).unwrap().radius, before.radius);
+        assert_eq!(s.presented(id).unwrap().opacity, before.opacity);
+
+        let out = s.frame_at(1.0 / 60.0);
+        assert!(out.changed.iter().any(|p| p.node == id));
+        let after = s.presented(id).unwrap();
+        assert!((after.opacity - 0.5).abs() < 1e-6);
+        assert_eq!(after.radius, Corners::all(8.0));
+        assert_eq!(after.fill, Color::read_lanes(&lanes(&red)[..4]));
+        assert_eq!(s.store().track_len(), 0);
+
+        // Subsequent animation starts from the updated base value and allocates a track.
+        s.animate(id, prop::OPACITY, 0.1, Spring::SMOOTH);
+        assert_eq!(s.store().track_len(), 1);
+        s.frame_at(2.0 / 60.0);
+        let mid = s.presented(id).unwrap().opacity;
+        assert!(mid < 0.5 && mid > 0.1, "expected fade from 0.5 toward 0.1, got {mid}");
+    }
 
     #[test]
     fn is_resting_at_tracks_presence_frame_and_active_animations() {

@@ -16,7 +16,7 @@ fn shrink_to_live_compacts_unmounted_nodes_and_tracks_preserving_live_state() {
     for i in 0..2000u64 {
         let id = NodeId(100 + i);
         scene.insert(id, NodeSpec::new(Rect::new(0.0, i as f32 * 20.0, 800.0, 18.0)).parent(root), Mount::Initial);
-        scene.set(id, prop::OPACITY, 0.9);
+        scene.seed_track(id, prop::OPACITY, 0.9);
     }
     scene.frame_at(0.0);
     assert_eq!(scene.len(), 2004);
@@ -62,7 +62,7 @@ fn scene_estimated_bytes_tracks_growth_and_shrink_to_live() {
     for i in 0..1000u64 {
         let id = NodeId(10 + i);
         scene.insert(id, NodeSpec::new(Rect::new(0.0, i as f32 * 20.0, 400.0, 18.0)).parent(root), Mount::Initial);
-        scene.set(id, prop::OPACITY, 0.8);
+        scene.seed_track(id, prop::OPACITY, 0.8);
     }
     scene.frame_at(0.0);
     let peak_scene = scene.estimated_bytes();
@@ -655,7 +655,7 @@ fn active_store_compaction_runs_while_spring_animates_with_zero_discontinuity() 
     for i in 0..600u64 {
         let id = NodeId(2000 + i);
         compacted.insert(id, NodeSpec::new(Rect::new(0.0, i as f32 * 4.0, 50.0, 4.0)), Mount::Initial);
-        compacted.set(id, prop::OPACITY, 0.5);
+        compacted.seed_track(id, prop::OPACITY, 0.5);
         compacted.set(id, prop::SCALE, 1.2);
         compacted.set_frame(id, Rect::new(4.0, i as f32 * 4.0, 50.0, 4.0), LayoutAnim::new(Spring::new(0.1, 0.0)));
     }
@@ -778,7 +778,7 @@ fn settled_at_base_tracks_retire_and_idle_out_buffer_shrinks_to_256() {
     // Keep one non-base track (`OPACITY = 0.4`) and one no-base track (`SCROLL`) that must survive.
     let keep_opacity = NodeId(500);
     let keep_scroll = NodeId(501);
-    scene.set(keep_opacity, prop::OPACITY, 0.4);
+    scene.seed_track(keep_opacity, prop::OPACITY, 0.4);
     scene.set(keep_scroll, prop::SCROLL, Vec2::new(0.0, 120.0));
 
     scene.frame_at(4.0);
