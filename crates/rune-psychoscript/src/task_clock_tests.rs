@@ -385,3 +385,141 @@ module.exports = {
         "first live VM after failed boot must inherit authoritative clock 20.0 (got {recovered_due})"
     );
 }
+
+#[test]
+fn authoritative_zero_delay_timers_fire_once_per_poll() {
+    let src = r#"
+let iv = 0;
+let to = 0;
+let dl = 0;
+let later = 0;
+
+function tickTimeout() {
+    to += 1;
+    setTimeout(tickTimeout, 0);
+}
+
+function tickDelay() {
+    dl += 1;
+    task.delay(0, tickDelay);
+}
+
+module.exports = {
+    start() {
+        setInterval(() => { iv += 1; }, 0);
+        setTimeout(tickTimeout, 0);
+        task.delay(0, tickDelay);
+        task.delay(0.25, () => { later += 1; });
+    },
+    state() {
+        return { iv, to, dl, later };
+    },
+};
+"#;
+    for budget in [crate::PollBudget::DEFAULT, crate::PollBudget::unlimited()] {
+        let opts = ScriptOptions::new().poll_budget(budget);
+        let script = Script::with_options("auth_zero_delay", Sources::single(src), opts);
+        assert!(script.error().is_none(), "start: {:?}", script.error());
+        script.set_frame_clock(10.0);
+
+        let mut rt = Runtime::new(
+            script,
+            |_: &Script, _: &mut Cx<Script>| rune::el(),
+            (100.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.poll = Some(|s, now, tx| s.poll(now, tx));
+        rt.frame(10.0);
+        rt.state.call("start", []).expect("start");
+
+        rt.frame(0.0);
+        let st = rt.state.query("state", []).expect("state poll 1");
+        assert_eq!(st.get("iv").as_i64(), Some(1), "budget {budget:?}");
+        assert_eq!(st.get("to").as_i64(), Some(1), "budget {budget:?}");
+        assert_eq!(st.get("dl").as_i64(), Some(1), "budget {budget:?}");
+        assert_eq!(st.get("later").as_i64(), Some(0), "budget {budget:?}");
+
+        rt.frame(0.0);
+        let st = rt.state.query("state", []).expect("state poll 2");
+        assert_eq!(st.get("iv").as_i64(), Some(2), "budget {budget:?}");
+        assert_eq!(st.get("to").as_i64(), Some(2), "budget {budget:?}");
+        assert_eq!(st.get("dl").as_i64(), Some(2), "budget {budget:?}");
+        assert_eq!(st.get("later").as_i64(), Some(0), "budget {budget:?}");
+
+        rt.frame(0.25);
+        let st = rt.state.query("state", []).expect("state poll 3");
+        assert_eq!(st.get("iv").as_i64(), Some(3), "budget {budget:?}");
+        assert_eq!(st.get("to").as_i64(), Some(3), "budget {budget:?}");
+        assert_eq!(st.get("dl").as_i64(), Some(3), "budget {budget:?}");
+        assert_eq!(st.get("later").as_i64(), Some(1), "budget {budget:?}");
+
+        let next = rt.state.next_deadline().expect("deferred 0-delay deadline");
+        assert!((next - 10.25).abs() < 1e-9, "expected 10.25, got {next}");
+    }
+}
+
+#[test]
+fn reentrant_set_frame_clock_syncs_across_turn_and_reload() {
+    use std::cell::RefCell;
+    use std::rc::{Rc, Weak};
+
+    let slot: Rc<RefCell<Option<Weak<Script>>>> = Rc::new(RefCell::new(None));
+    let slot_setup = slot.clone();
+    let opts = ScriptOptions::new().setup(move |host| {
+        let slot_cb = slot_setup.clone();
+        let set_clock = host.ctx().new_local_fn("setClock", move |ctx, args| {
+            if let Ok(t) = ctx.format_val(args.get(0)).parse::<f64>()
+                && let Some(script) = slot_cb.borrow().as_ref().and_then(Weak::upgrade)
+            {
+                script.set_frame_clock(t);
+            }
+            Ok(crate::Val::UNDEFINED)
+        });
+        host.global("setClock", set_clock);
+        Ok(())
+    });
+
+    let initial = r#"
+let timer = null;
+module.exports = {
+    bump() { setClock(30); },
+    arm() {
+        if (timer !== null) clearTimeout(timer);
+        timer = setTimeout(() => {}, 200);
+    },
+    saveHotState() {
+        setClock(50);
+        return { ok: true };
+    },
+};
+"#;
+    let script = Rc::new(Script::with_options("auth_reentrant", Sources::single(initial), opts));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    *slot.borrow_mut() = Some(Rc::downgrade(&script));
+
+    // Reentrant set_frame_clock during an active JS turn is flushed in Inner::settle.
+    script.call("bump", []).expect("bump");
+    assert!(matches!(script.inner.clock_sync.get(), crate::lifecycle::ClockSync::HostClean));
+    script.call("arm", []).expect("arm 30");
+    let due = script.next_deadline().expect("due after bump");
+    assert!((due - 30.2).abs() < 1e-9, "expected 30.2, got {due}");
+
+    // Failed reload after saveHotState calls set_frame_clock keeps the old VM synced to 50.0.
+    let err = script.reload(Sources::single("throw new Error('boom');"));
+    assert!(err.is_err(), "expected reload failure");
+    script.call("arm", []).expect("arm 50");
+    let due = script.next_deadline().expect("due after failed reload");
+    assert!((due - 50.2).abs() < 1e-9, "expected 50.2, got {due}");
+
+    // Successful reload whose entry calls set_frame_clock syncs the newly committed VM to 75.0.
+    let reloaded = r#"
+setClock(75);
+module.exports = {
+    arm() { setTimeout(() => {}, 200); },
+};
+"#;
+    script.reload(Sources::single(reloaded)).expect("reload 75");
+    script.call("arm", []).expect("arm 75");
+    let due = script.next_deadline().expect("due after reload");
+    assert!((due - 75.2).abs() < 1e-9, "expected 75.2, got {due}");
+}

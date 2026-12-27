@@ -77,9 +77,7 @@ impl Sched {
     pub(crate) fn new(shared: Arc<Shared>, clock: f64) -> Self {
         Sched {
             clock,
-            clock_source: ClockSource::Wall {
-                read_at: rune::time::now(),
-            },
+            clock_source: ClockSource::Wall { read_at: rune::time::now() },
             timers: BinaryHeap::new(),
             parked: FxHashMap::default(),
             defers: VecDeque::new(),
@@ -153,14 +151,7 @@ impl Sched {
         let id = self.alloc_id();
         let since = self.now();
         let at = since + seconds.max(0.0);
-        self.parked.insert(
-            id,
-            Parked {
-                func,
-                since,
-                is_wait,
-            },
-        );
+        self.parked.insert(id, Parked { func, since, is_wait });
         self.timers.push(Reverse(Due(at, id)));
         self.maybe_compact_timers();
         self.changed = true;
@@ -585,12 +576,19 @@ fn drain_completions(session: &mut Session, tracker: &mut PollTracker) -> usize 
 }
 
 fn drain_timers(session: &mut Session, now: f64, tracker: &mut PollTracker) -> usize {
+    // Snapshot the latest ID so 0-delay timers scheduled mid-drain wait for the next poll.
+    let Some(cutoff) = session.with_user_data::<Sched, _>(|s| s.next) else { return 0 };
+    let mut deferred = Vec::new();
     let mut ran = 0;
     while tracker.can_run() {
         let next = session.with_user_data_mut::<Sched, _>(|s| {
             while let Some(Reverse(Due(at, id))) = s.timers.peek().copied() {
                 if at > now { break; }
                 s.timers.pop();
+                if id > cutoff {
+                    if s.parked.contains_key(&id) { deferred.push(Reverse(Due(at, id))); }
+                    continue;
+                }
                 if let Some(p) = s.parked.remove(&id) { return Some(p); }
             }
             s.maybe_compact_timers();
@@ -614,6 +612,12 @@ fn drain_timers(session: &mut Session, now: f64, tracker: &mut PollTracker) -> u
         tracker.record();
         ran += 1;
         if session.is_fatal() { clear_defers(session); break; }
+    }
+    if !deferred.is_empty() && !session.is_fatal() {
+        session.with_user_data_mut::<Sched, _>(|s| {
+            let parked = &s.parked;
+            s.timers.extend(deferred.into_iter().filter(|d| parked.contains_key(&d.0.1)));
+        });
     }
     ran
 }
@@ -787,10 +791,8 @@ pub(crate) fn collect_unhandled_rejections(session: &mut Session) {
     if !rejections.is_empty() {
         session.with_user_data_mut::<Sched, _>(|s| {
             for msg in rejections {
-                s.errors.push(ScriptError::new(
-                    ErrorKind::Runtime,
-                    format!("Unhandled promise rejection: {msg}"),
-                ));
+                let err = format!("Unhandled promise rejection: {msg}");
+                s.errors.push(ScriptError::new(ErrorKind::Runtime, err));
             }
         });
     }

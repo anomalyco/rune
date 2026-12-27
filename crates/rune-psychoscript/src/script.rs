@@ -582,6 +582,7 @@ impl Inner {
             task::collect_unhandled_rejections(&mut session);
             session.gc_step();
         }
+        self.sync_sched_clock(&mut session);
         let sched = session.with_user_data_mut::<Sched, _>(|s| {
             let errors = std::mem::take(&mut s.errors);
             let deadline = s.next_deadline();

@@ -263,6 +263,12 @@ impl Inner {
             }
         });
 
+        let prev_sync = self.clock_sync.get();
+        let mark_host_dirty = || {
+            if self.clock_sync.get().is_host() {
+                self.clock_sync.set(ClockSync::HostDirty);
+            }
+        };
         let swapped = (|| -> Result<(), ScriptError> {
             let base = match self.spare.take() {
                 Some(base) => base,
@@ -270,11 +276,6 @@ impl Inner {
             };
             let host_clock = self.clock_sync.get().is_host();
             let (vm, loader) = Vm::new(base, &compiled, self.clock.get(), host_clock);
-            self.clock_sync.set(if host_clock {
-                ClockSync::HostClean
-            } else {
-                ClockSync::WallClean
-            });
             let vm = Rc::new(vm);
             let staging = self.shared.begin_staging(vm.id);
 
@@ -293,6 +294,7 @@ impl Inner {
             })?;
 
             if let Some(start_fn) = self.options.start.clone() {
+                mark_host_dirty();
                 let module = vm.module_handle();
                 let vm_id = vm.id;
                 self.timed(&vm, |_, session| -> Result<(), ScriptError> {
@@ -306,6 +308,7 @@ impl Inner {
             }
 
             if let Some(saved) = saved {
+                mark_host_dirty();
                 let module = vm.module_handle();
                 self.timed(&vm, |_, session| -> Result<(), ScriptError> {
                     session
@@ -322,13 +325,25 @@ impl Inner {
                 })?;
             }
 
+            mark_host_dirty();
             self.timed(&vm, |_, session| task::drain_defers(session));
             *self.vm.borrow_mut() = Some(vm);
+            // Re-sync the committed VM if startup called set_frame_clock while self.vm still
+            // pointed at the previous VM (which would have synced old and cleared HostDirty).
+            mark_host_dirty();
             staging.commit();
             Ok(())
         })();
         if let Err(err) = swapped {
+            if self.clock_sync.get().is_host() {
+                self.clock_sync.set(ClockSync::HostDirty);
+            } else if matches!(prev_sync, ClockSync::WallDirty { .. }) {
+                self.clock_sync.set(prev_sync);
+            }
             if let Some(old_vm) = old.as_ref() {
+                if let Ok(mut session) = old_vm.session.try_borrow_mut() {
+                    self.sync_sched_clock(&mut session);
+                }
                 self.note_schedule(old_vm);
             }
             return Err(err);
