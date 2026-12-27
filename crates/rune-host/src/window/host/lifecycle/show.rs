@@ -97,6 +97,8 @@ impl Host {
     /// Brings the window on screen (`Reveal`); a window closed for good stays closed.
     #[doc(hidden)] pub fn reveal(&mut self, event_loop: &ActiveEventLoop, reveal: Reveal, mut token: Option<String>) {
         if self.life.finished() || self.poll_gpu_loss() { return; }
+        #[cfg(target_os = "macos")]
+        { self.pending_fullscreen_release = false; }
         let mut built = false;
         #[cfg(target_os = "macos")]
         let (mut ordered_in, mut restored_hidden) = (false, false);

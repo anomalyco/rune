@@ -11,6 +11,49 @@ impl Host {
         self.release_inner(true);
     }
 
+    /// Releases the window and GPU when hiding under `release_gpu_when_closed`. On macOS, if
+    /// `set_visible(false)` started or is waiting on a native full-screen exit, defers
+    /// [`Self::release`] until that transition finishes and orders the window out so AppKit is
+    /// not handed a closed `NSWindow` mid-transition.
+    pub(super) fn release_on_hide(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowExtMacOS;
+            if let Some(w) = self.win.as_mut()
+                && w.window.has_pending_hide()
+            {
+                w.stop_pacing();
+                w.backoff_step(super::BackoffEvent::Lapsed);
+                w.presented = None;
+                self.reset_frame_presented();
+                self.pending_fullscreen_release = true;
+                return;
+            }
+        }
+        self.release();
+    }
+
+    /// Completes a deferred macOS `release_gpu_when_closed` once the native full-screen exit
+    /// finishes (or fails) and clears the window's pending hide, or cancels it if shown again.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window::host) fn finish_deferred_fullscreen_release(&mut self) {
+        use winit::platform::macos::WindowExtMacOS;
+        let hide_pending = self.win.as_ref().is_some_and(|w| w.window.has_pending_hide());
+        match deferred_fullscreen_release_step(
+            self.pending_fullscreen_release,
+            self.life.shown(),
+            self.win.is_some(),
+            hide_pending,
+        ) {
+            DeferredRelease::Wait => {}
+            DeferredRelease::Cancel => self.pending_fullscreen_release = false,
+            DeferredRelease::ReleaseNow => {
+                self.pending_fullscreen_release = false;
+                self.release();
+            }
+        }
+    }
+
     /// Unconditionally drops the window, GPU, and any parked renderer (used when giving up a
     /// repeatedly lost surface).
     #[doc(hidden)] pub fn release_dropping_gpu(&mut self) {
@@ -18,6 +61,10 @@ impl Host {
     }
 
     fn release_inner(&mut self, allow_park: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            self.pending_fullscreen_release = false;
+        }
         self.reset_minimized_gpu();
         self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.reset_frame_hold();
@@ -228,4 +275,46 @@ impl Host {
         && !gpu_loss_failed
         && strong_count > 1
         && pool_matches
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferredRelease {
+    Wait,
+    Cancel,
+    ReleaseNow,
+}
+
+#[cfg(any(target_os = "macos", test))]
+const fn deferred_fullscreen_release_step(
+    pending: bool,
+    shown: bool,
+    has_window: bool,
+    hide_pending: bool,
+) -> DeferredRelease {
+    if !pending {
+        return DeferredRelease::Wait;
+    }
+    if shown || !has_window {
+        return DeferredRelease::Cancel;
+    }
+    if hide_pending {
+        return DeferredRelease::Wait;
+    }
+    DeferredRelease::ReleaseNow
+}
+
+#[cfg(test)]
+mod deferred_release_tests {
+    use super::{DeferredRelease, deferred_fullscreen_release_step};
+
+    #[test]
+    fn waits_until_fullscreen_hide_clears_and_cancels_on_reshow() {
+        assert_eq!(deferred_fullscreen_release_step(false, false, true, false), DeferredRelease::Wait);
+        assert_eq!(deferred_fullscreen_release_step(true, false, true, true), DeferredRelease::Wait);
+        assert_eq!(deferred_fullscreen_release_step(true, false, true, false), DeferredRelease::ReleaseNow);
+        assert_eq!(deferred_fullscreen_release_step(true, true, true, true), DeferredRelease::Cancel);
+        assert_eq!(deferred_fullscreen_release_step(true, true, true, false), DeferredRelease::Cancel);
+        assert_eq!(deferred_fullscreen_release_step(true, false, false, false), DeferredRelease::Cancel);
+    }
 }

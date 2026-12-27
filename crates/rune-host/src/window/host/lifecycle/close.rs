@@ -442,7 +442,7 @@ impl Host {
             self.app.rt_mut().drop_images();
         }
         if self.release_gpu && !launcher && !super::super::minimized_gpu::rtss_hooks_loaded() {
-            self.release();
+            self.release_on_hide();
         } else if is_wayland(event_loop) {
             // Wayland has no hidden toplevel: unmap by destroying, recreate on open.
             self.reset_minimized_gpu();

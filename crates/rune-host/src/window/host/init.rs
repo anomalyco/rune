@@ -640,6 +640,8 @@ impl Host {
             a11y_turn: super::events::A11yTurnState::default(),
             _incoming: incoming,
             release_gpu,
+            #[cfg(target_os = "macos")]
+            pending_fullscreen_release: false,
             release_gpu_minimized,
             minimized_gpu: super::minimized_gpu::MinimizedGpu::default(),
             minimized_gpu_seq: crate::machine::Seq::new(),

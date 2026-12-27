@@ -216,6 +216,8 @@ pub trait WindowExtMacOS {
     fn set_borderless_game(&self, borderless_game: bool);
     fn is_borderless_game(&self) -> bool;
     fn cancel_pending_hide(&self);
+    /// Whether a `set_visible(false)` call is deferred while a native full-screen transition finishes.
+    fn has_pending_hide(&self) -> bool;
 
     #[cfg(target_os = "macos")]
     fn ns_view(&self) -> Option<rune_objc::Retained<rune_objc::app_kit::NSView>>;
@@ -284,6 +286,7 @@ impl WindowExtMacOS for Window {
     fn set_borderless_game(&self, borderless_game: bool) { on_macos!(self.inner.set_borderless_game(borderless_game), else { let _ = borderless_game; }) }
     fn is_borderless_game(&self) -> bool { on_macos!(self.inner.is_borderless_game(), else false) }
     fn cancel_pending_hide(&self) { on_macos!(self.inner.cancel_pending_hide(), else ()) }
+    fn has_pending_hide(&self) -> bool { on_macos!(self.inner.has_pending_hide(), else false) }
 
     #[cfg(target_os = "macos")]
     fn ns_view(&self) -> Option<rune_objc::Retained<rune_objc::app_kit::NSView>> {
