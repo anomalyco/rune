@@ -577,7 +577,7 @@ impl RuntimeCore {
                 let target_path = self.tree.node(target).path.to_string();
                 tx.cold_mut()
                     .scroll_to
-                    .push(crate::runtime::ScrollReveal::into_view(None, target_path));
+                    .push(crate::runtime::ScrollReveal::for_focus(None, target_path));
             }
             if let Some(g) = self.live(group_path) {
                 let moved = self.tree.node(g).focus.on_group_move.is_some()
@@ -659,7 +659,7 @@ impl RuntimeCore {
             self.kbd.focus_cb_dirty = false;
             self.reveal_row_resolved(
                 app,
-                &crate::runtime::ScrollReveal::into_view(None, row_path.clone()),
+                &crate::runtime::ScrollReveal::for_focus(None, row_path.clone()),
                 true,
                 &[],
                 Some((list_path, &row_key)),

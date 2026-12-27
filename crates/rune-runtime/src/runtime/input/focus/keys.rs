@@ -372,11 +372,11 @@ impl RuntimeCore {
                 };
             let scrolled_viewport = self.scroll_overrides_target(&cb_tx, target);
             if !reveal_caret && !redirected && !scrolled_viewport {
-                tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path.to_string()));
+                tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::for_focus(None, path.to_string()));
             }
             merge(tx, cb_tx);
         } else if !reveal_caret {
-            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path.to_string()));
+            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::for_focus(None, path.to_string()));
         }
         (changed, cb_changed)
     }
