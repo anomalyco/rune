@@ -1,0 +1,1 @@
+- Windows and Linux: `set_app_icon`, `set_app_icon_choice`, and `set_app_icon_resource` now update already-open windows at runtime (including clearing or restoring the resource on `AppIcon::Bundle`, and committing `xdg-toplevel-icon-v1` on idle Wayland windows) (#12054).

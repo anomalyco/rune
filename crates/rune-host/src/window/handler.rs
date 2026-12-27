@@ -300,6 +300,13 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     }
                     return;
                 }
+                #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+                WakeEvent::AppIconChanged => {
+                    for host in this.hosts.iter_mut().flatten() {
+                        host.apply_app_icon();
+                    }
+                    return;
+                }
                 WakeEvent::LayerPending => {
                     let _ = wayland_wake::step(&mut this.wayland_wake, wayland_wake::Event::WakeReceived);
                     return;
