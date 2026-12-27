@@ -35,6 +35,8 @@ pub(crate) use rune_core::dwrite_com;
 pub mod engine;
 #[cfg(feature = "text-full")]
 mod exports;
+#[cfg(any(feature = "text-full", feature = "lite-api"))]
+mod external_run;
 #[cfg(feature = "text-full")]
 #[doc(hidden)]
 pub use rune_text_fonts as fonts;
@@ -78,6 +80,10 @@ mod whitespace;
 
 #[cfg(feature = "text-full")]
 pub use exports::*;
+#[cfg(any(feature = "text-full", feature = "lite-api"))]
+pub use external_run::ExternalGlyph;
+#[cfg(any(feature = "text-full", feature = "lite-api"))]
+pub use external_run::ExternalGlyphRun;
 #[cfg(all(not(feature = "text-full"), feature = "lite-api"))]
 pub use lite_api::*;
 

@@ -422,7 +422,6 @@ pub use crate::paragraphs::TextFlow;
 pub use crate::paragraphs::TextLayout;
 pub use crate::paragraphs::common_end;
 pub use crate::paragraphs::common_start;
-#[doc(hidden)]
 pub use crate::fonts::blob::FontBlob;
 #[doc(hidden)]
 pub use crate::fonts::collection::FontCollection;

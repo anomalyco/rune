@@ -122,6 +122,59 @@ impl TextSystem {
             self.push_glyph(&face.face, &face.coords, g.id, pen, k, ink, at as u32, out);
         }
     }
+
+    /// Emits [`GlyphQuad`]s for an externally shaped, positioned glyph run directly into the
+    /// glyph atlas without re-shaping.
+    ///
+    /// Each glyph's baseline pen position is placed at `[origin[0] + g.pos[0], origin[1] + g.pos[1]]`
+    /// in device pixels, using the caller-supplied [`FontBlob`], face index, size, normalized
+    /// variation coordinates, synthetic bold, and oblique skew. Non-finite or non-positive sizes,
+    /// non-finite origins, empty font blobs, and individual glyphs with non-finite positions are
+    /// ignored cleanly.
+    pub fn glyphs_for_external_run(
+        &mut self,
+        run: &ExternalGlyphRun<'_>,
+        origin: [f32; 2],
+        out: &mut Vec<GlyphQuad>,
+    ) {
+        if !run.size_px.is_finite()
+            || run.size_px <= 0.0
+            || !origin[0].is_finite()
+            || !origin[1].is_finite()
+            || run.font.is_empty()
+            || run.glyphs.is_empty()
+        {
+            return;
+        }
+        let coords_key = run
+            .normalized_coords
+            .iter()
+            .fold(0u64, |h, &c| h.wrapping_mul(31).wrapping_add(c as u16 as u64));
+        let face = Face {
+            font: crate::fonts::blob::FontData::new(run.font.clone(), run.face_index),
+            size: run.size_px,
+            coords_key,
+            skew: run.skew_degrees.min(crate::external_run::MAX_EXTERNAL_SKEW_DEGREES),
+            bold: run.fake_bold,
+            baseline: 0.0,
+        };
+        for g in run.glyphs {
+            let at = [origin[0] + g.pos[0], origin[1] + g.pos[1]];
+            if !at[0].is_finite() || !at[1].is_finite() {
+                continue;
+            }
+            self.push_glyph(
+                &face,
+                run.normalized_coords,
+                u32::from(g.glyph_id),
+                at,
+                1.0,
+                0,
+                0,
+                out,
+            );
+        }
+    }
 }
 
 /// For each glyph that `line.items()`'s `GlyphRun`s yield on `line`, in visual order, the
