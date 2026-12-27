@@ -129,7 +129,7 @@ fn decode_mp3(
         max_frames: limits.max_frames,
         max_bytes: limits.max_bytes,
     };
-    let (mp3_info, truncated_tail_frames) = mp3::Mp3Decoder::with_limits(mp3_limits)
+    let (mp3_info, missing_tail_frames) = mp3::Mp3Decoder::with_limits(mp3_limits)
         .decode_all_into_with_options(bytes, skip_corrupt, out)
         .map_err(|e| map_mp3_err(e, limits))?;
     let ch = usize::from(mp3_info.channels);
@@ -138,18 +138,8 @@ fn decode_mp3(
     {
         let total = (out.len() / ch) as u64;
         let delay = u64::from(mp3_info.gapless.effective_delay());
-        let missing_tail = if truncated_tail_frames > 0 {
-            mp3_info
-                .gapless
-                .total_frames
-                .map_or(truncated_tail_frames, |expected| {
-                    expected.saturating_sub(total).max(truncated_tail_frames)
-                })
-        } else {
-            0
-        };
-        let padding =
-            u64::from(mp3_info.gapless.effective_padding()).saturating_sub(missing_tail);
+        let padding = u64::from(mp3_info.gapless.effective_padding())
+            .saturating_sub(missing_tail_frames);
         if delay.saturating_add(padding) < total {
             trim_frame_range(out, ch, delay, total - padding)
         } else {

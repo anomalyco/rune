@@ -893,3 +893,79 @@ fn skip_corrupt_packets_handles_truncated_trailing_mp3_and_overlapping_id3v1() {
         Err(rune_audio::AudioError::UnexpectedEof)
     );
 }
+
+#[test]
+fn lame_tail_trim_handles_partial_trim_skipped_interior_and_short_tail() {
+    let make_mono_info = |frames: Option<u32>, delay: u32, padding: u32| {
+        let mut frame = make_frame([0xFF, 0xFB, 0x90, 0xC0], 417);
+        let off = 4 + 17;
+        frame[off..off + 4].copy_from_slice(b"Info");
+        let lame = match frames {
+            Some(n) => {
+                frame[off + 4..off + 8].copy_from_slice(&1u32.to_be_bytes());
+                frame[off + 8..off + 12].copy_from_slice(&n.to_be_bytes());
+                off + 12
+            }
+            None => off + 8,
+        };
+        frame[lame..lame + 9].copy_from_slice(b"LAME3.100");
+        let trim = ((delay & 0x0FFF) << 12) | (padding & 0x0FFF);
+        frame[lame + 21] = ((trim >> 16) & 0xFF) as u8;
+        frame[lame + 22] = ((trim >> 8) & 0xFF) as u8;
+        frame[lame + 23] = (trim & 0xFF) as u8;
+        let crc = crc16_ibm(&frame[..lame + 34]);
+        frame[lame + 34..lame + 36].copy_from_slice(&crc.to_be_bytes());
+        frame
+    };
+
+    // delay=576 -> effective 1105; padding=2029 -> effective 1500 (> 1152, leaving 348 after 1 drop).
+    let good = make_silent_m1_mono(false, false, 0);
+    let bad = make_m1_gr0(0, 400, 0, 0, 0);
+    let opts = rune_audio::DecodeOptions {
+        apply_trim: true,
+        skip_corrupt_packets: true,
+        ..rune_audio::DecodeOptions::default()
+    };
+
+    // Non-saturating trim: 3 good + 1 truncated final frame (3456 - 1105 - 348 = 2003).
+    let mut partial = make_mono_info(Some(4), 576, 2_029);
+    partial.extend_from_slice(&repeat_frame(&good, 3));
+    partial.extend_from_slice(&good[..100]);
+    let dec = assert_ok(rune_audio::decode_with_options(&partial, &opts));
+    assert_eq!((dec.leading_trimmed, dec.trailing_trimmed, dec.audio.frame_count()), (1_105, 348, 2_003));
+
+    // Skipped interior corrupt frame must not count as a missing tail frame (2304 - 1105 - 348 = 851).
+    let mut interior = make_mono_info(Some(4), 576, 2_029);
+    for chunk in [good.as_slice(), bad.as_slice(), good.as_slice(), &good[..100]] {
+        interior.extend_from_slice(chunk);
+    }
+    let dec = assert_ok(rune_audio::decode_with_options(&interior, &opts));
+    assert_eq!((dec.leading_trimmed, dec.trailing_trimmed, dec.audio.frame_count()), (1_105, 348, 851));
+
+    // 1-3 byte partial trailing headers and non-sync bytes before a truncated frame.
+    let mut junk_then_trunc = vec![0x00, 0x00];
+    junk_then_trunc.extend_from_slice(&good[..100]);
+    for frames in [Some(4), None] {
+        for tail in [&good[..1], &good[..2], &good[..3], junk_then_trunc.as_slice()] {
+            let mut stream = make_mono_info(frames, 576, 2_029);
+            stream.extend_from_slice(&repeat_frame(&good, 3));
+            stream.extend_from_slice(tail);
+            let dec = assert_ok(rune_audio::decode_with_options(&stream, &opts));
+            assert_eq!((dec.leading_trimmed, dec.trailing_trimmed, dec.audio.frame_count()), (1_105, 348, 2_003));
+        }
+    }
+
+    // Intact stream matching total_frames plus a trailing 0xFF junk byte keeps full padding trim.
+    let mut intact_junk = make_mono_info(Some(4), 576, 2_029);
+    intact_junk.extend_from_slice(&repeat_frame(&good, 4));
+    intact_junk.push(0xFF);
+    let dec = assert_ok(rune_audio::decode_with_options(&intact_junk, &opts));
+    assert_eq!((dec.leading_trimmed, dec.trailing_trimmed, dec.audio.frame_count()), (1_105, 1_500, 2_003));
+
+    // Real LAME fixture with ID3v1 overlapping 2 bytes into frame 4 (starts at byte 495).
+    let mut tiny_short = TINY_M1_LAME[..497].to_vec();
+    tiny_short.extend_from_slice(b"TAG");
+    tiny_short.resize(tiny_short.len() + 125, 0);
+    let dec = assert_ok(rune_audio::decode_with_options(&tiny_short, &opts));
+    assert_eq!((dec.leading_trimmed, dec.trailing_trimmed, dec.audio.frame_count()), (1_105, 0, 2_351));
+}
