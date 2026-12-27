@@ -346,6 +346,7 @@ pub(super) fn range_x(
     sa: usize,
     sb: usize,
     line_bytes: &[u8],
+    is_last: bool,
     budget: &mut usize,
     cache: &mut ShapedRowCache,
 ) -> Option<(f32, f32, f32, f32)> {
@@ -359,12 +360,12 @@ pub(super) fn range_x(
     if cfg.proportional && (!line_bytes.is_ascii() || tail_bytes.is_some_and(|a| !a.is_ascii())) {
         return Some(lazy::latin1_range_x(&lazy.ascii, line_bytes, tail_bytes, ra, rb, |_| line_x_offset(pl, p, cfg, wl)));
     }
-    let partial = (ra > 0 || rb < line_bytes.len()) && ra < rb;
+    let endpoint = is_last || ((ra > 0 || rb < line_bytes.len()) && ra < rb);
     let (rs, re) = (
         wl.start.saturating_sub(wl.src_start),
         wl.end.saturating_sub(wl.src_start),
     );
-    if let Some(row) = shaped_row_advances(lazy, cfg, wl, partial, Some(budget), Some(cache))
+    if let Some(row) = shaped_row_advances(lazy, cfg, wl, endpoint, Some(budget), Some(cache))
         && let Some(advs) = row.get(rs..re).filter(|s| s.len() == line_bytes.len())
     {
         let (la, hg) = shaped_visual_metrics(advs, line_bytes, wl.soft_wrap_end, cfg.max_width);

@@ -421,3 +421,30 @@ fn lines_whose_characters_merge_into_one_cell_do_not_wait_on_their_count() {
         assert_eq!((width, height), (filled.width, filled.height), "{line:?}");
     }
 }
+
+#[test]
+fn selection_end_does_not_depend_on_start_across_budget_boundary() {
+    let mut ts = local_text_system();
+    let style = TextStyle::new(13.0, 400.0).lh(17.5);
+    let scale = 1.333_f32;
+    let (doc, ranges) = build_doc(300, "\n", |i| format!("{:<63}", format!("x=>x {i:03} and x->x")));
+    let pl = expect_pl(
+        ts.layout_text_owned(&editor_input(&doc, style), true, scale, Some(1084.0 * scale), Alignment::Start, None),
+        "selection-end-budget",
+    );
+    let last = 200;
+    assert!(!pl.piece_at(ranges[last].0).shaped, "target row must remain deferred");
+    let drained = finish_fill(&mut ts, Rc::clone(&pl));
+    let end = ranges[last].1 + 1;
+    let edge = |flow: TextFlow<'_>, first: usize| {
+        let boxes = flow.range_boxes_with_lines(ranges[first].0, end, false);
+        let (bb, _, line) = boxes.last().expect("trailing selection box");
+        assert_eq!(*line, last);
+        bb.x1
+    };
+    let expected = edge(TextFlow::Paragraphs(&drained), last - 63);
+    let flow = TextFlow::Paragraphs(&pl);
+    for first in [last, last - 62, last - 63, 0] {
+        assert_eq!(edge(flow, first), expected, "trailing edge shifted for first={first}");
+    }
+}
