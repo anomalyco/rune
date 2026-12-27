@@ -60,6 +60,8 @@ fn placeholder(text: &str) -> Option<(usize, &str, usize)> {
         if close > inner && text[close..].starts_with("}}") {
             return Some((open, text[inner..close].trim(), close + 2));
         }
-        from = open + 1;
+        // Any `{{` starting inside `open..close` would hit the same `close` brace (since
+        // `text[close]` is `'}'`, not `'{'`), so skip straight past it to stay linear.
+        from = close + 1;
     }
 }
