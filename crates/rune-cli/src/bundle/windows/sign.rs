@@ -387,10 +387,21 @@ pub fn staged_unsigned_path(target_path: &Path) -> PathBuf {
 }
 
 /// Collects PE targets inside `win_dir` to sign in Stage 1: primary `<exe>` first, followed by
-/// all `.dll` files sorted deterministically by relative path.
+/// all nested `.exe` and `.dll` files sorted deterministically by path.
 pub fn collect_win_dir_sign_targets(
     win_dir: &Path,
     exe_name: &str,
+) -> Result<Vec<PathBuf>, CliError> {
+    collect_win_dir_sign_targets_with_excludes(win_dir, exe_name, &[])
+}
+
+/// Like [`collect_win_dir_sign_targets`], skipping nested `.exe` and `.dll` files whose
+/// `win_dir`-relative path matches `excludes` (exact path, `dir/`, `dir/*`, or `dir/**`,
+/// case-insensitive). The primary `<exe>` is always kept first when present.
+pub fn collect_win_dir_sign_targets_with_excludes(
+    win_dir: &Path,
+    exe_name: &str,
+    excludes: &[String],
 ) -> Result<Vec<PathBuf>, CliError> {
     let win_meta = fs::metadata(win_dir).map_err(|err| {
         error_fmt(format_args!("failed to stat {}: {err}", win_dir.display()))
@@ -418,21 +429,35 @@ pub fn collect_win_dir_sign_targets(
             )));
         }
     }
-    let mut dlls = Vec::new();
-    collect_dlls_recursive(win_dir, &mut dlls)?;
-    rune_core::sort::small_sort_unstable_by(&mut dlls, |a, b| a < b);
-    targets.extend(dlls);
+    let mut extras = Vec::new();
+    collect_pe_files_recursive(win_dir, exe_name, excludes, &mut extras)?;
+    rune_core::sort::small_sort_unstable_by(&mut extras, |a, b| a < b);
+    targets.extend(extras);
     Ok(targets)
 }
 
-fn collect_dlls_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CliError> {
+fn collect_pe_files_recursive(
+    dir: &Path,
+    exe_name: &str,
+    excludes: &[String],
+    out: &mut Vec<PathBuf>,
+) -> Result<(), CliError> {
+    let primary_rel = crate::bundle::nested_sign::normalize_rel_path(exe_name);
     walk_dir_regular_files(dir, |path, _meta| {
-        if path
+        let is_pe = path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
-        {
-            out.push(path);
+            .is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("exe"));
+        if is_pe {
+            let rel = path
+                .strip_prefix(dir)
+                .map(|p| crate::bundle::nested_sign::normalize_rel_path(&p.to_string_lossy()))
+                .unwrap_or_default();
+            if !rel.eq_ignore_ascii_case(&primary_rel)
+                && !crate::bundle::nested_sign::is_excluded_rel_path(&rel, excludes)
+            {
+                out.push(path);
+            }
         }
         Ok(ControlFlow::Continue(()))
     })
