@@ -73,7 +73,7 @@ pub(super) struct TableContainer {
 
 pub(super) enum Container {
     Root,
-    Quote(Option<crate::markdown::AlertKind>),
+    Quote(super::map::QuoteMeta),
     List {
         ordered: bool,
         start: u64,
@@ -130,6 +130,8 @@ pub(super) struct Builder {
     pub(super) image_dests: Vec<(String, String)>,
     pub(super) skip_cell: bool,
     pub(super) tail: Tail,
+    pub(super) next_details: usize,
+    pub(super) in_summary: Option<String>,
 }
 
 impl Builder {
@@ -156,6 +158,8 @@ impl Builder {
             image_dests: Vec::new(),
             skip_cell: false,
             tail: Tail::None,
+            next_details: 0,
+            in_summary: None,
         }
     }
 

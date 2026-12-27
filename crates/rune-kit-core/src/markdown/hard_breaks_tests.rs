@@ -412,3 +412,79 @@ fn github_alerts_are_opt_in_and_render_titles_roles_and_quote_frame_kind() {
         .collect();
     assert_eq!(titles, ["Note", "Tip", "Important", "Warning", "Caution"]);
 }
+
+#[test]
+fn details_blocks_are_opt_in_fold_with_app_state_and_stay_open_when_streaming_unclosed() {
+    const SRC: &str = "<details>\n<summary>Build log</summary>\n\nHidden **body**\n\n</details>\n\n<details open>\n<summary>Open log</summary>\n\nShown body\n\n</details>";
+
+    // Off by default: no details-summary emitted.
+    fn off_view(_: &(), _: &mut Cx<()>) -> El {
+        let k = crate::Kit::neutral(true);
+        col().w(400.0).child(Markdown::new(SRC).build(&k).key("md"))
+    }
+    let mut off = Runtime::new((), off_view, (400.0, 400.0), Env::new(true, 1.0));
+    off.frame(0.0);
+    assert!(off.elements().iter().all(|e| e.key.as_deref() != Some("details-summary")));
+
+    // Dialect::details(true) without handler: both bodies show and summaries are not focusable buttons.
+    fn passive_view(_: &(), _: &mut Cx<()>) -> El {
+        let k = crate::Kit::neutral(true);
+        col().w(400.0).child(Markdown::new(SRC).dialect(Dialect::new().details(true)).build(&k).key("md"))
+    }
+    let mut passive = Runtime::new((), passive_view, (400.0, 400.0), Env::new(true, 1.0));
+    passive.frame(0.0);
+    let p_els = passive.elements();
+    assert_eq!(p_els.iter().filter(|e| e.key.as_deref() == Some("details-body")).count(), 2);
+    assert!(p_els.iter().filter(|e| e.key.as_deref() == Some("details-summary")).all(|e| !e.focusable));
+
+    // With Markdown::details: respects open_attr initially, toggles on press, updates expanded state.
+    struct St {
+        overrides: [Option<bool>; 2],
+    }
+    fn on_view(s: &St, _: &mut Cx<St>) -> El {
+        let k = crate::Kit::neutral(true);
+        let ov = s.overrides;
+        col().w(400.0).child(
+            Markdown::new(SRC)
+                .details(
+                    move |idx, open_attr| ov.get(idx).copied().flatten().unwrap_or(open_attr),
+                    |st: &mut St, idx, open, _| {
+                        if let Some(slot) = st.overrides.get_mut(idx) {
+                            *slot = Some(open);
+                        }
+                    },
+                )
+                .build(&k)
+                .key("md"),
+        )
+    }
+    let mut rt = Runtime::new(St { overrides: [None, None] }, on_view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let els = rt.elements();
+    let summaries: Vec<_> = els.iter().filter(|e| e.key.as_deref() == Some("details-summary")).collect();
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0].expanded, Some(false));
+    assert_eq!(summaries[1].expanded, Some(true));
+    assert!(summaries[0].focusable && summaries[1].focusable);
+    assert_eq!(els.iter().filter(|e| e.key.as_deref() == Some("details-body")).count(), 1);
+
+    // Toggle first open via state update -> both bodies render (not frozen by memo).
+    rt.update(|s, _| s.overrides[0] = Some(true));
+    rt.frame(0.016);
+    assert_eq!(rt.elements().iter().filter(|e| e.key.as_deref() == Some("details-body")).count(), 2);
+
+    // Unclosed <details> while streaming stays visible even when open() returns false.
+    fn stream_view(_: &(), _: &mut Cx<()>) -> El {
+        let k = crate::Kit::neutral(true);
+        col().w(400.0).child(
+            Markdown::new("<details>\n<summary>Live</summary>\n\nArriving text")
+                .streaming(true)
+                .details(|_, _| false, |_: &mut (), _, _, _| {})
+                .build(&k)
+                .key("md"),
+        )
+    }
+    let mut sr = Runtime::new((), stream_view, (400.0, 400.0), Env::new(true, 1.0));
+    sr.frame(0.0);
+    assert_eq!(sr.elements().iter().filter(|e| e.key.as_deref() == Some("details-body")).count(), 1);
+}

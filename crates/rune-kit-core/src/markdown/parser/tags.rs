@@ -58,7 +58,7 @@ pub(super) fn start(
             b.flush_inline();
             if b.depth() + 2 <= MAX_ELEMENT_DEPTH && b.layout_fits(2) {
                 b.quote_slots.push(QuoteSlot::Nested);
-                b.stack.push((Container::Quote(kind.map(AlertKind::from_md)), Vec::new(), Vec::new()));
+                b.stack.push((Container::Quote(super::map::QuoteMeta::from_alert(kind.map(AlertKind::from_md))), Vec::new(), Vec::new()));
             } else {
                 b.quote_slots.push(QuoteSlot::Merged { stack_len: b.stack.len(), list_slots_len: b.list_slots.len() });
             }
@@ -174,7 +174,10 @@ pub(super) fn start(
 pub(super) fn end(b: &mut Builder, tag: TagEnd, dialect: Dialect) {
     match tag {
         TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::TableCell => b.flush_inline(),
-        TagEnd::HtmlBlock if dialect.html_as_text => b.flush_inline(),
+        TagEnd::HtmlBlock if dialect.details || dialect.html_as_text => {
+            if dialect.details { super::details::finish_summary(b); }
+            b.flush_inline();
+        }
         TagEnd::CodeBlock => {
             if let Some((text, fence, map, verbatim)) = b.code.take() {
                 b.push_code(text, fence, map, false, verbatim);
@@ -184,6 +187,7 @@ pub(super) fn end(b: &mut Builder, tag: TagEnd, dialect: Dialect) {
         TagEnd::TableRow => b.finish_table_row(),
         TagEnd::BlockQuote(_) => {
             if matches!(b.quote_slots.pop(), Some(QuoteSlot::Nested)) {
+                if dialect.details { super::details::close_open_details(b); }
                 b.pop_container();
             } else {
                 b.flush_inline();
@@ -195,12 +199,14 @@ pub(super) fn end(b: &mut Builder, tag: TagEnd, dialect: Dialect) {
         TagEnd::Item => {
             b.drop_active();
             b.flush_inline();
+            if dialect.details { super::details::close_open_details(b); }
             if matches!(b.stack.last(), Some((Container::Item(_), _, _))) {
                 b.pop_container();
             }
         }
         TagEnd::List(_) => match b.list_slots.pop().unwrap_or(ListSlot::Nested) {
             ListSlot::Nested => {
+                if dialect.details { super::details::close_open_details(b); }
                 if matches!(b.stack.last(), Some((Container::Item(_), _, _))) {
                     b.pop_container();
                 }

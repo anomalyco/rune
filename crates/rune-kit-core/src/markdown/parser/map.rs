@@ -205,6 +205,37 @@ pub(in crate::markdown) struct TableMap {
     pub(in crate::markdown) rows: Vec<Vec<SpanMap>>,
 }
 
+/// Metadata for a parsed HTML `<details>`/`<summary>` block stored beside [`Block::Quote`] so the
+/// public [`Block`] enum keeps its shape.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(in crate::markdown) struct DetailsMeta {
+    pub(in crate::markdown) index: usize,
+    pub(in crate::markdown) summary: String,
+    pub(in crate::markdown) open_attr: bool,
+    pub(in crate::markdown) unclosed: bool,
+}
+
+/// Kind of container represented by a [`Block::Quote`] + [`BlockMap::Quote`] pair.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(in crate::markdown) enum QuoteMeta {
+    #[default]
+    Plain,
+    Alert(crate::markdown::AlertKind),
+    Details(Box<DetailsMeta>),
+}
+
+impl QuoteMeta {
+    pub(in crate::markdown) const PLAIN: Self = Self::Plain;
+
+    #[inline]
+    pub(in crate::markdown) fn from_alert(alert: Option<crate::markdown::AlertKind>) -> Self {
+        match alert {
+            Some(kind) => Self::Alert(kind),
+            None => Self::Plain,
+        }
+    }
+}
+
 /// Source-to-rendered byte mappings parallel to [`Block`], kept beside `Block` so `Block` keeps
 /// its shape.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -214,7 +245,7 @@ pub(in crate::markdown) enum BlockMap {
     Diff { open: bool, map: SpanMap },
     DeepTail { lines: u32, map: SpanMap },
     List(Vec<Vec<BlockMap>>),
-    Quote(Vec<BlockMap>, Option<crate::markdown::AlertKind>),
+    Quote(Vec<BlockMap>, QuoteMeta),
     Table(Box<TableMap>),
     #[default]
     None,

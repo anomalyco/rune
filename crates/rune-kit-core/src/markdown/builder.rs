@@ -90,6 +90,7 @@ impl Markdown {
             code_wrap: None,
             code_wrap_key: None,
             quote_frame: None,
+            details: None,
             table_frame: None,
             table_header_cell: None,
             table_frame_key: None,
@@ -213,6 +214,33 @@ impl Markdown {
             let f = f.clone();
             e.on_press(move |s: &mut S, tx: &mut Tx| f(s, &key, item, checked, tx))
         }));
+        self
+    }
+
+    /// Enables folding HTML `<details>`/`<summary>` blocks with open state held by the app.
+    ///
+    /// - `open(index, open_attr)` returns whether the `index`th `<details>` block in document
+    ///   order shows its body; `open_attr` is `true` when the tag carries an `open` attribute.
+    /// - `toggle(state, index, open, tx)` runs when the summary is pressed (or activated with
+    ///   Enter/Space while focused) to request the new `open` state.
+    ///
+    /// Also enables [`Dialect::details`](super::Dialect::details). To parse `<details>` as
+    /// always-open, non-pressable sections without a handler, set `Dialect::new().details(true)`.
+    /// While [`Self::streaming`] is `true`, an unclosed `<details>` stays visible.
+    pub fn details<S: 'static>(
+        mut self,
+        open: impl Fn(usize, bool) -> bool + 'static,
+        toggle: impl Fn(&mut S, usize, bool, &mut Tx) + 'static,
+    ) -> Self {
+        let toggle = Rc::new(toggle);
+        self.dialect.details = true;
+        self.details = Some(DetailsWire {
+            open: Rc::new(open),
+            toggle: Rc::new(move |e: El, index: usize, next_open: bool| {
+                let toggle = Rc::clone(&toggle);
+                e.on_press(move |s: &mut S, tx: &mut Tx| toggle(s, index, next_open, tx))
+            }),
+        });
         self
     }
 
@@ -556,6 +584,7 @@ impl Markdown {
             code_wrap,
             code_wrap_key,
             quote_frame,
+            details,
             table_frame,
             table_header_cell,
             table_frame_key,
@@ -629,6 +658,7 @@ impl Markdown {
             code_wrap: code_wrap.clone(),
             code_wrap_key: *code_wrap_key,
             quote_frame: quote_frame.clone(),
+            details: details.clone(),
             table_frame: table_frame.clone(),
             table_header_cell: table_header_cell.clone(),
             table_frame_key: *table_frame_key,

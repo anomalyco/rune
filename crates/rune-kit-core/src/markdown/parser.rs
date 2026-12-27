@@ -4,6 +4,7 @@
 use super::*;
 
 mod builder;
+mod details;
 mod map;
 mod math;
 mod probe;
@@ -17,7 +18,7 @@ use table::pending_table;
 use text::{push_html_text, push_inline_html, push_plain_inline_text, should_break_before_code};
 
 pub(super) use builder::{MAX_TABLE_COLUMNS, MAX_TABLE_PARSED_CELLS, build_deep_tail, line_indent_cols};
-pub(super) use map::{BlockMap, SpanMap};
+pub(super) use map::{BlockMap, DetailsMeta, QuoteMeta, SpanMap};
 #[cfg(test)]
 pub(super) use map::SpanMapEntry;
 pub(super) use probe::probe_doc_tail;
@@ -417,10 +418,13 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                     }
                     code.push_str(t);
                     map.push_checked(range, start..code.len(), src.as_bytes(), code.as_bytes());
+                } else if let Some(buf) = b.in_summary.as_mut() {
+                    buf.push_str(t);
                 } else {
                     push_plain_inline_text(&mut b, src, t, range);
                 }
             }
+            Event::InlineHtml(ref t) if dialect.details && b.code.is_none() && details::handle_html(&mut b, t) => {}
             Event::InlineHtml(t) if dialect.html_as_text => {
                 let (range, t) = match b.past_active(&range) {
                     None => continue,
@@ -431,6 +435,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                     push_inline_html(&mut b, src, t, range, dialect.hard_breaks);
                 }
             }
+            Event::Html(ref t) if dialect.details && b.code.is_none() && details::handle_html(&mut b, t) => {}
             Event::Html(t) if dialect.html_as_text => {
                 if b.code.is_none() {
                     let inl = b.inline();
@@ -496,8 +501,15 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
         b.push_code(text, fence, map, true, verbatim);
     }
     // Unwind containers left open by a partial stream.
+    details::finish_summary(&mut b);
     while b.stack.len() > 1 {
+        if let Some((Container::Quote(QuoteMeta::Details(d)), _, _)) = b.stack.last_mut() {
+            d.unclosed = true;
+        }
         b.pop_container();
+    }
+    if dialect.details && b.next_details > 0 {
+        b.cuts.clear();
     }
     let last_para = b.last_root_para.take();
     let (_, mut blocks, mut maps) = b.stack.pop().unwrap();
