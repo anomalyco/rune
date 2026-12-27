@@ -388,6 +388,17 @@ impl PrerollWatch {
         }
     }
 
+    /// Returns `true` once `now` has strictly passed the overall preroll deadline, without
+    /// advancing the retry phase.
+    pub(super) fn is_past_deadline(&self, now: Instant) -> bool {
+        match self.phase {
+            PrerollPhase::FirstRetryable { deadline, .. }
+            | PrerollPhase::SingleAttempt { deadline }
+            | PrerollPhase::Retried { deadline } => now > deadline,
+            PrerollPhase::TimedOut => true,
+        }
+    }
+
     /// Evaluates the watchdog at `now`, advancing into `Retried` or `TimedOut` when due.
     pub(super) fn poll(&mut self, now: Instant) -> PrerollAction {
         match self.phase {
@@ -413,6 +424,50 @@ impl PrerollWatch {
             PrerollPhase::TimedOut => PrerollAction::TimedOut,
         }
     }
+}
+
+/// Maximum number of queued GStreamer bus messages drained in one live-worker batch before
+/// returning to check `stop`, commands, and the preroll watchdog.
+pub(super) const BUS_DRAIN_BATCH_LIMIT: usize = 64;
+
+/// Chooses `(playbin_choice, fresh_preroll_at)` when reopening a live worker pipeline for an
+/// output-device switch.
+///
+/// While an open or reopen is still prerolling with an active [`PrerollWatch`], the existing
+/// deadline, retry allowance, and `playbin` choice are preserved (`fresh_preroll_at = None`) so
+/// repeated device changes cannot extend the overall preroll budget or re-arm a spent retry.
+/// Once ready (not prerolling), a fresh watch begins at `now`.
+pub(super) fn device_switch_preroll(
+    is_prerolling: bool,
+    current: Option<&PrerollWatch>,
+    now: Instant,
+) -> (PlaybinChoice, Option<Instant>) {
+    if is_prerolling && let Some(watch) = current {
+        (watch.playbin_choice(), None)
+    } else {
+        (PlaybinChoice::Default, Some(now))
+    }
+}
+
+/// Pops and handles at most `limit` queued bus events, yielding early when `should_stop` reports
+/// a shutdown or elapsed preroll deadline, or returning immediately when `on_event` yields `Some`.
+pub(super) fn drain_bus_bounded<C, E, R>(
+    ctx: &mut C,
+    limit: usize,
+    mut pop: impl FnMut(&mut C) -> Option<E>,
+    mut should_stop: impl FnMut(&mut C) -> bool,
+    mut on_event: impl FnMut(&mut C, E) -> Option<R>,
+) -> Option<R> {
+    for _ in 0..limit {
+        if should_stop(ctx) {
+            break;
+        }
+        let ev = pop(ctx)?;
+        if let Some(outcome) = on_event(ctx, ev) {
+            return Some(outcome);
+        }
+    }
+    None
 }
 
 /// Bus events relevant to headless `StillDecoder::open` preroll.

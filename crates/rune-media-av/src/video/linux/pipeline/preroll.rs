@@ -3,8 +3,10 @@
 use super::super::super::phases::LOAD_PATIENCE;
 use super::super::super::{Kind, Shared};
 use super::super::abi::GstApi;
+use super::super::ffi::BusEvent;
 use super::super::lifecycle::{
-    PREROLL_TIMEOUT_ERROR, PlaybinChoice, PrerollAction, PrerollWatch, can_retry_stalled_preroll,
+    BUS_DRAIN_BATCH_LIMIT, PREROLL_TIMEOUT_ERROR, PlaybinChoice, PrerollAction, PrerollWatch,
+    can_retry_stalled_preroll, drain_bus_bounded,
 };
 use super::super::state::{ResolvedSource, is_start_seek};
 use super::worker::{WorkerRun, fail_worker};
@@ -16,6 +18,60 @@ use std::sync::Weak;
 impl WorkerRun {
     pub(super) fn is_prerolling(&self) -> bool {
         !self.ready || self.prerolling_unpark || self.awaiting_cpu_replacement
+    }
+
+    pub(super) fn preroll_expired(&self, now: Instant) -> bool {
+        self.is_prerolling() && self.preroll.as_ref().is_some_and(|w| w.is_past_deadline(now))
+    }
+
+    fn should_yield_bus_drain(&self, ch: &WorkerChannel, now: Instant) -> bool {
+        lock(&ch.state).stop || self.preroll_expired(now)
+    }
+
+    /// Drains up to [`BUS_DRAIN_BATCH_LIMIT`] bus events on the live worker, stopping early on
+    /// shutdown, an elapsed preroll deadline, or a fatal error. Returns `true` if fatal.
+    pub(super) fn drain_worker_bus(
+        &mut self,
+        pipe: &mut GstPipeline,
+        ch: &WorkerChannel,
+        weak: &Weak<Shared>,
+    ) -> bool {
+        let mut ctx = (self, pipe);
+        drain_bus_bounded(
+            &mut ctx,
+            BUS_DRAIN_BATCH_LIMIT,
+            |c| c.1.bus().pop(),
+            |c| c.0.should_yield_bus_drain(ch, rune_core::time::now()),
+            |c, ev| {
+                c.0.handle_bus_event(ev, c.1, ch, weak);
+                c.0.fatal.then_some(())
+            },
+        )
+        .is_some()
+    }
+
+    /// Bounded bus drain during post-downgrade CPU frame replacement so a busy bus cannot starve
+    /// `stop` or the preroll deadline.
+    pub(super) fn drain_replacement_bus(
+        &mut self,
+        pipe: &mut GstPipeline,
+        ch: &WorkerChannel,
+    ) -> Option<Result<(), String>> {
+        let mut ctx = (self, pipe);
+        drain_bus_bounded(
+            &mut ctx,
+            BUS_DRAIN_BATCH_LIMIT,
+            |c| c.1.bus().pop(),
+            |c| c.0.should_yield_bus_drain(ch, rune_core::time::now()),
+            |c, ev| match ev {
+                BusEvent::Error { message, .. } => Some(Err(message)),
+                BusEvent::Eos => {
+                    c.0.eos = true;
+                    Some(Ok(()))
+                }
+                _ => None,
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -52,6 +108,10 @@ impl WorkerRun {
         if let Some(started) = fresh_preroll_at {
             let retry = can_retry_stalled_preroll(self.local_seekable, fresh.used_playbin3);
             self.preroll = Some(PrerollWatch::start(started, LOAD_PATIENCE, retry));
+        } else if !fresh.used_playbin3
+            && let Some(watch) = &mut self.preroll
+        {
+            watch.disarm_retry();
         }
         self.unpark_seek = self.ready.then(|| {
             pending_seek.or_else(|| self.unpark_seek.take()).or_else(|| {

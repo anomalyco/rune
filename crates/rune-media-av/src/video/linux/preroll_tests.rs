@@ -2,9 +2,10 @@ use super::super::MediaStream;
 use super::super::phases::LOAD_PATIENCE;
 use super::gpu::{PCI_VENDOR_NVIDIA, RenderGpuInfo, prefers_playbin};
 use super::lifecycle::{
-    LOCAL_PREROLL_RETRY_AFTER, PREROLL_TIMEOUT_ERROR, PlaybinChoice, PrerollAction, PrerollWatch,
-    STILL_TIMEOUT, StillPrerollEvent, can_retry_stalled_preroll, drive_still_preroll,
-    is_local_seekable_source, should_use_playbin,
+    BUS_DRAIN_BATCH_LIMIT, LOCAL_PREROLL_RETRY_AFTER, PREROLL_TIMEOUT_ERROR, PlaybinChoice,
+    PrerollAction, PrerollWatch, STILL_TIMEOUT, StillPrerollEvent, can_retry_stalled_preroll,
+    device_switch_preroll, drain_bus_bounded, drive_still_preroll, is_local_seekable_source,
+    should_use_playbin,
 };
 use super::state::ResolvedSource;
 use std::cell::{Cell, RefCell};
@@ -357,4 +358,101 @@ fn drive_still_preroll_bounds_double_stall_remote_stall_and_immediate_errors() {
     assert_eq!(pipe, 1);
     assert_eq!(has_audio, None);
     assert_eq!(ready_builds, 1);
+}
+
+#[test]
+fn device_switch_during_preroll_preserves_deadline_and_retry_state() {
+    let t0 = rune_core::time::now();
+    let t29 = t0 + Duration::from_secs(29);
+
+    // Local playbin3 that already spent its single retry at 4 s keeps PreferPlaybin and the
+    // original 30 s deadline when the output device changes at 29 s.
+    let mut watch = PrerollWatch::start(t0, LOAD_PATIENCE, true);
+    assert_eq!(watch.poll(t0 + LOCAL_PREROLL_RETRY_AFTER), PrerollAction::RetryWithPlaybin);
+    let (choice, fresh_at) = device_switch_preroll(true, Some(&watch), t29);
+    assert_eq!((choice, fresh_at), (PlaybinChoice::PreferPlaybin, None));
+    assert_eq!(watch.poll(t29), PrerollAction::Wait);
+    assert!(!watch.is_past_deadline(t0 + LOAD_PATIENCE));
+    assert!(watch.is_past_deadline(t0 + LOAD_PATIENCE + Duration::from_nanos(1)));
+    assert_eq!(watch.poll(t0 + LOAD_PATIENCE + Duration::from_nanos(1)), PrerollAction::TimedOut);
+
+    // Unretried open (e.g. remote) also keeps its original deadline across a switch at 29 s.
+    let mut remote = PrerollWatch::start(t0, LOAD_PATIENCE, false);
+    assert_eq!(device_switch_preroll(true, Some(&remote), t29), (PlaybinChoice::Default, None));
+    assert_eq!(remote.poll(t0 + LOAD_PATIENCE + Duration::from_nanos(1)), PrerollAction::TimedOut);
+
+    // Switching output device after readiness starts a fresh preroll watch.
+    assert_eq!(device_switch_preroll(false, None, t29), (PlaybinChoice::Default, Some(t29)));
+    assert_eq!(
+        device_switch_preroll(false, Some(&remote), t29),
+        (PlaybinChoice::Default, Some(t29)),
+    );
+}
+
+#[test]
+fn drain_bus_bounded_caps_batch_and_yields_on_deadline_or_stop() {
+    let t0 = rune_core::time::now();
+
+    // 1. Continuously nonempty bus with advancing clock yields as soon as the 30 s deadline passes.
+    let mut ctx = (t0, PrerollWatch::start(t0, LOAD_PATIENCE, true), 0usize);
+    let out: Option<()> = drain_bus_bounded(
+        &mut ctx,
+        BUS_DRAIN_BATCH_LIMIT,
+        |_| Some(()),
+        |c| c.1.is_past_deadline(c.0),
+        |c, ()| {
+            c.2 += 1;
+            c.0 += Duration::from_secs(1);
+            c.1.note_bus_activity(c.0);
+            None
+        },
+    );
+    assert_eq!(out, None);
+    assert_eq!(ctx.2, 31);
+    assert_eq!(ctx.1.poll(ctx.0), PrerollAction::TimedOut);
+
+    // 2. Continuously nonempty bus with a frozen clock stops at BUS_DRAIN_BATCH_LIMIT.
+    let mut popped = 0usize;
+    let out: Option<()> = drain_bus_bounded(
+        &mut popped,
+        BUS_DRAIN_BATCH_LIMIT,
+        |_| Some(()),
+        |_| false,
+        |n, ()| {
+            *n += 1;
+            None
+        },
+    );
+    assert_eq!(out, None);
+    assert_eq!(popped, BUS_DRAIN_BATCH_LIMIT);
+
+    // 3. Shutdown flag and terminal event both exit early.
+    let mut stop_ctx = (0usize, false);
+    let _: Option<()> = drain_bus_bounded(
+        &mut stop_ctx,
+        BUS_DRAIN_BATCH_LIMIT,
+        |_| Some(()),
+        |c| c.1,
+        |c, ()| {
+            c.0 += 1;
+            if c.0 == 3 {
+                c.1 = true;
+            }
+            None
+        },
+    );
+    assert_eq!(stop_ctx.0, 3);
+
+    let mut term_count = 0usize;
+    let term = drain_bus_bounded(
+        &mut term_count,
+        BUS_DRAIN_BATCH_LIMIT,
+        |_| Some("err"),
+        |_| false,
+        |n, msg| {
+            *n += 1;
+            Some(Err::<(), _>(msg))
+        },
+    );
+    assert_eq!((term_count, term), (1, Some(Err("err"))));
 }

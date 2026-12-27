@@ -7,9 +7,10 @@ use super::super::abi::{GstState, gst_api};
 use super::super::caps::NegotiatedCaps;
 use super::super::ffi::{BusEvent, SampleUnpack};
 use super::super::lifecycle::{
-    PlaybinChoice, PrerollPullOutcome, PrerollWatch, ReplacementPullQueue,
-    can_retry_stalled_preroll, is_local_seekable_source, pull_preroll_with_downgrade,
-    replacement_pull_queue, should_await_replacement_on_live_downgrade,
+    PREROLL_TIMEOUT_ERROR, PlaybinChoice, PrerollPullOutcome, PrerollWatch, ReplacementPullQueue,
+    can_retry_stalled_preroll, device_switch_preroll, is_local_seekable_source,
+    pull_preroll_with_downgrade, replacement_pull_queue,
+    should_await_replacement_on_live_downgrade,
 };
 use super::super::state::{
     FirstFrameHold, GST_SECOND, UNDRAWN_PAUSE, WorkerDrive, WorkerDriveInput,
@@ -70,7 +71,7 @@ pub(super) struct WorkerRun {
     pub(super) awaiting_cpu_replacement: bool,
     pub(super) local_seekable: bool,
     pub(super) preroll: Option<PrerollWatch>,
-    fatal: bool,
+    pub(super) fatal: bool,
 }
 
 impl WorkerRun {
@@ -140,7 +141,7 @@ impl WorkerRun {
         }
     }
 
-    fn handle_bus_event(
+    pub(super) fn handle_bus_event(
         &mut self,
         ev: BusEvent,
         pipe: &mut GstPipeline,
@@ -276,17 +277,7 @@ impl WorkerRun {
                         SampleUnpack::DowngradeDmabufAndSkip => Ok(None),
                     },
                     |c| c.0.downgrade_and_reseek(c.1, c.2),
-                    |c, downgraded| {
-                        if !downgraded { return None; }
-                        while let Some(ev) = c.1.bus().pop() {
-                            match ev {
-                                BusEvent::Error { message, .. } => return Some(Err(message)),
-                                BusEvent::Eos => { c.0.eos = true; return Some(Ok(())); }
-                                _ => {}
-                            }
-                        }
-                        None
-                    },
+                    |c, downgraded| downgraded.then(|| c.0.drain_replacement_bus(c.1, ch)).flatten(),
                 )
             };
             self.awaiting_cpu_replacement = awaiting;
@@ -423,11 +414,8 @@ pub(super) fn run_worker(
             if p.sync_dmabuf_downgrade() {
                 run.dmabuf_disabled = true;
             }
-            while let Some(ev) = p.bus().pop() {
-                run.handle_bus_event(ev, p, &ch, &weak);
-                if run.fatal {
-                    break 'worker;
-                }
+            if run.drain_worker_bus(p, &ch, &weak) {
+                break 'worker;
             }
         }
 
@@ -447,6 +435,10 @@ pub(super) fn run_worker(
             (s.stop, s.cmd_gen, s.want_playing, s.want_rate, s.want_muted, s.want_volume, seek, s.last_pulled_at, hold, dev)
         };
         if stop { break 'worker; }
+        if run.preroll_expired(now) {
+            fail_worker(&ch, &weak, kind, PREROLL_TIMEOUT_ERROR.into());
+            break 'worker;
+        }
         if let Some(next_device) = changed_device {
             if let Some(mut old) = pipe.take() {
                 if run.ready && !run.prerolling_unpark && pending_seek.is_none() {
@@ -465,9 +457,11 @@ pub(super) fn run_worker(
                     (s.parked, s.position, s.position_at) = (true, run.parked_position, None);
                     continue;
                 }
+                let (choice, fresh_at) =
+                    device_switch_preroll(run.is_prerolling(), run.preroll.as_ref(), now);
                 match run.reopen_pipeline(
                     api, &resolved, &headers, &ch, want_muted, want_volume, want_rate, next_device,
-                    pending_seek, PlaybinChoice::Default, Some(now),
+                    pending_seek, choice, fresh_at,
                 ) {
                     Ok(fresh) => { pipe = Some(fresh); continue; }
                     Err(err) => { fail_worker(&ch, &weak, kind, err); break 'worker; }
@@ -483,7 +477,10 @@ pub(super) fn run_worker(
                     run.try_finish_preroll(p, &ch, &weak);
                     if run.fatal { break 'worker; }
                 }
-                if run.is_prerolling() && let Some(ev) = p.bus().timed_pop(POLL_NS) {
+                if run.is_prerolling()
+                    && !run.preroll_expired(rune_core::time::now())
+                    && let Some(ev) = p.bus().timed_pop(POLL_NS)
+                {
                     run.handle_bus_event(ev, p, &ch, &weak);
                     if run.fatal { break 'worker; }
                 }
