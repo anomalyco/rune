@@ -63,9 +63,8 @@ pub(super) fn build_inner(
         log("updater: off (MSIX package-managed install)");
         return None;
     }
-    #[cfg(feature = "win-install")]
     if let Some(key) = opts.policy_key.as_ref()
-        && crate::win_install::updates_disabled_by_policy(key)
+        && super::platform::updates_disabled_by_policy(key)
     {
         log(&format!("updater: off (DisableUpdates is set under {key})"));
         return None;
