@@ -200,6 +200,28 @@ impl WebDrawMode {
         matches!(self, Self::Cpu(_) | Self::ContextLost)
     }
 
+    /// Whether a full-window canvas in this draw mode may scale its backing store with browser
+    /// pinch-zoom. Excludes temporary startup (`CpuReason::PendingGpu`) and transient recovery or
+    /// hand-over states so Wasm linear memory stays bounded until the renderer settles.
+    pub(crate) const fn allows_pinch_zoom(self) -> bool {
+        match self {
+            Self::Gpu => true,
+            Self::Cpu(reason) => reason.render_tier().is_some(),
+            Self::HandingOver | Self::ContextLost | Self::TerminalFailed | Self::Moving => false,
+        }
+    }
+
+    /// Maximum `(dpr, pixel_area)` allowed when scaling a backing store for browser pinch-zoom.
+    pub(crate) const fn pinch_limits(self) -> (f32, u64) {
+        match self {
+            Self::Cpu(_) => (
+                super::cpu_canvas::CPU_PERMANENT_MAX_DPR,
+                super::cpu_canvas::CPU_PERMANENT_HARD_MAX_PIXELS,
+            ),
+            _ => (f32::INFINITY, super::viewport_keyboard::MAX_PINCH_SURFACE_PIXELS),
+        }
+    }
+
     /// Whether `Browser::gpu_came` may accept a resolved GPU device in this draw state.
     ///
     /// Normally waits until the first CPU frame has presented (`presented`) so first-paint

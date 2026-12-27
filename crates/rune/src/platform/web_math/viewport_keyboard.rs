@@ -477,15 +477,15 @@ pub(crate) fn parse_web_pinch_scale(value: &rune_json::Value) -> f32 {
 }
 
 /// Whether a web canvas may scale its physical backing store with browser pinch-zoom: restricted
-/// to full-window GPU canvases (`!embedded && !document && !fit_height && is_gpu`).
+/// to full-window canvases whose active draw mode allows it (GPU or settled CPU).
 #[inline]
 pub(crate) const fn pinch_scale_eligible(
     embedded: bool,
     document: bool,
     fit_height: bool,
-    is_gpu: bool,
+    mode_allows_pinch: bool,
 ) -> bool {
-    !embedded && !document && !fit_height && is_gpu
+    !embedded && !document && !fit_height && mode_allows_pinch
 }
 
 /// Computes the rounded physical dimensions `(w, h)` for a CSS box at backing scale `scale`.
@@ -527,22 +527,22 @@ fn isotropic_dim_capped_scale(css_size: (f32, f32), max_dim: u32) -> f32 {
 /// - When pinched, snaps `device_scale * pinch` to [`PINCH_SCALE_STEP`] (`0.25`) increments never
 ///   below `base` (when `base` fits `max_dim`), and steps down by [`PINCH_SCALE_STEP`] whenever
 ///   the **rounded** physical dimensions exceed `max_dim` or `MAX_PINCH_SURFACE_PIXELS.max(base_px)`.
-pub(crate) fn pinched_surface_scale(
-    device_scale: f32,
-    pinch_scale: f32,
-    css_size: (f32, f32),
-    max_dim: u32,
+pub(crate) fn pinched_surface_scale(device_scale: f32, pinch_scale: f32, css_size: (f32, f32), max_dim: u32) -> f32 {
+    pinched_surface_scale_capped(device_scale, pinch_scale, css_size, max_dim, f32::INFINITY, MAX_PINCH_SURFACE_PIXELS)
+}
+
+/// Like [`pinched_surface_scale`], additionally capping pinched scale to `max_dpr` and `max_pixels`.
+pub(crate) fn pinched_surface_scale_capped(
+    device_scale: f32, pinch_scale: f32, css_size: (f32, f32), max_dim: u32, max_dpr: f32, max_pixels: u64,
 ) -> f32 {
     let base = sanitize_device_scale(device_scale);
     let pinch = sanitize_pinch_scale(pinch_scale);
     let (cw, ch) = css_size;
     let has_css = cw.is_finite() && ch.is_finite() && cw > 0.0 && ch > 0.0;
     if !has_css {
-        if pinch <= 1.0 {
-            return base;
-        }
-        let raw = base * pinch;
-        return ((raw / PINCH_SCALE_STEP).round() * PINCH_SCALE_STEP).max(base);
+        if pinch <= 1.0 { return base; }
+        let stepped = ((base * pinch) / PINCH_SCALE_STEP).round() * PINCH_SCALE_STEP;
+        return stepped.min(max_dpr).max(base);
     }
     let limit_u64 = max_dim.max(1) as u64;
     let (base_rw, base_rh) = rounded_surface_dims(css_size, base);
@@ -557,10 +557,10 @@ pub(crate) fn pinched_surface_scale(
     let limit = limit_u64 as f64;
     let cw64 = cw as f64;
     let ch64 = ch as f64;
-    let pixel_budget = MAX_PINCH_SURFACE_PIXELS.max(base_rw.saturating_mul(base_rh));
+    let pixel_budget = max_pixels.max(base_rw.saturating_mul(base_rh));
     let dim_cap = (limit / cw64).min(limit / ch64);
     let area_cap = (pixel_budget as f64 / (cw64 * ch64)).sqrt();
-    let cap = dim_cap.min(area_cap);
+    let cap = dim_cap.min(area_cap).min(max_dpr as f64);
     if !cap.is_finite() || cap <= base as f64 {
         return base;
     }
@@ -580,12 +580,18 @@ pub(crate) fn pinched_surface_scale(
 /// Resolves the physical canvas dimensions, logical viewport, and effective scale for a web
 /// surface resize (or `None` when the canvas is zero-sized / suspended).
 pub(crate) fn resolve_web_surface_geometry(
-    reported: (u32, u32),
-    css_rect: Option<(f32, f32)>,
-    device_scale: f32,
-    pinch_scale: f32,
-    pinch_eligible: bool,
-    max_dim: u32,
+    reported: (u32, u32), css_rect: Option<(f32, f32)>, device_scale: f32, pinch_scale: f32,
+    pinch_eligible: bool, max_dim: u32,
+) -> Option<WebSurfaceGeometry> {
+    resolve_web_surface_geometry_for_mode(
+        reported, css_rect, device_scale, pinch_scale, pinch_eligible, max_dim, super::draw_mode::WebDrawMode::Gpu,
+    )
+}
+
+/// Like [`resolve_web_surface_geometry`], applying `mode`'s pinch-zoom DPR and pixel-area limits.
+pub(crate) fn resolve_web_surface_geometry_for_mode(
+    reported: (u32, u32), css_rect: Option<(f32, f32)>, device_scale: f32, pinch_scale: f32,
+    pinch_eligible: bool, max_dim: u32, mode: super::draw_mode::WebDrawMode,
 ) -> Option<WebSurfaceGeometry> {
     let base = sanitize_device_scale(device_scale);
     let limit = max_dim.max(1);
@@ -609,7 +615,8 @@ pub(crate) fn resolve_web_surface_geometry(
     }
     let css_for_scale = css.unwrap_or((fixed_base.0 as f32 / base, fixed_base.1 as f32 / base));
     let scale = if pinch_eligible {
-        pinched_surface_scale(base, pinch_scale, css_for_scale, limit)
+        let (max_dpr, max_pixels) = mode.pinch_limits();
+        pinched_surface_scale_capped(base, pinch_scale, css_for_scale, limit, max_dpr, max_pixels)
     } else if fixed_base.0 > limit || fixed_base.1 > limit {
         isotropic_dim_capped_scale(css_for_scale, limit)
     } else {

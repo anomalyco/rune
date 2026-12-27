@@ -348,6 +348,69 @@ fn pinch_eligibility_and_chromium_emulated_dpr_geometry() {
 }
 
 #[test]
+fn settled_cpu_canvas_pinch_zoom_respects_cpu_dpr_and_pixel_limits() {
+    use super::cpu_canvas::{CPU_PERMANENT_HARD_MAX_PIXELS, CPU_PERMANENT_MAX_DPR};
+    use super::draw_mode::{CpuReason, WebDrawMode};
+    use super::viewport_keyboard::{pinch_scale_eligible, resolve_web_surface_geometry_for_mode};
+
+    // Temporary startup and transient recovery/hand-over states stay unpinched.
+    for mode in [
+        WebDrawMode::Cpu(CpuReason::PendingGpu),
+        WebDrawMode::Cpu(CpuReason::WebGpuRecovering),
+        WebDrawMode::HandingOver,
+        WebDrawMode::ContextLost,
+        WebDrawMode::TerminalFailed,
+        WebDrawMode::Moving,
+    ] {
+        assert!(!mode.allows_pinch_zoom(), "{mode:?} must not allow pinch zoom");
+        assert!(!pinch_scale_eligible(false, false, false, mode.allows_pinch_zoom()));
+    }
+
+    // GPU and settled CPU modes allow pinch zoom only on full-window canvases.
+    for mode in [
+        WebDrawMode::Gpu,
+        WebDrawMode::Cpu(CpuReason::CpuOnly),
+        WebDrawMode::Cpu(CpuReason::InitFailed),
+        WebDrawMode::Cpu(CpuReason::ShaderFailed),
+        WebDrawMode::Cpu(CpuReason::HandoverTimedOut),
+        WebDrawMode::Cpu(CpuReason::WebGlLost),
+        WebDrawMode::Cpu(CpuReason::WebGpuExhausted),
+    ] {
+        assert!(mode.allows_pinch_zoom(), "{mode:?} must allow pinch zoom");
+        assert!(pinch_scale_eligible(false, false, false, mode.allows_pinch_zoom()));
+        assert!(!pinch_scale_eligible(true, false, false, mode.allows_pinch_zoom()));
+    }
+
+    // 1280x800 at DPR 1 pinched to 2x scales to 2560x1600 and preserves the CSS viewport.
+    let cpu_only = WebDrawMode::Cpu(CpuReason::CpuOnly);
+    let pinched = resolve_web_surface_geometry_for_mode(
+        (1280, 800), Some((1280.0, 800.0)), 1.0, 2.0, true, 8192, cpu_only,
+    )
+    .expect("cpu 2x pinch");
+    assert_eq!(pinched.scale, 2.0);
+    assert_eq!(pinched.physical, (2560, 1600));
+    assert_eq!(pinched.viewport, (1280.0, 800.0));
+
+    // Higher pinch steps down to stay within the permanent CPU pixel ceiling (8.3M px).
+    let area_capped = resolve_web_surface_geometry_for_mode(
+        (1280, 800), Some((1280.0, 800.0)), 1.0, 3.0, true, 8192, cpu_only,
+    )
+    .expect("cpu area-capped pinch");
+    assert_eq!(area_capped.scale, 2.75);
+    assert!(
+        u64::from(area_capped.physical.0) * u64::from(area_capped.physical.1)
+            <= CPU_PERMANENT_HARD_MAX_PIXELS
+    );
+
+    // High-DPR mobile viewports cap at CPU_PERMANENT_MAX_DPR (4.0) instead of 4.5+.
+    let dpr_capped = resolve_web_surface_geometry_for_mode(
+        (390, 844), Some((390.0, 844.0)), 3.0, 1.5, true, 8192, cpu_only,
+    )
+    .expect("cpu dpr-capped pinch");
+    assert_eq!(dpr_capped.scale, CPU_PERMANENT_MAX_DPR);
+}
+
+#[test]
 fn pinch_zoom_runtime_and_in_canvas_coordinate_mapping_round_trip() {
     use std::sync::Arc;
 
