@@ -260,81 +260,99 @@ impl AndroidTreeIndex {
         full: bool,
         scratch: &mut IndexScratch,
     ) -> bool {
-        if full {
-            if !scratch.visited.insert(id.0) {
-                self.has_shared_edges = true;
+        struct Frame<'a> {
+            id: NodeId,
+            children: &'a [NodeId],
+            next_child: usize,
+            c: CachedNode,
+            any_touch: bool,
+            local_ordinal: i32,
+        }
+        let mut frames: Vec<Frame<'_>> = Vec::new();
+        let mut pending = Some((id, child_idx, input));
+        loop {
+            if let Some((cur_id, cur_idx, cur_input)) = pending.take() {
+                let mut enter = true;
+                if full {
+                    if !scratch.visited.insert(cur_id.0) {
+                        self.has_shared_edges = true;
+                        enter = false;
+                    }
+                } else if !scratch.processed.insert(cur_id.0) {
+                    return false;
+                }
+                if enter && let Some(entry) = tree.entry(cur_id) {
+                    if let Some(pid) = cur_input.parent
+                        && entry.parent() != Some((pid, cur_idx))
+                    {
+                        if full {
+                            self.has_shared_edges = true;
+                        } else {
+                            return false;
+                        }
+                    }
+                    let node = &entry.node;
+                    let is_focused = tree.focus_id() == cur_id;
+                    if !cur_input.is_root && !is_focused && node.is_hidden() {
+                        if !full && self.cached.contains_key(&cur_id.0) {
+                            self.evict_subtree(tree, cur_id, scratch);
+                        }
+                    } else {
+                        let c = self.compute_single_node(tree, cur_id, node, cur_input, full, scratch);
+                        let local_ordinal = if c.fresh_child_ordinal { 0 } else { c.ordinal_after_self };
+                        self.cached.insert(cur_id.0, c);
+                        frames.push(Frame {
+                            id: cur_id,
+                            children: node.children(),
+                            next_child: 0,
+                            c,
+                            any_touch: false,
+                            local_ordinal,
+                        });
+                    }
+                }
+            }
+            let Some(frame) = frames.last_mut() else {
                 return true;
+            };
+            if frame.next_child > 0 {
+                let prev_child = frame.children[frame.next_child - 1];
+                if self.cached.get(&prev_child.0).is_some_and(|cc| cc.touches_parent_ordinal()) {
+                    frame.any_touch = true;
+                }
             }
-        } else if !scratch.processed.insert(id.0) {
-            return false;
-        }
-        let Some(entry) = tree.entry(id) else {
-            return true;
-        };
-        if let Some(pid) = input.parent
-            && entry.parent() != Some((pid, child_idx))
-        {
-            if full {
-                self.has_shared_edges = true;
+            if frame.next_child < frame.children.len() {
+                let i = frame.next_child;
+                frame.next_child = i + 1;
+                let child = frame.children[i];
+                let c_input = NodeInput {
+                    parent: Some(frame.id),
+                    parent_transform: frame.c.transform,
+                    in_group: frame.c.child_in_group,
+                    is_root: false,
+                    collection_ctx: frame.c.child_collection_ctx,
+                    ordinal_in: frame.local_ordinal,
+                };
+                pending = Some((child, i, c_input));
+                continue;
+            }
+            let Some(mut done) = frames.pop() else {
+                return true;
+            };
+            done.c.ordinal_out = if done.c.fresh_child_ordinal {
+                done.c.ordinal_after_self
             } else {
-                return false;
+                done.local_ordinal
+            };
+            done.c.children_touch_ordinal = done.any_touch;
+            self.cached.insert(done.id.0, done.c);
+            let out_ord = done.c.ordinal_out;
+            if let Some(parent) = frames.last_mut() {
+                parent.local_ordinal = out_ord;
+            } else {
+                *ordinal = out_ord;
             }
         }
-        let node = &entry.node;
-        let is_focused = tree.focus_id() == id;
-        if !input.is_root && !is_focused && node.is_hidden() {
-            if !full && self.cached.contains_key(&id.0) {
-                self.evict_subtree(tree, id, scratch);
-            }
-            return true;
-        }
-
-        let mut c = self.compute_single_node(tree, id, node, input, full, scratch);
-        *ordinal = c.ordinal_after_self;
-        self.cached.insert(id.0, c);
-
-        let mut any_touch = false;
-        if c.fresh_child_ordinal {
-            let mut next_ordinal = 0i32;
-            for (i, &child) in node.children().iter().enumerate() {
-                let c_input = NodeInput {
-                    parent: Some(id),
-                    parent_transform: c.transform,
-                    in_group: c.child_in_group,
-                    is_root: false,
-                    collection_ctx: c.child_collection_ctx,
-                    ordinal_in: next_ordinal,
-                };
-                if !self.walk_subtree(tree, child, i, c_input, &mut next_ordinal, full, scratch) {
-                    return false;
-                }
-                if self.cached.get(&child.0).is_some_and(|cc| cc.touches_parent_ordinal()) {
-                    any_touch = true;
-                }
-            }
-            c.ordinal_out = c.ordinal_after_self;
-        } else {
-            for (i, &child) in node.children().iter().enumerate() {
-                let c_input = NodeInput {
-                    parent: Some(id),
-                    parent_transform: c.transform,
-                    in_group: c.child_in_group,
-                    is_root: false,
-                    collection_ctx: c.child_collection_ctx,
-                    ordinal_in: *ordinal,
-                };
-                if !self.walk_subtree(tree, child, i, c_input, ordinal, full, scratch) {
-                    return false;
-                }
-                if self.cached.get(&child.0).is_some_and(|cc| cc.touches_parent_ordinal()) {
-                    any_touch = true;
-                }
-            }
-            c.ordinal_out = *ordinal;
-        }
-        c.children_touch_ordinal = any_touch;
-        self.cached.insert(id.0, c);
-        true
     }
 
     pub(super) fn compute_single_node(

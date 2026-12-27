@@ -198,10 +198,25 @@ fn parse_forest(nodes: &[ExportNode]) -> Vec<SourceNode<'_>> {
 }
 
 fn new_merged<'a>(src: SourceNode<'a>, k: usize, width_count: usize) -> MergedNode<'a> {
-    let mut found = vec![None; width_count];
-    found[k] = Some(src.node);
-    let children = src.children.into_iter().map(|c| new_merged(c, k, width_count)).collect();
-    MergedNode { rep: src.node, found, children }
+    let make = |node: &'a ExportNode, cap: usize| {
+        let mut found = vec![None; width_count];
+        found[k] = Some(node);
+        MergedNode { rep: node, found, children: Vec::with_capacity(cap) }
+    };
+    let mut cur = (make(src.node, src.children.len()), src.children.into_iter());
+    let mut stack: Vec<(MergedNode<'a>, std::vec::IntoIter<SourceNode<'a>>)> = Vec::new();
+    loop {
+        if let Some(next_child) = cur.1.next() {
+            let cap = next_child.children.len();
+            let child_frame = (make(next_child.node, cap), next_child.children.into_iter());
+            stack.push(std::mem::replace(&mut cur, child_frame));
+        } else if let Some(mut parent) = stack.pop() {
+            parent.0.children.push(cur.0);
+            cur = parent;
+        } else {
+            return cur.0;
+        }
+    }
 }
 
 /// Computes the longest monotone matching of compatible siblings between `merged` and `incoming`
@@ -265,28 +280,42 @@ fn merge_children<'a>(
     k: usize,
     width_count: usize,
 ) {
-    let matches = lcs_matches(merged, &incoming, k);
-    let old = std::mem::take(merged);
-    let mut out = Vec::with_capacity((old.len() + incoming.len()).saturating_sub(matches.len()));
-    let mut old_iter = old.into_iter().enumerate().peekable();
-    let mut inc_iter = incoming.into_iter().enumerate().peekable();
+    let mut stack: Vec<(&mut Vec<MergedNode<'a>>, Vec<SourceNode<'a>>)> = vec![(merged, incoming)];
+    while let Some((merged, incoming)) = stack.pop() {
+        let matches = lcs_matches(merged, &incoming, k);
+        let old = std::mem::take(merged);
+        let mut out = Vec::with_capacity((old.len() + incoming.len()).saturating_sub(matches.len()));
+        let mut pending: Vec<(usize, Vec<SourceNode<'a>>)> = Vec::with_capacity(matches.len());
+        let mut old_iter = old.into_iter().enumerate().peekable();
+        let mut inc_iter = incoming.into_iter().enumerate().peekable();
 
-    for (mi, ij) in matches {
-        while let Some((_, node)) = old_iter.next_if(|item| item.0 < mi) {
-            out.push(node);
+        for (mi, ij) in matches {
+            while let Some((_, node)) = old_iter.next_if(|item| item.0 < mi) {
+                out.push(node);
+            }
+            while let Some((_, src)) = inc_iter.next_if(|item| item.0 < ij) {
+                out.push(new_merged(src, k, width_count));
+            }
+            if let (Some((_, mut target)), Some((_, src))) = (old_iter.next(), inc_iter.next()) {
+                target.found[k] = Some(src.node);
+                let slot = out.len();
+                out.push(target);
+                if !src.children.is_empty() {
+                    pending.push((slot, src.children));
+                }
+            }
         }
-        while let Some((_, src)) = inc_iter.next_if(|item| item.0 < ij) {
-            out.push(new_merged(src, k, width_count));
-        }
-        if let (Some((_, mut target)), Some((_, src))) = (old_iter.next(), inc_iter.next()) {
-            target.found[k] = Some(src.node);
-            merge_children(&mut target.children, src.children, k, width_count);
-            out.push(target);
+        out.extend(old_iter.map(|(_, node)| node));
+        out.extend(inc_iter.map(|(_, src)| new_merged(src, k, width_count)));
+        *merged = out;
+
+        let mut pending_iter = pending.into_iter().peekable();
+        for (idx, node) in merged.iter_mut().enumerate() {
+            if let Some((_, inc_children)) = pending_iter.next_if(|item| item.0 == idx) {
+                stack.push((&mut node.children, inc_children));
+            }
         }
     }
-    out.extend(old_iter.map(|(_, node)| node));
-    out.extend(inc_iter.map(|(_, src)| new_merged(src, k, width_count)));
-    *merged = out;
 }
 
 fn flatten_merged<'a>(roots: Vec<MergedNode<'a>>) -> Vec<FlatNode<'a>> {
@@ -489,6 +518,13 @@ fn write_node_decls<'a>(
     if widths.is_empty() {
         return Ok((String::new(), String::new(), 0));
     }
+    let mut min_css_bytes = base_bytes.saturating_add(BASE_CSS.len());
+    if let Some(limit) = max_bytes
+        && min_css_bytes > limit
+    {
+        return Err(min_css_bytes);
+    }
+
     let width_count = widths.len();
     let mut roots: Vec<MergedNode<'_>> = Vec::new();
     for (k, (_, nodes)) in widths.iter().enumerate() {
@@ -501,13 +537,6 @@ fn write_node_decls<'a>(
     }
     let flat = flatten_merged(roots);
     let count = flat.len();
-
-    let mut min_css_bytes = base_bytes.saturating_add(BASE_CSS.len());
-    if let Some(limit) = max_bytes
-        && min_css_bytes > limit
-    {
-        return Err(min_css_bytes);
-    }
 
     // Per range: declaration text to interned class ID in `class_names`.
     let mut classes: Vec<HashMap<String, u32>> = vec![HashMap::new(); width_count];

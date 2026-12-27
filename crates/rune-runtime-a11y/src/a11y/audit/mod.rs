@@ -155,47 +155,56 @@ impl AuditCx<'_> {
     }
 
     fn subtree_has_active_descendant(&self, n: &AkNode) -> bool {
-        for &cid in n.children() {
-            if self.active_descendants.contains(&cid.0) {
-                return true;
-            }
-            if let Some(&child) = self.ak_map.get(&cid.0)
-                && matches!(child.role(), Role::GenericContainer | Role::Group | Role::RowGroup)
-                && self.subtree_has_active_descendant(child)
-            {
-                return true;
+        let mut visited: HashSet<u64> = HashSet::default();
+        let mut stack: Vec<&AkNode> = vec![n];
+        while let Some(cur) = stack.pop() {
+            for &cid in cur.children() {
+                if self.active_descendants.contains(&cid.0) {
+                    return true;
+                }
+                if let Some(&child) = self.ak_map.get(&cid.0)
+                    && matches!(child.role(), Role::GenericContainer | Role::Group | Role::RowGroup)
+                    && visited.insert(cid.0)
+                {
+                    stack.push(child);
+                }
             }
         }
         false
     }
 
-    fn walk_ak(&mut self, id: AkId, in_composite: bool, ancestor_secure: bool) {
-        let Some(&n) = self.ak_map.get(&id.0) else { return };
-        if n.role() == Role::TextRun
-            || matches!(n.class_name(), Some(LINES_BOX_CLASS | LINE_CLASS))
-        {
-            return;
-        }
-        let rt_info = self.rt_index(id);
-        let rt_own = rt_info.and_then(|(i, sub)| (sub == 0).then_some(i));
-        let rt_host = rt_info.map(|(i, _)| i);
-        let in_secure = self.is_secure_node(rt_host, ancestor_secure);
-        let modal_inert = self.modal_active
-            && rt_host.is_some_and(|i| !self.view.modal_member(i));
-        let synthetic = id == ROOT || id == TOOLTIP || id == ANNOUNCER;
-        let child_in_composite = in_composite || self.composite_manages_items(id, n);
-
-        if !synthetic && !modal_inert && !n.is_hidden() {
-            self.check_ak_node(id, n, rt_own, in_composite, in_secure);
-            if self.options.is_enabled(A11yAuditRule::DuplicateSiblingName)
-                && is_sibling_dedup_container(n.role())
+    fn walk_ak(&mut self, root: AkId, in_composite: bool, ancestor_secure: bool) {
+        let mut visited: HashSet<u64> = HashSet::default();
+        let mut stack = vec![(root, in_composite, ancestor_secure)];
+        while let Some((id, in_composite, ancestor_secure)) = stack.pop() {
+            if !visited.insert(id.0) { continue; }
+            let Some(&n) = self.ak_map.get(&id.0) else { continue };
+            if n.role() == Role::TextRun
+                || matches!(n.class_name(), Some(LINES_BOX_CLASS | LINE_CLASS))
             {
-                self.check_duplicate_siblings(n, child_in_composite, in_secure);
+                continue;
             }
-        }
+            let rt_info = self.rt_index(id);
+            let rt_own = rt_info.and_then(|(i, sub)| (sub == 0).then_some(i));
+            let rt_host = rt_info.map(|(i, _)| i);
+            let in_secure = self.is_secure_node(rt_host, ancestor_secure);
+            let modal_inert = self.modal_active
+                && rt_host.is_some_and(|i| !self.view.modal_member(i));
+            let synthetic = id == ROOT || id == TOOLTIP || id == ANNOUNCER;
+            let child_in_composite = in_composite || self.composite_manages_items(id, n);
 
-        for &child in n.children() {
-            self.walk_ak(child, child_in_composite, in_secure);
+            if !synthetic && !modal_inert && !n.is_hidden() {
+                self.check_ak_node(id, n, rt_own, in_composite, in_secure);
+                if self.options.is_enabled(A11yAuditRule::DuplicateSiblingName)
+                    && is_sibling_dedup_container(n.role())
+                {
+                    self.check_duplicate_siblings(n, child_in_composite, in_secure);
+                }
+            }
+
+            for &child in n.children().iter().rev() {
+                stack.push((child, child_in_composite, in_secure));
+            }
         }
     }
 
