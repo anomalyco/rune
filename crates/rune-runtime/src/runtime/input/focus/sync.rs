@@ -105,6 +105,45 @@ fn collect_new_inputs(
     out
 }
 
+/// Compares two pre-commit slots in `OldTreeView` DFS pre-order, falling back to `a.cmp(&b)` when
+/// either slot does not reach `old_view.old_root_slot()`.
+fn cmp_old_preorder(old_view: &types::OldTreeView<'_>, a: usize, b: usize) -> std::cmp::Ordering {
+    if a == b {
+        return std::cmp::Ordering::Equal;
+    }
+    let Some(root) = old_view.old_root_slot() else {
+        return a.cmp(&b);
+    };
+    let limit = old_view.saved_slot_len().saturating_add(1);
+    let path_of = |mut cur: usize| -> Option<Vec<usize>> {
+        let mut rev = Vec::new();
+        for _ in 0..limit {
+            rev.push(cur);
+            if cur == root {
+                rev.reverse();
+                return Some(rev);
+            }
+            cur = old_view.old_parent_of(cur)?;
+        }
+        None
+    };
+    let (Some(pa), Some(pb)) = (path_of(a), path_of(b)) else {
+        return a.cmp(&b);
+    };
+    for (idx, (&ca, &cb)) in pa.iter().zip(pb.iter()).enumerate() {
+        if ca != cb {
+            if idx > 0 {
+                for c in old_view.old_children(pa[idx - 1]) {
+                    if c == ca { return std::cmp::Ordering::Less; }
+                    if c == cb { return std::cmp::Ordering::Greater; }
+                }
+            }
+            return a.cmp(&b);
+        }
+    }
+    pa.len().cmp(&pb.len()).then_with(|| a.cmp(&b))
+}
+
 impl RuntimeCore {
     #[doc(hidden)] pub fn refresh_modal_index(&mut self) {
         self.refresh_modal_index_inner();
@@ -355,7 +394,7 @@ impl RuntimeCore {
             }
             false
         };
-        let check_restore = |i: usize| {
+        let mut check_restore = |i: usize| {
             let old = old_view.old_node(i)?;
             let key = old.cold.get().and_then(|c| c.focus.get()).and_then(|f| f.return_to.as_deref())?;
             if old_subtree_exiting(i) || any_present_node_at_path(&self.tree, old.path.as_str(), |_, _| true) { return None; }
@@ -384,11 +423,31 @@ impl RuntimeCore {
             if self.pointer_return_blocked(jn) { *restore_suppressed = true; return None; }
             Some((jn.path.to_string(), link))
         };
-        if summary_ready {
-            old_exiting.iter().copied().rev().chain(self.commit.prev_summary_return_to().iter().copied().rev()).find_map(check_restore)
-        } else {
-            old_exiting.iter().copied().rev().chain((0..old_view.saved_slot_len()).rev().filter(|&i| old_view.old_is_present(i))).find_map(check_restore)
+        if let Some(hit) = old_exiting.iter().copied().rev().find_map(&mut check_restore) {
+            return Some(hit);
         }
+        let mut present: Vec<usize> = if summary_ready {
+            let list = self.commit.prev_summary_return_to();
+            if list.len() <= 1 {
+                return list.first().copied().and_then(check_restore);
+            }
+            list.to_vec()
+        } else {
+            (0..old_view.saved_slot_len())
+                .filter(|&i| {
+                    old_view.old_is_present(i)
+                        && old_view.old_node(i).is_some_and(|n| {
+                            n.cold.get().and_then(|c| c.focus.get()).is_some_and(|f| f.return_to.is_some())
+                        })
+                })
+                .collect()
+        };
+        if present.len() > 1 {
+            rune_core::sort::small_sort_unstable_by(&mut present, |&a, &b| {
+                cmp_old_preorder(old_view, a, b).is_lt()
+            });
+        }
+        present.into_iter().rev().find_map(check_restore)
     }
 
     /// With `Cx::focus_into_popovers`, a non-modal dialog (a popover) mounting while the keyboard
