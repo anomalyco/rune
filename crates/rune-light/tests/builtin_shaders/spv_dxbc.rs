@@ -97,6 +97,7 @@ fn vulkan_extra_core_shaders() -> Vec<(&'static str, String)> {
         ("rune/pinned_classic (k0 rect)", pin(&classic, 0)),
         ("rune/pinned_classic (k1 shadow)", pin(&classic, 1)),
         ("rune/pinned_windfoil (k2 glyph)", pin(&windfoil, 2)),
+        ("rune/pinned_windfoil (k6 triangle)", pin(&windfoil, 6)),
         ("rune/pinned_classic (k2 glyph_atlas)", pin(&classic, 2)),
         ("rune/pinned_classic (k7 image)", pin(&classic, 7)),
         ("rune/pinned_classic (k8 layer)", pin(&classic, 8)),
@@ -245,8 +246,8 @@ fn every_builtin_shader_has_precompiled_spv() {
     );
     assert_eq!(
         all_table_keys.len(),
-        72,
-        "expected 67 built-in shaders + 5 layer_blur override variants = 72 SPIR-V entries (71 unique)"
+        73,
+        "expected 68 built-in shaders + 5 layer_blur override variants = 73 SPIR-V entries"
     );
 }
 
