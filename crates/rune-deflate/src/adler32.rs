@@ -47,49 +47,63 @@ impl Adler32 {
         let mut a = self.a;
         let mut b = self.b;
         for block in bytes.chunks(NMAX) {
-            let (chunks, remainder) = block.as_chunks::<16>();
-            for c in chunks {
-                // Closed-form 16-byte update removes the serial `b += a` dependency chain so LLVM
-                // can widen and sum each chunk in parallel. Starting from `a, b <= 65_520`, over
-                // `NMAX = 5_552` bytes `a <= 1_481_280` and `b <= 4_294_690_200 < u32::MAX`.
-                let sum = u32::from(c[0])
-                    + u32::from(c[1])
-                    + u32::from(c[2])
-                    + u32::from(c[3])
-                    + u32::from(c[4])
-                    + u32::from(c[5])
-                    + u32::from(c[6])
-                    + u32::from(c[7])
-                    + u32::from(c[8])
-                    + u32::from(c[9])
-                    + u32::from(c[10])
-                    + u32::from(c[11])
-                    + u32::from(c[12])
-                    + u32::from(c[13])
-                    + u32::from(c[14])
-                    + u32::from(c[15]);
-                let wsum = 16 * u32::from(c[0])
-                    + 15 * u32::from(c[1])
-                    + 14 * u32::from(c[2])
-                    + 13 * u32::from(c[3])
-                    + 12 * u32::from(c[4])
-                    + 11 * u32::from(c[5])
-                    + 10 * u32::from(c[6])
-                    + 9 * u32::from(c[7])
-                    + 8 * u32::from(c[8])
-                    + 7 * u32::from(c[9])
-                    + 6 * u32::from(c[10])
-                    + 5 * u32::from(c[11])
-                    + 4 * u32::from(c[12])
-                    + 3 * u32::from(c[13])
-                    + 2 * u32::from(c[14])
-                    + u32::from(c[15]);
-                b += 16 * a + wsum;
-                a += sum;
-            }
-            for &byte in remainder {
-                a += u32::from(byte);
-                b += a;
+            if block.len() >= 256 {
+                // Accumulate 16 parallel byte columns across `block` (at most `347` chunks = `5_552`
+                // bytes) so the inner loop has no cross-lane dependencies and auto-vectorizes across
+                // SSE2/AVX2/NEON/WASM SIMD128.
+                //
+                // Inner groups of 16 chunks (256 bytes) accumulate in `u16`:
+                //   max(a16[j]) = 16 * 255 = 4_080 <= u16::MAX
+                //   max(b16[j]) = 255 * 16 * 15 / 2 = 30_600 <= u16::MAX
+                // Outer `u32` accumulators hold up to `347` chunks (`NMAX = 5_552`):
+                //   max(va[j]) = 347 * 255 = 88_485
+                //   max(vb[j]) = 255 * 347 * 346 / 2 = 15_307_905
+                //   max(sum_b) = 16 * 15_307_905 = 244_926_480
+                //   max(b_end) = 65_520 + 5_552 * 65_520 + 16 * 244_926_480 + 136 * 88_485
+                //              = 4_294_690_200 < u32::MAX (4_294_967_295).
+                let (chunks, remainder) = block.as_chunks::<16>();
+                let mut va = [0u32; 16];
+                let mut vb = [0u32; 16];
+                let (groups, tail_chunks) = chunks.as_chunks::<16>();
+                for group in groups {
+                    let mut a16 = [0u16; 16];
+                    let mut b16 = [0u16; 16];
+                    for c in group {
+                        for j in 0..16 {
+                            b16[j] = b16[j].wrapping_add(a16[j]);
+                            a16[j] = a16[j].wrapping_add(u16::from(c[j]));
+                        }
+                    }
+                    for j in 0..16 {
+                        vb[j] += 16 * va[j] + u32::from(b16[j]);
+                        va[j] += u32::from(a16[j]);
+                    }
+                }
+                for c in tail_chunks {
+                    for j in 0..16 {
+                        vb[j] += va[j];
+                        va[j] += u32::from(c[j]);
+                    }
+                }
+                let mut sum_a = 0u32;
+                let mut sum_b = 0u32;
+                let mut wsum = 0u32;
+                for j in 0..16 {
+                    sum_a += va[j];
+                    sum_b += vb[j];
+                    wsum += (16 - j as u32) * va[j];
+                }
+                b += 16 * (chunks.len() as u32) * a + 16 * sum_b + wsum;
+                a += sum_a;
+                for &byte in remainder {
+                    a += u32::from(byte);
+                    b += a;
+                }
+            } else {
+                for &byte in block {
+                    a += u32::from(byte);
+                    b += a;
+                }
             }
             a %= MOD_ADLER;
             b %= MOD_ADLER;

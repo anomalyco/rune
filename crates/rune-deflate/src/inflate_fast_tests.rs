@@ -167,7 +167,7 @@ fn adler32_nmax_boundaries_and_overflow_stress() {
         let data = prng_bytes(len, 0x1234 + len as u64);
         assert_eq!(adler32(&data), scalar_adler32(&data), "len={len}");
     }
-    for len in [5_551, 5_552, 5_553, 11_103, 11_104, 11_105] {
+    for len in [255, 256, 257, 271, 272, 273, 511, 512, 513, 5_551, 5_552, 5_553, 11_103, 11_104, 11_105] {
         let data = prng_bytes(len, 0x5678 + len as u64);
         assert_eq!(adler32(&data), scalar_adler32(&data), "len={len}");
     }
@@ -182,7 +182,7 @@ fn adler32_nmax_boundaries_and_overflow_stress() {
     worst.update(&ff_nmax);
     assert_eq!(worst.finalize(), 0xc62e_9b8a);
 
-    for len in [5_551, 5_552, 5_553, 5_552 * 3 + 7] {
+    for len in [255, 256, 257, 512, 5_551, 5_552, 5_553, 5_552 * 3 + 7] {
         let data = vec![0xffu8; len];
         assert_eq!(adler32(&data), scalar_adler32(&data), "0xff len={len}");
     }
@@ -192,7 +192,7 @@ fn adler32_nmax_boundaries_and_overflow_stress() {
 fn adler32_incremental_chunked_updates() {
     let data = prng_bytes(12_000, 0x9abc_def0);
     let expected = scalar_adler32(&data);
-    for step in [1, 3, 7, 15, 16, 17, 31, 64, 5_551, 5_552, 5_553] {
+    for step in [1, 3, 7, 15, 16, 17, 31, 64, 255, 256, 257, 5_551, 5_552, 5_553] {
         let mut hasher = Adler32::new();
         for chunk in data.chunks(step) {
             hasher.update(chunk);

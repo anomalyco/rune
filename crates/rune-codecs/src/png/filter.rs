@@ -19,17 +19,19 @@ pub(crate) fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     let ai = i16::from(a);
     let bi = i16::from(b);
     let ci = i16::from(c);
-    let p = ai + bi - ci;
-    let pa = (p - ai).abs();
-    let pb = (p - bi).abs();
-    let pc = (p - ci).abs();
-    if pa <= pb && pa <= pc {
-        a
-    } else if pb <= pc {
-        b
-    } else {
-        c
+    let pa = (bi - ci).abs();
+    let pb = (ai - ci).abs();
+    let pc = (ai + bi - ci - ci).abs();
+    let mut best_d = pc;
+    let mut best_v = c;
+    if pb <= best_d {
+        best_d = pb;
+        best_v = b;
     }
+    if pa <= best_d {
+        best_v = a;
+    }
+    best_v
 }
 
 /// Reverses one PNG scanline filter from `src` into `dst`.
@@ -117,8 +119,12 @@ pub(crate) fn unfilter_row_shifted(
                 unfilter_sub_chunked::<3>(s, d, &mut a);
             });
         }
-        2 if shift >= 16 => {
-            apply_shifted_blocks::<16>(buf, prev, len, shift, unfilter_up_chunked);
+        2 if shift >= 64 => {
+            apply_shifted_blocks::<32>(buf, prev, len, shift, unfilter_up_chunked);
+        }
+        2 => {
+            buf.copy_within(shift..shift + len, 0);
+            unfilter_up_in_place(prev, &mut buf[..len]);
         }
         3 if bpp == 4 && shift >= 4 && has_prev => {
             let mut a = [0u8; 4];
@@ -210,16 +216,30 @@ fn unfilter_sub_chunked<const N: usize>(src: &[u8], dst: &mut [u8], a: &mut [u8;
 
 #[inline(always)]
 fn unfilter_up_chunked(prev: &[u8], src: &[u8], dst: &mut [u8]) {
-    let (pc, pr) = prev.as_chunks::<16>();
-    let (sc, sr) = src.as_chunks::<16>();
-    let (dc, dr) = dst.as_chunks_mut::<16>();
+    let (pc, pr) = prev.as_chunks::<32>();
+    let (sc, sr) = src.as_chunks::<32>();
+    let (dc, dr) = dst.as_chunks_mut::<32>();
     for ((p, s), d) in pc.iter().zip(sc).zip(dc) {
-        for k in 0..16 {
+        for k in 0..32 {
             d[k] = s[k].wrapping_add(p[k]);
         }
     }
     for ((&p, &s), d) in pr.iter().zip(sr).zip(dr) {
         *d = s.wrapping_add(p);
+    }
+}
+
+#[inline(always)]
+fn unfilter_up_in_place(prev: &[u8], dst: &mut [u8]) {
+    let (pc, pr) = prev.as_chunks::<32>();
+    let (dc, dr) = dst.as_chunks_mut::<32>();
+    for (p, d) in pc.iter().zip(dc) {
+        for k in 0..32 {
+            d[k] = d[k].wrapping_add(p[k]);
+        }
+    }
+    for (&p, d) in pr.iter().zip(dr) {
+        *d = d.wrapping_add(p);
     }
 }
 

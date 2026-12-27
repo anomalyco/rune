@@ -689,23 +689,29 @@ pub(crate) fn inflate_run(
     let mut inflated = try_alloc_vec(init_cap, cap_limit)?;
     let mut inflater = ZlibInflater::new_with_limit(expected_len as u64);
     let mut cursor = ChunkCursor::new(run, false);
+    let mut written = 0usize;
     let pump = |inflater: &mut ZlibInflater,
                 inflated: &mut Vec<u8>,
+                written: &mut usize,
                 slice: &[u8]|
      -> Result<usize, CodecError> {
         let mut pos = 0usize;
         loop {
-            let len = inflated.len();
-            if len == inflated.capacity() && len < expected_len {
-                let target = len.saturating_mul(2).max(4096).min(expected_len);
-                inflated.try_reserve_exact(target - len).map_err(|_| CodecError::OutOfMemory)?;
+            if *written == inflated.len() && *written < expected_len {
+                if *written == inflated.capacity() {
+                    let target = (*written).saturating_mul(2).max(4096).min(expected_len);
+                    inflated
+                        .try_reserve_exact(target - *written)
+                        .map_err(|_| CodecError::OutOfMemory)?;
+                }
+                let write_end = inflated.capacity().min(expected_len);
+                inflated.resize(write_end, 0);
             }
-            let write_end = inflated.capacity().min(expected_len);
-            inflated.resize(write_end, 0);
+            let write_end = inflated.len();
             let progress = inflater
-                .decompress(&slice[pos..], &mut inflated[len..write_end])
+                .decompress(&slice[pos..], &mut inflated[*written..write_end])
                 .map_err(|e| map_deflate_err(e, cap_limit))?;
-            inflated.truncate(len + progress.written);
+            *written += progress.written;
             pos += progress.consumed;
             if progress.done || (progress.consumed == 0 && progress.written == 0) {
                 return Ok(pos);
@@ -718,13 +724,13 @@ pub(crate) fn inflate_run(
             return Err(CodecError::TrailingData);
         }
         let slice = &bytes[s..e];
-        let consumed = pump(&mut inflater, &mut inflated, slice)?;
+        let consumed = pump(&mut inflater, &mut inflated, &mut written, slice)?;
         if inflater.is_done() && consumed < slice.len() {
             return Err(CodecError::TrailingData);
         }
     }
     if !inflater.is_done() {
-        let _ = pump(&mut inflater, &mut inflated, &[])?;
+        let _ = pump(&mut inflater, &mut inflated, &mut written, &[])?;
     }
     if !inflater.is_done() {
         return Err(CodecError::UnexpectedEof);
@@ -732,6 +738,7 @@ pub(crate) fn inflate_run(
     if inflater.buffered_input() > 0 {
         return Err(CodecError::TrailingData);
     }
+    inflated.truncate(written);
     if inflated.len() != expected_len {
         return Err(CodecError::UnexpectedEof);
     }
