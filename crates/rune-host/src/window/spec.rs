@@ -265,6 +265,8 @@ impl<S: 'static> WindowSpec<S> {
         /// Release this window's GPU device, renderer, and surface after it stays minimized for
         /// `after`, like [`App::release_gpu_when_minimized`].
         release_gpu_when_minimized(after: std::time::Duration);
+        /// Release only this window's surface after it stays hidden or minimized for `after`, like [`App::release_surface_when_hidden`].
+        release_surface_when_hidden(after: std::time::Duration);
         /// Sets how this window responds to GPU device loss or uncaptured errors, like
         /// [`App::gpu_loss_policy`].
         ///

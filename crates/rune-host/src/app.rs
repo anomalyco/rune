@@ -150,6 +150,8 @@ pub struct App<S: 'static> {
     #[doc(hidden)] pub release_gpu: bool,
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     #[doc(hidden)] pub release_gpu_minimized: Option<std::time::Duration>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[doc(hidden)] pub release_surface_hidden: Option<std::time::Duration>,
     #[doc(hidden)] pub cpu_first: crate::CpuFirst,
     #[doc(hidden)] pub keyboard_dispatch: crate::KeyboardDispatch,
     #[doc(hidden)] pub pointer_dispatch: crate::PointerDispatch,
@@ -348,6 +350,7 @@ impl<S: 'static> App<S> {
             open: true,
             release_gpu: false,
             release_gpu_minimized: None,
+            release_surface_hidden: None,
             cpu_first: crate::CpuFirst::Auto,
             keyboard_dispatch: crate::KeyboardDispatch::Batched,
             pointer_dispatch: crate::PointerDispatch::Batched,

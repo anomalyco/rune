@@ -433,6 +433,8 @@ impl Host {
         let Some((order, req)) = self.app.rt_mut().host.take_app_hide_ordered() else { return };
         if crate::platform::reopen::should_apply_app_hide_on_finish(exiting, crate::quit::cleanup::has_pending_quit()) {
             crate::platform::reopen::dispatch_app_hide_ordered(order, req);
+            #[cfg(target_os = "macos")]
+            self.on_macos_app_hide_applied(req);
         }
     }
 
@@ -598,7 +600,9 @@ impl Host {
             let prev_rest = self.rest;
             self.rest_step(RestEvent::Unseen);
             #[cfg(target_os = "macos")]
-            if should_shrink_on_system_cover(was, prev_rest, self.is_minimized_now()) {
+            let away_now = self.is_minimized_now() || crate::platform::reopen::is_hidden();
+            #[cfg(target_os = "macos")]
+            if should_shrink_on_system_cover(was, prev_rest, away_now) {
                 self.shrink_macos_unseen_drawable();
             } else if !self.launcher()
                 && crate::window::surface::hidden_drawable::is_system_cover_only(self.life, false)
@@ -612,6 +616,8 @@ impl Host {
                         self.rest_after,
                     );
             }
+            #[cfg(target_os = "macos")]
+            if away_now { self.note_hidden_surface_away(crate::time::now()); }
             if close::should_drop_images_on_unseen(self.launcher(), rune_image::gpu_budget_active())
             {
                 self.app.rt_mut().drop_images();
@@ -622,6 +628,8 @@ impl Host {
         #[cfg(target_os = "windows")]
         { l.covered_draw = l.covered_draw.step(CoveredDrawEvent::Drawn); }
         self.app.set_live_visible(live);
+        #[cfg(target_os = "macos")]
+        let restored_surface = self.life.uncovered() && !crate::platform::reopen::is_hidden() && self.note_hidden_surface_shown();
         let Some(l) = self.win.as_mut() else { return };
         #[cfg(target_os = "macos")]
         {
@@ -634,11 +642,7 @@ impl Host {
             crate::platform::display_link::DisplayLink::rebuild_or_create_slot(&mut l.native.pacing, &l.window, &self.frame_wake, |p| self.pacing_config.apply(p));
         }
         #[cfg(target_os = "macos")]
-        let restored = if crate::window::surface::hidden_drawable::should_restore_on_cover(self.life, l.is_minimized_native()) {
-            l.restore_hidden_drawable_internal()
-        } else {
-            false
-        };
+        let restored = restored_surface || (crate::window::surface::hidden_drawable::should_restore_on_cover(self.life, l.is_minimized_native()) && l.restore_hidden_drawable_internal());
         #[cfg(not(target_os = "macos"))]
         let restored = false;
         if was || restored {

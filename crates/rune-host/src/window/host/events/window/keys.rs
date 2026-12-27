@@ -189,8 +189,12 @@ impl Host {
                     crate::time::now() + crate::window::surface::pacing::OCCLUDED_RETRY,
                 ));
             }
-        } else if !focused && !self.life.finished() && self.is_minimized_now() {
+            if !self.is_away_for_hidden_surface() && self.note_hidden_surface_shown() && let Some(w) = self.win.as_ref() {
+                w.request_redraw();
+            }
+        } else if !focused && !self.life.finished() && self.is_away_for_hidden_surface() {
             self.shrink_macos_unseen_drawable();
+            self.note_hidden_surface_away(crate::time::now());
         }
         if self.release_gpu_minimized.is_some() && !self.life.finished() && self.win.is_some() {
             if focused && !self.is_minimized_now() {

@@ -343,6 +343,7 @@ impl Host {
         let now = crate::time::now();
         if self.rest_step_and_flush(event_loop, RestEvent::Woke { now }) { return; }
         self.tick_minimized_gpu(now);
+        self.tick_hidden_surface(now);
         self.retire_due(now);
         self.flush_due_frame_cap(now);
         if let Some(w) = &mut self.win && !self.life.shown() && w.hidden_pace.take_due(crate::time::now()) {
@@ -485,6 +486,7 @@ impl Host {
         #[cfg(target_os = "macos")]
         {
             self.finish_deferred_fullscreen_release();
+            self.poll_deferred_hidden_surface();
             self.fn_key(Some(event_loop)); self.media_keys(Some(event_loop)); self.drain_macos_quick_look(); self.drain_macos_keyboard_lookup();
             if self.life.shown() && !self.gpu_loss_failed() && let Some(w) = self.win.as_mut() { w.flush_deferred_cursor_core(event_loop, self.app.rt()); }
         }

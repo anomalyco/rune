@@ -178,7 +178,7 @@ thread_local! {
 
 #[cfg(target_os = "macos")]
 #[doc(hidden)] pub use mac::{
-    accessory, activate, apply_app_hide, front, hide, install, is_on_active_space, unhide,
+    accessory, activate, apply_app_hide, front, hide, install, is_hidden, is_on_active_space, unhide,
 };
 
 #[cfg(target_os = "macos")]
@@ -230,6 +230,13 @@ mod mac {
         // SAFETY: verified main thread above.
         unsafe { NSApplication::shared_application() }.activation_policy()
             != NSApplicationActivationPolicy::Regular
+    }
+
+    /// Whether the entire app is currently hidden (`[NSApp isHidden]`, e.g. Command-H or `Tx::hide_app`).
+    #[doc(hidden)] pub fn is_hidden() -> bool {
+        if !NSThread::is_main_thread() { return false; }
+        // SAFETY: verified main thread above.
+        unsafe { NSApplication::shared_application() }.is_hidden()
     }
 
     /// Hides the entire app (`[NSApp hide:nil]`), matching Command-H: orders out every window

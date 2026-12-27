@@ -28,6 +28,7 @@ use crate::windows::WindowOptions;
 #[doc(hidden)] pub mod events;
 #[doc(hidden)] pub mod frame_apply;
 #[doc(hidden)] pub mod gpu_loss;
+#[doc(hidden)] pub mod hidden_surface;
 #[doc(hidden)] pub mod init;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
 #[doc(hidden)] pub mod inspect;
@@ -170,6 +171,9 @@ use init::{HostInit, HostWaker};
     #[doc(hidden)] pub release_gpu_minimized: Option<std::time::Duration>,
     #[doc(hidden)] pub minimized_gpu: minimized_gpu::MinimizedGpu,
     #[doc(hidden)] pub minimized_gpu_seq: crate::machine::Seq,
+    #[doc(hidden)] pub release_surface_hidden: Option<std::time::Duration>,
+    #[doc(hidden)] pub hidden_surface: hidden_surface::HiddenSurface,
+    #[doc(hidden)] pub hidden_surface_seq: crate::machine::Seq,
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[doc(hidden)] pub cpu_first: crate::CpuFirst,
     #[doc(hidden)] pub keyboard_dispatch: crate::KeyboardDispatch,

@@ -66,6 +66,7 @@ impl Host {
             self.pending_fullscreen_release = false;
         }
         self.reset_minimized_gpu();
+        self.reset_hidden_surface();
         self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.reset_frame_hold();
         self.assert_no_live_frame_texture();
