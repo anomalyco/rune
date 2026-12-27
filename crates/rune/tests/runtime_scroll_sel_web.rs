@@ -215,6 +215,8 @@ pub mod runtime {
             mod tests;
             #[path = "scroll/sticky_virtual_tests.rs"]
             mod virtual_tests;
+            #[path = "scroll/keep_on_screen_tests.rs"]
+            mod keep_on_screen_tests;
             #[doc(hidden)]
             #[path = "."]
             pub mod index {
