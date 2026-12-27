@@ -6,7 +6,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::indirect::{
-    IndirectDrawKind, validate_draw, validate_index_buffer, validate_indirect_index_slice,
+    IndirectDrawKind, VERTEX_BUFFER_ALIGNMENT, validate_draw, validate_index_buffer,
+    validate_indirect_index_slice, validate_vertex_buffer,
 };
 use crate::types::{BufferAddress, BufferUsages, ErrorFilter, IndexFormat};
 use super::super::Shared;
@@ -97,6 +98,32 @@ pub(in crate::metal) fn check_vertex_usage(usage: BufferUsages) -> Result<(), St
     } else {
         Err("RenderPass::set_vertex_buffer buffer is missing BufferUsages::VERTEX".into())
     }
+}
+
+/// Validates vertex-buffer device ownership, `VERTEX` usage, 4-byte alignment, and slice bounds.
+pub(in crate::metal) fn check_vertex_buffer(
+    pass_device_id: usize,
+    usage: BufferUsages,
+    device_id: usize,
+    offset: BufferAddress,
+    size: BufferAddress,
+    buffer_size: Option<BufferAddress>,
+) -> Result<Option<usize>, String> {
+    if device_id != pass_device_id {
+        return Err(
+            "RenderPass::set_vertex_buffer: vertex buffer belongs to a different device".into(),
+        );
+    }
+    let Some(buf_size) = buffer_size else {
+        check_vertex_usage(usage)?;
+        if !offset.is_multiple_of(VERTEX_BUFFER_ALIGNMENT) {
+            return Err(format!(
+                "RenderPass::set_vertex_buffer offset {offset} must be a multiple of {VERTEX_BUFFER_ALIGNMENT} bytes"
+            ));
+        }
+        return Ok(None);
+    };
+    validate_vertex_buffer("RenderPass::set_vertex_buffer", usage, offset, size, buf_size).map(Some)
 }
 
 /// Validates index-buffer device ownership, `INDEX` usage, alignment, and slice range.
@@ -258,7 +285,7 @@ impl MetalPass {
 mod tests {
     use crate::types::BufferUsages;
 
-    use super::{check_vertex_slots, check_vertex_usage};
+    use super::{check_vertex_buffer, check_vertex_slots, check_vertex_usage};
 
     #[test]
     fn rejects_unrebound_required_vertex_slot() {
@@ -272,5 +299,11 @@ mod tests {
         assert!(check_vertex_usage(BufferUsages::VERTEX).is_ok());
         assert!(check_vertex_usage(BufferUsages::VERTEX | BufferUsages::COPY_DST).is_ok());
         assert!(check_vertex_usage(BufferUsages::STORAGE).is_err());
+        assert_eq!(check_vertex_buffer(1, BufferUsages::VERTEX, 1, 4, 12, Some(16)), Ok(Some(4)));
+        assert_eq!(check_vertex_buffer(1, BufferUsages::VERTEX, 1, 4, 12, None), Ok(None));
+        assert!(check_vertex_buffer(1, BufferUsages::VERTEX, 2, 0, 16, Some(16)).is_err());
+        assert!(check_vertex_buffer(1, BufferUsages::VERTEX, 1, 1, 15, Some(16)).is_err());
+        assert!(check_vertex_buffer(1, BufferUsages::VERTEX, 1, 1, 15, None).is_err());
+        assert!(check_vertex_buffer(1, BufferUsages::VERTEX, 1, 8, 12, Some(16)).is_err());
     }
 }

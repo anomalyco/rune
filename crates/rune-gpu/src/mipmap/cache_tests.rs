@@ -284,7 +284,9 @@ fn native_null_raw_pipeline_is_not_cached_and_recovers() {
     let empty_layouts = std::sync::Arc::<[Option<crate::BindGroupLayout>]>::from([]);
     #[cfg(target_os = "windows")]
     let invalid = crate::RenderPipeline::new(None, empty_layouts, None);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_vendor = "apple")]
+    let invalid = crate::RenderPipeline::new(0, None, empty_layouts);
+    #[cfg(not(any(target_os = "windows", target_vendor = "apple")))]
     let invalid = crate::RenderPipeline::new(None, empty_layouts);
     assert!(!pipeline_is_valid(&invalid));
 

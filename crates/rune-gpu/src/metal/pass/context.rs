@@ -5,20 +5,25 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use rune_objc::metal::{MTLBuffer, MTLComputeCommandEncoder, MTLRenderCommandEncoder};
+use rune_objc::Retained;
+use rune_objc::metal::{
+    MTLBuffer, MTLComputeCommandEncoder, MTLCullMode, MTLDepthClipMode, MTLRenderCommandEncoder,
+    MTLTriangleFillMode, MTLWinding,
+};
 use rune_core::sync::Mutex;
 
 use crate::types::{ErrorFilter, TextureFormat};
 use super::super::MAX_IMMEDIATE_SIZE;
-use super::super::binding::{BoundGroup, SmallU32};
+use super::super::binding::{BoundGroup, PassDeviceInfo, SmallU32, StoreCache};
 use super::super::encode::Rec;
+use super::super::layout::Counts;
 use super::super::resource::BufferRaw;
 use super::super::shader::ResourceBinding;
 use super::super::submit::Keep;
 use super::super::Obj;
 
-pub(in crate::metal) const MAX_COLOR_ATTACHMENTS: usize =
-    super::super::pipeline_check::MAX_COLOR_ATTACHMENTS;
+pub(in crate::metal) const MAX_COLOR_ATTACHMENTS: usize = crate::pass_check::MAX_COLOR_ATTACHMENTS;
+const _: () = assert!(MAX_COLOR_ATTACHMENTS == super::super::pipeline_check::MAX_COLOR_ATTACHMENTS);
 
 /// Stack-allocated attachment compatibility signature shared by render passes and pipelines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +68,65 @@ impl PassContext {
 
     pub(in crate::metal) fn color_formats(&self) -> &[Option<TextureFormat>] {
         &self.colors[..usize::from(self.color_len)]
+    }
+
+    #[inline]
+    pub(in crate::metal) fn as_signature(&self) -> crate::pass_check::PassSignature {
+        crate::pass_check::PassSignature {
+            colors: self.colors,
+            depth_stencil: self.depth_stencil,
+            sample_count: self.sample_count,
+            multiview: self.multiview,
+            depth_read_only: self.depth_read_only,
+            stencil_read_only: self.stencil_read_only,
+        }
+    }
+}
+
+/// Hardware rasterizer state currently programmed on `MTLRenderCommandEncoder`.
+///
+/// Initialized to Metal's documented per-encoder defaults (`MTLCullMode::None`,
+/// `MTLWinding::Clockwise`, `MTLTriangleFillMode::Fill`, `MTLDepthClipMode::Clip`) and
+/// preserved across `self.pipeline = None` (bundle boundaries or broken pipelines) because Metal
+/// keeps encoder rasterizer state until explicitly overwritten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RasterState {
+    pub(super) cull: MTLCullMode,
+    pub(super) winding: MTLWinding,
+    pub(super) fill: MTLTriangleFillMode,
+    pub(super) depth_clip: MTLDepthClipMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RasterDiff {
+    pub(super) cull: Option<MTLCullMode>,
+    pub(super) winding: Option<MTLWinding>,
+    pub(super) fill: Option<MTLTriangleFillMode>,
+    pub(super) depth_clip: Option<MTLDepthClipMode>,
+}
+
+impl Default for RasterState {
+    fn default() -> Self {
+        Self {
+            cull: MTLCullMode::None,
+            winding: MTLWinding::Clockwise,
+            fill: MTLTriangleFillMode::Fill,
+            depth_clip: MTLDepthClipMode::Clip,
+        }
+    }
+}
+
+impl RasterState {
+    #[inline]
+    pub(super) fn transition(&mut self, next: Self) -> RasterDiff {
+        let diff = RasterDiff {
+            cull: (next.cull != self.cull).then_some(next.cull),
+            winding: (next.winding != self.winding).then_some(next.winding),
+            fill: (next.fill != self.fill).then_some(next.fill),
+            depth_clip: (next.depth_clip != self.depth_clip).then_some(next.depth_clip),
+        };
+        *self = next;
+        diff
     }
 }
 
@@ -262,4 +326,126 @@ pub(in crate::metal) fn upload_compute_sizes(
             unsafe { enc.set_buffer(Some(buf), 0, at) };
         }
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_bind_group(
+    rec: &Mutex<Rec>,
+    device: PassDeviceInfo,
+    raw: &Obj<MTLRenderCommandEncoder>,
+    bound: &mut BoundGroup,
+    store_cache: &mut StoreCache,
+    bases: &[Counts; 3],
+    keep: &mut Keep,
+    state: &mut super::PassBindState,
+) -> bool {
+    if !bound.ensure_buffers(0..2, store_cache) { return false }
+    let Some(group) = bound.group.as_deref() else { return false };
+    let offsets = bound.offsets.as_slice();
+    if offsets.len() != group.dynamic_count || !group.dynamic_bindings.is_empty() {
+        if let Err(msg) = crate::bind_check::validate_dynamic_offsets(
+            "render pass",
+            group.dynamic_count,
+            group.dynamic_bindings.as_slice(),
+            offsets,
+            device.min_uniform_align,
+            device.min_storage_align,
+        ) {
+            rec.lock().shared_arc().report(crate::types::ErrorFilter::Validation, msg);
+            return false;
+        }
+    }
+    let mut buffers = bound.resolved_buffers().iter();
+    for (s, binds) in group.stages[..2].iter().enumerate() {
+        let base = bases[s];
+        let stage_slots = &mut state.slots[s];
+        for b in &binds.buffers {
+            let Some(buffer) = buffers.next() else { return false };
+            let dyn_off = match b.dynamic {
+                Some(i) => match offsets.get(i) { Some(&v) => u64::from(v), None => return false },
+                None => 0,
+            };
+            let Some(offset) = crate::bind_check::checked_buffer_bind_offset(
+                b.offset,
+                dyn_off,
+                b.bound_size,
+                buffer.size,
+            ) else {
+                rec.lock().shared_arc().report(
+                    crate::types::ErrorFilter::Validation,
+                    format!(
+                        "render pass: buffer binding offset {} + dynamic offset {dyn_off} + size {} exceeds buffer length {}",
+                        b.offset, b.bound_size, buffer.size,
+                    ),
+                );
+                return false;
+            };
+            let Some(at) = crate::bind_check::checked_buffer_slot(base.buffers, b.slot) else {
+                rec.lock().shared_arc().report(
+                    crate::types::ErrorFilter::Validation,
+                    format!(
+                        "render pass: buffer slot {} + {} exceeds Metal limit ({})",
+                        base.buffers, b.slot, crate::bind_check::MAX_STAGE_BUFFERS,
+                    ),
+                );
+                return false;
+            };
+            let addr = Retained::as_ptr(&buffer.raw).cast::<()>().addr();
+            if stage_slots.bind_buffer(at, addr, offset) {
+                set_render_buffer(raw, s, &buffer.raw, offset, at, &mut state.vertex_clobbered);
+                #[cfg(test)]
+                super::note_slot_bind();
+                keep.retain(buffer);
+            }
+        }
+        // SAFETY: every `at` was checked against Metal's per-stage hardware table limits, and the
+        // resources stay alive in the pass's keep list.
+        unsafe {
+            for (slot, texture) in &binds.textures {
+                let Some(at) = crate::bind_check::checked_texture_slot(base.textures, *slot) else {
+                    rec.lock().shared_arc().report(
+                        crate::types::ErrorFilter::Validation,
+                        format!(
+                            "render pass: texture slot {} + {slot} exceeds Metal limit ({})",
+                            base.textures, crate::bind_check::MAX_STAGE_TEXTURES,
+                        ),
+                    );
+                    return false;
+                };
+                let addr = Retained::as_ptr(texture).cast::<()>().addr();
+                if stage_slots.bind_texture(at, addr) {
+                    if s == 0 {
+                        raw.set_vertex_texture(Some(texture), at);
+                    } else {
+                        raw.set_fragment_texture(Some(texture), at);
+                    }
+                    #[cfg(test)]
+                    super::note_slot_bind();
+                }
+            }
+            for (slot, sampler) in &binds.samplers {
+                let Some(at) = crate::bind_check::checked_sampler_slot(base.samplers, *slot) else {
+                    rec.lock().shared_arc().report(
+                        crate::types::ErrorFilter::Validation,
+                        format!(
+                            "render pass: sampler slot {} + {slot} exceeds Metal limit ({})",
+                            base.samplers, crate::bind_check::MAX_STAGE_SAMPLERS,
+                        ),
+                    );
+                    return false;
+                };
+                let addr = Retained::as_ptr(sampler).cast::<()>().addr();
+                if stage_slots.bind_sampler(at, addr) {
+                    if s == 0 {
+                        raw.set_vertex_sampler_state(Some(sampler), at);
+                    } else {
+                        raw.set_fragment_sampler_state(Some(sampler), at);
+                    }
+                    #[cfg(test)]
+                    super::note_slot_bind();
+                }
+            }
+        }
+    }
+    true
 }
