@@ -30,8 +30,7 @@ impl<S: 'static> App<S> {
     ///
     /// [`FramePresented::seq`](crate::FramePresented::seq) matches
     /// [`FrameEncoded::seq`](crate::FrameEncoded::seq) for the same `Drawn` frame, and
-    /// `on_frame_encoded` always runs before `on_frame_presented` for a given sequence number
-    /// (including frames drained from an opt-in macOS Metal pose lease).
+    /// `on_frame_encoded` always runs before `on_frame_presented` for a given sequence number.
     /// Pair them to measure real input-to-photon latency or detect missed vsyncs against
     /// [`FrameEncoded::presents_at`](crate::FrameEncoded::presents_at).
     ///
