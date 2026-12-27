@@ -1,8 +1,8 @@
 use super::toplevel_capabilities;
 use crate::{OverlayInput, OverlaySupport};
 
-/// The toplevel fallback says what it can't do: placement and stacking always, and passing
-/// clicks through outside hit regions, which a toplevel's all-or-nothing input region can't.
+/// The toplevel fallback reports placement and stacking as unsupported, while supporting
+/// full and per-region click-through via `wl_surface.set_input_region`.
 #[test]
 fn toplevel_reports_what_is_degraded() {
     for input in [OverlayInput::None, OverlayInput::All, OverlayInput::Regions] {
@@ -15,8 +15,7 @@ fn toplevel_reports_what_is_degraded() {
         assert_eq!(caps.idle_inhibit, OverlaySupport::Unsupported, "{input:?}");
         assert_eq!(caps.shortcuts_inhibit, OverlaySupport::Unsupported, "{input:?}");
         assert_eq!(caps.outside, OverlaySupport::Unsupported, "{input:?}");
-        let through = if input == OverlayInput::Regions { OverlaySupport::Unsupported } else { OverlaySupport::Supported };
-        assert_eq!(caps.click_through, through, "{input:?}");
+        assert_eq!(caps.click_through, OverlaySupport::Supported, "{input:?}");
     }
 }
 

@@ -654,13 +654,36 @@ impl WindowBackend for WaylandWindow {
     }
 
     fn set_cursor_hittest(&self, hittest: bool) -> Result<(), ExternalError> {
-        let st = self.state.lock().unwrap();
-        if hittest {
-            st.wl_surface.set_input_region(None);
-        } else {
-            let region = st.compositor.create_region(&st.qh, ());
-            st.wl_surface.set_input_region(Some(&region));
-            region.destroy();
+        self.set_input_region(if hittest { None } else { Some(&[]) })
+    }
+
+    fn set_input_region(&self, rects: Option<&[[i32; 4]]>) -> Result<(), ExternalError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match rects {
+            None => {
+                if st.input_region.is_none() {
+                    return Ok(());
+                }
+                st.input_region = None;
+                st.wl_surface.set_input_region(None);
+            }
+            Some(rects) => {
+                let valid = || rects.iter().copied().filter(|&[_, _, w, h]| w > 0 && h > 0);
+                if st.input_region.as_ref().is_some_and(|prev| valid().eq(prev.iter().copied())) {
+                    return Ok(());
+                }
+                let buf: Vec<[i32; 4]> = valid().collect();
+                let region = st.compositor.create_region(&st.qh, ());
+                for &[x, y, w, h] in &buf {
+                    region.add(x, y, w, h);
+                }
+                st.wl_surface.set_input_region(Some(&region));
+                region.destroy();
+                st.input_region = Some(buf);
+            }
+        }
+        if st.initial_configure_done {
+            st.wl_surface.commit();
         }
         st.conn.flush().ok();
         Ok(())
