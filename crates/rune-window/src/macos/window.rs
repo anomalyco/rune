@@ -382,7 +382,7 @@ impl MacOsWindow {
     }
 
     #[inline]
-    fn on_main<R: Send>(&self, f: impl FnOnce(&RuneWindowDelegate) -> R + Send) -> R {
+    pub(super) fn on_main<R: Send>(&self, f: impl FnOnce(&RuneWindowDelegate) -> R + Send) -> R {
         self.delegate.get_on_main(|d| f(d))
     }
 

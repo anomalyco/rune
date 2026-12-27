@@ -38,6 +38,12 @@ use crate::edit::{Clause, ImeText};
     window.take_direct_commit()
 }
 
+#[doc(hidden)] pub fn take_dead_key_preedit(window: &winit::window::Window) -> Option<crate::edit::Ime> {
+    let (text, cursor) = window.take_dead_key_preedit()?;
+    let clauses = take_clauses(window, &text);
+    Some(crate::edit::Ime::Preedit(text, cursor, clauses))
+}
+
 #[doc(hidden)] pub fn cancel(window: &winit::window::Window) {
     window.set_ime_document(None);
     let _ = window.discard_marked_text();

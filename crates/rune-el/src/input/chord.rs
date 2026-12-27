@@ -244,7 +244,7 @@ impl Chord {
                 // Shift that types it: Ctrl+Shift+= on a US layout, Ctrl++ on a German one.
                 held == want | SHIFT && !c.is_alphanumeric() && typed == c && base != Some(c)
             }
-            TypedKey::MultiNonAscii => {
+            TypedKey::MultiNonAscii | TypedKey::Dead => {
                 want == held && match base {
                     Some(b) => b == c || (!b.is_ascii() && us()),
                     None => us(),
@@ -491,6 +491,8 @@ enum TypedKey {
     Single(char),
     /// Non-empty multi-scalar `Key::Text` where every scalar is non-ASCII.
     MultiNonAscii,
+    /// A dead key (`Key::Dead`), matched by its unmodified base character rather than its accent.
+    Dead,
 }
 
 /// Classifies `key` for character-chord matching: a single lowercased scalar (`Single`) or a
@@ -500,6 +502,7 @@ enum TypedKey {
 fn classify_typed(key: &Key) -> Option<TypedKey> {
     match key {
         Key::Command(c) => Some(TypedKey::Single(lower(*c))),
+        Key::Dead(_) => Some(TypedKey::Dead),
         Key::Text(t) => {
             if t.len() == 1 {
                 return Some(TypedKey::Single(char::from(t.as_bytes()[0].to_ascii_lowercase())));

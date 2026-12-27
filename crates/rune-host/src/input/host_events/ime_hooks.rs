@@ -36,6 +36,7 @@ use crate::runtime::hooks::HookSlot;
     #[doc(hidden)] pub ime_blur_cleanup: fn(&Window),
     #[doc(hidden)] pub ime_take_key_commands: fn(&Window) -> Vec<String>,
     #[doc(hidden)] pub ime_take_direct_commit: fn(&Window) -> Option<String>,
+    #[doc(hidden)] pub ime_take_dead_key_preedit: fn(&Window) -> Option<crate::edit::Ime>,
 }
 
 #[cfg(feature = "text-edit")]
@@ -63,6 +64,7 @@ fn register_edit_host_cold() {
         ime_blur_cleanup: ime_blur_cleanup_impl,
         ime_take_key_commands: crate::platform::ime::take_key_commands,
         ime_take_direct_commit: crate::platform::ime::take_direct_commit,
+        ime_take_dead_key_preedit: crate::platform::ime::take_dead_key_preedit,
     });
 }
 
@@ -161,4 +163,11 @@ fn edit_host() -> Option<&'static EditHostHooks> {
 #[doc(hidden)] pub fn ime_take_direct_commit(window: &Window) -> Option<String> {
     let h = edit_host()?;
     (h.ime_take_direct_commit)(window)
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+#[doc(hidden)] pub fn ime_take_dead_key_preedit(window: &Window) -> Option<crate::edit::Ime> {
+    let h = edit_host()?;
+    (h.ime_take_dead_key_preedit)(window)
 }

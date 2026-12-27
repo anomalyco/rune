@@ -9,6 +9,7 @@ mod blur_policy;
 mod child_exit_motion;
 mod click_key;
 mod context_menu_key;
+mod dead_key;
 mod disabled_builder_order;
 mod disabled_cursor;
 mod double_decorations;
