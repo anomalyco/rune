@@ -346,7 +346,7 @@ fn piece(
         let q = map(p);
         [q[0] - b[0], q[1] - b[1]]
     };
-    let (far, route) = c.routes.binary_search_by_key(&op_range.start, |(i, _, _)| *i)
+    let (mut far, mut route) = c.routes.binary_search_by_key(&op_range.start, |(i, _, _)| *i)
         .ok().map(|i| {
             let (_, far, route) = &c.routes[i];
             let mut r = route.clone();
@@ -354,9 +354,16 @@ fn piece(
             r.joins = r.joins.map(local);
             (far.clone(), Some(Box::new(r)))
         }).unwrap_or_default();
+    // Dashed strokes are stored as one `Canvas` op and expanded into multiple `Shape` ops below,
+    // so remap route op-index ranges from `c.ops` offsets into `shape.ops` offsets.
+    let track_ops = far.is_some() || route.is_some();
+    let mut op_starts = if track_ops { Vec::with_capacity(op_range.len() + 1) } else { Vec::new() };
     let mut has_analytic = false;
     let mut shape = Shape::new();
     for idx in op_range {
+        if track_ops {
+            op_starts.push(shape.ops.len());
+        }
         shape = match &c.ops[idx] {
             Op::Fill(points, color) => {
                 if let Some(budget) = analytic
@@ -378,6 +385,15 @@ fn piece(
                 }
             }
         };
+    }
+    if track_ops {
+        op_starts.push(shape.ops.len());
+        let last = op_starts.len() - 1;
+        let remap = |r: std::ops::Range<usize>| op_starts[r.start.min(last)]..op_starts[r.end.min(last)];
+        far = far.map(remap);
+        if let Some(r) = route.as_mut() {
+            r.end_head = remap(r.end_head.clone());
+        }
     }
     let size = [(b[2] - b[0]).max(1.0), (b[3] - b[1]).max(1.0)];
     // Non-analytic pieces stretch with view_box so frames/lifelines glide when growing. Analytic

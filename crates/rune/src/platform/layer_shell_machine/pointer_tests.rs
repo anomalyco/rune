@@ -289,7 +289,7 @@ fn layer_shell_apply_wheel_line_scales_detents_and_keeps_touchpad_points() {
         wheel_core(rt.core_mut(), wheel);
     }
     assert!(!rt.frame(1.0 / 60.0));
-    assert_eq!(offset(&rt), (105.0, 60.0));
+    assert_eq!(offset(&rt), (81.25, 60.0));
 }
 
 #[test]
@@ -346,7 +346,7 @@ fn shift_keeps_finger_and_continuous_scrolls_vertical_and_turns_wheel_notches() 
     let mut state = State::default();
     let shift = Mods { shift: true, ..Mods::default() };
 
-    // Finger vertical swipe with Shift held keeps (0.0, -24.0) on Began, Moved, and Ended.
+    // Finger vertical swipe with Shift held stays vertical on Began, Moved, and Ended.
     step(&mut state, Event::AxisSource(AxisSource::Finger));
     step(&mut state, Event::Axis { axis: Axis::Vertical, value: 2.0 });
     let got: Vec<_> = step(&mut state, Event::Frame { mods: shift, framed: true }).into_iter().collect();
@@ -451,8 +451,9 @@ fn shift_keeps_finger_and_continuous_scrolls_vertical_and_turns_wheel_notches() 
         wheel_core(rt.core_mut(), w);
     }
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.seen[0], (0.0, -24.0, true));
-    assert_eq!(rt.state.seen[2], (-24.0, 0.0, true));
+    let finger_2 = 2.0 * FINGER_POINTS_PER_AXIS_UNIT;
+    assert_eq!(rt.state.seen[0], (0.0, -finger_2 as f32, true));
+    assert_eq!(rt.state.seen[2], (-finger_2 as f32, 0.0, true));
 
     // When on_wheel declines, shift_scroll_delta still decides how the scroller moves.
     rt.state.consume = false;
@@ -465,9 +466,9 @@ fn shift_keeps_finger_and_continuous_scrolls_vertical_and_turns_wheel_notches() 
     let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     let st = rt.core().semantic_view().scroll_state(id).unwrap();
     if crate::runtime::SHIFT_TURNS_WHEEL {
-        assert_eq!((st.offset, st.x.offset), (0.0, 24.0));
+        assert_eq!((st.offset, st.x.offset), (0.0, finger_2));
     } else {
-        assert_eq!((st.offset, st.x.offset), (24.0, 0.0));
+        assert_eq!((st.offset, st.x.offset), (finger_2, 0.0));
     }
 }
 

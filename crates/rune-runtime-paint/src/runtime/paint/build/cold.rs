@@ -373,24 +373,30 @@ impl PaintBuildColdCoreExt for RuntimeCore {
             let snap_px = |pt: f32| grid(pt, s) * s;
             [snap_px(dx), snap_px(dy), snap_px(dx + dw), snap_px(dy + dh)]
         };
+        let (vr_win, mut off_pt) = (vr, [0.0f64; 2]);
         if self.paint.spatial.has_open() {
             let (cur_sid, vp_sid) = (self.paint.spatial.cur_sid_of(node_idx), self.paint.spatial.cur_sid_of(v));
             if cur_sid != vp_sid
-                && self.paint.spatial.entries.get(usize::from(cur_sid)).is_some_and(|e| e.is_scroll() && e.node_idx == v && e.parent == vp_sid)
+                && let Some(e) = self.paint.spatial.entries.get(usize::from(cur_sid))
+                && e.is_scroll() && e.node_idx == v && e.parent == vp_sid
                 && let (Some(cn), Some(pn)) = (self.paint.spatial.nodes.get(usize::from(cur_sid)), self.paint.spatial.nodes.get(usize::from(vp_sid)))
             {
                 let (rx, ry) = (cn.offset[0] - pn.offset[0], cn.offset[1] - pn.offset[1]);
-                if rx.is_finite() && ry.is_finite() { vr = [vr[0] - rx, vr[1] - ry, vr[2] - rx, vr[3] - ry]; }
+                if rx.is_finite() && ry.is_finite() { vr = [vr[0] - rx, vr[1] - ry, vr[2] - rx, vr[3] - ry]; off_pt = e.offset_pt; }
             }
         }
+        // `pixel_snap::round` breaks .5 ties toward +inf, so snapping a half-pixel rest edge and
+        // half-pixel scroll shift separately can push a flush leading edge 1 px inside `vr`.
+        let exact = (!snap_disabled && !self.paint.is_snapshot())
+            .then(|| self.paint.drawn.get(node_idx).copied()).flatten().filter(|d| d[2] > 0.0 || d[3] > 0.0);
         let axes = self.tree.node(v).scroll_axes;
-        if axes.x() {
-            mask[0] = mask[0].max(vr[0]);
-            mask[2] = mask[2].min(vr[2]);
-        }
-        if axes.y() {
-            mask[1] = mask[1].max(vr[1]);
-            mask[3] = mask[3].min(vr[3]);
+        for (k, on) in [(0, axes.x()), (1, axes.y())] {
+            if !on { continue; }
+            if let Some(d) = exact && mask[k] > vr[k] && mask[k] - vr[k] <= 1.0 && grid((f64::from(d[k]) + off_pt[k]) as f32, s) * s <= vr_win[k] + 1e-3 {
+                mask[k] = vr[k];
+            }
+            mask[k] = mask[k].max(vr[k]);
+            mask[k + 2] = mask[k + 2].min(vr[k + 2]);
         }
         mask
     }

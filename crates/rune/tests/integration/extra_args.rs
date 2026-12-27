@@ -8,8 +8,8 @@ const CHILD: &str = "RUNE_EXTRA_ARGS_CHILD";
 fn child_reads_extras_before_run() {
     if std::env::var_os(CHILD).is_none() { return; }
     let extra = rune::extra_args();
-    assert!(extra.ends_with(&["--doc".to_string(), "a.txt".to_string()]), "{extra:?}");
-    assert!(!extra.iter().any(|a| a == "--scale" || a == "2"), "Rune's own flags are not extras: {extra:?}");
+    assert!(extra.ends_with(&["--scale", "2", "--doc", "a.txt"].map(String::from)), "args after -- are forwarded untouched: {extra:?}");
+    assert!(!extra.iter().any(|a| a == "--"), "bare -- separator is consumed: {extra:?}");
 }
 
 #[test]
