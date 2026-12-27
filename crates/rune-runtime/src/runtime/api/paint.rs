@@ -47,10 +47,27 @@ impl RuntimeCore {
         &self.instances
     }
 
-    /// Flattened per-frame spatial node table (`&[]` when inactive or disabled in tests).
+    /// Flattened per-frame spatial node table (`&[]` when inactive or disabled).
     #[inline(always)]
     #[doc(hidden)] pub fn spatial_nodes(&self) -> &[crate::render::SpatialNode] {
         self.paint.spatial.nodes()
+    }
+
+    /// Enables or disables content-local [`crate::render::SpatialNode`] emission on this runtime.
+    #[inline]
+    #[doc(hidden)] pub fn set_spatial_nodes_enabled(&mut self, enabled: bool) {
+        let disabled = !enabled;
+        if self.paint.spatial.disabled != disabled {
+            self.paint.spatial.disabled = disabled;
+            self.paint.spatial.pure_scroll_stamp = None;
+            self.commit.dirty = true;
+        }
+    }
+
+    /// Returns whether content-local [`crate::render::SpatialNode`] emission is enabled on this runtime.
+    #[inline]
+    #[doc(hidden)] pub fn spatial_nodes_enabled(&self) -> bool {
+        !self.paint.spatial.disabled && crate::runtime::paint::spatial::spatial_nodes_enabled()
     }
 
     /// Whether any active spatial node (`1..`) differs from [`crate::render::SpatialNode::IDENTITY`].
@@ -144,10 +161,35 @@ impl<S: 'static> Runtime<S> {
         self.core().instances()
     }
 
-    /// Flattened per-frame spatial node table (`&[]` when inactive or disabled in tests).
+    /// Flattened per-frame [`SpatialNode`](crate::render::SpatialNode) table for the current frame
+    /// (`&[]` when no spatial scopes are active or when disabled via
+    /// [`Self::set_spatial_nodes_enabled`]).
+    ///
+    /// Embedders forwarding [`Self::instances`] to a separate `Renderer` should pass this slice to
+    /// `Renderer::set_spatial_nodes` before `prepare_lists` so tagged scroll, sticky, and
+    /// translated subtrees keep their offsets, clips, and opacities.
     #[inline(always)]
-    #[doc(hidden)] pub fn spatial_nodes(&self) -> &[crate::render::SpatialNode] {
+    pub fn spatial_nodes(&self) -> &[crate::render::SpatialNode] {
         self.core().spatial_nodes()
+    }
+
+    /// Enables (`true`, the default) or disables (`false`) content-local
+    /// [`SpatialNode`](crate::render::SpatialNode) emission for this runtime.
+    ///
+    /// Disabling spatial nodes causes subsequent paints to emit self-contained, pre-flattened
+    /// window-space [`Instance`] records without spatial-node tags, which is useful for
+    /// out-of-process or headless consumers that do not forward [`Self::spatial_nodes`].
+    #[inline]
+    pub fn set_spatial_nodes_enabled(&mut self, enabled: bool) {
+        self.core_mut().set_spatial_nodes_enabled(enabled);
+    }
+
+    /// Returns whether content-local [`SpatialNode`](crate::render::SpatialNode) emission is
+    /// currently enabled for this runtime.
+    #[inline]
+    #[must_use]
+    pub fn spatial_nodes_enabled(&self) -> bool {
+        self.core().spatial_nodes_enabled()
     }
 
     /// Whether any active spatial node (`1..`) differs from [`crate::render::SpatialNode::IDENTITY`].

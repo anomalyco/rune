@@ -439,7 +439,6 @@ impl Renderer {
     /// [`SpatialNode::IDENTITY`]. Only contiguous changed `48 B` spans are staged (`0 B` when
     /// unchanged); if called before the first `prepare*`, dirty spans are staged automatically
     /// during that `prepare*`.
-    #[doc(hidden)]
     pub fn set_spatial_nodes(&mut self, nodes: &[SpatialNode]) {
         if nodes.len() <= 1 && self.uploads.spatial.is_none() {
             return;
