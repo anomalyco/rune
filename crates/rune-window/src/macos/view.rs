@@ -30,7 +30,7 @@ use super::cursor::default_cursor;
 use super::gestures::{
     PHASE_BEGAN, PHASE_CANCELLED, PHASE_CHANGED, PHASE_ENDED, PHASE_MAY_BEGIN, PHASE_NONE,
     PHASE_STATIONARY, gesture_phase, mouse_moved_tracking_options, physical_position_key,
-    scroll_wheel_phase, swipe_button,
+    scroll_wheel_step, swipe_button,
 };
 use super::hooks::{
     ActiveDirectKeyDown, KeyMetadataQueue, has_standard_menu_handler,
@@ -776,12 +776,12 @@ impl RuneView {
         } else {
             MouseScrollDelta::LineDelta(x as f32, y as f32)
         };
-        let phase = scroll_wheel_phase(event.momentum_phase().unwrap_or(NSEventPhase::None), event.phase().unwrap_or(NSEventPhase::None));
+        let (phase, momentum) = scroll_wheel_step(event.momentum_phase(), event.phase());
         self.update_modifiers(event, false);
         if self.ivars().app_delegate.allows_device_events() {
             self.ivars().app_delegate.maybe_queue_device_event(DeviceEvent::MouseWheel { delta });
         }
-        self.queue_event(WindowEvent::MouseWheel { device_id: DEVICE_ID, delta, phase, source: MouseScrollSource::Unknown, inverted: event.is_direction_inverted_from_device() });
+        self.queue_event(WindowEvent::MouseWheel { device_id: DEVICE_ID, delta, phase, source: MouseScrollSource::Unknown, inverted: event.is_direction_inverted_from_device(), momentum });
     }
 
     fn handle_swipe(&self, event: &NSEvent) {

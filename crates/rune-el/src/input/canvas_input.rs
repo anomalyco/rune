@@ -95,6 +95,7 @@ pub struct WheelEvent {
     pub cancelled: bool,
     /// The content is coasting after the fingers lifted (macOS momentum).
     pub momentum: bool,
+    momentum_known: bool,
     /// Point-precise deltas (a trackpad or a free-spinning wheel), rather than the line steps of
     /// a notched mouse wheel, which an app may want to smooth.
     pub precise: bool,
@@ -145,20 +146,19 @@ impl WheelEvent {
     /// A delta of (dx, dy) points. Hand it to [`crate::Runtime::wheel_event`] with
     /// [`WheelEvent::at`] in window points.
     pub fn new(dx: f32, dy: f32) -> Self { Self { dx, dy, ..Self::default() } }
+    /// Marks this event as post-lift coasting momentum (`WheelEvent::momentum`), overriding timing inference.
+    ///
+    /// ```
+    /// use rune::{GesturePhase, WheelEvent};
+    /// let ev = WheelEvent::new(0.0, -4.0).phase(GesturePhase::Moved).momentum(true);
+    /// assert!(ev.momentum);
+    /// assert!(!WheelEvent::new(0.0, -4.0).momentum);
+    /// ```
+    pub fn momentum(mut self, momentum: bool) -> Self { self.momentum = momentum; self.momentum_known = true; self }
+    #[doc(hidden)] #[inline] pub fn explicit_momentum(self) -> Option<bool> { (self.momentum_known || self.momentum).then_some(self.momentum) }
     gesture_event_builders! {
         WheelEvent, "gesture", "0.0, 0.0";
         mods: Mods;
-        /// Marks this event as post-lift coasting momentum (`WheelEvent::momentum`), such as macOS
-        /// trackpad inertia.
-        ///
-        /// ```
-        /// use rune::{GesturePhase, WheelEvent};
-        ///
-        /// let ev = WheelEvent::new(0.0, -4.0).phase(GesturePhase::Moved).momentum(true);
-        /// assert!(ev.momentum);
-        /// assert!(!WheelEvent::new(0.0, -4.0).momentum);
-        /// ```
-        momentum: bool;
         precise: bool;
         notch: bool;
         /// Marks this event as a two-finger touchscreen pan delta (`WheelEvent::touch`).

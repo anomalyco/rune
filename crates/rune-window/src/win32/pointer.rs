@@ -206,6 +206,7 @@ pub(crate) unsafe fn handle_pointer_message(
                     phase: TouchPhase::Moved,
                     source: MouseScrollSource::Unknown,
                     inverted: None,
+                    momentum: None,
                 },
             );
             Some(ProcResult::Value(0))
@@ -221,6 +222,7 @@ pub(crate) unsafe fn handle_pointer_message(
                     phase: TouchPhase::Moved,
                     source: MouseScrollSource::Unknown,
                     inverted: None,
+                    momentum: None,
                 },
             );
             Some(ProcResult::Value(0))

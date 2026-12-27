@@ -565,7 +565,7 @@ impl CanvasInputListeners {
                     if prevent.get() { e.prevent_default(); }
                     sync_mods(mouse_modifiers(&e), &mods, emit.as_ref());
                     if let Some(delta) = wheel_delta(&window, &e) {
-                        emit(WindowEvent::MouseWheel { device_id: DeviceId::dummy(), delta, phase: TouchPhase::Moved, source: MouseScrollSource::Unknown, inverted: wheel_inverted(&e) });
+                        emit(WindowEvent::MouseWheel { device_id: DeviceId::dummy(), delta, phase: TouchPhase::Moved, source: MouseScrollSource::Unknown, inverted: wheel_inverted(&e), momentum: None });
                     }
                 }
             }),

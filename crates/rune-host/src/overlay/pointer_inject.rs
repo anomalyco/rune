@@ -547,11 +547,12 @@ impl OverlayCore {
         phase: winit::event::TouchPhase,
         source: winit::event::MouseScrollSource,
         inverted: Option<bool>,
+        momentum: Option<bool>,
     ) {
         if self.pointer_owner.step(OwnershipEvent::Wheel(InputSource::Native)).is_empty() { return; }
         let scale = self.live_scale().unwrap_or(1.0);
         let (phase, cancelled) = host_events::gesture_step(phase);
-        host_events::wheel_step_with_inverted(app.rt_mut(), delta, source, phase, cancelled, scale, self.mods, inverted);
+        host_events::wheel_step_with_meta(app.rt_mut(), delta, source, phase, cancelled, scale, self.mods, inverted, momentum);
         self.dirty = true;
         self.release_frame_hold();
     }

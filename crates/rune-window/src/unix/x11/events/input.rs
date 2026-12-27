@@ -87,6 +87,7 @@ impl X11EventProcessor {
                     phase: TouchPhase::Moved,
                     source: MouseScrollSource::Wheel,
                     inverted: None,
+                    momentum: None,
                 },
                 make_window_id(ev.event),
             );
@@ -129,6 +130,7 @@ impl X11EventProcessor {
                     phase: TouchPhase::Moved,
                     source: self.valuators.source_of(ev.sourceid),
                     inverted: None,
+                    momentum: None,
                 },
                 wid,
             );

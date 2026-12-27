@@ -363,3 +363,46 @@ fn wheel_event_inverted_and_cx_natural_scrolling_round_trip() {
     assert_eq!(rt.state.seen, vec![(-12.0, Some(true)), (-12.0, Some(false)), (-12.0, None)]);
     assert_eq!(*any_seen.borrow(), vec![Some(true), Some(false), None]);
 }
+
+#[test]
+fn wheel_event_explicit_momentum_overrides_gap_both_ways() {
+    fn view(_: &Vec<bool>, _: &mut Cx<Vec<bool>>) -> El {
+        el().size(200.0, 200.0).on_wheel(|seen: &mut Vec<bool>, ev: WheelEvent, _| {
+            seen.push(ev.momentum);
+            true
+        })
+    }
+
+    let run = |gap: f64, second_momentum: Option<bool>| -> Vec<bool> {
+        let mut rt = Runtime::new(Vec::new(), view, (200.0, 200.0), Env::new(false, 1.0));
+        rt.set_trackpad_momentum(false);
+        rt.frame(0.1);
+        rt.pointer_move(100.0, 100.0);
+        let make = |phase: GesturePhase, m: Option<bool>| {
+            let ev = WheelEvent::new(-20.0, 0.0).at(100.0, 100.0).precise(true).phase(phase);
+            match m {
+                Some(flag) => ev.momentum(flag),
+                None => ev,
+            }
+        };
+        for phase in [GesturePhase::Began, GesturePhase::Moved, GesturePhase::Ended] {
+            rt.wheel_event(make(phase, Some(false)));
+            rt.frame(0.008);
+        }
+        rt.frame(gap);
+        rt.state.clear();
+        for phase in [GesturePhase::Began, GesturePhase::Moved] {
+            rt.wheel_event(make(phase, second_momentum));
+            rt.frame(0.008);
+        }
+        rt.state.clone()
+    };
+
+    // Late OS momentum (> 50 ms after lift) stays momentum.
+    assert_eq!(run(0.12, Some(true)), vec![true, true]);
+    // Quick new finger touch (< 50 ms after lift) is not misclassified as momentum.
+    assert_eq!(run(0.02, Some(false)), vec![false, false]);
+    // Unspecified momentum keeps the 50 ms inference fallback.
+    assert_eq!(run(0.02, None), vec![true, true]);
+    assert_eq!(run(0.12, None), vec![false, false]);
+}
