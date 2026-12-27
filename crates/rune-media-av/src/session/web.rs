@@ -108,23 +108,23 @@ impl SessionBackend for WebBackend {
                 return;
             };
             if let Some(old_url) = state.artwork_blob_url.take() {
-                let _ = web_sys::Url::revoke_object_url(&old_url);
+                let _ok = web_sys::Url::revoke_object_url(&old_url);
             }
             state.duration = metadata.and_then(|m| m.duration);
             let Some(meta) = metadata else {
-                let _ = js_sys::Reflect::set(&ms, &JsValue::from_str("metadata"), &JsValue::NULL);
+                let _ok = js_sys::Reflect::set(&ms, &JsValue::from_str("metadata"), &JsValue::NULL);
                 clear_position_state(&ms);
                 return;
             };
             let init = js_sys::Object::new();
             if let Some(title) = &meta.title {
-                let _ = js_sys::Reflect::set(&init, &JsValue::from_str("title"), &JsValue::from_str(title));
+                let _ok = js_sys::Reflect::set(&init, &JsValue::from_str("title"), &JsValue::from_str(title));
             }
             if let Some(artist) = &meta.artist {
-                let _ = js_sys::Reflect::set(&init, &JsValue::from_str("artist"), &JsValue::from_str(artist));
+                let _ok = js_sys::Reflect::set(&init, &JsValue::from_str("artist"), &JsValue::from_str(artist));
             }
             if let Some(album) = &meta.album {
-                let _ = js_sys::Reflect::set(&init, &JsValue::from_str("album"), &JsValue::from_str(album));
+                let _ok = js_sys::Reflect::set(&init, &JsValue::from_str("album"), &JsValue::from_str(album));
             }
             if let Some(art) = &meta.artwork
                 && let Some((src, mime, owned_blob)) = resolve_artwork(art)
@@ -133,18 +133,18 @@ impl SessionBackend for WebBackend {
                     state.artwork_blob_url = Some(src.clone());
                 }
                 let entry = js_sys::Object::new();
-                let _ = js_sys::Reflect::set(&entry, &JsValue::from_str("src"), &JsValue::from_str(&src));
+                let _ok = js_sys::Reflect::set(&entry, &JsValue::from_str("src"), &JsValue::from_str(&src));
                 if let Some(mime) = mime {
-                    let _ = js_sys::Reflect::set(&entry, &JsValue::from_str("type"), &JsValue::from_str(&mime));
+                    let _ok = js_sys::Reflect::set(&entry, &JsValue::from_str("type"), &JsValue::from_str(&mime));
                 }
                 let list = js_sys::Array::new();
                 list.push(&entry);
-                let _ = js_sys::Reflect::set(&init, &JsValue::from_str("artwork"), &list);
+                let _ok = js_sys::Reflect::set(&init, &JsValue::from_str("artwork"), &list);
             }
             if let Some(ctor) = media_metadata_ctor()
                 && let Ok(instance) = js_sys::Reflect::construct(&ctor, &js_sys::Array::of1(&init))
             {
-                let _ = js_sys::Reflect::set(&ms, &JsValue::from_str("metadata"), &instance);
+                let _ok = js_sys::Reflect::set(&ms, &JsValue::from_str("metadata"), &instance);
             }
             apply_position_state(&ms, state.duration, state.playback);
         });
@@ -167,7 +167,7 @@ impl SessionBackend for WebBackend {
                 MediaPlaybackState::Playing => "playing",
                 MediaPlaybackState::Paused | MediaPlaybackState::Buffering => "paused",
             };
-            let _ = js_sys::Reflect::set(
+            let _ok = js_sys::Reflect::set(
                 &ms,
                 &JsValue::from_str("playbackState"),
                 &JsValue::from_str(label),
@@ -187,8 +187,8 @@ impl Drop for WebBackend {
             for (name, _) in state.handlers.drain(..) {
                 set_action_handler(&ms, name, &JsValue::NULL);
             }
-            let _ = js_sys::Reflect::set(&ms, &JsValue::from_str("metadata"), &JsValue::NULL);
-            let _ = js_sys::Reflect::set(
+            let _ok = js_sys::Reflect::set(&ms, &JsValue::from_str("metadata"), &JsValue::NULL);
+            let _ok = js_sys::Reflect::set(
                 &ms,
                 &JsValue::from_str("playbackState"),
                 &JsValue::from_str("none"),
@@ -196,7 +196,7 @@ impl Drop for WebBackend {
             clear_position_state(&ms);
         }
         if let Some(url) = state.artwork_blob_url.take() {
-            let _ = web_sys::Url::revoke_object_url(&url);
+            let _ok = web_sys::Url::revoke_object_url(&url);
         }
     }
 }
@@ -224,7 +224,7 @@ fn set_action_handler(ms: &JsValue, name: &str, handler: &JsValue) {
     let Ok(func) = func.dyn_into::<js_sys::Function>() else {
         return;
     };
-    let _ = func.call2(ms, &JsValue::from_str(name), handler);
+    let _ok = func.call2(ms, &JsValue::from_str(name), handler);
 }
 
 fn make_handler(
@@ -335,10 +335,10 @@ fn apply_position_state(ms: &JsValue, duration: Option<f64>, playback: MediaPlay
         1.0
     };
     let dict = js_sys::Object::new();
-    let _ = js_sys::Reflect::set(&dict, &JsValue::from_str("duration"), &JsValue::from_f64(duration));
-    let _ = js_sys::Reflect::set(&dict, &JsValue::from_str("position"), &JsValue::from_f64(pos));
-    let _ = js_sys::Reflect::set(&dict, &JsValue::from_str("playbackRate"), &JsValue::from_f64(rate));
-    let _ = func.call1(ms, &dict);
+    let _ok = js_sys::Reflect::set(&dict, &JsValue::from_str("duration"), &JsValue::from_f64(duration));
+    let _ok = js_sys::Reflect::set(&dict, &JsValue::from_str("position"), &JsValue::from_f64(pos));
+    let _ok = js_sys::Reflect::set(&dict, &JsValue::from_str("playbackRate"), &JsValue::from_f64(rate));
+    let _ok = func.call1(ms, &dict);
 }
 
 fn clear_position_state(ms: &JsValue) {
@@ -348,5 +348,5 @@ fn clear_position_state(ms: &JsValue) {
     let Ok(func) = func.dyn_into::<js_sys::Function>() else {
         return;
     };
-    let _ = func.call0(ms);
+    let _ok = func.call0(ms);
 }

@@ -235,7 +235,7 @@ unsafe impl Sync for JniSessionHandle {}
 impl AndroidMediaSessionHandle for JniSessionHandle {
     fn update_metadata(&self, metadata: Option<&NowPlaying>) {
         let Some(cache) = SESSION_CLASS.get() else { return };
-        let _ = with_jni_env(|env| {
+        let _ok = with_jni_env(|env| {
             // SAFETY: `env` is attached and `self.obj` is a live `RuneMediaSession` global ref.
             unsafe {
                 let Some(call) = (**env).CallVoidMethodA else { return };
@@ -296,14 +296,14 @@ impl AndroidMediaSessionHandle for JniSessionHandle {
     fn update_playback(&self, playback: MediaPlayback, actions_mask: u16) {
         let Some(cache) = SESSION_CLASS.get() else { return };
         let state_code = match playback.state {
-            MediaPlaybackState::Stopped => STATE_STOPPED,
             MediaPlaybackState::Playing => STATE_PLAYING,
             MediaPlaybackState::Paused => STATE_PAUSED,
             MediaPlaybackState::Buffering => STATE_BUFFERING,
+            MediaPlaybackState::Stopped | _ => STATE_STOPPED,
         };
         let pos_ms = secs_to_ms(playback.position);
         let speed = playback.effective_rate() as f32;
-        let _ = with_jni_env(|env| {
+        let _ok = with_jni_env(|env| {
             // SAFETY: `env` is attached and `self.obj` is a live `RuneMediaSession` global ref.
             unsafe {
                 let Some(call) = (**env).CallVoidMethodA else { return };
@@ -323,7 +323,7 @@ impl AndroidMediaSessionHandle for JniSessionHandle {
 impl Drop for JniSessionHandle {
     fn drop(&mut self) {
         unregister_callback(self.cb_id);
-        let _ = with_jni_env(|env| {
+        let _ok = with_jni_env(|env| {
             // SAFETY: `env` is attached and `self.obj` is a live `RuneMediaSession` global ref
             // owned exclusively by `self`.
             unsafe {

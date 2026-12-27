@@ -35,7 +35,7 @@ pub mod bridge {
 
     /// Installs the process-wide Android `MediaSession` JNI factory.
     pub fn install_android_media_session_factory(factory: Arc<dyn AndroidMediaSessionFactory>) {
-        let _ = FACTORY.set(factory);
+        let _set = FACTORY.set(factory);
     }
 
     pub(super) fn factory() -> Option<&'static Arc<dyn AndroidMediaSessionFactory>> {

@@ -350,7 +350,7 @@ pub(super) fn open(
         metadata: None,
         track_seq: 0,
         playback: MediaPlayback::stopped(),
-        anchor_at: Instant::now(),
+        anchor_at: rune_core::time::now(),
     }));
     let (tx, rx) = wake_channel::<WorkerMsg>()
         .map_err(|e| MediaSessionError::Backend(format!("wake_channel failed: {e}")))?;
@@ -364,7 +364,7 @@ pub(super) fn open(
             let conn = match Connection::session_timeout(RPC_TIMEOUT) {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = ready_tx.send(Err(MediaSessionError::Unavailable(format!(
+                    let _sent = ready_tx.send(Err(MediaSessionError::Unavailable(format!(
                         "D-Bus session bus unavailable: {e}"
                     ))));
                     return;
@@ -376,12 +376,12 @@ pub(super) fn open(
                 Ok(name) => name,
                 Err(err) => {
                     conn.close();
-                    let _ = ready_tx.send(Err(err));
+                    let _sent = ready_tx.send(Err(err));
                     return;
                 }
             };
             if ready_tx.send(Ok(())).is_err() {
-                let _ = conn.release_name(&bus_name, RPC_TIMEOUT);
+                let _rel = conn.release_name(&bus_name, RPC_TIMEOUT);
                 conn.close();
                 return;
             }
@@ -391,7 +391,7 @@ pub(super) fn open(
                 loop {
                     match rx.try_recv() {
                         TryRecv::Item(WorkerMsg::PropertiesChanged(changed)) => {
-                            let _ = conn.emit_properties_changed(
+                            let _emitted = conn.emit_properties_changed(
                                 MPRIS_PATH,
                                 PLAYER_IFACE,
                                 changed,
@@ -399,7 +399,7 @@ pub(super) fn open(
                             );
                         }
                         TryRecv::Item(WorkerMsg::Seeked(pos_us)) => {
-                            let _ = conn.emit_signal(
+                            let _emitted = conn.emit_signal(
                                 None,
                                 MPRIS_PATH,
                                 PLAYER_IFACE,
@@ -419,7 +419,7 @@ pub(super) fn open(
                     break;
                 }
             }
-            let _ = conn.release_name(&bus_name, RPC_TIMEOUT);
+            let _rel = conn.release_name(&bus_name, RPC_TIMEOUT);
             conn.close();
         })
         .map_err(|e| MediaSessionError::Backend(format!("failed to spawn MPRIS worker: {e}")))?;
@@ -431,11 +431,11 @@ pub(super) fn open(
             worker: Mutex::new(Some(handle)),
         })),
         Ok(Err(err)) => {
-            let _ = handle.join();
+            let _joined = handle.join();
             Err(err)
         }
         Err(_) => {
-            let _ = handle.join();
+            let _joined = handle.join();
             Err(MediaSessionError::Backend("MPRIS worker exited during startup".to_owned()))
         }
     }
@@ -444,7 +444,7 @@ pub(super) fn open(
 impl LinuxBackend {
     fn send(&self, msg: WorkerMsg) {
         if let Some(tx) = lock(&self.tx).as_ref() {
-            let _ = tx.send(msg);
+            let _sent = tx.send(msg);
         }
     }
 }
@@ -485,7 +485,7 @@ impl SessionBackend for LinuxBackend {
             let prev_rate = m.playback.effective_rate();
             let projected = m.current_position_secs();
             m.playback = playback;
-            m.anchor_at = Instant::now();
+            m.anchor_at = rune_core::time::now();
             let next_status = m.playback_status();
             let next_rate = m.playback.effective_rate();
 
@@ -513,7 +513,7 @@ impl Drop for LinuxBackend {
         // Dropping `WakeSender` closes the channel and wakes `poll_until`.
         lock(&self.tx).take();
         if let Some(handle) = lock(&self.worker).take() {
-            let _ = handle.join();
+            let _joined = handle.join();
         }
     }
 }

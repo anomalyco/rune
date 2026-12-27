@@ -75,7 +75,7 @@ pub(super) fn open(
             let _ro = match ro_initialize(RO_INIT_MULTITHREADED) {
                 Ok(guard) => guard,
                 Err(hr) => {
-                    let _ = ready_tx.send(Err(MediaSessionError::Backend(format!(
+                    let _res = ready_tx.send(Err(MediaSessionError::Backend(format!(
                         "RoInitialize failed: {hr:?}"
                     ))));
                     return;
@@ -85,7 +85,7 @@ pub(super) fn open(
             let mut smtc = match SmtcState::new(hwnd, sink) {
                 Ok(s) => s,
                 Err(hr) => {
-                    let _ = ready_tx.send(Err(MediaSessionError::Unavailable(format!(
+                    let _res = ready_tx.send(Err(MediaSessionError::Unavailable(format!(
                         "SystemMediaTransportControls unavailable: {hr:?}"
                     ))));
                     return;
@@ -112,11 +112,11 @@ pub(super) fn open(
             worker: Mutex::new(Some(handle)),
         })),
         Ok(Err(err)) => {
-            let _ = handle.join();
+            let _res = handle.join();
             Err(err)
         }
         Err(_) => {
-            let _ = handle.join();
+            let _res = handle.join();
             Err(MediaSessionError::Backend("SMTC worker exited during startup".to_owned()))
         }
     }
@@ -125,7 +125,7 @@ pub(super) fn open(
 impl WindowsBackend {
     fn send(&self, msg: WorkerMsg) {
         if let Some(tx) = lock(&self.tx).as_ref() {
-            let _ = tx.send(msg);
+            let _res = tx.send(msg);
         }
     }
 }
@@ -148,7 +148,7 @@ impl Drop for WindowsBackend {
     fn drop(&mut self) {
         lock(&self.tx).take();
         if let Some(handle) = lock(&self.worker).take() {
-            let _ = handle.join();
+            let _res = handle.join();
         }
     }
 }
@@ -297,19 +297,19 @@ impl SmtcState {
             actions.contains(MediaAction::Pause) || actions.contains(MediaAction::TogglePlayPause);
         // SAFETY: `p` is a live `ISystemMediaTransportControls*` and WinRT `boolean` is `u8` (0/1).
         unsafe {
-            let _ = (v.put_IsPlayEnabled)(p, u8::from(can_play));
-            let _ = (v.put_IsPauseEnabled)(p, u8::from(can_pause));
-            let _ = (v.put_IsStopEnabled)(p, u8::from(actions.contains(MediaAction::Stop)));
-            let _ = (v.put_IsNextEnabled)(p, u8::from(actions.contains(MediaAction::NextTrack)));
-            let _ = (v.put_IsPreviousEnabled)(
+            let _res = (v.put_IsPlayEnabled)(p, u8::from(can_play));
+            let _res = (v.put_IsPauseEnabled)(p, u8::from(can_pause));
+            let _res = (v.put_IsStopEnabled)(p, u8::from(actions.contains(MediaAction::Stop)));
+            let _res = (v.put_IsNextEnabled)(p, u8::from(actions.contains(MediaAction::NextTrack)));
+            let _res = (v.put_IsPreviousEnabled)(
                 p,
                 u8::from(actions.contains(MediaAction::PreviousTrack)),
             );
-            let _ = (v.put_IsFastForwardEnabled)(
+            let _res = (v.put_IsFastForwardEnabled)(
                 p,
                 u8::from(actions.contains(MediaAction::SkipForward)),
             );
-            let _ = (v.put_IsRewindEnabled)(
+            let _res = (v.put_IsRewindEnabled)(
                 p,
                 u8::from(actions.contains(MediaAction::SkipBackward)),
             );
@@ -336,16 +336,16 @@ impl SmtcState {
         let Some(meta) = metadata else {
             // SAFETY: `updater` is a live `ISystemMediaTransportControlsDisplayUpdater*`.
             unsafe {
-                let _ = (updater.vtbl().ClearAll)(updater.as_raw());
-                let _ = (updater.vtbl().Update)(updater.as_raw());
+                let _res = (updater.vtbl().ClearAll)(updater.as_raw());
+                let _res = (updater.vtbl().Update)(updater.as_raw());
             }
             self.update_timeline();
             return;
         };
         // SAFETY: `updater` is live; setting `Type = Music` enables `get_MusicProperties`.
         unsafe {
-            let _ = (updater.vtbl().ClearAll)(updater.as_raw());
-            let _ = (updater.vtbl().put_Type)(updater.as_raw(), PLAYBACK_TYPE_MUSIC);
+            let _res = (updater.vtbl().ClearAll)(updater.as_raw());
+            let _res = (updater.vtbl().put_Type)(updater.as_raw(), PLAYBACK_TYPE_MUSIC);
             let mut raw_music = ptr::null_mut();
             if (updater.vtbl().get_MusicProperties)(updater.as_raw(), &mut raw_music).ok().is_ok()
                 && let Some(music) = ComPtr::<IMusicDisplayProperties>::from_raw(raw_music)
@@ -364,12 +364,12 @@ impl SmtcState {
                         put_hstring(music2.as_raw(), album, music2.vtbl().put_AlbumTitle);
                     }
                     if let Some(track) = meta.track_number {
-                        let _ = (music2.vtbl().put_TrackNumber)(music2.as_raw(), track);
+                        let _res = (music2.vtbl().put_TrackNumber)(music2.as_raw(), track);
                     }
                 }
             }
-            let _ = (updater.vtbl().Update)(updater.as_raw());
-            let _ = (self.controls.vtbl().put_IsEnabled)(self.controls.as_raw(), 1);
+            let _res = (updater.vtbl().Update)(updater.as_raw());
+            let _res = (self.controls.vtbl().put_IsEnabled)(self.controls.as_raw(), 1);
         }
         self.update_timeline();
     }
@@ -384,10 +384,10 @@ impl SmtcState {
         let enabled = playback.state != MediaPlaybackState::Stopped;
         // SAFETY: `self.controls` is a live `ISystemMediaTransportControls*`.
         unsafe {
-            let _ = (self.controls.vtbl().put_IsEnabled)(self.controls.as_raw(), u8::from(enabled));
-            let _ = (self.controls.vtbl().put_PlaybackStatus)(self.controls.as_raw(), status);
+            let _res = (self.controls.vtbl().put_IsEnabled)(self.controls.as_raw(), u8::from(enabled));
+            let _res = (self.controls.vtbl().put_PlaybackStatus)(self.controls.as_raw(), status);
             if let Some(c2) = &self.controls2 {
-                let _ = (c2.vtbl().put_PlaybackRate)(c2.as_raw(), playback.effective_rate());
+                let _res = (c2.vtbl().put_PlaybackRate)(c2.as_raw(), playback.effective_rate());
             }
         }
         self.update_timeline();
@@ -417,12 +417,12 @@ impl SmtcState {
         unsafe {
             let v = props.vtbl();
             let p = props.as_raw();
-            let _ = (v.put_StartTime)(p, TimeSpan::default());
-            let _ = (v.put_EndTime)(p, end);
-            let _ = (v.put_MinSeekTime)(p, TimeSpan::default());
-            let _ = (v.put_MaxSeekTime)(p, max_seek);
-            let _ = (v.put_Position)(p, pos);
-            let _ = (c2.vtbl().UpdateTimelineProperties)(c2.as_raw(), p);
+            let _res = (v.put_StartTime)(p, TimeSpan::default());
+            let _res = (v.put_EndTime)(p, end);
+            let _res = (v.put_MinSeekTime)(p, TimeSpan::default());
+            let _res = (v.put_MaxSeekTime)(p, max_seek);
+            let _res = (v.put_Position)(p, pos);
+            let _res = (c2.vtbl().UpdateTimelineProperties)(c2.as_raw(), p);
         }
     }
 }
@@ -432,16 +432,16 @@ impl Drop for SmtcState {
         // SAFETY: Unregisters tokens obtained from the same live COM interfaces before release.
         unsafe {
             if let Some(tok) = self.button_token.take() {
-                let _ = (self.controls.vtbl().remove_ButtonPressed)(self.controls.as_raw(), tok);
+                let _res = (self.controls.vtbl().remove_ButtonPressed)(self.controls.as_raw(), tok);
             }
             if let (Some(c2), Some(tok)) = (&self.controls2, self.position_token.take()) {
-                let _ = (c2.vtbl().remove_PlaybackPositionChangeRequested)(c2.as_raw(), tok);
+                let _res = (c2.vtbl().remove_PlaybackPositionChangeRequested)(c2.as_raw(), tok);
             }
-            let _ = (self.controls.vtbl().put_PlaybackStatus)(
+            let _res = (self.controls.vtbl().put_PlaybackStatus)(
                 self.controls.as_raw(),
                 PLAYBACK_STATUS_STOPPED,
             );
-            let _ = (self.controls.vtbl().put_IsEnabled)(self.controls.as_raw(), 0);
+            let _res = (self.controls.vtbl().put_IsEnabled)(self.controls.as_raw(), 0);
         }
     }
 }
@@ -453,7 +453,7 @@ unsafe fn put_hstring(
     value: &str,
     setter: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HResult,
 ) {
-    let _ = with_hstring_ref(value, |hstr| {
+    let _res = with_hstring_ref(value, |hstr| {
         // SAFETY: caller guarantees `this` matches `setter` and `hstr` is valid for the call.
         unsafe { setter(this, hstr) }.ok()
     });
@@ -508,7 +508,7 @@ fn resolve_hwnd(explicit: Option<isize>) -> Option<usize> {
     let mut search = Search { pid, found: 0 };
     // SAFETY: `visit` runs synchronously and borrows `search` only for the duration of the call.
     unsafe {
-        let _ = EnumWindows(Some(visit), (&raw mut search).expose_provenance() as LPARAM);
+        let _res = EnumWindows(Some(visit), (&raw mut search).expose_provenance() as LPARAM);
     }
     (search.found != 0).then_some(search.found)
 }
