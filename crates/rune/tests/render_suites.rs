@@ -251,6 +251,8 @@ pub mod a11y {
         mod custom_tests;
         #[path = "text/elided_runs_tests.rs"]
         mod elided_runs_tests;
+        #[path = "text/grid_caret_tests.rs"]
+        mod grid_caret_tests;
         #[path = "text/link_runs_tests.rs"]
         mod link_runs_tests;
         #[path = "text/long_field_tests.rs"]
