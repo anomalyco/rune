@@ -260,9 +260,12 @@ pub enum FontSmoothing {
     /// whole-pixel pens, with grayscale box coverage through Skia's text gamma. On Windows
     /// Chromium's text is `DirectWrite`'s.
     Hinted,
-    /// `WindfoilChromium` per subpixel: Windfoil's box over each third of a pixel, red to blue,
-    /// blended channel by channel (dual-source blending), as ClearType draws. Inside layers, and
-    /// where the GPU can't blend that way, it draws as `WindfoilChromium`.
+    /// `WindfoilChromium` per subpixel: Windfoil's analytic 1 px box filter centered on each
+    /// third of a pixel (red to blue), blended channel by channel with dual-source blending.
+    /// Uses Windfoil's own outline hinting and box filter rather than DirectWrite's
+    /// `CLEARTYPE_3x1` masks; choose [`Self::ClearType`] on Windows when DirectWrite parity is
+    /// required. Inside layers, and where the GPU can't blend that way, it draws as
+    /// `WindfoilChromium`.
     WindfoilRgb,
     /// Windows only: DirectWrite's ClearType (`CLEARTYPE_3x1`, Skia's gamma per channel),
     /// blended channel by channel, as Chromium draws text on an opaque background. Inside layers,
