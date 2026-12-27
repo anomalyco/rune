@@ -198,12 +198,14 @@ fn watch_escape() {
             // SAFETY: AppKit passes a live key `NSEvent` on the main thread for this callback.
             let ev = unsafe { event.as_ref() };
             let kind = ev.event_type();
-            let code = ev.key_code();
+            let Some(code) = ev.key_code() else {
+                return event.as_ptr();
+            };
             let is_down = kind == NSEventType::KeyDown;
             if code != ESCAPE || !(is_down || kind == NSEventType::KeyUp) {
                 return event.as_ptr();
             }
-            let repeat = is_down && ev.is_a_repeat();
+            let repeat = is_down && ev.is_a_repeat().unwrap_or(false);
             if !NSThread::is_main_thread() {
                 return event.as_ptr();
             }

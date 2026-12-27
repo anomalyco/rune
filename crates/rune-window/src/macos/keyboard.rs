@@ -179,7 +179,7 @@ fn get_logical_key_char(ns_event: &NSEvent, modifierless_chars: &str) -> Key {
 /// Converts an AppKit key `NSEvent` into a [`KeyEvent`].
 pub(crate) fn create_key_event(ns_event: &NSEvent, is_press: bool, is_repeat: bool) -> KeyEvent {
     let state = if is_press { ElementState::Pressed } else { ElementState::Released };
-    let scancode = ns_event.key_code();
+    let scancode = ns_event.key_code().unwrap_or(u16::MAX);
     let mut physical_key = from_macos_scancode(u32::from(scancode));
 
     let characters = ns_event.characters().map(|s| s.to_string_utf8()).unwrap_or_default();
@@ -237,7 +237,10 @@ pub(crate) fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Reta
     } && !ev_mods.control_key()
         && !ev_mods.super_key();
 
-    if ignore_alt && let Some(ns_chars) = event.characters_ignoring_modifiers() {
+    if ignore_alt
+        && let Some(ns_chars) = event.characters_ignoring_modifiers()
+        && let Some(key_code) = event.key_code()
+    {
         // SAFETY: All 10 arguments match `+[NSEvent keyEventWithType:...]` ABI; returns `+0` or null.
         let raw: *mut NSEvent = unsafe {
             msg_send![
@@ -250,8 +253,8 @@ pub(crate) fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Reta
                 context: ptr::null::<AnyObject>(),
                 characters: ns_chars.as_objc_ptr(),
                 charactersIgnoringModifiers: ns_chars.as_objc_ptr(),
-                isARepeat: objc_bool(event.is_a_repeat()),
-                keyCode: event.key_code(),
+                isARepeat: objc_bool(event.is_a_repeat().unwrap_or(false)),
+                keyCode: key_code,
             ]
         };
         // SAFETY: Retains the `+0` `NSEvent *` if non-null.
@@ -409,8 +412,9 @@ pub(crate) fn flags_changed_key_events(
     current: Modifiers,
     phys_mod_state: &Cell<PhysicalModifiers>,
 ) -> SmallBuf<WindowEvent, 2> {
+    let Some(scancode) = ns_event.key_code() else { return SmallBuf::new() };
     let mut phys = phys_mod_state.get();
-    let events = flags_changed_for_scancode(ns_event.key_code(), current, &mut phys);
+    let events = flags_changed_for_scancode(scancode, current, &mut phys);
     phys_mod_state.set(phys);
     events
 }

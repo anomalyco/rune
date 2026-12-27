@@ -174,10 +174,11 @@ pub(super) fn is_blocked(app: &NSApplication) -> bool {
 }
 
 fn is_quit_key_event(event: &NSEvent) -> bool {
+    let Some(key_code) = event.key_code() else { return false };
     let chars = event
         .characters_ignoring_modifiers()
         .map(|s| s.to_string_utf8());
-    is_quit_key_chars(chars.as_deref(), event.key_code())
+    is_quit_key_chars(chars.as_deref(), key_code)
 }
 
 fn dispatch_pressed_sync(mtm: MainThreadMarker, window_id: WindowId) -> bool {
@@ -257,7 +258,7 @@ pub(crate) fn handle_send_event(
             if is_command_only(event.modifier_flags().bits()) && is_quit_key_event(event) {
                 QuitKeyInput::QuitKeyDown {
                     window: key_rune_window_id(app),
-                    is_repeat: event.is_a_repeat(),
+                    is_repeat: event.is_a_repeat().unwrap_or(false),
                     blocked: is_blocked(app),
                 }
             } else if active {

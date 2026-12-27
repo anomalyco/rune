@@ -639,7 +639,7 @@ mod ctrl_tab {
         let block = RcBlock::new(|ev: NonNull<NSEvent>| -> *mut NSEvent {
             // SAFETY: AppKit passes a live `NSEvent` pointer to the local monitor block.
             let code = unsafe { ev.as_ref() }.key_code();
-            if matches!(code, VK_TAB | VK_ESCAPE) {
+            if matches!(code, Some(VK_TAB | VK_ESCAPE)) {
                 MONITOR_HITS.set(MONITOR_HITS.get() + 1);
                 ptr::null_mut()
             } else {

@@ -83,7 +83,7 @@ pub(super) fn step_escape_filter(
 }
 
 fn is_escape_key_down(ev: &NSEvent) -> bool {
-    ev.event_type() == NSEventType::KeyDown && ev.key_code() == ESCAPE_KEYCODE
+    ev.event_type() == NSEventType::KeyDown && ev.key_code() == Some(ESCAPE_KEYCODE)
 }
 
 pub(super) fn primary_mouse_button_down() -> bool {
@@ -168,7 +168,7 @@ pub(super) fn install_escape_monitor() -> EscapeMonitor {
             let ev = unsafe { event.as_ref() };
             if is_escape_key_down(ev) {
                 on_escape_detected(
-                    (!ev.is_a_repeat())
+                    (!ev.is_a_repeat().unwrap_or(false))
                         .then(|| ev.timestamp())
                         .and_then(event_time_bits),
                 );

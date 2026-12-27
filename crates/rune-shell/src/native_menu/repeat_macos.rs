@@ -122,7 +122,7 @@ fn item_parent(item: &NSMenuItem) -> Option<Retained<NSMenuItem>> {
 }
 
 fn forward(items: &[Item], event: &NSEvent) -> bool {
-    if !event.is_a_repeat() || TRACKING_DEPTH.with(|depth| depth.get() > 0) {
+    if !event.is_a_repeat().unwrap_or(false) || TRACKING_DEPTH.with(|depth| depth.get() > 0) {
         return false;
     }
     if !NSThread::is_main_thread() {

@@ -195,10 +195,32 @@ impl NSView {
         unsafe { Retained::retain_raw(raw) }.expect("NSView.subviews returned NULL")
     }
 
+    /// Returns `true` if `candidate` is `self` or an ancestor of `self`.
+    fn would_create_cycle(&self, candidate: &Self) -> bool {
+        let target = candidate.as_ptr();
+        if self.as_ptr() == target {
+            return true;
+        }
+        let mut cur = self.superview();
+        while let Some(parent) = cur {
+            if parent.as_ptr() == target {
+                return true;
+            }
+            cur = parent.superview();
+        }
+        false
+    }
+
     /// Appends `subview` to the receiver's subview list (`addSubview:`).
+    ///
+    /// No-op if `subview` is `self` or an ancestor of `self`, avoiding
+    /// AppKit's `NSInvalidArgumentException` on view-hierarchy cycles.
     #[inline]
     pub fn add_subview(&self, subview: &Self) {
-        // SAFETY: Both `self` and `subview` are valid `NSView`s.
+        if self.would_create_cycle(subview) {
+            return;
+        }
+        // SAFETY: Both `self` and `subview` are valid `NSView`s and form no cycle.
         unsafe {
             let (): () = msg_send![self.as_objc_ptr(), addSubview: subview.as_ptr()];
         }

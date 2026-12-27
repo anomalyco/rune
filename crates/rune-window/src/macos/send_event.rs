@@ -83,7 +83,7 @@ unsafe extern "C-unwind" fn send_event(app_ptr: *mut NSApplication, sel: Sel, ev
         // Track Fn (Globe) key transitions at app dispatch so hosted native first responders
         // cannot swallow `flagsChanged:` before `RuneView` sees it.
         if event_type == NSEventType::FlagsChanged
-            && event.key_code() == 0x3f
+            && event.key_code() == Some(0x3f)
             && let Some(target_window) = event.window().or_else(|| app.key_window())
             && let Some(content_view) = target_window.content_view()
             && let Some(rune_view) = RuneView::downcast_ref(content_view.as_any_object())
@@ -218,7 +218,7 @@ pub(super) fn match_window_ctrl_key_target(
     {
         return None;
     }
-    let key_code = event.key_code();
+    let key_code = event.key_code()?;
     let chars = (!matches!(key_code, VK_TAB | VK_ESCAPE))
         .then(|| event.characters_ignoring_modifiers().map(|s| s.to_string_utf8()))
         .flatten();
@@ -307,13 +307,13 @@ fn maybe_dispatch_device_event(
         }
         NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown => {
             delegate.maybe_queue_device_event(DeviceEvent::Button {
-                button: event.button_number() as u32,
+                button: event.button_number().unwrap_or(0) as u32,
                 state: ElementState::Pressed,
             });
         }
         NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
             delegate.maybe_queue_device_event(DeviceEvent::Button {
-                button: event.button_number() as u32,
+                button: event.button_number().unwrap_or(0) as u32,
                 state: ElementState::Released,
             });
         }
