@@ -348,9 +348,9 @@ impl Shaper {
             gbuf.glyph_infos(), gbuf.glyph_positions(), coords, &mut self.char_bytes_scratch,
         );
         if builder.runs.len() > prev_runs
-            && (super::super::unicode::is_cjk_script(ctx.script)
-                || (ctx.script == rune_unicode::Script::Common
-                    && run_text.chars().any(|c| super::super::unicode::is_cjk_common_char(c, ctx.script))))
+            && (matches!(&ctx.script.to_bytes(), b"Hani" | b"Hira" | b"Kana" | b"Hang" | b"Bopo" | b"Yiii")
+                || (&ctx.script.to_bytes() == b"Zyyy"
+                    && run_text.chars().any(|c| super::super::unicode::is_cjk_common_char(c, rune_unicode::Script::Common))))
             && let Some(last) = builder.runs.last_mut()
         {
             last.flags |= super::super::shaped::RUN_FLAG_IS_CJK;

@@ -425,12 +425,12 @@ fn overline_lift_has_zero_rounding_drift_across_styles_and_fractional_scales() {
     // verifies lift = (quad_h - stroke_h).max(0.0) has zero geom_h-vs-h rounding drift.
     let emit_box = |st: DecorationStyle, rm: RunMetrics, scale: f32| -> Vec<PaintedDeco> {
         let mut out = Vec::new();
-        emit_styled_box(&TextDecoration::overline(0..4).style(st).color(RED), rm, 0.0, 40.0, RED, scale, 0.0, 3, (0, 4), 0, &mut out);
+        emit_styled_box(&TextDecoration::overline(0..4).style(st).color(RED), rm, None, 0.0, 40.0, RED, scale, [0.0, 0.0], 3, (0, 4), 0, &mut out);
         out
     };
 
     // geom_h = 1.45 > h = 1.0 at scale = 1.333:
-    let rm_hi_dot = RunMetrics { baseline: 20.6, ascent: 10.0, underline_offset: -2.0, underline_size: 1.45, strike_offset: 5.0, strike_size: 1.45 };
+    let rm_hi_dot = RunMetrics { baseline: 20.6, font_size: 14.0, ascent: 10.0, underline_size: 1.45, strike_offset: 5.0, strike_size: 1.45 };
     assert_eq!(emit_box(DecorationStyle::Solid, rm_hi_dot, 1.333)[0].rect[1], 11.0);
     assert_eq!(emit_box(DecorationStyle::Dotted, rm_hi_dot, 1.333)[0].rect[1], 11.0);
     assert_eq!(emit_box(DecorationStyle::Dashed, rm_hi_dot, 1.333)[0].rect[1], 11.0);
@@ -445,7 +445,7 @@ fn overline_lift_has_zero_rounding_drift_across_styles_and_fractional_scales() {
 
     // Wavy with geom_h = 1.55 < h = 2.0 at scale = 1.5: lift = 2 * 1.55 = 3.10 -> (10.5 - 3.10).round() == 7.0
     // (a buggy quad_h - h = 2.65 lift would drift to 8.0).
-    let rm_lo_wavy = RunMetrics { baseline: 20.5, ascent: 10.0, underline_offset: -2.0, underline_size: 1.55, strike_offset: 5.0, strike_size: 1.55 };
+    let rm_lo_wavy = RunMetrics { baseline: 20.5, font_size: 14.0, ascent: 10.0, underline_size: 1.55, strike_offset: 5.0, strike_size: 1.55 };
     assert_eq!(emit_box(DecorationStyle::Wavy, rm_lo_wavy, 1.5)[0].rect[1], 7.0);
 }
 
@@ -721,7 +721,7 @@ fn styled_scratch_caps_line_cache_and_buffers_and_isolates_reentrancy() {
         metrics: RunMetrics {
             baseline: 12.0,
             ascent: 10.0,
-            underline_offset: -2.0,
+            font_size: 14.0,
             underline_size: 1.0,
             strike_offset: 4.0,
             strike_size: 1.0,
@@ -898,7 +898,7 @@ fn styled_scratch_panic_clears_caps_and_returns_slot() {
             let rm = RunMetrics {
                 baseline: 12.0,
                 ascent: 10.0,
-                underline_offset: -2.0,
+                font_size: 14.0,
                 underline_size: 1.0,
                 strike_offset: 4.0,
                 strike_size: 1.0,
