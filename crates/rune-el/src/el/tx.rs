@@ -55,7 +55,7 @@ pub use keymap::{KeymapSnapshot, KeymapTxOp};
 pub use keys::InputCause;
 #[doc(hidden)] pub use keys::{InputVisualGuard, InputVisualSnapshot, InputVisualSource};
 pub use press::PressActivation;
-pub use scroll::{ScrollFling, ScrollGlide, WheelForward};
+pub use scroll::{ScrollAlign, ScrollFling, ScrollGlide, WheelForward};
 pub use undo::{StandardUndoItem, StandardUndoState};
 pub use wake::WakeKey;
 #[doc(hidden)] pub use wake::{KeyedWake, KeyedWakeOp, normalize_wake_deadline};

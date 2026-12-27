@@ -382,6 +382,8 @@ fn diff_handlers_rare(
         reveal_caret,
         on_scroll_offset,
         on_scroll_offset_tx,
+        on_scroll_end,
+        on_scroll_end_tx,
         selection_copy,
         selection_copy_html,
         virtual_document_copy,
@@ -623,6 +625,8 @@ fn diff_handlers_rare(
         && a.on_unmount.is_some() == on_unmount.is_some()
         && a.on_scroll_offset.is_some() == on_scroll_offset.is_some()
         && a.on_scroll_offset_tx.is_some() == on_scroll_offset_tx.is_some()
+        && a.on_scroll_end.is_some() == on_scroll_end.is_some()
+        && a.on_scroll_end_tx.is_some() == on_scroll_end_tx.is_some()
         && a.selection_copy.is_some() == selection_copy.is_some()
         && a.selection_copy_html.is_some() == selection_copy_html.is_some()
         && a.on_selection_change.is_some() == on_selection_change.is_some();

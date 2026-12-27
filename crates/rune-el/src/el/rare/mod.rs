@@ -150,6 +150,8 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub scroll_snap: Option<Box<crate::el::ScrollSnapSpec>>,
     /// `El::scroll_physics`: per-viewport touch and phased-trackpad physics override.
     #[doc(hidden)] pub scroll_physics: Option<crate::el::SharedScrollPhysics>,
+    /// `El::key_scroll`: per-viewport keyboard scrolling and `Tx::scroll_page` override.
+    #[doc(hidden)] pub key_scroll: Option<crate::el::KeyScroll>,
     /// `El::bind_path`: runs during flattening once this element's full tree path is known.
     #[allow(clippy::type_complexity)]
     #[doc(hidden)] pub on_path: Option<Rc<dyn Fn(&str, &mut crate::el::PathBind)>>,

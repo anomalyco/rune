@@ -4,6 +4,8 @@
 use super::*;
 use crate::runtime::scroll_mode::{self as mode, Event as ModeEvent};
 
+mod glide;
+#[doc(hidden)] pub use glide::*;
 #[doc(hidden)] pub use rune_el::runtime::scroll_offset::{ScrollKeyAnchor, ScrollRequest};
 
 
@@ -31,6 +33,7 @@ impl RuntimeCore {
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                 st.halt();
                 st.spring = None;
+                st.tween = [None, None];
                 st.x.motion = XMotion::Rest;
             }
             crate::runtime::hooks::paint::snap_rigid(&mut self.paint, id);
@@ -57,6 +60,7 @@ impl RuntimeCore {
                     st.x.offset = (before + odx).max(0.0);
                     if (st.x.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
                 }
+                if let Some(tw) = &mut st.tween[0] { tw.from += st.x.offset - before; }
                 let target_x = match &mut st.x.motion {
                     XMotion::Glide { aim, .. } => { *aim = (*aim + tdx).max(0.0); Some(*aim) }
                     XMotion::Wheel(curve) => {
@@ -85,6 +89,7 @@ impl RuntimeCore {
                         st.note_source(crate::ScrollSource::Programmatic);
                     }
                 }
+                if let Some(tw) = &mut st.tween[1] { tw.from += st.offset - before; }
                 let target_y = match &mut st.mode {
                     ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) | GlideTo::Snap(to), .. } => {
                         *to = (*to + tdy).max(0.0);
@@ -211,50 +216,46 @@ impl RuntimeCore {
             // short or change its spring. A hand, a new X aim or a custom
             // spring still takes over, as does an instant jump.
             if animate && snap_x.is_none() && !r.hand && !r.relative && r.pre_jump
-                && r.glide == Some(crate::tok::motion::GLIDE)
+                && r.glide == Some(rune_motion::Curve::Spring(crate::tok::motion::GLIDE))
+                && st.tween[1].is_none()
                 && let ScrollMode::Glide { to: GlideTo::Offset(y), direct: false, .. } = st.mode
                 && Some(y) == snap_y && y >= st.max
             {
                 continue;
             }
-            let glide = r.glide.map(sanitize_glide_spring).filter(|_| animate);
-            if glide.is_some() { st.spring = glide; }
+            let glide = r.glide.and_then(sanitize_glide_curve).filter(|_| animate);
             let mut started_glide = false;
             if let Some(to) = snap_x {
                 // A glide that starts during a wheel's ease keeps the ease's speed.
                 let v = match st.x.motion { XMotion::Glide { v, .. } => v, XMotion::Wheel(c) => c.velocity() as f32, _ => 0.0 };
                 let end = clamp_axis_offset(to, st.x.max);
-                if let Some(spring) = glide && (end - st.x.offset).abs() > 0.5 {
+                if let Some(curve) = glide && (end - st.x.offset).abs() > 0.5 {
                     if r.pre_jump && view_w.is_finite() && view_w > 0.0 {
-                        // A long trip cuts to a couple of viewports out first, as a glide to the bottom does.
                         let reach = scroll_bottom::GLIDE_REACH * view_w;
                         let before = st.x.offset;
                         st.x.offset = st.x.offset.clamp(end - reach, end + reach);
                         if (st.x.offset - before).abs() > 1e-6 { st.note_source(r.source); }
                     }
-                    st.x.motion = XMotion::Glide { v: retarget_v(spring, st.x.offset, v, end), aim: to, direct: r.hand, snap: false };
+                    start_glide_x(st, curve, to, end, v, r.hand);
                     started_glide = true;
                 } else {
                     st.x.motion = XMotion::Rest;
+                    st.tween[0] = None;
                     jumps.push((id, true, to, r.source, r.hand));
                 }
             }
             if let Some(to) = snap_y {
                 let end = clamp_axis_offset(to, st.max);
-                if end < st.max - 1e-6 {
-                    st.drop_slack_away_from_end(end);
-                } else {
-                    st.fold_slack();
-                }
-                if let Some(spring) = glide && (end - st.offset).abs() > 0.5 {
+                if end < st.max - 1e-6 { st.drop_slack_away_from_end(end); } else { st.fold_slack(); }
+                if let Some(curve) = glide && (end - st.offset).abs() > 0.5 {
                     if r.pre_jump && view_h.is_finite() && view_h > 0.0 {
                         let reach = scroll_bottom::GLIDE_REACH * view_h;
                         let before = st.offset;
                         st.offset = st.offset.clamp(end - reach, end + reach);
                         if (st.offset - before).abs() > 1e-6 { st.note_source(r.source); }
                     }
-                    let v = retarget_v(spring, st.offset, st.glide().or_else(|| st.mode.wheel().map(|c| c.velocity() as f32)).unwrap_or(0.0), end);
-                    st.mode = st.mode.to_glide_with(v, GlideTo::Offset(to), r.hand);
+                    let prev_v = st.glide().or_else(|| st.mode.wheel().map(|c| c.velocity() as f32)).unwrap_or(0.0);
+                    start_glide_y(st, curve, GlideTo::Offset(to), end, prev_v, r.hand);
                     started_glide = true;
                 } else {
                     st.halt();
@@ -432,7 +433,7 @@ impl RuntimeCore {
             ScrollMode::Glide { v, to: GlideTo::ShrunkEnd(_), .. } => st.mode = st.mode.to_glide(v, GlideTo::ShrunkEnd(end)),
             ScrollMode::Rest(_) | ScrollMode::Momentum { .. } if moving && !(held || st.shrink_cut() || st.offset > overflow || st.offset - end <= 0.5) => {
                 st.mode = st.mode.to_glide(0.0, GlideTo::ShrunkEnd(end));
-                st.spring = None;
+                st.spring = None; st.tween[1] = None;
             }
             _ => {}
         }
@@ -577,7 +578,7 @@ impl ScrollState {
         self.fold_slack();
         if self.pinned() || matches!(self.mode, ScrollMode::Glide { to: GlideTo::Bottom, .. }) {
             let _ = mode::step(&mut self.mode, mode::Event::Rest);
-            self.spring = None;
+            self.spring = None; self.tween[1] = None;
         } else if let ScrollMode::Glide { to, .. } = &mut self.mode && let GlideTo::Offset(y) = *to {
             *to = GlideTo::OffsetDetached(y);
         } else if let ScrollMode::Wheel { curve, .. } = &mut self.mode {
@@ -587,7 +588,7 @@ impl ScrollState {
     }
 
     /// Momentum and any glide stop; a pinned viewport stays pinned.
-    #[doc(hidden)] pub fn halt(&mut self) { let _ = mode::step(&mut self.mode, mode::Event::Halt); }
+    #[doc(hidden)] pub fn halt(&mut self) { self.tween[1] = None; let _ = mode::step(&mut self.mode, mode::Event::Halt); }
 
     /// Shifts the vertical offset by `delta` points when content above a virtual list's anchor
     /// changed height, carrying a running glide's target offset along with it and coordinating
@@ -607,6 +608,7 @@ impl ScrollState {
         }
         if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) | GlideTo::Snap(to), .. } = &mut self.mode {
             *to = (*to + delta).max(0.0);
+            if let Some(tw) = &mut self.tween[1] { tw.from += actual; }
         }
         origin_delta
     }
@@ -625,6 +627,7 @@ impl ScrollState {
         }
         if let XMotion::Glide { aim, .. } = &mut self.x.motion {
             *aim = (*aim + delta).max(0.0);
+            if let Some(tw) = &mut self.tween[0] { tw.from += self.x.offset - before; }
         }
         origin_delta
     }
@@ -644,6 +647,7 @@ impl ScrollState {
     #[doc(hidden)] pub fn keep_land(&mut self, stick: bool) { if self.mode.wheel().is_none() { self.land(stick) } }
 
     #[doc(hidden)] pub fn land(&mut self, stick: bool) {
+        self.tween[1] = None;
         if stick && self.offset >= self.max - 0.5 { self.pin() } else { let _ = mode::step(&mut self.mode, mode::Event::Rest); }
     }
 

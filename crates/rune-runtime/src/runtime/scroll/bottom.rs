@@ -254,12 +254,12 @@ impl ScrollState {
     // it past and springing back.
     if !st.defer_upper_clamp[1] && st.offset >= st.max && to >= st.max {
         st.offset = st.max;
+        st.tween[1] = None;
         st.mode = st.mode.to_rest();
         st.let_down = detach;
         return false;
     }
-    let mut glide = Some(v);
-    let moving = scroll_offset::glide_axis(st.glide_spring(), &mut st.offset, &mut glide, to, dt);
+    let (moving, glide) = scroll_offset::step_y_glide(st, v, to, dt);
     st.mode = match glide {
         Some(v) => st.mode.to_glide_with(v, aim, direct),
         None => {
@@ -394,7 +394,7 @@ impl RuntimeCore {
                 }
                 let aim = snap_end.map_or(GlideTo::Bottom, GlideTo::Offset);
                 st.mode = st.mode.to_glide(t.glide.unwrap_or(0.0), aim);
-                st.spring = None;
+                st.spring = None; st.tween[1] = None;
             } else {
                 if (end - t.start).abs() > 1e-6 {
                     st.note_source(crate::ScrollSource::Programmatic);
@@ -426,6 +426,7 @@ impl RuntimeCore {
         &mut self,
         app: &mut dyn AppDriver,
         requests: Vec<(String, i32, crate::ScrollSource)>,
+        instant: bool,
     ) {
         self.resolve_stale_virtuals_for_viewports(app, requests.iter().map(|(k, ..)| k.as_str()));
         // This frame's commit may have changed the content: measure the extent first.
@@ -434,7 +435,7 @@ impl RuntimeCore {
             let Some(i) = self.scroll_viewport(&key) else {
                 continue;
             };
-            self.page_to_with(i, source, |offset, _, page| {
+            self.page_to_with_instant(i, source, instant, |offset, _, page| {
                 offset + page * f64::from(pages)
             });
         }

@@ -72,6 +72,7 @@ fn needs_node_rare(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || r.maintain_visible.is_some()
         || r.scroll_snap.is_some()
         || r.scroll_physics.is_some()
+        || r.key_scroll.is_some()
         || r.sticky.is_some()
         || r.growth.is_some()
         || r.glide.is_some()
@@ -130,6 +131,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             maintain_visible: None,
             scroll_snap: None,
             scroll_physics: None,
+            key_scroll: None,
             sticky: None,
             growth: None,
             glide: None,
@@ -266,6 +268,7 @@ macro_rules! build_node_rare {
             maintain_visible: $r.maintain_visible,
             scroll_snap: take_field!($mode, $r.scroll_snap),
             scroll_physics: take_field!($mode, $r.scroll_physics),
+            key_scroll: $r.key_scroll,
             sticky,
             growth: take_field!($mode, $r.growth),
             glide: $r.glide,

@@ -457,6 +457,7 @@ impl RuntimeCore {
             && hold_wake.is_none()
             && !reveals
             && !told_scroll
+            && !self.has_pending_scroll_end()
             && !materialized_scroll
             && !filled_text
             && !wrapped_text

@@ -180,6 +180,10 @@ impl<S: 'static> Runtime<S> {
         /// runtime, installing [`SharedScrollPhysics::web_trackpad`](crate::SharedScrollPhysics::web_trackpad)
         /// when no app-wide [`ScrollPhysics`](crate::ScrollPhysics) is configured.
         core_mut pub fn set_web_trackpad_bounce(&mut self, on: bool);
+        /// Default [`KeyScroll`](crate::KeyScroll) configured for this runtime.
+        core pub fn key_scroll(&self) -> crate::KeyScroll;
+        /// Sets the default [`KeyScroll`](crate::KeyScroll) for this runtime.
+        core_mut pub fn set_key_scroll(&mut self, spec: crate::KeyScroll);
         /// Easing curve used for whole mouse-wheel notches when wheel glide is enabled
         /// (default [`WheelCurve::Chromium`], configured by
         /// [`App::wheel_curve`](crate::App::wheel_curve) or

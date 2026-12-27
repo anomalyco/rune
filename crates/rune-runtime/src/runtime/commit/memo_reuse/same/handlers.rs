@@ -132,6 +132,8 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         reveal_caret,
         on_scroll_offset,
         on_scroll_offset_tx,
+        on_scroll_end,
+        on_scroll_end_tx,
         selection_copy,
         selection_copy_html,
         virtual_document_copy,
@@ -274,6 +276,8 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         }
         && opt_rc_eq(&a.on_scroll_offset, on_scroll_offset)
         && opt_rc_eq(&a.on_scroll_offset_tx, on_scroll_offset_tx)
+        && opt_rc_eq(&a.on_scroll_end, on_scroll_end)
+        && opt_rc_eq(&a.on_scroll_end_tx, on_scroll_end_tx)
         && opt_rc_eq(&a.selection_copy, selection_copy)
         && opt_rc_eq(&a.selection_copy_html, selection_copy_html)
         && match (&a.virtual_document_copy, virtual_document_copy) {

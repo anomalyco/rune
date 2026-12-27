@@ -298,6 +298,8 @@ impl State {
     #[inline] #[doc(hidden)] pub fn set_host_momentum(&mut self, yes: bool) { self.host_momentum = yes; }
     #[inline] fn host(&self) -> &host::HostOverscroll { &self.host }
     #[inline] fn host_mut(&mut self) -> &mut host::HostOverscroll { &mut self.host }
+    #[inline] pub(super) fn host_state(&self) -> host::HostOverscroll { self.host }
+    #[inline] pub(super) fn pan_velocity(&self, id: NodeId, h: bool, now: f64) -> Option<f32> { match self.pan { PanState::Panning { id: pid, horizontal, vel, .. } if pid == id && horizontal == h => Some(vel.release_velocity(now)), _ => None } }
     #[inline] pub(super) fn host_active_id(&self) -> Option<NodeId> { self.host.active_id() }
     #[inline] pub(super) fn clear_host(&mut self) { self.host = host::HostOverscroll::IDLE; }
     #[inline]

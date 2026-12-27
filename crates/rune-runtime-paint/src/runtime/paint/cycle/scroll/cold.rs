@@ -83,6 +83,7 @@ pub(super) fn capture_painted_base(
 pub(super) fn step_scroll_x(
     st: &ScrollState, mut next_x: AxisScroll, step_dt: f32, scale_f64: f64, (land_wheels, settled): (bool, bool),
 ) -> Result<SteppedX, &'static str> {
+    if st.tween[0].is_some() { return Err("motion: a scroll"); }
     let frame = scroll_mode::XFrame { spring: st.spring, dt: step_dt, catch_up: false, scale: scale_f64, land_wheel: land_wheels, settled };
     let stepped = next_x.motion.step(&mut next_x.offset, next_x.max, frame);
     if !stepped.moving || next_x.offset <= 0.0 || next_x.offset >= next_x.max { return Err("motion: a scroll"); }
@@ -97,6 +98,7 @@ pub(super) fn step_scroll_y(st: &ScrollState, x_v: f32, step_dt: f32, scale_f64:
     let before = next_offset;
     match next_mode {
         scroll_mode::ScrollMode::Glide { v: vel, to: aim, direct, .. } => {
+            if st.tween[1].is_some() { return Err("motion: a scroll"); }
             let to = aim.offset().map_or(st.max, |t| t.min(st.max));
             if next_offset >= st.max && to >= st.max { return Err("motion: a scroll"); }
             let mut g = Some(vel);

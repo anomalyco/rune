@@ -7,7 +7,9 @@ use std::rc::Rc;
 use crate::states::{StateAccess, downcast};
 use crate::{El, Tx};
 mod bounds;
+mod scroll_end;
 pub use bounds::{LayoutBound, LayoutBounds, LayoutBoundsFn};
+pub use scroll_end::ScrollPhase;
 
 /// What moved a scroll viewport's offset in the frame reported to [`El::on_scroll_offset`].
 ///
@@ -64,9 +66,14 @@ pub struct ScrollPos {
     pub drawn: [f32; 2],
     pub direction: crate::Direction,
     pub source: ScrollSource,
-    /// Destination `[x, y]` of an active glide or notched wheel ease (idle axis uses current
-    /// offset), or `None` at rest and during velocity-only momentum.
+    /// Destination `[x, y]` of an active glide or notched wheel ease, or the projected rest
+    /// offset of a Rune-owned momentum coast or edge return (idle axis uses current offset);
+    /// `None` at rest, while tracking, or during host-driven/custom-physics momentum.
     pub target: Option<[f32; 2]>,
+    /// Signed offset velocity `d(offset)/dt` in logical points per second (`[vx, vy]`).
+    pub velocity: [f32; 2],
+    /// Current motion or gesture phase of the viewport.
+    pub phase: ScrollPhase,
 }
 
 /// Configuration for [`El::on_intersection`] and [`El::on_intersection_any`], modeled on the web
@@ -783,12 +790,6 @@ impl El {
     }
 }
 
-impl ScrollPos {
-    #[doc(hidden)]
-    pub const fn from_parts(offset: [f32; 2], max: [f32; 2], viewport: [f32; 2], drawn: [f32; 2], direction: crate::Direction, source: ScrollSource) -> Self {
-        Self { offset, max, viewport, drawn, direction, source, target: None }
-    }
-}
 impl IntersectionEntry {
     #[doc(hidden)]
     pub const fn from_parts(is_intersecting: bool, intersection_ratio: f32, intersection_rect: [f32; 4], target_rect: [f32; 4], root_rect: [f32; 4]) -> Self {

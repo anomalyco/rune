@@ -682,6 +682,9 @@ mod maintain;
 pub use maintain::MaintainVisibleContentPosition;
 
 mod offset_chain;
+mod key;
+pub use key::KeyScroll;
+
 mod overscroll;
 pub use overscroll::OverscrollBehavior;
 
