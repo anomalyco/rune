@@ -183,6 +183,9 @@ fn filename_sanitization_and_magic_byte_inference_cover_all_formats() {
     let m2 = m.save_bytes(b"<svg/>".as_slice()).address("https://example.com/a.svg");
     assert!(matches!(m2.save, Some(SaveSource::Bytes(_))));
     assert_eq!(m2.valid_address(), Some("https://example.com/a.svg"));
+    for non_http in ["mailto:a@example.com", "tel:+14155550101", "sms:+14155550101"] {
+        assert_eq!(ImageMenu::new(&img).address(non_http).valid_address(), None, "{non_http}");
+    }
 
     // Refusing a non-regular path (directory) without writing to disk.
     #[cfg(not(target_arch = "wasm32"))]

@@ -5205,7 +5205,11 @@ function webLink(url) {
     return url.startsWith('https://') || url.startsWith('http://') || url.startsWith('mailto:');
 }
 
-// Matches Rust's `open_url::check_href`: allows http:, https:, mailto:, or a relative
+function inPlaceSchemeLink(url) {
+    return url.startsWith('tel:') || url.startsWith('sms:');
+}
+
+// Matches Rust's `open_url::check_href`: allows http:, https:, mailto:, tel:, sms:, or a relative
 // path/query/fragment that isn't scheme-relative (`//`).
 function safeHref(url) {
     if (typeof url !== 'string') return null;
@@ -5233,6 +5237,13 @@ function safeHref(url) {
     }
     if (scheme === 'mailto') {
         if (!rest || rest.startsWith('//') || /[\[\]]/.test(rest)) return null;
+        return `${scheme}:${rest}`;
+    }
+    if (scheme === 'tel' || scheme === 'sms') {
+        if (!rest || rest.startsWith('//') || /[\[\]]/.test(rest)) return null;
+        const q = scheme === 'sms' ? rest.indexOf('?') : -1;
+        const target = q === -1 ? rest : rest.slice(0, q);
+        if (/[*#]|%2[aA3]/.test(target)) return null;
         return `${scheme}:${rest}`;
     }
     return null;
@@ -5372,6 +5383,8 @@ function runs(h, el, item) {
             a.href = href;
             a.target = '_blank';
             a.rel = 'noopener noreferrer';
+        } else if (href && inPlaceSchemeLink(href)) {
+            a.href = href;
         } else if (href && href !== '#') {
             a.href = href;
             a.addEventListener('click', ev => {
@@ -5988,7 +6001,7 @@ function applyA11yItem(h, el, item, tag, origin) {
         if (href) {
             el.href = href;
             el._hashTarget = href.startsWith('#') && href.length > 1 ? href.slice(1) : '';
-            el._sameTabLink = !webLink(href) && (!h.page || !href.startsWith('#'));
+            el._sameTabLink = !webLink(href) && !inPlaceSchemeLink(href) && (!h.page || !href.startsWith('#'));
             if (el.getAttribute('role') === 'link') el.removeAttribute('role');
             if (!h.page && webLink(href)) { el.target = '_blank'; el.rel = 'noopener noreferrer'; }
             else { el.removeAttribute('target'); el.removeAttribute('rel'); }

@@ -594,17 +594,22 @@ export async function pngBytes(blob, max) {
 // is to go on. Browsers without `navigator.userActivation` say true.
 export function openLink(url) {
     const parsed = new URL(url);
-    if (!['https:', 'http:', 'mailto:'].includes(parsed.protocol)) throw new Error('Unsupported link scheme.');
+    if (!['https:', 'http:', 'mailto:', 'tel:', 'sms:'].includes(parsed.protocol)) throw new Error('Unsupported link scheme.');
     const activation = navigator.userActivation;
     const active = !activation || activation.isActive;
-    window.open(parsed.href, '_blank', 'noopener,noreferrer');
+    if (parsed.protocol === 'tel:' || parsed.protocol === 'sms:') {
+        // Hand off in place so mobile browsers do not leave a blank tab behind.
+        location.assign(parsed.href);
+    } else {
+        window.open(parsed.href, '_blank', 'noopener,noreferrer');
+    }
     return active;
 }
 
 // `url` resolved against the page, and whether it stays on the page's origin.
 export function resolveLink(url) {
     const parsed = new URL(url, document.baseURI);
-    if (!['https:', 'http:', 'mailto:'].includes(parsed.protocol)) throw new Error('Unsupported link scheme.');
+    if (!['https:', 'http:', 'mailto:', 'tel:', 'sms:'].includes(parsed.protocol)) throw new Error('Unsupported link scheme.');
     return [parsed.href, parsed.origin === location.origin];
 }
 

@@ -8,7 +8,7 @@ pub enum OpenUrlError {
     Empty,
     /// Not a link: too long, has whitespace or control characters, or lacks a scheme or host.
     Invalid,
-    /// A scheme other than `http`, `https` or `mailto` (lowercased).
+    /// A scheme other than `http`, `https`, `mailto`, `tel` or `sms` (lowercased).
     UnsupportedScheme(String),
     /// The system couldn't open it, or this platform has no way to.
     Failed(String),
@@ -280,30 +280,33 @@ fn opened_erased(on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<(
 #[doc(hidden)] pub fn check_same_tab(url: &str) -> Result<String, OpenUrlError> { check_link(url, cfg!(target_arch = "wasm32")) }
 
 /// `check` for a web `<a href>` (the accessibility mirror and `--html` export): `http:`,
-/// `https:`, `mailto:`, or a relative path/query/fragment that isn't scheme-relative (`//`).
+/// `https:`, `mailto:`, `tel:`, `sms:`, or a relative path/query/fragment that isn't
+/// scheme-relative (`//`).
 #[doc(hidden)] pub fn check_href(url: &str) -> Result<String, OpenUrlError> { check_link(url, true) }
 
-/// `check` for a display-only web `<img src>` (`El::web_image`): `http:`, `https:`, or a
-/// relative path/query/fragment that isn't scheme-relative (`//`). Rejects `mailto:` and
-/// non-HTTP schemes.
-#[doc(hidden)] pub fn check_image_url(url: &str) -> Result<String, OpenUrlError> {
+fn check_web_url(url: &str) -> Result<String, OpenUrlError> {
     let checked = check_link(url, true)?;
-    if checked.starts_with("mailto:") {
-        return Err(OpenUrlError::UnsupportedScheme("mailto".into()));
+    for scheme in ["mailto", "tel", "sms"] {
+        if checked.strip_prefix(scheme).is_some_and(|rest| rest.starts_with(':')) {
+            return Err(OpenUrlError::UnsupportedScheme(scheme.into()));
+        }
     }
     Ok(checked)
+}
+
+/// `check` for a display-only web `<img src>` (`El::web_image`): `http:`, `https:`, or a
+/// relative path/query/fragment that isn't scheme-relative (`//`). Rejects `mailto:`, `tel:`,
+/// `sms:`, and other non-HTTP schemes.
+#[doc(hidden)] pub fn check_image_url(url: &str) -> Result<String, OpenUrlError> {
+    check_web_url(url)
 }
 
 /// `check` for browser history mutations (`Tx::push_url`, `Tx::replace_url`, `rune::web::push_url`,
 /// `rune::web::replace_url`): accepts `http:`, `https:`, or a relative path/query/fragment that
 /// isn't scheme-relative (`//`), on every target so cross-platform apps and headless tests validate
-/// identically. Rejects `mailto:` and non-HTTP schemes.
+/// identically. Rejects `mailto:`, `tel:`, `sms:`, and other non-HTTP schemes.
 #[doc(hidden)] pub fn check_history_url(url: &str) -> Result<String, OpenUrlError> {
-    let checked = check_link(url, true)?;
-    if checked.starts_with("mailto:") {
-        return Err(OpenUrlError::UnsupportedScheme("mailto".into()));
-    }
-    Ok(checked)
+    check_web_url(url)
 }
 
 #[doc(hidden)] pub fn check_link(url: &str, relative: bool) -> Result<String, OpenUrlError> {
@@ -330,6 +333,10 @@ fn opened_erased(on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<(
         "https"
     } else if scheme.eq_ignore_ascii_case("mailto") {
         "mailto"
+    } else if scheme.eq_ignore_ascii_case("tel") {
+        "tel"
+    } else if scheme.eq_ignore_ascii_case("sms") {
+        "sms"
     } else {
         return Err(OpenUrlError::UnsupportedScheme(scheme.to_ascii_lowercase()));
     };
@@ -347,6 +354,25 @@ fn opened_erased(on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<(
                 return Err(OpenUrlError::Invalid);
             }
         }
+        "tel" => {
+            if rest.is_empty()
+                || rest.starts_with("//")
+                || rest.contains(['[', ']'])
+                || has_ussd_char(rest)
+            {
+                return Err(OpenUrlError::Invalid);
+            }
+        }
+        "sms" => {
+            let recipient = rest.split_once('?').map_or(rest, |(r, _)| r);
+            if rest.is_empty()
+                || rest.starts_with("//")
+                || rest.contains(['[', ']'])
+                || has_ussd_char(recipient)
+            {
+                return Err(OpenUrlError::Invalid);
+            }
+        }
         _ => unreachable!(),
     }
     let mut out = String::with_capacity(canon_scheme.len() + 1 + rest.len());
@@ -354,6 +380,26 @@ fn opened_erased(on_result: impl FnOnce(crate::states::StateAccess<'_>, Result<(
     out.push(':');
     out.push_str(rest);
     Ok(out)
+}
+
+/// Rejects literal or percent-encoded `*` and `#` so `tel:` and `sms:` recipients cannot carry
+/// USSD/MMI dialer codes.
+fn has_ussd_char(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'*' | b'#' => return true,
+            b'%' if i + 2 < bytes.len()
+                && bytes[i + 1] == b'2'
+                && matches!(bytes[i + 2], b'a' | b'A' | b'3') =>
+            {
+                return true;
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 fn bad_percent(bytes: &[u8]) -> bool {
@@ -408,7 +454,7 @@ fn valid_authority(authority: &str) -> bool {
 /// - `http:` and `https:` keep only `scheme://host[:port]` (or `scheme://host[:port]/` for a
 ///   bare root URL without userinfo), replacing any userinfo, non-root path, query, or fragment
 ///   with `/<redacted>`.
-/// - `mailto:` becomes `mailto:<redacted>`.
+/// - `mailto:`, `tel:`, and `sms:` become `mailto:<redacted>`, `tel:<redacted>`, and `sms:<redacted>`.
 /// - Relative or unrecognized URLs become `<redacted>`.
 #[doc(hidden)] pub fn redact_url_for_log(url: &str) -> String {
     let url = url.trim();
@@ -438,6 +484,10 @@ fn valid_authority(authority: &str) -> bool {
             }
         } else if scheme.eq_ignore_ascii_case("mailto") {
             return "mailto:<redacted>".to_owned();
+        } else if scheme.eq_ignore_ascii_case("tel") {
+            return "tel:<redacted>".to_owned();
+        } else if scheme.eq_ignore_ascii_case("sms") {
+            return "sms:<redacted>".to_owned();
         }
     }
     "<redacted>".to_owned()
@@ -496,8 +546,25 @@ mod tests {
             ("https://example.com/", "https://example.com/"),
             ("https://example.com:443", "https://example.com:443"),
             ("mailto:user@example.com?body=secret", "mailto:<redacted>"),
+            ("tel:+1-415-555-0101", "tel:<redacted>"),
+            ("TEL:+14155550101", "tel:<redacted>"),
+            ("sms:+14155550101?body=secret", "sms:<redacted>"),
+            ("SMS:+14155550101", "sms:<redacted>"),
         ] {
             assert_eq!(redact_url_for_log(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn tel_and_sms_rejected_for_image_and_history_urls() {
+        use super::{OpenUrlError, check_history_url, check_image_url};
+        for (raw, scheme) in [
+            ("mailto:a@example.com", "mailto"),
+            ("tel:+1-415-555-0101", "tel"),
+            ("sms:+14155550101?body=Join%20me", "sms"),
+        ] {
+            assert_eq!(check_image_url(raw), Err(OpenUrlError::UnsupportedScheme(scheme.into())));
+            assert_eq!(check_history_url(raw), Err(OpenUrlError::UnsupportedScheme(scheme.into())));
         }
     }
 }

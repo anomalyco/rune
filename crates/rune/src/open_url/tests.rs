@@ -7,6 +7,12 @@ fn allows_web_and_mail_links_only() {
     assert_eq!(check("HTTP://example.com").as_deref(), Ok("http://example.com"));
     assert_eq!(check("https://[::1]:8080/path").as_deref(), Ok("https://[::1]:8080/path"));
     assert_eq!(check("mailto:someone@example.com?subject=Hi").as_deref(), Ok("mailto:someone@example.com?subject=Hi"));
+    assert_eq!(check("TEL:+1-415-555-0101").as_deref(), Ok("tel:+1-415-555-0101"));
+    assert_eq!(check("sms:+14155550101?body=Join%20me").as_deref(), Ok("sms:+14155550101?body=Join%20me"));
+    assert_eq!(check("SMS:+14155550101?body=Code%20%231%20*ok*").as_deref(), Ok("sms:+14155550101?body=Code%20%231%20*ok*"));
+    assert_eq!(check("sms:?body=Join%20me").as_deref(), Ok("sms:?body=Join%20me"));
+    assert_eq!(check_image_url("sms:+14155550101"), Err(OpenUrlError::UnsupportedScheme("sms".into())));
+    assert_eq!(check_image_url("tel:+14155550101"), Err(OpenUrlError::UnsupportedScheme("tel".into())));
     assert_eq!(check("file:///etc/passwd"), Err(OpenUrlError::UnsupportedScheme("file".into())));
     assert_eq!(check("JavaScript:alert(1)"), Err(OpenUrlError::UnsupportedScheme("javascript".into())));
     assert_eq!(check("myapp://do/thing"), Err(OpenUrlError::UnsupportedScheme("myapp".into())));
@@ -15,6 +21,10 @@ fn allows_web_and_mail_links_only() {
     for bad in [
         "example.com", "https:", "https://", "https:///x", "https://a b", "https://a\n.com",
         "mailto:", "mailto://example.com", "1http://x", "://x",
+        "tel:", "tel://123", "tel:[1]", "tel:*#06#", "tel:*100", "tel:123#",
+        "tel:%2A%2306%23", "tel:%2a100", "tel:123%23",
+        "sms:", "sms://x", "sms:[1]", "sms:*100#?body=hi", "sms:%2A100?body=hi",
+        "sms:%2a100", "sms:123%23", "sms:+14155550101#frag",
         "https://\\evil.com", "https://example.com/\"--flag", "https://example.com/a\\b",
         "https://example.com/%ZZ", "https://example.com/%00", "https://example.com/%2",
         "https://@/", "https://user@/", "https://:80/", "https://example.com:abc/",
@@ -217,6 +227,8 @@ fn redact_url_for_log_strips_credentials_paths_queries_fragments_and_mailto() {
         ),
         ("mailto:alice@example.com?subject=Login&body=secret_code", "mailto:<redacted>"),
         ("mailto:alice@example.com", "mailto:<redacted>"),
+        ("tel:+1-415-555-0101", "tel:<redacted>"),
+        ("sms:+14155550101?body=secret_code", "sms:<redacted>"),
         ("/oauth/callback?code=secret_rel#frag", "<redacted>"),
         ("?token=secret_rel", "<redacted>"),
         ("#access_token=secret_rel", "<redacted>"),
