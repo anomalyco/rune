@@ -359,6 +359,7 @@ impl Renderer<'_> {
                 inline_code_key,
                 mk,
                 self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
+                self.s.link_icon.map(|v| v.map(f32::to_bits)),
                 cap.to_bits(),
                 self.s.table_pad.map(f32::to_bits),
                 head_pad.map(f32::to_bits),

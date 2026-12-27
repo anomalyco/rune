@@ -224,6 +224,7 @@ impl Renderer<'_> {
         let (min, max) = self.shortcut_content_widths(&resolved, &spans, &shortcuts, font, (min, max));
         let (min, max) = self.inline_decorations_content_widths(&resolved, &spans, decor.as_ref(), font, (min, max));
         let (min, max) = self.link_pill_content_widths(&resolved, &spans, &link_pills, font, (min, max));
+        let (min, max) = self.link_icon_content_widths(&resolved, &spans, &link_pills, font, (min, max));
         // Closed code spans keep their non-hanging `CLOSE` padding in `inl.text`, so
         // `content_widths` already counts it; only a streaming open code span whose
         // closing pad was dropped by `stream::drop_closing_pad` still needs it added.
