@@ -177,7 +177,8 @@ impl<'a> Iterator for CachedGapDirectChildren<'a> {
             }
             let i = self.cur;
             let ci = &self.items[i];
-            let next_i = i.saturating_add((ci.skip_len as usize).max(1));
+            let step = if ci.has_lifted { 1 } else { (ci.skip_len as usize).max(1) };
+            let next_i = i.saturating_add(step);
             self.cur = next_i;
             while self
                 .spans

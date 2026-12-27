@@ -75,6 +75,7 @@ use crate::tok::TextStyle;
 #[doc(hidden)] pub const INH_PARENT_INLINE_WIDGETS: u16 = 1 << 8;
 #[doc(hidden)] pub const INH_PARENT_UNKEYED: u16 = 1 << 9;
 #[doc(hidden)] pub const INH_PAGE_SELECT: u16 = 1 << 10;
+#[doc(hidden)] pub const INH_IN_TABLIST: u16 = 1 << 11;
 
 /// Deterministic walk counters for unit tests verifying clean-subtree reuse and `O(dirty)` work.
 #[cfg(any(test, feature = "test-helpers"))]
@@ -104,6 +105,9 @@ use crate::tok::TextStyle;
     #[doc(hidden)] pub owner: u32,
     /// Total items covered by this container's `open` scope (including itself), or `1` for leaves.
     #[doc(hidden)] pub skip_len: u32,
+    /// Whether a descendant inside this container's `open` scope was lifted to an outer parent
+    /// (for example, a non-tab child or custom action lifted out of a `tablist`).
+    #[doc(hidden)] pub has_lifted: bool,
 }
 
 #[inline]
@@ -117,6 +121,7 @@ use crate::tok::TextStyle;
         rev: ci.rev,
         owner: ci.owner,
         skip_len: ci.skip_len,
+        has_lifted: ci.has_lifted,
     }
 }
 

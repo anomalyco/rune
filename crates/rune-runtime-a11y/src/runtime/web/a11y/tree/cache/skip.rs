@@ -11,7 +11,7 @@ use super::super::pose::MirrorPose;
 use super::buf::{
     CachedWebNode, F_CLEARS_FLOW, F_DESC_ALWAYS_BLOCK, F_DESC_CARET, F_DESC_GROWTH, F_DESC_NO_REUSE, F_DESC_REL,
     F_DESC_VIRTUAL, F_END_INLINE_MASK, F_HAS_RELATION, F_INLINE_CANDIDATE, F_NON_CONTIG,
-    F_NO_REUSE_MASK, F_POSITIONED_TEXT, F_SUBTREE_GONE, F_VIRTUAL_LIST, INH_PAGE_SELECT, NONE,
+    F_NO_REUSE_MASK, F_POSITIONED_TEXT, F_SUBTREE_GONE, F_VIRTUAL_LIST, INH_IN_TABLIST, INH_PAGE_SELECT, NONE,
     OpenRec, WebInh,
 };
 use crate::dirty::{A11yDirtyTracker, DfsMap};
@@ -20,21 +20,6 @@ use crate::text::Language;
 
 pub(super) const UNCLAIMED_SCAN_LIMIT: usize = 64;
 const SMALL_COLLAPSED_LIMIT: usize = 16;
-
-/// Whether node `k` has a strict ancestor whose Rune role is `tablist`. Items inside a
-/// tablist can be lifted to the tablist's parent (its close buttons and other non-tab
-/// children), so they must be emitted fresh against the current parent indices rather than
-/// reused through a segment whose outer parent is the tablist itself.
-#[inline]
-#[doc(hidden)] pub fn has_tablist_ancestor(core: &RuntimeCore, mut k: usize) -> bool {
-    let nodes = &core.tree.nodes;
-    for _ in 0..nodes.len() {
-        let Some(p) = nodes[k].parent().filter(|&p| p < nodes.len() && p != k) else { return false; };
-        if nodes[p].role() == "tablist" { return true; }
-        k = p;
-    }
-    false
-}
 
 #[inline]
 #[doc(hidden)] pub fn is_descendant_of(nodes: &[Node], mut k: usize, anc: usize) -> bool {
@@ -319,7 +304,7 @@ fn would_join_inline(
         || prev_r.items_start == NONE
         || prev_r.inh != entering
         || (prev_r.flags & (F_NO_REUSE_MASK | F_NON_CONTIG)) != 0
-        || has_tablist_ancestor(core, i)
+        || (entering.bits & INH_IN_TABLIST) != 0
     {
         return SkipVerdict::No;
     }
@@ -456,8 +441,7 @@ fn would_join_inline(
         || parent_rec.old_node == NONE
         || core.tree.node(p_slot).elided.is_some()
         || (core.tree.has_sticky && core.scroll.requests.has_keeps())
-        || core.tree.node(p).role() == "tablist"
-        || has_tablist_ancestor(core, p)
+        || (entering.bits & INH_IN_TABLIST) != 0
     {
         return None;
     }
