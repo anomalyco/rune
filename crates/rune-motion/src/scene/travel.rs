@@ -32,6 +32,9 @@ impl Scene {
         offset: Vec2,
         anim: impl Into<LayoutAnim>,
     ) {
+        if !self.can_match_geometry(from, to) {
+            return;
+        }
         let Some(a) = self.active_or_promote(from) else { return };
         let (mut start, mut vel) = self.exact_shown(a);
         for k in 0..4 {
@@ -58,6 +61,9 @@ impl Scene {
         radius_scale: f32,
         anim: impl Into<LayoutAnim>,
     ) {
+        if !self.can_match_geometry(from, to) {
+            return;
+        }
         let Some(a) = self.active_or_promote(from) else { return };
         let (mut start, mut vel) = self.exact_shown(a);
         let mut travel = [D::c(1.0); 2];
@@ -69,10 +75,31 @@ impl Scene {
         self.finish_match(from, to, start, vel, radius_scale, anim.into());
     }
 
+    /// Whether `from` can hand off geometry to `to`: both must exist, be distinct nodes, and `to`
+    /// must not lie inside `from`'s subtree (otherwise removing/unmounting `from` destroys `to`).
+    fn can_match_geometry(&self, from: NodeId, to: NodeId) -> bool {
+        if from == to {
+            return false;
+        }
+        let (Some(from_slot), Some(to_slot)) = (self.slot_ref(from), self.slot_ref(to)) else {
+            return false;
+        };
+        from_slot != to_slot && !self.is_slot_descendant_of(to_slot, from_slot)
+    }
+
     fn finish_match(&mut self, from: NodeId, to: NodeId, start: [f32; 4], vel: [f32; 4], radius_scale: f32, anim: LayoutAnim) {
+        if from == to {
+            return;
+        }
         let (Some(a), Some(b)) = (self.active_or_promote(from), self.active_or_promote(to)) else { return };
+        if a == b || self.is_active_descendant_of(b, a) {
+            return;
+        }
         if self.store.reduced_motion() && !anim.is_instant() {
             self.remove(from);
+            if !self.nodes[b].is_alive() || self.nodes[b].id != to {
+                return;
+            }
             let token = if anim.y.token != 0 { anim.y.token } else { anim.x.token };
             let sp_tid = self.store.track_id(to, prop::PRESENCE);
             let fx_tid = self.store.track_id(to, prop::PRESENCE_OPACITY);
@@ -420,35 +447,5 @@ fn axis_progress_velocity(s0: f32, s1: f32, e0: f32, e1: f32, v0: f32, v1: f32) 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{blend_rotation, shortest_angle_delta};
-
-    #[test]
-    fn shortest_angle_delta_and_blend_rotation_guard_overflow_and_non_finite() {
-        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert_eq!(shortest_angle_delta(bad, 0.5), 0.0);
-            assert_eq!(shortest_angle_delta(0.5, bad), 0.0);
-            assert_eq!(shortest_angle_delta(bad, bad), 0.0);
-            assert_eq!(blend_rotation(bad, bad, 0.5), 0.0);
-            assert_eq!(blend_rotation(bad, 1.2, 0.5), 1.2);
-            assert_eq!(blend_rotation(0.4, bad, 0.5), 0.4);
-        }
-        assert_eq!(blend_rotation(f32::NAN, f32::INFINITY, 0.5), 0.0);
-        assert_eq!(blend_rotation(0.4, 1.2, f32::NEG_INFINITY), 0.4);
-        assert_eq!(blend_rotation(0.4, 1.2, f32::INFINITY), 1.2);
-        assert_eq!(blend_rotation(0.4, 1.2, f32::NAN), 1.2);
-        assert_eq!(blend_rotation(0.3, 0.9, 0.0), 0.3);
-        assert_eq!(blend_rotation(0.3, 0.9, 1.0), 0.9);
-        assert_eq!(shortest_angle_delta(0.0, core::f32::consts::PI), core::f32::consts::PI);
-        assert_eq!(shortest_angle_delta(0.0, -core::f32::consts::PI), core::f32::consts::PI);
-        assert_eq!(shortest_angle_delta(0.0, core::f32::consts::TAU), 0.0);
-
-        for (from, to) in [(f32::MAX, -f32::MAX), (-f32::MAX, f32::MAX)] {
-            let d = shortest_angle_delta(from, to);
-            assert!(d.is_finite() && d > -core::f32::consts::PI && d <= core::f32::consts::PI, "d={d}");
-            assert!(blend_rotation(from, to, 0.5).is_finite());
-        }
-        assert_eq!(blend_rotation(0.0, 2.0, f32::MAX), 2.0);
-        assert_eq!(blend_rotation(0.0, 2.0, f32::MIN), 0.0);
-    }
-}
+#[path = "travel_tests.rs"]
+mod tests;

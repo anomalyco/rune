@@ -845,37 +845,6 @@ impl Scene {
         }
     }
 
-    fn is_active_descendant_of(&self, mut cur: usize, ancestor: usize) -> bool {
-        while self.nodes[cur].parent != NONE {
-            let p = self.nodes[cur].parent as usize;
-            if p == ancestor {
-                return true;
-            }
-            cur = p;
-        }
-        false
-    }
-
-    fn is_resting_descendant_of_active(&self, mut cur: usize, ancestor: usize) -> bool {
-        loop {
-            match decode_slot(self.resting.nodes[cur].parent) {
-                None => return false,
-                Some(SlotRef::Resting(pr)) => cur = pr,
-                Some(SlotRef::Active(ap)) => return ap == ancestor || self.is_active_descendant_of(ap, ancestor),
-            }
-        }
-    }
-
-    fn is_resting_descendant_of_resting(&self, mut cur: usize, ancestor: usize) -> bool {
-        while let Some(SlotRef::Resting(pr)) = decode_slot(self.resting.nodes[cur].parent) {
-            if pr == ancestor {
-                return true;
-            }
-            cur = pr;
-        }
-        false
-    }
-
     fn land_resting_subtree_unpresented(&mut self, root: usize) {
         let current_epoch = self.resting.current_epoch;
         debug_assert_ne!(current_epoch, 0);
