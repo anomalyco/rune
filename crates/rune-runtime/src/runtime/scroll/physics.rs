@@ -36,6 +36,11 @@ impl PhysicsState {
     }
 
     #[inline]
+    pub(crate) fn trackpad_disabled(&self) -> bool {
+        self.trackpad_disabled
+    }
+
+    #[inline]
     pub(crate) fn has_active(&self) -> bool {
         self.active.is_some()
     }

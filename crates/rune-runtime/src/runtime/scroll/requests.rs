@@ -67,6 +67,8 @@ use crate::machine::{Attempt, Effects};
     /// Per-gesture web wheel claim latched on the first non-zero delta of a wheel gesture.
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
     web_wheel_claim: Option<(Attempt, WebWheelClaim)>,
+    /// Opt-in gesture-phase inference for unphased precise browser wheel events.
+    pub(crate) web_wheel_phase: super::trackpad::web_phase::WebWheelPhase,
     /// Reusable scratch buffers for `SnapPhase` sampling and pinned-reflow row matching.
     #[doc(hidden)] pub snap_scratch: super::drawn::SnapScratch,
     /// `(viewport_id, stop_offset)` pairs for `El::stick_bottom_stop_at` pre-paint re-anchoring.
@@ -102,6 +104,7 @@ impl ScrollTables {
             wheel_line: None,
             wheel_forward: None,
             web_wheel_claim: None,
+            web_wheel_phase: Default::default(),
             snap_scratch: Default::default(),
             stop_reanchor: Vec::new(),
             scroll_motion_frame: 0,

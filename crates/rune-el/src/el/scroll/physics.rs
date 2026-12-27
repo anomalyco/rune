@@ -24,6 +24,15 @@ const HOST_IMPACT_SCALE: f64 = 0.31;
 const TOUCH_REBOUND_OMEGA: f64 = 14.0;
 /// Critically damped rebound angular frequency (rad/s) for host-momentum trackpad.
 const HOST_REBOUND_OMEGA: f64 = 12.5;
+/// Elastic stretch divisor for [`WebTrackpadScrollPhysics`] (`pull / 32.0`, stiffer than native
+/// because inferred browser wheel phases observe finger lift slightly late).
+const WEB_STRETCH_DIV: f64 = 32.0;
+/// Edge pull dead zone (logical points) for [`WebTrackpadScrollPhysics`].
+const WEB_DEAD_ZONE: f64 = 12.0;
+/// Velocity scale applied when launching a [`WebTrackpadScrollPhysics`] edge bounce.
+const WEB_IMPACT_SCALE: f64 = 0.20;
+/// Critically damped rebound angular frequency (rad/s) for [`WebTrackpadScrollPhysics`].
+const WEB_REBOUND_OMEGA: f64 = 15.0;
 /// Exponential scroll momentum decay rate (iOS normal: `0.998` per ms).
 const SCROLL_DECAY: f32 = 2.002;
 /// In-bounds coast stop threshold (logical pt/s) for [`TrackpadScrollPhysics`].
@@ -262,6 +271,12 @@ impl SharedScrollPhysics {
         static INSTANCE: OnceLock<Arc<dyn ScrollPhysics>> = OnceLock::new();
         Self(Arc::clone(INSTANCE.get_or_init(|| Arc::new(HostTrackpadScrollPhysics))))
     }
+
+    /// Shared singleton for [`WebTrackpadScrollPhysics`].
+    pub fn web_trackpad() -> Self {
+        static INSTANCE: OnceLock<Arc<dyn ScrollPhysics>> = OnceLock::new();
+        Self(Arc::clone(INSTANCE.get_or_init(|| Arc::new(WebTrackpadScrollPhysics))))
+    }
 }
 
 impl<P: ScrollPhysics> From<P> for SharedScrollPhysics {
@@ -361,66 +376,22 @@ pub struct HostTrackpadScrollPhysics;
 impl ScrollPhysics for HostTrackpadScrollPhysics {
     #[inline]
     fn stretch(&self, pull: f64, _view_len: f64) -> f64 {
-        if !pull.is_finite() {
-            return if pull.is_nan() { 0.0 } else if pull.is_sign_positive() { RUBBER_DIM } else { -RUBBER_DIM };
-        }
-        pull / HOST_STRETCH_DIV
+        host_stretch(pull, HOST_STRETCH_DIV)
     }
 
     #[inline]
     fn unstretch(&self, offset: f64, _view_len: f64) -> f64 {
-        if !offset.is_finite() || offset == 0.0 {
-            return 0.0;
-        }
-        offset * HOST_STRETCH_DIV
+        host_unstretch(offset, HOST_STRETCH_DIV)
     }
 
     #[inline]
     fn release(&self, offset: f64, velocity: f32, bounds: ScrollPhysicsBounds) -> ScrollMotion {
-        let max = clean_non_neg(bounds.max);
-        let off = if offset.is_finite() { offset } else { 0.0 };
-        let vel = if velocity.is_finite() { velocity } else { 0.0 };
-        let edge = off.clamp(0.0, max);
-        let s0 = off - edge;
-        let v0 = if s0 != 0.0 {
-            (HOST_IMPACT_SCALE * f64::from(vel) - HOST_REBOUND_OMEGA * s0) as f32
-        } else if (off == 0.0 && vel < 0.0) || (off == max && vel > 0.0) {
-            (HOST_IMPACT_SCALE * f64::from(vel)) as f32
-        } else {
-            0.0
-        };
-        ScrollMotion::new(off, v0, bounds)
+        host_release(offset, velocity, bounds, HOST_IMPACT_SCALE, HOST_REBOUND_OMEGA)
     }
 
+    #[inline]
     fn step(&self, motion: &mut ScrollMotion, dt: f32) -> (f64, f32, bool) {
-        let max = clean_non_neg(motion.max);
-        let mut offset = if motion.offset.is_finite() { motion.offset } else { 0.0 };
-        let mut v = if motion.velocity.is_finite() { motion.velocity } else { 0.0 };
-        let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
-        let edge = offset.clamp(0.0, max);
-        let host_impact = (offset == 0.0 && v < 0.0) || (offset == max && v > 0.0);
-        if offset != edge || host_impact {
-            if motion.allow_overscroll {
-                let prev_disp = offset - edge;
-                (offset, v) = rebound_with(offset, v, edge, dt, HOST_REBOUND_OMEGA);
-                let disp = offset - edge;
-                let settled = (prev_disp != 0.0 && prev_disp * disp <= 0.0)
-                    || (disp.abs() < 0.1
-                        && disp * f64::from(v) <= 0.0
-                        && !(host_impact && dt == 0.0));
-                if settled {
-                    offset = edge;
-                    v = 0.0;
-                }
-            } else {
-                offset = edge;
-                v = 0.0;
-            }
-        } else {
-            v = 0.0;
-        }
-        let moving = v.abs() > 1.0 || offset < 0.0 || offset > max || (host_impact && v != 0.0);
-        (offset, v, !moving)
+        host_step(motion, dt, HOST_REBOUND_OMEGA)
     }
 
     #[inline]
@@ -432,6 +403,115 @@ impl ScrollPhysics for HostTrackpadScrollPhysics {
     fn host_edge_dead_zone(&self) -> f64 {
         HOST_DEAD_ZONE
     }
+}
+
+/// Stiffer host-momentum trackpad preset for full-page web canvases using inferred wheel phases
+/// (`App::web_trackpad_bounce`): follows browser-supplied momentum deltas 1:1 in bounds, absorbs a
+/// `12 pt` edge dead zone, stretches linearly by `pull / 32.0`, and rebounds with
+/// `(s0 + 0.20 * v * t) * e^(-15.0 * t)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct WebTrackpadScrollPhysics;
+
+impl ScrollPhysics for WebTrackpadScrollPhysics {
+    #[inline]
+    fn stretch(&self, pull: f64, _view_len: f64) -> f64 {
+        host_stretch(pull, WEB_STRETCH_DIV)
+    }
+
+    #[inline]
+    fn unstretch(&self, offset: f64, _view_len: f64) -> f64 {
+        host_unstretch(offset, WEB_STRETCH_DIV)
+    }
+
+    #[inline]
+    fn release(&self, offset: f64, velocity: f32, bounds: ScrollPhysicsBounds) -> ScrollMotion {
+        host_release(offset, velocity, bounds, WEB_IMPACT_SCALE, WEB_REBOUND_OMEGA)
+    }
+
+    #[inline]
+    fn step(&self, motion: &mut ScrollMotion, dt: f32) -> (f64, f32, bool) {
+        host_step(motion, dt, WEB_REBOUND_OMEGA)
+    }
+
+    #[inline]
+    fn host_momentum(&self) -> HostMomentum {
+        HostMomentum::Follow
+    }
+
+    #[inline]
+    fn host_edge_dead_zone(&self) -> f64 {
+        WEB_DEAD_ZONE
+    }
+}
+
+#[inline]
+fn host_stretch(pull: f64, div: f64) -> f64 {
+    if !pull.is_finite() {
+        return if pull.is_nan() { 0.0 } else if pull.is_sign_positive() { RUBBER_DIM } else { -RUBBER_DIM };
+    }
+    pull / div
+}
+
+#[inline]
+fn host_unstretch(offset: f64, div: f64) -> f64 {
+    if !offset.is_finite() || offset == 0.0 {
+        return 0.0;
+    }
+    offset * div
+}
+
+#[inline]
+fn host_release(
+    offset: f64,
+    velocity: f32,
+    bounds: ScrollPhysicsBounds,
+    impact_scale: f64,
+    omega: f64,
+) -> ScrollMotion {
+    let max = clean_non_neg(bounds.max);
+    let off = if offset.is_finite() { offset } else { 0.0 };
+    let vel = if velocity.is_finite() { velocity } else { 0.0 };
+    let edge = off.clamp(0.0, max);
+    let s0 = off - edge;
+    let v0 = if s0 != 0.0 {
+        (impact_scale * f64::from(vel) - omega * s0) as f32
+    } else if (off == 0.0 && vel < 0.0) || (off == max && vel > 0.0) {
+        (impact_scale * f64::from(vel)) as f32
+    } else {
+        0.0
+    };
+    ScrollMotion::new(off, v0, bounds)
+}
+
+fn host_step(motion: &mut ScrollMotion, dt: f32, omega: f64) -> (f64, f32, bool) {
+    let max = clean_non_neg(motion.max);
+    let mut offset = if motion.offset.is_finite() { motion.offset } else { 0.0 };
+    let mut v = if motion.velocity.is_finite() { motion.velocity } else { 0.0 };
+    let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+    let edge = offset.clamp(0.0, max);
+    let host_impact = (offset == 0.0 && v < 0.0) || (offset == max && v > 0.0);
+    if offset != edge || host_impact {
+        if motion.allow_overscroll {
+            let prev_disp = offset - edge;
+            (offset, v) = rebound_with(offset, v, edge, dt, omega);
+            let disp = offset - edge;
+            let settled = (prev_disp != 0.0 && prev_disp * disp <= 0.0)
+                || (disp.abs() < 0.1
+                    && disp * f64::from(v) <= 0.0
+                    && !(host_impact && dt == 0.0));
+            if settled {
+                offset = edge;
+                v = 0.0;
+            }
+        } else {
+            offset = edge;
+            v = 0.0;
+        }
+    } else {
+        v = 0.0;
+    }
+    let moving = v.abs() > 1.0 || offset < 0.0 || offset > max || (host_impact && v != 0.0);
+    (offset, v, !moving)
 }
 
 impl El {

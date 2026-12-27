@@ -135,6 +135,7 @@ impl RuntimeCore {
         let due_repeat = self.pointer.press_repeat_due(self.clock);
         let due_keymap = self.kbd.keymap.pending_due(self.clock);
         let due_paste = self.edit.paste_queue.pending_due(self.clock);
+        let due_web_wheel = self.scroll.web_wheel_phase.due(self.clock);
         self.frame.idle_frame_begins(
             self.animating,
             polled
@@ -144,7 +145,8 @@ impl RuntimeCore {
                 || due_help
                 || due_repeat
                 || due_keymap
-                || due_paste,
+                || due_paste
+                || due_web_wheel,
             live_woke,
         );
         if self.frame.drain_due_wakes(due) {
@@ -155,6 +157,7 @@ impl RuntimeCore {
             || due_touch
             || due_keymap
             || due_paste
+            || due_web_wheel
             || self.pointer.hover_delays.waiting()
             || self.edit.selectable.edge.running()
             || self.scroll.drag_edge.active()

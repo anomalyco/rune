@@ -174,6 +174,12 @@ impl<S: 'static> Runtime<S> {
         core pub fn scroll_physics(&self) -> Option<crate::SharedScrollPhysics>;
         /// Sets or clears the default [`ScrollPhysics`](crate::ScrollPhysics) for this runtime.
         core_mut pub fn set_scroll_physics(&mut self, physics: Option<crate::SharedScrollPhysics>);
+        /// Whether opt-in web trackpad phase inference and elastic edge bounce are active.
+        core pub fn web_trackpad_bounce(&self) -> bool;
+        /// Enables or disables web trackpad phase inference and elastic edge bounce on this
+        /// runtime, installing [`SharedScrollPhysics::web_trackpad`](crate::SharedScrollPhysics::web_trackpad)
+        /// when no app-wide [`ScrollPhysics`](crate::ScrollPhysics) is configured.
+        core_mut pub fn set_web_trackpad_bounce(&mut self, on: bool);
         /// Easing curve used for whole mouse-wheel notches when wheel glide is enabled
         /// (default [`WheelCurve::Chromium`], configured by
         /// [`App::wheel_curve`](crate::App::wheel_curve) or
@@ -202,6 +208,10 @@ impl<S: 'static> Runtime<S> {
         // ── Gestures, touch & scroll ───────────────────────────────────────────────────────────────
 
         core_mut pub fn wheel_event(&mut self, ev: WheelEvent);
+        /// Feeds a wheel event (including explicit [`GesturePhase`](crate::GesturePhase) and
+        /// [`WheelEvent::momentum`]) through the web wheel claim and scroll pipeline, returning
+        /// `(redraw, claimed)`.
+        core_mut pub fn web_wheel_event(&mut self, ev: WheelEvent) -> (bool, bool);
         core_mut pub fn magnify_event(&mut self, ev: MagnifyEvent);
         core_mut pub fn rotate_event(&mut self, ev: RotateEvent);
         core_mut pub fn smart_magnify(&mut self, x: f32, y: f32);

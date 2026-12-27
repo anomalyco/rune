@@ -269,6 +269,25 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// On web, opts into inferred trackpad gesture phases for elastic edge stretch and bounce on
+    /// a full-page macOS canvas (default `false`).
+    ///
+    /// Browsers send no finger-down, finger-up, or momentum phases on `wheel` events. When enabled
+    /// on a canvas that owns the page (not embedded, not a `WebIsland`, not
+    /// [`Self::fit_content_height`], and not [`Self::web_document`]) in a macOS browser, Rune
+    /// infers gesture phases from unphased precise wheel deltas (a 100 ms idle gap, direction
+    /// reversal, or a run of shrinking deltas) and feeds them into the host-momentum trackpad path.
+    /// In-bounds scrolling stays 1:1 with the browser's own momentum (no double-coasting), vertical
+    /// pulls past an end stretch and spring back using
+    /// `WebTrackpadScrollPhysics` (unless overridden with
+    /// [`Self::scroll_physics`] or [`El::scroll_physics`](crate::El::scroll_physics)), and
+    /// sideways swipes starting at an end stay unclaimed for browser back/forward navigation.
+    /// Ignored on native platforms and when [`Self::trackpad_momentum`] is explicitly `false`.
+    pub fn web_trackpad_bounce(mut self, enabled: bool) -> Self {
+        self.runtime.web_trackpad_bounce = enabled;
+        self
+    }
+
     /// On web, opts into Playwright-compatible automation mode on the accessibility mirror:
     /// mirrored controls become pointer-actionable (`pointer-events: auto`) with pointer and
     /// secondary-button forwarding into the canvas pipeline without double-firing, and mirrored

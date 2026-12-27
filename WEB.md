@@ -531,7 +531,11 @@ window.addEventListener('runepanic', () => {
 The root lays out at its natural height and the browser scrolls the document, so trackpad
 momentum, the scroll bar, Page Down, Space, find-in-page, anchors and back/forward are the
 browser's own. The canvas stays fixed to the viewport and draws the band the page is scrolled to;
-a scroll moves only that band and rebuilds nothing.
+a scroll moves only that band and rebuilds nothing. For a full-page app shell with its own scroll
+viewports instead of document scrolling, `App::web_trackpad_bounce(true)` opts into inferred
+trackpad gesture phases on macOS browsers (with the stiffer `WebTrackpadScrollPhysics` preset) so
+vertical pulls past a viewport's end stretch and spring back without double-coasting, while
+sideways edge swipes stay with the browser for back and forward.
 
 Above the canvas Rune keeps a DOM mirror of the scene: landmarks and semantic containers
 (`main`, `region`, `navigation`, `banner`, `contentinfo`, `complementary`, `article`,

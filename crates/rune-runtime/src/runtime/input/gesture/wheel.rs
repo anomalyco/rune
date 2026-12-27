@@ -166,6 +166,7 @@ impl RuntimeCore {
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
+        let ev = self.infer_web_wheel_phase(ev, self.now_clock(), source_known);
         if ev.phase == GesturePhase::Began {
             self.wheel_began();
         }
@@ -307,6 +308,7 @@ impl RuntimeCore {
             || self.wheel_target(ev.x, ev.y, dy, start).is_some()
             || self.has_vertical_wheel_edge_hook(ev.x, ev.y, dy, start)
             || self.scroll_chain_contained(ev.x, ev.y, false, start)
+            || self.can_web_trackpad_bounce_y(ev.x, ev.y, check_ev, phased, start)
     }
 
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
