@@ -230,7 +230,7 @@ impl Shared {
         if clear_waker {
             let prev = {
                 let mut w = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
-                w.take()
+                std::mem::take(&mut *w)
             };
             drop(prev);
         }

@@ -23,6 +23,8 @@ use crate::vm::{Base, Vm, export_fn_in_ctx};
 use crate::workers::Shared;
 use crate::{AllocatedBytes, Data, ErrorKind, ScriptError};
 
+mod poll;
+
 pub use crate::options::{LogLevel, LogLine, Metrics, Reload};
 
 /// A hosted PsychoScript VM. Keep it in window/app state and call [`Script::poll`] and [`Script::view`].
@@ -143,8 +145,12 @@ impl Script {
     }
 
     /// Runs due async Promise completions, timers, deferred tasks, scroll events, and file-watch reloads.
+    ///
+    /// Drains queued scroll targets and `onScroll` events for every surface into `tx`. When one
+    /// `Script` is shared across several overlays or runtimes, call [`Script::poll_for`] or
+    /// [`Script::poll_surfaces`] (and register each overlay via [`Script::add_waker`]) instead.
     pub fn poll(&self, now: f64, tx: &mut Tx) -> bool {
-        self.inner.poll(now, tx)
+        self.inner.poll_inner(now, tx, None)
     }
 
     /// Renders the entry module's `render(view)` surface.
@@ -688,51 +694,6 @@ impl Inner {
             }
         }
         delivered
-    }
-
-    fn poll(&self, now: f64, tx: &mut Tx) -> bool {
-        self.clock.set(now);
-        self.clock_sync.set(match self.clock_sync.get() {
-            ClockSync::WallClean | ClockSync::WallDirty { .. } => {
-                ClockSync::WallDirty { at: rune::time::now() }
-            }
-            ClockSync::HostClean | ClockSync::HostDirty => ClockSync::HostDirty,
-        });
-        #[cfg(all(feature = "watch", not(target_arch = "wasm32")))]
-        let reloaded = crate::watch::apply(self);
-        #[cfg(not(all(feature = "watch", not(target_arch = "wasm32"))))]
-        let reloaded = false;
-
-        let scroll_to = self.scroll.borrow_mut().take_scroll_to();
-        for target in scroll_to {
-            tx.instant();
-            if target.inline {
-                tx.scroll_into_view(format!("{}/{}", target.list_key, target.row_key));
-            } else {
-                tx.scroll_into_view_in(target.list_key, target.row_key);
-            }
-        }
-
-        let arrived = self.shared.take_dirty();
-        let pending_scroll = self.scroll.borrow_mut().take_pending();
-        let task_due = arrived || now >= self.deadline.get();
-        if !task_due && pending_scroll.is_empty() {
-            return reloaded;
-        }
-        let Some(vm) = self.vm() else { return reloaded };
-        let scrolled = if pending_scroll.is_empty() {
-            false
-        } else {
-            self.deliver_scroll(&vm, pending_scroll, tx)
-        };
-        let resumed = if task_due {
-            let resumed = self.timed(&vm, |_, session| task::poll(session, now, self.options.poll_budget));
-            self.settle(&vm, Some(tx), resumed > 0);
-            resumed
-        } else {
-            0
-        };
-        reloaded || scrolled || resumed > 0
     }
 
     pub(crate) fn reload_from_card(&self, _tx: &mut Tx) {

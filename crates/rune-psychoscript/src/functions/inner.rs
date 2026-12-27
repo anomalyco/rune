@@ -157,7 +157,7 @@ impl Inner {
         self.scroll.borrow_mut().alloc_scroll_to_id()
     }
 
-    fn commit_scroll_ops(&self, ops: Vec<StagedScrollKind>) {
+    fn commit_scroll_ops(&self, surface: &Rc<str>, ops: Vec<StagedScrollKind>) {
         if ops.is_empty() {
             return;
         }
@@ -167,7 +167,7 @@ impl Inner {
             for op in ops {
                 match op {
                     StagedScrollKind::Queue { id, track_key, list_key, row_key, idx, inline } => {
-                        scroll.queue_scroll_to(id, track_key, list_key, row_key, idx, inline);
+                        scroll.queue_scroll_to(id, Rc::clone(surface), track_key, list_key, row_key, idx, inline);
                         queued = true;
                     }
                     StagedScrollKind::Clear { track_key } => {
@@ -299,7 +299,7 @@ impl Inner {
                     .map_err(ScriptError::from)?
             });
             if res.is_ok() {
-                self.commit_scroll_ops(take_placed_scrolls());
+                self.commit_scroll_ops(&env.surface, take_placed_scrolls());
             }
             res
         });

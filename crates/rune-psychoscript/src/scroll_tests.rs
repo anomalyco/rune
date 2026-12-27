@@ -433,7 +433,7 @@ fn scroll_state_uses_siphash_reuses_pending_buffers_and_caps_scroll_to() {
         let key = format!("list-{i}");
         assert!(state.should_scroll_to(&key, i));
         let id = state.alloc_scroll_to_id();
-        state.queue_scroll_to(id, key.clone(), key, format!("row-{i}"), i, false);
+        state.queue_scroll_to(id, std::rc::Rc::from("render"), key.clone(), key, format!("row-{i}"), i, false);
     }
     assert_eq!(state.last_scroll_to.len(), super::SCROLL_TO_CAP);
     assert_eq!(state.take_scroll_to().len(), super::SCROLL_TO_CAP + 16);
